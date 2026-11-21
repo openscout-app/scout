@@ -4,7 +4,9 @@ import { scoutBrokerPaths, type VercelBoardChannelDispatchConfig, type VercelBoa
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { claimedSessionId } from "../../lib/core/broker/sender.ts";
-import { resolveScoutBrokerUrl } from "../../lib/core/broker/service.ts";
+import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/broker-api";
+import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/broker-process-manager";
+import { resolveBrokerControlUrl } from "@openscout/runtime/local-config";
 
 export const VERCEL_BOARD_HELP = [
   "scout integration connect vercel-board --team <team ID or slug> [--board scout|General] --credential secret_cli:<entry>|env:<NAME>|file:<absolute path>",
@@ -337,16 +339,22 @@ export async function runVercelBoardCommand(context: ScoutCommandContext, args: 
   if (!args.length || args.some(arg => ["--help", "-h", "help"].includes(arg))) { context.output.writeText(VERCEL_BOARD_HELP); return; }
   const request = parseVercelBoardCommand(args, context.env);
   const call = async (method: "GET" | "POST", path: string, body?: Record<string, unknown>) => {
-    const response = await fetch(new URL(path, resolveScoutBrokerUrl()), {
-      method, headers: { "content-type": "application/json" },
-      ...(body ? { body: JSON.stringify(body) } : {}),
-      signal: AbortSignal.timeout(request.kind === "connect" ? 90_000 : 30_000),
-    });
-    const payload = await response.json().catch(() => ({})) as Record<string, any>;
-    if (!response.ok) {
-      throw new ScoutCliError([payload.message ?? payload.error ?? `Broker returned HTTP ${response.status}`, ...(payload.fix ? [`Fix: ${payload.fix}`] : [])].join("\n"));
+    const baseUrl = context.env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl();
+    const socketPath = context.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || resolveBrokerSocketPathForBaseUrl(baseUrl);
+    try {
+      return await requestScoutBrokerJson<Record<string, any>>(baseUrl, path, {
+        method, socketPath,
+        ...(body ? { body } : {}),
+        signal: AbortSignal.timeout(request.kind === "connect" ? 90_000 : 30_000),
+      }) ?? {};
+    } catch (error) {
+      if (!(error instanceof ScoutBrokerHttpError)) {
+        throw new ScoutCliError(`Could not reach the Scout broker at ${baseUrl}${socketPath ? ` or ${socketPath}` : ""}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      let payload: Record<string, any> = {};
+      try { payload = JSON.parse(error.body) ?? {}; } catch {}
+      throw new ScoutCliError([payload.message ?? payload.error ?? `Broker returned HTTP ${error.status}`, ...(payload.fix ? [`Fix: ${payload.fix}`] : [])].join("\n"));
     }
-    return payload;
   };
   if (request.kind === "dispatcher-set") {
     let dispatch: VercelBoardDispatchConfig;
