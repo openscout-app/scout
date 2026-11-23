@@ -159,8 +159,16 @@ test('HTTP asks route Antigravity aliases to the requested project or profile wi
   expect(f.calls.filter(call => call.url.pathname === '/v1/deliver')).toHaveLength(2);
   await expect(f.adapter.call('ask', { body: 'work', role: 'worker' })).rejects.toThrow('crew.json role bindings are host-local');
   await expect(f.adapter.call('ask', { body: 'work', role: 'worker', projectPath: '/chosen' })).rejects.toThrow('crew.json role bindings are host-local');
-  await f.adapter.call('ask', { body: 'work', role: 'worker', runtime: 'agy' });
+  await f.adapter.call('ask', { body: 'work', role: 'worker', runtime: 'agy', skill: 'review' });
+  expect(f.calls.at(-1)?.body.task.skill).toBe('review');
   expect(f.calls.filter(call => call.url.pathname === '/v1/deliver')).toHaveLength(3);
+});
+
+test('HTTP operator ask forwards the render under review', async () => {
+  const f = fixture();
+  const subject = { kind: 'show', itemId: 'e'.repeat(64), showId: '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0' };
+  await f.adapter.call('ask', { operator: true, body: 'Use this render?', subject });
+  expect(f.calls.at(-1)?.body.task).toMatchObject({ operator: true, subject });
 });
 
 test('HTTP ask preserves the caller traceparent without asserting origin authority', async () => {
