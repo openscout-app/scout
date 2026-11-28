@@ -99,15 +99,17 @@ it. That behavior is the worked example at the end of this spec.
 A point a harness does not offer stays empty for that harness. That moment's
 function simply never runs for that harness.
 
-Antigravity treats a `PreToolUse` hook that returns no decision as a denial.
-So the lifecycle wrapper is never installed on Antigravity's `PreToolUse`.
-Its existing `openscout` permission entry already runs there and returns a
-decision. That entry also posts the raw input to `/v1/lifecycle/raw`, in the
-background and after it has its decision, so the lifecycle work can never
-change or delay that decision. The `openscout-lifecycle` entry covers only
-`PostToolUse` and `Stop`. Each adapter states, for each point, whether a silent
-hook is safe there, and `scout hooks apply` refuses to install the wrapper
-where it is not.
+Antigravity treats a `PreToolUse` hook that returns no decision as a denial,
+and expects JSON back on every point. So the silent wrapper is never installed
+for Antigravity. Scout's existing `openscout` permission entry already runs on
+`PreToolUse`, `PostToolUse` and `Stop` and answers each one. That entry is
+Antigravity's lifecycle spoke: it also posts the raw input to
+`/v1/lifecycle/raw`. The post never holds up the answer, and after answering
+the hook waits at most 300 ms for it before it exits. A failed or slow post
+changes nothing Antigravity sees. Antigravity's points show as "through the
+permission entry" in `scout hooks status`. Each adapter states, for each point,
+whether a silent hook is safe there, and `scout hooks apply` refuses to install
+the wrapper where it is not.
 
 ## Design
 

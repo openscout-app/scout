@@ -72,7 +72,8 @@ This is the part the spec designs.
 
 - Each harness gets the same small hook script on every hook point it offers.
   The script posts the harness's raw input to the broker's local socket and
-  exits.
+  exits. Where a harness needs an answer from its hooks, as Antigravity does,
+  the hook that already answers carries the input instead.
 - The broker runs that harness's adapter, then the dispatcher, then the
   moment.
 - For a session Scout launched, the broker already sees the moment, for
