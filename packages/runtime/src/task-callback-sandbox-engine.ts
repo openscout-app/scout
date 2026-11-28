@@ -185,6 +185,7 @@ export async function runInQuickJS(input: {
     enter();
     const argument = toGuest(context, input.data);
     const scoutObject = context.newObject();
+    const scoutNamespaces = new Map<string, QuickJSHandle>();
     for (const [name, fn] of Object.entries(input.scout)) {
       const handle = context.newFunction(name, (...argHandles) => {
         if (++hostCallCount > limits.hostCalls) {
@@ -229,9 +230,23 @@ export async function runInQuickJS(input: {
         inFlight.add(call);
         return deferred.handle;
       });
-      context.setProp(scoutObject, name, handle);
+      const dot = name.indexOf(".");
+      if (dot > 0 && dot < name.length - 1) {
+        const ns = name.slice(0, dot);
+        const leaf = name.slice(dot + 1);
+        let nsHandle = scoutNamespaces.get(ns);
+        if (!nsHandle) {
+          nsHandle = context.newObject();
+          context.setProp(scoutObject, ns, nsHandle);
+          scoutNamespaces.set(ns, nsHandle);
+        }
+        context.setProp(nsHandle, leaf, handle);
+      } else {
+        context.setProp(scoutObject, name, handle);
+      }
       handle.dispose();
     }
+    for (const nsHandle of scoutNamespaces.values()) nsHandle.dispose();
     context.setProp(argument, "scout", scoutObject);
     scoutObject.dispose();
 

@@ -81,12 +81,12 @@ describe("relay-agent watchdog script", () => {
     const heartbeatPath = join(workDirectory, "broker-heartbeat.json");
     writeFileSync(heartbeatPath, "{}\n");
 
-    const proc = Bun.spawn(["bash", launchScript({ heartbeatPath, graceMs: 3_000, pollSeconds: 1 })], {
+    const proc = Bun.spawn(["bash", launchScript({ heartbeatPath, graceMs: 1_000, pollSeconds: 1 })], {
       stdout: "ignore",
       stderr: "ignore",
     });
 
-    // Keep the heartbeat fresh for longer than the grace window.
+    // Keep the heartbeat fresh for longer than the 1s grace window.
     const refresher = setInterval(() => {
       try {
         const now = Date.now() / 1000;
@@ -94,10 +94,10 @@ describe("relay-agent watchdog script", () => {
       } catch {
         // File removed at the end of the test.
       }
-    }, 500);
+    }, 250);
 
     try {
-      expect(await exitedWithin(proc, 5_000)).toBe(false);
+      expect(await exitedWithin(proc, 1_600)).toBe(false);
     } finally {
       clearInterval(refresher);
     }

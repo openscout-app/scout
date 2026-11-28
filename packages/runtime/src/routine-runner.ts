@@ -31,6 +31,11 @@ export class RoutineError extends Error {
 
 export type RoutinePostInput = { routine: DurableAction; text: string; links?: ScoutPostLink[] };
 
+export interface RoutineDeskHooks {
+  callout(input: { routine: DurableAction; payload: Record<string, unknown> }): Promise<unknown>;
+  looseEnd(input: { routine: DurableAction; payload: Record<string, unknown> }): Promise<unknown>;
+}
+
 export interface RoutineRunnerDeps {
   nodeId: string;
   listActions(): Iterable<DurableAction>;
@@ -41,6 +46,8 @@ export interface RoutineRunnerDeps {
     applyRuntime: (entries: BrokerJournalEntry[]) => Promise<void>,
   ) => Promise<unknown>;
   post(input: RoutinePostInput): Promise<{ id: string }>;
+  /** Optional Desk conduit hooks (`scout.desk.callout` / `scout.desk.looseEnd`). */
+  desk?: RoutineDeskHooks;
   /** Read-only facts about the runtime, passed to the module as `data.runtime`. */
   facts?(): Record<string, unknown>;
   runCode?: (input: { code: string; data: Record<string, unknown>; scout: Record<string, SandboxFunction> }) => Promise<SandboxRun>;
@@ -223,6 +230,20 @@ export class RoutineRunner {
         posts.push(created.id);
         return { id: created.id };
       };
+      const scoutFunctions: Record<string, SandboxFunction> = { post };
+      if (this.deps.desk) {
+        const deskHooks = this.deps.desk;
+        scoutFunctions["desk.callout"] = async (arg) => {
+          const payload = (typeof arg === "string" ? { text: arg } : arg) as Record<string, unknown> | null;
+          if (!payload || typeof payload !== "object") throw new Error("scout.desk.callout takes a string or { text, tone?, ttlMs?, speak?, action?, clear? }");
+          return deskHooks.callout({ routine: leased, payload });
+        };
+        scoutFunctions["desk.looseEnd"] = async (arg) => {
+          const payload = arg as Record<string, unknown> | null;
+          if (!payload || typeof payload !== "object") throw new Error("scout.desk.looseEnd takes { key, title?, subtitle?, project?, url?, cleared? }");
+          return deskHooks.looseEnd({ routine: leased, payload });
+        };
+      }
       const lastFired = metadata.lastRun as ScoutRoutineRun | undefined;
       const runCode = this.deps.runCode ?? runSandboxedFunction;
       const result = await runCode({
@@ -235,7 +256,7 @@ export class RoutineRunner {
           },
           runtime: this.deps.facts?.() ?? {},
         },
-        scout: { post },
+        scout: scoutFunctions,
       }).catch((error: unknown): SandboxRun => ({ ok: false, error: error instanceof Error ? error.message : String(error), logs: [] }));
       const completedAt = this.now();
       const lastRun: ScoutRoutineRun = {

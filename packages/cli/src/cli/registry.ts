@@ -61,6 +61,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
 
   { name: "show", summary: "Show a screenshot, recording, or finished file on the project canvas" },
   { name: "post", summary: "Post a short update, with an optional file or links, to the operator's Feed" },
+  { name: "desk", summary: "Publish callouts and loose ends or run local routines for the Desk" },
   { name: "alias", summary: "Manage scoped broker-owned route aliases" },
   { name: "roster", summary: "Roster codes (OS-003): list, set project codes, import, resolve" },
   { name: "wait", summary: "Wait for a task by invocation, flight, message, or ref" },
