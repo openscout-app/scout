@@ -8,8 +8,18 @@ export function antigravityAdapter(nodeId: string): LifecycleAdapter {
     points: { toolBefore: "PreToolUse", toolAfter: "PostToolUse", turnEnd: "Stop" },
     toEvent(point, input) {
       const raw = record(input);
-      if (!raw || ((point === "toolBefore" || point === "toolAfter") && !tools.has(string(raw.tool_name) ?? ""))) return null;
-      return event("antigravity", point, raw, nodeId);
+      if (!raw) return null;
+      const call = record(raw.toolCall);
+      const toolName = string(call?.name)?.trim().toLowerCase();
+      if ((point === "toolBefore" || point === "toolAfter") && (!toolName || !tools.has(toolName))) return null;
+      return event("antigravity", point, {
+        session_id: raw.conversationId,
+        cwd: raw.cwd,
+        tool_name: toolName,
+        tool_input: call?.args,
+        tool_error: raw.error ?? call?.error,
+        last_assistant_message: raw.lastAssistantMessage,
+      }, nodeId);
     },
   };
 }

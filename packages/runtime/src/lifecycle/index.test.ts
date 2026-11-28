@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { lifecyclePoints, lifecycleTail, onLifecycle, type LifecycleEvent } from "./index.js";
+import { lifecycleLastEvent, lifecyclePoints, lifecycleTail, onLifecycle, type LifecycleEvent } from "./index.js";
 
 function event(id: number, point: LifecycleEvent["point"]): LifecycleEvent {
   return { id: `lce-${id}`, point, at: id, harness: "claude", nodeId: "node", sessionId: "session", payload: {} };
@@ -12,6 +12,8 @@ describe("lifecycle dispatch", () => {
     expect(tail).toHaveLength(1_000);
     expect(tail[0]?.id).toBe("lce-10");
     expect(tail.at(-1)?.id).toBe("lce-1009");
+    expect(lifecycleLastEvent("claude", "sessionStart")).toBe(1008);
+    expect(lifecycleLastEvent("antigravity", "sessionStart")).toBeNull();
   });
 });
 

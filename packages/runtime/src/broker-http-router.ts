@@ -1,4 +1,4 @@
-import { onLifecycle, lifecycleTail, lifecycleErrors } from "./lifecycle/index.js";
+import { onLifecycle, lifecycleTail, lifecycleErrors, lifecycleLastEvent } from "./lifecycle/index.js";
 import { claudeAdapter } from "./lifecycle/adapters/claude.js";
 import { antigravityAdapter } from "./lifecycle/adapters/antigravity.js";
 import type { LifecyclePoint } from "./lifecycle/types.js";
@@ -977,7 +977,12 @@ export function createBrokerHttpRouter(
       };
       if (method === "GET") {
         const harness = parseHarness(url.searchParams.get("harness"));
-        json(response, 200, { hooks: harness ? await hooks.status(harness) : await hooks.status(), lifecycleErrors: lifecycleErrors().filter(error => !harness || error.harness === harness) });
+        const adapters = [claudeAdapter(nodeId), antigravityAdapter(nodeId)].filter(adapter => !harness || adapter.harness === harness);
+        const lifecycle = adapters.flatMap(adapter => Object.entries(adapter.points).map(([point, hook]) => ({
+          harness: adapter.harness, point, hook,
+          lastEventAt: lifecycleLastEvent(adapter.harness, point as LifecyclePoint),
+        })));
+        json(response, 200, { hooks: harness ? await hooks.status(harness) : await hooks.status(), lifecycle, lifecycleErrors: lifecycleErrors().filter(error => !harness || error.harness === harness) });
       } else {
         const body = await readRequestBody<{ harness?: unknown }>(request, { maxBytes: 1024 });
         const harness = parseHarness(body?.harness);

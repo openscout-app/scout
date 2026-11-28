@@ -2809,8 +2809,10 @@ test("local lifecycle raw events reach the in-memory tail", async () => {
   const path = "/v1/lifecycle/raw?harness=claude&point=UserPromptSubmit";
   expect((await requestRouter(h, "POST", path, { body: input })).response.status).toBe(204);
   await Bun.sleep(10);
+  expect((await requestRouter(h, "POST", "/v1/lifecycle/raw?harness=antigravity&point=PreToolUse", { body: { conversationId: "antigravity-session", toolCall: { name: "read_file", args: { path: "foo" } } } })).response.status).toBe(204);
+  await Bun.sleep(10);
   const tail = await requestRouter(h, "GET", "/v1/lifecycle/tail");
-  expect(tail.body).toMatchObject({ events: expect.arrayContaining([expect.objectContaining({ sessionId: "lifecycle-test", point: "promptSubmit", payload: { text: "hello" } })]) });
+  expect(tail.body).toMatchObject({ events: expect.arrayContaining([expect.objectContaining({ sessionId: "lifecycle-test", point: "promptSubmit", payload: { text: "hello" } }), expect.objectContaining({ sessionId: "antigravity-session", harness: "antigravity", point: "toolBefore", payload: expect.objectContaining({ tool: "read_file" }) })]) });
   expect((await requestRouter(h, "POST", "/v1/lifecycle/raw?harness=codex&point=Stop", { body: input })).response.status).toBe(204);
   expect((await requestRouter(h, "POST", path, { rawBody: "{invalid" })).response.status).toBe(204);
   await Bun.sleep(10);
@@ -2818,7 +2820,7 @@ test("local lifecycle raw events reach the in-memory tail", async () => {
   expect(afterInvalid.body).toMatchObject({ events: expect.arrayContaining([expect.objectContaining({ point: "promptSubmit", errors: expect.arrayContaining([expect.objectContaining({ layer: "adapter" })]) })]) });
   h.deps.harnessHooks = { status: async () => [], apply: async () => { throw new Error(); }, remove: async () => { throw new Error(); } } as NonNullable<BrokerHttpRouterDeps["harnessHooks"]>;
   const status = await requestRouter(h, "GET", "/v1/hooks");
-  expect(status.body).toMatchObject({ lifecycleErrors: expect.arrayContaining([expect.objectContaining({ harness: "claude", point: "promptSubmit", layer: "adapter", count: 1 })]) });
+  expect(status.body).toMatchObject({ lifecycle: expect.arrayContaining([expect.objectContaining({ harness: "claude", point: "promptSubmit", hook: "UserPromptSubmit", lastEventAt: expect.any(Number) }), expect.objectContaining({ harness: "antigravity", point: "toolBefore", hook: "PreToolUse", lastEventAt: expect.any(Number) })]), lifecycleErrors: expect.arrayContaining([expect.objectContaining({ harness: "claude", point: "promptSubmit", layer: "adapter", count: 1 })]) });
   expect((await requestRouter(h, "POST", path, { body: input, transportContext: { transport: "remote" } })).response.status).toBe(403);
   expect((await requestRouter(h, "GET", "/v1/lifecycle/tail", { headers: { origin: "http://example.test" } })).response.status).toBe(403);
 });

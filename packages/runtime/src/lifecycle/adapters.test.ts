@@ -13,8 +13,9 @@ describe("lifecycle adapters", () => {
   });
   test("Antigravity filters tool events and Scout includes task identity", () => {
     const adapter = antigravityAdapter("node");
-    expect(adapter.toEvent("toolBefore", { session_id: "s", tool_name: "other" })).toBeNull();
-    expect(adapter.toEvent("toolBefore", { session_id: "s", tool_name: "read_file" })?.harness).toBe("antigravity");
+    expect(adapter.toEvent("toolBefore", { conversationId: "s", toolCall: { name: "other" } })).toBeNull();
+    expect(adapter.toEvent("toolBefore", { conversationId: "s", toolCall: { name: "read_file", args: { path: "a" } } })?.harness).toBe("antigravity");
+    expect(adapter.toEvent("turnEnd", { conversationId: "s", lastAssistantMessage: "done" })).toMatchObject({ sessionId: "s", payload: { reply: "done" } });
     expect(scoutAdapter("node").toEvent("turnEnd", { session_id: "s", task_id: "t", flight_id: "f" })).toMatchObject({ taskId: "t", flightId: "f" });
   });
 });

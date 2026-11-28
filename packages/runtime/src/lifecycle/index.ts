@@ -7,6 +7,7 @@ export type LifecycleRecord = LifecycleEvent & { errors: LifecycleError[] };
 export type LifecycleErrorSummary = { harness: LifecycleHarness; point: LifecyclePoint; layer: string; count: number; last: LifecycleError };
 export type Behavior = { name: string; run: (event: LifecycleEvent) => Promise<void> };
 const events: LifecycleRecord[] = [];
+const lastEvents = new Map<string, number>();
 const summaries = new Map<string, LifecycleErrorSummary>();
 const logs = new Map<string, { at: number; suppressed: number }>();
 function report(event: LifecycleRecord, layer: string, error: unknown): void {
@@ -23,6 +24,7 @@ function report(event: LifecycleRecord, layer: string, error: unknown): void {
 }
 function retain(event: LifecycleEvent): LifecycleRecord {
   const entry = { ...event, errors: [] as LifecycleError[] };
+  lastEvents.set(JSON.stringify([event.harness, event.point]), event.at);
   events.push(entry);
   if (events.length > 1_000) events.shift();
   return entry;
@@ -67,3 +69,8 @@ export async function onLifecycle(input: LifecycleEvent | { adapter: LifecycleAd
 }
 export function lifecycleTail(): readonly LifecycleRecord[] { return events.slice(); }
 export function lifecycleErrors(): LifecycleErrorSummary[] { return [...summaries.values()]; }
+
+/** Last observation is retained even when the bounded event tail rolls over. */
+export function lifecycleLastEvent(harness: LifecycleHarness, point: LifecyclePoint): number | null {
+  return lastEvents.get(JSON.stringify([harness, point])) ?? null;
+}
