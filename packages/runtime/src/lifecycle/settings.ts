@@ -1,10 +1,9 @@
 import { createScanner, findNodeAtLocation, getNodeValue, parseTree, SyntaxKind, type Node, type ParseError } from "jsonc-parser";
 import { claudeAdapter } from "./adapters/claude.js";
-import { antigravityAdapter } from "./adapters/antigravity.js";
-import { shellQuote } from "../harness-hooks.js";
 import type { LifecycleAdapter, LifecyclePoint } from "./types.js";
 
-export type SettingsHarness = "claude" | "antigravity";
+/** Only Claude Code takes the lifecycle wrapper; Antigravity forwards from its permission entry. */
+export type SettingsHarness = "claude";
 const marker = (name: string) => '"\\u' + name.charCodeAt(0).toString(16).padStart(4, "0") + name.slice(1) + '"';
 function tree(text: string): Node {
   const errors: ParseError[] = [];
@@ -49,7 +48,31 @@ function generatedKey(text: string, property: Node): boolean {
   const key = property.children?.[0];
   return Boolean(key && text.slice(key.offset, key.offset + key.length).startsWith('"\\u'));
 }
-function hookCommand(wrapper: string, harness: SettingsHarness, point: string): string { return shellQuote(wrapper) + " " + harness + " " + point; }
+function shellQuote(value: string): string { return "'" + value.replace(/'/g, "'\\''") + "'"; }
+export function lifecycleHookCommand(wrapper: string, harness: SettingsHarness, point: string): string { return shellQuote(wrapper) + " " + harness + " " + point; }
+const hookCommand = lifecycleHookCommand;
+
+/** Scout lifecycle commands in Claude settings, by Claude hook point. */
+export function lifecycleSettingsCommands(text: string): Record<string, string[]> {
+  const root = tree(text);
+  const out: Record<string, string[]> = {};
+  const hooks = findNodeAtLocation(root, ["hooks"]);
+  if (!hooks || hooks.type !== "object") return out;
+  for (const property of hooks.children ?? []) {
+    const name = getNodeValue(property.children![0]!) as string;
+    const value = getNodeValue(property.children![1]!) as unknown;
+    if (!Array.isArray(value)) continue;
+    for (const group of value) {
+      const handlers = group && typeof group === "object" ? (group as { hooks?: unknown }).hooks : undefined;
+      if (!Array.isArray(handlers)) continue;
+      for (const handler of handlers) {
+        const command = handler && typeof handler === "object" ? (handler as { command?: unknown }).command : undefined;
+        if (typeof command === "string" && command.includes("openscout-lifecycle.sh")) (out[name] ??= []).push(command);
+      }
+    }
+  }
+  return out;
+}
 
 /** A non-silent hook must use its harness-specific path, never the wrapper. */
 export function assertSilentHookSafe(adapter: LifecycleAdapter, point: LifecyclePoint): void {
@@ -59,32 +82,6 @@ export function assertSilentHookSafe(adapter: LifecycleAdapter, point: Lifecycle
 /** Add only lifecycle-owned fragments; no other source bytes are rewritten. */
 export function applyLifecycleSettings(text: string, harness: SettingsHarness, wrapper: string): string {
   tree(text);
-  if (harness === "antigravity") {
-    const path = ["openscout-lifecycle"];
-    const adapter = antigravityAdapter("");
-    if (!Object.values(adapter.silentSafe).some(Boolean)) return text;
-    if (!nodeAt(text, path)) text = insert(text, tree(text), marker("openscout-lifecycle") + ":{}");
-    if (nodeAt(text, path)?.type !== "object") throw new Error("Antigravity lifecycle entry must be an object");
-    for (const [lifecyclePoint, point] of Object.entries(adapter.points)) {
-      if (!point || adapter.silentSafe[lifecyclePoint as LifecyclePoint] !== true) continue;
-      assertSilentHookSafe(adapter, lifecyclePoint as LifecyclePoint);
-      let list = nodeAt(text, [...path, point]);
-      if (!list) {
-        text = insert(text, nodeAt(text, path)!, marker(point) + ":[]");
-        list = nodeAt(text, [...path, point]);
-      }
-      if (!list || list.type !== "array") throw new Error("Antigravity " + point + " hooks must be an array");
-      const hasOurs = list.children?.some(child => {
-        const value = getNodeValue(child) as { command?: unknown } | undefined;
-        return (typeof value?.command === "string" && value.command.includes("openscout-lifecycle.sh")) || ownCommand(value);
-      });
-      if (hasOurs) continue;
-      const hook = { type: "command", command: hookCommand(wrapper, harness, point), timeout: 10 };
-      const value = point === "Stop" ? hook : { matcher: "ask_question|run_command|write_file|edit_file|read_file", hooks: [hook] };
-      text = insert(text, list, JSON.stringify(value));
-    }
-    return text;
-  }
   if (!nodeAt(text, ["hooks"])) text = insert(text, tree(text), marker("hooks") + ":{}");
   const hooks = nodeAt(text, ["hooks"]);
   if (!hooks || hooks.type !== "object") throw new Error("Claude hooks must be an object");
@@ -108,42 +105,6 @@ export function applyLifecycleSettings(text: string, harness: SettingsHarness, w
 /** Remove only lifecycle entries, keeping comments and changes made after apply. */
 export function removeLifecycleSettings(text: string, harness: SettingsHarness): string {
   tree(text);
-  if (harness === "antigravity") {
-    const path = ["openscout-lifecycle"];
-    const entry = nodeAt(text, path);
-    if (!entry || entry.type !== "object") return text;
-    const isOwned = (node: Node): boolean => {
-      const value = getNodeValue(node) as { command?: unknown } | undefined;
-      return typeof value?.command === "string" && value.command.includes("openscout-lifecycle.sh");
-    };
-    for (const point of Object.values(antigravityAdapter("").points)) {
-      if (!point) continue;
-      for (;;) {
-        const list = nodeAt(text, [...path, point]);
-        if (!list || list.type !== "array") break;
-        const direct = list.children?.find(isOwned);
-        if (direct) { text = removeNode(text, direct); continue; }
-        const group = list.children?.find(child => child.type === "object" && child.children?.some(prop => {
-          if (getNodeValue(prop.children![0]!) !== "hooks") return false;
-          return prop.children?.[1]?.children?.some(isOwned) ?? false;
-        }));
-        if (!group) break;
-        const handlers = findNodeAtLocation(group, ["hooks"]);
-        const owned = handlers?.children?.find(isOwned);
-        if (!owned) break;
-        if (handlers?.children?.length === 1 && group.children?.every(prop => ["matcher", "hooks"].includes(getNodeValue(prop.children![0]!)))) text = removeNode(text, group);
-        else text = removeNode(text, owned);
-      }
-      const parent = nodeAt(text, path);
-      const property = parent?.children?.find(item => getNodeValue(item.children![0]!) === point);
-      const value = property?.children?.[1];
-      if (property && value?.type === "array" && !value.children?.length && generatedKey(text, property)) text = removeNode(text, property);
-    }
-    const root = tree(text);
-    const property = root.children?.find(item => getNodeValue(item.children![0]!) === "openscout-lifecycle");
-    const value = property?.children?.[1];
-    return property && value?.type === "object" && !value.children?.length && generatedKey(text, property) ? removeNode(text, property) : text;
-  }
   for (const point of Object.values(claudeAdapter("").points)) {
     if (!point) continue;
     for (;;) {

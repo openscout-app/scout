@@ -23,6 +23,11 @@ export type LifecycleEvent = {
 export type LifecycleAdapter = {
   harness: LifecycleHarness;
   points: Partial<Record<LifecyclePoint, string>>;
+  /**
+   * How events reach Scout: Scout's lifecycle wrapper in the harness settings,
+   * an existing Scout hook that forwards its input, or the broker's own records.
+   */
+  install: "wrapper" | "permission-entry" | "broker";
   silentSafe: Partial<Record<LifecyclePoint, boolean>>;
   toEvent(point: LifecyclePoint, input: unknown): LifecycleEvent | null;
 };

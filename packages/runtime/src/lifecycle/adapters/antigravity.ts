@@ -6,7 +6,11 @@ export function antigravityAdapter(nodeId: string): LifecycleAdapter {
   return {
     harness: "antigravity",
     points: { toolBefore: "PreToolUse", toolAfter: "PostToolUse", turnEnd: "Stop" },
-    // Docs specify JSON output for both points; silence has not been established safe.
+    // Antigravity needs a decision on PreToolUse and JSON on every point, so the
+    // silent wrapper is never installed. Scout's existing `openscout` permission
+    // entry already runs on all three points, answers correctly, and forwards
+    // its raw input to /v1/lifecycle/raw.
+    install: "permission-entry",
     silentSafe: { toolBefore: false, toolAfter: false, turnEnd: false },
     toEvent(point, input) {
       const raw = record(input);

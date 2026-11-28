@@ -5,6 +5,7 @@ export function scoutAdapter(nodeId: string): LifecycleAdapter {
   return {
     harness: "scout",
     points: { sessionStart: "sessionStart", promptSubmit: "promptSubmit", turnEnd: "turnEnd", sessionEnd: "sessionEnd" },
+    install: "broker",
     silentSafe: { sessionStart: false, promptSubmit: false, turnEnd: false, sessionEnd: false },
     toEvent(point: LifecyclePoint, input: unknown) {
       const raw = record(input);

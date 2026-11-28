@@ -1,4 +1,4 @@
-import { onLifecycle, lifecycleTail, lifecycleErrors, lifecycleLastEvent } from "./lifecycle/index.js";
+import { onLifecycle, lifecycleTail, lifecycleErrors } from "./lifecycle/index.js";
 import { claudeAdapter } from "./lifecycle/adapters/claude.js";
 import { antigravityAdapter } from "./lifecycle/adapters/antigravity.js";
 import type { LifecyclePoint } from "./lifecycle/types.js";
@@ -338,7 +338,7 @@ export type BrokerHttpRouterDeps = {
   /** Tool output from a post-tool hook: hijack text raises the session's suspicion. It never decides anything. */
   toolOutput?: (input: { harness: string; sessionId: string; cwd: string; toolName?: string; output: string }) => { suspicious: string | null };
   /** Scout's entries in harness settings: `scout hooks` reads, applies and removes them. */
-  harnessHooks?: Pick<HarnessHooks, "status" | "apply" | "remove">;
+  harnessHooks?: Pick<HarnessHooks, "status" | "apply" | "remove" | "lifecycleStatus">;
   journal: BrokerHttpJournal;
   knownInvocations: Map<string, InvocationRequest>;
   brokerService: ActiveScoutBrokerService;
@@ -948,16 +948,15 @@ export function createBrokerHttpRouter(
     const harness = url.searchParams.get("harness"), rawPoint = url.searchParams.get("point");
     const adapter = harness === "claude" ? claudeAdapter(nodeId) : harness === "antigravity" ? antigravityAdapter(nodeId) : null;
     const point = adapter && (Object.entries(adapter.points).find(([key, value]) => key === rawPoint || value === rawPoint)?.[0] as LifecyclePoint | undefined);
-    response.writeHead(204); response.end();
+    // Read the whole body before answering: a response that ends first can discard it.
+    // Whatever happens, the hook gets 204 and the dispatch runs after the reply.
+    let input: unknown = null, inputError: unknown;
+    try { input = await readRequestBody<unknown>(request, { maxBytes: 1024 * 1024 }); } catch (error) { inputError = error; }
+    try { response.writeHead(204); response.end(); } catch { /* the hook already left */ }
     if (adapter && point) {
-      void (async () => {
-        try {
-          const input = await readRequestBody<unknown>(request, { maxBytes: 1024 * 1024 });
-          await onLifecycle({ adapter, point, input, nodeId });
-        } catch (error) { await onLifecycle({ adapter, point, input: null, inputError: error, nodeId }); }
-      })().catch(error => { try { console.error("[lifecycle] ingress failure", error); } catch { /* ignore */ } });
+      void onLifecycle({ adapter, point, input, nodeId, ...(inputError !== undefined ? { inputError } : {}) })
+        .catch(error => { try { console.error("[lifecycle] ingress failure", error); } catch { /* ignore */ } });
     }
-
     return;
   }
   if ((method === "GET" && url.pathname === "/v1/hooks")
@@ -977,18 +976,18 @@ export function createBrokerHttpRouter(
       };
       if (method === "GET") {
         const harness = parseHarness(url.searchParams.get("harness"));
-        const adapters = [claudeAdapter(nodeId), antigravityAdapter(nodeId)].filter(adapter => !harness || adapter.harness === harness);
-        const lifecycle = adapters.flatMap(adapter => Object.entries(adapter.points).map(([point, hook]) => ({
-          harness: adapter.harness, point, hook, silentSafe: adapter.silentSafe[point as LifecyclePoint] === true,
-          lastEventAt: lifecycleLastEvent(adapter.harness, point as LifecyclePoint),
-        })));
-        json(response, 200, { hooks: harness ? await hooks.status(harness) : await hooks.status(), lifecycle, lifecycleErrors: lifecycleErrors().filter(error => !harness || error.harness === harness) });
+        json(response, 200, {
+          hooks: harness ? await hooks.status(harness) : await hooks.status(),
+          lifecycle: await hooks.lifecycleStatus(harness),
+          lifecycleErrors: lifecycleErrors().filter(error => !harness || error.harness === harness),
+        });
       } else {
-        const body = await readRequestBody<{ harness?: unknown }>(request, { maxBytes: 1024 });
+        const body = await readRequestBody<{ harness?: unknown; dryRun?: unknown }>(request, { maxBytes: 1024 });
         const harness = parseHarness(body?.harness);
+        const options = { dryRun: body?.dryRun === true };
         json(response, 200, url.pathname.endsWith("/apply")
-          ? (harness ? await hooks.apply(harness) : await hooks.apply())
-          : (harness ? await hooks.remove(harness) : await hooks.remove()));
+          ? await hooks.apply(harness, options)
+          : await hooks.remove(harness, options));
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

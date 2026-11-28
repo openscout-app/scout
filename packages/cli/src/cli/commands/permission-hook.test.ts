@@ -93,6 +93,29 @@ test("passes transcript_path to the runtime without interpreting it", async () =
 });
 
 describe("scout permission-hook antigravity", () => {
+  test("forwards the raw input to the lifecycle route without delaying or changing the answer", async () => {
+    const out: string[] = [];
+    const sent: Array<[string, string]> = [];
+    const raw = JSON.stringify({ hookEventName: "PreToolUse", conversationId: "bad id" });
+    await handleAntigravityPermissionHook(raw, { write: (t) => out.push(t), forwardLifecycle: async (point, body) => { sent.push([point, body]); } });
+    expect(sent).toEqual([["PreToolUse", raw]]);
+    expect(out.map((line) => JSON.parse(line))).toEqual([{ decision: "ask" }]);
+
+    // A failing or hanging send is swallowed and capped; the answer is the same.
+    const started = Date.now();
+    await handleAntigravityPermissionHook(JSON.stringify({ hookEventName: "Stop", conversationId: "bad id" }), {
+      write: (t) => out.push(t), lifecycleWaitMs: 50, forwardLifecycle: () => new Promise(() => undefined),
+    });
+    await handleAntigravityPermissionHook(JSON.stringify({ hookEventName: "PostToolUse", conversationId: "bad id" }), {
+      write: (t) => out.push(t), forwardLifecycle: async () => { throw new Error("ECONNREFUSED"); },
+    });
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(out.slice(1).map((line) => JSON.parse(line))).toEqual([{}, {}]);
+    // Input that names no event is not sent.
+    await handleAntigravityPermissionHook("not json", { write: (t) => out.push(t), forwardLifecycle: async (point) => { sent.push([point, ""]); } });
+    expect(sent).toHaveLength(1);
+  });
+
   test("never answers PreToolUse without a decision, even for bad input", async () => {
     const out: string[] = [];
     const write = (t: string) => out.push(t);

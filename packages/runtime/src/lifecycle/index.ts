@@ -1,4 +1,6 @@
 import { moments } from "./moments.js";
+import { isScoutOwnedTurn } from "./scout-flights.js";
+export { scoutTurnDrops } from "./scout-flights.js";
 import type { LifecycleAdapter, LifecycleEvent, LifecycleHarness, LifecyclePoint } from "./types.js";
 export type { LifecycleAdapter, LifecycleEvent, LifecycleHarness, LifecyclePoint } from "./types.js";
 export { lifecyclePoints } from "./types.js";
@@ -61,6 +63,8 @@ export async function onLifecycle(input: LifecycleEvent | { adapter: LifecycleAd
         return;
       }
     } else event = input;
+    // A Scout-launched session's turn is reported once, by the broker's flight.
+    try { if (isScoutOwnedTurn(event)) return; } catch (error) { try { console.error("[lifecycle] dedup failure", error); } catch { /* ignore */ } }
     const entry = retain(event);
     try { await moments[event.point](entry); } catch (error) { report(entry, "moment", error); }
   } catch (error) {
