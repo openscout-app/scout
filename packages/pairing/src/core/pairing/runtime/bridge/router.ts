@@ -1687,6 +1687,41 @@ const mobileRouter = t.router({
       };
     }),
 
+  // Active Desk conduit snapshot (routine callouts + idempotent loose ends) for iPad Desk.
+  desk: protectedMobileProcedure
+    .query(async () => {
+      try {
+        const res = await fetch(`http://127.0.0.1:${resolveBrokerPort()}/v1/desk`, {
+          signal: AbortSignal.timeout(3_000),
+        });
+        if (!res.ok) return { callouts: [], looseEnds: [], updatedAt: 0 };
+        return await res.json() as {
+          callouts: unknown[];
+          looseEnds: unknown[];
+          updatedAt: number;
+        };
+      } catch {
+        return { callouts: [], looseEnds: [], updatedAt: 0 };
+      }
+    }),
+
+  // Clears a routine-published loose end on this host when dismissed from iPad Desk.
+  clearDeskLooseEnd: protectedMobileProcedure
+    .input(z.object({ key: z.string().min(1).max(200) }))
+    .mutation(async ({ input }) => {
+      const res = await fetch(`http://127.0.0.1:${resolveBrokerPort()}/v1/desk/loose-end`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ key: input.key, clear: true }),
+        signal: AbortSignal.timeout(3_000),
+      });
+      if (!res.ok) {
+        return { ok: false, removed: false };
+      }
+      const data = await res.json().catch(() => ({})) as { ok?: boolean; removed?: boolean };
+      return { ok: data.ok !== false, removed: data.removed === true };
+    }),
+
   // Reply to a harness session Scout did not start (one the phone saw in the
   // tail). The broker reserves a stable request receipt before live input;
   // only an explicit not-live result permits exact-session resume. Expected

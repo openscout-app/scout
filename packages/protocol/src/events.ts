@@ -145,7 +145,8 @@ export type MobileSignalKind =
   | "permission.resolved"
   | "permission.auto_allowed"
   | "agent.state"
-  | "post.published";
+  | "post.published"
+  | "desk.updated";
 
 /**
  * Live firehose signal fanned out over `control.events` to paired mobile/iPad
