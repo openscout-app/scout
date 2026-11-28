@@ -50,6 +50,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "session", summary: "Actions on a harness session" },
   { name: "statusline", summary: "Capture harness statusline metadata" },
   { name: "hub", summary: "Bring cloud agent sessions into this runtime through a sealed inbox (init/connect/status)" },
+  { name: "lifecycle", summary: "Show local lifecycle events" },
   { name: "hooks", summary: "Apply or remove Scout's hooks in harness settings (Claude Code and Antigravity)" },
   { name: "permission-hook", hidden: true, summary: "Harness permission and session-attention hook for Claude Code and Antigravity" },
   { name: "speak", hidden: true, summary: "Removed; use ask or reply" },

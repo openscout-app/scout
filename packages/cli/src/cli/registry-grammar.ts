@@ -64,6 +64,7 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
   "statusline": node("--delegate --no-delegate", { "claude": node() }),
   "permission-hook": node("", { "claude": node() }),
   "hub": node("--inbox= --label= --read-token= --write-token= --api-key-env= --base-url= --since-days=", { "status": node(), "init": node(), "connect": node("", { "claude-code": node(), "managed-agents": node() }), "disconnect": node("", { "claude-code": node(), "managed-agents": node() }), "collect": node() }),
+  "lifecycle": node("--json", { "tail": node() }),
   "hooks": node("--json", { "status": node(), "apply": node(), "remove": node() }),
   "speak": node("--alias-host= --alias-project= --as= --body-file= --channel= --context-root= --harness= --message-file= --ref= --speak --to= --wake"),
   "voice": node("--thread=", { "status": node(), "talk": node(), "mic": node("", { "on": node(), "off": node(), "toggle": node() }), "speakers": node("", { "on": node(), "off": node(), "toggle": node() }), "stop": node() }),

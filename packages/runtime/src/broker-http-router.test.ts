@@ -2802,3 +2802,15 @@ test("Board review routes serve only the verified operator on this machine, and 
   expect([...actions.values()].filter(action => action.kind === "manual_review")).toHaveLength(1);
   expect(asks).toHaveLength(1);
 });
+
+test("local lifecycle raw events reach the in-memory tail", async () => {
+  const h = createHarness();
+  const input = { session_id: "lifecycle-test", prompt: "hello" };
+  const path = "/v1/lifecycle/raw?harness=claude&point=UserPromptSubmit";
+  expect((await requestRouter(h, "POST", path, { body: input })).response.status).toBe(200);
+  const tail = await requestRouter(h, "GET", "/v1/lifecycle/tail");
+  expect(tail.body).toMatchObject({ events: expect.arrayContaining([expect.objectContaining({ sessionId: "lifecycle-test", point: "promptSubmit", payload: { text: "hello" } })]) });
+  expect((await requestRouter(h, "POST", "/v1/lifecycle/raw?harness=codex&point=Stop", { body: input })).response.status).toBe(400);
+  expect((await requestRouter(h, "POST", path, { body: input, transportContext: { transport: "remote" } })).response.status).toBe(403);
+  expect((await requestRouter(h, "GET", "/v1/lifecycle/tail", { headers: { origin: "http://example.test" } })).response.status).toBe(403);
+});

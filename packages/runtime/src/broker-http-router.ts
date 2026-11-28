@@ -1,3 +1,7 @@
+import { onLifecycle, lifecycleTail } from "./lifecycle/index.js";
+import { claudeAdapter } from "./lifecycle/adapters/claude.js";
+import { antigravityAdapter } from "./lifecycle/adapters/antigravity.js";
+import type { LifecyclePoint } from "./lifecycle/types.js";
 import { homedir } from "node:os";
 import { SkillLookupError } from "./skills.js";
 import { skillAsk, skillRunSchema, skillRunResult, targetSkills } from "./broker-skills.js";
@@ -933,6 +937,24 @@ export function createBrokerHttpRouter(
       if (error instanceof NativePermissionAskError) badRequest(response, error);
       else json(response, 500, { error: error instanceof Error ? error.message : String(error) });
     }
+    return;
+  }
+  if ((method === "POST" && url.pathname === "/v1/lifecycle/raw") || (method === "GET" && url.pathname === "/v1/lifecycle/tail")) {
+    if (request.transportContext?.transport === "remote" || request.transportContext?.guest || request.transportContext?.scoped
+      || request.headers.origin || request.headers["x-openscout-forwarded-node-id"]) {
+      json(response, 403, { error: "local_only" }); return;
+    }
+    if (method === "GET") { json(response, 200, { events: lifecycleTail() }); return; }
+    const harness = url.searchParams.get("harness"), rawPoint = url.searchParams.get("point");
+    const adapter = harness === "claude" ? claudeAdapter(nodeId) : harness === "antigravity" ? antigravityAdapter(nodeId) : null;
+    const point = adapter && (Object.entries(adapter.points).find(([key, value]) => key === rawPoint || value === rawPoint)?.[0] as LifecyclePoint | undefined);
+    if (!adapter || !point) { json(response, 400, { error: "unknown_harness_or_point" }); return; }
+    try {
+      const input = await readRequestBody<unknown>(request, { maxBytes: 1024 * 1024 });
+      const event = adapter.toEvent(point, input);
+      json(response, 200, {});
+      if (event) void onLifecycle(event).catch(error => console.error("[lifecycle] dispatch failed", error));
+    } catch { json(response, 400, { error: "invalid_lifecycle_input" }); }
     return;
   }
   if ((method === "GET" && url.pathname === "/v1/hooks")
