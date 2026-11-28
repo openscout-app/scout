@@ -3,6 +3,9 @@
 Status: proposal. Nothing in this spec is implemented. "Current behavior"
 describes `main` as of 2026-11-28 (e22da43d).
 
+The philosophy behind it, for local and cloud agents, is in
+[../lifecycle.md](../lifecycle.md).
+
 Scout installs one hook script into every lifecycle point of every harness it
 supports, once. From there, three layers:
 
@@ -342,6 +345,56 @@ the link as the reply's last line. Everywhere, the feed has the card.
 has its own spec. The point here is where the trigger lives: in one moment's
 function, the same for every harness.
 
+## Error handling
+
+Rule: every error is reported, then swallowed. Nothing in this design can block,
+fail or delay a harness turn. This holds at every layer.
+
+**The wrapper**
+
+- It always exits 0. It never exits 2, which Claude Code reads as "block this
+  tool call" on `PreToolUse`.
+- It writes nothing to stderr, and nothing to stdout except on a reply point.
+  Claude Code parses a hook's stdout as JSON, so stray output could change the
+  turn.
+- It uses no `set -e`. A missing `curl`, a missing socket or a bad path still
+  ends in `exit 0`.
+- On a reply point it prints only the broker's body, and only when the post
+  succeeds (`curl -f`). An error page is never printed.
+
+**The broker route**
+
+- `POST /v1/lifecycle/raw` answers at once on an ordinary point, with 204,
+  before any adapter or moment runs. It answers 204 even when the input cannot
+  be read.
+- On a reply point it answers within 500 ms, with lines or an empty body. Any
+  error on the way, in the adapter, a behavior or `toReply`, gives an empty
+  body.
+
+**Adapters, the dispatcher and moments**
+
+- `onLifecycle` wraps the adapter, the moment and each behavior in its own
+  `try`/`catch`. An error in one never reaches the layer above.
+- Each behavior has a time limit of 10 seconds. A behavior past its limit is
+  recorded as timed out, and the moment moves on.
+- A rejected promise counts as an error. No promise from a moment is left
+  unhandled.
+- Nothing in this module may throw into the broker. A bug here must never
+  restart or slow the broker.
+
+**How errors are reported**
+
+- Each caught error is attached to its event in the buffer, with the layer
+  (`adapter`, `moment`, `behavior:<name>` or `reply`), the message and the
+  time. `scout lifecycle tail` shows it.
+- `scout hooks status` shows the number of errors per harness, point and
+  behavior since the broker started, and the last error of each.
+- The broker log gets one line per error, at most one line per behavior per
+  minute, with a count of the lines it held back.
+- An error the broker never sees, such as the broker being down, cannot be
+  counted. `scout hooks status` shows the last event received per point, so
+  the gap is visible.
+
 ## Failure behavior
 
 | Failure | Behavior | Recovery |
@@ -377,10 +430,15 @@ function, the same for every harness.
 10. `scout hooks remove` removes every Scout entry and the wrapper script, and
     leaves non-Scout hooks in each settings file byte-for-byte unchanged.
     Apply followed by remove restores each settings file exactly.
-11. A Claude Code turn whose `turnEnd` behavior calls `say` ends with that line
+11. Errors are swallowed at every layer. With an adapter that throws, a
+    behavior that throws, a behavior that never settles and a broker that
+    returns 500, a Claude Code turn completes normally. The wrapper exits 0
+    with empty stdout and stderr in each case, and each error shows in
+    `scout lifecycle tail` and in `scout hooks status`.
+12. A Claude Code turn whose `turnEnd` behavior calls `say` ends with that line
     in the reply, written once. A turn where no behavior calls `say` ends
     exactly as it would without Scout.
-12. The same turn in Antigravity or Codex, and in a session Scout launched,
+13. The same turn in Antigravity or Codex, and in a session Scout launched,
     puts the link in the Home feed. In a session Scout launched, it is also a
     message in the task's thread.
 
