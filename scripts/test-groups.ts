@@ -48,6 +48,20 @@ const RELEASE_SCRIPT_TESTS = [
 const PAIRING_REPO_CHECKS = ["scripts/pairing-trust-owner-census.test.ts", "scripts/pairing-v1-closure.test.ts"];
 
 const pkgTest = (dir: string, script = "test") => [["bun", "run", "--cwd", dir, script]];
+/** The suite builds dist before these steps, so they skip their own rebuild (see package.json). */
+const DIST_BUILT = "OPENSCOUT_DIST_BUILT=1";
+
+/** Leading `KEY=value` tokens of a step are its environment, as in a shell. */
+export function stepCommand(step: string[]): { env: Record<string, string>; command: string[] } {
+  const env: Record<string, string> = {};
+  let i = 0;
+  for (; i < step.length; i++) {
+    const match = /^([A-Z_][A-Z0-9_]*)=(.*)$/.exec(step[i]!);
+    if (!match) break;
+    env[match[1]!] = match[2]!;
+  }
+  return { env, command: step.slice(i) };
+}
 
 /** In the order the full suite runs them. `test:unit:source` must list the same steps (see the test). */
 export const GROUPS: TestGroup[] = [
@@ -57,7 +71,7 @@ export const GROUPS: TestGroup[] = [
   { name: "protocol", summary: "@openscout/protocol", steps: pkgTest("packages/protocol"), package: "packages/protocol", always: true },
   { name: "agent-sessions", summary: "@openscout/agent-sessions", steps: pkgTest("packages/agent-sessions"), package: "packages/agent-sessions" },
   { name: "runtime", summary: "@openscout/runtime, scenarios included, live tests excluded", steps: pkgTest("packages/runtime"), package: "packages/runtime" },
-  { name: "pairing", summary: "@openscout/pairing (isolated)", steps: pkgTest("packages/pairing"), package: "packages/pairing" },
+  { name: "pairing", summary: "@openscout/pairing (isolated)", steps: [[DIST_BUILT, ...pkgTest("packages/pairing")[0]!]], package: "packages/pairing" },
   { name: "cli", summary: "CLI and MCP source tests", steps: pkgTest("packages/cli", "test:source"), package: "packages/cli" },
   { name: "session-trace", summary: "@openscout/session-trace", steps: pkgTest("packages/session-trace"), package: "packages/session-trace" },
   { name: "release-scripts", summary: "Release, bump, workflow, bundle and boundary script tests (Node)", steps: [["node", "--test", ...RELEASE_SCRIPT_TESTS]], always: true, entries: () => RELEASE_SCRIPT_TESTS },
@@ -66,7 +80,7 @@ export const GROUPS: TestGroup[] = [
   {
     name: "pairing-capsule",
     summary: "Pairing trust owner process, cutover and reclamation tests, controls and Node 24 compiled smokes",
-    steps: [["bun", "run", "test:pairing-capsule"]],
+    steps: [[DIST_BUILT, "bun", "run", "test:pairing-capsule"]],
     entries: () => [
       ...scriptFiles("test:pairing-capsule", "test:pairing-cutover:compiled"),
       // Spawned/read by the process tests and mutation controls, not imported.
@@ -329,10 +343,11 @@ async function run(names: string[], bail: boolean): Promise<number> {
     console.log(`\n[test-groups] ${name}: ${group.summary}`);
     for (const step of group.steps) {
       console.log(`$ ${step.join(" ")}`);
+      const { env, command } = stepCommand(step);
       try {
-        code = await Bun.spawn(step, { cwd: ROOT, stdin: "inherit", stdout: "inherit", stderr: "inherit" }).exited;
+        code = await Bun.spawn(command, { cwd: ROOT, env: { ...process.env, ...env }, stdin: "inherit", stdout: "inherit", stderr: "inherit" }).exited;
       } catch (error) {
-        console.error(`[test-groups] cannot start ${step[0]}: ${error}`);
+        console.error(`[test-groups] cannot start ${command[0]}: ${error}`);
         code = 1;
       }
       if (code !== 0) break;
