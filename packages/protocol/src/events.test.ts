@@ -73,6 +73,8 @@ function assertExhaustiveControlEvent(event: ControlEvent): string {
       return event.payload.dispatch.id;
     case "presence.updated":
       return event.payload.beat.agentId;
+    case "mobile.signal":
+      return event.payload.signal;
     default: {
       const _exhaustive: never = event;
       return _exhaustive;
@@ -366,9 +368,11 @@ describe("ephemeral control events", () => {
     },
   };
 
-  test("presence.updated is ephemeral", () => {
+  test("presence.updated and mobile.signal are ephemeral", () => {
     expect(isEphemeralControlEvent(presence)).toBe(true);
     expect(EPHEMERAL_CONTROL_EVENT_KINDS.has("presence.updated")).toBe(true);
+    expect(isEphemeralControlEvent({ kind: "mobile.signal" })).toBe(true);
+    expect(EPHEMERAL_CONTROL_EVENT_KINDS.has("mobile.signal")).toBe(true);
   });
 
   test("durable event kinds are not ephemeral", () => {
