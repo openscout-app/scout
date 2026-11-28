@@ -99,6 +99,30 @@ test("authenticated interrupted binding publication completes without creating t
  expect(readFileSync(join(path,"trusted-peers.owner.1.json"))).toEqual(journal);
 });
 
+test("explicit quiescent path rebind preserves host store identity and journal across directory moves",()=>{
+ const parent=dir(),oldPath=join(parent,"legacy-pairing"),newPath=join(parent,"unified-pairing");
+ mkdirSync(oldPath,{mode:0o700});
+ const h=host();
+ const legacy=new PairingTrustOwner(oldPath);
+ legacy.mutate(0,"grant",{type:"grant",peer});
+ const initial=bound(oldPath,h).bindToHost("initial-bind",{quiescent:true});
+ const journalBefore=readFileSync(join(oldPath,"trusted-peers.owner.1.json"));
+
+ renameSync(oldPath,newPath);
+ expect(()=>bound(newPath,h).read()).toThrow("host_binding_scope_mismatch");
+ expect(()=>bound(newPath,h).rebindHostPath("move-1",{quiescent:true,fromPath:join(parent,"wrong")})).toThrow("host_binding_scope_mismatch");
+ expect(()=>bound(newPath,host()).rebindHostPath("move-1",{quiescent:true,fromPath:oldPath})).toThrow("host_identity_mismatch");
+
+ const rebound=bound(newPath,h).rebindHostPath("move-1",{quiescent:true,fromPath:oldPath});
+ expect(rebound.storeId).toBe(initial.storeId);
+ expect(rebound.authorityId).toBe(initial.authorityId);
+ expect(rebound.migrationId).toBe("move-1");
+ expect(bound(newPath,h).rebindHostPath("move-1",{quiescent:true,fromPath:oldPath})).toEqual(rebound);
+ expect(()=>bound(newPath,h).rebindHostPath("move-2",{quiescent:true,fromPath:oldPath})).toThrow("host_binding_conflict");
+ expect(bound(newPath,h).read()).toEqual({revision:1,peers:[peer]});
+ expect(readFileSync(join(newPath,"trusted-peers.owner.1.json"))).toEqual(journalBefore);
+});
+
 test("a signing failure or orphan stage cannot publish an unbound generation",()=>{
  const path=dir(),h=host();
  writeFileSync(join(path,".pairing-host-binding-00000000-0000-4000-8000-000000000000.tmp"),"unfinished",{mode:0o600});
