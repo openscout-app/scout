@@ -23,5 +23,6 @@ export type LifecycleEvent = {
 export type LifecycleAdapter = {
   harness: LifecycleHarness;
   points: Partial<Record<LifecyclePoint, string>>;
+  silentSafe: Partial<Record<LifecyclePoint, boolean>>;
   toEvent(point: LifecyclePoint, input: unknown): LifecycleEvent | null;
 };

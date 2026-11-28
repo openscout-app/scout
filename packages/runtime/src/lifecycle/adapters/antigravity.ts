@@ -6,6 +6,8 @@ export function antigravityAdapter(nodeId: string): LifecycleAdapter {
   return {
     harness: "antigravity",
     points: { toolBefore: "PreToolUse", toolAfter: "PostToolUse", turnEnd: "Stop" },
+    // Docs specify JSON output for both points; silence has not been established safe.
+    silentSafe: { toolBefore: false, toolAfter: false, turnEnd: false },
     toEvent(point, input) {
       const raw = record(input);
       if (!raw) return null;

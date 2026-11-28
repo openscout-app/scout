@@ -141,7 +141,7 @@ export async function runHooksCommand(context: ScoutCommandContext, args: string
   }
   if (options.json) { context.output.writeText(JSON.stringify(result, null, 2)); return; }
   const errors = "lifecycleErrors" in result && Array.isArray(result.lifecycleErrors) ? result.lifecycleErrors as Array<{ harness: string; point: string; layer: string; count: number; last: { message: string; at: number } }> : [];
-  const points = "lifecycle" in result && Array.isArray(result.lifecycle) ? result.lifecycle as Array<{ harness: string; point: string; hook: string; lastEventAt: number | null }> : [];
+  const points = "lifecycle" in result && Array.isArray(result.lifecycle) ? result.lifecycle as Array<{ harness: string; point: string; hook: string; silentSafe: boolean; lastEventAt: number | null }> : [];
   const output = "action" in result ? renderHooksResult(result) : result.hooks.map(describeHook).join("\n");
-  context.output.writeText([output, ...points.map(point => point.harness + " " + point.hook + " (" + point.point + "): last event " + (point.lastEventAt === null ? "never" : new Date(point.lastEventAt).toISOString())), ...errors.map(error => error.harness + " " + error.point + " " + error.layer + ": " + error.count + " errors; last " + new Date(error.last.at).toISOString() + ": " + error.last.message)].filter(Boolean).join("\n"));
+  context.output.writeText([output, ...points.map(point => point.harness + " " + point.hook + " (" + point.point + ")" + (point.silentSafe ? "" : " [silent hook unsafe or unverified]") + ": last event " + (point.lastEventAt === null ? "never" : new Date(point.lastEventAt).toISOString())), ...errors.map(error => error.harness + " " + error.point + " " + error.layer + ": " + error.count + " errors; last " + new Date(error.last.at).toISOString() + ": " + error.last.message)].filter(Boolean).join("\n"));
 }

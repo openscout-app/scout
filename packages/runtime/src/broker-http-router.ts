@@ -979,7 +979,7 @@ export function createBrokerHttpRouter(
         const harness = parseHarness(url.searchParams.get("harness"));
         const adapters = [claudeAdapter(nodeId), antigravityAdapter(nodeId)].filter(adapter => !harness || adapter.harness === harness);
         const lifecycle = adapters.flatMap(adapter => Object.entries(adapter.points).map(([point, hook]) => ({
-          harness: adapter.harness, point, hook,
+          harness: adapter.harness, point, hook, silentSafe: adapter.silentSafe[point as LifecyclePoint] === true,
           lastEventAt: lifecycleLastEvent(adapter.harness, point as LifecyclePoint),
         })));
         json(response, 200, { hooks: harness ? await hooks.status(harness) : await hooks.status(), lifecycle, lifecycleErrors: lifecycleErrors().filter(error => !harness || error.harness === harness) });

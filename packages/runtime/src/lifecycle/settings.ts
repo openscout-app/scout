@@ -2,6 +2,7 @@ import { createScanner, findNodeAtLocation, getNodeValue, parseTree, SyntaxKind,
 import { claudeAdapter } from "./adapters/claude.js";
 import { antigravityAdapter } from "./adapters/antigravity.js";
 import { shellQuote } from "../harness-hooks.js";
+import type { LifecycleAdapter, LifecyclePoint } from "./types.js";
 
 export type SettingsHarness = "claude" | "antigravity";
 const marker = (name: string) => '"\\u' + name.charCodeAt(0).toString(16).padStart(4, "0") + name.slice(1) + '"';
@@ -50,15 +51,23 @@ function generatedKey(text: string, property: Node): boolean {
 }
 function hookCommand(wrapper: string, harness: SettingsHarness, point: string): string { return shellQuote(wrapper) + " " + harness + " " + point; }
 
+/** A non-silent hook must use its harness-specific path, never the wrapper. */
+export function assertSilentHookSafe(adapter: LifecycleAdapter, point: LifecyclePoint): void {
+  if (adapter.silentSafe[point] !== true) throw new Error("A silent lifecycle hook is not safe for " + adapter.harness + " " + point);
+}
+
 /** Add only lifecycle-owned fragments; no other source bytes are rewritten. */
 export function applyLifecycleSettings(text: string, harness: SettingsHarness, wrapper: string): string {
   tree(text);
   if (harness === "antigravity") {
     const path = ["openscout-lifecycle"];
+    const adapter = antigravityAdapter("");
+    if (!Object.values(adapter.silentSafe).some(Boolean)) return text;
     if (!nodeAt(text, path)) text = insert(text, tree(text), marker("openscout-lifecycle") + ":{}");
     if (nodeAt(text, path)?.type !== "object") throw new Error("Antigravity lifecycle entry must be an object");
-    for (const point of Object.values(antigravityAdapter("").points)) {
-      if (!point) continue;
+    for (const [lifecyclePoint, point] of Object.entries(adapter.points)) {
+      if (!point || adapter.silentSafe[lifecyclePoint as LifecyclePoint] !== true) continue;
+      assertSilentHookSafe(adapter, lifecyclePoint as LifecyclePoint);
       let list = nodeAt(text, [...path, point]);
       if (!list) {
         text = insert(text, nodeAt(text, path)!, marker(point) + ":[]");
@@ -79,8 +88,10 @@ export function applyLifecycleSettings(text: string, harness: SettingsHarness, w
   if (!nodeAt(text, ["hooks"])) text = insert(text, tree(text), marker("hooks") + ":{}");
   const hooks = nodeAt(text, ["hooks"]);
   if (!hooks || hooks.type !== "object") throw new Error("Claude hooks must be an object");
-  for (const point of Object.values(claudeAdapter("").points)) {
+  const adapter = claudeAdapter("");
+  for (const [lifecyclePoint, point] of Object.entries(adapter.points)) {
     if (!point) continue;
+    assertSilentHookSafe(adapter, lifecyclePoint as LifecyclePoint);
     let array = nodeAt(text, ["hooks", point]);
     if (!array) {
       text = insert(text, nodeAt(text, ["hooks"])!, marker(point) + ":[]");

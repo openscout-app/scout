@@ -20,7 +20,7 @@ describe("lifecycle dispatch", () => {
 test("adapter, moment and behavior failures are recorded and contained", async () => {
   const { lifecycleErrors, runBehaviors } = await import("./index.js");
   const { moments } = await import("./moments.js");
-  await onLifecycle({ adapter: { harness: "claude", points: {}, toEvent() { throw new Error("adapter broke"); } }, point: "compact", input: {}, nodeId: "node" });
+  await onLifecycle({ adapter: { harness: "claude", points: {}, silentSafe: {}, toEvent() { throw new Error("adapter broke"); } }, point: "compact", input: {}, nodeId: "node" });
   expect(lifecycleTail().at(-1)?.errors).toMatchObject([{ layer: "adapter", message: "adapter broke" }]);
   const old = moments.turnEnd;
   try {
@@ -47,7 +47,7 @@ test("repeated adapter errors are counted but rate-limited in the log", async ()
   const original = console.error, lines: unknown[][] = [];
   console.error = (...args: unknown[]) => { lines.push(args); };
   try {
-    const adapter = { harness: "antigravity" as const, points: {}, toEvent() { throw new Error("bad hook"); } };
+    const adapter = { harness: "antigravity" as const, points: {}, silentSafe: {}, toEvent() { throw new Error("bad hook"); } };
     await onLifecycle({ adapter, point: "sessionEnd", input: {}, nodeId: "node" });
     await onLifecycle({ adapter, point: "sessionEnd", input: {}, nodeId: "node" });
     expect(lines).toHaveLength(1);

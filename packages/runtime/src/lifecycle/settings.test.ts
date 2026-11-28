@@ -33,8 +33,7 @@ test("settings with trailing commas stay valid and restore exactly", () => {
 });
 test("Antigravity removal retains a new handler in the lifecycle entry", () => {
   const original = '{"openscout":{"Stop":[]}}';
-  const applied = applyLifecycleSettings(original, "antigravity", wrapper);
-  const changed = applied.replace('antigravity Stop","timeout":10}', 'antigravity Stop","timeout":10},{"type":"command","command":"operator"}');
+  const changed = '{"openscout":{"Stop":[]},"openscout-lifecycle":{"Stop":[{"type":"command","command":"/tmp/openscout-lifecycle.sh antigravity Stop"},{"type":"command","command":"operator"}]}}';
   const remaining = parse(removeLifecycleSettings(changed, "antigravity"));
   expect(remaining["openscout-lifecycle"].Stop).toEqual([{ type: "command", command: "operator" }]);
   expect(remaining.openscout).toEqual({ Stop: [] });
@@ -45,4 +44,12 @@ test("an existing Antigravity lifecycle entry and its empty points survive round
     expect(applyLifecycleSettings(applied, "antigravity", wrapper)).toBe(applied);
     expect(removeLifecycleSettings(applied, "antigravity")).toBe(original);
   }
+});
+test("Antigravity PreToolUse refuses a silent hook and is not installed", async () => {
+  const { antigravityAdapter } = await import("./adapters/antigravity.js");
+  const { assertSilentHookSafe } = await import("./settings.js");
+  expect(() => assertSilentHookSafe(antigravityAdapter("node"), "toolBefore")).toThrow("not safe");
+  expect(applyLifecycleSettings("{}", "antigravity", wrapper)).toBe("{}");
+  expect(() => assertSilentHookSafe(antigravityAdapter("node"), "toolAfter")).toThrow("not safe");
+  expect(() => assertSilentHookSafe(antigravityAdapter("node"), "turnEnd")).toThrow("not safe");
 });
