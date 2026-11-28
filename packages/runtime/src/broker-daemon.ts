@@ -267,7 +267,10 @@ import {
   type MeshRendezvousPublisher,
 } from "./mesh-rendezvous.js";
 import { clearGitBranchCache, readRelayAgentOverrides, resolveRuntimeScoutCliInvocation, writeRelayAgentOverrides } from "./setup.js";
-import { HarnessHooks } from "./harness-hooks.js";
+import { HarnessHooks, resolveClaudeSettingsPath } from "./harness-hooks.js";
+import { LIFECYCLE_HOOK_WRAPPER, LifecycleHooks } from "./lifecycle/install.js";
+import { onLifecycle } from "./lifecycle/index.js";
+import { recordScoutFlight } from "./lifecycle/scout-flights.js";
 import { broadcastApnsAlertToActiveMobileDevices } from "./mobile-push.js";
 import { describeTaskCallbackRun, runTaskCallback } from "./task-callback.js";
 import {
@@ -1786,6 +1789,11 @@ const flightLifecycleService = new BrokerFlightLifecycleService({
     operatorActorId, nodeId, now: Date.now(),
   }),
   onFlightRecorded: async (previous, flight, invocation) => {
+    // The lifecycle spoke for sessions Scout launched. Never awaited, never throws.
+    try {
+      void recordScoutFlight({ previous, flight, invocation, nodeId }, onLifecycle)
+        .catch(error => { try { console.error("[lifecycle] scout flight failure", error); } catch { /* ignore */ } });
+    } catch { /* lifecycle must not touch the flight path */ }
     if (!taskReadyEntered(previous, flight)) return;
     taskReadyNotifier.noteFlight(previous, flight, invocation);
     await workItemStore.landReadyWorkItem(flight, invocation);
@@ -4457,7 +4465,14 @@ const routeRequest = createBrokerHttpRouter({
   toolOutput: ({ harness, sessionId, cwd, toolName, output }) => ({
     suspicious: permissionSignals.observeOutput(`native:${harness}:${sessionId}`, cwd, output, toolName ? `${toolName} output` : "tool output"),
   }),
-  harnessHooks: new HarnessHooks({ scoutInvocation: resolveRuntimeScoutCliInvocation }),
+  harnessHooks: new HarnessHooks({
+    scoutInvocation: resolveRuntimeScoutCliInvocation,
+    lifecycle: new LifecycleHooks({
+      settingsPath: resolveClaudeSettingsPath(),
+      wrapperPath: join(resolveOpenScoutSupportPaths().runtimeDirectory, "hooks", LIFECYCLE_HOOK_WRAPPER),
+      socketPath: brokerSocketPath,
+    }),
+  }),
   meshBridge: new MeshBridgeManagement({
     supportDirectory,
     lifecycle: async (action, phase) => {

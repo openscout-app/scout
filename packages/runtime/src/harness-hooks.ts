@@ -1,4 +1,5 @@
 import { chmod, lstat, mkdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import type { LifecycleChange, LifecycleHooks, LifecyclePointStatus } from "./lifecycle/install.js";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -59,7 +60,14 @@ export type HarnessHooksResult = {
   outcome: "changed" | "unchanged" | "skipped";
   reason?: HarnessHooksSkipReason;
   hooks: HarnessHookStatus[];
+  /** Every lifecycle point, after the action. */
+  lifecycle?: LifecyclePointStatus[];
+  /** Lifecycle files written, or with `dryRun`, the files that would be. */
+  changes?: LifecycleChange[];
+  dryRun?: boolean;
 };
+
+export type HarnessHooksActionOptions = { dryRun?: boolean };
 
 export class HarnessHooksError extends Error {
   constructor(message: string, readonly code: "settings-unreadable" | "settings-busy") {
@@ -82,6 +90,8 @@ export type HarnessHooksOptions = {
   /** The env var that lets a non-prod instance claim the harness settings. */
   instanceOverride?: string;
   managedInstalls?: boolean;
+  /** Scout's lifecycle hooks. Claude Code gets them beside the permission entry. */
+  lifecycle?: LifecycleHooks | null;
 };
 
 export function resolveClaudeSettingsPath(): string {
@@ -473,6 +483,19 @@ export class HarnessHooks {
     return out;
   }
 
+  /** Every lifecycle point, for one harness or all. Antigravity's come through its permission entry. */
+  async lifecycleStatus(harness?: HarnessHookTarget): Promise<LifecyclePointStatus[]> {
+    const lifecycle = this.options.lifecycle;
+    if (!lifecycle) return [];
+    const antigravity = this.manageAntigravity && (!harness || harness === "antigravity")
+      ? (await this.status("antigravity"))[0]?.state === "applied"
+      : false;
+    return lifecycle.status({
+      ...(harness ? { harness } : {}),
+      permissionApplied: () => antigravity,
+    });
+  }
+
   private gate(): HarnessHooksSkipReason | null {
     const instance = this.options.instance ?? resolveOpenScoutInstanceName();
     const override = (this.options.instanceOverride ?? process.env.OPENSCOUT_HOOKS_INSTANCE)?.trim().toLowerCase();
@@ -480,11 +503,11 @@ export class HarnessHooks {
     return null;
   }
 
-  async apply(harness?: HarnessHookTarget): Promise<HarnessHooksResult> {
+  async apply(harness?: HarnessHookTarget, actionOptions: HarnessHooksActionOptions = {}): Promise<HarnessHooksResult> {
     const doClaude = this.manageClaude && (!harness || harness === "claude");
     const doAntigravity = this.manageAntigravity && (!harness || harness === "antigravity");
     const skip = async (reason: HarnessHooksSkipReason): Promise<HarnessHooksResult> =>
-      ({ action: "apply", outcome: "skipped", reason, hooks: await this.status(harness) });
+      ({ action: "apply", outcome: "skipped", reason, hooks: await this.status(harness), lifecycle: await this.lifecycleStatus(harness) });
     const gated = this.gate();
     if (gated) return skip(gated);
     if (doClaude && isClaudeStatuslineWrapperIsolatedFromSettings(this.settingsPath, this.wrapperPath)) {
@@ -511,7 +534,17 @@ export class HarnessHooks {
       }
     }
 
+    const lifecycle = doClaude ? this.options.lifecycle ?? null : null;
+    if (actionOptions.dryRun) {
+      const changes = lifecycle ? await lifecycle.plan("apply") : [];
+      return {
+        action: "apply", outcome: changes.length ? "changed" : "unchanged", dryRun: true, changes,
+        hooks: await this.status(harness), lifecycle: await this.lifecycleStatus(harness),
+      };
+    }
+
     let anyChanged = false;
+    let changes: LifecycleChange[] = [];
 
     if (doClaude) {
       const script = claudePermissionHookWrapper(invocation);
@@ -557,19 +590,40 @@ export class HarnessHooks {
       }
     }
 
+    if (lifecycle) {
+      changes = await lifecycle.run("apply");
+      if (changes.length) anyChanged = true;
+    }
+
     return {
       action: "apply",
       outcome: anyChanged ? "changed" : "unchanged",
       hooks: await this.status(harness),
+      lifecycle: await this.lifecycleStatus(harness),
+      ...(lifecycle ? { changes } : {}),
     };
   }
 
-  async remove(harness?: HarnessHookTarget): Promise<HarnessHooksResult> {
+  async remove(harness?: HarnessHookTarget, actionOptions: HarnessHooksActionOptions = {}): Promise<HarnessHooksResult> {
     const doClaude = this.manageClaude && (!harness || harness === "claude");
     const doAntigravity = this.manageAntigravity && (!harness || harness === "antigravity");
     const gated = this.gate();
-    if (gated) return { action: "remove", outcome: "skipped", reason: gated, hooks: await this.status(harness) };
+    if (gated) return { action: "remove", outcome: "skipped", reason: gated, hooks: await this.status(harness), lifecycle: await this.lifecycleStatus(harness) };
+    const lifecycle = doClaude ? this.options.lifecycle ?? null : null;
+    if (actionOptions.dryRun) {
+      const changes = lifecycle ? await lifecycle.plan("remove") : [];
+      return {
+        action: "remove", outcome: changes.length ? "changed" : "unchanged", dryRun: true, changes,
+        hooks: await this.status(harness), lifecycle: await this.lifecycleStatus(harness),
+      };
+    }
     let anyChanged = false;
+    let changes: LifecycleChange[] = [];
+    if (lifecycle) {
+      // Lifecycle entries come out first, byte-for-byte, before the permission entry's edit.
+      changes = await lifecycle.run("remove");
+      if (changes.length) anyChanged = true;
+    }
 
     if (doClaude) {
       const settingsChanged = await editSettings(this.settingsPath, (current) => withoutScoutClaudeHooks(current).settings);
@@ -607,6 +661,9 @@ export class HarnessHooks {
         }
       }
     }
-    return { action: "remove", outcome: anyChanged ? "changed" : "unchanged", hooks: await this.status(harness) };
+    return {
+      action: "remove", outcome: anyChanged ? "changed" : "unchanged", hooks: await this.status(harness),
+      lifecycle: await this.lifecycleStatus(harness), ...(lifecycle ? { changes } : {}),
+    };
   }
 }

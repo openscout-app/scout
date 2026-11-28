@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile, lstat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import {
   ANTIGRAVITY_PERMISSION_HOOK_WRAPPER,
@@ -258,5 +258,32 @@ describe("HarnessHooks", () => {
     expect(existsSync(agyWrapperPath)).toBe(false);
     expect(existsSync(agySessionsDir)).toBe(false);
     expect((await agy.remove("antigravity")).outcome).toBe("unchanged");
+  });
+});
+
+describe("lifecycle hooks under scout hooks", () => {
+  test("apply adds both, dry run writes nothing, and remove takes both out", async () => {
+    const { LifecycleHooks } = await import("./lifecycle/install.js");
+    const lifecycleWrapper = join(dirname(wrapperPath), "openscout-lifecycle.sh");
+    const lifecycle = new LifecycleHooks({ settingsPath, wrapperPath: lifecycleWrapper, socketPath: "/tmp/scout-test.sock" });
+    const subject = hooks({ lifecycle });
+    await writeFile(settingsPath, "{}\n");
+
+    const dry = await subject.apply("claude", { dryRun: true });
+    expect(dry).toMatchObject({ dryRun: true, outcome: "changed" });
+    expect(dry.changes?.map(change => change.path)).toContain(settingsPath);
+    expect(await readFile(settingsPath, "utf8")).toBe("{}\n");
+    expect(existsSync(lifecycleWrapper)).toBe(false);
+
+    const applied = await subject.apply("claude");
+    expect(applied.outcome).toBe("changed");
+    expect(applied.lifecycle?.filter(point => point.harness === "claude").every(point => point.state === "applied")).toBe(true);
+    expect(existsSync(lifecycleWrapper)).toBe(true);
+    expect((await subject.apply("claude")).changes).toEqual([]);
+
+    const removed = await subject.remove("claude");
+    expect(removed.lifecycle?.filter(point => point.harness === "claude").every(point => point.state === "absent")).toBe(true);
+    expect(existsSync(lifecycleWrapper)).toBe(false);
+    expect(await readFile(settingsPath, "utf8").catch(() => null)).not.toContain("openscout-lifecycle");
   });
 });
