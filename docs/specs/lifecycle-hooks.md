@@ -89,7 +89,7 @@ it. That behavior is the worked example at the end of this spec.
 |---|---|---|---|---|
 | `sessionStart` | `SessionStart` | To verify | None | Broker: session launched |
 | `promptSubmit` | `UserPromptSubmit` | To verify | None | Broker: ask delivered |
-| `toolBefore` | `PreToolUse` | To verify | `PreToolUse` | Harness hook |
+| `toolBefore` | `PreToolUse` | To verify | `PreToolUse`, through the existing permission entry | Harness hook |
 | `toolAfter` | `PostToolUse` | To verify | `PostToolUse` | Harness hook |
 | `turnEnd` | `Stop` | Turn-complete notification, to verify | `Stop` | Broker: flight completed |
 | `subagentEnd` | `SubagentStop` | None | None | Harness hook |
@@ -98,6 +98,16 @@ it. That behavior is the worked example at the end of this spec.
 
 A point a harness does not offer stays empty for that harness. That moment's
 function simply never runs for that harness.
+
+Antigravity treats a `PreToolUse` hook that returns no decision as a denial.
+So the lifecycle wrapper is never installed on Antigravity's `PreToolUse`.
+Its existing `openscout` permission entry already runs there and returns a
+decision. That entry also posts the raw input to `/v1/lifecycle/raw`, in the
+background and after it has its decision, so the lifecycle work can never
+change or delay that decision. The `openscout-lifecycle` entry covers only
+`PostToolUse` and `Stop`. Each adapter states, for each point, whether a silent
+hook is safe there, and `scout hooks apply` refuses to install the wrapper
+where it is not.
 
 ## Design
 
