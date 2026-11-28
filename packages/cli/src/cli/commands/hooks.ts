@@ -140,5 +140,7 @@ export async function runHooksCommand(context: ScoutCommandContext, args: string
     throw error;
   }
   if (options.json) { context.output.writeText(JSON.stringify(result, null, 2)); return; }
-  context.output.writeText("action" in result ? renderHooksResult(result) : result.hooks.map(describeHook).join("\n"));
+  const errors = "lifecycleErrors" in result && Array.isArray(result.lifecycleErrors) ? result.lifecycleErrors as Array<{ harness: string; point: string; layer: string; count: number; last: { message: string; at: number } }> : [];
+  const output = "action" in result ? renderHooksResult(result) : result.hooks.map(describeHook).join("\n");
+  context.output.writeText([output, ...errors.map(error => error.harness + " " + error.point + " " + error.layer + ": " + error.count + " errors; last " + new Date(error.last.at).toISOString() + ": " + error.last.message)].filter(Boolean).join("\n"));
 }

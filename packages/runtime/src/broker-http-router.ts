@@ -1,4 +1,4 @@
-import { onLifecycle, lifecycleTail } from "./lifecycle/index.js";
+import { onLifecycle, lifecycleTail, lifecycleErrors } from "./lifecycle/index.js";
 import { claudeAdapter } from "./lifecycle/adapters/claude.js";
 import { antigravityAdapter } from "./lifecycle/adapters/antigravity.js";
 import type { LifecyclePoint } from "./lifecycle/types.js";
@@ -948,13 +948,16 @@ export function createBrokerHttpRouter(
     const harness = url.searchParams.get("harness"), rawPoint = url.searchParams.get("point");
     const adapter = harness === "claude" ? claudeAdapter(nodeId) : harness === "antigravity" ? antigravityAdapter(nodeId) : null;
     const point = adapter && (Object.entries(adapter.points).find(([key, value]) => key === rawPoint || value === rawPoint)?.[0] as LifecyclePoint | undefined);
-    if (!adapter || !point) { json(response, 400, { error: "unknown_harness_or_point" }); return; }
-    try {
-      const input = await readRequestBody<unknown>(request, { maxBytes: 1024 * 1024 });
-      const event = adapter.toEvent(point, input);
-      json(response, 200, {});
-      if (event) void onLifecycle(event).catch(error => console.error("[lifecycle] dispatch failed", error));
-    } catch { json(response, 400, { error: "invalid_lifecycle_input" }); }
+    response.writeHead(204); response.end();
+    if (adapter && point) {
+      void (async () => {
+        try {
+          const input = await readRequestBody<unknown>(request, { maxBytes: 1024 * 1024 });
+          await onLifecycle({ adapter, point, input, nodeId });
+        } catch (error) { await onLifecycle({ adapter, point, input: null, inputError: error, nodeId }); }
+      })().catch(error => { try { console.error("[lifecycle] ingress failure", error); } catch { /* ignore */ } });
+    }
+
     return;
   }
   if ((method === "GET" && url.pathname === "/v1/hooks")
@@ -974,7 +977,7 @@ export function createBrokerHttpRouter(
       };
       if (method === "GET") {
         const harness = parseHarness(url.searchParams.get("harness"));
-        json(response, 200, { hooks: harness ? await hooks.status(harness) : await hooks.status() });
+        json(response, 200, { hooks: harness ? await hooks.status(harness) : await hooks.status(), lifecycleErrors: lifecycleErrors().filter(error => !harness || error.harness === harness) });
       } else {
         const body = await readRequestBody<{ harness?: unknown }>(request, { maxBytes: 1024 });
         const harness = parseHarness(body?.harness);

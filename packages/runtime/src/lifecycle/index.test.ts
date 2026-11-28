@@ -14,3 +14,41 @@ describe("lifecycle dispatch", () => {
     expect(tail.at(-1)?.id).toBe("lce-1009");
   });
 });
+
+test("adapter, moment and behavior failures are recorded and contained", async () => {
+  const { lifecycleErrors, runBehaviors } = await import("./index.js");
+  const { moments } = await import("./moments.js");
+  await onLifecycle({ adapter: { harness: "claude", points: {}, toEvent() { throw new Error("adapter broke"); } }, point: "compact", input: {}, nodeId: "node" });
+  expect(lifecycleTail().at(-1)?.errors).toMatchObject([{ layer: "adapter", message: "adapter broke" }]);
+  const old = moments.turnEnd;
+  try {
+    moments.turnEnd = async () => { throw new Error("moment broke"); };
+    await onLifecycle(event(1011, "turnEnd"));
+    expect(lifecycleTail().at(-1)?.errors).toMatchObject([{ layer: "moment", message: "moment broke" }]);
+    let continued = false;
+    moments.turnEnd = async e => {
+      await runBehaviors(e as import("./index.js").LifecycleRecord, [
+        { name: "throws", run: async () => { throw new Error("behavior broke"); } },
+        { name: "hangs", run: async () => await new Promise<void>(() => {}) },
+        { name: "next", run: async () => { continued = true; } },
+      ], 10);
+    };
+    await onLifecycle(event(1012, "turnEnd"));
+    expect(continued).toBe(true);
+    expect(lifecycleTail().at(-1)?.errors).toMatchObject([{ layer: "behavior:throws", message: "behavior broke" }, { layer: "behavior:hangs", message: "Timed out after 10 ms" }]);
+    expect(lifecycleErrors()).toEqual(expect.arrayContaining([expect.objectContaining({ harness: "claude", point: "turnEnd", layer: "behavior:hangs", count: 1 })]));
+  } finally { moments.turnEnd = old; }
+});
+
+test("repeated adapter errors are counted but rate-limited in the log", async () => {
+  const { lifecycleErrors } = await import("./index.js");
+  const original = console.error, lines: unknown[][] = [];
+  console.error = (...args: unknown[]) => { lines.push(args); };
+  try {
+    const adapter = { harness: "antigravity" as const, points: {}, toEvent() { throw new Error("bad hook"); } };
+    await onLifecycle({ adapter, point: "sessionEnd", input: {}, nodeId: "node" });
+    await onLifecycle({ adapter, point: "sessionEnd", input: {}, nodeId: "node" });
+    expect(lines).toHaveLength(1);
+    expect(lifecycleErrors()).toEqual(expect.arrayContaining([expect.objectContaining({ harness: "antigravity", point: "sessionEnd", layer: "adapter", count: 2 })]));
+  } finally { console.error = original; }
+});

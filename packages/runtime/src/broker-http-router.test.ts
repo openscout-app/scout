@@ -2379,7 +2379,7 @@ test("harness hooks are read, applied and removed only from this machine", async
     remove: async () => { calls.push("remove"); throw new HarnessHooksError("settings.json is not valid JSON", "settings-unreadable"); },
   } as unknown as NonNullable<BrokerHttpRouterDeps["harnessHooks"]>;
   const harness = createHarness({ harnessHooks });
-  expect((await requestRouter(harness, "GET", "/v1/hooks")).body).toEqual({ hooks: status });
+  expect((await requestRouter(harness, "GET", "/v1/hooks")).body).toMatchObject({ hooks: status, lifecycleErrors: expect.any(Array) });
   expect((await requestRouter(harness, "POST", "/v1/hooks/apply", { body: {} })).body).toMatchObject({ action: "apply", outcome: "changed" });
   const refused = await requestRouter(harness, "POST", "/v1/hooks/remove", { body: {} });
   expect(refused.response.status).toBe(409);
@@ -2807,10 +2807,18 @@ test("local lifecycle raw events reach the in-memory tail", async () => {
   const h = createHarness();
   const input = { session_id: "lifecycle-test", prompt: "hello" };
   const path = "/v1/lifecycle/raw?harness=claude&point=UserPromptSubmit";
-  expect((await requestRouter(h, "POST", path, { body: input })).response.status).toBe(200);
+  expect((await requestRouter(h, "POST", path, { body: input })).response.status).toBe(204);
+  await Bun.sleep(10);
   const tail = await requestRouter(h, "GET", "/v1/lifecycle/tail");
   expect(tail.body).toMatchObject({ events: expect.arrayContaining([expect.objectContaining({ sessionId: "lifecycle-test", point: "promptSubmit", payload: { text: "hello" } })]) });
-  expect((await requestRouter(h, "POST", "/v1/lifecycle/raw?harness=codex&point=Stop", { body: input })).response.status).toBe(400);
+  expect((await requestRouter(h, "POST", "/v1/lifecycle/raw?harness=codex&point=Stop", { body: input })).response.status).toBe(204);
+  expect((await requestRouter(h, "POST", path, { rawBody: "{invalid" })).response.status).toBe(204);
+  await Bun.sleep(10);
+  const afterInvalid = await requestRouter(h, "GET", "/v1/lifecycle/tail");
+  expect(afterInvalid.body).toMatchObject({ events: expect.arrayContaining([expect.objectContaining({ point: "promptSubmit", errors: expect.arrayContaining([expect.objectContaining({ layer: "adapter" })]) })]) });
+  h.deps.harnessHooks = { status: async () => [], apply: async () => { throw new Error(); }, remove: async () => { throw new Error(); } } as NonNullable<BrokerHttpRouterDeps["harnessHooks"]>;
+  const status = await requestRouter(h, "GET", "/v1/hooks");
+  expect(status.body).toMatchObject({ lifecycleErrors: expect.arrayContaining([expect.objectContaining({ harness: "claude", point: "promptSubmit", layer: "adapter", count: 1 })]) });
   expect((await requestRouter(h, "POST", path, { body: input, transportContext: { transport: "remote" } })).response.status).toBe(403);
   expect((await requestRouter(h, "GET", "/v1/lifecycle/tail", { headers: { origin: "http://example.test" } })).response.status).toBe(403);
 });
