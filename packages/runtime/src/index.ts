@@ -129,3 +129,20 @@ export {
   type AntigravitySessionRecord,
   type AntigravitySessionRecordToolCall,
 } from "./antigravity-session-records.js";
+export {
+  BrokerDeskStore,
+  DeskStoreError,
+  type PublishDeskCalloutInput,
+  type ClearDeskCalloutInput,
+  type UpsertDeskLooseEndInput,
+} from "./broker-desk-store.js";
+export {
+  defaultDeskRoutinesDir,
+  discoverDeskRoutines,
+  parseDeskRoutineManifest,
+  type DeskRoutineManifest,
+  type DeskRoutinePresentation,
+  type DeskRoutineRuntime,
+  type DeskRoutineSchedule,
+  type DiscoveredDeskRoutine,
+} from "./desk-routines.js";

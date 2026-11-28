@@ -7,6 +7,7 @@ import { HubCollectorService } from "./hub/collector.js";
 import { ManagedAgentsPuller } from "./hub/managed-agents.js";
 import { BrokerShowStore } from "./broker-show-store.js";
 import { BrokerPostStore } from "./broker-post-store.js";
+import { BrokerDeskStore } from "./broker-desk-store.js";
 import { RoutineRunner } from "./routine-runner.js";
 import type { AgentNotificationView, DurableCheckbackMetadata } from "@openscout/protocol";
 import type { PostAuthorNamer } from "./broker-posts-http.js";
@@ -3655,7 +3656,7 @@ function auditOverrides(overrides: string[] | undefined): Partial<ContinuationAu
 
 /** Live ephemeral firehose signal over `control.events` for paired iPad/iPhone stores. */
 function emitMobileSignal(payload: {
-  signal: "permission.asked" | "permission.resolved" | "permission.auto_allowed" | "agent.state" | "post.published";
+  signal: "permission.asked" | "permission.resolved" | "permission.auto_allowed" | "agent.state" | "post.published" | "desk.updated";
   requestId?: string;
   sessionId?: string;
   agentId?: string;
@@ -4272,6 +4273,15 @@ function readFeedWork(read: Parameters<typeof queryFeedWork>[1]) {
 }
 
 const postStore = new BrokerPostStore(join(supportDirectory, "posts"), nodeId);
+const deskStore = new BrokerDeskStore(supportDirectory);
+const notifyDeskChanged = (change?: { kind?: string; source?: string; key?: string }) => {
+  emitMobileSignal({
+    signal: "desk.updated",
+    ...(change?.source ? { agentId: change.source } : {}),
+    ...(change?.key ? { requestId: change.key } : {}),
+    ...(change?.kind ? { label: change.kind } : {}),
+  });
+};
 // Routines post as their owner, under the routine's title.
 const routineRunner = new RoutineRunner({
   nodeId,
@@ -4286,6 +4296,54 @@ const routineRunner = new RoutineRunner({
       currentDirectory: typeof metadata.currentDirectory === "string" ? metadata.currentDirectory : homedir(),
       author: { agentId: typeof metadata.ownerId === "string" ? metadata.ownerId : operatorActorId, name: String(metadata.title ?? "Routine") },
     });
+  },
+  desk: {
+    callout: async ({ routine, payload }) => {
+      const metadata = (routine.metadata ?? {}) as DurableCheckbackMetadata;
+      const source = typeof payload.source === "string" && payload.source.trim()
+        ? payload.source.trim()
+        : String(metadata.title ?? routine.id);
+      if (payload.clear === true) {
+        const result = deskStore.clearCallout({
+          id: typeof payload.id === "string" ? payload.id : undefined,
+          source,
+        });
+        if (result.removed > 0) notifyDeskChanged({ kind: "callout", source });
+        return { ok: true, cleared: true, removed: result.removed };
+      }
+      const callout = deskStore.publishCallout({
+        id: typeof payload.id === "string" ? payload.id : undefined,
+        source,
+        text: typeof payload.text === "string" ? payload.text : "",
+        tone: typeof payload.tone === "string" ? payload.tone as "warm" | "atc" | "info" | "alert" : undefined,
+        ttlMs: typeof payload.ttlMs === "number" ? payload.ttlMs : undefined,
+        speak: payload.speak === true,
+        action: payload.action && typeof payload.action === "object"
+          ? payload.action as { label: string; sessionId?: string; url?: string; expandZone?: "decisions" | "search" }
+          : undefined,
+      });
+      notifyDeskChanged({ kind: "callout", source: callout.source, key: callout.id });
+      return { ok: true, callout };
+    },
+    looseEnd: async ({ routine, payload }) => {
+      const metadata = (routine.metadata ?? {}) as DurableCheckbackMetadata;
+      const source = typeof payload.source === "string" && payload.source.trim()
+        ? payload.source.trim()
+        : String(metadata.title ?? routine.id);
+      const result = deskStore.upsertLooseEnd({
+        key: typeof payload.key === "string" ? payload.key : "",
+        source,
+        title: typeof payload.title === "string" ? payload.title : undefined,
+        subtitle: typeof payload.subtitle === "string" ? payload.subtitle : undefined,
+        project: typeof payload.project === "string" ? payload.project : undefined,
+        at: typeof payload.at === "number" ? payload.at : undefined,
+        url: typeof payload.url === "string" ? payload.url : undefined,
+        sessionId: typeof payload.sessionId === "string" ? payload.sessionId : undefined,
+        cleared: payload.cleared === true || payload.clear === true,
+      });
+      notifyDeskChanged({ kind: "looseEnd", source, key: typeof payload.key === "string" ? payload.key : undefined });
+      return { ok: true, ...result };
+    },
   },
   facts: () => {
     const snapshot = runtime.snapshot();
@@ -4338,6 +4396,7 @@ const routeRequest = createBrokerHttpRouter({
   searchSessionKnowledge: searchLocalSessionKnowledge,
   posts: { store: postStore, shows: showStore, snapshot: () => runtime.snapshot(), authorName: postAuthorName },
   routines: { runner: routineRunner },
+  desk: { store: deskStore, onChanged: notifyDeskChanged },
   worktreeRetirement: { service: worktreeRetirement },
   feedWork: sqliteDisabled ? {} : { read: readFeedWork },
   attachments: {
