@@ -460,11 +460,7 @@ those two runtimes.
 
 1. **"Current" window.** Is 30 minutes right, and should the sender be able to
    set it?
-2. **What counts as an answer from a busy agent.** Should the router send an
-   automatic `ack` when a message is delivered, before the agent answers, so
-   the sender sees presence quickly? That would separate "received" from
-   "answered".
-3. **Several machines at once.** Should a roll call to several machines have
+2. **Several machines at once.** Should a roll call to several machines have
    one combined view on the sender, or stay one roll call per machine?
 4. **Today's roll calls.** Should the existing work-item roll calls (#2331)
    become a local case of this record, or stay as they are?
