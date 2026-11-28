@@ -40,7 +40,7 @@ import {
   normalizeOpenScoutNetworkSettings,
   type OpenScoutNetworkRuntimeSettings,
 } from "./open-scout-network.js";
-import { assertTestIsolatedUserData, defaultOpenScoutSupportDirectory, ensureOpenScoutCleanSlateSync, resolveOpenScoutSupportPaths } from "./support-paths.js";
+import { assertTestIsolatedUserData, ensureOpenScoutCleanSlateSync, resolveOpenScoutStateDirectory, resolveOpenScoutSupportPaths } from "./support-paths.js";
 import type { RuntimePresetConfig } from "./user-config.js";
 import { collectUserLevelProjectRootHints, encodeClaudeProjectsSlug } from "./user-project-hints.js";
 import { isProdOpenScoutInstance, resolveOpenScoutInstanceName } from "./instance.js";
@@ -1994,9 +1994,7 @@ export function resolveOpenScoutSetupContextRoot(options: {
     return normalizePath(explicit);
   }
 
-  const home = env.HOME?.trim() || homedir();
-  const supportDirectory = env.OPENSCOUT_SUPPORT_DIRECTORY?.trim()
-    || defaultOpenScoutSupportDirectory(home);
+  const supportDirectory = resolveOpenScoutStateDirectory(env);
   const settingsPath = join(supportDirectory, "settings.json");
   if (existsSync(settingsPath)) {
     try {

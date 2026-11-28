@@ -46,7 +46,7 @@ function parsePairCommandOptions(args: string[]): ScoutPairCommandOptions {
 export function renderPairCommandHelp(): string {
   return [
     "Usage: scout pair [--managed] [--relay URL]",
-    "       scout pair bind-host <migration-id> --quiescent",
+    "       scout pair bind-host <migration-id> --quiescent [--from-path <previous-path>]",
     "       scout pair requests [list]",
     "       scout pair requests show <token>",
     "       scout pair requests approve <token>",

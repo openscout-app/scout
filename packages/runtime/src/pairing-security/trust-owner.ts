@@ -18,7 +18,7 @@ import { CUT_DIRECTORY, RESERVATION_FILES, RESERVATION_BYTES, reserveName, cutCh
 
 import {readNodeIdentity, nodeIdentityPath} from "../node-identity.js";
 import {resolveOpenScoutInstanceName} from "../instance.js";
-import {PAIRING_HOST_BINDING_FILE, readPairingHostBinding, publishPairingHostBinding,
+import {PAIRING_HOST_BINDING_FILE, readPairingHostBinding, publishPairingHostBinding, rebindPairingHostBindingPath,
   persistentFileIdentity, type PairingBindingHost, type PairingHostBinding} from "./host-binding.js";
 
 import {reclaimCapsuleStaging, type CapsuleReclamationReceipt} from "./trust-reclamation.js";
@@ -219,6 +219,61 @@ export class PairingTrustOwner {
       if (after.hash !== before.hash || after.projectionHash !== before.projectionHash) refuse("revision_conflict");
       return structuredClone(binding);
     } finally { this.bindingMaintenance = false; }
+  }
+  /** Explicit quiescent path re-sign for a host-bound store that moved to a
+   * new canonical directory on the SAME host and instance. Verifies the old
+   * binding's Ed25519 signature and journal before atomically signing the new
+   * path while keeping `storeId` and `authorityId` intact. */
+  rebindHostPath(migrationId: string, options: {quiescent: true; fromPath: string}): PairingHostBinding {
+    if (options?.quiescent !== true) refuse("host_binding_quiescence_required");
+    if (typeof options.fromPath !== "string" || !options.fromPath.trim()) refuse("host_binding_invalid");
+    const fromPath = canonical(options.fromPath);
+    const stat = lstatSync(this.path);
+    owned(stat, true);
+    const physical = id(stat);
+    const host = this.host();
+    if (fromPath === this.path) {
+      const current = readPairingHostBinding(this.path, host, refuse);
+      if (current.migrationId !== migrationId) refuse("host_binding_conflict");
+      this.readAuthority();
+      return structuredClone(current);
+    }
+    // Idempotent retry if the store was already rebound under this migrationId.
+    try {
+      const already = readPairingHostBinding(this.path, host, refuse);
+      if (already.migrationId !== migrationId) refuse("host_binding_conflict");
+      this.readAuthority();
+      return structuredClone(already);
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes("host_binding_scope_mismatch")) throw error;
+    }
+    const existing = readPairingHostBinding(this.path, host, refuse, fromPath);
+    if (adapters.has(existing.authorityId) || adapters.has(physical)
+      || [...liveInvocations].some(item => item.active && (item.root.id === existing.authorityId || item.root.path === this.path))) {
+      refuse("host_binding_holder_active");
+    }
+    const bindingStat = lstatSync(join(this.path, PAIRING_HOST_BINDING_FILE));
+    this.bindingMaintenance = true;
+    this.physicalRootId = physical;
+    this.binding = existing;
+    this.bindingStat = `${id(bindingStat)}:${bindingStat.size}:${bindingStat.mtimeMs}:${bindingStat.ctimeMs}`;
+    try {
+      const virtualRoot: PairingRootIdentity = Object.freeze({path: this.path, id: existing.authorityId});
+      const before = this.readyState(virtualRoot);
+      const updated = rebindPairingHostBindingPath(this.path, host, migrationId, fromPath, () => {
+        const currentStat = lstatSync(this.path);
+        owned(currentStat, true);
+        if (id(currentStat) !== physical) refuse("root_replaced");
+      }, refuse);
+      this.binding = null;
+      this.bindingStat = null;
+      this.loadBinding();
+      const after = this.readyState(this.root()!);
+      if (after.hash !== before.hash || after.projectionHash !== before.projectionHash) refuse("revision_conflict");
+      return structuredClone(updated);
+    } finally {
+      this.bindingMaintenance = false;
+    }
   }
   private root(create = false): PairingRootIdentity | null {
     if (create) {

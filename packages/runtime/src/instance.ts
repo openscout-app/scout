@@ -1119,11 +1119,9 @@ export function resolveOpenScoutSocketDirectory(options: {
   return join("/tmp", `scout-${uid}`, instance);
 }
 
-/** Prod's support directory: the pre-instance default. */
-export function prodOpenScoutSupportDirectory(home: string, platform: string, env: Env): string {
-  if (platform === "darwin") return join(home, "Library", "Application Support", "OpenScout");
-  const xdgDataHome = env.XDG_DATA_HOME?.trim();
-  return join(xdgDataHome || join(home, ".local", "share"), "openscout");
+/** Prod's support directory: One Home state (~/.openscout/state) on every platform. */
+export function prodOpenScoutSupportDirectory(home: string, _platform?: string, _env?: Env): string {
+  return join(home, ".openscout", "state");
 }
 
 /**
@@ -1160,20 +1158,20 @@ export function deriveOpenScoutInstanceLayout(options: OpenScoutInstanceLayoutOp
   if (isProd) {
     const openscoutHome = join(home, ".openscout");
     const supportDirectory = prodOpenScoutSupportDirectory(home, platform, env);
-    const scoutHome = join(home, ".scout");
+    const scoutHome = openscoutHome;
     const runtimeDirectory = join(supportDirectory, "runtime");
     return {
       name,
       isProd,
       root: null,
       openscoutHome,
-      controlHome: join(openscoutHome, "control-plane"),
+      controlHome: join(supportDirectory, "control-plane"),
       supportDirectory,
       runtimeDirectory,
-      relayHub: join(openscoutHome, "relay"),
+      relayHub: join(supportDirectory, "relay"),
       scoutHome,
-      pairingHome: join(scoutHome, "pairing"),
-      localEdgeDirectory: join(scoutHome, "local-edge"),
+      pairingHome: join(supportDirectory, "pairing"),
+      localEdgeDirectory: join(supportDirectory, "local-edge"),
       socketDirectory,
       brokerSocketPath,
       appSocketPath,
@@ -1654,10 +1652,16 @@ export function findOpenScoutInstanceIsolationViolations(
   const prod = deriveOpenScoutInstanceLayout({ ...options, name: OPENSCOUT_PROD_INSTANCE });
   const violations: string[] = [];
 
+  const resolvedHome = options.home ?? homedir();
+  const legacySupport = (options.platform ?? process.platform) === "darwin"
+    ? join(resolvedHome, "Library", "Application Support", "OpenScout")
+    : join(env.XDG_DATA_HOME?.trim() || join(resolvedHome, ".local", "share"), "openscout");
   const prodRoots = [
     prod.openscoutHome,
     prod.scoutHome,
+    join(resolvedHome, ".scout"),
     prod.supportDirectory,
+    legacySupport,
     prod.controlHome,
     prod.pairingHome,
     prod.relayHub,
