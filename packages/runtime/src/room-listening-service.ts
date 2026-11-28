@@ -13,6 +13,7 @@ import { readHerdrTopology } from "./system-probes/herdr.js";
 export function createRoomListeningService(options: {
   controlHome: string; brokerUrl: string;
   fetcher?: typeof fetch; roomGet?: RoomHttpGet; herdr?: typeof readHerdrTopology;
+  now?: () => number;
 }) {
   const broker = new URL(options.brokerUrl);
   if (!["127.0.0.1", "localhost", "[::1]"].includes(broker.hostname) || broker.username || broker.password
@@ -51,6 +52,7 @@ export function createRoomListeningService(options: {
   const herdr = options.herdr ?? readHerdrTopology;
   return new BrokerChatListening({
     path: join(options.controlHome, "chat-listening", "state.json"), sourceKind: "room-http-v1",
+    now: options.now,
     isDurableAgent: async id => {
       try {
         const state = await registry();

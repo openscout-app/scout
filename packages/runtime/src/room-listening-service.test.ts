@@ -66,7 +66,9 @@ test("standalone service uses only room HTTP, preserves session custody across r
 
 test("boot reload and room recovery fetch saved cursor even without broker/database", async () => {
   const h = await fixture();
-  const service = createRoomListeningService(h.options);
+  let nowMs = Date.now();
+  const clockOptions = { ...h.options, now: () => nowMs };
+  const service = createRoomListeningService(clockOptions);
   try {
     await service.load(); const sub = await service.enroll("session:native", h.member, "operator", { mode: "session", sessionId: "native", herdrSession: "scout", pane: "w1:p1" });
     h.post("before"); await service.tick(); h.offline(); h.post("after"); await service.tick();
@@ -74,9 +76,11 @@ test("boot reload and room recovery fetch saved cursor even without broker/datab
     expect(batch.messages.map(m => m.id)).toEqual(["before"]);
     expect(service.status("session:native")[0]!.connection).not.toBe("connected");
     await service.stop(); h.online(); h.post("while-down");
-    const restarted = createRoomListeningService(h.options); await restarted.load();
+    const restarted = createRoomListeningService(clockOptions); await restarted.load();
     // Restart preserves source backoff, rather than bypassing a failed source deadline.
-    await new Promise(r => setTimeout(r, 5100));
+    await restarted.tick();
+    expect(restarted.status("session:native")[0]!.unreadCount).toBe(1);
+    nowMs += 5_100;
     restarted.start();
     for (let i=0;i<100 && restarted.status("session:native")[0]!.unreadCount !== 3;i++) await new Promise(r => setTimeout(r, 20));
     expect(restarted.status("session:native")[0]!.unreadCount).toBe(3);
