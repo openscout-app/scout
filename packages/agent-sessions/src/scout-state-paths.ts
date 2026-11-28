@@ -1,36 +1,35 @@
-import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 // agent-sessions cannot depend on @openscout/runtime, so it follows the env
 // that runtime entrypoints materialize for the current OPENSCOUT_INSTANCE
-// (see packages/runtime/src/instance.ts). Unset env keeps the prod layout.
+// (see packages/runtime/src/instance.ts). Unset env uses One Home (~/.openscout).
 
-/** The legacy `~/.scout` class of state for this instance (OPENSCOUT_SCOUT_HOME). */
+/** Home root for this instance (OPENSCOUT_SCOUT_HOME / OPENSCOUT_HOME, default ~/.openscout). */
 export function scoutStateHome(env: NodeJS.ProcessEnv = process.env): string {
-  return env.OPENSCOUT_SCOUT_HOME?.trim() || join(homedir(), ".scout");
+  return env.OPENSCOUT_SCOUT_HOME?.trim()
+    || env.OPENSCOUT_HOME?.trim()
+    || env.SCOUT_HOME?.trim()
+    || join(homedir(), ".openscout");
 }
 
-/** Pairing bridge state for this instance (OPENSCOUT_PAIRING_HOME / OPENSCOUT_STATE_DIR). */
+/** Pairing bridge state for this instance (OPENSCOUT_PAIRING_HOME / OPENSCOUT_STATE_DIR, default ~/.openscout/state/pairing). */
 export function scoutPairingHome(env: NodeJS.ProcessEnv = process.env): string {
   const explicit = env.OPENSCOUT_PAIRING_HOME?.trim()
     || env.SCOUT_PAIRING_HOME?.trim()
     || env.OPENSCOUT_PAIRING_DIR?.trim();
   if (explicit) return explicit;
-  const stateDir = env.OPENSCOUT_STATE_DIR?.trim();
+  const stateDir = env.OPENSCOUT_STATE_DIR?.trim() || env.OPENSCOUT_SUPPORT_DIRECTORY?.trim();
   if (stateDir) return join(stateDir, "pairing");
   const scoutHome = env.OPENSCOUT_SCOUT_HOME?.trim();
   if (scoutHome) return join(scoutHome, "pairing");
   const homeRoot = env.OPENSCOUT_HOME?.trim() || env.SCOUT_HOME?.trim() || join(homedir(), ".openscout");
-  const migrated = join(homeRoot, "state", "pairing");
-  if (existsSync(migrated)) return migrated;
-  return join(scoutStateHome(env), "pairing");
+  return join(homeRoot, "state", "pairing");
 }
 
 /**
  * Root of one adapter's pairing session files for this instance. An explicit
- * pairing home (set per OPENSCOUT_INSTANCE) wins; otherwise migrated
- * `<home>/.openscout/state/pairing` if present, else legacy `<home>/.scout/pairing`.
+ * pairing home (set per OPENSCOUT_INSTANCE) wins; otherwise `<home>/.openscout/state/pairing`.
  */
 export function scoutPairingAdapterRoot(
   home: string,
@@ -41,11 +40,11 @@ export function scoutPairingAdapterRoot(
     || env.SCOUT_PAIRING_HOME?.trim()
     || env.OPENSCOUT_PAIRING_DIR?.trim()
     || (env.OPENSCOUT_STATE_DIR?.trim() ? join(env.OPENSCOUT_STATE_DIR.trim(), "pairing") : "")
+    || (env.OPENSCOUT_SUPPORT_DIRECTORY?.trim() ? join(env.OPENSCOUT_SUPPORT_DIRECTORY.trim(), "pairing") : "")
     || (env.OPENSCOUT_SCOUT_HOME?.trim() ? join(env.OPENSCOUT_SCOUT_HOME.trim(), "pairing") : "");
   if (explicit) return join(explicit, adapter);
   const homeRoot = env.OPENSCOUT_HOME?.trim() || env.SCOUT_HOME?.trim() || join(home, ".openscout");
-  const migrated = join(homeRoot, "state", "pairing");
-  return join(existsSync(migrated) ? migrated : join(home, ".scout", "pairing"), adapter);
+  return join(homeRoot, "state", "pairing", adapter);
 }
 
 /** True for a file under `<prefix>` in prod's pairing tree (migrated or legacy) or this instance's. */

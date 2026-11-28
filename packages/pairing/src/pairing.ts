@@ -46,7 +46,7 @@ import { resolveBunExecutable as resolveResolvedBunExecutable } from "@openscout
 
 import { coalesce } from "./coalesce.ts";
 
-export const SCOUT_PAIRING_HOME_DIRECTORY = ".scout/pairing";
+export const SCOUT_PAIRING_HOME_DIRECTORY = ".openscout/state/pairing";
 export const SCOUT_PAIRING_CONFIG_FILE = "config.json";
 export const SCOUT_PAIRING_IDENTITY_FILE = "identity.json";
 export const SCOUT_PAIRING_TRUSTED_PEERS_FILE = "trusted-peers.json";
