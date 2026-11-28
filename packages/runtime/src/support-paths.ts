@@ -119,8 +119,10 @@ export function resolveOpenScoutHome(): string {
 /**
  * OPENSCOUT_STATE_DIR (alias OPENSCOUT_SUPPORT_DIRECTORY): Scout-owned state.
  * When OPENSCOUT_HOME (or SCOUT_HOME) is explicitly set on prod without a
- * separate support override, state resolves to <home>/state; otherwise it keeps
- * the instance layout default until `scout home migrate` runs.
+ * separate support override, state resolves to <home>/state. When unset on
+ * prod, a migrated ~/.openscout/state directory wins automatically so CLI,
+ * MCP, and app processes follow `scout home migrate` without needing env vars;
+ * otherwise it keeps the legacy platform support directory.
  */
 export function resolveOpenScoutStateDirectory(env: Record<string, string | undefined> = process.env): string {
   const explicitState = envPathFrom(env, "OPENSCOUT_STATE_DIR")
@@ -130,6 +132,8 @@ export function resolveOpenScoutStateDirectory(env: Record<string, string | unde
   if (layout.isProd) {
     const explicitHome = envPathFrom(env, "OPENSCOUT_HOME") ?? envPathFrom(env, "SCOUT_HOME");
     if (explicitHome) return join(explicitHome, "state");
+    const migratedState = join(layout.openscoutHome, "state");
+    if (existsSync(migratedState)) return migratedState;
   }
   return layout.supportDirectory;
 }
@@ -220,16 +224,23 @@ export function resolveOpenScoutLocalEdgeDirectory(): string {
 }
 
 export function resolveOpenScoutSupportPaths(): OpenScoutSupportPaths {
-  const layout = deriveOpenScoutInstanceLayout();
+  const home = process.env.HOME?.trim() || homedir();
+  const layout = deriveOpenScoutInstanceLayout({ env: process.env, home });
   const supportDirectory = resolveOpenScoutStateDirectory();
   const logsDirectory = join(supportDirectory, "logs");
   const runtimeDirectory = join(supportDirectory, "runtime");
   const catalogDirectory = join(supportDirectory, "catalog");
   const explicitControlHome = envPath("OPENSCOUT_CONTROL_HOME");
-  const controlHome = explicitControlHome
-    ?? (layout.isProd && (envPath("OPENSCOUT_STATE_DIR") || envPath("OPENSCOUT_HOME") || envPath("SCOUT_HOME"))
-      ? join(supportDirectory, "control-plane")
-      : layout.controlHome);
+  const migratedState = join(layout.openscoutHome, "state");
+  const explicitStateOrHome = Boolean(
+    envPath("OPENSCOUT_STATE_DIR") || envPath("OPENSCOUT_HOME") || envPath("SCOUT_HOME"),
+  );
+  const stateControlHome = join(supportDirectory, "control-plane");
+  const useStateControlHome = layout.isProd && (
+    explicitStateOrHome
+    || (supportDirectory === migratedState && (existsSync(stateControlHome) || !existsSync(layout.controlHome)))
+  );
+  const controlHome = explicitControlHome ?? (useStateControlHome ? stateControlHome : layout.controlHome);
   const knowledgeDirectory = join(controlHome, "knowledge");
 
   return {
