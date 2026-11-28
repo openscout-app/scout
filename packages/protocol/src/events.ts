@@ -140,9 +140,37 @@ export type RoleSlotWrittenEvent = ControlEventBase<"role.slot.written", {
   version: number;
 }>;
 
+export type MobileSignalKind =
+  | "permission.asked"
+  | "permission.resolved"
+  | "permission.auto_allowed"
+  | "agent.state"
+  | "post.published";
+
+/**
+ * Live firehose signal fanned out over `control.events` to paired mobile/iPad
+ * surfaces (ScoutSignalStore). Ephemeral: never persisted or backlogged.
+ */
+export type MobileSignalEvent = ControlEventBase<"mobile.signal", {
+  signal: MobileSignalKind;
+  requestId?: string;
+  sessionId?: string;
+  agentId?: string;
+  project?: string;
+  tool?: string;
+  command?: string | null;
+  decision?: "approved" | "asked" | "denied" | "closed" | "answered";
+  via?: string;
+  rule?: string;
+  firstSeen?: boolean;
+  label?: string;
+  at: number;
+}>;
+
 export type ControlEvent =
   | MeshBridgeLifecycleEvent
   | RoleSlotWrittenEvent
+  | MobileSignalEvent
   | VercelBoardHandoffEvent
   | NodeUpsertedEvent
   | ActorRegisteredEvent
@@ -177,6 +205,7 @@ export const EPHEMERAL_CONTROL_EVENT_KINDS: ReadonlySet<ControlEvent["kind"]> = 
   "presence.updated",
   "vercel_board.handoff",
   "role.slot.written",
+  "mobile.signal",
 ]);
 
 /** True when the event must never be persisted or backlogged. */

@@ -3653,6 +3653,32 @@ function auditOverrides(overrides: string[] | undefined): Partial<ContinuationAu
   return overrides?.length ? { overrides } : {};
 }
 
+/** Live ephemeral firehose signal over `control.events` for paired iPad/iPhone stores. */
+function emitMobileSignal(payload: {
+  signal: "permission.asked" | "permission.resolved" | "permission.auto_allowed" | "agent.state" | "post.published";
+  requestId?: string;
+  sessionId?: string;
+  agentId?: string;
+  project?: string;
+  tool?: string;
+  command?: string | null;
+  decision?: "approved" | "asked" | "denied" | "closed" | "answered";
+  via?: string;
+  rule?: string;
+  firstSeen?: boolean;
+  label?: string;
+}): void {
+  const at = Date.now();
+  publishControlEvent({
+    id: createRuntimeId("msig"),
+    kind: "mobile.signal",
+    ts: at,
+    actorId: operatorActorId,
+    nodeId,
+    payload: { ...payload, at },
+  });
+}
+
 /** One audit line per decision on a permission record: asked, answered, approved, denied or closed. */
 function auditPermissionDecision(entry: PermissionDecisionLog): void {
   const request = entry.record.metadata?.permissionRequest as { sessionId?: string; projectRoot?: string; native?: { harness?: string; tool?: string; display?: unknown } } | undefined;
@@ -3666,15 +3692,17 @@ function auditPermissionDecision(entry: PermissionDecisionLog): void {
   const outcome = entry.decision === "asked" ? "asked"
     : entry.decision === "closed" ? "closed"
     : entry.delivered === false ? "failed" : "sent";
+  const toolName = native?.tool ?? permissionPromptTool(prompt);
+  const ruleName = entry.decision === "answered" ? "operator" : verdict?.rule ?? kept?.rule ?? "mode:default";
   writeAudit({
     at: Date.now(), outcome, decision: entry.decision, backend: native?.harness ? `native:${native.harness}` : "managed",
     requestId: entry.requestId,
     ...(request?.sessionId ? { sessionId: request.sessionId } : {}),
     ...(request?.projectRoot ? { projectRoot: request.projectRoot } : {}),
-    tool: native?.tool ?? permissionPromptTool(prompt),
+    tool: toolName,
     ...(entry.answer ? { answer: entry.answer } : {}),
     ...(entry.via ? { via: entry.via } : {}),
-    rule: entry.decision === "answered" ? "operator" : verdict?.rule ?? kept?.rule ?? "mode:default",
+    rule: ruleName,
     list: entry.decision === "answered" ? "operator" : verdict?.list ?? kept?.list ?? "mode",
     ...((verdict?.ruleScope ?? kept?.ruleScope) ? { ruleScope: verdict?.ruleScope ?? kept?.ruleScope } : {}),
     ...(entry.decision === "answered" ? {} : auditOverrides(verdict?.overrides ?? kept?.overrides?.split(", "))),
@@ -3684,10 +3712,35 @@ function auditPermissionDecision(entry: PermissionDecisionLog): void {
     command: command ? command.slice(0, 500) : null, risk: verdict?.risk ?? kept?.risk ?? "unknown",
     keys: null, source: "rules", reason: entry.reason,
   });
+  const signalKind = entry.decision === "asked"
+    ? "permission.asked"
+    : entry.decision === "approved"
+      ? "permission.auto_allowed"
+      : "permission.resolved";
+  emitMobileSignal({
+    signal: signalKind,
+    requestId: entry.requestId,
+    ...(request?.sessionId ? { sessionId: request.sessionId } : {}),
+    ...(entry.record.askedById ?? entry.record.createdById ? { agentId: entry.record.askedById ?? entry.record.createdById } : {}),
+    ...(request?.projectRoot ? { project: request.projectRoot } : {}),
+    ...(toolName ? { tool: toolName } : {}),
+    command: command ? command.slice(0, 240) : null,
+    decision: entry.decision,
+    ...(entry.via ? { via: entry.via } : {}),
+    rule: ruleName,
+  });
+  if (entry.decision === "answered" || entry.decision === "denied" || entry.decision === "closed") {
+    operatorAttentionService.queuePermissionResolvedNotice({
+      requestId: entry.requestId,
+      ...(request?.sessionId ? { sessionId: request.sessionId } : {}),
+      ...(request?.projectRoot ? { projectRoot: request.projectRoot } : {}),
+      ...(entry.via ? { via: entry.via } : {}),
+    });
+  }
   if (entry.decision === "approved" && entry.delivered !== false) countSupervisorAnswer("managed", undefined, entry.reason);
   // The operator's answer is what the session then did: an approval teaches its hosts and pushes, a denial counts toward a burst.
   if (entry.decision === "answered" && request?.sessionId && request.projectRoot) {
-    const call = signalCallFor({ projectRoot: request.projectRoot, tool: native?.tool ?? permissionPromptTool(prompt), command });
+    const call = signalCallFor({ projectRoot: request.projectRoot, tool: toolName, command });
     const session = native?.harness ? `native:${native.harness}:${request.sessionId}` : request.sessionId;
     if (call) permissionSignals.observe(session, call, entry.answer === "deny" ? "denied" : "approved");
   }
@@ -3730,6 +3783,20 @@ function auditSupervisorAnswer(input: {
     keys: null, source: "rules", reason: input.verdict.reason,
   });
   if (input.outcome === "sent") {
+    emitMobileSignal({
+      signal: "permission.auto_allowed",
+      ...(input.requestId ? { requestId: input.requestId } : {}),
+      sessionId: input.sessionId,
+      ...(input.agentId ? { agentId: input.agentId } : {}),
+      project: input.projectRoot,
+      ...(input.tool ? { tool: input.tool } : {}),
+      command: input.command ? input.command.slice(0, 240) : null,
+      decision: "approved",
+      via: "watcher",
+      rule: input.verdict.rule ?? input.verdict.reason,
+      ...(observed?.firstSeen ? { firstSeen: true } : {}),
+      ...(observed?.label ? { label: observed.label } : {}),
+    });
     countSupervisorAnswer(input.backend, input.tool, input.verdict.reason);
     if (observed?.firstSeen) {
       operatorAttentionService.queueAutoAllowedNotice({
