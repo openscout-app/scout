@@ -240,6 +240,19 @@ recipient has:
 Delivery must not interrupt a turn. A recipient learns of a roll call between
 turns, or at the start of its next one.
 
+### Received
+
+Presence comes before answers. When a recipient first takes in the roll call,
+it gets the state `received`, which means "I have it and have started".
+
+- For a Scout-started or attached session, the router records `received` when
+  the message is handed to the session as a turn.
+- For a hook-only session, the router records `received` when the lifecycle
+  hook adds the roll call block to the agent's context.
+- `received` is never final. It shows the sender within seconds who has the
+  roll call, while the real answers take as long as the work does.
+- The tally shows three counts: received, answered, and not yet received.
+
 ### Answering
 
 A recipient answers with `scout roll-call answer <id>` (MCP:
@@ -257,6 +270,7 @@ type RollCallAnswer = {
 };
 
 type AnswerState =
+  | "received"      // either: delivered and started; not final
   | "ack"           // ask: read, nothing to report
   | "answered"      // ask: answered in note
   | "done"          // act: done, with evidence
@@ -335,8 +349,8 @@ A roll call closes when either of these happens first:
   `not-applicable`, `cannot` or `declined`;
 - the deadline passes. The default is 1 hour for ask and 24 hours for act.
 
-`will-do` is not final. `unreachable` recipients count against the tally but
-cannot answer.
+`received` and `will-do` are not final. `unreachable` recipients count
+against the tally but cannot answer.
 
 When a roll call closes, the sender's broker sends the operator one
 notification with the tally, for example "Arts Mini roll call closed: 9 of 11
@@ -416,24 +430,27 @@ those two runtimes.
    output is unchanged.
 6. **Lifecycle delivery.** For the hook-only session, run one `promptSubmit`.
    The agent's context gains one block naming the roll call and how to answer.
-7. **One answer per agent.** Deliver the same roll call twice to one
+7. **Received first.** Deliver a roll call to a Scout-started recipient that
+   does not answer. Within 5 seconds of delivery, the record shows that
+   recipient as `received`, and the roll call is still open.
+8. **One answer per agent.** Deliver the same roll call twice to one
    recipient, and have it answer twice (`will-do`, then `done`). The record
    shows one answer, `done`.
-8. **Evidence required.** For an act roll call with a `version` check of
+9. **Evidence required.** For an act roll call with a `version` check of
    `0.6.2`, answer `done` with no evidence. The answer is rejected with
    `evidence_required`. Answer `done` with `version: 0.6.1`. The answer is
    stored as `cannot` with the mismatch in the note.
-9. **Not a recipient.** From a session that is not a recipient, post an
+10. **Not a recipient.** From a session that is not a recipient, post an
    answer. It is rejected with `not_a_recipient`.
-10. **Both machines agree.** After three answers, the sender's
+11. **Both machines agree.** After three answers, the sender's
     `scout roll-call show` and the receiver's show the same rows.
-11. **Close and notify.** When every recipient has a final answer, the roll
+12. **Close and notify.** When every recipient has a final answer, the roll
     call closes and the sender's operator receives one notification with the
     tally.
-12. **Deadline.** With one recipient that never answers and a deadline of 10
+13. **Deadline.** With one recipient that never answers and a deadline of 10
     seconds, the roll call closes after the deadline with that recipient shown
     as unanswered.
-13. **Same requestId.** Send the same roll call twice with one `requestId`.
+14. **Same requestId.** Send the same roll call twice with one `requestId`.
     One record exists and each recipient got one message.
 
 ## Implementation steps
@@ -443,16 +460,16 @@ those two runtimes.
    attribution source for verified, granted roll-call requests. Checks 1–3.
 2. **Record, recipients and routes.** The roll call record, current-agent
    selection, `/v1/roll-calls` routes, and idempotency by `requestId`. Checks 4,
-   9 and 13.
+   10 and 14.
 3. **Delivery and answers.** Delivery to Scout-started and attached sessions,
-   `scout roll-call answer`, the MCP tool, and evidence checks. Checks 5, 7
-   and 8.
+   `scout roll-call answer`, the MCP tool, and evidence checks. Checks 5, 7, 8
+   and 9.
 4. **Lifecycle delivery.** Use the `promptSubmit` and `turnEnd` moments from
    openscout-app/scout#347 to reach hook-only sessions. Check 6. This step
    needs lifecycle step 2, the reply points.
 5. **Mirror, close and notify.** The sender's mirror, the deadline, the close
    notification, and the work page rows on both machines (scout-platform).
-   Checks 10–12.
+   Checks 11–13.
 6. **V2.** Selectors, the router's reasons, and starting or forking sessions.
    Specified separately once V1 has run.
 
@@ -462,12 +479,12 @@ those two runtimes.
    set it?
 2. **Several machines at once.** Should a roll call to several machines have
    one combined view on the sender, or stay one roll call per machine?
-4. **Today's roll calls.** Should the existing work-item roll calls (#2331)
+3. **Today's roll calls.** Should the existing work-item roll calls (#2331)
    become a local case of this record, or stay as they are?
-5. **Evidence checks beyond `equals`.** A version range, or a command the
+4. **Evidence checks beyond `equals`.** A version range, or a command the
    router runs on the receiving machine, would prove more. Running commands
    needs its own trust decision.
-6. **Declined requests.** Should a sender see which part of a roll call an
+5. **Declined requests.** Should a sender see which part of a roll call an
    agent declined, for example "will not share file contents"?
-7. **Cloud agents.** Lifecycle's cloud spokes (`docs/lifecycle.md`) could make
+6. **Cloud agents.** Lifecycle's cloud spokes (`docs/lifecycle.md`) could make
    cloud agents recipients too. Out of scope for V1 and V2.
