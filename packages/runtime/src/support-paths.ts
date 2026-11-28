@@ -118,9 +118,8 @@ export function resolveOpenScoutHome(): string {
 
 /**
  * OPENSCOUT_STATE_DIR (alias OPENSCOUT_SUPPORT_DIRECTORY): Scout-owned state.
- * When OPENSCOUT_HOME (or SCOUT_HOME) is explicitly set on prod without a
- * separate support override, state resolves to <home>/state; otherwise it keeps
- * the instance layout default until `scout home migrate` runs.
+ * Resolves to ~/.openscout/state on prod (or <OPENSCOUT_HOME>/state when an
+ * explicit home is set), and <instanceRoot>/support for non-prod instances.
  */
 export function resolveOpenScoutStateDirectory(env: Record<string, string | undefined> = process.env): string {
   const explicitState = envPathFrom(env, "OPENSCOUT_STATE_DIR")
@@ -197,39 +196,39 @@ export function resolveOpenScoutPairingHomeForEnv(env: Record<string, string | u
     ?? envPathFrom(env, "SCOUT_PAIRING_HOME")
     ?? envPathFrom(env, "OPENSCOUT_PAIRING_DIR");
   if (explicit) return explicit;
-  const explicitState = envPathFrom(env, "OPENSCOUT_STATE_DIR");
+  const explicitState = envPathFrom(env, "OPENSCOUT_STATE_DIR")
+    ?? envPathFrom(env, "OPENSCOUT_SUPPORT_DIRECTORY");
   if (explicitState) return join(explicitState, "pairing");
   const scoutHome = envPathFrom(env, "OPENSCOUT_SCOUT_HOME");
   if (scoutHome) return join(scoutHome, "pairing");
   const layout = deriveOpenScoutInstanceLayout({ env, home: env.HOME?.trim() || homedir() });
   if (layout.isProd) {
     const explicitHome = envPathFrom(env, "OPENSCOUT_HOME") ?? envPathFrom(env, "SCOUT_HOME");
-    const migratedPairing = join(explicitHome ?? layout.openscoutHome, "state", "pairing");
-    if (existsSync(migratedPairing)) return migratedPairing;
+    if (explicitHome) return join(explicitHome, "state", "pairing");
   }
   return layout.pairingHome;
 }
 
-/** Local edge (Caddy) state: <scout home>/local-edge (prefers migrated ~/.openscout/state/local-edge if present). */
+/** Local edge (Caddy) state: <state>/local-edge on prod, or <scout home>/local-edge when overridden. */
 export function resolveOpenScoutLocalEdgeDirectory(): string {
-  if (!envPath("OPENSCOUT_SCOUT_HOME") && isProdOpenScoutInstance(resolveOpenScoutInstanceName())) {
-    const migrated = join(resolveOpenScoutStateDirectory(), "local-edge");
-    if (existsSync(migrated)) return migrated;
+  const explicitScoutHome = envPath("OPENSCOUT_SCOUT_HOME");
+  if (explicitScoutHome) return join(explicitScoutHome, "local-edge");
+  if (isProdOpenScoutInstance(resolveOpenScoutInstanceName())) {
+    return join(resolveOpenScoutStateDirectory(), "local-edge");
   }
-  return join(resolveOpenScoutScoutHome(), "local-edge");
+  return deriveOpenScoutInstanceLayout().localEdgeDirectory;
 }
 
 export function resolveOpenScoutSupportPaths(): OpenScoutSupportPaths {
-  const layout = deriveOpenScoutInstanceLayout();
+  const home = process.env.HOME?.trim() || homedir();
+  const layout = deriveOpenScoutInstanceLayout({ env: process.env, home });
   const supportDirectory = resolveOpenScoutStateDirectory();
   const logsDirectory = join(supportDirectory, "logs");
   const runtimeDirectory = join(supportDirectory, "runtime");
   const catalogDirectory = join(supportDirectory, "catalog");
   const explicitControlHome = envPath("OPENSCOUT_CONTROL_HOME");
   const controlHome = explicitControlHome
-    ?? (layout.isProd && (envPath("OPENSCOUT_STATE_DIR") || envPath("OPENSCOUT_HOME") || envPath("SCOUT_HOME"))
-      ? join(supportDirectory, "control-plane")
-      : layout.controlHome);
+    ?? (layout.isProd ? join(supportDirectory, "control-plane") : layout.controlHome);
   const knowledgeDirectory = join(controlHome, "knowledge");
 
   return {
@@ -245,7 +244,8 @@ export function resolveOpenScoutSupportPaths(): OpenScoutSupportPaths {
     relayAgentsRegistryPath: join(supportDirectory, "relay-agents.json"),
     managedInstallsPath: join(supportDirectory, "managed-installs.json"),
     hostInfoPath: join(supportDirectory, ".host-info"),
-    relayHubDirectory: envPath("OPENSCOUT_RELAY_HUB") ?? layout.relayHub,
+    relayHubDirectory: envPath("OPENSCOUT_RELAY_HUB")
+      ?? (layout.isProd ? join(supportDirectory, "relay") : layout.relayHub),
     controlHome,
     knowledgeDirectory,
     knowledgeQmdDirectory: join(knowledgeDirectory, "qmd"),

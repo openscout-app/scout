@@ -59,18 +59,18 @@ describe("instance names", () => {
 });
 
 describe("derivation table", () => {
-  test("prod is exactly the legacy layout with short runtime sockets", () => {
+  test("prod uses the One Home ~/.openscout/state layout with short runtime sockets", () => {
     const layout = deriveOpenScoutInstanceLayout({ ...base, env: { XDG_RUNTIME_DIR: "/run/user/501" } });
     expect(layout).toMatchObject({
       name: "prod",
       isProd: true,
       root: null,
       openscoutHome: `${HOME}/.openscout`,
-      controlHome: `${HOME}/.openscout/control-plane`,
-      supportDirectory: `${HOME}/.local/share/openscout`,
-      relayHub: `${HOME}/.openscout/relay`,
-      scoutHome: `${HOME}/.scout`,
-      pairingHome: `${HOME}/.scout/pairing`,
+      controlHome: `${HOME}/.openscout/state/control-plane`,
+      supportDirectory: `${HOME}/.openscout/state`,
+      relayHub: `${HOME}/.openscout/state/relay`,
+      scoutHome: `${HOME}/.openscout`,
+      pairingHome: `${HOME}/.openscout/state/pairing`,
       socketDirectory: "/run/user/501/scout/prod",
       brokerSocketPath: "/run/user/501/scout/prod/broker.sock",
       appSocketPath: "/run/user/501/scout/prod/app.sock",
@@ -95,14 +95,11 @@ describe("derivation table", () => {
       .toBe("/tmp/custom-sock");
   });
 
-  test("prod on macOS keeps Application Support", () => {
-    const layout = deriveOpenScoutInstanceLayout({ ...base, platform: "darwin", env: {} });
-    expect(layout.supportDirectory).toBe(`${HOME}/Library/Application Support/OpenScout`);
-  });
-
-  test("prod honours XDG_DATA_HOME", () => {
-    const layout = deriveOpenScoutInstanceLayout({ ...base, env: { XDG_DATA_HOME: "/data" } });
-    expect(layout.supportDirectory).toBe("/data/openscout");
+  test("prod uses ~/.openscout/state on both macOS and Linux regardless of XDG_DATA_HOME", () => {
+    expect(deriveOpenScoutInstanceLayout({ ...base, platform: "darwin", env: {} }).supportDirectory)
+      .toBe(`${HOME}/.openscout/state`);
+    expect(deriveOpenScoutInstanceLayout({ ...base, platform: "linux", env: { XDG_DATA_HOME: "/data" } }).supportDirectory)
+      .toBe(`${HOME}/.openscout/state`);
   });
 
   test("a named instance derives everything under one root and short runtime sockets, identically on macOS and Linux", () => {
