@@ -11,6 +11,7 @@ import { TaskReadyError, type BrokerTaskReadyService } from "./broker-task-ready
 import { handleShowRoute, type ShowHttpDeps } from "./broker-shows-http.js";
 import { handlePostRoute, type PostHttpDeps } from "./broker-posts-http.js";
 import { handleRoutineRoute, type RoutineHttpDeps } from "./broker-routines-http.js";
+import { handleDeskRoute, type DeskHttpDeps } from "./broker-desk-http.js";
 import { handleWorktreeRetirementRoute, type WorktreeRetirementHttpDeps } from "./broker-worktree-retirement-http.js";
 import { handleFeedWorkRoute, type FeedWorkHttpDeps } from "./broker-feed-work-http.js";
 import { RoleSlotError } from "./role-slots-store.js";
@@ -298,6 +299,8 @@ export type BrokerHttpRouterDeps = {
   verifyTurnCredential?: (credential: unknown) => TurnCredentialClaims;
   /** Scheduled routines that post to the Feed (/v1/routines). */
   routines?: RoutineHttpDeps;
+  /** Local Desk conduit for routine callouts and loose ends (/v1/desk). */
+  desk?: DeskHttpDeps;
   /** Retirement of idle, clean, merged agent worktrees (/v1/worktrees/retirement). */
   worktreeRetirement?: WorktreeRetirementHttpDeps;
   /** Work items as a feed reads them (GET /v1/feed/work). */
@@ -1134,6 +1137,7 @@ export function createBrokerHttpRouter(
   if (await handleShowRoute(request, response, url, deps.shows ?? { snapshot: () => ({ agents: {}, endpoints: {} }) })) return;
   if (await handlePostRoute(request, response, url, deps.posts ?? { snapshot: () => ({ agents: {}, endpoints: {} }) })) return;
   if (await handleRoutineRoute(request, response, url, deps.routines ?? {})) return;
+  if (await handleDeskRoute(request, response, url, deps.desk ?? {})) return;
   if (await handleWorktreeRetirementRoute(request, response, url, deps.worktreeRetirement ?? {})) return;
   if (handleFeedWorkRoute(request, response, url, deps.feedWork ?? {})) return;
   if (await handleAttachmentRoute(request, response, url, deps.attachments ?? { nodeId, peerNode: () => undefined })) return;

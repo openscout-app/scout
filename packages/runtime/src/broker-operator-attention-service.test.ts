@@ -422,6 +422,29 @@ describe("permission push trace", () => {
     expect(permissionPushOutcome(result({ attemptedCount: 2, deliveredCount: 1, failures: [{ deviceId: "b", tokenSuffix: "x", status: 410, reason: "Unregistered" }] })))
       .toBe("delivered to 1 of 2, failed: Unregistered");
   });
+  test("sendPermissionResolvedNotice sends a coalesced silent background push", async () => {
+    const harness = createHarness();
+    await harness.service.sendPermissionResolvedNotice({
+      requestId: "permission-42",
+      sessionId: "sess-1",
+      projectRoot: "/work/app",
+      via: "ios",
+    });
+    expect(harness.alerts).toHaveLength(1);
+    expect(harness.alerts[0]).toMatchObject({
+      urgency: "silent",
+      delivery: "background",
+      collapseId: "scout-perm-permission-42",
+      sound: null,
+      payload: {
+        destination: "inbox",
+        itemId: "permission-42",
+        requestId: "permission-42",
+        kind: "permission_resolved",
+        sessionId: "sess-1",
+      },
+    });
+  });
 });
 
 function result(partial: Partial<MobilePushBroadcastResult>): MobilePushBroadcastResult {

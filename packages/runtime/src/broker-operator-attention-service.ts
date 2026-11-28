@@ -91,6 +91,13 @@ export type AutoAllowedNoticeInput = {
   createdAt?: number;
 };
 
+export type PermissionResolvedNoticeInput = {
+  requestId: string;
+  sessionId?: string;
+  projectRoot?: string;
+  via?: string;
+};
+
 export type BrokerOperatorAttentionServiceOptions = {
   nodeId: string;
   systemActorId: string;
@@ -168,6 +175,36 @@ export class BrokerOperatorAttentionService {
         }`,
       );
     });
+  }
+
+  queuePermissionResolvedNotice(input: PermissionResolvedNoticeInput): void {
+    void this.sendPermissionResolvedNotice(input).catch((error) => {
+      this.options.warn?.(
+        `[openscout-runtime] failed to send silent permission-resolved sync: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    });
+  }
+
+  async sendPermissionResolvedNotice(input: PermissionResolvedNoticeInput): Promise<void> {
+    const result = await this.options.broadcastApnsAlertToActiveMobileDevices({
+      title: "",
+      body: "",
+      sound: null,
+      urgency: "silent",
+      delivery: "background",
+      collapseId: `scout-perm-${input.requestId}`.slice(0, 64),
+      payload: {
+        destination: "inbox",
+        itemId: input.requestId,
+        requestId: input.requestId,
+        kind: "permission_resolved",
+        requesterNodeId: this.options.nodeId,
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      },
+    });
+    this.warnForBroadcastResult(result);
   }
 
   async sendAutoAllowedNotice(input: AutoAllowedNoticeInput): Promise<void> {

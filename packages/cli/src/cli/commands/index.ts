@@ -19,6 +19,7 @@ export type ScoutCommandName =
   | "reply"
   | "show"
   | "post"
+  | "desk"
   | "alias"
   | "roster"
   | "broadcast"
@@ -119,6 +120,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./show.ts")).runShowCommand;
     case "post":
       return (await import("./post.ts")).runPostCommand;
+    case "desk":
+      return (await import("./desk.ts")).runDeskCommand;
     case "alias":
       return (await import("./alias.ts")).runAliasCommand;
     case "roster":

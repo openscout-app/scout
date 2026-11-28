@@ -7,6 +7,7 @@ import { HubCollectorService } from "./hub/collector.js";
 import { ManagedAgentsPuller } from "./hub/managed-agents.js";
 import { BrokerShowStore } from "./broker-show-store.js";
 import { BrokerPostStore } from "./broker-post-store.js";
+import { BrokerDeskStore } from "./broker-desk-store.js";
 import { RoutineRunner } from "./routine-runner.js";
 import type { AgentNotificationView, DurableCheckbackMetadata } from "@openscout/protocol";
 import type { PostAuthorNamer } from "./broker-posts-http.js";
@@ -3661,6 +3662,32 @@ function auditOverrides(overrides: string[] | undefined): Partial<ContinuationAu
   return overrides?.length ? { overrides } : {};
 }
 
+/** Live ephemeral firehose signal over `control.events` for paired iPad/iPhone stores. */
+function emitMobileSignal(payload: {
+  signal: "permission.asked" | "permission.resolved" | "permission.auto_allowed" | "agent.state" | "post.published" | "desk.updated";
+  requestId?: string;
+  sessionId?: string;
+  agentId?: string;
+  project?: string;
+  tool?: string;
+  command?: string | null;
+  decision?: "approved" | "asked" | "denied" | "closed" | "answered";
+  via?: string;
+  rule?: string;
+  firstSeen?: boolean;
+  label?: string;
+}): void {
+  const at = Date.now();
+  publishControlEvent({
+    id: createRuntimeId("msig"),
+    kind: "mobile.signal",
+    ts: at,
+    actorId: operatorActorId,
+    nodeId,
+    payload: { ...payload, at },
+  });
+}
+
 /** One audit line per decision on a permission record: asked, answered, approved, denied or closed. */
 function auditPermissionDecision(entry: PermissionDecisionLog): void {
   const request = entry.record.metadata?.permissionRequest as { sessionId?: string; projectRoot?: string; native?: { harness?: string; tool?: string; display?: unknown } } | undefined;
@@ -3674,15 +3701,17 @@ function auditPermissionDecision(entry: PermissionDecisionLog): void {
   const outcome = entry.decision === "asked" ? "asked"
     : entry.decision === "closed" ? "closed"
     : entry.delivered === false ? "failed" : "sent";
+  const toolName = native?.tool ?? permissionPromptTool(prompt);
+  const ruleName = entry.decision === "answered" ? "operator" : verdict?.rule ?? kept?.rule ?? "mode:default";
   writeAudit({
     at: Date.now(), outcome, decision: entry.decision, backend: native?.harness ? `native:${native.harness}` : "managed",
     requestId: entry.requestId,
     ...(request?.sessionId ? { sessionId: request.sessionId } : {}),
     ...(request?.projectRoot ? { projectRoot: request.projectRoot } : {}),
-    tool: native?.tool ?? permissionPromptTool(prompt),
+    tool: toolName,
     ...(entry.answer ? { answer: entry.answer } : {}),
     ...(entry.via ? { via: entry.via } : {}),
-    rule: entry.decision === "answered" ? "operator" : verdict?.rule ?? kept?.rule ?? "mode:default",
+    rule: ruleName,
     list: entry.decision === "answered" ? "operator" : verdict?.list ?? kept?.list ?? "mode",
     ...((verdict?.ruleScope ?? kept?.ruleScope) ? { ruleScope: verdict?.ruleScope ?? kept?.ruleScope } : {}),
     ...(entry.decision === "answered" ? {} : auditOverrides(verdict?.overrides ?? kept?.overrides?.split(", "))),
@@ -3692,10 +3721,35 @@ function auditPermissionDecision(entry: PermissionDecisionLog): void {
     command: command ? command.slice(0, 500) : null, risk: verdict?.risk ?? kept?.risk ?? "unknown",
     keys: null, source: "rules", reason: entry.reason,
   });
+  const signalKind = entry.decision === "asked"
+    ? "permission.asked"
+    : entry.decision === "approved"
+      ? "permission.auto_allowed"
+      : "permission.resolved";
+  emitMobileSignal({
+    signal: signalKind,
+    requestId: entry.requestId,
+    ...(request?.sessionId ? { sessionId: request.sessionId } : {}),
+    ...(entry.record.askedById ?? entry.record.createdById ? { agentId: entry.record.askedById ?? entry.record.createdById } : {}),
+    ...(request?.projectRoot ? { project: request.projectRoot } : {}),
+    ...(toolName ? { tool: toolName } : {}),
+    command: command ? command.slice(0, 240) : null,
+    decision: entry.decision,
+    ...(entry.via ? { via: entry.via } : {}),
+    rule: ruleName,
+  });
+  if (entry.decision === "answered" || entry.decision === "denied" || entry.decision === "closed") {
+    operatorAttentionService.queuePermissionResolvedNotice({
+      requestId: entry.requestId,
+      ...(request?.sessionId ? { sessionId: request.sessionId } : {}),
+      ...(request?.projectRoot ? { projectRoot: request.projectRoot } : {}),
+      ...(entry.via ? { via: entry.via } : {}),
+    });
+  }
   if (entry.decision === "approved" && entry.delivered !== false) countSupervisorAnswer("managed", undefined, entry.reason);
   // The operator's answer is what the session then did: an approval teaches its hosts and pushes, a denial counts toward a burst.
   if (entry.decision === "answered" && request?.sessionId && request.projectRoot) {
-    const call = signalCallFor({ projectRoot: request.projectRoot, tool: native?.tool ?? permissionPromptTool(prompt), command });
+    const call = signalCallFor({ projectRoot: request.projectRoot, tool: toolName, command });
     const session = native?.harness ? `native:${native.harness}:${request.sessionId}` : request.sessionId;
     if (call) permissionSignals.observe(session, call, entry.answer === "deny" ? "denied" : "approved");
   }
@@ -3738,6 +3792,20 @@ function auditSupervisorAnswer(input: {
     keys: null, source: "rules", reason: input.verdict.reason,
   });
   if (input.outcome === "sent") {
+    emitMobileSignal({
+      signal: "permission.auto_allowed",
+      ...(input.requestId ? { requestId: input.requestId } : {}),
+      sessionId: input.sessionId,
+      ...(input.agentId ? { agentId: input.agentId } : {}),
+      project: input.projectRoot,
+      ...(input.tool ? { tool: input.tool } : {}),
+      command: input.command ? input.command.slice(0, 240) : null,
+      decision: "approved",
+      via: "watcher",
+      rule: input.verdict.rule ?? input.verdict.reason,
+      ...(observed?.firstSeen ? { firstSeen: true } : {}),
+      ...(observed?.label ? { label: observed.label } : {}),
+    });
     countSupervisorAnswer(input.backend, input.tool, input.verdict.reason);
     if (observed?.firstSeen) {
       operatorAttentionService.queueAutoAllowedNotice({
@@ -4213,6 +4281,15 @@ function readFeedWork(read: Parameters<typeof queryFeedWork>[1]) {
 }
 
 const postStore = new BrokerPostStore(join(supportDirectory, "posts"), nodeId);
+const deskStore = new BrokerDeskStore(supportDirectory);
+const notifyDeskChanged = (change?: { kind?: string; source?: string; key?: string }) => {
+  emitMobileSignal({
+    signal: "desk.updated",
+    ...(change?.source ? { agentId: change.source } : {}),
+    ...(change?.key ? { requestId: change.key } : {}),
+    ...(change?.kind ? { label: change.kind } : {}),
+  });
+};
 // Routines post as their owner, under the routine's title.
 const routineRunner = new RoutineRunner({
   nodeId,
@@ -4227,6 +4304,54 @@ const routineRunner = new RoutineRunner({
       currentDirectory: typeof metadata.currentDirectory === "string" ? metadata.currentDirectory : homedir(),
       author: { agentId: typeof metadata.ownerId === "string" ? metadata.ownerId : operatorActorId, name: String(metadata.title ?? "Routine") },
     });
+  },
+  desk: {
+    callout: async ({ routine, payload }) => {
+      const metadata = (routine.metadata ?? {}) as DurableCheckbackMetadata;
+      const source = typeof payload.source === "string" && payload.source.trim()
+        ? payload.source.trim()
+        : String(metadata.title ?? routine.id);
+      if (payload.clear === true) {
+        const result = deskStore.clearCallout({
+          id: typeof payload.id === "string" ? payload.id : undefined,
+          source,
+        });
+        if (result.removed > 0) notifyDeskChanged({ kind: "callout", source });
+        return { ok: true, cleared: true, removed: result.removed };
+      }
+      const callout = deskStore.publishCallout({
+        id: typeof payload.id === "string" ? payload.id : undefined,
+        source,
+        text: typeof payload.text === "string" ? payload.text : "",
+        tone: typeof payload.tone === "string" ? payload.tone as "warm" | "atc" | "info" | "alert" : undefined,
+        ttlMs: typeof payload.ttlMs === "number" ? payload.ttlMs : undefined,
+        speak: payload.speak === true,
+        action: payload.action && typeof payload.action === "object"
+          ? payload.action as { label: string; sessionId?: string; url?: string; expandZone?: "decisions" | "search" }
+          : undefined,
+      });
+      notifyDeskChanged({ kind: "callout", source: callout.source, key: callout.id });
+      return { ok: true, callout };
+    },
+    looseEnd: async ({ routine, payload }) => {
+      const metadata = (routine.metadata ?? {}) as DurableCheckbackMetadata;
+      const source = typeof payload.source === "string" && payload.source.trim()
+        ? payload.source.trim()
+        : String(metadata.title ?? routine.id);
+      const result = deskStore.upsertLooseEnd({
+        key: typeof payload.key === "string" ? payload.key : "",
+        source,
+        title: typeof payload.title === "string" ? payload.title : undefined,
+        subtitle: typeof payload.subtitle === "string" ? payload.subtitle : undefined,
+        project: typeof payload.project === "string" ? payload.project : undefined,
+        at: typeof payload.at === "number" ? payload.at : undefined,
+        url: typeof payload.url === "string" ? payload.url : undefined,
+        sessionId: typeof payload.sessionId === "string" ? payload.sessionId : undefined,
+        cleared: payload.cleared === true || payload.clear === true,
+      });
+      notifyDeskChanged({ kind: "looseEnd", source, key: typeof payload.key === "string" ? payload.key : undefined });
+      return { ok: true, ...result };
+    },
   },
   facts: () => {
     const snapshot = runtime.snapshot();
@@ -4279,6 +4404,7 @@ const routeRequest = createBrokerHttpRouter({
   searchSessionKnowledge: searchLocalSessionKnowledge,
   posts: { store: postStore, shows: showStore, snapshot: () => runtime.snapshot(), authorName: postAuthorName },
   routines: { runner: routineRunner },
+  desk: { store: deskStore, onChanged: notifyDeskChanged },
   worktreeRetirement: { service: worktreeRetirement },
   feedWork: sqliteDisabled ? {} : { read: readFeedWork },
   attachments: {
