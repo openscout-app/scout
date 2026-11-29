@@ -25,6 +25,10 @@ import {
   resolveScoutHome,
   type ScoutHomeOptions,
 } from "./scout-home.js";
+import { resolveOpenScoutInstanceName } from "./instance.js";
+import { readNodeIdentity } from "./node-identity.js";
+import { PAIRING_HOST_BINDING_FILE, isLegacyDeviceInodeAuthority } from "./pairing-security/host-binding.js";
+import { PairingTrustOwner } from "./pairing-security/trust-owner.js";
 
 const require = createRequire(import.meta.url);
 
@@ -1377,6 +1381,32 @@ export async function runHomeMigration(options: RunHomeMigrationOptions = {}): P
     }
 
     const updatedHostFiles = applyHostReferenceUpdates(paths, options.env ?? process.env);
+
+    // If pairing moved from legacy ~/.scout/pairing into ~/.openscout/state/pairing
+    // with a signed host binding, re-sign the binding for the new canonical path
+    // and upgrade any legacy APFS dev:ino authority to a pure UUID host-store ID.
+    const pairingTarget = join(paths.stateDir, "pairing");
+    const movedPairing = journal.entries.find(
+      (entry) => entry.status === "done" && sameResolvedPath(entry.target, pairingTarget),
+    );
+    if (movedPairing && existsSync(join(pairingTarget, PAIRING_HOST_BINDING_FILE))) {
+      const env = options.env ?? process.env;
+      const identity = readNodeIdentity(paths.stateDir) ?? readNodeIdentity(join(paths.stateDir, "control-plane"));
+      if (identity) {
+        const instanceId = resolveOpenScoutInstanceName(env);
+        const owner = new PairingTrustOwner(pairingTarget, {
+          host: () => ({ identity, instanceId }),
+          requireHostBinding: true,
+        });
+        const rebound = owner.rebindHostPath("home-migrate", {
+          quiescent: true,
+          fromPath: movedPairing.source,
+        });
+        if (isLegacyDeviceInodeAuthority(rebound.authorityId)) {
+          owner.refreshLegacyAuthority("home-migrate", { quiescent: true });
+        }
+      }
+    }
 
     journal.status = "completed";
     journal.completedAt = now().toISOString();

@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -26,6 +27,9 @@ import {
   runHomeMigration,
   type HomeMigrationJournal,
 } from "./home-migrate.ts";
+import { loadOrCreateNodeIdentity } from "./node-identity.ts";
+import { PAIRING_HOST_BINDING_FILE } from "./pairing-security/host-binding.ts";
+import { PairingTrustOwner } from "./pairing-security/trust-owner.ts";
 
 const sandboxes: string[] = [];
 
@@ -660,5 +664,35 @@ describe("planHomeMigration & runHomeMigration", () => {
     const statusAfter = inspectHomeLayoutStatus({ home, platform, env });
     expect(statusAfter.pendingHostUpdates).toBe(0);
     expect(statusAfter.migrationPending).toBe(false);
+  });
+
+  test("rebinds pairing host binding and upgrades legacy APFS dev:ino authority when moving pairing", async () => {
+    const { home, platform, env, paths } = createSandbox("darwin");
+    mkdirSync(paths.legacySupportDir, { recursive: true });
+    const identity = loadOrCreateNodeIdentity(paths.legacySupportDir);
+    const legacyPairing = join(paths.legacyScoutDir, "pairing");
+    mkdirSync(legacyPairing, { recursive: true, mode: 0o700 });
+
+    const peer = { publicKey: "a".repeat(64), pairedAt: "2026-01-01T00:00:00.000Z" };
+    new PairingTrustOwner(legacyPairing).mutate(0, "grant", { type: "grant", peer });
+    const initialBinding = new PairingTrustOwner(legacyPairing, {
+      host: () => ({ identity, instanceId: "prod" }),
+      requireHostBinding: true,
+    }).bindToHost("legacy-bind", { quiescent: true });
+    expect(initialBinding.authorityId).toMatch(/^[0-9]+:[0-9]+$/);
+
+    const result = await runHomeMigration({ home, platform, env });
+    expect(result.alreadyMigrated).toBe(false);
+
+    const targetPairing = join(paths.stateDir, "pairing");
+    const migratedBinding = JSON.parse(readFileSync(join(targetPairing, PAIRING_HOST_BINDING_FILE), "utf8"));
+    expect(migratedBinding.path).toBe(realpathSync(targetPairing));
+    expect(migratedBinding.authorityId).toMatch(/^host-store:[a-f0-9-]{36}$/);
+
+    const verified = new PairingTrustOwner(targetPairing, {
+      host: () => ({ identity, instanceId: "prod" }),
+      requireHostBinding: true,
+    }).read();
+    expect(verified.peers).toEqual([peer]);
   });
 });

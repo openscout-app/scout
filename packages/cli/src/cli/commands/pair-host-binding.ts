@@ -9,14 +9,16 @@ import type {ScoutCommandContext} from "../context.ts";
  * --quiescent asserts exclusion of any untracked/older writers; known services
  * are also checked rather than trusting the assertion alone. */
 export function runPairHostBinding(context: ScoutCommandContext, args: string[]): void {
-  const usage = "Usage: scout pair bind-host <migration-id> --quiescent [--from-path <previous-path>]. Stop Scout and exclude all old writers first.";
+  const usage = "Usage: scout pair bind-host <migration-id> --quiescent [--from-path <previous-path>] [--refresh-authority]. Stop Scout and exclude all old writers first.";
   let migrationId: string | undefined;
   let quiescent = false;
   let fromPath: string | undefined;
+  let refreshAuthority = false;
   const normalized = args.flatMap(arg => arg.startsWith("--from-path=") ? ["--from-path", arg.slice("--from-path=".length)] : [arg]);
   for (let i = 0; i < normalized.length; i++) {
     const arg = normalized[i]!;
     if (arg === "--quiescent") quiescent = true;
+    else if (arg === "--refresh-authority") refreshAuthority = true;
     else if (arg === "--from-path") { fromPath = normalized[++i]; if (!fromPath || fromPath.startsWith("--")) throw Error(usage); }
     else if (arg.startsWith("--")) throw Error(usage);
     else if (!migrationId) migrationId = arg;
@@ -41,7 +43,7 @@ export function runPairHostBinding(context: ScoutCommandContext, args: string[])
     ||name.startsWith('.pairing-')&&!/^\.pairing-host-binding-[a-f0-9-]{36}\.tmp$/.test(name)))
     throw Error('Managed, capsule or pending pairing stores require separate reviewed recovery before host binding.');
   const owner=new PairingTrustOwner(paths.rootDir);
-  const before = fromPath ? null : owner.readAuthority();
+  const before = (fromPath || refreshAuthority) ? null : owner.readAuthority();
   const backup=join(support.supportDirectory,"recovery",`pairing-host-binding-${migrationId}-${Date.now()}`);
   mkdirSync(backup,{recursive:true,mode:0o700});
   const ownerFiles = before
@@ -62,11 +64,16 @@ export function runPairHostBinding(context: ScoutCommandContext, args: string[])
     unlinkSync(source);}
   if(orphans.length)sync(paths.rootDir);
   assertStopped();
-  const binding = fromPath
+  let binding = fromPath
     ? owner.rebindHostPath(migrationId,{quiescent:true,fromPath})
-    : owner.bindToHost(migrationId,{quiescent:true});
+    : refreshAuthority
+      ? owner.refreshLegacyAuthority(migrationId,{quiescent:true})
+      : owner.bindToHost(migrationId,{quiescent:true});
+  if (fromPath && refreshAuthority) {
+    binding = owner.refreshLegacyAuthority(migrationId,{quiescent:true});
+  }
   const after=owner.readAuthority();
   if(before&&(before.revision!==after.revision||JSON.stringify(before.peers)!==JSON.stringify(after.peers)))throw Error("Pairing authority changed during host binding; keep Scout stopped and inspect backup.");
   context.output.writeValue({ok:true,revision:after.revision,peers:after.peers.length,hostKeyId:binding.hostKeyId,
-    storeId:binding.storeId,migrationId:binding.migrationId,backup},value=>`Bound pairing store to this host: revision ${value.revision}, ${value.peers} peers. Backup: ${value.backup}`);
+    storeId:binding.storeId,authorityId:binding.authorityId,migrationId:binding.migrationId,backup},value=>`Bound pairing store to this host: revision ${value.revision}, ${value.peers} peers (${value.authorityId}). Backup: ${value.backup}`);
 }
