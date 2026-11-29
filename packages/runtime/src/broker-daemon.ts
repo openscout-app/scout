@@ -2808,6 +2808,7 @@ async function createCardlessProjectSessionForDelivery(input: {
   const requestedHarness = input.execution?.harness;
   const { harness, transport } = resolveCardlessSessionSpawnTarget(requestedHarness, {
     claudeTransport: process.env.OPENSCOUT_CLAUDE_CARDLESS_TRANSPORT,
+    antigravityTransport: process.env.OPENSCOUT_ANTIGRAVITY_TRANSPORT,
     cwd: projectRoot,
   });
   const reasoningEffort = input.execution?.reasoningEffort?.trim();
@@ -3155,7 +3156,11 @@ async function createIsolatedAgentEndpointForInvocation(
 
   const { harness, transport } = resolveCardlessSessionSpawnTarget(
     requestedHarness ?? baseEndpoint?.harness,
-    { claudeTransport: process.env.OPENSCOUT_CLAUDE_CARDLESS_TRANSPORT, cwd: projectRoot },
+    {
+      claudeTransport: process.env.OPENSCOUT_CLAUDE_CARDLESS_TRANSPORT,
+      antigravityTransport: process.env.OPENSCOUT_ANTIGRAVITY_TRANSPORT,
+      cwd: projectRoot,
+    },
   );
   const sessionId = createRuntimeId("session");
   const launchArgs = launchArgsForCardlessSession(harness, invocation.execution);

@@ -10,8 +10,10 @@ import { validateScoutSessionHandleForWrite } from "@openscout/protocol";
 
 import type { ManagedLocalSessionTransport } from "./broker-managed-session-helpers.js";
 import { isStaleLocalEndpoint } from "./broker-endpoint-selection.js";
+import { isAntigravityFolderTrusted } from "./antigravity-folder-trust.js";
+import { antigravityVersionSupportsTmux, readAntigravityVersion } from "./antigravity-cli.js";
 import { isClaudeFolderTrusted } from "./claude-folder-trust.js";
-import { resolveHarnessSessionDefaults } from "./harness-catalog.js";
+import { findHarnessEntry, resolveHarnessSessionDefaults } from "./harness-catalog.js";
 import type { RuntimeRegistrySnapshot } from "./registry.js";
 import { expandHomePath } from "./tool-resolution.js";
 
@@ -48,20 +50,43 @@ export type CardlessSessionSpawnTransport =
  * folder, a fresh scratch dir). When `cwd` is given and Claude has not trusted
  * it, the session goes headless (`claude_stream_json`), which has no dialog.
  * An explicit `claudeTransport` override always wins.
+ *
+ * Antigravity is the same: tmux by default, ACP (which has no trust dialog)
+ * in a folder Antigravity has not trusted, and ACP on an agy older than the
+ * screens Scout's tmux driver was checked against. `antigravityTransport`
+ * (`OPENSCOUT_ANTIGRAVITY_TRANSPORT`) picks one for the whole host.
  */
 export function resolveCardlessSessionSpawnTarget(
   requestedHarness: string | undefined,
   options: {
     claudeTransport?: string;
+    antigravityTransport?: string;
     cwd?: string;
     isClaudeFolderTrusted?: (folder: string) => boolean;
+    isAntigravityFolderTrusted?: (folder: string) => boolean;
+    antigravityVersion?: () => string | null;
   } = {},
 ): { harness: AgentHarness; transport: CardlessSessionSpawnTransport } {
+  const antigravity = findHarnessEntry(requestedHarness ?? "claude")?.harness === "antigravity";
+  const override = antigravity ? options.antigravityTransport : options.claudeTransport;
   const defaults = resolveHarnessSessionDefaults(requestedHarness ?? "claude", {
-    transportOverride: options.claudeTransport,
+    transportOverride: override,
   });
   if (defaults && isCardlessSessionSpawnTransport(defaults.transport)) {
-    const overridden = Boolean(options.claudeTransport?.trim());
+    const overridden = Boolean(override?.trim());
+    if (
+      antigravity
+      && defaults.transport === "tmux"
+      && !overridden
+      && options.cwd
+      && defaults.fallbackTransports.includes("antigravity_acp")
+      && (
+        !(options.isAntigravityFolderTrusted ?? isAntigravityFolderTrusted)(options.cwd)
+        || !antigravityVersionSupportsTmux((options.antigravityVersion ?? (() => readAntigravityVersion()))())
+      )
+    ) {
+      return { harness: "antigravity", transport: "antigravity_acp" };
+    }
     if (
       defaults.harness === "claude"
       && defaults.transport === "tmux"
