@@ -1114,7 +1114,12 @@ function normalizeLocalAgentTransport(value: string | undefined, harness: AgentH
     return "cursor_acp";
   }
 
-  if (harness === "antigravity") return "antigravity_acp";
+  // tmux by default; ACP when the agent card asks for it, or when
+  // OPENSCOUT_ANTIGRAVITY_TRANSPORT=antigravity_acp picks it for the host.
+  if (harness === "antigravity") {
+    const chosen = value ?? process.env.OPENSCOUT_ANTIGRAVITY_TRANSPORT?.trim();
+    return chosen === "antigravity_acp" ? "antigravity_acp" : "tmux";
+  }
 
   if (harness === "devin") {
     return "devin_acp";
@@ -1315,7 +1320,7 @@ function readLaunchModelForHarness(harness: AgentHarness, launchArgs: string[] |
   if (harness === "codex") {
     return readCodexAppServerModelFromLaunchArgs(launchArgs) ?? undefined;
   }
-  if (harness === "claude" || harness === "grok" || harness === "opencode") {
+  if (harness === "claude" || harness === "grok" || harness === "opencode" || harness === "antigravity") {
     return readClaudeLaunchModel(launchArgs ?? []);
   }
   if (harness === "pi") {
@@ -1360,7 +1365,7 @@ function stripLaunchModelForHarness(harness: AgentHarness, launchArgs: string[])
     return next;
   }
 
-  if (harness === "claude" || harness === "grok" || harness === "pi" || harness === "opencode") {
+  if (harness === "claude" || harness === "grok" || harness === "pi" || harness === "opencode" || harness === "antigravity") {
     const next: string[] = [];
     const normalized = normalizeLocalAgentLaunchArgs(launchArgs);
     for (let index = 0; index < normalized.length; index += 1) {
@@ -1408,7 +1413,7 @@ function buildLaunchArgsForRequestedModel(harness: AgentHarness, model: string):
   if (harness === "claude" || harness === "grok") {
     return ["--model", model];
   }
-  if (harness === "pi" || harness === "opencode") {
+  if (harness === "pi" || harness === "opencode" || harness === "antigravity") {
     return ["--model", model];
   }
   return [];
@@ -1457,7 +1462,7 @@ function stripLaunchReasoningEffortForHarness(harness: AgentHarness, launchArgs:
     return next;
   }
 
-  if (harness === "claude" || harness === "grok") {
+  if (harness === "claude" || harness === "grok" || harness === "antigravity") {
     const next: string[] = [];
     const normalized = normalizeLocalAgentLaunchArgs(launchArgs);
     const flags = ["--effort", "--reasoning-effort"];
@@ -1521,7 +1526,7 @@ function buildLaunchArgsForRequestedReasoningEffort(harness: AgentHarness, reaso
   if (harness === "codex") {
     return normalizeCodexAppServerLaunchArgs(["--reasoning-effort", reasoningEffort]);
   }
-  if (harness === "claude") {
+  if (harness === "claude" || harness === "antigravity") {
     return ["--effort", reasoningEffort];
   }
   if (harness === "pi") {
@@ -3861,7 +3866,7 @@ export function buildTmuxDispatchStrategy(harness: AgentHarness, prompt: string)
   const promptAbsentFromTail = (paneTail: string) =>
     !tmuxPaneTailContainsPromptFragment(paneTail, prompt);
 
-  if (harness === "pi" || harness === "grok") {
+  if (harness === "pi" || harness === "grok" || harness === "antigravity") {
     return { submit: ["Enter"], verify: promptAbsentFromTail };
   }
   // Claude (and any future TUI harness without an explicit override). C-[ was
@@ -4108,19 +4113,19 @@ export async function reattachTmuxPermission(request: { sessionId: string; proje
 }
 
 async function waitForTmuxHarnessReady(sessionName: string, harness: AgentHarness, projectRoot: string): Promise<void> {
-  if (harness !== "claude" && harness !== "grok") {
+  if (harness !== "claude" && harness !== "grok" && harness !== "antigravity") {
     return;
   }
 
   await waitForReadyComposer({
     sessionName,
-    harnessLabel: harness === "grok" ? "Grok CLI" : "Claude Code",
+    harnessLabel: harness === "grok" ? "Grok CLI" : harness === "antigravity" ? "Antigravity CLI" : "Claude Code",
     timeoutMs: TMUX_READY_TIMEOUT_MS,
     graceMs: TMUX_READY_GRACE_MS,
     ceilingMs: TMUX_READY_CEILING_MS,
     isAlive: () => isLocalAgentSessionAlive(sessionName),
     captureTail: () => captureTmuxPaneTail(sessionName, TMUX_READY_TAIL_LINES),
-    isReady: tmuxPaneTailShowsReadyComposer,
+    isReady: harness === "antigravity" ? antigravityPaneTailShowsReadyComposer : tmuxPaneTailShowsReadyComposer,
     blockingDialog: tmuxPaneTailBlockingHarnessDialog,
     onBlockingDialog: text => handleManagedTmuxPermission(sessionName, projectRoot, text),
     sleep: tmuxDispatchSleep,
@@ -4137,11 +4142,34 @@ export function tmuxPaneTailBlockingHarnessDialog(paneTail: string): string | nu
   const cleanedTail = stripTerminalControlSequences(paneTail);
   if (/Yes,\s*I\s*trust\s*this\s*folder/i.test(cleanedTail)) {
     const folder = /Accessing\s+workspace:\s*\n?\s*(\S[^\n]*)/i.exec(cleanedTail)?.[1]?.trim();
-    return `Claude Code is waiting on its folder-trust prompt${folder ? ` for ${folder}` : ""}. `
-      + "Open `claude` in that folder once and choose \"Yes, I trust this folder\", "
+    // Antigravity CLI draws the same words; its dialog names "Antigravity CLI".
+    const antigravity = /Antigravity CLI requires permission/i.test(cleanedTail);
+    const [label, command] = antigravity ? ["Antigravity CLI", "agy"] : ["Claude Code", "claude"];
+    return `${label} is waiting on its folder-trust prompt${folder ? ` for ${folder}` : ""}. `
+      + `Open \`${command}\` in that folder once and choose "Yes, I trust this folder", `
       + "or send the ask without a tmux transport.";
   }
   return null;
+}
+
+/**
+ * Antigravity CLI's composer is idle when its footer reads "? for shortcuts".
+ * While a turn runs, the composer stays drawn but the footer reads "esc to
+ * cancel" and a braille spinner shows the work ("⡿  Generating...").
+ */
+export function antigravityPaneTailShowsReadyComposer(paneTail: string): boolean {
+  if (tmuxPaneTailBlockingHarnessDialog(paneTail)) return false;
+  const lines = stripTerminalControlSequences(paneTail).split(/\r?\n/).map((line) => line.trimEnd()).filter((line) => line.trim());
+  const footer = lines.at(-1)?.trim() ?? "";
+  if (!/^\?\s+for shortcuts\b/i.test(footer)) return false;
+  const anchor = findActiveTmuxComposerAnchor(lines);
+  // Not the shared activity check: a finished tool line ("● Bash(...)") stays
+  // on screen after the turn ends. The footer and spinner are the signal.
+  if (!anchor || antigravityPaneTailShowsSpinner(lines.slice(-8).join("\n"))) return false;
+  // Scout's instructions arrive as the first interactive turn (`-i`). Until
+  // that prompt shows in the transcript, an idle footer is the moment before
+  // Antigravity submits it, not a finished turn.
+  return lines.slice(0, anchor.index).some((line) => /^>\s+\S/.test(line));
 }
 
 /**
@@ -4264,8 +4292,22 @@ type TmuxComposerAnchor = {
   kind: "inline" | "boxed";
 };
 
+/**
+ * Antigravity CLI's composer is a bare `>` directly under a full-width rule.
+ * The rule is required so a quoted `>` line in a transcript never reads as one.
+ */
+function isRuledAngleComposerLine(lines: readonly string[], index: number): boolean {
+  return /^>(?:\s|$)/.test(lines[index] ?? "") && /^\s*─{20,}\s*$/.test(lines[index - 1] ?? "");
+}
+
 function findActiveTmuxComposerAnchor(lines: readonly string[]): TmuxComposerAnchor | null {
-  const inlineComposerIndex = findLastIndex(lines, (line) => /^\s*[❯›]\s*/.test(line));
+  let inlineComposerIndex = -1;
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    if (/^\s*[❯›]\s*/.test(lines[index]!) || isRuledAngleComposerLine(lines, index)) {
+      inlineComposerIndex = index;
+      break;
+    }
+  }
   const boxedComposerIndex = findLastIndex(lines, (line) => /^\s*[│┃]\s*[>❯]\s*/.test(line));
   if (inlineComposerIndex < 0 && boxedComposerIndex < 0) {
     return null;
@@ -4343,7 +4385,7 @@ function findLastIndex<T>(items: readonly T[], predicate: (item: T) => boolean):
 }
 
 function collectInlineComposerText(lines: readonly string[], startIndex: number): string {
-  const collected = [lines[startIndex]!.replace(/^\s*[❯›]\s*/, "")];
+  const collected = [lines[startIndex]!.replace(/^\s*[❯›]\s*/, "").replace(/^>(?:\s+|$)/, "")];
   for (let index = startIndex + 1; index < lines.length; index += 1) {
     const line = lines[index]!;
     if (isTmuxComposerBoundary(line)) {
@@ -4405,7 +4447,13 @@ export function tmuxVerifyDeadlineMs(
 }
 
 function tmuxPaneTailShowsHarnessActivity(paneTail: string): boolean {
-  return /(?:^|\n)\s*(?:[⏺●✽✢✻⎿]|Bash\(|Read\(|Edit\(|Write\(|Grep\(|Glob\(|TodoWrite\()/.test(paneTail);
+  return /(?:^|\n)\s*(?:[⏺●✽✢✻⎿]|Bash\(|Read\(|Edit\(|Write\(|Grep\(|Glob\(|TodoWrite\()/.test(paneTail)
+    || antigravityPaneTailShowsSpinner(paneTail);
+}
+
+/** Antigravity CLI's working line: a braille spinner and a verb, "⡿  Generating...". */
+function antigravityPaneTailShowsSpinner(paneTail: string): boolean {
+  return /(?:^|\n)\s*[⠁-⣿]\s+\S[^\n]*\.\.\./.test(paneTail);
 }
 
 function shellQuoteArguments(args: string[]): string {
@@ -4502,6 +4550,11 @@ export function flatSessionEndpointLaunchArgs(
   return [...clean, "--resume", nativeId];
 }
 
+/** The installer puts `agy` in ~/.local/bin, which a runtime's PATH may lack. */
+function resolveAntigravityExecutable(): string | null {
+  return resolveExecutableFromSearch({ names: ["agy"], extraDirectories: ["~/.local/bin"] })?.path ?? null;
+}
+
 function claudeNativeSessionExists(nativeSessionId: string): boolean {
   return locateHarnessSession({ nativeSessionId, harness: "claude" }).ok;
 }
@@ -4538,6 +4591,19 @@ function buildLocalAgentLaunchCommand(
       `--append-system-prompt "$(cat ${JSON.stringify(promptFile)})"`,
       "--session-dir",
       JSON.stringify(sessionDir),
+      extraArgs,
+    ]
+      .filter(Boolean)
+      .join(" ");
+  }
+
+  // Antigravity has no system-prompt flag. Its first interactive turn carries
+  // the Scout instructions; readiness waits for that turn to finish before an
+  // ask is typed (see waitForTmuxHarnessReady).
+  if (harness === "antigravity") {
+    return [
+      `exec ${JSON.stringify(resolveAntigravityExecutable() ?? "agy")}`,
+      `--prompt-interactive "$(cat ${JSON.stringify(promptFile)})"`,
       extraArgs,
     ]
       .filter(Boolean)
@@ -4751,7 +4817,10 @@ export function areHarnessBinariesAvailable(record: Pick<LocalAgentRecord, "harn
   if (record.transport === "cursor_acp") binaries.add("cursor-agent");
   if (record.transport === "opencode_acp") binaries.add("opencode");
   if (record.transport === "antigravity_acp") {
-    return resolveExecutableFromSearch({ names: ["agy"], extraDirectories: ["~/.local/bin"] }) !== null;
+    return resolveAntigravityExecutable() !== null;
+  }
+  if (record.transport === "tmux" && harness === "antigravity" && resolveAntigravityExecutable() === null) {
+    return false;
   }
   if (record.transport === "devin_acp") binaries.add("devin");
 
@@ -6931,7 +7000,7 @@ export async function invokeLocalAgentEndpoint(
       : undefined,
     // A harness that quit can never reply. Without this the requester timeout
     // parks the flight as "still working" forever.
-    permissionWait: onlineRecord.transport === "tmux" && onlineRecord.harness === "claude"
+    permissionWait: onlineRecord.transport === "tmux" && (onlineRecord.harness === "claude" || onlineRecord.harness === "antigravity")
       ? () => handleManagedTmuxPermission(onlineRecord.tmuxSession, onlineRecord.cwd) : undefined,
     exitedError: onlineRecord.transport === "tmux" && onlineRecord.tmuxSession
       ? async () => await isLocalAgentSessionAliveAsync(onlineRecord.tmuxSession)

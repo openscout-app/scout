@@ -1006,7 +1006,10 @@ function normalizeTransport(
     return "cursor_acp";
   }
 
-  if (harness === "antigravity") return "antigravity_acp";
+  if (harness === "antigravity") {
+    const chosen = value ?? process.env.OPENSCOUT_ANTIGRAVITY_TRANSPORT?.trim();
+    return chosen === "antigravity_acp" ? "antigravity_acp" : "tmux";
+  }
 
   if (harness === "devin") {
     return "devin_acp";

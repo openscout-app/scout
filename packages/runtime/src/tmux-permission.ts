@@ -1,9 +1,66 @@
 import { FailedRunError } from "./failed-run-error.js";
 import { createHash } from "node:crypto";
+import { readAntigravityPermissionMenu } from "@openscout/agent-sessions";
 import { parseContinuationDialog, stripTerminalControls } from "./continuation/dialog.js";
 import { requestManagedPermission, type ManagedPermissionPrompt, type PermissionDecision } from "./managed-permission.js";
 
-export function parseTmuxPermission(text: string, projectRoot?: string): { version: string; identity: string; text: string; keys: Partial<Record<PermissionDecision, string[]>> } | null {
+type ParsedTmuxPermission = { version: string; identity: string; text: string; keys: Partial<Record<PermissionDecision, string[]>> };
+
+function hashed(text: string, identityText: string, keys: ParsedTmuxPermission["keys"]): ParsedTmuxPermission {
+  return { text, keys,
+    version: createHash("sha256").update(text).digest("hex"),
+    identity: createHash("sha256").update(identityText).digest("hex") };
+}
+
+/**
+ * Antigravity CLI's two blocking screens. Its tool menu is numbered and a digit
+ * picks and confirms an option. Its trust dialog moves a `>` cursor and Enter
+ * confirms. Only options that map cleanly to a Scout decision are offered:
+ * "always allow" options write Antigravity's global settings, so they are left
+ * to the operator in the terminal unless they name the project.
+ */
+function parseAntigravityTmuxPermission(clean: string, projectRoot?: string): ParsedTmuxPermission | null {
+  const rows = clean.split("\n").length;
+  const menu = readAntigravityPermissionMenu(clean, rows);
+  if (menu) {
+    const keys: ParsedTmuxPermission["keys"] = {};
+    for (const option of menu.options) {
+      const label = option.label;
+      const decision = /^No\b/i.test(label) ? "deny"
+        : /^Yes\b/i.test(label) && !/\balways\b/i.test(label) ? "once"
+          : /^Yes\b/i.test(label) && /\balways\b/i.test(label) && !/settings\.json/i.test(label)
+            && (/\b(?:project|folder|directory|workspace)\b/i.test(label) || Boolean(projectRoot && label.includes(projectRoot))) ? "project"
+            : null;
+      if (decision && !keys[decision]) keys[decision] = [option.key];
+    }
+    if (!keys.once || !keys.deny) return null;
+    const text = [menu.subject ? `Requesting permission for:\n${menu.subject}` : null, menu.question,
+      ...menu.options.map((option) => `${option.key}. ${option.label}`)].filter(Boolean).join("\n");
+    return hashed(text, text, keys);
+  }
+
+  const start = clean.lastIndexOf("Accessing workspace:");
+  if (start < 0) return null;
+  const dialog = clean.slice(start);
+  if (!/Antigravity CLI requires permission/i.test(dialog)) return null;
+  const lines = dialog.split("\n").map((line) => line.trimEnd());
+  // The dialog ends with its navigation hint, then (on some builds) the status line.
+  const tail = lines.filter((line) => line.trim()).slice(-2);
+  if (!tail.some((line) => /Navigate\b.*\benter\s+Confirm/i.test(line))) return null;
+  const options = lines.filter((line) => /^\s*(?:>\s*)?(?:Yes, I trust this folder|No, exit)\s*$/.test(line));
+  const selected = options.findIndex((line) => /^\s*>/.test(line));
+  if (options.length !== 2 || selected < 0) return null;
+  const to = (index: number) => index === selected ? ["Enter"] : [index > selected ? "Down" : "Up", "Enter"];
+  const trust = options.findIndex((line) => /Yes, I trust/.test(line));
+  const deny = options.findIndex((line) => /No, exit/.test(line));
+  const text = dialog.trim();
+  // Trust is persistent in Antigravity too. Never present it as a one-shot grant.
+  return hashed(text, text.replace(/^\s*>?\s*(?=Yes, I trust this folder|No, exit)/gm, ""), { project: to(trust), deny: to(deny) });
+}
+
+export function parseTmuxPermission(text: string, projectRoot?: string): ParsedTmuxPermission | null {
+  const antigravity = parseAntigravityTmuxPermission(stripTerminalControls(text).replaceAll("\r", "").trimEnd(), projectRoot);
+  if (antigravity) return antigravity;
   let clean = stripTerminalControls(text).trim();
   const latestTrust = clean.lastIndexOf("Accessing workspace:");
   const latestTool = clean.lastIndexOf("Do you want to proceed?");

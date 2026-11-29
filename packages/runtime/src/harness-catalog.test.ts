@@ -39,7 +39,7 @@ describe("harness catalog", () => {
     expect(findHarnessEntry("agy")).toMatchObject({
       harness: "antigravity",
       install: { binary: "agy" },
-      sessionDefaults: { defaultTransport: "antigravity_acp" },
+      sessionDefaults: { defaultTransport: "tmux", fallbackTransports: ["antigravity_acp"] },
       readiness: { healthcheckCommand: "agy models", loginCommand: "agy acp --login" },
     });
     expect(entries.find((entry) => entry.name === "devin")?.metadata?.adapterType).toBe("devin-acp");
@@ -67,6 +67,9 @@ describe("harness catalog", () => {
     });
     expect(resolveHarnessSessionDefaults("claude", { transportOverride: "claude_stream_json" })?.transport)
       .toBe("claude_stream_json");
+    expect(resolveHarnessSessionDefaults("agy")?.transport).toBe("tmux");
+    expect(resolveHarnessSessionDefaults("agy", { transportOverride: "antigravity_acp" })?.transport)
+      .toBe("antigravity_acp");
     expect(resolveHarnessSessionDefaults("grok")).toEqual({
       harness: "grok-acp",
       transport: "grok_acp",
