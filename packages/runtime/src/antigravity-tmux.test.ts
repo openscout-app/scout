@@ -90,12 +90,16 @@ describe("Antigravity CLI in tmux", () => {
   });
 
   test("the trust dialog is answerable as a project grant or a deny", () => {
-    expect(parseTmuxPermission(TRUST, "/Users/art/dev/alpha")?.keys).toEqual({ project: ["Enter"], deny: ["Down", "Enter"] });
+    const parsed = parseTmuxPermission(TRUST, "/Users/art/dev/alpha");
+    expect(parsed?.keys).toEqual({ project: ["Enter"], deny: ["Down", "Enter"] });
+    expect(parsed?.labels).toEqual({ project: "Yes, I trust this folder", deny: "No, exit" });
   });
 
   test("the tool menu offers run-once and deny by digit, never the settings.json grant", () => {
     const parsed = parseTmuxPermission(CURL_MENU, "/Users/art/dev/alpha");
     expect(parsed?.keys).toEqual({ once: ["1"], deny: ["4"] });
+    // The buttons carry Antigravity's own words, as Zed shows them over ACP.
+    expect(parsed?.labels).toEqual({ once: "Yes, run command", deny: "No, cancel" });
     expect(parsed?.text).toContain("curl -sI https://example.com");
   });
 
@@ -136,10 +140,11 @@ describe("choosing tmux or ACP for a cardless Antigravity ask", () => {
 describe("isAntigravityFolderTrusted", () => {
   const settings = (trustedWorkspaces: unknown) => () => JSON.stringify({ trustedWorkspaces });
 
-  test("a trusted folder covers the folders inside it", () => {
+  test("only the trusted folder itself counts, not the folders inside it", () => {
+    // Observed live: with ~/dev/openscout trusted, agy 1.5.20 still asked about a folder inside it.
     const readSettings = settings(["/Users/art/dev/openscout"]);
     expect(isAntigravityFolderTrusted("/Users/art/dev/openscout", { readSettings })).toBe(true);
-    expect(isAntigravityFolderTrusted("/Users/art/dev/openscout/scout", { readSettings })).toBe(true);
+    expect(isAntigravityFolderTrusted("/Users/art/dev/openscout/scout", { readSettings })).toBe(false);
     expect(isAntigravityFolderTrusted("/Users/art/dev/openscout-other", { readSettings })).toBe(false);
   });
 

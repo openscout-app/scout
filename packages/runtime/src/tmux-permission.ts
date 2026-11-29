@@ -4,10 +4,14 @@ import { readAntigravityPermissionMenu } from "@openscout/agent-sessions";
 import { parseContinuationDialog, stripTerminalControls } from "./continuation/dialog.js";
 import { requestManagedPermission, type ManagedPermissionPrompt, type PermissionDecision } from "./managed-permission.js";
 
-type ParsedTmuxPermission = { version: string; identity: string; text: string; keys: Partial<Record<PermissionDecision, string[]>> };
+type ParsedTmuxPermission = {
+  version: string; identity: string; text: string; keys: Partial<Record<PermissionDecision, string[]>>;
+  /** The harness's own words for each offered decision, shown on the operator's buttons. */
+  labels?: Partial<Record<PermissionDecision, string>>;
+};
 
-function hashed(text: string, identityText: string, keys: ParsedTmuxPermission["keys"]): ParsedTmuxPermission {
-  return { text, keys,
+function hashed(text: string, identityText: string, keys: ParsedTmuxPermission["keys"], labels: ParsedTmuxPermission["labels"]): ParsedTmuxPermission {
+  return { text, keys, labels,
     version: createHash("sha256").update(text).digest("hex"),
     identity: createHash("sha256").update(identityText).digest("hex") };
 }
@@ -24,6 +28,7 @@ function parseAntigravityTmuxPermission(clean: string, projectRoot?: string): Pa
   const menu = readAntigravityPermissionMenu(clean, rows);
   if (menu) {
     const keys: ParsedTmuxPermission["keys"] = {};
+    const labels: NonNullable<ParsedTmuxPermission["labels"]> = {};
     for (const option of menu.options) {
       const label = option.label;
       const decision = /^No\b/i.test(label) ? "deny"
@@ -31,12 +36,12 @@ function parseAntigravityTmuxPermission(clean: string, projectRoot?: string): Pa
           : /^Yes\b/i.test(label) && /\balways\b/i.test(label) && !/settings\.json/i.test(label)
             && (/\b(?:project|folder|directory|workspace)\b/i.test(label) || Boolean(projectRoot && label.includes(projectRoot))) ? "project"
             : null;
-      if (decision && !keys[decision]) keys[decision] = [option.key];
+      if (decision && !keys[decision]) { keys[decision] = [option.key]; labels[decision] = label; }
     }
     if (!keys.once || !keys.deny) return null;
     const text = [menu.subject ? `Requesting permission for:\n${menu.subject}` : null, menu.question,
       ...menu.options.map((option) => `${option.key}. ${option.label}`)].filter(Boolean).join("\n");
-    return hashed(text, text, keys);
+    return hashed(text, text, keys, labels);
   }
 
   const start = clean.lastIndexOf("Accessing workspace:");
@@ -55,7 +60,8 @@ function parseAntigravityTmuxPermission(clean: string, projectRoot?: string): Pa
   const deny = options.findIndex((line) => /No, exit/.test(line));
   const text = dialog.trim();
   // Trust is persistent in Antigravity too. Never present it as a one-shot grant.
-  return hashed(text, text.replace(/^\s*>?\s*(?=Yes, I trust this folder|No, exit)/gm, ""), { project: to(trust), deny: to(deny) });
+  return hashed(text, text.replace(/^\s*>?\s*(?=Yes, I trust this folder|No, exit)/gm, ""), { project: to(trust), deny: to(deny) },
+    { project: "Yes, I trust this folder", deny: "No, exit" });
 }
 
 export function parseTmuxPermission(text: string, projectRoot?: string): ParsedTmuxPermission | null {
@@ -140,6 +146,7 @@ export function tmuxPermissionPrompt(input: TmuxPermissionPane): ManagedPermissi
   return { sessionId: input.sessionId, projectRoot: input.projectRoot,
     ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
     text: prompt.text, version: prompt.version, decisions: Object.keys(prompt.keys) as PermissionDecision[],
+    ...(prompt.labels ? { decisionLabels: prompt.labels } : {}),
     isCurrent: current,
     answer: async decision => {
       if (!await current()) throw new FailedRunError("harness_error", "Permission prompt changed before key delivery.");
