@@ -139,6 +139,12 @@
       "import": "./dist/agent-workspace-retirement.js",
       "default": "./dist/agent-workspace-retirement.js"
     },
+    "./operations": {
+      "bun": "./src/operations/index.ts",
+      "types": "./dist/operations/index.d.ts",
+      "import": "./dist/operations/index.js",
+      "default": "./dist/operations/index.js"
+    },
     "./control-plane-agents": {
       "bun": "./src/control-plane-agents.ts",
       "types": "./dist/control-plane-agents.d.ts",

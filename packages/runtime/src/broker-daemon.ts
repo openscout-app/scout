@@ -3,6 +3,7 @@ import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./
 import { createTurnCredentialIssuer, installTurnCredentialIssuer, verifyTurnCredential } from "./turn-credentials.js";
 import { BrokerWorkRetryService } from "./broker-work-retry.js";
 import { BrokerVercelBoardService } from "./vercel-board/service.js";
+import { RoomConveneService } from "./room-convene-service.js";
 import { HubCollectorService } from "./hub/collector.js";
 import { ManagedAgentsPuller } from "./hub/managed-agents.js";
 import { BrokerShowStore } from "./broker-show-store.js";
@@ -4395,6 +4396,123 @@ const worktreeRetirement = new WorktreeRetirementService({
   log: (line) => console.log(line),
 });
 
+const roomConveneService = new RoomConveneService({
+  nodeId,
+  operatorId: operatorActorId,
+  stateFilePath: join(controlHome, "room-convenes.json"),
+  resolveRouteOrigin: (explicitOrigin) => {
+    if (explicitOrigin?.trim()) {
+      return { origin: explicitOrigin.trim().replace(/\/+$/, ""), source: "explicit" };
+    }
+    const publicOrigin = process.env.OPENSCOUT_PUBLIC_ORIGIN?.trim()
+      || process.env.OPENSCOUT_WEB_PUBLIC_ORIGIN?.trim();
+    if (publicOrigin) {
+      return { origin: publicOrigin.replace(/\/+$/, ""), source: "public_origin" };
+    }
+    const webPort = webControl.port() ?? 43120;
+    const tailnetHost = tailnetWebHosts[0]?.trim().replace(/\.$/, "");
+    if (tailnetHost) {
+      return { origin: `http://${tailnetHost}:${webPort}`, source: "mesh_origin" };
+    }
+    return { origin: `http://127.0.0.1:${webPort}`, source: "local_web" };
+  },
+  updateConversation: durableRecords.updateConversation,
+  getConversation: (conversationId) => runtime.conversation(conversationId),
+  channelInvites: channelInviteService,
+  getFlight: (flightId) => journal.getFlight(flightId),
+  inspectBoardConnection: vercelBoardService
+    ? async (connectionId) => {
+        const list = await vercelBoardService.status(connectionId);
+        const first = list[0];
+        if (!first) return null;
+        return {
+          connectionId: first.id,
+          board: first.url,
+          channels: first.channels,
+        };
+      }
+    : undefined,
+  summonParticipant: async (request) => {
+    const spec = request.participant.spec;
+    const target: import("@openscout/protocol").ScoutRouteTarget | undefined =
+      request.participant.kind === "host" && spec.project
+        ? { kind: "project_path", projectPath: spec.project, ...(spec.host ? { host: spec.host } : {}) }
+        : request.participant.kind === "session" && spec.sessionId
+          ? { kind: "session_id", sessionId: spec.sessionId, ...(spec.host ? { host: spec.host } : {}) }
+          : spec.agentId
+            ? { kind: "target_handle", handle: spec.agentId }
+            : undefined;
+    if (!target) {
+      throw new Error(`Participant "${request.participant.label}" is missing a routable target (agentId, sessionId, or host + project).`);
+    }
+    const accepted = await deliveryAcceptanceService.accept({
+      requestId: `convene-${request.conveneId}-${request.participant.id}`,
+      requesterId: request.createdByActorId,
+      requesterNodeId: nodeId,
+      intent: "consult",
+      body: request.prompt,
+      target,
+      ...(spec.agentId ? { targetAgentId: spec.agentId } : {}),
+      ...(spec.sessionId ? { targetSessionId: spec.sessionId } : {}),
+      ensureAwake: true,
+      ...(spec.harness || spec.model
+        ? { execution: { ...(spec.harness ? { harness: spec.harness as any } : {}), ...(spec.model ? { model: spec.model } : {}) } }
+        : {}),
+      labels: ["room-convene", `convene:${request.conveneId}`],
+    });
+    const delivered = accepted as {
+      invocationId?: string;
+      flightId?: string;
+      targetAgentId?: string;
+      invocation?: { id?: string; targetAgentId?: string };
+      flight?: { id?: string };
+    };
+    return {
+      invocationId: delivered.invocationId ?? delivered.invocation?.id,
+      flightId: delivered.flightId ?? delivered.flight?.id,
+      actorId: delivered.targetAgentId ?? delivered.invocation?.targetAgentId ?? spec.agentId,
+    };
+  },
+  postRoomMessage: async ({ conversationId, actorId, body, metadata }) => {
+    await postConversationMessage({
+      id: createRuntimeId("msg"),
+      conversationId,
+      actorId,
+      originNodeId: nodeId,
+      class: "status",
+      body,
+      visibility: "workspace",
+      policy: "durable",
+      createdAt: Date.now(),
+      metadata,
+    });
+  },
+  escalateMissing: async ({ convene, target, summary }) => {
+    if (target === "scoutbot") {
+      const accepted = await deliveryAcceptanceService.accept({
+        requestId: `convene-escalate-${convene.id}`,
+        requesterId: convene.createdByActorId,
+        requesterNodeId: nodeId,
+        intent: "consult",
+        target: { kind: "target_handle", handle: "scoutbot" },
+        targetAgentId: "scoutbot",
+        body: [
+          summary,
+          "",
+          `Convene ID: ${convene.id}`,
+          "Diagnose why the missing participant(s) did not join, retry if safe, or bring a concise decision back to the operator.",
+        ].join("\n"),
+        ensureAwake: true,
+        labels: ["room-convene", "convene-escalation", `convene:${convene.id}`],
+      });
+      const delivered = accepted as { invocationId?: string; invocation?: { id?: string } };
+      return { invocationId: delivered.invocationId ?? delivered.invocation?.id };
+    }
+    return undefined;
+  },
+  warn: (message, error) => console.warn(`[openscout-runtime] ${message}`, error ?? ""),
+});
+
 const routeRequest = createBrokerHttpRouter({
   workLifecycles,
   boards,
@@ -4554,6 +4672,7 @@ const routeRequest = createBrokerHttpRouter({
   externalSessionService,
   t3Service,
   vercelBoardService,
+  roomConveneService,
   routeAliasService,
   agentRosterService,
   sessionNameService,
@@ -5220,6 +5339,7 @@ function startBrokerCoordination(): void {
 
   slackWorkerSupervisor?.start();
   void vercelBoardService?.start().catch(error => console.error("[openscout-runtime] Vercel Board adapter did not start:", error));
+  roomConveneService.start();
   hubCollector?.start();
   managedAgentsPuller?.start();
   if (routeAliasService) {
@@ -5252,6 +5372,7 @@ async function shutdownBroker(exitCode = 0): Promise<void> {
   await nativePermissions.close().catch(() => undefined);
   await slackWorkerSupervisor?.stop();
   await vercelBoardService?.stop();
+  roomConveneService.stop();
   await hubCollector?.stop();
   await managedAgentsPuller?.stop();
   await otlpReceiver?.close().catch(() => {

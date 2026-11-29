@@ -18,6 +18,8 @@ import { RoleSlotError } from "./role-slots-store.js";
 import { RolePassError } from "./role-pass-scheduler.js";
 import { roleSlotBoardCards } from "./broker-roles-http.js";
 import { BrokerVercelBoardService, VercelBoardServiceError, VercelBoardConnectionError } from "./vercel-board/service.js";
+import { DEFINED_OPERATIONS, dispatchOperationHttp } from "./operations/index.js";
+import type { RoomConveneService } from "./room-convene-service.js";
 import { readHerdrWorkspaces, type HerdrWorkspacesReadDeps } from "./broker-herdr-workspaces-read.js";
 import { createRepoDiffReadHandler, type RepoDiffRead } from "./broker-repo-diff-read.js";
 import { readProviderQuotas } from "./broker-provider-quota-read.js";
@@ -426,6 +428,8 @@ export type BrokerHttpRouterDeps = {
   t3Service?: BrokerT3Service;
   /** The Vercel Board adapter; it answers on each host that connected. */
   vercelBoardService?: BrokerVercelBoardService;
+  /** Durable room convene orchestrator exposed through defineOperation. */
+  roomConveneService?: RoomConveneService;
   routeAliasService?: BrokerRouteAliasService;
   agentRosterService?: AgentRosterService;
   /** Operator session names; absent without broker SQLite persistence. */
@@ -1241,6 +1245,28 @@ export function createBrokerHttpRouter(
         : error instanceof Error && /^t3_[a-zA-Z0-9_]+$/.test(error.message) ? error.message : "t3_request_failed";
       json(response, 400, { error: message });
     }
+    return;
+  }
+
+  if (await dispatchOperationHttp({
+    method,
+    url,
+    request,
+    response,
+    operations: DEFINED_OPERATIONS,
+    handlers: {
+      "rooms.convene": deps.roomConveneService
+        ? (input) => deps.roomConveneService!.convene(input)
+        : undefined,
+      "rooms.convene.status": deps.roomConveneService
+        ? (input) => deps.roomConveneService!.status(input)
+        : undefined,
+    },
+    forwardedNodeId,
+    denyRemoteMutation,
+    readBody: readRequestBody,
+    sendJson: json,
+  })) {
     return;
   }
 

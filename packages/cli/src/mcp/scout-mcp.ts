@@ -24,6 +24,8 @@ import {
   type LiveTerminalSession,
 } from "@openscout/runtime/harnesses";
 import { registerChatListeningTools } from "./chat-listening-tools.ts";
+import { DEFINED_OPERATIONS } from "@openscout/runtime/operations";
+import { registerOperationTools } from "./operation-tools.ts";
 import { chatListeningRequest } from "../cli/commands/chat-listening.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { readFileSync } from "node:fs";
@@ -3521,6 +3523,7 @@ export function createScoutMcpServer(options: {
     { env },
     operation, body,
   ));
+  registerOperationTools(server, DEFINED_OPERATIONS, aliasBrokerRequest);
 
   const aliasToolCaller = async (senderId: string | undefined, currentDirectory: string) => {
     const callerSessionId = env.OPENSCOUT_SESSION_ID?.trim()
