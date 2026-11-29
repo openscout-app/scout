@@ -5,6 +5,11 @@ import {
   type RoomsConveneOutput,
   type RoomsConveneStatusOutput,
 } from "@openscout/runtime/operations";
+import {
+  requestScoutBrokerJson,
+  ScoutBrokerHttpError,
+} from "@openscout/runtime/client";
+import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import {
@@ -60,24 +65,37 @@ function formatConveneRecord(record: RoomConveneRecord, joinUrl?: string | null)
 }
 
 async function brokerOperationRequest<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(new URL(path, resolveScoutBrokerUrl()), {
-    ...init,
-    headers: {
-      ...(init?.body ? { "content-type": "application/json" } : {}),
-      ...(init?.headers ?? {}),
-    },
-    signal: AbortSignal.timeout(30_000),
-  });
-  const payload = await response.json().catch(() => ({})) as Record<string, unknown>;
-  if (!response.ok) {
-    const issues = Array.isArray(payload.issues)
-      ? ` (${(payload.issues as Array<{ path?: string; message?: string }>).map((i) => `${i.path || "input"}: ${i.message}`).join("; ")})`
-      : "";
-    throw new ScoutCliError(
-      String(payload.message ?? payload.detail ?? payload.error ?? `Broker returned HTTP ${response.status}`) + issues,
-    );
+  const baseUrl = resolveScoutBrokerUrl();
+  const method = (init?.method ?? "GET").toUpperCase() === "POST" ? "POST" : "GET";
+  let body: unknown = undefined;
+  if (typeof init?.body === "string" && init.body.length > 0) {
+    body = JSON.parse(init.body);
   }
-  return payload as T;
+  try {
+    return await requestScoutBrokerJson<T>(baseUrl, path, {
+      method,
+      ...(body !== undefined ? { body } : {}),
+      signal: AbortSignal.timeout(30_000),
+      socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl),
+    });
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError) {
+      let payload: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(error.body);
+        if (parsed && typeof parsed === "object") payload = parsed as Record<string, unknown>;
+      } catch {
+        // Non-JSON error body; fall back to HTTP status text.
+      }
+      const issues = Array.isArray(payload.issues)
+        ? ` (${(payload.issues as Array<{ path?: string; message?: string }>).map((i) => `${i.path || "input"}: ${i.message}`).join("; ")})`
+        : "";
+      throw new ScoutCliError(
+        String(payload.message ?? payload.detail ?? payload.error ?? `Broker returned HTTP ${error.status}`) + issues,
+      );
+    }
+    throw error;
+  }
 }
 
 export async function runRoomCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
