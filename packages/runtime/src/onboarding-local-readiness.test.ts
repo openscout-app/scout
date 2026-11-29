@@ -16,7 +16,16 @@ if (process.env.OPENSCOUT_ONBOARDING_READINESS_CHILD !== "1") {
 } else {
 let subprocessCalls = 0;
 const childProcess = await import("node:child_process");
-const forbidSubprocess = () => { subprocessCalls += 1; throw new Error("Onboarding readiness started a subprocess"); };
+// Path resolution asks getconf for the macOS socket directory (instance.ts).
+// That fixed OS query is not a readiness probe, so it is answered here and
+// every other launch still counts and throws.
+const isSocketDirectoryQuery = (file: unknown, args: unknown) =>
+  file === "/usr/bin/getconf" && Array.isArray(args) && args[0] === "DARWIN_USER_TEMP_DIR";
+const forbidSubprocess = (file?: unknown, args?: unknown) => {
+  if (isSocketDirectoryQuery(file, args)) return `${tmpdir()}\n`;
+  subprocessCalls += 1;
+  throw new Error("Onboarding readiness started a subprocess");
+};
 // Deny all launch exports, including the default namespace and fork. Enumerating
 // exports avoids the fence mistaking deny-only mock property names for calls.
 const launchExport = /^(?:exec|spawn)|^(?:fork|ChildProcess)$/;

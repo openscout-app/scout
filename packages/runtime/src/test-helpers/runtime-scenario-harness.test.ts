@@ -198,6 +198,7 @@ export class RuntimeScenarioHarness {
   private readonly servers = new Set<ReturnType<typeof Bun.serve>>();
   private readonly pairingRegistries = new Set<SessionRegistry>();
   private readonly tempRoots = new Set<string>();
+  private readonly pairingHomes = new Set<string>();
 
   async dispose(): Promise<void> {
     for (const broker of this.brokers) {
@@ -221,6 +222,7 @@ export class RuntimeScenarioHarness {
       rmSync(root, { recursive: true, force: true });
     }
     this.tempRoots.clear();
+    this.pairingHomes.clear();
   }
 
   async startBroker(input: {
@@ -258,6 +260,11 @@ export class RuntimeScenarioHarness {
         // broker run from this checkout would take the dev default.
         OPENSCOUT_INSTANCE: "prod",
         OPENSCOUT_ATTRIBUTION_KEY_FILE: join(controlHome, "attribution-key"),
+        // A pairing fixture lives under the HOME it was made for; the support
+        // override above would otherwise move the pairing home away from it.
+        ...(input.env?.HOME && this.pairingHomes.has(input.env.HOME)
+          ? { OPENSCOUT_PAIRING_HOME: join(input.env.HOME, ".openscout", "state", "pairing") }
+          : {}),
         ...input.env,
       },
       stdout: "pipe",
@@ -520,7 +527,8 @@ export class RuntimeScenarioHarness {
   configurePairingHome(port: number): string {
     const home = mkdtempSync(join(tmpdir(), "openscout-pairing-home-"));
     this.tempRoots.add(home);
-    const pairingRoot = join(home, ".scout", "pairing");
+    this.pairingHomes.add(home);
+    const pairingRoot = join(home, ".openscout", "state", "pairing");
     mkdirSync(pairingRoot, { recursive: true });
     writeFileSync(join(pairingRoot, "config.json"), JSON.stringify({ port, secure: false }), "utf8");
     writeFileSync(join(pairingRoot, "runtime.json"), JSON.stringify({ status: "paired" }), "utf8");

@@ -172,7 +172,7 @@ describe("pairing session agents", () => {
     const originalHome = process.env.HOME;
     const tempHome = mkdtempSync(join(tmpdir(), "openscout-pairing-home-"));
     try {
-      const pairingRoot = join(tempHome, ".scout", "pairing");
+      const pairingRoot = join(tempHome, ".openscout", "state", "pairing");
       mkdirSync(pairingRoot, { recursive: true });
       writeFileSync(join(pairingRoot, "config.json"), JSON.stringify({ workspace: { root: "/tmp" } }), "utf8");
       writeFileSync(join(pairingRoot, "runtime.json"), JSON.stringify({ status: "paired" }), "utf8");

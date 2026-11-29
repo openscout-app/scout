@@ -42,12 +42,13 @@ test("a bad update leaves the current generation intact, not a legacy fallback",
   expect(readdirSync(join(f.home, ".locks"))).toEqual([]);
 });
 test("remove blocks a legacy copy, frees old generations and allows reinstall", () => {
-  const f = fixture(); const legacy = join(f.root, "legacy", "extensions", "mesh");mkdirSync(join(legacy, "bin"), { recursive: true });
+  // ~/.openscout is the home; ~/.scout is read only as the legacy fallback.
+  const f = fixture(); const legacy = join(f.root, ".scout", "extensions", "mesh");mkdirSync(join(legacy, "bin"), { recursive: true });
   writeFileSync(join(legacy, "extension.json"), JSON.stringify({ api: 1, command: "bin/run" }));writeFileSync(join(legacy, "bin/run"), "#!/bin/sh\nexit 0");chmodSync(join(legacy, "bin/run"), 0o700);
-  const env = { SCOUT_HOME: f.root, OPENSCOUT_HOME: join(f.root, "legacy") };
+  const env = { HOME: f.root };
   mutateScoutExtension("install", "mesh", f.source, env);mutateScoutExtension("remove", "mesh", undefined, env);
   expect(findScoutExtension("mesh", env)).toMatchObject({ removed: true, refused: expect.stringContaining("was removed") });
-  expect(readdirSync(join(f.home, ".installed", "mesh"))).toHaveLength(1);
+  expect(readdirSync(join(f.root, ".openscout", "extensions", ".installed", "mesh"))).toHaveLength(1);
   expect(mutateScoutExtension("install", "mesh", f.source, env).status).toBe("installed");
 });
 test("unmanaged or dangling installs are never overwritten or removed", () => {

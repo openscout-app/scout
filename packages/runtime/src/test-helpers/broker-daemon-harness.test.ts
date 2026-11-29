@@ -151,6 +151,7 @@ export function createBrokerDaemonTestHarness() {
   };
   const hangingServers = new Set<ReturnType<typeof Bun.serve>>();
   const pairingHomes = new Set<string>();
+  const pairingRootOf = (home: string) => join(home, ".openscout", "state", "pairing");
   const temporaryDirectories = new Set<string>();
 
   afterEach(async () => {
@@ -249,6 +250,11 @@ export function createBrokerDaemonTestHarness() {
         // A supervisor pins the instance on what it launches; unpinned, a
         // broker run from this checkout would take the dev default.
         OPENSCOUT_INSTANCE: "prod",
+        // A pairing fixture lives under the HOME it was made for; the support
+        // override above would otherwise move the pairing home away from it.
+        ...(input.env?.HOME && pairingHomes.has(input.env.HOME)
+          ? { OPENSCOUT_PAIRING_HOME: pairingRootOf(input.env.HOME) }
+          : {}),
         ...input.env,
         ...(input.devInstance ? {
           OPENSCOUT_INSTANCE: "dev-ask-restart-test",
@@ -694,7 +700,7 @@ export function createBrokerDaemonTestHarness() {
   function configurePairingHome(port: number): string {
     const home = mkdtempSync(join(tmpdir(), "openscout-pairing-home-"));
     pairingHomes.add(home);
-    const pairingRoot = join(home, ".scout", "pairing");
+    const pairingRoot = pairingRootOf(home);
     mkdirSync(pairingRoot, { recursive: true });
     writeFileSync(join(pairingRoot, "config.json"), JSON.stringify({ port, secure: false }), "utf8");
     writeFileSync(join(pairingRoot, "runtime.json"), JSON.stringify({ status: "paired" }), "utf8");
