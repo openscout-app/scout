@@ -19,7 +19,8 @@ import { CUT_DIRECTORY, RESERVATION_FILES, RESERVATION_BYTES, reserveName, cutCh
 import {readNodeIdentity, nodeIdentityPath} from "../node-identity.js";
 import {resolveOpenScoutInstanceName} from "../instance.js";
 import {PAIRING_HOST_BINDING_FILE, readPairingHostBinding, publishPairingHostBinding, rebindPairingHostBindingPath,
-  persistentFileIdentity, type PairingBindingHost, type PairingHostBinding} from "./host-binding.js";
+  replaceWithFreshHostBinding, isLegacyDeviceInodeAuthority, persistentFileIdentity,
+  type PairingBindingHost, type PairingHostBinding} from "./host-binding.js";
 
 import {reclaimCapsuleStaging, type CapsuleReclamationReceipt} from "./trust-reclamation.js";
 export type {CapsuleReclamationReceipt} from "./trust-reclamation.js";
@@ -148,6 +149,7 @@ export class PairingTrustOwner {
   private binding: PairingHostBinding | null = null;
   private bindingStat: string | null = null;
   private bindingMaintenance = false;
+  private maintenanceRootId: string | null = null;
   constructor(path: string, private readonly options: PairingTrustOwnerOptions = {}) { this.path = canonical(path); }
   private host(): PairingBindingHost {
     if (this.options.host) return this.options.host();
@@ -275,6 +277,81 @@ export class PairingTrustOwner {
       this.bindingMaintenance = false;
     }
   }
+  /** Hard-break upgrade off legacy APFS `dev:ino` authorities onto a fresh
+   * Ed25519-signed `host-store:<uuid>` authority while preserving all verified
+   * trusted peers. Handles both already-bound legacy `dev:ino` stores and
+   * unbound legacy stores whose APFS `st_dev` changed (same inode). */
+  refreshLegacyAuthority(migrationId: string, options: {quiescent: true}): PairingHostBinding {
+    if (options?.quiescent !== true) refuse("host_binding_quiescence_required");
+    const root = this.root(true)!;
+    if (adapters.has(root.id) || [...liveInvocations].some(item => item.active && (item.root.id === root.id || item.root.path === this.path))) {
+      refuse("host_binding_holder_active");
+    }
+    if (this.binding && !isLegacyDeviceInodeAuthority(this.binding.authorityId)) {
+      this.readAuthority();
+      this.syncDirectory(root);
+      return structuredClone(this.binding);
+    }
+    const inventory = readdirSync(root.path);
+    if (inventory.some(name => name.startsWith(CAPSULE_PREFIX) || name.startsWith(".pairing-v2")
+      || name === MARKER || name.startsWith(".pairing-"))) {
+      refuse("host_binding_legacy_store_required");
+    }
+    const ownerFiles = inventory.filter(name => name.startsWith(PREFIX)).sort();
+    const host = this.host();
+    const stat = lstatSync(this.path);
+    owned(stat, true);
+    const physical = id(stat);
+    let verifyRoot: PairingRootIdentity = root;
+    if (!this.binding && ownerFiles.length > 0) {
+      const firstRaw = this.readFile(root, `${PREFIX}1.json`);
+      if (!firstRaw) refuse("generation_missing");
+      let firstRootId: unknown;
+      try { firstRootId = JSON.parse(firstRaw.toString())?.generation?.rootId; } catch { refuse("generation_invalid"); }
+      if (typeof firstRootId === "string" && isLegacyDeviceInodeAuthority(firstRootId)) {
+        const [, recordedIno] = firstRootId.split(":");
+        if (recordedIno !== String(stat.ino)) refuse("generation_invalid");
+        verifyRoot = Object.freeze({path: this.path, id: firstRootId});
+      }
+    }
+    this.bindingMaintenance = true;
+    this.maintenanceRootId = verifyRoot.id !== root.id ? verifyRoot.id : null;
+    try {
+      const before = this.readyState(verifyRoot);
+      if (before.managed || before.pendingStage || before.adoption) refuse("host_binding_legacy_store_required");
+      const canonicalProjection = encodePeers(before.peers);
+      const stage = join(this.path, `.pairing-refresh-${randomUUID()}.tmp`);
+      const stageFd = openSync(stage, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+      try { writeFileSync(stageFd, canonicalProjection); fsyncSync(stageFd); } finally { closeSync(stageFd); }
+      try {
+        const currentStat = lstatSync(this.path);
+        owned(currentStat, true);
+        if (id(currentStat) !== physical) refuse("root_replaced");
+        renameSync(stage, join(this.path, PEERS));
+      } catch (error) {
+        try { unlinkSync(stage); } catch { /* ignore */ }
+        throw error;
+      }
+      for (const name of ownerFiles) {
+        unlinkSync(join(this.path, name));
+      }
+      const updated = replaceWithFreshHostBinding(this.path, host, migrationId, () => {
+        const currentStat = lstatSync(this.path);
+        owned(currentStat, true);
+        if (id(currentStat) !== physical) refuse("root_replaced");
+      }, refuse);
+      this.maintenanceRootId = null;
+      this.binding = null;
+      this.bindingStat = null;
+      this.loadBinding();
+      const after = this.readyState(this.root()!);
+      if (JSON.stringify(after.peers) !== JSON.stringify(before.peers)) refuse("revision_conflict");
+      return structuredClone(updated);
+    } finally {
+      this.maintenanceRootId = null;
+      this.bindingMaintenance = false;
+    }
+  }
   private root(create = false): PairingRootIdentity | null {
     if (create) {
       const missing: string[] = []; let directory = this.path;
@@ -296,7 +373,7 @@ export class PairingTrustOwner {
     if (this.physicalRootId !== null && id(stat) !== this.physicalRootId) refuse("root_replaced");
     this.physicalRootId = id(stat);
     const binding = this.loadBinding();
-    return Object.freeze({path: this.path, id: binding?.authorityId ?? this.physicalRootId});
+    return Object.freeze({path: this.path, id: this.maintenanceRootId ?? binding?.authorityId ?? this.physicalRootId});
   }
   private check(root: PairingRootIdentity) { if (this.root()?.id !== root.id) refuse("root_replaced"); }
   private readFile(root: PairingRootIdentity, name: string, stagedGeneration = name.startsWith(PREFIX)): Buffer | null {

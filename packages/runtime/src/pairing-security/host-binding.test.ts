@@ -80,6 +80,42 @@ test("persistent file claims survive device renumbering and distinguish inode re
  const stat=lstatSync(dir());
  expect(persistentFileIdentity({...stat,dev:stat.dev+1} as typeof stat)).toBe(persistentFileIdentity(stat));
  expect(persistentFileIdentity({...stat,birthtimeMs:stat.birthtimeMs+1} as typeof stat)).not.toBe(persistentFileIdentity(stat));
+ expect(persistentFileIdentity({...stat,birthtimeMs:0,ctimeMs:1_700_000_000_000} as typeof stat)).toBe(`${stat.ino}:1700000000000000`);
+});
+test("refreshLegacyAuthority upgrades a bound or APFS-renumbered dev:ino store to pure UUID host-store authority",()=>{
+ const path=dir(),h=host();
+ const legacy=new PairingTrustOwner(path);
+ legacy.mutate(0,"grant",{type:"grant",peer});
+ const boundLegacy=bound(path,h).bindToHost("initial-legacy",{quiescent:true});
+ expect(boundLegacy.authorityId).toMatch(/^[0-9]+:[0-9]+$/);
+
+ const refreshed=bound(path,h).refreshLegacyAuthority("hard-break-apfs",{quiescent:true});
+ expect(refreshed.authorityId).toMatch(/^host-store:[a-f0-9-]{36}$/);
+ expect(refreshed.authorityId).toBe(`host-store:${refreshed.storeId}`);
+ expect(readdirSync(path).filter(n=>n.startsWith("trusted-peers.owner."))).toEqual([]);
+ expect(bound(path,h).read()).toEqual({revision:0,peers:[peer]});
+ expect(bound(path,h).refreshLegacyAuthority("hard-break-apfs",{quiescent:true})).toEqual(refreshed);
+ // Subsequent mutations write owner generations under the pure UUID authority.
+ const secondPeer={publicKey:"b".repeat(64),pairedAt:"2026-01-02T00:00:00.000Z"};
+ bound(path,h).mutate(0,"grant-2",{type:"grant",peer:secondPeer});
+ const gen1=JSON.parse(readFileSync(join(path,"trusted-peers.owner.1.json"),"utf8")).generation;
+ expect(gen1.rootId).toBe(refreshed.authorityId);
+ expect(bound(path,h).read().peers).toEqual([peer,secondPeer]);
+});
+test("refreshLegacyAuthority recovers an unbound legacy store whose APFS st_dev changed while preserving inode check",()=>{
+ const path=dir(),h=host();
+ new PairingTrustOwner(path).mutate(0,"grant",{type:"grant",peer});
+ const genPath=join(path,"trusted-peers.owner.1.json");
+ const envelope=JSON.parse(readFileSync(genPath,"utf8"));
+ const [oldDev,ino]=envelope.generation.rootId.split(":");
+ envelope.generation.rootId=`${Number(oldDev)+1}:${ino}`;
+ const {createHash}=require("node:crypto") as typeof import("node:crypto");
+ envelope.sha256=createHash("sha256").update(JSON.stringify(envelope.generation)).digest("hex");
+ writeFileSync(genPath,JSON.stringify(envelope),{mode:0o600});
+
+ const refreshed=bound(path,h).refreshLegacyAuthority("apfs-dev-renumber",{quiescent:true});
+ expect(refreshed.authorityId).toMatch(/^host-store:[a-f0-9-]{36}$/);
+ expect(bound(path,h).read()).toEqual({revision:0,peers:[peer]});
 });
 test("a host-bound store can cut over and resume v2 authority with the same binding",()=>{
  const path=dir(),h=host(),o=bound(path,h);const result=o.mutate(0,"grant",{type:"grant",peer});

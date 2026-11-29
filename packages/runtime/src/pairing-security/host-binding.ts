@@ -23,13 +23,16 @@ const hex = /^[a-f0-9]{64}$/;
 const token = /^[a-zA-Z0-9._:-]{1,128}$/;
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 export function physicalFileIdentity(stat: Stats): string { return `${stat.dev}:${stat.ino}`; }
+export function isLegacyDeviceInodeAuthority(authorityId: string): boolean { return /^[0-9]+:[0-9]+$/.test(authorityId); }
 /** Persistent file claims are scoped by the authenticated store, not st_dev.
- * Birth time distinguishes an inode reused after deletion. Live descriptor
- * checks still compare dev+ino before and after every operation. */
+ * Birth time (falling back to ctime on filesystems without birthtime)
+ * distinguishes an inode reused after deletion. Live descriptor checks still
+ * compare dev+ino before and after every operation. */
 export function persistentFileIdentity(stat: Stats): string {
-  const birth = Math.round(stat.birthtimeMs * 1000);
-  if (!Number.isSafeInteger(birth) || birth <= 0) throw new Error("pairing_trust_file_birthtime_unavailable");
-  return `${stat.ino}:${birth}`;
+  const rawTimestamp = stat.birthtimeMs > 0 ? stat.birthtimeMs : stat.ctimeMs;
+  const stamp = Math.round(rawTimestamp * 1000);
+  if (!Number.isSafeInteger(stamp) || stamp <= 0) throw new Error("pairing_trust_file_birthtime_unavailable");
+  return `${stat.ino}:${stamp}`;
 }
 function payload(binding: PairingHostBinding) {
   const {signature: _, ...signed} = binding;
@@ -157,6 +160,50 @@ export function rebindPairingHostBindingPath(
   try { check(); fsyncSync(dir); check(); } finally { closeSync(dir); }
   const observed = readPairingHostBinding(path, host, fail);
   if (observed.storeId !== existing.storeId || observed.authorityId !== existing.authorityId || observed.migrationId !== migrationId) {
+    fail("host_binding_conflict");
+  }
+  return observed;
+}
+
+/** Atomically replaces or creates a host binding with a fresh UUID-backed
+ * `host-store:<uuid>` authority (removing legacy APFS `dev:ino` identifiers). */
+export function replaceWithFreshHostBinding(
+  path: string,
+  host: PairingBindingHost,
+  migrationId: string,
+  check: () => void,
+  fail: Failure,
+): PairingHostBinding {
+  if (typeof migrationId !== "string" || !token.test(migrationId)
+    || typeof host.instanceId !== "string" || !token.test(host.instanceId)) {
+    return fail("host_binding_invalid");
+  }
+  const storeId = randomUUID();
+  const next: PairingHostBinding = {
+    schema: "scout.pairing-host-binding/v1",
+    hostKeyId: nodeKeyId(host.identity.publicKey),
+    instanceId: host.instanceId,
+    storeId,
+    path,
+    authorityId: `host-store:${storeId}`,
+    migrationId,
+    signature: "",
+  };
+  next.signature = signNodePayload(host.identity, payload(next));
+  const temporary = join(path, `.pairing-host-binding-${randomUUID()}.tmp`);
+  const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  try { writeFileSync(fd, `${JSON.stringify(next, null, 2)}\n`); fsyncSync(fd); } finally { closeSync(fd); }
+  try {
+    check();
+    renameSync(temporary, join(path, PAIRING_HOST_BINDING_FILE));
+  } catch (error) {
+    try { unlinkSync(temporary); } catch { /* ignore cleanup failure */ }
+    throw error;
+  }
+  const dir = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try { check(); fsyncSync(dir); check(); } finally { closeSync(dir); }
+  const observed = readPairingHostBinding(path, host, fail);
+  if (observed.storeId !== storeId || observed.authorityId !== next.authorityId || observed.migrationId !== migrationId) {
     fail("host_binding_conflict");
   }
   return observed;
