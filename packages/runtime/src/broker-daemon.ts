@@ -4,6 +4,7 @@ import { createTurnCredentialIssuer, installTurnCredentialIssuer, verifyTurnCred
 import { BrokerWorkRetryService } from "./broker-work-retry.js";
 import { BrokerVercelBoardService } from "./vercel-board/service.js";
 import { createVercelBoardRoomBridge, selectActiveVercelBoardLocalAgents } from "./vercel-board/room-bridge.js";
+import { createBoardObserverAdapter, createObserverConfigReader, ObserverSupervisor } from "./observers/index.js";
 import { RoomConveneService } from "./room-convene-service.js";
 import { HubCollectorService } from "./hub/collector.js";
 import { ManagedAgentsPuller } from "./hub/managed-agents.js";
@@ -2658,6 +2659,16 @@ const vercelBoardService = routeAliasDatabase ? new BrokerVercelBoardService({
   warn: (message, error) => console.warn(`[openscout-runtime] ${message}`, error ?? ""),
 }) : undefined;
 
+const observerSupervisor = new ObserverSupervisor({
+  readConfig: createObserverConfigReader(),
+  warn: (message, error) => console.warn(`[openscout-runtime] ${message}`, error ?? ""),
+});
+if (vercelBoardService) {
+  observerSupervisor
+    .register(createBoardObserverAdapter("hosted-board", vercelBoardService))
+    .register(createBoardObserverAdapter("vercel-board", vercelBoardService));
+}
+
 const terminalReportDeliveryService = new BrokerTerminalReportDeliveryService({
   nodeId,
   flightById: (id) => journal.getFlight(id),
@@ -4706,6 +4717,7 @@ const routeRequest = createBrokerHttpRouter({
   externalSessionService,
   t3Service,
   vercelBoardService,
+  observerSupervisor,
   roomConveneService,
   routeAliasService,
   agentRosterService,
@@ -5373,6 +5385,7 @@ function startBrokerCoordination(): void {
 
   slackWorkerSupervisor?.start();
   void vercelBoardService?.start().catch(error => console.error("[openscout-runtime] Vercel Board adapter did not start:", error));
+  void observerSupervisor.start().catch(error => console.error("[openscout-runtime] Declarative observer supervisor did not start:", error));
   roomConveneService.start();
   hubCollector?.start();
   managedAgentsPuller?.start();
@@ -5405,6 +5418,7 @@ async function shutdownBroker(exitCode = 0): Promise<void> {
   meshApprovalShare.stop();
   await nativePermissions.close().catch(() => undefined);
   await slackWorkerSupervisor?.stop();
+  await observerSupervisor.stop();
   await vercelBoardService?.stop();
   roomConveneService.stop();
   await hubCollector?.stop();

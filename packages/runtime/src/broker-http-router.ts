@@ -18,6 +18,7 @@ import { RoleSlotError } from "./role-slots-store.js";
 import { RolePassError } from "./role-pass-scheduler.js";
 import { roleSlotBoardCards } from "./broker-roles-http.js";
 import { BrokerVercelBoardService, VercelBoardServiceError, VercelBoardConnectionError } from "./vercel-board/service.js";
+import type { ObserverSupervisor } from "./observers/supervisor.js";
 import { DEFINED_OPERATIONS, dispatchOperationHttp } from "./operations/index.js";
 import type { RoomConveneService } from "./room-convene-service.js";
 import { readHerdrWorkspaces, type HerdrWorkspacesReadDeps } from "./broker-herdr-workspaces-read.js";
@@ -428,6 +429,7 @@ export type BrokerHttpRouterDeps = {
   t3Service?: BrokerT3Service;
   /** The Vercel Board adapter; it answers on each host that connected. */
   vercelBoardService?: BrokerVercelBoardService;
+  observerSupervisor?: ObserverSupervisor;
   /** Durable room convene orchestrator exposed through defineOperation. */
   roomConveneService?: RoomConveneService;
   routeAliasService?: BrokerRouteAliasService;
@@ -1273,6 +1275,17 @@ export function createBrokerHttpRouter(
     readBody: readRequestBody,
     sendJson: json,
   })) {
+    return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/observers") {
+    if (!deps.observerSupervisor) { json(response, 503, { error: "observers_unavailable" }); return; }
+    json(response, 200, await deps.observerSupervisor.status());
+    return;
+  }
+  if (method === "POST" && url.pathname === "/v1/observers/reconcile") {
+    if (!deps.observerSupervisor) { json(response, 503, { error: "observers_unavailable" }); return; }
+    json(response, 200, await deps.observerSupervisor.reconcileNow());
     return;
   }
 
