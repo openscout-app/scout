@@ -1384,7 +1384,10 @@ export class BrokerVercelBoardService {
     return { url: request.url.replace(/\/+$/, ""), transport: "protocol" };
   }
 
-  async connect(request: VercelBoardConnectRequest): Promise<VercelBoardConnectResponse> {
+  async connect(
+    request: VercelBoardConnectRequest,
+    options: { persist?: boolean } = {},
+  ): Promise<VercelBoardConnectResponse> {
     if (!request || typeof request !== "object") throw new VercelBoardServiceError(400, "invalid_request", "A connect request is required.");
     const target = this.targetOf(request);
     const credentialErrors = validateVercelBoardCredentialReference(request.credential);
@@ -1427,7 +1430,7 @@ export class BrokerVercelBoardService {
     // A team board's worker serves connect and then the connection: one process, one in-memory test board.
     const worker = draft.transport === "vercel_api" ? this.worker(draft, credential) : undefined;
     try {
-      const response = await this.connectWith(request, draft, credential, worker);
+      const response = await this.connectWith(request, draft, credential, worker, options);
       return response;
     } catch (error) {
       worker?.stop();
@@ -1435,9 +1438,22 @@ export class BrokerVercelBoardService {
     }
   }
 
+  /** Stop and remove an in-memory board connection (used by declarative observers on disable/removal). */
+  async disconnect(connectionId: string): Promise<boolean> {
+    this.clearReclaim(connectionId);
+    const live = this.live.get(connectionId);
+    if (!live) return false;
+    this.close(live, "stopped");
+    this.live.delete(connectionId);
+    return true;
+  }
+
   private async connectWith(
     request: VercelBoardConnectRequest,
-    draft: VercelBoardConnectionConfig, credential: VercelBoardCredential, worker: VercelBoardWorkerSupervisor | undefined,
+    draft: VercelBoardConnectionConfig,
+    credential: VercelBoardCredential,
+    worker: VercelBoardWorkerSupervisor | undefined,
+    options: { persist?: boolean } = {},
   ): Promise<VercelBoardConnectResponse> {
     const presence = () => ({
       listener: this.options.nodeId,
@@ -1469,7 +1485,9 @@ export class BrokerVercelBoardService {
       probe = await this.probe(ready, config);
       if (probe.state === "completed") config.verifiedAt = this.now();
     }
-    await this.file.put(config);
+    if (options.persist !== false) {
+      await this.file.put(config);
+    }
     const live = await this.open(config, worker ? { credential, worker } : undefined);
     if (live.state === "connecting" && this.options.autoStart === false) live.state = "following";
     for (const channel of config.channels) await this.room(live, channel).catch(error => this.options.warn?.(`[vercel-board] room for ${channel} not made`, error));
@@ -1643,9 +1661,11 @@ export class BrokerVercelBoardService {
 
   async status(connectionId?: string): Promise<VercelBoardConnectionStatus[]> {
     const configs = await this.file.list();
+    const seen = new Set<string>();
     const out: VercelBoardConnectionStatus[] = [];
     for (const config of configs) {
       if (connectionId && config.id !== connectionId) continue;
+      seen.add(config.id);
       const live = this.live.get(config.id);
       if (live) { out.push(this.statusOf(live)); continue; }
       const store = new VercelBoardStore(this.options.database, this.now);
@@ -1663,6 +1683,11 @@ export class BrokerVercelBoardService {
         dispatcher: this.dispatcherSummary(config),
         roomRouter: { subscribedThreads: store.subscribedThreadCount(config.id), pendingBursts: 0, recentWakes: [] },
       });
+    }
+    for (const live of this.live.values()) {
+      if (seen.has(live.config.id)) continue;
+      if (connectionId && live.config.id !== connectionId) continue;
+      out.push(this.statusOf(live));
     }
     if (connectionId && !out.length) throw new VercelBoardServiceError(404, "not_found", `No board connection ${connectionId}.`, "Run: scout integration connect vercel-board --team <team> --board scout --credential secret_cli:<entry>");
     return out;

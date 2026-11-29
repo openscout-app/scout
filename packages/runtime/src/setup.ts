@@ -2294,22 +2294,35 @@ export function resolveScoutCliInvocation(): string | null {
 /**
  * The CLI that ships with this runtime, for a hook that calls the runtime's
  * own routes: a checkout's CLI comes before a global `scout`, which can be an
- * older release that lacks the hook's command. An installed package has no
- * source entry, and its global `scout` is the same release.
+ * older release that lacks the hook's command. Prefer the self-contained
+ * bundled `dist/main.mjs` whenever built so hooks never break on live
+ * `node_modules` symlink churn across sibling worktrees; fall back to
+ * `src/main.ts` only in an unbuilt dev checkout.
  */
 export function resolveRuntimeScoutCliInvocation(): string | null {
   const explicit = normalizeOptionalString(process.env.OPENSCOUT_SCOUT_COMMAND);
   if (explicit) return explicit;
-  const sourceEntry = resolveScoutCliSourceEntry();
-  const bun = sourceEntry ? resolveBunExecutable() : null;
-  if (sourceEntry && bun) return `${shellQuote(bun)} ${shellQuote(sourceEntry)}`;
+  const entry = resolveScoutCliBundledEntry() ?? resolveScoutCliSourceEntry();
+  const bun = entry ? resolveBunExecutable() : null;
+  if (entry && bun) return `${shellQuote(bun)} ${shellQuote(entry)}`;
   return resolveScoutCliInvocation();
 }
 
+/** Bundled packages/cli/dist/main.mjs beside this runtime, from dist/runtime/, src/, or dist/. */
+export function resolveScoutCliBundledEntry(baseDir = dirname(fileURLToPath(import.meta.url))): string | null {
+  const candidates = [
+    resolve(baseDir, "..", "main.mjs"),
+    resolve(baseDir, "..", "..", "cli", "dist", "main.mjs"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
 /** packages/cli/src/main.ts beside this runtime, from either src/ or a built dist/. */
-function resolveScoutCliSourceEntry(): string | null {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const entry = resolve(here, "..", "..", "cli", "src", "main.ts");
+function resolveScoutCliSourceEntry(baseDir = dirname(fileURLToPath(import.meta.url))): string | null {
+  const entry = resolve(baseDir, "..", "..", "cli", "src", "main.ts");
   return existsSync(entry) ? entry : null;
 }
 
