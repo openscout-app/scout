@@ -330,6 +330,50 @@ for await (const line of rl) {
     await adapter.shutdown();
   });
 
+  test("fails the turn when Claude reports an API error as a successful result", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "openscout-claude-auth-"));
+    tempPaths.add(tempRoot);
+
+    // The shape Claude Code emits when its login is rejected.
+    writeFakeClaudeExecutable(tempRoot, `#!/usr/bin/env bun
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  const text = "Failed to authenticate. API Error: 401 OAuth access token is invalid.";
+  console.log(JSON.stringify({
+    type: "assistant",
+    error: "authentication_failed",
+    message: { role: "assistant", content: [{ type: "text", text }] },
+  }));
+  console.log(JSON.stringify({ type: "result", subtype: "success", is_error: true, api_error_status: 401, result: text }));
+  break;
+}
+`);
+
+    process.env.PATH = `${tempRoot}:${originalPath ?? ""}`;
+    const adapter = createAdapter({
+      sessionId: `claude-test-${crypto.randomUUID()}`,
+      name: "Claude Auth Test",
+      cwd: tempRoot,
+      env: { PATH: process.env.PATH },
+    });
+    const collector = createEventCollector();
+    adapter.on("event", (event) => collector.push(event));
+
+    await adapter.start();
+    adapter.send({ sessionId: adapter.session.id, text: "start" });
+    await collector.waitFor((events) => events.some((event) => event.event === "turn:end"));
+
+    expect(collector.events).toContainEqual(expect.objectContaining({ event: "turn:end", status: "failed" }));
+    expect(collector.events).toContainEqual(expect.objectContaining({
+      event: "block:start",
+      block: expect.objectContaining({ type: "error", message: expect.stringContaining("API Error: 401") }),
+    }));
+
+    await adapter.shutdown();
+  });
+
   test("classifies a nonzero transport exit as failed after stdout closes", async () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "openscout-claude-exit-error-"));
     tempPaths.add(tempRoot);
