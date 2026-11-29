@@ -1,4 +1,5 @@
-import { createScanner, findNodeAtLocation, getNodeValue, parseTree, SyntaxKind, type Node, type ParseError } from "jsonc-parser";
+import { findNodeAtLocation, getNodeValue, parseTree, type Node, type ParseError } from "jsonc-parser";
+import { insertJsonText as insert, removeJsonNode as removeNode } from "../settings-text.js";
 import { claudeAdapter } from "./adapters/claude.js";
 import type { LifecycleAdapter, LifecyclePoint } from "./types.js";
 
@@ -12,33 +13,6 @@ function tree(text: string): Node {
   return root;
 }
 function nodeAt(text: string, path: (string | number)[]): Node | undefined { return findNodeAtLocation(tree(text), path); }
-function insert(text: string, container: Node, value: string): string {
-  const children = container.children ?? [];
-  const last = children.at(-1);
-  const offset = last ? last.offset + last.length : container.offset + 1;
-  return text.slice(0, offset) + (last ? "," : "") + value + text.slice(offset);
-}
-function commas(text: string, start: number, end: number): number[] {
-  const scanner = createScanner(text.slice(start, end)); const out: number[] = [];
-  for (let token = scanner.scan(); token !== SyntaxKind.EOF; token = scanner.scan()) {
-    if (token === SyntaxKind.CommaToken) out.push(start + scanner.getTokenOffset());
-  }
-  return out;
-}
-/** Remove only the owned node and one separating comma, preserving other whitespace and comments. */
-function removeNode(text: string, node: Node): string {
-  const siblings = node.parent?.children ?? [];
-  const index = siblings.indexOf(node);
-  const prev = siblings[index - 1], next = siblings[index + 1];
-  const candidates = prev ? commas(text, prev.offset + prev.length, node.offset) : next ? commas(text, node.offset + node.length, next.offset) : [];
-  const comma = prev ? candidates.at(-1) : candidates[0];
-  let nextText = text.slice(0, node.offset) + text.slice(node.offset + node.length);
-  if (comma !== undefined) {
-    const position = comma > node.offset ? comma - node.length : comma;
-    nextText = nextText.slice(0, position) + nextText.slice(position + 1);
-  }
-  return nextText;
-}
 function ownCommand(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const hooks = (value as { hooks?: unknown }).hooks;
