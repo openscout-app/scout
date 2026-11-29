@@ -389,8 +389,8 @@ test("acpPermissionTool parses human-titled execute calls and invokeAcpAgent for
   })).toBeUndefined();
 
   // Interactive ACP harness offering allow_always surfaces "project" ("Always allow")
-  // and delivers the harness's allow_always optionId when chosen; Antigravity defaults
-  // to auto_approve so Scout does not layer a stricter gate over Antigravity's sandbox.
+  // and delivers the harness's allow_always optionId when chosen. Antigravity asks the
+  // same way unless the host opts into auto_approve.
   const executable = join(tempRoot, "fake-acp-always");
   writeFileSync(executable, `#!/usr/bin/env bun
 import readline from "node:readline";
@@ -442,7 +442,7 @@ for await (const line of rl) {
     expect(seenDecisions).toEqual(["once", "project", "deny"]);
     expect(interactive.output).toBe("allow-always");
 
-    // Antigravity ACP defaults to auto_approve (matching Kimi/Devin ACP) unless overridden.
+    // Antigravity ACP sends what agy asks about to Scout, not an automatic allow.
     seenDecisions = [];
     const agy = await withManagedPermissionContext(
       { id: "inv-agy", targetAgentId: "agent", conversationId: "chn-agy" } as InvocationRequest,
@@ -453,8 +453,29 @@ for await (const line of rl) {
         adapterOptions: { command: executable, args: [], requireAuth: false, requestTimeoutMs: 2_000 },
       }),
     );
-    expect(seenDecisions).toEqual([]);
-    expect(agy.output).toBe("allow-once");
+    expect(seenDecisions).toEqual(["once", "project", "deny"]);
+    expect(agy.output).toBe("allow-always");
+
+    // A host that opts into auto_approve still gets it.
+    seenDecisions = [];
+    const previous = process.env.OPENSCOUT_ANTIGRAVITY_PERMISSION_MODE;
+    process.env.OPENSCOUT_ANTIGRAVITY_PERMISSION_MODE = "auto_approve";
+    try {
+      const opted = await withManagedPermissionContext(
+        { id: "inv-agy-opt", targetAgentId: "agent", conversationId: "chn-agy-opt" } as InvocationRequest,
+        () => invokeAntigravityAcpAgent({
+          sessionId: "scout-agy-auto-2",
+          cwd: project,
+          prompt: "search",
+          adapterOptions: { command: executable, args: [], requireAuth: false, requestTimeoutMs: 2_000 },
+        }),
+      );
+      expect(seenDecisions).toEqual([]);
+      expect(opted.output).toBe("allow-once");
+    } finally {
+      if (previous === undefined) delete process.env.OPENSCOUT_ANTIGRAVITY_PERMISSION_MODE;
+      else process.env.OPENSCOUT_ANTIGRAVITY_PERMISSION_MODE = previous;
+    }
   } finally {
     configureManagedPermissionHandler(undefined);
   }

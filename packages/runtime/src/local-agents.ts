@@ -2829,6 +2829,10 @@ function endpointInvocationPrompt(
     return buildAttachedSessionInvocationPrompt(invocation, agentName);
   }
 
+  if (endpoint.transport === "antigravity_acp") {
+    return buildPlainAcpInvocationPrompt(invocation);
+  }
+
   return buildLocalAgentDirectInvocationPrompt(agentName, invocation);
 }
 
@@ -3740,6 +3744,31 @@ export function buildAttachedSessionInvocationPrompt(invocation: InvocationReque
  * how to answer. Venue rules, verbs and command reference live in the Scout
  * skill, not in front of every message.
  */
+/**
+ * What Scout sends a harness over ACP when it should read like a person typing:
+ * the task as written, then a short note on who sent it. Over ACP the turn's
+ * own answer goes back to the requester, so no reply instructions are needed.
+ */
+export function buildPlainAcpInvocationPrompt(invocation: InvocationRequest): string {
+  const contextEntries = invocationContextEntries(invocation);
+  const parts: string[] = [invocation.task];
+  const attachmentsContext = buildInvocationAttachmentsPrompt(invocation);
+  if (attachmentsContext) parts.push(attachmentsContext);
+  if (contextEntries.length > 0) {
+    parts.push(`Context: ${JSON.stringify(Object.fromEntries(contextEntries))}`);
+  }
+  if (invocation.action === "wake") {
+    parts.push(`(For your information, from ${invocation.requesterId} through Scout. No reply needed.)`);
+    return parts.join(" ");
+  }
+  if (invocation.execution?.session === "fork") {
+    const source = invocation.execution.forkFromStateId?.trim() || invocation.execution.forkFromSessionId?.trim();
+    if (source) parts.push(`(This picks up from ${source} in a new session.)`);
+  }
+  parts.push(`(From ${invocation.requesterId} through Scout.)`);
+  return parts.join(" ");
+}
+
 export function buildLocalAgentNudge(agentName: string, invocation: InvocationRequest, flightId: string): string {
   const relayCommand = brokerRelayCommand();
   const contextEntries = invocationContextEntries(invocation);

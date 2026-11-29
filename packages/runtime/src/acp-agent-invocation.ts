@@ -376,10 +376,12 @@ export function invokeAntigravityAcpAgent(options: Omit<AcpAgentInvocationOption
     adapterType: "antigravity-acp",
     label: "Google Antigravity",
     adapterOptions: {
-      // Antigravity runs inside its own sandbox and settings.json policy.
-      // Match Kimi/Devin ACP by not adding a stricter second permission gate
-      // unless explicitly opted into interactive mode.
-      permissionMode: envPermissionMode || "auto_approve",
+      // agy already allows what its own settings.json allows; what it asks
+      // about goes to Scout's permission supervisor, which continues what the
+      // operator's rules and grants allow and asks the operator about the rest,
+      // as the tmux menu does. OPENSCOUT_ANTIGRAVITY_PERMISSION_MODE=auto_approve
+      // opts a host into approving everything.
+      ...(envPermissionMode ? { permissionMode: envPermissionMode } : {}),
       ...(options.adapterOptions ?? {}),
     },
   });

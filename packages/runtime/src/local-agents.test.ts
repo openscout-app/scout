@@ -16,6 +16,7 @@ import {
   codexHomeForEndpoint,
   buildLocalAgentDirectInvocationPrompt,
   buildLocalAgentNudge,
+  buildPlainAcpInvocationPrompt,
   buildLocalAgentSystemPrompt,
   buildLocalAgentSystemPromptTemplate,
   clearEndpointFailureMetadata,
@@ -831,6 +832,28 @@ describe("local agent prompts", () => {
     expect(prompt).not.toContain("collaboration contract");
     expect(prompt).not.toContain("[ask:flt-1]");
     expect(prompt).not.toContain("@hudson <your response>");
+  });
+
+  test("agy over ACP gets the task as written and who sent it, nothing else", () => {
+    const base = {
+      id: "inv-1",
+      requesterId: "hudson",
+      requesterNodeId: "node-1",
+      targetAgentId: "shaper",
+      task: "Find the session restore race.",
+      conversationId: "dm.operator.shaper",
+      messageId: "msg-request-1",
+      ensureAwake: true,
+      stream: false,
+      createdAt: 1,
+    } as const;
+    expect(buildPlainAcpInvocationPrompt({ ...base, action: "consult" }))
+      .toBe("Find the session restore race. (From hudson through Scout.)");
+    expect(buildPlainAcpInvocationPrompt({ ...base, action: "wake" }))
+      .toBe("Find the session restore race. (For your information, from hudson through Scout. No reply needed.)");
+    const execute = buildPlainAcpInvocationPrompt({ ...base, action: "execute" });
+    expect(execute).not.toContain("broker-visible");
+    expect(execute).not.toContain("Task:");
   });
 
   test("wake nudge delivers direct messages without reply marker instructions", () => {
