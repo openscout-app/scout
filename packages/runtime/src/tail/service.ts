@@ -6,9 +6,18 @@ import { StringDecoder } from "node:string_decoder";
 
 import { redactSecrets, redactSecretsDeep } from "@openscout/agent-sessions/secret-redaction";
 
-import { findClaudePendingToolCall } from "@openscout/agent-sessions";
+import {
+  findAntigravityPendingToolCall,
+  findClaudePendingToolCall,
+  formatAntigravityWaitingFor,
+} from "@openscout/agent-sessions";
+import {
+  readAntigravitySessionRecords,
+  type AntigravitySessionRecord,
+} from "../antigravity-session-records.js";
 import { readClaudeSessionRecords, type ClaudeSessionRecord } from "../claude-session-records.js";
 
+import { AntigravitySource, antigravityIdFromLogPath } from "./antigravity-source.js";
 import { ClaudeSource } from "./claude-source.js";
 import { withProcessListPass } from "./discover.js";
 import {
@@ -25,8 +34,11 @@ import { DevinSource } from "./devin-source.js";
 import { GrokSource } from "./grok-source.js";
 import { KimiSource } from "./kimi-source.js";
 import { OpenCodeSource } from "./opencode-source.js";
+import { ManagedAgentsSource } from "./managed-agents-source.js";
 import { PiSource } from "./pi-source.js";
+import { compareTailTimes, normalizedFilterSet, tailLineKey } from "./recent-filter.js";
 import { sessionRegistryKey } from "./registry.js";
+import { parsedEventsToArray } from "./types.js";
 import type {
   DiscoveredProcess,
   DiscoveredTranscript,
@@ -38,7 +50,7 @@ import type {
   TailEventKind,
   TailContext,
   TailPendingToolCall,
-  TranscriptSource,
+  AnyTranscriptSource as TranscriptSource,
 } from "./types.js";
 
 function readPositiveIntEnv(name: string, fallback: number): number {
@@ -134,7 +146,7 @@ const INTERNAL_PERSISTED_OBSERVED_SEED_LIMIT = readPositiveIntEnv(
   "OPENSCOUT_TAIL_PERSISTED_OBSERVED_SEED_LIMIT",
   4_096,
 );
-const NATIVE_TAIL_SOURCES = new Set<TranscriptSource["name"]>(["grok", "kimi", "opencode", "cursor"]);
+const NATIVE_TAIL_SOURCES = new Set<TranscriptSource["name"]>(["grok", "kimi", "opencode", "cursor", "antigravity"]);
 const TRANSCRIPT_REPLAY_MEMO_MAX_ENTRIES = readPositiveIntEnv("OPENSCOUT_TAIL_REPLAY_MEMO_MAX_ENTRIES", 256);
 const TRANSCRIPT_REPLAY_ACTIVE_GRACE_MS = readPositiveIntEnv("OPENSCOUT_TAIL_REPLAY_MEMO_ACTIVE_GRACE_MS", 2_000);
 
@@ -213,7 +225,7 @@ type Watcher = {
   pumpInFlight: Promise<void> | null;
 };
 
-const sources: TranscriptSource[] = [GrokSource, KimiSource, ClaudeSource, CodexSource, CursorSource, OpenCodeSource, PiSource, DevinSource];
+const sources: TranscriptSource[] = [AntigravitySource, GrokSource, KimiSource, ClaudeSource, CodexSource, CursorSource, OpenCodeSource, PiSource, DevinSource, ManagedAgentsSource];
 
 const watchers = new Map<string, Watcher>(); // key = `${source}:${transcriptPath}` (one watcher per file, regardless of how many processes share it)
 const aggregateBuffer = new TailReplayBuffer(AGGREGATE_BUFFER_LIMIT);
@@ -291,12 +303,12 @@ function processForTranscript(
   processes: DiscoveredProcess[],
 ): DiscoveredProcess {
   const cwd = transcript.cwd?.trim();
-  if (cwd) {
-    const matches = processes.filter((proc) => proc.source === transcript.source && proc.cwd === cwd);
-    if (matches.length > 0) {
-      return pickPrimaryProcess(matches);
-    }
-  }
+  const matches = processes.filter((proc) => proc.source === transcript.source && (
+    proc.nativeSessionId !== undefined
+      ? proc.nativeSessionId !== null && proc.nativeSessionId === transcript.sessionId
+      : cwd && proc.cwd === cwd
+  ));
+  if (matches.length > 0) return pickPrimaryProcess(matches);
 
   return {
     pid: virtualPidForPath(transcript.transcriptPath),
@@ -361,11 +373,6 @@ function redactTailEvent(event: TailEvent): TailEvent {
     ...(event.prompt ? { prompt: redactSecretsDeep(event.prompt) } : {}),
     ...(event.raw ? { raw: redactSecretsDeep(event.raw) } : {}),
   };
-}
-
-function parsedEventsToArray(events: TailEvent | TailEvent[] | null): TailEvent[] {
-  if (!events) return [];
-  return Array.isArray(events) ? events : [events];
 }
 
 const GROK_QUIET_PHASES = new Set([
@@ -756,7 +763,7 @@ async function runWatcherPump(watcher: Watcher, observedAt: number): Promise<voi
       watcher.carry = lines.pop() ?? "";
       for (const line of lines) {
         if (!line) continue;
-        const event = watcher.source.parseLine(line, {
+        const parsed = watcher.source.parseLine(line, {
           process: watcher.process,
           transcript: watcher.transcript,
           transcriptPath: watcher.transcriptPath,
@@ -764,7 +771,7 @@ async function runWatcherPump(watcher: Watcher, observedAt: number): Promise<voi
           state: watcher.state,
         });
         watcher.lineCounter++;
-        if (event) {
+        for (const event of parsedEventsToArray(parsed)) {
           rememberWatcherEvent(watcher, event, "all");
         }
       }
@@ -884,7 +891,8 @@ async function seedTail(
       return;
     }
 
-    if (!watcher.source.parseFile && (options.reconcileInternal || watcher.source.name === "codex")) {
+    const primeCalls = watcher.source.name === "codex" || watcher.source.name === "antigravity";
+    if (!watcher.source.parseFile && (options.reconcileInternal || primeCalls)) {
       const lines = await readRecentTranscriptLines(
         watcher.transcriptPath,
         options.reconcileInternal
@@ -902,8 +910,8 @@ async function seedTail(
           lineOffset: index,
           state: watcher.state,
         });
-        if (options.reconcileInternal && parsed) {
-          rememberWatcherEvent(watcher, parsed, "internal");
+        if (options.reconcileInternal) {
+          for (const event of parsedEventsToArray(parsed)) rememberWatcherEvent(watcher, event, "internal");
         }
       });
       watcher.lineCounter = lines.length;
@@ -999,34 +1007,120 @@ export function joinClaudeRegistryStatus(
   });
 }
 
+const ANTIGRAVITY_PENDING_SCAN_WINDOW_MS = 2 * 60 * 60_000;
+const antigravityHookTools = new Map<string, AntigravitySessionRecord["toolCall"]>();
+
+export function joinAntigravitySessionStatus(
+  transcripts: DiscoveredTranscript[],
+  records: AntigravitySessionRecord[],
+): DiscoveredTranscript[] {
+  const newest = new Map<string, AntigravitySessionRecord>();
+  for (const record of records) {
+    const prior = newest.get(record.sessionId);
+    if (!prior || record.statusUpdatedAt > prior.statusUpdatedAt) {
+      newest.set(record.sessionId, record);
+    }
+  }
+  antigravityHookTools.clear();
+  return transcripts.map((transcript) => {
+    if (transcript.source !== "antigravity") return transcript;
+    const record = transcript.sessionId ? newest.get(transcript.sessionId) : null;
+    if (!record) return transcript;
+    if (record.status === "waiting") {
+      antigravityHookTools.set(transcript.transcriptPath, record.toolCall);
+      return {
+        ...transcript,
+        cwd: transcript.cwd ?? record.cwd,
+        project: transcript.project || (record.cwd ? basename(record.cwd) : ""),
+        status: "waiting" as const,
+        statusUpdatedAt: record.statusUpdatedAt,
+        waitingFor: record.waitingFor ?? "Waiting for input",
+        attention: {
+          kind: "ask" as const,
+          source: "registry" as const,
+          reason: record.waitingFor ?? "Waiting for input",
+          since: record.statusUpdatedAt,
+        },
+      };
+    }
+    if (record.statusUpdatedAt > (transcript.statusUpdatedAt ?? 0)) {
+      return {
+        ...transcript,
+        status: record.status,
+        statusUpdatedAt: record.statusUpdatedAt,
+      };
+    }
+    return transcript;
+  });
+}
+
 /** A waiting session's transcript tail is re-read only when the file changed. */
 const PENDING_CALL_READ_BYTES = 256 * 1024;
-const pendingCallReads = new Map<string, { size: number; mtimeMs: number; pending: TailPendingToolCall | null }>();
+const pendingCallReads = new Map<string, { size: number; mtimeMs: number; hookKey: string; pending: TailPendingToolCall | null }>();
 
 /**
- * A Claude session waiting on its own prompt: the call it asks about, read
- * from the transcript (a tool_use with no tool_result). Only waiting
- * sessions are read, each once per transcript change.
+ * A native session waiting on its own prompt: the call or question it asks
+ * about, read from the transcript once per transcript change.
  */
 export async function withPendingToolCalls(
   transcripts: DiscoveredTranscript[],
   readTail: (path: string, maxBytes: number) => Promise<string> = readTranscriptText,
   statFile: (path: string) => Promise<{ size: number; mtimeMs: number } | null> = (path) => stat(path).catch(() => null),
 ): Promise<DiscoveredTranscript[]> {
-  const waiting = new Set<string>();
+  const tracked = new Set<string>();
+  const nowMs = Date.now();
   const out = await Promise.all(transcripts.map(async (transcript) => {
-    if (transcript.source !== "claude" || !transcript.attention || transcript.attention.source !== "registry") return transcript;
-    waiting.add(transcript.transcriptPath);
+    const isWaitingClaude = transcript.source === "claude" && Boolean(transcript.attention) && transcript.attention?.source === "registry";
+    const isWaitingAntigravityHook = transcript.source === "antigravity" && Boolean(transcript.attention) && transcript.attention?.source === "registry";
+    const isRecentAntigravity = transcript.source === "antigravity" && nowMs - transcript.mtimeMs <= ANTIGRAVITY_PENDING_SCAN_WINDOW_MS;
+    if (!isWaitingClaude && !isWaitingAntigravityHook && !isRecentAntigravity) return transcript;
+
+    tracked.add(transcript.transcriptPath);
     const now = await statFile(transcript.transcriptPath);
     if (!now) return transcript;
+    const hookTool = transcript.source === "antigravity" ? antigravityHookTools.get(transcript.transcriptPath) ?? null : null;
+    const sessionBusy = transcript.source === "antigravity" && transcript.status === "busy";
+    const hookKey = `${hookTool ? `${hookTool.id ?? ""}:${hookTool.name}` : ""}:${sessionBusy ? "busy" : "idle"}`;
     let read = pendingCallReads.get(transcript.transcriptPath);
-    if (!read || read.size !== now.size || read.mtimeMs !== now.mtimeMs) {
-      read = { size: now.size, mtimeMs: now.mtimeMs, pending: findClaudePendingToolCall(await readTail(transcript.transcriptPath, PENDING_CALL_READ_BYTES)) };
+    const needsPassiveRecheck = sessionBusy
+      && read?.pending === null
+      && nowMs - now.mtimeMs >= 1_500
+      && nowMs - now.mtimeMs <= 15_000;
+    if (!read || read.size !== now.size || read.mtimeMs !== now.mtimeMs || read.hookKey !== hookKey || needsPassiveRecheck) {
+      const tailText = await readTail(transcript.transcriptPath, PENDING_CALL_READ_BYTES);
+      const pending = transcript.source === "claude"
+        ? findClaudePendingToolCall(tailText)
+        : findAntigravityPendingToolCall(tailText, {
+            hookTool,
+            workspaceRoot: transcript.cwd,
+            sessionBusy,
+            now: nowMs,
+          });
+      read = { size: now.size, mtimeMs: now.mtimeMs, hookKey, pending };
       pendingCallReads.set(transcript.transcriptPath, read);
     }
-    return read.pending ? { ...transcript, attention: { ...transcript.attention, pending: read.pending } } : transcript;
+    if (!read.pending) return transcript;
+    if (transcript.source === "antigravity" && !transcript.attention) {
+      const reason = formatAntigravityWaitingFor(read.pending);
+      return {
+        ...transcript,
+        status: "waiting" as const,
+        statusUpdatedAt: read.pending.at ?? transcript.statusUpdatedAt ?? transcript.mtimeMs,
+        waitingFor: reason,
+        attention: {
+          kind: "ask" as const,
+          source: "registry" as const,
+          reason,
+          since: read.pending.at ?? transcript.mtimeMs,
+          pending: read.pending,
+        },
+      };
+    }
+    return transcript.attention
+      ? { ...transcript, attention: { ...transcript.attention, pending: read.pending } }
+      : transcript;
   }));
-  for (const path of pendingCallReads.keys()) if (!waiting.has(path)) pendingCallReads.delete(path);
+  for (const path of pendingCallReads.keys()) if (!tracked.has(path)) pendingCallReads.delete(path);
   return out;
 }
 
@@ -1195,10 +1289,15 @@ async function refreshDiscoveryPass(
     );
   }
 
-  const allTranscripts = await withPendingToolCalls(joinClaudeRegistryStatus(
-    [...knownTranscripts.values()].sort((a, b) => b.mtimeMs - a.mtimeMs),
-    await readClaudeSessionRecords().catch(() => []),
-  ));
+  const allTranscripts = await withPendingToolCalls(
+    joinAntigravitySessionStatus(
+      joinClaudeRegistryStatus(
+        [...knownTranscripts.values()].sort((a, b) => b.mtimeMs - a.mtimeMs),
+        await readClaudeSessionRecords().catch(() => []),
+      ),
+      await readAntigravitySessionRecords().catch(() => []),
+    ),
+  );
 
   let scoutManaged = 0;
   let hudsonManaged = 0;
@@ -1548,7 +1647,7 @@ export const __testing = {
 
 export async function readRecentLiveEvents(
   limit = 500,
-  options?: { kinds?: TailEventKind[] },
+  options?: { kinds?: TailEventKind[]; sources?: string[]; sessionId?: string; accepts?: (event: TailEvent) => boolean },
 ): Promise<TailEvent[]> {
   // This is a snapshot read, not an ingestion trigger. The subscriber-owned
   // watcher loop keeps the event rings current through the bounded demand
@@ -1556,11 +1655,16 @@ export async function readRecentLiveEvents(
   // inventory-refresh semantics. Coupling every HTTP read to watcher pumping
   // made one `/tail/recent` request stat every retained transcript.
   const kinds = options?.kinds?.length ? new Set(options.kinds) : null;
-  if (!kinds) return snapshotRecentEvents(limit);
-  const source = kinds.size === 1 && kinds.has("assistant")
+  const sourceFilter = normalizedFilterSet(options?.sources);
+  const sessionId = options?.sessionId?.trim();
+  if (!kinds && !sourceFilter && !sessionId && !options?.accepts) return snapshotRecentEvents(limit);
+  const source = kinds?.size === 1 && kinds.has("assistant")
     ? assistantBuffer
     : aggregateBuffer.recent(AGGREGATE_BUFFER_LIMIT);
-  return source.filter((event) => kinds.has(event.kind)).slice(-limit);
+  return source.filter((event) => (!kinds || kinds.has(event.kind))
+    && (!sourceFilter || sourceFilter.has(event.source))
+    && (!sessionId || event.sessionId === sessionId)
+    && (!options?.accepts || options.accepts(event))).slice(-limit);
 }
 
 async function readRecentTranscriptLines(
@@ -1620,13 +1724,13 @@ async function parseRecentTranscriptLineEvents(input: {
     const parsed: TailEvent[] = [];
     let index = 0;
     for (const line of lines) {
-      const event = input.source.parseLine(line, {
+      const lineEvents = input.source.parseLine(line, {
         ...input.context,
         lineOffset: index,
         state: parseState,
       });
       index++;
-      if (event) parsed.push(compactEvent(event));
+      for (const event of parsedEventsToArray(lineEvents)) parsed.push(compactEvent(event));
     }
 
     const matchingCount = kindQuota
@@ -1720,6 +1824,13 @@ async function memoizedTranscriptReplay(
   return [...await promise];
 }
 
+// Replayed events carry the process and workspace discovered for this read.
+// A client can resume or release a session without writing to its transcript.
+function replayContextKey(transcript: DiscoveredTranscript, process: DiscoveredProcess): string {
+  return JSON.stringify([sessionRegistryKey(transcript), process.pid, process.ppid, process.harness,
+    process.cwd, transcript.cwd, transcript.project, transcript.harness]);
+}
+
 async function appendWatcherTranscriptEvents(
   events: TailEvent[],
   seenEvents: Set<string>,
@@ -1737,7 +1848,7 @@ async function appendWatcherTranscriptEvents(
       : RECENT_TRANSCRIPT_READ_BYTES;
     const parsed = await memoizedTranscriptReplay(
       transcriptPath,
-      `recent:file:${source.name}:${sessionRegistryKey(transcript)}:${readBytes}:${[...(options?.kinds ?? [])].sort().join(",")}`,
+      `recent:file:${source.name}:${replayContextKey(transcript, process)}:${readBytes}:${[...(options?.kinds ?? [])].sort().join(",")}`,
       async () => {
         const text = await readTranscriptText(transcriptPath, readBytes);
         if (!text) return [];
@@ -1762,7 +1873,7 @@ async function appendWatcherTranscriptEvents(
   const kindKey = [...(options?.kinds ?? [])].sort().join(",");
   const parsed = await memoizedTranscriptReplay(
     transcriptPath,
-    `recent:lines:${source.name}:${sessionRegistryKey(transcript)}:${lineLimit}:${RECENT_TRANSCRIPT_READ_BYTES}:${kindKey}:${options?.kindQuota ?? ""}`,
+    `recent:lines:${source.name}:${replayContextKey(transcript, process)}:${lineLimit}:${RECENT_TRANSCRIPT_READ_BYTES}:${kindKey}:${options?.kindQuota ?? ""}`,
     () => parseRecentTranscriptLineEvents({
       source,
       transcriptPath,
@@ -1784,7 +1895,8 @@ async function appendWatcherTranscriptEvents(
   );
   for (const event of parsed) {
     if (options?.kinds?.size && !options.kinds.has(event.kind)) continue;
-    const eventKey = [
+    // Antigravity numbers native steps independently of the reader offset.
+    const eventKey = source.name === AntigravitySource.name ? event.id : [
       event.source,
       event.sessionId,
       event.kind,
@@ -1798,9 +1910,11 @@ export async function readRecentTranscriptEvents(
   limit = 50,
   options?: {
     discovery?: DiscoverySnapshot | null;
+    sources?: string[];
     perTranscriptLineLimit?: number;
     kinds?: TailEventKind[];
     perTranscriptKindLimit?: number;
+    accepts?: (event: TailEvent) => boolean;
     since?: number;
   },
 ): Promise<TailEvent[]> {
@@ -1823,12 +1937,14 @@ export async function readRecentTranscriptEvents(
   const kindQuota = kinds
     ? Math.max(1, options?.perTranscriptKindLimit ?? limit)
     : undefined;
+  const sourceFilter = normalizedFilterSet(options?.sources);
   const allowedPaths = options?.discovery?.transcripts
     ? new Set(options.discovery.transcripts.map((transcript) => transcript.transcriptPath))
     : null;
   const activeWatchers = [...watchers.values()]
     .filter((watcher) => (
-      (!allowedPaths || allowedPaths.has(watcher.transcriptPath))
+      (!sourceFilter || sourceFilter.has(watcher.source.name))
+      && (!allowedPaths || allowedPaths.has(watcher.transcriptPath))
       && (options?.since === undefined || watcher.transcript.mtimeMs >= options.since)
     ))
     .sort((left, right) => right.transcript.mtimeMs - left.transcript.mtimeMs)
@@ -1848,7 +1964,8 @@ export async function readRecentTranscriptEvents(
   if (options?.discovery?.transcripts?.length) {
     const discoveryTranscripts = [...options.discovery.transcripts]
       .filter((transcript) => (
-        !seenTranscriptPaths.has(transcript.transcriptPath)
+        (!sourceFilter || sourceFilter.has(transcript.source))
+        && !seenTranscriptPaths.has(transcript.transcriptPath)
         && (options.since === undefined || transcript.mtimeMs >= options.since)
       ))
       .sort((left, right) => right.mtimeMs - left.mtimeMs)
@@ -1863,6 +1980,7 @@ export async function readRecentTranscriptEvents(
           kinds,
           kindQuota,
           initialReadBytes: RECENT_TRANSCRIPT_READ_BYTES,
+          accepts: options.accepts,
         },
       );
       for (const event of parsed) {
@@ -1876,14 +1994,17 @@ export async function readRecentTranscriptEvents(
     .filter((event) => (
       (!kinds || kinds.has(event.kind))
       && (options?.since === undefined || event.ts >= options.since)
+      && (!options?.accepts || options.accepts(event))
     ))
-    .sort((left, right) => right.ts - left.ts)
+    .sort((left, right) => compareTailTimes(right, left))
     .slice(0, limit);
 }
 
 function normalizeTailSessionRef(value: string | null | undefined): string | null {
   const trimmed = value?.trim();
   if (!trimmed) return null;
+  const antigravityId = antigravityIdFromLogPath(trimmed);
+  if (antigravityId) return antigravityId;
   const leaf = basename(trimmed);
   return leaf.endsWith(".jsonl") ? leaf.slice(0, -".jsonl".length) : leaf;
 }
@@ -1903,14 +2024,15 @@ function snapshotSessionEvents(
   sessionId: string,
   source: string,
   limit: number,
+  accepts?: (event: TailEvent) => boolean,
 ): TailEvent[] {
   const bucket = perSessionBuffer.get(sessionId);
   if (bucket?.length) {
-    const sourceEvents = bucket.filter((event) => event.source === source);
+    const sourceEvents = bucket.filter((event) => event.source === source && (!accepts || accepts(event)));
     if (sourceEvents.length > 0) return sourceEvents.slice(-limit);
   }
   return aggregateBuffer.recent(AGGREGATE_BUFFER_LIMIT)
-    .filter((event) => event.sessionId === sessionId && event.source === source)
+    .filter((event) => event.sessionId === sessionId && event.source === source && (!accepts || accepts(event)))
     .slice(-limit);
 }
 
@@ -1922,6 +2044,7 @@ async function parseTranscriptSessionEvents(
     kinds?: Set<TailEventKind> | null;
     kindQuota?: number;
     initialReadBytes?: number;
+    accepts?: (event: TailEvent) => boolean;
   },
 ): Promise<TailEvent[]> {
   const source = sources.find((candidate) => candidate.name === transcript.source);
@@ -1941,8 +2064,8 @@ async function parseTranscriptSessionEvents(
     ? RECENT_TRANSCRIPT_KIND_SCAN_READ_BYTES
     : SESSION_TRANSCRIPT_READ_BYTES;
   const replayVariant = source.parseFile
-    ? `session:file:${source.name}:${sessionRegistryKey(transcript)}:${maxReadBytes}:${kindKey}`
-    : `session:lines:${source.name}:${sessionRegistryKey(transcript)}:${lineBudget}:${maxReadBytes}:${kindKey}:${options?.kindQuota ?? ""}`;
+    ? `session:file:${source.name}:${replayContextKey(transcript, process)}:${maxReadBytes}:${kindKey}`
+    : `session:lines:${source.name}:${replayContextKey(transcript, process)}:${lineBudget}:${maxReadBytes}:${kindKey}:${options?.kindQuota ?? ""}`;
 
   const parsed = await memoizedTranscriptReplay(transcript.transcriptPath, replayVariant, async () => {
     if (source.parseFile) {
@@ -1964,8 +2087,8 @@ async function parseTranscriptSessionEvents(
   }, source.parseFile ? { size: transcript.size, mtimeMs: transcript.mtimeMs } : undefined);
 
   return parsed
-    .filter((event) => !options?.kinds?.size || options.kinds.has(event.kind))
-    .sort((left, right) => left.ts - right.ts)
+    .filter((event) => (!options?.kinds?.size || options.kinds.has(event.kind)) && (!options?.accepts || options.accepts(event)))
+    .sort(compareTailTimes)
     .slice(-limit);
 }
 
@@ -1975,8 +2098,10 @@ export async function readTailEventsForSession(
     discovery?: DiscoverySnapshot;
     limit?: number;
     forceDiscovery?: boolean;
+    sources?: string[];
     /** Exact Tail history also supports Claude/Codex; Observe keeps its own adapters. */
     includeAllSources?: boolean;
+    accepts?: (event: TailEvent) => boolean;
   },
 ): Promise<{ transcript: DiscoveredTranscript; events: TailEvent[] } | null> {
   const normalizedRef = normalizeTailSessionRef(sessionRef);
@@ -1984,16 +2109,18 @@ export async function readTailEventsForSession(
 
   const discovery = options?.discovery
     ?? await getTailDiscovery(options?.forceDiscovery ?? false);
-  const allowsSource = (source: string) => Boolean(options?.includeAllSources) || NATIVE_TAIL_SOURCES.has(source);
+  const sourceFilter = normalizedFilterSet(options?.sources);
+  const allowsSource = (source: string) => (!sourceFilter || sourceFilter.has(source))
+    && (Boolean(options?.includeAllSources) || NATIVE_TAIL_SOURCES.has(source));
   const transcript = discovery.transcripts.find(
     (candidate) => allowsSource(candidate.source)
       && transcriptMatchesSessionRef(candidate, normalizedRef),
-  ) ?? locateTranscriptOutsideDiscovery(normalizedRef, Boolean(options?.includeAllSources), allowsSource);
+  ) ?? locateTranscriptOutsideDiscovery(normalizedRef, sources.filter(source => allowsSource(source.name)));
   if (!transcript) return null;
 
   const limit = options?.limit ?? 2_000;
   const sessionId = transcript.sessionId?.trim() || normalizedRef;
-  const buffered = snapshotSessionEvents(sessionId, transcript.source, limit);
+  const buffered = snapshotSessionEvents(sessionId, transcript.source, limit, options?.accepts);
   // A line watcher seeds at the end of its file, so its buffer holds only what
   // it saw after attaching: a task discovered mid-run would lose its opening.
   // Whole-file sources seed from the start and their buffer is the history.
@@ -2001,7 +2128,7 @@ export async function readTailEventsForSession(
   if (buffered.length >= limit || (buffered.length > 0 && wholeFile)) {
     return { transcript, events: buffered };
   }
-  const replayed = await parseTranscriptSessionEvents(transcript, discovery.processes, limit);
+  const replayed = await parseTranscriptSessionEvents(transcript, discovery.processes, limit, { accepts: options?.accepts });
   return { transcript, events: mergeSessionHistory(replayed, buffered, limit) };
 }
 
@@ -2058,18 +2185,17 @@ const locatedTranscripts = new Map<string, { transcript: DiscoveredTranscript | 
  */
 function locateTranscriptOutsideDiscovery(
   normalizedRef: string,
-  includeAllSources: boolean,
-  allowsSource: (source: string) => boolean,
+  candidates: TranscriptSource[],
 ): DiscoveredTranscript | null {
-  const key = `${includeAllSources ? "all" : "native"}\u0000${normalizedRef}`;
+  const key = `${candidates.map(source => source.name).join(",")}\u0000${normalizedRef}`;
   const now = Date.now();
   const cached = locatedTranscripts.get(key);
   const ttl = cached?.transcript ? LOCATED_TRANSCRIPT_TTL_MS : LOCATED_TRANSCRIPT_MISS_TTL_MS;
   if (cached && now - cached.checkedAt < ttl) return cached.transcript;
 
   let transcript: DiscoveredTranscript | null = null;
-  for (const source of sources) {
-    if (!source.findTranscript || !allowsSource(source.name)) continue;
+  for (const source of candidates) {
+    if (!source.findTranscript) continue;
     try {
       transcript = source.findTranscript(normalizedRef);
     } catch {
@@ -2098,16 +2224,14 @@ export function mergeSessionHistory(
   buffered: readonly TailEvent[],
   limit: number,
 ): TailEvent[] {
-  const lineKey = (event: TailEvent) =>
-    [event.source, event.sessionId, event.ts, event.kind, event.summary].join("\u0000");
   const bufferedCounts = new Map<string, number>();
   for (const event of buffered) {
-    const key = lineKey(event);
+    const key = tailLineKey(event);
     bufferedCounts.set(key, (bufferedCounts.get(key) ?? 0) + 1);
   }
   const earlier: TailEvent[] = [];
   for (const event of replayed) {
-    const key = lineKey(event);
+    const key = tailLineKey(event);
     const count = bufferedCounts.get(key) ?? 0;
     if (count > 0) {
       bufferedCounts.set(key, count - 1);
@@ -2116,6 +2240,6 @@ export function mergeSessionHistory(
     earlier.push(event);
   }
   return [...earlier, ...buffered]
-    .sort((left, right) => left.ts - right.ts)
+    .sort(compareTailTimes)
     .slice(-limit);
 }

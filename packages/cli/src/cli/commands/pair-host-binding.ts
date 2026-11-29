@@ -1,16 +1,30 @@
 import {existsSync, mkdirSync, readFileSync, writeFileSync, lstatSync, openSync, closeSync, fsyncSync, readdirSync, unlinkSync} from "node:fs";
 import {join} from "node:path";
-import {PairingTrustOwner} from "@openscout/runtime/pairing-security/trust-owner";
-import {resolveOpenScoutSupportPaths} from "@openscout/runtime/support-paths";
-import {resolveScoutPairingSupervisorPaths, readScoutPairingProcessPid, isScoutPairingProcessRunning} from "@openscout/runtime/pairing-supervisor";
+import {PairingTrustOwner} from "@openscout/runtime/pairing-security";
+import {resolveOpenScoutSupportPaths} from "@openscout/runtime/config";
+import {resolveScoutPairingSupervisorPaths, readScoutPairingProcessPid, isScoutPairingProcessRunning} from "@openscout/runtime/daemon";
 import type {ScoutCommandContext} from "../context.ts";
 
 /** Trusted operator maintenance, deliberately independent of a running runtime.
  * --quiescent asserts exclusion of any untracked/older writers; known services
  * are also checked rather than trusting the assertion alone. */
 export function runPairHostBinding(context: ScoutCommandContext, args: string[]): void {
-  if (args.length !== 2 || !/^[a-zA-Z0-9._:-]{1,128}$/.test(args[0] ?? "") || args[1] !== "--quiescent")
-    throw Error("Usage: scout pair bind-host <migration-id> --quiescent. Stop Scout and exclude all old writers first.");
+  const usage = "Usage: scout pair bind-host <migration-id> --quiescent [--from-path <previous-path>] [--refresh-authority]. Stop Scout and exclude all old writers first.";
+  let migrationId: string | undefined;
+  let quiescent = false;
+  let fromPath: string | undefined;
+  let refreshAuthority = false;
+  const normalized = args.flatMap(arg => arg.startsWith("--from-path=") ? ["--from-path", arg.slice("--from-path=".length)] : [arg]);
+  for (let i = 0; i < normalized.length; i++) {
+    const arg = normalized[i]!;
+    if (arg === "--quiescent") quiescent = true;
+    else if (arg === "--refresh-authority") refreshAuthority = true;
+    else if (arg === "--from-path") { fromPath = normalized[++i]; if (!fromPath || fromPath.startsWith("--")) throw Error(usage); }
+    else if (arg.startsWith("--")) throw Error(usage);
+    else if (!migrationId) migrationId = arg;
+    else throw Error(usage);
+  }
+  if (!migrationId || !/^[a-zA-Z0-9._:-]{1,128}$/.test(migrationId) || !quiescent) throw Error(usage);
   const paths=resolveScoutPairingSupervisorPaths(), support=resolveOpenScoutSupportPaths();
   const assertStopped=()=>{
     for(const file of [paths.runtimePidPath,paths.supervisorPidPath])
@@ -28,12 +42,14 @@ export function runPairHostBinding(context: ScoutCommandContext, args: string[])
   if(inventory.some(name=>name==='trusted-peers.managed.json'||name.startsWith('trusted-peers.v2.')
     ||name.startsWith('.pairing-')&&!/^\.pairing-host-binding-[a-f0-9-]{36}\.tmp$/.test(name)))
     throw Error('Managed, capsule or pending pairing stores require separate reviewed recovery before host binding.');
-  // Existing authority is validated through the explicit legacy-maintenance
-  // seam before a private, retained backup and before signing any binding.
-  const owner=new PairingTrustOwner(paths.rootDir),before=owner.readAuthority();
-  const backup=join(support.supportDirectory,"recovery",`pairing-host-binding-${args[0]}-${Date.now()}`);
+  const owner=new PairingTrustOwner(paths.rootDir);
+  const before = (fromPath || refreshAuthority) ? null : owner.readAuthority();
+  const backup=join(support.supportDirectory,"recovery",`pairing-host-binding-${migrationId}-${Date.now()}`);
   mkdirSync(backup,{recursive:true,mode:0o700});
-  const names=["trusted-peers.json",...Array.from({length:before.revision},(_,i)=>`trusted-peers.owner.${i+1}.json`),"trusted-peers.host-binding.json"];
+  const ownerFiles = before
+    ? Array.from({length:before.revision},(_,i)=>`trusted-peers.owner.${i+1}.json`)
+    : inventory.filter(name => /^trusted-peers\.owner\.[0-9]+\.json$/.test(name)).sort();
+  const names=["trusted-peers.json",...ownerFiles,"trusted-peers.host-binding.json"];
   const sync=(path:string)=>{const fd=openSync(path,"r");try{fsyncSync(fd);}finally{closeSync(fd);}};
   // Only unlinked binding temporaries are unpublished evidence. Quarantine
   // them during explicit quiescent maintenance; never infer stale live claims.
@@ -48,8 +64,16 @@ export function runPairHostBinding(context: ScoutCommandContext, args: string[])
     unlinkSync(source);}
   if(orphans.length)sync(paths.rootDir);
   assertStopped();
-  const binding=owner.bindToHost(args[0]!,{quiescent:true}),after=owner.readAuthority();
-  if(before.revision!==after.revision||JSON.stringify(before.peers)!==JSON.stringify(after.peers))throw Error("Pairing authority changed during host binding; keep Scout stopped and inspect backup.");
+  let binding = fromPath
+    ? owner.rebindHostPath(migrationId,{quiescent:true,fromPath})
+    : refreshAuthority
+      ? owner.refreshLegacyAuthority(migrationId,{quiescent:true})
+      : owner.bindToHost(migrationId,{quiescent:true});
+  if (fromPath && refreshAuthority) {
+    binding = owner.refreshLegacyAuthority(migrationId,{quiescent:true});
+  }
+  const after=owner.readAuthority();
+  if(before&&(before.revision!==after.revision||JSON.stringify(before.peers)!==JSON.stringify(after.peers)))throw Error("Pairing authority changed during host binding; keep Scout stopped and inspect backup.");
   context.output.writeValue({ok:true,revision:after.revision,peers:after.peers.length,hostKeyId:binding.hostKeyId,
-    storeId:binding.storeId,migrationId:binding.migrationId,backup},value=>`Bound pairing store to this host: revision ${value.revision}, ${value.peers} peers. Backup: ${value.backup}`);
+    storeId:binding.storeId,authorityId:binding.authorityId,migrationId:binding.migrationId,backup},value=>`Bound pairing store to this host: revision ${value.revision}, ${value.peers} peers (${value.authorityId}). Backup: ${value.backup}`);
 }

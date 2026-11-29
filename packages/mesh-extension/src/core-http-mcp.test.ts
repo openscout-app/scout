@@ -104,6 +104,15 @@ test('external HTTP replies derive stable delivery keys and keep progress separa
   expect(f.calls[2]!.body.requestId).not.toBe(f.calls[0]!.body.requestId);
 });
 
+test('a reply with points is refused when the runtime lacks reply-points/1, on both reply paths', async () => {
+  const points=[{stance:'claim',text:'Keep Home on the shipped Feed'}];
+  for (const route of [{}, {sessionId:'session',deliveryId:'delivery'}]) {
+    const f=fixture();
+    await expect(f.adapter.call('reply',{ref:'task',body:'done',points,...route})).rejects.toThrow('reply-points/1');
+    expect(f.calls.map(c=>c.url.pathname)).toEqual(['/v1/node']);
+  }
+});
+
 test.each([
   ['already_answered', 'task already has a final reply'],
   ['completed', 'task is already completed'],
@@ -130,6 +139,28 @@ test('untyped task-closed errors keep their raw details redacted', async () => {
   const client = new RuntimeHttpClient({ brokerUrl: 'http://runtime.test', fetch: (async () =>
     Response.json({ error: 'task_closed', detail: 'private-transport-detail' }, { status: 409 })) as typeof fetch });
   await expect(client.request('/v1/messages/reply', {})).rejects.toThrow('runtime request refused (409)');
+});
+
+test('HTTP asks route Antigravity aliases to the requested project or profile without dropping effort', async () => {
+  const f = fixture();
+  await f.adapter.call('ask', { body: 'work', runtime: 'agy' });
+  expect(f.calls.at(-1)?.body).toMatchObject({
+    target: { kind: 'project_path', projectPath: '/project' }, execution: { harness: 'antigravity', session: 'new' },
+  });
+  const selection = { body: 'work', profile: 'antigravity', projectPath: '/chosen', runtime: 'antigravity/gemini-4-neon/high' };
+  await f.adapter.call('ask', { ...selection, harness: 'antigravity-acp' });
+  expect(f.calls.at(-1)?.body).toMatchObject({
+    target: { kind: 'runtime_profile', profile: 'antigravity', projectPath: '/chosen' },
+    execution: { harness: 'antigravity', model: 'gemini-4-neon', reasoningEffort: 'high', session: 'new' },
+  });
+  await expect(f.adapter.call('ask', { ...selection, harness: 'codex' })).rejects.toThrow('conflicting runtime field harness');
+  const unbound = new CoreHttpAdapter({ client: f.client, principal });
+  await expect(unbound.call('ask', { body: 'work', runtime: 'agy', currentDirectory: '/untrusted' })).rejects.toThrow('explicit projectPath');
+  expect(f.calls.filter(call => call.url.pathname === '/v1/deliver')).toHaveLength(2);
+  await expect(f.adapter.call('ask', { body: 'work', role: 'worker' })).rejects.toThrow('crew.json role bindings are host-local');
+  await expect(f.adapter.call('ask', { body: 'work', role: 'worker', projectPath: '/chosen' })).rejects.toThrow('crew.json role bindings are host-local');
+  await f.adapter.call('ask', { body: 'work', role: 'worker', runtime: 'agy' });
+  expect(f.calls.filter(call => call.url.pathname === '/v1/deliver')).toHaveLength(3);
 });
 
 test('HTTP ask preserves the caller traceparent without asserting origin authority', async () => {

@@ -1,3 +1,4 @@
+import { manualReviewDeliveryGuard } from "./manual-review-dispatch.js";
 import { deliveryRequestMessageId, deliveryRequestInvocationId, recoverAcceptedInvocation, recoverAcceptedDelivery } from "./broker-delivery-receipt-recovery.js";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -83,6 +84,27 @@ function createTestRecordStore(options: {
     records,
   };
 }
+
+test("a projected work move and its record survive or retry as one journal batch", async () => {
+  let fail = true;
+  const { runtime, records, appended } = createTestRecordStore({ beforeAppend: async () => {
+    if (fail) throw new Error("journal unavailable");
+  } });
+  const item = { kind: "work_item", id: "projected", title: "Implement", createdById: "operator", ownerId: "operator", nextMoveOwnerId: "operator", requestedById: "operator",
+    state: "working", acceptanceState: "none", createdAt: 1, updatedAt: 1 } as const;
+  await runtime.upsertCollaboration(item);
+  const write = () => records.recordCollaboration(item, { project: () => ({
+    record: { ...item, state: "done", acceptanceState: "pending", updatedAt: 2, completedAt: 2 },
+    event: { id: "completion:event", recordId: item.id, recordKind: "work_item", kind: "done", at: 2, actorId: "operator" },
+  }) });
+  await expect(write()).rejects.toThrow("journal unavailable");
+  expect(runtime.collaborationRecord(item.id)).toEqual(item);
+  expect(appended).toHaveLength(0);
+  fail = false;
+  await write();
+  expect(appended.map(batch => batch.map(entry => entry.kind))).toEqual([["collaboration.record", "collaboration.event.record"]]);
+  expect(runtime.collaborationRecord(item.id)).toMatchObject({ state: "done", acceptanceState: "pending" });
+});
 
 function testNode(): NodeDefinition {
   return {
@@ -325,6 +347,19 @@ describe("canonical conversation title mutation", () => {
 });
 
 describe("BrokerDurableRecordStore", () => {
+  test("an invocation whose local review guard was revoked cannot commit an ask", async () => {
+    const h = createTestRecordStore();
+    await h.runtime.upsertNode(testNode());
+    await h.runtime.upsertAgent(testAgent());
+    await h.runtime.upsertConversation(testConversation());
+    const request = Object.defineProperty(testInvocation(), manualReviewDeliveryGuard, { value: () => {
+      throw new Error("review revoked");
+    } });
+    await expect(h.records.recordInvocation(request, { message: testMessage() })).rejects.toThrow("review revoked");
+    expect(h.appended).toEqual([]);
+    expect(h.runtime.peek().invocations[request.id]).toBeUndefined();
+  });
+
   test("canonical acceptance frame contains a complete recoverable receipt before sidecar save", async () => {
     const h = createTestRecordStore();
     await h.runtime.upsertNode(testNode());

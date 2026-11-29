@@ -1,8 +1,12 @@
 import { existsSync, readFileSync, statSync, writeFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { assertTestIsolatedUserData, resolveOpenScoutSupportPaths } from "./support-paths.js";
-import { resolveOpenScoutHome } from "./support-paths.js";
+import {
+  assertTestIsolatedUserData,
+  resolveOpenScoutConfigReadPath,
+  resolveOpenScoutHome,
+  resolveOpenScoutSupportPaths,
+} from "./support-paths.js";
 
 export type InterruptThreshold = "always" | "blocking-only" | "batched" | "never";
 
@@ -22,6 +26,7 @@ export type CommsChannel = "here" | "mobile" | "here+mobile";
 export type CommsVerbosity = "terse" | "normal" | "detailed";
 export type CommsTone = "direct" | "warm" | "formal";
 export type ProvisionalAgentNamesMode = "replace" | "extend";
+export type WorktreeRetireMode = "on" | "off";
 
 export type OpenScoutUserConfig = {
   name?: string;
@@ -59,6 +64,10 @@ export type OpenScoutUserConfig = {
   runtimeShortlist?: string[];
   /** Named `<harness>[/<model>[/<effort>]]` tuples shown as one-tap presets. */
   runtimePresets?: RuntimePresetConfig[];
+  /** The runtime's periodic sweep of idle, clean, merged agent worktrees. Default `on`. */
+  worktreeRetire?: WorktreeRetireMode;
+  /** Hours a Scout worktree must sit idle before the sweep retires it. Default 24. */
+  worktreeRetireIdleHours?: number;
 };
 
 export type RuntimePresetConfig = {
@@ -69,6 +78,10 @@ export type RuntimePresetConfig = {
 
 function userConfigPath(): string {
   return join(resolveOpenScoutHome(), "user.json");
+}
+
+function userConfigReadPath(): string {
+  return resolveOpenScoutConfigReadPath("user.json");
 }
 
 /**
@@ -116,7 +129,7 @@ function readUserConfigFromDisk(configPath: string, now: number): OpenScoutUserC
 }
 
 export function loadUserConfig(now = Date.now()): OpenScoutUserConfig {
-  const configPath = userConfigPath();
+  const configPath = userConfigReadPath();
   if (userConfigCache && userConfigCache.path === configPath) {
     if (now - userConfigCache.statCheckedAt < USER_CONFIG_STAT_INTERVAL_MS) {
       // Shallow copy: callers mutate the returned object before saving it back.
@@ -136,7 +149,7 @@ export function loadUserConfig(now = Date.now()): OpenScoutUserConfig {
  * overwrite a concurrent writer's update when saving the mutated result.
  */
 export function loadUserConfigFresh(): OpenScoutUserConfig {
-  return readUserConfigFromDisk(userConfigPath(), Date.now());
+  return readUserConfigFromDisk(userConfigReadPath(), Date.now());
 }
 
 export function saveUserConfig(config: OpenScoutUserConfig): void {

@@ -28,10 +28,15 @@ describe("CLI broker update check", () => {
     expect(shouldEnsureBrokerUptodateForCommand("whoami")).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("extensions")).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("settings", ["set", "tone", "warm"])).toBe(false);
+    expect(shouldEnsureBrokerUptodateForCommand("home", ["migrate"])).toBe(false);
+    expect(shouldEnsureBrokerUptodateForCommand("home", ["status"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("web", ["install"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("report")).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("feedback")).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("ask")).toBe(true);
+    expect(shouldEnsureBrokerUptodateForCommand("run")).toBe(true);
+    expect(shouldEnsureBrokerUptodateForCommand("run", ["review", "--dry-run"])).toBe(false);
+    expect(shouldEnsureBrokerUptodateForCommand("skills")).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand(null)).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("doctor")).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("ask", ["--help"])).toBe(false);

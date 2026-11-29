@@ -1,5 +1,5 @@
 import { mobileReadWorker } from "../../../../db/mobile-read.ts";
-import { resolveLegacyWebEntry } from "@openscout/runtime/web-full-client";
+import { resolveLegacyWebEntry } from "@openscout/runtime/client";
 // tRPC v11 router for the Bridge server.
 // Reserved transport path: web.admission is answered by the account relay
 // before router dispatch, for waiting and admitted peers. Do not shadow it
@@ -31,24 +31,28 @@ import {
 } from "@openscout/agent-sessions";
 import {
   conversationIdForSession,
+  loadContinuationPolicy,
+  permissionStats,
   projectSessionAttention,
+  readPermissionLog,
   type NativePermissionDisplay,
   type SessionAttentionItem,
 } from "@openscout/runtime";
 import {
   readSessionFileScan,
   readSessionSearch,
-} from "@openscout/runtime/system-probes";
+} from "@openscout/runtime/setup";
 import {
   loadLocalConfig,
   OPENSCOUT_PORTS,
   resolveBrokerPort,
   resolveHost,
   resolveWebPort,
-} from "@openscout/runtime/local-config";
+  resolveOperatorName,
+} from "@openscout/runtime/config";
 
 import { getTailFanout } from "./tail-fanout.ts";
-import type { TailEvent } from "@openscout/runtime/tail";
+import type { TailEvent } from "@openscout/runtime/harnesses";
 
 import { log } from "./log.ts";
 import { bridgeWebRequest } from "./web-request.ts";
@@ -87,11 +91,24 @@ import {
   decideMobilePermission,
   queryPermissionInboxItems,
 } from "../../../attention/runtime-permissions.ts";
-import { resolveOperatorName } from "@openscout/runtime/user-config";
 import {
   provisionMobileTerminalAccess,
   readMobileTerminalStatus,
 } from "./mobile-terminal-provision.ts";
+import {
+  MAX_PASTE_IMAGE_BASE64_LENGTH,
+  MAX_REMOTE_TEXT_LENGTH,
+  readMobileRemoteApps,
+  readMobileRemoteScreenFrame,
+  readMobileRemoteState,
+  runMobileRemoteActivateApp,
+  runMobileRemoteDictate,
+  runMobileRemoteInsertText,
+  runMobileRemotePasteImage,
+  runMobileRemoteTrackpad,
+  runMobileRemoteType,
+} from "./mobile-remote.ts";
+import { requireCredentialIdentity } from "./credential-binding.ts";
 import { InvalidMobileTerminalSessionError } from "./mobile-terminal-session.ts";
 import { syncMobilePushRegistrationWithRelay } from "@openscout/runtime/mobile-push";
 import {
@@ -105,7 +122,7 @@ import {
   startCodexDeckTurn,
   steerCodexDeckTurn,
   stopLocalAgent,
-} from "@openscout/runtime/local-agents";
+} from "@openscout/runtime/harnesses";
 import {
   issueWebHandoff,
   pathForWebHandoffScope,
@@ -176,6 +193,25 @@ const protectedMobileProcedure = procedure.use(({ ctx, next }) => {
     });
   }
   return next({ ctx });
+});
+
+const remoteControlProcedure = procedure.use(({ ctx, next }) => {
+  if (!ctx.secureTransport || !ctx.trustedPeer || !ctx.deviceId) {
+    throw new TRPCError({
+      code: "UNAUTHORIZED",
+      message: "Remote control requires a trusted paired device over the encrypted bridge.",
+    });
+  }
+  let identity: ReturnType<typeof requireCredentialIdentity>;
+  try {
+    identity = requireCredentialIdentity(ctx.credentialBinding);
+  } catch {
+    throw new TRPCError({
+      code: "UNAUTHORIZED",
+      message: "Remote control session expired or was revoked; reconnect the paired device.",
+    });
+  }
+  return next({ ctx: { ...ctx, admitRemote: () => identity.admit() } });
 });
 
 function localServiceHost(): string {
@@ -697,7 +733,7 @@ export type MobileInboxItem = {
   /** Discrete answers a declared ask offers; the phone sends one as a reply. */
   options?: string[];
   /** A runtime permission request: what it asks, laid out, and the answers it takes. */
-  permission?: { display?: NativePermissionDisplay; decisions: Array<"approve" | "deny"> };
+  permission?: { display?: NativePermissionDisplay; decisions: Array<"approve" | "always" | "deny"> };
 };
 
 function approvalInboxItemId(
@@ -1507,6 +1543,185 @@ const mobileRouter = t.router({
       };
     }),
 
+  // Fast single-RTT transcript loader for mobile: resolves any harness session
+  // directly through Scout's materialized observe index (no 1,500-file scan)
+  // and returns compacted JSONL step lines or structured observe events plus
+  // metadata (`cwd`, `model`, `threadPath`, `live`) in one bridge round-trip.
+  sessionTranscript: protectedMobileProcedure
+    .input(z.object({
+      sessionId: z.string().min(1).max(256),
+      harness: z.string().max(64).nullable().optional(),
+      limit: z.number().int().min(1).max(240).optional(),
+    }))
+    .query(async ({ input }) => {
+      const limit = input.limit ?? 80;
+      const raw = input.sessionId.trim();
+      const formatted = formatSessionRouteRef(input.harness ?? null, raw);
+      const candidates: string[] = [];
+      if (formatted) candidates.push(formatted);
+      if (!candidates.includes(raw)) candidates.push(raw);
+      const bare = raw.includes(":") ? raw.split(":").pop()!.trim() : "";
+      if (bare && !candidates.includes(bare)) candidates.push(bare);
+
+      let payload: Awaited<ReturnType<typeof loadSessionRefObservePayload>> = null;
+      for (const candidate of candidates) {
+        const hit = await loadSessionRefObservePayload(candidate);
+        if (hit?.data) {
+          payload = hit;
+          break;
+        }
+      }
+
+      const data = payload?.data ?? null;
+      const sessionMeta = data?.metadata?.session ?? null;
+      const threadPath = sessionMeta?.threadPath ?? null;
+
+      let stepLines: string[] | null = null;
+      let start: number | null = null;
+      let hasOlder = false;
+      if (threadPath && threadPath.endsWith(".jsonl")) {
+        try {
+          const content = readFileSync(threadPath, "utf-8");
+          const lines = content.split("\n").filter((l) => l.trim().length > 0);
+          let index = lines.length - 1;
+          const picked: string[] = [];
+          while (index >= 0 && picked.length < limit) {
+            const compact = compactTranscriptStepLine(lines[index]!);
+            if (compact) picked.push(`{"_line":${index},${compact.slice(1)}`);
+            index -= 1;
+          }
+          picked.reverse();
+          stepLines = picked;
+          start = index + 1;
+          hasOlder = start > 0;
+        } catch {
+          stepLines = null;
+        }
+      }
+
+      const allEvents = data?.events ?? [];
+      const tailEvents = allEvents.length > limit ? allEvents.slice(-limit) : allEvents;
+      const events = tailEvents.map((ev) => ({
+        id: ev.id,
+        kind: ev.kind,
+        at: typeof ev.t === "number" ? ev.t : undefined,
+        text: ev.text,
+        tool: ev.tool ?? undefined,
+        arg: ev.arg ?? undefined,
+        detail: ev.detail ?? undefined,
+        live: ev.live ?? undefined,
+      }));
+
+      return {
+        found: Boolean(data || (stepLines && stepLines.length > 0)),
+        threadPath,
+        cwd: sessionMeta?.cwd ?? null,
+        model: sessionMeta?.model ?? null,
+        harness: sessionMeta?.adapterType ?? input.harness ?? null,
+        live: Boolean(allEvents.some((ev) => ev.live)),
+        stepLines,
+        start,
+        hasOlder,
+        events,
+      };
+    }),
+
+  // Permission watcher ledger + stats + policy posture for mobile Inbox ("Auto" log & live toasts).
+  permissionLog: protectedMobileProcedure
+    .input(z.object({
+      limit: z.number().int().min(1).max(200).optional(),
+      decision: z.enum(["approved", "asked", "denied", "closed", "answered"]).optional(),
+      since: z.number().int().min(0).optional(),
+    }).optional())
+    .query(({ input }) => {
+      const limit = input?.limit ?? 60;
+      const since = input?.since ?? (Date.now() - 24 * 60 * 60_000);
+      const records = readPermissionLog({
+        limit,
+        ...(input?.decision ? { decision: input.decision } : {}),
+        ...(input?.since !== undefined ? { since: input.since } : {}),
+      });
+      const stats = permissionStats({ since });
+      const policy = loadContinuationPolicy();
+      const topRules = (policy.permissions?.allow?.length ?? 0)
+        + (policy.permissions?.ask?.length ?? 0)
+        + (policy.permissions?.deny?.length ?? 0);
+      const grantRules = policy.grants.reduce((sum, g) => {
+        if (g.scope !== "project" || !g.permissions) return sum;
+        return sum
+          + (g.permissions.allow?.length ?? 0)
+          + (g.permissions.ask?.length ?? 0)
+          + (g.permissions.deny?.length ?? 0);
+      }, 0);
+      return {
+        records: records.map((r) => ({
+          at: r.at,
+          decision: r.decision,
+          outcome: r.outcome,
+          via: r.via ?? null,
+          rule: r.rule,
+          list: r.list,
+          label: r.label,
+          risk: r.risk,
+          reason: r.reason,
+          tool: r.tool ?? null,
+          command: r.command,
+          project: r.project ?? null,
+          agentName: r.agentName ?? r.agentId ?? null,
+          firstSeen: r.firstSeen === true,
+        })),
+        stats: {
+          since: stats.since,
+          total: stats.total,
+          approved: stats.byDecision.approved,
+          asked: stats.byDecision.asked,
+          denied: stats.byDecision.denied,
+          answered: stats.byDecision.answered,
+        },
+        policy: {
+          allowModel: policy.allowModel === true,
+          defaultMode: policy.defaultMode ?? "default",
+          grantCount: policy.grants.length,
+          ruleCount: topRules + grantRules,
+        },
+      };
+    }),
+
+  // Active Desk conduit snapshot (routine callouts + idempotent loose ends) for iPad Desk.
+  desk: protectedMobileProcedure
+    .query(async () => {
+      try {
+        const res = await fetch(`http://127.0.0.1:${resolveBrokerPort()}/v1/desk`, {
+          signal: AbortSignal.timeout(3_000),
+        });
+        if (!res.ok) return { callouts: [], looseEnds: [], updatedAt: 0 };
+        return await res.json() as {
+          callouts: unknown[];
+          looseEnds: unknown[];
+          updatedAt: number;
+        };
+      } catch {
+        return { callouts: [], looseEnds: [], updatedAt: 0 };
+      }
+    }),
+
+  // Clears a routine-published loose end on this host when dismissed from iPad Desk.
+  clearDeskLooseEnd: protectedMobileProcedure
+    .input(z.object({ key: z.string().min(1).max(200) }))
+    .mutation(async ({ input }) => {
+      const res = await fetch(`http://127.0.0.1:${resolveBrokerPort()}/v1/desk/loose-end`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ key: input.key, clear: true }),
+        signal: AbortSignal.timeout(3_000),
+      });
+      if (!res.ok) {
+        return { ok: false, removed: false };
+      }
+      const data = await res.json().catch(() => ({})) as { ok?: boolean; removed?: boolean };
+      return { ok: data.ok !== false, removed: data.removed === true };
+    }),
+
   // Reply to a harness session Scout did not start (one the phone saw in the
   // tail). The broker reserves a stable request receipt before live input;
   // only an explicit not-live result permits exact-session resume. Expected
@@ -1529,13 +1744,13 @@ const mobileRouter = t.router({
       return answerHerdrPermission(input);
     }),
 
-  // Approve / Deny a permission request the runtime holds (an inbox item of
-  // kind "permission"). Approve is allow-once. Expected refusals return
-  // { ok: false, code }, not errors.
+  // Approve / Always allow / Deny a permission request the runtime holds (an
+  // inbox item of kind "permission"). Approve is allow-once; always is
+  // project-scoped allow-always. Expected refusals return { ok: false, code }.
   decidePermission: procedure
     .input(z.object({
       requestId: z.string(),
-      decision: z.enum(["approve", "deny"]),
+      decision: z.enum(["approve", "always", "deny"]),
     }))
     .mutation(async ({ input }) => {
       return decideMobilePermission(input);
@@ -1700,6 +1915,100 @@ const mobileRouter = t.router({
         }
         throw error;
       }
+    }),
+
+  // -- Remote (keyboard, trackpad, screen, apps, dictation over the bridge) -
+  remoteState: remoteControlProcedure
+    .input(z.object({}).optional())
+    .query(async ({ ctx }) => {
+      return await readMobileRemoteState({ deviceId: ctx.deviceId, admit: ctx.admitRemote });
+    }),
+
+  remoteType: remoteControlProcedure
+    .input(
+      z.object({
+        text: z.string().max(MAX_REMOTE_TEXT_LENGTH).optional(),
+        key: z.string().max(32).optional(),
+        modifiers: z.array(z.enum(["command", "control", "option", "shift"])).max(4).optional(),
+      }),
+    )
+    .mutation(async ({ input, ctx }) => {
+      return await runMobileRemoteType(input, { deviceId: ctx.deviceId, admit: ctx.admitRemote });
+    }),
+
+  remoteInsertText: remoteControlProcedure
+    .input(
+      z.object({
+        text: z.string().min(1).max(MAX_REMOTE_TEXT_LENGTH),
+        submit: z.boolean().optional(),
+      }),
+    )
+    .mutation(async ({ input, ctx }) => {
+      return await runMobileRemoteInsertText(input, { deviceId: ctx.deviceId, admit: ctx.admitRemote });
+    }),
+
+  remoteTrackpad: remoteControlProcedure
+    .input(
+      z.object({
+        event: z.enum(["move", "click", "rightClick", "doubleClick", "scroll"]),
+        dx: z.number().finite().min(-2400).max(2400).optional(),
+        dy: z.number().finite().min(-2400).max(2400).optional(),
+      }),
+    )
+    .mutation(async ({ input, ctx }) => {
+      return await runMobileRemoteTrackpad(input, { deviceId: ctx.deviceId, admit: ctx.admitRemote });
+    }),
+
+  remoteScreenFrame: remoteControlProcedure
+    .input(
+      z
+        .object({
+          maxWidth: z.number().int().min(320).max(1440).optional(),
+        })
+        .optional(),
+    )
+    .query(async ({ input, ctx }) => {
+      return await readMobileRemoteScreenFrame(input, { deviceId: ctx.deviceId, admit: ctx.admitRemote });
+    }),
+
+  remoteApps: remoteControlProcedure
+    .input(z.object({}).optional())
+    .query(async ({ ctx }) => {
+      return await readMobileRemoteApps({ deviceId: ctx.deviceId, admit: ctx.admitRemote });
+    }),
+
+  remoteActivateApp: remoteControlProcedure
+    .input(
+      z.object({
+        bundleId: z.string().max(256).optional(),
+        pid: z.number().int().positive().optional(),
+        name: z.string().max(256).optional(),
+      }),
+    )
+    .mutation(async ({ input, ctx }) => {
+      return await runMobileRemoteActivateApp(input, { deviceId: ctx.deviceId, admit: ctx.admitRemote });
+    }),
+
+  remotePasteImage: remoteControlProcedure
+    .input(
+      z.object({
+        base64: z.string().min(1).max(MAX_PASTE_IMAGE_BASE64_LENGTH),
+        mimeType: z.string().min(1).max(64),
+        paste: z.boolean().optional(),
+      }),
+    )
+    .mutation(async ({ input, ctx }) => {
+      return await runMobileRemotePasteImage(input, { deviceId: ctx.deviceId, admit: ctx.admitRemote });
+    }),
+
+  remoteDictate: remoteControlProcedure
+    .input(
+      z.object({
+        action: z.enum(["start", "stop", "cancel", "toggle", "status"]),
+      }),
+    )
+    .mutation(async ({ input, ctx }) => {
+      return await runMobileRemoteDictate(input, { deviceId: ctx.deviceId, admit: ctx.admitRemote });
     }),
 });
 

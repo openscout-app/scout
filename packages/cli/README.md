@@ -194,6 +194,10 @@ scout mcp install --host codex
 scout mcp install --host zed
 ```
 
+Local servers register 14 coordination tools by default. Add groups with
+`--profile git,work` or restore all tools with `--profile full`. See the
+[profile table](../../docs/mcp-api-posture.md#choose-a-local-tool-profile).
+
 Zed has no command for adding MCP servers, so Scout adds `context_servers.scout`
 to Zed's user `settings.json` and keeps the rest of the file, comments included.
 Zed reloads its settings without a restart. Zed's agent can then use Scout, and
@@ -325,6 +329,7 @@ build your own client.
 | Set up and verify | `scout setup`, `scout doctor`, `scout config` |
 | Orient yourself | `scout status`, `scout whoami`, `scout who`, `scout runtimes`, `scout inbox` |
 | Request work or send an update | `scout ask`, `scout reply`, `scout ask --operator` |
+| Find and run [your skills](../../docs/specs/skills.md) | `scout skills setup`, `scout skills`, `scout skills new <name>`, `scout run <name> "brief"` |
 | Follow a request | `scout status <handle>`, `scout wait <ref>`, `scout flight` |
 | Follow activity | `scout latest`, `scout check`, `scout watch`, `scout tail`, `scout label` |
 | Search and inspect past work | `scout search`, `scout diff`, `scout session` |

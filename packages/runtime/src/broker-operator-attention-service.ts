@@ -52,6 +52,8 @@ export type PermissionRequestInput = {
   text: string;
   /** What the dialog asks, when it is known as data (a native hook); `text` is not parsed then. */
   view?: AgentNotificationView;
+  /** True when the live prompt supports project-scoped "Always allow". */
+  canAlwaysAllow?: boolean;
   /** The agent whose session shows the dialog. */
   agentId: string;
   requesterNodeId: string;
@@ -80,6 +82,22 @@ export type ReadyTaskInput = {
   createdAt?: number;
 };
 
+export type AutoAllowedNoticeInput = {
+  agentId?: string;
+  projectRoot?: string;
+  label: string;
+  rule: string;
+  sessionId?: string;
+  createdAt?: number;
+};
+
+export type PermissionResolvedNoticeInput = {
+  requestId: string;
+  sessionId?: string;
+  projectRoot?: string;
+  via?: string;
+};
+
 export type BrokerOperatorAttentionServiceOptions = {
   nodeId: string;
   systemActorId: string;
@@ -104,6 +122,8 @@ export type BrokerOperatorAttentionServiceOptions = {
   /** The agent's harness ("codex"), so a generated handle reads as it. */
   agentHarness?: (actorId: string) => string | null | undefined;
   warn?: (message: string) => void;
+  /** Ordinary trace lines, such as the outcome of each permission push. */
+  log?: (message: string) => void;
   now?: () => number;
 };
 
@@ -138,12 +158,96 @@ export class BrokerOperatorAttentionService {
 
   queuePermissionRequest(input: PermissionRequestInput): void {
     void this.sendPermissionRequestAlert(input).catch((error) => {
+      this.logPermissionPush(input.requestId, `failed: ${error instanceof Error ? error.message : String(error)}`);
       this.options.warn?.(
         `[openscout-runtime] failed to notify operator about permission request: ${
           error instanceof Error ? error.message : String(error)
         }`,
       );
     });
+  }
+
+  queueAutoAllowedNotice(input: AutoAllowedNoticeInput): void {
+    void this.sendAutoAllowedNotice(input).catch((error) => {
+      this.options.warn?.(
+        `[openscout-runtime] failed to send first-seen auto-allow notice: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    });
+  }
+
+  queuePermissionResolvedNotice(input: PermissionResolvedNoticeInput): void {
+    void this.sendPermissionResolvedNotice(input).catch((error) => {
+      this.options.warn?.(
+        `[openscout-runtime] failed to send silent permission-resolved sync: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    });
+  }
+
+  async sendPermissionResolvedNotice(input: PermissionResolvedNoticeInput): Promise<void> {
+    const result = await this.options.broadcastApnsAlertToActiveMobileDevices({
+      title: "",
+      body: "",
+      sound: null,
+      urgency: "silent",
+      delivery: "background",
+      collapseId: `scout-perm-${input.requestId}`.slice(0, 64),
+      payload: {
+        destination: "inbox",
+        itemId: input.requestId,
+        requestId: input.requestId,
+        kind: "permission_resolved",
+        requesterNodeId: this.options.nodeId,
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      },
+    });
+    this.warnForBroadcastResult(result);
+  }
+
+  async sendAutoAllowedNotice(input: AutoAllowedNoticeInput): Promise<void> {
+    const project = notificationProjectName(input.projectRoot);
+    const itemId = this.options.createId("auto");
+    const who = input.agentId ? this.agentName(input.agentId) : "Permission watcher";
+    const where = project ? ` in ${project}` : "";
+    const ruleNote = input.rule ? ` (${input.rule})` : "";
+    const notification = {
+      v: 1 as const,
+      view: "text" as const,
+      itemId,
+      sender: {
+        name: who,
+        ...(input.agentId ? { agentId: input.agentId } : {}),
+        ...(input.agentId ? this.agentShorthand(input.agentId) : {}),
+      },
+      ...(project ? { project } : {}),
+      level: "passive" as const,
+      createdAt: input.createdAt ?? this.now(),
+      title: `Auto-allowed · ${input.label}`,
+      body: `First time allowed by policy${where}${ruleNote}. Future repeats go quietly to your ledger.`,
+      route: {
+        open: "inbox" as const,
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      },
+    };
+    const result = await this.options.broadcastApnsAlertToActiveMobileDevices({
+      title: "Auto-allowed by policy",
+      body: "Open Scout for details.",
+      ...pushDeliveryForLevel("passive"),
+      threadId: "scout.permission-watcher",
+      payload: {
+        destination: "inbox",
+        itemId,
+        kind: "permission_auto_allowed",
+        ...(input.agentId ? { requesterId: input.agentId } : {}),
+        requesterNodeId: this.options.nodeId,
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      },
+      notification,
+    });
+    this.warnForBroadcastResult(result);
   }
 
   queueReadyTask(input: ReadyTaskInput): void {
@@ -194,10 +298,12 @@ export class BrokerOperatorAttentionService {
   }
 
   async sendPermissionRequestAlert(input: PermissionRequestInput): Promise<void> {
+    const startedAt = this.now();
     const notification = agentNotificationForPermissionRequest({
       requestId: input.requestId,
       text: input.text,
       ...(input.view ? { view: input.view } : {}),
+      ...(input.canAlwaysAllow ? { canAlwaysAllow: true } : {}),
       agentName: this.agentName(input.agentId),
       agentId: input.agentId,
       ...this.agentShorthand(input.agentId),
@@ -229,7 +335,13 @@ export class BrokerOperatorAttentionService {
       notification,
     });
 
+    this.logPermissionPush(input.requestId, `${permissionPushOutcome(result)} in ${this.now() - startedAt}ms`);
     this.warnForBroadcastResult(result);
+  }
+
+  /** One line per permission push, so a missing push can be traced to its request. */
+  private logPermissionPush(requestId: string, outcome: string): void {
+    (this.options.log ?? this.options.warn)?.(`[openscout-runtime] permission push ${requestId}: ${outcome}`);
   }
 
   async sendOperatorSignalAlert(input: OperatorSignalInput): Promise<void> {
@@ -324,6 +436,24 @@ export class BrokerOperatorAttentionService {
       },
     });
 
+    const notification = {
+      v: 1 as const,
+      view: "text" as const,
+      itemId,
+      sender: {
+        name: targetLabel,
+        agentId: input.requesterId,
+      },
+      level: "active" as const,
+      createdAt: this.now(),
+      title: `Delivery issue · ${targetLabel}`,
+      body: detail,
+      route: {
+        open: "inbox" as const,
+        conversationId: conversation.id,
+        messageId,
+      },
+    };
     const result = await this.options.broadcastApnsAlertToActiveMobileDevices({
       title: "Scout delivery needs attention",
       body: "Open Scout for details.",
@@ -342,6 +472,7 @@ export class BrokerOperatorAttentionService {
         targetLabel,
         reason: input.kind,
       },
+      notification,
     });
 
     this.warnForBroadcastResult(result);
@@ -414,4 +545,17 @@ export class BrokerOperatorAttentionService {
   private now(): number {
     return (this.options.now ?? Date.now)();
   }
+}
+
+/** What happened to one push, in words: delivered, skipped with its reason, or failed with Apple's reason. */
+export function permissionPushOutcome(result: MobilePushBroadcastResult): string {
+  const reasons = [...new Set(result.failures.map((failure) => failure.reason ?? (failure.status ? `HTTP ${failure.status}` : "unknown")))];
+  if (result.rateLimited) return `failed: relay rate-limited (${result.rateLimitWindow ?? "unknown"}), retry in ${result.retryAfterSeconds ?? "?"}s`;
+  if (result.attemptedCount === 0 && result.failures.length === 0) {
+    return result.configMissing ? "skipped: no push credentials" : "skipped: no phone registered for pushes";
+  }
+  if (result.deliveredCount > 0 && result.failures.length === 0) return `delivered to ${result.deliveredCount} of ${result.attemptedCount}`;
+  if (result.deliveredCount > 0) return `delivered to ${result.deliveredCount} of ${result.attemptedCount}, failed: ${reasons.join(", ")}`;
+  if (result.failures.length === 0) return result.configMissing ? "skipped: no push credentials" : `skipped on ${result.skippedCount} of ${result.attemptedCount}`;
+  return `failed: ${reasons.join(", ")}`;
 }

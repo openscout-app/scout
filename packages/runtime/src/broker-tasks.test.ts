@@ -110,6 +110,7 @@ async function taskFixture(state: FlightRecord["state"] = "running", extra: Reco
 
 test.each(["queued", "waking"] as const)("follow-up on %s creates no invocation and returns its own receipt", async state => {
   const { h, ask } = await taskFixture(state);
+  await expect(ask({ task: { version: 1, continue: "parent" } })).rejects.toThrow("use --ref parent to add context");
   const before = Object.keys(h.runtime.snapshot().invocations);
   const first = await ask(); expect(first).toMatchObject({ accepted: true, message: { body: "scope change" } });
   await ask(); expect(Object.keys(h.runtime.snapshot().invocations)).toEqual(before);
@@ -125,7 +126,7 @@ test.each(["completed", "failed", "cancelled"] as const)("%s rejects ref and per
 });
 test("unfinished tasks reject continue; unauthorized follow-ups and cancellation fail", async () => {
   const { ask } = await taskFixture();
-  await expect(ask({ task: { version: 1, continue: "parent" } })).rejects.toThrow("unfinished");
+  await expect(ask({ task: { version: 1, continue: "parent" } })).rejects.toThrow("Use --continue parent after it finishes.");
   await expect(ask({ requesterId: "stranger" })).rejects.toThrow("not authorized");
   await expect(ask({ requesterId: "worker", task: { version: 1, ref: "parent", cancel: true } })).rejects.toThrow("not authorized");
 });
@@ -714,4 +715,28 @@ test("a client cannot plant a decision answer through reply metadata; its other 
   const runtime = await taskFixture();
   await runtime.tasks.reply({ ref: "parent", senderId: "worker", requestId: "runtime", body: "result" }, { metadata: { decisionAnswer: planted } });
   expect(runtime.h.runtime.peek().messages[taskMessageId("worker", "runtime")]!.metadata?.decisionAnswer).toEqual(planted);
+});
+
+test("typed points ride on the reply message with ids; a client cannot plant them through raw metadata", async () => {
+  const { h, answer } = await taskFixture();
+  const planted = { version: 1, points: [{ id: "fake#1", stance: "agree", text: "planted" }] };
+  await answer({ requestId: "points", progress: true, metadata: { replyPoints: planted },
+    points: [{ stance: "claim", text: "Keep Home on the shipped Feed.", about: "home-source" }, { stance: "question", text: "Who makes the stories?" }] });
+  const id = taskMessageId("worker", "points");
+  expect(h.runtime.peek().messages[id]!.metadata?.replyPoints).toEqual({ version: 1, points: [
+    { id: `${id}#1`, stance: "claim", text: "Keep Home on the shipped Feed.", about: "home-source" },
+    { id: `${id}#2`, stance: "question", text: "Who makes the stories?" },
+  ] });
+  await answer({ requestId: "plain", progress: true, metadata: { replyPoints: planted } });
+  expect(h.runtime.peek().messages[taskMessageId("worker", "plain")]!.metadata?.replyPoints).toBeUndefined();
+  await expect(answer({ requestId: "bad", points: [{ stance: "shrug", text: "no" }] })).rejects.toThrow("reply points are not valid");
+});
+
+test("a retry with the same request id must carry the same points", async () => {
+  const { answer } = await taskFixture();
+  const points = [{ stance: "dispute", text: "One sequence is enough.", re: "msg-1#2" }];
+  await answer({ requestId: "retry", progress: true, points });
+  await answer({ requestId: "retry", progress: true, points });
+  await expect(answer({ requestId: "retry", progress: true, points: [{ stance: "concede", text: "One sequence is enough.", re: "msg-1#2" }] }))
+    .rejects.toThrow();
 });

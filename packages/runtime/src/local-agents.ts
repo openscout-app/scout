@@ -3,6 +3,7 @@ import { macHostLaunchAdmission, warmWorkerContinuation } from "./host-launch-ad
 import { FailedRunError, failureCauseForError } from "./failed-run-error.js";
 import { receiveTransportLiveness } from "./local-endpoint-liveness.js";
 import { hasExplicitCompletion } from "@openscout/protocol";
+import { turnCredentialForInvocation } from "./turn-credentials.js";
 import { isExternalSessionEndpoint } from "./external-session-transport.js";
 import { isA2AHttpEndpoint } from "./a2a-http-endpoint.js";
 import { hasManagedPermissionContext, type ManagedPermissionPrompt } from "./managed-permission.js";
@@ -19,6 +20,7 @@ import { fileURLToPath } from "node:url";
 import type { SessionState } from "@openscout/agent-sessions";
 import { redactSecrets } from "@openscout/agent-sessions/secret-redaction";
 import { isRexSurface, sendRexPrompt } from "./rex-terminal.js";
+import { resolveExecutableFromSearch } from "./tool-resolution.js";
 import { resolveCodexExecutableInventory } from "@openscout/agent-sessions/codex-executable";
 import type {
   AgentCapability,
@@ -34,6 +36,7 @@ import type {
 } from "@openscout/protocol";
 import {
   BUILT_IN_AGENT_DEFINITION_IDS,
+  SCOUT_MCP_LOCAL_DEFAULT_TOOLS,
   assertScoutAgentNameForWrite,
   epochMs,
   isScoutReservedAgentName,
@@ -71,7 +74,7 @@ import { invokeKimiAcpAgent } from "./kimi-acp-invocation.js";
 import { invokeCursorAcpAgent } from "./cursor-acp-invocation.js";
 import { invokeOpencodeAcpAgent } from "./opencode-acp-invocation.js";
 import { invokeDevinAcpAgent } from "./devin-acp-invocation.js";
-import { shutdownAcpAgentSession } from "./acp-agent-invocation.js";
+import { invokeAntigravityAcpAgent, shutdownAcpAgentSession } from "./acp-agent-invocation.js";
 import { findHarnessEntry } from "./harness-catalog.js";
 
 import {
@@ -136,6 +139,7 @@ import {
   resolveOpenScoutSupportPaths,
 } from "./support-paths.js";
 import { sharedMcpLaunchEnvironment } from "./shared-mcp.js";
+import { SCOUTBOT_AGENT_ID, SCOUTBOT_SYSTEM_PROMPT, scoutbotCodexLaunchArgs, scoutbotMcpConfig } from "./scoutbot-role.js";
 import {
   buildInteractiveTerminalEnvironment,
   buildInteractiveTerminalShellDirectives,
@@ -201,6 +205,7 @@ type LocalAgentRecord = {
   transport: RelayRuntimeTransport;
   capabilities?: AgentCapability[];
   launchArgs?: string[];
+  crewRole?: string;
   permissionProfile?: ScoutPermissionProfile;
   card?: RelayAgentCardLifecycle;
 };
@@ -802,6 +807,7 @@ export function renderLocalAgentSystemPromptTemplate(
     || options.transport === "pi_rpc"
     || options.transport === "grok_acp"
     || options.transport === "kimi_acp"
+    || options.transport === "antigravity_acp"
     || options.transport === "devin_acp"
     ? buildLocalAgentDirectProtocolPrompt(context)
     : buildLocalAgentTmuxProtocolPrompt(context);
@@ -941,6 +947,7 @@ function generatedLocalAgentSystemPromptCandidates(
     "pi_rpc",
     "grok_acp",
     "kimi_acp",
+    "antigravity_acp",
     "devin_acp",
   ];
   const candidates = new Set<string>();
@@ -1053,9 +1060,22 @@ function normalizeTmuxSessionName(value: string | undefined, agentId: string): s
   return normalized || fallback.replace(/[^\w-]+/g, "-").replace(/^-+|-+$/g, "") || "relay-agent";
 }
 
+const acpAdapterByTransport = {
+  grok_acp: "grok-acp",
+  kimi_acp: "kimi-acp",
+  cursor_acp: "cursor-acp",
+  opencode_acp: "opencode-acp",
+  devin_acp: "devin-acp",
+  antigravity_acp: "antigravity-acp",
+} as const;
+
+function isLazyAcpTransport(transport: string | undefined): transport is "grok_acp" | "kimi_acp" | "devin_acp" | "antigravity_acp" {
+  return transport === "grok_acp" || transport === "kimi_acp" || transport === "devin_acp" || transport === "antigravity_acp";
+}
+
 function normalizeLocalAgentHarness(value: string | undefined): AgentHarness {
-  if (value === "codex" || value === "claude" || value === "grok" || value === "grok-acp" || value === "kimi" || value === "pi" || value === "cursor" || value === "opencode" || value === "devin") {
-    return value;
+  if (SUPPORTED_LOCAL_AGENT_HARNESSES.includes(value as AgentHarness)) {
+    return value as AgentHarness;
   }
   return DEFAULT_LOCAL_AGENT_HARNESS;
 }
@@ -1094,6 +1114,8 @@ function normalizeLocalAgentTransport(value: string | undefined, harness: AgentH
     return "cursor_acp";
   }
 
+  if (harness === "antigravity") return "antigravity_acp";
+
   if (harness === "devin") {
     return "devin_acp";
   }
@@ -1122,7 +1144,7 @@ function normalizeLocalAgentTransport(value: string | undefined, harness: AgentH
     return "pi_rpc";
   }
 
-  if (value === "grok_acp" || value === "kimi_acp" || value === "cursor_acp" || value === "opencode_acp" || value === "devin_acp") {
+  if (value === "grok_acp" || value === "kimi_acp" || value === "cursor_acp" || value === "opencode_acp" || value === "antigravity_acp" || value === "devin_acp") {
     return value;
   }
 
@@ -1163,23 +1185,7 @@ function normalizeLocalAgentLaunchArgs(value: unknown): string[] {
 }
 
 export const DEFAULT_CLAUDE_SCOUT_ALLOWED_TOOLS = [
-  "mcp__scout__current_reply_context",
-  "mcp__scout__whoami",
-  "mcp__scout__messages_inbox",
-  "mcp__scout__messages_channel",
-  "mcp__scout__broker_feed",
-  "mcp__scout__tail_events",
-  "mcp__scout__agents_search",
-  "mcp__scout__agents_resolve",
-  "mcp__scout__reply",
-  "mcp__scout__ask",
-  "mcp__scout__invocations_get",
-  "mcp__scout__invocations_wait",
-  "mcp__scout__work_update",
-  "mcp__scout__work_retry",
-  "mcp__scout__work_move",
-  "mcp__scout__work_review",
-  "mcp__scout__work_lifecycle",
+  ...SCOUT_MCP_LOCAL_DEFAULT_TOOLS.map(name => `mcp__scout__${name}` as const),
   "Bash(scout:*)",
 ] as const;
 
@@ -1500,12 +1506,8 @@ function stripLaunchReasoningEffortForHarness(harness: AgentHarness, launchArgs:
   return next;
 }
 
-/**
- * Grok takes model and reasoning effort over ACP, not as launch flags — and it
- * resets effort to the model default on any `session/set_model` that omits it,
- * so both travel together as adapter options.
- */
-function grokAcpAdapterOptions(
+/** Grok and Antigravity configure model and effort on the ACP session, not the command line. */
+function acpModelOptions(
   model: string | undefined,
   reasoningEffort: string | undefined,
 ): Record<string, unknown> | undefined {
@@ -1634,25 +1636,9 @@ function overrideHarnessProfile(
 }
 
 function normalizeManagedHarness(value: string | undefined, fallback: ManagedAgentHarness): ManagedAgentHarness {
-  return value === "codex"
-    ? "codex"
-    : value === "claude"
-      ? "claude"
-      : value === "cursor"
-        ? "cursor"
-        : value === "devin"
-          ? "devin"
-          : value === "grok"
-            ? "grok"
-            : value === "grok-acp"
-              ? "grok-acp"
-              : value === "kimi"
-                ? "kimi"
-                : value === "pi"
-                  ? "pi"
-                  : value === "opencode"
-                    ? "opencode"
-                    : fallback;
+  return MANAGED_AGENT_HARNESSES.includes(value as ManagedAgentHarness)
+    ? value as ManagedAgentHarness
+    : fallback;
 }
 
 function normalizeLocalHarnessProfiles(agentId: string, record: LocalAgentRecord): RelayHarnessProfiles {
@@ -1834,6 +1820,7 @@ function normalizeLocalAgentRecord(agentId: string, record: LocalAgentRecord): L
     transport: activeProfile?.transport ?? normalizeLocalAgentTransport(record.transport, harness),
     capabilities: normalizeLocalAgentCapabilities(record.capabilities),
     launchArgs: activeProfile?.launchArgs ?? normalizeLaunchArgsForHarness(harness, record.launchArgs),
+    ...(record.crewRole?.trim() ? { crewRole: record.crewRole.trim() } : {}),
     permissionProfile: activeProfile?.permissionProfile ?? record.permissionProfile,
     registrationSource: record.registrationSource,
     card: normalizeLocalAgentCardLifecycle(record.card),
@@ -2320,18 +2307,11 @@ export async function shutdownLocalSessionEndpoint(endpoint: AgentEndpoint): Pro
     || endpoint.transport === "kimi_acp"
     || endpoint.transport === "cursor_acp"
     || endpoint.transport === "opencode_acp"
+    || endpoint.transport === "antigravity_acp"
     || endpoint.transport === "devin_acp"
   ) {
     await shutdownAcpAgentSession({
-      adapterType: endpoint.transport === "grok_acp"
-        ? "grok-acp"
-        : endpoint.transport === "kimi_acp"
-          ? "kimi-acp"
-          : endpoint.transport === "opencode_acp"
-            ? "opencode-acp"
-            : endpoint.transport === "devin_acp"
-              ? "devin-acp"
-              : "cursor-acp",
+      adapterType: acpAdapterByTransport[endpoint.transport],
       sessionId: endpointRuntimeInstanceId(endpoint),
       poolKey: endpoint.id,
     });
@@ -2781,7 +2761,9 @@ function endpointMetadataStringArray(endpoint: AgentEndpoint, key: string): stri
 function attachedCodexEndpointLaunchArgs(endpoint: AgentEndpoint): string[] {
   return applyRequestedRuntimeOptionsToLaunchArgs(
     "codex",
-    endpointMetadataStringArray(endpoint, "launchArgs"),
+    endpoint.agentId === SCOUTBOT_AGENT_ID
+      ? scoutbotCodexLaunchArgs()
+      : endpointMetadataStringArray(endpoint, "launchArgs"),
     {
       model: endpointMetadataString(endpoint, "model"),
       reasoningEffort: endpointMetadataString(endpoint, "reasoningEffort"),
@@ -2923,26 +2905,31 @@ export function buildCodexEndpointSessionOptions(endpoint: AgentEndpoint): Codex
   runtimeDirectory: string;
   logsDirectory: string;
   launchArgs: string[];
+  crewRole?: string;
   threadId?: string;
   requireExistingThread?: boolean;
 } {
   const agentName = endpointAgentName(endpoint);
   const runtimeDirectory = relayAgentRuntimeDirectory(agentName);
   const ownsSessionThread = endpoint.metadata?.source === "scoutbot";
+  const isScoutbot = endpoint.agentId === SCOUTBOT_AGENT_ID;
   const threadId = codexEndpointResumeThreadId(endpoint);
+  const crewRole = endpointMetadataString(endpoint, "crewRole");
 
   return withScoutReplyContextEnvironment({
     agentName,
     sessionId: endpointRuntimeInstanceId(endpoint),
     cwd: endpointCwd(endpoint),
-    systemPrompt: attachedLocalSessionSystemPrompt(endpoint),
+    // Existing Scoutbot threads also use the current role, not the copy saved
+    // on their endpoint when they were created.
+    systemPrompt: isScoutbot ? SCOUTBOT_SYSTEM_PROMPT : attachedLocalSessionSystemPrompt(endpoint),
     runtimeDirectory,
     logsDirectory: relayAgentLogsDirectory(agentName),
     env: {
       CODEX_HOME: codexHomeForEndpoint(endpoint),
       // While the shared Scout MCP server is on, the launch points Scout MCP
       // at it instead of starting a stdio server for this app-server.
-      ...sharedMcpLaunchEnvironment(resolveOpenScoutSupportPaths().supportDirectory),
+      ...(!isScoutbot ? sharedMcpLaunchEnvironment(resolveOpenScoutSupportPaths().supportDirectory) : {}),
       // Seed auth only into the Scout-owned background store; when an
       // external-thread resume routes a background endpoint to the operator
       // home, copying the operator's auth onto itself is not a thing.
@@ -2952,6 +2939,8 @@ export function buildCodexEndpointSessionOptions(endpoint: AgentEndpoint): Codex
       } : {}),
     },
     launchArgs: attachedCodexEndpointLaunchArgs(endpoint),
+    ...(crewRole ? { crewRole } : {}),
+    ...(isScoutbot ? { profiledScoutMcp: scoutbotMcpConfig() } : {}),
     approvalPolicy: attachedCodexApprovalPolicy(endpoint),
     sandbox: attachedCodexSandbox(endpoint),
     threadId,
@@ -3046,8 +3035,10 @@ export function buildClaudeEndpointSessionOptions(endpoint: AgentEndpoint): {
   runtimeDirectory: string;
   logsDirectory: string;
   launchArgs: string[];
+  crewRole?: string;
 } {
   const agentName = endpointAgentName(endpoint);
+  const crewRole = endpointMetadataString(endpoint, "crewRole");
   return {
     agentName,
     sessionId: endpointRuntimeInstanceId(endpoint),
@@ -3056,6 +3047,7 @@ export function buildClaudeEndpointSessionOptions(endpoint: AgentEndpoint): {
     runtimeDirectory: relayAgentRuntimeDirectory(agentName),
     logsDirectory: relayAgentLogsDirectory(agentName),
     launchArgs: attachedClaudeEndpointLaunchArgs(endpoint),
+    ...(crewRole ? { crewRole } : {}),
   };
 }
 
@@ -3098,6 +3090,7 @@ function isLocalAgentRecordOnline(agentName: string, record: LocalAgentRecord): 
     || normalizedRecord.transport === "kimi_acp"
     || normalizedRecord.transport === "cursor_acp"
     || normalizedRecord.transport === "opencode_acp"
+    || normalizedRecord.transport === "antigravity_acp"
     || normalizedRecord.transport === "devin_acp") {
     return areHarnessBinariesAvailable(normalizedRecord);
   }
@@ -3155,6 +3148,7 @@ export function isLocalAgentEndpointAlive(endpoint: AgentEndpoint): boolean {
     || endpoint.transport === "kimi_acp"
     || endpoint.transport === "cursor_acp"
     || endpoint.transport === "opencode_acp"
+    || endpoint.transport === "antigravity_acp"
     || endpoint.transport === "devin_acp"
   ) {
     return endpoint.state !== "offline";
@@ -3414,6 +3408,7 @@ export function buildScoutReplyContext(agentName: string, invocation: Invocation
   if (!invocation.conversationId || !invocation.messageId) {
     return null;
   }
+  const turn = turnCredentialForInvocation(invocation);
 
   return {
     mode: "broker_reply",
@@ -3427,6 +3422,7 @@ export function buildScoutReplyContext(agentName: string, invocation: Invocation
       completion: { invocationId: invocation.id, flightId: invocation.metadata.completionFlightId, revision: 0 },
     } : {}),
     action: invocation.action,
+    ...(turn ? { turn } : {}),
   };
 }
 
@@ -4754,6 +4750,9 @@ export function areHarnessBinariesAvailable(record: Pick<LocalAgentRecord, "harn
   if (record.transport === "kimi_acp") binaries.add("kimi");
   if (record.transport === "cursor_acp") binaries.add("cursor-agent");
   if (record.transport === "opencode_acp") binaries.add("opencode");
+  if (record.transport === "antigravity_acp") {
+    return resolveExecutableFromSearch({ names: ["agy"], extraDirectories: ["~/.local/bin"] }) !== null;
+  }
   if (record.transport === "devin_acp") binaries.add("devin");
 
   if (record.transport === "tmux") {
@@ -4791,7 +4790,7 @@ async function ensureLocalAgentOnline(agentName: string, record: LocalAgentRecor
 async function ensureLocalAgentOnlineOnce(agentName: string, record: LocalAgentRecord): Promise<LocalAgentRecord> {
   const normalizedRecord = normalizeLocalAgentRecord(agentName, record);
   if (isLocalAgentRecordOnline(agentName, normalizedRecord)) {
-    if (normalizedRecord.transport === "grok_acp" || normalizedRecord.transport === "kimi_acp" || normalizedRecord.transport === "devin_acp") {
+    if (isLazyAcpTransport(normalizedRecord.transport)) {
       // ACP workers are broker-owned and lazy: keep the durable local-agent
       // record and binding, then let the first delivery create/reuse the ACP
       // process. Do not fall through to the tmux launcher below.
@@ -4923,6 +4922,7 @@ async function ensureLocalAgentOnlineOnce(agentName: string, record: LocalAgentR
       ...buildManagedAgentShellExports({
         agentName,
         currentDirectory: projectPath,
+        ...(normalizedRecord.crewRole ? { crewRole: normalizedRecord.crewRole } : {}),
       }),
       ...buildRelayAgentWatchdogDirectives({
         sessionName: normalizedRecord.tmuxSession,
@@ -5119,14 +5119,10 @@ export async function restartLocalAgent(
         sessionId: sessionName,
       });
     }
-  } else if (normalizedRecord.transport === "grok_acp" || normalizedRecord.transport === "kimi_acp" || normalizedRecord.transport === "devin_acp") {
+  } else if (isLazyAcpTransport(normalizedRecord.transport)) {
     for (const sessionName of sessionsToStop) {
       await shutdownAcpAgentSession({
-        adapterType: normalizedRecord.transport === "grok_acp"
-          ? "grok-acp"
-          : normalizedRecord.transport === "devin_acp"
-            ? "devin-acp"
-            : "kimi-acp",
+        adapterType: acpAdapterByTransport[normalizedRecord.transport],
         sessionId: sessionName,
         poolKey: localAgentAcpPoolKey(agentId, normalizedRecord),
       });
@@ -5680,14 +5676,10 @@ export async function stopLocalAgent(agentId: string): Promise<ScoutLocalAgentSt
         sessionId: sessionName,
       });
     }
-  } else if (normalizedRecord.transport === "grok_acp" || normalizedRecord.transport === "kimi_acp" || normalizedRecord.transport === "devin_acp") {
+  } else if (isLazyAcpTransport(normalizedRecord.transport)) {
     for (const sessionName of sessionsToStop) {
       await shutdownAcpAgentSession({
-        adapterType: normalizedRecord.transport === "grok_acp"
-          ? "grok-acp"
-          : normalizedRecord.transport === "devin_acp"
-            ? "devin-acp"
-            : "kimi-acp",
+        adapterType: acpAdapterByTransport[normalizedRecord.transport],
         sessionId: sessionName,
         poolKey: localAgentAcpPoolKey(agentId, normalizedRecord),
       });
@@ -6511,6 +6503,11 @@ export async function invokeLocalAgentEndpoint(
   // invocation.timeoutMs is a caller wait budget. Local harness execution keeps
   // tracking until the agent produces a terminal result or broker-visible reply.
 
+  const crewRole = endpointMetadataString(endpoint, "crewRole")
+    ?? (typeof invocation.metadata?.crewRole === "string" && invocation.metadata.crewRole.trim()
+      ? invocation.metadata.crewRole.trim()
+      : undefined);
+
   if (!existing && endpoint.transport === "codex_app_server") {
     await ensureLocalSessionEndpointOnline(endpoint);
     const invoke = isSessionBackedEndpoint(endpoint)
@@ -6518,6 +6515,7 @@ export async function invokeLocalAgentEndpoint(
       : invokeCodexAppServerAgentForBroker;
     const result = await invoke({
       ...buildCodexEndpointSessionOptions(endpoint),
+      ...(crewRole ? { crewRole } : {}),
       prompt,
       replyContext,
       onSubmission: hooks.onCodexSubmission,
@@ -6537,6 +6535,7 @@ export async function invokeLocalAgentEndpoint(
     await ensureLocalSessionEndpointOnline(endpoint);
     const result = await invokeClaudeStreamJsonAgent({
       ...buildClaudeEndpointSessionOptions(endpoint),
+      ...(crewRole ? { crewRole } : {}),
       prompt,
     });
 
@@ -6565,22 +6564,25 @@ export async function invokeLocalAgentEndpoint(
     };
   }
 
-  if (!existing && endpoint.transport === "grok_acp") {
+  if (!existing && (endpoint.transport === "grok_acp" || endpoint.transport === "antigravity_acp")) {
+    const antigravity = endpoint.transport === "antigravity_acp";
+    const invoke = antigravity ? invokeAntigravityAcpAgent : invokeGrokAcpAgent;
     const cwd = endpoint.cwd ?? endpoint.projectRoot ?? process.cwd();
     const sessionId = endpointRuntimeInstanceId(endpoint);
     const model = endpointMetadataString(endpoint, "model");
     const reasoningEffort = endpointMetadataString(endpoint, "reasoningEffort");
-    const adapterOptions = grokAcpAdapterOptions(model, reasoningEffort);
-    const result = await invokeGrokAcpAgent({
+    const adapterOptions = acpModelOptions(model, reasoningEffort);
+    const result = await invoke({
       sessionId,
       poolKey: endpoint.id,
       resumeSessionId: endpointMetadataString(endpoint, "externalSessionId"),
       cwd,
       prompt,
       ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
-      name: String(endpoint.metadata?.agentName ?? endpoint.metadata?.definitionId ?? "Grok ACP"),
+      name: String(endpoint.metadata?.agentName ?? endpoint.metadata?.definitionId ?? (antigravity ? "Google Antigravity" : "Grok ACP")),
       timeoutMs: invocation.timeoutMs,
       hardCeilingMs: invocation.execution?.turnBudgetMs,
+      ...(crewRole ? { crewRole } : {}),
       ...(adapterOptions ? { adapterOptions } : {}),
     });
 
@@ -6604,6 +6606,7 @@ export async function invokeLocalAgentEndpoint(
       name: String(endpoint.metadata?.agentName ?? endpoint.metadata?.definitionId ?? "Kimi Code ACP"),
       timeoutMs: invocation.timeoutMs,
       hardCeilingMs: invocation.execution?.turnBudgetMs,
+      ...(crewRole ? { crewRole } : {}),
     });
 
     return {
@@ -6627,6 +6630,7 @@ export async function invokeLocalAgentEndpoint(
       name: String(endpoint.metadata?.agentName ?? endpoint.metadata?.definitionId ?? "OpenCode ACP"),
       timeoutMs: invocation.timeoutMs,
       hardCeilingMs: invocation.execution?.turnBudgetMs,
+      ...(crewRole ? { crewRole } : {}),
       ...(model ? { adapterOptions: { model } } : {}),
     });
 
@@ -6651,6 +6655,7 @@ export async function invokeLocalAgentEndpoint(
       name: String(endpoint.metadata?.agentName ?? endpoint.metadata?.definitionId ?? "Devin ACP"),
       timeoutMs: invocation.timeoutMs,
       hardCeilingMs: invocation.execution?.turnBudgetMs,
+      ...(crewRole ? { crewRole } : {}),
       ...(model ? { adapterOptions: { model } } : {}),
     });
 
@@ -6674,6 +6679,7 @@ export async function invokeLocalAgentEndpoint(
       name: String(endpoint.metadata?.agentName ?? endpoint.metadata?.definitionId ?? "Cursor ACP"),
       timeoutMs: invocation.timeoutMs,
       hardCeilingMs: invocation.execution?.turnBudgetMs,
+      ...(crewRole ? { crewRole } : {}),
     });
 
     return {
@@ -6723,6 +6729,7 @@ export async function invokeLocalAgentEndpoint(
         ),
         capabilities: [...DEFAULT_LOCAL_AGENT_CAPABILITIES],
         launchArgs: flatSessionEndpointLaunchArgs(endpoint),
+        ...(crewRole ? { crewRole } : {}),
       }
       : null
   );
@@ -6806,6 +6813,7 @@ export async function invokeLocalAgentEndpoint(
     || onlineRecord.transport === "kimi_acp"
     || onlineRecord.transport === "cursor_acp"
     || onlineRecord.transport === "opencode_acp"
+    || onlineRecord.transport === "antigravity_acp"
     || onlineRecord.transport === "devin_acp"
   ) {
     const commonOptions = {
@@ -6820,28 +6828,25 @@ export async function invokeLocalAgentEndpoint(
       hardCeilingMs: invocation.execution?.turnBudgetMs,
     };
     const endpointModel = endpointMetadataString(endpoint, "model");
-    const grokAdapterOptions = grokAcpAdapterOptions(
+    const modelOptions = endpointModel ? { adapterOptions: { model: endpointModel } } : {};
+    const modelAndEffortOptions = acpModelOptions(
       endpointModel,
       endpointMetadataString(endpoint, "reasoningEffort"),
     );
     const result = onlineRecord.transport === "grok_acp"
       ? await invokeGrokAcpAgent({
         ...commonOptions,
-        ...(grokAdapterOptions ? { adapterOptions: grokAdapterOptions } : {}),
+        ...(modelAndEffortOptions ? { adapterOptions: modelAndEffortOptions } : {}),
       })
       : onlineRecord.transport === "kimi_acp"
         ? await invokeKimiAcpAgent(commonOptions)
         : onlineRecord.transport === "opencode_acp"
-          ? await invokeOpencodeAcpAgent({
-            ...commonOptions,
-            ...(endpointModel ? { adapterOptions: { model: endpointModel } } : {}),
-          })
-          : onlineRecord.transport === "devin_acp"
-            ? await invokeDevinAcpAgent({
-              ...commonOptions,
-              ...(endpointModel ? { adapterOptions: { model: endpointModel } } : {}),
-            })
-            : await invokeCursorAcpAgent(commonOptions);
+          ? await invokeOpencodeAcpAgent({ ...commonOptions, ...modelOptions })
+          : onlineRecord.transport === "antigravity_acp"
+            ? await invokeAntigravityAcpAgent({ ...commonOptions, adapterOptions: modelAndEffortOptions })
+            : onlineRecord.transport === "devin_acp"
+              ? await invokeDevinAcpAgent({ ...commonOptions, ...modelOptions })
+              : await invokeCursorAcpAgent(commonOptions);
     return {
       output: result.output,
       externalSessionId: result.sessionId,

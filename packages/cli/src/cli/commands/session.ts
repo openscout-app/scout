@@ -5,8 +5,9 @@ import { existsSync, mkdirSync, openSync, readFileSync, readdirSync } from "node
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 
-import { buildHarnessResumeCommand, findHarnessEntry } from "@openscout/runtime/harness-catalog";
 import {
+  buildHarnessResumeCommand,
+  findHarnessEntry,
   findGhosttyTerminalForTty,
   findHarnessAncestor,
   findHarnessOnTty,
@@ -16,7 +17,11 @@ import {
   sendGhosttyPrompt,
   stopProcessGracefully,
   type LiveHarnessProcess,
-} from "@openscout/runtime/live-terminal-session";
+  deliverInPlace,
+  type DeliverInPlaceDeps,
+  type InPlaceDelivery,
+  wrapUserSpawnPaneCommand,
+} from "@openscout/runtime/harnesses";
 import {
   SQLiteControlPlaneStore,
   endpointMatchesTargetSessionAddress,
@@ -24,7 +29,6 @@ import {
   runtimeSessionAddressEntries,
   type RuntimeSessionAddressEntry,
 } from "@openscout/runtime";
-import { deliverInPlace, type DeliverInPlaceDeps, type InPlaceDelivery } from "@openscout/runtime/in-place";
 import type {
   TerminalBackend,
   TerminalSessionRecord,
@@ -47,9 +51,11 @@ import {
 } from "../../lib/core/broker/service.ts";
 import { askScoutApp } from "../scout-app-socket.ts";
 import { runSessionNamesAction, runSessionRenameAction } from "./session-rename.ts";
-import { resolveOpenScoutHomeForEnv } from "@openscout/runtime/support-paths";
-import { wrapUserSpawnPaneCommand } from "@openscout/runtime/terminal-environment";
-import { buildMultiplexerServerEnvironment, buildUserSpawnEnvironment } from "@openscout/runtime/instance";
+import {
+  resolveOpenScoutHomeForEnv,
+  buildMultiplexerServerEnvironment,
+  buildUserSpawnEnvironment,
+} from "@openscout/runtime/config";
 
 const SESSION_HELP = `scout session — actions on a harness session
 
@@ -224,6 +230,7 @@ const SESSION_ENV_KEYS = [
   "OPENSCOUT_CODEX_THREAD_ID",
   "CLAUDE_CODE_SESSION_ID",
   "CLAUDE_SESSION_ID",
+  "ANTIGRAVITY_CONVERSATION_ID",
 ] as const;
 
 async function runSessionAddressAction(context: ScoutCommandContext, args: string[]): Promise<void> {
@@ -1482,7 +1489,8 @@ export function deliverDirectSessionInput(
   return deliverInPlace(input, {
     ...probes,
     ownSessionIds: [env.OPENSCOUT_SESSION_ID, env.CLAUDE_CODE_SESSION_ID, env.CLAUDE_SESSION_ID,
-      env.CLAUDE_CODE_REMOTE_SESSION_ID, env.CODEX_THREAD_ID, env.OPENSCOUT_CODEX_THREAD_ID]
+      env.CLAUDE_CODE_REMOTE_SESSION_ID, env.CODEX_THREAD_ID, env.OPENSCOUT_CODEX_THREAD_ID,
+      env.ANTIGRAVITY_CONVERSATION_ID]
       .flatMap(id => id?.trim() ? [id.trim()] : []),
     ownTmuxPane: ownPane ? { target: ownPane, socketPath: env.TMUX?.split(",")[0]?.trim() || null } : null,
     managedTmuxContext: async () => {
@@ -1529,7 +1537,7 @@ async function runSessionSendAction(context: ScoutCommandContext, args: string[]
   let body = (promptFile ? await readCliInputFile(promptFile, "prompt") : positionals.join(" ")).trim();
   if (!body) throw new ScoutCliError("session send needs text to send (inline, or --prompt-file <path>)");
 
-  const own = process.env.CLAUDE_CODE_SESSION_ID?.trim() || process.env.CODEX_THREAD_ID?.trim();
+  const own = process.env.CLAUDE_CODE_SESSION_ID?.trim() || process.env.CODEX_THREAD_ID?.trim() || process.env.ANTIGRAVITY_CONVERSATION_ID?.trim();
   if (sessionId === own) throw new ScoutCliError("that is the session you are running in; nothing was sent");
 
   if (requestReply) {

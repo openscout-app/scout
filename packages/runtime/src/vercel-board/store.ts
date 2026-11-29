@@ -79,6 +79,20 @@ const ACTIVE_CUSTODY: VercelBoardCustodyState[] = ["claiming", "claim_unknown", 
 
 export type VercelBoardDeclaredRole = { agentId: string; role: string; declaredBy: string; declaredAt: number };
 
+/** A plan the lead loop follows. */
+export interface VercelBoardLeadRow {
+  planId: string;
+  channel: string;
+  lead: string | null;
+  cursor: number;
+  done: boolean;
+  lastNoticeAt: number | null;
+  lastError: string | null;
+  createdAt: number;
+}
+
+export type PlanFollow = Pick<VercelBoardLeadRow, "planId" | "channel" | "lead" | "cursor">;
+
 export class VercelBoardStore {
   /*
    * Connections known to have no active custody or no queued writes. The
@@ -165,6 +179,32 @@ export class VercelBoardStore {
   }
 
   /** Record that an agent takes a role on a connection. Declaring twice keeps the first time. */
+  /** Follow a plan. A plan followed already keeps its cursor; a named lead replaces the old one. */
+  followPlan(row: { connectionId: string; planId: string; channel: string; lead: string | null; cursor: number }): void {
+    const at = this.now();
+    this.database.query(`INSERT INTO vercel_board_leads (connection_id, plan_id, channel, lead, cursor, done, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)
+      ON CONFLICT (connection_id, plan_id) DO UPDATE SET lead = COALESCE(excluded.lead, vercel_board_leads.lead), done = 0, updated_at = excluded.updated_at`)
+      .run(row.connectionId, row.planId, row.channel, row.lead, row.cursor, at);
+  }
+
+  /** The plans a connection follows, newest first. */
+  plans(connectionId: string): VercelBoardLeadRow[] {
+    return this.database.query<{ plan_id: string; channel: string; lead: string | null; cursor: number; done: number; last_notice_at: number | null; last_error: string | null; created_at: number }>(
+      "SELECT * FROM vercel_board_leads WHERE connection_id = ?1 ORDER BY created_at DESC, rowid DESC").all(connectionId)
+      .map(row => ({ planId: row.plan_id, channel: row.channel, lead: row.lead, cursor: row.cursor, done: row.done === 1, lastNoticeAt: row.last_notice_at, lastError: row.last_error, createdAt: row.created_at }));
+  }
+
+  updatePlan(connectionId: string, planId: string, patch: { cursor?: number; done?: boolean; lastNoticeAt?: number; lastError?: string | null }): void {
+    const sets: string[] = [];
+    const values: (string | number | null)[] = [];
+    if (patch.cursor !== undefined) { sets.push(`cursor = ?${values.length + 3}`); values.push(patch.cursor); }
+    if (patch.done !== undefined) { sets.push(`done = ?${values.length + 3}`); values.push(patch.done ? 1 : 0); }
+    if (patch.lastNoticeAt !== undefined) { sets.push(`last_notice_at = ?${values.length + 3}`); values.push(patch.lastNoticeAt); }
+    if (patch.lastError !== undefined) { sets.push(`last_error = ?${values.length + 3}`); values.push(patch.lastError); }
+    sets.push(`updated_at = ?${values.length + 3}`); values.push(this.now());
+    this.database.query(`UPDATE vercel_board_leads SET ${sets.join(", ")} WHERE connection_id = ?1 AND plan_id = ?2`).run(connectionId, planId, ...values);
+  }
+
   declareRole(connectionId: string, agentId: string, role: string, declaredBy: string): void {
     this.database.query(`INSERT INTO vercel_board_roles (connection_id, agent_id, role, declared_by, declared_at) VALUES (?1, ?2, ?3, ?4, ?5)
       ON CONFLICT (connection_id, agent_id, role) DO NOTHING`).run(connectionId, agentId, role, declaredBy, this.now());
@@ -213,6 +253,34 @@ export class VercelBoardStore {
     const lanes = this.database.query<{ lane: string }>("SELECT DISTINCT lane FROM vercel_board_outbox WHERE connection_id = ?1 AND state IN ('pending', 'unknown')").all(connectionId).map(row => row.lane);
     if (!lanes.length) this.quietOutbox.add(connectionId);
     return lanes;
+  }
+
+  /** A confirmed batch and the lead's subscription become visible together. */
+  finishOutbox(row: VercelBoardOutboxRow, response: unknown): void {
+    this.database.transaction(() => {
+      if (row.kind === "plan") {
+        // A legacy replay may have attached the lead while the remote read-back was in flight.
+        const current = this.outboxRow(row.connectionId, row.clientId)!;
+        const { follow } = current.request as { follow?: PlanFollow };
+        if (current.state !== "done" && follow) this.followPlan({ connectionId: row.connectionId, ...follow });
+      }
+      this.markOutbox(row.connectionId, row.clientId, { state: "done", response });
+    })();
+  }
+
+  /** On explicit replay, older batches can recover the lead their original row did not store. */
+  adoptLegacyPlan(row: VercelBoardOutboxRow, follow: PlanFollow): void {
+    if ((row.request as { follow?: PlanFollow }).follow) return;
+    this.database.transaction(() => {
+      const current = this.outboxRow(row.connectionId, row.clientId)!;
+      const request = current.request as { channel: string; tasks: { labels?: Record<string, string> }[]; follow?: PlanFollow };
+      if (request.follow || request.channel !== follow.channel || request.tasks[0]?.labels?.["scout.plan"] !== follow.planId) return;
+      // Start at the beginning of this plan's history. An existing subscription keeps its cursor.
+      const saved = { ...request, follow: { ...follow, cursor: 0 } };
+      this.database.query("UPDATE vercel_board_outbox SET request = ?3 WHERE connection_id = ?1 AND client_id = ?2")
+        .run(row.connectionId, row.clientId, JSON.stringify(saved));
+      if (current.state === "done") this.followPlan({ connectionId: row.connectionId, ...saved.follow });
+    })();
   }
 
   markOutbox(connectionId: string, clientId: string, patch: { state: VercelBoardOutboxRow["state"]; response?: unknown; error?: string; attempt?: boolean }): void {

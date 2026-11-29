@@ -1,9 +1,15 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
 import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./instance-checkout-bootstrap.js";
+import { createTurnCredentialIssuer, installTurnCredentialIssuer, verifyTurnCredential } from "./turn-credentials.js";
 import { BrokerWorkRetryService } from "./broker-work-retry.js";
 import { BrokerVercelBoardService } from "./vercel-board/service.js";
+import { HubCollectorService } from "./hub/collector.js";
+import { ManagedAgentsPuller } from "./hub/managed-agents.js";
 import { BrokerShowStore } from "./broker-show-store.js";
 import { BrokerPostStore } from "./broker-post-store.js";
+import { BrokerDeskStore } from "./broker-desk-store.js";
+import { RoutineRunner } from "./routine-runner.js";
+import type { AgentNotificationView, DurableCheckbackMetadata } from "@openscout/protocol";
 import type { PostAuthorNamer } from "./broker-posts-http.js";
 import { queryFeedWork } from "./feed-work.js";
 import { configuredOperatorActorIds } from "./conversations/legacy-ids.js";
@@ -13,7 +19,7 @@ import { permissionDialogView } from "./agent-notification-builders.js";
 import { conversationIdForSession } from "./session-conversation.js";
 import { BrokerTaskReadyService, TaskReadyError, TaskReadyNotifier, prepareTaskReady, taskReadyEntered } from "./broker-task-ready.js";
 import { BrokerTaskService } from "./broker-tasks.js";
-import { SCOUT_TASKS_CAPABILITY, VERCEL_BOARD_ADAPTER_ID, flightSessionTrace, type ControlEvent, type ScoutDeliverRequest } from "@openscout/protocol";
+import { REPLY_POINTS_CAPABILITY, SCOUT_TASKS_CAPABILITY, VERCEL_BOARD_ADAPTER_ID, flightSessionTrace, isValidCrewKey, normalizeCrewKey, type ControlEvent, type ScoutDeliverRequest } from "@openscout/protocol";
 import { readAttachmentHostResponse } from "./attachment-host-response.js";
 import { AttachmentBlobStore } from "./attachment-blob-store.js";
 import { BrokerAttachmentService } from "./broker-attachment-service.js";
@@ -30,15 +36,26 @@ import { MeshBridgeManagement } from "./mesh-bridge-management.js";
 import { meshDiagnostics } from "./mesh-diagnostics.js";
 import { tailscaleStatusProbe } from "./system-probes/tailscale-status.js";
 import { createMeshPing } from "./mesh-ping.js";
-import { flightCompletion, SCOUT_COMPLETION_CAPABILITY } from "@openscout/protocol";
-import { SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY } from "@openscout/protocol";
+import { DEFAULT_SUPERVISOR_DEADLINES, flightCompletion, nativeActorName, SCOUT_COMPLETION_CAPABILITY } from "@openscout/protocol";
+import { SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY } from "@openscout/protocol";
 import type { WorkItemRecord } from "@openscout/protocol";
 import { deliverInPlace, isScoutBackgroundCopy, probeInPlaceConfirmed } from "./in-place/deliver.js";
 import { NativePermissionRequests } from "./native-permission.js";
 import { isolatedCodexPermissionMetadata } from "./permission-policy.js";
-import { decidePermissionSupervisor } from "./permission-supervisor.js";
+import {
+  decideNativeToolSupervisor,
+  decidePermissionSupervisor,
+  permissionPromptCommand,
+  permissionPromptTool,
+  type PermissionSupervisorVerdict,
+} from "./permission-supervisor.js";
+import { appendContinuationAudit, continuationPolicyPath, type ContinuationAuditEntry } from "./continuation/grants.js";
+import { FirstSeenPermissionTracker } from "./continuation/first-seen.js";
+import { readContinuationAudit } from "./continuation/permission-log.js";
+import { PermissionSignals, signalCallFor } from "./continuation/signals.js";
+import { configureAcpPermissionSignals } from "./acp-agent-invocation.js";
 import { permissionWaitPatch } from "./broker-blocked-reply.js";
-import { BrokerPermissionService } from "./broker-permission-service.js";
+import { BrokerPermissionService, type PermissionDecisionLog } from "./broker-permission-service.js";
 import { configureManagedPermissionHandler } from "./managed-permission.js";
 import { requireProtectedAccessState, protectAccessDirectories, removeLocalAdminEnvironment } from "./mesh-access-startup.js";
 import { inspectMeshAccessIngressPosture } from "./mesh-access-ingress-posture.js";
@@ -70,7 +87,7 @@ import { createServer, type IncomingMessage } from "node:http";
 import { statSync } from "node:fs";
 import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { hostname } from "node:os";
+import { homedir, hostname } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import type { Duplex } from "node:stream";
 
@@ -127,6 +144,10 @@ import { BrokerDeliveryHttpService } from "./broker-delivery-http-service.js";
 import { BrokerDurableActionHttpService } from "./broker-durable-action-http-service.js";
 import { ManualReviewOccurrenceService } from "./manual-review-occurrences.js";
 import { ManualReviewDispatchService } from "./manual-review-dispatch.js";
+import { manualReviewOccurrenceOf } from "@openscout/protocol";
+import { ManualReviewBoardTickets } from "./manual-review-board-ticket.js";
+import { ManualReviewBoardService } from "./manual-review-board.js";
+import { ManualReviewBoardRoutineStore } from "./manual-review-board-routines.js";
 import { BrokerFlightLifecycleService } from "./broker-flight-lifecycle-service.js";
 import { bootstrapSecretRedaction } from "./secret-redaction-bootstrap.js";
 import { applyRoleLifecycleForTerminalFlight } from "./role-lifecycle.js";
@@ -211,6 +232,7 @@ import {
 } from "./mesh-approvals.js";
 import { normalizeCodexAppServerLaunchArgs } from "./codex-app-server.js";
 import { WorkerSQLiteProjection } from "./sqlite-projection-worker.js";
+import { describeDependencyLinkReport, describeRuntimeFault, inspectDependencyLinks, lastDependencyLinkReport, recordDependencyLinkReport, runtimeCheckoutRoot } from "./dependency-links.js";
 import {
   ObservedSessionReducer,
   subscribeObservedSessionReducer,
@@ -222,6 +244,7 @@ import { ThreadEventPlane } from "./thread-events.js";
 import { invokeA2AHttpEndpoint } from "./a2a-http-endpoint.js";
 import { BrokerWorkLifecycleService, WorkLifecycleRegistry, placeRuntimeChange, workLifecycleDirectory } from "./broker-work-lifecycles.js";
 import { BrokerDerivedRecordService } from "./broker-derived-records.js";
+import { BrokerBoardService } from "./broker-boards.js";
 import { ensureOpenScoutCleanSlateSync, resolveOpenScoutSupportPaths, controlPlaneArchiveDirectory } from "./support-paths.js";
 import { expandHomePath } from "./tool-resolution.js";
 import {
@@ -245,7 +268,10 @@ import {
   type MeshRendezvousPublisher,
 } from "./mesh-rendezvous.js";
 import { clearGitBranchCache, readRelayAgentOverrides, resolveRuntimeScoutCliInvocation, writeRelayAgentOverrides } from "./setup.js";
-import { HarnessHooks } from "./harness-hooks.js";
+import { HarnessHooks, resolveClaudeSettingsPath } from "./harness-hooks.js";
+import { LIFECYCLE_HOOK_WRAPPER, LifecycleHooks } from "./lifecycle/install.js";
+import { onLifecycle } from "./lifecycle/index.js";
+import { recordScoutFlight } from "./lifecycle/scout-flights.js";
 import { broadcastApnsAlertToActiveMobileDevices } from "./mobile-push.js";
 import { describeTaskCallbackRun, runTaskCallback } from "./task-callback.js";
 import {
@@ -299,12 +325,15 @@ import { locateHarnessSession } from "./session-locator.js";
 import { findHarnessEntry } from "./harness-catalog.js";
 import { BrokerControlStreamService } from "./broker-control-stream-service.js";
 import { json } from "./broker-http-helpers.js";
-import { createBrokerHttpRouter } from "./broker-http-router.js";
+import { targetSkills } from "./broker-skills.js";
+import { createBrokerHttpRouter, type BrokerHttpRouterDeps } from "./broker-http-router.js";
 import { BrokerRequestReceipts, ProvenRequestFailure, RetryablePreEffectFailure } from "./broker-request-receipts.js";
 import { resolveSessionWorkspace } from "./agent-workspace.js";
+import { WorktreeRetirementService } from "./agent-workspace-retirement.js";
 import { BrokerMachineService } from "./broker-machine-service.js";
 import {
   closeServer,
+  createUnixSocketRebindGuard,
   isAddressInUse,
   listenTcp,
   listenUnixSocket,
@@ -365,6 +394,7 @@ import {
   isInactiveLocalAgent,
 } from "./broker-endpoint-selection.js";
 import { readMeshNodeState } from "./mesh-node-state.js";
+import { searchLocalSessionKnowledge } from "./knowledge/session-search.js";
 import { BrokerHomeService } from "./broker-home-service.js";
 import { isDirectLocalAgentTransport } from "./local-agent-transports.js";
 import { BrokerUnavailableTargetService, localEndpointCanReceive, localEndpointSupportsQueue } from "./broker-unavailable-target-service.js";
@@ -431,6 +461,11 @@ const dbPath = join(controlHome, "control-plane.sqlite");
 const journalPath = join(controlHome, "broker-journal.jsonl");
 const historyDirectory = join(controlHome, "history");
 const historicalReader = new ControlPlaneHistoryReader(historyDirectory);
+/** Free space kept for durable writes; 256 MB unless `OPENSCOUT_STORAGE_MIN_FREE_MB` says otherwise. */
+function configuredStorageReserveBytes(value: string | undefined): number | undefined {
+  const megabytes = Number(value?.trim());
+  return value?.trim() && Number.isFinite(megabytes) && megabytes >= 0 ? megabytes * 1024 * 1024 : undefined;
+}
 const storageMonitor = new BrokerStorageMonitor(controlHome, {
   journal: { path: journalPath, warningBytes: 64 * 1024 * 1024 },
   database: { path: dbPath, warningBytes: 512 * 1024 * 1024 },
@@ -438,7 +473,7 @@ const storageMonitor = new BrokerStorageMonitor(controlHome, {
   historicalIndex: { path: join(historyDirectory, "catalog.sqlite"), warningBytes: 256 * 1024 * 1024 },
   quarantine: { path: `${journalPath}.quarantine.sqlite`, warningBytes: 64 * 1024 * 1024 },
   quarantineWal: { path: `${journalPath}.quarantine.sqlite-wal`, warningBytes: 64 * 1024 * 1024 },
-});
+}, { minimumFreeDiskBytes: configuredStorageReserveBytes(process.env.OPENSCOUT_STORAGE_MIN_FREE_MB) });
 const commandAdmission = new BrokerCommandAdmission({ pressure: () => storageMonitor.admissionPressure() });
 const port = Number.parseInt(
   process.env.OPENSCOUT_BROKER_PORT?.trim() || String(openScoutInstanceBootstrap.layout.ports.broker),
@@ -463,6 +498,7 @@ const brokerSocketPath = process.env.OPENSCOUT_BROKER_SOCKET_PATH
 // Health is a cache read on its own thread: runtime work never delays it.
 const healthResponder = new BrokerHealthResponder({
   socketPath: brokerHealthSocketPath(brokerSocketPath),
+  readStartup: () => startupTrafficGate.snapshot(),
   log: (message) => console.warn(`[openscout-runtime] ${message}`),
 });
 // scoutd watches the runtime's memory; when it asks, the runtime says what it holds.
@@ -713,6 +749,18 @@ const nodeIdentity = loadOrCreateNodeIdentity();
 const nodeIdentityKeyId = nodeKeyId(nodeIdentity.publicKey);
 const nodeIdentityFingerprint = nodeFingerprint(nodeIdentity.publicKey);
 const brokerBootedAt = Date.now();
+// Each agent turn dispatched for an ask carries a credential signed by this
+// node key, so an action can name its turn and nothing else can claim it.
+installTurnCredentialIssuer(createTurnCredentialIssuer({
+  identity: nodeIdentity,
+  nodeId: () => nodeId,
+  flightForInvocation: (invocationId) => runtime.flightForInvocation(invocationId),
+}));
+const verifyTurnCredentialHere = (credential: unknown) => verifyTurnCredential(credential, {
+  publicKey: nodeIdentity.publicKey,
+  nodeId,
+  flight: (flightId) => runtime.routingSnapshot().flights[flightId],
+});
 const trustedPeerStore = sharedControlPlaneStore;
 // Guest grants (docs/proposals/scout-tailscale.md) share the control-plane
 // database but never the trusted_peers table or its tiers.
@@ -1082,7 +1130,41 @@ const manualReviewDispatch = new ManualReviewDispatchService({
   deliver: request => deliveryAcceptanceService.accept(request),
   readAskReceipt: (requesterId, requestId) => requestReceipts.get(requesterId, requestId, "deliver"),
 });
+// A Board review routine is a saved reviewer for one Board channel. A run
+// reads the board through the adapter below and then goes through the two
+// services above, like every other manual review.
+const manualReviewBoard = new ManualReviewBoardService({
+  routines: new ManualReviewBoardRoutineStore({
+    authorityCellId: nodeId,
+    runDurableWrite,
+    commitEntries: commitDurableEntries,
+    getDurableAction: (actionId) => journal.getDurableAction(actionId),
+    listDurableActions: (kind) => journal.listDurableActionsByKind(kind),
+  }),
+  occurrences: manualReviewOccurrences,
+  dispatch: manualReviewDispatch,
+  board: () => vercelBoardService,
+});
 const workLifecycleRegistry = new WorkLifecycleRegistry(workLifecycleDirectory(controlHome), message => console.warn(message));
+const manualReviewBoardTickets = new ManualReviewBoardTickets({
+  work: id => journal.getCollaborationRecord(id),
+  occurrence: id => manualReviewOccurrenceOf(journal.getDurableAction(id)),
+  latestFlight: id => journal.newestFlightForWork(id),
+  lifecycle: work => workLifecycleRegistry.forRecord(work),
+  children: id => Object.values(runtime.peek().collaborationRecords).filter(
+    (record): record is import("@openscout/protocol").WorkItemRecord => record.kind === "work_item" && record.parentId === id,
+  ),
+  write: runDurableWrite,
+  commit: async (record, events) => {
+    await commitDurableEntries([
+      { kind: "collaboration.record", record },
+      ...events.map(event => ({ kind: "collaboration.event.record" as const, event })),
+    ], async () => {
+      await runtime.upsertCollaboration(record);
+      for (const event of events) await runtime.appendCollaborationEvent(event);
+    });
+  },
+});
 const workLifecycles = new BrokerWorkLifecycleService({
   registry: workLifecycleRegistry,
   durableStore,
@@ -1092,6 +1174,13 @@ const workLifecycles = new BrokerWorkLifecycleService({
   listWorkItems: () => Object.values(runtime.peek().collaborationRecords).filter((record): record is WorkItemRecord => record.kind === "work_item"),
   createId: createRuntimeId,
   operatorActorId,
+});
+// Boards: the lifecycle board with each card's content, for clients that read only the runtime.
+const boards = new BrokerBoardService({
+  work: workLifecycles,
+  defaultLifecycleId: workLifecycleRegistry.defaultId,
+  registry: () => runtime.peek(),
+  latestEvents: recordIds => journal.latestCollaborationEvents(recordIds),
 });
 // Derived records: written only through this service; asks for pending ones
 // start only when a lifecycle station names where its agent runs.
@@ -1505,7 +1594,7 @@ const localNode: NodeDefinition = {
   webHost: localWebHost,
   ...(localIrohEntrypoint ? { meshEntrypoints: [localIrohEntrypoint] } : {}),
   tailnetName,
-  capabilities: [SCOUT_TASKS_CAPABILITY, SCOUT_COMPLETION_CAPABILITY, "broker", "mesh", "local_runtime", SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY],
+  capabilities: [SCOUT_TASKS_CAPABILITY, SCOUT_COMPLETION_CAPABILITY, REPLY_POINTS_CAPABILITY, "broker", "mesh", "local_runtime", SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY],
   registeredAt: Date.now(),
   lastSeenAt: Date.now(),
 };
@@ -1701,6 +1790,11 @@ const flightLifecycleService = new BrokerFlightLifecycleService({
     operatorActorId, nodeId, now: Date.now(),
   }),
   onFlightRecorded: async (previous, flight, invocation) => {
+    // The lifecycle spoke for sessions Scout launched. Never awaited, never throws.
+    try {
+      void recordScoutFlight({ previous, flight, invocation, nodeId }, onLifecycle)
+        .catch(error => { try { console.error("[lifecycle] scout flight failure", error); } catch { /* ignore */ } });
+    } catch { /* lifecycle must not touch the flight path */ }
     if (!taskReadyEntered(previous, flight)) return;
     taskReadyNotifier.noteFlight(previous, flight, invocation);
     await workItemStore.landReadyWorkItem(flight, invocation);
@@ -1713,6 +1807,8 @@ const flightLifecycleService = new BrokerFlightLifecycleService({
   deliverTerminalReport: (flightId) => terminalReportDeliveryService.deliver(flightId),
   maybeForwardFlightToAuthority: (flight) => meshForwardingService.maybeForwardFlightToAuthority(flight),
   bootedAt: brokerBootedAt,
+  localNodeId: () => nodeId,
+  sessionActivity: () => observedSessionReducer?.lastActivityBySession() ?? new Map(),
   isInvocationActive: (invocationId) => flightCompletion(runtime.flightForInvocation(invocationId))?.awaitingFinal === true
     || replyCompletionRecovery.isPending(invocationId)
     || localInvocationService.hasActiveInvocation(invocationId) || externalSessionService.hasPendingInvocation(invocationId)
@@ -2518,6 +2614,15 @@ async function cancelBoardFlight(flightId: string, reason: string): Promise<void
 
 // The Vercel Board adapter. It runs every connection this host made; the
 // credential and claim tokens never leave this host.
+// Scout Hub: mirror cloud sessions sealed to this runtime. Idle until `scout hub init`.
+const hubCollector = process.env.OPENSCOUT_HUB_COLLECTOR === "0"
+  ? null
+  : new HubCollectorService({ log: (message) => console.warn(message) });
+// Claude Managed Agents: pull recent sessions with an API key. Idle until
+// `scout hub connect managed-agents`.
+const managedAgentsPuller = process.env.OPENSCOUT_HUB_MANAGED_AGENTS === "0"
+  ? null
+  : new ManagedAgentsPuller({ log: (message) => console.warn(message) });
 const vercelBoardService = routeAliasDatabase ? new BrokerVercelBoardService({
   nodeId,
   operatorId: operatorActorId,
@@ -2525,7 +2630,6 @@ const vercelBoardService = routeAliasDatabase ? new BrokerVercelBoardService({
   connectionsDirectory: join(controlHome, "vercel-board"),
   agentOwner: agentId => agentOwnerId(runtime.agent(agentId), { localNodeId: nodeId, operatorId: operatorActorId }),
   recordWork: (record, options) => recordCollaborationDurably(record, options),
-  appendWorkEvent: appendCollaborationEventDurably,
   work: id => runtime.collaborationRecord(id),
   workItems: () => Object.values(runtime.peek().collaborationRecords).filter((record): record is WorkItemRecord => record.kind === "work_item"),
   persistActor: upsertActorDurably,
@@ -2691,6 +2795,7 @@ async function createCardlessProjectSessionForDelivery(input: {
   execution?: InvocationRequest["execution"];
   projectAgent?: { handle?: string };
   workspace?: "new_worktree";
+  crewRole?: string;
   requesterId: string;
   createdAt: number;
 }) {
@@ -2762,6 +2867,7 @@ async function createCardlessProjectSessionForDelivery(input: {
     ...(input.execution?.reasoningEffort?.trim() ? { reasoningEffort: input.execution.reasoningEffort.trim() } : {}),
     ...(input.execution?.placement ? { placement: input.execution.placement } : {}),
     ...(launchArgs.length > 0 ? { launchArgs } : {}),
+    ...(input.crewRole?.trim() ? { crewRole: input.crewRole.trim() } : {}),
   });
   const endpoint = runtime.snapshot().endpoints[registered.endpointId];
   if (!endpoint) {
@@ -3052,6 +3158,9 @@ async function createIsolatedAgentEndpointForInvocation(
   const launchArgs = launchArgsForCardlessSession(harness, invocation.execution);
   const definitionId = agent.definitionId || agent.id;
   const isolatedAgentName = `${definitionId}-isolated-${sessionId.slice(-8)}`;
+  const crewRole = typeof invocation.metadata?.crewRole === "string" && isValidCrewKey(invocation.metadata.crewRole)
+    ? normalizeCrewKey(invocation.metadata.crewRole)
+    : undefined;
   const sessionEndpoint = buildCardlessSessionEndpoint({
     sessionId,
     handle: isolatedAgentName,
@@ -3067,6 +3176,7 @@ async function createIsolatedAgentEndpointForInvocation(
       : {}),
     ...(invocation.execution?.placement ? { placement: invocation.execution.placement } : {}),
     ...(launchArgs.length > 0 ? { launchArgs } : {}),
+    ...(crewRole ? { crewRole } : {}),
     viaCard: definitionId,
   });
   return {
@@ -3386,6 +3496,12 @@ const commandService = new BrokerCommandService({
   log: (message) => console.log(message),
 });
 
+function agentDisplayNameFor(actorId: string): string | undefined {
+  const snapshot = runtime.snapshot();
+  const name = brokerActorDisplayName(snapshot, actorId);
+  return name !== actorId ? name : snapshot.agents[actorId]?.handle ?? snapshot.actors[actorId]?.handle;
+}
+
 const operatorAttentionService = new BrokerOperatorAttentionService({
   nodeId,
   systemActorId: systemActor.id,
@@ -3397,11 +3513,7 @@ const operatorAttentionService = new BrokerOperatorAttentionService({
   messageVisibilityForConversation,
   postConversationMessage,
   broadcastApnsAlertToActiveMobileDevices,
-  agentDisplayName: (actorId) => {
-    const snapshot = runtime.snapshot();
-    const name = brokerActorDisplayName(snapshot, actorId);
-    return name !== actorId ? name : snapshot.agents[actorId]?.handle ?? snapshot.actors[actorId]?.handle;
-  },
+  agentDisplayName: (actorId) => agentDisplayNameFor(actorId),
   agentRosterCode: (actorId) => {
     const entry = agentRosterService?.entry(actorId);
     return entry ? rosterNumberText(entry.number) : null;
@@ -3411,14 +3523,43 @@ const operatorAttentionService = new BrokerOperatorAttentionService({
     return (endpoints.find((endpoint) => endpoint.preferred) ?? endpoints[0])?.harness ?? null;
   },
   warn: (message) => console.warn(message),
+  log: (message) => console.log(message),
 });
+
+/**
+ * Escalation signals: they read each session's history (fetched files,
+ * secret reads, untrusted inputs, hosts, pushes, denials), seeded from the
+ * last week of the record so a restart keeps its memory.
+ */
+const permissionSignals = new PermissionSignals({ policyPath: continuationPolicyPath() });
+const firstSeenPermissions = new FirstSeenPermissionTracker();
+configureAcpPermissionSignals(permissionSignals);
+try {
+  const recentAudit = readContinuationAudit(undefined, Date.now() - 30 * 24 * 3_600_000);
+  permissionSignals.seed(recentAudit.filter((entry) => entry.at >= Date.now() - 7 * 24 * 3_600_000));
+  firstSeenPermissions.seed(recentAudit);
+} catch (error) {
+  console.warn(`[openscout-runtime] permission signals could not read the record: ${error instanceof Error ? error.message : String(error)}`);
+}
+
+/** A held call's card names the signal in one line, and where the untrusted input came from. */
+function withSignalLine(view: AgentNotificationView, verdict: Record<string, unknown> | undefined): AgentNotificationView {
+  const line = typeof verdict?.signalLine === "string" ? verdict.signalLine : null;
+  if (!line) return view;
+  const source = typeof verdict?.signalSource === "string" ? verdict.signalSource : null;
+  const why = source && !line.includes(source) ? `${line}. Untrusted input: ${source}.` : line;
+  if (view.view === "turn.approve.command" || view.view === "turn.approve.tool") return { ...view, why };
+  if (view.view === "turn.approve.edit") return { ...view, summary: why };
+  return view;
+}
 
 const permissionService = new BrokerPermissionService({
   conversationForSession: sessionId => conversationIdForSession(runtime.snapshot(), sessionId),
   operatorId: operatorActorId,
   nodeId,
   createId: () => createRuntimeId("permission"),
-  supervisor: decidePermissionSupervisor,
+  supervisor: (prompt) => decidePermissionSupervisor(prompt, undefined, permissionSignals),
+  log: (entry) => auditPermissionDecision(entry),
   record: recordCollaborationDurably,
   read: id => { const record = runtime.collaborationRecord(id); return record?.kind === "question" ? record : undefined; },
   requests: () => Object.values(runtime.snapshot().collaborationRecords)
@@ -3437,13 +3578,15 @@ const permissionService = new BrokerPermissionService({
   notify: (invocation, record, prompt) => {
     const flightId = runtime.flightForInvocation(invocation.id)?.id;
     const context = shapeAttentionContext(invocation.task, "task");
-    const view = permissionDialogView(prompt.text);
+    let view = permissionDialogView(prompt.text);
     if (context) {
       if (view.view === "turn.approve.command" && !view.why) view.why = context.text;
       if (view.view === "turn.approve.edit") view.summary = context.text;
     }
+    view = withSignalLine(view, record.metadata?.permissionVerdict as Record<string, unknown> | undefined);
     operatorAttentionService.queuePermissionRequest({
       view,
+      ...(prompt.decisions.includes("project") ? { canAlwaysAllow: true } : {}),
       requestId: record.id, text: prompt.text, agentId: invocation.targetAgentId, requesterNodeId: nodeId,
       projectRoot: prompt.projectRoot, sessionId: prompt.sessionId, createdAt: record.createdAt,
       ...(invocation.conversationId ? { conversationId: invocation.conversationId } : {}),
@@ -3455,18 +3598,242 @@ const permissionService = new BrokerPermissionService({
 });
 configureManagedPermissionHandler((invocation, prompt) => permissionService.wait(invocation, prompt));
 
-/** Permission dialogs of Claude Code sessions the operator started, raised by their PermissionRequest hook. */
+/** Permission dialogs of Claude Code and Antigravity sessions, raised by their hooks. */
 const nativePermissions = new NativePermissionRequests({
   permissions: permissionService,
+  supervisor: (ask) => {
+    const verdict = decideNativeToolSupervisor({
+      projectRoot: ask.cwd,
+      cwd: ask.cwd,
+      toolName: ask.toolName,
+      toolInput: ask.toolInput,
+      sessionId: `native:${ask.harness}:${ask.sessionId}`,
+    }, undefined, permissionSignals);
+    // The hook takes an allow or a deny straight back; this line is the only trace of it.
+    if (verdict.act === "continue" || verdict.act === "deny") {
+      auditSupervisorAnswer({
+        backend: `native:${ask.harness}`, outcome: verdict.act === "deny" ? "denied" : "sent", sessionId: ask.sessionId, projectRoot: ask.cwd,
+        tool: ask.toolName, command: describeNativeToolInput(ask.toolInput), verdict, agentId: `native:${ask.harness}:${ask.sessionId}`,
+      });
+    }
+    return verdict;
+  },
   launchedByScout: async (record) => isScoutBackgroundCopy(record)
     || Boolean(record.tmux?.session && (await listScoutLaunchedTmuxSessions()).has(record.tmux.session)),
   notify: ({ requestId, prompt, actorId, view }) => {
+    const verdict = runtime.collaborationRecord(requestId)?.metadata?.permissionVerdict as Record<string, unknown> | undefined;
     operatorAttentionService.queuePermissionRequest({
-      requestId, text: prompt.text, view, agentId: actorId, requesterNodeId: nodeId,
+      requestId, text: prompt.text, view: withSignalLine(view, verdict), agentId: actorId, requesterNodeId: nodeId,
+      // A call an escalation signal held gets no always-allow: the next one should reach the operator too.
+      ...(prompt.decisions.includes("project") && typeof verdict?.signal !== "string" ? { canAlwaysAllow: true } : {}),
       projectRoot: prompt.projectRoot, sessionId: prompt.sessionId, createdAt: Date.now(),
     });
   },
 });
+
+let supervisorAnswers = 0;
+
+/** The agent a line names: its id and, when the runtime knows one, its display name. */
+function auditAgent(actorId: string | undefined): { agentId?: string; agentName?: string } {
+  if (!actorId) return {};
+  const name = agentDisplayNameFor(actorId)?.trim() || nativeActorName(actorId) || undefined;
+  return { agentId: actorId, ...(name && name !== actorId ? { agentName: name } : {}) };
+}
+
+function writeAudit(entry: ContinuationAuditEntry): void {
+  try {
+    appendContinuationAudit(entry);
+  } catch (error) {
+    console.warn(`[openscout-runtime] continuation audit write failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/** The signal a call raised: its name, its line, its untrusted source, and whether it caused the ask. */
+function auditSignal(verdict: { signal?: unknown; signalLine?: unknown; signalSource?: unknown; held?: unknown } | undefined): Partial<ContinuationAuditEntry> {
+  if (typeof verdict?.signal !== "string") return {};
+  return {
+    signal: verdict.signal,
+    ...(typeof verdict.signalLine === "string" ? { signalLine: verdict.signalLine } : {}),
+    ...(typeof verdict.signalSource === "string" ? { signalSource: verdict.signalSource } : {}),
+    ...(verdict.held === true || verdict.held === "true" ? { held: true } : {}),
+  };
+}
+
+/** The built-in denies an operator allow lifted, and the label the record shows for it. */
+function auditOverrides(overrides: string[] | undefined): Partial<ContinuationAuditEntry> {
+  return overrides?.length ? { overrides } : {};
+}
+
+/** Live ephemeral firehose signal over `control.events` for paired iPad/iPhone stores. */
+function emitMobileSignal(payload: {
+  signal: "permission.asked" | "permission.resolved" | "permission.auto_allowed" | "agent.state" | "post.published" | "desk.updated";
+  requestId?: string;
+  sessionId?: string;
+  agentId?: string;
+  project?: string;
+  tool?: string;
+  command?: string | null;
+  decision?: "approved" | "asked" | "denied" | "closed" | "answered";
+  via?: string;
+  rule?: string;
+  firstSeen?: boolean;
+  label?: string;
+}): void {
+  const at = Date.now();
+  publishControlEvent({
+    id: createRuntimeId("msig"),
+    kind: "mobile.signal",
+    ts: at,
+    actorId: operatorActorId,
+    nodeId,
+    payload: { ...payload, at },
+  });
+}
+
+/** One audit line per decision on a permission record: asked, answered, approved, denied or closed. */
+function auditPermissionDecision(entry: PermissionDecisionLog): void {
+  const request = entry.record.metadata?.permissionRequest as { sessionId?: string; projectRoot?: string; native?: { harness?: string; tool?: string; display?: unknown } } | undefined;
+  const kept = entry.record.metadata?.permissionVerdict as Partial<Record<"rule" | "list" | "ruleScope" | "overrides" | "risk" | "grant" | "reason" | "signal" | "signalLine" | "signalSource" | "held", string>> | undefined;
+  const verdict = entry.verdict;
+  const native = request?.native;
+  const prompt = entry.prompt?.text ?? entry.record.summary ?? "";
+  const display = native?.display as { command?: unknown; target?: unknown } | undefined;
+  const shown = typeof display?.command === "string" ? display.command : typeof display?.target === "string" ? display.target : null;
+  const command = native ? shown : permissionPromptCommand(prompt);
+  const outcome = entry.decision === "asked" ? "asked"
+    : entry.decision === "closed" ? "closed"
+    : entry.delivered === false ? "failed" : "sent";
+  const toolName = native?.tool ?? permissionPromptTool(prompt);
+  const ruleName = entry.decision === "answered" ? "operator" : verdict?.rule ?? kept?.rule ?? "mode:default";
+  writeAudit({
+    at: Date.now(), outcome, decision: entry.decision, backend: native?.harness ? `native:${native.harness}` : "managed",
+    requestId: entry.requestId,
+    ...(request?.sessionId ? { sessionId: request.sessionId } : {}),
+    ...(request?.projectRoot ? { projectRoot: request.projectRoot } : {}),
+    tool: toolName,
+    ...(entry.answer ? { answer: entry.answer } : {}),
+    ...(entry.via ? { via: entry.via } : {}),
+    rule: ruleName,
+    list: entry.decision === "answered" ? "operator" : verdict?.list ?? kept?.list ?? "mode",
+    ...((verdict?.ruleScope ?? kept?.ruleScope) ? { ruleScope: verdict?.ruleScope ?? kept?.ruleScope } : {}),
+    ...(entry.decision === "answered" ? {} : auditOverrides(verdict?.overrides ?? kept?.overrides?.split(", "))),
+    ...auditSignal(verdict ?? kept),
+    ...auditAgent(entry.record.askedById ?? entry.record.createdById),
+    level: verdict?.level ?? "ask", grant: verdict?.grant ?? kept?.grant ?? "default",
+    command: command ? command.slice(0, 500) : null, risk: verdict?.risk ?? kept?.risk ?? "unknown",
+    keys: null, source: "rules", reason: entry.reason,
+  });
+  const signalKind = entry.decision === "asked"
+    ? "permission.asked"
+    : entry.decision === "approved"
+      ? "permission.auto_allowed"
+      : "permission.resolved";
+  emitMobileSignal({
+    signal: signalKind,
+    requestId: entry.requestId,
+    ...(request?.sessionId ? { sessionId: request.sessionId } : {}),
+    ...(entry.record.askedById ?? entry.record.createdById ? { agentId: entry.record.askedById ?? entry.record.createdById } : {}),
+    ...(request?.projectRoot ? { project: request.projectRoot } : {}),
+    ...(toolName ? { tool: toolName } : {}),
+    command: command ? command.slice(0, 240) : null,
+    decision: entry.decision,
+    ...(entry.via ? { via: entry.via } : {}),
+    rule: ruleName,
+  });
+  if (entry.decision === "answered" || entry.decision === "denied" || entry.decision === "closed") {
+    operatorAttentionService.queuePermissionResolvedNotice({
+      requestId: entry.requestId,
+      ...(request?.sessionId ? { sessionId: request.sessionId } : {}),
+      ...(request?.projectRoot ? { projectRoot: request.projectRoot } : {}),
+      ...(entry.via ? { via: entry.via } : {}),
+    });
+  }
+  if (entry.decision === "approved" && entry.delivered !== false) countSupervisorAnswer("managed", undefined, entry.reason);
+  // The operator's answer is what the session then did: an approval teaches its hosts and pushes, a denial counts toward a burst.
+  if (entry.decision === "answered" && request?.sessionId && request.projectRoot) {
+    const call = signalCallFor({ projectRoot: request.projectRoot, tool: toolName, command });
+    const session = native?.harness ? `native:${native.harness}:${request.sessionId}` : request.sessionId;
+    if (call) permissionSignals.observe(session, call, entry.answer === "deny" ? "denied" : "approved");
+  }
+}
+
+/** One audit line per permission the supervisor answered without the operator. */
+function auditSupervisorAnswer(input: {
+  backend: string;
+  outcome: "sent" | "failed" | "denied";
+  requestId?: string;
+  sessionId: string;
+  projectRoot: string;
+  tool?: string;
+  command: string | null;
+  verdict: PermissionSupervisorVerdict;
+  agentId?: string;
+}): void {
+  const observed = input.outcome === "sent" && input.verdict.act === "continue"
+    ? firstSeenPermissions.observeAutoAllow({
+      projectRoot: input.projectRoot,
+      tool: input.tool,
+      command: input.command,
+    })
+    : null;
+  writeAudit({
+    at: Date.now(), outcome: input.outcome, decision: input.verdict.act === "deny" ? "denied" : "approved",
+    via: "watcher", backend: input.backend,
+    ...(input.requestId ? { requestId: input.requestId } : {}),
+    sessionId: input.sessionId, projectRoot: input.projectRoot,
+    ...(input.tool ? { tool: input.tool } : {}),
+    ...(input.verdict.rule ? { rule: input.verdict.rule } : {}),
+    ...(input.verdict.list ? { list: input.verdict.list } : {}),
+    ...(input.verdict.ruleScope ? { ruleScope: input.verdict.ruleScope } : {}),
+    ...auditOverrides(input.verdict.overrides),
+    ...auditSignal(input.verdict),
+    ...(observed?.firstSeen ? { firstSeen: true } : {}),
+    ...auditAgent(input.agentId),
+    level: input.verdict.level ?? "ask", grant: input.verdict.grant,
+    command: input.command ? input.command.slice(0, 500) : null, risk: input.verdict.risk,
+    keys: null, source: "rules", reason: input.verdict.reason,
+  });
+  if (input.outcome === "sent") {
+    emitMobileSignal({
+      signal: "permission.auto_allowed",
+      ...(input.requestId ? { requestId: input.requestId } : {}),
+      sessionId: input.sessionId,
+      ...(input.agentId ? { agentId: input.agentId } : {}),
+      project: input.projectRoot,
+      ...(input.tool ? { tool: input.tool } : {}),
+      command: input.command ? input.command.slice(0, 240) : null,
+      decision: "approved",
+      via: "watcher",
+      rule: input.verdict.rule ?? input.verdict.reason,
+      ...(observed?.firstSeen ? { firstSeen: true } : {}),
+      ...(observed?.label ? { label: observed.label } : {}),
+    });
+    countSupervisorAnswer(input.backend, input.tool, input.verdict.reason);
+    if (observed?.firstSeen) {
+      operatorAttentionService.queueAutoAllowedNotice({
+        agentId: input.agentId,
+        projectRoot: input.projectRoot,
+        label: observed.label,
+        rule: input.verdict.rule ?? input.verdict.reason,
+        sessionId: input.sessionId,
+      });
+    }
+  }
+}
+
+function countSupervisorAnswer(backend: string, tool: string | undefined, reason: string): void {
+  supervisorAnswers += 1;
+  console.log(`[openscout-runtime] permission supervisor answered for you (${supervisorAnswers} since start): ${backend} ${tool ?? ""} ${reason}`.replace(/\s+/g, " "));
+}
+
+function describeNativeToolInput(input: unknown): string | null {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+  const record = input as Record<string, unknown>;
+  for (const key of ["CommandLine", "command", "Path", "file_path", "TargetFile"]) {
+    if (typeof record[key] === "string") return record[key] as string;
+  }
+  return null;
+}
 
 /** A restart loses every live permission waiter. Rebind each request to its session, or settle it. */
 function reconcilePermissionRequests(reason: "startup" | "periodic"): void {
@@ -3609,8 +3976,70 @@ const operatorTaskExpiryTimer = setInterval(() => {
 }, 1_000);
 operatorTaskExpiryTimer.unref();
 
+const forwardOwnerRequest: NonNullable<BrokerHttpRouterDeps["forwardRouteAliasRequest"]> = async ({ nodeSelector, path, method, body }) => {
+  const matches = Object.values(runtime.snapshot().nodes).filter((candidate) =>
+    candidate.id === nodeSelector || candidate.name === nodeSelector || candidate.hostName === nodeSelector
+  );
+  if (matches.length !== 1) {
+    return {
+      status: 400,
+      body: {
+        error: "ambiguous_alias_scope",
+        detail: `host ${nodeSelector} is ${matches.length ? "ambiguous" : "unknown"}; use an exact node id`,
+        candidates: matches.map((candidate) => candidate.id),
+      },
+    };
+  }
+  const authority = matches[0]!;
+  if (authority.id === nodeId) return null;
+  if (authority.meshId !== meshId) {
+    return { status: 403, body: { error: "not_authorized", detail: "alias authority is outside the local owner realm" } };
+  }
+  if (!authority.brokerUrl) {
+    return { status: 503, body: { error: "alias_target_unavailable", detail: `authoritative broker ${authority.id} is not reachable` } };
+  }
+  try {
+    // Signed via the mesh peer client. Alias resolution is served to peers
+    // at the remote tier (/v1/mesh/aliases/resolve, §4); other forwarded
+    // paths (alias mutations, /v1/deliver) stay local-tier by design and
+    // are unreachable to remote peers in enforce mode. Pre-trust-cone
+    // peers lack the mesh route — fall back to the original path on 404.
+    const peerPath = path === "/v1/aliases/resolve" ? "/v1/mesh/aliases/resolve" : path;
+    const requestInit = {
+      method,
+      headers: {
+        "content-type": "application/json",
+        "x-openscout-mesh-id": meshId,
+        "x-openscout-forwarded-node-id": nodeId,
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      signal: AbortSignal.timeout(30_000),
+    };
+    let forwarded = await daemonMeshPeerFetch(authority.brokerUrl, peerPath, requestInit);
+    if (forwarded.status === 404 && peerPath !== path) {
+      forwarded = await daemonMeshPeerFetch(authority.brokerUrl, path, requestInit);
+    }
+    return {
+      status: forwarded.status,
+      body: await forwarded.json().catch(() => ({
+        error: "alias_target_unavailable",
+        detail: `authoritative broker ${authority.id} returned a non-JSON response`,
+      })),
+    };
+  } catch (error) {
+    return {
+      status: 503,
+      body: {
+        error: "alias_target_unavailable",
+        detail: `failed to forward alias request to ${authority.id}: ${error instanceof Error ? error.message : String(error)}`,
+      },
+    };
+  }
+};
+
 const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDeliveryAcceptanceService({
   workPageAvailable: () => projection.statusSnapshot().state === "ready",
+  resolveTaskSkill: async (name, host) => (await targetSkills(homedir(), { name, host }, forwardOwnerRequest))[0]!,
   taskAsk: payload => taskService.ask(payload),
   recoverTaskFollowup: (actor, requestId) => taskService.recoverFollowup(actor, requestId),
   withTaskImage: (message, image, commit) => {
@@ -3853,13 +4282,132 @@ function readFeedWork(read: Parameters<typeof queryFeedWork>[1]) {
   return queryFeedWork(feedWorkDb, read, configuredOperatorActorIds());
 }
 
+const postStore = new BrokerPostStore(join(supportDirectory, "posts"), nodeId);
+const deskStore = new BrokerDeskStore(supportDirectory);
+const notifyDeskChanged = (change?: { kind?: string; source?: string; key?: string }) => {
+  emitMobileSignal({
+    signal: "desk.updated",
+    ...(change?.source ? { agentId: change.source } : {}),
+    ...(change?.key ? { requestId: change.key } : {}),
+    ...(change?.kind ? { label: change.kind } : {}),
+  });
+};
+// Routines post as their owner, under the routine's title.
+const routineRunner = new RoutineRunner({
+  nodeId,
+  listActions: () => journal.listDurableActions(),
+  getAction: actionId => journal.getDurableAction(actionId),
+  runDurableWrite,
+  commitEntries: commitDurableEntries,
+  post: ({ routine, text, links }) => {
+    const metadata = (routine.metadata ?? {}) as DurableCheckbackMetadata;
+    return postStore.post({
+      text, links,
+      currentDirectory: typeof metadata.currentDirectory === "string" ? metadata.currentDirectory : homedir(),
+      author: { agentId: typeof metadata.ownerId === "string" ? metadata.ownerId : operatorActorId, name: String(metadata.title ?? "Routine") },
+    });
+  },
+  desk: {
+    callout: async ({ routine, payload }) => {
+      const metadata = (routine.metadata ?? {}) as DurableCheckbackMetadata;
+      const source = typeof payload.source === "string" && payload.source.trim()
+        ? payload.source.trim()
+        : String(metadata.title ?? routine.id);
+      if (payload.clear === true) {
+        const result = deskStore.clearCallout({
+          id: typeof payload.id === "string" ? payload.id : undefined,
+          source,
+        });
+        if (result.removed > 0) notifyDeskChanged({ kind: "callout", source });
+        return { ok: true, cleared: true, removed: result.removed };
+      }
+      const callout = deskStore.publishCallout({
+        id: typeof payload.id === "string" ? payload.id : undefined,
+        source,
+        text: typeof payload.text === "string" ? payload.text : "",
+        tone: typeof payload.tone === "string" ? payload.tone as "warm" | "atc" | "info" | "alert" : undefined,
+        ttlMs: typeof payload.ttlMs === "number" ? payload.ttlMs : undefined,
+        speak: payload.speak === true,
+        action: payload.action && typeof payload.action === "object"
+          ? payload.action as { label: string; sessionId?: string; url?: string; expandZone?: "decisions" | "search" }
+          : undefined,
+      });
+      notifyDeskChanged({ kind: "callout", source: callout.source, key: callout.id });
+      return { ok: true, callout };
+    },
+    looseEnd: async ({ routine, payload }) => {
+      const metadata = (routine.metadata ?? {}) as DurableCheckbackMetadata;
+      const source = typeof payload.source === "string" && payload.source.trim()
+        ? payload.source.trim()
+        : String(metadata.title ?? routine.id);
+      const result = deskStore.upsertLooseEnd({
+        key: typeof payload.key === "string" ? payload.key : "",
+        source,
+        title: typeof payload.title === "string" ? payload.title : undefined,
+        subtitle: typeof payload.subtitle === "string" ? payload.subtitle : undefined,
+        project: typeof payload.project === "string" ? payload.project : undefined,
+        at: typeof payload.at === "number" ? payload.at : undefined,
+        url: typeof payload.url === "string" ? payload.url : undefined,
+        sessionId: typeof payload.sessionId === "string" ? payload.sessionId : undefined,
+        cleared: payload.cleared === true || payload.clear === true,
+      });
+      notifyDeskChanged({ kind: "looseEnd", source, key: typeof payload.key === "string" ? payload.key : undefined });
+      return { ok: true, ...result };
+    },
+  },
+  facts: () => {
+    const snapshot = runtime.snapshot();
+    const flights = Object.values(snapshot.flights ?? {});
+    return {
+      nodeId,
+      agents: Object.keys(snapshot.agents ?? {}).length,
+      runningFlights: flights.filter(flight => flight.state === "running" || flight.state === "waiting").length,
+    };
+  },
+  log: line => console.log(line),
+});
+
+// Retires dispatched-agent worktrees once they are idle, clean and merged.
+// Releasing a dead cardless session stamps its endpoint stopped first, so
+// nothing relaunches into the folder after it is gone.
+const worktreeRetirement = new WorktreeRetirementService({
+  nodeId,
+  snapshot: () => runtime.snapshot(),
+  isEndpointAlive: isLocalAgentEndpointAliveAsync,
+  ready: () => startupTrafficGate.snapshot().mutationsAdmitted,
+  intervalMs: Number.parseInt(process.env.OPENSCOUT_WORKTREE_RETIRE_INTERVAL_MS ?? "3600000", 10) || 3_600_000,
+  releaseEndpoints: async (endpoints, worktree) => {
+    const retiredAt = Date.now();
+    for (const endpoint of endpoints) {
+      await persistEndpoint({
+        ...endpoint,
+        state: "stopped",
+        metadata: {
+          ...(endpoint.metadata ?? {}),
+          staleLocalRegistration: true,
+          retiredAt,
+          worktreeRetiredAt: retiredAt,
+          worktreeRetiredPath: worktree.path,
+        },
+      });
+    }
+  },
+  log: (line) => console.log(line),
+});
+
 const routeRequest = createBrokerHttpRouter({
   workLifecycles,
+  boards,
   workRetry,
   derivedRecords,
   tasks: taskService,
   shows: { store: showStore, snapshot: () => runtime.snapshot() },
-  posts: { store: new BrokerPostStore(join(supportDirectory, "posts"), nodeId), shows: showStore, snapshot: () => runtime.snapshot(), authorName: postAuthorName },
+  verifyTurnCredential: verifyTurnCredentialHere,
+  searchSessionKnowledge: searchLocalSessionKnowledge,
+  posts: { store: postStore, shows: showStore, snapshot: () => runtime.snapshot(), authorName: postAuthorName },
+  routines: { runner: routineRunner },
+  desk: { store: deskStore, onChanged: notifyDeskChanged },
+  worktreeRetirement: { service: worktreeRetirement },
   feedWork: sqliteDisabled ? {} : { read: readFeedWork },
   attachments: {
     service: attachmentService, nodeId,
@@ -3896,6 +4444,10 @@ const routeRequest = createBrokerHttpRouter({
     list: options => projection.listQuarantine(options),
     read: id => projection.readQuarantine(id),
     acknowledge: id => projection.acknowledgeQuarantine(id),
+    defer: id => projection.deferQuarantine(id),
+    // Fence concurrent canonical updates while selecting the latest journal
+    // value; a retry only repairs the derived projection, never redispatches work.
+    retry: id => durableStore.runWrite(() => projection.retryQuarantine(id)),
   },
   mcpEvents,
   meshFeedback: new MeshFeedback({
@@ -3912,7 +4464,17 @@ const routeRequest = createBrokerHttpRouter({
   decisionCards: decisionCardService,
   taskReady: taskReadyService,
   nativePermissions,
-  harnessHooks: new HarnessHooks({ scoutInvocation: resolveRuntimeScoutCliInvocation }),
+  toolOutput: ({ harness, sessionId, cwd, toolName, output }) => ({
+    suspicious: permissionSignals.observeOutput(`native:${harness}:${sessionId}`, cwd, output, toolName ? `${toolName} output` : "tool output"),
+  }),
+  harnessHooks: new HarnessHooks({
+    scoutInvocation: resolveRuntimeScoutCliInvocation,
+    lifecycle: new LifecycleHooks({
+      settingsPath: resolveClaudeSettingsPath(),
+      wrapperPath: join(resolveOpenScoutSupportPaths().runtimeDirectory, "hooks", LIFECYCLE_HOOK_WRAPPER),
+      socketPath: brokerSocketPath,
+    }),
+  }),
   meshBridge: new MeshBridgeManagement({
     supportDirectory,
     lifecycle: async (action, phase) => {
@@ -3956,6 +4518,8 @@ const routeRequest = createBrokerHttpRouter({
   durableActionHttpService,
   manualReviewOccurrences,
   manualReviewDispatch,
+  manualReviewBoard,
+  manualReviewBoardTickets,
   controlStreams,
   managedSessionHttpService,
   meshDiscoveryService,
@@ -4078,66 +4642,7 @@ const routeRequest = createBrokerHttpRouter({
     },
   },
   forwardHostWebRequest: forwardAttachmentHostRead,
-  forwardRouteAliasRequest: async ({ nodeSelector, path, method, body }) => {
-    const matches = Object.values(runtime.snapshot().nodes).filter((candidate) =>
-      candidate.id === nodeSelector || candidate.name === nodeSelector || candidate.hostName === nodeSelector
-    );
-    if (matches.length !== 1) {
-      return {
-        status: 400,
-        body: {
-          error: "ambiguous_alias_scope",
-          detail: `host ${nodeSelector} is ${matches.length ? "ambiguous" : "unknown"}; use an exact node id`,
-          candidates: matches.map((candidate) => candidate.id),
-        },
-      };
-    }
-    const authority = matches[0]!;
-    if (authority.id === nodeId) return null;
-    if (authority.meshId !== meshId) {
-      return { status: 403, body: { error: "not_authorized", detail: "alias authority is outside the local owner realm" } };
-    }
-    if (!authority.brokerUrl) {
-      return { status: 503, body: { error: "alias_target_unavailable", detail: `authoritative broker ${authority.id} is not reachable` } };
-    }
-    try {
-      // Signed via the mesh peer client. Alias resolution is served to peers
-      // at the remote tier (/v1/mesh/aliases/resolve, §4); other forwarded
-      // paths (alias mutations, /v1/deliver) stay local-tier by design and
-      // are unreachable to remote peers in enforce mode. Pre-trust-cone
-      // peers lack the mesh route — fall back to the original path on 404.
-      const peerPath = path === "/v1/aliases/resolve" ? "/v1/mesh/aliases/resolve" : path;
-      const requestInit = {
-        method,
-        headers: {
-          "content-type": "application/json",
-          "x-openscout-mesh-id": meshId,
-          "x-openscout-forwarded-node-id": nodeId,
-        },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-        signal: AbortSignal.timeout(30_000),
-      };
-      let forwarded = await daemonMeshPeerFetch(authority.brokerUrl, peerPath, requestInit);
-      if (forwarded.status === 404 && peerPath !== path) {
-        forwarded = await daemonMeshPeerFetch(authority.brokerUrl, path, requestInit);
-      }
-      return {
-        status: forwarded.status,
-        body: await forwarded.json().catch(() => ({
-          error: "alias_target_unavailable",
-          detail: `authoritative broker ${authority.id} returned a non-JSON response`,
-        })),
-      };
-    } catch (error) {
-      return {
-        status: 503,
-        body: {
-          error: "alias_target_unavailable",
-          detail: `failed to forward alias request to ${authority.id}: ${error instanceof Error ? error.message : String(error)}`,
-        },
-      };
-    }
-  },
+  forwardRouteAliasRequest: forwardOwnerRequest,
   openRolesDb: openRolesControlPlaneDb,
   publishEphemeralEvent: publishEphemeralRuntimeEvent,
   runningRolePass: (assignmentId) => rolePasses?.runningPass(assignmentId) ?? null,
@@ -4352,11 +4857,23 @@ async function restoreStartupProjection(): Promise<void> {
   }
 }
 
+const brokerSocketRebindGuard = createUnixSocketRebindGuard({
+  socketPath: brokerSocketPath,
+  getServer: () => socketServer,
+  isStopping: () => shuttingDown,
+  rebind: async () => {
+    await closeServer(socketServer, 1_000);
+    await listenUnixSocket(socketServer, brokerSocketPath);
+  },
+  log: (message) => console.warn(`[openscout-runtime] ${message}`),
+});
+
 try {
   // §11.3: plaintext always on loopback; mesh TLS listeners are added by the
   // bind controller (never a 0.0.0.0 plaintext default).
   await listenTcp(server, { host: isLoopbackHost(host) || host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host, port });
   await listenUnixSocket(socketServer, brokerSocketPath);
+  brokerSocketRebindGuard.start();
   // Started only after the TCP bind proved this process owns the instance, so
   // a second runtime can never replace the live one's health socket.
   await healthResponder.start().then(
@@ -4507,7 +5024,27 @@ function reportStorageHealthFlags(): void {
     ? `stopped at its scan budget after ${compaction.durationMs} ms; ${Math.round(compaction.sourceBytes / MB)} MB journal not compacted`
     : null);
   const maintenance = storageMaintenance.status();
-  healthResponder.report("storage_maintenance", maintenance.phase === "error" ? maintenance.lastError ?? "failed" : null);
+  healthResponder.report("storage_maintenance", maintenance.phase === "error" ? describeRuntimeFault(maintenance.lastError ?? "failed") : null);
+  reportDependencyLinks();
+}
+let dependencyLinksCheckedAt = 0;
+/** Another checkout's install can relink this checkout's packages while the runtime runs. */
+function reportDependencyLinks(): void {
+  const root = runtimeCheckoutRoot();
+  if (!root || process.env.OPENSCOUT_DEPENDENCY_LINK_GUARD === "0") return;
+  if (Date.now() - dependencyLinksCheckedAt >= 60_000) {
+    dependencyLinksCheckedAt = Date.now();
+    try {
+      const report = inspectDependencyLinks(root);
+      const repaired = report.escaped.filter(item => item.repaired).length;
+      if (repaired) console.warn(`[openscout-runtime] relinked ${repaired} dependency link(s) that pointed into another checkout`);
+      recordDependencyLinkReport(report);
+    } catch (error) {
+      console.warn("[openscout-runtime] dependency link check failed:", error);
+    }
+  }
+  const report = lastDependencyLinkReport();
+  healthResponder.report("dependencies", report ? describeDependencyLinkReport(report) : null);
 }
 const refreshStorageStatus = () => storageMonitor.refresh().then(reportStorageHealthFlags, (error) => {
   console.warn("[openscout-runtime] storage status refresh failed:", error);
@@ -4604,6 +5141,8 @@ function startBrokerCoordination(): void {
   startPresenceSampling();
   registerActiveScoutBrokerService(brokerService);
   peerDelivery.start();
+  routineRunner.start();
+  worktreeRetirement.start();
   setTimeout(recoverStartupWork, 0).unref();
 
   if (!meshInstanceRefusal) {
@@ -4649,6 +5188,14 @@ function startBrokerCoordination(): void {
 
   setInterval(() => reconcilePermissionRequests("periodic"), 60_000).unref();
 
+  // The flight supervisor: each node watches the flights it runs on a fixed
+  // clock (docs/specs/flight-supervisor.md).
+  setInterval(() => {
+    flightLifecycleService.superviseFlights().catch((error) => {
+      console.error("[openscout-runtime] flight supervisor tick failed:", error);
+    });
+  }, DEFAULT_SUPERVISOR_DEADLINES.tickIntervalMs).unref();
+
   // Periodic mesh node compaction sweep to prune Bonjour collision sediments
   setInterval(() => {
     sweepAndCompactMeshNodes();
@@ -4673,6 +5220,8 @@ function startBrokerCoordination(): void {
 
   slackWorkerSupervisor?.start();
   void vercelBoardService?.start().catch(error => console.error("[openscout-runtime] Vercel Board adapter did not start:", error));
+  hubCollector?.start();
+  managedAgentsPuller?.start();
   if (routeAliasService) {
     routeAliasSweepTimer = setInterval(() => {
       routeAliasService.sweepExpired();
@@ -4692,6 +5241,8 @@ async function shutdownBroker(exitCode = 0): Promise<void> {
   }
   shuttingDown = true;
   clearTimeout(projectionRetryTimer);
+  routineRunner.stop();
+  worktreeRetirement.stop();
   hostKeepAwake?.stop();
   capabilityMatrixService.stop();
   tailscaleListenerGuard.stop();
@@ -4701,6 +5252,8 @@ async function shutdownBroker(exitCode = 0): Promise<void> {
   await nativePermissions.close().catch(() => undefined);
   await slackWorkerSupervisor?.stop();
   await vercelBoardService?.stop();
+  await hubCollector?.stop();
+  await managedAgentsPuller?.stop();
   await otlpReceiver?.close().catch(() => {
     console.warn("[openscout-runtime] OTLP receiver shutdown failed");
   });
@@ -4727,6 +5280,7 @@ async function shutdownBroker(exitCode = 0): Promise<void> {
   await jetStreamService?.stop().catch((error) => {
     console.warn("[openscout-runtime] jetstream shutdown failed:", error);
   });
+  brokerSocketRebindGuard.stop();
   peerDelivery.stop();
   await healthResponder.stop();
   meshRendezvousPublisher?.stop();

@@ -4,13 +4,16 @@ import { homedir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline/promises";
 
-import { deriveOpenScoutInstanceLayout } from "@openscout/runtime/instance";
+import {
+  deriveOpenScoutInstanceLayout,
+  assertTestIsolatedUserData,
+  isTestRunnerProcess,
+} from "@openscout/runtime/config";
 import {
   claudeStatuslineCommandWrapperPath,
   isOpenScoutClaudeStatuslineCommand,
   readClaudeStatuslineDelegate,
-} from "@openscout/runtime/claude-statusline";
-import { assertTestIsolatedUserData, isTestRunnerProcess } from "@openscout/runtime/support-paths";
+} from "@openscout/runtime/harnesses";
 import {
   CLAUDE_PERMISSION_HOOK_WRAPPER,
   HarnessHooks,
@@ -146,7 +149,7 @@ export const SUPPORT_CONFIG = [
   "settings.json", "relay-agents.json", ".host-info", "rpc-runtime-cutover-v1", "mcp-bridge.json",
   "mesh-approvals.json", "mesh-bind.json", "node-identity.json", "node-tls-identity.json",
   "service-link-signing.key", "legacy-app-services.json", "voice-webrtc.pid", "agent-status.json",
-  "workspace-state.json", "catalog", "cache", "logs", "diagnostics", "retired-launch-agents",
+  "workspace-state.json", "catalog", "cache", "logs", "diagnostics", "retired-launch-agents", "local-edge",
 ];
 /** support/runtime is service state and binaries, except these. */
 export const SUPPORT_RUNTIME_DATA = ["agents", "codex-background-home", "statusline"];

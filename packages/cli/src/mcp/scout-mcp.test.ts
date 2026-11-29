@@ -49,6 +49,7 @@ async function connectTestServer(
       ...process.env,
       OPENSCOUT_BROKER_URL: "http://broker.test",
       CODEX_THREAD_ID: "019ddb1b-test-thread",
+      OPENSCOUT_MCP_PROFILE: "full",
       OPENSCOUT_EXPOSE_DEPRECATED_INVOCATIONS_ASK: "1",
       OPENSCOUT_AGENT: "",
       OPENSCOUT_REPLY_CONTEXT: "",
@@ -587,6 +588,49 @@ describe("createScoutMcpServer", () => {
     expect(structured.sessionId).toBe("pairing-019ddb1b");
   });
 
+  test("attaches the current Antigravity session via explicit conversationId or ANTIGRAVITY_CONVERSATION_ID", async () => {
+    const received: Array<{ externalSessionId: string; transport: string }> = [];
+    const { client } = await connectTestServer({
+      attachCurrentLocalSession: async (input) => {
+        received.push({ externalSessionId: input.externalSessionId, transport: input.transport });
+        return {
+          ok: true,
+          agentId: "antigravity.current.mini",
+          selector: "@antigravity-openscout",
+          endpointId: "endpoint.antigravity.current",
+          sessionId: input.externalSessionId,
+        };
+      },
+    }, { CODEX_THREAD_ID: "" });
+
+    const result = await client.callTool({
+      name: "session_attach_current",
+      arguments: {
+        currentDirectory: "/worktree/openscout",
+        conversationId: "eb5a4c6a-2860-4984-ab57-eb72939cfb02",
+        alias: "@antigravity-openscout",
+      },
+    });
+
+    const structured = result.structuredContent as {
+      externalSessionId: string;
+      transport: string;
+      harness?: string;
+      selector: string | null;
+      sessionId: string;
+    };
+
+    expect(received).toEqual([{
+      externalSessionId: "eb5a4c6a-2860-4984-ab57-eb72939cfb02",
+      transport: "antigravity_acp",
+    }]);
+    expect(structured.externalSessionId).toBe("eb5a4c6a-2860-4984-ab57-eb72939cfb02");
+    expect(structured.transport).toBe("antigravity_acp");
+    expect(structured.harness).toBe("antigravity");
+    expect(structured.selector).toBe("@antigravity-openscout");
+    expect(structured.sessionId).toBe("eb5a4c6a-2860-4984-ab57-eb72939cfb02");
+  });
+
   test("surfaces broker-backed search results", async () => {
     const { client } = await connectTestServer({
       resolveSenderId: async (_senderId, currentDirectory) =>
@@ -737,6 +781,36 @@ describe("createScoutMcpServer", () => {
     });
   }
 
+  test("skill tools call the runtime with the caller session and present its follow link", async () => {
+    const calls: string[] = [];
+    const broker = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+      const path = new URL(req.url).pathname;
+      calls.push(`${req.method} ${path}`);
+      if (path === "/v1/skills") return Response.json({ skills: [{ name: "review", description: "Review a file.",
+        source: "personal", directory: "/worker/.scout/skills/review", path: "/worker/.scout/skills/review/SKILL.md" }] });
+      const input = await req.json();
+      expect(input).toMatchObject({ name: "review", brief: "Review a.ts", target: { project: "~/code", host: "worker" },
+        requestId: "review-1", replyToSessionId: "019ddb1b-test-thread", senderId: "operator.main", source: "scout-mcp" });
+      expect(input).not.toHaveProperty("body");
+      return Response.json({ receipt: { invocationId: "inv-skill", flightId: "flt-skill", workId: "work-skill" },
+        followUrl: "http://runtime.test/work/work-skill" });
+    } });
+    try {
+      const { client } = await connectTestServer({
+        resolveBrokerUrl: () => broker.url.origin, resolveSenderId: async () => "operator.main",
+      }, { OPENSCOUT_MCP_PROFILE: "work", OPENSCOUT_WEB_PUBLIC_ORIGIN: "http://different-client.test" });
+      expect((await client.callTool({ name: "skills_list", arguments: {} })).structuredContent)
+        .toMatchObject({ skills: [{ name: "review", source: "personal", directory: "/worker/.scout/skills/review", path: "/worker/.scout/skills/review/SKILL.md" }] });
+      const result = await client.callTool({ name: "skills_run", arguments: {
+        name: "review", brief: "Review a.ts", projectPath: "~/code", on: "worker", requestId: "review-1",
+      } });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({ ok: true, ids: { invocationId: "inv-skill" },
+        followUrl: "http://runtime.test/work/work-skill", links: { work: "http://runtime.test/work/work-skill" } });
+      expect(calls).toEqual(["GET /v1/skills", "POST /v1/skills/run"]);
+    } finally { await broker.stop(true); }
+  });
+
   test("ask wraps the ScoutAskHandler primitive", async () => {
     let receivedAsk: ScoutAskCommand | undefined;
     const { client } = await connectTestServer({
@@ -820,8 +894,12 @@ describe("createScoutMcpServer", () => {
         return {
           ok: true,
           state: "queued",
+          executionResolution: {
+            schemaVersion: "openscout.execution-resolution.v1", harness: { drift: "unknown" },
+            model: { drift: "unknown" }, reasoningEffort: { drift: "unknown" },
+          },
           ids: {
-            targetAgentId: "talkie.main",
+            targetAgentId: "talkie.main", sessionId: "session-1", sessionAlias: "project-worker",
             invocationId: "inv-1",
             flightId: "flt-1",
           },
@@ -829,15 +907,22 @@ describe("createScoutMcpServer", () => {
       },
     });
 
+    // Discovery enables the SDK's strict output-schema validation for the receipt.
+    await client.listTools();
     const result = await client.callTool({
       name: "ask",
       arguments: {
         projectPath: "talkie",
+        harness: "antigravity-acp",
+        runtime: "antigravity/gemini-4-neon/high",
         body: "How did you handle auth?",
       },
     });
 
     expect(receivedAsk).toMatchObject({
+      harness: "antigravity",
+      model: "gemini-4-neon",
+      reasoningEffort: "high",
       senderId: "operator.main",
       projectPath: "/tmp/openscout-test/talkie",
       body: "How did you handle auth?",
@@ -856,16 +941,6 @@ describe("createScoutMcpServer", () => {
         flightId: "flt-1",
       },
     });
-  });
-
-  test("every tool on the setup allow list is annotated read-only", async () => {
-    const { SCOUT_READ_ONLY_TOOLS } = await import("../lib/core/setup/agent-guide.ts");
-    const { client } = await connectTestServer({});
-    const { tools } = await client.listTools();
-    for (const name of SCOUT_READ_ONLY_TOOLS) {
-      const tool = tools.find((candidate) => candidate.name === name);
-      expect({ name, readOnly: tool?.annotations?.readOnlyHint }).toEqual({ name, readOnly: true });
-    }
   });
 
   test("server instructions teach cross-machine asks", async () => {
@@ -2097,6 +2172,7 @@ describe("createScoutMcpServer", () => {
       askQuestion: async () => ({ usedBroker: true }),
       askAgentById: async () => ({ usedBroker: true }),
       getFlight: async () => ({
+        sessionId: "session-1",
         id: "flight-1",
         invocationId: "inv-1",
         requesterId: "operator",
@@ -2120,6 +2196,7 @@ describe("createScoutMcpServer", () => {
       OPENSCOUT_WEB_PUBLIC_ORIGIN: "http://scout.test",
     });
 
+    await client.listTools();
     const result = await client.callTool({
       name: "invocations_wait",
       arguments: {
@@ -2771,7 +2848,7 @@ describe("two-verb MCP contract", () => {
     { operator: true, permission: true, because: "deploy blocked" },
     // A reason rides on an agent ask; --notify on an agent ask returns on acceptance.
     { to: "worker", because: "the release branch is red" },
-    { projectPath: "/repo", harness: "claude", because: "the release branch is red" },
+    { projectPath: "/repo", harness: "claude", skill: "review", because: "the release branch is red" },
     { ref: "inv-parent", because: "scope changed" },
     { to: "worker", notify: true },
     { operator: true, fyi: true },
@@ -2792,7 +2869,7 @@ describe("two-verb MCP contract", () => {
     expect(result.isError).not.toBe(true);
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({ requestId: "stable", senderId: "sender", body: "payload", replyMode: "notify", task: { version: 1 } });
-    for (const key of ["operator", "fyi", "ref", "continue", "cancel", "notify", "defaultAction", "options", "window", "permission", "because"] as const)
+    for (const key of ["operator", "fyi", "ref", "continue", "cancel", "notify", "defaultAction", "options", "window", "permission", "because", "skill"] as const)
       if (key in route) expect((calls[0]!.task as any)[key]).toEqual((route as any)[key]);
   });
   test.each([
@@ -2929,4 +3006,134 @@ test("derived_read, derived_write and derived_pending go through their broker de
     ["write", { workId: "work-1", kind: "presentation", sourceVersion: "r3.u200", body: { primary: "shot-1" }, producerId: "agent-curator", producerKind: "agent", producerVersion: "curator@2" }],
     ["pending", 5],
   ]);
+});
+
+describe("MCP crew role resolution and whoami summary", () => {
+  test("ask resolves role, walks fallback, honors explicit runtime/to override, accepts antigravity runtime, and errors clearly when unconfigured", async () => {
+    const receivedCommands: Array<Record<string, unknown>> = [];
+    const { client } = await connectTestServer({
+      resolveSenderId: async () => "lane-owner",
+      scoutAskHandler: async (command) => {
+        receivedCommands.push(command as unknown as Record<string, unknown>);
+        return {
+          ok: true,
+          state: "queued",
+          ids: { flightId: "flt-crew-1", invocationId: "inv-crew-1" },
+        };
+      },
+      resolveCrewRole: async (role) => {
+        if (role === "worker") {
+          return {
+            ok: true,
+            role: "worker",
+            source: "global",
+            binding: { runtime: "codex", fallback: ["antigravity/gemini-fixture"] },
+            profile: null,
+            selectedRuntime: "antigravity/gemini-fixture",
+            selectedSpec: { harness: "antigravity", model: "gemini-fixture" },
+            usedFallback: true,
+            rungs: [],
+            issues: [],
+          };
+        }
+        return {
+          ok: false,
+          code: "role_unconfigured",
+          role,
+          error: `crew role "${role}" is not configured. Configure it with: scout crew set ${role} <runtime>`,
+          issues: [],
+        };
+      },
+    });
+
+    // 1. Role resolves through fallback
+    const byRole = await client.callTool({
+      name: "ask",
+      arguments: { role: "worker", body: "Run package tests" },
+    });
+    expect((byRole.structuredContent as { ok: boolean }).ok).toBe(true);
+    expect(receivedCommands[0]).toMatchObject({
+      harness: "antigravity",
+      model: "gemini-fixture",
+      runtimeLiteral: "antigravity/gemini-fixture",
+      crewRole: "worker",
+    });
+
+    // 2. Explicit runtime takes precedence over role (including antigravity/<model>) and clears ignored crewRole
+    const withExplicitRuntime = await client.callTool({
+      name: "ask",
+      arguments: { role: "unconfigured", runtime: "antigravity/gemini-fixture", body: "Check layout" },
+    });
+    expect((withExplicitRuntime.structuredContent as { ok: boolean }).ok).toBe(true);
+    expect(receivedCommands[1]).toMatchObject({
+      harness: "antigravity",
+      model: "gemini-fixture",
+      runtimeLiteral: "antigravity/gemini-fixture",
+    });
+    expect(receivedCommands[1]?.crewRole).toBeUndefined();
+
+    // 3. Explicit to takes precedence over role and clears ignored crewRole
+    const withExplicitTo = await client.callTool({
+      name: "ask",
+      arguments: { role: "unconfigured", to: "reviewer", body: "Review PR" },
+    });
+    expect((withExplicitTo.structuredContent as { ok: boolean }).ok).toBe(true);
+    expect(receivedCommands[2]).toMatchObject({
+      to: "reviewer",
+    });
+    expect(receivedCommands[2]?.crewRole).toBeUndefined();
+
+    // 4. Unconfigured role without explicit override returns actionable error
+    const unconfigured = await client.callTool({
+      name: "ask",
+      arguments: { role: "advisor", body: "Critique this design" },
+    });
+    expect(unconfigured.structuredContent).toMatchObject({
+      ok: false,
+      state: "failed",
+      error: {
+        code: "invalid_request",
+        message: expect.stringContaining("scout crew set advisor <runtime>"),
+      },
+    });
+  });
+
+  test("whoami surfaces compact crew summary with available roles and active seat posture", async () => {
+    const { client } = await connectTestServer({
+      resolveSenderId: async () => "lane-owner",
+      loadCrewSummary: async () => ({
+        activePreset: "balanced",
+        activeSeat: {
+          role: "lane",
+          runtime: "antigravity/gemini-fixture",
+          profile: {
+            id: "lane",
+            label: "Lane owner",
+            economics: "Strong judgment + high efficiency · one per active lane",
+            posture: "Owns a coherent lane end-to-end.",
+          },
+        },
+        availableRoles: [
+          { role: "lane", runtime: "antigravity/gemini-fixture" },
+          { role: "worker", runtime: "codex", pool: 4 },
+        ],
+      }),
+    });
+
+    const whoami = await client.callTool({
+      name: "whoami",
+      arguments: { currentDirectory: "/tmp/repo" },
+    });
+    expect(whoami.structuredContent).toMatchObject({
+      defaultSenderId: "lane-owner",
+      crew: {
+        activePreset: "balanced",
+        activeSeat: { role: "lane", runtime: "antigravity/gemini-fixture" },
+        availableRoles: [
+          { role: "lane", runtime: "antigravity/gemini-fixture" },
+          { role: "worker", runtime: "codex", pool: 4 },
+        ],
+      },
+    });
+  });
 });

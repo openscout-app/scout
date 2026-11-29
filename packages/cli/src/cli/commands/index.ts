@@ -8,13 +8,18 @@ export type ScoutCommandName =
 | "app"
   | "status"
   | "quarantine"
+  | "lifecycle"
   | "hooks"
+  | "hub"
   | "notify"
   | "operator"
+  | "skills"
+  | "run"
   | "ask"
   | "reply"
   | "show"
   | "post"
+  | "desk"
   | "alias"
   | "roster"
   | "broadcast"
@@ -22,16 +27,23 @@ export type ScoutCommandName =
   | "channel"
   | "chat"
   | "config"
+  | "crew"
   | "settings"
   | "decision"
+  | "permissions"
   | "diff"
+  | "browser"
+  | "computer"
   | "down"
   | "doctor"
   | "report"
   | "feedback"
   | "env"
+  | "home"
   | "flight"
   | "work-retry"
+  | "worktree"
+  | "worktrees"
   | "init"
   | "instance"
   | "inbox"
@@ -88,18 +100,28 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./app.ts")).runAppCommand;
     case "quarantine":
       return (await import("./quarantine.ts")).runQuarantineCommand;
+    case "lifecycle":
+      return (await import("./lifecycle.ts")).runLifecycleCommand;
     case "hooks":
       return (await import("./hooks.ts")).runHooksCommand;
+    case "hub":
+      return (await import("./hub.ts")).runHubCommand;
     case "status":
       return (await import("./status.ts")).runStatusCommand;
     case "reply":
       return (await import("./reply.ts")).runReplyCommand;
+    case "skills":
+      return (await import("./skills.ts")).runSkillsCommand;
+    case "run":
+      return (await import("./skills.ts")).runNamedSkillCommand;
     case "ask":
       return (await import("./ask.ts")).runAskCommand;
     case "show":
       return (await import("./show.ts")).runShowCommand;
     case "post":
       return (await import("./post.ts")).runPostCommand;
+    case "desk":
+      return (await import("./desk.ts")).runDeskCommand;
     case "alias":
       return (await import("./alias.ts")).runAliasCommand;
     case "roster":
@@ -112,12 +134,20 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./channel.ts")).runChannelCommand;
     case "config":
       return (await import("./config.ts")).runConfigCommand;
+    case "crew":
+      return (await import("./crew.ts")).runCrewCommand;
     case "settings":
       return async (context, args) => (await import("./settings.ts")).runSettingsCommand(context, args);
     case "decision":
       return (await import("./decision.ts")).runDecisionCommand;
+    case "permissions":
+      return (await import("./permissions.ts")).runPermissionsCommand;
     case "diff":
       return (await import("./diff.ts")).runDiffCommand;
+    case "browser":
+      return (await import("./browser.ts")).runBrowserCommand;
+    case "computer":
+      return (await import("./computer.ts")).runComputerCommand;
     case "down":
       return (await import("./down.ts")).runDownCommand;
     case "report":
@@ -128,12 +158,18 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./doctor.ts")).runDoctorCommand;
     case "env":
       return (await import("./env.ts")).runEnvCommand;
+    case "home":
+      return (await import("./home.ts")).runHomeCommand;
     case "instance":
       return (await import("./instance.ts")).runInstanceCommand;
     case "flight":
       return (await import("./flight.ts")).runFlightCommand;
     case "work-retry":
       return (await import("./work-retry.ts")).runWorkRetryCommand;
+    case "worktree":
+      return (await import("./worktree.ts")).runWorktreeCommand;
+    case "worktrees":
+      return (await import("./worktrees.ts")).runWorktreesCommand;
     case "init":
       return (await import("./init.ts")).runInitCommand;
     case "inbox":

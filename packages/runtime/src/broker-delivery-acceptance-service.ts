@@ -1,3 +1,5 @@
+import { skillBrief } from "./skills.js";
+import { manualReviewDeliveryGuard } from "./manual-review-dispatch.js";
 import { sessionSenderMetadata } from "./broker-session-sender-profile.js";
 import { isOperatorDeliveryTarget } from "./broker-conversation-helpers.js";
 import { decodeAttachment, imageMimes, postWithAttachmentsSchema, validateAttachmentBytes } from "./attachment-contract.js";
@@ -12,6 +14,8 @@ import { iterateMessageRecordsAsync } from "./broker-message-records.js";
 import {
   SCOUT_DISPATCHER_AGENT_ID,
   createScoutExecutionResolution,
+  isValidCrewKey,
+  normalizeCrewKey,
   normalizeScoutRuntimeModel,
   validateScoutRuntimeTuple,
   type AgentDefinition,
@@ -24,6 +28,7 @@ import {
   type ScoutDeliverRequest,
   type ScoutDeliverResponse,
   type ScoutDeliverRouteKind,
+  type ScoutSkillSummary,
   type ScoutDispatchEnvelope,
   type ScoutDispatchRecord,
   type ScoutDispatchUnavailableTarget,
@@ -105,6 +110,7 @@ export type BrokerDeliveryAcceptanceServiceOptions = SessionInputDeliveryOptions
   /** Binds the task image and a decision card's pictures in one transaction. */
   withTaskImages?: <T>(message: MessageRecord, uploads: Array<{ id: string; upload: NonNullable<ScoutDeliverRequest["image"]> }>, commit: () => Promise<T>) => Promise<T>;
   recoverTaskFollowup?: (actor: string, requestId: string) => Promise<ScoutDeliverResponse | null>;
+  resolveTaskSkill?: (name: string, host?: string) => Promise<ScoutSkillSummary>;
   taskAsk?: (payload: ScoutDeliverRequest) => Promise<ScoutDeliverResponse | null>;
   checkTaskPeer?: (payload: ScoutDeliverRequest) => void;
   nodeId: string;
@@ -175,6 +181,7 @@ export type BrokerDeliveryAcceptanceServiceOptions = SessionInputDeliveryOptions
     projectAgent?: ScoutDeliverRequest["projectAgent"];
     /** `new_worktree` gives the new session a fresh git worktree as its cwd. */
     workspace?: "new_worktree";
+    crewRole?: string;
     requesterId: string;
     createdAt: number;
   }) => Promise<Extract<InvocationResolution, { kind: "resolved_session" }>>;
@@ -433,12 +440,30 @@ export class BrokerDeliveryAcceptanceService {
     payload: ScoutDeliverRequest,
     options: { signal?: AbortSignal } = {},
   ): Promise<ScoutDeliverResponse> {
+    const reviewGuard = (payload as ScoutDeliverRequest & { [manualReviewDeliveryGuard]?: () => void })[manualReviewDeliveryGuard];
+    try { reviewGuard?.(); }
+    catch (error) {
+      // The reservation exists but this command has not performed any effects.
+      throw new RetryablePreEffectFailure(error instanceof Error ? error.message : "The Board review grant changed.");
+    }
     // acceptCommand runs only after the caller's original command is fingerprinted
     // and reserved. Inject native-reply policy into a private execution copy:
     // old receipts with an absent/false flag must keep replaying the same bytes.
     // Ordinary exact asks retain their park-until-released behavior.
     if (payload.sessionDelivery && payload.target?.kind === "session_id" && payload.target.harness === "codex") {
       payload = { ...payload, target: { ...payload.target, forkIfLive: true } };
+    }
+    const skillSelector = payload.task?.skill;
+    let selectedSkill: ScoutSkillSummary | undefined, skillNodeId: string | undefined;
+    const lookupSkill = (host?: string) => {
+      if (!skillSelector || !this.options.resolveTaskSkill) throw new Error("This broker cannot resolve skills; update the runtime.");
+      return this.options.resolveTaskSkill(skillSelector, host);
+    };
+    // This catalog read precedes any launch, wake or delivery. A missing skill
+    // is safe to fix and retry with the same request id, not an unknown outcome.
+    if (skillSelector && payload.target?.kind === "project_path") {
+      try { selectedSkill = await lookupSkill(projectHostRouteTarget(payload)); }
+      catch (error) { throw new RetryablePreEffectFailure(error instanceof Error ? error.message : String(error), { cause: error }); }
     }
     const requestId = payload.requestId?.trim() || payload.id?.trim() || this.options.createId("deliver");
     const createdAt = typeof payload.createdAt === "number" && Number.isFinite(payload.createdAt)
@@ -676,6 +701,9 @@ export class BrokerDeliveryAcceptanceService {
       ? await this.options.resolveBrokerMessageRef(this.options.runtimeSnapshot(), messageRef)
       : null;
     throwIfAborted(options.signal);
+    if (payload.task?.skill && (replyTarget || isLocalScoutProductTarget || this.options.isOperatorDeliveryTarget(payload))) {
+      throw new Error("--skill requires an agent or project target.");
+    }
     if (replyTarget) {
       await this.options.ensureBrokerActorForDelivery(requesterId);
       await this.options.ensureBrokerActorForDelivery(replyTarget.actorId);
@@ -1065,19 +1093,26 @@ export class BrokerDeliveryAcceptanceService {
       && !requestedTargetSessionId
       && ((execution?.session ?? "new") === "new" || execution?.session === "fork")
       && Boolean(this.options.createCardlessProjectSession);
+    if (reviewGuard && !shouldCreateCardlessProjectSession) {
+      throw new RetryablePreEffectFailure("A Board review requires a fresh local native session.");
+    }
     if (projectHost && !shouldCreateCardlessProjectSession) {
       throw new Error(
         `--on ${projectHost} starts a fresh session in ${projectPath}; it cannot continue or target an existing session or agent. `
         + "Drop --to/--session to start fresh there, or address the existing session as sess.<token>@<host>.",
       );
     }
+    reviewGuard?.();
     const resolved = shouldCreateCardlessProjectSession
       ? await this.options.createCardlessProjectSession!({
           projectPath: projectPath!,
-          ...(projectHost ? { host: projectHost } : {}),
+          // Explicitly name this node to prevent the project resolver from
+          // falling back to a mesh peer if the local directory disappears.
+          ...(reviewGuard || (skillSelector && !projectHost) ? { host: this.options.nodeId } : projectHost ? { host: projectHost } : {}),
           execution,
           projectAgent: payload.projectAgent,
           ...(askWorkspaceFromPayload(payload) === "new_worktree" ? { workspace: "new_worktree" as const } : {}),
+          ...(crewRoleFromPayload(payload) ? { crewRole: crewRoleFromPayload(payload) } : {}),
           requesterId,
           createdAt,
         })
@@ -1142,12 +1177,26 @@ export class BrokerDeliveryAcceptanceService {
           label: resolved.session.label,
           endpoint: resolved.session.endpoint as AgentEndpoint | undefined,
         };
+    if (reviewGuard && (!target.endpoint || target.endpoint.nodeId !== this.options.nodeId || isExternalSessionEndpoint(target.endpoint))) {
+      throw new Error("A Board review requires a local native session that can read its pinned source file.");
+    }
     if (payload.task) {
       const snapshot = this.options.runtimeSnapshot();
       const endpoint = target.endpoint ?? this.options.homeEndpointForAgent(snapshot, target.actorId);
       const peer = endpoint && snapshot.nodes[endpoint.nodeId];
       if (endpoint && endpoint.nodeId !== this.options.nodeId && !peer?.capabilities?.includes(SCOUT_TASKS_CAPABILITY))
         throw new Error(`target runtime requires ${SCOUT_TASKS_CAPABILITY}; upgrade it before dispatch`);
+      if (skillSelector) {
+        // Match the node that plans the invocation. A card's preferred endpoint
+        // can differ from its authority, while an exact session has its own node.
+        skillNodeId = resolved.kind === "resolved" ? resolved.agent.authorityNodeId ?? endpoint?.nodeId : endpoint?.nodeId;
+        if (!skillNodeId) throw new Error("Cannot locate the skill without a target machine. Specify a project or an exact session.");
+        if (!selectedSkill || !shouldCreateCardlessProjectSession) {
+          selectedSkill = await lookupSkill(skillNodeId === this.options.nodeId ? undefined : skillNodeId);
+        }
+        const reference = { skill: selectedSkill.name, skillPath: selectedSkill.path };
+        payload = { ...payload, messageMetadata: { ...payload.messageMetadata, ...reference }, invocationMetadata: { ...payload.invocationMetadata, ...reference } };
+      }
     }
     const aliasResolution = resolved.aliasResolution;
     const sessionFork = resolved.kind === "resolved_session" ? resolved.sessionFork : undefined;
@@ -1385,9 +1434,9 @@ export class BrokerDeliveryAcceptanceService {
       requesterId,
       requesterNodeId,
       targetAgentId: target.actorId,
-      ...((completion || payload.relation) ? { targetNodeId: this.options.nodeId } : {}),
+      ...((completion || payload.relation) ? { targetNodeId: this.options.nodeId } : skillNodeId ? { targetNodeId: skillNodeId } : {}),
       action: payload.intent === "tell" ? "wake" : "consult",
-      task: payload.body.trim(),
+      task: selectedSkill ? skillBrief(selectedSkill, payload.body) : payload.body.trim(),
       ...(collaborationRecordId ? { collaborationRecordId } : {}),
       conversationId: conversation.id,
       messageId,
@@ -1449,6 +1498,7 @@ export class BrokerDeliveryAcceptanceService {
     // The original receipt and initial flight are recoverable from the same
     // atomic journal frame, even if the process dies before receipt-file save.
     throwIfAborted(options.signal);
+    if (reviewGuard) Object.defineProperty(invocation, manualReviewDeliveryGuard, { value: reviewGuard });
     const flight = await this.acceptInvocation(invocation, message, payload, workResolution.pendingCreation);
     if (completion) invocation.metadata = { ...invocation.metadata, completionFlightId: flight.id };
     this.options.dispatchAcceptedInvocation(invocation).catch((error) => {
@@ -1504,6 +1554,7 @@ async function firstMatchingMessage(records: Record<string, MessageRecord>, pred
 export function validateTaskDelivery(payload: ScoutDeliverRequest, operatorActorId = "operator"): void {
   const task = payload.task;
   if (!task) return;
+  if (task.skill && payload.sessionDelivery) throw new Error("--skill requires a new agent ask, not direct session input");
   if (payload.image) {
     const upload = postWithAttachmentsSchema.shape.attachments.element.parse(payload.image);
     if (!imageMimes.has(upload.mediaType)) throw new Error("task evidence must be an image");
@@ -1570,6 +1621,17 @@ export function askWorkspaceFromPayload(
 ): "same" | "new_worktree" | undefined {
   for (const value of [payload.invocationMetadata?.askWorkspace, payload.messageMetadata?.askWorkspace]) {
     if (value === "same" || value === "new_worktree") return value;
+  }
+  return undefined;
+}
+
+export function crewRoleFromPayload(
+  payload: Pick<ScoutDeliverRequest, "invocationMetadata" | "messageMetadata">,
+): string | undefined {
+  for (const value of [payload.invocationMetadata?.crewRole, payload.messageMetadata?.crewRole]) {
+    if (typeof value === "string" && isValidCrewKey(value)) {
+      return normalizeCrewKey(value);
+    }
   }
   return undefined;
 }

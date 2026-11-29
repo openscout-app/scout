@@ -1,6 +1,6 @@
 import { createTRPCClient, createWSClient, wsLink } from "@trpc/client";
-import type { BrokerRouter } from "@openscout/runtime/broker-trpc-router";
-import type { TailEvent, TailEventKind } from "@openscout/runtime/tail";
+import type { BrokerRouter } from "@openscout/runtime/client";
+import type { TailEvent, TailEventKind } from "@openscout/runtime/harnesses";
 
 import { resolveScoutBrokerUrl } from "../broker/service.ts";
 
@@ -13,6 +13,7 @@ export type ScoutTailRecentOptions = {
   cwd?: string;
   query?: string;
   transcripts?: boolean;
+  plain?: boolean;
   baseUrl?: string;
 };
 
@@ -61,6 +62,7 @@ export async function readScoutTailEvents(
       cwd: options.cwd,
       query: options.query,
       transcripts: options.transcripts,
+      plain: options.plain,
     });
   } finally {
     wsClient.close();

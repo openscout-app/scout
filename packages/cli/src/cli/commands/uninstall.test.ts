@@ -77,26 +77,24 @@ function deps(overrides: Partial<UninstallDependencies> = {}): UninstallDependen
 
 function seedInstall(): void {
   const oh = join(home, ".openscout");
-  const sh = join(home, ".scout");
   const wrapper = join(support, "runtime", "statusline", "claude-statusline.sh");
   const hookWrapper = join(support, "runtime", "hooks", "openscout-claude-permission-request.sh");
   // ~/.openscout
-  write(join(oh, "control-plane", "messages.sqlite"));
   write(join(oh, "chat", "thread.jsonl"));
   write(join(oh, "work-archives", "a.jsonl.gz"));
+  write(join(oh, "work", "item.json"));
   write(join(oh, "config.json"), "{}");
   write(join(oh, "user.json"), "{}");
   write(join(oh, "bin", "tailscale"));
   write(join(oh, "extensions", "mesh", "index.js"));
   write(join(oh, "run", "scout-app.sock"));
-  // ~/.scout
-  write(join(sh, "pairing", "identity.json"));
-  write(join(sh, "pairing", "trusted-peers.json"));
-  write(join(sh, "pairing", "attachments", "photo.png"));
-  write(join(sh, "work", "item.json"));
-  write(join(sh, "cli-mtime"));
-  write(join(sh, "local-edge", "Caddyfile"));
-  // support directory
+  write(join(oh, "cli-mtime"));
+  // ~/.openscout/state (support directory)
+  write(join(support, "control-plane", "messages.sqlite"));
+  write(join(support, "pairing", "identity.json"));
+  write(join(support, "pairing", "trusted-peers.json"));
+  write(join(support, "pairing", "attachments", "photo.png"));
+  write(join(support, "local-edge", "Caddyfile"));
   write(join(support, "settings.json"), "{}");
   write(join(support, "node-identity.json"), "{}");
   write(join(support, "mesh-bind.json.123.tmp"));
@@ -153,7 +151,7 @@ function byId(results: UninstallStepResult[], id: string): UninstallStepResult |
 
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "scout-uninstall-"));
-  support = join(home, "Library", "Application Support", "OpenScout");
+  support = join(home, ".openscout", "state");
   savedSupport = process.env.OPENSCOUT_SUPPORT_DIRECTORY;
   process.env.OPENSCOUT_SUPPORT_DIRECTORY = support;
   calls = [];
@@ -183,27 +181,28 @@ describe("scout uninstall", () => {
     // code and config
     for (const gone of [
       ".openscout/config.json", ".openscout/user.json", ".openscout/bin", ".openscout/extensions", ".openscout/run",
-      ".scout/pairing/identity.json", ".scout/pairing/trusted-peers.json", ".scout/cli-mtime", ".scout/local-edge",
-      "Library/Application Support/OpenScout/settings.json", "Library/Application Support/OpenScout/node-identity.json",
-      "Library/Application Support/OpenScout/mesh-bind.json.123.tmp", "Library/Application Support/OpenScout/tools",
-      "Library/Application Support/OpenScout/runtime/scoutd", "Library/Application Support/OpenScout/runtime/broker.sock",
-      "Library/Application Support/OpenScout/runtime/hooks",
-      "Library/Application Support/OpenScout/runtime/statusline/claude-statusline.sh",
-      "Library/Application Support/OpenScout/managed-installs.json",
+      ".openscout/cli-mtime",
+      ".openscout/state/pairing/identity.json", ".openscout/state/pairing/trusted-peers.json", ".openscout/state/local-edge",
+      ".openscout/state/settings.json", ".openscout/state/node-identity.json",
+      ".openscout/state/mesh-bind.json.123.tmp", ".openscout/state/tools",
+      ".openscout/state/runtime/scoutd", ".openscout/state/runtime/broker.sock",
+      ".openscout/state/runtime/hooks",
+      ".openscout/state/runtime/statusline/claude-statusline.sh",
+      ".openscout/state/managed-installs.json",
     ]) expect(existsSync(join(home, gone))).toBe(false);
 
     // collected data stays, and is reported
     const kept = [
-      ".openscout/control-plane/messages.sqlite", ".openscout/chat/thread.jsonl", ".openscout/work-archives/a.jsonl.gz",
-      ".scout/pairing/attachments/photo.png", ".scout/work/item.json",
-      "Library/Application Support/OpenScout/blobs/b1",
-      "Library/Application Support/OpenScout/runtime/codex-background-home/history.jsonl",
-      "Library/Application Support/OpenScout/runtime/statusline/claude-history.jsonl",
+      ".openscout/state/control-plane/messages.sqlite", ".openscout/chat/thread.jsonl", ".openscout/work-archives/a.jsonl.gz",
+      ".openscout/state/pairing/attachments/photo.png", ".openscout/work/item.json",
+      ".openscout/state/blobs/b1",
+      ".openscout/state/runtime/codex-background-home/history.jsonl",
+      ".openscout/state/runtime/statusline/claude-history.jsonl",
     ];
     for (const path of kept) expect(existsSync(join(home, path))).toBe(true);
     const keptRows = results.filter((row) => row.status === "kept").map((row) => row.path);
-    expect(keptRows).toContain(join(home, ".openscout", "control-plane"));
-    expect(keptRows).toContain(join(home, ".scout", "pairing", "attachments"));
+    expect(keptRows).toContain(join(home, ".openscout", "state", "control-plane"));
+    expect(keptRows).toContain(join(home, ".openscout", "state", "pairing", "attachments"));
 
     // Claude settings: statusline restored, Scout hook gone, the rest untouched
     const claude = readJson(join(home, ".claude", "settings.json"));
@@ -254,7 +253,6 @@ describe("scout uninstall", () => {
     const results = await executeUninstallPlan(buildUninstallPlan(d, { deleteData: true }), d);
     expect(results.filter((row) => row.status === "failed")).toEqual([]);
     expect(existsSync(join(home, ".openscout"))).toBe(false);
-    expect(existsSync(join(home, ".scout"))).toBe(false);
     expect(existsSync(support)).toBe(false);
     expect(results.some((row) => row.status === "kept")).toBe(false);
     expect(existsSync(join(home, "theirs.txt"))).toBe(true);

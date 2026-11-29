@@ -6,7 +6,7 @@ import {
   flightCompletion,
   type ScoutRouteTarget,
 } from "@openscout/protocol";
-import { ScoutBrokerHttpError } from "@openscout/runtime/broker-api";
+import { ScoutBrokerHttpError } from "@openscout/runtime/client";
 import { findNearestProjectRoot } from "@openscout/runtime/setup";
 
 import {
@@ -560,6 +560,7 @@ const submitAsk: ScoutAskHandler = async (command) => {
     executionReasoningEffort: command.reasoningEffort,
     executionPlacement: command.placement,
     executionSource: command.executionSource,
+    crewRole: command.crewRole,
     executionSession: executionSessionForAsk(host ? command.session ?? "new" : command.session),
     workspace: command.workspace,
     senderContext,

@@ -1,8 +1,8 @@
 import {afterEach,expect,test} from "bun:test";
 import {mkdtempSync,mkdirSync,readFileSync,readdirSync,writeFileSync,rmSync} from "node:fs";
 import {tmpdir} from "node:os";import {join} from "node:path";
-import {PairingTrustOwner} from "@openscout/runtime/pairing-security/trust-owner";
-import {loadOrCreateNodeIdentity} from "@openscout/runtime/mesh/node-identity";
+import {PairingTrustOwner} from "@openscout/runtime/pairing-security";
+import {loadOrCreateNodeIdentity} from "@openscout/runtime/mesh";
 import {createScoutCommandContext} from "../context.ts";
 import {runPairHostBinding} from "./pair-host-binding.ts";
 const dirs:string[]=[],saved={...process.env};
@@ -12,3 +12,4 @@ test('operator migration retains authority and backup, and retries the retained 
 test('missing assertion and each known active writer refuse before creating a binding',()=>{const f=fixture(),ctx=createScoutCommandContext({stdout:()=>{}});expect(()=>runPairHostBinding(ctx,['maintenance'])).toThrow('Usage:');for(const file of [join(f.data,'runtime.pid'),join(f.data,'supervisor.pid'),join(f.support,'runtime','broker-heartbeat.json'),join(f.support,'runtime','scoutd-state.json')]){const value=file.endsWith('.pid')?String(process.pid):JSON.stringify(file.includes('heartbeat')?{pid:process.pid}:{basePid:process.pid});writeFileSync(file,value);expect(()=>runPairHostBinding(ctx,['maintenance','--quiescent'])).toThrow(/stop Scout/i);rmSync(file);expect(readdirSync(f.data)).not.toContain('trusted-peers.host-binding.json');}});
 
 test('quiescent migration retains orphaned unpublished binding evidence before removing the stage',()=>{const f=fixture(),name='.pairing-host-binding-00000000-0000-4000-8000-000000000000.tmp',lines:string[]=[];writeFileSync(join(f.data,name),'unpublished',{mode:0o600});runPairHostBinding(createScoutCommandContext({outputMode:'json',stdout:l=>lines.push(l)}),['recovery','--quiescent']);expect(readdirSync(f.data)).not.toContain(name);expect(readFileSync(join(JSON.parse(lines[0]!).backup,name),'utf8')).toBe('unpublished');});
+test('refresh-authority replaces legacy dev:ino authority with pure UUID host-store authority and backs up old generations',()=>{const f=fixture(),lines:string[]=[];const ctx=createScoutCommandContext({outputMode:'json',stdout:l=>lines.push(l)});runPairHostBinding(ctx,['apfs-hard-break','--quiescent','--refresh-authority']);const output=JSON.parse(lines[0]!);expect(output).toMatchObject({ok:true,revision:0,peers:1,migrationId:'apfs-hard-break'});expect(output.authorityId).toMatch(/^host-store:[a-f0-9-]{36}$/);expect(readdirSync(f.data).filter(n=>n.startsWith('trusted-peers.owner.'))).toEqual([]);expect(readdirSync(output.backup)).toContain('trusted-peers.owner.1.json');expect(new PairingTrustOwner(f.data,{requireHostBinding:true}).read().peers).toHaveLength(1);});

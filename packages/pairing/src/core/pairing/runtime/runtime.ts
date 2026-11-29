@@ -1,12 +1,13 @@
 import type { AdmitAccountDevice } from "./account-admission.ts";
-import type { PairingRequestBinding, LocalApprovalPairingOpportunity } from "@openscout/runtime/pairing-local-socket";
-import { pairingTrustOwner, type PairingOpportunity } from "@openscout/runtime/pairing-security/trust-owner";
+import type { PairingRequestBinding, LocalApprovalPairingOpportunity } from "@openscout/runtime/daemon";
+import { pairingTrustOwner, type PairingOpportunity } from "@openscout/runtime/pairing-security";
 import { homedir } from "node:os";
 
 import {
   createAcpAdapter as createAcp,
   createClaudeCodeAdapter as createClaudeCode,
   createCodexAdapter as createCodex,
+  createAntigravityAcpAdapter,
   createDevinAcpAdapter as createDevinAcp,
   createGrokAcpAdapter as createGrokAcp,
   createKimiAcpAdapter as createKimiAcp,
@@ -52,6 +53,7 @@ export function createPairingAdapterRegistry(configAdapters?: Record<string, Ada
     "claude-code": createClaudeCode,
     acp: createAcp,
     codex: createCodex,
+    "antigravity-acp": createAntigravityAcpAdapter,
     "devin-acp": createDevinAcp,
     "grok-acp": createGrokAcp,
     "kimi-acp": createKimiAcp,

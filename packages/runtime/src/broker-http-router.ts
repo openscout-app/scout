@@ -1,8 +1,18 @@
+import { onLifecycle, lifecycleTail, lifecycleErrors } from "./lifecycle/index.js";
+import { claudeAdapter } from "./lifecycle/adapters/claude.js";
+import { antigravityAdapter } from "./lifecycle/adapters/antigravity.js";
+import type { LifecyclePoint } from "./lifecycle/types.js";
+import { homedir } from "node:os";
+import { SkillLookupError } from "./skills.js";
+import { skillAsk, skillRunSchema, skillRunResult, targetSkills } from "./broker-skills.js";
 import { HostLaunchDeferred } from "./host-launch-admission.js";
 import { readRexStatus, rexBindings, type RexStartInput, type RexStatusInput } from "./rex-terminal.js";
 import { TaskReadyError, type BrokerTaskReadyService } from "./broker-task-ready.js";
 import { handleShowRoute, type ShowHttpDeps } from "./broker-shows-http.js";
 import { handlePostRoute, type PostHttpDeps } from "./broker-posts-http.js";
+import { handleRoutineRoute, type RoutineHttpDeps } from "./broker-routines-http.js";
+import { handleDeskRoute, type DeskHttpDeps } from "./broker-desk-http.js";
+import { handleWorktreeRetirementRoute, type WorktreeRetirementHttpDeps } from "./broker-worktree-retirement-http.js";
 import { handleFeedWorkRoute, type FeedWorkHttpDeps } from "./broker-feed-work-http.js";
 import { RoleSlotError } from "./role-slots-store.js";
 import { RolePassError } from "./role-pass-scheduler.js";
@@ -22,7 +32,7 @@ import { MeshPingError, type createMeshPing } from "./mesh-ping.js";
 import type { MeshDiagnostics } from "./mesh-diagnostics.js";
 import { TaskClosedError, isTaskReadyDecision, completionReply, type SessionNameListResult, type SessionNameSetRequest } from "@openscout/protocol";
 import { SessionNameTargetError, type SessionNameService } from "./session-names.js";
-import { PermissionDeliveryUnconfirmedError, PermissionRequestEndedError, type BrokerPermissionService } from "./broker-permission-service.js";
+import { PermissionDeliveryUnconfirmedError, PermissionRequestEndedError, permissionAnswerVia, type BrokerPermissionService } from "./broker-permission-service.js";
 import { DecisionAnswerError, type BrokerDecisionCardService } from "./broker-decision-cards.js";
 import { NativePermissionAskError, type NativePermissionAsk, type NativePermissionRequests } from "./native-permission.js";
 import { HarnessHooksError, type HarnessHooks } from "./harness-hooks.js";
@@ -41,9 +51,10 @@ import type { IntegrationSlackEvents } from "./integration-slack-events.js";
 import type { IntegrationSlackDeliveryService } from "./integration-slack-delivery.js";
 import { BrokerIntegrationSetupService, IntegrationSetupError } from "./broker-integration-setup.js";
 import { deckLanes } from "./deck-lanes.js";
+import { parseSessionKnowledgeSearchParams, type SessionKnowledgeSearchInput, type SessionKnowledgeSearchResult } from "./knowledge/session-search.js";
 import { isAllowedHostWebRequest, type HostWebRequest, type HostWebResponse } from "./host-web-request.js";
 import { ChatQuestionError } from "./chat-question-transition.js";
-import { ChatMessageCorrectionError } from "@openscout/protocol";
+import { ChatMessageCorrectionError, TurnCredentialError, isManualReviewBoardScope, type TurnCredentialClaims } from "@openscout/protocol";
 import type { BrokerExternalSessionService } from "./broker-external-session-service.js";
 import type { BrokerT3Service } from "./t3/broker-service.js";
 import { T3RpcError } from "./t3/rpc-client.js";
@@ -67,6 +78,9 @@ import type {
   InboxClaimRequest,
   InboxNackRequest,
   InvocationRequest,
+  ManualReviewBoardPreviewRequest,
+  ManualReviewBoardRoutineSaveRequest,
+  ManualReviewBoardRunRequest,
   ManualReviewDispatchRequest,
   ManualReviewOccurrenceRequest,
   MessageRecord,
@@ -118,6 +132,9 @@ import type {
 } from "./broker-durable-action-http-service.js";
 import { ManualReviewOccurrenceError, type ManualReviewOccurrenceService } from "./manual-review-occurrences.js";
 import { ManualReviewDispatchError, type ManualReviewDispatchService } from "./manual-review-dispatch.js";
+import type { ManualReviewBoardTickets } from "./manual-review-board-ticket.js";
+import type { ManualReviewBoardService } from "./manual-review-board.js";
+import { ManualReviewBoardError } from "./manual-review-board-routines.js";
 import {
   a2aJson,
   badRequest as writeBadRequest,
@@ -135,6 +152,7 @@ import {
   throwIfAborted,
 } from "./broker-http-helpers.js";
 import { WorkLifecycleError, type BrokerWorkLifecycleService } from "./broker-work-lifecycles.js";
+import type { BrokerBoardService } from "./broker-boards.js";
 import { WorkClaimConflictError } from "./broker-work-claims.js";
 import type { DerivedWriteRequest, WorkClaimRequest, WorkLifecycle, WorkMoveRequest, WorkReviewRequest } from "@openscout/protocol";
 import { DerivedRecordError, type BrokerDerivedRecordService } from "./broker-derived-records.js";
@@ -190,8 +208,32 @@ import {
   type TrustedPeerGrant,
 } from "./mesh-trust-enrollment.js";
 import { normalizeConversationTitle } from "./conversation-title.js";
+import { continuationAuditPath, continuationPolicyPath, loadContinuationPolicy } from "./continuation/grants.js";
+import {
+  PERMISSION_DECISIONS,
+  PermissionRuleError,
+  appendPermissionRule,
+  dryRunPermissionRule,
+  permissionRulesView,
+  permissionStats,
+  readPermissionLog,
+  type PermissionLogQuery,
+} from "./continuation/permission-log.js";
+import type { PermissionList } from "./continuation/rules.js";
 
 const ACTIVE_FLIGHT_LIST_STATES = new Set(["queued", "waking", "running", "waiting"]);
+
+function isLocalReviewOperator(request: RuntimeHttpRequestLike): boolean {
+  const context = request.transportContext;
+  return !!context && ["loopback", "unix-socket"].includes(context.transport) && context.operator === true
+    && !context.guest && !context.scoped && !context.peer
+    && request.headers.origin === undefined && request.headers["x-openscout-forwarded-node-id"] === undefined;
+}
+
+const manualReviewBoardScopeReserved = {
+  error: "manual_review_scope_reserved",
+  detail: "Runs in a board-review scope are recorded and dispatched by the Board review entry point, which reads their pins and their reviewer itself.",
+} as const;
 
 function badRequest(response: RuntimeHttpResponseLike, error: unknown): void {
   if (error instanceof TaskClosedError) json(response, 409, { ...error.toJSON(), detail: error.message });
@@ -244,6 +286,8 @@ const CHANNEL_INVITE_COMMAND_KINDS = new Set<string>([
 export type BrokerHttpRouterDeps = {
   /** Work lifecycles: stations, moves and reviews. */
   workLifecycles?: BrokerWorkLifecycleService;
+  /** Boards: a lifecycle's columns and its cards with their content. */
+  boards?: BrokerBoardService;
   workRetry?: import("./broker-work-retry.js").BrokerWorkRetryService;
   derivedRecords?: BrokerDerivedRecordService;
   tasks?: import("./broker-tasks.js").BrokerTaskService;
@@ -251,10 +295,20 @@ export type BrokerHttpRouterDeps = {
   readRepoDiff?: RepoDiffRead;
   shows?: ShowHttpDeps;
   posts?: PostHttpDeps;
+  /** Checks a turn credential this runtime issued, including that its flight is still live. */
+  verifyTurnCredential?: (credential: unknown) => TurnCredentialClaims;
+  /** Scheduled routines that post to the Feed (/v1/routines). */
+  routines?: RoutineHttpDeps;
+  /** Local Desk conduit for routine callouts and loose ends (/v1/desk). */
+  desk?: DeskHttpDeps;
+  /** Retirement of idle, clean, merged agent worktrees (/v1/worktrees/retirement). */
+  worktreeRetirement?: WorktreeRetirementHttpDeps;
   /** Work items as a feed reads them (GET /v1/feed/work). */
   feedWork?: FeedWorkHttpDeps;
   attachments?: AttachmentHttpDeps;
   readObservedSessionCache?: ObservedSessionReadDeps["readCache"];
+  /** One bounded query over this host's own session index (GET /v1/mesh/knowledge/search). */
+  searchSessionKnowledge?: (input: SessionKnowledgeSearchInput) => SessionKnowledgeSearchResult;
   herdrWorkspaces?: Omit<HerdrWorkspacesReadDeps, "nodeId">;
   encodedSnapshotBodies?: boolean;
   onSnapshotFlushedBytes?: (bytes: number) => void;
@@ -276,14 +330,18 @@ export type BrokerHttpRouterDeps = {
   /** Cross-machine approvals: share this machine's with chosen peers, watch theirs. */
   meshApprovals?: MeshApprovalsHttpDeps;
   permissionService?: BrokerPermissionService;
+  /** Where the permission rules and their record live; defaults to the operator's own files. */
+  permissionFiles?: { policyPath: string; auditPath: string };
   /** Decision cards on operator asks: reads and answers. */
   decisionCards?: BrokerDecisionCardService;
   /** Ready: set notify on a running task, and the operator's Continue or Hold. */
   taskReady?: Pick<BrokerTaskReadyService, "setNotify" | "decide">;
   /** Permission dialogs of native Claude Code sessions, opened and waited on by their hook. */
   nativePermissions?: Pick<NativePermissionRequests, "open" | "wait">;
+  /** Tool output from a post-tool hook: hijack text raises the session's suspicion. It never decides anything. */
+  toolOutput?: (input: { harness: string; sessionId: string; cwd: string; toolName?: string; output: string }) => { suspicious: string | null };
   /** Scout's entries in harness settings: `scout hooks` reads, applies and removes them. */
-  harnessHooks?: Pick<HarnessHooks, "status" | "apply" | "remove">;
+  harnessHooks?: Pick<HarnessHooks, "status" | "apply" | "remove" | "lifecycleStatus">;
   journal: BrokerHttpJournal;
   knownInvocations: Map<string, InvocationRequest>;
   brokerService: ActiveScoutBrokerService;
@@ -300,6 +358,9 @@ export type BrokerHttpRouterDeps = {
   durableActionHttpService: BrokerDurableActionHttpService;
   manualReviewOccurrences: ManualReviewOccurrenceService;
   manualReviewDispatch: ManualReviewDispatchService;
+  /** Saved Board review routines, their preview and their runs. Absent in hosts that do not serve them; the routes then answer 503. */
+  manualReviewBoard?: ManualReviewBoardService;
+  manualReviewBoardTickets?: ManualReviewBoardTickets;
   controlStreams: BrokerControlStreamService;
   managedSessionHttpService: BrokerManagedSessionHttpService;
   meshDiscoveryService: BrokerMeshDiscoveryService;
@@ -587,6 +648,8 @@ export function createBrokerHttpRouter(
     durableActionHttpService,
     manualReviewOccurrences,
     manualReviewDispatch,
+    manualReviewBoard,
+    manualReviewBoardTickets,
     controlStreams,
     managedSessionHttpService,
     meshDiscoveryService,
@@ -678,6 +741,22 @@ export function createBrokerHttpRouter(
     json(response, 503, { error: "access_unavailable" }); return;
   }
   if (request.transportContext?.scoped) { json(response, 403, { error: "access_denied" }); return; }
+  if (method === "POST" && url.pathname === "/v1/access/turn") {
+    const context = request.transportContext;
+    if (context && (!["unix-socket", "loopback"].includes(context.transport) || context.guest || context.peer)) {
+      json(response, 403, { error: "local_only" }); return;
+    }
+    if (!deps.verifyTurnCredential) { json(response, 503, { error: "turn_credentials_unavailable" }); return; }
+    const body = await readRequestBody<{ credential?: unknown }>(request, { maxBytes: 8 * 1024 });
+    try {
+      const claims = deps.verifyTurnCredential(body?.credential);
+      json(response, 200, { live: true, claims });
+    } catch (error) {
+      const code = error instanceof TurnCredentialError ? error.code : "malformed_turn_credential";
+      json(response, code === "malformed_turn_credential" ? 400 : 403, { live: false, error: code });
+    }
+    return;
+  }
   if (method === "GET" && url.pathname === "/v1/terminal-hosts/herdr/workspaces") {
     // Same machine-local boundary as observed sessions. No CLI/web forwarding,
     // guest/scoped grants or origin-bearing browser requests can initiate probes.
@@ -722,6 +801,8 @@ export function createBrokerHttpRouter(
         return;
       }
       if (method === "POST" && url.pathname === "/v1/decisions/answer") {
+        // Answering is the operator's act, as with permission and Ready decisions.
+        if (!brokerAttributionRequiresOperator(request.transportContext)) { json(response, 403, { error: "operator_attribution_required" }); return; }
         const body = await readRequestBody<{ id?: unknown; answer?: unknown; requestId?: unknown }>(request, { maxBytes: 16 * 1024 });
         if (typeof body.id !== "string" || typeof body.requestId !== "string" || !body.answer || typeof body.answer !== "object") {
           throw new DecisionAnswerError("id, requestId and answer are required");
@@ -745,23 +826,97 @@ export function createBrokerHttpRouter(
     }
     return;
   }
+  if (url.pathname === "/v1/permissions/log" || url.pathname === "/v1/permissions/stats"
+    || url.pathname === "/v1/permissions/rules" || url.pathname === "/v1/permissions/rules/dry-run") {
+    if (request.transportContext?.transport === "remote" || request.transportContext?.guest) {
+      json(response, 403, { error: "forbidden", detail: "route is machine-local" }); return;
+    }
+    // The record holds every session's commands: only the operator reads it, as only the operator writes rules.
+    if (url.pathname !== "/v1/permissions/rules" && !brokerAttributionRequiresOperator(request.transportContext)) {
+      json(response, 403, { error: "operator_attribution_required" }); return;
+    }
+    const files = deps.permissionFiles ?? { policyPath: continuationPolicyPath(), auditPath: continuationAuditPath() };
+    const number = (name: string) => {
+      const value = Number(url.searchParams.get(name) ?? "");
+      return url.searchParams.has(name) && Number.isFinite(value) ? value : undefined;
+    };
+    const text = (name: string) => url.searchParams.get(name)?.trim() || undefined;
+    try {
+      if (method === "GET" && url.pathname === "/v1/permissions/log") {
+        const decision = text("decision");
+        if (decision && !(PERMISSION_DECISIONS as readonly string[]).includes(decision)) throw new PermissionRuleError("decision must be approved, asked, denied, closed or answered");
+        const query = {
+          since: number("since"), until: number("until"), limit: number("limit"),
+          decision: decision as PermissionLogQuery["decision"], agent: text("agent"), rule: text("rule"),
+          tool: text("tool"), project: text("project"), via: text("via"), signal: text("signal"),
+        };
+        json(response, 200, { records: readPermissionLog(query, files.auditPath) });
+        return;
+      }
+      if (method === "GET" && url.pathname === "/v1/permissions/stats") {
+        json(response, 200, permissionStats({ since: number("since"), until: number("until"), agent: text("agent"), project: text("project") }, files.auditPath));
+        return;
+      }
+      if (method === "GET" && url.pathname === "/v1/permissions/rules") {
+        json(response, 200, permissionRulesView(loadContinuationPolicy(files.policyPath), files.policyPath));
+        return;
+      }
+      if (method === "GET" && url.pathname === "/v1/permissions/rules/dry-run") {
+        // Reads only: what a rule would have matched, and what would still win over it.
+        json(response, 200, dryRunPermissionRule({
+          list: text("list") as PermissionList, rule: text("rule") as string,
+          ...(text("project") ? { project: text("project") } : {}), ...(number("since") !== undefined ? { since: number("since") } : {}),
+        }, loadContinuationPolicy(files.policyPath), files.auditPath));
+        return;
+      }
+      if (method === "POST" && url.pathname === "/v1/permissions/rules") {
+        // A rule changes what is answered for the operator: only the operator writes one, never an agent.
+        if (!brokerAttributionRequiresOperator(request.transportContext)) { json(response, 403, { error: "operator_attribution_required" }); return; }
+        const body = await readRequestBody<{ list?: unknown; rule?: unknown; project?: unknown }>(request, { maxBytes: 8 * 1024 });
+        json(response, 200, appendPermissionRule({
+          list: body.list as PermissionList, rule: body.rule as string, ...(body.project !== undefined ? { project: body.project as string } : {}),
+        }, files.policyPath, files.auditPath));
+        return;
+      }
+      json(response, 405, { error: "method_not_allowed" });
+    } catch (error) {
+      json(response, error instanceof PermissionRuleError ? 400 : 500, { error: error instanceof Error ? error.message : String(error) });
+    }
+    return;
+  }
   if (method === "POST" && url.pathname === "/v1/permissions/decide") {
     if (request.transportContext?.transport === "remote") { json(response, 403, { error: "forbidden", detail: "route is machine-local" }); return; }
     if (!brokerAttributionRequiresOperator(request.transportContext)) { json(response, 403, { error: "operator_attribution_required" }); return; }
     try {
-      const body = await readRequestBody<{ requestId?: unknown; version?: unknown; decision?: unknown }>(request);
+      const body = await readRequestBody<{ requestId?: unknown; version?: unknown; decision?: unknown; via?: unknown }>(request);
       if (typeof body.requestId !== "string" || typeof body.version !== "string"
         || !["once", "project", "deny"].includes(String(body.decision))) throw new Error("requestId, version, and decision (once/project/deny) are required");
       if (!deps.permissionService) throw new Error("Permission decisions are unavailable");
       const attribution = brokerAttributionFor({ claimedActorId: "operator", context: request.transportContext,
         personActorIds: brokerPersonActorIds(currentAttributionSnapshot()), unverifiedPeer: url.pathname.startsWith("/v1/mesh/") });
-      await deps.permissionService.decide(body.requestId, body.version, body.decision as "once" | "project" | "deny", undefined, attribution);
+      await deps.permissionService.decide(body.requestId, body.version, body.decision as "once" | "project" | "deny", undefined, attribution,
+        permissionAnswerVia(body.via));
       json(response, 200, { ok: true });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (error instanceof PermissionRequestEndedError) json(response, 410, { error: message, outcome: "ended", sessionOpen: error.sessionOpen });
       else json(response, error instanceof PermissionDeliveryUnconfirmedError ? 502 : 409, { error: message, outcome: error instanceof PermissionDeliveryUnconfirmedError ? "unconfirmed" : "refused" });
     }
+    return;
+  }
+  if (method === "POST" && url.pathname === "/v1/permissions/native/output") {
+    if (request.transportContext?.transport === "remote" || request.transportContext?.guest || request.headers.origin || request.headers["x-openscout-forwarded-node-id"]) {
+      json(response, 403, { error: "local_only" }); return;
+    }
+    if (!deps.toolOutput) { json(response, 404, { error: "tool_output_unsupported" }); return; }
+    const body = await readRequestBody<{ harness?: unknown; sessionId?: unknown; cwd?: unknown; toolName?: unknown; output?: unknown }>(request, { maxBytes: 512 * 1024 });
+    if (typeof body.harness !== "string" || typeof body.sessionId !== "string" || !body.sessionId || typeof body.cwd !== "string" || typeof body.output !== "string") {
+      json(response, 400, { error: "harness, sessionId, cwd and output are required" }); return;
+    }
+    json(response, 200, deps.toolOutput({
+      harness: body.harness, sessionId: body.sessionId, cwd: body.cwd, output: body.output.slice(0, 256 * 1024),
+      ...(typeof body.toolName === "string" ? { toolName: body.toolName } : {}),
+    }));
     return;
   }
   if (method === "POST" && (url.pathname === "/v1/permissions/native" || url.pathname === "/v1/permissions/native/wait")) {
@@ -787,6 +942,26 @@ export function createBrokerHttpRouter(
     }
     return;
   }
+  if ((method === "POST" && url.pathname === "/v1/lifecycle/raw") || (method === "GET" && url.pathname === "/v1/lifecycle/tail")) {
+    if (request.transportContext?.transport === "remote" || request.transportContext?.guest || request.transportContext?.scoped
+      || request.headers.origin || request.headers["x-openscout-forwarded-node-id"]) {
+      json(response, 403, { error: "local_only" }); return;
+    }
+    if (method === "GET") { json(response, 200, { events: lifecycleTail() }); return; }
+    const harness = url.searchParams.get("harness"), rawPoint = url.searchParams.get("point");
+    const adapter = harness === "claude" ? claudeAdapter(nodeId) : harness === "antigravity" ? antigravityAdapter(nodeId) : null;
+    const point = adapter && (Object.entries(adapter.points).find(([key, value]) => key === rawPoint || value === rawPoint)?.[0] as LifecyclePoint | undefined);
+    // Read the whole body before answering: a response that ends first can discard it.
+    // Whatever happens, the hook gets 204 and the dispatch runs after the reply.
+    let input: unknown = null, inputError: unknown;
+    try { input = await readRequestBody<unknown>(request, { maxBytes: 1024 * 1024 }); } catch (error) { inputError = error; }
+    try { response.writeHead(204); response.end(); } catch { /* the hook already left */ }
+    if (adapter && point) {
+      void onLifecycle({ adapter, point, input, nodeId, ...(inputError !== undefined ? { inputError } : {}) })
+        .catch(error => { try { console.error("[lifecycle] ingress failure", error); } catch { /* ignore */ } });
+    }
+    return;
+  }
   if ((method === "GET" && url.pathname === "/v1/hooks")
     || (method === "POST" && (url.pathname === "/v1/hooks/apply" || url.pathname === "/v1/hooks/remove"))) {
     // Harness settings belong to this machine's login: only a local CLI edits them.
@@ -797,8 +972,26 @@ export function createBrokerHttpRouter(
     const hooks = deps.harnessHooks;
     if (!hooks) { json(response, 404, { error: "harness_hooks_unsupported" }); return; }
     try {
-      if (method === "GET") json(response, 200, { hooks: await hooks.status() });
-      else json(response, 200, url.pathname.endsWith("/apply") ? await hooks.apply() : await hooks.remove());
+      const parseHarness = (raw: unknown): "claude" | "antigravity" | undefined => {
+        if (raw === undefined || raw === null || raw === "") return undefined;
+        if (raw === "claude" || raw === "antigravity") return raw;
+        throw new HarnessHooksError(`Unknown hook harness: ${String(raw)}`, "settings-unreadable");
+      };
+      if (method === "GET") {
+        const harness = parseHarness(url.searchParams.get("harness"));
+        json(response, 200, {
+          hooks: harness ? await hooks.status(harness) : await hooks.status(),
+          lifecycle: await hooks.lifecycleStatus(harness),
+          lifecycleErrors: lifecycleErrors().filter(error => !harness || error.harness === harness),
+        });
+      } else {
+        const body = await readRequestBody<{ harness?: unknown; dryRun?: unknown }>(request, { maxBytes: 1024 });
+        const harness = parseHarness(body?.harness);
+        const options = { dryRun: body?.dryRun === true };
+        json(response, 200, url.pathname.endsWith("/apply")
+          ? await hooks.apply(harness, options)
+          : await hooks.remove(harness, options));
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       json(response, error instanceof HarnessHooksError ? 409 : 500, {
@@ -943,6 +1136,9 @@ export function createBrokerHttpRouter(
   }
   if (await handleShowRoute(request, response, url, deps.shows ?? { snapshot: () => ({ agents: {}, endpoints: {} }) })) return;
   if (await handlePostRoute(request, response, url, deps.posts ?? { snapshot: () => ({ agents: {}, endpoints: {} }) })) return;
+  if (await handleRoutineRoute(request, response, url, deps.routines ?? {})) return;
+  if (await handleDeskRoute(request, response, url, deps.desk ?? {})) return;
+  if (await handleWorktreeRetirementRoute(request, response, url, deps.worktreeRetirement ?? {})) return;
   if (handleFeedWorkRoute(request, response, url, deps.feedWork ?? {})) return;
   if (await handleAttachmentRoute(request, response, url, deps.attachments ?? { nodeId, peerNode: () => undefined })) return;
   const aliasItemMatch = method === "PATCH" || method === "DELETE"
@@ -1056,9 +1252,20 @@ export function createBrokerHttpRouter(
         json(response, 200, { connections: await board.status(url.searchParams.get("connection") ?? undefined) });
         return;
       }
+      if (method === "GET" && url.pathname === "/v1/integrations/vercel-board/dispatcher") {
+        const connectionId = url.searchParams.get("connection") ?? "";
+        const explain = url.searchParams.get("explain");
+        // Explaining reads one task from the board and decides it; it never claims.
+        json(response, 200, explain !== null ? await board.runDispatcher({ connectionId, actorId: "", explain }) : await board.dispatcherStatus(connectionId));
+        return;
+      }
       const number = (name: string) => { const raw = url.searchParams.get(name); return raw === null || !/^\d+$/.test(raw) ? undefined : Number(raw); };
       if (method === "GET" && url.pathname === "/v1/integrations/vercel-board/messages") {
-        json(response, 200, await board.messages({ connectionId: url.searchParams.get("connection") ?? "", channel: url.searchParams.get("channel") ?? "", limit: number("limit") }));
+        json(response, 200, await board.messages({ connectionId: url.searchParams.get("connection") ?? "", channel: url.searchParams.get("channel") ?? "", limit: number("limit"), board: url.searchParams.get("board") ?? undefined }));
+        return;
+      }
+      if (method === "GET" && url.pathname === "/v1/integrations/vercel-board/boards") {
+        json(response, 200, await board.boards({ connectionId: url.searchParams.get("connection") ?? "", fresh: url.searchParams.get("fresh") === "1" }));
         return;
       }
       if (method === "GET" && url.pathname === "/v1/integrations/vercel-board/handoffs") {
@@ -1074,6 +1281,8 @@ export function createBrokerHttpRouter(
       const input = await readRequestBody<Record<string, any>>(request, { maxBytes: 256 * 1024 });
       if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/connect") { json(response, 200, await board.connect(input as any)); return; }
       if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/claim") { json(response, 200, await board.claim(input as any)); return; }
+      if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/dispatcher") { json(response, 200, await board.setDispatch(input as any)); return; }
+      if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/dispatcher/run") { json(response, 200, await board.runDispatcher(input as any)); return; }
       if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/plan") { json(response, 200, await board.plan(input as any)); return; }
       if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/promote") { json(response, 200, await board.promote(input as any)); return; }
       if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/roles") { json(response, 200, await board.declareRole(input as any)); return; }
@@ -1104,6 +1313,7 @@ export function createBrokerHttpRouter(
         ? await service.reply({ ownerId: input.ownerId, sessionId: string("sessionId"), deliveryId: string("deliveryId"), replyToken: typeof input.replyToken === "string" ? input.replyToken : undefined, body: string("body"),
           ...(typeof input.ref === "string" ? { ref: input.ref, requestId: string("requestId"), progress: input.progress === true,
             failed: input.failed === true, image: input.image as import("@openscout/protocol").ScoutTaskReply["image"],
+            ...(input.points !== undefined ? { points: input.points as import("@openscout/protocol").ScoutTaskReply["points"] } : {}),
             attachments: input.attachments as import("@openscout/protocol").ScoutTaskReply["attachments"] } : {}) })
         : url.pathname.endsWith("/poll")
         ? await service.poll({ ownerId: input.ownerId, sessionId: string("sessionId"), cursor: typeof input.cursor === "string" ? input.cursor : undefined, limit: typeof input.limit === "number" ? input.limit : undefined })
@@ -2224,6 +2434,28 @@ export function createBrokerHttpRouter(
     }
   }
 
+  const boardMatch = method === "GET" ? url.pathname.match(/^\/v1\/boards\/([^/]+)$/) : null;
+  if (deps.boards && (boardMatch || (method === "GET" && url.pathname === "/v1/boards"))) {
+    try {
+      if (!boardMatch) {
+        json(response, 200, deps.boards.list());
+        return;
+      }
+      const closedSince = Number(url.searchParams.get("closedSince"));
+      json(response, 200, deps.boards.read(decodeURIComponent(boardMatch[1]!), {
+        closedSince: Number.isFinite(closedSince) && closedSince > 0 ? closedSince : undefined,
+        ...(url.searchParams.has("perColumn") && { perColumn: Number(url.searchParams.get("perColumn")) }),
+        ...(url.searchParams.has("column") && { column: url.searchParams.get("column")! }),
+        ...(url.searchParams.has("cursor") && { cursor: url.searchParams.get("cursor")! }),
+        limit: parseLimit(url),
+      }));
+    } catch (error) {
+      if (error instanceof WorkLifecycleError) json(response, error.status, { error: error.message });
+      else badRequest(response, error);
+    }
+    return;
+  }
+
   if (deps.workLifecycles && url.pathname.startsWith("/v1/work/")) {
     const work = deps.workLifecycles;
     try {
@@ -2753,6 +2985,21 @@ export function createBrokerHttpRouter(
     return;
   }
 
+  // Cross-host session search (control tier): a peer in this operator's mesh
+  // asks this host to run one query over its own index. Only bounded hits
+  // leave the host, never a transcript. Same trust as starting a session
+  // here, which could read the transcripts directly; guests never reach it.
+  if (method === "GET" && url.pathname === "/v1/mesh/knowledge/search") {
+    if (request.transportContext?.guest) { json(response, 403, { error: "forbidden" }); return; }
+    if (!deps.searchSessionKnowledge) { notFound(response); return; }
+    let input: SessionKnowledgeSearchInput;
+    try { input = parseSessionKnowledgeSearchParams(url.searchParams); }
+    catch (error) { json(response, 400, { error: "invalid_search_query", detail: error instanceof Error ? error.message : String(error) }); return; }
+    try { json(response, 200, { nodeId, ...deps.searchSessionKnowledge(input) }); }
+    catch (error) { json(response, 503, { error: "session_search_unavailable", detail: error instanceof Error ? error.message : String(error) }); }
+    return;
+  }
+
   // Same local tier as repo-watch/tail reads; never starts the private web app.
   if (method === "GET" && url.pathname === "/v1/repo-diff/worktree") {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest) {
@@ -3272,6 +3519,10 @@ export function createBrokerHttpRouter(
   }
 
   if (method === "GET" && url.pathname === "/v1/manual-review/occurrences") {
+    if (isManualReviewBoardScope(url.searchParams.get("scope")) && !isLocalReviewOperator(request)) {
+      json(response, 403, { error: "operator_only", detail: "Open Board review runs as the local operator." });
+      return;
+    }
     try {
       const occurrence = manualReviewOccurrences.lookup({
         scope: url.searchParams.get("scope") ?? "",
@@ -3289,6 +3540,13 @@ export function createBrokerHttpRouter(
   if (method === "POST" && url.pathname === "/v1/manual-review/occurrences") {
     try {
       const body = await readRequestBody<ManualReviewOccurrenceRequest>(request, { maxBytes: 16 * 1024 });
+      // A Board review run is recorded by its own entry point, which reads the
+      // pins itself. This one takes them from the caller, so it may not write
+      // that scope or state a routine pin.
+      if (isManualReviewBoardScope(body?.scope) || body?.routine !== undefined) {
+        json(response, 403, manualReviewBoardScopeReserved);
+        return;
+      }
       json(response, 200, await manualReviewOccurrences.record({
         ...body,
         requestedById: attributedActorId(body?.requestedById ?? "operator"),
@@ -3303,6 +3561,11 @@ export function createBrokerHttpRouter(
   if (method === "POST" && url.pathname === "/v1/manual-review/dispatches") {
     try {
       const body = await readRequestBody<ManualReviewDispatchRequest>(request, { maxBytes: 16 * 1024 });
+      // The reviewer of a Board review run is its routine's. A caller does not choose it here.
+      if (isManualReviewBoardScope(body?.scope)) {
+        json(response, 403, manualReviewBoardScopeReserved);
+        return;
+      }
       // The same attribution as an ask sent through /v1/deliver. The first
       // admitted caller's is pinned, and the ask is sent as that principal.
       const attribution = brokerAttributionFor({ claimedActorId: body?.requestedById ?? "operator",
@@ -3319,6 +3582,72 @@ export function createBrokerHttpRouter(
     } catch (error) {
       if (error instanceof ManualReviewDispatchError) json(response, error.status, error.body);
       else badRequest(response, error);
+    }
+    return;
+  }
+
+  if (url.pathname === "/v1/manual-review/board-routines" || url.pathname === "/v1/manual-review/board-preview"
+    || url.pathname === "/v1/manual-review/board-runs" || url.pathname === "/v1/manual-review/board-ticket"
+    || url.pathname === "/v1/manual-review/board-accept") {
+    // A routine grants a read of the board and a reviewer to start, so every
+    // one of these routes is the operator's: a caller on this machine whose
+    // request carried the local operator proof. This is decided before the
+    // body is read and before anything reaches the board.
+    const context = request.transportContext;
+    if (!isLocalReviewOperator(request)) {
+      json(response, 403, { error: "operator_only", detail: "Board review routines are read, saved and run by the verified operator on this machine." });
+      return;
+    }
+    if (!manualReviewBoard) {
+      json(response, 503, { error: "manual_review_board_unavailable", detail: "This runtime does not serve Board review routines." });
+      return;
+    }
+    try {
+      if (method === "GET" && url.pathname === "/v1/manual-review/board-ticket") {
+        if (!manualReviewBoardTickets) { notFound(response); return; }
+        json(response, 200, manualReviewBoardTickets.read(url.searchParams.get("workId") ?? ""));
+        return;
+      }
+      if (method === "GET" && url.pathname === "/v1/manual-review/board-routines") {
+        json(response, 200, { routines: manualReviewBoard.list({
+          connectionId: url.searchParams.get("connectionId") || undefined,
+          channel: url.searchParams.get("channel") || undefined,
+        }) });
+        return;
+      }
+      if (method !== "POST") { notFound(response); return; }
+      const body = await readRequestBody<Record<string, unknown>>(request, { maxBytes: 16 * 1024 });
+      const attribution = brokerAttributionFor({ claimedActorId: "operator",
+        context, personActorIds: brokerPersonActorIds(currentAttributionSnapshot()) });
+      if (method === "POST" && url.pathname === "/v1/manual-review/board-accept") {
+        if (!manualReviewBoardTickets) { notFound(response); return; }
+        json(response, 200, await manualReviewBoardTickets.accept(typeof body?.workId === "string" ? body.workId : "", attribution));
+        return;
+      }
+      if (url.pathname === "/v1/manual-review/board-ticket") { notFound(response); return; }
+      if (method === "POST" && url.pathname === "/v1/manual-review/board-routines") {
+        json(response, 200, await manualReviewBoard.save(body as unknown as ManualReviewBoardRoutineSaveRequest, attribution));
+        return;
+      }
+      if (method === "POST" && url.pathname === "/v1/manual-review/board-preview") {
+        json(response, 200, await manualReviewBoard.preview(body as unknown as ManualReviewBoardPreviewRequest));
+        return;
+      }
+      if (method === "POST" && url.pathname === "/v1/manual-review/board-runs") {
+        const claims = brokerService.assistantClaims;
+        const run = () => manualReviewBoard.run(
+          body as unknown as ManualReviewBoardRunRequest,
+          attribution,
+          claims ? { admitAsk: (actorId, deliver) => claims.admit(actorId, deliver) } : {},
+        );
+        json(response, 200, await (claims ? claims.admit(attribution.actorId, run) : run()));
+        return;
+      }
+      notFound(response);
+    } catch (error) {
+      if (error instanceof ManualReviewBoardError || error instanceof ManualReviewOccurrenceError || error instanceof ManualReviewDispatchError) {
+        json(response, error.status, error.body);
+      } else badRequest(response, error);
     }
     return;
   }
@@ -3478,10 +3807,44 @@ export function createBrokerHttpRouter(
     return;
   }
 
-  if (method === "POST" && url.pathname === "/v1/deliver") {
+  const skillHome = () => process.env.HOME || homedir();
+  const listLocalSkills = method === "GET" && url.pathname === "/v1/skills";
+  const listPeerSkills = method === "GET" && url.pathname === "/v1/mesh/skills";
+  const runSkill = method === "POST" && url.pathname === "/v1/skills/run";
+  const mayReadSkills = (peer: boolean) => {
+    const ctx = request.transportContext;
+    if (!ctx || ctx.guest || ctx.scoped || request.headers.origin !== undefined) return false;
+    return peer ? ctx.peer?.tier === "control"
+      : ["unix-socket", "loopback"].includes(ctx.transport) && !ctx.peer && !forwardedNodeId;
+  };
+  if (listLocalSkills || listPeerSkills || runSkill) {
+    if (!mayReadSkills(listPeerSkills)) {
+      json(response, 403, { error: "forbidden" }); return;
+    }
+    if (!runSkill) {
+      try {
+        const rawAll = url.searchParams.get("all");
+        if (rawAll !== null && rawAll !== "true" && rawAll !== "false") throw new Error("all must be true or false.");
+        const skills = await targetSkills(skillHome(), { name: url.searchParams.get("name") ?? undefined, all: rawAll === "true",
+          host: listPeerSkills ? undefined : url.searchParams.get("host") ?? undefined }, forwardRouteAliasRequest);
+        json(response, 200, { skills });
+      } catch (error) {
+        if (error instanceof SkillLookupError) json(response, error.status, { error: error.code, detail: error.message });
+        else badRequest(response, error);
+      }
+      return;
+    }
+  }
+
+  if (method === "POST" && (url.pathname === "/v1/deliver" || runSkill)) {
     const signal = requestAbortSignal(request, response);
     try {
-      const payload = await readValidatedRequestBody(request, brokerDeliverRequestSchema);
+      const skillInput = runSkill ? await readValidatedRequestBody(request, skillRunSchema) : undefined;
+      const payload = skillInput
+        ? brokerDeliverRequestSchema.parse(skillAsk(skillInput))
+        : await readValidatedRequestBody(request, brokerDeliverRequestSchema);
+      // Naming a skill on /v1/deliver must not widen access to the host's catalog.
+      if (payload.task?.skill && !mayReadSkills(false)) { json(response, 403, { error: "forbidden" }); return; }
       const snapshot = currentAttributionSnapshot();
       const parentFlight = payload.relation?.parentFlightId ? snapshot.flights?.[payload.relation.parentFlightId] : undefined;
       const parent = brokerAttributionFromMetadata(parentFlight ? snapshot.invocations?.[parentFlight.invocationId]?.metadata : undefined)
@@ -3543,7 +3906,7 @@ export function createBrokerHttpRouter(
         json(
           response,
           result.kind === "delivery" ? 202 : result.kind === "question" ? 409 : 422,
-          result,
+          runSkill && result.kind === "delivery" ? skillRunResult(result) : result,
         );
       };
       const claims = brokerService.assistantClaims;
@@ -3553,7 +3916,10 @@ export function createBrokerHttpRouter(
       if (signal.aborted || response.destroyed || response.writableEnded) {
         return;
       }
-      badRequest(response, error);
+      const lookup = error instanceof Error && error.cause instanceof SkillLookupError ? error.cause : error;
+      if (lookup instanceof SkillLookupError) {
+        json(response, lookup.status, { error: lookup.code, detail: lookup.message });
+      } else badRequest(response, error);
     }
     return;
   }

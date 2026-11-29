@@ -3,11 +3,12 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { drainSharedMcpOptIn, readSharedMcpOptIn, writeSharedMcpOptIn } from "@openscout/runtime/shared-mcp";
+import { drainSharedMcpOptIn, readSharedMcpOptIn, writeSharedMcpOptIn } from "@openscout/runtime/extensions";
 
 import {
   enableSharedScoutMcp,
   installScoutMcpForHosts,
+  waitForSharedMcpServer,
   parseMcpInstallCommandOptions,
 } from "./mcp-install.ts";
 
@@ -48,6 +49,29 @@ describe("shared Scout MCP install", () => {
       { command: "/tmp/claude", args: ["mcp", "remove", "--scope", "user", "scout"] },
       { command: "/tmp/claude", args: ["mcp", "add", "--scope", "user", "--transport", "http", "scout", SHARED_URL] },
     ]);
+  });
+
+  test("preserves native Antigravity entries and only upserts Scout on request", () => {
+    const calls: string[][] = [];
+    let listing = "scout-alt stdio /somewhere";
+    const install = (force = false, dryRun = false) => installScoutMcpForHosts({
+      env: {}, hosts: ["antigravity"], force, dryRun,
+      resolveHostPath: () => "agy",
+      resolveLaunchCommand: () => ({ command: "/bin/scout", args: ["mcp"] }),
+      run: (_command, args) => {
+        calls.push(args);
+        return { status: 0, stdout: args[1] === "list" ? listing : "", stderr: "" };
+      },
+    })[0]?.status;
+    expect(install(false, true)).toBe("installed");
+    expect(calls).toEqual([["mcp", "list"]]);
+    expect(install()).toBe("installed");
+    expect(calls.at(-1)).toEqual(["mcp", "add", "--type", "stdio", "scout", "/bin/scout", "mcp"]);
+    listing = "scout   stdio   /custom/scout";
+    expect(install()).toBe("already_installed");
+    expect(calls.at(-1)).toEqual(["mcp", "list"]);
+    expect(install(true)).toBe("installed");
+    expect(calls.filter(args => args[1] === "remove")).toEqual([]);
   });
 
   test("adds without removing when a host has no scout entry", () => {
@@ -124,14 +148,21 @@ describe("shared Scout MCP install", () => {
     const dir = mkdtempSync(join(tmpdir(), "scout-shared-mcp-"));
     const calls: Call[] = [];
     const lines = await enableSharedScoutMcp(sharedInput(dir, calls, {
-      waitForServer: async (port) => {
+      ...parseMcpInstallCommandOptions(["--host", "claude", "--host", "codex", "--profile=work,git"], {}),
+      waitForServer: async (port, profile) => {
+        expect(profile).toBe("git,work");
+        expect(readSharedMcpOptIn(dir)?.profile).toBe(profile);
         expect(calls).toEqual([]);
         return port === 43115;
       },
     }));
     expect(readSharedMcpOptIn(dir)).toMatchObject({ port: 43115, url: SHARED_URL });
     expect(calls.filter((call) => call.args[1] === "add").length).toBe(2);
-    expect(lines[0]).toBe(`The shared Scout MCP server is on at ${SHARED_URL}, run by scout-base.`);
+    expect(lines[0]).toContain("profile: git,work");
+    await expect(enableSharedScoutMcp(sharedInput(dir, calls, {
+      profile: parseMcpInstallCommandOptions(["--host", "codex", "--profile=full"], {}).profile,
+    }))).rejects.toThrow("let the old sessions exit");
+    expect(readSharedMcpOptIn(dir)?.profile).toBe("git,work");
     expect(lines.at(-1)).toContain("New Codex and Claude Code sessions use it.");
   });
 
@@ -151,6 +182,14 @@ describe("shared Scout MCP install", () => {
   });
 });
 
+test("a shared install verifies the running profile, not just an answering port", async () => {
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ profile: "git" }) });
+  try {
+    expect(await waitForSharedMcpServer(server.port!, "git", 0)).toBe(true);
+    expect(await waitForSharedMcpServer(server.port!, "full", 0)).toBe(false);
+  } finally { server.stop(true); }
+});
+
 describe("parseMcpInstallCommandOptions", () => {
   test("parses repeated hosts and flags", () => {
     const options = parseMcpInstallCommandOptions(
@@ -167,10 +206,11 @@ describe("parseMcpInstallCommandOptions", () => {
     expect(parseMcpInstallCommandOptions(["--shared", "--host", "codex"], process.env).shared).toBe(true);
   });
 
-  test("accepts zed and rejects unknown hosts", () => {
+  test("accepts Antigravity and Zed and rejects unknown hosts", () => {
+    expect(parseMcpInstallCommandOptions(["--host", "antigravity"], process.env).hosts).toEqual(["antigravity"]);
     expect(parseMcpInstallCommandOptions(["--host", "zed"], process.env).hosts).toEqual(["zed"]);
     expect(() => parseMcpInstallCommandOptions(["--host", "vim"], process.env))
-      .toThrow("expected codex, claude, or zed");
+      .toThrow("expected codex, claude, zed, or antigravity");
   });
 });
 
@@ -220,9 +260,7 @@ describe("installScoutMcpForHosts", () => {
     ];
     const outcomes = installScoutMcpForHosts({
       env: process.env,
-      hosts: ["codex"],
-      force: true,
-      dryRun: false,
+      ...parseMcpInstallCommandOptions(["--host", "codex", "--force"], { OPENSCOUT_MCP_PROFILE: "full" }),
       resolveHostPath: () => "/tmp/codex",
       resolveLaunchCommand: () => ({
         command: "/tmp/scout",
@@ -244,7 +282,7 @@ describe("installScoutMcpForHosts", () => {
     expect(calls).toEqual([
       { command: "/tmp/codex", args: ["mcp", "get", "scout"] },
       { command: "/tmp/codex", args: ["mcp", "remove", "scout"] },
-      { command: "/tmp/codex", args: ["mcp", "add", "scout", "--", "/tmp/scout", "mcp"] },
+      { command: "/tmp/codex", args: ["mcp", "add", "scout", "--env", "OPENSCOUT_MCP_PROFILE=full", "--", "/tmp/scout", "mcp"] },
     ]);
   });
 
@@ -252,9 +290,7 @@ describe("installScoutMcpForHosts", () => {
     const calls: Array<{ command: string; args: string[] }> = [];
     const outcomes = installScoutMcpForHosts({
       env: process.env,
-      hosts: ["claude"],
-      force: false,
-      dryRun: true,
+      ...parseMcpInstallCommandOptions(["--host", "claude", "--dry-run", "--profile=git,chat"], {}),
       resolveHostPath: () => "/tmp/claude",
       resolveLaunchCommand: () => ({
         command: "/tmp/scout",
@@ -270,7 +306,7 @@ describe("installScoutMcpForHosts", () => {
       {
         host: "claude",
         status: "installed",
-        detail: "Would run: /tmp/claude mcp add --scope user scout -- /tmp/scout mcp",
+        detail: "Would run: /tmp/claude mcp add --scope user scout -- /tmp/scout mcp --profile chat,git",
       },
     ]);
     expect(calls).toEqual([

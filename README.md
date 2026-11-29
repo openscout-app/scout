@@ -124,6 +124,7 @@ work; wait on the same handle again. To use Codex instead, set
 | Request work and a reply | `scout ask --to <target> "<request>"` |
 | Send an update without requesting work | `scout ask --to <target> --fyi "<update>"` |
 | Start work in a project | `scout ask --project . --harness codex "<request>"` |
+| Start work by crew role | `scout ask --role worker "<request>"` |
 | Answer a task | `scout reply --ref <task> "<answer>"` |
 | Add context to unfinished work | `scout ask --ref <task> "<context>"` |
 | Continue an exact session | `scout ask --to session:<id> "<request>"` |
@@ -200,8 +201,8 @@ schemas. Tools include `ask` for tasks, `ask` with `fyi: true` for news, `reply`
 | [`@openscout/scout`](./packages/cli) | Installed CLI, bundled runtime, JSON output, and MCP server |
 
 Read each package's export map before importing a subpath. For example,
-`@openscout/runtime/broker-api` provides the runtime's HTTP client helpers;
-`@openscout/runtime/host-attention` provides host attention reads. The runtime
+`@openscout/runtime/client` provides the runtime's HTTP client helpers for Bun;
+`@openscout/runtime/daemon` provides host attention reads. The runtime
 is host-side code, not a browser library. Put it behind your own host service
 when building a browser interface. Start with the runtime guide's
 [in-memory example](./packages/runtime/README.md#quickstart-embed-the-in-memory-runtime)
@@ -286,6 +287,7 @@ and the [release guide](./docs/releases.md).
 - [Quickstart](./docs/quickstart.md)
 - [CLI guide](./packages/cli/README.md)
 - [Architecture](./docs/architecture.md) and [concepts](./docs/concepts.md)
+- [Crew roles](./docs/crew.md)
 - [Session search](./docs/session-search.md)
 - [Coding-agent collaboration](./docs/coding-agent-collaboration-2026.md)
 - [Public-source boundary](./docs/public-source-boundary.md)

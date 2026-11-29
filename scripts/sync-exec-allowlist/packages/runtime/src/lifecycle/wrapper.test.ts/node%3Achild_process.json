@@ -1,0 +1,7 @@
+{
+  "path": "packages/runtime/src/lifecycle/wrapper.test.ts",
+  "symbol": "node:child_process",
+  "category": "test",
+  "reason": "exercise the installed shell wrapper against a temporary socket",
+  "owner": "tests"
+}

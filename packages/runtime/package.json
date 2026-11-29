@@ -1,6 +1,6 @@
 {
   "name": "@openscout/runtime",
-  "version": "0.5.4",
+  "version": "0.6.2",
   "description": "Local runtime foundation for the OpenScout control plane",
   "type": "module",
   "bin": {
@@ -12,6 +12,54 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "default": "./dist/index.js"
+    },
+    "./client": {
+      "bun": "./src/facades/client.ts",
+      "types": "./dist/facades/client.d.ts",
+      "import": "./dist/facades/client.js",
+      "default": "./dist/facades/client.js"
+    },
+    "./daemon": {
+      "bun": "./src/facades/daemon.ts",
+      "types": "./dist/facades/daemon.d.ts",
+      "import": "./dist/facades/daemon.js",
+      "default": "./dist/facades/daemon.js"
+    },
+    "./skills": {
+      "bun": "./src/skills.ts",
+      "types": "./dist/skills.d.ts",
+      "import": "./dist/skills.js",
+      "default": "./dist/skills.js"
+    },
+    "./config": {
+      "bun": "./src/facades/config.ts",
+      "types": "./dist/facades/config.d.ts",
+      "import": "./dist/facades/config.js",
+      "default": "./dist/facades/config.js"
+    },
+    "./harnesses": {
+      "bun": "./src/facades/harnesses.ts",
+      "types": "./dist/facades/harnesses.d.ts",
+      "import": "./dist/facades/harnesses.js",
+      "default": "./dist/facades/harnesses.js"
+    },
+    "./mesh": {
+      "bun": "./src/facades/mesh.ts",
+      "types": "./dist/facades/mesh.d.ts",
+      "import": "./dist/facades/mesh.js",
+      "default": "./dist/facades/mesh.js"
+    },
+    "./storage": {
+      "bun": "./src/facades/storage.ts",
+      "types": "./dist/facades/storage.d.ts",
+      "import": "./dist/facades/storage.js",
+      "default": "./dist/facades/storage.js"
+    },
+    "./extensions": {
+      "bun": "./src/facades/extensions.ts",
+      "types": "./dist/facades/extensions.d.ts",
+      "import": "./dist/facades/extensions.js",
+      "default": "./dist/facades/extensions.js"
     },
     "./inherited-descriptors": {
       "bun": "./src/inherited-descriptors.ts",
@@ -32,10 +80,10 @@
       "default": "./dist/repo-watch/index.js"
     },
     "./setup": {
-      "bun": "./src/setup.ts",
-      "types": "./dist/setup.d.ts",
-      "import": "./dist/setup.js",
-      "default": "./dist/setup.js"
+      "bun": "./src/facades/setup.ts",
+      "types": "./dist/facades/setup.d.ts",
+      "import": "./dist/facades/setup.js",
+      "default": "./dist/facades/setup.js"
     },
     "./onboarding": {
       "bun": "./src/onboarding.ts",
@@ -54,6 +102,12 @@
       "types": "./dist/local-agents.d.ts",
       "import": "./dist/local-agents.js",
       "default": "./dist/local-agents.js"
+    },
+    "./scoutbot-role": {
+      "bun": "./src/scoutbot-role.ts",
+      "types": "./dist/scoutbot-role.d.ts",
+      "import": "./dist/scoutbot-role.js",
+      "default": "./dist/scoutbot-role.js"
     },
     "./in-place": {
       "bun": "./src/in-place/index.ts",
@@ -79,17 +133,17 @@
       "import": "./dist/agent-workspace.js",
       "default": "./dist/agent-workspace.js"
     },
+    "./agent-workspace-retirement": {
+      "bun": "./src/agent-workspace-retirement.ts",
+      "types": "./dist/agent-workspace-retirement.d.ts",
+      "import": "./dist/agent-workspace-retirement.js",
+      "default": "./dist/agent-workspace-retirement.js"
+    },
     "./control-plane-agents": {
       "bun": "./src/control-plane-agents.ts",
       "types": "./dist/control-plane-agents.d.ts",
       "import": "./dist/control-plane-agents.js",
       "default": "./dist/control-plane-agents.js"
-    },
-    "./local-agent-template": {
-      "bun": "./src/local-agent-template.ts",
-      "types": "./dist/local-agent-template.d.ts",
-      "import": "./dist/local-agent-template.js",
-      "default": "./dist/local-agent-template.js"
     },
     "./broker-process-manager": {
       "bun": "./src/broker-process-manager.ts",
@@ -169,12 +223,6 @@
       "import": "./dist/dist-access.js",
       "default": "./dist/dist-access.js"
     },
-    "./solo-pro": {
-      "bun": "./src/solo-pro.ts",
-      "types": "./dist/solo-pro.d.ts",
-      "import": "./dist/solo-pro.js",
-      "default": "./dist/solo-pro.js"
-    },
     "./web-full-client": {
       "bun": "./src/web-full-client.ts",
       "types": "./dist/web-full-client.d.ts",
@@ -186,12 +234,6 @@
       "types": "./dist/instance.d.ts",
       "import": "./dist/instance.js",
       "default": "./dist/instance.js"
-    },
-    "./instance-bootstrap": {
-      "bun": "./src/instance-bootstrap.ts",
-      "types": "./dist/instance-bootstrap.d.ts",
-      "import": "./dist/instance-bootstrap.js",
-      "default": "./dist/instance-bootstrap.js"
     },
     "./instance-checkout-bootstrap": {
       "bun": "./src/instance-checkout-bootstrap.ts",
@@ -205,17 +247,17 @@
       "import": "./dist/shared-mcp.js",
       "default": "./dist/shared-mcp.js"
     },
+    "./hub": {
+      "bun": "./src/hub/index.ts",
+      "types": "./dist/hub/index.d.ts",
+      "import": "./dist/hub/index.js",
+      "default": "./dist/hub/index.js"
+    },
     "./support-paths": {
       "bun": "./src/support-paths.ts",
       "types": "./dist/support-paths.d.ts",
       "import": "./dist/support-paths.js",
       "default": "./dist/support-paths.js"
-    },
-    "./memory-snapshot": {
-      "bun": "./src/memory-snapshot.ts",
-      "types": "./dist/memory-snapshot.d.ts",
-      "import": "./dist/memory-snapshot.js",
-      "default": "./dist/memory-snapshot.js"
     },
     "./pairing-security": {
       "bun": "./src/pairing-security/index.ts",
@@ -265,12 +307,6 @@
       "import": "./dist/pairing-supervisor.js",
       "default": "./dist/pairing-supervisor.js"
     },
-    "./runtime-adapters": {
-      "bun": "./src/runtime-adapters.ts",
-      "types": "./dist/runtime-adapters.d.ts",
-      "import": "./dist/runtime-adapters.js",
-      "default": "./dist/runtime-adapters.js"
-    },
     "./sqlite-adapter": {
       "bun": "./src/sqlite-adapter.ts",
       "types": "./dist/sqlite-adapter.d.ts",
@@ -283,23 +319,11 @@
       "import": "./dist/claude-stream-json.js",
       "default": "./dist/claude-stream-json.js"
     },
-    "./codex-app-server": {
-      "bun": "./src/codex-app-server.ts",
-      "types": "./dist/codex-app-server.d.ts",
-      "import": "./dist/codex-app-server.js",
-      "default": "./dist/codex-app-server.js"
-    },
     "./pi-rpc": {
       "bun": "./src/pi-rpc.ts",
       "types": "./dist/pi-rpc.d.ts",
       "import": "./dist/pi-rpc.js",
       "default": "./dist/pi-rpc.js"
-    },
-    "./scout-agent-cards": {
-      "bun": "./src/scout-agent-cards.ts",
-      "types": "./dist/scout-agent-cards.d.ts",
-      "import": "./dist/scout-agent-cards.js",
-      "default": "./dist/scout-agent-cards.js"
     },
     "./mesh/tailscale": {
       "bun": "./src/tailscale.ts",
@@ -330,6 +354,12 @@
       "types": "./dist/user-config-fields.d.ts",
       "import": "./dist/user-config-fields.js",
       "default": "./dist/user-config-fields.js"
+    },
+    "./crew": {
+      "bun": "./src/crew.ts",
+      "types": "./dist/crew.d.ts",
+      "import": "./dist/crew.js",
+      "default": "./dist/crew.js"
     },
     "./harness-model-preferences": {
       "bun": "./src/harness-model-preferences.ts",
@@ -372,6 +402,12 @@
       "types": "./dist/scout-home.d.ts",
       "import": "./dist/scout-home.js",
       "default": "./dist/scout-home.js"
+    },
+    "./home-migrate": {
+      "bun": "./src/home-migrate.ts",
+      "types": "./dist/home-migrate.d.ts",
+      "import": "./dist/home-migrate.js",
+      "default": "./dist/home-migrate.js"
     },
     "./mesh-bridge-config": {
       "bun": "./src/mesh-bridge-config.ts",
@@ -452,10 +488,10 @@
       "default": "./dist/conversations/legacy-ids.js"
     },
     "./routing": {
-      "bun": "./src/routing/index.ts",
-      "types": "./dist/routing/index.d.ts",
-      "import": "./dist/routing/index.js",
-      "default": "./dist/routing/index.js"
+      "bun": "./src/facades/routing.ts",
+      "types": "./dist/facades/routing.d.ts",
+      "import": "./dist/facades/routing.js",
+      "default": "./dist/facades/routing.js"
     },
     "./knowledge": {
       "bun": "./src/knowledge/index.ts",
@@ -536,12 +572,6 @@
       "import": "./dist/mcp-event-webhook.js",
       "default": "./dist/mcp-event-webhook.js"
     },
-    "./lan-network": {
-      "bun": "./src/lan-network.ts",
-      "types": "./dist/lan-network.d.ts",
-      "import": "./dist/lan-network.js",
-      "default": "./dist/lan-network.js"
-    },
     "./scout-extensions": {
       "bun": "./src/scout-extensions.ts",
       "types": "./dist/scout-extensions.d.ts",
@@ -608,13 +638,14 @@
   ],
   "scripts": {
     "build": "bun run --cwd ../agent-sessions build && rm -rf dist && node_modules/.bin/tsc -p tsconfig.json && node scripts/stage-extension-channel.mjs",
-    "broker": "node ./bin/openscout-runtime.mjs broker",
+    "broker": "bun ./bin/openscout-runtime.mjs broker",
     "service": "node ./bin/openscout-runtime.mjs service",
     "discover": "node ./bin/openscout-runtime.mjs discover",
     "db:generate": "bunx drizzle-kit generate --config drizzle.config.ts",
     "db:migrate": "bun ./src/drizzle-migrate.ts",
     "check": "bun run --cwd ../agent-sessions build && tsc --noEmit -p tsconfig.json",
-    "test": "bun test ./src --path-ignore-patterns='**/*live.test.ts'",
+    "test": "bun test ./src --path-ignore-patterns='**/*live.test.ts' && bun run test:mesh-facade:node",
+    "test:mesh-facade:node": "bun run --cwd ../protocol build && bun run build && node --test scripts/mesh-facade-import.test.mjs",
     "test:conformance": "OPENSCOUT_CONFORMANCE=1 bun test src/system-probes.test.ts --test-name-pattern='scoutd conformance diff harness'",
     "test:scenarios": "bun test src/scenario-suite.test.ts",
     "test:live:jetstream": "bun test src/jetstream/*live.test.ts",
@@ -627,6 +658,7 @@
     "postpublish": "node ../../scripts/restore-publish-manifest.mjs ."
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "1.6.0",
     "@jitl/quickjs-singlefile-mjs-release-sync": "0.32.0",
     "@nats-io/jetstream": "3.4.0",
     "@nats-io/transport-node": "3.4.0",
@@ -640,12 +672,14 @@
     "bonjour-service": "^1.4.4",
     "drizzle-orm": "^0.45.2",
     "ipaddr.js": "2.2.0",
+    "jsonc-parser": "3.3.1",
     "protobufjs": "7.6.6",
     "quickjs-emscripten-core": "0.32.0",
     "smol-toml": "^1.6.1",
     "standardwebhooks": "1.0.0",
     "varlock": "^1.16.0",
     "ws": "^8.18.3",
+    "yaml": "2.9.1",
     "zod": "^4.3.6"
   },
   "devDependencies": {

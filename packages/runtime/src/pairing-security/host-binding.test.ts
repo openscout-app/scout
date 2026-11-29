@@ -80,6 +80,42 @@ test("persistent file claims survive device renumbering and distinguish inode re
  const stat=lstatSync(dir());
  expect(persistentFileIdentity({...stat,dev:stat.dev+1} as typeof stat)).toBe(persistentFileIdentity(stat));
  expect(persistentFileIdentity({...stat,birthtimeMs:stat.birthtimeMs+1} as typeof stat)).not.toBe(persistentFileIdentity(stat));
+ expect(persistentFileIdentity({...stat,birthtimeMs:0,ctimeMs:1_700_000_000_000} as typeof stat)).toBe(`${stat.ino}:1700000000000000`);
+});
+test("refreshLegacyAuthority upgrades a bound or APFS-renumbered dev:ino store to pure UUID host-store authority",()=>{
+ const path=dir(),h=host();
+ const legacy=new PairingTrustOwner(path);
+ legacy.mutate(0,"grant",{type:"grant",peer});
+ const boundLegacy=bound(path,h).bindToHost("initial-legacy",{quiescent:true});
+ expect(boundLegacy.authorityId).toMatch(/^[0-9]+:[0-9]+$/);
+
+ const refreshed=bound(path,h).refreshLegacyAuthority("hard-break-apfs",{quiescent:true});
+ expect(refreshed.authorityId).toMatch(/^host-store:[a-f0-9-]{36}$/);
+ expect(refreshed.authorityId).toBe(`host-store:${refreshed.storeId}`);
+ expect(readdirSync(path).filter(n=>n.startsWith("trusted-peers.owner."))).toEqual([]);
+ expect(bound(path,h).read()).toEqual({revision:0,peers:[peer]});
+ expect(bound(path,h).refreshLegacyAuthority("hard-break-apfs",{quiescent:true})).toEqual(refreshed);
+ // Subsequent mutations write owner generations under the pure UUID authority.
+ const secondPeer={publicKey:"b".repeat(64),pairedAt:"2026-01-02T00:00:00.000Z"};
+ bound(path,h).mutate(0,"grant-2",{type:"grant",peer:secondPeer});
+ const gen1=JSON.parse(readFileSync(join(path,"trusted-peers.owner.1.json"),"utf8")).generation;
+ expect(gen1.rootId).toBe(refreshed.authorityId);
+ expect(bound(path,h).read().peers).toEqual([peer,secondPeer]);
+});
+test("refreshLegacyAuthority recovers an unbound legacy store whose APFS st_dev changed while preserving inode check",()=>{
+ const path=dir(),h=host();
+ new PairingTrustOwner(path).mutate(0,"grant",{type:"grant",peer});
+ const genPath=join(path,"trusted-peers.owner.1.json");
+ const envelope=JSON.parse(readFileSync(genPath,"utf8"));
+ const [oldDev,ino]=envelope.generation.rootId.split(":");
+ envelope.generation.rootId=`${Number(oldDev)+1}:${ino}`;
+ const {createHash}=require("node:crypto") as typeof import("node:crypto");
+ envelope.sha256=createHash("sha256").update(JSON.stringify(envelope.generation)).digest("hex");
+ writeFileSync(genPath,JSON.stringify(envelope),{mode:0o600});
+
+ const refreshed=bound(path,h).refreshLegacyAuthority("apfs-dev-renumber",{quiescent:true});
+ expect(refreshed.authorityId).toMatch(/^host-store:[a-f0-9-]{36}$/);
+ expect(bound(path,h).read()).toEqual({revision:0,peers:[peer]});
 });
 test("a host-bound store can cut over and resume v2 authority with the same binding",()=>{
  const path=dir(),h=host(),o=bound(path,h);const result=o.mutate(0,"grant",{type:"grant",peer});
@@ -97,6 +133,30 @@ test("authenticated interrupted binding publication completes without creating t
  expect(()=>bound(path,host()).read()).toThrow("host_identity_mismatch");expect(lstatSync(file).nlink).toBe(2);
  expect(bound(path,h).read()).toEqual({revision:1,peers:[peer]});expect(lstatSync(file).nlink).toBe(1);
  expect(readFileSync(join(path,"trusted-peers.owner.1.json"))).toEqual(journal);
+});
+
+test("explicit quiescent path rebind preserves host store identity and journal across directory moves",()=>{
+ const parent=dir(),oldPath=join(parent,"legacy-pairing"),newPath=join(parent,"unified-pairing");
+ mkdirSync(oldPath,{mode:0o700});
+ const h=host();
+ const legacy=new PairingTrustOwner(oldPath);
+ legacy.mutate(0,"grant",{type:"grant",peer});
+ const initial=bound(oldPath,h).bindToHost("initial-bind",{quiescent:true});
+ const journalBefore=readFileSync(join(oldPath,"trusted-peers.owner.1.json"));
+
+ renameSync(oldPath,newPath);
+ expect(()=>bound(newPath,h).read()).toThrow("host_binding_scope_mismatch");
+ expect(()=>bound(newPath,h).rebindHostPath("move-1",{quiescent:true,fromPath:join(parent,"wrong")})).toThrow("host_binding_scope_mismatch");
+ expect(()=>bound(newPath,host()).rebindHostPath("move-1",{quiescent:true,fromPath:oldPath})).toThrow("host_identity_mismatch");
+
+ const rebound=bound(newPath,h).rebindHostPath("move-1",{quiescent:true,fromPath:oldPath});
+ expect(rebound.storeId).toBe(initial.storeId);
+ expect(rebound.authorityId).toBe(initial.authorityId);
+ expect(rebound.migrationId).toBe("move-1");
+ expect(bound(newPath,h).rebindHostPath("move-1",{quiescent:true,fromPath:oldPath})).toEqual(rebound);
+ expect(()=>bound(newPath,h).rebindHostPath("move-2",{quiescent:true,fromPath:oldPath})).toThrow("host_binding_conflict");
+ expect(bound(newPath,h).read()).toEqual({revision:1,peers:[peer]});
+ expect(readFileSync(join(newPath,"trusted-peers.owner.1.json"))).toEqual(journalBefore);
 });
 
 test("a signing failure or orphan stage cannot publish an unbound generation",()=>{

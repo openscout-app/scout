@@ -226,6 +226,32 @@ describe("runtime execution contracts", () => {
     })).toThrow("cannot encode effort without a model");
   });
 
+  test("Antigravity accepts account-provided model IDs and keeps the native default when omitted", () => {
+    expect(SCOUT_LAUNCHABLE_HARNESSES).toContain("antigravity");
+    expect(parseScoutRuntimeSpec("antigravity")).toEqual({
+      ok: true,
+      value: { harness: "antigravity" },
+    });
+    expect(parseScoutRuntimeSpec("antigravity/gemini-fixture")).toEqual({
+      ok: true,
+      value: { harness: "antigravity", model: "gemini-fixture" },
+    });
+    expect(isModelSelectableHarness("antigravity")).toBe(true);
+    expect(parseScoutRuntimeSpec("antigravity")).toEqual({ ok: true, value: { harness: "antigravity" } });
+    for (const [model, effort] of [
+      ["gemini-4-neon", "high"], ["gemini-4-neon", "xhigh"], ["gemini-4-carbon", "high"],
+      ["gemini-4-hydrogen", "medium"], ["custom-model", "low"], ["custom-model", "max"],
+    ]) {
+      const tuple = { harness: "antigravity", model, reasoningEffort: effort };
+      expect(parseScoutRuntimeSpec(`antigravity/${model}/${effort}`)).toEqual({ ok: true, value: tuple });
+      expect(validateScoutRuntimeTuple(tuple)).toEqual([]);
+    }
+    expect(validateScoutRuntimeTuple({ harness: "antigravity", reasoningEffort: "ultra" })[0]?.code)
+      .toBe("reasoning_effort_harness_mismatch");
+    expect(scoutRuntimeDefaultModel("antigravity")).toBeNull();
+    expect(scoutRuntimeDefaultReasoningEffort("antigravity")).toBeNull();
+  });
+
   test("devin with a catalog model passes model selectability", () => {
     const model = SCOUT_RUNTIME_CATALOG.harnesses
       .find((entry) => entry.id === "devin")!

@@ -66,6 +66,13 @@ export type MobilePushAlert = {
   body: string;
   sound?: string | null;
   urgency?: "interrupt" | "badge" | "silent";
+  /**
+   * "alert" (default) posts a user-visible notification; "background" sends a
+   * silent APNs push (`apns-push-type: background`, `content-available: 1`)
+   * with no banner so paired devices reconcile state or clear settled items.
+   */
+  delivery?: "alert" | "background";
+  collapseId?: string | null;
   threadId?: string | null;
   payload?: Record<string, unknown>;
   /**
@@ -334,6 +341,8 @@ async function broadcastPushRelayAlert(alert: MobilePushAlert): Promise<MobilePu
     itemId,
     kind: opaquePayload.kind,
     urgency: alert.urgency ?? (alert.sound ? "interrupt" : "silent"),
+    ...(alert.delivery ? { delivery: alert.delivery } : {}),
+    ...(alert.collapseId ? { collapseId: alert.collapseId } : {}),
     payload: {
       destination: "inbox",
       ...opaquePayload,
@@ -735,18 +744,21 @@ async function sendApnsAlertToRegistration(
     ? "https://api.push.apple.com"
     : "https://api.sandbox.push.apple.com";
   const jwt = apnsJwt(credentials);
+  const isBackground = alert.delivery === "background";
   const payload = JSON.stringify({
-    aps: {
-      alert: {
-        title: alert.title,
-        body: alert.body,
+    aps: isBackground
+      ? { "content-available": 1 }
+      : {
+        alert: {
+          title: alert.title,
+          body: alert.body,
+        },
+        ...(alert.sound ? { sound: alert.sound } : {}),
+        ...(alert.threadId ? { "thread-id": alert.threadId } : {}),
+        ...(sealed && alert.notification
+          ? { "mutable-content": 1, category: agentNotificationCategory(alert.notification) }
+          : {}),
       },
-      ...(alert.sound ? { sound: alert.sound } : {}),
-      ...(alert.threadId ? { "thread-id": alert.threadId } : {}),
-      ...(sealed && alert.notification
-        ? { "mutable-content": 1, category: agentNotificationCategory(alert.notification) }
-        : {}),
-    },
     ...(alert.payload || sealed ? { scout: { ...alert.payload, ...(sealed ? { sealed } : {}) } } : {}),
   });
 
@@ -760,8 +772,9 @@ async function sendApnsAlertToRegistration(
       ":path": `/3/device/${registration.pushToken}`,
       authorization: `bearer ${jwt}`,
       "apns-topic": registration.appBundleId,
-      "apns-push-type": "alert",
-      "apns-priority": alert.urgency === "silent" ? "5" : "10",
+      "apns-push-type": isBackground ? "background" : "alert",
+      "apns-priority": isBackground || alert.urgency === "silent" ? "5" : "10",
+      ...(alert.collapseId ? { "apns-collapse-id": alert.collapseId } : {}),
       "content-type": "application/json",
       "content-length": Buffer.byteLength(payload).toString(),
     });

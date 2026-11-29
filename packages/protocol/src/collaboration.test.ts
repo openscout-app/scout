@@ -20,7 +20,9 @@ import {
   type CollaborationRecord,
   type CollaborationEvent,
   type WorkItemRecord,
+  type WorkItemState,
   type QuestionRecord,
+  type QuestionState,
 } from "./collaboration.js";
 
 function makeExternalContext(): ExternalWorkContext {
@@ -40,65 +42,6 @@ function makeExternalContext(): ExternalWorkContext {
     },
   };
 }
-
-describe("external work context", () => {
-  test("preserves source workflow and review completion while human acceptance is pending", () => {
-    const work = makeWorkItem({
-      state: "review", requestedById: "operator", acceptanceState: "pending", externalContext: makeExternalContext(),
-    });
-    expect(validateCollaborationRecord(work)).toEqual([]);
-    expect(isCollaborationTerminalState(work)).toBe(false);
-    expect(work.externalContext?.workflow?.stages?.every((stage) => stage.state === "completed")).toBe(true);
-    expect(work.externalContext?.workflow?.humanAcceptance?.state).toBe("pending");
-    expect(JSON.parse(JSON.stringify(work)).externalContext).toEqual(work.externalContext);
-  });
-
-  test("keeps source state independent of Scout execution state and allows source-specific vocabulary", () => {
-    const context = makeExternalContext();
-    context.sourceState = "custom-column:blocked-for-design";
-    context.workflow!.stages![0]!.state = "provider-specific-failure";
-    expect(validateCollaborationRecord(makeWorkItem({ state: "working", externalContext: context }))).toEqual([]);
-  });
-
-  test("accepts minimal scoped source references and existing work without an external context", () => {
-    expect(validateExternalWorkContext({ source: { adapterId: "other", instanceId: "remote", workItemId: "1" }, observedAt: 0 })).toEqual([]);
-    expect(validateCollaborationRecord(makeWorkItem())).toEqual([]);
-  });
-
-  test("rejects malformed nested JSON without throwing", () => {
-    for (const context of [null, [], "context", { source: null, observedAt: "now", board: { column: [] }, workflow: { stages: [null], humanAcceptance: null } }]) {
-      expect(() => validateExternalWorkContext(context)).not.toThrow();
-      expect(validateExternalWorkContext(context).length).toBeGreaterThan(0);
-    }
-    const malformed = { source: { adapterId: 1, instanceId: "", workItemId: false }, observedAt: Number.NaN };
-    const work = makeWorkItem({ externalContext: malformed as unknown as ExternalWorkContext });
-    expect(validateCollaborationRecord(work)).toContain("externalContext.source.instanceId must be a non-empty string");
-  });
-
-  test("requires scoped identity and valid observation time", () => {
-    const context = makeExternalContext();
-    context.source.instanceId = " ";
-    context.observedAt = Number.POSITIVE_INFINITY;
-    expect(validateExternalWorkContext(context)).toEqual([
-      "externalContext.observedAt must be a non-negative finite timestamp",
-      "externalContext.source.instanceId must be a non-empty string",
-    ]);
-  });
-
-  test("rejects duplicate stages, dangling active stages, and invalid acceptance states", () => {
-    const context = makeExternalContext();
-    context.workflow!.stages![1]!.id = "implementation-1";
-    context.workflow!.humanAcceptance!.state = "complete" as never;
-    const errors = validateExternalWorkContext(context);
-    expect(errors).toContain("externalContext.workflow.stages[1].id must be unique within the workflow");
-    expect(errors).toContain("externalContext.workflow.activeStageId must reference a supplied stage");
-    expect(errors).toContain("externalContext.workflow.humanAcceptance.state must be pending, accepted, rejected, or unknown");
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 
 function makeWorkItem(overrides: Partial<WorkItemRecord> = {}): WorkItemRecord {
   return {
@@ -143,589 +86,228 @@ function makeCollabEvent(overrides: Partial<CollaborationEvent> = {}): Collabora
   };
 }
 
-// ---------------------------------------------------------------------------
-// isWorkItemTerminalState
-// ---------------------------------------------------------------------------
+describe("external work context", () => {
+  test("preserves source workflow, source-specific vocabulary, and minimal scoped references", () => {
+    const work = makeWorkItem({
+      state: "review", requestedById: "operator", acceptanceState: "pending", externalContext: makeExternalContext(),
+    });
+    expect(validateCollaborationRecord(work)).toEqual([]);
+    expect(isCollaborationTerminalState(work)).toBe(false);
+    expect(work.externalContext?.workflow?.stages?.every((stage) => stage.state === "completed")).toBe(true);
+    expect(work.externalContext?.workflow?.humanAcceptance?.state).toBe("pending");
+    expect(JSON.parse(JSON.stringify(work)).externalContext).toEqual(work.externalContext);
 
-describe("isWorkItemTerminalState", () => {
-  test("returns true for done", () => {
-    expect(isWorkItemTerminalState("done")).toBe(true);
+    const custom = makeExternalContext();
+    custom.sourceState = "custom-column:blocked-for-design";
+    custom.workflow!.stages![0]!.state = "provider-specific-failure";
+    expect(validateCollaborationRecord(makeWorkItem({ state: "working", externalContext: custom }))).toEqual([]);
+
+    expect(validateExternalWorkContext({ source: { adapterId: "other", instanceId: "remote", workItemId: "1" }, observedAt: 0 })).toEqual([]);
+    expect(validateCollaborationRecord(makeWorkItem())).toEqual([]);
   });
 
-  test("returns true for cancelled", () => {
-    expect(isWorkItemTerminalState("cancelled")).toBe(true);
-  });
+  test("rejects malformed JSON, missing scoped identity, duplicate stages, and invalid acceptance without throwing", () => {
+    for (const context of [null, [], "context", { source: null, observedAt: "now", board: { column: [] }, workflow: { stages: [null], humanAcceptance: null } }]) {
+      expect(() => validateExternalWorkContext(context)).not.toThrow();
+      expect(validateExternalWorkContext(context).length).toBeGreaterThan(0);
+    }
+    const malformed = { source: { adapterId: 1, instanceId: "", workItemId: false }, observedAt: Number.NaN };
+    expect(validateCollaborationRecord(makeWorkItem({ externalContext: malformed as unknown as ExternalWorkContext })))
+      .toContain("externalContext.source.instanceId must be a non-empty string");
 
-  test("returns false for non-terminal states", () => {
-    expect(isWorkItemTerminalState("open")).toBe(false);
-    expect(isWorkItemTerminalState("working")).toBe(false);
-    expect(isWorkItemTerminalState("waiting")).toBe(false);
-    expect(isWorkItemTerminalState("review")).toBe(false);
-  });
-});
+    const badIdentity = makeExternalContext();
+    badIdentity.source.instanceId = " ";
+    badIdentity.observedAt = Number.POSITIVE_INFINITY;
+    expect(validateExternalWorkContext(badIdentity)).toEqual([
+      "externalContext.observedAt must be a non-negative finite timestamp",
+      "externalContext.source.instanceId must be a non-empty string",
+    ]);
 
-// ---------------------------------------------------------------------------
-// collaborationRequires* helpers
-// ---------------------------------------------------------------------------
-
-describe("collaborationRequiresOwner", () => {
-  test("requires owner for non-terminal work_item", () => {
-    expect(collaborationRequiresOwner(makeWorkItem({ state: "open" }))).toBe(true);
-    expect(collaborationRequiresOwner(makeWorkItem({ state: "working" }))).toBe(true);
-  });
-
-  test("does not require owner for terminal work_item", () => {
-    expect(collaborationRequiresOwner(makeWorkItem({ state: "done" }))).toBe(false);
-    expect(collaborationRequiresOwner(makeWorkItem({ state: "cancelled" }))).toBe(false);
-  });
-});
-
-describe("collaborationRequiresNextMoveOwner", () => {
-  test("requires nextMoveOwnerId for non-terminal", () => {
-    expect(collaborationRequiresNextMoveOwner(makeWorkItem({ state: "review" }))).toBe(true);
-  });
-
-  test("does not require nextMoveOwnerId for terminal", () => {
-    expect(collaborationRequiresNextMoveOwner(makeWorkItem({ state: "done" }))).toBe(false);
-  });
-});
-
-describe("collaborationRequiresWaitingOn", () => {
-  test("returns true only when state is waiting", () => {
-    expect(collaborationRequiresWaitingOn(makeWorkItem({ state: "waiting" }))).toBe(true);
-    expect(collaborationRequiresWaitingOn(makeWorkItem({ state: "open" }))).toBe(false);
+    const badWorkflow = makeExternalContext();
+    badWorkflow.workflow!.stages![1]!.id = "implementation-1";
+    badWorkflow.workflow!.humanAcceptance!.state = "complete" as never;
+    const errors = validateExternalWorkContext(badWorkflow);
+    expect(errors).toContain("externalContext.workflow.stages[1].id must be unique within the workflow");
+    expect(errors).toContain("externalContext.workflow.activeStageId must reference a supplied stage");
+    expect(errors).toContain("externalContext.workflow.humanAcceptance.state must be pending, accepted, rejected, or unknown");
   });
 });
 
-describe("collaborationRequiresAcceptance", () => {
-  test("returns false when acceptanceState is none", () => {
+describe("state invariants (exhaustive tables)", () => {
+  test("work-item states satisfy terminal, owner, nextMoveOwner, and waitingOn invariants", () => {
+    const WORK_ITEM_INVARIANTS: Record<WorkItemState, {
+      terminal: boolean;
+      owner: boolean;
+      nextMoveOwner: boolean;
+      waitingOn: boolean;
+    }> = {
+      open: { terminal: false, owner: true, nextMoveOwner: true, waitingOn: false },
+      working: { terminal: false, owner: true, nextMoveOwner: true, waitingOn: false },
+      waiting: { terminal: false, owner: true, nextMoveOwner: true, waitingOn: true },
+      review: { terminal: false, owner: true, nextMoveOwner: true, waitingOn: false },
+      done: { terminal: true, owner: false, nextMoveOwner: false, waitingOn: false },
+      cancelled: { terminal: true, owner: false, nextMoveOwner: false, waitingOn: false },
+    };
+
+    for (const [state, expected] of Object.entries(WORK_ITEM_INVARIANTS) as Array<[WorkItemState, typeof WORK_ITEM_INVARIANTS[WorkItemState]]>) {
+      const record = makeWorkItem({ state });
+      expect(isWorkItemTerminalState(state)).toBe(expected.terminal);
+      expect(isCollaborationTerminalState(record)).toBe(expected.terminal);
+      expect(collaborationRequiresOwner(record)).toBe(expected.owner);
+      expect(collaborationRequiresNextMoveOwner(record)).toBe(expected.nextMoveOwner);
+      expect(collaborationRequiresWaitingOn(record)).toBe(expected.waitingOn);
+    }
+  });
+
+  test("question states satisfy terminal, owner, nextMoveOwner, and waitingOn invariants", () => {
+    const QUESTION_INVARIANTS: Record<QuestionState, {
+      terminal: boolean;
+      owner: boolean;
+      nextMoveOwner: boolean;
+      waitingOn: boolean;
+    }> = {
+      open: { terminal: false, owner: false, nextMoveOwner: true, waitingOn: false },
+      answered: { terminal: false, owner: false, nextMoveOwner: true, waitingOn: false },
+      closed: { terminal: true, owner: false, nextMoveOwner: false, waitingOn: false },
+      declined: { terminal: true, owner: false, nextMoveOwner: false, waitingOn: false },
+    };
+
+    for (const [state, expected] of Object.entries(QUESTION_INVARIANTS) as Array<[QuestionState, typeof QUESTION_INVARIANTS[QuestionState]]>) {
+      const record = makeQuestion({ state, ...(state === "answered" ? { answer: "yes" } : {}) });
+      expect(isQuestionTerminalState(state)).toBe(expected.terminal);
+      expect(isCollaborationTerminalState(record)).toBe(expected.terminal);
+      expect(collaborationRequiresOwner(record)).toBe(expected.owner);
+      expect(collaborationRequiresNextMoveOwner(record)).toBe(expected.nextMoveOwner);
+      expect(collaborationRequiresWaitingOn(record)).toBe(expected.waitingOn);
+    }
+  });
+
+  test("collaborationRequiresAcceptance checks requestedById on work items and askedById on questions", () => {
     expect(collaborationRequiresAcceptance(makeWorkItem({ acceptanceState: "none" }))).toBe(false);
-  });
+    expect(collaborationRequiresAcceptance(makeWorkItem({ acceptanceState: "pending", requestedById: "actor-2" }))).toBe(true);
+    expect(collaborationRequiresAcceptance(makeWorkItem({ acceptanceState: "pending", requestedById: undefined }))).toBe(false);
 
-  test("returns true when acceptanceState is pending and requestedById is set", () => {
-    expect(
-      collaborationRequiresAcceptance(
-        makeWorkItem({ acceptanceState: "pending", requestedById: "actor-2" }),
-      ),
-    ).toBe(true);
-  });
-
-  test("returns false when acceptanceState is pending but no requestedById", () => {
-    expect(
-      collaborationRequiresAcceptance(
-        makeWorkItem({ acceptanceState: "pending", requestedById: undefined }),
-      ),
-    ).toBe(false);
+    expect(collaborationRequiresAcceptance(makeQuestion({ acceptanceState: "none" }))).toBe(false);
+    expect(collaborationRequiresAcceptance(makeQuestion({ acceptanceState: "pending", askedById: "actor-2" }))).toBe(true);
+    expect(collaborationRequiresAcceptance(makeQuestion({ acceptanceState: "pending", askedById: undefined }))).toBe(false);
   });
 });
 
-// ---------------------------------------------------------------------------
-// validateCollaborationRecord
-// ---------------------------------------------------------------------------
-
-describe("validateCollaborationRecord — valid record", () => {
-  test("passes with a minimal valid work item", () => {
-    const errors = validateCollaborationRecord(makeWorkItem());
-    expect(errors).toEqual([]);
-  });
-
-  test("passes for terminal state without ownerId or nextMoveOwnerId", () => {
-    const errors = validateCollaborationRecord(
-      makeWorkItem({
-        state: "done",
-        ownerId: undefined,
-        nextMoveOwnerId: undefined,
-      }),
-    );
-    expect(errors).toEqual([]);
-  });
-});
-
-describe("validateCollaborationRecord — blank id", () => {
-  test("returns error when id is blank", () => {
-    const errors = validateCollaborationRecord(makeWorkItem({ id: "   " }));
-    expect(errors).toContain("collaboration record id is required");
-  });
-});
-
-describe("validateCollaborationRecord — blank title", () => {
-  test("returns error when title is blank", () => {
-    const errors = validateCollaborationRecord(makeWorkItem({ title: "" }));
-    expect(errors).toContain("collaboration title is required");
-  });
-});
-
-describe("validateCollaborationRecord — blank createdById", () => {
-  test("returns error when createdById is blank", () => {
-    const errors = validateCollaborationRecord(makeWorkItem({ createdById: " " }));
-    expect(errors).toContain("createdById is required");
-  });
-});
-
-describe("validateCollaborationRecord — parent self-reference", () => {
-  test("returns error when parentId === id", () => {
-    const errors = validateCollaborationRecord(makeWorkItem({ id: "wi-1", parentId: "wi-1" }));
-    expect(errors).toContain("parentId cannot reference the record itself");
-  });
-
-  test("passes when parentId is a different id", () => {
-    const errors = validateCollaborationRecord(makeWorkItem({ id: "wi-1", parentId: "wi-other" }));
-    expect(errors).not.toContain("parentId cannot reference the record itself");
-  });
-});
-
-describe("validateCollaborationRecord — createdAt > updatedAt", () => {
-  test("returns error when createdAt is after updatedAt", () => {
-    const errors = validateCollaborationRecord(
-      makeWorkItem({ createdAt: 1_700_000_002_000, updatedAt: 1_700_000_001_000 }),
-    );
-    expect(errors).toContain("updatedAt must be greater than or equal to createdAt");
-  });
-
-  test("passes when createdAt === updatedAt", () => {
-    const errors = validateCollaborationRecord(
-      makeWorkItem({ createdAt: 1_700_000_000_000, updatedAt: 1_700_000_000_000 }),
-    );
-    expect(errors).not.toContain("updatedAt must be greater than or equal to createdAt");
-  });
-});
-
-describe("validateCollaborationRecord — missing ownerId for non-terminal", () => {
-  test("returns error when non-terminal work item lacks ownerId", () => {
-    const errors = validateCollaborationRecord(
-      makeWorkItem({ state: "open", ownerId: undefined }),
-    );
-    expect(errors).toContain("non-terminal work items require ownerId");
-  });
-
-  test("passes for done state without ownerId", () => {
-    const errors = validateCollaborationRecord(
+describe("validateCollaborationRecord", () => {
+  test("accepts valid work items and questions across non-terminal, waiting, answered, and terminal states", () => {
+    const validRecords: CollaborationRecord[] = [
+      makeWorkItem(),
       makeWorkItem({ state: "done", ownerId: undefined, nextMoveOwnerId: undefined }),
-    );
-    expect(errors).not.toContain("non-terminal work items require ownerId");
-  });
-});
-
-describe("validateCollaborationRecord — missing nextMoveOwnerId for non-terminal", () => {
-  test("returns error when non-terminal record lacks nextMoveOwnerId", () => {
-    const errors = validateCollaborationRecord(
-      makeWorkItem({ state: "working", nextMoveOwnerId: undefined }),
-    );
-    expect(errors).toContain("non-terminal collaboration records require nextMoveOwnerId");
-  });
-});
-
-describe("validateCollaborationRecord — waiting without waitingOn", () => {
-  test("returns error when waiting work item lacks waitingOn", () => {
-    const errors = validateCollaborationRecord(
-      makeWorkItem({ state: "waiting", waitingOn: undefined }),
-    );
-    expect(errors).toContain("waiting work items require waitingOn");
-  });
-
-  test("passes when waiting work item has waitingOn", () => {
-    const errors = validateCollaborationRecord(
-      makeWorkItem({
-        state: "waiting",
-        waitingOn: { kind: "actor", label: "reviewer", targetId: "actor-2" },
-      }),
-    );
-    expect(errors).not.toContain("waiting work items require waitingOn");
-  });
-});
-
-describe("validateCollaborationRecord — waitingOn self-reference", () => {
-  test("returns error when waitingOn.targetId === record id", () => {
-    const errors = validateCollaborationRecord(
-      makeWorkItem({
-        id: "wi-1",
-        state: "waiting",
-        waitingOn: { kind: "work_item", label: "itself", targetId: "wi-1" },
-      }),
-    );
-    expect(errors).toContain("waitingOn.targetId cannot reference the work item itself");
-  });
-
-  test("passes when waitingOn.targetId is a different id", () => {
-    const errors = validateCollaborationRecord(
-      makeWorkItem({
-        id: "wi-1",
-        state: "waiting",
-        waitingOn: { kind: "work_item", label: "other", targetId: "wi-other" },
-      }),
-    );
-    expect(errors).not.toContain("waitingOn.targetId cannot reference the work item itself");
-  });
-});
-
-describe("validateCollaborationRecord — acceptance coherence", () => {
-  test("returns error when acceptanceState is non-none without requestedById", () => {
-    const errors = validateCollaborationRecord(
-      makeWorkItem({ acceptanceState: "pending", requestedById: undefined }),
-    );
-    expect(errors).toContain(
-      "acceptanceState requires the corresponding requester and reviewer identities",
-    );
-  });
-
-  test("passes when acceptanceState is pending and requestedById is set", () => {
-    const errors = validateCollaborationRecord(
+      makeWorkItem({ id: "wi-1", parentId: "wi-other" }),
+      makeWorkItem({ createdAt: 1_700_000_000_000, updatedAt: 1_700_000_000_000 }),
+      makeWorkItem({ state: "waiting", waitingOn: { kind: "actor", label: "reviewer", targetId: "actor-2" } }),
+      makeWorkItem({ id: "wi-1", state: "waiting", waitingOn: { kind: "work_item", label: "other", targetId: "wi-other" } }),
       makeWorkItem({ acceptanceState: "pending", requestedById: "actor-2" }),
-    );
-    expect(errors).not.toContain(
-      "acceptanceState requires the corresponding requester and reviewer identities",
-    );
+      makeWorkItem({ state: "working" }),
+      makeQuestion(),
+      makeQuestion({ state: "open", ownerId: undefined }),
+      makeQuestion({ state: "answered", answeredById: "actor-2", answer: "42" }),
+      makeQuestion({ state: "closed", nextMoveOwnerId: undefined }),
+    ];
+
+    for (const record of validRecords) {
+      expect(validateCollaborationRecord(record)).toEqual([]);
+      expect(() => assertValidCollaborationRecord(record)).not.toThrow();
+    }
+  });
+
+  test("rejects invalid work-item and question records with exact diagnostic messages", () => {
+    const invalidCases: Array<[string, CollaborationRecord, string]> = [
+      ["blank work-item id", makeWorkItem({ id: "   " }), "collaboration record id is required"],
+      ["blank question id", makeQuestion({ id: "  " }), "collaboration record id is required"],
+      ["blank title", makeWorkItem({ title: "" }), "collaboration title is required"],
+      ["blank createdById", makeWorkItem({ createdById: " " }), "createdById is required"],
+      ["parent self-reference", makeWorkItem({ id: "wi-1", parentId: "wi-1" }), "parentId cannot reference the record itself"],
+      ["createdAt > updatedAt", makeWorkItem({ createdAt: 1_700_000_002_000, updatedAt: 1_700_000_001_000 }), "updatedAt must be greater than or equal to createdAt"],
+      ["non-terminal work item missing ownerId", makeWorkItem({ state: "open", ownerId: undefined }), "non-terminal work items require ownerId"],
+      ["non-terminal work item missing nextMoveOwnerId", makeWorkItem({ state: "working", nextMoveOwnerId: undefined }), "non-terminal collaboration records require nextMoveOwnerId"],
+      ["non-terminal question missing nextMoveOwnerId", makeQuestion({ state: "open", nextMoveOwnerId: undefined }), "non-terminal collaboration records require nextMoveOwnerId"],
+      ["waiting without waitingOn", makeWorkItem({ state: "waiting", waitingOn: undefined }), "waiting work items require waitingOn"],
+      ["waitingOn self-reference", makeWorkItem({ id: "wi-1", state: "waiting", waitingOn: { kind: "work_item", label: "itself", targetId: "wi-1" } }), "waitingOn.targetId cannot reference the work item itself"],
+      ["work-item acceptance without requestedById", makeWorkItem({ acceptanceState: "pending", requestedById: undefined }), "acceptanceState requires the corresponding requester and reviewer identities"],
+      ["question acceptance without askedById", makeQuestion({ acceptanceState: "pending", askedById: undefined }), "acceptanceState requires the corresponding requester and reviewer identities"],
+      ["answered question missing answer", makeQuestion({ state: "answered", answer: undefined }), "answered questions require an answer"],
+      ["answered question blank answer", makeQuestion({ state: "answered", answer: "   " }), "answered questions require an answer"],
+    ];
+
+    for (const [_label, record, expectedError] of invalidCases) {
+      expect(validateCollaborationRecord(record)).toContain(expectedError);
+      expect(() => assertValidCollaborationRecord(record)).toThrow();
+    }
   });
 });
 
-describe("assertValidCollaborationRecord", () => {
-  test("throws for invalid record", () => {
-    expect(() => assertValidCollaborationRecord(makeWorkItem({ id: "" }))).toThrow();
-  });
+describe("validateCollaborationEvent", () => {
+  test("accepts valid work-item and question events and validates required fields and target coherence", () => {
+    expect(validateCollaborationEvent(makeCollabEvent())).toEqual([]);
+    expect(validateCollaborationEvent(makeCollabEvent(), makeWorkItem())).toEqual([]);
+    expect(validateCollaborationEvent(makeCollabEvent({ kind: "claimed" }))).toEqual([]);
+    expect(
+      validateCollaborationEvent(
+        makeCollabEvent({ recordId: "q-1", recordKind: "question", kind: "created" }),
+        makeQuestion(),
+      ),
+    ).toEqual([]);
+    expect(() => assertValidCollaborationEvent(makeCollabEvent())).not.toThrow();
 
-  test("does not throw for valid record", () => {
-    expect(() => assertValidCollaborationRecord(makeWorkItem())).not.toThrow();
-  });
-});
+    expect(validateCollaborationEvent(makeCollabEvent({ id: "  " }))).toContain("collaboration event id is required");
+    expect(validateCollaborationEvent(makeCollabEvent({ recordId: "" }))).toContain("collaboration event recordId is required");
+    expect(validateCollaborationEvent(makeCollabEvent({ actorId: " " }))).toContain("collaboration event actorId is required");
+    expect(validateCollaborationEvent(makeCollabEvent({ recordId: "wi-1" }), makeWorkItem({ id: "wi-99" })))
+      .toContain("collaboration event recordId does not match the target record");
 
-// ---------------------------------------------------------------------------
-// validateCollaborationEvent
-// ---------------------------------------------------------------------------
-
-describe("validateCollaborationEvent — valid event", () => {
-  test("passes with a valid created event", () => {
-    const errors = validateCollaborationEvent(makeCollabEvent());
-    expect(errors).toEqual([]);
-  });
-
-  test("passes with matching record provided", () => {
-    const record = makeWorkItem();
-    const errors = validateCollaborationEvent(makeCollabEvent(), record);
-    expect(errors).toEqual([]);
-  });
-});
-
-describe("validateCollaborationEvent — blank id", () => {
-  test("returns error when event id is blank", () => {
-    const errors = validateCollaborationEvent(makeCollabEvent({ id: "  " }));
-    expect(errors).toContain("collaboration event id is required");
-  });
-});
-
-describe("validateCollaborationEvent — blank recordId", () => {
-  test("returns error when event recordId is blank", () => {
-    const errors = validateCollaborationEvent(makeCollabEvent({ recordId: "" }));
-    expect(errors).toContain("collaboration event recordId is required");
-  });
-});
-
-describe("validateCollaborationEvent — blank actorId", () => {
-  test("returns error when event actorId is blank", () => {
-    const errors = validateCollaborationEvent(makeCollabEvent({ actorId: " " }));
-    expect(errors).toContain("collaboration event actorId is required");
-  });
-});
-
-describe("validateCollaborationEvent — recordId mismatch with record", () => {
-  test("returns error when event recordId does not match provided record id", () => {
-    const record = makeWorkItem({ id: "wi-99" });
-    const errors = validateCollaborationEvent(makeCollabEvent({ recordId: "wi-1" }), record);
-    expect(errors).toContain("collaboration event recordId does not match the target record");
-  });
-});
-
-describe("validateCollaborationEvent — recordKind mismatch with record", () => {
-  test("returns error when event recordKind does not match provided record kind", () => {
-    const record = makeWorkItem({ id: "wi-1" });
-    // Force a wrong recordKind via cast
-    const event = makeCollabEvent({ recordId: "wi-1", recordKind: "work_item" });
-    (event as any).recordKind = "unknown_kind";
-    const errors = validateCollaborationEvent(event, record);
-    expect(errors).toContain("collaboration event recordKind does not match the target record");
-  });
-});
-
-describe("validateCollaborationEvent — work_item-only event kinds", () => {
-  const workItemOnlyKinds = [
-    "waiting",
-    "progressed",
-    "review_requested",
-    "done",
-    "cancelled",
-  ] as const;
-
-  for (const kind of workItemOnlyKinds) {
-    test(`returns error when '${kind}' event has non-work_item recordKind`, () => {
-      const event = makeCollabEvent({ kind });
-      (event as any).recordKind = "not_work_item";
-      const errors = validateCollaborationEvent(event);
-      expect(errors).toContain(`${kind} events only apply to work items`);
-    });
-
-    test(`passes when '${kind}' event has work_item recordKind`, () => {
-      const errors = validateCollaborationEvent(makeCollabEvent({ kind }));
-      expect(errors).not.toContain(`${kind} events only apply to work items`);
-    });
-  }
-});
-
-describe("assertValidCollaborationEvent", () => {
-  test("throws for invalid event", () => {
+    const wrongKind = makeCollabEvent({ recordId: "wi-1", recordKind: "work_item" });
+    (wrongKind as unknown as { recordKind: string }).recordKind = "unknown_kind";
+    expect(validateCollaborationEvent(wrongKind, makeWorkItem({ id: "wi-1" })))
+      .toContain("collaboration event recordKind does not match the target record");
     expect(() => assertValidCollaborationEvent(makeCollabEvent({ id: "" }))).toThrow();
   });
 
-  test("does not throw for valid event", () => {
-    expect(() => assertValidCollaborationEvent(makeCollabEvent())).not.toThrow();
-  });
-});
+  test("enforces work-item-only event kinds against non-work-item and question records", () => {
+    const workItemOnlyKinds = ["waiting", "progressed", "review_requested", "done", "cancelled", "claimed"] as const;
 
-// ---------------------------------------------------------------------------
-// Question terminal-state helpers
-// ---------------------------------------------------------------------------
+    for (const kind of workItemOnlyKinds) {
+      expect(validateCollaborationEvent(makeCollabEvent({ kind }))).not.toContain(`${kind} events only apply to work items`);
+      expect(validateCollaborationEvent(makeCollabEvent({ recordKind: "question", kind })))
+        .toContain(`${kind} events only apply to work items`);
 
-describe("isQuestionTerminalState", () => {
-  test("returns true for closed and declined", () => {
-    expect(isQuestionTerminalState("closed")).toBe(true);
-    expect(isQuestionTerminalState("declined")).toBe(true);
-  });
-
-  test("returns false for open and answered (answered is not terminal)", () => {
-    expect(isQuestionTerminalState("open")).toBe(false);
-    expect(isQuestionTerminalState("answered")).toBe(false);
-  });
-});
-
-describe("isCollaborationTerminalState", () => {
-  test("dispatches to work-item terminal states", () => {
-    expect(isCollaborationTerminalState(makeWorkItem({ state: "done" }))).toBe(true);
-    expect(isCollaborationTerminalState(makeWorkItem({ state: "open" }))).toBe(false);
-  });
-
-  test("dispatches to question terminal states", () => {
-    expect(isCollaborationTerminalState(makeQuestion({ state: "closed" }))).toBe(true);
-    expect(
-      isCollaborationTerminalState(makeQuestion({ state: "answered", answer: "yes" })),
-    ).toBe(false);
-    expect(isCollaborationTerminalState(makeQuestion({ state: "open" }))).toBe(false);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// collaborationRequires* helpers — question side
-// ---------------------------------------------------------------------------
-
-describe("collaborationRequiresOwner — question", () => {
-  test("never requires owner for questions (work-item-only gate)", () => {
-    expect(collaborationRequiresOwner(makeQuestion({ state: "open" }))).toBe(false);
-    expect(collaborationRequiresOwner(makeQuestion({ state: "answered", answer: "a" }))).toBe(false);
-  });
-});
-
-describe("collaborationRequiresNextMoveOwner — question", () => {
-  test("requires nextMoveOwnerId for non-terminal questions", () => {
-    expect(collaborationRequiresNextMoveOwner(makeQuestion({ state: "open" }))).toBe(true);
-    expect(
-      collaborationRequiresNextMoveOwner(makeQuestion({ state: "answered", answer: "a" })),
-    ).toBe(true);
-  });
-
-  test("does not require nextMoveOwnerId for terminal questions", () => {
-    expect(collaborationRequiresNextMoveOwner(makeQuestion({ state: "closed" }))).toBe(false);
-    expect(collaborationRequiresNextMoveOwner(makeQuestion({ state: "declined" }))).toBe(false);
-  });
-});
-
-describe("collaborationRequiresWaitingOn — question", () => {
-  test("never requires waitingOn for questions", () => {
-    expect(collaborationRequiresWaitingOn(makeQuestion({ state: "open" }))).toBe(false);
-  });
-});
-
-describe("collaborationRequiresAcceptance — question uses askedById", () => {
-  test("returns false when acceptanceState is none", () => {
-    expect(collaborationRequiresAcceptance(makeQuestion({ acceptanceState: "none" }))).toBe(false);
-  });
-
-  test("returns true when pending and askedById is set", () => {
-    expect(
-      collaborationRequiresAcceptance(
-        makeQuestion({ acceptanceState: "pending", askedById: "actor-2" }),
-      ),
-    ).toBe(true);
-  });
-
-  test("returns false when pending but no askedById", () => {
-    expect(
-      collaborationRequiresAcceptance(
-        makeQuestion({ acceptanceState: "pending", askedById: undefined }),
-      ),
-    ).toBe(false);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// validateCollaborationRecord — question records
-// ---------------------------------------------------------------------------
-
-describe("validateCollaborationRecord — valid question", () => {
-  test("passes with a minimal valid open question", () => {
-    const errors = validateCollaborationRecord(makeQuestion());
-    expect(errors).toEqual([]);
-  });
-
-  test("passes for an answered question that carries an answer", () => {
-    const errors = validateCollaborationRecord(
-      makeQuestion({ state: "answered", answeredById: "actor-2", answer: "42" }),
-    );
-    expect(errors).toEqual([]);
-  });
-
-  test("passes for terminal (closed) question without nextMoveOwnerId", () => {
-    const errors = validateCollaborationRecord(
-      makeQuestion({ state: "closed", nextMoveOwnerId: undefined }),
-    );
-    expect(errors).toEqual([]);
-  });
-
-  test("does not require ownerId for a non-terminal question", () => {
-    const errors = validateCollaborationRecord(makeQuestion({ state: "open", ownerId: undefined }));
-    expect(errors).not.toContain("non-terminal work items require ownerId");
-    expect(errors).toEqual([]);
-  });
-});
-
-describe("validateCollaborationRecord — answered question requires answer", () => {
-  test("returns error when answered question has no answer", () => {
-    const errors = validateCollaborationRecord(
-      makeQuestion({ state: "answered", answer: undefined }),
-    );
-    expect(errors).toContain("answered questions require an answer");
-  });
-
-  test("returns error when answered question has a blank answer", () => {
-    const errors = validateCollaborationRecord(
-      makeQuestion({ state: "answered", answer: "   " }),
-    );
-    expect(errors).toContain("answered questions require an answer");
-  });
-
-  test("passes when answered question has an answer", () => {
-    const errors = validateCollaborationRecord(
-      makeQuestion({ state: "answered", answer: "yes" }),
-    );
-    expect(errors).not.toContain("answered questions require an answer");
-  });
-
-  test("does not apply the answer gate to work items", () => {
-    // A work item never carries the question `answer` field; the gate must not fire.
-    const errors = validateCollaborationRecord(makeWorkItem({ state: "working" }));
-    expect(errors).not.toContain("answered questions require an answer");
-  });
-});
-
-describe("validateCollaborationRecord — question shares base gates", () => {
-  test("returns error for blank id", () => {
-    expect(validateCollaborationRecord(makeQuestion({ id: "  " }))).toContain(
-      "collaboration record id is required",
-    );
-  });
-
-  test("returns error for missing nextMoveOwnerId on non-terminal question", () => {
-    expect(
-      validateCollaborationRecord(makeQuestion({ state: "open", nextMoveOwnerId: undefined })),
-    ).toContain("non-terminal collaboration records require nextMoveOwnerId");
-  });
-
-  test("returns error for question acceptance without askedById", () => {
-    expect(
-      validateCollaborationRecord(
-        makeQuestion({ acceptanceState: "pending", askedById: undefined }),
-      ),
-    ).toContain("acceptanceState requires the corresponding requester and reviewer identities");
-  });
-});
-
-// ---------------------------------------------------------------------------
-// validateCollaborationEvent — question records
-// ---------------------------------------------------------------------------
-
-describe("validateCollaborationEvent — question record kinds", () => {
-  test("passes a created event on a question record", () => {
-    const record = makeQuestion();
-    const errors = validateCollaborationEvent(
-      makeCollabEvent({ recordId: "q-1", recordKind: "question", kind: "created" }),
-      record,
-    );
-    expect(errors).toEqual([]);
-  });
-
-  const workItemOnlyKinds = ["waiting", "progressed", "review_requested", "done", "cancelled", "claimed"] as const;
-
-  for (const kind of workItemOnlyKinds) {
-    test(`rejects '${kind}' event on a question record`, () => {
-      const errors = validateCollaborationEvent(
-        makeCollabEvent({ recordKind: "question", kind }),
-      );
-      expect(errors).toContain(`${kind} events only apply to work items`);
-    });
-  }
-
-  test("still allows 'claimed' on a work item (work-item behavior preserved)", () => {
-    const errors = validateCollaborationEvent(makeCollabEvent({ kind: "claimed" }));
-    expect(errors).not.toContain("claimed events only apply to work items");
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Discriminated-union narrowing on `kind`
-// ---------------------------------------------------------------------------
-
-describe("CollaborationRecord discriminated union", () => {
-  function describeState(record: CollaborationRecord): string {
-    // Compiles only because `kind` narrows the union to the right member,
-    // exposing `waitingOn` (work_item) vs `answer` (question).
-    if (record.kind === "work_item") {
-      return record.waitingOn ? `waiting on ${record.waitingOn.label}` : `work item ${record.state}`;
+      const nonWorkItem = makeCollabEvent({ kind });
+      (nonWorkItem as unknown as { recordKind: string }).recordKind = "not_work_item";
+      expect(validateCollaborationEvent(nonWorkItem)).toContain(`${kind} events only apply to work items`);
     }
-    return record.answer ? `answered: ${record.answer}` : `question ${record.state}`;
-  }
+  });
+});
 
-  test("narrows to WorkItemRecord on kind === 'work_item'", () => {
-    const record: CollaborationRecord = makeWorkItem({
+describe("discriminated union and kind helpers", () => {
+  test("narrows CollaborationRecord on kind and resolves kind-appropriate requester ids", () => {
+    const describeState = (record: CollaborationRecord): string => {
+      if (record.kind === "work_item") {
+        return record.waitingOn ? `waiting on ${record.waitingOn.label}` : `work item ${record.state}`;
+      }
+      return record.answer ? `answered: ${record.answer}` : `question ${record.state}`;
+    };
+
+    const wi: CollaborationRecord = makeWorkItem({
       state: "waiting",
       waitingOn: { kind: "actor", label: "reviewer", targetId: "actor-2" },
     });
-    expect(describeState(record)).toBe("waiting on reviewer");
-  });
+    const q: CollaborationRecord = makeQuestion({ state: "answered", answer: "yes" });
+    expect(describeState(wi)).toBe("waiting on reviewer");
+    expect(describeState(q)).toBe("answered: yes");
+    expect(describeState(makeQuestion({ state: "open" }))).toBe("question open");
 
-  test("narrows to QuestionRecord on kind === 'question'", () => {
-    const answered: CollaborationRecord = makeQuestion({ state: "answered", answer: "yes" });
-    expect(describeState(answered)).toBe("answered: yes");
-
-    const open: CollaborationRecord = makeQuestion({ state: "open" });
-    expect(describeState(open)).toBe("question open");
-  });
-
-  test("assertValidCollaborationRecord accepts a valid question through the union", () => {
-    const record: CollaborationRecord = makeQuestion();
-    expect(() => assertValidCollaborationRecord(record)).not.toThrow();
-  });
-});
-
-describe("kind helpers", () => {
-  test("isWorkItem / isQuestion narrow on kind", () => {
-    const wi: CollaborationRecord = makeWorkItem();
-    const q: CollaborationRecord = makeQuestion();
     expect(isWorkItem(wi)).toBe(true);
     expect(isQuestion(wi)).toBe(false);
     expect(isWorkItem(q)).toBe(false);
     expect(isQuestion(q)).toBe(true);
-    // Narrowing: these field reads only compile because the guard narrows the union.
-    if (isWorkItem(wi)) expect(wi.state).toBe("open");
-    if (isQuestion(q)) expect(q.state).toBe("open");
-  });
+    if (isWorkItem(wi)) expect(wi.state).toBe("waiting");
+    if (isQuestion(q)) expect(q.state).toBe("answered");
 
-  test("collaborationRequesterId returns the kind-appropriate requester", () => {
     expect(collaborationRequesterId(makeWorkItem({ requestedById: "asker-wi" }))).toBe("asker-wi");
     expect(collaborationRequesterId(makeQuestion({ askedById: "asker-q" }))).toBe("asker-q");
     expect(collaborationRequesterId(makeWorkItem())).toBeUndefined();

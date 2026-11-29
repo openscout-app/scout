@@ -18,6 +18,7 @@ import {
   type ClaudeSessionRecord,
 } from "./claude-session-records.js";
 import type { ManagedPermissionPrompt, PermissionDecision } from "./managed-permission.js";
+import type { PermissionSupervisorVerdict } from "./permission-supervisor.js";
 
 /**
  * Permission requests from native Claude Code sessions: ones the operator
@@ -35,7 +36,7 @@ import type { ManagedPermissionPrompt, PermissionDecision } from "./managed-perm
  */
 
 export type NativePermissionAsk = {
-  harness: "claude";
+  harness: "claude" | "antigravity";
   sessionId: string;
   cwd: string;
   toolName: string;
@@ -43,11 +44,20 @@ export type NativePermissionAsk = {
   transcriptPath?: string;
   /** Claude Code's `permission_suggestions` for this dialog, as the hook received them. */
   suggestions?: unknown;
+  /**
+   * When false (e.g. routine in-workspace Antigravity calls), only auto-allow
+   * if the policy supervisor approves; otherwise skip raising an operator card.
+   * Defaults to true.
+   */
+  escalate?: boolean;
 };
 
 export type NativePermissionOpened =
   | { requestId: string }
-  | { skipped: "no_live_session" | "scout_managed" };
+  | { decision: "allow"; reason: string; grant: string }
+  /** A deny rule refused the call. The reason is generic; the rule goes to the record only. */
+  | { decision: "deny"; reason: string; grant: string }
+  | { skipped: "no_live_session" | "scout_managed" | "no_escalation" };
 
 /** One `addRules` allow entry, in Claude Code's own PermissionUpdate shape. */
 export type NativeAllowRuleUpdate = {
@@ -63,6 +73,13 @@ export type NativePermissionOutcome =
   | { state: "ended"; reason: string };
 
 export class NativePermissionAskError extends Error {}
+
+/** What the agent hears when a rule denies its call. */
+export const RULE_DENIED_REASON = "The operator's Scout permission rules deny this call.";
+
+function denied(verdict: PermissionSupervisorVerdict): NativePermissionOpened {
+  return { decision: "deny", reason: RULE_DENIED_REASON, grant: verdict.grant };
+}
 
 type Deferred<T> = { promise: Promise<T>; resolve: (value: T) => void; settled: boolean };
 function deferred<T>(): Deferred<T> {
@@ -107,6 +124,8 @@ export type NativePermissionDeps = {
   watch?: (directory: string, onChange: (file: string) => void) => () => void;
   /** Whether Scout launched this session itself; those already raise requests of their own. */
   launchedByScout?: (record: ClaudeSessionRecord) => Promise<boolean>;
+  /** Optional policy supervisor: auto-allows calls covered by an operator continuation grant. */
+  supervisor?: (ask: NativePermissionAsk) => PermissionSupervisorVerdict;
   notify?: (input: { requestId: string; prompt: ManagedPermissionPrompt; actorId: string; view: AgentNotificationView }) => void;
   leaseMs?: number;
   deliveryTimeoutMs?: number;
@@ -122,15 +141,91 @@ export class NativePermissionRequests {
     this.directory = deps.directory ?? resolveClaudeSessionRecordsDirectory();
   }
 
-  /** The hook saw a permission dialog: open a request for it, unless Scout already handles the session. */
+  /** The watcher's verdict. One that throws never approves: the call goes to the operator. */
+  private verdictFor(ask: NativePermissionAsk): PermissionSupervisorVerdict | undefined {
+    try {
+      return this.deps.supervisor?.(ask);
+    } catch {
+      return { act: "notify", reason: "watcher error", risk: "unknown", grant: "error" };
+    }
+  }
+
+  /** The hook saw a permission dialog: open a request for it, unless Scout already handles or auto-allows it. */
   async open(ask: NativePermissionAsk): Promise<NativePermissionOpened> {
     validateAsk(ask);
+
+    if (ask.harness === "antigravity") {
+      const verdict = this.verdictFor(ask);
+      if (verdict?.act === "continue") {
+        return { decision: "allow", reason: verdict.reason, grant: verdict.grant };
+      }
+      if (verdict?.act === "deny") return denied(verdict);
+      if (ask.escalate === false) {
+        return { skipped: "no_escalation" };
+      }
+
+      const now = (this.deps.now ?? Date.now)();
+      const live: Live = {
+        id: "",
+        pid: 0,
+        procStart: null,
+        sessionId: ask.sessionId,
+        file: "",
+        sawWaiting: true,
+        decision: deferred(),
+        always: [],
+        delivered: deferred(),
+        ended: deferred(),
+        lease: null,
+      };
+      const prompt: ManagedPermissionPrompt = {
+        sessionId: ask.sessionId,
+        projectRoot: ask.cwd,
+        cwd: ask.cwd,
+        text: describeNativePermission(ask),
+        version: createHash("sha256").update(JSON.stringify([ask.harness, ask.sessionId, ask.toolName, ask.toolInput ?? null, now])).digest("hex"),
+        decisions: ["once", "deny"],
+        isCurrent: async () => !live.ended.settled,
+        answer: async (decision) => {
+          if (live.ended.settled) throw new Error("The session no longer waits on this request.");
+          live.decision.resolve(decision);
+          const taken = await Promise.race([
+            live.delivered.promise.then(() => true),
+            live.ended.promise.then(() => false),
+            new Promise<boolean>((resolve) => setTimeout(() => resolve(false), this.deps.deliveryTimeoutMs ?? DELIVERY_TIMEOUT_MS)),
+          ]);
+          if (!taken) throw new Error("The session's hook did not take the decision. Answer it in the session.");
+        },
+      };
+      const actorId = `native:antigravity:${ask.sessionId}`;
+      live.id = await this.deps.permissions.raise({
+        prompt,
+        actorId,
+        ...(verdict ? { verdict } : {}),
+        native: {
+          harness: "antigravity",
+          tool: ask.toolName,
+          display: nativePermissionDisplay(ask),
+        },
+      });
+      this.live.set(live.id, live);
+      this.renew(live);
+      this.deps.notify?.({ requestId: live.id, prompt, actorId, view: nativePermissionView(ask) });
+      return { requestId: live.id };
+    }
+
     const records = (await (this.deps.readRecords ?? (() => readClaudeSessionRecords({ directory: this.directory })))())
       .filter((record) => record.sessionId === ask.sessionId);
     const record = records.find((candidate) => candidate.status === "waiting")
       ?? records.sort((a, b) => (b.statusUpdatedAt ?? 0) - (a.statusUpdatedAt ?? 0))[0];
     if (!record) return { skipped: "no_live_session" };
     if (await (this.deps.launchedByScout ?? (async () => false))(record)) return { skipped: "scout_managed" };
+
+    const claudeVerdict = this.verdictFor(ask);
+    if (claudeVerdict?.act === "continue") {
+      return { decision: "allow", reason: claudeVerdict.reason, grant: claudeVerdict.grant };
+    }
+    if (claudeVerdict?.act === "deny") return denied(claudeVerdict);
 
     const now = (this.deps.now ?? Date.now)();
     const always = nativeAllowRuleUpdates(ask.suggestions);
@@ -162,7 +257,7 @@ export class NativePermissionRequests {
     const context = await nativePermissionContext(ask, record);
     const actorId = `native:${ask.harness}:${ask.sessionId}`;
     live.id = await this.deps.permissions.raise({
-      prompt, actorId,
+      prompt, actorId, ...(claudeVerdict ? { verdict: claudeVerdict } : {}),
       native: { context, harness: ask.harness, pid: record.pid, tool: ask.toolName, display: nativePermissionDisplay(ask),
         ...(always.length ? { alwaysRules: nativeAllowRuleLabels(always) } : {}), ...(record.jobId ? { jobId: record.jobId } : {}) },
     });
@@ -285,7 +380,9 @@ async function readRegistryRecord(directory: string, file: string): Promise<Clau
 }
 
 function validateAsk(ask: NativePermissionAsk): void {
-  if (ask?.harness !== "claude") throw new NativePermissionAskError("harness must be claude");
+  if (ask?.harness !== "claude" && ask?.harness !== "antigravity") {
+    throw new NativePermissionAskError("harness must be claude or antigravity");
+  }
   if (typeof ask.sessionId !== "string" || !SESSION_ID.test(ask.sessionId)) throw new NativePermissionAskError("sessionId is required");
   if (typeof ask.cwd !== "string" || !ask.cwd.startsWith("/") || ask.cwd.length > 4096) throw new NativePermissionAskError("cwd must be an absolute path");
   if (typeof ask.toolName !== "string" || !ask.toolName.trim() || ask.toolName.length > 200) throw new NativePermissionAskError("toolName is required");
@@ -379,6 +476,9 @@ function questionsOf(input: unknown): NativePermissionQuestion[] {
     const options = (Array.isArray((entry as Record<string, unknown>).options) ? (entry as Record<string, unknown>).options as unknown[] : [])
       .slice(0, MAX_OPTIONS)
       .map((option) => {
+        if (typeof option === "string" && option.trim()) {
+          return { label: clip(option, 80) };
+        }
         const label = field(option, "label");
         const description = field(option, "description");
         return label ? { label: clip(label, 80), ...(description ? { description: clip(description, 240) } : {}) } : null;
@@ -426,22 +526,30 @@ export function nativePermissionDisplay(ask: Pick<NativePermissionAsk, "toolName
     return value ? { target: clip(value, 600) } : {};
   };
   switch (ask.toolName) {
-    case "Bash": {
-      const description = field(input, "description");
-      return { action: "Run a command", command: clip(field(input, "command") ?? "(no command)", MAX_TEXT), ...(description ? { note: clip(description, 400) } : {}) };
+    case "Bash":
+    case "run_command": {
+      const description = field(input, "description") ?? field(input, "toolSummary");
+      const cmd = field(input, "command") ?? field(input, "CommandLine");
+      return { action: "Run a command", command: clip(cmd ?? "(no command)", MAX_TEXT), ...(description ? { note: clip(description, 400) } : {}) };
     }
     case "Edit":
     case "MultiEdit":
-      return { action: "Edit a file", ...target("file_path") };
+    case "edit_file":
+      return { action: "Edit a file", ...(field(input, "file_path") ? target("file_path") : target("Path")) };
     case "Write":
-      return { action: "Write a file", ...target("file_path") };
+    case "write_file":
+      return { action: "Write a file", ...(field(input, "file_path") ? target("file_path") : target("Path")) };
     case "NotebookEdit":
       return { action: "Edit a notebook", ...target("notebook_path") };
     case "WebFetch":
-      return { action: "Fetch a page", ...target("url") };
+    case "read_url_content":
+    case "open_browser_url":
+      return { action: "Fetch a page", ...(field(input, "url") ? target("url") : target("Url")) };
     case "WebSearch":
+    case "search_web":
       return { action: "Search the web", ...target("query") };
-    case "AskUserQuestion": {
+    case "AskUserQuestion":
+    case "ask_question": {
       const questions = questionsOf(input);
       if (questions.length) return { action: questions.length > 1 ? "Ask you some questions" : "Ask you a question", questions };
       break;

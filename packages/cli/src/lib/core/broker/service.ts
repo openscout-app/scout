@@ -1,9 +1,13 @@
-import { CHANNEL_ID_PREFIX, EMPTY_SESSION_TASK_LINK, SCOUT_TASKS_CAPABILITY, agentRosterTag, resolveSessionTaskLink, type SessionTaskLink, flightSessionTrace, workClaimOf, workClaimStatus, type AgentRosterListResult, type AgentRosterTag, type ScoutTaskReply, type AttachmentUpload, type WorkClaimConflict, type WorkClaimRequest, type WorkClaimResponse } from "@openscout/protocol";
+import { CHANNEL_ID_PREFIX, EMPTY_SESSION_TASK_LINK, REPLY_POINTS_CAPABILITY, SCOUT_TASKS_CAPABILITY,agentRosterTag, resolveSessionTaskLink, type SessionTaskLink, flightSessionTrace, workClaimOf, workClaimStatus, type AgentRosterListResult, type AgentRosterTag, type ScoutTaskReply, type AttachmentUpload, type WorkClaimConflict, type WorkClaimRequest, type WorkClaimResponse } from "@openscout/protocol";
 import { WatchFrameAccumulator, WatchReferenceCache } from "./watch-retention.ts";
 import { assertLocalAttachmentBroker, postOperatorAttachment } from "../../../cli/notify-attachment-runtime.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { resolveScoutMachines } from "../mesh/machine-selector.ts";
-import type { LiveTerminalSession } from "@openscout/runtime/live-terminal-session";
+import type {
+  LiveTerminalSession,
+  inferLocalAgentBinding,
+  LocalAgentBinding,
+} from "@openscout/runtime/harnesses";
 import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -80,6 +84,8 @@ import type {
   WorkReviewRequest,
   VercelBoardPlanRequest,
   VercelBoardPlanResponse,
+  VercelBoardDispatcherStatus,
+  VercelBoardDispatchRunResponse,
   WorkReviewResponse,
 } from "@openscout/protocol";
 import {
@@ -101,22 +107,20 @@ import {
   type ScoutBrokerChildServiceSnapshots,
   type ScoutBrokerHealthPayload,
   type ScoutBrokerJsonRequestTrace,
-} from "@openscout/runtime/broker-api";
+} from "@openscout/runtime/client";
 import {
   resolveScoutBrokerControlUrl,
   resolveBrokerSocketPathForBaseUrl,
-} from "@openscout/runtime/broker-process-manager";
+} from "@openscout/runtime/daemon";
 import {
   SUPPORTED_LOCAL_AGENT_HARNESSES,
   SUPPORTED_SCOUT_HARNESSES,
-} from "@openscout/runtime/local-agent-harnesses";
-import type { inferLocalAgentBinding, LocalAgentBinding } from "@openscout/runtime/local-agents";
+} from "@openscout/runtime/harnesses";
 import {
   createRuntimeRegistrySnapshot,
   type RuntimeRegistrySnapshot,
-} from "@openscout/runtime/registry";
-import { resolveOpenScoutSupportPaths } from "@openscout/runtime/support-paths";
-import { resolveOperatorName } from "@openscout/runtime/user-config";
+} from "@openscout/runtime/routing";
+import { resolveOpenScoutSupportPaths, resolveOperatorName } from "@openscout/runtime/config";
 
 import {
   openAiAudioSpeechUrl,
@@ -162,7 +166,7 @@ export type ScoutBrokerContext = {
   snapshot: ScoutBrokerSnapshot;
 };
 
-export type ScoutManagedLocalSessionTransport = "codex_app_server" | "tmux" | "ghostty";
+export type ScoutManagedLocalSessionTransport = "codex_app_server" | "antigravity_acp" | "tmux" | "ghostty";
 
 export type ScoutManagedLocalSessionAttachment = {
   ok: boolean;
@@ -2514,7 +2518,7 @@ export async function registerScoutLocalAgentBinding(input: {
 }): Promise<ScoutLocalAgentBindingSyncResult | null> {
   const broker = input.broker ?? (await loadScoutBrokerContext());
   const nodeId = broker?.node.id ?? process.env.OPENSCOUT_NODE_ID ?? "local";
-  const { inferLocalAgentBinding } = await import("@openscout/runtime/local-agents");
+  const { inferLocalAgentBinding } = await import("@openscout/runtime/harnesses");
   const binding = await inferLocalAgentBinding(input.agentId, nodeId);
   if (!binding) {
     return null;
@@ -2603,7 +2607,7 @@ async function resolveConversationActorId(
     return normalized;
   }
 
-  const { inferLocalAgentBinding } = await import("@openscout/runtime/local-agents");
+  const { inferLocalAgentBinding } = await import("@openscout/runtime/harnesses");
   const binding = await inferLocalAgentBinding(configured.agentId, nodeId);
   if (binding) {
     await syncBrokerBinding(baseUrl, snapshot, binding);
@@ -2653,7 +2657,7 @@ async function ensureTargetRelayAgentRegistered(
     return false;
   }
 
-  const { inferLocalAgentBinding } = await import("@openscout/runtime/local-agents");
+  const { inferLocalAgentBinding } = await import("@openscout/runtime/harnesses");
   const binding = await inferLocalAgentBinding(configured.agentId, nodeId);
   if (!binding) {
     await syncBrokerAgentRegistration(
@@ -4311,6 +4315,7 @@ export async function askScoutAgentById(input: {
   executionReasoningEffort?: string;
   executionPlacement?: import("@openscout/protocol").SessionPlacement;
   executionSource?: ScoutDeliverRequest["executionSource"];
+  crewRole?: string;
   executionSession?: "new" | "existing" | "any";
   workspace?: ScoutAskWorkspace;
   senderContext?: ScoutAskSenderContext;
@@ -4482,6 +4487,7 @@ export async function deliverScoutAsk(input: {
   executionReasoningEffort?: string;
   executionPlacement?: import("@openscout/protocol").SessionPlacement;
   executionSource?: ScoutDeliverRequest["executionSource"];
+  crewRole?: string;
   executionSession?: "new" | "existing" | "any";
   workspace?: ScoutAskWorkspace;
   senderContext?: ScoutAskSenderContext;
@@ -4563,6 +4569,7 @@ export async function deliverScoutAsk(input: {
     ...(replyToSessionId ? { replyToSessionId } : {}),
     ...(input.replyToSessionHarness ? { replyToSessionHarness: input.replyToSessionHarness } : {}),
     ...(input.replyMode ? { replyMode: input.replyMode } : {}),
+    ...(input.crewRole ? { crewRole: input.crewRole } : {}),
   };
   const delivery = await brokerPostDeliver(brokerBaseUrl, {
     ...(input.requestId ? { requestId: input.requestId } : {}),
@@ -5945,6 +5952,16 @@ export async function moveScoutWorkItem(input: WorkMoveRequest): Promise<WorkMov
   }
 }
 
+/** The Board dispatcher's settings, decisions and held claims. Read-only. */
+export async function readScoutBoardDispatcher(connectionId: string): Promise<VercelBoardDispatcherStatus> {
+  return brokerReadJson<VercelBoardDispatcherStatus>(resolveScoutBrokerUrl(), `${scoutBrokerPaths.v1.vercelBoardDispatcher}?${new URLSearchParams({ connection: connectionId })}`);
+}
+
+/** Why the dispatcher would or would not claim one Board task now. Claims nothing. */
+export async function explainScoutBoardDispatch(connectionId: string, taskId: string): Promise<VercelBoardDispatchRunResponse> {
+  return brokerReadJson<VercelBoardDispatchRunResponse>(resolveScoutBrokerUrl(), `${scoutBrokerPaths.v1.vercelBoardDispatcher}?${new URLSearchParams({ connection: connectionId, explain: taskId })}`);
+}
+
 /** The Board planning path: creates Board tasks only. Work items appear when the connected runtime projects them. */
 export async function planScoutBoardTasks(input: VercelBoardPlanRequest): Promise<VercelBoardPlanResponse> {
   return brokerPostJson<VercelBoardPlanResponse>(resolveScoutBrokerUrl(), scoutBrokerPaths.v1.vercelBoardPlan, input);
@@ -5986,6 +6003,10 @@ export async function replyToScoutTask(input: ScoutTaskReply): Promise<unknown> 
   const baseUrl = resolveScoutBrokerUrl();
   const node = await brokerReadJson<ScoutBrokerNodeRecord>(baseUrl, scoutBrokerPaths.v1.node);
   if (!node.capabilities?.includes(SCOUT_TASKS_CAPABILITY)) throw new Error(`Broker requires ${SCOUT_TASKS_CAPABILITY}; upgrade the runtime before replying`);
+  // An older runtime accepts the reply but drops points it does not know.
+  if (input.points?.length && !node.capabilities.includes(REPLY_POINTS_CAPABILITY)) {
+    throw new Error(`Broker does not advertise ${REPLY_POINTS_CAPABILITY}; send the reply without points or upgrade the runtime`);
+  }
   return brokerPostJson(baseUrl, "/v1/messages/reply", input);
 }
 

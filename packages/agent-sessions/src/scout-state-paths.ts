@@ -3,24 +3,33 @@ import { join } from "node:path";
 
 // agent-sessions cannot depend on @openscout/runtime, so it follows the env
 // that runtime entrypoints materialize for the current OPENSCOUT_INSTANCE
-// (see packages/runtime/src/instance.ts). Unset env keeps the prod layout.
+// (see packages/runtime/src/instance.ts). Unset env uses One Home (~/.openscout).
 
-/** The `~/.scout` class of state for this instance (OPENSCOUT_SCOUT_HOME). */
+/** Home root for this instance (OPENSCOUT_SCOUT_HOME / OPENSCOUT_HOME, default ~/.openscout). */
 export function scoutStateHome(env: NodeJS.ProcessEnv = process.env): string {
-  return env.OPENSCOUT_SCOUT_HOME?.trim() || join(homedir(), ".scout");
+  return env.OPENSCOUT_SCOUT_HOME?.trim()
+    || env.OPENSCOUT_HOME?.trim()
+    || env.SCOUT_HOME?.trim()
+    || join(homedir(), ".openscout");
 }
 
-/** Pairing bridge state for this instance (OPENSCOUT_PAIRING_HOME). */
+/** Pairing bridge state for this instance (OPENSCOUT_PAIRING_HOME / OPENSCOUT_STATE_DIR, default ~/.openscout/state/pairing). */
 export function scoutPairingHome(env: NodeJS.ProcessEnv = process.env): string {
-  return env.OPENSCOUT_PAIRING_HOME?.trim()
+  const explicit = env.OPENSCOUT_PAIRING_HOME?.trim()
     || env.SCOUT_PAIRING_HOME?.trim()
-    || env.OPENSCOUT_PAIRING_DIR?.trim()
-    || join(scoutStateHome(env), "pairing");
+    || env.OPENSCOUT_PAIRING_DIR?.trim();
+  if (explicit) return explicit;
+  const stateDir = env.OPENSCOUT_STATE_DIR?.trim() || env.OPENSCOUT_SUPPORT_DIRECTORY?.trim();
+  if (stateDir) return join(stateDir, "pairing");
+  const scoutHome = env.OPENSCOUT_SCOUT_HOME?.trim();
+  if (scoutHome) return join(scoutHome, "pairing");
+  const homeRoot = env.OPENSCOUT_HOME?.trim() || env.SCOUT_HOME?.trim() || join(homedir(), ".openscout");
+  return join(homeRoot, "state", "pairing");
 }
 
 /**
  * Root of one adapter's pairing session files for this instance. An explicit
- * pairing home (set per OPENSCOUT_INSTANCE) wins; otherwise `<home>/.scout/pairing`.
+ * pairing home (set per OPENSCOUT_INSTANCE) wins; otherwise `<home>/.openscout/state/pairing`.
  */
 export function scoutPairingAdapterRoot(
   home: string,
@@ -30,12 +39,17 @@ export function scoutPairingAdapterRoot(
   const explicit = env.OPENSCOUT_PAIRING_HOME?.trim()
     || env.SCOUT_PAIRING_HOME?.trim()
     || env.OPENSCOUT_PAIRING_DIR?.trim()
+    || (env.OPENSCOUT_STATE_DIR?.trim() ? join(env.OPENSCOUT_STATE_DIR.trim(), "pairing") : "")
+    || (env.OPENSCOUT_SUPPORT_DIRECTORY?.trim() ? join(env.OPENSCOUT_SUPPORT_DIRECTORY.trim(), "pairing") : "")
     || (env.OPENSCOUT_SCOUT_HOME?.trim() ? join(env.OPENSCOUT_SCOUT_HOME.trim(), "pairing") : "");
-  return join(explicit || join(home, ".scout", "pairing"), adapter);
+  if (explicit) return join(explicit, adapter);
+  const homeRoot = env.OPENSCOUT_HOME?.trim() || env.SCOUT_HOME?.trim() || join(home, ".openscout");
+  return join(homeRoot, "state", "pairing", adapter);
 }
 
-/** True for a file under `<prefix>` in prod's pairing tree or this instance's. */
+/** True for a file under `<prefix>` in prod's pairing tree (migrated or legacy) or this instance's. */
 export function isScoutPairingPath(path: string, prefix: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (path.includes(`/.openscout/state/pairing/${prefix}`)) return true;
   if (path.includes(`/.scout/pairing/${prefix}`)) return true;
   const instanceRoot = scoutPairingAdapterRoot(homedir(), prefix, env);
   return path.startsWith(instanceRoot);
@@ -44,7 +58,7 @@ export function isScoutPairingPath(path: string, prefix: string, env: NodeJS.Pro
 /**
  * Instance-derived env a Scout service holds; a harness session a service
  * launches must not inherit it (mirrors OPENSCOUT_USER_SPAWN_STRIPPED_ENV_KEYS
- * in @openscout/runtime/instance; a runtime test keeps the two in sync).
+ * in @openscout/runtime/config; a runtime test keeps the two in sync).
  */
 export const SCOUT_USER_SPAWN_STRIPPED_ENV_KEYS: readonly string[] = [
   "OPENSCOUT_INSTANCE",
@@ -54,6 +68,9 @@ export const SCOUT_USER_SPAWN_STRIPPED_ENV_KEYS: readonly string[] = [
   "OPENSCOUT_INSTANCE_MESH",
   "OPENSCOUT_INSTANCE_HOST_LABEL",
   "OPENSCOUT_HOME",
+  "OPENSCOUT_STATE_DIR",
+  "OPENSCOUT_CACHE_DIR",
+  "SCOUT_HOME",
   "OPENSCOUT_CONTROL_HOME",
   "OPENSCOUT_ATTRIBUTION_KEY_FILE",
   "OPENSCOUT_SUPPORT_DIRECTORY",
@@ -62,6 +79,7 @@ export const SCOUT_USER_SPAWN_STRIPPED_ENV_KEYS: readonly string[] = [
   "OPENSCOUT_PAIRING_HOME",
   "OPENSCOUT_PAIRING_DIR",
   "SCOUT_PAIRING_HOME",
+  "OPENSCOUT_SOCKET_DIR",
   "OPENSCOUT_BROKER_SOCKET_PATH",
   "OPENSCOUT_APP_SOCKET",
   "OPENSCOUT_PROBES_SOCKET",
@@ -97,7 +115,7 @@ export const SCOUT_USER_SPAWN_STRIPPED_ENV_KEYS: readonly string[] = [
   "OPENSCOUT_CLIENT_INSTANCE",
 ];
 
-/** Mirrors normalizeOpenScoutInstanceName in @openscout/runtime/instance (a runtime test keeps them aligned). */
+/** Mirrors normalizeOpenScoutInstanceName in @openscout/runtime/config (a runtime test keeps them aligned). */
 export function normalizeScoutInstanceName(raw: string | undefined | null): string | null {
   const trimmed = (raw ?? "").trim().toLowerCase();
   if (!trimmed || trimmed === "default" || trimmed === "production") return "prod";

@@ -13,6 +13,24 @@ export interface BrokerRuntimeProfile {
 }
 
 const BROKER_RUNTIME_PROFILES: Record<ScoutReservedRuntimeProfileId, BrokerRuntimeProfile> = {
+  antigravity: {
+    id: "antigravity",
+    displayName: "Antigravity",
+    supportsReasoningEffort: true,
+    execution: { harness: "antigravity", session: "new" },
+  },
+  carbon: {
+    id: "carbon",
+    displayName: "Carbon",
+    supportsReasoningEffort: true,
+    execution: { harness: "antigravity", model: "gemini-4-carbon", session: "new" },
+  },
+  neon: {
+    id: "neon",
+    displayName: "Neon",
+    supportsReasoningEffort: true,
+    execution: { harness: "antigravity", model: "gemini-4-neon", session: "new" },
+  },
   fable: {
     id: "fable",
     displayName: "Fable",

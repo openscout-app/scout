@@ -1,6 +1,6 @@
 {
   "name": "@openscout/pairing",
-  "version": "0.5.4",
+  "version": "0.6.2",
   "private": true,
   "type": "module",
   "engines": {
@@ -77,7 +77,8 @@
   },
   "scripts": {
     "check": "tsc -p tsconfig.json",
-    "test": "bun test --isolate ./src",
+    "test": "bun test --isolate ./src && bun run test:node",
+    "test:node": "([ \"$OPENSCOUT_DIST_BUILT\" = 1 ] || (bun run --cwd ../protocol build && bun run --cwd ../runtime build)) && bun run build && node --test test/node-exports.test.mjs",
     "build": "rm -rf dist && tsc -p tsconfig.build.json"
   },
   "dependencies": {

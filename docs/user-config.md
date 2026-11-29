@@ -73,6 +73,78 @@ text — Kimi, via `part.think` — always render it, whatever this is set to.
 Setting it never hides reasoning Scout has; it only decides whether to mark
 reasoning Scout does not have.
 
+## Agent worktree base
+
+A session asked to run in a new worktree gets a git worktree at
+`<project>/.scout-worktrees/<agent>` on branch `scout/<agent>`. To set its
+starting ref, run this command in the project repository:
+
+```bash
+git config --local scout.worktreeBase origin/main
+```
+
+The runtime uses that ref if it resolves to a commit. Otherwise, it checks the
+current branch's remote-tracking upstream, then `origin/main` or `origin/HEAD`
+if the branch has no remote upstream. It uses that remote ref only when it can
+refresh the ref and it is strictly ahead of local `HEAD`. If the fetch fails,
+or local `HEAD` is ahead of or has diverged from the remote, the runtime uses
+local `HEAD`. The fetch has a short timeout and does not move local branches.
+
+## Agent Worktree Retirement
+
+The runtime retires a Scout worktree when all of these hold:
+
+| Check | Meaning |
+| --- | --- |
+| Scout made it | A registered worktree directly under `.scout-worktrees/`, with `scout/<folder name>` checked out. Any other worktree or branch is never touched. |
+| Idle | No endpoint whose working directory is the worktree is alive, owes a flight or an open work item, or belongs to a registered agent that can be woken there. Nothing happened there (session records, commits, reflog, index) for the idle threshold. |
+| Clean | `git status --porcelain --untracked-files=all` is empty. Ignored files such as `node_modules` do not count and are removed with the worktree. |
+| Merged | The branch tip is part of `main` (or `master`), local or on `origin`. A squash merge is not detected, so that worktree is kept. |
+
+Retiring stops the dead cardless session endpoints that ran there, then runs
+`git worktree remove` (never `--force`) and `git branch -d` (never `-D`). It
+runs `git worktree prune` only when that would prune nothing else.
+
+| Setting | Default | Values |
+| --- | --- | --- |
+| `worktree-retire` | `on` | `on` runs the sweep every hour; `off` stops it. A sweep run by hand still works. |
+| `worktree-retire-idle-hours` | `24` | Hours of idleness before a worktree may go. The minimum is 1. |
+
+```bash
+scout worktrees                          # the setting and the last sweep
+scout worktrees retire --dry-run         # what a sweep would retire, and why the rest stay
+scout worktrees retire --project ~/dev/app
+scout config set worktree-retire off
+```
+
+The reclaimed size is `du -sk` before removal, so it is approximate: APFS
+clones and shared blocks make `du` read high.
+
+### Inspect or clean up one project
+
+Use the singular `scout worktree` command for a local Git inspection or
+immediate cleanup. It does not use the runtime's idle threshold.
+
+```bash
+scout worktree list --project ./app
+scout worktree gc --project ./app --dry-run
+scout worktree gc --project ./app
+```
+
+The project defaults to the current directory. Both commands accept `--json`
+and `--base <ref>`. Without `--base`, Scout checks against `origin/main`,
+then `main`, then `HEAD`. GC only considers Git worktrees directly under the
+project's `.scout-worktrees/` directory. It keeps worktrees with a lock,
+tracked changes, untracked files, or commits not in the base. It also keeps
+worktrees with paths marked `assume-unchanged` or `skip-worktree` because
+those flags can hide edits from Git status. Ignored files do not count as
+changes and can be deleted with a worktree.
+
+Scout uses the local runtime's endpoint inventory to keep worktrees in use.
+If the runtime is unavailable, confirm that no sessions are using the worktrees
+before you run GC. Git can refuse a removal or branch deletion, and Scout never
+forces either. GC only deletes branches under `scout/` and keeps the base branch.
+
 ## Operator Name Resolution Order
 
 Scout resolves your operator name in this order:

@@ -15,13 +15,11 @@ import {
 import {
   getLocalAgentEndpointSessionSnapshot,
   getLocalAgentSessionSnapshot,
-} from "@openscout/runtime/local-agents";
-import {
   getTailDiscovery,
   readTailEventsForSession,
   refreshTailDiscovery,
   type DiscoverySnapshot,
-} from "@openscout/runtime/tail";
+} from "@openscout/runtime/harnesses";
 import {
   epochMs,
   flightSessionTrace,
@@ -2039,7 +2037,7 @@ async function readExactEndpointTail(
 ): Promise<Awaited<ReturnType<typeof readTailEventsForSession>>> {
   const endpointHarness = canonicalSessionHarness(endpoint.harness);
   const expectedTailSource = endpointHarness === "grok-acp" ? "grok" : endpointHarness;
-  if (!expectedTailSource || !["grok", "kimi", "opencode", "cursor"].includes(expectedTailSource)) {
+  if (!expectedTailSource || !["grok", "kimi", "opencode", "cursor", "antigravity"].includes(expectedTailSource)) {
     return null;
   }
 

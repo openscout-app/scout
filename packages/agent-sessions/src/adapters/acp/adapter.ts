@@ -79,6 +79,7 @@ type AcpToolCallUpdate = {
   status?: "pending" | "in_progress" | "completed" | "failed" | null;
   content?: AcpToolCallContent[] | null;
   rawInput?: unknown;
+  locations?: unknown;
   rawOutput?: unknown;
 };
 
@@ -157,6 +158,7 @@ type PendingCursorPlan = {
 };
 
 type AcpSessionResult = {
+  configOptions?: unknown;
   sessionId?: string;
   models?: { currentModelId?: string };
 };
@@ -453,7 +455,7 @@ function outputFromToolContent(content: AcpToolCallContent[] | null | undefined)
 }
 
 function toolName(input: AcpToolCallUpdate): string {
-  return input.title?.trim() || input.kind?.trim() || "ACP tool call";
+  return stringValue(input.title) || stringValue(input.kind) || "ACP tool call";
 }
 
 function buildToolAction(input: AcpToolCallUpdate): Action {
@@ -867,6 +869,10 @@ export class AcpAdapter extends BaseAdapter {
         await this.selectRequestedModel(requestedSessionId);
         return;
       }
+      if (this.type === "antigravity-acp") {
+        const reason = recoveryFailures.map(failure => failure.message).join("; ") || "agy did not advertise resume or load";
+        throw new Error(`Cannot reopen Antigravity session ${requestedSessionId}: ${reason}. Start a new ask for fresh context.`);
+      }
       this.updateProviderMeta({
         sessionRecovery: {
           requestedSessionId,
@@ -885,8 +891,48 @@ export class AcpAdapter extends BaseAdapter {
     await this.selectRequestedModel(created.sessionId);
   }
 
+  private captureAntigravityConfig(options: unknown) {
+    if (!Array.isArray(options)) return;
+    const value = (id: string) => stringValue(options.find(option => isRecord(option) && option.id === id)?.currentValue);
+    const family = value("model");
+    const level = value("thought_level");
+    // agy models also lists variant IDs; ACP reports family and level separately.
+    const variant = family && level ? `${family}-${level}` : null;
+    this.session.model = (variant && variant === this.acpOptions.model ? variant : family) ?? undefined;
+    this.session.reasoningEffort = level ?? undefined;
+    this.updateProviderMeta({ configObservedAt: Date.now() });
+    return { model: this.session.model, reasoningEffort: this.session.reasoningEffort };
+  }
+
+  private async selectAntigravityRuntime(sessionId: string): Promise<void> {
+    const { model, reasoningEffort, startupTimeoutMs } = this.acpOptions;
+    if (!model && !reasoningEffort) return;
+
+    // agy acp has no --model or --effort flags. Set the family first: changing
+    // it can reset thought_level and changes which levels the session offers.
+    const select = async (configId: "model" | "thought_level", value: string) => {
+      const response = await this.request<AcpSessionResult>("session/set_config_option", { sessionId, configId, value }, startupTimeoutMs);
+      const observed = this.captureAntigravityConfig(response?.configOptions);
+      if (model && observed?.model !== model) {
+        throw new Error(`Antigravity did not confirm model "${model}". Run agy models to list available IDs.`);
+      }
+      if (configId === "thought_level" && observed?.reasoningEffort !== value) {
+        throw new Error(`Antigravity did not confirm effort "${value}". Run agy models to list available levels.`);
+      }
+    };
+    if (model) await select("model", model);
+    if (reasoningEffort) await select("thought_level", reasoningEffort);
+    this.updateProviderMeta({
+      ...(model ? { requestedModel: model } : {}),
+      ...(reasoningEffort ? { requestedReasoningEffort: reasoningEffort } : {}),
+    });
+  }
+
   private async selectRequestedModel(sessionId: string): Promise<void> {
     const { model, reasoningEffort } = this.acpOptions;
+    if (this.acpOptions.adapterType === "antigravity-acp") {
+      return this.selectAntigravityRuntime(sessionId);
+    }
     // `model` is also used by adapters such as OpenCode to configure the
     // child process. Do not assume that means the ACP agent implements the
     // optional session/set_model method; Grok is the transport that exposes
@@ -1025,7 +1071,10 @@ export class AcpAdapter extends BaseAdapter {
 
     if (message.error) {
       const detail = message.error.message || "request failed";
-      pending.reject(new Error(`${pending.method} failed (${message.error.code}): ${detail}`));
+      const loginHint = this.acpOptions.adapterType === "antigravity-acp" && message.error.code === -32000
+        ? " Sign in with agy acp --login and retry."
+        : "";
+      pending.reject(new Error(`${pending.method} failed (${message.error.code}): ${detail}${loginHint}`));
       return;
     }
 
@@ -1103,6 +1152,9 @@ export class AcpAdapter extends BaseAdapter {
         if (typeof update.status === "string") {
           this.setStatus(mapSessionStatus(update.status));
         }
+        return;
+      case "config_option_update":
+        if (this.type === "antigravity-acp") this.captureAntigravityConfig(update.configOptions);
         return;
       case "usage_update":
         this.updateProviderMeta({ usage: update });
@@ -1342,6 +1394,15 @@ export class AcpAdapter extends BaseAdapter {
         version: 1,
         description: toolName(toolCall),
         risk: "medium",
+        acpToolCall: {
+          title: toolCall.title,
+          kind: toolCall.kind,
+          rawInput: toolCall.rawInput,
+          locations: toolCall.locations,
+          offersAllowOnce: allowOptionId !== null
+            && options.filter(option => option.optionId === allowOptionId).length === 1
+            && options.some(option => option.optionId === allowOptionId && option.kind === "allow_once"),
+        },
       },
     });
   }
@@ -1578,6 +1639,7 @@ export class AcpAdapter extends BaseAdapter {
    * on `session/set_model`, so switching effort alone still needs a model id.
    */
   private captureModelState(result: AcpSessionResult | undefined): void {
+    if (this.type === "antigravity-acp") this.captureAntigravityConfig(result?.configOptions);
     const current = result?.models?.currentModelId;
     if (typeof current === "string" && current.trim()) {
       this.currentAcpModelId = current.trim();

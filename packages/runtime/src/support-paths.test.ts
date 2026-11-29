@@ -1,12 +1,26 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 
-import { assertTestIsolatedUserData, ensureOpenScoutCleanSlateSync, resolveOpenScoutSupportPaths } from "./support-paths.js";
+import {
+  assertTestIsolatedUserData,
+  ensureOpenScoutCleanSlateSync,
+  resolveOpenScoutCacheDirectory,
+  resolveOpenScoutConfigReadPath,
+  resolveOpenScoutPairingHomeForEnv,
+  resolveOpenScoutStateDirectory,
+  resolveOpenScoutSupportPaths,
+  resolveOpenScoutToolDirectory,
+} from "./support-paths.js";
 
 const originalEnv = {
+  HOME: process.env.HOME,
   NODE_ENV: process.env.NODE_ENV,
+  OPENSCOUT_HOME: process.env.OPENSCOUT_HOME,
+  OPENSCOUT_STATE_DIR: process.env.OPENSCOUT_STATE_DIR,
+  OPENSCOUT_CACHE_DIR: process.env.OPENSCOUT_CACHE_DIR,
+  SCOUT_HOME: process.env.SCOUT_HOME,
   OPENSCOUT_SUPPORT_DIRECTORY: process.env.OPENSCOUT_SUPPORT_DIRECTORY,
   OPENSCOUT_CONTROL_HOME: process.env.OPENSCOUT_CONTROL_HOME,
   OPENSCOUT_RELAY_HUB: process.env.OPENSCOUT_RELAY_HUB,
@@ -120,7 +134,91 @@ describe("ensureOpenScoutCleanSlateSync", () => {
 
   test("refuses initialization without test isolation", () => {
     delete process.env.OPENSCOUT_SUPPORT_DIRECTORY;
+    delete process.env.OPENSCOUT_STATE_DIR;
+    delete process.env.OPENSCOUT_HOME;
+    delete process.env.SCOUT_HOME;
     expect(() => ensureOpenScoutCleanSlateSync()).toThrow(/without OPENSCOUT_SUPPORT_DIRECTORY set/);
+  });
+
+  test("passes test isolation when only OPENSCOUT_HOME or OPENSCOUT_STATE_DIR is set", () => {
+    delete process.env.OPENSCOUT_SUPPORT_DIRECTORY;
+    delete process.env.OPENSCOUT_CONTROL_HOME;
+    const root = mkdtempSync(join(tmpdir(), "openscout-one-home-"));
+    testDirectories.add(root);
+    process.env.OPENSCOUT_HOME = join(root, ".openscout");
+
+    ensureOpenScoutCleanSlateSync();
+    expect(resolveOpenScoutStateDirectory()).toBe(join(root, ".openscout", "state"));
+    expect(resolveOpenScoutSupportPaths().controlHome).toBe(join(root, ".openscout", "state", "control-plane"));
+    expect(existsSync(resolveOpenScoutSupportPaths().cutoverMarkerPath)).toBe(true);
+
+    delete process.env.OPENSCOUT_HOME;
+    process.env.OPENSCOUT_STATE_DIR = join(root, "explicit-state");
+    ensureOpenScoutCleanSlateSync();
+    expect(resolveOpenScoutStateDirectory()).toBe(join(root, "explicit-state"));
+    expect(existsSync(join(root, "explicit-state", "rpc-runtime-cutover-v1"))).toBe(true);
+  });
+});
+
+describe("one-home dual-location resolvers", () => {
+  test("resolveOpenScoutConfigReadPath reads ~/.openscout first and falls back to legacy ~/.scout", () => {
+    const home = mkdtempSync(join(tmpdir(), "openscout-dual-config-"));
+    testDirectories.add(home);
+    mkdirSync(join(home, ".scout"), { recursive: true });
+    writeFileSync(join(home, ".scout", "config.json"), "{}");
+
+    expect(resolveOpenScoutConfigReadPath("config.json", { HOME: home }))
+      .toBe(join(home, ".scout", "config.json"));
+
+    mkdirSync(join(home, ".openscout"), { recursive: true });
+    writeFileSync(join(home, ".openscout", "config.json"), "{}");
+    expect(resolveOpenScoutConfigReadPath("config.json", { HOME: home }))
+      .toBe(join(home, ".openscout", "config.json"));
+  });
+
+  test("resolveOpenScoutPairingHomeForEnv defaults to ~/.openscout/state/pairing and honours explicit overrides", () => {
+    const home = mkdtempSync(join(tmpdir(), "openscout-dual-pairing-"));
+    testDirectories.add(home);
+    expect(resolveOpenScoutPairingHomeForEnv({ HOME: home })).toBe(join(home, ".openscout", "state", "pairing"));
+    expect(resolveOpenScoutPairingHomeForEnv({ HOME: home, OPENSCOUT_STATE_DIR: join(home, "custom-state") }))
+      .toBe(join(home, "custom-state", "pairing"));
+    expect(resolveOpenScoutPairingHomeForEnv({ HOME: home, OPENSCOUT_PAIRING_HOME: join(home, "custom-pairing") }))
+      .toBe(join(home, "custom-pairing"));
+  });
+
+  test("resolveOpenScoutStateDirectory and support paths default directly to ~/.openscout/state without env vars", () => {
+    const home = mkdtempSync(join(tmpdir(), "openscout-one-home-state-"));
+    testDirectories.add(home);
+    delete process.env.OPENSCOUT_SUPPORT_DIRECTORY;
+    delete process.env.OPENSCOUT_STATE_DIR;
+    delete process.env.OPENSCOUT_HOME;
+    delete process.env.SCOUT_HOME;
+    delete process.env.OPENSCOUT_CONTROL_HOME;
+    delete process.env.OPENSCOUT_RELAY_HUB;
+    process.env.HOME = home;
+
+    for (const platform of ["darwin", "linux"] as const) {
+      withPlatform(platform, () => {
+        expect(resolveOpenScoutStateDirectory({ HOME: home })).toBe(join(home, ".openscout", "state"));
+        const paths = resolveOpenScoutSupportPaths();
+        expect(paths.supportDirectory).toBe(join(home, ".openscout", "state"));
+        expect(paths.controlHome).toBe(join(home, ".openscout", "state", "control-plane"));
+        expect(paths.relayHubDirectory).toBe(join(home, ".openscout", "state", "relay"));
+      });
+    }
+
+    expect(resolveOpenScoutStateDirectory({ HOME: home, OPENSCOUT_STATE_DIR: join(home, "explicit-state") }))
+      .toBe(join(home, "explicit-state"));
+    process.env.OPENSCOUT_CONTROL_HOME = join(home, "explicit-control");
+    expect(resolveOpenScoutSupportPaths().controlHome).toBe(join(home, "explicit-control"));
+  });
+
+  test("cache and tool directories derive inside OPENSCOUT_HOME", () => {
+    const env = { OPENSCOUT_HOME: "/tmp/one-home" };
+    expect(resolveOpenScoutCacheDirectory(env)).toBe("/tmp/one-home/cache");
+    expect(resolveOpenScoutCacheDirectory({ ...env, OPENSCOUT_CACHE_DIR: "/tmp/custom-cache" })).toBe("/tmp/custom-cache");
+    expect(resolveOpenScoutToolDirectory("desk", env)).toBe("/tmp/one-home/.desk");
+    expect(resolveOpenScoutToolDirectory("studio", env)).toBe("/tmp/one-home/.studio");
   });
 });
 
@@ -149,30 +247,20 @@ describe("assertTestIsolatedUserData", () => {
 });
 
 describe("resolveOpenScoutSupportPaths platform default", () => {
-  test("darwin keeps ~/Library/Application Support/OpenScout", () => {
+  test("darwin and linux both default to ~/.openscout/state and honour OPENSCOUT_SUPPORT_DIRECTORY", () => {
+    const home = mkdtempSync(join(tmpdir(), "openscout-default-state-"));
+    testDirectories.add(home);
+    process.env.HOME = home;
     delete process.env.OPENSCOUT_SUPPORT_DIRECTORY;
-    process.env.XDG_DATA_HOME = "/var/lib/openscout-should-not-apply";
-    withPlatform("darwin", () => {
-      expect(resolveOpenScoutSupportPaths().supportDirectory)
-        .toBe(join(homedir(), "Library", "Application Support", "OpenScout"));
-    });
-  });
-
-  test("linux uses ~/.local/share/openscout when the support env and XDG_DATA_HOME are unset", () => {
-    delete process.env.OPENSCOUT_SUPPORT_DIRECTORY;
-    delete process.env.XDG_DATA_HOME;
-    withPlatform("linux", () => {
-      expect(resolveOpenScoutSupportPaths().supportDirectory)
-        .toBe(join(homedir(), ".local", "share", "openscout"));
-    });
-  });
-
-  test("linux uses XDG_DATA_HOME, and OPENSCOUT_SUPPORT_DIRECTORY still wins", () => {
-    delete process.env.OPENSCOUT_SUPPORT_DIRECTORY;
+    delete process.env.OPENSCOUT_STATE_DIR;
+    delete process.env.OPENSCOUT_HOME;
+    delete process.env.SCOUT_HOME;
     process.env.XDG_DATA_HOME = "/custom/xdg-data";
-    withPlatform("linux", () => {
-      expect(resolveOpenScoutSupportPaths().supportDirectory).toBe("/custom/xdg-data/openscout");
-    });
+    for (const platform of ["darwin", "linux"] as const) {
+      withPlatform(platform, () => {
+        expect(resolveOpenScoutSupportPaths().supportDirectory).toBe(join(home, ".openscout", "state"));
+      });
+    }
     process.env.OPENSCOUT_SUPPORT_DIRECTORY = "/opt/openscout-override";
     withPlatform("linux", () => {
       expect(resolveOpenScoutSupportPaths().supportDirectory).toBe("/opt/openscout-override");

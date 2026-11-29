@@ -120,11 +120,29 @@ sweep interval to `0` disables the runtime sweep for debugging.
 ## Adapter Registry (pairing/runtime)
 
 Built-in Pairing adapter keys include: `claude-code`, `codex`, `acp`,
-`grok-acp`, `kimi-acp`, `pi`, `opencode`, `opencode-v2`, `opencode-acp`, and
+`antigravity-acp`, `grok-acp`, `kimi-acp`, `pi`, `opencode`, `opencode-v2`, `opencode-acp`, and
 `openai`. `opencode` preserves the legacy V1 server contract; `opencode-v2`
 uses the breaking product-V2 shared-service API. Runtime-created OpenCode work
 continues to default to `opencode_acp`; V2 server use is explicit until its
 beta contract and routing policy are promoted separately.
+
+Google Antigravity uses the native `agy acp --stdio` server. Install Google's
+CLI, sign in with `agy acp --login`, and run `agy models` to list the IDs your
+account can use. To give Antigravity access to Scout tools, run
+`scout mcp install --host antigravity`. To send work in the other direction:
+
+```sh
+scout ask --project . --runtime antigravity/gemini-4-neon/high "Review this change"
+```
+
+MCP `ask` takes the same literal in `runtime`. Bare `antigravity` keeps the
+native defaults. Use `--profile antigravity` for a fresh session, or pass
+`--harness antigravity --model <family> --effort <level>` for separate
+dimensions. `agy` and `antigravity-acp` both select the `antigravity`
+harness. Scout passes the project directory as ACP `cwd`, then sets and
+checks `model` and `thought_level` before sending the prompt. Available
+levels depend on the model and account; a rejected level fails the ask
+instead of running with a different effort. [Google's ACP guide](https://antigravity.google/docs/ide/extensions/acp)
 
 Kimi Code is a first-class cardless harness target: `--harness kimi` resolves
 through the catalog to the `kimi_acp` transport, which launches `kimi acp` and

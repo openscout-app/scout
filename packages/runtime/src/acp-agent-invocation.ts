@@ -9,10 +9,34 @@ import {
 import type { RuntimeTimer } from "./portable-types.js";
 import { buildManagedAgentEnvironment } from "./managed-agent-environment.js";
 import { bindManagedPermissionRequester } from "./managed-permission.js";
+import { describeNativePermission } from "./native-permission.js";
+import { decideNativeToolSupervisor, type PermissionSupervisorVerdict } from "./permission-supervisor.js";
+import type { PermissionSignals } from "./continuation/signals.js";
+
+/** The runtime's escalation signals, so ACP calls are read like native ones. */
+let acpPermissionSignals: PermissionSignals | undefined;
+export function configureAcpPermissionSignals(signals: PermissionSignals | undefined): void {
+  acpPermissionSignals = signals;
+}
+
+/** The watcher's verdict on an ACP call. One that throws never approves: the call waits for the operator. */
+export function acpSupervisorVerdict(
+  tool: Parameters<typeof decideNativeToolSupervisor>[0],
+  sessionId: string,
+  signals: PermissionSignals | undefined = acpPermissionSignals,
+  policy?: Parameters<typeof decideNativeToolSupervisor>[1],
+): PermissionSupervisorVerdict {
+  try {
+    return decideNativeToolSupervisor({ ...tool, sessionId }, policy, signals);
+  } catch {
+    return { act: "notify", reason: "watcher error", risk: "unknown", grant: "error" };
+  }
+}
+import { acpPermissionTool } from "./acp-permission-tool.js";
 import { RequesterWaitTimeoutError } from "./requester-timeout.js";
 
 export interface AcpAgentInvocationOptions {
-  adapterType: "grok-acp" | "kimi-acp" | "cursor-acp" | "opencode-acp" | "devin-acp";
+  adapterType: "grok-acp" | "kimi-acp" | "cursor-acp" | "opencode-acp" | "devin-acp" | "antigravity-acp";
   label: string;
   /** Stable broker/runtime session id. It is not an ACP provider session id. */
   sessionId: string;
@@ -25,6 +49,7 @@ export interface AcpAgentInvocationOptions {
   name?: string;
   timeoutMs?: number;
   hardCeilingMs?: number;
+  crewRole?: string;
   adapterOptions?: Record<string, unknown>;
   /**
    * Called with the provider-native ACP session id as soon as the session
@@ -102,6 +127,7 @@ function harnessForAdapter(adapterType: AcpAgentInvocationOptions["adapterType"]
   if (adapterType === "grok-acp") return "grok";
   if (adapterType === "kimi-acp") return "kimi";
   if (adapterType === "opencode-acp") return "opencode";
+  if (adapterType === "antigravity-acp") return "antigravity";
   if (adapterType === "devin-acp") return "devin";
   return "cursor";
 }
@@ -110,6 +136,7 @@ function transportForAdapter(adapterType: AcpAgentInvocationOptions["adapterType
   if (adapterType === "grok-acp") return "grok_acp";
   if (adapterType === "kimi-acp") return "kimi_acp";
   if (adapterType === "opencode-acp") return "opencode_acp";
+  if (adapterType === "antigravity-acp") return "antigravity_acp";
   if (adapterType === "devin-acp") return "devin_acp";
   return "cursor_acp";
 }
@@ -125,11 +152,15 @@ function sessionFingerprint(options: AcpAgentInvocationOptions): string {
   const requestedEffort = typeof options.adapterOptions?.reasoningEffort === "string"
     ? options.adapterOptions.reasoningEffort.trim()
     : "";
+  const requestedRole = options.crewRole?.trim() ?? "";
   // Adapter model selection happens when the ACP process/session is created.
   // Reusing the same pool entry after the requested model changes would keep
   // prompting the old model while reporting the new request as resolved. The
   // same holds for reasoning effort, which rides on that one set_model call.
-  return [options.adapterType, options.sessionId, options.cwd, requestedModel, requestedEffort].join("\u0000");
+  const permissionMode = typeof options.adapterOptions?.permissionMode === "string"
+    ? options.adapterOptions.permissionMode
+    : "";
+  return [options.adapterType, options.sessionId, options.cwd, requestedModel, requestedEffort, requestedRole, permissionMode].join("\u0000");
 }
 
 async function createPoolEntry(options: AcpAgentInvocationOptions): Promise<AcpPoolEntry> {
@@ -145,6 +176,7 @@ async function createPoolEntry(options: AcpAgentInvocationOptions): Promise<AcpP
     env: buildManagedAgentEnvironment({
       agentName: options.sessionId,
       currentDirectory: options.cwd,
+      ...(options.crewRole ? { crewRole: options.crewRole } : {}),
       baseEnv: process.env,
     }),
     warmth: "lazy",
@@ -219,12 +251,18 @@ export async function invokeAcpAgent(
     input: options.prompt,
     timeoutMs: acpTurnCeilingMs(options),
     onPermission: async (request) => {
+      const tool = await acpPermissionTool(options.cwd, request.acpToolCall);
+      const verdict = tool ? acpSupervisorVerdict(tool, options.sessionId) : null;
+      const description = verdict?.act === "continue" && tool
+        ? describeNativePermission(tool)
+        : request.description;
       let open = true;
       let decision: "approve" | "deny" = "deny";
       const accepted = await requestPermission({
         sessionId: options.sessionId,
         projectRoot: options.cwd,
-        text: `${options.label} asks permission: ${request.description}`,
+        text: `${options.label} asks permission: ${description}`,
+        supervisorVerdict: verdict,
         version: `${request.turnId}:${request.blockId}:${request.version}`,
         decisions: ["once", "deny"],
         decisionLabels: { once: "Allow once", deny: "Deny" },
@@ -326,4 +364,8 @@ export async function existingAcpNativeSession(poolKey: string) {
   const entry = await pending.catch(() => null);
   if (!entry || activeAcpSessions.get(poolKey) !== pending) return undefined;
   return entry.client.nativeAttention;
+}
+
+export function invokeAntigravityAcpAgent(options: Omit<AcpAgentInvocationOptions, "adapterType" | "label">) {
+  return invokeAcpAgent({ ...options, adapterType: "antigravity-acp", label: "Google Antigravity" });
 }

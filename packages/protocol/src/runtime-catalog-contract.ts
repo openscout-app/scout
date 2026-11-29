@@ -2,10 +2,17 @@ import type { AgentHarness } from "./actors.js";
 
 /** Harness ids Scout can select for a new execution session. */
 export const SCOUT_LAUNCHABLE_HARNESSES = [
-  "claude", "codex", "grok", "grok-acp", "kimi", "flue", "cursor", "opencode", "pi", "devin",
+  "claude", "codex", "grok", "grok-acp", "kimi", "flue", "cursor", "opencode", "pi", "devin", "antigravity",
 ] as const satisfies readonly AgentHarness[];
 
 export type ScoutLaunchableHarness = typeof SCOUT_LAUNCHABLE_HARNESSES[number];
+
+/** Input spellings only: persist and route the canonical harness id. */
+export const SCOUT_RUNTIME_HARNESS_ALIASES: Readonly<Partial<Record<string, ScoutLaunchableHarness>>> = {
+  oc: "opencode",
+  agy: "antigravity",
+  "antigravity-acp": "antigravity",
+};
 
 export const SCOUT_REASONING_EFFORTS = [
   "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
@@ -48,6 +55,7 @@ export interface ScoutOwnedRuntimeModel {
   version?: string;
   contextWindowTokens?: number;
   reasoningEfforts?: readonly ScoutReasoningEffort[] | null;
+  /** Explicit null leaves the default level to the provider. */
   defaultReasoningEffort?: ScoutReasoningEffort | null;
   presentation?: ScoutRuntimeModelPresentation;
 }
@@ -66,6 +74,7 @@ export interface ScoutOwnedRuntimeHarness {
   allowCustomModels?: boolean;
   default?: boolean;
   reasoningEfforts: readonly ScoutReasoningEffort[] | null;
+  /** Explicit null leaves the default level to the provider. */
   defaultReasoningEffort?: ScoutReasoningEffort | null;
   presentation?: ScoutRuntimeHarnessPresentation;
   models: readonly ScoutOwnedRuntimeModel[];

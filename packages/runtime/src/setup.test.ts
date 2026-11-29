@@ -159,6 +159,7 @@ describe("setup inventory", () => {
     const worktreeRoot = join(home, "worktree");
     const worktreeGitDirectory = join(home, "repo-git", "worktrees", "worktree");
     testDirectories.add(home);
+    process.env.OPENSCOUT_SUPPORT_DIRECTORY = join(home, "support");
     mkdirSync(join(repoRoot, ".git"), { recursive: true });
     mkdirSync(worktreeRoot, { recursive: true });
     mkdirSync(worktreeGitDirectory, { recursive: true });

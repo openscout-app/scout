@@ -20,6 +20,65 @@ import { OPENSCOUT_INSTANCE_PORT_BLOCK_SIZE, OPENSCOUT_PROD_PORTS } from "../ins
 
 const runtimeDir = join(import.meta.dir, "..", "..");
 
+let bundledBrokerDaemonPromise: Promise<string | null> | null = null;
+let bundledBrokerDaemonDir: string | null = null;
+
+function resolveBundledBrokerDaemon(): Promise<string | null> {
+  if (!bundledBrokerDaemonPromise) {
+    bundledBrokerDaemonPromise = (async () => {
+      try {
+        const dir = mkdtempSync(join(tmpdir(), "openscout-broker-bundle-"));
+        bundledBrokerDaemonDir = dir;
+        process.once("exit", () => {
+          if (bundledBrokerDaemonDir) {
+            rmSync(bundledBrokerDaemonDir, { recursive: true, force: true });
+          }
+        });
+        const distDir = join(dir, "dist");
+        mkdirSync(distDir, { recursive: true });
+        writeFileSync(join(dir, "package.json"), readFileSync(join(runtimeDir, "package.json"), "utf8"), "utf8");
+        const [daemonBuild, projectionBuild, healthBuild, callbackBuild] = await Promise.all([
+          Bun.build({
+            entrypoints: [join(runtimeDir, "src", "broker-daemon.ts")],
+            outdir: distDir,
+            target: "bun",
+            format: "esm",
+            naming: "broker-daemon.mjs",
+          }),
+          Bun.build({
+            entrypoints: [join(runtimeDir, "src", "sqlite-projection-worker-entry.ts")],
+            outdir: distDir,
+            target: "bun",
+            format: "esm",
+            naming: "sqlite-projection-worker-entry.js",
+          }),
+          Bun.build({
+            entrypoints: [join(runtimeDir, "src", "broker-health-responder-worker-entry.ts")],
+            outdir: distDir,
+            target: "bun",
+            format: "esm",
+            naming: "broker-health-responder-worker-entry.js",
+          }),
+          Bun.build({
+            entrypoints: [join(runtimeDir, "src", "task-callback-sandbox-worker-entry.ts")],
+            outdir: distDir,
+            target: "bun",
+            format: "esm",
+            naming: "task-callback-sandbox-worker-entry.js",
+          }),
+        ]);
+        if (!daemonBuild.success || !projectionBuild.success || !healthBuild.success || !callbackBuild.success) {
+          return null;
+        }
+        return join(distDir, "broker-daemon.mjs");
+      } catch {
+        return null;
+      }
+    })();
+  }
+  return bundledBrokerDaemonPromise;
+}
+
 export type BrokerHarness = {
   baseUrl: string;
   controlHome: string;
@@ -158,9 +217,15 @@ export function createBrokerDaemonTestHarness() {
       protectedLocalUrls.add(baseUrl);
     }
     const derivedNodeId = `node-${basename(controlHome).toLowerCase().replace(/[^a-z0-9-]+/g, "-")}`;
+    // Pre-bundle broker-daemon.ts once per test runner process so each spawn skips
+    // cold-transpiling 1,600+ TS modules. Keep raw TS when a custom preload is supplied
+    // (custom preloads may mock relative TS module paths).
+    const brokerEntrypoint = !input.preload
+      ? ((await resolveBundledBrokerDaemon()) ?? "src/broker-daemon.ts")
+      : "src/broker-daemon.ts";
     const child = Bun.spawn({
       cmd: [process.execPath, "run", "--preload", join(import.meta.dir, "broker-storage-preload.ts"),
-        ...(input.preload ? ["--preload", input.preload] : []), "src/broker-daemon.ts"],
+        ...(input.preload ? ["--preload", input.preload] : []), brokerEntrypoint],
       cwd: runtimeDir,
       env: {
         ...process.env,
@@ -331,7 +396,7 @@ export function createBrokerDaemonTestHarness() {
       } catch (error) {
         lastError = error;
       }
-      await Bun.sleep(100);
+      await Bun.sleep(20);
     }
     throw lastError ?? new Error("broker did not become healthy");
   }
@@ -341,8 +406,10 @@ export function createBrokerDaemonTestHarness() {
     predicate: (value: T) => boolean,
     options: { attempts?: number; intervalMs?: number } = {},
   ): Promise<T> {
-    const attempts = options.attempts ?? 40;
-    const intervalMs = options.intervalMs ?? 100;
+    const intervalMs = options.intervalMs ?? 25;
+    const attempts = options.intervalMs === undefined
+      ? (options.attempts ?? 40) * 4
+      : (options.attempts ?? 40);
     let last: T | undefined;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       try {

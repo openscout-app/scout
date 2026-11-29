@@ -44,9 +44,11 @@ export * from "./provider-telemetry-bootstrap.js";
 export * from "./onboarding.js";
 export * from "./runtime-adapters.js";
 export * from "./support-paths.js";
+export * from "./home-migrate.js";
 export * from "./scout-agent-cards.js";
 export * from "./user-config.js";
 export * from "./user-config-fields.js";
+export * from "./crew.js";
 export * from "./settings-catalog.js";
 export * from "./settings-service.js";
 export * from "./harness-model-preferences.js";
@@ -70,6 +72,8 @@ export * from "./conversations/index.js";
 export * from "./knowledge/index.js";
 export * from "./repo-watch/index.js";
 export * from "./repo-diff/index.js";
+export * from "./browser-use/index.js";
+export * from "./computer-use/index.js";
 
 // Canonical broker HTTP paths live in @openscout/protocol; re-exported here so
 // runtime-only consumers (e.g. the CLI) can reach them without a new dependency.
@@ -103,3 +107,42 @@ export * from "./t3/broker-service.js";
 export { runtimeSessionHandleForEndpoint } from "./runtime-session-handle.js";
 export type { NativePermissionDisplay, NativePermissionQuestion } from "./native-permission.js";
 export { conversationIdForSession, conversationIdForAgent } from "./session-conversation.js";
+export {
+  describeAntigravityToolCall,
+  findAntigravityPendingToolCall,
+  findAntigravityPendingToolContext,
+  formatAntigravityWaitingFor,
+  parseAntigravityQuestions,
+  readAntigravityPendingToolContext,
+  unwrapAntigravityToolArgs,
+  type AntigravityPendingQuestion,
+  type AntigravityPendingToolCall,
+} from "@openscout/agent-sessions";
+export {
+  ANTIGRAVITY_WAITING_TTL_MS,
+  isValidAntigravitySessionId,
+  parseAntigravitySessionRecord,
+  readAntigravitySessionRecords,
+  removeAntigravitySessionRecord,
+  resolveAntigravitySessionRecordsDirectory,
+  writeAntigravitySessionRecord,
+  type AntigravitySessionRecord,
+  type AntigravitySessionRecordToolCall,
+} from "./antigravity-session-records.js";
+export {
+  BrokerDeskStore,
+  DeskStoreError,
+  type PublishDeskCalloutInput,
+  type ClearDeskCalloutInput,
+  type UpsertDeskLooseEndInput,
+} from "./broker-desk-store.js";
+export {
+  defaultDeskRoutinesDir,
+  discoverDeskRoutines,
+  parseDeskRoutineManifest,
+  type DeskRoutineManifest,
+  type DeskRoutinePresentation,
+  type DeskRoutineRuntime,
+  type DeskRoutineSchedule,
+  type DiscoveredDeskRoutine,
+} from "./desk-routines.js";

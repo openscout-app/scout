@@ -36,13 +36,14 @@ describe("mesh route matrix", () => {
     expect(Object.keys(matrix).filter((route) => !live.includes(route))).toEqual([TRPC_UPGRADE_ROUTE]);
   });
 
-  // Remove only the eight newly explicit registrations to reconstruct the
+  // Remove only the newly explicit registrations to reconstruct the
   // previous policy with the same lookup algorithm, including parameter matching.
   const newlyRegistered = [
     "GET /v1/attachments/capability", "POST /v1/attachments/read",
     "POST /v1/messages/with-attachments", "GET /v1/history/records",
     "GET /v1/history/records/:kind/:id", "GET /v1/quarantine",
     "GET /v1/quarantine/:id", "POST /v1/quarantine/:id/acknowledge",
+    "POST /v1/quarantine/:id/defer", "POST /v1/quarantine/:id/retry",
   ];
   for (const route of newlyRegistered) {
     test(`registration preserves the previous default-local tier: ${route}`, () => {
@@ -146,6 +147,12 @@ describe("mesh route matrix", () => {
     expect(grantSatisfiesRouteTier("control", "public")).toBe(true);
   });
 
+  test("only the read-only skill catalog crosses the mesh, with a control grant", () => {
+    expect(meshRouteTierFor("GET", "/v1/skills")).toBe("local");
+    expect(meshRouteTierFor("POST", "/v1/skills/run")).toBe("local");
+    expect(meshRouteTierFor("GET", "/v1/mesh/skills")).toBe("control");
+  });
+
   test("tier counts reflect the P1 posture: almost everything local", () => {
     const counts = new Map<MeshRouteTier, number>();
     for (const tier of Object.values(meshRouteMatrixEntries())) {
@@ -153,9 +160,9 @@ describe("mesh route matrix", () => {
     }
     expect(counts.get("public")).toBe(4);
     expect(counts.get("observe")).toBe(4); // nodes, node-state, snapshot and invocation-stream
-    expect(counts.get("control")).toBe(15); // 12 mesh POST routes + the /trpc upgrade + approvals stream/decide
+    expect(counts.get("control")).toBe(17); // 12 mesh POST routes + /trpc + approvals stream/decide + knowledge search + skill catalog
     expect(counts.get("guest")).toBe(9); // discovery, asks, and five mailbox routes
     expect(counts.get("scoped")).toBe(1);
-    expect(counts.get("local")).toBe(Object.keys(meshRouteMatrixEntries()).length - 33);
+    expect(counts.get("local")).toBe(Object.keys(meshRouteMatrixEntries()).length - 35);
   });
 });

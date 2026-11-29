@@ -6,7 +6,7 @@ import { mkdir, readFile, writeFile, rename, chmod, rm } from "node:fs/promises"
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ScoutCommandContext } from "../context.ts";
-import { resolveOpenScoutHomeForEnv } from "@openscout/runtime/support-paths";
+import { resolveOpenScoutHomeForEnv } from "@openscout/runtime/config";
 
 type Membership = { origin: string; channelId: string; title: string; space: string; spaceTitle?: string; token: string; actorId: string; sessionId?: string; cursor?: string | null };
 type State = { active?: string; rooms: Record<string, Membership>; attempts: Record<string, string> };
@@ -86,7 +86,7 @@ export function renderChatInviteInfo(info: ChatInviteInfo, commandName = "scout 
 }
 
 export function currentChatSession(env: NodeJS.ProcessEnv): string | undefined {
-  return env.GROK_SESSION_ID || env.CODEX_THREAD_ID || env.OPENSCOUT_CODEX_THREAD_ID || env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_SESSION_ID || env.CLAUDE_CODE_REMOTE_SESSION_ID || env.OPENSCOUT_SESSION_ID;
+  return env.GROK_SESSION_ID || env.CODEX_THREAD_ID || env.OPENSCOUT_CODEX_THREAD_ID || env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_SESSION_ID || env.CLAUDE_CODE_REMOTE_SESSION_ID || env.ANTIGRAVITY_CONVERSATION_ID || env.OPENSCOUT_SESSION_ID;
 }
 
 export function chatPath(room: Membership, resource: string): string {

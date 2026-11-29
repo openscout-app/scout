@@ -1,4 +1,4 @@
-import { tailEventMatches, type TailRecentFilter } from "./tail/recent-filter.js";
+import { compareRecentEvents, tailEventMatches, tailLineKey, type TailRecentFilter } from "./tail/recent-filter.js";
 import { performance } from "node:perf_hooks";
 
 import type {
@@ -50,12 +50,13 @@ export type BrokerRepoTailServiceOptions<TBrokerSnapshot> = {
   getTailDiscovery: (force?: boolean) => Promise<DiscoverySnapshot>;
   readRecentLiveEvents: (
     limit: number,
-    options?: { kinds?: TailEventKind[] },
+    options?: { kinds?: TailEventKind[]; sources?: string[] },
   ) => Promise<TailEvent[]>;
   readRecentTranscriptEvents: (
     limit: number,
     options?: {
       discovery?: DiscoverySnapshot | null;
+      sources?: string[];
       perTranscriptLineLimit?: number;
       kinds?: TailEventKind[];
       perTranscriptKindLimit?: number;
@@ -161,10 +162,6 @@ function assistantReplySessionKey(event: TailEvent): string {
  * the live watcher (its own running line counter) and the replay (index within
  * the read window), so the same line arrives from both under two ids.
  */
-function tailLineKey(event: TailEvent): string {
-  return [event.source, event.sessionId, event.ts, event.kind, event.summary].join("\u0000");
-}
-
 /** Collapse streaming fragments/history to the latest reply per harness session. */
 function latestAssistantReplies(events: Iterable<TailEvent>): TailEvent[] {
   const latestBySession = new Map<string, TailEvent>();
@@ -364,11 +361,11 @@ export class BrokerRepoTailService<TBrokerSnapshot> {
       // Read the named session before applying the limit. Filtering the global
       // recent buffer afterward loses quiet tasks behind busy siblings.
       const session = await measure("tail-session", () =>
-        (this.options.readTailEventsForSession ?? readTailEventsForSession)(sessionId, { limit, includeAllSources: true }));
+        (this.options.readTailEventsForSession ?? readTailEventsForSession)(sessionId, { limit, includeAllSources: true, sources: filters.sources }));
       const scoped = filterTailEventsForDisplay(session?.events ?? [])
         .filter((event) => event.sessionId === sessionId && (since === undefined || event.ts >= since) && tailEventMatches(event, filters));
       const events = (assistantRepliesOnly ? latestAssistantReplies(scoped) : scoped)
-        .sort((left, right) => left.ts - right.ts || left.id.localeCompare(right.id))
+        .sort(compareRecentEvents)
         .slice(-limit);
       return {
         payload: { generatedAt: this.now(), limit, cursor: events.at(-1)?.id ?? null, events },
@@ -385,6 +382,7 @@ export class BrokerRepoTailService<TBrokerSnapshot> {
           Math.max(limit, 800),
           {
             discovery,
+            sources: filters.sources,
             perTranscriptLineLimit: Math.min(200, Math.max(50, limit)),
             kinds,
             ...(since !== undefined ? { since } : {}),
@@ -396,7 +394,7 @@ export class BrokerRepoTailService<TBrokerSnapshot> {
 
     const mergeStart = performance.now();
     const bufferedEvents = filterTailEventsForDisplay(
-      await measure("tail-live", () => this.options.readRecentLiveEvents(limit, { kinds })),
+      await measure("tail-live", () => this.options.readRecentLiveEvents(limit, { kinds, sources: filters.sources })),
     );
     // A replayed line the live buffer also holds is the same event under
     // another id; the live copy wins. Counted, so genuinely repeated lines in
@@ -424,10 +422,7 @@ export class BrokerRepoTailService<TBrokerSnapshot> {
       : [...eventsById.values()];
     const events = candidates
       .filter((event) => (since === undefined || event.ts >= since) && tailEventMatches(event, filters))
-      .sort((left, right) => {
-        if (left.ts === right.ts) return left.id.localeCompare(right.id);
-        return left.ts - right.ts;
-      })
+      .sort(compareRecentEvents)
       .slice(-limit);
     timings.push({ name: "tail-merge", dur: performance.now() - mergeStart });
 

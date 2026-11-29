@@ -1,7 +1,7 @@
 import { currentSessionReturnAddress, stampSessionReturnAddress, type SessionReturnAddress } from "./session-return-address.ts";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
-import { type InPlaceDelivery } from "@openscout/runtime/in-place";
+import { type InPlaceDelivery } from "@openscout/runtime/harnesses";
 
 import { deliverDirectSessionInput, renderInPlaceDelivery } from "../cli/commands/session.ts";
 
@@ -29,7 +29,7 @@ export function sessionSendDependencies(env: NodeJS.ProcessEnv, brokerUrl?: stri
   return {
     deliver: (input) => deliverDirectSessionInput(env, input, brokerUrl),
     returnAddress: () => currentSessionReturnAddress(env),
-    ownSessionId: () => env.CLAUDE_CODE_SESSION_ID?.trim() || env.CODEX_THREAD_ID?.trim() || null,
+    ownSessionId: () => env.CLAUDE_CODE_SESSION_ID?.trim() || env.CODEX_THREAD_ID?.trim() || env.ANTIGRAVITY_CONVERSATION_ID?.trim() || null,
   };
 }
 
