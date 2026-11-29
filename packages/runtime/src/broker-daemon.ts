@@ -4420,6 +4420,7 @@ const roomConveneService = new RoomConveneService({
   getConversation: (conversationId) => runtime.conversation(conversationId),
   channelInvites: channelInviteService,
   getFlight: (flightId) => journal.getFlight(flightId),
+  flightForInvocation: (invocationId) => runtime.flightForInvocation(invocationId),
   inspectBoardConnection: vercelBoardService
     ? async (connectionId) => {
         const list = await vercelBoardService.status(connectionId);
