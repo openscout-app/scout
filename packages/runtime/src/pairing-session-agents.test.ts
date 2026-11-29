@@ -170,6 +170,13 @@ describe("pairing session agents", () => {
 
   test("uses the bridge default port when pairing config omits one", async () => {
     const originalHome = process.env.HOME;
+    // Other files in the same run can leave home or pairing overrides set;
+    // clear them so the pairing home and port come from HOME and prod defaults.
+    const overrides = ["OPENSCOUT_PAIRING_HOME", "SCOUT_PAIRING_HOME", "OPENSCOUT_PAIRING_DIR",
+      "OPENSCOUT_STATE_DIR", "OPENSCOUT_SUPPORT_DIRECTORY", "OPENSCOUT_SCOUT_HOME", "OPENSCOUT_HOME",
+      "SCOUT_HOME", "OPENSCOUT_INSTANCE", "OPENSCOUT_PAIRING_PORT"] as const;
+    const savedOverrides = overrides.map((name) => [name, process.env[name]] as const);
+    for (const name of overrides) delete process.env[name];
     const tempHome = mkdtempSync(join(tmpdir(), "openscout-pairing-home-"));
     try {
       const pairingRoot = join(tempHome, ".openscout", "state", "pairing");
@@ -196,6 +203,10 @@ describe("pairing session agents", () => {
 
       expect(observedPort).toBe(43_130);
     } finally {
+      for (const [name, value] of savedOverrides) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
       if (originalHome === undefined) {
         delete process.env.HOME;
       } else {
