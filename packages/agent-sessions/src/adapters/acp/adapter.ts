@@ -135,6 +135,7 @@ type PendingPermission = {
   turnId: string;
   blockId: string;
   allowOptionId: string | null;
+  allowAlwaysOptionId: string | null;
   rejectOptionId: string | null;
 };
 
@@ -588,7 +589,7 @@ export class AcpAdapter extends BaseAdapter {
     this.finishTurn("stopped");
   }
 
-  decide(turnId: string, blockId: string, decision: "approve" | "deny"): void {
+  decide(turnId: string, blockId: string, decision: "approve" | "deny", _reason?: string, options?: { scope?: "once" | "always" }): void {
     const key = this.permissionKey(turnId, blockId);
     const cursorPlan = this.pendingCursorPlans.get(key);
     if (cursorPlan) {
@@ -614,7 +615,9 @@ export class AcpAdapter extends BaseAdapter {
     }
 
     this.pendingPermissions.delete(key);
-    const selected = decision === "approve" ? pending.allowOptionId : pending.rejectOptionId;
+    const selected = decision === "approve"
+      ? (options?.scope === "always" && pending.allowAlwaysOptionId ? pending.allowAlwaysOptionId : pending.allowOptionId)
+      : pending.rejectOptionId;
     if (selected) {
       this.writeResult(pending.requestId, {
         outcome: {
@@ -1360,6 +1363,8 @@ export class AcpAdapter extends BaseAdapter {
     }
 
     const allowOptionId = this.permissionOption(options, "allow");
+    const allowAlwaysMatch = options.find((option) => stringValue(option.kind) === "allow_always");
+    const allowAlwaysOptionId = stringValue(allowAlwaysMatch?.optionId);
     const rejectOptionId = this.permissionOption(options, "reject");
     if (this.acpOptions.permissionMode === "auto_approve") {
       this.writeResult(message.id, allowOptionId
@@ -1382,6 +1387,7 @@ export class AcpAdapter extends BaseAdapter {
       turnId: active.turnId,
       blockId,
       allowOptionId,
+      allowAlwaysOptionId,
       rejectOptionId,
     });
 
@@ -1402,6 +1408,8 @@ export class AcpAdapter extends BaseAdapter {
           offersAllowOnce: allowOptionId !== null
             && options.filter(option => option.optionId === allowOptionId).length === 1
             && options.some(option => option.optionId === allowOptionId && option.kind === "allow_once"),
+          offersAllowAlways: allowAlwaysOptionId !== null
+            && options.filter(option => option.optionId === allowAlwaysOptionId).length === 1,
         },
       },
     });

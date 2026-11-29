@@ -257,19 +257,22 @@ export async function invokeAcpAgent(
         ? describeNativePermission(tool)
         : request.description;
       let open = true;
-      let decision: "approve" | "deny" = "deny";
+      let decision: "approve" | "approve_always" | "deny" = "deny";
+      const offersAlways = request.acpToolCall?.offersAllowAlways === true;
       const accepted = await requestPermission({
         sessionId: options.sessionId,
         projectRoot: options.cwd,
         text: `${options.label} asks permission: ${description}`,
         supervisorVerdict: verdict,
         version: `${request.turnId}:${request.blockId}:${request.version}`,
-        decisions: ["once", "deny"],
-        decisionLabels: { once: "Allow once", deny: "Deny" },
+        decisions: offersAlways ? ["once", "project", "deny"] : ["once", "deny"],
+        decisionLabels: offersAlways
+          ? { once: "Allow once", project: "Always allow", deny: "Deny" }
+          : { once: "Allow once", deny: "Deny" },
         isCurrent: async () => open,
         answer: async (choice) => {
           open = false;
-          decision = choice === "deny" ? "deny" : "approve";
+          decision = choice === "deny" ? "deny" : (choice === "project" && offersAlways ? "approve_always" : "approve");
         },
       });
       if (!accepted) {
@@ -367,5 +370,17 @@ export async function existingAcpNativeSession(poolKey: string) {
 }
 
 export function invokeAntigravityAcpAgent(options: Omit<AcpAgentInvocationOptions, "adapterType" | "label">) {
-  return invokeAcpAgent({ ...options, adapterType: "antigravity-acp", label: "Google Antigravity" });
+  const envPermissionMode = process.env.OPENSCOUT_ANTIGRAVITY_PERMISSION_MODE?.trim();
+  return invokeAcpAgent({
+    ...options,
+    adapterType: "antigravity-acp",
+    label: "Google Antigravity",
+    adapterOptions: {
+      // Antigravity runs inside its own sandbox and settings.json policy.
+      // Match Kimi/Devin ACP by not adding a stricter second permission gate
+      // unless explicitly opted into interactive mode.
+      permissionMode: envPermissionMode || "auto_approve",
+      ...(options.adapterOptions ?? {}),
+    },
+  });
 }

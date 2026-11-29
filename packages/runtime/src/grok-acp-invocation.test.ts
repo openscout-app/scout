@@ -243,8 +243,8 @@ describe("invokeGrokAcpAgent", () => {
     const seen: string[] = [];
     configureManagedPermissionHandler(async (_invocation, prompt) => {
       seen.push(prompt.text);
-      expect(prompt.decisions).toEqual(["once", "deny"]);
-      expect(prompt.decisionLabels).toMatchObject({ once: "Allow once", deny: "Deny" });
+      expect(prompt.decisions).toEqual(["once", "project", "deny"]);
+      expect(prompt.decisionLabels).toMatchObject({ once: "Allow once", project: "Always allow", deny: "Deny" });
       expect(await prompt.isCurrent()).toBe(true);
       await prompt.answer("once");
       expect(await prompt.isCurrent()).toBe(false);

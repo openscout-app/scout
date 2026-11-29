@@ -150,7 +150,7 @@ export type CreateLocalAgentClientOptions = {
   signal?: AbortSignal;
 };
 
-export type LocalAgentPermissionDecision = "approve" | "deny";
+export type LocalAgentPermissionDecision = "approve" | "approve_always" | "deny";
 
 /** A live ACP `session/request_permission` the turn is waiting on. */
 export type LocalAgentPermissionRequest = {
@@ -531,7 +531,11 @@ export async function waitForTurnEnd(options: {
           };
           const answer = (decision: LocalAgentPermissionDecision): void => {
             try {
-              registry.decide({ ...request, decision });
+              if (decision === "approve_always") {
+                registry.decide({ ...request, decision: "approve", scope: "always" });
+              } else {
+                registry.decide({ ...request, decision });
+              }
             } catch {
               // The turn ended, or this version was already answered.
             }
