@@ -2845,7 +2845,7 @@ describe("two-verb MCP contract", () => {
     { to: "worker" },
     { operator: true },
     { operator: true, defaultAction: "staging", options: ["staging", "prod"], window: 60 },
-    { operator: true, permission: true, because: "deploy blocked" },
+    { operator: true, permission: true, because: "deploy blocked", subject: { kind: "show", itemId: "e".repeat(64), showId: "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0" } },
     // A reason rides on an agent ask; --notify on an agent ask returns on acceptance.
     { to: "worker", because: "the release branch is red" },
     { projectPath: "/repo", harness: "claude", skill: "review", because: "the release branch is red" },
@@ -2869,7 +2869,7 @@ describe("two-verb MCP contract", () => {
     expect(result.isError).not.toBe(true);
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({ requestId: "stable", senderId: "sender", body: "payload", replyMode: "notify", task: { version: 1 } });
-    for (const key of ["operator", "fyi", "ref", "continue", "cancel", "notify", "defaultAction", "options", "window", "permission", "because", "skill"] as const)
+    for (const key of ["operator", "fyi", "ref", "continue", "cancel", "notify", "defaultAction", "options", "window", "permission", "because", "skill", "subject"] as const)
       if (key in route) expect((calls[0]!.task as any)[key]).toEqual((route as any)[key]);
   });
   test.each([
