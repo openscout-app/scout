@@ -734,6 +734,8 @@ export type MobileInboxItem = {
   options?: string[];
   /** A runtime permission request: what it asks, laid out, and the answers it takes. */
   permission?: { display?: NativePermissionDisplay; decisions: Array<"approve" | "always" | "deny"> };
+  /** A known failure cause id; `title` names it and `detail` carries the fix. */
+  cause?: string | null;
 };
 
 function approvalInboxItemId(
@@ -816,6 +818,7 @@ function mobileInboxItemFromSessionAttention(item: SessionAttentionItem): Mobile
     detail: item.detail,
     ...(item.actionKind ? { actionKind: item.actionKind } : {}),
     ...(item.approval ? { actionStatus: item.approval.actionStatus } : {}),
+    ...(item.cause ? { cause: item.cause.id } : {}),
   };
 }
 

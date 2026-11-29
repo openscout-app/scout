@@ -607,12 +607,16 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
     }
 
     if (this.currentTurn && this.currentTurn.status !== "stopped") {
+      // Claude Code reports an API failure (a rejected login, for one) as
+      // `subtype: "success"` with `is_error: true` and the error as `result`.
+      // Only a turn that reached the model completes.
+      const failed = event.subtype === "error" || event.is_error === true;
+      if (event.is_error === true && typeof event.result === "string" && event.result.trim()) {
+        events.push(...this.emitError(this.currentTurn, event.result.trim()));
+      }
       // Topology refresh is shell-owned; fixtures emit topology_observed separately.
       events.push(this.sessionUpdateEvent());
-      events.push(...this.endTurn(
-        this.currentTurn,
-        event.subtype === "error" ? "failed" : "completed",
-      ));
+      events.push(...this.endTurn(this.currentTurn, failed ? "failed" : "completed"));
     }
     return events;
   }

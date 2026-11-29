@@ -164,7 +164,7 @@ async function sendMobileInboxPushNotification(item: MobileInboxItem, snapshot: 
   const notification = agentNotificationForSessionAttention({ item, snapshot });
   const result = await broadcastApnsAlertToActiveMobileDevices({
     title: "Scout",
-    body: genericMobileInboxAlertBody(item.kind),
+    body: genericMobileInboxAlertBody(item.kind, item.cause),
     ...pushDeliveryForLevel(notification.level),
     threadId: "scout.inbox",
     payload: {
@@ -207,7 +207,9 @@ async function sendMobileInboxPushNotification(item: MobileInboxItem, snapshot: 
   }
 }
 
-function genericMobileInboxAlertBody(kind: string): string {
+function genericMobileInboxAlertBody(kind: string, cause?: string | null): string {
+  // Plain text that leaves the host: a cause name, never the error or the fix.
+  if (cause === "auth_expired") return "A local agent stopped: its login expired.";
   switch (kind) {
     case "approval": return "A local agent is asking for approval.";
     case "question": return "A local agent has a question.";
