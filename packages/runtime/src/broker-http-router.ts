@@ -1,3 +1,7 @@
+import { onLifecycle, lifecycleTail, lifecycleErrors } from "./lifecycle/index.js";
+import { claudeAdapter } from "./lifecycle/adapters/claude.js";
+import { antigravityAdapter } from "./lifecycle/adapters/antigravity.js";
+import type { LifecyclePoint } from "./lifecycle/types.js";
 import { homedir } from "node:os";
 import { SkillLookupError } from "./skills.js";
 import { skillAsk, skillRunSchema, skillRunResult, targetSkills } from "./broker-skills.js";
@@ -337,7 +341,7 @@ export type BrokerHttpRouterDeps = {
   /** Tool output from a post-tool hook: hijack text raises the session's suspicion. It never decides anything. */
   toolOutput?: (input: { harness: string; sessionId: string; cwd: string; toolName?: string; output: string }) => { suspicious: string | null };
   /** Scout's entries in harness settings: `scout hooks` reads, applies and removes them. */
-  harnessHooks?: Pick<HarnessHooks, "status" | "apply" | "remove">;
+  harnessHooks?: Pick<HarnessHooks, "status" | "apply" | "remove" | "lifecycleStatus">;
   journal: BrokerHttpJournal;
   knownInvocations: Map<string, InvocationRequest>;
   brokerService: ActiveScoutBrokerService;
@@ -938,6 +942,26 @@ export function createBrokerHttpRouter(
     }
     return;
   }
+  if ((method === "POST" && url.pathname === "/v1/lifecycle/raw") || (method === "GET" && url.pathname === "/v1/lifecycle/tail")) {
+    if (request.transportContext?.transport === "remote" || request.transportContext?.guest || request.transportContext?.scoped
+      || request.headers.origin || request.headers["x-openscout-forwarded-node-id"]) {
+      json(response, 403, { error: "local_only" }); return;
+    }
+    if (method === "GET") { json(response, 200, { events: lifecycleTail() }); return; }
+    const harness = url.searchParams.get("harness"), rawPoint = url.searchParams.get("point");
+    const adapter = harness === "claude" ? claudeAdapter(nodeId) : harness === "antigravity" ? antigravityAdapter(nodeId) : null;
+    const point = adapter && (Object.entries(adapter.points).find(([key, value]) => key === rawPoint || value === rawPoint)?.[0] as LifecyclePoint | undefined);
+    // Read the whole body before answering: a response that ends first can discard it.
+    // Whatever happens, the hook gets 204 and the dispatch runs after the reply.
+    let input: unknown = null, inputError: unknown;
+    try { input = await readRequestBody<unknown>(request, { maxBytes: 1024 * 1024 }); } catch (error) { inputError = error; }
+    try { response.writeHead(204); response.end(); } catch { /* the hook already left */ }
+    if (adapter && point) {
+      void onLifecycle({ adapter, point, input, nodeId, ...(inputError !== undefined ? { inputError } : {}) })
+        .catch(error => { try { console.error("[lifecycle] ingress failure", error); } catch { /* ignore */ } });
+    }
+    return;
+  }
   if ((method === "GET" && url.pathname === "/v1/hooks")
     || (method === "POST" && (url.pathname === "/v1/hooks/apply" || url.pathname === "/v1/hooks/remove"))) {
     // Harness settings belong to this machine's login: only a local CLI edits them.
@@ -955,13 +979,18 @@ export function createBrokerHttpRouter(
       };
       if (method === "GET") {
         const harness = parseHarness(url.searchParams.get("harness"));
-        json(response, 200, { hooks: harness ? await hooks.status(harness) : await hooks.status() });
+        json(response, 200, {
+          hooks: harness ? await hooks.status(harness) : await hooks.status(),
+          lifecycle: await hooks.lifecycleStatus(harness),
+          lifecycleErrors: lifecycleErrors().filter(error => !harness || error.harness === harness),
+        });
       } else {
-        const body = await readRequestBody<{ harness?: unknown }>(request, { maxBytes: 1024 });
+        const body = await readRequestBody<{ harness?: unknown; dryRun?: unknown }>(request, { maxBytes: 1024 });
         const harness = parseHarness(body?.harness);
+        const options = { dryRun: body?.dryRun === true };
         json(response, 200, url.pathname.endsWith("/apply")
-          ? (harness ? await hooks.apply(harness) : await hooks.apply())
-          : (harness ? await hooks.remove(harness) : await hooks.remove()));
+          ? await hooks.apply(harness, options)
+          : await hooks.remove(harness, options));
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

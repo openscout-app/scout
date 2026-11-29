@@ -1,6 +1,7 @@
 import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/client";
 import { resolveBrokerControlUrl } from "@openscout/runtime/config";
 import type { HarnessHookStatus, HarnessHookTarget, HarnessHooksResult, HarnessHooksSkipReason } from "../../../../runtime/src/harness-hooks.js";
+import type { LifecycleChange, LifecyclePointStatus } from "../../../../runtime/src/lifecycle/install.js";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 
@@ -8,6 +9,7 @@ type HooksOptions = {
   command: "status" | "apply" | "remove";
   harness?: HarnessHookTarget;
   json: boolean;
+  dryRun: boolean;
   help: boolean;
 };
 
@@ -22,27 +24,33 @@ export function renderHooksCommandHelp(): string {
   return [
     "Usage:",
     "  scout hooks [status] [claude|antigravity] [--json]",
-    "  scout hooks apply [claude|antigravity] [--json]",
-    "  scout hooks remove [claude|antigravity] [--json]",
+    "  scout hooks apply [claude|antigravity] [--dry-run] [--json]",
+    "  scout hooks remove [claude|antigravity] [--dry-run] [--json]",
     "",
     "Scout's hooks in harness settings. The runtime writes them and takes them out.",
     "Claude Code: a PermissionRequest hook, so permission dialogs in any Claude session",
     "can be answered from Scout.",
     "Antigravity: non-blocking PreToolUse/PostToolUse/Stop hooks, so questions and",
     "approval gates in native Antigravity sessions show up in Scout.",
+    "Lifecycle: one silent hook per Claude Code point (session start, prompt, tools,",
+    "turn end, subagent, compact, session end), so Scout sees each moment. They do",
+    "nothing yet. Antigravity's moments come through its permission entry.",
     "",
     "apply   Add Scout's entries. Running it again changes nothing.",
     "remove  Take out Scout's entries, scripts, and hook state. Nothing of Scout's stays behind.",
+    "",
+    "--dry-run  Show the lifecycle files that would change, and write nothing.",
   ].join("\n");
 }
 
 export function parseHooksCommandOptions(args: string[]): HooksOptions {
-  const result: HooksOptions = { command: "status", json: false, help: false };
+  const result: HooksOptions = { command: "status", json: false, dryRun: false, help: false };
   const positional: string[] = [];
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]!;
     if (arg === "--help" || arg === "-h" || arg === "help") return { ...result, help: true };
     if (arg === "--json") { result.json = true; continue; }
+    if (arg === "--dry-run") { result.dryRun = true; continue; }
     if (arg === "--harness") {
       const next = args[i + 1];
       if (!next) throw new ScoutCliError("--harness requires claude or antigravity");
@@ -69,6 +77,7 @@ export function parseHooksCommandOptions(args: string[]): HooksOptions {
     const only = positional[0]!;
     const asHarness = normalizeHookHarness(only);
     if (asHarness) {
+      if (result.dryRun) throw new ScoutCliError("--dry-run goes with apply or remove");
       result.command = "status";
       result.harness = result.harness ?? asHarness;
       return result;
@@ -79,6 +88,7 @@ export function parseHooksCommandOptions(args: string[]): HooksOptions {
     throw new ScoutCliError(`Unknown hooks command: ${command}`);
   }
   result.command = command;
+  if (result.dryRun && command === "status") throw new ScoutCliError("--dry-run goes with apply or remove");
   if (positional[1]) {
     const target = normalizeHookHarness(positional[1]);
     if (!target) throw new ScoutCliError(`Unknown hooks harness: ${positional[1]}`);
@@ -103,14 +113,42 @@ function describeHook(hook: HarnessHookStatus): string {
   return lines.join("\n");
 }
 
+const POINT_STATE: Record<LifecyclePointStatus["state"], string> = {
+  applied: "applied",
+  absent: "not applied",
+  stale: "needs apply",
+  "via-permission-entry": "through the permission entry",
+  broker: "seen by the runtime",
+};
+
+export function describeLifecyclePoint(point: LifecyclePointStatus): string {
+  const product = point.harness === "antigravity" ? "Antigravity" : point.harness === "scout" ? "Scout" : "Claude Code";
+  const last = point.lastEventAt === null ? "never" : new Date(point.lastEventAt).toISOString();
+  const line = `${product} ${point.hook} (${point.point}): ${POINT_STATE[point.state]}; last event ${last}`;
+  return point.detail ? `${line}\n  ${point.detail}` : line;
+}
+
+function describeChange(change: LifecycleChange): string {
+  const what = change.before === null ? "create" : change.after === null ? "delete" : "edit";
+  return `  ${what} ${change.path}`;
+}
+
 export function renderHooksResult(result: HarnessHooksResult): string {
   const verb = result.action === "apply" ? "Applied" : "Removed";
-  const head = result.outcome === "skipped"
-    ? `Nothing changed. ${result.reason ? SKIP_REASONS[result.reason] : ""}`.trim()
-    : result.outcome === "unchanged"
-      ? (result.action === "apply" ? "Already applied; nothing changed." : "Nothing to remove.")
-      : `${verb} Scout's hooks.`;
-  return [head, ...result.hooks.map(describeHook)].join("\n");
+  const changes = result.changes ?? [];
+  const head = result.dryRun
+    ? (changes.length ? `Would ${result.action === "apply" ? "apply" : "remove"} Scout's lifecycle hooks. Nothing was written.` : "Nothing would change.")
+    : result.outcome === "skipped"
+      ? `Nothing changed. ${result.reason ? SKIP_REASONS[result.reason] : ""}`.trim()
+      : result.outcome === "unchanged"
+        ? (result.action === "apply" ? "Already applied; nothing changed." : "Nothing to remove.")
+        : `${verb} Scout's hooks.`;
+  return [
+    head,
+    ...changes.map(describeChange),
+    ...result.hooks.map(describeHook),
+    ...(result.lifecycle ?? []).map(describeLifecyclePoint),
+  ].join("\n");
 }
 
 export async function runHooksCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
@@ -124,7 +162,9 @@ export async function runHooksCommand(context: ScoutCommandContext, args: string
   try {
     result = await requestScoutBrokerJson<typeof result>(baseUrl, path, {
       method: options.command === "status" ? "GET" : "POST",
-      ...(options.command === "status" ? {} : { body: options.harness ? { harness: options.harness } : {} }),
+      ...(options.command === "status" ? {} : {
+        body: { ...(options.harness ? { harness: options.harness } : {}), ...(options.dryRun ? { dryRun: true } : {}) },
+      }),
       socketPath: context.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || undefined,
       signal: AbortSignal.timeout(15_000),
     });
@@ -140,5 +180,8 @@ export async function runHooksCommand(context: ScoutCommandContext, args: string
     throw error;
   }
   if (options.json) { context.output.writeText(JSON.stringify(result, null, 2)); return; }
-  context.output.writeText("action" in result ? renderHooksResult(result) : result.hooks.map(describeHook).join("\n"));
+  const errors = "lifecycleErrors" in result && Array.isArray(result.lifecycleErrors) ? result.lifecycleErrors as Array<{ harness: string; point: string; layer: string; count: number; last: { message: string; at: number } }> : [];
+  const points = "lifecycle" in result && Array.isArray(result.lifecycle) ? result.lifecycle as LifecyclePointStatus[] : [];
+  const output = "action" in result ? renderHooksResult(result) : [...result.hooks.map(describeHook), ...points.map(describeLifecyclePoint)].join("\n");
+  context.output.writeText([output, ...errors.map(error => error.harness + " " + error.point + " " + error.layer + ": " + error.count + " errors; last " + new Date(error.last.at).toISOString() + ": " + error.last.message)].filter(Boolean).join("\n"));
 }

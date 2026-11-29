@@ -96,7 +96,14 @@ export type PermissionHookDeps = {
   recordsDirectory?: string;
   now?: () => number;
   maxWaitMs?: number;
+  /** Sends the raw hook input to the runtime's lifecycle route. The CLI passes the real one; tests and other callers send nothing. */
+  forwardLifecycle?: (point: string, raw: string) => Promise<void>;
+  /** How long the hook waits for that send after answering. */
+  lifecycleWaitMs?: number;
 };
+
+/** The longest an Antigravity hook stays open after its answer, for the lifecycle send. */
+const LIFECYCLE_FORWARD_WAIT_MS = 300;
 
 export async function runPermissionHookCommand(_context: ScoutCommandContext, args: string[]): Promise<void> {
   const target = args[0];
@@ -110,7 +117,7 @@ export async function runPermissionHookCommand(_context: ScoutCommandContext, ar
     return;
   }
   if (target === "antigravity") {
-    await handleAntigravityPermissionHook(raw);
+    await handleAntigravityPermissionHook(raw, { forwardLifecycle: forwardLifecycleRaw });
     return;
   }
   await handleClaudePermissionHook(raw);
@@ -224,7 +231,55 @@ function isAntigravityPolicyGatedTool(toolName: string): boolean {
   );
 }
 
+/**
+ * Antigravity's lifecycle spoke. Its hooks need a decision on PreToolUse and JSON on every
+ * event, so Scout installs no silent lifecycle hook there: this entry, which already
+ * answers, also passes the raw input on. The send starts first, the answer is written
+ * without waiting for it, and the hook then waits at most `lifecycleWaitMs` before it exits.
+ * A failed or slow send changes nothing the harness sees.
+ */
 export async function handleAntigravityPermissionHook(raw: string, deps: PermissionHookDeps = {}): Promise<void> {
+  const forwarding = startLifecycleForward(raw, deps);
+  try {
+    await answerAntigravityHook(raw, deps);
+  } finally {
+    await forwarding;
+  }
+}
+
+function startLifecycleForward(raw: string, deps: PermissionHookDeps): Promise<void> {
+  try {
+    const event = (JSON.parse(raw) as { hookEventName?: unknown })?.hookEventName;
+    if (!deps.forwardLifecycle || typeof event !== "string" || !/^[A-Za-z]{1,64}$/.test(event)) return Promise.resolve();
+    const send = deps.forwardLifecycle(event, raw).catch(() => undefined);
+    const waitMs = deps.lifecycleWaitMs ?? LIFECYCLE_FORWARD_WAIT_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cap = new Promise<void>(resolve => { timer = setTimeout(resolve, waitMs); });
+    return Promise.race([send, cap]).then(() => { if (timer) clearTimeout(timer); }, () => undefined);
+  } catch {
+    return Promise.resolve();
+  }
+}
+
+/** Posts the raw input as it came. The route answers 204, so the body is never parsed. */
+async function forwardLifecycleRaw(point: string, raw: string): Promise<void> {
+  try {
+    const url = new URL("/v1/lifecycle/raw", resolvePermissionHookBrokerUrl());
+    url.searchParams.set("harness", "antigravity");
+    url.searchParams.set("point", point);
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: raw,
+      signal: AbortSignal.timeout(1_000),
+    });
+    await response.body?.cancel().catch(() => undefined);
+  } catch {
+    // Reported by the runtime when it gets there; the hook never sees it.
+  }
+}
+
+async function answerAntigravityHook(raw: string, deps: PermissionHookDeps): Promise<void> {
   const post = deps.post ?? postJson;
   const write = deps.write ?? ((text: string) => { process.stdout.write(text); });
   const nowFn = deps.now ?? Date.now;
