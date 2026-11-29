@@ -8,6 +8,7 @@ import type {
 } from "@openscout/protocol";
 import { mintChannelId, readChannelInvites } from "@openscout/protocol";
 import type { BrokerChannelInviteService } from "./broker-channel-invite-service.js";
+import type { VercelBoardRoomBridge } from "./vercel-board/room-bridge.js";
 import { OperationError } from "./operations/define-operation.js";
 import {
   normalizeRoomParticipant,
@@ -103,6 +104,8 @@ export interface RoomConveneServiceDeps {
     board?: string;
     channels?: string[];
   } | null>;
+  /** Optional Board-backed room bridge for `rooms.read` and `rooms.say`. */
+  readonly boardRooms?: VercelBoardRoomBridge;
   readonly warn?: (message: string, error?: unknown) => void;
 }
 
@@ -514,39 +517,87 @@ export class RoomConveneService {
     return { convenes };
   }
 
-  private resolveRoomTarget(roomRef: string): { channelId: string; title: string | null; conveneId: string | null } {
+  private resolveRoomTarget(roomRef: string): {
+    channelId: string;
+    title: string | null;
+    conveneId: string | null;
+    board?: { connectionId: string; channel: string };
+  } {
     const trimmed = roomRef.trim();
+    const recordTarget = (record: RoomConveneRecord) => ({
+      channelId: record.channelId,
+      title: record.title,
+      conveneId: record.id,
+      ...(record.venue === "vercel-board" && record.board?.connectionId && record.board?.channel
+        ? { board: { connectionId: record.board.connectionId, channel: record.board.channel } }
+        : {}),
+    });
     const byId = this.records.get(trimmed);
     if (byId) {
-      return { channelId: byId.channelId, title: byId.title, conveneId: byId.id };
+      return recordTarget(byId);
     }
     const ordered = [...this.records.values()].sort((a, b) => b.createdAt - a.createdAt);
     const byChannel = ordered.find((record) => record.channelId === trimmed);
     if (byChannel) {
-      return { channelId: byChannel.channelId, title: byChannel.title, conveneId: byChannel.id };
+      return recordTarget(byChannel);
     }
     const lower = trimmed.toLowerCase();
     const byTitle = ordered.find((record) => record.title.toLowerCase() === lower);
     if (byTitle) {
-      return { channelId: byTitle.channelId, title: byTitle.title, conveneId: byTitle.id };
+      return recordTarget(byTitle);
+    }
+    const boardRoom = this.deps.boardRooms?.resolve(trimmed);
+    if (boardRoom) {
+      return {
+        channelId: boardRoom.conversationId,
+        title: boardRoom.title,
+        conveneId: null,
+        board: { connectionId: boardRoom.connectionId, channel: boardRoom.channel },
+      };
     }
     const existingConv = this.deps.getConversation(trimmed);
     if (existingConv) {
+      const meta = existingConv.metadata as Record<string, unknown> | undefined;
+      if (typeof meta?.vercelBoardConnectionId === "string" && typeof meta?.vercelBoardChannel === "string" && this.deps.boardRooms) {
+        return {
+          channelId: existingConv.id,
+          title: existingConv.title ?? null,
+          conveneId: null,
+          board: { connectionId: meta.vercelBoardConnectionId, channel: meta.vercelBoardChannel },
+        };
+      }
       return { channelId: existingConv.id, title: existingConv.title ?? null, conveneId: null };
     }
     throw new OperationError(
       404,
       "room_not_found",
       `No room found matching "${trimmed}".`,
-      "Pass a convene ID (cnv-...), opaque channel ID (chn-...), or convened room title.",
+      "Pass a convene ID (cnv-...), opaque channel ID (chn-...), convened room title, or board:<connectionId>:<channel>.",
     );
   }
 
   async read(input: RoomsReadInput): Promise<RoomsReadOutput> {
+    const target = this.resolveRoomTarget(input.room);
+    if (target.board) {
+      if (!this.deps.boardRooms) {
+        throw new OperationError(503, "room_read_unavailable", "Board room reading is not available on this broker.");
+      }
+      const messages = await this.deps.boardRooms.read({
+        connectionId: target.board.connectionId,
+        channel: target.board.channel,
+        limit: input.limit,
+        ...(input.since !== undefined ? { since: input.since } : {}),
+      });
+      return {
+        channelId: target.channelId,
+        title: target.title,
+        conveneId: target.conveneId,
+        messages: [...messages],
+      };
+    }
     if (!this.deps.readRoomMessages) {
       throw new OperationError(503, "room_read_unavailable", "Room message reading is not available on this broker.");
     }
-    const target = this.resolveRoomTarget(input.room);
     const messages = await this.deps.readRoomMessages({
       conversationId: target.channelId,
       limit: input.limit,
@@ -561,11 +612,31 @@ export class RoomConveneService {
   }
 
   async say(input: RoomsSayInput): Promise<RoomsSayOutput> {
+    const target = this.resolveRoomTarget(input.room);
+    const actorId = input.actorId?.trim() || this.deps.operatorId;
+    if (target.board) {
+      if (!this.deps.boardRooms) {
+        throw new OperationError(503, "room_say_unavailable", "Board room posting is not available on this broker.");
+      }
+      const posted = await this.deps.boardRooms.say({
+        connectionId: target.board.connectionId,
+        channel: target.board.channel,
+        body: input.body,
+        ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
+        actorId,
+        ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+      });
+      return {
+        channelId: target.channelId,
+        conveneId: target.conveneId,
+        messageId: posted.messageId,
+        actorId,
+        createdAt: posted.createdAt,
+      };
+    }
     if (!this.deps.postRoomMessage) {
       throw new OperationError(503, "room_say_unavailable", "Room posting is not available on this broker.");
     }
-    const target = this.resolveRoomTarget(input.room);
-    const actorId = input.actorId?.trim() || this.deps.operatorId;
     await this.deps.updateConversation(target.channelId, (current) => {
       if (!current) return undefined;
       if (current.participantIds.includes(actorId)) return undefined;

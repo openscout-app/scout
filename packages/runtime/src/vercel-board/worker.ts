@@ -367,9 +367,9 @@ export class VercelBoardWorkerTransport implements VercelBoardTransport {
     await this.call("ensureChannel", { channel });
   }
 
-  async events(query: { channel: string; after?: string; wait?: number; signal?: AbortSignal }) {
+  async events(query: { channel?: string; after?: string; wait?: number; signal?: AbortSignal }) {
     const wait = query.wait === undefined ? undefined : Math.max(0, Math.min(Math.floor(query.wait), 300));
-    const answer = record(await this.call("events", { channel: query.channel, ...(query.after ? { after: query.after } : {}), ...(wait !== undefined ? { wait } : {}) }, {
+    const answer = record(await this.call("events", { ...(query.channel !== undefined ? { channel: query.channel } : {}), ...(query.after ? { after: query.after } : {}), ...(wait !== undefined ? { wait } : {}) }, {
       signal: query.signal, timeoutMs: (wait ?? 0) * 1000 + READ_TIMEOUT_MS,
     }), "event page");
     if (!Array.isArray(answer.events) || answer.events.length > 1000) throw invalid("event list");
