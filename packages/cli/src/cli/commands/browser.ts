@@ -25,7 +25,8 @@ Usage:
   scout browser run <goal> [--adapter <id>] [--allow-origin <origin>] [--json]
   scout browser close [--scope <tab|browser>] [--profile <name>] [--tab <id>] [--adapter <id>] [--json]
 
-Adapters (default order: scout-companion -> scout-native -> scout-safari -> browser-use):
+Adapters (default order: scout-companion -> scout-desktop -> scout-native -> scout-safari -> browser-use):
+  scout-desktop     Browser tabs in Scout Desktop, over the app's local relay (the person sees and can take over).
   scout-native      Real non-headless Chrome over CDP (--mode managed for isolated persistent profiles; --mode regular for open-only). Supports screenshot, resize, profiles, and label-based click/fill.
   scout-companion   Scout Browser Companion MV3 extension on signed-in Chrome/Safari tabs (CSS selectors only; active tab).
   scout-safari      Direct macOS Safari tab control and DOM inspection (CSS selectors only; requires Safari Developer > Allow JavaScript from Apple Events).
