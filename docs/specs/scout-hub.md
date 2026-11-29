@@ -486,7 +486,7 @@ the apps, digests and quiet hours; crew workspaces.
 
 ## Decisions
 
-Settled by Art on 2026-11-26.
+Settled by Art on 2026-11-26 (1–5) and 2026-11-28 (6–7).
 
 1. **Privacy is tiered.** Sealed: transcripts, phone streams, push, sealed DMs.
    Readable: coordination events. Reason: keyword subscriptions and remote MCP
@@ -501,9 +501,6 @@ Settled by Art on 2026-11-26.
    later.
 5. **Slack and Vercel go through Hub when the user is signed in.** Local-only
    setups keep the broker-supervised workers.
-
-Proposed, not yet confirmed by Art:
-
 6. **Local clients reach Hub through their broker.** A CLI or MCP call on a
    machine with a broker goes over the broker's Hub link, never directly to
    Hub. Reason: one credential per machine, and calls queue while offline.
