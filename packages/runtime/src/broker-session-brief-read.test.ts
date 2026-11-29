@@ -1,0 +1,685 @@
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import {
+  registerSecretValue,
+  resetSecretRegistryForTests,
+} from "@openscout/agent-sessions/secret-redaction";
+import {
+  OBSERVED_SESSION_BRIEF_LIMITS,
+  OBSERVED_SESSION_BRIEF_SCHEMA,
+  OBSERVED_SESSION_RADAR_SCHEMA,
+  type AgentEndpoint,
+  type ObservedSessionBrief,
+  type ObservedSessionRadar,
+  type ObservedSessionWorkspaceFootprint,
+} from "@openscout/protocol";
+import { createBrokerHttpRouter, type BrokerHttpRouterDeps } from "./broker-http-router.js";
+import {
+  createSessionBriefRead,
+  createSessionRadarRead,
+  readWorkspaceFootprint,
+  SESSION_BRIEF_FULL_READ_MAX_BYTES,
+  SESSION_BRIEF_HEAD_READ_BYTES,
+  SESSION_BRIEF_TAIL_READ_BYTES,
+} from "./broker-session-brief-read.js";
+import { meshRouteTierFor } from "./mesh-route-matrix.js";
+import { execSystemFile } from "./system-probes/exec.js";
+import type { DiscoveredTranscript, DiscoverySnapshot } from "./tail/types.js";
+
+const root = realpathSync(mkdtempSync(join(tmpdir(), "scout-session-brief-")));
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+afterEach(() => resetSecretRegistryForTests());
+
+let seq = 0;
+const BASE_NOW_MS = Date.parse("2026-06-15T12:00:30Z");
+
+const STUB_WORKSPACE: ObservedSessionWorkspaceFootprint = {
+  available: true,
+  repoRoot: root,
+  repoName: basename(root),
+  branch: "feat/briefs",
+  headCommit: "abc1234",
+  dirtyFiles: ["src/a.ts"],
+  changedCount: 1,
+  ahead: 2,
+  behind: 0,
+};
+
+function writeJsonl(records: unknown[]): string {
+  const path = join(root, `transcript-${++seq}.jsonl`);
+  const content = records
+    .map((entry) => (typeof entry === "string" ? entry : JSON.stringify(entry)))
+    .join("\n");
+  writeFileSync(path, `${content}\n`);
+  return path;
+}
+
+function makeCache(
+  transcripts: DiscoveredTranscript[],
+  sources: Array<{ harness: string; availability: "available" | "unavailable" | "unknown" | "not_scanned" }> = [
+    { harness: "claude", availability: "available" },
+    { harness: "codex", availability: "available" },
+    { harness: "pi", availability: "available" },
+  ],
+): DiscoverySnapshot {
+  return {
+    generatedAt: BASE_NOW_MS,
+    processes: [],
+    transcripts,
+    totals: {
+      total: 0,
+      transcripts: transcripts.length,
+      scoutManaged: 0,
+      hudsonManaged: 0,
+      unattributed: transcripts.length,
+    },
+    readStatus: {
+      initialized: true,
+      scope: "shallow",
+      sources: sources.map((source) => ({ ...source, processes: "available" as const })),
+    },
+  };
+}
+
+function transcriptEntry(
+  overrides: Partial<DiscoveredTranscript> & { source: string; sessionId: string; transcriptPath: string },
+): DiscoveredTranscript {
+  return {
+    cwd: root,
+    project: basename(root),
+    harness: "unattributed",
+    mtimeMs: BASE_NOW_MS - 5_000,
+    size: 128,
+    ...overrides,
+  };
+}
+
+class MockResponse extends EventEmitter {
+  status = 0;
+  body = "";
+  writableEnded = false;
+  writeHead(status: number) {
+    this.status = status;
+  }
+  end(chunk = "") {
+    this.body += chunk;
+    this.writableEnded = true;
+  }
+}
+
+async function runGit(cwd: string, args: readonly string[]): Promise<string> {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+  const res = await execSystemFile("git", args, {
+    cwd,
+    env: {
+      ...env,
+      GIT_AUTHOR_NAME: "Test Operator",
+      GIT_AUTHOR_EMAIL: "operator@example.invalid",
+      GIT_COMMITTER_NAME: "Test Operator",
+      GIT_COMMITTER_EMAIL: "operator@example.invalid",
+      GIT_TERMINAL_PROMPT: "0",
+    },
+    timeoutMs: 5_000,
+  });
+  return res.stdout;
+}
+
+describe("createSessionBriefRead", () => {
+  test("extracts redacted goal, latestIntent, bounded recentActions, touchedFiles, and zero raw stdout", async () => {
+    const secret = "sk-live-super-secret-credential-987654";
+    registerSecretValue(secret, "test:secret");
+
+    // Place secret across the 280-char goal boundary to prove redaction runs before clipping.
+    const longPrefix = "Implement deterministic session briefs ".repeat(7); // 273 chars
+    const rawStdoutCanary = "RAW_STDOUT_CANARY_MUST_NEVER_APPEAR";
+    const fileBodyCanary = "FILE_BODY_CANARY_MUST_NEVER_APPEAR";
+
+    const path = writeJsonl([
+      { type: "system", subtype: "init", session_id: "claude-1", cwd: root, timestamp: "2026-06-15T12:00:00Z" },
+      {
+        type: "user",
+        timestamp: "2026-06-15T12:00:01Z",
+        message: {
+          role: "user",
+          content: `<system-reminder>Internal reminder</system-reminder>${longPrefix}${secret} and verify checks`,
+        },
+      },
+      {
+        type: "assistant",
+        timestamp: "2026-06-15T12:00:05Z",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "text", text: `Inspecting runtime router with token ${secret}.` },
+            { type: "tool_use", id: "t1", name: "Read", input: { file_path: join(root, "src/router.ts") } },
+            { type: "tool_use", id: "t2", name: "Edit", input: { file_path: "src/router.ts", old_string: "a", new_string: fileBodyCanary } },
+            { type: "tool_use", id: "t3", name: "Write", input: { file_path: "src/brief.ts", content: fileBodyCanary } },
+            { type: "tool_use", id: "t4", name: "Read", input: { file_path: "../outside-secret.ts" } },
+            { type: "tool_use", id: "t5", name: "Bash", input: { command: `TOKEN=${secret} bun test packages/runtime` } },
+          ],
+        },
+      },
+      {
+        type: "user",
+        timestamp: "2026-06-15T12:00:10Z",
+        message: {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: "t1", content: rawStdoutCanary },
+            { type: "tool_result", tool_use_id: "t2", content: "ok" },
+            { type: "tool_result", tool_use_id: "t3", content: "ok" },
+            { type: "tool_result", tool_use_id: "t4", content: rawStdoutCanary },
+            { type: "tool_result", tool_use_id: "t5", content: `Exit code 0\n${rawStdoutCanary}` },
+          ],
+        },
+      },
+      {
+        type: "assistant",
+        timestamp: "2026-06-15T12:00:20Z",
+        message: {
+          role: "assistant",
+          stop_reason: "end_turn",
+          content: [{ type: "text", text: "All runtime brief checks passed cleanly." }],
+        },
+      },
+    ]);
+
+    const cached = makeCache([
+      transcriptEntry({ source: "claude", sessionId: "claude-1", transcriptPath: path, title: `Task ${secret}` }),
+    ]);
+    const read = createSessionBriefRead({
+      nodeId: "node-1",
+      now: () => BASE_NOW_MS,
+      readCache: () => cached,
+      readEndpoints: () => ({
+        ep1: { id: "ep1", agentId: "builder-agent", nodeId: "node-1", harness: "claude", sessionId: "claude-1" } as AgentEndpoint,
+      }),
+      readWorkspaceFootprint: async () => STUB_WORKSPACE,
+    });
+
+    const res = await read(new URL("http://local/v1/observed-sessions/brief?ref=builder-agent"));
+    expect(res.status).toBe(200);
+    const brief = res.body as ObservedSessionBrief;
+    expect(brief.schema).toBe(OBSERVED_SESSION_BRIEF_SCHEMA);
+    expect(brief.identity).toEqual({ nodeId: "node-1", harness: "claude", nativeSessionId: "claude-1" });
+    expect(brief.links).toEqual([{ kind: "agent", id: "builder-agent" }]);
+    expect(brief.title).toBe("Task [redacted]");
+    expect(brief.goal?.length).toBeLessThanOrEqual(OBSERVED_SESSION_BRIEF_LIMITS.goalChars);
+    expect(brief.goal).not.toContain("Internal reminder");
+    expect(brief.latestIntent).toBe("All runtime brief checks passed cleanly.");
+    expect(brief.activity).toEqual({
+      state: "idle",
+      lastActivityAt: Date.parse("2026-06-15T12:00:20Z"),
+      ageSeconds: 10,
+      activeTool: null,
+    });
+    expect(brief.touchedFiles.map((f) => [f.path, f.state, f.touches])).toEqual([
+      ["src/router.ts", "modified", 2],
+      ["src/brief.ts", "modified", 1],
+    ]);
+    expect(brief.recentActions).toHaveLength(5);
+    expect(brief.recentActions.at(-1)).toEqual({
+      kind: "command",
+      tool: "Bash",
+      target: "TOKEN=[redacted] bun test packages/runtime",
+      status: "completed",
+      at: Date.parse("2026-06-15T12:00:05Z"),
+    });
+    expect(brief.coverage).toMatchObject({
+      headTailTruncated: false,
+      gitAvailable: true,
+      redacted: true,
+      scannedAt: BASE_NOW_MS,
+    });
+
+    const serialized = JSON.stringify(brief);
+    expect(serialized).not.toContain(secret);
+    expect(serialized).not.toContain(secret.slice(0, 12));
+    expect(serialized).not.toContain(rawStdoutCanary);
+    expect(serialized).not.toContain(fileBodyCanary);
+    expect(serialized).not.toContain(path);
+  });
+
+  test("reads > 512 KB active transcripts via bounded 64 KB head + 256 KB newline-snapped tail without 413", async () => {
+    const headRecords = [
+      JSON.stringify({ type: "system", subtype: "init", session_id: "huge-1", cwd: root, timestamp: "2026-06-15T11:00:00Z" }),
+      JSON.stringify({
+        type: "user",
+        timestamp: "2026-06-15T11:00:01Z",
+        message: { role: "user", content: "Original operator goal at the very top of a huge session." },
+      }),
+    ];
+    // Pad the middle well past 512 KB so head and tail windows are disjoint.
+    const fillerLine = JSON.stringify({
+      type: "assistant",
+      timestamp: "2026-06-15T11:30:00Z",
+      message: { role: "assistant", content: [{ type: "text", text: "x".repeat(2_048) }] },
+    });
+    const fillerCount = Math.ceil((SESSION_BRIEF_FULL_READ_MAX_BYTES + 120_000) / (fillerLine.length + 1));
+    const tailRecords = [
+      JSON.stringify({
+        type: "assistant",
+        timestamp: "2026-06-15T12:00:25Z",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "text", text: "Running final verification in tail window." },
+            { type: "tool_use", id: "live-tool", name: "Bash", input: { command: "bun run check" } },
+          ],
+        },
+      }),
+    ];
+
+    const path = join(root, `huge-${++seq}.jsonl`);
+    writeFileSync(path, [...headRecords, ...Array.from({ length: fillerCount }, () => fillerLine), ...tailRecords].join("\n") + "\n");
+
+    const cached = makeCache([transcriptEntry({ source: "claude", sessionId: "huge-1", transcriptPath: path })]);
+    const read = createSessionBriefRead({
+      nodeId: "node-1",
+      now: () => BASE_NOW_MS,
+      readCache: () => cached,
+      readEndpoints: () => ({}),
+      readWorkspaceFootprint: async () => STUB_WORKSPACE,
+    });
+
+    const res = await read(new URL("http://local/v1/observed-sessions/brief?nodeId=node-1&harness=claude&nativeSessionId=huge-1"));
+    expect(res.status).toBe(200);
+    const brief = res.body as ObservedSessionBrief;
+    expect(brief.coverage.headTailTruncated).toBe(true);
+    expect(brief.coverage.transcriptBytes).toBe(SESSION_BRIEF_HEAD_READ_BYTES + SESSION_BRIEF_TAIL_READ_BYTES);
+    expect(brief.goal).toBe("Original operator goal at the very top of a huge session.");
+    expect(brief.latestIntent).toBe("Running final verification in tail window.");
+    expect(brief.activity).toMatchObject({
+      state: "working",
+      activeTool: "Bash",
+      ageSeconds: 5,
+    });
+    expect(brief.recentActions.at(-1)).toMatchObject({
+      kind: "command",
+      tool: "Bash",
+      target: "bun run check",
+      status: "running",
+    });
+  });
+
+  test("refuses symlinked, missing, and mismatched-identity transcripts cleanly", async () => {
+    const realPath = writeJsonl([
+      { type: "system", subtype: "init", session_id: "real-1", cwd: root, timestamp: "2026-06-15T12:00:00Z" },
+    ]);
+    const symlinkPath = join(root, `symlink-${++seq}.jsonl`);
+    symlinkSync(realPath, symlinkPath);
+    const missingPath = join(root, `missing-${++seq}.jsonl`);
+    const mismatchPath = writeJsonl([
+      { type: "system", subtype: "init", session_id: "wrong-id", cwd: root, timestamp: "2026-06-15T12:00:00Z" },
+    ]);
+
+    const cached = makeCache([
+      transcriptEntry({ source: "claude", sessionId: "sym-1", transcriptPath: symlinkPath }),
+      transcriptEntry({ source: "claude", sessionId: "miss-1", transcriptPath: missingPath }),
+      transcriptEntry({ source: "claude", sessionId: "expected-1", transcriptPath: mismatchPath }),
+    ]);
+    const read = createSessionBriefRead({
+      nodeId: "node-1",
+      now: () => BASE_NOW_MS,
+      readCache: () => cached,
+      readWorkspaceFootprint: async () => STUB_WORKSPACE,
+    });
+
+    expect((await read(new URL("http://local/v1/observed-sessions/brief?ref=sym-1"))).status).toBe(503);
+    expect((await read(new URL("http://local/v1/observed-sessions/brief?ref=miss-1"))).status).toBe(503);
+    expect(await read(new URL("http://local/v1/observed-sessions/brief?ref=expected-1"))).toMatchObject({
+      status: 409,
+      body: { error: "session_brief_identity_mismatch" },
+    });
+  });
+
+  test("distinguishes waiting_for_approval, working (<30s open turn), idle (>=30s quiet), errored, and unknown", async () => {
+    const secret = "ghp_secretApprovalToken1234567890";
+    registerSecretValue(secret, "test:gh");
+
+    const waitingPath = writeJsonl([
+      { type: "system", subtype: "init", session_id: "wait-1", cwd: root, timestamp: "2026-06-15T12:00:00Z" },
+      { type: "user", timestamp: "2026-06-15T12:00:01Z", message: { role: "user", content: "Deploy preview" } },
+      {
+        type: "tool_use",
+        tool_name: "AskUserQuestion",
+        tool_use_id: "q1",
+        input: { questions: [{ question: `Approve deploy using ${secret}?` }] },
+        timestamp: "2026-06-15T12:00:20Z",
+      },
+    ]);
+
+    const openRecentPath = writeJsonl([
+      { type: "system", subtype: "init", session_id: "open-recent", cwd: root, timestamp: "2026-06-15T12:00:10Z" },
+      { type: "user", timestamp: "2026-06-15T12:00:20Z", message: { role: "user", content: "Analyze module" } },
+    ]);
+
+    const openStalePath = writeJsonl([
+      { type: "system", subtype: "init", session_id: "open-stale", cwd: root, timestamp: "2026-06-15T11:58:00Z" },
+      { type: "user", timestamp: "2026-06-15T11:59:00Z", message: { role: "user", content: "Old unfinished turn" } },
+    ]);
+
+    const erroredPath = writeJsonl([
+      { type: "system", subtype: "init", session_id: "err-1", cwd: root, timestamp: "2026-06-15T12:00:00Z" },
+      { type: "user", timestamp: "2026-06-15T12:00:01Z", message: { role: "user", content: "Run build" } },
+      {
+        type: "tool_use",
+        tool_name: "Bash",
+        tool_use_id: "b1",
+        input: { command: `AUTH=${secret} bun run build` },
+        timestamp: "2026-06-15T12:00:15Z",
+      },
+      {
+        type: "tool_result",
+        tool_use_id: "b1",
+        is_error: true,
+        content: "Command exited with code 2.\nSECRET_STDOUT_SHOULD_NOT_LEAK",
+        timestamp: "2026-06-15T12:00:16Z",
+      },
+    ]);
+
+    const unknownPath = writeJsonl(["{corrupt-json"]);
+
+    const cached = makeCache([
+      transcriptEntry({ source: "claude", sessionId: "wait-1", transcriptPath: waitingPath }),
+      transcriptEntry({ source: "claude", sessionId: "open-recent", transcriptPath: openRecentPath }),
+      transcriptEntry({ source: "claude", sessionId: "open-stale", transcriptPath: openStalePath }),
+      transcriptEntry({ source: "claude", sessionId: "err-1", transcriptPath: erroredPath }),
+      transcriptEntry({ source: "claude", sessionId: "unk-1", transcriptPath: unknownPath }),
+    ]);
+
+    const read = createSessionBriefRead({
+      nodeId: "node-1",
+      now: () => BASE_NOW_MS,
+      readCache: () => cached,
+      readWorkspaceFootprint: async () => STUB_WORKSPACE,
+    });
+
+    const waitBrief = (await read(new URL("http://local/v1/observed-sessions/brief?ref=wait-1"))).body as ObservedSessionBrief;
+    expect(waitBrief.activity.state).toBe("waiting_for_approval");
+    expect(waitBrief.activity.activeTool).toBe("AskUserQuestion");
+    expect(waitBrief.blockers).toEqual(["Awaiting answer (AskUserQuestion): Approve deploy using [redacted]?"]);
+
+    const recentBrief = (await read(new URL("http://local/v1/observed-sessions/brief?ref=open-recent"))).body as ObservedSessionBrief;
+    expect(recentBrief.activity.state).toBe("working");
+
+    const staleBrief = (await read(new URL("http://local/v1/observed-sessions/brief?ref=open-stale"))).body as ObservedSessionBrief;
+    expect(staleBrief.activity.state).toBe("idle");
+
+    const errBrief = (await read(new URL("http://local/v1/observed-sessions/brief?ref=err-1"))).body as ObservedSessionBrief;
+    expect(errBrief.activity.state).toBe("errored");
+    expect(errBrief.blockers).toEqual(["Failed Bash (exit 2): AUTH=[redacted] bun run build"]);
+    expect(JSON.stringify(errBrief)).not.toContain("SECRET_STDOUT_SHOULD_NOT_LEAK");
+
+    const unkBrief = (await read(new URL("http://local/v1/observed-sessions/brief?ref=unk-1"))).body as ObservedSessionBrief;
+    expect(unkBrief.activity.state).toBe("unknown");
+  });
+
+  test("supports Codex apply_patch + AGENTS.md framing and strict selector / ref disambiguation", async () => {
+    const codexPath = writeJsonl([
+      { type: "session_meta", payload: { id: "shared-id", cwd: root }, timestamp: "2026-06-15T12:00:00Z" },
+      {
+        type: "response_item",
+        timestamp: "2026-06-15T12:00:01Z",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "# AGENTS.md instructions for repo\n<INSTRUCTIONS>rules</INSTRUCTIONS>" }],
+        },
+      },
+      {
+        type: "response_item",
+        timestamp: "2026-06-15T12:00:02Z",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "## My request for Codex:\nWire radar endpoint cleanly" }],
+        },
+      },
+      {
+        type: "response_item",
+        timestamp: "2026-06-15T12:00:05Z",
+        payload: {
+          type: "custom_tool_call",
+          call_id: "patch-1",
+          name: "apply_patch",
+          input: "*** Begin Patch\n*** Update File: packages/runtime/router.ts\n@@\n-old\n+new\n*** End Patch",
+        },
+      },
+      {
+        type: "response_item",
+        timestamp: "2026-06-15T12:00:06Z",
+        payload: {
+          type: "custom_tool_call_output",
+          call_id: "patch-1",
+          output: "Success. Updated the following files:\nM packages/runtime/router.ts",
+        },
+      },
+      {
+        type: "response_item",
+        timestamp: "2026-06-15T12:00:08Z",
+        payload: {
+          type: "message",
+          role: "assistant",
+          phase: "final_answer",
+          content: [{ type: "output_text", text: "Radar endpoint is wired.\n::git-commit{sha=\"123\"}" }],
+        },
+      },
+    ]);
+
+    const claudeDuplicateIdPath = writeJsonl([
+      { type: "system", subtype: "init", session_id: "shared-id", cwd: root, timestamp: "2026-06-15T12:00:00Z" },
+    ]);
+
+    const cached = makeCache([
+      transcriptEntry({ source: "codex", sessionId: "shared-id", transcriptPath: codexPath }),
+      transcriptEntry({ source: "claude", sessionId: "shared-id", transcriptPath: claudeDuplicateIdPath }),
+    ]);
+    const read = createSessionBriefRead({
+      nodeId: "node-1",
+      now: () => BASE_NOW_MS,
+      readCache: () => cached,
+      readWorkspaceFootprint: async () => STUB_WORKSPACE,
+    });
+
+    // Unqualified collision across harnesses -> 409 with candidates
+    const collision = await read(new URL("http://local/v1/observed-sessions/brief?ref=shared-id"));
+    expect(collision.status).toBe(409);
+    expect((collision.body as { candidates: unknown[] }).candidates).toHaveLength(2);
+
+    // Narrowed by harness -> 200
+    const codexRes = await read(new URL("http://local/v1/observed-sessions/brief?ref=shared-id&harness=codex"));
+    expect(codexRes.status).toBe(200);
+    const brief = codexRes.body as ObservedSessionBrief;
+    expect(brief.goal).toBe("Wire radar endpoint cleanly");
+    expect(brief.latestIntent).toBe("Radar endpoint is wired.");
+    expect(brief.touchedFiles).toMatchObject([{ path: "packages/runtime/router.ts", state: "modified", touches: 1 }]);
+
+    // Not found when inventory is available -> 404; invalid/mixed queries -> 400
+    expect((await read(new URL("http://local/v1/observed-sessions/brief?ref=missing-session"))).status).toBe(404);
+    expect((await read(new URL("http://local/v1/observed-sessions/brief?ref=shared-id&nativeSessionId=shared-id"))).status).toBe(400);
+    expect((await read(new URL("http://local/v1/observed-sessions/brief?harness=codex"))).status).toBe(400);
+    expect((await read(new URL("http://local/v1/observed-sessions/brief?ref=shared-id&extra=1"))).status).toBe(400);
+  });
+});
+
+describe("readWorkspaceFootprint", () => {
+  test("reads branch, headCommit, dirtyFiles (preserving leading-space unstaged porcelain), and ahead/behind counts", async () => {
+    const bareRemote = join(root, "remote.git");
+    const repoDir = join(root, "worktree-repo");
+    const nonGitDir = join(root, "plain-folder");
+    mkdirSync(bareRemote, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(nonGitDir, { recursive: true });
+
+    await runGit(bareRemote, ["init", "--bare", "-b", "main"]);
+    await runGit(repoDir, ["init", "-b", "main"]);
+    writeFileSync(join(repoDir, "tracked.ts"), "export const v = 1;\n");
+    await runGit(repoDir, ["add", "tracked.ts"]);
+    await runGit(repoDir, ["commit", "-m", "Initial commit"]);
+    await runGit(repoDir, ["remote", "add", "origin", bareRemote]);
+    await runGit(repoDir, ["push", "-u", "origin", "main"]);
+
+    // Create 1 local ahead commit on main, then modify tracked.ts unstaged (" M tracked.ts") + 21 untracked files.
+    writeFileSync(join(repoDir, "ahead.ts"), "export const ahead = true;\n");
+    await runGit(repoDir, ["add", "ahead.ts"]);
+    await runGit(repoDir, ["commit", "-m", "Local commit"]);
+    writeFileSync(join(repoDir, "tracked.ts"), "export const v = 2;\n");
+    for (let index = 0; index < 21; index += 1) {
+      writeFileSync(join(repoDir, `untracked-${String(index).padStart(2, "0")}.ts`), "// dirty\n");
+    }
+
+    const footprint = await readWorkspaceFootprint(repoDir);
+    expect(footprint.available).toBe(true);
+    expect(footprint.repoRoot).toBe(repoDir);
+    expect(footprint.repoName).toBe("worktree-repo");
+    expect(footprint.branch).toBe("main");
+    expect(footprint.headCommit).toMatch(/^[0-9a-f]{7,}$/u);
+    expect(footprint.dirtyFiles).toContain("tracked.ts");
+    expect(footprint.dirtyFiles).toHaveLength(OBSERVED_SESSION_BRIEF_LIMITS.dirtyFiles);
+    expect(footprint.changedCount).toBe(22);
+    expect(footprint.ahead).toBe(1);
+    expect(footprint.behind).toBe(0);
+
+    expect(await readWorkspaceFootprint(nonGitDir)).toEqual({
+      available: false,
+      repoRoot: null,
+      repoName: null,
+      branch: null,
+      headCommit: null,
+      dirtyFiles: [],
+      changedCount: 0,
+      ahead: null,
+      behind: null,
+    });
+    expect((await readWorkspaceFootprint(null)).available).toBe(false);
+  });
+});
+
+describe("createSessionRadarRead and HTTP router mounts", () => {
+  test("sorts active sessions first then recency, filters project & activeOnly, and enforces local HTTP policy", async () => {
+    const repoAlpha = join(root, "alpha-service");
+    const repoBeta = join(root, "beta-service");
+
+    const idleNewerPath = writeJsonl([
+      { type: "system", subtype: "init", session_id: "idle-newer", cwd: repoAlpha, timestamp: "2026-06-15T12:00:28Z" },
+      { type: "user", timestamp: "2026-06-15T12:00:28Z", message: { role: "user", content: "Shipped alpha docs" } },
+      {
+        type: "assistant",
+        timestamp: "2026-06-15T12:00:29Z",
+        message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Alpha docs completed." }] },
+      },
+    ]);
+
+    const workingOlderPath = writeJsonl([
+      { type: "system", subtype: "init", session_id: "working-1", cwd: repoAlpha, timestamp: "2026-06-15T12:00:00Z" },
+      { type: "user", timestamp: "2026-06-15T12:00:05Z", message: { role: "user", content: "Refactor router" } },
+      {
+        type: "tool_use",
+        tool_name: "Bash",
+        tool_use_id: "run-1",
+        input: { command: "bun test" },
+        timestamp: "2026-06-15T12:00:15Z",
+      },
+    ]);
+
+    const waitingBetaPath = writeJsonl([
+      { type: "session", id: "waiting-beta", cwd: repoBeta, timestamp: "2026-06-15T12:00:20Z" },
+      {
+        type: "message",
+        timestamp: "2026-06-15T12:00:22Z",
+        message: {
+          role: "assistant",
+          stopReason: "toolUse",
+          content: [
+            { type: "text", text: "Need confirmation on migration." },
+            { type: "toolCall", id: "q-beta", name: "AskUserQuestion", arguments: { question: "Run migration?" } },
+          ],
+        },
+      },
+    ]);
+
+    const cached = makeCache([
+      transcriptEntry({ source: "claude", sessionId: "idle-newer", transcriptPath: idleNewerPath, cwd: repoAlpha, project: "alpha-service" }),
+      transcriptEntry({ source: "claude", sessionId: "working-1", transcriptPath: workingOlderPath, cwd: repoAlpha, project: "alpha-service" }),
+      transcriptEntry({ source: "pi", sessionId: "waiting-beta", transcriptPath: waitingBetaPath, cwd: repoBeta, project: "beta-service" }),
+    ]);
+
+    const workspaceStub = async (cwd: string | null): Promise<ObservedSessionWorkspaceFootprint> => ({
+      available: Boolean(cwd),
+      repoRoot: cwd,
+      repoName: cwd ? basename(cwd) : null,
+      branch: cwd === repoAlpha ? "feat/alpha" : "feat/beta",
+      headCommit: "1112223",
+      dirtyFiles: ["index.ts"],
+      changedCount: cwd === repoAlpha ? 3 : 1,
+      ahead: 0,
+      behind: 0,
+    });
+
+    const radarRead = createSessionRadarRead({
+      nodeId: "node-1",
+      now: () => BASE_NOW_MS,
+      readCache: () => cached,
+      readWorkspaceFootprint: workspaceStub,
+    });
+
+    const allRes = await radarRead(new URL("http://local/v1/observed-sessions/radar"));
+    expect(allRes.status).toBe(200);
+    const radar = allRes.body as ObservedSessionRadar;
+    expect(radar.schema).toBe(OBSERVED_SESSION_RADAR_SCHEMA);
+    expect(radar.totalMatched).toBe(3);
+    expect(radar.truncated).toBe(false);
+    // Active rows (`waiting_for_approval` @ :22Z, `working` @ :15Z) sort ahead of `idle` (@ :29Z)!
+    expect(radar.sessions.map((row) => [row.identity.nativeSessionId, row.activity.state, row.hasBlocker])).toEqual([
+      ["waiting-beta", "waiting_for_approval", true],
+      ["working-1", "working", false],
+      ["idle-newer", "idle", false],
+    ]);
+
+    const alphaActive = (await radarRead(new URL("http://local/v1/observed-sessions/radar?project=alpha-service&activeOnly=1"))).body as ObservedSessionRadar;
+    expect(alphaActive.sessions.map((row) => row.identity.nativeSessionId)).toEqual(["working-1"]);
+
+    const limited = (await radarRead(new URL("http://local/v1/observed-sessions/radar?limit=1"))).body as ObservedSessionRadar;
+    expect(limited.totalMatched).toBe(3);
+    expect(limited.truncated).toBe(true);
+    expect(limited.sessions).toHaveLength(1);
+
+    for (const bad of ["?limit=0", "?limit=101", "?activeOnly=maybe", "?unknown=1"]) {
+      expect((await radarRead(new URL(`http://local/v1/observed-sessions/radar${bad}`))).status).toBe(400);
+    }
+
+    // Verify HTTP router mounts and machine-local / guest / scoped policy
+    const route = createBrokerHttpRouter({
+      brokerService: {} as never,
+      nodeId: "node-1",
+      host: "local",
+      port: 1,
+      readObservedSessionCache: () => cached,
+      readObservedSessionWorkspaceFootprint: workspaceStub,
+      runtime: {
+        peek: () => ({ endpoints: {} }),
+        snapshot() {
+          throw new Error("must not call full snapshot");
+        },
+      },
+      webControl: new Proxy({}, {
+        get() {
+          throw new Error("must not touch webControl");
+        },
+      }),
+    } as unknown as BrokerHttpRouterDeps);
+
+    for (const pathname of ["/v1/observed-sessions/brief?ref=working-1", "/v1/observed-sessions/radar?limit=2"]) {
+      for (const transportContext of [undefined, { transport: "remote" }, { transport: "local", guest: {} }, { transport: "local", scoped: {} }]) {
+        const response = new MockResponse();
+        await route({ method: "GET", url: pathname, headers: {}, transportContext } as never, response as never);
+        expect(response.status).toBe(transportContext ? 403 : 200);
+      }
+      expect(meshRouteTierFor("GET", pathname.split("?")[0]!)).toBe("local");
+    }
+  });
+});

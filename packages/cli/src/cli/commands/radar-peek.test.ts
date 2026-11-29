@@ -1,0 +1,452 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  OBSERVED_SESSION_BRIEF_SCHEMA,
+  OBSERVED_SESSION_RADAR_SCHEMA,
+  type ObservedSessionBrief,
+  type ObservedSessionRadar,
+} from "@openscout/protocol";
+
+import { scoutCommandHelp } from "../command-help.ts";
+import { createScoutCommandContext } from "../context.ts";
+import { parsePeekCommandOptions, parseRadarCommandOptions, resolveRadarProjectFilter } from "../options.ts";
+import { findScoutCommandRegistration } from "../registry.ts";
+import {
+  buildObservedSessionBriefQuery,
+  readObservedSessionBrief,
+  readObservedSessionRadar,
+} from "../runtime-read.ts";
+import { renderObservedSessionBrief, runPeekCommand } from "./peek.ts";
+import { renderObservedSessionRadar, runRadarCommand } from "./radar.ts";
+
+const originalFetch = globalThis.fetch;
+
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+});
+
+function makeRadar(overrides: Partial<ObservedSessionRadar> = {}): ObservedSessionRadar {
+  return {
+    schema: OBSERVED_SESSION_RADAR_SCHEMA,
+    nodeId: "node-1",
+    scannedAt: 1_700_000_000_000,
+    availability: "available",
+    totalMatched: 2,
+    truncated: false,
+    sessions: [
+      {
+        identity: { nodeId: "node-1", harness: "codex", nativeSessionId: "sess-alpha" },
+        links: [{ kind: "agent", id: "tlm" }],
+        title: "Milestone sweep",
+        cwd: "/workspace/scout",
+        repoName: "scout",
+        branch: "feat/live-session-briefs",
+        activity: {
+          state: "working",
+          lastActivityAt: 1_700_000_000_000,
+          ageSeconds: 4,
+          activeTool: "bash",
+        },
+        headline: "Running CLI verification suite",
+        changedFileCount: 3,
+        hasBlocker: false,
+      },
+      {
+        identity: { nodeId: "node-1", harness: "claude", nativeSessionId: "sess-beta" },
+        links: [],
+        title: "Auth audit",
+        cwd: "/workspace/talkie",
+        repoName: "talkie",
+        branch: "main",
+        activity: {
+          state: "waiting_for_approval",
+          lastActivityAt: 1_699_999_880_000,
+          ageSeconds: 120,
+          activeTool: "edit",
+        },
+        headline: "Waiting on approval for config write",
+        changedFileCount: 1,
+        hasBlocker: true,
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function makeBrief(overrides: Partial<ObservedSessionBrief> = {}): ObservedSessionBrief {
+  return {
+    schema: OBSERVED_SESSION_BRIEF_SCHEMA,
+    identity: { nodeId: "node-1", harness: "codex", nativeSessionId: "sess-alpha" },
+    links: [{ kind: "agent", id: "tlm" }],
+    title: "Milestone sweep",
+    cwd: "/workspace/scout",
+    activity: {
+      state: "working",
+      lastActivityAt: 1_700_000_000_000,
+      ageSeconds: 5,
+      activeTool: "bash",
+    },
+    workspace: {
+      available: true,
+      repoRoot: "/workspace/scout",
+      repoName: "scout",
+      branch: "feat/live-session-briefs",
+      headCommit: "abc1234",
+      dirtyFiles: ["src/cli/radar.ts", "src/cli/peek.ts", "src/mcp/scout-mcp.ts"],
+      changedCount: 3,
+      ahead: 2,
+      behind: 0,
+    },
+    goal: "Build read-only live session briefs and wire MCP tools.",
+    latestIntent: "Verifying radar and peek CLI rendering.",
+    recentActions: [
+      { kind: "tool_call", tool: "read", target: "src/cli/runtime-read.ts", status: "completed", at: 1 },
+      { kind: "file_change", tool: "write", target: "src/cli/commands/radar.ts", status: "completed", at: 2 },
+      { kind: "file_change", tool: "write", target: "src/cli/commands/peek.ts", status: "completed", at: 3 },
+      { kind: "file_change", tool: "edit", target: "src/mcp/scout-mcp.ts", status: "completed", at: 4 },
+      { kind: "command", tool: "bash", target: "bun test packages/cli", status: "completed", at: 5 },
+      { kind: "command", tool: "bash", target: "bun run check", status: "running", at: 6 },
+    ],
+    touchedFiles: [
+      { path: "src/cli/commands/peek.ts", state: "modified", touches: 3, lastTouchedAt: 3 },
+      { path: "src/cli/runtime-read.ts", state: "read", touches: 1, lastTouchedAt: 1 },
+    ],
+    blockers: [],
+    coverage: {
+      transcriptBytes: 12_400,
+      headTailTruncated: false,
+      gitAvailable: true,
+      redacted: true,
+      scannedAt: 1_700_000_000_000,
+    },
+    ...overrides,
+  };
+}
+
+function mockBrokerFetch(handler: (url: URL, init?: RequestInit) => Response | Promise<Response>) {
+  const calls: Array<{ url: URL; method: string }> = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const url = new URL(rawUrl);
+    calls.push({ url, method: init?.method ?? "GET" });
+    return handler(url, init);
+  }) as typeof fetch;
+  return calls;
+}
+
+function createMemoryContext(mode: "plain" | "json" = "plain", cwd = "/workspace/scout") {
+  const lines: string[] = [];
+  const context = createScoutCommandContext({
+    cwd,
+    env: {
+      OPENSCOUT_BROKER_URL: "http://broker.test",
+      OPENSCOUT_BROKER_SOCKET_PATH: "",
+    },
+    outputMode: mode,
+    stdout: (line) => lines.push(line),
+    stderr: () => {},
+    isTty: false,
+  });
+  return { context, lines };
+}
+
+describe("radar and peek option parsing", () => {
+  test("parses radar filters and preserves bare repo basenames while resolving explicit paths", () => {
+    expect(resolveRadarProjectFilter("talkie", "/workspace/scout", "/home/dev")).toBe("talkie");
+    expect(resolveRadarProjectFilter(".", "/workspace/scout", "/home/dev")).toBe("/workspace/scout");
+    expect(resolveRadarProjectFilter("../talkie", "/workspace/scout", "/home/dev")).toBe("/workspace/talkie");
+    expect(resolveRadarProjectFilter("~/repos/talkie", "/workspace/scout", "/home/dev")).toBe("/home/dev/repos/talkie");
+
+    expect(
+      parseRadarCommandOptions(["--project", "../talkie", "--active", "--limit", "15", "--json"], "/workspace/scout"),
+    ).toMatchObject({
+      project: "/workspace/talkie",
+      activeOnly: true,
+      limit: 15,
+      json: true,
+    });
+
+    for (const bad of [
+      ["--limit", "0"],
+      ["--limit", "101"],
+      ["--project"],
+      ["--project", "a", "--project", "b"],
+      ["positional"],
+      ["--unknown"],
+    ]) {
+      expect(() => parseRadarCommandOptions(bad, "/workspace/scout")).toThrow();
+    }
+  });
+
+  test("parses peek selectors, watch defaults, and rejects invalid flag combinations", () => {
+    expect(parsePeekCommandOptions(["tlm"], "/workspace/scout")).toMatchObject({
+      ref: "tlm",
+      watch: false,
+      until: undefined,
+      timeoutSeconds: 120,
+    });
+
+    expect(
+      parsePeekCommandOptions(["sess-alpha", "--harness", "codex", "--node", "node-1", "--watch"], "/workspace/scout"),
+    ).toMatchObject({
+      ref: "sess-alpha",
+      harness: "codex",
+      nodeId: "node-1",
+      watch: true,
+      until: "idle",
+      timeoutSeconds: 120,
+    });
+
+    expect(
+      parsePeekCommandOptions(["@tlm", "--watch", "--until=blocked", "--timeout=45", "--json"], "/workspace/scout"),
+    ).toMatchObject({
+      ref: "@tlm",
+      watch: true,
+      until: "blocked",
+      timeoutSeconds: 45,
+      json: true,
+    });
+
+    for (const bad of [
+      [],
+      ["a", "b"],
+      ["tlm", "--until", "idle"],
+      ["tlm", "--timeout", "30"],
+      ["tlm", "--watch", "--until", "done"],
+      ["tlm", "--watch", "--timeout", "0"],
+      ["tlm", "--harness"],
+      ["tlm", "--node"],
+    ]) {
+      expect(() => parsePeekCommandOptions(bad, "/workspace/scout")).toThrow();
+    }
+  });
+});
+
+describe("runtime-read radar and brief helpers", () => {
+  test("builds exact brief query parameters and rejects mixed or incomplete selectors", () => {
+    expect(Object.fromEntries(buildObservedSessionBriefQuery({ ref: "@tlm", harness: "codex" }))).toEqual({
+      ref: "tlm",
+      harness: "codex",
+    });
+    expect(
+      Object.fromEntries(
+        buildObservedSessionBriefQuery({ nodeId: "node-1", harness: "codex", nativeSessionId: "Native-1" }),
+      ),
+    ).toEqual({
+      nodeId: "node-1",
+      harness: "codex",
+      nativeSessionId: "Native-1",
+    });
+
+    expect(() => buildObservedSessionBriefQuery({ ref: "tlm", nativeSessionId: "Native-1", nodeId: "n", harness: "codex" }))
+      .toThrow("mixed_session_selector");
+    expect(() => buildObservedSessionBriefQuery({ nativeSessionId: "Native-1", harness: "codex" }))
+      .toThrow("invalid_session_selector");
+    expect(() => buildObservedSessionBriefQuery({})).toThrow("invalid_session_selector");
+  });
+
+  test("reads radar and brief over GET only and surfaces HTTP status + error codes", async () => {
+    const radar = makeRadar();
+    const brief = makeBrief();
+    const calls = mockBrokerFetch((url) => {
+      if (url.pathname === "/v1/observed-sessions/radar") {
+        return Response.json(radar);
+      }
+      if (url.pathname === "/v1/observed-sessions/brief") {
+        if (url.searchParams.get("ref") === "ambiguous") {
+          return Response.json({ error: "ambiguous_session_ref" }, { status: 409 });
+        }
+        return Response.json(brief);
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    const { context } = createMemoryContext();
+    const radarResult = await readObservedSessionRadar(context, {
+      project: "scout",
+      activeOnly: true,
+      limit: 10,
+    });
+    expect(radarResult).toEqual(radar);
+    expect(calls[0]?.method).toBe("GET");
+    expect(Object.fromEntries(calls[0]!.url.searchParams)).toEqual({
+      project: "scout",
+      activeOnly: "1",
+      limit: "10",
+    });
+
+    const briefResult = await readObservedSessionBrief(context, {
+      nodeId: "node-1",
+      harness: "codex",
+      nativeSessionId: "sess-alpha",
+    });
+    expect(briefResult).toEqual(brief);
+    expect(calls[1]?.method).toBe("GET");
+
+    await expect(readObservedSessionBrief(context, { ref: "ambiguous" })).rejects.toThrow(
+      "HTTP 409 ambiguous_session_ref",
+    );
+  });
+});
+
+describe("scout radar and scout peek commands", () => {
+  test("renders scannable radar table in plain mode and exact JSON in --json mode", async () => {
+    const radar = makeRadar({ totalMatched: 5, truncated: true });
+    mockBrokerFetch(() => Response.json(radar));
+
+    const plain = createMemoryContext("plain");
+    await runRadarCommand(plain.context, ["--active"]);
+    const rendered = plain.lines.join("\n");
+    expect(rendered).toContain("STATE");
+    expect(rendered).toContain("SESSION");
+    expect(rendered).toContain("REPO@BRANCH");
+    expect(rendered).toContain("HEADLINE");
+    expect(rendered).toContain("FILES");
+    expect(rendered).toContain("working (4s)");
+    expect(rendered).toContain("tlm (codex)");
+    expect(rendered).toContain("scout@feat/live-session-briefs");
+    expect(rendered).toContain("waiting_for_approval (2m)");
+    expect(rendered).toContain("… showing 2 of 5 sessions on node-1");
+
+    const json = createMemoryContext("json");
+    await runRadarCommand(json.context, []);
+    expect(JSON.parse(json.lines[0]!)).toEqual(radar);
+
+    expect(renderObservedSessionRadar(makeRadar({ sessions: [], availability: "not_scanned" }))).toContain(
+      "has not scanned",
+    );
+  });
+
+  test("renders a bounded <=20-line brief with identity, workspace, goal, intent, last 5 actions, and blockers", async () => {
+    const brief = makeBrief({
+      blockers: ["Waiting for operator approval on deploy step"],
+      coverage: {
+        transcriptBytes: 320_000,
+        headTailTruncated: true,
+        gitAvailable: true,
+        redacted: true,
+        scannedAt: 1_700_000_000_000,
+      },
+    });
+    const rendered = renderObservedSessionBrief(brief);
+    const lines = rendered.split("\n");
+    expect(lines.length).toBeLessThanOrEqual(20);
+    expect(rendered).toContain("session:  node-1/codex/sess-alpha (tlm) — Milestone sweep");
+    expect(rendered).toContain("state:    working · 5s · tool bash · head+tail window");
+    expect(rendered).toContain("repo:     scout@feat/live-session-briefs (abc1234) [+2] · 3 dirty");
+    expect(rendered).toContain("dirty:    src/cli/radar.ts, src/cli/peek.ts, src/mcp/scout-mcp.ts");
+    expect(rendered).toContain("goal:     Build read-only live session briefs and wire MCP tools.");
+    expect(rendered).toContain("intent:   Verifying radar and peek CLI rendering.");
+    expect(rendered).toContain("actions:  last 5 of 6");
+    expect(rendered).not.toContain("src/cli/runtime-read.ts");
+    expect(rendered).toContain("[running] bash bun run check");
+    expect(rendered).toContain("blockers: 1");
+    expect(rendered).toContain("! Waiting for operator approval on deploy step");
+
+    const json = createMemoryContext("json");
+    await runPeekCommand(json.context, ["tlm"], {
+      readBrief: async () => brief,
+    });
+    expect(JSON.parse(json.lines[0]!)).toEqual(brief);
+  });
+
+  test("peek --watch polls read-only every 2s for idle, changed, and blocked, and fails cleanly on timeout", async () => {
+    let clock = 10_000;
+    const sleeps: number[] = [];
+    const selectors: Array<Record<string, unknown>> = [];
+    const frames = [
+      makeBrief({ activity: { state: "working", lastActivityAt: 10_000, ageSeconds: 1, activeTool: "bash" } }),
+      makeBrief({ activity: { state: "working", lastActivityAt: 12_000, ageSeconds: 1, activeTool: "bash" } }),
+      makeBrief({
+        activity: { state: "idle", lastActivityAt: 14_000, ageSeconds: 0, activeTool: null },
+        latestIntent: "Completed verification cleanly.",
+      }),
+    ];
+    let pollIndex = 0;
+
+    const idleOut = createMemoryContext("plain");
+    await runPeekCommand(idleOut.context, ["@tlm", "--watch", "--until", "idle"], {
+      now: () => clock,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clock += ms;
+      },
+      readBrief: async (_ctx, opts) => {
+        selectors.push(opts);
+        const next = frames[Math.min(pollIndex, frames.length - 1)]!;
+        pollIndex += 1;
+        return next;
+      },
+    });
+
+    expect(sleeps).toEqual([2_000, 2_000]);
+    // Initial lookup uses ref; subsequent polls pin to exact identity tuple.
+    expect(selectors).toEqual([
+      { ref: "@tlm", harness: undefined, nodeId: undefined },
+      { nodeId: "node-1", harness: "codex", nativeSessionId: "sess-alpha" },
+      { nodeId: "node-1", harness: "codex", nativeSessionId: "sess-alpha" },
+    ]);
+    expect(idleOut.lines.join("\n")).toContain("Completed verification cleanly.");
+
+    // --until changed waits past baseline and wakes when workspace.changedCount updates.
+    let changePoll = 0;
+    const changedOut = createMemoryContext("plain");
+    await runPeekCommand(changedOut.context, ["tlm", "--watch", "--until", "changed"], {
+      now: () => 0,
+      sleep: async () => {},
+      readBrief: async () => {
+        changePoll += 1;
+        return changePoll === 1
+          ? makeBrief()
+          : makeBrief({ workspace: { ...makeBrief().workspace, changedCount: 4 } });
+      },
+    });
+    expect(changePoll).toBe(2);
+    expect(changedOut.lines.join("\n")).toContain("4 dirty");
+
+    // --until blocked resolves immediately when already waiting_for_approval or blockers exist.
+    const blockedOut = createMemoryContext("plain");
+    await runPeekCommand(blockedOut.context, ["tlm", "--watch", "--until", "blocked"], {
+      now: () => 0,
+      sleep: async () => {
+        throw new Error("should not sleep when already blocked");
+      },
+      readBrief: async () =>
+        makeBrief({
+          activity: { state: "waiting_for_approval", lastActivityAt: 1, ageSeconds: 2, activeTool: "bash" },
+        }),
+    });
+    expect(blockedOut.lines.join("\n")).toContain("waiting_for_approval");
+
+    // Timeout exits with ScoutCliError naming the condition and session identity.
+    let timeoutClock = 0;
+    const timeoutOut = createMemoryContext("plain");
+    await expect(
+      runPeekCommand(timeoutOut.context, ["tlm", "--watch", "--until", "idle", "--timeout", "3"], {
+        now: () => timeoutClock,
+        sleep: async (ms) => {
+          timeoutClock += ms;
+        },
+        readBrief: async () => makeBrief(),
+      }),
+    ).rejects.toThrow("peek watch timed out after 3s waiting for idle on node-1/codex/sess-alpha");
+    expect(timeoutOut.lines).toEqual([]);
+  });
+
+  test("help makes no runtime requests and registry exposes grammar for radar and peek", async () => {
+    const calls = mockBrokerFetch(() => {
+      throw new Error("help must not hit the broker");
+    });
+    const out = createMemoryContext("plain");
+    await runRadarCommand(out.context, ["--help"]);
+    await runPeekCommand(out.context, ["--help"]);
+    expect(calls).toEqual([]);
+    expect(out.lines[0]).toContain("scout radar");
+    expect(out.lines[1]).toContain("scout peek");
+
+    for (const verb of ["radar", "peek"] as const) {
+      expect(findScoutCommandRegistration(verb)?.grammar).toBeDefined();
+      const help = scoutCommandHelp([verb], "test", { OPENSCOUT_EXTENSIONS_HOME: "/nonexistent" });
+      expect(help.provider).toBe("builtin");
+    }
+  });
+});

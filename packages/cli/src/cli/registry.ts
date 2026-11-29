@@ -48,6 +48,16 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "send", hidden: true, summary: "Removed; use ask or reply" },
   { name: "tell", hidden: true, summary: "Removed; use ask or reply" },
   { name: "session", summary: "Actions on a harness session" },
+  {
+    name: "radar",
+    summary: "Live read-only fleet brief of observed sessions",
+    grammar: { flags: "--active --context-root= --limit= --project=" },
+  },
+  {
+    name: "peek",
+    summary: "Read or watch a non-intrusive live brief for one observed session",
+    grammar: { flags: "--context-root= --harness= --node= --timeout= --until= --watch" },
+  },
   { name: "statusline", summary: "Capture harness statusline metadata" },
   { name: "hub", summary: "Bring cloud agent sessions into this runtime through a sealed inbox (init/connect/status)" },
   { name: "lifecycle", summary: "Show local lifecycle events" },
@@ -113,7 +123,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
 ];
 
 // One registry owns discovery. Aliases share their canonical command's grammar.
-for (const command of SCOUT_COMMANDS) command.grammar = SCOUT_COMMAND_GRAMMAR[command.canonicalName ?? command.name];
+for (const command of SCOUT_COMMANDS) command.grammar ??= SCOUT_COMMAND_GRAMMAR[command.canonicalName ?? command.name];
 
 export const SCOUT_GLOBAL_FLAGS = "--help -h --json --instance= --version -v";
 export const SCOUT_COMMAND_GLOBAL_FLAGS = "--help -h --json --instance=";
