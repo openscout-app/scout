@@ -1,0 +1,611 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type {
+  ConversationDefinition,
+  FlightRecord,
+  ChannelInviteRoute,
+} from "@openscout/protocol";
+import { readChannelInvites } from "@openscout/protocol";
+import type { BrokerChannelInviteService } from "./broker-channel-invite-service.js";
+import { OperationError } from "./operations/define-operation.js";
+import {
+  normalizeRoomParticipant,
+  type RoomConveneParticipantRecord,
+  type RoomConveneRecord,
+  type RoomParticipantSpec,
+  type RoomsConveneInput,
+  type RoomsConveneOutput,
+  type RoomsConveneStatusInput,
+  type RoomsConveneStatusOutput,
+} from "./operations/room-convene.js";
+
+const DEFAULT_INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_STORED_CONVENES = 200;
+
+export interface RoomRouteResolution {
+  readonly origin: string | null;
+  readonly source: RoomConveneRecord["routeSource"];
+}
+
+export interface RoomSummonRequest {
+  readonly conveneId: string;
+  readonly venue: RoomConveneRecord["venue"];
+  readonly title: string;
+  readonly channelId: string;
+  readonly participant: RoomConveneParticipantRecord;
+  readonly prompt: string;
+  readonly createdByActorId: string;
+}
+
+export interface RoomSummonResult {
+  readonly invocationId?: string;
+  readonly flightId?: string;
+  readonly actorId?: string;
+}
+
+export interface RoomEscalationRequest {
+  readonly convene: RoomConveneRecord;
+  readonly target: "scoutbot" | "operator";
+  readonly summary: string;
+  readonly missing: readonly RoomConveneParticipantRecord[];
+}
+
+export interface RoomConveneServiceDeps {
+  readonly nodeId: string;
+  readonly operatorId: string;
+  readonly stateFilePath: string;
+  readonly now?: () => number;
+  readonly createId?: (prefix: string) => string;
+  /** Resolve the best origin for local room invite URLs (`publicOrigin` -> mesh -> local web). */
+  readonly resolveRouteOrigin?: (explicitOrigin?: string) => RoomRouteResolution;
+  /** Atomic read-modify-write on a broker conversation. */
+  readonly updateConversation: (
+    conversationId: string,
+    mutate: (current: ConversationDefinition | undefined) => ConversationDefinition | null | undefined,
+  ) => Promise<{ conversation: ConversationDefinition | null }>;
+  /** Read current conversation snapshot from the broker. */
+  readonly getConversation: (conversationId: string) => ConversationDefinition | undefined;
+  /** Optional channel invite service for minting durable hashed invites. */
+  readonly channelInvites?: Pick<BrokerChannelInviteService, "create">;
+  /** Dispatch a summon ask to one participant. */
+  readonly summonParticipant: (request: RoomSummonRequest) => Promise<RoomSummonResult>;
+  /** Inspect a summon flight's latest state. */
+  readonly getFlight?: (flightId: string) => FlightRecord | undefined;
+  /** Post a status or escalation message into the room. */
+  readonly postRoomMessage?: (input: {
+    conversationId: string;
+    actorId: string;
+    body: string;
+    metadata?: Record<string, unknown>;
+  }) => Promise<void>;
+  /** Optional escalation hook (e.g. ask Scoutbot or notify the operator). */
+  readonly escalateMissing?: (request: RoomEscalationRequest) => Promise<{ invocationId?: string } | void>;
+  /** Optional Vercel Board lookup when venue === "vercel-board". */
+  readonly inspectBoardConnection?: (connectionId?: string) => Promise<{
+    connectionId: string;
+    team?: string;
+    board?: string;
+    channels?: string[];
+  } | null>;
+  readonly warn?: (message: string, error?: unknown) => void;
+}
+
+function slugifyTitle(title: string): string {
+  const slug = title
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  return slug || "room";
+}
+
+function summarizeParticipants(participants: readonly RoomConveneParticipantRecord[]): RoomConveneRecord["summary"] {
+  let joined = 0;
+  let pending = 0;
+  let failed = 0;
+  let timedOut = 0;
+  for (const participant of participants) {
+    if (participant.status === "joined") joined++;
+    else if (participant.status === "failed") failed++;
+    else if (participant.status === "timed_out") timedOut++;
+    else pending++;
+  }
+  return {
+    total: participants.length,
+    joined,
+    pending,
+    failed,
+    timedOut,
+  };
+}
+
+function deriveConveneState(summary: RoomConveneRecord["summary"]): RoomConveneRecord["state"] {
+  if (summary.total > 0 && summary.joined === summary.total) return "ready";
+  if (summary.pending > 0) return "convening";
+  if (summary.joined > 0) return "degraded";
+  return "failed";
+}
+
+function buildSummonPrompt(input: {
+  venue: RoomConveneRecord["venue"];
+  title: string;
+  topic: string | null;
+  channelId: string;
+  joinUrl?: string | null;
+  board?: RoomConveneRecord["board"];
+  participant: RoomConveneParticipantRecord;
+  message?: string;
+}): string {
+  const lines: string[] = [
+    `You are invited to join room "${input.title}" (${input.venue}).`,
+  ];
+  if (input.topic) lines.push(`Topic: ${input.topic}`);
+  if (input.message?.trim()) lines.push("", input.message.trim());
+
+  if (input.venue === "local") {
+    if (input.joinUrl) {
+      lines.push(
+        "",
+        `Join command:`,
+        `  scout chat join "${input.joinUrl}" --name "${input.participant.label}"`,
+        `After joining, read the room with \`scout chat read\`, post a brief check-in with \`scout chat say\`, and stay responsive with \`scout chat watch --once --compact --for 60s\`.`,
+      );
+    } else {
+      lines.push(
+        "",
+        `Room channel ID: ${input.channelId}. Post a brief check-in to confirm you have joined.`,
+      );
+    }
+  } else {
+    const channel = input.board?.channel ?? "scout/work";
+    const boardLabel = [input.board?.team, input.board?.board].filter(Boolean).join("/") || input.board?.connectionId || input.title;
+    lines.push(
+      "",
+      `Vercel Board target: ${boardLabel} (channel: ${channel}).`,
+      ...(input.board?.connectionId ? [`Connection ID: ${input.board.connectionId}`] : []),
+      ...(input.participant.spec.role ? [`Requested role: ${input.participant.spec.role}`] : []),
+      `Connect or confirm your role on this board and post a brief check-in.`,
+    );
+  }
+  return lines.join("\n");
+}
+
+function buildMissingSummary(convene: RoomConveneRecord, missing: readonly RoomConveneParticipantRecord[]): string {
+  const details = missing.map((seat) => {
+    const reason = seat.error ? ` (${seat.error})` : "";
+    return `- ${seat.label}: ${seat.status}${reason}`;
+  });
+  return [
+    `Room "${convene.title}" (${convene.id}) is missing ${missing.length}/${convene.summary.total} participants:`,
+    ...details,
+    ...(convene.roomUrl ? [`Room: ${convene.roomUrl}`] : []),
+  ].join("\n");
+}
+
+/**
+ * Durable room-convene orchestrator.
+ *
+ * Creates or attaches to a room on either a local Scout node or a Vercel Board,
+ * mints hashed channel invites when hosting locally, summons every requested
+ * participant, tracks attendance through explicit states, and escalates failed
+ * or timed-out seats to Scoutbot or the operator.
+ */
+export class RoomConveneService {
+  private readonly records = new Map<string, RoomConveneRecord>();
+  private sweepTimer: ReturnType<typeof setInterval> | undefined;
+
+  constructor(private readonly deps: RoomConveneServiceDeps) {
+    this.load();
+  }
+
+  private now(): number {
+    return (this.deps.now ?? Date.now)();
+  }
+
+  private createId(prefix: string): string {
+    if (this.deps.createId) return this.deps.createId(prefix);
+    return `${prefix}-${randomUUID().slice(0, 12)}`;
+  }
+
+  private load(): void {
+    if (!existsSync(this.deps.stateFilePath)) return;
+    try {
+      const raw = JSON.parse(readFileSync(this.deps.stateFilePath, "utf8")) as { convenes?: RoomConveneRecord[] };
+      if (!Array.isArray(raw.convenes)) return;
+      for (const record of raw.convenes) {
+        if (record && typeof record.id === "string") {
+          this.records.set(record.id, record);
+        }
+      }
+    } catch (error) {
+      this.deps.warn?.("Failed to load room convene state", error);
+    }
+  }
+
+  private persist(): void {
+    const ordered = [...this.records.values()]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, MAX_STORED_CONVENES);
+    this.records.clear();
+    for (const record of ordered) this.records.set(record.id, record);
+    mkdirSync(dirname(this.deps.stateFilePath), { recursive: true });
+    const tmp = `${this.deps.stateFilePath}.tmp-${process.pid}-${Date.now()}`;
+    writeFileSync(tmp, JSON.stringify({ version: 1, convenes: ordered }, null, 2), "utf8");
+    renameSync(tmp, this.deps.stateFilePath);
+  }
+
+  start(intervalMs = 15_000): void {
+    if (this.sweepTimer) return;
+    this.sweepTimer = setInterval(() => {
+      void this.reconcileAll().catch((error) => this.deps.warn?.("Room convene sweep failed", error));
+    }, intervalMs);
+    this.sweepTimer.unref?.();
+  }
+
+  stop(): void {
+    if (!this.sweepTimer) return;
+    clearInterval(this.sweepTimer);
+    this.sweepTimer = undefined;
+  }
+
+  async convene(input: RoomsConveneInput): Promise<RoomsConveneOutput> {
+    const nowMs = this.now();
+    const conveneId = this.createId("cnv");
+    const createdByActorId = input.createdByActorId?.trim() || this.deps.operatorId;
+    const slug = slugifyTitle(input.title);
+
+    let channelId = input.channelId?.trim() || `channel.convene.${slug}.${conveneId.slice(-6)}`;
+    let routeOrigin: string | null = null;
+    let routeSource: RoomConveneRecord["routeSource"] = "local_web";
+    let roomUrl: string | null = null;
+    let joinUrl: string | null = null;
+    let boardTarget = input.board ? { ...input.board } : undefined;
+
+    if (input.venue === "local") {
+      const resolvedRoute = this.deps.resolveRouteOrigin
+        ? this.deps.resolveRouteOrigin(input.routeOrigin)
+        : input.routeOrigin
+          ? { origin: input.routeOrigin.replace(/\/+$/, ""), source: "explicit" as const }
+          : { origin: null, source: "local_web" as const };
+      routeOrigin = resolvedRoute.origin ? resolvedRoute.origin.replace(/\/+$/, "") : null;
+      routeSource = resolvedRoute.source;
+
+      await this.deps.updateConversation(channelId, (current) => {
+        if (current) {
+          const participantIds = [...new Set([...current.participantIds, createdByActorId, this.deps.operatorId])];
+          return {
+            ...current,
+            participantIds,
+            metadata: {
+              ...current.metadata,
+              conveneId,
+            },
+          };
+        }
+        return {
+          id: channelId,
+          kind: "channel",
+          title: input.title,
+          visibility: "workspace",
+          shareMode: "shared",
+          authorityNodeId: this.deps.nodeId,
+          participantIds: [...new Set([createdByActorId, this.deps.operatorId])],
+          topic: input.topic ?? undefined,
+          metadata: {
+            conveneId,
+            surface: "scout-chat",
+          },
+        };
+      });
+
+      if (routeOrigin) {
+        roomUrl = `${routeOrigin}/chat?channel=${encodeURIComponent(channelId)}`;
+      }
+    } else {
+      routeSource = "vercel_board";
+      const connected = this.deps.inspectBoardConnection
+        ? await this.deps.inspectBoardConnection(boardTarget?.connectionId)
+        : null;
+      if (connected) {
+        boardTarget = {
+          connectionId: connected.connectionId,
+          team: boardTarget?.team ?? connected.team,
+          board: boardTarget?.board ?? connected.board,
+          channel: boardTarget?.channel ?? connected.channels?.[0] ?? "scout/work",
+        };
+      } else if (!boardTarget?.team && !boardTarget?.board && !boardTarget?.connectionId) {
+        throw new OperationError(
+          400,
+          "vercel_board_target_required",
+          "Specify board.connectionId or board.team/board.board when convening on vercel-board.",
+          "Connect a board with `scout integration connect vercel-board ...` or pass `--board '{\"team\":\"...\",\"board\":\"...\"}'`.",
+        );
+      } else {
+        boardTarget = {
+          ...boardTarget,
+          channel: boardTarget?.channel ?? "scout/work",
+        };
+      }
+      channelId = input.channelId?.trim() || `vercel-board.${slug}.${conveneId.slice(-6)}`;
+    }
+
+    // Mint one multi-use invite for local rooms when a route origin and invite service exist.
+    let sharedInviteId: string | undefined;
+    if (input.venue === "local" && this.deps.channelInvites) {
+      const rawToken = randomBytes(24).toString("base64url");
+      const tokenHash = createHash("sha256").update(rawToken, "utf8").digest("hex");
+      const inviteId = this.createId("cinv");
+      const baseUrl = (routeOrigin ?? "http://127.0.0.1:43120").replace(/\/+$/, "");
+      const route: ChannelInviteRoute = {
+        authorityNodeId: this.deps.nodeId,
+        host: new URL(baseUrl).host,
+        reachability: routeSource === "public_origin" || routeSource === "explicit" || routeSource === "mesh_origin"
+          ? "mesh"
+          : "local_only",
+        baseUrl,
+      };
+      const minted = await this.deps.channelInvites.create({
+        kind: "channel.invite.create",
+        inviteId,
+        channelId,
+        createdByActorId,
+        tokenHash,
+        tokenHint: rawToken.slice(0, 6),
+        expiresAt: nowMs + DEFAULT_INVITE_TTL_MS,
+        maxRedemptions: Math.max(input.participants.length * 2, 10),
+        route,
+        createdAt: nowMs,
+      });
+      if (minted.ok) {
+        sharedInviteId = minted.invite.id;
+        joinUrl = `${route.baseUrl.replace(/\/+$/, "")}/invite/${rawToken}`;
+      }
+    }
+
+    const participants: RoomConveneParticipantRecord[] = input.participants.map((entry, idx) => {
+      const normalized = normalizeRoomParticipant(entry, idx);
+      const seatId = this.createId("seat");
+      if (normalized.kind === "operator") {
+        return {
+          id: seatId,
+          label: normalized.label,
+          kind: "operator",
+          spec: normalized.spec,
+          status: "joined",
+          actorId: this.deps.operatorId,
+          joinedAt: nowMs,
+        };
+      }
+      return {
+        id: seatId,
+        label: normalized.label,
+        kind: normalized.kind,
+        spec: normalized.spec,
+        status: "pending",
+        ...(sharedInviteId ? { inviteId: sharedInviteId } : {}),
+        ...(normalized.spec.agentId ? { actorId: normalized.spec.agentId } : {}),
+      };
+    });
+
+    const errors: string[] = [];
+    for (const participant of participants) {
+      if (participant.status === "joined") continue;
+      participant.invitedAt = this.now();
+      participant.status = "invited";
+      const prompt = buildSummonPrompt({
+        venue: input.venue,
+        title: input.title,
+        topic: input.topic ?? null,
+        channelId,
+        joinUrl,
+        board: boardTarget,
+        participant,
+        message: input.message,
+      });
+      try {
+        const result = await this.deps.summonParticipant({
+          conveneId,
+          venue: input.venue,
+          title: input.title,
+          channelId,
+          participant,
+          prompt,
+          createdByActorId,
+        });
+        participant.status = "accepted";
+        participant.acceptedAt = this.now();
+        if (result.invocationId) participant.invocationId = result.invocationId;
+        if (result.flightId) participant.flightId = result.flightId;
+        if (result.actorId) participant.actorId = result.actorId;
+      } catch (error) {
+        participant.status = "failed";
+        const message = error instanceof Error ? error.message : String(error);
+        participant.error = message.slice(0, 300);
+        errors.push(`${participant.label}: ${participant.error}`);
+      }
+    }
+
+    const summary = summarizeParticipants(participants);
+    const state = deriveConveneState(summary);
+    const record: RoomConveneRecord = {
+      id: conveneId,
+      venue: input.venue,
+      title: input.title,
+      topic: input.topic ?? null,
+      channelId,
+      roomUrl,
+      routeOrigin,
+      routeSource,
+      ...(boardTarget ? { board: boardTarget } : {}),
+      state,
+      onMissing: input.onMissing,
+      createdByActorId,
+      createdAt: nowMs,
+      updatedAt: this.now(),
+      joinDeadlineAt: nowMs + input.joinTimeoutSeconds * 1000,
+      ...(state === "ready" ? { readyAt: this.now() } : {}),
+      summary,
+      errors,
+      participants,
+    };
+
+    this.records.set(record.id, record);
+    await this.maybeEscalate(record);
+    this.persist();
+
+    return {
+      convene: record,
+      joinUrl,
+    };
+  }
+
+  async status(input: RoomsConveneStatusInput): Promise<RoomsConveneStatusOutput> {
+    if (input.id) {
+      const existing = this.records.get(input.id);
+      if (!existing) {
+        throw new OperationError(404, "convene_not_found", `No convened room found for "${input.id}".`);
+      }
+      const record = input.reconcile ? await this.reconcileRecord(existing) : existing;
+      return { convene: record };
+    }
+
+    if (input.reconcile) {
+      await this.reconcileAll();
+    }
+    const convenes = [...this.records.values()]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, input.limit);
+    return { convenes };
+  }
+
+  async reconcileAll(): Promise<void> {
+    let changed = false;
+    for (const record of this.records.values()) {
+      if (record.state === "ready") continue;
+      if (record.escalatedAt && record.summary.pending === 0) continue;
+      const before = JSON.stringify(record);
+      await this.reconcileRecord(record, false);
+      if (JSON.stringify(record) !== before) changed = true;
+    }
+    if (changed) this.persist();
+  }
+
+  private async reconcileRecord(record: RoomConveneRecord, persistAfter = true): Promise<RoomConveneRecord> {
+    const nowMs = this.now();
+    const conversation = this.deps.getConversation(record.channelId);
+    const roster = new Set(conversation?.participantIds ?? []);
+    const redeemedActors = new Set<string>();
+    if (conversation) {
+      for (const invite of readChannelInvites(conversation.metadata)) {
+        for (const redemption of invite.redemptions ?? []) {
+          redeemedActors.add(redemption.actorId);
+        }
+      }
+    }
+
+    const errors: string[] = [];
+    for (const participant of record.participants) {
+      if (participant.status === "joined") continue;
+
+      const knownActor = participant.actorId ?? participant.spec.agentId;
+      if (knownActor && (roster.has(knownActor) || redeemedActors.has(knownActor))) {
+        participant.status = "joined";
+        participant.joinedAt = nowMs;
+        participant.error = undefined;
+        continue;
+      }
+
+      if (participant.flightId && this.deps.getFlight) {
+        const flight = this.deps.getFlight(participant.flightId);
+        if (flight) {
+          if (flight.state === "completed") {
+            participant.status = "joined";
+            participant.joinedAt = flight.completedAt ?? nowMs;
+            participant.error = undefined;
+            continue;
+          }
+          if (flight.state === "failed" || flight.state === "cancelled") {
+            participant.status = "failed";
+            participant.error = flight.error?.trim() || `summon flight ${flight.state}`;
+            errors.push(`${participant.label}: ${participant.error}`);
+            continue;
+          }
+        }
+      }
+
+      if ((participant.status === "invited" || participant.status === "accepted" || participant.status === "pending")
+        && nowMs >= record.joinDeadlineAt) {
+        participant.status = "timed_out";
+        participant.error = participant.error ?? "did not join before joinDeadlineAt";
+      }
+
+      if (participant.error) {
+        errors.push(`${participant.label}: ${participant.error}`);
+      }
+    }
+
+    record.summary = summarizeParticipants(record.participants);
+    record.state = deriveConveneState(record.summary);
+    record.errors = errors;
+    record.updatedAt = nowMs;
+    if (record.state === "ready" && !record.readyAt) {
+      record.readyAt = nowMs;
+      if (this.deps.postRoomMessage && record.venue === "local") {
+        await this.deps.postRoomMessage({
+          conversationId: record.channelId,
+          actorId: this.deps.operatorId,
+          body: `All ${record.summary.total} participants have joined "${record.title}".`,
+          metadata: { conveneId: record.id, conveneState: "ready" },
+        }).catch((error) => this.deps.warn?.("Failed to post ready banner", error));
+      }
+    }
+
+    await this.maybeEscalate(record);
+    if (persistAfter) this.persist();
+    return record;
+  }
+
+  private async maybeEscalate(record: RoomConveneRecord): Promise<void> {
+    if (record.escalatedAt) return;
+    if (record.summary.pending > 0) return;
+    const missing = record.participants.filter(
+      (seat) => seat.status === "failed" || seat.status === "timed_out",
+    );
+    if (missing.length === 0) return;
+
+    const summaryText = buildMissingSummary(record, missing);
+    if (this.deps.postRoomMessage && record.venue === "local") {
+      await this.deps.postRoomMessage({
+        conversationId: record.channelId,
+        actorId: this.deps.operatorId,
+        body: summaryText,
+        metadata: { conveneId: record.id, conveneState: record.state, missingSeatIds: missing.map((m) => m.id) },
+      }).catch((error) => this.deps.warn?.("Failed to post convene escalation in room", error));
+    }
+
+    if (record.onMissing === "error") {
+      return;
+    }
+
+    record.escalatedAt = this.now();
+    record.escalationTarget = record.onMissing;
+    if (this.deps.escalateMissing) {
+      try {
+        const result = await this.deps.escalateMissing({
+          convene: record,
+          target: record.onMissing,
+          summary: summaryText,
+          missing,
+        });
+        if (result?.invocationId) {
+          record.escalationInvocationId = result.invocationId;
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        record.errors.push(`escalation(${record.onMissing}): ${msg.slice(0, 200)}`);
+      }
+    }
+  }
+}

@@ -26,6 +26,7 @@ export type ScoutCommandName =
   | "card"
   | "channel"
   | "chat"
+  | "room"
   | "config"
   | "crew"
   | "settings"
@@ -130,6 +131,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./card.ts")).runCardCommand;
     case "chat":
       return (await import("./chat.ts")).runChatCommand;
+    case "room":
+      return (await import("./room.ts")).runRoomCommand;
     case "channel":
       return (await import("./channel.ts")).runChannelCommand;
     case "config":

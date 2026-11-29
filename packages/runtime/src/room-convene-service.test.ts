@@ -1,0 +1,234 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ConversationDefinition, FlightRecord } from "@openscout/protocol";
+import { BrokerChannelInviteService } from "./broker-channel-invite-service.js";
+import { RoomConveneService } from "./room-convene-service.js";
+
+function createHarness() {
+  const dir = mkdtempSync(join(tmpdir(), "scout-room-convene-"));
+  const stateFilePath = join(dir, "room-convenes.json");
+  const conversations = new Map<string, ConversationDefinition>();
+  const flights = new Map<string, FlightRecord>();
+  const roomMessages: Array<{ conversationId: string; body: string }> = [];
+  const escalations: Array<{ target: string; summary: string; missingCount: number }> = [];
+  const summons: Array<{ label: string; prompt: string }> = [];
+  let clock = 1_700_000_000_000;
+
+  const updateConversation = async (
+    conversationId: string,
+    mutate: (current: ConversationDefinition | undefined) => ConversationDefinition | null | undefined,
+  ) => {
+    const next = mutate(conversations.get(conversationId));
+    if (next === null || next === undefined) {
+      return { conversation: conversations.get(conversationId) ?? null };
+    }
+    conversations.set(conversationId, next);
+    return { conversation: next };
+  };
+
+  const channelInvites = new BrokerChannelInviteService({
+    runtime: {
+      snapshot: () => ({
+        nodes: {},
+        actors: {},
+        agents: {},
+        endpoints: {},
+        conversations: Object.fromEntries(conversations.entries()),
+        messages: {},
+        flights: {},
+        invocations: {},
+        deliveries: {},
+        collaborationRecords: {},
+        collaborationEvents: {},
+      }) as any,
+    },
+    updateConversation,
+  });
+
+  const makeService = (overrides: {
+    summonFailFor?: string;
+    publicOrigin?: string;
+  } = {}) =>
+    new RoomConveneService({
+      nodeId: "node-local",
+      operatorId: "operator",
+      stateFilePath,
+      now: () => clock,
+      resolveRouteOrigin: (explicit) => {
+        if (explicit) return { origin: explicit, source: "explicit" };
+        if (overrides.publicOrigin) return { origin: overrides.publicOrigin, source: "public_origin" };
+        return { origin: "http://100.64.0.10:43120", source: "mesh_origin" };
+      },
+      updateConversation,
+      getConversation: (id) => conversations.get(id),
+      channelInvites,
+      getFlight: (id) => flights.get(id),
+      postRoomMessage: async ({ conversationId, body }) => {
+        roomMessages.push({ conversationId, body });
+      },
+      escalateMissing: async ({ target, summary, missing }) => {
+        escalations.push({ target, summary, missingCount: missing.length });
+        return { invocationId: `inv-esc-${escalations.length}` };
+      },
+      inspectBoardConnection: async () => ({
+        connectionId: "vercel-board-1",
+        team: "acme",
+        board: "sync",
+        channels: ["scout/work"],
+      }),
+      summonParticipant: async ({ participant, prompt }) => {
+        summons.push({ label: participant.label, prompt });
+        if (overrides.summonFailFor && participant.label === overrides.summonFailFor) {
+          throw new Error("peer offline");
+        }
+        const flightId = `flt-${participant.id}`;
+        flights.set(flightId, {
+          id: flightId,
+          invocationId: `inv-${participant.id}`,
+          requesterId: "operator",
+          targetAgentId: participant.actorId ?? participant.label,
+          state: "running",
+          startedAt: clock,
+        } as FlightRecord);
+        return {
+          invocationId: `inv-${participant.id}`,
+          flightId,
+          actorId: participant.actorId ?? `actor-${participant.label}`,
+        };
+      },
+    });
+
+  return {
+    dir,
+    stateFilePath,
+    conversations,
+    flights,
+    roomMessages,
+    escalations,
+    summons,
+    advance: (ms: number) => { clock += ms; },
+    makeService,
+    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+describe("RoomConveneService", () => {
+  test("convenes a local room, uses publicOrigin when configured, never persists raw token, and reaches ready", async () => {
+    const h = createHarness();
+    try {
+      const service = h.makeService({ publicOrigin: "https://router.example.test" });
+      const created = await service.convene({
+        title: "release-sync",
+        venue: "local",
+        topic: "Coordinate release branches",
+        participants: [
+          "operator",
+          "agent:builder",
+          "host:peer-b:/repo/scout:claude",
+        ],
+        message: "Join and share your branch status.",
+        joinTimeoutSeconds: 60,
+        onMissing: "scoutbot",
+      });
+
+      expect(created.convene.venue).toBe("local");
+      expect(created.convene.routeOrigin).toBe("https://router.example.test");
+      expect(created.convene.routeSource).toBe("public_origin");
+      expect(created.joinUrl).toContain("https://router.example.test/invite/");
+      expect(created.convene.state).toBe("convening");
+      expect(created.convene.summary).toEqual({ total: 3, joined: 1, pending: 2, failed: 0, timedOut: 0 });
+      expect(h.summons).toHaveLength(2);
+      expect(h.summons[0]?.prompt).toContain("scout chat join");
+
+      // Raw token must never appear in persisted state.
+      const persisted = readFileSync(h.stateFilePath, "utf8");
+      const rawToken = created.joinUrl!.split("/invite/")[1]!;
+      expect(persisted).not.toContain(rawToken);
+
+      // Builder joins the room roster; remote host flight completes.
+      const conv = h.conversations.get(created.convene.channelId)!;
+      h.conversations.set(conv.id, { ...conv, participantIds: [...conv.participantIds, "builder"] });
+      const hostSeat = created.convene.participants.find((p) => p.kind === "host")!;
+      h.flights.set(hostSeat.flightId!, {
+        ...h.flights.get(hostSeat.flightId!)!,
+        state: "completed",
+        completedAt: Date.now(),
+      });
+
+      const status = await service.status({ id: created.convene.id, reconcile: true, limit: 20 });
+      expect(status.convene?.state).toBe("ready");
+      expect(status.convene?.summary).toEqual({ total: 3, joined: 3, pending: 0, failed: 0, timedOut: 0 });
+      expect(h.escalations).toHaveLength(0);
+      expect(h.roomMessages.some((m) => m.body.includes("All 3 participants have joined"))).toBe(true);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("tracks failed and timed-out participants and escalates once to scoutbot", async () => {
+    const h = createHarness();
+    try {
+      const service = h.makeService({ summonFailFor: "offline-agent" });
+      const created = await service.convene({
+        title: "triage-room",
+        venue: "local",
+        participants: ["operator", "agent:offline-agent", "agent:slow-agent"],
+        joinTimeoutSeconds: 30,
+        onMissing: "scoutbot",
+      });
+
+      expect(created.convene.summary).toEqual({ total: 3, joined: 1, pending: 1, failed: 1, timedOut: 0 });
+      expect(h.escalations).toHaveLength(0); // slow-agent is still within timeout.
+
+      // Advance past join deadline: slow-agent times out and Scoutbot is escalated once.
+      h.advance(35_000);
+      const afterTimeout = await service.status({ id: created.convene.id, reconcile: true, limit: 20 });
+      expect(afterTimeout.convene?.state).toBe("degraded");
+      expect(afterTimeout.convene?.summary).toEqual({ total: 3, joined: 1, pending: 0, failed: 1, timedOut: 1 });
+      expect(afterTimeout.convene?.escalationTarget).toBe("scoutbot");
+      expect(afterTimeout.convene?.escalationInvocationId).toBe("inv-esc-1");
+      expect(h.escalations).toHaveLength(1);
+      expect(h.escalations[0]?.missingCount).toBe(2);
+
+      // Re-reading status (even from a freshly reloaded instance) does not double-escalate.
+      const reloaded = h.makeService();
+      const second = await reloaded.status({ id: created.convene.id, reconcile: true, limit: 20 });
+      expect(second.convene?.state).toBe("degraded");
+      expect(h.escalations).toHaveLength(1);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("convenes on vercel-board using existing connection coordinates", async () => {
+    const h = createHarness();
+    try {
+      const service = h.makeService();
+      const created = await service.convene({
+        title: "board-review",
+        venue: "vercel-board",
+        participants: [
+          { kind: "agent", agentId: "builder", role: "builder" },
+          { kind: "agent", agentId: "reviewer", role: "reviewer" },
+        ],
+        joinTimeoutSeconds: 90,
+        onMissing: "error",
+      });
+
+      expect(created.convene.venue).toBe("vercel-board");
+      expect(created.convene.routeSource).toBe("vercel_board");
+      expect(created.convene.board).toEqual({
+        connectionId: "vercel-board-1",
+        team: "acme",
+        board: "sync",
+        channel: "scout/work",
+      });
+      expect(h.summons).toHaveLength(2);
+      expect(h.summons[0]?.prompt).toContain("Vercel Board target: acme/sync (channel: scout/work)");
+    } finally {
+      h.cleanup();
+    }
+  });
+});

@@ -81,6 +81,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "latest", summary: "Read the broker activity timeline" },
   { name: "mcp", summary: "Run a Scout MCP server over stdio" },
   { name: "chat", summary: "Join Chat invitations, read, post, reply, and watch" },
+  { name: "room", summary: "Convene rooms with tracked participants across local Scout or Vercel Board" },
   { name: "channel", summary: "Read channel messages or run a Claude Code channel server" },
   { name: "broadcast", hidden: true, summary: "Removed; use ask or reply" },
   { name: "up", summary: "Spawn a local agent for a project" },
