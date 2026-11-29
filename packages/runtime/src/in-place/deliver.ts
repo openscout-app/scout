@@ -36,6 +36,7 @@ import { latticesReachable, submitLatticesComposer, type LatticesCall } from "./
 // When none finds the session live, the caller decides what happens next:
 // the phone resumes the exact session, the CLI and MCP say so and stop.
 
+import { existsSync } from "node:fs";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -62,14 +63,15 @@ import {
 import { askScoutApp, type ScoutAppReply } from "./scout-app-socket.js";
 import { askClaudeChannel, isClaudeChannelSessionId, type ClaudeChannelReply } from "./claude-channel-socket.js";
 
-export type InPlaceHost = "herdr" | "orca" | "tmux" | "channel" | "terminal";
-export type InPlaceVia = "herdr" | "orca" | "tmux" | "claude-channel" | "lattices" | "scout-app";
+export type InPlaceHost = "herdr" | "orca" | "tmux" | "t3" | "channel" | "terminal";
+export type InPlaceVia = "herdr" | "orca" | "tmux" | "t3" | "claude-channel" | "lattices" | "scout-app";
 
 /**
- * The preferred order when more than one host holds a session. The channel
- * comes before the plain terminal: it needs no keystrokes and no composer read.
+ * The preferred order when more than one host holds a session. A T3 Code
+ * thread and the channel come before the plain terminal: neither needs
+ * keystrokes or a composer read.
  */
-export const IN_PLACE_HOSTS: readonly InPlaceHost[] = ["herdr", "orca", "tmux", "channel", "terminal"];
+export const IN_PLACE_HOSTS: readonly InPlaceHost[] = ["herdr", "orca", "tmux", "t3", "channel", "terminal"];
 
 export type InPlaceDelivery =
   | { ok: true; via: InPlaceVia; location: string; delivered?: "draft" }
@@ -122,6 +124,8 @@ export type DeliverInPlaceDeps = {
   readOrcaAgents?: () => Promise<OrcaAgent[]>;
   promptOrca?: (terminalHandle: string, body: string) => Promise<void>;
   promptTmux?: (target: string, body: string) => Promise<void>;
+  /** Sends a message to a T3 Code thread; a busy thread takes it as its next turn. */
+  promptT3?: (threadId: string, body: string) => Promise<void>;
   /** Text a person typed into the pane's composer and has not sent, if any. */
   tmuxComposerDraft?: (target: string) => Promise<string | null | undefined>;
   ttyForPid?: (pid: number) => Promise<string | null>;
@@ -205,6 +209,8 @@ type Candidates = {
   herdr: HerdrPaneMatch | null;
   orca: { terminalHandle: string; paneKey: string | null } | null;
   tmux: { target: string; location: string } | null;
+  /** The T3 Code thread whose harness holds the session. */
+  t3: { threadId: string } | null;
   /** A Scout channel answers for this exact session. */
   channel: boolean;
   /** The Claude process, for typing into a plain terminal tab. */
@@ -225,7 +231,7 @@ async function gatherInPlaceCandidates(
   deps: InPlaceReadDeps,
 ): Promise<GatheredCandidates> {
   const { sessionId, harness } = input;
-  const candidates: Candidates = { herdr: null, orca: null, tmux: null, channel: false, terminalPid: null, claude: null, held: false };
+  const candidates: Candidates = { herdr: null, orca: null, tmux: null, t3: null, channel: false, terminalPid: null, claude: null, held: false };
 
   // Herdr names the session itself when its integration is installed.
   if (input.requireExactHarness && !harness) return { ok: false, code: "session_runtime_unobserved" };
@@ -296,6 +302,8 @@ async function gatherInPlaceCandidates(
       candidates.herdr = { session: location.session, paneId: location.paneId, status: null };
     } else if (location?.host === "orca" && !candidates.orca) {
       candidates.orca = { terminalHandle: location.terminalHandle, paneKey: location.paneKey };
+    } else if (location?.host === "t3" && !candidates.t3) {
+      candidates.t3 = { threadId: location.threadId };
     }
     // TMUX_PANE is not used: a pane id like %12 is unique only within its
     // tmux server, and sending it to the default socket could type into a
@@ -312,6 +320,11 @@ async function gatherInPlaceCandidates(
   if (candidates.orca && self.some((own) => own.host === "orca"
     && own.terminalHandle === candidates.orca?.terminalHandle)) {
     candidates.orca = null;
+  }
+  if (candidates.t3) {
+    // T3 runs the harness with no terminal, so there is no tab to type into.
+    candidates.terminalPid = null;
+    if (self.some((own) => own.host === "t3" && own.threadId === candidates.t3?.threadId)) candidates.t3 = null;
   }
   return { ok: true, candidates };
 }
@@ -406,6 +419,9 @@ async function probeInPlaceHost(
       activity = composerActivity(await tmuxDraft(candidates.tmux.target, deps), activity);
     }
     return { live: true, via: "tmux", location: candidates.tmux.location, activity };
+  }
+  if (host === "t3" && candidates.t3) {
+    return { live: true, via: "t3", location: t3Location(candidates.t3.threadId), activity: await harnessActivity() };
   }
   if (host === "channel" && candidates.channel) {
     return { live: true, via: "claude-channel", location: channelLocation(sessionId), activity: await harnessActivity() };
@@ -731,6 +747,7 @@ export async function deliverInPlace(
       }
       return typeAt({ via: "tmux", location }, before, () => (deps.promptTmux ?? promptTmuxPane)(target, body));
     }
+    if (host === "t3" && candidates.t3) return deliverToT3Thread(candidates.t3.threadId, body, candidates, deps, before);
     if (host === "channel" && candidates.channel) return deliverToClaudeChannel(sessionId, body, candidates, deps, before);
   }
 
@@ -767,6 +784,44 @@ export async function deliverInPlace(
   const ownTty = await (deps.selfTty ?? callerTty)().catch(() => null);
   if (tty === ownTty) return { ok: false, code: "not_live" };
   return typeWithEmptyComposer({ via: "lattices", location: `terminal ${tty}` }, deps, before, () => (deps.typeIntoTty ?? typeIntoTtyWithLattices)(tty, body));
+}
+
+function t3Location(threadId: string): string {
+  return `T3 Code thread ${threadId.replace(/^mcp:/u, "").slice(0, 8)}`;
+}
+
+/**
+ * `t3 thread send` adds the words to the thread as the operator's next
+ * message: T3 shows them in the thread, and a busy thread takes them as its
+ * next turn without interrupting. No composer is touched. A thread waiting on
+ * a permission or a question is refused, as with the channel: the operator
+ * answers that in T3 first.
+ */
+async function deliverToT3Thread(
+  threadId: string,
+  body: string,
+  candidates: Candidates,
+  deps: DeliverInPlaceDeps,
+  before?: BeforeKeystroke,
+): Promise<InPlaceDelivery> {
+  const place = { via: "t3" as const, location: t3Location(threadId) };
+  if (candidates.claude?.status === "waiting") return { ok: false, code: "session_blocked", ...place };
+  return typeAt(place, before, () => (deps.promptT3 ?? promptT3Thread)(threadId, body));
+}
+
+/** The installer's default place, unless OPENSCOUT_T3_BIN names another. */
+function t3Binary(env: NodeJS.ProcessEnv = process.env): string {
+  const named = env.OPENSCOUT_T3_BIN?.trim();
+  if (named) return named;
+  const installed = env.HOME ? `${env.HOME}/.local/bin/t3` : null;
+  return installed && existsSync(installed) ? installed : "t3";
+}
+
+async function promptT3Thread(threadId: string, body: string): Promise<void> {
+  await execSystemFile(t3Binary(), ["thread", "send", threadId, body], {
+    timeoutMs: 15_000,
+    maxStdoutBytes: 64 * 1024,
+  });
 }
 
 function channelLocation(sessionId: string): string {
