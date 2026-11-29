@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import type { ScoutDeliverRequest, ScoutDeliverResponse } from "@openscout/protocol";
+import type { AgentDefinition, AgentEndpoint, ScoutDeliverRequest, ScoutDeliverResponse } from "@openscout/protocol";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,8 +10,14 @@ import { FakeVercelBoard } from "../test-support/fake-vercel-board.js";
 import { VercelBoardHttpTransport } from "./client.js";
 import { VercelBoardFollower } from "./follower.js";
 import { VercelBoardMirror } from "./mirror.js";
-import { createVercelBoardRoomBridge } from "./room-bridge.js";
-import { extractVercelBoardMentions, VercelBoardRoomRouter, type VercelBoardLocalAgent } from "./room-router.js";
+import { createVercelBoardRoomBridge, selectActiveVercelBoardLocalAgents } from "./room-bridge.js";
+import {
+  extractVercelBoardMentions,
+  isSyntheticBoardPresenceHandle,
+  selectVercelBoardPresenceAgents,
+  VercelBoardRoomRouter,
+  type VercelBoardLocalAgent,
+} from "./room-router.js";
 import { BrokerVercelBoardService, vercelBoardRoomId } from "./service.js";
 import { VercelBoardStore } from "./store.js";
 import { parseVercelBoardMessage, type VercelBoardWireMessage } from "./wire.js";
@@ -815,5 +821,163 @@ describe("Board-backed rooms.read and rooms.say", () => {
       limit: 10,
     });
     expect(conveneRead.messages.some(m => m.id === convenePost.messageId && m.body === "Posted via convene title to Board")).toBe(true);
+  });
+});
+
+describe("Board presence agent filtering", () => {
+  test("classifies auto-generated synthetic session handles without rejecting named handles", () => {
+    expect(isSyntheticBoardPresenceHandle("session-mx13l8oa-5k65y7")).toBe(true);
+    expect(isSyntheticBoardPresenceHandle("session-mx13l8oa-5k65y7.node-a")).toBe(true);
+    expect(isSyntheticBoardPresenceHandle("flat-claude-5df93374-3fd5-4ca3-a02b-e074902e68a9")).toBe(true);
+    expect(isSyntheticBoardPresenceHandle("flat-codex-native-1")).toBe(true);
+    expect(isSyntheticBoardPresenceHandle("local-session-agent-mx13xucr-cn5kfq")).toBe(true);
+    expect(isSyntheticBoardPresenceHandle("   ")).toBe(true);
+
+    expect(isSyntheticBoardPresenceHandle("astra")).toBe(false);
+    expect(isSyntheticBoardPresenceHandle("scoutbot")).toBe(false);
+    expect(isSyntheticBoardPresenceHandle("kimi-worker")).toBe(false);
+    expect(isSyntheticBoardPresenceHandle("antigravity-openscout")).toBe(false);
+    expect(isSyntheticBoardPresenceHandle("session-helper")).toBe(false);
+  });
+
+  test("selectVercelBoardPresenceAgents filters synthetic handles, honors overrides, and deduplicates declared roles", () => {
+    const advertised = selectVercelBoardPresenceAgents(
+      [
+        { id: "scoutbot", handle: "scoutbot" },
+        { id: "builder-a.feat.node-a", handle: "builder-a" },
+        { id: "local-session-agent-mx13xucr-cn5kfq", handle: "antigravity-openscout" },
+        { id: "local-session-agent-unnamed" },
+        { id: "session-mx13l8oa-5k65y7.node-a", handle: "session-mx13l8oa-5k65y7" },
+        { id: "flat-claude-5df93374-3fd5-4ca3.node-a", handle: "flat-claude-5df93374-3fd5-4ca3" },
+        { id: "session-optin-123456-abcd", handle: "session-optin-123456-abcd", advertiseInPresence: true },
+        { id: "hidden-agent", handle: "hidden-agent", advertiseInPresence: false },
+      ],
+      [
+        "builder-a.feat.node-a",
+        "explicit-declared-only",
+      ],
+    );
+
+    expect(advertised).toEqual([
+      "scoutbot",
+      "builder-a",
+      "antigravity-openscout",
+      "session-optin-123456-abcd",
+      "explicit-declared-only",
+    ]);
+  });
+
+  test("selectActiveVercelBoardLocalAgents keeps only live non-stale agents on the local node", () => {
+    const mkAgent = (id: string, handle: string, overrides: Partial<AgentDefinition> = {}): AgentDefinition => ({
+      id,
+      kind: "agent",
+      definitionId: id,
+      displayName: handle,
+      handle,
+      agentClass: "general",
+      capabilities: ["chat", "invoke"],
+      wakePolicy: "on_demand",
+      homeNodeId: "node-a",
+      authorityNodeId: "node-a",
+      advertiseScope: "local",
+      ...overrides,
+    });
+    const mkEndpoint = (
+      id: string,
+      agentId: string,
+      state: AgentEndpoint["state"],
+      overrides: Partial<AgentEndpoint> = {},
+    ): AgentEndpoint => ({
+      id,
+      agentId,
+      nodeId: "node-a",
+      harness: "codex",
+      transport: "codex_app_server",
+      state,
+      ...overrides,
+    });
+
+    const selected = selectActiveVercelBoardLocalAgents(
+      {
+        agents: {
+          "live-idle": mkAgent("live-idle", "astra"),
+          "live-waiting": mkAgent("live-waiting", "kimi-worker"),
+          "live-session": mkAgent("live-session", "session-mx13l8oa-5k65y7"),
+          "stale-agent": mkAgent("stale-agent", "old-agent", { metadata: { staleLocalRegistration: true } }),
+          "retired-agent": mkAgent("retired-agent", "retired-agent", { metadata: { retiredFromFleet: true } }),
+          "offline-only": mkAgent("offline-only", "sleeping-agent"),
+          "stale-endpoint-only": mkAgent("stale-endpoint-only", "stale-ep-agent"),
+          "remote-agent": mkAgent("remote-agent", "remote-astra", { authorityNodeId: "node-b" }),
+        },
+        endpoints: {
+          e1: mkEndpoint("e1", "live-idle", "idle"),
+          e2: mkEndpoint("e2", "live-waiting", "waiting"),
+          e3: mkEndpoint("e3", "live-session", "active"),
+          e4: mkEndpoint("e4", "stale-agent", "idle"),
+          e5: mkEndpoint("e5", "retired-agent", "idle"),
+          e6: mkEndpoint("e6", "offline-only", "offline"),
+          e7: mkEndpoint("e7", "stale-endpoint-only", "idle", { metadata: { staleLocalRegistration: true } }),
+          e8: mkEndpoint("e8", "remote-agent", "idle", { nodeId: "node-b" }),
+        },
+      },
+      "node-a",
+    );
+
+    expect(selected.map(a => a.handle)).toEqual(["astra", "kimi-worker", "session-mx13l8oa-5k65y7"]);
+    expect(selectVercelBoardPresenceAgents(selected)).toEqual(["astra", "kimi-worker"]);
+  });
+
+  test("omits synthetic session handles from x-scout-agents header while still routing direct @mentions", async () => {
+    const db = createDb();
+    const dir = mkdtempSync(join(tmpdir(), "scout-vb-presence-filter-"));
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    const board = new FakeVercelBoard();
+    const deliveries: ScoutDeliverRequest[] = [];
+
+    const service = new BrokerVercelBoardService({
+      nodeId: "node-presence-filter",
+      operatorId: "operator",
+      database: db,
+      connectionsDirectory: dir,
+      recordWork: async () => undefined,
+      work: () => undefined,
+      workItems: () => [],
+      persistActor: async () => undefined,
+      flight: () => undefined,
+      autoStart: false,
+      fetch: board.fetch,
+      credentialOptions: { env: { BOARD_TOKEN: board.token } },
+      localAgents: () => [
+        { id: "astra", handle: "astra", profile: "astra" },
+        { id: "session-mx13l8oa-5k65y7.node-a", handle: "session-mx13l8oa-5k65y7" },
+      ],
+      roomRouterDebounceMs: 0,
+      deliver: async (request) => {
+        deliveries.push(request);
+        return acceptedDelivery(`flt-${deliveries.length}`);
+      },
+    });
+    cleanup.push(() => service.stop());
+
+    await service.connect({
+      id: "hosted-presence-1",
+      url: "http://127.0.0.1:9/board",
+      credential: { backend: "env", key: "BOARD_TOKEN" },
+      channels: ["general"],
+      probeChannel: "scout/probe",
+      probe: false,
+    });
+    await service.pump("hosted-presence-1");
+
+    const eventReq = board.requests.find(r => r.method === "GET" && r.path === "/events");
+    expect(eventReq?.headers["x-scout-agents"]).toBe("astra");
+
+    // Direct @mention of the live synthetic session still wakes it even though it is omitted from x-scout-agents.
+    board.createTask({ channel: "general", text: "@session-mx13l8oa-5k65y7 direct ping", by: "local:user:teammate" });
+    await service.pump("hosted-presence-1");
+    await service.flushRoomRouter("hosted-presence-1");
+
+    expect(deliveries).toHaveLength(1);
+    expect(deliveries[0]!.target).toEqual({ kind: "agent_id", agentId: "session-mx13l8oa-5k65y7.node-a" });
   });
 });

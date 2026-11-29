@@ -31,6 +31,71 @@ export interface VercelBoardLocalAgent {
   ownerHandle?: string;
   /** Optional additional mention tokens (bare or `handle/profile`). */
   aliases?: readonly string[];
+  /**
+   * Whether this agent's handle should be advertised in Board presence headers
+   * (`x-scout-agents`). Defaults to advertising named handles and omitting
+   * auto-generated synthetic session handles (`session-*`, `flat-*`,
+   * `local-session-agent-*`), while keeping them directly `@mention`-routable.
+   */
+  advertiseInPresence?: boolean;
+}
+
+const SYNTHETIC_PRESENCE_HANDLE_PATTERNS: readonly RegExp[] = [
+  /^session-[a-z0-9]{6,}-[a-z0-9]{4,}(?:\..+)?$/i,
+  /^local-session-agent-[a-z0-9-]+(?:\..+)?$/i,
+  /^flat-(?:claude|codex|grok|kimi|cursor|opencode|antigravity|devin|pi|flue|native|worker|bridge|http)-[a-z0-9-]+(?:\..+)?$/i,
+];
+
+/**
+ * Returns true for auto-generated ephemeral session identifiers that should
+ * not pollute shared Board presence rosters unless explicitly opted in.
+ */
+export function isSyntheticBoardPresenceHandle(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  return SYNTHETIC_PRESENCE_HANDLE_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
+/**
+ * Build the deduplicated list of local agent handles advertised via
+ * `x-scout-agents` on Board presence polls.
+ *
+ * Named local agents are advertised by `profile ?? handle ?? id`, while
+ * auto-generated synthetic session handles (`session-*`, `flat-*`,
+ * `local-session-agent-*`) are omitted unless `advertiseInPresence: true` or
+ * the agent is explicitly declared for a Board role on this connection.
+ */
+export function selectVercelBoardPresenceAgents(
+  localAgents: readonly VercelBoardLocalAgent[],
+  declaredAgentIds: readonly string[] = [],
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const localById = new Map<string, VercelBoardLocalAgent>();
+  const add = (value: string | undefined) => {
+    const cleaned = value?.trim();
+    if (!cleaned || seen.has(cleaned)) return;
+    seen.add(cleaned);
+    out.push(cleaned);
+  };
+
+  for (const agent of localAgents) {
+    localById.set(agent.id, agent);
+    if (agent.advertiseInPresence === false) continue;
+    const label = (agent.profile ?? agent.handle ?? agent.id).trim();
+    if (!label) continue;
+    if (agent.advertiseInPresence !== true && isSyntheticBoardPresenceHandle(label)) {
+      continue;
+    }
+    add(label);
+  }
+
+  for (const declaredId of declaredAgentIds) {
+    const matched = localById.get(declaredId);
+    add(matched ? (matched.profile ?? matched.handle ?? matched.id) : declaredId);
+  }
+
+  return out;
 }
 
 export interface VercelBoardRoomRouterDeps {
