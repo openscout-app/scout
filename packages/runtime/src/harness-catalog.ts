@@ -493,6 +493,10 @@ const BUILT_IN_HARNESS_CATALOG: HarnessCatalogEntry[] = [
       loginCommand: "agy acp --login",
       healthcheckCommand: "agy models",
     },
+    resume: {
+      command: "agy",
+      sessionFlag: "--resume",
+    },
     sessionDefaults: { defaultTransport: "antigravity_acp" },
     capabilities: ["chat", "invoke", "deliver", "execute"],
     metadata: { adapterType: "antigravity-acp", transport: "acp_stdio" },

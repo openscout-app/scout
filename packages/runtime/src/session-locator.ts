@@ -5,9 +5,11 @@ import { claudeProjectRoots, claudeProjectsRoot } from "./claude-projects.js";
  * A session known to its harness but not to the broker is still addressable:
  * resolve live endpoints first, then fall back here before declaring unknown.
  */
+import { Database } from "bun:sqlite";
 import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import type { AgentHarness } from "@openscout/protocol";
 
@@ -51,13 +53,16 @@ export type SessionLocateInput = {
    */
   fallbackCwd?: string | null;
   homeDir?: string;
-  /** Test seam: override roots instead of ~/.codex/sessions and ~/.claude/projects. */
+  /** Test seam: override roots instead of ~/.codex/sessions, ~/.claude/projects, and ~/.gemini/antigravity*. */
   codexSessionsRoot?: string;
   claudeProjectsRoot?: string;
+  antigravityRoots?: string[];
 };
 
 const CODEX_HARNESS: AgentHarness = "codex";
 const CLAUDE_HARNESS: AgentHarness = "claude";
+const ANTIGRAVITY_HARNESS: AgentHarness = "antigravity";
+const ANTIGRAVITY_SESSION_ID_RE = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/iu;
 
 function normalizeSessionId(value: string): string {
   return value.trim();
@@ -239,9 +244,78 @@ function locateClaudeSessions(root: string, nativeSessionId: string, mirror: boo
   return hits;
 }
 
+function antigravityWorkspaceCwd(root: string, sessionId: string): string {
+  const dbPath = join(root, "conversation_summaries.db");
+  if (!pathExists(dbPath)) return "";
+  for (const filename of [dbPath, pathToFileURL(dbPath).href + "?immutable=1"]) {
+    if (filename !== dbPath && pathExists(dbPath + "-wal")) break;
+    let db: Database | undefined;
+    try {
+      db = new Database(filename, { readonly: true, create: false });
+      const row = db.query("SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ?").get(sessionId) as { workspace_uris?: string | null } | null;
+      if (row?.workspace_uris) {
+        const parsed: unknown = JSON.parse(row.workspace_uris);
+        if (Array.isArray(parsed)) {
+          for (const uri of parsed) {
+            if (typeof uri === "string" && uri.startsWith("file://")) {
+              return fileURLToPath(uri);
+            }
+          }
+        }
+      }
+      break;
+    } catch {
+      // Missing, locked, or incompatible index never blocks locating the transcript.
+    } finally {
+      db?.close();
+    }
+  }
+  return "";
+}
+
+function locateAntigravitySessions(roots: readonly string[], nativeSessionId: string): LocatedHarnessSession[] {
+  const trimmed = normalizeSessionId(nativeSessionId);
+  if (!ANTIGRAVITY_SESSION_ID_RE.test(trimmed)) return [];
+  const hits: LocatedHarnessSession[] = [];
+  for (const root of roots) {
+    const transcriptPath = join(root, "brain", trimmed, ".system_generated", "logs", "transcript.jsonl");
+    let stat;
+    try {
+      stat = statSync(transcriptPath);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile()) continue;
+    hits.push({
+      harness: ANTIGRAVITY_HARNESS,
+      nativeSessionId: trimmed,
+      cwd: antigravityWorkspaceCwd(root, trimmed),
+      path: transcriptPath,
+      lastActivityAt: stat.mtimeMs,
+      match: "brain_dir",
+    });
+  }
+  return hits;
+}
+
 function normalizeHarness(value: string | null | undefined): AgentHarness | undefined {
-  const trimmed = value?.trim().toLowerCase();
-  if (trimmed === "codex" || trimmed === "claude" || trimmed === "pi" || trimmed === "grok" || trimmed === "kimi") {
+  const trimmed = value?.trim().toLowerCase().replace(/_/gu, "-");
+  if (!trimmed) return undefined;
+  if (trimmed === "agy" || trimmed === "antigravity-acp" || trimmed === "google-antigravity") {
+    return ANTIGRAVITY_HARNESS;
+  }
+  if (
+    trimmed === "codex"
+    || trimmed === "claude"
+    || trimmed === "pi"
+    || trimmed === "grok"
+    || trimmed === "grok-acp"
+    || trimmed === "kimi"
+    || trimmed === "cursor"
+    || trimmed === "opencode"
+    || trimmed === "antigravity"
+    || trimmed === "devin"
+  ) {
     return trimmed as AgentHarness;
   }
   return undefined;
@@ -272,6 +346,7 @@ export function locateHarnessSession(input: SessionLocateInput): SessionLocateRe
 
   const home = input.homeDir?.trim() || homedir();
   const codexRoot = input.codexSessionsRoot?.trim() || join(home, ".codex", "sessions");
+  const antigravityRoots = input.antigravityRoots ?? defaultAntigravityRoots(home);
   const requestedHarness = normalizeHarness(input.harness ?? undefined);
   const projectPath = input.projectPath?.trim() || undefined;
 
@@ -283,6 +358,9 @@ export function locateHarnessSession(input: SessionLocateInput): SessionLocateRe
     for (const { root, mirror } of claudeProjectRoots(home, input.claudeProjectsRoot?.trim())) {
       candidates.push(...locateClaudeSessions(root, nativeSessionId, mirror));
     }
+  }
+  if (!requestedHarness || requestedHarness === ANTIGRAVITY_HARNESS) {
+    candidates.push(...locateAntigravitySessions(antigravityRoots, nativeSessionId));
   }
 
   if (candidates.length === 0) {
@@ -350,6 +428,16 @@ export function defaultCodexSessionsRoot(homeDir = homedir()): string {
 
 export function defaultClaudeProjectsRoot(homeDir = homedir()): string {
   return claudeProjectsRoot(homeDir);
+}
+
+export function defaultAntigravityRoots(homeDir = homedir()): string[] {
+  const configured = process.env.OPENSCOUT_TAIL_ANTIGRAVITY_ROOT?.trim();
+  if (configured) return [configured];
+  return [
+    join(homeDir, ".gemini", "antigravity-cli"),
+    join(homeDir, ".gemini", "antigravity"),
+    join(homeDir, ".gemini", "antigravity-ide"),
+  ];
 }
 
 /** Slug decoding is lossy; never promote a nonexistent guess to a cwd. */
