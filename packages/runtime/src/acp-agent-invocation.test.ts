@@ -479,4 +479,5 @@ for await (const line of rl) {
   } finally {
     configureManagedPermissionHandler(undefined);
   }
-});
+// Each Antigravity turn is held 2.5 s for a wake that follows end_turn.
+}, 15_000);
