@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test";
 
 import { isAntigravityFolderTrusted } from "./antigravity-folder-trust.js";
+import {
+  antigravityScoutWorkerAgent,
+  antigravityVersionSupportsTmux,
+  compareAntigravityVersions,
+  readAntigravityVersion,
+} from "./antigravity-cli.js";
 import { resolveCardlessSessionSpawnTarget } from "./broker-cardless-session.js";
 import {
   antigravityPaneTailShowsReadyComposer,
@@ -166,26 +172,34 @@ describe("pacing asks into a tmux session", () => {
 describe("choosing tmux or ACP for a cardless Antigravity ask", () => {
   const trusted = () => true;
   const untrusted = () => false;
+  const current = () => "1.5.20";
+
+  test("ACP on an agy older than the screens the tmux driver knows", () => {
+    expect(resolveCardlessSessionSpawnTarget("agy", { cwd: "/repo", isAntigravityFolderTrusted: trusted, antigravityVersion: () => "1.4.2" }).transport)
+      .toBe("antigravity_acp");
+    expect(resolveCardlessSessionSpawnTarget("agy", { cwd: "/repo", isAntigravityFolderTrusted: trusted, antigravityVersion: () => null }).transport)
+      .toBe("tmux");
+  });
 
   test("tmux by default in a trusted folder", () => {
-    expect(resolveCardlessSessionSpawnTarget("agy", { cwd: "/repo", isAntigravityFolderTrusted: trusted }))
+    expect(resolveCardlessSessionSpawnTarget("agy", { cwd: "/repo", isAntigravityFolderTrusted: trusted, antigravityVersion: current }))
       .toEqual({ harness: "antigravity", transport: "tmux" });
   });
 
   test("ACP in a folder Antigravity has not trusted, so no dialog blocks the ask", () => {
-    expect(resolveCardlessSessionSpawnTarget("antigravity", { cwd: "/repo", isAntigravityFolderTrusted: untrusted }))
+    expect(resolveCardlessSessionSpawnTarget("antigravity", { cwd: "/repo", isAntigravityFolderTrusted: untrusted, antigravityVersion: current }))
       .toEqual({ harness: "antigravity", transport: "antigravity_acp" });
   });
 
   test("OPENSCOUT_ANTIGRAVITY_TRANSPORT picks either one for the host", () => {
-    expect(resolveCardlessSessionSpawnTarget("agy", { antigravityTransport: "antigravity_acp", cwd: "/repo", isAntigravityFolderTrusted: trusted }).transport)
+    expect(resolveCardlessSessionSpawnTarget("agy", { antigravityTransport: "antigravity_acp", cwd: "/repo", isAntigravityFolderTrusted: trusted, antigravityVersion: current }).transport)
       .toBe("antigravity_acp");
-    expect(resolveCardlessSessionSpawnTarget("agy", { antigravityTransport: "tmux", cwd: "/repo", isAntigravityFolderTrusted: untrusted }).transport)
+    expect(resolveCardlessSessionSpawnTarget("agy", { antigravityTransport: "tmux", cwd: "/repo", isAntigravityFolderTrusted: untrusted, antigravityVersion: current }).transport)
       .toBe("tmux");
   });
 
   test("Claude's override does not move Antigravity, and the reverse", () => {
-    expect(resolveCardlessSessionSpawnTarget("agy", { claudeTransport: "claude_stream_json", cwd: "/repo", isAntigravityFolderTrusted: trusted }).transport)
+    expect(resolveCardlessSessionSpawnTarget("agy", { claudeTransport: "claude_stream_json", cwd: "/repo", isAntigravityFolderTrusted: trusted, antigravityVersion: current }).transport)
       .toBe("tmux");
     expect(resolveCardlessSessionSpawnTarget("claude", { antigravityTransport: "antigravity_acp", cwd: "/repo", isClaudeFolderTrusted: trusted }).transport)
       .toBe("tmux");
@@ -206,5 +220,35 @@ describe("isAntigravityFolderTrusted", () => {
   test("unreadable or malformed settings mean not trusted", () => {
     expect(isAntigravityFolderTrusted("/repo", { readSettings: () => { throw new Error("missing"); } })).toBe(false);
     expect(isAntigravityFolderTrusted("/repo", { readSettings: settings("not-a-list") })).toBe(false);
+  });
+});
+
+describe("agy's own channels", () => {
+  const home = "/home/a";
+  const plugin = `${home}/.gemini/config/plugins/scout/agents/scout-worker.md`;
+  const files = (...paths: string[]) => (path: string) => paths.includes(path);
+  const plugins = () => ["scout"];
+
+  test("starts with the plugin's scout-worker agent only while the plugin is enabled", () => {
+    const enabled = () => "Installed plugins:\n- scout (enabled, 0.1.0)\n";
+    const disabled = () => "Installed plugins:\n- scout (disabled, 0.1.0)\n";
+    expect(antigravityScoutWorkerAgent("/repo", { home, exists: files(plugin), listDirectory: plugins, run: enabled })).toBe("scout-worker");
+    expect(antigravityScoutWorkerAgent("/repo", { home, exists: files(plugin), listDirectory: plugins, run: disabled })).toBeNull();
+    expect(antigravityScoutWorkerAgent("/repo", { home, exists: files(), listDirectory: plugins, run: enabled })).toBeNull();
+  });
+
+  test("a workspace or user agent needs no plugin", () => {
+    const never = () => { throw new Error("no agy call expected"); };
+    expect(antigravityScoutWorkerAgent("/repo", { home, exists: files("/repo/.agents/agents/scout-worker.md"), run: never })).toBe("scout-worker");
+    expect(antigravityScoutWorkerAgent("/repo", { home, exists: files(`${home}/.gemini/config/agents/scout-worker/agent.md`), run: never })).toBe("scout-worker");
+  });
+
+  test("reads the version and compares it numerically", () => {
+    expect(readAntigravityVersion("agy", () => "1.5.20\n")).toBe("1.5.20");
+    expect(readAntigravityVersion("agy", () => null)).toBeNull();
+    expect(compareAntigravityVersions("1.5.9", "1.5.19")).toBe(-1);
+    expect(antigravityVersionSupportsTmux("1.5.19")).toBe(true);
+    expect(antigravityVersionSupportsTmux("1.6.0")).toBe(true);
+    expect(antigravityVersionSupportsTmux("1.5.18")).toBe(false);
   });
 });

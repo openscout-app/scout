@@ -21,6 +21,7 @@ import type { SessionState } from "@openscout/agent-sessions";
 import { redactSecrets } from "@openscout/agent-sessions/secret-redaction";
 import { isRexSurface, sendRexPrompt } from "./rex-terminal.js";
 import { resolveExecutableFromSearch } from "./tool-resolution.js";
+import { antigravityScoutWorkerAgent } from "./antigravity-cli.js";
 import { resolveCodexExecutableInventory } from "@openscout/agent-sessions/codex-executable";
 import type {
   AgentCapability,
@@ -4661,13 +4662,19 @@ function buildLocalAgentLaunchCommand(
       .join(" ");
   }
 
-  // Antigravity has no system-prompt flag, and Scout does not stand in for one
-  // with an opening turn: agy starts the way a person starts it. The Scout
-  // plugin's skill and rule carry the standing guidance, and each ask says in
-  // a sentence how to send the answer.
+  // Antigravity has no system-prompt flag. Its own channel for a session's
+  // standing instructions is a main agent: the Scout plugin ships
+  // `scout-worker`, so agy starts with `--agent scout-worker` when it can find
+  // it, and with nothing extra otherwise. Never an opening turn. An `--agent`
+  // the card already passes wins.
   if (harness === "antigravity") {
+    const executable = resolveAntigravityExecutable() ?? "agy";
+    const picksAgent = normalizeLocalAgentLaunchArgs(record.launchArgs)
+      .some((arg) => arg === "--agent" || arg.startsWith("--agent="));
+    const agent = picksAgent ? null : antigravityScoutWorkerAgent(projectPath, { executable });
     return [
-      `exec ${JSON.stringify(resolveAntigravityExecutable() ?? "agy")}`,
+      `exec ${JSON.stringify(executable)}`,
+      agent ? `--agent ${JSON.stringify(agent)}` : "",
       extraArgs,
     ]
       .filter(Boolean)
