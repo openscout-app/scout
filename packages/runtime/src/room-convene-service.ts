@@ -18,6 +18,11 @@ import {
   type RoomsConveneOutput,
   type RoomsConveneStatusInput,
   type RoomsConveneStatusOutput,
+  type RoomsReadInput,
+  type RoomsReadOutput,
+  type RoomsSayInput,
+  type RoomsSayOutput,
+  type RoomMessageItem,
 } from "./operations/room-convene.js";
 
 const DEFAULT_INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -74,13 +79,21 @@ export interface RoomConveneServiceDeps {
   readonly getFlight?: (flightId: string) => FlightRecord | undefined;
   /** Follow the active flight for an invocation (tracks remote peer handoffs). */
   readonly flightForInvocation?: (invocationId: string) => FlightRecord | undefined;
-  /** Post a status or escalation message into the room. */
+  /** Post a status or conversational message into the room. */
   readonly postRoomMessage?: (input: {
     conversationId: string;
     actorId: string;
     body: string;
+    replyToMessageId?: string;
+    messageClass?: "status" | "agent";
     metadata?: Record<string, unknown>;
-  }) => Promise<void>;
+  }) => Promise<{ messageId?: string; createdAt?: number } | void>;
+  /** Read recent messages in a conversation. */
+  readonly readRoomMessages?: (input: {
+    conversationId: string;
+    limit: number;
+    since?: number;
+  }) => Promise<readonly RoomMessageItem[]>;
   /** Optional escalation hook (e.g. ask Scoutbot or notify the operator). */
   readonly escalateMissing?: (request: RoomEscalationRequest) => Promise<{ invocationId?: string } | void>;
   /** Optional Vercel Board lookup when venue === "vercel-board". */
@@ -501,6 +514,81 @@ export class RoomConveneService {
     return { convenes };
   }
 
+  private resolveRoomTarget(roomRef: string): { channelId: string; title: string | null; conveneId: string | null } {
+    const trimmed = roomRef.trim();
+    const byId = this.records.get(trimmed);
+    if (byId) {
+      return { channelId: byId.channelId, title: byId.title, conveneId: byId.id };
+    }
+    const ordered = [...this.records.values()].sort((a, b) => b.createdAt - a.createdAt);
+    const byChannel = ordered.find((record) => record.channelId === trimmed);
+    if (byChannel) {
+      return { channelId: byChannel.channelId, title: byChannel.title, conveneId: byChannel.id };
+    }
+    const lower = trimmed.toLowerCase();
+    const byTitle = ordered.find((record) => record.title.toLowerCase() === lower);
+    if (byTitle) {
+      return { channelId: byTitle.channelId, title: byTitle.title, conveneId: byTitle.id };
+    }
+    const existingConv = this.deps.getConversation(trimmed);
+    if (existingConv) {
+      return { channelId: existingConv.id, title: existingConv.title ?? null, conveneId: null };
+    }
+    throw new OperationError(
+      404,
+      "room_not_found",
+      `No room found matching "${trimmed}".`,
+      "Pass a convene ID (cnv-...), opaque channel ID (chn-...), or convened room title.",
+    );
+  }
+
+  async read(input: RoomsReadInput): Promise<RoomsReadOutput> {
+    if (!this.deps.readRoomMessages) {
+      throw new OperationError(503, "room_read_unavailable", "Room message reading is not available on this broker.");
+    }
+    const target = this.resolveRoomTarget(input.room);
+    const messages = await this.deps.readRoomMessages({
+      conversationId: target.channelId,
+      limit: input.limit,
+      ...(input.since !== undefined ? { since: input.since } : {}),
+    });
+    return {
+      channelId: target.channelId,
+      title: target.title,
+      conveneId: target.conveneId,
+      messages: [...messages],
+    };
+  }
+
+  async say(input: RoomsSayInput): Promise<RoomsSayOutput> {
+    if (!this.deps.postRoomMessage) {
+      throw new OperationError(503, "room_say_unavailable", "Room posting is not available on this broker.");
+    }
+    const target = this.resolveRoomTarget(input.room);
+    const actorId = input.actorId?.trim() || this.deps.operatorId;
+    await this.deps.updateConversation(target.channelId, (current) => {
+      if (!current) return undefined;
+      if (current.participantIds.includes(actorId)) return undefined;
+      return { ...current, participantIds: [...current.participantIds, actorId] };
+    });
+    const posted = await this.deps.postRoomMessage({
+      conversationId: target.channelId,
+      actorId,
+      body: input.body,
+      ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
+      messageClass: "agent",
+      ...(target.conveneId ? { metadata: { conveneId: target.conveneId } } : {}),
+    });
+    const nowMs = this.now();
+    return {
+      channelId: target.channelId,
+      conveneId: target.conveneId,
+      messageId: posted?.messageId ?? this.createId("msg"),
+      actorId,
+      createdAt: posted?.createdAt ?? nowMs,
+    };
+  }
+
   async reconcileAll(): Promise<void> {
     let changed = false;
     for (const record of this.records.values()) {
@@ -568,6 +656,11 @@ export class RoomConveneService {
           continue;
         }
         if (activeFlight.state === "failed" || activeFlight.state === "cancelled") {
+          // Cross-host summons cancel the local placeholder flight during peer handoff;
+          // wait for invite redemption or joinDeadlineAt before treating a cancelled host stub as failed.
+          if (activeFlight.state === "cancelled" && participant.kind === "host" && nowMs < record.joinDeadlineAt) {
+            continue;
+          }
           participant.status = "failed";
           participant.error = activeFlight.error?.trim() || `summon flight ${activeFlight.state}`;
           errors.push(`${participant.label}: ${participant.error}`);

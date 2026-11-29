@@ -23,6 +23,8 @@ export {
 export {
   ROOMS_CONVENE_OPERATION,
   ROOMS_CONVENE_STATUS_OPERATION,
+  ROOMS_READ_OPERATION,
+  ROOMS_SAY_OPERATION,
   ROOM_OPERATIONS,
   RoomVenueSchema,
   RoomOnMissingSchema,
@@ -33,6 +35,7 @@ export {
   RoomBoardTargetSchema,
   RoomConveneParticipantRecordSchema,
   RoomConveneRecordSchema,
+  RoomMessageItemSchema,
   normalizeRoomParticipant,
   type RoomVenue,
   type RoomOnMissing,
@@ -43,10 +46,15 @@ export {
   type RoomBoardTarget,
   type RoomConveneParticipantRecord,
   type RoomConveneRecord,
+  type RoomMessageItem,
   type RoomsConveneInput,
   type RoomsConveneOutput,
   type RoomsConveneStatusInput,
   type RoomsConveneStatusOutput,
+  type RoomsReadInput,
+  type RoomsReadOutput,
+  type RoomsSayInput,
+  type RoomsSayOutput,
 } from "./room-convene.js";
 
 import { ROOM_OPERATIONS } from "./room-convene.js";

@@ -1261,6 +1261,12 @@ export function createBrokerHttpRouter(
       "rooms.convene.status": deps.roomConveneService
         ? (input) => deps.roomConveneService!.status(input)
         : undefined,
+      "rooms.read": deps.roomConveneService
+        ? (input) => deps.roomConveneService!.read(input)
+        : undefined,
+      "rooms.say": deps.roomConveneService
+        ? (input) => deps.roomConveneService!.say(input)
+        : undefined,
     },
     forwardedNodeId,
     denyRemoteMutation,

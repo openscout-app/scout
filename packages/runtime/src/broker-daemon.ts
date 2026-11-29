@@ -4474,19 +4474,42 @@ const roomConveneService = new RoomConveneService({
       actorId: delivered.targetAgentId ?? delivered.invocation?.targetAgentId ?? spec.agentId,
     };
   },
-  postRoomMessage: async ({ conversationId, actorId, body, metadata }) => {
+  postRoomMessage: async ({ conversationId, actorId, body, replyToMessageId, messageClass, metadata }) => {
+    const id = createRuntimeId("msg");
+    const createdAt = Date.now();
     await postConversationMessage({
-      id: createRuntimeId("msg"),
+      id,
       conversationId,
       actorId,
       originNodeId: nodeId,
-      class: "status",
+      class: messageClass ?? "status",
       body,
+      ...(replyToMessageId ? { replyToMessageId } : {}),
       visibility: "workspace",
       policy: "durable",
-      createdAt: Date.now(),
+      createdAt,
       metadata,
     });
+    return { messageId: id, createdAt };
+  },
+  readRoomMessages: async ({ conversationId, limit, since }) => {
+    const messages = (await brokerService.readMessages?.({
+      conversationId,
+      limit,
+      ...(since !== undefined ? { since } : {}),
+    })) ?? [];
+    const snapshot = runtime.peek();
+    return messages.map((msg) => ({
+      id: msg.id,
+      actorId: msg.actorId,
+      actorName: snapshot.actors[msg.actorId]?.displayName
+        ?? snapshot.agents[msg.actorId]?.displayName
+        ?? undefined,
+      body: msg.body,
+      createdAt: msg.createdAt,
+      replyToMessageId: msg.replyToMessageId ?? null,
+      class: msg.class,
+    }));
   },
   escalateMissing: async ({ convene, target, summary }) => {
     if (target === "scoutbot") {

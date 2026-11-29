@@ -65,7 +65,7 @@ describe("operation CLI & MCP projections", () => {
       await Promise.all([server.connect(b), client.connect(a)]);
       const { tools } = await client.listTools();
       const names = tools.map((t) => t.name).sort();
-      expect(names).toEqual(["rooms_convene", "rooms_convene_status"]);
+      expect(names).toEqual(["rooms_convene", "rooms_convene_status", "rooms_read", "rooms_say"]);
 
       await client.callTool({
         name: "rooms_convene",
@@ -75,11 +75,23 @@ describe("operation CLI & MCP projections", () => {
         name: "rooms_convene_status",
         arguments: { id: "cnv-123", reconcile: true },
       });
+      await client.callTool({
+        name: "rooms_read",
+        arguments: { room: "demo", limit: 10 },
+      });
+      await client.callTool({
+        name: "rooms_say",
+        arguments: { room: "demo", body: "hi there" },
+      });
 
       expect(calls[0]?.method).toBe("POST");
       expect(calls[0]?.path).toBe("/v1/rooms/convene");
       expect(calls[1]?.method).toBe("GET");
       expect(calls[1]?.path).toBe("/v1/rooms/convene?id=cnv-123&reconcile=true&limit=20");
+      expect(calls[2]?.method).toBe("GET");
+      expect(calls[2]?.path).toBe("/v1/rooms/messages?room=demo&limit=10");
+      expect(calls[3]?.method).toBe("POST");
+      expect(calls[3]?.path).toBe("/v1/rooms/messages");
     } finally {
       await client.close();
       await server.close();
