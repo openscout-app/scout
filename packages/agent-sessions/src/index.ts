@@ -103,6 +103,14 @@ export type {
   AntigravityPendingQuestion,
   AntigravityPendingToolCall,
 } from "./adapters/antigravity/pending-tool-call.js";
+export {
+  readAntigravityPermissionMenu,
+  sameAntigravityPermissionMenu,
+} from "./adapters/antigravity/permission-menu.js";
+export type {
+  AntigravityMenuOption,
+  AntigravityPermissionMenu,
+} from "./adapters/antigravity/permission-menu.js";
 export { createAdapter as createCodexAdapter } from "./adapters/codex/index.js";
 export { createAdapter as createCursorAcpAdapter } from "./adapters/cursor-acp/index.js";
 export { createAdapter as createAntigravityAcpAdapter } from "./adapters/antigravity-acp/adapter.js";
