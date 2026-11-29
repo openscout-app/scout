@@ -27,22 +27,20 @@ describe("deliverInPlace", () => {
     expect(prompted).toEqual([]);
   });
 
-  test("without the Scout app's grant, nothing reaches the ChatGPT composer", async () => {
+  test("without a Scout Computer agent that can submit, nothing reaches the ChatGPT composer", async () => {
     const typeIntoCodexApp = async () => { throw new Error("must not open the link"); };
     const base = {
       findHerdrPane: async () => null, self: [], selfTty: async () => null,
       codexThreadPids: async () => [], codexHeldByApp: async () => true,
       codexActivity: async () => "idle" as const, typeIntoCodexApp,
-      latticesCall: async () => { throw new Error("Lattices unavailable"); },
     };
-    expect(await deliverInPlace({ sessionId: SOURCE, harness: "codex", body: "hi" }, {
-      ...base,
-      askScoutApp: async () => ({ ok: true, accessibility: "not-granted" }),
-    })).toMatchObject({ ok: false, code: "scout_app_accessibility" });
-    expect(await deliverInPlace({ sessionId: SOURCE, harness: "codex", body: "hi" }, {
-      ...base,
-      askScoutApp: async () => ({ ok: false, code: "scout_app_unavailable", message: "not running" }),
-    })).toMatchObject({ ok: false, code: "scout_app_unavailable" });
+    for (const computerAgentCall of [
+      async () => ({ ok: false, error: "Scout Computer agent is not reachable" }),
+      async () => ({ ok: true, result: { methods: "ping,status" } }), // an agent built before composer.focus
+    ]) {
+      expect(await deliverInPlace({ sessionId: SOURCE, harness: "codex", body: "hi" }, { ...base, computerAgentCall }))
+        .toMatchObject({ ok: false, code: "in_place_failed", via: "scout-computer", nothingSent: true });
+    }
   });
 
   test("a Herdr pane at a prompt is not typed into", async () => {
@@ -82,7 +80,7 @@ describe("deliverInPlace", () => {
       ttyForPid: async () => "ttys007",
       typeIntoTty: async (tty, body) => { typed.push(`${tty}:${body}`); },
     });
-    expect(result).toMatchObject({ ok: false, via: "lattices", nothingSent: true });
+    expect(result).toMatchObject({ ok: false, via: "scout-computer", nothingSent: true });
     expect(typed).toEqual([]);
   });
 

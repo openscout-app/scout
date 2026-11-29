@@ -398,3 +398,42 @@ describe("scout computer runtime client", () => {
     }
   });
 });
+
+describe("scout computer status permissions", () => {
+  test("a reachable agent reports its own grants; the host binary isn't run for them", async () => {
+    const { binaryPath, cleanup } = makeFakeBundle();
+    const hostCalls: string[][] = [];
+    const rpcCalls: string[] = [];
+    try {
+      const client = createScoutComputerClient({
+        binaryPath,
+        agentLayerRoot: mkdtempSync(join(tmpdir(), "scout-computer-layer-status-")),
+        agentRpcImpl: async (method) => {
+          rpcCalls.push(method);
+          if (method === "drive.status") return { ok: true, result: { snapshot: JSON.stringify({ state: "idle", leases: [] }) } };
+          if (method === "permissions.snapshot") {
+            return { ok: true, result: { accessibility: "granted", screenRecording: "granted", bundleId: "app.openscout.scout.computer.agent", bundlePath: "/Applications/Scout.app/x" } };
+          }
+          return { ok: false, error: `unexpected ${method}` };
+        },
+        execImpl: async (_file, args) => {
+          hostCalls.push(args);
+          // What the runtime's own child would see.
+          if (args[0] === "status") return { stdout: JSON.stringify({ accessibility: "denied", screenRecording: "denied" }), stderr: "" };
+          return { stdout: "{}", stderr: "" };
+        },
+      });
+      const status = await client.status();
+      expect(status.agentConnected).toBe(true);
+      expect(status.permissions).toEqual({
+        accessibility: "granted",
+        screenRecording: "granted",
+        notes: ["source=agent", "bundleId=app.openscout.scout.computer.agent", "bundlePath=/Applications/Scout.app/x"],
+      });
+      expect(rpcCalls).toContain("permissions.snapshot");
+      expect(hostCalls.some((args) => args[0] === "status")).toBe(false);
+    } finally {
+      cleanup();
+    }
+  });
+});

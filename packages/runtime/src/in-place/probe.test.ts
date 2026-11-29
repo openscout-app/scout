@@ -28,6 +28,10 @@ function claudeRecord(overrides: Partial<ClaudeSessionRecord> = {}): ClaudeSessi
 function noHosts(overrides: Partial<DeliverInPlaceDeps> = {}): DeliverInPlaceDeps {
   const never = async () => { throw new Error("a probe must not type"); };
   return {
+    // An agent that could type into a terminal tab; a probe only pings it.
+    computerAgentCall: async (method) => method === "ping"
+      ? { ok: true, result: { methods: "ping,terminal.typeText" } }
+      : never(),
     findHerdrPane: async () => null,
     findClaudeRecord: async () => null,
     codexThreadPids: async () => [],
@@ -183,7 +187,7 @@ describe("probeInPlace", () => {
       findClaudeRecord: async () => claudeRecord({ status: "busy" }),
       ttyForPid: async () => "ttys004",
     }));
-    expect(probe).toEqual({ live: true, via: "lattices", location: "terminal ttys004", activity: "busy" });
+    expect(probe).toEqual({ live: true, via: "scout-computer", location: "terminal ttys004", activity: "busy" });
   });
 
   test("a Codex thread in a terminal pane takes its activity from the transcript", async () => {

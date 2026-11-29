@@ -5,7 +5,8 @@ import {
   CODEX_APP_LOCATION, codexActivity, codexThreadHeldByChatGPTApp,
   findCodexTranscript, probeSessionInputHosts, type InPlaceActivity, type InPlaceReadDeps,
 } from "./deliver.js";
-import { latticesReachable } from "./lattices-composer.js";
+import { COMPOSER_METHODS, computerAgentCan } from "./computer-agent-composer.js";
+import type { ComputerAgentCall } from "../computer-use/index.js";
 
 export type SessionInputActivity = "idle" | "busy" | "waiting" | "unknown";
 export type SessionInputProvenance = "observed" | "inferred" | "unobserved";
@@ -28,7 +29,7 @@ export type SessionInputRoute = {
   | { kind: "answer_gate"; via: "permission" | "question" | "harness" }
   | { kind: "live_direct"; via: DirectVia | "claude-channel" | "t3" }
   | { kind: "live_host"; via: HostVia }
-  | { kind: "gui_app"; via: "lattices" | "codex-app" }
+  | { kind: "gui_app"; via: "scout-computer" | "codex-app" }
   | { kind: "resume"; via: "harness" }
   | { kind: "handoff_only"; via: null }
 );
@@ -56,7 +57,7 @@ export type InspectSessionInputRouteDeps = InPlaceReadDeps & {
   /** Future desktop/window observers provide evidence only; they never focus or open anything. */
   readCodexDesktop?: (input: SessionInputRouteInput) => Promise<{ location: string; activity: SessionInputActivity } | null>;
   /** Status only: the inspector cannot call computer actions. */
-  latticesCall?: NonNullable<Parameters<typeof latticesReachable>[0]>;
+  computerAgentCall?: ComputerAgentCall;
 };
 
 function route<T extends Pick<SessionInputRoute, "kind" | "via">>(
@@ -121,7 +122,7 @@ export async function inspectSessionInputRoute(
       : null;
     if (desktop?.activity === "waiting") return answerGate("harness", desktop.location);
 
-    const desktopReachable = desktop !== null && await latticesReachable(deps.latticesCall);
+    const desktopReachable = desktop !== null && await computerAgentCan(COMPOSER_METHODS, deps.computerAgentCall);
     const alternatives: SessionInputAlternative[] = desktopReachable ? ["gui_app", "draft"] : desktop ? ["draft"] : [];
     const host = places.ok ? places.host : null;
     const channel = places.ok ? places.channel : null;
@@ -150,8 +151,8 @@ export async function inspectSessionInputRoute(
         });
     }
     if (desktop) {
-      return route({ kind: "gui_app", via: desktopReachable ? "lattices" : "codex-app" }, desktopReachable ? "Reply in Codex" : "Draft in Codex",
-        desktopReachable ? "The desktop app holds this thread. Lattices can check the composer before sending."
+      return route({ kind: "gui_app", via: desktopReachable ? "scout-computer" : "codex-app" }, desktopReachable ? "Reply in Codex" : "Draft in Codex",
+        desktopReachable ? "The desktop app holds this thread. Scout Computer can check the composer before sending."
           : "The desktop app holds this thread, but guarded submission is unavailable.", {
           location: desktop.location, activity: desktop.activity, alternatives: ["draft"],
         });
@@ -164,9 +165,9 @@ export async function inspectSessionInputRoute(
 
     const entry = findHarnessEntry(harness);
     const resume = entry?.resume ? entry : null;
-    if (harness === "codex" && await latticesReachable(deps.latticesCall)) {
+    if (harness === "codex" && await computerAgentCan(COMPOSER_METHODS, deps.computerAgentCall)) {
       const activity = await (deps.codexActivity ?? codexActivity)(target.sessionId).catch(() => "unknown" as const);
-      return route({ kind: "gui_app", via: "lattices" }, "Open and reply in Codex",
+      return route({ kind: "gui_app", via: "scout-computer" }, "Open and reply in Codex",
         "The stopped thread can be opened by ID. Sending requires a fresh idle and composer check.", {
           location: CODEX_APP_LOCATION, provenance: "inferred", activity, alternatives: resume ? ["resume"] : [],
         });
