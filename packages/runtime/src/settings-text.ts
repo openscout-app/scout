@@ -53,22 +53,18 @@ export function insertJsonText(text: string, container: Node, value: string): st
   return text.slice(0, offset) + (last ? "," : "") + value + text.slice(offset);
 }
 
-function commas(text: string, start: number, end: number): number[] {
-  const scanner = createScanner(text.slice(start, end));
-  const out: number[] = [];
-  for (let token = scanner.scan(); token !== SyntaxKind.EOF; token = scanner.scan()) {
-    if (token === SyntaxKind.CommaToken) out.push(start + scanner.getTokenOffset());
-  }
-  return out;
-}
-
-/** Remove one node (a property or an array item) and one separating comma, keeping other whitespace and comments. */
+/** Remove one node (a property or an array item) and one comma, keeping other whitespace and comments. */
 export function removeJsonNode(text: string, node: Node): string {
-  const siblings = node.parent?.children ?? [];
+  const parent = node.parent;
+  const siblings = parent?.children ?? [];
   const index = siblings.indexOf(node);
-  const prev = siblings[index - 1], next = siblings[index + 1];
-  const candidates = prev ? commas(text, prev.offset + prev.length, node.offset) : next ? commas(text, node.offset + node.length, next.offset) : [];
-  const comma = prev ? candidates.at(-1) : candidates[0];
+  const prev = siblings[index - 1];
+  // Prefer the preceding separator. For a first or only child, look after
+  // the node instead: a trailing comma is not itself a child in the tree.
+  const start = prev ? prev.offset + prev.length : node.offset + node.length;
+  const scanner = createScanner(text, true);
+  scanner.setPosition(start);
+  const comma = parent && scanner.scan() === SyntaxKind.CommaToken ? scanner.getTokenOffset() : undefined;
   let nextText = text.slice(0, node.offset) + text.slice(node.offset + node.length);
   if (comma !== undefined) {
     const position = comma > node.offset ? comma - node.length : comma;

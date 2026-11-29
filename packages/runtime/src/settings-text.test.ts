@@ -34,6 +34,11 @@ describe("editSettingsText", () => {
     expect(editSettingsText(grown, parseSettingsText(grown), before)).toBe(text);
   });
 
+  test("removing the only property also removes its trailing comma without disturbing comments", () => {
+    const text = '{\n  // before\n  "hooks": {} /* keep, too */, // after\n}\n';
+    expect(editSettingsText(text, parseSettingsText(text), {})).toBe('{\n  // before\n   /* keep, too */ // after\n}\n');
+  });
+
   test("ignores key order when nothing else changed", () => {
     expect(editSettingsText(text, before, { keep: { x: true }, list: [1, 2], a: 1 })).toBe(text);
   });
