@@ -6,6 +6,8 @@ export * from "./follower.js";
 export * from "./runtime-lock.js";
 export * from "./outbox.js";
 export * from "./projection.js";
+export * from "./room-bridge.js";
+export * from "./room-router.js";
 export * from "./schema.js";
 export * from "./service.js";
 export * from "./store.js";

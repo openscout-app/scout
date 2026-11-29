@@ -39,6 +39,27 @@ CREATE TABLE IF NOT EXISTS vercel_board_leads (
 );
 `;
 
+/** Room-router state: per-thread agent subscriptions and durable message-wake deduplication. */
+export const VERCEL_BOARD_ROOM_ROUTER_SQL = `
+CREATE TABLE IF NOT EXISTS vercel_board_thread_subscriptions (
+  connection_id TEXT NOT NULL,
+  channel TEXT NOT NULL,
+  thread_root_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  subscribed_at INTEGER NOT NULL,
+  PRIMARY KEY (connection_id, thread_root_id, agent_id)
+);
+CREATE INDEX IF NOT EXISTS idx_vercel_board_thread_subs_thread
+  ON vercel_board_thread_subscriptions (connection_id, thread_root_id);
+CREATE TABLE IF NOT EXISTS vercel_board_handled_messages (
+  connection_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  handled_at INTEGER NOT NULL,
+  PRIMARY KEY (connection_id, agent_id, message_id)
+);
+`;
+
 export const VERCEL_BOARD_SQLITE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS vercel_board_cursors (
   connection_id TEXT NOT NULL,

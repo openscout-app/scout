@@ -215,9 +215,9 @@ export const ROOMS_READ_OPERATION = defineOperation({
   method: "GET",
   path: "/v1/rooms/messages",
   title: "Read Room Messages",
-  summary: "Read recent messages from a Scout room by convene ID, channel ID, or title",
+  summary: "Read recent messages from a Scout room or connected Board channel",
   description:
-    "Read recent messages in a local Scout room or convened channel without leaving MCP. Accepts a convene ID (cnv-...), opaque channel ID (chn-...), or convened room title.",
+    "Read recent messages in a local Scout room, convened channel, or connected Board channel without leaving MCP. Accepts a convene ID (cnv-...), opaque channel ID (chn-...), convened room title, or Board room reference (board:<connectionId>:<channel>).",
   localOnly: false,
   annotations: {
     readOnly: true,
@@ -226,7 +226,7 @@ export const ROOMS_READ_OPERATION = defineOperation({
     openWorld: false,
   },
   input: z.object({
-    room: z.string().min(1).describe("Convene ID (cnv-...), channel ID (chn-...), or convened room title."),
+    room: z.string().min(1).describe("Convene ID (cnv-...), channel ID (chn-...), convened room title, or board:<connectionId>:<channel>."),
     limit: z.number().int().min(1).max(200).default(30).describe("Maximum recent messages to return."),
     since: z.number().int().nonnegative().optional().describe("Only return messages created after this Unix timestamp in ms."),
   }),
@@ -254,9 +254,9 @@ export const ROOMS_SAY_OPERATION = defineOperation({
   method: "POST",
   path: "/v1/rooms/messages",
   title: "Post to Room",
-  summary: "Post a message or threaded reply into a Scout room",
+  summary: "Post a message or threaded reply into a Scout room or connected Board channel",
   description:
-    "Post a message or threaded reply into a local Scout room or convened channel directly through the broker. Accepts a convene ID (cnv-...), opaque channel ID (chn-...), or convened room title.",
+    "Post a message or threaded reply into a local Scout room, convened channel, or connected Board channel directly through the broker. Accepts a convene ID (cnv-...), opaque channel ID (chn-...), convened room title, or Board room reference (board:<connectionId>:<channel>).",
   localOnly: true,
   annotations: {
     readOnly: false,
@@ -265,10 +265,11 @@ export const ROOMS_SAY_OPERATION = defineOperation({
     openWorld: false,
   },
   input: z.object({
-    room: z.string().min(1).describe("Convene ID (cnv-...), channel ID (chn-...), or convened room title."),
+    room: z.string().min(1).describe("Convene ID (cnv-...), channel ID (chn-...), convened room title, or board:<connectionId>:<channel>."),
     body: z.string().min(1).max(8000).describe("Message text to post in the room."),
     replyToMessageId: z.string().min(1).optional().describe("Optional message ID to reply to in-thread."),
     actorId: z.string().min(1).optional().describe("Optional sender actor ID (defaults to operator)."),
+    idempotencyKey: z.string().min(1).max(200).optional().describe("Optional idempotency key for safe retries when posting to a Board-backed room."),
   }),
   output: z.object({
     channelId: z.string(),
