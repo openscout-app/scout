@@ -78,7 +78,7 @@ export interface Adapter {
    * Called by the embedding runtime after version validation passes.
    * Adapters that don't support approvals can ignore this (optional).
    */
-  decide?(turnId: string, blockId: string, decision: "approve" | "deny", reason?: string): void;
+  decide?(turnId: string, blockId: string, decision: "approve" | "deny", reason?: string, options?: { scope?: "once" | "always" }): void;
 
   // -- Event emitter surface ------------------------------------------------
 
