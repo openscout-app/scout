@@ -6,7 +6,7 @@ import type {
   FlightRecord,
   ChannelInviteRoute,
 } from "@openscout/protocol";
-import { readChannelInvites } from "@openscout/protocol";
+import { mintChannelId, readChannelInvites } from "@openscout/protocol";
 import type { BrokerChannelInviteService } from "./broker-channel-invite-service.js";
 import { OperationError } from "./operations/define-operation.js";
 import {
@@ -72,6 +72,8 @@ export interface RoomConveneServiceDeps {
   readonly summonParticipant: (request: RoomSummonRequest) => Promise<RoomSummonResult>;
   /** Inspect a summon flight's latest state. */
   readonly getFlight?: (flightId: string) => FlightRecord | undefined;
+  /** Follow the active flight for an invocation (tracks remote peer handoffs). */
+  readonly flightForInvocation?: (invocationId: string) => FlightRecord | undefined;
   /** Post a status or escalation message into the room. */
   readonly postRoomMessage?: (input: {
     conversationId: string;
@@ -150,7 +152,7 @@ function buildSummonPrompt(input: {
         "",
         `Join command:`,
         `  scout chat join "${input.joinUrl}" --name "${input.participant.label}"`,
-        `After joining, read the room with \`scout chat read\`, post a brief check-in with \`scout chat say\`, and stay responsive with \`scout chat watch --once --compact --for 60s\`.`,
+        `After joining, read the room with \`scout chat read\`, post a brief check-in with \`scout chat say\`, and reply here once joined.`,
       );
     } else {
       lines.push(
@@ -256,7 +258,8 @@ export class RoomConveneService {
     const createdByActorId = input.createdByActorId?.trim() || this.deps.operatorId;
     const slug = slugifyTitle(input.title);
 
-    let channelId = input.channelId?.trim() || `channel.convene.${slug}.${conveneId.slice(-6)}`;
+    let channelId = input.channelId?.trim()
+      || (input.venue === "local" ? mintChannelId(randomUUID) : `vercel-board.${slug}.${conveneId.slice(-6)}`);
     let routeOrigin: string | null = null;
     let routeSource: RoomConveneRecord["routeSource"] = "local_web";
     let roomUrl: string | null = null;
@@ -331,9 +334,11 @@ export class RoomConveneService {
       channelId = input.channelId?.trim() || `vercel-board.${slug}.${conveneId.slice(-6)}`;
     }
 
-    // Mint one multi-use invite for local rooms when a route origin and invite service exist.
-    let sharedInviteId: string | undefined;
-    if (input.venue === "local" && this.deps.channelInvites) {
+    const mintLocalInvite = async (
+      inviteeDisplayName?: string,
+      maxRedemptions = 3,
+    ): Promise<{ inviteId: string; url: string } | null> => {
+      if (input.venue !== "local" || !this.deps.channelInvites) return null;
       const rawToken = randomBytes(24).toString("base64url");
       const tokenHash = createHash("sha256").update(rawToken, "utf8").digest("hex");
       const inviteId = this.createId("cinv");
@@ -351,24 +356,35 @@ export class RoomConveneService {
         inviteId,
         channelId,
         createdByActorId,
+        ...(inviteeDisplayName ? { invitee: { displayName: inviteeDisplayName } } : {}),
         tokenHash,
         tokenHint: rawToken.slice(0, 6),
         expiresAt: nowMs + DEFAULT_INVITE_TTL_MS,
-        maxRedemptions: Math.max(input.participants.length * 2, 10),
+        maxRedemptions,
         route,
         createdAt: nowMs,
       });
-      if (minted.ok) {
-        sharedInviteId = minted.invite.id;
-        joinUrl = `${route.baseUrl.replace(/\/+$/, "")}/invite/${rawToken}`;
-      }
+      if (!minted.ok) return null;
+      return {
+        inviteId: minted.invite.id,
+        url: `${baseUrl}/invite/${rawToken}`,
+      };
+    };
+
+    // Mint a caller join URL for local rooms (never persisted to disk).
+    const callerInvite = await mintLocalInvite(undefined, Math.max(input.participants.length * 2, 10));
+    if (callerInvite) {
+      joinUrl = callerInvite.url;
     }
 
-    const participants: RoomConveneParticipantRecord[] = input.participants.map((entry, idx) => {
+    const seatJoinUrls = new Map<string, string>();
+    const participants: RoomConveneParticipantRecord[] = [];
+    for (let idx = 0; idx < input.participants.length; idx++) {
+      const entry = input.participants[idx]!;
       const normalized = normalizeRoomParticipant(entry, idx);
       const seatId = this.createId("seat");
       if (normalized.kind === "operator") {
-        return {
+        participants.push({
           id: seatId,
           label: normalized.label,
           kind: "operator",
@@ -376,18 +392,23 @@ export class RoomConveneService {
           status: "joined",
           actorId: this.deps.operatorId,
           joinedAt: nowMs,
-        };
+        });
+        continue;
       }
-      return {
+      const seatInvite = await mintLocalInvite(normalized.label, 3);
+      if (seatInvite) {
+        seatJoinUrls.set(seatId, seatInvite.url);
+      }
+      participants.push({
         id: seatId,
         label: normalized.label,
         kind: normalized.kind,
         spec: normalized.spec,
         status: "pending",
-        ...(sharedInviteId ? { inviteId: sharedInviteId } : {}),
+        ...(seatInvite ? { inviteId: seatInvite.inviteId } : callerInvite ? { inviteId: callerInvite.inviteId } : {}),
         ...(normalized.spec.agentId ? { actorId: normalized.spec.agentId } : {}),
-      };
-    });
+      });
+    }
 
     const errors: string[] = [];
     for (const participant of participants) {
@@ -399,7 +420,7 @@ export class RoomConveneService {
         title: input.title,
         topic: input.topic ?? null,
         channelId,
-        joinUrl,
+        joinUrl: seatJoinUrls.get(participant.id) ?? joinUrl,
         board: boardTarget,
         participant,
         message: input.message,
@@ -497,10 +518,17 @@ export class RoomConveneService {
     const conversation = this.deps.getConversation(record.channelId);
     const roster = new Set(conversation?.participantIds ?? []);
     const redeemedActors = new Set<string>();
+    const redeemedByInviteId = new Map<string, { actorId: string; redeemedAt: number }>();
     if (conversation) {
       for (const invite of readChannelInvites(conversation.metadata)) {
         for (const redemption of invite.redemptions ?? []) {
           redeemedActors.add(redemption.actorId);
+          if (!redeemedByInviteId.has(invite.id)) {
+            redeemedByInviteId.set(invite.id, {
+              actorId: redemption.actorId,
+              redeemedAt: redemption.redeemedAt,
+            });
+          }
         }
       }
     }
@@ -508,6 +536,15 @@ export class RoomConveneService {
     const errors: string[] = [];
     for (const participant of record.participants) {
       if (participant.status === "joined") continue;
+
+      const inviteRedemption = participant.inviteId ? redeemedByInviteId.get(participant.inviteId) : undefined;
+      if (inviteRedemption) {
+        participant.status = "joined";
+        participant.actorId = inviteRedemption.actorId;
+        participant.joinedAt = inviteRedemption.redeemedAt ?? nowMs;
+        participant.error = undefined;
+        continue;
+      }
 
       const knownActor = participant.actorId ?? participant.spec.agentId;
       if (knownActor && (roster.has(knownActor) || redeemedActors.has(knownActor))) {
@@ -517,21 +554,24 @@ export class RoomConveneService {
         continue;
       }
 
-      if (participant.flightId && this.deps.getFlight) {
-        const flight = this.deps.getFlight(participant.flightId);
-        if (flight) {
-          if (flight.state === "completed") {
-            participant.status = "joined";
-            participant.joinedAt = flight.completedAt ?? nowMs;
-            participant.error = undefined;
-            continue;
-          }
-          if (flight.state === "failed" || flight.state === "cancelled") {
-            participant.status = "failed";
-            participant.error = flight.error?.trim() || `summon flight ${flight.state}`;
-            errors.push(`${participant.label}: ${participant.error}`);
-            continue;
-          }
+      const activeFlight = (participant.invocationId && this.deps.flightForInvocation?.(participant.invocationId))
+        || (participant.flightId && this.deps.getFlight?.(participant.flightId))
+        || undefined;
+      if (activeFlight) {
+        if (activeFlight.id && activeFlight.id !== participant.flightId) {
+          participant.flightId = activeFlight.id;
+        }
+        if (activeFlight.state === "completed") {
+          participant.status = "joined";
+          participant.joinedAt = activeFlight.completedAt ?? nowMs;
+          participant.error = undefined;
+          continue;
+        }
+        if (activeFlight.state === "failed" || activeFlight.state === "cancelled") {
+          participant.status = "failed";
+          participant.error = activeFlight.error?.trim() || `summon flight ${activeFlight.state}`;
+          errors.push(`${participant.label}: ${participant.error}`);
+          continue;
         }
       }
 
