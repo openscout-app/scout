@@ -99,6 +99,7 @@ import { brokerRouter } from "./broker-trpc-router.js";
 import { brokerOperatorSignalSchema } from "./broker-command-boundary-schemas.js";
 
 import {
+  agentOwnerId,
   type ActorIdentity,
   type AgentEndpoint,
   type AgentHarness,
@@ -2627,6 +2628,7 @@ const vercelBoardService = routeAliasDatabase ? new BrokerVercelBoardService({
   operatorId: operatorActorId,
   database: routeAliasDatabase,
   connectionsDirectory: join(controlHome, "vercel-board"),
+  agentOwner: agentId => agentOwnerId(runtime.agent(agentId), { localNodeId: nodeId, operatorId: operatorActorId }),
   recordWork: (record, options) => recordCollaborationDurably(record, options),
   work: id => runtime.collaborationRecord(id),
   workItems: () => Object.values(runtime.peek().collaborationRecords).filter((record): record is WorkItemRecord => record.kind === "work_item"),
