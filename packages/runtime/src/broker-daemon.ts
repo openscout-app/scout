@@ -11,6 +11,14 @@ import { ManagedAgentsPuller } from "./hub/managed-agents.js";
 import { BrokerShowStore } from "./broker-show-store.js";
 import { BrokerPostStore } from "./broker-post-store.js";
 import { BrokerDeskStore } from "./broker-desk-store.js";
+import {
+  WorkspaceSuggestionService,
+  WorkspaceSuggestionStore,
+  createCloudflareWorkersAiEngine,
+  createVercelGatewayZdrEngine,
+  workspaceSuggestionsDbPath,
+  workspaceWatchConfigPath,
+} from "./workspace-suggestions/index.js";
 import { RoutineRunner } from "./routine-runner.js";
 import type { AgentNotificationView, DurableCheckbackMetadata } from "@openscout/protocol";
 import type { PostAuthorNamer } from "./broker-posts-http.js";
@@ -4311,6 +4319,44 @@ const notifyDeskChanged = (change?: { kind?: string; source?: string; key?: stri
     ...(change?.kind ? { label: change.kind } : {}),
   });
 };
+const workspaceSuggestionStore = new WorkspaceSuggestionStore(workspaceSuggestionsDbPath(supportDirectory));
+const workspaceSuggestionService = new WorkspaceSuggestionService({
+  store: workspaceSuggestionStore,
+  configPath: workspaceWatchConfigPath(supportDirectory),
+  resolveEngine: (config) => {
+    if (config.engine === "vercel-gateway-zdr") {
+      const apiKey = process.env.VERCEL_AI_GATEWAY_API_KEY?.trim();
+      if (!apiKey) return null;
+      return createVercelGatewayZdrEngine({
+        apiKey,
+        ...(process.env.OPENSCOUT_SUGGEST_MODEL?.trim() ? { model: process.env.OPENSCOUT_SUGGEST_MODEL.trim() } : {}),
+        ...(process.env.OPENSCOUT_VERCEL_GATEWAY_URL?.trim() ? { endpoint: process.env.OPENSCOUT_VERCEL_GATEWAY_URL.trim() } : {}),
+      });
+    }
+    if (config.engine === "cf-workers-ai") {
+      const endpoint = process.env.OPENSCOUT_SUGGEST_WORKER_URL?.trim();
+      if (!endpoint) return null;
+      return createCloudflareWorkersAiEngine({
+        endpoint,
+        ...(process.env.OPENSCOUT_SUGGEST_WORKER_TOKEN?.trim() ? { apiToken: process.env.OPENSCOUT_SUGGEST_WORKER_TOKEN.trim() } : {}),
+        ...(process.env.OPENSCOUT_SUGGEST_MODEL?.trim() ? { model: process.env.OPENSCOUT_SUGGEST_MODEL.trim() } : {}),
+      });
+    }
+    return null;
+  },
+  onSuggestionCreated: (record) => {
+    deskStore.upsertLooseEnd({
+      key: `workspace:${record.id}`,
+      source: record.provenance.source,
+      title: record.suggestion.title,
+      subtitle: `${record.provenance.fromDisplay}${record.provenance.replyToMismatch ? " (Reply-To mismatch)" : ""} · ${record.suggestion.kind}`,
+      project: record.suggestion.agentCategory ?? undefined,
+      at: record.createdAt,
+      url: record.provenance.openOriginalUrl,
+    });
+    notifyDeskChanged({ kind: "looseEnd", source: record.provenance.source, key: `workspace:${record.id}` });
+  },
+});
 // Routines post as their owner, under the routine's title.
 const routineRunner = new RoutineRunner({
   nodeId,
@@ -4570,6 +4616,7 @@ const routeRequest = createBrokerHttpRouter({
   posts: { store: postStore, shows: showStore, snapshot: () => runtime.snapshot(), authorName: postAuthorName },
   routines: { runner: routineRunner },
   desk: { store: deskStore, onChanged: notifyDeskChanged },
+  workspaceSuggestions: { service: workspaceSuggestionService },
   worktreeRetirement: { service: worktreeRetirement },
   feedWork: sqliteDisabled ? {} : { read: readFeedWork },
   attachments: {
