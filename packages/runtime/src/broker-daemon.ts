@@ -3,7 +3,7 @@ import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./
 import { createTurnCredentialIssuer, installTurnCredentialIssuer, verifyTurnCredential } from "./turn-credentials.js";
 import { BrokerWorkRetryService } from "./broker-work-retry.js";
 import { BrokerVercelBoardService } from "./vercel-board/service.js";
-import { createVercelBoardRoomBridge } from "./vercel-board/room-bridge.js";
+import { createVercelBoardRoomBridge, selectActiveVercelBoardLocalAgents } from "./vercel-board/room-bridge.js";
 import { RoomConveneService } from "./room-convene-service.js";
 import { HubCollectorService } from "./hub/collector.js";
 import { ManagedAgentsPuller } from "./hub/managed-agents.js";
@@ -2654,13 +2654,7 @@ const vercelBoardService = routeAliasDatabase ? new BrokerVercelBoardService({
     publishEphemeralControlEvent(event);
   },
   createId: () => createRuntimeId("evt"),
-  localAgents: () => Object.values(runtime.peek().agents)
-    .filter((agent) => agent.authorityNodeId === nodeId)
-    .map((agent) => ({
-      id: agent.id,
-      ...(agent.handle ? { handle: agent.handle } : {}),
-      ...(agent.displayName ? { displayName: agent.displayName } : {}),
-    })),
+  localAgents: () => selectActiveVercelBoardLocalAgents(runtime.peek(), nodeId),
   warn: (message, error) => console.warn(`[openscout-runtime] ${message}`, error ?? ""),
 }) : undefined;
 

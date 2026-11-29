@@ -25,7 +25,7 @@ import { VercelBoardLockError, VercelBoardRuntimeLock, type VercelBoardLockGrant
 import { VercelBoardMirror, vercelBoardHandoffRecord, vercelBoardOriginOf, type VercelBoardTaskEventRow } from "./mirror.js";
 import { VercelBoardOutbox, VercelBoardOutboxError } from "./outbox.js";
 import { vercelBoardActorId, vercelBoardPrincipalOf, vercelBoardScopedId, vercelBoardTaskWorkItem, vercelBoardWorkId, mergeBoardProjection } from "./projection.js";
-import { VercelBoardRoomRouter, type VercelBoardLocalAgent } from "./room-router.js";
+import { VercelBoardRoomRouter, selectVercelBoardPresenceAgents, type VercelBoardLocalAgent } from "./room-router.js";
 import { VercelBoardCursorConflictError, VercelBoardStore, type VercelBoardCustodyRow } from "./store.js";
 import { VercelBoardDispatcher } from "./dispatcher.js";
 import { VERCEL_BOARD_LEAD_KINDS, VercelBoardLead, type VercelBoardLeadNotice } from "./lead.js";
@@ -211,23 +211,10 @@ export class BrokerVercelBoardService {
   }
 
   private presenceAgents(connectionId: string, store?: VercelBoardStore): string[] {
-    const out: string[] = [];
-    const seen = new Set<string>();
-    const add = (value: string | undefined) => {
-      const cleaned = value?.trim();
-      if (!cleaned || seen.has(cleaned)) return;
-      seen.add(cleaned);
-      out.push(cleaned);
-    };
-    for (const agent of this.options.localAgents?.() ?? []) {
-      add(agent.profile ?? agent.handle ?? agent.id);
-    }
-    if (store) {
-      for (const declared of store.declaredRoles(connectionId)) {
-        add(declared.agentId);
-      }
-    }
-    return out;
+    return selectVercelBoardPresenceAgents(
+      this.options.localAgents?.() ?? [],
+      store ? store.declaredRoles(connectionId).map(declared => declared.agentId) : [],
+    );
   }
 
   private build(config: VercelBoardConnectionConfig, prepared?: { credential: VercelBoardCredential; worker: VercelBoardWorkerSupervisor }): LiveConnection {

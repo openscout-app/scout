@@ -1,6 +1,51 @@
+import type { AgentDefinition, AgentEndpoint, AgentState } from "@openscout/protocol";
+import { hasRetiredEndpointRegistration, isInactiveLocalAgent } from "../broker-endpoint-selection.js";
 import { OperationError } from "../operations/define-operation.js";
 import type { RoomMessageItem } from "../operations/room-convene.js";
+import type { VercelBoardLocalAgent } from "./room-router.js";
 import { BrokerVercelBoardService, VercelBoardServiceError } from "./service.js";
+
+const LIVE_BOARD_ENDPOINT_STATES: ReadonlySet<AgentState> = new Set<AgentState>([
+  "idle",
+  "active",
+  "waiting",
+]);
+
+/**
+ * Select active local agents on `nodeId` eligible for Board room mention wakes
+ * and presence advertisement. Excludes stale/retired registrations and agents
+ * without a live (`idle` | `active` | `waiting`), non-retired endpoint on this
+ * node so historical registry rows neither slow mention routing nor flood
+ * `x-scout-agents` presence headers.
+ */
+export function selectActiveVercelBoardLocalAgents(
+  snapshot: {
+    readonly agents: Readonly<Record<string, AgentDefinition>>;
+    readonly endpoints: Readonly<Record<string, AgentEndpoint>>;
+  },
+  nodeId: string,
+): VercelBoardLocalAgent[] {
+  const liveAgentIds = new Set<string>();
+  for (const endpoint of Object.values(snapshot.endpoints)) {
+    if (endpoint.nodeId && endpoint.nodeId !== nodeId) continue;
+    if (hasRetiredEndpointRegistration(endpoint)) continue;
+    if (!LIVE_BOARD_ENDPOINT_STATES.has(endpoint.state)) continue;
+    liveAgentIds.add(endpoint.agentId);
+  }
+
+  const out: VercelBoardLocalAgent[] = [];
+  for (const agent of Object.values(snapshot.agents)) {
+    if (agent.authorityNodeId !== nodeId) continue;
+    if (isInactiveLocalAgent(agent)) continue;
+    if (!liveAgentIds.has(agent.id)) continue;
+    out.push({
+      id: agent.id,
+      ...(agent.handle ? { handle: agent.handle } : {}),
+      ...(agent.displayName ? { displayName: agent.displayName } : {}),
+    });
+  }
+  return out;
+}
 
 export interface VercelBoardRoomResolution {
   readonly connectionId: string;
