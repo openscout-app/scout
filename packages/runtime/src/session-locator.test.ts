@@ -1,6 +1,8 @@
+import { Database } from "bun:sqlite";
 import { mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
 
 import { afterEach, describe, expect, test } from "bun:test";
 
@@ -268,5 +270,85 @@ describe("locateHarnessSession", () => {
       claudeProjectsRoot: makeRoot("claude-fn"),
     });
     expect(result.ok).toBe(true);
+  });
+
+  test("locates an Antigravity conversation by brain transcript and workspace_uris index", () => {
+    const agyRoot = makeRoot("agy-root");
+    const sessionId = "d9f25f4b-452c-40e0-a2ee-747356eeedd3";
+    const workspace = makeRoot("agy-workspace");
+    const logsDir = join(agyRoot, "brain", sessionId, ".system_generated", "logs");
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(join(logsDir, "transcript.jsonl"), `${JSON.stringify({ type: "user", text: "hello" })}\n`);
+
+    const db = new Database(join(agyRoot, "conversation_summaries.db"));
+    try {
+      db.run("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, workspace_uris TEXT)");
+      db.run("INSERT INTO conversation_summaries (conversation_id, workspace_uris) VALUES (?, ?)", [
+        sessionId,
+        JSON.stringify([pathToFileURL(workspace).href]),
+      ]);
+    } finally {
+      db.close();
+    }
+
+    const byHarness = locateHarnessSession({
+      nativeSessionId: sessionId,
+      harness: "antigravity",
+      codexSessionsRoot: makeRoot("codex-empty-agy"),
+      claudeProjectsRoot: makeRoot("claude-empty-agy"),
+      antigravityRoots: [agyRoot],
+    });
+    expect(byHarness.ok).toBe(true);
+    if (byHarness.ok) {
+      expect(byHarness.session.harness).toBe("antigravity");
+      expect(byHarness.session.nativeSessionId).toBe(sessionId);
+      expect(byHarness.session.cwd).toBe(workspace);
+      expect(byHarness.session.match).toBe("brain_dir");
+    }
+
+    const byAlias = locateHarnessSession({
+      nativeSessionId: sessionId,
+      harness: "antigravity_acp",
+      codexSessionsRoot: makeRoot("codex-empty-agy-2"),
+      claudeProjectsRoot: makeRoot("claude-empty-agy-2"),
+      antigravityRoots: [agyRoot],
+    });
+    expect(byAlias.ok).toBe(true);
+    if (byAlias.ok) {
+      expect(byAlias.session.harness).toBe("antigravity");
+      expect(byAlias.session.cwd).toBe(workspace);
+    }
+
+    const conflict = locateHarnessSession({
+      nativeSessionId: sessionId,
+      harness: "agy",
+      projectPath: "/tmp/other-workspace",
+      codexSessionsRoot: makeRoot("codex-empty-agy-3"),
+      claudeProjectsRoot: makeRoot("claude-empty-agy-3"),
+      antigravityRoots: [agyRoot],
+    });
+    expect(conflict.ok).toBe(false);
+    if (!conflict.ok) expect(conflict.reason).toBe("session_cwd_conflict");
+  });
+
+  test("locates an Antigravity conversation without an index using fallbackCwd", () => {
+    const agyRoot = makeRoot("agy-no-db");
+    const sessionId = "11111111-2222-4333-8444-555555555555";
+    const logsDir = join(agyRoot, "brain", sessionId, ".system_generated", "logs");
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(join(logsDir, "transcript.jsonl"), `${JSON.stringify({ type: "user", text: "hi" })}\n`);
+
+    const result = locateHarnessSession({
+      nativeSessionId: sessionId,
+      fallbackCwd: "/work/openscout",
+      codexSessionsRoot: makeRoot("codex-empty-agy-4"),
+      claudeProjectsRoot: makeRoot("claude-empty-agy-4"),
+      antigravityRoots: [agyRoot],
+    });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.session.harness).toBe("antigravity");
+      expect(result.session.cwd).toBe("/work/openscout");
+    }
   });
 });
