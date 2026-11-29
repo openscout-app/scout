@@ -5,6 +5,8 @@ import {
   type RoomsConveneOutput,
   type RoomsConveneStatusOutput,
 } from "@openscout/runtime/operations";
+import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/client";
+import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import {
@@ -59,25 +61,32 @@ function formatConveneRecord(record: RoomConveneRecord, joinUrl?: string | null)
   return lines.join("\n");
 }
 
+/**
+ * The runtime's request path, like every other command: its local socket for the local runtime, its URL only
+ * when no socket serves it. A plain fetch of an https runtime URL fails on the host's self-signed certificate.
+ */
 async function brokerOperationRequest<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(new URL(path, resolveScoutBrokerUrl()), {
-    ...init,
-    headers: {
-      ...(init?.body ? { "content-type": "application/json" } : {}),
-      ...(init?.headers ?? {}),
-    },
-    signal: AbortSignal.timeout(30_000),
-  });
-  const payload = await response.json().catch(() => ({})) as Record<string, unknown>;
-  if (!response.ok) {
+  const method = (init?.method ?? "GET") as "GET" | "POST" | "PATCH" | "DELETE";
+  const body = typeof init?.body === "string" ? JSON.parse(init.body) as unknown : undefined;
+  const baseUrl = resolveScoutBrokerUrl();
+  try {
+    return await requestScoutBrokerJson<T>(baseUrl, path, {
+      method,
+      ...(body === undefined ? {} : { body }),
+      socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl),
+      signal: AbortSignal.timeout(30_000),
+    });
+  } catch (error) {
+    if (!(error instanceof ScoutBrokerHttpError)) throw error;
+    let payload: Record<string, unknown> = {};
+    try { payload = JSON.parse(error.body) as Record<string, unknown>; } catch { /* not JSON */ }
     const issues = Array.isArray(payload.issues)
       ? ` (${(payload.issues as Array<{ path?: string; message?: string }>).map((i) => `${i.path || "input"}: ${i.message}`).join("; ")})`
       : "";
     throw new ScoutCliError(
-      String(payload.message ?? payload.detail ?? payload.error ?? `Broker returned HTTP ${response.status}`) + issues,
+      String(payload.message ?? payload.detail ?? payload.error ?? `Runtime returned HTTP ${error.status}`) + issues,
     );
   }
-  return payload as T;
 }
 
 export async function runRoomCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
