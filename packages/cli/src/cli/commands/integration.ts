@@ -25,7 +25,7 @@ export const INTEGRATION_HELP = [
   "scout integration resume <operation> --if-revision <n> --workspace <team-id>",
   "scout integration resume <operation> --if-revision <n> --confirm-workspace-authority",
   "scout integration resume <operation> --if-revision <n> --app <app-id>",
-  "scout integration connect|status|claim|promote|role|messages|handoffs|dispatcher vercel-board ...   (see scout integration vercel-board --help)",
+  "scout integration connect|status|claim|promote|plan|role|messages|handoffs|dispatcher vercel-board ...   (see scout integration vercel-board --help)",
   "",
   "Local pilot setup. Uses an existing registered project agent; does not create or install a Slack app.",
   "Authority confirmation records the human operator's confirmation; agents must not infer it.",

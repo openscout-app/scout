@@ -39,7 +39,7 @@ test("claim reports the calling session separately from the assigned agent", () 
   expect(command.body).toMatchObject({ agentId: "worker", reportedCallerId: "session:calling-session" });
 });
 
-const PLAN_FILE = JSON.stringify({ planningTaskId: "work-1", tasks: [
+const PLAN_FILE = JSON.stringify({ planningTaskId: "work-1", lead: "coordinator", tasks: [
   { key: "build", text: "Build the thing\nWith details", for: "builder" },
   { key: "review", text: "Review it", for: "reviewer", needs: [{ key: "build" }, "msg_earlier"] },
 ] });
@@ -49,7 +49,7 @@ test("plan previews by default and posts only with --post, as the operator with 
   const read = (path: string) => { expect(path).toBe("plan.json"); return PLAN_FILE; };
   const preview = parseVercelBoardCommand(["plan", "--connection", "c1", "--channel", "scout/work", "--file", "plan.json"], env, read);
   expect(preview).toMatchObject({ kind: "plan", method: "POST", path: "/v1/integrations/vercel-board/plan", post: false });
-  expect(preview.body).toMatchObject({ connectionId: "c1", channel: "scout/work", planningTaskId: "work-1", actorId: "operator", reportedCallerId: "session:planner-session" });
+  expect(preview.body).toMatchObject({ connectionId: "c1", channel: "scout/work", planningTaskId: "work-1", lead: "coordinator", actorId: "operator", reportedCallerId: "session:planner-session" });
   expect((preview.body as any).tasks).toEqual(JSON.parse(PLAN_FILE).tasks);
   const posted = parseVercelBoardCommand(["plan", "--connection", "c1", "--channel", "scout/work", "--file", "plan.json", "--post"], env, read);
   expect(posted.post).toBe(true);
@@ -67,6 +67,7 @@ test("the plan preview shows each task's title, key, role and needs, and says no
   expect(text).toContain("Nothing was written.");
   expect(text).toContain("  1. Build the thing (key build; for builder)");
   expect(text).toContain("  2. Review it (key review; for reviewer; needs {build}, msg_earlier)");
+  expect(text).toContain("lead: coordinator");
   expect(text).toContain("--post");
 });
 
@@ -76,6 +77,7 @@ test("plan refuses a file the runtime would refuse, before anything is sent", ()
   expect(() => parse("{nope")).toThrow(/not JSON/);
   expect(() => parse([{ text: "x" }])).toThrow(/--planning-task/);
   expect(parse([{ text: "x" }], ["--planning-task", "p1"]).body).toMatchObject({ planningTaskId: "p1", tasks: [{ text: "x" }] });
+  expect(() => parse({ planningTaskId: "p", lead: "two\nlines", tasks: [{ text: "x" }] })).toThrow(/lead/);
   expect(() => parse({ planningTaskId: "p", tasks: [] })).toThrow(/1 to 50 tasks/);
   expect(() => parse({ planningTaskId: "p", tasks: Array.from({ length: 51 }, () => ({ text: "x" })) })).toThrow(/1 to 50 tasks/);
   expect(() => parse({ planningTaskId: "p", tasks: [{ text: " " }] })).toThrow(/tasks\[0\]\.text/);
@@ -164,16 +166,21 @@ async function withBrokerSocket(handler: (request: Request) => Response | Promis
   try { await run(env, output); } finally { server.stop(true); rmSync(dir, { recursive: true, force: true }); }
 }
 
-test("commands reach the runtime over the broker socket when the broker URL is https", async () => {
+test("dispatcher reads settings then posts the change over the broker socket", async () => {
   const seen: unknown[] = [];
   await withBrokerSocket(async request => {
-    seen.push({ method: request.method, path: new URL(request.url).pathname, body: await request.json() });
-    return Response.json({ declared: [{ agentId: "agent-b", role: "builder" }] });
+    const url = new URL(request.url);
+    const body = request.method === "POST" ? await request.json() : undefined;
+    seen.push([request.method, url.pathname + url.search, body]);
+    return Response.json({ config: body?.dispatch ?? { policy: "role-only" } });
   }, async (env, output) => {
-    await runVercelBoardCommand(createScoutCommandContext({ env, outputMode: "plain", stdout: line => output.push(line) }), ["role", "--connection", "c1", "--role", "builder"]);
-    expect(output.join("\n")).toBe("agent-b: builder");
+    await runVercelBoardCommand(createScoutCommandContext({ env, outputMode: "json", stdout: line => output.push(line) }), ["dispatcher", "--connection", "c1", "--pause"]);
+    expect(JSON.parse(output[0]!)).toEqual({ config: { enabled: false, policy: "role-only" } });
   });
-  expect(seen).toEqual([{ method: "POST", path: "/v1/integrations/vercel-board/roles", body: { connectionId: "c1", role: "builder", agentId: "agent-b", actorId: "agent-b" } }]);
+  expect(seen).toEqual([
+    ["GET", "/v1/integrations/vercel-board/dispatcher?connection=c1", undefined],
+    ["POST", "/v1/integrations/vercel-board/dispatcher", { connectionId: "c1", actorId: "operator", dispatch: { policy: "role-only", enabled: false } }],
+  ]);
 });
 
 test("broker errors keep the runtime's message and fix", async () => {
@@ -197,15 +204,15 @@ test("plan without --post never calls the runtime; with --post it goes over the 
       seen.push({ path: new URL(request.url).pathname, body: await request.json() });
       return Response.json({ connectionId: "c1", channel: "scout/work", conversationId: "room-1", tasks: [{ taskId: "t1", key: "build", state: "ready" }, { taskId: "t2", key: "review", state: "waiting" }] });
     }, async (env, output) => {
-      const args = ["plan", "--connection", "c1", "--channel", "scout/work", "--file", file];
-      await runVercelBoardCommand(createScoutCommandContext({ env, outputMode: "plain", stdout: line => output.push(line) }), args);
+      const args = ["plan", "--connection", "c1", "--channel", "scout/work", "--file", "plan.json"];
+      await runVercelBoardCommand(createScoutCommandContext({ cwd: dir, env, outputMode: "plain", stdout: line => output.push(line) }), args);
       expect(seen).toEqual([]);
       expect(output.join("\n")).toContain("Nothing was written.");
       output.length = 0;
-      await runVercelBoardCommand(createScoutCommandContext({ env, outputMode: "plain", stdout: line => output.push(line) }), [...args, "--post"]);
+      await runVercelBoardCommand(createScoutCommandContext({ cwd: dir, env, outputMode: "plain", stdout: line => output.push(line) }), [...args, "--post"]);
       expect(output.join("\n")).toContain("Posted 2 tasks to scout/work on c1. Room: room-1");
     });
   } finally { rmSync(dir, { recursive: true, force: true }); }
   expect(seen.map(call => call.path)).toEqual(["/v1/integrations/vercel-board/plan"]);
-  expect(seen[0]!.body).toMatchObject({ connectionId: "c1", channel: "scout/work", planningTaskId: "work-1", actorId: "operator", reportedCallerId: "agent-b" });
+  expect(seen[0]!.body).toMatchObject({ connectionId: "c1", channel: "scout/work", planningTaskId: "work-1", lead: "coordinator", actorId: "operator", reportedCallerId: "agent-b" });
 });

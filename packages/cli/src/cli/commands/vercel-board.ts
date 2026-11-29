@@ -66,7 +66,8 @@ export const VERCEL_BOARD_HELP = [
   "(capabilities, defined policies, per-label trust) with a JSON file; see docs/vercel-board.md.",
   "plan prints the tasks a plan file would write and writes nothing. With --post it writes them. OUTWARD-FACING: --post",
   "puts each task on the team's board as the operator, and Board's own sync can carry it to Slack or GitHub. There is no undo.",
-  "The file holds { planningTaskId, requestId, tasks: [{ key, text, labels, needs, for }] }, or just the tasks array.",
+  "The file holds { planningTaskId, requestId, lead, tasks: [{ key, text, labels, needs, for }] }, or just the tasks array.",
+  "The optional lead is the Scout agent to notify about plan progress; it does not change who submitted the plan.",
   "planningTaskId (or --planning-task) names the Scout task the plan serves. requestId (or --request-id) defaults to a hash",
   "of the plan, so posting the same plan again returns the same tasks. Use plan for planned work only; ask carries ordinary tasks.",
   "--sync-channels opts followed channels into Board's outbound sync. Every other Scout write stays noSync; enable this",
@@ -125,7 +126,7 @@ function reportedCaller(env: NodeJS.ProcessEnv): string | undefined {
 }
 
 /** Reads a plan file into tasks, checking locally what the runtime would refuse. Roles and channels are checked at --post. */
-export function parseVercelBoardPlanFile(text: string): { tasks: VercelBoardPlanTask[]; planningTaskId?: string; requestId?: string } {
+export function parseVercelBoardPlanFile(text: string): { tasks: VercelBoardPlanTask[]; planningTaskId?: string; requestId?: string; lead?: string } {
   let raw: unknown;
   try { raw = JSON.parse(text); } catch (error) { throw new ScoutCliError(`The plan file is not JSON: ${error instanceof Error ? error.message : String(error)}`); }
   const file = (Array.isArray(raw) ? { tasks: raw } : raw) as Record<string, unknown> | null;
@@ -162,7 +163,11 @@ export function parseVercelBoardPlanFile(text: string): { tasks: VercelBoardPlan
     if (typeof value !== "string" || !value.trim()) throw new ScoutCliError(`${name} in the plan file must be a nonempty string.`);
     return value;
   };
-  return { tasks: parsed, ...(id("planningTaskId") ? { planningTaskId: id("planningTaskId") } : {}), ...(id("requestId") ? { requestId: id("requestId") } : {}) };
+  const lead = file.lead;
+  if (lead !== undefined && (typeof lead !== "string" || !lead.trim() || lead.length > 256 || /[\u0000-\u001f\u007f]/.test(lead))) {
+    throw new ScoutCliError("lead must be a Scout agent ID.");
+  }
+  return { tasks: parsed, planningTaskId: id("planningTaskId"), requestId: id("requestId"), lead };
 }
 
 export function parseVercelBoardCommand(args: string[], env: NodeJS.ProcessEnv = process.env, readFile: (path: string) => string = path => readFileSync(path, "utf8")): Parsed {
@@ -206,11 +211,11 @@ export function parseVercelBoardCommand(args: string[], env: NodeJS.ProcessEnv =
     const channel = flags["--channel"]!;
     // The same plan gets the same key, so posting it twice returns the same tasks.
     const requestId = flags["--request-id"] ?? file.requestId
-      ?? `cli-plan-${createHash("sha256").update(JSON.stringify([connectionId, channel, planningTaskId, file.tasks])).digest("hex").slice(0, 24)}`;
+      ?? `cli-plan-${createHash("sha256").update(JSON.stringify([connectionId, channel, planningTaskId, file.tasks, ...(file.lead ? [file.lead] : [])])).digest("hex").slice(0, 24)}`;
     const reportedCallerId = reportedCaller(env);
     // The runtime takes a plan only from the operator; the CLI acts under that authority, as claim does.
-    const body: VercelBoardPlanRequest = { connectionId, channel, planningTaskId, requestId, actorId: "operator", ...(reportedCallerId ? { reportedCallerId } : {}), tasks: file.tasks };
-    return { kind: "plan", method: "POST", path: scoutBrokerPaths.v1.vercelBoardPlan, body: body as unknown as Record<string, unknown>, post: switches.has("--post") };
+    const body = { connectionId, channel, planningTaskId, requestId, actorId: "operator", ...(reportedCallerId ? { reportedCallerId } : {}), tasks: file.tasks, ...(file.lead ? { lead: file.lead } : {}) } satisfies VercelBoardPlanRequest;
+    return { kind: "plan", method: "POST", path: scoutBrokerPaths.v1.vercelBoardPlan, body, post: switches.has("--post") };
   }
   if (command === "role") {
     for (const flag of ["--connection", "--role"]) if (!flags[flag]) throw new ScoutCliError(`scout integration role vercel-board requires ${flag}.`);
@@ -411,7 +416,7 @@ function formatStatus(status: VercelBoardConnectionStatus): string {
 
 export async function runVercelBoardCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
   if (!args.length || args.some(arg => ["--help", "-h", "help"].includes(arg))) { context.output.writeText(VERCEL_BOARD_HELP); return; }
-  const request = parseVercelBoardCommand(args, context.env);
+  const request = parseVercelBoardCommand(args, context.env, path => readFileSync(resolve(context.cwd, path), "utf8"));
   // A plan without --post is a preview: it returns before any call to the runtime.
   if (request.kind === "plan" && !request.post) {
     const plan = request.body as unknown as VercelBoardPlanRequest;
@@ -531,7 +536,7 @@ export function formatPlanPreview(plan: VercelBoardPlanRequest): string {
       ].filter(Boolean).join("; ");
       return `  ${index + 1}. ${task.text.split("\n")[0]!.trim()}${details ? ` (${details})` : ""}`;
     }),
-    `Planning task: ${plan.planningTaskId}; request ID: ${plan.requestId}${plan.reportedCallerId ? `; reported caller: ${plan.reportedCallerId}` : ""}.`,
+    `Planning task: ${plan.planningTaskId}; request ID: ${plan.requestId}${plan.lead ? `; lead: ${plan.lead}` : ""}${plan.reportedCallerId ? `; reported caller: ${plan.reportedCallerId}` : ""}.`,
     "Run again with --post to write these tasks to the team's board as the operator. Board's sync can carry them to Slack or GitHub.",
   ].join("\n");
 }
