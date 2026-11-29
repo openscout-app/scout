@@ -68,9 +68,21 @@ function createHarness() {
       channelInvites,
       getFlight: (id) => flights.get(id),
       flightForInvocation: (invocationId) => activeFlightByInvocation.get(invocationId),
-      postRoomMessage: async ({ conversationId, body }) => {
+      postRoomMessage: async ({ conversationId, actorId, body, replyToMessageId }) => {
+        const messageId = `msg-${roomMessages.length + 1}`;
         roomMessages.push({ conversationId, body });
+        return { messageId, createdAt: clock };
       },
+      readRoomMessages: async ({ conversationId, limit }) =>
+        roomMessages
+          .filter((m) => m.conversationId === conversationId)
+          .slice(-limit)
+          .map((m, idx) => ({
+            id: `msg-${idx + 1}`,
+            actorId: "operator",
+            body: m.body,
+            createdAt: clock + idx,
+          })),
       escalateMissing: async ({ target, summary, missing }) => {
         escalations.push({ target, summary, missingCount: missing.length });
         return { invocationId: `inv-esc-${escalations.length}` };
@@ -295,6 +307,48 @@ describe("RoomConveneService", () => {
         status: "joined",
         actorId: "guest-peer-claude",
       });
+
+      // Verify rooms.say + rooms.read work by title and convene ID.
+      const posted = await service.say({
+        room: "mesh-handoff",
+        body: "Hello from MCP!",
+        actorId: "operator",
+      });
+      expect(posted.channelId).toBe(created.convene.channelId);
+      const read = await service.read({ room: created.convene.id, limit: 10 });
+      expect(read.messages.some((m) => m.body === "Hello from MCP!")).toBe(true);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("ignores cancelled host placeholder flight before joinDeadlineAt until redemption or timeout", async () => {
+    const h = createHarness();
+    try {
+      const service = h.makeService();
+      const created = await service.convene({
+        title: "placeholder-guard",
+        venue: "local",
+        participants: ["operator", "host:peer-b:/repo/app:claude"],
+        joinTimeoutSeconds: 90,
+        onMissing: "scoutbot",
+      });
+      const hostSeat = created.convene.participants.find((p) => p.kind === "host")!;
+      h.flights.set(hostSeat.flightId!, {
+        ...h.flights.get(hostSeat.flightId!)!,
+        state: "cancelled",
+      });
+
+      // Before deadline: stays convening with zero premature escalation.
+      const beforeDeadline = await service.status({ id: created.convene.id, reconcile: true, limit: 20 });
+      expect(beforeDeadline.convene?.state).toBe("convening");
+      expect(h.escalations).toHaveLength(0);
+
+      // After deadline: escalates once to scoutbot.
+      h.advance(95_000);
+      const afterDeadline = await service.status({ id: created.convene.id, reconcile: true, limit: 20 });
+      expect(afterDeadline.convene?.state).toBe("degraded");
+      expect(h.escalations).toHaveLength(1);
     } finally {
       h.cleanup();
     }

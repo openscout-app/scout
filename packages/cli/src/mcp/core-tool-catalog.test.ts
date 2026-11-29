@@ -220,13 +220,14 @@ test("Scoutbot's configured stdio server reads a turn attachment from its own Sc
 test("default, additive groups and full partition the actual local registrations", async () => {
   const names = (env: NodeJS.ProcessEnv) => withClient({ env }, async c => (await c.listTools()).tools.map(t => t.name).sort());
   const defaults = await names({});
-  expect(defaults).toHaveLength(40);
+  expect(defaults).toHaveLength(44);
   expect(defaults).toEqual([
     "agents_resolve", "agents_search", "ask", "attachments_read", "broker_feed",
     "browser_click", "browser_close", "browser_fill", "browser_open", "browser_profiles",
     "browser_resize", "browser_screenshot", "browser_snapshot", "browser_status", "browser_tabs",
     "current_reply_context",
     "hosts_list", "invocations_get", "invocations_wait", "messages_channel", "messages_inbox", "reply",
+    "rooms_convene", "rooms_convene_status", "rooms_read", "rooms_say",
     "scout_computer_act", "scout_computer_drive_begin", "scout_computer_drive_note",
     "scout_computer_drive_release", "scout_computer_drive_status", "scout_computer_focus",
     "scout_computer_inspect", "scout_computer_layer_close", "scout_computer_layer_open",

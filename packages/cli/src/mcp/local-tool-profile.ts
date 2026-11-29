@@ -9,7 +9,7 @@ export const LOCAL_MCP_TOOL_GROUPS = {
   sessions: ["agents_start", "card_create", "sessions_inventory",
     "sessions_search", "sessions_names", "sessions_rename", "tail_events"],
   mailbox: ["sessions_attach", "sessions_get", "sessions_poll", "sessions_ack"],
-  chat: ["chat_status", "chat_catch_up", "chat_ack", "rooms_convene", "rooms_convene_status"],
+  chat: ["chat_status", "chat_catch_up", "chat_ack"],
   terminals: ["herdr_workspaces", "rex_start_agent", "rex_status", "session_send"],
   git: ["worktrees_changes", "diff_read"],
   work: ["skills_list", "skills_run", "flight_cancel", "labels_brief", "labels_feed", "work_update", "work_retry", "work_move",
