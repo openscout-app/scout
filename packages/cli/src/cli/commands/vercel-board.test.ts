@@ -105,3 +105,12 @@ test("a dispatch settings file holds the block or wraps it in dispatch", () => {
     expect(() => readVercelBoardDispatchFile("missing.json", dir)).toThrow(/Could not read/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("connect supports --follow-mode board|channels and rejects unknown modes", () => {
+  expect(parseVercelBoardCommand(["connect", "--url", "https://board.example/t/space1", "--credential", "file:/tmp/tok", "--follow-mode", "board"]).body)
+    .toMatchObject({ url: "https://board.example/t/space1", followMode: "board" });
+  expect(parseVercelBoardCommand(["connect", "--url", "https://board.example/t/space1", "--credential", "file:/tmp/tok", "--follow-mode", "channels"]).body)
+    .toMatchObject({ followMode: "channels" });
+  expect(() => parseVercelBoardCommand(["connect", "--url", "https://board.example/t/space1", "--credential", "file:/tmp/tok", "--follow-mode", "everything"]))
+    .toThrow(/channels or board/);
+});
