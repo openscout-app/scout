@@ -12,6 +12,7 @@ export type ScoutHostIntegrationId =
   | "claude-code"
   | "codex"
   | "cursor"
+  | "antigravity"
   | "pi"
   | "hermes"
   | "zed"
@@ -64,6 +65,16 @@ export const SCOUT_HOST_INTEGRATIONS: readonly ScoutHostIntegration[] = [
     repositoryUrl: "https://github.com/openscout-app/cursor-scout",
     installHint: "See https://github.com/openscout-app/cursor-scout for the host-specific installer.",
     summary: "Cursor is an agent host and execution target when routed through its supported CLI or MCP surfaces.",
+  },
+  {
+    id: "antigravity",
+    label: "Antigravity",
+    roles: ["execution_harness", "agent_host", "mcp_host"],
+    harness: "antigravity",
+    homepage: "https://antigravity.google",
+    repositoryUrl: "https://github.com/openscout-app/antigravity-scout",
+    installHint: "scout mcp install --host antigravity, then copy plugins/scout from openscout-app/antigravity-scout into ~/.gemini/config/plugins/",
+    summary: "Antigravity can run Scout-routed work as a harness and gives its sessions Scout's tools, skill and /swarm guidance through its plugin.",
   },
   {
     id: "pi",
