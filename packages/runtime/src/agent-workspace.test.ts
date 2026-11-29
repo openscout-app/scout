@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { stageAgentWorkspaceClone } from "./agent-workspace-clone.js";
-import { captureAgentWorktree, createAgentWorkspace, matchesAgentWorktreeOwnership, resolveSessionWorkspace, SCOUT_WORKSPACES_DIRNAME } from "./agent-workspace.js";
+import { agentWorkspaceClaimedAt, captureAgentWorktree, createAgentWorkspace, matchesAgentWorktreeOwnership, resolveSessionWorkspace, SCOUT_WORKSPACES_DIRNAME, withAgentWorkspaceRetirement } from "./agent-workspace.js";
+import type { RuntimeChildProcessLike } from "./portable-types.js";
 import { setExecSystemSpawnForTests } from "./system-probes/exec.js";
 
 const tempRoots: string[] = [];
@@ -149,6 +150,27 @@ describe("createAgentWorkspace", () => {
     expect(second!.branch).toBe("scout/explorer");
     expect(second!.baseRef).toBeUndefined();
     expect(git(second!.path, "rev-parse", "HEAD")).toBe(first!.baseRef!);
+  });
+
+  test("retirement sees the reuse claim while Git is still validating the worktree", async () => {
+    const root = realpathSync(makeGitRepo());
+    const path = join(root, SCOUT_WORKSPACES_DIRNAME, "explorer");
+    const branch = "scout/explorer";
+    // Register with Git directly so fresh creation cannot leave a claim behind.
+    git(root, "worktree", "add", "-q", "-b", branch, "--", path);
+    let observedClaim: Promise<number | undefined> | undefined;
+    setExecSystemSpawnForTests((command, args = [], options) => {
+      if (command === "git" && options?.cwd === path && !observedClaim) {
+        observedClaim = withAgentWorkspaceRetirement(path, async () => agentWorkspaceClaimedAt(path));
+      }
+      return spawn(command, args, options) as RuntimeChildProcessLike;
+    });
+    try {
+      expect(await createAgentWorkspace(root, "explorer")).toEqual({ path, branch });
+      expect(await observedClaim).toEqual(expect.any(Number));
+    } finally {
+      setExecSystemSpawnForTests(null);
+    }
   });
 
   test("returns null when the project is not a git repo", async () => {
