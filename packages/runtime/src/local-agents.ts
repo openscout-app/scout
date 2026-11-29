@@ -3734,49 +3734,34 @@ export function buildAttachedSessionInvocationPrompt(invocation: InvocationReque
     .join("\n");
 }
 
+/**
+ * What Scout types into a tmux agent's composer. It reads like a message from a
+ * colleague: the task as written, then one plain sentence on who sent it and
+ * how to answer. Venue rules, verbs and command reference live in the Scout
+ * skill, not in front of every message.
+ */
 export function buildLocalAgentNudge(agentName: string, invocation: InvocationRequest, flightId: string): string {
   const relayCommand = brokerRelayCommand();
-  const attachmentsContext = buildInvocationAttachmentsPrompt(invocation);
   const contextEntries = invocationContextEntries(invocation);
-  if (invocation.action === "wake") {
-    const parts = [
-      `New broker message from ${invocation.requesterId}.`,
-      `Message: ${invocation.task}`,
-      attachmentsContext,
-      "This is a message/update, not a reply-required ask. Read it and continue your current work; reply only if a human-useful response is needed.",
-    ].filter((part): part is string => Boolean(part));
-
-    if (contextEntries.length > 0) {
-      parts.push(`Context: ${JSON.stringify(Object.fromEntries(contextEntries))}`);
-    }
-
-    parts.push(`Read recent context if needed: ${relayCommand} latest --agent ${agentName} --limit 20.`);
-    return parts.join(" ");
-  }
-
-  const parts = [
-    `New broker ask from ${invocation.requesterId}.`,
-    `Task: ${invocation.task}`,
-    attachmentsContext,
-    "Follow the OpenScout collaboration contract: answer directly if you can, otherwise make the next owner explicit and avoid broad wakeups.",
-  ].filter((part): part is string => Boolean(part));
-
+  const parts: string[] = [invocation.task];
+  const attachmentsContext = buildInvocationAttachmentsPrompt(invocation);
+  if (attachmentsContext) parts.push(attachmentsContext);
   if (contextEntries.length > 0) {
     parts.push(`Context: ${JSON.stringify(Object.fromEntries(contextEntries))}`);
   }
-  if (invocation.execution?.session === "fork") {
-    const source = invocation.execution.forkFromStateId?.trim() || invocation.execution.forkFromSessionId?.trim();
-    if (source) {
-      parts.push(`Fork source: ${source}. This is a new execution session, not exact continuation.`);
-    }
+
+  if (invocation.action === "wake") {
+    parts.push(`(For your information, from ${invocation.requesterId} through Scout. No reply needed.)`);
+    return parts.join(" ");
   }
 
-  parts.push(`Read recent context if needed: ${relayCommand} latest --agent ${agentName} --limit 20.`);
-  if (invocation.messageId) {
-    parts.push(`Reply in the existing thread, not by addressing @${invocation.requesterId}. This terminal's final assistant text is not captured automatically. Publish the completed result once with this CLI command (reply is available in both CLI and MCP): ${relayCommand} reply --as ${agentName} --ref ${invocation.messageId} "<your response>"`);
-  } else {
-    parts.push(`Reply in the existing broker-visible thread. Prefer the Scout reply tool when available; do not guess an @operator route.`);
+  if (invocation.execution?.session === "fork") {
+    const source = invocation.execution.forkFromStateId?.trim() || invocation.execution.forkFromSessionId?.trim();
+    if (source) parts.push(`(This picks up from ${source} in a new session.)`);
   }
+  parts.push(invocation.messageId
+    ? `(From ${invocation.requesterId} through Scout. Text in this terminal does not reach them, so when you are done, send your answer with the Scout reply tool, ref ${invocation.messageId}; from a shell: ${relayCommand} reply --as ${agentName} --ref ${invocation.messageId} "<your response>".)`
+    : `(From ${invocation.requesterId} through Scout. When you are done, send your answer with the Scout reply tool.)`);
   return parts.join(" ");
 }
 
@@ -3795,7 +3780,90 @@ async function sendLocalAgentPrompt(agentName: string, record: LocalAgentRecord,
     return;
   }
 
-  await sendTmuxPrompt(record.tmuxSession, prompt, buildTmuxDispatchStrategy(harness, prompt));
+  await pacedTmuxDelivery(record.tmuxSession, () =>
+    sendTmuxPrompt(record.tmuxSession, prompt, buildTmuxDispatchStrategy(harness, prompt)),
+  { isIdle: (tail) => tmuxPaneTailLooksIdle(harness, tail) });
+}
+
+/**
+ * Whether a harness's screen shows it between turns. Finished tool lines and
+ * notices stay on screen after a turn, so each harness's own idle signal wins
+ * over the shared activity marks: agy's "? for shortcuts" footer, and for
+ * Claude Code a drawn composer without "esc to interrupt".
+ */
+export function tmuxPaneTailLooksIdle(harness: AgentHarness, paneTail: string): boolean {
+  if (harness === "antigravity") return antigravityPaneTailShowsReadyComposer(paneTail);
+  if (harness === "claude") {
+    return tmuxPaneTailShowsReadyComposer(paneTail) && !/esc to interrupt/i.test(stripTerminalControlSequences(paneTail));
+  }
+  return !tmuxPaneTailShowsHarnessActivity(paneTail);
+}
+
+function paceMsFromEnv(name: string, fallback: number): number {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+/** Shortest time between two asks typed into one session. */
+export const TMUX_PACE_GAP_MS = paceMsFromEnv("OPENSCOUT_TMUX_PACE_GAP_MS", 20_000);
+/** How long the screen must stay still and idle before Scout types. */
+export const TMUX_PACE_QUIET_MS = paceMsFromEnv("OPENSCOUT_TMUX_PACE_QUIET_MS", 5_000);
+/** A screen that never settles (a clock, a live status line) does not hold an ask forever. */
+const TMUX_PACE_MAX_WAIT_MS = 120_000;
+const tmuxPaceChains = new Map<string, Promise<unknown>>();
+const tmuxLastSubmitAt = new Map<string, number>();
+
+/**
+ * Scout-managed agents get asks the way a person would send them: one at a
+ * time, never in a burst, and not the instant a turn ends. Asks for one
+ * session queue behind each other; each waits out the gap since the last one,
+ * then for the screen to sit still and idle before anything is typed.
+ */
+export function pacedTmuxDelivery<T>(
+  sessionName: string,
+  deliver: () => Promise<T>,
+  options: {
+    gapMs?: number; quietMs?: number; maxWaitMs?: number;
+    capture?: () => Promise<string>; isIdle?: (paneTail: string) => boolean;
+    sleep?: (ms: number) => Promise<void>; now?: () => number;
+  } = {},
+): Promise<T> {
+  const gapMs = options.gapMs ?? TMUX_PACE_GAP_MS;
+  const quietMs = options.quietMs ?? TMUX_PACE_QUIET_MS;
+  const maxWaitMs = options.maxWaitMs ?? TMUX_PACE_MAX_WAIT_MS;
+  const capture = options.capture ?? (() => captureTmuxPaneTail(sessionName, TMUX_CAPTURE_TAIL_LINES));
+  const isIdle = options.isIdle ?? ((tail: string) => !tmuxPaneTailShowsHarnessActivity(tail));
+  const sleep = options.sleep ?? tmuxDispatchSleep;
+  const now = options.now ?? Date.now;
+  const run = async () => {
+    const last = tmuxLastSubmitAt.get(sessionName);
+    if (last !== undefined && gapMs > 0) {
+      const wait = last + gapMs - now();
+      if (wait > 0) await sleep(wait);
+    }
+    if (quietMs > 0) {
+      const deadline = now() + maxWaitMs;
+      // Idle in two samples a quiet period apart. Not "identical screens":
+      // harnesses redraw idle screens on their own (agy rotates tips).
+      let idleBefore = isIdle(await capture());
+      while (now() < deadline) {
+        await sleep(quietMs);
+        const idleNow = isIdle(await capture());
+        if (idleBefore && idleNow) break;
+        idleBefore = idleNow;
+      }
+    }
+    try {
+      return await deliver();
+    } finally {
+      tmuxLastSubmitAt.set(sessionName, now());
+    }
+  };
+  const queued = (tmuxPaceChains.get(sessionName) ?? Promise.resolve()).catch(() => undefined).then(run);
+  const tail = queued.catch(() => undefined);
+  tmuxPaceChains.set(sessionName, tail);
+  void tail.then(() => { if (tmuxPaceChains.get(sessionName) === tail) tmuxPaceChains.delete(sessionName); });
+  return queued;
 }
 
 const TMUX_PASTE_DRAIN_MS = 150;
@@ -4165,11 +4233,7 @@ export function antigravityPaneTailShowsReadyComposer(paneTail: string): boolean
   const anchor = findActiveTmuxComposerAnchor(lines);
   // Not the shared activity check: a finished tool line ("● Bash(...)") stays
   // on screen after the turn ends. The footer and spinner are the signal.
-  if (!anchor || antigravityPaneTailShowsSpinner(lines.slice(-8).join("\n"))) return false;
-  // Scout's instructions arrive as the first interactive turn (`-i`). Until
-  // that prompt shows in the transcript, an idle footer is the moment before
-  // Antigravity submits it, not a finished turn.
-  return lines.slice(0, anchor.index).some((line) => /^>\s+\S/.test(line));
+  return Boolean(anchor) && !antigravityPaneTailShowsSpinner(lines.slice(-8).join("\n"));
 }
 
 /**
@@ -4597,13 +4661,13 @@ function buildLocalAgentLaunchCommand(
       .join(" ");
   }
 
-  // Antigravity has no system-prompt flag. Its first interactive turn carries
-  // the Scout instructions; readiness waits for that turn to finish before an
-  // ask is typed (see waitForTmuxHarnessReady).
+  // Antigravity has no system-prompt flag, and Scout does not stand in for one
+  // with an opening turn: agy starts the way a person starts it. The Scout
+  // plugin's skill and rule carry the standing guidance, and each ask says in
+  // a sentence how to send the answer.
   if (harness === "antigravity") {
     return [
       `exec ${JSON.stringify(resolveAntigravityExecutable() ?? "agy")}`,
-      `--prompt-interactive "$(cat ${JSON.stringify(promptFile)})"`,
       extraArgs,
     ]
       .filter(Boolean)

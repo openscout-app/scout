@@ -5,7 +5,9 @@ import { resolveCardlessSessionSpawnTarget } from "./broker-cardless-session.js"
 import {
   antigravityPaneTailShowsReadyComposer,
   buildTmuxDispatchStrategy,
+  pacedTmuxDelivery,
   tmuxPaneTailBlockingHarnessDialog,
+  tmuxPaneTailLooksIdle,
   tmuxPaneTailShowsReadyComposer,
 } from "./local-agents.js";
 import { parseTmuxPermission } from "./tmux-permission.js";
@@ -30,7 +32,7 @@ const WORKING = screen(BOOTSTRAP, "> Reply with only the word pong.", "⡿  Gene
 const DONE_AFTER_TOOL = screen(BOOTSTRAP, "● Bash(curl -sI https://example.com) (ctrl+o to expand)", "", "  HTTP/2 200", "",
   RULE, ">", RULE,
   "? for shortcuts                                                                              auto · Gemini 4 Neon · high");
-const BEFORE_BOOTSTRAP = screen(RULE, ">", RULE,
+const FRESH = screen(RULE, ">", RULE,
   "? for shortcuts                                                                              auto · Gemini 4 Neon · high");
 const TRUST = [
   "Accessing workspace:",
@@ -64,11 +66,11 @@ const CURL_MENU = [
 ].join("\n");
 
 describe("Antigravity CLI in tmux", () => {
-  test("is ready only at an idle composer after the instructions turn", () => {
+  test("is ready at an idle composer, with no opening turn needed", () => {
     expect(antigravityPaneTailShowsReadyComposer(READY)).toBe(true);
     expect(antigravityPaneTailShowsReadyComposer(DONE_AFTER_TOOL)).toBe(true);
+    expect(antigravityPaneTailShowsReadyComposer(FRESH)).toBe(true);
     expect(antigravityPaneTailShowsReadyComposer(WORKING)).toBe(false);
-    expect(antigravityPaneTailShowsReadyComposer(BEFORE_BOOTSTRAP)).toBe(false);
     expect(antigravityPaneTailShowsReadyComposer(TRUST)).toBe(false);
   });
 
@@ -105,6 +107,59 @@ describe("Antigravity CLI in tmux", () => {
 
   test("an answered menu is no longer a prompt", () => {
     expect(parseTmuxPermission(READY)).toBeNull();
+  });
+});
+
+describe("pacing asks into a tmux session", () => {
+  const IDLE = READY;
+  const isIdle = (tail: string) => tmuxPaneTailLooksIdle("antigravity", tail);
+  function clock() {
+    let t = 0;
+    const waits: number[] = [];
+    return { waits, now: () => t, sleep: async (ms: number) => { waits.push(ms); t += ms; } };
+  }
+
+  test("waits for a still, idle screen before typing", async () => {
+    const c = clock();
+    const screens = [WORKING, IDLE, IDLE];
+    let typedAt = -1;
+    await pacedTmuxDelivery("pace-quiet", async () => { typedAt = c.now(); }, {
+      gapMs: 0, quietMs: 5_000, isIdle, capture: async () => screens.shift() ?? IDLE, sleep: c.sleep, now: c.now,
+    });
+    expect(typedAt).toBe(10_000);
+  });
+
+  test("an idle screen that redraws on its own still counts as settled", async () => {
+    // Observed live: agy rotates tips under an idle composer, so screens never match exactly.
+    const c = clock();
+    const tip = (text: string) => IDLE.replace("  Understood.", `  Understood.\n└ Tip: ${text}`);
+    const screens = [tip("Press shift+tab to cycle modes."), tip("Press ctrl+g to open an external editor.")];
+    let typedAt = -1;
+    await pacedTmuxDelivery("pace-tips", async () => { typedAt = c.now(); }, {
+      gapMs: 0, quietMs: 5_000, isIdle, capture: async () => screens.shift() ?? IDLE, sleep: c.sleep, now: c.now,
+    });
+    expect(typedAt).toBe(5_000);
+  });
+
+  test("a finished tool line left on screen does not read as busy", async () => {
+    // Observed live: "● Read(...)" and startup notices stay drawn under an idle agy.
+    const c = clock();
+    let typedAt = -1;
+    await pacedTmuxDelivery("pace-done", async () => { typedAt = c.now(); }, {
+      gapMs: 0, quietMs: 5_000, isIdle, capture: async () => DONE_AFTER_TOOL, sleep: c.sleep, now: c.now,
+    });
+    expect(typedAt).toBe(5_000);
+  });
+
+  test("two asks never land in a burst", async () => {
+    const c = clock();
+    const typed: number[] = [];
+    const opts = { gapMs: 20_000, quietMs: 0, capture: async () => IDLE, sleep: c.sleep, now: c.now };
+    await Promise.all([
+      pacedTmuxDelivery("pace-burst", async () => { typed.push(c.now()); }, opts),
+      pacedTmuxDelivery("pace-burst", async () => { typed.push(c.now()); }, opts),
+    ]);
+    expect(typed).toEqual([0, 20_000]);
   });
 });
 

@@ -823,12 +823,12 @@ describe("local agent prompts", () => {
       "flt-1",
     );
 
-    expect(prompt).toContain("Task: Find the session restore race.");
+    // The task comes first, as written; no header in front of it.
+    expect(prompt.startsWith("Find the session restore race.")).toBe(true);
     expect(prompt).toContain('Context: {"file":"ShaperProvider.tsx"}');
-    expect(prompt).toContain(`${scoutCli} latest --agent shaper --limit 20`);
-    expect(prompt).toContain("Reply in the existing thread, not by addressing @hudson.");
     expect(prompt).toContain(`${scoutCli} reply --as shaper --ref msg-request-1 "<your response>"`);
-    expect(prompt).toContain("final assistant text is not captured automatically");
+    expect(prompt).toContain("Text in this terminal does not reach them");
+    expect(prompt).not.toContain("collaboration contract");
     expect(prompt).not.toContain("[ask:flt-1]");
     expect(prompt).not.toContain("@hudson <your response>");
   });
@@ -850,10 +850,8 @@ describe("local agent prompts", () => {
       "flt-1",
     );
 
-    expect(prompt).toContain("New broker message from hudson.");
-    expect(prompt).toContain("Message: The branch is ready for review.");
-    expect(prompt).toContain("not a reply-required ask");
-    expect(prompt).toContain(`${scoutCli} latest --agent shaper --limit 20`);
+    expect(prompt.startsWith("The branch is ready for review.")).toBe(true);
+    expect(prompt).toContain("from hudson through Scout. No reply needed.");
     expect(prompt).not.toContain("[ask:flt-1]");
     expect(prompt).not.toContain(`${scoutCli} send --as shaper`);
   });
