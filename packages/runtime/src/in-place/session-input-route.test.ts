@@ -84,6 +84,16 @@ test("a PID-bound Claude channel takes precedence over a pane but is not a durab
     canSteerWhileBusy: true, canQueue: false, alternatives: ["live_host"] });
 });
 
+test("a T3 Code thread is a direct transport that queues a busy turn's input", async () => {
+  const route = await inspectSessionInputRoute(claude, deps({
+    findClaudeRecord: async () => record({ status: "busy", entrypoint: "t3-code" }),
+    locateProcess: async () => ({ host: "t3", threadId: "mcp:49dbe2a3-173b-4028" }),
+    ttyForPid: async () => "/dev/ttys009",
+  }));
+  expect(route).toMatchObject({ kind: "live_direct", via: "t3", location: "T3 Code thread 49dbe2a3", activity: "busy",
+    canSteerWhileBusy: false, canQueue: true, alternatives: [] });
+});
+
 test.each([
   ["herdr", true, true, true],
   ["orca", false, true, true],

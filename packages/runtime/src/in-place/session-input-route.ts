@@ -26,7 +26,7 @@ export type SessionInputRoute = {
   reason: string;
 } & (
   | { kind: "answer_gate"; via: "permission" | "question" | "harness" }
-  | { kind: "live_direct"; via: DirectVia | "claude-channel" }
+  | { kind: "live_direct"; via: DirectVia | "claude-channel" | "t3" }
   | { kind: "live_host"; via: HostVia }
   | { kind: "gui_app"; via: "lattices" | "codex-app" }
   | { kind: "resume"; via: "harness" }
@@ -125,10 +125,14 @@ export async function inspectSessionInputRoute(
     const alternatives: SessionInputAlternative[] = desktopReachable ? ["gui_app", "draft"] : desktop ? ["draft"] : [];
     const host = places.ok ? places.host : null;
     const channel = places.ok ? places.channel : null;
-    const transport = direct ?? (channel && { via: "claude-channel" as const, location: channel.location,
-      activity: routeActivity(channel.activity), canSteerWhileBusy: true, canQueue: false });
+    // A T3 Code thread takes a message as its next turn: no composer, and a busy turn queues it.
+    const t3 = host?.via === "t3" ? host : null;
+    const transport = direct
+      ?? (t3 && { via: "t3" as const, location: t3.location, activity: routeActivity(t3.activity), canSteerWhileBusy: false, canQueue: true })
+      ?? (channel && { via: "claude-channel" as const, location: channel.location,
+        activity: routeActivity(channel.activity), canSteerWhileBusy: true, canQueue: false });
     if (transport) {
-      if (host) alternatives.unshift("live_host");
+      if (host && host !== t3) alternatives.unshift("live_host");
       return route({ kind: "live_direct", via: transport.via }, "Reply directly",
         "A live transport accepts input for this exact session without typing into a composer.", {
           location: transport.location, activity: transport.activity,

@@ -135,6 +135,7 @@ function noHosts(overrides: Partial<DeliverInPlaceDeps> = {}): DeliverInPlaceDep
     promptHerdr: never,
     promptOrca: never,
     promptTmux: never,
+    promptT3: never,
     tmuxComposerDraft: async () => null,
     scoutLaunchedTmuxSessions: async () => new Set<string>(),
     ttyForPid: async () => null,
@@ -178,6 +179,14 @@ describe("innermostProcessHost", () => {
     expect(innermostProcessHost({ ...orcaInsideHerdr, TERM_PROGRAM: "herdr" })).toEqual({ host: "herdr", session: "scout", paneId: "w1:p1" });
   });
 
+  test("a T3 Code thread wins over the terminal T3 was started from", () => {
+    const env = parseProcessHostEnv(
+      "claude TERM_PROGRAM=tmux TMUX=/tmp/tmux-501/default,1,0 TMUX_PANE=%4 T3CODE_THREAD_ID=mcp:0a108bc3-3c0a SECRET=nope",
+    );
+    expect(env.T3CODE_THREAD_ID).toBe("mcp:0a108bc3-3c0a");
+    expect(innermostProcessHost(env)).toEqual({ host: "t3", threadId: "mcp:0a108bc3-3c0a" });
+  });
+
   test("a plain terminal holding inherited host variables is no host", () => {
     expect(innermostProcessHost({ ...orcaInsideHerdr, TERM_PROGRAM: "ghostty" })).toBeNull();
     expect(innermostProcessHost({ HERDR_SESSION: "scout", HERDR_PANE_ID: "w1:p1" })).toBeNull();
@@ -185,13 +194,13 @@ describe("innermostProcessHost", () => {
 });
 
 describe("resolveInPlaceOrder", () => {
-  test("defaults to herdr, orca, tmux, channel, terminal", () => {
-    expect(resolveInPlaceOrder({})).toEqual(["herdr", "orca", "tmux", "channel", "terminal"]);
+  test("defaults to herdr, orca, tmux, t3, channel, terminal", () => {
+    expect(resolveInPlaceOrder({})).toEqual(["herdr", "orca", "tmux", "t3", "channel", "terminal"]);
   });
 
   test("a partial override moves named hosts first and keeps the rest", () => {
-    expect(resolveInPlaceOrder({ OPENSCOUT_IN_PLACE_ORDER: "orca, bogus" })).toEqual(["orca", "herdr", "tmux", "channel", "terminal"]);
-    expect(resolveInPlaceOrder({ OPENSCOUT_IN_PLACE_ORDER: "lattices,tmux" })).toEqual(["terminal", "tmux", "herdr", "orca", "channel"]);
+    expect(resolveInPlaceOrder({ OPENSCOUT_IN_PLACE_ORDER: "orca, bogus" })).toEqual(["orca", "herdr", "tmux", "t3", "channel", "terminal"]);
+    expect(resolveInPlaceOrder({ OPENSCOUT_IN_PLACE_ORDER: "lattices,tmux" })).toEqual(["terminal", "tmux", "herdr", "orca", "t3", "channel"]);
   });
 });
 
@@ -244,6 +253,48 @@ describe("deliverInPlace", () => {
     }));
     expect(result).toEqual({ ok: true, via: "herdr", location: "Herdr fab · w2:p2" });
     expect(prompted).toEqual(["fab/w2:p2"]);
+  });
+
+  describe("a session T3 Code runs for a thread", () => {
+    const THREAD = "mcp:0a108bc3-3c0a-4508-a0c8-b54d16ef888b";
+    const inT3 = (overrides: Partial<DeliverInPlaceDeps> = {}) => noHosts({
+      findClaudeRecord: async () => claudeRecord({ entrypoint: "t3-code" }),
+      locateProcess: async (pid) => pid === 77085 ? { host: "t3", threadId: THREAD } : null,
+      ttyForPid: async () => "/dev/ttys009",
+      order: ["herdr", "orca", "tmux", "t3", "channel", "terminal"],
+      ...overrides,
+    });
+
+    test("is sent to the thread, never typed into a terminal", async () => {
+      const sent: Array<[string, string]> = [];
+      const result = await deliverInPlace({ sessionId: SESSION, harness: "claude", body: "tighten the header" }, inT3({
+        findClaudeRecord: async () => claudeRecord({ entrypoint: "t3-code", status: "busy" }),
+        promptT3: async (thread, body) => { sent.push([thread, body]); },
+      }));
+      expect(result).toEqual({ ok: true, via: "t3", location: "T3 Code thread 0a108bc3" });
+      expect(sent).toEqual([[THREAD, "tighten the header"]]);
+    });
+
+    test("is refused while the thread waits on a permission or question", async () => {
+      const result = await deliverInPlace({ sessionId: SESSION, harness: "claude", body: "hi" }, inT3({
+        findClaudeRecord: async () => claudeRecord({ entrypoint: "t3-code", status: "waiting" }),
+      }));
+      expect(result).toEqual({ ok: false, code: "session_blocked", via: "t3", location: "T3 Code thread 0a108bc3" });
+    });
+
+    test("the caller's own thread is never a target", async () => {
+      const result = await deliverInPlace({ sessionId: SESSION, harness: "claude", body: "hi" }, inT3({
+        self: [{ host: "t3", threadId: THREAD }],
+      }));
+      expect(result).toEqual({ ok: false, code: "not_live" });
+    });
+
+    test("is reported live by the probe", async () => {
+      const probe = await probeInPlace({ sessionId: SESSION, harness: "claude" }, inT3({
+        findClaudeRecord: async () => claudeRecord({ entrypoint: "t3-code", status: "idle" }),
+      }));
+      expect(probe).toEqual({ live: true, via: "t3", location: "T3 Code thread 0a108bc3", activity: "idle" });
+    });
   });
 
   test("a Codex thread in an Orca terminal is found through its lock holder", async () => {
