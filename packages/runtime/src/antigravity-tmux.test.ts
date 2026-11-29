@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test";
 
 import { isAntigravityFolderTrusted } from "./antigravity-folder-trust.js";
 import {
-  antigravityScoutWorkerAgent,
   antigravityVersionSupportsTmux,
   compareAntigravityVersions,
   readAntigravityVersion,
@@ -223,26 +222,7 @@ describe("isAntigravityFolderTrusted", () => {
   });
 });
 
-describe("agy's own channels", () => {
-  const home = "/home/a";
-  const plugin = `${home}/.gemini/config/plugins/scout/agents/scout-worker.md`;
-  const files = (...paths: string[]) => (path: string) => paths.includes(path);
-  const plugins = () => ["scout"];
-
-  test("starts with the plugin's scout-worker agent only while the plugin is enabled", () => {
-    const enabled = () => "Installed plugins:\n- scout (enabled, 0.1.0)\n";
-    const disabled = () => "Installed plugins:\n- scout (disabled, 0.1.0)\n";
-    expect(antigravityScoutWorkerAgent("/repo", { home, exists: files(plugin), listDirectory: plugins, run: enabled })).toBe("scout-worker");
-    expect(antigravityScoutWorkerAgent("/repo", { home, exists: files(plugin), listDirectory: plugins, run: disabled })).toBeNull();
-    expect(antigravityScoutWorkerAgent("/repo", { home, exists: files(), listDirectory: plugins, run: enabled })).toBeNull();
-  });
-
-  test("a workspace or user agent needs no plugin", () => {
-    const never = () => { throw new Error("no agy call expected"); };
-    expect(antigravityScoutWorkerAgent("/repo", { home, exists: files("/repo/.agents/agents/scout-worker.md"), run: never })).toBe("scout-worker");
-    expect(antigravityScoutWorkerAgent("/repo", { home, exists: files(`${home}/.gemini/config/agents/scout-worker/agent.md`), run: never })).toBe("scout-worker");
-  });
-
+describe("agy version", () => {
   test("reads the version and compares it numerically", () => {
     expect(readAntigravityVersion("agy", () => "1.5.20\n")).toBe("1.5.20");
     expect(readAntigravityVersion("agy", () => null)).toBeNull();
