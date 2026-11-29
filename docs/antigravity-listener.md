@@ -51,3 +51,29 @@ increments on each continuation. Count continuations with `executionNum`.
 - **stream-json**: use it for a long-running listener process. The runtime
   writes one line for each ask. No hook and no limit apply.
 - `agy acp` is a third route. It was not tested.
+
+## Reference: upstream T3 Code
+
+T3 Code (`pingdotgg/t3code`) is the reference integration for Antigravity.
+The paths below are under `apps/server/src/` in that repository.
+
+| Concern | T3 Code | Scout today | Scout plan |
+| --- | --- | --- | --- |
+| Transport | ACP only: `agy acp --gemini-dir <private> --app-data-dir antigravity-acp` over stdio (`provider/antigravityAuthSupport.ts`) | `agy` in tmux (#364) | ACP. The Stop hook and stream-json routes stay as fallbacks. |
+| Processes | One `agy` for each thread. A private `GEMINI_HOME` for each instance, a clean env, auto-update off, a `TMPDIR` for each process | One `agy` for each ask | One `agy` for each Scout session, or one listener |
+| Resume | `session/resume <id>`, not `session/load`, because load replays tool calls | None | Same as T3 |
+| Follow-up during a turn | On agy 1.5.0+, a prompt sent during a turn steers it. Cancel and restart killed subagents | None | Same as T3. Send `session/cancel` only on an explicit stop. |
+| Turn end | `stopReason`, then a check of the conversation database for error steps. A settled prompt is not done: agy can wake itself (background commands, `schedule`, high-priority inbox items) | Flight completes with the reply | Same as T3 |
+| Approvals | `session/request_permission`. T3 answers from its own policy. Questions come in on the same method | Native hook to the operator | Same as T3, routed to Scout's operator attention |
+| Child work | agy creates the children. T3 only observes them, read-only, through `brain/<root>/.system_generated/{subagents,messages,swarm}` and the child transcripts (`provider/acp/AntigravityChildWork.ts`) | None | Same as T3. agy manages creation. |
+| Child addresses | None. Children are read-only, because native tools report no child session ids | None | Scout adds them. This is new work beyond T3. |
+| Hooks | Not used. The private profile isolates the hooks on purpose | `openscout` entry in `hooks.json` | Hooks are optional. ACP is the delivery path. |
+| Version gate | 1.5.1+ from `initialize.agentInfo.version`. Features are probed from `_meta` and the command list | None | Same as T3 |
+
+### Levels
+
+1. Drive `agy` over ACP for one Scout session: new, resume, prompt, steer,
+   cancel, permissions and turn end. This replaces the tmux launch.
+2. Observe the child work that agy creates, read-only, the way T3 does.
+3. Give each child an address and route asks to it. T3 does not do this.
+4. Let other systems dispatch through the Observer to those addresses.
