@@ -24,6 +24,8 @@ import type {
 const execFileAsync = promisify(execFile);
 
 const DEFAULT_AGENT_PORT = 4319;
+/** Protocol version that ScoutComputerAgent requires alongside `authToken`. */
+const AGENT_AUTH_PROTOCOL_VERSION = "2";
 const HOST_COMMAND_TIMEOUT_MS = 20_000;
 const LAYER_STATE_WAIT_MS = 3_000;
 const LAYER_CLOSE_WAIT_MS = 3_000;
@@ -41,6 +43,11 @@ export type ScoutComputerOptions = {
   agentLayerRoot?: string;
   execImpl?: (file: string, args: string[], opts?: { timeout?: number }) => Promise<{ stdout: string; stderr: string }>;
   agentRpcImpl?: ScoutComputerAgentRpc;
+  /**
+   * Path to the agent's capability token. The default agent RPC reads it on
+   * every request and sends it as `authToken`. Ignored when `agentRpcImpl` is set.
+   */
+  agentCapabilityTokenPath?: string;
   isAliveImpl?: (pid: number) => boolean;
   signalImpl?: (pid: number, signal: NodeJS.Signals) => void;
   /** Require an approved Scout Computer lease for live foreground input when the agent is reachable (default: true). */
@@ -75,6 +82,41 @@ export type ComputerLayerOpenOptions = {
 
 function agentUrlFor(port: number): string {
   return `ws://127.0.0.1:${port}`;
+}
+
+export function defaultAgentCapabilityTokenPath(): string {
+  return resolvePath(homedir(), "Library/Application Support/Computer/runtime/agent/capability-token");
+}
+
+/**
+ * Reads the agent's capability token. The agent rewrites the file each time it
+ * starts, so callers read it per request instead of caching it. Returns
+ * undefined when the file is missing, unreadable, or empty (for example, on a
+ * host without Scout Computer).
+ */
+export async function readAgentCapabilityToken(path: string): Promise<string | undefined> {
+  try {
+    const token = (await readFile(path, "utf8")).trim();
+    return token || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Adds `authToken` and `protocolVersion` to agent RPC params. Values that the
+ * caller already set are kept. Without a token, params are returned unchanged.
+ */
+export function withAgentCapabilityToken(
+  params: Record<string, string>,
+  token: string | undefined,
+): Record<string, string> {
+  if (!token) return params;
+  return {
+    ...params,
+    authToken: params.authToken ?? token,
+    protocolVersion: params.protocolVersion ?? AGENT_AUTH_PROTOCOL_VERSION,
+  };
 }
 
 export function defaultAgentLayerStateDir(): string {
@@ -337,7 +379,10 @@ class PersistentAgentRpc {
     timer: ReturnType<typeof setTimeout>;
   }>();
 
-  constructor(private readonly port: number) {}
+  constructor(
+    private readonly port: number,
+    private readonly capabilityTokenPath: string,
+  ) {}
 
   async call(
     method: string,
@@ -347,6 +392,9 @@ class PersistentAgentRpc {
     if (!socket) {
       return { ok: false, error: `Scout Computer agent is not reachable at ${agentUrlFor(this.port)}.` };
     }
+    // Read the token per request: the agent rewrites it on every start.
+    const token = await readAgentCapabilityToken(this.capabilityTokenPath);
+    const requestParams = withAgentCapabilityToken(params, token);
     const id = `scout-${Date.now()}-${randomUUID().slice(0, 8)}`;
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
@@ -355,7 +403,7 @@ class PersistentAgentRpc {
       }, 2_500);
       this.pending.set(id, { resolve, timer });
       try {
-        socket.send(JSON.stringify({ id, method, params }));
+        socket.send(JSON.stringify({ id, method, params: requestParams }));
       } catch (err) {
         clearTimeout(timer);
         this.pending.delete(id);
@@ -461,7 +509,10 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
   const isAlive = options.isAliveImpl ?? defaultIsAlive;
   const signalProcess = options.signalImpl ?? defaultSignal;
 
-  const persistentRpc = options.agentRpcImpl ? null : new PersistentAgentRpc(agentPort);
+  const persistentRpc = options.agentRpcImpl ? null : new PersistentAgentRpc(
+    agentPort,
+    options.agentCapabilityTokenPath ?? defaultAgentCapabilityTokenPath(),
+  );
   const agentRpc: ScoutComputerAgentRpc = options.agentRpcImpl
     ?? ((method, params) => persistentRpc!.call(method, params));
 

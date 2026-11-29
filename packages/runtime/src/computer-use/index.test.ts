@@ -2,7 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createScoutComputerClient, resolveScoutComputerBinary } from "./index.ts";
+import {
+  createScoutComputerClient,
+  resolveScoutComputerBinary,
+  withAgentCapabilityToken,
+} from "./index.ts";
 
 function makeFakeBundle(): { binaryPath: string; cleanup: () => void } {
   const dir = mkdtempSync(join(tmpdir(), "scout-computer-test-"));
@@ -15,6 +19,93 @@ function makeFakeBundle(): { binaryPath: string; cleanup: () => void } {
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
 }
+
+type RecordedAgentRequest = { method: string; params: Record<string, string> };
+
+function startFakeAgent(): { port: number; requests: RecordedAgentRequest[]; stop: () => void } {
+  const requests: RecordedAgentRequest[] = [];
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(req, srv) {
+      if (srv.upgrade(req)) return undefined;
+      return new Response("expected websocket", { status: 400 });
+    },
+    websocket: {
+      message(ws, raw) {
+        const frame = JSON.parse(String(raw)) as { id: string; method: string; params: Record<string, string> };
+        requests.push({ method: frame.method, params: frame.params });
+        ws.send(JSON.stringify({
+          id: frame.id,
+          ok: true,
+          result: { snapshot: JSON.stringify({ state: "idle", leases: [] }) },
+        }));
+      },
+    },
+  });
+  return { port: server.port, requests, stop: () => server.stop(true) };
+}
+
+describe("scout computer agent capability token", () => {
+  test("default agent RPC sends the token from the file and re-reads it on every request", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-computer-token-"));
+    const tokenPath = join(dir, "capability-token");
+    writeFileSync(tokenPath, "token-one\n", { mode: 0o600 });
+    const agent = startFakeAgent();
+    const client = createScoutComputerClient({
+      agentPort: agent.port,
+      agentCapabilityTokenPath: tokenPath,
+      agentLayerRoot: dir,
+    });
+    try {
+      expect((await client.driveStatus()).connected).toBe(true);
+      // The agent rewrites the token when it restarts; the next request must use the new one.
+      writeFileSync(tokenPath, "token-two\n", { mode: 0o600 });
+      expect((await client.driveStatus()).connected).toBe(true);
+
+      expect(agent.requests).toEqual([
+        { method: "drive.status", params: { authToken: "token-one", protocolVersion: "2" } },
+        { method: "drive.status", params: { authToken: "token-two", protocolVersion: "2" } },
+      ]);
+    } finally {
+      client.close();
+      agent.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("default agent RPC sends params unchanged when the token file is missing", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-computer-token-missing-"));
+    const agent = startFakeAgent();
+    const client = createScoutComputerClient({
+      agentPort: agent.port,
+      agentCapabilityTokenPath: join(dir, "capability-token"),
+      agentLayerRoot: dir,
+    });
+    try {
+      expect((await client.driveStatus()).connected).toBe(true);
+      expect(agent.requests).toEqual([{ method: "drive.status", params: {} }]);
+    } finally {
+      client.close();
+      agent.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("keeps a token and protocol version that the caller already set", () => {
+    expect(withAgentCapabilityToken(
+      { leaseId: "lease-1", authToken: "caller-token", protocolVersion: "3" },
+      "file-token",
+    )).toEqual({ leaseId: "lease-1", authToken: "caller-token", protocolVersion: "3" });
+    expect(withAgentCapabilityToken({ leaseId: "lease-1" }, "file-token")).toEqual({
+      leaseId: "lease-1",
+      authToken: "file-token",
+      protocolVersion: "2",
+    });
+    const params = { leaseId: "lease-1" };
+    expect(withAgentCapabilityToken(params, undefined)).toBe(params);
+  });
+});
 
 describe("scout computer runtime client", () => {
   test("resolves ScoutComputer binary from explicit path and from running process list", async () => {
