@@ -283,23 +283,20 @@ impl Config {
                 "custom" => "app.openscout.custom".to_string(),
                 _ => "app.openscout".to_string(),
             });
-        let default_support_directory = home.join("Library/Application Support/OpenScout");
-        let support_directory = non_tmp_path_or_default(
-            env_nonempty("OPENSCOUT_SUPPORT_DIRECTORY")
-                .or_else(|| env_nonempty("OPENSCOUT_SUPPORT_DIR"))
-                .map(PathBuf::from),
-            default_support_directory,
-        );
+        let launch_agent_path = home.join(format!("Library/LaunchAgents/{label}.plist"));
+        let installed_plist = fs::read_to_string(&launch_agent_path).ok();
         let open_scout_home = env_nonempty("OPENSCOUT_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".openscout"));
+        let (support_directory, control_home) = resolve_state_paths(
+            &home,
+            &open_scout_home,
+            env_nonempty,
+            installed_plist.as_deref(),
+        );
         let runtime_directory = support_directory.join("runtime");
         let logs_directory = support_directory.join("logs/broker");
         let probe_logs_directory = support_directory.join("logs/probes");
-        let control_home = non_tmp_path_or_default(
-            env_nonempty("OPENSCOUT_CONTROL_HOME").map(PathBuf::from),
-            home.join(".openscout/control-plane"),
-        );
         let runtime_package_dir = match env_nonempty("OPENSCOUT_RUNTIME_PACKAGE_DIR") {
             Some(value) => PathBuf::from(value),
             None => {
@@ -362,7 +359,7 @@ impl Config {
             service_mode,
             domain_target: format!("gui/{uid}"),
             service_target: format!("gui/{uid}/{label}"),
-            launch_agent_path: home.join(format!("Library/LaunchAgents/{label}.plist")),
+            launch_agent_path,
             support_directory,
             open_scout_home,
             runtime_directory,
@@ -1577,6 +1574,10 @@ fn spawn_probe_process(config: &Config) -> Result<Child, String> {
         .env(
             "OPENSCOUT_SUPPORT_DIRECTORY",
             config.support_directory.to_string_lossy().to_string(),
+        )
+        .env(
+            "OPENSCOUT_CONTROL_HOME",
+            config.control_home.to_string_lossy().to_string(),
         )
         .env(
             "OPENSCOUT_RUNTIME_PACKAGE_DIR",
@@ -3886,11 +3887,51 @@ fn is_tmp_path(path: &Path) -> bool {
         || value.starts_with("/private/tmp/")
 }
 
-fn non_tmp_path_or_default(value: Option<PathBuf>, fallback: PathBuf) -> PathBuf {
-    match value {
-        Some(path) if !is_tmp_path(&path) => path,
-        _ => fallback,
-    }
+/// Support directory and control-plane home for this service.
+///
+/// Explicit variables win. Otherwise an installed service keeps the folders its
+/// plist already names, so a restart that carries no Scout environment never
+/// moves the service onto different data. Only a new install gets the defaults,
+/// which match packages/runtime/src/support-paths.ts.
+fn resolve_state_paths(
+    home: &Path,
+    open_scout_home: &Path,
+    env: impl Fn(&str) -> Option<String>,
+    installed_plist: Option<&str>,
+) -> (PathBuf, PathBuf) {
+    let durable = |path: PathBuf| (!is_tmp_path(&path)).then_some(path);
+    let from_env = |key: &str| env(key).map(PathBuf::from).and_then(durable);
+    let from_plist = |key: &str| {
+        installed_plist
+            .and_then(|plist| plist_string_value(plist, key))
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .and_then(durable)
+    };
+
+    let explicit_support = from_env("OPENSCOUT_STATE_DIR")
+        .or_else(|| from_env("OPENSCOUT_SUPPORT_DIRECTORY"))
+        .or_else(|| from_env("OPENSCOUT_SUPPORT_DIR"));
+    let explicit_control = from_env("OPENSCOUT_CONTROL_HOME");
+    // A stated support directory is a full choice of folders; the plist no longer speaks.
+    let installed_support = match explicit_support {
+        Some(_) => None,
+        None => from_plist("OPENSCOUT_SUPPORT_DIRECTORY"),
+    };
+    let installed_control = match (&explicit_support, &installed_support) {
+        (Some(_), _) => None,
+        // Plists from before OPENSCOUT_CONTROL_HOME was pinned used this default.
+        (None, Some(_)) => from_plist("OPENSCOUT_CONTROL_HOME")
+            .or_else(|| Some(home.join(".openscout/control-plane"))),
+        (None, None) => None,
+    };
+    let support = explicit_support
+        .or(installed_support)
+        .unwrap_or_else(|| open_scout_home.join("state"));
+    let control = explicit_control
+        .or(installed_control)
+        .unwrap_or_else(|| support.join("control-plane"));
+    (support, control)
 }
 
 fn launch_agent_path_env() -> String {
@@ -4946,6 +4987,110 @@ mod tests {
             PathBuf::from(
                 "/Users/test/Library/Application Support/OpenScout/runtime/broker-health.sock"
             ),
+        );
+    }
+
+    fn state_paths(env: &[(&str, &str)], plist: Option<&str>) -> (String, String) {
+        let home = PathBuf::from("/Users/test");
+        let open_scout_home = env
+            .iter()
+            .find(|(key, _)| *key == "OPENSCOUT_HOME")
+            .map(|(_, value)| PathBuf::from(value))
+            .unwrap_or_else(|| home.join(".openscout"));
+        let (support, control) = super::resolve_state_paths(
+            &home,
+            &open_scout_home,
+            |key| {
+                env.iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| value.to_string())
+            },
+            plist,
+        );
+        (
+            support.to_string_lossy().to_string(),
+            control.to_string_lossy().to_string(),
+        )
+    }
+
+    fn pair(support: &str, control: &str) -> (String, String) {
+        (support.to_string(), control.to_string())
+    }
+
+    #[test]
+    fn a_new_install_uses_the_unified_state_home() {
+        assert_eq!(
+            state_paths(&[], None),
+            pair(
+                "/Users/test/.openscout/state",
+                "/Users/test/.openscout/state/control-plane"
+            )
+        );
+        assert_eq!(
+            state_paths(&[("OPENSCOUT_HOME", "/srv/scout")], None),
+            pair("/srv/scout/state", "/srv/scout/state/control-plane")
+        );
+    }
+
+    #[test]
+    fn a_restart_without_environment_keeps_the_installed_folders() {
+        let installed = |support: &str, control: &str| {
+            format!(
+                "<key>OPENSCOUT_SUPPORT_DIRECTORY</key><string>{support}</string>\
+<key>OPENSCOUT_CONTROL_HOME</key><string>{control}</string>"
+            )
+        };
+        for (support, control) in [
+            (
+                "/Users/test/.openscout/state",
+                "/Users/test/.openscout/state/control-plane",
+            ),
+            (
+                "/Users/test/Library/Application Support/OpenScout",
+                "/Users/test/.openscout/control-plane",
+            ),
+        ] {
+            assert_eq!(
+                state_paths(&[], Some(&installed(support, control))),
+                pair(support, control)
+            );
+        }
+        // An older plist without a control home kept the old default.
+        assert_eq!(
+            state_paths(
+                &[],
+                Some("<key>OPENSCOUT_SUPPORT_DIRECTORY</key><string>/old</string>")
+            ),
+            pair("/old", "/Users/test/.openscout/control-plane")
+        );
+        // Transient folders are never durable service state.
+        assert_eq!(
+            state_paths(&[], Some(&installed("/tmp/x", "/tmp/x/control-plane"))),
+            pair(
+                "/Users/test/.openscout/state",
+                "/Users/test/.openscout/state/control-plane"
+            )
+        );
+    }
+
+    #[test]
+    fn explicit_folders_outrank_the_installed_ones() {
+        let plist = "<key>OPENSCOUT_SUPPORT_DIRECTORY</key><string>/old</string>\
+<key>OPENSCOUT_CONTROL_HOME</key><string>/old-control</string>";
+        assert_eq!(
+            state_paths(&[("OPENSCOUT_SUPPORT_DIRECTORY", "/new")], Some(plist)),
+            pair("/new", "/new/control-plane")
+        );
+        assert_eq!(
+            state_paths(
+                &[
+                    ("OPENSCOUT_STATE_DIR", "/state"),
+                    ("OPENSCOUT_SUPPORT_DIRECTORY", "/new"),
+                    ("OPENSCOUT_CONTROL_HOME", "/control"),
+                ],
+                Some(plist)
+            ),
+            pair("/state", "/control")
         );
     }
 

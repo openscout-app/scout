@@ -151,7 +151,7 @@ impl ProbeServerOptions {
             .map(PathBuf::from)
             .unwrap_or_else(|| {
                 PathBuf::from(env_nonempty("HOME").unwrap_or_else(|| ".".to_string()))
-                    .join(".openscout/control-plane")
+                    .join(".openscout/state/control-plane")
             });
         Self {
             socket_path,

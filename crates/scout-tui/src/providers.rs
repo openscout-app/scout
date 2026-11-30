@@ -179,16 +179,23 @@ pub(crate) fn web_auth_token() -> Option<String> {
 }
 
 fn web_auth_token_path() -> Option<PathBuf> {
-    if let Ok(support) = env::var("OPENSCOUT_SUPPORT_DIRECTORY") {
-        let trimmed = support.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed).join("runtime/web-auth-token"));
+    for key in ["OPENSCOUT_STATE_DIR", "OPENSCOUT_SUPPORT_DIRECTORY"] {
+        if let Ok(support) = env::var(key) {
+            let trimmed = support.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed).join("runtime/web-auth-token"));
+            }
         }
     }
     let home = env::var("HOME")
         .ok()
-        .filter(|value| !value.trim().is_empty())?;
-    Some(PathBuf::from(home).join("Library/Application Support/OpenScout/runtime/web-auth-token"))
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)?;
+    let unified = home.join(".openscout/state/runtime/web-auth-token");
+    let legacy = home.join("Library/Application Support/OpenScout/runtime/web-auth-token");
+    let written = |path: &PathBuf| std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
+    // The web server last wrote the token that works; a host keeps one folder or the other.
+    Some(if written(&legacy) > written(&unified) { legacy } else { unified })
 }
 
 #[derive(Debug, Deserialize)]
