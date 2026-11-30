@@ -733,7 +733,7 @@ export type MobileInboxItem = {
   /** Discrete answers a declared ask offers; the phone sends one as a reply. */
   options?: string[];
   /** A runtime permission request: what it asks, laid out, and the answers it takes. */
-  permission?: { display?: NativePermissionDisplay; decisions: Array<"approve" | "always" | "deny"> };
+  permission?: { display?: NativePermissionDisplay; alwaysRules?: string[]; decisions: Array<"approve" | "always" | "deny"> };
   /** A known failure cause id; `title` names it and `detail` carries the fix. */
   cause?: string | null;
 };

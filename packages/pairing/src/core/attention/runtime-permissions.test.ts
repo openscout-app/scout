@@ -81,6 +81,16 @@ describe("queryPermissionInboxItems", () => {
     }]);
   });
 
+  test("previews only the matching rules offered with a project decision", async () => {
+    const request = { version: "v", native: { alwaysRules: ["Bash(bun test:*)", null] } };
+    const records = [["once", "deny"], ["once", "project", "deny"]].map((decisions, index) =>
+      permissionRecord(String(index), { permissionRequest: { ...request, decisions } })
+    );
+    const items = await queryPermissionInboxItems({ loadBroker: async () => ({ baseUrl: "http://localhost", snapshot: snapshot(records) }) });
+    expect(items.find(item => item.id === "0")?.permission?.alwaysRules).toBeUndefined();
+    expect(items.find(item => item.id === "1")?.permission?.alwaysRules).toEqual(["Bash(bun test:*)"]);
+  });
+
   test("maps a managed request without a display, naming the agent and its harness", async () => {
     const record = permissionRecord("perm-2", {
       createdById: "agent.scout.main",

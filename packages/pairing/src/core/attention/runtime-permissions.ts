@@ -64,6 +64,7 @@ type OpenPermission = {
   projectRoot: string | null;
   invocationId: string | null;
   decisions: string[];
+  alwaysRules: string[];
   native: { harness: string | null; display: NativePermissionDisplay | undefined; context: AttentionContext | null } | null;
 };
 
@@ -130,6 +131,7 @@ function openPermission(record: CollaborationRecord): OpenPermission | null {
     projectRoot: text(raw.projectRoot) ?? null,
     invocationId: text(raw.invocationId) ?? null,
     decisions: Array.isArray(raw.decisions) ? raw.decisions.filter((d): d is string => typeof d === "string") : [],
+    alwaysRules: Array.isArray(native?.alwaysRules) ? native.alwaysRules.filter((rule): rule is string => typeof rule === "string" && rule.trim().length > 0) : [],
     native: native ? { harness: text(native.harness) ?? null, display: parsePermissionDisplay(native.display), context: parseContext(native.context) } : null,
   };
 }
@@ -185,6 +187,7 @@ function permissionInboxItem(snapshot: ScoutBrokerSnapshot, permission: OpenPerm
     permission: {
       ...(display ? { display } : {}),
       decisions: mobileDecisions(permission.decisions),
+      ...(permission.decisions.includes("project") && permission.alwaysRules.length ? { alwaysRules: permission.alwaysRules } : {}),
     },
   };
 }
