@@ -2,8 +2,8 @@ import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isVercelTeamBoardUrl, validateVercelBoardConnectionConfig, type VercelBoardConnectionConfig, type VercelBoardTransportKind } from "@openscout/protocol";
 
-/** Under `scout/`, so they sit beside a team's own channels on a shared board such as General. */
-export const VERCEL_BOARD_DEFAULT_CHANNELS = ["scout/work", "scout/decisions"];
+/** Default channel on a board. Keep `scout/*` paths strictly opt-in for semantic agent-primitive channels. */
+export const VERCEL_BOARD_DEFAULT_CHANNELS = ["general"];
 export const VERCEL_BOARD_DEFAULT_PROBE_CHANNEL = "scout/probe";
 export const VERCEL_BOARD_PROFILE = "scout";
 
