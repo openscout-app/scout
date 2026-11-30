@@ -343,7 +343,9 @@ validate_channel_baseline() {
     if [[ -z "$baseline" ]]; then
       baseline="$latest"
     elif [[ "$latest" != "$baseline" ]]; then
-      if [[ "$DIRECT_FINAL_PUBLISH" == "1" ]]; then
+      # A local release converges a split baseline only when ship-release.mjs
+      # --converge-latest named this exact version.
+      if [[ "$DIRECT_FINAL_PUBLISH" == "1" || "${SCOUT_NPM_CONVERGE_LATEST:-}" == "$release_version" ]]; then
         skewed_baseline=1
       else
         echo "ERROR: npm latest baseline is split across the public package set: ${PACKAGE_CHANNEL[*]}" >&2
@@ -992,7 +994,14 @@ if [[ "$MODE" == "verify-candidate" ]]; then
 fi
 assert_candidate_unpromoted() {
   [[ "$MODE" == "publish-candidate" ]] || return 0
-  local latest
+  local latest index
+  # npm points latest at a package's first version whatever tag it is published
+  # under, so a candidate cannot hold latest for it.
+  for index in "${!PACKAGE_NAMES[@]}"; do
+    [[ "${PACKAGE_UNPUBLISHED[$index]:-0}" != "1" ]] || {
+      echo "ERROR: a candidate cannot hold latest for the first release of ${PACKAGE_NAMES[$index]}" >&2; exit 1;
+    }
+  done
   for latest in "${PACKAGE_CHANNEL[@]}"; do
     [[ "$latest" != "$release_version" ]] || { echo "ERROR: candidate is already promoted; use the promotion phase to verify completion" >&2; exit 1; }
   done

@@ -68,6 +68,8 @@ function usage() {
     "                         Finalize/promote original retained candidate using newer tooling.",
     "  --local-publish        Publish a stable release from this machine. Use only",
     "                         when the hosted workflow cannot run.",
+    "  --converge-latest      With --local-publish: accept packages whose npm latest",
+    "                         differs, for this version only; the release converges them.",
     "  --release-notes-file <path>",
     "                         Use explicit GitHub release notes.",
     "",
@@ -107,6 +109,7 @@ function parseArgs(argv) {
     receiptSha256: null,
     candidateReceiptSha256: null,
     localPublish: false,
+    convergeLatest: false,
   };
   let target = null;
 
@@ -124,6 +127,7 @@ function parseArgs(argv) {
     }
     if (arg === "--execute") options.execute = true;
     else if (arg === "--local-publish") options.localPublish = true;
+    else if (arg === "--converge-latest") options.convergeLatest = true;
     else if (arg === "--yes") options.yes = true;
     else if (arg === "--phase") options.phase = argv[++index];
     else if (arg.startsWith("--phase=")) options.phase = arg.slice("--phase=".length);
@@ -151,6 +155,9 @@ function parseArgs(argv) {
 
   if (!target) throw new Error("Missing release version target.");
   if (!["release", "candidate", "promote"].includes(options.phase)) throw new Error("--phase must be release, candidate or promote.");
+  if (options.convergeLatest && (!options.localPublish || options.phase !== "release")) {
+    throw new Error("--converge-latest needs --local-publish and the release phase.");
+  }
   if (!["token", "npm-login"].includes(options.auth)) {
     throw new Error("--auth must be token or npm-login.");
   }
@@ -667,7 +674,7 @@ function main() {
 
   if (!options.execute) {
     if (options.localPublish || options.source || options.phase === "promote") {
-      console.log(`\nDry run only. Re-run with --execute --yes${options.localPublish ? " --local-publish" : ""} after review and merge.`);
+      console.log(`\nDry run only. Re-run with --execute --yes${options.localPublish ? " --local-publish" : ""}${options.convergeLatest ? " --converge-latest" : ""} after review and merge.`);
     } else {
       console.log("\nDry run only. Stable releases publish from GitHub Actions for npm provenance; --execute --yes prints the dispatch, and local execution also needs --local-publish.");
     }
@@ -693,6 +700,8 @@ function main() {
   else delete process.env.SCOUT_NPM_LOCAL_PUBLISH;
   if (!options.localPublish && options.phase !== "promote") process.env.SCOUT_NPM_RESUME_ONLY = "1";
   else delete process.env.SCOUT_NPM_RESUME_ONLY;
+  if (options.convergeLatest) process.env.SCOUT_NPM_CONVERGE_LATEST = version;
+  else delete process.env.SCOUT_NPM_CONVERGE_LATEST;
   process.env.SCOUT_NPM_AUTH_MODE = options.auth;
 
   assertCanonicalLocalSource();

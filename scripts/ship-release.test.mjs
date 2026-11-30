@@ -684,6 +684,79 @@ test("a dev release refuses a package npm has never seen", () => {
   } finally { rmSync(fixture, { recursive: true, force: true }); }
 });
 
+// The first local five-package release: runtime and pairing are new, agent-sessions is behind.
+function createFirstLocalSetFixture() {
+  const state = createPublishFixture({ packages: FULL_SET, version: "0.2.99", protocolLatest: "0.2.87", scoutLatest: "0.2.87" });
+  const { fixture, stateDir } = state;
+  writeFileSync(join(stateDir, "agent-sessions-latest"), "0.2.78");
+  for (const key of ["runtime", "pairing"]) rmSync(join(stateDir, `${key}-latest`));
+  // npm points latest at a package's first version whatever tag it is published under.
+  const npm = join(fixture, "fake-bin/npm");
+  const source = readFileSync(npm, "utf8");
+  const hook = '  : > "$state_dir/${key}-exists"\n';
+  assert.ok(source.includes(hook));
+  writeFileSync(npm, source.replace(hook, `${hook}  [[ -f "$state_dir/\${key}-latest" ]] || echo 0.2.99 > "$state_dir/\${key}-latest"\n`));
+  return state;
+}
+const localSetEnv = (fixture, extra = {}) => ({ ...registryEnv(fixture), NPM_TOKEN: "test-only", NPM_DIST_TAG_VERIFY_ATTEMPTS: "1", NPM_DIST_TAG_VERIFY_DELAY_SECONDS: "0", ...extra });
+
+test("a local first five-package release converges a split latest only for its own version", () => {
+  for (const converge of ["", "0.2.98", "1"]) {
+    const { fixture, stateDir } = createFirstLocalSetFixture();
+    try {
+      const result = spawnSync("bash", ["scripts/ship-npm.sh", "--publish-prepared"], { cwd: fixture, encoding: "utf8", env: localSetEnv(fixture, { SCOUT_NPM_CONVERGE_LATEST: converge }) });
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /latest baseline is split/);
+      assert.equal(readFileSync(join(stateDir, "mutations.log"), "utf8"), "");
+    } finally { rmSync(fixture, { recursive: true, force: true }); }
+  }
+  const { fixture, stateDir } = createFirstLocalSetFixture();
+  try {
+    const env = localSetEnv(fixture, { SCOUT_NPM_CONVERGE_LATEST: "0.2.99" });
+    const result = spawnSync("bash", ["scripts/ship-npm.sh", "--publish-prepared"], { cwd: fixture, encoding: "utf8", env });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(readFileSync(join(stateDir, "mutations.log"), "utf8").trim().split("\n").filter((line) => !line.startsWith("remove-stage")), [
+      ...["protocol", "agent-sessions", "runtime", "pairing", "scout"].map((key) => `publish ${key} tag=scout-release-0-2-99`),
+      "promote protocol", "promote agent-sessions", "promote scout",
+    ]);
+    const verified = spawnSync("bash", ["scripts/ship-npm.sh", "--verify-published"], { cwd: fixture, encoding: "utf8", env: localSetEnv(fixture) });
+    assert.equal(verified.status, 0, verified.stderr);
+  } finally { rmSync(fixture, { recursive: true, force: true }); }
+});
+
+test("a converging local release still refuses to roll back a package's latest", () => {
+  const { fixture, stateDir } = createFirstLocalSetFixture();
+  try {
+    writeFileSync(join(stateDir, "agent-sessions-latest"), "0.3.0");
+    const result = spawnSync("bash", ["scripts/ship-npm.sh", "--publish-prepared"], { cwd: fixture, encoding: "utf8", env: localSetEnv(fixture, { SCOUT_NPM_CONVERGE_LATEST: "0.2.99" }) });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /does not advance npm latest 0\.3\.0/);
+    assert.equal(readFileSync(join(stateDir, "mutations.log"), "utf8"), "");
+  } finally { rmSync(fixture, { recursive: true, force: true }); }
+});
+
+test("a candidate refuses the first release of a package before any upload", () => {
+  const { fixture, stateDir } = createFirstLocalSetFixture();
+  try {
+    writeFileSync(join(stateDir, "agent-sessions-latest"), "0.2.87");
+    const result = spawnSync("bash", ["scripts/ship-npm.sh", "--publish-candidate"], { cwd: fixture, encoding: "utf8", env: localSetEnv(fixture) });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /candidate cannot hold latest for the first release of @openscout\/runtime/);
+    assert.equal(readFileSync(join(stateDir, "mutations.log"), "utf8"), "");
+  } finally { rmSync(fixture, { recursive: true, force: true }); }
+});
+
+test("--converge-latest needs --local-publish and the release phase", stableMain, () => {
+  for (const args of [["--converge-latest"], ["--converge-latest", "--local-publish", "--phase", "candidate"]]) {
+    const result = plan(currentVersion, ...args);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /--converge-latest needs --local-publish and the release phase/);
+  }
+  const result = plan(currentVersion, "--local-publish", "--converge-latest");
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /--execute --yes --local-publish --converge-latest/);
+});
+
 test("registry state allows a complete immutable set to finish dist-tag promotion", () => {
   const fixture = createRegistryFixture({
     completeSet: true,
