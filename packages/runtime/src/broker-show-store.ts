@@ -8,6 +8,37 @@ import { execSystemFile } from "./system-probes/exec.js";
 export class ShowError extends Error {
   constructor(message: string, readonly status = 400) { super(message); }
 }
+
+export interface CommitShowInput {
+  path: string;
+  currentDirectory: string;
+  agentId: string;
+  sessionId?: string;
+  harness?: string;
+  title?: string;
+  caption?: string;
+  questions?: string[];
+  packetId?: string;
+  packetIndex?: number;
+}
+
+export interface CommitShowPacketInput {
+  paths: string[];
+  currentDirectory: string;
+  agentId: string;
+  sessionId?: string;
+  harness?: string;
+  title?: string;
+  caption?: string;
+  questions?: string[];
+}
+
+export interface ShowDetail {
+  show: ScoutShow;
+  revisions: ScoutShow[];
+  packet: ScoutShow[];
+}
+
 // Check both lexical and resolved paths: a harmless symlink must not launder a secret.
 export function assertShowPath(path: string): void {
   const parts = resolve(path).toLowerCase().split(/[\\/]/);
@@ -18,18 +49,49 @@ export function assertShowPath(path: string): void {
     throw new ShowError("show_path_forbidden", 403);
   }
 }
+
 async function git(cwd: string, args: string[]): Promise<string> {
   try { return (await execSystemFile("git", args, { cwd, timeoutMs: 2000 })).stdout.trim(); }
   catch { return ""; }
 }
+
 /** The caller's checkout: linked worktrees join their main project root. */
-export async function resolveShowWorkspace(currentDirectory: string): Promise<{ cwd: string; worktree: string; projectRoot: string; branch?: string }> {
+export async function resolveShowWorkspace(currentDirectory: string): Promise<{ cwd: string; worktree: string; projectRoot: string; branch?: string; inGit: boolean }> {
   const cwd = await realpath(currentDirectory);
-  const worktree = await git(cwd, ["rev-parse", "--show-toplevel"]) || cwd;
-  const common = await git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  const top = await git(cwd, ["rev-parse", "--show-toplevel"]);
+  const worktree = top || cwd;
+  const common = top ? await git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]) : "";
   const projectRoot = common ? await realpath(dirname(common)) : worktree;
-  return { cwd, worktree, projectRoot, branch: await git(cwd, ["symbolic-ref", "--short", "HEAD"]) || undefined };
+  return {
+    cwd,
+    worktree,
+    projectRoot,
+    branch: top ? (await git(cwd, ["symbolic-ref", "--short", "HEAD"])) || undefined : undefined,
+    inGit: Boolean(top),
+  };
 }
+
+function normalizeOptionalText(value: string | undefined, max: number, errorCode: string): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length > max) throw new ShowError(errorCode);
+  return trimmed;
+}
+
+function normalizeQuestions(questions: string[] | undefined): string[] | undefined {
+  if (!questions || questions.length === 0) return undefined;
+  const cleaned: string[] = [];
+  for (const raw of questions) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (trimmed.length > SHOW_LIMITS.questionCharacters) throw new ShowError("show_question_too_long");
+    cleaned.push(trimmed);
+  }
+  if (cleaned.length > SHOW_LIMITS.maxQuestions) throw new ShowError("show_too_many_questions");
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
 export class BrokerShowStore {
   private busy = false;
   private listeners = new Set<(record: ScoutShow) => void>();
@@ -60,22 +122,84 @@ export class BrokerShowStore {
     try { return JSON.parse(await readFile(join(this.directory, `${id}.json`), "utf8")); }
     catch { throw new ShowError("show_not_found", 404); }
   }
+  /** Fetch one show with all retained revisions of its item and sibling exhibits of its packet. */
+  async detail(id: string): Promise<ShowDetail> {
+    const show = await this.get(id);
+    const all = await this.records();
+    const revisions = all.filter(r => r.itemId === show.itemId);
+    let packet: ScoutShow[];
+    if (show.packetId) {
+      const siblings = all.filter(r => r.packetId === show.packetId);
+      const latestByItem = new Map<string, ScoutShow>();
+      for (const sibling of siblings) latestByItem.set(sibling.itemId, sibling);
+      packet = [...latestByItem.values()].sort(
+        (a, b) => (a.packetIndex ?? 0) - (b.packetIndex ?? 0) || a.createdAt - b.createdAt,
+      );
+    } else {
+      packet = [show];
+    }
+    return { show, revisions: revisions.length > 0 ? revisions : [show], packet };
+  }
   blobPath(id: string): string { return join(this.directory, `${id}.blob`); }
-  show(input: { path: string; currentDirectory: string; agentId: string; sessionId?: string; harness?: string; caption?: string }): Promise<ScoutShow> {
+  show(input: CommitShowInput): Promise<ScoutShow> {
     if (this.busy) return Promise.reject(new ShowError("show_busy_retry", 409));
     this.busy = true;
     return this.commit(input).finally(() => { this.busy = false; });
   }
-  private async commit(input: { path: string; currentDirectory: string; agentId: string; sessionId?: string; harness?: string; caption?: string }): Promise<ScoutShow> {
+  async showPacket(input: CommitShowPacketInput): Promise<{ show: ScoutShow; shows: ScoutShow[] }> {
+    if (!input.paths.length) throw new ShowError("invalid_show_request");
+    if (input.paths.length > SHOW_LIMITS.maxPacketFiles) throw new ShowError("show_packet_too_large");
+    if (this.busy) throw new ShowError("show_busy_retry", 409);
+    this.busy = true;
+    try {
+      const packetId = input.paths.length > 1 ? randomUUID() : undefined;
+      const shows: ScoutShow[] = [];
+      for (let index = 0; index < input.paths.length; index++) {
+        const record = await this.commit({
+          path: input.paths[index]!,
+          currentDirectory: input.currentDirectory,
+          agentId: input.agentId,
+          sessionId: input.sessionId,
+          harness: input.harness,
+          title: input.title,
+          caption: index === 0 ? input.caption : undefined,
+          questions: index === 0 ? input.questions : undefined,
+          packetId,
+          packetIndex: packetId ? index : undefined,
+        });
+        shows.push(record);
+      }
+      return { show: shows[0]!, shows };
+    } finally {
+      this.busy = false;
+    }
+  }
+  private async commit(input: CommitShowInput): Promise<ScoutShow> {
+    const title = normalizeOptionalText(input.title, SHOW_LIMITS.titleCharacters, "show_title_too_long");
     if (input.caption && input.caption.length > SHOW_LIMITS.captionCharacters) throw new ShowError("show_caption_too_long");
+    const questions = normalizeQuestions(input.questions);
     const lexical = resolve(input.currentDirectory, input.path);
     assertShowPath(lexical);
     const sourcePath = await realpath(lexical);
     assertShowPath(sourcePath);
-    const { worktree, projectRoot, branch } = await resolveShowWorkspace(input.currentDirectory);
+    const callerWorkspace = await resolveShowWorkspace(input.currentDirectory);
     // Only files in the caller's workspace; arbitrary host file disclosure is not this verb.
-    const rel = relative(worktree, sourcePath);
+    const rel = relative(callerWorkspace.worktree, sourcePath);
     if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw new ShowError("show_outside_worktree", 403);
+    // When called from a multi-repo parent folder outside Git, attribute the show to the
+    // containing child Git repo while still keeping containment inside callerWorkspace.worktree.
+    let { worktree, projectRoot, branch } = callerWorkspace;
+    if (!callerWorkspace.inGit) {
+      const targetWorkspace = await resolveShowWorkspace(dirname(sourcePath));
+      if (targetWorkspace.inGit) {
+        const targetRel = relative(callerWorkspace.worktree, targetWorkspace.worktree);
+        if (targetRel !== ".." && !targetRel.startsWith(`..${sep}`) && !isAbsolute(targetRel)) {
+          worktree = targetWorkspace.worktree;
+          projectRoot = targetWorkspace.projectRoot;
+          branch = targetWorkspace.branch;
+        }
+      }
+    }
     const records = await this.records();
     // Recover uncommitted files from interrupted writes. Only this serialized writer owns the directory.
     const live = new Set(records.flatMap(r => [`${r.id}.json`, `${r.id}.blob`]));
@@ -120,9 +244,28 @@ export class BrokerShowStore {
       if (total > this.limits.storeBytes || count > this.limits.records) throw new ShowError("show_store_full_newest_protected", 507);
       const extension = extname(sourcePath).toLowerCase();
       const mediaType = ({ ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".pdf": "application/pdf", ".txt": "text/plain", ".md": "text/markdown", ".html": "text/html", ".svg": "image/svg+xml", ".csv": "text/csv", ".json": "application/json", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation", ".rtf": "application/rtf", ".odt": "application/vnd.oasis.opendocument.text" } as Record<string, string>)[extension] || "application/octet-stream";
-      const record: ScoutShow = { id, itemId, ...(previous ? { supersedes: previous.id } : {}), agentId: input.agentId, sessionId: input.sessionId, harness: input.harness, nodeId: this.nodeId, projectRoot, worktree, branch, sourcePath,
+      const record: ScoutShow = {
+        id,
+        itemId,
+        ...(previous ? { supersedes: previous.id } : {}),
+        agentId: input.agentId,
+        sessionId: input.sessionId,
+        harness: input.harness,
+        nodeId: this.nodeId,
+        projectRoot,
+        worktree,
+        branch,
+        sourcePath,
         kind: mediaType.startsWith("image/") ? "image" : mediaType.startsWith("video/") ? "video" : mediaType.startsWith("text/") || mediaType === "application/pdf" || [".json", ".docx", ".xlsx", ".pptx", ".rtf", ".odt"].includes(extension) ? "document" : "other",
-        mediaType, byteSize, sha256: hash.digest("hex"), caption: input.caption, createdAt: Math.max(Date.now(), (records.at(-1)?.createdAt ?? 0) + 1) };
+        mediaType,
+        byteSize,
+        sha256: hash.digest("hex"),
+        ...(title ? { title } : {}),
+        ...(input.caption !== undefined ? { caption: input.caption } : {}),
+        ...(questions ? { questions } : {}),
+        ...(input.packetId ? { packetId: input.packetId, packetIndex: input.packetIndex ?? 0 } : {}),
+        createdAt: Math.max(Date.now(), (records.at(-1)?.createdAt ?? 0) + 1),
+      };
       // Admission is complete. Evict only superseded versions; every existing latest survives until commit.
       for (const r of victims) { await rm(join(this.directory, `${r.id}.json`), { force: true }); await rm(this.blobPath(r.id), { force: true }); }
       await rename(temporary, this.blobPath(id));

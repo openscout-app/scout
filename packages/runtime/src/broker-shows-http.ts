@@ -1,6 +1,6 @@
 import { open, realpath } from "node:fs/promises";
 import { z } from "zod";
-import { SHOW_LIMITS } from "@openscout/protocol";
+import { buildShowUrl, SHOW_LIMITS } from "@openscout/protocol";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
 import { json, readRequestBody } from "./broker-http-helpers.js";
@@ -8,9 +8,18 @@ import { BrokerShowStore, ShowError } from "./broker-show-store.js";
 import { CallerMismatchError, callerSchema, resolveCallerSession } from "./broker-posts-http.js";
 
 const inputSchema = z.object({
-  path: z.string().min(1).max(4096), caption: z.string().max(SHOW_LIMITS.captionCharacters).optional(),
+  path: z.string().min(1).max(4096).optional(),
+  paths: z.array(z.string().min(1).max(4096)).min(1).max(SHOW_LIMITS.maxPacketFiles).optional(),
+  title: z.string().max(SHOW_LIMITS.titleCharacters).optional(),
+  caption: z.string().max(SHOW_LIMITS.captionCharacters).optional(),
+  questions: z.array(z.string().min(1).max(SHOW_LIMITS.questionCharacters)).max(SHOW_LIMITS.maxQuestions).optional(),
   caller: callerSchema,
-}).strict();
+}).strict().refine(v => Boolean(v.path || v.paths?.length), { message: "path_or_paths_required" });
+
+function resolveShowWebOrigin(deps: ShowHttpDeps): string | undefined {
+  return deps.webOrigin?.() ?? process.env.OPENSCOUT_WEB_URL ?? process.env.SCOUT_WEB_URL;
+}
+
 export function showByteRange(value: string | undefined, size: number): [number, number] | undefined {
   if (value === undefined) return undefined;
   const match = /^bytes=(\d*)-(\d*)$/.exec(value);
@@ -20,8 +29,15 @@ export function showByteRange(value: string | undefined, size: number): [number,
   if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= size || end < start) throw new ShowError("show_range_unsatisfiable", 416);
   return [start, end];
 }
-export type ShowHttpDeps = { store?: BrokerShowStore; snapshot: () => Pick<RuntimeSnapshot, "agents" | "endpoints"> };
+
+export type ShowHttpDeps = {
+  store?: BrokerShowStore;
+  snapshot: () => Pick<RuntimeSnapshot, "agents" | "endpoints">;
+  webOrigin?: () => string | undefined;
+};
+
 let streams = 0;
+
 export async function handleShowRoute(request: RuntimeHttpRequestLike, response: RuntimeHttpResponseLike, url: URL, deps: ShowHttpDeps): Promise<boolean> {
   const method = request.method ?? "GET";
   const create = method === "POST" && url.pathname === "/v1/shows";
@@ -29,7 +45,9 @@ export async function handleShowRoute(request: RuntimeHttpRequestLike, response:
   const capability = method === "GET" && url.pathname === "/v1/shows/capability";
   const events = method === "GET" && url.pathname === "/v1/shows/events";
   const bytesMatch = method === "GET" ? url.pathname.match(/^\/v1\/shows\/([^/]+)\/bytes$/) : null;
-  if (!create && !list && !capability && !events && !bytesMatch) return false;
+  const rawDetailMatch = method === "GET" ? url.pathname.match(/^\/v1\/shows\/([^/]+)$/) : null;
+  const detailMatch = rawDetailMatch && rawDetailMatch[1] !== "capability" && rawDetailMatch[1] !== "events" ? rawDetailMatch : null;
+  if (!create && !list && !capability && !events && !bytesMatch && !detailMatch) return false;
   try {
     const transport = request.transportContext;
     if (!transport || transport.transport === "remote" || transport.peer || transport.guest || transport.scoped) throw new ShowError("show_forbidden", 403);
@@ -38,27 +56,54 @@ export async function handleShowRoute(request: RuntimeHttpRequestLike, response:
     const store = deps.store;
     if (capability) { json(response, 200, { "shows.v1": Boolean(store), ...SHOW_LIMITS }); return true; }
     if (!store) throw new ShowError("shows_unavailable", 503);
+    const webOrigin = resolveShowWebOrigin(deps);
     if (create) {
-      const parsed = inputSchema.safeParse(await readRequestBody(request, { maxBytes: 16_384, requireJsonContentType: true }));
+      const parsed = inputSchema.safeParse(await readRequestBody(request, { maxBytes: 32_768, requireJsonContentType: true }));
       if (!parsed.success) throw new ShowError("invalid_show_request");
-      const { caller, ...input } = parsed.data;
+      const { caller, path, paths, title, caption, questions } = parsed.data;
       let session: ReturnType<typeof resolveCallerSession>;
       try { session = resolveCallerSession(deps.snapshot(), caller, "show"); }
       catch (error) { if (error instanceof CallerMismatchError) { json(response, 409, { error: error.message, detail: error.detail }); return true; } throw error; }
-      json(response, 201, { show: await store.show({ ...input, currentDirectory: caller.currentDirectory, agentId: caller.actorId, sessionId: session.sessionId, harness: session.harness }) });
+      const targetPaths = paths && paths.length > 0 ? paths : [path!];
+      if (targetPaths.length > 1) {
+        const result = await store.showPacket({
+          paths: targetPaths,
+          currentDirectory: caller.currentDirectory,
+          agentId: caller.actorId,
+          sessionId: session.sessionId,
+          harness: session.harness,
+          title,
+          caption,
+          questions,
+        });
+        json(response, 201, { show: result.show, shows: result.shows, url: buildShowUrl(result.show.id, webOrigin) });
+      } else {
+        const show = await store.show({
+          path: targetPaths[0]!,
+          currentDirectory: caller.currentDirectory,
+          agentId: caller.actorId,
+          sessionId: session.sessionId,
+          harness: session.harness,
+          title,
+          caption,
+          questions,
+        });
+        json(response, 201, { show, url: buildShowUrl(show.id, webOrigin) });
+      }
     } else if (list || events) {
       const project = url.searchParams.get("projectRoot");
-      if (!project) throw new ShowError("show_project_root_required");
       const since = Number(url.searchParams.get("since") ?? 0);
       if (!Number.isSafeInteger(since) || since < 0) throw new ShowError("invalid_show_since");
-      if (list) json(response, 200, { shows: await store.list(project, since) });
-      else {
-        const projectRoot = await realpath(project);
+      if (list) {
+        const shows = project ? await store.list(project, since) : await store.listAll(since);
+        json(response, 200, { shows });
+      } else {
+        const projectRoot = project ? await realpath(project) : null;
         if (streams >= 32) throw new ShowError("show_stream_limit", 503);
         response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", "x-accel-buffering": "no" });
         streams++;
         const unsubscribe = store.subscribe(show => {
-          if (show.projectRoot === projectRoot && show.createdAt > since && response.write(`event: show.created\nid: ${show.id}\ndata: ${JSON.stringify(show)}\n\n`) === false) { close(); response.end(); }
+          if ((projectRoot === null || show.projectRoot === projectRoot) && show.createdAt > since && response.write(`event: show.created\nid: ${show.id}\ndata: ${JSON.stringify(show)}\n\n`) === false) { close(); response.end(); }
         });
         const timer = setInterval(() => { if (response.write(": keepalive\n\n") === false) { close(); response.end(); } }, 15_000);
         let closed = false;
@@ -66,6 +111,9 @@ export async function handleShowRoute(request: RuntimeHttpRequestLike, response:
         response.on("close", close); response.on("error", close);
         response.write(": connected; list after connecting to reconcile missed events\n\n");
       }
+    } else if (detailMatch) {
+      const detail = await store.detail(detailMatch[1]!);
+      json(response, 200, { ...detail, url: buildShowUrl(detail.show.id, webOrigin) });
     } else if (bytesMatch) {
       const record = await store.get(bytesMatch[1]!);
       const header = request.headers.range;
