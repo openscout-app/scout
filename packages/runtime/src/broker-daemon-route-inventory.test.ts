@@ -105,6 +105,7 @@ const expectedRouteInventory = [
   "GET /v1/mesh/nodes",
   "GET /v1/mesh/observed-sessions/brief",
   "GET /v1/mesh/observed-sessions/radar",
+  "GET /v1/mesh/observers",
   "GET /v1/mesh/skills",
   "GET /v1/mesh/snapshot",
   "GET /v1/message-reactions",

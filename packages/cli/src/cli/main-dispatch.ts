@@ -80,7 +80,7 @@ async function main() {
       output: input.outputMode === "json" ? "json" : "plain", cwd: context.cwd } }) : undefined;
 
   // Help and diagnostics must not refresh/restart the service they describe.
-  if (dispatchExtension?.api !== 2 && command !== "radar" && command !== "peek" && shouldEnsureBrokerUptodateForCommand(command, commandArgs)) {
+  if (dispatchExtension?.api !== 2 && command !== "radar" && command !== "peek" && command !== "observer" && command !== "observers" && shouldEnsureBrokerUptodateForCommand(command, commandArgs)) {
     await ensureBrokerUptodate({
       checkpointPath: cliMtimeCheckpointPath(),
       debug: brokerUpdateDebugEnabled(context.env),

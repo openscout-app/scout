@@ -63,6 +63,8 @@ export type ScoutCommandName =
   | "extensions"
   | "mesh"
   | "monitor"
+  | "observer"
+  | "observers"
   | "pair"
   | "ps"
   | "providers"
@@ -200,6 +202,9 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./mesh.ts")).runMeshCommand;
     case "monitor":
       return (await import("./monitor.ts")).runMonitorCommand;
+    case "observer":
+    case "observers":
+      return (await import("./observer.ts")).runObserverCommand;
     case "pair":
       return (await import("./pair.ts")).runPairCommand;
     case "ps":

@@ -119,6 +119,10 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   // targets, so control tier (same as session search), never observe or guest.
   "GET /v1/mesh/observed-sessions/brief": "control",
   "GET /v1/mesh/observed-sessions/radar": "control",
+  // Cross-host observer status: read-only view of declarative board/channel
+  // observers managed by the answering host. Carries board URLs/principals,
+  // so control tier, never observe or guest.
+  "GET /v1/mesh/observers": "control",
   "GET /v1/mesh/skills": "control",
   // Cross-machine approvals: control tier AND a per-peer share opt-in on this
   // machine (mesh-approvals.ts) — the tier alone never exposes them.

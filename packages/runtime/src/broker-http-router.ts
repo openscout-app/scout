@@ -1297,6 +1297,12 @@ export function createBrokerHttpRouter(
     json(response, 200, await deps.observerSupervisor.status());
     return;
   }
+  if (method === "GET" && url.pathname === "/v1/mesh/observers") {
+    if (request.transportContext?.guest) { json(response, 403, { error: "forbidden" }); return; }
+    if (!deps.observerSupervisor) { json(response, 503, { error: "observers_unavailable" }); return; }
+    json(response, 200, { nodeId, ...(await deps.observerSupervisor.status()) });
+    return;
+  }
   if (method === "POST" && url.pathname === "/v1/observers/reconcile") {
     if (!deps.observerSupervisor) { json(response, 503, { error: "observers_unavailable" }); return; }
     json(response, 200, await deps.observerSupervisor.reconcileNow());
