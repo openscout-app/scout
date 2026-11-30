@@ -37,6 +37,12 @@ export const SESSION_BRIEF_FULL_READ_MAX_BYTES = 512 * 1024;
 export const SESSION_BRIEF_HEAD_READ_BYTES = 64 * 1024;
 export const SESSION_BRIEF_TAIL_READ_BYTES = 256 * 1024;
 export const SESSION_BRIEF_ACTIVE_WINDOW_MS = 30_000;
+/**
+ * Maximum age of an unclosed tool call before it is treated as abandoned rather
+ * than actively running. Long enough for builds/tests inside one tool call,
+ * short enough that crashed sessions from hours ago never show as `working`.
+ */
+export const SESSION_BRIEF_OPEN_ACTION_WINDOW_MS = 15 * 60_000;
 export const SESSION_BRIEF_GIT_TIMEOUT_MS = 1_500;
 
 const MAX_CONCURRENT_BRIEF_READS = 8;
@@ -1323,6 +1329,8 @@ function projectTranscriptBrief(input: {
 
   const runningActions = [...openActions.values()].filter((act) => !act.awaitingApproval);
   const newestOpenAction = runningActions.at(-1) ?? null;
+  const openActionFresh = newestOpenAction !== null
+    && (lastActivityAt === null || (nowMs - lastActivityAt) < SESSION_BRIEF_OPEN_ACTION_WINDOW_MS);
 
   let state: ObservedSessionActivityState;
   let activeTool: string | null = null;
@@ -1336,7 +1344,7 @@ function projectTranscriptBrief(input: {
       ?? (transcript.attention?.pending?.tool ? redactAndClip(transcript.attention.pending.tool, 64) : null)
       ?? newestOpenAction?.tool
       ?? null;
-  } else if (newestOpenAction) {
+  } else if (openActionFresh) {
     state = "working";
     activeTool = newestOpenAction.tool;
   } else if (lastFatalErrorText !== null || lastStepFailed) {

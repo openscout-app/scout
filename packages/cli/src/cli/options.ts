@@ -1698,6 +1698,7 @@ export function parseMonitorCommandOptions(
 }
 
 export type ScoutRadarCommandOptions = ContextRootOptions & {
+  on?: string;
   project?: string;
   activeOnly: boolean;
   limit?: number;
@@ -1705,6 +1706,7 @@ export type ScoutRadarCommandOptions = ContextRootOptions & {
 };
 
 export type ScoutPeekCommandOptions = ContextRootOptions & {
+  on?: string;
   ref: string;
   harness?: string;
   nodeId?: string;
@@ -1744,7 +1746,8 @@ export function parseRadarCommandOptions(
   defaultCurrentDirectory: string,
 ): ScoutRadarCommandOptions {
   const parsed = parseContextRootPrefix(args, defaultCurrentDirectory);
-  let project: string | undefined;
+  let on: string | undefined;
+  let rawProject: string | undefined;
   let activeOnly = false;
   let limit: number | undefined;
   let json = false;
@@ -1759,15 +1762,36 @@ export function parseRadarCommandOptions(
       json = true;
       continue;
     }
+    if (
+      current === "--on"
+      || current.startsWith("--on=")
+      || current === "--host"
+      || current.startsWith("--host=")
+      || current === "--machine"
+      || current.startsWith("--machine=")
+    ) {
+      const flag = current.startsWith("--host") ? "--host" : current.startsWith("--machine") ? "--machine" : "--on";
+      if (on !== undefined) {
+        throw new ScoutCliError(`${flag} may appear only once`);
+      }
+      const value = parseFlagValue(parsed.args, index, flag);
+      const trimmed = value.value.trim();
+      if (!trimmed || trimmed.startsWith("-")) {
+        missingFlagValue(flag);
+      }
+      on = trimmed;
+      index = value.nextIndex;
+      continue;
+    }
     if (current === "--project" || current.startsWith("--project=")) {
-      if (project !== undefined) {
+      if (rawProject !== undefined) {
         throw new ScoutCliError("--project may appear only once");
       }
       const value = parseFlagValue(parsed.args, index, "--project");
       if (!value.value.trim() || value.value.startsWith("--")) {
         missingFlagValue("--project");
       }
-      project = resolveRadarProjectFilter(value.value, parsed.currentDirectory);
+      rawProject = value.value.trim();
       index = value.nextIndex;
       continue;
     }
@@ -1787,9 +1811,14 @@ export function parseRadarCommandOptions(
     unexpectedArgs("radar", args);
   }
 
+  const project = rawProject !== undefined
+    ? (on !== undefined ? rawProject : resolveRadarProjectFilter(rawProject, parsed.currentDirectory))
+    : undefined;
+
   return {
     currentDirectory: parsed.currentDirectory,
     args: parsed.args,
+    on,
     project,
     activeOnly,
     limit,
@@ -1802,6 +1831,7 @@ export function parsePeekCommandOptions(
   defaultCurrentDirectory: string,
 ): ScoutPeekCommandOptions {
   const parsed = parseContextRootPrefix(args, defaultCurrentDirectory);
+  let on: string | undefined;
   let ref: string | undefined;
   let harness: string | undefined;
   let nodeId: string | undefined;
@@ -1818,6 +1848,27 @@ export function parsePeekCommandOptions(
     }
     if (current === "--json") {
       json = true;
+      continue;
+    }
+    if (
+      current === "--on"
+      || current.startsWith("--on=")
+      || current === "--host"
+      || current.startsWith("--host=")
+      || current === "--machine"
+      || current.startsWith("--machine=")
+    ) {
+      const flag = current.startsWith("--host") ? "--host" : current.startsWith("--machine") ? "--machine" : "--on";
+      if (on !== undefined) {
+        throw new ScoutCliError(`${flag} may appear only once`);
+      }
+      const value = parseFlagValue(parsed.args, index, flag);
+      const trimmed = value.value.trim();
+      if (!trimmed || trimmed.startsWith("-")) {
+        missingFlagValue(flag);
+      }
+      on = trimmed;
+      index = value.nextIndex;
       continue;
     }
     if (current === "--harness" || current.startsWith("--harness=")) {
@@ -1894,6 +1945,7 @@ export function parsePeekCommandOptions(
   return {
     currentDirectory: parsed.currentDirectory,
     args: parsed.args,
+    on,
     ref,
     harness,
     nodeId,

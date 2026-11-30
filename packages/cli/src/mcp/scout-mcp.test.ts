@@ -3257,5 +3257,19 @@ describe("MCP crew role resolution and whoami summary", () => {
     expect((peekResult.content as Array<{ text?: string }>)[0]?.text).toContain(
       "session:  node-1/codex/sess-1 (tlm)",
     );
+
+    const remoteRadarResult = await client.callTool({
+      name: "sessions_radar",
+      arguments: { on: "remote-box", project: "openscout", activeOnly: true },
+    });
+    expect(remoteRadarResult.isError).not.toBe(true);
+    expect(radarCalls[1]).toEqual({ on: "remote-box", project: "openscout", activeOnly: true });
+
+    const remotePeekResult = await client.callTool({
+      name: "session_peek",
+      arguments: { on: "remote-box", ref: "sess-1" },
+    });
+    expect(remotePeekResult.isError).not.toBe(true);
+    expect(briefCalls[1]).toEqual({ on: "remote-box", ref: "sess-1" });
   });
 });

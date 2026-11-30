@@ -62,6 +62,9 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/routines/:id/cancel": "local",
   "GET /v1/worktrees/retirement": "local",
   "POST /v1/worktrees/retirement/sweep": "local",
+  "GET /v1/workspace/status": "local",
+  "GET /v1/workspace/suggestions": "local",
+  "POST /v1/workspace/ingest": "local",
   "GET /v1/feed/work": "local",
   "POST /v1/access/rpc": "scoped",
   "POST /v1/access/policy": "public",
@@ -111,6 +114,11 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   // Cross-host session search: one bounded query over the answering host's
   // own index. Hits carry transcript snippets, so control, not observe.
   "GET /v1/mesh/knowledge/search": "control",
+  // Cross-host live session radar and brief: bounded, redacted summaries over
+  // the answering host's observed sessions. Carries redacted intents and tool
+  // targets, so control tier (same as session search), never observe or guest.
+  "GET /v1/mesh/observed-sessions/brief": "control",
+  "GET /v1/mesh/observed-sessions/radar": "control",
   "GET /v1/mesh/skills": "control",
   // Cross-machine approvals: control tier AND a per-peer share opt-in on this
   // machine (mesh-approvals.ts) — the tier alone never exposes them.

@@ -681,5 +681,78 @@ describe("createSessionRadarRead and HTTP router mounts", () => {
       }
       expect(meshRouteTierFor("GET", pathname.split("?")[0]!)).toBe("local");
     }
+
+    // Mesh control-tier twins allow remote peers and refuse guests.
+    for (const pathname of ["/v1/mesh/observed-sessions/brief?ref=working-1", "/v1/mesh/observed-sessions/radar?limit=2"]) {
+      expect(meshRouteTierFor("GET", pathname.split("?")[0]!)).toBe("control");
+      const remoteRes = new MockResponse();
+      await route({ method: "GET", url: pathname, headers: {}, transportContext: { transport: "remote" } } as never, remoteRes as never);
+      expect(remoteRes.status).toBe(200);
+
+      const guestRes = new MockResponse();
+      await route({ method: "GET", url: pathname, headers: {}, transportContext: { transport: "remote", guest: {} } } as never, guestRes as never);
+      expect(guestRes.status).toBe(403);
+    }
+  });
+
+  test("degrades abandoned unclosed tool calls older than 15m from working to idle", async () => {
+    const dir = join(root, "stale-open-dir");
+    mkdirSync(dir, { recursive: true });
+
+    const stalePath = join(dir, "stale-open.jsonl");
+    writeFileSync(
+      stalePath,
+      [
+        JSON.stringify({
+          type: "user",
+          timestamp: "2026-11-29T00:00:00.000Z",
+          cwd: dir,
+          message: { role: "user", content: "Run the long build." },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          timestamp: "2026-11-29T00:00:05.000Z",
+          message: {
+            role: "assistant",
+            content: [
+              { type: "tool_use", id: "toolu_abandoned", name: "Bash", input: { command: "bun test" } },
+            ],
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const cached = makeCache([
+      transcriptEntry({
+        source: "claude",
+        sessionId: "stale-open-1",
+        transcriptPath: stalePath,
+        cwd: dir,
+        mtimeMs: Date.parse("2026-11-29T00:00:05.000Z"),
+      }),
+    ]);
+
+    const briefRead = createSessionBriefRead({
+      nodeId: "node-1",
+      now: () => Date.parse("2026-11-29T10:00:00.000Z"),
+      readCache: () => cached,
+      readWorkspaceFootprint: async () => ({
+        available: false,
+        repoRoot: null,
+        repoName: null,
+        branch: null,
+        headCommit: null,
+        dirtyFiles: [],
+        changedCount: 0,
+        ahead: null,
+        behind: null,
+      }),
+    });
+
+    const res = await briefRead(new URL("http://local/v1/observed-sessions/brief?ref=stale-open-1"));
+    expect(res.status).toBe(200);
+    const brief = res.body as ObservedSessionBrief;
+    expect(brief.activity.state).toBe("idle");
+    expect(brief.activity.activeTool).toBeNull();
   });
 });

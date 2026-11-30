@@ -103,6 +103,8 @@ const expectedRouteInventory = [
   "GET /v1/mesh/knowledge/search",
   "GET /v1/mesh/node-state",
   "GET /v1/mesh/nodes",
+  "GET /v1/mesh/observed-sessions/brief",
+  "GET /v1/mesh/observed-sessions/radar",
   "GET /v1/mesh/skills",
   "GET /v1/mesh/snapshot",
   "GET /v1/message-reactions",
@@ -157,6 +159,8 @@ const expectedRouteInventory = [
   "GET /v1/work/board",
   "GET /v1/work/lifecycles",
   "GET /v1/work/moves",
+  "GET /v1/workspace/status",
+  "GET /v1/workspace/suggestions",
   "GET /v1/worktrees/retirement",
   "OPTIONS /v1/web/restart",
   "OPTIONS /v1/web/start",
@@ -321,6 +325,7 @@ const expectedRouteInventory = [
   "POST /v1/work/move",
   "POST /v1/work/retry",
   "POST /v1/work/review",
+  "POST /v1/workspace/ingest",
   "POST /v1/worktrees/retirement/sweep",
 ];
 

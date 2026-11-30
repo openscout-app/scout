@@ -23,7 +23,7 @@ import type { AgentEndpoint, FlightRecord } from "@openscout/protocol";
 import type { RuntimeRegistrySnapshot } from "./registry.js";
 import { projectHomeAgents } from "./broker-home-service.js";
 import { isWorkingFlightState } from "./broker-local-invocation-helpers.js";
-import { isStaleLocalEndpoint } from "./broker-endpoint-selection.js";
+import { isEndpointOnlineState, isStaleLocalEndpoint } from "./broker-endpoint-selection.js";
 import { runtimeSessionAddressForEndpoint } from "./runtime-session-address.js";
 
 /** Bounded roster: enough to show what a machine is doing, never its whole registry. */
@@ -192,10 +192,11 @@ export function readMeshNodeState(deps: MeshNodeStateDeps, query: MeshNodeStateQ
   // behind a window of finished work. Rank before the cap: live first, then
   // most recent.
   const sessions = nodeSessions.filter((endpoint) => {
+    if (!isLiveSessionEndpoint(snapshot, endpoint)) return false;
     if (ownAgentIds.has(endpoint.agentId)) return true;
     // Fresh Scout work is cardless. Its endpoint is the local authority;
     // absence from the home-screen agent roster must not erase the session.
-    if (snapshot.agents[endpoint.agentId] || isStaleLocalEndpoint(snapshot, endpoint)) return false;
+    if (snapshot.agents[endpoint.agentId]) return false;
     return (!query.agentId || endpoint.agentId === query.agentId)
       && (!query.projectRoot || endpoint.projectRoot === query.projectRoot);
   });
@@ -204,7 +205,7 @@ export function readMeshNodeState(deps: MeshNodeStateDeps, query: MeshNodeStateQ
     .filter((flight) => workTargetIds.has(flight.targetAgentId))
     .sort((a, b) => flightRank(b) - flightRank(a));
 
-  const projects = projectList(snapshot, own.map((agent) => agent.id), sessions);
+  const projects = projectList(snapshot, own.map((agent) => agent.id), sessions, nodeSessions);
   const projectLimit = deps.projectLimit ?? MESH_NODE_STATE_PROJECT_LIMIT;
 
   return {
@@ -224,7 +225,7 @@ export function readMeshNodeState(deps: MeshNodeStateDeps, query: MeshNodeStateQ
       // The repo an agent belongs to, never a pane's working directory: the
       // home projection falls back to `endpoint.cwd`, and this route promises
       // not to carry that.
-      projectRoot: repoRoot(snapshot, agent.id, sessions),
+      projectRoot: repoRoot(snapshot, agent.id, nodeSessions),
       state: agent.state,
       statusLabel: agent.statusLabel,
       lastSeenAt: agent.lastSeenAt,
@@ -269,6 +270,16 @@ export function readMeshNodeState(deps: MeshNodeStateDeps, query: MeshNodeStateQ
 }
 
 /**
+ * Only genuinely online, non-stale endpoints count as live sessions.
+ * Offline/stopped/failed/superseded historical endpoints stay out of
+ * `sessions` and `projects[].liveSessions` so a quiet machine never
+ * reports hundreds of dead registrations as "live sessions".
+ */
+function isLiveSessionEndpoint(snapshot: RuntimeRegistrySnapshot, endpoint: AgentEndpoint): boolean {
+  return isEndpointOnlineState(endpoint.state) && !isStaleLocalEndpoint(snapshot, endpoint);
+}
+
+/**
  * One row per repo root, ranked by live sessions then agent count then name.
  * Built from declared repo roots only (agent metadata, session projectRoot),
  * never a pane's cwd — the same promise the roster makes.
@@ -277,6 +288,7 @@ function projectList(
   snapshot: RuntimeRegistrySnapshot,
   agentIds: readonly string[],
   sessions: readonly AgentEndpoint[],
+  allNodeSessions: readonly AgentEndpoint[],
 ): MeshNodeStateProject[] {
   const rows = new Map<string, MeshNodeStateProject>();
   const row = (root: string) => {
@@ -288,11 +300,11 @@ function projectList(
     return existing;
   };
   for (const agentId of agentIds) {
-    const root = repoRoot(snapshot, agentId, sessions);
+    const root = repoRoot(snapshot, agentId, allNodeSessions);
     if (root) row(root).agents += 1;
   }
   for (const endpoint of sessions) {
-    if (endpoint.projectRoot && !isStaleLocalEndpoint(snapshot, endpoint)) row(endpoint.projectRoot).liveSessions += 1;
+    if (endpoint.projectRoot && isLiveSessionEndpoint(snapshot, endpoint)) row(endpoint.projectRoot).liveSessions += 1;
   }
   return [...rows.values()].sort((a, b) =>
     b.liveSessions - a.liveSessions || b.agents - a.agents || a.name.localeCompare(b.name));

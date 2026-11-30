@@ -3094,6 +3094,18 @@ export function createBrokerHttpRouter(
     const result = await readSessionRadar(url); json(response, result.status, result.body); return;
   }
 
+  // Cross-host live session radar and brief (control tier): bounded, redacted
+  // summaries over this host's observed sessions. Guests never reach them.
+  if (method === "GET" && url.pathname === "/v1/mesh/observed-sessions/brief") {
+    if (request.transportContext?.guest) { json(response, 403, { error: "forbidden" }); return; }
+    const result = await readSessionBrief(url); json(response, result.status, result.body); return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/mesh/observed-sessions/radar") {
+    if (request.transportContext?.guest) { json(response, 403, { error: "forbidden" }); return; }
+    const result = await readSessionRadar(url); json(response, result.status, result.body); return;
+  }
+
   if (method === "GET" && (url.pathname === "/v1/observed-sessions" || url.pathname === "/v1/observed-sessions/resolve")) {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest) { json(response, 403, { error: "forbidden" }); return; }
     const result = readObservedSessions({ nodeId, readCache: deps.readObservedSessionCache,
