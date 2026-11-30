@@ -10,6 +10,7 @@ import type {
 
 import { renderMeshFix } from "../../lib/core/mesh/overview.ts";
 import { ALL_HOSTS_RADAR_DEFAULT_LIMIT, describePartialRadarSources } from "../../lib/core/mesh/session-brief.ts";
+import { stripTerminalControls } from "../../lib/ui/terminal/plain.ts";
 import { defaultScoutContextDirectory, type ScoutCommandContext } from "../context.ts";
 import { parseAskCommandOptions, parseRadarCommandOptions, type ScoutRadarCommandOptions } from "../options.ts";
 import { resolveScoutBrokerUrl, waitForScoutFlight } from "../../lib/core/broker/service.ts";
@@ -363,9 +364,10 @@ async function writeRadar<T>(
   context: ScoutCommandContext,
   options: ScoutRadarCommandOptions,
   radar: T,
-  render: (value: T) => string,
+  renderFacts: (value: T) => string,
   interpreter: RadarInterpreter,
 ): Promise<void> {
+  const render = (value: T) => stripTerminalControls(renderFacts(value));
   const json = options.json || context.output.mode === "json";
   if (!json) context.output.writeValue(radar, render);
   if (!options.interpret) {
@@ -381,7 +383,7 @@ async function writeRadar<T>(
     if (context.output.mode === "json") context.output.writeValue(value, () => "");
     else context.output.writeText(JSON.stringify(value, null, 2));
   } else {
-    context.output.writeText(`\n${renderRadarInterpretation(interpretation)}`);
+    context.output.writeText(stripTerminalControls(`\n${renderRadarInterpretation(interpretation)}`));
   }
   if (interpretation.state === "failed") process.exitCode = 1;
 }

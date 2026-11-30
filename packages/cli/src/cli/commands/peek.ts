@@ -5,6 +5,7 @@ import type {
   ObservedSessionWatchCondition,
 } from "@openscout/protocol";
 
+import { stripTerminalControls } from "../../lib/ui/terminal/plain.ts";
 import { defaultScoutContextDirectory, type ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { parsePeekCommandOptions } from "../options.ts";
@@ -182,7 +183,7 @@ export async function runPeekCommand(
       context.output.writeText(JSON.stringify(brief, null, 2));
       return;
     }
-    context.output.writeValue(brief, renderObservedSessionBrief);
+    context.output.writeValue(brief, (value) => stripTerminalControls(renderObservedSessionBrief(value)));
   };
 
   const baseline = await readBrief(context, {

@@ -76,12 +76,13 @@ function controlGrantFix(): ScoutMeshFix {
 /** Says which trusted keys collide. Either may be live: two machines can share one stale address. */
 function conflictFix(url: string, nodes: NodeDefinition[], peers: readonly TrustedPeerRecord[]): ScoutMeshFix {
   const claims = new Set(nodes.filter((node) => httpMeshUrlsForNode(node).some((claimed) => bare(claimed) === bare(url))).map((node) => node.id));
+  const claimants = new Set(peers.flatMap((peer) => peer.nodeId && claims.has(peer.nodeId) ? [peer.nodeId] : []));
   const named = [...new Set(peers
     .filter((peer) => peer.nodeId && claims.has(peer.nodeId))
-    .map((peer) => plainText(`${peer.label || peer.nodeId} ${peer.keyId.slice(0, 8)}`)))];
+    .map((peer) => `${plainText(peer.label || peer.nodeId || "")} ${plainText(peer.keyId.slice(0, 8))}`))];
   return {
-    cause: claims.size > 1
-      ? `${claims.size} machines this one trusts claim ${plainText(url)}: ${named.join(", ")}; one address is stale, so compare keys before revoking any`
+    cause: claimants.size > 1
+      ? `${claimants.size} machines this one trusts claim ${plainText(url)}: ${named.join(", ")}; one address is stale, so compare keys before revoking any`
       : `this machine trusts ${named.length} keys for ${plainText(url)}: ${named.join(", ")}; compare with its own card, and revoke a key only if that machine replaced it`,
     next: "scout mesh peers",
     then: "scout mesh card",
@@ -94,7 +95,7 @@ function bare(url: string): string {
 }
 
 function plainText(text: string): string {
-  return text.replace(/[^\x20-\x7e]/g, "?").slice(0, 120);
+  return text.replace(/[^\x20-\x7e]|`/g, "?").slice(0, 80);
 }
 
 /** Two keys that claim one machine stop every send before it leaves this host. */

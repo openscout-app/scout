@@ -666,7 +666,8 @@ describe("cross-machine all-hosts session radar", () => {
     const peer = makeNode("peer-node", "peer-a", "https://peer-a:43110");
     const good = makeRow(peer.id, "ok");
     const bad: unknown[] = [null, {}, makeRow("another-node", "x"), { ...good, links: [null] }, { ...good, activity: null },
-      { ...good, activity: { ...good.activity, lastActivityAt: "now" } }, { ...good, agentNickname: 4 }, { ...good, files: [1] }];
+      { ...good, activity: { ...good.activity, lastActivityAt: "now" } }, { ...good, agentNickname: 4 }, { ...good, files: [1] },
+      { ...good, title: undefined }, { ...good, links: [{ kind: "future", id: "x" }] }, { ...good, activity: { ...good.activity, state: "future" } }];
     for (const row of bad) {
       const fleet = await readObservedSessionRadarAllHosts(new URLSearchParams(), {
         inventory: { localNode: local, knownNodes: { [peer.id]: peer } },
@@ -677,6 +678,17 @@ describe("cross-machine all-hosts session radar", () => {
       expect(fleet.machines.find((machine) => machine.local)).toMatchObject({ status: "ok", returned: 1 });
       expect(fleet.cantSee).toMatchObject([{ host: "peer-a", why: expect.stringContaining("malformed session") }]);
     }
+    const envelopes: object[] = [{ availability: "partial", sources: [null] }, { availability: "partial", sources: {} }, { availability: "unavailable", sources: null },
+      { availability: "future" }, { totalMatched: "1" }, { truncated: 1 }, { scannedAt: "now" }];
+    for (const envelope of envelopes) {
+      const fleet = await readObservedSessionRadarAllHosts(new URLSearchParams(), {
+        inventory: { localNode: local, knownNodes: { [peer.id]: peer } },
+        trustedPeers: [makeKey(peer.id, "a")],
+        readLocalRadar: async () => sampleRadar(local.id),
+        peerFetch: async () => Response.json({ ...sampleRadar(peer.id), ...envelope }),
+      });
+      expect(fleet.cantSee).toMatchObject([{ host: "peer-a", why: expect.stringContaining("malformed") }]);
+    }
   });
 
   test("a folder that only means something here is refused across all hosts", async () => {
@@ -686,5 +698,17 @@ describe("cross-machine all-hosts session radar", () => {
     });
     for (const project of [".", "..", "./app", "~", "~/app"]) await expect(read(project)).rejects.toThrow("names a folder on this machine");
     for (const project of ["app", ".github", "/work/app"]) expect((await read(project)).cantSee).toEqual([]);
+  });
+
+  test("a peer's error text carries no terminal escapes", async () => {
+    const local = makeNode("local-node", "local-box", "http://127.0.0.1:43110");
+    const peer = makeNode("peer-node", "peer-a", "https://peer-a:43110");
+    const fleet = await readObservedSessionRadarAllHosts(new URLSearchParams(), {
+      inventory: { localNode: local, knownNodes: { [peer.id]: peer } },
+      trustedPeers: [makeKey(peer.id, "a")],
+      readLocalRadar: async () => sampleRadar(local.id),
+      peerFetch: async () => Response.json({ detail: "\x1b[2J\x9bboom" }, { status: 500 }),
+    });
+    expect(fleet.cantSee[0]!.why).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
   });
 });
