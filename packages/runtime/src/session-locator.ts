@@ -186,7 +186,7 @@ function extractClaudeMeta(path: string, mirror: boolean): { ids: string[]; cwd?
   // Claude stores under ~/.claude/projects/<slug>/<id>.jsonl — slug encodes cwd.
   const parent = basename(resolve(path, ".."));
   if (!mirror && parent.startsWith("-")) {
-    // e.g. -Users-art-dev-openscout → /Users/art/dev/openscout (best-effort)
+    // e.g. -Users-me-dev-project → /Users/me/dev/project (best-effort)
     const guessed = parent.replace(/^-/, "/").replace(/-/g, "/");
     if (guessed.startsWith("/") && guessed.length > 1 && pathIsDirectory(guessed)) {
       cwd = cwd ?? guessed;
