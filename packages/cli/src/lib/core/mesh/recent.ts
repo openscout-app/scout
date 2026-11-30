@@ -1,3 +1,4 @@
+import { redactDiagnosticText } from "@openscout/runtime/diagnostic-report";
 import {
   isDormantMeshNode,
   visibleMeshNodes,
@@ -219,7 +220,8 @@ export async function readMeshPeerJson<T>(
           const detail = options.errorDetail
             ? await response.json().then((body) => (body as { detail?: unknown })?.detail ?? (body as { error?: unknown })?.error).catch(() => null)
             : await response.body?.cancel();
-          const reason = typeof detail === "string" && detail ? detail.slice(0, 200) : null;
+          // Redacted before it is cut, so no part of a token survives the cut.
+          const reason = typeof detail === "string" && detail ? redactDiagnosticText(detail).slice(0, 200) : null;
           throw new MeshPeerHttpError(
             `${label} HTTP ${response.status}${response.status === 403 || response.status === 404 ? " (denied or unsupported)" : ""}${reason ? `: ${reason}` : ""}`,
             response.status,

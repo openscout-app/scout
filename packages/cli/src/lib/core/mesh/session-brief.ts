@@ -16,6 +16,7 @@ import {
   type TrustedPeerRecord,
 } from "@openscout/protocol";
 import { visibleMeshNodes } from "@openscout/runtime/mesh";
+import { redactDiagnosticText } from "@openscout/runtime/diagnostic-report";
 import { createMeshPeerFetch, isMeshPeerTrustError, trustedMeshPeerForBrokerUrl } from "@openscout/runtime/mesh-peer-client";
 
 import { checkAskAccess, diagnoseLocalTrust, diagnoseRefusal } from "./access.ts";
@@ -75,6 +76,12 @@ function resolveSingleMachine(nodes: readonly NodeDefinition[], reference: strin
   );
 }
 
+/** A peer's error text reaches the screen and an interpreter's prompt: one line, no secrets, redacted before it is cut. */
+function peerErrorText(error: unknown): string {
+  const text = stripTerminalControls(error instanceof Error ? error.message : String(error));
+  return redactDiagnosticText(text).replace(/\s+/g, " ").trim().slice(0, 240);
+}
+
 function formatPeerError(node: NodeDefinition, _label: string, timeoutMs: number, error: unknown): Error {
   if (error instanceof MeshPeerHttpError) {
     const refusal = diagnoseRefusal(error);
@@ -83,7 +90,7 @@ function formatPeerError(node: NodeDefinition, _label: string, timeoutMs: number
     }
   }
   const reported = isTimeoutError(error) ? new Error(`no answer in ${timeoutMs / 1_000}s`) : error;
-  const message = stripTerminalControls(reported instanceof Error ? reported.message : String(reported)).replace(/\s+/g, " ").slice(0, 240);
+  const message = peerErrorText(reported);
   const hint = error instanceof MeshPeerHttpError && (error.status === 401 || error.status === 403)
     ? " Next: `scout mesh doctor`."
     : "";
@@ -277,7 +284,7 @@ export type FleetMachineRadarOutcome = {
 
 function cleanErrorMessage(error: unknown, timeoutMs: number): string {
   const reported = isTimeoutError(error) ? new Error(`no answer in ${timeoutMs / 1_000}s`) : error;
-  return stripTerminalControls(reported instanceof Error ? reported.message : String(reported)).replace(/\s+/g, " ").trim().slice(0, 240);
+  return peerErrorText(reported);
 }
 
 function sessionLookupKey(nodeId: string, harness: string, nativeSessionId: string): string {

@@ -175,19 +175,19 @@ export function renderObservedSessionRadar(radar: ObservedSessionRadar): string 
 }
 
 function formatHostLabel(host: string, local: boolean): string {
-  return local ? `${host} (this machine)` : host;
+  const name = oneLine(host, 80);
+  return local ? `${name} (this machine)` : name;
 }
 
 function formatFleetRepo(session: Pick<ObservedSessionFleetSession, "repoName" | "branch" | "cwd">): string {
   const repo = session.repoName ?? (session.cwd ? basename(session.cwd) : null);
   if (!repo && !session.branch) return "-";
-  if (repo && session.branch) return `${repo}@${session.branch}`;
-  return repo ?? session.branch ?? "-";
+  return oneLine(repo && session.branch ? `${repo}@${session.branch}` : repo ?? session.branch, 120);
 }
 
 function formatFleetFiles(session: ObservedSessionFleetSession): string {
   if (session.files.length > 0) {
-    const shown = session.files.slice(0, 5);
+    const shown = session.files.slice(0, 5).map((file) => oneLine(file, 160));
     const total = Math.max(session.files.length, session.changedFileCount);
     const extra = total - shown.length;
     return `${shown.join(", ")}${extra > 0 ? ` (+${extra} more)` : ""}`;
@@ -219,7 +219,7 @@ function renderFinishedGroup(group: ObservedSessionFleetFinishedGroup): string[]
     const repo = formatFleetRepo(s);
     const repoPart = repo !== "-" ? ` · ${repo}` : "";
     lines.push(
-      `  ${formatHostLabel(s.host, s.local)} · ${oneLine(s.handle, 36)} (${s.identity.harness})${repoPart} · ${formatFleetFinishedSummary(s)}`,
+      `  ${formatHostLabel(s.host, s.local)} · ${oneLine(s.handle, 36)} (${oneLine(s.identity.harness, 40)})${repoPart} · ${formatFleetFinishedSummary(s)}`,
     );
   } else if (group.parent) {
     const p = group.parent;
@@ -227,12 +227,12 @@ function renderFinishedGroup(group: ObservedSessionFleetFinishedGroup): string[]
     const repoPart = repo !== "-" ? ` · ${repo}` : "";
     const stateNote = p.state === "unseen" ? "outside scan" : p.state;
     lines.push(
-      `  ${formatHostLabel(p.host, p.local)} · parent ${oneLine(p.handle, 36)} (${p.harness}, ${stateNote})${repoPart}`,
+      `  ${formatHostLabel(p.host, p.local)} · parent ${oneLine(p.handle, 36)} (${oneLine(p.harness, 40)}, ${stateNote})${repoPart}`,
     );
   }
   for (const sub of group.subagents) {
     lines.push(
-      `    ↳ ${oneLine(sub.handle, 36)} (${sub.identity.harness}) · ${formatFleetFinishedSummary(sub)}`,
+      `    ↳ ${oneLine(sub.handle, 36)} (${oneLine(sub.identity.harness, 40)}) · ${formatFleetFinishedSummary(sub)}`,
     );
   }
   return lines;
@@ -250,7 +250,7 @@ export function renderObservedSessionFleetRadar(fleet: ObservedSessionFleetRadar
       const age = formatCompactAgeSeconds(s.activity.ageSeconds);
       const parts = [
         formatHostLabel(s.host, s.local),
-        `${oneLine(s.handle, 36)} (${s.identity.harness})`,
+        `${oneLine(s.handle, 36)} (${oneLine(s.identity.harness, 40)})`,
         ...(repo !== "-" ? [repo] : []),
         ...(age ? [age] : []),
         ...(s.parentSessionId ? [`subagent of ${oneLine(s.parentSessionId, 28)}`] : []),
@@ -269,9 +269,9 @@ export function renderObservedSessionFleetRadar(fleet: ObservedSessionFleetRadar
       const age = formatCompactAgeSeconds(s.activity.ageSeconds);
       const parts = [
         formatHostLabel(s.host, s.local),
-        `${oneLine(s.handle, 36)} (${s.identity.harness})`,
+        `${oneLine(s.handle, 36)} (${oneLine(s.identity.harness, 40)})`,
         ...(age ? [age] : []),
-        ...(s.activity.activeTool ? [`tool ${s.activity.activeTool}`] : []),
+        ...(s.activity.activeTool ? [`tool ${oneLine(s.activity.activeTool, 60)}`] : []),
         ...(s.parentSessionId ? [`subagent of ${oneLine(s.parentSessionId, 28)}`] : []),
       ];
       lines.push(`  ${parts.join(" · ")}`);
@@ -302,7 +302,7 @@ export function renderObservedSessionFleetRadar(fleet: ObservedSessionFleetRadar
     const lines = [`Can't see (${fleet.cantSee.length}):`];
     for (const item of fleet.cantSee) {
       const fixText = renderMeshFix({ next: item.fix, fixOn: item.fixOn, then: item.then });
-      lines.push(`  ${formatHostLabel(item.host, item.local)}: ${item.why} · fix: ${fixText}`);
+      lines.push(`  ${formatHostLabel(item.host, item.local)}: ${oneLine(item.why, 400)} · fix: ${fixText}`);
     }
     sections.push(lines.join("\n"));
   }

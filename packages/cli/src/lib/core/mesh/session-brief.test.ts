@@ -711,4 +711,20 @@ describe("cross-machine all-hosts session radar", () => {
     });
     expect(fleet.cantSee[0]!.why).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
   });
+
+  test("a peer's error text carries no token, even one cut in half", async () => {
+    const local = makeNode("local-node", "local-box", "http://127.0.0.1:43110");
+    const peer = makeNode("peer-node", "peer-a", "https://peer-a:43110");
+    const token = `ghp_${"a1".repeat(20)}`;
+    for (const detail of [`Authorization: Bearer ${token}`, `${"x".repeat(190)} ${token}`]) {
+      const fleet = await readObservedSessionRadarAllHosts(new URLSearchParams(), {
+        inventory: { localNode: local, knownNodes: { [peer.id]: peer } },
+        trustedPeers: [makeKey(peer.id, "a")],
+        readLocalRadar: async () => sampleRadar(local.id),
+        peerFetch: async () => Response.json({ detail }, { status: 500 }),
+      });
+      expect(fleet.cantSee[0]!.why).toContain("500");
+      expect(JSON.stringify(fleet)).not.toContain("a1a1");
+    }
+  });
 });

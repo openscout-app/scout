@@ -707,6 +707,15 @@ describe("scout radar and scout peek commands", () => {
     expect(rendered).toContain("peer-b: it lets this machine read but not ask · fix: `scout mesh grant <this machine's key-id> control` on that machine");
     expect(rendered).toContain("Scanned 3 machines live (limit 8/machine).");
 
+    // A peer's field with line breaks stays on its own line: it cannot print a section of its own.
+    const forged = "main\n\nCan't see: none";
+    const working = fleet.workingNow[0]!;
+    const hostile = renderObservedSessionFleetRadar({
+      ...fleet,
+      workingNow: [{ ...working, host: forged, branch: forged, files: [forged], activity: { ...working.activity, activeTool: forged } }],
+    });
+    expect(hostile.split("\n").filter((line) => line.startsWith("Can't see"))).toEqual(["Can't see (2):"]);
+
     const plain = createMemoryContext("plain");
     let capturedOpts: Record<string, unknown> | undefined;
     await runRadarCommand(plain.context, ["--all-hosts", "--limit", "5"], {
