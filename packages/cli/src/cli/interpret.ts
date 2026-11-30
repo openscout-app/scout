@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+import { stripTerminalControls } from "../lib/ui/terminal/plain.ts";
 import { resolveScoutBrokerUrl, waitForScoutFlight } from "../lib/core/broker/service.ts";
 import { runAskWithOptions } from "./commands/ask.ts";
 import { defaultScoutContextDirectory, type ScoutCommandContext } from "./context.ts";
@@ -139,7 +140,7 @@ export async function writeFacts<T>(
     else context.output.writeText(JSON.stringify(value, null, 2));
   };
 
-  if (!json) context.output.writeValue(facts, input.render);
+  if (!json) context.output.writeValue(facts, (value) => stripTerminalControls(input.render(value)));
   if (!options.interpret) {
     if (json) writeJson(facts);
     return;
@@ -154,6 +155,6 @@ export async function writeFacts<T>(
       target, question, subject: input.subject, facts, runtime: options.runtime,
     });
   if (json) writeJson({ facts, interpretation });
-  else context.output.writeText(`\n${renderInterpretation(interpretation)}`);
+  else context.output.writeText(stripTerminalControls(`\n${renderInterpretation(interpretation)}`));
   if (interpretation.state === "failed") process.exitCode = 1;
 }

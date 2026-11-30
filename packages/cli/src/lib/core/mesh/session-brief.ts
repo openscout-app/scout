@@ -19,6 +19,7 @@ import { visibleMeshNodes } from "@openscout/runtime/mesh";
 import { createMeshPeerFetch, isMeshPeerTrustError, trustedMeshPeerForBrokerUrl } from "@openscout/runtime/mesh-peer-client";
 
 import { checkAskAccess, diagnoseLocalTrust, diagnoseRefusal } from "./access.ts";
+import { stripTerminalControls } from "../../ui/terminal/plain.ts";
 import { resolveScoutMachines } from "./machine-selector.ts";
 import { loadTrustedPeers, renderMeshFix } from "./overview.ts";
 import {
@@ -82,7 +83,7 @@ function formatPeerError(node: NodeDefinition, _label: string, timeoutMs: number
     }
   }
   const reported = isTimeoutError(error) ? new Error(`no answer in ${timeoutMs / 1_000}s`) : error;
-  const message = (reported instanceof Error ? reported.message : String(reported)).replace(/\s+/g, " ").slice(0, 240);
+  const message = stripTerminalControls(reported instanceof Error ? reported.message : String(reported)).replace(/\s+/g, " ").slice(0, 240);
   const hint = error instanceof MeshPeerHttpError && (error.status === 401 || error.status === 403)
     ? " Next: `scout mesh doctor`."
     : "";
@@ -121,27 +122,41 @@ function requireRadarResult(value: unknown, expectedNodeId: string): ObservedSes
   if (result.nodeId !== expectedNodeId) {
     throw new Error(`session radar identity mismatch: expected ${expectedNodeId}, received ${String(result.nodeId)}`);
   }
-  // A peer's answer is data from another machine: one bad row makes that machine unreadable, not the fleet.
+  // A peer's answer is data from another machine: a part we can't read makes that machine unreadable, not the fleet.
+  const count = (field: unknown) => typeof field === "number";
+  if (!HOST_AVAILABILITY.has(result.availability) || !count(result.totalMatched) || typeof result.truncated !== "boolean"
+    || !(result.scannedAt === null || count(result.scannedAt))
+    || !(result.sources === undefined || (Array.isArray(result.sources) && result.sources.every((source) =>
+      typeof source?.harness === "string" && SOURCE_AVAILABILITY.has(source.availability) && SOURCE_AVAILABILITY.has(source.processes))))) {
+    throw new Error("session radar response is malformed or from a newer Scout");
+  }
   if (!result.sessions.every((row) => isRadarRow(row, expectedNodeId))) {
-    throw new Error("session radar response has a malformed session");
+    throw new Error("session radar response has a malformed session, or one from a newer Scout");
   }
   return result;
 }
 
+const SOURCE_AVAILABILITY: ReadonlySet<unknown> = new Set(["not_scanned", "available", "unavailable", "unknown"]);
+const HOST_AVAILABILITY: ReadonlySet<unknown> = new Set([...SOURCE_AVAILABILITY, "partial"]);
+const ACTIVITY_STATES: ReadonlySet<unknown> = new Set(["working", "waiting_for_approval", "idle", "errored", "unknown"]);
+const LINK_KINDS: ReadonlySet<unknown> = new Set(["agent", "conversation", "terminal"]);
+
+/** As strict as the MCP output schema, so a row that passes here is never refused there. */
 function isRadarRow(value: unknown, nodeId: string): value is ObservedSessionRadarRow {
   const row = value as ObservedSessionRadarRow | null;
   const text = (field: unknown) => typeof field === "string";
-  const optionalText = (field: unknown) => field === undefined || field === null || text(field);
+  const nullableText = (field: unknown) => field === null || text(field);
+  const nullableNumber = (field: unknown) => field === null || typeof field === "number";
+  const optionalText = (field: unknown) => field === undefined || nullableText(field);
   const optionalTexts = (field: unknown) => field === undefined || (Array.isArray(field) && field.every(text));
   return typeof row === "object" && row !== null
     && row.identity?.nodeId === nodeId
     && text(row.identity.harness) && text(row.identity.nativeSessionId)
-    && Array.isArray(row.links) && row.links.every((link) => text(link?.kind) && text(link.id))
-    && typeof row.activity === "object" && row.activity !== null && text(row.activity.state)
-    && (row.activity.lastActivityAt === null || typeof row.activity.lastActivityAt === "number")
-    && (row.activity.ageSeconds === null || typeof row.activity.ageSeconds === "number")
-    && [row.title, row.cwd, row.repoName, row.branch, row.headline, row.goal, row.parentSessionId,
-      row.subagentId, row.agentNickname, row.activity.activeTool].every(optionalText)
+    && Array.isArray(row.links) && row.links.every((link) => LINK_KINDS.has(link?.kind) && text(link.id))
+    && typeof row.activity === "object" && row.activity !== null && ACTIVITY_STATES.has(row.activity.state)
+    && nullableNumber(row.activity.lastActivityAt) && nullableNumber(row.activity.ageSeconds)
+    && [row.title, row.cwd, row.repoName, row.branch, row.headline, row.activity.activeTool].every(nullableText)
+    && [row.goal, row.parentSessionId, row.subagentId, row.agentNickname].every(optionalText)
     && typeof row.changedFileCount === "number" && typeof row.hasBlocker === "boolean"
     && optionalTexts(row.blockers) && optionalTexts(row.files);
 }
@@ -262,7 +277,7 @@ export type FleetMachineRadarOutcome = {
 
 function cleanErrorMessage(error: unknown, timeoutMs: number): string {
   const reported = isTimeoutError(error) ? new Error(`no answer in ${timeoutMs / 1_000}s`) : error;
-  return (reported instanceof Error ? reported.message : String(reported)).replace(/\s+/g, " ").trim().slice(0, 240);
+  return stripTerminalControls(reported instanceof Error ? reported.message : String(reported)).replace(/\s+/g, " ").trim().slice(0, 240);
 }
 
 function sessionLookupKey(nodeId: string, harness: string, nativeSessionId: string): string {

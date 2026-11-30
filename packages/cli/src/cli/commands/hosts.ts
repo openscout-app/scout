@@ -1,5 +1,6 @@
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { stripTerminalControls } from "../../lib/ui/terminal/plain.ts";
 import { loadScoutMeshOverview, renderMeshFix, renderScoutMeshOverviewLines, type ScoutMeshOverview } from "../../lib/core/mesh/overview.ts";
 
 export function renderHostsCommandHelp(): string {
@@ -58,5 +59,5 @@ export async function runHostsCommand(context: ScoutCommandContext, args: string
   if (positional.length > 1) throw new ScoutCliError("scout hosts takes at most one host name");
   const machine = positional[0];
   const overview = await loadScoutMeshOverview({ machine, all: args.includes("--all") });
-  context.output.writeValue(overview, (value) => renderHosts(value, Boolean(machine)));
+  context.output.writeValue(overview, (value) => stripTerminalControls(renderHosts(value, Boolean(machine))));
 }
