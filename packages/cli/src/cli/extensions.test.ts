@@ -41,16 +41,16 @@ describe("scout extensions", () => {
     expect(listScoutExtensions(env).map((e) => e.name)).toEqual(["future", "mesh"]);
   });
 
-  test("extensions live in ~/.scout, and ~/.openscout is still read as a fallback", () => {
+  test("extensions live in ~/.openscout, and ~/.scout is still read as a fallback", () => {
     const user = join(root, "user");
-    install(join(user, ".openscout", "extensions"), "legacy", "exit 0");
-    install(join(user, ".openscout", "extensions"), "both", "exit 0", { summary: "old" });
-    install(join(user, ".scout", "extensions"), "both", "exit 0", { summary: "new" });
+    install(join(user, ".scout", "extensions"), "legacy", "exit 0");
+    install(join(user, ".scout", "extensions"), "both", "exit 0", { summary: "old" });
+    install(join(user, ".openscout", "extensions"), "both", "exit 0", { summary: "new" });
     const userEnv = { HOME: user };
-    expect(scoutExtensionsHome(userEnv)).toBe(join(user, ".scout", "extensions"));
-    expect(scoutExtensionRoots(userEnv)).toEqual([join(user, ".scout", "extensions"), join(user, ".openscout", "extensions")]);
+    expect(scoutExtensionsHome(userEnv)).toBe(join(user, ".openscout", "extensions"));
+    expect(scoutExtensionRoots(userEnv)).toEqual([join(user, ".openscout", "extensions"), join(user, ".scout", "extensions")]);
     expect(findScoutExtension("both", userEnv)?.summary).toBe("new");
-    expect(findScoutExtension("legacy", userEnv)?.root).toBe(join(user, ".openscout", "extensions"));
+    expect(findScoutExtension("legacy", userEnv)?.root).toBe(join(user, ".scout", "extensions"));
     expect(listScoutExtensions(userEnv).map((e) => `${e.name}:${e.summary ?? ""}`)).toEqual(["both:new", "legacy:"]);
     // An explicit Scout home is an isolation boundary: no fallback to the real legacy folder.
     expect(scoutExtensionRoots({ HOME: user, SCOUT_HOME: join(root, "isolated") })).toEqual([join(root, "isolated", "extensions")]);
@@ -115,12 +115,12 @@ describe("scout extensions", () => {
     expect(findScoutExtension("noexec", env)?.refused).toContain("permission denied (EACCES)");
     expect(findScoutExtension("noexec", env)?.refused).toContain("chmod +x");
     expect(listScoutExtensions(env).filter((e) => e.refused).map((e) => e.name)).toEqual(expect.arrayContaining(["nocommand", "noexec"]));
-    // A broken copy in ~/.scout must not let an older copy in ~/.openscout run in its place.
+    // A broken copy in ~/.openscout must not let an older copy in ~/.scout run in its place.
     const user = join(root, "broken-user");
-    install(join(user, ".openscout", "extensions"), "stale", "exit 0");
-    mkdirSync(join(user, ".scout", "extensions", "stale"), { recursive: true });
-    writeFileSync(join(user, ".scout", "extensions", "stale", "extension.json"), "{ not json");
-    expect(findScoutExtension("stale", { HOME: user })).toMatchObject({ root: join(user, ".scout", "extensions") });
+    install(join(user, ".scout", "extensions"), "stale", "exit 0");
+    mkdirSync(join(user, ".openscout", "extensions", "stale"), { recursive: true });
+    writeFileSync(join(user, ".openscout", "extensions", "stale", "extension.json"), "{ not json");
+    expect(findScoutExtension("stale", { HOME: user })).toMatchObject({ root: join(user, ".openscout", "extensions") });
     expect(findScoutExtension("stale", { HOME: user })?.refused).toContain("cannot read as JSON");
   });
 
@@ -204,9 +204,9 @@ process.exitCode = await runScoutExtension(extension, [], process.env);`);
       expect(reason).not.toContain("chmod +x");
     } finally { deniedPath.mockRestore(); }
     const user = join(root, "denied-user");
-    const primary = join(user, ".scout", "extensions");
+    const primary = join(user, ".openscout", "extensions");
     install(primary, "same", "exit 0");
-    install(join(user, ".openscout", "extensions"), "same", "exit 0");
+    install(join(user, ".scout", "extensions"), "same", "exit 0");
     const manifest = join(primary, "same", "extension.json");
     const stat = fs.statSync;
     const deniedManifest = spyOn(fs, "statSync").mockImplementation(((path: fs.PathLike) => {

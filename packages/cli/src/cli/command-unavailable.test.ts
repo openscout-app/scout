@@ -12,7 +12,7 @@ afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: tru
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), "scout-reserved-")); dirs.push(dir);
-  const home = join(dir, "home"), extensions = join(home, ".scout", "extensions"), bin = join(dir, "bin");
+  const home = join(dir, "home"), extensions = join(home, ".openscout", "extensions"), bin = join(dir, "bin");
   mkdirSync(extensions, { recursive: true, mode: 0o700 }); mkdirSync(bin, { mode: 0o700 });
   const events = join(dir, "events"), preload = join(dir, "preload.ts");
   const record = `appendFileSync(${JSON.stringify(events)}, name + "\\n")`;
@@ -142,7 +142,7 @@ for (const damage of ["manifest", "json", "command", "pointer"] as const) {
     const f = fixture();
     const env = { HOME: f.home };
     mutateScoutExtension("install", verb, f.artifact(), env);
-    const legacy = join(f.home, ".openscout", "extensions");
+    const legacy = join(f.home, ".scout", "extensions");
     mutateScoutExtension("install", verb, f.artifact(), { ...env, OPENSCOUT_EXTENSIONS_HOME: legacy });
     const target = join(f.extensions, verb);
     if (damage === "manifest") rmSync(join(target, "extension.json"));
@@ -157,7 +157,7 @@ test("tombstones remain reserved and block legacy-home execution", async () => {
   const f = fixture();
   const env = { HOME: f.home };
   mutateScoutExtension("install", verb, f.artifact(), env);
-  mutateScoutExtension("install", verb, f.artifact(), { ...env, OPENSCOUT_EXTENSIONS_HOME: join(f.home, ".openscout", "extensions") });
+  mutateScoutExtension("install", verb, f.artifact(), { ...env, OPENSCOUT_EXTENSIONS_HOME: join(f.home, ".scout", "extensions") });
   mutateScoutExtension("remove", verb, undefined, env);
   expect(findScoutExtension(verb, env)).toMatchObject({ removed: true });
   const result = await f.run([verb, "--json"]);

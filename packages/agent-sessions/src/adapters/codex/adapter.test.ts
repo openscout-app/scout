@@ -7,6 +7,7 @@ import {
   OBSERVED_HARNESS_TOPOLOGY_META_KEY,
   type AgentSessionStreamEvent,
 } from "../../protocol/primitives.ts";
+import { scoutPairingAdapterRoot } from "../../scout-state-paths.ts";
 import { createAdapter } from "./adapter.ts";
 
 const tempPaths = new Set<string>();
@@ -21,7 +22,7 @@ afterEach(() => {
   }
 
   for (const sessionId of pairingSessionIds) {
-    rmSync(join(homedir(), ".scout", "pairing", "codex", sessionId), { recursive: true, force: true });
+    rmSync(join(scoutPairingAdapterRoot(homedir(), "codex"), sessionId), { recursive: true, force: true });
   }
   pairingSessionIds.clear();
 
