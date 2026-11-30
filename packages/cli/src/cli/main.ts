@@ -1,3 +1,4 @@
+import { stripTerminalControls } from "../lib/ui/terminal/plain.ts";
 import "../bun-bootstrap.ts";
 import { homedir } from "node:os";
 import { captureScoutExtensionSelection, rememberScoutExtensionSelection } from "./extension-context.ts";
@@ -65,6 +66,7 @@ try {
     }
     process.exit(error.exitCode);
   }
-  console.error(`error: ${error instanceof Error ? error.message : String(error)}`);
+  // An error can quote another machine's name or answer.
+  console.error(`error: ${stripTerminalControls(error instanceof Error ? error.message : String(error))}`);
   process.exit(1);
 }
