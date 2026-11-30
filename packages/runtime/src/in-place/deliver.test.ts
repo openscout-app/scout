@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { ClaudeSessionRecord } from "../claude-session-records.js";
+import type { ComputerAgentCall } from "../computer-use/index.js";
 
 import { codexActivityFromRollout, codexActivityFromTranscript, deliverInPlace, probeInPlace, resolveInPlaceOrder, type DeliverInPlaceDeps } from "./deliver.js";
 import { parseOrcaWorktreeAgents } from "./orca.js";
@@ -121,6 +122,18 @@ function claudeRecord(overrides: Partial<ClaudeSessionRecord> = {}): ClaudeSessi
 }
 
 /** Deps that find nothing and fail loudly if anything types. */
+const AGENT_METHODS = "ping,status,composer.focus,composer.submit,terminal.typeText";
+
+/** A Scout Computer agent that answers ping with `methods`; anything else goes to `act`. */
+function computerAgent(
+  act: ComputerAgentCall = async (method) => { throw new Error(`must not call ${method}`); },
+  methods = AGENT_METHODS,
+): ComputerAgentCall {
+  return async (method, params, options) => method === "ping"
+    ? { ok: true, result: { message: "pong", methods } }
+    : act(method, params, options);
+}
+
 function noHosts(overrides: Partial<DeliverInPlaceDeps> = {}): DeliverInPlaceDeps {
   const never = async () => { throw new Error("must not type here"); };
   return {
@@ -142,6 +155,7 @@ function noHosts(overrides: Partial<DeliverInPlaceDeps> = {}): DeliverInPlaceDep
     typeIntoTty: never,
     codexHeldByApp: async () => false,
     askClaudeChannel: async () => ({ ok: false, code: "channel_unavailable", message: "no channel" }),
+    computerAgentCall: computerAgent(),
     order: ["herdr", "orca", "tmux", "terminal"],
     ...overrides,
   };
@@ -406,8 +420,32 @@ describe("deliverInPlace", () => {
       selfTty: async () => selfTty,
     });
     expect(await deliverInPlace({ sessionId: SESSION, body: "x" }, deps("ttys002"))).toEqual({ ok: false, code: "not_live" });
-    expect(await deliverInPlace({ sessionId: SESSION, body: "x" }, deps("ttys009"))).toMatchObject({ ok: true, via: "lattices" });
+    expect(await deliverInPlace({ sessionId: SESSION, body: "x" }, deps("ttys009"))).toMatchObject({ ok: true, via: "scout-computer" });
     expect(typed).toEqual(["ttys002"]);
+  });
+
+  test("a terminal tab the agent can't type into is not_live, and nothing is typed", async () => {
+    const calls: string[] = [];
+    const result = await deliverInPlace({ sessionId: SESSION, body: "x" }, noHosts({
+      findClaudeRecord: async () => claudeRecord(),
+      ttyForPid: async () => "ttys002",
+      typeIntoTty: undefined,
+      computerAgentCall: computerAgent(async (method) => { calls.push(method); return { ok: true }; }, "ping,status"),
+    }));
+    expect(result).toEqual({ ok: false, code: "not_live" });
+    expect(calls).toEqual([]);
+  });
+
+  test("a terminal tab is typed into through the agent, by its tty", async () => {
+    const calls: Array<{ method: string; params?: Record<string, string> }> = [];
+    const result = await deliverInPlace({ sessionId: SESSION, body: "reply" }, noHosts({
+      findClaudeRecord: async () => claudeRecord(),
+      ttyForPid: async () => "ttys002",
+      typeIntoTty: undefined,
+      computerAgentCall: computerAgent(async (method, params) => { calls.push({ method, params }); return { ok: true }; }),
+    }));
+    expect(result).toMatchObject({ ok: true, via: "scout-computer", location: "terminal ttys002" });
+    expect(calls).toEqual([{ method: "terminal.typeText", params: { tty: "ttys002", text: "reply", enter: "true" } }]);
   });
 
   test("nothing holding the session is not_live", async () => {
@@ -426,8 +464,7 @@ describe("native app drafts", () => {
     const result = await deliverInPlace({ sessionId: SESSION, harness: "codex", body, mode: "draft" }, noHosts({
       codexHeldByApp: async () => true,
       draftCodexApp: async (...args) => { drafts.push(args); },
-      askScoutApp: never,
-      latticesCall: never,
+      computerAgentCall: never,
       codexActivity: never,
       typeIntoCodexApp: never,
       findHerdrPane: never,
@@ -453,36 +490,19 @@ describe("native app drafts", () => {
 });
 
 describe("native app submission activity guard", () => {
-  test("refuses Scout.app's unguarded idle → focus → busy → Return sequence before any actuator", async () => {
-    const calls: string[] = [];
-    let activity: "idle" | "busy" = "idle";
-    const ask: NonNullable<DeliverInPlaceDeps["askScoutApp"]> = async request => {
-      calls.push(request.op);
-      if (request.op === "status") return { ok: true, accessibility: "granted" };
-      if (request.op === "composer.submit") {
-        // Model the legacy Swift operation: focus can start a turn, but the
-        // combined operation still presses Return without checking activity.
-        calls.push("focus");
-        activity = "busy";
-        calls.push("Return");
-        return { ok: true };
-      }
-      throw new Error(`unexpected operation: ${request.op}`);
-    };
-    const result = await deliverInPlace({ sessionId: SESSION, harness: "codex", body: "reply" }, noHosts({
-      codexHeldByApp: async () => true,
-      codexActivity: async () => { calls.push(`activity:${activity}`); return activity; },
-      askScoutApp: ask,
-      draftCodexApp: async () => { calls.push("draft"); },
-      latticesCall: async () => { calls.push("daemon.status"); return { ok: false }; },
-      typeIntoCodexApp: async () => {
-        calls.push("open");
-        await ask({ op: "composer.submit", text: "reply" });
-      },
-    }));
-    expect(result).toMatchObject({ ok: false, code: "in_place_failed", via: "scout-app" });
-    if (!result.ok && "detail" in result) expect(result.detail).toContain("after focus and before Return");
-    expect(calls).toEqual(["activity:idle", "daemon.status", "status"]);
+  test("without an agent that can submit a composer, nothing opens or reaches it", async () => {
+    for (const agent of [computerAgent(undefined, "ping,status"), async () => ({ ok: false, error: "not reachable" })] as ComputerAgentCall[]) {
+      const calls: string[] = [];
+      const result = await deliverInPlace({ sessionId: SESSION, harness: "codex", body: "reply" }, noHosts({
+        codexHeldByApp: async () => true,
+        codexActivity: async () => { calls.push("activity"); return "idle"; },
+        draftCodexApp: async () => { calls.push("draft"); },
+        computerAgentCall: async (method, params, options) => { calls.push(method); return agent(method, params, options); },
+        typeIntoCodexApp: async () => { calls.push("submit"); },
+      }));
+      expect(result).toMatchObject({ ok: false, code: "in_place_failed", via: "scout-computer", nothingSent: true });
+      expect(calls).toEqual(["activity", "ping"]);
+    }
   });
 
   test.each(["busy", "unknown"] as const)("never opens or submits a %s thread", async activity => {
@@ -491,7 +511,7 @@ describe("native app submission activity guard", () => {
     expect(result).toMatchObject({ ok: false, code: activity === "busy" ? "busy" : "activity_unknown" });
     expect(submitted).toBe(false);
   });
-  test.each([true, false])("uses Lattices without consulting a running Scout.app (already held: %s)", async alreadyHeld => {
+  test.each([true, false])("submits through Scout Computer, rechecking activity between focus and Return (already held: %s)", async alreadyHeld => {
     const folder = await mkdtemp(join(tmpdir(), "scout-app-send-"));
     try {
       const transcript = join(folder, "rollout.jsonl");
@@ -509,19 +529,20 @@ describe("native app submission activity guard", () => {
           return held;
         },
         codexActivity: async () => { calls.push("idle"); return "idle"; },
-        askScoutApp: async request => { calls.push(request.op); return { ok: true, accessibility: "granted" }; },
         findCodexTranscript: async id => { expect(id).toBe(SESSION); return transcript; },
         draftCodexApp: async (id, body) => {
           calls.push("open");
           expect([id, body]).toEqual([SESSION, "reply"]);
           opening = !alreadyHeld;
         },
-        latticesCall: async method => {
+        computerAgentCall: async (method, params) => {
           calls.push(method);
-          if (method === "computer.windowState") return { ok: true, snapshotId: "snapshot", target: { wid: 1 },
-            elements: [{ role: "AXTextArea", id: "composer", value: input.body, focused: true }] };
-          if (method === "computer.pressKey") await appendFile(transcript, JSON.stringify({ payload: { type: "user_message", message: input.body } }) + "\n");
-          return { ok: true };
+          if (method === "ping") return { ok: true, result: { methods: AGENT_METHODS } };
+          expect(params).toMatchObject({ bundleId: "com.openai.codex", text: input.body });
+          if (method === "composer.focus") return { ok: true, result: { pid: "77" } };
+          expect(params?.pid).toBe("77");
+          await appendFile(transcript, JSON.stringify({ payload: { type: "user_message", message: input.body } }) + "\n");
+          return { ok: true, result: { status: "submitted" } };
         },
       });
 
@@ -529,9 +550,8 @@ describe("native app submission activity guard", () => {
         expect(await deliverInPlace(input, deps)).toEqual({ ok: false, code: "not_live" });
         expect(calls).toEqual([]);
       }
-      expect(await deliverInPlace({ ...input, openAppIfNeeded: !alreadyHeld }, deps)).toMatchObject({ ok: true, via: "lattices" });
-      expect(calls).toEqual(["idle", "daemon.status", "open", "idle", "computer.windowState",
-        "computer.elementAction", "computer.windowState", "idle", "computer.pressKey"]);
+      expect(await deliverInPlace({ ...input, openAppIfNeeded: !alreadyHeld }, deps)).toMatchObject({ ok: true, via: "scout-computer" });
+      expect(calls).toEqual(["idle", "ping", "open", "idle", "composer.focus", "idle", "composer.submit"]);
     } finally { await rm(folder, { recursive: true, force: true }); }
   });
 
@@ -540,8 +560,7 @@ describe("native app submission activity guard", () => {
     const result = await deliverInPlace({ sessionId: SESSION, harness: "codex", body: "reply", openAppIfNeeded: true }, noHosts({
       codexThreadPids: async () => [12345],
       draftCodexApp: never,
-      latticesCall: never,
-      askScoutApp: never,
+      computerAgentCall: never,
     }));
     expect(result).toEqual({ ok: false, code: "not_live" });
   });

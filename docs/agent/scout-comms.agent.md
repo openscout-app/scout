@@ -368,14 +368,13 @@ that path requires a Swift actuator that binds the exact thread and full compose
 value, checks activity after focus immediately before Return, and refuses busy or
 unknown state. A TypeScript preflight or an unrecognized request flag is not enough.
 
-If Scout.app is unavailable, a running standalone Lattices daemon can
-focus the unique AX text composer containing the exact reply and press Return.
-Missing, duplicate, truncated or unfocused composer evidence stops submission.
-Lattices shortens AX values over 240 characters to 237 characters plus `...`
-without a truncation flag. Scout rejects matching values ending in `...` with
-240 or more UTF-16 code units, including literal replies with that shape. Long
-replies that do not match the snapshot also require draft mode. Draft mode has
-neither restriction. Transcript confirmation is still required for submission.
+The Scout Computer agent submits instead. It focuses the one AX text composer
+whose whole value is the reply, Scout rechecks the thread's activity, and the
+agent checks the focused composer again before it presses Return in that process.
+A missing, duplicate, changed or unfocused composer stops submission. If the
+agent isn't running, or its build has no composer methods, nothing is opened or
+submitted: use draft mode. Transcript confirmation is still required for
+submission.
 If the post-focus activity check is not idle, Scout does not press Return.
 Inspect any filled draft before retrying to avoid duplication.
 

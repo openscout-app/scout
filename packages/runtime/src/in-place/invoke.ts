@@ -276,7 +276,7 @@ export async function invokeSessionInPlace(
       reader = input.wake || viaChannel ? null : await deps.openReplyReader({ sessionId, harness, marker: input.marker, cwds: input.cwds });
       const words = input.wake || reader ? input.prompt : input.explicitReplyPrompt;
       // A plain terminal is typed key by key, where a newline submits.
-      const body = probe.via === "lattices" ? words.split(/\s+/u).filter(Boolean).join(" ") : words;
+      const body = probe.via === "scout-computer" ? words.split(/\s+/u).filter(Boolean).join(" ") : words;
       if (!proceed()) return stopped;
       const transcriptOffset = reader?.offset ?? null;
       const unrecorded: unknown[] = [];

@@ -500,6 +500,60 @@ class PersistentAgentRpc {
   }
 }
 
+export type ComputerAgentReply = { ok: boolean; result?: Record<string, string>; error?: string };
+export type ComputerAgentCall = (
+  method: string,
+  params?: Record<string, string>,
+  options?: { timeoutMs?: number },
+) => Promise<ComputerAgentReply>;
+
+/**
+ * One request to the Scout Computer agent on its own connection, with the
+ * capability token. In-place delivery uses it: its calls are rare, and some
+ * (finding a composer in an Electron app) take longer than the persistent
+ * client's timeout. Never throws; an unreachable agent is `ok: false`.
+ */
+export const callComputerAgent: ComputerAgentCall = async (method, params = {}, options = {}) => {
+  const port = Number(process.env.SCOUT_COMPUTER_PORT ?? DEFAULT_AGENT_PORT);
+  const timeoutMs = options.timeoutMs ?? 5_000;
+  const token = await readAgentCapabilityToken(defaultAgentCapabilityTokenPath());
+  const requestParams = withAgentCapabilityToken(params, token);
+  const id = `scout-${Date.now()}-${randomUUID().slice(0, 8)}`;
+  return new Promise<ComputerAgentReply>((resolve) => {
+    let socket: WebSocket | undefined;
+    let settled = false;
+    const finish = (reply: ComputerAgentReply) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { socket?.close(1000); } catch {}
+      resolve(reply);
+    };
+    const timer = setTimeout(() => finish({ ok: false, error: `Scout Computer agent at ${agentUrlFor(port)} timed out on ${method}.` }), timeoutMs);
+    try {
+      socket = new WebSocket(agentUrlFor(port));
+    } catch (err) {
+      finish({ ok: false, error: (err as Error).message });
+      return;
+    }
+    socket.addEventListener("open", () => {
+      try { socket!.send(JSON.stringify({ id, method, params: requestParams })); }
+      catch (err) { finish({ ok: false, error: (err as Error).message }); }
+    }, { once: true });
+    socket.addEventListener("message", (event) => {
+      try {
+        const payload = JSON.parse(String(event.data)) as { id?: string; ok?: boolean; result?: Record<string, string>; error?: string };
+        if (payload.id !== id) return;
+        finish({ ok: payload.ok === true, result: payload.result, error: payload.error });
+      } catch {
+        finish({ ok: false, error: "Scout Computer agent sent an unreadable reply." });
+      }
+    });
+    socket.addEventListener("error", () => finish({ ok: false, error: `Scout Computer agent is not reachable at ${agentUrlFor(port)}.` }), { once: true });
+    socket.addEventListener("close", () => finish({ ok: false, error: `Scout Computer agent closed the connection before answering ${method}.` }), { once: true });
+  });
+};
+
 export function createScoutComputerClient(options: ScoutComputerOptions = {}): ScoutComputerClient {
   const agentPort = options.agentPort ?? Number(process.env.SCOUT_COMPUTER_PORT ?? DEFAULT_AGENT_PORT);
   const requireDriveLease = options.requireDriveLease ?? true;
@@ -742,10 +796,31 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
           reason: "ScoutComputer.app was not found. Launch ScoutComputer.app or set SCOUT_COMPUTER_BIN.",
         };
       }
-      const permReceipt = await runHost("status", "status", []);
-      const permissions = permReceipt.ok && permReceipt.data && typeof permReceipt.data === "object"
-        ? (permReceipt.data as ComputerStatus["permissions"])
-        : undefined;
+      // The agent holds the grants, so its own report is the one that counts.
+      // Running the host binary from here would report the runtime's
+      // permissions instead (a child inherits its parent's), which reads as
+      // "denied" even when Scout Computer has the grant.
+      let permissions: ComputerStatus["permissions"];
+      if (drive.connected) {
+        const snapshot = await agentRpc("permissions.snapshot", {});
+        if (snapshot.ok && snapshot.result) {
+          permissions = {
+            accessibility: snapshot.result.accessibility,
+            screenRecording: snapshot.result.screenRecording,
+            notes: [
+              "source=agent",
+              ...(snapshot.result.bundleId ? [`bundleId=${snapshot.result.bundleId}`] : []),
+              ...(snapshot.result.bundlePath ? [`bundlePath=${snapshot.result.bundlePath}`] : []),
+            ],
+          };
+        }
+      }
+      if (!permissions) {
+        const permReceipt = await runHost("status", "status", []);
+        permissions = permReceipt.ok && permReceipt.data && typeof permReceipt.data === "object"
+          ? (permReceipt.data as ComputerStatus["permissions"])
+          : undefined;
+      }
       return {
         source: "scout-computer",
         available: true,
