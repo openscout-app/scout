@@ -3570,10 +3570,19 @@ export function createScoutMcpServer(options: {
 
   server.registerTool("show", {
     title: "Show Your Work",
-    description: "Put a screenshot of what you built, a short screen recording, or a finished document/file on the operator's project canvas with an optional caption. Use this when you have something worth looking at, not just a status message. The runtime keeps an immutable copy; showing the same path again creates a new version. Local workspace files only; never show credentials, secrets, or harness transcripts. No conversation, hooks, or setup needed.",
-    inputSchema: z.object({ path: z.string().min(1), caption: z.string().max(4000).optional() }),
+    description: "Publish a screenshot, recording, finished document, or multi-file Show Packet (HTML studies, Markdown specs, SVG diagrams, diffs) to a clickable Scout discussion URL (`url`) for agent-operator review. Pass `paths` to bundle related material into one packet, plus optional `title`, `caption`, and `questions` for decisions the operator should weigh in on. Re-showing the same path creates a new version. Local workspace files only; never show credentials, secrets, or harness transcripts.",
+    inputSchema: z.object({
+      path: z.string().min(1).optional().describe("Single workspace file path to show."),
+      paths: z.array(z.string().min(1)).max(12).optional().describe("Multiple workspace file paths bundled into one discussion packet."),
+      title: z.string().max(200).optional().describe("Short headline for the Scout discussion page."),
+      caption: z.string().max(4000).optional().describe("Summary or context note shown alongside the material."),
+      questions: z.array(z.string().min(1).max(400)).max(8).optional().describe("Open questions or decisions for the operator to answer on the show page."),
+    }),
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: false },
   }, async input => {
+    if (!input.path && (!input.paths || input.paths.length === 0)) {
+      throw new Error("show requires either `path` or `paths`");
+    }
     const currentDirectory = resolveToolCurrentDirectory(undefined, options.defaultCurrentDirectory);
     const caller = await aliasToolCaller(undefined, currentDirectory);
     const result = await aliasBrokerRequest("/v1/shows", { method: "POST", body: JSON.stringify({

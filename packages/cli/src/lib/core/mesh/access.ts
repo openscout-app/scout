@@ -23,6 +23,8 @@ export type ScoutMeshFix = {
   cause: string;
   next: string;
   fixOn: "this machine" | "that machine";
+  /** A second command, run on the other machine after `next`. */
+  then?: string;
 };
 
 /** A control route that only reads. It carries no work and changes no record. */
@@ -35,7 +37,13 @@ export function diagnoseRefusal(http: ScoutMeshRefusal): ScoutMeshFix | null {
     return { cause: "it runs an older Scout without this read", next: "update Scout there", fixOn: "that machine" };
   }
   if (http.status === 401 && /is not enrolled/.test(detail)) {
-    return { cause: "it has not enrolled this machine", next: `scout mesh enroll ${http.url} --tier control`, fixOn: "this machine" };
+    // `--tier` here would set what *it* may do on this machine; its grant to us is set when it approves.
+    return {
+      cause: "it has not enrolled this machine",
+      next: `scout mesh enroll ${enrollAddress(http.url)}`,
+      then: "scout mesh enroll --approve <id> --tier control",
+      fixOn: "this machine",
+    };
   }
   if (http.status === 401 && /acceptable skew/.test(detail)) {
     return { cause: "its clock and this one disagree", next: "correct the clock on both machines", fixOn: "that machine" };
@@ -44,12 +52,49 @@ export function diagnoseRefusal(http: ScoutMeshRefusal): ScoutMeshFix | null {
   return null;
 }
 
+/** The peer names its own address, so it is copied into a command only when it is a plain origin. */
+function enrollAddress(url: string): string {
+  try {
+    const parsed = new URL(url);
+    const plain = /^https?:$/.test(parsed.protocol) && /^(\[[0-9a-f:]+\]|[a-z0-9.-]+)$/i.test(parsed.hostname);
+    // A bracketed IPv6 host is a glob in zsh.
+    if (plain) return parsed.hostname.startsWith("[") ? `'${parsed.origin}'` : parsed.origin;
+  } catch {
+    // Not an address; leave the placeholder.
+  }
+  return "<its address>";
+}
+
 function controlGrantFix(): ScoutMeshFix {
   return {
     cause: "it lets this machine read but not ask",
     next: "scout mesh grant <this machine's key-id> control",
     fixOn: "that machine",
   };
+}
+
+/** Says which trusted keys collide. Either may be live: two machines can share one stale address. */
+function conflictFix(url: string, nodes: NodeDefinition[], peers: readonly TrustedPeerRecord[]): ScoutMeshFix {
+  const claims = new Set(nodes.filter((node) => httpMeshUrlsForNode(node).some((claimed) => bare(claimed) === bare(url))).map((node) => node.id));
+  const named = [...new Set(peers
+    .filter((peer) => peer.nodeId && claims.has(peer.nodeId))
+    .map((peer) => plainText(`${peer.label || peer.nodeId} ${peer.keyId.slice(0, 8)}`)))];
+  return {
+    cause: claims.size > 1
+      ? `${claims.size} machines this one trusts claim ${plainText(url)}: ${named.join(", ")}; one address is stale, so compare keys before revoking any`
+      : `this machine trusts ${named.length} keys for ${plainText(url)}: ${named.join(", ")}; compare with its own card, and revoke a key only if that machine replaced it`,
+    next: "scout mesh peers",
+    then: "scout mesh card",
+    fixOn: "this machine",
+  };
+}
+
+function bare(url: string): string {
+  return url.replace(/\/$/, "");
+}
+
+function plainText(text: string): string {
+  return text.replace(/[^\x20-\x7e]/g, "?").slice(0, 120);
 }
 
 /** Two keys that claim one machine stop every send before it leaves this host. */
@@ -63,11 +108,7 @@ export function diagnoseLocalTrust(
     try {
       trustedMeshPeerForBrokerUrl(url, known, peers);
     } catch {
-      return {
-        cause: "this machine trusts conflicting keys for its address; revoke the one it no longer uses",
-        next: "scout mesh peers",
-        fixOn: "this machine",
-      };
+      return conflictFix(url, known, peers);
     }
   }
   return null;
