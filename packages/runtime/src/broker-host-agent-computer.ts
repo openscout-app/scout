@@ -1,0 +1,977 @@
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { json, readRequestBody, badRequest } from "./broker-http-helpers.js";
+import { HeldComputerAgentConnection, type HeldAgentCall, type HeldAgentReply } from "./computer-use/agent-connection.js";
+import { normalizeDriveNoteLine } from "./computer-use/index.js";
+import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
+
+// Computer use through the runtime: /v1/host-agent/computer/...
+//
+// A local client asks the runtime; the runtime asks the Scout Computer agent
+// on its one held connection; the agent checks the lease. The runtime is the
+// only holder of each lease's secret.
+//
+// What the runtime knows about a local caller: the transport (its own socket or
+// loopback) and that the request carried no guest, scoped or peer credential.
+// A local request carries no session or agent identity the runtime can verify,
+// so the runtime CANNOT tell who a local caller is.
+//
+// A lease id is not enough to act. Lease ids can be guessed and drive status
+// lists them, so if the id alone unlocked the held secret, any process of this
+// user could ride a lease the operator accepted for someone else. Drive begin
+// therefore returns a `driveToken` once: 32 random bytes, kept here only as a
+// SHA-256 hash beside the agent's secret. Every route that uses a lease needs
+// the lease id AND that token, compared in constant time. Missing or wrong is
+// a 403 with the same answer whether or not the lease exists, and the agent is
+// not called. The token is never listed, never logged, never sent to the
+// agent, and appears in no response but the begin that issued it.
+//
+// What that does and does not do: it separates callers that do not share
+// memory. It does not stop a process that can read the first caller's memory,
+// or the output of the CLI command that printed the token. And the runtime
+// still cannot say who a caller is; it can only say that this caller holds
+// what the beginner of the lease was given.
+//
+// The agent's lease secrets live in one Map in this process. They are never
+// written to disk, never logged, and never put in a response. A lease's secret
+// and token hash are dropped together: when the lease is released, when the
+// agent says the lease is unknown, refused, ended or stopped, and all at once
+// when the held connection closes (the agent cancels a connection's leases
+// when it closes). After a runtime restart the Map is empty, the token matches
+// nothing, and the caller begins again.
+//
+// Release needs the token too: otherwise any local process could end another
+// caller's run. A lease whose token is lost still ends, by the agent's idle
+// limit or the operator's stop.
+//
+// All leases begun here share the one held connection. The agent counts
+// waiting consent prompts per connection, so its limit applies to every agent
+// using this runtime together, not to each. And the runtime cannot release a
+// lease when the session that began it goes away: it is not told.
+
+export type HostAgentComputerError = { error: string; detail?: string };
+export type HostAgentComputerAnswer = { status: number; body: Record<string, unknown> | HostAgentComputerError };
+
+export type HostAgentComputerDeps = {
+  /** One call to the agent on the held connection. */
+  call?: HeldAgentCall;
+  /** Registers a listener that runs each time the held connection closes. */
+  onAgentClose?: (listener: () => void) => void;
+  /** Where the agent writes a screenshot. The caller never chooses this path. */
+  newOutputPath?: () => string;
+};
+
+export type HostAgentComputer = {
+  /** `route` is "METHOD /v1/host-agent/computer/..."; `input` is the parsed body. */
+  handle(route: string, input: unknown): Promise<HostAgentComputerAnswer>;
+  /** Largest request body `route` reads, or undefined when it is not a route. */
+  bodyLimit(route: string): number | undefined;
+  /** Lease ids the runtime holds a secret for. Never the secrets or the tokens. */
+  heldLeaseIds(): string[];
+};
+
+export const HOST_AGENT_COMPUTER_PREFIX = "/v1/host-agent/computer";
+
+/** Bounds on what crosses this route family in either direction. */
+export const HOST_AGENT_COMPUTER_LIMITS = Object.freeze({
+  bodyBytes: 4 * 1024,
+  textBodyBytes: 64 * 1024,
+  // The agent's own bounds, so a call that would be refused there is refused here first.
+  textCharacters: 4_000,
+  labelCharacters: 200,
+  inspectDepth: 12,
+  inspectNodes: 500,
+  pointerMs: 5_000,
+  shortString: 256,
+  taskCharacters: 500,
+  targets: 32,
+  coordinate: 100_000,
+  resultString: 2_048,
+  resultFields: 32,
+  resultPayload: 1024 * 1024,
+  resultEntries: 2_000,
+  leases: 64,
+});
+
+/**
+ * Methods that exist only in a Scout Computer with leased computer use. An
+ * agent that lists none of them predates this route family, and every route
+ * here answers `host_agent_unsupported` so the caller keeps its old path.
+ */
+export const LEASED_COMPUTER_METHODS = Object.freeze([
+  "windows.order", "windows.list", "ui.inspect", "capture.ocr", "allowances.show",
+  "pointer.click", "pointer.scroll", "pointer.drag", "input.key", "input.text", "ui.press", "ui.setValue",
+  "screen.open", "screen.close", "screen.status", "screen.snapshot", "screen.pip", "screen.record.start", "screen.record.stop",
+  "screen.place", "capture.recordStop",
+] as const);
+
+/** The contract's bracket codes and the status each answers with. */
+const AGENT_CODE_STATUS: Readonly<Record<string, number>> = Object.freeze({
+  lease_unknown: 410,
+  lease_pending: 409,
+  lease_refused: 403,
+  lease_ended: 410,
+  lease_stopped: 410,
+  secret_mismatch: 403,
+  tier_not_granted: 403,
+  target_not_covered: 403,
+  target_protected: 403,
+  secure_input: 403,
+  target_not_found: 404,
+  invalid_params: 400,
+  nobody_present: 503,
+  prompt_limit: 429,
+  helper_limit: 429,
+  helper_failed: 502,
+  screen_exists: 409,
+  screen_not_open: 409,
+  screen_busy: 409,
+});
+
+/** After one of these the lease can never act again, so its secret is dropped. */
+const LEASE_OVER_CODES = new Set(["lease_unknown", "lease_refused", "lease_ended", "lease_stopped", "secret_mismatch"]);
+
+const BRACKET_CODE = /^\[([a-z][a-z_]{0,39})\]\s*/;
+const BUNDLE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/;
+const LEASE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const RECORDING_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+/** Apps in one screen.open or screen.place: the agent's own cap. */
+const SCREEN_APPS_MAX = 4;
+const SCREEN_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const KEY_NAME = /^[A-Za-z0-9_+.-]{1,32}$/;
+const MODIFIERS = new Set(["cmd", "command", "shift", "alt", "option", "ctrl", "control", "fn"]);
+const CONTROL_CHARACTERS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+
+class InvalidInput extends Error {}
+
+type Fields = Record<string, unknown>;
+
+function text(input: Fields, key: string, options: { max?: number; pattern?: RegExp; required?: boolean; multiline?: boolean } = {}): string | undefined {
+  const value = input[key];
+  if (value === undefined || value === null) {
+    if (options.required) throw new InvalidInput(`${key} is required.`);
+    return undefined;
+  }
+  const max = options.max ?? HOST_AGENT_COMPUTER_LIMITS.shortString;
+  if (typeof value !== "string" || !value || value.length > max) throw new InvalidInput(`${key} must be a string of 1 to ${max} characters.`);
+  if (options.pattern && !options.pattern.test(value)) throw new InvalidInput(`${key} is not in the expected form.`);
+  if (!options.multiline && /[\u0000-\u001f\u007f]/.test(value)) throw new InvalidInput(`${key} must not contain control characters.`);
+  if (options.multiline && CONTROL_CHARACTERS.test(value)) throw new InvalidInput(`${key} must not contain control characters.`);
+  return value;
+}
+
+function number(input: Fields, key: string, options: { min: number; max: number; integer?: boolean; required?: boolean }): number | undefined {
+  const value = input[key];
+  if (value === undefined || value === null) {
+    if (options.required) throw new InvalidInput(`${key} is required.`);
+    return undefined;
+  }
+  if (typeof value !== "number" || !Number.isFinite(value) || value < options.min || value > options.max || (options.integer && !Number.isInteger(value))) {
+    throw new InvalidInput(`${key} must be ${options.integer ? "a whole number" : "a number"} from ${options.min} to ${options.max}.`);
+  }
+  return value;
+}
+
+function choice<T extends string>(input: Fields, key: string, allowed: readonly T[], required = false): T | undefined {
+  const value = input[key];
+  if (value === undefined || value === null) {
+    if (required) throw new InvalidInput(`${key} is required: ${allowed.join(" or ")}.`);
+    return undefined;
+  }
+  if (typeof value !== "string" || !allowed.includes(value as T)) throw new InvalidInput(`${key} must be ${allowed.join(" or ")}.`);
+  return value as T;
+}
+
+function flag(input: Fields, key: string): boolean | undefined {
+  const value = input[key];
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "boolean") throw new InvalidInput(`${key} must be true or false.`);
+  return value;
+}
+
+/** A list given as an array or as one comma-separated string. */
+function list(input: Fields, key: string, max: number): string[] | undefined {
+  const value = input[key];
+  if (value === undefined || value === null) return undefined;
+  const entries = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : null;
+  if (!entries || entries.length > max) throw new InvalidInput(`${key} must be a list of at most ${max} entries.`);
+  const out: string[] = [];
+  for (const entry of entries) {
+    if (typeof entry !== "string") throw new InvalidInput(`${key} must be a list of strings.`);
+    const trimmed = entry.trim();
+    if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+  }
+  return out;
+}
+
+const put = (params: Record<string, string>, key: string, value: string | number | boolean | undefined) => {
+  if (value !== undefined) params[key] = String(value);
+};
+
+const point = (input: Fields, key: string, required = true) =>
+  number(input, key, { min: -HOST_AGENT_COMPUTER_LIMITS.coordinate, max: HOST_AGENT_COMPUTER_LIMITS.coordinate, required });
+
+/** `bundleId` (preferred) or `pid`; both may be given, and the agent resolves the app itself. */
+function appTarget(input: Fields, params: Record<string, string>, options: { bundleOnly?: boolean } = {}): void {
+  const bundleId = text(input, "bundleId", { pattern: BUNDLE_ID });
+  const pid = options.bundleOnly ? undefined : number(input, "pid", { min: 1, max: 2_147_483_647, integer: true });
+  if (!bundleId && pid === undefined) throw new InvalidInput(options.bundleOnly ? "bundleId is required." : "bundleId or pid is required.");
+  put(params, "bundleId", bundleId);
+  put(params, "pid", pid);
+}
+
+function screenId(input: Fields, params: Record<string, string>, required = true): void {
+  put(params, "screenId", text(input, "screenId", { pattern: SCREEN_ID, required }));
+}
+
+/**
+ * Apps whose open windows move to the agent's own screen: bundle ids only, at
+ * most four. The agent moves an app only when the lease names it, so the
+ * wildcard and the screen's own name are refused here, before the call.
+ */
+function screenApps(input: Fields, params: Record<string, string>, required: boolean): void {
+  const apps = list(input, "apps", SCREEN_APPS_MAX);
+  if (!apps?.length) {
+    if (required || apps) throw new InvalidInput(`apps is required: a list of 1 to ${SCREEN_APPS_MAX} bundle ids.`);
+    return;
+  }
+  for (const app of apps) {
+    if (app === "any-app" || app === "agent-screen" || !BUNDLE_ID.test(app)) throw new InvalidInput(`apps must be bundle ids such as com.apple.Safari, at most ${SCREEN_APPS_MAX}.`);
+  }
+  params.apps = apps.join(",");
+}
+
+const capped = (value: unknown, max: number = HOST_AGENT_COMPUTER_LIMITS.resultString): string | undefined =>
+  typeof value === "string" ? value.slice(0, max) : undefined;
+
+/** Never copied from an agent result, whatever else is. */
+const PRIVATE_RESULT_FIELDS = new Set(["leaseSecret", "driveToken", "authToken", "protocolVersion", "next"]);
+
+/**
+ * The string fields of an agent result, each capped, at most
+ * `resultFields` of them. The agent adds fields over time (`count`, `screen`,
+ * `toTarget`), so they are passed through rather than listed; `skip` names the
+ * ones handled separately.
+ */
+function plain(result: Record<string, string>, skip: readonly string[] = []): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  let copied = 0;
+  for (const [key, raw] of Object.entries(result)) {
+    if (PRIVATE_RESULT_FIELDS.has(key) || skip.includes(key) || !/^[A-Za-z][A-Za-z0-9]{0,39}$/.test(key)) continue;
+    const value = capped(raw);
+    if (value === undefined) continue;
+    if ((copied += 1) > HOST_AGENT_COMPUTER_LIMITS.resultFields) break;
+    out[key] = value;
+  }
+  return out;
+}
+
+/** A JSON value the agent sent as one string field; arrays are cut to the entry limit. */
+function parsed(result: Record<string, string>, key: string): { value?: unknown; truncated?: boolean; unreadable?: boolean } {
+  const raw = result[key];
+  if (raw === undefined) return {};
+  if (raw.length > HOST_AGENT_COMPUTER_LIMITS.resultPayload) return { unreadable: true };
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (Array.isArray(value) && value.length > HOST_AGENT_COMPUTER_LIMITS.resultEntries) {
+      return { value: value.slice(0, HOST_AGENT_COMPUTER_LIMITS.resultEntries), truncated: true };
+    }
+    return { value };
+  } catch {
+    return { unreadable: true };
+  }
+}
+
+class UnreadableResult extends Error {}
+
+/** The plain fields, plus each of `keys` parsed from the JSON string the agent sent it as. */
+function shaped(result: Record<string, string>, keys: readonly string[] = [], long: readonly string[] = []): Record<string, unknown> {
+  const body = plain(result, [...keys, ...long]);
+  for (const key of long) {
+    const value = capped(result[key], HOST_AGENT_COMPUTER_LIMITS.resultPayload);
+    if (value !== undefined) body[key] = value;
+  }
+  for (const key of keys) {
+    const field = parsed(result, key);
+    if (field.unreadable) throw new UnreadableResult(key);
+    if (field.value !== undefined) body[key] = field.value;
+    if (field.truncated) body.truncated = "true";
+  }
+  return body;
+}
+
+type Context = { newOutputPath: () => string };
+
+type Operation = {
+  /** The agent method; the first one the agent lists is used. */
+  methods: readonly string[];
+  /** "required": the body names a lease the runtime holds. "none": the agent asks for the token only. */
+  lease: "none" | "required";
+  /** True for a method that does not depend on leased computer use being there: only the method itself is checked. */
+  standalone?: boolean;
+  bodyBytes?: number;
+  timeoutMs?: number;
+  params(input: Fields, context: Context): Record<string, string>;
+  result(result: Record<string, string>): Record<string, unknown>;
+};
+
+const fields = (result: Record<string, string>) => shaped(result);
+const withElement = (result: Record<string, string>) => shaped(result, ["element"]);
+/**
+ * A screen answer. `apps` arrives as one JSON string: a list of
+ * {bundleId, onScreen, pid, windows}. Only those four are copied, each checked
+ * for type, and the list is cut to the cap. Anything else unreadable is left out.
+ */
+function screenResult(result: Record<string, string>): Record<string, unknown> {
+  const body = plain(result, ["apps"]);
+  const raw = result.apps;
+  if (typeof raw !== "string") return body;
+  let value: unknown;
+  try { value = raw.length <= 8_192 ? JSON.parse(raw) : undefined; } catch { value = undefined; }
+  if (!Array.isArray(value)) { body.appsUnreadable = "true"; return body; }
+  const apps: Array<Record<string, unknown>> = [];
+  for (const entry of value.slice(0, SCREEN_APPS_MAX)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const { bundleId, onScreen, pid, windows } = entry as Record<string, unknown>;
+    if (typeof bundleId !== "string" || !BUNDLE_ID.test(bundleId)) continue;
+    apps.push({
+      bundleId,
+      ...(typeof onScreen === "boolean" ? { onScreen } : {}),
+      ...(typeof pid === "number" && Number.isInteger(pid) && pid > 0 ? { pid } : {}),
+      ...(typeof windows === "number" && Number.isInteger(windows) && windows >= 0 ? { windows } : {}),
+    });
+  }
+  body.apps = apps;
+  return body;
+}
+const screenOnly = (input: Fields) => { const params: Record<string, string> = {}; screenId(input, params); return params; };
+
+/** The leased operations: one route each, mirroring the wire contract's methods. */
+const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
+  "POST /windows/order": {
+    methods: ["windows.order"], lease: "none",
+    params(input) {
+      const params: Record<string, string> = {};
+      const bounds = input.bounds;
+      if (bounds !== undefined && bounds !== null) {
+        if (typeof bounds !== "object" || Array.isArray(bounds)) throw new InvalidInput("bounds must be an object with x, y, width and height.");
+        const box = bounds as Fields;
+        const size = (key: string) => number(box, key, { min: 1, max: HOST_AGENT_COMPUTER_LIMITS.coordinate, required: true });
+        // The agent reads this one as "x,y,w,h".
+        params.bounds = [point(box, "x"), point(box, "y"), size("width"), size("height")].join(",");
+      }
+      return params;
+    },
+    result: (result) => shaped(result, ["windows"]),
+  },
+  "POST /windows/list": {
+    methods: ["windows.list"], lease: "required",
+    params(input) { const params: Record<string, string> = {}; appTarget(input, params); return params; },
+    result: (result) => shaped(result, ["windows"]),
+  },
+  "POST /inspect": {
+    methods: ["ui.inspect"], lease: "required", timeoutMs: 20_000,
+    params(input) {
+      const params: Record<string, string> = {};
+      appTarget(input, params);
+      put(params, "maxDepth", number(input, "maxDepth", { min: 1, max: HOST_AGENT_COMPUTER_LIMITS.inspectDepth, integer: true }));
+      put(params, "maxNodes", number(input, "maxNodes", { min: 1, max: HOST_AGENT_COMPUTER_LIMITS.inspectNodes, integer: true }));
+      return params;
+    },
+    result: (result) => shaped(result, ["nodes"]),
+  },
+  "POST /ocr": {
+    methods: ["capture.ocr"], lease: "required", timeoutMs: 30_000,
+    params(input) {
+      const params: Record<string, string> = {};
+      appTarget(input, params);
+      put(params, "windowId", number(input, "windowId", { min: 1, max: 4_294_967_295, integer: true }));
+      return params;
+    },
+    result: (result) => shaped(result, ["blocks"], ["text"]),
+  },
+  "POST /screenshot": {
+    // The agent still serves a capture to a caller with no lease, until the
+    // older path is removed. This route does not pass that on: it asks for a
+    // lease, and sends the lease id and secret together, never one alone.
+    methods: ["capture.screenshotAppWindow"], lease: "required", timeoutMs: 20_000,
+    params(input, context) {
+      const params: Record<string, string> = {};
+      appTarget(input, params);
+      // The agent reads this one as `windowID`.
+      put(params, "windowID", number(input, "windowId", { min: 1, max: 4_294_967_295, integer: true }));
+      params.output = context.newOutputPath();
+      return params;
+    },
+    result: fields,
+  },
+  "POST /click": {
+    methods: ["pointer.click"], lease: "required", timeoutMs: 15_000,
+    params(input) {
+      const params: Record<string, string> = {};
+      put(params, "x", point(input, "x"));
+      put(params, "y", point(input, "y"));
+      // The agent clicks the left button once. Delivery follows the lease's
+      // screen (blink on the agent's own, direct on the live one); leave it out.
+      put(params, "button", choice(input, "button", ["left"]));
+      put(params, "clickCount", number(input, "clickCount", { min: 1, max: 1, integer: true }));
+      put(params, "holdMs", number(input, "holdMs", { min: 0, max: HOST_AGENT_COMPUTER_LIMITS.pointerMs, integer: true }));
+      put(params, "delivery", choice(input, "delivery", ["blink", "direct"]));
+      return params;
+    },
+    result: fields,
+  },
+  "POST /scroll": {
+    methods: ["pointer.scroll"], lease: "required", timeoutMs: 15_000,
+    params(input) {
+      const params: Record<string, string> = {};
+      put(params, "x", point(input, "x"));
+      put(params, "y", point(input, "y"));
+      put(params, "deltaX", point(input, "deltaX", false));
+      put(params, "deltaY", point(input, "deltaY", false));
+      return params;
+    },
+    result: fields,
+  },
+  "POST /drag": {
+    methods: ["pointer.drag"], lease: "required", timeoutMs: 20_000,
+    params(input) {
+      const params: Record<string, string> = {};
+      for (const key of ["fromX", "fromY", "toX", "toY"]) put(params, key, point(input, key));
+      put(params, "durationMs", number(input, "durationMs", { min: 0, max: HOST_AGENT_COMPUTER_LIMITS.pointerMs, integer: true }));
+      return params;
+    },
+    result: fields,
+  },
+  "POST /key": {
+    methods: ["input.key"], lease: "required", timeoutMs: 15_000,
+    params(input) {
+      const params: Record<string, string> = {};
+      appTarget(input, params);
+      put(params, "key", text(input, "key", { pattern: KEY_NAME, required: true }));
+      const modifiers = list(input, "modifiers", 8)?.map((modifier) => modifier.toLowerCase());
+      if (modifiers?.some((modifier) => !MODIFIERS.has(modifier))) throw new InvalidInput(`modifiers must be from: ${[...MODIFIERS].join(", ")}.`);
+      if (modifiers?.length) params.modifiers = modifiers.join(",");
+      return params;
+    },
+    result: fields,
+  },
+  "POST /text": {
+    methods: ["input.text"], lease: "required", timeoutMs: 20_000, bodyBytes: HOST_AGENT_COMPUTER_LIMITS.textBodyBytes,
+    params(input) {
+      const params: Record<string, string> = {};
+      appTarget(input, params);
+      put(params, "text", text(input, "text", { max: HOST_AGENT_COMPUTER_LIMITS.textCharacters, required: true, multiline: true }));
+      return params;
+    },
+    result: fields,
+  },
+  "POST /press": {
+    methods: ["ui.press"], lease: "required", timeoutMs: 15_000,
+    params(input) {
+      const params: Record<string, string> = {};
+      appTarget(input, params);
+      put(params, "label", text(input, "label", { max: HOST_AGENT_COMPUTER_LIMITS.labelCharacters, required: true }));
+      put(params, "role", text(input, "role", { max: 64 }));
+      return params;
+    },
+    result: withElement,
+  },
+  "POST /set-value": {
+    methods: ["ui.setValue"], lease: "required", timeoutMs: 15_000, bodyBytes: HOST_AGENT_COMPUTER_LIMITS.textBodyBytes,
+    params(input) {
+      const params: Record<string, string> = {};
+      appTarget(input, params);
+      put(params, "label", text(input, "label", { max: HOST_AGENT_COMPUTER_LIMITS.labelCharacters, required: true }));
+      put(params, "role", text(input, "role", { max: 64 }));
+      const value = input.value;
+      if (typeof value !== "string" || value.length > HOST_AGENT_COMPUTER_LIMITS.textCharacters || CONTROL_CHARACTERS.test(value)) {
+        throw new InvalidInput(`value must be a string of at most ${HOST_AGENT_COMPUTER_LIMITS.textCharacters} characters.`);
+      }
+      params.value = value;
+      return params;
+    },
+    result: withElement,
+  },
+  "POST /launch": {
+    methods: ["app.launch"], lease: "required", timeoutMs: 20_000,
+    params(input) { const params: Record<string, string> = {}; appTarget(input, params, { bundleOnly: true }); return params; },
+    result: fields,
+  },
+  "POST /activate": {
+    methods: ["app.activate"], lease: "required", timeoutMs: 15_000,
+    params(input) { const params: Record<string, string> = {}; appTarget(input, params); return params; },
+    result: fields,
+  },
+  "POST /window/frame": {
+    methods: ["window.getFrame"], lease: "required",
+    params(input) { const params: Record<string, string> = {}; appTarget(input, params); return params; },
+    result: fields,
+  },
+  "POST /window/set-frame": {
+    methods: ["window.setFrame"], lease: "required", timeoutMs: 15_000,
+    params(input) {
+      const params: Record<string, string> = {};
+      appTarget(input, params);
+      put(params, "x", point(input, "x"));
+      put(params, "y", point(input, "y"));
+      put(params, "width", number(input, "width", { min: 1, max: HOST_AGENT_COMPUTER_LIMITS.coordinate, required: true }));
+      put(params, "height", number(input, "height", { min: 1, max: HOST_AGENT_COMPUTER_LIMITS.coordinate, required: true }));
+      return params;
+    },
+    result: fields,
+  },
+  "POST /screen/open": {
+    methods: ["screen.open"], lease: "required", timeoutMs: 20_000,
+    params(input) {
+      const params: Record<string, string> = {};
+      // The agent's own bounds for its screen.
+      const width = number(input, "width", { min: 640, max: 3_840, integer: true });
+      const height = number(input, "height", { min: 400, max: 2_160, integer: true });
+      if ((width === undefined) !== (height === undefined)) throw new InvalidInput("width and height must be given together.");
+      put(params, "width", width);
+      put(params, "height", height);
+      const pip = flag(input, "pip");
+      if (pip !== undefined) params.pip = pip ? "on" : "off";
+      put(params, "record", flag(input, "record"));
+      // The named apps' open windows move to the agent's own screen, and go back when the run ends.
+      screenApps(input, params, false);
+      return params;
+    },
+    result: screenResult,
+  },
+  "POST /screen/place": {
+    methods: ["screen.place"], lease: "required", timeoutMs: 20_000,
+    params(input) {
+      const params: Record<string, string> = {};
+      screenId(input, params, false);
+      screenApps(input, params, true);
+      return params;
+    },
+    result: screenResult,
+  },
+  "POST /record/stop": {
+    // Ends one recording begun under this lease. The agent waits for its helper to finish the movie.
+    methods: ["capture.recordStop"], lease: "required", timeoutMs: 15_000,
+    params(input) {
+      const params: Record<string, string> = {};
+      put(params, "recordingId", text(input, "recordingId", { pattern: RECORDING_ID, required: true }));
+      return params;
+    },
+    result: fields,
+  },
+  "POST /screen/close": { methods: ["screen.close"], lease: "required", timeoutMs: 15_000, params: screenOnly, result: screenResult },
+  "POST /screen/status": { methods: ["screen.status"], lease: "required", params: screenOnly, result: screenResult },
+  "POST /screen/snapshot": {
+    methods: ["screen.snapshot"], lease: "required", timeoutMs: 15_000,
+    params(input) {
+      // A lease has one screen, so the id may be left out.
+      const params: Record<string, string> = {};
+      screenId(input, params, false);
+      // One window of the screen, or the whole of it.
+      put(params, "windowId", number(input, "windowId", { min: 1, max: 4_294_967_295, integer: true }));
+      put(params, "full", flag(input, "full"));
+      return params;
+    },
+    result: screenResult,
+  },
+  "POST /screen/pip": { methods: ["screen.pip"], lease: "required", params: screenOnly, result: screenResult },
+  "POST /screen/record/start": { methods: ["screen.record.start"], lease: "required", timeoutMs: 15_000, params: screenOnly, result: screenResult },
+  "POST /screen/record/stop": { methods: ["screen.record.stop"], lease: "required", timeoutMs: 30_000, params: screenOnly, result: screenResult },
+});
+
+const ALLOWANCE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+// The operator's allowance list in Scout Computer: read it, take entries
+// away, or ask Scout Computer to show it. There is no route that adds an
+// allowance and there must never be one: only the operator's own click in
+// Scout Computer's prompt adds one.
+const ALLOWANCE_OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
+  "GET /allowances": {
+    methods: ["allowances.list"], lease: "none", standalone: true,
+    params: () => ({}),
+    result: (result) => shaped(result, ["allowances", "unanswered"]),
+  },
+  "POST /allowances/remove": {
+    methods: ["allowances.remove"], lease: "none", standalone: true,
+    params(input) { return { id: text(input, "id", { pattern: ALLOWANCE_ID, required: true })! }; },
+    result: fields,
+  },
+  "POST /allowances/remove-all": { methods: ["allowances.removeAll"], lease: "none", standalone: true, params: () => ({}), result: fields },
+  "POST /allowances/show": { methods: ["allowances.show"], lease: "none", standalone: true, params: () => ({}), result: fields },
+});
+
+const ALL_OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({ ...OPERATIONS, ...ALLOWANCE_OPERATIONS });
+
+const DRIVE_ROUTES = ["GET /capabilities", "GET /drive/status", "POST /drive/begin", "POST /drive/touch", "POST /drive/release"] as const;
+
+/** Every route of the family, as "METHOD /v1/host-agent/computer/...". */
+export const HOST_AGENT_COMPUTER_ROUTES: readonly string[] = Object.freeze(
+  [...DRIVE_ROUTES, ...Object.keys(ALL_OPERATIONS)].map((route) => route.replace(" ", ` ${HOST_AGENT_COMPUTER_PREFIX}`)),
+);
+
+const LEASE_FIELDS = ["leaseId", "agent", "task", "mode", "status", "consent", "screen", "startedAt", "lastActAt", "releasedAt", "outcome", "summary", "watchActivity"] as const;
+
+/** The parts of the agent's lease record a caller may see. Unknown fields are not copied. */
+function leaseSummary(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value as Fields;
+  if (typeof raw.leaseId !== "string" || !LEASE_ID.test(raw.leaseId)) return null;
+  const out: Record<string, unknown> = {};
+  for (const key of LEASE_FIELDS) {
+    const field = capped(raw[key], 512);
+    if (field !== undefined) out[key] = field;
+  }
+  for (const key of ["targets", "tiers"] as const) {
+    const entries = raw[key];
+    if (Array.isArray(entries)) out[key] = entries.filter((entry): entry is string => typeof entry === "string").slice(0, HOST_AGENT_COMPUTER_LIMITS.targets).map((entry) => entry.slice(0, 255));
+  }
+  if (typeof raw.pointerControl === "boolean") out.pointerControl = raw.pointerControl;
+  return out;
+}
+
+const csv = (value: string | undefined): string[] =>
+  (value ?? "").split(",").map((entry) => entry.trim().slice(0, 255)).filter(Boolean).slice(0, HOST_AGENT_COMPUTER_LIMITS.targets);
+
+export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostAgentComputer {
+  let call = deps.call;
+  let onAgentClose = deps.onAgentClose;
+  if (!call) {
+    const connection = new HeldComputerAgentConnection();
+    call = connection.call;
+    onAgentClose = (listener) => { connection.onClose(listener); };
+  }
+  const context: Context = { newOutputPath: deps.newOutputPath ?? (() => join(tmpdir(), `scout-computer-${randomUUID()}.png`)) };
+
+  /** Lease id to the agent's secret and the hash of the caller's drive token. Memory only; see the note at the top of this file. */
+  const held = new Map<string, { secret: string; tokenHash: Buffer }>();
+  const secrets = {
+    get size() { return held.size; },
+    values: () => [...held.values()].map((entry) => entry.secret),
+    keys: () => held.keys(),
+    has: (leaseId: string) => held.has(leaseId),
+    delete: (leaseId: string) => held.delete(leaseId),
+    clear: () => held.clear(),
+  };
+  const DRIVE_TOKEN = /^[A-Za-z0-9_-]{43}$/;
+  const hashToken = (token: string) => createHash("sha256").update(token).digest();
+  const NO_LEASE_HASH = hashToken(randomBytes(32).toString("base64url"));
+  const TOKEN_REQUIRED: HostAgentComputerAnswer = { status: 403, body: { error: "drive_token_required", detail: "This route needs leaseId and the driveToken that drive begin returned for it." } };
+  const TOKEN_MISMATCH: HostAgentComputerAnswer = {
+    status: 403,
+    body: { error: "drive_token_mismatch", detail: "The drive token does not match a lease the runtime holds. If the runtime restarted or the lease ended, begin again." },
+  };
+
+  /**
+   * The agent's secret for `leaseId`, or the refusal. The answer for a wrong
+   * token is the same as for a lease that does not exist, and the comparison
+   * takes the same time either way.
+   */
+  function unlock(leaseId: string, input: Fields): { secret: string } | HostAgentComputerAnswer {
+    const token = input.driveToken;
+    if (token === undefined || token === null || token === "") return TOKEN_REQUIRED;
+    const entry = held.get(leaseId);
+    const presented = hashToken(typeof token === "string" && DRIVE_TOKEN.test(token) ? token : "");
+    const matches = timingSafeEqual(presented, entry?.tokenHash ?? NO_LEASE_HASH);
+    return entry && matches ? { secret: entry.secret } : TOKEN_MISMATCH;
+  }
+  let methods: ReadonlySet<string> | null = null;
+
+  onAgentClose?.(() => {
+    // The agent cancels a connection's leases when the connection closes, and
+    // a restarted agent may have different methods.
+    secrets.clear();
+    methods = null;
+  });
+
+  /** No held secret may leave in a response, whatever field the agent put it in. */
+  function scrubbed<T extends Record<string, unknown>>(body: T): T {
+    if (secrets.size === 0) return body;
+    let serialized = JSON.stringify(body);
+    let found = false;
+    for (const secret of secrets.values()) {
+      const needle = JSON.stringify(secret).slice(1, -1);
+      if (needle && serialized.includes(needle)) { serialized = serialized.split(needle).join("[redacted]"); found = true; }
+    }
+    return found ? JSON.parse(serialized) as T : body;
+  }
+
+  function noAnswer(reply: HeldAgentReply): HostAgentComputerAnswer {
+    switch (reply.failure) {
+      case "busy":
+        return { status: 503, body: { error: "host_agent_busy", detail: "The runtime has too many Scout Computer calls waiting. Retry shortly." } };
+      case "timeout":
+        return { status: 502, body: { error: "host_agent_timeout", detail: "Scout Computer did not answer in time. Whether the call took effect is unknown; check before retrying." } };
+      case "closed":
+        return { status: 503, body: { error: "host_agent_unavailable", detail: "The connection to Scout Computer closed. Its leases have ended; begin again." } };
+      default:
+        return { status: 503, body: { error: "host_agent_unavailable", detail: "Scout Computer is not running or not reachable on this machine." } };
+    }
+  }
+
+  /** Maps by the bracket code only. The agent's prose is carried as detail, never read. */
+  function refused(reply: HeldAgentReply, leaseId?: string): HostAgentComputerAnswer {
+    if (reply.failure) return noAnswer(reply);
+    const message = typeof reply.error === "string" ? reply.error : "";
+    const code = BRACKET_CODE.exec(message)?.[1];
+    const detail = message.replace(BRACKET_CODE, "").slice(0, HOST_AGENT_COMPUTER_LIMITS.resultString);
+    if (code === "unsupported") {
+      // The agent has no such method, or removed it and names the replacement.
+      return { status: 503, body: scrubbed({ error: "host_agent_unsupported", ...(detail ? { detail } : {}) }) };
+    }
+    const status = code ? AGENT_CODE_STATUS[code] : undefined;
+    if (!code) {
+      return { status: 502, body: scrubbed({ error: "host_agent_error", detail: detail || "Scout Computer refused the call without a reason." }) };
+    }
+    if (status === undefined) {
+      // A code newer than this list: still a 502, but the code is passed on so it can be read.
+      return { status: 502, body: scrubbed({ error: code, ...(detail ? { detail } : {}) }) };
+    }
+    const answer = { status, body: scrubbed({ error: code, ...(detail ? { detail } : {}) }) };
+    if (leaseId && LEASE_OVER_CODES.has(code)) secrets.delete(leaseId);
+    return answer;
+  }
+
+  async function agentMethods(): Promise<ReadonlySet<string> | HostAgentComputerAnswer> {
+    if (methods) return methods;
+    const reply = await call!("ping", {}, { timeoutMs: 3_000 });
+    if (!reply.ok) return reply.failure ? noAnswer(reply) : { status: 503, body: { error: "host_agent_unavailable", detail: "Scout Computer did not answer ping." } };
+    const have = new Set((reply.result?.methods ?? "").split(",").map((name) => name.trim()).filter(Boolean));
+    methods = have;
+    return have;
+  }
+
+  const unsupported = (method: string): HostAgentComputerAnswer =>
+    ({ status: 503, body: { error: "host_agent_unsupported", detail: `This Scout Computer predates ${method}; update it.` } });
+
+  const leased = (have: ReadonlySet<string>) => LEASED_COMPUTER_METHODS.some((method) => have.has(method));
+
+  async function capabilities(): Promise<HostAgentComputerAnswer> {
+    const have = await agentMethods();
+    if (!(have instanceof Set)) return { status: 200, body: { reachable: false, leased: false, methods: [] } };
+    const known = new Set<string>(["drive.begin", "drive.status", "drive.touch", "drive.release"]);
+    for (const operation of Object.values(ALL_OPERATIONS)) for (const method of operation.methods) known.add(method);
+    return { status: 200, body: { reachable: true, leased: leased(have), methods: [...known].filter((method) => have.has(method)).sort() } };
+  }
+
+  /** The drive routes need the leased form of `drive.*`, which only a leased agent has. */
+  async function leasedAgent(method: string): Promise<HostAgentComputerAnswer | null> {
+    const have = await agentMethods();
+    if (!(have instanceof Set)) return have as HostAgentComputerAnswer;
+    return have.has(method) && leased(have) ? null : unsupported(`leased ${method}`);
+  }
+
+  async function driveBegin(input: Fields): Promise<HostAgentComputerAnswer> {
+    const params: Record<string, string> = {};
+    put(params, "task", text(input, "task", { max: HOST_AGENT_COMPUTER_LIMITS.taskCharacters, required: true })?.trim());
+    if (!params.task) throw new InvalidInput("task is required.");
+    params.agent = text(input, "agent", { max: 128 })?.trim() || "scout";
+    put(params, "mode", choice(input, "mode", ["background", "attention"]));
+    put(params, "sessionId", text(input, "sessionId"));
+    put(params, "project", text(input, "project", { max: 512 }));
+    put(params, "watchBundleId", text(input, "watchBundleId", { pattern: BUNDLE_ID }));
+    const targets = list(input, "targets", HOST_AGENT_COMPUTER_LIMITS.targets);
+    if (!targets?.length) throw new InvalidInput("targets is required: bundle ids, agent-screen, or any-app.");
+    for (const target of targets) {
+      if (target !== "agent-screen" && target !== "any-app" && !(BUNDLE_ID.test(target) && target.includes("."))) {
+        throw new InvalidInput("each target must be a bundle id such as com.apple.Safari, agent-screen, or any-app.");
+      }
+    }
+    params.targets = targets.join(",");
+    const tiers = list(input, "tiers", 2);
+    if (!tiers?.length || tiers.some((tier) => tier !== "read" && tier !== "act")) throw new InvalidInput("tiers is required: read, act, or both.");
+    params.tiers = tiers.join(",");
+    params.screen = choice(input, "screen", ["agent", "live"]) ?? "agent";
+
+    const missing = await leasedAgent("drive.begin");
+    if (missing) return missing;
+    const reply = await call!("drive.begin", params, { timeoutMs: 10_000 });
+    if (!reply.ok) return refused(reply);
+    const result = reply.result ?? {};
+    let lease: Record<string, unknown> | null = null;
+    try { lease = leaseSummary(JSON.parse(result.lease ?? "null")); } catch { lease = null; }
+    const leaseId = typeof lease?.leaseId === "string" ? lease.leaseId : undefined;
+    const secret = result.leaseSecret;
+    const consent = result.consent === "pending" || result.consent === "active" ? result.consent : undefined;
+    if (!leaseId || !secret || !consent) {
+      // Without all three the lease could never act through the runtime.
+      if (leaseId) await call!("drive.release", { leaseId, outcome: "cancelled", ...(secret ? { leaseSecret: secret } : {}) }, { timeoutMs: 5_000 });
+      return { status: 502, body: { error: "host_agent_error", detail: "Scout Computer began a lease without a lease id, a secret or a consent state; the lease was released." } };
+    }
+    // Issued once, here. Only its hash is kept.
+    const driveToken = randomBytes(32).toString("base64url");
+    held.set(leaseId, { secret, tokenHash: hashToken(driveToken) });
+    return {
+      status: 200,
+      body: scrubbed({
+        leaseId,
+        driveToken,
+        consent,
+        targets: csv(result.targets),
+        tiers: csv(result.tiers),
+        screen: capped(result.screen, 16) ?? params.screen,
+        ...(capped(result.status, 64) ? { status: capped(result.status, 64) } : {}),
+        lease,
+      }),
+    };
+  }
+
+  async function driveStatus(): Promise<HostAgentComputerAnswer> {
+    const missing = await leasedAgent("drive.status");
+    if (missing) return missing;
+    const reply = await call!("drive.status", {}, { timeoutMs: 5_000 });
+    if (!reply.ok) return refused(reply);
+    const field = parsed(reply.result ?? {}, "snapshot");
+    const snapshot = field.value && typeof field.value === "object" && !Array.isArray(field.value) ? field.value as Fields : null;
+    if (!snapshot) return { status: 502, body: { error: "host_agent_error", detail: "Scout Computer sent an unreadable drive status." } };
+    const leases: Record<string, unknown>[] = [];
+    for (const value of Array.isArray(snapshot.leases) ? snapshot.leases.slice(0, HOST_AGENT_COMPUTER_LIMITS.leases) : []) {
+      const lease = leaseSummary(value);
+      if (!lease) continue;
+      const leaseId = lease.leaseId as string;
+      // A released lease can never act again.
+      if (typeof lease.releasedAt === "string" && lease.releasedAt) secrets.delete(leaseId);
+      leases.push({ ...lease, held: secrets.has(leaseId) });
+    }
+    return { status: 200, body: scrubbed({ connected: true, state: capped(snapshot.state, 64) ?? "idle", leases }) };
+  }
+
+  async function driveTouch(input: Fields): Promise<HostAgentComputerAnswer> {
+    const leaseId = text(input, "leaseId", { pattern: LEASE_ID, required: true })!;
+    const raw = input.note;
+    if (typeof raw !== "string" || raw.length > 4_000) throw new InvalidInput("note must be a string of at most 4000 characters.");
+    const note = normalizeDriveNoteLine(raw);
+    if (!note.line) throw new InvalidInput("note must not be empty.");
+    const unlocked = unlock(leaseId, input);
+    if (!("secret" in unlocked)) return unlocked;
+    const secret = unlocked.secret;
+    const missing = await leasedAgent("drive.touch");
+    if (missing) return missing;
+    const reply = await call!("drive.touch", { leaseId, leaseSecret: secret, watchActivity: note.line }, { timeoutMs: 5_000 });
+    if (!reply.ok) return refused(reply, leaseId);
+    return { status: 200, body: scrubbed({ leaseId, status: capped(reply.result?.status, 64) ?? "", line: note.line, truncated: note.truncated }) };
+  }
+
+  async function driveRelease(input: Fields): Promise<HostAgentComputerAnswer> {
+    const leaseId = text(input, "leaseId", { pattern: LEASE_ID, required: true })!;
+    const params: Record<string, string> = { leaseId };
+    put(params, "outcome", choice(input, "outcome", ["done", "failed", "cancelled"]));
+    put(params, "summary", text(input, "summary", { max: HOST_AGENT_COMPUTER_LIMITS.taskCharacters }));
+    const unlocked = unlock(leaseId, input);
+    if (!("secret" in unlocked)) return unlocked;
+    const secret = unlocked.secret;
+    const missing = await leasedAgent("drive.release");
+    if (missing) return missing;
+    const reply = await call!("drive.release", { ...params, leaseSecret: secret }, { timeoutMs: 10_000 });
+    if (!reply.ok) return refused(reply, leaseId);
+    const body = scrubbed({ leaseId, status: capped(reply.result?.status, 64) ?? "released" });
+    secrets.delete(leaseId);
+    return { status: 200, body };
+  }
+
+  async function operate(operation: Operation, input: Fields): Promise<HostAgentComputerAnswer> {
+    const leaseId = operation.lease === "required" ? text(input, "leaseId", { pattern: LEASE_ID, required: true })! : undefined;
+    // The token is checked before anything else is read and before the agent is asked anything.
+    const unlocked = leaseId ? unlock(leaseId, input) : undefined;
+    if (unlocked && !("secret" in unlocked)) return unlocked;
+    const params = operation.params(input, context);
+    const have = await agentMethods();
+    if (!(have instanceof Set)) return have as HostAgentComputerAnswer;
+    const method = operation.methods.find((name) => have.has(name));
+    if (!method || !(operation.standalone || leased(have))) return unsupported(operation.methods[0]!);
+    if (leaseId && unlocked && "secret" in unlocked) {
+      params.leaseId = leaseId;
+      params.leaseSecret = unlocked.secret;
+    }
+    const reply = await call!(method, params, { timeoutMs: operation.timeoutMs ?? 10_000 });
+    if (!reply.ok) return refused(reply, leaseId);
+    try {
+      return { status: 200, body: scrubbed({ ...operation.result(reply.result ?? {}), ...(params.leaseId ? { leaseId: params.leaseId } : {}) }) };
+    } catch (error) {
+      if (!(error instanceof UnreadableResult)) throw error;
+      return { status: 502, body: { error: "host_agent_error", detail: `Scout Computer sent an unreadable ${error.message} for ${method}.` } };
+    }
+  }
+
+  /** "POST /v1/host-agent/computer/click" to "POST /click". */
+  const local = (route: string) => route.replace(` ${HOST_AGENT_COMPUTER_PREFIX}/`, " /");
+
+  return {
+    heldLeaseIds: () => [...secrets.keys()],
+    bodyLimit(route) {
+      const key = local(route);
+      if ((DRIVE_ROUTES as readonly string[]).includes(key)) return HOST_AGENT_COMPUTER_LIMITS.bodyBytes;
+      const operation = ALL_OPERATIONS[key];
+      return operation ? operation.bodyBytes ?? HOST_AGENT_COMPUTER_LIMITS.bodyBytes : undefined;
+    },
+    async handle(route, input) {
+      const key = local(route);
+      try {
+        if (key === "GET /capabilities") return await capabilities();
+        if (key === "GET /drive/status") return await driveStatus();
+        const operation = ALL_OPERATIONS[key];
+        if (!operation && !(DRIVE_ROUTES as readonly string[]).includes(key)) return { status: 404, body: { error: "not_found" } };
+        if (key.startsWith("GET ")) return await operate(operation!, {});
+        if (!input || typeof input !== "object" || Array.isArray(input)) throw new InvalidInput("The request body must be a JSON object.");
+        const fields = input as Fields;
+        if (key === "POST /drive/begin") return await driveBegin(fields);
+        const answer = key === "POST /drive/touch" ? await driveTouch(fields)
+          : key === "POST /drive/release" ? await driveRelease(fields)
+          : await operate(operation!, fields);
+        // The token the caller presented goes back in no response, whatever echoed it.
+        const presented = fields.driveToken;
+        if (typeof presented === "string" && presented.length >= 16) {
+          const serialized = JSON.stringify(answer.body);
+          if (serialized.includes(presented)) return { status: answer.status, body: JSON.parse(serialized.split(presented).join("[redacted]")) };
+        }
+        return answer;
+      } catch (error) {
+        if (error instanceof InvalidInput) return { status: 400, body: { error: "invalid_params", detail: error.message } };
+        throw error;
+      }
+    },
+  };
+}
+
+let shared: HostAgentComputer | undefined;
+
+/**
+ * Serves /v1/host-agent/computer/*. Local only, by the same rule as the
+ * terminal routes: this acts on the machine's own desktop, so no remote,
+ * guest, scoped, browser-origin or forwarded request may reach it, whatever
+ * mode the mesh gate runs in.
+ */
+export async function handleHostAgentComputerRoute(
+  request: RuntimeHttpRequestLike,
+  response: RuntimeHttpResponseLike,
+  url: URL,
+  service?: HostAgentComputer,
+): Promise<boolean> {
+  if (!url.pathname.startsWith(`${HOST_AGENT_COMPUTER_PREFIX}/`)) return false;
+  const reads = request.method === "GET" && (url.pathname === "/v1/host-agent/computer/capabilities" || url.pathname === "/v1/host-agent/computer/drive/status" || url.pathname === "/v1/host-agent/computer/allowances");
+  const allowances = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/allowances/remove" || url.pathname === "/v1/host-agent/computer/allowances/remove-all" || url.pathname === "/v1/host-agent/computer/allowances/show");
+  const drives = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/drive/begin" || url.pathname === "/v1/host-agent/computer/drive/touch" || url.pathname === "/v1/host-agent/computer/drive/release");
+  const observes = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/windows/order" || url.pathname === "/v1/host-agent/computer/windows/list" || url.pathname === "/v1/host-agent/computer/inspect" || url.pathname === "/v1/host-agent/computer/ocr" || url.pathname === "/v1/host-agent/computer/screenshot");
+  const windows = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/activate" || url.pathname === "/v1/host-agent/computer/window/frame" || url.pathname === "/v1/host-agent/computer/window/set-frame");
+  const acts = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/click" || url.pathname === "/v1/host-agent/computer/scroll" || url.pathname === "/v1/host-agent/computer/drag" || url.pathname === "/v1/host-agent/computer/key" || url.pathname === "/v1/host-agent/computer/text" || url.pathname === "/v1/host-agent/computer/press" || url.pathname === "/v1/host-agent/computer/set-value" || url.pathname === "/v1/host-agent/computer/launch");
+  const screens = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/screen/open" || url.pathname === "/v1/host-agent/computer/screen/close" || url.pathname === "/v1/host-agent/computer/screen/status" || url.pathname === "/v1/host-agent/computer/screen/snapshot" || url.pathname === "/v1/host-agent/computer/screen/pip" || url.pathname === "/v1/host-agent/computer/screen/record/start" || url.pathname === "/v1/host-agent/computer/screen/record/stop" || url.pathname === "/v1/host-agent/computer/screen/place" || url.pathname === "/v1/host-agent/computer/record/stop");
+  if (!(reads || allowances || drives || observes || windows || acts || screens)) return false;
+
+  const context = request.transportContext;
+  if (!context || (!["unix-socket", "loopback"].includes(context.transport) || context.guest || context.scoped || context.peer)
+    || request.headers.origin || request.headers["x-openscout-forwarded-node-id"]) {
+    json(response, 403, { error: "local_only" }); return true;
+  }
+  const computer = service ?? (shared ??= createHostAgentComputer());
+  const route = `${request.method} ${url.pathname}`;
+  let input: unknown;
+  if (request.method === "POST") {
+    try { input = await readRequestBody<unknown>(request, { maxBytes: computer.bodyLimit(route) ?? HOST_AGENT_COMPUTER_LIMITS.bodyBytes }); }
+    catch (error) { badRequest(response, error); return true; }
+  }
+  const answer = await computer.handle(route, input);
+  json(response, answer.status, answer.body);
+  return true;
+}

@@ -8,24 +8,53 @@ const COMPUTER_HELP = `scout computer — Scout Computer native desktop automati
 Usage:
   scout computer status [--json]
   scout computer drive status [--json]
-  scout computer drive begin --task <text> [--agent <name>] [--mode background|attention] [--pointer-control] [--json]
-  scout computer drive note <line> [--lease-id <id>] [--json]
-  scout computer drive release --lease-id <id> [--outcome done|failed|cancelled] [--summary <text>] [--json]
-  scout computer layer open [--bundle-id <id> | --pid <n>] [--window-id <n>] [--window-title <text>] [--width <n> --height <n>] [--no-pip] [--json]
-  scout computer layer status [--json]
-  scout computer layer snapshot [--window-id <n>] [--full] [--output <path>] [--json]
-  scout computer layer pip [--json]
-  scout computer layer close [--json]
-  scout computer windows [--bundle-id <id> | --app <name> | --pid <n>] [--raise] [--json]
-  scout computer screenshot [--bundle-id <id> | --app <name> | --pid <n>] [--window-id <n>] [--output <path>] [--json]
-  scout computer focus [--bundle-id <id> | --app <name> | --pid <n>] [--title <title>] [--launch] [--json]
-  scout computer inspect [--bundle-id <id> | --app <name> | --pid <n>] [--json]
-  scout computer click --x <n> --y <n> [--lease-id <id>] [--json]
-  scout computer type <text> [--bundle-id <id> | --app <name> | --pid <n>] [--lease-id <id>] [--json]
-  scout computer key <key> [--modifiers <cmd,shift,...>] [--bundle-id <id> | --app <name> | --pid <n>] [--lease-id <id>] [--json]
-  scout computer scroll [--delta-y <n>] [--delta-x <n>] [--x <n>] [--y <n>] [--lease-id <id>] [--json]
-  scout computer drag --from-x <n> --from-y <n> --to-x <n> --to-y <n> [--lease-id <id>] [--json]
-  scout computer ocr <imagePath> [--json]`;
+  scout computer drive begin --task <text> [--agent <name>] [--mode background|attention] [--pointer-control]
+                             [--targets <id,id,...>] [--tiers read|act|read,act] [--screen agent|live] [--json]
+  scout computer drive note <line> [--lease-id <id> [--drive-token <token>]] [--json]
+  scout computer drive release --lease-id <id> [--drive-token <token>] [--outcome done|failed|cancelled] [--summary <text>] [--json]
+  scout computer layer open [--bundle-id <id> | --pid <n>] [--window-id <n>] [--window-title <text>] [--width <n> --height <n>] [--no-pip] [--lease-id <id> [--drive-token <token>] [--apps <id,id,...>]] [--json]
+  scout computer layer place --apps <id,id,...> --lease-id <id> [--drive-token <token>] [--screen-id <id>] [--json]
+  scout computer layer status [--lease-id <id> [--drive-token <token>] [--screen-id <id>]] [--json]
+  scout computer layer snapshot [--window-id <n>] [--full] [--output <path>] [--lease-id <id> [--drive-token <token>] [--screen-id <id>]] [--json]
+  scout computer layer pip [--lease-id <id> [--drive-token <token>] [--screen-id <id>]] [--json]
+  scout computer layer close [--lease-id <id> [--drive-token <token>] [--screen-id <id>]] [--json]
+  scout computer windows [--bundle-id <id> | --app <name> | --pid <n>] [--raise] [--lease-id <id> [--drive-token <token>]] [--json]
+  scout computer screenshot [--bundle-id <id> | --app <name> | --pid <n>] [--window-id <n>] [--output <path>] [--lease-id <id> [--drive-token <token>]] [--json]
+  scout computer focus [--bundle-id <id> | --app <name> | --pid <n>] [--title <title>] [--launch] [--lease-id <id> [--drive-token <token>]] [--json]
+  scout computer inspect [--bundle-id <id> | --app <name> | --pid <n>] [--lease-id <id> [--drive-token <token>]] [--json]
+  scout computer click --x <n> --y <n> [--lease-id <id> [--drive-token <token>]] [--json]
+  scout computer type <text> [--bundle-id <id> | --app <name> | --pid <n>] [--lease-id <id> [--drive-token <token>]] [--json]
+  scout computer key <key> [--modifiers <cmd,shift,...>] [--bundle-id <id> | --app <name> | --pid <n>] [--lease-id <id> [--drive-token <token>]] [--json]
+  scout computer scroll [--delta-y <n>] [--delta-x <n>] [--x <n>] [--y <n>] [--lease-id <id> [--drive-token <token>]] [--json]
+  scout computer drag --from-x <n> --from-y <n> --to-x <n> --to-y <n> [--lease-id <id> [--drive-token <token>]] [--json]
+  scout computer ocr <imagePath> [--json]
+
+drive note sets the active drive's current activity line, shown to the operator
+in the supervision HUD. Each note replaces the last one. Line breaks and control
+characters become spaces; a line over 200 characters is trimmed.
+
+drive begin --targets names what the run may touch: app bundle ids such as
+com.apple.Safari, or agent-screen for the agent's own off-screen display.
+--tiers is read (windows, UI tree, screenshots), act (pointer, keys, text) or
+both; the default is read. --screen is agent (the default) or live, the
+operator's screen. When the host's Scout Computer and runtime support scoped
+leases, the answer says consent: active (use the lease now) or consent: pending
+(the operator has been asked at the host; each act answers pending until they
+decide). On an older host these three options are not applied, and the answer
+says so.
+
+A lease begun with --targets on such a host also prints a drive token, once.
+Every later command for that lease needs both:
+  --lease-id <id> --drive-token <token>
+or the token in the environment: SCOUT_DRIVE_TOKEN=<token>. The token is what
+lets this lease be used; keep it out of logs and shared output.
+
+layer with --lease-id uses that lease's own agent screen, through the runtime.
+layer open --apps (or --bundle-id) and layer place --apps name up to 4 apps by
+bundle id, each named on the lease: all the open windows of those apps move to
+the agent's own screen, and they go back when the run ends. --pid, --window-id
+and --window-title are not taken there. layer open prints the screenId; layer
+status, pip and close need --screen-id <id> with --lease-id.`;
 
 const BOOLEAN_FLAGS = new Set(["raise", "launch", "pointer-control", "full", "no-pip", "pip"]);
 
@@ -76,6 +105,9 @@ export async function runComputerCommand(
   args: string[],
   client: ScoutComputerClient = createScoutComputerClient(),
 ): Promise<void> {
+  /** --drive-token, else SCOUT_DRIVE_TOKEN. Used only together with --lease-id. */
+  const driveToken = (flags: Record<string, string | boolean>): string | undefined =>
+    strFlag(flags, "drive-token") ?? (context.env.SCOUT_DRIVE_TOKEN?.trim() || undefined);
   const subcommand = args[0];
   if (!subcommand || subcommand === "help" || subcommand === "--help" || subcommand === "-h") {
     context.output.writeText(COMPUTER_HELP);
@@ -103,7 +135,17 @@ export async function runComputerCommand(
       const task = strFlag(flags, "task") ?? positional.join(" ");
       if (!task) throw new ScoutCliError("scout computer drive begin requires --task <text>");
       const mode = strFlag(flags, "mode");
+      const targets = strFlag(flags, "targets")?.split(",").map((entry) => entry.trim()).filter(Boolean);
+      const tiers = strFlag(flags, "tiers")?.split(",").map((entry) => entry.trim()).filter(Boolean);
+      if (tiers?.some((tier) => tier !== "read" && tier !== "act")) throw new ScoutCliError("--tiers must be read, act, or read,act");
+      const screen = strFlag(flags, "screen");
+      if (screen !== undefined && screen !== "agent" && screen !== "live") throw new ScoutCliError("--screen must be agent or live");
+      if ((tiers?.length || screen) && !targets?.length) throw new ScoutCliError("--tiers and --screen need --targets <bundle ids or agent-screen>");
       receipt = await client.driveBegin({
+        // One process per command: the token has to be printed to be usable later.
+        ...(targets?.length ? { targets, revealDriveToken: true } : {}),
+        ...(tiers?.length ? { tiers: tiers as Array<"read" | "act"> } : {}),
+        ...(screen ? { screen } : {}),
         task,
         agent: strFlag(flags, "agent"),
         mode: mode === "attention" ? "attention" : "background",
@@ -114,20 +156,35 @@ export async function runComputerCommand(
       if (!leaseId) throw new ScoutCliError("scout computer drive release requires --lease-id <id>");
       receipt = await client.driveRelease({
         leaseId,
+        ...(driveToken(flags) ? { driveToken: driveToken(flags) } : {}),
         outcome: strFlag(flags, "outcome"),
         summary: strFlag(flags, "summary"),
       });
     } else if (action === "note") {
       const line = positional.join(" ") || strFlag(flags, "line");
       if (!line) throw new ScoutCliError("scout computer drive note requires a status line");
-      receipt = await client.driveNote({ line, leaseId: strFlag(flags, "lease-id") });
+      receipt = await client.driveNote({ line, leaseId: strFlag(flags, "lease-id"), ...(driveToken(flags) ? { driveToken: driveToken(flags) } : {}) });
     } else {
       throw new ScoutCliError(`unknown drive subcommand: ${action} (try: status|begin|note|release)`);
     }
     if (context.output.mode === "json") {
       context.output.writeValue(receipt, () => "");
     } else if (receipt.ok) {
-      context.output.writeText(`${receipt.action}: ok${receipt.leaseId ? ` · ${receipt.leaseId}` : ""}`);
+      const data = receipt.data as { truncated?: boolean; consent?: unknown; next?: unknown; note?: unknown; driveToken?: unknown } | undefined;
+      const trimmed = action === "note" && data?.truncated === true;
+      const begun = action === "begin"
+        ? [
+            typeof data?.consent === "string" ? ` · consent: ${data.consent}` : "",
+            typeof data?.next === "string" ? `\n${data.next}` : "",
+            typeof data?.driveToken === "string"
+              ? `\ndrive token: ${data.driveToken}\nShown once. Later commands need: --lease-id ${receipt.leaseId ?? "<id>"} --drive-token <token> (or SCOUT_DRIVE_TOKEN=<token>).`
+              : "",
+            typeof data?.note === "string" ? `\n${data.note}` : "",
+          ].join("")
+        : "";
+      context.output.writeText(
+        `${receipt.action}: ok${receipt.leaseId ? ` · ${receipt.leaseId}` : ""}${trimmed ? " · trimmed to 200 characters" : ""}${begun}`,
+      );
     } else {
       throw new ScoutCliError(receipt.error ?? `computer drive ${action} failed`);
     }
@@ -141,8 +198,13 @@ export async function runComputerCommand(
       return;
     }
     const { flags } = parseArgs(args.slice(2));
+    const layerLeaseId = strFlag(flags, "lease-id");
+    const layerRef = layerLeaseId
+      ? { leaseId: layerLeaseId, ...(driveToken(flags) ? { driveToken: driveToken(flags) } : {}), ...(strFlag(flags, "screen-id") ? { screenId: strFlag(flags, "screen-id") } : {}) }
+      : {};
+    if (strFlag(flags, "apps") && !layerLeaseId) throw new ScoutCliError("--apps needs --lease-id: apps are named only under a scoped lease");
     if (action === "status") {
-      const status = await client.layerStatus();
+      const status = await client.layerStatus(layerRef);
       context.output.writeValue(status, () => `active: ${status.active ? "yes" : "no"}${status.pid ? ` (pid ${status.pid})` : ""}`);
       return;
     }
@@ -157,19 +219,26 @@ export async function runComputerCommand(
         windowId: numFlag(flags, "window-id"),
         windowTitle: strFlag(flags, "window-title"),
         owner: "detached",
+        ...layerRef,
+        ...(layerLeaseId && strFlag(flags, "apps") ? { apps: strFlag(flags, "apps")!.split(",").map((app) => app.trim()).filter(Boolean) } : {}),
       });
+    } else if (action === "place") {
+      const apps = (strFlag(flags, "apps") ?? "").split(",").map((app) => app.trim()).filter(Boolean);
+      if (!apps.length) throw new ScoutCliError("layer place needs --apps <id,id,...>");
+      receipt = await client.layerPlace({ apps, ...layerRef });
     } else if (action === "close") {
-      receipt = await client.layerClose();
+      receipt = await client.layerClose(layerRef);
     } else if (action === "snapshot") {
       receipt = await client.layerSnapshot({
         windowId: numFlag(flags, "window-id"),
         full: Boolean(flags.full),
         out: strFlag(flags, "output") ?? strFlag(flags, "out"),
+        ...layerRef,
       });
     } else if (action === "pip") {
-      receipt = await client.layerPip();
+      receipt = await client.layerPip(layerRef);
     } else {
-      throw new ScoutCliError(`unknown layer subcommand: ${action} (try: open|close|status|snapshot|pip)`);
+      throw new ScoutCliError(`unknown layer subcommand: ${action} (try: open|place|close|status|snapshot|pip)`);
     }
     if (context.output.mode === "json") {
       context.output.writeValue(receipt, () => "");
@@ -209,30 +278,34 @@ export async function runComputerCommand(
     return;
   }
 
+  const flaggedLeaseId = strFlag(flags, "lease-id");
+  const leased = flaggedLeaseId ? { leaseId: flaggedLeaseId, ...(driveToken(flags) ? { driveToken: driveToken(flags) } : {}) } : {};
   let receipt;
   if (subcommand === "windows") {
-    receipt = await client.listWindows({ ...target, raise: Boolean(flags.raise) });
+    receipt = await client.listWindows({ ...target, raise: Boolean(flags.raise), ...leased });
   } else if (subcommand === "screenshot") {
     receipt = await client.screenshot({
       ...target,
+      ...leased,
       windowId: numFlag(flags, "window-id"),
       outputPath: strFlag(flags, "output"),
     });
   } else if (subcommand === "focus") {
     receipt = await client.focus({
       ...target,
+      ...leased,
       title: strFlag(flags, "title"),
       launch: Boolean(flags.launch),
     });
   } else if (subcommand === "inspect") {
-    receipt = await client.inspect(target);
+    receipt = await client.inspect({ ...target, ...leased });
   } else if (subcommand === "click" || subcommand === "type" || subcommand === "key" || subcommand === "scroll" || subcommand === "drag" || subcommand === "ocr") {
     const kind = subcommand as ComputerActKind;
     const hasTarget = Boolean(target.bundleId || target.app || target.pid !== undefined);
     const leaseId = strFlag(flags, "lease-id");
     const payload: Parameters<ScoutComputerClient["act"]>[0] = {
       kind,
-      ...(leaseId ? { leaseId } : {}),
+      ...(leaseId ? { leaseId, ...(driveToken(flags) ? { driveToken: driveToken(flags) } : {}) } : {}),
       ...(hasTarget ? { target } : {}),
     };
     if (kind === "click") {
