@@ -145,6 +145,7 @@ const expectedRouteInventory = [
   "GET /v1/runtime-catalog",
   "GET /v1/session-names",
   "GET /v1/shows",
+  "GET /v1/shows/:id",
   "GET /v1/shows/:id/bytes",
   "GET /v1/shows/capability",
   "GET /v1/shows/events",

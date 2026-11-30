@@ -1157,6 +1157,9 @@ export async function decideHostPairingRequest(
 ): Promise<{ ok: true; request: PairRequest } | { ok: false; status: 404 | 409 | 503; error: string }> {
   const before = store.get(token);
   if (!before) return { ok: false, status: 404, error: "Unknown or expired pairing request" };
+  if (decision === "approve" && before.route !== "account" && !resolveScoutPairingConfig().secure) {
+    return { ok: false, status: 503, error: "Enable secure pairing on this host before approving the request" };
+  }
   const request = store.decide(token, decision, "pending");
   if (!request) return { ok: false, status: 409, error: "Pairing request was already answered or expired" };
   // An account peer is already connected and waiting. This row's conditional

@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { resolveOpenScoutPairingHome } from "@openscout/runtime/config";
 import { join } from "node:path";
 import { createServer } from "node:net";
 import { randomUUID } from "node:crypto";
@@ -23,7 +23,7 @@ const temporaryFiles: string[] = [];
 
 /** The blob and its metadata sidecar, as `storePairingAttachmentBlob` writes them. */
 function attachmentPaths(id: string): [string, string] {
-  const root = join(homedir(), ".scout", "pairing", "attachments");
+  const root = join(resolveOpenScoutPairingHome(), "attachments");
   return [join(root, id), join(root, `${id}.json`)];
 }
 
@@ -242,7 +242,7 @@ test("an attachment left by a previous broker process is rebuilt from its sideca
   const id = `att-${randomUUID()}`;
   const [blobPath, sidecarPath] = attachmentPaths(id);
   temporaryFiles.push(blobPath, sidecarPath);
-  await mkdir(join(homedir(), ".scout", "pairing", "attachments"), { recursive: true });
+  await mkdir(join(resolveOpenScoutPairingHome(), "attachments"), { recursive: true });
   await writeFile(blobPath, "restarted\n", "utf8");
   const expiresAt = Date.now() + 60_000;
   await writeFile(

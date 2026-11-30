@@ -155,7 +155,7 @@ test("POST /v1/shows replays a removed source and rejects changes to the origina
   await rm(join(workspace, input.path));
   await rm(join(workspace, body.path));
   const repeated = await http(store, "/v1/shows", { method: "POST", body });
-  expect(repeated.status).toBe(200); expect(JSON.parse(repeated.bytes.toString())).toEqual({ show, replayed: true });
+  expect(repeated.status).toBe(200); expect(JSON.parse(repeated.bytes.toString())).toEqual({ show, replayed: true, url: `http://127.0.0.1:43120/show/${show.id}` });
   for (const change of [{ path: input.path }, { caption: "changed" }]) {
     const conflict = await http(store, "/v1/shows", { method: "POST", body: { ...body, ...change } });
     expect(conflict.status).toBe(409);
@@ -163,4 +163,69 @@ test("POST /v1/shows replays a removed source and rejects changes to the origina
   }
   expect((await http(store, "/v1/shows", { method: "POST", body: { ...body, requestId: "x".repeat(257) } })).status).toBe(400);
   expect(JSON.parse((await http(store, "/v1/shows/capability")).bytes.toString())["shows.requestId"]).toBe(true);
+});
+
+test("multi-file show packet returns clickable URL, detail lookup with revisions and siblings, and projectRoot-free list", async () => {
+  const { workspace, store, input } = await fixture({ fileBytes: 4096, storeBytes: 65536, records: 100 });
+  await writeFile(join(workspace, "brief.md"), "# Memory design\n");
+  await writeFile(join(workspace, "diagram.html"), "<html><body>svg</body></html>");
+
+  const created = await http(store, "/v1/shows", {
+    method: "POST",
+    body: {
+      paths: ["brief.md", "diagram.html"],
+      title: "Memory architecture",
+      caption: "Review the two-plane design",
+      questions: ["Canonical write source: SQLite or Markdown?", "Ship Slice 1 first?"],
+      caller: { actorId: input.agentId, currentDirectory: workspace },
+    },
+  });
+  expect(created.status).toBe(201);
+  const createdBody = JSON.parse(created.bytes.toString()) as {
+    show: { id: string; title?: string; questions?: string[]; packetId?: string; packetIndex?: number };
+    shows: Array<{ id: string; packetId?: string; packetIndex?: number }>;
+    url: string;
+  };
+  expect(createdBody.shows).toHaveLength(2);
+  expect(createdBody.show.title).toBe("Memory architecture");
+  expect(createdBody.show.questions).toEqual(["Canonical write source: SQLite or Markdown?", "Ship Slice 1 first?"]);
+  expect(createdBody.show.packetId).toBeTruthy();
+  expect(createdBody.shows[1]!.packetId).toBe(createdBody.show.packetId);
+  expect(createdBody.shows[1]!.packetIndex).toBe(1);
+  expect(createdBody.url).toBe(`http://127.0.0.1:43120/show/${createdBody.show.id}`);
+
+  // Global list without projectRoot succeeds.
+  const globalList = await http(store, "/v1/shows?since=0");
+  expect(globalList.status).toBe(200);
+  expect(JSON.parse(globalList.bytes.toString()).shows).toHaveLength(2);
+
+  // Single-show detail returns show, revisions, packet exhibits, and URL.
+  const detailRes = await http(store, `/v1/shows/${createdBody.show.id}`);
+  expect(detailRes.status).toBe(200);
+  const detail = JSON.parse(detailRes.bytes.toString()) as {
+    show: { id: string };
+    revisions: Array<{ id: string }>;
+    packet: Array<{ id: string }>;
+    url: string;
+  };
+  expect(detail.show.id).toBe(createdBody.show.id);
+  expect(detail.revisions).toHaveLength(1);
+  expect(detail.packet.map((s) => s.id)).toEqual(createdBody.shows.map((s) => s.id));
+  expect(detail.url).toBe(createdBody.url);
+
+  // Unknown show returns 404.
+  expect((await http(store, "/v1/shows/00000000-0000-0000-0000-000000000000")).status).toBe(404);
+});
+
+test("showing a file inside a child Git repo from a non-git parent directory attributes projectRoot to the child repo", async () => {
+  const { execSystemFile } = await import("./system-probes/exec.js");
+  const { workspace, store, input } = await fixture();
+  const childRepo = join(workspace, "child-repo");
+  await mkdir(childRepo);
+  await execSystemFile("git", ["init"], { cwd: childRepo, timeoutMs: 3000 });
+  await execSystemFile("git", ["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-m", "Init"], { cwd: childRepo, timeoutMs: 3000 });
+  await writeFile(join(childRepo, "spec.md"), "hello");
+  const show = await store.show({ ...input, path: "child-repo/spec.md", currentDirectory: workspace });
+  const { realpath } = await import("node:fs/promises");
+  expect(show.projectRoot).toBe(await realpath(childRepo));
 });
