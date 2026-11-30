@@ -31,7 +31,7 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
     "run": node(),
     "close": node(),
   }),
-  "computer": node("--app= --bundle-id= --delta-x= --delta-y= --from-x= --from-y= --input= --key= --launch --modifiers= --output= --pid= --raise --text= --title= --to-x= --to-y= --window-id= --x= --y=", {
+  "computer": node("--bundle-id= --delta-x= --delta-y= --from-x= --from-y= --key= --launch --modifiers= --output= --pid= --text= --to-x= --to-y= --window-id= --x= --y=", {
     "status": node(),
     "windows": node(),
     "screenshot": node(),
