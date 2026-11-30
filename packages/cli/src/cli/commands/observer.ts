@@ -295,17 +295,18 @@ function resolveSingleMachine(nodes: readonly NodeDefinition[], reference: strin
 export async function readObserversOnMachine(
   machine: string,
   deps: ScoutRecentDeps & {
-    readLocal: () => Promise<ObserverStatusSnapshot>;
+    readLocalObservers: () => Promise<ObserverStatusSnapshot>;
   },
 ): Promise<ObserverStatusSnapshot> {
   const timeoutMs = deps.timeoutMs ?? MESH_OBSERVERS_TIMEOUT_MS;
+  const { readLocalObservers, ...inventoryDeps } = deps;
   const { localNode, knownNodes } = await loadScoutMachineInventory({
-    ...deps,
+    ...inventoryDeps,
     timeoutMs: Math.min(timeoutMs, 3_000),
   });
   const node = resolveSingleMachine(Object.values({ ...knownNodes, [localNode.id]: localNode }), machine);
   if (node.id === localNode.id) {
-    return deps.readLocal();
+    return readLocalObservers();
   }
   const peerFetch = deps.peerFetch ?? createMeshPeerFetch({ log: () => {} });
   try {
@@ -526,7 +527,7 @@ export async function runObserverCommand(
   const readRemote = deps.readRemote ?? ((machine, ctx, localFn) =>
     readObserversOnMachine(machine, {
       brokerUrl: ctx.env.OPENSCOUT_BROKER_URL?.trim() || undefined,
-      readLocal: localFn,
+      readLocalObservers: localFn,
     }));
 
   const first = args[0];
@@ -534,12 +535,17 @@ export async function runObserverCommand(
   const rest = !first || first.startsWith("-") ? args : args.slice(1);
   const filePath = observersConfigFilePath(context.env);
 
-  const emitSnapshot = (snapshot: ObserverStatusSnapshot, explicitJson: boolean) => {
+  const emitSnapshot = (
+    snapshot: ObserverStatusSnapshot,
+    explicitJson: boolean,
+    options: { showConfigPath?: boolean } = {},
+  ) => {
     if (explicitJson && context.output.mode !== "json") {
       context.output.writeText(JSON.stringify(snapshot, null, 2));
       return;
     }
-    context.output.writeValue(snapshot, (value) => renderObserverSnapshot(value, { configPath: filePath }));
+    const configPath = options.showConfigPath === false ? undefined : filePath;
+    context.output.writeValue(snapshot, (value) => renderObserverSnapshot(value, { configPath }));
   };
 
   if (subcommand === "status" || subcommand === "list" || subcommand === "ls") {
@@ -577,7 +583,7 @@ export async function runObserverCommand(
     } else {
       snapshot = await readLocal(context);
     }
-    emitSnapshot(snapshot, json);
+    emitSnapshot(snapshot, json, { showConfigPath: !on });
     return;
   }
 

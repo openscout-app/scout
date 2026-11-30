@@ -155,19 +155,32 @@ describe("scout observer CLI", () => {
       registeredAt: 1,
     };
     const calls: string[] = [];
+    const inventoryPaths: string[] = [];
     const remote = await readObserversOnMachine("remote-box", {
-      inventory: { localNode, knownNodes: { [remoteNode.id]: remoteNode } },
+      readLocal: async (path) => {
+        inventoryPaths.push(path);
+        if (path === "/v1/node") return localNode;
+        if (path === "/v1/mesh/nodes") return { [remoteNode.id]: remoteNode };
+        throw new Error(`unexpected local path: ${path}`);
+      },
       peerFetch: async (baseUrl, path) => {
         calls.push(`${baseUrl}${path}`);
         return new Response(JSON.stringify(sampleSnapshot({ nodeId: remoteNode.id })), { status: 200 });
       },
-      readLocal: async () => {
-        throw new Error("should not call local");
+      readLocalObservers: async () => {
+        throw new Error("should not call local observers");
       },
     });
+    expect(inventoryPaths.sort()).toEqual(["/v1/mesh/nodes", "/v1/node"]);
     expect(remote.nodeId).toBe(remoteNode.id);
     expect(calls).toEqual([`http://remote-box:43110${MESH_OBSERVERS_PATH}`]);
     expect(renderObserverSnapshot(remote)).toContain("on remote-box-openscout");
+
+    const localSnapshot = await readObserversOnMachine("local-box", {
+      inventory: { localNode, knownNodes: { [remoteNode.id]: remoteNode } },
+      readLocalObservers: async () => sampleSnapshot({ nodeId: localNode.id }),
+    });
+    expect(localSnapshot.nodeId).toBe(localNode.id);
   });
 
   test("registers observer and observers alias in the command registry", () => {
