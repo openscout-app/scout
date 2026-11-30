@@ -3,6 +3,7 @@ import { hasLiveAcpWorker } from "./acp-agent-invocation.js";
 import { warmWorkerContinuation, HostLaunchDeferred, type HostLaunchAdmission } from "./host-launch-admission.js";
 import { deferredDispatchCheckedAt } from "./broker-dispatch-recovery-service.js";
 import { failureCauseForError } from "./failed-run-error.js";
+import { brokerAttributionFromMetadata, withMeshPeerKeyIds } from "./broker-attribution.js";
 import { withManagedPermissionContext } from "./managed-permission.js";
 import { redactSecrets } from "@openscout/agent-sessions/secret-redaction";
 import { isCodexAppServerControlError } from "@openscout/agent-sessions/local";
@@ -554,7 +555,8 @@ export class BrokerLocalInvocationService {
       return;
     }
 
-    const runningEndpoint: AgentEndpoint = {
+    const attribution = brokerAttributionFromMetadata(invocation.metadata);
+    const runningEndpoint: AgentEndpoint = withMeshPeerKeyIds({
       ...endpoint,
       state: "active",
       metadata: {
@@ -562,7 +564,7 @@ export class BrokerLocalInvocationService {
         lastInvocationId: invocation.id,
         lastStartedAt: this.now(),
       },
-    };
+    }, [attribution?.rootPeerKeyId, attribution?.peerKeyId]);
     await this.options.persistEndpoint(runningEndpoint);
     const restoreUnsubmittedEndpoint = () => this.options.persistEndpoint({
       ...runningEndpoint,

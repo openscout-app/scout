@@ -4,6 +4,7 @@ import { taskTerminal, finishedTaskError, followupAudience, taskCompletionMessag
 import { assertExplicitReplyAdmission, prepareCompletionAdmission } from "./broker-explicit-completion.js";
 import { blockedFlight, holdFinalReplyWhilePermissionOpen, openPermissionRequestId, resumedFlight } from "./broker-blocked-reply.js";
 import { messageWithAcceptedFlight } from "./broker-delivery-receipt-recovery.js";
+import { endpointMeshPeerKeyIds, withMeshPeerKeyIds } from "./broker-attribution.js";
 import { ChatQuestionError, transitionChatQuestion } from "./chat-question-transition.js";
 import { clearOperatorTitle, markOperatorTitled } from "./conversation-title.js";
 import { isIdempotentMessageRetry, MessageIdConflictError } from "./broker-message-idempotency.js";
@@ -357,14 +358,18 @@ export class BrokerDurableRecordStore {
     return ownerId ? { ...agent, ownerId } : agent;
   }
 
-  readonly upsertEndpoint = async (endpoint: AgentEndpoint): Promise<void> => {
-    const previous = this.options.runtime.peek().endpoints[endpoint.id];
+  readonly upsertEndpoint = async (incoming: AgentEndpoint): Promise<void> => {
+    const previous = this.options.runtime.peek().endpoints[incoming.id];
+    // Re-registration rebuilds endpoint metadata. It must not forget which
+    // verified machines reached this session.
+    let endpoint = withMeshPeerKeyIds(incoming, endpointMeshPeerKeyIds(previous));
     if (isDeepStrictEqual(previous, endpoint)) {
       return;
     }
 
     await this.options.durableStore.runWrite(async () => {
       const current = this.options.runtime.peek().endpoints[endpoint.id];
+      endpoint = withMeshPeerKeyIds(endpoint, endpointMeshPeerKeyIds(current));
       if (isDeepStrictEqual(current, endpoint)) {
         return;
       }

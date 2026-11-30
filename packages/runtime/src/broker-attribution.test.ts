@@ -51,4 +51,16 @@ describe("broker attribution", () => {
     expect(brokerAttributionFromMetadata({ attribution: child })).toEqual(child);
     expect(brokerAttributionFromMetadata({ attribution: { actorId: "operator" } })).toBeUndefined();
   });
+
+  test("only the verified ingress context names a mesh peer, and parents carry the first one", () => {
+    const peer = (keyId: string) => ({ transport: "remote" as const, peer: { keyId, tier: "control" as const } });
+    const ask = brokerAttributionFor({ claimedActorId: "fabric", context: peer("key-a"), unverifiedPeer: true });
+    expect(ask).toEqual({ actorId: "fabric", rootActorId: "fabric", source: "unverified", peerKeyId: "key-a", rootPeerKeyId: "key-a" });
+    expect(brokerAttributionFromMetadata({ attribution: ask })).toEqual(ask);
+    const local = brokerAttributionFor({ claimedActorId: "worker", context: { transport: "loopback" }, parent: ask });
+    expect(local).toMatchObject({ rootPeerKeyId: "key-a" });
+    expect(local).not.toHaveProperty("peerKeyId");
+    expect(brokerAttributionFor({ claimedActorId: "fabric", context: peer("key-b"), parent: local }))
+      .toMatchObject({ peerKeyId: "key-b", rootPeerKeyId: "key-a" });
+  });
 });

@@ -786,7 +786,13 @@ verification `source`, and any rejected `claimedActorId`. Local-admin and scoped
 proofs are verified at ingress. Direct local unverified person claims become
 `local-unverified`; agent claims remain agents. Mesh routes preserve origin actor
 ids but always mark them unverified, including on loopback forwards. Parent links
-propagate the root as provenance only. The optional `OPENSCOUT_ATTRIBUTION_KEY_FILE` lets a local
+propagate the root as provenance only. When ingress verifies a peer's signature,
+`peerKeyId` names the enrolled key that signed the request, and `rootPeerKeyId`
+carries the first such key through delegated work. Flights copy both, and a
+session a peer starts, wakes or asks keeps the keys in its endpoint's
+`meshPeerKeyIds`. Request bodies cannot supply these attribution fields, and
+nothing refuses a request because of them. A request with no verified signature
+records no key. The optional `OPENSCOUT_ATTRIBUTION_KEY_FILE` lets a local
 runtime and CLI prove the operator with the same HMAC used for local
 administration, without enabling protected-ingress mode. This identity metadata
 must not be confused with a permission grant.
