@@ -3719,7 +3719,7 @@ function emitMobileSignal(payload: {
 
 /** One audit line per decision on a permission record: asked, answered, approved, denied or closed. */
 function auditPermissionDecision(entry: PermissionDecisionLog): void {
-  const request = entry.record.metadata?.permissionRequest as { sessionId?: string; projectRoot?: string; native?: { harness?: string; tool?: string; display?: unknown } } | undefined;
+  const request = entry.record.metadata?.permissionRequest as { sessionId?: string; projectRoot?: string; decisions?: string[]; decisionLabels?: Record<string, string>; native?: { harness?: string; tool?: string; display?: unknown } } | undefined;
   const kept = entry.record.metadata?.permissionVerdict as Partial<Record<"rule" | "list" | "ruleScope" | "overrides" | "risk" | "grant" | "reason" | "signal" | "signalLine" | "signalSource" | "held", string>> | undefined;
   const verdict = entry.verdict;
   const native = request?.native;
@@ -3735,6 +3735,8 @@ function auditPermissionDecision(entry: PermissionDecisionLog): void {
   writeAudit({
     at: Date.now(), outcome, decision: entry.decision, backend: native?.harness ? `native:${native.harness}` : "managed",
     requestId: entry.requestId,
+    ...(request?.decisions ? { choices: request.decisions } : {}),
+    ...(request?.decisionLabels ? { choiceLabels: request.decisionLabels } : {}),
     ...(request?.sessionId ? { sessionId: request.sessionId } : {}),
     ...(request?.projectRoot ? { projectRoot: request.projectRoot } : {}),
     tool: toolName,

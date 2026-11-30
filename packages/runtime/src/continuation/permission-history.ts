@@ -1,0 +1,87 @@
+import { createHash } from "node:crypto";
+import { isAbsolute, relative, resolve, sep } from "node:path";
+import type { CollaborationRecord } from "@openscout/protocol";
+import { loadContinuationPolicy } from "./grants.js";
+import { parsePermissionRule, permissionToolName } from "./rules.js";
+import { appendPermissionRule, PermissionRuleError, readPermissionLog, type PermissionRecordRow } from "./permission-log.js";
+import { redactSecrets } from "./redact.js";
+
+type Choice = { value: string; label: string };
+export type HistoricalPermission = {
+  id: string; at: number; title: string; project: string | null; version: string | null;
+  choices: Choice[]; answer: string | null; outcome: string; rules: string[]; savedRules: string[];
+};
+type Lookup = (id: string) => CollaborationRecord | undefined;
+const labels = new Map([["once", "Allow once"], ["project", "Always allow"], ["deny", "Deny"]]);
+const object = (value: unknown): Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+
+/** Only literal targets go through the exact-match suggestion. A pattern is
+ * offered only if the original harness itself supplied it as an allow rule. */
+function ruleCandidates(native: Record<string, unknown>, row: PermissionRecordRow, project: string | null, offeredAlways: boolean): string[] {
+  if (!project || !isAbsolute(project) || resolve(project) === sep) return [];
+  const offered = offeredAlways && Array.isArray(native.alwaysRules) ? native.alwaysRules.filter((rule): rule is string =>
+    typeof rule === "string" && rule.length < 300 && !rule.includes("…") && !rule.includes("[redacted]") &&
+    parsePermissionRule(rule) !== null && redactSecrets(rule) === rule) : [];
+  const display = object(native.display);
+  const tool = permissionToolName(typeof native.tool === "string" ? native.tool : row.tool ?? "");
+  const target = display.command ?? display.target ?? row.command;
+  if ((!display.command && !display.target && row.command?.length === 500) || typeof target !== "string" || !target.trim() || /[\x00-\x1f\x7f*…]|\[redacted\]/iu.test(target) || redactSecrets(target) !== target) return [...new Set(offered)];
+  let exact: string | undefined;
+  if (tool === "Bash" && target !== "(no command)") exact = `Bash(${target})`;
+  if (["Read", "Edit", "Write"].includes(tool) && !target.includes("?") && isAbsolute(target)) {
+    const path = relative(project, target);
+    if (path && path !== ".." && !path.startsWith(".." + sep) && !isAbsolute(path)) exact = `${tool}(/${resolve(target)})`;
+  }
+  if (exact && parsePermissionRule(exact)) offered.unshift(exact);
+  return [...new Set(offered)];
+}
+
+/** Start with this host's audit, then join the recorded choices and settled answer by request ID. */
+type Files = { policyPath: string; auditPath: string };
+export function permissionHistory(files: Files, lookup: Lookup, id?: string, after?: string) {
+  let pastCursor = !after;
+  const policy = loadContinuationPolicy(files.policyPath);
+  const seen = new Set<string>();
+  const result: HistoricalPermission[] = [];
+  for (const row of readPermissionLog({ limit: 5000 }, files.auditPath)) {
+    if (!row.requestId || (id && row.requestId !== id) || seen.has(row.requestId)) continue;
+    seen.add(row.requestId);
+    if (!pastCursor) { pastCursor = row.requestId === after; continue; }
+    const record = lookup(row.requestId);
+    if (record?.state === "open" || (!record && row.decision === "asked")) continue;
+    const request = object(record?.metadata?.permissionRequest);
+    const native = object(request.native);
+    const display = object(native.display);
+    const project = typeof request.projectRoot === "string" ? request.projectRoot : row.project ?? null;
+    const version = typeof request.version === "string" ? request.version :
+      createHash("sha256").update(JSON.stringify([row.requestId, row.at, row.tool, row.command, project])).digest("hex");
+    const customLabels = object(request.decisionLabels ?? row.choiceLabels);
+    const choices = (Array.isArray(request.decisions) ? request.decisions : row.choices ?? []).flatMap(value => {
+      if (typeof value !== "string" || !labels.has(value)) return [];
+      return [{ value, label: typeof customLabels[value] === "string" ? customLabels[value] as string : labels.get(value)! }];
+    });
+    const answer = record?.kind === "question" && record.state === "closed" && labels.has(record.answer ?? "")
+      ? record.answer! : row.outcome === "sent" && row.answer && labels.has(row.answer) ? row.answer : null;
+    const title = redactSecrets(typeof display.command === "string" ? display.command : typeof display.target === "string" ? display.target : row.command || record?.summary || row.tool || "Permission request");
+    const rules = ruleCandidates(native, row, project, choices.some(choice => choice.value === "project"));
+    const savedRules = rules.filter(rule => (project && policy.projectAllows?.[resolve(project)]?.includes(rule)) || policy.grants.some(grant => grant.scope === "project" && grant.path === project && grant.permissions?.allow?.includes(rule)));
+    result.push({ id: row.requestId, at: row.at, title, project, version, choices, answer,
+      outcome: answer ? (row.via === "watcher" ? "Watcher decision" : "Answered") : row.outcome === "failed" ? "Delivery unconfirmed" : "Closed without a confirmed choice",
+      rules, savedRules });
+    if (id || result.length === 61) break;
+  }
+  const requests = result.slice(0, 60);
+  return { requests, next: result.length > 60 ? requests[59]!.id : null };
+}
+
+export function saveHistoricalRule(input: { id: string; project: string; version: string; rule: string }, files: Files, lookup: Lookup) {
+  if (!input || typeof input.id !== "string" || !input.id) throw new PermissionRuleError("A saved request is required.");
+  const [source] = permissionHistory(files, lookup, input.id).requests;
+  if (!source || source.version !== input.version || source.project !== input.project || !source.rules.includes(input.rule)) {
+    throw new PermissionRuleError("This saved request or rule changed. Reopen its history before saving.");
+  }
+  if (source.savedRules.includes(input.rule)) return { added: false };
+  const { added } = appendPermissionRule({ list: "allow", rule: input.rule, project: input.project, preserveGrant: true }, files.policyPath, files.auditPath);
+  return { added };
+}

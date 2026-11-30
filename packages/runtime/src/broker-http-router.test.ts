@@ -2032,12 +2032,16 @@ test("permission rules: only the operator reads the record or writes a rule", as
     expect(JSON.parse(readFileSync(permissionFiles.policyPath, "utf8")).permissions).toBeUndefined();
 
     // An agent on this machine reads neither the record nor its stats, nor dry-runs a rule against it.
-    for (const path of ["/v1/permissions/log", "/v1/permissions/stats", `/v1/permissions/rules/dry-run?list=allow&rule=${encodeURIComponent("Bash(x)")}`]) {
+    for (const path of ["/v1/permissions/history", "/v1/permissions/log", "/v1/permissions/stats", `/v1/permissions/rules/dry-run?list=allow&rule=${encodeURIComponent("Bash(x)")}`]) {
       for (const transportContext of [{ transport: "loopback" }, { transport: "unix-socket" }]) {
         const agent = await requestRouter(harness, "GET", path, { transportContext: transportContext as never });
         expect(agent.response.status).toBe(403);
         expect(agent.body).toEqual({ error: "operator_attribution_required" });
       }
+    }
+    for (const context of [{ transport: "loopback" }, { transport: "remote", operator: true }, { transport: "unix-socket", operator: true, guest: true }]) {
+      const denied = await requestRouter(harness, "POST", "/v1/permissions/history/rule", { body, transportContext: context as never });
+      expect(denied.response.status).toBe(403);
     }
     // The rule view (no commands in it) stays readable locally.
     expect((await requestRouter(harness, "GET", "/v1/permissions/rules", { transportContext: { transport: "loopback" } as never })).response.status).toBe(200);

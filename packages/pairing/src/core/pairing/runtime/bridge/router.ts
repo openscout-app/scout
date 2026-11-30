@@ -79,7 +79,7 @@ import {
   sendScoutMobileComms,
   sendScoutMobileMessage,
 } from "../../../mobile/service.ts";
-import { askScoutQuestion, loadScoutBrokerContext, readScoutBrokerTailRecent } from "../../../broker/service.ts";
+import { askScoutQuestion, loadScoutBrokerContext, readPermissionHistory, savePermissionHistoryRule, readScoutBrokerTailRecent } from "../../../broker/service.ts";
 import { askMobileHarnessSession } from "../../../mobile/ask-session.ts";
 import { loadSessionRefObservePayload } from "../../../observe/service.ts";
 import { formatSessionRouteRef } from "../../../../shared/session-route-ref.ts";
@@ -1641,6 +1641,16 @@ const mobileRouter = t.router({
     }),
 
   // Permission watcher ledger + stats + policy posture for mobile Inbox ("Auto" log & live toasts).
+  permissionHistory: protectedMobileProcedure
+    .input(z.object({ id: z.string().min(1).max(512).optional(), after: z.string().min(1).max(512).optional() }).optional())
+    .query(({ input }) => readPermissionHistory(input)),
+  savePermissionHistoryRule: protectedMobileProcedure
+    .input(z.object({ id: z.string().min(1).max(512), version: z.string().min(1).max(512), project: z.string().min(1).max(4096), rule: z.string().min(1).max(500) }))
+    .mutation(({ ctx, input }) => {
+      requireCredentialIdentity(ctx.credentialBinding).admit();
+      return savePermissionHistoryRule(input);
+    }),
+
   permissionLog: protectedMobileProcedure
     .input(z.object({
       limit: z.number().int().min(1).max(200).optional(),
@@ -1696,7 +1706,7 @@ const mobileRouter = t.router({
           allowModel: policy.allowModel === true,
           defaultMode: policy.defaultMode ?? "default",
           grantCount: policy.grants.length,
-          ruleCount: topRules + grantRules,
+          ruleCount: topRules + grantRules + Object.values(policy.projectAllows ?? {}).reduce((sum, rules) => sum + rules.length, 0),
         },
       };
     }),
