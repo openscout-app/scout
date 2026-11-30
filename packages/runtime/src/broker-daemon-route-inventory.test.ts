@@ -248,6 +248,7 @@ const expectedRouteInventory = [
   "POST /v1/host-agent/computer/screen/place",
   "POST /v1/host-agent/computer/screen/record/start",
   "POST /v1/host-agent/computer/screen/record/stop",
+  "POST /v1/host-agent/computer/screen/share",
   "POST /v1/host-agent/computer/screen/snapshot",
   "POST /v1/host-agent/computer/screen/status",
   "POST /v1/host-agent/computer/screenshot",

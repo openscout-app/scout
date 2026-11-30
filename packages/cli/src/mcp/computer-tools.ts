@@ -46,7 +46,13 @@ export function registerComputerTools(
         "tiers (read: windows, UI tree, screenshots; act: pointer, keys, text; default read) and screen (agent, the default, or live for the operator's screen). " +
         "When the host's Scout Computer and runtime support scoped leases, the receipt has data.consent: active means the lease can be used now; " +
         "pending means the operator has been asked at the host, and each act answers pending until they decide. " +
-        "On an older host, targets, tiers and screen are not applied and data.note says so.",
+        "On an older host, targets, tiers and screen are not applied and data.note says so. " +
+        "To join another agent's screen instead of opening one, pass joinScreen (that screen's id) and joinRole (watch or act) together, with targets that name agent-screen and tiers read or act to watch, act to act. " +
+        "A join cannot have any-app in targets: name each app by bundle id. " +
+        "The screen's opener will see what an acting joiner puts there, in its snapshots and recordings; it still cannot act in or read an app its own lease does not name. " +
+        "The operator is asked at the host unless they have always allowed that join. A watcher sees everything on the screen. Joining gives no app: this lease must name each app it acts in. " +
+        "Once the join is active the receipt (or scout_computer_drive_status) has screenId and joinRole, and the layer tools use that screen. " +
+        "A join works only under a scoped lease on a host that serves shared agent screens; anywhere else it is refused and no lease is begun.",
       inputSchema: {
         task: z.string().min(1),
         agent: z.string().optional(),
@@ -59,6 +65,8 @@ export function registerComputerTools(
         targets: z.array(z.string().min(1).max(255)).max(32).optional(),
         tiers: z.array(z.enum(["read", "act"])).max(2).optional(),
         screen: z.enum(["agent", "live"]).optional(),
+        joinScreen: z.string().min(1).max(128).optional(),
+        joinRole: z.enum(["watch", "act"]).optional(),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
@@ -120,10 +128,12 @@ export function registerComputerTools(
       title: "Scout Computer · Open Agent Layer",
       description: "Move an app's windows (or a single window by windowId/windowTitle) onto a private virtual display with a small PiP viewer so Scout can act off the operator's screen using blink acts. " +
         "Under a scoped lease (pass its leaseId, or the last one this session began) this goes through the runtime to the lease's own agent screen and is never run another way. There, apps (or bundleId) names up to 4 apps by bundle id, each of which the lease must name: all the open windows of those apps move to the agent's own screen, " +
-        "and they go back when the run ends. Leave pid, windowId and windowTitle out. Without apps the screen opens empty.",
+        "and they go back when the run ends. Leave pid, windowId and windowTitle out. Without apps the screen opens empty. " +
+        "sharing says who else may use the screen: private (the default), watch (other agents may watch) or act (other agents may watch or act). It works only under a scoped lease on a host that serves shared agent screens; anywhere else it is refused.",
       inputSchema: {
         leaseId: z.string().optional(),
         apps: z.array(z.string().min(1)).max(4).optional(),
+        sharing: z.enum(["private", "watch", "act"]).optional(),
         bundleId: z.string().optional(),
         pid: z.number().int().positive().optional(),
         width: z.number().int().positive().optional(),
@@ -153,6 +163,26 @@ export function registerComputerTools(
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
     async (args) => formatReceipt(await client.layerPlace(args)),
+  );
+
+  server.registerTool(
+    "scout_computer_layer_share",
+    {
+      title: "Scout Computer · Share Agent Screen",
+      description:
+        "Change who else may use the agent screen this lease opened: private (nobody), watch (other agents may watch) or act (other agents may watch or act). " +
+        "Only the lease that opened the screen may change it. Lowering the level to private removes every agent that joined; lowering it to watch makes every acting agent a watcher; in both cases the windows they placed go back first. Raising it adds nobody: " +
+        "another agent joins with its own scout_computer_drive_begin (joinScreen, joinRole), and the operator is asked. " +
+        "The screen's opener will see what an acting joiner puts there, in its snapshots and recordings; it still cannot act in or read an app its own lease does not name. The receipt has data.sharing and data.members (each name with opener, act or watch). " +
+        "Works only under a scoped lease (pass its leaseId, or the last one this session began) on a host that serves shared agent screens: it goes through the runtime and is never run another way.",
+      inputSchema: {
+        sharing: z.enum(["private", "watch", "act"]),
+        leaseId: z.string().optional(),
+        screenId: z.string().optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    },
+    async (args) => formatReceipt(await client.layerShare(args)),
   );
 
   server.registerTool(

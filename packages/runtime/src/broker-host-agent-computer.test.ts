@@ -104,7 +104,7 @@ test("the route list, the mesh matrix and the router agree, and every route is l
   const matrix = meshRouteMatrixEntries();
   const inMatrix = Object.keys(matrix).filter((route) => route.includes(`${P}/`)).sort();
   expect(inMatrix).toEqual([...HOST_AGENT_COMPUTER_ROUTES].sort());
-  expect(HOST_AGENT_COMPUTER_ROUTES).toHaveLength(34);
+  expect(HOST_AGENT_COMPUTER_ROUTES).toHaveLength(35);
   for (const route of HOST_AGENT_COMPUTER_ROUTES) expect(matrix[route]).toBe("local");
 });
 
@@ -159,6 +159,7 @@ test("an agent that predates leased computer use is unsupported on every route, 
   };
   for (const name of ["close", "status", "snapshot", "pip", "record/start", "record/stop"]) bodies[`/screen/${name}`] = { leaseId: LEASE, screenId: "screen-1" };
   bodies["/screen/place"] = { leaseId: LEASE, apps: ["com.apple.Safari"] };
+  bodies["/screen/share"] = { leaseId: LEASE, sharing: "watch" };
   bodies["/record/stop"] = { leaseId: LEASE, recordingId: "rec-1" };
   const old = harness({ methods: OLD_METHODS }), none = harness({ methods: null });
   for (const route of HOST_AGENT_COMPUTER_ROUTES) {
@@ -228,6 +229,7 @@ test("each bracket code maps to its status by the code alone", async () => {
     ["[unsupported] ocr helper not built", 503, "host_agent_unsupported"],
     ["[helper_limit] too many helpers", 429, "helper_limit"], ["[helper_failed] helper exited", 502, "helper_failed"],
     ["[screen_exists] one screen per lease", 409, "screen_exists"], ["[screen_not_open] no screen", 409, "screen_not_open"], ["[screen_busy] recording", 409, "screen_busy"],
+    ["[not_opener] only the opener may", 403, "not_opener"], ["[role_not_allowed] the screen is private", 403, "role_not_allowed"], ["[member_limit] four members", 409, "member_limit"],
     // A code newer than this list is still a 502, and is passed on so it can be read.
     ["[made_up_code] something", 502, "made_up_code"], ["[Not_A_Code] x", 502, "host_agent_error"], [`[${"a".repeat(41)}] too long`, 502, "host_agent_error"],
     // Prose that reads like a code maps to nothing: only the leading bracket counts.
@@ -308,7 +310,7 @@ test("a lease id is not enough: every leased route needs the drive token that be
     ["/windows/list", { pid: 1 }], ["/inspect", { pid: 1 }], ["/ocr", { pid: 1 }], ["/screenshot", { pid: 1 }], ["/window/frame", { pid: 1 }],
     ["/window/set-frame", { pid: 1, x: 0, y: 0, width: 5, height: 5 }], ["/screen/open", {}], ["/screen/close", { screenId: "s" }], ["/screen/status", { screenId: "s" }],
     ["/screen/snapshot", { screenId: "s" }], ["/screen/pip", { screenId: "s" }], ["/screen/record/start", { screenId: "s" }], ["/screen/record/stop", { screenId: "s" }],
-    ["/screen/place", { apps: ["com.apple.Safari"] }], ["/record/stop", { recordingId: "rec-1" }],
+    ["/screen/place", { apps: ["com.apple.Safari"] }], ["/record/stop", { recordingId: "rec-1" }], ["/screen/share", { sharing: "watch" }],
     ["/drive/touch", { note: "n" }], ["/drive/release", {}],
   ];
   const flipped = `${token.slice(0, -1)}${token.endsWith("A") ? "B" : "A"}`;
@@ -596,4 +598,178 @@ test("a path outside the family, or a wrong verb, is not served here", async () 
   expect((await h.send("POST", "/capabilities", {})).status).not.toBe(200);
   expect((await h.send("POST", "/allowances/add", { bundleId: "com.apple.Safari" })).status).not.toBe(200);
   expect(h.calls).toEqual([]);
+});
+
+const SCREEN_ID = "screen-1";
+const NO_SHARING = ALL_METHODS.filter((method) => method !== "screen.share");
+
+test("screen open takes a sharing level and screen share changes it: only the three words go to the agent, and only shaped fields come back", async () => {
+  const members = [{ name: "opener-agent", role: "opener" }, { name: "second", role: "act" }, { name: "third", role: "watch" }];
+  const h = harness({ answers: {
+    "screen.open": (params) => ({ ok: true, result: { status: "open", screenId: SCREEN_ID, sharing: params.sharing ?? "private", members: JSON.stringify([members[0]]) } }),
+    "screen.share": (params) => ({ ok: true, result: { status: "shared", screenId: SCREEN_ID, sharing: params.sharing!, members: JSON.stringify(members) } }),
+    "screen.status": { ok: true, result: { status: "open", screenId: SCREEN_ID, sharing: "everyone", members: JSON.stringify(members.map((member) => ({ ...member, leaseId: "drive_x", leaseSecret: SECRET, extra: 1 }))) } },
+  } });
+  await h.begin();
+  const lease = { leaseId: LEASE, leaseSecret: SECRET };
+  // Left out, nothing about sharing is sent and the agent opens the screen private.
+  expect(await h.send("POST", "/screen/open", { leaseId: LEASE })).toEqual({ status: 200, body: { status: "open", screenId: SCREEN_ID, sharing: "private", members: [members[0]], leaseId: LEASE } });
+  expect(h.agentCalls().at(-1)).toEqual({ method: "screen.open", params: lease });
+  for (const sharing of ["private", "watch", "act"]) {
+    expect((await h.send("POST", "/screen/open", { leaseId: LEASE, sharing })).body).toMatchObject({ sharing });
+    expect(h.agentCalls().at(-1)).toEqual({ method: "screen.open", params: { sharing, ...lease } });
+    expect(await h.send("POST", "/screen/share", { leaseId: LEASE, sharing, screenId: SCREEN_ID })).toEqual({ status: 200, body: { status: "shared", screenId: SCREEN_ID, sharing, members, leaseId: LEASE } });
+    expect(h.agentCalls().at(-1)).toEqual({ method: "screen.share", params: { sharing, screenId: SCREEN_ID, ...lease } });
+  }
+  // The screen id may be left out: the agent resolves the lease's own screen.
+  await h.send("POST", "/screen/share", { leaseId: LEASE, sharing: "watch", members: "x", joinRole: "act", role: "opener" });
+  expect(h.agentCalls().at(-1)).toEqual({ method: "screen.share", params: { sharing: "watch", ...lease } });
+  // A level that is not one of the three is not copied; a member keeps only its name and role.
+  expect(await h.send("POST", "/screen/status", { leaseId: LEASE, screenId: SCREEN_ID })).toEqual({ status: 200, body: { status: "open", screenId: SCREEN_ID, members, leaseId: LEASE } });
+
+  const before = h.calls.length;
+  const bad: Array<[string, Record<string, unknown>]> = [
+    ["/screen/open", { sharing: "public" }], ["/screen/open", { sharing: "" }], ["/screen/open", { sharing: ["watch"] }], ["/screen/open", { sharing: "Watch" }], ["/screen/open", { sharing: true }],
+    ["/screen/share", {}], ["/screen/share", { sharing: "everyone" }], ["/screen/share", { sharing: "opener" }], ["/screen/share", { sharing: "watch,act" }], ["/screen/share", { sharing: 1 }],
+    ["/screen/share", { sharing: "watch", screenId: "../x" }], ["/screen/share", { sharing: "watch", screenId: "a b" }],
+  ];
+  for (const [path, body] of bad) {
+    expect(await h.send("POST", path, { leaseId: LEASE, ...body }), `${path} ${JSON.stringify(body)}`).toMatchObject({ status: 400, body: { error: "invalid_params" } });
+  }
+  expect(h.calls).toHaveLength(before);
+  expect(h.leaked()).toBe(false);
+});
+
+test("a member list that cannot be read whole is marked unreadable, never given in part", async () => {
+  const ok = [{ name: "a", role: "opener" }];
+  const unreadable: unknown[] = [
+    "not json", { name: "a", role: "opener" }, Array.from({ length: 5 }, (_, n) => ({ name: `agent-${n}`, role: "watch" })),
+    [...ok, { name: "b", role: "owner" }], [...ok, { name: "", role: "watch" }], [...ok, { name: 7, role: "watch" }], [...ok, { role: "watch" }], [...ok, "b"], [...ok, null],
+    [...ok, { name: "line\nbreak", role: "act" }], [{ name: "x".repeat(9_000), role: "opener" }],
+  ];
+  for (const value of unreadable) {
+    const h = harness({ answers: { "screen.status": { ok: true, result: { status: "open", sharing: "watch", members: typeof value === "string" ? value : JSON.stringify(value) } } } });
+    await h.begin();
+    const answer = await h.send("POST", "/screen/status", { leaseId: LEASE, screenId: SCREEN_ID });
+    expect(answer, JSON.stringify(value).slice(0, 80)).toEqual({ status: 200, body: { status: "open", sharing: "watch", membersUnreadable: "true", leaseId: LEASE } });
+  }
+  // Four members is the cap, a long name is cut, and an empty list is a list.
+  const full = [{ name: "n".repeat(300), role: "opener" }, { name: "b", role: "act" }, { name: "c", role: "watch" }, { name: "d", role: "watch" }];
+  for (const [sent, shown] of [[full, [{ name: "n".repeat(128), role: "opener" }, ...full.slice(1)]], [[], []]] as const) {
+    const h = harness({ answers: { "screen.status": { ok: true, result: { status: "open", members: JSON.stringify(sent) } } } });
+    await h.begin();
+    expect((await h.send("POST", "/screen/status", { leaseId: LEASE, screenId: SCREEN_ID })).body).toEqual({ status: "open", members: shown, leaseId: LEASE });
+  }
+});
+
+test("a join at drive begin sends the screen and the role together, and the answer names the screen only once the join is active", async () => {
+  const joinedLease = (consent: "active" | "pending", extra: Record<string, string> = {}) => (params: Record<string, string>): HeldAgentReply => ({
+    ok: true,
+    result: { status: consent === "active" ? "driving" : "pending", consent, leaseSecret: SECRET, targets: params.targets!, tiers: params.tiers!, screen: "agent", lease: JSON.stringify({ leaseId: LEASE, status: "driving" }), ...extra },
+  });
+  const watch = { task: "Watch the build", agent: "second", targets: ["agent-screen"], tiers: ["read"], joinScreen: SCREEN_ID, joinRole: "watch" };
+  const act = { task: "Help", agent: "second", targets: ["agent-screen", "com.apple.Safari"], tiers: ["read", "act"], joinScreen: SCREEN_ID, joinRole: "act" };
+
+  const active = harness({ answers: { "drive.begin": joinedLease("active", { screenId: SCREEN_ID, joinRole: "watch" }) } });
+  const answer = await active.send("POST", "/drive/begin", watch);
+  const joinerToken = answer.body.driveToken as string;
+  expect(joinerToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  expect(answer.body).toMatchObject({ leaseId: LEASE, consent: "active", screenId: SCREEN_ID, joinRole: "watch" });
+  expect(active.agentCalls()).toEqual([{ method: "drive.begin", params: { task: "Watch the build", agent: "second", targets: "agent-screen", tiers: "read", screen: "agent", joinScreen: SCREEN_ID, joinRole: "watch" } }]);
+  // The joiner's lease has its own token: it is not the opener's, and nothing but this begin returned it.
+  expect(active.computer.heldLeaseIds()).toEqual([LEASE]);
+  expect(JSON.stringify(active.calls)).not.toContain(joinerToken);
+
+  const acting = harness({ answers: { "drive.begin": joinedLease("active", { screenId: SCREEN_ID, joinRole: "act" }) } });
+  expect((await acting.send("POST", "/drive/begin", act)).body).toMatchObject({ screenId: SCREEN_ID, joinRole: "act" });
+  expect(acting.agentCalls()[0]!.params).toMatchObject({ joinScreen: SCREEN_ID, joinRole: "act", targets: "agent-screen,com.apple.Safari", tiers: "read,act" });
+
+  // Pending: the screen is not named until the operator accepts; drive status names it then.
+  const pending = harness({ answers: {
+    "drive.begin": joinedLease("pending", { screenId: SCREEN_ID, joinRole: "watch" }),
+    "drive.status": { ok: true, result: { snapshot: JSON.stringify({ state: "driving", leases: [
+      { leaseId: LEASE, status: "driving", consent: "active", screenId: SCREEN_ID, joinRole: "watch" },
+      { leaseId: "drive_other_00000001", status: "driving", screenId: "../x", joinRole: "watch" },
+      { leaseId: "drive_other_00000002", status: "driving", screenId: SCREEN_ID, joinRole: "opener" },
+      { leaseId: "drive_other_00000003", status: "driving", screenId: SCREEN_ID },
+    ] }) } },
+  } });
+  const waiting = (await pending.send("POST", "/drive/begin", watch)).body;
+  expect(waiting).toMatchObject({ consent: "pending" });
+  expect(waiting.screenId).toBeUndefined();
+  expect(waiting.joinRole).toBeUndefined();
+  expect((await pending.send("GET", "/drive/status")).body.leases).toEqual([
+    { leaseId: LEASE, status: "driving", consent: "active", screenId: SCREEN_ID, joinRole: "watch", held: true },
+    { leaseId: "drive_other_00000001", status: "driving", held: false },
+    { leaseId: "drive_other_00000002", status: "driving", held: false },
+    { leaseId: "drive_other_00000003", status: "driving", held: false },
+  ]);
+
+  // An answer that names a screen or a role the route would not accept names neither.
+  for (const extra of [{ screenId: "a b", joinRole: "watch" }, { screenId: SCREEN_ID, joinRole: "opener" }, { screenId: SCREEN_ID }, { joinRole: "act" }]) {
+    const odd = (await harness({ answers: { "drive.begin": joinedLease("active", extra as Record<string, string>) } }).send("POST", "/drive/begin", act)).body;
+    expect(odd.screenId, JSON.stringify(extra)).toBeUndefined();
+    expect(odd.joinRole, JSON.stringify(extra)).toBeUndefined();
+  }
+
+  // The agent's refusals for a join map by their code.
+  for (const [error, status, code] of [["[screen_not_open] no such screen", 409, "screen_not_open"], ["[role_not_allowed] the screen is private", 403, "role_not_allowed"],
+    ["[member_limit] the screen has four members", 409, "member_limit"], ["[screen_exists] this lease opened a screen", 409, "screen_exists"]] as const) {
+    const refused = harness({ answers: { "drive.begin": { ok: false, error } } });
+    expect(await refused.send("POST", "/drive/begin", watch), error).toMatchObject({ status, body: { error: code } });
+    expect(refused.computer.heldLeaseIds()).toEqual([]);
+  }
+});
+
+test("a join that is not whole or not in form is refused with 400 before the agent is asked anything", async () => {
+  const h = harness();
+  const base = { task: "t", targets: ["agent-screen", "com.apple.Safari"], tiers: ["read", "act"] };
+  const bad: Array<Record<string, unknown>> = [
+    { joinScreen: SCREEN_ID }, { joinRole: "watch" }, { joinScreen: SCREEN_ID, joinRole: null }, { joinScreen: "", joinRole: "watch" },
+    { joinScreen: SCREEN_ID, joinRole: "opener" }, { joinScreen: SCREEN_ID, joinRole: "private" }, { joinScreen: SCREEN_ID, joinRole: "watch,act" }, { joinScreen: SCREEN_ID, joinRole: ["act"] },
+    { joinScreen: "../screen", joinRole: "watch" }, { joinScreen: "screen 1", joinRole: "watch" }, { joinScreen: "s".repeat(129), joinRole: "watch" }, { joinScreen: 7, joinRole: "watch" },
+    { joinScreen: [SCREEN_ID], joinRole: "watch" }, { joinScreen: "screen-1\n", joinRole: "act" },
+    // The joiner's own lease must name the screen, with the tier its role needs.
+    { joinScreen: SCREEN_ID, joinRole: "watch", targets: ["com.apple.Safari"] }, { joinScreen: SCREEN_ID, joinRole: "watch", targets: ["any-app"] },
+    { joinScreen: SCREEN_ID, joinRole: "act", tiers: ["read"] },
+    // A joiner acts only in apps the run names, so a join never has any-app.
+    { joinScreen: SCREEN_ID, joinRole: "watch", targets: ["agent-screen", "any-app"] }, { joinScreen: SCREEN_ID, joinRole: "act", targets: "any-app,agent-screen,com.apple.Safari" },
+  ];
+  for (const body of bad) {
+    expect(await h.send("POST", "/drive/begin", { ...base, ...body }), JSON.stringify(body)).toMatchObject({ status: 400, body: { error: "invalid_params" } });
+  }
+  const anyApp = await h.send("POST", "/drive/begin", { ...base, targets: ["agent-screen", "any-app"], joinScreen: SCREEN_ID, joinRole: "act" });
+  expect(anyApp.body.detail).toContain("a joiner acts only in apps the run names");
+  expect((await h.send("POST", "/drive/begin", { ...base, tiers: ["read"], joinScreen: SCREEN_ID, joinRole: "act" })).body.detail).toContain("act in tiers");
+  expect(h.calls).toEqual([]);
+  expect(h.computer.heldLeaseIds()).toEqual([]);
+
+  // Act covers read: a watch join is whole with read, with act, or with both. An act join needs act.
+  const whole: Array<[string, string[]]> = [["watch", ["read"]], ["watch", ["act"]], ["watch", ["read", "act"]], ["act", ["act"]], ["act", ["read", "act"]]];
+  for (const [joinRole, tiers] of whole) {
+    const ok = harness();
+    expect((await ok.send("POST", "/drive/begin", { ...base, tiers, joinScreen: SCREEN_ID, joinRole })).status, `${joinRole} ${tiers}`).toBe(200);
+    expect(ok.agentCalls()[0]!.params).toMatchObject({ joinScreen: SCREEN_ID, joinRole, tiers: tiers.join(","), targets: "agent-screen,com.apple.Safari" });
+  }
+  // any-app is refused only with a join: a begin without one is unchanged.
+  expect((await harness().send("POST", "/drive/begin", { task: "t", targets: ["agent-screen", "any-app"], tiers: ["act"] })).status).toBe(200);
+});
+
+test("an agent that does not list screen.share: a join, a share and a shared open are refused, and nothing runs in their place", async () => {
+  const h = harness({ methods: NO_SHARING });
+  await h.begin();
+  const before = h.agentCalls().length;
+  expect(await h.send("POST", "/drive/begin", { task: "t", targets: ["agent-screen"], tiers: ["read"], joinScreen: SCREEN_ID, joinRole: "watch" })).toMatchObject({ status: 503, body: { error: "host_agent_unsupported" } });
+  expect(await h.send("POST", "/screen/share", { leaseId: LEASE, sharing: "watch" })).toMatchObject({ status: 503, body: { error: "host_agent_unsupported" } });
+  for (const sharing of ["watch", "act"]) {
+    expect(await h.send("POST", "/screen/open", { leaseId: LEASE, sharing }), sharing).toMatchObject({ status: 503, body: { error: "host_agent_unsupported" } });
+  }
+  // No lease was begun for the join, and no screen was opened as something else.
+  expect(h.agentCalls()).toHaveLength(before);
+  expect(h.computer.heldLeaseIds()).toEqual([LEASE]);
+  // Private is what such an agent opens anyway, and a begin with no join is unchanged.
+  expect((await h.send("POST", "/screen/open", { leaseId: LEASE, sharing: "private" })).status).toBe(200);
+  expect((await h.send("POST", "/screen/open", { leaseId: LEASE })).status).toBe(200);
+  expect((await h.send("GET", "/capabilities")).body.methods).not.toContain("screen.share");
+  expect((await harness().send("GET", "/capabilities")).body.methods).toContain("screen.share");
 });
