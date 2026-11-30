@@ -111,3 +111,35 @@ test("close ends the socket, and only string result fields are kept from an answ
   expect(h.sockets[0]!.closed).toBe(true);
   expect(closes).toBe(1);
 });
+
+test("a real WebSocket: a lease-holding socket stays open across calls and a server close is noticed", async () => {
+  const connections = new Set<unknown>();
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(request, srv) { return srv.upgrade(request) ? undefined : new Response("expected websocket", { status: 400 }); },
+    websocket: {
+      open(ws) { connections.add(ws); },
+      message(ws, raw) {
+        const frame = JSON.parse(String(raw)) as Frame;
+        if (frame.method === "hang-up") { ws.close(); return; }
+        ws.send(JSON.stringify({ id: frame.id, ok: true, result: { method: frame.method, token: frame.params.authToken ?? "" } }));
+      },
+    },
+  });
+  const connection = new HeldComputerAgentConnection({ url: `ws://127.0.0.1:${server.port}`, readToken: async () => "tok" });
+  let closes = 0;
+  connection.onClose(() => { closes += 1; });
+  try {
+    expect(await connection.call("drive.begin")).toEqual({ ok: true, result: { method: "drive.begin", token: "tok" } });
+    expect((await connection.call("pointer.click")).ok).toBe(true);
+    expect(connections.size).toBe(1);
+    expect(await connection.call("hang-up", {}, { timeoutMs: 2_000 })).toMatchObject({ ok: false, failure: "closed" });
+    expect(closes).toBe(1);
+    expect((await connection.call("ping")).ok).toBe(true);
+    expect(connections.size).toBe(2);
+  } finally {
+    connection.close();
+    server.stop(true);
+  }
+});
