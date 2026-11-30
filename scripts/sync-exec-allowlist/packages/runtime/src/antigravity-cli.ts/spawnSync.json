@@ -1,0 +1,7 @@
+{
+  "path": "packages/runtime/src/antigravity-cli.ts",
+  "symbol": "spawnSync",
+  "category": "imperative",
+  "reason": "agy --version before a cardless Antigravity tmux session, bounded to 5 s and cached for ten minutes; should become async",
+  "owner": "runtime"
+}
