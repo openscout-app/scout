@@ -1,13 +1,16 @@
 //! A reply typed into the place a session runs, from the TUI itself.
 //!
-//! Mirrors packages/web/server/core/mobile/deliver-in-place.ts, tried in order:
+//! Tried in order:
 //!   1. Herdr: the pane whose agent session is this id gets `agent prompt`.
 //!   2. tmux: a live Claude whose process record names a tmux pane gets a
 //!      bracketed paste and Enter.
-//!   3. Lattices: a live Claude in a plain terminal tab is typed into by tty.
 //!
 //! These are all local CLIs, so no server sits in the path. Scout's own
 //! background copies (`flat-*` tmux sessions, relay agents) are never targets.
+//!
+//! A Claude in a plain terminal tab is not typed into here. Scout's reply route
+//! decides that one: it delivers through a surface it can check, or refuses
+//! without starting a second copy of the running session.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -23,7 +26,7 @@ pub enum Delivery {
     Sent(String),
     /// The session is live but couldn't take them; the string says why.
     Refused(String),
-    /// Nothing live holds this session.
+    /// No place the TUI types into itself; Scout's reply route decides.
     NotLive,
 }
 
@@ -62,31 +65,8 @@ pub fn deliver(session_id: &str, harness: &str, body: &str) -> Delivery {
             Err(err) => Delivery::Refused(format!("couldn't type into {location}: {err}")),
         };
     }
-    let Some(tty) = tty_for_pid(record.pid) else {
-        return Delivery::NotLive;
-    };
-    let location = format!("terminal {tty}");
-    match run(
-        "lattices",
-        &[
-            "computer",
-            "type-text",
-            "--tty",
-            &tty,
-            "--text",
-            body,
-            "--treatment",
-            "execute",
-            "--enter",
-            "--no-capture",
-            "--json",
-        ],
-        None,
-        Duration::from_secs(15),
-    ) {
-        Ok(_) => Delivery::Sent(location),
-        Err(err) => Delivery::Refused(format!("couldn't type into {location}: {err}")),
-    }
+    // A plain terminal tab: the reply route decides.
+    Delivery::NotLive
 }
 
 // -- Herdr --------------------------------------------------------------------
@@ -324,25 +304,6 @@ fn still_running(record: &ClaudeRecord) -> bool {
         })
     })
     .unwrap_or(false)
-}
-
-fn tty_for_pid(pid: u32) -> Option<String> {
-    let out = run(
-        "ps",
-        &["-p", &pid.to_string(), "-o", "tty="],
-        None,
-        Duration::from_secs(2),
-    )
-    .ok()?;
-    let tty = out.trim();
-    if tty.is_empty() || tty == "??" {
-        return None;
-    }
-    Some(if tty.starts_with("tty") {
-        tty.to_string()
-    } else {
-        format!("tty{tty}")
-    })
 }
 
 // -- tmux ---------------------------------------------------------------------
