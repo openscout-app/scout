@@ -56,12 +56,18 @@ export const HOST_AGENT_COMPUTER_PREFIX = "/v1/host-agent/computer";
 export const HOST_AGENT_COMPUTER_LIMITS = Object.freeze({
   bodyBytes: 4 * 1024,
   textBodyBytes: 64 * 1024,
-  textCharacters: 16_000,
+  // The agent's own bounds, so a call that would be refused there is refused here first.
+  textCharacters: 4_000,
+  labelCharacters: 200,
+  inspectDepth: 12,
+  inspectNodes: 500,
+  pointerMs: 5_000,
   shortString: 256,
   taskCharacters: 500,
   targets: 32,
   coordinate: 100_000,
   resultString: 2_048,
+  resultFields: 32,
   resultPayload: 1024 * 1024,
   resultEntries: 2_000,
   leases: 64,
@@ -73,7 +79,7 @@ export const HOST_AGENT_COMPUTER_LIMITS = Object.freeze({
  * here answers `host_agent_unsupported` so the caller keeps its old path.
  */
 export const LEASED_COMPUTER_METHODS = Object.freeze([
-  "windows.order", "windows.list", "ui.inspect", "capture.ocr",
+  "windows.order", "windows.list", "ui.inspect", "capture.ocr", "allowances.show",
   "pointer.click", "pointer.scroll", "pointer.drag", "input.key", "input.text", "ui.press", "ui.setValue",
   "screen.open", "screen.close", "screen.status", "screen.snapshot", "screen.pip", "screen.record.start", "screen.record.stop",
 ] as const);
@@ -192,12 +198,24 @@ function screenId(input: Fields, params: Record<string, string>): void {
 const capped = (value: unknown, max: number = HOST_AGENT_COMPUTER_LIMITS.resultString): string | undefined =>
   typeof value === "string" ? value.slice(0, max) : undefined;
 
-/** Named plain fields of an agent result, each capped. Nothing else is copied. */
-function plain(result: Record<string, string>, keys: readonly string[]): Record<string, unknown> {
+/** Never copied from an agent result, whatever else is. */
+const PRIVATE_RESULT_FIELDS = new Set(["leaseSecret", "authToken", "protocolVersion", "next"]);
+
+/**
+ * The string fields of an agent result, each capped, at most
+ * `resultFields` of them. The agent adds fields over time (`count`, `screen`,
+ * `toTarget`), so they are passed through rather than listed; `skip` names the
+ * ones handled separately.
+ */
+function plain(result: Record<string, string>, skip: readonly string[] = []): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  for (const key of keys) {
-    const value = capped(result[key]);
-    if (value !== undefined) out[key] = value;
+  let copied = 0;
+  for (const [key, raw] of Object.entries(result)) {
+    if (PRIVATE_RESULT_FIELDS.has(key) || skip.includes(key) || !/^[A-Za-z][A-Za-z0-9]{0,39}$/.test(key)) continue;
+    const value = capped(raw);
+    if (value === undefined) continue;
+    if ((copied += 1) > HOST_AGENT_COMPUTER_LIMITS.resultFields) break;
+    out[key] = value;
   }
   return out;
 }
@@ -220,12 +238,18 @@ function parsed(result: Record<string, string>, key: string): { value?: unknown;
 
 class UnreadableResult extends Error {}
 
-function withJson(result: Record<string, string>, body: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
+/** The plain fields, plus each of `keys` parsed from the JSON string the agent sent it as. */
+function shaped(result: Record<string, string>, keys: readonly string[] = [], long: readonly string[] = []): Record<string, unknown> {
+  const body = plain(result, [...keys, ...long]);
+  for (const key of long) {
+    const value = capped(result[key], HOST_AGENT_COMPUTER_LIMITS.resultPayload);
+    if (value !== undefined) body[key] = value;
+  }
   for (const key of keys) {
     const field = parsed(result, key);
     if (field.unreadable) throw new UnreadableResult(key);
     if (field.value !== undefined) body[key] = field.value;
-    if (field.truncated) body.truncated = true;
+    if (field.truncated) body.truncated = "true";
   }
   return body;
 }
@@ -245,9 +269,9 @@ type Operation = {
   result(result: Record<string, string>): Record<string, unknown>;
 };
 
-const statusOnly = (result: Record<string, string>) => plain(result, ["status"]);
-const SCREEN_FIELDS = ["status", "screenId", "displayId", "outputPath", "path", "pip", "recording", "width", "height", "detail"] as const;
-const screenResult = (result: Record<string, string>) => plain(result, SCREEN_FIELDS);
+const fields = (result: Record<string, string>) => shaped(result);
+const withElement = (result: Record<string, string>) => shaped(result, ["element"]);
+const screenResult = fields;
 const screenOnly = (input: Fields) => { const params: Record<string, string> = {}; screenId(input, params); return params; };
 
 /** The leased operations: one route each, mirroring the wire contract's methods. */
@@ -261,27 +285,28 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
         if (typeof bounds !== "object" || Array.isArray(bounds)) throw new InvalidInput("bounds must be an object with x, y, width and height.");
         const box = bounds as Fields;
         const size = (key: string) => number(box, key, { min: 1, max: HOST_AGENT_COMPUTER_LIMITS.coordinate, required: true });
-        params.bounds = JSON.stringify({ x: point(box, "x"), y: point(box, "y"), width: size("width"), height: size("height") });
+        // The agent reads this one as "x,y,w,h".
+        params.bounds = [point(box, "x"), point(box, "y"), size("width"), size("height")].join(",");
       }
       return params;
     },
-    result: (result) => withJson(result, {}, ["windows"]),
+    result: (result) => shaped(result, ["windows"]),
   },
   "POST /windows/list": {
     methods: ["windows.list"], lease: "required",
     params(input) { const params: Record<string, string> = {}; appTarget(input, params); return params; },
-    result: (result) => withJson(result, {}, ["windows"]),
+    result: (result) => shaped(result, ["windows"]),
   },
   "POST /inspect": {
     methods: ["ui.inspect"], lease: "required", timeoutMs: 20_000,
     params(input) {
       const params: Record<string, string> = {};
       appTarget(input, params);
-      put(params, "maxDepth", number(input, "maxDepth", { min: 1, max: 64, integer: true }));
-      put(params, "maxNodes", number(input, "maxNodes", { min: 1, max: 5_000, integer: true }));
+      put(params, "maxDepth", number(input, "maxDepth", { min: 1, max: HOST_AGENT_COMPUTER_LIMITS.inspectDepth, integer: true }));
+      put(params, "maxNodes", number(input, "maxNodes", { min: 1, max: HOST_AGENT_COMPUTER_LIMITS.inspectNodes, integer: true }));
       return params;
     },
-    result: (result) => withJson(result, {}, ["nodes"]),
+    result: (result) => shaped(result, ["nodes"]),
   },
   "POST /ocr": {
     methods: ["capture.ocr"], lease: "required", timeoutMs: 30_000,
@@ -291,15 +316,12 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
       put(params, "windowId", number(input, "windowId", { min: 1, max: 4_294_967_295, integer: true }));
       return params;
     },
-    result(result) {
-      const body: Record<string, unknown> = {};
-      const recognised = capped(result.text, HOST_AGENT_COMPUTER_LIMITS.resultPayload);
-      if (recognised !== undefined) body.text = recognised;
-      return withJson(result, body, ["blocks"]);
-    },
+    result: (result) => shaped(result, ["blocks"], ["text"]),
   },
   "POST /screenshot": {
-    // The agent's existing method name, kept. It needs a lease like every other read.
+    // The agent still serves a capture to a caller with no lease, until the
+    // older path is removed. This route does not pass that on: it asks for a
+    // lease, and sends the lease id and secret together, never one alone.
     methods: ["capture.screenshotAppWindow"], lease: "required", timeoutMs: 20_000,
     params(input, context) {
       const params: Record<string, string> = {};
@@ -309,7 +331,7 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
       params.output = context.newOutputPath();
       return params;
     },
-    result: (result) => plain(result, ["status", "outputPath", "bundleId", "pid"]),
+    result: fields,
   },
   "POST /click": {
     methods: ["pointer.click"], lease: "required", timeoutMs: 15_000,
@@ -317,13 +339,15 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
       const params: Record<string, string> = {};
       put(params, "x", point(input, "x"));
       put(params, "y", point(input, "y"));
-      put(params, "button", choice(input, "button", ["left", "right", "middle"]));
-      put(params, "clickCount", number(input, "clickCount", { min: 1, max: 3, integer: true }));
-      put(params, "holdMs", number(input, "holdMs", { min: 0, max: 5_000, integer: true }));
+      // The agent clicks the left button once. Delivery follows the lease's
+      // screen (blink on the agent's own, direct on the live one); leave it out.
+      put(params, "button", choice(input, "button", ["left"]));
+      put(params, "clickCount", number(input, "clickCount", { min: 1, max: 1, integer: true }));
+      put(params, "holdMs", number(input, "holdMs", { min: 0, max: HOST_AGENT_COMPUTER_LIMITS.pointerMs, integer: true }));
       put(params, "delivery", choice(input, "delivery", ["blink", "direct"]));
       return params;
     },
-    result: (result) => plain(result, ["status", "target"]),
+    result: fields,
   },
   "POST /scroll": {
     methods: ["pointer.scroll"], lease: "required", timeoutMs: 15_000,
@@ -335,17 +359,17 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
       put(params, "deltaY", point(input, "deltaY", false));
       return params;
     },
-    result: (result) => plain(result, ["status", "target"]),
+    result: fields,
   },
   "POST /drag": {
     methods: ["pointer.drag"], lease: "required", timeoutMs: 20_000,
     params(input) {
       const params: Record<string, string> = {};
       for (const key of ["fromX", "fromY", "toX", "toY"]) put(params, key, point(input, key));
-      put(params, "durationMs", number(input, "durationMs", { min: 0, max: 10_000, integer: true }));
+      put(params, "durationMs", number(input, "durationMs", { min: 0, max: HOST_AGENT_COMPUTER_LIMITS.pointerMs, integer: true }));
       return params;
     },
-    result: (result) => plain(result, ["status", "target"]),
+    result: fields,
   },
   "POST /key": {
     methods: ["input.key"], lease: "required", timeoutMs: 15_000,
@@ -358,7 +382,7 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
       if (modifiers?.length) params.modifiers = modifiers.join(",");
       return params;
     },
-    result: statusOnly,
+    result: fields,
   },
   "POST /text": {
     methods: ["input.text"], lease: "required", timeoutMs: 20_000, bodyBytes: HOST_AGENT_COMPUTER_LIMITS.textBodyBytes,
@@ -368,25 +392,25 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
       put(params, "text", text(input, "text", { max: HOST_AGENT_COMPUTER_LIMITS.textCharacters, required: true, multiline: true }));
       return params;
     },
-    result: statusOnly,
+    result: fields,
   },
   "POST /press": {
     methods: ["ui.press"], lease: "required", timeoutMs: 15_000,
     params(input) {
       const params: Record<string, string> = {};
-      appTarget(input, params, { bundleOnly: true });
-      put(params, "label", text(input, "label", { required: true }));
+      appTarget(input, params);
+      put(params, "label", text(input, "label", { max: HOST_AGENT_COMPUTER_LIMITS.labelCharacters, required: true }));
       put(params, "role", text(input, "role", { max: 64 }));
       return params;
     },
-    result: (result) => withJson(result, plain(result, ["status"]), ["element"]),
+    result: withElement,
   },
   "POST /set-value": {
     methods: ["ui.setValue"], lease: "required", timeoutMs: 15_000, bodyBytes: HOST_AGENT_COMPUTER_LIMITS.textBodyBytes,
     params(input) {
       const params: Record<string, string> = {};
-      appTarget(input, params, { bundleOnly: true });
-      put(params, "label", text(input, "label", { required: true }));
+      appTarget(input, params);
+      put(params, "label", text(input, "label", { max: HOST_AGENT_COMPUTER_LIMITS.labelCharacters, required: true }));
       put(params, "role", text(input, "role", { max: 64 }));
       const value = input.value;
       if (typeof value !== "string" || value.length > HOST_AGENT_COMPUTER_LIMITS.textCharacters || CONTROL_CHARACTERS.test(value)) {
@@ -395,12 +419,35 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
       params.value = value;
       return params;
     },
-    result: statusOnly,
+    result: withElement,
   },
   "POST /launch": {
     methods: ["app.launch"], lease: "required", timeoutMs: 20_000,
     params(input) { const params: Record<string, string> = {}; appTarget(input, params, { bundleOnly: true }); return params; },
-    result: (result) => plain(result, ["status", "pid", "bundleId"]),
+    result: fields,
+  },
+  "POST /activate": {
+    methods: ["app.activate"], lease: "required", timeoutMs: 15_000,
+    params(input) { const params: Record<string, string> = {}; appTarget(input, params); return params; },
+    result: fields,
+  },
+  "POST /window/frame": {
+    methods: ["window.getFrame"], lease: "required",
+    params(input) { const params: Record<string, string> = {}; appTarget(input, params); return params; },
+    result: fields,
+  },
+  "POST /window/set-frame": {
+    methods: ["window.setFrame"], lease: "required", timeoutMs: 15_000,
+    params(input) {
+      const params: Record<string, string> = {};
+      appTarget(input, params);
+      put(params, "x", point(input, "x"));
+      put(params, "y", point(input, "y"));
+      put(params, "width", number(input, "width", { min: 1, max: HOST_AGENT_COMPUTER_LIMITS.coordinate, required: true }));
+      put(params, "height", number(input, "height", { min: 1, max: HOST_AGENT_COMPUTER_LIMITS.coordinate, required: true }));
+      return params;
+    },
+    result: fields,
   },
   "POST /screen/open": {
     methods: ["screen.open"], lease: "required", timeoutMs: 20_000,
@@ -425,7 +472,6 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
 });
 
 const ALLOWANCE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-const removedCount = (result: Record<string, string>) => plain(result, ["status", "removed"]);
 
 // The operator's allowance list in Scout Computer: read it, take entries
 // away, or ask Scout Computer to show it. There is no route that adds an
@@ -435,15 +481,15 @@ const ALLOWANCE_OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze(
   "GET /allowances": {
     methods: ["allowances.list"], lease: "none", standalone: true,
     params: () => ({}),
-    result: (result) => withJson(result, plain(result, ["status", "count", "persistence"]), ["allowances", "unanswered"]),
+    result: (result) => shaped(result, ["allowances", "unanswered"]),
   },
   "POST /allowances/remove": {
     methods: ["allowances.remove"], lease: "none", standalone: true,
     params(input) { return { id: text(input, "id", { pattern: ALLOWANCE_ID, required: true })! }; },
-    result: removedCount,
+    result: fields,
   },
-  "POST /allowances/remove-all": { methods: ["allowances.removeAll"], lease: "none", standalone: true, params: () => ({}), result: removedCount },
-  "POST /allowances/show": { methods: ["allowances.show"], lease: "none", standalone: true, params: () => ({}), result: statusOnly },
+  "POST /allowances/remove-all": { methods: ["allowances.removeAll"], lease: "none", standalone: true, params: () => ({}), result: fields },
+  "POST /allowances/show": { methods: ["allowances.show"], lease: "none", standalone: true, params: () => ({}), result: fields },
 });
 
 const ALL_OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({ ...OPERATIONS, ...ALLOWANCE_OPERATIONS });
@@ -757,9 +803,10 @@ export async function handleHostAgentComputerRoute(
   const allowances = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/allowances/remove" || url.pathname === "/v1/host-agent/computer/allowances/remove-all" || url.pathname === "/v1/host-agent/computer/allowances/show");
   const drives = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/drive/begin" || url.pathname === "/v1/host-agent/computer/drive/touch" || url.pathname === "/v1/host-agent/computer/drive/release");
   const observes = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/windows/order" || url.pathname === "/v1/host-agent/computer/windows/list" || url.pathname === "/v1/host-agent/computer/inspect" || url.pathname === "/v1/host-agent/computer/ocr" || url.pathname === "/v1/host-agent/computer/screenshot");
+  const windows = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/activate" || url.pathname === "/v1/host-agent/computer/window/frame" || url.pathname === "/v1/host-agent/computer/window/set-frame");
   const acts = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/click" || url.pathname === "/v1/host-agent/computer/scroll" || url.pathname === "/v1/host-agent/computer/drag" || url.pathname === "/v1/host-agent/computer/key" || url.pathname === "/v1/host-agent/computer/text" || url.pathname === "/v1/host-agent/computer/press" || url.pathname === "/v1/host-agent/computer/set-value" || url.pathname === "/v1/host-agent/computer/launch");
   const screens = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/screen/open" || url.pathname === "/v1/host-agent/computer/screen/close" || url.pathname === "/v1/host-agent/computer/screen/status" || url.pathname === "/v1/host-agent/computer/screen/snapshot" || url.pathname === "/v1/host-agent/computer/screen/pip" || url.pathname === "/v1/host-agent/computer/screen/record/start" || url.pathname === "/v1/host-agent/computer/screen/record/stop");
-  if (!(reads || allowances || drives || observes || acts || screens)) return false;
+  if (!(reads || allowances || drives || observes || windows || acts || screens)) return false;
 
   const context = request.transportContext;
   if (!context || (!["unix-socket", "loopback"].includes(context.transport) || context.guest || context.scoped || context.peer)

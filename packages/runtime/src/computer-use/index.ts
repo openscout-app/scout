@@ -944,10 +944,8 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         const target = await targeted();
         if (!target) return null;
         if (isReceipt(target)) return target;
-        // These two name their app by bundle id only.
-        if (typeof target.bundleId !== "string") return null;
         return runtimeLeased(opts.kind, set ? "/set-value" : "/press", leaseId, {
-          bundleId: target.bundleId,
+          ...target,
           label: opts.title,
           ...(opts.role ? { role: opts.role } : {}),
           ...(set ? { value: opts.value } : {}),
@@ -1488,6 +1486,12 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       if (opts.title) {
         args.push("--title", opts.title);
         return runHost("focus", "focus-window", args);
+      }
+      const activateLeaseId = opts.leaseId ?? lastRuntimeLeaseId;
+      if (activateLeaseId && (res.resolved.bundleId || res.resolved.pid !== undefined) && runtimeRequest && await runtimeCan("app.activate")) {
+        // Bringing an app forward is an act on the live screen, so it needs a lease that covers it.
+        const receipt = await runtimeLeased("focus", "/activate", activateLeaseId, targetBody(res.resolved));
+        if (receipt) return receipt;
       }
       return runHost("focus", "activate-app", args);
     },

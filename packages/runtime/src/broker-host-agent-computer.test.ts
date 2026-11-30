@@ -12,7 +12,7 @@ const P = "/v1/host-agent/computer";
 const SECRET = "s3cr3t-lease-value-9f1c7a";
 const LEASE = "drive_20261130_ab12cd34";
 const local = { transport: "loopback" };
-const ALL_METHODS = [...LEASED_COMPUTER_METHODS, "ping", "drive.begin", "drive.status", "drive.touch", "drive.release", "app.launch", "capture.screenshotAppWindow"];
+const ALL_METHODS = [...LEASED_COMPUTER_METHODS, "ping", "drive.begin", "drive.status", "drive.touch", "drive.release", "app.launch", "app.activate", "window.getFrame", "window.setFrame", "capture.screenshotAppWindow"];
 const OLD_METHODS = ["ping", "drive.begin", "drive.status", "drive.touch", "drive.release", "app.launch", "capture.screenshotAppWindow", "terminals.list"];
 
 type Answer = HeldAgentReply | ((params: Record<string, string>) => HeldAgentReply);
@@ -89,7 +89,7 @@ test("the route list, the mesh matrix and the router agree, and every route is l
   const matrix = meshRouteMatrixEntries();
   const inMatrix = Object.keys(matrix).filter((route) => route.includes(`${P}/`)).sort();
   expect(inMatrix).toEqual([...HOST_AGENT_COMPUTER_ROUTES].sort());
-  expect(HOST_AGENT_COMPUTER_ROUTES).toHaveLength(29);
+  expect(HOST_AGENT_COMPUTER_ROUTES).toHaveLength(32);
   for (const route of HOST_AGENT_COMPUTER_ROUTES) expect(matrix[route]).toBe("local");
 });
 
@@ -140,6 +140,7 @@ test("an agent that predates leased computer use is unsupported on every route, 
     "/key": { leaseId: LEASE, pid: 10, key: "return" }, "/text": { leaseId: LEASE, pid: 10, text: "hi" },
     "/press": { leaseId: LEASE, bundleId: "com.apple.Safari", label: "OK" }, "/set-value": { leaseId: LEASE, bundleId: "com.apple.Safari", label: "Name", value: "v" },
     "/launch": { leaseId: LEASE, bundleId: "com.apple.Safari" }, "/screen/open": { leaseId: LEASE },
+    "/activate": { leaseId: LEASE, pid: 10 }, "/window/frame": { leaseId: LEASE, pid: 10 }, "/window/set-frame": { leaseId: LEASE, pid: 10, x: 0, y: 0, width: 10, height: 10 },
   };
   for (const name of ["close", "status", "snapshot", "pip", "record/start", "record/stop"]) bodies[`/screen/${name}`] = { leaseId: LEASE, screenId: "screen-1" };
   const old = harness({ methods: OLD_METHODS }), none = harness({ methods: null });
@@ -170,6 +171,8 @@ test("drive begin keeps the secret in the runtime and never returns or logs it",
 
   // The act carries the secret to the agent; the caller sent only the lease id.
   expect(await h.send("POST", "/click", { leaseId: LEASE, x: 10, y: 20.5, leaseSecret: "from-caller", authToken: "x" })).toEqual({ status: 200, body: { status: "ok", leaseId: LEASE } });
+  // Both the id and the secret, or neither: never one alone.
+  for (const call of h.agentCalls()) expect("leaseId" in call.params, call.method).toBe("leaseSecret" in call.params);
   expect(h.agentCalls()[1]).toEqual({ method: "pointer.click", params: { x: "10", y: "20.5", leaseId: LEASE, leaseSecret: SECRET } });
   await h.send("GET", "/drive/status");
   await h.send("POST", "/drive/touch", { leaseId: LEASE, note: "working" });
@@ -284,12 +287,13 @@ test("a lease begun without an id, a secret or a consent state is released and r
   expect(await refused.begin()).toEqual({ status: 429, body: { error: "prompt_limit", detail: "Too many prompts today." } });
 });
 
-test("each method group sends only validated params and returns only named fields", async () => {
+test("each method group sends only validated params and passes back the agent's string fields, bounded", async () => {
   const windows = JSON.stringify([{ windowId: 7, pid: 10, bundleId: "com.apple.Safari", layer: 0, bounds: { x: 0, y: 0, width: 10, height: 10 } }]);
   const lease = { leaseId: LEASE, leaseSecret: SECRET };
   const cases: Array<{ path: string; body: Record<string, unknown>; method: string; params: Record<string, string>; result?: Record<string, string>; expect: Record<string, unknown> }> = [
-    { path: "/windows/order", body: { bounds: { x: 0, y: 0, width: 100, height: 50 }, junk: 1 }, method: "windows.order", params: { bounds: JSON.stringify({ x: 0, y: 0, width: 100, height: 50 }) },
-      result: { windows, private: "not copied" }, expect: { windows: JSON.parse(windows) } },
+    { path: "/windows/order", body: { bounds: { x: 0, y: 0, width: 100, height: 50 }, junk: 1 }, method: "windows.order", params: { bounds: "0,0,100,50" },
+      result: { status: "window-order", windows, count: "1", truncated: "false", leaseSecret: "never copied", authToken: "never copied", "odd key": "never copied" },
+      expect: { status: "window-order", windows: JSON.parse(windows), count: "1", truncated: "false" } },
     { path: "/windows/list", body: { leaseId: LEASE, bundleId: "com.apple.Safari" }, method: "windows.list", params: { bundleId: "com.apple.Safari", ...lease },
       result: { windows: JSON.stringify([{ windowId: 7, title: "Inbox" }]) }, expect: { windows: [{ windowId: 7, title: "Inbox" }], leaseId: LEASE } },
     { path: "/inspect", body: { leaseId: LEASE, pid: 501, maxDepth: 4, maxNodes: 200 }, method: "ui.inspect", params: { pid: "501", maxDepth: "4", maxNodes: "200", ...lease },
@@ -299,13 +303,14 @@ test("each method group sends only validated params and returns only named field
     { path: "/screenshot", body: { leaseId: LEASE, bundleId: "com.apple.Safari", windowId: 7, output: "/etc/passwd", outputPath: "/etc/passwd" }, method: "capture.screenshotAppWindow",
       params: { bundleId: "com.apple.Safari", windowID: "7", output: "/runtime-chosen/shot.png", ...lease },
       result: { status: "screenshot", outputPath: "/runtime-chosen/shot.png", bundleId: "com.apple.Safari" }, expect: { status: "screenshot", outputPath: "/runtime-chosen/shot.png", bundleId: "com.apple.Safari", leaseId: LEASE } },
-    { path: "/click", body: { leaseId: LEASE, x: 5, y: 6, button: "right", clickCount: 2, holdMs: 50, delivery: "direct" }, method: "pointer.click",
-      params: { x: "5", y: "6", button: "right", clickCount: "2", holdMs: "50", delivery: "direct", ...lease }, result: { status: "clicked", target: "com.apple.Safari" }, expect: { status: "clicked", target: "com.apple.Safari", leaseId: LEASE } },
+    { path: "/click", body: { leaseId: LEASE, x: 5, y: 6, button: "left", clickCount: 1, holdMs: 50, delivery: "direct" }, method: "pointer.click",
+      params: { x: "5", y: "6", button: "left", clickCount: "1", holdMs: "50", delivery: "direct", ...lease },
+      result: { status: "clicked", target: "com.apple.Safari", screen: "live", delivery: "direct" }, expect: { status: "clicked", target: "com.apple.Safari", screen: "live", delivery: "direct", leaseId: LEASE } },
     { path: "/scroll", body: { leaseId: LEASE, x: 5, y: 6, deltaY: -120 }, method: "pointer.scroll", params: { x: "5", y: "6", deltaY: "-120", ...lease }, result: { status: "scrolled", target: "agent-screen" }, expect: { status: "scrolled", target: "agent-screen", leaseId: LEASE } },
-    { path: "/drag", body: { leaseId: LEASE, fromX: 1, fromY: 2, toX: 3, toY: 4, durationMs: 300 }, method: "pointer.drag", params: { fromX: "1", fromY: "2", toX: "3", toY: "4", durationMs: "300", ...lease }, result: { status: "dragged" }, expect: { status: "dragged", leaseId: LEASE } },
+    { path: "/drag", body: { leaseId: LEASE, fromX: 1, fromY: 2, toX: 3, toY: 4, durationMs: 300 }, method: "pointer.drag", params: { fromX: "1", fromY: "2", toX: "3", toY: "4", durationMs: "300", ...lease }, result: { status: "dragged", target: "a.b", toTarget: "c.d", screen: "agent" }, expect: { status: "dragged", target: "a.b", toTarget: "c.d", screen: "agent", leaseId: LEASE } },
     { path: "/key", body: { leaseId: LEASE, bundleId: "com.apple.Safari", key: "l", modifiers: ["Cmd", "shift"] }, method: "input.key", params: { bundleId: "com.apple.Safari", key: "l", modifiers: "cmd,shift", ...lease }, result: { status: "pressed" }, expect: { status: "pressed", leaseId: LEASE } },
-    { path: "/text", body: { leaseId: LEASE, pid: 501, text: "line one\nline two" }, method: "input.text", params: { pid: "501", text: "line one\nline two", ...lease }, result: { status: "typed", detail: "line one" }, expect: { status: "typed", leaseId: LEASE } },
-    { path: "/press", body: { leaseId: LEASE, bundleId: "com.apple.Safari", label: "Reload", role: "AXButton", pid: 9 }, method: "ui.press", params: { bundleId: "com.apple.Safari", label: "Reload", role: "AXButton", ...lease },
+    { path: "/text", body: { leaseId: LEASE, pid: 501, text: "line one\nline two" }, method: "input.text", params: { pid: "501", text: "line one\nline two", ...lease }, result: { status: "typed", characters: "17" }, expect: { status: "typed", characters: "17", leaseId: LEASE } },
+    { path: "/press", body: { leaseId: LEASE, pid: 9, label: "Reload", role: "AXButton" }, method: "ui.press", params: { pid: "9", label: "Reload", role: "AXButton", ...lease },
       result: { status: "pressed", element: JSON.stringify({ role: "AXButton" }) }, expect: { status: "pressed", element: { role: "AXButton" }, leaseId: LEASE } },
     { path: "/set-value", body: { leaseId: LEASE, bundleId: "com.apple.Safari", label: "Address", value: "" }, method: "ui.setValue", params: { bundleId: "com.apple.Safari", label: "Address", value: "", ...lease }, result: { status: "set" }, expect: { status: "set", leaseId: LEASE } },
     { path: "/launch", body: { leaseId: LEASE, bundleId: "com.apple.Safari" }, method: "app.launch", params: { bundleId: "com.apple.Safari", ...lease }, result: { status: "launched", pid: "777" }, expect: { status: "launched", pid: "777", leaseId: LEASE } },
@@ -313,8 +318,13 @@ test("each method group sends only validated params and returns only named field
       result: { status: "open", screenId: "screen-1", displayId: "42" }, expect: { status: "open", screenId: "screen-1", displayId: "42", leaseId: LEASE } },
     ...(["close", "status", "snapshot", "pip", "record/start", "record/stop"] as const).map((name) => ({
       path: `/screen/${name}`, body: { leaseId: LEASE, screenId: "screen-1" }, method: `screen.${name.replace("/", ".")}`, params: { screenId: "screen-1", ...lease },
-      result: { status: "ok", screenId: "screen-1", path: "/agent/own/folder/file.png", internal: "x" }, expect: { status: "ok", screenId: "screen-1", path: "/agent/own/folder/file.png", leaseId: LEASE },
+      result: { status: "ok", screenId: "screen-1", path: "/agent/own/folder/file.png" }, expect: { status: "ok", screenId: "screen-1", path: "/agent/own/folder/file.png", leaseId: LEASE },
     })),
+    { path: "/activate", body: { leaseId: LEASE, bundleId: "com.apple.Safari" }, method: "app.activate", params: { bundleId: "com.apple.Safari", ...lease }, result: { status: "activated", pid: "9" }, expect: { status: "activated", pid: "9", leaseId: LEASE } },
+    { path: "/window/frame", body: { leaseId: LEASE, pid: 9 }, method: "window.getFrame", params: { pid: "9", ...lease },
+      result: { status: "window-frame", x: "0", y: "25", width: "800", height: "600" }, expect: { status: "window-frame", x: "0", y: "25", width: "800", height: "600", leaseId: LEASE } },
+    { path: "/window/set-frame", body: { leaseId: LEASE, pid: 9, x: 0, y: 25, width: 800, height: 600 }, method: "window.setFrame", params: { pid: "9", x: "0", y: "25", width: "800", height: "600", ...lease },
+      result: { status: "window-framed" }, expect: { status: "window-framed", leaseId: LEASE } },
   ];
   for (const item of cases) {
     const h = harness({ answers: { [item.method]: { ok: true, result: item.result ?? {} } } });
@@ -323,12 +333,16 @@ test("each method group sends only validated params and returns only named field
     expect(h.agentCalls().at(-1), item.path).toEqual({ method: item.method, params: item.params });
     expect(h.leaked(), item.path).toBe(false);
   }
+  // No more than the field limit comes back, however many the agent sends.
+  const wide = harness({ answers: { "pointer.click": { ok: true, result: Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`field${i}`, "v"])) } } });
+  await wide.begin();
+  expect(Object.keys((await wide.send("POST", "/click", { leaseId: LEASE, x: 1, y: 1 })).body)).toHaveLength(HOST_AGENT_COMPUTER_LIMITS.resultFields + 1);
 });
 
 test("the allowance list can be read, shown and shortened, and nothing can add to it", async () => {
   const list = [{ id: "allowance-1", asker: "tester", bundleId: "com.apple.safari", tier: "act", screen: "agent" }];
   const h = harness({ methods: [...OLD_METHODS, "allowances.list", "allowances.remove", "allowances.removeAll"], answers: {
-    "allowances.list": { ok: true, result: { status: "allowances", allowances: JSON.stringify(list), count: "1", persistence: "memory", unanswered: "[]", internal: "x" } },
+    "allowances.list": { ok: true, result: { status: "allowances", allowances: JSON.stringify(list), count: "1", persistence: "memory", unanswered: "[]" } },
     "allowances.remove": (params) => ({ ok: true, result: { status: params.id === "allowance-1" ? "removed" : "not-found", removed: params.id === "allowance-1" ? "1" : "0" } }),
     "allowances.removeAll": { ok: true, result: { status: "removed", removed: "1" } },
   } });
@@ -394,18 +408,19 @@ test("an invalid body is refused with 400 before the agent is asked anything", a
     ["/drive/release", {}], ["/drive/release", { leaseId: LEASE, outcome: "won" }], ["/drive/release", { leaseId: "bad id" }],
     ["/windows/order", { bounds: "0,0,1,1" }], ["/windows/order", { bounds: { x: 0, y: 0, width: 0, height: 5 } }],
     ["/windows/list", { leaseId: LEASE }], ["/windows/list", { bundleId: "com.apple.Safari" }], ["/windows/list", { leaseId: LEASE, pid: 0 }], ["/windows/list", { leaseId: LEASE, pid: "501" }],
-    ["/inspect", { leaseId: LEASE, pid: 1, maxDepth: 0 }], ["/inspect", { leaseId: LEASE, pid: 1, maxNodes: 1e9 }], ["/inspect", { leaseId: LEASE, bundleId: "a b" }],
+    ["/inspect", { leaseId: LEASE, pid: 1, maxDepth: 0 }], ["/inspect", { leaseId: LEASE, pid: 1, maxNodes: 501 }], ["/inspect", { leaseId: LEASE, pid: 1, maxDepth: 13 }], ["/inspect", { leaseId: LEASE, bundleId: "a b" }],
     ["/ocr", { leaseId: LEASE, pid: 1, windowId: -1 }], ["/screenshot", { leaseId: LEASE }], ["/screenshot", { leaseId: LEASE, bundleId: "../x" }], ["/screenshot", { bundleId: "com.apple.Safari" }],
     ["/allowances/remove", {}], ["/allowances/remove", { id: "" }], ["/allowances/remove", { id: "a b" }], ["/allowances/remove", { id: 3 }],
     ["/click", { leaseId: LEASE, x: 1 }], ["/click", { leaseId: LEASE, x: "1", y: 2 }], ["/click", { leaseId: LEASE, x: big, y: 2 }],
-    ["/click", { leaseId: LEASE, x: null, y: 2 }], ["/click", { x: 1, y: 2 }], ["/click", { leaseId: LEASE, x: 1, y: 2, button: "fourth" }],
-    ["/click", { leaseId: LEASE, x: 1, y: 2, clickCount: 9 }], ["/click", { leaseId: LEASE, x: 1, y: 2, delivery: "hid" }], ["/click", { leaseId: LEASE, x: 1, y: 2, holdMs: 1.5 }],
+    ["/click", { leaseId: LEASE, x: null, y: 2 }], ["/click", { x: 1, y: 2 }], ["/click", { leaseId: LEASE, x: 1, y: 2, button: "right" }],
+    ["/click", { leaseId: LEASE, x: 1, y: 2, clickCount: 2 }], ["/click", { leaseId: LEASE, x: 1, y: 2, holdMs: 5_001 }], ["/click", { leaseId: LEASE, x: 1, y: 2, delivery: "hid" }], ["/click", { leaseId: LEASE, x: 1, y: 2, holdMs: 1.5 }],
     ["/scroll", { leaseId: LEASE, x: 1, y: 2, deltaY: big }], ["/scroll", { leaseId: LEASE, deltaY: 3 }],
-    ["/drag", { leaseId: LEASE, fromX: 1, fromY: 2, toX: 3 }], ["/drag", { leaseId: LEASE, fromX: 1, fromY: 2, toX: 3, toY: 4, durationMs: 60_000 }],
+    ["/drag", { leaseId: LEASE, fromX: 1, fromY: 2, toX: 3 }], ["/drag", { leaseId: LEASE, fromX: 1, fromY: 2, toX: 3, toY: 4, durationMs: 5_001 }],
     ["/key", { leaseId: LEASE, key: "return" }], ["/key", { leaseId: LEASE, pid: 1, key: "return; say hi" }], ["/key", { leaseId: LEASE, pid: 1, key: "a", modifiers: ["hyper"] }], ["/key", { leaseId: LEASE, pid: 1 }],
     ["/text", { leaseId: LEASE, pid: 1 }], ["/text", { leaseId: LEASE, pid: 1, text: "" }], ["/text", { leaseId: LEASE, pid: 1, text: "bell\u0007" }],
     ["/text", { leaseId: LEASE, pid: 1, text: "x".repeat(HOST_AGENT_COMPUTER_LIMITS.textCharacters + 1) }], ["/text", { leaseId: LEASE, text: "no target" }],
-    ["/press", { leaseId: LEASE, pid: 1, label: "OK" }], ["/press", { leaseId: LEASE, bundleId: "com.apple.Safari" }], ["/press", { leaseId: LEASE, bundleId: "com.apple.Safari", label: "x".repeat(257) }],
+    ["/press", { leaseId: LEASE, label: "OK" }], ["/press", { leaseId: LEASE, bundleId: "com.apple.Safari" }], ["/press", { leaseId: LEASE, bundleId: "com.apple.Safari", label: "x".repeat(201) }],
+    ["/activate", { leaseId: LEASE }], ["/window/frame", { pid: 3 }], ["/window/set-frame", { leaseId: LEASE, pid: 3, x: 0, y: 0, width: 0, height: 10 }], ["/window/set-frame", { leaseId: LEASE, pid: 3, x: 0, y: 0 }],
     ["/set-value", { leaseId: LEASE, bundleId: "com.apple.Safari", label: "Name" }], ["/set-value", { leaseId: LEASE, bundleId: "com.apple.Safari", label: "Name", value: 4 }],
     ["/launch", { leaseId: LEASE, pid: 4 }], ["/launch", { leaseId: LEASE, bundleId: "/Applications/Safari.app" }],
     ["/screen/open", { leaseId: LEASE, width: 800 }], ["/screen/open", { leaseId: LEASE, width: 10, height: 10 }], ["/screen/open", { leaseId: LEASE, record: "yes" }],
@@ -431,7 +446,7 @@ test("bodies are capped per route", async () => {
     expect((await h.send("POST", path, { leaseId: LEASE, x: 1, y: 2, pad })).status, path).toBe(413);
   }
   // Text and set-value carry more, up to their own cap.
-  expect((await h.send("POST", "/text", { leaseId: LEASE, pid: 1, text: "y".repeat(8_000) })).status).toBe(200);
+  expect((await h.send("POST", "/text", { leaseId: LEASE, pid: 1, text: "y".repeat(4_000), pad: "x".repeat(8_000) })).status).toBe(200);
   expect((await h.send("POST", "/text", { leaseId: LEASE, pid: 1, text: "y", pad: "x".repeat(HOST_AGENT_COMPUTER_LIMITS.textBodyBytes) })).status).toBe(413);
   expect(h.calls).toHaveLength(before + 1);
 });
@@ -444,7 +459,7 @@ test("an oversized or unreadable agent answer is an error, and a long list is cu
   const many = harness({ answers: { "windows.order": { ok: true, result: { windows: JSON.stringify(Array.from({ length: HOST_AGENT_COMPUTER_LIMITS.resultEntries + 5 }, (_, i) => i)) } } } });
   const cut = await many.send("POST", "/windows/order", {});
   expect(cut.body.windows).toHaveLength(HOST_AGENT_COMPUTER_LIMITS.resultEntries);
-  expect(cut.body.truncated).toBe(true);
+  expect(cut.body.truncated).toBe("true");
   const long = harness({ answers: { "pointer.click": { ok: true, result: { status: "s".repeat(5_000) } } } });
   await long.begin();
   expect((await long.send("POST", "/click", { leaseId: LEASE, x: 1, y: 1 })).body.status).toHaveLength(HOST_AGENT_COMPUTER_LIMITS.resultString);

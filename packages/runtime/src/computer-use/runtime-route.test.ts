@@ -14,7 +14,7 @@ writeFileSync(binaryPath, "#!/bin/sh\nexit 0\n");
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 const LEASE = "drive_20261130_ab12cd34";
-const LEASED = ["drive.begin", "drive.status", "drive.touch", "drive.release", "windows.order", "windows.list", "ui.inspect", "capture.screenshotAppWindow",
+const LEASED = ["drive.begin", "drive.status", "drive.touch", "drive.release", "windows.order", "windows.list", "ui.inspect", "capture.screenshotAppWindow", "app.activate",
   "pointer.click", "pointer.scroll", "pointer.drag", "input.key", "input.text", "ui.press", "ui.setValue", "app.launch"];
 
 type Route = (body: Record<string, unknown>) => ComputerRuntimeAnswer | null;
@@ -96,6 +96,8 @@ test("acts after a runtime begin carry the lease id to the runtime, and a pendin
   await h.client.listWindows({ bundleId: "com.apple.Safari" });
   await h.client.listWindows();
   await h.client.focus({ bundleId: "com.apple.Safari", launch: true });
+  await h.client.focus({ pid: 501 });
+  await h.client.act({ kind: "ax_press", title: "OK", target: { pid: 501 } });
   await h.client.driveNote({ line: "reading" });
   expect(h.sent().slice(1)).toEqual([
     { method: "POST", path: "/click", body: { x: 10, y: 20, leaseId: LEASE } },
@@ -109,6 +111,8 @@ test("acts after a runtime begin carry the lease id to the runtime, and a pendin
     { method: "POST", path: "/windows/list", body: { bundleId: "com.apple.Safari", leaseId: LEASE } },
     { method: "POST", path: "/windows/order", body: {} },
     { method: "POST", path: "/launch", body: { bundleId: "com.apple.Safari", leaseId: LEASE } },
+    { method: "POST", path: "/activate", body: { pid: 501, leaseId: LEASE } },
+    { method: "POST", path: "/press", body: { pid: 501, label: "OK", leaseId: LEASE } },
     { method: "POST", path: "/drive/touch", body: { note: "reading", leaseId: LEASE } },
   ]);
   // Nothing was spawned and the agent was never called directly.
