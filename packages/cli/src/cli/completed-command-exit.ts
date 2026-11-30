@@ -15,6 +15,7 @@ const EXIT_AFTER_ANSWER = new Set([
   "hosts",
   "check",
   "locate",
+  "radar",
 ]);
 
 export function shouldExitAfterCommand(command: string | null, args: readonly string[]): boolean {

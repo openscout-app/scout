@@ -1704,6 +1704,10 @@ export function parseMonitorCommandOptions(
 export type ScoutRadarCommandOptions = ContextRootOptions & {
   on?: string;
   allHosts: boolean;
+  /** Who interprets the status. Absent: status only, no inference. */
+  interpret?: string;
+  /** Runtime for a role's fresh session. */
+  runtime?: string;
   project?: string;
   activeOnly: boolean;
   all: boolean;
@@ -1774,6 +1778,8 @@ export function parseRadarCommandOptions(
   const parsed = parseContextRootPrefix(args, defaultCurrentDirectory);
   let on: string | undefined;
   let allHosts = false;
+  let interpret: string | undefined;
+  let runtime: string | undefined;
   let rawProject: string | undefined;
   let activeOnly = false;
   let all = false;
@@ -1797,6 +1803,21 @@ export function parseRadarCommandOptions(
     }
     if (current === "--json") {
       json = true;
+      continue;
+    }
+    if (current === "--interpret" || current.startsWith("--interpret=") || current === "--runtime" || current.startsWith("--runtime=")) {
+      const flag = current.startsWith("--interpret") ? "--interpret" : "--runtime";
+      if ((flag === "--interpret" ? interpret : runtime) !== undefined) {
+        throw new ScoutCliError(`${flag} may appear only once`);
+      }
+      const value = parseFlagValue(parsed.args, index, flag);
+      const trimmed = value.value.trim();
+      if (!trimmed || trimmed.startsWith("-")) {
+        missingFlagValue(flag);
+      }
+      if (flag === "--interpret") interpret = trimmed;
+      else runtime = trimmed;
+      index = value.nextIndex;
       continue;
     }
     if (current === "--since" || current.startsWith("--since=")) {
@@ -1863,6 +1884,9 @@ export function parseRadarCommandOptions(
   if (allHosts && on !== undefined) {
     throw new ScoutCliError("--all-hosts cannot be combined with --on");
   }
+  if (runtime !== undefined && interpret === undefined) {
+    throw new ScoutCliError("--runtime needs --interpret");
+  }
   if (all && maxAgeSeconds !== undefined) {
     throw new ScoutCliError("--all cannot be combined with --since");
   }
@@ -1876,6 +1900,8 @@ export function parseRadarCommandOptions(
     args: parsed.args,
     on,
     allHosts,
+    interpret,
+    runtime,
     project,
     activeOnly,
     all,

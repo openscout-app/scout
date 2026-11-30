@@ -11,7 +11,16 @@ import type {
 import { renderMeshFix } from "../../lib/core/mesh/overview.ts";
 import { ALL_HOSTS_RADAR_DEFAULT_LIMIT, describePartialRadarSources } from "../../lib/core/mesh/session-brief.ts";
 import { defaultScoutContextDirectory, type ScoutCommandContext } from "../context.ts";
-import { parseRadarCommandOptions } from "../options.ts";
+import { parseAskCommandOptions, parseRadarCommandOptions, type ScoutRadarCommandOptions } from "../options.ts";
+import { resolveScoutBrokerUrl, waitForScoutFlight } from "../../lib/core/broker/service.ts";
+import {
+  radarInterpretAskArgs,
+  radarInterpretPrompt,
+  renderRadarInterpretation,
+  resolveRadarInterpretTarget,
+  type RadarInterpretation,
+} from "../../lib/core/mesh/radar-interpret.ts";
+import { runAskWithOptions } from "./ask.ts";
 import {
   readObservedSessionFleetRadar,
   readObservedSessionRadar,
@@ -22,7 +31,7 @@ import {
 export const RADAR_HELP = `scout radar — live read-only fleet brief of observed sessions
 
 Usage:
-  scout radar [--on <machine> | --all-hosts] [--project <path-or-name>] [--active] [--since <dur> | --all] [--limit <n>] [--json]
+  scout radar [--on <machine> | --all-hosts] [--project <path-or-name>] [--active] [--since <dur> | --all] [--limit <n>] [--json] [--interpret <role-or-agent> [--runtime <spec>]]
 
 Options:
   --on <machine>      Read another machine in this mesh (aliases: --host, --machine)
@@ -35,7 +44,11 @@ Options:
   --limit <n>         Maximum rows per machine (1-100, default 25 single-host or ${ALL_HOSTS_RADAR_DEFAULT_LIMIT} with --all-hosts)
   --json              Emit exact ObservedSessionRadar (or ObservedSessionFleetRadar) JSON
 
-Default roll call shows working/blocked sessions, live harness processes, and
+  --interpret <name>  After the status, ask a role (~/.agents/<name>) or agent what it means, and
+                      print its answer. Status never needs a model; without this flag none is used
+  --runtime <spec>    Runtime for the interpreter's session (harness[/model[/effort]])
+
+The default view shows working/blocked sessions, live harness processes, and
 sessions touched in the last 2h.
 
 Examples:
@@ -46,7 +59,8 @@ Examples:
   scout radar --all --limit 50
   scout radar --active
   scout radar --project . --limit 10
-  scout radar --json`;
+  scout radar --json
+  scout radar --all-hosts --interpret tlm`;
 
 function oneLine(value: string | null | undefined, maxChars: number): string {
   const collapsed = (value ?? "").replace(/\s+/g, " ").trim();
@@ -300,12 +314,85 @@ export function renderObservedSessionFleetRadar(fleet: ObservedSessionFleetRadar
   return sections.join("\n\n");
 }
 
+const INTERPRET_TIMEOUT_SECONDS = 300;
+
+type RadarInterpreter = (
+  context: ScoutCommandContext,
+  options: ScoutRadarCommandOptions,
+  radar: unknown,
+) => Promise<RadarInterpretation>;
+
+/** One ordinary ask with the status in it, then a bounded wait for the answer. */
+async function askForInterpretation(
+  context: ScoutCommandContext,
+  options: ScoutRadarCommandOptions,
+  radar: unknown,
+): Promise<RadarInterpretation> {
+  const target = resolveRadarInterpretTarget(options.interpret!, context.env.HOME?.trim() || undefined);
+  let taskId: string | null = null;
+  const result = (rest: Partial<RadarInterpretation> & Pick<RadarInterpretation, "state">): RadarInterpretation =>
+    ({ target: target.name, taskId, text: null, error: null, ...rest });
+  try {
+    let accepted: { receipt?: { ids?: { invocationId?: string; flightId?: string } } } = {};
+    await runAskWithOptions(
+      { ...context, output: { ...context.output, writeText: () => {}, writeValue: (value: unknown) => { accepted = value as typeof accepted; } } },
+      parseAskCommandOptions(
+        [...radarInterpretAskArgs(target, options.runtime), radarInterpretPrompt(target, radar)],
+        defaultScoutContextDirectory(context),
+      ),
+    );
+    const ids = accepted.receipt?.ids;
+    taskId = ids?.invocationId ?? ids?.flightId ?? null;
+    if (!ids?.flightId) return result({ state: "pending" });
+    const flight = await waitForScoutFlight(resolveScoutBrokerUrl(), ids.flightId, {
+      timeoutSeconds: INTERPRET_TIMEOUT_SECONDS,
+      invocationId: ids.invocationId,
+    });
+    const text = flight.output ?? flight.summary ?? "";
+    return text ? result({ state: "answered", text }) : result({ state: "failed", error: "the answer was empty." });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return /Timed out waiting for flight/.test(message)
+      ? result({ state: "pending" })
+      : result({ state: "failed", error: message });
+  }
+}
+
+/** The status first, always. Interpretation is added after it and can fail alone. */
+async function writeRadar<T>(
+  context: ScoutCommandContext,
+  options: ScoutRadarCommandOptions,
+  radar: T,
+  render: (value: T) => string,
+  interpreter: RadarInterpreter,
+): Promise<void> {
+  const json = options.json || context.output.mode === "json";
+  if (!json) context.output.writeValue(radar, render);
+  if (!options.interpret) {
+    if (json) {
+      if (context.output.mode === "json") context.output.writeValue(radar, render);
+      else context.output.writeText(JSON.stringify(radar, null, 2));
+    }
+    return;
+  }
+  const interpretation = await interpreter(context, options, radar);
+  if (json) {
+    const value = { radar, interpretation };
+    if (context.output.mode === "json") context.output.writeValue(value, () => "");
+    else context.output.writeText(JSON.stringify(value, null, 2));
+  } else {
+    context.output.writeText(`\n${renderRadarInterpretation(interpretation)}`);
+  }
+  if (interpretation.state === "failed") process.exitCode = 1;
+}
+
 export async function runRadarCommand(
   context: ScoutCommandContext,
   args: string[],
   deps: {
     readRadar?: (ctx: ScoutCommandContext, opts: ReadObservedSessionRadarOptions) => Promise<ObservedSessionRadar>;
     readFleetRadar?: (ctx: ScoutCommandContext, opts: ReadObservedSessionFleetRadarOptions) => Promise<ObservedSessionFleetRadar>;
+    interpret?: RadarInterpreter;
   } = {},
 ): Promise<void> {
   if (args.some((arg) => arg === "--help" || arg === "-h")) {
@@ -322,11 +409,7 @@ export async function runRadarCommand(
       maxAgeSeconds: options.maxAgeSeconds,
       limit: options.limit,
     });
-    if (options.json && context.output.mode !== "json") {
-      context.output.writeText(JSON.stringify(fleet, null, 2));
-      return;
-    }
-    context.output.writeValue(fleet, renderObservedSessionFleetRadar);
+    await writeRadar(context, options, fleet, renderObservedSessionFleetRadar, deps.interpret ?? askForInterpretation);
     return;
   }
 
@@ -339,9 +422,5 @@ export async function runRadarCommand(
     limit: options.limit,
   });
 
-  if (options.json && context.output.mode !== "json") {
-    context.output.writeText(JSON.stringify(radar, null, 2));
-    return;
-  }
-  context.output.writeValue(radar, renderObservedSessionRadar);
+  await writeRadar(context, options, radar, renderObservedSessionRadar, deps.interpret ?? askForInterpretation);
 }
