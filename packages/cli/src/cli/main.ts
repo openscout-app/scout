@@ -1,4 +1,3 @@
-import { stripTerminalControls } from "../lib/ui/terminal/plain.ts";
 import "../bun-bootstrap.ts";
 import { homedir } from "node:os";
 import { captureScoutExtensionSelection, rememberScoutExtensionSelection } from "./extension-context.ts";
@@ -6,6 +5,7 @@ import { ScoutCommandUnavailableError, renderScoutCommandUnavailable } from "./c
 import type { ScoutCommandContext } from "./context.ts";
 import { runCoreBootstrap } from "./core-bootstrap.ts";
 import { runScoutDiscovery } from "./discovery.ts";
+import { stripTerminalControls } from "../lib/ui/terminal/plain.ts";
 import { SCOUT_APP_VERSION } from "../lib/shared/product.ts";
 import { applyInstanceFlag, preflightLifecycle } from "../../bin/lifecycle-preflight.mjs";
 import {

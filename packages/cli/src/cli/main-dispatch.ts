@@ -27,6 +27,7 @@ import {
 import { brokerUpdateDebugEnabled, ensureBrokerUptodate } from "./broker-update.ts";
 import { runNativeScoutdJson } from "./scoutd.ts";
 import { exitAfterCompletedCommand } from "./completed-command-exit.ts";
+import { stripTerminalControls } from "../lib/ui/terminal/plain.ts";
 import { SCOUT_APP_VERSION } from "../lib/shared/product.ts";
 
 async function main() {
@@ -181,7 +182,8 @@ try {
     }
     process.exit(error.exitCode);
   }
-  const message = error instanceof Error ? error.message : String(error);
+  // An error can quote another machine's name or answer.
+  const message = stripTerminalControls(error instanceof Error ? error.message : String(error));
   console.error(`error: ${message}`);
   process.exit(1);
 }
