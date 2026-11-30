@@ -8,8 +8,9 @@
 // service instances. Remote relay / OSN pair mode still needs this beacon
 // because the controller has no LAN relay service to advertise.
 
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { promisify } from "node:util";
 import { dirname, join } from "node:path";
 import { resolvedPairingConfig } from "./core/pairing/runtime/config.ts";
 import { assertIsolatedPairingRunStateWrite } from "./pairing-run-state.ts";
@@ -142,6 +143,26 @@ export function createBeaconClaimFile(
   };
 }
 
+/** Bonjour may add a collision suffix to its network address. Advertise the
+ * system's friendly name separately; a TXT field is limited to 255 bytes. */
+export async function pairingComputerName(): Promise<string | null> {
+  if (process.platform !== "darwin") return null;
+  try {
+    const { stdout } = await promisify(execFile)("/usr/sbin/scutil", ["--get", "ComputerName"], {
+      encoding: "utf8", timeout: 1500, maxBuffer: 4096,
+    });
+    const name = stdout.trim();
+    const record = `name=${name}`;
+    return name && !/[\x00-\x1f\x7f]/u.test(name) && Buffer.byteLength(record) <= 255 ? name : null;
+  } catch {
+    return null;
+  }
+}
+
+export function bonjourNameRecord(name: string | null): string[] {
+  return name ? [`name=${name.replaceAll("\\", "\\\\")}`] : [];
+}
+
 export interface ScoutPairLanBeacon {
   stop(): void;
 }
@@ -175,7 +196,9 @@ export function startScoutPairLanBeacon(
   let reconciling = false;
   const claim = createBeaconClaimFile();
 
-  function startAdvert(): void {
+  const computerName = pairingComputerName();
+  async function startAdvert(): Promise<void> {
+    const name = await computerName;
     if (advert || stopped) return;
     // Mirror the controller's advert (`pairing-runtime-controller.ts`) so the
     // two are interchangeable for discovery: same service type, port, and TXT
@@ -194,6 +217,7 @@ export function startScoutPairLanBeacon(
         `fp=${fingerprint}`,
         "scheme=ws",
         "mode=discovery",
+        ...bonjourNameRecord(name),
         `webPort=${webPort}`,
       ],
       { stdio: "ignore" },
@@ -231,11 +255,11 @@ export function startScoutPairLanBeacon(
         // Refresh on every pass, so if we die the claim ages out and another
         // instance takes over within a few reconciles.
         claim.take(webPort);
-        startAdvert();
+        await startAdvert();
       }
     } catch {
       // If we can't tell, prefer being discoverable.
-      startAdvert();
+      await startAdvert();
     } finally {
       reconciling = false;
     }

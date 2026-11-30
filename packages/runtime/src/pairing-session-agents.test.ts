@@ -170,13 +170,16 @@ describe("pairing session agents", () => {
 
   test("uses the bridge default port when pairing config omits one", async () => {
     const originalHome = process.env.HOME;
+    // Other files in this process may have pointed pairing elsewhere; this test names its own folder.
+    const originalPairingHome = process.env.OPENSCOUT_PAIRING_HOME;
     const tempHome = mkdtempSync(join(tmpdir(), "openscout-pairing-home-"));
     try {
-      const pairingRoot = join(tempHome, ".scout", "pairing");
+      const pairingRoot = join(tempHome, ".openscout", "state", "pairing");
       mkdirSync(pairingRoot, { recursive: true });
       writeFileSync(join(pairingRoot, "config.json"), JSON.stringify({ workspace: { root: "/tmp" } }), "utf8");
       writeFileSync(join(pairingRoot, "runtime.json"), JSON.stringify({ status: "paired" }), "utf8");
       process.env.HOME = tempHome;
+      process.env.OPENSCOUT_PAIRING_HOME = pairingRoot;
 
       let observedPort = 0;
       await listPairingSessions({
@@ -196,6 +199,11 @@ describe("pairing session agents", () => {
 
       expect(observedPort).toBe(43_130);
     } finally {
+      if (originalPairingHome === undefined) {
+        delete process.env.OPENSCOUT_PAIRING_HOME;
+      } else {
+        process.env.OPENSCOUT_PAIRING_HOME = originalPairingHome;
+      }
       if (originalHome === undefined) {
         delete process.env.HOME;
       } else {

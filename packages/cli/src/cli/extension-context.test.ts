@@ -75,10 +75,10 @@ function typed(result:{code:number|null;stdout:string;stderr:string},reason:stri
 
 test("pure projection freezes two-user roots, aliases, client selection and finite secret-free fields",()=>{
  for(const uid of [1001,1002]) {
-  const {f,env,input}=pure(); env.SCOUT_HOME="relative/scout";env.OPENSCOUT_SCOUT_HOME="relative/runtime-scout";env.OPENSCOUT_CONTROL_HOME="relative/control";env.SCOUT_PAIRING_HOME="relative/pairing";env.OPENSCOUT_SETUP_CWD="relative/setup";
+  const {f,env,input}=pure(); env.OPENSCOUT_HOME="relative/scout";env.OPENSCOUT_SCOUT_HOME="relative/runtime-scout";env.OPENSCOUT_CONTROL_HOME="relative/control";env.SCOUT_PAIRING_HOME="relative/pairing";env.OPENSCOUT_SETUP_CWD="relative/setup";
   env.OPENSCOUT_DIST_URL="https://downloads.example.test/prefix/";env.OPENSCOUT_BROKER_INTERNAL_URL="http://127.0.0.1:43111";
   const selection=captureScoutExtensionSelection({...input.selection,env,uid});expect(JSON.stringify(selection)).not.toContain("synthetic-secret");expect(JSON.stringify(selection)).not.toContain("synthetic-push");
-  env.OPENSCOUT_CLIENT_INSTANCE="another-instance";env.SCOUT_HOME="another-home";env.OPENSCOUT_DIST_URL="https://changed.example.test";
+  env.OPENSCOUT_CLIENT_INSTANCE="another-instance";env.OPENSCOUT_HOME="another-home";env.OPENSCOUT_DIST_URL="https://changed.example.test";
   const before=readdirSync(f.home);const frame=projectScoutExtensionContext({...input,selection});
   expect(frame.selection.uid).toBe(uid);expect(frame.selection.instance).toBe("prod");expect(frame.paths.scoutHome).toBe(resolve(f.base,"relative/scout"));
   expect(frame.paths.runtimeScoutHome).toBe(resolve(f.base,"relative/runtime-scout"));expect(frame.paths.controlPlaneDb).toBe(resolve(f.base,"relative/control/control-plane.sqlite"));expect(frame.paths.pairingHome).toBe(resolve(f.base,"relative/pairing"));
