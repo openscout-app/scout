@@ -1,6 +1,6 @@
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import { loadScoutMeshOverview, renderScoutMeshOverviewLines, type ScoutMeshOverview } from "../../lib/core/mesh/overview.ts";
+import { loadScoutMeshOverview, renderMeshFix, renderScoutMeshOverviewLines, type ScoutMeshOverview } from "../../lib/core/mesh/overview.ts";
 
 export function renderHostsCommandHelp(): string {
   return [
@@ -8,7 +8,8 @@ export function renderHostsCommandHelp(): string {
     "",
     "The machines in your mesh, read live (3s each): what each is doing, the projects",
     "it holds, and the ask that starts work there. A machine that does not answer is",
-    "shown with the reason and the command to check it, never as idle.",
+    "shown with the reason and the command to check it, never as idle. A machine that",
+    "answers but would refuse an ask says why, and where to run the fix.",
     "",
     "Start work on another machine (never ssh in to launch an agent):",
     "  scout ask --on archie --project ~/renders/arsenal-x --harness codex \"brief\"",
@@ -25,7 +26,7 @@ function renderHosts(overview: ScoutMeshOverview, single: boolean): string {
   for (const machine of overview.machines) {
     lines.push(machine.local ? `${machine.host} (this machine)` : machine.host);
     if (machine.reach === "no_answer") {
-      lines.push(`  no answer: ${machine.error}`, `  next: ${machine.next}`);
+      lines.push(`  no answer: ${machine.error}`, `  next: ${renderMeshFix(machine)}`);
       continue;
     }
     const a = machine.activity;
@@ -35,6 +36,12 @@ function renderHosts(overview: ScoutMeshOverview, single: boolean): string {
       lines.push(`  ${project.root}${project.liveSessions ? ` · ${project.liveSessions} live` : ""}`);
     }
     if (machine.projects?.truncated) lines.push(`  …${machine.projects.total - machine.projects.items.length} more`);
+    if (machine.ask?.status === "blocked") {
+      lines.push(`  can't ask: ${machine.ask.cause}`, `  next: ${renderMeshFix(machine.ask)}`);
+      continue;
+    }
+    if (machine.ask?.status === "ready") lines.push("  asks: allowed");
+    if (machine.ask?.status === "untested") lines.push(`  asks: not checked (${machine.ask.cause})`);
     lines.push(`  start work: ${machine.startWork}`);
   }
   return lines.join("\n");
