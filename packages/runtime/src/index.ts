@@ -71,6 +71,7 @@ export * from "./session-attention.js";
 export * from "./conversations/index.js";
 export * from "./knowledge/index.js";
 export * from "./repo-watch/index.js";
+export * from "./workspace-suggestions/index.js";
 export * from "./repo-diff/index.js";
 export * from "./browser-use/index.js";
 export * from "./computer-use/index.js";
