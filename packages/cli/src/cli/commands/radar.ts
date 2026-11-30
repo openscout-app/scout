@@ -53,9 +53,10 @@ function formatStateCell(activity: ObservedSessionActivity, hasBlocker: boolean)
   return `${activity.state}${age ? ` (${age})` : ""}${blockerSuffix}`;
 }
 
-function formatSessionCell(row: ObservedSessionRadarRow): string {
+function formatSessionCell(row: ObservedSessionRadarRow, agentCounts: ReadonlyMap<string, number>): string {
   const agentLink = row.links.find((link) => link.kind === "agent");
-  const handle = agentLink ? agentLink.id : oneLine(row.identity.nativeSessionId, 36);
+  const useAgentHandle = Boolean(agentLink && (agentCounts.get(agentLink.id) ?? 0) === 1);
+  const handle = useAgentHandle ? agentLink!.id : oneLine(row.identity.nativeSessionId, 36);
   return `${handle} (${row.identity.harness})`;
 }
 
@@ -77,9 +78,17 @@ export function renderObservedSessionRadar(radar: ObservedSessionRadar): string 
     return `No matching observed sessions on ${radar.nodeId}.`;
   }
 
+  const agentCounts = new Map<string, number>();
+  for (const row of radar.sessions) {
+    const agentLink = row.links.find((link) => link.kind === "agent");
+    if (agentLink) {
+      agentCounts.set(agentLink.id, (agentCounts.get(agentLink.id) ?? 0) + 1);
+    }
+  }
+
   const rows = radar.sessions.map((row) => ({
     state: formatStateCell(row.activity, row.hasBlocker),
-    session: formatSessionCell(row),
+    session: formatSessionCell(row, agentCounts),
     repoBranch: formatRepoBranchCell(row),
     headline: oneLine(row.headline ?? row.title, 56),
     files: String(row.changedFileCount),
