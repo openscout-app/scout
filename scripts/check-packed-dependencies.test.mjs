@@ -92,3 +92,15 @@ test("both manifest-only and full archive audits inspect the packed manifest, no
     assert.ok(!result.stdout.includes("@openscout/session-trace"));
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test("every published package restores the manifest its prepack rewrites", () => {
+  // A package that skips this leaves the release checkout dirty after npm pack.
+  for (const dir of ["protocol", "agent-sessions", "runtime", "pairing", "cli"]) {
+    const pkg = JSON.parse(readFileSync(new URL(`../packages/${dir}/package.json`, import.meta.url), "utf8"));
+    assert.ok(PUBLISHED_WORKSPACE_PACKAGES.includes(pkg.name), dir);
+    assert.match(pkg.scripts.prepack, /prepare-publish-manifest\.mjs \.$/, dir);
+    for (const hook of ["postpack", "postpublish"]) {
+      assert.match(pkg.scripts[hook] ?? "", /restore-publish-manifest\.mjs \./, `${dir} ${hook}`);
+    }
+  }
+});

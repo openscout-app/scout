@@ -9,7 +9,13 @@ import { pathToFileURL } from 'node:url';
 
 const repository = 'https://github.com/openscout-app/scout';
 const api = 'https://api.github.com/repos/openscout-app/scout';
-const names = ['@openscout/protocol', '@openscout/scout'];
+// Releases before 0.6.2 published protocol and Scout alone.
+const packageNames = version => {
+  const [major, minor, patch] = version.split('.').map(Number);
+  const fullSet = major > 0 || minor > 6 || (minor === 6 && patch >= 2);
+  return (fullSet ? ['protocol', 'agent-sessions', 'runtime', 'pairing', 'scout'] : ['protocol', 'scout'])
+    .map(short => `@openscout/${short}`);
+};
 const stable = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const assert = (condition, message) => { if (!condition) throw new Error(message); };
 const digest = (bytes, algorithm = 'sha256', encoding = 'hex') => createHash(algorithm).update(bytes).digest(encoding);
@@ -43,6 +49,7 @@ export function readManifest(bytes) {
 
 export async function verifyPublicRelease({ version, artifactDir, fetchImpl = globalThis.fetch, now = () => new Date() }) {
   assert(stable.test(version ?? ''), 'An explicit stable X.Y.Z version is required');
+  const names = packageNames(version);
   const tag = `v${version}`;
   async function bytes(url, limit, redirects = false) {
     const response = await fetchImpl(url, {

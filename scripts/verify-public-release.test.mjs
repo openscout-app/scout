@@ -24,9 +24,10 @@ function archive(manifest) {
   header.write(sum.toString(8).padStart(6, '0') + '\0 ', 148);
   return gzipSync(Buffer.concat([header, bytes, Buffer.alloc((512 - bytes.length % 512) % 512 + 1024)]));
 }
-function fixture({ manifest = {}, receipt = value => value } = {}) {
+function fixture({ manifest = {}, receipt = value => value, version: releaseVersion = version, shorts = ['protocol', 'scout'] } = {}) {
+  const version = releaseVersion;
   const routes = new Map();
-  const packages = ['protocol', 'scout'].map(short => {
+  const packages = shorts.map(short => {
     const name = `@openscout/${short}`;
     const packed = archive({ name, version, gitHead: sha, repository: { url: `${repository}.git` }, ...manifest });
     const entry = { name, version, filename: `openscout-${short}-${version}.tgz`, size: packed.length,
@@ -69,6 +70,28 @@ test('verifies original public pair anonymously without requiring the separate n
   assert.equal(evidence.checkedAt, '2026-10-12T00:00:00.000Z');
   assert.ok(data.requests.every(({ url }) => !url.endsWith('/releases/latest')));
   assert.ok(data.requests.filter(({ url }) => url.endsWith('.tgz')).every(({ options }) => options.redirect === 'error'));
+});
+
+const FULL_SET = ['protocol', 'agent-sessions', 'runtime', 'pairing', 'scout'];
+for (const [release, shorts, accepted] of [
+  ['0.6.1', ['protocol', 'scout'], true],
+  ['0.6.1', FULL_SET, false],
+  ['0.6.2', FULL_SET, true],
+  ['0.6.2', ['protocol', 'scout'], false],
+  ['0.7.0', FULL_SET, true],
+  ['1.0.0', FULL_SET, true],
+]) {
+  test(`${accepted ? 'accepts' : 'refuses'} ${shorts.length} packages for ${release}`, async () => {
+    const data = fixture({ version: release, shorts });
+    const result = verifyPublicRelease({ version: release, fetchImpl: data.fetchImpl });
+    if (!accepted) return assert.rejects(result, /package set/);
+    assert.deepEqual((await result).packages.map(entry => entry.name), shorts.map(short => `@openscout/${short}`));
+  });
+}
+test('fails closed when a package added in 0.6.2 is not at latest', async () => {
+  const data = fixture({ version: '0.6.2', shorts: FULL_SET });
+  data.routes.get('https://registry.npmjs.org/-/package/%40openscout%2Fpairing/dist-tags').latest = '0.0.1';
+  await assert.rejects(verifyPublicRelease({ version: '0.6.2', fetchImpl: data.fetchImpl }), /latest mismatch: @openscout\/pairing/);
 });
 
 test('retains only verified original tarballs for subsequent install smoke', async () => {
