@@ -715,6 +715,13 @@ describe("scout radar and scout peek commands", () => {
       workingNow: [{ ...working, host: forged, branch: forged, files: [forged], activity: { ...working.activity, activeTool: forged } }],
     });
     expect(hostile.split("\n").filter((line) => line.startsWith("Can't see"))).toEqual(["Can't see (2):"]);
+    const one = makeRadar();
+    const row = one.sessions[0]!;
+    const hostileTable = renderObservedSessionRadar({
+      ...one,
+      sessions: [{ ...row, identity: { ...row.identity, harness: forged }, links: [{ kind: "agent", id: forged }] }],
+    });
+    expect(hostileTable.split("\n").some((line) => line.startsWith("Can't see"))).toBe(false);
 
     const plain = createMemoryContext("plain");
     let capturedOpts: Record<string, unknown> | undefined;

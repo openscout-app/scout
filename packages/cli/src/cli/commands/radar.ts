@@ -88,8 +88,8 @@ function formatStateCell(activity: ObservedSessionActivity, hasBlocker: boolean)
 function formatSessionCell(row: ObservedSessionRadarRow, agentCounts: ReadonlyMap<string, number>): string {
   const agentLink = row.links.find((link) => link.kind === "agent");
   const useAgentHandle = Boolean(agentLink && (agentCounts.get(agentLink.id) ?? 0) === 1);
-  const handle = useAgentHandle ? agentLink!.id : oneLine(row.identity.nativeSessionId, 36);
-  return `${handle} (${row.identity.harness})`;
+  const handle = oneLine(useAgentHandle ? agentLink!.id : row.identity.nativeSessionId, 36);
+  return `${handle} (${oneLine(row.identity.harness, 40)})`;
 }
 
 function formatRepoBranchCell(row: ObservedSessionRadarRow): string {
