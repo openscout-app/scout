@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { CollaborationRecord } from "@openscout/protocol";
-import { loadContinuationPolicy } from "./grants.js";
+import { decideNativeToolSupervisor, guardedCall } from "../permission-supervisor.js";
+import { loadContinuationPolicy, type ContinuationPolicyFile } from "./grants.js";
 import { parsePermissionRule, permissionToolName } from "./rules.js";
 import { appendPermissionRule, PermissionRuleError, readPermissionLog, type PermissionRecordRow } from "./permission-log.js";
 import { redactSecrets } from "./redact.js";
@@ -18,23 +19,37 @@ const object = (value: unknown): Record<string, unknown> =>
 
 /** Only literal targets go through the exact-match suggestion. A pattern is
  * offered only if the original harness itself supplied it as an allow rule. */
-function ruleCandidates(native: Record<string, unknown>, row: PermissionRecordRow, project: string | null, offeredAlways: boolean): string[] {
+function ruleCandidates(native: Record<string, unknown>, row: PermissionRecordRow, project: string | null, choices: Choice[], policy: ContinuationPolicyFile): string[] {
   if (!project || !isAbsolute(project) || resolve(project) === sep) return [];
-  const offered = offeredAlways && Array.isArray(native.alwaysRules) ? native.alwaysRules.filter((rule): rule is string =>
+  if (choices.length && !choices.some(choice => choice.value === "once")) return [];
+  const offered = choices.some(choice => choice.value === "project") && Array.isArray(native.alwaysRules) ? native.alwaysRules.filter((rule): rule is string =>
     typeof rule === "string" && rule.length < 300 && !rule.includes("…") && !rule.includes("[redacted]") &&
     parsePermissionRule(rule) !== null && redactSecrets(rule) === rule) : [];
   const display = object(native.display);
   const tool = permissionToolName(typeof native.tool === "string" ? native.tool : row.tool ?? "");
   const target = display.command ?? display.target ?? row.command;
-  if ((!display.command && !display.target && row.command?.length === 500) || typeof target !== "string" || !target.trim() || /[\x00-\x1f\x7f*…]|\[redacted\]/iu.test(target) || redactSecrets(target) !== target) return [...new Set(offered)];
+  if ((!display.command && !display.target && row.command?.length === 500) || (typeof target === "string" && (/[\x00-\x1f\x7f…]|\[redacted\]/iu.test(target) || redactSecrets(target) !== target))) return [];
+  const literal = typeof target === "string" && target.trim() && !target.includes("*");
   let exact: string | undefined;
-  if (tool === "Bash" && target !== "(no command)") exact = `Bash(${target})`;
-  if (["Read", "Edit", "Write"].includes(tool) && !target.includes("?") && isAbsolute(target)) {
+  if (literal && tool === "Bash" && target !== "(no command)") exact = `Bash(${target})`;
+  if (literal && ["Read", "Edit", "Write"].includes(tool) && !target.includes("?") && isAbsolute(target)) {
     const path = relative(project, target);
     if (path && path !== ".." && !path.startsWith(".." + sep) && !isAbsolute(path)) exact = `${tool}(/${resolve(target)})`;
   }
   if (exact && parsePermissionRule(exact)) offered.unshift(exact);
-  return [...new Set(offered)];
+  if (!offered.length) return [];
+
+  const value = typeof target === "string" ? target : null;
+  const call = { tool, command: tool === "Bash" ? value : null, path: ["Read", "Edit", "Write"].includes(tool) ? value : null };
+  if (guardedCall(call, project)) return [];
+  const root = resolve(project);
+  const existing = policy.projectAllows?.[root] ?? [];
+  return [...new Set(offered)].filter(rule => {
+    const preview = { ...policy, projectAllows: { ...policy.projectAllows, [root]: [...existing, rule] } };
+    const verdict = decideNativeToolSupervisor({ projectRoot: root, toolName: tool, toolInput: { command: call.command, path: call.path, url: value } }, preview);
+    return verdict.act === "continue" && verdict.rule === rule && verdict.list === "allow"
+      && verdict.ruleScope === `project:${root}` && !verdict.overrides?.length;
+  });
 }
 
 /** Start with this host's audit, then join the recorded choices and settled answer by request ID. */
@@ -64,7 +79,7 @@ export function permissionHistory(files: Files, lookup: Lookup, id?: string, aft
     const answer = record?.kind === "question" && record.state === "closed" && labels.has(record.answer ?? "")
       ? record.answer! : row.outcome === "sent" && row.answer && labels.has(row.answer) ? row.answer : null;
     const title = redactSecrets(typeof display.command === "string" ? display.command : typeof display.target === "string" ? display.target : row.command || record?.summary || row.tool || "Permission request");
-    const rules = ruleCandidates(native, row, project, choices.some(choice => choice.value === "project"));
+    const rules = ruleCandidates(native, row, project, choices, policy);
     const savedRules = rules.filter(rule => (project && policy.projectAllows?.[resolve(project)]?.includes(rule)) || policy.grants.some(grant => grant.scope === "project" && grant.path === project && grant.permissions?.allow?.includes(rule)));
     result.push({ id: row.requestId, at: row.at, title, project, version, choices, answer,
       outcome: answer ? (row.via === "watcher" ? "Watcher decision" : "Answered") : row.outcome === "failed" ? "Delivery unconfirmed" : "Closed without a confirmed choice",

@@ -211,3 +211,16 @@ test("history excludes live asks and never promotes redactions, truncation or wi
   expect(rows).toHaveLength(4);
   expect(rows.every(row => !row.rules.length && !row.choices.length)).toBe(true);
 });
+
+test("history offers only rules the watcher can apply without overriding a protected action", () => {
+  const { audit, policy } = scratch();
+  const files = { auditPath: audit, policyPath: policy };
+  for (const command of ["cd app && bun test", "git push origin main", "cat .env", "sudo ls", "rm -rf ./dist", "bun test"]) {
+    appendContinuationAudit(line({ requestId: command, command, decision: "answered", answer: "deny" }), audit);
+  }
+  const history = permissionHistory(files, () => undefined);
+  expect(history.requests.filter(row => row.rules.length).map(row => row.title)).toEqual(["bun test"]);
+  const offered = history.requests.find(row => row.title === "bun test")!;
+  appendPermissionRule({ list: "ask", rule: "Bash(bun test)" }, policy, audit);
+  expect(() => saveHistoricalRule({ id: offered.id, project, rule: offered.rules[0]!, version: offered.version! }, files, () => undefined)).toThrow();
+});
