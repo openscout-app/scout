@@ -179,16 +179,32 @@ pub(crate) fn web_auth_token() -> Option<String> {
 }
 
 fn web_auth_token_path() -> Option<PathBuf> {
-    if let Ok(support) = env::var("OPENSCOUT_SUPPORT_DIRECTORY") {
-        let trimmed = support.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed).join("runtime/web-auth-token"));
+    for key in ["OPENSCOUT_STATE_DIR", "OPENSCOUT_SUPPORT_DIRECTORY"] {
+        if let Ok(support) = env::var(key) {
+            let trimmed = support.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed).join("runtime/web-auth-token"));
+            }
         }
     }
     let home = env::var("HOME")
         .ok()
-        .filter(|value| !value.trim().is_empty())?;
-    Some(PathBuf::from(home).join("Library/Application Support/OpenScout/runtime/web-auth-token"))
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)?;
+    // The installed service names the folder its token lives in.
+    let installed = std::fs::read_to_string(home.join("Library/LaunchAgents/app.openscout.plist"))
+        .ok()
+        .and_then(|plist| installed_support_directory(&plist));
+    let support = installed.unwrap_or_else(|| home.join(".openscout/state"));
+    Some(support.join("runtime/web-auth-token"))
+}
+
+fn installed_support_directory(plist: &str) -> Option<PathBuf> {
+    let (_, rest) = plist.split_once("<key>OPENSCOUT_SUPPORT_DIRECTORY</key>")?;
+    let value = rest.trim_start().strip_prefix("<string>")?;
+    let (value, _) = value.split_once("</string>")?;
+    let value = value.trim().replace("&amp;", "&");
+    (!value.is_empty()).then(|| PathBuf::from(value))
 }
 
 #[derive(Debug, Deserialize)]
@@ -600,6 +616,21 @@ mod tests {
                 }
             ]
         })
+    }
+
+    #[test]
+    fn the_web_token_follows_the_installed_service() {
+        let plist = "<key>OPENSCOUT_SUPPORT_DIRECTORY</key>\n    <string>/a &amp; b</string>";
+        assert_eq!(
+            super::installed_support_directory(plist),
+            Some(std::path::PathBuf::from("/a & b"))
+        );
+        for plist in [
+            "",
+            "<key>OPENSCOUT_SUPPORT_DIRECTORY</key><string/><key>X</key><string>/x</string>",
+        ] {
+            assert_eq!(super::installed_support_directory(plist), None);
+        }
     }
 
     #[test]

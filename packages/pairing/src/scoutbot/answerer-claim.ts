@@ -42,6 +42,7 @@ export function startAssistantAnswerer(input: {
   mode: "web" | "standalone";
   request: ClaimRequest;
   retryMs?: number;
+  maxRetryMs?: number;
   legacyProbeMs?: number;
   now?: () => number;
   warn?: (message: string) => void;
@@ -50,6 +51,9 @@ export function startAssistantAnswerer(input: {
   const stop = new AbortController();
   const now = input.now ?? (() => performance.now());
   const retryMs = Math.max(10, input.retryMs ?? 1000);
+  const maxRetryMs = Math.max(retryMs, input.maxRetryMs ?? 15_000);
+  let failures = 0;
+  let unreachable: string | undefined;
   let firstAttempt!: () => void;
   const ready = new Promise<void>(resolve => { firstAttempt = resolve; });
   const request = (path: string, init: RequestInit = {}, signal = stop.signal) => input.request(path, {
@@ -78,6 +82,9 @@ export function startAssistantAnswerer(input: {
       let scope: Scope | undefined;
       let renewal: Promise<void> | undefined;
       let expiry: ReturnType<typeof setTimeout> | undefined;
+      let answering: number | undefined;
+      let busy = false;
+      let failure = "answering ended";
       const lifetime = new AbortController();
       const end = () => lifetime.abort();
       stop.signal.addEventListener("abort", end, { once: true });
@@ -100,7 +107,7 @@ export function startAssistantAnswerer(input: {
         } else {
           const started = now();
           const response = await post("/v1/assistant-claims", { agentId: AGENT, holderId });
-          if (response.status === 409 && (await response.json() as { error?: string }).error === "assistant_claim_busy") continue;
+          if (response.status === 409 && (await response.json() as { error?: string }).error === "assistant_claim_busy") { busy = true; continue; }
           if (!response.ok) throw new Error("assistant_claim_acquire_failed");
           const claim = await response.json() as { token?: string; ttlMs?: number };
           if (!claim.token || typeof claim.token !== "string") throw new Error("invalid_assistant_claim_token");
@@ -130,9 +137,12 @@ export function startAssistantAnswerer(input: {
           })();
         }
         firstAttempt();
-        if (!stop.signal.aborted && now() < scope.deadline) await context.run(scope, () => answer(lifetime.signal));
-      } catch {
-        if (!stop.signal.aborted) input.warn?.("assistant answerer unavailable; retrying without answering");
+        if (!stop.signal.aborted && now() < scope.deadline) {
+          answering = now();
+          await context.run(scope, () => answer(lifetime.signal));
+        }
+      } catch (error) {
+        failure = error instanceof Error ? error.message : String(error);
       } finally {
         firstAttempt();
         end();
@@ -143,7 +153,19 @@ export function startAssistantAnswerer(input: {
           await post("/v1/assistant-claims/release", { agentId: AGENT }, scope.token, AbortSignal.timeout(4000)).catch(() => undefined);
         }
         stop.signal.removeEventListener("abort", end);
-        if (!stop.signal.aborted) await sleep(retryMs, stop.signal);
+        if (!stop.signal.aborted) {
+          // Another holder is normal, not a failure. A run that lasted clears the count.
+          if (busy || (answering !== undefined && now() - answering >= maxRetryMs)) failures = 0;
+          // Until answering starts nothing is written, and messages are missed
+          // while waiting, so an unreachable runtime keeps the short wait.
+          const reached = answering !== undefined;
+          const delay = busy ? retryMs : !reached ? Math.min(maxRetryMs, retryMs * 2)
+            : Math.min(maxRetryMs, retryMs * 2 ** Math.min(failures++, 16));
+          const repeated = !reached && unreachable === failure;
+          unreachable = busy || reached ? undefined : failure;
+          if (!busy && !repeated) input.warn?.(`assistant answerer ${reached ? `stopped (attempt ${failures})` : "unavailable"}: ${failure.slice(0, 300)}; retrying in ${delay}ms`);
+          await sleep(delay, stop.signal);
+        }
       }
     }
     firstAttempt();

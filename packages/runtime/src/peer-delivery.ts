@@ -269,7 +269,7 @@ function startStatusMirror(args: {
     return flightMatchesInvocation(value, args.invocation)
       && (!args.expectedFlightId || value.id === args.expectedFlightId);
   };
-  const mirrorFlight = async (flight: FlightRecord, event?: Extract<ControlEvent, { kind: "flight.updated" }>) => {
+  const mirrorFlight = async (flight: FlightRecord) => {
     const before = args.currentFlight?.();
     if (flightMatchesInvocation(before, args.invocation)
       && (TERMINAL_FLIGHT_STATES.has(before.state)
@@ -278,9 +278,8 @@ function startStatusMirror(args: {
     const current = args.currentFlight?.();
     if (current && !matchingFlight(current)) return true;
     const recorded = matchingFlight(current) ? current : flight;
-    args.emit?.(event ? { ...event, payload: { ...event.payload, flight: recorded } } : {
-      id: createId("evt"), kind: "flight.updated", ts: Date.now(), actorId: "system", payload: { flight: recorded },
-    });
+    // The commit in recordFlight announces a change. Announcing here too would
+    // journal an event per reconnect for a flight that did not change.
     return TERMINAL_FLIGHT_STATES.has(recorded.state);
   };
 
@@ -328,7 +327,7 @@ function startStatusMirror(args: {
             const event = data as ControlEvent;
             if (event.kind === "flight.updated" && parsed.event === event.kind) {
               const flight = (event.payload as { flight?: unknown } | undefined)?.flight;
-              if (matchingFlight(flight) && await mirrorFlight(flight, event)) return;
+              if (matchingFlight(flight) && await mirrorFlight(flight)) return;
             } else if (event.kind === "delivery.state.changed" && parsed.event === event.kind) {
               const delivery = (event.payload as { delivery?: DeliveryIntent } | undefined)?.delivery;
               if (delivery?.invocationId === args.invocation.id && delivery.targetId === args.invocation.targetAgentId) args.emit?.(event);

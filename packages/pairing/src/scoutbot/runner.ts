@@ -595,19 +595,25 @@ interface RunEventLoopOptions {
   log: ScoutbotRunnerLog;
 }
 
+const STABLE_STREAM_MS = 30_000;
+
 async function runEventLoop(options: RunEventLoopOptions): Promise<void> {
   let attempt = 0;
   while (!options.signal.aborted) {
+    const startedAt = Date.now();
+    let reason = "stream ended";
     try {
       await streamOnce(options);
-      attempt = 0;
     } catch (error) {
-      if (options.signal.aborted) return;
-      attempt += 1;
-      const delayMs = Math.min(15_000, 500 * 2 ** Math.min(attempt, 5));
-      options.log.warn(`event stream dropped (attempt ${attempt}): ${describeError(error)}; retrying in ${delayMs}ms`);
-      await sleep(delayMs, options.signal);
+      reason = describeError(error);
     }
+    if (options.signal.aborted) return;
+    // A clean end is a drop too: reconnecting at once can spin for hours.
+    if (Date.now() - startedAt >= STABLE_STREAM_MS) attempt = 0;
+    attempt += 1;
+    const delayMs = Math.min(15_000, 500 * 2 ** Math.min(attempt - 1, 5));
+    options.log.warn(`event stream dropped (attempt ${attempt}): ${reason}; retrying in ${delayMs}ms`);
+    await sleep(delayMs, options.signal);
   }
 }
 

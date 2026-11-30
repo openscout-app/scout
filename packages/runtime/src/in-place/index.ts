@@ -6,6 +6,11 @@ export {
   type BeforeKeystroke, type DeliverInPlaceDeps, type HerdrPaneMatch, type InPlaceActivity, type InPlaceDelivery,
   type InPlaceHost, type InPlaceProbe, type InPlaceVia,
 } from "./deliver.js";
+export {
+  HOST_AGENT_TERMINAL_LIMITS, TERMINAL_FOCUS_METHODS, TERMINAL_LIST_METHODS,
+  focusTtyWithComputerAgent, listTerminalsWithComputerAgent, normalizeTtyName,
+  type HostAgentFailure, type HostAgentFocusResult, type HostAgentFocusedTerminal, type HostAgentTerminal, type HostAgentTerminalsResult,
+} from "./computer-agent-composer.js";
 export * from "./orca.js";
 export * from "./process-host.js";
 export * from "./scout-app-socket.js";

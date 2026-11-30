@@ -47,6 +47,12 @@ function fakeComputerClient(): ScoutComputerClient {
     async layerPip() {
       return { source: "scout-computer", ok: true, action: "layer_pip", data: { active: true }, at: 1000 };
     },
+    async layerPlace(opts) {
+      return { source: "scout-computer", ok: true, action: "layer_place", data: opts, at: 1000 };
+    },
+    async layerShare(opts) {
+      return { source: "scout-computer", ok: true, action: "layer_share", data: opts, at: 1000 };
+    },
     async listWindows(opts) {
       return { source: "scout-computer", ok: true, action: "windows", data: { query: opts ?? {}, windows: [{ id: 1, title: "Scout" }] }, at: 1000 };
     },
@@ -65,8 +71,10 @@ function fakeComputerClient(): ScoutComputerClient {
   };
 }
 
+const OPENER_SEES = "The screen's opener will see what an acting joiner puts there, in its snapshots and recordings; it still cannot act in or read an app its own lease does not name.";
+
 describe("MCP scout_computer_* tools", () => {
-  test("registers and executes all 15 scout_computer_* tools", async () => {
+  test("registers and executes all 17 scout_computer_* tools", async () => {
     const server = new McpServer({ name: "scout-computer-test", version: "0.0.1" });
     registerComputerTools(server, fakeComputerClient());
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -86,6 +94,8 @@ describe("MCP scout_computer_* tools", () => {
         "scout_computer_layer_close",
         "scout_computer_layer_open",
         "scout_computer_layer_pip",
+        "scout_computer_layer_place",
+        "scout_computer_layer_share",
         "scout_computer_layer_snapshot",
         "scout_computer_layer_status",
         "scout_computer_screenshot",
@@ -136,6 +146,126 @@ describe("MCP scout_computer_* tools", () => {
       });
       expect(actRes.isError).toBe(false);
       expect(JSON.parse((actRes.content as Array<{ text: string }>)[0]!.text).action).toBe("click");
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
+
+  test("scout_computer_drive_note describes the activity line and returns a failed receipt as an error", async () => {
+    const server = new McpServer({ name: "scout-computer-note-test", version: "0.0.1" });
+    registerComputerTools(server, {
+      ...fakeComputerClient(),
+      async driveNote(opts) {
+        if (opts.line === "fail") {
+          return { source: "scout-computer", ok: false, action: "drive_note", error: "Unsupported method drive.touch", at: 1000 };
+        }
+        return { source: "scout-computer", ok: true, action: "drive_note", leaseId: "lease-1", data: { line: "x".repeat(200), truncated: true, status: "driving" }, at: 1000 };
+      },
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test-client", version: "0.0.1" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const { tools } = await client.listTools();
+      const description = tools.find((tool) => tool.name === "scout_computer_drive_note")?.description ?? "";
+      expect(description).toContain("current activity line");
+      expect(description).toContain("data.truncated");
+
+      const failed = await client.callTool({ name: "scout_computer_drive_note", arguments: { line: "fail" } });
+      expect(failed.isError).toBe(true);
+      const failedReceipt = JSON.parse((failed.content as Array<{ text: string }>)[0]!.text);
+      expect(failedReceipt).toMatchObject({ ok: false, action: "drive_note", error: "Unsupported method drive.touch" });
+
+      const trimmed = await client.callTool({ name: "scout_computer_drive_note", arguments: { line: "x".repeat(260) } });
+      expect(trimmed.isError).toBe(false);
+      expect(JSON.parse((trimmed.content as Array<{ text: string }>)[0]!.text).data).toEqual({ line: "x".repeat(200), truncated: true, status: "driving" });
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
+
+  test("scout_computer_drive_begin takes targets, tiers and screen and says what consent means", async () => {
+    const server = new McpServer({ name: "scout-computer-scope-test", version: "0.0.1" });
+    registerComputerTools(server, fakeComputerClient());
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test-client", version: "0.0.1" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const { tools } = await client.listTools();
+      const begin = tools.find((tool) => tool.name === "scout_computer_drive_begin")!;
+      expect(Object.keys(begin.inputSchema.properties ?? {})).toEqual(expect.arrayContaining(["targets", "tiers", "screen"]));
+      for (const phrase of ["agent-screen", "read:", "act:", "live", "data.consent", "pending until they decide", "On an older host"]) {
+        expect(begin.description, phrase).toContain(phrase);
+      }
+      for (const tool of tools) expect(tool.description ?? "", tool.name).not.toMatch(/broker/i);
+      for (const name of ["open", "place", "share", "close", "status", "snapshot", "pip"]) {
+        const layer = tools.find((tool) => tool.name === `scout_computer_layer_${name}`)!;
+        expect(Object.keys(layer.inputSchema.properties ?? {}), name).toContain("leaseId");
+        expect(layer.description, name).toContain("never run another way");
+      }
+      // Moving an app's windows is said plainly, with where they go and that they come back.
+      for (const name of ["open", "place"]) {
+        const layer = tools.find((tool) => tool.name === `scout_computer_layer_${name}`)!;
+        expect(Object.keys(layer.inputSchema.properties ?? {}), name).toContain("apps");
+        for (const phrase of ["open windows", "move to the agent's own screen", "go back when the run ends"]) expect(layer.description, `${name}: ${phrase}`).toContain(phrase);
+      }
+      const placed = await client.callTool({ name: "scout_computer_layer_place", arguments: { apps: ["com.apple.mail"], leaseId: "lease-1" } });
+      expect(JSON.parse((placed.content as Array<{ text: string }>)[0]!.text).data).toEqual({ apps: ["com.apple.mail"], leaseId: "lease-1" });
+      for (const bad of [{}, { apps: [] }, { apps: ["a", "b", "c", "d", "e"] }, { apps: "com.apple.mail" }]) {
+        expect((await client.callTool({ name: "scout_computer_layer_place", arguments: bad })).isError, JSON.stringify(bad)).toBe(true);
+      }
+      // The drive token never passes through MCP: no tool takes one, and begin does not ask for it back.
+      for (const tool of tools) expect(JSON.stringify(tool.inputSchema), tool.name).not.toMatch(/driveToken|revealDriveToken/);
+
+      const scoped = await client.callTool({ name: "scout_computer_drive_begin", arguments: { task: "Read mail", targets: ["com.apple.mail"], tiers: ["read", "act"], screen: "agent" } });
+      expect(JSON.parse((scoped.content as Array<{ text: string }>)[0]!.text).data).toEqual({ task: "Read mail", targets: ["com.apple.mail"], tiers: ["read", "act"], screen: "agent" });
+      for (const bad of [{ tiers: ["admin"] }, { screen: "both" }, { targets: "com.apple.mail" }]) {
+        const refused = await client.callTool({ name: "scout_computer_drive_begin", arguments: { task: "t", ...bad } });
+        expect(refused.isError, JSON.stringify(bad)).toBe(true);
+      }
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
+
+  test("sharing and joining: closed word lists on the existing tools, and one new tool to change the level", async () => {
+    const server = new McpServer({ name: "test", version: "0.0.1" });
+    registerComputerTools(server, fakeComputerClient());
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test-client", version: "0.0.1" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const data = (result: Awaited<ReturnType<typeof client.callTool>>) => JSON.parse((result.content as Array<{ text: string }>)[0]!.text).data;
+    try {
+      const { tools } = await client.listTools();
+      const tool = (name: string) => tools.find((entry) => entry.name === name)!;
+      const properties = (name: string) => (tool(name).inputSchema.properties ?? {}) as Record<string, { enum?: string[] }>;
+      expect(properties("scout_computer_drive_begin").joinRole?.enum).toEqual(["watch", "act"]);
+      expect(Object.keys(properties("scout_computer_drive_begin"))).toContain("joinScreen");
+      expect(properties("scout_computer_layer_open").sharing?.enum).toEqual(["private", "watch", "act"]);
+      expect(properties("scout_computer_layer_share").sharing?.enum).toEqual(["private", "watch", "act"]);
+      expect(tool("scout_computer_layer_share").inputSchema.required).toEqual(["sharing"]);
+      expect(Object.keys(properties("scout_computer_layer_share")).sort()).toEqual(["leaseId", "screenId", "sharing"]);
+      for (const phrase of ["joinScreen", "joinRole", "A watcher sees everything on the screen", "Joining gives no app", "A join cannot have any-app in targets", "no lease is begun", OPENER_SEES]) {
+        expect(tool("scout_computer_drive_begin").description, phrase).toContain(phrase);
+      }
+      for (const phrase of ["Only the lease that opened the screen", "the windows they placed go back first", "Raising it adds nobody", "scoped lease", OPENER_SEES]) {
+        expect(tool("scout_computer_layer_share").description, phrase).toContain(phrase);
+      }
+      expect(tool("scout_computer_layer_open").description).toContain("private (the default)");
+      for (const entry of tools) expect(`${entry.title} ${entry.description}`, entry.name).not.toMatch(/broker|\bMac\b|pilot|coming soon|Needs you/i);
+
+      const join = { task: "Watch", targets: ["agent-screen"], tiers: ["read"], joinScreen: "screen-9", joinRole: "watch" };
+      expect(data(await client.callTool({ name: "scout_computer_drive_begin", arguments: join }))).toEqual(join);
+      expect(data(await client.callTool({ name: "scout_computer_layer_open", arguments: { leaseId: "lease-1", sharing: "act" } })).subject).toEqual({ leaseId: "lease-1", sharing: "act" });
+      expect(data(await client.callTool({ name: "scout_computer_layer_share", arguments: { sharing: "watch", leaseId: "lease-1", screenId: "screen-1" } }))).toEqual({ sharing: "watch", leaseId: "lease-1", screenId: "screen-1" });
+      const refused: Array<[string, Record<string, unknown>]> = [
+        ["scout_computer_drive_begin", { task: "t", joinScreen: "screen-9", joinRole: "opener" }], ["scout_computer_drive_begin", { task: "t", joinScreen: "", joinRole: "watch" }],
+        ["scout_computer_drive_begin", { task: "t", joinScreen: "s".repeat(129), joinRole: "watch" }], ["scout_computer_drive_begin", { task: "t", joinScreen: 7, joinRole: "watch" }],
+        ["scout_computer_layer_open", { sharing: "public" }], ["scout_computer_layer_open", { sharing: ["watch"] }],
+        ["scout_computer_layer_share", {}], ["scout_computer_layer_share", { sharing: "everyone" }], ["scout_computer_layer_share", { sharing: "opener" }],
+      ];
+      for (const [name, bad] of refused) expect((await client.callTool({ name, arguments: bad })).isError, `${name} ${JSON.stringify(bad)}`).toBe(true);
     } finally {
       await Promise.all([client.close(), server.close()]);
     }
