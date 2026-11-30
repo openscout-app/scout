@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   createScoutComputerClient,
+  DRIVE_NOTE_MAX_CHARACTERS,
+  normalizeDriveNoteLine,
   resolveScoutComputerBinary,
   withAgentCapabilityToken,
 } from "./index.ts";
@@ -276,6 +278,7 @@ describe("scout computer runtime client", () => {
     let layerPidAlive = false;
     let layerPaused = false;
     let layerPip = false;
+    const touches: Array<Record<string, string>> = [];
     try {
       const client = createScoutComputerClient({
         binaryPath,
@@ -313,8 +316,9 @@ describe("scout computer runtime client", () => {
           if (method === "drive.status") {
             return { ok: true, result: { snapshot: JSON.stringify({ state: "driving", leases: [{ leaseId: "bg-1", mode: "background", status: "driving" }] }) } };
           }
-          if (method === "drive.note") {
-            return { ok: true, result: { line: params?.line ?? "" } };
+          if (method === "drive.touch") {
+            touches.push(params ?? {});
+            return { ok: true, result: { status: "driving", lease: JSON.stringify({ leaseId: "bg-1", mode: "background", status: "driving" }) } };
           }
           return { ok: true, result: { status: "ok" } };
         },
@@ -345,6 +349,7 @@ describe("scout computer runtime client", () => {
 
       const note = await client.driveNote({ line: "Opening Chrome window on layer", leaseId: "bg-1" });
       expect(note.ok).toBe(true);
+      expect(touches[0]).toEqual({ leaseId: "bg-1", watchActivity: "Opening Chrome window on layer" });
 
       const opened = await client.layerOpen({ bundleId: "com.google.Chrome", windowTitle: "Cloudflare" });
       expect(opened.ok).toBe(true);
@@ -396,6 +401,88 @@ describe("scout computer runtime client", () => {
       rmSync(layerRoot, { recursive: true, force: true });
       cleanup();
     }
+  });
+});
+
+describe("scout computer drive note", () => {
+  function noteClient(reply: (params: Record<string, string>) => { ok: boolean; result?: Record<string, string>; error?: string }) {
+    const rpc: Array<{ method: string; params: Record<string, string> }> = [];
+    const client = createScoutComputerClient({
+      platform: "darwin",
+      binaryPath: "/bin/ScoutComputer",
+      agentLayerRoot: mkdtempSync(join(tmpdir(), "scout-computer-note-")),
+      agentRpcImpl: async (method, params) => {
+        rpc.push({ method, params: params ?? {} });
+        return reply(params ?? {});
+      },
+      execImpl: async () => ({ stdout: "{}", stderr: "" }),
+    });
+    return { client, rpc };
+  }
+  const driving = () => ({ ok: true, result: { status: "driving", lease: JSON.stringify({ leaseId: "lease-9", mode: "background", status: "driving" }) } });
+
+  test("sends the note as the lease's activity line through drive.touch and nothing else", async () => {
+    const { client, rpc } = noteClient(driving);
+    const receipt = await client.driveNote({ line: "  Checking robots.txt  ", leaseId: "lease-9" });
+    expect(rpc).toEqual([{ method: "drive.touch", params: { leaseId: "lease-9", watchActivity: "Checking robots.txt" } }]);
+    expect(receipt).toMatchObject({
+      ok: true,
+      action: "drive_note",
+      leaseId: "lease-9",
+      data: { line: "Checking robots.txt", truncated: false, status: "driving" },
+    });
+  });
+
+  test("omits leaseId when the caller gives none and reports the lease the agent matched", async () => {
+    const { client, rpc } = noteClient(driving);
+    const receipt = await client.driveNote({ line: "Reading the page" });
+    expect(rpc[0]!.params).toEqual({ watchActivity: "Reading the page" });
+    expect(receipt.ok).toBe(true);
+    expect(receipt.leaseId).toBe("lease-9");
+  });
+
+  test("trims a note to the 200 characters the agent stores and says so", async () => {
+    const { client, rpc } = noteClient(driving);
+    const receipt = await client.driveNote({ line: "x".repeat(260), leaseId: "lease-9" });
+    expect(rpc[0]!.params.watchActivity).toBe("x".repeat(DRIVE_NOTE_MAX_CHARACTERS));
+    expect(receipt.ok).toBe(true);
+    expect(receipt.data).toEqual({ line: "x".repeat(200), truncated: true, status: "driving" });
+  });
+
+  test("replaces control characters and line breaks with single spaces", async () => {
+    const { client, rpc } = noteClient(driving);
+    const receipt = await client.driveNote({ line: "Step one\r\n\tstep\u0000two\u001b[31m\u2028done\u007f", leaseId: "lease-9" });
+    expect(rpc[0]!.params.watchActivity).toBe("Step one step two [31m done");
+    expect((receipt.data as { line: string }).line).toBe("Step one step two [31m done");
+  });
+
+  test("rejects a note that is empty after cleaning without calling the agent", async () => {
+    const { client, rpc } = noteClient(driving);
+    const receipt = await client.driveNote({ line: " \n\u0007\t " });
+    expect(receipt.ok).toBe(false);
+    expect(receipt.error).toContain("non-empty line");
+    expect(rpc).toEqual([]);
+  });
+
+  test("passes an agent error through as a failed receipt", async () => {
+    const { client } = noteClient(() => ({ ok: false, error: "attention approval required" }));
+    const receipt = await client.driveNote({ line: "Clicking Save", leaseId: "lease-9" });
+    expect(receipt).toMatchObject({ ok: false, action: "drive_note", leaseId: "lease-9", error: "attention approval required" });
+  });
+
+  test("fails when the agent has no active lease to hold the note", async () => {
+    const { client } = noteClient(() => ({ ok: true, result: { status: "idle" } }));
+    const receipt = await client.driveNote({ line: "Clicking Save" });
+    expect(receipt.ok).toBe(false);
+    expect(receipt.error).toContain("no active drive lease");
+  });
+
+  test("counts characters the way the agent does, so a trimmed note is never cut again", () => {
+    const family = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}";
+    const exact = normalizeDriveNoteLine(family.repeat(200));
+    expect(exact).toEqual({ line: family.repeat(200), truncated: false });
+    const over = normalizeDriveNoteLine(family.repeat(201));
+    expect(over).toEqual({ line: family.repeat(200), truncated: true });
   });
 });
 

@@ -158,4 +158,27 @@ describe("scout computer CLI", () => {
     await runComputerCommand(run.context, ["ocr", "/tmp/c.png"], client);
     expect(calls.at(-1)).toEqual({ method: "act", args: { kind: "ocr", imagePath: "/tmp/c.png" } });
   });
+
+  test("drive note reports a trimmed line and fails on a failed receipt", async () => {
+    const { client } = stubClient();
+    const trimmedClient: ScoutComputerClient = {
+      ...client,
+      async driveNote(args) {
+        return { source: "scout-computer", ok: true, action: "drive_note", leaseId: args.leaseId, data: { line: "x".repeat(200), truncated: true }, at: 1000 };
+      },
+    };
+    const run = makeContext("plain");
+    await runComputerCommand(run.context, ["drive", "note", "x".repeat(260), "--lease-id", "lease-1"], trimmedClient);
+    expect(run.lines.at(-1)).toBe("drive_note: ok · lease-1 · trimmed to 200 characters");
+
+    const failingClient: ScoutComputerClient = {
+      ...client,
+      async driveNote() {
+        return { source: "scout-computer", ok: false, action: "drive_note", error: "Scout Computer has no active drive lease for this note; call scout_computer_drive_begin first.", at: 1000 };
+      },
+    };
+    await expect(runComputerCommand(makeContext("plain").context, ["drive", "note", "Checking"], failingClient)).rejects.toThrow(
+      "no active drive lease",
+    );
+  });
 });
