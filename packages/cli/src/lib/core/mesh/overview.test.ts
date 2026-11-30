@@ -58,7 +58,7 @@ describe("mesh overview", () => {
     expect(archieRow.startWork).toBe('scout ask --on archie --project /home/guest/renders/arsenal-x --harness codex "<brief>"');
     const hutchRow = overview.machines[2]!;
     if (hutchRow.reach !== "no_answer") throw new Error("hutch should not answer");
-    expect(hutchRow.next).toBe("scout mesh trust");
+    expect(hutchRow.next).toBe("scout mesh doctor");
 
     const lines = renderScoutMeshOverviewLines(overview);
     expect(lines[0]).toBe("arts-mini (this machine): 2 working");

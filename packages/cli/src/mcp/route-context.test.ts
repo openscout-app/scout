@@ -7,7 +7,7 @@ import { registerRouteContext } from "./route-context.ts";
 test("MCP discovery and free-text prompt work without sending or client elicitation", async () => {
   const server = new McpServer({ name: "test", version: "1" });
   let reads = 0;
-  registerRouteContext(server, { live: async () => { reads++; return { localNodeId: "n", machines: [] }; }, history: () => [] });
+  registerRouteContext(server, { live: async () => { reads++; return { localNodeId: "n", nodes: [], machines: [] }; }, history: () => [] });
   const client = new Client({ name: "test", version: "1" });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(a), client.connect(b)]);

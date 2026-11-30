@@ -18,7 +18,7 @@ export function createCliCrewReachabilityChecker(options: {
   loadMeshOverview?: (machine?: string) => Promise<ScoutMeshOverview>;
   hostTimeoutMs?: number;
 } = {}): CrewReachabilityChecker {
-  const meshLoader = options.loadMeshOverview ?? ((machine?: string) => loadScoutMeshOverview(machine ? { machine } : {}));
+  const meshLoader = options.loadMeshOverview ?? ((machine?: string) => loadScoutMeshOverview({ ...(machine ? { machine } : {}), askCheck: false }));
   const hostTimeoutMs = options.hostTimeoutMs ?? 2_000;
   const hostCache = new Map<string, Promise<CrewHostAvailability>>();
 
