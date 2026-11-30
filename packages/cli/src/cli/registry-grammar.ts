@@ -74,6 +74,18 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
   "ask": node("--skill= --operator --fyi --cancel --continue= --default-action= --window= --option= --because= --permission --image= --decision= --subject= --alias-host= --alias-project= --as= --background --body-file= --channel= --completion= --context-root= --continue-for= --effort= --foreground --harness= --host= --join-to= --label= --labels= --model= --new --no-wait --notify --on= --placement= --profile= --project= --prompt-file= --reasoning-effort= --ref= --reply-mode= --request-id= --role= --runtime= --session= --timeout= --to="),
   "roster": node("--dry-run --reset", { "list": node(), "ls": node(), "project": node(), "import": node(), "resolve": node() }),
   "show": node("--caption="),
+  "room": node("", {
+    "convene": node("-m= -p= -v= --board= --channel-id= --created-by-actor-id= --input-file= --join-timeout-seconds= --message= --on-missing= --origin= --participant= --participants= --route-origin= --timeout= --title= --topic= --venue="),
+    "status": node("--id= --input-file= --limit= --reconcile"),
+    "read": node("--input-file= --limit= --room= --since="),
+    "say": node("--actor-id= --as= --body= --idempotency-key= --input-file= --reply-to= --reply-to-message-id= --room="),
+  }),
+  "desk": node("", {
+    "status": node(),
+    "callout": node("--action-label= --clear --expand= --id= --session= --source= --speak --tone= --ttl= --url="),
+    "loose-end": node("--clear --key= --project= --session= --source= --subtitle= --url="),
+    "routines": node("--dir= --run="),
+  }),
   "post": node("--file= --link= --milestone --text-file="),
   "workspace": node("--account= --allow= --disable --enable --engine= --file= --jev --labels= --lane= --limit= --no-jev --note= --spaces= --status= --version=", { "init": node(), "doctor": node(), "status": node(), "list": node(), "ls": node(), "ingest": node(), "copy": node(), "steer": node(), "dismiss": node() }),
   "alias": node("--expires-at= --expires-in= --host= --if-revision= --include-inactive --project= --replace --self --self-agent --target= --to=", { "set": node(), "list": node(), "resolve": node(), "repoint": node(), "unset": node() }),
