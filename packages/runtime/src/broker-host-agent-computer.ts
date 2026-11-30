@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -16,18 +16,40 @@ import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable
 // What the runtime knows about a local caller: the transport (its own socket or
 // loopback) and that the request carried no guest, scoped or peer credential.
 // A local request carries no session or agent identity the runtime can verify,
-// so the runtime CANNOT tell one local caller from another. A lease secret is
-// therefore bound to the lease id alone: any process of this user that can
-// reach these routes and knows a lease id can act under that lease. Lease ids
-// are not secret (drive status lists them). What a lease may touch is still
-// decided by the agent: the apps, tier and screen the operator accepted.
+// so the runtime CANNOT tell who a local caller is.
 //
-// Lease secrets live in one Map in this process. They are never written to
-// disk, never logged, and never put in a response. They are dropped when the
-// lease is released, when the agent says the lease is unknown, refused, ended
-// or stopped, and all at once when the held connection closes (the agent
-// cancels a connection's leases when it closes). After a runtime restart the
-// Map is empty and an act answers `lease_not_held`: begin again.
+// A lease id is not enough to act. Lease ids can be guessed and drive status
+// lists them, so if the id alone unlocked the held secret, any process of this
+// user could ride a lease the operator accepted for someone else. Drive begin
+// therefore returns a `driveToken` once: 32 random bytes, kept here only as a
+// SHA-256 hash beside the agent's secret. Every route that uses a lease needs
+// the lease id AND that token, compared in constant time. Missing or wrong is
+// a 403 with the same answer whether or not the lease exists, and the agent is
+// not called. The token is never listed, never logged, never sent to the
+// agent, and appears in no response but the begin that issued it.
+//
+// What that does and does not do: it separates callers that do not share
+// memory. It does not stop a process that can read the first caller's memory,
+// or the output of the CLI command that printed the token. And the runtime
+// still cannot say who a caller is; it can only say that this caller holds
+// what the beginner of the lease was given.
+//
+// The agent's lease secrets live in one Map in this process. They are never
+// written to disk, never logged, and never put in a response. A lease's secret
+// and token hash are dropped together: when the lease is released, when the
+// agent says the lease is unknown, refused, ended or stopped, and all at once
+// when the held connection closes (the agent cancels a connection's leases
+// when it closes). After a runtime restart the Map is empty, the token matches
+// nothing, and the caller begins again.
+//
+// Release needs the token too: otherwise any local process could end another
+// caller's run. A lease whose token is lost still ends, by the agent's idle
+// limit or the operator's stop.
+//
+// All leases begun here share the one held connection. The agent counts
+// waiting consent prompts per connection, so its limit applies to every agent
+// using this runtime together, not to each. And the runtime cannot release a
+// lease when the session that began it goes away: it is not told.
 
 export type HostAgentComputerError = { error: string; detail?: string };
 export type HostAgentComputerAnswer = { status: number; body: Record<string, unknown> | HostAgentComputerError };
@@ -46,7 +68,7 @@ export type HostAgentComputer = {
   handle(route: string, input: unknown): Promise<HostAgentComputerAnswer>;
   /** Largest request body `route` reads, or undefined when it is not a route. */
   bodyLimit(route: string): number | undefined;
-  /** Lease ids the runtime holds a secret for. Never the secrets. */
+  /** Lease ids the runtime holds a secret for. Never the secrets or the tokens. */
   heldLeaseIds(): string[];
 };
 
@@ -100,6 +122,11 @@ const AGENT_CODE_STATUS: Readonly<Record<string, number>> = Object.freeze({
   invalid_params: 400,
   nobody_present: 503,
   prompt_limit: 429,
+  helper_limit: 429,
+  helper_failed: 502,
+  screen_exists: 409,
+  screen_not_open: 409,
+  screen_busy: 409,
 });
 
 /** After one of these the lease can never act again, so its secret is dropped. */
@@ -199,7 +226,7 @@ const capped = (value: unknown, max: number = HOST_AGENT_COMPUTER_LIMITS.resultS
   typeof value === "string" ? value.slice(0, max) : undefined;
 
 /** Never copied from an agent result, whatever else is. */
-const PRIVATE_RESULT_FIELDS = new Set(["leaseSecret", "authToken", "protocolVersion", "next"]);
+const PRIVATE_RESULT_FIELDS = new Set(["leaseSecret", "driveToken", "authToken", "protocolVersion", "next"]);
 
 /**
  * The string fields of an agent result, each capped, at most
@@ -534,8 +561,38 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
   }
   const context: Context = { newOutputPath: deps.newOutputPath ?? (() => join(tmpdir(), `scout-computer-${randomUUID()}.png`)) };
 
-  /** Lease id to lease secret. Memory only; see the note at the top of this file. */
-  const secrets = new Map<string, string>();
+  /** Lease id to the agent's secret and the hash of the caller's drive token. Memory only; see the note at the top of this file. */
+  const held = new Map<string, { secret: string; tokenHash: Buffer }>();
+  const secrets = {
+    get size() { return held.size; },
+    values: () => [...held.values()].map((entry) => entry.secret),
+    keys: () => held.keys(),
+    has: (leaseId: string) => held.has(leaseId),
+    delete: (leaseId: string) => held.delete(leaseId),
+    clear: () => held.clear(),
+  };
+  const DRIVE_TOKEN = /^[A-Za-z0-9_-]{43}$/;
+  const hashToken = (token: string) => createHash("sha256").update(token).digest();
+  const NO_LEASE_HASH = hashToken(randomBytes(32).toString("base64url"));
+  const TOKEN_REQUIRED: HostAgentComputerAnswer = { status: 403, body: { error: "drive_token_required", detail: "This route needs leaseId and the driveToken that drive begin returned for it." } };
+  const TOKEN_MISMATCH: HostAgentComputerAnswer = {
+    status: 403,
+    body: { error: "drive_token_mismatch", detail: "The drive token does not match a lease the runtime holds. If the runtime restarted or the lease ended, begin again." },
+  };
+
+  /**
+   * The agent's secret for `leaseId`, or the refusal. The answer for a wrong
+   * token is the same as for a lease that does not exist, and the comparison
+   * takes the same time either way.
+   */
+  function unlock(leaseId: string, input: Fields): { secret: string } | HostAgentComputerAnswer {
+    const token = input.driveToken;
+    if (token === undefined || token === null || token === "") return TOKEN_REQUIRED;
+    const entry = held.get(leaseId);
+    const presented = hashToken(typeof token === "string" && DRIVE_TOKEN.test(token) ? token : "");
+    const matches = timingSafeEqual(presented, entry?.tokenHash ?? NO_LEASE_HASH);
+    return entry && matches ? { secret: entry.secret } : TOKEN_MISMATCH;
+  }
   let methods: ReadonlySet<string> | null = null;
 
   onAgentClose?.(() => {
@@ -577,11 +634,16 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     const code = BRACKET_CODE.exec(message)?.[1];
     const detail = message.replace(BRACKET_CODE, "").slice(0, HOST_AGENT_COMPUTER_LIMITS.resultString);
     if (code === "unsupported") {
+      // The agent has no such method, or removed it and names the replacement.
       return { status: 503, body: scrubbed({ error: "host_agent_unsupported", ...(detail ? { detail } : {}) }) };
     }
     const status = code ? AGENT_CODE_STATUS[code] : undefined;
-    if (!code || status === undefined) {
+    if (!code) {
       return { status: 502, body: scrubbed({ error: "host_agent_error", detail: detail || "Scout Computer refused the call without a reason." }) };
+    }
+    if (status === undefined) {
+      // A code newer than this list: still a 502, but the code is passed on so it can be read.
+      return { status: 502, body: scrubbed({ error: code, ...(detail ? { detail } : {}) }) };
     }
     const answer = { status, body: scrubbed({ error: code, ...(detail ? { detail } : {}) }) };
     if (leaseId && LEASE_OVER_CODES.has(code)) secrets.delete(leaseId);
@@ -601,14 +663,6 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     ({ status: 503, body: { error: "host_agent_unsupported", detail: `This Scout Computer predates ${method}; update it.` } });
 
   const leased = (have: ReadonlySet<string>) => LEASED_COMPUTER_METHODS.some((method) => have.has(method));
-
-  const notHeld = (leaseId: string): HostAgentComputerAnswer => ({
-    status: 410,
-    body: {
-      error: "lease_not_held",
-      detail: `The runtime holds no secret for lease ${leaseId}: the runtime restarted, its connection to Scout Computer closed, the lease ended, or it was not begun through the runtime. Begin again.`,
-    },
-  });
 
   async function capabilities(): Promise<HostAgentComputerAnswer> {
     const have = await agentMethods();
@@ -662,11 +716,14 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
       if (leaseId) await call!("drive.release", { leaseId, outcome: "cancelled", ...(secret ? { leaseSecret: secret } : {}) }, { timeoutMs: 5_000 });
       return { status: 502, body: { error: "host_agent_error", detail: "Scout Computer began a lease without a lease id, a secret or a consent state; the lease was released." } };
     }
-    secrets.set(leaseId, secret);
+    // Issued once, here. Only its hash is kept.
+    const driveToken = randomBytes(32).toString("base64url");
+    held.set(leaseId, { secret, tokenHash: hashToken(driveToken) });
     return {
       status: 200,
       body: scrubbed({
         leaseId,
+        driveToken,
         consent,
         targets: csv(result.targets),
         tiers: csv(result.tiers),
@@ -703,10 +760,11 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     if (typeof raw !== "string" || raw.length > 4_000) throw new InvalidInput("note must be a string of at most 4000 characters.");
     const note = normalizeDriveNoteLine(raw);
     if (!note.line) throw new InvalidInput("note must not be empty.");
+    const unlocked = unlock(leaseId, input);
+    if (!("secret" in unlocked)) return unlocked;
+    const secret = unlocked.secret;
     const missing = await leasedAgent("drive.touch");
     if (missing) return missing;
-    const secret = secrets.get(leaseId);
-    if (!secret) return notHeld(leaseId);
     const reply = await call!("drive.touch", { leaseId, leaseSecret: secret, watchActivity: note.line }, { timeoutMs: 5_000 });
     if (!reply.ok) return refused(reply, leaseId);
     return { status: 200, body: scrubbed({ leaseId, status: capped(reply.result?.status, 64) ?? "", line: note.line, truncated: note.truncated }) };
@@ -717,10 +775,11 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     const params: Record<string, string> = { leaseId };
     put(params, "outcome", choice(input, "outcome", ["done", "failed", "cancelled"]));
     put(params, "summary", text(input, "summary", { max: HOST_AGENT_COMPUTER_LIMITS.taskCharacters }));
+    const unlocked = unlock(leaseId, input);
+    if (!("secret" in unlocked)) return unlocked;
+    const secret = unlocked.secret;
     const missing = await leasedAgent("drive.release");
     if (missing) return missing;
-    const secret = secrets.get(leaseId);
-    if (!secret) return notHeld(leaseId);
     const reply = await call!("drive.release", { ...params, leaseSecret: secret }, { timeoutMs: 10_000 });
     if (!reply.ok) return refused(reply, leaseId);
     const body = scrubbed({ leaseId, status: capped(reply.result?.status, 64) ?? "released" });
@@ -729,17 +788,18 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
   }
 
   async function operate(operation: Operation, input: Fields): Promise<HostAgentComputerAnswer> {
+    const leaseId = operation.lease === "required" ? text(input, "leaseId", { pattern: LEASE_ID, required: true })! : undefined;
+    // The token is checked before anything else is read and before the agent is asked anything.
+    const unlocked = leaseId ? unlock(leaseId, input) : undefined;
+    if (unlocked && !("secret" in unlocked)) return unlocked;
     const params = operation.params(input, context);
-    const leaseId = text(input, "leaseId", { pattern: LEASE_ID, required: operation.lease === "required" });
     const have = await agentMethods();
     if (!(have instanceof Set)) return have as HostAgentComputerAnswer;
     const method = operation.methods.find((name) => have.has(name));
     if (!method || !(operation.standalone || leased(have))) return unsupported(operation.methods[0]!);
-    if (operation.lease === "required" && leaseId) {
-      const secret = secrets.get(leaseId);
-      if (!secret) return notHeld(leaseId);
+    if (leaseId && unlocked && "secret" in unlocked) {
       params.leaseId = leaseId;
-      params.leaseSecret = secret;
+      params.leaseSecret = unlocked.secret;
     }
     const reply = await call!(method, params, { timeoutMs: operation.timeoutMs ?? 10_000 });
     if (!reply.ok) return refused(reply, leaseId);
@@ -773,9 +833,16 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
         if (!input || typeof input !== "object" || Array.isArray(input)) throw new InvalidInput("The request body must be a JSON object.");
         const fields = input as Fields;
         if (key === "POST /drive/begin") return await driveBegin(fields);
-        if (key === "POST /drive/touch") return await driveTouch(fields);
-        if (key === "POST /drive/release") return await driveRelease(fields);
-        return await operate(operation!, fields);
+        const answer = key === "POST /drive/touch" ? await driveTouch(fields)
+          : key === "POST /drive/release" ? await driveRelease(fields)
+          : await operate(operation!, fields);
+        // The token the caller presented goes back in no response, whatever echoed it.
+        const presented = fields.driveToken;
+        if (typeof presented === "string" && presented.length >= 16) {
+          const serialized = JSON.stringify(answer.body);
+          if (serialized.includes(presented)) return { status: answer.status, body: JSON.parse(serialized.split(presented).join("[redacted]")) };
+        }
+        return answer;
       } catch (error) {
         if (error instanceof InvalidInput) return { status: 400, body: { error: "invalid_params", detail: error.message } };
         throw error;

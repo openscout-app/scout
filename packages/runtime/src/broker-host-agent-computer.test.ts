@@ -42,6 +42,7 @@ afterEach(() => {
 function harness(options: { methods?: string[] | null; answers?: Record<string, Answer> } = {}) {
   const calls: Array<{ method: string; params: Record<string, string> }> = [];
   const responses: string[] = [];
+  const beginResponses: string[] = [];
   let closed: (() => void) | undefined;
   const begun = (params: Record<string, string>): HeldAgentReply => ({
     ok: true,
@@ -66,7 +67,12 @@ function harness(options: { methods?: string[] | null; answers?: Record<string, 
   const route = createBrokerHttpRouter({ brokerService: {}, host: "local", port: 1, nodeId: "node-test", runtime: {}, hostAgentComputer: computer,
     webControl: new Proxy({}, { get() { throw new Error("no private web"); } }),
   } as unknown as BrokerHttpRouterDeps);
-  async function send(method: string, path: string, body?: unknown, extra: { headers?: Record<string, string>; transportContext?: unknown; raw?: string } = {}) {
+  let token: string | undefined;
+  /** A body that names the lease gets the token this harness was given at begin, unless it sets its own. */
+  const withToken = (body: unknown) => token && body && typeof body === "object" && !Array.isArray(body) && (body as { leaseId?: unknown }).leaseId === LEASE && !("driveToken" in body)
+    ? { ...body, driveToken: token } : body;
+  async function send(method: string, path: string, input?: unknown, extra: { headers?: Record<string, string>; transportContext?: unknown; raw?: string } = {}) {
+    const body = withToken(input);
     const request = new EventEmitter() as EventEmitter & Record<string, unknown>;
     Object.assign(request, { method, url: `${P}${path}`, headers: extra.headers ?? {}, resume() {}, destroy() {},
       transportContext: "transportContext" in extra ? extra.transportContext : local });
@@ -75,14 +81,23 @@ function harness(options: { methods?: string[] | null; answers?: Record<string, 
     const text = extra.raw ?? (body === undefined ? undefined : JSON.stringify(body));
     queueMicrotask(() => { if (text !== undefined) request.emit("data", Buffer.from(text)); request.emit("end"); });
     await done;
-    responses.push(reply.body);
+    if (path !== "/drive/begin") responses.push(reply.body);
     return { status: reply.status, body: reply.body ? JSON.parse(reply.body) : null };
   }
-  const begin = () => send("POST", "/drive/begin", { task: "Check the build", agent: "tester", targets: ["com.apple.Safari"], tiers: ["read", "act"], screen: "agent" });
+  const begin = async () => {
+    const answer = await send("POST", "/drive/begin", { task: "Check the build", agent: "tester", targets: ["com.apple.Safari"], tiers: ["read", "act"], screen: "agent" });
+    if (typeof answer.body?.driveToken === "string") token = answer.body.driveToken;
+    beginResponses.push(JSON.stringify(answer.body));
+    return answer;
+  };
   const agentCalls = () => calls.filter((call) => call.method !== "ping");
-  /** Everything that left the runtime toward a caller or a log. */
-  const leaked = () => [...responses, printed].some((text) => text.includes(SECRET));
-  return { calls, agentCalls, send, begin, computer, close: () => closed?.(), leaked };
+  /**
+   * True when the agent's secret left the runtime toward a caller or a log, or
+   * the drive token did anywhere but the begin answer, or the token reached the agent.
+   */
+  const leaked = () => [...responses, ...beginResponses, printed].some((text) => text.includes(SECRET))
+    || Boolean(token && ([...responses, printed].some((text) => text.includes(token!)) || JSON.stringify(calls).includes(token)));
+  return { calls, agentCalls, send, begin, computer, close: () => closed?.(), leaked, token: () => token };
 }
 
 test("the route list, the mesh matrix and the router agree, and every route is local tier", () => {
@@ -150,6 +165,14 @@ test("an agent that predates leased computer use is unsupported on every route, 
     if (path === "/capabilities") continue;
     const body = method === "POST" ? bodies[path] : undefined;
     if (method === "POST") expect(body, path).toBeDefined();
+    if (body && (body as { leaseId?: unknown }).leaseId) {
+      // No lease can be held against such an agent, so the token gate answers first and the agent is not even pinged.
+      const before = old.calls.length + none.calls.length;
+      expect(await old.send(method, path, body), route).toMatchObject({ status: 403, body: { error: "drive_token_required" } });
+      expect(await none.send(method, path, { ...(body as object), driveToken: "x".repeat(43) }), route).toMatchObject({ status: 403, body: { error: "drive_token_mismatch" } });
+      expect(old.calls.length + none.calls.length, route).toBe(before);
+      continue;
+    }
     expect(await old.send(method, path, body), route).toMatchObject({ status: 503, body: { error: "host_agent_unsupported" } });
     expect(await none.send(method, path, body), route).toMatchObject({ status: 503, body: { error: "host_agent_unavailable" } });
   }
@@ -162,7 +185,7 @@ test("drive begin keeps the secret in the runtime and never returns or logs it",
   expect(answer).toEqual({
     status: 200,
     body: {
-      leaseId: LEASE, consent: "active", targets: ["com.apple.Safari"], tiers: ["read", "act"], screen: "agent", status: "driving",
+      leaseId: LEASE, driveToken: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/), consent: "active", targets: ["com.apple.Safari"], tiers: ["read", "act"], screen: "agent", status: "driving",
       lease: { leaseId: LEASE, agent: "tester", task: "Check the build", mode: "background", status: "driving" },
     },
   });
@@ -185,8 +208,9 @@ test("a pending lease is reported as pending, and the act answers 409 until the 
     "drive.begin": { ok: true, result: { status: "pending", consent: "pending", leaseSecret: SECRET, targets: "any-app", tiers: "act", screen: "live", lease: JSON.stringify({ leaseId: LEASE }) } },
     "pointer.click": { ok: false, error: "[lease_pending] The operator has not accepted this lease yet." },
   } });
-  expect((await h.send("POST", "/drive/begin", { task: "t", targets: "any-app", tiers: "act", screen: "live" })).body).toMatchObject({ consent: "pending", targets: ["any-app"], screen: "live" });
-  expect(await h.send("POST", "/click", { leaseId: LEASE, x: 1, y: 1 })).toEqual({ status: 409, body: { error: "lease_pending", detail: "The operator has not accepted this lease yet." } });
+  const pending = await h.send("POST", "/drive/begin", { task: "t", targets: "any-app", tiers: "act", screen: "live" });
+  expect(pending.body).toMatchObject({ consent: "pending", targets: ["any-app"], screen: "live" });
+  expect(await h.send("POST", "/click", { leaseId: LEASE, x: 1, y: 1, driveToken: pending.body.driveToken })).toEqual({ status: 409, body: { error: "lease_pending", detail: "The operator has not accepted this lease yet." } });
   // Pending is not an ending: the secret is kept for the retry.
   expect(h.computer.heldLeaseIds()).toEqual([LEASE]);
 });
@@ -200,9 +224,13 @@ test("each bracket code maps to its status by the code alone", async () => {
     ["[target_not_found] no such app", 404, "target_not_found"], ["[invalid_params] x", 400, "invalid_params"],
     ["[nobody_present] nobody is at the host", 503, "nobody_present"], ["[prompt_limit] too many", 429, "prompt_limit"],
     ["[unsupported] ocr helper not built", 503, "host_agent_unsupported"],
+    ["[helper_limit] too many helpers", 429, "helper_limit"], ["[helper_failed] helper exited", 502, "helper_failed"],
+    ["[screen_exists] one screen per lease", 409, "screen_exists"], ["[screen_not_open] no screen", 409, "screen_not_open"], ["[screen_busy] recording", 409, "screen_busy"],
+    // A code newer than this list is still a 502, and is passed on so it can be read.
+    ["[made_up_code] something", 502, "made_up_code"], ["[Not_A_Code] x", 502, "host_agent_error"], [`[${"a".repeat(41)}] too long`, 502, "host_agent_error"],
     // Prose that reads like a code maps to nothing: only the leading bracket counts.
     ["The lease ended [lease_ended]", 502, "host_agent_error"], ["lease_pending", 502, "host_agent_error"],
-    ["[made_up_code] something", 502, "host_agent_error"], ["", 502, "host_agent_error"],
+    ["", 502, "host_agent_error"],
   ];
   for (const [error, status, code] of cases) {
     const h = harness({ answers: { "pointer.click": { ok: false, error } } });
@@ -234,8 +262,8 @@ test("the secret is dropped on release, on an ending answer and when the connect
   expect(released.computer.heldLeaseIds()).toEqual([]);
   const after = released.agentCalls().length;
   const again = await released.send("POST", "/click", { leaseId: LEASE, x: 1, y: 1 });
-  expect(again).toMatchObject({ status: 410, body: { error: "lease_not_held" } });
-  expect(again.body.detail).toContain("Begin again");
+  expect(again).toMatchObject({ status: 403, body: { error: "drive_token_mismatch" } });
+  expect(again.body.detail).toContain("begin again");
   expect(released.agentCalls()).toHaveLength(after);
 
   for (const code of ["lease_unknown", "lease_refused", "lease_ended", "lease_stopped", "secret_mismatch"]) {
@@ -255,14 +283,81 @@ test("the secret is dropped on release, on an ending answer and when the connect
   await closed.begin();
   closed.close();
   expect(closed.computer.heldLeaseIds()).toEqual([]);
-  expect(await closed.send("POST", "/drive/touch", { leaseId: LEASE, note: "still here?" })).toMatchObject({ status: 410, body: { error: "lease_not_held" } });
+  const pings = () => closed.calls.filter((call) => call.method === "ping").length;
+  expect(pings()).toBe(1);
+  expect(await closed.send("POST", "/drive/touch", { leaseId: LEASE, note: "still here?" })).toMatchObject({ status: 403, body: { error: "drive_token_mismatch" } });
   // The methods are asked again after a reconnect: the agent may have been replaced.
-  expect(closed.calls.filter((call) => call.method === "ping")).toHaveLength(2);
+  await closed.send("POST", "/windows/order", {});
+  expect(pings()).toBe(2);
 
   const status = harness({ answers: { "drive.status": { ok: true, result: { snapshot: JSON.stringify({ state: "idle", leases: [{ leaseId: LEASE, status: "released", releasedAt: "2026-11-30T10:00:00Z" }] }) } } } });
   await status.begin();
   expect((await status.send("GET", "/drive/status")).body).toEqual({ connected: true, state: "idle", leases: [{ leaseId: LEASE, status: "released", releasedAt: "2026-11-30T10:00:00Z", held: false }] });
   expect(status.computer.heldLeaseIds()).toEqual([]);
+});
+
+test("a lease id is not enough: every leased route needs the drive token that begin returned", async () => {
+  const h = harness({ answers: { "pointer.click": { ok: true, result: { status: "clicked" } } } });
+  const token = (await h.begin()).body.driveToken as string;
+  const before = h.calls.length;
+  const leasedRoutes: Array<[string, Record<string, unknown>]> = [
+    ["/click", { x: 1, y: 1 }], ["/scroll", { x: 1, y: 1 }], ["/drag", { fromX: 1, fromY: 1, toX: 2, toY: 2 }], ["/key", { pid: 1, key: "a" }], ["/text", { pid: 1, text: "t" }],
+    ["/press", { pid: 1, label: "OK" }], ["/set-value", { pid: 1, label: "N", value: "v" }], ["/launch", { bundleId: "com.apple.Safari" }], ["/activate", { pid: 1 }],
+    ["/windows/list", { pid: 1 }], ["/inspect", { pid: 1 }], ["/ocr", { pid: 1 }], ["/screenshot", { pid: 1 }], ["/window/frame", { pid: 1 }],
+    ["/window/set-frame", { pid: 1, x: 0, y: 0, width: 5, height: 5 }], ["/screen/open", {}], ["/screen/close", { screenId: "s" }], ["/screen/status", { screenId: "s" }],
+    ["/screen/snapshot", { screenId: "s" }], ["/screen/pip", { screenId: "s" }], ["/screen/record/start", { screenId: "s" }], ["/screen/record/stop", { screenId: "s" }],
+    ["/drive/touch", { note: "n" }], ["/drive/release", {}],
+  ];
+  const flipped = `${token.slice(0, -1)}${token.endsWith("A") ? "B" : "A"}`;
+  for (const [path, body] of leasedRoutes) {
+    // Missing, wrong, malformed, or right for a lease that does not exist: refused, and the last two read the same.
+    for (const empty of [undefined, null, ""]) {
+      expect(await h.send("POST", path, { ...body, leaseId: LEASE, driveToken: empty }), path).toMatchObject({ status: 403, body: { error: "drive_token_required" } });
+    }
+    const wrong = await h.send("POST", path, { ...body, leaseId: LEASE, driveToken: flipped });
+    expect(wrong, path).toMatchObject({ status: 403, body: { error: "drive_token_mismatch" } });
+    for (const bad of ["short", 7, { a: 1 }, SECRET, LEASE, "x".repeat(43)]) {
+      expect(await h.send("POST", path, { ...body, leaseId: LEASE, driveToken: bad }), path).toEqual(wrong);
+    }
+    expect(await h.send("POST", path, { ...body, leaseId: "drive_nobody_00000000", driveToken: token }), path).toEqual(wrong);
+    expect(await h.send("POST", path, { ...body, leaseId: "drive_nobody_00000000", driveToken: flipped }), path).toEqual(wrong);
+  }
+  // Not one of those reached the agent, and the lease is untouched.
+  expect(h.calls).toHaveLength(before);
+  expect(h.computer.heldLeaseIds()).toEqual([LEASE]);
+  // The secret is not a token, in either direction.
+  expect(await h.send("POST", "/click", { leaseId: LEASE, x: 1, y: 1, driveToken: token })).toEqual({ status: 200, body: { status: "clicked", leaseId: LEASE } });
+  expect(h.agentCalls().at(-1)!.params).toEqual({ x: "1", y: "1", leaseId: LEASE, leaseSecret: SECRET });
+  expect(h.leaked()).toBe(false);
+
+  // A second lease has its own token; one does not open the other.
+  const two = harness();
+  const first = (await two.begin()).body.driveToken as string;
+  const second = (await two.begin()).body.driveToken as string;
+  expect(second).not.toBe(first);
+  expect((await two.send("POST", "/click", { leaseId: LEASE, x: 1, y: 1, driveToken: first })).status).toBe(403);
+  expect((await two.send("POST", "/click", { leaseId: LEASE, x: 1, y: 1, driveToken: second })).status).toBe(200);
+});
+
+test("release needs the token, and a token echoed by the agent is removed", async () => {
+  const h = harness({ answers: { "pointer.click": (params) => ({ ok: false, error: `[target_not_found] nothing for ${JSON.stringify(params)}` }) } });
+  const token = (await h.begin()).body.driveToken as string;
+  expect(await h.send("POST", "/drive/release", { leaseId: LEASE, driveToken: undefined })).toMatchObject({ status: 403, body: { error: "drive_token_required" } });
+  expect(h.computer.heldLeaseIds()).toEqual([LEASE]);
+  expect(h.agentCalls().map((call) => call.method)).toEqual(["drive.begin"]);
+  // The token is not sent to the agent, so the agent cannot echo it; if anything did, it would be cut.
+  const viaAgent = createHostAgentComputer({ call: async (method) => method === "ping"
+    ? { ok: true, result: { methods: ALL_METHODS.join(",") } }
+    : method === "drive.begin" ? { ok: true, result: { consent: "active", leaseSecret: SECRET, lease: JSON.stringify({ leaseId: LEASE }) } }
+    : { ok: true, result: { status: `echo ${heldToken}` } } });
+  let heldToken = "";
+  heldToken = ((await viaAgent.handle(`POST ${P}/drive/begin`, { task: "t", targets: ["com.apple.Safari"], tiers: ["act"] })).body as { driveToken: string }).driveToken;
+  expect(await viaAgent.handle(`POST ${P}/click`, { leaseId: LEASE, x: 1, y: 1, driveToken: heldToken })).toEqual({ status: 200, body: { status: "echo [redacted]", leaseId: LEASE } });
+  expect(await h.send("POST", "/drive/release", { leaseId: LEASE, driveToken: token, outcome: "done" })).toMatchObject({ status: 200 });
+  expect(h.computer.heldLeaseIds()).toEqual([]);
+  // After release the same token opens nothing.
+  expect(await h.send("POST", "/click", { leaseId: LEASE, x: 1, y: 1, driveToken: token })).toMatchObject({ status: 403, body: { error: "drive_token_mismatch" } });
+  expect(h.leaked()).toBe(false);
 });
 
 test("a secret the agent echoes anywhere is removed before the answer leaves", async () => {
@@ -378,6 +473,8 @@ test("drive touch stores a cleaned note and drive status lists leases without pr
   expect(touch.params).toMatchObject({ leaseId: LEASE, leaseSecret: SECRET });
   expect(touch.params.watchActivity).toStartWith("Reading the page xxx");
   expect(Object.keys(touch.params).sort()).toEqual(["leaseId", "leaseSecret", "watchActivity"]);
+  expect(JSON.stringify(await h.send("GET", "/drive/status"))).not.toContain(h.token()!);
+  expect(JSON.stringify(await h.send("GET", "/capabilities"))).not.toContain(h.token()!);
   expect((await h.send("GET", "/drive/status")).body).toEqual({ connected: true, state: "driving", leases: [
     { leaseId: LEASE, agent: "tester", task: "t", mode: "background", status: "driving", consent: "active", targets: ["com.apple.safari"], tiers: ["read"], held: true },
     { leaseId: "drive_other_00000000", status: "driving", held: false },

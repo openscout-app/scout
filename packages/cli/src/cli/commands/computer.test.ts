@@ -195,7 +195,7 @@ describe("scout computer CLI", () => {
     const run = makeContext("plain");
     await runComputerCommand(run.context, ["drive", "begin", "--task", "Read mail", "--targets", "com.apple.mail, agent-screen", "--tiers", "read,act", "--screen", "live"], pending);
     expect(calls.at(-1)).toEqual({ method: "driveBegin", args: {
-      targets: ["com.apple.mail", "agent-screen"], tiers: ["read", "act"], screen: "live", task: "Read mail", agent: undefined, mode: "background", pointerControl: false,
+      targets: ["com.apple.mail", "agent-screen"], revealDriveToken: true, tiers: ["read", "act"], screen: "live", task: "Read mail", agent: undefined, mode: "background", pointerControl: false,
     } });
     expect(run.lines.at(-1)).toBe("drive_begin: ok · lease-2 · consent: pending\nThe operator has been asked at the host. Retry the act; it answers pending until they decide.");
 
@@ -213,6 +213,47 @@ describe("scout computer CLI", () => {
     expect(help.lines[0]).toContain("--targets <id,id,...>");
     expect(help.lines[0]).toContain("agent-screen");
     expect(help.lines[0]).not.toMatch(/broker/i);
+  });
+
+  test("drive begin prints the drive token once, and later commands pass it from --drive-token or SCOUT_DRIVE_TOKEN", async () => {
+    const { client, calls } = stubClient();
+    const token = "tok-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    const issuing: ScoutComputerClient = {
+      ...client,
+      async driveBegin(args) {
+        calls.push({ method: "driveBegin", args });
+        return { source: "scout-computer", ok: true, action: "drive_begin", leaseId: "lease-3", at: 1000, data: { consent: "active", driveToken: token } };
+      },
+    };
+    const plain = makeContext("plain");
+    await runComputerCommand(plain.context, ["drive", "begin", "--task", "t", "--targets", "com.apple.mail"], issuing);
+    expect(plain.lines.at(-1)).toBe(
+      `drive_begin: ok · lease-3 · consent: active\ndrive token: ${token}\nShown once. Later commands need: --lease-id lease-3 --drive-token <token> (or SCOUT_DRIVE_TOKEN=<token>).`,
+    );
+    const json = makeContext("json");
+    await runComputerCommand(json.context, ["drive", "begin", "--task", "t", "--targets", "com.apple.mail"], issuing);
+    expect(JSON.parse(json.lines.at(-1)!)).toMatchObject({ leaseId: "lease-3", data: { driveToken: token } });
+
+    // The flag wins over the environment; neither is sent without --lease-id.
+    const run = makeContext("plain");
+    await runComputerCommand(run.context, ["click", "--x", "1", "--y", "2", "--lease-id", "lease-3", "--drive-token", token], client);
+    expect(calls.at(-1)?.args).toMatchObject({ kind: "click", leaseId: "lease-3", driveToken: token });
+    await runComputerCommand(run.context, ["drive", "release", "--lease-id", "lease-3", "--drive-token", token], client);
+    expect(calls.at(-1)?.args).toMatchObject({ leaseId: "lease-3", driveToken: token });
+    await runComputerCommand(run.context, ["drive", "note", "reading", "--lease-id", "lease-3", "--drive-token", token], client);
+    expect(calls.at(-1)?.args).toMatchObject({ leaseId: "lease-3", driveToken: token });
+    run.context.env.SCOUT_DRIVE_TOKEN = "tok-from-env";
+    await runComputerCommand(run.context, ["inspect", "--bundle-id", "com.apple.mail", "--lease-id", "lease-3"], client);
+    expect(calls.at(-1)?.args).toMatchObject({ leaseId: "lease-3", driveToken: "tok-from-env" });
+    await runComputerCommand(run.context, ["screenshot", "--bundle-id", "com.apple.mail", "--lease-id", "lease-3", "--drive-token", token], client);
+    expect(calls.at(-1)?.args).toMatchObject({ leaseId: "lease-3", driveToken: token });
+    await runComputerCommand(run.context, ["click", "--x", "1", "--y", "2"], client);
+    expect(JSON.stringify(calls.at(-1)?.args)).not.toContain("driveToken");
+
+    const help = makeContext("plain");
+    await runComputerCommand(help.context, ["help"], client);
+    expect(help.lines[0]).toContain("--lease-id <id> --drive-token <token>");
+    expect(help.lines[0]).toContain("SCOUT_DRIVE_TOKEN=<token>");
   });
 
   test("read commands pass --lease-id through", async () => {

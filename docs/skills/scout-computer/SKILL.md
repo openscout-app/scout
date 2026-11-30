@@ -42,6 +42,9 @@ Accessibility / Screen Recording permissions.
    has `data.consent: "pending"`, the operator has been asked at the host:
    retry the act; it answers pending until they decide. If it has `data.note`
    instead, the host is older and the three options were not applied.
+   From the CLI, `drive begin --targets` on such a host also prints a drive
+   token once; pass `--lease-id <id> --drive-token <token>` (or set
+   `SCOUT_DRIVE_TOKEN`) on every later command for that lease.
 3. Pass the returned `leaseId` to observe and act calls.
 4. Call `scout_computer_drive_note` before each beat so the floating Scout
    Computer supervision HUD shows the current step.

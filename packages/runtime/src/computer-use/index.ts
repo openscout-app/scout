@@ -79,7 +79,16 @@ export type ComputerDriveScope = {
   tiers?: Array<"read" | "act">;
   /** "agent": the agent's own off-screen display (default). "live": the operator's screen. */
   screen?: "agent" | "live";
+  /**
+   * Put the runtime's drive token in the receipt. Only for a caller that must
+   * hand it to another process (the CLI). The MCP tools never set this: the
+   * token stays in the server's memory.
+   */
+  revealDriveToken?: boolean;
 };
+
+/** A lease, and the drive token for it when the lease was begun through the runtime by another process. */
+export type ComputerLeaseRef = { leaseId?: string; driveToken?: string };
 
 export const DRIVE_CONSENT_PENDING_NEXT = "The operator has been asked at the host. Retry the act; it answers pending until they decide.";
 
@@ -346,26 +355,26 @@ export interface ScoutComputerClient {
     showSupervisionLabel?: boolean;
     pointerControl?: boolean;
   } & ComputerDriveScope): Promise<ComputerReceipt>;
-  driveRelease(options: { leaseId: string; outcome?: "done" | "failed" | "cancelled" | string; summary?: string }): Promise<ComputerReceipt>;
-  driveNote(options: { line: string; leaseId?: string }): Promise<ComputerReceipt>;
+  driveRelease(options: { leaseId: string; outcome?: "done" | "failed" | "cancelled" | string; summary?: string; driveToken?: string }): Promise<ComputerReceipt>;
+  driveNote(options: { line: string } & ComputerLeaseRef): Promise<ComputerReceipt>;
   layerStatus(): Promise<ComputerLayerStatus>;
   layerOpen(options?: ComputerLayerOpenOptions): Promise<ComputerReceipt>;
   layerClose(): Promise<ComputerReceipt>;
   layerSnapshot(options?: { windowId?: number; full?: boolean; out?: string }): Promise<ComputerReceipt>;
   layerPip(): Promise<ComputerReceipt>;
-  listWindows(options?: ComputerTargetSelector & { raise?: boolean; leaseId?: string }): Promise<ComputerReceipt>;
-  screenshot(options?: ComputerTargetSelector & {
-    leaseId?: string;
+  listWindows(options?: ComputerTargetSelector & ComputerLeaseRef & { raise?: boolean }): Promise<ComputerReceipt>;
+  screenshot(options?: ComputerTargetSelector & ComputerLeaseRef & {
     windowId?: number;
     region?: { x: number; y: number; width: number; height: number };
     outputPath?: string;
   }): Promise<ComputerReceipt>;
-  focus(options: ComputerTargetSelector & { title?: string; launch?: boolean; leaseId?: string }): Promise<ComputerReceipt>;
-  inspect(options: ComputerTargetSelector & { leaseId?: string }): Promise<ComputerReceipt>;
+  focus(options: ComputerTargetSelector & ComputerLeaseRef & { title?: string; launch?: boolean }): Promise<ComputerReceipt>;
+  inspect(options: ComputerTargetSelector & ComputerLeaseRef): Promise<ComputerReceipt>;
   act(options: {
     kind: ComputerActKind;
     target?: ComputerTargetSelector;
     leaseId?: string;
+    driveToken?: string;
     x?: number;
     y?: number;
     toX?: number;
@@ -831,8 +840,29 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
   const RUNTIME_CAPABILITY_TTL_MS = 5_000;
   let runtimeCapability: { at: number; value: ComputerRuntimeCapabilities | null } | undefined;
   /** Leases this client began through the runtime. Only ids: the runtime keeps the secrets. */
-  const runtimeLeaseIds = new Set<string>();
+  // The runtime gives a drive token with each lease it begins, and asks for it
+  // with every later call under that lease. It is kept here, in this process's
+  // memory, and is never put in a receipt unless the caller asked for it
+  // (the CLI, which is one process per command and has to hand it on).
+  const runtimeDriveTokens = new Map<string, string>();
   let lastRuntimeLeaseId: string | undefined;
+
+  /** A token the caller passed for a lease begun by another process (the CLI's --drive-token). */
+  function rememberDriveToken(opts: { leaseId?: string; driveToken?: string } | undefined): void {
+    if (opts?.leaseId && opts.driveToken && !runtimeDriveTokens.has(opts.leaseId)) runtimeDriveTokens.set(opts.leaseId, opts.driveToken);
+  }
+
+  function forgetRuntimeLease(leaseId: string): void {
+    runtimeDriveTokens.delete(leaseId);
+    if (lastRuntimeLeaseId === leaseId) lastRuntimeLeaseId = undefined;
+  }
+
+  /** Whether the runtime holds this lease, from its drive status. It lists lease ids, never tokens. */
+  async function runtimeHoldsLease(leaseId: string): Promise<boolean> {
+    const answer = await runtimeRequest!("GET", "/drive/status").catch(() => null);
+    const leases = answer?.status === 200 ? (answer.body as { leases?: unknown } | null)?.leases : undefined;
+    return Array.isArray(leases) && leases.some((lease) => (lease as { leaseId?: unknown; held?: unknown })?.leaseId === leaseId && (lease as { held?: unknown }).held === true);
+  }
 
   async function runtimeCapabilities(): Promise<ComputerRuntimeCapabilities | null> {
     if (!runtimeRequest) return null;
@@ -865,10 +895,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     }
     const code = typeof body.error === "string" ? body.error : `http_${answer.status}`;
     const detail = typeof body.detail === "string" && body.detail ? body.detail : "The host refused the call.";
-    if (["lease_unknown", "lease_refused", "lease_ended", "lease_stopped", "lease_not_held"].includes(code) && leaseId) {
-      runtimeLeaseIds.delete(leaseId);
-      if (lastRuntimeLeaseId === leaseId) lastRuntimeLeaseId = undefined;
-    }
+    if (["lease_unknown", "lease_refused", "lease_ended", "lease_stopped", "drive_token_mismatch"].includes(code) && leaseId) forgetRuntimeLease(leaseId);
     return {
       ...base,
       ok: false,
@@ -879,12 +906,24 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
 
   /**
    * One leased call through the runtime, or null when the older path should
-   * run instead: the runtime does not hold this lease and this client did not
-   * begin it there, so it is a lease begun on the older path.
+   * run instead: this process has no drive token for the lease and the runtime
+   * does not hold it, so it is a lease begun on the older path. A lease the
+   * runtime does hold is never retried on the older path: without its token
+   * the answer says what to pass.
    */
   async function runtimeLeased(action: string, path: string, leaseId: string, body: Record<string, unknown>): Promise<ComputerReceipt | null> {
-    const answer = await runtimeRequest!("POST", path, { ...body, leaseId }).catch(() => null);
-    if (runtimeErrorCode(answer) === "lease_not_held" && !runtimeLeaseIds.has(leaseId)) return null;
+    const driveToken = runtimeDriveTokens.get(leaseId);
+    if (!driveToken) {
+      if (!(await runtimeHoldsLease(leaseId))) return null;
+      return {
+        source: "scout-computer", ok: false, action, leaseId, at: Date.now(),
+        error: `Lease ${leaseId} was begun through the Scout runtime by another process, and this one does not have its drive token. `
+          + "With the CLI, pass the token that drive begin printed: --drive-token <token>, or set SCOUT_DRIVE_TOKEN. "
+          + "An MCP session can use only the leases it began itself. (drive_token_required)",
+        data: { code: "drive_token_required", via: "runtime" },
+      };
+    }
+    const answer = await runtimeRequest!("POST", path, { ...body, leaseId, driveToken }).catch(() => null);
     return runtimeReceipt(action, answer, leaseId);
   }
 
@@ -1049,15 +1088,18 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
           tiers: opts.tiers?.length ? opts.tiers : ["read"],
           screen: opts.screen ?? "agent",
         }).catch(() => null);
-        const body = answer?.status === 200 ? answer.body as { leaseId?: unknown; consent?: unknown } | null : null;
+        const body = answer?.status === 200 ? answer.body as { leaseId?: unknown; consent?: unknown; driveToken?: unknown } | null : null;
         const leaseId = typeof body?.leaseId === "string" ? body.leaseId : undefined;
         const receipt = runtimeReceipt("drive_begin", answer, leaseId);
         if (receipt.ok && leaseId) {
-          runtimeLeaseIds.add(leaseId);
+          const { driveToken, ...shown } = receipt.data as Record<string, unknown>;
+          if (typeof driveToken === "string") runtimeDriveTokens.set(leaseId, driveToken);
           lastRuntimeLeaseId = leaseId;
           const pending = body?.consent === "pending";
           receipt.data = {
-            ...(receipt.data as Record<string, unknown>),
+            ...shown,
+            // Only for a caller that must hand the token to another process.
+            ...(opts.revealDriveToken && typeof driveToken === "string" ? { driveToken } : {}),
             next: pending ? DRIVE_CONSENT_PENDING_NEXT : "The lease is active. Pass leaseId with each call.",
           };
         }
@@ -1106,6 +1148,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
 
     async driveRelease(opts): Promise<ComputerReceipt> {
       const at = Date.now();
+      rememberDriveToken(opts);
       if (runtimeRequest && await runtimeCan("drive.release")) {
         const outcome = opts.outcome === "done" || opts.outcome === "failed" || opts.outcome === "cancelled" ? opts.outcome : undefined;
         const receipt = await runtimeLeased("drive_release", "/drive/release", opts.leaseId, {
@@ -1113,10 +1156,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
           ...(opts.summary ? { summary: opts.summary.slice(0, 500) } : {}),
         });
         if (receipt) {
-          if (receipt.ok) {
-            runtimeLeaseIds.delete(opts.leaseId);
-            if (lastRuntimeLeaseId === opts.leaseId) lastRuntimeLeaseId = undefined;
-          }
+          if (receipt.ok) forgetRuntimeLease(opts.leaseId);
           return receipt;
         }
       }
@@ -1146,6 +1186,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
 
     async driveNote(opts): Promise<ComputerReceipt> {
       const at = Date.now();
+      rememberDriveToken(opts);
       const note = normalizeDriveNoteLine(opts.line);
       if (!note.line) {
         return { source: "scout-computer", ok: false, action: "drive_note", error: "drive_note requires a non-empty line.", at };
@@ -1407,6 +1448,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     },
 
     async listWindows(opts = {}): Promise<ComputerReceipt> {
+      rememberDriveToken(opts);
       if (!opts.bundleId && !opts.app && opts.pid === undefined) {
         if (runtimeRequest && await runtimeCan("windows.order")) {
           // Observe tier: needs no lease, and the agent sends no titles.
@@ -1428,6 +1470,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     },
 
     async screenshot(opts = {}): Promise<ComputerReceipt> {
+      rememberDriveToken(opts);
       const outputPath = opts.outputPath?.trim() || join(tmpdir(), `scout-computer-${Date.now()}.png`);
       if (opts.region) {
         return runHost("screenshot", "screenshot-region", [
@@ -1471,6 +1514,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     },
 
     async focus(opts): Promise<ComputerReceipt> {
+      rememberDriveToken(opts);
       if (opts.launch && opts.bundleId) {
         const launchLeaseId = opts.leaseId ?? lastRuntimeLeaseId;
         if (launchLeaseId && runtimeRequest && await runtimeCan("app.launch")) {
@@ -1497,6 +1541,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     },
 
     async inspect(opts): Promise<ComputerReceipt> {
+      rememberDriveToken(opts);
       const res = await resolveSelectorOrError("inspect", opts);
       if ("receipt" in res) return res.receipt;
       const inspectLeaseId = opts.leaseId ?? lastRuntimeLeaseId;
@@ -1510,6 +1555,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     },
 
     async act(opts): Promise<ComputerReceipt> {
+      rememberDriveToken(opts);
       const throughRuntime = await actThroughRuntime(opts);
       if (throughRuntime) return throughRuntime;
       const args: string[] = [];
