@@ -367,7 +367,8 @@ export interface ScoutComputerClient {
     /**
      * Join another agent's screen instead of opening one: the screen's id and
      * the role, both or neither. Needs a scoped lease whose targets name
-     * agent-screen, with the read tier to watch and the act tier to act.
+     * agent-screen (and never any-app), with the read or act tier to watch and
+     * the act tier to act.
      */
     joinScreen?: string;
     joinRole?: ComputerScreenJoinRole;

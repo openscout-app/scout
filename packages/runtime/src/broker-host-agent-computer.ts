@@ -866,10 +866,14 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     const joinRole = choice(input, "joinRole", JOIN_ROLES);
     if ((joinScreen === undefined) !== (joinRole === undefined)) throw new InvalidInput("joinScreen and joinRole must be given together.");
     if (joinScreen && joinRole) {
-      // The agent's own rule, checked here first: the joiner's lease names the screen, with the tier its role needs.
-      const tier = joinRole === "act" ? "act" : "read";
-      if (!targets.includes("agent-screen") || !tiers.includes(tier)) {
-        throw new InvalidInput(`a ${joinRole} join needs agent-screen in targets and ${tier} in tiers.`);
+      // The agent's own rules, checked here first. The joiner's lease names the screen, with the tier its
+      // role needs: act to act, and read or act to watch (act covers read).
+      if (!targets.includes("agent-screen") || !(tiers.includes("act") || (joinRole === "watch" && tiers.includes("read")))) {
+        throw new InvalidInput(`a ${joinRole} join needs agent-screen in targets and ${joinRole === "act" ? "act" : "read or act"} in tiers.`);
+      }
+      // The operator is told a joiner acts only in apps the run names, so a join names its apps.
+      if (targets.includes("any-app")) {
+        throw new InvalidInput("a join cannot have any-app in targets: a joiner acts only in apps the run names. Name each app by bundle id.");
       }
       params.joinScreen = joinScreen;
       params.joinRole = joinRole;

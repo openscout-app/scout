@@ -121,13 +121,17 @@ scout_computer_drive_begin  { task, targets: ["agent-screen", "com.apple.Safari"
 
 - Pass `joinScreen` and `joinRole` together. The opener gives you the screen
   id: it is `screenId` in its `scout_computer_layer_open` receipt.
-- The lease must name `agent-screen`, with the `read` tier to watch and the
-  `act` tier to act.
+- The lease must name `agent-screen`, with the `read` or `act` tier to watch
+  and the `act` tier to act.
+- A join cannot have `any-app` in `targets`. Name each app by bundle id.
 - The operator is asked at the host for each join, unless they have always
   allowed that join. A join is refused without a prompt when the screen is not
   open, when its level does not allow the role, or when it is full.
 - A watcher sees everything on the screen.
 - Joining gives no app. To act in an app, your own lease must name it.
+- The screen's opener will see what an acting joiner puts there, in its
+  snapshots and recordings; it still cannot act in or read an app its own
+  lease does not name.
 - One join for each lease. A lease that joined cannot open a screen of its
   own, and a lease that opened one cannot join another.
 - When the join is active, the receipt has `screenId` and `joinRole`, and the

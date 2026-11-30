@@ -47,7 +47,9 @@ export function registerComputerTools(
         "When the host's Scout Computer and runtime support scoped leases, the receipt has data.consent: active means the lease can be used now; " +
         "pending means the operator has been asked at the host, and each act answers pending until they decide. " +
         "On an older host, targets, tiers and screen are not applied and data.note says so. " +
-        "To join another agent's screen instead of opening one, pass joinScreen (that screen's id) and joinRole (watch or act) together, with targets that name agent-screen and tiers read to watch or act to act. " +
+        "To join another agent's screen instead of opening one, pass joinScreen (that screen's id) and joinRole (watch or act) together, with targets that name agent-screen and tiers read or act to watch, act to act. " +
+        "A join cannot have any-app in targets: name each app by bundle id. " +
+        "The screen's opener will see what an acting joiner puts there, in its snapshots and recordings; it still cannot act in or read an app its own lease does not name. " +
         "The operator is asked at the host unless they have always allowed that join. A watcher sees everything on the screen. Joining gives no app: this lease must name each app it acts in. " +
         "Once the join is active the receipt (or scout_computer_drive_status) has screenId and joinRole, and the layer tools use that screen. " +
         "A join works only under a scoped lease on a host that serves shared agent screens; anywhere else it is refused and no lease is begun.",
@@ -170,7 +172,8 @@ export function registerComputerTools(
       description:
         "Change who else may use the agent screen this lease opened: private (nobody), watch (other agents may watch) or act (other agents may watch or act). " +
         "Only the lease that opened the screen may change it. Lowering the level to private removes every agent that joined; lowering it to watch makes every acting agent a watcher; in both cases the windows they placed go back first. Raising it adds nobody: " +
-        "another agent joins with its own scout_computer_drive_begin (joinScreen, joinRole), and the operator is asked. The receipt has data.sharing and data.members (each name with opener, act or watch). " +
+        "another agent joins with its own scout_computer_drive_begin (joinScreen, joinRole), and the operator is asked. " +
+        "The screen's opener will see what an acting joiner puts there, in its snapshots and recordings; it still cannot act in or read an app its own lease does not name. The receipt has data.sharing and data.members (each name with opener, act or watch). " +
         "Works only under a scoped lease (pass its leaseId, or the last one this session began) on a host that serves shared agent screens: it goes through the runtime and is never run another way.",
       inputSchema: {
         sharing: z.enum(["private", "watch", "act"]),

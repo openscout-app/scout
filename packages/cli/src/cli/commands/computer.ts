@@ -63,10 +63,13 @@ watch (other agents may watch) or act (other agents may watch or act).
 layer share changes the level later; only the lease that opened the screen may.
 Lowering it removes or demotes the agents that joined, and their windows go back.
 A second agent joins with drive begin --join-screen <screenId> --join-role
-watch|act, with --targets that name agent-screen and --tiers read to watch or
-act to act. The operator is asked at the host unless they have always allowed
-that join. A watcher sees everything on the screen. Joining gives no app: the
-joiner's own lease must name each app it acts in. The screen closes for
+watch|act, with --targets that name agent-screen and --tiers read or act to
+watch, act to act. A join cannot have any-app in --targets: name each app.
+The operator is asked at the host unless they have always allowed that join.
+A watcher sees everything on the screen. Joining gives no app: the
+joiner's own lease must name each app it acts in. The screen's opener will
+see what an acting joiner puts there, in its snapshots and recordings; it still
+cannot act in or read an app its own lease does not name. The screen closes for
 everyone when its opener's lease ends. These need a host whose Scout Computer
 serves shared agent screens; on any other host they are refused.`;
 

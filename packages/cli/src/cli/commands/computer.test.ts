@@ -345,7 +345,7 @@ describe("scout computer CLI", () => {
     expect(calls).toHaveLength(before);
     const help = makeContext("plain");
     await runComputerCommand(help.context, ["help"], client);
-    for (const phrase of ["--join-screen <id> --join-role watch|act", "layer share --sharing private|watch|act", "A watcher sees everything on the screen", "Joining gives no app"]) {
+    for (const phrase of ["--join-screen <id> --join-role watch|act", "layer share --sharing private|watch|act", "A watcher sees everything on the screen", "Joining gives no app", "A join cannot have any-app", "see what an acting joiner puts there, in its snapshots and recordings"]) {
       expect(help.lines[0], phrase).toContain(phrase);
     }
     expect(help.lines[0]).not.toMatch(/broker|\bMac\b|pilot|coming soon/i);

@@ -731,13 +731,28 @@ test("a join that is not whole or not in form is refused with 400 before the age
     { joinScreen: [SCREEN_ID], joinRole: "watch" }, { joinScreen: "screen-1\n", joinRole: "act" },
     // The joiner's own lease must name the screen, with the tier its role needs.
     { joinScreen: SCREEN_ID, joinRole: "watch", targets: ["com.apple.Safari"] }, { joinScreen: SCREEN_ID, joinRole: "watch", targets: ["any-app"] },
-    { joinScreen: SCREEN_ID, joinRole: "act", tiers: ["read"] }, { joinScreen: SCREEN_ID, joinRole: "watch", tiers: ["act"] },
+    { joinScreen: SCREEN_ID, joinRole: "act", tiers: ["read"] },
+    // A joiner acts only in apps the run names, so a join never has any-app.
+    { joinScreen: SCREEN_ID, joinRole: "watch", targets: ["agent-screen", "any-app"] }, { joinScreen: SCREEN_ID, joinRole: "act", targets: "any-app,agent-screen,com.apple.Safari" },
   ];
   for (const body of bad) {
     expect(await h.send("POST", "/drive/begin", { ...base, ...body }), JSON.stringify(body)).toMatchObject({ status: 400, body: { error: "invalid_params" } });
   }
+  const anyApp = await h.send("POST", "/drive/begin", { ...base, targets: ["agent-screen", "any-app"], joinScreen: SCREEN_ID, joinRole: "act" });
+  expect(anyApp.body.detail).toContain("a joiner acts only in apps the run names");
+  expect((await h.send("POST", "/drive/begin", { ...base, tiers: ["read"], joinScreen: SCREEN_ID, joinRole: "act" })).body.detail).toContain("act in tiers");
   expect(h.calls).toEqual([]);
   expect(h.computer.heldLeaseIds()).toEqual([]);
+
+  // Act covers read: a watch join is whole with read, with act, or with both. An act join needs act.
+  const whole: Array<[string, string[]]> = [["watch", ["read"]], ["watch", ["act"]], ["watch", ["read", "act"]], ["act", ["act"]], ["act", ["read", "act"]]];
+  for (const [joinRole, tiers] of whole) {
+    const ok = harness();
+    expect((await ok.send("POST", "/drive/begin", { ...base, tiers, joinScreen: SCREEN_ID, joinRole })).status, `${joinRole} ${tiers}`).toBe(200);
+    expect(ok.agentCalls()[0]!.params).toMatchObject({ joinScreen: SCREEN_ID, joinRole, tiers: tiers.join(","), targets: "agent-screen,com.apple.Safari" });
+  }
+  // any-app is refused only with a join: a begin without one is unchanged.
+  expect((await harness().send("POST", "/drive/begin", { task: "t", targets: ["agent-screen", "any-app"], tiers: ["act"] })).status).toBe(200);
 });
 
 test("an agent that does not list screen.share: a join, a share and a shared open are refused, and nothing runs in their place", async () => {

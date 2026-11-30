@@ -71,6 +71,8 @@ function fakeComputerClient(): ScoutComputerClient {
   };
 }
 
+const OPENER_SEES = "The screen's opener will see what an acting joiner puts there, in its snapshots and recordings; it still cannot act in or read an app its own lease does not name.";
+
 describe("MCP scout_computer_* tools", () => {
   test("registers and executes all 17 scout_computer_* tools", async () => {
     const server = new McpServer({ name: "scout-computer-test", version: "0.0.1" });
@@ -244,10 +246,10 @@ describe("MCP scout_computer_* tools", () => {
       expect(properties("scout_computer_layer_share").sharing?.enum).toEqual(["private", "watch", "act"]);
       expect(tool("scout_computer_layer_share").inputSchema.required).toEqual(["sharing"]);
       expect(Object.keys(properties("scout_computer_layer_share")).sort()).toEqual(["leaseId", "screenId", "sharing"]);
-      for (const phrase of ["joinScreen", "joinRole", "A watcher sees everything on the screen", "Joining gives no app", "no lease is begun"]) {
+      for (const phrase of ["joinScreen", "joinRole", "A watcher sees everything on the screen", "Joining gives no app", "A join cannot have any-app in targets", "no lease is begun", OPENER_SEES]) {
         expect(tool("scout_computer_drive_begin").description, phrase).toContain(phrase);
       }
-      for (const phrase of ["Only the lease that opened the screen", "the windows they placed go back first", "Raising it adds nobody", "scoped lease"]) {
+      for (const phrase of ["Only the lease that opened the screen", "the windows they placed go back first", "Raising it adds nobody", "scoped lease", OPENER_SEES]) {
         expect(tool("scout_computer_layer_share").description, phrase).toContain(phrase);
       }
       expect(tool("scout_computer_layer_open").description).toContain("private (the default)");
