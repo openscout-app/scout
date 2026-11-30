@@ -90,6 +90,7 @@ export function renderInterpretation(value: Interpretation): string {
 /** One ordinary ask with the facts in it, then a bounded wait for the answer. */
 export const askForInterpretation: Interpreter = async (context, request) => {
   let taskId: string | null = null;
+  let waiting = false;
   const result = (rest: Partial<Interpretation> & Pick<Interpretation, "state">): Interpretation =>
     ({ target: request.target.name, question: request.question, taskId, text: null, error: null, ...rest });
   try {
@@ -104,17 +105,18 @@ export const askForInterpretation: Interpreter = async (context, request) => {
     const ids = accepted.receipt?.ids;
     taskId = ids?.invocationId ?? ids?.flightId ?? null;
     if (!ids?.flightId) return result({ state: "pending" });
+    waiting = true;
     const flight = await waitForScoutFlight(resolveScoutBrokerUrl(), ids.flightId, {
       timeoutSeconds: INTERPRET_TIMEOUT_SECONDS,
       invocationId: ids.invocationId,
+      onUpdate: (update) => { if (update.state === "failed" || update.state === "cancelled") waiting = false; },
     });
     const text = flight.output ?? flight.summary ?? "";
     return text ? result({ state: "answered", text }) : result({ state: "failed", error: "the answer was empty." });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return /Timed out waiting for flight/.test(message)
-      ? result({ state: "pending" })
-      : result({ state: "failed", error: message });
+    // A wait that broke off says nothing about the ask, which may still be running.
+    return waiting ? result({ state: "pending", error: message }) : result({ state: "failed", error: message });
   }
 };
 

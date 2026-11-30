@@ -104,7 +104,7 @@ describe("peek --interpret", () => {
   const brief = {
     schema: OBSERVED_SESSION_BRIEF_SCHEMA,
     identity: { nodeId: "node-1", harness: "codex", nativeSessionId: "sess-alpha" },
-    links: [{ kind: "agent", id: "builder" }],
+    links: [{ kind: "agent", id: "builder.main.h" }],
     title: null, cwd: "/w", goal: "Ship it", latestIntent: null, recentActions: [], touchedFiles: [], blockers: [],
     activity: { state: "idle", lastActivityAt: 1, ageSeconds: 1, activeTool: null },
     workspace: { available: false, dirtyFiles: [], changedCount: 0 },
@@ -148,13 +148,18 @@ describe("peek --interpret", () => {
   });
 
   test("the peeked session is never asked about itself", async () => {
-    for (const name of ["sess-alpha", "@builder", "session:sess-alpha", "node-1/codex/sess-alpha"]) {
+    for (const name of ["sess-alpha", "@builder", "builder", "id:builder.main.h", "agent:builder.main.h", "ref:sess-alpha", "session:sess-alpha",
+      "session:codex:sess-alpha", "sid:sess-alpha", "s:sess-alpha", "session:@sess-alpha", "session:sess-alpha,", "node-1/codex/sess-alpha"]) {
       const { text, requests } = await peek(["sess-alpha", "--interpret", name]);
       expect(requests).toEqual([]);
       expect(text).toContain("Ship it");
       expect(text).toContain("Nothing was sent.");
       expect(process.exitCode).toBe(1);
     }
+  });
+
+  test("another session or agent is still asked", async () => {
+    for (const name of ["session:codex:sess-beta", "sid:sess-alpha-2", "@builders"]) expect((await peek(["sess-alpha", "--interpret", name])).requests).toHaveLength(1);
   });
 
   test("flags are checked", () => {

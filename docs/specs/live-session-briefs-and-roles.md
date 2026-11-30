@@ -145,8 +145,10 @@ Status needs no model. Interpretation is a separate, optional step.
 
 `<name>` is a role folder or any Scout recipient. `--question <text>` replaces
 the command's default question. The facts are the same with and without the
-flag. `peek` refuses to ask the session it is reading. If the ask fails, the facts remain and the command
-exits 1. If no answer arrives in five minutes, it prints the task to wait on.
+flag. `peek` refuses to ask the session it is reading, by its id or its linked
+agent. It does not resolve aliases or handles. If the ask fails, the facts
+remain and the command exits 1. If no answer arrives in five minutes, or the
+wait breaks off, it prints the task to wait on.
 
 ### The grounding rule
 

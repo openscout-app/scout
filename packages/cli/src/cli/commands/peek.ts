@@ -1,8 +1,9 @@
 import { setTimeout as delay } from "node:timers/promises";
-import type {
-  ObservedSessionActionSummary,
-  ObservedSessionBrief,
-  ObservedSessionWatchCondition,
+import {
+  parseScoutComposerRouteTarget,
+  type ObservedSessionActionSummary,
+  type ObservedSessionBrief,
+  type ObservedSessionWatchCondition,
 } from "@openscout/protocol";
 
 import { defaultScoutContextDirectory, type ScoutCommandContext } from "../context.ts";
@@ -170,9 +171,19 @@ export type PeekCommandDependencies = {
 function refusePeekedSession(brief: ObservedSessionBrief, ref: string, target: InterpretTarget): string | null {
   // A role is asked in a fresh session, so its live session is left alone.
   if (target.kind === "role") return null;
-  const plain = (value: string) => value.replace(/^(?:@|session:)/i, "").toLowerCase();
-  const own = [ref, brief.identity.nativeSessionId, formatBriefIdentity(brief), ...brief.links.map((link) => link.id)];
-  return own.some((value) => plain(value) === plain(target.name))
+  const plain = (value: string) => value.replace(/^(?:@|session:)+/i, "").toLowerCase();
+  // Every id the ask path would read out of this spelling ("sid:x", "session:codex:x", "id:agent").
+  const route = parseScoutComposerRouteTarget(target.name);
+  const named = [target.name];
+  if (route?.kind === "session_id") named.push(route.sessionId);
+  if (route?.kind === "agent_id") named.push(route.agentId);
+  if (route?.kind === "binding_ref") named.push(route.ref);
+  if (route?.kind === "agent_label") named.push(route.label);
+  const links = brief.links.map((link) => plain(link.id));
+  const own = new Set([...[ref, brief.identity.nativeSessionId, formatBriefIdentity(brief)].map(plain), ...links]);
+  // "@builder" reaches "builder.main.host": an agent's id opens with its short label.
+  const short = new Set(links.map((id) => id.split(".")[0]!));
+  return named.map(plain).some((name) => own.has(name) || (route?.kind === "agent_label" && short.has(name)))
     ? "that is the session being peeked at, and peek never messages it. Nothing was sent."
     : null;
 }
