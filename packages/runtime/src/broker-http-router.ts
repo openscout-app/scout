@@ -23,6 +23,7 @@ import type { ObserverSupervisor } from "./observers/supervisor.js";
 import { DEFINED_OPERATIONS, dispatchOperationHttp } from "./operations/index.js";
 import type { RoomConveneService } from "./room-convene-service.js";
 import { readHerdrWorkspaces, type HerdrWorkspacesReadDeps } from "./broker-herdr-workspaces-read.js";
+import { focusHostAgentTerminal, readHostAgentTerminals, type HostAgentTerminalsDeps } from "./broker-host-agent-terminals.js";
 import { createRepoDiffReadHandler, type RepoDiffRead } from "./broker-repo-diff-read.js";
 import { readProviderQuotas } from "./broker-provider-quota-read.js";
 import { ASSISTANT_CLAIM_HEADER } from "./broker-assistant-claims.js";
@@ -317,6 +318,8 @@ export type BrokerHttpRouterDeps = {
   /** One bounded query over this host's own session index (GET /v1/mesh/knowledge/search). */
   searchSessionKnowledge?: (input: SessionKnowledgeSearchInput) => SessionKnowledgeSearchResult;
   herdrWorkspaces?: Omit<HerdrWorkspacesReadDeps, "nodeId">;
+  /** Terminal tabs through the Scout Computer agent (/v1/host-agent/terminals). */
+  hostAgentTerminals?: HostAgentTerminalsDeps;
   encodedSnapshotBodies?: boolean;
   onSnapshotFlushedBytes?: (bytes: number) => void;
   host: string;
@@ -789,6 +792,28 @@ export function createBrokerHttpRouter(
       json(response, 403, { error: "local_only" }); return;
     }
     const result = await readHerdrWorkspaces({ ...deps.herdrWorkspaces, nodeId }, url);
+    json(response, result.status, result.body); return;
+  }
+  if (method === "GET" && url.pathname === "/v1/host-agent/terminals") {
+    // The host agent acts on this machine's desktop: same boundary as the
+    // herdr probe above, whatever mode the mesh gate runs in.
+    const context = request.transportContext;
+    if (!context || (!["unix-socket", "loopback"].includes(context.transport) || context.guest || context.scoped)
+      || request.headers.origin || request.headers["x-openscout-forwarded-node-id"]) {
+      json(response, 403, { error: "local_only" }); return;
+    }
+    const result = await readHostAgentTerminals(deps.hostAgentTerminals);
+    json(response, result.status, result.body); return;
+  }
+  if (method === "POST" && url.pathname === "/v1/host-agent/terminals/focus") {
+    const context = request.transportContext;
+    if (!context || (!["unix-socket", "loopback"].includes(context.transport) || context.guest || context.scoped)
+      || request.headers.origin || request.headers["x-openscout-forwarded-node-id"]) {
+      json(response, 403, { error: "local_only" }); return;
+    }
+    let input: unknown;
+    try { input = await readRequestBody<unknown>(request, { maxBytes: 1024 }); } catch (error) { badRequest(response, error); return; }
+    const result = await focusHostAgentTerminal(deps.hostAgentTerminals ?? {}, input);
     json(response, result.status, result.body); return;
   }
   if (url.pathname === "/v1/assistant-claims" || url.pathname.startsWith("/v1/assistant-claims/")) {
