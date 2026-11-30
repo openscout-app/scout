@@ -1,13 +1,13 @@
 ---
 name: scout-computer
-description: Drive native macOS surfaces and real non-headless browsers with Scout Computer. Use when observing the screen, resolving targets, clicking or typing through ScoutComputer.app, working an app off the user's screen on the agent layer, recording a capture, or choosing between Scout-owned Chrome, Scout Browser Companion, and the user's regular browser.
+description: Drive native macOS surfaces and real non-headless browsers with Scout Computer. Use when observing the screen, resolving targets, clicking or typing through ScoutComputer.app, working an app off the user's screen on the agent screen, recording a capture, or choosing between Scout-owned Chrome, Scout Browser Companion, and the user's regular browser.
 compatibility: Requires macOS with ScoutComputer.app and the Scout MCP server (or standalone @scout-computer/mcp).
 ---
 
 # Scout Computer
 
 Scout Computer is native computer-use for Scout. `ScoutComputer.app` owns
-AppKit, permissions, the supervision HUD, the off-screen agent layer, and
+AppKit, permissions, the supervision HUD, the off-screen agent screen, and
 recording. Agents drive it through `scout_computer_*` MCP tools (or
 `scout computer` / `scout browser` CLI). Do not reimplement capture or
 accessibility, and never default to headless Playwright or Puppeteer when
@@ -23,29 +23,42 @@ saw. Do not claim a recording finished until the finished marker or
 scout_computer_status
 ```
 
-Check `available`, `agentConnected`, `driveState`, `layer`, and macOS
-Accessibility / Screen Recording permissions.
+Check `available`, `agentConnected`, `driveState`, and the agent's macOS
+Accessibility and Screen Recording permissions. `available` is true when the
+Scout runtime reaches a Scout Computer that serves leases.
 
-- **Never launch `ScoutComputerAgent` directly**: `scout_computer_*` talks to
-  the single running agent on `ws://127.0.0.1:4319`.
+- **Never launch `ScoutComputerAgent` directly.** The Scout runtime holds the
+  one connection to the running agent, and the `scout_computer_*` tools go
+  through the runtime.
 - **Never hijack the user's keyboard or focus** while they are working at the
-  desktop. Use the off-screen agent layer or Scout Browser Companion instead.
+  desktop. Use the agent screen or Scout Browser Companion instead.
+
+## Leases
+
+With the Scout MCP server and the `scout computer` CLI, every call that reads
+or acts on an app runs under a scoped lease that the Scout runtime holds.
+
+- A call with no lease is refused with `scoped_lease_required`. Nothing is run.
+- On a host whose Scout Computer does not serve leases, every such call is
+  refused with `host_agent_unsupported`. Update Scout Computer on that host.
+- `scout_computer_status`, `scout_computer_drive_status` and
+  `scout_computer_windows` with no app need no lease.
 
 ## Drive loop
 
 1. Call `scout_computer_driver_identify` once when using `@scout-computer/mcp`
    and the connection does not already name the agent.
 2. Call `scout_computer_drive_begin` with an agent identity and a short task.
-   `background` is the default drive mode. With the Scout MCP server, also
-   name what the run may touch: `targets` (app bundle ids, or `agent-screen`),
-   `tiers` (`read`, `act`) and `screen` (`agent` or `live`). If the receipt
-   has `data.consent: "pending"`, the operator has been asked at the host:
-   retry the act; it answers pending until they decide. If it has `data.note`
-   instead, the host is older and the three options were not applied.
-   From the CLI, `drive begin --targets` on such a host also prints a drive
-   token once; pass `--lease-id <id> --drive-token <token>` (or set
-   `SCOUT_DRIVE_TOKEN`) on every later command for that lease.
-3. Pass the returned `leaseId` to observe and act calls.
+   With the Scout MCP server, `targets` is required: app bundle ids, or
+   `agent-screen` for the agent's own screen. `tiers` is `read`, `act` or
+   both, and `screen` is `agent` or `live`. If the receipt has
+   `data.consent: "pending"`, the operator has been asked at the host: retry
+   the call; it answers pending until they decide.
+   From the CLI, `drive begin` also prints a drive token once; pass
+   `--lease-id <id> --drive-token <token>` (or set `SCOUT_DRIVE_TOKEN`) on
+   every later command for that lease.
+3. Pass the returned `leaseId` to observe and act calls. An MCP session may
+   leave it out to use the last lease it began.
 4. Call `scout_computer_drive_note` before each beat so the floating Scout
    Computer supervision HUD shows the current step.
 5. When using `@scout-computer/mcp`, call `scout_computer_drive_aim` to move
@@ -55,50 +68,46 @@ Accessibility / Screen Recording permissions.
 6. Prefer observation and Accessibility inspection before sending input.
 7. Call `scout_computer_drive_release` when the work ends.
 
+When the operator stops or refuses a lease, every call under it is refused
+with that answer. Begin a new lease only if the work should continue.
+
 `scout_computer_stage_set` declares a flat color drape plus the windows that
 sit on it. Never write the desktop picture.
 
-## Agent layer
+## Agent screen
 
-The agent layer is a private virtual display off in a corner of the
-arrangement. `scout_computer_layer_open` moves an app's windows (or a single
-window) onto it, and the user watches through a small PiP. Acts on the layer
-run as blinks: the pointer and the frontmost app come straight back.
+The agent screen is a private virtual display off in a corner of the
+arrangement. Each lease has its own. `scout_computer_layer_open` opens it, and
+the user watches through a small PiP. The lease must name `agent-screen`.
 
 | The user… | Work |
 | --- | --- |
-| keeps working while you act, or says "don't touch my screen" | On the layer (`scout_computer_layer_open`) |
-| is using the app you need (one Safari window, one Chrome window) | On the layer, borrowing that window with `windowId` or `windowTitle` |
+| keeps working while you act, or says "don't touch my screen" | On the agent screen (`scout_computer_layer_open`) |
 | wants a page read or driven through the DOM in an isolated browser | Managed Chrome (`browser_open { mode: "managed" }`), then `browser_snapshot` / `browser_click` / `browser_fill` |
 | wants DOM inspection on a tab in their own signed-in Chrome | Scout Browser Companion (`browser_status` → `browser_tabs` / `browser_snapshot`) |
-| points at something in front of them ("this dialog") | On their screen: observe, verify target + approved attention lease, act |
+| points at something in front of them ("this dialog") | On their screen: a lease with `screen: "live"` that names the app, then observe and act |
 | wants to watch it happen, or asks for a staged take | On their screen, with `scout_computer_stage_set` and `scout_computer_record_start` |
 
 ```text
-scout_computer_layer_open      { bundleId | pid, windowId?, windowTitle?, width?, height?, pip? }
+scout_computer_layer_open      { leaseId, apps? | bundleId?, width?, height?, pip?, sharing? }
+scout_computer_layer_place     { leaseId, apps }
 scout_computer_layer_snapshot  look first (milliseconds from the running feed)
-scout_computer_act             click / type / key route as blink acts on the layer
-scout_computer_layer_close     restore moved windows and remove the virtual display
+scout_computer_act             acts on an app that is on the screen
+scout_computer_layer_close     the moved windows go back and the virtual display is removed
 ```
 
-Use `scout_computer_layer_snapshot` to inspect what is on the layer. One layer
-at a time; opening another closes the first.
+Name apps by bundle id with `apps` on `scout_computer_layer_open`, or later
+with `scout_computer_layer_place`: all the open windows of those apps move to
+the agent's own screen, and they go back when the run ends. The lease must name
+each app. An app moves whole: one window cannot be moved by id or by title.
 
-The operator owns the PiP. A paused layer refuses acts: wait. A layer taken
-over is gone and its windows are back: stop, tell the user, call
-`scout_computer_layer_close` to acknowledge, and open another only if they ask.
-If the user hid the viewer, `scout_computer_layer_pip` brings it back.
-
-Under a scoped lease (one begun with `targets`), the layer tools use that
-lease's own agent screen. Name apps by bundle id with `apps` on
-`scout_computer_layer_open`, or later with `scout_computer_layer_place`: all
-the open windows of those apps move to the agent's own screen, and they go
-back when the run ends. The lease must name each app and `agent-screen`.
+Use `scout_computer_layer_snapshot` to inspect what is on the screen. If the
+user hid the viewer, `scout_computer_layer_pip` brings it back. The operator
+owns the PiP and can stop the run from it.
 
 ### Sharing an agent screen
 
-Under a scoped lease, the agent that opens a screen chooses who else may use
-it. There are three levels:
+The agent that opens a screen chooses who else may use it. There are three levels:
 
 | Level | Other agents may |
 | --- | --- |
@@ -154,11 +163,10 @@ The screen closes for everyone when its opener's lease ends, and every window
 goes back. When a joined agent's lease ends, only the windows it placed go
 back and the screen stays.
 
-Sharing and joining work only under a scoped lease, on a host whose Scout
-Computer serves shared agent screens. On any other host they are refused, and
-nothing is run another way.
+Sharing and joining work only on a host whose Scout Computer serves shared
+agent screens. On any other host they are refused.
 
-Close the layer when the work ends. Windows return to their original frames.
+Close the screen when the work ends. The windows go back.
 
 ## Observe, resolve, act
 
@@ -166,10 +174,15 @@ Inspection (read-only):
 
 ```text
 scout_computer_status
-scout_computer_windows         { bundleId? | app? | pid? }
-scout_computer_screenshot      { bundleId?, windowId?, region?, outputPath? }
-scout_computer_inspect         { bundleId? | app? | pid? }
+scout_computer_windows         { }                                  the host's window order; no lease
+scout_computer_windows         { leaseId, bundleId | app | pid }    one app's windows
+scout_computer_screenshot      { leaseId, bundleId | app | pid, windowId?, outputPath? }
+scout_computer_inspect         { leaseId, bundleId | app | pid }
 ```
+
+A screenshot is of one app's window. No lease covers a region or the whole
+screen. An app named by `app` is looked up in the host's window order; if that
+list cannot be read, the call is refused. Pass `bundleId` when you know it.
 
 In `@scout-computer/mcp`, target-first input follows the full Action loop:
 
@@ -181,14 +194,16 @@ scout_computer_observe_snapshot
 ```
 
 In the built-in Scout MCP server, `scout_computer_act` accepts `click`, `type`,
-`key`, `scroll`, `drag`, `ax_press`, `ax_set`, and `ocr`:
+`key`, `scroll`, `drag`, `ax_press`, `ax_set`, and `ocr`, each under a lease:
 
-- Prefer Accessibility (`ax_press`, `ax_set`) or blink acts on an open agent
-  layer over raw foreground coordinates.
-- **No blind foreground input**: `type` and `key` on the live desktop require
-  an explicit target (`app`, `bundleId`, or `pid`), verify that target is
-  frontmost in `window-order`, and require an approved Scout Computer attention
-  lease when `ScoutComputerAgent` is connected.
+- Prefer Accessibility (`ax_press`, `ax_set`) over raw coordinates.
+- `type`, `key`, `ax_press`, `ax_set` and `ocr` need a target app (`app`,
+  `bundleId`, or `pid`), and the lease must name it. `click`, `scroll` and
+  `drag` need a point.
+- `ocr` reads the text in the target app's window. It does not read an image
+  file.
+- `scout_computer_focus` launches an app or brings it forward. It does not
+  focus one window by title.
 
 ## Recording
 
@@ -205,14 +220,14 @@ scout_computer_artifacts_list
 `scout_computer_record_start` is an acknowledgement only. Completion is the
 `.mov` file, the `.finished` marker, and `scout_computer_record_status`. Keep
 `recordingId`, `outputPath`, `stopFile`, and `finishedFile` until the run is
-complete. Use `scout_computer_layer_record` to record the agent layer itself.
+complete. Use `scout_computer_layer_record` to record the agent screen itself.
 
 ## Which browser
 
 | Surface | Control |
 | --- | --- |
 | The user's regular Chrome (URL open) | Open-only with `browser_open { mode: "regular" }`. |
-| The user's regular Chrome (signed-in tabs, DOM) | Scout Browser Companion extension when connected, or borrow one Chrome window onto the agent layer (`scout_computer_layer_open { bundleId: "com.google.Chrome", windowTitle }`). |
+| The user's regular Chrome (signed-in tabs, DOM) | Scout Browser Companion extension when connected. |
 | A Scout-owned Chrome identity | Real non-headless Chrome over CDP (`browser_open { mode: "managed" }`, `browser_snapshot`, `browser_click`, `browser_fill`, `browser_resize`, `browser_screenshot`). |
 | A Scout-owned identity seeded from a real profile | Only with explicit user confirmation (`confirm: true`) and a domain allowlist. |
 
