@@ -64,3 +64,162 @@ export async function typeIntoTtyWithComputerAgent(
   const reply = await call("terminal.typeText", { tty, text: body, enter: "true" }, { timeoutMs: 15_000 });
   if (!reply.ok) throw new Error(reply.error ?? `Scout Computer could not type into ${tty}.`);
 }
+
+// Terminal tabs: which ones exist, and bringing one to the front. Neither
+// types anything.
+
+export const TERMINAL_FOCUS_METHODS = ["window.focus"] as const;
+export const TERMINAL_LIST_METHODS = ["terminals.list"] as const;
+
+/** Bounds on what the agent's answers may carry into the runtime. */
+export const HOST_AGENT_TERMINAL_LIMITS = Object.freeze({ entries: 256, stringLength: 512, payloadLength: 1024 * 1024 });
+
+/**
+ * One Terminal or iTerm2 tab. `windowTitle` and `tabTitle` are whatever the
+ * program running in the tab last set: opaque display text, never an input to
+ * routing or to any decision.
+ */
+export type HostAgentTerminal = {
+  /** Bundle id of the terminal app. */
+  app: string;
+  /** Device name as `ps` prints it: `ttys003`, with no `/dev/`. */
+  tty: string;
+  windowTitle: string;
+  tabTitle: string;
+  windowIndex: number;
+  isFrontTab: boolean;
+  pid?: number;
+  windowId?: number;
+};
+
+export type HostAgentFocusedTerminal = Omit<HostAgentTerminal, "app" | "windowIndex"> & { bundleId: string };
+
+export type HostAgentFailure =
+  /** No agent answered `ping`. */
+  | { kind: "unreachable" }
+  /** The agent answered, and it predates `method`. */
+  | { kind: "unsupported"; method: string }
+  /** The agent refused or failed; `message` is its own wording, capped. */
+  | { kind: "agent_error"; message: string };
+
+export type HostAgentTerminalsResult =
+  | { kind: "ok"; terminals: HostAgentTerminal[]; count: number; truncated: boolean }
+  | HostAgentFailure;
+
+export type HostAgentFocusResult =
+  | { kind: "ok"; focused: HostAgentFocusedTerminal }
+  | { kind: "invalid_tty" }
+  | { kind: "not_found"; message: string }
+  | HostAgentFailure;
+
+const TTY_NAME = /^ttys?[0-9]{1,4}$/;
+
+/** `ttys003` from `ttys003` or `/dev/ttys003`; null for anything else. */
+export function normalizeTtyName(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const name = value.startsWith("/dev/") ? value.slice("/dev/".length) : value;
+  return TTY_NAME.test(name) ? name : null;
+}
+
+const capped = (value: unknown): string => (typeof value === "string" ? value.slice(0, HOST_AGENT_TERMINAL_LIMITS.stringLength) : "");
+
+function wholeNumber(value: unknown): number | undefined {
+  const number = typeof value === "number" ? value : typeof value === "string" && /^[0-9]{1,10}$/.test(value) ? Number(value) : NaN;
+  return Number.isSafeInteger(number) && number >= 0 ? number : undefined;
+}
+
+function terminalEntry(value: unknown): HostAgentTerminal | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  const tty = normalizeTtyName(raw.tty);
+  if (!tty || typeof raw.app !== "string" || !raw.app || raw.app.length > HOST_AGENT_TERMINAL_LIMITS.stringLength) return null;
+  const pid = wholeNumber(raw.pid), windowId = wholeNumber(raw.windowId);
+  return {
+    app: raw.app,
+    tty,
+    windowTitle: capped(raw.windowTitle),
+    tabTitle: capped(raw.tabTitle),
+    windowIndex: wholeNumber(raw.windowIndex) ?? 0,
+    isFrontTab: raw.isFrontTab === true || raw.isFrontTab === "true",
+    ...(pid !== undefined ? { pid } : {}),
+    ...(windowId !== undefined ? { windowId } : {}),
+  };
+}
+
+/** Why `method` can't be called, or null when the agent has it. */
+async function hostAgentMissing(method: string, call: ComputerAgentCall): Promise<HostAgentFailure | null> {
+  const have = await computerAgentMethods(call);
+  if (have === null) return { kind: "unreachable" };
+  return have.has(method) ? null : { kind: "unsupported", method };
+}
+
+const agentError = (error: string | undefined, fallback: string): HostAgentFailure =>
+  ({ kind: "agent_error", message: capped(error) || fallback });
+
+/**
+ * The tabs of Terminal and iTerm2, as the agent reports them. Entries without
+ * a usable `app` and `tty` are dropped, strings are capped, and the list is
+ * cut at `HOST_AGENT_TERMINAL_LIMITS.entries` (`truncated` says so).
+ */
+export async function listTerminalsWithComputerAgent(call: ComputerAgentCall = callComputerAgent): Promise<HostAgentTerminalsResult> {
+  const method = TERMINAL_LIST_METHODS[0];
+  const missing = await hostAgentMissing(method, call);
+  if (missing) return missing;
+  const reply = await call(method, {}, { timeoutMs: 10_000 }).catch(() => null);
+  if (!reply?.ok) return agentError(reply?.error, "Scout Computer could not list terminals.");
+  const payload = reply.result?.terminals;
+  if (reply.result?.status !== "terminals" || typeof payload !== "string" || payload.length > HOST_AGENT_TERMINAL_LIMITS.payloadLength) {
+    return agentError(undefined, "Scout Computer sent an unreadable terminal list.");
+  }
+  let parsed: unknown;
+  try { parsed = JSON.parse(payload); } catch { parsed = null; }
+  if (!Array.isArray(parsed)) return agentError(undefined, "Scout Computer sent an unreadable terminal list.");
+  const terminals: HostAgentTerminal[] = [];
+  let truncated = false;
+  for (const value of parsed) {
+    const entry = terminalEntry(value);
+    if (!entry) continue;
+    if (terminals.length >= HOST_AGENT_TERMINAL_LIMITS.entries) { truncated = true; break; }
+    terminals.push(entry);
+  }
+  return { kind: "ok", terminals, count: terminals.length, truncated };
+}
+
+/**
+ * Selects the Terminal or iTerm2 tab that owns `tty`, fronts its window and
+ * activates the app. Only the tty form of `window.focus` is sent: the tty is
+ * checked here first, and no bundle id or title ever goes with it.
+ */
+export async function focusTtyWithComputerAgent(tty: string, call: ComputerAgentCall = callComputerAgent): Promise<HostAgentFocusResult> {
+  const name = normalizeTtyName(tty);
+  if (!name) return { kind: "invalid_tty" };
+  const method = TERMINAL_FOCUS_METHODS[0];
+  const missing = await hostAgentMissing(method, call);
+  if (missing) return missing;
+  const reply = await call(method, { tty: name }, { timeoutMs: 10_000 }).catch(() => null);
+  if (!reply?.ok) {
+    const failure = agentError(reply?.error, `Scout Computer could not focus ${name}.`) as { kind: "agent_error"; message: string };
+    // The agent's two refusals that are about the tty itself, in its wording.
+    if (/^No Terminal or iTerm2 tab owns /.test(failure.message)) return { kind: "not_found", message: failure.message };
+    if (/ isn't a terminal device name\.$/.test(failure.message)) return { kind: "invalid_tty" };
+    return failure;
+  }
+  const result = reply.result ?? {};
+  const focusedTty = normalizeTtyName(result.tty);
+  if (result.status !== "focused" || result.target !== "terminal" || !focusedTty || !result.bundleId) {
+    return agentError(undefined, "Scout Computer sent an unreadable focus result.");
+  }
+  const pid = wholeNumber(result.pid), windowId = wholeNumber(result.windowId);
+  return {
+    kind: "ok",
+    focused: {
+      bundleId: capped(result.bundleId),
+      tty: focusedTty,
+      windowTitle: capped(result.windowTitle),
+      tabTitle: capped(result.tabTitle),
+      isFrontTab: result.isFrontTab === "true",
+      ...(pid !== undefined ? { pid } : {}),
+      ...(windowId !== undefined ? { windowId } : {}),
+    },
+  };
+}
