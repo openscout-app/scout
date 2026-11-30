@@ -687,7 +687,7 @@ test("restart restores peer_acked observation and captures a terminal snapshot w
   expect(fetches).toBe(1);
   expect(cancels).toBe(1);
   expect(harness.flights).toEqual([flight]);
-  expect(emitted).toHaveLength(1);
+  expect(emitted).toEqual([]);
   harness.setNow(100_000);
   await worker.tick();
   expect(fetches).toBe(1);
@@ -717,7 +717,7 @@ test("failed peer observation backs off, then reconnects without spending anothe
   worker.stop();
 });
 
-test("peer mirror matches exact flight and target, persists before emitting, and cleans the terminal reader", async () => {
+test("peer mirror matches exact flight and target, leaves announcing to the commit, and cleans the terminal reader", async () => {
   const invocation = makeInvocation("match", "remote-agent");
   const peer = makeNode("remote", "http://remote.test");
   const harness = makeHarness({ invocation, peer });
@@ -726,7 +726,7 @@ test("peer mirror matches exact flight and target, persists before emitting, and
   const flight = recoveredFlight(invocation);
   let cancels = 0;
   let events = 0;
-  harness.deps.emit = () => { expect(harness.flights).toEqual([flight]); events += 1; };
+  harness.deps.emit = () => { events += 1; };
   harness.deps.peerFetch = async () => new Response(new ReadableStream({
     start(controller) {
       for (const candidate of [{ ...flight, id: "wrong-flight" }, { ...flight, targetAgentId: "wrong-target" }, { ...flight, requesterId: "wrong-requester" }, flight]) {
@@ -738,7 +738,7 @@ test("peer mirror matches exact flight and target, persists before emitting, and
   const worker = createPeerDeliveryWorker(harness.deps);
   await worker.tick();
   await settleMirror();
-  expect(events).toBe(1);
+  expect(events).toBe(0);
   expect(cancels).toBe(1);
   expect(harness.flights).toEqual([flight]);
   worker.stop();
@@ -767,6 +767,32 @@ test("failed mirror persistence leaves acknowledgement recoverable and never emi
   await settleMirror();
   expect(fetches).toBe(2);
   expect(harness.deliveries.get(delivery.id)?.status).toBe("peer_acked");
+  worker.stop();
+});
+
+test("a mirror that reconnects to an unchanged flight announces nothing", async () => {
+  const invocation = makeInvocation("unchanged", "remote-agent");
+  const peer = makeNode("remote", "http://remote.test");
+  const harness = makeHarness({ invocation, peer });
+  const delivery = recoveredDelivery(invocation, peer);
+  harness.deliveries.set(delivery.id, delivery);
+  const { completedAt: _completedAt, ...rest } = recoveredFlight(invocation);
+  const flight = { ...rest, state: "queued" as const };
+  const emitted: unknown[] = [];
+  let fetches = 0;
+  harness.deps.emit = (event) => emitted.push(event);
+  harness.deps.peerFetch = async () => {
+    fetches += 1;
+    return new Response(`event: snapshot\ndata: ${JSON.stringify({ invocationId: invocation.id, flight })}\n\n`);
+  };
+  const worker = createPeerDeliveryWorker(harness.deps, { initialBackoffMs: 100 });
+  for (let round = 1; round <= 5; round++) {
+    harness.setNow(round * 1_000_000);
+    await worker.tick();
+    await settleMirror();
+  }
+  expect(fetches).toBe(5);
+  expect(emitted).toEqual([]);
   worker.stop();
 });
 

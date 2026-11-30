@@ -20,7 +20,7 @@ function fixture(address: string | null = "sess.0123456789abcdef0123@mini"): Rou
     work: { total: 1, running: 1, truncated: false, items: [{ id: "w", targetAgentId: "a", state: "running", summary: "Permissions fix", startedAt: 120, completedAt: null }] },
     projects: { total: 1, truncated: false, items: [{ root: "/scout", name: "scout", agents: 1, liveSessions: 2 }] },
   };
-  return { live: async () => ({ localNodeId: "other", machines: [{ node, nodeId: node.id, nodeName: node.name, local: false, status: "ok", report }] }), history: () => [] };
+  return { live: async () => ({ localNodeId: "other", nodes: [node], machines: [{ node, nodeId: node.id, nodeName: node.name, local: false, status: "ok", report }] }), history: () => [] };
 }
 
 test("one read retains distinct sessions, grounded remote addresses and payload evidence", async () => {
