@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import type { ScoutComputerClient } from "@openscout/runtime";
+import { createScoutComputerClient, type ScoutComputerClient } from "@openscout/runtime";
 import { createScoutCommandContext, type ScoutCommandContext } from "../context.ts";
-import { runComputerCommand } from "./computer.ts";
+import { OWN_SOCKET_LEASE_NOTICE, runComputerCommand } from "./computer.ts";
 
 function makeContext(outputMode: "plain" | "json" = "plain"): { context: ScoutCommandContext; lines: string[] } {
   const lines: string[] = [];
@@ -358,5 +358,158 @@ describe("scout computer CLI", () => {
     expect(calls.at(-1)).toEqual({ method: "inspect", args: { bundleId: "com.apple.mail", app: undefined, pid: undefined, leaseId: "lease-2" } });
     await runComputerCommand(run.context, ["screenshot", "--bundle-id", "com.apple.mail", "--lease-id", "lease-2"], client);
     expect(calls.at(-1)?.args).toMatchObject({ bundleId: "com.apple.mail", leaseId: "lease-2" });
+  });
+
+  // A fake agent on a free port: answers each request and records when the
+  // command's socket opens and closes.
+  function fakeAgent(beginOk = true) {
+    const seen = { opened: 0, closed: 0, methods: [] as string[] };
+    let onClose: () => void = () => {};
+    const closed = new Promise<void>((resolve) => { onClose = resolve; });
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(request, srv) {
+        return srv.upgrade(request) ? undefined : new Response("not a websocket", { status: 400 });
+      },
+      websocket: {
+        open() { seen.opened += 1; },
+        message(socket, raw) {
+          const frame = JSON.parse(String(raw)) as { id: string; method: string };
+          seen.methods.push(frame.method);
+          const result = frame.method === "drive.status" ? { snapshot: JSON.stringify({ state: "idle", leases: [] }) }
+            : frame.method === "drive.begin" ? (beginOk ? { status: "driving", lease: JSON.stringify({ leaseId: "drive_direct_00000001", status: "driving" }) } : undefined)
+            : {};
+          if (!result) { socket.send(JSON.stringify({ id: frame.id, ok: false, error: "refused" })); return; }
+          socket.send(JSON.stringify({ id: frame.id, ok: true, result }));
+        },
+        close() { seen.closed += 1; onClose(); },
+      },
+    });
+    const makeClient = (extra: Parameters<typeof createScoutComputerClient>[0] = {}) => createScoutComputerClient({
+      ...extra,
+      agentPort: server.port,
+      agentCapabilityTokenPath: "/nonexistent/scout-computer-test-token",
+      execImpl: async () => { throw new Error("no binary in this test"); },
+    });
+    const within = (ms: number) => Promise.race([
+      closed.then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), ms)),
+    ]);
+    return { seen, server, makeClient, closedWithin: within };
+  }
+
+  test("a command that made its own client closes the agent socket when it ends", async () => {
+    const agent = fakeAgent();
+    try {
+      const run = makeContext("json");
+      await runComputerCommand(run.context, ["drive", "status", "--json"], undefined, agent.makeClient);
+      expect(JSON.parse(run.lines.join("\n"))).toMatchObject({ connected: true, state: "idle" });
+      expect(run.lines).not.toContain(OWN_SOCKET_LEASE_NOTICE);
+      expect(agent.seen.opened).toBe(1);
+      expect(agent.seen.methods).toEqual(["drive.status"]);
+      expect(await agent.closedWithin(2_000)).toBe(true);
+    } finally {
+      agent.server.stop(true);
+    }
+  });
+
+  test("a command that fails still closes the agent socket", async () => {
+    const agent = fakeAgent();
+    try {
+      let made: ScoutComputerClient | undefined;
+      const failing = () => {
+        const real = agent.makeClient();
+        made = { ...real, async driveNote(args) { await real.driveStatus(); return { source: "scout-computer", ok: false, action: "drive_note", error: "no lease", at: 1 }; } };
+        return made;
+      };
+      await expect(runComputerCommand(makeContext("plain").context, ["drive", "note", "Checking"], undefined, failing)).rejects.toThrow("no lease");
+      expect(agent.seen.opened).toBe(1);
+      expect(await agent.closedWithin(2_000)).toBe(true);
+    } finally {
+      agent.server.stop(true);
+    }
+  });
+
+  test("a drive begin on the command's own socket keeps the socket open and says so on stderr", async () => {
+    const agent = fakeAgent();
+    let made: ScoutComputerClient | undefined;
+    try {
+      const out: string[] = [];
+      const err: string[] = [];
+      const context = createScoutCommandContext({ cwd: process.cwd(), env: {}, outputMode: "json", stdout: (line) => { out.push(line); }, stderr: (line) => { err.push(line); }, isTty: false });
+      await runComputerCommand(context, ["drive", "begin", "--task", "Check site", "--json"], undefined, () => (made = agent.makeClient()));
+      expect(JSON.parse(out.join("\n"))).toMatchObject({ ok: true, action: "drive_begin", leaseId: "drive_direct_00000001" });
+      expect(err).toEqual([OWN_SOCKET_LEASE_NOTICE]);
+      expect(agent.seen.methods).toContain("drive.begin");
+      expect(made?.holdsOwnSocketLease?.()).toBe(true);
+      expect(await agent.closedWithin(300)).toBe(false);
+      // Released on the same socket, the lease no longer holds the client open.
+      await made!.driveRelease({ leaseId: "drive_direct_00000001" });
+      expect(made?.holdsOwnSocketLease?.()).toBe(false);
+    } finally {
+      made?.close?.();
+      agent.server.stop(true);
+    }
+  });
+
+  test("a refused drive begin on the command's own socket closes it", async () => {
+    const agent = fakeAgent(false);
+    try {
+      const run = makeContext("plain");
+      await expect(runComputerCommand(run.context, ["drive", "begin", "--task", "Check site"], undefined, agent.makeClient)).rejects.toThrow("refused");
+      expect(run.lines).not.toContain(OWN_SOCKET_LEASE_NOTICE);
+      expect(agent.seen.opened).toBe(1);
+      expect(await agent.closedWithin(2_000)).toBe(true);
+    } finally {
+      agent.server.stop(true);
+    }
+  });
+
+  test("a drive begin through the runtime closes the client and leaves no agent socket open", async () => {
+    const agent = fakeAgent();
+    const runtime: string[] = [];
+    let closes = 0;
+    try {
+      const run = makeContext("json");
+      const makeClient = () => {
+        const real = agent.makeClient({
+          runtimeRequestImpl: async (_method, path) => {
+            runtime.push(path);
+            if (path === "/capabilities") return { status: 200, body: { reachable: true, leased: true, methods: ["drive.begin", "drive.status", "drive.release"] } };
+            if (path === "/drive/begin") return { status: 200, body: { leaseId: "drive_runtime_00000001", driveToken: "tok-test", consent: "active", lease: { leaseId: "drive_runtime_00000001" } } };
+            return { status: 200, body: { status: "ok" } };
+          },
+        });
+        const close = real.close!.bind(real);
+        real.close = () => { closes += 1; close(); };
+        return real;
+      };
+      await runComputerCommand(run.context, ["drive", "begin", "--task", "Read mail", "--targets", "com.apple.mail", "--json"], undefined, makeClient);
+      expect(JSON.parse(run.lines.join("\n"))).toMatchObject({ ok: true, action: "drive_begin", leaseId: "drive_runtime_00000001" });
+      expect(runtime).toContain("/drive/begin");
+      expect(agent.seen.methods).not.toContain("drive.begin");
+      expect(run.lines).not.toContain(OWN_SOCKET_LEASE_NOTICE);
+      expect(closes).toBe(1);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(agent.seen.opened - agent.seen.closed).toBe(0);
+    } finally {
+      agent.server.stop(true);
+    }
+  });
+
+  test("a client the caller passed in is left open", async () => {
+    const agent = fakeAgent();
+    const client = agent.makeClient();
+    try {
+      await runComputerCommand(makeContext("json").context, ["drive", "status", "--json"], client);
+      expect(agent.seen.opened).toBe(1);
+      expect(await agent.closedWithin(300)).toBe(false);
+      await runComputerCommand(makeContext("json").context, ["drive", "status", "--json"], client);
+      expect(agent.seen.opened).toBe(1);
+    } finally {
+      client.close?.();
+      agent.server.stop(true);
+    }
   });
 });

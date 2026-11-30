@@ -416,6 +416,13 @@ export interface ScoutComputerClient {
     imagePath?: string;
   }): Promise<ComputerReceipt>;
   close?(): void;
+  /**
+   * True while a drive lease begun on this client's own agent socket is still
+   * held by it. The agent ends such a lease when that socket closes, so an
+   * owner that wants the lease to last must not close the client. Always false
+   * for leases begun through the runtime: the runtime holds those.
+   */
+  holdsOwnSocketLease?(): boolean;
 }
 
 const LIVE_INPUT_KINDS = new Set<ComputerActKind>(["click", "type", "key", "scroll", "drag"]);
@@ -510,6 +517,11 @@ class PersistentAgentRpc {
         resolve({ ok: false, error: (err as Error).message });
       }
     });
+  }
+
+  /** True while this client's socket to the agent is open. */
+  get connected(): boolean {
+    return this.socket?.readyState === WebSocket.OPEN;
   }
 
   close(): void {
@@ -669,6 +681,9 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
   );
   const agentRpc: ScoutComputerAgentRpc = options.agentRpcImpl
     ?? ((method, params) => persistentRpc!.call(method, params));
+  // Leases begun on this client's own socket, not through the runtime. The
+  // agent ends them when that socket closes.
+  const ownSocketLeases = new Set<string>();
 
   function layerPaths() {
     return {
@@ -1159,6 +1174,11 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
   return {
     close() {
       persistentRpc?.close();
+      ownSocketLeases.clear();
+    },
+
+    holdsOwnSocketLease() {
+      return ownSocketLeases.size > 0 && persistentRpc?.connected === true;
     },
 
     async status(): Promise<ComputerStatus> {
@@ -1308,6 +1328,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         };
       }
       const lease = res.result?.lease ? (parseJsonOrText(res.result.lease) as ComputerDriveLeaseSummary) : undefined;
+      if (typeof lease?.leaseId === "string" && lease.leaseId) ownSocketLeases.add(lease.leaseId);
       // A new lease on this path: no runtime lease is in play any more, ended or not.
       lastRuntimeLeaseId = undefined;
       endedWithoutSuccessor = undefined;
@@ -1356,6 +1377,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
           at,
         };
       }
+      ownSocketLeases.delete(opts.leaseId);
       return {
         source: "scout-computer",
         ok: true,

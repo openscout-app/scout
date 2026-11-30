@@ -117,10 +117,40 @@ function strFlag(flags: Record<string, string | boolean>, key: string): string |
   return typeof raw === "string" ? raw : undefined;
 }
 
+// Each `scout computer` command is one process. The client keeps a WebSocket
+// to the Scout Computer agent open for its lifetime, and an open socket keeps
+// the process alive after the answer is printed. A client made here is closed
+// when the command ends; a client the caller passed in stays the caller's.
+//
+// One exception: a `drive begin` that the runtime did not serve begins its
+// lease on this command's own socket, and the agent ends a lease when its
+// socket closes. That command leaves the client open, so the process stays and
+// holds the lease, and says so on stderr.
 export async function runComputerCommand(
   context: ScoutCommandContext,
   args: string[],
-  client: ScoutComputerClient = createScoutComputerClient(),
+  client?: ScoutComputerClient,
+  createClient: () => ScoutComputerClient = createScoutComputerClient,
+): Promise<void> {
+  if (client) return runComputerCommandWith(context, args, client);
+  const owned = createClient();
+  let holdsLease = false;
+  try {
+    await runComputerCommandWith(context, args, owned);
+    holdsLease = owned.holdsOwnSocketLease?.() === true;
+  } finally {
+    if (!holdsLease) owned.close?.();
+  }
+  if (holdsLease) context.stderr(OWN_SOCKET_LEASE_NOTICE);
+}
+
+export const OWN_SOCKET_LEASE_NOTICE =
+  "This process holds the drive lease until it is stopped: release it with `scout computer drive release --lease-id <id>` or stop this process.";
+
+async function runComputerCommandWith(
+  context: ScoutCommandContext,
+  args: string[],
+  client: ScoutComputerClient,
 ): Promise<void> {
   /** --drive-token, else SCOUT_DRIVE_TOKEN. Used only together with --lease-id. */
   const driveToken = (flags: Record<string, string | boolean>): string | undefined =>
