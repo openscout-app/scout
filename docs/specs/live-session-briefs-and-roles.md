@@ -130,6 +130,21 @@ for example `tlm` (technical lead), `pm` (product) or `ds` (data). It holds:
 A role is an agent like any other. People and agents reach it with an ask, and
 it answers with a receipt and a reply.
 
+### Status and interpretation
+
+Status needs no model. Interpretation is a separate, optional step.
+
+| Command | Returns | Uses a model |
+| --- | --- | --- |
+| `scout radar --all-hosts` | Text status | No |
+| `scout radar --all-hosts --json` | The same status as JSON | No |
+| `scout radar --all-hosts --interpret <name>` | Text status, then the answer | Yes, one ask |
+| `scout radar --all-hosts --json --interpret <name>` | `{ radar, interpretation }` | Yes, one ask |
+
+`<name>` is a role folder or any Scout recipient. The status is the same with
+and without the flag. If the ask fails, the status remains and the command
+exits 1. If no answer arrives in five minutes, it prints the task to wait on.
+
 ### The grounding rule
 
 **`memory.md` holds decisions and the arc. `scout radar` and `scout peek`

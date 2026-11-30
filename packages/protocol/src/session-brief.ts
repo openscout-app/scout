@@ -1,4 +1,4 @@
-import type { HostReadAvailability, ObservedSessionIdentity, ObservedSessionLink } from "./observed-sessions.js";
+import type { HostReadAvailability, ObservedSessionIdentity, ObservedSessionLink, ObservedSessionSource } from "./observed-sessions.js";
 import type { ObservedSessionMaterialFile } from "./session-materials.js";
 
 /**
@@ -10,6 +10,7 @@ import type { ObservedSessionMaterialFile } from "./session-materials.js";
 
 export const OBSERVED_SESSION_BRIEF_SCHEMA = "scout.session-brief/v1" as const;
 export const OBSERVED_SESSION_RADAR_SCHEMA = "scout.session-radar/v1" as const;
+export const OBSERVED_SESSION_FLEET_RADAR_SCHEMA = "scout.session-fleet-radar/v1" as const;
 
 /** Upper bounds every producer must enforce before a brief leaves the host. */
 export const OBSERVED_SESSION_BRIEF_LIMITS = {
@@ -27,6 +28,8 @@ export const OBSERVED_SESSION_BRIEF_LIMITS = {
   /** Max characters of one blocker line. */
   blockerChars: 240,
   dirtyFiles: 20,
+  /** Max worktree-relative file paths carried per radar row. */
+  radarFiles: 8,
 } as const;
 
 export type ObservedSessionActivityState = "working" | "waiting_for_approval" | "idle" | "errored" | "unknown";
@@ -110,6 +113,18 @@ export type ObservedSessionRadarRow = {
   headline: string | null;
   changedFileCount: number;
   hasBlocker: boolean;
+  /** First operator ask in the transcript; redacted and bounded. Absent on older runtimes. */
+  goal?: string | null;
+  /** Redacted pending approvals, questions, and failed steps. Absent on older runtimes. */
+  blockers?: string[];
+  /** Redacted, bounded worktree-relative paths edited, dirty, or read. Absent on older runtimes. */
+  files?: string[];
+  /** Parent harness session id when this row is a child subagent. */
+  parentSessionId?: string | null;
+  /** Harness-owned child worker id when this row is a subagent. */
+  subagentId?: string | null;
+  /** Observed harness-assigned child nickname, redacted and bounded. */
+  agentNickname?: string | null;
 };
 
 export type ObservedSessionRadar = {
@@ -117,10 +132,110 @@ export type ObservedSessionRadar = {
   nodeId: string;
   scannedAt: number | null;
   availability: HostReadAvailability;
+  /** Per-harness discovery availability from the host cache, so `partial` names what is missing. */
+  sources?: ObservedSessionSource[];
   /** Sessions that matched the filter before the limit was applied. */
   totalMatched: number;
   truncated: boolean;
   sessions: ObservedSessionRadarRow[];
+};
+
+export type ObservedSessionFleetSession = {
+  /** Machine name `--on` / MCP `on` accepts. */
+  host: string;
+  local: boolean;
+  identity: ObservedSessionIdentity;
+  links: ObservedSessionLink[];
+  /** Readable label: unique linked agent id, else child nickname, else nativeSessionId. */
+  handle: string;
+  title: string | null;
+  cwd: string | null;
+  repoName: string | null;
+  branch: string | null;
+  activity: ObservedSessionActivity;
+  goal: string | null;
+  headline: string | null;
+  files: string[];
+  changedFileCount: number;
+  hasBlocker: boolean;
+  blockers: string[];
+  /** Exact pending approval or question when waiting on the operator; null otherwise. */
+  approval: string | null;
+  parentSessionId: string | null;
+  subagentId: string | null;
+  agentNickname: string | null;
+};
+
+export type ObservedSessionFleetParentRef = {
+  host: string;
+  local: boolean;
+  nodeId: string;
+  harness: string;
+  nativeSessionId: string;
+  handle: string;
+  state: ObservedSessionActivityState | "unseen";
+  title: string | null;
+  repoName: string | null;
+  branch: string | null;
+};
+
+export type ObservedSessionFleetFinishedGroup = {
+  /** Finished parent session, or null when only its child subagents finished. */
+  session: ObservedSessionFleetSession | null;
+  /** Parent reference when `session` is null (parent is still active or outside the scan window). */
+  parent: ObservedSessionFleetParentRef | null;
+  /** Recently finished child subagents belonging to this parent, newest first. */
+  subagents: ObservedSessionFleetSession[];
+};
+
+export type ObservedSessionFleetCantSeeKind =
+  | "unreachable"
+  | "refused"
+  | "partial"
+  | "not_scanned"
+  | "unavailable"
+  | "truncated";
+
+export type ObservedSessionFleetCantSee = {
+  host: string;
+  nodeId: string;
+  local: boolean;
+  kind: ObservedSessionFleetCantSeeKind;
+  why: string;
+  /** Concrete missing parts when partial or truncated (missing harness sources or omitted rows). */
+  missing?: string[];
+  fix: string;
+  fixOn: "this machine" | "that machine";
+  /** A second command, run on the other machine after `fix`. */
+  then?: string;
+};
+
+export type ObservedSessionFleetMachineSummary = {
+  host: string;
+  nodeId: string;
+  local: boolean;
+  status: "ok" | "partial" | "unavailable";
+  availability: HostReadAvailability | null;
+  scannedAt: number | null;
+  returned: number;
+  totalMatched: number;
+  truncated: boolean;
+};
+
+/**
+ * One-call live cross-machine session scan (`scout radar --all-hosts`, MCP
+ * `sessions_radar` with `allHosts: true`). Computed live with a short limit per
+ * machine; never stored and never summarized by a model.
+ */
+export type ObservedSessionFleetRadar = {
+  schema: typeof OBSERVED_SESSION_FLEET_RADAR_SCHEMA;
+  scannedAt: number;
+  perMachineLimit: number;
+  machines: ObservedSessionFleetMachineSummary[];
+  waitingOnOperator: ObservedSessionFleetSession[];
+  workingNow: ObservedSessionFleetSession[];
+  recentlyFinished: ObservedSessionFleetFinishedGroup[];
+  cantSee: ObservedSessionFleetCantSee[];
 };
 
 /** What `watch` waits for: the session went idle, its brief changed, or it became blocked. */

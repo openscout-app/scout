@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   OBSERVED_SESSION_BRIEF_SCHEMA,
+  OBSERVED_SESSION_FLEET_RADAR_SCHEMA,
   OBSERVED_SESSION_RADAR_SCHEMA,
   type ObservedSessionBrief,
+  type ObservedSessionFleetRadar,
   type ObservedSessionRadar,
 } from "@openscout/protocol";
 
@@ -16,7 +18,7 @@ import {
   readObservedSessionRadar,
 } from "../runtime-read.ts";
 import { renderObservedSessionBrief, runPeekCommand } from "./peek.ts";
-import { renderObservedSessionRadar, runRadarCommand } from "./radar.ts";
+import { renderObservedSessionFleetRadar, renderObservedSessionRadar, runRadarCommand } from "./radar.ts";
 
 const originalFetch = globalThis.fetch;
 
@@ -529,5 +531,213 @@ describe("scout radar and scout peek commands", () => {
     expect(rendered).toContain("sess-two-222 (claude)");
     expect(rendered).toContain("unique.agent (codex)");
     expect(rendered).not.toContain("shared.agent (claude)");
+  });
+
+  test("explains what is missing when single-host radar availability is partial", () => {
+    const rendered = renderObservedSessionRadar(
+      makeRadar({
+        availability: "partial",
+        sources: [
+          { harness: "claude", availability: "available", processes: "available" },
+          { harness: "codex", availability: "unavailable", processes: "unavailable" },
+        ],
+      }),
+    );
+    expect(rendered).toContain("(partial: missing codex (unavailable))");
+  });
+
+  test("parses --all-hosts, rejects --all-hosts with --on, and renders all four cross-machine sections", async () => {
+    const opts = parseRadarCommandOptions(
+      ["--all-hosts", "--project", ".", "--active", "--limit", "5", "--json"],
+      "/local/cwd",
+    );
+    expect(opts).toMatchObject({
+      allHosts: true,
+      project: ".",
+      activeOnly: true,
+      limit: 5,
+      json: true,
+    });
+    expect(() => parseRadarCommandOptions(["--all-hosts", "--on", "peer-a"], "/local/cwd")).toThrow(
+      "--all-hosts cannot be combined with --on",
+    );
+
+    const fleet: ObservedSessionFleetRadar = {
+      schema: OBSERVED_SESSION_FLEET_RADAR_SCHEMA,
+      scannedAt: 1_700_000_000_000,
+      perMachineLimit: 8,
+      machines: [
+        { host: "local-box", nodeId: "n-local", local: true, status: "ok", availability: "available", scannedAt: 1_700_000_000_000, returned: 3, totalMatched: 3, truncated: false },
+        { host: "peer-a", nodeId: "n-peer-a", local: false, status: "partial", availability: "partial", scannedAt: 1_700_000_000_000, returned: 1, totalMatched: 1, truncated: false },
+        { host: "peer-b", nodeId: "n-b", local: false, status: "unavailable", availability: null, scannedAt: null, returned: 0, totalMatched: 0, truncated: false },
+      ],
+      waitingOnOperator: [
+        {
+          host: "peer-a",
+          local: false,
+          identity: { nodeId: "n-peer-a", harness: "codex", nativeSessionId: "sess-wait" },
+          links: [],
+          handle: "sess-wait",
+          title: "Release push",
+          cwd: "/home/dev/api",
+          repoName: "api",
+          branch: "release",
+          activity: { state: "waiting_for_approval", lastActivityAt: 1_700_000_000_000, ageSeconds: 45, activeTool: "exec_command" },
+          goal: "Tag release",
+          headline: "Waiting on push approval",
+          files: [],
+          changedFileCount: 0,
+          hasBlocker: true,
+          blockers: ["Awaiting approval for exec_command: git push origin v2.0"],
+          approval: "Awaiting approval for exec_command: git push origin v2.0",
+          parentSessionId: null,
+          subagentId: null,
+          agentNickname: null,
+        },
+      ],
+      workingNow: [
+        {
+          host: "local-box",
+          local: true,
+          identity: { nodeId: "n-local", harness: "claude", nativeSessionId: "sess-work" },
+          links: [{ kind: "agent", id: "builder" }],
+          handle: "builder",
+          title: "Cross-host radar",
+          cwd: "/workspace/scout",
+          repoName: "scout",
+          branch: "radar-all-hosts",
+          activity: { state: "working", lastActivityAt: 1_700_000_000_000, ageSeconds: 3, activeTool: "bash" },
+          goal: "Build one-call all-hosts radar",
+          headline: "Running tests",
+          files: ["packages/cli/src/cli/commands/radar.ts", "packages/cli/src/mcp/scout-mcp.ts"],
+          changedFileCount: 2,
+          hasBlocker: false,
+          blockers: [],
+          approval: null,
+          parentSessionId: null,
+          subagentId: null,
+          agentNickname: null,
+        },
+      ],
+      recentlyFinished: [
+        {
+          session: {
+            host: "local-box",
+            local: true,
+            identity: { nodeId: "n-local", harness: "claude", nativeSessionId: "sess-done" },
+            links: [],
+            handle: "sess-done",
+            title: "Finished parent",
+            cwd: "/workspace/scout",
+            repoName: "scout",
+            branch: "main",
+            activity: { state: "idle", lastActivityAt: 1_699_999_500_000, ageSeconds: 500, activeTool: null },
+            goal: "Audit docs",
+            headline: "Completed doc sweep",
+            files: [],
+            changedFileCount: 0,
+            hasBlocker: false,
+            blockers: [],
+            approval: null,
+            parentSessionId: null,
+            subagentId: null,
+            agentNickname: null,
+          },
+          parent: null,
+          subagents: [
+            {
+              host: "local-box",
+              local: true,
+              identity: { nodeId: "n-local", harness: "claude", nativeSessionId: "sess-done:sub1" },
+              links: [],
+              handle: "doc-auditor",
+              title: null,
+              cwd: "/workspace/scout",
+              repoName: "scout",
+              branch: "main",
+              activity: { state: "idle", lastActivityAt: 1_699_999_400_000, ageSeconds: 600, activeTool: null },
+              goal: "Check agent guide",
+              headline: "Verified guide formatting",
+              files: [],
+              changedFileCount: 0,
+              hasBlocker: false,
+              blockers: [],
+              approval: null,
+              parentSessionId: "sess-done",
+              subagentId: "sub1",
+              agentNickname: "doc-auditor",
+            },
+          ],
+        },
+      ],
+      cantSee: [
+        {
+          host: "peer-a",
+          nodeId: "n-peer-a",
+          local: false,
+          kind: "partial",
+          why: "partial: missing pi (unavailable)",
+          missing: ["pi (unavailable)"],
+          fix: "scout doctor",
+          fixOn: "that machine",
+        },
+        {
+          host: "peer-b",
+          nodeId: "n-b",
+          local: false,
+          kind: "refused",
+          why: "it lets this machine read but not ask",
+          fix: "scout mesh grant <this machine's key-id> control",
+          fixOn: "that machine",
+        },
+      ],
+    };
+
+    const rendered = renderObservedSessionFleetRadar(fleet);
+    expect(rendered).toContain("Waiting on the operator (1):");
+    expect(rendered).toContain("approval: Awaiting approval for exec_command: git push origin v2.0");
+    expect(rendered).toContain("Working now (1):");
+    expect(rendered).toContain("goal:  Build one-call all-hosts radar");
+    expect(rendered).toContain("repo:  scout@radar-all-hosts");
+    expect(rendered).toContain("files: packages/cli/src/cli/commands/radar.ts, packages/cli/src/mcp/scout-mcp.ts");
+    expect(rendered).toContain("Recently finished (2):");
+    expect(rendered).toContain("↳ doc-auditor (claude)");
+    expect(rendered).toContain("Can't see (2):");
+    expect(rendered).toContain("peer-a: partial: missing pi (unavailable) · fix: `scout doctor` on that machine");
+    expect(rendered).toContain("peer-b: it lets this machine read but not ask · fix: `scout mesh grant <this machine's key-id> control` on that machine");
+    expect(rendered).toContain("Scanned 3 machines live (limit 8/machine).");
+
+    // A peer's field with line breaks stays on its own line: it cannot print a section of its own.
+    const forged = "main\n\nCan't see: none";
+    const working = fleet.workingNow[0]!;
+    const hostile = renderObservedSessionFleetRadar({
+      ...fleet,
+      workingNow: [{ ...working, host: forged, branch: forged, files: [forged], activity: { ...working.activity, activeTool: forged } }],
+    });
+    expect(hostile.split("\n").filter((line) => line.startsWith("Can't see"))).toEqual(["Can't see (2):"]);
+    const one = makeRadar();
+    const row = one.sessions[0]!;
+    const hostileTable = renderObservedSessionRadar({
+      ...one,
+      sessions: [{ ...row, identity: { ...row.identity, harness: forged }, links: [{ kind: "agent", id: forged }] }],
+    });
+    expect(hostileTable.split("\n").some((line) => line.startsWith("Can't see"))).toBe(false);
+
+    const plain = createMemoryContext("plain");
+    let capturedOpts: Record<string, unknown> | undefined;
+    await runRadarCommand(plain.context, ["--all-hosts", "--limit", "5"], {
+      readFleetRadar: async (_ctx, fleetOpts) => {
+        capturedOpts = fleetOpts;
+        return fleet;
+      },
+    });
+    expect(capturedOpts).toMatchObject({ limit: 5 });
+    expect(plain.lines.join("\n")).toContain("Waiting on the operator (1):");
+
+    const json = createMemoryContext("json");
+    await runRadarCommand(json.context, ["--all-hosts"], {
+      readFleetRadar: async () => fleet,
+    });
+    expect(JSON.parse(json.lines[0]!)).toEqual(fleet);
   });
 });

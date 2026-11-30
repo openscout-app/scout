@@ -5,6 +5,7 @@ import { ScoutCommandUnavailableError, renderScoutCommandUnavailable } from "./c
 import type { ScoutCommandContext } from "./context.ts";
 import { runCoreBootstrap } from "./core-bootstrap.ts";
 import { runScoutDiscovery } from "./discovery.ts";
+import { stripTerminalControls } from "../lib/ui/terminal/plain.ts";
 import { SCOUT_APP_VERSION } from "../lib/shared/product.ts";
 import { applyInstanceFlag, preflightLifecycle } from "../../bin/lifecycle-preflight.mjs";
 import {
@@ -65,6 +66,7 @@ try {
     }
     process.exit(error.exitCode);
   }
-  console.error(`error: ${error instanceof Error ? error.message : String(error)}`);
+  // An error can quote another machine's name or answer.
+  console.error(`error: ${stripTerminalControls(error instanceof Error ? error.message : String(error))}`);
   process.exit(1);
 }
