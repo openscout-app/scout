@@ -819,4 +819,135 @@ describe("createSessionRadarRead and HTTP router mounts", () => {
     // Combining all=1 with maxAgeSeconds is rejected.
     expect((await radarRead(new URL("http://local/v1/observed-sessions/radar?all=1&maxAgeSeconds=3600"))).status).toBe(400);
   });
+
+  test("radar carries goal, exact approval blockers, bounded files, parent/subagent linkage, and partial sources", async () => {
+    const dir = join(root, "radar-fleet-fields");
+    mkdirSync(dir, { recursive: true });
+    const nowMs = Date.parse("2026-11-29T12:00:00.000Z");
+
+    const waitingFile = join(dir, "waiting.jsonl");
+    writeFileSync(
+      waitingFile,
+      [
+        JSON.stringify({ type: "session_meta", timestamp: "2026-11-29T11:58:00.000Z", payload: { id: "wait-1", cwd: dir } }),
+        JSON.stringify({ type: "event_msg", timestamp: "2026-11-29T11:58:05.000Z", payload: { type: "user_message", message: "Deploy release tag" } }),
+        JSON.stringify({
+          type: "response_item",
+          timestamp: "2026-11-29T11:59:10.000Z",
+          payload: { type: "function_call", call_id: "c1", name: "exec_command", arguments: JSON.stringify({ cmd: "git push origin v1.0.0" }) },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: "2026-11-29T11:59:11.000Z",
+          payload: { type: "exec_approval_request", call_id: "c1", reason: "push release tag" },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const workingFile = join(dir, "working.jsonl");
+    writeFileSync(
+      workingFile,
+      [
+        JSON.stringify({ type: "user", timestamp: "2026-11-29T11:55:00.000Z", cwd: dir, session_id: "work-1", message: { role: "user", content: "Wire all-hosts radar" } }),
+        JSON.stringify({
+          type: "assistant",
+          timestamp: "2026-11-29T11:59:45.000Z",
+          session_id: "work-1",
+          message: {
+            role: "assistant",
+            content: [
+              { type: "tool_use", id: "e1", name: "Edit", input: { file_path: join(dir, "src/radar.ts") } },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: "user",
+          timestamp: "2026-11-29T11:59:50.000Z",
+          session_id: "work-1",
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: "e1", content: "ok" }] },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          timestamp: "2026-11-29T11:59:55.000Z",
+          session_id: "work-1",
+          message: {
+            role: "assistant",
+            content: [{ type: "tool_use", id: "b1", name: "Bash", input: { command: "bun test" } }],
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const childFile = join(dir, "child.jsonl");
+    writeFileSync(
+      childFile,
+      [
+        JSON.stringify({ type: "user", timestamp: "2026-11-29T11:56:00.000Z", cwd: dir, message: { role: "user", content: "Audit protocol types" } }),
+        JSON.stringify({ type: "assistant", timestamp: "2026-11-29T11:57:00.000Z", message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Protocol types look clean." }] } }),
+      ].join("\n") + "\n",
+    );
+
+    const cached = makeCache([
+      transcriptEntry({ source: "codex", sessionId: "wait-1", transcriptPath: waitingFile, cwd: dir, mtimeMs: Date.parse("2026-11-29T11:59:11.000Z") }),
+      transcriptEntry({ source: "claude", sessionId: "work-1", transcriptPath: workingFile, cwd: dir, mtimeMs: Date.parse("2026-11-29T11:59:55.000Z") }),
+      transcriptEntry({
+        source: "claude",
+        sessionId: "work-1:agent-sub1",
+        parentSessionId: "work-1",
+        subagentId: "agent-sub1",
+        agentNickname: "type-auditor",
+        transcriptPath: childFile,
+        cwd: dir,
+        mtimeMs: Date.parse("2026-11-29T11:57:00.000Z"),
+      }),
+    ]);
+    cached.readStatus = {
+      initialized: true,
+      scope: "hot",
+      sources: [
+        { harness: "claude", availability: "available", processes: "available" },
+        { harness: "codex", availability: "available", processes: "available" },
+        { harness: "pi", availability: "unavailable", processes: "unavailable" },
+      ],
+    };
+
+    const radarRead = createSessionRadarRead({
+      nodeId: "node-1",
+      now: () => nowMs,
+      readCache: () => cached,
+      readWorkspaceFootprint: async () => ({
+        ...STUB_WORKSPACE,
+        repoRoot: dir,
+        repoName: "scout",
+        branch: "radar-all-hosts",
+        dirtyFiles: ["src/other.ts"],
+        changedCount: 2,
+      }),
+    });
+
+    const radar = (await radarRead(new URL("http://local/v1/observed-sessions/radar"))).body as ObservedSessionRadar;
+    expect(radar.availability).toBe("partial");
+    expect(radar.sources).toEqual([
+      { harness: "claude", availability: "available", processes: "available" },
+      { harness: "codex", availability: "available", processes: "available" },
+      { harness: "pi", availability: "unavailable", processes: "unavailable" },
+    ]);
+
+    const waitRow = radar.sessions.find((s) => s.identity.nativeSessionId === "wait-1")!;
+    expect(waitRow.activity.state).toBe("waiting_for_approval");
+    expect(waitRow.blockers).toEqual(["Awaiting approval for exec_command: git push origin v1.0.0 — push release tag"]);
+    expect(waitRow.goal).toBe("Deploy release tag");
+
+    const workRow = radar.sessions.find((s) => s.identity.nativeSessionId === "work-1")!;
+    expect(workRow.activity.state).toBe("working");
+    expect(workRow.goal).toBe("Wire all-hosts radar");
+    expect(workRow.files).toEqual(["src/radar.ts", "src/other.ts"]);
+    expect(workRow.parentSessionId).toBeUndefined();
+
+    const childRow = radar.sessions.find((s) => s.identity.nativeSessionId === "work-1:agent-sub1")!;
+    expect(childRow.activity.state).toBe("idle");
+    expect(childRow.parentSessionId).toBe("work-1");
+    expect(childRow.subagentId).toBe("agent-sub1");
+    expect(childRow.agentNickname).toBe("type-auditor");
+  });
 });

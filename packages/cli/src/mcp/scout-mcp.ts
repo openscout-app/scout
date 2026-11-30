@@ -59,8 +59,10 @@ import {
   type RouteAliasResolveResult,
   type CrewWhoAmISummary,
   OBSERVED_SESSION_BRIEF_SCHEMA,
+  OBSERVED_SESSION_FLEET_RADAR_SCHEMA,
   OBSERVED_SESSION_RADAR_SCHEMA,
   type ObservedSessionBrief,
+  type ObservedSessionFleetRadar,
   type ObservedSessionRadar,
 } from "@openscout/protocol";
 import {
@@ -158,11 +160,13 @@ import { registerSessionRenameTools } from "./session-rename.ts";
 import { waitForStdioServerClosure } from "./stdio-server-lifecycle.ts";
 import {
   readObservedSessionBrief,
+  readObservedSessionFleetRadar,
   readObservedSessionRadar,
   type ReadObservedSessionBriefOptions,
+  type ReadObservedSessionFleetRadarOptions,
   type ReadObservedSessionRadarOptions,
 } from "../cli/runtime-read.ts";
-import { renderObservedSessionRadar } from "../cli/commands/radar.ts";
+import { renderObservedSessionFleetRadar, renderObservedSessionRadar } from "../cli/commands/radar.ts";
 import { renderObservedSessionBrief } from "../cli/commands/peek.ts";
 import { parseRadarSinceSeconds, resolveRadarProjectFilter } from "../cli/options.ts";
 
@@ -694,6 +698,9 @@ type ScoutMcpDependencies = {
   readSessionRadar?: (
     input: ReadObservedSessionRadarOptions,
   ) => Promise<ObservedSessionRadar>;
+  readSessionFleetRadar?: (
+    input: ReadObservedSessionFleetRadarOptions,
+  ) => Promise<ObservedSessionFleetRadar>;
   readSessionBrief?: (
     input: ReadObservedSessionBriefOptions,
   ) => Promise<ObservedSessionBrief>;
@@ -3439,6 +3446,7 @@ function defaultScoutMcpDependencies(
       readScoutLabelFeed(label, options, baseUrl),
     loadMeshOverview: (machine) => loadScoutMeshOverview(machine ? { machine } : {}),
     readSessionRadar: (input) => readObservedSessionRadar({ env }, input),
+    readSessionFleetRadar: (input) => readObservedSessionFleetRadar({ env }, input),
     readSessionBrief: (input) => readObservedSessionBrief({ env }, input),
   };
 }
@@ -6235,13 +6243,86 @@ export function createScoutMcpServer(options: {
     activeTool: z.string().nullable(),
   });
 
-  const observedSessionRadarSchema = z.object({
-    schema: z.literal(OBSERVED_SESSION_RADAR_SCHEMA),
+  const observedSessionSourceSchema = z.object({
+    harness: z.string(),
+    availability: z.enum(["not_scanned", "available", "unavailable", "unknown"]),
+    processes: z.enum(["not_scanned", "available", "unavailable", "unknown"]),
+  });
+
+  const observedSessionFleetSessionSchema = z.object({
+    host: z.string(),
+    local: z.boolean(),
+    identity: observedSessionIdentitySchema,
+    links: z.array(observedSessionLinkSchema),
+    handle: z.string(),
+    title: z.string().nullable(),
+    cwd: z.string().nullable(),
+    repoName: z.string().nullable(),
+    branch: z.string().nullable(),
+    activity: observedSessionActivitySchema,
+    goal: z.string().nullable(),
+    headline: z.string().nullable(),
+    files: z.array(z.string()),
+    changedFileCount: z.number(),
+    hasBlocker: z.boolean(),
+    blockers: z.array(z.string()),
+    approval: z.string().nullable(),
+    parentSessionId: z.string().nullable(),
+    subagentId: z.string().nullable(),
+    agentNickname: z.string().nullable(),
+  });
+
+  const observedSessionFleetParentRefSchema = z.object({
+    host: z.string(),
+    local: z.boolean(),
     nodeId: z.string(),
+    harness: z.string(),
+    nativeSessionId: z.string(),
+    handle: z.string(),
+    state: z.enum(["working", "waiting_for_approval", "idle", "errored", "unknown", "unseen"]),
+    title: z.string().nullable(),
+    repoName: z.string().nullable(),
+    branch: z.string().nullable(),
+  });
+
+  const observedSessionFleetFinishedGroupSchema = z.object({
+    session: observedSessionFleetSessionSchema.nullable(),
+    parent: observedSessionFleetParentRefSchema.nullable(),
+    subagents: z.array(observedSessionFleetSessionSchema),
+  });
+
+  const observedSessionFleetCantSeeSchema = z.object({
+    host: z.string(),
+    nodeId: z.string(),
+    local: z.boolean(),
+    kind: z.enum(["unreachable", "refused", "partial", "not_scanned", "unavailable", "truncated"]),
+    why: z.string(),
+    missing: z.array(z.string()).optional(),
+    fix: z.string(),
+    fixOn: z.enum(["this machine", "that machine"]),
+  });
+
+  const observedSessionFleetMachineSummarySchema = z.object({
+    host: z.string(),
+    nodeId: z.string(),
+    local: z.boolean(),
+    status: z.enum(["ok", "partial", "unavailable"]),
+    availability: z.enum(["not_scanned", "available", "unavailable", "unknown", "partial"]).nullable(),
     scannedAt: z.number().nullable(),
-    availability: z.enum(["not_scanned", "available", "unavailable", "unknown", "partial"]),
+    returned: z.number(),
     totalMatched: z.number(),
     truncated: z.boolean(),
+  });
+
+  const observedSessionRadarSchema = z.object({
+    schema: z.enum([OBSERVED_SESSION_RADAR_SCHEMA, OBSERVED_SESSION_FLEET_RADAR_SCHEMA]),
+    scannedAt: z.number().nullable(),
+    // Single-machine radar fields (`scout.session-radar/v1`)
+    nodeId: z.string().optional(),
+    availability: z.enum(["not_scanned", "available", "unavailable", "unknown", "partial"]).optional(),
+    sources: z.array(observedSessionSourceSchema).optional(),
+    totalMatched: z.number().optional(),
+    truncated: z.boolean().optional(),
     sessions: z.array(
       z.object({
         identity: observedSessionIdentitySchema,
@@ -6254,8 +6335,21 @@ export function createScoutMcpServer(options: {
         headline: z.string().nullable(),
         changedFileCount: z.number(),
         hasBlocker: z.boolean(),
+        goal: z.string().nullable().optional(),
+        blockers: z.array(z.string()).optional(),
+        files: z.array(z.string()).optional(),
+        parentSessionId: z.string().nullable().optional(),
+        subagentId: z.string().nullable().optional(),
+        agentNickname: z.string().nullable().optional(),
       }),
-    ),
+    ).optional(),
+    // Cross-machine fleet radar fields (`scout.session-fleet-radar/v1`, when `allHosts: true`)
+    perMachineLimit: z.number().optional(),
+    machines: z.array(observedSessionFleetMachineSummarySchema).optional(),
+    waitingOnOperator: z.array(observedSessionFleetSessionSchema).optional(),
+    workingNow: z.array(observedSessionFleetSessionSchema).optional(),
+    recentlyFinished: z.array(observedSessionFleetFinishedGroupSchema).optional(),
+    cantSee: z.array(observedSessionFleetCantSeeSchema).optional(),
   });
 
   const observedSessionBriefSchema = z.object({
@@ -6310,7 +6404,7 @@ export function createScoutMcpServer(options: {
     {
       title: "Read Live Session Radar",
       description:
-        "Read a live, non-interrupting fleet radar of observed harness sessions on this host or another mesh machine (`on`): activity state, repository and branch, changed file count, blocker flag, and a redacted one-line headline. By default shows active/blocked sessions, live harness processes, and sessions touched in the last 2h (pass `since` like '24h' or `all: true` to widen). Sends nothing to any session. Pass a returned session id or linked agent id to session_peek for a full brief.",
+        "Read a live, non-interrupting radar of observed harness sessions on this host, another mesh machine (`on`), or every visible mesh machine in one call (`allHosts: true`). Single-host radar returns activity state, repo and branch, changed files, blockers, and a redacted one-line headline. `allHosts: true` reads every machine live with a short per-machine limit (default 8) and groups results into waiting on the operator (with exact approval), working now (goal, repo, files), recently finished (subagents under their parent), and can't see (machine, why, fix). By default shows active/blocked sessions, live harness processes, and sessions touched in the last 2h (pass `since` like '24h' or `all: true` to widen). Sends nothing to any session. Pass a returned session id or linked agent id to session_peek for a full brief.",
       inputSchema: z.object({
         on: z
           .string()
@@ -6318,7 +6412,11 @@ export function createScoutMcpServer(options: {
           .min(1)
           .max(256)
           .optional()
-          .describe("Optional mesh machine name or node id (for example, 'archie'). Omit for this host."),
+          .describe("Optional mesh machine name or node id (for example, 'build-host'). Omit for this host; cannot be combined with allHosts."),
+        allHosts: z
+          .boolean()
+          .optional()
+          .describe("When true, scan every visible mesh machine live in one call with a short per-machine limit and grouped sections. Cannot be combined with on."),
         project: z
           .string()
           .trim()
@@ -6347,7 +6445,7 @@ export function createScoutMcpServer(options: {
           .min(1)
           .max(100)
           .optional()
-          .describe("Maximum sessions to return (1-100, default 25)."),
+          .describe("Maximum sessions to return per machine (1-100; default 25 single-host or 8 with allHosts)."),
       }),
       outputSchema: observedSessionRadarSchema,
       annotations: {
@@ -6357,14 +6455,30 @@ export function createScoutMcpServer(options: {
         openWorldHint: false,
       },
     },
-    async ({ on, project, activeOnly, since, all, limit }) => {
+    async ({ on, allHosts, project, activeOnly, since, all, limit }) => {
+      if (allHosts && on !== undefined) {
+        throw new Error("allHosts cannot be combined with on");
+      }
       if (all && since !== undefined) {
         throw new Error("all cannot be combined with since");
       }
       const maxAgeSeconds = since !== undefined ? parseRadarSinceSeconds(since) : undefined;
       const resolvedProject = project
-        ? (on ? project.trim() : resolveRadarProjectFilter(project, options.defaultCurrentDirectory))
+        ? (on || allHosts ? project.trim() : resolveRadarProjectFilter(project, options.defaultCurrentDirectory))
         : undefined;
+      if (allHosts) {
+        const fleet = await (deps.readSessionFleetRadar ?? ((input) => readObservedSessionFleetRadar({ env }, input)))({
+          ...(resolvedProject !== undefined ? { project: resolvedProject } : {}),
+          ...(activeOnly !== undefined ? { activeOnly } : {}),
+          ...(all ? { all: true } : {}),
+          ...(maxAgeSeconds !== undefined ? { maxAgeSeconds } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        });
+        return {
+          content: createPlainTextContent(renderObservedSessionFleetRadar(fleet)),
+          structuredContent: fleet,
+        };
+      }
       const radar = await (deps.readSessionRadar ?? ((input) => readObservedSessionRadar({ env }, input)))({
         ...(on !== undefined ? { on } : {}),
         ...(resolvedProject !== undefined ? { project: resolvedProject } : {}),

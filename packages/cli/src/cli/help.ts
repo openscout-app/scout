@@ -195,7 +195,7 @@ export function renderScoutHelp(version = "0.2.19", detail = false, extensions: 
     "  ask({ projectPath, harness }) handles capability-routed work",
     "  ask({ targetSessionId }) continues exact prior context; ask with fyi=true handles news",
     "  reply({ ref, body, progress }) answers or updates a task",
-    "  sessions_radar({}) and session_peek({ ref }) inspect live sessions without interrupting them",
+    "  sessions_radar({ allHosts: true }) and session_peek({ ref }) inspect live sessions without interrupting them",
     "",
     "Compatibility:",
     "  relay         Namespace alias for ask/reply/watch/card",

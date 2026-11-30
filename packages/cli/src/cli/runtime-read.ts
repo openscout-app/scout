@@ -4,6 +4,7 @@ import {
   OBSERVED_SESSION_BRIEF_SCHEMA,
   OBSERVED_SESSION_RADAR_SCHEMA,
   type ObservedSessionBrief,
+  type ObservedSessionFleetRadar,
   type ObservedSessionIdentity,
   type ObservedSessionMaterials,
   type ObservedSessionRadar,
@@ -14,6 +15,7 @@ import {
   findRemoteMachineForNodeId,
   parseCanonicalSessionRef,
   readObservedSessionBriefOnMachine,
+  readObservedSessionRadarAllHosts,
   readObservedSessionRadarOnMachine,
 } from "../lib/core/mesh/session-brief.ts";
 
@@ -25,6 +27,8 @@ export type ReadObservedSessionRadarOptions = {
   maxAgeSeconds?: number;
   limit?: number;
 };
+
+export type ReadObservedSessionFleetRadarOptions = Omit<ReadObservedSessionRadarOptions, "on">;
 
 export type ReadObservedSessionBriefOptions = {
   on?: string;
@@ -147,6 +151,33 @@ export async function readObservedSessionRadar(
     }
   }
   return readLocalRadar();
+}
+
+export async function readObservedSessionFleetRadar(
+  context: Pick<ScoutCommandContext, "env">,
+  opts: ReadObservedSessionFleetRadarOptions = {},
+): Promise<ObservedSessionFleetRadar> {
+  const params = buildObservedSessionRadarQuery(opts);
+  const readLocalRadar = async (effectiveQuery: URLSearchParams): Promise<ObservedSessionRadar> => {
+    const query = effectiveQuery.toString();
+    const result = await readScoutRuntimeJson<ObservedSessionRadar>(
+      context,
+      `/v1/observed-sessions/radar${query ? `?${query}` : ""}`,
+    );
+    if (result?.schema !== OBSERVED_SESSION_RADAR_SCHEMA || !Array.isArray(result.sessions)) {
+      throw new ScoutCliError("session_radar_invalid_response");
+    }
+    return result;
+  };
+  try {
+    return await readObservedSessionRadarAllHosts(params, {
+      brokerUrl: context.env.OPENSCOUT_BROKER_URL?.trim() || undefined,
+      readLocalRadar,
+    });
+  } catch (error) {
+    if (error instanceof ScoutCliError) throw error;
+    throw new ScoutCliError(error instanceof Error ? error.message : String(error));
+  }
 }
 
 export function normalizeObservedSessionBriefOptions(

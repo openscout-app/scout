@@ -3139,6 +3139,7 @@ describe("MCP crew role resolution and whoami summary", () => {
 
   test("exposes read-only sessions_radar and session_peek tools in the default local profile", async () => {
     const radarCalls: Array<Record<string, unknown>> = [];
+    const fleetRadarCalls: Array<Record<string, unknown>> = [];
     const briefCalls: Array<Record<string, unknown>> = [];
     const { client } = await connectTestServer(
       {
@@ -3168,6 +3169,69 @@ describe("MCP crew role resolution and whoami summary", () => {
                 headline: "Checking open branches",
                 changedFileCount: 2,
                 hasBlocker: false,
+              },
+            ],
+          };
+        },
+        readSessionFleetRadar: async (input) => {
+          fleetRadarCalls.push(input);
+          return {
+            schema: "scout.session-fleet-radar/v1",
+            scannedAt: 1_700_000_000_000,
+            perMachineLimit: input.limit ?? 8,
+            machines: [
+              {
+                host: "local-box",
+                nodeId: "node-1",
+                local: true,
+                status: "ok",
+                availability: "available",
+                scannedAt: 1_700_000_000_000,
+                returned: 1,
+                totalMatched: 1,
+                truncated: false,
+              },
+            ],
+            waitingOnOperator: [
+              {
+                host: "peer-a",
+                local: false,
+                identity: { nodeId: "node-2", harness: "codex", nativeSessionId: "sess-wait" },
+                links: [],
+                handle: "sess-wait",
+                title: "Deploy",
+                cwd: "/home/dev/api",
+                repoName: "api",
+                branch: "main",
+                activity: {
+                  state: "waiting_for_approval",
+                  lastActivityAt: 1_700_000_000_000,
+                  ageSeconds: 12,
+                  activeTool: "exec_command",
+                },
+                goal: "Deploy API",
+                headline: "Waiting on approval",
+                files: [],
+                changedFileCount: 0,
+                hasBlocker: true,
+                blockers: ["Awaiting approval for exec_command: npm publish"],
+                approval: "Awaiting approval for exec_command: npm publish",
+                parentSessionId: null,
+                subagentId: null,
+                agentNickname: null,
+              },
+            ],
+            workingNow: [],
+            recentlyFinished: [],
+            cantSee: [
+              {
+                host: "peer-b",
+                nodeId: "node-3",
+                local: false,
+                kind: "refused",
+                why: "it has not enrolled this machine",
+                fix: "scout mesh enroll https://peer-b:43110 --tier control",
+                fixOn: "this machine",
               },
             ],
           };
@@ -3278,5 +3342,31 @@ describe("MCP crew role resolution and whoami summary", () => {
     });
     expect(remotePeekResult.isError).not.toBe(true);
     expect(briefCalls[1]).toEqual({ on: "remote-box", ref: "sess-1" });
+
+    const allHostsResult = await client.callTool({
+      name: "sessions_radar",
+      arguments: { allHosts: true, project: ".", activeOnly: true, since: "4h", limit: 6 },
+    });
+    expect(allHostsResult.isError).not.toBe(true);
+    expect(fleetRadarCalls).toEqual([
+      { project: ".", activeOnly: true, maxAgeSeconds: 14_400, limit: 6 },
+    ]);
+    expect(allHostsResult.structuredContent).toMatchObject({
+      schema: "scout.session-fleet-radar/v1",
+      perMachineLimit: 6,
+      waitingOnOperator: [{ host: "peer-a", approval: "Awaiting approval for exec_command: npm publish" }],
+      cantSee: [{ host: "peer-b", why: "it has not enrolled this machine" }],
+    });
+    const fleetText = (allHostsResult.content as Array<{ text?: string }>)[0]?.text ?? "";
+    expect(fleetText).toContain("Waiting on the operator (1):");
+    expect(fleetText).toContain("approval: Awaiting approval for exec_command: npm publish");
+    expect(fleetText).toContain("Can't see (1):");
+    expect(fleetText).toContain("peer-b: it has not enrolled this machine");
+
+    const conflictingResult = await client.callTool({
+      name: "sessions_radar",
+      arguments: { allHosts: true, on: "remote-box" },
+    });
+    expect(conflictingResult.isError).toBe(true);
   });
 });

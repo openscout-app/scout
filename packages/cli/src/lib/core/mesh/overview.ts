@@ -50,7 +50,7 @@ export function startWorkCommand(host: string, projectRoot?: string): string {
 const ASK_CHECK_TIMEOUT_MS = 1_500;
 
 /** The keys this machine trusts, or null when the runtime cannot say. */
-async function loadTrustedPeers(deps: ScoutRecentDeps, timeoutMs: number): Promise<TrustedPeerRecord[] | null> {
+export async function loadTrustedPeers(deps: ScoutRecentDeps, timeoutMs: number): Promise<TrustedPeerRecord[] | null> {
   try {
     const answer = await withinDeadline(timeoutMs, (signal) => recentReader(deps)("/v1/trust/peers", signal)) as { peers?: unknown };
     return Array.isArray(answer?.peers) ? answer.peers as TrustedPeerRecord[] : null;

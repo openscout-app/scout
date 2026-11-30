@@ -1,29 +1,46 @@
 import { basename } from "node:path";
-import type { ObservedSessionActivity, ObservedSessionRadar, ObservedSessionRadarRow } from "@openscout/protocol";
+import type {
+  ObservedSessionActivity,
+  ObservedSessionFleetFinishedGroup,
+  ObservedSessionFleetRadar,
+  ObservedSessionFleetSession,
+  ObservedSessionRadar,
+  ObservedSessionRadarRow,
+} from "@openscout/protocol";
 
+import { renderMeshFix } from "../../lib/core/mesh/overview.ts";
+import { ALL_HOSTS_RADAR_DEFAULT_LIMIT, describePartialRadarSources } from "../../lib/core/mesh/session-brief.ts";
 import { defaultScoutContextDirectory, type ScoutCommandContext } from "../context.ts";
 import { parseRadarCommandOptions } from "../options.ts";
-import { readObservedSessionRadar } from "../runtime-read.ts";
+import {
+  readObservedSessionFleetRadar,
+  readObservedSessionRadar,
+  type ReadObservedSessionFleetRadarOptions,
+  type ReadObservedSessionRadarOptions,
+} from "../runtime-read.ts";
 
 export const RADAR_HELP = `scout radar — live read-only fleet brief of observed sessions
 
 Usage:
-  scout radar [--on <machine>] [--project <path-or-name>] [--active] [--since <dur> | --all] [--limit <n>] [--json]
+  scout radar [--on <machine> | --all-hosts] [--project <path-or-name>] [--active] [--since <dur> | --all] [--limit <n>] [--json]
 
 Options:
   --on <machine>      Read another machine in this mesh (aliases: --host, --machine)
+  --all-hosts         Read every visible mesh machine live in one call (short limit per machine,
+                      grouped into waiting on the operator, working now, recently finished, and can't see)
   --project <value>   Filter by repository path or basename
   --active            Include only active or blocked sessions
   --since <dur>       Recency window for idle sessions (e.g. 30m, 2h, 24h, 7d; default 2h)
   --all               Include all observed sessions without a recency cutoff
-  --limit <n>         Maximum rows to return (1-100, default 25)
-  --json              Emit exact ObservedSessionRadar JSON
+  --limit <n>         Maximum rows per machine (1-100, default 25 single-host or ${ALL_HOSTS_RADAR_DEFAULT_LIMIT} with --all-hosts)
+  --json              Emit exact ObservedSessionRadar (or ObservedSessionFleetRadar) JSON
 
 Default roll call shows working/blocked sessions, live harness processes, and
 sessions touched in the last 2h.
 
 Examples:
   scout radar
+  scout radar --all-hosts
   scout radar --on archie
   scout radar --since 24h
   scout radar --all --limit 50
@@ -67,15 +84,26 @@ function formatRepoBranchCell(row: ObservedSessionRadarRow): string {
   return oneLine(repo ?? row.branch, 34);
 }
 
+function formatAvailabilityNote(radar: ObservedSessionRadar): string {
+  if (radar.availability === "available") return "";
+  if (radar.availability === "partial") {
+    const missing = describePartialRadarSources(radar);
+    return missing.length > 0 ? ` (partial: missing ${missing.join(", ")})` : " (partial)";
+  }
+  return ` (${radar.availability})`;
+}
+
 export function renderObservedSessionRadar(radar: ObservedSessionRadar): string {
   if (radar.sessions.length === 0) {
     if (radar.availability === "not_scanned") {
       return "No observed sessions yet (runtime session cache has not scanned).";
     }
     if (radar.availability === "unavailable") {
-      return `Observed session radar unavailable on ${radar.nodeId}.`;
+      const missing = describePartialRadarSources(radar);
+      const detail = missing.length > 0 ? ` (${missing.join(", ")})` : "";
+      return `Observed session radar unavailable on ${radar.nodeId}${detail}.`;
     }
-    return `No matching observed sessions on ${radar.nodeId}.`;
+    return `No matching observed sessions on ${radar.nodeId}${formatAvailabilityNote(radar)}.`;
   }
 
   const agentCounts = new Map<string, number>();
@@ -121,7 +149,7 @@ export function renderObservedSessionRadar(radar: ObservedSessionRadar): string 
     );
   }
 
-  const availabilityNote = radar.availability !== "available" ? ` (${radar.availability})` : "";
+  const availabilityNote = formatAvailabilityNote(radar);
   if (radar.truncated) {
     lines.push(`… showing ${radar.sessions.length} of ${radar.totalMatched} sessions on ${radar.nodeId}${availabilityNote}`);
   } else {
@@ -131,14 +159,178 @@ export function renderObservedSessionRadar(radar: ObservedSessionRadar): string 
   return lines.join("\n");
 }
 
-export async function runRadarCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
+function formatHostLabel(host: string, local: boolean): string {
+  return local ? `${host} (this machine)` : host;
+}
+
+function formatFleetRepo(session: Pick<ObservedSessionFleetSession, "repoName" | "branch" | "cwd">): string {
+  const repo = session.repoName ?? (session.cwd ? basename(session.cwd) : null);
+  if (!repo && !session.branch) return "-";
+  if (repo && session.branch) return `${repo}@${session.branch}`;
+  return repo ?? session.branch ?? "-";
+}
+
+function formatFleetFiles(session: ObservedSessionFleetSession): string {
+  if (session.files.length > 0) {
+    const shown = session.files.slice(0, 5);
+    const total = Math.max(session.files.length, session.changedFileCount);
+    const extra = total - shown.length;
+    return `${shown.join(", ")}${extra > 0 ? ` (+${extra} more)` : ""}`;
+  }
+  if (session.changedFileCount > 0) {
+    return `${session.changedFileCount} changed file${session.changedFileCount === 1 ? "" : "s"}`;
+  }
+  return "none";
+}
+
+function formatFleetFinishedSummary(session: ObservedSessionFleetSession): string {
+  const age = formatCompactAgeSeconds(session.activity.ageSeconds);
+  const stateTag = session.activity.state === "errored"
+    ? " [errored]"
+    : session.activity.state === "unknown"
+      ? " [unknown]"
+      : "";
+  const detail = session.activity.state === "errored" && session.blockers[0]
+    ? session.blockers[0]
+    : (session.headline ?? session.goal ?? session.title);
+  const tail = detail ? ` — ${oneLine(detail, 110)}` : "";
+  return `${age ? `${age}` : "-"}${stateTag}${tail}`;
+}
+
+function renderFinishedGroup(group: ObservedSessionFleetFinishedGroup): string[] {
+  const lines: string[] = [];
+  if (group.session) {
+    const s = group.session;
+    const repo = formatFleetRepo(s);
+    const repoPart = repo !== "-" ? ` · ${repo}` : "";
+    lines.push(
+      `  ${formatHostLabel(s.host, s.local)} · ${oneLine(s.handle, 36)} (${s.identity.harness})${repoPart} · ${formatFleetFinishedSummary(s)}`,
+    );
+  } else if (group.parent) {
+    const p = group.parent;
+    const repo = formatFleetRepo({ repoName: p.repoName, branch: p.branch, cwd: null });
+    const repoPart = repo !== "-" ? ` · ${repo}` : "";
+    const stateNote = p.state === "unseen" ? "outside scan" : p.state;
+    lines.push(
+      `  ${formatHostLabel(p.host, p.local)} · parent ${oneLine(p.handle, 36)} (${p.harness}, ${stateNote})${repoPart}`,
+    );
+  }
+  for (const sub of group.subagents) {
+    lines.push(
+      `    ↳ ${oneLine(sub.handle, 36)} (${sub.identity.harness}) · ${formatFleetFinishedSummary(sub)}`,
+    );
+  }
+  return lines;
+}
+
+export function renderObservedSessionFleetRadar(fleet: ObservedSessionFleetRadar): string {
+  const sections: string[] = [];
+
+  if (fleet.waitingOnOperator.length === 0) {
+    sections.push("Waiting on the operator: none");
+  } else {
+    const lines = [`Waiting on the operator (${fleet.waitingOnOperator.length}):`];
+    for (const s of fleet.waitingOnOperator) {
+      const repo = formatFleetRepo(s);
+      const age = formatCompactAgeSeconds(s.activity.ageSeconds);
+      const parts = [
+        formatHostLabel(s.host, s.local),
+        `${oneLine(s.handle, 36)} (${s.identity.harness})`,
+        ...(repo !== "-" ? [repo] : []),
+        ...(age ? [age] : []),
+        ...(s.parentSessionId ? [`subagent of ${oneLine(s.parentSessionId, 28)}`] : []),
+      ];
+      lines.push(`  ${parts.join(" · ")}`);
+      lines.push(`    approval: ${oneLine(s.approval ?? s.blockers[0] ?? s.headline ?? "Waiting for operator approval", 180)}`);
+    }
+    sections.push(lines.join("\n"));
+  }
+
+  if (fleet.workingNow.length === 0) {
+    sections.push("Working now: none");
+  } else {
+    const lines = [`Working now (${fleet.workingNow.length}):`];
+    for (const s of fleet.workingNow) {
+      const age = formatCompactAgeSeconds(s.activity.ageSeconds);
+      const parts = [
+        formatHostLabel(s.host, s.local),
+        `${oneLine(s.handle, 36)} (${s.identity.harness})`,
+        ...(age ? [age] : []),
+        ...(s.activity.activeTool ? [`tool ${s.activity.activeTool}`] : []),
+        ...(s.parentSessionId ? [`subagent of ${oneLine(s.parentSessionId, 28)}`] : []),
+      ];
+      lines.push(`  ${parts.join(" · ")}`);
+      lines.push(`    goal:  ${oneLine(s.goal ?? s.headline ?? s.title, 140)}`);
+      lines.push(`    repo:  ${formatFleetRepo(s)}`);
+      lines.push(`    files: ${formatFleetFiles(s)}`);
+    }
+    sections.push(lines.join("\n"));
+  }
+
+  const finishedCount = fleet.recentlyFinished.reduce(
+    (sum, group) => sum + (group.session ? 1 : 0) + group.subagents.length,
+    0,
+  );
+  if (finishedCount === 0) {
+    sections.push("Recently finished: none");
+  } else {
+    const lines = [`Recently finished (${finishedCount}):`];
+    for (const group of fleet.recentlyFinished) {
+      lines.push(...renderFinishedGroup(group));
+    }
+    sections.push(lines.join("\n"));
+  }
+
+  if (fleet.cantSee.length === 0) {
+    sections.push("Can't see: none");
+  } else {
+    const lines = [`Can't see (${fleet.cantSee.length}):`];
+    for (const item of fleet.cantSee) {
+      const fixText = renderMeshFix({ next: item.fix, fixOn: item.fixOn });
+      lines.push(`  ${formatHostLabel(item.host, item.local)}: ${item.why} · fix: ${fixText}`);
+    }
+    sections.push(lines.join("\n"));
+  }
+
+  const machineCount = fleet.machines.length;
+  sections.push(
+    `Scanned ${machineCount} machine${machineCount === 1 ? "" : "s"} live (limit ${fleet.perMachineLimit}/machine).`,
+  );
+
+  return sections.join("\n\n");
+}
+
+export async function runRadarCommand(
+  context: ScoutCommandContext,
+  args: string[],
+  deps: {
+    readRadar?: (ctx: ScoutCommandContext, opts: ReadObservedSessionRadarOptions) => Promise<ObservedSessionRadar>;
+    readFleetRadar?: (ctx: ScoutCommandContext, opts: ReadObservedSessionFleetRadarOptions) => Promise<ObservedSessionFleetRadar>;
+  } = {},
+): Promise<void> {
   if (args.some((arg) => arg === "--help" || arg === "-h")) {
     context.output.writeText(RADAR_HELP);
     return;
   }
 
   const options = parseRadarCommandOptions(args, defaultScoutContextDirectory(context));
-  const radar = await readObservedSessionRadar(context, {
+  if (options.allHosts) {
+    const fleet = await (deps.readFleetRadar ?? readObservedSessionFleetRadar)(context, {
+      project: options.project,
+      activeOnly: options.activeOnly,
+      all: options.all,
+      maxAgeSeconds: options.maxAgeSeconds,
+      limit: options.limit,
+    });
+    if (options.json && context.output.mode !== "json") {
+      context.output.writeText(JSON.stringify(fleet, null, 2));
+      return;
+    }
+    context.output.writeValue(fleet, renderObservedSessionFleetRadar);
+    return;
+  }
+
+  const radar = await (deps.readRadar ?? readObservedSessionRadar)(context, {
     on: options.on,
     project: options.project,
     activeOnly: options.activeOnly,

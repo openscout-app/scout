@@ -1703,6 +1703,7 @@ export function parseMonitorCommandOptions(
 
 export type ScoutRadarCommandOptions = ContextRootOptions & {
   on?: string;
+  allHosts: boolean;
   project?: string;
   activeOnly: boolean;
   all: boolean;
@@ -1772,6 +1773,7 @@ export function parseRadarCommandOptions(
 ): ScoutRadarCommandOptions {
   const parsed = parseContextRootPrefix(args, defaultCurrentDirectory);
   let on: string | undefined;
+  let allHosts = false;
   let rawProject: string | undefined;
   let activeOnly = false;
   let all = false;
@@ -1787,6 +1789,10 @@ export function parseRadarCommandOptions(
     }
     if (current === "--all") {
       all = true;
+      continue;
+    }
+    if (current === "--all-hosts") {
+      allHosts = true;
       continue;
     }
     if (current === "--json") {
@@ -1854,18 +1860,22 @@ export function parseRadarCommandOptions(
     unexpectedArgs("radar", args);
   }
 
+  if (allHosts && on !== undefined) {
+    throw new ScoutCliError("--all-hosts cannot be combined with --on");
+  }
   if (all && maxAgeSeconds !== undefined) {
     throw new ScoutCliError("--all cannot be combined with --since");
   }
 
   const project = rawProject !== undefined
-    ? (on !== undefined ? rawProject : resolveRadarProjectFilter(rawProject, parsed.currentDirectory))
+    ? (on !== undefined || allHosts ? rawProject : resolveRadarProjectFilter(rawProject, parsed.currentDirectory))
     : undefined;
 
   return {
     currentDirectory: parsed.currentDirectory,
     args: parsed.args,
     on,
+    allHosts,
     project,
     activeOnly,
     all,

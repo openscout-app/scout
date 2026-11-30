@@ -1318,13 +1318,16 @@ function projectTranscriptBrief(input: {
     pushBlocker(`Awaiting answer (${q.tool}): ${q.question}`);
   }
   for (const act of pendingApprovalActions) {
-    const detail = act.approvalDescription ?? act.target;
+    const detail = act.target && act.approvalDescription && act.approvalDescription !== act.target
+      ? `${act.target} — ${act.approvalDescription}`
+      : (act.target ?? act.approvalDescription);
     pushBlocker(`Awaiting approval for ${act.tool}${detail ? `: ${detail}` : ""}`);
   }
   if (externalAsk && pendingQuestions.length === 0 && pendingApprovalActions.length === 0) {
     const pending = transcript.attention?.pending;
     if (pending) {
-      pushBlocker(`Awaiting approval for ${pending.tool}${pending.subject ? `: ${pending.subject}` : ""}`);
+      const detail = pending.subject ?? pending.detail;
+      pushBlocker(`Awaiting approval for ${pending.tool}${detail ? `: ${detail}` : ""}`);
     } else {
       pushBlocker(transcript.waitingFor ?? transcript.attention?.reason ?? "Waiting for operator approval");
     }
@@ -1631,6 +1634,31 @@ function isRadarActiveState(state: ObservedSessionActivityState): boolean {
   return state === "working" || state === "waiting_for_approval";
 }
 
+function collectRadarFiles(
+  touchedFiles: readonly ObservedSessionMaterialFile[],
+  dirtyFiles: readonly string[],
+): string[] {
+  const files: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string): void => {
+    if (files.length >= OBSERVED_SESSION_BRIEF_LIMITS.radarFiles) return;
+    const cleaned = redactAndClip(raw, OBSERVED_SESSION_BRIEF_LIMITS.targetChars);
+    if (!cleaned || seen.has(cleaned)) return;
+    seen.add(cleaned);
+    files.push(cleaned);
+  };
+  for (const file of touchedFiles) {
+    if (file.state === "modified") add(file.path);
+  }
+  for (const file of dirtyFiles) {
+    add(file);
+  }
+  for (const file of touchedFiles) {
+    if (file.state !== "modified") add(file.path);
+  }
+  return files;
+}
+
 /** Deterministic, read-only Fleet Session Radar (`GET /v1/observed-sessions/radar`). */
 export function createSessionRadarRead(deps: SessionBriefReadDeps) {
   let active = 0;
@@ -1753,6 +1781,8 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
         };
         let goal: string | null = null;
         let latestIntent: string | null = null;
+        let blockers: string[] = [];
+        let touchedFiles: ObservedSessionMaterialFile[] = [];
         let hasBlocker = false;
 
         if (transcript && !row.identityConflict && row.availability === "available") {
@@ -1769,6 +1799,8 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
             activity = projected.activity;
             goal = projected.goal;
             latestIntent = projected.latestIntent;
+            blockers = projected.blockers;
+            touchedFiles = projected.touchedFiles;
             hasBlocker = projected.blockers.length > 0 || projected.activity.state === "waiting_for_approval";
           } catch {
             // Unreadable or replaced transcript degrades to unknown activity without failing the fleet radar.
@@ -1796,6 +1828,11 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
           latestIntent ?? goal ?? redactedTitle,
           OBSERVED_SESSION_BRIEF_LIMITS.headlineChars,
         );
+        const files = collectRadarFiles(touchedFiles, workspace.dirtyFiles);
+        const rawParent = transcript?.parentSessionId?.trim() || null;
+        const parentSessionId = rawParent && rawParent !== row.identity.nativeSessionId ? rawParent : null;
+        const subagentId = transcript?.subagentId?.trim() || null;
+        const agentNickname = redactAndClip(transcript?.agentNickname, 64);
 
         const radarRow: ObservedSessionRadarRow = {
           identity: row.identity,
@@ -1808,6 +1845,12 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
           headline,
           changedFileCount: workspace.changedCount,
           hasBlocker,
+          goal,
+          blockers,
+          files,
+          ...(parentSessionId ? { parentSessionId } : {}),
+          ...(subagentId ? { subagentId } : {}),
+          ...(agentNickname ? { agentNickname } : {}),
         };
         return radarRow;
       });
@@ -1829,6 +1872,7 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
         nodeId: deps.nodeId,
         scannedAt: inventory.scannedAt,
         availability: inventory.availability,
+        sources: inventory.sources,
         totalMatched: matched.length,
         truncated: inventory.coverage.truncated || candidateTruncated || matched.length > limit,
         sessions: matched.slice(0, limit),
