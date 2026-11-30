@@ -87,6 +87,11 @@ export type ComputerDriveScope = {
   revealDriveToken?: boolean;
 };
 
+/** Who else may use an agent screen: nobody, watchers, or watchers and actors. */
+export type ComputerScreenSharing = "private" | "watch" | "act";
+/** What a second agent asks for on another agent's screen. */
+export type ComputerScreenJoinRole = "watch" | "act";
+
 /** A lease, and the drive token for it when the lease was begun through the runtime by another process. */
 export type ComputerLeaseRef = { leaseId?: string; driveToken?: string };
 /** The agent screen of a runtime lease. screenId is needed only by a process that did not open the screen itself. */
@@ -359,6 +364,13 @@ export interface ScoutComputerClient {
     attentionApproval?: string;
     showSupervisionLabel?: boolean;
     pointerControl?: boolean;
+    /**
+     * Join another agent's screen instead of opening one: the screen's id and
+     * the role, both or neither. Needs a scoped lease whose targets name
+     * agent-screen, with the read tier to watch and the act tier to act.
+     */
+    joinScreen?: string;
+    joinRole?: ComputerScreenJoinRole;
   } & ComputerDriveScope): Promise<ComputerReceipt>;
   driveRelease(options: { leaseId: string; outcome?: "done" | "failed" | "cancelled" | string; summary?: string; driveToken?: string }): Promise<ComputerReceipt>;
   driveNote(options: { line: string } & ComputerLeaseRef): Promise<ComputerReceipt>;
@@ -367,7 +379,9 @@ export interface ScoutComputerClient {
    * Under a runtime lease, `apps` (or `bundleId`) names up to four apps whose open windows move to
    * the agent's own screen; they go back when the run ends. Each must be named on the lease.
    */
-  layerOpen(options?: ComputerLayerOpenOptions & ComputerLayerRef & { apps?: string[] }): Promise<ComputerReceipt>;
+  layerOpen(options?: ComputerLayerOpenOptions & ComputerLayerRef & { apps?: string[]; sharing?: ComputerScreenSharing }): Promise<ComputerReceipt>;
+  /** Changes who else may use the agent screen this lease opened. Only under a runtime lease, and only for the opener. */
+  layerShare(options: { sharing: ComputerScreenSharing } & ComputerLayerRef): Promise<ComputerReceipt>;
   /** Moves the named apps' open windows onto the lease's agent screen. Only under a runtime lease. */
   layerPlace(options: { apps: string[] } & ComputerLayerRef): Promise<ComputerReceipt>;
   layerClose(options?: ComputerLayerRef): Promise<ComputerReceipt>;
@@ -894,6 +908,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
   function endRuntimeLease(leaseId: string, code: string, detail: string, released = false): void {
     runtimeDriveTokens.delete(leaseId);
     runtimeScreens.delete(leaseId);
+    pendingJoins.delete(leaseId);
     endedRuntimeLeases.delete(leaseId);
     endedRuntimeLeases.set(leaseId, { code, detail });
     if (endedRuntimeLeases.size > ENDED_LEASES_KEPT) endedRuntimeLeases.delete(endedRuntimeLeases.keys().next().value!);
@@ -1032,8 +1047,39 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     return runtimeReceipt(action, answer, leaseId);
   }
 
-  // The agent screen each runtime lease opened from this process.
+  // The agent screen each runtime lease opened from this process, or joined.
   const runtimeScreens = new Map<string, string>();
+  // Leases begun here with a join the operator has not answered yet. The
+  // screen is remembered for the lease only once the host says the join is active.
+  const pendingJoins = new Set<string>();
+
+  const SCREEN_SHARING_LEVELS: readonly string[] = ["private", "watch", "act"];
+  const SHARED_SCREEN_METHOD = "screen.share";
+  const NEEDS_SCOPED_LEASE = "works only under a scoped lease. Begin one with drive begin, with targets that name agent-screen.";
+
+  /** The screen a lease joined, read from an answer that says the join is active. */
+  function rememberJoinedScreen(leaseId: string, said: { screenId?: unknown; joinRole?: unknown } | null | undefined): void {
+    if (typeof said?.screenId !== "string" || !said.screenId || (said.joinRole !== "watch" && said.joinRole !== "act")) return;
+    runtimeScreens.set(leaseId, said.screenId);
+    pendingJoins.delete(leaseId);
+  }
+
+  /** Reads drive status through the runtime; a join that was pending and is now active gets its screen remembered. */
+  async function runtimeDriveStatus(): Promise<{ state: string; leases: ComputerDriveLeaseSummary[] } | null> {
+    if (!runtimeRequest || !(await runtimeCan("drive.status"))) return null;
+    const answer = await runtimeRequest("GET", "/drive/status").catch(() => null);
+    const body = answer?.status === 200 ? answer.body as { state?: unknown; leases?: unknown } | null : null;
+    if (!body || !Array.isArray(body.leases)) return null;
+    for (const lease of body.leases as Array<{ leaseId?: unknown; screenId?: unknown; joinRole?: unknown } | null>) {
+      if (typeof lease?.leaseId === "string" && pendingJoins.has(lease.leaseId)) rememberJoinedScreen(lease.leaseId, lease);
+    }
+    return { state: typeof body.state === "string" ? body.state : "idle", leases: body.leases as ComputerDriveLeaseSummary[] };
+  }
+
+  /** Before a screen call that needs the id: a join still pending here may have been accepted since. */
+  async function settleJoin(leaseId: string, passed: string | undefined): Promise<void> {
+    if (!passed?.trim() && pendingJoins.has(leaseId)) await runtimeDriveStatus();
+  }
 
   /** The screen id for a leased screen call: passed, or the one this process opened under the lease. */
   function leasedScreen(action: string, leaseId: string, passed: string | undefined): { screenId: string } | { receipt: ComputerReceipt } {
@@ -1041,7 +1087,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     if (screenId) return { screenId };
     return {
       receipt: incomplete(action, leaseId,
-        "this process has not opened an agent screen under the lease. Open one with layer open, or pass the screenId that layer open returned."),
+        "this process has not opened or joined an agent screen under the lease. Open one with layer open, or pass the screenId that layer open returned."),
     };
   }
 
@@ -1175,19 +1221,31 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     },
 
     async driveStatus() {
-      if (runtimeRequest && await runtimeCan("drive.status")) {
-        const answer = await runtimeRequest("GET", "/drive/status").catch(() => null);
-        const body = answer?.status === 200 ? answer.body as { state?: unknown; leases?: unknown } | null : null;
-        if (body && Array.isArray(body.leases)) {
-          return { connected: true, state: typeof body.state === "string" ? body.state : "idle", leases: body.leases as ComputerDriveLeaseSummary[] };
-        }
-      }
+      const viaRuntime = await runtimeDriveStatus();
+      if (viaRuntime) return { connected: true, ...viaRuntime };
       return readDriveStatus();
     },
 
     async driveBegin(opts): Promise<ComputerReceipt> {
       const at = Date.now();
       const scoped = Boolean(opts.targets?.length);
+      const joinScreen = opts.joinScreen?.trim() || undefined;
+      const joinRole = opts.joinRole;
+      const joining = joinScreen !== undefined || joinRole !== undefined;
+      if (joining) {
+        const refuse = (error: string, code: string): ComputerReceipt =>
+          ({ source: "scout-computer", ok: false, action: "drive_begin", error: `${error} No lease was begun. (${code})`, data: { code }, at });
+        if (!joinScreen || (joinRole !== "watch" && joinRole !== "act")) {
+          return refuse("Joining an agent screen takes joinScreen (the screen id) and joinRole (watch or act) together.", "invalid_params");
+        }
+        // A join is never begun on the older path: that path has no screens to share.
+        if (!scoped || !runtimeRequest || !(await runtimeCan("drive.begin"))) {
+          return refuse(`Joining an agent screen ${NEEDS_SCOPED_LEASE}`, "scoped_lease_required");
+        }
+        if (!(await runtimeCan(SHARED_SCREEN_METHOD))) {
+          return refuse("This host's Scout Computer does not serve shared agent screens, and a join is never run another way.", "host_agent_unsupported");
+        }
+      }
       if (scoped && runtimeRequest && await runtimeCan("drive.begin")) {
         // The runtime begins the lease on its own connection and keeps the secret.
         const answer = await runtimeRequest("POST", "/drive/begin", {
@@ -1200,6 +1258,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
           targets: opts.targets,
           tiers: opts.tiers?.length ? opts.tiers : ["read"],
           screen: opts.screen ?? "agent",
+          ...(joinScreen && joinRole ? { joinScreen, joinRole } : {}),
         }).catch(() => null);
         const body = answer?.status === 200 ? answer.body as { leaseId?: unknown; consent?: unknown; driveToken?: unknown } | null : null;
         const leaseId = typeof body?.leaseId === "string" ? body.leaseId : undefined;
@@ -1210,6 +1269,11 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
           lastRuntimeLeaseId = leaseId;
           endedWithoutSuccessor = undefined;
           const pending = body?.consent === "pending";
+          if (joinScreen) {
+            // Remembered for the lease only when the host says the join is active.
+            if (pending) pendingJoins.add(leaseId);
+            else rememberJoinedScreen(leaseId, shown as { screenId?: unknown; joinRole?: unknown });
+          }
           receipt.data = {
             ...shown,
             // Only for a caller that must hand the token to another process.
@@ -1371,6 +1435,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         return { active: false, handoff: { via: "runtime", leaseId: receipt.leaseId, error: receipt.error, code: data.code } };
       };
       if (gate.use === "refuse") return said(gate.receipt);
+      await settleJoin(gate.leaseId, opts.screenId);
       const screen = leasedScreen("layer_status", gate.leaseId, opts.screenId);
       if ("receipt" in screen) {
         // No screen opened here and none named: for this process there is none.
@@ -1398,12 +1463,34 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       return underLease("layer_place", "screen.place", "/screen/place", gate.leaseId, { apps, ...(screenId ? { screenId } : {}) });
     },
 
-    async layerOpen(opts: ComputerLayerOpenOptions & ComputerLayerRef & { apps?: string[] } = {}): Promise<ComputerReceipt> {
+    async layerShare(opts): Promise<ComputerReceipt> {
+      rememberDriveToken(opts);
+      const gate = await leaseGate("layer_share", opts.leaseId);
+      if (gate.use === "refuse") return gate.receipt;
+      if (gate.use === "older") {
+        return { source: "scout-computer", ok: false, action: "layer_share", at: Date.now(), error: `layer share ${NEEDS_SCOPED_LEASE}` };
+      }
+      if (!SCREEN_SHARING_LEVELS.includes(opts.sharing)) return incomplete("layer_share", gate.leaseId, "pass sharing: private, watch or act.");
+      const screenId = opts.screenId?.trim() || runtimeScreens.get(gate.leaseId);
+      return underLease("layer_share", SHARED_SCREEN_METHOD, "/screen/share", gate.leaseId, { sharing: opts.sharing, ...(screenId ? { screenId } : {}) });
+    },
+
+    async layerOpen(opts: ComputerLayerOpenOptions & ComputerLayerRef & { apps?: string[]; sharing?: ComputerScreenSharing } = {}): Promise<ComputerReceipt> {
       const at = Date.now();
       rememberDriveToken(opts);
       const gate = await leaseGate("layer_open", opts.leaseId);
       if (gate.use === "refuse") return gate.receipt;
+      if (gate.use === "older" && opts.sharing !== undefined) {
+        return { source: "scout-computer", ok: false, action: "layer_open", at, error: `layer open with sharing ${NEEDS_SCOPED_LEASE} Nothing was opened.` };
+      }
       if (gate.use === "runtime") {
+        if (opts.sharing !== undefined && !SCREEN_SHARING_LEVELS.includes(opts.sharing)) {
+          return incomplete("layer_open", gate.leaseId, "sharing is private, watch or act.");
+        }
+        if (opts.sharing !== undefined && opts.sharing !== "private" && !(await runtimeCan(SHARED_SCREEN_METHOD))) {
+          return refusedUnderLease("layer_open", gate.leaseId, "host_agent_unsupported",
+            `This host's Scout Computer does not serve shared agent screens, so a screen cannot be opened for ${opts.sharing}.`);
+        }
         if (opts.pid !== undefined || opts.windowId !== undefined || opts.windowTitle) {
           return incomplete("layer_open", gate.leaseId,
             "under a lease an app is named by bundle id and all its open windows move. Pass apps (or bundleId); leave pid, windowId and windowTitle out.");
@@ -1418,6 +1505,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
           ...(opts.width !== undefined ? { width: opts.width, height: opts.height } : {}),
           ...(opts.pip !== undefined ? { pip: opts.pip } : {}),
           ...(apps.length ? { apps } : {}),
+          ...(opts.sharing !== undefined ? { sharing: opts.sharing } : {}),
         });
         const screenId = receipt.ok ? (receipt.data as { screenId?: unknown }).screenId : undefined;
         if (typeof screenId === "string" && screenId) runtimeScreens.set(gate.leaseId, screenId);
@@ -1542,6 +1630,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       const gate = await leaseGate("layer_close", opts.leaseId);
       if (gate.use === "refuse") return gate.receipt;
       if (gate.use === "runtime") {
+        await settleJoin(gate.leaseId, opts.screenId);
         const screen = leasedScreen("layer_close", gate.leaseId, opts.screenId);
         if ("receipt" in screen) return screen.receipt;
         const receipt = await underLease("layer_close", "screen.close", "/screen/close", gate.leaseId, { screenId: screen.screenId });
@@ -1645,6 +1734,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       const gate = await leaseGate("layer_pip", opts.leaseId);
       if (gate.use === "refuse") return gate.receipt;
       if (gate.use === "runtime") {
+        await settleJoin(gate.leaseId, opts.screenId);
         const screen = leasedScreen("layer_pip", gate.leaseId, opts.screenId);
         if ("receipt" in screen) return screen.receipt;
         return underLease("layer_pip", "screen.pip", "/screen/pip", gate.leaseId, { screenId: screen.screenId });

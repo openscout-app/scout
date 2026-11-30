@@ -569,3 +569,195 @@ test("agent screen tools: another process needs the token and the screen id; a s
   expect(place.error).toContain("only under a scoped lease");
   expect(plain.sent()).toEqual([]);
 });
+
+const withSharing = { status: 200, body: { reachable: true, leased: true, methods: [...LEASED, ...SCREEN, "screen.share"] } };
+const JOINED = "screen-9";
+
+test("layer open takes a sharing level and layer share changes it, both through the runtime with the lease and token", async () => {
+  const members = [{ name: "tester", role: "opener" }];
+  const h = harness({
+    capabilities: withSharing,
+    routes: {
+      "/drive/begin": begun("active"),
+      "/screen/open": (body) => ({ status: 200, body: { status: "open", screenId: "screen-1", sharing: body.sharing ?? "private", members, leaseId: LEASE } }),
+      "/screen/share": (body) => ({ status: 200, body: { status: "shared", screenId: "screen-1", sharing: body.sharing, members, leaseId: LEASE } }),
+    },
+  });
+  await h.client.driveBegin({ task: "t", targets: ["agent-screen"], tiers: ["read", "act"] });
+  expect(await h.client.layerOpen({ sharing: "watch" })).toMatchObject({ ok: true, leaseId: LEASE, data: { screenId: "screen-1", sharing: "watch", members } });
+  expect(await h.client.layerShare({ sharing: "act" })).toMatchObject({ ok: true, action: "layer_share", leaseId: LEASE, data: { status: "shared", sharing: "act", members } });
+  expect(await h.client.layerShare({ sharing: "private", screenId: " screen-7 ", leaseId: LEASE })).toMatchObject({ ok: true, data: { sharing: "private" } });
+  const lease = { leaseId: LEASE, driveToken: TOKEN };
+  expect(h.sent().slice(1)).toEqual([
+    { method: "POST", path: "/screen/open", body: { sharing: "watch", ...lease } },
+    { method: "POST", path: "/screen/share", body: { sharing: "act", screenId: "screen-1", ...lease } },
+    { method: "POST", path: "/screen/share", body: { sharing: "private", screenId: "screen-7", ...lease } },
+  ]);
+  // A level outside the three words is refused here, before the runtime is asked.
+  const before = h.sent().length;
+  for (const receipt of [await h.client.layerShare({ sharing: "everyone" as never }), await h.client.layerShare({} as never), await h.client.layerOpen({ sharing: "public" as never })]) {
+    expect(receipt).toMatchObject({ ok: false, leaseId: LEASE, data: { code: "invalid_params", via: "runtime" } });
+    expect(receipt.error).toContain("private, watch or act");
+  }
+  expect(h.sent()).toHaveLength(before);
+  expect(h.spawned).toEqual([]);
+  expect(h.direct).toEqual([]);
+});
+
+test("a join at drive begin goes through the runtime, and the joined screen is remembered for the lease once the join is active", async () => {
+  const h = harness({
+    capabilities: withSharing,
+    routes: { "/drive/begin": (body) => ({ ...begun("active")(body)!, body: { ...(begun("active")(body)!.body as object), screenId: JOINED, joinRole: body.joinRole } }) },
+  });
+  const receipt = await h.client.driveBegin({ task: "Watch", agent: "second", targets: ["agent-screen"], tiers: ["read"], joinScreen: ` ${JOINED} `, joinRole: "watch" });
+  expect(receipt).toMatchObject({ ok: true, leaseId: LEASE, data: { consent: "active", screenId: JOINED, joinRole: "watch" } });
+  expect(JSON.stringify(receipt)).not.toContain(TOKEN);
+  expect(h.sent()[0]).toEqual({ method: "POST", path: "/drive/begin", body: { task: "Watch", agent: "second", targets: ["agent-screen"], tiers: ["read"], screen: "agent", joinScreen: JOINED, joinRole: "watch" } });
+  // The layer tools use the joined screen without being told its id, as they do for a screen opened here.
+  expect(await h.client.layerStatus()).toMatchObject({ active: true, handoff: { via: "runtime" } });
+  expect(await h.client.layerSnapshot()).toMatchObject({ ok: true });
+  expect(await h.client.layerPip()).toMatchObject({ ok: true });
+  const lease = { leaseId: LEASE, driveToken: TOKEN };
+  expect(h.sent().slice(1)).toEqual([
+    { method: "POST", path: "/screen/status", body: { screenId: JOINED, ...lease } },
+    { method: "POST", path: "/screen/snapshot", body: { screenId: JOINED, ...lease } },
+    { method: "POST", path: "/screen/pip", body: { screenId: JOINED, ...lease } },
+  ]);
+  // What the host refuses a member, it refuses: the answer is passed on and nothing else is tried.
+  const refusing = harness({
+    capabilities: withSharing,
+    routes: {
+      "/drive/begin": (body) => ({ status: 200, body: { ...(begun("active")(body)!.body as object), screenId: JOINED, joinRole: "watch" } }),
+      "/screen/close": () => ({ status: 403, body: { error: "not_opener", detail: "Only the lease that opened the screen may close it." } }),
+      "/screen/share": () => ({ status: 403, body: { error: "not_opener", detail: "Only the lease that opened the screen may share it." } }),
+    },
+  });
+  await refusing.client.driveBegin({ task: "Watch", targets: ["agent-screen"], joinScreen: JOINED, joinRole: "watch" });
+  for (const refused of [await refusing.client.layerClose(), await refusing.client.layerShare({ sharing: "act" })]) {
+    expect(refused).toMatchObject({ ok: false, leaseId: LEASE, data: { code: "not_opener", status: 403, via: "runtime" } });
+  }
+  // Still a member: the refusal did not make this process forget the screen.
+  expect(await refusing.client.layerPip()).toMatchObject({ ok: true });
+  expect([...h.spawned, ...refusing.spawned]).toEqual([]);
+  expect([...h.direct, ...refusing.direct]).toEqual([]);
+});
+
+test("a pending join remembers no screen until drive status shows the join active", async () => {
+  let accepted = false;
+  const h = harness({
+    capabilities: withSharing,
+    routes: {
+      // Even if a pending answer named a screen, it is not used until the join is active.
+      "/drive/begin": (body) => ({ status: 200, body: { ...(begun("pending")(body)!.body as object), screenId: JOINED, joinRole: "act" } }),
+      "/drive/status": () => ({ status: 200, body: { connected: true, state: "driving", leases: [
+        { leaseId: "drive_other_00000001", status: "driving", held: false, screenId: "screen-other", joinRole: "watch" },
+        accepted ? { leaseId: LEASE, status: "driving", consent: "active", held: true, screenId: JOINED, joinRole: "act" } : { leaseId: LEASE, status: "pending", consent: "pending", held: true },
+      ] } }),
+    },
+  });
+  const receipt = await h.client.driveBegin({ task: "Help", targets: ["agent-screen", "com.apple.Safari"], tiers: ["read", "act"], joinScreen: JOINED, joinRole: "act" });
+  expect(receipt).toMatchObject({ ok: true, data: { consent: "pending", next: DRIVE_CONSENT_PENDING_NEXT } });
+  // Still pending: a call that needs the screen id asks drive status, finds no join, and is refused here.
+  const early = await h.client.layerPip();
+  expect(early).toMatchObject({ ok: false, data: { code: "invalid_params" } });
+  expect(h.sent().map((entry) => entry.path)).toEqual(["/drive/begin"]);
+  // The operator accepts. Drive status shows it, and the screen is remembered from then on.
+  accepted = true;
+  expect((await h.client.driveStatus()).leases).toHaveLength(2);
+  const statusCalls = h.runtime.filter((entry) => entry.path === "/drive/status").length;
+  expect(await h.client.layerPip()).toMatchObject({ ok: true });
+  expect(await h.client.layerPlace({ apps: ["com.apple.Safari"] })).toMatchObject({ ok: true });
+  // Settled: no more status reads are made for it.
+  expect(h.runtime.filter((entry) => entry.path === "/drive/status")).toHaveLength(statusCalls);
+  const lease = { leaseId: LEASE, driveToken: TOKEN };
+  expect(h.sent().slice(1)).toEqual([
+    { method: "POST", path: "/screen/pip", body: { screenId: JOINED, ...lease } },
+    { method: "POST", path: "/screen/place", body: { apps: ["com.apple.Safari"], screenId: JOINED, ...lease } },
+  ]);
+
+  // Without an explicit drive status, the first call that needs the screen id finds the accepted join itself.
+  let later = false;
+  const quiet = harness({
+    capabilities: withSharing,
+    routes: {
+      "/drive/begin": begun("pending"),
+      "/drive/status": () => ({ status: 200, body: { connected: true, state: "driving", leases: later ? [{ leaseId: LEASE, status: "driving", consent: "active", held: true, screenId: JOINED, joinRole: "watch" }] : [] } }),
+    },
+  });
+  await quiet.client.driveBegin({ task: "Watch", targets: ["agent-screen"], joinScreen: JOINED, joinRole: "watch" });
+  later = true;
+  expect(await quiet.client.layerStatus()).toMatchObject({ active: true });
+  expect(quiet.sent().at(-1)).toEqual({ method: "POST", path: "/screen/status", body: { screenId: JOINED, ...lease } });
+});
+
+test("a join that is not whole is refused before anything is asked, and no lease is begun", async () => {
+  const h = harness({ capabilities: withSharing, routes: { "/drive/begin": begun("active") } });
+  const base = { task: "t", targets: ["agent-screen"], tiers: ["read" as const] };
+  for (const receipt of [
+    await h.client.driveBegin({ ...base, joinScreen: JOINED }),
+    await h.client.driveBegin({ ...base, joinRole: "watch" }),
+    await h.client.driveBegin({ ...base, joinScreen: "  ", joinRole: "act" }),
+    await h.client.driveBegin({ ...base, joinScreen: JOINED, joinRole: "opener" as never }),
+  ]) {
+    expect(receipt).toMatchObject({ ok: false, action: "drive_begin", data: { code: "invalid_params" } });
+    expect(receipt.error).toContain("together");
+    expect(receipt.leaseId).toBeUndefined();
+  }
+  expect(h.runtime).toEqual([]);
+  expect(h.direct).toEqual([]);
+  expect(h.spawned).toEqual([]);
+});
+
+test("a host that does not serve screen.share: a join, a share and a shared open are refused under the lease, never run another way", async () => {
+  const h = harness({ capabilities: withScreen, routes: { "/drive/begin": begun("active") } });
+  const join = await h.client.driveBegin({ task: "t", targets: ["agent-screen"], tiers: ["read"], joinScreen: JOINED, joinRole: "watch" });
+  expect(join).toMatchObject({ ok: false, action: "drive_begin", data: { code: "host_agent_unsupported" } });
+  expect(join.error).toContain("No lease was begun");
+  expect(h.sent()).toEqual([]);
+
+  await h.client.driveBegin({ task: "t", targets: ["agent-screen"], tiers: ["read", "act"] });
+  for (const receipt of [await h.client.layerShare({ sharing: "watch" }), await h.client.layerOpen({ sharing: "watch" }), await h.client.layerOpen({ sharing: "act", apps: ["com.apple.Safari"] })]) {
+    expect(receipt).toMatchObject({ ok: false, leaseId: LEASE, data: { code: "host_agent_unsupported", via: "runtime" } });
+    expect(receipt.error).toContain("Nothing was run");
+  }
+  expect(h.sent().map((entry) => entry.path)).toEqual(["/drive/begin"]);
+  // Private is what such a host opens anyway.
+  expect(await h.client.layerOpen({ sharing: "private" })).toMatchObject({ ok: true });
+  expect(h.sent().at(-1)).toEqual({ method: "POST", path: "/screen/open", body: { sharing: "private", leaseId: LEASE, driveToken: TOKEN } });
+  expect(h.spawned).toEqual([]);
+  expect(h.direct).toEqual([]);
+});
+
+test("with no runtime lease, sharing, layer share and a join are refused: they need a scoped lease", async () => {
+  // A host with shared screens, but nothing begun here: the older path, where there is nothing to share.
+  const plain = harness({ capabilities: withSharing });
+  const share = await plain.client.layerShare({ sharing: "watch" });
+  const open = await plain.client.layerOpen({ sharing: "watch", bundleId: "com.apple.Safari" });
+  const privately = await plain.client.layerOpen({ sharing: "private" });
+  // A begin with no targets is the older kind of lease; a join is never begun that way.
+  const unscoped = await plain.client.driveBegin({ task: "t", joinScreen: JOINED, joinRole: "watch" });
+  for (const receipt of [share, open, privately, unscoped]) {
+    expect(receipt.ok).toBe(false);
+    expect(receipt.error).toContain("only under a scoped lease");
+  }
+  expect(unscoped).toMatchObject({ action: "drive_begin", data: { code: "scoped_lease_required" } });
+  expect(plain.sent()).toEqual([]);
+  expect(plain.direct).toEqual([]);
+  expect(plain.spawned).toEqual([]);
+
+  // After an older-path begin the same holds: that lease is not a scoped one.
+  await plain.client.driveBegin({ task: "t" });
+  expect((await plain.client.layerShare({ sharing: "act" })).error).toContain("only under a scoped lease");
+  expect((await plain.client.layerOpen({ sharing: "act" })).error).toContain("only under a scoped lease");
+  expect(plain.sent()).toEqual([]);
+  expect(plain.spawned).toEqual([]);
+
+  // No runtime, or a host with no scoped leases at all: a join is refused the same way, and the agent is not asked directly.
+  for (const capabilities of [null, { status: 200, body: { reachable: true, leased: false, methods: ["drive.begin"] } }]) {
+    const old = harness({ capabilities });
+    const refused = await old.client.driveBegin({ task: "t", targets: ["agent-screen"], joinScreen: JOINED, joinRole: "act" });
+    expect(refused).toMatchObject({ ok: false, data: { code: "scoped_lease_required" } });
+    expect(old.direct).toEqual([]);
+    expect(old.sent()).toEqual([]);
+  }
+});

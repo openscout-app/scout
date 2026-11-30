@@ -69,6 +69,10 @@ function stubClient(): { client: ScoutComputerClient; calls: Array<{ method: str
       calls.push({ method: "layerPlace", args });
       return { source: "scout-computer", ok: true, action: "layer_place", data: { count: 1 }, at: 1000 };
     },
+    async layerShare(args) {
+      calls.push({ method: "layerShare", args });
+      return { source: "scout-computer", ok: true, action: "layer_share", data: { status: "shared", sharing: args.sharing }, at: 1000 };
+    },
     async layerPip(args) {
       calls.push({ method: "layerPip", args });
       return { source: "scout-computer", ok: true, action: "layer_pip", data: { active: true }, at: 1000 };
@@ -288,6 +292,63 @@ describe("scout computer CLI", () => {
     await runComputerCommand(help.context, ["help"], client);
     expect(help.lines[0]).toContain("--screen-id <id>");
     expect(help.lines[0]).toContain("go back when the run ends");
+  });
+
+  test("drive begin passes --join-screen and --join-role together, and only with --targets", async () => {
+    const { client, calls } = stubClient();
+    const run = makeContext("plain");
+    await runComputerCommand(run.context, ["drive", "begin", "--task", "Watch", "--targets", "agent-screen", "--tiers", "read", "--join-screen", "screen-9", "--join-role", "watch"], client);
+    expect(calls.at(-1)).toMatchObject({ method: "driveBegin", args: { task: "Watch", targets: ["agent-screen"], tiers: ["read"], joinScreen: "screen-9", joinRole: "watch", revealDriveToken: true } });
+    await runComputerCommand(run.context, ["drive", "begin", "--task", "Help", "--targets", "agent-screen,com.apple.Safari", "--tiers", "read,act", "--join-screen=screen-9", "--join-role=act"], client);
+    expect(calls.at(-1)).toMatchObject({ method: "driveBegin", args: { joinScreen: "screen-9", joinRole: "act" } });
+    // A begin with no join passes neither field.
+    await runComputerCommand(run.context, ["drive", "begin", "--task", "t", "--targets", "agent-screen"], client);
+    expect(Object.keys((calls.at(-1)!.args as object))).not.toContain("joinScreen");
+    expect(Object.keys((calls.at(-1)!.args as object))).not.toContain("joinRole");
+    const before = calls.length;
+    const refused: Array<[string[], string]> = [
+      [["--targets", "agent-screen", "--join-screen", "screen-9"], "go together"],
+      [["--targets", "agent-screen", "--join-role", "watch"], "go together"],
+      [["--targets", "agent-screen", "--join-screen", "screen-9", "--join-role", "opener"], "watch or act"],
+      [["--targets", "agent-screen", "--join-screen", "screen-9", "--join-role", "private"], "watch or act"],
+      [["--join-screen", "screen-9", "--join-role", "watch"], "scoped lease"],
+    ];
+    for (const [flags, said] of refused) {
+      await expect(runComputerCommand(run.context, ["drive", "begin", "--task", "t", ...flags], client), flags.join(" ")).rejects.toThrow(said);
+    }
+    expect(calls).toHaveLength(before);
+  });
+
+  test("layer open takes --sharing and layer share changes it, both only with --lease-id", async () => {
+    const { client, calls } = stubClient();
+    const run = makeContext("plain");
+    const lease = ["--lease-id", "lease-3", "--drive-token", "tok"];
+    await runComputerCommand(run.context, ["layer", "open", "--sharing", "watch", ...lease], client);
+    expect(calls.at(-1)).toMatchObject({ method: "layerOpen", args: { sharing: "watch", leaseId: "lease-3", driveToken: "tok" } });
+    await runComputerCommand(run.context, ["layer", "open", ...lease], client);
+    expect(Object.keys((calls.at(-1)!.args as object))).not.toContain("sharing");
+    for (const sharing of ["private", "watch", "act"]) {
+      await runComputerCommand(run.context, ["layer", "share", "--sharing", sharing, ...lease, "--screen-id", "screen-1"], client);
+      expect(calls.at(-1)).toEqual({ method: "layerShare", args: { sharing, leaseId: "lease-3", driveToken: "tok", screenId: "screen-1" } });
+    }
+    expect(run.lines.at(-1)).toContain("layer_share: ok");
+    const before = calls.length;
+    const refused: Array<[string[], string]> = [
+      [["layer", "share", ...lease], "--sharing private|watch|act"],
+      [["layer", "share", "--sharing", "everyone", ...lease], "private, watch or act"],
+      [["layer", "open", "--sharing", "public", ...lease], "private, watch or act"],
+      [["layer", "share", "--sharing", "watch"], "--lease-id"],
+      [["layer", "open", "--sharing", "watch"], "--lease-id"],
+      [["layer", "close", "--sharing", "watch", ...lease], "layer open or layer share"],
+    ];
+    for (const [args, said] of refused) await expect(runComputerCommand(run.context, args, client), args.join(" ")).rejects.toThrow(said);
+    expect(calls).toHaveLength(before);
+    const help = makeContext("plain");
+    await runComputerCommand(help.context, ["help"], client);
+    for (const phrase of ["--join-screen <id> --join-role watch|act", "layer share --sharing private|watch|act", "A watcher sees everything on the screen", "Joining gives no app"]) {
+      expect(help.lines[0], phrase).toContain(phrase);
+    }
+    expect(help.lines[0]).not.toMatch(/broker|\bMac\b|pilot|coming soon/i);
   });
 
   test("read commands pass --lease-id through", async () => {

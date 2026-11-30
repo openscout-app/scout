@@ -247,6 +247,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/host-agent/computer/screen/snapshot": "local",
   "POST /v1/host-agent/computer/screen/pip": "local",
   "POST /v1/host-agent/computer/screen/place": "local",
+  "POST /v1/host-agent/computer/screen/share": "local",
   "POST /v1/host-agent/computer/screen/record/start": "local",
   "POST /v1/host-agent/computer/screen/record/stop": "local",
   "GET /v1/observed-sessions": "local",

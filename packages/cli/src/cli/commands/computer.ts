@@ -9,10 +9,12 @@ Usage:
   scout computer status [--json]
   scout computer drive status [--json]
   scout computer drive begin --task <text> [--agent <name>] [--mode background|attention] [--pointer-control]
-                             [--targets <id,id,...>] [--tiers read|act|read,act] [--screen agent|live] [--json]
+                             [--targets <id,id,...>] [--tiers read|act|read,act] [--screen agent|live]
+                             [--join-screen <id> --join-role watch|act] [--json]
   scout computer drive note <line> [--lease-id <id> [--drive-token <token>]] [--json]
   scout computer drive release --lease-id <id> [--drive-token <token>] [--outcome done|failed|cancelled] [--summary <text>] [--json]
-  scout computer layer open [--bundle-id <id> | --pid <n>] [--window-id <n>] [--window-title <text>] [--width <n> --height <n>] [--no-pip] [--lease-id <id> [--drive-token <token>] [--apps <id,id,...>]] [--json]
+  scout computer layer open [--bundle-id <id> | --pid <n>] [--window-id <n>] [--window-title <text>] [--width <n> --height <n>] [--no-pip] [--lease-id <id> [--drive-token <token>] [--apps <id,id,...>] [--sharing private|watch|act]] [--json]
+  scout computer layer share --sharing private|watch|act --lease-id <id> [--drive-token <token>] [--screen-id <id>] [--json]
   scout computer layer place --apps <id,id,...> --lease-id <id> [--drive-token <token>] [--screen-id <id>] [--json]
   scout computer layer status [--lease-id <id> [--drive-token <token>] [--screen-id <id>]] [--json]
   scout computer layer snapshot [--window-id <n>] [--full] [--output <path>] [--lease-id <id> [--drive-token <token>] [--screen-id <id>]] [--json]
@@ -54,7 +56,19 @@ layer open --apps (or --bundle-id) and layer place --apps name up to 4 apps by
 bundle id, each named on the lease: all the open windows of those apps move to
 the agent's own screen, and they go back when the run ends. --pid, --window-id
 and --window-title are not taken there. layer open prints the screenId; layer
-status, pip and close need --screen-id <id> with --lease-id.`;
+status, pip and close need --screen-id <id> with --lease-id.
+
+layer open --sharing says who else may use the screen: private (the default),
+watch (other agents may watch) or act (other agents may watch or act).
+layer share changes the level later; only the lease that opened the screen may.
+Lowering it removes or demotes the agents that joined, and their windows go back.
+A second agent joins with drive begin --join-screen <screenId> --join-role
+watch|act, with --targets that name agent-screen and --tiers read to watch or
+act to act. The operator is asked at the host unless they have always allowed
+that join. A watcher sees everything on the screen. Joining gives no app: the
+joiner's own lease must name each app it acts in. The screen closes for
+everyone when its opener's lease ends. These need a host whose Scout Computer
+serves shared agent screens; on any other host they are refused.`;
 
 const BOOLEAN_FLAGS = new Set(["raise", "launch", "pointer-control", "full", "no-pip", "pip"]);
 
@@ -141,11 +155,17 @@ export async function runComputerCommand(
       const screen = strFlag(flags, "screen");
       if (screen !== undefined && screen !== "agent" && screen !== "live") throw new ScoutCliError("--screen must be agent or live");
       if ((tiers?.length || screen) && !targets?.length) throw new ScoutCliError("--tiers and --screen need --targets <bundle ids or agent-screen>");
+      const joinScreen = strFlag(flags, "join-screen");
+      const joinRole = strFlag(flags, "join-role");
+      if ((joinScreen === undefined) !== (joinRole === undefined)) throw new ScoutCliError("--join-screen and --join-role go together");
+      if (joinRole !== undefined && joinRole !== "watch" && joinRole !== "act") throw new ScoutCliError("--join-role must be watch or act");
+      if (joinScreen && !targets?.length) throw new ScoutCliError("--join-screen needs --targets that name agent-screen: a join works only under a scoped lease");
       receipt = await client.driveBegin({
         // One process per command: the token has to be printed to be usable later.
         ...(targets?.length ? { targets, revealDriveToken: true } : {}),
         ...(tiers?.length ? { tiers: tiers as Array<"read" | "act"> } : {}),
         ...(screen ? { screen } : {}),
+        ...(joinScreen && joinRole ? { joinScreen, joinRole } : {}),
         task,
         agent: strFlag(flags, "agent"),
         mode: mode === "attention" ? "attention" : "background",
@@ -203,6 +223,10 @@ export async function runComputerCommand(
       ? { leaseId: layerLeaseId, ...(driveToken(flags) ? { driveToken: driveToken(flags) } : {}), ...(strFlag(flags, "screen-id") ? { screenId: strFlag(flags, "screen-id") } : {}) }
       : {};
     if (strFlag(flags, "apps") && !layerLeaseId) throw new ScoutCliError("--apps needs --lease-id: apps are named only under a scoped lease");
+    const sharing = strFlag(flags, "sharing");
+    if (sharing !== undefined && sharing !== "private" && sharing !== "watch" && sharing !== "act") throw new ScoutCliError("--sharing must be private, watch or act");
+    if (sharing !== undefined && action !== "open" && action !== "share") throw new ScoutCliError("--sharing goes with layer open or layer share");
+    if (sharing !== undefined && !layerLeaseId) throw new ScoutCliError("--sharing needs --lease-id: an agent screen is shared only under a scoped lease");
     if (action === "status") {
       const status = await client.layerStatus(layerRef);
       context.output.writeValue(status, () => `active: ${status.active ? "yes" : "no"}${status.pid ? ` (pid ${status.pid})` : ""}`);
@@ -221,7 +245,11 @@ export async function runComputerCommand(
         owner: "detached",
         ...layerRef,
         ...(layerLeaseId && strFlag(flags, "apps") ? { apps: strFlag(flags, "apps")!.split(",").map((app) => app.trim()).filter(Boolean) } : {}),
+        ...(sharing ? { sharing } : {}),
       });
+    } else if (action === "share") {
+      if (!sharing) throw new ScoutCliError("layer share needs --sharing private|watch|act");
+      receipt = await client.layerShare({ sharing, ...layerRef });
     } else if (action === "place") {
       const apps = (strFlag(flags, "apps") ?? "").split(",").map((app) => app.trim()).filter(Boolean);
       if (!apps.length) throw new ScoutCliError("layer place needs --apps <id,id,...>");
@@ -238,7 +266,7 @@ export async function runComputerCommand(
     } else if (action === "pip") {
       receipt = await client.layerPip(layerRef);
     } else {
-      throw new ScoutCliError(`unknown layer subcommand: ${action} (try: open|place|close|status|snapshot|pip)`);
+      throw new ScoutCliError(`unknown layer subcommand: ${action} (try: open|share|place|close|status|snapshot|pip)`);
     }
     if (context.output.mode === "json") {
       context.output.writeValue(receipt, () => "");

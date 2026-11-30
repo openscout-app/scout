@@ -104,8 +104,15 @@ export const LEASED_COMPUTER_METHODS = Object.freeze([
   "windows.order", "windows.list", "ui.inspect", "capture.ocr", "allowances.show",
   "pointer.click", "pointer.scroll", "pointer.drag", "input.key", "input.text", "ui.press", "ui.setValue",
   "screen.open", "screen.close", "screen.status", "screen.snapshot", "screen.pip", "screen.record.start", "screen.record.stop",
-  "screen.place", "capture.recordStop",
+  "screen.place", "capture.recordStop", "screen.share",
 ] as const);
+
+/**
+ * The method a Scout Computer with shared agent screens lists. Without it the
+ * agent would not read `sharing`, `joinScreen` or `joinRole`, so a share or a
+ * join is refused here instead of running as something else.
+ */
+export const SHARED_SCREEN_METHOD = "screen.share";
 
 /** The contract's bracket codes and the status each answers with. */
 const AGENT_CODE_STATUS: Readonly<Record<string, number>> = Object.freeze({
@@ -128,6 +135,9 @@ const AGENT_CODE_STATUS: Readonly<Record<string, number>> = Object.freeze({
   screen_exists: 409,
   screen_not_open: 409,
   screen_busy: 409,
+  not_opener: 403,
+  role_not_allowed: 403,
+  member_limit: 409,
 });
 
 /** After one of these the lease can never act again, so its secret is dropped. */
@@ -140,6 +150,15 @@ const RECORDING_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 /** Apps in one screen.open or screen.place: the agent's own cap. */
 const SCREEN_APPS_MAX = 4;
 const SCREEN_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+/** Who else may use an agent screen. The opener chooses; private when it does not say. */
+const SCREEN_SHARING = ["private", "watch", "act"] as const;
+/** What a second agent asks for when it joins a screen. */
+const JOIN_ROLES = ["watch", "act"] as const;
+/** The roles in a screen's member list. */
+const MEMBER_ROLES = ["opener", "act", "watch"] as const;
+/** Members of one screen, opener included: the agent's own cap. */
+const SCREEN_MEMBERS_MAX = 4;
+const MEMBER_NAME_MAX = 128;
 const KEY_NAME = /^[A-Za-z0-9_+.-]{1,32}$/;
 const MODIFIERS = new Set(["cmd", "command", "shift", "alt", "option", "ctrl", "control", "fn"]);
 const CONTROL_CHARACTERS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
@@ -313,6 +332,8 @@ type Operation = {
   standalone?: boolean;
   bodyBytes?: number;
   timeoutMs?: number;
+  /** A method the agent must also list for these params to mean what they say; without it the call is refused. */
+  needs?(params: Record<string, string>): string | undefined;
   params(input: Fields, context: Context): Record<string, string>;
   result(result: Record<string, string>): Record<string, unknown>;
 };
@@ -320,12 +341,41 @@ type Operation = {
 const fields = (result: Record<string, string>) => shaped(result);
 const withElement = (result: Record<string, string>) => shaped(result, ["element"]);
 /**
+ * A screen's member list. It arrives as one JSON string: a list of
+ * {name, role}. Only those two are copied: the name cut to its cap, the role
+ * one of three words. The list says who can see the screen, so a list that
+ * cannot be read whole (too long, more than four, an entry without a plain
+ * name or a known role) is not given in part: `undefined` marks it unreadable.
+ */
+function screenMembers(raw: string): Array<{ name: string; role: string }> | undefined {
+  let value: unknown;
+  try { value = raw.length <= 8_192 ? JSON.parse(raw) : undefined; } catch { value = undefined; }
+  if (!Array.isArray(value) || value.length > SCREEN_MEMBERS_MAX) return undefined;
+  const members: Array<{ name: string; role: string }> = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return undefined;
+    const { name, role } = entry as Record<string, unknown>;
+    if (typeof name !== "string" || !name.trim() || /[\u0000-\u001f\u007f]/.test(name)) return undefined;
+    if (typeof role !== "string" || !(MEMBER_ROLES as readonly string[]).includes(role)) return undefined;
+    members.push({ name: name.slice(0, MEMBER_NAME_MAX), role });
+  }
+  return members;
+}
+
+/**
  * A screen answer. `apps` arrives as one JSON string: a list of
  * {bundleId, onScreen, pid, windows}. Only those four are copied, each checked
  * for type, and the list is cut to the cap. Anything else unreadable is left out.
+ * `sharing` is copied only when it is one of the three levels, and `members`
+ * only as `screenMembers` reads it.
  */
 function screenResult(result: Record<string, string>): Record<string, unknown> {
-  const body = plain(result, ["apps"]);
+  const body = plain(result, ["apps", "sharing", "members"]);
+  if ((SCREEN_SHARING as readonly string[]).includes(result.sharing as string)) body.sharing = result.sharing;
+  if (typeof result.members === "string") {
+    const members = screenMembers(result.members);
+    if (members) body.members = members; else body.membersUnreadable = "true";
+  }
   const raw = result.apps;
   if (typeof raw !== "string") return body;
   let value: unknown;
@@ -525,6 +575,8 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
   },
   "POST /screen/open": {
     methods: ["screen.open"], lease: "required", timeoutMs: 20_000,
+    // An agent without shared screens opens every screen private, so only the other two levels need it.
+    needs: (params) => params.sharing && params.sharing !== "private" ? SHARED_SCREEN_METHOD : undefined,
     params(input) {
       const params: Record<string, string> = {};
       // The agent's own bounds for its screen.
@@ -538,6 +590,19 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
       put(params, "record", flag(input, "record"));
       // The named apps' open windows move to the agent's own screen, and go back when the run ends.
       screenApps(input, params, false);
+      // Who else may use the screen. Left out, the agent opens it private.
+      put(params, "sharing", choice(input, "sharing", SCREEN_SHARING));
+      return params;
+    },
+    result: screenResult,
+  },
+  "POST /screen/share": {
+    // Changes who else may use the screen. The agent takes it only from the lease that opened the screen.
+    methods: [SHARED_SCREEN_METHOD], lease: "required", timeoutMs: 20_000,
+    params(input) {
+      const params: Record<string, string> = {};
+      screenId(input, params, false);
+      put(params, "sharing", choice(input, "sharing", SCREEN_SHARING, true));
       return params;
     },
     result: screenResult,
@@ -629,7 +694,19 @@ function leaseSummary(value: unknown): Record<string, unknown> | null {
     if (Array.isArray(entries)) out[key] = entries.filter((entry): entry is string => typeof entry === "string").slice(0, HOST_AGENT_COMPUTER_LIMITS.targets).map((entry) => entry.slice(0, 255));
   }
   if (typeof raw.pointerControl === "boolean") out.pointerControl = raw.pointerControl;
+  Object.assign(out, joined(raw));
   return out;
+}
+
+/**
+ * The screen a lease joined and its role there, as the agent reports them once
+ * the join is accepted. Both or neither, each checked; anything else is left out.
+ */
+function joined(raw: Fields): { screenId?: string; joinRole?: string } {
+  const { screenId: screen, joinRole: role } = raw;
+  if (typeof screen !== "string" || !SCREEN_ID.test(screen)) return {};
+  if (typeof role !== "string" || !(JOIN_ROLES as readonly string[]).includes(role)) return {};
+  return { screenId: screen, joinRole: role };
 }
 
 const csv = (value: string | undefined): string[] =>
@@ -784,9 +861,28 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     if (!tiers?.length || tiers.some((tier) => tier !== "read" && tier !== "act")) throw new InvalidInput("tiers is required: read, act, or both.");
     params.tiers = tiers.join(",");
     params.screen = choice(input, "screen", ["agent", "live"]) ?? "agent";
+    // Joining another agent's screen: the screen and the role, both or neither.
+    const joinScreen = text(input, "joinScreen", { pattern: SCREEN_ID });
+    const joinRole = choice(input, "joinRole", JOIN_ROLES);
+    if ((joinScreen === undefined) !== (joinRole === undefined)) throw new InvalidInput("joinScreen and joinRole must be given together.");
+    if (joinScreen && joinRole) {
+      // The agent's own rule, checked here first: the joiner's lease names the screen, with the tier its role needs.
+      const tier = joinRole === "act" ? "act" : "read";
+      if (!targets.includes("agent-screen") || !tiers.includes(tier)) {
+        throw new InvalidInput(`a ${joinRole} join needs agent-screen in targets and ${tier} in tiers.`);
+      }
+      params.joinScreen = joinScreen;
+      params.joinRole = joinRole;
+    }
 
     const missing = await leasedAgent("drive.begin");
     if (missing) return missing;
+    if (joinScreen) {
+      // An agent without shared screens would begin an ordinary lease and ignore the join.
+      const have = await agentMethods();
+      if (!(have instanceof Set)) return have as HostAgentComputerAnswer;
+      if (!have.has(SHARED_SCREEN_METHOD)) return unsupported("joining an agent screen");
+    }
     const reply = await call!("drive.begin", params, { timeoutMs: 10_000 });
     if (!reply.ok) return refused(reply);
     const result = reply.result ?? {};
@@ -813,6 +909,8 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
         tiers: csv(result.tiers),
         screen: capped(result.screen, 16) ?? params.screen,
         ...(capped(result.status, 64) ? { status: capped(result.status, 64) } : {}),
+        // Set by the agent once a join is accepted; a pending lease gets them later, in drive status.
+        ...(consent === "active" ? joined(result) : {}),
         lease,
       }),
     };
@@ -881,6 +979,8 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     if (!(have instanceof Set)) return have as HostAgentComputerAnswer;
     const method = operation.methods.find((name) => have.has(name));
     if (!method || !(operation.standalone || leased(have))) return unsupported(operation.methods[0]!);
+    const needed = operation.needs?.(params);
+    if (needed && !have.has(needed)) return unsupported(needed);
     if (leaseId && unlocked && "secret" in unlocked) {
       params.leaseId = leaseId;
       params.leaseSecret = unlocked.secret;
@@ -956,7 +1056,7 @@ export async function handleHostAgentComputerRoute(
   const observes = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/windows/order" || url.pathname === "/v1/host-agent/computer/windows/list" || url.pathname === "/v1/host-agent/computer/inspect" || url.pathname === "/v1/host-agent/computer/ocr" || url.pathname === "/v1/host-agent/computer/screenshot");
   const windows = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/activate" || url.pathname === "/v1/host-agent/computer/window/frame" || url.pathname === "/v1/host-agent/computer/window/set-frame");
   const acts = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/click" || url.pathname === "/v1/host-agent/computer/scroll" || url.pathname === "/v1/host-agent/computer/drag" || url.pathname === "/v1/host-agent/computer/key" || url.pathname === "/v1/host-agent/computer/text" || url.pathname === "/v1/host-agent/computer/press" || url.pathname === "/v1/host-agent/computer/set-value" || url.pathname === "/v1/host-agent/computer/launch");
-  const screens = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/screen/open" || url.pathname === "/v1/host-agent/computer/screen/close" || url.pathname === "/v1/host-agent/computer/screen/status" || url.pathname === "/v1/host-agent/computer/screen/snapshot" || url.pathname === "/v1/host-agent/computer/screen/pip" || url.pathname === "/v1/host-agent/computer/screen/record/start" || url.pathname === "/v1/host-agent/computer/screen/record/stop" || url.pathname === "/v1/host-agent/computer/screen/place" || url.pathname === "/v1/host-agent/computer/record/stop");
+  const screens = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/screen/open" || url.pathname === "/v1/host-agent/computer/screen/close" || url.pathname === "/v1/host-agent/computer/screen/status" || url.pathname === "/v1/host-agent/computer/screen/snapshot" || url.pathname === "/v1/host-agent/computer/screen/pip" || url.pathname === "/v1/host-agent/computer/screen/record/start" || url.pathname === "/v1/host-agent/computer/screen/record/stop" || url.pathname === "/v1/host-agent/computer/screen/place" || url.pathname === "/v1/host-agent/computer/screen/share" || url.pathname === "/v1/host-agent/computer/record/stop");
   if (!(reads || allowances || drives || observes || windows || acts || screens)) return false;
 
   const context = request.transportContext;
