@@ -206,6 +206,8 @@ export type ObservedSessionFleetCantSee = {
   missing?: string[];
   fix: string;
   fixOn: "this machine" | "that machine";
+  /** A second command, run on the other machine after `fix`. */
+  then?: string;
 };
 
 export type ObservedSessionFleetMachineSummary = {
