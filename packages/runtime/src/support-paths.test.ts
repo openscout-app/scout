@@ -182,6 +182,8 @@ describe("one-home dual-location resolvers", () => {
     expect(resolveOpenScoutPairingHomeForEnv({ HOME: home })).toBe(join(home, ".openscout", "state", "pairing"));
     expect(resolveOpenScoutPairingHomeForEnv({ HOME: home, OPENSCOUT_STATE_DIR: join(home, "custom-state") }))
       .toBe(join(home, "custom-state", "pairing"));
+    expect(resolveOpenScoutPairingHomeForEnv({ HOME: home, OPENSCOUT_SUPPORT_DIRECTORY: join(home, "support"), OPENSCOUT_SCOUT_HOME: join(home, "scout") }))
+      .toBe(join(home, "scout", "pairing"));
     expect(resolveOpenScoutPairingHomeForEnv({ HOME: home, OPENSCOUT_PAIRING_HOME: join(home, "custom-pairing") }))
       .toBe(join(home, "custom-pairing"));
   });

@@ -37,7 +37,7 @@ test("pairing config uses an explicit pairing port environment override", () => 
 test("pairing config uses the local Scout pairing port before the legacy file", () => {
   const home = join(tmpdir(), `openscout-pairing-config-test-${Date.now()}-${Math.random().toString(16).slice(2)}`);
   const openScoutHome = join(home, ".openscout");
-  const pairingHome = join(home, ".scout", "pairing");
+  const pairingHome = join(home, ".openscout", "state", "pairing");
   testDirectories.add(home);
   mkdirSync(openScoutHome, { recursive: true });
   mkdirSync(pairingHome, { recursive: true });
