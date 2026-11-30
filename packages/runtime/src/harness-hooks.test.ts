@@ -19,6 +19,7 @@ import {
   withScoutAntigravityHooks,
   withScoutClaudeHooks,
 } from "./harness-hooks.js";
+import { parseSettingsText } from "./settings-text.js";
 
 const ORCA = { hooks: [{ type: "command", command: "/opt/orca/bin/orca-hook permission", timeout: 30 }] };
 
@@ -134,9 +135,38 @@ describe("HarnessHooks", () => {
   });
 
   test("settings that are not valid JSON are left alone", async () => {
-    await writeFile(settingsPath, "{ \"model\": \"opus\", // comment\n}");
+    await writeFile(settingsPath, "{ \"model\": \"opus\", \n");
     await expect(hooks().apply()).rejects.toBeInstanceOf(HarnessHooksError);
-    expect(await readFile(settingsPath, "utf8")).toBe("{ \"model\": \"opus\", // comment\n}");
+    expect(await readFile(settingsPath, "utf8")).toBe("{ \"model\": \"opus\", \n");
+  });
+
+  test("comments, trailing commas and hand formatting survive apply and remove", async () => {
+    const handwritten = [
+      "{",
+      "    // the operator's own note",
+      "    \"model\":   \"opus\",",
+      "    \"hooks\": {",
+      "        \"Stop\": [ { \"hooks\": [ { \"type\": \"command\", \"command\": \"notify.sh\" } ] } ], /* keep */",
+      "    },",
+      "}",
+      "",
+    ].join("\n");
+    await writeFile(settingsPath, handwritten);
+    await hooks().apply();
+    const applied = await readFile(settingsPath, "utf8");
+    expect(applied.startsWith("{\n    // the operator's own note\n    \"model\":   \"opus\",\n")).toBe(true);
+    expect(applied).toContain("        \"Stop\": [ { \"hooks\": [ { \"type\": \"command\", \"command\": \"notify.sh\" } ] } ],");
+    expect(applied).toContain(", /* keep */\n    },\n}\n");
+    expect(scoutClaudeHookCommands(parseSettingsText(applied) as Record<string, unknown>)).toHaveLength(1);
+    await hooks().remove();
+    expect(await readFile(settingsPath, "utf8")).toBe(handwritten);
+  });
+
+  test("remove takes Scout's entry out of a shared group and leaves the rest as written", async () => {
+    const shared = `{\n  "hooks": {\n    "PermissionRequest": [ { "matcher": "Bash", "hooks": [ { "type": "command", "command": "other" }, { "type": "command", "command": ${JSON.stringify(CMD)} } ] } ]\n  }\n}\n`;
+    await writeFile(settingsPath, shared);
+    await hooks().remove();
+    expect(await readFile(settingsPath, "utf8")).toBe(`{\n  "hooks": {\n    "PermissionRequest": [ { "matcher": "Bash", "hooks": [ { "type": "command", "command": "other" }  ] } ]\n  }\n}\n`);
   });
 
   test("a non-prod instance leaves the settings to prod unless pointed at itself", async () => {

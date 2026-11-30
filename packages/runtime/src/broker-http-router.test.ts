@@ -2834,3 +2834,18 @@ test("local lifecycle raw events reach the in-memory tail", async () => {
   expect((await requestRouter(h, "POST", path, { body: input, transportContext: { transport: "remote" } })).response.status).toBe(403);
   expect((await requestRouter(h, "GET", "/v1/lifecycle/tail", { headers: { origin: "http://example.test" } })).response.status).toBe(403);
 });
+
+test("mesh session start and wake get the verified peer key, never one from the body", async () => {
+  const seen: unknown[] = [];
+  const record = async (input: { peerKeyId?: string }) => {
+    seen.push(input.peerKeyId);
+    return { ok: false as const, reason: "unsupported", detail: "test" };
+  };
+  const h = createHarness({ startMeshProjectSession: record, wakeMeshHarnessSession: record });
+  for (const peer of [{ keyId: "key-a", tier: "control" as const }, undefined]) {
+    const transportContext = { transport: "remote" as const, ...(peer ? { peer } : {}) };
+    await requestRouter(h, "POST", "/v1/mesh/sessions/start", { transportContext, body: { projectPath: "/work", peerKeyId: "forged" } });
+    await requestRouter(h, "POST", "/v1/mesh/sessions/wake", { transportContext, body: { nativeSessionId: "native", peerKeyId: "forged" } });
+  }
+  expect(seen).toEqual(["key-a", "key-a", undefined, undefined]);
+});

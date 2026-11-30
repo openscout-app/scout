@@ -1,0 +1,7 @@
+{
+  "path": "packages/runtime/src/antigravity-cli.ts",
+  "symbol": "node:child_process",
+  "category": "imperative",
+  "reason": "imports spawnSync for the bounded agy --version check",
+  "owner": "runtime"
+}

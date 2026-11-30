@@ -672,6 +672,11 @@
           "type": "string",
           "minLength": 1
         },
+        "skill": {
+          "description": "Scout skill registered on the worker's machine. Loaded only for this ask. New agent asks only.",
+          "type": "string",
+          "minLength": 1
+        },
         "window": {
           "type": "number",
           "exclusiveMinimum": 0
@@ -700,6 +705,17 @@
               "additionalProperties": {}
             }
           ]
+        },
+        "subject": {
+          "description": "Operator tasks only: the render under review, as the itemId and id that show returned. Surfaces put the question on that page.",
+          "type": "object",
+          "properties": {
+            "kind": { "type": "string", "const": "show" },
+            "itemId": { "type": "string", "minLength": 1 },
+            "showId": { "type": "string", "minLength": 1 }
+          },
+          "required": ["kind", "itemId", "showId"],
+          "additionalProperties": false
         },
         "completion": {
           "description": "Require an explicit final reply; exact local id or session targets only, with a stable requestId.",
@@ -871,6 +887,8 @@
           "type": "string",
           "enum": [
             "antigravity",
+            "carbon",
+            "neon",
             "fable",
             "kimi",
             "grok",

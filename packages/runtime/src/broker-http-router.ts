@@ -382,6 +382,8 @@ export type BrokerHttpRouterDeps = {
     nativeSessionId: string;
     harness?: string;
     projectPath?: string;
+    /** Verified at ingress; never read from the request body. */
+    peerKeyId?: string;
   }) => Promise<
     | { ok: true; endpoint: AgentEndpoint; actor?: ActorIdentity }
     | { ok: false; reason: string; detail: string; remediation?: string }
@@ -398,6 +400,8 @@ export type BrokerHttpRouterDeps = {
     reasoningEffort?: string;
     placement?: string;
     requesterId?: string;
+    /** Verified at ingress; never read from the request body. */
+    peerKeyId?: string;
   }) => Promise<
     | { ok: true; endpoint: AgentEndpoint; actor?: ActorIdentity }
     | { ok: false; reason: string; detail: string }
@@ -3367,6 +3371,7 @@ export function createBrokerHttpRouter(
         nativeSessionId,
         ...(input?.harness?.trim() ? { harness: input.harness.trim() } : {}),
         ...(input?.projectPath?.trim() ? { projectPath: input.projectPath.trim() } : {}),
+        ...(request.transportContext?.peer ? { peerKeyId: request.transportContext.peer.keyId } : {}),
       }));
     } catch (error) {
       badRequest(response, error);
@@ -3406,6 +3411,7 @@ export function createBrokerHttpRouter(
         ...(optional(input?.reasoningEffort) ? { reasoningEffort: optional(input?.reasoningEffort) } : {}),
         ...(optional(input?.placement) ? { placement: optional(input?.placement) } : {}),
         ...(optional(input?.requesterId) ? { requesterId: optional(input?.requesterId) } : {}),
+        ...(request.transportContext?.peer ? { peerKeyId: request.transportContext.peer.keyId } : {}),
       }));
     } catch (error) {
       badRequest(response, error);

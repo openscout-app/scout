@@ -1,6 +1,7 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
 import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./instance-checkout-bootstrap.js";
 import { createTurnCredentialIssuer, installTurnCredentialIssuer, verifyTurnCredential } from "./turn-credentials.js";
+import { withMeshPeerKeyIds } from "./broker-attribution.js";
 import { BrokerWorkRetryService } from "./broker-work-retry.js";
 import { BrokerVercelBoardService } from "./vercel-board/service.js";
 import { createVercelBoardRoomBridge, selectActiveVercelBoardLocalAgents } from "./vercel-board/room-bridge.js";
@@ -1806,6 +1807,10 @@ const flightLifecycleService = new BrokerFlightLifecycleService({
       void recordScoutFlight({ previous, flight, invocation, nodeId }, onLifecycle)
         .catch(error => { try { console.error("[lifecycle] scout flight failure", error); } catch { /* ignore */ } });
     } catch { /* lifecycle must not touch the flight path */ }
+    if (isTerminalFlightState(flight.state) && (!previous || !isTerminalFlightState(previous.state))) {
+      // Leave the flight writer and the dispatch lease before checking liveness.
+      scheduleOwnedWorktreeRetirement(flight.targetAgentId);
+    }
     if (!taskReadyEntered(previous, flight)) return;
     taskReadyNotifier.noteFlight(previous, flight, invocation);
     await workItemStore.landReadyWorkItem(flight, invocation);
@@ -2871,6 +2876,7 @@ async function createCardlessProjectSessionForDelivery(input: {
       projectRoot,
       agentName: provisionalName,
       workspace: input.workspace,
+      ownerSessionId: sessionId,
     });
   } catch (error) {
     throw new RetryablePreEffectFailure(error instanceof Error ? error.message : String(error));
@@ -2884,6 +2890,7 @@ async function createCardlessProjectSessionForDelivery(input: {
     transport,
     harness,
     cwd: sessionWorkspace.cwd,
+    workspaceOwnership: sessionWorkspace.ownership,
     projectRoot,
     nodeId,
     ...(input.execution?.model?.trim() ? { model: input.execution.model.trim() } : {}),
@@ -3071,8 +3078,22 @@ async function createProjectSessionForDelivery(
   };
 }
 
+/**
+ * Keep the verified sending machine on a session it started or woke. The peer
+ * gets the endpoint without it: the record is this machine's own.
+ */
+async function recordMeshSessionPeer<T extends { ok: boolean; endpoint?: AgentEndpoint }>(
+  result: T,
+  peerKeyId: string | undefined,
+): Promise<T> {
+  if (result.ok && result.endpoint && peerKeyId) {
+    await upsertEndpointDurably(withMeshPeerKeyIds(runtime.peek().endpoints[result.endpoint.id] ?? result.endpoint, [peerKeyId]));
+  }
+  return result;
+}
+
 /** Peer side of mesh session start: start locally only, never fan out. */
-async function startMeshProjectSessionForPeer(input: MeshProjectSessionStartInput) {
+async function startMeshProjectSessionForPeer(input: MeshProjectSessionStartInput & { peerKeyId?: string }) {
   const projectRoot = resolve(expandHomePath(input.projectPath));
   if (!isLocalDirectory(projectRoot)) {
     return {
@@ -3101,11 +3122,11 @@ async function startMeshProjectSessionForPeer(input: MeshProjectSessionStartInpu
       createdAt: Date.now(),
     });
     const actor = runtime.snapshot().actors[resolved.session.actorId];
-    return {
+    return await recordMeshSessionPeer({
       ok: true as const,
       endpoint: resolved.session.endpoint,
       ...(actor ? { actor } : {}),
-    };
+    }, input.peerKeyId);
   } catch (error) {
     return {
       ok: false as const,
@@ -4604,6 +4625,27 @@ const roomConveneService = new RoomConveneService({
   warn: (message, error) => console.warn(`[openscout-runtime] ${message}`, error ?? ""),
 });
 
+const ownedWorktreeRetirementTimers = new Map<string, ReturnType<typeof setTimeout>>();
+function scheduleOwnedWorktreeRetirement(sessionId: string): void {
+  if (shuttingDown || ownedWorktreeRetirementTimers.has(sessionId)
+      || !runtime.endpointsForAgent(sessionId, { nodeId, includeOffline: true })
+        .some((endpoint) => endpoint.metadata?.workspaceOwnership)) return;
+  const attempt = (remaining: number): void => {
+    const timer = setTimeout(() => {
+      void worktreeRetirement.retireOwned(sessionId).then((retired) => {
+        if (!shuttingDown && !retired && remaining > 0) attempt(remaining - 1);
+        else ownedWorktreeRetirementTimers.delete(sessionId);
+      }, (error) => {
+        ownedWorktreeRetirementTimers.delete(sessionId);
+        console.warn("[openscout-runtime] owned worktree retirement kept the workspace:", error);
+      });
+    }, remaining === 2 ? 1_000 : 30_000);
+    timer.unref?.();
+    ownedWorktreeRetirementTimers.set(sessionId, timer);
+  };
+  attempt(2);
+}
+
 const routeRequest = createBrokerHttpRouter({
   workLifecycles,
   boards,
@@ -4734,14 +4776,14 @@ const routeRequest = createBrokerHttpRouter({
   managedSessionHttpService,
   meshDiscoveryService,
   meshHttpService,
-  wakeMeshHarnessSession: (input) => wakeLocalSessionForBroker({
+  wakeMeshHarnessSession: async (input) => recordMeshSessionPeer(await wakeLocalSessionForBroker({
     nativeSessionId: input.nativeSessionId,
     // Peer-supplied harness rides in as a plain string; only a known kind narrows.
     ...(input.harness && (AGENT_HARNESSES as readonly string[]).includes(input.harness)
       ? { harness: input.harness as AgentHarness }
       : {}),
     ...(input.projectPath ? { projectPath: input.projectPath } : {}),
-  }),
+  }), input.peerKeyId),
   startMeshProjectSession: startMeshProjectSessionForPeer,
   threadEvents,
   handleCommand: brokerService.executeCommand,
@@ -5457,6 +5499,8 @@ async function shutdownBroker(exitCode = 0): Promise<void> {
   clearTimeout(projectionRetryTimer);
   routineRunner.stop();
   worktreeRetirement.stop();
+  for (const timer of ownedWorktreeRetirementTimers.values()) clearTimeout(timer);
+  ownedWorktreeRetirementTimers.clear();
   hostKeepAwake?.stop();
   capabilityMatrixService.stop();
   tailscaleListenerGuard.stop();

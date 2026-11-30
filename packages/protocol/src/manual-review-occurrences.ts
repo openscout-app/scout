@@ -432,11 +432,15 @@ function attributionOf(value: unknown): ScoutAttribution | null {
   if (!isObject(value) || !identifying(value.actorId) || !identifying(value.rootActorId)) return null;
   if (!["local-admin", "scoped", "system", "unverified"].includes(value.source as string)) return null;
   if (value.claimedActorId !== undefined && typeof value.claimedActorId !== "string") return null;
+  if (value.peerKeyId !== undefined && typeof value.peerKeyId !== "string") return null;
+  if (value.rootPeerKeyId !== undefined && typeof value.rootPeerKeyId !== "string") return null;
   return {
     actorId: value.actorId,
     rootActorId: value.rootActorId,
     source: value.source as ScoutAttribution["source"],
     ...(value.claimedActorId ? { claimedActorId: value.claimedActorId } : {}),
+    ...(value.peerKeyId ? { peerKeyId: value.peerKeyId } : {}),
+    ...(value.rootPeerKeyId ? { rootPeerKeyId: value.rootPeerKeyId } : {}),
   };
 }
 

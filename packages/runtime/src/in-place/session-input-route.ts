@@ -194,5 +194,8 @@ async function readLocalSessionState(input: SessionInputRouteInput, deps: InPlac
     if (await (deps.findClaudeRecord ?? findLiveClaudeSession)(input.sessionId)) return "live";
     return locateHarnessSession({ nativeSessionId: input.sessionId, harness: input.harness }).ok ? "stopped" : "unknown";
   }
+  if (input.harness === "antigravity") {
+    return locateHarnessSession({ nativeSessionId: input.sessionId, harness: input.harness }).ok ? "stopped" : "unknown";
+  }
   return "unknown";
 }

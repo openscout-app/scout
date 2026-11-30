@@ -1,0 +1,7 @@
+{
+  "path": "packages/pairing/src/core/pairing/runtime/bridge/mobile-remote.ts",
+  "symbol": "node:child_process",
+  "category": "imperative",
+  "reason": "invokes macOS host control tools (osascript, screencapture, swiftc) for authorized mobile-remote RPCs",
+  "owner": "pairing"
+}

@@ -138,7 +138,9 @@ export async function wakeLocalHarnessSession(
 
   let spawn: ReturnType<typeof resolveCardlessSessionSpawnTarget>;
   try {
-    spawn = resolveCardlessSessionSpawnTarget(session.harness);
+    // New Antigravity sessions run in tmux, but only ACP continues one by id:
+    // the tmux launch would open a new conversation under this session's name.
+    spawn = resolveCardlessSessionSpawnTarget(session.harness, { antigravityTransport: "antigravity_acp" });
   } catch (error) {
     return {
       ok: false,

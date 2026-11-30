@@ -189,7 +189,7 @@ export class CoreHttpAdapter {
         if (!project || project === '/') throw new Error('runtime launch requires an explicit projectPath');
         a.projectPath = project;
       }
-      const task = { version: 1, ...pick(a, ['operator','ref','continue','cancel','fyi','notify','defaultAction','options','permission','because','window']) } as import('@openscout/protocol').ScoutTaskAsk;
+      const task = { version: 1, ...pick(a, ['operator','ref','continue','cancel','fyi','notify','defaultAction','options','permission','because','skill','window','subject']) } as import('@openscout/protocol').ScoutTaskAsk;
       validateTaskAsk(task, { to: a.to ?? a.targetSessionId, channel: a.channel, capability: !a.continue && Boolean(a.projectPath || a.profile),
         execution: Boolean(a.harness || a.model || a.reasoningEffort || a.on || a.runtime || a.placement || a.projectPath), relation: Boolean(a.relation) });
       const node = await request('/v1/node');

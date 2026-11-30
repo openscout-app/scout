@@ -7,6 +7,10 @@ export interface ScoutAttribution {
   rootActorId: ScoutId;
   source: ScoutAttributionSource;
   claimedActorId?: ScoutId;
+  /** Enrolled key that signed this request, verified at mesh ingress. */
+  peerKeyId?: string;
+  /** First verified mesh key in this chain of work, carried through parents. */
+  rootPeerKeyId?: string;
 }
 
 export type ActorKind =

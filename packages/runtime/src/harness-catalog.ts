@@ -493,6 +493,10 @@ const BUILT_IN_HARNESS_CATALOG: HarnessCatalogEntry[] = [
       loginCommand: "agy acp --login",
       healthcheckCommand: "agy models",
     },
+    resume: {
+      command: "agy",
+      sessionFlag: "--resume",
+    },
     // Runs in tmux like Claude and Grok. ACP stays available on request.
     sessionDefaults: { defaultTransport: "tmux", fallbackTransports: ["antigravity_acp"] },
     capabilities: ["chat", "invoke", "deliver", "execute"],
