@@ -1701,13 +1701,45 @@ export function parseMonitorCommandOptions(
   };
 }
 
-export type ScoutRadarCommandOptions = ContextRootOptions & {
+/** Optional interpretation of a read command's facts. */
+export type ScoutInterpretOptions = {
+  /** Who interprets. Absent: facts only, no inference. */
+  interpret?: string;
+  question?: string;
+  /** Runtime for the interpreter's session. */
+  runtime?: string;
+};
+
+const INTERPRET_FLAGS = [["--interpret", "interpret"], ["--question", "question"], ["--runtime", "runtime"]] as const;
+
+/** Reads one interpretation flag into `into`. Returns the last index used, or null when it is another flag. */
+function takeInterpretFlag(args: string[], index: number, into: ScoutInterpretOptions): number | null {
+  const current = args[index] ?? "";
+  const match = INTERPRET_FLAGS.find(([flag]) => current === flag || current.startsWith(`${flag}=`));
+  if (!match) return null;
+  const [flag, key] = match;
+  if (into[key] !== undefined) {
+    throw new ScoutCliError(`${flag} may appear only once`);
+  }
+  const value = parseFlagValue(args, index, flag);
+  const trimmed = value.value.trim();
+  if (!trimmed || trimmed.startsWith("-")) {
+    missingFlagValue(flag);
+  }
+  into[key] = trimmed;
+  return value.nextIndex;
+}
+
+function requireInterpretForItsFlags(options: ScoutInterpretOptions): void {
+  if (options.interpret !== undefined) return;
+  for (const [flag, key] of INTERPRET_FLAGS) {
+    if (options[key] !== undefined) throw new ScoutCliError(`${flag} needs --interpret`);
+  }
+}
+
+export type ScoutRadarCommandOptions = ContextRootOptions & ScoutInterpretOptions & {
   on?: string;
   allHosts: boolean;
-  /** Who interprets the status. Absent: status only, no inference. */
-  interpret?: string;
-  /** Runtime for a role's fresh session. */
-  runtime?: string;
   project?: string;
   activeOnly: boolean;
   all: boolean;
@@ -1716,7 +1748,7 @@ export type ScoutRadarCommandOptions = ContextRootOptions & {
   json: boolean;
 };
 
-export type ScoutPeekCommandOptions = ContextRootOptions & {
+export type ScoutPeekCommandOptions = ContextRootOptions & ScoutInterpretOptions & {
   on?: string;
   ref: string;
   harness?: string;
@@ -1778,8 +1810,7 @@ export function parseRadarCommandOptions(
   const parsed = parseContextRootPrefix(args, defaultCurrentDirectory);
   let on: string | undefined;
   let allHosts = false;
-  let interpret: string | undefined;
-  let runtime: string | undefined;
+  const interpretation: ScoutInterpretOptions = {};
   let rawProject: string | undefined;
   let activeOnly = false;
   let all = false;
@@ -1805,19 +1836,9 @@ export function parseRadarCommandOptions(
       json = true;
       continue;
     }
-    if (current === "--interpret" || current.startsWith("--interpret=") || current === "--runtime" || current.startsWith("--runtime=")) {
-      const flag = current.startsWith("--interpret") ? "--interpret" : "--runtime";
-      if ((flag === "--interpret" ? interpret : runtime) !== undefined) {
-        throw new ScoutCliError(`${flag} may appear only once`);
-      }
-      const value = parseFlagValue(parsed.args, index, flag);
-      const trimmed = value.value.trim();
-      if (!trimmed || trimmed.startsWith("-")) {
-        missingFlagValue(flag);
-      }
-      if (flag === "--interpret") interpret = trimmed;
-      else runtime = trimmed;
-      index = value.nextIndex;
+    const interpretIndex = takeInterpretFlag(parsed.args, index, interpretation);
+    if (interpretIndex !== null) {
+      index = interpretIndex;
       continue;
     }
     if (current === "--since" || current.startsWith("--since=")) {
@@ -1884,9 +1905,7 @@ export function parseRadarCommandOptions(
   if (allHosts && on !== undefined) {
     throw new ScoutCliError("--all-hosts cannot be combined with --on");
   }
-  if (runtime !== undefined && interpret === undefined) {
-    throw new ScoutCliError("--runtime needs --interpret");
-  }
+  requireInterpretForItsFlags(interpretation);
   if (all && maxAgeSeconds !== undefined) {
     throw new ScoutCliError("--all cannot be combined with --since");
   }
@@ -1900,8 +1919,7 @@ export function parseRadarCommandOptions(
     args: parsed.args,
     on,
     allHosts,
-    interpret,
-    runtime,
+    ...interpretation,
     project,
     activeOnly,
     all,
@@ -1924,6 +1942,7 @@ export function parsePeekCommandOptions(
   let until: ObservedSessionWatchCondition | undefined;
   let explicitTimeout: number | undefined;
   let json = false;
+  const interpretation: ScoutInterpretOptions = {};
 
   for (let index = 0; index < parsed.args.length; index += 1) {
     const current = parsed.args[index] ?? "";
@@ -1982,6 +2001,11 @@ export function parsePeekCommandOptions(
       index = value.nextIndex;
       continue;
     }
+    const interpretIndex = takeInterpretFlag(parsed.args, index, interpretation);
+    if (interpretIndex !== null) {
+      index = interpretIndex;
+      continue;
+    }
     if (current === "--until" || current.startsWith("--until=")) {
       if (until !== undefined) {
         throw new ScoutCliError("--until may appear only once");
@@ -2020,6 +2044,7 @@ export function parsePeekCommandOptions(
   if (!ref) {
     throw new ScoutCliError("peek requires a session <ref> (try: scout radar)");
   }
+  requireInterpretForItsFlags(interpretation);
   if (until !== undefined && !watch) {
     throw new ScoutCliError("--until requires --watch");
   }
@@ -2037,6 +2062,7 @@ export function parsePeekCommandOptions(
     watch,
     until: watch ? (until ?? "idle") : undefined,
     timeoutSeconds: explicitTimeout ?? 120,
+    ...interpretation,
     json,
   };
 }

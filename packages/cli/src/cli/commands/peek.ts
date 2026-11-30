@@ -7,6 +7,7 @@ import type {
 
 import { defaultScoutContextDirectory, type ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { INTERPRET_HELP, INTERPRET_USAGE, writeFacts, type Interpreter, type InterpretTarget } from "../interpret.ts";
 import { parsePeekCommandOptions } from "../options.ts";
 import { readObservedSessionBrief, type ReadObservedSessionBriefOptions } from "../runtime-read.ts";
 import { formatCompactAgeSeconds } from "./radar.ts";
@@ -16,7 +17,7 @@ export const PEEK_WATCH_INTERVAL_MS = 2_000;
 export const PEEK_HELP = `scout peek — read or watch a non-intrusive live brief for one session
 
 Usage:
-  scout peek <ref> [--on <machine>] [--harness <name>] [--node <id>] [--json]
+  scout peek <ref> [--on <machine>] [--harness <name>] [--node <id>] [--json] ${INTERPRET_USAGE}
   scout peek <ref> [--on <machine>] [--harness <name>] [--node <id>] --watch [--until idle|changed|blocked] [--timeout <sec>] [--json]
 
 Options:
@@ -28,6 +29,8 @@ Options:
   --timeout <sec>               Watch timeout in seconds (default: 120)
   --json                        Emit exact ObservedSessionBrief JSON
 
+${INTERPRET_HELP}
+
 Canonical refs (<node>/<harness>/<session-id>) route to that machine automatically.
 Watch never interrupts or sends a message to the session.
 
@@ -36,7 +39,8 @@ Examples:
   scout peek sess-123 --on archie
   scout peek sess-123 --harness codex
   scout peek tlm --watch --until idle --timeout 180
-  scout peek sess-123 --json`;
+  scout peek sess-123 --json
+  scout peek sess-123 --interpret tlm --question "is this ready to merge?"`;
 
 function oneLine(value: string | null | undefined, maxChars: number): string {
   const collapsed = (value ?? "").replace(/\s+/g, " ").trim();
@@ -159,7 +163,19 @@ export type PeekCommandDependencies = {
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   intervalMs?: number;
+  interpret?: Interpreter;
 };
+
+/** Peek never messages the session it reads, so that session cannot interpret itself. */
+function refusePeekedSession(brief: ObservedSessionBrief, ref: string, target: InterpretTarget): string | null {
+  // A role is asked in a fresh session, so its live session is left alone.
+  if (target.kind === "role") return null;
+  const plain = (value: string) => value.replace(/^(?:@|session:)/i, "").toLowerCase();
+  const own = [ref, brief.identity.nativeSessionId, formatBriefIdentity(brief), ...brief.links.map((link) => link.id)];
+  return own.some((value) => plain(value) === plain(target.name))
+    ? "that is the session being peeked at, and peek never messages it. Nothing was sent."
+    : null;
+}
 
 export async function runPeekCommand(
   context: ScoutCommandContext,
@@ -177,13 +193,16 @@ export async function runPeekCommand(
   const sleep = deps.sleep ?? ((ms: number) => delay(ms));
   const intervalMs = deps.intervalMs ?? PEEK_WATCH_INTERVAL_MS;
 
-  const writeBrief = (brief: ObservedSessionBrief) => {
-    if (options.json && context.output.mode !== "json") {
-      context.output.writeText(JSON.stringify(brief, null, 2));
-      return;
-    }
-    context.output.writeValue(brief, renderObservedSessionBrief);
-  };
+  const writeBrief = (brief: ObservedSessionBrief) => writeFacts(context, {
+    facts: brief,
+    render: renderObservedSessionBrief,
+    json: options.json,
+    options,
+    subject: "Scout session brief",
+    defaultQuestion: "what is this session really doing, is it on track for its goal, and does it need anything?",
+    refuse: (target) => refusePeekedSession(brief, options.ref, target),
+    interpreter: deps.interpret,
+  });
 
   const baseline = await readBrief(context, {
     on: options.on,
@@ -193,7 +212,7 @@ export async function runPeekCommand(
   });
 
   if (!options.watch) {
-    writeBrief(baseline);
+    await writeBrief(baseline);
     return;
   }
 
@@ -204,7 +223,7 @@ export async function runPeekCommand(
 
   while (true) {
     if (matchesObservedSessionWatchCondition(condition, current, baseline, isInitialRead)) {
-      writeBrief(current);
+      await writeBrief(current);
       return;
     }
     const remainingMs = deadline - now();
