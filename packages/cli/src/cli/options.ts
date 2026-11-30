@@ -1,6 +1,7 @@
 import { renderScoutCommand } from "./removed-verbs.ts";
-import { validateTaskAsk, type ScoutTaskAsk } from "@openscout/protocol";
+import { validateTaskAsk, type ObservedSessionWatchCondition, type ScoutTaskAsk } from "@openscout/protocol";
 import { parseSetupCommandOptions as parseLifecycleSetupOptions } from "../../bin/lifecycle-preflight.mjs";
+import { homedir } from "node:os";
 import { resolve } from "node:path";
 
 import {
@@ -1693,5 +1694,212 @@ export function parseMonitorCommandOptions(
     channel,
     limit,
     intervalMs,
+  };
+}
+
+export type ScoutRadarCommandOptions = ContextRootOptions & {
+  project?: string;
+  activeOnly: boolean;
+  limit?: number;
+  json: boolean;
+};
+
+export type ScoutPeekCommandOptions = ContextRootOptions & {
+  ref: string;
+  harness?: string;
+  nodeId?: string;
+  watch: boolean;
+  until?: ObservedSessionWatchCondition;
+  timeoutSeconds: number;
+  json: boolean;
+};
+
+const WATCH_CONDITION_VALUES: readonly ObservedSessionWatchCondition[] = ["idle", "changed", "blocked"];
+
+export function resolveRadarProjectFilter(rawValue: string, currentDirectory: string, homeDir = homedir()): string {
+  const trimmed = rawValue.trim();
+  if (!trimmed) {
+    missingFlagValue("--project");
+  }
+  if (trimmed === "~") {
+    return resolve(homeDir);
+  }
+  if (trimmed.startsWith("~/")) {
+    return resolve(homeDir, trimmed.slice(2));
+  }
+  if (
+    trimmed === "."
+    || trimmed === ".."
+    || trimmed.startsWith("./")
+    || trimmed.startsWith("../")
+    || trimmed.startsWith("/")
+  ) {
+    return resolve(currentDirectory, trimmed);
+  }
+  return trimmed;
+}
+
+export function parseRadarCommandOptions(
+  args: string[],
+  defaultCurrentDirectory: string,
+): ScoutRadarCommandOptions {
+  const parsed = parseContextRootPrefix(args, defaultCurrentDirectory);
+  let project: string | undefined;
+  let activeOnly = false;
+  let limit: number | undefined;
+  let json = false;
+
+  for (let index = 0; index < parsed.args.length; index += 1) {
+    const current = parsed.args[index] ?? "";
+    if (current === "--active") {
+      activeOnly = true;
+      continue;
+    }
+    if (current === "--json") {
+      json = true;
+      continue;
+    }
+    if (current === "--project" || current.startsWith("--project=")) {
+      if (project !== undefined) {
+        throw new ScoutCliError("--project may appear only once");
+      }
+      const value = parseFlagValue(parsed.args, index, "--project");
+      if (!value.value.trim() || value.value.startsWith("--")) {
+        missingFlagValue("--project");
+      }
+      project = resolveRadarProjectFilter(value.value, parsed.currentDirectory);
+      index = value.nextIndex;
+      continue;
+    }
+    if (current === "--limit" || current.startsWith("--limit=")) {
+      if (limit !== undefined) {
+        throw new ScoutCliError("--limit may appear only once");
+      }
+      const value = parseFlagValue(parsed.args, index, "--limit");
+      const parsedLimit = Number(value.value);
+      if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 100) {
+        throw new ScoutCliError(`invalid limit: ${value.value} (expected an integer between 1 and 100)`);
+      }
+      limit = parsedLimit;
+      index = value.nextIndex;
+      continue;
+    }
+    unexpectedArgs("radar", args);
+  }
+
+  return {
+    currentDirectory: parsed.currentDirectory,
+    args: parsed.args,
+    project,
+    activeOnly,
+    limit,
+    json,
+  };
+}
+
+export function parsePeekCommandOptions(
+  args: string[],
+  defaultCurrentDirectory: string,
+): ScoutPeekCommandOptions {
+  const parsed = parseContextRootPrefix(args, defaultCurrentDirectory);
+  let ref: string | undefined;
+  let harness: string | undefined;
+  let nodeId: string | undefined;
+  let watch = false;
+  let until: ObservedSessionWatchCondition | undefined;
+  let explicitTimeout: number | undefined;
+  let json = false;
+
+  for (let index = 0; index < parsed.args.length; index += 1) {
+    const current = parsed.args[index] ?? "";
+    if (current === "--watch") {
+      watch = true;
+      continue;
+    }
+    if (current === "--json") {
+      json = true;
+      continue;
+    }
+    if (current === "--harness" || current.startsWith("--harness=")) {
+      if (harness !== undefined) {
+        throw new ScoutCliError("--harness may appear only once");
+      }
+      const value = parseFlagValue(parsed.args, index, "--harness");
+      const trimmed = value.value.trim();
+      if (!trimmed || trimmed.startsWith("-")) {
+        missingFlagValue("--harness");
+      }
+      harness = trimmed;
+      index = value.nextIndex;
+      continue;
+    }
+    if (current === "--node" || current.startsWith("--node=")) {
+      if (nodeId !== undefined) {
+        throw new ScoutCliError("--node may appear only once");
+      }
+      const value = parseFlagValue(parsed.args, index, "--node");
+      const trimmed = value.value.trim();
+      if (!trimmed || trimmed.startsWith("-")) {
+        missingFlagValue("--node");
+      }
+      nodeId = trimmed;
+      index = value.nextIndex;
+      continue;
+    }
+    if (current === "--until" || current.startsWith("--until=")) {
+      if (until !== undefined) {
+        throw new ScoutCliError("--until may appear only once");
+      }
+      const value = parseFlagValue(parsed.args, index, "--until");
+      const normalized = value.value.trim() as ObservedSessionWatchCondition;
+      if (!WATCH_CONDITION_VALUES.includes(normalized)) {
+        throw new ScoutCliError(`invalid --until condition: ${value.value} (expected idle, changed, or blocked)`);
+      }
+      until = normalized;
+      index = value.nextIndex;
+      continue;
+    }
+    if (current === "--timeout" || current.startsWith("--timeout=")) {
+      if (explicitTimeout !== undefined) {
+        throw new ScoutCliError("--timeout may appear only once");
+      }
+      const value = parseFlagValue(parsed.args, index, "--timeout");
+      const parsedTimeout = Number(value.value);
+      if (!Number.isFinite(parsedTimeout) || parsedTimeout <= 0 || parsedTimeout > 3_600) {
+        throw new ScoutCliError("--timeout must be a positive number of seconds (up to 3600)");
+      }
+      explicitTimeout = parsedTimeout;
+      index = value.nextIndex;
+      continue;
+    }
+    if (current.startsWith("-")) {
+      unexpectedArgs("peek", args);
+    }
+    if (ref !== undefined) {
+      unexpectedArgs("peek", args);
+    }
+    ref = current;
+  }
+
+  if (!ref) {
+    throw new ScoutCliError("peek requires a session <ref> (try: scout radar)");
+  }
+  if (until !== undefined && !watch) {
+    throw new ScoutCliError("--until requires --watch");
+  }
+  if (explicitTimeout !== undefined && !watch) {
+    throw new ScoutCliError("--timeout requires --watch");
+  }
+
+  return {
+    currentDirectory: parsed.currentDirectory,
+    args: parsed.args,
+    ref,
+    harness,
+    nodeId,
+    watch,
+    until: watch ? (until ?? "idle") : undefined,
+    timeoutSeconds: explicitTimeout ?? 120,
+    json,
   };
 }

@@ -27,6 +27,7 @@ import { readProviderQuotas } from "./broker-provider-quota-read.js";
 import { ASSISTANT_CLAIM_HEADER } from "./broker-assistant-claims.js";
 import { handleAttachmentRoute, executeHostAttachmentRead, ATTACHMENT_READ_PATH, type AttachmentHttpDeps } from "./broker-attachments-http.js";
 import { createSessionMaterialsRead } from "./broker-session-materials-read.js";
+import { createSessionBriefRead, createSessionRadarRead, type SessionBriefReadDeps } from "./broker-session-brief-read.js";
 import { readObservedSessions, type ObservedSessionReadDeps } from "./broker-observed-sessions-read.js";
 import { productionHandoffReadiness } from "./supervision-handoff/contracts.js";
 import { MeshFeedback, MeshFeedbackError } from "./mesh-feedback.js";
@@ -310,6 +311,7 @@ export type BrokerHttpRouterDeps = {
   feedWork?: FeedWorkHttpDeps;
   attachments?: AttachmentHttpDeps;
   readObservedSessionCache?: ObservedSessionReadDeps["readCache"];
+  readObservedSessionWorkspaceFootprint?: SessionBriefReadDeps["readWorkspaceFootprint"];
   /** One bounded query over this host's own session index (GET /v1/mesh/knowledge/search). */
   searchSessionKnowledge?: (input: SessionKnowledgeSearchInput) => SessionKnowledgeSearchResult;
   herdrWorkspaces?: Omit<HerdrWorkspacesReadDeps, "nodeId">;
@@ -696,6 +698,15 @@ export function createBrokerHttpRouter(
   const readRepoDiff = createRepoDiffReadHandler(deps.readRepoDiff);
   const readSessionMaterials = createSessionMaterialsRead({ nodeId, readCache: deps.readObservedSessionCache,
     readEndpoints: runtime.peek ? () => runtime.peek!().endpoints : undefined });
+  const sessionBriefDeps: SessionBriefReadDeps = {
+    nodeId,
+    readCache: deps.readObservedSessionCache,
+    readEndpoints: runtime.peek ? () => runtime.peek!().endpoints : undefined,
+    nameSessions: sessionNameService ? (inventory) => sessionNameService.applyToObservedInventory(inventory) : undefined,
+    readWorkspaceFootprint: deps.readObservedSessionWorkspaceFootprint,
+  };
+  const readSessionBrief = createSessionBriefRead(sessionBriefDeps);
+  const readSessionRadar = createSessionRadarRead(sessionBriefDeps);
 
   const currentAttributionSnapshot = () => deps.attributionSnapshot?.() ?? runtime.snapshot() as RuntimeSnapshot;
   const routeRequest = async function(request: RuntimeHttpRequestLike, response: RuntimeHttpResponseLike): Promise<void> {
@@ -3068,6 +3079,16 @@ export function createBrokerHttpRouter(
   if (method === "GET" && url.pathname === "/v1/observed-sessions/materials") {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest) { json(response, 403, { error: "forbidden" }); return; }
     const result = await readSessionMaterials(url); json(response, result.status, result.body); return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/observed-sessions/brief") {
+    if (request.transportContext?.transport === "remote" || request.transportContext?.guest) { json(response, 403, { error: "forbidden" }); return; }
+    const result = await readSessionBrief(url); json(response, result.status, result.body); return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/observed-sessions/radar") {
+    if (request.transportContext?.transport === "remote" || request.transportContext?.guest) { json(response, 403, { error: "forbidden" }); return; }
+    const result = await readSessionRadar(url); json(response, result.status, result.body); return;
   }
 
   if (method === "GET" && (url.pathname === "/v1/observed-sessions" || url.pathname === "/v1/observed-sessions/resolve")) {

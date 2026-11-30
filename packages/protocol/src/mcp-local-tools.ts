@@ -5,7 +5,7 @@ export const SCOUT_MCP_LOCAL_DEFAULT_TOOLS = [
   "ask", "reply", "current_reply_context", "invocations_get", "invocations_wait",
   "messages_inbox", "messages_channel", "broker_feed", "attachments_read", "show",
   "rooms_convene", "rooms_convene_status", "rooms_read", "rooms_say",
-  "session_attach_current",
+  "session_attach_current", "sessions_radar", "session_peek",
   "browser_status", "browser_profiles", "browser_open", "browser_snapshot",
   "browser_click", "browser_fill", "browser_resize", "browser_screenshot",
   "browser_tabs", "browser_close",

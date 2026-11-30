@@ -80,7 +80,7 @@ async function main() {
       output: input.outputMode === "json" ? "json" : "plain", cwd: context.cwd } }) : undefined;
 
   // Help and diagnostics must not refresh/restart the service they describe.
-  if (dispatchExtension?.api !== 2 && shouldEnsureBrokerUptodateForCommand(command, commandArgs)) {
+  if (dispatchExtension?.api !== 2 && command !== "radar" && command !== "peek" && shouldEnsureBrokerUptodateForCommand(command, commandArgs)) {
     await ensureBrokerUptodate({
       checkpointPath: cliMtimeCheckpointPath(),
       debug: brokerUpdateDebugEnabled(context.env),
@@ -134,7 +134,11 @@ async function main() {
   }
 
   const resolvedCommand = registration.canonicalName ?? registration.name;
-  const handler = await loadScoutCommandHandler(resolvedCommand as Parameters<typeof loadScoutCommandHandler>[0]);
+  const handler = resolvedCommand === "radar"
+    ? (await import("./commands/radar.ts")).runRadarCommand
+    : resolvedCommand === "peek"
+      ? (await import("./commands/peek.ts")).runPeekCommand
+      : await loadScoutCommandHandler(resolvedCommand as Parameters<typeof loadScoutCommandHandler>[0]);
   await handler(context, commandArgs);
   await exitAfterCompletedCommand(resolvedCommand, commandArgs);
 }

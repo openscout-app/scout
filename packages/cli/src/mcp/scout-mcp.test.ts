@@ -3136,4 +3136,126 @@ describe("MCP crew role resolution and whoami summary", () => {
       },
     });
   });
+
+  test("exposes read-only sessions_radar and session_peek tools in the default local profile", async () => {
+    const radarCalls: Array<Record<string, unknown>> = [];
+    const briefCalls: Array<Record<string, unknown>> = [];
+    const { client } = await connectTestServer(
+      {
+        readSessionRadar: async (input) => {
+          radarCalls.push(input);
+          return {
+            schema: "scout.session-radar/v1",
+            nodeId: "node-1",
+            scannedAt: 1_700_000_000_000,
+            availability: "available",
+            totalMatched: 1,
+            truncated: false,
+            sessions: [
+              {
+                identity: { nodeId: "node-1", harness: "codex", nativeSessionId: "sess-1" },
+                links: [{ kind: "agent", id: "tlm" }],
+                title: "Milestone audit",
+                cwd: "/tmp/openscout-test",
+                repoName: "scout",
+                branch: "feat/live-session-briefs",
+                activity: {
+                  state: "working",
+                  lastActivityAt: 1_700_000_000_000,
+                  ageSeconds: 3,
+                  activeTool: "bash",
+                },
+                headline: "Checking open branches",
+                changedFileCount: 2,
+                hasBlocker: false,
+              },
+            ],
+          };
+        },
+        readSessionBrief: async (input) => {
+          briefCalls.push(input);
+          return {
+            schema: "scout.session-brief/v1",
+            identity: { nodeId: "node-1", harness: "codex", nativeSessionId: "sess-1" },
+            links: [{ kind: "agent", id: "tlm" }],
+            title: "Milestone audit",
+            cwd: "/tmp/openscout-test",
+            activity: {
+              state: "working",
+              lastActivityAt: 1_700_000_000_000,
+              ageSeconds: 3,
+              activeTool: "bash",
+            },
+            workspace: {
+              available: true,
+              repoRoot: "/tmp/openscout-test",
+              repoName: "scout",
+              branch: "feat/live-session-briefs",
+              headCommit: "1234abc",
+              dirtyFiles: ["packages/cli/src/cli/commands/radar.ts"],
+              changedCount: 1,
+              ahead: 0,
+              behind: 0,
+            },
+            goal: "Verify milestone status across repos.",
+            latestIntent: "Inspecting CLI test coverage.",
+            recentActions: [
+              {
+                kind: "command",
+                tool: "bash",
+                target: "bun test packages/cli",
+                status: "running",
+                at: 1_700_000_000_000,
+              },
+            ],
+            touchedFiles: [
+              {
+                path: "packages/cli/src/cli/commands/radar.ts",
+                state: "modified",
+                touches: 2,
+                lastTouchedAt: 1_700_000_000_000,
+              },
+            ],
+            blockers: [],
+            coverage: {
+              transcriptBytes: 4096,
+              headTailTruncated: false,
+              gitAvailable: true,
+              redacted: true,
+              scannedAt: 1_700_000_000_000,
+            },
+          };
+        },
+      },
+      { OPENSCOUT_MCP_PROFILE: "default" },
+    );
+
+    const radarResult = await client.callTool({
+      name: "sessions_radar",
+      arguments: { project: ".", activeOnly: true, limit: 10 },
+    });
+    expect(radarResult.isError).not.toBe(true);
+    expect(radarCalls).toEqual([
+      { project: "/tmp/openscout-test", activeOnly: true, limit: 10 },
+    ]);
+    expect(radarResult.structuredContent).toMatchObject({
+      schema: "scout.session-radar/v1",
+      totalMatched: 1,
+    });
+    expect((radarResult.content as Array<{ text?: string }>)[0]?.text).toContain("tlm (codex)");
+
+    const peekResult = await client.callTool({
+      name: "session_peek",
+      arguments: { ref: "tlm", harness: "codex" },
+    });
+    expect(peekResult.isError).not.toBe(true);
+    expect(briefCalls).toEqual([{ ref: "tlm", harness: "codex" }]);
+    expect(peekResult.structuredContent).toMatchObject({
+      schema: "scout.session-brief/v1",
+      goal: "Verify milestone status across repos.",
+    });
+    expect((peekResult.content as Array<{ text?: string }>)[0]?.text).toContain(
+      "session:  node-1/codex/sess-1 (tlm)",
+    );
+  });
 });
