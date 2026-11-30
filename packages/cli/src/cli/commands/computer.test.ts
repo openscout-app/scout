@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { createScoutComputerClient, type ScoutComputerClient } from "@openscout/runtime";
+import type { ScoutComputerClient } from "@openscout/runtime";
 import { createScoutCommandContext, type ScoutCommandContext } from "../context.ts";
-import { OWN_SOCKET_LEASE_NOTICE, runComputerCommand } from "./computer.ts";
+import { runComputerCommand } from "./computer.ts";
 
 function makeContext(outputMode: "plain" | "json" = "plain"): { context: ScoutCommandContext; lines: string[] } {
   const lines: string[] = [];
@@ -24,12 +24,9 @@ function stubClient(): { client: ScoutComputerClient; calls: Array<{ method: str
       return {
         source: "scout-computer",
         available: true,
-        binaryPath: "/Applications/ScoutComputer.app/Contents/MacOS/ScoutComputer",
-        agentUrl: "ws://127.0.0.1:4319",
         agentConnected: true,
         driveState: "idle",
         activeLeaseId: null,
-        layer: { active: false, owner: "caller" },
         permissions: { accessibility: "granted", screenRecording: "granted" },
       };
     },
@@ -117,54 +114,116 @@ describe("scout computer CLI", () => {
   test("dispatches drive, layer, windows, screenshot, focus, click, key, and ocr subcommands", async () => {
     const { client, calls } = stubClient();
     const run = makeContext("plain");
+    const lease = ["--lease-id", "lease-1"];
 
-    await runComputerCommand(run.context, ["drive", "begin", "--task", "Check site"], client);
+    await runComputerCommand(run.context, ["drive", "begin", "--task", "Check site", "--targets", "com.google.Chrome"], client);
     expect(calls.at(-1)?.method).toBe("driveBegin");
     expect(run.lines.at(-1)).toContain("lease-1");
 
-    await runComputerCommand(run.context, ["drive", "note", "Checking robots.txt", "--lease-id", "lease-1"], client);
+    await runComputerCommand(run.context, ["drive", "note", "Checking robots.txt", ...lease], client);
     expect(calls.at(-1)).toEqual({ method: "driveNote", args: { line: "Checking robots.txt", leaseId: "lease-1" } });
 
-    await runComputerCommand(run.context, ["drive", "release", "--lease-id", "lease-1", "--outcome", "done"], client);
+    await runComputerCommand(run.context, ["drive", "release", ...lease, "--outcome", "done"], client);
     expect(calls.at(-1)?.method).toBe("driveRelease");
 
-    await runComputerCommand(run.context, ["layer", "open", "--bundle-id", "com.google.Chrome", "--window-title", "Cloudflare"], client);
-    expect(calls.at(-1)?.method).toBe("layerOpen");
+    await runComputerCommand(run.context, ["layer", "open", "--bundle-id", "com.google.Chrome", ...lease], client);
+    expect(calls.at(-1)).toEqual({ method: "layerOpen", args: { bundleId: "com.google.Chrome", width: undefined, height: undefined, pip: undefined, leaseId: "lease-1" } });
 
-    await runComputerCommand(run.context, ["layer", "snapshot", "--output", "/tmp/layer.png"], client);
+    await runComputerCommand(run.context, ["layer", "snapshot", "--output", "/tmp/layer.png", ...lease], client);
     expect(run.lines.at(-1)).toContain("/tmp/layer.png");
 
-    await runComputerCommand(run.context, ["layer", "close"], client);
+    await runComputerCommand(run.context, ["layer", "close", ...lease], client);
     expect(calls.at(-1)?.method).toBe("layerClose");
 
-    await runComputerCommand(run.context, ["windows", "--app", "Google Chrome", "--raise"], client);
-    expect(calls.at(-1)).toEqual({
-      method: "listWindows",
-      args: { bundleId: undefined, app: "Google Chrome", pid: undefined, raise: true },
-    });
+    await runComputerCommand(run.context, ["windows"], client);
+    expect(calls.at(-1)).toEqual({ method: "listWindows", args: { bundleId: undefined, pid: undefined } });
+    await runComputerCommand(run.context, ["windows", "--bundle-id", "com.google.Chrome", ...lease], client);
+    expect(calls.at(-1)).toEqual({ method: "listWindows", args: { bundleId: "com.google.Chrome", pid: undefined, leaseId: "lease-1" } });
 
-    await runComputerCommand(run.context, ["screenshot", "--bundle-id", "com.google.Chrome", "--output", "/tmp/c.png"], client);
+    await runComputerCommand(run.context, ["screenshot", "--bundle-id", "com.google.Chrome", "--output", "/tmp/c.png", ...lease], client);
     expect(run.lines.at(-1)).toContain("/tmp/c.png");
 
-    await runComputerCommand(run.context, ["focus", "--bundle-id", "com.google.Chrome", "--title", "Scout"], client);
-    expect(calls.at(-1)?.method).toBe("focus");
+    await runComputerCommand(run.context, ["focus", "--bundle-id", "com.google.Chrome", "--launch", ...lease], client);
+    expect(calls.at(-1)).toEqual({ method: "focus", args: { bundleId: "com.google.Chrome", pid: undefined, leaseId: "lease-1", launch: true } });
 
-    await runComputerCommand(run.context, ["click", "--x", "100", "--y", "200"], client);
-    expect(calls.at(-1)).toEqual({ method: "act", args: { kind: "click", x: 100, y: 200 } });
+    await runComputerCommand(run.context, ["click", "--x", "100", "--y", "200", ...lease], client);
+    expect(calls.at(-1)).toEqual({ method: "act", args: { kind: "click", leaseId: "lease-1", x: 100, y: 200 } });
 
-    await runComputerCommand(run.context, ["key", "l", "--modifiers", "cmd,shift", "--bundle-id", "com.google.Chrome"], client);
+    await runComputerCommand(run.context, ["key", "l", "--modifiers", "cmd,shift", "--bundle-id", "com.google.Chrome", ...lease], client);
     expect(calls.at(-1)).toEqual({
       method: "act",
       args: {
         kind: "key",
+        leaseId: "lease-1",
         key: "l",
         modifiers: ["cmd", "shift"],
-        target: { bundleId: "com.google.Chrome", app: undefined, pid: undefined },
+        target: { bundleId: "com.google.Chrome", pid: undefined },
       },
     });
 
-    await runComputerCommand(run.context, ["ocr", "/tmp/c.png"], client);
-    expect(calls.at(-1)).toEqual({ method: "act", args: { kind: "ocr", imagePath: "/tmp/c.png" } });
+    await runComputerCommand(run.context, ["ocr", "--bundle-id", "com.google.Chrome", ...lease], client);
+    expect(calls.at(-1)).toEqual({ method: "act", args: { kind: "ocr", leaseId: "lease-1", target: { bundleId: "com.google.Chrome", pid: undefined } } });
+  });
+
+  test("a flag that was removed is refused by name, and the client is not called", async () => {
+    const { client, calls } = stubClient();
+    const run = makeContext("plain");
+    const lease = ["--lease-id", "lease-1"];
+    const removed: Array<[string[], string]> = [
+      [["windows", "--bundle-id", "com.google.Chrome", "--raise", ...lease], "--raise is not taken"],
+      [["focus", "--bundle-id", "com.google.Chrome", "--title", "Scout", ...lease], "--title is not taken"],
+      [["focus", "--bundle-id", "com.google.Chrome", "--title=Scout", ...lease], "--title is not taken"],
+      [["drive", "begin", "--task", "t", "--targets", "com.apple.mail", "--pointer-control"], "--pointer-control is not taken"],
+      [["layer", "open", "--bundle-id", "com.google.Chrome", "--window-title", "Cloudflare", ...lease], "--window-title is not taken"],
+      [["layer", "open", "--pid", "42", ...lease], "--pid is not taken by layer open"],
+      [["layer", "open", "--window-id", "7", ...lease], "--window-id is not taken by layer open"],
+      [["ocr", "/tmp/c.png", ...lease], "not an image file"],
+      [["ocr", "--input", "/tmp/c.png", ...lease], "--input is not taken"],
+    ];
+    for (const [args, said] of removed) await expect(runComputerCommand(run.context, args, client), args.join(" ")).rejects.toThrow(said);
+    expect(calls).toEqual([]);
+    const help = makeContext("plain");
+    await runComputerCommand(help.context, ["help"], client);
+    for (const gone of ["--raise", "--title", "--pointer-control", "--window-title", "imagePath", "--app ", "--app <"]) expect(help.lines[0], gone).not.toContain(gone);
+    expect(help.lines[0]).not.toMatch(/older|blink|another way|fall back/i);
+    for (const phrase of ["scoped_lease_required", "host_agent_unsupported"]) expect(help.lines[0]).toContain(phrase);
+  });
+
+  test("an app named by display name is refused by name on every command that takes a target", async () => {
+    const { client, calls } = stubClient();
+    const said = "--app is not taken: an app is named by its bundle id, not its display name. Pass --bundle-id; scout computer windows with no target lists the bundle ids.";
+    const lease = ["--lease-id", "lease-1"];
+    for (const args of [
+      ["windows", "--app", "Safari", ...lease], ["windows", "--app=Safari"], ["screenshot", "--app", "Safari", ...lease], ["focus", "--app", "Safari", ...lease],
+      ["inspect", "--app", "Safari", ...lease], ["inspect", "--bundle-id", "com.apple.Safari", "--app", "Safari", ...lease], ["click", "--x", "1", "--y", "2", "--app", "Safari", ...lease],
+      ["type", "hello", "--app", "Safari", ...lease], ["key", "return", "--app", "Safari", ...lease], ["scroll", "--x", "1", "--y", "2", "--app", "Safari", ...lease],
+      ["drag", "--from-x", "1", "--from-y", "2", "--to-x", "3", "--to-y", "4", "--app", "Safari", ...lease], ["ocr", "--app", "Safari", ...lease],
+    ]) {
+      let error: unknown;
+      await runComputerCommand(makeContext("plain").context, args, client).catch((caught) => { error = caught; });
+      expect((error as Error | undefined)?.message, args.join(" ")).toBe(said);
+    }
+    expect(calls).toEqual([]);
+    // --apps, the bundle ids for an agent screen, is another flag and still taken.
+    await runComputerCommand(makeContext("plain").context, ["layer", "place", "--apps", "com.apple.Safari", ...lease], client);
+    expect(calls.at(-1)?.method).toBe("layerPlace");
+  });
+
+  test("a call the client refuses for want of a lease fails the command with the client's sentence", async () => {
+    const { client } = stubClient();
+    const refusal = "Scout Computer reads and acts on an app only under a scoped lease. Nothing was run. (scoped_lease_required)";
+    const refusing: ScoutComputerClient = {
+      ...client,
+      async driveBegin() { return { source: "scout-computer", ok: false, action: "drive_begin", error: refusal, at: 1 }; },
+      async inspect() { return { source: "scout-computer", ok: false, action: "inspect", error: refusal, at: 1 }; },
+      async layerStatus() { return { active: false, handoff: { via: "runtime", error: refusal, code: "scoped_lease_required" } }; },
+    };
+    await expect(runComputerCommand(makeContext("plain").context, ["drive", "begin", "--task", "Check site"], refusing)).rejects.toThrow("scoped_lease_required");
+    await expect(runComputerCommand(makeContext("plain").context, ["inspect", "--bundle-id", "com.apple.mail"], refusing)).rejects.toThrow("scoped_lease_required");
+    // layer status is a reading, not a receipt: it says why there is nothing to read.
+    const run = makeContext("plain");
+    await runComputerCommand(run.context, ["layer", "status"], refusing);
+    expect(run.lines.at(-1)).toBe(`active: no\n${refusal}`);
   });
 
   test("drive note reports a trimmed line and fails on a failed receipt", async () => {
@@ -182,11 +241,11 @@ describe("scout computer CLI", () => {
     const failingClient: ScoutComputerClient = {
       ...client,
       async driveNote() {
-        return { source: "scout-computer", ok: false, action: "drive_note", error: "Scout Computer has no active drive lease for this note; call scout_computer_drive_begin first.", at: 1000 };
+        return { source: "scout-computer", ok: false, action: "drive_note", error: "Scout Computer did not store the note: the lease is not active.", at: 1000 };
       },
     };
-    await expect(runComputerCommand(makeContext("plain").context, ["drive", "note", "Checking"], failingClient)).rejects.toThrow(
-      "no active drive lease",
+    await expect(runComputerCommand(makeContext("plain").context, ["drive", "note", "Checking", "--lease-id", "lease-1"], failingClient)).rejects.toThrow(
+      "the lease is not active",
     );
   });
 
@@ -203,18 +262,16 @@ describe("scout computer CLI", () => {
     const run = makeContext("plain");
     await runComputerCommand(run.context, ["drive", "begin", "--task", "Read mail", "--targets", "com.apple.mail, agent-screen", "--tiers", "read,act", "--screen", "live"], pending);
     expect(calls.at(-1)).toEqual({ method: "driveBegin", args: {
-      targets: ["com.apple.mail", "agent-screen"], revealDriveToken: true, tiers: ["read", "act"], screen: "live", task: "Read mail", agent: undefined, mode: "background", pointerControl: false,
+      targets: ["com.apple.mail", "agent-screen"], revealDriveToken: true, tiers: ["read", "act"], screen: "live", task: "Read mail", agent: undefined, mode: "background",
     } });
     expect(run.lines.at(-1)).toBe("drive_begin: ok · lease-2 · consent: pending\nThe operator has been asked at the host. Retry the act; it answers pending until they decide.");
 
-    // Without --targets nothing about scope is passed, as before.
-    await runComputerCommand(run.context, ["drive", "begin", "--task", "Check site"], client);
-    expect(calls.at(-1)?.args).toEqual({ task: "Check site", agent: undefined, mode: "background", pointerControl: false });
-    expect(run.lines.at(-1)).toBe("drive_begin: ok · lease-1");
+    // Without --targets nothing about scope is passed: the client refuses such a begin.
+    await runComputerCommand(run.context, ["drive", "begin", "--task", "Check site", "--tiers", "act"], client);
+    expect(calls.at(-1)?.args).toEqual({ tiers: ["act"], task: "Check site", agent: undefined, mode: "background" });
 
     await expect(runComputerCommand(run.context, ["drive", "begin", "--task", "t", "--targets", "com.apple.mail", "--tiers", "admin"], client)).rejects.toThrow("--tiers must be read, act, or read,act");
     await expect(runComputerCommand(run.context, ["drive", "begin", "--task", "t", "--targets", "com.apple.mail", "--screen", "both"], client)).rejects.toThrow("--screen must be agent or live");
-    await expect(runComputerCommand(run.context, ["drive", "begin", "--task", "t", "--tiers", "act"], client)).rejects.toThrow("need --targets");
 
     const help = makeContext("plain");
     await runComputerCommand(help.context, ["help"], client);
@@ -284,8 +341,7 @@ describe("scout computer CLI", () => {
     await runComputerCommand(run.context, ["layer", "place", "--apps", "com.apple.mail", ...flags], client);
     expect(calls.at(-1)).toEqual({ method: "layerPlace", args: { apps: ["com.apple.mail"], ...ref } });
     await expect(runComputerCommand(run.context, ["layer", "place", "--lease-id", "lease-3"], client)).rejects.toThrow("--apps");
-    await expect(runComputerCommand(run.context, ["layer", "open", "--apps", "com.apple.mail"], client)).rejects.toThrow("--lease-id");
-    // Without --lease-id nothing about a lease is passed.
+    // Without --lease-id nothing about a lease is passed: the client refuses such a call.
     await runComputerCommand(run.context, ["layer", "close", "--screen-id", "screen-1"], client);
     expect(calls.at(-1)).toEqual({ method: "layerClose", args: {} });
     const help = makeContext("plain");
@@ -294,7 +350,7 @@ describe("scout computer CLI", () => {
     expect(help.lines[0]).toContain("go back when the run ends");
   });
 
-  test("drive begin passes --join-screen and --join-role together, and only with --targets", async () => {
+  test("drive begin passes --join-screen and --join-role together", async () => {
     const { client, calls } = stubClient();
     const run = makeContext("plain");
     await runComputerCommand(run.context, ["drive", "begin", "--task", "Watch", "--targets", "agent-screen", "--tiers", "read", "--join-screen", "screen-9", "--join-role", "watch"], client);
@@ -311,7 +367,6 @@ describe("scout computer CLI", () => {
       [["--targets", "agent-screen", "--join-role", "watch"], "go together"],
       [["--targets", "agent-screen", "--join-screen", "screen-9", "--join-role", "opener"], "watch or act"],
       [["--targets", "agent-screen", "--join-screen", "screen-9", "--join-role", "private"], "watch or act"],
-      [["--join-screen", "screen-9", "--join-role", "watch"], "scoped lease"],
     ];
     for (const [flags, said] of refused) {
       await expect(runComputerCommand(run.context, ["drive", "begin", "--task", "t", ...flags], client), flags.join(" ")).rejects.toThrow(said);
@@ -319,7 +374,7 @@ describe("scout computer CLI", () => {
     expect(calls).toHaveLength(before);
   });
 
-  test("layer open takes --sharing and layer share changes it, both only with --lease-id", async () => {
+  test("layer open takes --sharing and layer share changes it", async () => {
     const { client, calls } = stubClient();
     const run = makeContext("plain");
     const lease = ["--lease-id", "lease-3", "--drive-token", "tok"];
@@ -337,8 +392,6 @@ describe("scout computer CLI", () => {
       [["layer", "share", ...lease], "--sharing private|watch|act"],
       [["layer", "share", "--sharing", "everyone", ...lease], "private, watch or act"],
       [["layer", "open", "--sharing", "public", ...lease], "private, watch or act"],
-      [["layer", "share", "--sharing", "watch"], "--lease-id"],
-      [["layer", "open", "--sharing", "watch"], "--lease-id"],
       [["layer", "close", "--sharing", "watch", ...lease], "layer open or layer share"],
     ];
     for (const [args, said] of refused) await expect(runComputerCommand(run.context, args, client), args.join(" ")).rejects.toThrow(said);
@@ -355,161 +408,44 @@ describe("scout computer CLI", () => {
     const { client, calls } = stubClient();
     const run = makeContext("plain");
     await runComputerCommand(run.context, ["inspect", "--bundle-id", "com.apple.mail", "--lease-id", "lease-2"], client);
-    expect(calls.at(-1)).toEqual({ method: "inspect", args: { bundleId: "com.apple.mail", app: undefined, pid: undefined, leaseId: "lease-2" } });
+    expect(calls.at(-1)).toEqual({ method: "inspect", args: { bundleId: "com.apple.mail", pid: undefined, leaseId: "lease-2" } });
     await runComputerCommand(run.context, ["screenshot", "--bundle-id", "com.apple.mail", "--lease-id", "lease-2"], client);
     expect(calls.at(-1)?.args).toMatchObject({ bundleId: "com.apple.mail", leaseId: "lease-2" });
   });
 
-  // A fake agent on a free port: answers each request and records when the
-  // command's socket opens and closes.
-  function fakeAgent(beginOk = true) {
-    const seen = { opened: 0, closed: 0, methods: [] as string[] };
-    let onClose: () => void = () => {};
-    const closed = new Promise<void>((resolve) => { onClose = resolve; });
-    const server = Bun.serve({
-      port: 0,
-      hostname: "127.0.0.1",
-      fetch(request, srv) {
-        return srv.upgrade(request) ? undefined : new Response("not a websocket", { status: 400 });
-      },
-      websocket: {
-        open() { seen.opened += 1; },
-        message(socket, raw) {
-          const frame = JSON.parse(String(raw)) as { id: string; method: string };
-          seen.methods.push(frame.method);
-          const result = frame.method === "drive.status" ? { snapshot: JSON.stringify({ state: "idle", leases: [] }) }
-            : frame.method === "drive.begin" ? (beginOk ? { status: "driving", lease: JSON.stringify({ leaseId: "drive_direct_00000001", status: "driving" }) } : undefined)
-            : {};
-          if (!result) { socket.send(JSON.stringify({ id: frame.id, ok: false, error: "refused" })); return; }
-          socket.send(JSON.stringify({ id: frame.id, ok: true, result }));
-        },
-        close() { seen.closed += 1; onClose(); },
-      },
-    });
-    const makeClient = (extra: Parameters<typeof createScoutComputerClient>[0] = {}) => createScoutComputerClient({
-      ...extra,
-      agentPort: server.port,
-      agentCapabilityTokenPath: "/nonexistent/scout-computer-test-token",
-      execImpl: async () => { throw new Error("no binary in this test"); },
-    });
-    const within = (ms: number) => Promise.race([
-      closed.then(() => true),
-      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), ms)),
-    ]);
-    return { seen, server, makeClient, closedWithin: within };
+  // One process per command: a client the command made is closed when it ends.
+  function closing(): { made: () => ScoutComputerClient; closes: () => number } {
+    let closes = 0;
+    return { made: () => ({ ...stubClient().client, close() { closes += 1; } }), closes: () => closes };
   }
 
-  test("a command that made its own client closes the agent socket when it ends", async () => {
-    const agent = fakeAgent();
-    try {
-      const run = makeContext("json");
-      await runComputerCommand(run.context, ["drive", "status", "--json"], undefined, agent.makeClient);
-      expect(JSON.parse(run.lines.join("\n"))).toMatchObject({ connected: true, state: "idle" });
-      expect(run.lines).not.toContain(OWN_SOCKET_LEASE_NOTICE);
-      expect(agent.seen.opened).toBe(1);
-      expect(agent.seen.methods).toEqual(["drive.status"]);
-      expect(await agent.closedWithin(2_000)).toBe(true);
-    } finally {
-      agent.server.stop(true);
-    }
-  });
+  test("a command that made its own client closes it when it ends, and when it fails", async () => {
+    const ok = closing();
+    const run = makeContext("json");
+    await runComputerCommand(run.context, ["drive", "status", "--json"], undefined, ok.made);
+    expect(JSON.parse(run.lines.join("\n"))).toMatchObject({ connected: true, state: "idle" });
+    expect(ok.closes()).toBe(1);
 
-  test("a command that fails still closes the agent socket", async () => {
-    const agent = fakeAgent();
-    try {
-      let made: ScoutComputerClient | undefined;
-      const failing = () => {
-        const real = agent.makeClient();
-        made = { ...real, async driveNote(args) { await real.driveStatus(); return { source: "scout-computer", ok: false, action: "drive_note", error: "no lease", at: 1 }; } };
-        return made;
-      };
-      await expect(runComputerCommand(makeContext("plain").context, ["drive", "note", "Checking"], undefined, failing)).rejects.toThrow("no lease");
-      expect(agent.seen.opened).toBe(1);
-      expect(await agent.closedWithin(2_000)).toBe(true);
-    } finally {
-      agent.server.stop(true);
-    }
-  });
+    // A begin ends like any other command: no lease is held by this process.
+    const begin = closing();
+    await runComputerCommand(makeContext("json").context, ["drive", "begin", "--task", "Read mail", "--targets", "com.apple.mail", "--json"], undefined, begin.made);
+    expect(begin.closes()).toBe(1);
 
-  test("a drive begin on the command's own socket keeps the socket open and says so on stderr", async () => {
-    const agent = fakeAgent();
-    let made: ScoutComputerClient | undefined;
-    try {
-      const out: string[] = [];
-      const err: string[] = [];
-      const context = createScoutCommandContext({ cwd: process.cwd(), env: {}, outputMode: "json", stdout: (line) => { out.push(line); }, stderr: (line) => { err.push(line); }, isTty: false });
-      await runComputerCommand(context, ["drive", "begin", "--task", "Check site", "--json"], undefined, () => (made = agent.makeClient()));
-      expect(JSON.parse(out.join("\n"))).toMatchObject({ ok: true, action: "drive_begin", leaseId: "drive_direct_00000001" });
-      expect(err).toEqual([OWN_SOCKET_LEASE_NOTICE]);
-      expect(agent.seen.methods).toContain("drive.begin");
-      expect(made?.holdsOwnSocketLease?.()).toBe(true);
-      expect(await agent.closedWithin(300)).toBe(false);
-      // Released on the same socket, the lease no longer holds the client open.
-      await made!.driveRelease({ leaseId: "drive_direct_00000001" });
-      expect(made?.holdsOwnSocketLease?.()).toBe(false);
-    } finally {
-      made?.close?.();
-      agent.server.stop(true);
-    }
-  });
+    const failed = closing();
+    const failing = () => ({ ...failed.made(), async driveNote() { return { source: "scout-computer" as const, ok: false, action: "drive_note", error: "no lease", at: 1 }; } });
+    await expect(runComputerCommand(makeContext("plain").context, ["drive", "note", "Checking"], undefined, failing)).rejects.toThrow("no lease");
+    expect(failed.closes()).toBe(1);
 
-  test("a refused drive begin on the command's own socket closes it", async () => {
-    const agent = fakeAgent(false);
-    try {
-      const run = makeContext("plain");
-      await expect(runComputerCommand(run.context, ["drive", "begin", "--task", "Check site"], undefined, agent.makeClient)).rejects.toThrow("refused");
-      expect(run.lines).not.toContain(OWN_SOCKET_LEASE_NOTICE);
-      expect(agent.seen.opened).toBe(1);
-      expect(await agent.closedWithin(2_000)).toBe(true);
-    } finally {
-      agent.server.stop(true);
-    }
-  });
-
-  test("a drive begin through the runtime closes the client and leaves no agent socket open", async () => {
-    const agent = fakeAgent();
-    const runtime: string[] = [];
-    let closes = 0;
-    try {
-      const run = makeContext("json");
-      const makeClient = () => {
-        const real = agent.makeClient({
-          runtimeRequestImpl: async (_method, path) => {
-            runtime.push(path);
-            if (path === "/capabilities") return { status: 200, body: { reachable: true, leased: true, methods: ["drive.begin", "drive.status", "drive.release"] } };
-            if (path === "/drive/begin") return { status: 200, body: { leaseId: "drive_runtime_00000001", driveToken: "tok-test", consent: "active", lease: { leaseId: "drive_runtime_00000001" } } };
-            return { status: 200, body: { status: "ok" } };
-          },
-        });
-        const close = real.close!.bind(real);
-        real.close = () => { closes += 1; close(); };
-        return real;
-      };
-      await runComputerCommand(run.context, ["drive", "begin", "--task", "Read mail", "--targets", "com.apple.mail", "--json"], undefined, makeClient);
-      expect(JSON.parse(run.lines.join("\n"))).toMatchObject({ ok: true, action: "drive_begin", leaseId: "drive_runtime_00000001" });
-      expect(runtime).toContain("/drive/begin");
-      expect(agent.seen.methods).not.toContain("drive.begin");
-      expect(run.lines).not.toContain(OWN_SOCKET_LEASE_NOTICE);
-      expect(closes).toBe(1);
-      await new Promise((resolve) => setTimeout(resolve, 200));
-      expect(agent.seen.opened - agent.seen.closed).toBe(0);
-    } finally {
-      agent.server.stop(true);
-    }
+    const thrown = closing();
+    await expect(runComputerCommand(makeContext("plain").context, ["drive", "begin"], undefined, thrown.made)).rejects.toThrow("--task");
+    expect(thrown.closes()).toBe(1);
   });
 
   test("a client the caller passed in is left open", async () => {
-    const agent = fakeAgent();
-    const client = agent.makeClient();
-    try {
-      await runComputerCommand(makeContext("json").context, ["drive", "status", "--json"], client);
-      expect(agent.seen.opened).toBe(1);
-      expect(await agent.closedWithin(300)).toBe(false);
-      await runComputerCommand(makeContext("json").context, ["drive", "status", "--json"], client);
-      expect(agent.seen.opened).toBe(1);
-    } finally {
-      client.close?.();
-      agent.server.stop(true);
-    }
+    const mine = closing();
+    const client = mine.made();
+    await runComputerCommand(makeContext("json").context, ["drive", "status", "--json"], client);
+    await runComputerCommand(makeContext("json").context, ["drive", "status", "--json"], client);
+    expect(mine.closes()).toBe(0);
   });
 });

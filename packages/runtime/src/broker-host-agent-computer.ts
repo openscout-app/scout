@@ -98,7 +98,7 @@ export const HOST_AGENT_COMPUTER_LIMITS = Object.freeze({
 /**
  * Methods that exist only in a Scout Computer with leased computer use. An
  * agent that lists none of them predates this route family, and every route
- * here answers `host_agent_unsupported` so the caller keeps its old path.
+ * here answers `host_agent_unsupported`, and the caller refuses the call.
  */
 export const LEASED_COMPUTER_METHODS = Object.freeze([
   "windows.order", "windows.list", "ui.inspect", "capture.ocr", "allowances.show",

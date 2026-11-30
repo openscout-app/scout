@@ -1,6 +1,6 @@
 /**
- * Scout Computer native desktop protocol contracts: status, windows, screenshots,
- * focus, Accessibility UI inspection, and direct GUI actions.
+ * Scout Computer protocol contracts: status, agent screens, windows, screenshots,
+ * focus, Accessibility UI inspection, and acts under a lease.
  */
 
 export type ComputerActKind =
@@ -13,48 +13,20 @@ export type ComputerActKind =
   | "ax_set"
   | "ocr";
 
-export type ComputerLayerBounds = {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-};
-
-export type ComputerLayerWindow = {
-  windowId?: number;
-  pid?: number;
-  bundleId?: string;
-  title?: string;
-  frame?: ComputerLayerBounds;
-  originalFrame?: ComputerLayerBounds;
-};
-
+/** The agent screen of a lease. What the host said, or why the call was refused, is under `handoff`. */
 export type ComputerLayerStatus = {
   active: boolean;
-  owner?: "caller" | "detached";
-  pid?: number;
-  subject?: { bundleId?: string; pid?: number };
-  layer?: {
-    pid: number;
-    displayId?: number;
-    bounds?: ComputerLayerBounds;
-    pip?: boolean;
-    paused?: boolean;
-    takenOver?: boolean;
-    windows?: ComputerLayerWindow[];
-  };
+  owner?: "detached";
   handoff?: Record<string, unknown>;
 };
 
 export type ComputerStatus = {
   source?: "scout-computer";
+  /** True when the runtime reaches a Scout Computer that serves leases. */
   available: boolean;
-  binaryPath: string | null;
-  agentUrl: string;
   agentConnected: boolean;
   driveState?: string;
   activeLeaseId?: string | null;
-  layer?: ComputerLayerStatus;
   permissions?: {
     accessibility?: string;
     screenRecording?: string;
