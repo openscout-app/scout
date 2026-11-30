@@ -37,6 +37,12 @@ export const SESSION_BRIEF_FULL_READ_MAX_BYTES = 512 * 1024;
 export const SESSION_BRIEF_HEAD_READ_BYTES = 64 * 1024;
 export const SESSION_BRIEF_TAIL_READ_BYTES = 256 * 1024;
 export const SESSION_BRIEF_ACTIVE_WINDOW_MS = 30_000;
+/**
+ * Maximum age of an unclosed tool call before it is treated as abandoned rather
+ * than actively running. Long enough for builds/tests inside one tool call,
+ * short enough that crashed sessions from hours ago never show as `working`.
+ */
+export const SESSION_BRIEF_OPEN_ACTION_WINDOW_MS = 15 * 60_000;
 export const SESSION_BRIEF_GIT_TIMEOUT_MS = 1_500;
 
 const MAX_CONCURRENT_BRIEF_READS = 8;
@@ -45,6 +51,9 @@ const RADAR_DEFAULT_LIMIT = 25;
 const RADAR_MAX_LIMIT = 100;
 const RADAR_MAX_CANDIDATE_SCANS = 200;
 const RADAR_SCAN_CONCURRENCY = 8;
+/** Default active roll-call window for radar: active, live process, or touched within 2h. */
+export const RADAR_DEFAULT_MAX_AGE_SECONDS = 2 * 3_600;
+export const RADAR_MAX_AGE_SECONDS_CAP = 365 * 86_400;
 
 export type SessionBriefReadDeps = ObservedSessionReadDeps & {
   now?: () => number;
@@ -1323,6 +1332,8 @@ function projectTranscriptBrief(input: {
 
   const runningActions = [...openActions.values()].filter((act) => !act.awaitingApproval);
   const newestOpenAction = runningActions.at(-1) ?? null;
+  const openActionFresh = newestOpenAction !== null
+    && (lastActivityAt === null || (nowMs - lastActivityAt) < SESSION_BRIEF_OPEN_ACTION_WINDOW_MS);
 
   let state: ObservedSessionActivityState;
   let activeTool: string | null = null;
@@ -1336,7 +1347,7 @@ function projectTranscriptBrief(input: {
       ?? (transcript.attention?.pending?.tool ? redactAndClip(transcript.attention.pending.tool, 64) : null)
       ?? newestOpenAction?.tool
       ?? null;
-  } else if (newestOpenAction) {
+  } else if (openActionFresh) {
     state = "working";
     activeTool = newestOpenAction.tool;
   } else if (lastFatalErrorText !== null || lastStepFailed) {
@@ -1634,7 +1645,7 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
     try {
       for (const key of url.searchParams.keys()) {
         if (
-          !["limit", "project", "activeOnly"].includes(key)
+          !["limit", "project", "activeOnly", "maxAgeSeconds", "all"].includes(key)
           || url.searchParams.getAll(key).length !== 1
         ) {
           throw new ObservedSessionReadError(400, "invalid_session_query");
@@ -1658,9 +1669,43 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
       }
       const activeOnly = rawActiveOnly === "1" || rawActiveOnly === "true";
 
+      const rawAll = url.searchParams.get("all");
+      if (rawAll !== null && !["1", "true", "0", "false"].includes(rawAll)) {
+        throw new ObservedSessionReadError(400, "invalid_session_query");
+      }
+      const includeAll = rawAll === "1" || rawAll === "true";
+
+      const rawMaxAgeSeconds = url.searchParams.get("maxAgeSeconds");
+      let explicitMaxAgeSeconds: number | null = null;
+      if (rawMaxAgeSeconds !== null) {
+        const parsedAge = Number(rawMaxAgeSeconds);
+        if (!Number.isInteger(parsedAge) || parsedAge < 1 || parsedAge > RADAR_MAX_AGE_SECONDS_CAP) {
+          throw new ObservedSessionReadError(400, "invalid_session_query");
+        }
+        explicitMaxAgeSeconds = parsedAge;
+      }
+      if (includeAll && explicitMaxAgeSeconds !== null) {
+        throw new ObservedSessionReadError(400, "invalid_session_query");
+      }
+      const effectiveMaxAgeSeconds = includeAll
+        ? null
+        : (explicitMaxAgeSeconds ?? RADAR_DEFAULT_MAX_AGE_SECONDS);
+
       const cached = (deps.readCache ?? getCachedTailDiscovery)();
       const built = buildObservedSessionInventory({ ...deps, readCache: () => cached }, 2_000);
       const inventory = deps.nameSessions ? deps.nameSessions(built) : built;
+
+      const liveProcessKeys = new Set<string>();
+      for (const proc of cached.processes ?? []) {
+        if (!proc.nativeSessionId || !proc.source) continue;
+        liveProcessKeys.add(
+          observedSessionKey({
+            nodeId: deps.nodeId,
+            harness: observedHarness(proc.source),
+            nativeSessionId: proc.nativeSessionId,
+          }),
+        );
+      }
 
       const transcriptByKey = new Map<string, DiscoveredTranscript>();
       for (const transcript of cached.transcripts.slice(0, 2_000)) {
@@ -1735,6 +1780,14 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
           return null;
         }
         if (activeOnly && !isRadarActiveState(activity.state)) {
+          return null;
+        }
+        if (
+          effectiveMaxAgeSeconds !== null
+          && !isRadarActiveState(activity.state)
+          && !liveProcessKeys.has(observedSessionKey(row.identity))
+          && (activity.ageSeconds === null || activity.ageSeconds > effectiveMaxAgeSeconds)
+        ) {
           return null;
         }
 

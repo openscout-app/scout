@@ -23,7 +23,7 @@ import type { AgentEndpoint, FlightRecord } from "@openscout/protocol";
 import type { RuntimeRegistrySnapshot } from "./registry.js";
 import { projectHomeAgents } from "./broker-home-service.js";
 import { isWorkingFlightState } from "./broker-local-invocation-helpers.js";
-import { isStaleLocalEndpoint } from "./broker-endpoint-selection.js";
+import { isEndpointOnlineState, isStaleLocalEndpoint } from "./broker-endpoint-selection.js";
 import { runtimeSessionAddressForEndpoint } from "./runtime-session-address.js";
 
 /** Bounded roster: enough to show what a machine is doing, never its whole registry. */
@@ -36,6 +36,14 @@ export const MESH_NODE_STATE_WORK_LIMIT = 16;
  * so the list is longer than the roster but still capped.
  */
 export const MESH_NODE_STATE_PROJECT_LIMIT = 64;
+/**
+ * Maximum age for a non-working endpoint without an active flight to still count
+ * as a live session in node-state roll calls. Endpoints that crashed without
+ * writing an offline/stopped state age out after 4h instead of staying "live".
+ */
+export const MESH_NODE_STATE_LIVE_SESSION_MAX_AGE_MS = 4 * 60 * 60 * 1_000;
+/** Threshold distinguishing real Unix epoch-ms timestamps from tiny synthetic test clocks. */
+const REAL_EPOCH_MS_FLOOR = 1_000_000_000_000;
 /** Free text crossing the mesh is clipped; this is a status line, not a log. */
 const SUMMARY_MAX = 160;
 
@@ -160,9 +168,15 @@ export type MeshNodeStateQuery = {
  */
 export function readMeshNodeState(deps: MeshNodeStateDeps, query: MeshNodeStateQuery = {}): MeshNodeStateReport {
   const snapshot = deps.snapshot();
+  const observedAt = deps.now?.() ?? Date.now();
   const nameSession = deps.sessionNamer?.();
   const node = snapshot.nodes?.[deps.nodeId] ?? null;
   const limit = deps.rosterLimit ?? MESH_NODE_STATE_ROSTER_LIMIT;
+
+  const runningFlightAgentIds = new Set<string>();
+  for (const flight of Object.values(snapshot.flights ?? {})) {
+    if (isWorkingFlightState(flight.state)) runningFlightAgentIds.add(flight.targetAgentId);
+  }
 
   const nodeSessions = Object.values(snapshot.endpoints ?? {})
     .filter((endpoint) => endpoint.nodeId === deps.nodeId)
@@ -192,10 +206,11 @@ export function readMeshNodeState(deps: MeshNodeStateDeps, query: MeshNodeStateQ
   // behind a window of finished work. Rank before the cap: live first, then
   // most recent.
   const sessions = nodeSessions.filter((endpoint) => {
+    if (!isLiveSessionEndpoint(snapshot, endpoint, observedAt, runningFlightAgentIds)) return false;
     if (ownAgentIds.has(endpoint.agentId)) return true;
     // Fresh Scout work is cardless. Its endpoint is the local authority;
     // absence from the home-screen agent roster must not erase the session.
-    if (snapshot.agents[endpoint.agentId] || isStaleLocalEndpoint(snapshot, endpoint)) return false;
+    if (snapshot.agents[endpoint.agentId]) return false;
     return (!query.agentId || endpoint.agentId === query.agentId)
       && (!query.projectRoot || endpoint.projectRoot === query.projectRoot);
   });
@@ -204,7 +219,7 @@ export function readMeshNodeState(deps: MeshNodeStateDeps, query: MeshNodeStateQ
     .filter((flight) => workTargetIds.has(flight.targetAgentId))
     .sort((a, b) => flightRank(b) - flightRank(a));
 
-  const projects = projectList(snapshot, own.map((agent) => agent.id), sessions);
+  const projects = projectList(snapshot, own.map((agent) => agent.id), sessions, nodeSessions, observedAt, runningFlightAgentIds);
   const projectLimit = deps.projectLimit ?? MESH_NODE_STATE_PROJECT_LIMIT;
 
   return {
@@ -215,7 +230,7 @@ export function readMeshNodeState(deps: MeshNodeStateDeps, query: MeshNodeStateQ
     name: node?.name ?? null,
     hostName: node?.hostName ?? null,
     capabilities: node?.capabilities ?? [],
-    observedAt: deps.now?.() ?? Date.now(),
+    observedAt,
     workload: { ...workload, truncated: own.length >= limit },
     roster: own.slice(0, limit).map((agent) => ({
       id: agent.id,
@@ -224,7 +239,7 @@ export function readMeshNodeState(deps: MeshNodeStateDeps, query: MeshNodeStateQ
       // The repo an agent belongs to, never a pane's working directory: the
       // home projection falls back to `endpoint.cwd`, and this route promises
       // not to carry that.
-      projectRoot: repoRoot(snapshot, agent.id, sessions),
+      projectRoot: repoRoot(snapshot, agent.id, nodeSessions),
       state: agent.state,
       statusLabel: agent.statusLabel,
       lastSeenAt: agent.lastSeenAt,
@@ -269,6 +284,31 @@ export function readMeshNodeState(deps: MeshNodeStateDeps, query: MeshNodeStateQ
 }
 
 /**
+ * Only genuinely online, non-stale, recently-seen endpoints count as live
+ * sessions. Offline/stopped/failed/superseded registrations and idle endpoints
+ * untouched for more than 4 hours stay out of `sessions` and
+ * `projects[].liveSessions` so a quiet machine never inflates its roll call.
+ */
+function isLiveSessionEndpoint(
+  snapshot: RuntimeRegistrySnapshot,
+  endpoint: AgentEndpoint,
+  nowMs: number,
+  runningFlightAgentIds: ReadonlySet<string>,
+): boolean {
+  if (!isEndpointOnlineState(endpoint.state) || isStaleLocalEndpoint(snapshot, endpoint)) {
+    return false;
+  }
+  if (endpoint.state === "working" || runningFlightAgentIds.has(endpoint.agentId)) {
+    return true;
+  }
+  const lastSeen = recency(endpoint);
+  if (lastSeen >= REAL_EPOCH_MS_FLOOR && nowMs >= lastSeen && (nowMs - lastSeen) > MESH_NODE_STATE_LIVE_SESSION_MAX_AGE_MS) {
+    return false;
+  }
+  return true;
+}
+
+/**
  * One row per repo root, ranked by live sessions then agent count then name.
  * Built from declared repo roots only (agent metadata, session projectRoot),
  * never a pane's cwd — the same promise the roster makes.
@@ -277,6 +317,9 @@ function projectList(
   snapshot: RuntimeRegistrySnapshot,
   agentIds: readonly string[],
   sessions: readonly AgentEndpoint[],
+  allNodeSessions: readonly AgentEndpoint[],
+  nowMs: number,
+  runningFlightAgentIds: ReadonlySet<string>,
 ): MeshNodeStateProject[] {
   const rows = new Map<string, MeshNodeStateProject>();
   const row = (root: string) => {
@@ -288,11 +331,13 @@ function projectList(
     return existing;
   };
   for (const agentId of agentIds) {
-    const root = repoRoot(snapshot, agentId, sessions);
+    const root = repoRoot(snapshot, agentId, allNodeSessions);
     if (root) row(root).agents += 1;
   }
   for (const endpoint of sessions) {
-    if (endpoint.projectRoot && !isStaleLocalEndpoint(snapshot, endpoint)) row(endpoint.projectRoot).liveSessions += 1;
+    if (endpoint.projectRoot && isLiveSessionEndpoint(snapshot, endpoint, nowMs, runningFlightAgentIds)) {
+      row(endpoint.projectRoot).liveSessions += 1;
+    }
   }
   return [...rows.values()].sort((a, b) =>
     b.liveSessions - a.liveSessions || b.agents - a.agents || a.name.localeCompare(b.name));

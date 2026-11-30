@@ -449,4 +449,54 @@ describe("scout radar and scout peek commands", () => {
       expect(help.provider).toBe("builtin");
     }
   });
+
+  test("parses --on / --machine for remote radar and peek without expanding remote --project locally", async () => {
+    const radarOpts = parseRadarCommandOptions(["--on", "remote-box", "--project", ".", "--active"], "/local/cwd");
+    expect(radarOpts.on).toBe("remote-box");
+    expect(radarOpts.project).toBe(".");
+    expect(radarOpts.activeOnly).toBe(true);
+
+    const peekOpts = parsePeekCommandOptions(["sess-1", "--machine", "remote-box", "--watch"], "/local/cwd");
+    expect(peekOpts.on).toBe("remote-box");
+    expect(peekOpts.ref).toBe("sess-1");
+    expect(peekOpts.watch).toBe(true);
+
+    // Canonical <nodeId>/<harness>/<nativeSessionId> ref unpacks into an exact tuple.
+    const canonicalQuery = buildObservedSessionBriefQuery({ ref: "remote-box-openscout/claude/sess-42" });
+    expect(canonicalQuery.get("nodeId")).toBe("remote-box-openscout");
+    expect(canonicalQuery.get("harness")).toBe("claude");
+    expect(canonicalQuery.get("nativeSessionId")).toBe("sess-42");
+    expect(canonicalQuery.get("ref")).toBeNull();
+
+    // --watch preserves --on across polls.
+    const seenOn: Array<string | undefined> = [];
+    const out = createMemoryContext("plain");
+    let poll = 0;
+    await runPeekCommand(out.context, ["sess-1", "--on", "remote-box", "--watch", "--until", "idle"], {
+      now: () => poll * 2_000,
+      sleep: async () => {},
+      readBrief: async (_ctx, opts) => {
+        seenOn.push(opts.on);
+        poll += 1;
+        return poll === 1
+          ? makeBrief()
+          : makeBrief({ activity: { state: "idle", lastActivityAt: 2, ageSeconds: 1, activeTool: null } });
+      },
+    });
+    expect(seenOn).toEqual(["remote-box", "remote-box"]);
+  });
+
+  test("parses radar --since and --all recency constraints and rejects conflicting combinations", () => {
+    const sinceOpts = parseRadarCommandOptions(["--since", "24h", "--limit", "10"], "/local/cwd");
+    expect(sinceOpts.maxAgeSeconds).toBe(86_400);
+    expect(sinceOpts.all).toBe(false);
+
+    const allOpts = parseRadarCommandOptions(["--all"], "/local/cwd");
+    expect(allOpts.all).toBe(true);
+    expect(allOpts.maxAgeSeconds).toBeUndefined();
+
+    expect(() => parseRadarCommandOptions(["--all", "--since", "2h"], "/local/cwd")).toThrow("cannot be combined");
+    expect(() => parseRadarCommandOptions(["--since", "today"], "/local/cwd")).toThrow("invalid --since duration");
+    expect(() => parseRadarCommandOptions(["--since", "0h"], "/local/cwd")).toThrow("invalid --since duration");
+  });
 });

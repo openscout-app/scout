@@ -1698,13 +1698,17 @@ export function parseMonitorCommandOptions(
 }
 
 export type ScoutRadarCommandOptions = ContextRootOptions & {
+  on?: string;
   project?: string;
   activeOnly: boolean;
+  all: boolean;
+  maxAgeSeconds?: number;
   limit?: number;
   json: boolean;
 };
 
 export type ScoutPeekCommandOptions = ContextRootOptions & {
+  on?: string;
   ref: string;
   harness?: string;
   nodeId?: string;
@@ -1739,13 +1743,35 @@ export function resolveRadarProjectFilter(rawValue: string, currentDirectory: st
   return trimmed;
 }
 
+const RADAR_SINCE_DURATION_RE = /^(\d+(?:\.\d+)?)(s|m|h|d)$/i;
+const RADAR_MAX_AGE_SECONDS_CAP = 365 * 86_400;
+
+export function parseRadarSinceSeconds(rawValue: string): number {
+  const trimmed = rawValue.trim();
+  const match = RADAR_SINCE_DURATION_RE.exec(trimmed);
+  if (!match) {
+    throw new ScoutCliError(`invalid --since duration: ${rawValue} (expected e.g. 30m, 2h, 24h, 7d)`);
+  }
+  const amount = Number(match[1]);
+  const unit = match[2]!.toLowerCase();
+  const multiplier = unit === "s" ? 1 : unit === "m" ? 60 : unit === "h" ? 3_600 : 86_400;
+  const seconds = Math.round(amount * multiplier);
+  if (!Number.isFinite(seconds) || seconds < 1 || seconds > RADAR_MAX_AGE_SECONDS_CAP) {
+    throw new ScoutCliError(`invalid --since duration: ${rawValue} (must be between 1s and 365d)`);
+  }
+  return seconds;
+}
+
 export function parseRadarCommandOptions(
   args: string[],
   defaultCurrentDirectory: string,
 ): ScoutRadarCommandOptions {
   const parsed = parseContextRootPrefix(args, defaultCurrentDirectory);
-  let project: string | undefined;
+  let on: string | undefined;
+  let rawProject: string | undefined;
   let activeOnly = false;
+  let all = false;
+  let maxAgeSeconds: number | undefined;
   let limit: number | undefined;
   let json = false;
 
@@ -1755,19 +1781,56 @@ export function parseRadarCommandOptions(
       activeOnly = true;
       continue;
     }
+    if (current === "--all") {
+      all = true;
+      continue;
+    }
     if (current === "--json") {
       json = true;
       continue;
     }
+    if (current === "--since" || current.startsWith("--since=")) {
+      if (maxAgeSeconds !== undefined) {
+        throw new ScoutCliError("--since may appear only once");
+      }
+      const value = parseFlagValue(parsed.args, index, "--since");
+      if (!value.value.trim() || value.value.startsWith("-")) {
+        missingFlagValue("--since");
+      }
+      maxAgeSeconds = parseRadarSinceSeconds(value.value);
+      index = value.nextIndex;
+      continue;
+    }
+    if (
+      current === "--on"
+      || current.startsWith("--on=")
+      || current === "--host"
+      || current.startsWith("--host=")
+      || current === "--machine"
+      || current.startsWith("--machine=")
+    ) {
+      const flag = current.startsWith("--host") ? "--host" : current.startsWith("--machine") ? "--machine" : "--on";
+      if (on !== undefined) {
+        throw new ScoutCliError(`${flag} may appear only once`);
+      }
+      const value = parseFlagValue(parsed.args, index, flag);
+      const trimmed = value.value.trim();
+      if (!trimmed || trimmed.startsWith("-")) {
+        missingFlagValue(flag);
+      }
+      on = trimmed;
+      index = value.nextIndex;
+      continue;
+    }
     if (current === "--project" || current.startsWith("--project=")) {
-      if (project !== undefined) {
+      if (rawProject !== undefined) {
         throw new ScoutCliError("--project may appear only once");
       }
       const value = parseFlagValue(parsed.args, index, "--project");
       if (!value.value.trim() || value.value.startsWith("--")) {
         missingFlagValue("--project");
       }
-      project = resolveRadarProjectFilter(value.value, parsed.currentDirectory);
+      rawProject = value.value.trim();
       index = value.nextIndex;
       continue;
     }
@@ -1787,11 +1850,22 @@ export function parseRadarCommandOptions(
     unexpectedArgs("radar", args);
   }
 
+  if (all && maxAgeSeconds !== undefined) {
+    throw new ScoutCliError("--all cannot be combined with --since");
+  }
+
+  const project = rawProject !== undefined
+    ? (on !== undefined ? rawProject : resolveRadarProjectFilter(rawProject, parsed.currentDirectory))
+    : undefined;
+
   return {
     currentDirectory: parsed.currentDirectory,
     args: parsed.args,
+    on,
     project,
     activeOnly,
+    all,
+    maxAgeSeconds,
     limit,
     json,
   };
@@ -1802,6 +1876,7 @@ export function parsePeekCommandOptions(
   defaultCurrentDirectory: string,
 ): ScoutPeekCommandOptions {
   const parsed = parseContextRootPrefix(args, defaultCurrentDirectory);
+  let on: string | undefined;
   let ref: string | undefined;
   let harness: string | undefined;
   let nodeId: string | undefined;
@@ -1818,6 +1893,27 @@ export function parsePeekCommandOptions(
     }
     if (current === "--json") {
       json = true;
+      continue;
+    }
+    if (
+      current === "--on"
+      || current.startsWith("--on=")
+      || current === "--host"
+      || current.startsWith("--host=")
+      || current === "--machine"
+      || current.startsWith("--machine=")
+    ) {
+      const flag = current.startsWith("--host") ? "--host" : current.startsWith("--machine") ? "--machine" : "--on";
+      if (on !== undefined) {
+        throw new ScoutCliError(`${flag} may appear only once`);
+      }
+      const value = parseFlagValue(parsed.args, index, flag);
+      const trimmed = value.value.trim();
+      if (!trimmed || trimmed.startsWith("-")) {
+        missingFlagValue(flag);
+      }
+      on = trimmed;
+      index = value.nextIndex;
       continue;
     }
     if (current === "--harness" || current.startsWith("--harness=")) {
@@ -1894,6 +1990,7 @@ export function parsePeekCommandOptions(
   return {
     currentDirectory: parsed.currentDirectory,
     args: parsed.args,
+    on,
     ref,
     harness,
     nodeId,

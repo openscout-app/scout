@@ -16,10 +16,11 @@ export const PEEK_WATCH_INTERVAL_MS = 2_000;
 export const PEEK_HELP = `scout peek — read or watch a non-intrusive live brief for one session
 
 Usage:
-  scout peek <ref> [--harness <name>] [--node <id>] [--json]
-  scout peek <ref> [--harness <name>] [--node <id>] --watch [--until idle|changed|blocked] [--timeout <sec>] [--json]
+  scout peek <ref> [--on <machine>] [--harness <name>] [--node <id>] [--json]
+  scout peek <ref> [--on <machine>] [--harness <name>] [--node <id>] --watch [--until idle|changed|blocked] [--timeout <sec>] [--json]
 
 Options:
+  --on <machine>                Read a session on another mesh machine (aliases: --host, --machine)
   --harness <name>              Narrow session lookup by harness (claude, codex, pi)
   --node <id>                   Narrow session lookup by node id
   --watch                       Poll read-only every 2s until the condition holds
@@ -27,10 +28,12 @@ Options:
   --timeout <sec>               Watch timeout in seconds (default: 120)
   --json                        Emit exact ObservedSessionBrief JSON
 
+Canonical refs (<node>/<harness>/<session-id>) route to that machine automatically.
 Watch never interrupts or sends a message to the session.
 
 Examples:
   scout peek tlm
+  scout peek sess-123 --on archie
   scout peek sess-123 --harness codex
   scout peek tlm --watch --until idle --timeout 180
   scout peek sess-123 --json`;
@@ -183,6 +186,7 @@ export async function runPeekCommand(
   };
 
   const baseline = await readBrief(context, {
+    on: options.on,
     ref: options.ref,
     harness: options.harness,
     nodeId: options.nodeId,
@@ -212,6 +216,7 @@ export async function runPeekCommand(
     await sleep(Math.min(intervalMs, remainingMs));
     isInitialRead = false;
     current = await readBrief(context, {
+      on: options.on,
       nodeId: baseline.identity.nodeId,
       harness: baseline.identity.harness,
       nativeSessionId: baseline.identity.nativeSessionId,

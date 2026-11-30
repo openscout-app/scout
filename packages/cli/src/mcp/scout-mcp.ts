@@ -164,7 +164,7 @@ import {
 } from "../cli/runtime-read.ts";
 import { renderObservedSessionRadar } from "../cli/commands/radar.ts";
 import { renderObservedSessionBrief } from "../cli/commands/peek.ts";
-import { resolveRadarProjectFilter } from "../cli/options.ts";
+import { parseRadarSinceSeconds, resolveRadarProjectFilter } from "../cli/options.ts";
 
 const AGENT_STATE_VALUES = [
   "offline",
@@ -6309,8 +6309,15 @@ export function createScoutMcpServer(options: {
     {
       title: "Read Live Session Radar",
       description:
-        "Read a live, non-interrupting fleet radar of observed harness sessions on this host: activity state, repository and branch, changed file count, blocker flag, and a redacted one-line headline. Sends nothing to any session. Pass a returned session id or linked agent id to session_peek for a full brief.",
+        "Read a live, non-interrupting fleet radar of observed harness sessions on this host or another mesh machine (`on`): activity state, repository and branch, changed file count, blocker flag, and a redacted one-line headline. By default shows active/blocked sessions, live harness processes, and sessions touched in the last 2h (pass `since` like '24h' or `all: true` to widen). Sends nothing to any session. Pass a returned session id or linked agent id to session_peek for a full brief.",
       inputSchema: z.object({
+        on: z
+          .string()
+          .trim()
+          .min(1)
+          .max(256)
+          .optional()
+          .describe("Optional mesh machine name or node id (for example, 'archie'). Omit for this host."),
         project: z
           .string()
           .trim()
@@ -6322,6 +6329,17 @@ export function createScoutMcpServer(options: {
           .boolean()
           .optional()
           .describe("When true, include only active or blocked sessions."),
+        since: z
+          .string()
+          .trim()
+          .min(2)
+          .max(32)
+          .optional()
+          .describe("Optional recency window for idle sessions (for example, '30m', '2h', '24h', '7d'; default '2h')."),
+        all: z
+          .boolean()
+          .optional()
+          .describe("When true, disable the recency window and return historical sessions up to limit."),
         limit: z
           .number()
           .int()
@@ -6338,13 +6356,20 @@ export function createScoutMcpServer(options: {
         openWorldHint: false,
       },
     },
-    async ({ project, activeOnly, limit }) => {
+    async ({ on, project, activeOnly, since, all, limit }) => {
+      if (all && since !== undefined) {
+        throw new Error("all cannot be combined with since");
+      }
+      const maxAgeSeconds = since !== undefined ? parseRadarSinceSeconds(since) : undefined;
       const resolvedProject = project
-        ? resolveRadarProjectFilter(project, options.defaultCurrentDirectory)
+        ? (on ? project.trim() : resolveRadarProjectFilter(project, options.defaultCurrentDirectory))
         : undefined;
       const radar = await (deps.readSessionRadar ?? ((input) => readObservedSessionRadar({ env }, input)))({
+        ...(on !== undefined ? { on } : {}),
         ...(resolvedProject !== undefined ? { project: resolvedProject } : {}),
         ...(activeOnly !== undefined ? { activeOnly } : {}),
+        ...(all ? { all: true } : {}),
+        ...(maxAgeSeconds !== undefined ? { maxAgeSeconds } : {}),
         ...(limit !== undefined ? { limit } : {}),
       });
       return {
@@ -6359,15 +6384,22 @@ export function createScoutMcpServer(options: {
     {
       title: "Peek Live Session Brief",
       description:
-        "Read a bounded, redacted live brief for one observed harness session on this host without interrupting or messaging it: activity state, git workspace footprint, goal, latest intent, recent actions without raw output, touched files, and blockers. Pass either ref — an observed session id or linked agent id from sessions_radar — optionally narrowed by harness or nodeId, or an exact nodeId, harness, and nativeSessionId tuple.",
+        "Read a bounded, redacted live brief for one observed harness session on this host or another mesh machine (`on`) without interrupting or messaging it: activity state, git workspace footprint, goal, latest intent, recent actions without raw output, touched files, and blockers. Pass either ref — an observed session id, linked agent id, or canonical <nodeId>/<harness>/<nativeSessionId> ref — or an exact nodeId, harness, and nativeSessionId tuple.",
       inputSchema: z.object({
+        on: z
+          .string()
+          .trim()
+          .min(1)
+          .max(256)
+          .optional()
+          .describe("Optional mesh machine name or node id. Canonical <node>/<harness>/<id> refs also auto-route."),
         ref: z
           .string()
           .trim()
           .min(1)
           .max(1024)
           .optional()
-          .describe("Observed session id or linked agent id."),
+          .describe("Observed session id, linked agent id, or canonical <nodeId>/<harness>/<nativeSessionId> ref."),
         nodeId: z
           .string()
           .trim()
@@ -6397,8 +6429,9 @@ export function createScoutMcpServer(options: {
         openWorldHint: false,
       },
     },
-    async ({ ref, nodeId, harness, nativeSessionId }) => {
+    async ({ on, ref, nodeId, harness, nativeSessionId }) => {
       const brief = await (deps.readSessionBrief ?? ((input) => readObservedSessionBrief({ env }, input)))({
+        ...(on !== undefined ? { on } : {}),
         ...(ref !== undefined ? { ref } : {}),
         ...(nodeId !== undefined ? { nodeId } : {}),
         ...(harness !== undefined ? { harness } : {}),
