@@ -252,6 +252,11 @@ export function createBrokerDaemonTestHarness() {
         // A supervisor pins the instance on what it launches; unpinned, a
         // broker run from this checkout would take the dev default.
         OPENSCOUT_INSTANCE: "prod",
+        // A broker given its own HOME keeps its Scout home there, not in the runner's.
+        ...(input.env?.HOME ? {
+          OPENSCOUT_HOME: join(input.env.HOME, ".openscout"),
+          OPENSCOUT_PAIRING_HOME: join(input.env.HOME, ".openscout", "state", "pairing"),
+        } : {}),
         ...input.env,
         ...(input.devInstance ? {
           OPENSCOUT_INSTANCE: "dev-ask-restart-test",
@@ -697,7 +702,7 @@ export function createBrokerDaemonTestHarness() {
   function configurePairingHome(port: number): string {
     const home = mkdtempSync(join(tmpdir(), "openscout-pairing-home-"));
     pairingHomes.add(home);
-    const pairingRoot = join(home, ".scout", "pairing");
+    const pairingRoot = join(home, ".openscout", "state", "pairing");
     mkdirSync(pairingRoot, { recursive: true });
     writeFileSync(join(pairingRoot, "config.json"), JSON.stringify({ port, secure: false }), "utf8");
     writeFileSync(join(pairingRoot, "runtime.json"), JSON.stringify({ status: "paired" }), "utf8");

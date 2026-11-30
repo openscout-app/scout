@@ -140,7 +140,11 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
 ];
 
 // One registry owns discovery. Aliases share their canonical command's grammar.
-for (const command of SCOUT_COMMANDS) command.grammar ??= SCOUT_COMMAND_GRAMMAR[command.canonicalName ?? command.name];
+for (const command of SCOUT_COMMANDS) {
+  const name = command.canonicalName ?? command.name;
+  // An alias shares its canonical command's grammar, wherever that is declared.
+  command.grammar ??= SCOUT_COMMAND_GRAMMAR[name] ?? SCOUT_COMMANDS.find((other) => other.name === name)?.grammar;
+}
 
 export const SCOUT_GLOBAL_FLAGS = "--help -h --json --instance= --version -v";
 export const SCOUT_COMMAND_GLOBAL_FLAGS = "--help -h --json --instance=";

@@ -173,9 +173,9 @@ export function resolveOpenScoutScoutHome(): string {
  * Pairing bridge state (Noise static key, trusted peers, runtime.json, logs,
  * attachments). OPENSCOUT_PAIRING_HOME wins, then the legacy SCOUT_PAIRING_HOME
  * and OPENSCOUT_PAIRING_DIR spellings, then <OPENSCOUT_STATE_DIR>/pairing, then
- * <scout home>/pairing for an explicit OPENSCOUT_SCOUT_HOME, then migrated
- * ~/.openscout/state/pairing if present, then the instance default (~/.scout/pairing
- * for prod).
+ * <scout home>/pairing for an explicit OPENSCOUT_SCOUT_HOME, then
+ * <OPENSCOUT_SUPPORT_DIRECTORY>/pairing, then the instance default
+ * (~/.openscout/state/pairing for prod).
  */
 export function resolveOpenScoutPairingHome(): string {
   return resolveOpenScoutPairingHomeForEnv(process.env);
@@ -196,11 +196,10 @@ export function resolveOpenScoutPairingHomeForEnv(env: Record<string, string | u
     ?? envPathFrom(env, "SCOUT_PAIRING_HOME")
     ?? envPathFrom(env, "OPENSCOUT_PAIRING_DIR");
   if (explicit) return explicit;
-  const explicitState = envPathFrom(env, "OPENSCOUT_STATE_DIR")
+  const explicitRoot = envPathFrom(env, "OPENSCOUT_STATE_DIR")
+    ?? envPathFrom(env, "OPENSCOUT_SCOUT_HOME")
     ?? envPathFrom(env, "OPENSCOUT_SUPPORT_DIRECTORY");
-  if (explicitState) return join(explicitState, "pairing");
-  const scoutHome = envPathFrom(env, "OPENSCOUT_SCOUT_HOME");
-  if (scoutHome) return join(scoutHome, "pairing");
+  if (explicitRoot) return join(explicitRoot, "pairing");
   const layout = deriveOpenScoutInstanceLayout({ env, home: env.HOME?.trim() || homedir() });
   if (layout.isProd) {
     const explicitHome = envPathFrom(env, "OPENSCOUT_HOME") ?? envPathFrom(env, "SCOUT_HOME");
