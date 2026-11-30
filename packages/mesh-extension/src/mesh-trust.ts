@@ -54,8 +54,8 @@ Subcommands:
   scout mesh card [--json]                      Print this node's signed node card
   scout mesh trust install-grant - [--tier <tier>]
                                                 Verify a card on stdin and install a grant (SSH path)
-  scout mesh enroll <peer-url> [--tier <tier>] [--yes]
-                                                Start a SAS enrollment with a peer
+  scout mesh enroll <peer-url|host> [--tier <tier>] [--yes]
+                                                Start a SAS enrollment with a peer (URL or discovered host)
   scout mesh enroll ssh://[user@]host[:port] [--tier <tier>]
                                                 Mutual SSH bootstrap enrollment (§3c)
   scout mesh enroll                             Show in-flight enrollments on this node

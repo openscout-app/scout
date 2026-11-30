@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 
 import type {
+  NodeDefinition,
   TrustedPeerRecord,
   TrustedPeerTier,
 } from "@openscout/protocol";
@@ -17,6 +18,8 @@ import {
   type SshEnrollResult,
   type TrustedPeerGrant,
 } from "@openscout/runtime";
+import { httpMeshUrlsForNode, orderMeshDialUrls } from "@openscout/runtime/mesh";
+import type { PinnedHttpsClient } from "@openscout/runtime/mesh/pinned-https-client";
 
 /**
  * Mesh trust cone CLI service (docs/proposals/mesh-trust-cone.md §7): thin
@@ -34,6 +37,13 @@ type RequestOptions = {
   body?: unknown;
 };
 
+class MeshRequestTransportError extends Error {
+  override readonly name = "MeshRequestTransportError";
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+  }
+}
+
 async function requestJson(
   fetchImpl: MeshTrustFetch,
   url: string,
@@ -47,8 +57,12 @@ async function requestJson(
       ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
     });
   } catch (error) {
-    throw new Error(
+    if (error instanceof Error && error.name === "PeerTlsPinError") {
+      throw error;
+    }
+    throw new MeshRequestTransportError(
       `could not reach ${url}: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
     );
   }
   const text = await response.text();
@@ -78,6 +92,81 @@ function brokerUrlFor(brokerUrl: string, path: string): string {
 function peerUrlFor(peerUrl: string, path: string): string {
   const base = /^\w+:\/\//.test(peerUrl) ? peerUrl : `http://${peerUrl}`;
   return new URL(path, base.endsWith("/") ? base : `${base}/`).toString();
+}
+
+function normalizeNodeLookupName(value: string): string {
+  return value.trim().toLowerCase().replace(/\.$/, "");
+}
+
+function stripLocalSuffix(value: string): string {
+  return value.endsWith(".local") ? value.slice(0, -".local".length) : value;
+}
+
+function hasExplicitPort(target: string): boolean {
+  if (target.startsWith("[")) {
+    return /\]:\d+$/.test(target);
+  }
+  const firstColon = target.indexOf(":");
+  return firstColon !== -1 && target.indexOf(":", firstColon + 1) === -1 && /:\d+$/.test(target);
+}
+
+/**
+ * Resolve an enrollment target (explicit URL, discovered mesh node ID/name/host,
+ * or bare host[:port]) into ordered candidate peer base URLs.
+ */
+export async function resolveMeshEnrollPeerUrls(
+  brokerUrl: string,
+  target: string,
+  fetchImpl: MeshTrustFetch = fetch,
+  localNodeId?: string,
+): Promise<string[]> {
+  const trimmed = target.trim();
+  if (!trimmed) {
+    throw new Error("missing peer URL or host name");
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    return [trimmed];
+  }
+
+  const wanted = normalizeNodeLookupName(trimmed);
+  let nodes: NodeDefinition[] = [];
+  try {
+    const snapshot = await requestJson(fetchImpl, brokerUrlFor(brokerUrl, "/v1/snapshot")) as {
+      nodes?: Record<string, NodeDefinition>;
+    };
+    nodes = Object.values(snapshot?.nodes ?? {}).filter((node) => !localNodeId || node.id !== localNodeId);
+  } catch {
+    // Snapshot lookup is best-effort; callers without a snapshot route still dial directly.
+  }
+
+  const exactMatches = nodes.filter((node) => {
+    const candidates = [node.id, node.name, node.hostName]
+      .filter((value): value is string => Boolean(value))
+      .map(normalizeNodeLookupName);
+    return candidates.includes(wanted);
+  });
+  const matches = exactMatches.length > 0
+    ? exactMatches
+    : nodes.filter((node) => {
+      const candidates = [node.name, node.hostName]
+        .filter((value): value is string => Boolean(value))
+        .map((value) => stripLocalSuffix(normalizeNodeLookupName(value)));
+      return candidates.includes(stripLocalSuffix(wanted));
+    });
+
+  if (matches.length > 1) {
+    const ids = matches.map((node) => node.id).join(", ");
+    throw new Error(`peer "${trimmed}" matches multiple mesh nodes (${ids}); pass the node ID or full URL`);
+  }
+  if (matches.length === 1) {
+    const urls = httpMeshUrlsForNode(matches[0]!);
+    if (urls.length > 0) {
+      return urls;
+    }
+  }
+
+  const withPort = hasExplicitPort(trimmed) ? trimmed : `${trimmed}:43110`;
+  return orderMeshDialUrls([`https://${withPort}`, `http://${withPort}`]);
 }
 
 /* ── Operator routes (local broker) ── */
@@ -248,6 +337,7 @@ export type MeshEnrollmentHandshake = {
     fingerprint: string;
     nodeId?: string;
     label: string;
+    tlsSpkiFingerprint?: string;
   };
   createdAt: number;
 };
@@ -257,12 +347,14 @@ export async function beginMeshEnrollment(input: {
   peerUrl: string;
   tier: TrustedPeerTier;
   fetchImpl?: MeshTrustFetch;
+  /** Optional HTTPS transport for self-signed peer brokers (defaults to pinnedHttpsClient for https:// peers). */
+  pinnedHttpsClient?: PinnedHttpsClient;
   /** injectable for tests */
   nonce?: Buffer;
 }): Promise<MeshEnrollmentHandshake> {
-  const fetchImpl = input.fetchImpl ?? fetch;
+  const brokerFetch = input.fetchImpl ?? fetch;
 
-  const localTrust = await readMeshNodeTrust(input.brokerUrl, fetchImpl);
+  const localTrust = await readMeshNodeTrust(input.brokerUrl, brokerFetch);
   if (!localTrust.card) {
     throw new Error(
       "the local broker does not publish a signed node card; restart it on a build with mesh trust support",
@@ -270,72 +362,145 @@ export async function beginMeshEnrollment(input: {
   }
   const localCard = localTrust.card;
 
+  const candidatePeerUrls = await resolveMeshEnrollPeerUrls(
+    input.brokerUrl,
+    input.peerUrl,
+    brokerFetch,
+    localCard.nodeId,
+  );
   const nonce = input.nonce ?? randomBytes(32);
-  const begun = await requestJson(
-    fetchImpl,
-    peerUrlFor(input.peerUrl, "/v1/trust/enroll/begin"),
-    {
-      method: "POST",
-      body: {
-        card: localCard,
-        commitment: createEnrollmentCommitment(nonce, localCard.signature),
-      },
-    },
-  ) as { enrollmentId: string; responderNonce: string; card: SignedNodeCard };
 
-  const responderCard = begun.card;
-  if (!responderCard || !verifySignedNodeCard(responderCard)) {
-    throw new Error("the peer returned an invalid node card; aborting enrollment");
-  }
-
-  const revealed = await requestJson(
-    fetchImpl,
-    peerUrlFor(input.peerUrl, "/v1/trust/enroll/reveal"),
-    {
-      method: "POST",
-      body: { enrollmentId: begun.enrollmentId, nonce: nonce.toString("base64") },
-    },
-  ) as { sasWords: string[] };
-
-  // The SAS is computed locally from the same transcript — never trust the
-  // peer to tell us the words.
-  const words = TrustEnrollmentService.initiatorSas({
-    challengeId: begun.enrollmentId,
-    ownCard: localCard,
-    ownNonce: nonce,
-    responderCard,
-    responderNonce: Buffer.from(begun.responderNonce, "base64"),
-  });
-  if (formatSas(words) !== formatSas(revealed.sasWords ?? [])) {
-    throw new Error("the peer computed different SAS words; aborting enrollment");
-  }
-
-  return {
-    version: 1,
-    peerUrl: input.peerUrl,
-    enrollmentId: begun.enrollmentId,
-    tier: input.tier,
-    words,
-    local: {
-      keyId: localCard.keyId,
-      fingerprint: localCard.fingerprint,
-      label: localCard.label,
-    },
-    remote: {
-      keyId: responderCard.keyId,
-      fingerprint: responderCard.fingerprint,
-      label: responderCard.label,
-      nodeId: responderCard.nodeId,
-    },
-    grant: {
-      keyId: responderCard.keyId,
-      publicKey: responderCard.publicKey,
-      fingerprint: responderCard.fingerprint,
-      nodeId: responderCard.nodeId,
-      label: responderCard.label,
-    },
-    createdAt: Date.now(),
+  const owned: { client?: PinnedHttpsClient } = {};
+  const getPinnedClient = async (): Promise<PinnedHttpsClient> => {
+    if (input.pinnedHttpsClient) {
+      return input.pinnedHttpsClient;
+    }
+    if (!owned.client) {
+      const { createPinnedHttpsClient } = await import("@openscout/runtime/mesh/pinned-https-client");
+      owned.client = createPinnedHttpsClient();
+    }
+    return owned.client;
   };
+
+  try {
+    let resolvedPeerUrl: string | undefined;
+    let begun: { enrollmentId: string; responderNonce: string; card: SignedNodeCard } | undefined;
+    let usePinnedHttps = false;
+    let lastTransportError: unknown;
+
+    for (const candidateUrl of candidatePeerUrls) {
+      const beginUrl = peerUrlFor(candidateUrl, "/v1/trust/enroll/begin");
+      const candidateUsesPinned = new URL(beginUrl).protocol === "https:"
+        && (input.pinnedHttpsClient !== undefined || input.fetchImpl === undefined);
+      const beginFetch: MeshTrustFetch = candidateUsesPinned
+        ? (async (url, init) => (await getPinnedClient()).probeFetch(String(url), init)) as MeshTrustFetch
+        : brokerFetch;
+      try {
+        begun = await requestJson(
+          beginFetch,
+          beginUrl,
+          {
+            method: "POST",
+            body: {
+              card: localCard,
+              commitment: createEnrollmentCommitment(nonce, localCard.signature),
+            },
+          },
+        ) as { enrollmentId: string; responderNonce: string; card: SignedNodeCard };
+        resolvedPeerUrl = candidateUrl;
+        usePinnedHttps = candidateUsesPinned;
+        break;
+      } catch (error) {
+        if (error instanceof MeshRequestTransportError && candidateUrl !== candidatePeerUrls[candidatePeerUrls.length - 1]) {
+          lastTransportError = error;
+          continue;
+        }
+        throw error;
+      }
+    }
+
+    if (!begun || !resolvedPeerUrl) {
+      throw lastTransportError instanceof Error
+        ? lastTransportError
+        : new Error(`could not reach peer ${input.peerUrl}`);
+    }
+
+    const responderCard = begun.card;
+    if (!responderCard || !verifySignedNodeCard(responderCard)) {
+      throw new Error("the peer returned an invalid node card; aborting enrollment");
+    }
+
+    const revealUrl = peerUrlFor(resolvedPeerUrl, "/v1/trust/enroll/reveal");
+    const revealFetch: MeshTrustFetch = usePinnedHttps
+      ? (async (url, init) => {
+        const pinned = await getPinnedClient();
+        // When the peer's verified card advertises a TLS SPKI pin, strictly pin
+        // /reveal against that key before computing or showing SAS words.
+        if (responderCard.tls?.spkiFingerprint) {
+          return pinned.fetch(
+            String(url),
+            { spkiFingerprint: responderCard.tls.spkiFingerprint, expectedKeyId: responderCard.keyId },
+            init,
+          );
+        }
+        return pinned.probeFetch(String(url), init);
+      }) as MeshTrustFetch
+      : brokerFetch;
+
+    const revealed = await requestJson(
+      revealFetch,
+      revealUrl,
+      {
+        method: "POST",
+        body: { enrollmentId: begun.enrollmentId, nonce: nonce.toString("base64") },
+      },
+    ) as { sasWords: string[] };
+
+    // The SAS is computed locally from the same transcript — never trust the
+    // peer to tell us the words.
+    const words = TrustEnrollmentService.initiatorSas({
+      challengeId: begun.enrollmentId,
+      ownCard: localCard,
+      ownNonce: nonce,
+      responderCard,
+      responderNonce: Buffer.from(begun.responderNonce, "base64"),
+    });
+    if (formatSas(words) !== formatSas(revealed.sasWords ?? [])) {
+      throw new Error("the peer computed different SAS words; aborting enrollment");
+    }
+
+    return {
+      version: 1,
+      peerUrl: resolvedPeerUrl,
+      enrollmentId: begun.enrollmentId,
+      tier: input.tier,
+      words,
+      local: {
+        keyId: localCard.keyId,
+        fingerprint: localCard.fingerprint,
+        label: localCard.label,
+      },
+      remote: {
+        keyId: responderCard.keyId,
+        fingerprint: responderCard.fingerprint,
+        label: responderCard.label,
+        nodeId: responderCard.nodeId,
+      },
+      grant: {
+        keyId: responderCard.keyId,
+        publicKey: responderCard.publicKey,
+        fingerprint: responderCard.fingerprint,
+        nodeId: responderCard.nodeId,
+        label: responderCard.label,
+        ...(responderCard.tls
+          ? { tlsSpkiFingerprint: responderCard.tls.spkiFingerprint }
+          : {}),
+      },
+      createdAt: Date.now(),
+    };
+  } finally {
+    owned.client?.close();
+  }
 }
 
 /** Normalize operator-typed SAS words for comparison (any spacing/dashes/case). */
