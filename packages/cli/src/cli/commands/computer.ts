@@ -8,7 +8,8 @@ const COMPUTER_HELP = `scout computer — Scout Computer native desktop automati
 Usage:
   scout computer status [--json]
   scout computer drive status [--json]
-  scout computer drive begin --task <text> [--agent <name>] [--mode background|attention] [--pointer-control] [--json]
+  scout computer drive begin --task <text> [--agent <name>] [--mode background|attention] [--pointer-control]
+                             [--targets <id,id,...>] [--tiers read|act|read,act] [--screen agent|live] [--json]
   scout computer drive note <line> [--lease-id <id>] [--json]
   scout computer drive release --lease-id <id> [--outcome done|failed|cancelled] [--summary <text>] [--json]
   scout computer layer open [--bundle-id <id> | --pid <n>] [--window-id <n>] [--window-title <text>] [--width <n> --height <n>] [--no-pip] [--json]
@@ -16,10 +17,10 @@ Usage:
   scout computer layer snapshot [--window-id <n>] [--full] [--output <path>] [--json]
   scout computer layer pip [--json]
   scout computer layer close [--json]
-  scout computer windows [--bundle-id <id> | --app <name> | --pid <n>] [--raise] [--json]
-  scout computer screenshot [--bundle-id <id> | --app <name> | --pid <n>] [--window-id <n>] [--output <path>] [--json]
-  scout computer focus [--bundle-id <id> | --app <name> | --pid <n>] [--title <title>] [--launch] [--json]
-  scout computer inspect [--bundle-id <id> | --app <name> | --pid <n>] [--json]
+  scout computer windows [--bundle-id <id> | --app <name> | --pid <n>] [--raise] [--lease-id <id>] [--json]
+  scout computer screenshot [--bundle-id <id> | --app <name> | --pid <n>] [--window-id <n>] [--output <path>] [--lease-id <id>] [--json]
+  scout computer focus [--bundle-id <id> | --app <name> | --pid <n>] [--title <title>] [--launch] [--lease-id <id>] [--json]
+  scout computer inspect [--bundle-id <id> | --app <name> | --pid <n>] [--lease-id <id>] [--json]
   scout computer click --x <n> --y <n> [--lease-id <id>] [--json]
   scout computer type <text> [--bundle-id <id> | --app <name> | --pid <n>] [--lease-id <id>] [--json]
   scout computer key <key> [--modifiers <cmd,shift,...>] [--bundle-id <id> | --app <name> | --pid <n>] [--lease-id <id>] [--json]
@@ -29,7 +30,17 @@ Usage:
 
 drive note sets the active drive's current activity line, shown to the operator
 in the supervision HUD. Each note replaces the last one. Line breaks and control
-characters become spaces; a line over 200 characters is trimmed.`;
+characters become spaces; a line over 200 characters is trimmed.
+
+drive begin --targets names what the run may touch: app bundle ids such as
+com.apple.Safari, or agent-screen for the agent's own off-screen display.
+--tiers is read (windows, UI tree, screenshots), act (pointer, keys, text) or
+both; the default is read. --screen is agent (the default) or live, the
+operator's screen. When the host's Scout Computer and runtime support scoped
+leases, the answer says consent: active (use the lease now) or consent: pending
+(the operator has been asked at the host; each act answers pending until they
+decide). On an older host these three options are not applied, and the answer
+says so. Pass the lease to later commands with --lease-id.`;
 
 const BOOLEAN_FLAGS = new Set(["raise", "launch", "pointer-control", "full", "no-pip", "pip"]);
 
@@ -107,7 +118,16 @@ export async function runComputerCommand(
       const task = strFlag(flags, "task") ?? positional.join(" ");
       if (!task) throw new ScoutCliError("scout computer drive begin requires --task <text>");
       const mode = strFlag(flags, "mode");
+      const targets = strFlag(flags, "targets")?.split(",").map((entry) => entry.trim()).filter(Boolean);
+      const tiers = strFlag(flags, "tiers")?.split(",").map((entry) => entry.trim()).filter(Boolean);
+      if (tiers?.some((tier) => tier !== "read" && tier !== "act")) throw new ScoutCliError("--tiers must be read, act, or read,act");
+      const screen = strFlag(flags, "screen");
+      if (screen !== undefined && screen !== "agent" && screen !== "live") throw new ScoutCliError("--screen must be agent or live");
+      if ((tiers?.length || screen) && !targets?.length) throw new ScoutCliError("--tiers and --screen need --targets <bundle ids or agent-screen>");
       receipt = await client.driveBegin({
+        ...(targets?.length ? { targets } : {}),
+        ...(tiers?.length ? { tiers: tiers as Array<"read" | "act"> } : {}),
+        ...(screen ? { screen } : {}),
         task,
         agent: strFlag(flags, "agent"),
         mode: mode === "attention" ? "attention" : "background",
@@ -131,9 +151,17 @@ export async function runComputerCommand(
     if (context.output.mode === "json") {
       context.output.writeValue(receipt, () => "");
     } else if (receipt.ok) {
-      const trimmed = action === "note" && (receipt.data as { truncated?: boolean } | undefined)?.truncated === true;
+      const data = receipt.data as { truncated?: boolean; consent?: unknown; next?: unknown; note?: unknown } | undefined;
+      const trimmed = action === "note" && data?.truncated === true;
+      const begun = action === "begin"
+        ? [
+            typeof data?.consent === "string" ? ` · consent: ${data.consent}` : "",
+            typeof data?.next === "string" ? `\n${data.next}` : "",
+            typeof data?.note === "string" ? `\n${data.note}` : "",
+          ].join("")
+        : "";
       context.output.writeText(
-        `${receipt.action}: ok${receipt.leaseId ? ` · ${receipt.leaseId}` : ""}${trimmed ? " · trimmed to 200 characters" : ""}`,
+        `${receipt.action}: ok${receipt.leaseId ? ` · ${receipt.leaseId}` : ""}${trimmed ? " · trimmed to 200 characters" : ""}${begun}`,
       );
     } else {
       throw new ScoutCliError(receipt.error ?? `computer drive ${action} failed`);
@@ -216,23 +244,27 @@ export async function runComputerCommand(
     return;
   }
 
+  const flaggedLeaseId = strFlag(flags, "lease-id");
+  const leased = flaggedLeaseId ? { leaseId: flaggedLeaseId } : {};
   let receipt;
   if (subcommand === "windows") {
-    receipt = await client.listWindows({ ...target, raise: Boolean(flags.raise) });
+    receipt = await client.listWindows({ ...target, raise: Boolean(flags.raise), ...leased });
   } else if (subcommand === "screenshot") {
     receipt = await client.screenshot({
       ...target,
+      ...leased,
       windowId: numFlag(flags, "window-id"),
       outputPath: strFlag(flags, "output"),
     });
   } else if (subcommand === "focus") {
     receipt = await client.focus({
       ...target,
+      ...leased,
       title: strFlag(flags, "title"),
       launch: Boolean(flags.launch),
     });
   } else if (subcommand === "inspect") {
-    receipt = await client.inspect(target);
+    receipt = await client.inspect({ ...target, ...leased });
   } else if (subcommand === "click" || subcommand === "type" || subcommand === "key" || subcommand === "scroll" || subcommand === "drag" || subcommand === "ocr") {
     const kind = subcommand as ComputerActKind;
     const hasTarget = Boolean(target.bundleId || target.app || target.pid !== undefined);

@@ -24,6 +24,7 @@ import { DEFINED_OPERATIONS, dispatchOperationHttp } from "./operations/index.js
 import type { RoomConveneService } from "./room-convene-service.js";
 import { readHerdrWorkspaces, type HerdrWorkspacesReadDeps } from "./broker-herdr-workspaces-read.js";
 import { focusHostAgentTerminal, readHostAgentTerminals, type HostAgentTerminalsDeps } from "./broker-host-agent-terminals.js";
+import { handleHostAgentComputerRoute, type HostAgentComputer } from "./broker-host-agent-computer.js";
 import { createRepoDiffReadHandler, type RepoDiffRead } from "./broker-repo-diff-read.js";
 import { readProviderQuotas } from "./broker-provider-quota-read.js";
 import { ASSISTANT_CLAIM_HEADER } from "./broker-assistant-claims.js";
@@ -320,6 +321,8 @@ export type BrokerHttpRouterDeps = {
   herdrWorkspaces?: Omit<HerdrWorkspacesReadDeps, "nodeId">;
   /** Terminal tabs through the Scout Computer agent (/v1/host-agent/terminals). */
   hostAgentTerminals?: HostAgentTerminalsDeps;
+  /** Computer use through the Scout Computer agent (/v1/host-agent/computer/*). */
+  hostAgentComputer?: HostAgentComputer;
   encodedSnapshotBodies?: boolean;
   onSnapshotFlushedBytes?: (bytes: number) => void;
   host: string;
@@ -816,6 +819,7 @@ export function createBrokerHttpRouter(
     const result = await focusHostAgentTerminal(deps.hostAgentTerminals ?? {}, input);
     json(response, result.status, result.body); return;
   }
+  if (await handleHostAgentComputerRoute(request, response, url, deps.hostAgentComputer)) return;
   if (url.pathname === "/v1/assistant-claims" || url.pathname.startsWith("/v1/assistant-claims/")) {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest || request.headers.origin || request.headers["x-openscout-forwarded-node-id"]) { json(response, 403, { error: "local_only" }); return; }
     const claims = brokerService.assistantClaims;

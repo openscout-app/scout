@@ -40,7 +40,13 @@ export function registerComputerTools(
     "scout_computer_drive_begin",
     {
       title: "Scout Computer · Begin Drive Lease",
-      description: "Announce that Scout is driving this host and show the agent identity and task in the Scout Computer supervision HUD. Background is the default drive mode.",
+      description:
+        "Announce that Scout is driving this host and show the agent identity and task in the Scout Computer supervision HUD. Background is the default drive mode. " +
+        "Name what the run may touch: targets (app bundle ids such as com.apple.Safari, or \"agent-screen\" for the agent's own off-screen display), " +
+        "tiers (read: windows, UI tree, screenshots; act: pointer, keys, text; default read) and screen (agent, the default, or live for the operator's screen). " +
+        "When the host's Scout Computer and runtime support scoped leases, the receipt has data.consent: active means the lease can be used now; " +
+        "pending means the operator has been asked at the host, and each act answers pending until they decide. " +
+        "On an older host, targets, tiers and screen are not applied and data.note says so.",
       inputSchema: {
         task: z.string().min(1),
         agent: z.string().optional(),
@@ -50,6 +56,9 @@ export function registerComputerTools(
         watchBundleId: z.string().optional(),
         showSupervisionLabel: z.boolean().optional(),
         pointerControl: z.boolean().optional(),
+        targets: z.array(z.string().min(1).max(255)).max(32).optional(),
+        tiers: z.array(z.enum(["read", "act"])).max(2).optional(),
+        screen: z.enum(["agent", "live"]).optional(),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
@@ -188,6 +197,7 @@ export function registerComputerTools(
         app: z.string().optional(),
         pid: z.number().int().positive().optional(),
         raise: z.boolean().optional(),
+        leaseId: z.string().optional(),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
@@ -205,6 +215,7 @@ export function registerComputerTools(
         pid: z.number().int().positive().optional(),
         windowId: z.number().int().positive().optional(),
         outputPath: z.string().optional(),
+        leaseId: z.string().optional(),
         region: z.object({
           x: z.number(),
           y: z.number(),
@@ -228,6 +239,7 @@ export function registerComputerTools(
         pid: z.number().int().positive().optional(),
         title: z.string().optional(),
         launch: z.boolean().optional(),
+        leaseId: z.string().optional(),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
@@ -243,6 +255,7 @@ export function registerComputerTools(
         bundleId: z.string().optional(),
         app: z.string().optional(),
         pid: z.number().int().positive().optional(),
+        leaseId: z.string().optional(),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
@@ -253,7 +266,10 @@ export function registerComputerTools(
     "scout_computer_act",
     {
       title: "Scout Computer · Desktop Action",
-      description: "Perform a native desktop action via Scout Computer (click, type, key, scroll, drag, ax_press, ax_set, ocr). Automatically uses blink acts when targeting an active agent layer; foreground input requires an approved drive lease and explicit target verification.",
+      description:
+        "Perform a native desktop action via Scout Computer (click, type, key, scroll, drag, ax_press, ax_set, ocr). Automatically uses blink acts when targeting an active agent layer; foreground input requires an approved drive lease and explicit target verification. " +
+        "On a host with scoped leases, pass the leaseId from scout_computer_drive_begin: the act goes through the runtime, the host checks it against the lease, " +
+        "and it answers lease_pending until the operator decides.",
       inputSchema: {
         kind: z.enum(["click", "type", "key", "scroll", "drag", "ax_press", "ax_set", "ocr"]),
         leaseId: z.string().optional(),

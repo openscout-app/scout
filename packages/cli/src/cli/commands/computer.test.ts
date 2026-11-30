@@ -181,4 +181,46 @@ describe("scout computer CLI", () => {
       "no active drive lease",
     );
   });
+
+  test("drive begin passes targets, tiers and screen, and prints consent with the next step", async () => {
+    const { client, calls } = stubClient();
+    const pending: ScoutComputerClient = {
+      ...client,
+      async driveBegin(args) {
+        calls.push({ method: "driveBegin", args });
+        return { source: "scout-computer", ok: true, action: "drive_begin", leaseId: "lease-2", at: 1000,
+          data: { consent: "pending", next: "The operator has been asked at the host. Retry the act; it answers pending until they decide." } };
+      },
+    };
+    const run = makeContext("plain");
+    await runComputerCommand(run.context, ["drive", "begin", "--task", "Read mail", "--targets", "com.apple.mail, agent-screen", "--tiers", "read,act", "--screen", "live"], pending);
+    expect(calls.at(-1)).toEqual({ method: "driveBegin", args: {
+      targets: ["com.apple.mail", "agent-screen"], tiers: ["read", "act"], screen: "live", task: "Read mail", agent: undefined, mode: "background", pointerControl: false,
+    } });
+    expect(run.lines.at(-1)).toBe("drive_begin: ok · lease-2 · consent: pending\nThe operator has been asked at the host. Retry the act; it answers pending until they decide.");
+
+    // Without --targets nothing about scope is passed, as before.
+    await runComputerCommand(run.context, ["drive", "begin", "--task", "Check site"], client);
+    expect(calls.at(-1)?.args).toEqual({ task: "Check site", agent: undefined, mode: "background", pointerControl: false });
+    expect(run.lines.at(-1)).toBe("drive_begin: ok · lease-1");
+
+    await expect(runComputerCommand(run.context, ["drive", "begin", "--task", "t", "--targets", "com.apple.mail", "--tiers", "admin"], client)).rejects.toThrow("--tiers must be read, act, or read,act");
+    await expect(runComputerCommand(run.context, ["drive", "begin", "--task", "t", "--targets", "com.apple.mail", "--screen", "both"], client)).rejects.toThrow("--screen must be agent or live");
+    await expect(runComputerCommand(run.context, ["drive", "begin", "--task", "t", "--tiers", "act"], client)).rejects.toThrow("need --targets");
+
+    const help = makeContext("plain");
+    await runComputerCommand(help.context, ["help"], client);
+    expect(help.lines[0]).toContain("--targets <id,id,...>");
+    expect(help.lines[0]).toContain("agent-screen");
+    expect(help.lines[0]).not.toMatch(/broker/i);
+  });
+
+  test("read commands pass --lease-id through", async () => {
+    const { client, calls } = stubClient();
+    const run = makeContext("plain");
+    await runComputerCommand(run.context, ["inspect", "--bundle-id", "com.apple.mail", "--lease-id", "lease-2"], client);
+    expect(calls.at(-1)).toEqual({ method: "inspect", args: { bundleId: "com.apple.mail", app: undefined, pid: undefined, leaseId: "lease-2" } });
+    await runComputerCommand(run.context, ["screenshot", "--bundle-id", "com.apple.mail", "--lease-id", "lease-2"], client);
+    expect(calls.at(-1)?.args).toMatchObject({ bundleId: "com.apple.mail", leaseId: "lease-2" });
+  });
 });

@@ -9,10 +9,17 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import { promisify } from "node:util";
+import {
+  readComputerRuntimeCapabilities,
+  requestComputerRuntime,
+  type ComputerRuntimeAnswer,
+  type ComputerRuntimeCapabilities,
+  type ComputerRuntimeRequest,
+} from "./runtime-route.js";
 import type {
   ComputerActKind,
   ComputerLayerBounds,
@@ -20,6 +27,8 @@ import type {
   ComputerReceipt,
   ComputerStatus,
 } from "@openscout/protocol";
+
+export type { ComputerRuntimeAnswer, ComputerRuntimeCapabilities, ComputerRuntimeRequest } from "./runtime-route.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -52,7 +61,27 @@ export type ScoutComputerOptions = {
   signalImpl?: (pid: number, signal: NodeJS.Signals) => void;
   /** Require an approved Scout Computer lease for live foreground input when the agent is reachable (default: true). */
   requireDriveLease?: boolean;
+  /**
+   * One request to the runtime's /v1/host-agent/computer routes. An operation
+   * goes that way when the runtime says the agent has its method; otherwise it
+   * takes the older path (the agent directly, or the Scout Computer binary).
+   * Defaults to the local runtime, except when `agentRpcImpl`, `execImpl` or
+   * `agentPort` is set: the runtime talks to its own agent, not to one the
+   * caller chose, so it is then not asked unless this is set too.
+   */
+  runtimeRequestImpl?: ComputerRuntimeRequest;
 };
+
+/** What a drive lease may touch. Bundle ids, or "agent-screen" for the agent's own screen. */
+export type ComputerDriveScope = {
+  targets?: string[];
+  /** "read" (windows, UI tree, screenshots) and "act" (pointer, keys, text). Defaults to read. */
+  tiers?: Array<"read" | "act">;
+  /** "agent": the agent's own off-screen display (default). "live": the operator's screen. */
+  screen?: "agent" | "live";
+};
+
+export const DRIVE_CONSENT_PENDING_NEXT = "The operator has been asked at the host. Retry the act; it answers pending until they decide.";
 
 export type ComputerDriveLeaseSummary = {
   leaseId: string;
@@ -316,7 +345,7 @@ export interface ScoutComputerClient {
     attentionApproval?: string;
     showSupervisionLabel?: boolean;
     pointerControl?: boolean;
-  }): Promise<ComputerReceipt>;
+  } & ComputerDriveScope): Promise<ComputerReceipt>;
   driveRelease(options: { leaseId: string; outcome?: "done" | "failed" | "cancelled" | string; summary?: string }): Promise<ComputerReceipt>;
   driveNote(options: { line: string; leaseId?: string }): Promise<ComputerReceipt>;
   layerStatus(): Promise<ComputerLayerStatus>;
@@ -324,14 +353,15 @@ export interface ScoutComputerClient {
   layerClose(): Promise<ComputerReceipt>;
   layerSnapshot(options?: { windowId?: number; full?: boolean; out?: string }): Promise<ComputerReceipt>;
   layerPip(): Promise<ComputerReceipt>;
-  listWindows(options?: ComputerTargetSelector & { raise?: boolean }): Promise<ComputerReceipt>;
+  listWindows(options?: ComputerTargetSelector & { raise?: boolean; leaseId?: string }): Promise<ComputerReceipt>;
   screenshot(options?: ComputerTargetSelector & {
+    leaseId?: string;
     windowId?: number;
     region?: { x: number; y: number; width: number; height: number };
     outputPath?: string;
   }): Promise<ComputerReceipt>;
-  focus(options: ComputerTargetSelector & { title?: string; launch?: boolean }): Promise<ComputerReceipt>;
-  inspect(options: ComputerTargetSelector): Promise<ComputerReceipt>;
+  focus(options: ComputerTargetSelector & { title?: string; launch?: boolean; leaseId?: string }): Promise<ComputerReceipt>;
+  inspect(options: ComputerTargetSelector & { leaseId?: string }): Promise<ComputerReceipt>;
   act(options: {
     kind: ComputerActKind;
     target?: ComputerTargetSelector;
@@ -788,6 +818,147 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     return null;
   }
 
+  // --- Through the runtime -------------------------------------------------
+  // The runtime holds the agent connection and each lease's secret. A call
+  // goes this way only when the runtime says the agent has the method; any
+  // other answer (no runtime, an older runtime, an older agent) leaves the
+  // call on the path above, unchanged. The order is fixed: the runtime route,
+  // else the Scout Computer binary run by this process. Nothing here calls an
+  // act or capture method on the agent directly: without a lease the agent
+  // refuses those.
+  const runtimeRequest: ComputerRuntimeRequest | null = options.runtimeRequestImpl
+    ?? (options.agentRpcImpl || options.execImpl || options.agentPort !== undefined ? null : requestComputerRuntime);
+  const RUNTIME_CAPABILITY_TTL_MS = 5_000;
+  let runtimeCapability: { at: number; value: ComputerRuntimeCapabilities | null } | undefined;
+  /** Leases this client began through the runtime. Only ids: the runtime keeps the secrets. */
+  const runtimeLeaseIds = new Set<string>();
+  let lastRuntimeLeaseId: string | undefined;
+
+  async function runtimeCapabilities(): Promise<ComputerRuntimeCapabilities | null> {
+    if (!runtimeRequest) return null;
+    if (runtimeCapability && Date.now() - runtimeCapability.at < RUNTIME_CAPABILITY_TTL_MS) return runtimeCapability.value;
+    const value = await readComputerRuntimeCapabilities(runtimeRequest);
+    runtimeCapability = { at: Date.now(), value };
+    return value;
+  }
+
+  /** Whether the agent serves leased computer use and has one of `methods`. */
+  async function runtimeCan(...methods: string[]): Promise<boolean> {
+    const capabilities = await runtimeCapabilities();
+    return Boolean(capabilities?.leased && methods.some((method) => capabilities.methods.has(method)));
+  }
+
+  const runtimeErrorCode = (answer: ComputerRuntimeAnswer | null): string | undefined => {
+    const code = answer && answer.status !== 200 ? (answer.body as { error?: unknown } | null)?.error : undefined;
+    return typeof code === "string" ? code : undefined;
+  };
+
+  function runtimeReceipt(action: string, answer: ComputerRuntimeAnswer | null, leaseId?: string): ComputerReceipt {
+    const at = Date.now();
+    const base = { source: "scout-computer" as const, action, ...(leaseId ? { leaseId } : {}), at };
+    if (!answer) {
+      return { ...base, ok: false, error: "The Scout runtime did not answer. Whether the call took effect is unknown; check before retrying.", data: { via: "runtime" } };
+    }
+    const body = answer.body && typeof answer.body === "object" && !Array.isArray(answer.body) ? answer.body as Record<string, unknown> : {};
+    if (answer.status === 200) {
+      return { ...base, ok: true, ...(typeof body.outputPath === "string" ? { outputPath: body.outputPath } : {}), data: { ...body, via: "runtime" } };
+    }
+    const code = typeof body.error === "string" ? body.error : `http_${answer.status}`;
+    const detail = typeof body.detail === "string" && body.detail ? body.detail : "The host refused the call.";
+    if (["lease_unknown", "lease_refused", "lease_ended", "lease_stopped", "lease_not_held"].includes(code) && leaseId) {
+      runtimeLeaseIds.delete(leaseId);
+      if (lastRuntimeLeaseId === leaseId) lastRuntimeLeaseId = undefined;
+    }
+    return {
+      ...base,
+      ok: false,
+      error: code === "lease_pending" ? `${DRIVE_CONSENT_PENDING_NEXT} (lease_pending)` : `${detail} (${code})`,
+      data: { code, status: answer.status, via: "runtime", ...(code === "lease_pending" ? { consent: "pending", next: DRIVE_CONSENT_PENDING_NEXT } : {}) },
+    };
+  }
+
+  /**
+   * One leased call through the runtime, or null when the older path should
+   * run instead: the runtime does not hold this lease and this client did not
+   * begin it there, so it is a lease begun on the older path.
+   */
+  async function runtimeLeased(action: string, path: string, leaseId: string, body: Record<string, unknown>): Promise<ComputerReceipt | null> {
+    const answer = await runtimeRequest!("POST", path, { ...body, leaseId }).catch(() => null);
+    if (runtimeErrorCode(answer) === "lease_not_held" && !runtimeLeaseIds.has(leaseId)) return null;
+    return runtimeReceipt(action, answer, leaseId);
+  }
+
+  const targetBody = (target: { bundleId?: string; pid?: number }): Record<string, unknown> => ({
+    ...(target.bundleId ? { bundleId: target.bundleId } : {}),
+    ...(target.pid !== undefined ? { pid: target.pid } : {}),
+  });
+
+  type ActOptions = Parameters<ScoutComputerClient["act"]>[0];
+
+  /** The act through the runtime, or null when the older path should run. */
+  async function actThroughRuntime(opts: ActOptions): Promise<ComputerReceipt | null> {
+    if (!runtimeRequest) return null;
+    const leaseId = opts.leaseId ?? lastRuntimeLeaseId;
+    if (!leaseId) return null;
+    const { x, y } = opts;
+    const pointed = x !== undefined && y !== undefined;
+    const targeted = async (): Promise<Record<string, unknown> | ComputerReceipt | null> => {
+      if (!opts.target?.bundleId && !opts.target?.app && opts.target?.pid === undefined) return null;
+      const res = await resolveSelectorOrError(opts.kind, opts.target);
+      if ("receipt" in res) return res.receipt;
+      return res.resolved.bundleId || res.resolved.pid !== undefined ? targetBody(res.resolved) : null;
+    };
+    const isReceipt = (value: Record<string, unknown> | ComputerReceipt): value is ComputerReceipt => "action" in value && "ok" in value;
+    switch (opts.kind) {
+      case "click":
+        if (!pointed || !(await runtimeCan("pointer.click"))) return null;
+        return runtimeLeased("click", "/click", leaseId, { x, y });
+      case "scroll":
+        if (!pointed || !(await runtimeCan("pointer.scroll"))) return null;
+        return runtimeLeased("scroll", "/scroll", leaseId, {
+          x, y,
+          ...(opts.deltaX !== undefined ? { deltaX: opts.deltaX } : {}),
+          ...(opts.deltaY !== undefined ? { deltaY: opts.deltaY } : {}),
+        });
+      case "drag":
+        if (!pointed || opts.toX === undefined || opts.toY === undefined || !(await runtimeCan("pointer.drag"))) return null;
+        return runtimeLeased("drag", "/drag", leaseId, { fromX: x, fromY: y, toX: opts.toX, toY: opts.toY });
+      case "key": {
+        if (!opts.key || !(await runtimeCan("input.key"))) return null;
+        const target = await targeted();
+        if (!target) return null;
+        if (isReceipt(target)) return target;
+        return runtimeLeased("key", "/key", leaseId, { ...target, key: opts.key, ...(opts.modifiers?.length ? { modifiers: opts.modifiers } : {}) });
+      }
+      case "type": {
+        if (opts.text === undefined || !(await runtimeCan("input.text"))) return null;
+        const target = await targeted();
+        if (!target) return null;
+        if (isReceipt(target)) return target;
+        return runtimeLeased("type", "/text", leaseId, { ...target, text: opts.text });
+      }
+      case "ax_press":
+      case "ax_set": {
+        const set = opts.kind === "ax_set";
+        if (!opts.title || (set && opts.value === undefined) || !(await runtimeCan(set ? "ui.setValue" : "ui.press"))) return null;
+        const target = await targeted();
+        if (!target) return null;
+        if (isReceipt(target)) return target;
+        // These two name their app by bundle id only.
+        if (typeof target.bundleId !== "string") return null;
+        return runtimeLeased(opts.kind, set ? "/set-value" : "/press", leaseId, {
+          bundleId: target.bundleId,
+          label: opts.title,
+          ...(opts.role ? { role: opts.role } : {}),
+          ...(set ? { value: opts.value } : {}),
+        });
+      }
+      default:
+        // ocr here reads an image file; the leased capture.ocr reads a window. Not the same call.
+        return null;
+    }
+  }
+
   return {
     close() {
       persistentRpc?.close();
@@ -854,11 +1025,46 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     },
 
     async driveStatus() {
+      if (runtimeRequest && await runtimeCan("drive.status")) {
+        const answer = await runtimeRequest("GET", "/drive/status").catch(() => null);
+        const body = answer?.status === 200 ? answer.body as { state?: unknown; leases?: unknown } | null : null;
+        if (body && Array.isArray(body.leases)) {
+          return { connected: true, state: typeof body.state === "string" ? body.state : "idle", leases: body.leases as ComputerDriveLeaseSummary[] };
+        }
+      }
       return readDriveStatus();
     },
 
     async driveBegin(opts): Promise<ComputerReceipt> {
       const at = Date.now();
+      const scoped = Boolean(opts.targets?.length);
+      if (scoped && runtimeRequest && await runtimeCan("drive.begin")) {
+        // The runtime begins the lease on its own connection and keeps the secret.
+        const answer = await runtimeRequest("POST", "/drive/begin", {
+          task: opts.task.trim(),
+          agent: opts.agent?.trim() || process.env.OPENSCOUT_AGENT?.trim() || "scout",
+          ...(opts.mode ? { mode: opts.mode } : {}),
+          ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+          ...(opts.project ? { project: opts.project } : {}),
+          ...(opts.watchBundleId ? { watchBundleId: opts.watchBundleId } : {}),
+          targets: opts.targets,
+          tiers: opts.tiers?.length ? opts.tiers : ["read"],
+          screen: opts.screen ?? "agent",
+        }).catch(() => null);
+        const body = answer?.status === 200 ? answer.body as { leaseId?: unknown; consent?: unknown } | null : null;
+        const leaseId = typeof body?.leaseId === "string" ? body.leaseId : undefined;
+        const receipt = runtimeReceipt("drive_begin", answer, leaseId);
+        if (receipt.ok && leaseId) {
+          runtimeLeaseIds.add(leaseId);
+          lastRuntimeLeaseId = leaseId;
+          const pending = body?.consent === "pending";
+          receipt.data = {
+            ...(receipt.data as Record<string, unknown>),
+            next: pending ? DRIVE_CONSENT_PENDING_NEXT : "The lease is active. Pass leaseId with each call.",
+          };
+        }
+        return receipt;
+      }
       const params: Record<string, string> = {
         agent: opts.agent?.trim() || process.env.OPENSCOUT_AGENT?.trim() || "scout",
         task: opts.task.trim(),
@@ -870,6 +1076,8 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       if (opts.watchBundleId) params.watchBundleId = opts.watchBundleId;
       if (opts.attentionApproval) params.attentionApproval = opts.attentionApproval;
       if (opts.pointerControl) params.pointerControl = "true";
+      // targets, tiers and screen are not sent on this path: a scoped lease's
+      // secret must stay in the runtime, and this path has no runtime.
       const res = await agentRpc("drive.begin", params);
       if (!res.ok) {
         return {
@@ -886,13 +1094,34 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         ok: true,
         action: "drive_begin",
         ...(lease?.leaseId ? { leaseId: lease.leaseId } : {}),
-        data: { status: res.result?.status, lease, reason: res.result?.reason },
+        data: {
+          status: res.result?.status,
+          lease,
+          reason: res.result?.reason,
+          ...(scoped
+            ? { note: "This host's Scout Computer or runtime predates scoped leases: targets, tiers and screen were not applied, and the operator was not asked." }
+            : {}),
+        },
         at,
       };
     },
 
     async driveRelease(opts): Promise<ComputerReceipt> {
       const at = Date.now();
+      if (runtimeRequest && await runtimeCan("drive.release")) {
+        const outcome = opts.outcome === "done" || opts.outcome === "failed" || opts.outcome === "cancelled" ? opts.outcome : undefined;
+        const receipt = await runtimeLeased("drive_release", "/drive/release", opts.leaseId, {
+          ...(outcome ? { outcome } : {}),
+          ...(opts.summary ? { summary: opts.summary.slice(0, 500) } : {}),
+        });
+        if (receipt) {
+          if (receipt.ok) {
+            runtimeLeaseIds.delete(opts.leaseId);
+            if (lastRuntimeLeaseId === opts.leaseId) lastRuntimeLeaseId = undefined;
+          }
+          return receipt;
+        }
+      }
       const params: Record<string, string> = { leaseId: opts.leaseId };
       if (opts.outcome) params.outcome = opts.outcome;
       if (opts.summary) params.summary = opts.summary;
@@ -922,6 +1151,19 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       const note = normalizeDriveNoteLine(opts.line);
       if (!note.line) {
         return { source: "scout-computer", ok: false, action: "drive_note", error: "drive_note requires a non-empty line.", at };
+      }
+      const runtimeLeaseId = opts.leaseId ?? lastRuntimeLeaseId;
+      if (runtimeLeaseId && runtimeRequest && await runtimeCan("drive.touch")) {
+        const receipt = await runtimeLeased("drive_note", "/drive/touch", runtimeLeaseId, { note: note.line });
+        if (receipt) {
+          if (receipt.ok && (receipt.data as { status?: unknown }).status !== "driving") {
+            return {
+              source: "scout-computer", ok: false, action: "drive_note", leaseId: runtimeLeaseId, at,
+              error: "Scout Computer did not store the note: the lease is not active. It may still be waiting for the operator, or it has ended.",
+            };
+          }
+          return receipt;
+        }
       }
       // The host agent has no drive.note method. A note is the lease's activity
       // line, which drive.touch stores. Only leaseId and watchActivity are sent:
@@ -1168,10 +1410,19 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
 
     async listWindows(opts = {}): Promise<ComputerReceipt> {
       if (!opts.bundleId && !opts.app && opts.pid === undefined) {
+        if (runtimeRequest && await runtimeCan("windows.order")) {
+          // Observe tier: needs no lease, and the agent sends no titles.
+          return runtimeReceipt("windows", await runtimeRequest("POST", "/windows/order", {}).catch(() => null));
+        }
         return runHost("windows", "window-order", []);
       }
       const res = await resolveSelectorOrError("windows", opts);
       if ("receipt" in res) return res.receipt;
+      const windowsLeaseId = opts.leaseId ?? lastRuntimeLeaseId;
+      if (windowsLeaseId && !opts.raise && runtimeRequest && await runtimeCan("windows.list")) {
+        const receipt = await runtimeLeased("windows", "/windows/list", windowsLeaseId, targetBody(res.resolved));
+        if (receipt) return receipt;
+      }
       const args: string[] = [];
       appendResolvedTargetArgs(args, res.resolved);
       if (opts.raise) args.push("--raise", "true");
@@ -1192,6 +1443,26 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       if (opts.bundleId || opts.app || opts.pid !== undefined) {
         const res = await resolveSelectorOrError("screenshot", opts);
         if ("receipt" in res) return res.receipt;
+        const shotLeaseId = opts.leaseId ?? lastRuntimeLeaseId;
+        if (shotLeaseId && runtimeRequest && await runtimeCan("capture.screenshotAppWindow")) {
+          // The runtime picks where the agent writes; a path the caller asked for is filled by a copy made here.
+          const receipt = await runtimeLeased("screenshot", "/screenshot", shotLeaseId, {
+            ...targetBody(res.resolved),
+            ...(opts.windowId !== undefined ? { windowId: opts.windowId } : {}),
+          });
+          if (receipt) {
+            const wanted = opts.outputPath?.trim();
+            if (receipt.ok && wanted && receipt.outputPath && receipt.outputPath !== wanted) {
+              try {
+                await copyFile(receipt.outputPath, wanted);
+                receipt.outputPath = wanted;
+              } catch (error) {
+                receipt.data = { ...(receipt.data as Record<string, unknown>), copyError: (error as Error).message };
+              }
+            }
+            return receipt;
+          }
+        }
         const args: string[] = [];
         appendResolvedTargetArgs(args, res.resolved);
         if (opts.windowId !== undefined) args.push("--window-id", String(opts.windowId));
@@ -1203,6 +1474,11 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
 
     async focus(opts): Promise<ComputerReceipt> {
       if (opts.launch && opts.bundleId) {
+        const launchLeaseId = opts.leaseId ?? lastRuntimeLeaseId;
+        if (launchLeaseId && runtimeRequest && await runtimeCan("app.launch")) {
+          const receipt = await runtimeLeased("focus", "/launch", launchLeaseId, { bundleId: opts.bundleId });
+          if (receipt) return receipt;
+        }
         return runHost("focus", "launch-app", ["--bundle-id", opts.bundleId]);
       }
       const res = await resolveSelectorOrError("focus", opts);
@@ -1219,12 +1495,19 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     async inspect(opts): Promise<ComputerReceipt> {
       const res = await resolveSelectorOrError("inspect", opts);
       if ("receipt" in res) return res.receipt;
+      const inspectLeaseId = opts.leaseId ?? lastRuntimeLeaseId;
+      if (inspectLeaseId && (res.resolved.bundleId || res.resolved.pid !== undefined) && runtimeRequest && await runtimeCan("ui.inspect")) {
+        const receipt = await runtimeLeased("inspect", "/inspect", inspectLeaseId, targetBody(res.resolved));
+        if (receipt) return receipt;
+      }
       const args: string[] = [];
       appendResolvedTargetArgs(args, res.resolved);
       return runHost("inspect", "inspect-app-ui", args);
     },
 
     async act(opts): Promise<ComputerReceipt> {
+      const throughRuntime = await actThroughRuntime(opts);
+      if (throughRuntime) return throughRuntime;
       const args: string[] = [];
       let activeLeaseId: string | undefined;
 

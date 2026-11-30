@@ -36,7 +36,12 @@ Accessibility / Screen Recording permissions.
 1. Call `scout_computer_driver_identify` once when using `@scout-computer/mcp`
    and the connection does not already name the agent.
 2. Call `scout_computer_drive_begin` with an agent identity and a short task.
-   `background` is the default drive mode.
+   `background` is the default drive mode. With the Scout MCP server, also
+   name what the run may touch: `targets` (app bundle ids, or `agent-screen`),
+   `tiers` (`read`, `act`) and `screen` (`agent` or `live`). If the receipt
+   has `data.consent: "pending"`, the operator has been asked at the host:
+   retry the act; it answers pending until they decide. If it has `data.note`
+   instead, the host is older and the three options were not applied.
 3. Pass the returned `leaseId` to observe and act calls.
 4. Call `scout_computer_drive_note` before each beat so the floating Scout
    Computer supervision HUD shows the current step.

@@ -174,4 +174,30 @@ describe("MCP scout_computer_* tools", () => {
       await Promise.all([client.close(), server.close()]);
     }
   });
+
+  test("scout_computer_drive_begin takes targets, tiers and screen and says what consent means", async () => {
+    const server = new McpServer({ name: "scout-computer-scope-test", version: "0.0.1" });
+    registerComputerTools(server, fakeComputerClient());
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test-client", version: "0.0.1" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const { tools } = await client.listTools();
+      const begin = tools.find((tool) => tool.name === "scout_computer_drive_begin")!;
+      expect(Object.keys(begin.inputSchema.properties ?? {})).toEqual(expect.arrayContaining(["targets", "tiers", "screen"]));
+      for (const phrase of ["agent-screen", "read:", "act:", "live", "data.consent", "pending until they decide", "On an older host"]) {
+        expect(begin.description, phrase).toContain(phrase);
+      }
+      for (const tool of tools) expect(tool.description ?? "", tool.name).not.toMatch(/broker/i);
+
+      const scoped = await client.callTool({ name: "scout_computer_drive_begin", arguments: { task: "Read mail", targets: ["com.apple.mail"], tiers: ["read", "act"], screen: "agent" } });
+      expect(JSON.parse((scoped.content as Array<{ text: string }>)[0]!.text).data).toEqual({ task: "Read mail", targets: ["com.apple.mail"], tiers: ["read", "act"], screen: "agent" });
+      for (const bad of [{ tiers: ["admin"] }, { screen: "both" }, { targets: "com.apple.mail" }]) {
+        const refused = await client.callTool({ name: "scout_computer_drive_begin", arguments: { task: "t", ...bad } });
+        expect(refused.isError, JSON.stringify(bad)).toBe(true);
+      }
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
 });
