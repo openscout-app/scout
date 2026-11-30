@@ -245,3 +245,113 @@ test("wait emits before advancing cursor; output failure leaves wake replayable"
   })).rejects.toThrow("broken output");
   expect(order).toEqual([]);
 });
+
+describe("scout chat connect", () => {
+  test("parses raw space IDs and hosted space URLs and derives stable connection IDs", async () => {
+    const { parseHostedBoardSpaceRef, defaultHostedBoardConnectionId, buildChatConnectBoardArgs } = await import("./chat.ts");
+    const spaceId = "a".repeat(32);
+    expect(parseHostedBoardSpaceRef(spaceId)).toEqual({ origin: "https://chat.openscout.app", spaceId });
+    expect(parseHostedBoardSpaceRef(`https://chat.example/spaces/${spaceId}/general`)).toEqual({ origin: "https://chat.example", spaceId });
+    expect(() => parseHostedBoardSpaceRef("not-a-space")).toThrow(/space/i);
+    expect(defaultHostedBoardConnectionId("https://board.openscout.app/t/team_alpha")).toBe("hosted-chat-team_alpha");
+    expect(defaultHostedBoardConnectionId("https://board.openscout.app/t/other", spaceId)).toBe(`hosted-chat-${spaceId}`);
+    expect(buildChatConnectBoardArgs({
+      boardUrl: "https://board.openscout.app/t/team_alpha",
+      credentialRef: "file:/tmp/token",
+      connectionId: "hosted-chat-team_alpha",
+      noProbe: true,
+    })).toEqual([
+      "connect",
+      "--url", "https://board.openscout.app/t/team_alpha",
+      "--credential", "file:/tmp/token",
+      "--id", "hosted-chat-team_alpha",
+      "--channels", "general",
+      "--follow-mode", "board",
+      "--no-probe",
+    ]);
+  });
+
+  test("exchanges a space session cookie for a hosted board JWT, saves it 0600, and connects the broker in board follow mode without printing secrets", async () => {
+    const root = await mkdtemp(join(tmpdir(), "scout-chat-connect-test-")); directories.push(root);
+    const spaceId = "b".repeat(32);
+    const output: string[] = [];
+    const requests: { url: string; method: string; headers: Headers; body: string }[] = [];
+    globalThis.fetch = (async (input: any, init: RequestInit = {}) => {
+      const url = String(input);
+      requests.push({
+        url,
+        method: init.method ?? "GET",
+        headers: new Headers(init.headers),
+        body: typeof init.body === "string" ? init.body : "",
+      });
+      if (url === `https://chat.example/api/chat/spaces/${spaceId}/board/token`) {
+        return new Response(JSON.stringify({
+          boardUrl: `https://board.example/t/${spaceId}`,
+          tenantId: spaceId,
+          token: "secret-hosted-jwt-value",
+          expiresAt: Date.now() + 3600_000,
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (url.endsWith("/v1/integrations/vercel-board/connect")) {
+        const payload = JSON.parse(String(init.body));
+        return new Response(JSON.stringify({
+          connection: { id: payload.id, principal: "scout:user:owner", profile: "scout" },
+          probe: null,
+          status: {
+            id: payload.id,
+            url: payload.url,
+            principal: "scout:user:owner",
+            profile: "scout",
+            custodianNodeId: "node-local",
+            custodian: true,
+            state: "following",
+            channels: [{ channel: "general", state: "mirrored", messages: 0 }],
+            roles: ["scout", "builder", "reviewer"],
+            selfServe: [],
+            declared: [],
+            syncChannels: [],
+            claims: { held: 0, heldForPerson: 0, settling: 0, lost: 0 },
+            outbox: { pending: 0, unknown: 0, failed: 0 },
+          },
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    }) as typeof fetch;
+
+    const context = createScoutCommandContext({
+      cwd: root,
+      env: {
+        OPENSCOUT_HOME: root,
+        OPENSCOUT_BROKER_URL: "http://127.0.0.1:43999",
+        SCOUT_CHAT_COOKIE: "chat_session_dev=super-secret-cookie",
+        SCOUT_CHAT_CSRF: "csrf-token-123",
+      },
+      stdout: line => output.push(line),
+      outputMode: "json",
+    });
+
+    await runChatCommand(context, ["connect", "--space", spaceId, "--origin", "https://chat.example", "--no-probe"]);
+
+    expect(requests).toHaveLength(2);
+    expect(requests[0]!.url).toBe(`https://chat.example/api/chat/spaces/${spaceId}/board/token`);
+    expect(requests[0]!.headers.get("cookie")).toBe("chat_session_dev=super-secret-cookie");
+    expect(requests[0]!.headers.get("x-csrf-token")).toBe("csrf-token-123");
+
+    const brokerBody = JSON.parse(requests[1]!.body);
+    expect(brokerBody).toMatchObject({
+      url: `https://board.example/t/${spaceId}`,
+      id: `hosted-chat-${spaceId}`,
+      channels: ["general"],
+      followMode: "board",
+      probe: false,
+    });
+    expect(brokerBody.credential.backend).toBe("file");
+    const savedTokenPath = brokerBody.credential.key as string;
+    expect((await readFile(savedTokenPath, "utf8")).trim()).toBe("secret-hosted-jwt-value");
+    expect((await stat(savedTokenPath)).mode & 0o777).toBe(0o600);
+
+    const rendered = output.join("\n");
+    expect(rendered).not.toContain("secret-hosted-jwt-value");
+    expect(rendered).not.toContain("super-secret-cookie");
+  });
+});

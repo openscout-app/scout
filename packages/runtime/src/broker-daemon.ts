@@ -4,12 +4,22 @@ import { createTurnCredentialIssuer, installTurnCredentialIssuer, verifyTurnCred
 import { withMeshPeerKeyIds } from "./broker-attribution.js";
 import { BrokerWorkRetryService } from "./broker-work-retry.js";
 import { BrokerVercelBoardService } from "./vercel-board/service.js";
+import { createVercelBoardRoomBridge, selectActiveVercelBoardLocalAgents } from "./vercel-board/room-bridge.js";
+import { createBoardObserverAdapter, createObserverConfigReader, ObserverSupervisor } from "./observers/index.js";
 import { RoomConveneService } from "./room-convene-service.js";
 import { HubCollectorService } from "./hub/collector.js";
 import { ManagedAgentsPuller } from "./hub/managed-agents.js";
 import { BrokerShowStore } from "./broker-show-store.js";
 import { BrokerPostStore } from "./broker-post-store.js";
 import { BrokerDeskStore } from "./broker-desk-store.js";
+import {
+  WorkspaceSuggestionService,
+  WorkspaceSuggestionStore,
+  createCloudflareWorkersAiEngine,
+  createVercelGatewayZdrEngine,
+  workspaceSuggestionsDbPath,
+  workspaceWatchConfigPath,
+} from "./workspace-suggestions/index.js";
 import { RoutineRunner } from "./routine-runner.js";
 import type { AgentNotificationView, DurableCheckbackMetadata } from "@openscout/protocol";
 import type { PostAuthorNamer } from "./broker-posts-http.js";
@@ -2658,8 +2668,19 @@ const vercelBoardService = routeAliasDatabase ? new BrokerVercelBoardService({
     publishEphemeralControlEvent(event);
   },
   createId: () => createRuntimeId("evt"),
+  localAgents: () => selectActiveVercelBoardLocalAgents(runtime.peek(), nodeId),
   warn: (message, error) => console.warn(`[openscout-runtime] ${message}`, error ?? ""),
 }) : undefined;
+
+const observerSupervisor = new ObserverSupervisor({
+  readConfig: createObserverConfigReader(),
+  warn: (message, error) => console.warn(`[openscout-runtime] ${message}`, error ?? ""),
+});
+if (vercelBoardService) {
+  observerSupervisor
+    .register(createBoardObserverAdapter("hosted-board", vercelBoardService))
+    .register(createBoardObserverAdapter("vercel-board", vercelBoardService));
+}
 
 const terminalReportDeliveryService = new BrokerTerminalReportDeliveryService({
   nodeId,
@@ -2811,6 +2832,7 @@ async function createCardlessProjectSessionForDelivery(input: {
   const requestedHarness = input.execution?.harness;
   const { harness, transport } = resolveCardlessSessionSpawnTarget(requestedHarness, {
     claudeTransport: process.env.OPENSCOUT_CLAUDE_CARDLESS_TRANSPORT,
+    antigravityTransport: process.env.OPENSCOUT_ANTIGRAVITY_TRANSPORT,
     cwd: projectRoot,
   });
   const reasoningEffort = input.execution?.reasoningEffort?.trim();
@@ -3174,7 +3196,11 @@ async function createIsolatedAgentEndpointForInvocation(
 
   const { harness, transport } = resolveCardlessSessionSpawnTarget(
     requestedHarness ?? baseEndpoint?.harness,
-    { claudeTransport: process.env.OPENSCOUT_CLAUDE_CARDLESS_TRANSPORT, cwd: projectRoot },
+    {
+      claudeTransport: process.env.OPENSCOUT_CLAUDE_CARDLESS_TRANSPORT,
+      antigravityTransport: process.env.OPENSCOUT_ANTIGRAVITY_TRANSPORT,
+      cwd: projectRoot,
+    },
   );
   const sessionId = createRuntimeId("session");
   const launchArgs = launchArgsForCardlessSession(harness, invocation.execution);
@@ -4314,6 +4340,44 @@ const notifyDeskChanged = (change?: { kind?: string; source?: string; key?: stri
     ...(change?.kind ? { label: change.kind } : {}),
   });
 };
+const workspaceSuggestionStore = new WorkspaceSuggestionStore(workspaceSuggestionsDbPath(supportDirectory));
+const workspaceSuggestionService = new WorkspaceSuggestionService({
+  store: workspaceSuggestionStore,
+  configPath: workspaceWatchConfigPath(supportDirectory),
+  resolveEngine: (config) => {
+    if (config.engine === "vercel-gateway-zdr") {
+      const apiKey = process.env.VERCEL_AI_GATEWAY_API_KEY?.trim();
+      if (!apiKey) return null;
+      return createVercelGatewayZdrEngine({
+        apiKey,
+        ...(process.env.OPENSCOUT_SUGGEST_MODEL?.trim() ? { model: process.env.OPENSCOUT_SUGGEST_MODEL.trim() } : {}),
+        ...(process.env.OPENSCOUT_VERCEL_GATEWAY_URL?.trim() ? { endpoint: process.env.OPENSCOUT_VERCEL_GATEWAY_URL.trim() } : {}),
+      });
+    }
+    if (config.engine === "cf-workers-ai") {
+      const endpoint = process.env.OPENSCOUT_SUGGEST_WORKER_URL?.trim();
+      if (!endpoint) return null;
+      return createCloudflareWorkersAiEngine({
+        endpoint,
+        ...(process.env.OPENSCOUT_SUGGEST_WORKER_TOKEN?.trim() ? { apiToken: process.env.OPENSCOUT_SUGGEST_WORKER_TOKEN.trim() } : {}),
+        ...(process.env.OPENSCOUT_SUGGEST_MODEL?.trim() ? { model: process.env.OPENSCOUT_SUGGEST_MODEL.trim() } : {}),
+      });
+    }
+    return null;
+  },
+  onSuggestionCreated: (record) => {
+    deskStore.upsertLooseEnd({
+      key: `workspace:${record.id}`,
+      source: record.provenance.source,
+      title: record.suggestion.title,
+      subtitle: `${record.provenance.fromDisplay}${record.provenance.replyToMismatch ? " (Reply-To mismatch)" : ""} · ${record.suggestion.kind}`,
+      project: record.suggestion.agentCategory ?? undefined,
+      at: record.createdAt,
+      url: record.provenance.openOriginalUrl,
+    });
+    notifyDeskChanged({ kind: "looseEnd", source: record.provenance.source, key: `workspace:${record.id}` });
+  },
+});
 // Routines post as their owner, under the routine's title.
 const routineRunner = new RoutineRunner({
   nodeId,
@@ -4441,6 +4505,7 @@ const roomConveneService = new RoomConveneService({
   getConversation: (conversationId) => runtime.conversation(conversationId),
   channelInvites: channelInviteService,
   getFlight: (flightId) => journal.getFlight(flightId),
+  flightForInvocation: (invocationId) => runtime.flightForInvocation(invocationId),
   inspectBoardConnection: vercelBoardService
     ? async (connectionId) => {
         const list = await vercelBoardService.status(connectionId);
@@ -4452,6 +4517,9 @@ const roomConveneService = new RoomConveneService({
           channels: first.channels,
         };
       }
+    : undefined,
+  boardRooms: vercelBoardService
+    ? createVercelBoardRoomBridge(vercelBoardService)
     : undefined,
   summonParticipant: async (request) => {
     const spec = request.participant.spec;
@@ -4494,19 +4562,42 @@ const roomConveneService = new RoomConveneService({
       actorId: delivered.targetAgentId ?? delivered.invocation?.targetAgentId ?? spec.agentId,
     };
   },
-  postRoomMessage: async ({ conversationId, actorId, body, metadata }) => {
+  postRoomMessage: async ({ conversationId, actorId, body, replyToMessageId, messageClass, metadata }) => {
+    const id = createRuntimeId("msg");
+    const createdAt = Date.now();
     await postConversationMessage({
-      id: createRuntimeId("msg"),
+      id,
       conversationId,
       actorId,
       originNodeId: nodeId,
-      class: "status",
+      class: messageClass ?? "status",
       body,
+      ...(replyToMessageId ? { replyToMessageId } : {}),
       visibility: "workspace",
       policy: "durable",
-      createdAt: Date.now(),
+      createdAt,
       metadata,
     });
+    return { messageId: id, createdAt };
+  },
+  readRoomMessages: async ({ conversationId, limit, since }) => {
+    const messages = (await brokerService.readMessages?.({
+      conversationId,
+      limit,
+      ...(since !== undefined ? { since } : {}),
+    })) ?? [];
+    const snapshot = runtime.peek();
+    return messages.map((msg) => ({
+      id: msg.id,
+      actorId: msg.actorId,
+      actorName: snapshot.actors[msg.actorId]?.displayName
+        ?? snapshot.agents[msg.actorId]?.displayName
+        ?? undefined,
+      body: msg.body,
+      createdAt: msg.createdAt,
+      replyToMessageId: msg.replyToMessageId ?? null,
+      class: msg.class,
+    }));
   },
   escalateMissing: async ({ convene, target, summary }) => {
     if (target === "scoutbot") {
@@ -4567,6 +4658,7 @@ const routeRequest = createBrokerHttpRouter({
   posts: { store: postStore, shows: showStore, snapshot: () => runtime.snapshot(), authorName: postAuthorName },
   routines: { runner: routineRunner },
   desk: { store: deskStore, onChanged: notifyDeskChanged },
+  workspaceSuggestions: { service: workspaceSuggestionService },
   worktreeRetirement: { service: worktreeRetirement },
   feedWork: sqliteDisabled ? {} : { read: readFeedWork },
   attachments: {
@@ -4714,6 +4806,7 @@ const routeRequest = createBrokerHttpRouter({
   externalSessionService,
   t3Service,
   vercelBoardService,
+  observerSupervisor,
   roomConveneService,
   routeAliasService,
   agentRosterService,
@@ -5381,6 +5474,7 @@ function startBrokerCoordination(): void {
 
   slackWorkerSupervisor?.start();
   void vercelBoardService?.start().catch(error => console.error("[openscout-runtime] Vercel Board adapter did not start:", error));
+  void observerSupervisor.start().catch(error => console.error("[openscout-runtime] Declarative observer supervisor did not start:", error));
   roomConveneService.start();
   hubCollector?.start();
   managedAgentsPuller?.start();
@@ -5415,6 +5509,7 @@ async function shutdownBroker(exitCode = 0): Promise<void> {
   meshApprovalShare.stop();
   await nativePermissions.close().catch(() => undefined);
   await slackWorkerSupervisor?.stop();
+  await observerSupervisor.stop();
   await vercelBoardService?.stop();
   roomConveneService.stop();
   await hubCollector?.stop();

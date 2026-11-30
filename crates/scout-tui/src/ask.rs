@@ -37,11 +37,11 @@ pub fn spawn_asker() -> (Sender<AskRequest>, Receiver<Result<String, String>>) {
 const REPLY_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Replies to a harness session through the web server's session reply route,
-/// which types into the session's live place (Herdr, tmux, Lattices) or
+/// which types into the session's live place when it can do so safely, or
 /// resumes it when nothing holds it. Refusals come back in plain words.
 pub fn post_ask(req: &AskRequest) -> Result<String, String> {
-    // The session's live place first, typed in right here; only a session
-    // nothing holds goes to Scout to be resumed.
+    // The session's live place first, typed in right here; a session
+    // open nowhere the TUI types into goes to Scout to deliver or resume.
     match deliver::deliver(&req.session_id, &req.harness, &req.body) {
         Delivery::Sent(location) => return Ok(format!("sent into {location}")),
         Delivery::Refused(why) => return Err(why),

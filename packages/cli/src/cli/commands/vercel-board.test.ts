@@ -216,3 +216,12 @@ test("plan without --post never calls the runtime; with --post it goes over the 
   expect(seen.map(call => call.path)).toEqual(["/v1/integrations/vercel-board/plan"]);
   expect(seen[0]!.body).toMatchObject({ connectionId: "c1", channel: "scout/work", planningTaskId: "work-1", lead: "coordinator", actorId: "operator", reportedCallerId: "agent-b" });
 });
+
+test("connect supports --follow-mode board|channels and rejects unknown modes", () => {
+  expect(parseVercelBoardCommand(["connect", "--url", "https://board.example/t/space1", "--credential", "file:/tmp/tok", "--follow-mode", "board"]).body)
+    .toMatchObject({ url: "https://board.example/t/space1", followMode: "board" });
+  expect(parseVercelBoardCommand(["connect", "--url", "https://board.example/t/space1", "--credential", "file:/tmp/tok", "--follow-mode", "channels"]).body)
+    .toMatchObject({ followMode: "channels" });
+  expect(() => parseVercelBoardCommand(["connect", "--url", "https://board.example/t/space1", "--credential", "file:/tmp/tok", "--follow-mode", "everything"]))
+    .toThrow(/channels or board/);
+});

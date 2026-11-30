@@ -32,7 +32,7 @@ export type VercelBoardBlockKind = "needs_input" | "awaiting_approval";
 export interface VercelBoardTransport {
   me(signal?: AbortSignal): Promise<VercelBoardMe>;
   ensureChannel(channel: string): Promise<void>;
-  events(query: { channel: string; after?: string; wait?: number; signal?: AbortSignal }): Promise<{ events: VercelBoardWireEvent[]; cursor: string }>;
+  events(query: { channel?: string; after?: string; wait?: number; signal?: AbortSignal }): Promise<{ events: VercelBoardWireEvent[]; cursor: string }>;
   tasks(query: { channel: string; state?: string; after?: string; limit?: number }): Promise<{ tasks: VercelBoardWireMessage[]; cursor: string | null }>;
   /** One channel's messages across its threads, oldest first: the newest `limit`, or with `after` the ones since. One call. */
   channelMessages(query: { channel: string; after?: string; limit?: number }): Promise<{ messages: VercelBoardWireMessage[]; cursor: string | null }>;
@@ -89,6 +89,18 @@ export function parseVercelBoardChannelRef(value: unknown): VercelBoardChannelRe
 
 export type VercelBoardFetch = (input: string, init: RequestInit) => Promise<Response>;
 
+/** Presence metadata emitted on HTTP transport requests when configured. */
+export interface VercelBoardPresenceInfo {
+  /** Scout runtime node identifier (`x-scout-listener`). */
+  listener?: string;
+  /** Local Scout agent profiles/IDs (`x-scout-agents`, comma-separated). */
+  agents?: readonly string[];
+}
+
+export type VercelBoardPresenceProvider =
+  | VercelBoardPresenceInfo
+  | (() => VercelBoardPresenceInfo | undefined);
+
 const READ_TIMEOUT_MS = 20_000;
 const WRITE_TIMEOUT_MS = 20_000;
 
@@ -116,6 +128,8 @@ export class VercelBoardHttpTransport implements VercelBoardTransport {
     private readonly fetchImpl: VercelBoardFetch = (input, init) => fetch(input, init),
     /** The profile this transport writes as: the connection's own unless `as()` chose another. Null is the principal. */
     private readonly profile: string | null = connection.profile,
+    /** Optional presence metadata provider (`x-scout-listener` and `x-scout-agents`). */
+    private readonly presence?: VercelBoardPresenceProvider,
   ) {
     this.base = connection.url.replace(/\/+$/, "");
     this.can = vercelBoardCanHeader(connection);
@@ -132,6 +146,17 @@ export class VercelBoardHttpTransport implements VercelBoardTransport {
       "x-board-can": options.can ?? this.can,
       accept: "application/json",
     };
+    const presence = typeof this.presence === "function" ? this.presence() : this.presence;
+    const listener = presence?.listener?.replace(/[\r\n\u0000-\u001f\u007f]/g, "").trim();
+    if (listener) headers["x-scout-listener"] = listener.slice(0, 256);
+    if (presence?.agents?.length) {
+      const agents = [...new Set(
+        presence.agents
+          .map(entry => entry.replace(/[\r\n,\u0000-\u001f\u007f]/g, "").trim())
+          .filter(Boolean),
+      )];
+      if (agents.length) headers["x-scout-agents"] = agents.join(",").slice(0, 4096);
+    }
     if (options.body !== undefined) headers["content-type"] = "application/json";
     let response: Response;
     try {
@@ -168,10 +193,10 @@ export class VercelBoardHttpTransport implements VercelBoardTransport {
     await this.request("POST", "/channels", { body: { path: channel }, operation: "channel" });
   }
 
-  async events(query: { channel: string; after?: string; wait?: number; signal?: AbortSignal }) {
+  async events(query: { channel?: string; after?: string; wait?: number; signal?: AbortSignal }) {
     const wait = query.wait === undefined ? undefined : Math.max(0, Math.min(Math.floor(query.wait), 300));
     const answer = await this.request<Record<string, any>>("GET", "/events", {
-      query: { channel: query.channel, after: query.after, ...(wait !== undefined ? { wait: String(wait) } : {}) },
+      query: { ...(query.channel !== undefined ? { channel: query.channel } : {}), after: query.after, ...(wait !== undefined ? { wait: String(wait) } : {}) },
       signal: query.signal, timeoutMs: (wait ?? 0) * 1000 + READ_TIMEOUT_MS, operation: "events",
     });
     if (!Array.isArray(answer.events) || answer.events.length > 1000) throw new VercelBoardHttpError(502, "remote_error", "GET /events answered no event list.");
@@ -207,7 +232,12 @@ export class VercelBoardHttpTransport implements VercelBoardTransport {
   }
 
   async post(input: { channel?: string; re?: string; text: string; labels?: Record<string, string>; id: string; noSync?: boolean }) {
-    const answer = await this.request<Record<string, any>>("POST", "/messages", { body: { ...input, noSync: input.noSync ?? VERCEL_BOARD_NO_SYNC }, operation: "post" });
+    // @vercel/board's POST /messages requires XOR: `re` for replies, `channel` for roots.
+    const { channel, re, ...rest } = input;
+    const body = re
+      ? { ...rest, re, noSync: input.noSync ?? VERCEL_BOARD_NO_SYNC }
+      : { ...rest, ...(channel !== undefined ? { channel } : {}), noSync: input.noSync ?? VERCEL_BOARD_NO_SYNC };
+    const answer = await this.request<Record<string, any>>("POST", "/messages", { body, operation: "post" });
     return parseVercelBoardMessage(answer.message);
   }
 
@@ -281,7 +311,7 @@ export class VercelBoardHttpTransport implements VercelBoardTransport {
     return parseVercelBoardMessage(answer.task);
   }
   as(profile: string | null): VercelBoardTransport {
-    return new VercelBoardHttpTransport(this.connection, this.token, this.fetchImpl, profile);
+    return new VercelBoardHttpTransport(this.connection, this.token, this.fetchImpl, profile, this.presence);
   }
 
   async labels(messageId: string, change: { set?: Record<string, string>; unset?: string[]; if?: Record<string, string | null> }) {

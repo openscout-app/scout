@@ -20,6 +20,7 @@ export type ScoutCommandName =
   | "show"
   | "post"
   | "desk"
+  | "workspace"
   | "alias"
   | "roster"
   | "broadcast"
@@ -62,6 +63,8 @@ export type ScoutCommandName =
   | "extensions"
   | "mesh"
   | "monitor"
+  | "observer"
+  | "observers"
   | "pair"
   | "ps"
   | "providers"
@@ -123,6 +126,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./post.ts")).runPostCommand;
     case "desk":
       return (await import("./desk.ts")).runDeskCommand;
+    case "workspace":
+      return (await import("./workspace.ts")).runWorkspaceCommand;
     case "alias":
       return (await import("./alias.ts")).runAliasCommand;
     case "roster":
@@ -197,6 +202,9 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./mesh.ts")).runMeshCommand;
     case "monitor":
       return (await import("./monitor.ts")).runMonitorCommand;
+    case "observer":
+    case "observers":
+      return (await import("./observer.ts")).runObserverCommand;
     case "pair":
       return (await import("./pair.ts")).runPairCommand;
     case "ps":

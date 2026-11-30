@@ -2,7 +2,7 @@ import { WEB_READ_INDEXES_SQL } from "./web-read-indexes.js";
 import { INTEGRATION_SLACK_EVENTS_SCHEMA } from "./integration-slack-events.js";
 import { INTEGRATION_SLACK_DELIVERY_SCHEMA } from "./integration-slack-delivery.js";
 import { INTEGRATION_WORKER_SQLITE_SCHEMA } from "./integration-worker-leases.js";
-import { VERCEL_BOARD_CUSTODY_ROLES_SQL, VERCEL_BOARD_LEADS_SQL, VERCEL_BOARD_ROLES_SQL, VERCEL_BOARD_SQLITE_SCHEMA } from "./vercel-board/schema.js";
+import { VERCEL_BOARD_CUSTODY_ROLES_SQL, VERCEL_BOARD_LEADS_SQL, VERCEL_BOARD_ROLES_SQL, VERCEL_BOARD_ROOM_ROUTER_SQL, VERCEL_BOARD_SQLITE_SCHEMA } from "./vercel-board/schema.js";
 import { INTEGRATION_SETUP_SQLITE_SCHEMA } from "./integration-setup-schema.js";
 import { GUEST_GRANTS_SQLITE_SCHEMA } from "./guest-access.js";
 import { existsSync } from "node:fs";
@@ -566,6 +566,11 @@ WHERE latest.invocation_id = inv.id
     apply(database) {
       if (!hasColumn(database, "vercel_board_custody", "requested_by")) database.exec("ALTER TABLE vercel_board_custody ADD COLUMN requested_by TEXT");
     },
+  },
+  {
+    id: "vercel-board-room-router",
+    description: "Adds per-thread agent subscriptions and durable message-wake deduplication for Vercel Board rooms.",
+    apply(database) { database.exec(VERCEL_BOARD_ROOM_ROUTER_SQL); },
   },
 ];
 

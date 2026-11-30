@@ -198,14 +198,115 @@ export const ROOMS_CONVENE_STATUS_OPERATION = defineOperation({
   },
 });
 
+export const RoomMessageItemSchema = z.object({
+  id: z.string(),
+  actorId: z.string(),
+  actorName: z.string().optional(),
+  body: z.string(),
+  createdAt: z.number(),
+  replyToMessageId: z.string().nullable().optional(),
+  class: z.string().optional(),
+});
+export type RoomMessageItem = z.infer<typeof RoomMessageItemSchema>;
+
+export const ROOMS_READ_OPERATION = defineOperation({
+  name: "rooms.read",
+  mcpName: "rooms_read",
+  method: "GET",
+  path: "/v1/rooms/messages",
+  title: "Read Room Messages",
+  summary: "Read recent messages from a Scout room or connected Board channel",
+  description:
+    "Read recent messages in a local Scout room, convened channel, or connected Board channel without leaving MCP. Accepts a convene ID (cnv-...), opaque channel ID (chn-...), convened room title, or Board room reference (board:<connectionId>:<channel>).",
+  localOnly: false,
+  annotations: {
+    readOnly: true,
+    idempotent: true,
+    destructive: false,
+    openWorld: false,
+  },
+  input: z.object({
+    room: z.string().min(1).describe("Convene ID (cnv-...), channel ID (chn-...), convened room title, or board:<connectionId>:<channel>."),
+    limit: z.number().int().min(1).max(200).default(30).describe("Maximum recent messages to return."),
+    since: z.number().int().nonnegative().optional().describe("Only return messages created after this Unix timestamp in ms."),
+  }),
+  output: z.object({
+    channelId: z.string(),
+    title: z.string().nullable(),
+    conveneId: z.string().nullable().optional(),
+    messages: z.array(RoomMessageItemSchema),
+  }),
+  cli: {
+    command: ["room", "read"],
+    examples: [
+      "scout room read release-sync",
+      "scout room read cnv-1234abcd --limit 20 --json",
+    ],
+    options: {
+      room: { positional: 0, valueHint: "<room>" },
+    },
+  },
+});
+
+export const ROOMS_SAY_OPERATION = defineOperation({
+  name: "rooms.say",
+  mcpName: "rooms_say",
+  method: "POST",
+  path: "/v1/rooms/messages",
+  title: "Post to Room",
+  summary: "Post a message or threaded reply into a Scout room or connected Board channel",
+  description:
+    "Post a message or threaded reply into a local Scout room, convened channel, or connected Board channel directly through the broker. Accepts a convene ID (cnv-...), opaque channel ID (chn-...), convened room title, or Board room reference (board:<connectionId>:<channel>).",
+  localOnly: true,
+  annotations: {
+    readOnly: false,
+    idempotent: false,
+    destructive: false,
+    openWorld: false,
+  },
+  input: z.object({
+    room: z.string().min(1).describe("Convene ID (cnv-...), channel ID (chn-...), convened room title, or board:<connectionId>:<channel>."),
+    body: z.string().min(1).max(8000).describe("Message text to post in the room."),
+    replyToMessageId: z.string().min(1).optional().describe("Optional message ID to reply to in-thread."),
+    actorId: z.string().min(1).optional().describe("Optional sender actor ID (defaults to operator)."),
+    idempotencyKey: z.string().min(1).max(200).optional().describe("Optional idempotency key for safe retries when posting to a Board-backed room."),
+  }),
+  output: z.object({
+    channelId: z.string(),
+    conveneId: z.string().nullable().optional(),
+    messageId: z.string(),
+    actorId: z.string(),
+    createdAt: z.number(),
+  }),
+  cli: {
+    command: ["room", "say"],
+    examples: [
+      'scout room say release-sync "All checks green on main."',
+      'scout room say cnv-1234abcd "Looks good" --reply-to msg-123',
+    ],
+    options: {
+      room: { positional: 0, valueHint: "<room>" },
+      body: { positional: 1, valueHint: "<message>" },
+      replyToMessageId: { alias: "--reply-to", valueHint: "<message-id>" },
+      actorId: { alias: "--as", valueHint: "<actor-id>" },
+    },
+  },
+});
+
 export type RoomsConveneInput = OperationInput<typeof ROOMS_CONVENE_OPERATION>;
 export type RoomsConveneOutput = OperationOutput<typeof ROOMS_CONVENE_OPERATION>;
 export type RoomsConveneStatusInput = OperationInput<typeof ROOMS_CONVENE_STATUS_OPERATION>;
 export type RoomsConveneStatusOutput = OperationOutput<typeof ROOMS_CONVENE_STATUS_OPERATION>;
+export type RoomsReadInput = OperationInput<typeof ROOMS_READ_OPERATION>;
+export type RoomsReadOutput = OperationOutput<typeof ROOMS_READ_OPERATION>;
+export type RoomsSayInput = OperationInput<typeof ROOMS_SAY_OPERATION>;
+export type RoomsSayOutput = OperationOutput<typeof ROOMS_SAY_OPERATION>;
 
 export const ROOM_OPERATIONS = [
   ROOMS_CONVENE_OPERATION,
   ROOMS_CONVENE_STATUS_OPERATION,
+  ROOMS_READ_OPERATION,
+  ROOMS_SAY_OPERATION,
 ] as const;
 
 /** Normalize a shorthand string or structured participant object into a canonical spec. */

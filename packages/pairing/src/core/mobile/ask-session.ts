@@ -28,7 +28,7 @@ export type MobileAskSessionResult =
       mode: "resumed" | "forked";
       /** "in_place" when the words were typed into the live session. */
       delivery?: "in_place" | "resumed";
-      /** How it got in: herdr, orca, tmux, lattices or scout-app. */
+      /** How it got in: herdr, orca, tmux, t3, claude-channel, scout-computer (formerly lattices) or scout-app. */
       via?: ScoutSessionInputReceipt["via"];
       /** Where, in the operator's words: "Herdr scout · w1:p1". */
       location?: string;
@@ -63,7 +63,7 @@ const REFUSAL_MESSAGES: Record<string, string> = {
   session_ambiguous: "This session is open in more than one place, so nothing was sent.",
   session_cwd_conflict: "This session belongs to a different folder than the one sent with the reply.",
   session_not_resumable: "This session can't be continued from Scout.",
-  session_live_unbound: "This session is open in a terminal Scout can't reach (not in Herdr, Orca, tmux or a terminal tab Lattices can type into), so nothing was sent.",
+  session_live_unbound: "This session is open in a terminal Scout can't reach (not in Herdr, Orca, tmux, or a Terminal or iTerm2 tab Scout Computer can type into), so nothing was sent.",
   session_live_fork_unsupported: "This Codex session is open in another app. Close it there, then send again.",
   session_runtime_unobserved: "Scout couldn't check whether this session is still open, so nothing was sent.",
   session_wake_failed: "Scout couldn't start this session, so nothing was sent.",

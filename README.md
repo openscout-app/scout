@@ -198,6 +198,7 @@ schemas. Tools include `ask` for tasks, `ask` with `fyi: true` for news, `reply`
 | [`@openscout/protocol`](./packages/protocol) | Identity grammar, messages, requests, flights, and shared wire contracts |
 | [`@openscout/runtime`](./packages/runtime) | Host-side routing, storage, lifecycle, discovery, mesh, and client APIs |
 | [`@openscout/agent-sessions`](./packages/agent-sessions) | Harness adapters, observed events, snapshots, approvals, and session extraction |
+| [`@openscout/pairing`](./packages/pairing) | Host side of phone pairing: bridge, controller, and phone RPC |
 | [`@openscout/scout`](./packages/cli) | Installed CLI, bundled runtime, JSON output, and MCP server |
 
 Read each package's export map before importing a subpath. For example,
@@ -246,8 +247,7 @@ The host side of phone pairing lives in `packages/pairing` as
 and `/artifacts`. Bun resolves source; ESM and types resolve the package's
 compiled `dist`. Use `scout pair` as the terminal entry point.
 
-The package is internal to the core workspace and bundled into
-`@openscout/scout`; it is not a separately published npm package. A standalone
+The package is published to npm, and `@openscout/scout` bundles it. A standalone
 controller build starts from `packages/pairing/src/pairing-runtime-controller.ts`,
 which applies instance isolation before launching the controller. Importing
 `/controller` supplies its function, not an automatically started process.

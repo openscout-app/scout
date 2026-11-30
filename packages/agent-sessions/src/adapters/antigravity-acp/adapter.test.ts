@@ -24,12 +24,12 @@ import { createInterface } from "node:readline";
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line);
   appendFileSync(process.env.METHOD_LOG, JSON.stringify({ method, params, args: process.argv.slice(2) }) + "\\n");
-  if (process.env.SIGNED_OUT && ["session/new", "session/load"].includes(method)) {
+  if (process.env.SIGNED_OUT && ["session/new", "session/resume"].includes(method)) {
     console.log(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32000, message: "Authentication required" } }));
     continue;
   }
   const result = method === "initialize"
-    ? { protocolVersion: 1, agentCapabilities: {loadSession:true}, authMethods: [{ id: "oauth-personal" }] }
+    ? { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } }, authMethods: [{ id: "oauth-personal" }] }
     : method === "session/set_config_option"
       ? { configOptions: process.env.SELECTION ? JSON.parse(process.env.SELECTION) : [{ id: params.configId, currentValue: params.value }] }
       : { sessionId: "native-session" };
@@ -54,11 +54,11 @@ test("starts the native stdio harness using its Google login and default model",
   } finally { await adapter.shutdown(); }
 });
 
-test("selects the exact native model after loading a saved session", async () => {
+test("selects the exact native model after resuming a saved session", async () => {
   const { adapter, calls } = fixture({ model: "gemini-fixture", nativeSessionId: "native-session" });
   try {
     await adapter.start();
-    expect(calls().map(call => call.method)).toEqual(["initialize", "session/load", "session/set_config_option"]);
+    expect(calls().map(call => call.method)).toEqual(["initialize", "session/resume", "session/set_config_option"]);
     expect(calls().at(-1).params).toMatchObject({ sessionId: "native-session", configId: "model", value: "gemini-fixture" });
   } finally { await adapter.shutdown(); }
 });
@@ -93,7 +93,7 @@ test.each(["high", "low"])("requires confirmation of effort alone on a resumed s
   try {
     if (level === "high") await adapter.start();
     else await expect(adapter.start()).rejects.toThrow('did not confirm effort "high"');
-    expect(calls().map(call => call.method)).toEqual(["initialize", "session/load", "session/set_config_option"]);
+    expect(calls().map(call => call.method)).toEqual(["initialize", "session/resume", "session/set_config_option"]);
     expect(calls().at(-1).params).toEqual({ sessionId: "native-session", configId: "thought_level", value: "high" });
   } finally { await adapter.shutdown(); }
 });
@@ -102,6 +102,6 @@ test.each([undefined, "native-session"])("returns the login command without subs
   const { adapter, calls } = fixture({ signedOut: true, nativeSessionId });
   try {
     await expect(adapter.start()).rejects.toThrow("agy acp --login");
-    expect(calls().map(call => call.method)).toEqual(["initialize", nativeSessionId ? "session/load" : "session/new"]);
+    expect(calls().map(call => call.method)).toEqual(["initialize", nativeSessionId ? "session/resume" : "session/new"]);
   } finally { await adapter.shutdown(); }
 });

@@ -16,6 +16,7 @@ import {
   codexHomeForEndpoint,
   buildLocalAgentDirectInvocationPrompt,
   buildLocalAgentNudge,
+  buildPlainAcpInvocationPrompt,
   buildLocalAgentSystemPrompt,
   buildLocalAgentSystemPromptTemplate,
   clearEndpointFailureMetadata,
@@ -823,14 +824,36 @@ describe("local agent prompts", () => {
       "flt-1",
     );
 
-    expect(prompt).toContain("Task: Find the session restore race.");
+    // The task comes first, as written; no header in front of it.
+    expect(prompt.startsWith("Find the session restore race.")).toBe(true);
     expect(prompt).toContain('Context: {"file":"ShaperProvider.tsx"}');
-    expect(prompt).toContain(`${scoutCli} latest --agent shaper --limit 20`);
-    expect(prompt).toContain("Reply in the existing thread, not by addressing @hudson.");
     expect(prompt).toContain(`${scoutCli} reply --as shaper --ref msg-request-1 "<your response>"`);
-    expect(prompt).toContain("final assistant text is not captured automatically");
+    expect(prompt).toContain("Text in this terminal does not reach them");
+    expect(prompt).not.toContain("collaboration contract");
     expect(prompt).not.toContain("[ask:flt-1]");
     expect(prompt).not.toContain("@hudson <your response>");
+  });
+
+  test("agy over ACP gets the task as written and who sent it, nothing else", () => {
+    const base = {
+      id: "inv-1",
+      requesterId: "hudson",
+      requesterNodeId: "node-1",
+      targetAgentId: "shaper",
+      task: "Find the session restore race.",
+      conversationId: "dm.operator.shaper",
+      messageId: "msg-request-1",
+      ensureAwake: true,
+      stream: false,
+      createdAt: 1,
+    } as const;
+    expect(buildPlainAcpInvocationPrompt({ ...base, action: "consult" }))
+      .toBe("Find the session restore race. (From hudson through Scout.)");
+    expect(buildPlainAcpInvocationPrompt({ ...base, action: "wake" }))
+      .toBe("Find the session restore race. (For your information, from hudson through Scout. No reply needed.)");
+    const execute = buildPlainAcpInvocationPrompt({ ...base, action: "execute" });
+    expect(execute).not.toContain("broker-visible");
+    expect(execute).not.toContain("Task:");
   });
 
   test("wake nudge delivers direct messages without reply marker instructions", () => {
@@ -850,10 +873,8 @@ describe("local agent prompts", () => {
       "flt-1",
     );
 
-    expect(prompt).toContain("New broker message from hudson.");
-    expect(prompt).toContain("Message: The branch is ready for review.");
-    expect(prompt).toContain("not a reply-required ask");
-    expect(prompt).toContain(`${scoutCli} latest --agent shaper --limit 20`);
+    expect(prompt.startsWith("The branch is ready for review.")).toBe(true);
+    expect(prompt).toContain("from hudson through Scout. No reply needed.");
     expect(prompt).not.toContain("[ask:flt-1]");
     expect(prompt).not.toContain(`${scoutCli} send --as shaper`);
   });

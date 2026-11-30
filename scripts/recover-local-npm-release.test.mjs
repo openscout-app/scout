@@ -50,6 +50,7 @@ function fixture(t) {
       if (args[0] === 'ls-remote') return ok(`${state.remoteMain}\trefs/heads/main\n${state.remoteTag}\trefs/tags/v${version}^{}\n`);
       if (args[0] === 'status') return ok(state.dirty ? ' M scripts/tool.mjs' : '');
       if (args[0] === 'branch') return ok('main');
+      if (args[0] === 'show' && args[1].endsWith(':scripts/ship-npm.sh')) return ok(`PUBLISH_PACKAGES=(${state.publishSet ?? 'protocol cli'})\n`);
       if (args[0] === 'show') return ok({ name: args[1].includes('/protocol/') ? names[0] : names[1], version });
       if (args[0] === 'rev-parse') return ok(args.includes('--git-common-dir') ? common : args[1].startsWith('refs/tags') ? source : tooling);
     }
@@ -171,6 +172,7 @@ for (const [label, mutate, pattern] of [
   ['newer latest', f => { f.state.tags[0].latest = '0.2.106'; }, /roll back/],
   ['split older latest', f => { f.state.tags[1].latest = '0.2.102'; }, /split older/],
   ['missing protocol staging', f => { delete f.state.tags[0]['scout-release-0-2-105']; }, /staging tag/],
+  ['a source that publishes more than the pair', f => { f.state.publishSet = 'protocol agent-sessions runtime pairing cli'; }, /protocol and CLI pair only/],
 ]) {
   test(`rejects ${label} before mutation`, async t => {
     const f = fixture(t); mutate(f);

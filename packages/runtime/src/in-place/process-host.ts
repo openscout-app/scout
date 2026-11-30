@@ -12,6 +12,11 @@
 // another terminal host started from it: an Orca app launched from a Herdr
 // shell hands HERDR_PANE_ID to every agent it spawns. Only TERM_PROGRAM is
 // rewritten by each host, so it alone says which host is innermost.
+//
+// T3 Code is not a terminal. It sets T3CODE_THREAD_ID on the harness it runs
+// for a thread, and that harness has no pane of its own: any terminal host
+// variables it carries are the ones T3 itself was started with. So a T3
+// thread is always the innermost place.
 
 import { readFile } from "node:fs/promises";
 
@@ -20,7 +25,8 @@ import { execSystemFile } from "../system-probes/exec.js";
 export type ProcessHostLocation =
   | { host: "herdr"; session: string; paneId: string }
   | { host: "orca"; terminalHandle: string; paneKey: string | null; worktreeId: string | null }
-  | { host: "tmux"; pane: string };
+  | { host: "tmux"; pane: string }
+  | { host: "t3"; threadId: string };
 
 /** Only these variables are read; the rest of a process environment is never kept. */
 const HOST_VARIABLES = [
@@ -32,6 +38,7 @@ const HOST_VARIABLES = [
   "ORCA_WORKTREE_ID",
   "TMUX",
   "TMUX_PANE",
+  "T3CODE_THREAD_ID",
 ] as const;
 
 type HostVariable = typeof HOST_VARIABLES[number];
@@ -77,10 +84,13 @@ export function processHostLocations(env: ProcessHostEnv): ProcessHostLocation[]
   if (env.TMUX && env.TMUX_PANE) {
     locations.push({ host: "tmux", pane: env.TMUX_PANE });
   }
+  if (env.T3CODE_THREAD_ID) {
+    locations.push({ host: "t3", threadId: env.T3CODE_THREAD_ID });
+  }
   return locations;
 }
 
-const TERM_PROGRAM_HOSTS: Record<string, ProcessHostLocation["host"]> = {
+const TERM_PROGRAM_HOSTS: Record<string, Exclude<ProcessHostLocation["host"], "t3">> = {
   herdr: "herdr",
   orca: "orca",
   tmux: "tmux",
@@ -92,6 +102,7 @@ const TERM_PROGRAM_HOSTS: Record<string, ProcessHostLocation["host"]> = {
  * process then sits in a plain terminal, whatever host variables it inherited.
  */
 export function innermostProcessHost(env: ProcessHostEnv): ProcessHostLocation | null {
+  if (env.T3CODE_THREAD_ID) return { host: "t3", threadId: env.T3CODE_THREAD_ID };
   const host = TERM_PROGRAM_HOSTS[(env.TERM_PROGRAM ?? "").trim().toLowerCase()];
   if (!host) return null;
   return processHostLocations(env).find((location) => location.host === host) ?? null;

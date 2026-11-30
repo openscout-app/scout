@@ -12,7 +12,7 @@ import { resolveBrokerControlUrl } from "@openscout/runtime/local-config";
 export const VERCEL_BOARD_HELP = [
   "scout integration connect vercel-board --team <team ID or slug> [--board scout|General] --credential secret_cli:<entry>|env:<NAME>|file:<absolute path>",
   "scout integration connect vercel-board --url <board url> --credential ...",
-  "    [--id <connection>] [--channels scout/work,scout/decisions] [--mirror <channel>,...] [--probe-channel scout/probe] [--allow <principal>,...] [--no-probe]",
+  "    [--id <connection>] [--channels scout/work,scout/decisions] [--mirror <channel>,...] [--follow-mode channels|board] [--probe-channel scout/probe] [--allow <principal>,...] [--no-probe]",
   "    [--roles scout,builder,reviewer] [--self-serve <channel>,...] [--sync-channels <channel>,...]",
   "scout integration status vercel-board [--connection <id>]",
   "scout integration claim vercel-board --connection <id> --task <board task id> --agent <scout agent id> [--confirm-owner]",
@@ -85,7 +85,7 @@ type Parsed = {
 };
 
 const VALUE_FLAGS: Record<string, string[]> = {
-  connect: ["--url", "--team", "--board", "--credential", "--id", "--channels", "--mirror", "--probe-channel", "--allow", "--roles", "--self-serve", "--sync-channels"],
+  connect: ["--url", "--team", "--board", "--credential", "--id", "--channels", "--mirror", "--follow-mode", "--probe-channel", "--allow", "--roles", "--self-serve", "--sync-channels"],
   status: ["--connection"],
   claim: ["--connection", "--task", "--agent"],
   promote: ["--connection", "--task"],
@@ -247,12 +247,16 @@ export function parseVercelBoardCommand(args: string[], env: NodeJS.ProcessEnv =
   if (flags["--url"] && (flags["--team"] || flags["--board"])) throw new ScoutCliError("Name the board with --team and --board, or with --url, not both.");
   if (flags["--board"] && !flags["--team"]) throw new ScoutCliError("--board needs --team.");
   if ((!flags["--url"] && !flags["--team"]) || !flags["--credential"]) throw new ScoutCliError("scout integration connect vercel-board requires --team (or --url) and --credential.");
+  if (flags["--follow-mode"] && flags["--follow-mode"] !== "channels" && flags["--follow-mode"] !== "board") {
+    throw new ScoutCliError("--follow-mode takes channels or board.");
+  }
   return { kind: "connect", method: "POST", path: scoutBrokerPaths.v1.vercelBoardConnect, body: {
     ...(flags["--url"] ? { url: flags["--url"] } : { team: flags["--team"], ...(flags["--board"] ? { board: flags["--board"] } : {}) }),
     credential: parseCredentialReference(flags["--credential"]),
     ...(flags["--id"] ? { id: flags["--id"] } : {}),
     ...(flags["--channels"] ? { channels: list(flags["--channels"]) } : {}),
     ...(flags["--mirror"] ? { mirror: list(flags["--mirror"]) } : {}),
+    ...(flags["--follow-mode"] ? { followMode: flags["--follow-mode"] } : {}),
     ...(flags["--probe-channel"] ? { probeChannel: flags["--probe-channel"] } : {}),
     ...(flags["--allow"] ? { ownerAllowlist: list(flags["--allow"]) } : {}),
     ...(flags["--roles"] ? { roles: list(flags["--roles"]) } : {}),

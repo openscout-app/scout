@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { ClaudeSessionRecord } from "../claude-session-records.js";
+import type { ComputerAgentCall } from "../computer-use/index.js";
 
 import { codexActivityFromRollout, codexActivityFromTranscript, deliverInPlace, probeInPlace, resolveInPlaceOrder, type DeliverInPlaceDeps } from "./deliver.js";
 import { parseOrcaWorktreeAgents } from "./orca.js";
@@ -121,6 +122,18 @@ function claudeRecord(overrides: Partial<ClaudeSessionRecord> = {}): ClaudeSessi
 }
 
 /** Deps that find nothing and fail loudly if anything types. */
+const AGENT_METHODS = "ping,status,composer.focus,composer.submit,terminal.typeText";
+
+/** A Scout Computer agent that answers ping with `methods`; anything else goes to `act`. */
+function computerAgent(
+  act: ComputerAgentCall = async (method) => { throw new Error(`must not call ${method}`); },
+  methods = AGENT_METHODS,
+): ComputerAgentCall {
+  return async (method, params, options) => method === "ping"
+    ? { ok: true, result: { message: "pong", methods } }
+    : act(method, params, options);
+}
+
 function noHosts(overrides: Partial<DeliverInPlaceDeps> = {}): DeliverInPlaceDeps {
   const never = async () => { throw new Error("must not type here"); };
   return {
@@ -135,12 +148,14 @@ function noHosts(overrides: Partial<DeliverInPlaceDeps> = {}): DeliverInPlaceDep
     promptHerdr: never,
     promptOrca: never,
     promptTmux: never,
+    promptT3: never,
     tmuxComposerDraft: async () => null,
     scoutLaunchedTmuxSessions: async () => new Set<string>(),
     ttyForPid: async () => null,
     typeIntoTty: never,
     codexHeldByApp: async () => false,
     askClaudeChannel: async () => ({ ok: false, code: "channel_unavailable", message: "no channel" }),
+    computerAgentCall: computerAgent(),
     order: ["herdr", "orca", "tmux", "terminal"],
     ...overrides,
   };
@@ -178,6 +193,14 @@ describe("innermostProcessHost", () => {
     expect(innermostProcessHost({ ...orcaInsideHerdr, TERM_PROGRAM: "herdr" })).toEqual({ host: "herdr", session: "scout", paneId: "w1:p1" });
   });
 
+  test("a T3 Code thread wins over the terminal T3 was started from", () => {
+    const env = parseProcessHostEnv(
+      "claude TERM_PROGRAM=tmux TMUX=/tmp/tmux-501/default,1,0 TMUX_PANE=%4 T3CODE_THREAD_ID=mcp:0a108bc3-3c0a SECRET=nope",
+    );
+    expect(env.T3CODE_THREAD_ID).toBe("mcp:0a108bc3-3c0a");
+    expect(innermostProcessHost(env)).toEqual({ host: "t3", threadId: "mcp:0a108bc3-3c0a" });
+  });
+
   test("a plain terminal holding inherited host variables is no host", () => {
     expect(innermostProcessHost({ ...orcaInsideHerdr, TERM_PROGRAM: "ghostty" })).toBeNull();
     expect(innermostProcessHost({ HERDR_SESSION: "scout", HERDR_PANE_ID: "w1:p1" })).toBeNull();
@@ -185,13 +208,13 @@ describe("innermostProcessHost", () => {
 });
 
 describe("resolveInPlaceOrder", () => {
-  test("defaults to herdr, orca, tmux, channel, terminal", () => {
-    expect(resolveInPlaceOrder({})).toEqual(["herdr", "orca", "tmux", "channel", "terminal"]);
+  test("defaults to herdr, orca, tmux, t3, channel, terminal", () => {
+    expect(resolveInPlaceOrder({})).toEqual(["herdr", "orca", "tmux", "t3", "channel", "terminal"]);
   });
 
   test("a partial override moves named hosts first and keeps the rest", () => {
-    expect(resolveInPlaceOrder({ OPENSCOUT_IN_PLACE_ORDER: "orca, bogus" })).toEqual(["orca", "herdr", "tmux", "channel", "terminal"]);
-    expect(resolveInPlaceOrder({ OPENSCOUT_IN_PLACE_ORDER: "lattices,tmux" })).toEqual(["terminal", "tmux", "herdr", "orca", "channel"]);
+    expect(resolveInPlaceOrder({ OPENSCOUT_IN_PLACE_ORDER: "orca, bogus" })).toEqual(["orca", "herdr", "tmux", "t3", "channel", "terminal"]);
+    expect(resolveInPlaceOrder({ OPENSCOUT_IN_PLACE_ORDER: "lattices,tmux" })).toEqual(["terminal", "tmux", "herdr", "orca", "t3", "channel"]);
   });
 });
 
@@ -244,6 +267,48 @@ describe("deliverInPlace", () => {
     }));
     expect(result).toEqual({ ok: true, via: "herdr", location: "Herdr fab · w2:p2" });
     expect(prompted).toEqual(["fab/w2:p2"]);
+  });
+
+  describe("a session T3 Code runs for a thread", () => {
+    const THREAD = "mcp:0a108bc3-3c0a-4508-a0c8-b54d16ef888b";
+    const inT3 = (overrides: Partial<DeliverInPlaceDeps> = {}) => noHosts({
+      findClaudeRecord: async () => claudeRecord({ entrypoint: "t3-code" }),
+      locateProcess: async (pid) => pid === 77085 ? { host: "t3", threadId: THREAD } : null,
+      ttyForPid: async () => "/dev/ttys009",
+      order: ["herdr", "orca", "tmux", "t3", "channel", "terminal"],
+      ...overrides,
+    });
+
+    test("is sent to the thread, never typed into a terminal", async () => {
+      const sent: Array<[string, string]> = [];
+      const result = await deliverInPlace({ sessionId: SESSION, harness: "claude", body: "tighten the header" }, inT3({
+        findClaudeRecord: async () => claudeRecord({ entrypoint: "t3-code", status: "busy" }),
+        promptT3: async (thread, body) => { sent.push([thread, body]); },
+      }));
+      expect(result).toEqual({ ok: true, via: "t3", location: "T3 Code thread 0a108bc3" });
+      expect(sent).toEqual([[THREAD, "tighten the header"]]);
+    });
+
+    test("is refused while the thread waits on a permission or question", async () => {
+      const result = await deliverInPlace({ sessionId: SESSION, harness: "claude", body: "hi" }, inT3({
+        findClaudeRecord: async () => claudeRecord({ entrypoint: "t3-code", status: "waiting" }),
+      }));
+      expect(result).toEqual({ ok: false, code: "session_blocked", via: "t3", location: "T3 Code thread 0a108bc3" });
+    });
+
+    test("the caller's own thread is never a target", async () => {
+      const result = await deliverInPlace({ sessionId: SESSION, harness: "claude", body: "hi" }, inT3({
+        self: [{ host: "t3", threadId: THREAD }],
+      }));
+      expect(result).toEqual({ ok: false, code: "not_live" });
+    });
+
+    test("is reported live by the probe", async () => {
+      const probe = await probeInPlace({ sessionId: SESSION, harness: "claude" }, inT3({
+        findClaudeRecord: async () => claudeRecord({ entrypoint: "t3-code", status: "idle" }),
+      }));
+      expect(probe).toEqual({ live: true, via: "t3", location: "T3 Code thread 0a108bc3", activity: "idle" });
+    });
   });
 
   test("a Codex thread in an Orca terminal is found through its lock holder", async () => {
@@ -355,8 +420,32 @@ describe("deliverInPlace", () => {
       selfTty: async () => selfTty,
     });
     expect(await deliverInPlace({ sessionId: SESSION, body: "x" }, deps("ttys002"))).toEqual({ ok: false, code: "not_live" });
-    expect(await deliverInPlace({ sessionId: SESSION, body: "x" }, deps("ttys009"))).toMatchObject({ ok: true, via: "lattices" });
+    expect(await deliverInPlace({ sessionId: SESSION, body: "x" }, deps("ttys009"))).toMatchObject({ ok: true, via: "scout-computer" });
     expect(typed).toEqual(["ttys002"]);
+  });
+
+  test("a terminal tab the agent can't type into is not_live, and nothing is typed", async () => {
+    const calls: string[] = [];
+    const result = await deliverInPlace({ sessionId: SESSION, body: "x" }, noHosts({
+      findClaudeRecord: async () => claudeRecord(),
+      ttyForPid: async () => "ttys002",
+      typeIntoTty: undefined,
+      computerAgentCall: computerAgent(async (method) => { calls.push(method); return { ok: true }; }, "ping,status"),
+    }));
+    expect(result).toEqual({ ok: false, code: "not_live" });
+    expect(calls).toEqual([]);
+  });
+
+  test("a terminal tab is typed into through the agent, by its tty", async () => {
+    const calls: Array<{ method: string; params?: Record<string, string> }> = [];
+    const result = await deliverInPlace({ sessionId: SESSION, body: "reply" }, noHosts({
+      findClaudeRecord: async () => claudeRecord(),
+      ttyForPid: async () => "ttys002",
+      typeIntoTty: undefined,
+      computerAgentCall: computerAgent(async (method, params) => { calls.push({ method, params }); return { ok: true }; }),
+    }));
+    expect(result).toMatchObject({ ok: true, via: "scout-computer", location: "terminal ttys002" });
+    expect(calls).toEqual([{ method: "terminal.typeText", params: { tty: "ttys002", text: "reply", enter: "true" } }]);
   });
 
   test("nothing holding the session is not_live", async () => {
@@ -375,8 +464,7 @@ describe("native app drafts", () => {
     const result = await deliverInPlace({ sessionId: SESSION, harness: "codex", body, mode: "draft" }, noHosts({
       codexHeldByApp: async () => true,
       draftCodexApp: async (...args) => { drafts.push(args); },
-      askScoutApp: never,
-      latticesCall: never,
+      computerAgentCall: never,
       codexActivity: never,
       typeIntoCodexApp: never,
       findHerdrPane: never,
@@ -402,36 +490,19 @@ describe("native app drafts", () => {
 });
 
 describe("native app submission activity guard", () => {
-  test("refuses Scout.app's unguarded idle → focus → busy → Return sequence before any actuator", async () => {
-    const calls: string[] = [];
-    let activity: "idle" | "busy" = "idle";
-    const ask: NonNullable<DeliverInPlaceDeps["askScoutApp"]> = async request => {
-      calls.push(request.op);
-      if (request.op === "status") return { ok: true, accessibility: "granted" };
-      if (request.op === "composer.submit") {
-        // Model the legacy Swift operation: focus can start a turn, but the
-        // combined operation still presses Return without checking activity.
-        calls.push("focus");
-        activity = "busy";
-        calls.push("Return");
-        return { ok: true };
-      }
-      throw new Error(`unexpected operation: ${request.op}`);
-    };
-    const result = await deliverInPlace({ sessionId: SESSION, harness: "codex", body: "reply" }, noHosts({
-      codexHeldByApp: async () => true,
-      codexActivity: async () => { calls.push(`activity:${activity}`); return activity; },
-      askScoutApp: ask,
-      draftCodexApp: async () => { calls.push("draft"); },
-      latticesCall: async () => { calls.push("daemon.status"); return { ok: false }; },
-      typeIntoCodexApp: async () => {
-        calls.push("open");
-        await ask({ op: "composer.submit", text: "reply" });
-      },
-    }));
-    expect(result).toMatchObject({ ok: false, code: "in_place_failed", via: "scout-app" });
-    if (!result.ok && "detail" in result) expect(result.detail).toContain("after focus and before Return");
-    expect(calls).toEqual(["activity:idle", "daemon.status", "status"]);
+  test("without an agent that can submit a composer, nothing opens or reaches it", async () => {
+    for (const agent of [computerAgent(undefined, "ping,status"), async () => ({ ok: false, error: "not reachable" })] as ComputerAgentCall[]) {
+      const calls: string[] = [];
+      const result = await deliverInPlace({ sessionId: SESSION, harness: "codex", body: "reply" }, noHosts({
+        codexHeldByApp: async () => true,
+        codexActivity: async () => { calls.push("activity"); return "idle"; },
+        draftCodexApp: async () => { calls.push("draft"); },
+        computerAgentCall: async (method, params, options) => { calls.push(method); return agent(method, params, options); },
+        typeIntoCodexApp: async () => { calls.push("submit"); },
+      }));
+      expect(result).toMatchObject({ ok: false, code: "in_place_failed", via: "scout-computer", nothingSent: true });
+      expect(calls).toEqual(["activity", "ping"]);
+    }
   });
 
   test.each(["busy", "unknown"] as const)("never opens or submits a %s thread", async activity => {
@@ -440,7 +511,7 @@ describe("native app submission activity guard", () => {
     expect(result).toMatchObject({ ok: false, code: activity === "busy" ? "busy" : "activity_unknown" });
     expect(submitted).toBe(false);
   });
-  test.each([true, false])("uses Lattices without consulting a running Scout.app (already held: %s)", async alreadyHeld => {
+  test.each([true, false])("submits through Scout Computer, rechecking activity between focus and Return (already held: %s)", async alreadyHeld => {
     const folder = await mkdtemp(join(tmpdir(), "scout-app-send-"));
     try {
       const transcript = join(folder, "rollout.jsonl");
@@ -458,19 +529,20 @@ describe("native app submission activity guard", () => {
           return held;
         },
         codexActivity: async () => { calls.push("idle"); return "idle"; },
-        askScoutApp: async request => { calls.push(request.op); return { ok: true, accessibility: "granted" }; },
         findCodexTranscript: async id => { expect(id).toBe(SESSION); return transcript; },
         draftCodexApp: async (id, body) => {
           calls.push("open");
           expect([id, body]).toEqual([SESSION, "reply"]);
           opening = !alreadyHeld;
         },
-        latticesCall: async method => {
+        computerAgentCall: async (method, params) => {
           calls.push(method);
-          if (method === "computer.windowState") return { ok: true, snapshotId: "snapshot", target: { wid: 1 },
-            elements: [{ role: "AXTextArea", id: "composer", value: input.body, focused: true }] };
-          if (method === "computer.pressKey") await appendFile(transcript, JSON.stringify({ payload: { type: "user_message", message: input.body } }) + "\n");
-          return { ok: true };
+          if (method === "ping") return { ok: true, result: { methods: AGENT_METHODS } };
+          expect(params).toMatchObject({ bundleId: "com.openai.codex", text: input.body });
+          if (method === "composer.focus") return { ok: true, result: { pid: "77" } };
+          expect(params?.pid).toBe("77");
+          await appendFile(transcript, JSON.stringify({ payload: { type: "user_message", message: input.body } }) + "\n");
+          return { ok: true, result: { status: "submitted" } };
         },
       });
 
@@ -478,9 +550,8 @@ describe("native app submission activity guard", () => {
         expect(await deliverInPlace(input, deps)).toEqual({ ok: false, code: "not_live" });
         expect(calls).toEqual([]);
       }
-      expect(await deliverInPlace({ ...input, openAppIfNeeded: !alreadyHeld }, deps)).toMatchObject({ ok: true, via: "lattices" });
-      expect(calls).toEqual(["idle", "daemon.status", "open", "idle", "computer.windowState",
-        "computer.elementAction", "computer.windowState", "idle", "computer.pressKey"]);
+      expect(await deliverInPlace({ ...input, openAppIfNeeded: !alreadyHeld }, deps)).toMatchObject({ ok: true, via: "scout-computer" });
+      expect(calls).toEqual(["idle", "ping", "open", "idle", "composer.focus", "idle", "composer.submit"]);
     } finally { await rm(folder, { recursive: true, force: true }); }
   });
 
@@ -489,8 +560,7 @@ describe("native app submission activity guard", () => {
     const result = await deliverInPlace({ sessionId: SESSION, harness: "codex", body: "reply", openAppIfNeeded: true }, noHosts({
       codexThreadPids: async () => [12345],
       draftCodexApp: never,
-      latticesCall: never,
-      askScoutApp: never,
+      computerAgentCall: never,
     }));
     expect(result).toEqual({ ok: false, code: "not_live" });
   });

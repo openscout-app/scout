@@ -261,6 +261,49 @@ describe("session attention projection", () => {
     ]);
   });
 
+  test("a failed turn with a rejected login names the cause and the fix", () => {
+    const failedTurn = makeTurn({
+      id: "turn-1",
+      status: "error",
+      endedAt: 2_000,
+      blocks: [{
+        status: "completed",
+        block: {
+          id: "error-1",
+          turnId: "turn-1",
+          type: "error",
+          status: "completed",
+          index: 0,
+          message: "Failed to authenticate. API Error: 401 OAuth access token is invalid.",
+        },
+      }],
+    });
+
+    const [item] = projectSessionAttention(makeSnapshot([failedTurn], { adapterType: "claude-code" }), { now: 10_000 });
+    expect(item).toMatchObject({
+      kind: "failed_turn",
+      title: "Claude login expired",
+      summary: "Failed to authenticate. API Error: 401 OAuth access token is invalid.",
+      cause: { id: "auth_expired" },
+    });
+    expect(item?.detail).toContain("claude setup-token");
+  });
+
+  test("a session error with a rejected login names the cause", () => {
+    const [item] = projectSessionAttention(makeSnapshot([], {
+      status: "error",
+      providerMeta: { errorMessage: "Not logged in · Please run /login" },
+    }), { now: 10_000 });
+    expect(item).toMatchObject({ kind: "session_error", title: "Codex login expired", cause: { id: "auth_expired" } });
+  });
+
+  test("an unrecognized failure keeps the generic title and no cause", () => {
+    const failedTurn = makeTurn({ id: "turn-1", status: "error", endedAt: 2_000 });
+    const [item] = projectSessionAttention(makeSnapshot([failedTurn]), { now: 10_000 });
+    expect(item).toMatchObject({ kind: "failed_turn", title: "Session turn failed", detail: "Turn turn-1" });
+    expect(item?.cause).toBeUndefined();
+  });
+
   test("projects native blocked metadata when providers expose it", () => {
     const snapshot = makeSnapshot([], {
       providerMeta: {

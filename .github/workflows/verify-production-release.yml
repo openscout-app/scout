@@ -73,7 +73,7 @@ jobs:
           node scripts/verify-public-release.mjs --version "$VERSION" \
             --output "$RUNNER_TEMP/production-evidence-final.json"
           echo "### Verified current stable npm release: $VERSION" >> "$GITHUB_STEP_SUMMARY"
-          echo 'Exact published receipt, source, both registry artifacts, current stable tags, and isolated CLI install passed. This reconciles an existing release; it does not republish artifacts, claim new provenance, or certify native app updates.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Exact published receipt, source, every registry artifact, current stable tags, and isolated CLI install passed. This reconciles an existing release; it does not republish artifacts, claim new provenance, or certify native app updates.' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Retain production verification evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

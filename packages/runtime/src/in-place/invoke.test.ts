@@ -396,7 +396,7 @@ describe("invokeSessionInPlace", () => {
   });
 
   test("a plain terminal gets the ask on one line", async () => {
-    const tty = { via: "lattices", location: "terminal ttys004" } as const;
+    const tty = { via: "scout-computer", location: "terminal ttys004" } as const;
     const session = harness({
       probes: [{ live: true, ...tty, activity: "idle" }],
       deliveries: [{ ok: true, ...tty }],

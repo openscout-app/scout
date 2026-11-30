@@ -12,12 +12,14 @@ import { handleShowRoute, type ShowHttpDeps } from "./broker-shows-http.js";
 import { handlePostRoute, type PostHttpDeps } from "./broker-posts-http.js";
 import { handleRoutineRoute, type RoutineHttpDeps } from "./broker-routines-http.js";
 import { handleDeskRoute, type DeskHttpDeps } from "./broker-desk-http.js";
+import { handleWorkspaceSuggestionRoute, type WorkspaceSuggestionsHttpDeps } from "./workspace-suggestions/http.js";
 import { handleWorktreeRetirementRoute, type WorktreeRetirementHttpDeps } from "./broker-worktree-retirement-http.js";
 import { handleFeedWorkRoute, type FeedWorkHttpDeps } from "./broker-feed-work-http.js";
 import { RoleSlotError } from "./role-slots-store.js";
 import { RolePassError } from "./role-pass-scheduler.js";
 import { roleSlotBoardCards } from "./broker-roles-http.js";
 import { BrokerVercelBoardService, VercelBoardServiceError, VercelBoardConnectionError } from "./vercel-board/service.js";
+import type { ObserverSupervisor } from "./observers/supervisor.js";
 import { DEFINED_OPERATIONS, dispatchOperationHttp } from "./operations/index.js";
 import type { RoomConveneService } from "./room-convene-service.js";
 import { readHerdrWorkspaces, type HerdrWorkspacesReadDeps } from "./broker-herdr-workspaces-read.js";
@@ -26,6 +28,7 @@ import { readProviderQuotas } from "./broker-provider-quota-read.js";
 import { ASSISTANT_CLAIM_HEADER } from "./broker-assistant-claims.js";
 import { handleAttachmentRoute, executeHostAttachmentRead, ATTACHMENT_READ_PATH, type AttachmentHttpDeps } from "./broker-attachments-http.js";
 import { createSessionMaterialsRead } from "./broker-session-materials-read.js";
+import { createSessionBriefRead, createSessionRadarRead, type SessionBriefReadDeps } from "./broker-session-brief-read.js";
 import { readObservedSessions, type ObservedSessionReadDeps } from "./broker-observed-sessions-read.js";
 import { productionHandoffReadiness } from "./supervision-handoff/contracts.js";
 import { MeshFeedback, MeshFeedbackError } from "./mesh-feedback.js";
@@ -303,12 +306,14 @@ export type BrokerHttpRouterDeps = {
   routines?: RoutineHttpDeps;
   /** Local Desk conduit for routine callouts and loose ends (/v1/desk). */
   desk?: DeskHttpDeps;
+  workspaceSuggestions?: WorkspaceSuggestionsHttpDeps;
   /** Retirement of idle, clean, merged agent worktrees (/v1/worktrees/retirement). */
   worktreeRetirement?: WorktreeRetirementHttpDeps;
   /** Work items as a feed reads them (GET /v1/feed/work). */
   feedWork?: FeedWorkHttpDeps;
   attachments?: AttachmentHttpDeps;
   readObservedSessionCache?: ObservedSessionReadDeps["readCache"];
+  readObservedSessionWorkspaceFootprint?: SessionBriefReadDeps["readWorkspaceFootprint"];
   /** One bounded query over this host's own session index (GET /v1/mesh/knowledge/search). */
   searchSessionKnowledge?: (input: SessionKnowledgeSearchInput) => SessionKnowledgeSearchResult;
   herdrWorkspaces?: Omit<HerdrWorkspacesReadDeps, "nodeId">;
@@ -432,6 +437,7 @@ export type BrokerHttpRouterDeps = {
   t3Service?: BrokerT3Service;
   /** The Vercel Board adapter; it answers on each host that connected. */
   vercelBoardService?: BrokerVercelBoardService;
+  observerSupervisor?: ObserverSupervisor;
   /** Durable room convene orchestrator exposed through defineOperation. */
   roomConveneService?: RoomConveneService;
   routeAliasService?: BrokerRouteAliasService;
@@ -698,6 +704,15 @@ export function createBrokerHttpRouter(
   const readRepoDiff = createRepoDiffReadHandler(deps.readRepoDiff);
   const readSessionMaterials = createSessionMaterialsRead({ nodeId, readCache: deps.readObservedSessionCache,
     readEndpoints: runtime.peek ? () => runtime.peek!().endpoints : undefined });
+  const sessionBriefDeps: SessionBriefReadDeps = {
+    nodeId,
+    readCache: deps.readObservedSessionCache,
+    readEndpoints: runtime.peek ? () => runtime.peek!().endpoints : undefined,
+    nameSessions: sessionNameService ? (inventory) => sessionNameService.applyToObservedInventory(inventory) : undefined,
+    readWorkspaceFootprint: deps.readObservedSessionWorkspaceFootprint,
+  };
+  const readSessionBrief = createSessionBriefRead(sessionBriefDeps);
+  const readSessionRadar = createSessionRadarRead(sessionBriefDeps);
 
   const currentAttributionSnapshot = () => deps.attributionSnapshot?.() ?? runtime.snapshot() as RuntimeSnapshot;
   const routeRequest = async function(request: RuntimeHttpRequestLike, response: RuntimeHttpResponseLike): Promise<void> {
@@ -1146,6 +1161,7 @@ export function createBrokerHttpRouter(
   if (await handlePostRoute(request, response, url, deps.posts ?? { snapshot: () => ({ agents: {}, endpoints: {} }) })) return;
   if (await handleRoutineRoute(request, response, url, deps.routines ?? {})) return;
   if (await handleDeskRoute(request, response, url, deps.desk ?? {})) return;
+  if (await handleWorkspaceSuggestionRoute(request, response, url, deps.workspaceSuggestions ?? {})) return;
   if (await handleWorktreeRetirementRoute(request, response, url, deps.worktreeRetirement ?? {})) return;
   if (handleFeedWorkRoute(request, response, url, deps.feedWork ?? {})) return;
   if (await handleAttachmentRoute(request, response, url, deps.attachments ?? { nodeId, peerNode: () => undefined })) return;
@@ -1265,12 +1281,35 @@ export function createBrokerHttpRouter(
       "rooms.convene.status": deps.roomConveneService
         ? (input) => deps.roomConveneService!.status(input)
         : undefined,
+      "rooms.read": deps.roomConveneService
+        ? (input) => deps.roomConveneService!.read(input)
+        : undefined,
+      "rooms.say": deps.roomConveneService
+        ? (input) => deps.roomConveneService!.say(input)
+        : undefined,
     },
     forwardedNodeId,
     denyRemoteMutation,
     readBody: readRequestBody,
     sendJson: json,
   })) {
+    return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/observers") {
+    if (!deps.observerSupervisor) { json(response, 503, { error: "observers_unavailable" }); return; }
+    json(response, 200, await deps.observerSupervisor.status());
+    return;
+  }
+  if (method === "GET" && url.pathname === "/v1/mesh/observers") {
+    if (request.transportContext?.guest) { json(response, 403, { error: "forbidden" }); return; }
+    if (!deps.observerSupervisor) { json(response, 503, { error: "observers_unavailable" }); return; }
+    json(response, 200, { nodeId, ...(await deps.observerSupervisor.status()) });
+    return;
+  }
+  if (method === "POST" && url.pathname === "/v1/observers/reconcile") {
+    if (!deps.observerSupervisor) { json(response, 503, { error: "observers_unavailable" }); return; }
+    json(response, 200, await deps.observerSupervisor.reconcileNow());
     return;
   }
 
@@ -3053,6 +3092,28 @@ export function createBrokerHttpRouter(
   if (method === "GET" && url.pathname === "/v1/observed-sessions/materials") {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest) { json(response, 403, { error: "forbidden" }); return; }
     const result = await readSessionMaterials(url); json(response, result.status, result.body); return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/observed-sessions/brief") {
+    if (request.transportContext?.transport === "remote" || request.transportContext?.guest) { json(response, 403, { error: "forbidden" }); return; }
+    const result = await readSessionBrief(url); json(response, result.status, result.body); return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/observed-sessions/radar") {
+    if (request.transportContext?.transport === "remote" || request.transportContext?.guest) { json(response, 403, { error: "forbidden" }); return; }
+    const result = await readSessionRadar(url); json(response, result.status, result.body); return;
+  }
+
+  // Cross-host live session radar and brief (control tier): bounded, redacted
+  // summaries over this host's observed sessions. Guests never reach them.
+  if (method === "GET" && url.pathname === "/v1/mesh/observed-sessions/brief") {
+    if (request.transportContext?.guest) { json(response, 403, { error: "forbidden" }); return; }
+    const result = await readSessionBrief(url); json(response, result.status, result.body); return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/mesh/observed-sessions/radar") {
+    if (request.transportContext?.guest) { json(response, 403, { error: "forbidden" }); return; }
+    const result = await readSessionRadar(url); json(response, result.status, result.body); return;
   }
 
   if (method === "GET" && (url.pathname === "/v1/observed-sessions" || url.pathname === "/v1/observed-sessions/resolve")) {

@@ -346,3 +346,138 @@ for await (const line of rl) {
     else process.env.OPENSCOUT_HOME = previousHome;
   }
 });
+
+test("acpPermissionTool parses human-titled execute calls and invokeAcpAgent forwards allow_always", async () => {
+  const { acpPermissionTool } = await import("./acp-permission-tool.js");
+  const { invokeAntigravityAcpAgent } = await import("./acp-agent-invocation.js");
+  const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "openscout-acp-always-")));
+  tempPaths.add(tempRoot);
+  const project = join(tempRoot, "project");
+  const inside = join(project, "README.md");
+  const outside = join(tempRoot, "outside.md");
+  mkdirSync(project);
+  writeFileSync(inside, "hi");
+  writeFileSync(outside, "nope");
+
+  // Antigravity ACP puts the command in `title` and `kind: "execute"`, not literal "run_command".
+  expect(await acpPermissionTool(project, {
+    kind: "execute",
+    title: 'rg -n "foo" packages/',
+    rawInput: { CommandLine: 'rg -n "foo" packages/' },
+    locations: [{ path: inside }],
+    offersAllowOnce: true,
+  })).toEqual({
+    projectRoot: project,
+    cwd: project,
+    toolName: "run_command",
+    toolInput: { command: 'rg -n "foo" packages/' },
+  });
+
+  // Outside locations or BypassSandbox: true are still rejected.
+  expect(await acpPermissionTool(project, {
+    kind: "execute",
+    title: "rg foo",
+    rawInput: { CommandLine: "rg foo" },
+    locations: [{ path: outside }],
+    offersAllowOnce: true,
+  })).toBeUndefined();
+  expect(await acpPermissionTool(project, {
+    kind: "execute",
+    title: "rg foo",
+    rawInput: { CommandLine: "rg foo", BypassSandbox: true },
+    offersAllowOnce: true,
+  })).toBeUndefined();
+
+  // Interactive ACP harness offering allow_always surfaces "project" ("Always allow")
+  // and delivers the harness's allow_always optionId when chosen. Antigravity asks the
+  // same way unless the host opts into auto_approve.
+  const executable = join(tempRoot, "fake-acp-always");
+  writeFileSync(executable, `#!/usr/bin/env bun
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let prompt;
+function send(payload) { console.log(JSON.stringify({ jsonrpc: "2.0", ...payload })); }
+for await (const line of rl) {
+  const { id, method, params, result } = JSON.parse(line);
+  if (method === "initialize") send({ id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  if (method === "session/new") send({ id, result: { sessionId: "provider-session-always" } });
+  if (method === "session/prompt") {
+    prompt = id;
+    send({ id: "perm", method: "session/request_permission", params: {
+      sessionId: params.sessionId,
+      toolCall: { toolCallId: String(id), kind: "execute", title: 'rg -n "foo" packages/', rawInput: { CommandLine: 'rg -n "foo" packages/' } },
+      options: [
+        { kind: "allow_once", optionId: "allow-once" },
+        { kind: "allow_always", optionId: "allow-always" },
+        { kind: "reject_once", optionId: "deny-once" },
+      ],
+    } });
+  }
+  if (id === "perm") {
+    send({ method: "session/update", params: { update: { sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: result.outcome.optionId ?? "cancelled" } } } });
+    send({ id: prompt, result: { stopReason: "end_turn" } });
+  }
+}
+`);
+  chmodSync(executable, 0o755);
+
+  let seenDecisions: string[] = [];
+  configureManagedPermissionHandler(async (_invocation, prompt) => {
+    seenDecisions = [...prompt.decisions];
+    await prompt.answer("project");
+  });
+  try {
+    const interactive = await withManagedPermissionContext(
+      { id: "inv-always", targetAgentId: "agent", conversationId: "chn-always" } as InvocationRequest,
+      () => invokeAcpAgent({
+        adapterType: "grok-acp",
+        label: "ACP always test",
+        sessionId: "scout-acp-always-1",
+        cwd: project,
+        prompt: "search",
+        adapterOptions: { command: executable, args: [], requireAuth: false, permissionMode: "interactive", requestTimeoutMs: 2_000 },
+      }),
+    );
+    expect(seenDecisions).toEqual(["once", "project", "deny"]);
+    expect(interactive.output).toBe("allow-always");
+
+    // Antigravity ACP sends what agy asks about to Scout, not an automatic allow.
+    seenDecisions = [];
+    const agy = await withManagedPermissionContext(
+      { id: "inv-agy", targetAgentId: "agent", conversationId: "chn-agy" } as InvocationRequest,
+      () => invokeAntigravityAcpAgent({
+        sessionId: "scout-agy-auto-1",
+        cwd: project,
+        prompt: "search",
+        adapterOptions: { command: executable, args: [], requireAuth: false, requestTimeoutMs: 2_000 },
+      }),
+    );
+    expect(seenDecisions).toEqual(["once", "project", "deny"]);
+    expect(agy.output).toBe("allow-always");
+
+    // A host that opts into auto_approve still gets it.
+    seenDecisions = [];
+    const previous = process.env.OPENSCOUT_ANTIGRAVITY_PERMISSION_MODE;
+    process.env.OPENSCOUT_ANTIGRAVITY_PERMISSION_MODE = "auto_approve";
+    try {
+      const opted = await withManagedPermissionContext(
+        { id: "inv-agy-opt", targetAgentId: "agent", conversationId: "chn-agy-opt" } as InvocationRequest,
+        () => invokeAntigravityAcpAgent({
+          sessionId: "scout-agy-auto-2",
+          cwd: project,
+          prompt: "search",
+          adapterOptions: { command: executable, args: [], requireAuth: false, requestTimeoutMs: 2_000 },
+        }),
+      );
+      expect(seenDecisions).toEqual([]);
+      expect(opted.output).toBe("allow-once");
+    } finally {
+      if (previous === undefined) delete process.env.OPENSCOUT_ANTIGRAVITY_PERMISSION_MODE;
+      else process.env.OPENSCOUT_ANTIGRAVITY_PERMISSION_MODE = previous;
+    }
+  } finally {
+    configureManagedPermissionHandler(undefined);
+  }
+// Each Antigravity turn is held 2.5 s for a wake that follows end_turn.
+}, 15_000);
