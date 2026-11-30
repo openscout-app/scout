@@ -183,7 +183,7 @@ export function mountPairingRoutes(app: Hono, deps: PairingRouteDeps) {
       return c.redirect(location, 302);
     }
 
-    if (requiresApproval && state.secure === false) {
+    if (state.secure === false) {
       return c.json({ status: "secure_required" }, 503);
     }
 

@@ -462,7 +462,10 @@ export function bonjourRelayRecord(relayUrls: string[]): string | null {
   const routes: string[] = [];
   for (const raw of dedupeRelayUrls(relayUrls)) {
     const url = URL.parse(raw);
-    if (!url || !["ws:", "wss:"].includes(url.protocol) || isLoopbackScoutAddress(url.hostname)
+    if (!url) continue;
+    const host = url.hostname.toLowerCase().replace(/^\[|\]$|\.$/g, "");
+    if (!["ws:", "wss:"].includes(url.protocol) || isLoopbackScoutAddress(host)
+        || ["0.0.0.0", "::"].includes(host) || /^::ffff:7f[0-9a-f]{2}:/u.test(host)
         || url.username || url.password || url.search || url.hash || raw.includes("|")) continue;
     if (Buffer.byteLength(`fallbackRelays=${[...routes, raw].join("|")}`) <= 255) routes.push(raw);
   }

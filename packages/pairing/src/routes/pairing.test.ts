@@ -281,4 +281,6 @@ test("an insecure bridge refuses a new device without opening an approval reques
   expect(response.status).toBe(503);
   expect(await response.json()).toEqual({ status: "secure_required" });
   expect(stubs.approvalPairingCalls).toHaveLength(0);
+  const list = await server.app.request("http://localhost/api/pairing/requests");
+  expect(await list.json()).toEqual({ requests: [] });
 });

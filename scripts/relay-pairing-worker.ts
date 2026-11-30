@@ -85,7 +85,7 @@ if (scenario === "account-controller") {
   // Real controller/runtime/HTTP/Noise, with OS discovery and hosted publishing
   // disabled. No actual Bonjour, Tailscale probe or hosted service is touched.
   mock.module(resolve(base,"relay-runtime.ts"),()=>({startManagedRelay:async()=>null}));
-  mock.module(resolve("packages/pairing/src/pairing-lan-beacon.ts"),()=>({startScoutPairLanBeacon:()=>null}));
+  mock.module(resolve("packages/pairing/src/pairing-lan-beacon.ts"),()=>({startScoutPairLanBeacon:()=>null, pairingComputerName:async()=>null, bonjourNameRecord:()=>[]}));
   mock.module(resolve(base,"rendezvous.ts"),()=>({startPairingRendezvousPublisher:()=>null}));
   bridgePort = await freePort();
   if (bridgePort > 65000) bridgePort = await freePort();
