@@ -20,6 +20,7 @@ export type ScoutCommandName =
   | "show"
   | "post"
   | "desk"
+  | "workspace"
   | "alias"
   | "roster"
   | "broadcast"
@@ -123,6 +124,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./post.ts")).runPostCommand;
     case "desk":
       return (await import("./desk.ts")).runDeskCommand;
+    case "workspace":
+      return (await import("./workspace.ts")).runWorkspaceCommand;
     case "alias":
       return (await import("./alias.ts")).runAliasCommand;
     case "roster":

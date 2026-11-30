@@ -75,6 +75,7 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
   "roster": node("--dry-run --reset", { "list": node(), "ls": node(), "project": node(), "import": node(), "resolve": node() }),
   "show": node("--caption="),
   "post": node("--file= --link= --milestone --text-file="),
+  "workspace": node("--account= --allow= --disable --enable --engine= --file= --jev --labels= --lane= --limit= --no-jev --note= --spaces= --status= --version=", { "init": node(), "doctor": node(), "status": node(), "list": node(), "ls": node(), "ingest": node(), "copy": node(), "steer": node(), "dismiss": node() }),
   "alias": node("--expires-at= --expires-in= --host= --if-revision= --include-inactive --project= --replace --self --self-agent --target= --to=", { "set": node(), "list": node(), "resolve": node(), "repoint": node(), "unset": node() }),
   "wait": node("--timeout="),
   "flight": node("--timeout=", { "get": node(), "wait": node(), "cancel": node() }),
