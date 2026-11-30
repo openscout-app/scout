@@ -2,7 +2,8 @@ import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { BEACON_CLAIM_STALE_MS, createBeaconClaimFile } from "./pairing-lan-beacon.ts";
+import { bonjourRelayRecord } from "./core/pairing/pairing-runtime-controller.ts";
+import { bonjourNameRecord, BEACON_CLAIM_STALE_MS, createBeaconClaimFile } from "./pairing-lan-beacon.ts";
 
 // The claim file is real user state under `~/.openscout`, and claiming refuses
 // to run under a test runner without an isolated home. Point it at a throwaway
@@ -219,4 +220,13 @@ describe("lan beacon claim file", () => {
       process.env.OPENSCOUT_HOME = saved;
     }
   });
+});
+
+
+test("Bonjour publishes whole dialable routes and preserves a literal backslash in the host's name", () => {
+  const route = "wss://host.example.test:43131";
+  const long = "wss://example.test/" + "a".repeat(250);
+  expect(bonjourRelayRecord(["ws://127.0.0.1:43131", long, route, route, "wss://[::1]"]))
+    .toBe(`fallbackRelays=${route}`);
+  expect(bonjourNameRecord("A\\B")).toEqual(["name=A\\\\B"]);
 });

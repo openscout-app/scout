@@ -137,6 +137,7 @@ export function mountPairingRoutes(app: Hono, deps: PairingRouteDeps) {
           ? c.json({ status: "denied", token }, 403)
           : c.text("Pairing request was denied.", 403);
       }
+      if (state.secure === false) return c.json({ status: "secure_required" }, 503);
       const invitation = request.status === "approved"
         ? await controlScoutWebApprovalPairing("read", request, currentDirectory).catch(() => null)
         : null;
@@ -180,6 +181,10 @@ export function mountPairingRoutes(app: Hono, deps: PairingRouteDeps) {
     // token, even while some other pairing session is already live.
     if (location && !requiresApproval) {
       return c.redirect(location, 302);
+    }
+
+    if (requiresApproval && state.secure === false) {
+      return c.json({ status: "secure_required" }, 503);
     }
 
     // First contact from an unpaired device — register an approval request.

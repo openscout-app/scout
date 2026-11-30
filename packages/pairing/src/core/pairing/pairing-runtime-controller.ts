@@ -1,5 +1,6 @@
 import { createAccountAdmission, type AdmitAccountDevice } from "./runtime/account-admission.ts";
-import { startScoutPairLanBeacon, type ScoutPairLanBeacon } from "../../pairing-lan-beacon.ts";
+import { isLoopbackScoutAddress } from "../../pairing-request-trust.ts";
+import { bonjourNameRecord, pairingComputerName, startScoutPairLanBeacon, type ScoutPairLanBeacon } from "../../pairing-lan-beacon.ts";
 import {
   resolvedPairingConfig,
 } from "./runtime/config.ts";
@@ -182,8 +183,9 @@ async function startControlledPairingRuntime(state: PairingRuntimeControllerStat
     bonjour = managedRelay
       ? startBonjourRelayAdvertisement({
           port: relayPort,
+          name: await pairingComputerName(),
           relayUrl: managedRelay.relayUrl,
-          fallbackRelayUrls: advertisedRelayUrls.filter((relayUrl) => relayUrl !== managedRelay.relayUrl),
+          fallbackRelayUrls: [managedRelay.relayUrl, ...advertisedRelayUrls],
           publicKeyHex,
           webPort: config.port,
           onUnavailable: () => {
@@ -381,6 +383,7 @@ async function stopControlledPairingRuntime(state: PairingRuntimeControllerState
 }
 
 function startBonjourRelayAdvertisement(input: {
+  name: string | null;
   port: number;
   relayUrl: string;
   fallbackRelayUrls?: string[];
@@ -405,16 +408,15 @@ function startBonjourRelayAdvertisement(input: {
     `pk=${input.publicKeyHex}`,
     `fp=${fingerprint}`,
     `scheme=${scheme}`,
+    ...bonjourNameRecord(input.name),
   ];
   // Advertise the real web port so the phone hits the right `/pair` endpoint
   // instead of assuming a default — the same contract the discovery beacon uses.
   if (typeof input.webPort === "number" && input.webPort > 0) {
     args.push(`webPort=${input.webPort}`);
   }
-  const fallbackRelayUrls = normalizedBonjourFallbackRelayUrls(input.fallbackRelayUrls);
-  if (fallbackRelayUrls.length > 0) {
-    args.push(`fallbackRelays=${fallbackRelayUrls.join("|")}`);
-  }
+  const routes = bonjourRelayRecord(input.fallbackRelayUrls ?? []);
+  if (routes) args.push(routes);
 
   let processRef: ChildProcess | null = null;
   let stopping = false;
@@ -453,6 +455,18 @@ function startBonjourRelayAdvertisement(input: {
       processRef = null;
     },
   };
+}
+
+/** Keep only complete dialable routes that fit one DNS-SD TXT string. */
+export function bonjourRelayRecord(relayUrls: string[]): string | null {
+  const routes: string[] = [];
+  for (const raw of dedupeRelayUrls(relayUrls)) {
+    const url = URL.parse(raw);
+    if (!url || !["ws:", "wss:"].includes(url.protocol) || isLoopbackScoutAddress(url.hostname)
+        || url.username || url.password || url.search || url.hash || raw.includes("|")) continue;
+    if (Buffer.byteLength(`fallbackRelays=${[...routes, raw].join("|")}`) <= 255) routes.push(raw);
+  }
+  return routes.length ? `fallbackRelays=${routes.join("|")}`.replaceAll("\\", "\\\\") : null;
 }
 
 function normalizedBonjourFallbackRelayUrls(relayUrls: string[] | null | undefined): string[] {

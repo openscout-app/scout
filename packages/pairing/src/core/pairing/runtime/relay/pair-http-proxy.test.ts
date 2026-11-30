@@ -1,12 +1,16 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test } from "bun:test";
 import { createPairRelayHttpHandler } from "./pair-http-proxy.ts";
 
-test("private HTTP policy handles only GET /pair; explicit empty targets disable it", async () => {
+test("private pairing HTTP routes are disabled with an empty origin", async () => {
   const fetch = globalThis.fetch;
   globalThis.fetch = (async () => { throw Error("Disabled proxy must not fetch"); }) as unknown as typeof fetch;
   try {
     for (const origin of [null, "", "  "]) {
       const handler = createPairRelayHttpHandler(origin);
+      expect(handler(new Request("http://relay/scout/host"), { clientAddress: null })).toBeUndefined();
       expect(handler(new Request("http://relay/healthz"), { clientAddress: null })).toBeUndefined();
       expect(handler(new Request("http://relay/pair", { method: "POST" }), { clientAddress: null })).toBeUndefined();
       const response = await handler(new Request("http://relay/pair"), { clientAddress: null });
@@ -87,4 +91,25 @@ test("private proxy turns upstream failure into the unchanged 502 response", asy
     expect(forwarded?.has("x-forwarded-for")).toBe(false);
     expect(forwarded?.has("x-real-ip")).toBe(false);
   } finally { globalThis.fetch = fetch; }
+});
+
+
+test("host discovery returns only public identity without requesting an invitation", async () => {
+  const prior = process.env.OPENSCOUT_PAIRING_HOME;
+  const home = mkdtempSync(join(tmpdir(), "pair-discovery-"));
+  process.env.OPENSCOUT_PAIRING_HOME = home;
+  try {
+    const handler = createPairRelayHttpHandler();
+    const read = () => handler(new Request("https://example.test/scout/host"), { clientAddress: null });
+    expect((await read())?.status).toBe(404);
+    const publicKey = "ab".repeat(32);
+    writeFileSync(join(home, "identity.json"), JSON.stringify({ publicKey }));
+    const record = await (await read())?.json();
+    expect(record).toEqual({ protocol: "scout-host/1", publicKey, name: record.name });
+    expect(record.name === null || typeof record.name === "string").toBe(true);
+  } finally {
+    if (prior === undefined) delete process.env.OPENSCOUT_PAIRING_HOME;
+    else process.env.OPENSCOUT_PAIRING_HOME = prior;
+    rmSync(home, { recursive: true, force: true });
+  }
 });
