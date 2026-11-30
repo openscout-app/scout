@@ -3562,13 +3562,14 @@ export function createScoutMcpServer(options: {
 
   server.registerTool("show", {
     title: "Show Your Work",
-    description: "Publish a screenshot, recording, finished document, or multi-file Show Packet (HTML studies, Markdown specs, SVG diagrams, diffs) to a clickable Scout discussion URL (`url`) for agent-operator review. Pass `paths` to bundle related material into one packet, plus optional `title`, `caption`, and `questions` for decisions the operator should weigh in on. Re-showing the same path creates a new version. Local workspace files only; never show credentials, secrets, or harness transcripts.",
+    description: "Publish a screenshot, recording, finished document, task brief folder (SHOW.md / README.md + linked visuals/receipts), or multi-file Show Packet to a clickable Scout discussion URL (`url`). Point `path` at a Markdown brief or folder to bundle referenced visuals and receipts deterministically with near-zero inference, or pass `paths`, `title`, `caption`, `questions`, and `audience` (`pair` | `review` | `social`). Re-showing the same path creates a new version. Local workspace files only; never show credentials, secrets, or harness transcripts.",
     inputSchema: z.object({
-      path: z.string().min(1).optional().describe("Single workspace file path to show."),
+      path: z.string().min(1).optional().describe("Single workspace file or brief directory path to show."),
       paths: z.array(z.string().min(1)).max(12).optional().describe("Multiple workspace file paths bundled into one discussion packet."),
       title: z.string().max(200).optional().describe("Short headline for the Scout discussion page."),
       caption: z.string().max(4000).optional().describe("Summary or context note shown alongside the material."),
       questions: z.array(z.string().min(1).max(400)).max(8).optional().describe("Open questions or decisions for the operator to answer on the show page."),
+      audience: z.enum(["pair", "review", "social"]).optional().describe("Target audience framing: pair (default collaborator), review (PR/design), or social (public, strips internal receipts/metadata)."),
     }),
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: false },
   }, async input => {
@@ -3576,12 +3577,32 @@ export function createScoutMcpServer(options: {
       throw new Error("show requires either `path` or `paths`");
     }
     const currentDirectory = resolveToolCurrentDirectory(undefined, options.defaultCurrentDirectory);
+    const { resolveShowInputs } = await import("../cli/commands/show-brief.ts");
+    const rawPaths = input.paths && input.paths.length > 0 ? input.paths : [input.path!];
+    const resolved = await resolveShowInputs({
+      paths: rawPaths,
+      cwd: currentDirectory,
+      title: input.title,
+      caption: input.caption,
+      questions: input.questions,
+      audience: input.audience,
+    });
     const caller = await aliasToolCaller(undefined, currentDirectory);
-    const result = await aliasBrokerRequest("/v1/shows", { method: "POST", body: JSON.stringify({
-      ...input, caller: { ...caller, metadata: { ...caller.metadata,
-        harness: env.CODEX_THREAD_ID ? "codex" : env.CLAUDE_CODE_SESSION_ID ? "claude" : env.ANTIGRAVITY_CONVERSATION_ID ? "antigravity" : undefined,
-      } },
-    }) });
+    const payload = {
+      ...(resolved.paths.length === 1 ? { path: resolved.paths[0] } : { paths: resolved.paths }),
+      ...(resolved.title ? { title: resolved.title } : {}),
+      ...(resolved.caption !== undefined ? { caption: resolved.caption } : {}),
+      ...(resolved.questions.length > 0 ? { questions: resolved.questions } : {}),
+      ...(resolved.audience ? { audience: resolved.audience } : {}),
+      caller: {
+        ...caller,
+        metadata: {
+          ...caller.metadata,
+          harness: env.CODEX_THREAD_ID ? "codex" : env.CLAUDE_CODE_SESSION_ID ? "claude" : env.ANTIGRAVITY_CONVERSATION_ID ? "antigravity" : undefined,
+        },
+      },
+    };
+    const result = await aliasBrokerRequest("/v1/shows", { method: "POST", body: JSON.stringify(payload) });
     return { content: createTextContent(result) };
   });
 

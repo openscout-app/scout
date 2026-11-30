@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { mkdir, open, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { SHOW_LIMITS, type ScoutShow } from "@openscout/protocol";
+import { SHOW_LIMITS, type ScoutShow, type ShowAudience } from "@openscout/protocol";
 import { execSystemFile } from "./system-probes/exec.js";
 
 export class ShowError extends Error {
@@ -18,6 +18,7 @@ export interface CommitShowInput {
   title?: string;
   caption?: string;
   questions?: string[];
+  audience?: ShowAudience;
   packetId?: string;
   packetIndex?: number;
   requestId?: string;
@@ -32,6 +33,7 @@ export interface CommitShowPacketInput {
   title?: string;
   caption?: string;
   questions?: string[];
+  audience?: ShowAudience;
   requestId?: string;
 }
 
@@ -175,6 +177,7 @@ export class BrokerShowStore {
           title: input.title,
           caption: index === 0 ? input.caption : undefined,
           questions: index === 0 ? input.questions : undefined,
+          audience: input.audience,
           packetId,
           packetIndex: packetId ? index : undefined,
           requestId: index === 0 ? input.requestId : undefined,
@@ -268,7 +271,7 @@ export class BrokerShowStore {
       }
       if (total > this.limits.storeBytes || count > this.limits.records) throw new ShowError("show_store_full_newest_protected", 507);
       const extension = extname(sourcePath).toLowerCase();
-      const mediaType = ({ ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".pdf": "application/pdf", ".txt": "text/plain", ".md": "text/markdown", ".html": "text/html", ".svg": "image/svg+xml", ".csv": "text/csv", ".json": "application/json", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation", ".rtf": "application/rtf", ".odt": "application/vnd.oasis.opendocument.text" } as Record<string, string>)[extension] || "application/octet-stream";
+      const mediaType = ({ ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".pdf": "application/pdf", ".txt": "text/plain", ".md": "text/markdown", ".html": "text/html", ".svg": "image/svg+xml", ".csv": "text/csv", ".tsv": "text/tab-separated-values", ".diff": "text/plain", ".patch": "text/plain", ".log": "text/plain", ".json": "application/json", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation", ".rtf": "application/rtf", ".odt": "application/vnd.oasis.opendocument.text" } as Record<string, string>)[extension] || "application/octet-stream";
       const record: ScoutShow = {
         id,
         itemId,
@@ -288,6 +291,7 @@ export class BrokerShowStore {
         ...(title ? { title } : {}),
         ...(input.caption !== undefined ? { caption: input.caption } : {}),
         ...(questions ? { questions } : {}),
+        ...(input.audience ? { audience: input.audience } : {}),
         ...(input.packetId ? { packetId: input.packetId, packetIndex: input.packetIndex ?? 0 } : {}),
         ...(input.requestId !== undefined ? { requestId: input.requestId, requestPath: lexical } : {}),
         createdAt: Math.max(Date.now(), (records.at(-1)?.createdAt ?? 0) + 1),
