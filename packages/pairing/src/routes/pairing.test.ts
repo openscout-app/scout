@@ -1,8 +1,20 @@
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import * as realPairing from "../pairing.ts";
 import { createPendingPairRequestStore } from "../pairing-pair-requests.ts";
+
+const pairingHome = mkdtempSync(join(tmpdir(), "pair-route-test-"));
+const originalHome = process.env.OPENSCOUT_PAIRING_HOME;
+beforeAll(() => { process.env.OPENSCOUT_PAIRING_HOME = pairingHome; });
+afterAll(() => {
+  if (originalHome === undefined) delete process.env.OPENSCOUT_PAIRING_HOME;
+  else process.env.OPENSCOUT_PAIRING_HOME = originalHome;
+  rmSync(pairingHome, { recursive: true, force: true });
+});
 
 const stubs = {
   pairingStateResult: {} as Record<string, any>,
@@ -255,4 +267,20 @@ describe("createOpenScoutWebServer: pairing routes", () => {
     expect(payload.requests[0]?.requesterApp).toBe("scout-ios");
     expect(payload.requests[0]?.requesterLabel).toBe("Test phone");
   });
+});
+
+
+test("an insecure bridge refuses a new device without opening an approval request", async () => {
+  stubs.pairingStateResult = makePairingState({ secure: false });
+  const server = await createOpenScoutWebServer({
+    currentDirectory: "/tmp/example", resolvePeerAddress: () => "192.0.2.15",
+  });
+  const response = await server.app.request("http://localhost/pair?route=lan", {
+    headers: { accept: "application/json" }, redirect: "manual",
+  });
+  expect(response.status).toBe(503);
+  expect(await response.json()).toEqual({ status: "secure_required" });
+  expect(stubs.approvalPairingCalls).toHaveLength(0);
+  const list = await server.app.request("http://localhost/api/pairing/requests");
+  expect(await list.json()).toEqual({ requests: [] });
 });
