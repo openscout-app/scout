@@ -357,6 +357,34 @@ describe("readMeshNodeState", () => {
       { root: "/Users/example/dev/app", name: "app", agents: 1, liveSessions: 0 },
     ]);
   });
+
+  test("ages out idle endpoints untouched for more than 4h while keeping recent or working endpoints live", () => {
+    const nowMs = Date.parse("2026-11-29T12:00:00.000Z");
+    const snapshot = snapshotWith(
+      {
+        "owner.remote": agent("owner.remote", "arc-server-openscout"),
+      },
+      {
+        "ep-stale-idle": { ...endpoint("ep-stale-idle", "owner.remote", "arc-server-openscout", "idle"), lastSeenAt: nowMs - 6 * 60 * 60 * 1_000, projectRoot: "/Users/example/dev/app" },
+        "ep-recent-idle": { ...endpoint("ep-recent-idle", "owner.remote", "arc-server-openscout", "idle"), lastSeenAt: nowMs - 30 * 60 * 1_000, projectRoot: "/Users/example/dev/app" },
+        "ep-working": { ...endpoint("ep-working", "owner.remote", "arc-server-openscout", "working"), lastSeenAt: nowMs - 6 * 60 * 60 * 1_000, projectRoot: "/Users/example/dev/app" },
+      },
+    );
+
+    const report = readMeshNodeState({
+      snapshot: () => snapshot,
+      nodeId: "arc-server-openscout",
+      meshId: "openscout",
+      actorDisplayName: displayName,
+      now: () => nowMs,
+    });
+
+    expect(report.sessions.total).toBe(2);
+    expect(report.sessions.items.map((item) => item.id).sort()).toEqual(["ep-recent-idle", "ep-working"]);
+    expect(report.projects?.items).toEqual([
+      { root: "/Users/example/dev/app", name: "app", agents: 1, liveSessions: 2 },
+    ]);
+  });
 });
 
 describe("withNodeCoverage", () => {

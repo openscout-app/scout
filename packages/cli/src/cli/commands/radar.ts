@@ -8,18 +8,25 @@ import { readObservedSessionRadar } from "../runtime-read.ts";
 export const RADAR_HELP = `scout radar — live read-only fleet brief of observed sessions
 
 Usage:
-  scout radar [--on <machine>] [--project <path-or-name>] [--active] [--limit <n>] [--json]
+  scout radar [--on <machine>] [--project <path-or-name>] [--active] [--since <dur> | --all] [--limit <n>] [--json]
 
 Options:
   --on <machine>      Read another machine in this mesh (aliases: --host, --machine)
   --project <value>   Filter by repository path or basename
   --active            Include only active or blocked sessions
+  --since <dur>       Recency window for idle sessions (e.g. 30m, 2h, 24h, 7d; default 2h)
+  --all               Include all observed sessions without a recency cutoff
   --limit <n>         Maximum rows to return (1-100, default 25)
   --json              Emit exact ObservedSessionRadar JSON
+
+Default roll call shows working/blocked sessions, live harness processes, and
+sessions touched in the last 2h.
 
 Examples:
   scout radar
   scout radar --on archie
+  scout radar --since 24h
+  scout radar --all --limit 50
   scout radar --active
   scout radar --project . --limit 10
   scout radar --json`;
@@ -126,6 +133,8 @@ export async function runRadarCommand(context: ScoutCommandContext, args: string
     on: options.on,
     project: options.project,
     activeOnly: options.activeOnly,
+    all: options.all,
+    maxAgeSeconds: options.maxAgeSeconds,
     limit: options.limit,
   });
 

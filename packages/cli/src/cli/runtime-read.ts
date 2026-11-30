@@ -21,6 +21,8 @@ export type ReadObservedSessionRadarOptions = {
   on?: string;
   project?: string;
   activeOnly?: boolean;
+  all?: boolean;
+  maxAgeSeconds?: number;
   limit?: number;
 };
 
@@ -96,6 +98,17 @@ export function buildObservedSessionRadarQuery(opts: ReadObservedSessionRadarOpt
   }
   if (opts.activeOnly) {
     params.set("activeOnly", "1");
+  }
+  if (opts.all && opts.maxAgeSeconds !== undefined) {
+    throw new ScoutCliError("invalid radar options: cannot combine all with maxAgeSeconds");
+  }
+  if (opts.all) {
+    params.set("all", "1");
+  } else if (opts.maxAgeSeconds !== undefined) {
+    if (!Number.isInteger(opts.maxAgeSeconds) || opts.maxAgeSeconds < 1 || opts.maxAgeSeconds > 365 * 86_400) {
+      throw new ScoutCliError("invalid maxAgeSeconds: expected an integer between 1 and 31536000");
+    }
+    params.set("maxAgeSeconds", String(opts.maxAgeSeconds));
   }
   if (opts.limit !== undefined) {
     if (!Number.isInteger(opts.limit) || opts.limit < 1 || opts.limit > 100) {

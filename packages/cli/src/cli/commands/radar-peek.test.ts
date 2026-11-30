@@ -485,4 +485,18 @@ describe("scout radar and scout peek commands", () => {
     });
     expect(seenOn).toEqual(["remote-box", "remote-box"]);
   });
+
+  test("parses radar --since and --all recency constraints and rejects conflicting combinations", () => {
+    const sinceOpts = parseRadarCommandOptions(["--since", "24h", "--limit", "10"], "/local/cwd");
+    expect(sinceOpts.maxAgeSeconds).toBe(86_400);
+    expect(sinceOpts.all).toBe(false);
+
+    const allOpts = parseRadarCommandOptions(["--all"], "/local/cwd");
+    expect(allOpts.all).toBe(true);
+    expect(allOpts.maxAgeSeconds).toBeUndefined();
+
+    expect(() => parseRadarCommandOptions(["--all", "--since", "2h"], "/local/cwd")).toThrow("cannot be combined");
+    expect(() => parseRadarCommandOptions(["--since", "today"], "/local/cwd")).toThrow("invalid --since duration");
+    expect(() => parseRadarCommandOptions(["--since", "0h"], "/local/cwd")).toThrow("invalid --since duration");
+  });
 });

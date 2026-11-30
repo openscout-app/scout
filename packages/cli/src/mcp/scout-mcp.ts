@@ -164,7 +164,7 @@ import {
 } from "../cli/runtime-read.ts";
 import { renderObservedSessionRadar } from "../cli/commands/radar.ts";
 import { renderObservedSessionBrief } from "../cli/commands/peek.ts";
-import { resolveRadarProjectFilter } from "../cli/options.ts";
+import { parseRadarSinceSeconds, resolveRadarProjectFilter } from "../cli/options.ts";
 
 const AGENT_STATE_VALUES = [
   "offline",
@@ -6309,7 +6309,7 @@ export function createScoutMcpServer(options: {
     {
       title: "Read Live Session Radar",
       description:
-        "Read a live, non-interrupting fleet radar of observed harness sessions on this host or another mesh machine (`on`): activity state, repository and branch, changed file count, blocker flag, and a redacted one-line headline. Sends nothing to any session. Pass a returned session id or linked agent id to session_peek for a full brief.",
+        "Read a live, non-interrupting fleet radar of observed harness sessions on this host or another mesh machine (`on`): activity state, repository and branch, changed file count, blocker flag, and a redacted one-line headline. By default shows active/blocked sessions, live harness processes, and sessions touched in the last 2h (pass `since` like '24h' or `all: true` to widen). Sends nothing to any session. Pass a returned session id or linked agent id to session_peek for a full brief.",
       inputSchema: z.object({
         on: z
           .string()
@@ -6329,6 +6329,17 @@ export function createScoutMcpServer(options: {
           .boolean()
           .optional()
           .describe("When true, include only active or blocked sessions."),
+        since: z
+          .string()
+          .trim()
+          .min(2)
+          .max(32)
+          .optional()
+          .describe("Optional recency window for idle sessions (for example, '30m', '2h', '24h', '7d'; default '2h')."),
+        all: z
+          .boolean()
+          .optional()
+          .describe("When true, disable the recency window and return historical sessions up to limit."),
         limit: z
           .number()
           .int()
@@ -6345,7 +6356,11 @@ export function createScoutMcpServer(options: {
         openWorldHint: false,
       },
     },
-    async ({ on, project, activeOnly, limit }) => {
+    async ({ on, project, activeOnly, since, all, limit }) => {
+      if (all && since !== undefined) {
+        throw new Error("all cannot be combined with since");
+      }
+      const maxAgeSeconds = since !== undefined ? parseRadarSinceSeconds(since) : undefined;
       const resolvedProject = project
         ? (on ? project.trim() : resolveRadarProjectFilter(project, options.defaultCurrentDirectory))
         : undefined;
@@ -6353,6 +6368,8 @@ export function createScoutMcpServer(options: {
         ...(on !== undefined ? { on } : {}),
         ...(resolvedProject !== undefined ? { project: resolvedProject } : {}),
         ...(activeOnly !== undefined ? { activeOnly } : {}),
+        ...(all ? { all: true } : {}),
+        ...(maxAgeSeconds !== undefined ? { maxAgeSeconds } : {}),
         ...(limit !== undefined ? { limit } : {}),
       });
       return {

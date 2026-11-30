@@ -3260,10 +3260,17 @@ describe("MCP crew role resolution and whoami summary", () => {
 
     const remoteRadarResult = await client.callTool({
       name: "sessions_radar",
-      arguments: { on: "remote-box", project: "openscout", activeOnly: true },
+      arguments: { on: "remote-box", project: "openscout", activeOnly: true, since: "24h" },
     });
     expect(remoteRadarResult.isError).not.toBe(true);
-    expect(radarCalls[1]).toEqual({ on: "remote-box", project: "openscout", activeOnly: true });
+    expect(radarCalls[1]).toEqual({ on: "remote-box", project: "openscout", activeOnly: true, maxAgeSeconds: 86_400 });
+
+    const allRadarResult = await client.callTool({
+      name: "sessions_radar",
+      arguments: { all: true },
+    });
+    expect(allRadarResult.isError).not.toBe(true);
+    expect(radarCalls[2]).toEqual({ all: true });
 
     const remotePeekResult = await client.callTool({
       name: "session_peek",

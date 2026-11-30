@@ -755,4 +755,68 @@ describe("createSessionRadarRead and HTTP router mounts", () => {
     expect(brief.activity.state).toBe("idle");
     expect(brief.activity.activeTool).toBeNull();
   });
+
+  test("default radar roll call constrains idle history to 2h while keeping live processes and honoring maxAgeSeconds/all", async () => {
+    const dir = join(root, "radar-roll-call");
+    mkdirSync(dir, { recursive: true });
+    const nowMs = Date.parse("2026-11-29T12:00:00.000Z");
+
+    const makeIdleTranscript = (name: string, iso: string) => {
+      const file = join(dir, `${name}.jsonl`);
+      writeFileSync(
+        file,
+        [
+          JSON.stringify({ type: "user", timestamp: iso, cwd: dir, message: { role: "user", content: `Task ${name}` } }),
+          JSON.stringify({ type: "assistant", timestamp: iso, message: { role: "assistant", content: [{ type: "text", text: `Done ${name}` }] } }),
+        ].join("\n") + "\n",
+      );
+      return transcriptEntry({
+        source: "claude",
+        sessionId: name,
+        transcriptPath: file,
+        cwd: dir,
+        mtimeMs: Date.parse(iso),
+      });
+    };
+
+    const cached = makeCache([
+      makeIdleTranscript("recent-idle", "2026-11-29T11:30:00.000Z"),
+      makeIdleTranscript("old-live-proc", "2026-11-29T06:00:00.000Z"),
+      makeIdleTranscript("old-idle", "2026-11-29T06:00:00.000Z"),
+    ]);
+    cached.processes = [
+      {
+        nativeSessionId: "old-live-proc",
+        pid: 4242,
+        ppid: 1,
+        command: "claude",
+        etime: "06:00:00",
+        cwd: dir,
+        harness: "unattributed",
+        parentChain: [],
+        source: "claude",
+      },
+    ];
+
+    const radarRead = createSessionRadarRead({
+      nodeId: "node-1",
+      now: () => nowMs,
+      readCache: () => cached,
+      readWorkspaceFootprint: async () => STUB_WORKSPACE,
+    });
+
+    // Default 2h window keeps recent-idle + live process, drops 6h-old idle.
+    const defaultRadar = (await radarRead(new URL("http://local/v1/observed-sessions/radar"))).body as ObservedSessionRadar;
+    expect(defaultRadar.sessions.map((row) => row.identity.nativeSessionId)).toEqual(["recent-idle", "old-live-proc"]);
+
+    // Explicit maxAgeSeconds=28800 (8h) and all=1 both include old-idle.
+    const widened = (await radarRead(new URL("http://local/v1/observed-sessions/radar?maxAgeSeconds=28800"))).body as ObservedSessionRadar;
+    expect(widened.sessions.map((row) => row.identity.nativeSessionId)).toEqual(["recent-idle", "old-idle", "old-live-proc"]);
+
+    const allRadar = (await radarRead(new URL("http://local/v1/observed-sessions/radar?all=1"))).body as ObservedSessionRadar;
+    expect(allRadar.totalMatched).toBe(3);
+
+    // Combining all=1 with maxAgeSeconds is rejected.
+    expect((await radarRead(new URL("http://local/v1/observed-sessions/radar?all=1&maxAgeSeconds=3600"))).status).toBe(400);
+  });
 });
