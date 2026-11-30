@@ -45,7 +45,9 @@ function ruleCandidates(native: Record<string, unknown>, row: PermissionRecordRo
   const root = resolve(project);
   const existing = policy.projectAllows?.[root] ?? [];
   return [...new Set(offered)].filter(rule => {
-    const preview = { ...policy, projectAllows: { ...policy.projectAllows, [root]: [...existing, rule] } };
+    // Try each alternative independently. An overlapping allow already saved in
+    // this project must not mask another effective choice from the same menu.
+    const preview = { ...policy, projectAllows: { ...policy.projectAllows, [root]: [rule, ...existing] } };
     const verdict = decideNativeToolSupervisor({ projectRoot: root, toolName: tool, toolInput: { command: call.command, path: call.path, url: value } }, preview);
     return verdict.act === "continue" && verdict.rule === rule && verdict.list === "allow"
       && verdict.ruleScope === `project:${root}` && !verdict.overrides?.length;

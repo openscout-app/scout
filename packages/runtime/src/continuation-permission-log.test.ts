@@ -221,6 +221,8 @@ test("history offers only rules the watcher can apply without overriding a prote
   const history = permissionHistory(files, () => undefined);
   expect(history.requests.filter(row => row.rules.length).map(row => row.title)).toEqual(["bun test"]);
   const offered = history.requests.find(row => row.title === "bun test")!;
+  appendPermissionRule({ list: "allow", rule: "Bash(bun:*)", project, preserveGrant: true }, policy, audit);
+  expect(permissionHistory(files, () => undefined, offered.id).requests[0]?.rules).toEqual(["Bash(bun test)"]);
   appendPermissionRule({ list: "ask", rule: "Bash(bun test)" }, policy, audit);
   expect(() => saveHistoricalRule({ id: offered.id, project, rule: offered.rules[0]!, version: offered.version! }, files, () => undefined)).toThrow();
 });
