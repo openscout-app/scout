@@ -65,7 +65,7 @@ Config file:
 Examples:
   scout observer
   scout observer --on archie
-  scout observer add general --team acme --board General --credential secret_cli:SCOUT_VERCEL_BOARD_TOKEN --channels scout/work,scout/decisions
+  scout observer add general --team acme --board General --credential secret_cli:SCOUT_VERCEL_BOARD_TOKEN
   scout observer add team-board --kind hosted-board --url https://board.openscout.app/t/space123 --credential secret_cli:SCOUT_HOSTED_BOARD_TOKEN
   scout observer disable general
   scout observer remove general`;

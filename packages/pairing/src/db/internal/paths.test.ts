@@ -110,20 +110,20 @@ describe("resolveHarnessLogPath", () => {
   test("maps pairing bridge attached transports to adapter log namespaces", () => {
     expect(resolveHarnessLogPath("agent-1", "pairing_bridge", "pairing-1", {
       attachedTransport: "codex_app_server",
-    })).toBe(`${HOME}/.scout/pairing/codex/pairing-1/logs/stdout.log`);
+    })).toBe(`${HOME}/.openscout/state/pairing/codex/pairing-1/logs/stdout.log`);
     expect(resolveHarnessLogPath("agent-1", "pairing_bridge", "pairing-2", {
       attachedTransport: "claude_stream_json",
-    })).toBe(`${HOME}/.scout/pairing/claude/pairing-2/logs/stdout.log`);
+    })).toBe(`${HOME}/.openscout/state/pairing/claude/pairing-2/logs/stdout.log`);
     expect(resolveHarnessLogPath("agent-1", "pairing_bridge", "pairing-3", {
       attachedTransport: "pi_rpc",
-    })).toBe(`${HOME}/.scout/pairing/pi/pairing-3/logs/stdout.log`);
+    })).toBe(`${HOME}/.openscout/state/pairing/pi/pairing-3/logs/stdout.log`);
   });
 
   test("honors explicit pairing adapter metadata", () => {
     expect(resolveHarnessLogPath("agent-1", "pairing_bridge", "pairing-1", {
       attachedTransport: "codex_app_server",
       pairingAdapterType: "custom-adapter",
-    })).toBe(`${HOME}/.scout/pairing/custom-adapter/pairing-1/logs/stdout.log`);
+    })).toBe(`${HOME}/.openscout/state/pairing/custom-adapter/pairing-1/logs/stdout.log`);
   });
 
   test("uses local agent logs for direct managed session transports", () => {
