@@ -174,15 +174,15 @@ Inspection (read-only):
 
 ```text
 scout_computer_status
-scout_computer_windows         { }                                  the host's window order; no lease
-scout_computer_windows         { leaseId, bundleId | app | pid }    one app's windows
-scout_computer_screenshot      { leaseId, bundleId | app | pid, windowId?, outputPath? }
-scout_computer_inspect         { leaseId, bundleId | app | pid }
+scout_computer_windows         { }                            the host's window order; no lease
+scout_computer_windows         { leaseId, bundleId | pid }    one app's windows
+scout_computer_screenshot      { leaseId, bundleId | pid, windowId?, outputPath? }
+scout_computer_inspect         { leaseId, bundleId | pid }
 ```
 
 A screenshot is of one app's window. No lease covers a region or the whole
-screen. An app named by `app` is looked up in the host's window order; if that
-list cannot be read, the call is refused. Pass `bundleId` when you know it.
+screen. An app is named by its bundle id (or a pid), never by its display
+name: `scout_computer_windows` with no arguments lists the bundle ids.
 
 In `@scout-computer/mcp`, target-first input follows the full Action loop:
 
@@ -197,8 +197,8 @@ In the built-in Scout MCP server, `scout_computer_act` accepts `click`, `type`,
 `key`, `scroll`, `drag`, `ax_press`, `ax_set`, and `ocr`, each under a lease:
 
 - Prefer Accessibility (`ax_press`, `ax_set`) over raw coordinates.
-- `type`, `key`, `ax_press`, `ax_set` and `ocr` need a target app (`app`,
-  `bundleId`, or `pid`), and the lease must name it. `click`, `scroll` and
+- `type`, `key`, `ax_press`, `ax_set` and `ocr` need a target app (`bundleId`
+  or `pid`), and the lease must name it. `click`, `scroll` and
   `drag` need a point.
 - `ocr` reads the text in the target app's window. It does not read an image
   file.

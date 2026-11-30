@@ -285,22 +285,76 @@ describe("MCP scout_computer_* tools", () => {
     try {
       const { tools } = await client.listTools();
       const keys = (name: string) => Object.keys(tools.find((tool) => tool.name === name)!.inputSchema.properties ?? {}).sort();
-      expect(keys("scout_computer_screenshot")).toEqual(["app", "bundleId", "leaseId", "outputPath", "pid", "windowId"]);
-      expect(keys("scout_computer_windows")).toEqual(["app", "bundleId", "leaseId", "pid"]);
-      expect(keys("scout_computer_focus")).toEqual(["app", "bundleId", "launch", "leaseId", "pid"]);
+      expect(keys("scout_computer_screenshot")).toEqual(["bundleId", "leaseId", "outputPath", "pid", "windowId"]);
+      expect(keys("scout_computer_windows")).toEqual(["bundleId", "leaseId", "pid"]);
+      expect(keys("scout_computer_focus")).toEqual(["bundleId", "launch", "leaseId", "pid"]);
+      expect(keys("scout_computer_inspect")).toEqual(["bundleId", "leaseId", "pid"]);
       expect(keys("scout_computer_layer_open")).toEqual(["apps", "bundleId", "height", "leaseId", "pip", "sharing", "width"]);
-      expect(keys("scout_computer_act")).not.toContain("imagePath");
+      for (const gone of ["imagePath", "app"]) expect(keys("scout_computer_act")).not.toContain(gone);
       for (const gone of ["pointerControl", "showSupervisionLabel", "attentionApproval"]) expect(keys("scout_computer_drive_begin")).not.toContain(gone);
-      for (const tool of tools) expect(`${tool.title} ${tool.description}`, tool.name).not.toMatch(/older|blink|another way|fall ?back|attention lease/i);
-      // A refusal is an error to the caller, with the client's sentence; a removed input never reaches the client.
-      const act = await client.callTool({ name: "scout_computer_act", arguments: { kind: "ocr", imagePath: "/tmp/x.png" } });
+      for (const tool of tools) expect(`${tool.title} ${tool.description}`, tool.name).not.toMatch(/older|blink|another way|fall ?back|attention lease|app name/i);
+      // A refusal from the client is an error to the caller, with the client's sentence.
+      const act = await client.callTool({ name: "scout_computer_act", arguments: { kind: "ocr", bundleId: "com.apple.mail" } });
       expect(act.isError).toBe(true);
-      const receipt = JSON.parse((act.content as Array<{ text: string }>)[0]!.text);
-      expect(receipt.error).toBe(refusal);
-      expect(JSON.stringify(receipt.data.sent)).not.toContain("imagePath");
+      expect(JSON.parse((act.content as Array<{ text: string }>)[0]!.text).error).toBe(refusal);
       const status = await client.callTool({ name: "scout_computer_layer_status", arguments: {} });
       expect(status.isError).toBe(true);
       expect(JSON.parse((status.content as Array<{ text: string }>)[0]!.text).handoff.code).toBe("scoped_lease_required");
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
+
+  test("an input a tool once took is refused by name before the client is asked, and never dropped", async () => {
+    const server = new McpServer({ name: "test", version: "0.0.1" });
+    const asked: string[] = [];
+    const fake = fakeComputerClient();
+    const recording = Object.fromEntries(Object.entries(fake).map(([name, method]) =>
+      [name, (...args: unknown[]) => { asked.push(name); return (method as (...all: unknown[]) => unknown).apply(fake, args); }])) as unknown as ScoutComputerClient;
+    registerComputerTools(server, recording);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test-client", version: "0.0.1" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const APP = "app is not taken: an app is named by its bundle id, not its display name. Pass bundleId; scout_computer_windows with no arguments lists the bundle ids.";
+    const LAYER = "is not taken: name apps by bundle id with apps (or bundleId), and all their open windows move.";
+    const lease = { leaseId: "lease-1" };
+    const safari = { bundleId: "com.apple.Safari" };
+    const removed: Array<[string, Record<string, unknown>, string]> = [
+      ["scout_computer_drive_begin", { task: "t", targets: ["com.apple.Safari"], pointerControl: true }, "pointerControl is not taken: name what the run may do with targets and tiers."],
+      ["scout_computer_drive_begin", { task: "t", targets: ["com.apple.Safari"], showSupervisionLabel: false }, "showSupervisionLabel is not taken: the supervision HUD always names the run."],
+      ["scout_computer_drive_begin", { task: "t", targets: ["com.apple.Safari"], attentionApproval: "approved" }, "attentionApproval is not taken: the operator is asked at the host."],
+      ["scout_computer_layer_open", { ...lease, pid: 42 }, `pid ${LAYER}`],
+      ["scout_computer_layer_open", { ...lease, ...safari, windowId: 7 }, `windowId ${LAYER}`],
+      ["scout_computer_layer_open", { ...lease, ...safari, windowTitle: "Inbox" }, `windowTitle ${LAYER}`],
+      ["scout_computer_windows", { ...lease, ...safari, raise: true }, "raise is not taken: list windows without it, and bring an app forward with scout_computer_focus."],
+      ["scout_computer_windows", { app: "Safari" }, APP],
+      ["scout_computer_screenshot", { ...lease, ...safari, region: { x: 0, y: 0, width: 5, height: 5 } }, "region is not taken: a screenshot is of one app's window, and no lease covers a region of the screen."],
+      ["scout_computer_screenshot", { ...lease, app: "Safari" }, APP],
+      ["scout_computer_focus", { ...lease, ...safari, title: "Inbox" }, "title is not taken: focus brings an app forward, not one window by title."],
+      ["scout_computer_focus", { ...lease, app: "Safari" }, APP],
+      ["scout_computer_inspect", { ...lease, app: "Safari" }, APP],
+      ["scout_computer_inspect", { ...lease, ...safari, app: "Safari" }, APP],
+      ["scout_computer_act", { ...lease, kind: "ocr", imagePath: "/tmp/x.png" }, "imagePath is not taken: ocr reads an app's window, so name the app with bundleId or pid."],
+      ["scout_computer_act", { ...lease, kind: "type", text: "hello", app: "Safari" }, APP],
+    ];
+    try {
+      for (const [name, args, said] of removed) {
+        const result = await client.callTool({ name, arguments: args });
+        const text = (result.content as Array<{ text: string }>)[0]!.text;
+        expect(result.isError, `${name} ${JSON.stringify(args)}`).toBe(true);
+        expect(text, `${name} ${JSON.stringify(args)}`).toContain(`${said} Nothing was run. (invalid_params)`);
+      }
+      // Any other key a tool does not take is refused the same way, on every tool.
+      const { tools } = await client.listTools();
+      for (const tool of tools) {
+        const result = await client.callTool({ name: tool.name, arguments: { notAnInput: 1 } });
+        expect(result.isError, tool.name).toBe(true);
+        expect((result.content as Array<{ text: string }>)[0]!.text, tool.name).toContain("notAnInput is not an input of this tool. Nothing was run. (invalid_params)");
+      }
+      expect(asked).toEqual([]);
+      // title is still the label of the element for ax_press and ax_set.
+      expect((await client.callTool({ name: "scout_computer_act", arguments: { ...lease, kind: "ax_press", title: "Send", ...safari } })).isError).toBe(false);
+      expect(asked).toEqual(["act"]);
     } finally {
       await Promise.all([client.close(), server.close()]);
     }

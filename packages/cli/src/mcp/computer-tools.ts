@@ -5,6 +5,22 @@ import { createScoutComputerClient, type ScoutComputerClient } from "@openscout/
 
 const LEASED = " Needs a scoped lease: pass its leaseId, or leave it out to use the last one this session began. Without a lease the call is refused (scoped_lease_required).";
 
+/**
+ * A tool's inputs, closed: a key the tool does not take fails the call before
+ * the client is asked, and is named. An input that a tool once took changes
+ * what the call means, so it gets its own sentence and is never dropped.
+ */
+function inputs<Shape extends z.ZodRawShape>(shape: Shape, removed: Readonly<Record<string, string>> = {}) {
+  return z.strictObject(shape, {
+    error: (issue) => issue.code === "unrecognized_keys"
+      ? `${(issue.keys as string[]).map((key) => removed[key] ?? `${key} is not an input of this tool.`).join(" ")} Nothing was run. (invalid_params)`
+      : undefined,
+  });
+}
+
+const REMOVED_APP_NAME = "app is not taken: an app is named by its bundle id, not its display name. Pass bundleId; scout_computer_windows with no arguments lists the bundle ids.";
+const REMOVED_LAYER_TARGET = "is not taken: name apps by bundle id with apps (or bundleId), and all their open windows move.";
+
 function formatReceipt(receipt: ComputerReceipt) {
   return {
     content: [{ type: "text" as const, text: JSON.stringify(receipt, null, 2) }],
@@ -26,7 +42,7 @@ export function registerComputerTools(
     {
       title: "Scout Computer · Status",
       description: "Check whether the Scout runtime reaches a Scout Computer that serves leases on this host, the drive state and active lease, and the agent's macOS Accessibility and Screen Recording permissions. Needs no lease.",
-      inputSchema: {},
+      inputSchema: inputs({}),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
     async () => {
@@ -55,7 +71,7 @@ export function registerComputerTools(
         "The operator is asked at the host unless they have always allowed that join. A watcher sees everything on the screen. Joining gives no app: this lease must name each app it acts in. " +
         "Once the join is active the receipt (or scout_computer_drive_status) has screenId and joinRole, and the layer tools use that screen. " +
         "A join works only on a host that serves shared agent screens; anywhere else it is refused and no lease is begun.",
-      inputSchema: {
+      inputSchema: inputs({
         task: z.string().min(1),
         agent: z.string().optional(),
         mode: z.enum(["background", "attention"]).optional(),
@@ -67,7 +83,11 @@ export function registerComputerTools(
         screen: z.enum(["agent", "live"]).optional(),
         joinScreen: z.string().min(1).max(128).optional(),
         joinRole: z.enum(["watch", "act"]).optional(),
-      },
+      }, {
+        pointerControl: "pointerControl is not taken: name what the run may do with targets and tiers.",
+        showSupervisionLabel: "showSupervisionLabel is not taken: the supervision HUD always names the run.",
+        attentionApproval: "attentionApproval is not taken: the operator is asked at the host.",
+      }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
     async (args) => formatReceipt(await client.driveBegin(args)),
@@ -78,11 +98,11 @@ export function registerComputerTools(
     {
       title: "Scout Computer · Release Drive Lease",
       description: "Give control back to the operator and record a terminal outcome on a lease this session began.",
-      inputSchema: {
+      inputSchema: inputs({
         leaseId: z.string().min(1),
         outcome: z.enum(["done", "failed", "cancelled"]).optional(),
         summary: z.string().optional(),
-      },
+      }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
     async (args) => formatReceipt(await client.driveRelease(args)),
@@ -93,7 +113,7 @@ export function registerComputerTools(
     {
       title: "Scout Computer · Drive Status",
       description: "Read active and recently completed Scout Computer leases through the Scout runtime. Needs no lease.",
-      inputSchema: {},
+      inputSchema: inputs({}),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
     async () => {
@@ -113,10 +133,10 @@ export function registerComputerTools(
         "Set the lease's current activity line (keep it under 80 characters), shown to the operator in the floating Scout Computer supervision HUD. " +
         "Each note replaces the previous one; it is not appended to a log. Needs an active lease: pass its leaseId, or leave it out to use the last one this session began. " +
         "Line breaks and control characters become spaces, and a line over 200 characters is trimmed (the receipt then has data.truncated: true and the stored line).",
-      inputSchema: {
+      inputSchema: inputs({
         line: z.string().min(1),
         leaseId: z.string().optional(),
-      },
+      }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
     async (args) => formatReceipt(await client.driveNote(args)),
@@ -130,7 +150,7 @@ export function registerComputerTools(
         " apps (or bundleId) names up to 4 apps by bundle id, each of which the lease must name: all the open windows of those apps move to the agent's own screen, " +
         "and they go back when the run ends. Without apps the screen opens empty. " +
         "sharing says who else may use the screen: private (the default), watch (other agents may watch) or act (other agents may watch or act). It works only on a host that serves shared agent screens; anywhere else it is refused.",
-      inputSchema: {
+      inputSchema: inputs({
         leaseId: z.string().optional(),
         apps: z.array(z.string().min(1)).max(4).optional(),
         sharing: z.enum(["private", "watch", "act"]).optional(),
@@ -138,7 +158,11 @@ export function registerComputerTools(
         width: z.number().int().positive().optional(),
         height: z.number().int().positive().optional(),
         pip: z.boolean().optional(),
-      },
+      }, {
+        pid: `pid ${REMOVED_LAYER_TARGET}`,
+        windowId: `windowId ${REMOVED_LAYER_TARGET}`,
+        windowTitle: `windowTitle ${REMOVED_LAYER_TARGET}`,
+      }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
     async (args) => formatReceipt(await client.layerOpen(args)),
@@ -152,11 +176,11 @@ export function registerComputerTools(
         "Move apps onto the lease's agent screen. All the open windows of the named apps move to the agent's own screen, and they go back when the run ends. " +
         "apps is 1 to 4 bundle ids; the lease must name each one and agent-screen, and include the act tier." + LEASED +
         " Until data.apps shows an app onScreen, acts on that app are refused.",
-      inputSchema: {
+      inputSchema: inputs({
         apps: z.array(z.string().min(1)).min(1).max(4),
         leaseId: z.string().optional(),
         screenId: z.string().optional(),
-      },
+      }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
     async (args) => formatReceipt(await client.layerPlace(args)),
@@ -172,11 +196,11 @@ export function registerComputerTools(
         "another agent joins with its own scout_computer_drive_begin (joinScreen, joinRole), and the operator is asked. " +
         "The screen's opener will see what an acting joiner puts there, in its snapshots and recordings; it still cannot act in or read an app its own lease does not name. The receipt has data.sharing and data.members (each name with opener, act or watch). " +
         "Works only on a host that serves shared agent screens." + LEASED,
-      inputSchema: {
+      inputSchema: inputs({
         sharing: z.enum(["private", "watch", "act"]),
         leaseId: z.string().optional(),
         screenId: z.string().optional(),
-      },
+      }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
     async (args) => formatReceipt(await client.layerShare(args)),
@@ -187,7 +211,7 @@ export function registerComputerTools(
     {
       title: "Scout Computer · Close Agent Layer",
       description: "Close the lease's agent screen: the windows moved there go back, and the virtual display is removed." + LEASED,
-      inputSchema: { leaseId: z.string().optional(), screenId: z.string().optional() },
+      inputSchema: inputs({ leaseId: z.string().optional(), screenId: z.string().optional() }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
     async (args) => formatReceipt(await client.layerClose(args)),
@@ -198,7 +222,7 @@ export function registerComputerTools(
     {
       title: "Scout Computer · Agent Layer Status",
       description: "Read whether the lease's agent screen is open. The host's answer (sharing, members, what is on the screen) is under handoff; when the call is refused, handoff has error and code." + LEASED,
-      inputSchema: { leaseId: z.string().optional(), screenId: z.string().optional() },
+      inputSchema: inputs({ leaseId: z.string().optional(), screenId: z.string().optional() }),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
     async (args) => {
@@ -215,13 +239,13 @@ export function registerComputerTools(
     {
       title: "Scout Computer · Snapshot Agent Layer",
       description: "Write a PNG of what is currently on the lease's agent screen, from its running capture feed." + LEASED,
-      inputSchema: {
+      inputSchema: inputs({
         leaseId: z.string().optional(),
         screenId: z.string().optional(),
         windowId: z.number().int().positive().optional(),
         full: z.boolean().optional(),
         out: z.string().optional(),
-      },
+      }),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false },
     },
     async (args) => formatReceipt(await client.layerSnapshot(args)),
@@ -232,7 +256,7 @@ export function registerComputerTools(
     {
       title: "Scout Computer · Show Agent Layer Viewer",
       description: "Bring the agent screen's picture-in-picture viewer back after the operator closed it." + LEASED,
-      inputSchema: { leaseId: z.string().optional(), screenId: z.string().optional() },
+      inputSchema: inputs({ leaseId: z.string().optional(), screenId: z.string().optional() }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
     async (args) => formatReceipt(await client.layerPip(args)),
@@ -242,13 +266,15 @@ export function registerComputerTools(
     "scout_computer_windows",
     {
       title: "Scout Computer · List Windows",
-      description: "With no app: the host's top-level window order, which needs no lease. With an app (bundleId, app name, or pid): that app's on-screen windows." + LEASED,
-      inputSchema: {
+      description: "With no app: the host's top-level window order, which needs no lease. With an app (bundleId or pid): that app's on-screen windows. The window order lists each bundle id." + LEASED,
+      inputSchema: inputs({
         bundleId: z.string().optional(),
-        app: z.string().optional(),
         pid: z.number().int().positive().optional(),
         leaseId: z.string().optional(),
-      },
+      }, {
+        app: REMOVED_APP_NAME,
+        raise: "raise is not taken: list windows without it, and bring an app forward with scout_computer_focus.",
+      }),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
     async (args) => formatReceipt(await client.listWindows(args)),
@@ -258,15 +284,17 @@ export function registerComputerTools(
     "scout_computer_screenshot",
     {
       title: "Scout Computer · Screenshot",
-      description: "Capture one app's window (bundleId, app name, or pid; windowId for one window) and return the saved PNG path. No lease covers a region or the whole screen, so name an app." + LEASED,
-      inputSchema: {
+      description: "Capture one app's window (bundleId or pid; windowId for one window) and return the saved PNG path. No lease covers a region or the whole screen, so name an app." + LEASED,
+      inputSchema: inputs({
         bundleId: z.string().optional(),
-        app: z.string().optional(),
         pid: z.number().int().positive().optional(),
         windowId: z.number().int().positive().optional(),
         outputPath: z.string().optional(),
         leaseId: z.string().optional(),
-      },
+      }, {
+        app: REMOVED_APP_NAME,
+        region: "region is not taken: a screenshot is of one app's window, and no lease covers a region of the screen.",
+      }),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false },
     },
     async (args) => formatReceipt(await client.screenshot(args)),
@@ -277,13 +305,15 @@ export function registerComputerTools(
     {
       title: "Scout Computer · Focus Window",
       description: "Launch a macOS app (launch with bundleId) or bring it forward." + LEASED,
-      inputSchema: {
+      inputSchema: inputs({
         bundleId: z.string().optional(),
-        app: z.string().optional(),
         pid: z.number().int().positive().optional(),
         launch: z.boolean().optional(),
         leaseId: z.string().optional(),
-      },
+      }, {
+        app: REMOVED_APP_NAME,
+        title: "title is not taken: focus brings an app forward, not one window by title.",
+      }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
     async (args) => formatReceipt(await client.focus(args)),
@@ -294,12 +324,11 @@ export function registerComputerTools(
     {
       title: "Scout Computer · Inspect Accessibility",
       description: "Inspect a macOS app's Accessibility UI tree before acting." + LEASED,
-      inputSchema: {
+      inputSchema: inputs({
         bundleId: z.string().optional(),
-        app: z.string().optional(),
         pid: z.number().int().positive().optional(),
         leaseId: z.string().optional(),
-      },
+      }, { app: REMOVED_APP_NAME }),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
     async (args) => formatReceipt(await client.inspect(args)),
@@ -312,13 +341,12 @@ export function registerComputerTools(
       description:
         "Act on an app under a scoped lease: click, type, key, scroll, drag, ax_press, ax_set, or ocr (read the text in the app's window). " +
         "Pass the leaseId from scout_computer_drive_begin, or leave it out to use the last one this session began. The host checks each act against the lease, " +
-        "and it answers lease_pending until the operator decides. type, key, ax_press, ax_set and ocr need a target app, and click, scroll and drag need a point. " +
+        "and it answers lease_pending until the operator decides. type, key, ax_press, ax_set and ocr need a target app (bundleId or pid), and click, scroll and drag need a point. " +
         "Without a lease the act is refused (scoped_lease_required), an act the lease cannot carry is refused, and once the operator stops or refuses the lease every act is refused until a new drive begin.",
-      inputSchema: {
+      inputSchema: inputs({
         kind: z.enum(["click", "type", "key", "scroll", "drag", "ax_press", "ax_set", "ocr"]),
         leaseId: z.string().optional(),
         bundleId: z.string().optional(),
-        app: z.string().optional(),
         pid: z.number().int().positive().optional(),
         x: z.number().optional(),
         y: z.number().optional(),
@@ -332,12 +360,15 @@ export function registerComputerTools(
         title: z.string().optional(),
         role: z.string().optional(),
         value: z.string().optional(),
-      },
+      }, {
+        app: REMOVED_APP_NAME,
+        imagePath: "imagePath is not taken: ocr reads an app's window, so name the app with bundleId or pid.",
+      }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     },
     async (args) => {
-      const target = args.bundleId || args.app || args.pid !== undefined
-        ? { bundleId: args.bundleId, app: args.app, pid: args.pid }
+      const target = args.bundleId || args.pid !== undefined
+        ? { bundleId: args.bundleId, pid: args.pid }
         : undefined;
       return formatReceipt(await client.act({
         kind: args.kind,

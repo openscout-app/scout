@@ -21,16 +21,16 @@ Usage:
   scout computer layer pip --lease-id <id> --screen-id <id> [--drive-token <token>] [--json]
   scout computer layer close --lease-id <id> --screen-id <id> [--drive-token <token>] [--json]
   scout computer windows [--json]
-  scout computer windows --bundle-id <id> | --app <name> | --pid <n> --lease-id <id> [--drive-token <token>] [--json]
-  scout computer screenshot --bundle-id <id> | --app <name> | --pid <n> [--window-id <n>] [--output <path>] --lease-id <id> [--drive-token <token>] [--json]
-  scout computer focus --bundle-id <id> | --app <name> | --pid <n> [--launch] --lease-id <id> [--drive-token <token>] [--json]
-  scout computer inspect --bundle-id <id> | --app <name> | --pid <n> --lease-id <id> [--drive-token <token>] [--json]
+  scout computer windows --bundle-id <id> | --pid <n> --lease-id <id> [--drive-token <token>] [--json]
+  scout computer screenshot --bundle-id <id> | --pid <n> [--window-id <n>] [--output <path>] --lease-id <id> [--drive-token <token>] [--json]
+  scout computer focus --bundle-id <id> | --pid <n> [--launch] --lease-id <id> [--drive-token <token>] [--json]
+  scout computer inspect --bundle-id <id> | --pid <n> --lease-id <id> [--drive-token <token>] [--json]
   scout computer click --x <n> --y <n> --lease-id <id> [--drive-token <token>] [--json]
-  scout computer type <text> --bundle-id <id> | --app <name> | --pid <n> --lease-id <id> [--drive-token <token>] [--json]
-  scout computer key <key> [--modifiers <cmd,shift,...>] --bundle-id <id> | --app <name> | --pid <n> --lease-id <id> [--drive-token <token>] [--json]
+  scout computer type <text> --bundle-id <id> | --pid <n> --lease-id <id> [--drive-token <token>] [--json]
+  scout computer key <key> [--modifiers <cmd,shift,...>] --bundle-id <id> | --pid <n> --lease-id <id> [--drive-token <token>] [--json]
   scout computer scroll --x <n> --y <n> [--delta-y <n>] [--delta-x <n>] --lease-id <id> [--drive-token <token>] [--json]
   scout computer drag --from-x <n> --from-y <n> --to-x <n> --to-y <n> --lease-id <id> [--drive-token <token>] [--json]
-  scout computer ocr --bundle-id <id> | --app <name> | --pid <n> --lease-id <id> [--drive-token <token>] [--json]
+  scout computer ocr --bundle-id <id> | --pid <n> --lease-id <id> [--drive-token <token>] [--json]
 
 Every command that reads or acts on an app goes through the Scout runtime under
 a lease. Without one it is refused (scoped_lease_required). On a host whose
@@ -57,7 +57,8 @@ characters become spaces; a line over 200 characters is trimmed.
 
 screenshot captures one app's window; no lease covers a region or the whole
 screen. focus launches an app or brings it forward. ocr reads the text in one
-app's window. An app named with --app is looked up in the host's window order.
+app's window. An app is named by its bundle id, not its display name: windows
+with no app lists the bundle ids.
 
 layer uses the lease's own agent screen. layer open --apps (or --bundle-id)
 and layer place --apps name up to 4 apps by bundle id, each named on the
@@ -82,11 +83,12 @@ serves shared agent screens; on any other host they are refused.`;
 
 /** Flags this command once took. Each is refused by name, so a script that still passes one is told what to do. */
 const REMOVED_FLAGS: Readonly<Record<string, string>> = {
+  app: "--app is not taken: an app is named by its bundle id, not its display name. Pass --bundle-id; scout computer windows with no target lists the bundle ids.",
   raise: "--raise is not taken: list windows without it, and bring an app forward with scout computer focus.",
   title: "--title is not taken: focus brings an app forward, not one window by title.",
   "pointer-control": "--pointer-control is not taken: name what the run may do with --targets and --tiers.",
   "window-title": "--window-title is not taken: layer open names apps by bundle id with --apps, and all their open windows move.",
-  input: "--input is not taken: ocr reads an app's window. Name the app with --bundle-id, --app or --pid.",
+  input: "--input is not taken: ocr reads an app's window. Name the app with --bundle-id or --pid.",
 };
 
 const BOOLEAN_FLAGS = new Set(["launch", "full", "no-pip", "pip"]);
@@ -321,7 +323,6 @@ async function runComputerCommandWith(
 
   const target = {
     bundleId: strFlag(flags, "bundle-id"),
-    app: strFlag(flags, "app"),
     pid: numFlag(flags, "pid"),
   };
 
@@ -360,7 +361,7 @@ async function runComputerCommandWith(
     receipt = await client.inspect({ ...target, ...leased });
   } else if (subcommand === "click" || subcommand === "type" || subcommand === "key" || subcommand === "scroll" || subcommand === "drag" || subcommand === "ocr") {
     const kind = subcommand as ComputerActKind;
-    const hasTarget = Boolean(target.bundleId || target.app || target.pid !== undefined);
+    const hasTarget = Boolean(target.bundleId || target.pid !== undefined);
     const leaseId = strFlag(flags, "lease-id");
     const payload: Parameters<ScoutComputerClient["act"]>[0] = {
       kind,
@@ -387,7 +388,7 @@ async function runComputerCommandWith(
       payload.toX = numFlag(flags, "to-x");
       payload.toY = numFlag(flags, "to-y");
     } else if (kind === "ocr" && positional.length) {
-      throw new ScoutCliError("ocr reads an app's window, not an image file: name the app with --bundle-id, --app or --pid.");
+      throw new ScoutCliError("ocr reads an app's window, not an image file: name the app with --bundle-id or --pid.");
     }
     receipt = await client.act(payload);
   } else {

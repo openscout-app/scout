@@ -56,9 +56,7 @@ function appCalls(client: ScoutComputerClient, lease: { leaseId?: string } = {})
     ["ax_press", () => client.act({ kind: "ax_press", title: "OK", target, ...lease })],
     ["ax_set", () => client.act({ kind: "ax_set", title: "Address", value: "x", target, ...lease })],
     ["ocr", () => client.act({ kind: "ocr", target, ...lease })],
-    ["type, app by name", () => client.act({ kind: "type", text: "hello", target: { app: "Safari" }, ...lease })],
     ["inspect", () => client.inspect({ ...target, ...lease })],
-    ["inspect, app by name", () => client.inspect({ app: "Safari", ...lease })],
     ["windows of an app", () => client.listWindows({ ...target, ...lease })],
     ["screenshot of an app", () => client.screenshot({ ...target, ...lease })],
     ["screenshot of the screen", () => client.screenshot({ ...lease })],
@@ -108,7 +106,7 @@ describe("scout computer without a lease", () => {
         );
       }
       expect(await h.client.layerStatus()).toMatchObject({ active: false, handoff: { via: "runtime", code: "scoped_lease_required" } });
-      // Only the capability read: no act, no capture, no window list for the app named by name, no agent call.
+      // Only the capability read: no act, no capture, no window list, no agent call.
       expect(h.runtime.map((entry) => entry.path).filter((path) => path !== "/capabilities")).toEqual([]);
       expect(h.agent).toEqual([]);
     }
@@ -186,13 +184,11 @@ describe("scout computer without a lease", () => {
   });
 });
 
-describe("scout computer window order and app names", () => {
+describe("scout computer window order and targets", () => {
+  // What the agent lists: no app names, by design.
   const windows = [
-    { pid: 70, bundleId: "com.apple.finder", owner: "Finder", title: "", layer: 0 },
-    { pid: 81, bundleId: "com.google.Chrome", owner: "Google Chrome", title: "", layer: 0 },
-    { pid: 82, bundleId: "com.google.Chrome", owner: "Google Chrome", title: "", layer: 0 },
-    { pid: 90, bundleId: "com.apple.Safari", owner: "Safari", title: "", layer: 0 },
-    { pid: 91, bundleId: "com.apple.SafariTechnologyPreview", owner: "Safari Technology Preview", title: "", layer: 0 },
+    { windowId: 11, pid: 70, bundleId: "com.apple.finder", layer: 0 },
+    { windowId: 12, pid: 90, bundleId: "com.apple.Safari", layer: 0 },
   ];
 
   test("the window order needs no lease and goes through the runtime; raise is refused", async () => {
@@ -212,60 +208,39 @@ describe("scout computer window order and app names", () => {
     expect([...away.sent(), ...without.sent()]).toEqual([]);
   });
 
-  test("an app named by name is looked up in the window order, under the lease, and sent as a bundle id or a pid", async () => {
-    const h = harness({ routes: { "/windows/order": () => ({ status: 200, body: { status: "ok", windows } }) } });
-    await h.client.driveBegin({ task: "t", targets: ["com.apple.Safari", "com.google.Chrome"], tiers: ["read", "act"] });
-    await h.client.inspect({ app: " safari " }); // The exact name wins over a longer one that contains it.
-    await h.client.act({ kind: "type", text: "hi", target: { app: "Technology" } });
-    await h.client.act({ kind: "key", key: "return", target: { app: "Google Chrome" } }); // Two processes share the bundle id: the pid says which.
-    await h.client.focus({ app: "Finder" });
-    await h.client.act({ kind: "ocr", target: { app: "Safari" } });
-    const lease = { leaseId: LEASE, driveToken: TOKEN };
-    expect(h.sent().filter((entry) => entry.path !== "/windows/order").slice(1)).toEqual([
-      { method: "POST", path: "/inspect", body: { bundleId: "com.apple.Safari", pid: 90, ...lease } },
-      { method: "POST", path: "/text", body: { bundleId: "com.apple.SafariTechnologyPreview", pid: 91, text: "hi", ...lease } },
-      { method: "POST", path: "/key", body: { pid: 81, key: "return", ...lease } },
-      { method: "POST", path: "/activate", body: { bundleId: "com.apple.finder", pid: 70, ...lease } },
-      { method: "POST", path: "/ocr", body: { bundleId: "com.apple.Safari", pid: 90, ...lease } },
-    ]);
-    // One window list for each lookup, each with no lease and no token in it.
-    expect(h.sent().filter((entry) => entry.path === "/windows/order")).toEqual(Array.from({ length: 5 }, () => ({ method: "POST", path: "/windows/order", body: {} })));
-    // A bundle id or a pid needs no lookup.
-    const before = h.sent().length;
+  test("a target is a bundle id, a pid, or both, sent as given", async () => {
+    const h = harness();
+    await h.client.driveBegin({ task: "t", targets: ["com.apple.Safari"], tiers: ["read", "act"] });
     await h.client.inspect({ bundleId: "com.apple.Safari" });
     await h.client.inspect({ pid: 90 });
-    expect(h.sent().slice(before).map((entry) => entry.path)).toEqual(["/inspect", "/inspect"]);
+    await h.client.act({ kind: "key", key: "return", target: { bundleId: "com.apple.Safari", pid: 90 } });
+    const lease = { leaseId: LEASE, driveToken: TOKEN };
+    expect(h.sent().slice(1)).toEqual([
+      { method: "POST", path: "/inspect", body: { bundleId: "com.apple.Safari", ...lease } },
+      { method: "POST", path: "/inspect", body: { pid: 90, ...lease } },
+      { method: "POST", path: "/key", body: { bundleId: "com.apple.Safari", pid: 90, key: "return", ...lease } },
+    ]);
   });
 
-  test("when the window order cannot be read, or holds no such app, the call is refused and nothing is guessed", async () => {
-    const failures: Array<[string, Route, string, string]> = [
-      ["the runtime did not answer", () => null, "app_lookup_failed", "no answer"],
-      ["the host refused", () => ({ status: 503, body: { error: "host_agent_unavailable", detail: "Scout Computer is not running or not reachable on this machine." } }), "app_lookup_failed", "host_agent_unavailable"],
-      ["an unreadable list", () => ({ status: 502, body: { error: "host_agent_error" } }), "app_lookup_failed", "host_agent_error"],
-      ["an answer with no list", () => ({ status: 200, body: { status: "ok" } }), "app_lookup_failed", "no answer"],
-      ["no window of that app", () => ({ status: 200, body: { status: "ok", windows } }), "app_not_found", "No running app window matched 'Mail'"],
-      ["a match with neither a bundle id nor a pid", () => ({ status: 200, body: { status: "ok", windows: [{ owner: "Mail" }, null, "Mail"] } }), "app_not_found", "No running app window matched 'Mail'"],
-    ];
-    for (const [name, route, code, says] of failures) {
-      const h = harness({ routes: { "/windows/order": route } });
-      await h.client.driveBegin({ task: "t", targets: ["com.apple.mail"], tiers: ["read", "act"] });
-      const target = { app: "Mail" };
+  test("an app named by display name is refused by name, with or without a lease, and the window order is not read for it", async () => {
+    for (const begin of [false, true]) {
+      const h = harness({ routes: { "/windows/order": () => ({ status: 200, body: { status: "ok", windows } }) } });
+      if (begin) await h.client.driveBegin({ task: "t", targets: ["com.apple.Safari"], tiers: ["read", "act"] });
+      const target = { app: "Safari" } as never;
+      const both = { app: "Safari", bundleId: "com.apple.Safari" } as never;
       for (const receipt of [
-        await h.client.inspect(target), await h.client.listWindows(target), await h.client.screenshot(target), await h.client.focus(target),
-        await h.client.act({ kind: "type", text: "x", target }), await h.client.act({ kind: "key", key: "return", target }),
+        await h.client.inspect(target), await h.client.listWindows(target), await h.client.screenshot(target), await h.client.focus(target), await h.client.inspect(both),
+        await h.client.act({ kind: "type", text: "x", target }), await h.client.act({ kind: "key", key: "return", target }), await h.client.act({ kind: "click", x: 1, y: 2, target: both }),
         await h.client.act({ kind: "ax_press", title: "Send", target }), await h.client.act({ kind: "ax_set", title: "To", value: "x", target }), await h.client.act({ kind: "ocr", target }),
       ]) {
-        expect(receipt, name).toMatchObject({ ok: false, leaseId: LEASE, data: { code, via: "runtime" } });
-        expect(receipt.error, name).toContain(says);
-        expect(receipt.error, name).toContain("Nothing was run");
+        expect(receipt.ok).toBe(false);
+        expect(receipt.data).toEqual({ code: "invalid_params", via: "runtime" });
+        expect(receipt.error).toBe(
+          "app is not taken: an app is named by its bundle id, not its display name. Pass bundleId; scout computer windows with no target lists the bundle ids. Nothing was run. (invalid_params)",
+        );
       }
-      expect(h.sent().map((entry) => entry.path).filter((path) => path !== "/windows/order"), name).toEqual(["/drive/begin"]);
+      expect(h.runtime.map((entry) => entry.path).filter((path) => path !== "/capabilities")).toEqual(begin ? ["/drive/begin"] : []);
     }
-    // A host that does not serve the window order: the same refusal, and the list is not asked for.
-    const without = harness({ capabilities: { status: 200, body: { reachable: true, leased: true, methods: METHODS.filter((method) => method !== "windows.order") } } });
-    await without.client.driveBegin({ task: "t", targets: ["com.apple.mail"] });
-    expect(await without.client.inspect({ app: "Mail" })).toMatchObject({ ok: false, data: { code: "app_lookup_failed" } });
-    expect(without.sent().map((entry) => entry.path)).toEqual(["/drive/begin"]);
   });
 
   test("ocr reads an app's window under the lease, and needs the app", async () => {

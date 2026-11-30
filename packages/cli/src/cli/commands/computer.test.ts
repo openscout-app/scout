@@ -136,15 +136,15 @@ describe("scout computer CLI", () => {
     expect(calls.at(-1)?.method).toBe("layerClose");
 
     await runComputerCommand(run.context, ["windows"], client);
-    expect(calls.at(-1)).toEqual({ method: "listWindows", args: { bundleId: undefined, app: undefined, pid: undefined } });
-    await runComputerCommand(run.context, ["windows", "--app", "Google Chrome", ...lease], client);
-    expect(calls.at(-1)).toEqual({ method: "listWindows", args: { bundleId: undefined, app: "Google Chrome", pid: undefined, leaseId: "lease-1" } });
+    expect(calls.at(-1)).toEqual({ method: "listWindows", args: { bundleId: undefined, pid: undefined } });
+    await runComputerCommand(run.context, ["windows", "--bundle-id", "com.google.Chrome", ...lease], client);
+    expect(calls.at(-1)).toEqual({ method: "listWindows", args: { bundleId: "com.google.Chrome", pid: undefined, leaseId: "lease-1" } });
 
     await runComputerCommand(run.context, ["screenshot", "--bundle-id", "com.google.Chrome", "--output", "/tmp/c.png", ...lease], client);
     expect(run.lines.at(-1)).toContain("/tmp/c.png");
 
     await runComputerCommand(run.context, ["focus", "--bundle-id", "com.google.Chrome", "--launch", ...lease], client);
-    expect(calls.at(-1)).toEqual({ method: "focus", args: { bundleId: "com.google.Chrome", app: undefined, pid: undefined, leaseId: "lease-1", launch: true } });
+    expect(calls.at(-1)).toEqual({ method: "focus", args: { bundleId: "com.google.Chrome", pid: undefined, leaseId: "lease-1", launch: true } });
 
     await runComputerCommand(run.context, ["click", "--x", "100", "--y", "200", ...lease], client);
     expect(calls.at(-1)).toEqual({ method: "act", args: { kind: "click", leaseId: "lease-1", x: 100, y: 200 } });
@@ -157,12 +157,12 @@ describe("scout computer CLI", () => {
         leaseId: "lease-1",
         key: "l",
         modifiers: ["cmd", "shift"],
-        target: { bundleId: "com.google.Chrome", app: undefined, pid: undefined },
+        target: { bundleId: "com.google.Chrome", pid: undefined },
       },
     });
 
     await runComputerCommand(run.context, ["ocr", "--bundle-id", "com.google.Chrome", ...lease], client);
-    expect(calls.at(-1)).toEqual({ method: "act", args: { kind: "ocr", leaseId: "lease-1", target: { bundleId: "com.google.Chrome", app: undefined, pid: undefined } } });
+    expect(calls.at(-1)).toEqual({ method: "act", args: { kind: "ocr", leaseId: "lease-1", target: { bundleId: "com.google.Chrome", pid: undefined } } });
   });
 
   test("a flag that was removed is refused by name, and the client is not called", async () => {
@@ -170,7 +170,7 @@ describe("scout computer CLI", () => {
     const run = makeContext("plain");
     const lease = ["--lease-id", "lease-1"];
     const removed: Array<[string[], string]> = [
-      [["windows", "--app", "Google Chrome", "--raise", ...lease], "--raise is not taken"],
+      [["windows", "--bundle-id", "com.google.Chrome", "--raise", ...lease], "--raise is not taken"],
       [["focus", "--bundle-id", "com.google.Chrome", "--title", "Scout", ...lease], "--title is not taken"],
       [["focus", "--bundle-id", "com.google.Chrome", "--title=Scout", ...lease], "--title is not taken"],
       [["drive", "begin", "--task", "t", "--targets", "com.apple.mail", "--pointer-control"], "--pointer-control is not taken"],
@@ -184,9 +184,29 @@ describe("scout computer CLI", () => {
     expect(calls).toEqual([]);
     const help = makeContext("plain");
     await runComputerCommand(help.context, ["help"], client);
-    for (const gone of ["--raise", "--title", "--pointer-control", "--window-title", "imagePath", "[--bundle-id <id> | --pid <n>]"]) expect(help.lines[0], gone).not.toContain(gone);
+    for (const gone of ["--raise", "--title", "--pointer-control", "--window-title", "imagePath", "--app ", "--app <"]) expect(help.lines[0], gone).not.toContain(gone);
     expect(help.lines[0]).not.toMatch(/older|blink|another way|fall back/i);
     for (const phrase of ["scoped_lease_required", "host_agent_unsupported"]) expect(help.lines[0]).toContain(phrase);
+  });
+
+  test("an app named by display name is refused by name on every command that takes a target", async () => {
+    const { client, calls } = stubClient();
+    const said = "--app is not taken: an app is named by its bundle id, not its display name. Pass --bundle-id; scout computer windows with no target lists the bundle ids.";
+    const lease = ["--lease-id", "lease-1"];
+    for (const args of [
+      ["windows", "--app", "Safari", ...lease], ["windows", "--app=Safari"], ["screenshot", "--app", "Safari", ...lease], ["focus", "--app", "Safari", ...lease],
+      ["inspect", "--app", "Safari", ...lease], ["inspect", "--bundle-id", "com.apple.Safari", "--app", "Safari", ...lease], ["click", "--x", "1", "--y", "2", "--app", "Safari", ...lease],
+      ["type", "hello", "--app", "Safari", ...lease], ["key", "return", "--app", "Safari", ...lease], ["scroll", "--x", "1", "--y", "2", "--app", "Safari", ...lease],
+      ["drag", "--from-x", "1", "--from-y", "2", "--to-x", "3", "--to-y", "4", "--app", "Safari", ...lease], ["ocr", "--app", "Safari", ...lease],
+    ]) {
+      let error: unknown;
+      await runComputerCommand(makeContext("plain").context, args, client).catch((caught) => { error = caught; });
+      expect((error as Error | undefined)?.message, args.join(" ")).toBe(said);
+    }
+    expect(calls).toEqual([]);
+    // --apps, the bundle ids for an agent screen, is another flag and still taken.
+    await runComputerCommand(makeContext("plain").context, ["layer", "place", "--apps", "com.apple.Safari", ...lease], client);
+    expect(calls.at(-1)?.method).toBe("layerPlace");
   });
 
   test("a call the client refuses for want of a lease fails the command with the client's sentence", async () => {
@@ -388,7 +408,7 @@ describe("scout computer CLI", () => {
     const { client, calls } = stubClient();
     const run = makeContext("plain");
     await runComputerCommand(run.context, ["inspect", "--bundle-id", "com.apple.mail", "--lease-id", "lease-2"], client);
-    expect(calls.at(-1)).toEqual({ method: "inspect", args: { bundleId: "com.apple.mail", app: undefined, pid: undefined, leaseId: "lease-2" } });
+    expect(calls.at(-1)).toEqual({ method: "inspect", args: { bundleId: "com.apple.mail", pid: undefined, leaseId: "lease-2" } });
     await runComputerCommand(run.context, ["screenshot", "--bundle-id", "com.apple.mail", "--lease-id", "lease-2"], client);
     expect(calls.at(-1)?.args).toMatchObject({ bundleId: "com.apple.mail", leaseId: "lease-2" });
   });

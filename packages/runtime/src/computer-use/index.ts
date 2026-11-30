@@ -78,9 +78,9 @@ export type ComputerDriveLeaseSummary = {
   consent?: string;
 };
 
+/** An app, by bundle id or by pid. A display name is not taken: it is refused by name. */
 export type ComputerTargetSelector = {
   bundleId?: string;
-  app?: string;
   pid?: number;
 };
 
@@ -282,13 +282,6 @@ export const callComputerAgent: ComputerAgentCall = async (method, params = {}, 
   });
 };
 
-/** One entry of the host's window order, as far as an app-name lookup reads it. */
-interface WindowOrderEntry {
-  owner?: unknown;
-  bundleId?: unknown;
-  pid?: unknown;
-}
-
 export function createScoutComputerClient(options: ScoutComputerOptions = {}): ScoutComputerClient {
   // The runtime holds the agent connection and each lease's secret. A call
   // that reads or acts on an app goes through the runtime under a lease, or it
@@ -323,7 +316,8 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
   const NO_LEASE = "Scout Computer reads and acts on an app only under a scoped lease: begin one with drive begin, naming targets (app bundle ids, or agent-screen), and pass its leaseId.";
   const NO_LEASED_HOST = "This host's Scout Computer does not serve leases, so it cannot be used from here.";
   const NO_HOST = "The Scout runtime did not report a reachable Scout Computer on this host.";
-  const NO_TARGET = "pass target with a bundleId, an app name or a pid, so the host can check it against the lease.";
+  const NO_TARGET = "pass target with a bundleId or a pid, so the host can check it against the lease.";
+  const APP_BY_NAME = "app is not taken: an app is named by its bundle id, not its display name. Pass bundleId; scout computer windows with no target lists the bundle ids.";
 
   /** A token the caller passed for a lease begun by another process (the CLI's --drive-token). */
   function rememberDriveToken(opts: { leaseId?: string; driveToken?: string } | undefined): void {
@@ -469,51 +463,21 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     return runtimeReceipt(action, await runtimeRequest("POST", "/windows/order", {}).catch(() => null));
   }
 
-  const targetBody = (target: { bundleId?: string; pid?: number }): Record<string, unknown> => ({
-    ...(target.bundleId ? { bundleId: target.bundleId } : {}),
-    ...(target.pid !== undefined ? { pid: target.pid } : {}),
-  });
+  /** A call that names an app by display name is refused before anything is asked. */
+  function namedByDisplayName(action: string, target: ComputerTargetSelector | undefined, leaseId: string | undefined): ComputerReceipt | null {
+    const app = (target as { app?: unknown } | undefined)?.app;
+    return app === undefined || app === null || app === "" ? null : refused(action, leaseId, "invalid_params", APP_BY_NAME);
+  }
 
-  /**
-   * The app a leased call names, as the runtime takes it: a bundle id or a pid.
-   * An app named by `app` is looked up in the host's window order. When that
-   * list cannot be read the call is refused: the app is never guessed.
-   */
-  async function leasedTarget(
-    action: string,
-    leaseId: string,
-    target: ComputerTargetSelector | undefined,
-  ): Promise<{ body: Record<string, unknown> } | { receipt: ComputerReceipt }> {
-    if (target?.pid !== undefined || target?.bundleId) return { body: targetBody(target) };
-    const name = target?.app?.trim();
-    if (!name) return { receipt: incomplete(action, leaseId, NO_TARGET) };
-    const listed = await windowOrder(action);
-    const entries = listed.ok ? (listed.data as { windows?: unknown } | undefined)?.windows : undefined;
-    if (!Array.isArray(entries)) {
-      const cause = (listed.data as { code?: unknown } | undefined)?.code;
-      return {
-        receipt: refused(action, leaseId, "app_lookup_failed",
-          `The host did not list its windows (${typeof cause === "string" ? cause : "no answer"}), so the app named '${name}' was not looked up: pass bundleId instead.`),
-      };
-    }
-    const windows = entries.filter((entry): entry is WindowOrderEntry => Boolean(entry) && typeof entry === "object");
-    const owner = (entry: WindowOrderEntry) => typeof entry.owner === "string" ? entry.owner.trim().toLowerCase() : "";
-    const needle = name.toLowerCase();
-    const exact = windows.filter((entry) => owner(entry) === needle);
-    const matches = exact.length > 0 ? exact : windows.filter((entry) => owner(entry).includes(needle));
-    const first = matches[0];
-    const bundleId = typeof first?.bundleId === "string" && first.bundleId ? first.bundleId : undefined;
-    const pid = typeof first?.pid === "number" ? first.pid : undefined;
-    if (!bundleId && pid === undefined) {
-      return {
-        receipt: refused(action, leaseId, "app_not_found",
-          `No running app window matched '${name}': list windows with no target to see what is running, or pass bundleId.`),
-      };
-    }
-    // When several processes share the bundle id, the pid says which one.
-    const distinctPids = new Set(matches.map((entry) => entry.pid).filter((value) => typeof value === "number"));
-    if (bundleId && distinctPids.size <= 1) return { body: targetBody({ bundleId, pid }) };
-    return { body: pid !== undefined ? { pid } : targetBody({ bundleId }) };
+  /** The app a leased call names, as the runtime takes it: a bundle id, a pid, or both. */
+  function leasedTarget(action: string, leaseId: string, target: ComputerTargetSelector | undefined): { body: Record<string, unknown> } | { receipt: ComputerReceipt } {
+    if (!target?.bundleId && target?.pid === undefined) return { receipt: incomplete(action, leaseId, NO_TARGET) };
+    return {
+      body: {
+        ...(target.bundleId ? { bundleId: target.bundleId } : {}),
+        ...(target.pid !== undefined ? { pid: target.pid } : {}),
+      },
+    };
   }
 
   /** The screen a lease joined, read from an answer that says the join is active. */
@@ -573,13 +537,13 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         return underLease("drag", "pointer.drag", "/drag", leaseId, { fromX: x, fromY: y, toX: opts.toX, toY: opts.toY });
       case "key": {
         if (!opts.key) return incomplete("key", leaseId, "pass key.");
-        const target = await targeted();
+        const target = targeted();
         if ("receipt" in target) return target.receipt;
         return underLease("key", "input.key", "/key", leaseId, { ...target.body, key: opts.key, ...(opts.modifiers?.length ? { modifiers: opts.modifiers } : {}) });
       }
       case "type": {
         if (opts.text === undefined) return incomplete("type", leaseId, "pass text.");
-        const target = await targeted();
+        const target = targeted();
         if ("receipt" in target) return target.receipt;
         return underLease("type", "input.text", "/text", leaseId, { ...target.body, text: opts.text });
       }
@@ -587,7 +551,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       case "ax_set": {
         const set = opts.kind === "ax_set";
         if (!opts.title || (set && opts.value === undefined)) return incomplete(opts.kind, leaseId, set ? "pass title and value." : "pass title.");
-        const target = await targeted();
+        const target = targeted();
         if ("receipt" in target) return target.receipt;
         return underLease(opts.kind, set ? "ui.setValue" : "ui.press", set ? "/set-value" : "/press", leaseId, {
           ...target.body,
@@ -598,7 +562,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       }
       case "ocr": {
         // The text in one app's window. The app is named so the host can check it against the lease.
-        const target = await targeted();
+        const target = targeted();
         if ("receipt" in target) return target.receipt;
         return underLease("ocr", "capture.ocr", "/ocr", leaseId, target.body);
       }
@@ -862,8 +826,10 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
 
     async listWindows(opts = {}): Promise<ComputerReceipt> {
       rememberDriveToken(opts);
+      const byName = namedByDisplayName("windows", opts, opts.leaseId);
+      if (byName) return byName;
       const raised = "raise is not part of a window list. List without raise; to bring the app forward, use focus.";
-      if (!opts.bundleId && !opts.app && opts.pid === undefined) {
+      if (!opts.bundleId && opts.pid === undefined) {
         if (opts.raise) return incomplete("windows", undefined, raised);
         // The window order needs no lease, and the agent sends no titles.
         return windowOrder("windows");
@@ -871,20 +837,22 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       const gate = await leaseGate("windows", opts.leaseId);
       if (gate.use === "refuse") return gate.receipt;
       if (opts.raise) return incomplete("windows", gate.leaseId, raised);
-      const target = await leasedTarget("windows", gate.leaseId, opts);
+      const target = leasedTarget("windows", gate.leaseId, opts);
       if ("receipt" in target) return target.receipt;
       return underLease("windows", "windows.list", "/windows/list", gate.leaseId, target.body);
     },
 
     async screenshot(opts = {}): Promise<ComputerReceipt> {
       rememberDriveToken(opts);
+      const byName = namedByDisplayName("screenshot", opts, opts.leaseId);
+      if (byName) return byName;
       const gate = await leaseGate("screenshot", opts.leaseId);
       if (gate.use === "refuse") return gate.receipt;
-      if (opts.region || !(opts.bundleId || opts.app || opts.pid !== undefined)) {
+      if (opts.region || !(opts.bundleId || opts.pid !== undefined)) {
         return incomplete("screenshot", gate.leaseId,
-          "a capture is of one app's window. Pass bundleId, app or pid (and windowId for one window); no lease covers a region or the whole screen.");
+          "a capture is of one app's window. Pass bundleId or pid (and windowId for one window); no lease covers a region or the whole screen.");
       }
-      const target = await leasedTarget("screenshot", gate.leaseId, opts);
+      const target = leasedTarget("screenshot", gate.leaseId, opts);
       if ("receipt" in target) return target.receipt;
       // The runtime picks where the agent writes; a path the caller asked for is filled by a copy made here.
       const receipt = await underLease("screenshot", "capture.screenshotAppWindow", "/screenshot", gate.leaseId, {
@@ -905,13 +873,15 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
 
     async focus(opts): Promise<ComputerReceipt> {
       rememberDriveToken(opts);
+      const byName = namedByDisplayName("focus", opts, opts.leaseId);
+      if (byName) return byName;
       const gate = await leaseGate("focus", opts.leaseId);
       if (gate.use === "refuse") return gate.receipt;
       if (opts.title) {
         return incomplete("focus", gate.leaseId, "a focus brings an app forward, not one window by title. Leave title out.");
       }
       if (opts.launch && opts.bundleId) return underLease("focus", "app.launch", "/launch", gate.leaseId, { bundleId: opts.bundleId });
-      const target = await leasedTarget("focus", gate.leaseId, opts);
+      const target = leasedTarget("focus", gate.leaseId, opts);
       if ("receipt" in target) return target.receipt;
       // Bringing an app forward is an act on the live screen, so it needs a lease that covers it.
       return underLease("focus", "app.activate", "/activate", gate.leaseId, target.body);
@@ -919,15 +889,19 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
 
     async inspect(opts): Promise<ComputerReceipt> {
       rememberDriveToken(opts);
+      const byName = namedByDisplayName("inspect", opts, opts.leaseId);
+      if (byName) return byName;
       const gate = await leaseGate("inspect", opts.leaseId);
       if (gate.use === "refuse") return gate.receipt;
-      const target = await leasedTarget("inspect", gate.leaseId, opts);
+      const target = leasedTarget("inspect", gate.leaseId, opts);
       if ("receipt" in target) return target.receipt;
       return underLease("inspect", "ui.inspect", "/inspect", gate.leaseId, target.body);
     },
 
     async act(opts): Promise<ComputerReceipt> {
       rememberDriveToken(opts);
+      const byName = namedByDisplayName(opts.kind, opts.target, opts.leaseId);
+      if (byName) return byName;
       const gate = await leaseGate(opts.kind, opts.leaseId);
       if (gate.use === "refuse") return gate.receipt;
       return actUnderLease(opts, gate.leaseId);

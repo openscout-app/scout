@@ -147,8 +147,8 @@ test("under a lease a call that lacks what the leased method needs is refused an
       ["ocr with no target", "bundleId", () => h.client.act({ kind: "ocr", ...lease })],
       ["focus with a title", "Leave title out", () => h.client.focus({ bundleId: "com.apple.Safari", title: "Inbox", ...lease })],
       ["windows with raise", "without raise", () => h.client.listWindows({ bundleId: "com.apple.Safari", raise: true, ...lease })],
-      ["region screenshot", "bundleId, app or pid", () => h.client.screenshot({ region: { x: 0, y: 0, width: 5, height: 5 }, ...lease })],
-      ["whole-screen screenshot", "bundleId, app or pid", () => h.client.screenshot({ ...lease })],
+      ["region screenshot", "bundleId or pid", () => h.client.screenshot({ region: { x: 0, y: 0, width: 5, height: 5 }, ...lease })],
+      ["whole-screen screenshot", "bundleId or pid", () => h.client.screenshot({ ...lease })],
     ];
     for (const [name, says, run] of calls) {
       const receipt = await run();
@@ -262,7 +262,6 @@ test("another client without the token cannot use a runtime lease, and is told w
     ["press", () => other.client.act({ kind: "ax_press", title: "OK", target: { pid: 5 }, leaseId: LEASE })],
     ["ocr", () => other.client.act({ kind: "ocr", target: { pid: 5 }, leaseId: LEASE })],
     ["inspect", () => other.client.inspect({ bundleId: "com.apple.Safari", leaseId: LEASE })],
-    ["inspect by app name", () => other.client.inspect({ app: "Safari", leaseId: LEASE })],
     ["windows", () => other.client.listWindows({ bundleId: "com.apple.Safari", leaseId: LEASE })],
     ["focus", () => other.client.focus({ bundleId: "com.apple.Safari", leaseId: LEASE })],
     ["screenshot", () => other.client.screenshot({ bundleId: "com.apple.Safari", leaseId: LEASE })],
@@ -276,7 +275,7 @@ test("another client without the token cannot use a runtime lease, and is told w
     expect(receipt.error, name).toContain("SCOUT_DRIVE_TOKEN");
     expect(receipt.data, name).toMatchObject({ code: "drive_token_required" });
   }
-  // Nothing was sent under the lease, and the window order was not read for the app named by name.
+  // Nothing was sent under the lease.
   expect(other.sent()).toEqual([]);
 
   // With the token (the CLI's --drive-token), the same client can use it.
