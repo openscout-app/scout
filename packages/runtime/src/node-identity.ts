@@ -14,13 +14,19 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 import {
+  isProdOpenScoutInstance,
+  resolveOpenScoutInstanceName,
+} from "./instance.js";
+import {
   assertTestIsolatedUserData,
-  resolveOpenScoutSupportPaths,
+  resolveOpenScoutStateDirectory,
 } from "./support-paths.js";
 
 /**
@@ -37,8 +43,91 @@ import {
 export const NODE_IDENTITY_FILE = "node-identity.json";
 const stableNodeQualifierCache = new Map<string, string>();
 
+function readHostInfoUpdatedAtMs(directory: string): number | null {
+  const hostInfoPath = join(directory, ".host-info");
+  if (!existsSync(hostInfoPath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(hostInfoPath, "utf8")) as { updatedAtMs?: unknown };
+    if (typeof parsed?.updatedAtMs === "number" && Number.isFinite(parsed.updatedAtMs) && parsed.updatedAtMs > 0) {
+      return parsed.updatedAtMs;
+    }
+  } catch {
+    // Fall back to mtime when .host-info is unreadable or partially written.
+  }
+  try {
+    const mtimeMs = statSync(hostInfoPath).mtimeMs;
+    return Number.isFinite(mtimeMs) && mtimeMs > 0 ? mtimeMs : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasExplicitIdentityDirectoryOverride(env: Record<string, string | undefined>): boolean {
+  return Boolean(
+    env.OPENSCOUT_SUPPORT_DIRECTORY?.trim()
+    || env.OPENSCOUT_STATE_DIR?.trim()
+    || env.OPENSCOUT_HOME?.trim()
+    || env.SCOUT_HOME?.trim(),
+  );
+}
+
+/**
+ * Resolve the support directory that owns this host's `node-identity.json`.
+ *
+ * On macOS prod installs where `scoutd` launches the broker with
+ * `OPENSCOUT_SUPPORT_DIRECTORY=~/Library/Application Support/OpenScout` while
+ * plain-shell CLI/MCP processes inherit no support-dir override (defaulting to
+ * `~/.openscout/state`), prefer whichever directory holds the active broker's
+ * `.host-info` + `node-identity.json` so outbound peer signing uses the exact
+ * Ed25519 key enrolled by `scout mesh enroll`.
+ */
+export function resolveNodeIdentitySupportDirectory(options: {
+  supportDirectory?: string;
+  env?: Record<string, string | undefined>;
+  platform?: NodeJS.Platform;
+  home?: string;
+} = {}): string {
+  if (options.supportDirectory) return options.supportDirectory;
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const home = options.home ?? (env.HOME?.trim() || homedir());
+  const effectiveEnv = options.home !== undefined ? { ...env, HOME: home } : env;
+  const stateDir = resolveOpenScoutStateDirectory(effectiveEnv);
+
+  if (
+    platform !== "darwin"
+    || hasExplicitIdentityDirectoryOverride(env)
+    || !isProdOpenScoutInstance(resolveOpenScoutInstanceName(env))
+  ) {
+    return stateDir;
+  }
+
+  const legacyAppSupport = join(home, "Library", "Application Support", "OpenScout");
+  if (legacyAppSupport === stateDir || !existsSync(join(legacyAppSupport, NODE_IDENTITY_FILE))) {
+    return stateDir;
+  }
+  if (!existsSync(join(stateDir, NODE_IDENTITY_FILE))) {
+    return legacyAppSupport;
+  }
+
+  const legacyHostInfoMs = readHostInfoUpdatedAtMs(legacyAppSupport);
+  const stateHostInfoMs = readHostInfoUpdatedAtMs(stateDir);
+  if (legacyHostInfoMs !== null && (stateHostInfoMs === null || legacyHostInfoMs > stateHostInfoMs)) {
+    return legacyAppSupport;
+  }
+  if (
+    legacyHostInfoMs === null
+    && stateHostInfoMs === null
+    && existsSync(join(legacyAppSupport, "runtime", "broker.sock"))
+    && !existsSync(join(stateDir, "runtime", "broker.sock"))
+  ) {
+    return legacyAppSupport;
+  }
+  return stateDir;
+}
+
 export function nodeIdentityPath(supportDirectory?: string): string {
-  const dir = supportDirectory ?? resolveOpenScoutSupportPaths().supportDirectory;
+  const dir = resolveNodeIdentitySupportDirectory({ supportDirectory });
   return join(dir, NODE_IDENTITY_FILE);
 }
 
