@@ -1,0 +1,1846 @@
+import { constants } from "node:fs";
+import { open, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, isAbsolute, relative, resolve, sep } from "node:path";
+import { redactSecrets } from "@openscout/agent-sessions";
+import { classifyClaudeCodePrompt } from "@openscout/agent-sessions/adapters/claude-code/prompt-markup";
+import { classifyCodexPrompt } from "@openscout/agent-sessions/adapters/codex/prompt-markup";
+import {
+  OBSERVED_SESSION_BRIEF_LIMITS,
+  OBSERVED_SESSION_BRIEF_SCHEMA,
+  OBSERVED_SESSION_RADAR_SCHEMA,
+  type ObservedSessionActionSummary,
+  type ObservedSessionActivity,
+  type ObservedSessionActivityState,
+  type ObservedSessionBrief,
+  type ObservedSessionIdentity,
+  type ObservedSessionInventory,
+  type ObservedSessionMaterialFile,
+  type ObservedSessionRadar,
+  type ObservedSessionRadarRow,
+  type ObservedSessionRead,
+  type ObservedSessionWorkspaceFootprint,
+} from "@openscout/protocol";
+import {
+  buildObservedSessionInventory,
+  observedHarness,
+  observedSessionKey,
+  ObservedSessionReadError,
+  selectObservedSession,
+  type ObservedSessionReadDeps,
+} from "./broker-observed-sessions-read.js";
+import { execSystemFile } from "./system-probes/exec.js";
+import { getCachedTailDiscovery } from "./tail/index.js";
+import type { DiscoveredTranscript } from "./tail/types.js";
+
+export const SESSION_BRIEF_FULL_READ_MAX_BYTES = 512 * 1024;
+export const SESSION_BRIEF_HEAD_READ_BYTES = 64 * 1024;
+export const SESSION_BRIEF_TAIL_READ_BYTES = 256 * 1024;
+export const SESSION_BRIEF_ACTIVE_WINDOW_MS = 30_000;
+/**
+ * Maximum age of an unclosed tool call before it is treated as abandoned rather
+ * than actively running. Long enough for builds/tests inside one tool call,
+ * short enough that crashed sessions from hours ago never show as `working`.
+ */
+export const SESSION_BRIEF_OPEN_ACTION_WINDOW_MS = 15 * 60_000;
+export const SESSION_BRIEF_GIT_TIMEOUT_MS = 1_500;
+
+const MAX_CONCURRENT_BRIEF_READS = 8;
+const MAX_CONCURRENT_RADAR_READS = 4;
+const RADAR_DEFAULT_LIMIT = 25;
+const RADAR_MAX_LIMIT = 100;
+const RADAR_MAX_CANDIDATE_SCANS = 200;
+const RADAR_SCAN_CONCURRENCY = 8;
+/** Default active roll-call window for radar: active, live process, or touched within 2h. */
+export const RADAR_DEFAULT_MAX_AGE_SECONDS = 2 * 3_600;
+export const RADAR_MAX_AGE_SECONDS_CAP = 365 * 86_400;
+
+export type SessionBriefReadDeps = ObservedSessionReadDeps & {
+  now?: () => number;
+  readWorkspaceFootprint?: (cwd: string | null) => Promise<ObservedSessionWorkspaceFootprint>;
+};
+
+class SessionBriefError extends Error {
+  constructor(
+    public code: string,
+    public status = 503,
+  ) {
+    super(code);
+  }
+}
+
+const UNAVAILABLE_WORKSPACE: ObservedSessionWorkspaceFootprint = Object.freeze({
+  available: false,
+  repoRoot: null,
+  repoName: null,
+  branch: null,
+  headCommit: null,
+  dirtyFiles: [],
+  changedCount: 0,
+  ahead: null,
+  behind: null,
+});
+
+function unavailableWorkspace(): ObservedSessionWorkspaceFootprint {
+  return { ...UNAVAILABLE_WORKSPACE, dirtyFiles: [] };
+}
+
+const validParam = (value: unknown, maxLength = 1024): value is string =>
+  typeof value === "string" && value.length > 0 && value.length <= maxLength && !/[\x00-\x1f]/u.test(value);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function foldHomePrefix(text: string): string {
+  const home = homedir();
+  if (!home || home === sep) return text;
+  const prefix = home.endsWith(sep) ? home : `${home}${sep}`;
+  return text.split(prefix).join("~/");
+}
+
+/** Redact registered secrets BEFORE clipping so a token straddling the boundary never leaks. */
+function redactAndClip(text: string | null | undefined, maxChars: number): string | null {
+  if (typeof text !== "string") return null;
+  const scrubbed = redactSecrets(foldHomePrefix(text)).replace(/\s+/gu, " ").trim();
+  if (!scrubbed) return null;
+  if (scrubbed.length <= maxChars) return scrubbed;
+  return maxChars <= 1 ? scrubbed.slice(0, maxChars) : `${scrubbed.slice(0, maxChars - 1)}…`;
+}
+
+function sanitizedGitEnv(): NodeJS.ProcessEnv {
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")),
+  );
+  return {
+    ...env,
+    GIT_NO_LAZY_FETCH: "1",
+    GIT_TERMINAL_PROMPT: "0",
+  };
+}
+
+async function runBoundedGit(cwd: string, args: readonly string[]): Promise<string | null> {
+  try {
+    const result = await execSystemFile(
+      "git",
+      ["--no-optional-locks", "--no-replace-objects", "-c", "core.fsmonitor=false", ...args],
+      {
+        cwd,
+        env: sanitizedGitEnv(),
+        timeoutMs: SESSION_BRIEF_GIT_TIMEOUT_MS,
+        maxStdoutBytes: 256 * 1024,
+        maxStderrBytes: 32 * 1024,
+      },
+    );
+    return result.stdout;
+  } catch {
+    return null;
+  }
+}
+
+function unquoteGitPath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (typeof parsed === "string") return parsed;
+    } catch {
+      return trimmed.slice(1, -1);
+    }
+  }
+  return trimmed;
+}
+
+function parsePorcelainDirtyFiles(stdout: string): { dirtyFiles: string[]; changedCount: number } {
+  const seen = new Set<string>();
+  for (const line of stdout.split(/\r?\n/u)) {
+    // Porcelain v1 lines are `XY PATH` or `XY ORIG -> PATH` (leading space is significant).
+    if (line.length < 4) continue;
+    const rawEntry = line.slice(3);
+    const arrowIndex = rawEntry.indexOf(" -> ");
+    const candidate = unquoteGitPath(arrowIndex >= 0 ? rawEntry.slice(arrowIndex + 4) : rawEntry);
+    if (!candidate || /[\x00-\x1f]/u.test(candidate)) continue;
+    seen.add(candidate);
+  }
+  const all = [...seen];
+  return {
+    dirtyFiles: all.slice(0, OBSERVED_SESSION_BRIEF_LIMITS.dirtyFiles),
+    changedCount: all.length,
+  };
+}
+
+function parseAheadBehind(stdout: string | null): { ahead: number | null; behind: number | null } {
+  if (!stdout) return { ahead: null, behind: null };
+  const match = /^\s*(\d+)\s+(\d+)\s*$/u.exec(stdout);
+  if (!match) return { ahead: null, behind: null };
+  // For `@{u}...HEAD`, left is commits only in @{u} (behind), right is commits only in HEAD (ahead).
+  const behind = Number.parseInt(match[1]!, 10);
+  const ahead = Number.parseInt(match[2]!, 10);
+  if (!Number.isSafeInteger(ahead) || !Number.isSafeInteger(behind)) {
+    return { ahead: null, behind: null };
+  }
+  return { ahead, behind };
+}
+
+/** Deterministic, read-only git workspace probe; never throws. */
+export async function readWorkspaceFootprint(cwd: string | null): Promise<ObservedSessionWorkspaceFootprint> {
+  if (!cwd || !isAbsolute(cwd) || cwd.length > 4096 || /[\x00-\x1f]/u.test(cwd)) {
+    return unavailableWorkspace();
+  }
+  const resolvedCwd = resolve(cwd);
+  try {
+    const info = await stat(resolvedCwd);
+    if (!info.isDirectory()) return unavailableWorkspace();
+  } catch {
+    return unavailableWorkspace();
+  }
+
+  const topLevelRaw = await runBoundedGit(resolvedCwd, ["rev-parse", "--show-toplevel"]);
+  const topLevel = topLevelRaw?.trim();
+  if (!topLevel || !isAbsolute(topLevel)) {
+    return unavailableWorkspace();
+  }
+  const repoRoot = resolve(topLevel);
+  const repoName = basename(repoRoot) || null;
+
+  const [abbrevBranchRaw, symbolicBranchRaw, headCommitRaw, porcelainRaw, revListRaw] = await Promise.all([
+    runBoundedGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]),
+    runBoundedGit(repoRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"]),
+    runBoundedGit(repoRoot, ["rev-parse", "--short", "HEAD"]),
+    runBoundedGit(repoRoot, ["status", "--porcelain"]),
+    runBoundedGit(repoRoot, ["rev-list", "--left-right", "--count", "@{u}...HEAD"]),
+  ]);
+
+  const abbrevBranch = abbrevBranchRaw?.trim() || null;
+  const symbolicBranch = symbolicBranchRaw?.trim() || null;
+  const branch = symbolicBranch ?? abbrevBranch;
+  const headCommit = headCommitRaw?.trim() || null;
+  const { dirtyFiles, changedCount } = porcelainRaw !== null
+    ? parsePorcelainDirtyFiles(porcelainRaw)
+    : { dirtyFiles: [], changedCount: 0 };
+  const { ahead, behind } = parseAheadBehind(revListRaw);
+
+  return {
+    available: true,
+    repoRoot,
+    repoName,
+    branch,
+    headCommit,
+    dirtyFiles,
+    changedCount,
+    ahead,
+    behind,
+  };
+}
+
+type BoundedTranscriptWindow = {
+  headText: string;
+  tailText: string;
+  transcriptBytes: number;
+  headTailTruncated: boolean;
+  mtimeMs: number;
+};
+
+async function readExactRange(
+  fd: Awaited<ReturnType<typeof open>>,
+  position: number,
+  length: number,
+): Promise<Buffer> {
+  if (length <= 0) return Buffer.alloc(0);
+  const buffer = Buffer.allocUnsafe(length);
+  let offset = 0;
+  while (offset < length) {
+    const { bytesRead } = await fd.read(buffer, offset, length - offset, position + offset);
+    if (!bytesRead) break;
+    offset += bytesRead;
+  }
+  return offset === length ? buffer : buffer.subarray(0, offset);
+}
+
+/**
+ * Bounded head+tail transcript read with `O_RDONLY | O_NONBLOCK | O_NOFOLLOW`.
+ * Never follows symlinks and never fails with 413 on huge active transcripts.
+ */
+async function readBoundedTranscriptWindow(path: string): Promise<BoundedTranscriptWindow> {
+  const noFollow = typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
+  let fd: Awaited<ReturnType<typeof open>>;
+  try {
+    fd = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | noFollow);
+  } catch {
+    throw new SessionBriefError("session_brief_source_unavailable", 503);
+  }
+
+  try {
+    const before = await fd.stat();
+    if (!before.isFile()) {
+      throw new SessionBriefError("session_brief_source_unavailable", 503);
+    }
+    const decoder = new TextDecoder("utf-8", { fatal: false });
+    let headText: string;
+    let tailText: string;
+    let transcriptBytes: number;
+    let headTailTruncated: boolean;
+
+    if (before.size <= SESSION_BRIEF_FULL_READ_MAX_BYTES) {
+      const fullBuffer = await readExactRange(fd, 0, before.size);
+      const decoded = decoder.decode(fullBuffer);
+      headText = decoded;
+      tailText = decoded;
+      transcriptBytes = fullBuffer.byteLength;
+      headTailTruncated = false;
+    } else {
+      const headRaw = await readExactRange(fd, 0, SESSION_BRIEF_HEAD_READ_BYTES);
+      const lastHeadNewline = headRaw.lastIndexOf(0x0a);
+      const headAligned = lastHeadNewline >= 0 ? headRaw.subarray(0, lastHeadNewline) : headRaw;
+
+      const tailStart = before.size - SESSION_BRIEF_TAIL_READ_BYTES;
+      const tailRaw = await readExactRange(fd, tailStart, SESSION_BRIEF_TAIL_READ_BYTES);
+      const firstTailNewline = tailRaw.indexOf(0x0a);
+      const tailAligned = firstTailNewline >= 0 ? tailRaw.subarray(firstTailNewline + 1) : Buffer.alloc(0);
+
+      headText = decoder.decode(headAligned);
+      tailText = decoder.decode(tailAligned);
+      transcriptBytes = headRaw.byteLength + tailRaw.byteLength;
+      headTailTruncated = true;
+    }
+
+    const after = await fd.stat();
+    if (!after.isFile() || after.dev !== before.dev || after.ino !== before.ino) {
+      throw new SessionBriefError("session_brief_source_unavailable", 503);
+    }
+
+    return {
+      headText,
+      tailText,
+      transcriptBytes,
+      headTailTruncated,
+      mtimeMs: after.mtimeMs,
+    };
+  } finally {
+    await fd.close();
+  }
+}
+
+function normalizeTimestamp(value: unknown): number | null {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value <= 0) return null;
+    return Math.round(value < 1e12 ? value * 1_000 : value);
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const numeric = Number(trimmed);
+    if (Number.isFinite(numeric) && numeric > 0) {
+      return Math.round(numeric < 1e12 ? numeric * 1_000 : numeric);
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isNaN(parsed) ? null : parsed;
+  }
+  return null;
+}
+
+function extractRecordTimestamp(record: Record<string, unknown>, payload?: Record<string, unknown> | null): number | null {
+  const candidates = [
+    record.timestamp,
+    record.created_at,
+    record.createdAt,
+    record.updated_at,
+    record.updatedAt,
+    record.time,
+    record.ts,
+    payload?.timestamp,
+    payload?.completed_at,
+    payload?.started_at,
+  ];
+  for (const candidate of candidates) {
+    const ts = normalizeTimestamp(candidate);
+    if (ts !== null) return ts;
+  }
+  return null;
+}
+
+function parseMaybeJsonObject(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  const trimmed = value.trim();
+  if (!trimmed || (trimmed[0] !== "{" && trimmed[0] !== "[")) return value;
+  try {
+    return JSON.parse(trimmed) as unknown;
+  } catch {
+    return value;
+  }
+}
+
+function stripCodexHostDirectives(rawText: string): string {
+  const withoutCitations = rawText.replace(
+    /(^|\n)[ \t]*<oai-mem-citation>\s*[\s\S]*?<\/oai-mem-citation>[ \t]*(?=\n|$)/gu,
+    "\n",
+  );
+  return withoutCitations
+    .split(/\r?\n/u)
+    .filter((line) => !/^::[a-z][a-z0-9-]*\{.*\}$/u.test(line.trim()))
+    .join("\n")
+    .trim();
+}
+
+function extractContentText(content: unknown, allowedTypes?: ReadonlySet<string>): string {
+  if (typeof content === "string") return content.trim();
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const entry of content) {
+    if (typeof entry === "string") {
+      if (entry.trim()) parts.push(entry.trim());
+      continue;
+    }
+    if (!isRecord(entry)) continue;
+    const type = typeof entry.type === "string" ? entry.type : "";
+    if (allowedTypes && type && !allowedTypes.has(type)) continue;
+    if (typeof entry.text === "string" && entry.text.trim()) {
+      parts.push(entry.text.trim());
+    } else if (!type && typeof entry.content === "string" && entry.content.trim()) {
+      parts.push(entry.content.trim());
+    }
+  }
+  return parts.join("\n").trim();
+}
+
+function extractPatchPaths(patchText: string): string[] {
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  for (const line of patchText.split(/\r?\n/u)) {
+    const match = /^\*\*\* (?:Update File|Add File|Delete File|Move to):\s*(.+?)\s*$/u.exec(line);
+    const path = match?.[1]?.trim();
+    if (path && !seen.has(path)) {
+      seen.add(path);
+      paths.push(path);
+    }
+  }
+  return paths;
+}
+
+function scopePathToCwd(rawPath: string, cwd: string | null): { display: string; withinCwd: string | null } {
+  const cleaned = rawPath.trim();
+  if (!cleaned || cleaned.length > 4096 || /[\x00-\x1f]/u.test(cleaned)) {
+    return { display: cleaned, withinCwd: null };
+  }
+  if (!cwd || !isAbsolute(cwd)) {
+    return { display: foldHomePrefix(cleaned), withinCwd: null };
+  }
+  const worktreeRoot = resolve(cwd);
+  const resolved = resolve(worktreeRoot, cleaned);
+  const rel = relative(worktreeRoot, resolved);
+  if (rel && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
+    return { display: rel, withinCwd: rel };
+  }
+  return { display: foldHomePrefix(cleaned), withinCwd: null };
+}
+
+type TrackedAction = {
+  id: string;
+  kind: ObservedSessionActionSummary["kind"];
+  tool: string;
+  target: string | null;
+  status: ObservedSessionActionSummary["status"];
+  at: number | null;
+  touchedPaths: Array<{ path: string; state: ObservedSessionMaterialFile["state"] }>;
+  exitCode?: number | null;
+  awaitingApproval?: boolean;
+  approvalDescription?: string | null;
+};
+
+type TrackedQuestion = {
+  id: string;
+  tool: string;
+  question: string;
+  awaitingAnswer: boolean;
+};
+
+const SHELL_TOOLS = new Set([
+  "bash",
+  "exec_command",
+  "shell",
+  "shell_command",
+  "local_shell",
+  "run_command",
+  "run",
+]);
+const WRITE_FILE_TOOLS = new Set([
+  "edit",
+  "multiedit",
+  "write",
+  "notebookedit",
+  "apply_patch",
+  "edit_file",
+  "write_file",
+]);
+const READ_FILE_TOOLS = new Set([
+  "read",
+  "view",
+  "grep",
+  "glob",
+  "search",
+  "read_file",
+  "view_file",
+]);
+const SUBAGENT_TOOLS = new Set([
+  "agent",
+  "task",
+  "spawn_agent",
+  "invoke_subagent",
+  "define_subagent",
+]);
+const QUESTION_TOOLS = new Set([
+  "askuserquestion",
+  "ask_question",
+  "request_user_input",
+]);
+
+function firstStringField(record: Record<string, unknown>, keys: readonly string[]): string | null {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return null;
+}
+
+function classifyToolAction(
+  rawToolName: string,
+  rawInput: unknown,
+  cwd: string | null,
+): Omit<TrackedAction, "id" | "status" | "at"> {
+  const tool = redactAndClip(rawToolName || "tool", 64) ?? "tool";
+  const lower = rawToolName.trim().toLowerCase();
+  const parsedInput = parseMaybeJsonObject(rawInput);
+  const inputObj = isRecord(parsedInput) ? parsedInput : null;
+
+  if (lower === "apply_patch") {
+    const patchText = typeof parsedInput === "string"
+      ? parsedInput
+      : inputObj
+        ? firstStringField(inputObj, ["patch", "input", "diff"]) ?? ""
+        : "";
+    const patchPaths = extractPatchPaths(patchText);
+    const scoped = patchPaths.map((p) => scopePathToCwd(p, cwd));
+    const touchedPaths = scoped
+      .filter((entry): entry is { display: string; withinCwd: string } => entry.withinCwd !== null)
+      .map((entry) => ({ path: entry.withinCwd, state: "modified" as const }));
+    const firstDisplay = scoped[0]?.display ?? null;
+    const rawTarget = firstDisplay
+      ? scoped.length > 1
+        ? `${firstDisplay} (+${scoped.length - 1} more)`
+        : firstDisplay
+      : null;
+    return {
+      kind: "file_change",
+      tool,
+      target: redactAndClip(rawTarget, OBSERVED_SESSION_BRIEF_LIMITS.targetChars),
+      touchedPaths,
+    };
+  }
+
+  if (SHELL_TOOLS.has(lower)) {
+    let command: string | null = null;
+    if (inputObj) {
+      command = firstStringField(inputObj, ["command", "cmd", "CommandLine", "script"]);
+      if (!command) {
+        const arr = inputObj.command ?? inputObj.cmd;
+        if (Array.isArray(arr)) {
+          const joined = arr.filter((part): part is string => typeof part === "string").join(" ").trim();
+          if (joined) command = joined;
+        }
+      }
+    } else if (typeof parsedInput === "string" && parsedInput.trim()) {
+      command = parsedInput.trim();
+    }
+    return {
+      kind: "command",
+      tool,
+      target: redactAndClip(command, OBSERVED_SESSION_BRIEF_LIMITS.targetChars),
+      touchedPaths: [],
+    };
+  }
+
+  if (SUBAGENT_TOOLS.has(lower)) {
+    const label = inputObj
+      ? firstStringField(inputObj, ["description", "agentName", "Role", "TypeName", "name", "prompt", "Prompt"])
+      : typeof parsedInput === "string"
+        ? parsedInput
+        : null;
+    return {
+      kind: "subagent",
+      tool,
+      target: redactAndClip(label, OBSERVED_SESSION_BRIEF_LIMITS.targetChars),
+      touchedPaths: [],
+    };
+  }
+
+  const rawFilePath = inputObj
+    ? firstStringField(inputObj, ["file_path", "filePath", "path", "Path", "notebook_path", "notebookPath"])
+    : null;
+
+  if (WRITE_FILE_TOOLS.has(lower)) {
+    const scoped = rawFilePath ? scopePathToCwd(rawFilePath, cwd) : null;
+    return {
+      kind: "file_change",
+      tool,
+      target: redactAndClip(scoped?.display ?? null, OBSERVED_SESSION_BRIEF_LIMITS.targetChars),
+      touchedPaths: scoped?.withinCwd ? [{ path: scoped.withinCwd, state: "modified" }] : [],
+    };
+  }
+
+  if (READ_FILE_TOOLS.has(lower)) {
+    const scoped = rawFilePath ? scopePathToCwd(rawFilePath, cwd) : null;
+    const pattern = inputObj
+      ? firstStringField(inputObj, ["pattern", "Pattern", "query", "Query", "q", "regex", "search"])
+      : null;
+    const targetCandidate = pattern && (lower === "grep" || lower === "glob" || lower === "search")
+      ? scoped?.display
+        ? `${pattern} (${scoped.display})`
+        : pattern
+      : scoped?.display ?? pattern;
+    return {
+      kind: "tool_call",
+      tool,
+      target: redactAndClip(targetCandidate, OBSERVED_SESSION_BRIEF_LIMITS.targetChars),
+      touchedPaths: scoped?.withinCwd ? [{ path: scoped.withinCwd, state: "read" }] : [],
+    };
+  }
+
+  // Generic tool call: extract only safe descriptor keys, NEVER file content or diff bodies.
+  const safeSubject = rawFilePath
+    ? scopePathToCwd(rawFilePath, cwd).display
+    : inputObj
+      ? firstStringField(inputObj, [
+          "pattern",
+          "query",
+          "url",
+          "uri",
+          "Uri",
+          "description",
+          "Description",
+          "title",
+          "name",
+          "action",
+          "Action",
+          "ref",
+          "project",
+          "ToolName",
+        ])
+      : null;
+
+  return {
+    kind: "tool_call",
+    tool,
+    target: redactAndClip(safeSubject, OBSERVED_SESSION_BRIEF_LIMITS.targetChars),
+    touchedPaths: [],
+  };
+}
+
+function extractQuestionPrompt(rawInput: unknown): string {
+  const parsed = parseMaybeJsonObject(rawInput);
+  if (!isRecord(parsed)) return "Question awaiting answer";
+  const questions = Array.isArray(parsed.questions) ? parsed.questions : [];
+  const first = questions.find(isRecord);
+  const q = (first && firstStringField(first, ["question", "header", "prompt"]))
+    ?? firstStringField(parsed, ["question", "prompt", "message", "description"]);
+  return q ?? "Question awaiting answer";
+}
+
+function extractHeaderExitCode(rawResultContent: unknown): number | null {
+  let text = "";
+  if (typeof rawResultContent === "string") {
+    text = rawResultContent.slice(0, 512);
+  } else if (isRecord(rawResultContent)) {
+    if (typeof rawResultContent.exit_code === "number" && Number.isFinite(rawResultContent.exit_code)) {
+      return rawResultContent.exit_code;
+    }
+    if (typeof rawResultContent.exitCode === "number" && Number.isFinite(rawResultContent.exitCode)) {
+      return rawResultContent.exitCode;
+    }
+    const candidate = firstStringField(rawResultContent, ["output", "content", "text"]);
+    if (candidate) text = candidate.slice(0, 512);
+  } else if (Array.isArray(rawResultContent) && rawResultContent.length > 0) {
+    const first = rawResultContent[0];
+    if (typeof first === "string") text = first.slice(0, 512);
+    else if (isRecord(first) && typeof first.text === "string") text = first.text.slice(0, 512);
+  }
+  if (!text) return null;
+  const match = /(?:process exited with code|command exited with code|exit code:?)\s*(-?\d+)/iu.exec(text);
+  if (!match) return null;
+  const parsed = Number.parseInt(match[1]!, 10);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+type ParsedJsonLine = {
+  record: Record<string, unknown>;
+  ts: number | null;
+};
+
+function parseJsonLines(text: string): ParsedJsonLine[] {
+  const out: ParsedJsonLine[] = [];
+  for (const rawLine of text.split(/\r?\n/u)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (!isRecord(parsed)) continue;
+      const payload = isRecord(parsed.payload) ? parsed.payload : null;
+      out.push({ record: parsed, ts: extractRecordTimestamp(parsed, payload) });
+    } catch {
+      // Skip incomplete/corrupt lines (e.g. an active writer mid-flush at EOF).
+    }
+  }
+  return out;
+}
+
+function recordTouchMapAdd(
+  files: Map<string, ObservedSessionMaterialFile>,
+  path: string,
+  state: ObservedSessionMaterialFile["state"],
+  at: number | null,
+): void {
+  const existing = files.get(path);
+  if (existing) {
+    existing.touches += 1;
+    if (state === "modified" && existing.state === "read") {
+      existing.state = "modified";
+    }
+    if (at !== null) {
+      existing.lastTouchedAt = Math.max(existing.lastTouchedAt ?? 0, at);
+    }
+    return;
+  }
+  files.set(path, {
+    path,
+    state,
+    touches: 1,
+    lastTouchedAt: at,
+  });
+}
+
+type ProjectedTranscript = {
+  cwd: string | null;
+  goal: string | null;
+  latestIntent: string | null;
+  recentActions: ObservedSessionActionSummary[];
+  touchedFiles: ObservedSessionMaterialFile[];
+  activity: ObservedSessionActivity;
+  blockers: string[];
+};
+
+function verifyObservedIdentity(
+  lines: readonly ParsedJsonLine[],
+  identity: ObservedSessionIdentity,
+  isSubagentTranscript: boolean,
+): { firstCwd: string | null } {
+  const ids = new Set<string>();
+  let firstCwd: string | null = null;
+  for (const { record } of lines) {
+    let candidateId: unknown;
+    if (identity.harness === "claude") {
+      candidateId = record.session_id ?? record.sessionId;
+    } else if (identity.harness === "codex" && record.type === "session_meta") {
+      candidateId = isRecord(record.payload) ? record.payload.id : undefined;
+    } else if (identity.harness === "pi" && record.type === "session") {
+      candidateId = record.id;
+    }
+    if (typeof candidateId === "string" && candidateId.trim()) {
+      ids.add(candidateId.trim());
+    }
+    if (!firstCwd) {
+      const context = identity.harness === "codex" && (record.type === "session_meta" || record.type === "turn_context")
+        ? (isRecord(record.payload) ? record.payload : null)
+        : record;
+      if (typeof context?.cwd === "string" && isAbsolute(context.cwd.trim())) {
+        firstCwd = resolve(context.cwd.trim());
+      }
+    }
+  }
+  if (!isSubagentTranscript && ids.size > 0 && !ids.has(identity.nativeSessionId)) {
+    throw new SessionBriefError("session_brief_identity_mismatch", 409);
+  }
+  return { firstCwd };
+}
+
+function extractHeadGoalAndTouches(
+  headLines: readonly ParsedJsonLine[],
+  harness: string,
+  cwd: string | null,
+  includeTouches: boolean,
+  touchedMap: Map<string, ObservedSessionMaterialFile>,
+): string | null {
+  let goal: string | null = null;
+  const openHeadTools = new Map<string, TrackedAction>();
+  let seq = 0;
+
+  for (const { record, ts } of headLines) {
+    if (harness === "claude") {
+      const type = typeof record.type === "string" ? record.type : "";
+      if (type === "user") {
+        const message = isRecord(record.message) ? record.message : null;
+        const content = message?.content ?? record.content;
+        const toolResults = Array.isArray(content)
+          ? content.filter((entry): entry is Record<string, unknown> => isRecord(entry) && entry.type === "tool_result")
+          : [];
+        if (includeTouches) {
+          for (const tr of toolResults) {
+            const id = firstStringField(tr, ["tool_use_id", "id"]);
+            const tracked = id ? openHeadTools.get(id) : undefined;
+            if (tracked && tr.is_error !== true) {
+              for (const touch of tracked.touchedPaths) {
+                recordTouchMapAdd(touchedMap, touch.path, touch.state, ts ?? tracked.at);
+              }
+            }
+            if (id) openHeadTools.delete(id);
+          }
+        }
+        if (Array.isArray(content) && content.length > 0 && toolResults.length === content.length) {
+          continue;
+        }
+        if (!goal && record.isMeta !== true) {
+          const rawText = extractContentText(content, new Set(["text", "input_text"]));
+          if (rawText) {
+            const classified = classifyClaudeCodePrompt(rawText, { meta: record.isMeta === true });
+            if (!classified.harnessOnly) {
+              const paste = classified.parts.find((part) => part.kind === "paste");
+              const candidate = classified.words.trim() || (paste?.kind === "paste" ? paste.text.trim() : "");
+              if (candidate) goal = candidate;
+            }
+          }
+        }
+      } else if (includeTouches && type === "assistant") {
+        const message = isRecord(record.message) ? record.message : null;
+        const content = message?.content ?? record.content;
+        if (Array.isArray(content)) {
+          for (const part of content) {
+            if (!isRecord(part) || part.type !== "tool_use") continue;
+            const id = firstStringField(part, ["id", "tool_use_id"]) ?? `head:${++seq}`;
+            const name = firstStringField(part, ["name", "tool_name"]) ?? "tool";
+            openHeadTools.set(id, { ...classifyToolAction(name, part.input, cwd), id, status: "running", at: ts });
+          }
+        }
+      } else if (includeTouches && type === "tool_use") {
+        const id = firstStringField(record, ["tool_use_id", "id"]) ?? `head:${++seq}`;
+        const name = firstStringField(record, ["tool_name", "name"]) ?? "tool";
+        openHeadTools.set(id, { ...classifyToolAction(name, record.input, cwd), id, status: "running", at: ts });
+      } else if (includeTouches && type === "tool_result") {
+        const id = firstStringField(record, ["tool_use_id", "id"]);
+        const tracked = id ? openHeadTools.get(id) : undefined;
+        if (tracked && record.is_error !== true) {
+          for (const touch of tracked.touchedPaths) {
+            recordTouchMapAdd(touchedMap, touch.path, touch.state, ts ?? tracked.at);
+          }
+        }
+        if (id) openHeadTools.delete(id);
+      }
+    } else if (harness === "codex") {
+      const type = typeof record.type === "string" ? record.type : "";
+      const payload = isRecord(record.payload) ? record.payload : null;
+      if (!payload) continue;
+      if (!goal && type === "response_item" && payload.type === "message" && payload.role === "user") {
+        const rawText = extractContentText(payload.content, new Set(["input_text", "text"]));
+        const words = rawText ? classifyCodexPrompt(rawText).words.trim() : "";
+        if (words) goal = words;
+      } else if (!goal && type === "event_msg" && payload.type === "user_message" && typeof payload.message === "string") {
+        const words = classifyCodexPrompt(payload.message).words.trim();
+        if (words) goal = words;
+      } else if (includeTouches && type === "response_item" && (payload.type === "function_call" || payload.type === "custom_tool_call")) {
+        const id = firstStringField(payload, ["call_id", "id"]) ?? `head:${++seq}`;
+        const name = firstStringField(payload, ["name"]) ?? "tool";
+        openHeadTools.set(id, {
+          ...classifyToolAction(name, payload.arguments ?? payload.input, cwd),
+          id,
+          status: "running",
+          at: ts,
+        });
+      } else if (includeTouches && type === "response_item" && (payload.type === "function_call_output" || payload.type === "custom_tool_call_output")) {
+        const id = firstStringField(payload, ["call_id"]);
+        const tracked = id ? openHeadTools.get(id) : undefined;
+        const exitCode = extractHeaderExitCode(payload.output);
+        if (tracked && (exitCode === null || exitCode === 0)) {
+          for (const touch of tracked.touchedPaths) {
+            recordTouchMapAdd(touchedMap, touch.path, touch.state, ts ?? tracked.at);
+          }
+        }
+        if (id) openHeadTools.delete(id);
+      }
+    } else if (harness === "pi") {
+      if (record.type === "message" && isRecord(record.message)) {
+        const msg = record.message;
+        if (!goal && msg.role === "user") {
+          const text = extractContentText(msg.content, new Set(["text", "input_text"]));
+          if (text) goal = text;
+        } else if (includeTouches && msg.role === "assistant" && Array.isArray(msg.content)) {
+          for (const part of msg.content) {
+            if (!isRecord(part) || part.type !== "toolCall") continue;
+            const id = firstStringField(part, ["id"]) ?? `head:${++seq}`;
+            const name = firstStringField(part, ["name"]) ?? "tool";
+            openHeadTools.set(id, {
+              ...classifyToolAction(name, part.arguments ?? part.input, cwd),
+              id,
+              status: "running",
+              at: ts,
+            });
+          }
+        } else if (includeTouches && msg.role === "toolResult") {
+          const id = firstStringField(msg, ["toolCallId"]);
+          const tracked = id ? openHeadTools.get(id) : undefined;
+          if (tracked && msg.isError !== true && msg.is_error !== true) {
+            for (const touch of tracked.touchedPaths) {
+              recordTouchMapAdd(touchedMap, touch.path, touch.state, ts ?? tracked.at);
+            }
+          }
+          if (id) openHeadTools.delete(id);
+        }
+      }
+    } else if (harness === "antigravity") {
+      if (!goal && record.type === "USER_INPUT" && record.source === "USER_EXPLICIT" && typeof record.content === "string") {
+        const request = /<USER_REQUEST>([\s\S]*?)(?:<\/USER_REQUEST>|<ADDITIONAL_METADATA>|$)/u.exec(record.content);
+        const text = (request?.[1] ?? record.content.split("<ADDITIONAL_METADATA>", 1)[0] ?? "").trim();
+        if (text) goal = text;
+      }
+    }
+
+    if (goal && !includeTouches) break;
+  }
+
+  return redactAndClip(goal, OBSERVED_SESSION_BRIEF_LIMITS.goalChars);
+}
+
+function projectTranscriptBrief(input: {
+  identity: ObservedSessionIdentity;
+  transcript: DiscoveredTranscript;
+  window: BoundedTranscriptWindow;
+   fallbackCwd: string | null;
+  nowMs: number;
+}): ProjectedTranscript {
+  const { identity, transcript, window, fallbackCwd, nowMs } = input;
+  const headLines = parseJsonLines(window.headText);
+  const tailLines = window.headTailTruncated ? parseJsonLines(window.tailText) : headLines;
+  const isSubagent = Boolean(transcript.subagentId);
+
+  const headIdentity = verifyObservedIdentity(headLines, identity, isSubagent);
+  const tailIdentity = window.headTailTruncated
+    ? verifyObservedIdentity(tailLines, identity, isSubagent)
+    : headIdentity;
+
+  const cwd = fallbackCwd ?? headIdentity.firstCwd ?? tailIdentity.firstCwd ?? null;
+  const touchedMap = new Map<string, ObservedSessionMaterialFile>();
+  const goal = extractHeadGoalAndTouches(
+    headLines,
+    identity.harness,
+    cwd,
+    window.headTailTruncated,
+    touchedMap,
+  );
+
+  const actions: TrackedAction[] = [];
+  const openActions = new Map<string, TrackedAction>();
+  const openQuestions = new Map<string, TrackedQuestion>();
+  const streamTextByIndex = new Map<number, string>();
+  let latestIntentRaw: string | null = null;
+  let latestRecordAt: number | null = null;
+  let turnOpen = false;
+  let lastStepFailed = false;
+  let lastFatalErrorText: string | null = null;
+  let actionSeq = 0;
+
+  const pushAction = (id: string, name: string, rawInput: unknown, at: number | null): void => {
+    const lower = name.trim().toLowerCase();
+    if (QUESTION_TOOLS.has(lower)) {
+      openQuestions.set(id, {
+        id,
+        tool: redactAndClip(name, 64) ?? "AskUserQuestion",
+        question: extractQuestionPrompt(rawInput),
+        awaitingAnswer: true,
+      });
+      return;
+    }
+    const classified = classifyToolAction(name, rawInput, cwd);
+    const tracked: TrackedAction = {
+      ...classified,
+      id,
+      status: "running",
+      at,
+    };
+    actions.push(tracked);
+    openActions.set(id, tracked);
+  };
+
+  const resolveAction = (
+    id: string | null,
+    failed: boolean,
+    at: number | null,
+    exitCode: number | null = null,
+  ): void => {
+    if (!id) return;
+    const question = openQuestions.get(id);
+    if (question) {
+      question.awaitingAnswer = false;
+      openQuestions.delete(id);
+      lastStepFailed = failed;
+      return;
+    }
+    const tracked = openActions.get(id);
+    if (!tracked) return;
+    tracked.status = failed ? "failed" : "completed";
+    tracked.awaitingApproval = false;
+    tracked.exitCode = exitCode;
+    openActions.delete(id);
+    lastStepFailed = failed;
+    if (!failed) {
+      lastFatalErrorText = null;
+      for (const touch of tracked.touchedPaths) {
+        recordTouchMapAdd(touchedMap, touch.path, touch.state, at ?? tracked.at);
+      }
+    }
+  };
+
+  const startFreshTurn = (): void => {
+    // Starting a new operator turn supersedes stale open state from an earlier interrupted turn.
+    for (const stale of openActions.values()) {
+      if (stale.status === "running") stale.status = "completed";
+    }
+    openActions.clear();
+    openQuestions.clear();
+    streamTextByIndex.clear();
+    turnOpen = true;
+    lastStepFailed = false;
+    lastFatalErrorText = null;
+  };
+
+  for (const { record, ts } of tailLines) {
+    if (ts !== null) {
+      latestRecordAt = latestRecordAt === null ? ts : Math.max(latestRecordAt, ts);
+    }
+
+    if (identity.harness === "claude") {
+      const type = typeof record.type === "string" ? record.type : "";
+      if (type === "system") {
+        if (record.subtype === "turn_duration") {
+          turnOpen = false;
+        }
+      } else if (type === "user") {
+        const message = isRecord(record.message) ? record.message : null;
+        const content = message?.content ?? record.content;
+        const toolResults = Array.isArray(content)
+          ? content.filter((entry): entry is Record<string, unknown> => isRecord(entry) && entry.type === "tool_result")
+          : [];
+        for (const tr of toolResults) {
+          const id = firstStringField(tr, ["tool_use_id", "id"]);
+          const exitCode = extractHeaderExitCode(tr.content);
+          resolveAction(id, tr.is_error === true, ts, exitCode);
+        }
+        if (Array.isArray(content) && content.length > 0 && toolResults.length === content.length) {
+          turnOpen = true;
+          continue;
+        }
+        startFreshTurn();
+      } else if (type === "assistant") {
+        turnOpen = true;
+        const message = isRecord(record.message) ? record.message : null;
+        const content = message?.content ?? record.content;
+        if (typeof content === "string" && content.trim()) {
+          latestIntentRaw = content.trim();
+          lastStepFailed = false;
+          lastFatalErrorText = null;
+        } else if (Array.isArray(content)) {
+          const textParts: string[] = [];
+          for (const part of content) {
+            if (!isRecord(part)) continue;
+            if (part.type === "text" && typeof part.text === "string" && part.text.trim()) {
+              textParts.push(part.text.trim());
+            } else if (part.type === "tool_use") {
+              const id = firstStringField(part, ["id", "tool_use_id"]) ?? `act:${++actionSeq}`;
+              const name = firstStringField(part, ["name", "tool_name"]) ?? "tool";
+              pushAction(id, name, part.input, ts);
+            }
+          }
+          if (textParts.length > 0) {
+            latestIntentRaw = textParts.join("\n").trim();
+            lastStepFailed = false;
+            lastFatalErrorText = null;
+          }
+        }
+        const stopReason = (message && firstStringField(message, ["stop_reason"])) ?? firstStringField(record, ["stop_reason"]);
+        if (stopReason === "end_turn" || stopReason === "stop_sequence") {
+          turnOpen = false;
+        }
+      } else if (type === "tool_use") {
+        turnOpen = true;
+        const id = firstStringField(record, ["tool_use_id", "id"]) ?? `act:${++actionSeq}`;
+        const name = firstStringField(record, ["tool_name", "name"]) ?? "tool";
+        pushAction(id, name, record.input, ts);
+      } else if (type === "tool_result") {
+        turnOpen = true;
+        const id = firstStringField(record, ["tool_use_id", "id"]);
+        const exitCode = extractHeaderExitCode(record.content);
+        resolveAction(id, record.is_error === true, ts, exitCode);
+      } else if (type === "stream_event" && isRecord(record.event)) {
+        turnOpen = true;
+        const ev = record.event;
+        const evType = typeof ev.type === "string" ? ev.type : "";
+        if (evType === "message_start") {
+          streamTextByIndex.clear();
+        } else if (evType === "content_block_start" && isRecord(ev.content_block) && ev.content_block.type === "text") {
+          const idx = typeof ev.index === "number" ? ev.index : 0;
+          const initial = typeof ev.content_block.text === "string" ? ev.content_block.text : "";
+          streamTextByIndex.set(idx, initial);
+          if (initial.trim()) latestIntentRaw = initial.trim();
+        } else if (evType === "content_block_delta" && isRecord(ev.delta) && ev.delta.type === "text_delta") {
+          const idx = typeof ev.index === "number" ? ev.index : 0;
+          const next = (streamTextByIndex.get(idx) ?? "") + (typeof ev.delta.text === "string" ? ev.delta.text : "");
+          streamTextByIndex.set(idx, next);
+          if (next.trim()) {
+            latestIntentRaw = next.trim();
+            lastStepFailed = false;
+          }
+        } else if (evType === "message_delta" && isRecord(ev.delta) && ev.delta.stop_reason === "end_turn") {
+          turnOpen = false;
+        }
+      } else if (type === "result") {
+        turnOpen = false;
+        openQuestions.clear();
+        if (record.is_error === true || record.subtype === "error") {
+          lastStepFailed = true;
+          const errText = firstStringField(record, ["error", "message"]) ?? "Turn failed";
+          lastFatalErrorText = errText;
+        } else {
+          lastStepFailed = false;
+          lastFatalErrorText = null;
+        }
+      } else if (type === "error") {
+        turnOpen = false;
+        lastStepFailed = true;
+        const errObj = isRecord(record.error) ? record.error : null;
+        lastFatalErrorText = (errObj && firstStringField(errObj, ["message"]))
+          ?? firstStringField(record, ["message"])
+          ?? "Session error";
+      }
+    } else if (identity.harness === "codex") {
+      const type = typeof record.type === "string" ? record.type : "";
+      const payload = isRecord(record.payload) ? record.payload : null;
+      if (!payload) continue;
+      if (type === "event_msg") {
+        const evType = typeof payload.type === "string" ? payload.type : "";
+        if (evType === "task_started") {
+          startFreshTurn();
+        } else if (evType === "user_message") {
+          startFreshTurn();
+        } else if (evType === "agent_message" && typeof payload.message === "string") {
+          const cleaned = stripCodexHostDirectives(payload.message);
+          if (cleaned) {
+            latestIntentRaw = cleaned;
+            lastStepFailed = false;
+            lastFatalErrorText = null;
+          }
+          if (payload.phase === "final" || payload.phase === "final_answer") {
+            turnOpen = false;
+          }
+        } else if (evType === "exec_approval_request" || evType === "apply_patch_approval_request") {
+          const callId = firstStringField(payload, ["call_id", "id"]) ?? `approval:${++actionSeq}`;
+          const existing = openActions.get(callId);
+          const desc = firstStringField(payload, ["reason", "message"]);
+          if (existing) {
+            existing.awaitingApproval = true;
+            existing.approvalDescription = desc;
+          } else {
+            const toolName = evType === "apply_patch_approval_request" ? "apply_patch" : "exec_command";
+            pushAction(callId, toolName, payload, ts);
+            const created = openActions.get(callId);
+            if (created) {
+              created.awaitingApproval = true;
+              created.approvalDescription = desc;
+            }
+          }
+        } else if (evType === "request_user_input") {
+          const callId = firstStringField(payload, ["call_id", "id"]) ?? `q:${++actionSeq}`;
+          openQuestions.set(callId, {
+            id: callId,
+            tool: "request_user_input",
+            question: extractQuestionPrompt(payload),
+            awaitingAnswer: true,
+          });
+        } else if (evType === "patch_apply_end") {
+          const callId = firstStringField(payload, ["call_id"]);
+          resolveAction(callId, payload.success === false, ts);
+        } else if (evType === "task_complete" || evType === "turn_aborted") {
+          turnOpen = false;
+          openQuestions.clear();
+          if (evType === "task_complete") {
+            lastStepFailed = false;
+            lastFatalErrorText = null;
+          }
+        } else if (evType === "error") {
+          turnOpen = false;
+          lastStepFailed = true;
+          lastFatalErrorText = firstStringField(payload, ["message"]) ?? "Session error";
+        }
+      } else if (type === "response_item") {
+        const itemType = typeof payload.type === "string" ? payload.type : "";
+        if (itemType === "message") {
+          if (payload.role === "user") {
+            startFreshTurn();
+          } else if (payload.role === "assistant") {
+            const rawText = extractContentText(payload.content, new Set(["output_text", "text"]));
+            const cleaned = rawText ? stripCodexHostDirectives(rawText) : "";
+            if (cleaned) {
+              latestIntentRaw = cleaned;
+              lastStepFailed = false;
+              lastFatalErrorText = null;
+            }
+            if (payload.phase === "final" || payload.phase === "final_answer") {
+              turnOpen = false;
+            } else {
+              turnOpen = true;
+            }
+          }
+        } else if (itemType === "function_call" || itemType === "custom_tool_call") {
+          turnOpen = true;
+          const id = firstStringField(payload, ["call_id", "id"]) ?? `act:${++actionSeq}`;
+          const name = firstStringField(payload, ["name"]) ?? "tool";
+          pushAction(id, name, payload.arguments ?? payload.input, ts);
+        } else if (itemType === "function_call_output" || itemType === "custom_tool_call_output") {
+          turnOpen = true;
+          const id = firstStringField(payload, ["call_id"]);
+          const exitCode = extractHeaderExitCode(payload.output);
+          const failed = payload.is_error === true || (exitCode !== null && exitCode !== 0);
+          resolveAction(id, failed, ts, exitCode);
+        } else if (itemType === "web_search_call") {
+          const failed = payload.status === "failed";
+          const queryObj = isRecord(payload.action) ? payload.action : null;
+          const query = queryObj ? firstStringField(queryObj, ["query", "pattern", "url"]) : null;
+          actions.push({
+            id: `web:${++actionSeq}`,
+            kind: "tool_call",
+            tool: "web_search",
+            target: redactAndClip(query, OBSERVED_SESSION_BRIEF_LIMITS.targetChars),
+            status: failed ? "failed" : "completed",
+            at: ts,
+            touchedPaths: [],
+          });
+          lastStepFailed = failed;
+        }
+      }
+    } else if (identity.harness === "pi") {
+      if (record.type === "message" && isRecord(record.message)) {
+        const msg = record.message;
+        if (msg.role === "user") {
+          startFreshTurn();
+        } else if (msg.role === "assistant") {
+          const content = Array.isArray(msg.content) ? msg.content : [];
+          const textParts: string[] = [];
+          let sawToolCall = false;
+          for (const part of content) {
+            if (!isRecord(part)) continue;
+            if ((part.type === "text" || part.type === "output_text") && typeof part.text === "string" && part.text.trim()) {
+              textParts.push(part.text.trim());
+            } else if (part.type === "toolCall") {
+              sawToolCall = true;
+              const id = firstStringField(part, ["id"]) ?? `act:${++actionSeq}`;
+              const name = firstStringField(part, ["name"]) ?? "tool";
+              pushAction(id, name, part.arguments ?? part.input, ts);
+            }
+          }
+          if (textParts.length > 0) {
+            latestIntentRaw = textParts.join("\n").trim();
+            lastStepFailed = false;
+            lastFatalErrorText = null;
+          }
+          if (msg.stopReason === "error") {
+            turnOpen = false;
+            lastStepFailed = true;
+            lastFatalErrorText = firstStringField(msg, ["errorMessage", "error"]) ?? "Turn failed";
+          } else {
+            turnOpen = sawToolCall || msg.stopReason === "toolUse";
+          }
+        } else if (msg.role === "toolResult") {
+          turnOpen = true;
+          const id = firstStringField(msg, ["toolCallId"]);
+          const failed = msg.isError === true || msg.is_error === true;
+          resolveAction(id, failed, ts);
+        }
+      }
+    } else if (identity.harness === "antigravity") {
+      const stepIndex = typeof record.step_index === "number" && Number.isSafeInteger(record.step_index)
+        ? record.step_index
+        : null;
+      if (record.type === "USER_INPUT" && record.source === "USER_EXPLICIT") {
+        startFreshTurn();
+      } else if (record.type === "PLANNER_RESPONSE") {
+        if (typeof record.content === "string" && record.content.trim()) {
+          latestIntentRaw = record.content.trim();
+          lastStepFailed = false;
+          lastFatalErrorText = null;
+        }
+        const calls = Array.isArray(record.tool_calls) ? record.tool_calls : [];
+        if (calls.length > 0 && stepIndex !== null) {
+          turnOpen = true;
+          for (const [offset, call] of calls.entries()) {
+            if (!isRecord(call) || typeof call.name !== "string") continue;
+            const callKey = `ag:${stepIndex + offset + 1}`;
+            pushAction(callKey, call.name, call.args, ts);
+          }
+        } else {
+          turnOpen = false;
+        }
+      } else if (record.type === "GENERIC" && record.source === "MODEL" && stepIndex !== null) {
+        const callKey = `ag:${stepIndex}`;
+        const exitCode = extractHeaderExitCode(record.content);
+        const failed = record.status === "ERROR" || (exitCode !== null && exitCode !== 0);
+        resolveAction(callKey, failed, ts, exitCode);
+        turnOpen = true;
+      }
+    }
+  }
+
+  const totalParsedLines = headLines.length + (window.headTailTruncated ? tailLines.length : 0);
+  const lastActivityAt = latestRecordAt
+    ?? (transcript.lastEventAt && Number.isFinite(transcript.lastEventAt) ? Math.round(transcript.lastEventAt) : null)
+    ?? (totalParsedLines > 0 && window.mtimeMs > 0 ? Math.round(window.mtimeMs) : null);
+  const ageSeconds = lastActivityAt !== null
+    ? Math.max(0, Math.floor((nowMs - lastActivityAt) / 1_000))
+    : null;
+
+  const blockers: string[] = [];
+  const pushBlocker = (raw: string | null | undefined): void => {
+    if (blockers.length >= OBSERVED_SESSION_BRIEF_LIMITS.blockers) return;
+    const formatted = redactAndClip(raw, OBSERVED_SESSION_BRIEF_LIMITS.blockerChars);
+    if (formatted && !blockers.includes(formatted)) {
+      blockers.push(formatted);
+    }
+  };
+
+  const pendingApprovalActions = [...openActions.values()].filter((action) => action.awaitingApproval);
+  const pendingQuestions = [...openQuestions.values()].filter((q) => q.awaitingAnswer);
+  const externalAsk = transcript.attention?.kind === "ask" || transcript.status === "waiting";
+
+  for (const q of pendingQuestions) {
+    pushBlocker(`Awaiting answer (${q.tool}): ${q.question}`);
+  }
+  for (const act of pendingApprovalActions) {
+    const detail = act.approvalDescription ?? act.target;
+    pushBlocker(`Awaiting approval for ${act.tool}${detail ? `: ${detail}` : ""}`);
+  }
+  if (externalAsk && pendingQuestions.length === 0 && pendingApprovalActions.length === 0) {
+    const pending = transcript.attention?.pending;
+    if (pending) {
+      pushBlocker(`Awaiting approval for ${pending.tool}${pending.subject ? `: ${pending.subject}` : ""}`);
+    } else {
+      pushBlocker(transcript.waitingFor ?? transcript.attention?.reason ?? "Waiting for operator approval");
+    }
+  }
+
+  const runningActions = [...openActions.values()].filter((act) => !act.awaitingApproval);
+  const newestOpenAction = runningActions.at(-1) ?? null;
+  const openActionFresh = newestOpenAction !== null
+    && (lastActivityAt === null || (nowMs - lastActivityAt) < SESSION_BRIEF_OPEN_ACTION_WINDOW_MS);
+
+  let state: ObservedSessionActivityState;
+  let activeTool: string | null = null;
+
+  if (totalParsedLines === 0 && !externalAsk) {
+    state = "unknown";
+  } else if (pendingQuestions.length > 0 || pendingApprovalActions.length > 0 || externalAsk) {
+    state = "waiting_for_approval";
+    activeTool = pendingApprovalActions.at(-1)?.tool
+      ?? pendingQuestions.at(-1)?.tool
+      ?? (transcript.attention?.pending?.tool ? redactAndClip(transcript.attention.pending.tool, 64) : null)
+      ?? newestOpenAction?.tool
+      ?? null;
+  } else if (openActionFresh) {
+    state = "working";
+    activeTool = newestOpenAction.tool;
+  } else if (lastFatalErrorText !== null || lastStepFailed) {
+    state = "errored";
+    if (lastFatalErrorText) {
+      pushBlocker(lastFatalErrorText);
+    }
+    const lastFailedAction = [...actions].reverse().find((act) => act.status === "failed");
+    if (lastFailedAction) {
+      const exitSuffix = lastFailedAction.exitCode != null ? ` (exit ${lastFailedAction.exitCode})` : "";
+      const targetSuffix = lastFailedAction.target ? `: ${lastFailedAction.target}` : "";
+      pushBlocker(`Failed ${lastFailedAction.tool}${exitSuffix}${targetSuffix}`);
+    }
+  } else if (turnOpen && lastActivityAt !== null && (nowMs - lastActivityAt) < SESSION_BRIEF_ACTIVE_WINDOW_MS) {
+    state = "working";
+  } else {
+    state = "idle";
+  }
+
+  // Also surface recent failed actions as blockers when the latest action in the turn failed.
+  if (state !== "errored") {
+    const trailingAction = actions.at(-1);
+    if (trailingAction?.status === "failed") {
+      const exitSuffix = trailingAction.exitCode != null ? ` (exit ${trailingAction.exitCode})` : "";
+      const targetSuffix = trailingAction.target ? `: ${trailingAction.target}` : "";
+      pushBlocker(`Failed ${trailingAction.tool}${exitSuffix}${targetSuffix}`);
+    }
+  }
+
+  const recentActions: ObservedSessionActionSummary[] = actions
+    .slice(-OBSERVED_SESSION_BRIEF_LIMITS.recentActions)
+    .map((act) => ({
+      kind: act.kind,
+      tool: act.tool,
+      target: act.target,
+      status: act.status,
+      at: act.at,
+    }));
+
+  const touchedFiles = [...touchedMap.values()]
+    .sort((a, b) => {
+      if (b.touches !== a.touches) return b.touches - a.touches;
+      const stateRank = (b.state === "modified" ? 1 : 0) - (a.state === "modified" ? 1 : 0);
+      if (stateRank !== 0) return stateRank;
+      const timeDiff = (b.lastTouchedAt ?? 0) - (a.lastTouchedAt ?? 0);
+      if (timeDiff !== 0) return timeDiff;
+      return a.path.localeCompare(b.path);
+    })
+    .slice(0, OBSERVED_SESSION_BRIEF_LIMITS.touchedFiles);
+
+  return {
+    cwd,
+    goal,
+    latestIntent: redactAndClip(latestIntentRaw, OBSERVED_SESSION_BRIEF_LIMITS.intentChars),
+    recentActions,
+    touchedFiles,
+    activity: {
+      state,
+      lastActivityAt,
+      ageSeconds,
+      activeTool,
+    },
+    blockers,
+  };
+}
+
+function resolveBriefSession(inventory: ObservedSessionInventory, url: URL): ObservedSessionRead {
+  const ref = url.searchParams.get("ref");
+  const nodeId = url.searchParams.get("nodeId");
+  const harness = url.searchParams.get("harness");
+  const nativeSessionId = url.searchParams.get("nativeSessionId");
+
+  if (ref === null) {
+    return selectObservedSession(inventory, url);
+  }
+  if (nativeSessionId !== null) {
+    throw new ObservedSessionReadError(400, "mixed_session_selector");
+  }
+  if (!validParam(ref) || (nodeId !== null && !validParam(nodeId)) || (harness !== null && !validParam(harness))) {
+    throw new ObservedSessionReadError(400, "invalid_session_selector");
+  }
+  if (inventory.availability === "not_scanned" || inventory.availability === "unavailable") {
+    throw new ObservedSessionReadError(503, "session_inventory_unavailable");
+  }
+
+  const normalizedHarness = harness !== null ? observedHarness(harness) : null;
+  const matchedRows: ObservedSessionRead[] = [];
+  const candidates: Array<{ kind: string; id?: string; identity: ObservedSessionIdentity }> = [];
+
+  for (const row of inventory.sessions) {
+    if (nodeId !== null && row.identity.nodeId !== nodeId) continue;
+    if (normalizedHarness !== null && row.identity.harness !== normalizedHarness) continue;
+    const matchesNative = row.identity.nativeSessionId === ref;
+    const matchingLink = row.links.find((link) => link.id === ref);
+    if (!matchesNative && !matchingLink) continue;
+    matchedRows.push(row);
+    if (candidates.length < 128) {
+      candidates.push(
+        matchesNative
+          ? { kind: "observed_session", identity: row.identity }
+          : { ...matchingLink!, identity: row.identity },
+      );
+    }
+  }
+
+  if (matchedRows.length > 1) {
+    throw new ObservedSessionReadError(409, "ambiguous_session_ref", candidates, matchedRows.length > 128);
+  }
+  if (matchedRows.length === 0) {
+    const complete = inventory.availability === "available" && !inventory.coverage.truncated;
+    throw new ObservedSessionReadError(
+      complete ? 404 : 503,
+      complete ? "session_not_observed" : "session_inventory_unavailable",
+    );
+  }
+
+  const target = matchedRows[0]!;
+  const exactUrl = new URL("http://local/v1/observed-sessions/brief");
+  exactUrl.searchParams.set("nodeId", target.identity.nodeId);
+  exactUrl.searchParams.set("harness", target.identity.harness);
+  exactUrl.searchParams.set("nativeSessionId", target.identity.nativeSessionId);
+  return selectObservedSession(inventory, exactUrl);
+}
+
+function findUniqueTranscriptForRow(
+  transcripts: readonly DiscoveredTranscript[],
+  row: ObservedSessionRead,
+): DiscoveredTranscript {
+  const matches = transcripts
+    .slice(0, 2_000)
+    .filter(
+      (transcript) =>
+        observedHarness(transcript.source) === row.identity.harness
+        && transcript.sessionId === row.identity.nativeSessionId,
+    );
+  const distinctPaths = [...new Set(matches.map((entry) => entry.transcriptPath))];
+  if (distinctPaths.length !== 1 || !matches[0]) {
+    throw new SessionBriefError("session_brief_identity_unverified", 409);
+  }
+  return matches[0];
+}
+
+/** Deterministic, read-only Live Session Brief (`GET /v1/observed-sessions/brief`). */
+export function createSessionBriefRead(deps: SessionBriefReadDeps) {
+  let active = 0;
+  const readWorkspace = deps.readWorkspaceFootprint ?? readWorkspaceFootprint;
+  const clock = deps.now ?? Date.now;
+
+  return async (url: URL): Promise<{ status: number; body: unknown }> => {
+    if (active >= MAX_CONCURRENT_BRIEF_READS) {
+      return { status: 503, body: { error: "session_brief_busy", retryable: true } };
+    }
+    active += 1;
+    try {
+      for (const key of url.searchParams.keys()) {
+        if (
+          !["nodeId", "harness", "nativeSessionId", "ref"].includes(key)
+          || url.searchParams.getAll(key).length !== 1
+        ) {
+          throw new ObservedSessionReadError(400, "invalid_session_query");
+        }
+      }
+
+      const cached = (deps.readCache ?? getCachedTailDiscovery)();
+      const built = buildObservedSessionInventory({ ...deps, readCache: () => cached }, 2_000);
+      const inventory = deps.nameSessions ? deps.nameSessions(built) : built;
+      const row = resolveBriefSession(inventory, url);
+      const transcript = findUniqueTranscriptForRow(cached.transcripts, row);
+
+      const nowMs = clock();
+      const window = await readBoundedTranscriptWindow(transcript.transcriptPath);
+      const projected = projectTranscriptBrief({
+        identity: row.identity,
+        transcript,
+        window,
+        fallbackCwd: row.cwd,
+        nowMs,
+      });
+      const workspace = await readWorkspace(projected.cwd);
+
+      const body: ObservedSessionBrief = {
+        schema: OBSERVED_SESSION_BRIEF_SCHEMA,
+        identity: row.identity,
+        links: row.links,
+        title: redactAndClip(row.title, OBSERVED_SESSION_BRIEF_LIMITS.intentChars),
+        cwd: projected.cwd,
+        activity: projected.activity,
+        workspace,
+        goal: projected.goal,
+        latestIntent: projected.latestIntent,
+        recentActions: projected.recentActions,
+        touchedFiles: projected.touchedFiles,
+        blockers: projected.blockers,
+        coverage: {
+          transcriptBytes: window.transcriptBytes,
+          headTailTruncated: window.headTailTruncated,
+          gitAvailable: workspace.available,
+          redacted: true,
+          scannedAt: nowMs,
+        },
+      };
+      return { status: 200, body };
+    } catch (error) {
+      if (error instanceof ObservedSessionReadError) {
+        return {
+          status: error.status,
+          body: {
+            error: error.code,
+            ...(error.candidates.length
+              ? { candidates: error.candidates, candidatesTruncated: error.candidatesTruncated }
+              : {}),
+          },
+        };
+      }
+      if (error instanceof SessionBriefError) {
+        return { status: error.status, body: { error: error.code } };
+      }
+      return { status: 503, body: { error: "session_brief_source_unavailable" } };
+    } finally {
+      active -= 1;
+    }
+  };
+}
+
+function isWithinOrEqualPath(candidate: string, root: string): boolean {
+  const rel = relative(root, candidate);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+function matchesProjectFilter(
+  projectFilter: string,
+  cwd: string | null,
+  workspace: ObservedSessionWorkspaceFootprint,
+  transcriptProject: string | undefined,
+): boolean {
+  const trimmed = projectFilter.trim();
+  if (!trimmed) return true;
+
+  if (isAbsolute(trimmed)) {
+    const target = resolve(trimmed);
+    const resolvedCwd = cwd && isAbsolute(cwd) ? resolve(cwd) : null;
+    if (resolvedCwd && (isWithinOrEqualPath(resolvedCwd, target) || isWithinOrEqualPath(target, resolvedCwd))) {
+      return true;
+    }
+    if (workspace.repoRoot && (isWithinOrEqualPath(workspace.repoRoot, target) || isWithinOrEqualPath(target, workspace.repoRoot))) {
+      return true;
+    }
+    return false;
+  }
+
+  const normalized = trimmed.replace(/^\/+|\/+$/gu, "");
+  if (workspace.repoName === normalized) return true;
+  if (cwd && basename(cwd) === normalized) return true;
+  if (transcriptProject === normalized) return true;
+  if (normalized.includes("/") && cwd && isAbsolute(cwd)) {
+    return resolve(cwd).endsWith(`${sep}${normalized.split("/").join(sep)}`);
+  }
+  return false;
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const runWorker = async (): Promise<void> => {
+    for (;;) {
+      const index = cursor++;
+      if (index >= items.length) return;
+      results[index] = await worker(items[index]!);
+    }
+  };
+  const count = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(Array.from({ length: count }, () => runWorker()));
+  return results;
+}
+
+function isRadarActiveState(state: ObservedSessionActivityState): boolean {
+  return state === "working" || state === "waiting_for_approval";
+}
+
+/** Deterministic, read-only Fleet Session Radar (`GET /v1/observed-sessions/radar`). */
+export function createSessionRadarRead(deps: SessionBriefReadDeps) {
+  let active = 0;
+  const readWorkspace = deps.readWorkspaceFootprint ?? readWorkspaceFootprint;
+  const clock = deps.now ?? Date.now;
+
+  return async (url: URL): Promise<{ status: number; body: unknown }> => {
+    if (active >= MAX_CONCURRENT_RADAR_READS) {
+      return { status: 503, body: { error: "session_radar_busy", retryable: true } };
+    }
+    active += 1;
+    try {
+      for (const key of url.searchParams.keys()) {
+        if (
+          !["limit", "project", "activeOnly", "maxAgeSeconds", "all"].includes(key)
+          || url.searchParams.getAll(key).length !== 1
+        ) {
+          throw new ObservedSessionReadError(400, "invalid_session_query");
+        }
+      }
+
+      const rawLimit = url.searchParams.get("limit");
+      const limit = rawLimit === null ? RADAR_DEFAULT_LIMIT : Number(rawLimit);
+      if (!Number.isInteger(limit) || limit < 1 || limit > RADAR_MAX_LIMIT) {
+        throw new ObservedSessionReadError(400, "invalid_session_limit");
+      }
+
+      const rawProject = url.searchParams.get("project");
+      if (rawProject !== null && !validParam(rawProject, 4096)) {
+        throw new ObservedSessionReadError(400, "invalid_session_query");
+      }
+
+      const rawActiveOnly = url.searchParams.get("activeOnly");
+      if (rawActiveOnly !== null && !["1", "true", "0", "false"].includes(rawActiveOnly)) {
+        throw new ObservedSessionReadError(400, "invalid_session_query");
+      }
+      const activeOnly = rawActiveOnly === "1" || rawActiveOnly === "true";
+
+      const rawAll = url.searchParams.get("all");
+      if (rawAll !== null && !["1", "true", "0", "false"].includes(rawAll)) {
+        throw new ObservedSessionReadError(400, "invalid_session_query");
+      }
+      const includeAll = rawAll === "1" || rawAll === "true";
+
+      const rawMaxAgeSeconds = url.searchParams.get("maxAgeSeconds");
+      let explicitMaxAgeSeconds: number | null = null;
+      if (rawMaxAgeSeconds !== null) {
+        const parsedAge = Number(rawMaxAgeSeconds);
+        if (!Number.isInteger(parsedAge) || parsedAge < 1 || parsedAge > RADAR_MAX_AGE_SECONDS_CAP) {
+          throw new ObservedSessionReadError(400, "invalid_session_query");
+        }
+        explicitMaxAgeSeconds = parsedAge;
+      }
+      if (includeAll && explicitMaxAgeSeconds !== null) {
+        throw new ObservedSessionReadError(400, "invalid_session_query");
+      }
+      const effectiveMaxAgeSeconds = includeAll
+        ? null
+        : (explicitMaxAgeSeconds ?? RADAR_DEFAULT_MAX_AGE_SECONDS);
+
+      const cached = (deps.readCache ?? getCachedTailDiscovery)();
+      const built = buildObservedSessionInventory({ ...deps, readCache: () => cached }, 2_000);
+      const inventory = deps.nameSessions ? deps.nameSessions(built) : built;
+
+      const liveProcessKeys = new Set<string>();
+      for (const proc of cached.processes ?? []) {
+        if (!proc.nativeSessionId || !proc.source) continue;
+        liveProcessKeys.add(
+          observedSessionKey({
+            nodeId: deps.nodeId,
+            harness: observedHarness(proc.source),
+            nativeSessionId: proc.nativeSessionId,
+          }),
+        );
+      }
+
+      const transcriptByKey = new Map<string, DiscoveredTranscript>();
+      for (const transcript of cached.transcripts.slice(0, 2_000)) {
+        if (!transcript.sessionId || !transcript.source) continue;
+        const key = observedSessionKey({
+          nodeId: deps.nodeId,
+          harness: observedHarness(transcript.source),
+          nativeSessionId: transcript.sessionId,
+        });
+        if (!transcriptByKey.has(key)) {
+          transcriptByKey.set(key, transcript);
+        }
+      }
+
+      const candidatesOrdered = [...inventory.sessions].sort((a, b) => {
+        const ta = transcriptByKey.get(observedSessionKey(a.identity))?.mtimeMs ?? 0;
+        const tb = transcriptByKey.get(observedSessionKey(b.identity))?.mtimeMs ?? 0;
+        if (tb !== ta) return tb - ta;
+        return observedSessionKey(a.identity).localeCompare(observedSessionKey(b.identity));
+      });
+      const candidateTruncated = candidatesOrdered.length > RADAR_MAX_CANDIDATE_SCANS;
+      const candidates = candidatesOrdered.slice(0, RADAR_MAX_CANDIDATE_SCANS);
+
+      const nowMs = clock();
+      const workspaceMemo = new Map<string, Promise<ObservedSessionWorkspaceFootprint>>();
+      const memoizedWorkspace = (cwd: string | null): Promise<ObservedSessionWorkspaceFootprint> => {
+        if (!cwd || !isAbsolute(cwd)) return readWorkspace(cwd);
+        const key = resolve(cwd);
+        let promise = workspaceMemo.get(key);
+        if (!promise) {
+          promise = readWorkspace(key);
+          workspaceMemo.set(key, promise);
+        }
+        return promise;
+      };
+
+      const enriched = await mapWithConcurrency(candidates, RADAR_SCAN_CONCURRENCY, async (row) => {
+        const transcript = transcriptByKey.get(observedSessionKey(row.identity));
+        let cwd = row.cwd;
+        let activity: ObservedSessionActivity = {
+          state: "unknown",
+          lastActivityAt: null,
+          ageSeconds: null,
+          activeTool: null,
+        };
+        let goal: string | null = null;
+        let latestIntent: string | null = null;
+        let hasBlocker = false;
+
+        if (transcript && !row.identityConflict && row.availability === "available") {
+          try {
+            const window = await readBoundedTranscriptWindow(transcript.transcriptPath);
+            const projected = projectTranscriptBrief({
+              identity: row.identity,
+              transcript,
+              window,
+              fallbackCwd: row.cwd,
+              nowMs,
+            });
+            cwd = projected.cwd;
+            activity = projected.activity;
+            goal = projected.goal;
+            latestIntent = projected.latestIntent;
+            hasBlocker = projected.blockers.length > 0 || projected.activity.state === "waiting_for_approval";
+          } catch {
+            // Unreadable or replaced transcript degrades to unknown activity without failing the fleet radar.
+          }
+        }
+
+        const workspace = await memoizedWorkspace(cwd);
+        if (rawProject !== null && !matchesProjectFilter(rawProject, cwd, workspace, transcript?.project)) {
+          return null;
+        }
+        if (activeOnly && !isRadarActiveState(activity.state)) {
+          return null;
+        }
+        if (
+          effectiveMaxAgeSeconds !== null
+          && !isRadarActiveState(activity.state)
+          && !liveProcessKeys.has(observedSessionKey(row.identity))
+          && (activity.ageSeconds === null || activity.ageSeconds > effectiveMaxAgeSeconds)
+        ) {
+          return null;
+        }
+
+        const redactedTitle = redactAndClip(row.title, OBSERVED_SESSION_BRIEF_LIMITS.headlineChars);
+        const headline = redactAndClip(
+          latestIntent ?? goal ?? redactedTitle,
+          OBSERVED_SESSION_BRIEF_LIMITS.headlineChars,
+        );
+
+        const radarRow: ObservedSessionRadarRow = {
+          identity: row.identity,
+          links: row.links,
+          title: redactedTitle,
+          cwd,
+          repoName: workspace.repoName,
+          branch: workspace.branch,
+          activity,
+          headline,
+          changedFileCount: workspace.changedCount,
+          hasBlocker,
+        };
+        return radarRow;
+      });
+
+      const matched = enriched
+        .filter((entry): entry is ObservedSessionRadarRow => entry !== null)
+        .sort((a, b) => {
+          const activeA = isRadarActiveState(a.activity.state) ? 0 : 1;
+          const activeB = isRadarActiveState(b.activity.state) ? 0 : 1;
+          if (activeA !== activeB) return activeA - activeB;
+          const timeA = a.activity.lastActivityAt ?? -1;
+          const timeB = b.activity.lastActivityAt ?? -1;
+          if (timeB !== timeA) return timeB - timeA;
+          return observedSessionKey(a.identity).localeCompare(observedSessionKey(b.identity));
+        });
+
+      const body: ObservedSessionRadar = {
+        schema: OBSERVED_SESSION_RADAR_SCHEMA,
+        nodeId: deps.nodeId,
+        scannedAt: inventory.scannedAt,
+        availability: inventory.availability,
+        totalMatched: matched.length,
+        truncated: inventory.coverage.truncated || candidateTruncated || matched.length > limit,
+        sessions: matched.slice(0, limit),
+      };
+      return { status: 200, body };
+    } catch (error) {
+      if (error instanceof ObservedSessionReadError) {
+        return { status: error.status, body: { error: error.code } };
+      }
+      return { status: 503, body: { error: "session_inventory_unavailable" } };
+    } finally {
+      active -= 1;
+    }
+  };
+}

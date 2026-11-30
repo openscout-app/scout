@@ -26,7 +26,7 @@ fork, and working-directory checks before making changes.
 
 The core has no web app. The Mac, iOS, Android, and web apps are separate
 clients. Host-side pairing is `@openscout/pairing` in `packages/pairing`. It is
-an internal workspace package bundled into the CLI, not a separate npm install.
+published to npm, and the CLI bundles it.
 
 ## Main Paths
 

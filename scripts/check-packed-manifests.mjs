@@ -49,7 +49,7 @@ export const SCOUT_INSTALL_DEPENDENCIES = Object.freeze({
   "ws": "^8.18.3",
 });
 export const PUBLISHED_WORKSPACE_PACKAGES = Object.freeze([
-  "@openscout/protocol", "@openscout/scout",
+  "@openscout/protocol", "@openscout/agent-sessions", "@openscout/runtime", "@openscout/pairing", "@openscout/scout",
 ]);
 
 /** Audit the manifest extracted from the tarball, after workspace normalization. */
@@ -63,7 +63,7 @@ export function findPublishDependencyFailures(pkg) {
   for (const [name, range] of Object.entries(deps)) {
     if (!Object.hasOwn(SCOUT_INSTALL_DEPENDENCIES, name)) {
       const unpublished = name.startsWith("@openscout/") && !PUBLISHED_WORKSPACE_PACKAGES.includes(name)
-        ? "; workspace package is outside the publish set (protocol, cli)" : "";
+        ? "; workspace package is outside the publish set (protocol, agent-sessions, runtime, pairing, cli)" : "";
       failures.push(`unreviewed dependencies.${name}=${range}${unpublished}`);
     } else if (range !== SCOUT_INSTALL_DEPENDENCIES[name]) {
       failures.push(`dependencies.${name}=${range}; reviewed range is ${SCOUT_INSTALL_DEPENDENCIES[name]}`);

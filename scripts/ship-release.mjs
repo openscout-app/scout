@@ -23,6 +23,9 @@ const CANONICAL_GITHUB_REPOSITORY = "openscout-app/scout";
 
 const PUBLIC_PACKAGES = [
   { dir: "packages/protocol", name: "@openscout/protocol" },
+  { dir: "packages/agent-sessions", name: "@openscout/agent-sessions" },
+  { dir: "packages/runtime", name: "@openscout/runtime" },
+  { dir: "packages/pairing", name: "@openscout/pairing" },
   { dir: "packages/cli", name: "@openscout/scout" },
 ];
 

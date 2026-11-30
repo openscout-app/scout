@@ -240,6 +240,9 @@ export function createBrokerDaemonTestHarness() {
         OPENSCOUT_PROBES_SOCKET: join(controlHome, "missing-probes.sock"),
         OPENSCOUT_NODE_ID: derivedNodeId,
         OPENSCOUT_MESH_DISCOVERY_INTERVAL_MS: "0",
+        // Pacing waits for a still screen; the fake tmux has no screen to settle.
+        OPENSCOUT_TMUX_PACE_QUIET_MS: "0",
+        OPENSCOUT_TMUX_PACE_GAP_MS: "0",
         OPENSCOUT_RELAY_HUB: join(controlHome, "relay"),
         OPENSCOUT_SUPPORT_DIRECTORY: join(controlHome, "support"),
         // Arm the daemon's parent watcher (broker-daemon.ts) with the test runner's pid so a

@@ -5,7 +5,7 @@ import { homedir } from "node:os";
  * A project is a place, and its name comes from the folder it lives in — with
  * one guard: the folder must not BE you.
  *
- * A session that starts with no cwd boots in `$HOME`, and `basename("/Users/art")`
+ * A session that starts with no cwd boots in `$HOME`, and `basename("/Users/me")`
  * is a username, not a project. That name then travels the whole way down: it
  * becomes the agent's definition id (`art`), its instance id
  * (`art.arts-mac-mini-local`) and its display name ("Art") — and because a

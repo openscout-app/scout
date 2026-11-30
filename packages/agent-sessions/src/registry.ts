@@ -24,6 +24,7 @@ export interface SessionDecisionInput {
   version: number;
   decision: "approve" | "deny";
   reason?: string;
+  scope?: "once" | "always";
 }
 
 export type SessionRegistryErrorCode = "NOT_FOUND" | "CONFLICT" | "BAD_REQUEST";
@@ -206,7 +207,11 @@ export class SessionRegistry {
     // A thrown/uncertain delivery does not authorize replay of the same version.
     submitted.add(key);
     this.submittedDecisions.set(input.sessionId, submitted);
-    adapter.decide(input.turnId, input.blockId, input.decision, input.reason);
+    if (input.scope) {
+      adapter.decide(input.turnId, input.blockId, input.decision, input.reason, { scope: input.scope });
+    } else {
+      adapter.decide(input.turnId, input.blockId, input.decision, input.reason);
+    }
   }
 
   async closeSession(sessionId: string): Promise<void> {

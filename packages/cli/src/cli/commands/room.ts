@@ -1,10 +1,19 @@
 import {
   ROOMS_CONVENE_OPERATION,
   ROOMS_CONVENE_STATUS_OPERATION,
+  ROOMS_READ_OPERATION,
+  ROOMS_SAY_OPERATION,
   type RoomConveneRecord,
   type RoomsConveneOutput,
   type RoomsConveneStatusOutput,
+  type RoomsReadOutput,
+  type RoomsSayOutput,
 } from "@openscout/runtime/operations";
+import {
+  requestScoutBrokerJson,
+  ScoutBrokerHttpError,
+} from "@openscout/runtime/client";
+import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import {
@@ -15,11 +24,13 @@ import {
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/service.ts";
 
 export const ROOM_HELP = [
-  "Scout Room — create or attach to a room and summon tracked participants.",
+  "Scout Room — create or attach to a room, summon tracked participants, read, and reply.",
   "",
   "Usage:",
   "  scout room convene <title> --participant <target> [--participant <target> ...] [options]",
   "  scout room status [convene-id] [options]",
+  "  scout room read <room> [--limit 30] [--since <ms>]",
+  "  scout room say <room> <message> [--reply-to <message-id>] [--as <actor-id>]",
   "",
   "Venues:",
   "  --venue local         Host a room on this Scout node (uses publicOrigin, mesh/tailnet, or local web)",
@@ -31,7 +42,7 @@ export const ROOM_HELP = [
   "  session:<id>                             Summon an exact session",
   "  host:<host>:<project>[:<harness>[:<model>]]  Summon a remote host session",
   "",
-  "Run `scout room convene --help` or `scout room status --help` for generated flag details.",
+  "Run `scout room <subcommand> --help` for generated flag details.",
 ].join("\n");
 
 function formatConveneRecord(record: RoomConveneRecord, joinUrl?: string | null): string {
@@ -60,24 +71,37 @@ function formatConveneRecord(record: RoomConveneRecord, joinUrl?: string | null)
 }
 
 async function brokerOperationRequest<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(new URL(path, resolveScoutBrokerUrl()), {
-    ...init,
-    headers: {
-      ...(init?.body ? { "content-type": "application/json" } : {}),
-      ...(init?.headers ?? {}),
-    },
-    signal: AbortSignal.timeout(30_000),
-  });
-  const payload = await response.json().catch(() => ({})) as Record<string, unknown>;
-  if (!response.ok) {
-    const issues = Array.isArray(payload.issues)
-      ? ` (${(payload.issues as Array<{ path?: string; message?: string }>).map((i) => `${i.path || "input"}: ${i.message}`).join("; ")})`
-      : "";
-    throw new ScoutCliError(
-      String(payload.message ?? payload.detail ?? payload.error ?? `Broker returned HTTP ${response.status}`) + issues,
-    );
+  const baseUrl = resolveScoutBrokerUrl();
+  const method = (init?.method ?? "GET").toUpperCase() === "POST" ? "POST" : "GET";
+  let body: unknown = undefined;
+  if (typeof init?.body === "string" && init.body.length > 0) {
+    body = JSON.parse(init.body);
   }
-  return payload as T;
+  try {
+    return await requestScoutBrokerJson<T>(baseUrl, path, {
+      method,
+      ...(body !== undefined ? { body } : {}),
+      signal: AbortSignal.timeout(30_000),
+      socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl),
+    });
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError) {
+      let payload: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(error.body);
+        if (parsed && typeof parsed === "object") payload = parsed as Record<string, unknown>;
+      } catch {
+        // Non-JSON error body; fall back to HTTP status text.
+      }
+      const issues = Array.isArray(payload.issues)
+        ? ` (${(payload.issues as Array<{ path?: string; message?: string }>).map((i) => `${i.path || "input"}: ${i.message}`).join("; ")})`
+        : "";
+      throw new ScoutCliError(
+        String(payload.message ?? payload.detail ?? payload.error ?? `Broker returned HTTP ${error.status}`) + issues,
+      );
+    }
+    throw error;
+  }
 }
 
 export async function runRoomCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
@@ -121,6 +145,50 @@ export async function runRoomCommand(context: ScoutCommandContext, args: string[
         .map((item) => `${item.id}  ${item.state.padEnd(9)}  ${item.venue.padEnd(12)}  ${item.summary.joined}/${item.summary.total}  ${item.title}`)
         .join("\n");
     });
+    return;
+  }
+
+  if (subcommand === "read") {
+    const parsed = await parseOperationCliArgs(ROOMS_READ_OPERATION, rest);
+    if (parsed.help) {
+      context.output.writeText(renderOperationHelp(ROOMS_READ_OPERATION));
+      return;
+    }
+    const result = await invokeOperationViaBroker<RoomsReadOutput>(
+      ROOMS_READ_OPERATION,
+      parsed.input,
+      brokerOperationRequest,
+    );
+    context.output.writeValue(result, (value) => {
+      const header = `#${value.title ?? value.channelId} (${value.channelId}) — ${value.messages.length} message(s)`;
+      if (value.messages.length === 0) return `${header}\nNo messages yet.`;
+      const lines = [header, ""];
+      for (const msg of value.messages) {
+        const who = msg.actorName ?? msg.actorId;
+        const replyTag = msg.replyToMessageId ? ` ↳ ${msg.replyToMessageId}` : "";
+        lines.push(`${new Date(msg.createdAt).toISOString().slice(0, 16).replace("T", " ")}Z  ${who}  [${msg.id}]${replyTag}`);
+        lines.push(`  ${msg.body.replace(/\n/g, "\n  ")}`, "");
+      }
+      return lines.join("\n").trimEnd();
+    });
+    return;
+  }
+
+  if (subcommand === "say") {
+    const parsed = await parseOperationCliArgs(ROOMS_SAY_OPERATION, rest);
+    if (parsed.help) {
+      context.output.writeText(renderOperationHelp(ROOMS_SAY_OPERATION));
+      return;
+    }
+    const result = await invokeOperationViaBroker<RoomsSayOutput>(
+      ROOMS_SAY_OPERATION,
+      parsed.input,
+      brokerOperationRequest,
+    );
+    context.output.writeValue(
+      result,
+      (value) => `Posted ${value.messageId} in ${value.channelId} as ${value.actorId}.`,
+    );
     return;
   }
 

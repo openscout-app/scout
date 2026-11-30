@@ -79,6 +79,18 @@
       "import": "./dist/repo-watch/index.js",
       "default": "./dist/repo-watch/index.js"
     },
+    "./workspace-suggestions": {
+      "bun": "./src/workspace-suggestions/index.ts",
+      "types": "./dist/workspace-suggestions/index.d.ts",
+      "import": "./dist/workspace-suggestions/index.js",
+      "default": "./dist/workspace-suggestions/index.js"
+    },
+    "./observers": {
+      "bun": "./src/observers/index.ts",
+      "types": "./dist/observers/index.d.ts",
+      "import": "./dist/observers/index.js",
+      "default": "./dist/observers/index.js"
+    },
     "./setup": {
       "bun": "./src/facades/setup.ts",
       "types": "./dist/facades/setup.d.ts",

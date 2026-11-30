@@ -14,6 +14,7 @@ import {
   nodeIdentityPath,
   nodeKeyId,
   readStableNodeQualifier,
+  resolveNodeIdentitySupportDirectory,
   resolveStableLocalNodeId,
   signNodePayload,
   stripBonjourCollisionSuffix,
@@ -224,5 +225,38 @@ describe("node identity", () => {
     const stored = JSON.parse(readFileSync(join(dir, "node-identity.json"), "utf8"));
     expect(stored.publicKey).toBe(identity.publicKey);
     expect(Object.keys(stored).sort()).toEqual(["createdAt", "privateKey", "publicKey", "version"]);
+  });
+
+  test("prefers the live macOS Application Support identity when scoutd runs there without env override", () => {
+    const fakeHome = tempSupportDirectory();
+    const stateDir = join(fakeHome, ".openscout", "state");
+    const appSupportDir = join(fakeHome, "Library", "Application Support", "OpenScout");
+
+    // 1. Both directories have node-identity.json, but the live broker wrote .host-info to Application Support.
+    loadOrCreateNodeIdentity(stateDir);
+    loadOrCreateNodeIdentity(appSupportDir);
+    writeFileSync(join(appSupportDir, ".host-info"), JSON.stringify({ updatedAtMs: 2_000 }), "utf8");
+
+    expect(
+      resolveNodeIdentitySupportDirectory({ env: {}, platform: "darwin", home: fakeHome }),
+    ).toBe(appSupportDir);
+
+    // 2. Once ~/.openscout/state has a newer .host-info, it wins automatically.
+    writeFileSync(join(stateDir, ".host-info"), JSON.stringify({ updatedAtMs: 3_000 }), "utf8");
+    expect(
+      resolveNodeIdentitySupportDirectory({ env: {}, platform: "darwin", home: fakeHome }),
+    ).toBe(stateDir);
+
+    // 3. Explicit env overrides and non-darwin platforms always honor the standard state path.
+    expect(
+      resolveNodeIdentitySupportDirectory({
+        env: { OPENSCOUT_SUPPORT_DIRECTORY: stateDir },
+        platform: "darwin",
+        home: fakeHome,
+      }),
+    ).toBe(stateDir);
+    expect(
+      resolveNodeIdentitySupportDirectory({ env: {}, platform: "linux", home: fakeHome }),
+    ).toBe(stateDir);
   });
 });

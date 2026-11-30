@@ -57,6 +57,8 @@ export type AttentionNotificationItem = {
   blockId: string | null;
   risk: AgentNotificationRisk;
   createdAt: number;
+  /** A known failure cause (session-failure-cause); its fix is in `detail`. */
+  cause?: string | null;
 };
 
 const projectNameCache = new Map<string, string>();
@@ -201,7 +203,10 @@ function failedView(
       ? lastLines(block.message, 4)
       : [];
   const elapsed = turn ? formatElapsed((turn.endedAt ?? item.createdAt) - turn.startedAt) : undefined;
-  const error = item.description.trim() || item.title.trim();
+  // A known cause leads with what happened and the fix; the raw error stays in the excerpt.
+  const error = item.cause && item.detail?.trim()
+    ? `${item.title.trim()}. ${item.detail.trim()}`
+    : item.description.trim() || item.title.trim();
   return {
     view: "turn.failed",
     error,
@@ -238,7 +243,8 @@ function viewForAttention(
     case "failed_action":
     case "failed_turn":
     case "session_error":
-      return { view: failedView(item, turn, block), level: "passive" };
+      // A failure with a known fix rings: the operator can act on it from anywhere.
+      return { view: failedView(item, turn, block), level: item.cause ? "active" : "passive" };
     default:
       break;
   }

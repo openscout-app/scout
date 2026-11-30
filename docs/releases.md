@@ -52,8 +52,9 @@ is not public `openscout-app/scout` `main`.
 
 ## Publication ownership
 
-This public repository owns `@openscout/protocol` and `@openscout/scout`.
-Other workspaces share the source version but are not separately supported npm
+This public repository owns `@openscout/protocol`, `@openscout/agent-sessions`,
+`@openscout/runtime`, `@openscout/pairing` and `@openscout/scout`, published in
+that order at one version. Other workspaces share the source version but are not separately supported npm
 releases. Native macOS/iOS apps remain in the private product repository.
 
 Stable releases publish from the hosted `release-package-npm.yml` workflow, so
@@ -78,8 +79,8 @@ Scout keeps one shared version across npm packages and native apps. Sharing a
 version does not make them one publication: package publication and the
 downloadable installer have separate owners and separate release steps.
 
-- **Package publication** (this repository): `@openscout/protocol` and
-  `@openscout/scout` on npm, plus a GitHub release on `openscout-app/scout` that
+- **Package publication** (this repository): the five `@openscout` packages on
+  npm, plus a GitHub release on `openscout-app/scout` that
   carries the npm integrity `receipt.json` and, once `release-scout-tui.yml` has
   run, the `scout tui` archives.
 - **Latest downloadable installer** (private product): the signed macOS DMG,
@@ -688,7 +689,7 @@ signed artifacts, not npm OIDC provenance. Historical schema-1 receipts remain
 readable through their bound authority.
 
 Provide `NPM_TOKEN` or the local secret-store entry `OPENSCOUT_NPM_TOKEN` with
-permission to publish both packages and update their dist-tags. The script uses
+permission to publish every package in the set and update their dist-tags. The script uses
 a private temporary npm configuration and removes it on exit. Local publication
 explicitly disables npm provenance generation. It neither stores credentials in
 receipts nor falls back to hosted credentials. Signed build prerequisites still
@@ -728,18 +729,33 @@ read and mutation, including when the inherited login has a different scope regi
 Token authentication remains the default, and both local modes retain the same
 source, signing, artifact, receipt, staging, and promotion gates.
 
-Local publication uploads protocol and Scout under a version-specific staging
-tag, verifies both against retained candidates, and only then promotes the pair
-to `latest`. A fresh release must advance the current versions and begin with
-both package versions unused. A matching completed release is idempotent. A
-complete immutable pair may resume missing dist-tag promotion only with its
+Local publication uploads the package set under a version-specific staging
+tag, verifies each package against its retained candidate, and only then promotes
+the set to `latest`. A fresh release must advance the current versions and begin
+with every package version unused. A matching completed release is idempotent. A
+complete immutable set may resume missing dist-tag promotion only with its
 exact retained receipt. A retained bundle for the current HEAD marks a local
-release already in progress: finishing a pair that is already on npm does not
-need `--local-publish`, but uploading either package still does.
-The ordinary publisher still rejects a partial local pair. A protocol-first
-local interruption may use the explicit retained recovery command below. Changed
+release already in progress: finishing a set that is already on npm does not
+need `--local-publish`, but uploading any package still does.
+The ordinary publisher still rejects a partial local set. The retained recovery
+command below handles only releases whose source publishes protocol and Scout
+alone. A partial local five-package upload cannot be resumed: choose a fresh
+version. Changed
 artifacts, wrong source, missing receipt, foreign authority, and historical
 candidates remain forbidden.
+
+### The first release of a package
+
+npm trusted publishing is configured on a package that already exists, so hosted
+publication refuses a package npm has never seen, before it builds anything.
+Publish a minimal `0.0.1` placeholder of the new package by hand with
+`--access public`, then configure `release-package-npm.yml` with the `Production`
+environment as its trusted publisher. The configuration must allow `npm publish`;
+npm's default may allow only `npm stage publish`. Check that every other package
+in the set has the same publisher: one that is missing or stage-only stops the
+run partway. npm expires a configuration that has not published within two days,
+so do this just before the release. Hosted publication accepts packages whose
+`latest` versions differ and brings them to the release version.
 
 After registry verification succeeds, the command creates or verifies the final
 public GitHub release, without marking it Latest, and attaches `receipt.json`. Existing receipts are never
@@ -791,6 +807,10 @@ bun run ship -- <version> --phase promote --execute --yes --auth npm-login
 
 Promotion and retained-candidate finalization finish an upload that already
 happened, so they do not need `--local-publish`.
+
+The retained recovery and finalization commands below handle only sources that
+publish protocol and Scout alone. A five-package candidate can be promoted only
+while `main` is still at its source; once `main` moves, select a new version.
 
 Candidate mode establishes the ordinary `v<version>` tag at the reviewed public
 source, prepares the exact signed pair once, and publishes both under the existing
@@ -1017,34 +1037,35 @@ The hosted path uses npm trusted publishing/OIDC and these signing secrets:
 
 The workflow explicitly refuses `v0.2.90` and older. Dispatch
 `release-package-npm.yml` for an already-reviewed public `v0.2.91` or later tag
-and wait for it to verify both packages. Before its first npm mutation, the
-workflow builds and audits both exact tarballs, writes their durable receipt,
+and wait for it to verify every package. Before its first npm mutation, the
+workflow builds and audits the exact tarballs, writes their durable receipt,
 and uploads the complete candidate bundle as a run artifact. The candidate
 bundle and final receipt use distinct artifact names: the former is recovery
-state containing both immutable tarballs and their receipt, while the latter is
+state containing the immutable tarballs and their receipt, while the latter is
 publication evidence uploaded only after registry verification.
 
-GitHub OIDC publishes protocol first and Scout second, directly to `latest`; it
-never invokes `npm dist-tag`. That dependency-safe ordering gives consumers a
-valid protocol before the CLI that consumes it appears. npm may keep an accepted
+GitHub OIDC publishes protocol, agent-sessions, runtime, pairing and Scout in
+that order, directly to `latest`; it never invokes `npm dist-tag`. Each package
+appears after the ones it depends on. npm may keep an accepted
 upload in processing for several minutes, so the workflow waits for up to ten
 minutes per immutable upload before failing closed.
 
 Recovery is explicit and deliberately narrow. If a run stops after publishing
-only protocol, dispatch the same reviewed tag again with `recovery_run_id` set
+part of the set, dispatch the same reviewed tag again with `recovery_run_id` set
 to that failed workflow run. The new run downloads the prior run's exact
 candidate bundle before preparation. It first proves that the prior run used
 this exact workflow on `main` for the same release commit, ended unsuccessfully,
 and owns exactly one live artifact with the expected version-and-SHA name. It
-then verifies the receipt and both retained tarballs byte-for-byte, and may
-publish only the missing Scout tarball when the registry is the exact
-protocol-first prefix: protocol matches the retained SRI, public commit,
-repository, version, and `latest`, while Scout does not yet exist. A missing or
-foreign `recovery_run_id`, a rebuilt candidate, Scout-first state, a mismatched
-artifact, a different partial prefix, or a complete unpromoted set fails closed
-and requires a fresh version.
+then verifies the receipt and every retained tarball byte-for-byte, and publishes
+only the missing packages when those on npm are a prefix of the publication
+order: each matches the retained SRI, public commit, repository, version, and
+`latest`, and none after it exists. A missing or foreign `recovery_run_id`, a
+rebuilt candidate, a gap in the order, a mismatched artifact, or a complete
+unpromoted set fails closed and requires a fresh version. A package whose
+`latest` is only slow to appear can be retried. Recovery also requires `main` to
+be at the release commit, so hold merges until the run succeeds.
 
-After both packages match the retained candidates and reach `latest`, the
+After every package matches its retained candidate and reaches `latest`, the
 workflow performs a separate registry-verification pass and uploads the final
 integrity receipt. Attach that receipt to the GitHub release only after the
 package set succeeds. Do not weaken the signing gate or publish a GitHub release
@@ -1063,14 +1084,14 @@ is not promoted as a successful release.
 ## Hosted dev channel (dogfood prereleases)
 
 `release-package-npm.yml` also accepts `npm_tag=dev`, **only** with a reviewed
-`vX.Y.Z-dev.N` tag. `latest` still accepts only plain `vX.Y.Z`. Both public
+`vX.Y.Z-dev.N` tag. `latest` still accepts only plain `vX.Y.Z`. The public
 packages publish directly to `dev` using the same Production signing configuration
 without recording a stable Production deployment. They retain the same signing, OIDC, canonical main/SHA/reachability, retained candidate, integrity,
 and recovery gates. No dev command updates `latest` or invokes `npm dist-tag`.
 Local stable/candidate/promotion/recovery commands remain stable-only; do not
 use `bun run ship` for a dev release. The publisher rejects dev rollback and a
 dev version not newer than stable; it checks that stable tags remain unchanged
-within each run. Protocol-first recovery uses the selected `dev` tag and the
+within each run. Recovery uses the selected `dev` tag and the
 original failed run's exact bundle, not a rebuild.
 
 The existing `scout-release-0-3-3` through `scout-release-0-3-5` tags are **held
@@ -1193,7 +1214,7 @@ and live version together.
 Use `Verify Production Release` when an existing stable publication needs fresh
 production evidence, including a completed local publication with no hosted
 receipt. This is a read-only reconciliation, not a new publication. It requires
-an explicit stable version that is currently `latest` for both packages and a
+an explicit stable version that is currently `latest` for every package it published and a
 final public GitHub release carrying the original `receipt.json`.
 
 ```bash

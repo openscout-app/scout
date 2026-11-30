@@ -370,6 +370,7 @@ export type AcpPermissionToolCall = {
   rawInput?: unknown;
   locations?: unknown;
   offersAllowOnce: boolean;
+  offersAllowAlways?: boolean;
 };
 
 /** Action transitioned to awaiting_approval — client renders approve/deny UI. */

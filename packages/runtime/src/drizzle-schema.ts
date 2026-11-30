@@ -1330,6 +1330,26 @@ export const vercelBoardLeadsTable = sqliteTable("vercel_board_leads", {
   primaryKey({ columns: [table.connectionId, table.planId] }),
 ]);
 
+export const vercelBoardThreadSubscriptionsTable = sqliteTable("vercel_board_thread_subscriptions", {
+  connectionId: text("connection_id").notNull(),
+  channel: text("channel").notNull(),
+  threadRootId: text("thread_root_id").notNull(),
+  agentId: text("agent_id").notNull(),
+  subscribedAt: integer("subscribed_at").notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.connectionId, table.threadRootId, table.agentId] }),
+  index("idx_vercel_board_thread_subs_thread").on(table.connectionId, table.threadRootId),
+]);
+
+export const vercelBoardHandledMessagesTable = sqliteTable("vercel_board_handled_messages", {
+  connectionId: text("connection_id").notNull(),
+  agentId: text("agent_id").notNull(),
+  messageId: text("message_id").notNull(),
+  handledAt: integer("handled_at").notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.connectionId, table.agentId, table.messageId] }),
+]);
+
 export const vercelBoardOutboxTable = sqliteTable("vercel_board_outbox", {
   connectionId: text("connection_id").notNull(),
   clientId: text("client_id").notNull(),

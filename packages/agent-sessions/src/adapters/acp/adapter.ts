@@ -1,7 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { redactSecrets } from "../../secret-redaction.js";
@@ -18,6 +19,7 @@ import type {
   TurnStatus,
 } from "../../protocol/primitives.js";
 import { scoutUserSpawnEnvironment } from "../../scout-state-paths.js";
+import { antigravityLastStepIndex, antigravityTurnOutcome } from "../antigravity-acp/turn-outcome.js";
 
 type JsonRpcId = string | number | null;
 
@@ -128,13 +130,61 @@ type ActiveTurnState = {
   endedBlocks: Set<string>;
   toolBlocksByCallId: Map<string, string>;
   ended: boolean;
+  /** Antigravity: the response of the latest prompt that took over this turn. */
+  steer?: Promise<{ stopReason?: string; usage?: unknown }> | null;
 };
+
+type PromptResponse = { stopReason?: string; usage?: unknown };
+
+/** Antigravity's ACP server refuses older clients' features; 1.5.0 added steering. */
+const ANTIGRAVITY_MIN_VERSION = [1, 5, 1] as const;
+const ANTIGRAVITY_STEER_VERSION = [1, 5, 0] as const;
+/** A settled Antigravity turn stays open until it has been quiet this long. */
+const ANTIGRAVITY_SETTLE_QUIET_MS = 2_500;
+/** And never longer than this, so a command that never ends cannot hold a turn forever. */
+const ANTIGRAVITY_SETTLE_MAX_MS = 30 * 60_000;
+/** A turn that reports nothing for this long while nothing is open has stalled. */
+const ANTIGRAVITY_STALL_MS = 15 * 60_000;
+/** After session/cancel, wait this long for the prompt to answer "cancelled". */
+const ANTIGRAVITY_CANCEL_GRACE_MS = 10_000;
+/** Google credentials that would replace agy's cached sign-in. */
+const ANTIGRAVITY_STRIPPED_ENV = /^(GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_CLOUD_.*|CHROME_CRASHPAD_PIPE_NAME)$/;
+
+/** Parse "1.5.20", "v1.5.20" or "agy_acp_server_1.5.20". */
+export function parseAntigravityVersion(value: unknown): [number, number, number] | null {
+  if (typeof value !== "string") return null;
+  const match = /^(?:agy_acp_server_|v)?(\d+)\.(\d+)\.(\d+)/.exec(value.trim());
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
+}
+
+function versionAtLeast(version: readonly number[], minimum: readonly number[]): boolean {
+  for (let index = 0; index < minimum.length; index++) {
+    const left = version[index] ?? 0;
+    const right = minimum[index] ?? 0;
+    if (left !== right) return left > right;
+  }
+  return true;
+}
+
+/** The spawn environment for agy: no auto-update, no API keys that override the sign-in. */
+export function antigravitySpawnEnvironment(base: NodeJS.ProcessEnv, tmpDir: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(base)) {
+    if (!ANTIGRAVITY_STRIPPED_ENV.test(key)) env[key] = value;
+  }
+  env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
+  // Each agy launch unpacks about 1 GB into its temp directory. Give each
+  // process its own, and remove it when the process exits.
+  env.TMPDIR = tmpDir;
+  return env;
+}
 
 type PendingPermission = {
   requestId: JsonRpcId;
   turnId: string;
   blockId: string;
   allowOptionId: string | null;
+  allowAlwaysOptionId: string | null;
   rejectOptionId: string | null;
 };
 
@@ -540,6 +590,11 @@ export class AcpAdapter extends BaseAdapter {
   private readonly liveIncarnation = crypto.randomUUID();
   private liveRevision = 0;
   private attentionUnsafe = false;
+  /** Antigravity 1.5.0+ takes a prompt sent during a turn as a steer. */
+  private antigravitySteer = false;
+  private antigravityTmpDir: string | null = null;
+  private lastUpdateAt = 0;
+  private cancelTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(config: AdapterConfig) {
     super(config);
@@ -566,12 +621,29 @@ export class AcpAdapter extends BaseAdapter {
       || this.pendingCursorQuestions.size || this.pendingCursorPlans.size ? "unknown"
       : this.activeTurn ? "active" : this.queuedPrompts ? "unknown" : "idle",
       sessionId: this.currentSessionId ?? undefined, turnId: this.activeTurn?.turnId,
-      token: `${this.liveIncarnation}:${this.liveRevision}`, steer: false } as const;
+      token: `${this.liveIncarnation}:${this.liveRevision}`, steer: this.antigravitySteer } as const;
   }
 
   submitExisting(expected: { sessionId: string; token: string }, action: "revive" | "steer", text: string) {
     const observed = this.observeExisting();
-    if (action !== "revive" || observed.state !== "idle" || expected.sessionId !== observed.sessionId
+    if (action === "steer") {
+      const active = this.activeTurn;
+      if (!this.antigravitySteer || observed.state !== "active" || !active || active.ended
+        || expected.sessionId !== observed.sessionId || expected.token !== observed.token) {
+        return { accepted: false, evidence: "native_state_changed_or_unsupported" };
+      }
+      // agy answers the running prompt with end_turn at once and carries the
+      // rest of the turn on this prompt's response. Never cancel to steer:
+      // cancel kills agy's running commands and subagents.
+      this.liveRevision++;
+      active.steer = this.request<PromptResponse>("session/prompt", {
+        sessionId: this.currentSessionId,
+        prompt: promptToContent({ sessionId: this.session.id, text }, false),
+      }, this.acpOptions.promptTimeoutMs);
+      active.steer.catch(() => undefined);
+      return { accepted: true, evidence: "acp_steer_requested" };
+    }
+    if (observed.state !== "idle" || expected.sessionId !== observed.sessionId
       || expected.token !== observed.token) return { accepted: false, evidence: "native_state_changed_or_unsupported" };
     // runPrompt reserves the turn and writes session/prompt synchronously before its first await.
     // Never start/load an ACP session and never cancel+prompt to emulate steer.
@@ -585,10 +657,22 @@ export class AcpAdapter extends BaseAdapter {
     }
     this.cancelPendingPermissions();
     this.cancelCursorInteractions("Cursor interaction cancelled.");
+    if (this.type === "antigravity-acp" && this.activeTurn && !this.activeTurn.ended) {
+      // agy answers the prompt with "cancelled", and that ends the turn. Only
+      // if it never answers does the turn end here.
+      const turnId = this.activeTurn.turnId;
+      if (this.cancelTimer) clearTimeout(this.cancelTimer);
+      this.cancelTimer = setTimeout(() => {
+        this.cancelTimer = null;
+        if (this.activeTurn?.turnId === turnId) this.finishTurn("stopped");
+      }, ANTIGRAVITY_CANCEL_GRACE_MS);
+      this.cancelTimer.unref?.();
+      return;
+    }
     this.finishTurn("stopped");
   }
 
-  decide(turnId: string, blockId: string, decision: "approve" | "deny"): void {
+  decide(turnId: string, blockId: string, decision: "approve" | "deny", _reason?: string, options?: { scope?: "once" | "always" }): void {
     const key = this.permissionKey(turnId, blockId);
     const cursorPlan = this.pendingCursorPlans.get(key);
     if (cursorPlan) {
@@ -614,7 +698,9 @@ export class AcpAdapter extends BaseAdapter {
     }
 
     this.pendingPermissions.delete(key);
-    const selected = decision === "approve" ? pending.allowOptionId : pending.rejectOptionId;
+    const selected = decision === "approve"
+      ? (options?.scope === "always" && pending.allowAlwaysOptionId ? pending.allowAlwaysOptionId : pending.allowOptionId)
+      : pending.rejectOptionId;
     if (selected) {
       this.writeResult(pending.requestId, {
         outcome: {
@@ -692,7 +778,16 @@ export class AcpAdapter extends BaseAdapter {
       this.process.kill();
     }
     this.process = null;
+    if (this.cancelTimer) clearTimeout(this.cancelTimer);
+    this.cancelTimer = null;
+    this.removeAntigravityTmpDir();
     this.setStatus("closed");
+  }
+
+  private removeAntigravityTmpDir(): void {
+    const dir = this.antigravityTmpDir;
+    this.antigravityTmpDir = null;
+    if (dir) rmSync(dir, { recursive: true, force: true });
   }
 
   private async startProcess(): Promise<void> {
@@ -723,11 +818,25 @@ export class AcpAdapter extends BaseAdapter {
       throw failure;
     }
 
+    let baseEnv = scoutUserSpawnEnvironment(process.env);
+    if (this.type === "antigravity-acp") {
+      this.removeAntigravityTmpDir();
+      this.antigravityTmpDir = mkdtempSync(join(tmpdir(), "scout-agy-"));
+      baseEnv = antigravitySpawnEnvironment(baseEnv, this.antigravityTmpDir);
+    }
     const child = spawn(options.command, options.args, {
       cwd: options.cwd,
-      env: { ...scoutUserSpawnEnvironment(process.env), ...(this.config.env ?? {}) },
+      env: { ...baseEnv, ...(this.config.env ?? {}) },
       stdio: ["pipe", "pipe", "pipe"],
     });
+    const childTmpDir = this.antigravityTmpDir;
+    if (childTmpDir) {
+      // Remove only this process's directory: a later process has its own.
+      child.once("exit", () => {
+        rmSync(childTmpDir, { recursive: true, force: true });
+        if (this.antigravityTmpDir === childTmpDir) this.antigravityTmpDir = null;
+      });
+    }
 
     this.process = child;
     this.lineBuffer = "";
@@ -778,6 +887,17 @@ export class AcpAdapter extends BaseAdapter {
     }
 
     this.agentCapabilities = initialized.agentCapabilities ?? {};
+    if (this.type === "antigravity-acp") {
+      const version = parseAntigravityVersion(initialized.agentInfo?.version);
+      // An unknown version is not refused: only a known old one is.
+      if (version && !versionAtLeast(version, ANTIGRAVITY_MIN_VERSION)) {
+        throw new Error(
+          `Antigravity ${version.join(".")} is too old for Scout over ACP. `
+          + `Version ${ANTIGRAVITY_MIN_VERSION.join(".")} or later is required: run agy update.`,
+        );
+      }
+      this.antigravitySteer = version ? versionAtLeast(version, ANTIGRAVITY_STEER_VERSION) : false;
+    }
     this.updateProviderMeta({
       acpProtocolVersion: initialized.protocolVersion,
       agentInfo: initialized.agentInfo ?? null,
@@ -962,34 +1082,33 @@ export class AcpAdapter extends BaseAdapter {
       return;
     }
 
-    this.liveRevision++;
-    const turnId = crypto.randomUUID();
-    const turn: Turn = {
-      id: turnId,
-      sessionId: this.session.id,
-      status: "started",
-      startedAt: new Date().toISOString(),
-      blocks: [],
-    };
-    this.activeTurn = {
-      turnId,
-      blockIndex: 0,
-      textBlockId: null,
-      reasoningBlockId: null,
-      blocks: new Map(),
-      endedBlocks: new Set(),
-      toolBlocksByCallId: new Map(),
-      ended: false,
-    };
-
-    this.setStatus("active");
-    this.emit("event", { event: "turn:start", sessionId: this.session.id, turn });
+    const antigravity = this.type === "antigravity-acp";
+    // An Antigravity continuation turn (agy woke itself) ends when a new prompt starts.
+    if (antigravity && this.activeTurn && !this.activeTurn.ended) this.finishTurn("completed");
+    const active = this.beginTurn();
+    const turnId = active.turnId;
+    const stall = antigravity ? this.watchAntigravityStall(turnId) : null;
+    const nativeId = this.currentSessionId;
+    const stepsBefore = antigravity ? await antigravityLastStepIndex(nativeId) : null;
 
     try {
-      const response = await this.request<{ stopReason?: string; usage?: unknown }>("session/prompt", {
+      let response = await this.request<PromptResponse>("session/prompt", {
         sessionId: this.currentSessionId,
         prompt: promptToContent(prompt, this.agentCapabilities?.promptCapabilities?.image === true),
       }, this.acpOptions.promptTimeoutMs);
+      // A steer answers the running prompt with end_turn; the turn goes on
+      // under the steering prompt, so follow the chain to its last response.
+      // A steer can also arrive while a settled turn is held open.
+      do {
+        while (active.steer) {
+          const next = active.steer;
+          active.steer = null;
+          response = await next;
+        }
+        if (antigravity && response.stopReason === "end_turn") {
+          await this.settleAntigravityTurn(active);
+        }
+      } while (active.steer);
       // Agents may report token usage on the prompt result rather than as a
       // usage_update notification — OpenCode does. Without this the turn looks
       // like it consumed nothing at all.
@@ -1002,6 +1121,16 @@ export class AcpAdapter extends BaseAdapter {
         this.updateProviderMeta({ lastStopReason: response.stopReason });
       }
       this.attentionUnsafe = false;
+      // agy ends a failed turn with a plain end_turn; the failure is in its log.
+      if (stepsBefore !== null && response.stopReason === "end_turn" && !active.ended) {
+        const outcome = await antigravityTurnOutcome(nativeId, stepsBefore);
+        if (outcome.kind === "failed") {
+          this.updateProviderMeta({ lastFailureReason: outcome.reason });
+          this.emit("event", { event: "turn:error", sessionId: this.session.id, turnId, message: outcome.message });
+          this.finishTurn("failed");
+          return;
+        }
+      }
       this.finishTurn(mapTurnStatus(response.stopReason));
     } catch (error) {
       this.attentionUnsafe = true;
@@ -1013,6 +1142,9 @@ export class AcpAdapter extends BaseAdapter {
       });
       this.finishTurn("failed");
     } finally {
+      stall?.stop();
+      if (this.cancelTimer) clearTimeout(this.cancelTimer);
+      this.cancelTimer = null;
       if (this.activeTurn?.turnId === turnId) {
         this.activeTurn = null;
       }
@@ -1020,6 +1152,100 @@ export class AcpAdapter extends BaseAdapter {
         this.setStatus("idle");
       }
     }
+  }
+
+  private beginTurn(): ActiveTurnState {
+    this.liveRevision++;
+    this.lastUpdateAt = Date.now();
+    const turnId = crypto.randomUUID();
+    const turn: Turn = {
+      id: turnId,
+      sessionId: this.session.id,
+      status: "started",
+      startedAt: new Date().toISOString(),
+      blocks: [],
+    };
+    const active: ActiveTurnState = {
+      turnId,
+      blockIndex: 0,
+      textBlockId: null,
+      reasoningBlockId: null,
+      blocks: new Map(),
+      endedBlocks: new Set(),
+      toolBlocksByCallId: new Map(),
+      ended: false,
+    };
+    this.activeTurn = active;
+    this.setStatus("active");
+    this.emit("event", { event: "turn:start", sessionId: this.session.id, turn });
+    return active;
+  }
+
+  /** True while a permission or question in this turn waits for an answer. */
+  private antigravityTurnAsking(): boolean {
+    return this.pendingPermissions.size > 0 || this.pendingCursorQuestions.size > 0;
+  }
+
+  /** True while a tool, permission or question in this turn is still open. */
+  private antigravityTurnBusy(active: ActiveTurnState): boolean {
+    if (this.antigravityTurnAsking()) return true;
+    for (const blockId of active.toolBlocksByCallId.values()) {
+      if (!active.endedBlocks.has(blockId)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * A settled prompt is not a finished turn: agy can keep a background command
+   * running, or wake itself and keep working. Hold the turn while it asks the
+   * operator, then end it after a short quiet period. Work that arrives later
+   * opens a continuation turn, so an open tool block never pins this one.
+   */
+  private async settleAntigravityTurn(active: ActiveTurnState): Promise<void> {
+    const startedAt = Date.now();
+    while (this.activeTurn === active && !active.ended && Date.now() - startedAt < ANTIGRAVITY_SETTLE_MAX_MS) {
+      if (active.steer) return;
+      const quietFor = Date.now() - this.lastUpdateAt;
+      if (!this.antigravityTurnAsking() && quietFor >= ANTIGRAVITY_SETTLE_QUIET_MS) return;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(1_000, Math.max(250, ANTIGRAVITY_SETTLE_QUIET_MS - quietFor))));
+    }
+  }
+
+  /** Fail a turn that reports nothing for a long time while nothing is open. */
+  private watchAntigravityStall(turnId: string): { stop(): void } {
+    const timer = setInterval(() => {
+      const active = this.activeTurn;
+      if (!active || active.turnId !== turnId || active.ended) return;
+      if (this.antigravityTurnBusy(active) || Date.now() - this.lastUpdateAt < ANTIGRAVITY_STALL_MS) return;
+      this.emit("event", {
+        event: "turn:error",
+        sessionId: this.session.id,
+        turnId,
+        message: `Antigravity reported nothing for ${ANTIGRAVITY_STALL_MS / 60_000} minutes.`,
+      });
+      if (this.currentSessionId) this.notify("session/cancel", { sessionId: this.currentSessionId });
+      this.finishTurn("failed");
+    }, 30_000);
+    timer.unref?.();
+    return { stop: () => clearInterval(timer) };
+  }
+
+  /**
+   * agy woke itself (a background command finished, or a schedule fired) with
+   * no prompt open. Open a turn for that work instead of dropping it, and end
+   * it once it settles.
+   */
+  private openAntigravityContinuationTurn(): ActiveTurnState {
+    const active = this.beginTurn();
+    this.updateProviderMeta({ lastContinuationAt: Date.now() });
+    void (async () => {
+      await this.settleAntigravityTurn(active);
+      if (this.activeTurn !== active || active.ended) return;
+      this.finishTurn("completed");
+      this.activeTurn = null;
+      if (this.session.status !== "closed" && this.session.status !== "error") this.setStatus("idle");
+    })();
+    return active;
   }
 
   private handleStdoutChunk(chunk: string): void {
@@ -1131,6 +1357,12 @@ export class AcpAdapter extends BaseAdapter {
   }
 
   private handleSessionUpdate(update: AcpSessionUpdate): void {
+    if (this.type === "antigravity-acp") {
+      this.lastUpdateAt = Date.now();
+      const work = update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk"
+        || update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update" || update.sessionUpdate === "plan";
+      if (work && (!this.activeTurn || this.activeTurn.ended)) this.openAntigravityContinuationTurn();
+    }
     switch (update.sessionUpdate) {
       case "agent_message_chunk":
         this.appendContentText("text", update.content);
@@ -1343,6 +1575,11 @@ export class AcpAdapter extends BaseAdapter {
         : { outcome: { outcome: "cancelled" } });
       return;
     }
+    if (this.type === "antigravity-acp") {
+      this.lastUpdateAt = Date.now();
+      // agy asks during work it started on its own: open a turn rather than deny.
+      if (!this.activeTurn || this.activeTurn.ended) this.openAntigravityContinuationTurn();
+    }
     const active = this.activeTurn;
     if (!active) {
       this.writeResult(message.id, { outcome: { outcome: "cancelled" } });
@@ -1360,6 +1597,8 @@ export class AcpAdapter extends BaseAdapter {
     }
 
     const allowOptionId = this.permissionOption(options, "allow");
+    const allowAlwaysMatch = options.find((option) => stringValue(option.kind) === "allow_always");
+    const allowAlwaysOptionId = stringValue(allowAlwaysMatch?.optionId);
     const rejectOptionId = this.permissionOption(options, "reject");
     if (this.acpOptions.permissionMode === "auto_approve") {
       this.writeResult(message.id, allowOptionId
@@ -1382,6 +1621,7 @@ export class AcpAdapter extends BaseAdapter {
       turnId: active.turnId,
       blockId,
       allowOptionId,
+      allowAlwaysOptionId,
       rejectOptionId,
     });
 
@@ -1402,6 +1642,8 @@ export class AcpAdapter extends BaseAdapter {
           offersAllowOnce: allowOptionId !== null
             && options.filter(option => option.optionId === allowOptionId).length === 1
             && options.some(option => option.optionId === allowOptionId && option.kind === "allow_once"),
+          offersAllowAlways: allowAlwaysOptionId !== null
+            && options.filter(option => option.optionId === allowAlwaysOptionId).length === 1,
         },
       },
     });

@@ -1,8 +1,42 @@
 import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/client";
 import { resolveBrokerControlUrl } from "@openscout/runtime/config";
-import type { ObservedSessionIdentity, ObservedSessionMaterials } from "@openscout/protocol";
+import {
+  OBSERVED_SESSION_BRIEF_SCHEMA,
+  OBSERVED_SESSION_RADAR_SCHEMA,
+  type ObservedSessionBrief,
+  type ObservedSessionIdentity,
+  type ObservedSessionMaterials,
+  type ObservedSessionRadar,
+} from "@openscout/protocol";
 import type { ScoutCommandContext } from "./context.ts";
 import { ScoutCliError } from "./errors.ts";
+import {
+  findRemoteMachineForNodeId,
+  parseCanonicalSessionRef,
+  readObservedSessionBriefOnMachine,
+  readObservedSessionRadarOnMachine,
+} from "../lib/core/mesh/session-brief.ts";
+
+export type ReadObservedSessionRadarOptions = {
+  on?: string;
+  project?: string;
+  activeOnly?: boolean;
+  all?: boolean;
+  maxAgeSeconds?: number;
+  limit?: number;
+};
+
+export type ReadObservedSessionBriefOptions = {
+  on?: string;
+  ref?: string;
+  nodeId?: string;
+  harness?: string;
+  nativeSessionId?: string;
+};
+
+function isValidSelectorPart(value: string | undefined): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 1024 && !/[\x00-\x1f]/u.test(value);
+}
 
 /** Read the selected broker only. No web cookie, app startup, or local fallback. */
 export async function readScoutRuntimeJson<T>(context: Pick<ScoutCommandContext, "env">, path: string): Promise<T> {
@@ -51,4 +85,174 @@ export async function readObservedSessionMaterials(context: ScoutCommandContext,
   const result = await readScoutRuntimeJson<ObservedSessionMaterials>(context, `/v1/observed-sessions/materials?${params}`);
   if (result.schema !== "scout.session-materials/v1" || result.identity?.nodeId !== identity.nodeId || result.identity?.harness !== identity.harness || result.identity?.nativeSessionId !== identity.nativeSessionId) throw new ScoutCliError("session_materials_identity_mismatch");
   return result;
+}
+
+export function buildObservedSessionRadarQuery(opts: ReadObservedSessionRadarOptions = {}): URLSearchParams {
+  const params = new URLSearchParams();
+  if (opts.project !== undefined) {
+    const project = opts.project.trim();
+    if (!project || project.length > 4096 || /[\x00-\x1f]/u.test(project)) {
+      throw new ScoutCliError("invalid project filter");
+    }
+    params.set("project", project);
+  }
+  if (opts.activeOnly) {
+    params.set("activeOnly", "1");
+  }
+  if (opts.all && opts.maxAgeSeconds !== undefined) {
+    throw new ScoutCliError("invalid radar options: cannot combine all with maxAgeSeconds");
+  }
+  if (opts.all) {
+    params.set("all", "1");
+  } else if (opts.maxAgeSeconds !== undefined) {
+    if (!Number.isInteger(opts.maxAgeSeconds) || opts.maxAgeSeconds < 1 || opts.maxAgeSeconds > 365 * 86_400) {
+      throw new ScoutCliError("invalid maxAgeSeconds: expected an integer between 1 and 31536000");
+    }
+    params.set("maxAgeSeconds", String(opts.maxAgeSeconds));
+  }
+  if (opts.limit !== undefined) {
+    if (!Number.isInteger(opts.limit) || opts.limit < 1 || opts.limit > 100) {
+      throw new ScoutCliError("invalid limit: expected an integer between 1 and 100");
+    }
+    params.set("limit", String(opts.limit));
+  }
+  return params;
+}
+
+export async function readObservedSessionRadar(
+  context: Pick<ScoutCommandContext, "env">,
+  opts: ReadObservedSessionRadarOptions = {},
+): Promise<ObservedSessionRadar> {
+  const params = buildObservedSessionRadarQuery(opts);
+  const query = params.toString();
+  const readLocalRadar = async (): Promise<ObservedSessionRadar> => {
+    const result = await readScoutRuntimeJson<ObservedSessionRadar>(
+      context,
+      `/v1/observed-sessions/radar${query ? `?${query}` : ""}`,
+    );
+    if (result?.schema !== OBSERVED_SESSION_RADAR_SCHEMA || !Array.isArray(result.sessions)) {
+      throw new ScoutCliError("session_radar_invalid_response");
+    }
+    return result;
+  };
+  if (opts.on?.trim()) {
+    try {
+      return await readObservedSessionRadarOnMachine(opts.on.trim(), params, {
+        brokerUrl: context.env.OPENSCOUT_BROKER_URL?.trim() || undefined,
+        readLocalRadar,
+      });
+    } catch (error) {
+      if (error instanceof ScoutCliError) throw error;
+      throw new ScoutCliError(error instanceof Error ? error.message : String(error));
+    }
+  }
+  return readLocalRadar();
+}
+
+export function normalizeObservedSessionBriefOptions(
+  opts: ReadObservedSessionBriefOptions,
+): ReadObservedSessionBriefOptions {
+  if (opts.nativeSessionId !== undefined || !opts.ref) return opts;
+  const rawRef = opts.ref.startsWith("@") ? opts.ref.slice(1) : opts.ref;
+  const canonical = parseCanonicalSessionRef(rawRef);
+  if (!canonical) return opts;
+  if (opts.nodeId !== undefined && opts.nodeId !== canonical.nodeId) {
+    throw new ScoutCliError(`conflicting_session_node: ref targets ${canonical.nodeId}, --node specified ${opts.nodeId}`);
+  }
+  if (opts.harness !== undefined && opts.harness !== canonical.harness) {
+    throw new ScoutCliError(`conflicting_session_harness: ref targets ${canonical.harness}, --harness specified ${opts.harness}`);
+  }
+  return {
+    on: opts.on,
+    nodeId: canonical.nodeId,
+    harness: canonical.harness,
+    nativeSessionId: canonical.nativeSessionId,
+  };
+}
+
+export function buildObservedSessionBriefQuery(opts: ReadObservedSessionBriefOptions): URLSearchParams {
+  const normalized = normalizeObservedSessionBriefOptions(opts);
+  const rawRef = normalized.ref !== undefined ? (normalized.ref.startsWith("@") ? normalized.ref.slice(1) : normalized.ref) : undefined;
+  if (rawRef !== undefined && normalized.nativeSessionId !== undefined) {
+    throw new ScoutCliError("mixed_session_selector: pass either ref or nativeSessionId, not both");
+  }
+  if (normalized.nativeSessionId !== undefined) {
+    if (!isValidSelectorPart(normalized.nodeId) || !isValidSelectorPart(normalized.harness) || !isValidSelectorPart(normalized.nativeSessionId)) {
+      throw new ScoutCliError("invalid_session_selector: nativeSessionId requires valid nodeId and harness");
+    }
+    return new URLSearchParams({
+      nodeId: normalized.nodeId,
+      harness: normalized.harness,
+      nativeSessionId: normalized.nativeSessionId,
+    });
+  }
+  if (!isValidSelectorPart(rawRef)) {
+    throw new ScoutCliError("invalid_session_selector: provide ref or { nodeId, harness, nativeSessionId }");
+  }
+  const params = new URLSearchParams({ ref: rawRef });
+  if (normalized.nodeId !== undefined) {
+    if (!isValidSelectorPart(normalized.nodeId)) throw new ScoutCliError("invalid_session_selector: invalid nodeId");
+    params.set("nodeId", normalized.nodeId);
+  }
+  if (normalized.harness !== undefined) {
+    if (!isValidSelectorPart(normalized.harness)) throw new ScoutCliError("invalid_session_selector: invalid harness");
+    params.set("harness", normalized.harness);
+  }
+  return params;
+}
+
+export async function readObservedSessionBrief(
+  context: Pick<ScoutCommandContext, "env">,
+  opts: ReadObservedSessionBriefOptions,
+): Promise<ObservedSessionBrief> {
+  const normalized = normalizeObservedSessionBriefOptions(opts);
+  const params = buildObservedSessionBriefQuery(normalized);
+  const readLocalBrief = async (): Promise<ObservedSessionBrief> => {
+    const result = await readScoutRuntimeJson<ObservedSessionBrief>(
+      context,
+      `/v1/observed-sessions/brief?${params.toString()}`,
+    );
+    if (
+      result?.schema !== OBSERVED_SESSION_BRIEF_SCHEMA
+      || !result.identity?.nodeId
+      || !result.identity?.harness
+      || !result.identity?.nativeSessionId
+    ) {
+      throw new ScoutCliError("session_brief_invalid_response");
+    }
+    if (
+      normalized.nativeSessionId !== undefined
+      && (result.identity.nodeId !== normalized.nodeId || result.identity.nativeSessionId !== normalized.nativeSessionId)
+    ) {
+      throw new ScoutCliError("session_brief_identity_mismatch");
+    }
+    return result;
+  };
+  const brokerUrl = context.env.OPENSCOUT_BROKER_URL?.trim() || undefined;
+  let targetMachine = normalized.on?.trim() || undefined;
+  if (!targetMachine && normalized.nodeId) {
+    const remoteNode = await findRemoteMachineForNodeId(normalized.nodeId, { brokerUrl });
+    if (remoteNode) {
+      targetMachine = remoteNode.id;
+    }
+  }
+  if (targetMachine) {
+    try {
+      const result = await readObservedSessionBriefOnMachine(targetMachine, params, {
+        brokerUrl,
+        readLocalBrief,
+      });
+      if (
+        normalized.nativeSessionId !== undefined
+        && (result.identity.nodeId !== normalized.nodeId || result.identity.nativeSessionId !== normalized.nativeSessionId)
+      ) {
+        throw new ScoutCliError("session_brief_identity_mismatch");
+      }
+      return result;
+    } catch (error) {
+      if (error instanceof ScoutCliError) throw error;
+      throw new ScoutCliError(error instanceof Error ? error.message : String(error));
+    }
+  }
+  return readLocalBrief();
 }

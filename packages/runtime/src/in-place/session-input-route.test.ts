@@ -30,7 +30,7 @@ function deps(overrides: InspectSessionInputRouteDeps = {}): InspectSessionInput
     selfTty: async () => null,
     tmuxComposerDraft: async () => null,
     codexActivity: async () => "idle",
-    latticesCall: async () => ({ ok: false }),
+    computerAgentCall: async () => ({ ok: false, error: "not reachable" }),
     ...overrides,
   };
 }
@@ -67,7 +67,7 @@ test.each(["runtime", "codex-daemon"] as const)("prefers %s direct input to obse
       return { location: via, activity: "busy", canSteerWhileBusy: true, canQueue: via === "runtime" };
     },
     codexHeldByApp: async () => true,
-    latticesCall: async () => ({ ok: true }),
+    computerAgentCall: async () => ({ ok: true, result: { methods: "composer.focus,composer.submit,terminal.typeText" } }),
   }));
   expect(route).toMatchObject({ kind: "live_direct", via: wanted, location: wanted, activity: "busy", provenance: "observed",
     canSteerWhileBusy: true, canQueue: wanted === "runtime", alternatives: ["live_host", "gui_app", "draft"] });
@@ -84,6 +84,16 @@ test("a PID-bound Claude channel takes precedence over a pane but is not a durab
     canSteerWhileBusy: true, canQueue: false, alternatives: ["live_host"] });
 });
 
+test("a T3 Code thread is a direct transport that queues a busy turn's input", async () => {
+  const route = await inspectSessionInputRoute(claude, deps({
+    findClaudeRecord: async () => record({ status: "busy", entrypoint: "t3-code" }),
+    locateProcess: async () => ({ host: "t3", threadId: "mcp:49dbe2a3-173b-4028" }),
+    ttyForPid: async () => "/dev/ttys009",
+  }));
+  expect(route).toMatchObject({ kind: "live_direct", via: "t3", location: "T3 Code thread 49dbe2a3", activity: "busy",
+    canSteerWhileBusy: false, canQueue: true, alternatives: [] });
+});
+
 test.each([
   ["herdr", true, true, true],
   ["orca", false, true, true],
@@ -96,22 +106,35 @@ test.each([
     findClaudeRecord: async () => record({ tmux: inTmux ? tmux : null }),
     ttyForPid: async () => "ttys001",
     askClaudeChannel: async () => ({ ok: true, hostPid: 999 }), // An old channel is not a route.
+    computerAgentCall: async () => ({ ok: true, result: { methods: "ping,terminal.typeText" } }),
   }));
   expect(route).toMatchObject({ kind: "live_host", via, activity: "idle", provenance: "observed",
     canSteerWhileBusy: false, canQueue: false, alternatives: [] });
 });
 
+test("a plain terminal tab is not a live host when Scout Computer can't type into it", async () => {
+  const route = await inspectSessionInputRoute(claude, deps({
+    findClaudeRecord: async () => record({ tmux: null }),
+    ttyForPid: async () => "ttys001",
+    computerAgentCall: async () => ({ ok: true, result: { methods: "ping,status" } }),
+  }));
+  expect(route.kind).not.toBe("live_host");
+});
+
 test.each([
-  [true, true, "lattices", "observed", ["draft"]],
+  [true, true, "scout-computer", "observed", ["draft"]],
   [true, false, "codex-app", "observed", ["draft"]],
-  [false, true, "lattices", "inferred", ["resume"]],
-] as const)("desktop routing only probes daemon status (held: %s, reachable: %s)", async (held, reachable, via, provenance, alternatives) => {
+  [false, true, "scout-computer", "inferred", ["resume"]],
+] as const)("desktop routing only pings the Scout Computer agent (held: %s, can submit: %s)", async (held, reachable, via, provenance, alternatives) => {
   const calls: string[] = [];
   const options = {
     ...deps({
       codexHeldByApp: async () => held,
       findCodexTranscript: async () => "/tmp/rollout.jsonl",
-      latticesCall: async method => { calls.push(method); return { ok: reachable }; },
+      computerAgentCall: async method => {
+        calls.push(method);
+        return { ok: true, result: { methods: reachable ? "ping,composer.focus,composer.submit" : "ping,status" } };
+      },
     }),
     draftCodexApp: async () => { calls.push("open"); },
     typeIntoCodexApp: async () => { calls.push("type"); },
@@ -119,7 +142,7 @@ test.each([
   const route = await inspectSessionInputRoute(codex, options);
   expect(route).toMatchObject({ kind: "gui_app", via, provenance, activity: "idle", alternatives,
     canSteerWhileBusy: false, canQueue: false });
-  expect(calls).toEqual(["daemon.status"]);
+  expect(calls).toEqual(["ping"]);
 });
 
 test("a future exact window observation can report a gate before the app actuator is consulted", async () => {
@@ -136,13 +159,13 @@ test.each(["claude", "codex", "grok", "opencode", "pi"])("a stopped %s session h
     alternatives: [], canSteerWhileBusy: false, canQueue: false });
 });
 
-test("an unheld Codex rollout defaults to native resume when Lattices is absent", async () => {
+test("an unheld Codex rollout defaults to native resume when Scout Computer can't submit", async () => {
   expect(await inspectSessionInputRoute(codex, deps({ findCodexTranscript: async () => "/tmp/rollout.jsonl" })))
     .toMatchObject({ kind: "resume", provenance: "inferred" });
 });
 
 test("even with live capabilities installed, an unknown ID is not openable", async () => {
-  expect(await inspectSessionInputRoute(codex, deps({ latticesCall: async () => ({ ok: true }) })))
+  expect(await inspectSessionInputRoute(codex, deps({ computerAgentCall: async () => ({ ok: true, result: { methods: "composer.focus,composer.submit,terminal.typeText" } }) })))
     .toMatchObject({ kind: "handoff_only", via: null, provenance: "unobserved", alternatives: [] });
 });
 
@@ -154,13 +177,13 @@ test("a stopped non-resumable session is observed but handoff-only", async () =>
 test("a Codex writer with no verified surface cannot be resumed or opened beside", async () => {
   expect(await inspectSessionInputRoute(codex, deps({
     codexThreadPids: async () => [42], findCodexTranscript: async () => "/tmp/rollout.jsonl",
-    latticesCall: async () => ({ ok: true }),
+    computerAgentCall: async () => ({ ok: true, result: { methods: "composer.focus,composer.submit,terminal.typeText" } }),
   }))).toMatchObject({ kind: "handoff_only", provenance: "observed", alternatives: [] });
 });
 
 test("a conflicting Herdr harness is not proof that Codex is stopped", async () => {
   expect(await inspectSessionInputRoute(codex, deps({
     findHerdrPane: async () => herdr, readSessionState: async () => "stopped",
-    latticesCall: async () => ({ ok: true }),
+    computerAgentCall: async () => ({ ok: true, result: { methods: "composer.focus,composer.submit,terminal.typeText" } }),
   }))).toMatchObject({ kind: "handoff_only", provenance: "unobserved", alternatives: [] });
 });

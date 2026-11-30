@@ -244,6 +244,38 @@ describe("bridgeRouter mobile inbox", () => {
     });
     expect(eventItem?.kind).toBe("question");
   });
+
+  test("a failed turn:end pushes only when the failure has a known cause", () => {
+    const failedSnapshot = (id: string, message: string): SessionState => ({
+      session: { id, name: id, adapterType: "claude-code", status: "active", cwd: "/tmp/project" },
+      currentTurnId: undefined,
+      turns: [{
+        id: "turn-1",
+        status: "error",
+        startedAt: Date.now() - 1_000,
+        endedAt: Date.now(),
+        blocks: [{
+          status: "completed",
+          block: { id: "error-1", turnId: "turn-1", type: "error", status: "completed", index: 0, message },
+        }],
+      }],
+    } as SessionState);
+    const snapshots = new Map([
+      ["expired", failedSnapshot("expired", "Failed to authenticate. API Error: 401 OAuth access token is invalid.")],
+      ["crashed", failedSnapshot("crashed", "Tool runtime crashed")],
+    ]);
+    const bridge = { getSessionSnapshot: (id: string) => snapshots.get(id) ?? null } as unknown as Bridge;
+    const end = (sessionId: string, status: "failed" | "completed") =>
+      lookupMobileInboxItemForEvent(bridge, { event: "turn:end", sessionId, turnId: "turn-1", status });
+
+    expect(end("expired", "failed")).toMatchObject({
+      kind: "failed_turn",
+      title: "Claude login expired",
+      cause: "auth_expired",
+    });
+    expect(end("crashed", "failed")).toBeNull();
+    expect(end("expired", "completed")).toBeNull();
+  });
 });
 
 describe("bridgeRouter terminal permission compatibility", () => {

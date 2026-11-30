@@ -32,7 +32,12 @@ const repoRoot = getOpenScoutRepoRoot();
 const entryFile = resolve(packageDirectory, "src/main.ts");
 const nodeEntryFile = resolve(packageDirectory, "src/node-main.ts");
 const statuslineEntryFile = resolve(packageDirectory, "src/statusline.ts");
-const outputDirectory = resolve(packageDirectory, "dist");
+// Build into a sibling staging directory and swap into dist/ only after every
+// bundle and check succeeds so an interrupted or failing build never leaves
+// the live `scout` binary or hooks missing dist/main.mjs.
+const finalOutputDirectory = resolve(packageDirectory, "dist");
+const outputDirectory = resolve(packageDirectory, `.dist-staging-${process.pid}`);
+const backupOutputDirectory = resolve(packageDirectory, `.dist-old-${process.pid}`);
 const outputFile = resolve(outputDirectory, "main.mjs");
 const nodeOutputDirectory = resolve(outputDirectory, "node");
 const nodeOutputFile = resolve(nodeOutputDirectory, "main.mjs");
@@ -94,7 +99,14 @@ const scoutdReleaseBinary = resolve(repoRoot, "target", "release", "scoutd");
 const scoutdPackagedBinary = resolve(packageDirectory, "bin", "scoutd");
 const scoutdSignScript = resolve(repoRoot, "scripts", "sign-scoutd.sh");
 
-// Clean the complete output tree: a reused checkout must not repack stale app files.
+// Clean the staging output tree: a reused checkout must not repack stale app files,
+// while any existing dist/ stays live until the atomic swap at the end.
+let swappedIntoPlace = false;
+process.on("exit", () => {
+  if (!swappedIntoPlace) {
+    rmSync(outputDirectory, { recursive: true, force: true });
+  }
+});
 rmSync(outputDirectory, { recursive: true, force: true });
 mkdirSync(outputDirectory, { recursive: true });
 stageExtensionChannel(outputDirectory, true);
@@ -367,4 +379,19 @@ for (const built of [outputFile, statuslineOutput, nodeOutputFile, pairingRuntim
 }
 
 writeFileSync(buildManifestOutput, `${JSON.stringify(buildManifest, null, 2)}\n`);
-console.log(`  wrote build identity -> ${buildManifestOutput}`);
+
+rmSync(backupOutputDirectory, { recursive: true, force: true });
+if (existsSync(finalOutputDirectory)) {
+  renameSync(finalOutputDirectory, backupOutputDirectory);
+}
+try {
+  renameSync(outputDirectory, finalOutputDirectory);
+  swappedIntoPlace = true;
+} catch (error) {
+  if (!existsSync(finalOutputDirectory) && existsSync(backupOutputDirectory)) {
+    renameSync(backupOutputDirectory, finalOutputDirectory);
+  }
+  throw error;
+}
+rmSync(backupOutputDirectory, { recursive: true, force: true });
+console.log(`  wrote build identity -> ${resolve(finalOutputDirectory, "build-manifest.json")}`);

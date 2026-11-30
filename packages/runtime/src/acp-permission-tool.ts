@@ -67,13 +67,19 @@ export async function acpPermissionTool(
     }
     const path = await singleProjectPath(projectRoot, values);
     if (path) return { projectRoot, toolName, toolInput: { Path: path } };
-  } else if (commandTools.has(toolName)) {
-    if ((call.kind && call.kind !== "execute")
-      || (call.locations != null && (!Array.isArray(call.locations) || call.locations.length))) return;
+  } else if (commandTools.has(toolName) || call.kind === "execute") {
+    if (call.kind && call.kind !== "execute") return;
+    if (call.locations != null) {
+      if (!Array.isArray(call.locations)) return;
+      for (const location of call.locations) {
+        const locPath = record(location)?.path;
+        if (!await singleProjectPath(projectRoot, [locPath])) return;
+      }
+    }
     const commands = fieldsFrom(input, ["CommandLine", "command"]);
     const command = commands[0];
     if (typeof command !== "string" || !command.trim() || commands.some(value => value !== command)) return;
     const cwd = await singleProjectPath(projectRoot, directories.length ? directories : [projectRoot]);
-    if (cwd) return { projectRoot, cwd, toolName, toolInput: { command } };
+    if (cwd) return { projectRoot, cwd, toolName: commandTools.has(toolName) ? toolName : "run_command", toolInput: { command } };
   }
 }

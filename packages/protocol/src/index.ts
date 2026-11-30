@@ -99,6 +99,7 @@ export * from "./attachments.js";
 export type { ObservedSessionIdentity, ObservedSessionLink, SessionReadAvailability, HostReadAvailability, ObservedSessionSource, ObservedSessionRead, ObservedSessionInventory } from "./observed-sessions.js";
 
 export type { ObservedSessionMaterialFile, ObservedSessionMaterials } from "./session-materials.js";
+export * from "./session-brief.js";
 export * from "./session-names.js";
 
 export * from "./host-attention.js";
@@ -117,6 +118,7 @@ export * from "./access-evaluator.js";
 export * from "./access-evaluator-cases.js";
 export * from "./turn-credentials.js";
 export * from "./crew.js";
+export * from "./workspace-suggestions.js";
 
 export { isSkillFolderName } from "./skills.js";
 export type { ScoutSkillSummary, ScoutSkillTarget, ScoutSkillRunRequest, ScoutSkillRunResult } from "./skills.js";

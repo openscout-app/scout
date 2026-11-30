@@ -58,6 +58,10 @@ import {
   type RouteAliasBinding,
   type RouteAliasResolveResult,
   type CrewWhoAmISummary,
+  OBSERVED_SESSION_BRIEF_SCHEMA,
+  OBSERVED_SESSION_RADAR_SCHEMA,
+  type ObservedSessionBrief,
+  type ObservedSessionRadar,
 } from "@openscout/protocol";
 import {
   findNearestProjectRoot,
@@ -152,6 +156,15 @@ import { registerSessionSendTool, sessionSendDependencies } from "./session-send
 import { registerSessionDiscoveryTools, sessionDiscoveryDependencies } from "./session-discovery.ts";
 import { registerSessionRenameTools } from "./session-rename.ts";
 import { waitForStdioServerClosure } from "./stdio-server-lifecycle.ts";
+import {
+  readObservedSessionBrief,
+  readObservedSessionRadar,
+  type ReadObservedSessionBriefOptions,
+  type ReadObservedSessionRadarOptions,
+} from "../cli/runtime-read.ts";
+import { renderObservedSessionRadar } from "../cli/commands/radar.ts";
+import { renderObservedSessionBrief } from "../cli/commands/peek.ts";
+import { parseRadarSinceSeconds, resolveRadarProjectFilter } from "../cli/options.ts";
 
 const AGENT_STATE_VALUES = [
   "offline",
@@ -678,6 +691,12 @@ type ScoutMcpDependencies = {
     currentDirectory: string;
     env: NodeJS.ProcessEnv;
   }) => Promise<CrewWhoAmISummary | null>;
+  readSessionRadar?: (
+    input: ReadObservedSessionRadarOptions,
+  ) => Promise<ObservedSessionRadar>;
+  readSessionBrief?: (
+    input: ReadObservedSessionBriefOptions,
+  ) => Promise<ObservedSessionBrief>;
 };
 
 const flightSchema = z.object({
@@ -3419,6 +3438,8 @@ function defaultScoutMcpDependencies(
     readLabelFeed: (label, baseUrl, options) =>
       readScoutLabelFeed(label, options, baseUrl),
     loadMeshOverview: (machine) => loadScoutMeshOverview(machine ? { machine } : {}),
+    readSessionRadar: (input) => readObservedSessionRadar({ env }, input),
+    readSessionBrief: (input) => readObservedSessionBrief({ env }, input),
   };
 }
 
@@ -6193,6 +6214,234 @@ export function createScoutMcpServer(options: {
         })),
       };
       return { content: createTextContent(structuredContent), structuredContent };
+    },
+  );
+
+  const observedSessionIdentitySchema = z.object({
+    nodeId: z.string(),
+    harness: z.string(),
+    nativeSessionId: z.string(),
+  });
+
+  const observedSessionLinkSchema = z.object({
+    kind: z.enum(["agent", "conversation", "terminal"]),
+    id: z.string(),
+  });
+
+  const observedSessionActivitySchema = z.object({
+    state: z.enum(["working", "waiting_for_approval", "idle", "errored", "unknown"]),
+    lastActivityAt: z.number().nullable(),
+    ageSeconds: z.number().nullable(),
+    activeTool: z.string().nullable(),
+  });
+
+  const observedSessionRadarSchema = z.object({
+    schema: z.literal(OBSERVED_SESSION_RADAR_SCHEMA),
+    nodeId: z.string(),
+    scannedAt: z.number().nullable(),
+    availability: z.enum(["not_scanned", "available", "unavailable", "unknown", "partial"]),
+    totalMatched: z.number(),
+    truncated: z.boolean(),
+    sessions: z.array(
+      z.object({
+        identity: observedSessionIdentitySchema,
+        links: z.array(observedSessionLinkSchema),
+        title: z.string().nullable(),
+        cwd: z.string().nullable(),
+        repoName: z.string().nullable(),
+        branch: z.string().nullable(),
+        activity: observedSessionActivitySchema,
+        headline: z.string().nullable(),
+        changedFileCount: z.number(),
+        hasBlocker: z.boolean(),
+      }),
+    ),
+  });
+
+  const observedSessionBriefSchema = z.object({
+    schema: z.literal(OBSERVED_SESSION_BRIEF_SCHEMA),
+    identity: observedSessionIdentitySchema,
+    links: z.array(observedSessionLinkSchema),
+    title: z.string().nullable(),
+    cwd: z.string().nullable(),
+    activity: observedSessionActivitySchema,
+    workspace: z.object({
+      available: z.boolean(),
+      repoRoot: z.string().nullable(),
+      repoName: z.string().nullable(),
+      branch: z.string().nullable(),
+      headCommit: z.string().nullable(),
+      dirtyFiles: z.array(z.string()),
+      changedCount: z.number(),
+      ahead: z.number().nullable(),
+      behind: z.number().nullable(),
+    }),
+    goal: z.string().nullable(),
+    latestIntent: z.string().nullable(),
+    recentActions: z.array(
+      z.object({
+        kind: z.enum(["command", "file_change", "tool_call", "subagent", "other"]),
+        tool: z.string(),
+        target: z.string().nullable(),
+        status: z.enum(["running", "completed", "failed"]),
+        at: z.number().nullable(),
+      }),
+    ),
+    touchedFiles: z.array(
+      z.object({
+        path: z.string(),
+        state: z.enum(["read", "modified"]),
+        touches: z.number(),
+        lastTouchedAt: z.number().nullable(),
+      }),
+    ),
+    blockers: z.array(z.string()),
+    coverage: z.object({
+      transcriptBytes: z.number(),
+      headTailTruncated: z.boolean(),
+      gitAvailable: z.boolean(),
+      redacted: z.literal(true),
+      scannedAt: z.number(),
+    }),
+  });
+
+  server.registerTool(
+    "sessions_radar",
+    {
+      title: "Read Live Session Radar",
+      description:
+        "Read a live, non-interrupting fleet radar of observed harness sessions on this host or another mesh machine (`on`): activity state, repository and branch, changed file count, blocker flag, and a redacted one-line headline. By default shows active/blocked sessions, live harness processes, and sessions touched in the last 2h (pass `since` like '24h' or `all: true` to widen). Sends nothing to any session. Pass a returned session id or linked agent id to session_peek for a full brief.",
+      inputSchema: z.object({
+        on: z
+          .string()
+          .trim()
+          .min(1)
+          .max(256)
+          .optional()
+          .describe("Optional mesh machine name or node id (for example, 'archie'). Omit for this host."),
+        project: z
+          .string()
+          .trim()
+          .min(1)
+          .max(4096)
+          .optional()
+          .describe("Optional repository path or basename filter."),
+        activeOnly: z
+          .boolean()
+          .optional()
+          .describe("When true, include only active or blocked sessions."),
+        since: z
+          .string()
+          .trim()
+          .min(2)
+          .max(32)
+          .optional()
+          .describe("Optional recency window for idle sessions (for example, '30m', '2h', '24h', '7d'; default '2h')."),
+        all: z
+          .boolean()
+          .optional()
+          .describe("When true, disable the recency window and return historical sessions up to limit."),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(100)
+          .optional()
+          .describe("Maximum sessions to return (1-100, default 25)."),
+      }),
+      outputSchema: observedSessionRadarSchema,
+      annotations: {
+        readOnlyHint: true,
+        idempotentHint: true,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+    },
+    async ({ on, project, activeOnly, since, all, limit }) => {
+      if (all && since !== undefined) {
+        throw new Error("all cannot be combined with since");
+      }
+      const maxAgeSeconds = since !== undefined ? parseRadarSinceSeconds(since) : undefined;
+      const resolvedProject = project
+        ? (on ? project.trim() : resolveRadarProjectFilter(project, options.defaultCurrentDirectory))
+        : undefined;
+      const radar = await (deps.readSessionRadar ?? ((input) => readObservedSessionRadar({ env }, input)))({
+        ...(on !== undefined ? { on } : {}),
+        ...(resolvedProject !== undefined ? { project: resolvedProject } : {}),
+        ...(activeOnly !== undefined ? { activeOnly } : {}),
+        ...(all ? { all: true } : {}),
+        ...(maxAgeSeconds !== undefined ? { maxAgeSeconds } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+      });
+      return {
+        content: createPlainTextContent(renderObservedSessionRadar(radar)),
+        structuredContent: radar,
+      };
+    },
+  );
+
+  server.registerTool(
+    "session_peek",
+    {
+      title: "Peek Live Session Brief",
+      description:
+        "Read a bounded, redacted live brief for one observed harness session on this host or another mesh machine (`on`) without interrupting or messaging it: activity state, git workspace footprint, goal, latest intent, recent actions without raw output, touched files, and blockers. Pass either ref — an observed session id, linked agent id, or canonical <nodeId>/<harness>/<nativeSessionId> ref — or an exact nodeId, harness, and nativeSessionId tuple.",
+      inputSchema: z.object({
+        on: z
+          .string()
+          .trim()
+          .min(1)
+          .max(256)
+          .optional()
+          .describe("Optional mesh machine name or node id. Canonical <node>/<harness>/<id> refs also auto-route."),
+        ref: z
+          .string()
+          .trim()
+          .min(1)
+          .max(1024)
+          .optional()
+          .describe("Observed session id, linked agent id, or canonical <nodeId>/<harness>/<nativeSessionId> ref."),
+        nodeId: z
+          .string()
+          .trim()
+          .min(1)
+          .max(1024)
+          .optional()
+          .describe("Node id when selecting an exact tuple or narrowing ref."),
+        harness: z
+          .string()
+          .trim()
+          .min(1)
+          .max(1024)
+          .optional()
+          .describe("Harness name such as claude, codex, or pi."),
+        nativeSessionId: z
+          .string()
+          .min(1)
+          .max(1024)
+          .optional()
+          .describe("Exact harness-native session id; requires nodeId and harness, and cannot be combined with ref."),
+      }),
+      outputSchema: observedSessionBriefSchema,
+      annotations: {
+        readOnlyHint: true,
+        idempotentHint: true,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+    },
+    async ({ on, ref, nodeId, harness, nativeSessionId }) => {
+      const brief = await (deps.readSessionBrief ?? ((input) => readObservedSessionBrief({ env }, input)))({
+        ...(on !== undefined ? { on } : {}),
+        ...(ref !== undefined ? { ref } : {}),
+        ...(nodeId !== undefined ? { nodeId } : {}),
+        ...(harness !== undefined ? { harness } : {}),
+        ...(nativeSessionId !== undefined ? { nativeSessionId } : {}),
+      });
+      return {
+        content: createPlainTextContent(renderObservedSessionBrief(brief)),
+        structuredContent: brief,
+      };
     },
   );
 

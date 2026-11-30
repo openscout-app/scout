@@ -1,4 +1,5 @@
 import type { ControlPlaneSqliteTransactionalDatabase } from "../sqlite-adapter.js";
+import { VERCEL_BOARD_ROOM_ROUTER_SQL } from "./schema.js";
 
 /** `blocked`: the flight waits on a person, the board holds the task, and the claim has ended. */
 export type VercelBoardCustodyState = "claiming" | "claim_unknown" | "held" | "blocked" | "settling" | "settled" | "lost";
@@ -102,8 +103,15 @@ export class VercelBoardStore {
    */
   private readonly quietCustody = new Set<string>();
   private readonly quietOutbox = new Set<string>();
+  private roomRouterTablesEnsured = false;
 
   constructor(private readonly database: ControlPlaneSqliteTransactionalDatabase, private readonly now = Date.now) {}
+
+  private ensureRoomRouterTables(): void {
+    if (this.roomRouterTablesEnsured) return;
+    this.database.exec(VERCEL_BOARD_ROOM_ROUTER_SQL);
+    this.roomRouterTablesEnsured = true;
+  }
 
   cursor(connectionId: string, channel: string): { cursor: string; updatedAt: number; lastDeltaAt: number | null } | null {
     const row = this.database.query<{ cursor: string; updated_at: number; last_delta_at: number | null }>(
@@ -294,5 +302,67 @@ export class VercelBoardStore {
     const rows = this.database.query<{ state: string; n: number }>("SELECT state, COUNT(*) AS n FROM vercel_board_outbox WHERE connection_id = ?1 GROUP BY state").all(connectionId);
     const count = (state: string) => rows.find(row => row.state === state)?.n ?? 0;
     return { pending: count("pending"), unknown: count("unknown"), failed: count("failed") };
+  }
+
+  /** Subscribe a local agent to replies on a thread root. Idempotent. */
+  subscribeThread(connectionId: string, channel: string, threadRootId: string, agentId: string): void {
+    this.ensureRoomRouterTables();
+    this.database.query(`INSERT INTO vercel_board_thread_subscriptions (connection_id, channel, thread_root_id, agent_id, subscribed_at)
+      VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (connection_id, thread_root_id, agent_id) DO NOTHING`)
+      .run(connectionId, channel, threadRootId, agentId, this.now());
+  }
+
+  /** Remove a local agent's subscription to a thread root. */
+  unsubscribeThread(connectionId: string, threadRootId: string, agentId: string): void {
+    this.ensureRoomRouterTables();
+    this.database.query("DELETE FROM vercel_board_thread_subscriptions WHERE connection_id = ?1 AND thread_root_id = ?2 AND agent_id = ?3")
+      .run(connectionId, threadRootId, agentId);
+  }
+
+  /** Agents subscribed to a thread root, oldest subscription first. */
+  threadSubscribers(connectionId: string, threadRootId: string): string[] {
+    this.ensureRoomRouterTables();
+    return this.database.query<{ agent_id: string }>(
+      "SELECT agent_id FROM vercel_board_thread_subscriptions WHERE connection_id = ?1 AND thread_root_id = ?2 ORDER BY subscribed_at, rowid",
+    ).all(connectionId, threadRootId).map(row => row.agent_id);
+  }
+
+  /** Number of distinct threads with at least one local agent subscription on this connection. */
+  subscribedThreadCount(connectionId: string): number {
+    this.ensureRoomRouterTables();
+    return this.database.query<{ n: number }>(
+      "SELECT COUNT(DISTINCT thread_root_id) AS n FROM vercel_board_thread_subscriptions WHERE connection_id = ?1",
+    ).get(connectionId)?.n ?? 0;
+  }
+
+  /** Whether a message wake has already been durably handled for `(connectionId, agentId, messageId)`. */
+  isMessageHandled(connectionId: string, agentId: string, messageId: string): boolean {
+    this.ensureRoomRouterTables();
+    return Boolean(this.database.query<{ hit: number }>(
+      "SELECT 1 AS hit FROM vercel_board_handled_messages WHERE connection_id = ?1 AND agent_id = ?2 AND message_id = ?3",
+    ).get(connectionId, agentId, messageId));
+  }
+
+  /** Record that `(connectionId, agentId, messageId)` has been handled. Returns true if newly inserted. */
+  markMessageHandled(connectionId: string, agentId: string, messageId: string): boolean {
+    this.ensureRoomRouterTables();
+    const result = this.database.query(`INSERT INTO vercel_board_handled_messages (connection_id, agent_id, message_id, handled_at)
+      VALUES (?1, ?2, ?3, ?4) ON CONFLICT (connection_id, agent_id, message_id) DO NOTHING`)
+      .run(connectionId, agentId, messageId, this.now());
+    return Number((result as { changes?: number } | null)?.changes ?? 0) > 0;
+  }
+
+  /** Durably record a batch of handled messages for one `(connectionId, agentId)` in one transaction. */
+  markMessagesHandled(connectionId: string, agentId: string, messageIds: readonly string[]): void {
+    if (!messageIds.length) return;
+    this.ensureRoomRouterTables();
+    const at = this.now();
+    this.database.transaction(() => {
+      const stmt = this.database.query(`INSERT INTO vercel_board_handled_messages (connection_id, agent_id, message_id, handled_at)
+        VALUES (?1, ?2, ?3, ?4) ON CONFLICT (connection_id, agent_id, message_id) DO NOTHING`);
+      for (const messageId of messageIds) {
+        stmt.run(connectionId, agentId, messageId, at);
+      }
+    })();
   }
 }

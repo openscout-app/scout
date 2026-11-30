@@ -734,6 +734,8 @@ export type MobileInboxItem = {
   options?: string[];
   /** A runtime permission request: what it asks, laid out, and the answers it takes. */
   permission?: { display?: NativePermissionDisplay; decisions: Array<"approve" | "always" | "deny"> };
+  /** A known failure cause id; `title` names it and `detail` carries the fix. */
+  cause?: string | null;
 };
 
 function approvalInboxItemId(
@@ -816,6 +818,7 @@ function mobileInboxItemFromSessionAttention(item: SessionAttentionItem): Mobile
     detail: item.detail,
     ...(item.actionKind ? { actionKind: item.actionKind } : {}),
     ...(item.approval ? { actionStatus: item.approval.actionStatus } : {}),
+    ...(item.cause ? { cause: item.cause.id } : {}),
   };
 }
 
@@ -893,6 +896,17 @@ export function lookupMobileInboxItemForEvent(
       const snapshot = bridge.getSessionSnapshot(event.sessionId);
       return snapshot
         ? queryMobileInboxItemsForSnapshot(snapshot).find((item) => item.turnId === event.turnId) ?? null
+        : null;
+    }
+    case "turn:end": {
+      // Most adapters end a failed turn with turn:end, not turn:error. Only a
+      // failure with a known cause (an expired login) is worth a push from
+      // here; other failed turns stay in the Inbox as before.
+      if (event.status !== "failed") return null;
+      const snapshot = bridge.getSessionSnapshot(event.sessionId);
+      return snapshot
+        ? queryMobileInboxItemsForSnapshot(snapshot).find((item) =>
+          item.turnId === event.turnId && item.kind === "failed_turn" && Boolean(item.cause)) ?? null
         : null;
     }
     case "session:update": {

@@ -99,6 +99,26 @@ describe("agent notification builders", () => {
     expect(n).toMatchObject({ view: "turn.failed", error: "The operation timed out", excerpt: ["b", "c", "d", "e"], elapsed: "2m", level: "passive" });
   });
 
+  test("a failure with a known cause rings and leads with the fix; the raw error stays in the excerpt", () => {
+    const raw = "Failed to authenticate. API Error: 401 OAuth access token is invalid.";
+    const block = { ...base, type: "error", message: raw } as unknown as Block;
+    const n = agentNotificationForSessionAttention({
+      item: item("failed_turn", {
+        title: "Claude login expired",
+        description: raw,
+        detail: "Run `claude /login` on this host.",
+        cause: "auth_expired",
+      }),
+      snapshot: snapshotWith(block),
+    });
+    expect(n).toMatchObject({
+      view: "turn.failed",
+      error: "Claude login expired. Run `claude /login` on this host.",
+      excerpt: [raw],
+      level: "active",
+    });
+  });
+
   test("inferred attention is quiet text", () => {
     const n = agentNotificationForSessionAttention({ item: item("native_attention", { title: "Waiting", description: "Looks idle" }), snapshot: null });
     expect(n).toMatchObject({ view: "text", title: "Waiting", body: "Looks idle", level: "passive" });

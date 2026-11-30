@@ -24,8 +24,8 @@ test("the reviewed five Scout install dependencies pass exactly", () => {
 });
 
 test("a normalized unpublished workspace dependency is rejected, not just workspace: syntax", () => {
-  const failures = findPublishDependencyFailures(scout({ dependencies: { ...dependencies, "@openscout/runtime": "0.3.9" } }));
-  assert.ok(failures.some((x) => x.includes("@openscout/runtime=0.3.9") && x.includes("outside the publish set")));
+  const failures = findPublishDependencyFailures(scout({ dependencies: { ...dependencies, "@openscout/session-trace": "0.3.9" } }));
+  assert.ok(failures.some((x) => x.includes("@openscout/session-trace=0.3.9") && x.includes("outside the publish set")));
 });
 
 test("all seven M0 build inputs are refused as packed install dependencies", () => {
@@ -79,16 +79,28 @@ test("both manifest-only and full archive audits inspect the packed manifest, no
       const result = spawnSync("tar", ["-czf", tarball, "-C", root, "package"], { encoding: "utf8" });
       assert.equal(result.status, 0, result.stderr);
     };
-    pack(scout({ dependencies: { ...dependencies, "@openscout/runtime": "0.3.9" } }));
+    pack(scout({ dependencies: { ...dependencies, "@openscout/session-trace": "0.3.9" } }));
     for (const mode of ["--publish-dependencies", "--tarball"]) {
       const result = spawnSync(process.execPath, [script, mode, tarball], { encoding: "utf8" });
       assert.equal(result.status, 1, result.stdout + result.stderr);
-      assert.match(result.stderr, /@openscout\/runtime=0\.3\.9.*outside the publish set/);
+      assert.match(result.stderr, /@openscout\/session-trace=0\.3\.9.*outside the publish set/);
     }
     pack(scout());
     const result = spawnSync(process.execPath, [script, "--publish-dependencies", tarball], { encoding: "utf8" });
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.match(result.stdout, /manifest-only; not a full archive audit/);
-    assert.ok(!result.stdout.includes("@openscout/runtime"));
+    assert.ok(!result.stdout.includes("@openscout/session-trace"));
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("every published package restores the manifest its prepack rewrites", () => {
+  // A package that skips this leaves the release checkout dirty after npm pack.
+  for (const dir of ["protocol", "agent-sessions", "runtime", "pairing", "cli"]) {
+    const pkg = JSON.parse(readFileSync(new URL(`../packages/${dir}/package.json`, import.meta.url), "utf8"));
+    assert.ok(PUBLISHED_WORKSPACE_PACKAGES.includes(pkg.name), dir);
+    assert.match(pkg.scripts.prepack, /prepare-publish-manifest\.mjs \.$/, dir);
+    for (const hook of ["postpack", "postpublish"]) {
+      assert.match(pkg.scripts[hook] ?? "", /restore-publish-manifest\.mjs \./, `${dir} ${hook}`);
+    }
+  }
 });

@@ -48,6 +48,16 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "send", hidden: true, summary: "Removed; use ask or reply" },
   { name: "tell", hidden: true, summary: "Removed; use ask or reply" },
   { name: "session", summary: "Actions on a harness session" },
+  {
+    name: "radar",
+    summary: "Live read-only fleet brief of observed sessions",
+    grammar: { flags: "--active --all --context-root= --host= --limit= --machine= --on= --project= --since=" },
+  },
+  {
+    name: "peek",
+    summary: "Read or watch a non-intrusive live brief for one observed session",
+    grammar: { flags: "--context-root= --harness= --host= --machine= --node= --on= --timeout= --until= --watch" },
+  },
   { name: "statusline", summary: "Capture harness statusline metadata" },
   { name: "hub", summary: "Bring cloud agent sessions into this runtime through a sealed inbox (init/connect/status)" },
   { name: "lifecycle", summary: "Show local lifecycle events" },
@@ -63,6 +73,23 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "show", summary: "Show a screenshot, recording, or finished file on the project canvas" },
   { name: "post", summary: "Post a short update, with an optional file or links, to the operator's Feed" },
   { name: "desk", summary: "Publish callouts and loose ends or run local routines for the Desk" },
+  { name: "workspace", summary: "Manage the zero-authority workspace suggestion box (allowlist, status, doctor, steer)" },
+  {
+    name: "observer",
+    summary: "Manage declarative board and channel observers (status, add, enable, disable, remove, reconcile)",
+    grammar: {
+      flags: "--board= --channels= --credential= --disabled --follow-mode= --host= --kind= --label= --machine= --mirror= --no-reconcile --on= --owner-allowlist= --probe --replace --roles= --self-serve= --sync-channels= --team= --url=",
+      subcommands: {
+        status: { flags: "--host= --machine= --on=" },
+        add: { flags: "--board= --channels= --credential= --disabled --follow-mode= --kind= --label= --mirror= --no-reconcile --owner-allowlist= --probe --replace --roles= --self-serve= --sync-channels= --team= --url=" },
+        enable: { flags: "--no-reconcile" },
+        disable: { flags: "--no-reconcile" },
+        remove: { flags: "--no-reconcile" },
+        reconcile: { flags: "" },
+      },
+    },
+  },
+  { name: "observers", summary: "Alias for observer", canonicalName: "observer", hidden: true },
   { name: "alias", summary: "Manage scoped broker-owned route aliases" },
   { name: "roster", summary: "Roster codes (OS-003): list, set project codes, import, resolve" },
   { name: "wait", summary: "Wait for a task by invocation, flight, message, or ref" },
@@ -113,7 +140,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
 ];
 
 // One registry owns discovery. Aliases share their canonical command's grammar.
-for (const command of SCOUT_COMMANDS) command.grammar = SCOUT_COMMAND_GRAMMAR[command.canonicalName ?? command.name];
+for (const command of SCOUT_COMMANDS) command.grammar ??= SCOUT_COMMAND_GRAMMAR[command.canonicalName ?? command.name];
 
 export const SCOUT_GLOBAL_FLAGS = "--help -h --json --instance= --version -v";
 export const SCOUT_COMMAND_GLOBAL_FLAGS = "--help -h --json --instance=";

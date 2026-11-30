@@ -109,7 +109,8 @@ export interface ScoutSessionInputReceipt {
   state: "submitted";
   sessionId: ScoutId;
   harness: "claude" | "codex";
-  via: "herdr" | "orca" | "tmux" | "claude-channel" | "lattices" | "scout-app";
+  /** "lattices" is the old name of "scout-computer", kept so older receipts still parse. */
+  via: "herdr" | "orca" | "tmux" | "t3" | "claude-channel" | "scout-computer" | "lattices" | "scout-app";
   location: string;
 }
 

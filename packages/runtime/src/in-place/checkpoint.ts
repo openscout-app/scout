@@ -30,7 +30,8 @@ export type InPlaceCheckpoint =
     transcriptOffset: number | null;
   };
 
-const VIAS: readonly string[] = ["herdr", "orca", "tmux", "claude-channel", "lattices", "scout-app"];
+// "lattices" is the old name of "scout-computer"; old checkpoints keep reading.
+const VIAS: readonly string[] = ["herdr", "orca", "tmux", "t3", "claude-channel", "scout-computer", "lattices", "scout-app"];
 
 function time(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;

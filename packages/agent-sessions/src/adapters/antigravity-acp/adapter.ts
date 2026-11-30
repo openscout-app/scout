@@ -14,6 +14,9 @@ export function createAdapter(config: AdapterConfig) {
       adapterType: "antigravity-acp",
       command: options.command ?? (existsSync(installed) ? installed : "agy"),
       args: options.args ?? ["acp", "--stdio"],
+      // Reopen a saved conversation only with session/resume. session/load
+      // replays the conversation's tool calls.
+      sessionMode: options.sessionMode ?? "resume",
       // Antigravity uses the interactive CLI's cached Google sign-in.
       authMethodPreference: [],
       requireAuth: false,

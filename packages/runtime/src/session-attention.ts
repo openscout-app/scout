@@ -1,5 +1,6 @@
 import { attentionContextBeforeBlock, type AttentionContext } from "@openscout/agent-sessions";
 import { normalizeApprovalRequest } from "@openscout/agent-sessions/protocol/approval-normalization";
+import { classifySessionFailure, type SessionFailureCause } from "./session-failure-cause.js";
 import type {
   ActionBlock,
   NormalizedApprovalRequest,
@@ -36,6 +37,8 @@ export type SessionAttentionItem = {
   actionKind?: ActionBlock["action"]["kind"];
   approval?: NormalizedApprovalRequest;
   context?: AttentionContext | null;
+  /** A known cause with a fix, for a failed turn or a session in error. */
+  cause?: SessionFailureCause;
 };
 
 export type ProjectSessionAttentionOptions = {
@@ -286,12 +289,14 @@ function failedTurnAttentionItem(
   turn: TurnState,
   updatedAt: number,
 ): SessionAttentionItem {
+  const summary = failedTurnSummary(turn);
+  const cause = classifySessionFailure(summary, snapshot.session.adapterType);
   return {
     id: `session-turn-error:${snapshot.session.id}:${turn.id}`,
     kind: "failed_turn",
-    title: "Session turn failed",
-    summary: failedTurnSummary(turn),
-    detail: `Turn ${turn.id}`,
+    title: cause?.title ?? "Session turn failed",
+    summary,
+    detail: cause?.fix ?? `Turn ${turn.id}`,
     sessionId: snapshot.session.id,
     sessionName: sessionLabel(snapshot),
     adapterType: snapshot.session.adapterType,
@@ -301,6 +306,7 @@ function failedTurnAttentionItem(
     updatedAt,
     severity: "critical",
     sourceLabel: sourceLabel(snapshot, "turn"),
+    ...(cause ? { cause } : {}),
   };
 }
 
@@ -309,12 +315,14 @@ function sessionErrorAttentionItem(
   now: number,
 ): SessionAttentionItem {
   const latestTurn = snapshot.turns.at(-1);
+  const summary = sessionErrorSummary(snapshot);
+  const cause = classifySessionFailure(summary, snapshot.session.adapterType);
   return {
     id: `session-error:${snapshot.session.id}`,
     kind: "session_error",
-    title: "Session error",
-    summary: sessionErrorSummary(snapshot),
-    detail: snapshot.session.cwd ?? null,
+    title: cause?.title ?? "Session error",
+    summary,
+    detail: cause?.fix ?? snapshot.session.cwd ?? null,
     sessionId: snapshot.session.id,
     sessionName: sessionLabel(snapshot),
     adapterType: snapshot.session.adapterType,
@@ -324,6 +332,7 @@ function sessionErrorAttentionItem(
     updatedAt: latestTurn ? turnUpdatedAt(latestTurn, now) : now,
     severity: "critical",
     sourceLabel: sourceLabel(snapshot, "session"),
+    ...(cause ? { cause } : {}),
   };
 }
 

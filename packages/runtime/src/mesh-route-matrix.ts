@@ -41,6 +41,8 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/integrations/vercel-board/handoffs": "local",
   "GET /v1/integrations/vercel-board/messages": "local",
   "GET /v1/integrations/vercel-board/status": "local",
+  "GET /v1/observers": "local",
+  "POST /v1/observers/reconcile": "local",
   "GET /v1/shows": "local",
   "GET /v1/shows/capability": "local",
   "GET /v1/shows/events": "local",
@@ -60,6 +62,9 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/routines/:id/cancel": "local",
   "GET /v1/worktrees/retirement": "local",
   "POST /v1/worktrees/retirement/sweep": "local",
+  "GET /v1/workspace/status": "local",
+  "GET /v1/workspace/suggestions": "local",
+  "POST /v1/workspace/ingest": "local",
   "GET /v1/feed/work": "local",
   "POST /v1/access/rpc": "scoped",
   "POST /v1/access/policy": "public",
@@ -109,6 +114,15 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   // Cross-host session search: one bounded query over the answering host's
   // own index. Hits carry transcript snippets, so control, not observe.
   "GET /v1/mesh/knowledge/search": "control",
+  // Cross-host live session radar and brief: bounded, redacted summaries over
+  // the answering host's observed sessions. Carries redacted intents and tool
+  // targets, so control tier (same as session search), never observe or guest.
+  "GET /v1/mesh/observed-sessions/brief": "control",
+  "GET /v1/mesh/observed-sessions/radar": "control",
+  // Cross-host observer status: read-only view of declarative board/channel
+  // observers managed by the answering host. Carries board URLs/principals,
+  // so control tier, never observe or guest.
+  "GET /v1/mesh/observers": "control",
   "GET /v1/mesh/skills": "control",
   // Cross-machine approvals: control tier AND a per-peer share opt-in on this
   // machine (mesh-approvals.ts) — the tier alone never exposes them.
@@ -156,6 +170,9 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/collaboration/records": "local",
   "GET /v1/derived": "local",
   "GET /v1/derived/pending": "local",
+  "GET /v1/desk": "local",
+  "POST /v1/desk/callout": "local",
+  "POST /v1/desk/loose-end": "local",
   "GET /v1/boards": "local",
   "GET /v1/boards/:id": "local",
   "GET /v1/work/board": "local",
@@ -197,7 +214,9 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/missions/:id/log": "local",
   "GET /v1/terminal-hosts/herdr/workspaces": "local",
   "GET /v1/observed-sessions": "local",
+  "GET /v1/observed-sessions/brief": "local",
   "GET /v1/observed-sessions/materials": "local",
+  "GET /v1/observed-sessions/radar": "local",
   "GET /v1/observed-sessions/resolve": "local",
   "GET /v1/pairing/sessions": "local",
   "GET /v1/permissions/log": "local",

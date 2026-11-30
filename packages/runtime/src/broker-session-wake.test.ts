@@ -111,6 +111,31 @@ describe("wakeLocalHarnessSession", () => {
     expect(upsertedEndpoints).toEqual([]);
   });
 
+  test("a stopped Antigravity session wakes over ACP, which continues it by id", async () => {
+    const { deps, upsertedEndpoints } = createLocalDeps({
+      locate: {
+        ok: true,
+        session: {
+          harness: "antigravity",
+          nativeSessionId: NATIVE_SESSION_ID,
+          cwd: "/work/openscout",
+          path: "/transcripts/transcript.jsonl",
+          lastActivityAt: 1,
+          match: "brain_dir",
+        },
+      },
+    });
+
+    const result = await wakeLocalHarnessSession(deps, { nativeSessionId: NATIVE_SESSION_ID });
+
+    expect(result.ok).toBe(true);
+    expect(upsertedEndpoints[0]).toMatchObject({
+      harness: "antigravity",
+      transport: "antigravity_acp",
+      metadata: { externalSessionId: NATIVE_SESSION_ID },
+    });
+  });
+
   test("a caller in another folder wakes the session in the session's own folder", async () => {
     const root = mkdtempSync(join(tmpdir(), "scout-wake-elsewhere-"));
     try {

@@ -49,6 +49,13 @@ export interface VercelBoardCredentialReference {
  */
 export type VercelBoardTransportKind = "protocol" | "vercel_api";
 
+/**
+ * How the follower polls events.
+ * - `channels`: one long-poll per mirrored channel (`GET /events?channel=...`). Default.
+ * - `board`: a single board-wide long-poll (`GET /events?after=...&wait=...`) covering all channels.
+ */
+export type VercelBoardFollowMode = "channels" | "board";
+
 /** A team board in Vercel's API: the team (its ID or slug) and the board's name. */
 export interface VercelBoardTarget {
   team: string;
@@ -78,6 +85,8 @@ export interface VercelBoardConnectionConfig {
    * `channels`. A channel outside it is read straight from the board.
    */
   mirror?: string[];
+  /** Event polling mode: per-channel (default) or a single board-wide feed. */
+  followMode?: VercelBoardFollowMode;
   /** A scratch channel for the setup probe. Not followed. */
   probeChannel: string;
   /** Principal IDs whose tasks may be dispatched to Scout agents. Never handles. */
@@ -248,6 +257,9 @@ export function validateVercelBoardConnectionConfig(value: unknown): string[] {
   else if (Array.isArray(c.channels) && c.channels.includes(c.probeChannel)) errors.push("probeChannel must not be a followed channel");
   if (c.mirror !== undefined && (!Array.isArray(c.mirror) || !c.mirror.every(channel => Array.isArray(c.channels) && c.channels.includes(channel))
     || new Set(c.mirror).size !== c.mirror.length)) errors.push("mirror must list distinct channels from channels");
+  if (c.followMode !== undefined && c.followMode !== "channels" && c.followMode !== "board") {
+    errors.push("followMode must be channels or board");
+  }
   if (!Array.isArray(c.ownerAllowlist) || c.ownerAllowlist.length > 32 || !c.ownerAllowlist.every(isVercelBoardPrincipal)) {
     errors.push("ownerAllowlist must hold principal IDs, never handles");
   }
@@ -285,6 +297,25 @@ export type VercelBoardConnectionState =
   | "transport_unavailable"
   | "stopped";
 
+export interface VercelBoardRoomWakeRecord {
+  connectionId: string;
+  channel: string;
+  threadRootId: string;
+  agentId: string;
+  messageIds: string[];
+  skippedCount: number;
+  reason: "mention" | "thread_subscription";
+  at: number;
+  flightId?: string;
+  error?: string;
+}
+
+export interface VercelBoardRoomRouterStatus {
+  subscribedThreads: number;
+  pendingBursts: number;
+  recentWakes: VercelBoardRoomWakeRecord[];
+}
+
 export interface VercelBoardConnectionStatus {
   id: string;
   url: string;
@@ -321,6 +352,8 @@ export interface VercelBoardConnectionStatus {
   dispatcher?: { enabled: boolean; channels: { channel: string; policy: string; guardsRemoved: string[]; relaxed: boolean; swarm: boolean }[] };
   /** Claims the runtime holds or is settling, with their leases. Never a token. */
   claims?: VercelBoardClaimStatus[];
+  /** Room mention and thread-subscription wake engine stats. */
+  roomRouter?: VercelBoardRoomRouterStatus;
   outbox: { pending: number; unknown: number; failed: number };
   /** The local lease. It fences processes on this node only. */
   localLease?: { generation: number; expiresAt: number; heldHere: boolean };
@@ -340,6 +373,8 @@ export interface VercelBoardConnectRequest {
   ownerAllowlist?: string[];
   /** The channels to keep a local copy of. Default: all of `channels`. `[]` mirrors none. */
   mirror?: string[];
+  /** Event polling mode: per-channel (default) or a single board-wide feed. */
+  followMode?: VercelBoardFollowMode;
   /** The profiles Scout writes as. Default: scout, builder, reviewer. */
   roles?: string[];
   /** Channels where role-kept tasks start without the operator. Default: none. */

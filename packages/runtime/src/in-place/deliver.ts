@@ -1,4 +1,5 @@
-import { latticesReachable, submitLatticesComposer, type LatticesCall } from "./lattices-composer.js";
+import { COMPOSER_METHODS, TERMINAL_METHODS, computerAgentCan, submitComputerAgentComposer, typeIntoTtyWithComputerAgent } from "./computer-agent-composer.js";
+import type { ComputerAgentCall } from "../computer-use/index.js";
 // A reply to a session that is open somewhere goes INTO that session, where it
 // runs — never to a background copy or a fork. The operator started it in a
 // place; the words belong in that place.
@@ -23,19 +24,21 @@ import { latticesReachable, submitLatticesComposer, type LatticesCall } from "./
 //              session in a plain terminal tab or a background job is reached,
 //              and nothing a person is typing can be overwritten.
 //   terminal — a Claude session in a plain terminal tab, typed into by its tty
-//              through Lattices' computer-use surface.
+//              through the Scout Computer agent (Terminal and iTerm2).
 // A Codex thread held by the ChatGPT app's Codex (its app-server is stdio-only,
 // so no process can join it) gets the words through the app's own thread link
 // (`codex://threads/<id>?prompt=`). Scout.app's combined focus + Return has no
 // activity guard at the actuator, so that submission path is refused. Instead,
-// Lattices can focus an unambiguous text composer,
-// recheck activity, and press Return; the thread's transcript confirms it.
+// the Scout Computer agent focuses the one composer holding the reply, the
+// runtime rechecks activity, and the agent checks the composer again before it
+// presses Return; the thread's transcript confirms it.
 //
 // Hosts are exact, so a session normally matches one. The order decides only
 // between two that both hold it — a Herdr pane inside a tmux session.
 // When none finds the session live, the caller decides what happens next:
 // the phone resumes the exact session, the CLI and MCP say so and stop.
 
+import { existsSync } from "node:fs";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -59,17 +62,17 @@ import {
   type ProcessHostEnv,
   type ProcessHostLocation,
 } from "./process-host.js";
-import { askScoutApp, type ScoutAppReply } from "./scout-app-socket.js";
 import { askClaudeChannel, isClaudeChannelSessionId, type ClaudeChannelReply } from "./claude-channel-socket.js";
 
-export type InPlaceHost = "herdr" | "orca" | "tmux" | "channel" | "terminal";
-export type InPlaceVia = "herdr" | "orca" | "tmux" | "claude-channel" | "lattices" | "scout-app";
+export type InPlaceHost = "herdr" | "orca" | "tmux" | "t3" | "channel" | "terminal";
+export type InPlaceVia = "herdr" | "orca" | "tmux" | "t3" | "claude-channel" | "scout-computer" | "scout-app";
 
 /**
- * The preferred order when more than one host holds a session. The channel
- * comes before the plain terminal: it needs no keystrokes and no composer read.
+ * The preferred order when more than one host holds a session. A T3 Code
+ * thread and the channel come before the plain terminal: neither needs
+ * keystrokes or a composer read.
  */
-export const IN_PLACE_HOSTS: readonly InPlaceHost[] = ["herdr", "orca", "tmux", "channel", "terminal"];
+export const IN_PLACE_HOSTS: readonly InPlaceHost[] = ["herdr", "orca", "tmux", "t3", "channel", "terminal"];
 
 export type InPlaceDelivery =
   | { ok: true; via: InPlaceVia; location: string; delivered?: "draft" }
@@ -122,6 +125,8 @@ export type DeliverInPlaceDeps = {
   readOrcaAgents?: () => Promise<OrcaAgent[]>;
   promptOrca?: (terminalHandle: string, body: string) => Promise<void>;
   promptTmux?: (target: string, body: string) => Promise<void>;
+  /** Sends a message to a T3 Code thread; a busy thread takes it as its next turn. */
+  promptT3?: (threadId: string, body: string) => Promise<void>;
   /** Text a person typed into the pane's composer and has not sent, if any. */
   tmuxComposerDraft?: (target: string) => Promise<string | null | undefined>;
   ttyForPid?: (pid: number) => Promise<string | null>;
@@ -132,11 +137,10 @@ export type DeliverInPlaceDeps = {
   draftCodexApp?: (sessionId: string, body: string) => Promise<void>;
   findCodexTranscript?: (sessionId: string) => Promise<string | null>;
   codexActivity?: (sessionId: string) => Promise<"idle" | "busy" | "unknown">;
-  latticesCall?: LatticesCall;
-  /** Lattices submission override for tests; only used after Lattices is found. */
+  /** The Scout Computer agent; injectable for tests. */
+  computerAgentCall?: ComputerAgentCall;
+  /** Codex submission override for tests; only used once the agent can submit. */
   typeIntoCodexApp?: (sessionId: string, body: string) => Promise<void>;
-  /** The Scout app's socket; injectable for tests. */
-  askScoutApp?: (request: { op: string; [field: string]: unknown }) => Promise<ScoutAppReply>;
   /** Asks the session's Scout channel; injectable for tests. Never rejects. */
   askClaudeChannel?: (request: { op: "ping"; sessionId: string } | { op: "deliver"; sessionId: string; body: string }) => Promise<ClaudeChannelReply>;
   /** Preferred host order; defaults to OPENSCOUT_IN_PLACE_ORDER, then IN_PLACE_HOSTS. */
@@ -147,7 +151,7 @@ export type InPlaceReadDeps = Pick<DeliverInPlaceDeps,
   "ownSessionIds" | "findHerdrPane" | "findClaudeRecord" | "scoutLaunchedTmuxSessions" |
   "codexThreadPids" | "locateProcess" | "self" | "selfTty" | "readOrcaAgents" |
   "tmuxComposerDraft" | "ttyForPid" | "codexHeldByApp" | "findCodexTranscript" | "codexActivity" |
-  "managedTmuxContext" | "ownTmuxPane" | "managedTmuxPane" | "readTmuxTail"
+  "managedTmuxContext" | "ownTmuxPane" | "managedTmuxPane" | "readTmuxTail" | "computerAgentCall"
 > & {
   askClaudeChannel?: (request: { op: "ping"; sessionId: string }) => Promise<ClaudeChannelReply>;
 };
@@ -163,7 +167,8 @@ export function resolveInPlaceOrder(env: NodeJS.ProcessEnv = process.env): InPla
   const named = (env.OPENSCOUT_IN_PLACE_ORDER ?? "")
     .split(",")
     .map((entry) => entry.trim().toLowerCase())
-    .map((entry) => (entry === "lattices" ? "terminal" : entry))
+    // "lattices" was the terminal host's old name.
+    .map((entry) => (entry === "lattices" || entry === "scout-computer" ? "terminal" : entry))
     .filter((entry): entry is InPlaceHost => (IN_PLACE_HOSTS as readonly string[]).includes(entry));
   const unique = [...new Set(named)];
   return [...unique, ...IN_PLACE_HOSTS.filter((host) => !unique.includes(host))];
@@ -205,6 +210,8 @@ type Candidates = {
   herdr: HerdrPaneMatch | null;
   orca: { terminalHandle: string; paneKey: string | null } | null;
   tmux: { target: string; location: string } | null;
+  /** The T3 Code thread whose harness holds the session. */
+  t3: { threadId: string } | null;
   /** A Scout channel answers for this exact session. */
   channel: boolean;
   /** The Claude process, for typing into a plain terminal tab. */
@@ -225,7 +232,7 @@ async function gatherInPlaceCandidates(
   deps: InPlaceReadDeps,
 ): Promise<GatheredCandidates> {
   const { sessionId, harness } = input;
-  const candidates: Candidates = { herdr: null, orca: null, tmux: null, channel: false, terminalPid: null, claude: null, held: false };
+  const candidates: Candidates = { herdr: null, orca: null, tmux: null, t3: null, channel: false, terminalPid: null, claude: null, held: false };
 
   // Herdr names the session itself when its integration is installed.
   if (input.requireExactHarness && !harness) return { ok: false, code: "session_runtime_unobserved" };
@@ -296,6 +303,8 @@ async function gatherInPlaceCandidates(
       candidates.herdr = { session: location.session, paneId: location.paneId, status: null };
     } else if (location?.host === "orca" && !candidates.orca) {
       candidates.orca = { terminalHandle: location.terminalHandle, paneKey: location.paneKey };
+    } else if (location?.host === "t3" && !candidates.t3) {
+      candidates.t3 = { threadId: location.threadId };
     }
     // TMUX_PANE is not used: a pane id like %12 is unique only within its
     // tmux server, and sending it to the default socket could type into a
@@ -312,6 +321,11 @@ async function gatherInPlaceCandidates(
   if (candidates.orca && self.some((own) => own.host === "orca"
     && own.terminalHandle === candidates.orca?.terminalHandle)) {
     candidates.orca = null;
+  }
+  if (candidates.t3) {
+    // T3 runs the harness with no terminal, so there is no tab to type into.
+    candidates.terminalPid = null;
+    if (self.some((own) => own.host === "t3" && own.threadId === candidates.t3?.threadId)) candidates.t3 = null;
   }
   return { ok: true, candidates };
 }
@@ -407,13 +421,18 @@ async function probeInPlaceHost(
     }
     return { live: true, via: "tmux", location: candidates.tmux.location, activity };
   }
+  if (host === "t3" && candidates.t3) {
+    return { live: true, via: "t3", location: t3Location(candidates.t3.threadId), activity: await harnessActivity() };
+  }
   if (host === "channel" && candidates.channel) {
     return { live: true, via: "claude-channel", location: channelLocation(sessionId), activity: await harnessActivity() };
   }
   if (host === "terminal" && candidates.terminalPid !== null) {
     const tty = await (deps.ttyForPid ?? ttyForPid)(candidates.terminalPid).catch(() => null);
     const ownTty = tty && await (deps.selfTty ?? callerTty)().catch(() => null);
-    if (tty && tty !== ownTty) return { live: true, via: "lattices", location: `terminal ${tty}`, activity: await harnessActivity() };
+    if (tty && tty !== ownTty && await computerAgentCan(TERMINAL_METHODS, deps.computerAgentCall)) {
+      return { live: true, via: "scout-computer", location: `terminal ${tty}`, activity: await harnessActivity() };
+    }
   }
   return null;
 }
@@ -731,31 +750,26 @@ export async function deliverInPlace(
       }
       return typeAt({ via: "tmux", location }, before, () => (deps.promptTmux ?? promptTmuxPane)(target, body));
     }
+    if (host === "t3" && candidates.t3) return deliverToT3Thread(candidates.t3.threadId, body, candidates, deps, before);
     if (host === "channel" && candidates.channel) return deliverToClaudeChannel(sessionId, body, candidates, deps, before);
   }
 
   const managed = await deliverToManagedTmux({ sessionId, harness, body }, deps, before);
   if (managed) return managed;
 
-  // Prefer the guarded Lattices actuator whether or not Scout.app is running.
+  // The Codex desktop app: only the Scout Computer agent's guarded composer
+  // submission. Scout.app's composer.submit has no activity recheck.
   if (harness === "codex") {
     const held = await (deps.codexHeldByApp ?? codexThreadHeldByChatGPTApp)(sessionId).catch(() => null);
     if (held === null && (input.requireExactHarness || openCodex)) return { ok: false, code: "session_runtime_unobserved" };
     if (!held && (!openCodex || candidates.held)) return { ok: false, code: "not_live" };
     const location = CODEX_APP_LOCATION;
+    const via = "scout-computer" as const;
     const activity = await (deps.codexActivity ?? codexActivity)(sessionId).catch(() => "unknown" as const);
-    if (activity !== "idle") return { ok: false, code: activity === "busy" ? "busy" : "activity_unknown", via: "lattices", location, detail: "Nothing submitted. Open the thread to reply manually, or queue with ask." };
-    if (await latticesReachable(deps.latticesCall)) return typeAt({ via: "lattices", location }, before, () =>
-      (deps.typeIntoCodexApp ?? ((id, words) => typeIntoCodexAppWithLattices(id, words, deps, !held)))(sessionId, body));
-
-    // Scout.app status is diagnostic only. Its composer.submit combines focus
-    // and Return without an activity recheck, so never use it to fall back.
-    const via = "scout-app" as const;
-    const ask = deps.askScoutApp ?? ((request) => askScoutApp(request, { timeoutMs: 3_000 }));
-    const status = await ask({ op: "status" }).catch(() => null);
-    if (!status?.ok) return { ok: false, code: "scout_app_unavailable", via, location };
-    if (status.accessibility !== "granted") return { ok: false, code: "scout_app_accessibility", via, location };
-    return { ok: false, code: "in_place_failed", via, location, nothingSent: true, detail: "Lattices is unavailable, and Scout.app cannot recheck thread activity after focus and before Return. Nothing opened or submitted. Send manually." };
+    if (activity !== "idle") return { ok: false, code: activity === "busy" ? "busy" : "activity_unknown", via, location, detail: "Nothing submitted. Open the thread to reply manually, or queue with ask." };
+    if (await computerAgentCan(COMPOSER_METHODS, deps.computerAgentCall)) return typeAt({ via, location }, before, () =>
+      (deps.typeIntoCodexApp ?? ((id, words) => typeIntoCodexAppWithComputerAgent(id, words, deps, !held)))(sessionId, body));
+    return { ok: false, code: "in_place_failed", via, location, nothingSent: true, detail: "Scout Computer isn't running, or this build can't submit a Codex composer. Nothing opened or submitted. Use draft mode, or send manually." };
   }
 
   // A plain terminal tab: only Claude Code records the process to type into.
@@ -766,7 +780,48 @@ export async function deliverInPlace(
   // The sender's own tab: typing there would feed it its own words.
   const ownTty = await (deps.selfTty ?? callerTty)().catch(() => null);
   if (tty === ownTty) return { ok: false, code: "not_live" };
-  return typeWithEmptyComposer({ via: "lattices", location: `terminal ${tty}` }, deps, before, () => (deps.typeIntoTty ?? typeIntoTtyWithLattices)(tty, body));
+  // Without an agent that can type into the tab, the tab isn't reachable.
+  if (!deps.typeIntoTty && !await computerAgentCan(TERMINAL_METHODS, deps.computerAgentCall)) return { ok: false, code: "not_live" };
+  return typeWithEmptyComposer({ via: "scout-computer", location: `terminal ${tty}` }, deps, before, () =>
+    (deps.typeIntoTty ?? ((target, words) => typeIntoTtyWithComputerAgent(target, words, deps.computerAgentCall)))(tty, body));
+}
+
+function t3Location(threadId: string): string {
+  return `T3 Code thread ${threadId.replace(/^mcp:/u, "").slice(0, 8)}`;
+}
+
+/**
+ * `t3 thread send` adds the words to the thread as the operator's next
+ * message: T3 shows them in the thread, and a busy thread takes them as its
+ * next turn without interrupting. No composer is touched. A thread waiting on
+ * a permission or a question is refused, as with the channel: the operator
+ * answers that in T3 first.
+ */
+async function deliverToT3Thread(
+  threadId: string,
+  body: string,
+  candidates: Candidates,
+  deps: DeliverInPlaceDeps,
+  before?: BeforeKeystroke,
+): Promise<InPlaceDelivery> {
+  const place = { via: "t3" as const, location: t3Location(threadId) };
+  if (candidates.claude?.status === "waiting") return { ok: false, code: "session_blocked", ...place };
+  return typeAt(place, before, () => (deps.promptT3 ?? promptT3Thread)(threadId, body));
+}
+
+/** The installer's default place, unless OPENSCOUT_T3_BIN names another. */
+function t3Binary(env: NodeJS.ProcessEnv = process.env): string {
+  const named = env.OPENSCOUT_T3_BIN?.trim();
+  if (named) return named;
+  const installed = env.HOME ? `${env.HOME}/.local/bin/t3` : null;
+  return installed && existsSync(installed) ? installed : "t3";
+}
+
+async function promptT3Thread(threadId: string, body: string): Promise<void> {
+  await execSystemFile(t3Binary(), ["thread", "send", threadId, body], {
+    timeoutMs: 15_000,
+    maxStdoutBytes: 64 * 1024,
+  });
 }
 
 function channelLocation(sessionId: string): string {
@@ -930,18 +985,6 @@ async function ttyForPid(pid: number): Promise<string | null> {
   return tty.startsWith("tty") ? tty : `tty${tty}`;
 }
 
-async function typeIntoTtyWithLattices(tty: string, body: string): Promise<void> {
-  await execSystemFile("lattices", [
-    "computer", "type-text",
-    "--tty", tty,
-    "--text", body,
-    "--treatment", "execute",
-    "--enter",
-    "--no-capture",
-    "--json",
-  ], { timeoutMs: 15_000, maxStdoutBytes: 256 * 1024 });
-}
-
 const CODEX_DESKTOP_PROCESS = /(?:^|\/)(?:Codex|ChatGPT)\.app\//u;
 const CODEX_APP_OPEN_SETTLE_MS = 1_200;
 const CODEX_APP_OPEN_TIMEOUT_MS = 8_000;
@@ -998,14 +1041,14 @@ async function draftCodexApp(sessionId: string, body: string): Promise<void> {
   await execSystemFile("open", ["-u", link], { timeoutMs: 5_000, maxStdoutBytes: 4 * 1024 });
 }
 
-async function typeIntoCodexAppWithLattices(
+async function typeIntoCodexAppWithComputerAgent(
   sessionId: string,
   body: string,
   deps: DeliverInPlaceDeps,
   opening: boolean,
 ): Promise<void> {
   // The bridge holds no Accessibility grant. The link and the transcript need
-  // none; focus and Return use the already-running Lattices daemon's grant.
+  // none; focus and Return use the Scout Computer agent's grant.
   const transcript = await (deps.findCodexTranscript ?? findCodexTranscript)(sessionId);
   if (!transcript) throw new Error("Cannot verify the target transcript; use draft mode instead.");
   const offset = (await stat(transcript)).size;
@@ -1028,8 +1071,9 @@ async function typeIntoCodexAppWithLattices(
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
 
-  // 2. Lattices anchors on content, verifies it again after focus, and checks
-  //    ownership and activity before Return. Scout.app's unguarded operation is never used.
+  // 2. The Scout Computer agent anchors on content and verifies it after focus;
+  //    the runtime checks ownership and activity; the agent checks the composer
+  //    once more just before Return. Scout.app's unguarded operation is never used.
   const requireIdle = async () => {
     if (await (deps.codexActivity ?? codexActivity)(sessionId) !== "idle") throw new Error("Thread is busy or activity is unknown; nothing submitted. Use draft mode or queue with ask.");
   };
@@ -1038,7 +1082,7 @@ async function typeIntoCodexAppWithLattices(
     await requireIdle();
   };
   await requireIdle();
-  await submitLatticesComposer(body, beforeSubmit, deps.latticesCall);
+  await submitComputerAgentComposer(body, beforeSubmit, deps.computerAgentCall);
 
   // 3. Delivered means the thread recorded it, not that a key was pressed.
   if (!(await waitForCodexUserMessage(transcript, offset, body))) {
