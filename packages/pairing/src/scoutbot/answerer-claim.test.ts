@@ -180,3 +180,39 @@ test("an old runtime upgrade exits legacy mode and acquires before answering aga
     expect(() => stale()).toThrow("assistant_claim_lost");
   } finally { await answerer.stop(); }
 });
+
+test("a failing answerer keeps the reason and waits longer each time, up to the cap", async () => {
+  const r = runtime(); const warnings: string[] = []; let answers = 0;
+  const answerer = startAssistantAnswerer({ mode: "web", request: r.request, retryMs: 10, maxRetryMs: 40, now: r.now, warn: warning => warnings.push(warning) }, async () => {
+    answers++; throw new Error("unknown conversation");
+  });
+  try {
+    await until(() => warnings.length >= 5);
+    expect(answers).toBeGreaterThanOrEqual(5);
+    expect(warnings.slice(0, 5).map(warning => Number(/retrying in (\d+)ms/.exec(warning)?.[1]))).toEqual([10, 20, 40, 40, 40]);
+    expect(warnings.every(warning => warning.includes("unknown conversation"))).toBe(true);
+  } finally { await answerer.stop(); }
+});
+
+test("an answerer that lasted starts over at the short wait", async () => {
+  const r = runtime(); const warnings: string[] = []; let answers = 0;
+  const answerer = startAssistantAnswerer({ mode: "web", request: r.request, retryMs: 10, maxRetryMs: 40, now: r.now, warn: warning => warnings.push(warning) }, async () => {
+    if (++answers === 3) r.advance(50);
+    throw new Error("down");
+  });
+  try {
+    await until(() => warnings.length >= 4);
+    expect(warnings.slice(0, 4).map(warning => Number(/retrying in (\d+)ms/.exec(warning)?.[1]))).toEqual([10, 20, 10, 20]);
+  } finally { await answerer.stop(); }
+});
+
+test("an unreachable runtime keeps the short wait and says so once", async () => {
+  const r = runtime(); const warnings: string[] = []; let tries = 0; let answers = 0;
+  const answerer = startAssistantAnswerer({ mode: "web", retryMs: 10, maxRetryMs: 5_000, now: r.now, warn: warning => warnings.push(warning),
+    request: async (path, init) => { if (++tries <= 12) throw new Error("connection refused"); return r.request(path, init); },
+  }, async signal => { answers++; await waitForStop(signal); });
+  try {
+    await until(() => answers === 1);
+    expect(warnings).toEqual(["assistant answerer unavailable: connection refused; retrying in 20ms"]);
+  } finally { await answerer.stop(); }
+});

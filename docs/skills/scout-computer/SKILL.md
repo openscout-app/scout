@@ -36,7 +36,15 @@ Accessibility / Screen Recording permissions.
 1. Call `scout_computer_driver_identify` once when using `@scout-computer/mcp`
    and the connection does not already name the agent.
 2. Call `scout_computer_drive_begin` with an agent identity and a short task.
-   `background` is the default drive mode.
+   `background` is the default drive mode. With the Scout MCP server, also
+   name what the run may touch: `targets` (app bundle ids, or `agent-screen`),
+   `tiers` (`read`, `act`) and `screen` (`agent` or `live`). If the receipt
+   has `data.consent: "pending"`, the operator has been asked at the host:
+   retry the act; it answers pending until they decide. If it has `data.note`
+   instead, the host is older and the three options were not applied.
+   From the CLI, `drive begin --targets` on such a host also prints a drive
+   token once; pass `--lease-id <id> --drive-token <token>` (or set
+   `SCOUT_DRIVE_TOKEN`) on every later command for that lease.
 3. Pass the returned `leaseId` to observe and act calls.
 4. Call `scout_computer_drive_note` before each beat so the floating Scout
    Computer supervision HUD shows the current step.
@@ -80,6 +88,75 @@ The operator owns the PiP. A paused layer refuses acts: wait. A layer taken
 over is gone and its windows are back: stop, tell the user, call
 `scout_computer_layer_close` to acknowledge, and open another only if they ask.
 If the user hid the viewer, `scout_computer_layer_pip` brings it back.
+
+Under a scoped lease (one begun with `targets`), the layer tools use that
+lease's own agent screen. Name apps by bundle id with `apps` on
+`scout_computer_layer_open`, or later with `scout_computer_layer_place`: all
+the open windows of those apps move to the agent's own screen, and they go
+back when the run ends. The lease must name each app and `agent-screen`.
+
+### Sharing an agent screen
+
+Under a scoped lease, the agent that opens a screen chooses who else may use
+it. There are three levels:
+
+| Level | Other agents may |
+| --- | --- |
+| `private` (the default) | do nothing on the screen |
+| `watch` | watch it |
+| `act` | watch it, or act on it |
+
+Set the level with `sharing` on `scout_computer_layer_open`, and change it
+later with `scout_computer_layer_share`. Only the lease that opened the screen
+may change it. Lowering the level to `private` removes every agent that
+joined; lowering it to `watch` makes every acting agent a watcher. The windows
+those agents placed go back first. Raising the level adds nobody.
+
+A second agent joins in its own `scout_computer_drive_begin`:
+
+```text
+scout_computer_drive_begin  { task, targets: ["agent-screen", ...], tiers: ["read"], joinScreen, joinRole: "watch" }
+scout_computer_drive_begin  { task, targets: ["agent-screen", "com.apple.Safari"], tiers: ["read", "act"], joinScreen, joinRole: "act" }
+```
+
+- Pass `joinScreen` and `joinRole` together. The opener gives you the screen
+  id: it is `screenId` in its `scout_computer_layer_open` receipt.
+- The lease must name `agent-screen`, with the `read` or `act` tier to watch
+  and the `act` tier to act.
+- A join cannot have `any-app` in `targets`. Name each app by bundle id.
+- The operator is asked at the host for each join, unless they have always
+  allowed that join. A join is refused without a prompt when the screen is not
+  open, when its level does not allow the role, or when it is full.
+- A watcher sees everything on the screen.
+- Joining gives no app. To act in an app, your own lease must name it.
+- The screen's opener will see what an acting joiner puts there, in its
+  snapshots and recordings; it still cannot act in or read an app its own
+  lease does not name.
+- One join for each lease. A lease that joined cannot open a screen of its
+  own, and a lease that opened one cannot join another.
+- When the join is active, the receipt has `screenId` and `joinRole`, and the
+  layer tools use that screen. If the receipt says `consent: "pending"`, they
+  appear in `scout_computer_drive_status` after the operator accepts.
+
+What a member may do:
+
+| Tool | Opener | Acting member | Watching member |
+| --- | --- | --- | --- |
+| `scout_computer_layer_status`, `scout_computer_layer_snapshot` | yes | yes | yes |
+| `scout_computer_layer_place`, acts on the screen | apps its lease names | apps its own lease names | no |
+| `scout_computer_layer_close`, `scout_computer_layer_pip`, `scout_computer_layer_share` | yes | no | no |
+
+`scout_computer_layer_status` reports `sharing` and `members`: each member's
+name with `opener`, `act` or `watch`. Pointer acts on one screen run one at a
+time, so an act can answer `screen_busy`: retry it.
+
+The screen closes for everyone when its opener's lease ends, and every window
+goes back. When a joined agent's lease ends, only the windows it placed go
+back and the screen stays.
+
+Sharing and joining work only under a scoped lease, on a host whose Scout
+Computer serves shared agent screens. On any other host they are refused, and
+nothing is run another way.
 
 Close the layer when the work ends. Windows return to their original frames.
 

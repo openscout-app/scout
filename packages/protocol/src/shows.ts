@@ -1,3 +1,6 @@
+export const SHOW_AUDIENCES = ["pair", "review", "social"] as const;
+export type ShowAudience = (typeof SHOW_AUDIENCES)[number];
+
 /** Immutable, runtime-owned snapshots selected by an agent, not conversation attachments. */
 export interface ScoutShow {
   id: string;
@@ -18,6 +21,7 @@ export interface ScoutShow {
   title?: string;
   caption?: string;
   questions?: string[];
+  audience?: ShowAudience;
   packetId?: string;
   packetIndex?: number;
   /**
