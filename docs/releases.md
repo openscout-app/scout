@@ -52,8 +52,9 @@ is not public `openscout-app/scout` `main`.
 
 ## Publication ownership
 
-This public repository owns `@openscout/protocol` and `@openscout/scout`.
-Other workspaces share the source version but are not separately supported npm
+This public repository owns `@openscout/protocol`, `@openscout/agent-sessions`,
+`@openscout/runtime`, `@openscout/pairing` and `@openscout/scout`, published in
+that order at one version. Other workspaces share the source version but are not separately supported npm
 releases. Native macOS/iOS apps remain in the private product repository.
 
 Stable releases publish from the hosted `release-package-npm.yml` workflow, so
@@ -688,7 +689,7 @@ signed artifacts, not npm OIDC provenance. Historical schema-1 receipts remain
 readable through their bound authority.
 
 Provide `NPM_TOKEN` or the local secret-store entry `OPENSCOUT_NPM_TOKEN` with
-permission to publish both packages and update their dist-tags. The script uses
+permission to publish every package in the set and update their dist-tags. The script uses
 a private temporary npm configuration and removes it on exit. Local publication
 explicitly disables npm provenance generation. It neither stores credentials in
 receipts nor falls back to hosted credentials. Signed build prerequisites still
@@ -728,18 +729,30 @@ read and mutation, including when the inherited login has a different scope regi
 Token authentication remains the default, and both local modes retain the same
 source, signing, artifact, receipt, staging, and promotion gates.
 
-Local publication uploads protocol and Scout under a version-specific staging
-tag, verifies both against retained candidates, and only then promotes the pair
-to `latest`. A fresh release must advance the current versions and begin with
-both package versions unused. A matching completed release is idempotent. A
+Local publication uploads the package set under a version-specific staging
+tag, verifies each package against its retained candidate, and only then promotes
+the set to `latest`. A fresh release must advance the current versions and begin
+with every package version unused. A matching completed release is idempotent. A
 complete immutable pair may resume missing dist-tag promotion only with its
 exact retained receipt. A retained bundle for the current HEAD marks a local
 release already in progress: finishing a pair that is already on npm does not
 need `--local-publish`, but uploading either package still does.
-The ordinary publisher still rejects a partial local pair. A protocol-first
-local interruption may use the explicit retained recovery command below. Changed
+The ordinary publisher still rejects a partial local set. The retained recovery
+command below handles only releases whose source publishes protocol and Scout
+alone. A partial local five-package upload cannot be resumed: choose a fresh
+version. Changed
 artifacts, wrong source, missing receipt, foreign authority, and historical
 candidates remain forbidden.
+
+### The first release of a package
+
+npm trusted publishing is configured on a package that already exists, so hosted
+publication refuses a package npm has never seen, before it builds anything.
+Publish a minimal `0.0.1` placeholder of the new package by hand, then configure
+`release-package-npm.yml` with the `Production` environment as its trusted
+publisher. npm expires a configuration that has not published within two days,
+so do this just before the release. Hosted publication accepts packages whose
+`latest` versions differ and brings them to the release version.
 
 After registry verification succeeds, the command creates or verifies the final
 public GitHub release, without marking it Latest, and attaches `receipt.json`. Existing receipts are never

@@ -285,14 +285,18 @@ jobs:
             );
           }
 
-          const cli = JSON.parse(readFileSync("packages/cli/package.json", "utf8"));
-          if (cli.name !== "@openscout/scout") {
-            throw new Error(`Unexpected public package name: ${cli.name}`);
-          }
-
-          const protocol = JSON.parse(readFileSync("packages/protocol/package.json", "utf8"));
-          if (protocol.name !== "@openscout/protocol") {
-            throw new Error(`Unexpected public package name: ${protocol.name}`);
+          const publicPackages = {
+            "packages/protocol": "@openscout/protocol",
+            "packages/agent-sessions": "@openscout/agent-sessions",
+            "packages/runtime": "@openscout/runtime",
+            "packages/pairing": "@openscout/pairing",
+            "packages/cli": "@openscout/scout",
+          };
+          for (const [dir, name] of Object.entries(publicPackages)) {
+            const pkg = JSON.parse(readFileSync(`${dir}/package.json`, "utf8"));
+            if (pkg.name !== name || pkg.private === true) {
+              throw new Error(`Unexpected public package in ${dir}: ${pkg.name}${pkg.private ? " (private)" : ""}`);
+            }
           }
           JS
 
