@@ -499,4 +499,35 @@ describe("scout radar and scout peek commands", () => {
     expect(() => parseRadarCommandOptions(["--since", "today"], "/local/cwd")).toThrow("invalid --since duration");
     expect(() => parseRadarCommandOptions(["--since", "0h"], "/local/cwd")).toThrow("invalid --since duration");
   });
+
+  test("disambiguates duplicate linked agent handles in radar table with copy-pasteable native session ids", () => {
+    const base = makeRadar().sessions[0]!;
+    const rendered = renderObservedSessionRadar(
+      makeRadar({
+        totalMatched: 3,
+        sessions: [
+          {
+            ...base,
+            identity: { nodeId: "remote-box", harness: "claude", nativeSessionId: "sess-one-111" },
+            links: [{ kind: "agent", id: "shared.agent" }],
+          },
+          {
+            ...base,
+            identity: { nodeId: "remote-box", harness: "claude", nativeSessionId: "sess-two-222" },
+            links: [{ kind: "agent", id: "shared.agent" }],
+          },
+          {
+            ...base,
+            identity: { nodeId: "remote-box", harness: "codex", nativeSessionId: "sess-three-333" },
+            links: [{ kind: "agent", id: "unique.agent" }],
+          },
+        ],
+      }),
+    );
+
+    expect(rendered).toContain("sess-one-111 (claude)");
+    expect(rendered).toContain("sess-two-222 (claude)");
+    expect(rendered).toContain("unique.agent (codex)");
+    expect(rendered).not.toContain("shared.agent (claude)");
+  });
 });
