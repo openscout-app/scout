@@ -140,4 +140,38 @@ describe("MCP scout_computer_* tools", () => {
       await Promise.all([client.close(), server.close()]);
     }
   });
+
+  test("scout_computer_drive_note describes the activity line and returns a failed receipt as an error", async () => {
+    const server = new McpServer({ name: "scout-computer-note-test", version: "0.0.1" });
+    registerComputerTools(server, {
+      ...fakeComputerClient(),
+      async driveNote(opts) {
+        if (opts.line === "fail") {
+          return { source: "scout-computer", ok: false, action: "drive_note", error: "Unsupported method drive.touch", at: 1000 };
+        }
+        return { source: "scout-computer", ok: true, action: "drive_note", leaseId: "lease-1", data: { line: "x".repeat(200), truncated: true, status: "driving" }, at: 1000 };
+      },
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test-client", version: "0.0.1" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const { tools } = await client.listTools();
+      const description = tools.find((tool) => tool.name === "scout_computer_drive_note")?.description ?? "";
+      expect(description).toContain("current activity line");
+      expect(description).toContain("data.truncated");
+
+      const failed = await client.callTool({ name: "scout_computer_drive_note", arguments: { line: "fail" } });
+      expect(failed.isError).toBe(true);
+      const failedReceipt = JSON.parse((failed.content as Array<{ text: string }>)[0]!.text);
+      expect(failedReceipt).toMatchObject({ ok: false, action: "drive_note", error: "Unsupported method drive.touch" });
+
+      const trimmed = await client.callTool({ name: "scout_computer_drive_note", arguments: { line: "x".repeat(260) } });
+      expect(trimmed.isError).toBe(false);
+      expect(JSON.parse((trimmed.content as Array<{ text: string }>)[0]!.text).data).toEqual({ line: "x".repeat(200), truncated: true, status: "driving" });
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
 });

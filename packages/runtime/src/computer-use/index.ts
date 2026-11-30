@@ -285,6 +285,24 @@ function layerSubjectFromStatus(status: ComputerLayerStatus): { bundleId?: strin
   return first.bundleId ? { bundleId: first.bundleId } : first.pid !== undefined ? { pid: first.pid } : undefined;
 }
 
+/** The host agent keeps at most this many characters of a lease's activity line. */
+export const DRIVE_NOTE_MAX_CHARACTERS = 200;
+
+/**
+ * Makes a drive note safe for the one-line supervision HUD: control characters
+ * and line breaks become spaces, runs of whitespace collapse, and the line is
+ * cut to the length the host agent stores.
+ */
+export function normalizeDriveNoteLine(raw: string): { line: string; truncated: boolean } {
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const characters = Array.from(new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(cleaned), (part) => part.segment);
+  if (characters.length <= DRIVE_NOTE_MAX_CHARACTERS) return { line: cleaned, truncated: false };
+  return { line: characters.slice(0, DRIVE_NOTE_MAX_CHARACTERS).join("").trimEnd(), truncated: true };
+}
+
 export interface ScoutComputerClient {
   status(): Promise<ComputerStatus>;
   driveStatus(): Promise<{ connected: boolean; state: string; leases: ComputerDriveLeaseSummary[] }>;
@@ -901,29 +919,45 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
 
     async driveNote(opts): Promise<ComputerReceipt> {
       const at = Date.now();
-      const line = opts.line.trim();
-      if (!line) {
+      const note = normalizeDriveNoteLine(opts.line);
+      if (!note.line) {
         return { source: "scout-computer", ok: false, action: "drive_note", error: "drive_note requires a non-empty line.", at };
       }
-      const params: Record<string, string> = { line };
+      // The host agent has no drive.note method. A note is the lease's activity
+      // line, which drive.touch stores. Only leaseId and watchActivity are sent:
+      // the agent leaves the tier and watch target alone when they are omitted.
+      const params: Record<string, string> = { watchActivity: note.line };
       if (opts.leaseId) params.leaseId = opts.leaseId;
-      const res = await agentRpc("drive.note", params);
+      const res = await agentRpc("drive.touch", params);
       if (!res.ok) {
         return {
           source: "scout-computer",
           ok: false,
           action: "drive_note",
           ...(opts.leaseId ? { leaseId: opts.leaseId } : {}),
-          error: res.error ?? "Scout Computer rejected drive.note.",
+          error: res.error ?? "Scout Computer rejected the drive note.",
           at,
         };
       }
+      const lease = res.result?.lease ? (parseJsonOrText(res.result.lease) as ComputerDriveLeaseSummary) : undefined;
+      if (res.result?.status !== "driving") {
+        // drive.touch answers { status: "idle" } when no active lease matched, so nothing was stored.
+        return {
+          source: "scout-computer",
+          ok: false,
+          action: "drive_note",
+          ...(opts.leaseId ? { leaseId: opts.leaseId } : {}),
+          error: "Scout Computer has no active drive lease for this note; call scout_computer_drive_begin first.",
+          at,
+        };
+      }
+      const leaseId = opts.leaseId ?? lease?.leaseId;
       return {
         source: "scout-computer",
         ok: true,
         action: "drive_note",
-        ...(opts.leaseId ? { leaseId: opts.leaseId } : {}),
-        data: { line, ...(res.result ?? {}) },
+        ...(leaseId ? { leaseId } : {}),
+        data: { line: note.line, truncated: note.truncated, status: res.result.status },
         at,
       };
     },

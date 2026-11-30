@@ -25,7 +25,11 @@ Usage:
   scout computer key <key> [--modifiers <cmd,shift,...>] [--bundle-id <id> | --app <name> | --pid <n>] [--lease-id <id>] [--json]
   scout computer scroll [--delta-y <n>] [--delta-x <n>] [--x <n>] [--y <n>] [--lease-id <id>] [--json]
   scout computer drag --from-x <n> --from-y <n> --to-x <n> --to-y <n> [--lease-id <id>] [--json]
-  scout computer ocr <imagePath> [--json]`;
+  scout computer ocr <imagePath> [--json]
+
+drive note sets the active drive's current activity line, shown to the operator
+in the supervision HUD. Each note replaces the last one. Line breaks and control
+characters become spaces; a line over 200 characters is trimmed.`;
 
 const BOOLEAN_FLAGS = new Set(["raise", "launch", "pointer-control", "full", "no-pip", "pip"]);
 
@@ -127,7 +131,10 @@ export async function runComputerCommand(
     if (context.output.mode === "json") {
       context.output.writeValue(receipt, () => "");
     } else if (receipt.ok) {
-      context.output.writeText(`${receipt.action}: ok${receipt.leaseId ? ` · ${receipt.leaseId}` : ""}`);
+      const trimmed = action === "note" && (receipt.data as { truncated?: boolean } | undefined)?.truncated === true;
+      context.output.writeText(
+        `${receipt.action}: ok${receipt.leaseId ? ` · ${receipt.leaseId}` : ""}${trimmed ? " · trimmed to 200 characters" : ""}`,
+      );
     } else {
       throw new ScoutCliError(receipt.error ?? `computer drive ${action} failed`);
     }

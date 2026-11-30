@@ -92,7 +92,10 @@ export function registerComputerTools(
     "scout_computer_drive_note",
     {
       title: "Scout Computer · Drive Note",
-      description: "Write a short status beat (under 80 characters) to the floating Scout Computer supervision HUD.",
+      description:
+        "Set the active drive run's current activity line (keep it under 80 characters), shown to the operator in the floating Scout Computer supervision HUD. " +
+        "Each note replaces the previous one; it is not appended to a log. Needs an active drive lease. " +
+        "Line breaks and control characters become spaces, and a line over 200 characters is trimmed (the receipt then has data.truncated: true and the stored line).",
       inputSchema: {
         line: z.string().min(1),
         leaseId: z.string().optional(),
