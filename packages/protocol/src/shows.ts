@@ -15,7 +15,11 @@ export interface ScoutShow {
   mediaType: string;
   byteSize: number;
   sha256: string;
+  title?: string;
   caption?: string;
+  questions?: string[];
+  packetId?: string;
+  packetIndex?: number;
   /**
    * The caller's idempotency key for `POST /v1/shows`, scoped to `agentId`.
    * Repeating it returns this show and copies nothing.
@@ -25,14 +29,35 @@ export interface ScoutShow {
   requestPath?: string;
   createdAt: number;
 }
+
+export interface ScoutShowDetailResponse {
+  show: ScoutShow;
+  revisions: ScoutShow[];
+  packet: ScoutShow[];
+  url: string;
+}
+
 export const SHOW_LIMITS = {
   fileBytes: 128 * 1024 * 1024,
   storeBytes: 1024 * 1024 * 1024,
   records: 10_000,
+  titleCharacters: 200,
   captionCharacters: 4000,
+  questionCharacters: 400,
+  maxQuestions: 8,
+  maxPacketFiles: 12,
   requestIdCharacters: 256,
 } as const;
+
 /** A show's `id`: one fixed render. */
 export const SHOW_ID_PATTERN = /^[a-f0-9-]{36}$/;
 /** A show's `itemId`: one page across its renders. */
 export const SHOW_ITEM_ID_PATTERN = /^[a-f0-9]{64}$/;
+
+export const DEFAULT_SCOUT_SHOW_WEB_ORIGIN = "http://127.0.0.1:43120";
+
+/** Canonical discussion URL for a shown item or packet on Scout Web. */
+export function buildShowUrl(id: string, webOrigin?: string | null): string {
+  const base = (webOrigin?.trim() || DEFAULT_SCOUT_SHOW_WEB_ORIGIN).replace(/\/+$/, "");
+  return `${base}/show/${encodeURIComponent(id)}`;
+}
