@@ -280,9 +280,6 @@ validate_channel_baseline() {
   if [[ "$FINAL_NPM_TAG" == "dev" ]]; then
     local index stable previous
     for index in "${!PUBLISH_PACKAGES[@]}"; do
-      if [[ "${PACKAGE_UNPUBLISHED[$index]:-0}" == "1" ]]; then
-        echo "ERROR: dev cannot carry the first release of ${PACKAGE_NAMES[$index]}; publish it to latest first" >&2; exit 1
-      fi
       stable=$(npm_view_field "${PACKAGE_NAMES[$index]}" "dist-tags.latest")
       [[ "$stable" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
         echo "ERROR: dev requires a stable latest baseline" >&2; exit 1;
@@ -343,9 +340,7 @@ validate_channel_baseline() {
     if [[ -z "$baseline" ]]; then
       baseline="$latest"
     elif [[ "$latest" != "$baseline" ]]; then
-      # A local release converges a split baseline only when ship-release.mjs
-      # --converge-latest named this exact version.
-      if [[ "$DIRECT_FINAL_PUBLISH" == "1" || "${SCOUT_NPM_CONVERGE_LATEST:-}" == "$release_version" ]]; then
+      if [[ "$DIRECT_FINAL_PUBLISH" == "1" ]]; then
         skewed_baseline=1
       else
         echo "ERROR: npm latest baseline is split across the public package set: ${PACKAGE_CHANNEL[*]}" >&2
@@ -374,6 +369,12 @@ inspect_registry_state() {
     if latest=$(npm view "$name" "dist-tags.${FINAL_NPM_TAG}" "${NPM_READ_ARGS[@]}" 2>"$error_file"); then
       PACKAGE_CHANNEL[$index]="$latest"
     elif [[ "$(<"$error_file")" == *"code E404"* && "${PACKAGE_EXISTS[$index]}" == "0" ]]; then
+      # Trusted publishing is configured on an existing package, so a hosted
+      # upload of a new one would fail partway through the set.
+      if [[ "$DIRECT_FINAL_PUBLISH" == "1" ]]; then
+        echo "ERROR: ${name} has never been published; publish a placeholder version and configure its trusted publisher first" >&2
+        exit 1
+      fi
       PACKAGE_UNPUBLISHED[$index]=1
       PACKAGE_CHANNEL[$index]=""
       echo "  ✓ ${name} has never been published; ${release_version} is its first release"

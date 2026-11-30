@@ -746,21 +746,13 @@ candidates remain forbidden.
 
 ### The first release of a package
 
-npm trusted publishing is configured on a package that already exists, so a new
-package's first version needs a local release. npm also points `latest` at a
-package's first version whatever tag it is published under. A held candidate
-therefore refuses a new package, and so does a dev release.
-
-Local publication refuses a set whose `latest` versions differ.
-`--converge-latest` accepts the difference for the named version only, and still
-refuses to move any package backward:
-
-```bash
-bun run ship -- <version> --execute --yes --local-publish --converge-latest --auth npm-login
-```
-
-Afterward, configure `release-package-npm.yml` as the trusted publisher of each
-new package before the next hosted release.
+npm trusted publishing is configured on a package that already exists, so hosted
+publication refuses a package npm has never seen, before it builds anything.
+Publish a minimal `0.0.1` placeholder of the new package by hand, then configure
+`release-package-npm.yml` with the `Production` environment as its trusted
+publisher. npm expires a configuration that has not published within two days,
+so do this just before the release. Hosted publication accepts packages whose
+`latest` versions differ and brings them to the release version.
 
 After registry verification succeeds, the command creates or verifies the final
 public GitHub release, without marking it Latest, and attaches `receipt.json`. Existing receipts are never
