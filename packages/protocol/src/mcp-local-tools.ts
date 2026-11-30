@@ -14,7 +14,7 @@ export const SCOUT_MCP_LOCAL_DEFAULT_TOOLS = [
   "scout_computer_drive_status", "scout_computer_drive_note",
   "scout_computer_layer_open", "scout_computer_layer_close",
   "scout_computer_layer_status", "scout_computer_layer_snapshot",
-  "scout_computer_layer_pip",
+  "scout_computer_layer_pip", "scout_computer_layer_place",
   "scout_computer_windows", "scout_computer_screenshot",
   "scout_computer_focus", "scout_computer_inspect", "scout_computer_act",
 ] as const;

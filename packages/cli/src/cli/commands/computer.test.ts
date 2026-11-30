@@ -49,24 +49,28 @@ function stubClient(): { client: ScoutComputerClient; calls: Array<{ method: str
       calls.push({ method: "driveNote", args });
       return { source: "scout-computer", ok: true, action: "drive_note", leaseId: args.leaseId, data: args, at: 1000 };
     },
-    async layerStatus() {
-      calls.push({ method: "layerStatus", args: undefined });
+    async layerStatus(args) {
+      calls.push({ method: "layerStatus", args });
       return { active: false, owner: "detached" };
     },
     async layerOpen(args) {
       calls.push({ method: "layerOpen", args });
       return { source: "scout-computer", ok: true, action: "layer_open", data: { active: true }, at: 1000 };
     },
-    async layerClose() {
-      calls.push({ method: "layerClose", args: undefined });
+    async layerClose(args) {
+      calls.push({ method: "layerClose", args });
       return { source: "scout-computer", ok: true, action: "layer_close", data: { active: false }, at: 1000 };
     },
     async layerSnapshot(args) {
       calls.push({ method: "layerSnapshot", args });
       return { source: "scout-computer", ok: true, action: "layer_snapshot", outputPath: args?.out ?? "/tmp/layer.png", at: 1000 };
     },
-    async layerPip() {
-      calls.push({ method: "layerPip", args: undefined });
+    async layerPlace(args) {
+      calls.push({ method: "layerPlace", args });
+      return { source: "scout-computer", ok: true, action: "layer_place", data: { count: 1 }, at: 1000 };
+    },
+    async layerPip(args) {
+      calls.push({ method: "layerPip", args });
       return { source: "scout-computer", ok: true, action: "layer_pip", data: { active: true }, at: 1000 };
     },
     async listWindows(args) {
@@ -254,6 +258,36 @@ describe("scout computer CLI", () => {
     await runComputerCommand(help.context, ["help"], client);
     expect(help.lines[0]).toContain("--lease-id <id> --drive-token <token>");
     expect(help.lines[0]).toContain("SCOUT_DRIVE_TOKEN=<token>");
+  });
+
+  test("layer commands pass --lease-id, the drive token and --screen-id through", async () => {
+    const { client, calls } = stubClient();
+    const run = makeContext("plain");
+    const ref = { leaseId: "lease-3", driveToken: "tok", screenId: "screen-1" };
+    const flags = ["--lease-id", "lease-3", "--drive-token", "tok", "--screen-id", "screen-1"];
+    await runComputerCommand(run.context, ["layer", "open", "--width", "1440", "--height", "900", "--lease-id", "lease-3", "--drive-token", "tok"], client);
+    expect(calls.at(-1)).toMatchObject({ method: "layerOpen", args: { width: 1440, height: 900, leaseId: "lease-3", driveToken: "tok" } });
+    await runComputerCommand(run.context, ["layer", "status", ...flags], client);
+    expect(calls.at(-1)).toEqual({ method: "layerStatus", args: ref });
+    await runComputerCommand(run.context, ["layer", "snapshot", "--full", ...flags], client);
+    expect(calls.at(-1)).toMatchObject({ method: "layerSnapshot", args: { full: true, ...ref } });
+    await runComputerCommand(run.context, ["layer", "pip", ...flags], client);
+    expect(calls.at(-1)).toEqual({ method: "layerPip", args: ref });
+    await runComputerCommand(run.context, ["layer", "close", ...flags], client);
+    expect(calls.at(-1)).toEqual({ method: "layerClose", args: ref });
+    await runComputerCommand(run.context, ["layer", "open", "--apps", "com.apple.mail, com.apple.Safari", "--lease-id", "lease-3", "--drive-token", "tok"], client);
+    expect(calls.at(-1)).toMatchObject({ method: "layerOpen", args: { apps: ["com.apple.mail", "com.apple.Safari"], leaseId: "lease-3", driveToken: "tok" } });
+    await runComputerCommand(run.context, ["layer", "place", "--apps", "com.apple.mail", ...flags], client);
+    expect(calls.at(-1)).toEqual({ method: "layerPlace", args: { apps: ["com.apple.mail"], ...ref } });
+    await expect(runComputerCommand(run.context, ["layer", "place", "--lease-id", "lease-3"], client)).rejects.toThrow("--apps");
+    await expect(runComputerCommand(run.context, ["layer", "open", "--apps", "com.apple.mail"], client)).rejects.toThrow("--lease-id");
+    // Without --lease-id nothing about a lease is passed.
+    await runComputerCommand(run.context, ["layer", "close", "--screen-id", "screen-1"], client);
+    expect(calls.at(-1)).toEqual({ method: "layerClose", args: {} });
+    const help = makeContext("plain");
+    await runComputerCommand(help.context, ["help"], client);
+    expect(help.lines[0]).toContain("--screen-id <id>");
+    expect(help.lines[0]).toContain("go back when the run ends");
   });
 
   test("read commands pass --lease-id through", async () => {

@@ -104,6 +104,7 @@ export const LEASED_COMPUTER_METHODS = Object.freeze([
   "windows.order", "windows.list", "ui.inspect", "capture.ocr", "allowances.show",
   "pointer.click", "pointer.scroll", "pointer.drag", "input.key", "input.text", "ui.press", "ui.setValue",
   "screen.open", "screen.close", "screen.status", "screen.snapshot", "screen.pip", "screen.record.start", "screen.record.stop",
+  "screen.place", "capture.recordStop",
 ] as const);
 
 /** The contract's bracket codes and the status each answers with. */
@@ -135,6 +136,9 @@ const LEASE_OVER_CODES = new Set(["lease_unknown", "lease_refused", "lease_ended
 const BRACKET_CODE = /^\[([a-z][a-z_]{0,39})\]\s*/;
 const BUNDLE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/;
 const LEASE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const RECORDING_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+/** Apps in one screen.open or screen.place: the agent's own cap. */
+const SCREEN_APPS_MAX = 4;
 const SCREEN_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const KEY_NAME = /^[A-Za-z0-9_+.-]{1,32}$/;
 const MODIFIERS = new Set(["cmd", "command", "shift", "alt", "option", "ctrl", "control", "fn"]);
@@ -218,8 +222,25 @@ function appTarget(input: Fields, params: Record<string, string>, options: { bun
   put(params, "pid", pid);
 }
 
-function screenId(input: Fields, params: Record<string, string>): void {
-  put(params, "screenId", text(input, "screenId", { pattern: SCREEN_ID, required: true }));
+function screenId(input: Fields, params: Record<string, string>, required = true): void {
+  put(params, "screenId", text(input, "screenId", { pattern: SCREEN_ID, required }));
+}
+
+/**
+ * Apps whose open windows move to the agent's own screen: bundle ids only, at
+ * most four. The agent moves an app only when the lease names it, so the
+ * wildcard and the screen's own name are refused here, before the call.
+ */
+function screenApps(input: Fields, params: Record<string, string>, required: boolean): void {
+  const apps = list(input, "apps", SCREEN_APPS_MAX);
+  if (!apps?.length) {
+    if (required || apps) throw new InvalidInput(`apps is required: a list of 1 to ${SCREEN_APPS_MAX} bundle ids.`);
+    return;
+  }
+  for (const app of apps) {
+    if (app === "any-app" || app === "agent-screen" || !BUNDLE_ID.test(app)) throw new InvalidInput(`apps must be bundle ids such as com.apple.Safari, at most ${SCREEN_APPS_MAX}.`);
+  }
+  params.apps = apps.join(",");
 }
 
 const capped = (value: unknown, max: number = HOST_AGENT_COMPUTER_LIMITS.resultString): string | undefined =>
@@ -298,7 +319,33 @@ type Operation = {
 
 const fields = (result: Record<string, string>) => shaped(result);
 const withElement = (result: Record<string, string>) => shaped(result, ["element"]);
-const screenResult = fields;
+/**
+ * A screen answer. `apps` arrives as one JSON string: a list of
+ * {bundleId, onScreen, pid, windows}. Only those four are copied, each checked
+ * for type, and the list is cut to the cap. Anything else unreadable is left out.
+ */
+function screenResult(result: Record<string, string>): Record<string, unknown> {
+  const body = plain(result, ["apps"]);
+  const raw = result.apps;
+  if (typeof raw !== "string") return body;
+  let value: unknown;
+  try { value = raw.length <= 8_192 ? JSON.parse(raw) : undefined; } catch { value = undefined; }
+  if (!Array.isArray(value)) { body.appsUnreadable = "true"; return body; }
+  const apps: Array<Record<string, unknown>> = [];
+  for (const entry of value.slice(0, SCREEN_APPS_MAX)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const { bundleId, onScreen, pid, windows } = entry as Record<string, unknown>;
+    if (typeof bundleId !== "string" || !BUNDLE_ID.test(bundleId)) continue;
+    apps.push({
+      bundleId,
+      ...(typeof onScreen === "boolean" ? { onScreen } : {}),
+      ...(typeof pid === "number" && Number.isInteger(pid) && pid > 0 ? { pid } : {}),
+      ...(typeof windows === "number" && Number.isInteger(windows) && windows >= 0 ? { windows } : {}),
+    });
+  }
+  body.apps = apps;
+  return body;
+}
 const screenOnly = (input: Fields) => { const params: Record<string, string> = {}; screenId(input, params); return params; };
 
 /** The leased operations: one route each, mirroring the wire contract's methods. */
@@ -480,19 +527,56 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
     methods: ["screen.open"], lease: "required", timeoutMs: 20_000,
     params(input) {
       const params: Record<string, string> = {};
-      const width = number(input, "width", { min: 320, max: 7_680, integer: true });
-      const height = number(input, "height", { min: 240, max: 4_320, integer: true });
+      // The agent's own bounds for its screen.
+      const width = number(input, "width", { min: 640, max: 3_840, integer: true });
+      const height = number(input, "height", { min: 400, max: 2_160, integer: true });
       if ((width === undefined) !== (height === undefined)) throw new InvalidInput("width and height must be given together.");
       put(params, "width", width);
       put(params, "height", height);
+      const pip = flag(input, "pip");
+      if (pip !== undefined) params.pip = pip ? "on" : "off";
       put(params, "record", flag(input, "record"));
+      // The named apps' open windows move to the agent's own screen, and go back when the run ends.
+      screenApps(input, params, false);
       return params;
     },
     result: screenResult,
   },
+  "POST /screen/place": {
+    methods: ["screen.place"], lease: "required", timeoutMs: 20_000,
+    params(input) {
+      const params: Record<string, string> = {};
+      screenId(input, params, false);
+      screenApps(input, params, true);
+      return params;
+    },
+    result: screenResult,
+  },
+  "POST /record/stop": {
+    // Ends one recording begun under this lease. The agent waits for its helper to finish the movie.
+    methods: ["capture.recordStop"], lease: "required", timeoutMs: 15_000,
+    params(input) {
+      const params: Record<string, string> = {};
+      put(params, "recordingId", text(input, "recordingId", { pattern: RECORDING_ID, required: true }));
+      return params;
+    },
+    result: fields,
+  },
   "POST /screen/close": { methods: ["screen.close"], lease: "required", timeoutMs: 15_000, params: screenOnly, result: screenResult },
   "POST /screen/status": { methods: ["screen.status"], lease: "required", params: screenOnly, result: screenResult },
-  "POST /screen/snapshot": { methods: ["screen.snapshot"], lease: "required", timeoutMs: 15_000, params: screenOnly, result: screenResult },
+  "POST /screen/snapshot": {
+    methods: ["screen.snapshot"], lease: "required", timeoutMs: 15_000,
+    params(input) {
+      // A lease has one screen, so the id may be left out.
+      const params: Record<string, string> = {};
+      screenId(input, params, false);
+      // One window of the screen, or the whole of it.
+      put(params, "windowId", number(input, "windowId", { min: 1, max: 4_294_967_295, integer: true }));
+      put(params, "full", flag(input, "full"));
+      return params;
+    },
+    result: screenResult,
+  },
   "POST /screen/pip": { methods: ["screen.pip"], lease: "required", params: screenOnly, result: screenResult },
   "POST /screen/record/start": { methods: ["screen.record.start"], lease: "required", timeoutMs: 15_000, params: screenOnly, result: screenResult },
   "POST /screen/record/stop": { methods: ["screen.record.stop"], lease: "required", timeoutMs: 30_000, params: screenOnly, result: screenResult },
@@ -872,7 +956,7 @@ export async function handleHostAgentComputerRoute(
   const observes = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/windows/order" || url.pathname === "/v1/host-agent/computer/windows/list" || url.pathname === "/v1/host-agent/computer/inspect" || url.pathname === "/v1/host-agent/computer/ocr" || url.pathname === "/v1/host-agent/computer/screenshot");
   const windows = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/activate" || url.pathname === "/v1/host-agent/computer/window/frame" || url.pathname === "/v1/host-agent/computer/window/set-frame");
   const acts = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/click" || url.pathname === "/v1/host-agent/computer/scroll" || url.pathname === "/v1/host-agent/computer/drag" || url.pathname === "/v1/host-agent/computer/key" || url.pathname === "/v1/host-agent/computer/text" || url.pathname === "/v1/host-agent/computer/press" || url.pathname === "/v1/host-agent/computer/set-value" || url.pathname === "/v1/host-agent/computer/launch");
-  const screens = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/screen/open" || url.pathname === "/v1/host-agent/computer/screen/close" || url.pathname === "/v1/host-agent/computer/screen/status" || url.pathname === "/v1/host-agent/computer/screen/snapshot" || url.pathname === "/v1/host-agent/computer/screen/pip" || url.pathname === "/v1/host-agent/computer/screen/record/start" || url.pathname === "/v1/host-agent/computer/screen/record/stop");
+  const screens = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/screen/open" || url.pathname === "/v1/host-agent/computer/screen/close" || url.pathname === "/v1/host-agent/computer/screen/status" || url.pathname === "/v1/host-agent/computer/screen/snapshot" || url.pathname === "/v1/host-agent/computer/screen/pip" || url.pathname === "/v1/host-agent/computer/screen/record/start" || url.pathname === "/v1/host-agent/computer/screen/record/stop" || url.pathname === "/v1/host-agent/computer/screen/place" || url.pathname === "/v1/host-agent/computer/record/stop");
   if (!(reads || allowances || drives || observes || windows || acts || screens)) return false;
 
   const context = request.transportContext;

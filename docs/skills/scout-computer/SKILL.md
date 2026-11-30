@@ -89,6 +89,12 @@ over is gone and its windows are back: stop, tell the user, call
 `scout_computer_layer_close` to acknowledge, and open another only if they ask.
 If the user hid the viewer, `scout_computer_layer_pip` brings it back.
 
+Under a scoped lease (one begun with `targets`), the layer tools use that
+lease's own agent screen. Name apps by bundle id with `apps` on
+`scout_computer_layer_open`, or later with `scout_computer_layer_place`: all
+the open windows of those apps move to the agent's own screen, and they go
+back when the run ends. The lease must name each app and `agent-screen`.
+
 Close the layer when the work ends. Windows return to their original frames.
 
 ## Observe, resolve, act

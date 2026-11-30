@@ -104,7 +104,7 @@ test("the route list, the mesh matrix and the router agree, and every route is l
   const matrix = meshRouteMatrixEntries();
   const inMatrix = Object.keys(matrix).filter((route) => route.includes(`${P}/`)).sort();
   expect(inMatrix).toEqual([...HOST_AGENT_COMPUTER_ROUTES].sort());
-  expect(HOST_AGENT_COMPUTER_ROUTES).toHaveLength(32);
+  expect(HOST_AGENT_COMPUTER_ROUTES).toHaveLength(34);
   for (const route of HOST_AGENT_COMPUTER_ROUTES) expect(matrix[route]).toBe("local");
 });
 
@@ -158,6 +158,8 @@ test("an agent that predates leased computer use is unsupported on every route, 
     "/activate": { leaseId: LEASE, pid: 10 }, "/window/frame": { leaseId: LEASE, pid: 10 }, "/window/set-frame": { leaseId: LEASE, pid: 10, x: 0, y: 0, width: 10, height: 10 },
   };
   for (const name of ["close", "status", "snapshot", "pip", "record/start", "record/stop"]) bodies[`/screen/${name}`] = { leaseId: LEASE, screenId: "screen-1" };
+  bodies["/screen/place"] = { leaseId: LEASE, apps: ["com.apple.Safari"] };
+  bodies["/record/stop"] = { leaseId: LEASE, recordingId: "rec-1" };
   const old = harness({ methods: OLD_METHODS }), none = harness({ methods: null });
   for (const route of HOST_AGENT_COMPUTER_ROUTES) {
     const [method, full] = route.split(" ") as [string, string];
@@ -306,6 +308,7 @@ test("a lease id is not enough: every leased route needs the drive token that be
     ["/windows/list", { pid: 1 }], ["/inspect", { pid: 1 }], ["/ocr", { pid: 1 }], ["/screenshot", { pid: 1 }], ["/window/frame", { pid: 1 }],
     ["/window/set-frame", { pid: 1, x: 0, y: 0, width: 5, height: 5 }], ["/screen/open", {}], ["/screen/close", { screenId: "s" }], ["/screen/status", { screenId: "s" }],
     ["/screen/snapshot", { screenId: "s" }], ["/screen/pip", { screenId: "s" }], ["/screen/record/start", { screenId: "s" }], ["/screen/record/stop", { screenId: "s" }],
+    ["/screen/place", { apps: ["com.apple.Safari"] }], ["/record/stop", { recordingId: "rec-1" }],
     ["/drive/touch", { note: "n" }], ["/drive/release", {}],
   ];
   const flipped = `${token.slice(0, -1)}${token.endsWith("A") ? "B" : "A"}`;
@@ -415,6 +418,26 @@ test("each method group sends only validated params and passes back the agent's 
       path: `/screen/${name}`, body: { leaseId: LEASE, screenId: "screen-1" }, method: `screen.${name.replace("/", ".")}`, params: { screenId: "screen-1", ...lease },
       result: { status: "ok", screenId: "screen-1", path: "/agent/own/folder/file.png" }, expect: { status: "ok", screenId: "screen-1", path: "/agent/own/folder/file.png", leaseId: LEASE },
     })),
+    { path: "/screen/snapshot", body: { leaseId: LEASE, screenId: "screen-1", windowId: 77, full: true }, method: "screen.snapshot", params: { screenId: "screen-1", windowId: "77", full: "true", ...lease },
+      result: { status: "ok", screenId: "screen-1" }, expect: { status: "ok", screenId: "screen-1", leaseId: LEASE } },
+    { path: "/screen/open", body: { leaseId: LEASE, pip: false, apps: ["com.apple.Safari", " com.apple.mail ", "com.apple.Safari"] }, method: "screen.open", params: { pip: "off", apps: "com.apple.Safari,com.apple.mail", ...lease },
+      result: { status: "open", screenId: "screen-1", displayId: "42", width: "1440", height: "900", pip: "off", count: "2",
+        apps: JSON.stringify([{ bundleId: "com.apple.Safari", onScreen: true, pid: 100, windows: 1, extra: "dropped" }, { bundleId: "com.apple.mail", onScreen: "yes", pid: -1, windows: 2 }, "junk", { bundleId: "../x" }]) },
+      expect: { status: "open", screenId: "screen-1", displayId: "42", width: "1440", height: "900", pip: "off", count: "2", leaseId: LEASE,
+        apps: [{ bundleId: "com.apple.Safari", onScreen: true, pid: 100, windows: 1 }, { bundleId: "com.apple.mail", windows: 2 }] } },
+    { path: "/screen/open", body: { leaseId: LEASE, pip: true }, method: "screen.open", params: { pip: "on", ...lease }, result: { status: "open" }, expect: { status: "open", leaseId: LEASE } },
+    { path: "/screen/place", body: { leaseId: LEASE, apps: "com.apple.Safari,com.apple.mail", screenId: "screen-1" }, method: "screen.place", params: { apps: "com.apple.Safari,com.apple.mail", screenId: "screen-1", ...lease },
+      result: { status: "placed", screenId: "screen-1", count: "1", apps: JSON.stringify(Array.from({ length: 9 }, (_, n) => ({ bundleId: `com.example.app${n}`, onScreen: false, pid: 10 + n, windows: 0 }))) },
+      expect: { status: "placed", screenId: "screen-1", count: "1", leaseId: LEASE, apps: Array.from({ length: 4 }, (_, n) => ({ bundleId: `com.example.app${n}`, onScreen: false, pid: 10 + n, windows: 0 })) } },
+    { path: "/screen/place", body: { leaseId: LEASE, apps: ["com.apple.Safari"] }, method: "screen.place", params: { apps: "com.apple.Safari", ...lease },
+      result: { status: "placed", apps: "not json" }, expect: { status: "placed", appsUnreadable: "true", leaseId: LEASE } },
+    { path: "/screen/snapshot", body: { leaseId: LEASE }, method: "screen.snapshot", params: { ...lease },
+      result: { status: "captured", screenId: "screen-1", path: "/agent/own/snap.png", width: "1440", height: "900", unchangedMs: "1200" },
+      expect: { status: "captured", screenId: "screen-1", path: "/agent/own/snap.png", width: "1440", height: "900", unchangedMs: "1200", leaseId: LEASE } },
+    { path: "/record/stop", body: { leaseId: LEASE, recordingId: "helper-1a2b" }, method: "capture.recordStop", params: { recordingId: "helper-1a2b", ...lease },
+      result: { status: "recorded", recordingId: "helper-1a2b", outputPath: "/agent/own/out/movie.mov" }, expect: { status: "recorded", recordingId: "helper-1a2b", outputPath: "/agent/own/out/movie.mov", leaseId: LEASE } },
+    { path: "/screen/open", body: { leaseId: LEASE, width: 640, height: 400 }, method: "screen.open", params: { width: "640", height: "400", ...lease }, result: { status: "open" }, expect: { status: "open", leaseId: LEASE } },
+    { path: "/screen/open", body: { leaseId: LEASE, width: 3840, height: 2160 }, method: "screen.open", params: { width: "3840", height: "2160", ...lease }, result: { status: "open" }, expect: { status: "open", leaseId: LEASE } },
     { path: "/activate", body: { leaseId: LEASE, bundleId: "com.apple.Safari" }, method: "app.activate", params: { bundleId: "com.apple.Safari", ...lease }, result: { status: "activated", pid: "9" }, expect: { status: "activated", pid: "9", leaseId: LEASE } },
     { path: "/window/frame", body: { leaseId: LEASE, pid: 9 }, method: "window.getFrame", params: { pid: "9", ...lease },
       result: { status: "window-frame", x: "0", y: "25", width: "800", height: "600" }, expect: { status: "window-frame", x: "0", y: "25", width: "800", height: "600", leaseId: LEASE } },
@@ -520,7 +543,12 @@ test("an invalid body is refused with 400 before the agent is asked anything", a
     ["/activate", { leaseId: LEASE }], ["/window/frame", { pid: 3 }], ["/window/set-frame", { leaseId: LEASE, pid: 3, x: 0, y: 0, width: 0, height: 10 }], ["/window/set-frame", { leaseId: LEASE, pid: 3, x: 0, y: 0 }],
     ["/set-value", { leaseId: LEASE, bundleId: "com.apple.Safari", label: "Name" }], ["/set-value", { leaseId: LEASE, bundleId: "com.apple.Safari", label: "Name", value: 4 }],
     ["/launch", { leaseId: LEASE, pid: 4 }], ["/launch", { leaseId: LEASE, bundleId: "/Applications/Safari.app" }],
-    ["/screen/open", { leaseId: LEASE, width: 800 }], ["/screen/open", { leaseId: LEASE, width: 10, height: 10 }], ["/screen/open", { leaseId: LEASE, record: "yes" }],
+    ["/screen/open", { leaseId: LEASE, width: 800 }], ["/screen/open", { leaseId: LEASE, width: 10, height: 10 }], ["/screen/open", { leaseId: LEASE, pip: "off" }], ["/screen/open", { leaseId: LEASE, apps: ["any-app"] }],
+    ["/screen/open", { leaseId: LEASE, apps: ["a.b", "c.d", "e.f", "g.h", "i.j"] }], ["/screen/open", { leaseId: LEASE, apps: ["com.apple.Safari; rm -rf"] }], ["/screen/open", { leaseId: LEASE, apps: [7] }],
+    ["/screen/place", { leaseId: LEASE }], ["/screen/place", { leaseId: LEASE, apps: [] }], ["/screen/place", { leaseId: LEASE, apps: ["agent-screen"] }], ["/screen/place", { leaseId: LEASE, apps: ["any-app"] }],
+    ["/screen/place", { leaseId: LEASE, apps: "a.b,c.d,e.f,g.h,i.j" }], ["/screen/place", { leaseId: LEASE, apps: ["com.apple.Safari"], screenId: "../x" }],
+    ["/record/stop", { leaseId: LEASE }], ["/record/stop", { leaseId: LEASE, recordingId: "../../etc/passwd" }], ["/record/stop", { leaseId: LEASE, recordingId: "a b" }], ["/screen/open", { leaseId: LEASE, width: 639, height: 400 }], ["/screen/open", { leaseId: LEASE, width: 640, height: 399 }],
+    ["/screen/open", { leaseId: LEASE, width: 3841, height: 2160 }], ["/screen/open", { leaseId: LEASE, width: 3840, height: 2161 }], ["/screen/snapshot", { leaseId: LEASE, screenId: "screen-1", windowId: 0 }], ["/screen/snapshot", { leaseId: LEASE, screenId: "screen-1", full: "yes" }], ["/screen/open", { leaseId: LEASE, record: "yes" }],
     ["/screen/close", { leaseId: LEASE }], ["/screen/snapshot", { leaseId: LEASE, screenId: "../../etc" }], ["/screen/status", { screenId: "screen-1" }],
     ["/click", []], ["/click", "x"], ["/click", null], ["/click", 4],
   ];

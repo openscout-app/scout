@@ -118,8 +118,12 @@ export function registerComputerTools(
     "scout_computer_layer_open",
     {
       title: "Scout Computer · Open Agent Layer",
-      description: "Move an app's windows (or a single window by windowId/windowTitle) onto a private virtual display with a small PiP viewer so Scout can act off the operator's screen using blink acts.",
+      description: "Move an app's windows (or a single window by windowId/windowTitle) onto a private virtual display with a small PiP viewer so Scout can act off the operator's screen using blink acts. " +
+        "Under a scoped lease (pass its leaseId, or the last one this session began) this goes through the runtime to the lease's own agent screen and is never run another way. There, apps (or bundleId) names up to 4 apps by bundle id, each of which the lease must name: all the open windows of those apps move to the agent's own screen, " +
+        "and they go back when the run ends. Leave pid, windowId and windowTitle out. Without apps the screen opens empty.",
       inputSchema: {
+        leaseId: z.string().optional(),
+        apps: z.array(z.string().min(1)).max(4).optional(),
         bundleId: z.string().optional(),
         pid: z.number().int().positive().optional(),
         width: z.number().int().positive().optional(),
@@ -134,26 +138,46 @@ export function registerComputerTools(
   );
 
   server.registerTool(
+    "scout_computer_layer_place",
+    {
+      title: "Scout Computer · Place Apps On Agent Screen",
+      description:
+        "Move apps onto the agent's own screen under a scoped lease. All the open windows of the named apps move to the agent's own screen, and they go back when the run ends. " +
+        "apps is 1 to 4 bundle ids; the lease must name each one and agent-screen, and include the act tier. Works only under a scoped lease (pass its leaseId, or the last one this session began): " +
+        "it goes through the runtime and is never run another way. Until data.apps shows an app onScreen, acts on that app are refused.",
+      inputSchema: {
+        apps: z.array(z.string().min(1)).min(1).max(4),
+        leaseId: z.string().optional(),
+        screenId: z.string().optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    },
+    async (args) => formatReceipt(await client.layerPlace(args)),
+  );
+
+  server.registerTool(
     "scout_computer_layer_close",
     {
       title: "Scout Computer · Close Agent Layer",
-      description: "Close the Scout Computer agent layer, restore moved windows to their original frames, and remove the virtual display.",
-      inputSchema: {},
+      description: "Close the Scout Computer agent layer, restore moved windows to their original frames, and remove the virtual display. " +
+        "Under a scoped lease (pass its leaseId, or the last one this session began) this goes through the runtime to the lease's own agent screen and is never run another way.",
+      inputSchema: { leaseId: z.string().optional(), screenId: z.string().optional() },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
-    async () => formatReceipt(await client.layerClose()),
+    async (args) => formatReceipt(await client.layerClose(args)),
   );
 
   server.registerTool(
     "scout_computer_layer_status",
     {
       title: "Scout Computer · Agent Layer Status",
-      description: "Read whether a Scout Computer agent layer is active: display id, bounds, PiP state, pause/takeover state, and windows on the layer.",
-      inputSchema: {},
+      description: "Read whether a Scout Computer agent layer is active: display id, bounds, PiP state, pause/takeover state, and windows on the layer. " +
+        "Under a scoped lease (pass its leaseId, or the last one this session began) this goes through the runtime to the lease's own agent screen and is never run another way; the host's answer is under handoff.",
+      inputSchema: { leaseId: z.string().optional(), screenId: z.string().optional() },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
-    async () => {
-      const status = await client.layerStatus();
+    async (args) => {
+      const status = await client.layerStatus(args);
       return {
         content: [{ type: "text" as const, text: JSON.stringify(status, null, 2) }],
         isError: false,
@@ -165,8 +189,11 @@ export function registerComputerTools(
     "scout_computer_layer_snapshot",
     {
       title: "Scout Computer · Snapshot Agent Layer",
-      description: "Write a PNG of what is currently on the Scout Computer agent layer from its running capture feed.",
+      description: "Write a PNG of what is currently on the Scout Computer agent layer from its running capture feed. " +
+        "Under a scoped lease (pass its leaseId, or the last one this session began) this goes through the runtime to the lease's own agent screen and is never run another way.",
       inputSchema: {
+        leaseId: z.string().optional(),
+        screenId: z.string().optional(),
         windowId: z.number().int().positive().optional(),
         full: z.boolean().optional(),
         out: z.string().optional(),
@@ -180,11 +207,12 @@ export function registerComputerTools(
     "scout_computer_layer_pip",
     {
       title: "Scout Computer · Show Agent Layer Viewer",
-      description: "Bring the Scout Computer agent layer picture-in-picture viewer back after the operator closed it.",
-      inputSchema: {},
+      description: "Bring the Scout Computer agent layer picture-in-picture viewer back after the operator closed it. " +
+        "Under a scoped lease (pass its leaseId, or the last one this session began) this goes through the runtime to the lease's own agent screen and is never run another way.",
+      inputSchema: { leaseId: z.string().optional(), screenId: z.string().optional() },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
-    async () => formatReceipt(await client.layerPip()),
+    async (args) => formatReceipt(await client.layerPip(args)),
   );
 
   server.registerTool(
@@ -269,7 +297,8 @@ export function registerComputerTools(
       description:
         "Perform a native desktop action via Scout Computer (click, type, key, scroll, drag, ax_press, ax_set, ocr). Automatically uses blink acts when targeting an active agent layer; foreground input requires an approved drive lease and explicit target verification. " +
         "On a host with scoped leases, pass the leaseId from scout_computer_drive_begin: the act goes through the runtime, the host checks it against the lease, " +
-        "and it answers lease_pending until the operator decides.",
+        "and it answers lease_pending until the operator decides. Under such a lease type, key, ax_press and ax_set need a target app, and click, scroll and drag need a point; " +
+        "an act the lease cannot carry is refused, not run another way, and once the operator stops or refuses the lease every act is refused until a new drive begin.",
       inputSchema: {
         kind: z.enum(["click", "type", "key", "scroll", "drag", "ax_press", "ax_set", "ocr"]),
         leaseId: z.string().optional(),

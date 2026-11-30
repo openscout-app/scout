@@ -12,11 +12,12 @@ Usage:
                              [--targets <id,id,...>] [--tiers read|act|read,act] [--screen agent|live] [--json]
   scout computer drive note <line> [--lease-id <id> [--drive-token <token>]] [--json]
   scout computer drive release --lease-id <id> [--drive-token <token>] [--outcome done|failed|cancelled] [--summary <text>] [--json]
-  scout computer layer open [--bundle-id <id> | --pid <n>] [--window-id <n>] [--window-title <text>] [--width <n> --height <n>] [--no-pip] [--json]
-  scout computer layer status [--json]
-  scout computer layer snapshot [--window-id <n>] [--full] [--output <path>] [--json]
-  scout computer layer pip [--json]
-  scout computer layer close [--json]
+  scout computer layer open [--bundle-id <id> | --pid <n>] [--window-id <n>] [--window-title <text>] [--width <n> --height <n>] [--no-pip] [--lease-id <id> [--drive-token <token>] [--apps <id,id,...>]] [--json]
+  scout computer layer place --apps <id,id,...> --lease-id <id> [--drive-token <token>] [--screen-id <id>] [--json]
+  scout computer layer status [--lease-id <id> [--drive-token <token>] [--screen-id <id>]] [--json]
+  scout computer layer snapshot [--window-id <n>] [--full] [--output <path>] [--lease-id <id> [--drive-token <token>] [--screen-id <id>]] [--json]
+  scout computer layer pip [--lease-id <id> [--drive-token <token>] [--screen-id <id>]] [--json]
+  scout computer layer close [--lease-id <id> [--drive-token <token>] [--screen-id <id>]] [--json]
   scout computer windows [--bundle-id <id> | --app <name> | --pid <n>] [--raise] [--lease-id <id> [--drive-token <token>]] [--json]
   scout computer screenshot [--bundle-id <id> | --app <name> | --pid <n>] [--window-id <n>] [--output <path>] [--lease-id <id> [--drive-token <token>]] [--json]
   scout computer focus [--bundle-id <id> | --app <name> | --pid <n>] [--title <title>] [--launch] [--lease-id <id> [--drive-token <token>]] [--json]
@@ -46,7 +47,14 @@ A lease begun with --targets on such a host also prints a drive token, once.
 Every later command for that lease needs both:
   --lease-id <id> --drive-token <token>
 or the token in the environment: SCOUT_DRIVE_TOKEN=<token>. The token is what
-lets this lease be used; keep it out of logs and shared output.`;
+lets this lease be used; keep it out of logs and shared output.
+
+layer with --lease-id uses that lease's own agent screen, through the runtime.
+layer open --apps (or --bundle-id) and layer place --apps name up to 4 apps by
+bundle id, each named on the lease: all the open windows of those apps move to
+the agent's own screen, and they go back when the run ends. --pid, --window-id
+and --window-title are not taken there. layer open prints the screenId; layer
+status, pip and close need --screen-id <id> with --lease-id.`;
 
 const BOOLEAN_FLAGS = new Set(["raise", "launch", "pointer-control", "full", "no-pip", "pip"]);
 
@@ -190,8 +198,13 @@ export async function runComputerCommand(
       return;
     }
     const { flags } = parseArgs(args.slice(2));
+    const layerLeaseId = strFlag(flags, "lease-id");
+    const layerRef = layerLeaseId
+      ? { leaseId: layerLeaseId, ...(driveToken(flags) ? { driveToken: driveToken(flags) } : {}), ...(strFlag(flags, "screen-id") ? { screenId: strFlag(flags, "screen-id") } : {}) }
+      : {};
+    if (strFlag(flags, "apps") && !layerLeaseId) throw new ScoutCliError("--apps needs --lease-id: apps are named only under a scoped lease");
     if (action === "status") {
-      const status = await client.layerStatus();
+      const status = await client.layerStatus(layerRef);
       context.output.writeValue(status, () => `active: ${status.active ? "yes" : "no"}${status.pid ? ` (pid ${status.pid})` : ""}`);
       return;
     }
@@ -206,19 +219,26 @@ export async function runComputerCommand(
         windowId: numFlag(flags, "window-id"),
         windowTitle: strFlag(flags, "window-title"),
         owner: "detached",
+        ...layerRef,
+        ...(layerLeaseId && strFlag(flags, "apps") ? { apps: strFlag(flags, "apps")!.split(",").map((app) => app.trim()).filter(Boolean) } : {}),
       });
+    } else if (action === "place") {
+      const apps = (strFlag(flags, "apps") ?? "").split(",").map((app) => app.trim()).filter(Boolean);
+      if (!apps.length) throw new ScoutCliError("layer place needs --apps <id,id,...>");
+      receipt = await client.layerPlace({ apps, ...layerRef });
     } else if (action === "close") {
-      receipt = await client.layerClose();
+      receipt = await client.layerClose(layerRef);
     } else if (action === "snapshot") {
       receipt = await client.layerSnapshot({
         windowId: numFlag(flags, "window-id"),
         full: Boolean(flags.full),
         out: strFlag(flags, "output") ?? strFlag(flags, "out"),
+        ...layerRef,
       });
     } else if (action === "pip") {
-      receipt = await client.layerPip();
+      receipt = await client.layerPip(layerRef);
     } else {
-      throw new ScoutCliError(`unknown layer subcommand: ${action} (try: open|close|status|snapshot|pip)`);
+      throw new ScoutCliError(`unknown layer subcommand: ${action} (try: open|place|close|status|snapshot|pip)`);
     }
     if (context.output.mode === "json") {
       context.output.writeValue(receipt, () => "");
