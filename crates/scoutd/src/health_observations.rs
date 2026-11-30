@@ -208,7 +208,7 @@ fn pairing_home(config: &Config) -> PathBuf {
         .or_else(|| env::var_os("OPENSCOUT_SCOUT_HOME").map(|p| PathBuf::from(p).join("pairing")))
         .unwrap_or_else(|| {
             if super::launch_instance(&super::env_nonempty) == "prod" {
-                super::home_dir().unwrap_or_default().join(".scout/pairing")
+                config.support_directory.join("pairing")
             } else {
                 config.open_scout_home.join("pairing")
             }

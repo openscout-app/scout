@@ -283,23 +283,23 @@ impl Config {
                 "custom" => "app.openscout.custom".to_string(),
                 _ => "app.openscout".to_string(),
             });
-        let default_support_directory = home.join("Library/Application Support/OpenScout");
-        let support_directory = non_tmp_path_or_default(
-            env_nonempty("OPENSCOUT_SUPPORT_DIRECTORY")
-                .or_else(|| env_nonempty("OPENSCOUT_SUPPORT_DIR"))
-                .map(PathBuf::from),
-            default_support_directory,
-        );
+        let launch_agent_path = home.join(format!("Library/LaunchAgents/{label}.plist"));
+        // Upgrading from an older label removes that label's plist, so read the
+        // folders it names while they are still on record.
+        let installed_plist =
+            installed_service_plist(&home.join("Library/LaunchAgents"), &label, &service_mode);
         let open_scout_home = env_nonempty("OPENSCOUT_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".openscout"));
+        let (support_directory, control_home) = resolve_state_paths(
+            &home,
+            &open_scout_home,
+            env_nonempty,
+            installed_plist.as_deref(),
+        );
         let runtime_directory = support_directory.join("runtime");
         let logs_directory = support_directory.join("logs/broker");
         let probe_logs_directory = support_directory.join("logs/probes");
-        let control_home = non_tmp_path_or_default(
-            env_nonempty("OPENSCOUT_CONTROL_HOME").map(PathBuf::from),
-            home.join(".openscout/control-plane"),
-        );
         let runtime_package_dir = match env_nonempty("OPENSCOUT_RUNTIME_PACKAGE_DIR") {
             Some(value) => PathBuf::from(value),
             None => {
@@ -362,7 +362,7 @@ impl Config {
             service_mode,
             domain_target: format!("gui/{uid}"),
             service_target: format!("gui/{uid}/{label}"),
-            launch_agent_path: home.join(format!("Library/LaunchAgents/{label}.plist")),
+            launch_agent_path,
             support_directory,
             open_scout_home,
             runtime_directory,
@@ -1577,6 +1577,10 @@ fn spawn_probe_process(config: &Config) -> Result<Child, String> {
         .env(
             "OPENSCOUT_SUPPORT_DIRECTORY",
             config.support_directory.to_string_lossy().to_string(),
+        )
+        .env(
+            "OPENSCOUT_CONTROL_HOME",
+            config.control_home.to_string_lossy().to_string(),
         )
         .env(
             "OPENSCOUT_RUNTIME_PACKAGE_DIR",
@@ -3074,7 +3078,11 @@ fn sweep_stale_managed_processes(config: &Config) -> Result<ProcessSweepResult, 
 }
 
 fn legacy_service_labels(config: &Config) -> Vec<String> {
-    match config.service_mode.as_str() {
+    legacy_labels_for(&config.service_mode)
+}
+
+fn legacy_labels_for(service_mode: &str) -> Vec<String> {
+    match service_mode {
         "custom" => vec![
             "com.openscout.custom".to_string(),
             "com.openscout.broker.custom".to_string(),
@@ -3886,11 +3894,96 @@ fn is_tmp_path(path: &Path) -> bool {
         || value.starts_with("/private/tmp/")
 }
 
-fn non_tmp_path_or_default(value: Option<PathBuf>, fallback: PathBuf) -> PathBuf {
-    match value {
-        Some(path) if !is_tmp_path(&path) => path,
-        _ => fallback,
+/// Support directory and control-plane home for this service.
+///
+/// Explicit variables win. Otherwise an installed service keeps the folders its
+/// plist already names, so a restart that carries no Scout environment never
+/// moves the service onto different data. Only a new install gets the defaults,
+/// which match packages/runtime/src/support-paths.ts.
+fn resolve_state_paths(
+    home: &Path,
+    open_scout_home: &Path,
+    env: impl Fn(&str) -> Option<String>,
+    installed_plist: Option<&str>,
+) -> (PathBuf, PathBuf) {
+    let durable = |path: PathBuf| (!is_tmp_path(&path)).then_some(path);
+    let from_env = |key: &str| env(key).map(PathBuf::from).and_then(durable);
+    let from_plist = |key: &str| {
+        installed_plist
+            .and_then(|plist| plist_string_value(plist, key))
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .and_then(durable)
+    };
+
+    let explicit_support = from_env("OPENSCOUT_STATE_DIR")
+        .or_else(|| from_env("OPENSCOUT_SUPPORT_DIRECTORY"))
+        .or_else(|| from_env("OPENSCOUT_SUPPORT_DIR"));
+    let installed_support = from_plist("OPENSCOUT_SUPPORT_DIRECTORY");
+    let default_root = default_instance_root(home, &env);
+    let default_support = match &default_root {
+        Some(root) => root.join("support"),
+        None => open_scout_home.join("state"),
+    };
+    let support = explicit_support
+        .or_else(|| installed_support.clone())
+        .unwrap_or_else(|| default_support.clone());
+
+    let control = from_env("OPENSCOUT_CONTROL_HOME").unwrap_or_else(|| {
+        // Same folder as the installed service, whether stated or inherited from
+        // its plist: the control home it runs on stays too.
+        if installed_support.as_ref() == Some(&support) {
+            if let Some(control) = from_plist("OPENSCOUT_CONTROL_HOME") {
+                return control;
+            }
+            // Plists from before OPENSCOUT_CONTROL_HOME was pinned used this default.
+            if support != default_support {
+                return home.join(".openscout/control-plane");
+            }
+        }
+        match default_root {
+            Some(root) if support == default_support => root.join("control-plane"),
+            _ => support.join("control-plane"),
+        }
+    });
+    (support, control)
+}
+
+/// The plist of this service, or of the older label it replaces.
+fn installed_service_plist(
+    launch_agents: &Path,
+    label: &str,
+    service_mode: &str,
+) -> Option<String> {
+    let read = |label: &str| fs::read_to_string(launch_agents.join(format!("{label}.plist"))).ok();
+    read(label).or_else(|| {
+        let upgrades = matches!(label, SHARED_SERVICE_LABEL | "app.openscout.custom");
+        upgrades
+            .then(|| legacy_labels_for(service_mode))?
+            .iter()
+            .find_map(|label| read(label))
+    })
+}
+
+/// Folder that holds everything a non-prod instance owns; None for prod. A stray
+/// dev command must never resolve to the installed service's folders.
+fn default_instance_root(home: &Path, env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let name = launch_instance(&env).trim().to_lowercase();
+    if matches!(name.as_str(), "" | "prod" | "default" | "production") {
+        return None;
     }
+    Some(
+        env("OPENSCOUT_INSTANCE_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let folder = name
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("-");
+                home.join(".openscout/instances").join(folder)
+            }),
+    )
 }
 
 fn launch_agent_path_env() -> String {
@@ -4946,6 +5039,167 @@ mod tests {
             PathBuf::from(
                 "/Users/test/Library/Application Support/OpenScout/runtime/broker-health.sock"
             ),
+        );
+    }
+
+    fn state_paths(env: &[(&str, &str)], plist: Option<&str>) -> (String, String) {
+        let home = PathBuf::from("/Users/test");
+        let open_scout_home = env
+            .iter()
+            .find(|(key, _)| *key == "OPENSCOUT_HOME")
+            .map(|(_, value)| PathBuf::from(value))
+            .unwrap_or_else(|| home.join(".openscout"));
+        let (support, control) = super::resolve_state_paths(
+            &home,
+            &open_scout_home,
+            |key| {
+                env.iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| value.to_string())
+            },
+            plist,
+        );
+        (
+            support.to_string_lossy().to_string(),
+            control.to_string_lossy().to_string(),
+        )
+    }
+
+    #[test]
+    fn a_support_folder_inherited_from_the_plist_keeps_the_control_home() {
+        // launchd hands the plist's own variables to `supervise`.
+        let env = [("OPENSCOUT_SUPPORT_DIRECTORY", "/old")];
+        assert_eq!(
+            state_paths(
+                &env,
+                Some("<key>OPENSCOUT_SUPPORT_DIRECTORY</key><string>/old</string>")
+            ),
+            pair("/old", "/Users/test/.openscout/control-plane")
+        );
+        assert_eq!(
+            state_paths(
+                &env,
+                Some(
+                    "<key>OPENSCOUT_SUPPORT_DIRECTORY</key><string>/old</string>\
+<key>OPENSCOUT_CONTROL_HOME</key><string>/old-control</string>"
+                )
+            ),
+            pair("/old", "/old-control")
+        );
+    }
+
+    #[test]
+    fn a_non_prod_instance_never_resolves_to_the_prod_folders() {
+        let root = "/Users/test/.openscout/instances/dev-lab";
+        assert_eq!(
+            state_paths(&[("OPENSCOUT_INSTANCE", "dev_lab")], None),
+            pair(&format!("{root}/support"), &format!("{root}/control-plane"))
+        );
+        assert_eq!(
+            state_paths(
+                &[
+                    ("OPENSCOUT_INSTANCE", "dev"),
+                    ("OPENSCOUT_INSTANCE_ROOT", "/elsewhere"),
+                ],
+                None
+            ),
+            pair("/elsewhere/support", "/elsewhere/control-plane")
+        );
+    }
+
+    #[test]
+    fn an_upgrade_reads_the_plist_of_the_label_it_replaces() {
+        let dir = env::temp_dir().join(format!("scoutd-legacy-plist-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let read = |label: &str| super::installed_service_plist(&dir, label, "dev");
+        assert_eq!(read("app.openscout"), None);
+        fs::write(dir.join("dev.openscout.plist"), "older").unwrap();
+        assert_eq!(read("app.openscout").as_deref(), Some("older"));
+        // A dev instance's own label never adopts the machine service's folders.
+        assert_eq!(read("app.openscout.dev-lab"), None);
+        fs::write(dir.join("app.openscout.plist"), "current").unwrap();
+        assert_eq!(read("app.openscout").as_deref(), Some("current"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn pair(support: &str, control: &str) -> (String, String) {
+        (support.to_string(), control.to_string())
+    }
+
+    #[test]
+    fn a_new_install_uses_the_unified_state_home() {
+        assert_eq!(
+            state_paths(&[], None),
+            pair(
+                "/Users/test/.openscout/state",
+                "/Users/test/.openscout/state/control-plane"
+            )
+        );
+        assert_eq!(
+            state_paths(&[("OPENSCOUT_HOME", "/srv/scout")], None),
+            pair("/srv/scout/state", "/srv/scout/state/control-plane")
+        );
+    }
+
+    #[test]
+    fn a_restart_without_environment_keeps_the_installed_folders() {
+        let installed = |support: &str, control: &str| {
+            format!(
+                "<key>OPENSCOUT_SUPPORT_DIRECTORY</key><string>{support}</string>\
+<key>OPENSCOUT_CONTROL_HOME</key><string>{control}</string>"
+            )
+        };
+        for (support, control) in [
+            (
+                "/Users/test/.openscout/state",
+                "/Users/test/.openscout/state/control-plane",
+            ),
+            (
+                "/Users/test/Library/Application Support/OpenScout",
+                "/Users/test/.openscout/control-plane",
+            ),
+        ] {
+            assert_eq!(
+                state_paths(&[], Some(&installed(support, control))),
+                pair(support, control)
+            );
+        }
+        // An older plist without a control home kept the old default.
+        assert_eq!(
+            state_paths(
+                &[],
+                Some("<key>OPENSCOUT_SUPPORT_DIRECTORY</key><string>/old</string>")
+            ),
+            pair("/old", "/Users/test/.openscout/control-plane")
+        );
+        // Transient folders are never durable service state.
+        assert_eq!(
+            state_paths(&[], Some(&installed("/tmp/x", "/tmp/x/control-plane"))),
+            pair(
+                "/Users/test/.openscout/state",
+                "/Users/test/.openscout/state/control-plane"
+            )
+        );
+    }
+
+    #[test]
+    fn explicit_folders_outrank_the_installed_ones() {
+        let plist = "<key>OPENSCOUT_SUPPORT_DIRECTORY</key><string>/old</string>\
+<key>OPENSCOUT_CONTROL_HOME</key><string>/old-control</string>";
+        assert_eq!(
+            state_paths(&[("OPENSCOUT_SUPPORT_DIRECTORY", "/new")], Some(plist)),
+            pair("/new", "/new/control-plane")
+        );
+        assert_eq!(
+            state_paths(
+                &[
+                    ("OPENSCOUT_STATE_DIR", "/state"),
+                    ("OPENSCOUT_SUPPORT_DIRECTORY", "/new"),
+                    ("OPENSCOUT_CONTROL_HOME", "/control"),
+                ],
+                Some(plist)
+            ),
+            pair("/state", "/control")
         );
     }
 

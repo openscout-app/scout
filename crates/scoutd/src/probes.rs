@@ -150,8 +150,14 @@ impl ProbeServerOptions {
         let control_home = env_nonempty("OPENSCOUT_CONTROL_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                PathBuf::from(env_nonempty("HOME").unwrap_or_else(|| ".".to_string()))
-                    .join(".openscout/control-plane")
+                env_nonempty("OPENSCOUT_STATE_DIR")
+                    .or_else(|| env_nonempty("OPENSCOUT_SUPPORT_DIRECTORY"))
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        PathBuf::from(env_nonempty("HOME").unwrap_or_else(|| ".".to_string()))
+                            .join(".openscout/state")
+                    })
+                    .join("control-plane")
             });
         Self {
             socket_path,
