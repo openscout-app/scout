@@ -1,16 +1,24 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pairingTrustOwner } from "../packages/runtime/src/pairing-security/trust-owner.ts";
+import { loadOrCreateNodeIdentity } from "../packages/runtime/src/node-identity.ts";
+import { PairingTrustOwner } from "../packages/runtime/src/pairing-security/trust-owner.ts";
 
 for (const flavor of ["web", "desktop"]) {
   for (const scenario of ["revoked", "lifecycle", "workflow", "authority", "carrier", "subscriptions", "account-no-gate", "account-controller", "account-runtime", "account-deny", "account-expiry", "account-disconnect", "account-carrier", "account-authority", "account-error", "account-cas-deny", "account-cas-delivered"]) {
     test(`${flavor}: relay ${scenario}`, async () => {
-      const root = mkdtempSync(join(tmpdir(), "relay-pairing-"));
+      const sandbox = mkdtempSync(join(tmpdir(), "relay-pairing-"));
+      const root = join(sandbox, "pairing");
+      mkdirSync(root);
+      const support = join(sandbox, "support");
+      const identity = loadOrCreateNodeIdentity(support);
       const isolatedEnv=Object.fromEntries(Object.entries(process.env).filter(([key])=>!/^(OPENSCOUT_|SCOUT_)/.test(key)));
+      const fixtureEnv = { ...isolatedEnv, HOME: sandbox, OPENSCOUT_INSTANCE: "prod",
+        OPENSCOUT_PAIRING_HOME: root, OPENSCOUT_HOME: join(sandbox, "control"),
+        OPENSCOUT_CONTROL_HOME: join(sandbox, "db"), OPENSCOUT_SUPPORT_DIRECTORY: support };
       const child = Bun.spawn([process.execPath, "scripts/relay-pairing-worker.ts", flavor, scenario], {
-        cwd: process.cwd(), env: {...isolatedEnv, OPENSCOUT_PAIRING_HOME: root, OPENSCOUT_HOME:join(root,"control"), OPENSCOUT_CONTROL_HOME:join(root,"db"), OPENSCOUT_SUPPORT_DIRECTORY:join(root,"support")},
+        cwd: process.cwd(), env: fixtureEnv,
         stdin: "pipe", stdout: "pipe", stderr: "pipe",
       });
       const timeout = setTimeout(() => child.kill(), 10_000);
@@ -23,14 +31,14 @@ for (const flavor of ["web", "desktop"]) {
               changed=true;
               const token=/ACCOUNT_REQUEST ([a-f0-9-]+)/.exec(text)![1]!;
               const operator=Bun.spawn([process.execPath,"packages/pairing/src/fixtures/pairing-cli-worker.ts","requests","approve",token],{
-                cwd:process.cwd(),env:{...isolatedEnv,OPENSCOUT_HOME:join(root,"control")},stdout:"pipe",stderr:"pipe",
+                cwd:process.cwd(),env:fixtureEnv,stdout:"pipe",stderr:"pipe",
               });
               const [exit,stdout,stderr]=await Promise.all([operator.exited,new Response(operator.stdout).text(),new Response(operator.stderr).text()]);
               expect(exit).toBe(0);expect(stderr).toBe("");expect(JSON.parse(stdout).request.status).toBe("approved");
             }
             if (scenario === "authority" && !changed && text.includes("OPPORTUNITY_READY")) {
               changed = true;
-              const owner = pairingTrustOwner(root);
+              const owner = new PairingTrustOwner(root, { requireHostBinding: true, host: () => ({ identity, instanceId: "prod" }) });
               owner.mutate(owner.read().revision, "other-process", {type: "grant", peer: {
                 publicKey: "b".repeat(64), pairedAt: "2026-01-01",
               }});
@@ -54,7 +62,7 @@ for (const flavor of ["web", "desktop"]) {
         }
       } finally {
         clearTimeout(timeout); child.kill(); await child.exited;
-        rmSync(root, {recursive: true, force: true});
+        rmSync(sandbox, {recursive: true, force: true});
       }
     }, 15_000);
   }
