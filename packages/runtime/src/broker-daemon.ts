@@ -1,6 +1,7 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
 import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./instance-checkout-bootstrap.js";
 import { createTurnCredentialIssuer, installTurnCredentialIssuer, verifyTurnCredential } from "./turn-credentials.js";
+import { withMeshPeerKeyIds } from "./broker-attribution.js";
 import { BrokerWorkRetryService } from "./broker-work-retry.js";
 import { BrokerVercelBoardService } from "./vercel-board/service.js";
 import { RoomConveneService } from "./room-convene-service.js";
@@ -3055,8 +3056,22 @@ async function createProjectSessionForDelivery(
   };
 }
 
+/**
+ * Keep the verified sending machine on a session it started or woke. The peer
+ * gets the endpoint without it: the record is this machine's own.
+ */
+async function recordMeshSessionPeer<T extends { ok: boolean; endpoint?: AgentEndpoint }>(
+  result: T,
+  peerKeyId: string | undefined,
+): Promise<T> {
+  if (result.ok && result.endpoint && peerKeyId) {
+    await upsertEndpointDurably(withMeshPeerKeyIds(runtime.peek().endpoints[result.endpoint.id] ?? result.endpoint, [peerKeyId]));
+  }
+  return result;
+}
+
 /** Peer side of mesh session start: start locally only, never fan out. */
-async function startMeshProjectSessionForPeer(input: MeshProjectSessionStartInput) {
+async function startMeshProjectSessionForPeer(input: MeshProjectSessionStartInput & { peerKeyId?: string }) {
   const projectRoot = resolve(expandHomePath(input.projectPath));
   if (!isLocalDirectory(projectRoot)) {
     return {
@@ -3085,11 +3100,11 @@ async function startMeshProjectSessionForPeer(input: MeshProjectSessionStartInpu
       createdAt: Date.now(),
     });
     const actor = runtime.snapshot().actors[resolved.session.actorId];
-    return {
+    return await recordMeshSessionPeer({
       ok: true as const,
       endpoint: resolved.session.endpoint,
       ...(actor ? { actor } : {}),
-    };
+    }, input.peerKeyId);
   } catch (error) {
     return {
       ok: false as const,
@@ -4669,14 +4684,14 @@ const routeRequest = createBrokerHttpRouter({
   managedSessionHttpService,
   meshDiscoveryService,
   meshHttpService,
-  wakeMeshHarnessSession: (input) => wakeLocalSessionForBroker({
+  wakeMeshHarnessSession: async (input) => recordMeshSessionPeer(await wakeLocalSessionForBroker({
     nativeSessionId: input.nativeSessionId,
     // Peer-supplied harness rides in as a plain string; only a known kind narrows.
     ...(input.harness && (AGENT_HARNESSES as readonly string[]).includes(input.harness)
       ? { harness: input.harness as AgentHarness }
       : {}),
     ...(input.projectPath ? { projectPath: input.projectPath } : {}),
-  }),
+  }), input.peerKeyId),
   startMeshProjectSession: startMeshProjectSessionForPeer,
   threadEvents,
   handleCommand: brokerService.executeCommand,

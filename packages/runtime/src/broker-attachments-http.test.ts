@@ -53,7 +53,7 @@ test("destination preserves verified node authority and never defaults a remote 
   const d=deps(),input={path:ATTACHMENT_READ_PATH,method:"POST",body:read};
   const req=request(input,"/v1/mesh/web-request",{transport:"remote",peer:{keyId:"verified",tier:"control"}});
   expect((await executeHostAttachmentRead(input,req,"/v1/mesh/web-request",d)).status).toBe(200);
-  expect(d.calls).toEqual([{input:{conversationId:"c",messageId:"m",blobId:"a".repeat(64),mode:"text"},principal:{actorId:"agent",attribution:{actorId:"agent",rootActorId:"agent",source:"unverified"},nodeId:"peer"}}]);
+  expect(d.calls).toEqual([{input:{conversationId:"c",messageId:"m",blobId:"a".repeat(64),mode:"text"},principal:{actorId:"agent",attribution:{actorId:"agent",rootActorId:"agent",source:"unverified",peerKeyId:"verified",rootPeerKeyId:"verified"},nodeId:"peer"}}]);
   req.transportContext={transport:"remote"}; req.headers["x-openscout-forwarded-node-id"]="peer";
   expect((await executeHostAttachmentRead(input,req,"/v1/mesh/web-request",d)).status).toBe(403);
   req.transportContext={transport:"remote",peer:{keyId:"unknown",tier:"control"}};

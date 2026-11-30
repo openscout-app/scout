@@ -1,4 +1,4 @@
-import type { MetadataMap, ScoutAttribution } from "@openscout/protocol";
+import type { AgentEndpoint, MetadataMap, ScoutAttribution } from "@openscout/protocol";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 import type { RuntimeRequestTransportContext } from "./portable-types.js";
 
@@ -19,11 +19,17 @@ export function brokerAttributionFor(input: {
       : source === "unverified"
         ? person || !claimed ? UNAUTHENTICATED_LOCAL_ACTOR_ID : claimed ?? "operator"
         : source === "local-admin" && person && claimed !== "operator" ? UNAUTHENTICATED_LOCAL_ACTOR_ID : claimed ?? "operator");
+  // The key comes only from the verified ingress context or a stored parent,
+  // never from a request body.
+  const peerKeyId = input.context?.peer?.keyId;
+  const rootPeerKeyId = input.parent?.rootPeerKeyId ?? peerKeyId;
   return {
     actorId,
     rootActorId: input.parent?.rootActorId ?? actorId,
     source,
     ...(claimed && claimed !== actorId ? { claimedActorId: claimed } : {}),
+    ...(peerKeyId ? { peerKeyId } : {}),
+    ...(rootPeerKeyId ? { rootPeerKeyId } : {}),
   };
 }
 
@@ -37,7 +43,25 @@ export function brokerAttributionFromMetadata(metadata: MetadataMap | undefined)
     rootActorId: value.rootActorId,
     source: value.source as ScoutAttribution["source"],
     ...(typeof value.claimedActorId === "string" && value.claimedActorId.trim() ? { claimedActorId: value.claimedActorId } : {}),
+    ...(typeof value.peerKeyId === "string" && value.peerKeyId.trim() ? { peerKeyId: value.peerKeyId } : {}),
+    ...(typeof value.rootPeerKeyId === "string" && value.rootPeerKeyId.trim() ? { rootPeerKeyId: value.rootPeerKeyId } : {}),
   };
+}
+
+/** Endpoint metadata: verified mesh keys whose requests started, woke or reached this session. */
+export const MESH_PEER_KEYS_METADATA_KEY = "meshPeerKeyIds";
+
+export function endpointMeshPeerKeyIds(endpoint: Pick<AgentEndpoint, "metadata"> | undefined): string[] {
+  const value = endpoint?.metadata?.[MESH_PEER_KEYS_METADATA_KEY];
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0) : [];
+}
+
+/** Add keys to an endpoint; returns the same object when there is nothing to add. */
+export function withMeshPeerKeyIds(endpoint: AgentEndpoint, keyIds: ReadonlyArray<string | undefined>): AgentEndpoint {
+  const known = endpointMeshPeerKeyIds(endpoint);
+  const next = [...new Set([...known, ...keyIds.filter((keyId): keyId is string => Boolean(keyId))])].sort();
+  if (next.length === known.length) return endpoint;
+  return { ...endpoint, metadata: { ...endpoint.metadata, [MESH_PEER_KEYS_METADATA_KEY]: next } };
 }
 
 export function brokerPersonActorIds(snapshot: RuntimeSnapshot): ReadonlySet<string> {

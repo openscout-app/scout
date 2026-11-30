@@ -62,7 +62,10 @@ agent remains identified as an agent. In-process control-plane writers are marke
 verified identities. Mesh routes preserve origin actor ids but always mark them
 unverified, including on loopback forwards; a local operator proof does not
 verify a mesh payload's person identity. Parent links carry the root actor
-forward as provenance, not as delegated permission.
+forward as provenance, not as delegated permission. `peerKeyId` and
+`rootPeerKeyId` record the enrolled key of a verified sending machine. Their
+absence does not prove that a request is local: an unsigned request admitted in
+`verify-warn`, or one relayed over loopback, records no key.
 
 For verified local operator attribution, set `OPENSCOUT_ATTRIBUTION_KEY_FILE` on
 the runtime and CLI to an owner-only key created with `scout mesh access
