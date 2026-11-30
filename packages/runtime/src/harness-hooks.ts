@@ -8,6 +8,7 @@ import { resolveAntigravitySessionRecordsDirectory } from "./antigravity-session
 import { isClaudeStatuslineWrapperIsolatedFromSettings } from "./claude-statusline.js";
 import { isProdOpenScoutInstance, resolveOpenScoutInstanceName } from "./instance.js";
 import { readManagedInstalls, removeManagedInstall, upsertManagedInstall } from "./managed-installs.js";
+import { editSettingsText, parseSettingsText } from "./settings-text.js";
 import { resolveOpenScoutSupportPaths } from "./support-paths.js";
 
 /**
@@ -336,7 +337,7 @@ async function readSettingsFile(path: string): Promise<SettingsFile> {
   }
   let parsed: unknown;
   try {
-    parsed = text.trim() ? JSON.parse(text) : {};
+    parsed = parseSettingsText(text);
   } catch (error) {
     throw new HarnessHooksError(`${path} is not valid JSON, so Scout left it alone: ${(error as Error).message}`, "settings-unreadable");
   }
@@ -359,9 +360,8 @@ async function replaceSettingsFile(path: string, before: SettingsFile, next: Set
   await mkdir(dirname(target), { recursive: true });
   const mode = before.exists ? (await stat(target)).mode & 0o777 : 0o644;
   const temp = join(dirname(target), `.${basename(target)}.scout-${process.pid}-${Date.now()}.tmp`);
-  const trailing = before.text === null || before.text.endsWith("\n") ? "\n" : "";
   try {
-    await writeFile(temp, JSON.stringify(next, null, 2) + trailing, { encoding: "utf8", mode });
+    await writeFile(temp, editSettingsText(before.text, before.settings, next), { encoding: "utf8", mode });
     await chmod(temp, mode);
     await rename(temp, target);
   } catch (error) {

@@ -11,13 +11,15 @@ const scratch: string[] = [];
 const temporary = () => { const dir = mkdtempSync(join(tmpdir(), "scout-test-groups-")); scratch.push(dir); return dir; };
 afterEach(() => { for (const dir of scratch.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
+const stripEnvPrefix = (step: string) => step.replace(/^(?:[A-Z0-9_]+=\S+\s+)+/, "");
+
 describe("suite parity", () => {
   test("the explicit root chains run exactly all registry steps in suite order", () => {
     expect(scripts["test:unit"]).toBe("bun run test:cli && bun run test:unit:source");
     const steps = allGroups().flatMap((group) => group.steps.map((step) => step.join(" ")));
     expect(steps[0]).toBe("bun run test:cli");
-    expect(scripts["test:unit:source"]).toBe(steps.slice(1).join(" && "));
-    expect(scripts["test:unit"]!.split(" && ").flatMap((step) => step === "bun run test:unit:source" ? scripts["test:unit:source"]!.split(" && ") : [step])).toEqual(steps);
+    expect(scripts["test:unit:source"]!.split(" && ").map(stripEnvPrefix)).toEqual(steps.slice(1));
+    expect(scripts["test:unit"]!.split(" && ").flatMap((step) => step === "bun run test:unit:source" ? scripts["test:unit:source"]!.split(" && ") : [step]).map(stripEnvPrefix)).toEqual(steps);
     expect(new Set(GROUPS.map((group) => group.name)).size).toBe(GROUPS.length);
     expect(allGroups().map((group) => group.name)).not.toContain("pairing-repo-checks");
     for (const file of ["pairing-trust-owner-census", "pairing-v1-closure"]) {

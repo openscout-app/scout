@@ -1,0 +1,7 @@
+{
+  "path": "packages/pairing/src/core/pairing/runtime/bridge/mobile-remote.ts",
+  "symbol": "Bun.spawn",
+  "category": "process-lifecycle",
+  "reason": "runs short-lived stdin commands and supervises the idle-timeout resident HID smoother child for mobile-remote RPCs",
+  "owner": "pairing"
+}

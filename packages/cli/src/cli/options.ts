@@ -1,5 +1,5 @@
 import { renderScoutCommand } from "./removed-verbs.ts";
-import { validateTaskAsk, type ObservedSessionWatchCondition, type ScoutTaskAsk } from "@openscout/protocol";
+import { parseTaskSubject, validateTaskAsk, type ObservedSessionWatchCondition, type ScoutTaskAsk } from "@openscout/protocol";
 import { parseSetupCommandOptions as parseLifecycleSetupOptions } from "../../bin/lifecycle-preflight.mjs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
@@ -936,7 +936,7 @@ export function parseAskCommandOptions(
     if (current === "--") { messageParts.push(...parsed.args.slice(index + 1)); break; }
     const taskBoolean = ({ "--operator": "operator", "--fyi": "fyi", "--notify": "notify", "--cancel": "cancel", "--permission": "permission" } as const)[current as "--operator"];
     if (taskBoolean) { task[taskBoolean] = true; continue; }
-    const taskValue = ["--continue", "--default-action", "--window", "--option", "--because", "--skill", "--callback", "--image", "--decision"].find(flag => current === flag || current.startsWith(`${flag}=`));
+    const taskValue = ["--continue", "--default-action", "--window", "--option", "--because", "--skill", "--callback", "--image", "--decision", "--subject"].find(flag => current === flag || current.startsWith(`${flag}=`));
     if (taskValue) {
       const value = parseAskFlagValue(parsed.args, index, taskValue);
       if (!value.value.trim() || value.value.startsWith("--")) missingFlagValue(taskValue);
@@ -949,6 +949,10 @@ export function parseAskCommandOptions(
         task.skill = value.value;
       }
       if (taskValue === "--because") task.because = value.value;
+      if (taskValue === "--subject") {
+        if (task.subject) throw new ScoutCliError("--subject may appear only once");
+        try { task.subject = parseTaskSubject(value.value); } catch (error) { throw new ScoutCliError((error as Error).message); }
+      }
       if (taskValue === "--callback") {
         if (callbackFile) throw new ScoutCliError("--callback may appear only once");
         callbackFile = resolveInputFilePath(parsed.currentDirectory, value.value);

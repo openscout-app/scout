@@ -237,12 +237,16 @@ export class BrokerPermissionService {
       if (!await pending.prompt.isCurrent()) throw new Error("Permission prompt is no longer present. Refresh.");
       const parent = brokerAttributionFromMetadata(record.metadata);
       const attribution: ScoutAttribution = automatic
-        ? { actorId: PERMISSION_SUPERVISOR_ACTOR_ID, rootActorId: parent?.rootActorId ?? PERMISSION_SUPERVISOR_ACTOR_ID, source: "system" }
+        ? { actorId: PERMISSION_SUPERVISOR_ACTOR_ID, rootActorId: parent?.rootActorId ?? PERMISSION_SUPERVISOR_ACTOR_ID, source: "system",
+          ...(parent?.rootPeerKeyId ? { rootPeerKeyId: parent.rootPeerKeyId } : {}) }
         : {
           actorId: operatorAttribution?.actorId ?? this.deps.operatorId,
           rootActorId: parent?.rootActorId ?? operatorAttribution?.rootActorId ?? this.deps.operatorId,
           source: operatorAttribution?.source ?? "unverified",
           ...(operatorAttribution?.claimedActorId ? { claimedActorId: operatorAttribution.claimedActorId } : {}),
+          ...(operatorAttribution?.peerKeyId ? { peerKeyId: operatorAttribution.peerKeyId } : {}),
+          ...(parent?.rootPeerKeyId ?? operatorAttribution?.rootPeerKeyId
+            ? { rootPeerKeyId: parent?.rootPeerKeyId ?? operatorAttribution?.rootPeerKeyId } : {}),
         };
       // Mark actuation durably before keys. A failed send is ambiguous: never replay automatically.
       await this.deps.record({ ...record, updatedAt: Date.now(), metadata: { ...record.metadata, permissionActuation: {

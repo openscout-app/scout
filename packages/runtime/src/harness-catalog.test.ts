@@ -39,6 +39,7 @@ describe("harness catalog", () => {
     expect(findHarnessEntry("agy")).toMatchObject({
       harness: "antigravity",
       install: { binary: "agy" },
+      resume: { command: "agy", sessionFlag: "--resume" },
       sessionDefaults: { defaultTransport: "tmux", fallbackTransports: ["antigravity_acp"] },
       readiness: { healthcheckCommand: "agy models", loginCommand: "agy acp --login" },
     });
