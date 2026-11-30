@@ -724,6 +724,30 @@ test("a local first release publishes new packages and refuses a split latest", 
   } finally { rmSync(fixture, { recursive: true, force: true }); }
 });
 
+for (const [label, error, exists] of [
+  ["a refused read", "npm error code E403", false],
+  ["a registry failure", "npm error code E503", false],
+  ["a network failure", "npm error code ECONNRESET", false],
+  ["a 404 for a package whose version exists", "npm error code E404", true],
+]) {
+  test(`${label} does not count as a never-published package`, () => {
+    const { fixture, stateDir } = createFirstLocalSetFixture();
+    try {
+      const npm = join(fixture, "fake-bin/npm");
+      const source = readFileSync(npm, "utf8");
+      const broken = `  if [[ "$key" == "runtime" && "$field" == "dist-tags.latest" ]]; then echo "${error}" >&2; exit 1; fi\n`;
+      writeFileSync(npm, source.replace('  if [[ -n "$key" && ! -f', `${broken}  if [[ -n "$key" && ! -f`));
+      assert.ok(readFileSync(npm, "utf8").includes(broken));
+      if (exists) writeFileSync(join(stateDir, "runtime-exists"), "");
+      const result = spawnSync("bash", ["scripts/ship-npm.sh", "--publish-prepared"], { cwd: fixture, encoding: "utf8", env: localSetEnv(fixture) });
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /npm view @openscout\/runtime dist-tags\.latest failed/);
+      assert.doesNotMatch(result.stdout, /runtime has never been published/);
+      assert.equal(readFileSync(join(stateDir, "mutations.log"), "utf8"), "");
+    } finally { rmSync(fixture, { recursive: true, force: true }); }
+  });
+}
+
 test("a candidate refuses the first release of a package before any upload", () => {
   const { fixture, stateDir } = createFirstLocalSetFixture();
   try {

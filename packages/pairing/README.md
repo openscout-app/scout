@@ -20,8 +20,8 @@ host-attention answer kernel.
 
 The `models` directory contains pure phone response projections and their
 types, not a browser entry, component tree, or static client.
-The package is internal to the core workspace and bundled into the CLI.
-It adds no separate install-time dependency. The closed export map supports
+The package is published to npm with the other core packages at one version.
+The CLI bundles it and does not install it separately. The closed export map supports
 Bun source loading and a declaration-bearing dist build for core consumers.
 The root, `/runtime`, `/controller`, and `/http` need Bun. The other
 entrypoints also load from `dist` in Node. Run `test:node` to build and check

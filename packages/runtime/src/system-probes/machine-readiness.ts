@@ -24,7 +24,7 @@ export type MachineReadinessFailure =
 export type MachineReadiness = {
   testedAt: number;
   via: "local" | "ssh";
-  /** The ssh destination used, as typed (`mini`, `studio-lab.tail1e8e67.ts.net`). */
+  /** The ssh destination used, as typed (`mini`, `mini.tail1234.ts.net`). */
   destination: string | null;
   reachable: boolean;
   failure: MachineReadinessFailure | null;

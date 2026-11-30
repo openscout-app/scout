@@ -34,7 +34,8 @@ concurrency:
 jobs:
   publish:
     runs-on: macos-15
-    timeout-minutes: 45
+    # Each of the five uploads can wait ten minutes for npm to show it.
+    timeout-minutes: 90
     environment:
       name: Production
       # Dev needs the same signing secrets, but is not a stable deployment.
