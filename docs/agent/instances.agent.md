@@ -20,11 +20,11 @@ touch prod.
 |---|---|---|---|
 | root | n/a (scattered) | `~/.openscout/instances/<name>` | `OPENSCOUT_INSTANCE_ROOT` |
 | OPENSCOUT_HOME | `~/.openscout` | `<root>` | `OPENSCOUT_HOME` |
-| control home | `~/.openscout/control-plane` | `<root>/control-plane` | `OPENSCOUT_CONTROL_HOME` |
-| support dir | macOS `~/Library/Application Support/OpenScout`, else `${XDG_DATA_HOME:-~/.local/share}/openscout` | `<root>/support` (all platforms) | `OPENSCOUT_SUPPORT_DIRECTORY` |
+| control home | `~/.openscout/state/control-plane` | `<root>/control-plane` | `OPENSCOUT_CONTROL_HOME` |
+| support dir | `~/.openscout/state` | `<root>/support` (all platforms) | `OPENSCOUT_SUPPORT_DIRECTORY` |
 | relay hub | `~/.openscout/relay` | `<root>/relay` | `OPENSCOUT_RELAY_HUB` |
 | `~/.scout` class (local edge, CLI logs) | `~/.scout` | `<root>` | `OPENSCOUT_SCOUT_HOME` |
-| pairing (Noise key, peers, runtime.json) | `~/.scout/pairing` | `<root>/pairing` | `OPENSCOUT_PAIRING_HOME` (aliases `SCOUT_PAIRING_HOME`, `OPENSCOUT_PAIRING_DIR`) |
+| pairing (Noise key, peers, runtime.json) | `~/.openscout/state/pairing` | `<root>/pairing` | `OPENSCOUT_PAIRING_HOME` (aliases `SCOUT_PAIRING_HOME`, `OPENSCOUT_PAIRING_DIR`) |
 | broker socket | `<support>/runtime/broker.sock` | same, under the instance support dir | `OPENSCOUT_BROKER_SOCKET_PATH` |
 | app / probes sockets | `~/.openscout/run/{scout-app,scoutd-probes}.sock` | `<root>/run/...` | `OPENSCOUT_APP_SOCKET`, `OPENSCOUT_PROBES_SOCKET` |
 | ports | broker 43110, listening 43112, web 43120, terminal relay 43121, vite 43122, pairing 43130/43131/43132, jetstream 43150/43151 | block base + same offsets; `dev` base 24400; others: their slot/claim, else the first free block probing linearly from slot `1 + fnv1a(name) mod 119` (base `24400 + 50·slot`), skipping claimed blocks and blocks holding a well-known port (24800, 25565, 25672, 26257, 27017–27019, 28015, 30000) | per-port env (`OPENSCOUT_BROKER_PORT`, `OPENSCOUT_WEB_PORT`, `OPENSCOUT_PAIRING_PORT`, …) or `OPENSCOUT_INSTANCE_PORT_BASE` |

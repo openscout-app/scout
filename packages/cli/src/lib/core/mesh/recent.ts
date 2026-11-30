@@ -169,6 +169,17 @@ export async function withinDeadline<T>(timeoutMs: number, read: (signal: AbortS
   }
 }
 
+/** What a machine answered, and the address that answered. */
+export type ScoutMeshRefusal = { status: number; detail: string | null; url: string };
+
+/** A peer's non-2xx answer, with the reason its gate gave when it was read. */
+export class MeshPeerHttpError extends Error {
+  override readonly name = "MeshPeerHttpError";
+  constructor(message: string, readonly status: number, readonly detail: string | null, readonly url: string) {
+    super(message);
+  }
+}
+
 /**
  * One signed GET to a peer broker, trying each advertised URL in dial order
  * inside the caller's deadline. Trust errors stop the walk: another URL of the
@@ -208,7 +219,13 @@ export async function readMeshPeerJson<T>(
           const detail = options.errorDetail
             ? await response.json().then((body) => (body as { detail?: unknown })?.detail ?? (body as { error?: unknown })?.error).catch(() => null)
             : await response.body?.cancel();
-          throw new Error(`${label} HTTP ${response.status}${response.status === 403 || response.status === 404 ? " (denied or unsupported)" : ""}${typeof detail === "string" && detail ? `: ${detail.slice(0, 200)}` : ""}`);
+          const reason = typeof detail === "string" && detail ? detail.slice(0, 200) : null;
+          throw new MeshPeerHttpError(
+            `${label} HTTP ${response.status}${response.status === 403 || response.status === 404 ? " (denied or unsupported)" : ""}${reason ? `: ${reason}` : ""}`,
+            response.status,
+            reason,
+            url,
+          );
         }
         return parse(await response.json());
       };
@@ -216,7 +233,8 @@ export async function readMeshPeerJson<T>(
         : await withinDeadline(candidateMs, (candidateSignal) => readCandidate(AbortSignal.any([signal, candidateSignal])));
     } catch (cause) {
       if (isMeshPeerTrustError(cause)) throw cause;
-      error = cause;
+      // A refusal says more than a later address that did not connect.
+      if (!(error instanceof MeshPeerHttpError) || cause instanceof MeshPeerHttpError) error = cause;
     }
   }
   throw error;
@@ -232,7 +250,7 @@ export type ScoutRecentDeps = {
 
 export type ScoutMachineInventory = { localNode: NodeDefinition; knownNodes: Record<string, NodeDefinition> };
 
-function recentReader(deps: ScoutRecentDeps) {
+export function recentReader(deps: ScoutRecentDeps) {
   const brokerUrl = deps.brokerUrl ?? resolveScoutBrokerUrl();
   return deps.readLocal ?? ((path: string, signal: AbortSignal) => requestScoutBrokerJson(brokerUrl, path, {
     signal, socketPath: resolveBrokerSocketPathForBaseUrl(brokerUrl),
@@ -257,7 +275,7 @@ export type ScoutMachineNodeState = {
   nodeId: string;
   nodeName: string | null;
   local: boolean;
-} & ({ status: "ok"; report: MeshNodeStateReport } | { status: "unavailable"; error: string });
+} & ({ status: "ok"; report: MeshNodeStateReport } | { status: "unavailable"; error: string; http?: ScoutMeshRefusal });
 
 export type ScoutMachineNodeStateOptions = { all?: boolean; machine?: string; nodeIds?: string[]; projectRoot?: string; agentId?: string };
 
@@ -271,7 +289,7 @@ export type ScoutMachineNodeStateOptions = { all?: boolean; machine?: string; no
 export async function loadMachineNodeStates(
   options: ScoutMachineNodeStateOptions = {},
   deps: ScoutRecentDeps = {},
-): Promise<{ localNodeId: string; machines: ScoutMachineNodeState[] }> {
+): Promise<{ localNodeId: string; nodes: NodeDefinition[]; machines: ScoutMachineNodeState[] }> {
   const timeoutMs = deps.timeoutMs ?? RECENT_TIMEOUT_MS;
   const readLocal = recentReader(deps);
   const peerFetch = deps.peerFetch ?? createMeshPeerFetch({ log: () => {} });
@@ -300,7 +318,7 @@ export async function loadMachineNodeStates(
       const report = await withinDeadline(timeoutMs, async (signal) => {
         if (identity.local) return requireNodeState(await readLocal(path, signal), node.id);
         return await readMeshPeerJson(node, path, {
-          peerFetch, signal, timeoutMs, label: "node-state", parse: (value) => requireNodeState(value, node.id),
+          peerFetch, signal, timeoutMs, label: "node-state", errorDetail: true, parse: (value) => requireNodeState(value, node.id),
         });
       });
       return { ...identity, status: "ok", report };
@@ -308,10 +326,11 @@ export async function loadMachineNodeStates(
       // An inner timeout (card probe, route candidate) is still this machine's
       // deadline. Report one stable message, not whichever timer fired first.
       const reported = isTimeoutError(error) ? new Error(`no answer in ${timeoutMs / 1_000}s`) : error;
-      return { ...identity, status: "unavailable", error: (reported instanceof Error ? reported.message : String(reported)).replace(/\s+/g, " ").slice(0, 240) };
+      return { ...identity, status: "unavailable", error: (reported instanceof Error ? reported.message : String(reported)).replace(/\s+/g, " ").slice(0, 240),
+        ...(reported instanceof MeshPeerHttpError ? { http: { status: reported.status, detail: reported.detail, url: reported.url } } : {}) };
     }
   }));
-  return { localNodeId: localNode.id, machines };
+  return { localNodeId: localNode.id, nodes, machines };
 }
 
 export type ScoutRecentOptions = ScoutMachineNodeStateOptions & { since?: number };
