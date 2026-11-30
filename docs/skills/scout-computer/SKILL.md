@@ -36,7 +36,15 @@ Accessibility / Screen Recording permissions.
 1. Call `scout_computer_driver_identify` once when using `@scout-computer/mcp`
    and the connection does not already name the agent.
 2. Call `scout_computer_drive_begin` with an agent identity and a short task.
-   `background` is the default drive mode.
+   `background` is the default drive mode. With the Scout MCP server, also
+   name what the run may touch: `targets` (app bundle ids, or `agent-screen`),
+   `tiers` (`read`, `act`) and `screen` (`agent` or `live`). If the receipt
+   has `data.consent: "pending"`, the operator has been asked at the host:
+   retry the act; it answers pending until they decide. If it has `data.note`
+   instead, the host is older and the three options were not applied.
+   From the CLI, `drive begin --targets` on such a host also prints a drive
+   token once; pass `--lease-id <id> --drive-token <token>` (or set
+   `SCOUT_DRIVE_TOKEN`) on every later command for that lease.
 3. Pass the returned `leaseId` to observe and act calls.
 4. Call `scout_computer_drive_note` before each beat so the floating Scout
    Computer supervision HUD shows the current step.
@@ -80,6 +88,12 @@ The operator owns the PiP. A paused layer refuses acts: wait. A layer taken
 over is gone and its windows are back: stop, tell the user, call
 `scout_computer_layer_close` to acknowledge, and open another only if they ask.
 If the user hid the viewer, `scout_computer_layer_pip` brings it back.
+
+Under a scoped lease (one begun with `targets`), the layer tools use that
+lease's own agent screen. Name apps by bundle id with `apps` on
+`scout_computer_layer_open`, or later with `scout_computer_layer_place`: all
+the open windows of those apps move to the agent's own screen, and they go
+back when the run ends. The lease must name each app and `agent-screen`.
 
 Close the layer when the work ends. Windows return to their original frames.
 
