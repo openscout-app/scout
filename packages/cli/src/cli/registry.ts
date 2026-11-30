@@ -51,12 +51,12 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   {
     name: "radar",
     summary: "Live read-only fleet brief of observed sessions",
-    grammar: { flags: "--active --all --all-hosts --context-root= --host= --interpret= --limit= --machine= --on= --project= --runtime= --since=" },
+    grammar: { flags: "--active --all --all-hosts --context-root= --host= --interpret= --limit= --machine= --on= --project= --question= --runtime= --since=" },
   },
   {
     name: "peek",
     summary: "Read or watch a non-intrusive live brief for one observed session",
-    grammar: { flags: "--context-root= --harness= --host= --machine= --node= --on= --timeout= --until= --watch" },
+    grammar: { flags: "--context-root= --harness= --host= --interpret= --machine= --node= --on= --question= --runtime= --timeout= --until= --watch" },
   },
   { name: "statusline", summary: "Capture harness statusline metadata" },
   { name: "hub", summary: "Bring cloud agent sessions into this runtime through a sealed inbox (init/connect/status)" },

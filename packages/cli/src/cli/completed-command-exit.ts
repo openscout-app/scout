@@ -16,6 +16,7 @@ const EXIT_AFTER_ANSWER = new Set([
   "check",
   "locate",
   "radar",
+  "peek",
 ]);
 
 export function shouldExitAfterCommand(command: string | null, args: readonly string[]): boolean {

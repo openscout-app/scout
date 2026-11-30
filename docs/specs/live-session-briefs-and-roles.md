@@ -134,16 +134,21 @@ it answers with a receipt and a reply.
 
 Status needs no model. Interpretation is a separate, optional step.
 
-| Command | Returns | Uses a model |
-| --- | --- | --- |
-| `scout radar --all-hosts` | Text status | No |
-| `scout radar --all-hosts --json` | The same status as JSON | No |
-| `scout radar --all-hosts --interpret <name>` | Text status, then the answer | Yes, one ask |
-| `scout radar --all-hosts --json --interpret <name>` | `{ radar, interpretation }` | Yes, one ask |
+`scout radar` and `scout peek` follow the same rules:
 
-`<name>` is a role folder or any Scout recipient. The status is the same with
-and without the flag. If the ask fails, the status remains and the command
-exits 1. If no answer arrives in five minutes, it prints the task to wait on.
+| Flags | Returns | Uses a model |
+| --- | --- | --- |
+| none | Text facts | No |
+| `--json` | The same facts as JSON | No |
+| `--interpret <name>` | Text facts, then the answer | Yes, one ask |
+| `--json --interpret <name>` | `{ facts, interpretation }` | Yes, one ask |
+
+`<name>` is a role folder or any Scout recipient. `--question <text>` replaces
+the command's default question. The facts are the same with and without the
+flag. `peek` refuses to ask the session it is reading, by its id or its linked
+agent. It does not resolve aliases or handles. If the ask fails, the facts
+remain and the command exits 1. If no answer arrives in five minutes, or the
+wait breaks off, it prints the task to wait on.
 
 ### The grounding rule
 
