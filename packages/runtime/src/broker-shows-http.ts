@@ -1,6 +1,6 @@
 import { open, realpath } from "node:fs/promises";
 import { z } from "zod";
-import { buildShowUrl, SHOW_LIMITS } from "@openscout/protocol";
+import { buildShowUrl, SHOW_AUDIENCES, SHOW_LIMITS } from "@openscout/protocol";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
 import { json, readRequestBody } from "./broker-http-helpers.js";
@@ -13,6 +13,7 @@ const inputSchema = z.object({
   title: z.string().max(SHOW_LIMITS.titleCharacters).optional(),
   caption: z.string().max(SHOW_LIMITS.captionCharacters).optional(),
   questions: z.array(z.string().min(1).max(SHOW_LIMITS.questionCharacters)).max(SHOW_LIMITS.maxQuestions).optional(),
+  audience: z.enum(SHOW_AUDIENCES).optional(),
   // Reuse it on a retry after an uncertain response; a repeat returns the first show with 200.
   requestId: z.string().trim().min(1).max(SHOW_LIMITS.requestIdCharacters).optional(),
   caller: callerSchema,
@@ -62,7 +63,7 @@ export async function handleShowRoute(request: RuntimeHttpRequestLike, response:
     if (create) {
       const parsed = inputSchema.safeParse(await readRequestBody(request, { maxBytes: 32_768, requireJsonContentType: true }));
       if (!parsed.success) throw new ShowError("invalid_show_request");
-      const { caller, path, paths, title, caption, questions, requestId } = parsed.data;
+      const { caller, path, paths, title, caption, questions, audience, requestId } = parsed.data;
       let session: ReturnType<typeof resolveCallerSession>;
       try { session = resolveCallerSession(deps.snapshot(), caller, "show"); }
       catch (error) { if (error instanceof CallerMismatchError) { json(response, 409, { error: error.message, detail: error.detail }); return true; } throw error; }
@@ -77,6 +78,7 @@ export async function handleShowRoute(request: RuntimeHttpRequestLike, response:
           title,
           caption,
           questions,
+          audience,
           requestId,
         });
         json(response, result.replayed ? 200 : 201, {
@@ -95,6 +97,7 @@ export async function handleShowRoute(request: RuntimeHttpRequestLike, response:
           title,
           caption,
           questions,
+          audience,
           requestId,
         });
         json(response, replayed ? 200 : 201, {
