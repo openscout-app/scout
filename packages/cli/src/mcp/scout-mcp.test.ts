@@ -987,7 +987,7 @@ describe("createScoutMcpServer", () => {
     const text = (result.content as Array<{ text: string }>)[0]!.text;
     expect(text).toContain("arts-mini (this machine): 1 working · 2 live sessions · projects: /Users/you/dev/openscout");
     expect(text).toContain("archie: quiet · projects: /home/guest/renders/arsenal-x");
-    expect(text).toContain("hutch: no answer (no answer in 3s) · try `scout mesh doctor`");
+    expect(text).toContain("hutch: no answer (no answer in 3s) · next: `scout mesh doctor`");
     expect(result.structuredContent).toMatchObject({ machines: [{ host: "arts-mini" }, { host: "archie" }, { host: "hutch", reach: "no_answer" }] });
   });
 
