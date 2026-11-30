@@ -15,6 +15,7 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 const LEASE = "drive_20261130_ab12cd34";
 const TOKEN = "tok-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const SCREEN = ["screen.open", "screen.close", "screen.status", "screen.snapshot", "screen.pip", "screen.place"];
 const LEASED = ["drive.begin", "drive.status", "drive.touch", "drive.release", "windows.order", "windows.list", "ui.inspect", "capture.screenshotAppWindow", "app.activate",
   "pointer.click", "pointer.scroll", "pointer.drag", "input.key", "input.text", "ui.press", "ui.setValue", "app.launch"];
 
@@ -156,36 +157,190 @@ test("a method the agent does not advertise takes the older path, unchanged", as
   }
 });
 
-test("only the advertised methods go through the runtime; the rest stay on the older path", async () => {
+test("under a runtime lease a method the agent does not serve is refused, not run on the older path", async () => {
   const h = harness({
     capabilities: { status: 200, body: { reachable: true, leased: true, methods: ["drive.begin", "pointer.click"] } },
     routes: { "/drive/begin": begun("active") },
     agentLeases: [{ leaseId: LEASE, status: "driving", mode: "attention" }],
   });
   await h.client.driveBegin({ task: "t", targets: ["com.apple.Safari"], tiers: ["act"] });
-  await h.client.act({ kind: "click", x: 1, y: 2 });
-  await h.client.act({ kind: "scroll", x: 1, y: 2, deltaY: 5, leaseId: LEASE });
-  await h.client.inspect({ bundleId: "com.apple.Safari" });
+  expect(await h.client.act({ kind: "click", x: 1, y: 2 })).toMatchObject({ ok: true });
+  const scroll = await h.client.act({ kind: "scroll", x: 1, y: 2, deltaY: 5, leaseId: LEASE });
+  const inspect = await h.client.inspect({ bundleId: "com.apple.Safari" });
+  for (const receipt of [scroll, inspect]) {
+    expect(receipt).toMatchObject({ ok: false, leaseId: LEASE, data: { code: "host_agent_unsupported" } });
+    expect(receipt.error).toContain("Nothing was run");
+  }
   expect(h.sent().map((entry) => entry.path)).toEqual(["/drive/begin", "/click"]);
-  expect(h.spawned.map((args) => args[0])).toEqual(["scroll", "inspect-app-ui"]);
+  expect(h.spawned).toEqual([]);
 });
 
-test("a begin without targets, and calls that lack what the leased method needs, stay on the older path", async () => {
+test("a begin without targets stays on the older path, and so do calls with no lease in play", async () => {
   const h = harness({ agentLeases: [{ leaseId: "drive_direct_00000001", status: "driving", mode: "attention" }] });
   const begin = await h.client.driveBegin({ task: "t" });
   expect(begin.leaseId).toBe("drive_direct_00000001");
   expect((begin.data as { note?: string }).note).toBeUndefined();
-  // No lease id known to this client: the runtime is not asked to act.
+  // No runtime lease known to this client: the runtime is not asked to act, and captures keep the older path.
   await h.client.act({ kind: "click", x: 1, y: 2 });
   await h.client.inspect({ bundleId: "com.apple.Safari" });
-  await h.client.act({ kind: "ocr", imagePath: "/tmp/x.png", leaseId: LEASE });
-  await h.client.listWindows({ bundleId: "com.apple.Safari", raise: true, leaseId: LEASE });
-  await h.client.screenshot({ region: { x: 0, y: 0, width: 5, height: 5 }, leaseId: LEASE });
+  await h.client.listWindows({ bundleId: "com.apple.Safari", raise: true });
+  await h.client.screenshot({ region: { x: 0, y: 0, width: 5, height: 5 } });
+  await h.client.screenshot({});
   expect(h.sent()).toEqual([]);
   expect(h.direct[0]).toMatchObject({ method: "drive.begin" });
+  expect(h.spawned.map((args) => args[0])).toEqual(["click-point", "inspect-app-ui", "list-app-windows", "screenshot-region", "screenshot-screen"]);
 });
 
-test("a lease whose token no longer matches says begin again, and is forgotten", async () => {
+test("under a runtime lease a call that lacks what the leased method needs is refused and says what to pass", async () => {
+  for (const named of [false, true]) {
+    const h = harness({ routes: { "/drive/begin": begun("active") }, agentLeases: [{ leaseId: "drive_direct_00000001", status: "driving", mode: "attention", pointerControl: true }] });
+    await h.client.driveBegin({ task: "t", targets: ["com.apple.Safari"], tiers: ["read", "act"], screen: "live" });
+    const lease = named ? { leaseId: LEASE } : {};
+    const calls: Array<[string, string, () => Promise<{ ok: boolean; error?: string; data?: unknown }>]> = [
+      ["type with no target", "bundleId", () => h.client.act({ kind: "type", text: "hello", ...lease })],
+      ["key with no target", "bundleId", () => h.client.act({ kind: "key", key: "return", ...lease })],
+      ["click with no point", "x and y", () => h.client.act({ kind: "click", ...lease })],
+      ["scroll with no point", "x and y", () => h.client.act({ kind: "scroll", deltaY: 5, ...lease })],
+      ["drag with no end", "toX and toY", () => h.client.act({ kind: "drag", x: 1, y: 2, ...lease })],
+      ["press with no target", "bundleId", () => h.client.act({ kind: "ax_press", title: "OK", ...lease })],
+      ["focus with a title", "Leave title out", () => h.client.focus({ bundleId: "com.apple.Safari", title: "Inbox", ...lease })],
+      ["windows with raise", "without raise", () => h.client.listWindows({ bundleId: "com.apple.Safari", raise: true, ...lease })],
+      ["region screenshot", "bundleId, app or pid", () => h.client.screenshot({ region: { x: 0, y: 0, width: 5, height: 5 }, ...lease })],
+      ["whole-screen screenshot", "bundleId, app or pid", () => h.client.screenshot({ ...lease })],
+    ];
+    for (const [name, says, run] of calls) {
+      const receipt = await run();
+      expect(receipt.ok, name).toBe(false);
+      expect(receipt.error, name).toContain(says);
+      expect(receipt.error, name).toContain("Nothing was run");
+      expect(receipt.data, name).toMatchObject({ code: "invalid_params", via: "runtime" });
+    }
+    // Only the begin reached the runtime; the binary never ran and the agent was not asked directly.
+    expect(h.sent().map((entry) => entry.path)).toEqual(["/drive/begin"]);
+    expect(h.spawned).toEqual([]);
+    expect(h.direct).toEqual([]);
+    // Reading an image file the caller names touches no app: it is not a leased call.
+    await h.client.act({ kind: "ocr", imagePath: "/tmp/x.png", ...lease });
+    expect(h.spawned.map((args) => args[0])).toEqual(["ocr-screenshot"]);
+  }
+});
+
+for (const [pressed, code, detail] of [
+  ["Stop", "lease_stopped", "The operator stopped this run."],
+  ["No", "lease_refused", "The operator did not allow this run."],
+  ["nothing, and the lease ran out", "lease_ended", "The lease ended."],
+  ["nothing, and the agent no longer knows the lease", "lease_unknown", "No such lease on this connection."],
+] as const) {
+  test(`the operator pressed ${pressed}: every retry gets that answer again, and none takes the older path`, async () => {
+    const over: Route = () => ({ status: code === "lease_refused" ? 403 : 410, body: { error: code, detail } });
+    // Another agent holds an approved attention lease of the older kind. It must not carry this agent's retry.
+    const h = harness({
+      routes: { "/drive/begin": begun("active"), "/click": over },
+      agentLeases: [{ leaseId: "drive_direct_00000001", status: "driving", mode: "attention", pointerControl: true }],
+    });
+    await h.client.driveBegin({ task: "t", targets: ["com.apple.Safari"], tiers: ["read", "act"], screen: "live" });
+    const first = await h.client.act({ kind: "click", x: 1, y: 2 });
+    expect(first).toMatchObject({ ok: false, leaseId: LEASE, data: { code } });
+
+    const retries: Array<[string, () => Promise<{ ok: boolean; error?: string; data?: unknown }>]> = [
+      ["click, same lease id", () => h.client.act({ kind: "click", x: 1, y: 2, leaseId: LEASE })],
+      ["click, no lease id", () => h.client.act({ kind: "click", x: 1, y: 2 })],
+      ["type, no lease id", () => h.client.act({ kind: "type", text: "x", target: { bundleId: "com.apple.Safari" } })],
+      ["key with no target", () => h.client.act({ kind: "key", key: "return" })],
+      ["inspect", () => h.client.inspect({ bundleId: "com.apple.Safari" })],
+      ["screenshot of the app", () => h.client.screenshot({ bundleId: "com.apple.Safari", leaseId: LEASE })],
+      ["screenshot of the screen", () => h.client.screenshot({})],
+      ["windows", () => h.client.listWindows({ bundleId: "com.apple.Safari" })],
+      ["focus", () => h.client.focus({ bundleId: "com.apple.Safari" })],
+      ["launch", () => h.client.focus({ bundleId: "com.apple.Safari", launch: true })],
+      ["a passed token does not revive it", () => h.client.act({ kind: "click", x: 1, y: 2, leaseId: LEASE, driveToken: TOKEN })],
+    ];
+    for (const [name, run] of retries) {
+      const receipt = await run();
+      expect(receipt.ok, name).toBe(false);
+      expect(receipt.error, name).toContain(detail);
+      expect(receipt.error, name).toContain("nothing runs in its place");
+      expect(receipt.data, name).toMatchObject({ code, ended: true });
+    }
+    // One click reached the runtime. Nothing was spawned, and the agent was not asked directly.
+    expect(h.sent().map((entry) => entry.path)).toEqual(["/drive/begin", "/click"]);
+    expect(h.spawned).toEqual([]);
+    expect(h.direct).toEqual([]);
+
+  });
+}
+
+test("after a stop, a new begin is the way on, and the stopped lease id still gets its answer", async () => {
+  let n = 0;
+  const leases = [LEASE, "drive_20261130_ffff0000"];
+  let stopped = true;
+  const h = harness({
+    routes: {
+      "/drive/begin": (body) => ({ status: 200, body: { leaseId: leases[n++], driveToken: `${TOKEN.slice(0, 42)}${n}`, consent: "active", targets: body.targets } }),
+      "/click": (body) => stopped && body.leaseId === LEASE ? { status: 410, body: { error: "lease_stopped", detail: "The operator stopped this run." } } : { status: 200, body: { status: "ok" } },
+    },
+  });
+  await h.client.driveBegin({ task: "t", targets: ["com.apple.Safari"], tiers: ["act"] });
+  await h.client.act({ kind: "click", x: 1, y: 2 });
+  expect(await h.client.act({ kind: "click", x: 1, y: 2 })).toMatchObject({ ok: false, data: { code: "lease_stopped", ended: true } });
+  expect(await h.client.driveBegin({ task: "t", targets: ["com.apple.Safari"], tiers: ["act"] })).toMatchObject({ ok: true, leaseId: leases[1] });
+  expect(await h.client.act({ kind: "click", x: 3, y: 4 })).toMatchObject({ ok: true, leaseId: leases[1] });
+  expect(await h.client.act({ kind: "click", x: 1, y: 2, leaseId: LEASE })).toMatchObject({ ok: false, data: { code: "lease_stopped", ended: true } });
+  expect(h.sent().filter((entry) => entry.path === "/click")).toHaveLength(2);
+  expect(h.spawned).toEqual([]);
+});
+
+test("a second process cannot ride another agent's active scoped lease, on either path", async () => {
+  // The first agent's lease: scoped, accepted, driving, held by the runtime. This process began nothing.
+  const scoped = { leaseId: LEASE, status: "driving", mode: "attention", pointerControl: true, consent: "active", targets: ["com.apple.Safari"], tiers: ["read", "act"], screen: "live" };
+  for (const agentView of [scoped, { ...scoped, targets: "com.apple.Safari" }, { ...scoped, targets: undefined }, { ...scoped, consent: undefined }]) {
+    const h = harness({ runtimeLeases: [{ ...scoped, held: true }], agentLeases: [agentView] });
+    // No lease id: the older path's gate looks for an approved lease, and must not take this one.
+    for (const act of [
+      () => h.client.act({ kind: "click", x: 1, y: 2 }),
+      () => h.client.act({ kind: "type", text: "x", target: { bundleId: "com.apple.Safari" } }),
+      () => h.client.act({ kind: "key", key: "return", target: { bundleId: "com.apple.Safari" } }),
+    ]) {
+      const receipt = await act();
+      expect(receipt.ok).toBe(false);
+      expect(receipt.error).toContain("blocked");
+    }
+    // Naming the lease id does not help: the runtime holds it and this process has no token.
+    expect(await h.client.act({ kind: "click", x: 1, y: 2, leaseId: LEASE })).toMatchObject({ ok: false, data: { code: "drive_token_required" } });
+    expect(h.sent()).toEqual([]);
+    expect(h.spawned).toEqual([]);
+    expect(h.direct.every((call) => call.method === "drive.status")).toBe(true);
+  }
+});
+
+test("a lease id this process never began is used on the older path only if it is an active lease of the older kind", async () => {
+  const refusedFor = async (runtimeLeases: unknown[] | null) => {
+    const h = harness({
+      ...(runtimeLeases ? { runtimeLeases } : { routes: { "/drive/status": () => null } }),
+      agentLeases: [{ leaseId: LEASE, status: "driving", mode: "attention", pointerControl: true }],
+    });
+    const receipts = [
+      await h.client.act({ kind: "click", x: 1, y: 2, leaseId: LEASE }),
+      await h.client.inspect({ bundleId: "com.apple.Safari", leaseId: LEASE }),
+      await h.client.screenshot({ leaseId: LEASE }),
+      await h.client.driveNote({ line: "n", leaseId: LEASE }),
+      await h.client.driveRelease({ leaseId: LEASE }),
+    ];
+    expect(h.sent()).toEqual([]);
+    expect(h.spawned).toEqual([]);
+    expect(h.direct).toEqual([]);
+    for (const receipt of receipts) expect(receipt.ok).toBe(false);
+    return (receipts[0]!.data as { code?: string }).code;
+  };
+  expect(await refusedFor([])).toBe("lease_not_usable"); // not listed
+  expect(await refusedFor([{ leaseId: LEASE, status: "released", held: false }])).toBe("lease_not_usable");
+  expect(await refusedFor([{ leaseId: LEASE, status: "pending", held: false }])).toBe("lease_not_usable");
+  expect(await refusedFor([{ leaseId: LEASE, status: "driving", held: false, targets: ["com.apple.Safari"] }])).toBe("lease_not_usable");
+  expect(await refusedFor([{ leaseId: LEASE, status: "driving", held: false, consent: "active" }])).toBe("lease_not_usable");
+  expect(await refusedFor(null)).toBe("lease_unverified"); // the runtime did not say
+});
+
+test("a lease whose token no longer matches says begin again, and stays over", async () => {
   const mismatch: Route = () => ({ status: 403, body: { error: "drive_token_mismatch", detail: "The drive token does not match a lease the runtime holds. If the runtime restarted or the lease ended, begin again." } });
   const mine = harness({ routes: { "/drive/begin": begun("active"), "/click": mismatch } });
   await mine.client.driveBegin({ task: "t", targets: ["com.apple.Safari"], tiers: ["act"] });
@@ -193,9 +348,10 @@ test("a lease whose token no longer matches says begin again, and is forgotten",
   expect(lost).toMatchObject({ ok: false, leaseId: LEASE, data: { code: "drive_token_mismatch", status: 403 } });
   expect(lost.error).toContain("begin again");
   expect(mine.spawned).toEqual([]);
-  // The ended lease is forgotten, so the next act without a lease id is not sent under it.
-  await mine.client.act({ kind: "click", x: 1, y: 2 });
+  // The next act is not sent under it, and is not run another way either.
+  expect(await mine.client.act({ kind: "click", x: 1, y: 2 })).toMatchObject({ ok: false, data: { code: "drive_token_mismatch", ended: true } });
   expect(mine.sent().filter((entry) => entry.path === "/click")).toHaveLength(1);
+  expect(mine.spawned).toEqual([]);
 });
 
 test("another client without the token cannot use a runtime lease, and is told what to pass", async () => {
@@ -268,8 +424,12 @@ test("release and note through the runtime end with the lease forgotten or a pla
   expect(note.error).toContain("waiting for the operator");
   expect(await h.client.driveRelease({ leaseId: LEASE, outcome: "done", summary: "finished" })).toMatchObject({ ok: true, leaseId: LEASE });
   expect(h.sent().at(-1)).toEqual({ method: "POST", path: "/drive/release", body: { outcome: "done", summary: "finished", leaseId: LEASE, driveToken: TOKEN } });
-  await h.client.act({ kind: "click", x: 1, y: 2 });
+  // Released by its own caller: the id is over, and with no lease in play a capture may take the older path.
+  expect(await h.client.act({ kind: "click", x: 1, y: 2, leaseId: LEASE })).toMatchObject({ ok: false, data: { code: "lease_released", ended: true } });
   expect(h.sent().filter((entry) => entry.path === "/click")).toEqual([]);
+  expect(h.spawned).toEqual([]);
+  await h.client.screenshot({ bundleId: "com.apple.Safari" });
+  expect(h.spawned.map((args) => args[0])).toEqual(["screenshot-app-window"]);
 });
 
 test("with the agent, the binary or the agent port chosen by the caller and no runtime request, the runtime is never asked", async () => {
@@ -280,4 +440,132 @@ test("with the agent, the binary or the agent port chosen by the caller and no r
   });
   expect(await client.driveBegin({ task: "t", targets: ["com.apple.Safari"] })).toMatchObject({ ok: true, leaseId: "drive_direct_00000001" });
   expect(direct).toEqual(["drive.begin"]);
+});
+
+const withScreen = { status: 200, body: { reachable: true, leased: true, methods: [...LEASED, ...SCREEN] } };
+
+test("under a runtime lease each agent screen tool goes to its screen route with the lease and token", async () => {
+  const shot = join(dir, "agent-own", "snap.png");
+  mkdirSync(join(dir, "agent-own"), { recursive: true });
+  writeFileSync(shot, "png");
+  const h = harness({
+    capabilities: withScreen,
+    routes: {
+      "/drive/begin": begun("active"),
+      "/screen/open": () => ({ status: 200, body: { status: "open", screenId: "screen-1", displayId: "42", leaseId: LEASE } }),
+      "/screen/status": () => ({ status: 200, body: { status: "open", screenId: "screen-1", leaseId: LEASE } }),
+      "/screen/snapshot": () => ({ status: 200, body: { status: "ok", screenId: "screen-1", path: shot, leaseId: LEASE } }),
+    },
+  });
+  await h.client.driveBegin({ task: "t", targets: ["agent-screen"], tiers: ["read", "act"] });
+  // Nothing opened yet in this process: status says so without a call, the others say what to do.
+  expect(await h.client.layerStatus()).toMatchObject({ active: false });
+  for (const early of [await h.client.layerPip(), await h.client.layerClose()]) {
+    expect(early).toMatchObject({ ok: false, data: { code: "invalid_params" } });
+    expect(early.error).toContain("layer open");
+  }
+  expect(h.sent().map((entry) => entry.path)).toEqual(["/drive/begin"]);
+
+  expect(await h.client.layerOpen({ width: 1440, height: 900, pip: false, apps: ["com.apple.mail"], bundleId: "com.apple.Safari" })).toMatchObject({ ok: true, leaseId: LEASE, data: { screenId: "screen-1" } });
+  expect(await h.client.layerPlace({ apps: [" com.apple.Notes "] })).toMatchObject({ ok: true, leaseId: LEASE });
+  expect(await h.client.layerStatus()).toMatchObject({ active: true, handoff: { screenId: "screen-1", via: "runtime" } });
+  const wanted = join(dir, "wanted-snap.png");
+  const snap = await h.client.layerSnapshot({ windowId: 7, full: true, out: wanted });
+  expect(snap).toMatchObject({ ok: true, outputPath: wanted });
+  expect(readFileSync(wanted, "utf8")).toBe("png");
+  expect(await h.client.layerPip({ leaseId: LEASE })).toMatchObject({ ok: true });
+  expect(await h.client.layerClose()).toMatchObject({ ok: true });
+  const lease = { leaseId: LEASE, driveToken: TOKEN };
+  expect(h.sent().slice(1)).toEqual([
+    { method: "POST", path: "/screen/open", body: { width: 1440, height: 900, pip: false, apps: ["com.apple.mail", "com.apple.Safari"], ...lease } },
+    { method: "POST", path: "/screen/place", body: { apps: ["com.apple.Notes"], screenId: "screen-1", ...lease } },
+    { method: "POST", path: "/screen/status", body: { screenId: "screen-1", ...lease } },
+    { method: "POST", path: "/screen/snapshot", body: { screenId: "screen-1", windowId: 7, full: true, ...lease } },
+    { method: "POST", path: "/screen/pip", body: { screenId: "screen-1", ...lease } },
+    { method: "POST", path: "/screen/close", body: { screenId: "screen-1", ...lease } },
+  ]);
+  // Closed: the screen is forgotten here.
+  expect(await h.client.layerPip()).toMatchObject({ ok: false, data: { code: "invalid_params" } });
+  // The binary never ran and the agent was not asked directly; no receipt carries the token.
+  expect(h.spawned).toEqual([]);
+  expect(h.direct).toEqual([]);
+  expect(JSON.stringify(snap)).not.toContain(TOKEN);
+});
+
+test("under a runtime lease an agent screen call the host cannot carry is refused and says what to pass", async () => {
+  const h = harness({ capabilities: withScreen, routes: { "/drive/begin": begun("active") } });
+  await h.client.driveBegin({ task: "t", targets: ["agent-screen"] });
+  const calls: Array<[string, string, () => Promise<{ ok: boolean; error?: string; data?: unknown }>]> = [
+    ["open with a pid", "leave pid, windowId and windowTitle out", () => h.client.layerOpen({ pid: 9, leaseId: LEASE })],
+    ["open with a window title", "leave pid, windowId and windowTitle out", () => h.client.layerOpen({ bundleId: "com.apple.Safari", windowTitle: "Inbox" })],
+    ["open with a window id", "leave pid, windowId and windowTitle out", () => h.client.layerOpen({ windowId: 4 })],
+    ["open with five apps", "at most 4 apps", () => h.client.layerOpen({ apps: ["a.a", "b.b", "c.c", "d.d", "e.e"] })],
+    ["place with no apps", "1 to 4 bundle ids", () => h.client.layerPlace({ apps: [] })],
+    ["place with five apps", "1 to 4 bundle ids", () => h.client.layerPlace({ apps: ["a.a", "b.b", "c.c", "d.d", "e.e"], leaseId: LEASE })],
+    ["open with one side", "width and height together", () => h.client.layerOpen({ width: 800 })],
+  ];
+  for (const [name, says, run] of calls) {
+    const receipt = await run();
+    expect(receipt.ok, name).toBe(false);
+    expect(receipt.error, name).toContain(says);
+    expect(receipt.data, name).toMatchObject({ code: "invalid_params", via: "runtime" });
+  }
+  expect(h.sent().map((entry) => entry.path)).toEqual(["/drive/begin"]);
+  expect(h.spawned).toEqual([]);
+
+  // An agent without the screen methods: refused, not run on the older path.
+  const old = harness({ routes: { "/drive/begin": begun("active") } });
+  await old.client.driveBegin({ task: "t", targets: ["agent-screen"] });
+  expect(await old.client.layerOpen({})).toMatchObject({ ok: false, data: { code: "host_agent_unsupported" } });
+  expect(await old.client.layerSnapshot({ screenId: "screen-1" })).toMatchObject({ ok: false, data: { code: "host_agent_unsupported" } });
+  expect(await old.client.layerPlace({ apps: ["com.apple.Safari"] })).toMatchObject({ ok: false, data: { code: "host_agent_unsupported" } });
+  expect(await old.client.layerStatus({ screenId: "screen-1" })).toMatchObject({ active: false, handoff: { code: "host_agent_unsupported" } });
+  expect(old.sent().map((entry) => entry.path)).toEqual(["/drive/begin"]);
+  expect(old.spawned).toEqual([]);
+});
+
+test("agent screen tools: another process needs the token and the screen id; a stopped lease answers its reason; no lease keeps today's path", async () => {
+  // Another process's lease, no token here.
+  const other = harness({ capabilities: withScreen, runtimeLeases: [{ leaseId: LEASE, status: "driving", held: true, consent: "active", targets: ["agent-screen"] }] });
+  for (const receipt of [await other.client.layerOpen({ leaseId: LEASE }), await other.client.layerPlace({ apps: ["com.apple.Safari"], leaseId: LEASE }), await other.client.layerSnapshot({ leaseId: LEASE }), await other.client.layerPip({ leaseId: LEASE }), await other.client.layerClose({ leaseId: LEASE })]) {
+    expect(receipt).toMatchObject({ ok: false, data: { code: "drive_token_required" } });
+  }
+  expect(await other.client.layerStatus({ leaseId: LEASE })).toMatchObject({ active: false, handoff: { code: "drive_token_required" } });
+  expect(other.sent()).toEqual([]);
+  // With the token (the CLI): pip, status and close need the screen id, since this process opened nothing. A snapshot and a place do not.
+  expect((await other.client.layerPip({ leaseId: LEASE, driveToken: TOKEN })).error).toContain("screenId");
+  expect(await other.client.layerSnapshot({ leaseId: LEASE, driveToken: TOKEN })).toMatchObject({ ok: true });
+  expect(await other.client.layerPlace({ apps: ["com.apple.Safari"], leaseId: LEASE })).toMatchObject({ ok: true });
+  expect(await other.client.layerPip({ leaseId: LEASE, screenId: "screen-1" })).toMatchObject({ ok: true });
+  expect(other.sent()).toEqual([
+    { method: "POST", path: "/screen/snapshot", body: { leaseId: LEASE, driveToken: TOKEN } },
+    { method: "POST", path: "/screen/place", body: { apps: ["com.apple.Safari"], leaseId: LEASE, driveToken: TOKEN } },
+    { method: "POST", path: "/screen/pip", body: { screenId: "screen-1", leaseId: LEASE, driveToken: TOKEN } },
+  ]);
+  expect(other.spawned).toEqual([]);
+
+  // Stopped by the operator.
+  const stopped = harness({
+    capabilities: withScreen,
+    routes: { "/drive/begin": begun("active"), "/screen/open": () => ({ status: 410, body: { error: "lease_stopped", detail: "The operator stopped this run." } }) },
+  });
+  await stopped.client.driveBegin({ task: "t", targets: ["agent-screen"] });
+  await stopped.client.layerOpen({});
+  for (const receipt of [await stopped.client.layerOpen({}), await stopped.client.layerPlace({ apps: ["com.apple.Safari"] }), await stopped.client.layerSnapshot(), await stopped.client.layerPip(), await stopped.client.layerClose({ leaseId: LEASE })]) {
+    expect(receipt).toMatchObject({ ok: false, data: { code: "lease_stopped", ended: true } });
+  }
+  expect(await stopped.client.layerStatus()).toMatchObject({ active: false, handoff: { code: "lease_stopped" } });
+  expect(stopped.sent().map((entry) => entry.path)).toEqual(["/drive/begin", "/screen/open"]);
+  expect(stopped.spawned).toEqual([]);
+
+  // No runtime lease in play: today's path, and the runtime is not asked.
+  const plain = harness({ capabilities: withScreen });
+  expect(await plain.client.layerStatus()).toMatchObject({ active: false });
+  expect(await plain.client.layerSnapshot()).toMatchObject({ ok: false, error: "No agent layer is up." });
+  expect(await plain.client.layerPip()).toMatchObject({ ok: false, error: "No agent layer is up." });
+  expect(await plain.client.layerClose()).toMatchObject({ ok: true });
+  const place = await plain.client.layerPlace({ apps: ["com.apple.Safari"] });
+  expect(place.ok).toBe(false);
+  expect(place.error).toContain("only under a scoped lease");
+  expect(plain.sent()).toEqual([]);
 });
