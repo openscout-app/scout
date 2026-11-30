@@ -114,6 +114,10 @@ export async function recoverLocalRelease(options, dependencies = {}) {
       requireThat(git('branch', '--show-current') === 'main' && refs.get('refs/heads/main') === toolingHead
         && git('rev-parse', 'HEAD^{commit}') === toolingHead, 'Recovery tooling must be current public main.');
     }
+    // This recovery handles the protocol and CLI pair only. A release from a source that publishes
+    // more packages must not be half-recovered and half-promoted.
+    const publishSet = git('show', `${options.source}:scripts/ship-npm.sh`).match(/^PUBLISH_PACKAGES=\(([^)]*)\)/m)?.[1].trim();
+    requireThat(publishSet === 'protocol cli', `Recovery supports the protocol and CLI pair only; ${options.source} publishes (${publishSet}). Recover that release by hand.`);
     for (let i = 0; i < dirs.length; i++) {
       const manifest = JSON.parse(git('show', `${options.source}:${dirs[i]}/package.json`));
       requireThat(manifest.name === names[i] && manifest.version === options.version, 'Original source package identity mismatch.');

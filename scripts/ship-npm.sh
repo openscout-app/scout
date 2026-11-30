@@ -92,7 +92,8 @@ for setting in NPM_DIST_TAG_VERIFY_ATTEMPTS NPM_REGISTRY_VERIFY_TIMEOUT_SECONDS;
   [[ "${!setting}" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: $setting must be a positive integer" >&2; exit 1; }
 done
 [[ "$NPM_DIST_TAG_VERIFY_DELAY_SECONDS" =~ ^[0-9]+$ ]] || { echo "ERROR: NPM_DIST_TAG_VERIFY_DELAY_SECONDS must be a nonnegative integer" >&2; exit 1; }
-PUBLISH_PACKAGES=(protocol cli)
+# Dependency order: each package publishes after the ones it depends on.
+PUBLISH_PACKAGES=(protocol agent-sessions runtime pairing cli)
 EXPECTED_REPOSITORY="https://github.com/openscout-app/scout"
 mkdir -p "$npm_config_cache"
 
@@ -123,6 +124,7 @@ PACKAGE_NAMES=()
 PACKAGE_VERSIONS=()
 PACKAGE_EXISTS=()
 PACKAGE_CHANNEL=() # Selected final channel (latest or dev).
+PACKAGE_UNPUBLISHED=() # 1 when npm has never seen the package.
 DEV_STABLE_BASELINE=()
 PACKAGE_TARBALLS=()
 PACKAGE_INTEGRITIES=()
@@ -278,6 +280,9 @@ validate_channel_baseline() {
   if [[ "$FINAL_NPM_TAG" == "dev" ]]; then
     local index stable previous
     for index in "${!PUBLISH_PACKAGES[@]}"; do
+      if [[ "${PACKAGE_UNPUBLISHED[$index]:-0}" == "1" ]]; then
+        echo "ERROR: dev cannot carry the first release of ${PACKAGE_NAMES[$index]}; publish it to latest first" >&2; exit 1
+      fi
       stable=$(npm_view_field "${PACKAGE_NAMES[$index]}" "dist-tags.latest")
       [[ "$stable" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
         echo "ERROR: dev requires a stable latest baseline" >&2; exit 1;
@@ -307,9 +312,11 @@ validate_channel_baseline() {
     return
   fi
   local baseline=""
-  local latest
+  local latest index
   local skewed_baseline=0
-  for latest in "${PACKAGE_CHANNEL[@]}"; do
+  for index in "${!PACKAGE_CHANNEL[@]}"; do
+    latest="${PACKAGE_CHANNEL[$index]}"
+    [[ "${PACKAGE_UNPUBLISHED[$index]:-0}" != "1" ]] || continue
     if [[ -z "$latest" ]]; then
       echo "ERROR: an npm package has no latest dist-tag" >&2
       exit 1
@@ -350,15 +357,28 @@ validate_channel_baseline() {
   fi
 }
 
+# A package npm has never seen answers E404 for the package itself. It has no
+# channel to advance, so the baseline checks leave it out; any other read
+# failure still stops the release.
 inspect_registry_state() {
-  local index name latest
+  local index name latest error_file="$STATE_DIR/npm-view-error"
   PACKAGE_EXISTS=()
   PACKAGE_CHANNEL=()
+  PACKAGE_UNPUBLISHED=()
   for index in "${!PUBLISH_PACKAGES[@]}"; do
     inspect_exact_artifact "$index"
     name="${PACKAGE_NAMES[$index]}"
-    latest=$(npm_view_field "$name" "dist-tags.${FINAL_NPM_TAG}")
-    PACKAGE_CHANNEL[$index]="$latest"
+    PACKAGE_UNPUBLISHED[$index]=0
+    if latest=$(npm view "$name" "dist-tags.${FINAL_NPM_TAG}" "${NPM_READ_ARGS[@]}" 2>"$error_file"); then
+      PACKAGE_CHANNEL[$index]="$latest"
+    elif [[ "$(<"$error_file")" == *"code E404"* && "${PACKAGE_EXISTS[$index]}" == "0" ]]; then
+      PACKAGE_UNPUBLISHED[$index]=1
+      PACKAGE_CHANNEL[$index]=""
+      echo "  ✓ ${name} has never been published; ${release_version} is its first release"
+    else
+      echo "ERROR: npm view ${name} dist-tags.${FINAL_NPM_TAG} failed: $(<"$error_file")" >&2
+      exit 1
+    fi
   done
   validate_channel_baseline
 }
@@ -394,18 +414,23 @@ assert_registry_preflight() {
   # restored candidate bundle. Every observed artifact has already been checked
   # against that bundle's SRI, public commit, and repository by this point.
   if [[ "$DIRECT_FINAL_PUBLISH" == "1" && "$RELEASE_RECEIPT_LOADED" == "1" ]]; then
-    if [[ "${PACKAGE_EXISTS[0]}" == "1" \
-      && "${PACKAGE_EXISTS[1]}" == "0" \
-      && "${PACKAGE_CHANNEL[0]}" == "$release_version" ]]; then
-      echo "  ✓ exact protocol prefix is recoverable from the retained candidate bundle"
-      return
-    fi
-    if [[ "${PACKAGE_EXISTS[0]}" == "0" && "${PACKAGE_EXISTS[1]}" == "1" ]]; then
-      echo "ERROR: ${PACKAGE_NAMES[1]} exists before its protocol dependency for ${release_version}" >&2
-      exit 1
-    fi
-    echo "ERROR: partial ${release_version} registry state is not the recoverable protocol-first prefix" >&2
-    exit 1
+    local index missing=""
+    for index in "${!PACKAGE_NAMES[@]}"; do
+      if [[ "${PACKAGE_EXISTS[$index]}" == "0" ]]; then
+        [[ -n "$missing" ]] || missing="${PACKAGE_NAMES[$index]}"
+        continue
+      fi
+      if [[ -n "$missing" ]]; then
+        echo "ERROR: ${PACKAGE_NAMES[$index]} exists before its dependency ${missing} for ${release_version}" >&2
+        exit 1
+      fi
+      if [[ "${PACKAGE_CHANNEL[$index]}" != "$release_version" ]]; then
+        echo "ERROR: partial ${release_version} registry state is not the recoverable dependency-ordered prefix" >&2
+        exit 1
+      fi
+    done
+    echo "  ✓ exact dependency-ordered prefix is recoverable from the retained candidate bundle"
+    return
   fi
   echo "ERROR: ${release_version} has an incomplete npm package set and cannot be resumed across publication attempts" >&2
   echo "ERROR: restore its exact candidate bundle or choose a fresh version" >&2
@@ -420,11 +445,14 @@ load_release_receipt() {
     exit 1
   fi
 
+  local expected=()
+  for index in "${!PACKAGE_NAMES[@]}"; do
+    expected+=("${PACKAGE_NAMES[$index]}" "${PACKAGE_VERSIONS[$index]}")
+  done
   if ! output=$(node scripts/npm-release-receipt.mjs verify \
     "$RELEASE_RECEIPT_PATH" "$RELEASE_STATE_DIR" "$EXPECTED_REPOSITORY" \
     "$release_version" "$release_sha" "$PUBLICATION_AUTHORITY" \
-    "${PACKAGE_NAMES[0]}" "${PACKAGE_VERSIONS[0]}" \
-    "${PACKAGE_NAMES[1]}" "${PACKAGE_VERSIONS[1]}"); then
+    "${expected[@]}"); then
     echo "ERROR: invalid npm release integrity receipt: $RELEASE_RECEIPT_PATH" >&2
     exit 1
   fi
@@ -485,11 +513,14 @@ persist_release_bundle() {
     PACKAGE_TARBALLS[$index]="$target"
   done
 
+  local entries=()
+  for index in "${!PACKAGE_NAMES[@]}"; do
+    entries+=("${PACKAGE_NAMES[$index]}" "${PACKAGE_VERSIONS[$index]}" "${PACKAGE_TARBALLS[$index]}")
+  done
   node scripts/npm-release-receipt.mjs create \
     "$RELEASE_STAGE_DIR/receipt.json" "$EXPECTED_REPOSITORY" \
     "$release_version" "$release_sha" "$PUBLICATION_AUTHORITY" \
-    "${PACKAGE_NAMES[0]}" "${PACKAGE_VERSIONS[0]}" "${PACKAGE_TARBALLS[0]}" \
-    "${PACKAGE_NAMES[1]}" "${PACKAGE_VERSIONS[1]}" "${PACKAGE_TARBALLS[1]}"
+    "${entries[@]}"
 
   node -e '
     const { existsSync, openSync, closeSync, fsyncSync, renameSync } = require("node:fs");
@@ -640,6 +671,9 @@ build_and_check() {
 
   echo "  runtime…"
   (cd packages/runtime && npm run build)
+
+  echo "  pairing…"
+  (cd packages/pairing && npm run build)
 
   echo "  cli…"
   (cd packages/cli && OPENSCOUT_REQUIRE_SCOUTD=1 node ./scripts/build.mjs)

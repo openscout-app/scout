@@ -282,7 +282,23 @@ test("SCOUT_APP_VERSION and the MCP Registry server version participate in relea
   }
 });
 
+// Most registry fixtures model the protocol and CLI pair; the copied script is pinned to that
+// pair so each case keeps its two-package registry. Five-package cases pass `packages`.
+// Registry state is keyed by each package's short name: protocol, agent-sessions, runtime,
+// pairing, scout. The first package plays protocol's part and the rest play Scout's.
+const PAIR = ["protocol", "cli"];
+const FULL_SET = ["protocol", "agent-sessions", "runtime", "pairing", "cli"];
+const packageName = (dir) => (dir === "cli" ? "@openscout/scout" : `@openscout/${dir}`);
+const packageKey = (dir) => packageName(dir).split("/")[1];
+function copyShipNpm(fixture, packages = PAIR) {
+  const source = readFileSync(new URL("ship-npm.sh", import.meta.url), "utf8");
+  const line = /^PUBLISH_PACKAGES=\([^)]*\)$/m;
+  assert.match(source, line);
+  writeFileSync(join(fixture, "scripts/ship-npm.sh"), source.replace(line, `PUBLISH_PACKAGES=(${packages.join(" ")})`));
+}
+
 function createRegistryFixture({
+  packages = PAIR,
   version = "0.2.99",
   authority = "local-signed",
   mismatchedGitHead = false,
@@ -294,24 +310,21 @@ function createRegistryFixture({
 } = {}) {
   const fixture = mkdtempSync(join(tmpdir(), "scout-npm-state-test."));
   mkdirSync(join(fixture, "scripts"), { recursive: true });
-  mkdirSync(join(fixture, "packages/protocol"), { recursive: true });
-  mkdirSync(join(fixture, "packages/cli"), { recursive: true });
   mkdirSync(join(fixture, "fake-bin"), { recursive: true });
   mkdirSync(join(fixture, "release-state"), { recursive: true });
-  copyFileSync(new URL("ship-npm.sh", import.meta.url), join(fixture, "scripts/ship-npm.sh"));
+  copyShipNpm(fixture, packages);
   copyFileSync(
     new URL("npm-release-receipt.mjs", import.meta.url),
     join(fixture, "scripts/npm-release-receipt.mjs"),
   );
   chmodSync(join(fixture, "scripts/ship-npm.sh"), 0o755);
-  writeFileSync(
-    join(fixture, "packages/protocol/package.json"),
-    JSON.stringify({ name: "@openscout/protocol", version }),
-  );
-  writeFileSync(
-    join(fixture, "packages/cli/package.json"),
-    JSON.stringify({ name: "@openscout/scout", version }),
-  );
+  for (const dir of packages) {
+    mkdirSync(join(fixture, "packages", dir), { recursive: true });
+    writeFileSync(
+      join(fixture, "packages", dir, "package.json"),
+      JSON.stringify({ name: packageName(dir), version }),
+    );
+  }
 
   writeFileSync(
     join(fixture, "fake-bin/git"),
@@ -335,14 +348,12 @@ exit 1
   );
   chmodSync(join(fixture, "fake-bin/git"), 0o755);
 
-  const protocolTarball = join(fixture, `release-state/openscout-protocol-${version}.tgz`);
-  const scoutTarball = join(fixture, `release-state/openscout-scout-${version}.tgz`);
-  writeFileSync(protocolTarball, "exact protocol candidate\n");
-  writeFileSync(scoutTarball, "exact scout candidate\n");
   const integrity = (path) =>
     "sha512-" + createHash("sha512").update(readFileSync(path)).digest("base64");
-  const protocolIntegrity = integrity(protocolTarball);
-  const scoutIntegrity = integrity(scoutTarball);
+  const keys = packages.map(packageKey);
+  const tarballs = keys.map((key) => join(fixture, `release-state/openscout-${key}-${version}.tgz`));
+  keys.forEach((key, index) => writeFileSync(tarballs[index], `exact ${key} candidate\n`));
+  const integrities = tarballs.map(integrity);
   if (receiptState !== "missing") {
     const receipt = spawnSync(
       process.execPath,
@@ -354,32 +365,25 @@ exit 1
         version,
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         authority,
-        "@openscout/protocol",
-        version,
-        protocolTarball,
-        "@openscout/scout",
-        version,
-        scoutTarball,
+        ...packages.flatMap((dir, index) => [packageName(dir), version, tarballs[index]]),
       ],
       { cwd: fixture, encoding: "utf8" },
     );
     assert.equal(receipt.status, 0, receipt.stderr);
     if (receiptState === "tampered") {
-      writeFileSync(scoutTarball, "different rebuilt scout candidate\n");
+      writeFileSync(tarballs.at(-1), `different rebuilt ${keys.at(-1)} candidate\n`);
     }
   }
 
   const observedSha = mismatchedGitHead
     ? "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     : "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-  writeFileSync(
-    join(fixture, "fake-bin/npm"),
-    `#!/bin/bash
-if [[ "$1" != "view" ]]; then exit 9; fi
-identity="$2"
-field="$3"
-if [[ "$identity" == "@openscout/scout@${version}" ]]; then
-  if [[ "${completeSet}" != "true" ]]; then
+  // The first package always exists; the rest exist only for a complete set.
+  const artifactCases = keys.map((key, index) => {
+    const exists = index === 0 || completeSet;
+    const reported = index > 0 && registryIntegrityMismatch ? "sha512-registrymismatch" : integrities[index];
+    return `if [[ "$identity" == "@openscout/${key}@${version}" ]]; then
+  if [[ "${exists}" != "true" ]]; then
     echo "npm error code E404" >&2
     exit 1
   fi
@@ -387,29 +391,23 @@ if [[ "$identity" == "@openscout/scout@${version}" ]]; then
     version) echo ${version} ;;
     gitHead) echo ${observedSha} ;;
     repository.url) echo git+https://github.com/openscout-app/scout.git ;;
-    dist.integrity) echo ${registryIntegrityMismatch ? "sha512-registrymismatch" : scoutIntegrity} ;;
+    dist.integrity) echo ${reported} ;;
     *) exit 8 ;;
   esac
   exit 0
 fi
-if [[ "$identity" == "@openscout/protocol@${version}" ]]; then
-  case "$field" in
-    version) echo ${version} ;;
-    gitHead) echo ${observedSha} ;;
-    repository.url) echo git+https://github.com/openscout-app/scout.git ;;
-    dist.integrity) echo ${protocolIntegrity} ;;
-    *) exit 8 ;;
-  esac
+if [[ "$identity" == "@openscout/${key}" && "$field" == "dist-tags.latest" ]]; then
+  echo ${index === 0 ? protocolLatest : scoutLatest}
   exit 0
-fi
-if [[ "$identity" == "@openscout/protocol" && "$field" == "dist-tags.latest" ]]; then
-  echo ${protocolLatest}
-  exit 0
-fi
-if [[ "$identity" == "@openscout/scout" && "$field" == "dist-tags.latest" ]]; then
-  echo ${scoutLatest}
-  exit 0
-fi
+fi`;
+  });
+  writeFileSync(
+    join(fixture, "fake-bin/npm"),
+    `#!/bin/bash
+if [[ "$1" != "view" ]]; then exit 9; fi
+identity="$2"
+field="$3"
+${artifactCases.join("\n")}
 exit 7
 `,
   );
@@ -429,6 +427,7 @@ function registryEnv(fixture) {
 }
 
 function createPublishFixture({
+  packages = PAIR,
   version = "0.2.99",
   authority = "local-signed",
   completeSet = false,
@@ -436,32 +435,31 @@ function createPublishFixture({
   protocolLatest = completeSet ? version : "0.2.87",
   scoutLatest = completeSet ? version : "0.2.87",
 } = {}) {
-  const fixture = createRegistryFixture({ version, authority });
+  const fixture = createRegistryFixture({ packages, version, authority });
   const stateDir = join(fixture, "registry-state");
   mkdirSync(stateDir, { recursive: true });
-  writeFileSync(join(stateDir, "protocol-latest"), protocolLatest);
-  writeFileSync(join(stateDir, "scout-latest"), scoutLatest);
+  const keys = packages.map(packageKey);
+  keys.forEach((key, index) => writeFileSync(join(stateDir, `${key}-latest`), index === 0 ? protocolLatest : scoutLatest));
   writeFileSync(join(stateDir, "mutations.log"), "");
   if (completeSet) {
-    writeFileSync(join(stateDir, "protocol-exists"), "");
-    writeFileSync(join(stateDir, "scout-exists"), "");
+    for (const key of keys) writeFileSync(join(stateDir, `${key}-exists`), "");
   }
 
   const receipt = JSON.parse(readFileSync(join(fixture, "release-state/receipt.json"), "utf8"));
-  const protocolReceipt = receipt.packages.find(({ name }) => name === "@openscout/protocol");
-  const scoutReceipt = receipt.packages.find(({ name }) => name === "@openscout/scout");
-  assert.ok(protocolReceipt && scoutReceipt);
-  const protocolIntegrity = firstUploadIntegrityMismatch
-    ? "sha512-registrymismatch"
-    : protocolReceipt.integrity;
+  keys.forEach((key, index) => {
+    const entry = receipt.packages.find(({ name }) => name === `@openscout/${key}`);
+    assert.ok(entry);
+    const value = index === 0 && firstUploadIntegrityMismatch ? "sha512-registrymismatch" : entry.integrity;
+    writeFileSync(join(stateDir, `${key}-integrity`), value);
+  });
   const stagingTag = `scout-release-${version.replaceAll(".", "-")}`;
+  const keyPattern = keys.join("|");
 
   const npmScript = [
     "#!/bin/bash",
+    "shopt -s extglob",
     `fixture=${JSON.stringify(fixture)}`,
     `state_dir=${JSON.stringify(stateDir)}`,
-    `protocol_integrity=${JSON.stringify(protocolIntegrity)}`,
-    `scout_integrity=${JSON.stringify(scoutReceipt.integrity)}`,
     'command="$1"',
     'if [[ "$command" == "whoami" ]]; then',
     '  echo whoami >> "$state_dir/auth.log"',
@@ -481,8 +479,7 @@ function createPublishFixture({
     '  identity="$2"',
     '  field="$3"',
     '  key=""',
-    `  if [[ "$identity" == "@openscout/protocol@${version}" ]]; then key="protocol"; fi`,
-    `  if [[ "$identity" == "@openscout/scout@${version}" ]]; then key="scout"; fi`,
+    `  case "$identity" in @openscout/@(${keyPattern})@${version}) key="\${identity#@openscout/}"; key="\${key%@*}" ;; esac`,
     '  if [[ -n "$key" ]]; then',
     '    if [[ ! -f "$state_dir/${key}-exists" ]]; then echo "npm error code E404" >&2; exit 1; fi',
     '    if [[ "$field" == "version" && -n "${FIXTURE_PROPAGATION_ERROR:-}" ]]; then',
@@ -498,14 +495,15 @@ function createPublishFixture({
     `      version) echo ${version} ;;`,
     '      gitHead) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;',
     '      repository.url) echo git+https://github.com/openscout-app/scout.git ;;',
-    '      dist.integrity) if [[ "$key" == "protocol" ]]; then echo "$protocol_integrity"; else echo "$scout_integrity"; fi ;;',
+    '      dist.integrity) cat "$state_dir/${key}-integrity" ;;',
     '      *) exit 8 ;;',
     '    esac',
     '    exit 0',
     '  fi',
-    '  if [[ "$field" == "dist-tags.dev" ]]; then key="scout"; [[ "$identity" != "@openscout/protocol" ]] || key="protocol"; cat "$state_dir/${key}-dev" 2>/dev/null || true; exit 0; fi',
-    '  if [[ "$identity" == "@openscout/protocol" && "$field" == "dist-tags.latest" ]]; then cat "$state_dir/protocol-latest"; exit 0; fi',
-    '  if [[ "$identity" == "@openscout/scout" && "$field" == "dist-tags.latest" ]]; then cat "$state_dir/scout-latest"; exit 0; fi',
+    `  case "$identity" in @openscout/@(${keyPattern})) key="\${identity#@openscout/}" ;; *) key="" ;; esac`,
+    '  if [[ -n "$key" && ! -f "$state_dir/${key}-latest" && ! -f "$state_dir/${key}-dev" && ! -f "$state_dir/${key}-exists" ]]; then echo "npm error code E404" >&2; exit 1; fi',
+    '  if [[ -n "$key" && "$field" == "dist-tags.dev" ]]; then cat "$state_dir/${key}-dev" 2>/dev/null || true; exit 0; fi',
+    '  if [[ -n "$key" && "$field" == "dist-tags.latest" ]]; then [[ -f "$state_dir/${key}-latest" ]] || { echo "npm error code E404" >&2; exit 1; }; cat "$state_dir/${key}-latest"; exit 0; fi',
     `  if [[ "$field" == "dist-tags.${stagingTag}" ]]; then echo "\${FIXTURE_STAGING_VALUE:-${version}}"; exit 0; fi`,
     '  exit 7',
     'fi',
@@ -513,8 +511,7 @@ function createPublishFixture({
     '  tarball="$2"',
     '  [[ -f "$fixture/release-state/receipt.json" ]] || exit 77',
     '  case "$tarball" in',
-    `    "$fixture/release-state/openscout-protocol-${version}.tgz") key="protocol" ;;`,
-    `    "$fixture/release-state/openscout-scout-${version}.tgz") key="scout" ;;`,
+    `    "$fixture/release-state/openscout-"@(${keyPattern})"-${version}.tgz") key="\${tarball##*/openscout-}"; key="\${key%-${version}.tgz}" ;;`,
     '    *) exit 78 ;;',
     '  esac',
     '  publish_tag=""',
@@ -535,8 +532,7 @@ function createPublishFixture({
     'if [[ "$command" == "dist-tag" && "$2" == "add" ]]; then',
     '  identity="$3"',
     '  case "$identity" in',
-    `    @openscout/protocol@${version}) key="protocol" ;;`,
-    `    @openscout/scout@${version}) key="scout" ;;`,
+    `    @openscout/@(${keyPattern})@${version}) key="\${identity#@openscout/}"; key="\${key%@*}" ;;`,
     '    *) exit 79 ;;',
     '  esac',
     `  echo ${version} > "$state_dir/\${key}-latest"`,
@@ -584,6 +580,108 @@ test("registry state rejects an existing artifact from another commit", () => {
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }
+});
+
+test("the published package set agrees across release scripts and follows dependency order", () => {
+  const read = (file) => readFileSync(new URL(file, import.meta.url), "utf8");
+  const shipped = read("ship-npm.sh").match(/^PUBLISH_PACKAGES=\(([^)]*)\)$/m)[1].split(" ");
+  assert.deepEqual(shipped, FULL_SET);
+  const names = shipped.map(packageName);
+  const quoted = (source) => [...source.matchAll(/"(@openscout\/[a-z-]+)"/g)].map((match) => match[1]);
+  const release = read("ship-release.mjs");
+  assert.deepEqual(quoted(release.slice(release.indexOf("const PUBLIC_PACKAGES"), release.indexOf("];", release.indexOf("const PUBLIC_PACKAGES")))), names);
+  const manifests = read("check-packed-manifests.mjs");
+  const published = manifests.slice(manifests.indexOf("PUBLISHED_WORKSPACE_PACKAGES"), manifests.indexOf("]);", manifests.indexOf("PUBLISHED_WORKSPACE_PACKAGES")));
+  assert.deepEqual(quoted(published).sort(), [...names].sort());
+  shipped.forEach((dir, index) => {
+    const manifest = JSON.parse(readFileSync(new URL(`../packages/${dir}/package.json`, import.meta.url), "utf8"));
+    assert.equal(manifest.name, names[index]);
+    assert.notEqual(manifest.private, true, `${manifest.name} must be publishable`);
+    for (const dependency of Object.keys(manifest.dependencies ?? {}).filter((name) => name.startsWith("@openscout/"))) {
+      assert.ok(names.indexOf(dependency) !== -1 && names.indexOf(dependency) < index, `${manifest.name} publishes before its dependency ${dependency}`);
+    }
+  });
+});
+
+const oidcEnv = (fixture) => ({
+  ...registryEnv(fixture),
+  GITHUB_ACTIONS: "true",
+  GITHUB_REPOSITORY: "openscout-app/scout",
+  GITHUB_WORKFLOW_REF: "openscout-app/scout/.github/workflows/release-package-npm.yml@refs/heads/main",
+  NPM_TOKEN: "",
+});
+
+test("a complete five-package set passes registry verification with its five-entry receipt", () => {
+  const fixture = createRegistryFixture({ packages: FULL_SET, completeSet: true, protocolLatest: "0.2.99", scoutLatest: "0.2.87" });
+  try {
+    const receipt = JSON.parse(readFileSync(join(fixture, "release-state/receipt.json"), "utf8"));
+    assert.deepEqual(receipt.packages.map(({ name }) => name), FULL_SET.map(packageName));
+    const result = spawnSync("bash", ["scripts/ship-npm.sh", "--verify-state"], { cwd: fixture, encoding: "utf8", env: registryEnv(fixture) });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /complete immutable 0\.2\.99 package set/i);
+  } finally { rmSync(fixture, { recursive: true, force: true }); }
+});
+
+test("OIDC recovery of a five-package set publishes only the missing tail, in dependency order", () => {
+  const { fixture, stateDir } = createPublishFixture({ packages: FULL_SET, version: "0.2.91", authority: "github-oidc", protocolLatest: "0.2.91", scoutLatest: "0.2.87" });
+  try {
+    writeFileSync(join(stateDir, "protocol-exists"), "");
+    writeFileSync(join(stateDir, "agent-sessions-exists"), "");
+    writeFileSync(join(stateDir, "agent-sessions-latest"), "0.2.91");
+    const result = spawnSync("bash", ["scripts/ship-npm.sh", "--publish-prepared"], { cwd: fixture, encoding: "utf8", env: oidcEnv(fixture) });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /exact dependency-ordered prefix is recoverable/i);
+    assert.equal(readFileSync(join(stateDir, "mutations.log"), "utf8"),
+      "publish runtime tag=latest\npublish pairing tag=latest\npublish scout tag=latest\n");
+  } finally { rmSync(fixture, { recursive: true, force: true }); }
+});
+
+test("OIDC recovery refuses a five-package set with a gap before npm mutation", () => {
+  const { fixture, stateDir } = createPublishFixture({ packages: FULL_SET, version: "0.2.91", authority: "github-oidc", protocolLatest: "0.2.91", scoutLatest: "0.2.87" });
+  try {
+    writeFileSync(join(stateDir, "protocol-exists"), "");
+    writeFileSync(join(stateDir, "runtime-exists"), "");
+    writeFileSync(join(stateDir, "runtime-latest"), "0.2.91");
+    const result = spawnSync("bash", ["scripts/ship-npm.sh", "--publish-prepared"], { cwd: fixture, encoding: "utf8", env: oidcEnv(fixture) });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /@openscout\/runtime exists before its dependency @openscout\/agent-sessions/);
+    assert.equal(readFileSync(join(stateDir, "mutations.log"), "utf8"), "");
+  } finally { rmSync(fixture, { recursive: true, force: true }); }
+});
+
+test("a fresh five-package OIDC release publishes every package in dependency order", () => {
+  const { fixture, stateDir } = createPublishFixture({ packages: FULL_SET, version: "0.2.91", authority: "github-oidc" });
+  try {
+    const result = spawnSync("bash", ["scripts/ship-npm.sh", "--publish-prepared"], { cwd: fixture, encoding: "utf8", env: oidcEnv(fixture) });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(join(stateDir, "mutations.log"), "utf8"),
+      ["protocol", "agent-sessions", "runtime", "pairing", "scout"].map((key) => `publish ${key} tag=latest\n`).join(""));
+  } finally { rmSync(fixture, { recursive: true, force: true }); }
+});
+
+test("a first five-package release publishes packages npm has never seen", () => {
+  const { fixture, stateDir } = createPublishFixture({ packages: FULL_SET, version: "0.2.91", authority: "github-oidc" });
+  try {
+    rmSync(join(stateDir, "runtime-latest"));
+    rmSync(join(stateDir, "pairing-latest"));
+    const result = spawnSync("bash", ["scripts/ship-npm.sh", "--publish-prepared"], { cwd: fixture, encoding: "utf8", env: oidcEnv(fixture) });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /@openscout\/runtime has never been published; 0\.2\.91 is its first release/);
+    assert.match(result.stdout, /@openscout\/pairing has never been published/);
+    assert.equal(readFileSync(join(stateDir, "mutations.log"), "utf8"),
+      ["protocol", "agent-sessions", "runtime", "pairing", "scout"].map((key) => `publish ${key} tag=latest\n`).join(""));
+  } finally { rmSync(fixture, { recursive: true, force: true }); }
+});
+
+test("a dev release refuses a package npm has never seen", () => {
+  const { fixture, stateDir } = createPublishFixture({ packages: FULL_SET, version: "0.3.6-dev.1", authority: "github-oidc", protocolLatest: "0.3.2", scoutLatest: "0.3.2" });
+  try {
+    rmSync(join(stateDir, "runtime-latest"));
+    const result = spawnSync("bash", ["scripts/ship-npm.sh", "--publish-prepared"], { cwd: fixture, encoding: "utf8", env: devEnv(fixture) });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /dev cannot carry the first release of @openscout\/runtime/);
+    assert.equal(readFileSync(join(stateDir, "mutations.log"), "utf8"), "");
+  } finally { rmSync(fixture, { recursive: true, force: true }); }
 });
 
 test("registry state allows a complete immutable set to finish dist-tag promotion", () => {
@@ -929,7 +1027,7 @@ test("OIDC recovery resumes only the missing Scout package from the exact protoc
       },
     });
     assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /exact protocol prefix is recoverable/i);
+    assert.match(result.stdout, /exact dependency-ordered prefix is recoverable/i);
     assert.equal(readFileSync(join(stateDir, "mutations.log"), "utf8"), "publish scout tag=latest\n");
   } finally {
     rmSync(fixture, { recursive: true, force: true });
@@ -958,7 +1056,7 @@ test("OIDC recovery rejects a protocol artifact that has not reached latest", ()
       },
     });
     assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /not the recoverable protocol-first prefix/i);
+    assert.match(result.stderr, /not the recoverable dependency-ordered prefix/i);
     assert.equal(readFileSync(join(stateDir, "mutations.log"), "utf8"), "");
   } finally {
     rmSync(fixture, { recursive: true, force: true });
@@ -987,7 +1085,7 @@ test("OIDC recovery rejects a Scout-only partial set before npm mutation", () =>
       },
     });
     assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /exists before its protocol dependency/i);
+    assert.match(result.stderr, /exists before its dependency @openscout\/protocol/i);
     assert.equal(readFileSync(join(stateDir, "mutations.log"), "utf8"), "");
   } finally {
     rmSync(fixture, { recursive: true, force: true });
@@ -1277,7 +1375,7 @@ test("npm publication is pinned, OIDC-compatible, and exactly scoped", () => {
     script.indexOf("publish_missing_artifacts()"),
     script.indexOf("wait_for_final_tag()"),
   );
-  assert.match(script, /PUBLISH_PACKAGES=\(protocol cli\)/);
+  assert.match(script, /^PUBLISH_PACKAGES=\(protocol agent-sessions runtime pairing cli\)$/m);
   assert.match(script, /NPM_REGISTRY_URL="https:\/\/registry\.npmjs\.org"/);
   assert.match(script, /PUBLISH_NPM_TAG="\$FINAL_NPM_TAG"/);
   assert.match(script, /--tag "\$PUBLISH_NPM_TAG"/);
@@ -1390,7 +1488,8 @@ function createLocalReleaseFixture({ corruptReceipt = false, initialRelease = "f
   for (const directory of manifests) {
     mkdirSync(join(fixture, directory), { recursive: true });
     if (!existsSync(join(fixture, directory, "package.json"))) {
-      writeFileSync(join(fixture, directory, "package.json"), JSON.stringify({ name: "fixture", version }));
+      const published = { "packages/agent-sessions": "@openscout/agent-sessions", "packages/runtime": "@openscout/runtime", "packages/pairing": "@openscout/pairing" };
+      writeFileSync(join(fixture, directory, "package.json"), JSON.stringify({ name: published[directory] ?? "fixture", version }));
     }
   }
   writeFileSync(join(fixture, "bun.lock"), '{\n"workspaces": {\n' + manifests.filter(p => p !== ".").map(p => `    "${p}": {\n      "version": "${version}",\n    },`).join("\n") + '\n}\n}');
@@ -1772,7 +1871,7 @@ function createOriginalCandidateFixture() {
   writeFileSync(markerPath, JSON.stringify({ schemaVersion: 1, kind: "scout-npm-candidate", releaseState: "CANDIDATE", repository: receipt.repository,
     releaseVersion: version, releaseSha: source, authority: "local-signed", provenance: "none", stagingTag: "scout-release-0-3-3",
     integrityReceiptSha256: digest(readFileSync(receiptPath)), packages: receipt.packages }, null, 2) + "\n");
-  const sourceFiles = ["package.json", "packages/agent-sessions/package.json", "packages/cli/package.json", "packages/protocol/package.json", "packages/runtime/package.json", "packages/session-trace/package.json", "packages/pairing/package.json", "packages/cli/src/lib/shared/product.ts", "docs.json", "packages/cli/server.json", "bun.lock"];
+  const sourceFiles = ["package.json", "packages/agent-sessions/package.json", "packages/cli/package.json", "packages/protocol/package.json", "packages/runtime/package.json", "packages/session-trace/package.json", "packages/pairing/package.json", "packages/cli/src/lib/shared/product.ts", "docs.json", "packages/cli/server.json", "bun.lock", "scripts/ship-npm.sh"];
   for (const file of sourceFiles) {
     const target = join(fixture, "original-tree", file);
     mkdirSync(dirname(target), { recursive: true });

@@ -13,9 +13,9 @@ boundary.
 | --- | --- |
 | `packages/protocol` | `@openscout/protocol`: contracts, identities, routing metadata, record types |
 | `packages/runtime` | `@openscout/runtime`: the runtime, persistence, service custody, mesh, delivery |
-| `packages/cli` | `@openscout/scout`: the CLI and MCP server, published with the runtime and pairing bundled |
-| `packages/pairing` | Host side of phone pairing: encrypted bridge, controller, phone RPC |
-| `packages/agent-sessions` | Harness adapters and session extraction |
+| `packages/cli` | `@openscout/scout`: the CLI and MCP server, with the runtime and pairing bundled into its install |
+| `packages/pairing` | `@openscout/pairing`: host side of phone pairing: encrypted bridge, controller, phone RPC |
+| `packages/agent-sessions` | `@openscout/agent-sessions`: harness adapters and session extraction |
 | `packages/session-trace` | Headless live-session trace model |
 | `packages/mesh-extension` | HTTP adapter for the default MCP core tools |
 | `packages/scout-tailscale` | Python client for owner-approved guest access over Tailscale |
