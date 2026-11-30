@@ -19,10 +19,10 @@ export function scoutPairingHome(env: NodeJS.ProcessEnv = process.env): string {
     || env.SCOUT_PAIRING_HOME?.trim()
     || env.OPENSCOUT_PAIRING_DIR?.trim();
   if (explicit) return explicit;
-  const stateDir = env.OPENSCOUT_STATE_DIR?.trim() || env.OPENSCOUT_SUPPORT_DIRECTORY?.trim();
-  if (stateDir) return join(stateDir, "pairing");
-  const scoutHome = env.OPENSCOUT_SCOUT_HOME?.trim();
-  if (scoutHome) return join(scoutHome, "pairing");
+  const root = env.OPENSCOUT_STATE_DIR?.trim()
+    || env.OPENSCOUT_SCOUT_HOME?.trim()
+    || env.OPENSCOUT_SUPPORT_DIRECTORY?.trim();
+  if (root) return join(root, "pairing");
   const homeRoot = env.OPENSCOUT_HOME?.trim() || env.SCOUT_HOME?.trim() || join(homedir(), ".openscout");
   return join(homeRoot, "state", "pairing");
 }
@@ -40,8 +40,8 @@ export function scoutPairingAdapterRoot(
     || env.SCOUT_PAIRING_HOME?.trim()
     || env.OPENSCOUT_PAIRING_DIR?.trim()
     || (env.OPENSCOUT_STATE_DIR?.trim() ? join(env.OPENSCOUT_STATE_DIR.trim(), "pairing") : "")
-    || (env.OPENSCOUT_SUPPORT_DIRECTORY?.trim() ? join(env.OPENSCOUT_SUPPORT_DIRECTORY.trim(), "pairing") : "")
-    || (env.OPENSCOUT_SCOUT_HOME?.trim() ? join(env.OPENSCOUT_SCOUT_HOME.trim(), "pairing") : "");
+    || (env.OPENSCOUT_SCOUT_HOME?.trim() ? join(env.OPENSCOUT_SCOUT_HOME.trim(), "pairing") : "")
+    || (env.OPENSCOUT_SUPPORT_DIRECTORY?.trim() ? join(env.OPENSCOUT_SUPPORT_DIRECTORY.trim(), "pairing") : "");
   if (explicit) return join(explicit, adapter);
   const homeRoot = env.OPENSCOUT_HOME?.trim() || env.SCOUT_HOME?.trim() || join(home, ".openscout");
   return join(homeRoot, "state", "pairing", adapter);
