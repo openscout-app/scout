@@ -87,8 +87,8 @@ describe("queryPermissionInboxItems", () => {
       permissionRecord(String(index), { permissionRequest: { ...request, decisions } })
     );
     const items = await queryPermissionInboxItems({ loadBroker: async () => ({ baseUrl: "http://localhost", snapshot: snapshot(records) }) });
-    expect(items.find(item => item.id === "0")?.permission?.alwaysRules).toBeUndefined();
-    expect(items.find(item => item.id === "1")?.permission?.alwaysRules).toEqual(["Bash(bun test:*)"]);
+    expect(items.find(item => item.id === "0")?.permission?.rulePreview).toBeUndefined();
+    expect(items.find(item => item.id === "1")?.permission?.rulePreview).toEqual(["Bash(bun test:*)"]);
   });
 
   test("maps a managed request without a display, naming the agent and its harness", async () => {
