@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { ScoutComputerClient } from "@openscout/runtime";
+import { createScoutComputerClient, type ScoutComputerClient } from "@openscout/runtime";
 import { createScoutCommandContext, type ScoutCommandContext } from "../context.ts";
 import { runComputerCommand } from "./computer.ts";
 
@@ -358,5 +358,86 @@ describe("scout computer CLI", () => {
     expect(calls.at(-1)).toEqual({ method: "inspect", args: { bundleId: "com.apple.mail", app: undefined, pid: undefined, leaseId: "lease-2" } });
     await runComputerCommand(run.context, ["screenshot", "--bundle-id", "com.apple.mail", "--lease-id", "lease-2"], client);
     expect(calls.at(-1)?.args).toMatchObject({ bundleId: "com.apple.mail", leaseId: "lease-2" });
+  });
+
+  // A fake agent on a free port: answers each request and records when the
+  // command's socket opens and closes.
+  function fakeAgent() {
+    const seen = { opened: 0, closed: 0, methods: [] as string[] };
+    let onClose: () => void = () => {};
+    const closed = new Promise<void>((resolve) => { onClose = resolve; });
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(request, srv) {
+        return srv.upgrade(request) ? undefined : new Response("not a websocket", { status: 400 });
+      },
+      websocket: {
+        open() { seen.opened += 1; },
+        message(socket, raw) {
+          const frame = JSON.parse(String(raw)) as { id: string; method: string };
+          seen.methods.push(frame.method);
+          const result = frame.method === "drive.status" ? { snapshot: JSON.stringify({ state: "idle", leases: [] }) } : {};
+          socket.send(JSON.stringify({ id: frame.id, ok: true, result }));
+        },
+        close() { seen.closed += 1; onClose(); },
+      },
+    });
+    const makeClient = () => createScoutComputerClient({
+      agentPort: server.port,
+      agentCapabilityTokenPath: "/nonexistent/scout-computer-test-token",
+      execImpl: async () => { throw new Error("no binary in this test"); },
+    });
+    const within = (ms: number) => Promise.race([
+      closed.then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), ms)),
+    ]);
+    return { seen, server, makeClient, closedWithin: within };
+  }
+
+  test("a command that made its own client closes the agent socket when it ends", async () => {
+    const agent = fakeAgent();
+    try {
+      const run = makeContext("json");
+      await runComputerCommand(run.context, ["drive", "status", "--json"], undefined, agent.makeClient);
+      expect(JSON.parse(run.lines.join("\n"))).toMatchObject({ connected: true, state: "idle" });
+      expect(agent.seen.opened).toBe(1);
+      expect(agent.seen.methods).toEqual(["drive.status"]);
+      expect(await agent.closedWithin(2_000)).toBe(true);
+    } finally {
+      agent.server.stop(true);
+    }
+  });
+
+  test("a command that fails still closes the agent socket", async () => {
+    const agent = fakeAgent();
+    try {
+      let made: ScoutComputerClient | undefined;
+      const failing = () => {
+        const real = agent.makeClient();
+        made = { ...real, async driveNote(args) { await real.driveStatus(); return { source: "scout-computer", ok: false, action: "drive_note", error: "no lease", at: 1 }; } };
+        return made;
+      };
+      await expect(runComputerCommand(makeContext("plain").context, ["drive", "note", "Checking"], undefined, failing)).rejects.toThrow("no lease");
+      expect(agent.seen.opened).toBe(1);
+      expect(await agent.closedWithin(2_000)).toBe(true);
+    } finally {
+      agent.server.stop(true);
+    }
+  });
+
+  test("a client the caller passed in is left open", async () => {
+    const agent = fakeAgent();
+    const client = agent.makeClient();
+    try {
+      await runComputerCommand(makeContext("json").context, ["drive", "status", "--json"], client);
+      expect(agent.seen.opened).toBe(1);
+      expect(await agent.closedWithin(300)).toBe(false);
+      await runComputerCommand(makeContext("json").context, ["drive", "status", "--json"], client);
+      expect(agent.seen.opened).toBe(1);
+    } finally {
+      client.close?.();
+      agent.server.stop(true);
+    }
   });
 });

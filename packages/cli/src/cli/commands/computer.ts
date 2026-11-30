@@ -117,10 +117,29 @@ function strFlag(flags: Record<string, string | boolean>, key: string): string |
   return typeof raw === "string" ? raw : undefined;
 }
 
+// Each `scout computer` command is one process. The client keeps a WebSocket
+// to the Scout Computer agent open for its lifetime, and an open socket keeps
+// the process alive after the answer is printed. A client made here is closed
+// when the command ends; a client the caller passed in stays the caller's.
 export async function runComputerCommand(
   context: ScoutCommandContext,
   args: string[],
-  client: ScoutComputerClient = createScoutComputerClient(),
+  client?: ScoutComputerClient,
+  createClient: () => ScoutComputerClient = createScoutComputerClient,
+): Promise<void> {
+  if (client) return runComputerCommandWith(context, args, client);
+  const owned = createClient();
+  try {
+    await runComputerCommandWith(context, args, owned);
+  } finally {
+    owned.close?.();
+  }
+}
+
+async function runComputerCommandWith(
+  context: ScoutCommandContext,
+  args: string[],
+  client: ScoutComputerClient,
 ): Promise<void> {
   /** --drive-token, else SCOUT_DRIVE_TOKEN. Used only together with --lease-id. */
   const driveToken = (flags: Record<string, string | boolean>): string | undefined =>
