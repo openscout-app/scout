@@ -81,7 +81,6 @@ export type BrokerManagedSessionHttpServiceDeps = {
     metadata?: Record<string, unknown>;
   }>;
   persistEndpoint: (endpoint: AgentEndpoint) => Promise<void>;
-  now?: () => number;
 };
 
 export class BrokerManagedSessionHttpService {
@@ -159,7 +158,6 @@ export class BrokerManagedSessionHttpService {
           externalSessionId,
           threadId: endpoint.transport === "codex_app_server" ? externalSessionId : endpoint.metadata?.threadId,
         } : {}),
-        lastEnsuredAt: this.deps.now?.() ?? Date.now(),
       },
     };
     await this.deps.persistEndpoint(nextEndpoint);

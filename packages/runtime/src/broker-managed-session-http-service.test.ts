@@ -98,7 +98,6 @@ function createHarness(input: {
       persistedEndpoints.push(nextEndpoint);
       snapshot.endpoints[nextEndpoint.id] = nextEndpoint;
     },
-    now: () => 1_000,
   });
 
   return {
@@ -203,13 +202,22 @@ describe("BrokerManagedSessionHttpService", () => {
           custom: "kept",
           externalSessionId: "session-new",
           threadId: "session-new",
-          lastEnsuredAt: 1_000,
         },
       }),
       externalSessionId: "session-new",
     });
     expect(harness.ensuredEndpoints).toEqual([currentEndpoint]);
     expect(harness.persistedEndpoints).toHaveLength(1);
+  });
+
+  test("a repeat ensure of a ready session produces the same record", async () => {
+    const currentEndpoint = endpoint({ state: "idle", metadata: { externalSessionId: "session-new", threadId: "session-new" } });
+    const harness = createHarness({
+      snapshot: createRuntimeRegistrySnapshot({ endpoints: { [currentEndpoint.id]: currentEndpoint } }),
+    });
+
+    await harness.service.ensureLocalSession({ endpointId: currentEndpoint.id });
+    expect(harness.persistedEndpoints).toEqual([currentEndpoint]);
   });
 
   test("keeps a provisional Codex provider session pending after warmup", async () => {
@@ -234,7 +242,6 @@ describe("BrokerManagedSessionHttpService", () => {
     expect(result.endpoint.metadata).toEqual(expect.objectContaining({
       sessionBacked: true,
       pendingExternalSession: true,
-      lastEnsuredAt: 1_000,
     }));
     expect(result.endpoint.metadata?.externalSessionId).toBeUndefined();
     expect(result.endpoint.metadata?.threadId).toBeUndefined();
