@@ -74,6 +74,22 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "post", summary: "Post a short update, with an optional file or links, to the operator's Feed" },
   { name: "desk", summary: "Publish callouts and loose ends or run local routines for the Desk" },
   { name: "workspace", summary: "Manage the zero-authority workspace suggestion box (allowlist, status, doctor, steer)" },
+  {
+    name: "observer",
+    summary: "Manage declarative board and channel observers (status, add, enable, disable, remove, reconcile)",
+    grammar: {
+      flags: "--board= --channels= --credential= --disabled --follow-mode= --host= --kind= --label= --machine= --mirror= --no-reconcile --on= --owner-allowlist= --probe --replace --roles= --self-serve= --sync-channels= --team= --url=",
+      subcommands: {
+        status: { flags: "--host= --machine= --on=" },
+        add: { flags: "--board= --channels= --credential= --disabled --follow-mode= --kind= --label= --mirror= --no-reconcile --owner-allowlist= --probe --replace --roles= --self-serve= --sync-channels= --team= --url=" },
+        enable: { flags: "--no-reconcile" },
+        disable: { flags: "--no-reconcile" },
+        remove: { flags: "--no-reconcile" },
+        reconcile: { flags: "" },
+      },
+    },
+  },
+  { name: "observers", summary: "Alias for observer", canonicalName: "observer", hidden: true },
   { name: "alias", summary: "Manage scoped broker-owned route aliases" },
   { name: "roster", summary: "Roster codes (OS-003): list, set project codes, import, resolve" },
   { name: "wait", summary: "Wait for a task by invocation, flight, message, or ref" },

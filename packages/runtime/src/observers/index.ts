@@ -4,6 +4,7 @@ export {
   defaultObserverConfigSources,
   fingerprintObserverSpec,
   normalizeObserverSpec,
+  observersConfigFilePath,
   parseObserverCredentialRef,
   type ObserverConfigSource,
 } from "./config.js";

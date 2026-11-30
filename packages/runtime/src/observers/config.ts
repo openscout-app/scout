@@ -194,14 +194,20 @@ export interface ObserverConfigSource {
   readonly allowTopLevelArray?: boolean;
 }
 
+/** Canonical declarative observers file path (`~/.openscout/observers.json` on prod). */
+export function observersConfigFilePath(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  return join(resolveOpenScoutHomeForEnv(env), "observers.json");
+}
+
 /** Default declarative config files read in precedence order (later overrides earlier by `id`). */
 export function defaultObserverConfigSources(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): ObserverConfigSource[] {
-  const home = resolveOpenScoutHomeForEnv(env);
   const configPath = resolveOpenScoutConfigReadPath("config.json", env);
   const settingsPath = resolveOpenScoutSupportPaths().settingsPath;
-  const observersPath = join(home, "observers.json");
+  const observersPath = observersConfigFilePath(env);
   const seen = new Set<string>();
   const out: ObserverConfigSource[] = [];
   const push = (source: ObserverConfigSource) => {
