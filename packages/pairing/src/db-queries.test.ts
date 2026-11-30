@@ -2515,7 +2515,7 @@ describe("web db query agents", () => {
 
       expect(agent?.harnessSessionId).toBe("019d9762-19f7-7792-8962-90d924ce7faa");
       expect(agent?.harnessLogPath).toBe(
-        join(homedir(), ".scout", "pairing", "codex", "pairing-019d9762", "logs", "stdout.log"),
+        join(homedir(), ".openscout", "state", "pairing", "codex", "pairing-019d9762", "logs", "stdout.log"),
       );
     } finally {
       store.close();
@@ -2581,7 +2581,7 @@ describe("web db query agents", () => {
 
       expect(session?.harnessSessionId).toBe("019d9762-19f7-7792-8962-90d924ce7faa");
       expect(session?.harnessLogPath).toBe(
-        join(homedir(), ".scout", "pairing", "codex", "pairing-019d9762", "logs", "stdout.log"),
+        join(homedir(), ".openscout", "state", "pairing", "codex", "pairing-019d9762", "logs", "stdout.log"),
       );
     } finally {
       store.close();

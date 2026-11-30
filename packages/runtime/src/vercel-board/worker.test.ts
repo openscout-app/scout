@@ -218,7 +218,7 @@ run("connect by team and board name: finds or makes the board, its channels, and
   const response = await h.service.connect({ team: "team_test", board: "scout", id: "vb", credential: { backend: "env", key: "VERCEL_BOARD_TEST_TOKEN" } });
   expect(response.connection).toMatchObject({
     transport: "vercel_api", vercel: { team: "team_test", board: "scout" }, url: vercelTeamBoardUrl({ team: "team_test", board: "scout" }),
-    principal: "board:client:scout", channels: ["scout/work", "scout/decisions"], probeChannel: "scout/probe",
+    principal: "board:client:scout", channels: ["general"], probeChannel: "scout/probe",
   });
   expect(validateVercelBoardConnectionConfig(response.connection)).toEqual([]);
   expect(response.probe?.state).toBe("completed");
@@ -226,11 +226,11 @@ run("connect by team and board name: finds or makes the board, its channels, and
   expect(JSON.stringify(response)).not.toContain("test-token-0123");
 
   // The same worker serves the connection: plan, mirror, promote, claim. The claim token stays in runtime custody.
-  const plan = await h.service.plan({ connectionId: "vb", channel: "scout/work", planningTaskId: "task-1", requestId: "req-1", actorId: "operator", tasks: [{ key: "a", text: "First" }, { key: "b", text: "Second", needs: [{ key: "a" }] }] });
+  const plan = await h.service.plan({ connectionId: "vb", channel: "general", planningTaskId: "task-1", requestId: "req-1", actorId: "operator", tasks: [{ key: "a", text: "First" }, { key: "b", text: "Second", needs: [{ key: "a" }] }] });
   expect(plan.tasks.map(task => task.state)).toEqual(["ready", "waiting"]);
   await h.service.pump("vb");
   const first = plan.tasks[0]!;
-  const view = await h.service.messages({ connectionId: "vb", channel: "scout/work" });
+  const view = await h.service.messages({ connectionId: "vb", channel: "general" });
   expect(view.state).toBe("mirrored");
   expect(view.messages.filter(message => message.task).map(message => message.text)).toEqual(["First", "Second"]);
   expect([...h.records.values()].filter(record => record.kind === "work_item")).toEqual([]);

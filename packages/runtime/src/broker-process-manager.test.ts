@@ -673,12 +673,12 @@ describe("tmp support directory handling", () => {
       XDG_DATA_HOME: undefined,
     }, () => withPlatform("linux", () => {
       const persistent = persistentBrokerServiceConfig(resolveBrokerServiceConfig());
-      const supportDirectory = join(homedir(), ".local", "share", "openscout");
+      const supportDirectory = join(homedir(), ".openscout", "state");
       expect(persistent.supportDirectory).toBe(supportDirectory);
       expect(persistent.runtimeDirectory).toBe(join(supportDirectory, "runtime"));
       expect(persistent.logsDirectory).toBe(join(supportDirectory, "logs", "broker"));
       expect(persistent.brokerSocketPath).toMatch(/\/scout\/prod\/broker\.sock$|\/scout-\d+\/prod\/broker\.sock$/);
-      expect(persistent.controlHome).toBe(join(homedir(), ".openscout", "control-plane"));
+      expect(persistent.controlHome).toBe(join(supportDirectory, "control-plane"));
     }));
 
     await withEnv({
@@ -687,7 +687,7 @@ describe("tmp support directory handling", () => {
       XDG_DATA_HOME: "/var/lib/openscout-should-not-apply",
     }, () => withPlatform("darwin", () => {
       expect(persistentBrokerServiceConfig(resolveBrokerServiceConfig()).supportDirectory)
-        .toBe(join(homedir(), "Library", "Application Support", "OpenScout"));
+        .toBe(join(homedir(), ".openscout", "state"));
     }));
   });
 

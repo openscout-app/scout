@@ -44,5 +44,28 @@ test("show reports the broker's refusal code", async () => {
 test("show validates arguments and offers setup-free help without fetching", async () => {
   const output: string[] = []; const context = createScoutCommandContext({ stdout: line => output.push(line) });
   await runShowCommand(context, ["--help"]); expect(output.join("\n")).toContain("scout show <path>");
-  for (const args of [[], ["x", "--bad"], ["x", "--caption"]]) await expect(runShowCommand(context, args)).rejects.toThrow("Usage:");
+  for (const args of [[], ["x", "--bad"], ["x", "--caption"], ["x", "--title"], ["x", "--question"]]) await expect(runShowCommand(context, args)).rejects.toThrow("Usage:");
+});
+test("show bundles multiple paths with title, questions, and prints the returned Scout URL", async () => {
+  let body: unknown;
+  serveSocket(async request => {
+    body = await request.json();
+    return Response.json({
+      show: { id: "packet-lead", title: "Memory architecture" },
+      shows: [{ id: "packet-lead" }, { id: "packet-2" }],
+      url: "http://127.0.0.1:43120/show/packet-lead",
+    }, { status: 201 });
+  });
+  const output: string[] = [];
+  await runShowCommand(
+    createScoutCommandContext({ cwd: "/work/project", env: { OPENSCOUT_AGENT: "agent-test" }, stdout: line => output.push(line) }),
+    ["brief.md", "diagram.html", "--title", "Memory architecture", "--question", "SQLite or Markdown?", "--question", "Ship Slice 1?"],
+  );
+  expect(body).toMatchObject({
+    paths: ["/work/project/brief.md", "/work/project/diagram.html"],
+    title: "Memory architecture",
+    questions: ["SQLite or Markdown?", "Ship Slice 1?"],
+  });
+  expect(output.join("\n")).toContain("Shown packet-lead (2 files)");
+  expect(output.join("\n")).toContain("http://127.0.0.1:43120/show/packet-lead");
 });

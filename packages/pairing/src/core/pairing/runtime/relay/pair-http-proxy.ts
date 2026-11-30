@@ -2,9 +2,21 @@
 import { resolveWebPort } from "@openscout/runtime/config";
 import type { RelayHttpHandler } from "@openscout/runtime/mesh";
 
+import { tryLoadIdentityPublicKeyHex } from "../security/identity.ts";
+import { pairingComputerName } from "../../../../pairing-lan-beacon.ts";
+
 export function createPairRelayHttpHandler(pairHttpOrigin?: string | null): RelayHttpHandler {
+  let computerName: Promise<string | null> | undefined;
   return (request, { clientAddress }) => {
     const url = new URL(request.url);
+    // Discovery only publishes the identity already advertised by Bonjour.
+    // A lookup must never create a pending request or reveal a pairing room.
+    if (url.pathname === "/scout/host" && request.method === "GET" && (pairHttpOrigin === undefined || pairHttpOrigin?.trim())) {
+      const publicKey = tryLoadIdentityPublicKeyHex();
+      if (!publicKey || !/^[a-f0-9]{64}$/.test(publicKey)) return Promise.resolve(new Response(null, { status: 404 }));
+      computerName ??= pairingComputerName();
+      return computerName.then(name => Response.json({ protocol: "scout-host/1", publicKey, name }));
+    }
     if (url.pathname === "/pair" && request.method === "GET") {
       return proxyPairHttp(request, url, pairHttpOrigin, clientAddress);
     }

@@ -16,7 +16,11 @@ if (process.env.OPENSCOUT_ONBOARDING_READINESS_CHILD !== "1") {
 } else {
 let subprocessCalls = 0;
 const childProcess = await import("node:child_process");
-const forbidSubprocess = () => { subprocessCalls += 1; throw new Error("Onboarding readiness started a subprocess"); };
+const forbidSubprocess = (file?: unknown) => {
+  // The macOS socket folder lookup is not a provider check, and it falls back when refused.
+  if (file !== "/usr/bin/getconf") subprocessCalls += 1;
+  throw new Error("Onboarding readiness started a subprocess");
+};
 // Deny all launch exports, including the default namespace and fork. Enumerating
 // exports avoids the fence mistaking deny-only mock property names for calls.
 const launchExport = /^(?:exec|spawn)|^(?:fork|ChildProcess)$/;
