@@ -31,6 +31,8 @@ export type ScoutMeshMachine = {
   next: string;
   /** Where `next` is run, when the machine said why it refused. */
   fixOn?: "this machine" | "that machine";
+  /** A second command, run on the other machine after `next`. */
+  then?: string;
 });
 
 export type ScoutMeshOverview = {
@@ -74,7 +76,7 @@ export async function loadScoutMeshOverview(
     if (state.status === "unavailable") {
       const refusal = state.http ? diagnoseRefusal(state.http) : null;
       return refusal
-        ? { ...identity, reach: "no_answer", error: refusal.cause, next: refusal.next, fixOn: refusal.fixOn }
+        ? { ...identity, reach: "no_answer", error: refusal.cause, next: refusal.next, fixOn: refusal.fixOn, ...(refusal.then ? { then: refusal.then } : {}) }
         : { ...identity, reach: "no_answer", error: state.error, next: "scout mesh doctor" };
     }
     const report = state.report;
@@ -102,9 +104,10 @@ export async function loadScoutMeshOverview(
 }
 
 /** A fix, with the machine it is run on. */
-export function renderMeshFix(fix: { next: string; fixOn?: "this machine" | "that machine" }): string {
+export function renderMeshFix(fix: { next: string; fixOn?: "this machine" | "that machine"; then?: string }): string {
   const next = fix.next.startsWith("scout ") ? `\`${fix.next}\`` : fix.next;
-  return fix.fixOn === "that machine" && fix.next.startsWith("scout ") ? `${next} on that machine` : next;
+  const first = fix.fixOn === "that machine" && fix.next.startsWith("scout ") ? `${next} on that machine` : next;
+  return fix.then ? `${first}, then \`${fix.then}\` on that machine` : first;
 }
 
 /** Compact one-line-per-machine text, used by the CLI, MCP and the session-start hook. */

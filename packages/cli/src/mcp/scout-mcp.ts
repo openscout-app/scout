@@ -6309,6 +6309,7 @@ export function createScoutMcpServer(options: {
     missing: z.array(z.string()).optional(),
     fix: z.string(),
     fixOn: z.enum(["this machine", "that machine"]),
+    then: z.string().optional(),
   });
 
   const observedSessionFleetMachineSummarySchema = z.object({

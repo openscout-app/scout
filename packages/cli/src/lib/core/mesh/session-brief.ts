@@ -121,7 +121,29 @@ function requireRadarResult(value: unknown, expectedNodeId: string): ObservedSes
   if (result.nodeId !== expectedNodeId) {
     throw new Error(`session radar identity mismatch: expected ${expectedNodeId}, received ${String(result.nodeId)}`);
   }
+  // A peer's answer is data from another machine: one bad row makes that machine unreadable, not the fleet.
+  if (!result.sessions.every((row) => isRadarRow(row, expectedNodeId))) {
+    throw new Error("session radar response has a malformed session");
+  }
   return result;
+}
+
+function isRadarRow(value: unknown, nodeId: string): value is ObservedSessionRadarRow {
+  const row = value as ObservedSessionRadarRow | null;
+  const text = (field: unknown) => typeof field === "string";
+  const optionalText = (field: unknown) => field === undefined || field === null || text(field);
+  const optionalTexts = (field: unknown) => field === undefined || (Array.isArray(field) && field.every(text));
+  return typeof row === "object" && row !== null
+    && row.identity?.nodeId === nodeId
+    && text(row.identity.harness) && text(row.identity.nativeSessionId)
+    && Array.isArray(row.links) && row.links.every((link) => text(link?.kind) && text(link.id))
+    && typeof row.activity === "object" && row.activity !== null && text(row.activity.state)
+    && (row.activity.lastActivityAt === null || typeof row.activity.lastActivityAt === "number")
+    && (row.activity.ageSeconds === null || typeof row.activity.ageSeconds === "number")
+    && [row.title, row.cwd, row.repoName, row.branch, row.headline, row.goal, row.parentSessionId,
+      row.subagentId, row.agentNickname, row.activity.activeTool].every(optionalText)
+    && typeof row.changedFileCount === "number" && typeof row.hasBlocker === "boolean"
+    && optionalTexts(row.blockers) && optionalTexts(row.files);
 }
 
 function requireBriefResult(value: unknown, expectedNodeId: string): ObservedSessionBrief {
@@ -638,6 +660,11 @@ export async function readObservedSessionRadarAllHosts(
     ? parsedLimit
     : ALL_HOSTS_RADAR_DEFAULT_LIMIT;
   effectiveQuery.set("limit", String(perMachineLimit));
+  // Every machine would compare this text against its own folders and match nothing.
+  const project = effectiveQuery.get("project")?.trim();
+  if (project && /^(?:\.{1,2}|~)(?:\/|$)/.test(project)) {
+    throw new Error(`project "${project}" names a folder on this machine; across all hosts use a repository name or an absolute path`);
+  }
 
   const [{ localNode, knownNodes }, peers] = await Promise.all([
     loadScoutMachineInventory({ ...deps, timeoutMs: Math.min(timeoutMs, 3_000) }),
@@ -695,6 +722,7 @@ export async function readObservedSessionRadarAllHosts(
           kind: "refused",
           why: localTrust.cause,
           fix: localTrust.next,
+          ...(localTrust.then ? { then: localTrust.then } : {}),
           fixOn: localTrust.fixOn,
         },
       };
@@ -734,6 +762,7 @@ export async function readObservedSessionRadarAllHosts(
               kind: "refused",
               why: refusal.cause,
               fix: refusal.next,
+              ...(refusal.then ? { then: refusal.then } : {}),
               fixOn: refusal.fixOn,
             },
           };
@@ -777,6 +806,7 @@ export async function readObservedSessionRadarAllHosts(
             kind: "refused",
             why: ask.cause,
             fix: ask.next,
+            ...(ask.then ? { then: ask.then } : {}),
             fixOn: ask.fixOn,
           },
         };

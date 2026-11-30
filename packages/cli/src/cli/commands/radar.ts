@@ -290,7 +290,7 @@ export function renderObservedSessionFleetRadar(fleet: ObservedSessionFleetRadar
   } else {
     const lines = [`Can't see (${fleet.cantSee.length}):`];
     for (const item of fleet.cantSee) {
-      const fixText = renderMeshFix({ next: item.fix, fixOn: item.fixOn });
+      const fixText = renderMeshFix({ next: item.fix, fixOn: item.fixOn, then: item.then });
       lines.push(`  ${formatHostLabel(item.host, item.local)}: ${item.why} · fix: ${fixText}`);
     }
     sections.push(lines.join("\n"));

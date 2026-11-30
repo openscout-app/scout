@@ -544,7 +544,7 @@ describe("cross-machine all-hosts session radar", () => {
     expect(dialed.some((u) => u.includes("box-conflict"))).toBe(false);
     expect(byHost.get("box-conflict")).toMatchObject({
       kind: "refused",
-      why: "this machine trusts conflicting keys for its address; revoke the one it no longer uses",
+      why: expect.stringContaining("this machine trusts 2 keys for"),
       fix: "scout mesh peers",
       fixOn: "this machine",
     });
@@ -553,7 +553,8 @@ describe("cross-machine all-hosts session radar", () => {
     expect(byHost.get("box-enroll")).toMatchObject({
       kind: "refused",
       why: "it has not enrolled this machine",
-      fix: "scout mesh enroll https://box-enroll:43110 --tier control",
+      fix: "scout mesh enroll https://box-enroll:43110",
+      then: "scout mesh enroll --approve <id> --tier control",
       fixOn: "this machine",
     });
     expect(byHost.get("box-observe")).toMatchObject({
@@ -658,5 +659,32 @@ describe("cross-machine all-hosts session radar", () => {
         fixOn: "this machine",
       },
     ]);
+  });
+
+  test("a peer's malformed or foreign session row costs that machine, never the scan", async () => {
+    const local = makeNode("local-node", "local-box", "http://127.0.0.1:43110");
+    const peer = makeNode("peer-node", "peer-a", "https://peer-a:43110");
+    const good = makeRow(peer.id, "ok");
+    const bad: unknown[] = [null, {}, makeRow("another-node", "x"), { ...good, links: [null] }, { ...good, activity: null },
+      { ...good, activity: { ...good.activity, lastActivityAt: "now" } }, { ...good, agentNickname: 4 }, { ...good, files: [1] }];
+    for (const row of bad) {
+      const fleet = await readObservedSessionRadarAllHosts(new URLSearchParams(), {
+        inventory: { localNode: local, knownNodes: { [peer.id]: peer } },
+        trustedPeers: [makeKey(peer.id, "a")],
+        readLocalRadar: async () => ({ ...sampleRadar(local.id), sessions: [makeRow(local.id, "mine")] }),
+        peerFetch: async () => Response.json({ ...sampleRadar(peer.id), sessions: [good, row] }),
+      });
+      expect(fleet.machines.find((machine) => machine.local)).toMatchObject({ status: "ok", returned: 1 });
+      expect(fleet.cantSee).toMatchObject([{ host: "peer-a", why: expect.stringContaining("malformed session") }]);
+    }
+  });
+
+  test("a folder that only means something here is refused across all hosts", async () => {
+    const local = makeNode("local-node", "local-box", "http://127.0.0.1:43110");
+    const read = (project: string) => readObservedSessionRadarAllHosts(new URLSearchParams({ project }), {
+      inventory: { localNode: local, knownNodes: {} }, trustedPeers: [], readLocalRadar: async () => sampleRadar(local.id),
+    });
+    for (const project of [".", "..", "./app", "~", "~/app"]) await expect(read(project)).rejects.toThrow("names a folder on this machine");
+    for (const project of ["app", ".github", "/work/app"]) expect((await read(project)).cantSee).toEqual([]);
   });
 });
