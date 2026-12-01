@@ -30,6 +30,9 @@ test("the window tools list, place, distribute and undo", async () => {
     expect((await call("scout_wm_place", { query: "ghost", slot: "left" })).isError).toBe(true);
     expect((await call("scout_wm_place", { query: "safari", slot: "left", raise: true })).isError).toBe(true);
     expect((await call("scout_wm_distribute", { query: "safari", windowIds: [7] })).isError).toBe(true);
-    expect(sent).toHaveLength(3);
+    await call("scout_wm_stage", { grid: "3x2", windows: [{ window: "safari", slot: "r1c3" }] });
+    expect(sent[3]).toMatchObject(["/wm/stage", { placements: [{ windowId: 7, y: 0, h: 0.5 }] }]);
+    expect((await call("scout_wm_stage", { windows: [{ window: "safari", slot: "9" }] })).isError).toBe(true);
+    expect(sent).toHaveLength(4);
   } finally { await client.close(); await server.close(); }
 });

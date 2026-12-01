@@ -702,6 +702,36 @@ const WM_OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
     },
     result: (result) => shaped(result, ["windows"]),
   },
+  // Each window goes to a part of its display, as fractions, and the windows
+  // come forward. The active app keeps the keyboard.
+  "POST /wm/stage": {
+    methods: ["wm.stage"], lease: "none", standalone: true, timeoutMs: 30_000,
+    params(input) {
+      const entries = input.placements;
+      if (!Array.isArray(entries) || !entries.length || entries.length > ARRANGE_WINDOWS_MAX) {
+        throw new InvalidInput(`placements is required: 1 to ${ARRANGE_WINDOWS_MAX} windows.`);
+      }
+      const seen = new Set<number>();
+      const placements = entries.map((entry: unknown) => {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new InvalidInput("Each placement is an object.");
+        const fields = entry as Fields;
+        const id = number(fields, "windowId", { min: 1, max: 4_294_967_295, integer: true, required: true })!;
+        if (seen.has(id)) throw new InvalidInput("A window may be placed once.");
+        seen.add(id);
+        const x = number(fields, "x", { min: 0, max: 1, required: true })!;
+        const y = number(fields, "y", { min: 0, max: 1, required: true })!;
+        const w = number(fields, "w", { min: 0.05, max: 1, required: true })!;
+        const h = number(fields, "h", { min: 0.05, max: 1, required: true })!;
+        if (x + w > 1.0001 || y + h > 1.0001) throw new InvalidInput("A placement must stay on its display.");
+        return `${id}:${[x, y, w, h].map((value) => Number(value.toFixed(6))).join(",")}`;
+      });
+      const params: Record<string, string> = { placements: placements.join(";") };
+      put(params, "display", number(input, "display", { min: 0, max: 31, integer: true }));
+      put(params, "raise", flag(input, "raise"));
+      return params;
+    },
+    result: (result) => shaped(result, ["windows", "covering"]),
+  },
   // The agent calls it restore: on the agent, only the prompt's own Undo is an undo.
   "POST /wm/undo": {
     methods: ["wm.restore"], lease: "none", standalone: true, timeoutMs: 30_000,
@@ -1103,7 +1133,7 @@ export async function handleHostAgentComputerRoute(
   const windows = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/activate" || url.pathname === "/v1/host-agent/computer/window/frame" || url.pathname === "/v1/host-agent/computer/window/set-frame");
   const acts = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/click" || url.pathname === "/v1/host-agent/computer/scroll" || url.pathname === "/v1/host-agent/computer/drag" || url.pathname === "/v1/host-agent/computer/key" || url.pathname === "/v1/host-agent/computer/text" || url.pathname === "/v1/host-agent/computer/press" || url.pathname === "/v1/host-agent/computer/set-value" || url.pathname === "/v1/host-agent/computer/launch");
   const screens = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/screen/open" || url.pathname === "/v1/host-agent/computer/screen/close" || url.pathname === "/v1/host-agent/computer/screen/status" || url.pathname === "/v1/host-agent/computer/screen/snapshot" || url.pathname === "/v1/host-agent/computer/screen/pip" || url.pathname === "/v1/host-agent/computer/screen/record/start" || url.pathname === "/v1/host-agent/computer/screen/record/stop" || url.pathname === "/v1/host-agent/computer/screen/place" || url.pathname === "/v1/host-agent/computer/screen/share" || url.pathname === "/v1/host-agent/computer/record/stop");
-  const arranges = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/wm/arrange" || url.pathname === "/v1/host-agent/computer/wm/undo");
+  const arranges = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/wm/arrange" || url.pathname === "/v1/host-agent/computer/wm/stage" || url.pathname === "/v1/host-agent/computer/wm/undo");
   if (!(reads || allowances || drives || observes || windows || acts || screens || arranges)) return false;
 
   const context = request.transportContext;

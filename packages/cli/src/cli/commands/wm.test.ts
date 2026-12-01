@@ -38,6 +38,38 @@ test("scout wm places, tiles, distributes and undoes", async () => {
   ]);
 });
 
+test("scout wm stage takes slots, grid cells and bare windows, and place takes a grid cell", async () => {
+  const h = harness();
+  await h.run("stage", "3x2", "google chrome=1-5", "terminal");
+  await h.run("stage", "chrome=left", "terminal=top-right", "--no-raise", "--display", "0");
+  await h.run("place", "chrome", "3x2:r1c3");
+  await h.run("tile", "2x2:4");
+  const part = (windowId: number, x: number, y: number, w: number, h: number) => ({ windowId, x: expect.closeTo(x), y: expect.closeTo(y), w: expect.closeTo(w), h: expect.closeTo(h) });
+  expect(h.sent).toEqual([
+    ["/wm/stage", { placements: [part(2, 0, 0, 2 / 3, 1), part(1, 2 / 3, 0, 1 / 3, 0.5)] }],
+    ["/wm/stage", { placements: [part(2, 0, 0, 0.5, 1), part(1, 0.5, 0, 0.5, 0.5)], display: 0, raise: false }],
+    ["/wm/stage", { placements: [part(2, 2 / 3, 0, 1 / 3, 0.5)], raise: false }],
+    ["/wm/stage", { placements: [part(1, 0.5, 0.5, 0.5, 0.5)], raise: false }],
+  ]);
+  for (const args of [["stage"], ["stage", "3x2"], ["stage", "chrome="], ["stage", "=left"], ["stage", "chrome=7"], ["stage", "3x2", "chrome=7"], ["stage", "chrome=left", "terminal"]]) {
+    expect(h.run(...args)).rejects.toThrow();
+  }
+  expect(h.sent).toHaveLength(4);
+});
+
+test("code mode runs against the same commands and prints what it returns", async () => {
+  const h = harness();
+  await h.run("run", "--eval", `const g = wm.grid(3, 2);
+    await wm.stage([["chrome", g.row(1).slot(3)], ["terminal", wm.screen.left(0.5)]]);
+    return (await wm.windows("chrome")).map((each) => each.windowId);`);
+  expect(h.sent).toEqual([["/wm/stage", { placements: [
+    { windowId: 2, x: expect.closeTo(2 / 3), y: 0, w: expect.closeTo(1 / 3), h: 0.5 }, { windowId: 1, x: 0, y: 0, w: 0.5, h: 1 },
+  ] }]]);
+  expect(JSON.parse(h.lines[0]!)).toEqual([2]);
+  expect(h.run("run", "--eval", "wm.grid(3, 2).cell(9)")).rejects.toThrow("cells 1 to 6");
+  for (const args of [["run"], ["run", "a.js", "b.js"], ["run", "a.js", "--eval", "1"], ["list", "--eval", "1"]]) expect(h.run(...args)).rejects.toThrow();
+});
+
 test("scout wm reads without moving, and refuses what it does not take", async () => {
   const h = harness();
   await h.run("list");
