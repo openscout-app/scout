@@ -583,7 +583,7 @@ describe("onboarding harness choices", () => {
     cursor: "cursor_acp",
     opencode: "opencode_acp",
     pi: "pi_rpc",
-    antigravity: "tmux",
+    antigravity: "antigravity_acp",
     devin: "devin_acp",
   } as const;
 
@@ -660,7 +660,7 @@ describe("onboarding harness choices", () => {
     const home = prepareHome("settings-read");
     const repo = join(home, "dev", "alpha");
     mkdirSync(repo, { recursive: true });
-    for (const [harness, transport] of [["grok-acp", "grok_acp"], ["kimi", "kimi_acp"], ["devin", "devin_acp"], ["antigravity", "tmux"], ["opencode", "opencode_acp"]] as const) {
+    for (const [harness, transport] of [["grok-acp", "grok_acp"], ["kimi", "kimi_acp"], ["devin", "devin_acp"], ["antigravity", "antigravity_acp"], ["opencode", "opencode_acp"]] as const) {
       // Transport omitted on disk: the read path must derive it from the harness.
       await writeOpenScoutSettings({ agents: { defaultHarness: harness } }, { currentDirectory: repo });
       const settings = await readOpenScoutSettings({ currentDirectory: repo });
@@ -669,7 +669,7 @@ describe("onboarding harness choices", () => {
     }
   }, SETTINGS_WRITE_TIMEOUT_MS);
 
-  test("Antigravity keeps an explicit transport: ACP when saved, tmux otherwise", async () => {
+  test("Antigravity keeps an explicit transport: tmux when saved, ACP otherwise", async () => {
     const home = prepareHome("settings-antigravity-transport");
     const repo = join(home, "dev", "alpha");
     mkdirSync(repo, { recursive: true });

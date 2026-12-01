@@ -73,8 +73,8 @@ export const SCOUT_HOST_INTEGRATIONS: readonly ScoutHostIntegration[] = [
     harness: "antigravity",
     homepage: "https://antigravity.google",
     repositoryUrl: "https://github.com/openscout-app/antigravity-scout",
-    installHint: "scout mcp install --host antigravity, then copy plugins/scout from openscout-app/antigravity-scout into ~/.gemini/config/plugins/",
-    summary: "Antigravity can run Scout-routed work as a harness and gives its sessions Scout's tools, skill and /swarm guidance through its plugin.",
+    installHint: "agy plugin install https://github.com/openscout-app/antigravity-scout/tree/main/plugins/scout (or run scripts/install.mjs from openscout-app/antigravity-scout)",
+    summary: "Antigravity runs Scout-routed work over ACP by default and gives sessions Scout's tools, skill, liaison subagent, and /swarm guidance through its plugin.",
   },
   {
     id: "pi",
