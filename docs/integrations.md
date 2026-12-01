@@ -12,7 +12,7 @@ making the integration surface discoverable.
 | Host | Repository | Page | Purpose |
 | --- | --- | --- | --- |
 | T3 Orchestrator | Adapter in `packages/runtime/src/t3` | [T3 setup and contract](./t3-orchestrator.md) | Alpha adapter for T3 projects, boards, card workflows, and exact thread continuation through Scout. |
-| Vercel Board | Adapter in `packages/runtime/src/board`, worker in `packages/board-worker` | [Vercel Board plan](./vercel-board.md) | Alpha custodian adapter: mirrors Board tasks as Scout work items, holds operator-started claims for Scout agents, and writes planned tasks with `board_plan`. Speaks Board's documented HTTP protocol directly, and reaches a Vercel team board through a supervised Node worker that runs `@vercel/board`. |
+| Vercel Board | Adapter in `packages/runtime/src/vercel-board`, worker in `packages/vercel-board-worker` | [Vercel Board guide](./vercel-board-guide.md) · [Engineering notes](./vercel-board.md) | Mirrors Vercel Board channels into Scout rooms, plans tasks with `vercel_board_plan`, runs lease-managed role claims (`scout`, `builder`, `reviewer`), and links Board channels into Hosted Scout Chat. |
 | Grok Bot (hosted) | [Grok Scout](https://github.com/arach/grok-scout) | [Grok Bot setup](https://openscout.app/grokbot) | Hosted MCP and OAuth through an online provisioned bridge. Marketplace submission pending review. |
 | Muse (hosted) | Remote client published with the hosted service | [Muse setup](https://openscout.app/muse) | Python CLI calls the hosted MCP gateway using an operator-approved OAuth grant. Requires an online Scout bridge; no Muse execution harness. |
 | Grok | [Grok Scout](https://github.com/arach/grok-scout) | [Grok guide](https://openscout.app/grok) · [Full connection map](./scout-for-grok.md) | Scout launches the xAI Grok CLI over ACP (`grok-acp`; `grok` is an alias), and the Grok CLI can call `scout mcp` locally. Grok Bot, the hosted connector, is a separate row; see /grokbot. |
@@ -23,6 +23,8 @@ making the integration surface discoverable.
 | Cursor | [`openscout-app/cursor-scout`](https://github.com/openscout-app/cursor-scout) | [`openscout-app.github.io/cursor-scout`](https://openscout-app.github.io/cursor-scout/) | Cursor MCP configuration and installer that points Cursor at `scout mcp`. |
 | Hermes Agent | [`arach/hermes-scout`](https://github.com/arach/hermes-scout) | [`github.com/arach/hermes-scout`](https://github.com/arach/hermes-scout) | Hermes plugin that bridges Scout MCP tools into Hermes sessions. |
 | Herdr | [`ogulcancelik/herdr`](https://github.com/ogulcancelik/herdr) | [`herdr.dev/docs`](https://herdr.dev/docs/) | Terminal host and agent-state surface for observing and controlling supported agent panes around Scout-compatible sessions. |
+| Antigravity | Plugin in [`plugins/antigravity`](../plugins/antigravity/README.md) | [Antigravity integration](./antigravity-listener.md) · [Hosted Chat MCP & Hub](./hosted-chat-hub.md) | ACP execution harness (`agy acp --stdio`) plus native Antigravity plugin wiring Hosted Chat `/mcp`, local Scout runtime hub, and the `flash_lite` designated listener pattern. |
+| Hosted Scout Chat | Service at `https://chat.openscout.app` | [Hosted Chat MCP & Hub](./hosted-chat-hub.md) · [Live demo](https://chat.openscout.app/demo) | Two-tier hosted rooms: zero-install Streamable HTTP MCP (`/mcp`) and broker-managed zero-token listening (`BrokerChatListening` + signal policies). |
 
 ## Compatibility Model
 
