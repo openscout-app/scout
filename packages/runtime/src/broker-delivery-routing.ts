@@ -19,6 +19,7 @@ import { executionForBrokerRuntimeProfile } from "./broker-runtime-profiles.js";
 import {
   bareRouteSessionId,
   resolveBrokerRouteTarget,
+  sessionKnownOnlyByLocalChannel,
   type BrokerLabelResolution,
   type BrokerRouteTargetInput,
   type RuntimeSnapshot,
@@ -426,18 +427,25 @@ export class BrokerDeliveryRouter {
     // Exact session targets never fall through to project/label/capability
     // routing. If unknown, try harness-store wake then re-resolve only that id.
     const exactSession = exactSessionRouteTarget(input);
-    if (exactSession && native.kind === "unknown") {
+    const channelOnly = exactSession !== null
+      && (native.kind === "resolved" || native.kind === "resolved_session")
+      && this.options.wakeExactHarnessSession !== undefined
+      && sessionKnownOnlyByLocalChannel(this.options.runtimeSnapshot(), exactSession.nativeSessionId, {
+        harness: exactSession.harness,
+        localNodeId: this.options.nodeId,
+      });
+    if (exactSession && (native.kind === "unknown" || channelOnly)) {
       // A session address whose host is not this broker (or names no node)
       // is reported as-is: the local harness store is the wrong authority to
       // wake from, and waking a local look-alike would substitute a session.
-      if (native.sessionWakeReason && SESSION_HOST_REFUSALS.has(native.sessionWakeReason)) {
+      if (native.kind === "unknown" && native.sessionWakeReason && SESSION_HOST_REFUSALS.has(native.sessionWakeReason)) {
         return native;
       }
       if (!this.options.wakeExactHarnessSession) {
         return {
           kind: "unknown",
           label: exactSession.label,
-          detail: native.detail
+          detail: (native.kind === "unknown" ? native.detail : undefined)
             ?? `session ${exactSession.nativeSessionId} is not currently routable (no live endpoint and no wake path)`,
         };
       }
@@ -450,6 +458,9 @@ export class BrokerDeliveryRouter {
         ...(exactSession.forkIfLive ? { forkIfLive: true } : {}),
       });
       if (!wake.ok) {
+        // No transcript on this host carries the id, so the channel
+        // registration is the only thing known about the session.
+        if (channelOnly && wake.reason === "session_unknown") return native;
         return {
           kind: "unknown",
           label: exactSession.label,

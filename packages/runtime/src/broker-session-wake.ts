@@ -199,6 +199,9 @@ export async function wakeLocalHarnessSession(
   }
   const existing = endpoints.find((endpoint) => {
     if (session.harness === "claude" && endpoint.transport === "tmux") return false;
+    // A channel registration reports a running session; it is not a process
+    // Scout owns, so liveness below decides between in place, fork and resume.
+    if (endpoint.transport === "claude_channel") return false;
     if (typeof endpoint.metadata?.externalSessionAdoptedAt === "number") return false;
     const aliases = [endpoint.sessionId, endpoint.metadata?.externalSessionId, endpoint.metadata?.threadId, endpoint.metadata?.nativeSessionId]
       .map((value) => typeof value === "string" ? value.trim() : "");

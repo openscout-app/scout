@@ -611,6 +611,22 @@ describe("wakeLocalHarnessSession fork-if-live", () => {
     });
   });
 
+  test("a channel registration for the session does not stand in for its fork", async () => {
+    const channel = endpoint({
+      id: "claude-channel:shared.node:200",
+      agentId: "shared.node",
+      transport: "claude_channel",
+      state: "active",
+      sessionId: NATIVE_SESSION_ID,
+    });
+    const { deps, upsertedEndpoints } = createLocalDeps({ endpoints: { [channel.id]: channel } });
+    deps.findLiveClaudeSession = async () => ({ sessionId: NATIVE_SESSION_ID });
+    deps.createForkSessionId = () => FORK_SESSION_ID;
+    const result = await wakeLocalHarnessSession(deps, { nativeSessionId: NATIVE_SESSION_ID, harness: "claude", forkIfLive: true });
+    expect(result).toMatchObject({ ok: true, forkedSession: { sourceSessionId: NATIVE_SESSION_ID, sessionId: FORK_SESSION_ID } });
+    expect(upsertedEndpoints[0]?.agentId).toBe(flatDispatchSessionId("claude", FORK_SESSION_ID));
+  });
+
   test("reuses the existing fork of a still-live source instead of forking again", async () => {
     const prior = endpoint({
       id: "endpoint-fork",
