@@ -149,3 +149,4 @@ export {
   type DeskRoutineSchedule,
   type DiscoveredDeskRoutine,
 } from "./desk-routines.js";
+export * from "./session-hub/index.js";

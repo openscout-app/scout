@@ -1,0 +1,422 @@
+import { createHash } from "node:crypto";
+import { open, stat } from "node:fs/promises";
+
+import type { HubEventInput, HubHookHarness } from "@openscout/protocol";
+
+import { extractCandidatePathsFromToolData } from "./hook-normalizer.js";
+
+export interface TranscriptTailOptions {
+  sessionId: string;
+  harness: HubHookHarness;
+  projectRoot?: string;
+  now?: () => number;
+  maxReadBytes?: number;
+}
+
+export interface TranscriptTailResult {
+  events: HubEventInput[];
+  candidatePaths: string[];
+  bytesRead: number;
+  nextOffset: number;
+}
+
+interface TailFileState {
+  offset: number;
+  inode?: number;
+  partialLine: string;
+  seenEventIds: Set<string>;
+}
+
+const DEFAULT_MAX_READ_BYTES = 4 * 1024 * 1024;
+const MAX_SEEN_EVENT_IDS = 5_000;
+const MAX_TEXT_CHARS = 8_192;
+const MAX_SUMMARY_CHARS = 2_048;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function truncateText(text: string, maxChars: number): string {
+  return text.length > maxChars ? `${text.slice(0, maxChars - 1)}…` : text;
+}
+
+function parseTimestamp(value: unknown, fallback: number): number {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return value < 1e12 ? Math.round(value * 1000) : Math.round(value);
+  }
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return fallback;
+}
+
+function deterministicEventId(parts: readonly string[]): string {
+  return `tr_${createHash("sha256").update(parts.join("\0")).digest("hex").slice(0, 24)}`;
+}
+
+function parseMaybeJson(raw: unknown): unknown {
+  if (typeof raw !== "string") return raw;
+  const trimmed = raw.trim();
+  if (!trimmed || (!trimmed.startsWith("{") && !trimmed.startsWith("["))) return raw;
+  try {
+    return JSON.parse(trimmed) as unknown;
+  } catch {
+    return raw;
+  }
+}
+
+function extractTextFromContent(content: unknown): string {
+  if (typeof content === "string") return content.trim();
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const block of content) {
+    if (typeof block === "string" && block.trim()) {
+      parts.push(block.trim());
+    } else if (isRecord(block)) {
+      const type = typeof block.type === "string" ? block.type : "";
+      if (
+        (type === "text" || type === "output_text" || type === "input_text" || !type)
+        && typeof block.text === "string"
+        && block.text.trim()
+      ) {
+        parts.push(block.text.trim());
+      }
+    }
+  }
+  return parts.join("\n").trim();
+}
+
+function parseClaudeLine(
+  record: Record<string, unknown>,
+  lineKey: string,
+  options: TranscriptTailOptions,
+  now: number,
+): { events: HubEventInput[]; candidatePaths: string[] } {
+  const events: HubEventInput[] = [];
+  const candidatePaths: string[] = [];
+  const type = typeof record.type === "string" ? record.type : "";
+  const at = parseTimestamp(record.timestamp, now);
+  const baseKey = typeof record.uuid === "string" && record.uuid.trim() ? record.uuid.trim() : lineKey;
+  const message = isRecord(record.message) ? record.message : null;
+  const turnId = typeof record.parentUuid === "string" ? record.parentUuid : null;
+
+  if (type === "assistant" && message) {
+    const content = message.content;
+    const text = extractTextFromContent(content);
+    if (text) {
+      events.push({
+        eventId: deterministicEventId([options.sessionId, "claude", baseKey, "turn.assistant"]),
+        kind: "turn.assistant",
+        turnId,
+        payload: {
+          text: truncateText(text, MAX_TEXT_CHARS),
+          ...(typeof message.id === "string" ? { messageId: message.id } : {}),
+          ...(typeof message.model === "string" ? { model: message.model } : {}),
+        },
+        at,
+      });
+    }
+
+    if (Array.isArray(content)) {
+      let toolIndex = 0;
+      for (const block of content) {
+        if (!isRecord(block) || block.type !== "tool_use") continue;
+        const toolName = typeof block.name === "string" ? block.name : "unknown";
+        const toolUseId = typeof block.id === "string" ? block.id : `${baseKey}:tool:${toolIndex}`;
+        const touched = extractCandidatePathsFromToolData(block.input, options.projectRoot);
+        candidatePaths.push(...touched);
+        events.push({
+          eventId: deterministicEventId([options.sessionId, "claude", baseKey, "tool.start", toolUseId]),
+          kind: "tool.start",
+          turnId,
+          payload: {
+            toolName,
+            toolUseId,
+            ...(touched.length > 0 ? { candidatePaths: touched } : {}),
+          },
+          at,
+        });
+        toolIndex += 1;
+      }
+    }
+    return { events, candidatePaths };
+  }
+
+  if (type === "user" && message) {
+    const content = message.content;
+    if (Array.isArray(content)) {
+      let hasToolResult = false;
+      let resultIndex = 0;
+      for (const block of content) {
+        if (!isRecord(block) || block.type !== "tool_result") continue;
+        hasToolResult = true;
+        const toolUseId = typeof block.tool_use_id === "string"
+          ? block.tool_use_id
+          : `${baseKey}:result:${resultIndex}`;
+        const summary = extractTextFromContent(block.content);
+        const touched = extractCandidatePathsFromToolData(block.content, options.projectRoot);
+        candidatePaths.push(...touched);
+        events.push({
+          eventId: deterministicEventId([options.sessionId, "claude", baseKey, "tool.end", toolUseId]),
+          kind: "tool.end",
+          turnId,
+          payload: {
+            toolUseId,
+            ok: block.is_error !== true,
+            ...(summary ? { outputSummary: truncateText(summary, MAX_SUMMARY_CHARS) } : {}),
+            ...(touched.length > 0 ? { touchedPaths: touched } : {}),
+          },
+          at,
+        });
+        resultIndex += 1;
+      }
+      if (!hasToolResult) {
+        const text = extractTextFromContent(content);
+        if (text) {
+          events.push({
+            eventId: deterministicEventId([options.sessionId, "claude", baseKey, "turn.user"]),
+            kind: "turn.user",
+            turnId,
+            payload: { text: truncateText(text, MAX_TEXT_CHARS) },
+            at,
+          });
+        }
+      }
+    } else {
+      const text = extractTextFromContent(content);
+      if (text) {
+        events.push({
+          eventId: deterministicEventId([options.sessionId, "claude", baseKey, "turn.user"]),
+          kind: "turn.user",
+          turnId,
+          payload: { text: truncateText(text, MAX_TEXT_CHARS) },
+          at,
+        });
+      }
+    }
+  }
+
+  return { events, candidatePaths };
+}
+
+function parseCodexLine(
+  record: Record<string, unknown>,
+  lineKey: string,
+  options: TranscriptTailOptions,
+  now: number,
+): { events: HubEventInput[]; candidatePaths: string[] } {
+  const events: HubEventInput[] = [];
+  const candidatePaths: string[] = [];
+  const topType = typeof record.type === "string" ? record.type : "";
+  const at = parseTimestamp(record.timestamp, now);
+  const payload = isRecord(record.payload) ? record.payload : null;
+  if (!payload) return { events, candidatePaths };
+
+  const payloadType = typeof payload.type === "string" ? payload.type : "";
+  const turnId = typeof payload.turn_id === "string" ? payload.turn_id : null;
+
+  if (topType === "response_item") {
+    if (payloadType === "message") {
+      const role = typeof payload.role === "string" ? payload.role : "";
+      const text = extractTextFromContent(payload.content);
+      if (text && (role === "assistant" || role === "user")) {
+        const kind = role === "assistant" ? "turn.assistant" : "turn.user";
+        events.push({
+          eventId: deterministicEventId([options.sessionId, "codex", lineKey, kind]),
+          kind,
+          turnId,
+          payload: { text: truncateText(text, MAX_TEXT_CHARS) },
+          at,
+        });
+      }
+    } else if (payloadType === "function_call" || payloadType === "custom_tool_call") {
+      const toolName = typeof payload.name === "string" ? payload.name : "unknown";
+      const toolUseId = typeof payload.call_id === "string" ? payload.call_id : lineKey;
+      const parsedArgs = parseMaybeJson(payload.arguments ?? payload.input);
+      const touched = extractCandidatePathsFromToolData(parsedArgs, options.projectRoot);
+      candidatePaths.push(...touched);
+      events.push({
+        eventId: deterministicEventId([options.sessionId, "codex", lineKey, "tool.start", toolUseId]),
+        kind: "tool.start",
+        turnId,
+        payload: {
+          toolName,
+          toolUseId,
+          ...(touched.length > 0 ? { candidatePaths: touched } : {}),
+        },
+        at,
+      });
+    } else if (payloadType === "function_call_output" || payloadType === "custom_tool_call_output") {
+      const toolUseId = typeof payload.call_id === "string" ? payload.call_id : lineKey;
+      const output = typeof payload.output === "string"
+        ? payload.output.trim()
+        : extractTextFromContent(payload.output);
+      const parsedOutput = parseMaybeJson(payload.output);
+      const touched = extractCandidatePathsFromToolData(parsedOutput, options.projectRoot);
+      candidatePaths.push(...touched);
+      events.push({
+        eventId: deterministicEventId([options.sessionId, "codex", lineKey, "tool.end", toolUseId]),
+        kind: "tool.end",
+        turnId,
+        payload: {
+          toolUseId,
+          ok: payload.is_error !== true,
+          ...(output ? { outputSummary: truncateText(output, MAX_SUMMARY_CHARS) } : {}),
+          ...(touched.length > 0 ? { touchedPaths: touched } : {}),
+        },
+        at,
+      });
+    }
+    return { events, candidatePaths };
+  }
+
+  if (topType === "event_msg") {
+    if (payloadType === "agent_message" && typeof payload.message === "string" && payload.message.trim()) {
+      events.push({
+        eventId: deterministicEventId([options.sessionId, "codex", lineKey, "turn.assistant"]),
+        kind: "turn.assistant",
+        turnId,
+        payload: { text: truncateText(payload.message.trim(), MAX_TEXT_CHARS) },
+        at,
+      });
+    } else if (payloadType === "user_message" && typeof payload.message === "string" && payload.message.trim()) {
+      events.push({
+        eventId: deterministicEventId([options.sessionId, "codex", lineKey, "turn.user"]),
+        kind: "turn.user",
+        turnId,
+        payload: { text: truncateText(payload.message.trim(), MAX_TEXT_CHARS) },
+        at,
+      });
+    } else if (payloadType === "task_complete" || payloadType === "turn_aborted") {
+      events.push({
+        eventId: deterministicEventId([options.sessionId, "codex", lineKey, "turn.done"]),
+        kind: "turn.done",
+        turnId,
+        payload: { reason: payloadType },
+        at,
+      });
+    }
+  }
+
+  return { events, candidatePaths };
+}
+
+export class TranscriptTailer {
+  private readonly states = new Map<string, TailFileState>();
+
+  getOffset(filePath: string): number {
+    return this.states.get(filePath)?.offset ?? 0;
+  }
+
+  reset(filePath?: string): void {
+    if (filePath) {
+      this.states.delete(filePath);
+    } else {
+      this.states.clear();
+    }
+  }
+
+  async tail(filePath: string, options: TranscriptTailOptions): Promise<TranscriptTailResult> {
+    const now = (options.now ?? Date.now)();
+    const maxReadBytes = options.maxReadBytes ?? DEFAULT_MAX_READ_BYTES;
+
+    let fileStats;
+    try {
+      fileStats = await stat(filePath);
+    } catch {
+      return { events: [], candidatePaths: [], bytesRead: 0, nextOffset: this.getOffset(filePath) };
+    }
+
+    if (!fileStats.isFile()) {
+      return { events: [], candidatePaths: [], bytesRead: 0, nextOffset: this.getOffset(filePath) };
+    }
+
+    let state = this.states.get(filePath);
+    if (!state) {
+      state = {
+        offset: 0,
+        inode: fileStats.ino,
+        partialLine: "",
+        seenEventIds: new Set<string>(),
+      };
+      this.states.set(filePath, state);
+    } else if (fileStats.size < state.offset || (state.inode !== undefined && fileStats.ino !== state.inode)) {
+      // File was truncated or rotated: start from byte 0.
+      state.offset = 0;
+      state.inode = fileStats.ino;
+      state.partialLine = "";
+    }
+
+    if (fileStats.size === state.offset) {
+      return { events: [], candidatePaths: [], bytesRead: 0, nextOffset: state.offset };
+    }
+
+    const startOffset = state.offset;
+    const toRead = Math.min(fileStats.size - startOffset, maxReadBytes);
+    const buffer = Buffer.allocUnsafe(toRead);
+
+    const handle = await open(filePath, "r");
+    let bytesRead = 0;
+    try {
+      const readResult = await handle.read(buffer, 0, toRead, startOffset);
+      bytesRead = readResult.bytesRead;
+    } finally {
+      await handle.close();
+    }
+
+    if (bytesRead <= 0) {
+      return { events: [], candidatePaths: [], bytesRead: 0, nextOffset: state.offset };
+    }
+
+    state.offset = startOffset + bytesRead;
+    const chunkText = state.partialLine + buffer.subarray(0, bytesRead).toString("utf8");
+    const lines = chunkText.split("\n");
+    state.partialLine = lines.pop() ?? "";
+
+    const events: HubEventInput[] = [];
+    const candidatePaths = new Set<string>();
+    let lineCursor = startOffset;
+
+    for (const rawLine of lines) {
+      const lineBytes = Buffer.byteLength(rawLine, "utf8") + 1;
+      const lineKey = `${lineCursor}:${lineBytes}`;
+      lineCursor += lineBytes;
+
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (!isRecord(parsed)) continue;
+
+      const extracted = options.harness === "codex"
+        ? parseCodexLine(parsed, lineKey, options, now)
+        : parseClaudeLine(parsed, lineKey, options, now);
+
+      for (const path of extracted.candidatePaths) {
+        candidatePaths.add(path);
+      }
+      for (const event of extracted.events) {
+        if (state.seenEventIds.has(event.eventId)) continue;
+        state.seenEventIds.add(event.eventId);
+        if (state.seenEventIds.size > MAX_SEEN_EVENT_IDS) {
+          const first = state.seenEventIds.values().next().value;
+          if (first) state.seenEventIds.delete(first);
+        }
+        events.push(event);
+      }
+    }
+
+    return {
+      events,
+      candidatePaths: [...candidatePaths],
+      bytesRead,
+      nextOffset: state.offset,
+    };
+  }
+}

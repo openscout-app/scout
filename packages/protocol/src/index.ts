@@ -122,3 +122,4 @@ export * from "./workspace-suggestions.js";
 
 export { isSkillFolderName } from "./skills.js";
 export type { ScoutSkillSummary, ScoutSkillTarget, ScoutSkillRunRequest, ScoutSkillRunResult } from "./skills.js";
+export * from "./session-hub.js";

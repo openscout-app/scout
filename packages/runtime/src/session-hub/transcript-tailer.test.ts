@@ -1,0 +1,164 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { TranscriptTailer } from "./transcript-tailer.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("TranscriptTailer", () => {
+  test("incrementally tails Claude Code JSONL with byte offsets and buffers partial lines", async () => {
+    const dir = makeTempDir("scout-tailer-claude-");
+    const transcript = join(dir, "session.jsonl");
+
+    const line1 = JSON.stringify({
+      type: "assistant",
+      uuid: "u-1",
+      timestamp: "2026-12-01T12:00:00.000Z",
+      message: {
+        id: "msg_1",
+        role: "assistant",
+        content: [
+          { type: "text", text: "Let me write the summary." },
+          { type: "tool_use", id: "tu_1", name: "Write", input: { file_path: "docs/summary.md" } },
+        ],
+      },
+    });
+    const line2 = JSON.stringify({
+      type: "user",
+      uuid: "u-2",
+      timestamp: "2026-12-01T12:00:02.000Z",
+      message: {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "tu_1", content: "Saved docs/summary.md", is_error: false },
+        ],
+      },
+    });
+
+    // Write first full line plus half of second line (incomplete write).
+    const splitAt = Math.floor(line2.length / 2);
+    writeFileSync(transcript, `${line1}\n${line2.slice(0, splitAt)}`, "utf8");
+
+    const tailer = new TranscriptTailer();
+    const pass1 = await tailer.tail(transcript, {
+      sessionId: "sess_1",
+      harness: "claude",
+      projectRoot: dir,
+    });
+
+    expect(pass1.events.map((e) => e.kind)).toEqual(["turn.assistant", "tool.start"]);
+    expect(pass1.candidatePaths).toEqual([join(dir, "docs/summary.md")]);
+    expect(pass1.bytesRead).toBeGreaterThan(0);
+
+    // Re-tailing with no new bytes produces zero events.
+    const passNoop = await tailer.tail(transcript, {
+      sessionId: "sess_1",
+      harness: "claude",
+      projectRoot: dir,
+    });
+    expect(passNoop.events).toHaveLength(0);
+    expect(passNoop.bytesRead).toBe(0);
+
+    // Finish writing second line + a third assistant message.
+    const line3 = JSON.stringify({
+      type: "assistant",
+      uuid: "u-3",
+      timestamp: "2026-12-01T12:00:04.000Z",
+      message: {
+        id: "msg_2",
+        role: "assistant",
+        content: [{ type: "text", text: "Summary is ready." }],
+      },
+    });
+    appendFileSync(transcript, `${line2.slice(splitAt)}\n${line3}\n`, "utf8");
+
+    const pass2 = await tailer.tail(transcript, {
+      sessionId: "sess_1",
+      harness: "claude",
+      projectRoot: dir,
+    });
+    expect(pass2.events.map((e) => e.kind)).toEqual(["tool.end", "turn.assistant"]);
+    expect(pass2.events[0]?.payload.toolUseId).toBe("tu_1");
+    expect(pass2.events[1]?.payload.text).toBe("Summary is ready.");
+  });
+
+  test("tails Codex JSONL rollout format without duplicating events", async () => {
+    const dir = makeTempDir("scout-tailer-codex-");
+    const transcript = join(dir, "rollout.jsonl");
+
+    const lines = [
+      JSON.stringify({
+        timestamp: "2026-12-01T12:05:00.000Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "Building chart." }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-01T12:05:01.000Z",
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          name: "write_file",
+          call_id: "call_1",
+          arguments: JSON.stringify({ path: "charts/perf.png" }),
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-01T12:05:02.000Z",
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "call_1",
+          output: "ok",
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-01T12:05:03.000Z",
+        type: "event_msg",
+        payload: { type: "task_complete" },
+      }),
+    ];
+    writeFileSync(transcript, `${lines.join("\n")}\n`, "utf8");
+
+    const tailer = new TranscriptTailer();
+    const result = await tailer.tail(transcript, {
+      sessionId: "sess_codex_1",
+      harness: "codex",
+      projectRoot: dir,
+    });
+
+    expect(result.events.map((e) => e.kind)).toEqual([
+      "turn.assistant",
+      "tool.start",
+      "tool.end",
+      "turn.done",
+    ]);
+    expect(result.candidatePaths).toEqual([join(dir, "charts/perf.png")]);
+
+    // Truncating and rewriting the exact same first line should still dedupe by eventId.
+    writeFileSync(transcript, `${lines[0]}\n`, "utf8");
+    const afterTruncate = await tailer.tail(transcript, {
+      sessionId: "sess_codex_1",
+      harness: "codex",
+      projectRoot: dir,
+    });
+    expect(afterTruncate.events).toHaveLength(0);
+  });
+});

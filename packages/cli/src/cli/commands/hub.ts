@@ -24,21 +24,44 @@ import {
   type HubConfig,
   type HubCollectSummary,
 } from "@openscout/runtime/hub";
+import {
+  defaultConsentItems,
+  installSessionHubHooks,
+  isLocalHubIngestSocketReady,
+  loadSessionHubConfig,
+  normalizeSessionHubUrl,
+  removeSessionHubConfig,
+  resolveDefaultSessionHubHostIdentity,
+  resolveSessionHubConfigPath,
+  resolveSessionHubCredential,
+  resolveSessionHubSocketPath,
+  resolveSessionHubSpoolDir,
+  saveSessionHubConfig,
+  type HubHookInstallTarget,
+} from "@openscout/runtime/session-hub";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 
-type HubCommand = "status" | "init" | "connect" | "disconnect" | "collect";
+type HubCommand = "status" | "init" | "connect" | "disconnect" | "collect" | "join" | "leave" | "hooks";
 type HubOptions = {
   command: HubCommand;
+  subcommand?: string;
   target?: string;
   path?: string;
+  url?: string;
+  space?: string;
   inbox?: string;
   label?: string;
+  harness?: HubHookInstallTarget;
+  project?: string;
   readToken?: string;
   writeToken?: string;
   apiKeyEnv?: string;
   baseUrl?: string;
   sinceDays?: string;
+  shadowRefs: boolean;
+  accept: boolean;
+  dryRun: boolean;
   json: boolean;
   help: boolean;
 };
@@ -46,7 +69,10 @@ type HubOptions = {
 export function renderHubCommandHelp(): string {
   return [
     "Usage:",
-    "  scout hub [status]",
+    "  scout hub join <url> [--space <id>] [--label <name>] [--shadow-refs] [--accept]",
+    "  scout hub status [--json]",
+    "  scout hub leave",
+    "  scout hub hooks install [--harness claude|codex|all] [--project <dir>] [--dry-run]",
     "  scout hub init --inbox <url> [--read-token <t> --write-token <t>]",
     "  scout hub connect claude-code [<repo>] [--label <name>]",
     "  scout hub connect managed-agents [--label <name>] [--api-key-env <VAR>] [--since-days <n>]",
@@ -54,41 +80,68 @@ export function renderHubCommandHelp(): string {
     "  scout hub disconnect managed-agents",
     "  scout hub collect",
     "",
-    "Scout Hub brings agent sessions that run in a vendor's cloud into this runtime.",
-    "A reporter in the sandbox seals new transcript bytes to this runtime's key and",
-    "posts them to your inbox. The runtime collects them into local copies that Scout",
-    "reads like any other session. The inbox cannot read what it holds.",
+    "Session Hub (join / status / leave / hooks install):",
+    "  Streams opt-in local Claude Code and Codex session events and allowlisted",
+    "  artifacts to a remote Session Hub over an outbound WebSocket runner.",
     "",
-    "init        Create this runtime's key pair and save the inbox URL and tokens.",
-    "            Without tokens, it makes new ones and prints the commands that put",
-    "            them on the inbox.",
-    "connect     Write the reporter, its config and gated hooks into a repo. Review and",
-    "            commit them; cloud sessions of that repo then report. Local sessions",
-    "            skip the hooks.",
-    "            For managed-agents: read Claude Managed Agents sessions with an API key.",
-    "            The key is read from $ANTHROPIC_API_KEY (or --api-key-env) and kept in",
-    "            the hub folder, readable only by you. No inbox is needed; the runtime",
-    "            pulls each workspace's recent sessions and their events every 15 seconds.",
-    "            Only sessions created in the last --since-days (default 7) are listed;",
-    "            older sessions stop syncing.",
-    "disconnect  Take Scout's hooks and files out of a repo, or forget the API key.",
-    "collect     Collect waiting chunks and pull Managed Agents sessions now.",
-    "status      Show the inbox, what is waiting, and the mirrored sessions.",
+    "  join          Enroll this host with a Session Hub URL (requires --accept).",
+    "  leave         Disable and remove local Session Hub enrollment.",
+    "  hooks install Non-destructively install `scout hook ingest` hooks into",
+    "                Claude Code settings.json and/or Codex hooks.json.",
+    "  status        Show Session Hub enrollment, credential, socket readiness,",
+    "                sealed inbox, and mirrored cloud sessions.",
+    "",
+    "Cloud Inbox (init / connect / disconnect / collect):",
+    "  Brings agent sessions running in a vendor cloud into this runtime via a",
+    "  sealed inbox or Managed Agents API.",
   ].join("\n");
 }
 
+function normalizeInstallHarness(raw: string): HubHookInstallTarget {
+  const lower = raw.trim().toLowerCase();
+  if (lower === "claude" || lower === "claude-code") return "claude";
+  if (lower === "codex") return "codex";
+  if (lower === "all") return "all";
+  throw new ScoutCliError(`Unknown --harness value: ${raw} (expected claude, codex, or all)`);
+}
+
 export function parseHubCommandOptions(args: string[]): HubOptions {
-  const result: HubOptions = { command: "status", json: false, help: false };
+  const result: HubOptions = {
+    command: "status",
+    shadowRefs: false,
+    accept: false,
+    dryRun: false,
+    json: false,
+    help: false,
+  };
   const positional: string[] = [];
   const valueFlags: Record<string, keyof HubOptions> = {
-    "--inbox": "inbox", "--label": "label", "--read-token": "readToken", "--write-token": "writeToken",
-    "--api-key-env": "apiKeyEnv", "--base-url": "baseUrl", "--since-days": "sinceDays",
+    "--inbox": "inbox",
+    "--label": "label",
+    "--space": "space",
+    "--project": "project",
+    "--read-token": "readToken",
+    "--write-token": "writeToken",
+    "--api-key-env": "apiKeyEnv",
+    "--base-url": "baseUrl",
+    "--since-days": "sinceDays",
   };
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
     if (arg === "--help" || arg === "-h" || arg === "help") return { ...result, help: true };
     if (arg === "--json") { result.json = true; continue; }
-    const [flag, inline] = arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined];
+    if (arg === "--shadow-refs") { result.shadowRefs = true; continue; }
+    if (arg === "--accept") { result.accept = true; continue; }
+    if (arg === "--dry-run") { result.dryRun = true; continue; }
+    const [flag, inline] = arg.includes("=")
+      ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)]
+      : [arg, undefined];
+    if (flag === "--harness") {
+      const value = inline ?? args[++index];
+      if (!value) throw new ScoutCliError("--harness needs a value (claude, codex, or all)");
+      result.harness = normalizeInstallHarness(value);
+      continue;
+    }
     const key = valueFlags[flag];
     if (key) {
       const value = inline ?? args[++index];
@@ -100,9 +153,21 @@ export function parseHubCommandOptions(args: string[]): HubOptions {
     positional.push(arg);
   }
   const command = (positional.shift() ?? "status") as HubCommand;
-  if (!["status", "init", "connect", "disconnect", "collect"].includes(command)) throw new ScoutCliError(`Unknown hub command: ${command}`);
+  if (!["status", "init", "connect", "disconnect", "collect", "join", "leave", "hooks"].includes(command)) {
+    throw new ScoutCliError(`Unknown hub command: ${command}`);
+  }
   result.command = command;
-  if (command === "connect" || command === "disconnect") {
+  if (command === "join") {
+    const url = positional.shift();
+    if (!url) throw new ScoutCliError("scout hub join requires a Hub URL: scout hub join <url> [--space <id>] [--accept]");
+    result.url = url;
+  } else if (command === "hooks") {
+    const subcommand = positional.shift();
+    if (subcommand !== "install") {
+      throw new ScoutCliError("scout hub hooks supports: scout hub hooks install [--harness claude|codex|all] [--project <dir>] [--dry-run]");
+    }
+    result.subcommand = subcommand;
+  } else if (command === "connect" || command === "disconnect") {
     const target = positional.shift();
     if (target !== "claude-code" && target !== "managed-agents") {
       throw new ScoutCliError(`scout hub ${command} needs a platform: claude-code or managed-agents`);
@@ -121,6 +186,192 @@ function requireConfig(): HubConfig {
   const config = loadHubConfig();
   if (!config) throw new ScoutCliError("Scout Hub is not set up on this runtime. Run `scout hub init --inbox <url>` first.");
   return config;
+}
+
+async function runJoin(options: HubOptions, env: Record<string, string | undefined>): Promise<{ value: Record<string, unknown>; text: string }> {
+  let hubUrl: string;
+  try {
+    hubUrl = normalizeSessionHubUrl(options.url ?? "");
+  } catch (error) {
+    throw new ScoutCliError(error instanceof Error ? error.message : String(error));
+  }
+
+  const acceptedItems = defaultConsentItems(options.shadowRefs);
+  const spaceId = options.space?.trim() || "default";
+  const defaults = resolveDefaultSessionHubHostIdentity({ env });
+  const hostLabel = options.label?.trim() || defaults.hostLabel;
+
+  if (!options.accept) {
+    const lines = [
+      `Session Hub opt-in required before enrolling with ${hubUrl}:`,
+      `  Space:      ${spaceId}`,
+      `  Host label: ${hostLabel}`,
+      `  Will share: ${acceptedItems.join(", ")}`,
+      "  Excluded:   .env*, *.pem, *.key, *.p12, *credential*, *secret*, .ssh/, node_modules/, .git/, .gitignore matches",
+      "",
+      "Re-run with --accept to confirm opt-in and save enrollment:",
+      `  scout hub join ${hubUrl} --space ${spaceId}${options.label ? ` --label ${hostLabel}` : ""}${options.shadowRefs ? " --shadow-refs" : ""} --accept`,
+    ];
+    return {
+      value: {
+        enrolled: false,
+        consentRequired: true,
+        hubUrl,
+        spaceId,
+        hostLabel,
+        shadowRefs: options.shadowRefs,
+        requiredItems: acceptedItems,
+      },
+      text: lines.join("\n"),
+    };
+  }
+
+  const saved = saveSessionHubConfig(
+    {
+      hubUrl,
+      spaceId,
+      hostId: defaults.hostId,
+      hostLabel,
+      enabled: true,
+      shadowRefs: options.shadowRefs,
+      consentAcceptedAt: new Date().toISOString(),
+      acceptedItems,
+    },
+    { env },
+  );
+
+  const credential = await resolveSessionHubCredential({ env });
+  const configPath = resolveSessionHubConfigPath({ env });
+  const socketPath = resolveSessionHubSocketPath({ env });
+  const socketReady = await isLocalHubIngestSocketReady(socketPath);
+
+  const lines = [
+    `Joined Session Hub at ${saved.hubUrl} (space "${saved.spaceId}", host "${saved.hostLabel}").`,
+    `Config:     ${configPath}`,
+    `Credential: ${credential ? `ready (${credential.source})` : "missing — run `scout mesh bridge connect` or set OPENSCOUT_HUB_TOKEN"}`,
+    `Runner:     ${socketReady ? `listening (${socketPath})` : `not listening yet (hooks will spool until runner starts)`}`,
+    `Shadow ref: ${saved.shadowRefs ? "enabled" : "disabled"}`,
+    "",
+    "Next: scout hub hooks install --harness all",
+  ];
+
+  return {
+    value: {
+      enrolled: true,
+      configPath,
+      hubUrl: saved.hubUrl,
+      spaceId: saved.spaceId,
+      hostId: saved.hostId,
+      hostLabel: saved.hostLabel,
+      enabled: saved.enabled,
+      shadowRefs: saved.shadowRefs,
+      consentAcceptedAt: saved.consentAcceptedAt,
+      acceptedItems: saved.acceptedItems,
+      credentialAvailable: Boolean(credential),
+      credentialSource: credential?.source ?? null,
+      socketPath,
+      socketReady,
+    },
+    text: lines.join("\n"),
+  };
+}
+
+function runLeave(env: Record<string, string | undefined>): { value: Record<string, unknown>; text: string } {
+  const configPath = resolveSessionHubConfigPath({ env });
+  const removed = removeSessionHubConfig({ env });
+  return {
+    value: { removed, configPath },
+    text: removed
+      ? `Left Session Hub and removed ${configPath}.`
+      : "This host is not currently enrolled in a Session Hub.",
+  };
+}
+
+function runHooksInstall(options: HubOptions, cwd: string, env: Record<string, string | undefined>): { value: Record<string, unknown>; text: string } {
+  const projectDir = options.project ? resolve(cwd, options.project) : undefined;
+  let result;
+  try {
+    result = installSessionHubHooks({
+      harness: options.harness ?? "all",
+      projectDir,
+      homeDir: env.HOME?.trim() || undefined,
+      dryRun: options.dryRun,
+    });
+  } catch (error) {
+    throw new ScoutCliError(error instanceof Error ? error.message : String(error));
+  }
+
+  const lines = [
+    result.dryRun
+      ? "Session Hub hook install preview (dry-run; nothing written):"
+      : "Installed Session Hub ingest hooks:",
+    ...result.results.map((entry) =>
+      `  ${entry.harness}: ${entry.action} ${entry.path} (${entry.events.length} events -> ${entry.command})`,
+    ),
+  ];
+
+  return {
+    value: {
+      dryRun: result.dryRun,
+      results: result.results.map(({ preview: _preview, ...rest }) => rest),
+    },
+    text: lines.join("\n"),
+  };
+}
+
+async function sessionHubStatusValue(env: Record<string, string | undefined>): Promise<Record<string, unknown>> {
+  const config = loadSessionHubConfig({ env });
+  const configPath = resolveSessionHubConfigPath({ env });
+  const socketPath = resolveSessionHubSocketPath({ env });
+  const spoolDir = resolveSessionHubSpoolDir({ env });
+  const socketReady = await isLocalHubIngestSocketReady(socketPath);
+  const credential = await resolveSessionHubCredential({ env });
+
+  if (!config) {
+    return {
+      enrolled: false,
+      enabled: false,
+      configPath,
+      credentialAvailable: Boolean(credential),
+      credentialSource: credential?.source ?? null,
+      socketPath,
+      socketReady,
+      spoolDir,
+    };
+  }
+
+  return {
+    enrolled: true,
+    enabled: config.enabled,
+    hubUrl: config.hubUrl,
+    spaceId: config.spaceId,
+    hostId: config.hostId,
+    hostLabel: config.hostLabel,
+    shadowRefs: config.shadowRefs,
+    consentAcceptedAt: config.consentAcceptedAt,
+    acceptedItems: config.acceptedItems,
+    configPath,
+    credentialAvailable: Boolean(credential),
+    credentialSource: credential?.source ?? null,
+    socketPath,
+    socketReady,
+    spoolDir,
+  };
+}
+
+function sessionHubStatusLines(status: Record<string, unknown>): string[] {
+  if (!status.enrolled) {
+    return [
+      "Session Hub: not enrolled. Run `scout hub join <url> --accept`.",
+      `  Runner socket: ${status.socketReady ? "ready" : "not listening"} (${status.socketPath})`,
+    ];
+  }
+  return [
+    `Session Hub: ${status.enabled ? "enrolled" : "disabled"} -> ${status.hubUrl} (space "${status.spaceId}", host "${status.hostLabel}")`,
+    `  Credential:    ${status.credentialAvailable ? `ready (${status.credentialSource})` : "missing"}`,
+    `  Runner socket: ${status.socketReady ? "ready" : "not listening"} (${status.socketPath})`,
+    `  Shadow refs:   ${status.shadowRefs ? "enabled" : "disabled"}`,
+  ];
 }
 
 function runInit(options: HubOptions): { value: Record<string, unknown>; text: string } {
@@ -239,13 +490,15 @@ function mirroredSessions(): MirrorSession[] {
   return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
-async function runStatus(): Promise<{ value: Record<string, unknown>; text: string }> {
+async function runStatus(env: Record<string, string | undefined>): Promise<{ value: Record<string, unknown>; text: string }> {
+  const sessionHub = await sessionHubStatusValue(env);
+  const sessionHubLines = sessionHubStatusLines(sessionHub);
   const config = loadHubConfig();
   if (!config) {
     const managed = managedAgentsStatusLines();
     return {
-      value: { configured: false, managedAgents: managedAgentsStatusValue() },
-      text: ["Claude Code cloud: not set up. Run `scout hub init --inbox <url>`.", ...managed].join("\n"),
+      value: { configured: false, sessionHub, managedAgents: managedAgentsStatusValue() },
+      text: [...sessionHubLines, "Claude Code cloud: not set up. Run `scout hub init --inbox <url>`.", ...managed].join("\n"),
     };
   }
   let inbox: Record<string, unknown>;
@@ -260,6 +513,7 @@ async function runStatus(): Promise<{ value: Record<string, unknown>; text: stri
   const now = Date.now();
   const sessions = mirroredSessions();
   const lines = [
+    ...sessionHubLines,
     `Inbox: ${config.inbox} ${inbox.reachable ? `(reachable, ${inbox.pending ?? "?"} waiting)` : `(not reachable: ${inbox.error})`}`,
     lastCollect
       ? `Last collect: ${lastCollect.at}, ${lastCollect.appended} appended, ${lastCollect.waiting} waiting${lastCollect.error ? `, error: ${lastCollect.error}` : ""}`
@@ -277,7 +531,7 @@ async function runStatus(): Promise<{ value: Record<string, unknown>; text: stri
       : ["  no cloud sessions yet"]),
   ];
   lines.push(...managedAgentsStatusLines());
-  return { value: { configured: true, inbox: { url: config.inbox, ...inbox }, lastCollect, sessions, managedAgents: managedAgentsStatusValue() }, text: lines.join("\n") };
+  return { value: { configured: true, sessionHub, inbox: { url: config.inbox, ...inbox }, lastCollect, sessions, managedAgents: managedAgentsStatusValue() }, text: lines.join("\n") };
 }
 
 function managedAgentsStatusValue(): Record<string, unknown> {
@@ -330,6 +584,9 @@ export async function runHubCommand(context: ScoutCommandContext, args: string[]
   if (options.help) { context.output.writeText(renderHubCommandHelp()); return; }
   let result: { value: Record<string, unknown>; text: string };
   switch (options.command) {
+    case "join": result = await runJoin(options, context.env); break;
+    case "leave": result = runLeave(context.env); break;
+    case "hooks": result = runHooksInstall(options, context.cwd, context.env); break;
     case "init": result = runInit(options); break;
     case "connect":
       result = options.target === "managed-agents" ? await runConnectManagedAgents(options) : runConnect(options, context.cwd);
@@ -349,7 +606,7 @@ export async function runHubCommand(context: ScoutCommandContext, args: string[]
       break;
     }
     case "collect": result = await runCollect(); break;
-    default: result = await runStatus();
+    default: result = await runStatus(context.env);
   }
   context.output.writeValue(result.value, () => result.text);
 }

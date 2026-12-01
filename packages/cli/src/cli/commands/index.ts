@@ -10,6 +10,7 @@ export type ScoutCommandName =
   | "quarantine"
   | "lifecycle"
   | "hooks"
+  | "hook"
   | "hub"
   | "notify"
   | "operator"
@@ -109,6 +110,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./lifecycle.ts")).runLifecycleCommand;
     case "hooks":
       return (await import("./hooks.ts")).runHooksCommand;
+    case "hook":
+      return (await import("./hook.ts")).runHookCommand;
     case "hub":
       return (await import("./hub.ts")).runHubCommand;
     case "status":
