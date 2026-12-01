@@ -10,14 +10,21 @@ function conflictBody(body: any): { error: string } | null {
 
 export type RoomHttpResponse = { status: number; body: any };
 export type RoomHttpGet = (membership: ListeningMembership, resource: string, query?: Record<string, string>) => Promise<RoomHttpResponse>;
-/** Explicitly enrolled authority only. No redirects, cookies, credential forwarding
- * to a different origin, insecure TLS override, or response-body error logging. */
-export const getRoomHttp: RoomHttpGet = async (member, resource, query = {}) => {
+export type RoomHttpPost = (membership: ListeningMembership, resource: string, body: Record<string, unknown>) => Promise<RoomHttpResponse>;
+
+function buildRoomHttpUrl(member: ListeningMembership, resource: string, query: Record<string, string> = {}): URL {
   const origin = new URL(member.origin);
   if (!["http:", "https:"].includes(origin.protocol) || origin.username || origin.password || origin.pathname !== "/" || origin.search || origin.hash) throw new ChatListeningError("invalid_origin");
   const url = new URL(`/api/channels/${encodeURIComponent(member.channelId)}/${resource}`, origin);
   url.searchParams.set("space", member.space);
   for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
+  return url;
+}
+
+/** Explicitly enrolled authority only. No redirects, cookies, credential forwarding
+ * to a different origin, insecure TLS override, or response-body error logging. */
+export const getRoomHttp: RoomHttpGet = async (member, resource, query = {}) => {
+  const url = buildRoomHttpUrl(member, resource, query);
   return new Promise((resolve, reject) => {
     const fail = () => reject(new ChatListeningError("source_unavailable"));
     const local = ["scout.local", "localhost"].includes(url.hostname);
@@ -50,6 +57,49 @@ export const getRoomHttp: RoomHttpGet = async (member, resource, query = {}) => 
     request.on("error", fail); request.end();
   });
 };
+
+/** Explicitly enrolled authority POST for runtime-proxied room messages and reactions. */
+export const postRoomHttp: RoomHttpPost = async (member, resource, payload) => {
+  const url = buildRoomHttpUrl(member, resource);
+  const serialized = JSON.stringify(payload);
+  return new Promise((resolve, reject) => {
+    const fail = () => reject(new ChatListeningError("source_unavailable"));
+    const local = ["scout.local", "localhost"].includes(url.hostname);
+    const request = (url.protocol === "https:" ? httpsRequest : httpRequest)(url, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${member.token}`,
+        "content-type": "application/json",
+        "content-length": String(Buffer.byteLength(serialized)),
+      },
+      signal: AbortSignal.timeout(15_000),
+      ...(local ? { lookup: (_host: string, options: any, callback: any) => options.all
+        ? callback(null, [{ address: "127.0.0.1", family: 4 }]) : callback(null, "127.0.0.1", 4) } : {}),
+    }, response => {
+      const status = response.statusCode ?? 503;
+      if (status < 200 || status >= 300) { response.resume(); resolve({ status, body: null }); return; }
+      let size = 0; const chunks: Buffer[] = [];
+      response.on("data", chunk => {
+        size += chunk.length;
+        if (size > ROOM_LISTENING_RESPONSE_BYTES) {
+          fail();
+          response.destroy();
+        } else chunks.push(Buffer.from(chunk));
+      });
+      response.on("error", fail);
+      response.on("end", () => {
+        try {
+          resolve({ status, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) });
+        } catch {
+          reject(new ChatListeningError("source_invalid_response"));
+        }
+      });
+    });
+    request.on("error", fail);
+    request.write(serialized);
+    request.end();
+  });
+};
 function requirePage(result: RoomHttpResponse): any {
   if (result.status !== 200) throw new ChatListeningError([401, 403, 410].includes(result.status) ? "membership_denied"
     : result.status === 409 ? conflictBody(result.body)?.error ?? "source_history_gap" : result.status === 429 ? "source_rate_limited" : "source_unavailable", [401, 403, 410].includes(result.status));
@@ -57,9 +107,17 @@ function requirePage(result: RoomHttpResponse): any {
   if (!page || !Array.isArray(page.messages) || page.messages.length > 100 || typeof page.nextCursor !== "string" || page.nextCursor.length > 16384) throw new ChatListeningError("source_invalid_response");
   return page;
 }
-/** Portable HTTP-only ingestion: local/mesh rooms expose listening; hosted Chat
- * already has indexed feed/poll cursors. No source SQLite or broker dependency. */
-export function createRoomHttpSource(get: RoomHttpGet = getRoomHttp): ChatListeningSource {
+function requireWriteResult(result: RoomHttpResponse): any {
+  if (result.status >= 200 && result.status < 300) return result.body ?? {};
+  if ([401, 403, 410].includes(result.status)) throw new ChatListeningError("membership_denied", true);
+  if (result.status === 429) throw new ChatListeningError("source_rate_limited");
+  if (result.status >= 400 && result.status < 500) throw new ChatListeningError("post_rejected");
+  throw new ChatListeningError("source_unavailable");
+}
+
+/** Portable HTTP-only ingestion + runtime-proxied writes: local/mesh rooms expose
+ * listening; hosted Chat already has indexed feed/poll cursors. */
+export function createRoomHttpSource(get: RoomHttpGet = getRoomHttp, post: RoomHttpPost = postRoomHttp): ChatListeningSource {
   return { async read(member, saved, owner, recovery) {
     let mode: "listening" | "hosted" = "listening", cursor: string | undefined;
     if (saved !== null) {
@@ -113,5 +171,32 @@ export function createRoomHttpSource(get: RoomHttpGet = getRoomHttp): ChatListen
       // Older hosted deployments omit this field; never invent an expiry.
       expiresAt: mode === "listening" ? page.membership.expiresAt
         : page.credentialExpiresAt ?? Number.MAX_SAFE_INTEGER };
+  },
+  async post(member, input) {
+    const result = requireWriteResult(await post(member, "messages", {
+      requestId: input.requestId,
+      body: input.body,
+      ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
+      ...(input.mentionActorIds?.length ? { mentionActorIds: input.mentionActorIds } : {}),
+    }));
+    const message = result?.message && typeof result.message === "object" ? result.message : null;
+    return {
+      requestId: input.requestId,
+      message: message ? {
+        id: typeof message.id === "string" ? message.id : "",
+        actorId: typeof message.actorId === "string" ? message.actorId : member.actorId,
+        body: typeof message.body === "string" ? message.body : input.body,
+        ...(typeof message.createdAt === "number" ? { createdAt: message.createdAt } : {}),
+        ...(typeof message.replyToMessageId === "string" ? { replyToMessageId: message.replyToMessageId } : {}),
+      } : null,
+    };
+  },
+  async react(member, input) {
+    requireWriteResult(await post(member, input.remove ? "reactions/remove" : "reactions", {
+      requestId: input.requestId,
+      messageId: input.messageId,
+      emoji: input.emoji,
+    }));
+    return { ok: true, requestId: input.requestId, messageId: input.messageId, emoji: input.emoji, removed: Boolean(input.remove) };
   } };
 }

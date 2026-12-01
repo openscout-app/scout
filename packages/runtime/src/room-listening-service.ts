@@ -2,7 +2,7 @@ import { hasRetiredEndpointRegistration } from "./broker-endpoint-selection.js";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { BrokerChatListening, ChatListeningError } from "./broker-chat-listening.js";
-import { createRoomHttpSource, type RoomHttpGet } from "./room-listening-http-source.js";
+import { createRoomHttpSource, type RoomHttpGet, type RoomHttpPost } from "./room-listening-http-source.js";
 import { createListeningSessionObserver, endpointListeningFacing } from "./broker-chat-listening-binding.js";
 import { handleChatListeningRoute } from "./broker-chat-listening-routes.js";
 import { readHerdrTopology } from "./system-probes/herdr.js";
@@ -12,7 +12,7 @@ import { readHerdrTopology } from "./system-probes/herdr.js";
  * Local binding metadata uses message-free broker APIs, never direct SQLite. */
 export function createRoomListeningService(options: {
   controlHome: string; brokerUrl: string;
-  fetcher?: typeof fetch; roomGet?: RoomHttpGet; herdr?: typeof readHerdrTopology;
+  fetcher?: typeof fetch; roomGet?: RoomHttpGet; roomPost?: RoomHttpPost; herdr?: typeof readHerdrTopology;
   now?: () => number;
 }) {
   const broker = new URL(options.brokerUrl);
@@ -101,7 +101,7 @@ export function createRoomListeningService(options: {
       submit: async (destination, action, prompt) => nativeRequest({ endpointId: destination.endpointId,
         sessionId: destination.sessionId, token: destination.token, action, prompt }),
     },
-    source: createRoomHttpSource(options.roomGet),
+    source: createRoomHttpSource(options.roomGet, options.roomPost),
   });
 }
 

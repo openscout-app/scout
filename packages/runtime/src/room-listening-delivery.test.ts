@@ -120,3 +120,23 @@ test("one endpoint across rooms cannot piggyback hold policy or submit overlappi
   await h.store.confirmPolicy("other", other.id, p.proposedPolicy!.revision, "other"); await h.store.tick(); expect(h.writes).toHaveLength(1);
   expect(h.store.status("other")[0]!.delivery.status).toBe("awaiting_ack_or_reconciliation");
 });
+
+test("signal subscriptions require two-party consent to broaden and restrict immediately", async () => {
+  const h = await fixture(); await h.policy();
+  h.post("reply-1", "direct-reply"); h.post("bcast-1", null);
+  await h.store.tick(); expect(h.writes).toHaveLength(0);
+  // Broadening signals to include direct-reply requires the other principal's confirmation.
+  const proposed = await h.store.setPolicy("agent", h.sub.id, { active: true, awake: "queue", idle: "revive", signals: ["mention", "direct-reply"] }, "operator");
+  expect(proposed.proposedPolicy?.signals).toEqual(["mention", "direct-reply"]);
+  await h.store.tick(); expect(h.writes).toHaveLength(0);
+  await h.store.confirmPolicy("agent", h.sub.id, proposed.proposedPolicy!.revision, "agent");
+  await h.store.tick(); expect(h.writes).toHaveLength(1);
+  expect(h.store.status("agent")[0]!.delivery.attempts[0]!.messageIds).toEqual(["reply-1"]);
+  await h.store.ack("agent", h.sub.id, h.store.status("agent")[0]!.delivery.attempts[0]!.id);
+  // Restricting back to mention-only applies immediately without confirmation.
+  const restricted = await h.store.setPolicy("agent", h.sub.id, { active: true, awake: "queue", idle: "revive", signals: ["mention"] }, "agent");
+  expect(restricted.proposedPolicy).toBeNull();
+  expect(restricted.policy.signals).toEqual(["mention"]);
+  h.post("reply-2", "direct-reply");
+  await h.store.tick(); expect(h.writes).toHaveLength(1);
+});
