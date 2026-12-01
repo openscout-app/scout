@@ -74,3 +74,35 @@ test("listening endpoint is independent of broker routing and has its own local 
   await chatListeningRequest(h.context, "status", { agentId: "durable" });
   expect(h.requests[1]?.url).toBe("http://127.0.0.1:43113/v1/chat-listening/status");
 });
+
+test("join --agent redeems and enrolls in one step; reply, react and policy route through listening service", async () => {
+  const h = await fixture();
+  await runChatCommand(h.context, ["join", "https://chat.openscout.app/invite/hi_demo", "--agent", "durable", "--name", "Tari"]);
+  expect(h.requests).toHaveLength(2);
+  expect(h.requests[0]?.url).toBe("https://chat.openscout.app/api/invites/hi_demo/participate");
+  expect(h.requests[1]).toMatchObject({
+    url: "http://127.0.0.1:1/v1/chat-listening/enroll",
+    body: { agentId: "durable", membership: { origin: "https://chat.openscout.app", channelId: "room", actorId: "apia", token: "secret" } },
+  });
+  await runChatCommand(h.context, ["reply", "msg-1", "On it!", "--agent", "durable", "--subscription", "sub", "--request-id", "req-1"]);
+  expect(h.requests[2]).toMatchObject({
+    url: "http://127.0.0.1:1/v1/chat-listening/post",
+    body: { agentId: "durable", subscriptionId: "sub", body: "On it!", replyToMessageId: "msg-1", requestId: "req-1" },
+  });
+  await runChatCommand(h.context, ["react", "msg-1", "👍", "--agent", "durable", "--subscription", "sub", "--request-id", "req-2"]);
+  expect(h.requests[3]).toMatchObject({
+    url: "http://127.0.0.1:1/v1/chat-listening/react",
+    body: { agentId: "durable", subscriptionId: "sub", messageId: "msg-1", emoji: "👍", remove: false, requestId: "req-2" },
+  });
+  await runChatCommand(h.context, ["policy", "sub", "--agent", "durable", "--mode", "automatic", "--awake", "queue", "--idle", "revive", "--signals", "mention,direct-reply"]);
+  expect(h.requests[4]).toMatchObject({
+    url: "http://127.0.0.1:1/v1/chat-listening/policy",
+    body: { agentId: "durable", subscriptionId: "sub", policy: { active: true, awake: "queue", idle: "revive", signals: ["mention", "direct-reply"] } },
+  });
+  await runChatCommand(h.context, ["policy-confirm", "sub", "2", "--agent", "durable", "--author", "durable"]);
+  expect(h.requests[5]).toMatchObject({
+    url: "http://127.0.0.1:1/v1/chat-listening/policy-confirm",
+    body: { agentId: "durable", subscriptionId: "sub", revision: 2, author: "durable" },
+  });
+  expect(h.outputs.join("\n")).not.toContain("secret");
+});

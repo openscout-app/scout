@@ -233,3 +233,61 @@ test("agent binding requires a unique background native owner, not an idle inven
     placement = "background"; await service.tick(); expect(submits).toBe(1);
   } finally { await service.stop(); await h.close(); }
 });
+
+test("runtime-proxied post and react use stored token custody without exposing credentials and fail after unenroll", async () => {
+  const h = await fixture();
+  const outbound: Array<{ path: string; auth: string | undefined; body: any }> = [];
+  const writeServer = createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", chunk => chunks.push(Buffer.from(chunk)));
+    request.on("end", () => {
+      const url = new URL(request.url!, "http://127.0.0.1");
+      if (request.method === "GET") {
+        response.setHeader("content-type", "application/json");
+        response.end(JSON.stringify({ protocol: "room-listening.v1", channelId: "room", membership: grant, messages: [], nextCursor: "0", hasMore: false }));
+        return;
+      }
+      const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      outbound.push({ path: url.pathname, auth: request.headers.authorization, body: parsed });
+      response.setHeader("content-type", "application/json");
+      if (url.pathname.endsWith("/messages")) {
+        response.end(JSON.stringify({ ok: true, message: { id: "msg-out-1", actorId: "reader", body: parsed.body, createdAt: 1_800_000_000_001, replyToMessageId: parsed.replyToMessageId } }));
+      } else {
+        response.end(JSON.stringify({ ok: true }));
+      }
+    });
+  });
+  await new Promise<void>(r => writeServer.listen(0, "127.0.0.1", r));
+  const member = { ...membership, origin: `http://127.0.0.1:${(writeServer.address() as AddressInfo).port}` };
+  const service = createRoomListeningService(h.options); await service.load();
+  const server = createRoomListeningHttpServer(service);
+  await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const call = async (operation: string, body: object) => fetch(`${origin}/v1/chat-listening/${operation}`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  try {
+    const sub = await (await call("enroll", { agentId: "session:native", membership: member,
+      binding: { mode: "session", sessionId: "native", herdrSession: "scout", pane: "w1:p1", harness: "claude" } })).json() as any;
+    const postedRes = await call("post", { agentId: "session:native", subscriptionId: sub.id, body: "Hello from runtime", replyToMessageId: "msg-1", requestId: "req-1" });
+    expect(postedRes.status).toBe(200);
+    const posted = await postedRes.json() as any;
+    expect(posted).toMatchObject({ subscriptionId: sub.id, requestId: "req-1", message: { id: "msg-out-1", body: "Hello from runtime", replyToMessageId: "msg-1" } });
+    expect(JSON.stringify(posted)).not.toContain("private");
+    const reactedRes = await call("react", { agentId: "session:native", subscriptionId: sub.id, messageId: "msg-1", emoji: "👍", requestId: "req-2" });
+    expect(reactedRes.status).toBe(200);
+    expect(await reactedRes.json()).toMatchObject({ subscriptionId: sub.id, messageId: "msg-1", emoji: "👍", removed: false });
+    expect(outbound).toHaveLength(2);
+    expect(outbound[0]).toMatchObject({ path: "/api/channels/room/messages", auth: "Bearer private", body: { requestId: "req-1", body: "Hello from runtime", replyToMessageId: "msg-1" } });
+    expect(outbound[1]).toMatchObject({ path: "/api/channels/room/reactions", auth: "Bearer private", body: { requestId: "req-2", messageId: "msg-1", emoji: "👍" } });
+    await call("unenroll", { agentId: "session:native", subscriptionId: sub.id });
+    const afterUnenroll = await call("post", { agentId: "session:native", subscriptionId: sub.id, body: "Should fail" });
+    expect(afterUnenroll.status).toBe(400);
+    expect(await afterUnenroll.json()).toEqual({ error: "membership_withdrawn" });
+  } finally {
+    await service.stop();
+    await new Promise<void>(r => server.close(() => r()));
+    await new Promise<void>(r => writeServer.close(() => r()));
+    await h.close();
+  }
+});

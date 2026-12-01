@@ -24,6 +24,18 @@ export async function handleChatListeningRoute(request: RuntimeHttpRequestLike, 
     else if (command === "status") result = service.status(agentId);
     else if (command === "catch-up" && typeof input.subscriptionId === "string") result = await service.catchUp(agentId, input.subscriptionId, input.limit === undefined ? 50 : Number(input.limit));
     else if (command === "ack" && typeof input.subscriptionId === "string" && typeof input.receipt === "string") result = await service.ack(agentId, input.subscriptionId, input.receipt);
+    else if (command === "post" && typeof input.subscriptionId === "string") result = await service.post(agentId, input.subscriptionId, {
+      body: input.body as string,
+      ...(typeof input.replyToMessageId === "string" ? { replyToMessageId: input.replyToMessageId } : {}),
+      ...(Array.isArray(input.mentionActorIds) ? { mentionActorIds: input.mentionActorIds as string[] } : {}),
+      ...(typeof input.requestId === "string" ? { requestId: input.requestId } : {}),
+    });
+    else if (command === "react" && typeof input.subscriptionId === "string") result = await service.react(agentId, input.subscriptionId, {
+      messageId: input.messageId as string,
+      emoji: input.emoji as string,
+      remove: Boolean(input.remove),
+      ...(typeof input.requestId === "string" ? { requestId: input.requestId } : {}),
+    });
     else if (command === "unenroll" && typeof input.subscriptionId === "string") result = await service.unenroll(agentId, input.subscriptionId);
     else throw new ChatListeningError("invalid_command");
     json(response, 200, result);

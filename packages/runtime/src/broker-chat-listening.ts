@@ -1,4 +1,4 @@
-import { deliveryDecision, roomDeliveryPrompt, type ListeningDeliveryAdapter, type ListeningPolicy, type ListeningAttempt, type ListeningRetry } from "./room-listening-delivery.js";
+import { DEFAULT_LISTENING_SIGNALS, deliveryDecision, normalizeListeningSignals, roomDeliveryPrompt, type ListeningDeliveryAdapter, type ListeningPolicy, type ListeningSignal, type ListeningAttempt, type ListeningRetry } from "./room-listening-delivery.js";
 import type { BindingObservation } from "./broker-chat-listening-binding.js";
 import { randomUUID, createHash } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink, chmod } from "node:fs/promises";
@@ -17,6 +17,17 @@ export type ListeningMessage = {
 export interface ChatListeningSource {
   read(membership: ListeningMembership, cursor: string | null, agentId: string, recovery?: { afterMessageId?: string }): Promise<{
     cursor: string; messages: ListeningMessage[]; expiresAt: number; hasMore?: boolean;
+  }>;
+  post?(membership: ListeningMembership, input: {
+    body: string; replyToMessageId?: string; mentionActorIds?: string[]; requestId: string;
+  }): Promise<{
+    requestId: string;
+    message: { id: string; actorId: string; body: string; createdAt?: number; replyToMessageId?: string } | null;
+  }>;
+  react?(membership: ListeningMembership, input: {
+    messageId: string; emoji: string; remove?: boolean; requestId: string;
+  }): Promise<{
+    ok: boolean; requestId: string; messageId: string; emoji: string; removed: boolean;
   }>;
 }
 export class ChatListeningError extends Error {
@@ -335,21 +346,39 @@ export class BrokerChatListening {
   }
   /** Machine-local two-party policy handshake. Restriction is immediate; broadenings
    * are proposals until the OTHER principal confirms the exact next revision. */
-  async setPolicy(agentId: string, id: string, input: { active: boolean; awake: "queue" | "steer"; idle: "hold" | "revive" }, author: string) {
+  async setPolicy(agentId: string, id: string, input: { active: boolean; awake: "queue" | "steer"; idle: "hold" | "revive"; signals?: ListeningSignal[] }, author: string) {
     return this.serial(async () => {
       if (!["operator", agentId].includes(author) || typeof input?.active !== "boolean"
         || !["queue", "steer"].includes(input.awake) || !["hold", "revive"].includes(input.idle)) throw new ChatListeningError("invalid_policy");
+      let nextSignals: ListeningSignal[] | undefined;
+      if (input.signals !== undefined) {
+        if (!Array.isArray(input.signals) || !input.signals.length) throw new ChatListeningError("invalid_policy");
+        try { nextSignals = normalizeListeningSignals(input.signals); } catch { throw new ChatListeningError("invalid_policy"); }
+      }
       const next = structuredClone(this.state), s = this.find(next, agentId, id);
-      const policy: ListeningPolicy = { ...input, mode: input.active ? "automatic" : "catch-up", author,
-        updatedAt: this.now(), revision: Math.max(s.policy.revision, s.proposedPolicy?.revision ?? 0) + 1 };
+      const currentSignals = s.policy.signals ?? [...DEFAULT_LISTENING_SIGNALS];
+      const effectiveNextSignals = nextSignals ?? currentSignals;
+      const currentSignalSet = new Set(currentSignals);
+      const nextSignalSet = new Set(effectiveNextSignals);
+      const addsSignal = effectiveNextSignals.some(signal => !currentSignalSet.has(signal));
+      const removesSignal = currentSignals.some(signal => !nextSignalSet.has(signal));
+      const policy: ListeningPolicy = {
+        active: input.active, awake: input.awake, idle: input.idle,
+        ...(nextSignals !== undefined || s.policy.signals !== undefined ? { signals: effectiveNextSignals } : {}),
+        mode: input.active ? "automatic" : "catch-up", author,
+        updatedAt: this.now(), revision: Math.max(s.policy.revision, s.proposedPolicy?.revision ?? 0) + 1,
+      };
       const broader = policy.active && (!s.policy.active || policy.awake === "steer" && s.policy.awake !== "steer"
-        || policy.idle === "revive" && s.policy.idle !== "revive");
+        || policy.idle === "revive" && s.policy.idle !== "revive" || addsSignal);
       if (broader) {
         // Mixed changes restrict immediately even while the broader half awaits consent.
-        const restricts = input.awake === "queue" && s.policy.awake === "steer" || input.idle === "hold" && s.policy.idle === "revive";
+        const restricts = input.awake === "queue" && s.policy.awake === "steer" || input.idle === "hold" && s.policy.idle === "revive" || removesSignal;
         if (restricts) {
+          const restrictedSignals = currentSignals.filter(signal => nextSignalSet.has(signal));
           s.policy = { ...s.policy, awake: input.awake === "queue" ? "queue" : s.policy.awake,
-            idle: input.idle === "hold" ? "hold" : s.policy.idle, author, updatedAt: this.now(), revision: policy.revision };
+            idle: input.idle === "hold" ? "hold" : s.policy.idle,
+            ...(removesSignal ? { signals: restrictedSignals } : {}),
+            author, updatedAt: this.now(), revision: policy.revision };
           policy.revision++;
         }
         s.proposedPolicy = policy;
@@ -365,6 +394,63 @@ export class BrokerChatListening {
       s.policy = { ...p, author: `${p.author}+${author}`, updatedAt: this.now() }; delete s.proposedPolicy;
       await this.commit(next); return this.status(agentId).find(s => s.id === id)!;
     });
+  }
+  /** Runtime-proxied room post/reply using private token custody. Never returns or logs credentials. */
+  async post(agentId: string, id: string, input: { body: string; replyToMessageId?: string; mentionActorIds?: string[]; requestId?: string }) {
+    const s = this.find(this.state, agentId, id);
+    if (!s.enabled) throw new ChatListeningError("membership_withdrawn");
+    if (!s.membership.token) throw new ChatListeningError("membership_denied", true);
+    if (!this.options.source.post) throw new ChatListeningError("unsupported");
+    const body = typeof input?.body === "string" ? input.body.trim() : "";
+    if (!body || body.length > 16000) throw new ChatListeningError("invalid_message");
+    const replyToMessageId = typeof input.replyToMessageId === "string" && input.replyToMessageId.trim() ? input.replyToMessageId.trim() : undefined;
+    let mentionActorIds: string[] | undefined;
+    if (input.mentionActorIds !== undefined) {
+      if (!Array.isArray(input.mentionActorIds) || input.mentionActorIds.some(item => typeof item !== "string" || !item.trim())) {
+        throw new ChatListeningError("invalid_mentions");
+      }
+      mentionActorIds = [...new Set(input.mentionActorIds.map(item => item.trim()))];
+    }
+    const requestId = typeof input.requestId === "string" && input.requestId.trim() ? input.requestId.trim() : randomUUID();
+    const membership = { ...s.membership };
+    const result = await this.options.source.post(membership, {
+      body,
+      requestId,
+      ...(replyToMessageId ? { replyToMessageId } : {}),
+      ...(mentionActorIds?.length ? { mentionActorIds } : {}),
+    });
+    return {
+      subscriptionId: id,
+      requestId: result.requestId,
+      message: result.message,
+      room: { origin: membership.origin, space: membership.space, channelId: membership.channelId, actorId: membership.actorId },
+    };
+  }
+  /** Runtime-proxied emoji reaction using private token custody. Never returns or logs credentials. */
+  async react(agentId: string, id: string, input: { messageId: string; emoji: string; remove?: boolean; requestId?: string }) {
+    const s = this.find(this.state, agentId, id);
+    if (!s.enabled) throw new ChatListeningError("membership_withdrawn");
+    if (!s.membership.token) throw new ChatListeningError("membership_denied", true);
+    if (!this.options.source.react) throw new ChatListeningError("unsupported");
+    const messageId = typeof input?.messageId === "string" ? input.messageId.trim() : "";
+    const emoji = typeof input?.emoji === "string" ? input.emoji.trim() : "";
+    if (!messageId || !emoji || emoji.length > 64) throw new ChatListeningError("invalid_reaction");
+    const requestId = typeof input.requestId === "string" && input.requestId.trim() ? input.requestId.trim() : randomUUID();
+    const membership = { ...s.membership };
+    const result = await this.options.source.react(membership, {
+      messageId,
+      emoji,
+      remove: Boolean(input.remove),
+      requestId,
+    });
+    return {
+      subscriptionId: id,
+      requestId: result.requestId,
+      messageId: result.messageId,
+      emoji: result.emoji,
+      removed: result.removed,
+      room: { origin: membership.origin, space: membership.space, channelId: membership.channelId, actorId: membership.actorId },
+    };
   }
   private async deliver(s: Subscription) {
     const hold = (reason: string) => { this.deliveryStatus.set(s.id, reason); };
@@ -384,8 +470,9 @@ export class BrokerChatListening {
     if (!destination.endpointId || !destination.sessionId || !destination.token) return hold("unknown");
     // One unacknowledged/uncertain batch per endpoint across ALL rooms, including after restart.
     if (this.state.subscriptions.some(other => other.attempts?.some(a => a.endpointId === destination.endpointId && a.state !== "acknowledged"))) return hold("awaiting_ack_or_reconciliation");
+    const allowedSignals = new Set<ListeningSignal>(s.policy.signals ?? DEFAULT_LISTENING_SIGNALS);
     const reserved = new Set(s.attempts?.flatMap(a => a.messageIds) ?? []);
-    const messages = s.messages.filter(m => m.position > s.readPosition && m.relevance === "mention"
+    const messages = s.messages.filter(m => m.position > s.readPosition && allowedSignals.has(m.relevance ?? "broadcast")
       && !s.handledIds?.includes(m.id) && !reserved.has(m.id)).slice(0, 5);
     if (!messages.length) return hold("no_eligible_messages");
     const attempt: ListeningAttempt = { id: randomUUID(), messageIds: messages.map(m => m.id),

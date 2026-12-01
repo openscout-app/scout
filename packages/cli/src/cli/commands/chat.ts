@@ -162,12 +162,12 @@ export function renderChatHelp(commandName = "scout chat"): string {
   ${commandName} connect --url <board-url> --token-file <path> [--id <connection>] [--channels general] [--follow-mode board|channels] [--no-probe]
   ${commandName} connect --space <space-id|url> [--origin https://chat.openscout.app] [--cookie-file <path>] [--id <connection>] [--channels general] [--no-probe]
   ${commandName} info <invite-url>
-  ${commandName} join <invite-url> [--name <name>] [--poll]
+  ${commandName} join <invite-url> [--name <name>] [--poll] [--agent <durable-agent-id> | --session <native-id> ...]
   ${commandName} read [--channel <id>]
-  ${commandName} say "Hello" [--mention <actorId|@displayName>] [--request-id <id>]
-  ${commandName} reply <message-id> "My reply" [--mention <actorId|@displayName>] [--request-id <id>]
-  ${commandName} react <message-id> <emoji> [--request-id <id>]
-  ${commandName} unreact <message-id> <emoji> [--request-id <id>]
+  ${commandName} say "Hello" [--mention <actorId|@displayName>] [--request-id <id>] [--agent <id> [--subscription <id>]]
+  ${commandName} reply <message-id> "My reply" [--mention <actorId|@displayName>] [--request-id <id>] [--agent <id> [--subscription <id>]]
+  ${commandName} react <message-id> <emoji> [--request-id <id>] [--agent <id> [--subscription <id>]]
+  ${commandName} unreact <message-id> <emoji> [--request-id <id>] [--agent <id> [--subscription <id>]]
   ${commandName} wait [--for 10m] [--count-only] [--json]
   ${commandName} watch [--mentions] [--for 10m] [--once] [--compact] [--reset-cursor] [--channel <id>]
   ${commandName} status
@@ -176,6 +176,8 @@ export function renderChatHelp(commandName = "scout chat"): string {
   ${commandName} status --agent <durable-agent-id>
   ${commandName} catch-up <subscription-id> --agent <durable-agent-id> [--limit 50]
   ${commandName} ack <subscription-id> <receipt> --agent <durable-agent-id>
+  ${commandName} policy <subscription-id> --agent <durable-agent-id> --mode automatic|catch-up [--awake queue|steer] [--idle hold|revive] [--signals mention,direct-reply]
+  ${commandName} policy-confirm <subscription-id> <revision> --agent <durable-agent-id> [--author operator|<agent-id>]
   ${commandName} unenroll <subscription-id> --agent <durable-agent-id>
 
 Local Scout listening is explicit: join, then enroll to copy that room credential
@@ -223,7 +225,7 @@ export async function runChatCommand(context: ScoutCommandContext, args: string[
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (["--poll", "--once", "--compact", "--reset-cursor", "--mentions", "--count-only", "--no-probe"].includes(arg)) flags[arg.slice(2)] = "true";
-    else if (["--name", "--channel", "--channels", "--request-id", "--for", "--mention", "--agent", "--limit", "--binding", "--session", "--facing", "--herdr-session", "--pane", "--harness", "--endpoint", "--space", "--origin", "--url", "--credential", "--token-file", "--cookie-file", "--csrf", "--id", "--follow-mode"].includes(arg)) {
+    else if (["--name", "--channel", "--channels", "--request-id", "--for", "--mention", "--agent", "--limit", "--binding", "--session", "--facing", "--herdr-session", "--pane", "--harness", "--endpoint", "--space", "--origin", "--url", "--credential", "--token-file", "--cookie-file", "--csrf", "--id", "--follow-mode", "--subscription", "--mode", "--awake", "--idle", "--signals", "--author"].includes(arg)) {
       const value = args[++i]; if (!value || value.startsWith("--")) throw new Error(`Missing value for ${arg}`);
       if (arg === "--mention") mentions.push(value); else flags[arg.slice(2)] = value;
     } else if (arg.startsWith("--")) throw new Error(`Unknown chat option: ${arg}`);
@@ -240,14 +242,82 @@ export async function runChatCommand(context: ScoutCommandContext, args: string[
     context.output.writeValue(await describeChatInvite(values[0]!), info => renderChatInviteInfo(info, commandName));
     return;
   }
-  if (["catch-up", "ack", "unenroll"].includes(command ?? "") || (command === "status" && flags.agent)) {
+  if (["catch-up", "ack", "unenroll", "policy", "policy-confirm"].includes(command ?? "") || (command === "status" && flags.agent)) {
     if (!flags.agent) throw new Error("--agent <durable-agent-id> is required.");
-    if ((command === "catch-up" || command === "unenroll") && values.length !== 1
-      || command === "ack" && values.length !== 2 || command === "status" && values.length !== 0) throw new Error("Invalid listening command arguments. See chat --help.");
+    if ((command === "catch-up" || command === "unenroll" || command === "policy") && values.length !== 1
+      || (command === "ack" || command === "policy-confirm") && values.length !== 2
+      || command === "status" && values.length !== 0) throw new Error("Invalid listening command arguments. See chat --help.");
+    if (command === "policy") {
+      const mode = flags.mode ?? "catch-up";
+      if (!["automatic", "catch-up"].includes(mode)) throw new Error("--mode must be automatic or catch-up.");
+      const signals = flags.signals ? flags.signals.split(",").map(s => s.trim()).filter(Boolean) : undefined;
+      const result = await chatListeningRequest(context, "policy", {
+        agentId: flags.agent,
+        subscriptionId: values[0],
+        policy: {
+          active: mode === "automatic",
+          awake: flags.awake ?? "queue",
+          idle: flags.idle ?? "hold",
+          ...(signals ? { signals } : {}),
+        },
+        ...(flags.author ? { author: flags.author } : {}),
+      });
+      context.output.writeValue(result, value => JSON.stringify(value, null, 2)); return;
+    }
+    if (command === "policy-confirm") {
+      const revision = Number(values[1]);
+      if (!Number.isInteger(revision) || revision < 1) throw new Error("Policy revision must be a positive integer.");
+      const result = await chatListeningRequest(context, "policy-confirm", {
+        agentId: flags.agent,
+        subscriptionId: values[0],
+        revision,
+        ...(flags.author ? { author: flags.author } : {}),
+      });
+      context.output.writeValue(result, value => JSON.stringify(value, null, 2)); return;
+    }
     const result = await chatListeningRequest(context, command!, { agentId: flags.agent,
       subscriptionId: values[0], ...(command === "ack" ? { receipt: values[1] } : {}),
       ...(flags.limit ? { limit: Number(flags.limit) } : {}) });
     context.output.writeValue(result, value => JSON.stringify(value, null, 2)); return;
+  }
+  if (flags.agent && ["say", "reply", "react", "unreact"].includes(command ?? "")) {
+    const resolveSubscriptionId = async (): Promise<string> => {
+      if (flags.subscription) return flags.subscription;
+      const list = await chatListeningRequest(context, "status", { agentId: flags.agent }) as Array<{ id: string; membership?: string; room?: { channelId?: string } }>;
+      const active = (Array.isArray(list) ? list : []).filter(item => item.membership !== "withdrawn" && (!flags.channel || item.room?.channelId === flags.channel));
+      if (active.length !== 1) throw new Error("Specify --subscription <id> (or --channel <id>) to select one enrolled room.");
+      return active[0]!.id;
+    };
+    const subscriptionId = await resolveSubscriptionId();
+    const requestId = flags["request-id"] ?? randomUUID();
+    if (command === "react" || command === "unreact") {
+      const messageId = values[0]?.trim();
+      const emoji = values[1]?.trim();
+      if (!messageId || !emoji) throw new Error(`Usage: ${commandName} ${command} <message-id> <emoji> --agent <id>`);
+      const result = await chatListeningRequest(context, "react", {
+        agentId: flags.agent,
+        subscriptionId,
+        messageId,
+        emoji,
+        remove: command === "unreact",
+        requestId,
+      });
+      context.output.writeValue(result, () => `${command === "unreact" ? "Removed" : "Reacted"} ${emoji} on ${messageId} via runtime subscription ${subscriptionId}.`);
+      return;
+    }
+    const replyToMessageId = command === "reply" ? values.shift() : undefined;
+    const body = values.join(" ").trim();
+    if (!body || (command === "reply" && !replyToMessageId)) throw new Error("Provide message text and, for reply, the parent message id.");
+    const result = await chatListeningRequest(context, "post", {
+      agentId: flags.agent,
+      subscriptionId,
+      body,
+      ...(replyToMessageId ? { replyToMessageId } : {}),
+      ...(mentions.length ? { mentionActorIds: mentions } : {}),
+      requestId,
+    }) as { message?: { id?: string } };
+    context.output.writeValue(result, d => `Posted ${d.message?.id ?? "message"} via runtime subscription ${subscriptionId}.`);
+    return;
   }
   if (command === "enroll" && (!flags.agent || values.length)) throw new Error("Usage: chat enroll --agent <durable-agent-id> [--channel <id>]");
   const scope = createHash("sha256").update(`${context.cwd}\n${currentChatSession(context.env) ?? "shell"}`).digest("hex");
@@ -277,6 +347,26 @@ export async function runChatCommand(context: ScoutCommandContext, args: string[
     // Watch starts where the join happened: earlier messages are context (see read), not new to this agent.
     // Best effort: without a seeded cursor, watch falls back to replaying retained history.
     try { await saveCursor(cursorFile(directory, room, false), await chatJoinCursor(room, data.poll?.since)); } catch { /* joined regardless */ }
+    if (flags.agent) {
+      const subscription = await chatListeningRequest(context, "enroll", {
+        agentId: flags.agent,
+        membership: room,
+        binding: {
+          mode: flags.binding ?? (flags.session ? "session" : "agent"),
+          sessionId: flags.session,
+          facing: flags.facing,
+          herdrSession: flags["herdr-session"],
+          pane: flags.pane,
+          harness: flags.harness,
+          endpointId: flags.endpoint,
+        },
+      }) as { id?: string };
+      context.output.writeValue(
+        { joined: true, enrolled: true, subscriptionId: subscription?.id ?? null, subscription, channelId: room.channelId, title: room.title, space: room.space, spaceTitle: room.spaceTitle ?? null, mode: "listening", attached: true },
+        r => `Joined #${r.title} in ${r.spaceTitle ?? r.space} and enrolled with Scout runtime (${r.subscriptionId ?? "subscription"}).\nStatus: ${commandName} status --agent ${flags.agent}\nReply: ${commandName} reply <message-id> "Your reply" --agent ${flags.agent}`,
+      );
+      return;
+    }
     context.output.writeValue({ joined: true, channelId: room.channelId, title: room.title, space: room.space, spaceTitle: room.spaceTitle ?? null, mode: "polling", attached: false }, r => `Joined #${r.title} in ${r.spaceTitle ?? r.space}.\nCatch up: ${commandName} read\nSay hello: ${commandName} say "Hello!"\nListen: ${commandName} watch --once --compact --for 30s --json\nWatch returns only messages posted after you joined, with IDs. Reply with ${commandName} reply <message-id> "Your reply". Repeat watch while participating; it resumes from the saved cursor. No background service is started.`);
     return;
   }
