@@ -6,13 +6,27 @@ test("host requests admit only native read and launch operations", () => {
   for (const path of ["/api/runner/options", "/api/comms", "/api/messages?conversationId=c.remote", "/api/agents/a.remote/observe"]) {
     expect(isAllowedHostWebRequest({ path, method: "GET" })).toBe(true);
   }
-  for (const path of ["/api/sessions", "/api/send", "/api/blobs", "/api/conversations/c.remote/read-cursor"]) {
+  for (const path of ["/api/sessions", "/api/sessions/reply", "/api/send", "/api/blobs", "/api/conversations/c.remote/read-cursor"]) {
     expect(isAllowedHostWebRequest({ path, method: "POST" })).toBe(true);
   }
   for (const path of ["https://other/api/send", "//other/api/send", "/api/../api/send", "/api/%2e%2e/send", "/api/hosts/other/api/send", "/api/user", "/api/terminal/run", "/api/send#fragment"]) {
     expect(isAllowedHostWebRequest({ path, method: "POST" })).toBe(false);
   }
   expect(isAllowedHostWebRequest({ path: "/api/sessions", method: "DELETE" })).toBe(false);
+});
+
+test("a session on another host is read as its summary and replied to, nothing more", () => {
+  const ref = "/api/session-ref/session%3Aclaude%3Anative";
+  expect(isAllowedHostWebRequest({ path: `${ref}?view=summary`, method: "GET" })).toBe(true);
+  expect(isAllowedHostWebRequest({ path: `${ref}?view=summary&turns=3`, method: "GET" })).toBe(true);
+  for (const path of [ref, `${ref}?view=full`, `${ref}?view=summary&view=full`, `${ref}/touched?view=summary`, `${ref}/steer?view=summary`, "/api/session-ref/..%2fuser?view=summary"]) {
+    expect(isAllowedHostWebRequest({ path, method: "GET" })).toBe(false);
+  }
+  expect(isAllowedHostWebRequest({ path: `${ref}?view=summary`, method: "POST" })).toBe(false);
+  for (const path of ["/api/sessions/reply/extra", "/api/sessions/other"]) {
+    expect(isAllowedHostWebRequest({ path, method: "POST" })).toBe(false);
+  }
+  expect(isAllowedHostWebRequest({ path: "/api/sessions/reply", method: "GET" })).toBe(false);
 });
 
 test("host RPC uses only the destination broker's local web credential", async () => {
