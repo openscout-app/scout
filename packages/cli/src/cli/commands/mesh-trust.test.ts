@@ -1,14 +1,22 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
   TrustEnrollmentService,
   buildSignedNodeCard,
+  loadOrCreateTlsIdentity,
   nodeFingerprint,
   nodeKeyId,
   type NodeIdentity,
   type SignedNodeCard,
 } from "@openscout/runtime";
+import {
+  PeerTlsPinError,
+  createPinnedHttpsClient,
+} from "@openscout/runtime/mesh/pinned-https-client";
 
 import { ScoutCliError } from "../errors.ts";
 import {
@@ -22,6 +30,7 @@ import {
   beginMeshEnrollment,
   confirmMeshEnrollment,
   normalizeSasWords,
+  resolveMeshEnrollPeerUrls,
   type MeshTrustFetch,
 } from "../../lib/core/mesh/trust-service.ts";
 
@@ -347,4 +356,212 @@ test('confirmation normalizes canonical hyphenated dictionary words too', async(
   const peer:any={keyId:'a'.repeat(64)};
   const result=await confirmMeshEnrollment('http://127.0.0.1:1',handshake,'YO-YO - ALPHA - BRAVO - CHARLIE - DELTA - ECHO',(async()=>Response.json({peer})) as unknown as typeof fetch);
   expect(result).toEqual(peer);
+});
+
+describe("mesh enrollment over self-signed HTTPS and host resolution", () => {
+  const servers = new Set<ReturnType<typeof Bun.serve>>();
+  const clients = new Set<ReturnType<typeof createPinnedHttpsClient>>();
+  const tempDirs = new Set<string>();
+
+  afterEach(() => {
+    for (const server of servers) {
+      server.stop(true);
+    }
+    servers.clear();
+    for (const client of clients) {
+      client.close();
+    }
+    clients.clear();
+    for (const dir of tempDirs) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    tempDirs.clear();
+  });
+
+  async function startHttpsEnrollmentPeer(options: { advertisedSpki?: string } = {}) {
+    const dir = mkdtempSync(join(tmpdir(), "openscout-mesh-enroll-tls-"));
+    tempDirs.add(dir);
+    const tlsIdentity = await loadOrCreateTlsIdentity(dir, { algorithm: "ec-p256" });
+    const responderIdentity = testIdentity();
+    const responderCard = buildSignedNodeCard(responderIdentity, {
+      nodeId: "peer-box-openscout",
+      label: "peer-box",
+      version: "test",
+      capabilities: [],
+      endpoints: ["https://127.0.0.1:0"],
+      tls: { spkiFingerprint: options.advertisedSpki ?? tlsIdentity.spkiFingerprint },
+    });
+    const responder = new TrustEnrollmentService({
+      keyId: nodeKeyId(responderIdentity.publicKey),
+      publicKey: responderIdentity.publicKey,
+      nodeId: "peer-box-openscout",
+      fingerprint: nodeFingerprint(responderIdentity.publicKey),
+    });
+    const seenPaths: string[] = [];
+    const server = Bun.serve({
+      port: 0,
+      tls: {
+        key: tlsIdentity.keyPair.privateKey.export({ type: "pkcs8", format: "pem" }) as string,
+        cert: tlsIdentity.certificatePem,
+      },
+      async fetch(request) {
+        const url = new URL(request.url);
+        seenPaths.push(url.pathname);
+        const body = await request.json() as Record<string, unknown>;
+        if (url.pathname === "/v1/trust/enroll/begin") {
+          const begun = responder.begin({
+            card: body.card as SignedNodeCard,
+            commitment: String(body.commitment),
+          });
+          return jsonResponse(200, { ...begun, card: responderCard });
+        }
+        if (url.pathname === "/v1/trust/enroll/reveal") {
+          const revealed = responder.reveal({
+            enrollmentId: String(body.enrollmentId),
+            nonce: String(body.nonce),
+          });
+          return jsonResponse(200, { sasWords: revealed.sasWords });
+        }
+        return jsonResponse(404, { error: "not_found" });
+      },
+    });
+    servers.add(server);
+    return {
+      peerUrl: `https://127.0.0.1:${server.port}`,
+      tlsIdentity,
+      responderCard,
+      responder,
+      seenPaths,
+    };
+  }
+
+  test("begin and confirm succeed over self-signed HTTPS and persist tlsSpkiFingerprint", async () => {
+    const peer = await startHttpsEnrollmentPeer();
+    const localIdentity = testIdentity();
+    const localCard = testCard(localIdentity, "local-box-openscout", "local-box");
+    const grantBodies: unknown[] = [];
+
+    const localBroker = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        const url = new URL(request.url);
+        if (url.pathname === "/v1/node") {
+          return jsonResponse(200, { card: localCard, gateMode: "verify-enforce" });
+        }
+        if (url.pathname === "/v1/snapshot") {
+          return jsonResponse(200, {
+            nodes: {
+              "local-box-openscout": { id: "local-box-openscout", name: "local-box", hostName: "local-box.local" },
+              "peer-box-openscout": {
+                id: "peer-box-openscout",
+                name: "peer-box",
+                hostName: "peer-box.local",
+                brokerUrl: peer.peerUrl,
+              },
+            },
+          });
+        }
+        if (url.pathname === "/v1/trust/grant") {
+          const body = await request.json();
+          grantBodies.push(body);
+          return jsonResponse(200, { peer: { ...(body as Record<string, unknown>), grantedVia: "sas", grantedAt: 1 } });
+        }
+        return jsonResponse(404, { error: "not_found" });
+      },
+    });
+    servers.add(localBroker);
+
+    const brokerUrl = `http://127.0.0.1:${localBroker.port}`;
+    // Resolve by discovered host name AND use the default lazy pinned HTTPS client.
+    const handshake = await beginMeshEnrollment({
+      brokerUrl,
+      peerUrl: "peer-box",
+      tier: "control",
+    });
+
+    expect(handshake.peerUrl).toBe(peer.peerUrl);
+    expect(handshake.words).toEqual(peer.responder.list()[0]?.sasWords ?? []);
+    expect(handshake.grant.tlsSpkiFingerprint).toBe(peer.tlsIdentity.spkiFingerprint);
+    expect(peer.seenPaths).toEqual(["/v1/trust/enroll/begin", "/v1/trust/enroll/reveal"]);
+
+    await confirmMeshEnrollment(brokerUrl, handshake, handshake.words.join(" "));
+    expect(grantBodies).toEqual([{
+      keyId: peer.responderCard.keyId,
+      publicKey: peer.responderCard.publicKey,
+      fingerprint: peer.responderCard.fingerprint,
+      nodeId: "peer-box-openscout",
+      label: "peer-box",
+      tlsSpkiFingerprint: peer.tlsIdentity.spkiFingerprint,
+      tier: "control",
+    }]);
+  });
+
+  test("begin refuses /reveal when the served TLS key does not match responderCard.tls.spkiFingerprint", async () => {
+    const wrongPin = "f".repeat(64);
+    const peer = await startHttpsEnrollmentPeer({ advertisedSpki: wrongPin });
+    const localIdentity = testIdentity();
+    const localCard = testCard(localIdentity, "local-box-openscout", "local-box");
+    const pinnedClient = createPinnedHttpsClient();
+    clients.add(pinnedClient);
+
+    const brokerFetch = (async (url: unknown) => {
+      if (String(url) === "http://broker.test/v1/node") {
+        return jsonResponse(200, { card: localCard, gateMode: "verify-enforce" });
+      }
+      return jsonResponse(404, { error: "not_found" });
+    }) as MeshTrustFetch;
+
+    await expect(
+      beginMeshEnrollment({
+        brokerUrl: "http://broker.test",
+        peerUrl: peer.peerUrl,
+        tier: "control",
+        fetchImpl: brokerFetch,
+        pinnedHttpsClient: pinnedClient,
+      }),
+    ).rejects.toThrow(PeerTlsPinError);
+    // /reveal must never be called when the TLS pin does not match the signed card.
+    expect(peer.seenPaths).toEqual(["/v1/trust/enroll/begin"]);
+  });
+
+  test("resolveMeshEnrollPeerUrls resolves discovered names, rejects ambiguity, and defaults unknown hosts to https/http :43110", async () => {
+    const snapshotFetch = (async (url: unknown) => {
+      if (String(url) === "http://broker.test/v1/snapshot") {
+        return jsonResponse(200, {
+          nodes: {
+            "self-node": { id: "self-node", name: "studio", hostName: "studio.local", brokerUrl: "https://127.0.0.1:43110" },
+            "peer-a": {
+              id: "peer-a",
+              name: "studio-box.local",
+              hostName: "studio-box.local",
+              brokerUrl: "https://studio-box.tail.ts.net.:43110",
+              meshEntrypoints: [{ kind: "http", url: "https://192.168.1.50:43110" }],
+            },
+            "dup-1": { id: "dup-1", name: "worker.local", hostName: "worker.local", brokerUrl: "https://10.0.0.1:43110" },
+            "dup-2": { id: "dup-2", name: "worker.local", hostName: "worker.local", brokerUrl: "https://10.0.0.2:43110" },
+          },
+        });
+      }
+      return jsonResponse(404, { error: "not_found" });
+    }) as MeshTrustFetch;
+
+    expect(await resolveMeshEnrollPeerUrls("http://broker.test", "studio-box", snapshotFetch, "self-node")).toEqual([
+      "https://studio-box.tail.ts.net.:43110",
+      "https://192.168.1.50:43110",
+    ]);
+
+    await expect(
+      resolveMeshEnrollPeerUrls("http://broker.test", "worker", snapshotFetch, "self-node"),
+    ).rejects.toThrow("matches multiple mesh nodes");
+
+    expect(await resolveMeshEnrollPeerUrls("http://broker.test", "192.168.1.99:43110", snapshotFetch, "self-node")).toEqual([
+      "https://192.168.1.99:43110",
+      "http://192.168.1.99:43110",
+    ]);
+
+    expect(await resolveMeshEnrollPeerUrls("http://broker.test", "other-host", snapshotFetch, "self-node")).toEqual([
+      "https://other-host:43110",
+      "http://other-host:43110",
+    ]);
+  });
 });
