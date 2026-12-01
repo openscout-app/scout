@@ -5,6 +5,8 @@ import {
   mkdtempSync,
   rmSync,
   writeFileSync,
+  existsSync,
+  readFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -187,6 +189,38 @@ for await (const line of rl) {
     expect(deltas).toBe("hello world");
     expect(turnEnd).toEqual(expect.objectContaining({ event: "turn:end", status: "completed" }));
 
+    await adapter.shutdown();
+  });
+
+  test("starts Claude with the stored token", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "openscout-claude-token-"));
+    tempPaths.add(tempRoot);
+    const seen = join(tempRoot, "seen-token");
+    writeFakeClaudeExecutable(tempRoot, `#!/bin/sh
+printf %s "$CLAUDE_CODE_OAUTH_TOKEN" > "${seen}.tmp" && mv "${seen}.tmp" "${seen}"
+cat > /dev/null
+`);
+    const secret = join(tempRoot, "secret");
+    writeFileSync(secret, "#!/bin/sh\necho fake-adapter-token\n");
+    chmodSync(secret, 0o755);
+
+    const adapter = createAdapter({
+      sessionId: `claude-test-${crypto.randomUUID()}`,
+      cwd: tempRoot,
+      env: {
+        PATH: `${tempRoot}:${originalPath ?? ""}`,
+        OPENSCOUT_SECRET_BIN: secret,
+        CLAUDE_CODE_OAUTH_TOKEN: "",
+        ANTHROPIC_API_KEY: "",
+        ANTHROPIC_AUTH_TOKEN: "",
+        ANTHROPIC_BASE_URL: "",
+        ANTHROPIC_UNIX_SOCKET: "",
+        CLAUDE_CONFIG_DIR: "",
+      },
+    });
+    await adapter.start();
+    while (!existsSync(seen)) await Bun.sleep(5);
+    expect(readFileSync(seen, "utf8")).toBe("fake-adapter-token");
     await adapter.shutdown();
   });
 

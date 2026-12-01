@@ -164,6 +164,12 @@
       "import": "./dist/adapters/pi/index.js",
       "default": "./dist/adapters/pi/index.js"
     },
+    "./claude-credential": {
+      "bun": "./src/claude-credential.ts",
+      "types": "./dist/claude-credential.d.ts",
+      "import": "./dist/claude-credential.js",
+      "default": "./dist/claude-credential.js"
+    },
     "./secret-redaction": {
       "bun": "./src/secret-redaction.ts",
       "types": "./dist/secret-redaction.d.ts",

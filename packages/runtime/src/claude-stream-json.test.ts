@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 
 import {
   buildClaudeStreamJsonSessionSnapshot,
+  connectClaudeDeck,
   ensureClaudeStreamJsonAgentOnline,
   invokeClaudeStreamJsonAgent,
   resolveClaudeStreamJsonOutput,
@@ -21,6 +22,7 @@ afterEach(() => {
     process.env.PATH = originalPath;
   }
   delete process.env.OPENSCOUT_CLAUDE_BIN;
+  delete process.env.OPENSCOUT_SECRET_BIN;
 
   for (const path of tempPaths) {
     rmSync(path, { recursive: true, force: true });
@@ -216,6 +218,77 @@ describe("invokeClaudeStreamJsonAgent", () => {
 
     await shutdownClaudeStreamJsonAgent(options);
   });
+
+  function writeCredentialProbe(baseDirectory: string, secretBody: string): { seen: string; started: string } {
+    const seen = join(baseDirectory, "seen-token");
+    const started = join(baseDirectory, "secret-started");
+    writeFileSync(join(baseDirectory, "claude"), `#!/usr/bin/env bun
+import readline from "node:readline";
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(seen)}, JSON.stringify({ token: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null, argv: process.argv }));
+for await (const line of readline.createInterface({ input: process.stdin })) {
+  if (line.trim()) console.log(JSON.stringify({ type: "result", result: "done" }));
+}
+`);
+    chmodSync(join(baseDirectory, "claude"), 0o755);
+    const secret = join(baseDirectory, "secret");
+    writeFileSync(secret, `#!/bin/sh\n: > "${started}"\n${secretBody}\n`);
+    chmodSync(secret, 0o755);
+    process.env.OPENSCOUT_CLAUDE_BIN = join(baseDirectory, "claude");
+    process.env.OPENSCOUT_SECRET_BIN = secret;
+    return { seen, started };
+  }
+
+  // The test process may itself run inside a session that chose a sign-in.
+  const signInKeys = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_UNIX_SOCKET", "CLAUDE_CONFIG_DIR"];
+  async function withoutSignIn(body: () => Promise<void>): Promise<void> {
+    const saved = signInKeys.map((key) => [key, process.env[key]] as const);
+    for (const key of signInKeys) delete process.env[key];
+    try {
+      await body();
+    } finally {
+      for (const [key, value] of saved) if (value !== undefined) process.env[key] = value;
+    }
+  }
+
+  test("starts Claude with the stored token in its environment only", () => withoutSignIn(async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "openscout-claude-token-"));
+    tempPaths.add(tempRoot);
+    const probe = writeCredentialProbe(tempRoot, "echo fake-stream-json-token");
+    const options = {
+      agentName: "token-agent",
+      sessionId: `token-${crypto.randomUUID()}`,
+      cwd: tempRoot,
+      systemPrompt: "test",
+      runtimeDirectory: join(tempRoot, "runtime"),
+      logsDirectory: join(tempRoot, "logs"),
+    };
+    await invokeClaudeStreamJsonAgent({ ...options, prompt: "go", timeoutMs: 5_000 });
+    const seen = JSON.parse(readFileSync(probe.seen, "utf8"));
+    expect(seen.token).toBe("fake-stream-json-token");
+    expect(JSON.stringify(seen.argv)).not.toContain("fake-stream-json-token");
+    await shutdownClaudeStreamJsonAgent(options);
+  }));
+
+  test("starts no process when it is shut down during the token lookup", () => withoutSignIn(async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "openscout-claude-token-"));
+    tempPaths.add(tempRoot);
+    const probe = writeCredentialProbe(tempRoot, "sleep 0.4; echo fake-stream-json-late");
+    const options = {
+      agentName: "token-agent",
+      sessionId: `token-${crypto.randomUUID()}`,
+      cwd: tempRoot,
+      systemPrompt: "test",
+      runtimeDirectory: join(tempRoot, "runtime"),
+      logsDirectory: join(tempRoot, "logs"),
+    };
+    const starting = connectClaudeDeck(options).then(() => null, (error: Error) => error);
+    while (!existsSync(probe.started)) await Bun.sleep(5);
+    await shutdownClaudeStreamJsonAgent(options);
+    expect((await starting)?.message).toContain("was shut down");
+    await Bun.sleep(200);
+    expect(existsSync(probe.seen)).toBe(false);
+  }));
 
   test("rejects stream-json result errors instead of returning empty output", async () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "openscout-claude-error-test-"));

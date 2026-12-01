@@ -44,6 +44,7 @@ import {
   type HarnessProcess,
 } from "../../runtime/process.js";
 import { scoutUserSpawnEnvironment } from "../../scout-state-paths.js";
+import { withClaudeCredential } from "../../claude-credential.js";
 
 interface ClaudeResumeContext {
   cwd: string;
@@ -128,7 +129,12 @@ export class ClaudeCodeAdapter extends BaseAdapter {
       args.push("--resume", resumeId);
     }
 
-    const env = { ...scoutUserSpawnEnvironment(process.env), ...this.config.env };
+    const env = await withClaudeCredential({
+      ...scoutUserSpawnEnvironment(process.env),
+      ...this.config.env,
+    });
+    // The session may have been closed while the credential was read.
+    if (this.session.status === "closed") return;
     const claudeExecutable = resolveExecutableFromPath("claude", env);
 
     const child = await spawnHarnessProcess(claudeExecutable, args, {
