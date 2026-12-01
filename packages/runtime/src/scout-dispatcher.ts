@@ -791,7 +791,12 @@ function resolveSessionTarget(
   // A stale projection cannot make a live exact-session route ambiguous. Keep
   // stale matches only when every projection is stale so downstream can still
   // return the established unavailable diagnostic instead of losing the card.
-  const routingMatches = liveMatching.length > 0 ? liveMatching : matching;
+  const currentMatches = liveMatching.length > 0 ? liveMatching : matching;
+  // A Claude channel registration records which agent card a session's Scout
+  // plugin reports as. Many sessions share one card, so it never outranks or
+  // collides with an endpoint that runs this session.
+  const ownMatches = currentMatches.filter((endpoint) => endpoint.transport !== "claude_channel");
+  const routingMatches = ownMatches.length > 0 ? ownMatches : currentMatches;
   const harnesses = [...new Set(routingMatches.map((endpoint) => endpoint.harness))]
     .sort((left, right) => left.localeCompare(right));
 
@@ -867,7 +872,7 @@ function resolveSessionTarget(
   // Drop stale/terminal endpoints (staleLocalRegistration is authoritative) and
   // collapse to the preferred live endpoint — multiple endpoints sharing a session
   // id is a transport choice, not an identity ambiguity.
-  const live = matching.filter((endpoint) => !isStaleLocalEndpoint(snapshot, endpoint));
+  const live = routingMatches.filter((endpoint) => !isStaleLocalEndpoint(snapshot, endpoint));
   if (live.length === 0) {
     return { kind: "unknown", label };
   }
@@ -885,6 +890,26 @@ function resolveSessionTarget(
       nodeId: endpoint.nodeId,
     },
   };
+}
+
+/**
+ * True when every current endpoint for this exact session is a Claude channel
+ * registration on the local node. Such a registration names an agent card, not
+ * the place the session runs, so the harness store decides how to reach it.
+ */
+export function sessionKnownOnlyByLocalChannel(
+  snapshot: RuntimeSnapshot,
+  sessionId: string,
+  options: { harness?: AgentHarness; localNodeId: string },
+): boolean {
+  const view = routingRegistryView(snapshot);
+  const matching = endpointsForSession(view, sessionId)
+    .filter((endpoint) => endpointMatchesSessionRouteScope(endpoint, { harness: options.harness }));
+  const live = matching.filter((endpoint) => !isStaleLocalEndpoint(view, endpoint));
+  const current = live.length > 0 ? live : matching;
+  return current.length > 0 && current.every((endpoint) =>
+    endpoint.transport === "claude_channel" && endpoint.nodeId === options.localNodeId
+  );
 }
 
 /**

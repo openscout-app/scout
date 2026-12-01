@@ -455,6 +455,119 @@ describe("broker delivery routing", () => {
     }
   });
 
+  describe("a Claude session known only through a shared agent's channel", () => {
+    const sourceId = "4fad8bb9-b4d3-4432-be75-8cfd636e78c0";
+    const forkId = "9b1c2d3e-0000-4000-8000-000000000002";
+
+    async function claimedRuntime(channelNodeId = "node-1") {
+      const runtime = createInMemoryControlRuntime({}, { localNodeId: "node-1" });
+      await runtime.upsertAgent({
+        id: "shared.node",
+        kind: "agent",
+        definitionId: "shared",
+        displayName: "Shared",
+        handle: "shared",
+        labels: [],
+        selector: "@shared",
+        defaultSelector: "@shared",
+        agentClass: "general",
+        capabilities: ["chat", "invoke"],
+        wakePolicy: "on_demand",
+        homeNodeId: "node-1",
+        authorityNodeId: "node-1",
+        advertiseScope: "local",
+      });
+      for (const [pid, state] of [[100, "offline"], [200, "active"]] as const) {
+        await runtime.upsertEndpoint({
+          id: `claude-channel:shared.node:${pid}`,
+          agentId: "shared.node",
+          nodeId: channelNodeId,
+          harness: "claude",
+          transport: "claude_channel",
+          state,
+          cwd: "/Users/you",
+          projectRoot: "/Users/you",
+          sessionId: sourceId,
+          metadata: { source: "scout-channel", processId: pid, lastSeenAt: Date.now() },
+        });
+      }
+      return runtime;
+    }
+
+    async function addFlatSession(runtime: Awaited<ReturnType<typeof claimedRuntime>>, nativeId: string) {
+      const id = `flat-claude-${nativeId}`;
+      await runtime.upsertActor({ id, kind: "session", displayName: id, handle: id, labels: ["session"], metadata: { cardless: true, flatDispatch: true } });
+      await runtime.upsertEndpoint({
+        id: `endpoint.${id}.node-1.tmux`,
+        agentId: id,
+        nodeId: "node-1",
+        harness: "claude",
+        transport: "tmux",
+        state: "idle",
+        cwd: "/Users/you/dev/openscout",
+        projectRoot: "/Users/you/dev/openscout",
+        sessionId: id,
+        metadata: { cardless: true, flatDispatch: true, externalSessionId: nativeId, nativeSessionId: nativeId },
+      });
+    }
+
+    function routerFor(
+      runtime: Awaited<ReturnType<typeof claimedRuntime>>,
+      wake: NonNullable<ConstructorParameters<typeof BrokerDeliveryRouter>[0]["wakeExactHarnessSession"]>,
+    ) {
+      return new BrokerDeliveryRouter({
+        runtimeSnapshot: () => runtime.snapshot(),
+        nodeId: "node-1",
+        isInactiveLocalAgent: () => false,
+        wakeExactHarnessSession: wake,
+      });
+    }
+
+    const target = { kind: "session_id" as const, sessionId: sourceId, harness: "claude" as const };
+
+    test("a copy forks the session instead of going to the shared agent", async () => {
+      const runtime = await claimedRuntime();
+      const result = await routerFor(runtime, async (input) => {
+        expect(input.forkIfLive).toBe(true);
+        await addFlatSession(runtime, forkId);
+        return { ok: true, forkedSession: { sourceSessionId: sourceId, sessionId: forkId } };
+      }).resolveWithImplicitProjectAgent({ target: { ...target, forkIfLive: true } }, { reason: "copy" });
+      expect(result).toMatchObject({ kind: "resolved_session", sessionFork: { sourceSessionId: sourceId, sessionId: forkId } });
+    });
+
+    test("a plain reply reaches the session itself once it is woken", async () => {
+      const runtime = await claimedRuntime();
+      const result = await routerFor(runtime, async () => {
+        await addFlatSession(runtime, sourceId);
+        return { ok: true };
+      }).resolveWithImplicitProjectAgent({ target }, { reason: "reply" });
+      expect(result).toMatchObject({ kind: "resolved_session", session: { actorId: `flat-claude-${sourceId}` } });
+    });
+
+    test("a refusal says why the session cannot be reached", async () => {
+      const runtime = await claimedRuntime();
+      const result = await routerFor(runtime, async () => ({ ok: false, reason: "session_live_unbound", detail: "already running" }))
+        .resolveWithImplicitProjectAgent({ target }, { reason: "reply" });
+      expect(result).toMatchObject({ kind: "unknown", sessionWakeReason: "session_live_unbound" });
+    });
+
+    test("with no transcript here the channel registration still answers", async () => {
+      const runtime = await claimedRuntime();
+      const result = await routerFor(runtime, async () => ({ ok: false, reason: "session_unknown", detail: "not here" }))
+        .resolveWithImplicitProjectAgent({ target }, { reason: "reply" });
+      expect(result).toMatchObject({ kind: "resolved", agent: { id: "shared.node" } });
+    });
+
+    test("another host's channel and asks to the agent never wake a local session", async () => {
+      const never = async () => { throw new Error("must not wake"); };
+      const remote = await claimedRuntime("node-2");
+      expect((await routerFor(remote, never).resolveWithImplicitProjectAgent({ target }, { reason: "reply" })).kind).toBe("resolved");
+      const local = await claimedRuntime();
+      expect(await routerFor(local, never).resolveWithImplicitProjectAgent({ target: { kind: "agent_id", agentId: "shared.node" } }, { reason: "ask" }))
+        .toMatchObject({ kind: "resolved", agent: { id: "shared.node" } });
+    });
+  });
+
   test("exact session wake without opt-in does not ask for a fork, and refusals keep their code", async () => {
     const runtime = createInMemoryControlRuntime({}, { localNodeId: "node-1" });
     const wakeInputs: Array<{ forkIfLive?: boolean }> = [];
