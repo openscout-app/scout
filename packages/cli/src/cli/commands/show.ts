@@ -16,7 +16,13 @@ type ShowResult = {
 
 const USAGE = [
   "Usage: scout show <path> [more-paths...] [--title <text>] [--caption <text>] [--question <text>]... [--audience pair|review|social]",
-  "Publish workspace files or a brief folder (SHOW.md / README.md + linked visuals/receipts) to a clickable Scout discussion URL. Never show secrets.",
+  "Publish workspace files, architecture diagrams (*.arc.json), studies, or a brief folder to a clickable Scout Show URL. Never show secrets.",
+  "",
+  "Conventions:",
+  "  - *.arc.json with nodeData.<id>.source.path enables live diff badges and click-to-slice code diffs.",
+  "  - Paired <stem>-before.png / <stem>-after.png (or before.png / after.png) enable Before / After wipe.",
+  "  - Untracked .openscout/view.json curates focus, tools, pin, hide, pairs, spots, and slices.",
+  "  - Live agent guide: GET http://127.0.0.1:43120/show/agent.md (or /api/view/guide).",
 ].join("\n");
 
 function parseShowArgs(args: string[]): {

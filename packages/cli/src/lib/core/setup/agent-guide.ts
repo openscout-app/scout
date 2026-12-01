@@ -18,6 +18,7 @@ export const SCOUT_BLOCK_BODY = [
   "- An ask creates a task; use `--fyi` only for news. Answer with `scout reply --ref <task>`; `--progress` keeps it open. A harness final is already an answer: do not reply twice.",
   "- Another machine: `scout ask --on <host> --project <path on that host> --harness <claude|codex>`; `scout hosts` lists machines and their projects. Don't ssh in to launch agents.",
   "- Check what is waiting or running across every machine in one read: `scout radar --all-hosts` (MCP `sessions_radar` with `allHosts: true`).",
+  "- Show visual work, architecture diagrams (`*.arc.json` with `nodeData.<id>.source.path`), or paired before/after captures: `scout show <path...>` (MCP `show`); live guide at `GET http://127.0.0.1:43120/show/agent.md`.",
   "- Syntax: `scout ask --help`, `scout help --detail`. Added by `scout setup agents-md`; `scout setup agents-md --remove` takes it out.",
 ].join("\n");
 
