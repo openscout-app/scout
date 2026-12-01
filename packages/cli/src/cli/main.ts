@@ -52,10 +52,15 @@ try {
     }
     const selected = applyOpenScoutInstanceEnvironment(process.env);
     assertOpenScoutInstanceIsolation("scout");
-    rememberScoutExtensionSelection(captureScoutExtensionSelection({ layout: selected.layout, env: process.env, home: homedir(), uid: process.getuid?.() ?? -1, cwd: process.cwd() }));
-    const help = preflightLifecycle(process.argv.slice(2));
-    if (help !== null) console.log(help);
-    else await import("./main-dispatch.ts");
+    if (process.argv[2] === "hook" && process.argv[3] === "ingest") {
+      const { runFastHookIngest } = await import("./commands/hook.ts");
+      await runFastHookIngest(process.argv.slice(3));
+    } else {
+      rememberScoutExtensionSelection(captureScoutExtensionSelection({ layout: selected.layout, env: process.env, home: homedir(), uid: process.getuid?.() ?? -1, cwd: process.cwd() }));
+      const help = preflightLifecycle(process.argv.slice(2));
+      if (help !== null) console.log(help);
+      else await import("./main-dispatch.ts");
+    }
   }
 } catch (error) {
   if (error instanceof ScoutCommandUnavailableError) {

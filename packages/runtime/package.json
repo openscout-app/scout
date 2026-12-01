@@ -271,6 +271,12 @@
       "import": "./dist/hub/index.js",
       "default": "./dist/hub/index.js"
     },
+    "./session-hub": {
+      "bun": "./src/session-hub/index.ts",
+      "types": "./dist/session-hub/index.d.ts",
+      "import": "./dist/session-hub/index.js",
+      "default": "./dist/session-hub/index.js"
+    },
     "./support-paths": {
       "bun": "./src/support-paths.ts",
       "types": "./dist/support-paths.d.ts",

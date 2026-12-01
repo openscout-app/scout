@@ -20,7 +20,9 @@ export function shouldEnsureBrokerUptodateForCommand(command: string | null, arg
   if (command === "settings" || command === "home") return false;
   // Worktree GC only reads the broker to protect running sessions.
   if (command === "worktree") return false;
-  return command !== "chat" && command !== "status" && command !== "report" && command !== "feedback" && command !== "mcp" && command !== "statusline" && command !== "permission-hook" && command !== "search";
+  // Session Hub enrollment, hooks install, and status only touch local config/sockets.
+  if (command === "hub" && (!args[0] || args[0] === "status" || args[0] === "join" || args[0] === "leave" || args[0] === "hooks")) return false;
+  return command !== "chat" && command !== "status" && command !== "report" && command !== "feedback" && command !== "mcp" && command !== "statusline" && command !== "permission-hook" && command !== "hook" && command !== "search";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
