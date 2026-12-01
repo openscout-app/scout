@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CLAUDE_TOKEN_KEY, SECRET_COMMAND_ENV, withClaudeCredential } from "./claude-credential.js";
+import { CLAUDE_TOKEN_KEY, SECRET_COMMAND_ENV, claudeCredentialShellDirectives, withClaudeCredential } from "./claude-credential.js";
 import { redactSecrets } from "./secret-redaction.js";
 
 const directories: string[] = [];
@@ -79,5 +79,48 @@ describe("withClaudeCredential", () => {
     expect(await withClaudeCredential(off)).toBe(off);
     const bare = { NODE_ENV: "test" };
     expect(await withClaudeCredential(bare)).toBe(bare);
+  });
+});
+
+describe("claudeCredentialShellDirectives", () => {
+  async function run(lines: string[], env: Record<string, string> = {}): Promise<string> {
+    const script = ["set -uo pipefail", ...lines, `printf '%s|%s' "\${${CLAUDE_TOKEN_KEY}:-none}" "\${scout_claude_token:-unset}"`].join("\n");
+    const shell = Bun.spawn(["bash", "-c", script], { env: { PATH: "/usr/bin:/bin", ...env } });
+    const output = await new Response(shell.stdout).text();
+    expect(await shell.exited).toBe(0);
+    return output;
+  }
+
+  test("the launch shell reads the token, and the lines never hold it", async () => {
+    const lines = await claudeCredentialShellDirectives({ [SECRET_COMMAND_ENV]: fakeSecret("echo fake-claude-token-shell").command });
+    expect(lines.join("\n")).not.toContain("fake-claude-token-shell");
+    expect(await run(lines)).toBe("fake-claude-token-shell|unset");
+  });
+
+  test("quotes the command and leaves a pane that chose its sign-in alone", async () => {
+    const directory = join(mkdtempSync(join(tmpdir(), "claude credential's-")));
+    directories.push(directory);
+    const command = join(directory, "secret");
+    writeFileSync(command, "#!/bin/sh\necho fake-claude-token-quoted\n");
+    chmodSync(command, 0o755);
+    const lines = await claudeCredentialShellDirectives({ [SECRET_COMMAND_ENV]: command });
+    expect(await run(lines)).toBe("fake-claude-token-quoted|unset");
+    expect(await run(lines, { ANTHROPIC_API_KEY: "chosen" })).toBe("none|unset");
+    expect(await run(lines, { [CLAUDE_TOKEN_KEY]: "mine" })).toBe("mine|unset");
+  });
+
+  test("a token that goes away before launch leaves the stored login", async () => {
+    const secret = fakeSecret('[ -e "$0.gone" ] && exit 1\necho fake-claude-token-gone');
+    const lines = await claudeCredentialShellDirectives({ [SECRET_COMMAND_ENV]: secret.command });
+    writeFileSync(`${secret.command}.gone`, "");
+    expect(await run(lines)).toBe("none|unset");
+  });
+
+  test.each([
+    ["no stored token", { [SECRET_COMMAND_ENV]: "/nonexistent/secret" }],
+    ["the lookup turned off", { [SECRET_COMMAND_ENV]: "" }],
+    ["a chosen sign-in", { ANTHROPIC_API_KEY: "chosen", [SECRET_COMMAND_ENV]: "/bin/echo" }],
+  ])("adds nothing with %s", async (_name, env) => {
+    expect(await claudeCredentialShellDirectives(env as Record<string, string>)).toEqual([]);
   });
 });

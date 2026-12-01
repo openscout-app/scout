@@ -9,7 +9,8 @@
  * opt-in: with no entry, a run starts on the stored login as before.
  *
  * The value goes only into the child's environment. It never enters argv, logs
- * or records, and it is registered for redaction.
+ * or records, and it is registered for redaction. A terminal launch reads the
+ * value in its own shell, so no launch file holds it either.
  */
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
@@ -113,9 +114,47 @@ export async function withClaudeCredential<T extends Env>(
   env: T,
   options: { timeoutMs?: number; cacheMs?: number } = {},
 ): Promise<T> {
-  if (CHOSEN_SIGN_IN.some((name) => env[name]?.trim())) return env;
+  const token = await storedClaudeToken(env, options);
+  return token ? { ...env, [CLAUDE_TOKEN_KEY]: token } : env;
+}
+
+/**
+ * Shell lines that make an interactive Claude launch use the stored token. The
+ * launch shell reads the token itself, and only when its own environment does
+ * not choose a sign-in. Empty when no token can be read now, so a launch never
+ * waits on a missing or stuck lookup.
+ */
+export async function claudeCredentialShellDirectives(
+  env: Env = process.env,
+  options: { timeoutMs?: number; cacheMs?: number } = {},
+): Promise<string[]> {
+  if (!await storedClaudeToken(env, options)) return [];
+  const chosen = CHOSEN_SIGN_IN.map((name) => `\${${name}:-}`).join("");
+  const commands = secretCommands(env).map(shellQuote).join(" ");
+  return [
+    `if [ -z "${chosen}" ]; then`,
+    `  for scout_secret in ${commands}; do`,
+    `    scout_claude_token="$("$scout_secret" get ${CLAUDE_TOKEN_KEY} </dev/null 2>/dev/null)" || scout_claude_token=""`,
+    `    case "$scout_claude_token" in ""|*[[:space:]]*) continue ;; esac`,
+    `    export ${CLAUDE_TOKEN_KEY}="$scout_claude_token"`,
+    "    break",
+    "  done",
+    "  unset scout_secret scout_claude_token",
+    "fi",
+  ];
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+async function storedClaudeToken(
+  env: Env,
+  options: { timeoutMs?: number; cacheMs?: number },
+): Promise<string | null> {
+  if (CHOSEN_SIGN_IN.some((name) => env[name]?.trim())) return null;
   const commands = secretCommands(env);
-  if (commands.length === 0) return env;
+  if (commands.length === 0) return null;
   const key = commands.join("\n");
   let entry = cache.get(key);
   if (!entry || entry.until <= Date.now()) {
@@ -125,6 +164,5 @@ export async function withClaudeCredential<T extends Env>(
     };
     cache.set(key, entry);
   }
-  const token = await entry.value;
-  return token ? { ...env, [CLAUDE_TOKEN_KEY]: token } : env;
+  return entry.value;
 }

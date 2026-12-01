@@ -24,6 +24,9 @@ after a minute, so a replaced token needs no restart.
 
 Scout does not look it up when the run already sets a Claude credential, a base
 URL, a cloud provider, or `CLAUDE_CONFIG_DIR`. Set `OPENSCOUT_SECRET_BIN` to
-another command's path, or to an empty value to turn the lookup off. Interactive
-terminals are not changed.
+another command's path, or to an empty value to turn the lookup off.
+
+Claude sessions that the runtime opens in tmux use the token too. Their launch
+shell reads it from `secret`, so the launch file never holds it. Terminals that
+a person opens are not changed.
 [claude-credential.ts](../../claude-credential.ts) is the implementation.

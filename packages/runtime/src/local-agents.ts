@@ -9,6 +9,7 @@ import { isA2AHttpEndpoint } from "./a2a-http-endpoint.js";
 import { hasManagedPermissionContext, type ManagedPermissionPrompt } from "./managed-permission.js";
 import { parseTmuxPermission, tmuxPermissionPrompt, waitForTmuxPermission } from "./tmux-permission.js";
 import { SUPPORTED_LOCAL_AGENT_HARNESSES } from "./local-agent-harnesses.js";
+import { claudeCredentialShellDirectives } from "@openscout/agent-sessions/claude-credential";
 import { boundedLogPipeCommand } from "@openscout/agent-sessions/local/bounded-log";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -5091,6 +5092,10 @@ async function ensureLocalAgentOnlineOnce(agentName: string, record: LocalAgentR
         graceMs: resolveRelayAgentOrphanGraceMs(),
       }),
       bootstrapLine,
+      // After the watchdog, so only Claude's own environment carries the token.
+      ...(normalizeLocalAgentHarness(normalizedRecord.harness) === "claude"
+        ? await claudeCredentialShellDirectives(process.env)
+        : []),
       buildLocalAgentLaunchCommand(agentName, normalizedRecord, projectPath, promptFile, workerScript),
     ].filter(Boolean).join("\n") + "\n",
   );
