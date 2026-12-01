@@ -1,4 +1,5 @@
 import { ARRANGE_WINDOWS_MAX, WINDOW_SLOTS } from "../broker-host-agent-computer.js";
+import { Area, AreaGrid, fillParts, LayoutError, parseGrid, parseSlot, type Grid, type Part } from "./window-layout.js";
 import { requestComputerRuntime, type ComputerRuntimeRequest } from "./runtime-route.js";
 
 // `scout wm` and the scout_wm_* tools. Windows are known by their number, app
@@ -16,9 +17,18 @@ export type WindowMove = {
   /** moved, limited (the app kept another size or place), refused, gone or moved-since */
   status: string;
   from?: WindowBounds; to?: WindowBounds; now?: WindowBounds;
+  /** stage only: false when the window would not come forward */
+  raised?: boolean;
 };
-export type WindowArrangement = { status: string; moved: number; windows: WindowMove[]; leftOut?: number };
+export type WindowArrangement = { status: string; moved: number; windows: WindowMove[]; leftOut?: number; covering?: Array<{ windowId: number; app: string }> };
 export type ArrangeOptions = { region?: WindowSlot; display?: number };
+
+/**
+ * One window of a stage: a query, a window number or a window, and where it
+ * goes: a slot (`left`, `3`, `1-5`, `r1c3`, `3x2:6`) or a part of the display.
+ */
+export type StageEntry = { window: string | number | ManagedWindow; at?: string | Part };
+export type StageOptions = { grid?: string | Grid; display?: number; raise?: boolean };
 
 export class WindowManagerError extends Error {
   constructor(message: string, readonly code: string) { super(message); }
@@ -29,8 +39,14 @@ export interface ScoutWindowManager {
   desktop(): Promise<Desktop>;
   /** The named windows share the region (the whole display when left out), each on its own display unless one is named. */
   arrange(windowIds: number[], options?: ArrangeOptions): Promise<WindowArrangement>;
-  /** One window into a slot: the front one that matches, or the front window of all without a query. */
-  place(query: string | undefined, slot: WindowSlot, display?: number): Promise<WindowArrangement>;
+  /** The whole display, to cut into parts: `screen.left(0.6).rows(2)`, `grid(3, 2).row(1).slot(3)`. */
+  readonly screen: Area;
+  grid(columns: number, rows: number): AreaGrid;
+  windows(query?: string): Promise<ManagedWindow[]>;
+  /** Several windows, each in its own part, brought forward together. One undo takes them all back. */
+  stage(entries: ReadonlyArray<StageEntry | string | readonly [StageEntry["window"], StageEntry["at"]?]>, options?: StageOptions): Promise<WindowArrangement>;
+  /** One window into a slot: the front one that matches, or the front window of all without a query. Nothing is raised. */
+  place(query: string | undefined, slot: string | Part, display?: number): Promise<WindowArrangement>;
   /** Every window that matches, or every window, in a grid. At most 16; `leftOut` counts the rest. */
   distribute(query?: string, options?: ArrangeOptions): Promise<WindowArrangement>;
   undo(): Promise<WindowArrangement>;
@@ -69,6 +85,7 @@ export function createScoutWindowManager(request: ComputerRuntimeRequest = reque
     status: String(fields.status ?? ""),
     moved: Number(fields.moved ?? 0),
     windows: Array.isArray(fields.windows) ? fields.windows as WindowMove[] : [],
+    ...(Array.isArray(fields.covering) ? { covering: fields.covering as Array<{ windowId: number; app: string }> } : {}),
   });
 
   async function desktop(): Promise<Desktop> {
@@ -92,12 +109,58 @@ export function createScoutWindowManager(request: ComputerRuntimeRequest = reque
     return arrangement(await call("POST", "/wm/arrange", { windowIds, ...options }));
   }
 
+  function layout<T>(run: () => T): T {
+    try { return run(); } catch (error) {
+      throw error instanceof LayoutError ? new WindowManagerError(error.message, "invalid_params") : error;
+    }
+  }
+
+  const stage: ScoutWindowManager["stage"] = async (entries, options = {}) => {
+    if (!entries.length || entries.length > ARRANGE_WINDOWS_MAX) throw new WindowManagerError(`A stage has 1 to ${ARRANGE_WINDOWS_MAX} windows.`, "invalid_params");
+    const asked = entries.map((entry): StageEntry =>
+      typeof entry === "string" ? { window: entry } : Array.isArray(entry) ? { window: entry[0], at: entry[1] } : entry as StageEntry);
+    const grid = typeof options.grid === "string" ? parseGrid(options.grid) : options.grid;
+    if (options.grid !== undefined && !grid) throw new WindowManagerError("A grid is columns by rows, such as 3x2.", "invalid_params");
+    const given = asked.map(({ at }) => at === undefined ? undefined : typeof at === "string" ? layout(() => parseSlot(at, grid)) : at);
+    const { windows, displays } = await desktop();
+    const used = new Set<number>();
+    // Named twice, an app gives its next window: chrome=left chrome=right.
+    const chosen = asked.map(({ window }) => {
+      const matches = typeof window === "object" ? windows.filter((each) => each.windowId === window.windowId) : matchWindows(windows, String(window));
+      const match = matches.find((each) => !used.has(each.windowId));
+      if (!match) {
+        const name = typeof window === "object" ? `#${window.windowId}` : `"${window}"`;
+        throw new WindowManagerError(`${matches.length ? "There is no other window that matches" : "No window matches"} ${name}. Windows are matched by number, app name or bundle id.`, "target_not_found");
+      }
+      used.add(match.windowId);
+      return match;
+    });
+    const visible = displays.find((each) => each.display === (options.display ?? chosen[0]!.display))?.visible;
+    const parts = layout(() => fillParts(given, grid, !!visible && visible.height > visible.width));
+    return arrangement(await call("POST", "/wm/stage", {
+      placements: chosen.map(({ windowId }, at) => ({ windowId, x: parts[at]!.x, y: parts[at]!.y, w: parts[at]!.w, h: parts[at]!.h })),
+      ...(options.display === undefined ? {} : { display: options.display }),
+      ...(options.raise === undefined ? {} : { raise: options.raise }),
+    }));
+  };
+
   return {
+    screen: new Area(),
+    grid: (columns, rows) => layout(() => new Area().grid(columns, rows)),
     desktop,
+    async windows(query) {
+      const { windows } = await desktop();
+      return query === undefined ? windows : matchWindows(windows, query);
+    },
     arrange,
+    stage,
     async place(query, slot, display) {
+      const part = typeof slot === "string" ? layout(() => parseSlot(slot)) : slot;
       const [front] = await found(query);
-      return arrange([front!.windowId], { region: slot, ...(display === undefined ? {} : { display }) });
+      const where = display === undefined ? {} : { display };
+      return typeof slot === "string" && (WINDOW_SLOTS as readonly string[]).includes(slot)
+        ? arrange([front!.windowId], { region: slot as WindowSlot, ...where })
+        : stage([{ window: front!, at: part }], { raise: false, ...where });
     },
     async distribute(query, options = {}) {
       const matches = await found(query);
