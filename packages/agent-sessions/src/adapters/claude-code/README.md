@@ -23,7 +23,7 @@ prints it. Scout adds it to the run's environment only. It reads the entry again
 after a minute, so a replaced token needs no restart.
 
 Scout does not look it up when the run already sets a Claude credential, a base
-URL, a cloud provider, or `CLAUDE_CONFIG_DIR`. Set `OPENSCOUT_SECRET_BIN` to
+URL other than `https://api.anthropic.com`, a cloud provider, or `CLAUDE_CONFIG_DIR`. Set `OPENSCOUT_SECRET_BIN` to
 another command's path, or to an empty value to turn the lookup off.
 
 Claude sessions that the runtime opens in tmux use the token too. Their launch

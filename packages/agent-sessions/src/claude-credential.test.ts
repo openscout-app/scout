@@ -109,6 +109,21 @@ describe("claudeCredentialShellDirectives", () => {
     expect(await run(lines, { [CLAUDE_TOKEN_KEY]: "mine" })).toBe("mine|unset");
   });
 
+  test("Claude's own address is not a chosen sign-in, and any other address is", async () => {
+    const command = fakeSecret("echo fake-claude-token-address").command;
+    for (const address of ["https://api.anthropic.com", "https://api.anthropic.com/"]) {
+      const env = { ANTHROPIC_BASE_URL: address, [SECRET_COMMAND_ENV]: command };
+      expect((await withClaudeCredential(env) as Record<string, string>)[CLAUDE_TOKEN_KEY]).toBe("fake-claude-token-address");
+      const lines = await claudeCredentialShellDirectives(env);
+      expect(await run(lines, { ANTHROPIC_BASE_URL: address })).toBe("fake-claude-token-address|unset");
+      for (const other of ["https://proxy.example", "https://api.anthropic.com.example", "http://api.anthropic.com"]) {
+        expect(await run(lines, { ANTHROPIC_BASE_URL: other })).toBe("none|unset");
+        const chosen = { ANTHROPIC_BASE_URL: other, [SECRET_COMMAND_ENV]: command };
+        expect(await withClaudeCredential(chosen)).toBe(chosen);
+      }
+    }
+  });
+
   test("a token that goes away before launch leaves the stored login", async () => {
     const secret = fakeSecret('[ -e "$0.gone" ] && exit 1\necho fake-claude-token-gone');
     const lines = await claudeCredentialShellDirectives({ [SECRET_COMMAND_ENV]: secret.command });

@@ -40,6 +40,19 @@ const CHOSEN_SIGN_IN = [
   "CLAUDE_CONFIG_DIR",
 ] as const;
 
+/**
+ * Claude's own address. A Claude desktop session puts it in its environment, and
+ * a runtime or tmux server started from there passes it on. It chooses nothing.
+ */
+const DEFAULT_BASE_URL = /^https:\/\/api\.anthropic\.com\/?$/;
+
+function choosesSignIn(env: Env): boolean {
+  return CHOSEN_SIGN_IN.some((name) => {
+    const value = env[name]?.trim();
+    return Boolean(value) && !(name === "ANTHROPIC_BASE_URL" && DEFAULT_BASE_URL.test(value!));
+  });
+}
+
 const TOKEN = /^[\x21-\x7e]{8,4096}$/;
 const OUTPUT_LIMIT = 8_192;
 const CACHE_MS = 60_000;
@@ -129,9 +142,11 @@ export async function claudeCredentialShellDirectives(
   options: { timeoutMs?: number; cacheMs?: number } = {},
 ): Promise<string[]> {
   if (!await storedClaudeToken(env, options)) return [];
-  const chosen = CHOSEN_SIGN_IN.map((name) => `\${${name}:-}`).join("");
+  const chosen = CHOSEN_SIGN_IN.map((name) => `\${${name === "ANTHROPIC_BASE_URL" ? "scout_base_url" : name}:-}`).join("");
   const commands = secretCommands(env).map(shellQuote).join(" ");
   return [
+    'scout_base_url="${ANTHROPIC_BASE_URL:-}"',
+    'case "$scout_base_url" in https://api.anthropic.com|https://api.anthropic.com/) scout_base_url="" ;; esac',
     `if [ -z "${chosen}" ]; then`,
     `  for scout_secret in ${commands}; do`,
     `    scout_claude_token="$("$scout_secret" get ${CLAUDE_TOKEN_KEY} </dev/null 2>/dev/null)" || scout_claude_token=""`,
@@ -141,6 +156,7 @@ export async function claudeCredentialShellDirectives(
     "  done",
     "  unset scout_secret scout_claude_token",
     "fi",
+    "unset scout_base_url",
   ];
 }
 
@@ -152,7 +168,7 @@ async function storedClaudeToken(
   env: Env,
   options: { timeoutMs?: number; cacheMs?: number },
 ): Promise<string | null> {
-  if (CHOSEN_SIGN_IN.some((name) => env[name]?.trim())) return null;
+  if (choosesSignIn(env)) return null;
   const commands = secretCommands(env);
   if (commands.length === 0) return null;
   const key = commands.join("\n");
