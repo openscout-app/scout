@@ -84,7 +84,7 @@ function withRules(
   context?: PermissionSignalContext,
   project?: string,
 ): PermissionSupervisorVerdict {
-  const decided = ruleVerdict(policy, resolved, call, root, offered, judge);
+  const decided = ruleVerdict(policy, resolved, call, root, offered, judge, project ?? root);
   if (!context || !call) return decided;
   const signalCall = { tool: call.tool, command: call.command ?? null, path: call.path ?? null, url: call.url ?? null, project: project ?? root, cwd: root };
   let verdict = decided;
@@ -117,13 +117,14 @@ function ruleVerdict(
   root: string,
   offered: { once: boolean; deny: boolean },
   judge: (grant: Grant) => PermissionSupervisorVerdict,
+  sourceProject: string,
 ): PermissionSupervisorVerdict {
   // Only an explicit `defaultMode: "auto"` judges calls outside every grant,
   // and never with `/`, the home folder or a folder above it as the project.
   const outside = resolved.level === "ask" && resolved.source === "default" && policy.defaultMode === "auto" && autoProjectRoot(root);
   const grant: Grant = outside ? { ...resolved, level: "workspace" } : resolved;
   const mode: PermissionMode = grant.level === "ask" ? "default" : "auto";
-  const match = call ? matchPermissionRules(continuationPermissionScopes(policy, resolved.source, mode), { ...call, root }) : null;
+  const match = call ? matchPermissionRules(continuationPermissionScopes(policy, resolved.source, mode, withinProject(sourceProject, root) ? sourceProject : undefined), { ...call, root }) : null;
   const named = match
     ? { rule: match.rule, list: match.list, ruleScope: match.scope, ...(match.overrides ? { overrides: match.overrides } : {}) }
     : null;

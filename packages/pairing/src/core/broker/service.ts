@@ -4079,6 +4079,17 @@ export async function readScoutChatQuestionHistory(baseUrl: string, channelId: s
   return pages.flat();
 }
 
+export function readPermissionHistory(input: { id?: string; after?: string } = {}) {
+  const params = new URLSearchParams();
+  if (input.id) params.set("id", input.id);
+  if (input.after) params.set("after", input.after);
+  return brokerReadJson(resolveScoutBrokerUrl(), "/v1/permissions/history?" + params);
+}
+
+export function savePermissionHistoryRule(input: { id: string; project: string; rule: string; version: string }) {
+  return brokerPostJson(resolveScoutBrokerUrl(), "/v1/permissions/history/rule", input);
+}
+
 export async function decideScoutPermission(input: { requestId: string; version: string; decision: "once" | "project" | "deny"; via?: "ios" | "mac-companion" | "web" | "cli"; baseUrl?: string }): Promise<void> {
   const { baseUrl: givenBaseUrl, ...body } = input;
   const baseUrl = givenBaseUrl ?? (await loadScoutBrokerContext())?.baseUrl;

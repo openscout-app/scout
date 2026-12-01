@@ -1,3 +1,5 @@
+import { decideNativeToolSupervisor } from "./permission-supervisor.js";
+import { permissionHistory, saveHistoricalRule } from "./continuation/permission-history.js";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -169,4 +171,58 @@ describe("rule writes and the dry run", () => {
     writeFileSync(policy, "{ not json");
     expect(() => appendPermissionRule({ list: "ask", rule: "Bash(curl:*)" }, policy, audit)).toThrow("not valid JSON");
   });
+});
+
+test("review a past decision and save only a verified project rule for future calls", () => {
+  const { audit, policy } = scratch();
+  const files = { auditPath: audit, policyPath: policy };
+  appendContinuationAudit(line({ requestId: "previous", decision: "answered", answer: "deny", choices: ["once", "deny"] }), audit);
+  const original = readFileSync(audit, "utf8");
+  const lookup = () => undefined;
+  const row = permissionHistory(files, lookup).requests[0]!;
+  expect(row).toMatchObject({ answer: "deny", rules: ["Bash(bun test)"], choices: [{ value: "once", label: "Allow once" }, { value: "deny", label: "Deny" }] });
+  const rule = { id: row.id, version: row.version!, project, rule: row.rules[0]! };
+  for (const mismatch of [{ project: "/other/project" }, { version: "changed" }, { rule: "Bash" }]) {
+    expect(() => saveHistoricalRule({ ...rule, ...mismatch }, files, lookup)).toThrow();
+  }
+  expect(saveHistoricalRule(rule, files, lookup)).toEqual({ added: true });
+  expect(saveHistoricalRule(rule, files, lookup)).toEqual({ added: false });
+  expect(permissionHistory(files, lookup, row.id).requests[0]).toMatchObject({ answer: "deny", savedRules: ["Bash(bun test)"] });
+  expect(dryRunPermissionRule({ list: "allow", rule: rule.rule, project }, loadContinuationPolicy(policy), audit).matches[0]?.wouldBe).toBe("allow");
+  const policyAfter = loadContinuationPolicy(policy);
+  expect(policyAfter.grants).toEqual([]);
+  const future = { projectRoot: project, toolName: "Bash", toolInput: { command: "bun test" } };
+  expect(decideNativeToolSupervisor(future, policyAfter)).toMatchObject({ act: "continue", rule: "Bash(bun test)" });
+  expect(decideNativeToolSupervisor({ ...future, projectRoot: "/work/elsewhere" }, policyAfter).act).toBe("notify");
+  expect(decideNativeToolSupervisor({ ...future, projectRoot: "/work/elsewhere", cwd: project }, policyAfter).act).toBe("notify");
+  expect(decideNativeToolSupervisor({ ...future, cwd: "/work/elsewhere" }, policyAfter).act).toBe("notify");
+  expect(decideNativeToolSupervisor({ ...future, toolInput: { command: "bun run other" } }, policyAfter).act).toBe("notify");
+  expect(readFileSync(audit, "utf8")).toBe(original);
+});
+
+test("history excludes live asks and never promotes redactions, truncation or wildcard text as an exact rule", () => {
+  const { audit, policy } = scratch();
+  const files = { auditPath: audit, policyPath: policy };
+  for (const [i, command] of ["cat *", "x".repeat(500), "git [redacted]", "git …"].entries()) {
+    appendContinuationAudit(line({ requestId: String(i), command, decision: "answered", answer: "once" }), audit);
+  }
+  appendContinuationAudit(line({ requestId: "live", decision: "asked", outcome: "asked" }), audit);
+  const rows = permissionHistory(files, () => undefined).requests;
+  expect(rows).toHaveLength(4);
+  expect(rows.every(row => !row.rules.length && !row.choices.length)).toBe(true);
+});
+
+test("history offers only rules the watcher can apply without overriding a protected action", () => {
+  const { audit, policy } = scratch();
+  const files = { auditPath: audit, policyPath: policy };
+  for (const command of ["cd app && bun test", "git push origin main", "cat .env", "sudo ls", "rm -rf ./dist", "bun test"]) {
+    appendContinuationAudit(line({ requestId: command, command, decision: "answered", answer: "deny" }), audit);
+  }
+  const history = permissionHistory(files, () => undefined);
+  expect(history.requests.filter(row => row.rules.length).map(row => row.title)).toEqual(["bun test"]);
+  const offered = history.requests.find(row => row.title === "bun test")!;
+  appendPermissionRule({ list: "allow", rule: "Bash(bun:*)", project, preserveGrant: true }, policy, audit);
+  expect(permissionHistory(files, () => undefined, offered.id).requests[0]?.rules).toEqual(["Bash(bun test)"]);
+  appendPermissionRule({ list: "ask", rule: "Bash(bun test)" }, policy, audit);
+  expect(() => saveHistoricalRule({ id: offered.id, project, rule: offered.rules[0]!, version: offered.version! }, files, () => undefined)).toThrow();
 });
