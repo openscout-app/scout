@@ -74,6 +74,22 @@ with that answer. Begin a new lease only if the work should continue.
 `scout_computer_stage_set` declares a flat color drape plus the windows that
 sit on it. Never write the desktop picture.
 
+## Arranging windows
+
+To arrange the operator's windows, use the window tools. They need no lease and
+ask the operator nothing.
+
+| Do | MCP | CLI |
+| --- | --- | --- |
+| List or find windows | `scout_wm_windows { query? }` | `scout wm list`, `scout wm search <query>`, `scout wm map` |
+| Move one window | `scout_wm_place { query?, slot }` | `scout wm place <query> [slot]`, `scout wm tile <slot>` |
+| Lay several out side by side | `scout_wm_distribute { query? \| windowIds?, region? }` | `scout wm distribute [query]` |
+| Put the last ones back | `scout_wm_undo` | `scout wm undo` |
+
+A window is named by its number, app name or bundle id. Titles are not read,
+and nothing is raised or focused. Protected apps and agents' own screens are
+left out. Do not use AppleScript or input events to move a window.
+
 ## Agent screen
 
 The agent screen is a private virtual display off in a corner of the

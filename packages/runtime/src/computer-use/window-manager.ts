@@ -1,0 +1,153 @@
+import { ARRANGE_WINDOWS_MAX, WINDOW_SLOTS } from "../broker-host-agent-computer.js";
+import { requestComputerRuntime, type ComputerRuntimeRequest } from "./runtime-route.js";
+
+// `scout wm` and the scout_wm_* tools. Windows are known by their number, app
+// name and bundle id: titles are something an app shows, and reading them
+// takes a lease.
+
+export { WINDOW_SLOTS };
+export type WindowSlot = (typeof WINDOW_SLOTS)[number];
+export type WindowBounds = { x: number; y: number; width: number; height: number };
+export type ManagedWindow = { windowId: number; pid: number; bundleId: string; app: string; display: number; bounds: WindowBounds };
+export type ManagedDisplay = { display: number; bounds: WindowBounds; visible: WindowBounds };
+export type Desktop = { windows: ManagedWindow[]; displays: ManagedDisplay[] };
+export type WindowMove = {
+  windowId: number; bundleId: string; app: string;
+  /** moved, limited (the app kept another size or place), refused, gone or moved-since */
+  status: string;
+  from?: WindowBounds; to?: WindowBounds; now?: WindowBounds;
+};
+export type WindowArrangement = { status: string; moved: number; windows: WindowMove[]; leftOut?: number };
+export type ArrangeOptions = { region?: WindowSlot; display?: number };
+
+export class WindowManagerError extends Error {
+  constructor(message: string, readonly code: string) { super(message); }
+}
+
+export interface ScoutWindowManager {
+  /** Ordinary windows on the operator's displays, front to back. */
+  desktop(): Promise<Desktop>;
+  /** The named windows share the region (the whole display when left out), each on its own display unless one is named. */
+  arrange(windowIds: number[], options?: ArrangeOptions): Promise<WindowArrangement>;
+  /** One window into a slot: the front one that matches, or the front window of all without a query. */
+  place(query: string | undefined, slot: WindowSlot, display?: number): Promise<WindowArrangement>;
+  /** Every window that matches, or every window, in a grid. At most 16; `leftOut` counts the rest. */
+  distribute(query?: string, options?: ArrangeOptions): Promise<WindowArrangement>;
+  undo(): Promise<WindowArrangement>;
+}
+
+/** Windows a person or agent named: a window number, else an app name or bundle id, whole before part. Front to back. */
+export function matchWindows(windows: readonly ManagedWindow[], query: string): ManagedWindow[] {
+  const wanted = query.trim().toLowerCase();
+  if (!wanted) return [];
+  if (/^\d+$/.test(wanted)) {
+    const byNumber = windows.filter((window) => window.windowId === Number(wanted));
+    if (byNumber.length) return byNumber;
+  }
+  const whole = windows.filter((window) => window.app.toLowerCase() === wanted || window.bundleId.toLowerCase() === wanted);
+  return whole.length ? whole : windows.filter((window) => window.app.toLowerCase().includes(wanted) || window.bundleId.toLowerCase().includes(wanted));
+}
+
+export function createScoutWindowManager(request: ComputerRuntimeRequest = requestComputerRuntime): ScoutWindowManager {
+  async function call(method: "GET" | "POST", path: string, body?: unknown): Promise<Record<string, unknown>> {
+    const answer = await request(method, path, body).catch(() => null);
+    if (!answer) {
+      throw new WindowManagerError(method === "GET"
+        ? "The Scout runtime did not answer."
+        : "The Scout runtime did not answer. Whether windows moved is unknown; check before retrying.", "runtime_unavailable");
+    }
+    const fields = answer.body && typeof answer.body === "object" && !Array.isArray(answer.body) ? answer.body as Record<string, unknown> : {};
+    if (answer.status === 200) return fields;
+    const code = typeof fields.error === "string" ? fields.error : `http_${answer.status}`;
+    if (code === "host_agent_unsupported" || answer.status === 404 && code !== "target_not_found") {
+      throw new WindowManagerError("This host's Scout runtime or Scout Computer does not arrange windows yet. Update both.", code);
+    }
+    throw new WindowManagerError(typeof fields.detail === "string" && fields.detail ? fields.detail : "The host refused the call.", code);
+  }
+
+  const arrangement = (fields: Record<string, unknown>): WindowArrangement => ({
+    status: String(fields.status ?? ""),
+    moved: Number(fields.moved ?? 0),
+    windows: Array.isArray(fields.windows) ? fields.windows as WindowMove[] : [],
+  });
+
+  async function desktop(): Promise<Desktop> {
+    const fields = await call("GET", "/wm/windows");
+    return {
+      windows: Array.isArray(fields.windows) ? fields.windows as ManagedWindow[] : [],
+      displays: Array.isArray(fields.displays) ? fields.displays as ManagedDisplay[] : [],
+    };
+  }
+
+  async function found(query: string | undefined): Promise<ManagedWindow[]> {
+    const { windows } = await desktop();
+    const matches = query === undefined ? windows : matchWindows(windows, query);
+    if (!matches.length) {
+      throw new WindowManagerError(query === undefined ? "There is no window to arrange." : `No window matches "${query}". Windows are matched by number, app name or bundle id.`, "target_not_found");
+    }
+    return matches;
+  }
+
+  async function arrange(windowIds: number[], options: ArrangeOptions = {}): Promise<WindowArrangement> {
+    return arrangement(await call("POST", "/wm/arrange", { windowIds, ...options }));
+  }
+
+  return {
+    desktop,
+    arrange,
+    async place(query, slot, display) {
+      const [front] = await found(query);
+      return arrange([front!.windowId], { region: slot, ...(display === undefined ? {} : { display }) });
+    },
+    async distribute(query, options = {}) {
+      const matches = await found(query);
+      const result = await arrange(matches.slice(0, ARRANGE_WINDOWS_MAX).map((window) => window.windowId), options);
+      return matches.length > ARRANGE_WINDOWS_MAX ? { ...result, leftOut: matches.length - ARRANGE_WINDOWS_MAX } : result;
+    },
+    async undo() {
+      return arrangement(await call("POST", "/wm/undo", {}));
+    },
+  };
+}
+
+/** One plain-text drawing of each display: every window's outline, its number at its corner, front windows on top. */
+export function drawDesktop(desktop: Desktop, columns = 72): string {
+  const line = (window: ManagedWindow, at: number) =>
+    `${String(at + 1).padStart(3)}  ${window.app.replace(/[\p{Cc}\p{Cf}]/gu, " ")}  #${window.windowId}  ${sizeText(window.bounds)}`;
+  return desktop.displays.map((display) => {
+    const windows = desktop.windows.filter((window) => window.display === display.display);
+    const { x, y, width, height } = display.bounds;
+    // A terminal cell is about twice as tall as it is wide.
+    const rows = Math.max(6, Math.min(48, Math.round((columns * height) / width / 2)));
+    const grid = Array.from({ length: rows }, () => Array<string>(columns).fill(" "));
+    const box = (bounds: WindowBounds, label: string) => {
+      const clamp = (value: number, max: number) => Math.max(0, Math.min(max - 1, value));
+      const x0 = clamp(Math.round(((bounds.x - x) / width) * columns), columns);
+      const x1 = clamp(Math.round(((bounds.x + bounds.width - x) / width) * columns) - 1, columns);
+      const y0 = clamp(Math.round(((bounds.y - y) / height) * rows), rows);
+      const y1 = clamp(Math.round(((bounds.y + bounds.height - y) / height) * rows) - 1, rows);
+      for (let row = y0; row <= y1; row += 1) {
+        for (let column = x0; column <= x1; column += 1) {
+          const side = column === x0 || column === x1;
+          const edge = row === y0 || row === y1;
+          grid[row]![column] = side && edge ? "+" : edge ? "-" : side ? "|" : " ";
+        }
+      }
+      [...label].forEach((char, at) => { if (x0 + 1 + at < x1) grid[y0]![x0 + 1 + at] = char; });
+    };
+    // Back to front, so a front window covers what is behind it.
+    [...windows].reverse().forEach((window, at) => box(window.bounds, String(windows.length - at)));
+    const border = "=".repeat(columns + 2);
+    return [
+      `display ${display.display}  ${sizeText(display.bounds)}`,
+      border,
+      ...grid.map((row) => `|${row.join("")}|`),
+      border,
+      ...windows.map(line),
+    ].join("\n");
+  }).join("\n\n");
+}
+
+export function sizeText(bounds: WindowBounds): string {
+  return `${Math.round(bounds.width)}x${Math.round(bounds.height)} at ${Math.round(bounds.x)},${Math.round(bounds.y)}`;
+}

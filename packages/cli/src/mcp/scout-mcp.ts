@@ -15,6 +15,7 @@ import { registerIntegrationTools } from "./integrations.ts";
 import { registerDiffTools } from "./diff-tools.ts";
 import { registerBrowserTools } from "./browser-tools.ts";
 import { registerComputerTools } from "./computer-tools.ts";
+import { registerWindowTools } from "./window-tools.ts";
 import { loadScoutMeshOverview, renderScoutMeshOverviewLines, type ScoutMeshMachine, type ScoutMeshOverview } from "../lib/core/mesh/overview.ts";
 import { loadCliCrewWhoAmISummary, resolveCliCrewRoleForAsk } from "../lib/core/crew/service.ts";
 import type { CrewRoleAskResolution } from "@openscout/runtime/crew";
@@ -3546,6 +3547,7 @@ export function createScoutMcpServer(options: {
   registerDiffTools(server, aliasBrokerRequest);
   registerBrowserTools(server);
   registerComputerTools(server);
+  registerWindowTools(server);
   registerSessionRenameTools(server, aliasBrokerRequest, env);
 
   registerChatListeningTools(server, (operation, body) => chatListeningRequest(
