@@ -668,7 +668,49 @@ const ALLOWANCE_OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze(
   "POST /allowances/show": { methods: ["allowances.show"], lease: "none", standalone: true, params: () => ({}), result: fields },
 });
 
-const ALL_OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({ ...OPERATIONS, ...ALLOWANCE_OPERATIONS });
+/** The places a window can go, and the parts of a display a group can share. */
+export const WINDOW_SLOTS = Object.freeze([
+  "left", "right", "top", "bottom", "maximize", "center",
+  "top-left", "top-right", "bottom-left", "bottom-right",
+  "left-third", "center-third", "right-third",
+] as const);
+/** Windows in one arrangement: the agent's own cap. */
+export const ARRANGE_WINDOWS_MAX = 16;
+
+// Arranging windows. The operator decided that this asks for nothing, so there
+// is no lease: which apps have windows and where, moving those windows, and
+// putting them back. No title and no content crosses these routes, nothing is
+// raised or focused, and the agent leaves out protected apps and agent screens.
+const WM_OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
+  "GET /wm/windows": {
+    methods: ["wm.list"], lease: "none", standalone: true,
+    params: () => ({}),
+    result: (result) => shaped(result, ["windows", "displays"]),
+  },
+  "POST /wm/arrange": {
+    methods: ["wm.arrange"], lease: "none", standalone: true, timeoutMs: 30_000,
+    params(input) {
+      const ids = input.windowIds;
+      if (!Array.isArray(ids) || !ids.length || ids.length > ARRANGE_WINDOWS_MAX || new Set(ids).size !== ids.length
+        || ids.some((id) => !Number.isInteger(id) || id < 1 || id > 4_294_967_295)) {
+        throw new InvalidInput(`windowIds is required: 1 to ${ARRANGE_WINDOWS_MAX} window numbers, each once.`);
+      }
+      const params: Record<string, string> = { windowIds: ids.join(",") };
+      put(params, "region", choice(input, "region", WINDOW_SLOTS));
+      put(params, "display", number(input, "display", { min: 0, max: 31, integer: true }));
+      return params;
+    },
+    result: (result) => shaped(result, ["windows"]),
+  },
+  // The agent calls it restore: on the agent, only the prompt's own Undo is an undo.
+  "POST /wm/undo": {
+    methods: ["wm.restore"], lease: "none", standalone: true, timeoutMs: 30_000,
+    params: () => ({}),
+    result: (result) => shaped(result, ["windows"]),
+  },
+});
+
+const ALL_OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({ ...OPERATIONS, ...ALLOWANCE_OPERATIONS, ...WM_OPERATIONS });
 
 const DRIVE_ROUTES = ["GET /capabilities", "GET /drive/status", "POST /drive/begin", "POST /drive/touch", "POST /drive/release"] as const;
 
@@ -1054,14 +1096,15 @@ export async function handleHostAgentComputerRoute(
   service?: HostAgentComputer,
 ): Promise<boolean> {
   if (!url.pathname.startsWith(`${HOST_AGENT_COMPUTER_PREFIX}/`)) return false;
-  const reads = request.method === "GET" && (url.pathname === "/v1/host-agent/computer/capabilities" || url.pathname === "/v1/host-agent/computer/drive/status" || url.pathname === "/v1/host-agent/computer/allowances");
+  const reads = request.method === "GET" && (url.pathname === "/v1/host-agent/computer/capabilities" || url.pathname === "/v1/host-agent/computer/drive/status" || url.pathname === "/v1/host-agent/computer/allowances" || url.pathname === "/v1/host-agent/computer/wm/windows");
   const allowances = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/allowances/remove" || url.pathname === "/v1/host-agent/computer/allowances/remove-all" || url.pathname === "/v1/host-agent/computer/allowances/show");
   const drives = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/drive/begin" || url.pathname === "/v1/host-agent/computer/drive/touch" || url.pathname === "/v1/host-agent/computer/drive/release");
   const observes = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/windows/order" || url.pathname === "/v1/host-agent/computer/windows/list" || url.pathname === "/v1/host-agent/computer/inspect" || url.pathname === "/v1/host-agent/computer/ocr" || url.pathname === "/v1/host-agent/computer/screenshot");
   const windows = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/activate" || url.pathname === "/v1/host-agent/computer/window/frame" || url.pathname === "/v1/host-agent/computer/window/set-frame");
   const acts = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/click" || url.pathname === "/v1/host-agent/computer/scroll" || url.pathname === "/v1/host-agent/computer/drag" || url.pathname === "/v1/host-agent/computer/key" || url.pathname === "/v1/host-agent/computer/text" || url.pathname === "/v1/host-agent/computer/press" || url.pathname === "/v1/host-agent/computer/set-value" || url.pathname === "/v1/host-agent/computer/launch");
   const screens = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/screen/open" || url.pathname === "/v1/host-agent/computer/screen/close" || url.pathname === "/v1/host-agent/computer/screen/status" || url.pathname === "/v1/host-agent/computer/screen/snapshot" || url.pathname === "/v1/host-agent/computer/screen/pip" || url.pathname === "/v1/host-agent/computer/screen/record/start" || url.pathname === "/v1/host-agent/computer/screen/record/stop" || url.pathname === "/v1/host-agent/computer/screen/place" || url.pathname === "/v1/host-agent/computer/screen/share" || url.pathname === "/v1/host-agent/computer/record/stop");
-  if (!(reads || allowances || drives || observes || windows || acts || screens)) return false;
+  const arranges = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/wm/arrange" || url.pathname === "/v1/host-agent/computer/wm/undo");
+  if (!(reads || allowances || drives || observes || windows || acts || screens || arranges)) return false;
 
   const context = request.transportContext;
   if (!context || (!["unix-socket", "loopback"].includes(context.transport) || context.guest || context.scoped || context.peer)

@@ -36,6 +36,7 @@ export type ScoutCommandName =
   | "diff"
   | "browser"
   | "computer"
+  | "wm"
   | "down"
   | "doctor"
   | "report"
@@ -156,6 +157,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./browser.ts")).runBrowserCommand;
     case "computer":
       return (await import("./computer.ts")).runComputerCommand;
+    case "wm":
+      return (await import("./wm.ts")).runWmCommand;
     case "down":
       return (await import("./down.ts")).runDownCommand;
     case "report":
