@@ -12,6 +12,10 @@ import type { AgentEndpoint } from "@openscout/protocol";
  * it invoked. The relay-registry copy is rebuilt from the registry on every
  * sync and so never kept that observation.
  *
+ * The model and effort Claude reported (`observedRuntime`) are part of the
+ * same observation and move with it. Without them a rebuilt copy shows the
+ * session with no model or effort until Scout next invokes it.
+ *
  * The observation is a fact about the tmux session, not about one endpoint, so
  * a relay-registry endpoint for the same tmux session on the same node may
  * carry it. Only the observed binding moves: provider aliases such as
@@ -25,6 +29,13 @@ export const RELAY_AGENT_REGISTRY_SOURCE = "relay-agent-registry";
 const OBSERVATION_EVIDENCE_SOURCE = "claude-session-record";
 const PROVIDER_ALIAS_KEYS = ["externalSessionId", "nativeSessionId", "threadId"] as const;
 
+/** The runtime Claude reported for the observed session, as the endpoint recorded it. */
+export type ObservedTmuxSessionRuntime = {
+  observedRuntime: Record<string, unknown>;
+  observedRuntimeAt: number;
+  observedRuntimeSource: string | null;
+};
+
 export type VerifiedTmuxSessionObservation = {
   endpointId: string;
   nodeId: string;
@@ -32,7 +43,10 @@ export type VerifiedTmuxSessionObservation = {
   sessionId: string;
   evidence: Record<string, unknown>;
   observedAt: number;
+  runtime: ObservedTmuxSessionRuntime | null;
 };
+
+const LEGACY_RUNTIME_KEYS = ["observedHarness", "observedModel", "observedReasoningEffort"] as const;
 
 function metadataString(metadata: AgentEndpoint["metadata"] | undefined, key: string): string | null {
   const value = metadata?.[key];
@@ -88,7 +102,30 @@ export function verifiedTmuxSessionObservation(endpoint: AgentEndpoint): Verifie
     : typeof metadata.observedRuntimeAt === "number" && Number.isFinite(metadata.observedRuntimeAt)
       ? metadata.observedRuntimeAt
       : 0;
-  return { endpointId: endpoint.id, nodeId: endpoint.nodeId, tmuxSession, sessionId, evidence, observedAt };
+  return {
+    endpointId: endpoint.id, nodeId: endpoint.nodeId, tmuxSession, sessionId, evidence, observedAt,
+    runtime: observedRuntimeForSession(metadata, observedAt),
+  };
+}
+
+/**
+ * The endpoint's recorded runtime, when it describes the observed session: it
+ * was recorded with that observation or after it. A runtime recorded before
+ * the observation may belong to an earlier Claude in the same tmux session.
+ */
+function observedRuntimeForSession(
+  metadata: Record<string, unknown>,
+  observedAt: number,
+): ObservedTmuxSessionRuntime | null {
+  const observedRuntime = recordValue(metadata.observedRuntime);
+  const runtimeAt = metadata.observedRuntimeAt;
+  if (!observedRuntime || typeof runtimeAt !== "number" || !Number.isFinite(runtimeAt)) return null;
+  if (runtimeAt < observedAt) return null;
+  return {
+    observedRuntime: { ...observedRuntime },
+    observedRuntimeAt: runtimeAt,
+    observedRuntimeSource: metadataString(metadata, "observedRuntimeSource"),
+  };
 }
 
 function observationKey(nodeId: string, tmuxSession: string): string {
@@ -140,7 +177,34 @@ export function withObservedTmuxSession(
     if (alias && alias !== observation.sessionId) patch[key] = null;
   }
   if (metadata.pendingExternalSession === true) patch.pendingExternalSession = false;
+  Object.assign(patch, runtimePatch(metadata, observation));
   return { ...target, metadata: { ...metadata, ...patch } };
+}
+
+/**
+ * The runtime fields a relay copy takes with an observation. The observed
+ * runtime replaces the copy's own. Without one, a runtime the copy recorded
+ * before this observation is cleared: it may describe an earlier Claude. A
+ * runtime it recorded later is kept.
+ */
+function runtimePatch(
+  metadata: Record<string, unknown>,
+  observation: VerifiedTmuxSessionObservation,
+): Record<string, unknown> {
+  if (observation.runtime) {
+    const patch: Record<string, unknown> = {
+      observedRuntime: { ...observation.runtime.observedRuntime },
+      observedRuntimeAt: observation.runtime.observedRuntimeAt,
+      observedRuntimeSource: observation.runtime.observedRuntimeSource,
+    };
+    for (const key of LEGACY_RUNTIME_KEYS) patch[key] = null;
+    return patch;
+  }
+  const ownAt = metadata.observedRuntimeAt;
+  if (typeof ownAt === "number" && Number.isFinite(ownAt) && ownAt >= observation.observedAt) return {};
+  const patch: Record<string, unknown> = { observedRuntime: null, observedRuntimeAt: null, observedRuntimeSource: null };
+  for (const key of LEGACY_RUNTIME_KEYS) patch[key] = null;
+  return patch;
 }
 
 /**

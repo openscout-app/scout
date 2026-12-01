@@ -309,3 +309,69 @@ describe("relay observation boundaries", () => {
     expect(clientTmuxHarnessSessionId(relay, updated!)).toBe(RESUMED_SESSION_ID);
   });
 });
+
+describe("relay copy runtime", () => {
+  /** A Claude observation with the model and effort its statusline reported. */
+  function statuslineObservation(sessionId: string, observedAt: number): LocalEndpointSessionObservation {
+    return {
+      ...tmuxObservation(CARD_ID, sessionId, observedAt),
+      runtime: { harness: "claude", model: "claude-test-model", reasoningEffort: "medium" },
+      runtimeSource: "claude-statusline",
+    };
+  }
+
+  test("keeps the model and effort when the registry rebuilds an invoked copy", async () => {
+    const relay = await relayBindingForTmuxWorker(CARD_ID);
+    // Scout invoked the relay copy itself and recorded what Claude reported.
+    const invoked = observed(relay.endpoint, statuslineObservation(CLAUDE_SESSION_ID, 3_000));
+    const rebuilt = await relayBindingForTmuxWorker(CARD_ID);
+
+    const kept = withObservedTmuxSession(rebuilt.endpoint, latestTmuxSessionObservations([invoked]));
+
+    expect(rebuilt.endpoint.metadata?.observedRuntime).toBeUndefined();
+    expect(kept.metadata?.observedSessionId).toBe(CLAUDE_SESSION_ID);
+    expect(kept.metadata?.observedRuntime).toEqual({ harness: "claude", model: "claude-test-model", reasoningEffort: "medium" });
+    expect(kept.metadata?.observedRuntimeAt).toBe(3_000);
+    expect(kept.metadata?.observedRuntimeSource).toBe("claude-statusline");
+  });
+
+  test("takes the model and effort observed on the card's endpoint", async () => {
+    const relay = await relayBindingForTmuxWorker(CARD_ID);
+    const card = observed(
+      buildCardlessSessionEndpoint({ sessionId: CARD_ID, transport: "tmux", harness: "claude", cwd: projectRoot, nodeId: NODE_ID }),
+      statuslineObservation(CLAUDE_SESSION_ID, 2_000),
+    );
+
+    const [updated] = relayEndpointsTakingObservation(card, [relay.endpoint]);
+
+    expect(updated?.metadata?.observedRuntime).toEqual({ harness: "claude", model: "claude-test-model", reasoningEffort: "medium" });
+    expect(updated?.metadata?.observedRuntimeSource).toBe("claude-statusline");
+  });
+
+  test("never carries a runtime recorded before the session it is paired with", async () => {
+    const relay = await relayBindingForTmuxWorker(CARD_ID);
+    const resumed = observed(relay.endpoint, statuslineObservation(RESUMED_SESSION_ID, 5_000));
+    // An older runtime left beside a newer identity describes the earlier Claude.
+    const mismatched: AgentEndpoint = { ...resumed, metadata: { ...resumed.metadata, observedRuntimeAt: 4_000 } };
+
+    expect(verifiedTmuxSessionObservation(mismatched)?.runtime).toBeNull();
+    const rebuilt = await relayBindingForTmuxWorker(CARD_ID);
+    const kept = withObservedTmuxSession(rebuilt.endpoint, latestTmuxSessionObservations([mismatched]));
+    expect(kept.metadata?.observedSessionId).toBe(RESUMED_SESSION_ID);
+    expect(kept.metadata?.observedRuntime).toBeNull();
+  });
+
+  test("clears an earlier Claude's runtime when a newer identity arrives without one", async () => {
+    const relay = await relayBindingForTmuxWorker(CARD_ID);
+    const earlier = observed(relay.endpoint, statuslineObservation(CLAUDE_SESSION_ID, 2_000));
+    const card = buildCardlessSessionEndpoint({ sessionId: CARD_ID, transport: "tmux", harness: "claude", cwd: projectRoot, nodeId: NODE_ID });
+    const identity = observed(card, tmuxObservation(CARD_ID, RESUMED_SESSION_ID, 6_000));
+    const withoutRuntime: AgentEndpoint = { ...identity, metadata: { ...identity.metadata, observedRuntime: null, observedRuntimeAt: null } };
+
+    const [updated] = relayEndpointsTakingObservation(withoutRuntime, [earlier]);
+
+    expect(updated?.metadata?.observedSessionId).toBe(RESUMED_SESSION_ID);
+    expect(updated?.metadata?.observedRuntime).toBeNull();
+    expect(updated?.metadata?.observedRuntimeAt).toBeNull();
+  });
+});
