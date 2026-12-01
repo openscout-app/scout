@@ -16,6 +16,7 @@ import type {
   ReasoningBlock,
   TurnState,
 } from "@openscout/agent-sessions";
+import { withClaudeCredential } from "@openscout/agent-sessions/claude-credential";
 import { redactSecrets } from "@openscout/agent-sessions/secret-redaction";
 import { buildManagedAgentEnvironment } from "./managed-agent-environment.js";
 import { RequesterWaitTimeoutError } from "./requester-timeout.js";
@@ -827,6 +828,7 @@ class ClaudeStreamJsonSession {
   private attentionUnsafe = false;
 
   private starting: Promise<void> | null = null;
+  private startGeneration = 0;
 
   private claudeSessionId: string | null = null;
 
@@ -1001,6 +1003,7 @@ class ClaudeStreamJsonSession {
     const child = this.process;
     this.process = null;
     this.starting = null;
+    this.startGeneration += 1;
     this.lineBuffer = "";
     this.resumedSessionId = null;
 
@@ -1037,15 +1040,18 @@ class ClaudeStreamJsonSession {
       return this.starting;
     }
 
-    this.starting = this.startSession();
+    const starting = this.startSession();
+    this.starting = starting;
     try {
-      await this.starting;
+      await starting;
     } finally {
-      this.starting = null;
+      // A shutdown may have let a newer start take this place.
+      if (this.starting === starting) this.starting = null;
     }
   }
 
   private async startSession(): Promise<void> {
+    const generation = this.startGeneration;
     await mkdir(this.options.runtimeDirectory, { recursive: true });
     await mkdir(this.options.logsDirectory, { recursive: true });
     await writeFile(join(this.options.runtimeDirectory, "prompt.txt"), this.options.systemPrompt);
@@ -1067,17 +1073,22 @@ class ClaudeStreamJsonSession {
     }
 
     const claudeExecutable = resolveClaudeExecutable(process.env)?.path ?? "claude";
+    const env = await withClaudeCredential(buildManagedAgentEnvironment({
+      agentName: this.options.agentName,
+      currentDirectory: this.options.cwd,
+      ...(this.options.crewRole ? { crewRole: this.options.crewRole } : {}),
+      baseEnv: process.env,
+    }));
+    // A shutdown while the credential was read must not leave a process behind.
+    if (this.startGeneration !== generation) {
+      throw new Error(`Claude stream-json session for ${this.options.agentName} was shut down.`);
+    }
     let child: ChildProcessWithoutNullStreams;
     try {
       child = spawn(claudeExecutable, args, {
         cwd: this.options.cwd,
         stdio: "pipe",
-        env: buildManagedAgentEnvironment({
-          agentName: this.options.agentName,
-          currentDirectory: this.options.cwd,
-          ...(this.options.crewRole ? { crewRole: this.options.crewRole } : {}),
-          baseEnv: process.env,
-        }),
+        env,
       });
     } catch (error) {
       throw new Error(`Failed to spawn claude: ${errorMessage(error)}`);
