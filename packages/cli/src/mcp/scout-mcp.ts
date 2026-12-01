@@ -3572,7 +3572,7 @@ export function createScoutMcpServer(options: {
 
   server.registerTool("show", {
     title: "Show Your Work",
-    description: "Publish a screenshot, recording, finished document, task brief folder (SHOW.md / README.md + linked visuals/receipts), or multi-file Show Packet to a clickable Scout discussion URL (`url`). Point `path` at a Markdown brief or folder to bundle referenced visuals and receipts deterministically with near-zero inference, or pass `paths`, `title`, `caption`, `questions`, and `audience` (`pair` | `review` | `social`). Re-showing the same path creates a new version. Local workspace files only; never show credentials, secrets, or harness transcripts.",
+    description: "Publish an architecture diagram (`*.arc.json` with `nodeData.<id>.source.path` for live diff badges and code slices), paired before/after captures (`<stem>-before.png` / `<stem>-after.png`), interactive HTML study, screenshot, recording, document, or multi-file Show Packet to a clickable Scout discussion URL (`url`). Curate focus/hides via untracked `.openscout/view.json`, append narrative notes via `POST /api/view/note`, or read the full agent guide at `GET http://127.0.0.1:43120/show/agent.md`. Re-showing the same path creates a new version. Local workspace files only; never show credentials, secrets, or harness transcripts.",
     inputSchema: z.object({
       path: z.string().min(1).optional().describe("Single workspace file or brief directory path to show."),
       paths: z.array(z.string().min(1)).max(12).optional().describe("Multiple workspace file paths bundled into one discussion packet."),
