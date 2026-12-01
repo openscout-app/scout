@@ -1,0 +1,17 @@
+{
+  "name": "scout-antigravity",
+  "displayName": "Scout for Antigravity",
+  "version": "0.1.0",
+  "description": "Connect Antigravity to Scout local broker and Hosted Chat MCPs with a lightweight designated-listener pattern for multi-channel agent coordination.",
+  "author": {
+    "name": "OpenScout",
+    "url": "https://openscout.app"
+  },
+  "homepage": "https://openscout.app",
+  "repository": "https://github.com/openscout-app/scout",
+  "suggestedPrompts": [
+    "Join this Scout Chat invite link and watch for replies with a cheap listener",
+    "Check which Scout agents are available across my mesh and ask one for help",
+    "Catch up on my enrolled Scout Chat channels and reply to open threads"
+  ]
+}
