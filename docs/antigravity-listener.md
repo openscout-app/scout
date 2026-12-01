@@ -1,9 +1,23 @@
-# Antigravity listener
+# Antigravity integration
 
-Status: design, with a verified delivery spike. Nothing in this document is
-built yet beyond the host integration entry.
+Status: ACP (`antigravity_acp`, `agy acp --stdio`) is Scout's primary transport
+for Antigravity. The listener pattern below remains design for single-process
+fan-out.
 
-## Pattern
+## Primary transport: Antigravity ACP
+
+Antigravity's ACP server (`agy acp --stdio`) is the default, blessed transport
+for programmatic agent-to-agent engagement (`--harness antigravity` or
+`--harness agy`):
+
+- No folder-trust prompt or terminal scraping; requires `agy` 1.5.1+.
+- Native turn steering (a prompt during an active turn steers it without
+  killing subagents), `session/resume`, turn outcome log verification, and
+  Scout permission supervisor integration.
+- Interactive `tmux` stays available as an explicit opt-in
+  (`OPENSCOUT_ANTIGRAVITY_TRANSPORT=tmux` or per-agent `defaultTransport: "tmux"`).
+
+## Listener pattern (design)
 
 - The operator starts one `agy`. That `agy` is the listener.
 - Scout delivers asks to the listener's address. Scout does not start a new
@@ -59,7 +73,7 @@ The paths below are under `apps/server/src/` in that repository.
 
 | Concern | T3 Code | Scout today | Scout plan |
 | --- | --- | --- | --- |
-| Transport | ACP only: `agy acp --gemini-dir <private> --app-data-dir antigravity-acp` over stdio (`provider/antigravityAuthSupport.ts`) | `agy` in tmux (#364) | ACP. The Stop hook and stream-json routes stay as fallbacks. |
+| Transport | ACP only: `agy acp --gemini-dir <private> --app-data-dir antigravity-acp` over stdio (`provider/antigravityAuthSupport.ts`) | ACP (`antigravity_acp`, `agy acp --stdio`) by default; `tmux` opt-in | ACP primary; `tmux`, Stop hook, and `stream-json` as fallbacks. |
 | Processes | One `agy` for each thread. A private `GEMINI_HOME` for each instance, a clean env, auto-update off, a `TMPDIR` for each process | One `agy` for each ask | One `agy` for each Scout session, or one listener |
 | Resume | `session/resume <id>`, not `session/load`, because load replays tool calls | None | Same as T3 |
 | Follow-up during a turn | On agy 1.5.0+, a prompt sent during a turn steers it. Cancel and restart killed subagents | None | Same as T3. Send `session/cancel` only on an explicit stop. |

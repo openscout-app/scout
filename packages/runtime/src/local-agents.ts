@@ -1114,11 +1114,11 @@ function normalizeLocalAgentTransport(value: string | undefined, harness: AgentH
     return "cursor_acp";
   }
 
-  // tmux by default; ACP when the agent card asks for it, or when
-  // OPENSCOUT_ANTIGRAVITY_TRANSPORT=antigravity_acp picks it for the host.
+  // ACP by default; tmux when the agent card asks for it, or when
+  // OPENSCOUT_ANTIGRAVITY_TRANSPORT=tmux picks it for the host.
   if (harness === "antigravity") {
     const chosen = value ?? process.env.OPENSCOUT_ANTIGRAVITY_TRANSPORT?.trim();
-    return chosen === "antigravity_acp" ? "antigravity_acp" : "tmux";
+    return chosen === "tmux" ? "tmux" : "antigravity_acp";
   }
 
   if (harness === "devin") {

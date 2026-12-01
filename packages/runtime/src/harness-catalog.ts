@@ -478,9 +478,9 @@ const BUILT_IN_HARNESS_CATALOG: HarnessCatalogEntry[] = [
     harness: "antigravity",
     aliases: ["agy", "antigravity-acp"],
     label: "Google Antigravity",
-    description: "Google's interactive Antigravity CLI coding agent",
+    description: "Google's Antigravity CLI over the Agent Client Protocol",
     homepage: "https://antigravity.google/docs/ide/extensions/acp",
-    tags: ["coding", "cli", "google", "gemini"],
+    tags: ["coding", "cli", "google", "gemini", "acp"],
     featured: true,
     order: 4,
     support: { ...DEFAULT_SUPPORT, workspace: true, collaboration: true, files: true },
@@ -497,10 +497,10 @@ const BUILT_IN_HARNESS_CATALOG: HarnessCatalogEntry[] = [
       command: "agy",
       sessionFlag: "--resume",
     },
-    // Runs in tmux like Claude and Grok. ACP stays available on request.
-    sessionDefaults: { defaultTransport: "tmux", fallbackTransports: ["antigravity_acp"] },
+    // ACP is the primary blessed transport for Antigravity; tmux stays available on request.
+    sessionDefaults: { defaultTransport: "antigravity_acp", fallbackTransports: ["tmux"] },
     capabilities: ["chat", "invoke", "deliver", "execute"],
-    metadata: { invocationModel: "tmux_interactive" },
+    metadata: { adapterType: "antigravity-acp", transport: "acp_stdio" },
   },
   {
     name: "devin",

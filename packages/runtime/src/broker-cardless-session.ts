@@ -53,10 +53,11 @@ export type CardlessSessionSpawnTransport =
  * it, the session goes headless (`claude_stream_json`), which has no dialog.
  * An explicit `claudeTransport` override always wins.
  *
- * Antigravity is the same: tmux by default, ACP (which has no trust dialog)
- * in a folder Antigravity has not trusted, and ACP on an agy older than the
- * screens Scout's tmux driver was checked against. `antigravityTransport`
- * (`OPENSCOUT_ANTIGRAVITY_TRANSPORT`) picks one for the whole host.
+ * Antigravity runs over ACP (`antigravity_acp`) by default — no folder-trust
+ * dialog, native steering, and session/resume. `antigravityTransport`
+ * (`OPENSCOUT_ANTIGRAVITY_TRANSPORT=tmux`) can opt a host into tmux explicitly.
+ * When tmux is chosen as the default without an explicit override, untrusted
+ * folders or older agy versions fall back to ACP so no dialog blocks the ask.
  */
 export function resolveCardlessSessionSpawnTarget(
   requestedHarness: string | undefined,

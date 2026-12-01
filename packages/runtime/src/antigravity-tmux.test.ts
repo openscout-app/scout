@@ -168,26 +168,20 @@ describe("pacing asks into a tmux session", () => {
   });
 });
 
-describe("choosing tmux or ACP for a cardless Antigravity ask", () => {
+describe("choosing ACP or tmux for a cardless Antigravity ask", () => {
   const trusted = () => true;
   const untrusted = () => false;
   const current = () => "1.5.20";
 
-  test("ACP on an agy older than the screens the tmux driver knows", () => {
+  test("ACP by default regardless of folder trust or agy tmux version", () => {
+    expect(resolveCardlessSessionSpawnTarget("agy", { cwd: "/repo", isAntigravityFolderTrusted: trusted, antigravityVersion: current }))
+      .toEqual({ harness: "antigravity", transport: "antigravity_acp" });
+    expect(resolveCardlessSessionSpawnTarget("antigravity", { cwd: "/repo", isAntigravityFolderTrusted: untrusted, antigravityVersion: current }))
+      .toEqual({ harness: "antigravity", transport: "antigravity_acp" });
     expect(resolveCardlessSessionSpawnTarget("agy", { cwd: "/repo", isAntigravityFolderTrusted: trusted, antigravityVersion: () => "1.4.2" }).transport)
       .toBe("antigravity_acp");
     expect(resolveCardlessSessionSpawnTarget("agy", { cwd: "/repo", isAntigravityFolderTrusted: trusted, antigravityVersion: () => null }).transport)
-      .toBe("tmux");
-  });
-
-  test("tmux by default in a trusted folder", () => {
-    expect(resolveCardlessSessionSpawnTarget("agy", { cwd: "/repo", isAntigravityFolderTrusted: trusted, antigravityVersion: current }))
-      .toEqual({ harness: "antigravity", transport: "tmux" });
-  });
-
-  test("ACP in a folder Antigravity has not trusted, so no dialog blocks the ask", () => {
-    expect(resolveCardlessSessionSpawnTarget("antigravity", { cwd: "/repo", isAntigravityFolderTrusted: untrusted, antigravityVersion: current }))
-      .toEqual({ harness: "antigravity", transport: "antigravity_acp" });
+      .toBe("antigravity_acp");
   });
 
   test("OPENSCOUT_ANTIGRAVITY_TRANSPORT picks either one for the host", () => {
@@ -199,8 +193,8 @@ describe("choosing tmux or ACP for a cardless Antigravity ask", () => {
 
   test("Claude's override does not move Antigravity, and the reverse", () => {
     expect(resolveCardlessSessionSpawnTarget("agy", { claudeTransport: "claude_stream_json", cwd: "/repo", isAntigravityFolderTrusted: trusted, antigravityVersion: current }).transport)
-      .toBe("tmux");
-    expect(resolveCardlessSessionSpawnTarget("claude", { antigravityTransport: "antigravity_acp", cwd: "/repo", isClaudeFolderTrusted: trusted }).transport)
+      .toBe("antigravity_acp");
+    expect(resolveCardlessSessionSpawnTarget("claude", { antigravityTransport: "tmux", cwd: "/repo", isClaudeFolderTrusted: trusted }).transport)
       .toBe("tmux");
   });
 });

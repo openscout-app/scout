@@ -1008,7 +1008,7 @@ function normalizeTransport(
 
   if (harness === "antigravity") {
     const chosen = value ?? process.env.OPENSCOUT_ANTIGRAVITY_TRANSPORT?.trim();
-    return chosen === "antigravity_acp" ? "antigravity_acp" : "tmux";
+    return chosen === "tmux" ? "tmux" : "antigravity_acp";
   }
 
   if (harness === "devin") {

@@ -40,8 +40,9 @@ describe("harness catalog", () => {
       harness: "antigravity",
       install: { binary: "agy" },
       resume: { command: "agy", sessionFlag: "--resume" },
-      sessionDefaults: { defaultTransport: "tmux", fallbackTransports: ["antigravity_acp"] },
+      sessionDefaults: { defaultTransport: "antigravity_acp", fallbackTransports: ["tmux"] },
       readiness: { healthcheckCommand: "agy models", loginCommand: "agy acp --login" },
+      metadata: { adapterType: "antigravity-acp", transport: "acp_stdio" },
     });
     expect(entries.find((entry) => entry.name === "devin")?.metadata?.adapterType).toBe("devin-acp");
     expect(entries.find((entry) => entry.name === "devin")?.sessionDefaults).toEqual({
@@ -68,7 +69,8 @@ describe("harness catalog", () => {
     });
     expect(resolveHarnessSessionDefaults("claude", { transportOverride: "claude_stream_json" })?.transport)
       .toBe("claude_stream_json");
-    expect(resolveHarnessSessionDefaults("agy")?.transport).toBe("tmux");
+    expect(resolveHarnessSessionDefaults("agy")?.transport).toBe("antigravity_acp");
+    expect(resolveHarnessSessionDefaults("agy", { transportOverride: "tmux" })?.transport).toBe("tmux");
     expect(resolveHarnessSessionDefaults("agy", { transportOverride: "antigravity_acp" })?.transport)
       .toBe("antigravity_acp");
     expect(resolveHarnessSessionDefaults("grok")).toEqual({
