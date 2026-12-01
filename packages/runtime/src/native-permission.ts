@@ -259,7 +259,7 @@ export class NativePermissionRequests {
     live.id = await this.deps.permissions.raise({
       prompt, actorId, ...(claudeVerdict ? { verdict: claudeVerdict } : {}),
       native: { context, harness: ask.harness, pid: record.pid, tool: ask.toolName, display: nativePermissionDisplay(ask),
-        ...(always.length ? { alwaysRules: nativeAllowRuleLabels(always) } : {}), ...(record.jobId ? { jobId: record.jobId } : {}) },
+        ...(always.length ? { alwaysRules: nativeAllowRuleLabels(always), rulePreview: nativeRulePreview(always) } : {}), ...(record.jobId ? { jobId: record.jobId } : {}) },
     });
     this.live.set(live.id, live);
     this.renew(live);
@@ -417,6 +417,15 @@ export function nativeAllowRuleUpdates(suggestions: unknown): NativeAllowRuleUpd
     if (kept.length >= MAX_RULE_UPDATES) break;
   }
   return kept;
+}
+
+/** Read-only preview derived from the same retained update returned to the harness. */
+function nativeRulePreview(updates: readonly NativeAllowRuleUpdate[]): string[] {
+  const destinations = { userSettings: "All projects for this user", projectSettings: "Shared project settings", localSettings: "Local project settings" };
+  return updates.flatMap(update => update.rules.map(rule => {
+    const matcher = rule.ruleContent ? `${rule.toolName}(${rule.ruleContent})` : rule.toolName;
+    return `${destinations[update.destination]} · ${matcher}`;
+  }));
 }
 
 /** The kept rules as Claude Code writes them in settings: `Bash(npm test:*)`, or a bare tool name. */

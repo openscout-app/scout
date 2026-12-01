@@ -74,6 +74,8 @@ describe("AGENTS.md block", () => {
     expect(written).toContain("scout ask --on <host>");
     expect(written).toContain("scout radar --all-hosts");
     expect(written).toContain("sessions_radar");
+    expect(written).toContain("scout show <path...>");
+    expect(written).toContain("/show/agent.md");
     expect(runAgentGuide({ directory: dir, remove: true }).change).toBe("removed");
     expect(readFileSync(join(dir, "AGENTS.md"), "utf8")).toBe("# Rules\n");
     expect(() => runAgentGuide({ directory: dir, homeDirectory: dir })).toThrow("home-level");

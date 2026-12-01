@@ -215,6 +215,7 @@ import {
   type TrustedPeerGrant,
 } from "./mesh-trust-enrollment.js";
 import { normalizeConversationTitle } from "./conversation-title.js";
+import { permissionHistory, saveHistoricalRule } from "./continuation/permission-history.js";
 import { continuationAuditPath, continuationPolicyPath, loadContinuationPolicy } from "./continuation/grants.js";
 import {
   PERMISSION_DECISIONS,
@@ -878,7 +879,7 @@ export function createBrokerHttpRouter(
     }
     return;
   }
-  if (url.pathname === "/v1/permissions/log" || url.pathname === "/v1/permissions/stats"
+  if (url.pathname === "/v1/permissions/history" || url.pathname === "/v1/permissions/history/rule" || url.pathname === "/v1/permissions/log" || url.pathname === "/v1/permissions/stats"
     || url.pathname === "/v1/permissions/rules" || url.pathname === "/v1/permissions/rules/dry-run") {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest) {
       json(response, 403, { error: "forbidden", detail: "route is machine-local" }); return;
@@ -894,6 +895,15 @@ export function createBrokerHttpRouter(
     };
     const text = (name: string) => url.searchParams.get(name)?.trim() || undefined;
     try {
+      if (method === "GET" && url.pathname === "/v1/permissions/history") {
+        json(response, 200, permissionHistory(files, id => runtime.collaborationRecord(id), text("id"), text("after")));
+        return;
+      }
+      if (method === "POST" && url.pathname === "/v1/permissions/history/rule") {
+        const input = await readRequestBody<{ id: string; version: string; project: string; rule: string }>(request, { maxBytes: 8192 });
+        json(response, 200, saveHistoricalRule(input, files, id => runtime.collaborationRecord(id)));
+        return;
+      }
       if (method === "GET" && url.pathname === "/v1/permissions/log") {
         const decision = text("decision");
         if (decision && !(PERMISSION_DECISIONS as readonly string[]).includes(decision)) throw new PermissionRuleError("decision must be approved, asked, denied, closed or answered");

@@ -107,10 +107,11 @@ describe("native session permission requests", () => {
     const result = await h.native.open({ ...ask, suggestions });
     if (!("requestId" in result)) throw new Error("skipped");
     const id = result.requestId;
-    const request = h.records.get(id)!.metadata!.permissionRequest as { version: string; decisions: string[]; decisionLabels: unknown; native: { alwaysRules?: string[] } };
+    const request = h.records.get(id)!.metadata!.permissionRequest as { version: string; decisions: string[]; decisionLabels: unknown; native: { alwaysRules?: string[]; rulePreview?: string[] } };
     expect(request.decisions).toEqual(["once", "project", "deny"]);
     expect(request.decisionLabels).toEqual({ project: "Allow always" });
     expect(request.native.alwaysRules).toEqual(["Bash(rm -rf dist)"]);
+    expect(request.native.rulePreview).toEqual(["Local project settings · Bash(rm -rf dist)"]);
     const poll = h.native.wait(id, 5_000);
     const decided = h.service.decide(id, request.version, "project");
     expect(await poll).toEqual({ state: "decided", decision: "allow", updatedPermissions: [suggestions[0]] });

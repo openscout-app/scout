@@ -27,6 +27,7 @@ import {
   PERMISSION_LISTS,
   matchPermissionRules,
   parsePermissionRule,
+  parsePermissionRuleList,
   permissionScope,
   permissionToolName,
   type PermissionCall,
@@ -44,6 +45,8 @@ export type PermissionRecordRow = {
   /** How the keys fared: sent, failed, or the line's own outcome for one that sent none. */
   outcome: string;
   answer?: string;
+  choices?: string[];
+  choiceLabels?: Record<string, string>;
   via?: string;
   /** The rule as written, `mode:auto` / `mode:default`, or `operator` for an answer by hand. */
   rule: string;
@@ -156,6 +159,8 @@ export function permissionRecordRow(entry: ContinuationAuditEntry): PermissionRe
     decision,
     outcome: entry.outcome,
     ...(entry.answer ? { answer: entry.answer } : {}),
+    ...(entry.choiceLabels ? { choiceLabels: entry.choiceLabels } : {}),
+    ...(Array.isArray(entry.choices) ? { choices: entry.choices.filter(value => typeof value === "string") } : {}),
     ...(via ? { via } : {}),
     rule: entry.rule ?? (decision === "answered" ? "operator" : "mode:auto"),
     list: entry.list ?? (decision === "answered" ? "operator" : "mode"),
@@ -295,6 +300,14 @@ export function permissionRulesView(policy = loadContinuationPolicy(), path = co
     if (grant.scope !== "project") continue;
     describe(`project:${grant.path}`, grant.level === "ask" ? "default" : "auto", false, grant.permissions, false);
   }
+  for (const [root, rules] of Object.entries(policy.projectAllows ?? {})) {
+    const existing = scopes.find(entry => entry.scope === `project:${root}`);
+    if (existing) {
+      for (const rule of rules) if (!existing.lists.allow.some(item => item.rule === rule)) existing.lists.allow.push({ rule, builtin: false });
+    } else {
+      describe(`project:${root}`, policy.defaultMode ?? "default", false, { allow: rules }, false);
+    }
+  }
   describe("policy", policy.defaultMode ?? "default", true, policy.permissions, true);
   return {
     path,
@@ -347,7 +360,7 @@ export function dryRunPermissionRule(
     const resolved = resolveContinuationGrant(policy, { herdrSession: "", paneId: "", cwd: call.root, foregroundCwd: call.root });
     const mode: PermissionMode = resolved.level === "ask" ? "default" : "auto";
     // The new rule joins the existing ones; whatever then decides the call is the answer.
-    const decided = matchPermissionRules([candidate, ...continuationPermissionScopes(policy, resolved.source, mode)], call);
+    const decided = matchPermissionRules([candidate, ...continuationPermissionScopes(policy, resolved.source, mode, call.root)], call);
     const ours = decided !== null && decided.scope === scope && decided.list === list && decided.rule === rule && !decided.builtin;
     const winner = !ours && decided && !(decided.list === "allow" && decided.builtin) ? decided : null;
     matches.push({
@@ -398,7 +411,7 @@ function validateRuleInput(input: { list: unknown; rule: unknown; project?: unkn
  * changes nothing but the rule.
  */
 export function appendPermissionRule(
-  input: { list: PermissionList; rule: string; project?: string },
+  input: { list: PermissionList; rule: string; project?: string; preserveGrant?: boolean },
   path = continuationPolicyPath(),
   auditPath = continuationAuditPath(),
 ): { added: boolean; dryRun: PermissionRuleDryRun } {
@@ -415,7 +428,13 @@ export function appendPermissionRule(
     }
   }
   let target: Record<string, unknown>;
-  if (project) {
+  let key: string = list;
+  if (project && input.preserveGrant && list === "allow") {
+    if (raw.projectAllows === undefined) raw.projectAllows = {};
+    if (!raw.projectAllows || typeof raw.projectAllows !== "object" || Array.isArray(raw.projectAllows)) throw new PermissionRuleError("Invalid project allow rules");
+    target = raw.projectAllows as Record<string, unknown>;
+    key = project;
+  } else if (project) {
     const grants = Array.isArray(raw.grants) ? raw.grants as Array<Record<string, unknown>> : [];
     let grant = grants.find((entry) => entry?.scope === "project" && typeof entry.path === "string" && resolve(entry.path) === project);
     if (!grant) {
@@ -431,9 +450,13 @@ export function appendPermissionRule(
     // Deny and ask defaults stay when the first rule of that list is written.
     if (!Array.isArray(target[list]) && list !== "allow") target[list] = [...DEFAULT_PERMISSION_RULES[list]];
   }
-  const current = Array.isArray(target[list]) ? target[list] as unknown[] : [];
+  const current = Array.isArray(target[key]) ? target[key] as unknown[] : [];
   const added = !current.includes(rule);
-  if (added) target[list] = [...current, rule];
+  if (added) {
+    const updated = [...current, rule];
+    if (!parsePermissionRuleList(updated)?.includes(rule)) throw new PermissionRuleError("This rule list is full.");
+    target[key] = updated;
+  }
   mkdirSync(dirname(path), { recursive: true });
   const temporary = `${path}.${process.pid}.tmp`;
   writeFileSync(temporary, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 });

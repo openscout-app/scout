@@ -63,6 +63,8 @@ export type ContinuationPolicyFile = {
   /** Lets the cheap model read live dialogs on granted panes. Default false. */
   allowModel: boolean;
   grants: ContinuationGrant[];
+  /** Exact working roots with additional allow rules, independent of execution grants. */
+  projectAllows?: Record<string, string[]>;
   /** The file's own rule lists. A list left out takes the built-in default. */
   permissions?: Partial<PermissionRuleSet>;
   /** The mode outside every grant. Only an explicit `auto` changes `default`. */
@@ -128,6 +130,13 @@ export function parseContinuationPolicy(raw: unknown): ContinuationPolicyFile {
       grants.push({ scope: "session", herdrSession, paneId, level });
     }
   }
+  const projectAllows: Record<string, string[]> = {};
+  if (record.projectAllows && typeof record.projectAllows === "object" && !Array.isArray(record.projectAllows)) {
+    for (const [path, values] of Object.entries(record.projectAllows)) {
+      const rules = parsePermissionRuleList(values);
+      if (isAbsolute(path) && resolve(path) !== sep && rules?.length) projectAllows[resolve(path)] = rules;
+    }
+  }
   const permissions = parsePermissionLists(record.permissions);
   const signals = parsePermissionSignalSettings(record.signals);
   const defaultMode = record.permissions && typeof record.permissions === "object"
@@ -136,6 +145,7 @@ export function parseContinuationPolicy(raw: unknown): ContinuationPolicyFile {
   return {
     allowModel: record.allowModel === true,
     grants,
+    ...(Object.keys(projectAllows).length ? { projectAllows } : {}),
     ...(permissions ? { permissions } : {}),
     ...(defaultMode ? { defaultMode } : {}),
     ...(signals ? { signals } : {}),
@@ -172,8 +182,12 @@ export function continuationPermissionScopes(
   policy: ContinuationPolicyFile,
   grantSource: string,
   mode: PermissionMode,
+  root?: string,
 ): PermissionRuleScope[] {
   const scopes: PermissionRuleScope[] = [];
+  const exactRoot = root && isAbsolute(root) ? resolve(root) : undefined;
+  const allows = exactRoot && grantSource !== "conflict" ? policy.projectAllows?.[exactRoot] : undefined;
+  if (allows) scopes.push(permissionScope(`project:${exactRoot}`, { allow: allows }, { deny: false, ask: false, allow: false }));
   const project = grantSource.startsWith("project:")
     ? policy.grants.find((grant) => grant.scope === "project" && `project:${grant.path}` === grantSource)
     : undefined;
@@ -258,6 +272,8 @@ export type ContinuationAuditEntry = {
   decision?: "approved" | "asked" | "denied" | "closed" | "answered";
   /** The decision sent: once, project or deny. */
   answer?: string;
+  choices?: string[];
+  choiceLabels?: Record<string, string>;
   /** The surface that answered: ios, mac-companion, web, cli or watcher. */
   via?: string;
   /** The rule that decided, exactly as written, or `mode:auto` / `mode:default`. */
