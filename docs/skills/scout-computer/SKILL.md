@@ -83,11 +83,26 @@ ask the operator nothing.
 | --- | --- | --- |
 | List or find windows | `scout_wm_windows { query? }` | `scout wm list`, `scout wm search <query>`, `scout wm map` |
 | Move one window | `scout_wm_place { query?, slot }` | `scout wm place <query> [slot]`, `scout wm tile <slot>` |
+| Set several at once and bring them forward | `scout_wm_stage { grid?, windows: [{ window, slot? }] }` | `scout wm stage 3x2 claude=1-5 scout=r1c3 notes` |
 | Lay several out side by side | `scout_wm_distribute { query? \| windowIds?, region? }` | `scout wm distribute [query]` |
 | Put the last ones back | `scout_wm_undo` | `scout wm undo` |
 
+A slot is a name (`left`, `top-right`, `left-third`) or cells of a grid. A grid
+is columns x rows and its cells count from 1, left to right and then down:
+`3x2:3` is cell 3, `3x2:1-5` the block from cell 1 to 5, `3x2:r1c3` row 1 slot 3.
+
+For anything the commands do not say directly, write code: `scout wm run
+<file.js>` (or `-`, or `--eval <code>`) runs JavaScript with `wm` in scope.
+
+```js
+const g = wm.grid(3, 2);
+await wm.stage([["claude", g.span(1, 5)], ["scout", g.row(1).slot(3)], ["notes", g.cell(6)]]);
+```
+
+`scout wm --help` lists what `wm` has.
+
 A window is named by its number, app name or bundle id. Titles are not read,
-and nothing is raised or focused. Protected apps and agents' own screens are
+nothing is focused, and only a stage raises. Protected apps and agents' own screens are
 left out. Do not use AppleScript or input events to move a window.
 
 ## Agent screen

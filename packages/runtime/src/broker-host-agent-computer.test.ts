@@ -104,7 +104,7 @@ test("the route list, the mesh matrix and the router agree, and every route is l
   const matrix = meshRouteMatrixEntries();
   const inMatrix = Object.keys(matrix).filter((route) => route.includes(`${P}/`)).sort();
   expect(inMatrix).toEqual([...HOST_AGENT_COMPUTER_ROUTES].sort());
-  expect(HOST_AGENT_COMPUTER_ROUTES).toHaveLength(38);
+  expect(HOST_AGENT_COMPUTER_ROUTES).toHaveLength(39);
   for (const route of HOST_AGENT_COMPUTER_ROUTES) expect(matrix[route]).toBe("local");
 });
 
@@ -150,7 +150,7 @@ test("an agent that predates leased computer use is unsupported on every route, 
     "/drive/begin": { task: "t", targets: ["com.apple.Safari"], tiers: ["read"] }, "/drive/touch": { leaseId: LEASE, note: "n" }, "/drive/release": { leaseId: LEASE },
     "/windows/order": {}, "/windows/list": { leaseId: LEASE, bundleId: "com.apple.Safari" }, "/inspect": { leaseId: LEASE, pid: 10 },
     "/ocr": { leaseId: LEASE, pid: 10 }, "/screenshot": { leaseId: LEASE, bundleId: "com.apple.Safari" },
-    "/wm/arrange": { windowIds: [7] }, "/wm/undo": {},
+    "/wm/arrange": { windowIds: [7] }, "/wm/undo": {}, "/wm/stage": { placements: [{ windowId: 7, x: 0, y: 0, w: 1, h: 1 }] },
     "/allowances/remove": { id: "allowance-1" }, "/allowances/remove-all": {}, "/allowances/show": {}, "/click": { leaseId: LEASE, x: 1, y: 2 },
     "/scroll": { leaseId: LEASE, x: 1, y: 2 }, "/drag": { leaseId: LEASE, fromX: 1, fromY: 2, toX: 3, toY: 4 },
     "/key": { leaseId: LEASE, pid: 10, key: "return" }, "/text": { leaseId: LEASE, pid: 10, text: "hi" },
@@ -478,6 +478,22 @@ test("windows are listed, arranged and put back without a lease", async () => {
     expect((await h.send("POST", "/wm/arrange", body)).status).toBe(400);
   }
   expect(h.calls.filter((call) => call.method === "wm.arrange")).toHaveLength(1);
+});
+
+test("a stage sends each window's part of the display, and refuses one that leaves it", async () => {
+  const h = harness({ methods: [...OLD_METHODS, "wm.stage"], answers: {
+    "wm.stage": { ok: true, result: { status: "staged", moved: "2", windows: "[]", covering: "[]" } },
+  } });
+  const third = 1 / 3;
+  expect(await h.send("POST", "/wm/stage", { raise: false, display: 0, placements: [{ windowId: 7, x: third * 2, y: 0, w: third, h: 0.5, title: "x" }, { windowId: 8, x: 0, y: 0, w: 1, h: 1 }] }))
+    .toEqual({ status: 200, body: { status: "staged", moved: "2", windows: [], covering: [] } });
+  expect(h.calls.filter((call) => call.method === "wm.stage")).toEqual([
+    { method: "wm.stage", params: { placements: "7:0.666667,0,0.333333,0.5;8:0,0,1,1", display: "0", raise: "false" } },
+  ]);
+  const one = { windowId: 7, x: 0, y: 0, w: 1, h: 1 };
+  for (const placements of [undefined, [], [one, one], [{ ...one, x: 0.5 }], [{ ...one, w: 0.01 }], [{ ...one, h: "1" }], ["7"], [null]]) {
+    expect((await h.send("POST", "/wm/stage", { placements })).status).toBe(400);
+  }
 });
 
 test("the allowance list can be read, shown and shortened, and nothing can add to it", async () => {

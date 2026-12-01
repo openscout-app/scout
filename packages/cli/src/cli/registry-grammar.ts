@@ -44,7 +44,9 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
     "drag": node(),
     "ocr": node(),
   }),
-  "wm": node("--display= --region=", {
+  "wm": node("--display= --eval= --no-raise --region=", {
+    "stage": node(),
+    "run": node(),
     "list": node(),
     "map": node(),
     "search": node(),

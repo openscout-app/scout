@@ -261,6 +261,7 @@ const expectedRouteInventory = [
   "POST /v1/host-agent/computer/windows/list",
   "POST /v1/host-agent/computer/windows/order",
   "POST /v1/host-agent/computer/wm/arrange",
+  "POST /v1/host-agent/computer/wm/stage",
   "POST /v1/host-agent/computer/wm/undo",
   "POST /v1/host-agent/terminals/focus",
   "POST /v1/hosts/web-request",

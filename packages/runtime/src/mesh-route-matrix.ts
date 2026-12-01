@@ -231,6 +231,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/host-agent/computer/windows/order": "local",
   "GET /v1/host-agent/computer/wm/windows": "local",
   "POST /v1/host-agent/computer/wm/arrange": "local",
+  "POST /v1/host-agent/computer/wm/stage": "local",
   "POST /v1/host-agent/computer/wm/undo": "local",
   "POST /v1/host-agent/computer/windows/list": "local",
   "POST /v1/host-agent/computer/inspect": "local",
