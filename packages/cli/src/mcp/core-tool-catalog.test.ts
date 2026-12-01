@@ -220,7 +220,7 @@ test("Scoutbot's configured stdio server reads a turn attachment from its own Sc
 test("default, additive groups and full partition the actual local registrations", async () => {
   const names = (env: NodeJS.ProcessEnv) => withClient({ env }, async c => (await c.listTools()).tools.map(t => t.name).sort());
   const defaults = await names({});
-  expect(defaults).toHaveLength(48);
+  expect(defaults).toHaveLength(52);
   expect(defaults).toEqual([
     "agents_resolve", "agents_search", "ask", "attachments_read", "broker_feed",
     "browser_click", "browser_close", "browser_fill", "browser_open", "browser_profiles",
@@ -233,6 +233,7 @@ test("default, additive groups and full partition the actual local registrations
     "scout_computer_inspect", "scout_computer_layer_close", "scout_computer_layer_open",
     "scout_computer_layer_pip", "scout_computer_layer_place", "scout_computer_layer_share", "scout_computer_layer_snapshot", "scout_computer_layer_status",
     "scout_computer_screenshot", "scout_computer_status", "scout_computer_windows",
+    "scout_wm_distribute", "scout_wm_place", "scout_wm_undo", "scout_wm_windows",
     "session_attach_current", "session_peek", "sessions_radar", "show", "whoami",
   ]);
   const legacyFlag = { OPENSCOUT_EXPOSE_DEPRECATED_INVOCATIONS_ASK: "1" };

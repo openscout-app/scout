@@ -31,6 +31,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "diff", summary: "Inspect worktree or session-scoped diffs" },
   { name: "browser", summary: "Drive and introspect real browsers via Scout Computer" },
   { name: "computer", summary: "Inspect and drive native macOS windows and apps via Scout Computer" },
+  { name: "wm", summary: "Place, tile, map and undo windows on this host" },
   { name: "runtimes", summary: "Show harness catalog and readiness" },
   { name: "providers", summary: "Show provider usage quota windows" },
   { name: "crew", summary: "Manage crew role bindings, presets, and live reachability" },

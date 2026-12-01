@@ -18,4 +18,5 @@ export const SCOUT_MCP_LOCAL_DEFAULT_TOOLS = [
   "scout_computer_layer_share",
   "scout_computer_windows", "scout_computer_screenshot",
   "scout_computer_focus", "scout_computer_inspect", "scout_computer_act",
+  "scout_wm_windows", "scout_wm_place", "scout_wm_distribute", "scout_wm_undo",
 ] as const;

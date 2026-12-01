@@ -104,7 +104,7 @@ test("the route list, the mesh matrix and the router agree, and every route is l
   const matrix = meshRouteMatrixEntries();
   const inMatrix = Object.keys(matrix).filter((route) => route.includes(`${P}/`)).sort();
   expect(inMatrix).toEqual([...HOST_AGENT_COMPUTER_ROUTES].sort());
-  expect(HOST_AGENT_COMPUTER_ROUTES).toHaveLength(35);
+  expect(HOST_AGENT_COMPUTER_ROUTES).toHaveLength(38);
   for (const route of HOST_AGENT_COMPUTER_ROUTES) expect(matrix[route]).toBe("local");
 });
 
@@ -150,6 +150,7 @@ test("an agent that predates leased computer use is unsupported on every route, 
     "/drive/begin": { task: "t", targets: ["com.apple.Safari"], tiers: ["read"] }, "/drive/touch": { leaseId: LEASE, note: "n" }, "/drive/release": { leaseId: LEASE },
     "/windows/order": {}, "/windows/list": { leaseId: LEASE, bundleId: "com.apple.Safari" }, "/inspect": { leaseId: LEASE, pid: 10 },
     "/ocr": { leaseId: LEASE, pid: 10 }, "/screenshot": { leaseId: LEASE, bundleId: "com.apple.Safari" },
+    "/wm/arrange": { windowIds: [7] }, "/wm/undo": {},
     "/allowances/remove": { id: "allowance-1" }, "/allowances/remove-all": {}, "/allowances/show": {}, "/click": { leaseId: LEASE, x: 1, y: 2 },
     "/scroll": { leaseId: LEASE, x: 1, y: 2 }, "/drag": { leaseId: LEASE, fromX: 1, fromY: 2, toX: 3, toY: 4 },
     "/key": { leaseId: LEASE, pid: 10, key: "return" }, "/text": { leaseId: LEASE, pid: 10, text: "hi" },
@@ -457,6 +458,26 @@ test("each method group sends only validated params and passes back the agent's 
   const wide = harness({ answers: { "pointer.click": { ok: true, result: Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`field${i}`, "v"])) } } });
   await wide.begin();
   expect(Object.keys((await wide.send("POST", "/click", { leaseId: LEASE, x: 1, y: 1 })).body)).toHaveLength(HOST_AGENT_COMPUTER_LIMITS.resultFields + 1);
+});
+
+test("windows are listed, arranged and put back without a lease", async () => {
+  const listed = [{ windowId: 7, pid: 10, bundleId: "com.apple.Safari", app: "Safari", display: 0, bounds: { x: 0, y: 0, width: 1, height: 1 } }];
+  const h = harness({ methods: [...OLD_METHODS, "wm.list", "wm.arrange", "wm.restore"], answers: {
+    "wm.list": { ok: true, result: { status: "windows", windows: JSON.stringify(listed), displays: "[]" } },
+    "wm.arrange": { ok: true, result: { status: "arranged", moved: "2", windows: "[]" } },
+    "wm.restore": { ok: true, result: { status: "undone", moved: "2", windows: "[]" } },
+  } });
+  expect(await h.send("GET", "/wm/windows")).toEqual({ status: 200, body: { status: "windows", windows: listed, displays: [] } });
+  expect(await h.send("POST", "/wm/arrange", { windowIds: [7, 8], region: "left", display: 1, raise: true })).toEqual({ status: 200, body: { status: "arranged", moved: "2", windows: [] } });
+  expect(await h.send("POST", "/wm/undo", {})).toMatchObject({ status: 200, body: { status: "undone" } });
+  expect(h.calls.filter((call) => call.method.startsWith("wm."))).toEqual([
+    { method: "wm.list", params: {} }, { method: "wm.arrange", params: { windowIds: "7,8", region: "left", display: "1" } }, { method: "wm.restore", params: {} },
+  ]);
+  for (const body of [{}, { windowIds: [] }, { windowIds: ["7"] }, { windowIds: [7, 7] }, { windowIds: [1.5] }, { windowIds: [7], region: "middle" },
+    { windowIds: [7], display: -1 }, { windowIds: Array.from({ length: 17 }, (_, at) => at + 1) }]) {
+    expect((await h.send("POST", "/wm/arrange", body)).status).toBe(400);
+  }
+  expect(h.calls.filter((call) => call.method === "wm.arrange")).toHaveLength(1);
 });
 
 test("the allowance list can be read, shown and shortened, and nothing can add to it", async () => {
