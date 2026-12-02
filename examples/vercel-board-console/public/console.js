@@ -63,6 +63,23 @@ function applyTheme(pref) {
 const initialTheme = (() => { try { return localStorage.getItem("scout-vc:theme") || "auto"; } catch { return "auto"; } })();
 applyTheme(initialTheme);
 
+const NAV_DEFAULT = 224;
+const NAV_MIN = 176;
+const NAV_MAX = 360;
+const NAV_COLLAPSE = 124;
+const INSP_DEFAULT = 340;
+const INSP_MIN = 260;
+const INSP_MAX = 600;
+const INSP_COLLAPSE = 180;
+
+function readWidth(key, fallback, min, max) {
+  try {
+    const n = Number(localStorage.getItem(key));
+    if (Number.isFinite(n) && n >= min && n <= max) return Math.round(n);
+  } catch {}
+  return fallback;
+}
+
 const state = {
   loading: true,
   authRequired: false,
@@ -76,6 +93,8 @@ const state = {
   tab: "channels",
   sheetMessage: null, // { boardId, messageId }
   navFolded: (() => { try { return localStorage.getItem("scout-vc:folded") === "1"; } catch { return false; } })(),
+  navWidth: readWidth("scout-vc:nav-w", NAV_DEFAULT, NAV_MIN, NAV_MAX),
+  inspWidth: readWidth("scout-vc:insp-w", INSP_DEFAULT, INSP_MIN, INSP_MAX),
   theme: initialTheme,
   paletteOpen: false,
   paletteQuery: "",
@@ -790,7 +809,7 @@ function render() {
   const utc = new Date().toISOString().slice(11, 19);
 
   root.innerHTML = `
-    <div class="sf" data-folded="${state.navFolded}">
+    <div class="sf" data-folded="${state.navFolded}" style="--sf-nav-w:${state.navWidth}px">
       <div class="sf-brand">
         ${scoutMarkSvg()}
         <span class="sf-brand-name">Scout</span>
@@ -843,7 +862,9 @@ function render() {
         </div>
       </aside>
 
-      <div class="sf-sheet" data-inspector="${inspectorOpen}">
+      <div class="sf-resizer sf-resizer--nav" id="sf-nav-resize" role="separator" aria-orientation="vertical" aria-label="Resize sidebar" title="Drag to resize · Double-click to reset"></div>
+
+      <div class="sf-sheet" data-inspector="${inspectorOpen}" style="--sf-insp-w:${state.inspWidth}px">
         <main class="sf-center">
           <div class="sf-page-head">
             <h1>${esc(meta.title)}</h1>
@@ -861,6 +882,7 @@ function render() {
         </main>
 
         <aside class="sf-inspector" aria-label="Inspector" aria-hidden="${!inspectorOpen}">
+          ${inspectorOpen ? `<div class="sf-resizer sf-resizer--insp" id="sf-insp-resize" role="separator" aria-orientation="vertical" aria-label="Resize inspector" title="Drag to resize · Double-click to reset"></div>` : ""}
           ${renderInspector()}
         </aside>
       </div>
@@ -894,6 +916,106 @@ function render() {
     try { localStorage.setItem("scout-vc:folded", state.navFolded ? "1" : "0"); } catch {}
     render();
   });
+
+  const navResizer = document.getElementById("sf-nav-resize");
+  const sfRoot = root.querySelector(".sf");
+  if (navResizer && sfRoot) {
+    navResizer.addEventListener("dblclick", () => {
+      state.navFolded = false;
+      state.navWidth = NAV_DEFAULT;
+      try {
+        localStorage.setItem("scout-vc:folded", "0");
+        localStorage.setItem("scout-vc:nav-w", String(NAV_DEFAULT));
+      } catch {}
+      render();
+    });
+    navResizer.addEventListener("pointerdown", (down) => {
+      if (down.button !== 0) return;
+      down.preventDefault();
+      navResizer.setPointerCapture(down.pointerId);
+      navResizer.dataset.active = "true";
+      document.documentElement.dataset.sfResizing = "true";
+      let folded = state.navFolded;
+      let nextW = state.navWidth;
+      const onMove = (ev) => {
+        const raw = ev.clientX;
+        if (raw < NAV_COLLAPSE) {
+          folded = true;
+          sfRoot.dataset.folded = "true";
+        } else {
+          folded = false;
+          sfRoot.dataset.folded = "false";
+          nextW = Math.round(Math.max(NAV_MIN, Math.min(NAV_MAX, raw)));
+          sfRoot.style.setProperty("--sf-nav-w", `${nextW}px`);
+        }
+      };
+      const onUp = () => {
+        delete navResizer.dataset.active;
+        delete document.documentElement.dataset.sfResizing;
+        navResizer.removeEventListener("pointermove", onMove);
+        navResizer.removeEventListener("pointerup", onUp);
+        navResizer.removeEventListener("pointercancel", onUp);
+        state.navFolded = folded;
+        state.navWidth = nextW;
+        try {
+          localStorage.setItem("scout-vc:folded", folded ? "1" : "0");
+          localStorage.setItem("scout-vc:nav-w", String(nextW));
+        } catch {}
+      };
+      navResizer.addEventListener("pointermove", onMove);
+      navResizer.addEventListener("pointerup", onUp);
+      navResizer.addEventListener("pointercancel", onUp);
+    });
+  }
+
+  const inspResizer = document.getElementById("sf-insp-resize");
+  const sfSheet = root.querySelector(".sf-sheet");
+  if (inspResizer && sfSheet) {
+    inspResizer.addEventListener("dblclick", () => {
+      state.inspWidth = INSP_DEFAULT;
+      try { localStorage.setItem("scout-vc:insp-w", String(INSP_DEFAULT)); } catch {}
+      sfSheet.style.setProperty("--sf-insp-w", `${INSP_DEFAULT}px`);
+    });
+    inspResizer.addEventListener("pointerdown", (down) => {
+      if (down.button !== 0) return;
+      down.preventDefault();
+      inspResizer.setPointerCapture(down.pointerId);
+      inspResizer.dataset.active = "true";
+      document.documentElement.dataset.sfResizing = "true";
+      const sheetRect = sfSheet.getBoundingClientRect();
+      let nextW = state.inspWidth;
+      let shouldClose = false;
+      const onMove = (ev) => {
+        const raw = sheetRect.right - ev.clientX;
+        if (raw < INSP_COLLAPSE) {
+          shouldClose = true;
+          sfSheet.style.setProperty("--sf-insp-w", `${INSP_COLLAPSE}px`);
+        } else {
+          shouldClose = false;
+          const maxW = Math.min(INSP_MAX, Math.max(INSP_MIN, Math.round(sheetRect.width * 0.6)));
+          nextW = Math.round(Math.max(INSP_MIN, Math.min(maxW, raw)));
+          sfSheet.style.setProperty("--sf-insp-w", `${nextW}px`);
+        }
+      };
+      const onUp = () => {
+        delete inspResizer.dataset.active;
+        delete document.documentElement.dataset.sfResizing;
+        inspResizer.removeEventListener("pointermove", onMove);
+        inspResizer.removeEventListener("pointerup", onUp);
+        inspResizer.removeEventListener("pointercancel", onUp);
+        if (shouldClose) {
+          state.sheetMessage = null;
+          render();
+          return;
+        }
+        state.inspWidth = nextW;
+        try { localStorage.setItem("scout-vc:insp-w", String(nextW)); } catch {}
+      };
+      inspResizer.addEventListener("pointermove", onMove);
+      inspResizer.addEventListener("pointerup", onUp);
+      inspResizer.addEventListener("pointercancel", onUp);
+    });
+  }
   document.getElementById("btn-theme")?.addEventListener("click", () => {
     const order = ["auto", "light", "dark"];
     state.theme = order[(order.indexOf(state.theme) + 1) % order.length];
