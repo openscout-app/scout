@@ -150,3 +150,4 @@ export {
   type DiscoveredDeskRoutine,
 } from "./desk-routines.js";
 export * from "./session-hub/index.js";
+export * from "./trace-context.js";

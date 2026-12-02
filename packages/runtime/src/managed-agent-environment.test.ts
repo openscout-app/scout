@@ -4,6 +4,7 @@ import {
   buildManagedAgentEnvironment,
   buildManagedAgentShellExports,
 } from "./managed-agent-environment";
+import { parseTraceparent, withTraceContext } from "./trace-context";
 
 describe("buildManagedAgentEnvironment", () => {
   test("overrides the relay identity and context root for managed agent sessions", () => {
@@ -32,6 +33,19 @@ describe("buildManagedAgentEnvironment", () => {
       baseEnv: {},
     });
     expect(env.OPENSCOUT_CREW_ROLE).toBe("worker");
+  });
+
+  test("propagates active W3C TRACEPARENT into managed agent environments", () => {
+    const header = `00-${"a".repeat(32)}-${"b".repeat(16)}-01`;
+    const env = withTraceContext(parseTraceparent(header, "scout=1"), () =>
+      buildManagedAgentEnvironment({
+        agentName: "dewey.node.workspace",
+        currentDirectory: "/tmp/worktrees/feature-x",
+        baseEnv: {},
+      }),
+    );
+    expect(env.TRACEPARENT).toBe(header);
+    expect(env.TRACESTATE).toBe("scout=1");
   });
 });
 

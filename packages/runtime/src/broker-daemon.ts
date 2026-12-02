@@ -85,6 +85,7 @@ import { BrokerT3Service } from "./t3/broker-service.js";
 import { externalSessionConnections, devinSessionTransport } from "./external-session-transport.js";
 import { BrokerMessageHistory } from "./broker-message-history.js";
 import { startBrokerOtlpReceiver } from "./otlp/broker-lifecycle.js";
+import { configureOtlpTracingFromEnv } from "./trace-context.js";
 import { memoryMaintenanceFromEnv } from "./broker-memory-maintenance.js";
 import { scoutbotIsolationMetadata } from "./scoutbot-isolation.js";
 import { randomUUID } from "node:crypto";
@@ -5309,6 +5310,7 @@ void refreshStorageStatus();
 setInterval(() => { void refreshStorageStatus(); }, 30_000).unref();
 
 const otlpReceiver = localAdminKey ? undefined : await startBrokerOtlpReceiver(controlHome);
+const otlpTracing = configureOtlpTracingFromEnv(process.env, { serviceName: "openscout-runtime", nodeId });
 
 function recoverStartupWork(): void {
   if (shuttingDown) return;
@@ -5519,6 +5521,7 @@ async function shutdownBroker(exitCode = 0): Promise<void> {
   await otlpReceiver?.close().catch(() => {
     console.warn("[openscout-runtime] OTLP receiver shutdown failed");
   });
+  await otlpTracing?.shutdown().catch(() => undefined);
   if (parentWatcher) {
     clearInterval(parentWatcher);
     parentWatcher = null;
