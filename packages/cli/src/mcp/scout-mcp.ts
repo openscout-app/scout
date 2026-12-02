@@ -47,6 +47,7 @@ import {
   FLIGHT_WAITING_ON_KINDS,
   type ScoutCompletionReply,
   formatMinimalAgentIdentity,
+  normalizeAgentSelectorSegment,
   parseScoutRuntimeSpec,
   parseAgentIdentity,
   parseScoutComposerRouteTarget,
@@ -73,6 +74,7 @@ import {
   type ObservedSessionRadar,
 } from "@openscout/protocol";
 import {
+  buildRelayAgentInstance,
   findNearestProjectRoot,
   loadResolvedRelayAgents,
   type ResolvedRelayAgentConfig,
@@ -81,7 +83,8 @@ import {
   type DiagnosticOptions,
   type DiagnosticReceipt,
 } from "@openscout/runtime/setup";
-import { resolveHost, resolveWebPort } from "@openscout/runtime/config";
+import { detectCodingAgentHost } from "@openscout/runtime";
+import { resolveHost, resolveOperatorName, resolveWebPort } from "@openscout/runtime/config";
 import { hostname } from "node:os";
 import * as z from "zod/v4";
 
@@ -372,10 +375,6 @@ function createToolUiMeta(fields?: Record<string, ScoutMcpAgentPickerFieldMeta>)
   } satisfies Record<string, unknown>;
 }
 
-function hasExplicitAgentSender(env: NodeJS.ProcessEnv): boolean {
-  return Boolean(env.OPENSCOUT_AGENT?.trim());
-}
-
 function defaultMcpSenderId(env: NodeJS.ProcessEnv): string | undefined {
   const replyContext = parseScoutReplyContextFromEnv(env);
   const activeAgentId = replyContext?.toAgentId?.trim();
@@ -383,10 +382,10 @@ function defaultMcpSenderId(env: NodeJS.ProcessEnv): string | undefined {
     return activeAgentId;
   }
 
-  // Let the shared sender resolver preserve OPENSCOUT_AGENT exactly when this
-  // MCP server is running inside a managed agent session. Human-started MCP
-  // clients keep the canonical operator actor id.
-  return hasExplicitAgentSender(env) ? undefined : "operator";
+  // Defer to the shared sender resolver so MCP clients resolve to their
+  // explicit OPENSCOUT_AGENT, nearest project agent, or non-person agent
+  // identity rather than claiming "operator" without an operator key.
+  return undefined;
 }
 
 async function resolveMcpSenderId(
@@ -3198,8 +3197,19 @@ function defaultScoutMcpDependencies(
   return {
     replyTask: replyToScoutTask,
     submitFeedback: (feedback) => submitDiagnosticReport(feedback),
-    resolveSenderId: (senderId, currentDirectory, scopedEnv) =>
-      resolveScoutSenderId(senderId, currentDirectory, scopedEnv),
+    resolveSenderId: async (senderId, currentDirectory, scopedEnv) => {
+      const resolved = await resolveScoutSenderId(senderId, currentDirectory, scopedEnv);
+      if (senderId?.trim() || scopedEnv.OPENSCOUT_AGENT?.trim()) {
+        return resolved;
+      }
+      const operatorName = resolveOperatorName().trim();
+      if (resolved !== "operator" && (!operatorName || resolved !== operatorName)) {
+        return resolved;
+      }
+      const directorySlug = normalizeAgentSelectorSegment(basename(currentDirectory));
+      const hostHarness = detectCodingAgentHost(scopedEnv)?.harness;
+      return buildRelayAgentInstance(directorySlug || hostHarness || "mcp", currentDirectory).id;
+    },
     resolveBrokerUrl: () =>
       env.OPENSCOUT_BROKER_URL?.trim() || resolveScoutBrokerUrl(),
     loadMessages: (input) => loadScoutMessages(input),

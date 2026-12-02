@@ -2397,7 +2397,7 @@ describe("createScoutMcpServer", () => {
     };
 
     expect(resolveSenderCalls).toEqual([
-      { senderId: "operator", currentDirectory: "/tmp/openscout-test" },
+      { senderId: undefined, currentDirectory: "/tmp/openscout-test" },
     ]);
     expect(receivedAsk).toMatchObject({
       senderId: "operator.main.mini",
@@ -3368,5 +3368,29 @@ describe("MCP crew role resolution and whoami summary", () => {
       arguments: { allHosts: true, on: "remote-box" },
     });
     expect(conflictingResult.isError).toBe(true);
+  });
+
+  test("never defaults MCP sender identity to operator outside a project", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "scout-mcp-sender-"));
+    try {
+      const { client } = await connectTestServer(
+        {
+          loadBrokerContext: async () => null,
+        },
+        {
+          OPENSCOUT_AGENT: "",
+          OPENSCOUT_OPERATOR_NAME: "operator",
+        },
+      );
+      const whoami = await client.callTool({
+        name: "whoami",
+        arguments: { currentDirectory: tempDir },
+      });
+      const structured = whoami.structuredContent as { defaultSenderId: string };
+      expect(structured.defaultSenderId).not.toBe("operator");
+      expect(structured.defaultSenderId.length).toBeGreaterThan(0);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });

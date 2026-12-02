@@ -7071,6 +7071,9 @@ mod tests {
         assert!(command
             .get_envs()
             .any(|(key, value)| key == "OPENSCOUT_CLIENT_INSTANCE" && value.is_none()));
+        assert!(command
+            .get_envs()
+            .any(|(key, value)| key == "OPENSCOUT_AGENT" && value == Some(std::ffi::OsStr::new("scoutd"))));
         assert!(!args.iter().any(|a| a == "install" || a == "restart"));
         fs::remove_dir_all(root).unwrap();
     }
