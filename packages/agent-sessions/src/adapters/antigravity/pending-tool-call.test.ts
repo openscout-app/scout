@@ -121,7 +121,7 @@ describe("findAntigravityPendingToolCall", () => {
     });
   });
 
-  test("passively picks up unresolved BypassSandbox and out-of-workspace file calls when the session is busy", () => {
+  test("does not guess passive approvals from running BypassSandbox or out-of-workspace calls", () => {
     const stepAt = Date.parse("2026-11-24T20:00:00Z");
     const unsandboxed = jsonl({
       type: "PLANNER_RESPONSE",
@@ -129,22 +129,17 @@ describe("findAntigravityPendingToolCall", () => {
       tool_calls: [{
         name: "run_command",
         args: {
-          CommandLine: JSON.stringify("git push origin feat/nav"),
+          CommandLine: JSON.stringify("scout ask --project /repo"),
           BypassSandbox: "true",
-          toolSummary: JSON.stringify("Push branch"),
+          toolSummary: JSON.stringify("Dispatch agent"),
         },
       }],
     });
-    // Debounces sub-second execution before surfacing passive approval state.
+    // Auto-approved or already-running BypassSandbox commands stay unresolved until they finish;
+    // never infer a permission prompt from elapsed time alone.
     expect(findAntigravityPendingToolCall(unsandboxed, { sessionBusy: true, now: stepAt + 500 })).toBeNull();
-    expect(findAntigravityPendingToolCall(unsandboxed, { sessionBusy: true, now: stepAt + 2_500 })).toMatchObject({
-      tool: "run_command",
-      title: "Unsandboxed command",
-      subject: "git push origin feat/nav",
-      detail: "Push branch",
-    });
-    // Never reports stale approval prompts once the session is idle.
-    expect(findAntigravityPendingToolCall(unsandboxed, { sessionBusy: false, now: stepAt + 5_000 })).toBeNull();
+    expect(findAntigravityPendingToolCall(unsandboxed, { sessionBusy: true, now: stepAt + 2_500 })).toBeNull();
+    expect(findAntigravityPendingToolCall(unsandboxed, { sessionBusy: true, now: stepAt + 60_000 })).toBeNull();
 
     const outsideWorkspace = jsonl({
       type: "PLANNER_RESPONSE",
@@ -158,10 +153,6 @@ describe("findAntigravityPendingToolCall", () => {
       sessionBusy: true,
       workspaceRoot: "/workspace/project",
       now: stepAt + 2_500,
-    })).toMatchObject({
-      tool: "edit_file",
-      title: "Edit file",
-      subject: "/etc/hosts",
-    });
+    })).toBeNull();
   });
 });
