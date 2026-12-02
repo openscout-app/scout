@@ -50,18 +50,38 @@ type FlightTailPayload = {
 const TERMINAL_STATES = new Set(["completed", "done", "failed", "cancelled", "canceled", "timed_out", "error"]);
 const ToggleAuxPaneResult = z.object({ isError: z.boolean().optional() }).passthrough();
 
-const app = new App({ name: "Scout Flight Tail", version: "0.3.0" }, {});
+// Disable ext-apps' synchronous `html.style.height = "max-content"` ResizeObserver hack,
+// which can transiently report a smaller height mid-refresh and slice the host iframe.
+const app = new App({ name: "Scout Flight Tail", version: "0.3.1" }, {}, { autoResize: false });
+
+const POLL_ACTIVE_MS = 4_000;
+const POLL_IDLE_STEPS_MS = [6_000, 10_000, 15_000] as const;
+const POLL_ERROR_STEPS_MS = [8_000, 15_000, 30_000] as const;
+const POLL_MIN_RESUME_GAP_MS = 3_000;
+const POLL_MAX_DURATION_MS = 60 * 60 * 1_000;
 
 let currentFlightId: string | null = null;
 let currentData: FlightTailPayload = {};
 let pollTimer: number | null = null;
+let elapsedTimer: number | null = null;
 let polling = false;
+let manualRefreshing = false;
 let cancelling = false;
 let actionNotice: string | null = null;
 let followUpText = "";
 let activePreview: PreviewPayload | null = null;
 let previewLoadingPath: string | null = null;
 let cancelledExpanded = false;
+
+let unchangedPolls = 0;
+let consecutiveErrors = 0;
+let lastPollAt = 0;
+let pollingStartedAt = 0;
+let lastRenderedSignature = "";
+let lastSentWidth = 0;
+let lastSentHeight = 0;
+let sizeSyncRaf: number | null = null;
+let appConnected = false;
 
 function normalizePhase(state?: string | null, phase?: string | null): string {
   const s = (phase || state || "queued").toLowerCase();
@@ -334,9 +354,79 @@ async function cancelCurrentFlight() {
   }
 }
 
-function render() {
+function stateSignature(): string {
+  const phase = normalizePhase(currentData.state, currentData.phase);
+  const events = (currentData.events ?? []).slice(-18);
+  const lastEv = events[events.length - 1];
+  const files = (currentData.files ?? []).slice(0, 8);
+  return JSON.stringify([
+    currentFlightId,
+    phase,
+    currentData.state ?? "",
+    currentData.targetAgentId ?? "",
+    currentData.harness ?? "",
+    Boolean(currentData.canCancel),
+    currentData.summary ?? "",
+    currentData.output ?? "",
+    currentData.error ?? "",
+    currentData.followUrl ?? "",
+    events.length,
+    lastEv?.ts ?? 0,
+    lastEv?.kind ?? lastEv?.tool ?? "",
+    lastEv?.summary ?? lastEv?.title ?? "",
+    files,
+    cancelling,
+    actionNotice ?? "",
+    previewLoadingPath ?? "",
+    activePreview ? `${activePreview.path}:${activePreview.ok}:${activePreview.kind}:${activePreview.size}` : "",
+    cancelledExpanded,
+  ]);
+}
+
+function scheduleSizeSync(allowShrink = true) {
+  if (!appConnected || sizeSyncRaf !== null) return;
+  sizeSyncRaf = window.requestAnimationFrame(() => {
+    sizeSyncRaf = null;
+    const root = document.getElementById("app");
+    const target = root?.firstElementChild as HTMLElement | null;
+    if (!target) return;
+    const rect = target.getBoundingClientRect();
+    const nextHeight = Math.ceil(rect.height);
+    const nextWidth = Math.ceil(window.innerWidth);
+    if (nextHeight <= 0) return;
+    if (!allowShrink && lastSentHeight > 0 && nextHeight < lastSentHeight) return;
+    if (Math.abs(nextHeight - lastSentHeight) < 2 && Math.abs(nextWidth - lastSentWidth) < 2) return;
+    lastSentWidth = nextWidth;
+    lastSentHeight = nextHeight;
+    void app.sendSizeChanged({ width: nextWidth, height: nextHeight });
+  });
+}
+
+function updateElapsedInPlace() {
+  const el = document.getElementById("flight-elapsed");
+  if (!el) return;
+  const elapsed = formatDuration(currentData.startedAt, currentData.completedAt);
+  if (el.textContent !== elapsed) el.textContent = elapsed;
+}
+
+function updateRefreshButtonInPlace() {
+  const btn = document.getElementById("btn-refresh") as HTMLButtonElement | null;
+  if (!btn) return;
+  btn.textContent = manualRefreshing ? "…" : "Refresh";
+  btn.disabled = manualRefreshing;
+}
+
+function render(options: { force?: boolean; allowShrink?: boolean } = {}) {
   const root = document.getElementById("app");
   if (!root) return;
+
+  const sig = stateSignature();
+  if (!options.force && sig === lastRenderedSignature && root.firstElementChild) {
+    updateElapsedInPlace();
+    updateRefreshButtonInPlace();
+    return;
+  }
+  lastRenderedSignature = sig;
 
   const phase = normalizePhase(currentData.state, currentData.phase);
   const terminal = isTerminal(currentData.state, phase);
@@ -363,7 +453,7 @@ function render() {
             <span>${escapeHtml(shortLabel)}</span>
           </span>
           <span class="agent">${escapeHtml(agent.replace(/\.air-local$/i, ""))}</span>
-          ${elapsed ? `<span class="muted-dim">${escapeHtml(elapsed)}</span>` : ""}
+          <span class="muted-dim" id="flight-elapsed">${escapeHtml(elapsed)}</span>
         </div>
         <div class="head-right">
           ${canOpenLinks ? `<button class="btn btn-ghost" id="btn-follow" type="button">Scout</button>` : ""}
@@ -376,120 +466,164 @@ function render() {
     });
     document.getElementById("btn-expand-cancelled")?.addEventListener("click", () => {
       cancelledExpanded = true;
-      render();
+      render({ force: true, allowShrink: true });
     });
+    scheduleSizeSync(true);
     return;
   }
 
   const splitAgent = splitAgentLabel(agent);
-
-  root.innerHTML = `
-    <div class="flight-card">
-      <div class="flight-head">
-        <div class="head-left">
-          ${renderScoutMark(tone)}
-          <span class="agent-wrap">
-            <span class="agent">${escapeHtml(splitAgent.name)}</span>${splitAgent.host ? `<span class="agent-host">${escapeHtml(splitAgent.host)}</span>` : ""}
-          </span>
-          ${currentData.harness ? `<span class="meta-tag">${escapeHtml(currentData.harness)}</span>` : ""}
-          ${currentFlightId ? `<span class="muted-dim">${escapeHtml(currentFlightId)}</span>` : ""}
-        </div>
-        <div class="head-right">
-          <span class="state-cell tone-${tone}">
-            <span class="dot dot-${tone}"></span>
-            <span>${escapeHtml(phaseLabel(phase))}</span>
-          </span>
-          ${elapsed ? `<span class="elapsed">${escapeHtml(elapsed)}</span>` : ""}
-          <span class="head-sep" aria-hidden="true"></span>
-          ${
-            phase === "cancelled"
-              ? `<button class="btn btn-ghost" id="btn-collapse-cancelled" type="button">Minimize</button>`
-              : ""
-          }
-          ${
-            currentData.canCancel && !terminal
-              ? `<button class="btn btn-danger" id="btn-cancel" type="button">${cancelling ? "Cancelling…" : "Cancel"}</button>`
-              : ""
-          }
-          <button class="btn btn-ghost" id="btn-refresh" type="button">${polling ? "…" : "Refresh"}</button>
-          ${canOpenLinks ? `<button class="btn btn-ghost" id="btn-follow" type="button">Scout ↗</button>` : ""}
-        </div>
-      </div>
-
-      ${renderStepper(phase)}
-
-      <div class="flight-body">
-        ${errText && phase !== "cancelled" ? `<div class="err-quote">${escapeHtml(errText)}</div>` : ""}
-        ${errText && phase === "cancelled" ? `<div class="inspector-copy">${escapeHtml(errText)}</div>` : ""}
-        ${actionNotice ? `<div class="info-strip"><span>${escapeHtml(actionNotice)}</span></div>` : ""}
-
-        ${
-          events.length > 0
-            ? `<div class="tail">
-                ${events
-                  .map(
-                    (ev) => `
-                  <div class="tail-row">
-                    <span class="tail-ts">${escapeHtml(formatTime(ev.ts))}</span>
-                    <span class="tail-kind">${escapeHtml(ev.kind ?? ev.tool ?? "event")}</span>
-                    <span class="tail-msg">${escapeHtml(ev.summary ?? ev.title ?? "")}</span>
-                  </div>`,
-                  )
-                  .join("")}
-              </div>`
-            : `<div class="inspector-copy">${
-                terminal
-                  ? escapeHtml((currentData.summary ?? currentData.output ?? "Flight finished.").slice(0, 600))
-                  : "Listening for live harness tail events…"
-              }</div>`
-        }
-
-        ${
-          terminal && (currentData.summary || currentData.output) && events.length > 0
-            ? `<div class="inspector-copy">${escapeHtml((currentData.summary || currentData.output || "").slice(0, 600))}</div>`
-            : ""
-        }
-
-        ${
-          files.length > 0 || (canContext && terminal)
-            ? `<div class="flight-meta-row">
-                <div class="files">
-                  ${files
-                    .map(
-                      (f, idx) =>
-                        `<button class="pill ${activePreview?.path === f ? "pill-active" : ""}" data-file-idx="${idx}" type="button" title="${escapeHtml(f)}">${escapeHtml(basename(f))}</button>`,
-                    )
-                    .join("")}
-                </div>
-                ${canContext ? `<button class="btn btn-ghost" id="btn-attach" type="button">+ Attach summary</button>` : ""}
-              </div>`
-            : ""
-        }
-
-        ${renderPreviewBox()}
-      </div>
-
+  const headHtml = `
+    <div class="head-left">
+      ${renderScoutMark(tone)}
+      <span class="agent-wrap">
+        <span class="agent">${escapeHtml(splitAgent.name)}</span>${splitAgent.host ? `<span class="agent-host">${escapeHtml(splitAgent.host)}</span>` : ""}
+      </span>
+      ${currentData.harness ? `<span class="meta-tag">${escapeHtml(currentData.harness)}</span>` : ""}
+      ${currentFlightId ? `<span class="muted-dim flight-id-label">${escapeHtml(currentFlightId)}</span>` : ""}
+    </div>
+    <div class="head-right">
+      <span class="state-cell tone-${tone}">
+        <span class="dot dot-${tone}"></span>
+        <span>${escapeHtml(phaseLabel(phase))}</span>
+      </span>
+      <span class="elapsed" id="flight-elapsed">${escapeHtml(elapsed)}</span>
+      <span class="head-sep" aria-hidden="true"></span>
       ${
-        canMessage && currentFlightId
-          ? `<form class="flight-dock" id="followup-form">
-              <input
-                class="flight-dock-input"
-                id="followup-input"
-                type="text"
-                value="${escapeHtml(followUpText)}"
-                placeholder="${terminal ? "Continue this Scout task…" : "Send a follow-up to this flight…"}"
-              />
-              <button class="flight-dock-btn" type="submit">${terminal ? "Continue" : "Follow up"}</button>
-            </form>`
+        phase === "cancelled"
+          ? `<button class="btn btn-ghost" id="btn-collapse-cancelled" type="button">Minimize</button>`
           : ""
       }
+      ${
+        currentData.canCancel && !terminal
+          ? `<button class="btn btn-danger" id="btn-cancel" type="button">${cancelling ? "Cancelling…" : "Cancel"}</button>`
+          : ""
+      }
+      <button class="btn btn-ghost btn-refresh" id="btn-refresh" type="button"${manualRefreshing ? " disabled" : ""}>${manualRefreshing ? "…" : "Refresh"}</button>
+      ${canOpenLinks ? `<button class="btn btn-ghost" id="btn-follow" type="button">Scout ↗</button>` : ""}
     </div>
   `;
 
-  document.getElementById("btn-refresh")?.addEventListener("click", () => void pollOnce());
+  const bodyHtml = `
+    ${errText && phase !== "cancelled" ? `<div class="err-quote">${escapeHtml(errText)}</div>` : ""}
+    ${errText && phase === "cancelled" ? `<div class="inspector-copy">${escapeHtml(errText)}</div>` : ""}
+    ${actionNotice ? `<div class="info-strip"><span>${escapeHtml(actionNotice)}</span></div>` : ""}
+
+    ${
+      events.length > 0
+        ? `<div class="tail" id="flight-tail-list">
+            ${events
+              .map(
+                (ev) => `
+              <div class="tail-row">
+                <span class="tail-ts">${escapeHtml(formatTime(ev.ts))}</span>
+                <span class="tail-kind">${escapeHtml(ev.kind ?? ev.tool ?? "event")}</span>
+                <span class="tail-msg">${escapeHtml(ev.summary ?? ev.title ?? "")}</span>
+              </div>`,
+              )
+              .join("")}
+          </div>`
+        : `<div class="inspector-copy">${
+            terminal
+              ? escapeHtml((currentData.summary ?? currentData.output ?? "Flight finished.").slice(0, 600))
+              : "Listening for live harness tail events…"
+          }</div>`
+    }
+
+    ${
+      terminal && (currentData.summary || currentData.output) && events.length > 0
+        ? `<div class="inspector-copy">${escapeHtml((currentData.summary || currentData.output || "").slice(0, 600))}</div>`
+        : ""
+    }
+
+    ${
+      files.length > 0 || (canContext && terminal)
+        ? `<div class="flight-meta-row">
+            <div class="files">
+              ${files
+                .map(
+                  (f, idx) =>
+                    `<button class="pill ${activePreview?.path === f ? "pill-active" : ""}" data-file-idx="${idx}" type="button" title="${escapeHtml(f)}">${escapeHtml(basename(f))}</button>`,
+                )
+                .join("")}
+            </div>
+            ${canContext ? `<button class="btn btn-ghost" id="btn-attach" type="button">+ Attach summary</button>` : ""}
+          </div>`
+        : ""
+    }
+
+    ${renderPreviewBox()}
+  `;
+
+  // Preserve tail scroll position across live refreshes.
+  const prevTail = document.getElementById("flight-tail-list");
+  const prevTailScrollTop = prevTail ? prevTail.scrollTop : 0;
+  const wasNearBottom = prevTail ? prevTail.scrollHeight - prevTail.scrollTop - prevTail.clientHeight < 20 : true;
+
+  // Patch inside mounted .flight-card when present so the shell and follow-up dock stay intact.
+  const existingCard = root.querySelector<HTMLElement>(".flight-card");
+  if (existingCard) {
+    const headEl = existingCard.querySelector<HTMLElement>(".flight-head");
+    const stepperWrap = existingCard.querySelector<HTMLElement>("[data-stepper-slot]");
+    const bodyEl = existingCard.querySelector<HTMLElement>(".flight-body");
+    if (headEl) headEl.innerHTML = headHtml;
+    if (stepperWrap) stepperWrap.innerHTML = renderStepper(phase);
+    if (bodyEl) bodyEl.innerHTML = bodyHtml;
+
+    const existingDock = existingCard.querySelector<HTMLFormElement>("#followup-form");
+    const wantDock = Boolean(canMessage && currentFlightId);
+    if (wantDock && !existingDock) {
+      const dock = document.createElement("form");
+      dock.className = "flight-dock";
+      dock.id = "followup-form";
+      dock.innerHTML = `
+        <input class="flight-dock-input" id="followup-input" type="text" value="${escapeHtml(followUpText)}" placeholder="${terminal ? "Continue this Scout task…" : "Send a follow-up to this flight…"}" />
+        <button class="flight-dock-btn" id="followup-submit" type="submit">${terminal ? "Continue" : "Follow up"}</button>
+      `;
+      existingCard.appendChild(dock);
+      wireFollowupDock();
+    } else if (!wantDock && existingDock) {
+      existingDock.remove();
+    } else if (existingDock) {
+      const inputEl = existingDock.querySelector<HTMLInputElement>("#followup-input");
+      const submitEl = existingDock.querySelector<HTMLButtonElement>("#followup-submit");
+      if (inputEl) inputEl.placeholder = terminal ? "Continue this Scout task…" : "Send a follow-up to this flight…";
+      if (submitEl) submitEl.textContent = terminal ? "Continue" : "Follow up";
+    }
+  } else {
+    root.innerHTML = `
+      <div class="flight-card">
+        <div class="flight-head">${headHtml}</div>
+        <div data-stepper-slot>${renderStepper(phase)}</div>
+        <div class="flight-body">${bodyHtml}</div>
+        ${
+          canMessage && currentFlightId
+            ? `<form class="flight-dock" id="followup-form">
+                <input
+                  class="flight-dock-input"
+                  id="followup-input"
+                  type="text"
+                  value="${escapeHtml(followUpText)}"
+                  placeholder="${terminal ? "Continue this Scout task…" : "Send a follow-up to this flight…"}"
+                />
+                <button class="flight-dock-btn" id="followup-submit" type="submit">${terminal ? "Continue" : "Follow up"}</button>
+              </form>`
+            : ""
+        }
+      </div>
+    `;
+    wireFollowupDock();
+  }
+
+  const nextTail = document.getElementById("flight-tail-list");
+  if (nextTail) {
+    nextTail.scrollTop = wasNearBottom ? nextTail.scrollHeight : prevTailScrollTop;
+  }
+
+  document.getElementById("btn-refresh")?.addEventListener("click", () => void pollOnce({ manual: true }));
   document.getElementById("btn-collapse-cancelled")?.addEventListener("click", () => {
     cancelledExpanded = false;
-    render();
+    render({ force: true, allowShrink: true });
   });
   document.getElementById("btn-cancel")?.addEventListener("click", () => void cancelCurrentFlight());
   document.getElementById("btn-follow")?.addEventListener("click", () => {
@@ -499,36 +633,14 @@ function render() {
     const text = `[Scout ${currentFlightId ?? ""} (${phase})] ${currentData.summary ?? currentData.output ?? ""}`.trim();
     void app.updateModelContext({ content: [{ type: "text", text }] });
     actionNotice = "Attached summary to your next message.";
-    render();
+    render({ force: true });
   });
   document.getElementById("btn-close-preview")?.addEventListener("click", () => {
     activePreview = null;
-    render();
+    render({ force: true, allowShrink: true });
   });
   document.getElementById("btn-open-tab")?.addEventListener("click", () => {
     if (activePreview?.path) openFileInTab(activePreview.path);
-  });
-
-  const inputEl = document.getElementById("followup-input") as HTMLInputElement | null;
-  inputEl?.addEventListener("input", () => {
-    followUpText = inputEl.value;
-  });
-
-  document.getElementById("followup-form")?.addEventListener("submit", (event) => {
-    event.preventDefault();
-    const msg = followUpText.trim();
-    if (!msg || !currentFlightId) return;
-    const verb = terminal ? "Continue" : "Follow up on";
-    const param = terminal ? `continue="${currentFlightId}"` : `ref="${currentFlightId}"`;
-    followUpText = "";
-    actionNotice = `Sent ${terminal ? "continuation" : "follow-up"} to conversation.`;
-    render();
-    void app
-      .sendMessage({
-        role: "user",
-        content: [{ type: "text", text: `${verb} Scout task ${currentFlightId} (${param}): ${msg}` }],
-      })
-      .catch(() => {});
   });
 
   for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>("[data-file-idx]"))) {
@@ -538,46 +650,160 @@ function render() {
       if (filePath) void loadFilePreview(filePath);
     });
   }
+
+  scheduleSizeSync(options.allowShrink ?? true);
 }
 
-async function pollOnce() {
+function wireFollowupDock() {
+  const inputEl = document.getElementById("followup-input") as HTMLInputElement | null;
+  inputEl?.addEventListener("input", () => {
+    followUpText = inputEl.value;
+  });
+
+  document.getElementById("followup-form")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const msg = followUpText.trim();
+    if (!msg || !currentFlightId) return;
+    const phase = normalizePhase(currentData.state, currentData.phase);
+    const terminal = isTerminal(currentData.state, phase);
+    const verb = terminal ? "Continue" : "Follow up on";
+    const param = terminal ? `continue="${currentFlightId}"` : `ref="${currentFlightId}"`;
+    followUpText = "";
+    if (inputEl) inputEl.value = "";
+    actionNotice = `Sent ${terminal ? "continuation" : "follow-up"} to conversation.`;
+    render({ force: true });
+    void app
+      .sendMessage({
+        role: "user",
+        content: [{ type: "text", text: `${verb} Scout task ${currentFlightId} (${param}): ${msg}` }],
+      })
+      .catch(() => {});
+  });
+}
+
+function nextPollDelayMs(): number {
+  if (consecutiveErrors > 0) {
+    return POLL_ERROR_STEPS_MS[Math.min(consecutiveErrors - 1, POLL_ERROR_STEPS_MS.length - 1)]!;
+  }
+  if (unchangedPolls >= 2) {
+    const idx = Math.min(unchangedPolls - 2, POLL_IDLE_STEPS_MS.length - 1);
+    return POLL_IDLE_STEPS_MS[idx]!;
+  }
+  return POLL_ACTIVE_MS;
+}
+
+async function pollOnce(options: { manual?: boolean } = {}) {
   if (!currentFlightId || polling) return;
   polling = true;
-  render();
+  lastPollAt = Date.now();
+  if (options.manual) {
+    manualRefreshing = true;
+    unchangedPolls = 0;
+    consecutiveErrors = 0;
+    updateRefreshButtonInPlace();
+  }
+  const beforeSig = stateSignature();
   try {
     const res = await app.callServerTool({
       name: "scout_flight_tail",
       arguments: { flightId: currentFlightId, limit: 20 },
     });
     currentData = { ...currentData, ...extractFromToolResult(res) };
-    if (isTerminal(currentData.state, currentData.phase)) stopPolling();
+    consecutiveErrors = 0;
+    const afterSig = stateSignature();
+    if (afterSig === beforeSig) {
+      unchangedPolls += 1;
+      updateElapsedInPlace();
+    } else {
+      unchangedPolls = 0;
+      render({ allowShrink: false });
+    }
+    if (isTerminal(currentData.state, currentData.phase)) {
+      stopPolling();
+      render({ allowShrink: true });
+    }
   } catch {
-    // Keep last known snapshot on transient poll errors
+    consecutiveErrors += 1;
   } finally {
     polling = false;
-    render();
+    if (manualRefreshing) {
+      manualRefreshing = false;
+      updateRefreshButtonInPlace();
+    }
   }
+}
+
+function scheduleNextPoll() {
+  if (pollTimer !== null) {
+    window.clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  if (!currentFlightId || isTerminal(currentData.state, currentData.phase)) {
+    stopPolling();
+    return;
+  }
+  if (document.hidden) return;
+  if (pollingStartedAt > 0 && Date.now() - pollingStartedAt > POLL_MAX_DURATION_MS) {
+    stopPolling();
+    return;
+  }
+  const delay = nextPollDelayMs();
+  pollTimer = window.setTimeout(async () => {
+    pollTimer = null;
+    if (document.hidden || !currentFlightId || isTerminal(currentData.state, currentData.phase)) return;
+    await pollOnce();
+    if (currentFlightId && !isTerminal(currentData.state, currentData.phase) && !document.hidden) {
+      scheduleNextPoll();
+    }
+  }, delay);
 }
 
 function startPolling() {
   stopPolling();
   if (!currentFlightId || isTerminal(currentData.state, currentData.phase)) return;
-  void pollOnce();
-  pollTimer = window.setInterval(() => {
-    if (isTerminal(currentData.state, currentData.phase)) {
-      stopPolling();
-      return;
+  pollingStartedAt = Date.now();
+  unchangedPolls = 0;
+  consecutiveErrors = 0;
+  // Wait one interval instead of firing an immediate redundant poll right after ontoolresult.
+  scheduleNextPoll();
+  elapsedTimer = window.setInterval(() => {
+    if (!document.hidden && !isTerminal(currentData.state, currentData.phase)) {
+      updateElapsedInPlace();
     }
-    void pollOnce();
-  }, 2500);
+  }, 5_000);
 }
 
 function stopPolling() {
   if (pollTimer !== null) {
-    window.clearInterval(pollTimer);
+    window.clearTimeout(pollTimer);
     pollTimer = null;
   }
+  if (elapsedTimer !== null) {
+    window.clearInterval(elapsedTimer);
+    elapsedTimer = null;
+  }
 }
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    if (pollTimer !== null) {
+      window.clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    return;
+  }
+  if (!currentFlightId || isTerminal(currentData.state, currentData.phase)) return;
+  const elapsedSinceLast = Date.now() - lastPollAt;
+  if (elapsedSinceLast >= POLL_MIN_RESUME_GAP_MS) {
+    void pollOnce().then(() => {
+      if (currentFlightId && !isTerminal(currentData.state, currentData.phase) && !document.hidden) {
+        scheduleNextPoll();
+      }
+    });
+  } else {
+    scheduleNextPoll();
+  }
+});
 
 app.ontoolinput = ({ arguments: args }) => {
   const a = (args ?? {}) as Record<string, any>;
@@ -613,10 +839,11 @@ app.onhostcontextchanged = (ctx) => {
 
 async function boot() {
   await app.connect();
+  appConnected = true;
   const ctx = app.getHostContext();
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-  render();
+  render({ force: true, allowShrink: true });
 }
 
 void boot();

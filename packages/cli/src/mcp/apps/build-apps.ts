@@ -109,10 +109,32 @@ code, pre, .mono {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: nowrap;
   gap: 10px;
   min-height: 36px;
   padding: 7px 12px;
   border-bottom: 1px solid var(--s-line);
+}
+.flight-head .head-left,
+.flight-head .head-right {
+  flex-wrap: nowrap;
+}
+.flight-head .head-left {
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+.flight-head .head-right {
+  flex: 0 0 auto;
+}
+.flight-id-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.btn-refresh {
+  min-width: 56px;
+  text-align: center;
+  flex-shrink: 0;
 }
 .scout-mark {
   width: 14px;
