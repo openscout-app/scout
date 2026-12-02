@@ -56,9 +56,11 @@ export function registerBrowserTools(
   server.registerTool(
     "scua_browser_open",
     {
-      description: "Open a URL in a real non-headless browser through Scout (prefers live Chrome/Safari companion, then auto-launched managed Chrome over CDP, then Safari). Use this instead of headless browsers.",
+      description: "Open a URL in a real non-headless browser through Scout (defaults managed Chrome to Scout Computer's virtual agent screen with live PiP preview and supervision HUD so the operator's desktop and mouse stay untouched; pass screen='live' to open on the user's screen). Use this instead of headless browsers.",
       inputSchema: {
         url: z.string().url(),
+        screen: z.enum(["agent", "live"]).optional(),
+        pip: z.boolean().optional(),
         profile: z.string().optional(),
         adapter: adapterSchema,
         mode: modeSchema,
@@ -72,6 +74,8 @@ export function registerBrowserTools(
         action: "open",
         driverId: defaultDriverId,
         url: args.url,
+        screen: args.screen,
+        pip: args.pip,
         profile: args.profile,
         adapter: args.adapter,
         mode: args.mode,

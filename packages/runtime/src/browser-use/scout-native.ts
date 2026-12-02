@@ -17,6 +17,7 @@ import type {
   BrowserLease,
   BrowserProfileInfo,
   BrowserReceipt,
+  BrowserWindowBounds,
 } from "@openscout/protocol";
 import type { BrowserAdapter } from "./adapter.js";
 
@@ -48,6 +49,7 @@ export type ScoutNativeBrowserOptions = {
     cdpPort: number;
     url?: string;
     background?: boolean;
+    windowBounds?: BrowserWindowBounds;
   }) => Promise<void>;
   /** Optional injection for opening a URL in the user's regular Chrome. */
   openRegularUrl?: (url: string) => Promise<void>;
@@ -401,6 +403,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     cdpPort: number;
     url?: string;
     background?: boolean;
+    windowBounds?: BrowserWindowBounds;
   }): Promise<void> {
     const chromeArgs = [
       `--user-data-dir=${args.profileDir}`,
@@ -408,9 +411,15 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
       "--no-first-run",
       "--no-default-browser-check",
       "--disable-background-timer-throttling",
+      ...(args.windowBounds
+        ? [
+            `--window-position=${args.windowBounds.x},${args.windowBounds.y}`,
+            `--window-size=${args.windowBounds.width},${args.windowBounds.height}`,
+          ]
+        : []),
       ...(args.url ? [args.url] : ["about:blank"]),
     ];
-    if (process.platform === "darwin" && args.background) {
+    if (process.platform === "darwin" && (args.background || Boolean(args.windowBounds))) {
       const appBundle = args.chromeBin.includes(".app/Contents/MacOS/")
         ? args.chromeBin.slice(0, args.chromeBin.indexOf(".app/Contents/MacOS/") + 4)
         : args.chromeBin;
@@ -428,7 +437,12 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     child.unref();
   }
 
-  async function ensureCdpReady(profileName: string, url?: string, background?: boolean): Promise<{ port: number; wsUrl?: string }> {
+  async function ensureCdpReady(
+    profileName: string,
+    url?: string,
+    background?: boolean,
+    windowBounds?: BrowserWindowBounds,
+  ): Promise<{ port: number; wsUrl?: string }> {
     const existing = await findLiveCdpPort(profileName);
     if (existing) return existing;
 
@@ -438,7 +452,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     }
     const profileDir = await resolveProfileDir(profileName);
     const launcher = options.launchChrome ?? defaultLaunchChrome;
-    await launcher({ chromeBin, profileDir, cdpPort: defaultCdpPort, url, background });
+    await launcher({ chromeBin, profileDir, cdpPort: defaultCdpPort, url, background, windowBounds });
 
     const deadline = Date.now() + CHROME_LAUNCH_TIMEOUT_MS;
     while (Date.now() < deadline) {
@@ -621,7 +635,9 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
             };
           }
           const wasRunning = Boolean(await findLiveCdpPort(profileName));
-          const cdp = await ensureCdpReady(profileName, request.url, request.background);
+          const isAgentSpace = request.screen !== "live";
+          const keepBackground = request.background ?? isAgentSpace;
+          const cdp = await ensureCdpReady(profileName, request.url, keepBackground, request.windowBounds);
           let target: CdpTarget;
           if (!wasRunning) {
             target = await pickTarget(cdp.port, { ...request, url: request.url });
@@ -633,7 +649,26 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
           }
           const pageInfo = await withPage(target, async (session) => {
             await session.call("Page.enable");
-            if (!request.background) {
+            if (request.windowBounds) {
+              const win = await session
+                .call<{ windowId?: number }>("Browser.getWindowForTarget", { targetId: target.id })
+                .catch(() => null);
+              if (typeof win?.windowId === "number") {
+                await session
+                  .call("Browser.setWindowBounds", {
+                    windowId: win.windowId,
+                    bounds: {
+                      left: request.windowBounds.x,
+                      top: request.windowBounds.y,
+                      width: request.windowBounds.width,
+                      height: request.windowBounds.height,
+                      windowState: "normal",
+                    },
+                  })
+                  .catch(() => {});
+              }
+            }
+            if (!keepBackground) {
               await session.call("Page.bringToFront").catch(() => {});
             }
             if (wasRunning && !request.newTab && target.url !== request.url) {
