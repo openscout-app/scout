@@ -10,7 +10,7 @@ import {
   type CollaborationRecord, type FlightRecord, type ScoutDeliverRequest, type ScoutDeliverResponse, type WorkItemRecord,
   type ConversationDefinition, type VercelBoardChannelMirrorStatus, type VercelBoardHandoff, type VercelBoardHandoffEvent, type VercelBoardHandoffsResponse,
   type VercelBoardBoardsResponse, type VercelBoardListing,
-  type VercelBoardMessagesResponse, type VercelBoardMirrorState, type VercelBoardMirroredMessage, type VercelBoardPromoteRequest, type VercelBoardPromoteResponse, type VercelBoardRoleRequest, type VercelBoardRoleResponse,
+  type VercelBoardMessagesResponse, type VercelBoardMirrorState, type VercelBoardMirroredMessage, type VercelBoardPromoteRequest, type VercelBoardPromoteResponse, type VercelBoardFollowRequest, type VercelBoardFollowResponse, type VercelBoardRoleRequest, type VercelBoardRoleResponse,
   type VercelBoardClaimStatus, type VercelBoardDispatchConfig, type VercelBoardDispatcherStatus, type VercelBoardDispatchRunRequest, type VercelBoardDispatchRunResponse, type VercelBoardDispatchSetRequest,
   type VercelBoardRoomRouterStatus,
   stableChannelId,
@@ -371,7 +371,7 @@ export class BrokerVercelBoardService {
   private follow(live: LiveConnection, channel: string): void {
     let backoff = 1_000;
     const loop = async () => {
-      while (!live.abort.signal.aborted) {
+      while (!live.abort.signal.aborted && vercelBoardMirroredChannels(live.config).includes(channel)) {
         const blocked = live.readsBlockedUntil - this.now();
         if (blocked > 0) { await this.sleep(live, blocked); continue; }
         try {
@@ -1498,6 +1498,75 @@ export class BrokerVercelBoardService {
     if (live.state === "connecting" && this.options.autoStart === false) live.state = "following";
     for (const channel of config.channels) await this.room(live, channel).catch(error => this.options.warn?.(`[vercel-board] room for ${channel} not made`, error));
     return { connection: config, status: this.statusOf(live), ...(probe ? { probe } : {}) };
+  }
+
+  /**
+   * Add or remove a followed channel on an existing connection without re-running
+   * the setup probe or disrupting held leases on other channels.
+   */
+  async followChannel(request: VercelBoardFollowRequest): Promise<VercelBoardFollowResponse> {
+    if (request?.actorId !== this.options.operatorId) {
+      throw new VercelBoardServiceError(403, "operator_required", "Only the operator changes followed Board channels.");
+    }
+    const live = this.requireLive(request.connectionId);
+    const channel = typeof request.channel === "string" ? request.channel.trim() : "";
+    if (!isVercelBoardChannelPath(channel)) {
+      throw new VercelBoardServiceError(400, "invalid_request", "channel must be a Board channel path.");
+    }
+    if (channel === live.config.probeChannel) {
+      throw new VercelBoardServiceError(400, "invalid_request", `The probe channel ${channel} cannot be followed.`);
+    }
+    const currentlyFollowed = live.config.channels.includes(channel);
+    if (request.remove) {
+      if (!currentlyFollowed) {
+        return { connectionId: live.config.id, channel, followed: false, conversationId: null, changed: false, status: this.statusOf(live) };
+      }
+      const nextChannels = live.config.channels.filter(entry => entry !== channel);
+      if (nextChannels.length === 0) {
+        throw new VercelBoardServiceError(400, "last_channel", "A Board connection must follow at least one channel.");
+      }
+      const nextMirror = live.config.mirror !== undefined ? live.config.mirror.filter(entry => entry !== channel) : undefined;
+      const nextSelfServe = live.config.selfServe !== undefined ? live.config.selfServe.filter(entry => entry !== channel) : undefined;
+      const nextSyncChannels = live.config.syncChannels !== undefined ? live.config.syncChannels.filter(entry => entry !== channel) : undefined;
+      const nextConfig: VercelBoardConnectionConfig = {
+        ...live.config,
+        channels: nextChannels,
+        ...(nextMirror !== undefined ? { mirror: nextMirror } : {}),
+        ...(nextSelfServe !== undefined ? { selfServe: nextSelfServe } : {}),
+        ...(nextSyncChannels !== undefined ? { syncChannels: nextSyncChannels } : {}),
+      };
+      await this.file.put(nextConfig);
+      live.config.channels = nextChannels;
+      if (nextMirror !== undefined) live.config.mirror = nextMirror;
+      if (nextSelfServe !== undefined) live.config.selfServe = nextSelfServe;
+      if (nextSyncChannels !== undefined) live.config.syncChannels = nextSyncChannels;
+      live.phases.delete(channel);
+      live.boardList = undefined;
+      return { connectionId: live.config.id, channel, followed: false, conversationId: null, changed: true, status: this.statusOf(live) };
+    }
+
+    if (currentlyFollowed) {
+      const conversationId = await this.room(live, channel);
+      return { connectionId: live.config.id, channel, followed: true, conversationId, changed: false, status: this.statusOf(live) };
+    }
+
+    const nextChannels = [...live.config.channels, channel];
+    const nextMirror = live.config.mirror !== undefined ? [...new Set([...live.config.mirror, channel])] : undefined;
+    const nextConfig: VercelBoardConnectionConfig = {
+      ...live.config,
+      channels: nextChannels,
+      ...(nextMirror !== undefined ? { mirror: nextMirror } : {}),
+    };
+    await this.file.put(nextConfig);
+    live.config.channels = nextChannels;
+    if (nextMirror !== undefined) live.config.mirror = nextMirror;
+    live.boardList = undefined;
+    const conversationId = await this.room(live, channel);
+    if (this.options.autoStart !== false && live.config.followMode !== "board" && !live.abort.signal.aborted) {
+      this.follow(live, channel);
+    }
+    this.wake(live);
+    return { connectionId: live.config.id, channel, followed: true, conversationId, changed: true, status: this.statusOf(live) };
   }
 
   /** Create, claim and complete one task in the scratch channel. The connection is verified only when it completes. */

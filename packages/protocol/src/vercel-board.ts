@@ -497,6 +497,26 @@ export interface VercelBoardPromoteResponse {
   created: boolean;
 }
 
+/** Add or remove a followed channel on an existing Board connection without re-probing. */
+export interface VercelBoardFollowRequest {
+  connectionId: string;
+  channel: string;
+  actorId: string;
+  /** When true, unfollow the channel instead of following it. */
+  remove?: boolean;
+}
+
+export interface VercelBoardFollowResponse {
+  connectionId: string;
+  channel: string;
+  followed: boolean;
+  /** The channel's Scout room when followed; null when unfollowed. */
+  conversationId: string | null;
+  /** True when the connection's followed channel list changed. */
+  changed: boolean;
+  status: VercelBoardConnectionStatus;
+}
+
 /**
  * A channel's mirror. `not_mirrored`: Scout keeps no copy, and views read the
  * board. `backfilling`: the first bulk read. `mirrored`: a local copy kept up

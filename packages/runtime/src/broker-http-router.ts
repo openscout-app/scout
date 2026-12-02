@@ -1388,6 +1388,7 @@ export function createBrokerHttpRouter(
       if (forwardedNodeId) { json(response, 403, { error: "vercel_board_local_only" }); return; }
       const input = await readRequestBody<Record<string, any>>(request, { maxBytes: 256 * 1024 });
       if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/connect") { json(response, 200, await board.connect(input as any)); return; }
+      if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/follow") { json(response, 200, await board.followChannel(input as any)); return; }
       if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/claim") { json(response, 200, await board.claim(input as any)); return; }
       if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/dispatcher") { json(response, 200, await board.setDispatch(input as any)); return; }
       if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/dispatcher/run") { json(response, 200, await board.runDispatcher(input as any)); return; }

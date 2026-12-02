@@ -50,6 +50,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/shows/:id/bytes": "local",
   "POST /v1/integrations/vercel-board/claim": "local",
   "POST /v1/integrations/vercel-board/connect": "local",
+  "POST /v1/integrations/vercel-board/follow": "local",
   "POST /v1/integrations/vercel-board/dispatcher": "local",
   "POST /v1/integrations/vercel-board/dispatcher/run": "local",
   "POST /v1/integrations/vercel-board/plan": "local",

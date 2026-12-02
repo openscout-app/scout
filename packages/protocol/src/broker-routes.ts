@@ -77,6 +77,7 @@ export const scoutBrokerPaths = {
     taskNotify: "/v1/tasks/notify",
     taskReadyDecide: "/v1/tasks/ready/decide",
     vercelBoardConnect: "/v1/integrations/vercel-board/connect",
+    vercelBoardFollow: "/v1/integrations/vercel-board/follow",
     vercelBoardStatus: "/v1/integrations/vercel-board/status",
     vercelBoardClaim: "/v1/integrations/vercel-board/claim",
     vercelBoardPlan: "/v1/integrations/vercel-board/plan",
