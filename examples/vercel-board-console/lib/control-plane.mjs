@@ -70,6 +70,38 @@ export const CONTROL_SCHEMAS = Object.freeze([
     },
   },
   {
+    name: "scout-host",
+    version: 2,
+    description: "Per-host Scout convergence, presence, and hardware/runtime specs card",
+    schema: {
+      type: "object",
+      required: ["host", "state", "appliedRevision", "following", "seenAt"],
+      additionalProperties: false,
+      properties: {
+        host: { type: "string", minLength: 1, maxLength: 128 },
+        nodeId: { type: "string", minLength: 1, maxLength: 128 },
+        state: { type: "string", enum: ["online", "asleep", "offline"] },
+        appliedRevision: { type: "integer", minimum: 0 },
+        following: { type: "array", items: { type: "string", maxLength: 256 }, maxItems: 200 },
+        agentCount: { type: "integer", minimum: 0 },
+        seenAt: { type: "string", maxLength: 64 },
+        specs: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            platform: { type: "string", maxLength: 64 },
+            arch: { type: "string", maxLength: 32 },
+            cpus: { type: "integer", minimum: 0 },
+            memoryGb: { type: "number", minimum: 0 },
+            nodeVersion: { type: "string", maxLength: 32 },
+            scoutVersion: { type: "string", maxLength: 32 },
+            harnesses: { type: "array", items: { type: "string", maxLength: 32 }, maxItems: 20 },
+          },
+        },
+      },
+    },
+  },
+  {
     name: "scout-team-defaults",
     version: 1,
     description: "Shared recommended channel defaults for a Board",
@@ -223,7 +255,9 @@ async function snapshotFromHandle(meta, client) {
     }
 
     if (kind === "host") {
-      const parsed = extractControlBlock(msg, "scout-host", 1);
+      const parsedV2 = extractControlBlock(msg, "scout-host", 2);
+      const parsed = parsedV2 ?? extractControlBlock(msg, "scout-host", 1);
+      const hostSchema = parsedV2 ? "scout-host@2" : "scout-host@1";
       if (parsed && typeof parsed.host === "string") {
         rawHostCards.push({
           messageId: id,
@@ -234,9 +268,10 @@ async function snapshotFromHandle(meta, client) {
           appliedRevision: Number.isInteger(parsed.appliedRevision) ? parsed.appliedRevision : 0,
           following: Array.isArray(parsed.following) ? parsed.following : [],
           agentCount: Number.isInteger(parsed.agentCount) ? parsed.agentCount : undefined,
+          specs: parsed.specs && typeof parsed.specs === "object" ? parsed.specs : null,
           seenAt: typeof parsed.seenAt === "string" ? parsed.seenAt : (editedAt ?? new Date().toISOString()),
         });
-        controlMessages.push({ id, kind, schema: "scout-host@1", principal, revision, editedAt, summary, labels, data: parsed });
+        controlMessages.push({ id, kind, schema: hostSchema, principal, revision, editedAt, summary, labels, data: parsed });
       }
       continue;
     }
@@ -369,13 +404,14 @@ async function seedLocalBoard(handle, config) {
       appliedRevision: appliedRev,
       following: host.following,
       agentCount: host.agentCount,
+      ...(host.specs ? { specs: host.specs } : {}),
       seenAt: nowIso,
     };
     await handle.post(SCOUT_CONTROL_CHANNEL, {
       id: `host-${config.id}-${host.host}`,
       labels: { kind: "host", host: host.host, state: host.state },
       noSync: true,
-      text: formatControlBlock(`Host ${host.host} (${host.state}, rev ${appliedRev})`, "scout-host", 1, hostCard),
+      text: formatControlBlock(`Host ${host.host} (${host.state}, rev ${appliedRev})`, "scout-host", host.specs ? 2 : 1, hostCard),
     });
   }
 }
@@ -414,9 +450,9 @@ async function createLocalPool(env) {
       recommended: ["general", "scout/tasks", "releases"],
       defaultRoles: { "scout/tasks": "builder" },
       hosts: [
-        { host: "air-local", nodeId: "air-local-openscout", state: "online", appliedRevision: 1, following: ["general", "releases", "scout/tasks"], agentCount: 4 },
-        { host: "arts-mini", nodeId: "arts-mini-openscout", state: "online", appliedRevision: 1, following: ["general", "releases", "scout/tasks"], agentCount: 2 },
-        { host: "archie-mbp", nodeId: "archie-mbp-openscout", state: "asleep", appliedRevision: 0, following: ["general"], agentCount: 1 },
+        { host: "air-local", nodeId: "air-local-openscout", state: "online", appliedRevision: 1, following: ["general", "releases", "scout/tasks"], agentCount: 4, specs: { platform: "macOS", arch: "arm64", cpus: 10, memoryGb: 24, nodeVersion: "22.22.0", scoutVersion: "0.6.1", harnesses: ["claude", "codex", "antigravity"] } },
+        { host: "arts-mini", nodeId: "arts-mini-openscout", state: "online", appliedRevision: 1, following: ["general", "releases", "scout/tasks"], agentCount: 2, specs: { platform: "macOS", arch: "arm64", cpus: 10, memoryGb: 32, nodeVersion: "22.22.0", scoutVersion: "0.6.1", harnesses: ["claude", "codex"] } },
+        { host: "archie-mbp", nodeId: "archie-mbp-openscout", state: "asleep", appliedRevision: 0, following: ["general"], agentCount: 1, specs: { platform: "macOS", arch: "arm64", cpus: 12, memoryGb: 36, nodeVersion: "22.22.0", scoutVersion: "0.6.1", harnesses: ["claude"] } },
       ],
     },
     {
@@ -698,13 +734,14 @@ async function convergeOnlineLocalHosts(meta, handle) {
       appliedRevision: snap.manifestRevision,
       following: followed,
       ...(Number.isInteger(h.agentCount) ? { agentCount: h.agentCount } : {}),
+      ...(h.specs ? { specs: h.specs } : {}),
       seenAt: new Date().toISOString(),
     };
     const msg = snap.controlMessages.find((m) => m.id === h.messageId);
     if (!msg) continue;
     await handle.edit(
       h.messageId,
-      formatControlBlock(`Host ${h.host} (online, rev ${snap.manifestRevision})`, "scout-host", 1, nextCard),
+      formatControlBlock(`Host ${h.host} (online, rev ${snap.manifestRevision})`, "scout-host", h.specs ? 2 : 1, nextCard),
       { revision: msg.revision },
     ).catch(() => null);
   }
@@ -729,6 +766,10 @@ export async function updateHostState(input, env = process.env, upstream = globa
     : (existing?.following ?? []);
   const appliedRevision = nextState === "online" ? snap.manifestRevision : (existing?.appliedRevision ?? 0);
 
+  const specs = input?.specs && typeof input.specs === "object"
+    ? input.specs
+    : (existing?.specs ?? null);
+
   const nextCard = {
     host: hostName,
     nodeId: typeof input.nodeId === "string" && input.nodeId ? input.nodeId : (existing?.nodeId ?? `${hostName}-openscout`),
@@ -736,9 +777,10 @@ export async function updateHostState(input, env = process.env, upstream = globa
     appliedRevision,
     following: followed,
     ...(Number.isInteger(input.agentCount) ? { agentCount: input.agentCount } : existing?.agentCount != null ? { agentCount: existing.agentCount } : {}),
+    ...(specs ? { specs } : {}),
     seenAt: new Date().toISOString(),
   };
-  const text = formatControlBlock(`Host ${hostName} (${nextState}, rev ${appliedRevision})`, "scout-host", 1, nextCard);
+  const text = formatControlBlock(`Host ${hostName} (${nextState}, rev ${appliedRevision})`, "scout-host", specs ? 2 : 1, nextCard);
 
   if (existing) {
     const msg = snap.controlMessages.find((m) => m.id === existing.messageId);

@@ -18,7 +18,7 @@
  * Mark host asleep before sleep/shutdown:
  *   VERCEL_BOARD_TOKEN=... node scripts/scout-host-sync.mjs --team my-team --board General --sleep
  */
-import { hostname } from "node:os";
+import { arch, cpus, hostname, platform, totalmem } from "node:os";
 import { spawnSync } from "node:child_process";
 import {
   SCOUT_CONTROL_CHANNEL,
@@ -81,6 +81,23 @@ function buildEnv(opts) {
   };
 }
 
+function detectHostSpecs() {
+  const scoutRes = spawnSync("scout", ["--version"], { encoding: "utf8" });
+  const scoutVersion = scoutRes.status === 0 ? scoutRes.stdout.trim().split(/\s+/)[0] : undefined;
+  const harnessCandidates = ["claude", "codex", "opencode", "pi", "cursor", "kimi", "grok"];
+  const harnesses = harnessCandidates.filter((bin) => spawnSync("which", [bin], { encoding: "utf8" }).status === 0);
+  const osName = platform() === "darwin" ? "macOS" : platform() === "linux" ? "Linux" : platform();
+  return {
+    platform: osName,
+    arch: arch(),
+    cpus: cpus().length,
+    memoryGb: Math.round((totalmem() / (1024 ** 3)) * 10) / 10,
+    nodeVersion: process.versions.node,
+    ...(scoutVersion ? { scoutVersion } : {}),
+    harnesses,
+  };
+}
+
 function applyScoutCliChannels(board, followed) {
   // Best-effort bridge into the local `scout` CLI when `--apply-scout` is passed.
   const check = spawnSync("scout", ["--version"], { encoding: "utf8" });
@@ -101,8 +118,9 @@ async function reconcileOnce(opts, env, desiredState = "online") {
   if (desiredState === "online" && opts.applyScout) {
     applyScoutCliChannels(board, followed);
   }
+  const specs = detectHostSpecs();
   const updated = await updateHostState(
-    { boardId: board.id, host: opts.host, state: desiredState },
+    { boardId: board.id, host: opts.host, state: desiredState, agentCount: specs.harnesses.length, specs },
     env,
   );
   const rev = updated.board.manifestRevision;
