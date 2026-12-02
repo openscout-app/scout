@@ -65,6 +65,9 @@ PROJECT_NAME="${VERCEL_PROJECT:-scout-board-console}"
 npx --yes vercel link --yes --project "$PROJECT_NAME" --token "$VERCEL_TOKEN" --scope "$VERCEL_TEAM"
 printf '%s' "$VERCEL_TOKEN" | npx --yes vercel env add VERCEL_TOKEN production --token "$VERCEL_TOKEN" --scope "$VERCEL_TEAM" --force
 printf '%s' "$VERCEL_TEAM" | npx --yes vercel env add VERCEL_TEAM production --token "$VERCEL_TOKEN" --scope "$VERCEL_TEAM" --force
+if [ -n "${VERCEL_BOARDS:-${VERCEL_BOARD:-}}" ]; then
+  printf '%s' "${VERCEL_BOARDS:-$VERCEL_BOARD}" | npx --yes vercel env add VERCEL_BOARDS production --token "$VERCEL_TOKEN" --scope "$VERCEL_TEAM" --force
+fi
 
 # Enable Vercel Authentication (seamless "Log in with Vercel" door) on all deployments including production:
 SSO_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X PATCH \

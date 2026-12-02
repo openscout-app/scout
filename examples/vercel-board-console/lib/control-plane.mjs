@@ -515,7 +515,7 @@ async function resolveTargets(env = process.env, upstream = globalThis.fetch) {
   }
   const listed = await listRes.json();
   const rawBoards = Array.isArray(listed?.boards) ? listed.boards : [];
-  const filterNames = (env.VERCEL_BOARDS ?? "")
+  const filterNames = (env.VERCEL_BOARDS ?? env.VERCEL_BOARD ?? "")
     .split(",")
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
