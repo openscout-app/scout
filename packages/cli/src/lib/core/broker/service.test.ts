@@ -2646,9 +2646,28 @@ describe("resolveScoutSenderId", () => {
     mkdirSync(scratch, { recursive: true });
     process.env.OPENSCOUT_OPERATOR_NAME = "arach";
 
-    const senderId = await resolveScoutSenderId(null, scratch);
+    const senderId = await resolveScoutSenderId(null, scratch, {} as NodeJS.ProcessEnv);
 
     expect(senderId).toBe("arach");
+  });
+
+  test("uses a non-operator agent id outside a project for coding-agent hosts", async () => {
+    const home = useIsolatedOpenScoutHome();
+    const scratch = join(home, "openscout-workspace");
+    mkdirSync(scratch, { recursive: true });
+    process.env.OPENSCOUT_OPERATOR_NAME = "operator";
+
+    const agySender = await resolveScoutSenderId(null, scratch, {
+      ANTIGRAVITY_CONVERSATION_ID: "conv-123",
+    } as NodeJS.ProcessEnv);
+    expect(agySender).toMatch(/^openscout-workspace\./);
+    expect(agySender).not.toBe("operator");
+
+    const claudeSender = await resolveScoutSenderId(null, scratch, {
+      CLAUDECODE: "1",
+    } as NodeJS.ProcessEnv);
+    expect(claudeSender).toMatch(/^openscout-workspace\./);
+    expect(claudeSender).not.toBe("operator");
   });
 
   test("prefers OPENSCOUT_AGENT when present", async () => {
