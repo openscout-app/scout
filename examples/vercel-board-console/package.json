@@ -1,0 +1,20 @@
+{
+  "name": "@openscout/vercel-board-console",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Self-hosted, Vercel-deployable fleet control console for OpenScout CLI powered by @vercel/board's native scout/control channel.",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "dev": "node server.mjs",
+    "start": "node server.mjs",
+    "sync:host": "node scripts/scout-host-sync.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@vercel/board": "^0.52.0"
+  }
+}
