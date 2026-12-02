@@ -31,6 +31,7 @@ import {
   type DecisionSynthesisSource,
 } from "./decision-synthesis.js";
 import { PERMISSION_DECISION_FOR_ANSWER, permissionCardFromAsk, permissionCardFromRequest, type PermissionCardWhere } from "./permission-card.js";
+import { classifyTurnAttention, isNonBlockingAttentionVerdict } from "./turn-attention-classifier.js";
 
 /**
  * The runtime's half of decision cards. It makes each operator ask's card
@@ -69,6 +70,10 @@ export type BrokerDecisionCardServiceOptions = {
   decidePermission: (id: string, version: string, decision: "once" | "project" | "deny") => Promise<void>;
   /** Undefined when no model is configured: asks without a card stay plain. */
   model?: DecisionModel;
+  /** Optional turn-attention classifier for ambiguous free-text asks that do not form a decision card. */
+  attentionClassifier?: DecisionModel;
+  /** Auto-settle free-text operator asks classified as non-blocking with high confidence. Defaults to true when `attentionClassifier` is provided. */
+  autoDismissNonQuestions?: boolean;
   now?: () => number;
   log?: (message: string, detail?: unknown) => void;
 };
@@ -224,6 +229,36 @@ export class BrokerDecisionCardService {
       const costOfWait = costOfWaitFor(source);
       const card: DecisionCard = { ...withoutCostOfWait(result.card), ...(costOfWait ? { costOfWait } : {}) };
       await this.patch(record, { operatorCard: this.withHistory(card, record), operatorCardOrigin: "synthesized", decisionSynthesis: info });
+    } else if (
+      result.outcome === "question"
+      && source.options.length === 0
+      && !source.defaultAction
+      && this.options.attentionClassifier
+    ) {
+      const verdict = await classifyTurnAttention(
+        { body: source.body, question: source.question, because: source.because, options: source.options, defaultAction: source.defaultAction },
+        this.options.attentionClassifier,
+        { now: () => this.now() },
+      );
+      const turnAttention = { ...verdict, at: this.now() };
+      const latest = this.options.record(recordId);
+      if (!latest || latest.state !== "open") return;
+      if (isNonBlockingAttentionVerdict(verdict) && this.options.autoDismissNonQuestions !== false) {
+        const at = this.now();
+        await this.options.writeRecord({
+          ...latest,
+          state: "closed",
+          answer: "No operator response required",
+          answeredById: this.options.operatorActorId,
+          answeredAt: at,
+          closedAt: at,
+          nextMoveOwnerId: undefined,
+          updatedAt: at,
+          metadata: { ...latest.metadata, decisionSynthesis: info, turnAttention },
+        });
+      } else {
+        await this.patch(latest, { decisionSynthesis: info, turnAttention });
+      }
     } else {
       await this.patch(record, { decisionSynthesis: info });
     }
