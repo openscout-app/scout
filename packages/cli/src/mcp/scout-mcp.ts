@@ -16,6 +16,12 @@ import { registerDiffTools } from "./diff-tools.ts";
 import { registerBrowserTools } from "./browser-tools.ts";
 import { registerComputerTools } from "./computer-tools.ts";
 import { registerWindowTools } from "./window-tools.ts";
+import {
+  readSafeArtifactPreview,
+  registerScoutMcpApps,
+  SCOUT_FLIGHT_TAIL_TOOL_META,
+  SCOUT_SHOW_PREVIEW_TOOL_META,
+} from "./mcp-apps.ts";
 import { loadScoutMeshOverview, renderScoutMeshOverviewLines, type ScoutMeshMachine, type ScoutMeshOverview } from "../lib/core/mesh/overview.ts";
 import { loadCliCrewWhoAmISummary, resolveCliCrewRoleForAsk } from "../lib/core/crew/service.ts";
 import type { CrewRoleAskResolution } from "@openscout/runtime/crew";
@@ -3548,6 +3554,117 @@ export function createScoutMcpServer(options: {
   registerBrowserTools(server);
   registerComputerTools(server);
   registerWindowTools(server);
+  registerScoutMcpApps(server, {
+    getFlight: async (flightId) => {
+      const brokerUrl = deps.resolveBrokerUrl();
+      const flight = await deps.getFlight(brokerUrl, flightId);
+      if (!flight) return null;
+      const follow = buildScoutFollowArtifacts({
+        flight,
+        flightId: flight.id,
+        invocationId: flight.invocationId,
+        targetAgentId: flight.targetAgentId,
+        conversationId: null,
+        workItem: null,
+      }, env);
+      return {
+        id: flight.id,
+        invocationId: flight.invocationId,
+        workId: flight.metadata?.workId ? String(flight.metadata.workId) : null,
+        requesterId: flight.requesterId ?? null,
+        targetAgentId: flight.targetAgentId,
+        sessionId: flight.metadata?.sessionId ? String(flight.metadata.sessionId) : null,
+        harness: flight.metadata?.harness ? String(flight.metadata.harness) : null,
+        state: flight.state,
+        summary: flight.summary ?? null,
+        output: flight.output ?? null,
+        error: flight.error ?? null,
+        startedAt: flight.startedAt ?? null,
+        completedAt: flight.completedAt ?? null,
+        lastActivityAt: flight.metadata?.lastActivityAt ? Number(flight.metadata.lastActivityAt) : null,
+        followUrl: follow.followUrl ?? follow.links.follow ?? null,
+      };
+    },
+    cancelFlight: (flightId) => cancelScoutFlight(deps.resolveBrokerUrl(), flightId),
+    readFlightTail: async ({ sessionId, flightId, limit }) => {
+      const brokerUrl = deps.resolveBrokerUrl();
+      try {
+        const result = await deps.readTailEvents({
+          baseUrl: brokerUrl,
+          limit,
+          sessionId: sessionId || undefined,
+          query: sessionId ? undefined : flightId,
+          transcripts: true,
+        });
+        return result.events.map((ev) => ({
+          ts: typeof ev.ts === "number" ? ev.ts : undefined,
+          kind: typeof ev.kind === "string" ? ev.kind : undefined,
+          source: typeof ev.source === "string" ? ev.source : undefined,
+          summary: typeof ev.summary === "string" ? ev.summary : undefined,
+        }));
+      } catch {
+        return [];
+      }
+    },
+    listRecentFlights: async (limit) => {
+      const brokerUrl = deps.resolveBrokerUrl();
+      const broker = await loadScoutBrokerContext(brokerUrl).catch(() => null);
+      const flightsMap = broker?.snapshot?.flights ?? {};
+      return Object.values(flightsMap)
+        .sort((a, b) => (b.completedAt ?? b.startedAt ?? 0) - (a.completedAt ?? a.startedAt ?? 0))
+        .slice(0, limit)
+        .map((flight) => {
+          const follow = buildScoutFollowArtifacts({
+            flight,
+            flightId: flight.id,
+            invocationId: flight.invocationId,
+            targetAgentId: flight.targetAgentId,
+            conversationId: null,
+            workItem: null,
+          }, env);
+          return {
+            id: flight.id,
+            invocationId: flight.invocationId,
+            targetAgentId: flight.targetAgentId,
+            sessionId: flight.metadata?.sessionId ? String(flight.metadata.sessionId) : null,
+            state: flight.state,
+            summary: flight.summary ?? null,
+            output: flight.output ?? null,
+            error: flight.error ?? null,
+            startedAt: flight.startedAt ?? null,
+            completedAt: flight.completedAt ?? null,
+            followUrl: follow.followUrl ?? follow.links.follow ?? null,
+          };
+        });
+    },
+    listShows: async (limit) => {
+      type ShowsPayload = { shows?: Array<Record<string, unknown>>; items?: Array<Record<string, unknown>> };
+      const payload: ShowsPayload = await aliasBrokerRequest<ShowsPayload>(
+        `/v1/shows?limit=${encodeURIComponent(String(limit))}`,
+      ).catch((): ShowsPayload => ({ shows: [] }));
+      const list: Array<Record<string, unknown>> = Array.isArray(payload.shows)
+        ? payload.shows
+        : (Array.isArray(payload.items) ? payload.items : []);
+      return list.slice(0, limit).map((item: Record<string, unknown>) => {
+        const rawPaths = Array.isArray(item.paths)
+          ? item.paths.filter((p: unknown): p is string => typeof p === "string")
+          : (typeof item.path === "string" ? [item.path] : []);
+        return {
+          id: String(item.id ?? item.showId ?? "show"),
+          title: typeof item.title === "string" ? item.title : undefined,
+          caption: typeof item.caption === "string" ? item.caption : undefined,
+          url: typeof item.url === "string" ? item.url : undefined,
+          paths: rawPaths,
+          questions: Array.isArray(item.questions)
+            ? item.questions.filter((q: unknown): q is string => typeof q === "string")
+            : undefined,
+          audience: typeof item.audience === "string" ? item.audience : undefined,
+          createdAt: typeof item.createdAt === "number" ? item.createdAt : undefined,
+          author: typeof item.author === "string" ? item.author : undefined,
+        };
+      });
+    },
+  });
   registerSessionRenameTools(server, aliasBrokerRequest, env);
 
   registerChatListeningTools(server, (operation, body) => chatListeningRequest(
@@ -3582,6 +3699,7 @@ export function createScoutMcpServer(options: {
       audience: z.enum(["pair", "review", "social"]).optional().describe("Target audience framing: pair (default collaborator), review (PR/design), or social (public, strips internal receipts/metadata)."),
     }),
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: false },
+    _meta: SCOUT_SHOW_PREVIEW_TOOL_META,
   }, async input => {
     if (!input.path && (!input.paths || input.paths.length === 0)) {
       throw new Error("show requires either `path` or `paths`");
@@ -3612,8 +3730,20 @@ export function createScoutMcpServer(options: {
         },
       },
     };
-    const result = await aliasBrokerRequest("/v1/shows", { method: "POST", body: JSON.stringify(payload) });
-    return { content: createTextContent(result) };
+    const result = await aliasBrokerRequest<Record<string, unknown>>("/v1/shows", { method: "POST", body: JSON.stringify(payload) });
+    const initialPreview = resolved.paths[0] ? readSafeArtifactPreview(resolved.paths[0], 12_000) : null;
+    const structuredContent = {
+      id: typeof result?.id === "string" ? result.id : (typeof result?.showId === "string" ? result.showId : "show"),
+      url: typeof result?.url === "string" ? result.url : undefined,
+      title: resolved.title ?? (typeof result?.title === "string" ? result.title : undefined),
+      caption: resolved.caption ?? (typeof result?.caption === "string" ? result.caption : undefined),
+      paths: resolved.paths,
+      questions: resolved.questions,
+      audience: resolved.audience ?? "pair",
+      createdAt: Date.now(),
+      initialPreview: initialPreview?.ok ? initialPreview : undefined,
+    };
+    return { content: createTextContent(result), structuredContent };
   });
 
   server.registerTool("post", {
@@ -4845,13 +4975,16 @@ export function createScoutMcpServer(options: {
         destructiveHint: false,
         openWorldHint: false,
       },
-      _meta: createToolUiMeta({
-        to: createAgentPickerFieldMeta({
-          selection: "single",
-          valueField: "label",
-          resolveTool: "agents_resolve",
+      _meta: {
+        ...createToolUiMeta({
+          to: createAgentPickerFieldMeta({
+            selection: "single",
+            valueField: "label",
+            resolveTool: "agents_resolve",
+          }),
         }),
-      }),
+        ...SCOUT_FLIGHT_TAIL_TOOL_META,
+      },
     };
   const handleAsk = async ({
       requestId,
@@ -5743,6 +5876,7 @@ export function createScoutMcpServer(options: {
         destructiveHint: false,
         openWorldHint: false,
       },
+      _meta: SCOUT_FLIGHT_TAIL_TOOL_META,
     },
     async ({ currentDirectory, flightId }) => {
       const resolvedCurrentDirectory = resolveToolCurrentDirectory(
@@ -5798,6 +5932,7 @@ export function createScoutMcpServer(options: {
         destructiveHint: false,
         openWorldHint: false,
       },
+      _meta: SCOUT_FLIGHT_TAIL_TOOL_META,
     },
     async ({ currentDirectory, flightId, timeoutSeconds }) => {
       const resolvedCurrentDirectory = resolveToolCurrentDirectory(
