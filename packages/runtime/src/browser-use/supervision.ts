@@ -1,0 +1,353 @@
+/**
+ * Unifies Browser Use with Scout Computer's virtual agent space, live PiP preview,
+ * and floating supervision HUD.
+ *
+ * - Default for managed Chrome (`scout-native`): `screen: "agent"` — opens a
+ *   scoped `agent-screen` lease with live PiP preview, positions managed Chrome
+ *   onto the virtual display's bounds (leaving the operator's personal Chrome,
+ *   monitors, and pointer untouched), and streams activity notes to the HUD.
+ * - Explicit exception (`screen: "live"`, `mode: "regular"`, or `scout-companion`):
+ *   runs in user space without moving windows to the virtual display.
+ * - Graceful degradation: if Scout Computer is offline, unsupported, or waiting
+ *   for consent, browser actions still succeed without blocking.
+ */
+import type {
+  BrowserActionRequest,
+  BrowserAdapterId,
+  BrowserReceipt,
+  BrowserScreenSpace,
+  BrowserSupervisionReceipt,
+  BrowserWindowBounds,
+} from "@openscout/protocol";
+import { createScoutComputerClient, type ScoutComputerClient } from "../computer-use/index.js";
+
+export type BrowserSupervisionPreparation = {
+  screen: BrowserScreenSpace;
+  windowBounds?: BrowserWindowBounds;
+  supervision: BrowserSupervisionReceipt;
+};
+
+export interface BrowserSupervisionController {
+  prepare(
+    request: BrowserActionRequest,
+    adapterId: BrowserAdapterId,
+  ): Promise<BrowserSupervisionPreparation>;
+  record(
+    request: BrowserActionRequest,
+    receipt: BrowserReceipt,
+    prepared: BrowserSupervisionPreparation,
+  ): Promise<BrowserReceipt>;
+  release(driverId: string, outcome?: string): Promise<void>;
+}
+
+const READ_ONLY_NO_HUD_ACTIONS = new Set(["profiles", "companion_status"]);
+
+export function resolveBrowserScreenSpace(
+  request: BrowserActionRequest,
+  adapterId: BrowserAdapterId,
+): BrowserScreenSpace {
+  if (request.screen === "agent" || request.screen === "live") {
+    return request.screen;
+  }
+  if (request.mode === "regular" || request.mode === "companion") {
+    return "live";
+  }
+  if (adapterId === "scout-native") {
+    return "agent";
+  }
+  return "live";
+}
+
+function hostLabelForUrl(url: string | undefined): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    return parsed.host || url;
+  } catch {
+    return url.slice(0, 60);
+  }
+}
+
+export function formatBrowserSupervisionNote(
+  request: BrowserActionRequest,
+  receipt?: Pick<BrowserReceipt, "url" | "title">,
+): string {
+  const host = hostLabelForUrl(receipt?.url ?? request.url);
+  switch (request.action) {
+    case "open":
+      return host ? `Browsing ${host}` : "Opening managed browser";
+    case "click":
+      return request.label
+        ? `Clicking "${request.label}"`
+        : request.selector
+          ? `Clicking ${request.selector}`
+          : "Clicking on page";
+    case "fill":
+      return request.label
+        ? `Filling "${request.label}"`
+        : request.selector
+          ? `Filling ${request.selector}`
+          : "Filling form field";
+    case "snapshot":
+      return host ? `Inspecting ${host}` : "Inspecting page";
+    case "screenshot":
+      return host ? `Capturing ${host}` : "Capturing page screenshot";
+    case "resize":
+      return request.viewport
+        ? `Resizing browser (${request.viewport.width}x${request.viewport.height})`
+        : "Resetting browser viewport";
+    case "tabs":
+      return "Listing browser tabs";
+    case "close":
+      return request.scope === "browser" ? "Closing managed browser" : "Closing browser tab";
+    default:
+      return host ? `Browser · ${host}` : `Browser · ${request.action}`;
+  }
+}
+
+function parseFiniteInt(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return Math.round(value);
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return Math.round(parsed);
+  }
+  return null;
+}
+
+export function extractAgentScreenBounds(data: unknown): BrowserWindowBounds | undefined {
+  if (!data || typeof data !== "object") return undefined;
+  const record = data as Record<string, unknown>;
+  const x = parseFiniteInt(record.originX);
+  const y = parseFiniteInt(record.originY);
+  const width = parseFiniteInt(record.width);
+  const height = parseFiniteInt(record.height);
+  if (x === null || y === null || width === null || height === null || width <= 0 || height <= 0) {
+    return undefined;
+  }
+  return { x, y, width, height };
+}
+
+type HeldBrowserSupervision = {
+  leaseId: string;
+  screen: BrowserScreenSpace;
+  screenId?: string;
+  pip: boolean;
+  windowBounds?: BrowserWindowBounds;
+};
+
+export function targetBundleIdForBrowser(adapterId: BrowserAdapterId): string | undefined {
+  switch (adapterId) {
+    case "scout-native":
+      return "com.google.Chrome";
+    case "scout-safari":
+      return "com.apple.Safari";
+    default:
+      return undefined;
+  }
+}
+
+export function createComputerBrowserSupervision(
+  options: {
+    client?: ScoutComputerClient;
+    createClient?: () => ScoutComputerClient;
+    /** How long to wait for operator consent on first run before falling back. */
+    consentWaitMs?: number;
+    /** Poll interval while waiting for operator consent. */
+    consentPollMs?: number;
+  } = {},
+): BrowserSupervisionController {
+  let sharedClient: ScoutComputerClient | null = options.client ?? null;
+  const heldByDriver = new Map<string, HeldBrowserSupervision>();
+  const consentWaitMs = options.consentWaitMs ?? 30_000;
+  const consentPollMs = options.consentPollMs ?? 500;
+
+  const getClient = (): ScoutComputerClient => {
+    if (!sharedClient) {
+      sharedClient = (options.createClient ?? createScoutComputerClient)();
+    }
+    return sharedClient;
+  };
+
+  async function releaseDriver(driverId: string, outcome = "done"): Promise<void> {
+    const held = heldByDriver.get(driverId);
+    if (!held) return;
+    heldByDriver.delete(driverId);
+    const client = getClient();
+    if (held.screenId) {
+      await client.layerClose({ leaseId: held.leaseId, screenId: held.screenId }).catch(() => {});
+    }
+    await client.driveRelease({ leaseId: held.leaseId, outcome }).catch(() => {});
+  }
+
+  return {
+    async prepare(
+      request: BrowserActionRequest,
+      adapterId: BrowserAdapterId,
+    ): Promise<BrowserSupervisionPreparation> {
+      const screen = resolveBrowserScreenSpace(request, adapterId);
+      const pip = request.pip ?? (screen === "agent");
+      const note = formatBrowserSupervisionNote(request);
+
+      if (READ_ONLY_NO_HUD_ACTIONS.has(request.action)) {
+        return {
+          screen,
+          supervision: { screen, active: false },
+        };
+      }
+
+      if (screen !== "agent") {
+        // Explicit user-space exception: if this driver previously held a virtual
+        // agent screen, update the HUD note if active, but never pull Chrome back
+        // onto the virtual display.
+        const existing = heldByDriver.get(request.driverId);
+        if (existing) {
+          await getClient().driveNote({ leaseId: existing.leaseId, line: `${note} (live)` }).catch(() => {});
+          return {
+            screen,
+            supervision: {
+              screen,
+              active: true,
+              leaseId: existing.leaseId,
+              pip: false,
+              note: `${note} (live)`,
+            },
+          };
+        }
+        return {
+          screen,
+          supervision: { screen, active: false, note },
+        };
+      }
+
+      const client = getClient();
+      let held = heldByDriver.get(request.driverId);
+
+      if (!held) {
+        const browserBundleId = targetBundleIdForBrowser(adapterId);
+        const targets = browserBundleId ? [browserBundleId, "agent-screen"] : ["agent-screen"];
+        const begin = await client.driveBegin({
+          task: note,
+          agent: request.driverId,
+          targets,
+          tiers: ["read", "act"],
+          screen: "agent",
+          mode: "background",
+        }).catch(() => null);
+
+        if (!begin?.ok || !begin.leaseId) {
+          return {
+            screen,
+            supervision: {
+              screen,
+              active: false,
+              pip,
+              note,
+              reason: begin?.error ?? "Scout Computer virtual agent screen is unavailable; running managed Chrome in background.",
+            },
+          };
+        }
+
+        let consent = typeof (begin.data as { consent?: unknown } | undefined)?.consent === "string"
+          ? (begin.data as { consent: string }).consent
+          : "active";
+        if (consent === "pending" && consentWaitMs > 0) {
+          const deadline = Date.now() + consentWaitMs;
+          while (Date.now() < deadline) {
+            await new Promise((resolve) => setTimeout(resolve, consentPollMs));
+            const status = await client.driveStatus().catch(() => null);
+            const match = status?.leases?.find((entry) => entry.leaseId === begin.leaseId);
+            if (!match) {
+              consent = "denied";
+              break;
+            }
+            if (match.status === "driving") {
+              consent = "active";
+              break;
+            }
+            if (match.status !== "pending") {
+              consent = match.status ?? "ended";
+              break;
+            }
+          }
+        }
+        if (consent !== "active") {
+          return {
+            screen,
+            supervision: {
+              screen,
+              active: false,
+              leaseId: begin.leaseId,
+              pip,
+              consent,
+              note,
+              reason: consent === "denied"
+                ? "Operator declined the virtual agent screen request."
+                : "Waiting for operator approval to open the virtual agent screen.",
+            },
+          };
+        }
+
+        const opened = await client.layerOpen({
+          leaseId: begin.leaseId,
+          pip,
+        }).catch(() => null);
+
+        const openData = opened?.ok && opened.data && typeof opened.data === "object"
+          ? (opened.data as Record<string, unknown>)
+          : undefined;
+        const screenId = typeof openData?.screenId === "string" ? openData.screenId : undefined;
+        const windowBounds = extractAgentScreenBounds(openData);
+
+        held = {
+          leaseId: begin.leaseId,
+          screen: "agent",
+          screenId,
+          pip,
+          windowBounds,
+        };
+        heldByDriver.set(request.driverId, held);
+      } else {
+        await client.driveNote({ leaseId: held.leaseId, line: note }).catch(() => {});
+      }
+
+      return {
+        screen: "agent",
+        windowBounds: held.windowBounds,
+        supervision: {
+          screen: "agent",
+          active: true,
+          leaseId: held.leaseId,
+          screenId: held.screenId,
+          pip: held.pip,
+          note,
+          ...(held.windowBounds ? { windowBounds: held.windowBounds } : {}),
+        },
+      };
+    },
+
+    async record(
+      request: BrowserActionRequest,
+      receipt: BrowserReceipt,
+      prepared: BrowserSupervisionPreparation,
+    ): Promise<BrowserReceipt> {
+      const held = heldByDriver.get(request.driverId);
+      const note = formatBrowserSupervisionNote(request, receipt);
+      if (held && receipt.ok) {
+        await getClient().driveNote({ leaseId: held.leaseId, line: note }).catch(() => {});
+      }
+      if (request.action === "close" && request.scope === "browser") {
+        await releaseDriver(request.driverId, receipt.ok ? "done" : "failed");
+      }
+      return {
+        ...receipt,
+        screen: prepared.screen,
+        supervision: {
+          ...prepared.supervision,
+          note,
+        },
+      };
+    },
+
+    release: releaseDriver,
+  };
+}
