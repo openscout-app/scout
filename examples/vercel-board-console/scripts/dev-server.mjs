@@ -12,14 +12,14 @@ import { readFile } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import authHandler from "./api/auth.js";
-import healthHandler from "./api/health.js";
-import boardsHandler from "./api/boards.js";
-import channelsHandler from "./api/channels.js";
-import defaultsHandler from "./api/defaults.js";
-import hostsHandler from "./api/hosts.js";
+import authHandler from "../api/auth.js";
+import healthHandler from "../api/health.js";
+import boardsHandler from "../api/boards.js";
+import channelsHandler from "../api/channels.js";
+import defaultsHandler from "../api/defaults.js";
+import hostsHandler from "../api/hosts.js";
 
-const ROOT = fileURLToPath(new URL(".", import.meta.url));
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const PUBLIC_DIR = join(ROOT, "public");
 for (let i = 2; i < process.argv.length; i++) {
   if (process.argv[i] === "--team" && process.argv[i + 1]) process.env.VERCEL_TEAM = process.argv[++i];

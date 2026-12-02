@@ -4,7 +4,7 @@ One-step Vercel deployment for managing all of your computers and `@vercel/board
 
 - **Zero Cloudflare, zero external database, zero mesh RPC.** Every Board's `scout/control` channel stores validated JSON blocks (`scout-channels@1`, `scout-host@1`, `scout-team-defaults@1`) edited in place with optimistic revision CAS (`POST /messages/:id/edit`).
 - **One-step Vercel deploy.** Standard Vercel Serverless Functions (`api/*.mjs`) + static Console UI (`public/`) + `vercel.json`. Protect it at the edge with Vercel Deployment Protection (GitHub or Vercel team login) or set `CONSOLE_ACCESS_TOKEN`.
-- **Works locally in 1 second with zero credentials.** Running `node server.mjs` boots real `@vercel/board/backend-local` instances so you can test multi-host sleep/wake convergence immediately.
+- **Works locally in 1 second with zero credentials.** Running `npm run dev` boots real `@vercel/board/backend-local` instances so you can test multi-host sleep/wake convergence immediately.
 
 [![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fopenscout-app%2Fscout&root-directory=examples%2Fvercel-board-console&env=VERCEL_TOKEN,VERCEL_TEAM&envDescription=Vercel%20access%20token%20and%20team%20slug%20for%20your%20Vercel%20Boards)
 
@@ -51,7 +51,7 @@ npm run dev
 # -> http://127.0.0.1:43220
 ```
 
-Without `VERCEL_TOKEN`, `server.mjs` boots two real local `@vercel/board` instances (`General` and `Engineering`) seeded with online and asleep hosts so you can click **Follow**, **Sleep**, **Wake**, and inspect `scout/control` JSON blocks immediately. Set `BOARD_DATA_DIR=.data` to persist local SQLite state across restarts.
+Without `VERCEL_TOKEN`, `scripts/dev-server.mjs` boots two real local `@vercel/board` instances (`General` and `Engineering`) seeded with online and asleep hosts so you can click **Follow**, **Sleep**, **Wake**, and inspect `scout/control` JSON blocks immediately. Set `BOARD_DATA_DIR=.data` to persist local SQLite state across restarts.
 
 To point local dev at your real Vercel team boards:
 

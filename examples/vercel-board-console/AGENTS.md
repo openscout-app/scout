@@ -80,7 +80,7 @@ If the user's Vercel plan supports production Vercel Authentication (`HTTP 200`)
 
 ### Option B — Run Directly on This VM / Host (e.g. exe.dev `:8000`)
 On a Linux VM with systemd (such as exe.dev where HTTPS proxies to `:8000`):
-1. Write `~/.config/systemd/user/scout-board-console.service` running `node server.mjs` with `PORT=8000`, `HOST=0.0.0.0`, and `EnvironmentFile=%h/vercel-board-console/.env` (created with `umask 077`, never echoing the token).
+1. Write `~/.config/systemd/user/scout-board-console.service` running `node scripts/dev-server.mjs` with `PORT=8000`, `HOST=0.0.0.0`, and `EnvironmentFile=%h/vercel-board-console/.env` (created with `umask 077`, never echoing the token).
 2. Enable and start the service:
    ```bash
    loginctl enable-linger "$USER" 2>/dev/null || true
