@@ -19,6 +19,8 @@ import { RoleSlotError } from "./role-slots-store.js";
 import { RolePassError } from "./role-pass-scheduler.js";
 import { roleSlotBoardCards } from "./broker-roles-http.js";
 import { BrokerVercelBoardService, VercelBoardServiceError, VercelBoardConnectionError } from "./vercel-board/service.js";
+import { buildActorIdentityCatalog } from "./actor-identity-catalog.js";
+import { resolveVercelBoardActors } from "./vercel-board/attribution.js";
 import type { ObserverSupervisor } from "./observers/supervisor.js";
 import { DEFINED_OPERATIONS, dispatchOperationHttp } from "./operations/index.js";
 import type { RoomConveneService } from "./room-convene-service.js";
@@ -1368,8 +1370,33 @@ export function createBrokerHttpRouter(
         return;
       }
       const number = (name: string) => { const raw = url.searchParams.get(name); return raw === null || !/^\d+$/.test(raw) ? undefined : Number(raw); };
+      const resolveBoardActors = async (connectionId: string, payload: { messages?: import("@openscout/protocol").VercelBoardMirroredMessage[]; handoffs?: import("@openscout/protocol").VercelBoardHandoff[] }) => {
+        const snapshot = currentAttributionSnapshot();
+        const peekEndpoints = runtime.peek?.()?.endpoints ?? snapshot.endpoints;
+        const conn = (await board.status(connectionId).catch(() => []))[0];
+        const catalog = buildActorIdentityCatalog({
+          agents: snapshot.agents,
+          endpoints: peekEndpoints,
+          nodes: snapshot.nodes,
+          rosterTags: agentRosterService?.tags(),
+          localNodeId: nodeId,
+          operatorId: "operator",
+        });
+        return resolveVercelBoardActors(
+          payload,
+          {
+            operatorPrincipal: conn?.principal ?? "",
+            custodianProfile: conn?.profile ?? "scout",
+            operatorId: "operator",
+          },
+          catalog,
+        );
+      };
       if (method === "GET" && url.pathname === "/v1/integrations/vercel-board/messages") {
-        json(response, 200, await board.messages({ connectionId: url.searchParams.get("connection") ?? "", channel: url.searchParams.get("channel") ?? "", limit: number("limit"), board: url.searchParams.get("board") ?? undefined }));
+        const connectionId = url.searchParams.get("connection") ?? "";
+        const result = await board.messages({ connectionId, channel: url.searchParams.get("channel") ?? "", limit: number("limit"), board: url.searchParams.get("board") ?? undefined });
+        const resolvedActors = await resolveBoardActors(result.connectionId, { messages: result.messages });
+        json(response, 200, { ...result, resolvedActors });
         return;
       }
       if (method === "GET" && url.pathname === "/v1/integrations/vercel-board/boards") {
@@ -1379,7 +1406,10 @@ export function createBrokerHttpRouter(
       if (method === "GET" && url.pathname === "/v1/integrations/vercel-board/handoffs") {
         const context = request.transportContext;
         const includeScoutResult = Boolean(context && context.transport !== "remote" && !context.peer && !context.guest && !forwardedNodeId);
-        json(response, 200, await board.handoffs({ connectionId: url.searchParams.get("connection") ?? "", taskId: url.searchParams.get("task") ?? undefined, since: number("since"), limit: number("limit"), includeScoutResult }));
+        const connectionId = url.searchParams.get("connection") ?? "";
+        const result = await board.handoffs({ connectionId, taskId: url.searchParams.get("task") ?? undefined, since: number("since"), limit: number("limit"), includeScoutResult });
+        const resolvedActors = await resolveBoardActors(result.connectionId, { handoffs: result.handoffs });
+        json(response, 200, { ...result, resolvedActors });
         return;
       }
       if (method !== "POST") { notFound(response); return; }

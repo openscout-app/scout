@@ -1,6 +1,7 @@
 export * from "./common.js";
 export * from "./time.js";
 export * from "./actors.js";
+export * from "./actor-attribution.js";
 export * from "./agent-identity.js";
 export * from "./agent-roster.js";
 export * from "./provisional-agent-names.js";
