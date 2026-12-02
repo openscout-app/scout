@@ -184,6 +184,24 @@ function stateTone(phase: string): "ok" | "err" | "warn" | "run" | "muted" {
   return "run";
 }
 
+function renderScoutMark(tone: "ok" | "err" | "warn" | "run" | "muted"): string {
+  const cls =
+    tone === "run" || tone === "warn"
+      ? "scout-mark scout-mark-active"
+      : tone === "ok"
+        ? "scout-mark scout-mark-ok"
+        : tone === "err"
+          ? "scout-mark scout-mark-err"
+          : "scout-mark";
+  return `<svg class="${cls}" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor" fill-opacity="0.22" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round"/></svg>`;
+}
+
+function splitAgentLabel(raw: string): { name: string; host: string } {
+  const dot = raw.indexOf(".");
+  if (dot <= 0) return { name: raw, host: "" };
+  return { name: raw.slice(0, dot), host: raw.slice(dot) };
+}
+
 function renderStepper(phase: string): string {
   const terminalLabel = phase === "failed" ? "Failed" : phase === "cancelled" ? "Cancelled" : "Done";
   const steps = [
@@ -201,10 +219,11 @@ function renderStepper(phase: string): string {
     ${steps
       .map((step, i) => {
         const isDone = i < activeIdx || (i === 3 && phase === "completed");
+        const isDoneLast = i === 3 && phase === "completed";
         const isActive = i === activeIdx && !isDone;
         const cls = [
           "step",
-          isDone ? "step-done" : "",
+          isDoneLast ? "step-done-last" : isDone ? "step-done" : "",
           isActive && !terminalErr && !terminalMuted ? "step-active" : "",
           i === 3 && terminalErr ? "step-err" : "",
           i === 3 && terminalMuted ? "step-muted" : "",
@@ -333,12 +352,15 @@ function render() {
   const canMessage = Boolean(caps?.message);
 
   if (phase === "cancelled" && !cancelledExpanded) {
+    const rawSummary = String(currentData.summary ?? currentData.output ?? currentData.error ?? "");
+    const supersededMatch = rawSummary.match(/Superseded by flight\s+(flt-[a-z0-9-]+)/i);
+    const shortLabel = supersededMatch ? `Routed → ${supersededMatch[1]}` : "Cancelled";
     root.innerHTML = `
       <div class="card-cancelled">
         <div class="head-left">
           <span class="state-cell tone-muted">
             <span class="dot dot-muted"></span>
-            <span>Cancelled</span>
+            <span>${escapeHtml(shortLabel)}</span>
           </span>
           <span class="agent">${escapeHtml(agent.replace(/\.air-local$/i, ""))}</span>
           ${elapsed ? `<span class="muted-dim">${escapeHtml(elapsed)}</span>` : ""}
@@ -359,20 +381,26 @@ function render() {
     return;
   }
 
+  const splitAgent = splitAgentLabel(agent);
+
   root.innerHTML = `
-    <div class="card">
-      <div class="head">
+    <div class="flight-card">
+      <div class="flight-head">
         <div class="head-left">
-          <span class="state-cell tone-${tone}">
-            <span class="dot dot-${tone}"></span>
-            <span>${escapeHtml(phaseLabel(phase))}</span>
+          ${renderScoutMark(tone)}
+          <span class="agent-wrap">
+            <span class="agent">${escapeHtml(splitAgent.name)}</span>${splitAgent.host ? `<span class="agent-host">${escapeHtml(splitAgent.host)}</span>` : ""}
           </span>
-          <span class="agent">${escapeHtml(agent.replace(/\.air-local$/i, ""))}</span>
           ${currentData.harness ? `<span class="meta-tag">${escapeHtml(currentData.harness)}</span>` : ""}
           ${currentFlightId ? `<span class="muted-dim">${escapeHtml(currentFlightId)}</span>` : ""}
         </div>
         <div class="head-right">
+          <span class="state-cell tone-${tone}">
+            <span class="dot dot-${tone}"></span>
+            <span>${escapeHtml(phaseLabel(phase))}</span>
+          </span>
           ${elapsed ? `<span class="elapsed">${escapeHtml(elapsed)}</span>` : ""}
+          <span class="head-sep" aria-hidden="true"></span>
           ${
             phase === "cancelled"
               ? `<button class="btn btn-ghost" id="btn-collapse-cancelled" type="button">Minimize</button>`
@@ -384,70 +412,74 @@ function render() {
               : ""
           }
           <button class="btn btn-ghost" id="btn-refresh" type="button">${polling ? "…" : "Refresh"}</button>
-          ${canOpenLinks ? `<button class="btn btn-ghost" id="btn-follow" type="button">Scout</button>` : ""}
+          ${canOpenLinks ? `<button class="btn btn-ghost" id="btn-follow" type="button">Scout ↗</button>` : ""}
         </div>
       </div>
 
       ${renderStepper(phase)}
 
-      ${errText && phase !== "cancelled" ? `<div class="err-quote">${escapeHtml(errText)}</div>` : ""}
-      ${errText && phase === "cancelled" ? `<div class="inspector-copy">${escapeHtml(errText)}</div>` : ""}
-      ${actionNotice ? `<div class="info-strip"><span>${escapeHtml(actionNotice)}</span></div>` : ""}
+      <div class="flight-body">
+        ${errText && phase !== "cancelled" ? `<div class="err-quote">${escapeHtml(errText)}</div>` : ""}
+        ${errText && phase === "cancelled" ? `<div class="inspector-copy">${escapeHtml(errText)}</div>` : ""}
+        ${actionNotice ? `<div class="info-strip"><span>${escapeHtml(actionNotice)}</span></div>` : ""}
 
-      ${
-        events.length > 0
-          ? `<div class="tail">
-              ${events
-                .map(
-                  (ev) => `
-                <div class="tail-row">
-                  <span class="tail-ts">${escapeHtml(formatTime(ev.ts))}</span>
-                  <span class="tail-kind">${escapeHtml(ev.kind ?? ev.tool ?? "event")}</span>
-                  <span class="tail-msg">${escapeHtml(ev.summary ?? ev.title ?? "")}</span>
-                </div>`,
-                )
-                .join("")}
-            </div>`
-          : `<div class="inspector-copy">${
-              terminal
-                ? escapeHtml((currentData.summary ?? currentData.output ?? "Flight finished.").slice(0, 600))
-                : "Listening for live harness tail events…"
-            }</div>`
-      }
+        ${
+          events.length > 0
+            ? `<div class="tail">
+                ${events
+                  .map(
+                    (ev) => `
+                  <div class="tail-row">
+                    <span class="tail-ts">${escapeHtml(formatTime(ev.ts))}</span>
+                    <span class="tail-kind">${escapeHtml(ev.kind ?? ev.tool ?? "event")}</span>
+                    <span class="tail-msg">${escapeHtml(ev.summary ?? ev.title ?? "")}</span>
+                  </div>`,
+                  )
+                  .join("")}
+              </div>`
+            : `<div class="inspector-copy">${
+                terminal
+                  ? escapeHtml((currentData.summary ?? currentData.output ?? "Flight finished.").slice(0, 600))
+                  : "Listening for live harness tail events…"
+              }</div>`
+        }
 
-      ${
-        terminal && (currentData.summary || currentData.output) && events.length > 0
-          ? `<div class="inspector-copy">${escapeHtml((currentData.summary || currentData.output || "").slice(0, 600))}</div>`
-          : ""
-      }
+        ${
+          terminal && (currentData.summary || currentData.output) && events.length > 0
+            ? `<div class="inspector-copy">${escapeHtml((currentData.summary || currentData.output || "").slice(0, 600))}</div>`
+            : ""
+        }
 
-      ${
-        files.length > 0 || (canContext && terminal)
-          ? `<div class="files">
-              ${files
-                .map(
-                  (f, idx) =>
-                    `<button class="pill ${activePreview?.path === f ? "pill-active" : ""}" data-file-idx="${idx}" type="button" title="${escapeHtml(f)}">${escapeHtml(basename(f))}</button>`,
-                )
-                .join("")}
-              ${canContext ? `<button class="btn btn-ghost" id="btn-attach" type="button">Attach summary</button>` : ""}
-            </div>`
-          : ""
-      }
+        ${
+          files.length > 0 || (canContext && terminal)
+            ? `<div class="flight-meta-row">
+                <div class="files">
+                  ${files
+                    .map(
+                      (f, idx) =>
+                        `<button class="pill ${activePreview?.path === f ? "pill-active" : ""}" data-file-idx="${idx}" type="button" title="${escapeHtml(f)}">${escapeHtml(basename(f))}</button>`,
+                    )
+                    .join("")}
+                </div>
+                ${canContext ? `<button class="btn btn-ghost" id="btn-attach" type="button">+ Attach summary</button>` : ""}
+              </div>`
+            : ""
+        }
 
-      ${renderPreviewBox()}
+        ${renderPreviewBox()}
+      </div>
 
       ${
         canMessage && currentFlightId
-          ? `<form class="followup" id="followup-form">
+          ? `<form class="flight-dock" id="followup-form">
               <input
-                class="input"
+                class="flight-dock-input"
                 id="followup-input"
                 type="text"
                 value="${escapeHtml(followUpText)}"
                 placeholder="${terminal ? "Continue this Scout task…" : "Send a follow-up to this flight…"}"
               />
-              <button class="btn" type="submit">${terminal ? "Continue" : "Follow up"}</button>
+              <button class="flight-dock-btn" type="submit">${terminal ? "Continue" : "Follow up"}</button>
             </form>`
           : ""
       }

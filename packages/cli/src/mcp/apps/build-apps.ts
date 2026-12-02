@@ -28,25 +28,44 @@ async function bundleScript(entry: string): Promise<string> {
 
 const SHARED_CSS = `
 :root {
-  --s-bg: var(--color-background-primary, #0e0e10);
-  --s-surface: var(--color-background-secondary, #131316);
-  --s-hover: rgba(255, 255, 255, 0.028);
-  --s-selected: rgba(255, 255, 255, 0.048);
-  --s-line: var(--color-border-secondary, rgba(255, 255, 255, 0.075));
-  --s-line-strong: var(--color-border-primary, rgba(255, 255, 255, 0.13));
-  --s-ink-1: var(--color-text-primary, #ecebe6);
-  --s-ink-2: var(--color-text-secondary, #8f8e96);
-  --s-ink-3: var(--color-text-tertiary, #5c5b63);
-  --s-ok: #5ec288;
-  --s-run: #6da4f5;
-  --s-warn: #d4a359;
+  --s-bg: var(--color-background-primary, #0b0b0d);
+  --s-sheet: var(--color-background-secondary, #121215);
+  --s-surface: #17171b;
+  --s-hover: rgba(255, 255, 255, 0.032);
+  --s-selected: rgba(255, 255, 255, 0.055);
+  --s-line: var(--color-border-secondary, rgba(255, 255, 255, 0.078));
+  --s-line-strong: var(--color-border-primary, rgba(255, 255, 255, 0.14));
+  --s-ink-1: var(--color-text-primary, #f2f2ef);
+  --s-ink-2: var(--color-text-secondary, #a2a2aa);
+  --s-ink-3: var(--color-text-tertiary, #777781);
+  --s-accent: #d9a055;
+  --s-ok: #4eb87a;
+  --s-run: #d9a055;
+  --s-warn: #d9a055;
   --s-err: #d17474;
   --s-sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif);
   --s-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, monospace;
 }
+:root[data-theme="light"] {
+  --s-bg: #f6f6f4;
+  --s-sheet: #ffffff;
+  --s-surface: #f1f1ee;
+  --s-hover: rgba(0, 0, 0, 0.03);
+  --s-selected: rgba(0, 0, 0, 0.055);
+  --s-line: rgba(0, 0, 0, 0.09);
+  --s-line-strong: rgba(0, 0, 0, 0.16);
+  --s-ink-1: #18181b;
+  --s-ink-2: #52525b;
+  --s-ink-3: #71717a;
+  --s-accent: #b67628;
+  --s-ok: #2e8b57;
+  --s-run: #b67628;
+  --s-warn: #b67628;
+  --s-err: #c24141;
+}
 * { box-sizing: border-box; margin: 0; padding: 0; }
 html, body {
-  background: var(--s-bg);
+  background: transparent;
   color: var(--s-ink-1);
   font-family: var(--s-sans);
   font-size: 12.5px;
@@ -72,9 +91,114 @@ code, pre, .mono {
   flex-direction: column;
   gap: 10px;
   padding: 12px 14px;
-  background: var(--s-bg);
+  background: var(--s-sheet);
   border: 1px solid var(--s-line-strong);
-  border-radius: 8px;
+  border-radius: 6px;
+}
+
+/* Scout-native flush flight card (graphite sheet + hairline bands) */
+.flight-card {
+  display: flex;
+  flex-direction: column;
+  background: var(--s-sheet);
+  border: 1px solid var(--s-line-strong);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.flight-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 36px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--s-line);
+}
+.scout-mark {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  color: var(--s-ink-2);
+  display: inline-block;
+}
+.scout-mark-active { color: var(--s-accent); }
+.scout-mark-ok { color: var(--s-ink-1); }
+.scout-mark-err { color: var(--s-err); }
+.agent-wrap {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+.agent-host {
+  font-family: var(--s-mono);
+  font-size: 11px;
+  color: var(--s-ink-3);
+  font-weight: 400;
+}
+.head-sep {
+  width: 1px;
+  height: 12px;
+  background: var(--s-line-strong);
+  flex-shrink: 0;
+}
+.flight-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+}
+.flight-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+.flight-dock {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 12px;
+  border-top: 1px solid var(--s-line);
+  background: var(--s-bg);
+  transition: border-color 120ms ease;
+}
+.flight-dock:focus-within {
+  border-top-color: var(--s-line-strong);
+}
+.flight-dock-input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: 0;
+  color: var(--s-ink-1);
+  font-family: var(--s-sans);
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 3px 0;
+}
+.flight-dock-input::placeholder { color: var(--s-ink-3); }
+.flight-dock-input:focus { outline: none; }
+.flight-dock-btn {
+  appearance: none;
+  background: var(--s-surface);
+  color: var(--s-ink-1);
+  border: 1px solid var(--s-line-strong);
+  border-radius: 4px;
+  padding: 3px 10px;
+  font-family: var(--s-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+.flight-dock-btn:hover {
+  border-color: var(--s-accent);
+  color: var(--s-ink-1);
+  background: var(--s-selected);
 }
 
 /* Header & top bar */
@@ -198,7 +322,7 @@ code, pre, .mono {
   flex-shrink: 0;
 }
 .dot-ok { background: var(--s-ok); }
-.dot-run { background: var(--s-run); box-shadow: 0 0 0 2px rgba(109, 164, 245, 0.16); }
+.dot-run { background: var(--s-run); }
 .dot-warn { background: var(--s-warn); }
 .dot-err { background: var(--s-err); }
 .dot-muted {
@@ -396,8 +520,8 @@ code, pre, .mono {
   gap: 8px;
   padding: 6px 10px;
   margin-top: 10px;
-  border-left: 2px solid var(--s-ink-2);
-  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--s-line);
+  background: rgba(255, 255, 255, 0.025);
   color: var(--s-ink-2);
   font-size: 11.5px;
 }
@@ -456,13 +580,13 @@ code, pre, .mono {
   color: var(--s-ink-3);
 }
 
-/* 4-stage lifecycle progress rail (flight-tail) */
+/* 4-stage lifecycle progress rail (flight-tail) — flush hairline band */
 .stepper {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 7px 0;
-  border-top: 1px solid var(--s-line);
+  padding: 7px 12px;
+  background: rgba(255, 255, 255, 0.014);
   border-bottom: 1px solid var(--s-line);
   font-family: var(--s-mono);
   font-size: 10.5px;
@@ -472,17 +596,25 @@ code, pre, .mono {
   align-items: center;
   gap: 5px;
   color: var(--s-ink-3);
+  white-space: nowrap;
 }
 .step-dot {
   width: 5px;
   height: 5px;
-  border-radius: 999px;
-  background: currentColor;
+  border-radius: 50%;
+  background: transparent;
+  box-shadow: inset 0 0 0 1.2px currentColor;
 }
-.step-done { color: var(--s-ok); }
-.step-active { color: var(--s-run); font-weight: 500; }
+.step-done { color: var(--s-ink-2); }
+.step-done .step-dot { background: var(--s-ink-2); box-shadow: none; }
+.step-done-last { color: var(--s-ink-1); }
+.step-done-last .step-dot { background: var(--s-ink-2); box-shadow: none; }
+.step-active { color: var(--s-ink-1); font-weight: 500; }
+.step-active .step-dot { background: var(--s-accent); box-shadow: none; }
 .step-warn { color: var(--s-warn); font-weight: 500; }
+.step-warn .step-dot { background: var(--s-warn); box-shadow: none; }
 .step-err { color: var(--s-err); font-weight: 500; }
+.step-err .step-dot { background: var(--s-err); box-shadow: none; }
 .step-muted { color: var(--s-ink-3); font-weight: 500; }
 .step-line {
   flex: 1;
@@ -490,7 +622,7 @@ code, pre, .mono {
   background: var(--s-line);
   min-width: 12px;
 }
-.step-line-done { background: var(--s-ok); opacity: 0.45; }
+.step-line-done { background: var(--s-line-strong); opacity: 1; }
 
 /* Monospace tail stream */
 .tail, .inline-tail {
