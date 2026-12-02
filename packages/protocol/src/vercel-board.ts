@@ -5,6 +5,7 @@
  */
 
 import { validateVercelBoardDispatchConfig, type VercelBoardClaimStatus, type VercelBoardDispatchConfig } from "./vercel-board-dispatch.js";
+import type { ResolvedActorIdentity } from "./actor-attribution.js";
 
 export const VERCEL_BOARD_ADAPTER_ID = "vercel-board";
 
@@ -581,6 +582,8 @@ export interface VercelBoardMessagesResponse {
   /** Where a caller follows on from. */
   cursor: string | null;
   messages: VercelBoardMirroredMessage[];
+  /** Provider-agnostic resolved Scout identities keyed by Board actor ID or Scout agent ID. */
+  resolvedActors?: Record<string, ResolvedActorIdentity>;
 }
 
 /** One channel of a board, as the board list shows it: a name and the counts the board keeps. No content. */
@@ -683,4 +686,6 @@ export interface VercelBoardHandoffsResponse {
   handoffs: VercelBoardHandoff[];
   /** Latest local settlement when the task has no corresponding mirrored hand-off yet. */
   scoutSettlement?: { taskId: string; epoch: number; outcome: "completed" | "failed"; result: string };
+  /** Provider-agnostic resolved Scout identities keyed by Board actor ID or Scout agent ID. */
+  resolvedActors?: Record<string, ResolvedActorIdentity>;
 }
