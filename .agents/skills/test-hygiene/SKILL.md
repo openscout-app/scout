@@ -1,6 +1,8 @@
 ---
 name: test-hygiene
 description: Keep Scout's test suite focused when adding or changing tests, or removing a feature, file, flag or command. Use the change as a chance to tidy related coverage through judgment, not a test budget or another gate.
+metadata:
+  internal: true
 ---
 
 # Test hygiene

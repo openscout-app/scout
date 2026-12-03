@@ -83,4 +83,7 @@ takes `task.skill`; the MCP `ask` tool takes `skill`.
 **Next, not built:** Desk's drop pop-up and ask box search the registered
 names, show descriptions, and take one brief. Desk can show the receipt and
 then the result in a notification. Turning a finished ask into a skill in Desk
-is also future work. No scheduler, automatic edits, or UI in this version.
+is also future work. For cross-machine skill mobility, teammate sharing,
+private Git collections, and guardrails, see
+[Skill coordination across machines and teams](./skill-coordination.md). No
+scheduler, automatic edits, or UI in this version.

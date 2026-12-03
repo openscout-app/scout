@@ -1,6 +1,8 @@
 ---
 name: release-train
 description: Run OpenScout commit, pull-request, review, merge, release, and WIP-convergence trains as deterministic resumable cycles. Use when Codex must inventory delivery work, preserve concurrent lanes, advance ready branches through GitHub gates, coordinate Scout owner polls or independent reviews, verify a canonical release, resume a prior train checkpoint, or perform the scheduled 09:00/17:00 America/Montreal release-train cycle.
+metadata:
+  internal: true
 ---
 
 # Release Train
