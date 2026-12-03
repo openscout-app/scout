@@ -2,12 +2,14 @@ import type { ComputerActKind } from "@openscout/protocol";
 import { createScoutComputerClient, type ScoutComputerClient } from "@openscout/runtime";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { runComputerDoctorCommand } from "./computer-doctor.ts";
 import { runComputerVerifyCommand } from "./computer-verify.ts";
 
 const COMPUTER_HELP = `scout computer — Scout Computer: computer use on this host, under a lease
 
 Usage:
   scout computer status [--json]
+  scout computer doctor [--strict] [--json]
   scout computer drive status [--json]
   scout computer drive begin --task <text> --targets <id,id,...> [--tiers read|act|read,act] [--screen agent|live]
                              [--agent <name>] [--mode background|attention]
@@ -172,9 +174,8 @@ async function runComputerCommandWith(
     return;
   }
 
-  if (subcommand === "verify") {
-    return runComputerVerifyCommand(context, args.slice(1), client);
-  }
+  if (subcommand === "doctor") return runComputerDoctorCommand(context, args.slice(1), client);
+  if (subcommand === "verify") return runComputerVerifyCommand(context, args.slice(1), client);
 
   if (subcommand === "drive") {
     const action = args[1];
