@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { homedir } from "node:os";
+import { resolve as resolvePath } from "node:path";
 import {
+  COMPUTER_PROGRAMMATIC_DIR,
+  COMPUTER_USER_DIR,
+  computerProgrammaticRoot,
   createScoutComputerClient,
+  defaultAgentCapabilityTokenPath,
   DRIVE_NOTE_MAX_CHARACTERS,
   normalizeDriveNoteLine,
   withAgentCapabilityToken,
@@ -77,6 +83,18 @@ function appCalls(client: ScoutComputerClient, lease: { leaseId?: string } = {})
 }
 
 describe("scout computer agent capability token", () => {
+  test("places programmatic runtime state under ~/.openscout/computer and respects OPENSCOUT_HOME", () => {
+    expect(COMPUTER_PROGRAMMATIC_DIR).toBe(".openscout/computer");
+    expect(COMPUTER_USER_DIR).toBe("Library/Application Support/Scout Computer");
+    expect(computerProgrammaticRoot({})).toBe(resolvePath(homedir(), ".openscout/computer"));
+    expect(defaultAgentCapabilityTokenPath({})).toBe(
+      resolvePath(homedir(), ".openscout/computer/runtime/agent/capability-token"),
+    );
+    expect(defaultAgentCapabilityTokenPath({ OPENSCOUT_HOME: "/tmp/custom-openscout" })).toBe(
+      "/tmp/custom-openscout/computer/runtime/agent/capability-token",
+    );
+  });
+
   test("keeps a token and protocol version that the caller already set", () => {
     expect(withAgentCapabilityToken(
       { leaseId: "lease-1", authToken: "caller-token", protocolVersion: "3" },

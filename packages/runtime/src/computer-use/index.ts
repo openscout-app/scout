@@ -99,8 +99,31 @@ function agentUrlFor(port: number): string {
   return `ws://127.0.0.1:${port}`;
 }
 
-export function defaultAgentCapabilityTokenPath(): string {
-  return resolvePath(homedir(), "Library/Application Support/Computer/runtime/agent/capability-token");
+export const COMPUTER_PROGRAMMATIC_DIR = ".openscout/computer";
+export const COMPUTER_USER_DIR = "Library/Application Support/Scout Computer";
+const LEGACY_COMPUTER_DIR = "Library/Application Support/Computer";
+
+export function computerProgrammaticRoot(env: NodeJS.ProcessEnv = process.env): string {
+  const openscoutHome = env.OPENSCOUT_HOME?.trim() || env.SCOUT_HOME?.trim();
+  if (openscoutHome) return resolvePath(openscoutHome, "computer");
+  return resolvePath(homedir(), COMPUTER_PROGRAMMATIC_DIR);
+}
+
+export function defaultAgentCapabilityTokenPath(env: NodeJS.ProcessEnv = process.env): string {
+  return resolvePath(computerProgrammaticRoot(env), "runtime/agent/capability-token");
+}
+
+function legacyAgentCapabilityTokenPath(): string {
+  return resolvePath(homedir(), LEGACY_COMPUTER_DIR, "runtime/agent/capability-token");
+}
+
+async function readTrimmedToken(path: string): Promise<string | undefined> {
+  try {
+    const token = (await readFile(path, "utf8")).trim();
+    return token || undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -110,12 +133,12 @@ export function defaultAgentCapabilityTokenPath(): string {
  * host without Scout Computer).
  */
 export async function readAgentCapabilityToken(path: string): Promise<string | undefined> {
-  try {
-    const token = (await readFile(path, "utf8")).trim();
-    return token || undefined;
-  } catch {
-    return undefined;
+  const primary = await readTrimmedToken(path);
+  if (primary) return primary;
+  if (path === defaultAgentCapabilityTokenPath()) {
+    return readTrimmedToken(legacyAgentCapabilityTokenPath());
   }
+  return undefined;
 }
 
 /**
