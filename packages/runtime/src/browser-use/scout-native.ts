@@ -462,7 +462,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
   async function pickTarget(port: number, request: BrowserActionRequest): Promise<CdpTarget> {
     const targets = await listPageTargets(port);
     if (targets.length === 0) {
-      throw new Error("Managed Chrome has no open page tabs. Call browser_open first.");
+      throw new Error("Managed Chrome has no open page tabs. Call scua_browser_open first.");
     }
     if (request.tabId) {
       const exact = targets.find((t) => t.id === request.tabId);
@@ -601,7 +601,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
           leaseId: lease?.leaseId,
           url: request.url,
           controlAvailable: false,
-          error: "Regular Chrome is open-only; use managed Chrome (scout-native), Scout Browser Companion (scout-companion), or scout_computer_* tools.",
+          error: "Regular Chrome is open-only; use managed Chrome (scout-native), Scout Browser Companion (scout-companion), or scua_* tools.",
           at,
         };
       }
@@ -677,7 +677,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
             mode: "managed",
             leaseId: lease?.leaseId,
             controlAvailable: false,
-            error: `Managed Chrome is not running for profile '${profileName}'. Call browser_open first.`,
+            error: `Managed Chrome is not running for profile '${profileName}'. Call scua_browser_open first.`,
             at,
           };
         }
