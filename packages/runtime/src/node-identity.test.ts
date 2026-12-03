@@ -8,6 +8,7 @@ import {
   buildSignedNodeCard,
   canonicalJson,
   canonicalMeshNodeId,
+  ensureNodeIdentityPqSigning,
   loadOrCreateNodeIdentity,
   loadOrCreateStableNodeQualifier,
   nodeFingerprint,
@@ -224,7 +225,42 @@ describe("node identity", () => {
     const identity = loadOrCreateNodeIdentity(dir);
     const stored = JSON.parse(readFileSync(join(dir, "node-identity.json"), "utf8"));
     expect(stored.publicKey).toBe(identity.publicKey);
-    expect(Object.keys(stored).sort()).toEqual(["createdAt", "privateKey", "publicKey", "version"]);
+    expect(Object.keys(stored).sort()).toEqual(["createdAt", "pqSigning", "privateKey", "publicKey", "version"]);
+    expect(stored.pqSigning.algorithm).toBe("ml-dsa-65");
+  });
+
+  test("hybrid Ed25519 + ML-DSA-65 node cards detect PQ tampering and upgrade legacy identities in place", () => {
+    const dir = tempSupportDirectory();
+    const identity = loadOrCreateNodeIdentity(dir);
+    expect(identity.pqSigning?.algorithm).toBe("ml-dsa-65");
+
+    const card = buildSignedNodeCard(identity, {
+      nodeId: "node-pq",
+      label: "Studio",
+      version: "0.2.0",
+      capabilities: ["mesh"],
+      endpoints: ["https://100.64.0.1:43110"],
+    });
+    expect(card.pqSigning?.algorithm).toBe("ml-dsa-65");
+    expect(card.pqSignature?.algorithm).toBe("ml-dsa-65");
+    expect(verifySignedNodeCard(card)).toBe(true);
+
+    // Tampering with pqSignature fails verification
+    const badPqSig = {
+      ...card,
+      pqSignature: { algorithm: "ml-dsa-65" as const, signature: Buffer.alloc(3309, 7).toString("base64") },
+    };
+    expect(verifySignedNodeCard(badPqSig)).toBe(false);
+
+    // Legacy Ed25519-only identity file loads cleanly and upgrades in place without rotating Ed25519
+    const legacyDir = tempSupportDirectory();
+    const { pqSigning: _omit, ...legacyOnly } = identity;
+    writeFileSync(join(legacyDir, "node-identity.json"), JSON.stringify(legacyOnly, null, 2), { mode: 0o600 });
+    const loadedLegacy = loadOrCreateNodeIdentity(legacyDir);
+    expect(loadedLegacy.pqSigning).toBeUndefined();
+    const upgraded = ensureNodeIdentityPqSigning(legacyDir);
+    expect(upgraded.publicKey).toBe(legacyOnly.publicKey);
+    expect(upgraded.pqSigning?.algorithm).toBe("ml-dsa-65");
   });
 
   test("prefers the live macOS Application Support identity when scoutd runs there without env override", () => {

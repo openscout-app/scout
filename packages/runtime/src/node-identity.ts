@@ -1,4 +1,10 @@
-import { canonicalMeshNodeId, stripBonjourCollisionSuffix } from "./node-identity-wire.js";
+import {
+  canonicalMeshNodeId,
+  generateNodePqSigningKeyPair,
+  MLDSA65_PUBLIC_KEY_BYTES,
+  MLDSA65_SECRET_KEY_BYTES,
+  stripBonjourCollisionSuffix,
+} from "./node-identity-wire.js";
 export * from "./node-identity-wire.js";
 import type { NodeIdentity } from "./node-identity-wire.js";
 import {
@@ -237,7 +243,37 @@ function readAndValidateNodeIdentity(path: string): NodeIdentity {
   } catch {
     throw new Error(`Node identity at ${path} has mismatched or invalid keys; remove it to generate a fresh one.`);
   }
+  if (parsed.pqSigning !== undefined) {
+    const pq = parsed.pqSigning;
+    if (
+      typeof pq !== "object"
+      || pq === null
+      || pq.algorithm !== "ml-dsa-65"
+      || typeof pq.publicKey !== "string"
+      || typeof pq.secretKey !== "string"
+      || Buffer.from(pq.publicKey, "base64").length !== MLDSA65_PUBLIC_KEY_BYTES
+      || Buffer.from(pq.secretKey, "base64").length !== MLDSA65_SECRET_KEY_BYTES
+    ) {
+      throw new Error(`Node identity at ${path} has invalid ML-DSA-65 signing keys; remove it to generate a fresh one.`);
+    }
+  }
   return parsed;
+}
+
+/**
+ * Upgrade an existing Ed25519-only node identity in place by attaching a
+ * FIPS 204 ML-DSA-65 signing key pair without rotating the Ed25519 key or keyId.
+ */
+export function ensureNodeIdentityPqSigning(supportDirectory?: string): NodeIdentity {
+  const identity = loadOrCreateNodeIdentity(supportDirectory);
+  if (identity.pqSigning) return identity;
+  const path = nodeIdentityPath(supportDirectory);
+  const upgraded: NodeIdentity = {
+    ...identity,
+    pqSigning: generateNodePqSigningKeyPair(),
+  };
+  persistNodeIdentity(path, upgraded);
+  return upgraded;
 }
 function normalizePersistedNodeQualifier(value: unknown): string {
   return typeof value === "string"
@@ -282,6 +318,7 @@ function createNodeIdentity(supportDirectory?: string): NodeIdentity {
     publicKey: publicKey.export({ type: "spki", format: "der" }).toString("base64"),
     privateKey: privateKey.export({ type: "pkcs8", format: "der" }).toString("base64"),
     createdAt: Date.now(),
+    pqSigning: generateNodePqSigningKeyPair(),
   };
   mkdirSync(dirname(path), { recursive: true });
   try {

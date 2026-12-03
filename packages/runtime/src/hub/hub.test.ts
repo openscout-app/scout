@@ -10,7 +10,15 @@ import { readSessionFileScan } from "../system-probes/sessions.js";
 import { connectClaudeCode, disconnectClaudeCode, reporterCommand, reporterSha256 } from "./connect.js";
 import { applyChunkToMirror, mirrorPathForHeader } from "./mirror.js";
 import { REPORTER_SOURCE } from "./reporter-source.js";
-import { generateHubKeyPair, openHubChunk, sealHubChunk, type HubChunkHeader } from "./seal.js";
+import {
+  generateHubKeyPair,
+  HUB_ENVELOPE_VERSION,
+  HUB_ENVELOPE_VERSION_PQ,
+  openHubChunk,
+  sealHubChunk,
+  type HubChunkHeader,
+} from "./seal.js";
+import { loadHubIdentity, loadOrCreateHubIdentity } from "./state.js";
 
 const dirs: string[] = [];
 const tempDir = () => {
@@ -31,7 +39,7 @@ const header = (overrides: Partial<HubChunkHeader> = {}): HubChunkHeader => ({
 });
 
 async function importReporter(): Promise<{
-  seal(header: HubChunkHeader, data: Uint8Array, recipient: Uint8Array): Buffer;
+  seal(header: HubChunkHeader, data: Uint8Array, recipient: Uint8Array, recipientPq?: Uint8Array | null): Buffer;
   readPieces(path: string, offset: number, maxPiece?: number): { pieces: Array<{ offset: number; data: Buffer }>; size: number };
 }> {
   const path = join(tempDir(), "report.mjs");
@@ -40,19 +48,87 @@ async function importReporter(): Promise<{
 }
 
 describe("Scout Hub sealing", () => {
-  test("the runtime opens what the reporter seals, and nothing else", async () => {
+  test("the runtime opens what the reporter seals (v1 classical and v2 hybrid ML-KEM-768 + X25519), and nothing else", async () => {
     const reporter = await importReporter();
     const keys = generateHubKeyPair();
     const data = Buffer.from('{"type":"user"}\n');
-    const opened = openHubChunk(reporter.seal(header(), data, Buffer.from(keys.publicKey)), keys);
+
+    // v1 classical fallback
+    const sealedV1 = reporter.seal(header(), data, Buffer.from(keys.publicKey));
+    expect(sealedV1[0]).toBe(HUB_ENVELOPE_VERSION);
+    const opened = openHubChunk(sealedV1, keys);
     expect(opened.header).toEqual(header());
     expect(Buffer.from(opened.data).toString()).toBe(data.toString());
 
+    // v2 hybrid ML-KEM-768 + X25519 (runtime seal -> runtime open)
+    const sealedV2 = sealHubChunk(header(), data, keys.publicKey, keys.pqPublicKey);
+    expect(sealedV2[0]).toBe(HUB_ENVELOPE_VERSION_PQ);
+    const openedV2 = openHubChunk(sealedV2, keys);
+    expect(openedV2.header).toEqual(header());
+    expect(Buffer.from(openedV2.data).toString()).toBe(data.toString());
+
+    // Cross-runtime: Node 24 native crypto.encapsulate in report.mjs -> runtime @noble/post-quantum openHubChunk
+    const path = join(tempDir(), "report.mjs");
+    writeFileSync(path, REPORTER_SOURCE);
+    const nodeSeal = Bun.spawn([
+      "node",
+      "--input-type=module",
+      "-e",
+      `import { seal } from ${JSON.stringify(path)};
+       const sealed = seal(${JSON.stringify(header())}, Buffer.from(${JSON.stringify(data.toString())}), Buffer.from(${JSON.stringify(Buffer.from(keys.publicKey).toString("base64url"))}, "base64url"), Buffer.from(${JSON.stringify(Buffer.from(keys.pqPublicKey!).toString("base64url"))}, "base64url"));
+       process.stdout.write(sealed.toString("base64"));`,
+    ], { stdout: "pipe", env: { PATH: process.env.PATH! } });
+    const nodeSealedB64 = await new Response(nodeSeal.stdout).text();
+    expect(await nodeSeal.exited).toBe(0);
+    const nodeSealed = Buffer.from(nodeSealedB64, "base64");
+    expect(nodeSealed[0]).toBe(HUB_ENVELOPE_VERSION_PQ);
+    const openedFromNode = openHubChunk(nodeSealed, keys);
+    expect(openedFromNode.header).toEqual(header());
+    expect(Buffer.from(openedFromNode.data).toString()).toBe(data.toString());
+
+    // Wrong key and tamper checks across both v1 and v2
     const other = generateHubKeyPair();
     expect(() => openHubChunk(reporter.seal(header(), data, Buffer.from(other.publicKey)), keys)).toThrow();
-    const tampered = sealHubChunk(header(), data, keys.publicKey);
-    tampered[tampered.length - 20] ^= 1;
-    expect(() => openHubChunk(tampered, keys)).toThrow();
+    expect(() => openHubChunk(sealHubChunk(header(), data, other.publicKey, other.pqPublicKey), keys)).toThrow();
+    expect(() => openHubChunk(sealHubChunk(header(), data, keys.publicKey, other.pqPublicKey), keys)).toThrow();
+    const tamperedV1 = sealHubChunk(header(), data, keys.publicKey);
+    tamperedV1[tamperedV1.length - 20] ^= 1;
+    expect(() => openHubChunk(tamperedV1, keys)).toThrow();
+    const tamperedV2Ct = Buffer.from(sealedV2);
+    tamperedV2Ct[40] ^= 1; // flip bit inside ML-KEM-768 ciphertext
+    expect(() => openHubChunk(tamperedV2Ct, keys)).toThrow();
+    const tamperedV2Body = Buffer.from(sealedV2);
+    tamperedV2Body[tamperedV2Body.length - 20] ^= 1;
+    expect(() => openHubChunk(tamperedV2Body, keys)).toThrow();
+    // v1-only runtime key cannot open v2 envelope
+    expect(() => openHubChunk(sealedV2, { publicKey: keys.publicKey, privateKey: keys.privateKey })).toThrow(/ML-KEM-768/);
+  });
+
+  test("loadOrCreateHubIdentity upgrades an existing v1 X25519 identity in place without rotating X25519", () => {
+    const home = tempDir();
+    const original = generateHubKeyPair();
+    writeFileSync(join(home, "identity.json"), JSON.stringify({
+      v: 1,
+      publicKey: Buffer.from(original.publicKey).toString("base64url"),
+      privateKey: Buffer.from(original.privateKey).toString("base64url"),
+      createdAt: "2026-01-01T00:00:00.000Z",
+    }));
+    const v1Loaded = loadHubIdentity(home);
+    expect(v1Loaded?.pqPublicKey).toBeUndefined();
+
+    const upgraded = loadOrCreateHubIdentity(home);
+    expect(Buffer.from(upgraded.publicKey)).toEqual(Buffer.from(original.publicKey));
+    expect(Buffer.from(upgraded.privateKey)).toEqual(Buffer.from(original.privateKey));
+    expect(upgraded.pqPublicKey?.length).toBe(1184);
+    expect(upgraded.pqSecretKey?.length).toBe(2400);
+
+    const reloaded = loadHubIdentity(home);
+    expect(Buffer.from(reloaded!.pqPublicKey!)).toEqual(Buffer.from(upgraded.pqPublicKey!));
+    expect(JSON.parse(readFileSync(join(home, "identity.json"), "utf8"))).toMatchObject({
+      v: 2,
+      pqAlgorithm: "ml-kem-768",
+      createdAt: "2026-01-01T00:00:00.000Z",
+    });
   });
 
   test("the reporter source is plain JavaScript that Node can load", async () => {
@@ -64,7 +140,7 @@ describe("Scout Hub sealing", () => {
       return { code: await child.exited, out };
     };
     expect(await node(["--check", path])).toEqual({ code: 0, out: "" });
-    expect((await node([path, "version"])).out.trim()).toBe("scout-hub-reporter 1");
+    expect((await node([path, "version"])).out.trim()).toBe("scout-hub-reporter 2");
     // Outside a cloud session it does nothing, even with a hook payload on stdin.
     expect(await node([path, "flush"], "{}")).toEqual({ code: 0, out: "" });
   });
@@ -126,19 +202,25 @@ describe("scout hub connect claude-code", () => {
     writeFileSync(join(repo, ".claude", "settings.json"), JSON.stringify({ model: "x", hooks: { PostToolUse: [theirs] } }));
     const keys = generateHubKeyPair();
 
-    const first = connectClaudeCode({ repoRoot: repo, config, recipientPublicKey: keys.publicKey });
+    const first = connectClaudeCode({ repoRoot: repo, config, recipientPublicKey: keys.publicKey, recipientPqPublicKey: keys.pqPublicKey });
     expect(first.label).toBe(repo.split("/").pop()!.replace(/^[.-]+/u, ""));
     expect(first.changed.sort()).toEqual([".claude/scout/hub.json", ".claude/scout/report.mjs", ".claude/settings.json"]);
     expect(readFileSync(join(repo, ".claude", "scout", "report.mjs"), "utf8")).toBe(REPORTER_SOURCE);
     const hub = JSON.parse(readFileSync(join(repo, ".claude", "scout", "hub.json"), "utf8"));
-    expect(hub).toMatchObject({ inbox: config.inbox, token: "shw_write", reporter: { version: 1, sha256: reporterSha256() } });
+    expect(hub).toMatchObject({
+      v: 2,
+      inbox: config.inbox,
+      token: "shw_write",
+      recipientPq: Buffer.from(keys.pqPublicKey!).toString("base64url"),
+      reporter: { version: 2, sha256: reporterSha256() },
+    });
     expect(JSON.stringify(hub)).not.toContain("shr_read");
     const settings = JSON.parse(readFileSync(join(repo, ".claude", "settings.json"), "utf8"));
     expect(settings.model).toBe("x");
     expect(settings.hooks.PostToolUse).toEqual([theirs, { hooks: [{ type: "command", command: reporterCommand("flush") }] }]);
     expect(settings.hooks.Stop[0].hooks[0].command).toContain('[ "$CLAUDE_CODE_REMOTE" = true ] && node');
 
-    expect(connectClaudeCode({ repoRoot: repo, config, recipientPublicKey: keys.publicKey }).changed).toEqual([]);
+    expect(connectClaudeCode({ repoRoot: repo, config, recipientPublicKey: keys.publicKey, recipientPqPublicKey: keys.pqPublicKey }).changed).toEqual([]);
 
     disconnectClaudeCode(repo);
     expect(JSON.parse(readFileSync(join(repo, ".claude", "settings.json"), "utf8"))).toEqual({ model: "x", hooks: { PostToolUse: [theirs] } });

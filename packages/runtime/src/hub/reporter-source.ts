@@ -7,11 +7,14 @@
  * template literal. reporter.test.ts runs this text under Node.
  */
 
-export const REPORTER_VERSION = 1;
+export const REPORTER_VERSION = 2;
 
 export const REPORTER_SOURCE = String.raw`#!/usr/bin/env node
-// Scout Hub reporter for Claude Code cloud sessions, version 1.
+// Scout Hub reporter for Claude Code cloud sessions, version 2.
 // Written by "scout hub connect claude-code". One file, no dependencies, Node 18+.
+// Uses hybrid post-quantum ML-KEM-768 + X25519 (Envelope v2) when recipientPq is
+// configured and Node exposes native crypto.encapsulate (Node 24.7+), falling
+// back to X25519 (Envelope v1) on older runtimes.
 //
 // A hook runs it with the hook's JSON on stdin. It reads hub.json next to this
 // file, takes the transcript bytes added since its last run (whole lines only),
@@ -19,16 +22,19 @@ export const REPORTER_SOURCE = String.raw`#!/usr/bin/env node
 // The inbox cannot read them. It writes nothing to stdout, always exits 0, and
 // sends from a detached child so the session never waits on the network.
 // Errors go to <tmp>/openscout-hub/<session>/report.log.
-import { createCipheriv, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes } from "node:crypto";
+import * as nodeCrypto from "node:crypto";
 import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const REPORTER_VERSION = 1;
-const LABEL = Buffer.from("openscout.hub.v1", "utf8");
+export const REPORTER_VERSION = 2;
+const LABEL_V1 = Buffer.from("openscout.hub.v1", "utf8");
+const LABEL_V2 = Buffer.from("openscout.hub.v2", "utf8");
 const SPKI_X25519_PREFIX = Buffer.from("302a300506032b656e032100", "hex");
+const SPKI_MLKEM768_PREFIX = Buffer.from("308204b2300b0609608648016503040402038204a100", "hex");
+const MLKEM768_PUBLIC_KEY_BYTES = 1184;
 const MAX_PIECE_BYTES = 4 * 1024 * 1024;
 const SEND_TIMEOUT_MS = 20000;
 const WAIT_TIMEOUT_MS = 30000;
@@ -51,29 +57,50 @@ export function loadConfig() {
   const inbox = String(process.env.SCOUT_HUB_INBOX || config.inbox || "").replace(/\/+$/, "");
   const token = String(process.env.SCOUT_HUB_TOKEN || config.token || "");
   const recipient = Buffer.from(String(config.recipient || ""), "base64url");
+  const recipientPq = config.recipientPq ? Buffer.from(String(config.recipientPq), "base64url") : null;
   const label = String(config.label || "");
   if (!/^https?:\/\//.test(inbox)) throw new Error("hub.json has no inbox URL");
   if (!token) throw new Error("hub.json has no token");
   if (recipient.length !== 32) throw new Error("hub.json has no 32-byte recipient key");
+  if (recipientPq && recipientPq.length !== MLKEM768_PUBLIC_KEY_BYTES) throw new Error("hub.json recipientPq must be a 1184-byte ML-KEM-768 key");
   if (!/^[A-Za-z0-9._-]{1,100}$/.test(label)) throw new Error("hub.json label must be letters, digits, dot, dash or underscore");
-  return { inbox, token, recipient, label };
+  return { inbox, token, recipient, recipientPq, label };
 }
 
-export function seal(header, data, recipient) {
-  const ephemeral = generateKeyPairSync("x25519");
+export function seal(header, data, recipient, recipientPq) {
+  const ephemeral = nodeCrypto.generateKeyPairSync("x25519");
   const ephemeralPublic = ephemeral.publicKey.export({ format: "der", type: "spki" }).subarray(12);
-  const shared = diffieHellman({
+  const shared = nodeCrypto.diffieHellman({
     privateKey: ephemeral.privateKey,
-    publicKey: createPublicKey({ key: Buffer.concat([SPKI_X25519_PREFIX, recipient]), format: "der", type: "spki" }),
+    publicKey: nodeCrypto.createPublicKey({ key: Buffer.concat([SPKI_X25519_PREFIX, recipient]), format: "der", type: "spki" }),
   });
-  const key = Buffer.from(hkdfSync("sha256", shared, LABEL, Buffer.concat([ephemeralPublic, recipient]), 32));
-  const nonce = randomBytes(12);
+  const nonce = nodeCrypto.randomBytes(12);
   const head = Buffer.from(JSON.stringify(header), "utf8");
   const length = Buffer.alloc(4);
   length.writeUInt32BE(head.length);
-  const cipher = createCipheriv("aes-256-gcm", key, nonce);
-  cipher.setAAD(LABEL);
-  const body = Buffer.concat([cipher.update(Buffer.concat([length, head, data])), cipher.final()]);
+  const payload = Buffer.concat([length, head, data]);
+
+  if (recipientPq && recipientPq.length === MLKEM768_PUBLIC_KEY_BYTES && typeof nodeCrypto.encapsulate === "function") {
+    const pqPublicKey = nodeCrypto.createPublicKey({
+      key: Buffer.concat([SPKI_MLKEM768_PREFIX, recipientPq]),
+      format: "der",
+      type: "spki",
+    });
+    const { ciphertext: pqCiphertext, sharedKey: pqShared } = nodeCrypto.encapsulate(pqPublicKey);
+    const ikm = Buffer.concat([pqShared, shared]);
+    const pqTranscriptHash = nodeCrypto.createHash("sha256").update(pqCiphertext).update(recipientPq).digest();
+    const info = Buffer.concat([ephemeralPublic, recipient, pqTranscriptHash]);
+    const key = Buffer.from(nodeCrypto.hkdfSync("sha256", ikm, LABEL_V2, info, 32));
+    const cipher = nodeCrypto.createCipheriv("aes-256-gcm", key, nonce);
+    cipher.setAAD(LABEL_V2);
+    const body = Buffer.concat([cipher.update(payload), cipher.final()]);
+    return Buffer.concat([Buffer.from([2]), ephemeralPublic, pqCiphertext, nonce, body, cipher.getAuthTag()]);
+  }
+
+  const key = Buffer.from(nodeCrypto.hkdfSync("sha256", shared, LABEL_V1, Buffer.concat([ephemeralPublic, recipient]), 32));
+  const cipher = nodeCrypto.createCipheriv("aes-256-gcm", key, nonce);
+  cipher.setAAD(LABEL_V1);
+  const body = Buffer.concat([cipher.update(payload), cipher.final()]);
   return Buffer.concat([Buffer.from([1]), ephemeralPublic, nonce, body, cipher.getAuthTag()]);
 }
 
@@ -234,7 +261,7 @@ export async function flushSession(input, options) {
           cwd: input.cwd ? String(input.cwd) : null,
           sentAt: new Date().toISOString(),
         };
-        const status = await post(config, seal(header, piece.data, config.recipient));
+        const status = await post(config, seal(header, piece.data, config.recipient, config.recipientPq));
         if (status !== 201 && status !== 200) {
           log(stateDir, file.rel + " @" + piece.offset + ": inbox answered " + status);
           return { sent, skipped: "inbox " + status };

@@ -91,6 +91,7 @@ export function connectClaudeCode(input: {
   repoRoot: string;
   config: HubConfig;
   recipientPublicKey: Uint8Array;
+  recipientPqPublicKey?: Uint8Array;
   label?: string;
 }): ConnectClaudeCodeResult {
   const { repoRoot, config } = input;
@@ -109,14 +110,16 @@ export function connectClaudeCode(input: {
   const changed: string[] = [];
   const sha256 = reporterSha256();
   writeIfChanged(files.reporter, REPORTER_SOURCE, changed, ".claude/scout/report.mjs");
-  writeIfChanged(files.config, `${JSON.stringify({
-    v: 1,
+  const hubJson: Record<string, unknown> = {
+    v: input.recipientPqPublicKey ? 2 : 1,
     inbox: config.inbox,
     token: config.writeToken,
     recipient: Buffer.from(input.recipientPublicKey).toString("base64url"),
+    ...(input.recipientPqPublicKey ? { recipientPq: Buffer.from(input.recipientPqPublicKey).toString("base64url") } : {}),
     label,
     reporter: { version: REPORTER_VERSION, sha256 },
-  }, null, 2)}\n`, changed, ".claude/scout/hub.json");
+  };
+  writeIfChanged(files.config, `${JSON.stringify(hubJson, null, 2)}\n`, changed, ".claude/scout/hub.json");
 
   const settings = withoutScoutHooks(readSettings(files.settings));
   const hooks = { ...(settings.hooks ?? {}) };

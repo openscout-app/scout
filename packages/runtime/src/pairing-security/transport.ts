@@ -17,6 +17,10 @@
 
 import {
   NoiseHandshake,
+  isHybridPattern,
+  toClassicalPattern,
+  toHybridPattern,
+  MLKEM768_PUBLIC_KEY_BYTES,
   type KeyPair,
   type NoiseSession,
   type HandshakePattern,
@@ -32,10 +36,18 @@ import { saveTrustedPeer, refreshTrustedPeer, loadTrustedPeers, bytesToHex } fro
 const TAG_HANDSHAKE = 0x01;
 const TAG_TRANSPORT = 0x02;
 
-// Legacy JSON format (accepted on receive for backward compat)
+// Minimum Msg 0 byte sizes for hybrid PQ Noise HFS handshakes (empty payload):
+//   XXhfs: e (32) + e1 (1184) = 1216
+//   IKhfs: e (32) + enc(e1) (1200) + enc(s) (48) + enc(payload) (16) = 1296
+const XXHFS_MIN_MSG0_BYTES = 32 + MLKEM768_PUBLIC_KEY_BYTES;
+const IKHFS_MIN_MSG0_BYTES = 32 + (MLKEM768_PUBLIC_KEY_BYTES + 16) + (32 + 16) + 16;
+
+// Wire format (JSON envelopes; binary frames also accepted on receive)
 interface WireMessage {
   phase: "handshake" | "transport";
   payload: string; // base64
+  /** Optional handshake pattern hint sent on Msg 0 for hybrid PQ negotiation (XXhfs / IKhfs). */
+  pattern?: HandshakePattern;
 }
 
 export interface SecureTransportEvents {
@@ -57,6 +69,8 @@ export interface SecureTransportReadyInfo {
   trustedPeer: boolean;
   /** True when this transport was allowed to persist a new trust record. */
   trustedOnComplete: boolean;
+  /** True when the session completed a hybrid post-quantum (ML-KEM-768 + X25519) handshake. */
+  postQuantum: boolean;
 }
 
 // Minimal WebSocket interface — works with both Bun.serve sockets and client WebSockets.
@@ -73,6 +87,13 @@ export class SecureTransport {
   private session: NoiseSession | null = null;
   private socket: SocketLike;
   private events: SecureTransportEvents;
+  private role: Role;
+  private staticKey: KeyPair;
+  private remoteStaticKey?: Uint8Array;
+  private configuredPattern: HandshakePattern;
+  private requirePostQuantum: boolean;
+  private receivedFirstHandshake = false;
+  private sentFirstHandshake = false;
   private trustOnComplete: boolean;
   private skipTrustWrite: (remotePublicKeyHex: string) => boolean;
   private ready = false;
@@ -86,16 +107,23 @@ export class SecureTransport {
       pattern?: HandshakePattern;
       remoteStaticKey?: Uint8Array;
       trustOnComplete?: boolean;
+      /** Reject classical-only XX/IK handshakes and require hybrid PQ (XXhfs/IKhfs). */
+      requirePostQuantum?: boolean;
       /** Leave the trust store untouched for this peer, not even lastSeen. */
       skipTrustWrite?: (remotePublicKeyHex: string) => boolean;
     },
   ) {
     this.socket = socket;
     this.events = events;
+    this.role = role;
+    this.staticKey = staticKey;
+    this.remoteStaticKey = options?.remoteStaticKey;
     this.trustOnComplete = options?.trustOnComplete ?? true;
+    this.requirePostQuantum = options?.requirePostQuantum ?? false;
     this.skipTrustWrite = options?.skipTrustWrite ?? (() => false);
 
     const pattern = options?.pattern ?? "XX";
+    this.configuredPattern = pattern;
     this.handshake = new NoiseHandshake(pattern, role, staticKey, options?.remoteStaticKey);
 
     // If it's our turn to send first, kick off the handshake.
@@ -121,10 +149,10 @@ export class SecureTransport {
         return;
       }
 
-      // Legacy JSON format (backward compat)
+      // JSON envelope format
       const wire: WireMessage = JSON.parse(raw);
       if (wire.phase === "handshake") {
-        this.handleHandshakeMessage(base64ToBytes(wire.payload));
+        this.handleHandshakeMessage(base64ToBytes(wire.payload), wire.pattern);
       } else if (wire.phase === "transport") {
         this.handleTransportMessage(base64ToBytes(wire.payload));
       }
@@ -153,15 +181,25 @@ export class SecureTransport {
     return this.ready;
   }
 
+  /** True if the established session used hybrid post-quantum ML-KEM-768 + X25519. */
+  isPostQuantum(): boolean {
+    return this.session?.postQuantum ?? false;
+  }
+
   // ---------------------------------------------------------------------------
   // Handshake
   // ---------------------------------------------------------------------------
 
   private sendHandshakeMessage(): void {
     const payload = this.handshake.writeMessage();
+    const isInitial = !this.sentFirstHandshake;
+    this.sentFirstHandshake = true;
     const wire: WireMessage = {
       phase: "handshake",
       payload: bytesToBase64(payload),
+      ...(isInitial && this.role === "initiator" && this.handshake.isPostQuantum()
+        ? { pattern: this.handshake.getPattern() }
+        : {}),
     };
     this.socket.send(JSON.stringify(wire));
 
@@ -170,7 +208,41 @@ export class SecureTransport {
     }
   }
 
-  private handleHandshakeMessage(message: Uint8Array): void {
+  private resolveResponderPattern(message: Uint8Array, advertised?: HandshakePattern): HandshakePattern {
+    const base = toClassicalPattern(this.configuredPattern);
+    const hybrid = toHybridPattern(this.configuredPattern);
+
+    let incoming: HandshakePattern;
+    if (advertised === base || advertised === hybrid) {
+      incoming = advertised;
+    } else if (advertised === "XXhfs" || advertised === "IKhfs" || advertised === "XX" || advertised === "IK") {
+      // Allow explicit pattern match only within the configured XX/IK family.
+      if (toClassicalPattern(advertised) !== base) {
+        throw new Error(`SecureTransport: unexpected handshake pattern ${advertised} for ${this.configuredPattern} responder`);
+      }
+      incoming = advertised;
+    } else {
+      const minHybridBytes = base === "IK" ? IKHFS_MIN_MSG0_BYTES : XXHFS_MIN_MSG0_BYTES;
+      incoming = message.length >= minHybridBytes ? hybrid : base;
+    }
+
+    if (this.requirePostQuantum && !isHybridPattern(incoming)) {
+      throw new Error(`SecureTransport: post-quantum handshake required, rejected classical ${incoming}`);
+    }
+    return incoming;
+  }
+
+  private handleHandshakeMessage(message: Uint8Array, advertisedPattern?: HandshakePattern): void {
+    if (!this.receivedFirstHandshake) {
+      this.receivedFirstHandshake = true;
+      if (this.role === "responder") {
+        const negotiated = this.resolveResponderPattern(message, advertisedPattern);
+        if (negotiated !== this.handshake.getPattern()) {
+          this.handshake = new NoiseHandshake(negotiated, "responder", this.staticKey, this.remoteStaticKey);
+        }
+      }
+    }
+
     this.handshake.readMessage(message);
 
     if (this.handshake.isComplete()) {
@@ -207,6 +279,7 @@ export class SecureTransport {
       wasTrustedPeer,
       trustedPeer,
       trustedOnComplete: this.trustOnComplete,
+      postQuantum: session.postQuantum,
     });
   }
 

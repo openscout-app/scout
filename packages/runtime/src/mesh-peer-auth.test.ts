@@ -5,9 +5,11 @@ import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 
 import {
+  PEER_AUTH_PQ_HEADERS,
   PeerNonceCache,
   peerRequestSigningPayload,
   signPeerRequest,
+  signPeerRequestHybrid,
   verifyPeerRequest,
   type PeerAuthLookup,
 } from "./mesh-peer-auth.js";
@@ -29,6 +31,8 @@ function headerValues(headers: Record<string, string>) {
     ts: headers["x-openscout-ts"],
     nonce: headers["x-openscout-nonce"],
     signature: headers["x-openscout-signature"],
+    pqSignature: headers[PEER_AUTH_PQ_HEADERS.pqSignature],
+    signatureAlgorithm: headers[PEER_AUTH_PQ_HEADERS.signatureAlgorithm],
   };
 }
 
@@ -171,5 +175,69 @@ describe("peer request signing", () => {
       bootedAt: Date.now() - 60_000,
     });
     expect(result.ok).toBe(false);
+  });
+
+  test("hybrid ed25519+ml-dsa-65 requests verify and reject missing or forged PQ co-signatures", () => {
+    const identity = freshIdentity();
+    const pqPublicKey = identity.pqSigning!.publicKey;
+    const headers = signPeerRequestHybrid(identity, {
+      method: "POST",
+      path: "/v1/mesh/messages",
+      body: '{"hello":"pq"}',
+      destinationKeyId: DEST,
+    });
+    expect(headers[PEER_AUTH_PQ_HEADERS.signatureAlgorithm]).toBe("ed25519+ml-dsa-65");
+    expect(headers[PEER_AUTH_PQ_HEADERS.pqSignature]).toBeTruthy();
+
+    const pqLookup: PeerAuthLookup = () => ({ publicKey: identity.publicKey, pqPublicKey, tier: "control" });
+    const ok = verifyPeerRequest({
+      method: "POST",
+      path: "/v1/mesh/messages",
+      body: '{"hello":"pq"}',
+      headers: headerValues(headers),
+      destinationKeyId: DEST,
+      lookupPeer: pqLookup,
+      nonceClaim: new PeerNonceCache(),
+      bootedAt: Date.now() - 60_000,
+      requirePostQuantum: true,
+    });
+    expect(ok).toEqual({
+      ok: true,
+      principal: { keyId: nodeKeyId(identity.publicKey), tier: "control", algorithm: "ed25519+ml-dsa-65" },
+    });
+
+    // Missing PQ signature fails when peer has enrolled ML-DSA-65 key
+    const classicalHeaders = signPeerRequest(identity, {
+      method: "POST",
+      path: "/v1/mesh/messages",
+      body: '{"hello":"pq"}',
+      destinationKeyId: DEST,
+    });
+    const missingPq = verifyPeerRequest({
+      method: "POST",
+      path: "/v1/mesh/messages",
+      body: '{"hello":"pq"}',
+      headers: headerValues(classicalHeaders),
+      destinationKeyId: DEST,
+      lookupPeer: pqLookup,
+      nonceClaim: new PeerNonceCache(),
+      bootedAt: Date.now() - 60_000,
+    });
+    expect(missingPq.ok).toBe(false);
+    if (!missingPq.ok) expect(missingPq.reason).toMatch(/missing post-quantum signature/);
+
+    // Tampered PQ signature fails even if Ed25519 signature is valid
+    const badPq = verifyPeerRequest({
+      method: "POST",
+      path: "/v1/mesh/messages",
+      body: '{"hello":"pq"}',
+      headers: { ...headerValues(headers), pqSignature: Buffer.alloc(3309, 3).toString("base64") },
+      destinationKeyId: DEST,
+      lookupPeer: pqLookup,
+      nonceClaim: new PeerNonceCache(),
+      bootedAt: Date.now() - 60_000,
+    });
+    expect(badPq.ok).toBe(false);
+    if (!badPq.ok) expect(badPq.reason).toMatch(/invalid post-quantum signature/);
   });
 });
