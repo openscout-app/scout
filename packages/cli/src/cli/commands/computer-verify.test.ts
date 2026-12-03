@@ -114,6 +114,15 @@ function createFakeClient(opts: {
     },
     async act(args) {
       calls.push({ method: "act", args });
+      if ((args.kind === "key" || args.kind === "type" || args.kind === "ocr") && !args.target?.bundleId && !args.target?.pid) {
+        return {
+          source: "scout-computer",
+          ok: false,
+          action: args.kind,
+          error: `Every ${args.kind} needs target.bundleId or target.pid`,
+          at: 1000,
+        };
+      }
       if (args.kind === "ocr") {
         return {
           source: "scout-computer",

@@ -147,12 +147,44 @@ function sanitizeFilename(input: string): string {
   return cleaned || "capture";
 }
 
+function extractInspectText(data: unknown): string {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const walk = (node: unknown) => {
+    if (!node) return;
+    if (typeof node === "string") {
+      const trimmed = node.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        out.push(trimmed);
+      }
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    if (typeof node === "object") {
+      const rec = node as Record<string, unknown>;
+      for (const key of ["title", "value", "label", "description", "text", "roleDescription"]) {
+        if (typeof rec[key] === "string") walk(rec[key]);
+      }
+      for (const key of ["elements", "children", "nodes", "windows"]) {
+        if (rec[key]) walk(rec[key]);
+      }
+    }
+  };
+  walk(data);
+  return out.join("\n");
+}
+
 function extractOcrText(data: unknown): string {
   if (!data || typeof data !== "object") return "";
   const record = data as Record<string, unknown>;
   if (typeof record.text === "string") return record.text;
-  if (Array.isArray(record.lines)) {
-    return record.lines
+  const list = Array.isArray(record.blocks) ? record.blocks : Array.isArray(record.lines) ? record.lines : undefined;
+  if (list) {
+    return list
       .map((line) => {
         if (typeof line === "string") return line;
         if (line && typeof line === "object" && typeof (line as Record<string, unknown>).text === "string") {
@@ -285,17 +317,15 @@ async function defaultPublishShow(opts: {
   title: string;
   caption: string;
 }): Promise<string | undefined> {
-  const baseUrl = resolveScoutBrokerUrl(opts.context.env);
-  const agentId = resolveScoutSenderId(opts.context.env);
+  const baseUrl = resolveScoutBrokerUrl();
+  const agentId = await resolveScoutSenderId(null, opts.context.cwd, opts.context.env);
+  const resolvedPaths = opts.paths.map((p) => resolve(opts.context.cwd, p));
   const body = {
-    paths: opts.paths.map((p) => resolve(opts.context.cwd, p)),
+    ...(resolvedPaths.length === 1 ? { path: resolvedPaths[0] } : { paths: resolvedPaths }),
     title: opts.title,
     caption: opts.caption,
     audience: "review",
-    agentId,
-    projectRoot: opts.context.cwd,
-    worktree: opts.context.cwd,
-    actor: {
+    caller: {
       actorId: agentId,
       currentDirectory: opts.context.cwd,
     },
@@ -415,11 +445,11 @@ export async function runComputerVerify(
       try {
         if (step.kind === "navigate") {
           await client.driveNote({ ...ref, line: `Verify ${index + 1}/${plan.steps.length}: open ${step.url}` }).catch(() => {});
-          const focusBar = await client.act({ ...ref, kind: "key", bundleId, key: "l", modifiers: ["command"] });
+          const focusBar = await client.act({ ...ref, kind: "key", target: { bundleId }, key: "l", modifiers: ["command"] });
           if (!focusBar.ok) throw new Error(focusBar.error ?? "Failed to focus browser address bar");
-          const typed = await client.act({ ...ref, kind: "type", bundleId, text: step.url });
+          const typed = await client.act({ ...ref, kind: "type", target: { bundleId }, text: step.url });
           if (!typed.ok) throw new Error(typed.error ?? `Failed to type URL ${step.url}`);
-          const enter = await client.act({ ...ref, kind: "key", bundleId, key: "return" });
+          const enter = await client.act({ ...ref, kind: "key", target: { bundleId }, key: "return" });
           if (!enter.ok) throw new Error(enter.error ?? "Failed to submit URL");
           if ((step.waitMs ?? 2000) > 0) await sleep(step.waitMs ?? 2000);
           stepResults.push({
@@ -434,7 +464,7 @@ export async function runComputerVerify(
           const res = await client.act({
             ...ref,
             kind: "key",
-            bundleId,
+            target: { bundleId },
             key: step.key,
             ...(step.modifiers?.length ? { modifiers: step.modifiers } : {}),
           });
@@ -449,7 +479,7 @@ export async function runComputerVerify(
           });
         } else if (step.kind === "type") {
           await client.driveNote({ ...ref, line: `Verify ${index + 1}/${plan.steps.length}: type text` }).catch(() => {});
-          const res = await client.act({ ...ref, kind: "type", bundleId, text: step.text });
+          const res = await client.act({ ...ref, kind: "type", target: { bundleId }, text: step.text });
           if (!res.ok) throw new Error(res.error ?? "Failed to type text");
           if (step.waitMs && step.waitMs > 0) await sleep(step.waitMs);
           stepResults.push({
@@ -520,17 +550,32 @@ export async function runComputerVerify(
             durationMs: now() - stepStart,
           });
         } else if (step.kind === "ocr") {
-          const ocr = await client.act({ ...ref, kind: "ocr", bundleId });
-          if (!ocr.ok) throw new Error(ocr.error ?? "OCR failed");
-          const text = extractOcrText(ocr.data);
-          if (text) ocrChunks.push(text);
-          stepResults.push({
-            index,
-            kind: step.kind,
-            status: "passed",
-            detail: `${text.length} chars captured`,
-            durationMs: now() - stepStart,
-          });
+          const ocr = await client.act({ ...ref, kind: "ocr", target: { bundleId } });
+          if (ocr.ok) {
+            const text = extractOcrText(ocr.data);
+            if (text) ocrChunks.push(text);
+            stepResults.push({
+              index,
+              kind: step.kind,
+              status: "passed",
+              detail: `${text.length} chars via ocr`,
+              durationMs: now() - stepStart,
+            });
+          } else {
+            const inspected = await client.inspect({ ...ref, target: { bundleId } }).catch(() => ({ ok: false, data: undefined, error: undefined }));
+            if (!inspected.ok) {
+              throw new Error(ocr.error ?? inspected.error ?? "OCR and inspect failed");
+            }
+            const text = extractInspectText(inspected.data);
+            if (text) ocrChunks.push(text);
+            stepResults.push({
+              index,
+              kind: step.kind,
+              status: "passed",
+              detail: `${text.length} chars via ax inspect fallback`,
+              durationMs: now() - stepStart,
+            });
+          }
         } else if (step.kind === "assert-text" || step.kind === "assert-absent") {
           const corpus = ocrChunks.join("\n");
           const haystack = step.caseSensitive ? corpus : corpus.toLowerCase();
