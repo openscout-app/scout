@@ -3,6 +3,7 @@ import { createScoutComputerClient, type ScoutComputerClient } from "@openscout/
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { runComputerDoctorCommand } from "./computer-doctor.ts";
+import { runComputerVerifyCommand } from "./computer-verify.ts";
 
 const COMPUTER_HELP = `scout computer — Scout Computer: computer use on this host, under a lease
 
@@ -33,6 +34,8 @@ Usage:
   scout computer scroll --x <n> --y <n> [--delta-y <n>] [--delta-x <n>] --lease-id <id> [--drive-token <token>] [--json]
   scout computer drag --from-x <n> --from-y <n> --to-x <n> --to-y <n> --lease-id <id> [--drive-token <token>] [--json]
   scout computer ocr --bundle-id <id> | --pid <n> --lease-id <id> [--drive-token <token>] [--json]
+  scout computer verify --url <url> [--expect <text>]... [--forbid <text>]... [--scroll <n>] [--bundle-id <id>] [--pip] [--out <dir>] [--show] [--json]
+  scout computer verify --plan <verify.json> [--out <dir>] [--pip] [--show] [--json]
 
 Every command that reads or acts on an app goes through the Scout runtime under
 a lease. Without one it is refused (scoped_lease_required). On a host whose
@@ -172,6 +175,7 @@ async function runComputerCommandWith(
   }
 
   if (subcommand === "doctor") return runComputerDoctorCommand(context, args.slice(1), client);
+  if (subcommand === "verify") return runComputerVerifyCommand(context, args.slice(1), client);
 
   if (subcommand === "drive") {
     const action = args[1];
