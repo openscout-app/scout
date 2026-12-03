@@ -6,6 +6,7 @@ import { dirname, extname, isAbsolute, relative, resolve, sep } from "node:path"
 import {
   CHECKPOINT_LIMITS,
   CHECKPOINT_SCHEMA,
+  SHOW_AUDIENCES,
   deriveCheckpointMissingFlags,
   isForbiddenCheckpointPath,
   isFullGitOid,
@@ -20,6 +21,7 @@ import {
   type CheckpointObjectFormat,
   type CheckpointSource,
   type ScoutCheckpoint,
+  type ShowAudience,
 } from "@openscout/protocol";
 
 import type { ScoutCommandContext } from "../context.ts";
@@ -30,18 +32,18 @@ const CHECKPOINT_HELP = `scout checkpoint — create or verify a revision-bound 
 Usage:
   scout checkpoint [--base <ref>] [--check "<cmd>"]... [--cwd <dir>] [--attach <path>]...
                    [--note <text>] [--session <id> --harness <name> [--model <id>]]
-                   [--out <file>|-] [--json]
+                   [--out <file>|-] [--show [--title <text>] [--audience pair|review|social]] [--json]
   scout checkpoint verify <file> [--strict] [--json]
 
 Rules:
-  - Works offline with no runtime dependency.
+  - Works offline with no runtime dependency unless --show is passed.
   - A check binds to HEAD only when \`git status --porcelain\` is empty before and after the run.
   - Assets must be explicitly named, sit inside the worktree, and pass secret-path checks.
   - Never stores raw transcripts, tool stdout, absolute paths, or host names.
 
 Examples:
   scout checkpoint --check "bun test" --out checkpoint.json
-  scout checkpoint --base upstream/main --check "bun test" --attach docs/shot.png --note "Verified pass" --out -
+  scout checkpoint --base upstream/main --check "bun test" --attach docs/shot.png --note "Verified pass" --show
   scout checkpoint verify checkpoint.json --strict`;
 
 const MIME_BY_EXTENSION: Readonly<Record<string, string>> = {
@@ -312,18 +314,42 @@ export interface CreateCheckpointOptions {
   harness?: string;
   model?: string;
   out?: string;
+  show: boolean;
+  title?: string;
+  audience?: ShowAudience;
 }
 
 function parseCreateArgs(args: string[]): CreateCheckpointOptions | "help" {
   const options: CreateCheckpointOptions = {
     checks: [],
     attaches: [],
+    show: false,
   };
 
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i] ?? "";
     if (arg === "--help" || arg === "-h" || arg === "help") {
       return "help";
+    }
+    if (arg === "--show") {
+      options.show = true;
+      continue;
+    }
+    if (arg === "--title" || arg.startsWith("--title=")) {
+      const { value, nextIndex } = readFlagValue(args, i, "--title");
+      options.title = value;
+      i = nextIndex;
+      continue;
+    }
+    if (arg === "--audience" || arg.startsWith("--audience=")) {
+      const { value, nextIndex } = readFlagValue(args, i, "--audience");
+      const normalized = value.trim().toLowerCase();
+      if (!(SHOW_AUDIENCES as readonly string[]).includes(normalized)) {
+        throw new ScoutCliError(`invalid --audience "${value}" (expected: ${SHOW_AUDIENCES.join(", ")})`);
+      }
+      options.audience = normalized as ShowAudience;
+      i = nextIndex;
+      continue;
     }
     if (arg === "--base" || arg.startsWith("--base=")) {
       const { value, nextIndex } = readFlagValue(args, i, "--base");
@@ -389,6 +415,7 @@ function renderCheckpointPlain(
   checkpoint: ScoutCheckpoint,
   checkpointId: string,
   outPath?: string,
+  showResult?: CheckpointShowPublishResult,
 ): string {
   const lines: string[] = [];
   lines.push(`Checkpoint ${checkpointId.slice(0, 12)} (${checkpoint.schema})`);
@@ -422,10 +449,93 @@ function renderCheckpointPlain(
   }
   if (outPath) {
     lines.push(`  wrote:   ${outPath}`);
-  } else {
-    lines.push("  tip:     pass --out <file> or --out - to save or pipe the JSON manifest");
+  }
+  if (showResult?.url) {
+    const count = showResult.shows && showResult.shows.length > 1 ? ` (${showResult.shows.length} exhibits)` : "";
+    lines.push(`  shown:   ${showResult.url}${count}`);
+  } else if (!outPath) {
+    lines.push("  tip:     pass --out <file>, --out -, or --show to save, pipe, or publish");
   }
   return lines.join("\n");
+}
+
+interface CheckpointShowPublishResult {
+  show?: { id: string; title?: string };
+  shows?: Array<{ id: string }>;
+  url?: string;
+  replayed?: boolean;
+}
+
+async function publishCheckpointToShow(
+  context: ScoutCommandContext,
+  input: {
+    checkpoint: ScoutCheckpoint;
+    checkpointId: string;
+    worktreeRoot: string;
+    title?: string;
+    audience?: ShowAudience;
+  },
+): Promise<CheckpointShowPublishResult> {
+  const [{ requestScoutBrokerJson, ScoutBrokerHttpError }, { resolveBrokerSocketPathForBaseUrl }, { resolveScoutBrokerUrl, resolveScoutSenderId }] =
+    await Promise.all([
+      import("@openscout/runtime/client"),
+      import("@openscout/runtime/daemon"),
+      import("../../lib/core/broker/service.ts"),
+    ]);
+
+  const agentId = await resolveScoutSenderId(null, context.cwd, context.env);
+  const sessionId =
+    context.env.OPENSCOUT_SESSION_ID ||
+    context.env.CODEX_THREAD_ID ||
+    context.env.CLAUDE_CODE_SESSION_ID ||
+    context.env.ANTIGRAVITY_CONVERSATION_ID;
+  const baseUrl = context.env.OPENSCOUT_BROKER_URL?.trim() || resolveScoutBrokerUrl();
+  const assetPaths = input.checkpoint.assets.map((asset) => resolve(input.worktreeRoot, asset.path));
+  const defaultTitle = input.title
+    ?? (input.checkpoint.subject.branch
+      ? `Checkpoint ${input.checkpoint.subject.branch} (${input.checkpoint.subject.head.slice(0, 8)})`
+      : `Checkpoint ${input.checkpoint.subject.head.slice(0, 8)}`);
+
+  const body = {
+    checkpoint: input.checkpoint,
+    ...(assetPaths.length > 0 ? { paths: assetPaths } : {}),
+    title: defaultTitle,
+    ...(input.checkpoint.note ? { caption: input.checkpoint.note } : {}),
+    ...(input.audience ? { audience: input.audience } : {}),
+    requestId: `checkpoint-${input.checkpointId.slice(0, 24)}`,
+    caller: {
+      actorId: agentId,
+      currentDirectory: input.worktreeRoot,
+      metadata: {
+        sessionId,
+        harness: context.env.CODEX_THREAD_ID
+          ? "codex"
+          : context.env.CLAUDE_CODE_SESSION_ID
+            ? "claude"
+            : context.env.ANTIGRAVITY_CONVERSATION_ID
+              ? "antigravity"
+              : undefined,
+      },
+    },
+  };
+
+  try {
+    return await requestScoutBrokerJson<CheckpointShowPublishResult>(baseUrl, "/v1/shows", {
+      method: "POST",
+      body,
+      socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl) ?? undefined,
+    });
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError) {
+      let msg = `checkpoint --show failed (${error.status})`;
+      try {
+        const parsed = JSON.parse(error.body) as { error?: unknown };
+        if (typeof parsed.error === "string" && parsed.error) msg = parsed.error;
+      } catch {}
+      throw new ScoutCliError(msg);
+    }
+    throw error;
+  }
 }
 
 async function runCreateCheckpoint(
@@ -440,6 +550,16 @@ async function runCreateCheckpoint(
   }
   if (options.note !== undefined && options.note.length > CHECKPOINT_LIMITS.noteCharacters) {
     throw new ScoutCliError(`--note exceeds ${CHECKPOINT_LIMITS.noteCharacters} characters`);
+  }
+
+  if (options.title && !options.show) {
+    throw new ScoutCliError("--title requires --show");
+  }
+  if (options.audience && !options.show) {
+    throw new ScoutCliError("--audience requires --show");
+  }
+  if (options.show && options.out === "-") {
+    throw new ScoutCliError("--show cannot be combined with --out -");
   }
 
   let source: CheckpointSource | null = null;
@@ -559,13 +679,33 @@ async function runCreateCheckpoint(
     return;
   }
 
+  let outAbs: string | undefined;
   if (options.out) {
-    const outAbs = isAbsolute(options.out) ? options.out : resolve(context.cwd, options.out);
+    outAbs = isAbsolute(options.out) ? options.out : resolve(context.cwd, options.out);
     await mkdir(dirname(outAbs), { recursive: true });
     await writeFile(outAbs, serialized, "utf8");
+  }
+
+  let showResult: CheckpointShowPublishResult | undefined;
+  if (options.show) {
+    showResult = await publishCheckpointToShow(context, {
+      checkpoint: validated.checkpoint,
+      checkpointId,
+      worktreeRoot,
+      title: options.title,
+      audience: options.audience,
+    });
+  }
+
+  if (outAbs || showResult) {
     context.output.writeValue(
-      { id: checkpointId, path: outAbs, checkpoint: validated.checkpoint },
-      () => renderCheckpointPlain(validated.checkpoint, checkpointId, options.out),
+      {
+        id: checkpointId,
+        ...(outAbs ? { path: outAbs } : {}),
+        ...(showResult ? { show: showResult.show, shows: showResult.shows, url: showResult.url } : {}),
+        checkpoint: validated.checkpoint,
+      },
+      () => renderCheckpointPlain(validated.checkpoint, checkpointId, options.out, showResult),
     );
     return;
   }
