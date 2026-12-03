@@ -38,6 +38,7 @@ export * from "./observed-status.js";
 export * from "./presence.js";
 export * from "./activity.js";
 export * from "./harness-feature-support.js";
+export * from "./harness-capabilities.js";
 export * from "./host-integrations.js";
 export * from "./native-interactions.js";
 export * from "./session-display-state.js";
