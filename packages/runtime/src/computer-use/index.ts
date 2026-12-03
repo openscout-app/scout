@@ -931,3 +931,52 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     },
   };
 }
+
+/**
+ * Local-only descriptor of the active virtual agent screen's hardware H.264
+ * WebSocket stream. `videoToken` must never be forwarded to browser clients;
+ * the trusted local server authenticates upstream on the viewer's behalf.
+ */
+export type LocalAgentScreenVideo = {
+  active: true;
+  screenId: string;
+  agent?: string;
+  displayId?: number;
+  width?: number;
+  height?: number;
+  originX?: number;
+  originY?: number;
+  pip?: boolean;
+  videoPort?: number;
+  videoToken?: string;
+};
+
+export async function resolveLocalAgentScreenVideo(
+  agentCall: ComputerAgentCall = callComputerAgent,
+): Promise<LocalAgentScreenVideo | null> {
+  const reply = await agentCall("drive.status", {}, { timeoutMs: 3_000 }).catch(() => null);
+  if (!reply?.ok) return null;
+  const raw = reply.result?.liveScreen;
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (parsed.active !== true || typeof parsed.screenId !== "string" || !parsed.screenId) {
+      return null;
+    }
+    return {
+      active: true,
+      screenId: parsed.screenId,
+      ...(typeof parsed.agent === "string" ? { agent: parsed.agent } : {}),
+      ...(typeof parsed.displayId === "number" ? { displayId: parsed.displayId } : {}),
+      ...(typeof parsed.width === "number" ? { width: parsed.width } : {}),
+      ...(typeof parsed.height === "number" ? { height: parsed.height } : {}),
+      ...(typeof parsed.originX === "number" ? { originX: parsed.originX } : {}),
+      ...(typeof parsed.originY === "number" ? { originY: parsed.originY } : {}),
+      ...(typeof parsed.pip === "boolean" ? { pip: parsed.pip } : {}),
+      ...(typeof parsed.videoPort === "number" && parsed.videoPort > 0 ? { videoPort: parsed.videoPort } : {}),
+      ...(typeof parsed.videoToken === "string" && parsed.videoToken.length > 0 ? { videoToken: parsed.videoToken } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
