@@ -146,6 +146,20 @@ core without the private Scout workspace. See the
 [public-source boundary](./docs/public-source-boundary.md) for the layering and
 release invariants.
 
+## Agent skills
+
+`scout setup` installs the bundled `scout` skill directly into supported
+harnesses (`~/.agents/skills/scout`, `~/.claude/skills/scout`,
+`~/.cursor/skills/scout`, `~/.grok/skills/scout`, `~/.pi/agent/skills/scout`,
+and `~/.config/opencode/skills/scout`) with no external registry required.
+
+If you prefer to install only the public Scout skills (`scout` and
+`scout-inventory`) through the Vercel Skills CLI (`skills.sh`), run:
+
+```bash
+npx skills add openscout-app/scout
+```
+
 ## If setup is not healthy
 
 1. Run `scout doctor` again and follow the first blocking diagnostic.
