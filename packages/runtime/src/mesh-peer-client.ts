@@ -7,6 +7,7 @@ import {
   type SignedNodeCard,
 } from "./node-identity.js";
 import { signPeerRequest } from "./mesh-peer-auth.js";
+import { injectTraceHeaders, withTraceSpan } from "./trace-context.js";
 import {
   PeerTlsPinError,
   PeerTransportError,
@@ -457,32 +458,47 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
         throw new PeerCardVerificationError("peer trust changed during request; refusing to send", normalized);
       }
       // Redirects must never move a pinned, keyId-bound request to another origin.
-      const requestInit: RequestInit = { ...init, redirect: init.redirect ?? "error" };
-      if (!resolution.keyId) {
-        return fetchImpl(url, requestInit);
-      }
-      const body = typeof init.body === "string" || Buffer.isBuffer(init.body)
-        ? init.body
-        : undefined;
-      const authHeaders = signPeerRequest(localIdentity(), {
-        method,
-        path: signingPath,
-        body,
-        destinationKeyId: resolution.keyId,
+      return withTraceSpan({
+        name: `mesh.http ${method} ${parsed.pathname}`,
+        kind: "CLIENT",
+        attributes: {
+          "http.request.method": method,
+          "url.path": parsed.pathname,
+          "peer.base_url": normalized,
+        },
+      }, async (span) => {
+        const headers = new Headers(init.headers);
+        injectTraceHeaders(headers, span.context);
+        const requestInit: RequestInit = { ...init, headers, redirect: init.redirect ?? "error" };
+        let response: Response;
+        if (!resolution.keyId) {
+          response = await fetchImpl(url, requestInit);
+        } else {
+          const body = typeof init.body === "string" || Buffer.isBuffer(init.body)
+            ? init.body
+            : undefined;
+          const authHeaders = signPeerRequest(localIdentity(), {
+            method,
+            path: signingPath,
+            body,
+            destinationKeyId: resolution.keyId,
+          });
+          for (const [name, value] of Object.entries(authHeaders)) {
+            headers.set(name, value);
+          }
+          const signed: RequestInit = { ...requestInit, headers };
+          response = resolution.pin && expectation.isHttps
+            ? await pinned.fetch(
+              url,
+              { spkiFingerprint: resolution.pin, expectedKeyId: resolution.keyId },
+              signed,
+            )
+            : await fetchImpl(url, signed);
+        }
+        span.setAttribute("http.response.status_code", response.status);
+        if (response.status >= 500) span.setStatus("ERROR", `HTTP ${response.status}`);
+        return response;
       });
-      const headers = new Headers(init.headers);
-      for (const [name, value] of Object.entries(authHeaders)) {
-        headers.set(name, value);
-      }
-      const signed: RequestInit = { ...requestInit, headers };
-      if (resolution.pin && expectation.isHttps) {
-        return pinned.fetch(
-          url,
-          { spkiFingerprint: resolution.pin, expectedKeyId: resolution.keyId },
-          signed,
-        );
-      }
-      return fetchImpl(url, signed);
     };
 
     const resolution = await resolvePeer(expectation, init.signal ?? undefined);

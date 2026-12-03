@@ -4,7 +4,9 @@ import { resolve } from "node:path";
 import { scoutBrokerPaths } from "@openscout/protocol";
 import {
   describeAntigravityToolCall,
+  extractTraceContextFromEnv,
   formatAntigravityWaitingFor,
+  injectTraceHeaders,
   isValidAntigravitySessionId,
   removeAntigravitySessionRecord,
   unwrapAntigravityToolArgs,
@@ -267,9 +269,11 @@ async function forwardLifecycleRaw(point: string, raw: string): Promise<void> {
     const url = new URL("/v1/lifecycle/raw", resolvePermissionHookBrokerUrl());
     url.searchParams.set("harness", "antigravity");
     url.searchParams.set("point", point);
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    injectTraceHeaders(headers, extractTraceContextFromEnv());
     const response = await fetch(url, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers,
       body: raw,
       signal: AbortSignal.timeout(1_000),
     });
@@ -487,9 +491,11 @@ export function resolvePermissionHookBrokerUrl(
 }
 
 async function postJson<T>(path: string, body: unknown, timeoutMs: number): Promise<T> {
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  injectTraceHeaders(headers, extractTraceContextFromEnv());
   const response = await fetch(new URL(path, resolvePermissionHookBrokerUrl()), {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers,
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(timeoutMs),
   });

@@ -2853,3 +2853,29 @@ test("mesh session start and wake get the verified peer key, never one from the 
   }
   expect(seen).toEqual(["key-a", "key-a", undefined, undefined]);
 });
+
+test("broker HTTP router extracts inbound W3C traceparent and records a SERVER span with status code", async () => {
+  const { registerTraceSpanSink } = await import("./trace-context.js");
+  const spans: Array<{ traceId: string; parentSpanId?: string; name: string; kind: string; attributes: Record<string, unknown> }> = [];
+  const unsubscribe = registerTraceSpanSink((span) => spans.push(span));
+  try {
+    const h = createHarness();
+    const incoming = `00-${"7".repeat(32)}-${"8".repeat(16)}-01`;
+    const res = await requestRouter(h, "GET", "/health", { headers: { traceparent: incoming } });
+    expect(res.response.status).toBe(200);
+    expect(spans).toHaveLength(1);
+    expect(spans[0]).toMatchObject({
+      traceId: "7".repeat(32),
+      parentSpanId: "8".repeat(16),
+      name: "HTTP GET /health",
+      kind: "SERVER",
+      attributes: {
+        "http.request.method": "GET",
+        "url.path": "/health",
+        "http.response.status_code": 200,
+      },
+    });
+  } finally {
+    unsubscribe();
+  }
+});

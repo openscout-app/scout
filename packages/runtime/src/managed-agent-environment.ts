@@ -1,9 +1,19 @@
 import type { RuntimeEnv } from "./portable-types.js";
 import { buildUserSpawnEnvironment } from "./instance.js";
+import {
+  W3C_TRACEPARENT_ENV,
+  W3C_TRACESTATE_ENV,
+  currentTraceContext,
+  currentTraceparent,
+  parseTraceparent,
+} from "./trace-context.js";
+
 type ManagedAgentEnvironmentOptions = {
   agentName: string;
   currentDirectory: string;
   crewRole?: string;
+  traceparent?: string;
+  tracestate?: string;
 };
 
 function managedAgentEnvironmentEntries(
@@ -12,11 +22,18 @@ function managedAgentEnvironmentEntries(
   const agentName = options.agentName.trim();
   const currentDirectory = options.currentDirectory.trim();
   const crewRole = options.crewRole?.trim() ?? "";
+  const rawTraceparent = options.traceparent?.trim() || currentTraceparent();
+  const validTraceparent = rawTraceparent && parseTraceparent(rawTraceparent) ? rawTraceparent : "";
+  const traceState = validTraceparent
+    ? (options.tracestate?.trim() || currentTraceContext()?.traceState || "")
+    : "";
   const entries: Array<[key: string, value: string]> = [
     ["OPENSCOUT_AGENT", agentName],
     ["OPENSCOUT_SETUP_CWD", currentDirectory],
     ["OPENSCOUT_MANAGED_AGENT", "1"],
     ...(crewRole ? [["OPENSCOUT_CREW_ROLE", crewRole] as [string, string]] : []),
+    ...(validTraceparent ? [[W3C_TRACEPARENT_ENV, validTraceparent] as [string, string]] : []),
+    ...(traceState ? [[W3C_TRACESTATE_ENV, traceState] as [string, string]] : []),
   ];
 
   return entries.filter(([, value]) => value.length > 0);
