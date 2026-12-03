@@ -1,4 +1,11 @@
-import { requestScoutBrokerJson } from "@openscout/runtime/client";
+import {
+  advisePermissions,
+  continuationAuditPath,
+  continuationPolicyPath,
+  loadContinuationPolicy,
+  type PermissionAdvisorReport,
+} from "@openscout/runtime";
+import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/client";
 import { resolveBrokerControlUrl } from "@openscout/runtime/config";
 
 import type { ScoutCommandContext } from "../context.ts";
@@ -10,6 +17,7 @@ export function renderPermissionsCommandHelp(): string {
     "  scout permissions log [--since 7d] [--decision approved|asked|denied|closed|answered]",
     "                        [--agent <id or name>] [--rule <rule>] [--tool <tool>] [--project <path>] [--signal <name>] [--limit N] [--json]",
     "  scout permissions stats [--since 7d] [--agent <id or name>] [--project <path>] [--json]",
+    "  scout permissions advise [--since 14d] [--min-asks 3] [--agent <id or name>] [--project <path>] [--limit N] [--local] [--json]",
     "  scout permissions rules [--json]",
     "  scout permissions dry-run <allow|ask|deny> '<rule>' [--project <path>] [--since 30d] [--json]",
     "",
@@ -17,6 +25,9 @@ export function renderPermissionsCommandHelp(): string {
     "you about, every one that closed on its own, and every answer you gave, with the rule",
     "that decided it (or mode:auto). Rules use Claude Code's Tool(pattern) syntax, as in",
     "~/.claude/settings.json: Bash(git push:*), Read(~/dev/app/**), mcp__scout__ask.",
+    "",
+    "advise analyzes repeated operator approvals and proposes two-prong tuning: harness",
+    "prefix/allow rules (Prong A) and Scout supervisor policy rules (Prong B). Read-only.",
     "",
     "dry-run lists the past records a new rule would have matched, and the deny or ask rule",
     "that would still win over it. It writes nothing. Only the operator adds rules.",
@@ -28,11 +39,12 @@ export function renderPermissionsCommandHelp(): string {
 }
 
 type Options = {
-  command: "log" | "stats" | "rules" | "dry-run";
+  command: "log" | "stats" | "advise" | "rules" | "dry-run";
   query: URLSearchParams;
+  local: boolean;
 };
 
-const VALUE_FLAGS = new Set(["--since", "--until", "--decision", "--agent", "--rule", "--tool", "--project", "--limit", "--via", "--signal"]);
+const VALUE_FLAGS = new Set(["--since", "--until", "--decision", "--agent", "--rule", "--tool", "--project", "--limit", "--via", "--signal", "--min-asks"]);
 
 /** `7d`, `12h`, `30m`, or an epoch in milliseconds. */
 export function parseSince(value: string, now = Date.now()): number {
@@ -51,19 +63,22 @@ export function parseSince(value: string, now = Date.now()): number {
 function parse(args: string[]): Options | "help" {
   if (!args.length || args.includes("--help") || args.includes("-h")) return "help";
   const [command, ...rest] = args;
-  if (command !== "log" && command !== "stats" && command !== "rules" && command !== "dry-run") {
+  if (command !== "log" && command !== "stats" && command !== "advise" && command !== "rules" && command !== "dry-run") {
     throw new ScoutCliError(`unknown permissions command ${command} (see scout permissions --help)`);
   }
   const query = new URLSearchParams();
   const positional: string[] = [];
+  let local = false;
   for (let index = 0; index < rest.length; index += 1) {
     const arg = rest[index]!;
     if (arg === "--json") continue;
+    if (arg === "--local" && command === "advise") { local = true; continue; }
     const [flag, inline] = arg.includes("=") && arg.startsWith("--") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined];
     if (VALUE_FLAGS.has(flag)) {
       const value = inline ?? rest[++index];
       if (value === undefined || (inline === undefined && value.startsWith("--"))) throw new ScoutCliError(`${flag} needs a value`);
-      const name = flag.slice(2);
+      const rawName = flag.slice(2);
+      const name = rawName === "min-asks" ? "minAsks" : rawName;
       query.set(name, name === "since" || name === "until" ? String(parseSince(value)) : value);
       continue;
     }
@@ -79,7 +94,7 @@ function parse(args: string[]): Options | "help" {
   } else if (positional.length) {
     throw new ScoutCliError(`scout permissions ${command} takes no arguments`);
   }
-  return { command, query };
+  return { command, query, local };
 }
 
 type Row = { at: number; decision: string; via?: string; answer?: string; rule: string; list: string; label?: string; signal?: string; signalLine?: string; held?: boolean; agentName?: string; agentId?: string; tool?: string; command: string | null; reason: string };
@@ -139,6 +154,72 @@ function renderDryRun(result: DryRun): string {
   return lines.join("\n");
 }
 
+function pct(value: number | null): string {
+  return value === null ? "n/a" : `${Math.round(value * 100)}%`;
+}
+
+function renderAdvise(report: PermissionAdvisorReport): string {
+  const { summary } = report;
+  const lines = [
+    `${when(report.since)} → ${when(report.until)}: ${summary.totalDecisions} decisions`,
+    `  auto-approved ${summary.autoApproved} · auto-denied ${summary.autoDenied} · asked ${summary.asked} · answered ${summary.answered}`,
+    `  deflection ${pct(summary.deflectionRate)} · operator approval ${pct(summary.operatorApprovalRate)} · preventable asks ~${summary.estimatedInterruptionsPreventable}`,
+  ];
+  if (report.byBackend.length) {
+    lines.push("by backend:", ...report.byBackend.map((b) =>
+      `  ${b.backend.padEnd(22)} approved ${String(b.approved).padStart(5)} · asked ${String(b.asked).padStart(4)} · answered ${String(b.answered).padStart(4)} · denied ${b.denied}`));
+  }
+  if (!report.recommendations.length) {
+    lines.push("", "No repeated approval friction met the threshold in this window.");
+  } else {
+    lines.push("", `recommendations (${report.recommendations.length}):`);
+    for (const rec of report.recommendations) {
+      lines.push(
+        "",
+        `  ${rec.shape}  [${rec.category} · ${rec.safetyTier}]`,
+        `    asked ${rec.askedCount} · approved ${rec.approvedCount}/${rec.answeredCount} (${pct(rec.approvalRate)}) · backends: ${rec.backends.join(", ")}`,
+        `    why: ${rec.why}`,
+      );
+      if (rec.prongA.antigravity) lines.push(`    prong A (antigravity): ${rec.prongA.antigravity}`);
+      if (rec.prongA.claudeCode) lines.push(`    prong A (claude):      ${rec.prongA.claudeCode}`);
+      if (rec.prongA.codex) lines.push(`    prong A (codex):       ${rec.prongA.codex}`);
+      if (rec.prongB.action === "grant-project") {
+        lines.push(`    prong B (scout):       add project grant for ${rec.prongB.project} (would prevent ~${rec.prongB.wouldPrevent} asks)`);
+      } else if (rec.prongB.action === "lift-ask-and-allow") {
+        lines.push(`    prong B (scout):       remove "${rec.prongB.removeFromAsk}" from permissions.ask AND add "${rec.prongB.rule}" to permissions.allow (would prevent ~${rec.prongB.wouldPrevent} asks)`);
+      } else {
+        lines.push(`    prong B (scout):       add "${rec.prongB.rule}" to permissions.allow (would prevent ~${rec.prongB.wouldPrevent} asks)`);
+      }
+      if (rec.prongB.shadowedBy?.length) {
+        lines.push(`    note:                  shadowed by ${rec.prongB.shadowedBy.join(", ")}`);
+      }
+      if (rec.samples.length) {
+        lines.push(`    sample:                ${rec.samples[0]}`);
+      }
+    }
+  }
+  if (report.signals.length) {
+    lines.push("", "signal calibration:");
+    for (const sig of report.signals) {
+      lines.push(`  ${sig.signal.padEnd(18)} fired ${String(sig.fired).padStart(4)} · held ${String(sig.held).padStart(4)} · yes ${sig.yes} · no ${sig.no} — ${sig.note}`);
+    }
+  }
+  if (report.staleAllowRules.length) {
+    lines.push("", `stale explicit allow rules (${report.staleAllowRules.length}, zero matches in window):`);
+    for (const stale of report.staleAllowRules.slice(0, 15)) {
+      lines.push(`  ${stale.scope}  ${stale.rule}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+function queryNumber(query: URLSearchParams, name: string): number | undefined {
+  const raw = query.get(name);
+  if (raw === null || !raw.trim()) return undefined;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
 export async function runPermissionsCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
   const options = parse(args);
   if (options === "help") { context.output.writeText(renderPermissionsCommandHelp()); return; }
@@ -154,6 +235,30 @@ export async function runPermissionsCommand(context: ScoutCommandContext, args: 
   if (options.command === "stats") {
     const result = await requestScoutBrokerJson<Stats>(baseUrl, path("/v1/permissions/stats"), { method: "GET", socketPath, signal });
     context.output.writeValue(result, renderStats);
+    return;
+  }
+  if (options.command === "advise") {
+    const runLocal = () => advisePermissions({
+      since: queryNumber(options.query, "since"),
+      until: queryNumber(options.query, "until"),
+      minAsks: queryNumber(options.query, "minAsks"),
+      agent: options.query.get("agent") ?? undefined,
+      project: options.query.get("project") ?? undefined,
+      limit: queryNumber(options.query, "limit"),
+    }, loadContinuationPolicy(continuationPolicyPath()), continuationAuditPath());
+    let result: PermissionAdvisorReport;
+    if (options.local) {
+      result = runLocal();
+    } else {
+      try {
+        result = await requestScoutBrokerJson<PermissionAdvisorReport>(baseUrl, path("/v1/permissions/advise"), { method: "GET", socketPath, signal });
+      } catch (error) {
+        // Allow local read-only analysis when the running broker does not yet expose /v1/permissions/advise.
+        if (!(error instanceof ScoutBrokerHttpError && error.status === 404)) throw error;
+        result = runLocal();
+      }
+    }
+    context.output.writeValue(result, renderAdvise);
     return;
   }
   if (options.command === "rules") {

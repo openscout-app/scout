@@ -126,6 +126,7 @@ const expectedRouteInventory = [
   "GET /v1/observed-sessions/resolve",
   "GET /v1/observers",
   "GET /v1/pairing/sessions",
+  "GET /v1/permissions/advise",
   "GET /v1/permissions/history",
   "GET /v1/permissions/log",
   "GET /v1/permissions/rules",

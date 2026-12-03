@@ -2031,8 +2031,8 @@ test("permission rules: only the operator reads the record or writes a rule", as
     expect(remoteWrite.response.status).toBe(403);
     expect(JSON.parse(readFileSync(permissionFiles.policyPath, "utf8")).permissions).toBeUndefined();
 
-    // An agent on this machine reads neither the record nor its stats, nor dry-runs a rule against it.
-    for (const path of ["/v1/permissions/history", "/v1/permissions/log", "/v1/permissions/stats", `/v1/permissions/rules/dry-run?list=allow&rule=${encodeURIComponent("Bash(x)")}`]) {
+    // An agent on this machine reads neither the record nor its stats, nor advisor, nor dry-runs a rule against it.
+    for (const path of ["/v1/permissions/history", "/v1/permissions/log", "/v1/permissions/stats", "/v1/permissions/advise", `/v1/permissions/rules/dry-run?list=allow&rule=${encodeURIComponent("Bash(x)")}`]) {
       for (const transportContext of [{ transport: "loopback" }, { transport: "unix-socket" }]) {
         const agent = await requestRouter(harness, "GET", path, { transportContext: transportContext as never });
         expect(agent.response.status).toBe(403);
@@ -2051,6 +2051,9 @@ test("permission rules: only the operator reads the record or writes a rule", as
     expect((log.body as { records: Array<{ rule: string }> }).records.map((row) => row.rule)).toEqual(["Bash(git push:*)"]);
     const stats = await requestRouter(harness, "GET", "/v1/permissions/stats", operatorRead);
     expect((stats.body as { byDecision: Record<string, number> }).byDecision.asked).toBe(1);
+    const advise = await requestRouter(harness, "GET", "/v1/permissions/advise?minAsks=1", operatorRead);
+    expect(advise.response.status).toBe(200);
+    expect((advise.body as { summary: { asked: number } }).summary.asked).toBe(1);
     const dryRun = await requestRouter(harness, "GET", `/v1/permissions/rules/dry-run?list=allow&rule=${encodeURIComponent("Bash(git push:*)")}`, operatorRead);
     expect((dryRun.body as { matches: Array<{ shadowedBy?: { rule: string } }> }).matches[0]?.shadowedBy?.rule).toBe("Bash(git push:*)");
     const bad = await requestRouter(harness, "GET", "/v1/permissions/log?decision=maybe", operatorRead);
