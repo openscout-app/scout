@@ -740,3 +740,19 @@ test("a retry with the same request id must carry the same points", async () => 
   await expect(answer({ requestId: "retry", progress: true, points: [{ stance: "concede", text: "One sequence is enough.", re: "msg-1#2" }] }))
     .rejects.toThrow();
 });
+
+test("continueReady sends a grounded prompt instead of bare Continue unless the operator gave explicit text", async () => {
+  const completed = await taskFixture("completed");
+  await completed.tasks.continueReady({ invocationId: "parent", requestId: "cont-1", actorId: "operator", notify: true });
+  expect(completed.successors).toHaveLength(1);
+  expect(completed.successors[0].body).toContain("if nothing concrete remains, say so concisely");
+  expect(completed.successors[0].body).not.toMatch(/Successor task:\nContinue$/);
+
+  const failed = await taskFixture("failed");
+  await failed.tasks.continueReady({ invocationId: "parent", requestId: "cont-2", actorId: "operator", notify: false });
+  expect(failed.successors[0].body).toContain("Check the outcome of any interrupted operation before repeating it");
+
+  const custom = await taskFixture("completed");
+  await custom.tasks.continueReady({ invocationId: "parent", requestId: "cont-3", actorId: "operator", notify: false, body: "Ship the migration next." });
+  expect(custom.successors[0].body).toContain("Successor task:\nShip the migration next.");
+});

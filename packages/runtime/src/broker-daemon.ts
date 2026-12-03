@@ -3958,6 +3958,7 @@ const taskService = new BrokerTaskService({
     return response.json();
   },
 });
+const decisionModel = createDecisionModel();
 decisionCardService = new BrokerDecisionCardService({
   operatorActorId,
   record: id => { const record = runtime.collaborationRecord(id); return record?.kind === "question" ? record : undefined; },
@@ -3969,7 +3970,8 @@ decisionCardService = new BrokerDecisionCardService({
   where: ({ actorId, sessionId }) => decisionCardWhere(actorId, sessionId),
   reply: (input, extra) => taskService.reply(input, extra),
   decidePermission: (id, version, decision) => permissionService.decide(id, version, decision),
-  model: createDecisionModel(),
+  model: decisionModel,
+  attentionClassifier: decisionModel,
   log: (message, detail) => console.warn(message, detail),
 });
 

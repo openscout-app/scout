@@ -150,3 +150,5 @@ export {
   type DiscoveredDeskRoutine,
 } from "./desk-routines.js";
 export * from "./session-hub/index.js";
+export * from "./turn-attention-classifier.js";
+export * from "./turn-recovery.js";
