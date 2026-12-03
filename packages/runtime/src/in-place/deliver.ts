@@ -62,17 +62,18 @@ import {
   type ProcessHostEnv,
   type ProcessHostLocation,
 } from "./process-host.js";
+import { resolveRexBlockSurface, sendRexPrompt, type RexSurface } from "../rex-terminal.js";
 import { askClaudeChannel, isClaudeChannelSessionId, type ClaudeChannelReply } from "./claude-channel-socket.js";
 
-export type InPlaceHost = "herdr" | "orca" | "tmux" | "t3" | "channel" | "terminal";
-export type InPlaceVia = "herdr" | "orca" | "tmux" | "t3" | "claude-channel" | "scout-computer" | "scout-app";
+export type InPlaceHost = "herdr" | "orca" | "rex" | "tmux" | "t3" | "channel" | "terminal";
+export type InPlaceVia = "herdr" | "orca" | "rex" | "tmux" | "t3" | "claude-channel" | "scout-computer" | "scout-app";
 
 /**
  * The preferred order when more than one host holds a session. A T3 Code
  * thread and the channel come before the plain terminal: neither needs
  * keystrokes or a composer read.
  */
-export const IN_PLACE_HOSTS: readonly InPlaceHost[] = ["herdr", "orca", "tmux", "t3", "channel", "terminal"];
+export const IN_PLACE_HOSTS: readonly InPlaceHost[] = ["herdr", "orca", "rex", "tmux", "t3", "channel", "terminal"];
 
 export type InPlaceDelivery =
   | { ok: true; via: InPlaceVia; location: string; delivered?: "draft" }
@@ -111,6 +112,8 @@ export type DeliverInPlaceDeps = {
   /** Surface-bound composer read, immediately before input. Missing/failed reads refuse. */
   composerEmpty?: (place: { via: InPlaceVia; location: string }) => Promise<boolean>;
   promptHerdr?: (match: HerdrPaneMatch, body: string) => Promise<void>;
+  resolveRexBlock?: (blockId: string) => Promise<RexSurface | null>;
+  promptRex?: (surface: RexSurface, pid: number, harness: string, body: string) => Promise<void>;
   findClaudeRecord?: (sessionId: string) => Promise<ClaudeSessionRecord | null>;
   /** The tmux sessions Scout launched itself, by the mark it leaves on them. */
   scoutLaunchedTmuxSessions?: () => Promise<Set<string>>;
@@ -212,6 +215,8 @@ type Candidates = {
   tmux: { target: string; location: string } | null;
   /** The T3 Code thread whose harness holds the session. */
   t3: { threadId: string } | null;
+  /** A Rex block holding the harness process. */
+  rex: { blockId: string; sessionId: string | null; pid: number; harness: string } | null;
   /** A Scout channel answers for this exact session. */
   channel: boolean;
   /** The Claude process, for typing into a plain terminal tab. */
@@ -232,7 +237,7 @@ async function gatherInPlaceCandidates(
   deps: InPlaceReadDeps,
 ): Promise<GatheredCandidates> {
   const { sessionId, harness } = input;
-  const candidates: Candidates = { herdr: null, orca: null, tmux: null, t3: null, channel: false, terminalPid: null, claude: null, held: false };
+  const candidates: Candidates = { herdr: null, orca: null, rex: null, tmux: null, t3: null, channel: false, terminalPid: null, claude: null, held: false };
 
   // Herdr names the session itself when its integration is installed.
   if (input.requireExactHarness && !harness) return { ok: false, code: "session_runtime_unobserved" };
@@ -303,6 +308,13 @@ async function gatherInPlaceCandidates(
       candidates.herdr = { session: location.session, paneId: location.paneId, status: null };
     } else if (location?.host === "orca" && !candidates.orca) {
       candidates.orca = { terminalHandle: location.terminalHandle, paneKey: location.paneKey };
+    } else if (location?.host === "rex" && !candidates.rex) {
+      candidates.rex = {
+        blockId: location.blockId,
+        sessionId: location.sessionId,
+        pid,
+        harness: harness ?? (candidates.claude?.pid === pid ? "claude" : "codex"),
+      };
     } else if (location?.host === "t3" && !candidates.t3) {
       candidates.t3 = { threadId: location.threadId };
     }
@@ -321,6 +333,10 @@ async function gatherInPlaceCandidates(
   if (candidates.orca && self.some((own) => own.host === "orca"
     && own.terminalHandle === candidates.orca?.terminalHandle)) {
     candidates.orca = null;
+  }
+  if (candidates.rex && self.some((own) => own.host === "rex"
+    && own.blockId === candidates.rex?.blockId)) {
+    candidates.rex = null;
   }
   if (candidates.t3) {
     // T3 runs the harness with no terminal, so there is no tab to type into.
@@ -409,6 +425,9 @@ async function probeInPlaceHost(
     const { location, agent } = await orcaPlace(candidates.orca, deps);
     const activity = agent?.state === "blocked" || agent?.state === "waiting" ? "blocked" : await harnessActivity();
     return { live: true, via: "orca", location, activity };
+  }
+  if (host === "rex" && candidates.rex) {
+    return { live: true, via: "rex", location: `Rex ${candidates.rex.blockId}`, activity: await harnessActivity() };
   }
   if (host === "tmux" && candidates.tmux) {
     let activity = await harnessActivity();
@@ -736,6 +755,7 @@ export async function deliverInPlace(
   for (const host of deps.order ?? resolveInPlaceOrder()) {
     if (host === "herdr" && candidates.herdr) return promptHerdrCandidate(candidates.herdr, body, deps, before);
     if (host === "orca" && candidates.orca) return promptOrcaCandidate(candidates.orca, body, deps, before);
+    if (host === "rex" && candidates.rex) return promptRexCandidate(candidates.rex, body, deps, before);
     if (host === "tmux" && candidates.tmux) {
       const { target, location } = candidates.tmux;
       // Checked again here, just before the paste: a person may have started
@@ -894,6 +914,28 @@ async function promptOrcaCandidate(
     return { ok: false, code: "session_blocked", via: "orca", location };
   }
   return typeWithEmptyComposer({ via: "orca", location }, deps, before, () => (deps.promptOrca ?? sendOrcaPrompt)(terminal.terminalHandle, body));
+}
+
+async function promptRexCandidate(
+  rex: { blockId: string; sessionId: string | null; pid: number; harness: string },
+  body: string,
+  deps: DeliverInPlaceDeps,
+  before?: BeforeKeystroke,
+): Promise<InPlaceDelivery> {
+  const location = `Rex ${rex.blockId}`;
+  const surface = await (deps.resolveRexBlock ?? resolveRexBlockSurface)(rex.blockId).catch(() => null);
+  if (!surface) {
+    return {
+      ok: false,
+      code: "in_place_failed",
+      via: "rex",
+      location,
+      nothingSent: true,
+      detail: "Could not resolve the Rex block surface. Nothing was typed.",
+    };
+  }
+  return typeAt({ via: "rex", location }, before, () =>
+    (deps.promptRex ?? sendRexPrompt)(surface, rex.pid, rex.harness, body));
 }
 
 export async function findHerdrPaneForSession(sessionId: string, harness?: string | null): Promise<HerdrPaneMatch | null> {

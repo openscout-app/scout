@@ -27,13 +27,25 @@ export function isRexSurface(value: unknown): value is RexSurface {
     && isId(surface.windowId, "window") && isId(surface.blockId, "block");
 }
 
+function rexSearchDirectories(): string[] {
+  if (process.platform !== "darwin") return [];
+  return [
+    "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS",
+    join(homedir(), "Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS"),
+    join(homedir(), "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS"),
+  ];
+}
+
 async function rex(args: string[], input?: string): Promise<string> {
-  const bundle = join(homedir(), "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS");
-  const bin = resolveExecutableFromSearch({ names: ["rex"], extraDirectories: process.platform === "darwin" ? [bundle] : [] });
+  const bin = resolveExecutableFromSearch({
+    names: ["rex"],
+    envKeys: ["OPENSCOUT_REX_BIN"],
+    extraDirectories: rexSearchDirectories(),
+  });
   if (!bin) throw new Error("Rex CLI unavailable. Install rex on the runtime host.");
   const env = { ...process.env };
   // Every operation targets the runtime host's Rex server and an explicit ID.
-  for (const key of ["REX_SERVER", "REX_CLIENT", "REX_SESSION", "REX_BLOCK", "REX_WINDOW"]) delete env[key];
+  for (const key of ["REX_SERVER", "REX_CLIENT", "REX_SESSION", "REX_BLOCK", "REX_WINDOW", "OSC7577_TOKEN"]) delete env[key];
   try {
     const { stdout } = await execSystemFile(bin.path, ["--autostart=false", "--timeout=3s", ...args], {
       timeoutMs: 4000, maxStdoutBytes: 1024 * 1024, env, input,
@@ -87,6 +99,16 @@ type RexWindow = {
   focused_block_id?: string;
   layers: { blocks: { block_id: string; label?: string }[] }[];
 };
+
+export async function resolveRexBlockSurface(blockId: string): Promise<RexSurface | null> {
+  if (!isId(blockId, "block")) return null;
+  const view = JSON.parse(await rex(["session", "inspect", blockId, "--json"]));
+  const windows = Array.isArray(view?.windows) ? (view.windows as RexWindow[]) : [];
+  const window = windows.find(candidate =>
+    candidate.layers?.some(layer => layer.blocks?.some(block => block.block_id === blockId)));
+  const surface = { backend: "rex" as const, sessionId: view?.session_id, windowId: window?.window_id, blockId };
+  return isRexSurface(surface) ? surface : null;
+}
 
 export async function readRexStatus(input: RexStatusInput) {
   requireSessionId(input.sessionId);
