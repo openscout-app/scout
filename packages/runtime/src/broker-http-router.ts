@@ -929,7 +929,7 @@ export function createBrokerHttpRouter(
           agent: text("agent"),
           project: text("project"),
           limit: number("limit"),
-        }, loadContinuationPolicy(files.policyPath), files.auditPath));
+        }, loadContinuationPolicy(files.policyPath), files.auditPath, Date.now(), files.policyPath));
         return;
       }
       if (method === "GET" && url.pathname === "/v1/permissions/rules") {

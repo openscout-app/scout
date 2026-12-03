@@ -238,14 +238,17 @@ export async function runPermissionsCommand(context: ScoutCommandContext, args: 
     return;
   }
   if (options.command === "advise") {
-    const runLocal = () => advisePermissions({
-      since: queryNumber(options.query, "since"),
-      until: queryNumber(options.query, "until"),
-      minAsks: queryNumber(options.query, "minAsks"),
-      agent: options.query.get("agent") ?? undefined,
-      project: options.query.get("project") ?? undefined,
-      limit: queryNumber(options.query, "limit"),
-    }, loadContinuationPolicy(continuationPolicyPath()), continuationAuditPath());
+    const runLocal = () => {
+      const policyPath = continuationPolicyPath();
+      return advisePermissions({
+        since: queryNumber(options.query, "since"),
+        until: queryNumber(options.query, "until"),
+        minAsks: queryNumber(options.query, "minAsks"),
+        agent: options.query.get("agent") ?? undefined,
+        project: options.query.get("project") ?? undefined,
+        limit: queryNumber(options.query, "limit"),
+      }, loadContinuationPolicy(policyPath), continuationAuditPath(), Date.now(), policyPath);
+    };
     let result: PermissionAdvisorReport;
     if (options.local) {
       result = runLocal();

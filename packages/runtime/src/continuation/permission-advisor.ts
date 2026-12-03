@@ -1,14 +1,15 @@
 /**
  * Permission Advisor: analyzes the continuation audit log and current policy
- * to surface repeatable approval friction, simulate candidate rules via
- * dry-run, and emit two-prong tuning recommendations:
+ * to surface repeatable approval friction, simulate candidate rules against
+ * in-window requests, and emit two-prong tuning recommendations:
  *   - Prong A (inside the harness): Claude Code / Antigravity / Codex rules
  *     that prevent unnecessary escalations before they reach Scout.
  *   - Prong B (outside the harness): Scout `continuation-policy.json` changes
  *     (allow rules, built-in ask lifts, project grants, signal calibration).
  *
- * Pure and read-only by default. Never suggests lifting rules for clusters
- * with prior operator denials, secret touches, or destructive defaults.
+ * Pure and read-only by default. Never suggests lifting operator-written asks,
+ * clusters with prior operator denials, secret/policy touches, home-directory
+ * grants, blanket shell/interpreter allows, or destructive defaults.
  */
 
 import { homedir } from "node:os";
@@ -16,13 +17,13 @@ import { basename, dirname, isAbsolute, resolve, sep } from "node:path";
 
 import {
   continuationAuditPath,
+  continuationPermissionScopes,
   continuationPolicyPath,
   loadContinuationPolicy,
   resolveContinuationGrant,
   type ContinuationPolicyFile,
 } from "./grants.js";
 import {
-  dryRunPermissionRule,
   permissionRecordRow,
   permissionRulesView,
   readContinuationAudit,
@@ -36,9 +37,11 @@ import {
   permissionScope,
   permissionToolName,
   safeSingleCommandWords,
+  type PermissionCall,
   type PermissionList,
+  type PermissionMode,
 } from "./rules.js";
-import { guardedCall } from "../permission-supervisor.js";
+import { guardedCall, localizeProjectCommand } from "../permission-supervisor.js";
 
 const DAY_MS = 24 * 60 * 60_000;
 
@@ -122,16 +125,22 @@ export type PermissionAdvisorReport = {
   staleAllowRules: PermissionAdvisorStaleRule[];
 };
 
+const BUILTIN_ASK_SET = new Set<string>(DEFAULT_PERMISSION_RULES.ask);
 const PUBLISH_PREFIXES = new Set(["git push", "gh pr create", "gh pr merge", "gh workflow run", "gh run rerun", "npm publish", "bun publish"]);
 const CROSS_BOUNDARY_BINS = new Set(["ssh", "scp", "rsync", "sftp", "curl", "wget"]);
-const NEVER_BLANKET_ALLOW_BINS = new Set(["bash", "sh", "zsh", "fish", "dash", "ksh", "sudo", "su", "doas", "eval", "exec", "env"]);
+const NEVER_BLANKET_ALLOW_BINS = new Set([
+  "bash", "sh", "zsh", "fish", "dash", "ksh",
+  "sudo", "su", "doas", "eval", "exec", "env",
+  "python", "python3", "node", "perl", "ruby", "deno",
+  "npx", "bunx", "osascript", "xargs", "find", "awk",
+]);
 const TWO_WORD_BINS = new Set(["git", "gh", "bun", "npm", "pnpm", "yarn", "cargo", "swift", "scout", "docker", "kubectl", "launchctl"]);
 const THREE_WORD_GROUPS = new Set(["gh pr", "gh run", "gh issue", "gh repo", "gh workflow", "git worktree", "bun run"]);
 
 function canonicalBashShape(command: string | null): { shape: string; suggestedRule: string | null; binary: string } {
   if (!command) return { shape: "Bash:(empty)", suggestedRule: null, binary: "" };
-  const words = safeSingleCommandWords(command)
-    ?? command.trim().split(/\s+/).filter(Boolean);
+  const words = safeSingleCommandWords(command);
+  if (!words) return { shape: "Bash:(compound)", suggestedRule: null, binary: "" };
   // Strip leading VAR=val assignments.
   let offset = 0;
   while (offset < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[offset]!)) offset++;
@@ -144,6 +153,7 @@ function canonicalBashShape(command: string | null): { shape: string; suggestedR
     const token = rest[i]!;
     if ((bin === "git" || bin === "pnpm") && token === "-C") { i++; continue; }
     if ((bin === "bun" || bin === "npm" || bin === "yarn") && (token === "--cwd" || token === "--prefix")) { i++; continue; }
+    if (bin === "swift" && token === "--package-path") { i++; continue; }
     if (token.startsWith("--cwd=") || token.startsWith("--prefix=") || token.startsWith("--package-path=")) continue;
     clean.push(token);
   }
@@ -169,22 +179,33 @@ function canonicalBashShape(command: string | null): { shape: string; suggestedR
   };
 }
 
-function classifyClusterSafety(shape: string, rule: string | null, sampleRows: PermissionRecordRow[]): AdvisorSafetyTier | "never" {
-  // Never suggest lifting any built-in deny family or guarded call (secrets, Scout policy file).
-  if (rule) {
-    const denyScope = permissionScope("builtin-deny", { deny: [...DEFAULT_PERMISSION_RULES.deny] }, { deny: false, ask: false, allow: false });
-    for (const row of sampleRows) {
-      const tool = permissionToolName(row.tool ?? "");
-      const call = tool === "Bash"
-        ? { tool, command: row.command, root: row.project ?? "/" }
-        : { tool, path: row.command, root: row.project ?? "/" };
-      if (matchPermissionRules([denyScope], call)?.list === "deny") return "never";
-      if (guardedCall(call, call.root)?.kind === "policy" || guardedCall(call, call.root)?.kind === "secret") return "never";
-    }
+function rowToCall(row: PermissionRecordRow): PermissionCall | null {
+  if (!row.tool) return null;
+  const tool = permissionToolName(row.tool);
+  const root = row.project ?? "/";
+  if (tool === "Bash") return row.command ? { tool, command: row.command, root } : null;
+  if (tool === "Read" || tool === "Edit" || tool === "Write") return row.command ? { tool, path: row.command, root } : null;
+  return { tool, root };
+}
+
+function classifyClusterSafety(shape: string, sampleRows: PermissionRecordRow[]): AdvisorSafetyTier | "never" {
+  // Always run built-in deny and guardedCall (secret, agent-config, policy) checks
+  // on every observed row, including outside-grant file operations where rule is null.
+  const denyScope = permissionScope("builtin-deny", { deny: [...DEFAULT_PERMISSION_RULES.deny] }, { deny: false, ask: false, allow: false });
+  for (const row of sampleRows) {
+    const call = rowToCall(row);
+    if (!call) continue;
+    if (matchPermissionRules([denyScope], call)?.list === "deny") return "never";
+    const guard = guardedCall(call, call.root);
+    if (guard?.kind === "policy" || guard?.kind === "secret" || guard?.kind === "config") return "never";
   }
+
   const inner = shape.replace(/^Bash\(/, "").replace(/(?::\*|\s*\*)?\)$/, "").trim();
-  const bin = inner.split(/\s+/)[0] ?? "";
+  const parts = inner.split(/\s+/).filter(Boolean);
+  const bin = parts[0] ?? "";
   if (NEVER_BLANKET_ALLOW_BINS.has(bin)) return "never";
+  // Never recommend bare `Bash(bun:*)` (allows `bun -e` arbitrary execution); subcommands like `bun test` / `bun install` are fine.
+  if (parts.length === 1 && (bin === "bun" || bin === "npm" || bin === "pnpm" || bin === "yarn")) return "never";
   if (PUBLISH_PREFIXES.has(inner)) return "workflow_publish";
   if (CROSS_BOUNDARY_BINS.has(bin) || shape.startsWith("Path(")) return "cross_boundary";
   return "safe_local";
@@ -194,6 +215,18 @@ function within(path: string, root: string): boolean {
   const target = resolve(path);
   const base = resolve(root);
   return target === base || target.startsWith(base.endsWith(sep) ? base : `${base}${sep}`);
+}
+
+function isUnsafeGrantDirectory(dir: string, policyPath: string): boolean {
+  const target = resolve(dir);
+  const home = resolve(homedir());
+  // Never grant `/`, `$HOME`, or any ancestor of `$HOME`.
+  if (target === resolve(sep) || within(home, target)) return true;
+  // Never grant a directory containing Scout's own policy file or secret stores.
+  if (within(policyPath, target)) return true;
+  const sensitiveCheck = guardedCall({ tool: "Write", path: resolve(target, "probe") }, target);
+  if (sensitiveCheck?.kind === "policy" || sensitiveCheck?.kind === "secret" || sensitiveCheck?.kind === "config") return true;
+  return false;
 }
 
 function outsideGrantBucket(filePath: string): string {
@@ -223,6 +256,94 @@ function commonParentDir(paths: string[]): string | null {
   }
   const joined = parts.join(sep) || sep;
   return joined === sep || parts.length < 3 ? null : joined;
+}
+
+function isLiftableBuiltinAsk(rule: string, policy: ContinuationPolicyFile): boolean {
+  if (!BUILTIN_ASK_SET.has(rule)) return false;
+  // Never suggest lifting an ask rule that the operator explicitly pinned on a project grant.
+  for (const grant of policy.grants) {
+    if (grant.scope === "project" && grant.permissions?.ask?.includes(rule)) return false;
+  }
+  return true;
+}
+
+function policyWithAskLifted(policy: ContinuationPolicyFile, askRule: string): ContinuationPolicyFile {
+  const currentAsk = policy.permissions?.ask ?? [...DEFAULT_PERMISSION_RULES.ask];
+  return {
+    ...policy,
+    permissions: {
+      ...policy.permissions,
+      ask: currentAsk.filter((entry) => entry !== askRule),
+    },
+  };
+}
+
+function requestKey(row: PermissionRecordRow): string {
+  return row.requestId ? `req:${row.requestId}` : `row:${row.at}:${row.tool ?? ""}:${row.command ?? ""}`;
+}
+
+function simulateCandidateAllow(
+  rows: PermissionRecordRow[],
+  candidateRule: string,
+  policy: ContinuationPolicyFile,
+  removeFromAsk?: string,
+): { preventedCount: number; shadowedBy: string[]; shadowedByBuiltinAsk?: string } {
+  const candidateScope = permissionScope("advisor-candidate", { allow: [candidateRule] }, { deny: false, ask: false, allow: false });
+  const simPolicy = removeFromAsk ? policyWithAskLifted(policy, removeFromAsk) : policy;
+  const preventedRequests = new Set<string>();
+  const shadowed = new Set<string>();
+  let shadowedByBuiltinAsk: string | undefined;
+
+  for (const row of rows) {
+    const call = rowToCall(row);
+    if (!call) continue;
+    const resolved = resolveContinuationGrant(simPolicy, { herdrSession: "", paneId: "", cwd: call.root, foregroundCwd: call.root });
+    const mode: PermissionMode = resolved.level === "ask" ? "default" : "auto";
+    const scopes = [candidateScope, ...continuationPermissionScopes(simPolicy, resolved.source, mode, call.root)];
+
+    const evaluate = (subject: PermissionCall) => matchPermissionRules(scopes, subject);
+    let decided = evaluate(call);
+    if (call.tool === "Bash" && call.command && isSafeSingleCommand(call.command)) {
+      const inProject = (target: string) => {
+        if (target.split("/").includes("..") || !within(target, call.root)) return null;
+        const own = resolveContinuationGrant(simPolicy, { herdrSession: "", paneId: "", cwd: call.root, foregroundCwd: target });
+        if (own.source !== resolved.source) return null;
+        const base = resolve(call.root);
+        const abs = resolve(target);
+        return abs === base ? "." : abs.slice(base.endsWith(sep) ? base.length : base.length + 1);
+      };
+      const localized = localizeProjectCommand(call.command, inProject, call.root);
+      if (localized !== call.command) {
+        const localDecided = evaluate({ ...call, command: localized });
+        if (localDecided) {
+          const rank = (entry: ReturnType<typeof matchPermissionRules>): number => {
+            if (!entry) return 0;
+            if (entry.list === "deny") return entry.builtin ? 4 : 5;
+            if (entry.list === "ask") return entry.builtin ? 2 : 3;
+            return entry.builtin ? 0 : 1;
+          };
+          if (rank(localDecided) > rank(decided)) decided = localDecided;
+        }
+      }
+    }
+
+    if (!decided) continue;
+    if (decided.scope === "advisor-candidate" && decided.list === "allow" && decided.rule === candidateRule) {
+      if (guardedCall(call, call.root)) continue;
+      preventedRequests.add(requestKey(row));
+    } else if (decided.list === "deny" || decided.list === "ask") {
+      shadowed.add(`${decided.list} ${decided.rule}`);
+      if (decided.list === "ask" && !shadowedByBuiltinAsk && isLiftableBuiltinAsk(decided.rule, policy)) {
+        shadowedByBuiltinAsk = decided.rule;
+      }
+    }
+  }
+
+  return {
+    preventedCount: preventedRequests.size,
+    shadowedBy: [...shadowed],
+    ...(shadowedByBuiltinAsk ? { shadowedByBuiltinAsk } : {}),
+  };
 }
 
 function buildProngA(rule: string | null, shape: string, backends: string[], hasChainedOrQuoted: boolean): AdvisorProngA {
@@ -256,6 +377,7 @@ export function advisePermissions(
   policy: ContinuationPolicyFile = loadContinuationPolicy(),
   auditPath = continuationAuditPath(),
   now = Date.now(),
+  policyPath = continuationPolicyPath(),
 ): PermissionAdvisorReport {
   const since = options.since ?? now - 14 * DAY_MS;
   const until = options.until ?? now;
@@ -305,6 +427,7 @@ export function advisePermissions(
     removeFromAsk?: string;
     outsidePaths: string[];
     askedRows: PermissionRecordRow[];
+    seenRequests: Set<string>;
     answeredCount: number;
     approvedCount: number;
     deniedCount: number;
@@ -345,8 +468,12 @@ export function advisePermissions(
     const tool = permissionToolName(row.tool ?? "");
     const ans = row.requestId ? answerByRequest.get(row.requestId) : undefined;
     const isOutsideGrant = row.reason.includes("no project continuation grant") || row.reason.includes("leaves the granted project");
-    const isBuiltinAsk = row.list === "ask";
+    const isAskRule = row.list === "ask";
+    const isBuiltinAsk = isAskRule && isLiftableBuiltinAsk(row.rule, policy);
     const isSignalHeld = row.held === true && Boolean(row.signal);
+
+    // Respect operator-written ask rules: never recommend lifting an ask rule the operator authored.
+    if (isAskRule && !isBuiltinAsk) continue;
 
     let key: string;
     let shape: string;
@@ -366,7 +493,11 @@ export function advisePermissions(
       suggestedRule = row.rule;
       removeFromAsk = row.rule;
     } else if (tool === "Bash") {
+      // Exclude chained/compound shell commands from single-command allow recommendations
+      // so `git status && git push` never inflates `Bash(git status)` approval rates.
+      if (!isSafeSingleCommand(row.command)) continue;
       const parsed = canonicalBashShape(row.command);
+      if (!parsed.suggestedRule) continue;
       key = `${isSignalHeld ? `signal:${row.signal}:` : "bash:"}${parsed.shape}`;
       shape = parsed.shape;
       category = isSignalHeld ? "signal" : "workspace-unknown";
@@ -386,6 +517,7 @@ export function advisePermissions(
       removeFromAsk,
       outsidePaths: [],
       askedRows: [],
+      seenRequests: new Set<string>(),
       answeredCount: 0,
       approvedCount: 0,
       deniedCount: 0,
@@ -393,11 +525,15 @@ export function advisePermissions(
       samples: [],
       hasChainedOrQuoted: false,
     };
-    cluster.askedRows.push(row);
-    if (ans) {
-      cluster.answeredCount++;
-      if (ans === "deny") cluster.deniedCount++;
-      else cluster.approvedCount++;
+    const rKey = requestKey(row);
+    if (!cluster.seenRequests.has(rKey)) {
+      cluster.seenRequests.add(rKey);
+      cluster.askedRows.push(row);
+      if (ans) {
+        cluster.answeredCount++;
+        if (ans === "deny") cluster.deniedCount++;
+        else cluster.approvedCount++;
+      }
     }
     cluster.backends.add(backend);
     if (row.command && isOutsideGrant && isAbsolute(row.command)) cluster.outsidePaths.push(row.command);
@@ -420,7 +556,7 @@ export function advisePermissions(
     const approvalRate = cluster.approvedCount / cluster.answeredCount;
     if (approvalRate < 0.9) continue;
 
-    const safetyTier = classifyClusterSafety(cluster.shape, cluster.suggestedRule, cluster.askedRows);
+    const safetyTier = classifyClusterSafety(cluster.shape, cluster.askedRows);
     if (safetyTier === "never") continue;
 
     const backends = [...cluster.backends].sort();
@@ -428,50 +564,40 @@ export function advisePermissions(
     let why: string;
 
     if (cluster.category === "outside-grant") {
-      const targetDir = commonParentDir(cluster.outsidePaths) ?? dirname(resolve(cluster.outsidePaths[0]!));
-      const existing = resolveContinuationGrant(policy, { herdrSession: "", paneId: "", cwd: targetDir, foregroundCwd: targetDir });
+      const candidateDir = commonParentDir(cluster.outsidePaths) ?? dirname(resolve(cluster.outsidePaths[0]!));
+      if (isUnsafeGrantDirectory(candidateDir, policyPath)) continue;
+      const existing = resolveContinuationGrant(policy, { herdrSession: "", paneId: "", cwd: candidateDir, foregroundCwd: candidateDir });
       if (existing.level !== "ask") continue;
       prongB = {
         action: "grant-project",
-        project: targetDir,
+        project: candidateDir,
         wouldPrevent: cluster.askedRows.length,
       };
-      why = `${cluster.askedRows.length} file operations under ${targetDir} escalated because no project grant covers that directory.`;
+      why = `${cluster.askedRows.length} file operations under ${candidateDir} escalated because no project grant covers that directory.`;
     } else {
       const rule = cluster.suggestedRule;
       if (!rule) continue;
-      // Simulate against the audit log to verify real impact and shadowing.
-      const dryRun = dryRunPermissionRule({
-        list: "allow",
-        rule,
-        since,
-        limit: 200,
-        ...(options.project ? { project: options.project } : {}),
-      }, policy, auditPath);
-      const shadowed = [...new Set(dryRun.matches.map((m) => m.shadowedBy ? `${m.shadowedBy.list} ${m.shadowedBy.rule}` : null).filter((v): v is string => Boolean(v)))];
-      const shadowedByAsk = dryRun.matches.find((m) => m.shadowedBy?.list === "ask")?.shadowedBy?.rule;
-      const effectiveRemoveAsk = cluster.removeFromAsk ?? shadowedByAsk;
-      const wouldPrevent = effectiveRemoveAsk
-        ? cluster.askedRows.length
-        : Math.max(
-            dryRun.matches.filter((m) => m.decision === "asked" && m.wouldBe === "allow").length,
-            cluster.askedRows.filter((r) => r.command && isSafeSingleCommand(r.command)).length,
-          );
-      if (wouldPrevent <= 0) continue;
+      // Simulate candidate rule directly against this cluster's distinct in-window asks.
+      const baseSim = simulateCandidateAllow(cluster.askedRows, rule, policy);
+      const effectiveRemoveAsk = cluster.removeFromAsk ?? baseSim.shadowedByBuiltinAsk;
+      const sim = effectiveRemoveAsk
+        ? simulateCandidateAllow(cluster.askedRows, rule, policy, effectiveRemoveAsk)
+        : baseSim;
+      if (sim.preventedCount <= 0) continue;
 
       prongB = {
         action: effectiveRemoveAsk ? "lift-ask-and-allow" : "allow",
         rule,
         ...(effectiveRemoveAsk ? { removeFromAsk: effectiveRemoveAsk } : {}),
-        wouldPrevent,
-        ...(shadowed.length ? { shadowedBy: shadowed } : {}),
+        wouldPrevent: sim.preventedCount,
+        ...(baseSim.shadowedBy.length ? { shadowedBy: baseSim.shadowedBy } : {}),
       };
       why = effectiveRemoveAsk
-        ? `Built-in ask rule ${effectiveRemoveAsk} prompted ${cluster.askedRows.length} times (${cluster.approvedCount}/${cluster.answeredCount} approved, 0 denied). Lifting it from ask and adding allow stops future prompts.`
+        ? `Built-in ask rule ${effectiveRemoveAsk} prompted ${cluster.askedRows.length} times (${cluster.approvedCount}/${cluster.answeredCount} approved, 0 denied). Lifting it from ask and adding allow would prevent ${sim.preventedCount} of those asks.`
         : `Fell through to mode:auto ("unknown") ${cluster.askedRows.length} times (${cluster.approvedCount}/${cluster.answeredCount} approved, 0 denied).`;
     }
 
-    const frictionScore = Number((cluster.askedRows.length * approvalRate).toFixed(2));
+    const frictionScore = Number((prongB.wouldPrevent * approvalRate).toFixed(2));
     recommendations.push({
       id: cluster.id,
       shape: cluster.shape,
@@ -508,7 +634,7 @@ export function advisePermissions(
     });
 
   // Surface explicit non-builtin allow rules that saw zero matches in this window.
-  const rulesView = permissionRulesView(policy, continuationPolicyPath());
+  const rulesView = permissionRulesView(policy, policyPath);
   const staleAllowRules: PermissionAdvisorStaleRule[] = [];
   for (const scope of rulesView.scopes) {
     for (const item of scope.lists.allow) {

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { advisePermissions, type ContinuationPolicyFile } from "./continuation.js";
@@ -393,6 +393,118 @@ describe("advisePermissions", () => {
       expect(trifecta?.yes).toBe(5);
       expect(trifecta?.no).toBe(0);
       expect(trifecta?.note).toContain("High-noise candidate");
+    });
+  });
+
+  test("refuses secret/home outside-grants, blanket interpreters, operator-written asks, and chained command inflation", () => {
+    const home = homedir();
+    const entries: Array<Record<string, unknown>> = [];
+    const pushApprovedAsk = (reqId: string, tool: string, command: string, extra: Record<string, unknown> = {}) => {
+      entries.push({
+        at: now - 5_000 + entries.length * 10,
+        decision: "asked",
+        outcome: "asked",
+        requestId: reqId,
+        backend: "native:antigravity",
+        projectRoot: "/work/app",
+        tool,
+        command,
+        rule: "mode:auto",
+        list: "mode",
+        reason: "workspace does not auto-continue unknown",
+        ...extra,
+      });
+      entries.push({
+        at: now - 4_000 + entries.length * 10,
+        decision: "answered",
+        outcome: "answered",
+        answer: "once",
+        via: "ios",
+        requestId: reqId,
+        backend: "native:antigravity",
+        projectRoot: "/work/app",
+        tool,
+        command,
+        rule: "mode:auto",
+        list: "mode",
+        reason: "operator approved",
+        ...extra,
+      });
+    };
+
+    // 1. Secret outside-grant paths (~/.ssh/config, ~/.aws/credentials) -> MUST be excluded.
+    for (let i = 0; i < 3; i++) {
+      pushApprovedAsk(`ssh-${i}`, "Edit", join(home, ".ssh", "config"), { reason: "no project continuation grant" });
+      pushApprovedAsk(`aws-${i}`, "Edit", join(home, ".aws", "credentials"), { reason: "no project continuation grant" });
+      // Direct $HOME file -> MUST NOT grant $HOME itself.
+      pushApprovedAsk(`home-${i}`, "Edit", join(home, `note-${i}.txt`), { reason: "no project continuation grant" });
+    }
+    // 2. General-purpose interpreters and bare `bun` -> MUST be excluded.
+    for (let i = 0; i < 3; i++) {
+      pushApprovedAsk(`py-${i}`, "Bash", `python3 -c "print(${i})"`);
+      pushApprovedAsk(`node-${i}`, "Bash", `node -e "console.log(${i})"`);
+      pushApprovedAsk(`bun-eval-${i}`, "Bash", `bun -e "console.log(${i})"`);
+      pushApprovedAsk(`npx-${i}`, "Bash", `npx demo-cli ${i}`);
+      pushApprovedAsk(`find-${i}`, "Bash", `find . -name '*.ts'`);
+    }
+    // 3. Operator-written ask rule -> MUST NOT suggest lifting it.
+    for (let i = 0; i < 3; i++) {
+      pushApprovedAsk(`op-ask-${i}`, "Bash", `custom-deploy push ${i}`, {
+        rule: "Bash(custom-deploy:*)",
+        list: "ask",
+        reason: "ask rule Bash(custom-deploy:*)",
+      });
+    }
+    // 4. Chained commands -> MUST NOT inflate single-command Bash(git status).
+    for (let i = 0; i < 3; i++) {
+      pushApprovedAsk(`chain-${i}`, "Bash", `git status && git push origin feat-${i}`);
+    }
+    // 5. Built-in ask with 2 single commands + 1 compound command -> wouldPrevent MUST be 2 (not 3).
+    pushApprovedAsk("merge-single-1", "Bash", "gh pr merge 1 --squash", {
+      rule: "Bash(gh pr merge:*)",
+      list: "ask",
+      reason: "ask rule Bash(gh pr merge:*)",
+    });
+    pushApprovedAsk("merge-single-2", "Bash", "gh pr merge 2 --squash", {
+      rule: "Bash(gh pr merge:*)",
+      list: "ask",
+      reason: "ask rule Bash(gh pr merge:*)",
+    });
+    pushApprovedAsk("merge-compound-3", "Bash", "gh pr merge 3 --squash && echo done", {
+      rule: "Bash(gh pr merge:*)",
+      list: "ask",
+      reason: "ask rule Bash(gh pr merge:*)",
+    });
+    // 6. Specific subcommand `bun install` -> STILL recommended.
+    for (let i = 0; i < 3; i++) {
+      pushApprovedAsk(`bun-install-${i}`, "Bash", `bun install --frozen-lockfile`);
+    }
+
+    const customPolicy: ContinuationPolicyFile = {
+      version: 1,
+      grants: [{ scope: "project", path: "/work/app", level: "workspace" }],
+      permissions: {
+        ask: ["Bash(custom-deploy:*)", "Bash(gh pr merge:*)"],
+      },
+    };
+
+    withAuditFixture(entries, customPolicy, (auditPath, policy) => {
+      const report = advisePermissions({ minAsks: 3 }, policy, auditPath, now, "/custom/policy.json");
+      const shapes = report.recommendations.map((r) => r.shape);
+      expect(shapes).toContain("Bash(gh pr merge:*)");
+      expect(shapes).toContain("Bash(bun install)");
+      expect(shapes).not.toContain("Bash(python3)");
+      expect(shapes).not.toContain("Bash(node)");
+      expect(shapes).not.toContain("Bash(bun)");
+      expect(shapes).not.toContain("Bash(npx)");
+      expect(shapes).not.toContain("Bash(find)");
+      expect(shapes).not.toContain("Bash(custom-deploy:*)");
+      expect(shapes).not.toContain("Bash(git status)");
+      expect(report.recommendations.some((r) => r.category === "outside-grant")).toBe(false);
+
+      const mergeRec = report.recommendations.find((r) => r.shape === "Bash(gh pr merge:*)");
+      expect(mergeRec?.askedCount).toBe(3);
+      expect(mergeRec?.prongB.wouldPrevent).toBe(2);
     });
   });
 });

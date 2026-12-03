@@ -128,14 +128,22 @@ function ruleVerdict(
   const mode: PermissionMode = grant.level === "ask" ? "default" : "auto";
   const scopes = continuationPermissionScopes(policy, resolved.source, mode, withinProject(sourceProject, root) ? sourceProject : undefined);
   let match = call ? matchPermissionRules(scopes, { ...call, root }) : null;
-  // When no deny/ask matched the raw command, also check explicit allow rules
-  // against the in-project localized form so `git -C /granted/worktree push`
-  // matches an operator's `Bash(git push:*)` without weakening any boundary.
-  if (!match && call?.tool === "Bash" && call.command && isSafeSingleCommand(call.command)) {
-    const localized = localizeProjectCommand(call.command, projectPathScope(sourceProject, policy, resolved.source));
+  // Also evaluate the in-project localized form so `git -C /granted/worktree push`
+  // matches both stricter rules (deny/ask) and an operator's explicit `allow` rule
+  // without weakening any grant or rule precedence boundary.
+  if (call?.tool === "Bash" && call.command && isSafeSingleCommand(call.command)) {
+    const localized = localizeProjectCommand(call.command, projectPathScope(sourceProject, policy, resolved.source), root);
     if (localized !== call.command) {
       const localMatch = matchPermissionRules(scopes, { ...call, command: localized, root });
-      if (localMatch && localMatch.list === "allow" && !localMatch.builtin) match = localMatch;
+      if (localMatch) {
+        const rank = (entry: ReturnType<typeof matchPermissionRules>): number => {
+          if (!entry) return 0;
+          if (entry.list === "deny") return entry.builtin ? 4 : 5;
+          if (entry.list === "ask") return entry.builtin ? 2 : 3;
+          return entry.builtin ? 0 : 1;
+        };
+        if (rank(localMatch) > rank(match)) match = localMatch;
+      }
     }
   }
   const named = match
@@ -259,8 +267,9 @@ export function decidePermissionSupervisor(
     if (!offered.once) return notify("one-time approval is not offered");
 
     const inProject = projectPathScope(prompt.projectRoot, policy, grant.source);
+    const effectiveCwd = commandCwd ?? prompt.projectRoot;
     if (codex) {
-      const risk = classifyPermissionCommandRisk(codex.command, inProject);
+      const risk = classifyPermissionCommandRisk(codex.command, inProject, effectiveCwd);
       if (!continuationAllowsRisk(grant.level, risk)) {
         return notify(`${grant.level} does not auto-continue ${risk}`, risk);
       }
@@ -272,7 +281,7 @@ export function decidePermissionSupervisor(
       && dialog!.action !== "edit" && dialog!.action !== "write" && verdict.reason === `${grant.level} does not auto-continue unknown`;
     if (verdict.act !== "continue" && !localizedOnly) return notify(verdict.reason, verdict.risk);
     const risk = dialog!.commandExact && dialog!.action !== "edit" && dialog!.action !== "write"
-      ? classifyPermissionCommandRisk(dialog!.command, inProject)
+      ? classifyPermissionCommandRisk(dialog!.command, inProject, effectiveCwd)
       : verdict.risk;
     if (!continuationAllowsRisk(grant.level, risk)) return notify(`${grant.level} does not auto-continue ${risk}`, risk);
     return { act: "continue", level: grant.level, reason: `${grant.level} continues ${risk}`, risk, grant: grant.source };
@@ -365,7 +374,7 @@ export function decideNativeToolSupervisor(
     if (tool === "run_command" || tool === "bash" || tool === "shell_exec") {
       const command = call.command;
       if (!command) return notify("command is missing");
-      const risk = classifyPermissionCommandRisk(command, projectPathScope(input.projectRoot, policy, grant.source));
+      const risk = classifyPermissionCommandRisk(command, projectPathScope(input.projectRoot, policy, grant.source), input.cwd ?? input.projectRoot);
       if (!continuationAllowsRisk(grant.level, risk)) {
         return notify(`${grant.level} does not auto-continue ${risk}`, risk);
       }
@@ -419,17 +428,20 @@ function projectPathScope(projectRoot: string, policy: ContinuationPolicyFile, g
  * every one of their commands reads as leaving the project. Anything that is not
  * plain words is returned unchanged, for the classifier to refuse.
  */
-function quoteWordIfNeeded(word: string): string {
+function quoteWordIfNeeded(word: string): string | null {
   if (!/[\s|'"()&;<>#*?{}[\]!$`\\]/.test(word)) return word;
-  if (!word.includes("'")) return `'${word}'`;
-  return `"${word}"`;
+  if (!word.includes("'") && !/[\n\r]/.test(word)) return `'${word}'`;
+  if (!/["$`\\!\n\r]/.test(word)) return `"${word}"`;
+  return null;
 }
 
-export function localizeProjectCommand(command: string, inProject: ProjectPathScope): string {
+export function localizeProjectCommand(command: string, inProject: ProjectPathScope, cwd?: string): string {
   const parsed = safeSingleCommandWords(command);
   if (!parsed) return command;
   let changed = false;
-  const words = parsed.map((word) => {
+  const words = parsed.map((word, index) => {
+    // Preserve argv[0] verbatim so a project-local binary never masquerades as a system tool.
+    if (index === 0) return word;
     const attached = /^(--?[A-Za-z][A-Za-z0-9-]*=)(\/.*)$/.exec(word);
     const prefix = attached?.[1] ?? "";
     const path = attached?.[2] ?? word;
@@ -442,23 +454,36 @@ export function localizeProjectCommand(command: string, inProject: ProjectPathSc
   if (DIRECTORY_TOOLS.has(words[0] ?? "")) {
     const at = words[0] === "swift" ? 2 : words[0] !== "git" && words[1] === "run" ? 2 : 1;
     const option = words[at] ?? "";
+    const rawOption = parsed[at] ?? "";
     const [name, inline] = option.includes("=") ? [option.slice(0, option.indexOf("=")), option.slice(option.indexOf("=") + 1)] : [option, undefined];
+    const rawInline = rawOption.includes("=") ? rawOption.slice(rawOption.indexOf("=") + 1) : undefined;
     const toolAllowsOption = DIRECTORY_OPTION.has(name)
       && ((name === "-C") === (words[0] === "git" || words[0] === "pnpm"))
       && ((name === "--package-path") === (words[0] === "swift"));
     if (toolAllowsOption) {
       const target = inline ?? words[at + 1];
-      if (target && !target.startsWith("/") && !target.startsWith("~") && !target.split("/").includes("..") && !target.startsWith("-")) {
-        words.splice(at, inline === undefined ? 2 : 1);
-        changed = true;
+      const rawTarget = rawInline ?? parsed[at + 1];
+      if (target && rawTarget && !target.startsWith("/") && !target.startsWith("~") && !target.split("/").includes("..") && !target.startsWith("-")) {
+        // An originally-absolute target was already verified by `inProject` above.
+        // An originally-relative target must resolve inside the same grant from `cwd`.
+        const targetAllowed = rawTarget.startsWith("/")
+          ? true
+          : Boolean(cwd && inProject(resolve(cwd, target)) !== null);
+        if (targetAllowed) {
+          words.splice(at, inline === undefined ? 2 : 1);
+          changed = true;
+        }
       }
     }
   }
-  return changed ? words.map(quoteWordIfNeeded).join(" ") : command;
+  if (!changed) return command;
+  const quoted = words.map(quoteWordIfNeeded);
+  if (quoted.some((word) => word === null)) return command;
+  return quoted.join(" ");
 }
 
-function classifyPermissionCommandRisk(rawCommand: string | null, inProject?: ProjectPathScope): ContinuationRisk {
-  const command = rawCommand && inProject ? localizeProjectCommand(rawCommand, inProject) : rawCommand;
+function classifyPermissionCommandRisk(rawCommand: string | null, inProject?: ProjectPathScope, cwd?: string): ContinuationRisk {
+  const command = rawCommand && inProject ? localizeProjectCommand(rawCommand, inProject, cwd) : rawCommand;
   const risk = classifyContinuationRisk(command);
   if (!command) return risk;
   const words = safeSingleCommandWords(command);
