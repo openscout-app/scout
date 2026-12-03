@@ -1009,7 +1009,36 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
       if (typeof lease.releasedAt === "string" && lease.releasedAt) secrets.delete(leaseId);
       leases.push({ ...lease, held: secrets.has(leaseId) });
     }
-    return { status: 200, body: scrubbed({ connected: true, state: capped(snapshot.state, 64) ?? "idle", leases }) };
+    const liveScreenField = parsed(reply.result ?? {}, "liveScreen");
+    const rawLiveScreen = liveScreenField.value && typeof liveScreenField.value === "object" && !Array.isArray(liveScreenField.value)
+      ? liveScreenField.value as Fields
+      : null;
+    const liveScreen = rawLiveScreen && rawLiveScreen.active === true && typeof rawLiveScreen.screenId === "string"
+      ? {
+          active: true,
+          screenId: capped(rawLiveScreen.screenId, 128),
+          ...(typeof rawLiveScreen.agent === "string" ? { agent: capped(rawLiveScreen.agent, 128) } : {}),
+          ...(typeof rawLiveScreen.displayId === "number" ? { displayId: rawLiveScreen.displayId } : {}),
+          ...(typeof rawLiveScreen.width === "number" ? { width: rawLiveScreen.width } : {}),
+          ...(typeof rawLiveScreen.height === "number" ? { height: rawLiveScreen.height } : {}),
+          ...(typeof rawLiveScreen.originX === "number" ? { originX: rawLiveScreen.originX } : {}),
+          ...(typeof rawLiveScreen.originY === "number" ? { originY: rawLiveScreen.originY } : {}),
+          ...(typeof rawLiveScreen.pip === "boolean" ? { pip: rawLiveScreen.pip } : {}),
+          videoAvailable: typeof rawLiveScreen.videoPort === "number"
+            && rawLiveScreen.videoPort > 0
+            && typeof rawLiveScreen.videoToken === "string"
+            && rawLiveScreen.videoToken.length > 0,
+        }
+      : null;
+    return {
+      status: 200,
+      body: scrubbed({
+        connected: true,
+        state: capped(snapshot.state, 64) ?? "idle",
+        leases,
+        ...(liveScreen ? { liveScreen } : {}),
+      }),
+    };
   }
 
   async function driveTouch(input: Fields): Promise<HostAgentComputerAnswer> {

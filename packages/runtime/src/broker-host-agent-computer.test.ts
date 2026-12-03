@@ -299,6 +299,51 @@ test("the secret is dropped on release, on an ending answer and when the connect
   await status.begin();
   expect((await status.send("GET", "/drive/status")).body).toEqual({ connected: true, state: "idle", leases: [{ leaseId: LEASE, status: "released", releasedAt: "2026-11-30T10:00:00Z", held: false }] });
   expect(status.computer.heldLeaseIds()).toEqual([]);
+
+  const live = harness({
+    answers: {
+      "drive.status": {
+        ok: true,
+        result: {
+          snapshot: JSON.stringify({ state: "driving", leases: [] }),
+          liveScreen: JSON.stringify({
+            active: true,
+            screenId: "screen-live-1",
+            agent: "scout-browser",
+            displayId: 6,
+            width: 1440,
+            height: 900,
+            originX: 3440,
+            originY: 1440,
+            pip: true,
+            videoPort: 54321,
+            videoToken: "secret-video-token",
+          }),
+        },
+      },
+    },
+  });
+  const liveRes = await live.send("GET", "/drive/status");
+  expect(liveRes.status).toBe(200);
+  expect(liveRes.body).toEqual({
+    connected: true,
+    state: "driving",
+    leases: [],
+    liveScreen: {
+      active: true,
+      screenId: "screen-live-1",
+      agent: "scout-browser",
+      displayId: 6,
+      width: 1440,
+      height: 900,
+      originX: 3440,
+      originY: 1440,
+      pip: true,
+      videoAvailable: true,
+    },
+  });
+  expect(JSON.stringify(liveRes.body)).not.toContain("secret-video-token");
+  expect(JSON.stringify(liveRes.body)).not.toContain("54321");
 });
 
 test("a lease id is not enough: every leased route needs the drive token that begin returned", async () => {
