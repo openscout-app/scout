@@ -54,10 +54,10 @@ const ToggleAuxPaneResult = z.object({ isError: z.boolean().optional() }).passth
 // which can transiently report a smaller height mid-refresh and slice the host iframe.
 const app = new App({ name: "Scout Flight Tail", version: "0.3.1" }, {}, { autoResize: false });
 
-const POLL_ACTIVE_MS = 4_000;
-const POLL_IDLE_STEPS_MS = [6_000, 10_000, 15_000] as const;
-const POLL_ERROR_STEPS_MS = [8_000, 15_000, 30_000] as const;
-const POLL_MIN_RESUME_GAP_MS = 3_000;
+const POLL_ACTIVE_MS = 10_000;
+const POLL_IDLE_STEPS_MS = [15_000, 25_000, 45_000] as const;
+const POLL_ERROR_STEPS_MS = [15_000, 30_000, 60_000] as const;
+const POLL_MIN_RESUME_GAP_MS = 8_000;
 const POLL_MAX_DURATION_MS = 60 * 60 * 1_000;
 
 let currentFlightId: string | null = null;
@@ -72,6 +72,8 @@ let followUpText = "";
 let activePreview: PreviewPayload | null = null;
 let previewLoadingPath: string | null = null;
 let cancelledExpanded = false;
+let followExpanded = false;
+let followFrameNonce = 0;
 
 let unchangedPolls = 0;
 let consecutiveErrors = 0;
@@ -214,6 +216,115 @@ function renderScoutMark(tone: "ok" | "err" | "warn" | "run" | "muted"): string 
           ? "scout-mark scout-mark-err"
           : "scout-mark";
   return `<svg class="${cls}" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor" fill-opacity="0.22" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round"/></svg>`;
+}
+
+function iconRefresh(spinning = false): string {
+  return `<svg class="btn-icon${spinning ? " btn-spin" : ""}" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13.25 8a5.25 5.25 0 1 1-1.35-3.52M13.25 2.75v2.75H10.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
+function iconDetails(): string {
+  return `<svg class="btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="2.75" width="12" height="10.5" rx="1.75" stroke="currentColor" stroke-width="1.35"/><path d="M2 6h12" stroke="currentColor" stroke-width="1.2"/></svg>`;
+}
+
+function iconBrowser(): string {
+  return `<svg class="btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.3"/><path d="M2.75 8h10.5M8 2.5c1.5 1.55 2.25 3.38 2.25 5.5S9.5 11.95 8 13.5C6.5 11.95 5.75 10.12 5.75 8S6.5 4.05 8 2.5Z" stroke="currentColor" stroke-width="1.15"/></svg>`;
+}
+
+function iconExternal(): string {
+  return `<svg class="btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M9.5 3h3.5v3.5M13 3l-5.75 5.75M6.75 4H4.5A1.5 1.5 0 0 0 3 5.5v6A1.5 1.5 0 0 0 4.5 13h6a1.5 1.5 0 0 0 1.5-1.5V9.25" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
+function iconFile(): string {
+  return `<svg class="btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4.25 2.5h5l3 3v8a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M9 2.5v3h3" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>`;
+}
+
+function iconAttach(): string {
+  return `<svg class="btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 3.25v9.5M3.25 8h9.5" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/></svg>`;
+}
+
+function iconSend(): string {
+  return `<svg class="btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.25 8h9.25M8.75 4.25 12.5 8l-3.75 3.75" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
+function iconClose(): string {
+  return `<svg class="btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`;
+}
+
+function isSafeHttpUrl(raw?: string | null): boolean {
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function formatFollowUrlLabel(raw: string): string {
+  try {
+    const parsed = new URL(raw);
+    const shortPath = parsed.pathname.length > 34 ? `${parsed.pathname.slice(0, 34)}…` : parsed.pathname;
+    return `${parsed.host}${shortPath}`;
+  } catch {
+    return raw;
+  }
+}
+
+function withNonce(raw: string, nonce: number): string {
+  if (nonce <= 0) return raw;
+  try {
+    const parsed = new URL(raw);
+    parsed.searchParams.set("_reload", String(nonce));
+    return parsed.toString();
+  } catch {
+    return raw;
+  }
+}
+
+function renderFollowDrawer(url: string, options: { canMessage: boolean; canOpenLinks: boolean }): string {
+  const frameSrc = withNonce(url, followFrameNonce);
+  return `
+    <div class="follow-drawer" id="follow-drawer">
+      <div class="follow-bar">
+        <span class="follow-url" title="${escapeHtml(url)}">
+          ${iconDetails()}
+          <span>${escapeHtml(formatFollowUrlLabel(url))}</span>
+        </span>
+        <div class="follow-bar-actions">
+          ${
+            options.canMessage
+              ? `<button class="btn btn-ghost" id="btn-follow-in-app-browser" type="button" title="Open in Antigravity's built-in browser pane">${iconBrowser()}<span>In-app browser</span></button>`
+              : ""
+          }
+          ${
+            options.canOpenLinks
+              ? `<button class="btn btn-ghost" id="btn-follow-external" type="button" title="Open in system browser">${iconExternal()}<span>External</span></button>`
+              : ""
+          }
+          <button class="btn btn-ghost" id="btn-follow-reload" type="button" title="Reload Scout view" aria-label="Reload Scout view">${iconRefresh()}</button>
+          <button class="btn btn-ghost" id="btn-follow-close" type="button" title="Close details" aria-label="Close details">${iconClose()}</button>
+        </div>
+      </div>
+      <iframe
+        class="follow-frame"
+        id="follow-frame"
+        src="${escapeHtml(frameSrc)}"
+        title="Scout task details"
+        sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+      ></iframe>
+    </div>
+  `;
+}
+
+function openFollowInAppBrowser(url: string) {
+  actionNotice = "Opening task details in Antigravity's in-app browser…";
+  render({ force: true });
+  void app
+    .sendMessage({
+      role: "user",
+      content: [{ type: "text", text: `Open ${url} in the in-app browser.` }],
+    })
+    .catch(() => {});
 }
 
 function splitAgentLabel(raw: string): { name: string; host: string } {
@@ -380,6 +491,8 @@ function stateSignature(): string {
     previewLoadingPath ?? "",
     activePreview ? `${activePreview.path}:${activePreview.ok}:${activePreview.kind}:${activePreview.size}` : "",
     cancelledExpanded,
+    followExpanded,
+    followFrameNonce,
   ]);
 }
 
@@ -412,7 +525,8 @@ function updateElapsedInPlace() {
 function updateRefreshButtonInPlace() {
   const btn = document.getElementById("btn-refresh") as HTMLButtonElement | null;
   if (!btn) return;
-  btn.textContent = manualRefreshing ? "…" : "Refresh";
+  const svg = btn.querySelector("svg");
+  if (svg) svg.classList.toggle("btn-spin", manualRefreshing);
   btn.disabled = manualRefreshing;
 }
 
@@ -437,9 +551,11 @@ function render(options: { force?: boolean; allowShrink?: boolean } = {}) {
   const files = (currentData.files ?? []).slice(0, 8);
   const errText = cleanError(currentData.error);
   const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
-  const canOpenLinks = Boolean(caps?.openLinks && currentData.followUrl);
+  const followUrl = isSafeHttpUrl(currentData.followUrl) ? currentData.followUrl! : null;
+  const canOpenLinks = Boolean(caps?.openLinks && followUrl);
   const canContext = Boolean(caps?.updateModelContext);
   const canMessage = Boolean(caps?.message);
+  const canFollow = Boolean(followUrl);
 
   if (phase === "cancelled" && !cancelledExpanded) {
     const rawSummary = String(currentData.summary ?? currentData.output ?? currentData.error ?? "");
@@ -456,13 +572,15 @@ function render(options: { force?: boolean; allowShrink?: boolean } = {}) {
           <span class="muted-dim" id="flight-elapsed">${escapeHtml(elapsed)}</span>
         </div>
         <div class="head-right">
-          ${canOpenLinks ? `<button class="btn btn-ghost" id="btn-follow" type="button">Scout</button>` : ""}
+          ${canFollow ? `<button class="btn btn-follow" id="btn-follow" type="button">${iconDetails()}<span>Follow task</span></button>` : ""}
           <button class="btn btn-ghost" id="btn-expand-cancelled" type="button">Details</button>
         </div>
       </div>
     `;
     document.getElementById("btn-follow")?.addEventListener("click", () => {
-      if (currentData.followUrl) void app.openLink({ url: currentData.followUrl });
+      cancelledExpanded = true;
+      followExpanded = true;
+      render({ force: true, allowShrink: true });
     });
     document.getElementById("btn-expand-cancelled")?.addEventListener("click", () => {
       cancelledExpanded = true;
@@ -499,8 +617,12 @@ function render(options: { force?: boolean; allowShrink?: boolean } = {}) {
           ? `<button class="btn btn-danger" id="btn-cancel" type="button">${cancelling ? "Cancelling…" : "Cancel"}</button>`
           : ""
       }
-      <button class="btn btn-ghost btn-refresh" id="btn-refresh" type="button"${manualRefreshing ? " disabled" : ""}>${manualRefreshing ? "…" : "Refresh"}</button>
-      ${canOpenLinks ? `<button class="btn btn-ghost" id="btn-follow" type="button">Scout ↗</button>` : ""}
+      <button class="btn btn-ghost btn-refresh" id="btn-refresh" type="button"${manualRefreshing ? " disabled" : ""}>${iconRefresh(manualRefreshing)}<span>Refresh</span></button>
+      ${
+        canFollow
+          ? `<button class="btn btn-follow${followExpanded ? " btn-follow-active" : ""}" id="btn-follow" type="button" aria-expanded="${followExpanded ? "true" : "false"}">${iconDetails()}<span>${followExpanded ? "Hide details" : "Follow task"}</span></button>`
+          : ""
+      }
     </div>
   `;
 
@@ -543,14 +665,16 @@ function render(options: { force?: boolean; allowShrink?: boolean } = {}) {
               ${files
                 .map(
                   (f, idx) =>
-                    `<button class="pill ${activePreview?.path === f ? "pill-active" : ""}" data-file-idx="${idx}" type="button" title="${escapeHtml(f)}">${escapeHtml(basename(f))}</button>`,
+                    `<button class="pill ${activePreview?.path === f ? "pill-active" : ""}" data-file-idx="${idx}" type="button" title="${escapeHtml(f)}">${iconFile()}<span>${escapeHtml(basename(f))}</span></button>`,
                 )
                 .join("")}
             </div>
-            ${canContext ? `<button class="btn btn-ghost" id="btn-attach" type="button">+ Attach summary</button>` : ""}
+            ${canContext ? `<button class="btn btn-ghost" id="btn-attach" type="button">${iconAttach()}<span>Attach summary</span></button>` : ""}
           </div>`
         : ""
     }
+
+    ${followExpanded && followUrl ? renderFollowDrawer(followUrl, { canMessage, canOpenLinks }) : ""}
 
     ${renderPreviewBox()}
   `;
@@ -560,14 +684,43 @@ function render(options: { force?: boolean; allowShrink?: boolean } = {}) {
   const prevTailScrollTop = prevTail ? prevTail.scrollTop : 0;
   const wasNearBottom = prevTail ? prevTail.scrollHeight - prevTail.scrollTop - prevTail.clientHeight < 20 : true;
 
-  // Patch inside mounted .flight-card when present so the shell and follow-up dock stay intact.
+  const dockHasText = followUpText.trim().length > 0;
+  const dockBtnClass = `flight-dock-btn${dockHasText ? "" : " flight-dock-btn-idle"}`;
+  const dockBtnHtml = `<span>${terminal ? "Continue" : "Follow up"}</span>${iconSend()}`;
+
+  const headSig = JSON.stringify([
+    agent,
+    currentData.harness ?? "",
+    currentFlightId ?? "",
+    phase,
+    Boolean(currentData.canCancel && !terminal),
+    cancelling,
+    canFollow,
+    followExpanded,
+  ]);
+
+  // Patch inside mounted .flight-card when present so the shell, header, and follow-up dock stay intact.
   const existingCard = root.querySelector<HTMLElement>(".flight-card");
+  let headRebuilt = true;
   if (existingCard) {
     const headEl = existingCard.querySelector<HTMLElement>(".flight-head");
     const stepperWrap = existingCard.querySelector<HTMLElement>("[data-stepper-slot]");
     const bodyEl = existingCard.querySelector<HTMLElement>(".flight-body");
-    if (headEl) headEl.innerHTML = headHtml;
-    if (stepperWrap) stepperWrap.innerHTML = renderStepper(phase);
+    if (headEl) {
+      if (headEl.dataset.headSig !== headSig) {
+        headEl.innerHTML = headHtml;
+        headEl.dataset.headSig = headSig;
+        headRebuilt = true;
+      } else {
+        headRebuilt = false;
+        updateElapsedInPlace();
+        updateRefreshButtonInPlace();
+      }
+    }
+    if (stepperWrap && stepperWrap.dataset.phase !== phase) {
+      stepperWrap.innerHTML = renderStepper(phase);
+      stepperWrap.dataset.phase = phase;
+    }
     if (bodyEl) bodyEl.innerHTML = bodyHtml;
 
     const existingDock = existingCard.querySelector<HTMLFormElement>("#followup-form");
@@ -578,7 +731,7 @@ function render(options: { force?: boolean; allowShrink?: boolean } = {}) {
       dock.id = "followup-form";
       dock.innerHTML = `
         <input class="flight-dock-input" id="followup-input" type="text" value="${escapeHtml(followUpText)}" placeholder="${terminal ? "Continue this Scout task…" : "Send a follow-up to this flight…"}" />
-        <button class="flight-dock-btn" id="followup-submit" type="submit">${terminal ? "Continue" : "Follow up"}</button>
+        <button class="${dockBtnClass}" id="followup-submit" type="submit">${dockBtnHtml}</button>
       `;
       existingCard.appendChild(dock);
       wireFollowupDock();
@@ -588,13 +741,16 @@ function render(options: { force?: boolean; allowShrink?: boolean } = {}) {
       const inputEl = existingDock.querySelector<HTMLInputElement>("#followup-input");
       const submitEl = existingDock.querySelector<HTMLButtonElement>("#followup-submit");
       if (inputEl) inputEl.placeholder = terminal ? "Continue this Scout task…" : "Send a follow-up to this flight…";
-      if (submitEl) submitEl.textContent = terminal ? "Continue" : "Follow up";
+      if (submitEl) {
+        submitEl.className = dockBtnClass;
+        submitEl.innerHTML = dockBtnHtml;
+      }
     }
   } else {
     root.innerHTML = `
       <div class="flight-card">
-        <div class="flight-head">${headHtml}</div>
-        <div data-stepper-slot>${renderStepper(phase)}</div>
+        <div class="flight-head" data-head-sig="${escapeHtml(headSig)}">${headHtml}</div>
+        <div data-stepper-slot data-phase="${escapeHtml(phase)}">${renderStepper(phase)}</div>
         <div class="flight-body">${bodyHtml}</div>
         ${
           canMessage && currentFlightId
@@ -606,7 +762,7 @@ function render(options: { force?: boolean; allowShrink?: boolean } = {}) {
                   value="${escapeHtml(followUpText)}"
                   placeholder="${terminal ? "Continue this Scout task…" : "Send a follow-up to this flight…"}"
                 />
-                <button class="flight-dock-btn" id="followup-submit" type="submit">${terminal ? "Continue" : "Follow up"}</button>
+                <button class="${dockBtnClass}" id="followup-submit" type="submit">${dockBtnHtml}</button>
               </form>`
             : ""
         }
@@ -620,14 +776,33 @@ function render(options: { force?: boolean; allowShrink?: boolean } = {}) {
     nextTail.scrollTop = wasNearBottom ? nextTail.scrollHeight : prevTailScrollTop;
   }
 
-  document.getElementById("btn-refresh")?.addEventListener("click", () => void pollOnce({ manual: true }));
-  document.getElementById("btn-collapse-cancelled")?.addEventListener("click", () => {
-    cancelledExpanded = false;
-    render({ force: true, allowShrink: true });
+  if (headRebuilt) {
+    document.getElementById("btn-refresh")?.addEventListener("click", () => void pollOnce({ manual: true }));
+    document.getElementById("btn-collapse-cancelled")?.addEventListener("click", () => {
+      cancelledExpanded = false;
+      followExpanded = false;
+      render({ force: true, allowShrink: true });
+    });
+    document.getElementById("btn-cancel")?.addEventListener("click", () => void cancelCurrentFlight());
+    document.getElementById("btn-follow")?.addEventListener("click", () => {
+      if (!followUrl) return;
+      followExpanded = !followExpanded;
+      render({ force: true, allowShrink: true });
+    });
+  }
+  document.getElementById("btn-follow-in-app-browser")?.addEventListener("click", () => {
+    if (followUrl) openFollowInAppBrowser(followUrl);
   });
-  document.getElementById("btn-cancel")?.addEventListener("click", () => void cancelCurrentFlight());
-  document.getElementById("btn-follow")?.addEventListener("click", () => {
-    if (currentData.followUrl) void app.openLink({ url: currentData.followUrl });
+  document.getElementById("btn-follow-external")?.addEventListener("click", () => {
+    if (followUrl) void app.openLink({ url: followUrl });
+  });
+  document.getElementById("btn-follow-reload")?.addEventListener("click", () => {
+    followFrameNonce += 1;
+    render({ force: true, allowShrink: false });
+  });
+  document.getElementById("btn-follow-close")?.addEventListener("click", () => {
+    followExpanded = false;
+    render({ force: true, allowShrink: true });
   });
   document.getElementById("btn-attach")?.addEventListener("click", () => {
     const text = `[Scout ${currentFlightId ?? ""} (${phase})] ${currentData.summary ?? currentData.output ?? ""}`.trim();
@@ -658,6 +833,10 @@ function wireFollowupDock() {
   const inputEl = document.getElementById("followup-input") as HTMLInputElement | null;
   inputEl?.addEventListener("input", () => {
     followUpText = inputEl.value;
+    const submitEl = document.getElementById("followup-submit") as HTMLButtonElement | null;
+    if (submitEl) {
+      submitEl.classList.toggle("flight-dock-btn-idle", followUpText.trim().length === 0);
+    }
   });
 
   document.getElementById("followup-form")?.addEventListener("submit", (event) => {
@@ -770,7 +949,7 @@ function startPolling() {
     if (!document.hidden && !isTerminal(currentData.state, currentData.phase)) {
       updateElapsedInPlace();
     }
-  }, 5_000);
+  }, 10_000);
 }
 
 function stopPolling() {

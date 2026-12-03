@@ -141,7 +141,17 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       ]);
       for (const r of resources.resources) {
         expect(r.mimeType).toBe(SCOUT_MCP_APP_MIME_TYPE);
+        const csp = (r._meta as any)?.ui?.csp;
+        expect(Array.isArray(csp?.frameDomains)).toBe(true);
+        expect(csp.frameDomains).toContain("http://127.0.0.1:43120");
+        expect(csp.frameDomains).toContain("http://localhost:43120");
       }
+
+      const tailDoc = await client.readResource({ uri: SCOUT_FLIGHT_TAIL_APP_URI });
+      const tailHtml = String((tailDoc.contents[0] as any)?.text ?? "");
+      expect(tailHtml).toContain("Follow task");
+      expect(tailHtml).toContain("In-app browser");
+      expect(tailHtml).toContain("follow-drawer");
 
       const showDoc = await client.readResource({ uri: SCOUT_SHOW_PREVIEW_APP_URI });
       expect((showDoc.contents[0] as any)?.text).toContain("Scout Show Preview");

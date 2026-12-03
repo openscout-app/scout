@@ -3677,7 +3677,15 @@ export function createScoutMcpServer(options: {
   registerComputerTools(server);
   registerMemoryTools(server, { env });
   registerWindowTools(server);
+  const configuredWebPort = (env.OPENSCOUT_WEB_PORT ?? env.SCOUT_WEB_PORT ?? "").trim();
+  const extraFrameDomains = [
+    deps.resolveBrokerUrl(),
+    ...(configuredWebPort && /^\d+$/.test(configuredWebPort)
+      ? [`http://127.0.0.1:${configuredWebPort}`, `http://localhost:${configuredWebPort}`]
+      : []),
+  ];
   registerScoutMcpApps(server, {
+    frameDomains: extraFrameDomains,
     getFlight: async (flightId) => {
       const brokerUrl = deps.resolveBrokerUrl();
       const flight = await deps.getFlight(brokerUrl, flightId);

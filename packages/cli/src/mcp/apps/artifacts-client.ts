@@ -72,6 +72,8 @@ let selectedTail: {
 let activePreview: PreviewPayload | null = null;
 let previewLoadingPath: string | null = null;
 let statusBanner: string | null = null;
+let openFollowFlightId: string | null = null;
+let followFrameNonce = 0;
 
 function escapeHtml(text: string): string {
   return text
@@ -506,11 +508,31 @@ function render() {
                                         : ""
                                     }
                                     <div class="inline-actions">
+                                      ${
+                                        f.followUrl
+                                          ? `<button class="btn btn-follow${openFollowFlightId === f.id ? " btn-follow-active" : ""}" data-follow-flight="${escapeHtml(f.id)}" type="button">${openFollowFlightId === f.id ? "Hide details" : "Follow task"}</button>`
+                                          : ""
+                                      }
                                       <button class="btn" data-tail-flight="${escapeHtml(f.id)}" type="button">${isTailOpen ? "Hide tail" : "Tail"}</button>
                                       ${canMessage ? `<button class="btn" data-continue-flight="${escapeHtml(f.id)}" type="button">${f.terminal ? "Continue" : "Follow up"}</button>` : ""}
                                       ${f.canCancel && !f.terminal ? `<button class="btn btn-danger" data-cancel-flight="${escapeHtml(f.id)}" type="button">Cancel</button>` : ""}
-                                      ${canOpenLinks && f.followUrl ? `<button class="btn btn-ghost" data-open-url="${escapeHtml(f.followUrl)}" type="button">Open in Scout</button>` : ""}
                                     </div>
+                                    ${
+                                      openFollowFlightId === f.id && f.followUrl
+                                        ? `<div class="follow-drawer">
+                                            <div class="follow-bar">
+                                              <span class="follow-url" title="${escapeHtml(f.followUrl)}">${escapeHtml(f.followUrl.replace(/^https?:\/\//, ""))}</span>
+                                              <div class="follow-bar-actions">
+                                                ${canMessage ? `<button class="btn btn-ghost" data-browser-url="${escapeHtml(f.followUrl)}" type="button">In-app browser</button>` : ""}
+                                                ${canOpenLinks ? `<button class="btn btn-ghost" data-open-url="${escapeHtml(f.followUrl)}" type="button">External</button>` : ""}
+                                                <button class="btn btn-ghost" data-reload-follow="1" type="button">Reload</button>
+                                                <button class="btn btn-ghost" data-close-follow="1" type="button">Close</button>
+                                              </div>
+                                            </div>
+                                            <iframe class="follow-frame" src="${escapeHtml(followFrameNonce > 0 ? `${f.followUrl}${f.followUrl.includes("?") ? "&" : "?"}_reload=${followFrameNonce}` : f.followUrl)}" title="Scout task details" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe>
+                                          </div>`
+                                        : ""
+                                    }
                                     ${
                                       isTailOpen && selectedTail
                                         ? `<div class="inline-tail">
@@ -614,6 +636,47 @@ function render() {
       e.stopPropagation();
       const url = btn.dataset.openUrl;
       if (url) void app.openLink({ url });
+    });
+  }
+
+  for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>("[data-follow-flight]"))) {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const fid = btn.dataset.followFlight ?? null;
+      openFollowFlightId = openFollowFlightId === fid ? null : fid;
+      render();
+    });
+  }
+
+  for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>("[data-browser-url]"))) {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const url = btn.dataset.browserUrl;
+      if (!url) return;
+      statusBanner = "Opening task details in Antigravity's in-app browser…";
+      render();
+      void app
+        .sendMessage({
+          role: "user",
+          content: [{ type: "text", text: `Open ${url} in the in-app browser.` }],
+        })
+        .catch(() => {});
+    });
+  }
+
+  for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>("[data-reload-follow]"))) {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      followFrameNonce += 1;
+      render();
+    });
+  }
+
+  for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>("[data-close-follow]"))) {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openFollowFlightId = null;
+      render();
     });
   }
 

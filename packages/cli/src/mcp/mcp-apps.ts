@@ -13,6 +13,33 @@ export const SCOUT_FLIGHT_TAIL_APP_URI = "ui://scout/flight-tail.html";
 export const SCOUT_ARTIFACTS_APP_URI = "ui://scout/artifacts.html";
 export const SCOUT_SHOW_PREVIEW_APP_URI = "ui://scout/show-preview.html";
 
+export const DEFAULT_SCOUT_MCP_APP_FRAME_DOMAINS = [
+  "http://127.0.0.1:43120",
+  "http://localhost:43120",
+  "http://127.0.0.1:43110",
+  "https://127.0.0.1:43110",
+  "http://localhost:43110",
+  "https://localhost:43110",
+  "https://openscout.app",
+] as const;
+
+export function resolveScoutMcpAppFrameDomains(extra?: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const candidate of [...DEFAULT_SCOUT_MCP_APP_FRAME_DOMAINS, ...(extra ?? [])]) {
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+      if (seen.has(parsed.origin)) continue;
+      seen.add(parsed.origin);
+      out.push(parsed.origin);
+    } catch {
+      // Ignore malformed origin hints.
+    }
+  }
+  return out;
+}
+
 /**
  * Standard SEP-1865 MCP Apps metadata for inline flight tail rendering.
  * Non-UI MCP hosts ignore `_meta` cleanly; MCP Apps hosts render the live card inline.
@@ -122,6 +149,7 @@ export interface ScoutMcpAppsDependencies {
   listRecentFlights: (limit: number) => Promise<ScoutMcpAppFlightSummary[]>;
   listShows: (limit: number) => Promise<ScoutMcpAppShowSummary[]>;
   cancelFlight?: (flightId: string) => Promise<ScoutMcpAppCancelResult>;
+  frameDomains?: readonly string[];
 }
 
 const ABS_FILE_PATH_RE = /(?:^|[\s(`"'])((?:\/Users\/|\/home\/|\/workspace\/|\/tmp\/|\/private\/tmp\/|\/var\/folders\/)[^\s)`"',;:<>]*\/[^/\s.`"',;:<>]+\.[a-zA-Z0-9]{1,10})(?=$|[\s)`"',;:<>])/g;
@@ -363,6 +391,14 @@ export function registerScoutMcpApps(
   server: McpServer,
   deps: ScoutMcpAppsDependencies,
 ): void {
+  const frameDomains = resolveScoutMcpAppFrameDomains(deps.frameDomains);
+  const resourceMeta = {
+    ui: {
+      prefersBorder: false,
+      csp: { frameDomains },
+    },
+  };
+
   // 1. Register ui:// resources (SEP-1865 MCP Apps)
   server.registerResource(
     "scout-flight-tail-app",
@@ -371,7 +407,7 @@ export function registerScoutMcpApps(
       title: "Scout Flight Tail",
       description: "Live inline Scout task lifecycle and harness tail card.",
       mimeType: SCOUT_MCP_APP_MIME_TYPE,
-      _meta: { ui: { prefersBorder: false } },
+      _meta: resourceMeta,
     },
     async () => ({
       contents: [
@@ -391,7 +427,7 @@ export function registerScoutMcpApps(
       title: "Scout Artifacts & Flights",
       description: "Persistent Scout artifacts, live previews, and task lifecycle panel.",
       mimeType: SCOUT_MCP_APP_MIME_TYPE,
-      _meta: { ui: { prefersBorder: false } },
+      _meta: resourceMeta,
     },
     async () => ({
       contents: [
@@ -411,7 +447,7 @@ export function registerScoutMcpApps(
       title: "Scout Show Preview",
       description: "Inline preview card for `scout show` packets, images, code, and review questions.",
       mimeType: SCOUT_MCP_APP_MIME_TYPE,
-      _meta: { ui: { prefersBorder: false } },
+      _meta: resourceMeta,
     },
     async () => ({
       contents: [
