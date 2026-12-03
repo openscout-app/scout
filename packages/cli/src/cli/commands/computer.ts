@@ -1,3 +1,4 @@
+import { computerDoctor, defaultDoctorProbes, formatComputerDoctor } from "./computer-doctor.ts";
 import type { ComputerActKind } from "@openscout/protocol";
 import { createScoutComputerClient, type ScoutComputerClient } from "@openscout/runtime";
 import type { ScoutCommandContext } from "../context.ts";
@@ -6,6 +7,7 @@ import { ScoutCliError } from "../errors.ts";
 const COMPUTER_HELP = `scout computer — Scout Computer: computer use on this host, under a lease
 
 Usage:
+  scout computer doctor [--json] [--strict]
   scout computer status [--json]
   scout computer drive status [--json]
   scout computer drive begin --task <text> --targets <id,id,...> [--tiers read|act|read,act] [--screen agent|live]
@@ -91,7 +93,7 @@ const REMOVED_FLAGS: Readonly<Record<string, string>> = {
   input: "--input is not taken: ocr reads an app's window. Name the app with --bundle-id or --pid.",
 };
 
-const BOOLEAN_FLAGS = new Set(["launch", "full", "no-pip", "pip"]);
+const BOOLEAN_FLAGS = new Set(["launch", "full", "no-pip", "pip", "strict"]);
 
 function parseArgs(args: string[]) {
   const positional: string[] = [];
@@ -326,6 +328,14 @@ async function runComputerCommandWith(
     pid: numFlag(flags, "pid"),
   };
 
+  if (subcommand === "doctor") {
+    if (positional.length || Object.keys(flags).some(key => key !== "strict")) throw new ScoutCliError("scout computer doctor accepts only --json and --strict");
+    const report = await computerDoctor(defaultDoctorProbes(() => client.status(), context.env));
+    context.output.writeValue(report, () => formatComputerDoctor(report));
+    if (flags.strict && report.checks.some(check => check.status === "FAIL")) process.exitCode = 1;
+    return;
+  }
+
   if (subcommand === "status") {
     const status = await client.status();
     context.output.writeValue(status, () => [
@@ -392,7 +402,7 @@ async function runComputerCommandWith(
     }
     receipt = await client.act(payload);
   } else {
-    throw new ScoutCliError(`unknown computer subcommand: ${subcommand} (try: scout computer status|drive|layer|windows|screenshot|focus|inspect|click|type|key|scroll|drag|ocr)`);
+    throw new ScoutCliError(`unknown computer subcommand: ${subcommand} (try: scout computer doctor|status|drive|layer|windows|screenshot|focus|inspect|click|type|key|scroll|drag|ocr)`);
   }
 
   if (context.output.mode === "json") {

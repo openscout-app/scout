@@ -99,6 +99,17 @@ function stubClient(): { client: ScoutComputerClient; calls: Array<{ method: str
 }
 
 describe("scout computer CLI", () => {
+  test("doctor writes one JSON envelope", async () => {
+    const { client } = stubClient();
+    const run = makeContext("json");
+    await runComputerCommand(run.context, ["doctor", "--json"], client);
+    expect(run.lines).toHaveLength(1);
+    const report = JSON.parse(run.lines[0]!);
+    expect(typeof report.ok).toBe("boolean");
+    expect(typeof report.summary).toBe("string");
+    expect(report.checks.some((item: { id: string }) => item.id === "platform")).toBe(true);
+  });
+
   test("prints status in plain and json modes", async () => {
     const { client } = stubClient();
     const jsonRun = makeContext("json");
