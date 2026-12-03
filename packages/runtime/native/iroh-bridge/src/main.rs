@@ -147,8 +147,13 @@ struct BridgeResponse {
     body: serde_json::Value,
 }
 
+fn install_post_quantum_tls_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    install_post_quantum_tls_provider();
     let cli = Cli::parse();
     match cli.command {
         Command::Identity { identity_path } => {
@@ -290,6 +295,7 @@ async fn handle_incoming(
 }
 
 fn broker_client() -> Result<reqwest::Client> {
+    install_post_quantum_tls_provider();
     // Never follow a redirect from the restrictive ingress mount to a local
     // operator route (or another host).
     Ok(reqwest::Client::builder()
@@ -485,5 +491,15 @@ mod tests {
     fn unsigned_legacy_frames_are_rejected() {
         let frame = r#"{"route":"invocations","payload":{"task":"untrusted"}}"#;
         assert!(serde_json::from_str::<BridgeRequest>(frame).is_err());
+    }
+
+    #[test]
+    fn tls_provider_prefers_hybrid_post_quantum_key_exchange() {
+        install_post_quantum_tls_provider();
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        assert_eq!(
+            provider.kx_groups.first().map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
     }
 }

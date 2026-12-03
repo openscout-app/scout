@@ -249,14 +249,15 @@ export function createMeshBindController(deps: MeshBindControllerDeps): MeshBind
     const opened: LiveTlsListener[] = [];
     try {
       for (const address of addresses) {
-        // Spec prefers TLS 1.3; Bun's node:https stack with Ed25519 certs
-        // negotiates 1.2 with real clients (openssl) while still serving
-        // correctly. Keep minVersion at 1.2 so mixed peers can connect.
+        // Mesh TLS listeners serve EC P-256 certificates and default to TLS 1.3
+        // so peers cannot be downgraded to classical TLS 1.2 key exchange.
+        // Set OPENSCOUT_MESH_TLS_ALLOW_TLS12=1 only for legacy peer interop.
+        const minVersion = env.OPENSCOUT_MESH_TLS_ALLOW_TLS12 === "1" ? "TLSv1.2" : "TLSv1.3";
         const server = createHttpsServer(
           {
             key: privateKeyPem,
             cert: identity.certificatePem,
-            minVersion: "TLSv1.2",
+            minVersion,
           },
           deps.handleHttp,
         );

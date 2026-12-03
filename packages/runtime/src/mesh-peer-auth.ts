@@ -4,16 +4,20 @@ import {
   canonicalJson,
   nodeKeyId,
   signNodePayload,
+  signNodePayloadPq,
   verifyNodeSignature,
+  verifyNodeSignaturePq,
   type NodeIdentity,
+  type NodeSignatureAlgorithm,
 } from "./node-identity-wire.js";
 import type { AccessDelegation } from "./mesh-access.js";
 
 /**
  * Mesh trust cone (docs/proposals/mesh-trust-cone.md section 4): every
  * non-public peer→broker request carries an Ed25519 signature over the request
- * plus a timestamp and nonce. No shared secrets; enrollment state is the only
- * trust root. Loopback clients are handled by the router gate, not here.
+ * plus a timestamp and nonce, and optionally an additive ML-DSA-65 co-signature
+ * (`ed25519+ml-dsa-65`) for hybrid post-quantum authentication. No shared
+ * secrets; enrollment state is the only trust root.
  */
 
 export const PEER_AUTH_HEADERS = {
@@ -21,6 +25,11 @@ export const PEER_AUTH_HEADERS = {
   ts: "x-openscout-ts",
   nonce: "x-openscout-nonce",
   signature: "x-openscout-signature",
+} as const;
+
+export const PEER_AUTH_PQ_HEADERS = {
+  pqSignature: "x-openscout-signature-pq",
+  signatureAlgorithm: "x-openscout-signature-alg",
 } as const;
 
 export type MeshPeerTier = "observe" | "control";
@@ -34,10 +43,12 @@ export type PeerAuthPrincipal = {
   /** full SHA-256 key ID of the enrolled peer */
   keyId: string;
   tier: MeshPeerTier;
+  /** Algorithm verified for this request (`ed25519` or hybrid `ed25519+ml-dsa-65`). */
+  algorithm?: NodeSignatureAlgorithm;
 };
 
 export type PeerAuthLookup = (keyId: string) =>
-  | { publicKey: string; tier: MeshPeerTier }
+  | { publicKey: string; tier: MeshPeerTier; pqPublicKey?: string }
   | undefined;
 
 /** Durable-or-memory atomic nonce claim (SQLite in the broker, map in tests). */
@@ -50,6 +61,8 @@ export type PeerRequestHeaders = {
   ts?: string | undefined;
   nonce?: string | undefined;
   signature?: string | undefined;
+  pqSignature?: string | undefined;
+  signatureAlgorithm?: string | undefined;
 };
 
 export type VerifyPeerRequestResult =
@@ -132,6 +145,37 @@ export function signPeerRequest(
 }
 
 /**
+ * Sign an outgoing peer request with hybrid `ed25519+ml-dsa-65` headers when
+ * `identity.pqSigning` is present, falling back to classical Ed25519 headers otherwise.
+ */
+export function signPeerRequestHybrid(
+  identity: NodeIdentity,
+  input: Parameters<typeof signPeerRequest>[1],
+): Record<string, string> {
+  const ts = input.ts ?? Date.now();
+  const nonce = input.nonce ?? randomBytes(16).toString("base64");
+  const payload = peerRequestSigningPayload({
+    method: input.method,
+    path: input.path,
+    bodySha256Hex: sha256Hex(input.body ?? ""),
+    destinationKeyId: input.destinationKeyId,
+    ts,
+    nonce,
+  });
+  const pq = signNodePayloadPq(identity, payload);
+  return {
+    [PEER_AUTH_HEADERS.peer]: nodeKeyId(identity.publicKey),
+    [PEER_AUTH_HEADERS.ts]: String(ts),
+    [PEER_AUTH_HEADERS.nonce]: nonce,
+    [PEER_AUTH_HEADERS.signature]: signNodePayload(identity, payload),
+    ...(pq ? {
+      [PEER_AUTH_PQ_HEADERS.signatureAlgorithm]: "ed25519+ml-dsa-65",
+      [PEER_AUTH_PQ_HEADERS.pqSignature]: pq.signature,
+    } : {}),
+  };
+}
+
+/**
  * In-memory replay guard: nonces are remembered per key ID for the skew
  * window, then swept. The cache dies with the process, so verifiers must also
  * pass `bootedAt` — timestamps predating boot are rejected before the cache is
@@ -196,6 +240,8 @@ export type VerifyPeerRequestInput = {
   bootedAt: number;
   now?: number;
   maxSkewMs?: number;
+  /** When true, reject requests that do not verify a hybrid ML-DSA-65 co-signature. */
+  requirePostQuantum?: boolean;
 };
 
 export function verifyPeerRequest(input: VerifyPeerRequestInput): VerifyPeerRequestResult {
@@ -205,7 +251,7 @@ export function verifyPeerRequest(input: VerifyPeerRequestInput): VerifyPeerRequ
 function verifySignedPeerRequest(input: VerifyPeerRequestInput, buildPayload: typeof peerRequestSigningPayload): VerifyPeerRequestResult {
   const now = input.now ?? Date.now();
   const maxSkewMs = input.maxSkewMs ?? PEER_AUTH_MAX_SKEW_MS;
-  const { peer, ts, nonce, signature } = input.headers;
+  const { peer, ts, nonce, signature, pqSignature, signatureAlgorithm } = input.headers;
 
   if (!peer || !ts || !nonce || !signature) {
     return { ok: false, reason: "missing peer auth headers" };
@@ -237,10 +283,31 @@ function verifySignedPeerRequest(input: VerifyPeerRequestInput, buildPayload: ty
   if (!verifyNodeSignature(enrolled.publicKey, payload, signature)) {
     return { ok: false, reason: "invalid signature" };
   }
+  let verifiedAlgorithm: NodeSignatureAlgorithm = "ed25519";
+  if (enrolled.pqPublicKey || input.requirePostQuantum) {
+    if (!enrolled.pqPublicKey) {
+      return { ok: false, reason: "peer has no enrolled ML-DSA-65 public key" };
+    }
+    if (!pqSignature) {
+      return { ok: false, reason: "missing post-quantum signature" };
+    }
+    if (signatureAlgorithm && signatureAlgorithm !== "ed25519+ml-dsa-65") {
+      return { ok: false, reason: `unsupported signature algorithm ${signatureAlgorithm}` };
+    }
+    if (!verifyNodeSignaturePq(enrolled.pqPublicKey, payload, pqSignature)) {
+      return { ok: false, reason: "invalid post-quantum signature" };
+    }
+    verifiedAlgorithm = "ed25519+ml-dsa-65";
+  }
   if (!input.nonceClaim.claim(peer, nonce, now)) {
     return { ok: false, reason: "nonce replay" };
   }
-  return { ok: true, principal: { keyId: peer, tier: enrolled.tier } };
+  return {
+    ok: true,
+    principal: verifiedAlgorithm === "ed25519+ml-dsa-65"
+      ? { keyId: peer, tier: enrolled.tier, algorithm: verifiedAlgorithm }
+      : { keyId: peer, tier: enrolled.tier },
+  };
 }
 
 /** Scoped signatures use an explicit domain separate from legacy machine access.
