@@ -18,7 +18,7 @@ function inputs<Shape extends z.ZodRawShape>(shape: Shape, removed: Readonly<Rec
   });
 }
 
-const REMOVED_APP_NAME = "app is not taken: an app is named by its bundle id, not its display name. Pass bundleId; scout_computer_windows with no arguments lists the bundle ids.";
+const REMOVED_APP_NAME = "app is not taken: an app is named by its bundle id, not its display name. Pass bundleId; scua_windows with no arguments lists the bundle ids.";
 const REMOVED_LAYER_TARGET = "is not taken: name apps by bundle id with apps (or bundleId), and all their open windows move.";
 
 function formatReceipt(receipt: ComputerReceipt) {
@@ -29,7 +29,7 @@ function formatReceipt(receipt: ComputerReceipt) {
 }
 
 /**
- * Register the Scout Computer MCP tools (`scout_computer_*`) on the Scout MCP
+ * Register the Scout Computer MCP tools (`scua_*`) on the Scout MCP
  * server. Each tool that reads or acts on an app goes through the Scout
  * runtime under a scoped lease.
  */
@@ -38,7 +38,7 @@ export function registerComputerTools(
   client: ScoutComputerClient = createScoutComputerClient(),
 ): void {
   server.registerTool(
-    "scout_computer_status",
+    "scua_status",
     {
       title: "Scout Computer · Status",
       description: "Check whether the Scout runtime reaches a Scout Computer that serves leases on this host, the drive state and active lease, and the agent's macOS Accessibility and Screen Recording permissions. Needs no lease.",
@@ -55,7 +55,7 @@ export function registerComputerTools(
   );
 
   server.registerTool(
-    "scout_computer_drive_begin",
+    "scua_drive_begin",
     {
       title: "Scout Computer · Begin Drive Lease",
       description:
@@ -69,7 +69,7 @@ export function registerComputerTools(
         "A join cannot have any-app in targets: name each app by bundle id. " +
         "The screen's opener will see what an acting joiner puts there, in its snapshots and recordings; it still cannot act in or read an app its own lease does not name. " +
         "The operator is asked at the host unless they have always allowed that join. A watcher sees everything on the screen. Joining gives no app: this lease must name each app it acts in. " +
-        "Once the join is active the receipt (or scout_computer_drive_status) has screenId and joinRole, and the layer tools use that screen. " +
+        "Once the join is active the receipt (or scua_drive_status) has screenId and joinRole, and the layer tools use that screen. " +
         "A join works only on a host that serves shared agent screens; anywhere else it is refused and no lease is begun.",
       inputSchema: inputs({
         task: z.string().min(1),
@@ -94,7 +94,7 @@ export function registerComputerTools(
   );
 
   server.registerTool(
-    "scout_computer_drive_release",
+    "scua_drive_release",
     {
       title: "Scout Computer · Release Drive Lease",
       description: "Give control back to the operator and record a terminal outcome on a lease this session began.",
@@ -109,7 +109,7 @@ export function registerComputerTools(
   );
 
   server.registerTool(
-    "scout_computer_drive_status",
+    "scua_drive_status",
     {
       title: "Scout Computer · Drive Status",
       description: "Read active and recently completed Scout Computer leases through the Scout runtime. Needs no lease.",
@@ -126,7 +126,7 @@ export function registerComputerTools(
   );
 
   server.registerTool(
-    "scout_computer_drive_note",
+    "scua_drive_note",
     {
       title: "Scout Computer · Drive Note",
       description:
@@ -143,7 +143,7 @@ export function registerComputerTools(
   );
 
   server.registerTool(
-    "scout_computer_layer_open",
+    "scua_layer_open",
     {
       title: "Scout Computer · Open Agent Layer",
       description: "Open the lease's own agent screen: a private virtual display, with a small PiP viewer, where Scout works off the operator's screen." + LEASED +
@@ -169,7 +169,7 @@ export function registerComputerTools(
   );
 
   server.registerTool(
-    "scout_computer_layer_place",
+    "scua_layer_place",
     {
       title: "Scout Computer · Place Apps On Agent Screen",
       description:
@@ -187,13 +187,13 @@ export function registerComputerTools(
   );
 
   server.registerTool(
-    "scout_computer_layer_share",
+    "scua_layer_share",
     {
       title: "Scout Computer · Share Agent Screen",
       description:
         "Change who else may use the agent screen this lease opened: private (nobody), watch (other agents may watch) or act (other agents may watch or act). " +
         "Only the lease that opened the screen may change it. Lowering the level to private removes every agent that joined; lowering it to watch makes every acting agent a watcher; in both cases the windows they placed go back first. Raising it adds nobody: " +
-        "another agent joins with its own scout_computer_drive_begin (joinScreen, joinRole), and the operator is asked. " +
+        "another agent joins with its own scua_drive_begin (joinScreen, joinRole), and the operator is asked. " +
         "The screen's opener will see what an acting joiner puts there, in its snapshots and recordings; it still cannot act in or read an app its own lease does not name. The receipt has data.sharing and data.members (each name with opener, act or watch). " +
         "Works only on a host that serves shared agent screens." + LEASED,
       inputSchema: inputs({
@@ -207,7 +207,7 @@ export function registerComputerTools(
   );
 
   server.registerTool(
-    "scout_computer_layer_close",
+    "scua_layer_close",
     {
       title: "Scout Computer · Close Agent Layer",
       description: "Close the lease's agent screen: the windows moved there go back, and the virtual display is removed." + LEASED,
@@ -218,7 +218,7 @@ export function registerComputerTools(
   );
 
   server.registerTool(
-    "scout_computer_layer_status",
+    "scua_layer_status",
     {
       title: "Scout Computer · Agent Layer Status",
       description: "Read whether the lease's agent screen is open. The host's answer (sharing, members, what is on the screen) is under handoff; when the call is refused, handoff has error and code." + LEASED,
@@ -235,7 +235,7 @@ export function registerComputerTools(
   );
 
   server.registerTool(
-    "scout_computer_layer_snapshot",
+    "scua_layer_snapshot",
     {
       title: "Scout Computer · Snapshot Agent Layer",
       description: "Write a PNG of what is currently on the lease's agent screen, from its running capture feed." + LEASED,
@@ -252,7 +252,7 @@ export function registerComputerTools(
   );
 
   server.registerTool(
-    "scout_computer_layer_pip",
+    "scua_layer_pip",
     {
       title: "Scout Computer · Show Agent Layer Viewer",
       description: "Bring the agent screen's picture-in-picture viewer back after the operator closed it." + LEASED,
@@ -263,7 +263,7 @@ export function registerComputerTools(
   );
 
   server.registerTool(
-    "scout_computer_windows",
+    "scua_windows",
     {
       title: "Scout Computer · List Windows",
       description: "With no app: the host's top-level window order, which needs no lease. With an app (bundleId or pid): that app's on-screen windows. The window order lists each bundle id." + LEASED,
@@ -273,7 +273,7 @@ export function registerComputerTools(
         leaseId: z.string().optional(),
       }, {
         app: REMOVED_APP_NAME,
-        raise: "raise is not taken: list windows without it, and bring an app forward with scout_computer_focus.",
+        raise: "raise is not taken: list windows without it, and bring an app forward with scua_focus.",
       }),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
@@ -281,7 +281,7 @@ export function registerComputerTools(
   );
 
   server.registerTool(
-    "scout_computer_screenshot",
+    "scua_screenshot",
     {
       title: "Scout Computer · Screenshot",
       description: "Capture one app's window (bundleId or pid; windowId for one window) and return the saved PNG path. No lease covers a region or the whole screen, so name an app." + LEASED,
@@ -301,7 +301,7 @@ export function registerComputerTools(
   );
 
   server.registerTool(
-    "scout_computer_focus",
+    "scua_focus",
     {
       title: "Scout Computer · Focus Window",
       description: "Launch a macOS app (launch with bundleId) or bring it forward." + LEASED,
@@ -320,7 +320,7 @@ export function registerComputerTools(
   );
 
   server.registerTool(
-    "scout_computer_inspect",
+    "scua_inspect",
     {
       title: "Scout Computer · Inspect Accessibility",
       description: "Inspect a macOS app's Accessibility UI tree before acting." + LEASED,
@@ -335,12 +335,12 @@ export function registerComputerTools(
   );
 
   server.registerTool(
-    "scout_computer_act",
+    "scua_act",
     {
       title: "Scout Computer · Desktop Action",
       description:
         "Act on an app under a scoped lease: click, type, key, scroll, drag, ax_press, ax_set, or ocr (read the text in the app's window). " +
-        "Pass the leaseId from scout_computer_drive_begin, or leave it out to use the last one this session began. The host checks each act against the lease, " +
+        "Pass the leaseId from scua_drive_begin, or leave it out to use the last one this session began. The host checks each act against the lease, " +
         "and it answers lease_pending until the operator decides. type, key, ax_press, ax_set and ocr need a target app (bundleId or pid), and click, scroll and drag need a point. " +
         "Without a lease the act is refused (scoped_lease_required), an act the lease cannot carry is refused, and once the operator stops or refuses the lease every act is refused until a new drive begin.",
       inputSchema: inputs({
