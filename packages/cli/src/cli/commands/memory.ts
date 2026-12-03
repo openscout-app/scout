@@ -1,0 +1,254 @@
+import { resolve } from "node:path";
+
+import {
+  MemoryStore,
+  MemoryValidationError,
+  type MemoryEntry,
+  type MemorySearchHit,
+  type MemoryTrust,
+} from "@openscout/runtime/memory";
+
+import type { ScoutCommandContext } from "../context.ts";
+import { ScoutCliError } from "../errors.ts";
+
+const HELP_FLAGS = new Set(["help", "--help", "-h"]);
+const VALUE_FLAGS = new Set(["--scope", "--title", "--body", "--tags", "--source", "--trust", "--ttl-hours", "--limit", "--max-bytes", "--dir"]);
+const BOOLEAN_FLAGS = new Set(["--pinned", "--include-superseded", "--json"]);
+
+export function renderMemoryCommandHelp(): string {
+  return [
+    "Usage:",
+    "  scout memory put --scope <scope> --title <t> --body <b> [--tags a,b] [--pinned] [--source <ref>] [--trust explicit|receipt|inferred] [--ttl-hours <n>]",
+    "  scout memory search <query> [--scope <scope>] [--limit <n>] [--include-superseded]",
+    "  scout memory list [--scope <scope>] [--pinned] [--include-superseded]",
+    "  scout memory get <id>",
+    "  scout memory supersede <oldId> --title <t> --body <b> [--source <ref>] [--pinned]",
+    "  scout memory forget <id>",
+    "  scout memory hot-block [--scope <scope>]... [--max-bytes <n>]",
+    "  scout memory sync [--dir <path>]",
+    "",
+    "Scoped, durable memory shared by every harness on this machine. A scope is",
+    "operator, project:<slug> or role:<name>. Entries are never edited in place:",
+    "supersede replaces one, forget hides one. Every subcommand takes --json.",
+    "",
+    "The ledger is a local SQLite file (OPENSCOUT_MEMORY_DB overrides its path).",
+    "sync writes a read-only Markdown mirror of each scope next to it.",
+    "",
+    "Examples:",
+    "  scout memory put --scope operator --title \"Prefers bun\" --body \"Use bun, not npm.\" --pinned",
+    "  scout memory search \"release steps\" --scope project:scout",
+    "  scout memory hot-block --scope operator --scope role:reviewer",
+  ].join("\n");
+}
+
+type ParsedArgs = {
+  positionals: string[];
+  values: Map<string, string[]>;
+  booleans: Set<string>;
+};
+
+function parseArgs(args: string[]): ParsedArgs {
+  const parsed: ParsedArgs = { positionals: [], values: new Map(), booleans: new Set() };
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!;
+    if (!arg.startsWith("--")) {
+      parsed.positionals.push(arg);
+      continue;
+    }
+    const equals = arg.indexOf("=");
+    const name = equals > 0 ? arg.slice(0, equals) : arg;
+    if (BOOLEAN_FLAGS.has(name)) {
+      if (equals > 0) throw new ScoutCliError(`${name} does not take a value`);
+      parsed.booleans.add(name);
+      continue;
+    }
+    if (!VALUE_FLAGS.has(name)) throw new ScoutCliError(`unknown flag for scout memory: ${name}`);
+    let value: string | undefined;
+    if (equals > 0) {
+      value = arg.slice(equals + 1);
+    } else {
+      value = args[index + 1];
+      if (value === undefined || value.startsWith("--")) throw new ScoutCliError(`${name} requires a value`);
+      index++;
+    }
+    parsed.values.set(name, [...(parsed.values.get(name) ?? []), value]);
+  }
+  return parsed;
+}
+
+function one(parsed: ParsedArgs, name: string): string | undefined {
+  const values = parsed.values.get(name);
+  if (!values) return undefined;
+  if (values.length > 1) throw new ScoutCliError(`${name} may be given once`);
+  return values[0];
+}
+
+function required(parsed: ParsedArgs, name: string, usage: string): string {
+  const value = one(parsed, name);
+  if (value === undefined || value.trim() === "") throw new ScoutCliError(`${usage} requires ${name}`);
+  return value;
+}
+
+function positiveInt(parsed: ParsedArgs, name: string): number | undefined {
+  const raw = one(parsed, name);
+  if (raw === undefined) return undefined;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1) throw new ScoutCliError(`${name} must be a positive integer`);
+  return value;
+}
+
+function tagsOf(parsed: ParsedArgs): string[] | undefined {
+  const raw = parsed.values.get("--tags");
+  if (!raw) return undefined;
+  return raw.flatMap((value) => value.split(",")).map((tag) => tag.trim()).filter(Boolean);
+}
+
+function scopesOf(parsed: ParsedArgs): string[] {
+  return (parsed.values.get("--scope") ?? []).flatMap((value) => value.split(",")).map((scope) => scope.trim()).filter(Boolean);
+}
+
+function onePositional(parsed: ParsedArgs, usage: string): string {
+  if (parsed.positionals.length !== 1) throw new ScoutCliError(`usage: ${usage}`);
+  return parsed.positionals[0]!;
+}
+
+function noPositionals(parsed: ParsedArgs, usage: string): void {
+  if (parsed.positionals.length > 0) throw new ScoutCliError(`usage: ${usage}`);
+}
+
+function renderEntry(entry: MemoryEntry): string {
+  const state = entry.forgottenAt !== null
+    ? `forgotten ${new Date(entry.forgottenAt).toISOString()}`
+    : entry.supersededBy
+    ? `superseded by ${entry.supersededBy}`
+    : "active";
+  return [
+    `${entry.id}  ${entry.scope}${entry.pinned ? "  pinned" : ""}`,
+    `  ${entry.title}`,
+    `  trust ${entry.trust} · verified ${new Date(entry.verifiedAt).toISOString()} · ${state}`
+      + (entry.sourceRef ? ` · source ${entry.sourceRef}` : "")
+      + (entry.tags.length ? ` · tags ${entry.tags.join(",")}` : "")
+      + (entry.ttlAt !== null ? ` · expires ${new Date(entry.ttlAt).toISOString()}` : ""),
+  ].join("\n");
+}
+
+function renderFull(entry: MemoryEntry): string {
+  return `${renderEntry(entry)}\n\n${entry.body}`;
+}
+
+function renderList(entries: MemoryEntry[] | MemorySearchHit[], empty: string): string {
+  return entries.length ? entries.map(renderEntry).join("\n\n") : empty;
+}
+
+async function withStore<T>(context: ScoutCommandContext, run: (store: MemoryStore) => T): Promise<T> {
+  let store: MemoryStore | undefined;
+  try {
+    store = new MemoryStore({ env: context.env });
+    return run(store);
+  } catch (error) {
+    if (error instanceof MemoryValidationError) throw new ScoutCliError(error.message);
+    throw error;
+  } finally {
+    store?.close();
+  }
+}
+
+export async function runMemoryCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
+  const command = args[0] ?? "";
+  if (!command || HELP_FLAGS.has(command) || args.includes("--help") || args.includes("-h")) {
+    context.output.writeText(renderMemoryCommandHelp());
+    return;
+  }
+  const parsed = parseArgs(args.slice(1));
+
+  switch (command) {
+    case "put": {
+      const usage = "scout memory put";
+      noPositionals(parsed, `${usage} --scope <scope> --title <t> --body <b>`);
+      const ttlHours = positiveInt(parsed, "--ttl-hours");
+      const entry = await withStore(context, (store) => store.put({
+        scope: required(parsed, "--scope", usage),
+        title: required(parsed, "--title", usage),
+        body: required(parsed, "--body", usage),
+        tags: tagsOf(parsed),
+        pinned: parsed.booleans.has("--pinned"),
+        trust: one(parsed, "--trust") as MemoryTrust | undefined,
+        sourceRef: one(parsed, "--source") ?? null,
+        ttlAt: ttlHours === undefined ? null : Date.now() + ttlHours * 3_600_000,
+      }));
+      context.output.writeValue(entry, (value) => `Saved ${value.id}\n${renderEntry(value)}`);
+      return;
+    }
+    case "search": {
+      if (parsed.positionals.length === 0) throw new ScoutCliError("usage: scout memory search <query>");
+      const query = parsed.positionals.join(" ");
+      const scopes = scopesOf(parsed);
+      const hits = await withStore(context, (store) => store.search(query, {
+        scopes,
+        limit: positiveInt(parsed, "--limit"),
+        includeSuperseded: parsed.booleans.has("--include-superseded"),
+      }));
+      context.output.writeValue({ query, hits }, (value) => renderList(value.hits, `No memory matches "${query}".`));
+      return;
+    }
+    case "list": {
+      noPositionals(parsed, "scout memory list [--scope <scope>]");
+      const entries = await withStore(context, (store) => store.list({
+        scopes: scopesOf(parsed),
+        pinned: parsed.booleans.has("--pinned"),
+        includeSuperseded: parsed.booleans.has("--include-superseded"),
+        limit: positiveInt(parsed, "--limit"),
+      }));
+      context.output.writeValue({ entries }, (value) => renderList(value.entries, "No memory entries."));
+      return;
+    }
+    case "get": {
+      const id = onePositional(parsed, "scout memory get <id>");
+      const entry = await withStore(context, (store) => store.get(id));
+      if (!entry) throw new ScoutCliError(`no memory entry ${id}`);
+      context.output.writeValue(entry, renderFull);
+      return;
+    }
+    case "supersede": {
+      const usage = "scout memory supersede";
+      const id = onePositional(parsed, `${usage} <oldId> --title <t> --body <b>`);
+      const result = await withStore(context, (store) => store.supersede(id, {
+        title: required(parsed, "--title", usage),
+        body: required(parsed, "--body", usage),
+        tags: tagsOf(parsed),
+        ...(parsed.booleans.has("--pinned") ? { pinned: true } : {}),
+        trust: one(parsed, "--trust") as MemoryTrust | undefined,
+        sourceRef: one(parsed, "--source") ?? null,
+      }));
+      context.output.writeValue(result, (value) => `Superseded ${value.superseded.id} with ${value.entry.id}\n${renderEntry(value.entry)}`);
+      return;
+    }
+    case "forget": {
+      const id = onePositional(parsed, "scout memory forget <id>");
+      const entry = await withStore(context, (store) => store.forget(id));
+      context.output.writeValue(entry, (value) => `Forgot ${value.id}`);
+      return;
+    }
+    case "hot-block": {
+      noPositionals(parsed, "scout memory hot-block [--scope <scope>]");
+      const scopes = scopesOf(parsed);
+      const block = await withStore(context, (store) => store.buildHotBlock({
+        scopes: scopes.length ? scopes : ["operator"],
+        maxBytes: positiveInt(parsed, "--max-bytes"),
+      }));
+      context.output.writeValue(block, (value) => value.text || "No memory to load.");
+      return;
+    }
+    case "sync": {
+      noPositionals(parsed, "scout memory sync [--dir <path>]");
+      const dir = one(parsed, "--dir");
+      const result = await withStore(context, (store) => store.syncMarkdownMirror(dir ? resolve(context.cwd, dir) : undefined));
+      context.output.writeValue(result, (value) => value.files.length
+        ? `Wrote ${value.files.length} file(s) to ${value.dir}\n${value.files.map((file) => `  ${file}`).join("\n")}`
+        : `No memory scopes to write to ${value.dir}.`);
+      return;
+    }
+    default:
+      throw new ScoutCliError(`unknown memory subcommand: ${command}\n\n${renderMemoryCommandHelp()}`);
+  }
+}

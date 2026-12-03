@@ -15,6 +15,7 @@ import { registerIntegrationTools } from "./integrations.ts";
 import { registerDiffTools } from "./diff-tools.ts";
 import { registerBrowserTools } from "./browser-tools.ts";
 import { registerComputerTools } from "./computer-tools.ts";
+import { registerMemoryTools } from "./memory-tools.ts";
 import { registerWindowTools } from "./window-tools.ts";
 import {
   readSafeArtifactPreview,
@@ -3563,6 +3564,7 @@ export function createScoutMcpServer(options: {
   registerDiffTools(server, aliasBrokerRequest);
   registerBrowserTools(server);
   registerComputerTools(server);
+  registerMemoryTools(server, { env });
   registerWindowTools(server);
   registerScoutMcpApps(server, {
     getFlight: async (flightId) => {

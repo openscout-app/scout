@@ -523,6 +523,12 @@
       "import": "./dist/knowledge/index.js",
       "default": "./dist/knowledge/index.js"
     },
+    "./memory": {
+      "bun": "./src/memory/index.ts",
+      "types": "./dist/memory/index.d.ts",
+      "import": "./dist/memory/index.js",
+      "default": "./dist/memory/index.js"
+    },
     "./schema": {
       "bun": "./src/schema.ts",
       "types": "./dist/schema.d.ts",
