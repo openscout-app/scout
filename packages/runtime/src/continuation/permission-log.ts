@@ -8,6 +8,7 @@
  */
 
 import { redactSecrets } from "./redact.js";
+import { revokeHookAllowCache } from "../hook-allow-cache.js";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import { dirname, isAbsolute, resolve, sep } from "node:path";
@@ -461,6 +462,7 @@ export function appendPermissionRule(
   const temporary = `${path}.${process.pid}.tmp`;
   writeFileSync(temporary, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 });
   renameSync(temporary, path);
+  if (path === continuationPolicyPath()) revokeHookAllowCache();
   return { added, dryRun: dryRunPermissionRule({ list, rule, ...(project ? { project } : {}) }, loadContinuationPolicy(path), auditPath) };
 }
 
