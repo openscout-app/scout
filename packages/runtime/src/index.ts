@@ -152,3 +152,6 @@ export {
   type DiscoveredDeskRoutine,
 } from "./desk-routines.js";
 export * from "./session-hub/index.js";
+export * from "./log-rotation.js";
+export * from "./macos-storage-hygiene.js";
+export * from "./trace-rotation/index.js";

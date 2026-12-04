@@ -1,0 +1,7 @@
+{
+  "path": "packages/runtime/src/trace-rotation/backends.ts",
+  "symbol": "node:child_process",
+  "category": "imperative",
+  "reason": "async execFile calls to git and gh for the GitHub forge trace archive backend",
+  "owner": "runtime"
+}

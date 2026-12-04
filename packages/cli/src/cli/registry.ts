@@ -30,6 +30,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "permissions", summary: "Read the permission watcher's rules, record and stats" },
   { name: "diff", summary: "Inspect worktree or session-scoped diffs" },
   { name: "checkpoint", summary: "Create or verify an offline, revision-bound checkpoint (scout.checkpoint/v1)" },
+  { name: "traces", summary: "Rotate, digest, archive, and protect harness session traces" },
   { name: "browser", summary: "Drive and introspect real browsers via Scout Computer" },
   { name: "computer", summary: "Inspect and drive native macOS windows and apps via Scout Computer" },
   { name: "wm", summary: "Place, tile, map and undo windows on this host" },

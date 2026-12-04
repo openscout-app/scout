@@ -87,6 +87,7 @@ export type ScoutCommandName =
   | "voice"
   | "statusline"
   | "tail"
+  | "traces"
   | "tell"
   | "tui"
   | "up"
@@ -254,6 +255,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./auth.ts")).runAuthCommand;
     case "tail":
       return (await import("./tail.ts")).runTailCommand;
+    case "traces":
+      return (await import("./traces.ts")).runTracesCommand;
     case "tui":
       return (await import("./tui.ts")).runTuiCommand;
     case "up":

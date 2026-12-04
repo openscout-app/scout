@@ -27,7 +27,7 @@ type SharedStoreSurface = Pick<
   | "actorCreatedAtById"
   | "memberConversationIds"
   | "close"
->;
+> & Partial<Pick<SQLiteControlPlaneStore, "reclaimFreelist" | "storageStats">>;
 
 /**
  * Owns the broker's one lazily-opened control-plane store.
@@ -56,6 +56,13 @@ export class LazyControlPlaneStore<TStore extends SharedStoreSurface = SQLiteCon
       this.current = this.createStore();
     }
     return this.current;
+  }
+
+  reclaimFreelistIfOpen(options?: { maxPages?: number; checkpointWal?: boolean }): ReturnType<SQLiteControlPlaneStore["reclaimFreelist"]> | null {
+    if (this.permanentlyClosed || !this.current || this.current.isClosed || !this.current.reclaimFreelist) {
+      return null;
+    }
+    return this.current.reclaimFreelist(options);
   }
 
   knownTrustedPeerKey(keyId: string): boolean { return this.get().knownTrustedPeerKey(keyId); }
