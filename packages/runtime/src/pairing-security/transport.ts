@@ -33,6 +33,8 @@ import {
   type Role,
 } from "./noise.js";
 import { saveTrustedPeer, refreshTrustedPeer, loadTrustedPeers, bytesToHex } from "./identity.js";
+import { savePushSecret } from "./push-secrets.js";
+import { persistPostQuantumRefusal } from "../post-quantum-refusal-log.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -325,6 +327,15 @@ export class SecureTransport {
       const now = new Date().toISOString();
       if (wasTrustedPeer) refreshTrustedPeer(remotePublicKeyHex, now);
       else saveTrustedPeer({ publicKey: remotePublicKeyHex, pairedAt: now, lastSeen: now });
+      // Keep this session's post-quantum push secret, so the runtime can seal
+      // rich (Envelope v2) pushes for the phone after the session ends.
+      if (session.postQuantum) {
+        try {
+          savePushSecret(remotePublicKeyHex, session.pushSecret);
+        } catch (error) {
+          console.warn(`[pairing] could not keep the push secret for ${remotePublicKeyHex.slice(0, 8)}…: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
     }
 
     // Authority failure must leave no usable session, even if the caller only

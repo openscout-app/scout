@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +14,7 @@ import {
 import {loadOrCreateNodeIdentity} from "./node-identity.ts";
 import {pairingTrustOwner} from "./pairing-security/trust-owner.ts";
 import { openPushContent } from "./mobile-push-seal.ts";
+import { savePushSecret } from "./pairing-security/push-secrets.ts";
 import { SQLiteControlPlaneStore } from "./sqlite-store.ts";
 
 const tempRoots = new Set<string>();
@@ -284,6 +285,22 @@ describe("mobile push relay", () => {
     expect(bodies[0]!.sealed).toBeUndefined();
     expect(JSON.stringify(bodies)).not.toContain("release.sh");
     bodies.length = 0;
+
+    // A post-quantum pairing session kept its push secret: the phone now gets
+    // rich Envelope v2 content without the switch.
+    const pushSecret = randomBytes(32);
+    savePushSecret(phoneHex, pushSecret);
+    const rich = await broadcastApnsAlertToActiveMobileDevices(alert);
+    expect(rich.deliveredCount).toBe(2);
+    const richBody = bodies.find((body) => body.deviceId === phoneHex.slice(0, 16))!;
+    expect(String(richBody.sealed)).toBeTruthy();
+    expect(JSON.stringify(bodies)).not.toContain("release.sh");
+    expect(JSON.parse(openPushContent({
+      sealed: String(richBody.sealed), itemId: "item-1", phonePrivateKey: phone.privateKey, phonePublicKey: phone.publicKey,
+      expectedMacPublicKey: mac.publicKey, pqPushSecret: pushSecret,
+    }))).toMatchObject({ view: "turn.approve.command", command: "bash apps/ios/scripts/release.sh" });
+    bodies.length = 0;
+    rmSync(join(root, ".scout", "pairing", "push-secrets.json"));
 
     // Under the emergency switch the phone gets classical v1 sealed content.
     process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO = "1";

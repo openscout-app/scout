@@ -13,7 +13,9 @@ import { pairingTrustOwner } from "./pairing-security/trust-owner.js";
  * combines it with X25519 and a fresh per-notification 16-byte salt.
  *
  * From Scout 0.7.2 only Envelope v2 is sealed or opened. v1 needs the logged
- * emergency switch OPENSCOUT_ALLOW_CLASSICAL_CRYPTO=1. Without a post-quantum
+ * emergency switch OPENSCOUT_ALLOW_CLASSICAL_CRYPTO=1. The pairing bridge
+ * keeps the push secret of the latest hybrid session with each phone in
+ * push-secrets.json (0600, next to identity.json). Without a post-quantum
  * push secret for a phone, the push goes out with its generic text only.
  *
  * Envelope v1 (legacy classical X25519), base64url:
@@ -54,6 +56,7 @@ import {
 } from "@openscout/protocol";
 import { resolveOpenScoutPairingHome } from "./support-paths.js";
 import { PeerNotPostQuantumError, allowClassical } from "./post-quantum-policy.js";
+import { loadPushSecret } from "./pairing-security/push-secrets.js";
 
 export const SEALED_PUSH_VERSION = 1;
 export const SEALED_PUSH_VERSION_PQ = 2;
@@ -294,7 +297,7 @@ function noteUnsealedForDevice(deviceId: string): void {
   unsealedNoted.add(deviceId);
   console.warn(
     `[openscout-runtime] push for device ${deviceId.slice(0, 8)}… goes out with generic text only: `
-    + "there is no post-quantum push secret for it, and classical sealing is off from Scout 0.7.2.",
+    + "there is no post-quantum push secret for it yet (it arrives with the next post-quantum pairing session), and classical sealing is off from Scout 0.7.2.",
   );
 }
 
@@ -318,7 +321,12 @@ export function sealAgentNotificationForDevice(
   if (!keys) return null;
   const phonePublicKey = findTrustedPhoneKeyForDevice(deviceId, options.pairingDir);
   if (!phonePublicKey) return null;
-  if (!options.pqPushSecret && !allowClassical("push")) {
+  // The secret the pairing bridge kept from the latest post-quantum session
+  // with this phone (pairing-security/push-secrets.ts).
+  const pqPushSecret = options.pqPushSecret
+    ?? loadPushSecret(Buffer.from(phonePublicKey).toString("hex"), options.pairingDir ?? defaultPairingDir())
+    ?? undefined;
+  if (!pqPushSecret && !allowClassical("push")) {
     noteUnsealedForDevice(deviceId);
     return null;
   }
@@ -328,7 +336,7 @@ export function sealAgentNotificationForDevice(
     itemId: record.itemId,
     keys,
     phonePublicKey,
-    pqPushSecret: options.pqPushSecret,
+    pqPushSecret,
   });
   const preview = agentNotificationPreview(notification);
   const { v, itemId, sender, project, host, level, createdAt, route } = notification;
