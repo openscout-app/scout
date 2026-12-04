@@ -126,6 +126,7 @@
         "jsonc-parser": "3.3.1",
         "protobufjs": "7.6.6",
         "quickjs-emscripten-core": "0.32.0",
+        "reflect-metadata": "0.2.2",
         "smol-toml": "^1.6.1",
         "standardwebhooks": "1.0.0",
         "varlock": "^1.16.0",

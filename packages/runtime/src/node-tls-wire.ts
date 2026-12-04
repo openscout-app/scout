@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { X509Certificate } from "@peculiar/x509";
+import { X509Certificate } from "./x509.js";
 
 /** The §11.2 pin: SHA-256 hex of a SubjectPublicKeyInfo DER. */
 export function tlsSpkiFingerprintFromDer(spkiDer: Buffer): string {
