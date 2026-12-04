@@ -151,7 +151,13 @@ export class BrowserRouter {
       };
     }
 
-    let chosenId: BrowserAdapterId | null = request.adapter ?? active?.adapter ?? null;
+    const modePreferredAdapter: BrowserAdapterId | null =
+      !request.adapter && (request.mode === "managed" || request.mode === "regular")
+        ? "scout-native"
+        : !request.adapter && request.mode === "companion"
+          ? "scout-companion"
+          : null;
+    let chosenId: BrowserAdapterId | null = request.adapter ?? modePreferredAdapter ?? active?.adapter ?? null;
     if (!chosenId) {
       const readings = await this.health();
       chosenId = pickBrowserAdapter(readings, null, this.order)?.id ?? null;

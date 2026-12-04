@@ -112,6 +112,17 @@ mkdirSync(outputDirectory, { recursive: true });
 stageExtensionChannel(outputDirectory, true);
 rmSync(buildManifestOutput, { force: true });
 
+// Stage canonical bundled skills into packages/cli/skills/ so published npm
+// packages include the same scout and scout-computer skills as a git checkout.
+for (const skillId of ["scout", "scout-computer"]) {
+  const sourceSkill = resolve(repoRoot, ".agents", "skills", skillId, "SKILL.md");
+  if (existsSync(sourceSkill)) {
+    const destDir = resolve(packageDirectory, "skills", skillId);
+    mkdirSync(destDir, { recursive: true });
+    copyFileSync(sourceSkill, resolve(destDir, "SKILL.md"));
+  }
+}
+
 // The Node-targeted CLI resolves the pairing package's closed dist exports.
 const pairingBuild = spawnSync("bun", ["run", "--cwd", resolve(repoRoot, "packages/pairing"), "build"], {
   cwd: repoRoot, stdio: "inherit",

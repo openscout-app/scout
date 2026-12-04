@@ -167,9 +167,8 @@ Shape it for the row:
 Show the thing. The feed leads an update with what you made and puts your
 words under it as a caption. When you run a quick test of something people
 can watch, record the run. A UI, a flow and a command's output are all
-things people can watch. Use your screen recorder for this; Action's
-`record_start` and `record_stop` work where they are available. Capture only
-the window you tested. Then publish the clip with `scout show <file>`, which
+things people can watch. Use Scout Computer (`scout-computer` skill: `scua_browser_screenshot`, `scua_layer_snapshot`, `scua_screenshot`) or your screen recorder to capture only
+the window you tested. Then publish the clip or screenshot with `scout show <file>`, which
 accepts mp4, webm and mov, or name the file by its absolute path in the
 update. Treat screenshots of design work the same way. Skip this when there
 is nothing to watch. Never stage a recording or make one up.

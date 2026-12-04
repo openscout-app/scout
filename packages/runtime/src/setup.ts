@@ -2121,15 +2121,19 @@ export async function writeOpenScoutSettings(settings: UpdateOpenScoutSettingsIn
 }
 
 const SCOUT_SKILL_FILE_NAME = "SKILL.md";
+const BUNDLED_SCOUT_SKILLS = [
+  { id: "scout", name: "scout-skill", title: "Scout harness skill" },
+  { id: "scout-computer", name: "scout-computer-skill", title: "Scout Computer skill" },
+] as const;
 
 const SETUP_MODULE_DIRECTORY = dirname(fileURLToPath(import.meta.url));
 const SCOUT_SKILL_REPO_ROOT = resolve(SETUP_MODULE_DIRECTORY, "..", "..", "..");
 
-// Host/harness skill roots that should receive the shared Scout skill on setup.
-// Codex's canonical user-level skills path is `~/.agents/skills/` (the
-// loader at codex-rs/core-skills/src/loader.rs marks `~/.codex/skills/` as
-// deprecated). Claude Code still keys off `~/.claude/skills/`. OpenCode
-// discovers both `~/.agents/skills/` and `~/.config/opencode/skills/`.
+// Host/harness skill roots that should receive the shared Scout skills on setup.
+// Codex and Antigravity read `~/.agents/skills/` (Codex marks `~/.codex/skills/`
+// as deprecated). Claude Code keys off `~/.claude/skills/`, Cursor off
+// `~/.cursor/skills/`, and OpenCode discovers both `~/.agents/skills/` and
+// `~/.config/opencode/skills/`.
 type ScoutSkillInstallTarget = {
   /** Ledger / report id (harness name, or host id such as "opencode"). */
   id: string;
@@ -2138,40 +2142,50 @@ type ScoutSkillInstallTarget = {
   target: string;
 };
 
-function scoutSkillInstallTargets(home: string = homedir()): ScoutSkillInstallTarget[] {
+function scoutSkillInstallTargets(skillId: string = "scout", home: string = homedir()): ScoutSkillInstallTarget[] {
   return [
     {
       id: "claude",
       harness: "claude",
-      target: join(home, ".claude", "skills", "scout", SCOUT_SKILL_FILE_NAME),
+      target: join(home, ".claude", "skills", skillId, SCOUT_SKILL_FILE_NAME),
     },
     {
       id: "codex",
       harness: "codex",
-      target: join(home, ".agents", "skills", "scout", SCOUT_SKILL_FILE_NAME),
+      target: join(home, ".agents", "skills", skillId, SCOUT_SKILL_FILE_NAME),
+    },
+    {
+      id: "cursor",
+      target: join(home, ".cursor", "skills", skillId, SCOUT_SKILL_FILE_NAME),
     },
     {
       id: "grok",
       harness: "grok",
-      target: join(home, ".grok", "skills", "scout", SCOUT_SKILL_FILE_NAME),
+      target: join(home, ".grok", "skills", skillId, SCOUT_SKILL_FILE_NAME),
     },
     {
       id: "pi",
       harness: "pi",
-      target: join(home, ".pi", "agent", "skills", "scout", SCOUT_SKILL_FILE_NAME),
+      target: join(home, ".pi", "agent", "skills", skillId, SCOUT_SKILL_FILE_NAME),
     },
     // OpenCode host skill root (also discovers ~/.agents via the codex path).
     {
       id: "opencode",
-      target: join(home, ".config", "opencode", "skills", "scout", SCOUT_SKILL_FILE_NAME),
+      target: join(home, ".config", "opencode", "skills", skillId, SCOUT_SKILL_FILE_NAME),
     },
   ];
 }
 
-function resolveScoutSkillSourcePath(): string | null {
+function resolveScoutSkillSourcePath(skillId: string = "scout"): string | null {
   const candidates = [
-    join(SCOUT_SKILL_REPO_ROOT, ".agents", "skills", "scout", SCOUT_SKILL_FILE_NAME),
-    join(homedir(), ".agents", "skills", "scout", SCOUT_SKILL_FILE_NAME),
+    // Bundled inside published @openscout/scout (packages/cli/dist/../skills/<id>/SKILL.md)
+    resolve(SETUP_MODULE_DIRECTORY, "..", "skills", skillId, SCOUT_SKILL_FILE_NAME),
+    // Canonical monorepo checkout (.agents/skills/<id>/SKILL.md)
+    join(SCOUT_SKILL_REPO_ROOT, ".agents", "skills", skillId, SCOUT_SKILL_FILE_NAME),
+    // Built monorepo CLI package (packages/cli/skills/<id>/SKILL.md)
+    join(SCOUT_SKILL_REPO_ROOT, "packages", "cli", "skills", skillId, SCOUT_SKILL_FILE_NAME),
+    // Legacy docs path fallback
+    join(SCOUT_SKILL_REPO_ROOT, "docs", "skills", skillId, SCOUT_SKILL_FILE_NAME),
   ];
   for (const path of candidates) {
     if (existsSync(path)) return path;
@@ -2182,6 +2196,7 @@ function resolveScoutSkillSourcePath(): string | null {
 export type ScoutSkillInstallEntry = {
   /** Host or harness id written to the managed-install ledger. */
   id: string;
+  skillId?: string;
   harness?: ManagedAgentHarness;
   target: string;
   status: "installed" | "skipped" | "error";
@@ -2194,51 +2209,53 @@ export type ScoutSkillInstallReport = {
 };
 
 export async function installScoutSkillToHarnesses(): Promise<ScoutSkillInstallReport> {
-  const source = resolveScoutSkillSourcePath();
-  if (!source) {
-    return { source: null, entries: [] };
-  }
-
-  const content = await readFile(source, "utf8");
+  const primarySource = resolveScoutSkillSourcePath("scout");
   const entries: ScoutSkillInstallEntry[] = [];
 
-  for (const installTarget of scoutSkillInstallTargets()) {
-    const { id, harness, target } = installTarget;
-    try {
-      await mkdir(dirname(target), { recursive: true });
-      await writeFile(target, content, "utf8");
-      await upsertManagedInstall({
-        kind: "skill",
-        owner: "openscout",
-        name: "scout-skill",
-        title: "Scout harness skill",
-        status: "active",
-        // Ledger still keys optional harness; OpenCode is a host skill root.
-        ...(harness ? { harness } : {}),
-        targetPath: target,
-        sourcePath: source,
-        metadata: {
-          skillId: "scout",
-          installTarget: id,
-        },
-        uninstall: {
-          strategy: "delete-target",
-          notes: "Remove this skill file from the host/harness skill directory.",
-        },
-      });
-      entries.push({ id, harness, target, status: "installed" });
-    } catch (error) {
-      entries.push({
-        id,
-        harness,
-        target,
-        status: "error",
-        error: error instanceof Error ? error.message : String(error),
-      });
+  for (const skill of BUNDLED_SCOUT_SKILLS) {
+    const source = resolveScoutSkillSourcePath(skill.id);
+    if (!source) continue;
+    const content = await readFile(source, "utf8");
+
+    for (const installTarget of scoutSkillInstallTargets(skill.id)) {
+      const { id, harness, target } = installTarget;
+      try {
+        await mkdir(dirname(target), { recursive: true });
+        await writeFile(target, content, "utf8");
+        await upsertManagedInstall({
+          kind: "skill",
+          owner: "openscout",
+          name: skill.name,
+          title: skill.title,
+          status: "active",
+          // Ledger still keys optional harness; Cursor/OpenCode are host skill roots.
+          ...(harness ? { harness } : {}),
+          targetPath: target,
+          sourcePath: source,
+          metadata: {
+            skillId: skill.id,
+            installTarget: id,
+          },
+          uninstall: {
+            strategy: "delete-target",
+            notes: "Remove this skill file from the host/harness skill directory.",
+          },
+        });
+        entries.push({ id, skillId: skill.id, harness, target, status: "installed" });
+      } catch (error) {
+        entries.push({
+          id,
+          skillId: skill.id,
+          harness,
+          target,
+          status: "error",
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
     }
   }
 
-  return { source, entries };
+  return { source: primarySource, entries };
 }
 
 export type ClaudeStatuslineInstallReport = {
