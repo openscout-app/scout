@@ -5,17 +5,19 @@ noun is **task**. Internal records remain invocations, flights and work items.
 
 ## Choose a local tool profile
 
-Both `scout mcp` (stdio) and `scout mcp serve` (shared HTTP) register **14
+Both `scout mcp` (stdio) and `scout mcp serve` (shared HTTP) register **54
 tools by default**. Unregistered tools are absent from `tools/list` and cannot
 be called. A profile selects tools; it does not grant runtime permissions.
 Opting into a group does not add it to Claude's default tool allowlist.
 
 | Default tools | Use |
 | --- | --- |
-| `whoami`, `hosts_list`, `agents_search`, `agents_resolve` | Identify the sender and find a machine or recipient. |
+| `whoami`, `feedback_send`, `hosts_list`, `agents_search`, `agents_resolve` | Identify the sender, file Scout feedback, and find a machine or recipient. |
 | `ask`, `reply`, `current_reply_context`, `invocations_get`, `invocations_wait` | Start, answer or follow a task. |
-| `messages_inbox`, `messages_channel`, `broker_feed`, `attachments_read` | Read recent broker context and inspect a supported attachment on an inbound message. |
-| `show` | Put a local file on the operator's project canvas. |
+| `messages_inbox`, `messages_channel`, `broker_feed`, `attachments_read`, `show` | Read recent broker context, inspect inbound attachments, and publish visuals on the project canvas. |
+| `rooms_convene`, `rooms_convene_status`, `rooms_read`, `rooms_say` | Convene and participate in multi-agent rooms. |
+| `session_attach_current`, `sessions_radar`, `session_peek` | Bind the current session to a Scout address and inspect live sessions read-only. |
+| `scua_*` (32 tools: `scua_browser_*`, `scua_status`, `scua_drive_*`, `scua_layer_*`, `scua_windows`, `scua_screenshot`, `scua_focus`, `scua_inspect`, `scua_act`, `scua_wm_*`) | Drive real browsers, off-screen Agent Space layers, native macOS windows, and window layouts through Scout Computer. |
 
 Use `--profile full` to register all local tool groups. To add only
 the tools you need, pass one or more group names separated by commas. Every
@@ -24,13 +26,15 @@ group adds to the default; selecting two groups gives you their union.
 | Group | Additional tools |
 | --- | --- |
 | `aliases` | `aliases_list`, `aliases_resolve`, `aliases_set`, `aliases_repoint`, `aliases_unset` |
-| `chat` | `chat_status`, `chat_catch_up`, `chat_ack` |
+| `apps` | `scout_artifacts`, `scout_flight_tail`, `scout_artifact_preview`, `scout_flight_cancel` |
+| `chat` | `chat_status`, `chat_catch_up`, `chat_ack`, `chat_post`, `chat_react` |
 | `git` | `worktrees_changes`, `diff_read` |
 | `integrations` | `integrations_setup`, `integrations_get`, `integrations_verify`, `integrations_manifest`, `integrations_start`, `integrations_pause`, `integrations_disconnect`, `integrations_resume`, `vercel_board_plan`, `vercel_board_dispatcher` |
 | `mailbox` | `sessions_attach`, `sessions_get`, `sessions_poll`, `sessions_ack` |
-| `operator` | `decision_read`, `feedback_send`, `post` |
+| `memory` | `memory_search`, `memory_get`, `memory_put`, `memory_supersede`, `memory_forget` |
+| `operator` | `decision_read`, `post` |
 | `routing` | `where`, `check`, `route_context` (also enables the Scout routing prompt) |
-| `sessions` | `agents_start`, `card_create`, `session_attach_current`, `sessions_inventory`, `sessions_search`, `sessions_names`, `sessions_rename`, `tail_events` |
+| `sessions` | `agents_start`, `card_create`, `sessions_inventory`, `sessions_search`, `sessions_names`, `sessions_rename`, `tail_events` |
 | `terminals` | `herdr_workspaces`, `rex_start_agent`, `rex_status`, `session_send` |
 | `work` | `skills_list`, `skills_run`, `flight_cancel`, `labels_brief`, `labels_feed`, `work_update`, `work_retry`, `work_move`, `work_review`, `work_lifecycle`, `derived_read`, `derived_write`, `derived_pending` |
 
@@ -41,7 +45,7 @@ scout mcp install --host codex --profile full --force
 ```
 
 The flag overrides `OPENSCOUT_MCP_PROFILE`; `--profile default` explicitly
-selects the 14 tools. Use `full` on its own. Unknown names and empty selections
+selects the 54 default tools. Use `full` on its own. Unknown names and empty selections
 are errors. The deprecated `invocations_ask` requires **both** `full` and
 `OPENSCOUT_EXPOSE_DEPRECATED_INVOCATIONS_ASK=1`; prefer `ask`.
 
