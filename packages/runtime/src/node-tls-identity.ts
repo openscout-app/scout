@@ -16,7 +16,7 @@ import {
   SubjectAlternativeNameExtension,
   X509Certificate,
   X509CertificateGenerator,
-} from "@peculiar/x509";
+} from "./x509.js";
 
 import {
   assertTestIsolatedUserData,
