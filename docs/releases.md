@@ -145,7 +145,7 @@ node scripts/release-notes.mjs <version>
 `scripts/release-notes.test.mjs` fails when a section from 0.5.1 on has no
 headline bullet.
 
-## 0.7.0 agent space
+## 0.7.1 agent space
 
 Scout agents now work on their own screen. Scout Computer gives them a private
 display, a browser of their own and a visual check of what they built, while
@@ -157,6 +157,7 @@ Install with `bun add -g @openscout/scout`.
 ### What's changed
 
 * Give agents their own screen, browser and visual QA with Scout Computer
+* Target an exact browser profile, and scope Scout Computer acts to one window
 * Add scoped memory that every harness on a machine shares
 * Add revision-bound checkpoints and show them in Scout Show
 * Seal hub and mesh traffic with hybrid post-quantum encryption
