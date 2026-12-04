@@ -367,10 +367,12 @@ export function createPinnedHttpsClient(deps: PinnedHttpsClientDeps = {}): Pinne
       options: ConnectionOptions,
       callback: (error: Error | null, socket?: Socket) => void,
     ): void => {
+      const minVersion = process.env.OPENSCOUT_MESH_TLS_ALLOW_TLS12 === "1" ? "TLSv1.2" : "TLSv1.3";
       const socket = tlsConnect({
         ...options,
         servername: undefined,
         rejectUnauthorized: false,
+        minVersion,
         ALPNProtocols: ["http/1.1"],
       });
       let finished = false;

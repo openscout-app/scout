@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,9 +8,12 @@ import {
   findTrustedPhoneKeyForDevice,
   loadPushSealingKeys,
   openPushContent,
+  SEALED_PUSH_VERSION,
+  SEALED_PUSH_VERSION_PQ,
   sealAgentNotificationForDevice,
   sealPushContent,
 } from "./mobile-push-seal.js";
+import { generateKeyPair, NoiseHandshake } from "./pairing-security/noise.js";
 
 function rawKeyPair() {
   const { publicKey, privateKey } = generateKeyPairSync("x25519");
@@ -25,8 +28,9 @@ describe("sealed push content", () => {
   const keys = { macPublicKey: mac.publicKey, macPrivateKey: mac.privateKey };
   const plaintext = JSON.stringify({ v: 1, view: "ask", note: "I need you" });
 
-  test("the paired phone opens what the Mac sealed", () => {
+  test("the paired phone opens what the Mac sealed (v1 classical and v2 hybrid PQ-seeded)", () => {
     const sealed = sealPushContent({ plaintext, itemId: "item-1", keys, phonePublicKey: phone.publicKey });
+    expect(Buffer.from(sealed, "base64url")[0]).toBe(SEALED_PUSH_VERSION);
     expect(sealed).not.toContain("I need you");
     expect(openPushContent({
       sealed,
@@ -35,6 +39,50 @@ describe("sealed push content", () => {
       phonePublicKey: phone.publicKey,
       expectedMacPublicKey: mac.publicKey,
     })).toBe(plaintext);
+
+    // v2 hybrid PQ-seeded push sealing using pushSecret derived from a real XXhfs handshake
+    const macNoise = generateKeyPair();
+    const phoneNoise = generateKeyPair();
+    const init = new NoiseHandshake("XXhfs", "initiator", phoneNoise);
+    const resp = new NoiseHandshake("XXhfs", "responder", macNoise);
+    resp.readMessage(init.writeMessage());
+    init.readMessage(resp.writeMessage());
+    resp.readMessage(init.writeMessage());
+    const phoneSession = init.finalize();
+    const macSession = resp.finalize();
+    expect(Buffer.from(phoneSession.pushSecret)).toEqual(Buffer.from(macSession.pushSecret));
+
+    const sealedV2 = sealPushContent({
+      plaintext,
+      itemId: "item-pq-1",
+      keys: { macPublicKey: macNoise.publicKey, macPrivateKey: macNoise.privateKey },
+      phonePublicKey: phoneNoise.publicKey,
+      pqPushSecret: macSession.pushSecret,
+    });
+    expect(Buffer.from(sealedV2, "base64url")[0]).toBe(SEALED_PUSH_VERSION_PQ);
+    expect(openPushContent({
+      sealed: sealedV2,
+      itemId: "item-pq-1",
+      phonePrivateKey: phoneNoise.privateKey,
+      phonePublicKey: phoneNoise.publicKey,
+      expectedMacPublicKey: macNoise.publicKey,
+      pqPushSecret: phoneSession.pushSecret,
+    })).toBe(plaintext);
+
+    // Wrong or missing pqPushSecret fails authentication
+    expect(() => openPushContent({
+      sealed: sealedV2,
+      itemId: "item-pq-1",
+      phonePrivateKey: phoneNoise.privateKey,
+      phonePublicKey: phoneNoise.publicKey,
+    })).toThrow(/pqPushSecret/);
+    expect(() => openPushContent({
+      sealed: sealedV2,
+      itemId: "item-pq-1",
+      phonePrivateKey: phoneNoise.privateKey,
+      phonePublicKey: phoneNoise.publicKey,
+      pqPushSecret: randomBytes(32),
+    })).toThrow();
   });
 
   test("another phone, another item id, or another Mac can't open it", () => {

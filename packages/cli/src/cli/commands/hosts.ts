@@ -31,7 +31,8 @@ function renderHosts(overview: ScoutMeshOverview, single: boolean): string {
       continue;
     }
     const a = machine.activity;
-    lines.push(`  ${a.working} working · ${a.liveSessions} live sessions · ${a.agents} agents`);
+    const activeWork = Math.max(a.working, a.runningWork);
+    lines.push(`  ${activeWork} working · ${a.liveSessions} live sessions · ${a.agents} agents`);
     if (!machine.projects) lines.push("  projects: unknown (that machine runs an older Scout)");
     else for (const project of machine.projects.items) {
       lines.push(`  ${project.root}${project.liveSessions ? ` · ${project.liveSessions} live` : ""}`);

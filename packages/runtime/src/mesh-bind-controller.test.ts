@@ -253,13 +253,15 @@ describe("mesh bind controller", () => {
     expect(readPersistedAdvertiseScope(support)).toBe("mesh");
     expect(stateChanges).toContain("mesh");
 
-    // Smoke HTTPS under bun's node:https server. Bun's own https client cannot
-    // complete the handshake against Ed25519 certs (ECONNREFUSED), so we use
-    // openssl s_client — the same stack external peers use.
-    const response = await httpsGetViaOpenssl(port, "/health");
+    // Smoke HTTPS under bun's node:https server over TLS 1.3, and verify
+    // classical TLS 1.2 downgrade attempts are rejected by default.
+    const response = await httpsGetViaOpenssl(port, "/health", "-tls1_3");
     expect(response).toContain("HTTP/1.1 200");
     expect(response).toContain("\"ok\":true");
     expect(response).toContain("\"path\":\"tls\"");
+
+    const tls12Attempt = await httpsGetViaOpenssl(port, "/health", "-tls1_2");
+    expect(tls12Attempt).not.toContain("HTTP/1.1 200");
 
     const withdrawn = await controller.applyScope("local");
     expect(withdrawn.scope).toBe("local");
@@ -432,11 +434,11 @@ describe("mesh bind controller", () => {
  * to succeed client-side but the server never sees a connection). openssl is
  * the reliable cross-check that the server path works for real peers.
  */
-function httpsGetViaOpenssl(port: number, path: string): Promise<string> {
+function httpsGetViaOpenssl(port: number, path: string, tlsFlag: "-tls1_3" | "-tls1_2" = "-tls1_3"): Promise<string> {
   return new Promise((resolve) => {
     const child = spawn(
       "openssl",
-      ["s_client", "-connect", `127.0.0.1:${port}`, "-quiet", "-tls1_2"],
+      ["s_client", "-connect", `127.0.0.1:${port}`, "-quiet", tlsFlag],
       { stdio: ["pipe", "pipe", "pipe"] },
     );
     let stdout = "";

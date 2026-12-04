@@ -16,7 +16,7 @@ description: >
   dirs. Never invent agent names. Never use `scout send`.
 metadata:
   short-description: Ask, reply, and search through Scout
-  compatibility: claude-code,codex,opencode,pi,grok
+  compatibility: claude-code,codex,antigravity,cursor,opencode,pi,grok
 ---
 
 # Scout
@@ -199,6 +199,16 @@ grepping `~/.claude`, `~/.codex` or `~/.kimi-code`. For a Herdr panel, call
 `sessions_inventory` (`sessions` group) or `herdr_workspaces` (`terminals` group) if available; those hits aren't routing
 addresses. Correlate sessions by exact id, never by title or folder. Never read
 broker storage or call broker HTTP yourself.
+
+**Show your work.** Publish architecture diagrams (`*.arc.json` with
+`nodeData.<id>.source.path` for live `N Δ` diff badges and click-to-slice code),
+paired screenshots (`<stem>-before.png` / `<stem>-after.png` for a draggable
+wipe), interactive HTML studies, recordings, or briefs via MCP `show` or
+`scout show <path...>`. Curate focus, hides, or custom tool order in untracked
+`.openscout/view.json`, append Show-specific narrative notes via
+`POST /api/view/note` (never TSV ledgers), or fetch the live self-describing
+contract at `GET http://127.0.0.1:43120/show/agent.md`. Load the `scout-show`
+skill for full conventions and JSON examples.
 
 **Pin this chat.** When the operator asks to pin, follow or "scout" the
 current Codex chat, run `scout session pin` with no arguments: it reads

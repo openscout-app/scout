@@ -413,12 +413,20 @@ function runInit(options: HubOptions): { value: Record<string, unknown>; text: s
 
 function runConnect(options: HubOptions, cwd: string): { value: Record<string, unknown>; text: string } {
   const config = requireConfig();
-  const identity = loadHubIdentity();
-  if (!identity) throw new ScoutCliError("This runtime has no Scout Hub key. Run `scout hub init --inbox <url>`.");
+  const existing = loadHubIdentity();
+  if (!existing) throw new ScoutCliError("This runtime has no Scout Hub key. Run `scout hub init --inbox <url>`.");
+  // Upgrade existing v1 identity in place with ML-KEM-768 keys so newly connected repos use hybrid PQ sealing.
+  const identity = existing.pqPublicKey ? existing : loadOrCreateHubIdentity();
   const repoRoot = resolve(cwd, options.path ?? ".");
   let result;
   try {
-    result = connectClaudeCode({ repoRoot, config, recipientPublicKey: identity.publicKey, label: options.label });
+    result = connectClaudeCode({
+      repoRoot,
+      config,
+      recipientPublicKey: identity.publicKey,
+      recipientPqPublicKey: identity.pqPublicKey,
+      label: options.label,
+    });
   } catch (error) {
     throw new ScoutCliError(error instanceof Error ? error.message : String(error));
   }

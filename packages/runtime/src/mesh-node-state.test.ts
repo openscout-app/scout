@@ -385,6 +385,34 @@ describe("readMeshNodeState", () => {
       { root: "/Users/example/dev/app", name: "app", agents: 1, liveSessions: 2 },
     ]);
   });
+
+  test("counts working cardless sessions and running flights in workload.working", () => {
+    const nowMs = Date.parse("2026-11-29T12:00:00.000Z");
+    const snapshot = snapshotWith(
+      {
+        "idle.agent": agent("idle.agent", "arc-server-openscout"),
+      },
+      {
+        "ep-cardless-working": { ...endpoint("ep-cardless-working", "session-cardless-1", "arc-server-openscout", "working"), lastSeenAt: nowMs - 5_000, projectRoot: "/Users/example/dev/app" },
+        "ep-cardless-flight": { ...endpoint("ep-cardless-flight", "session-cardless-2", "arc-server-openscout", "active"), lastSeenAt: nowMs - 5_000, projectRoot: "/Users/example/dev/app" },
+      },
+      {
+        "flt-cardless": { id: "flt-cardless", state: "running", targetAgentId: "session-cardless-2" },
+      },
+    );
+
+    const report = readMeshNodeState({
+      snapshot: () => snapshot,
+      nodeId: "arc-server-openscout",
+      meshId: "openscout",
+      actorDisplayName: displayName,
+      now: () => nowMs,
+    });
+
+    expect(report.workload.working).toBe(2);
+    expect(report.work.running).toBe(1);
+    expect(report.sessions.total).toBe(2);
+  });
 });
 
 describe("withNodeCoverage", () => {
