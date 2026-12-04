@@ -6,10 +6,13 @@
 // The approval comes back as a download key, saved where `scout web login`
 // has always saved it. `--key` keeps the paste path for keys made by hand.
 import { spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname as osHostname } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
 
+import { DEFAULT_OPENSCOUT_MESH_RELAY_URL } from "@openscout/protocol";
 import {
   DIST_KEY_PREFIX,
   SCOUT_DIST_KEYS_URL,
@@ -19,24 +22,44 @@ import {
   type DistKeyStore,
 } from "@openscout/runtime/routing";
 import { resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
+import { meshBridgeConfigPath } from "@openscout/runtime";
 
+import {
+  MESH_BRIDGE_CREDENTIAL_KEYCHAIN_SERVICE,
+  deleteKeychainSecret,
+  revokeMeshBridgeCredential,
+  storeKeychainSecret,
+} from "../../mcp/mesh-bridge-connect.ts";
+import { meshBridgeTokenFilePath, readKeychainSecret, type ScoutMeshBridgeConfigFile } from "../../mcp/mesh-bridge.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 
 export const CLI_DEVICE_CODE_PATH = "/v1/cli/device/code";
 export const CLI_DEVICE_TOKEN_PATH = "/v1/cli/device/token";
+export const CLI_DEVICE_HOST_PATH = "/v1/cli/device/host";
 const DEFAULT_INTERVAL_SECONDS = 5;
 const DEFAULT_EXPIRES_SECONDS = 600;
 const SLOW_DOWN_STEP_SECONDS = 5;
 const REQUEST_TIMEOUT_MS = 15_000;
+const HOST_NODE_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const HOST_CREDENTIAL_PREFIX = "osbr_";
 
 type ScoutFetch = (input: string | URL, init?: RequestInit) => Promise<Response>;
+
+export type HostCredentialStore = {
+  where: string;
+  mode: "keychain" | "file";
+  read: () => Promise<string | null>;
+  write: (secret: string) => Promise<boolean>;
+  remove: () => Promise<boolean>;
+};
 
 export type ScoutAuthDeps = {
   fetchImpl?: ScoutFetch;
   supportDirectory?: string;
   readStdin?: () => Promise<string>;
   keyStores?: DistKeyStore[];
+  hostCredentialStore?: HostCredentialStore;
   promptKey?: () => Promise<string>;
   /** Whether stdin is a terminal; defaults to process.stdin.isTTY. */
   stdinIsTty?: boolean;
@@ -49,24 +72,175 @@ export type ScoutAuthDeps = {
   signal?: AbortSignal;
 };
 
-export type SignedIn = { login: string | null; label: string | null; where: string };
+export type SignedInHost = {
+  node: string;
+  relayUrl: string;
+  credentialId: string | null;
+  where: string;
+};
+
+export type SignedIn = {
+  login: string | null;
+  label: string | null;
+  where: string;
+  host?: SignedInHost | null;
+};
+
+export function defaultHostNodeName(rawHostname: string): string {
+  const cleaned = rawHostname
+    .trim()
+    .replace(/\.local$/i, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[._-]+|[._-]+$/g, "")
+    .slice(0, 64);
+  return HOST_NODE_PATTERN.test(cleaned) ? cleaned : "default";
+}
+
+export function fileHostCredentialStore(supportDirectory: string): HostCredentialStore {
+  const path = meshBridgeTokenFilePath(supportDirectory);
+  return {
+    where: path,
+    mode: "file",
+    async read() {
+      try {
+        const value = readFileSync(path, "utf8").trim();
+        return value || null;
+      } catch {
+        return null;
+      }
+    },
+    async write(secret: string) {
+      try {
+        mkdirSync(supportDirectory, { recursive: true, mode: 0o700 });
+        writeFileSync(path, `${secret}\n`, { mode: 0o600 });
+        chmodSync(path, 0o600);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    async remove() {
+      if (!existsSync(path)) return false;
+      try {
+        rmSync(path, { force: true });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  };
+}
+
+function defaultHostCredentialStore(supportDirectory: string): HostCredentialStore {
+  if (process.platform === "darwin") {
+    return {
+      where: `macOS Keychain (${MESH_BRIDGE_CREDENTIAL_KEYCHAIN_SERVICE})`,
+      mode: "keychain",
+      async read() {
+        return readKeychainSecret(MESH_BRIDGE_CREDENTIAL_KEYCHAIN_SERVICE);
+      },
+      async write(secret: string) {
+        return storeKeychainSecret(MESH_BRIDGE_CREDENTIAL_KEYCHAIN_SERVICE, secret);
+      },
+      async remove() {
+        const existing = readKeychainSecret(MESH_BRIDGE_CREDENTIAL_KEYCHAIN_SERVICE);
+        if (!existing) return false;
+        deleteKeychainSecret(MESH_BRIDGE_CREDENTIAL_KEYCHAIN_SERVICE);
+        return true;
+      },
+    };
+  }
+  return fileHostCredentialStore(supportDirectory);
+}
+
+function resolveHostCredentialStore(deps: ScoutAuthDeps): HostCredentialStore {
+  if (deps.hostCredentialStore) return deps.hostCredentialStore;
+  // When tests inject custom keyStores without a host store, stay inside supportDirectory
+  // instead of touching the real macOS Keychain.
+  if (deps.keyStores) return fileHostCredentialStore(supportDirectoryOf(deps));
+  return defaultHostCredentialStore(supportDirectoryOf(deps));
+}
+
+type StoredBridgeConfig = ScoutMeshBridgeConfigFile & { enabled?: boolean };
+
+function readExistingBridgeConfig(supportDirectory: string): StoredBridgeConfig | null {
+  const path = meshBridgeConfigPath(supportDirectory);
+  if (!existsSync(path)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed as StoredBridgeConfig
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeRelayOrigin(raw: unknown): string {
+  if (typeof raw !== "string" || !raw.trim()) return DEFAULT_OPENSCOUT_MESH_RELAY_URL;
+  try {
+    const url = new URL(raw.trim());
+    if (url.protocol === "https:" || (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))) {
+      return url.origin;
+    }
+  } catch {}
+  return DEFAULT_OPENSCOUT_MESH_RELAY_URL;
+}
+
+async function saveHostIdentity(
+  supportDirectory: string,
+  store: HostCredentialStore,
+  host: { token: string; node: string; relayUrl: string; credentialId: string | null },
+): Promise<SignedInHost> {
+  const wrote = await store.write(host.token);
+  if (!wrote) {
+    throw new ScoutCliError(`Couldn't save the host fleet credential in ${store.where}.`);
+  }
+  const existing = readExistingBridgeConfig(supportDirectory);
+  const { token: _dropToken, tokenFile: _dropFile, tokenKeychainService: _dropKeychain, ...kept } = existing ?? {};
+  const config: StoredBridgeConfig = {
+    ...kept,
+    relayUrl: host.relayUrl,
+    ...(store.mode === "keychain"
+      ? { tokenKeychainService: MESH_BRIDGE_CREDENTIAL_KEYCHAIN_SERVICE }
+      : { tokenFile: meshBridgeTokenFilePath(supportDirectory) }),
+    node: host.node,
+    sender: existing?.sender ?? "remote-agent",
+    tools: existing?.tools ?? "core",
+    // Preserve existing MCP bridge setting without turning on tool serving unexpectedly;
+    // MeshRendezvousPublisher reads the credential regardless of `enabled`.
+    enabled: existing?.enabled ?? false,
+  };
+  mkdirSync(supportDirectory, { recursive: true, mode: 0o700 });
+  const cfgPath = meshBridgeConfigPath(supportDirectory);
+  writeFileSync(cfgPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+  chmodSync(cfgPath, 0o600);
+  return {
+    node: host.node,
+    relayUrl: host.relayUrl,
+    credentialId: host.credentialId,
+    where: store.where,
+  };
+}
 
 export function renderAuthCommandHelp(): string {
   return [
-    "scout auth — sign in to your Scout account",
+    "scout auth — sign in to your Scout account and register this host",
     "",
     "Usage:",
-    "  scout auth login                 Sign in through the browser and save the key it returns",
-    "  scout auth login --no-browser    Print the sign-in page instead of opening it",
-    "  scout auth login --key <key|->   Save a download key you already have (- reads stdin)",
-    "  scout auth status                Show the signed-in account and where its key is saved",
-    "  scout auth logout                Forget the saved key on this machine",
+    "  scout auth login                     Sign in through the browser and register this host in your fleet",
+    "  scout auth login --node <name>       Override the node name registered for this host",
+    "  scout auth login --no-host           Sign in for downloads only without registering this host",
+    "  scout auth login --no-browser        Print the sign-in page instead of opening it",
+    "  scout auth login --key <key|->       Save a download key you already have (- reads stdin)",
+    "  scout auth status                    Show account sign-in and host fleet identity",
+    "  scout auth logout [--all|--host]     Forget saved download key (--all also revokes this host's fleet credential)",
     "",
     "Signing in opens console.openscout.app, where you sign in or make an account and",
-    "approve this terminal with the code it shows. The download key that comes back is",
-    "saved in the macOS Keychain (the Secret Service on Linux, otherwise a private file).",
-    "SCOUT_DIST_KEY overrides the saved key (handy for VMs and CI). OPENSCOUT_DIST_URL",
-    "points at another host.",
+    "approve this terminal with the code it shows. Credentials are saved in the macOS",
+    "Keychain (the Secret Service on Linux, otherwise private mode-0600 files).",
+    "SCOUT_DIST_KEY overrides the saved download key. OPENSCOUT_DIST_URL points at another host.",
   ].join("\n");
 }
 
@@ -200,8 +374,20 @@ export async function runAuthLogin(
   // A pasted key was named by hand, so its name helps; a key from the browser is named after this host.
   const named = pasted !== undefined && signedIn.label ? ` (key "${signedIn.label}")` : "";
   context.output.writeValue(
-    { signedIn: true, login: signedIn.login, label: signedIn.label, keyWhere: signedIn.where },
-    () => [`Signed in${who}${named}. Key saved in ${signedIn.where}.`, ...(next ? [`Next: ${next}`] : [])].join("\n"),
+    {
+      signedIn: true,
+      login: signedIn.login,
+      label: signedIn.label,
+      keyWhere: signedIn.where,
+      ...(signedIn.host ? { host: signedIn.host } : {}),
+    },
+    () => [
+      `Signed in${who}${named}. Key saved in ${signedIn.where}.`,
+      ...(signedIn.host
+        ? [`Host registered as node "${signedIn.host.node}". Credential saved in ${signedIn.host.where}.`]
+        : []),
+      ...(next ? [`Next: ${next}`] : []),
+    ].join("\n"),
   );
   return signedIn;
 }
@@ -306,12 +492,32 @@ async function deviceSignIn(context: ScoutCommandContext, args: string[], deps: 
   const fetchImpl = deps.fetchImpl ?? fetch;
   const now = deps.now ?? Date.now;
   const sleep = deps.sleep ?? abortableSleep;
-  const label = `Scout CLI on ${(deps.hostname ?? osHostname)()}`.replace(/[^\x20-\x7e]/g, "").slice(0, 80);
+  const rawHost = (deps.hostname ?? osHostname)();
+  const label = `Scout CLI on ${rawHost}`.replace(/[^\x20-\x7e]/g, "").slice(0, 80);
+  const noHost = args.includes("--no-host");
+  const explicitNode = readFlagValue(args, "--node");
+  let hostNode: string | undefined;
+  if (!noHost) {
+    if (explicitNode !== undefined) {
+      const normalized = explicitNode.trim().toLowerCase();
+      if (!HOST_NODE_PATTERN.test(normalized)) {
+        throw new ScoutCliError(`--node must match ${HOST_NODE_PATTERN.source}`);
+      }
+      hostNode = normalized;
+    } else {
+      hostNode = defaultHostNodeName(rawHost);
+    }
+  }
   const { signal, release } = cancellation(deps);
   try {
     let start;
     try {
-      start = await postJson(fetchImpl, `${base}${CLI_DEVICE_CODE_PATH}`, { label }, signal);
+      start = await postJson(
+        fetchImpl,
+        `${base}${CLI_DEVICE_CODE_PATH}`,
+        hostNode ? { label, node: hostNode } : { label },
+        signal,
+      );
     } catch (error) {
       if (signal.aborted) throw new ScoutCliError(CANCELLED);
       throw new ScoutCliError(`Couldn't reach ${base}: ${error instanceof Error ? error.message : String(error)}`);
@@ -363,10 +569,33 @@ async function deviceSignIn(context: ScoutCommandContext, args: string[], deps: 
         const key = typeof poll.body?.key === "string" ? poll.body.key : "";
         if (!key.startsWith(DIST_KEY_PREFIX)) throw new ScoutCliError("The sign-in host approved this terminal but sent no download key.");
         const saved = await saveDistKey(await distKeyStores(deps, context.env), key);
+        let savedHost: SignedInHost | null = null;
+        const rawHostCred = poll.body?.host;
+        if (
+          hostNode &&
+          rawHostCred &&
+          typeof rawHostCred === "object" &&
+          !Array.isArray(rawHostCred)
+        ) {
+          const hostObj = rawHostCred as Record<string, unknown>;
+          const hostToken = typeof hostObj.token === "string" ? hostObj.token : "";
+          const returnedNode = typeof hostObj.node === "string" && HOST_NODE_PATTERN.test(hostObj.node)
+            ? hostObj.node
+            : hostNode;
+          if (hostToken.startsWith(HOST_CREDENTIAL_PREFIX)) {
+            savedHost = await saveHostIdentity(supportDirectoryOf(deps), resolveHostCredentialStore(deps), {
+              token: hostToken,
+              node: returnedNode,
+              relayUrl: sanitizeRelayOrigin(hostObj.relay),
+              credentialId: typeof hostObj.id === "string" ? hostObj.id : null,
+            });
+          }
+        }
         return {
           login: typeof poll.body?.login === "string" ? poll.body.login : null,
           label: typeof poll.body?.label === "string" ? poll.body.label : null,
           where: saved.where,
+          ...(savedHost ? { host: savedHost } : {}),
         };
       }
       switch (poll.body?.error) {
@@ -416,6 +645,13 @@ export function openInBrowser(url: string, env: NodeJS.ProcessEnv): Promise<bool
 
 /* ── status and logout ─────────────────────────────────────────────────── */
 
+type AuthHostStatus = {
+  connected: boolean;
+  node: string | null;
+  relayUrl: string | null;
+  where: string | null;
+};
+
 type AuthStatus = {
   signedIn: boolean;
   state: "signed_out" | "signed_in" | "key_rejected" | "not_entitled" | "unreachable";
@@ -424,12 +660,45 @@ type AuthStatus = {
   label: string | null;
   keyWhere: string | null;
   detail: string | null;
+  fleet: AuthHostStatus;
 };
+
+async function readLocalHostStatus(deps: ScoutAuthDeps): Promise<AuthHostStatus> {
+  const supportDir = supportDirectoryOf(deps);
+  const config = readExistingBridgeConfig(supportDir);
+  const store = resolveHostCredentialStore(deps);
+  const secret = await store.read().catch(() => null);
+  const hasSecret = Boolean(secret && secret.startsWith(HOST_CREDENTIAL_PREFIX));
+  if (!hasSecret || !config) {
+    return {
+      connected: false,
+      node: config?.node ?? null,
+      relayUrl: config?.relayUrl ?? null,
+      where: hasSecret ? store.where : null,
+    };
+  }
+  return {
+    connected: true,
+    node: config.node ?? "default",
+    relayUrl: config.relayUrl ?? DEFAULT_OPENSCOUT_MESH_RELAY_URL,
+    where: store.where,
+  };
+}
 
 async function runAuthStatus(context: ScoutCommandContext, deps: ScoutAuthDeps): Promise<void> {
   const host = distBaseUrl(context.env);
   const resolved = await resolveDistKey(context.env, await distKeyStores(deps, context.env));
-  let status: AuthStatus = { signedIn: false, state: "signed_out", host, login: null, label: null, keyWhere: null, detail: null };
+  const fleet = await readLocalHostStatus(deps);
+  let status: AuthStatus = {
+    signedIn: false,
+    state: "signed_out",
+    host,
+    login: null,
+    label: null,
+    keyWhere: null,
+    detail: null,
+    fleet,
+  };
   if (resolved) {
     status = { ...status, keyWhere: resolved.where };
     try {
@@ -451,29 +720,107 @@ async function runAuthStatus(context: ScoutCommandContext, deps: ScoutAuthDeps):
   context.output.writeValue(status, (value) => {
     const who = value.login ? ` as ${value.login}` : "";
     const key = value.label ? ` (key "${value.label}")` : "";
+    const hostLine = value.fleet.connected
+      ? `Host fleet identity: registered as node "${value.fleet.node}".`
+      : null;
+    const withHost = (baseText: string) => (hostLine ? `${baseText}\n${hostLine}` : baseText);
     switch (value.state) {
       case "signed_out":
-        return "Not signed in. Run: scout auth login";
+        return withHost("Not signed in. Run: scout auth login");
       case "signed_in":
-        return `Signed in${who}${key}.\nKey saved in ${value.keyWhere}.`;
+        return withHost(`Signed in${who}${key}.\nKey saved in ${value.keyWhere}.`);
       case "key_rejected":
-        return `The saved key in ${value.keyWhere} was not accepted; it may have been revoked.\nRun: scout auth login`;
+        return withHost(`The saved key in ${value.keyWhere} was not accepted; it may have been revoked.\nRun: scout auth login`);
       case "not_entitled":
-        return `Signed in, but this account can't download the full web app.\nKey saved in ${value.keyWhere}.`;
+        return withHost(`Signed in, but this account can't download the full web app.\nKey saved in ${value.keyWhere}.`);
       case "unreachable":
-        return `Couldn't check the key with ${value.host}: ${value.detail}.\nKey saved in ${value.keyWhere}.`;
+        return withHost(`Couldn't check the key with ${value.host}: ${value.detail}.\nKey saved in ${value.keyWhere}.`);
     }
   });
 }
 
-export async function runAuthLogout(context: ScoutCommandContext, deps: ScoutAuthDeps): Promise<void> {
-  let removed = false;
-  // Every store, in order, so no copy outlives a logout.
-  for (const store of await distKeyStores(deps, context.env)) removed = (await store.remove()) || removed;
-  const lines = [removed
-    ? `Download key removed. To stop it working anywhere, revoke it at ${SCOUT_DIST_KEYS_URL}`
-    : "No saved download key."];
-  if (context.env.SCOUT_DIST_KEY?.trim()) lines.push("SCOUT_DIST_KEY is still set in this environment; unset it to sign out fully.");
+async function revokeHostCredentialAtAuthHost(
+  baseUrl: string,
+  token: string,
+  fetchImpl: ScoutFetch,
+): Promise<"revoked" | "not_found" | "failed"> {
+  try {
+    const response = await fetchImpl(`${baseUrl.replace(/\/+$/, "")}${CLI_DEVICE_HOST_PATH}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (response.ok) return "revoked";
+    if (response.status === 404) return "not_found";
+    return "failed";
+  } catch {
+    return "failed";
+  }
+}
+
+export async function runAuthLogout(
+  context: ScoutCommandContext,
+  deps: ScoutAuthDeps,
+  args: string[] = [],
+): Promise<void> {
+  const logoutAll = args.includes("--all");
+  const logoutHostOnly = args.includes("--host");
+  const lines: string[] = [];
+
+  if (!logoutHostOnly) {
+    let removed = false;
+    // Every store, in order, so no copy outlives a logout.
+    for (const store of await distKeyStores(deps, context.env)) removed = (await store.remove()) || removed;
+    lines.push(
+      removed
+        ? `Download key removed. To stop it working anywhere, revoke it at ${SCOUT_DIST_KEYS_URL}`
+        : "No saved download key.",
+    );
+    if (context.env.SCOUT_DIST_KEY?.trim()) {
+      lines.push("SCOUT_DIST_KEY is still set in this environment; unset it to sign out fully.");
+    }
+  }
+
+  const supportDir = supportDirectoryOf(deps);
+  const hostStore = resolveHostCredentialStore(deps);
+  const existingConfig = readExistingBridgeConfig(supportDir);
+  const existingSecret = await hostStore.read().catch(() => null);
+
+  if (logoutAll || logoutHostOnly) {
+    if (existingSecret && existingSecret.startsWith(HOST_CREDENTIAL_PREFIX)) {
+      const authHost = distBaseUrl(context.env);
+      const fetchImpl = deps.fetchImpl ?? fetch;
+      const consoleResult = await revokeHostCredentialAtAuthHost(authHost, existingSecret, fetchImpl);
+      let revoked = consoleResult === "revoked";
+      if (consoleResult === "not_found") {
+        // Fallback for pre-upgrade gateways that only expose the legacy bridge revoke route.
+        const relayUrl = existingConfig?.relayUrl ?? DEFAULT_OPENSCOUT_MESH_RELAY_URL;
+        revoked = await revokeMeshBridgeCredential(
+          relayUrl,
+          existingSecret,
+          fetchImpl as typeof fetch,
+        ).catch(() => false);
+      }
+      await hostStore.remove();
+      if (existingConfig) {
+        const cfgPath = meshBridgeConfigPath(supportDir);
+        writeFileSync(cfgPath, `${JSON.stringify({ ...existingConfig, enabled: false }, null, 2)}\n`, { mode: 0o600 });
+        chmodSync(cfgPath, 0o600);
+      }
+      lines.push(
+        revoked
+          ? `Host fleet credential removed and revoked for node "${existingConfig?.node ?? "default"}".`
+          : `Host fleet credential removed locally (could not reach ${authHost} to revoke remotely).`,
+      );
+    } else if (logoutHostOnly) {
+      lines.push("No saved host fleet credential.");
+    }
+  } else if (existingSecret && existingSecret.startsWith(HOST_CREDENTIAL_PREFIX)) {
+    lines.push(
+      `Host fleet credential for node "${existingConfig?.node ?? "default"}" is still saved; pass --all to disconnect it too.`,
+    );
+  }
+
   context.output.writeText(lines.join("\n"));
 }
 
@@ -494,7 +841,7 @@ export async function runAuthCommand(
     case "status":
       return runAuthStatus(context, deps);
     case "logout":
-      return runAuthLogout(context, deps);
+      return runAuthLogout(context, deps, rest);
     default:
       throw new ScoutCliError(`unknown subcommand: scout auth ${subcommand}; see scout auth --help`);
   }

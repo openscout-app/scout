@@ -141,7 +141,7 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
   "monitor": node(""),
   "pair": node("--managed --relay=", { "requests": node("", { "list": node(), "show": node(), "approve": node(), "deny": node() }) }),
   "server": node("--advertised-host= --both --cwd= --host= --http --https --local-name= --path= --port= --public-origin= --static-root= --static --trusted-host= --trusted-origin= --vite-url=", { "start": node(), "restart": node(), "open": node(), "edge": node(), "trust": node(), "caddyfile": node(), "control-plane": node("", { "start": node(), "open": node() }) }),
-  "auth": node("--key= --no-browser", { "login": node(), "status": node(), "logout": node() }),
+  "auth": node("--all --host --key= --no-browser --no-host --node=", { "login": node("--key= --no-browser --no-host --node="), "status": node(), "logout": node("--all --host") }),
   "web": node("--force --key= --no-browser --no-restart --version=", { "login": node(), "logout": node(), "install": node(), "uninstall": node(), "status": node() }),
   "tui": node("--force --monitor", { "install": node(), "status": node(), "uninstall": node() }),
   "init": node("-f --broker-port= --force --host= --pairing-port= --web-local-name= --web-port="),
