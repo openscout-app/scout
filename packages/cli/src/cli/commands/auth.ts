@@ -36,6 +36,7 @@ import { ScoutCliError } from "../errors.ts";
 
 export const CLI_DEVICE_CODE_PATH = "/v1/cli/device/code";
 export const CLI_DEVICE_TOKEN_PATH = "/v1/cli/device/token";
+export const CLI_DEVICE_HOST_PATH = "/v1/cli/device/host";
 const DEFAULT_INTERVAL_SECONDS = 5;
 const DEFAULT_EXPIRES_SECONDS = 600;
 const SLOW_DOWN_STEP_SECONDS = 5;
@@ -383,7 +384,7 @@ export async function runAuthLogin(
     () => [
       `Signed in${who}${named}. Key saved in ${signedIn.where}.`,
       ...(signedIn.host
-        ? [`Host registered as node "${signedIn.host.node}" (${signedIn.host.relayUrl}); credential saved in ${signedIn.host.where}.`]
+        ? [`Host registered as node "${signedIn.host.node}". Credential saved in ${signedIn.host.where}.`]
         : []),
       ...(next ? [`Next: ${next}`] : []),
     ].join("\n"),
@@ -720,7 +721,7 @@ async function runAuthStatus(context: ScoutCommandContext, deps: ScoutAuthDeps):
     const who = value.login ? ` as ${value.login}` : "";
     const key = value.label ? ` (key "${value.label}")` : "";
     const hostLine = value.fleet.connected
-      ? `Host fleet identity: connected as node "${value.fleet.node}" (${value.fleet.relayUrl}).`
+      ? `Host fleet identity: registered as node "${value.fleet.node}".`
       : null;
     const withHost = (baseText: string) => (hostLine ? `${baseText}\n${hostLine}` : baseText);
     switch (value.state) {
@@ -736,6 +737,25 @@ async function runAuthStatus(context: ScoutCommandContext, deps: ScoutAuthDeps):
         return withHost(`Couldn't check the key with ${value.host}: ${value.detail}.\nKey saved in ${value.keyWhere}.`);
     }
   });
+}
+
+async function revokeHostCredentialAtAuthHost(
+  baseUrl: string,
+  token: string,
+  fetchImpl: ScoutFetch,
+): Promise<"revoked" | "not_found" | "failed"> {
+  try {
+    const response = await fetchImpl(`${baseUrl.replace(/\/+$/, "")}${CLI_DEVICE_HOST_PATH}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (response.ok) return "revoked";
+    if (response.status === 404) return "not_found";
+    return "failed";
+  } catch {
+    return "failed";
+  }
 }
 
 export async function runAuthLogout(
@@ -768,12 +788,19 @@ export async function runAuthLogout(
 
   if (logoutAll || logoutHostOnly) {
     if (existingSecret && existingSecret.startsWith(HOST_CREDENTIAL_PREFIX)) {
-      const relayUrl = existingConfig?.relayUrl ?? DEFAULT_OPENSCOUT_MESH_RELAY_URL;
-      const revoked = await revokeMeshBridgeCredential(
-        relayUrl,
-        existingSecret,
-        (deps.fetchImpl ?? fetch) as typeof fetch,
-      ).catch(() => false);
+      const authHost = distBaseUrl(context.env);
+      const fetchImpl = deps.fetchImpl ?? fetch;
+      const consoleResult = await revokeHostCredentialAtAuthHost(authHost, existingSecret, fetchImpl);
+      let revoked = consoleResult === "revoked";
+      if (consoleResult === "not_found") {
+        // Fallback for pre-upgrade gateways that only expose the legacy bridge revoke route.
+        const relayUrl = existingConfig?.relayUrl ?? DEFAULT_OPENSCOUT_MESH_RELAY_URL;
+        revoked = await revokeMeshBridgeCredential(
+          relayUrl,
+          existingSecret,
+          fetchImpl as typeof fetch,
+        ).catch(() => false);
+      }
       await hostStore.remove();
       if (existingConfig) {
         const cfgPath = meshBridgeConfigPath(supportDir);
@@ -783,7 +810,7 @@ export async function runAuthLogout(
       lines.push(
         revoked
           ? `Host fleet credential removed and revoked for node "${existingConfig?.node ?? "default"}".`
-          : `Host fleet credential removed locally (could not reach ${relayUrl} to revoke remotely).`,
+          : `Host fleet credential removed locally (could not reach ${authHost} to revoke remotely).`,
       );
     } else if (logoutHostOnly) {
       lines.push("No saved host fleet credential.");
