@@ -1,5 +1,5 @@
 import { TRUSTED_PEER_PQ_KEY_METADATA, trustedPeerPqSigningKey } from "./mesh-peer-auth.js";
-import { postQuantumStatus } from "./post-quantum-policy.js";
+import { postQuantumStatusWithPairing } from "./post-quantum-refusal-log.js";
 import { onLifecycle, lifecycleTail, lifecycleErrors } from "./lifecycle/index.js";
 import { claudeAdapter } from "./lifecycle/adapters/claude.js";
 import { antigravityAdapter } from "./lifecycle/adapters/antigravity.js";
@@ -1979,7 +1979,7 @@ export function createBrokerHttpRouter(
     }
     // Scout 0.7.2: say per peer whether its ML-DSA-65 key is on file, and
     // which peers were refused for being classical-only, with the upgrade.
-    const postQuantum = postQuantumStatus();
+    const postQuantum = postQuantumStatusWithPairing();
     json(response, 200, {
       peers: meshTrust.peers.listTrustedPeers().map((peer) => ({
         ...peer,

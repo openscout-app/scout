@@ -200,7 +200,9 @@ export class SecureTransport {
    * close code and reason.
    */
   private refuseClassicalPeer(error: PeerNotPostQuantumError): void {
-    recordPostQuantumRefusal(error);
+    // Pairing runs outside the runtime: keep the refusal where the runtime's
+    // status (scout doctor, scout hosts) reads it too.
+    persistPostQuantumRefusal(recordPostQuantumRefusal(error));
     try {
       this.socket.send(JSON.stringify({ phase: "error", code: error.code, message: error.message }));
     } catch {

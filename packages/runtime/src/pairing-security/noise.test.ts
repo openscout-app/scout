@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { POST_QUANTUM_REFUSALS_FILE, postQuantumStatusWithPairing, readPersistedPostQuantumRefusals } from "../post-quantum-refusal-log.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -265,6 +266,13 @@ describe("SecureTransport hybrid PQ auto-negotiation", () => {
       // The initiator surfaces the responder's reason.
       expect(ctx.initErrors.map((error) => error.message)).toEqual([ctx.respErrors[0]!.message]);
       expect(listPostQuantumRefusals()[0]).toMatchObject({ channel: "pairing" });
+      // The pairing bridge is its own process: the refusal is also kept where
+      // the runtime's status (scout doctor, scout hosts) reads it.
+      const pairingHome = process.env.OPENSCOUT_PAIRING_HOME!;
+      expect(readPersistedPostQuantumRefusals(pairingHome)[0]).toMatchObject({ code: "peer_not_post_quantum", channel: "pairing" });
+      expect(statSync(join(pairingHome, POST_QUANTUM_REFUSALS_FILE)).mode & 0o777).toBe(0o600);
+      resetPostQuantumState();
+      expect(postQuantumStatusWithPairing({}, pairingHome).refusals).toMatchObject([{ channel: "pairing", count: 1 }]);
     }
     resetPostQuantumState();
   });
