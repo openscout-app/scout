@@ -1,5 +1,9 @@
+import { testNodeIdentity } from "./test-helpers/pq-node-identity.js";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { spawn } from "node:child_process";
+import { connect as tlsConnect } from "node:tls";
+import { createPinnedHttpsClient } from "./mesh-pinned-https-client.js";
+import { meshTlsEcdhCurve, meshTlsMinVersion } from "./post-quantum-policy.js";
 import { createPrivateKey, createPublicKey } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -21,8 +25,10 @@ import { buildMeshMdnsTxt } from "./mesh-mdns-service.js";
 import { loadOrCreateTlsIdentity, nodeTlsIdentityPath } from "./node-tls-identity.js";
 import {
   PEER_AUTH_HEADERS,
+  PEER_AUTH_PQ_HEADERS,
   PeerNonceCache,
   signPeerRequest,
+  signPeerRequestHybrid,
 } from "./mesh-peer-auth.js";
 import {
   loadOrCreateNodeIdentity,
@@ -470,10 +476,10 @@ function httpsGetViaOpenssl(port: number, path: string, tlsFlag: "-tls1_3" | "-t
 describe("remote request under force enforce", () => {
   test("unsigned remote denied; signed enrolled peer accepted", async () => {
     const destination = testIdentity();
-    const peer = testIdentity();
+    const peer = testNodeIdentity();
     const destinationKeyId = nodeKeyId(destination.publicKey);
     const peerKeyId = nodeKeyId(peer.publicKey);
-    const peers = new Map([[peerKeyId, { publicKey: peer.publicKey, tier: "observe" as const }]]);
+    const peers = new Map([[peerKeyId, { publicKey: peer.publicKey, pqPublicKey: peer.pqSigning!.publicKey, tier: "observe" as const }]]);
     const nonceClaim = new PeerNonceCache();
     const bootedAt = Date.now() - 60_000;
 
@@ -496,7 +502,7 @@ describe("remote request under force enforce", () => {
       logger: { warn: () => undefined },
     }).action).toBe("deny");
 
-    const signed = signPeerRequest(peer, {
+    const signed = signPeerRequestHybrid(peer, {
       method: "GET",
       path: "/v1/mesh/nodes",
       destinationKeyId,
@@ -511,6 +517,8 @@ describe("remote request under force enforce", () => {
         ts: signed[PEER_AUTH_HEADERS.ts],
         nonce: signed[PEER_AUTH_HEADERS.nonce],
         signature: signed[PEER_AUTH_HEADERS.signature],
+        pqSignature: signed[PEER_AUTH_PQ_HEADERS.pqSignature],
+        signatureAlgorithm: signed[PEER_AUTH_PQ_HEADERS.signatureAlgorithm],
       },
       destinationKeyId,
       bootedAt,
@@ -644,5 +652,87 @@ describe("mesh bind address changes", () => {
     expect(controller.getState().tlsAddresses).toEqual(["127.0.0.1", "::1"]);
 
     await controller.stop();
+  });
+});
+
+/**
+ * Scout 0.7.2: mesh TLS accepts only the hybrid X25519MLKEM768 key exchange.
+ * The probes run in Bun's own TLS stack, which is what peers use.
+ */
+describe("mesh TLS is post-quantum only", () => {
+  function pqController(port: number, support: string, env: Record<string, string>) {
+    const keyId = nodeKeyId(loadOrCreateNodeIdentity(support).publicKey);
+    return createMeshBindController({
+      port,
+      keyId,
+      supportDirectory: support,
+      loopbackBrokerUrl: `http://127.0.0.1:${port}`,
+      resolveTlsAddresses: () => ["127.0.0.1"],
+      loadTlsIdentity: () => loadOrCreateTlsIdentity(support, { nodeKeyId: keyId }),
+      env: { OPENSCOUT_MDNS_ENABLED: "0", ...env },
+      addressPollMs: 0,
+      handleHttp: (_req, res) => {
+        res.writeHead(200);
+        res.end("ok");
+      },
+    });
+  }
+
+  /** Completes a TLS handshake offering only `ecdhCurve`; resolves the outcome. */
+  function handshake(port: number, ecdhCurve?: string): Promise<"ok" | string> {
+    return new Promise((resolve) => {
+      const socket = tlsConnect({
+        host: "127.0.0.1",
+        port,
+        rejectUnauthorized: false,
+        ...(ecdhCurve ? { ecdhCurve } : {}),
+      }, () => {
+        socket.end();
+        resolve("ok");
+      });
+      socket.on("error", (error) => resolve(String((error as NodeJS.ErrnoException).code ?? error.message)));
+    });
+  }
+
+  test("a classical-only client is refused; a default Bun client and the pinned client succeed", async () => {
+    const support = tempSupportDir();
+    const port = await freePort();
+    const controller = pqController(port, support, {});
+    try {
+      const state = await controller.start("mesh");
+      expect(await handshake(port, "X25519")).not.toBe("ok");
+      expect(await handshake(port, "P-256")).not.toBe("ok");
+      expect(await handshake(port)).toBe("ok");
+      expect(await handshake(port, "X25519MLKEM768")).toBe("ok");
+
+      const pinned = createPinnedHttpsClient({ connectTimeoutMs: 2_000 });
+      try {
+        const response = await pinned.fetch(`https://127.0.0.1:${port}/health`, { spkiFingerprint: state.tlsSpkiFingerprint! }, {});
+        expect(response.status).toBe(200);
+      } finally {
+        pinned.close();
+      }
+    } finally {
+      await controller.stop();
+    }
+  });
+
+  test("the emergency switch lets a classical client in again", async () => {
+    const support = tempSupportDir();
+    const port = await freePort();
+    const controller = pqController(port, support, { OPENSCOUT_ALLOW_CLASSICAL_CRYPTO: "1" });
+    try {
+      await controller.start("mesh");
+      expect(await handshake(port, "X25519")).toBe("ok");
+    } finally {
+      await controller.stop();
+    }
+  });
+
+  test("the policy pins the group, and TLS 1.2 needs the emergency switch too", () => {
+    expect(meshTlsEcdhCurve({})).toBe("X25519MLKEM768");
+    expect(meshTlsMinVersion({ OPENSCOUT_MESH_TLS_ALLOW_TLS12: "1" })).toBe("TLSv1.3");
+    expect(meshTlsEcdhCurve({ OPENSCOUT_ALLOW_CLASSICAL_CRYPTO: "1" })).toBe("X25519MLKEM768:X25519:P-256:P-384");
+    expect(meshTlsMinVersion({ OPENSCOUT_ALLOW_CLASSICAL_CRYPTO: "1", OPENSCOUT_MESH_TLS_ALLOW_TLS12: "1" })).toBe("TLSv1.2");
   });
 });

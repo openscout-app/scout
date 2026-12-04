@@ -11,6 +11,32 @@ import {
   type NodeSignatureAlgorithm,
 } from "./node-identity-wire.js";
 import type { AccessDelegation } from "./mesh-access.js";
+import { allowClassical, peerNotPostQuantumMessage } from "./post-quantum-policy.js";
+
+/**
+ * Reason prefix when an enrolled peer signs with ML-DSA-65 but this machine
+ * has no ML-DSA-65 key on file for it yet (enrolled before 0.7.2). The key is
+ * learned from the peer's verified signed node card on the next contact, or
+ * by enrolling again.
+ */
+export const PEER_PQ_KEY_UNKNOWN = "peer_pq_key_unknown";
+
+/** Where a trusted peer's ML-DSA-65 public key is kept in its record metadata. */
+export const TRUSTED_PEER_PQ_KEY_METADATA = "pqSigningPublicKey";
+
+export function trustedPeerPqSigningKey(metadata: Record<string, unknown> | undefined | null): string | undefined {
+  const value = metadata?.[TRUSTED_PEER_PQ_KEY_METADATA];
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+/** Record metadata that carries a verified card's ML-DSA-65 key, or nothing. */
+export function trustedPeerPqMetadataFromCard(
+  card: { pqSigning?: { algorithm: string; publicKey: string } },
+  metadata?: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  if (!card.pqSigning || card.pqSigning.algorithm !== "ml-dsa-65") return metadata;
+  return { ...(metadata ?? {}), [TRUSTED_PEER_PQ_KEY_METADATA]: card.pqSigning.publicKey };
+}
 
 /**
  * Mesh trust cone (docs/proposals/mesh-trust-cone.md section 4): every
@@ -48,7 +74,7 @@ export type PeerAuthPrincipal = {
 };
 
 export type PeerAuthLookup = (keyId: string) =>
-  | { publicKey: string; tier: MeshPeerTier; pqPublicKey?: string }
+  | { publicKey: string; tier: MeshPeerTier; pqPublicKey?: string; label?: string }
   | undefined;
 
 /** Durable-or-memory atomic nonce claim (SQLite in the broker, map in tests). */
@@ -240,7 +266,12 @@ export type VerifyPeerRequestInput = {
   bootedAt: number;
   now?: number;
   maxSkewMs?: number;
-  /** When true, reject requests that do not verify a hybrid ML-DSA-65 co-signature. */
+  /**
+   * Reject requests that do not verify a hybrid ML-DSA-65 co-signature.
+   * Defaults to true from Scout 0.7.2 (false only under the logged emergency
+   * switch OPENSCOUT_ALLOW_CLASSICAL_CRYPTO=1). Guest and scoped-device
+   * requests pass false: those clients sign with Ed25519 only today.
+   */
   requirePostQuantum?: boolean;
 };
 
@@ -284,12 +315,25 @@ function verifySignedPeerRequest(input: VerifyPeerRequestInput, buildPayload: ty
     return { ok: false, reason: "invalid signature" };
   }
   let verifiedAlgorithm: NodeSignatureAlgorithm = "ed25519";
-  if (enrolled.pqPublicKey || input.requirePostQuantum) {
-    if (!enrolled.pqPublicKey) {
-      return { ok: false, reason: "peer has no enrolled ML-DSA-65 public key" };
-    }
+  const requirePostQuantum = input.requirePostQuantum ?? !allowClassical("mesh-signature");
+  if (enrolled.pqPublicKey || requirePostQuantum) {
+    const peerName = enrolled.label ? `${enrolled.label} (${peer.slice(0, 12)})` : `peer ${peer.slice(0, 12)}`;
     if (!pqSignature) {
-      return { ok: false, reason: "missing post-quantum signature" };
+      return {
+        ok: false,
+        reason: peerNotPostQuantumMessage({
+          channel: "mesh-signature",
+          peer: peerName,
+          reason: "it signed this request with Ed25519 only",
+        }),
+      };
+    }
+    if (!enrolled.pqPublicKey) {
+      return {
+        ok: false,
+        reason: `${PEER_PQ_KEY_UNKNOWN}: this machine has no ML-DSA-65 key on file for ${peerName} yet; `
+          + "it is learned from that peer's signed node card on the next contact, or enroll it again (scout mesh enroll)",
+      };
     }
     if (signatureAlgorithm && signatureAlgorithm !== "ed25519+ml-dsa-65") {
       return { ok: false, reason: `unsupported signature algorithm ${signatureAlgorithm}` };
@@ -357,7 +401,9 @@ export function signScopedPeerRequest(identity: NodeIdentity, input: Parameters<
 export function verifyScopedPeerRequest(input: VerifyPeerRequestInput & {
   delegation: AccessDelegation;
 }): VerifyPeerRequestResult {
-  return verifySignedPeerRequest(input, (components) => scopedPeerRequestSigningPayload({
+  // Scoped devices sign with Ed25519 only today; Scout 0.7.2 does not make
+  // them post-quantum (see post-quantum-policy.ts).
+  return verifySignedPeerRequest({ ...input, requirePostQuantum: input.requirePostQuantum ?? false }, (components) => scopedPeerRequestSigningPayload({
     ...components, ...scopedContext(input.delegation),
   }));
 }

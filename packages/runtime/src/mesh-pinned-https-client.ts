@@ -3,6 +3,7 @@ import type { Socket } from "node:net";
 import { connect as tlsConnect, type ConnectionOptions, type TLSSocket } from "node:tls";
 
 import { tlsSpkiFingerprintFromCertificateDer } from "./node-tls-wire.js";
+import { meshTlsEcdhCurve, meshTlsMinVersion } from "./post-quantum-policy.js";
 
 /**
  * Mesh trust cone P1.5 §11.4: the client-side pinned TLS path for peer calls.
@@ -245,7 +246,7 @@ export function createPinnedHttpsClient(deps: PinnedHttpsClientDeps = {}): Pinne
       Bun.connect({
         hostname: host,
         port,
-        tls: { rejectUnauthorized: false },
+        tls: { rejectUnauthorized: false, ecdhCurve: meshTlsEcdhCurve() } as Bun.TLSOptions,
         socket: {
           open: (opened) => { socket = opened; if (settled) opened.terminate(); },
           data: () => {},
@@ -324,7 +325,10 @@ export function createPinnedHttpsClient(deps: PinnedHttpsClientDeps = {}): Pinne
           // pinned key. Hostname verification stays off (§11.4).
           ca: anchor,
           checkServerIdentity: () => undefined,
-        },
+          // Hybrid ML-KEM-768 key exchange only (post-quantum-policy.ts).
+          // Bun's fetch honours ecdhCurve; its types do not list it yet.
+          ecdhCurve: meshTlsEcdhCurve(),
+        } as BunFetchRequestInit["tls"],
       } satisfies BunFetchRequestInit);
     } catch (error) {
       dropSessions(origin);
@@ -367,12 +371,12 @@ export function createPinnedHttpsClient(deps: PinnedHttpsClientDeps = {}): Pinne
       options: ConnectionOptions,
       callback: (error: Error | null, socket?: Socket) => void,
     ): void => {
-      const minVersion = process.env.OPENSCOUT_MESH_TLS_ALLOW_TLS12 === "1" ? "TLSv1.2" : "TLSv1.3";
       const socket = tlsConnect({
         ...options,
         servername: undefined,
         rejectUnauthorized: false,
-        minVersion,
+        minVersion: meshTlsMinVersion(),
+        ecdhCurve: meshTlsEcdhCurve(),
         ALPNProtocols: ["http/1.1"],
       });
       let finished = false;
@@ -440,6 +444,10 @@ export function createPinnedHttpsClient(deps: PinnedHttpsClientDeps = {}): Pinne
           headers: outgoing,
           agent: transport.agent,
           rejectUnauthorized: transport.rejectUnauthorized ?? false,
+          // Ignored when `agent` supplies the socket (the pinned connector sets
+          // its own); applies to the unpinned card probe.
+          minVersion: meshTlsMinVersion(),
+          ecdhCurve: meshTlsEcdhCurve(),
           // https.request never follows redirects, which is what §11.4 wants:
           // a redirect must not move a pinned, keyId-bound request elsewhere.
         },
@@ -555,7 +563,7 @@ export function createPinnedHttpsClient(deps: PinnedHttpsClientDeps = {}): Pinne
         return await fetch(parsed, {
           ...probeInit,
           signal: AbortSignal.any([timeout.signal, ...(init.signal ? [init.signal] : [])]),
-          tls: { rejectUnauthorized: false, checkServerIdentity: () => undefined },
+          tls: { rejectUnauthorized: false, checkServerIdentity: () => undefined, ecdhCurve: meshTlsEcdhCurve() } as BunFetchRequestInit["tls"],
         } satisfies BunFetchRequestInit);
       } catch (error) {
         if (init.signal?.aborted) throw init.signal.reason;

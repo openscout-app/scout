@@ -131,6 +131,12 @@ struct PeerProofHeaders {
     nonce: String,
     #[serde(rename = "x-openscout-signature")]
     signature: String,
+    /// Hybrid ML-DSA-65 co-signature. Scout 0.7.2+ brokers refuse requests
+    /// without it, so it must cross the local hop with the Ed25519 proof.
+    #[serde(rename = "x-openscout-signature-pq", default, skip_serializing_if = "Option::is_none")]
+    pq_signature: Option<String>,
+    #[serde(rename = "x-openscout-signature-alg", default, skip_serializing_if = "Option::is_none")]
+    signature_algorithm: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -313,16 +319,22 @@ fn broker_request(
         broker_url.trim_end_matches('/'),
         request.route.broker_path()
     );
-    client
+    let mut builder = client
         .post(url)
         .header("content-type", "application/json")
         .header("accept", "application/json")
         .header("x-openscout-peer", request.headers.peer)
         .header("x-openscout-ts", request.headers.ts)
         .header("x-openscout-nonce", request.headers.nonce)
-        .header("x-openscout-signature", request.headers.signature)
-        // Do not parse/re-serialize: the Scout signature covers these bytes.
-        .body(request.body)
+        .header("x-openscout-signature", request.headers.signature);
+    if let Some(pq_signature) = request.headers.pq_signature {
+        builder = builder.header("x-openscout-signature-pq", pq_signature);
+    }
+    if let Some(algorithm) = request.headers.signature_algorithm {
+        builder = builder.header("x-openscout-signature-alg", algorithm);
+    }
+    // Do not parse/re-serialize: the Scout signature covers these bytes.
+    builder.body(request.body)
 }
 
 async fn post_to_broker(
@@ -447,6 +459,20 @@ mod tests {
             assert_eq!(built.headers()["x-openscout-peer"], "peer-key");
             assert_eq!(built.headers().len(), 6);
         }
+    }
+
+    #[test]
+    fn forwards_the_hybrid_post_quantum_proof() {
+        let mut value = frame();
+        value["headers"]["x-openscout-signature-pq"] = "pq-signature".into();
+        value["headers"]["x-openscout-signature-alg"] = "ed25519+ml-dsa-65".into();
+        let request: BridgeRequest = serde_json::from_value(value).unwrap();
+        let built = broker_request(&broker_client().unwrap(), "http://127.0.0.1:43110/", request)
+            .build()
+            .unwrap();
+        assert_eq!(built.headers()["x-openscout-signature-pq"], "pq-signature");
+        assert_eq!(built.headers()["x-openscout-signature-alg"], "ed25519+ml-dsa-65");
+        assert_eq!(built.headers().len(), 8);
     }
 
     #[test]

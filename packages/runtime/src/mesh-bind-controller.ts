@@ -9,6 +9,7 @@
  * `hasNonLoopbackListener` (§11.6).
  */
 
+import { meshTlsEcdhCurve, meshTlsMinVersion } from "./post-quantum-policy.js";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
@@ -249,15 +250,16 @@ export function createMeshBindController(deps: MeshBindControllerDeps): MeshBind
     const opened: LiveTlsListener[] = [];
     try {
       for (const address of addresses) {
-        // Mesh TLS listeners serve EC P-256 certificates and default to TLS 1.3
-        // so peers cannot be downgraded to classical TLS 1.2 key exchange.
-        // Set OPENSCOUT_MESH_TLS_ALLOW_TLS12=1 only for legacy peer interop.
-        const minVersion = env.OPENSCOUT_MESH_TLS_ALLOW_TLS12 === "1" ? "TLSv1.2" : "TLSv1.3";
+        // Mesh TLS listeners serve EC P-256 certificates over TLS 1.3 and
+        // accept only the hybrid X25519MLKEM768 key exchange, so a classical
+        // peer cannot complete the handshake. OPENSCOUT_ALLOW_CLASSICAL_CRYPTO=1
+        // is the logged emergency switch (see post-quantum-policy.ts).
         const server = createHttpsServer(
           {
             key: privateKeyPem,
             cert: identity.certificatePem,
-            minVersion,
+            minVersion: meshTlsMinVersion(env),
+            ecdhCurve: meshTlsEcdhCurve(env),
           },
           deps.handleHttp,
         );

@@ -13,7 +13,8 @@ import {
   verifyPeerRequest,
   type PeerAuthLookup,
 } from "./mesh-peer-auth.js";
-import { loadOrCreateNodeIdentity, nodeKeyId } from "./node-identity.js";
+import { loadOrCreateNodeIdentity, nodeKeyId, type NodeIdentity } from "./node-identity.js";
+import { ALLOW_CLASSICAL_CRYPTO_ENV, resetPostQuantumState } from "./post-quantum-policy.js";
 
 function freshIdentity() {
   return loadOrCreateNodeIdentity(mkdtempSync(join(tmpdir(), "openscout-peer-auth-test-")));
@@ -21,8 +22,8 @@ function freshIdentity() {
 
 const DEST = "a".repeat(64);
 
-function lookupFor(publicKey: string, tier: "observe" | "control" = "observe"): PeerAuthLookup {
-  return () => ({ publicKey, tier });
+function lookupFor(identity: NodeIdentity, tier: "observe" | "control" = "observe"): PeerAuthLookup {
+  return () => ({ publicKey: identity.publicKey, pqPublicKey: identity.pqSigning!.publicKey, tier });
 }
 
 function headerValues(headers: Record<string, string>) {
@@ -39,7 +40,7 @@ function headerValues(headers: Record<string, string>) {
 describe("peer request signing", () => {
   test("round-trips a signed request", () => {
     const identity = freshIdentity();
-    const headers = signPeerRequest(identity, {
+    const headers = signPeerRequestHybrid(identity, {
       method: "post",
       path: "/v1/messages?limit=10",
       body: '{"hello":"mesh"}',
@@ -51,19 +52,19 @@ describe("peer request signing", () => {
       body: '{"hello":"mesh"}',
       headers: headerValues(headers),
       destinationKeyId: DEST,
-      lookupPeer: lookupFor(identity.publicKey, "control"),
+      lookupPeer: lookupFor(identity, "control"),
       nonceClaim: new PeerNonceCache(),
       bootedAt: Date.now() - 60_000,
     });
     expect(result).toEqual({
       ok: true,
-      principal: { keyId: nodeKeyId(identity.publicKey), tier: "control" },
+      principal: { keyId: nodeKeyId(identity.publicKey), tier: "control", algorithm: "ed25519+ml-dsa-65" },
     });
   });
 
   test("rejects missing headers, unknown peers, tampered bodies, wrong destination", () => {
     const identity = freshIdentity();
-    const headers = signPeerRequest(identity, {
+    const headers = signPeerRequestHybrid(identity, {
       method: "POST",
       path: "/v1/messages",
       body: "abc",
@@ -75,7 +76,7 @@ describe("peer request signing", () => {
       body: "abc",
       headers: headerValues(headers),
       destinationKeyId: DEST,
-      lookupPeer: lookupFor(identity.publicKey),
+      lookupPeer: lookupFor(identity),
       nonceClaim: new PeerNonceCache(),
       bootedAt: Date.now() - 60_000,
     };
@@ -101,7 +102,7 @@ describe("peer request signing", () => {
   test("rejects replayed nonces and stale or pre-boot timestamps", () => {
     const identity = freshIdentity();
     const now = Date.now();
-    const headers = signPeerRequest(identity, {
+    const headers = signPeerRequestHybrid(identity, {
       method: "GET",
       path: "/v1/sessions",
       destinationKeyId: DEST,
@@ -113,7 +114,7 @@ describe("peer request signing", () => {
       path: "/v1/sessions",
       headers: headerValues(headers),
       destinationKeyId: DEST,
-      lookupPeer: lookupFor(identity.publicKey),
+      lookupPeer: lookupFor(identity),
       nonceClaim: cache,
       bootedAt: now - 60_000,
       now,
@@ -124,7 +125,7 @@ describe("peer request signing", () => {
     expect(replay.ok).toBe(false);
     if (!replay.ok) expect(replay.reason).toMatch(/replay/);
 
-    const stale = signPeerRequest(identity, {
+    const stale = signPeerRequestHybrid(identity, {
       method: "GET",
       path: "/v1/sessions",
       destinationKeyId: DEST,
@@ -132,7 +133,7 @@ describe("peer request signing", () => {
     });
     expect(verifyPeerRequest({ ...base, headers: headerValues(stale) }).ok).toBe(false);
 
-    const preBoot = signPeerRequest(identity, {
+    const preBoot = signPeerRequestHybrid(identity, {
       method: "GET",
       path: "/v1/sessions",
       destinationKeyId: DEST,
@@ -160,7 +161,7 @@ describe("peer request signing", () => {
 
   test("query string is part of the signature", () => {
     const identity = freshIdentity();
-    const headers = signPeerRequest(identity, {
+    const headers = signPeerRequestHybrid(identity, {
       method: "GET",
       path: "/v1/messages?limit=10",
       destinationKeyId: DEST,
@@ -170,7 +171,7 @@ describe("peer request signing", () => {
       path: "/v1/messages?limit=9999",
       headers: headerValues(headers),
       destinationKeyId: DEST,
-      lookupPeer: lookupFor(identity.publicKey),
+      lookupPeer: lookupFor(identity),
       nonceClaim: new PeerNonceCache(),
       bootedAt: Date.now() - 60_000,
     });
@@ -224,7 +225,7 @@ describe("peer request signing", () => {
       bootedAt: Date.now() - 60_000,
     });
     expect(missingPq.ok).toBe(false);
-    if (!missingPq.ok) expect(missingPq.reason).toMatch(/missing post-quantum signature/);
+    if (!missingPq.ok) expect(missingPq.reason).toMatch(/^peer_not_post_quantum: .*Ed25519 only.*scout update/);
 
     // Tampered PQ signature fails even if Ed25519 signature is valid
     const badPq = verifyPeerRequest({
@@ -239,5 +240,52 @@ describe("peer request signing", () => {
     });
     expect(badPq.ok).toBe(false);
     if (!badPq.ok) expect(badPq.reason).toMatch(/invalid post-quantum signature/);
+  });
+
+  describe("Scout 0.7.2 post-quantum policy", () => {
+    const classicalRequest = (identity: NodeIdentity, lookup: PeerAuthLookup) => {
+      const headers = signPeerRequest(identity, { method: "GET", path: "/v1/node", destinationKeyId: DEST });
+      return verifyPeerRequest({
+        method: "GET", path: "/v1/node", headers: headerValues(headers), destinationKeyId: DEST,
+        lookupPeer: lookup, nonceClaim: new PeerNonceCache(), bootedAt: Date.now() - 60_000,
+      });
+    };
+
+    test("an Ed25519-only request from a peer enrolled before 0.7.2 is refused with the upgrade", () => {
+      const identity = freshIdentity();
+      const result = classicalRequest(identity, () => ({ publicKey: identity.publicKey, tier: "control", label: "old-mac" }));
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.reason).toStartWith("peer_not_post_quantum: old-mac (");
+        expect(result.reason).toContain("Scout 0.7.2 or newer: run `scout update` on that machine");
+      }
+    });
+
+    test("a hybrid request from a peer whose ML-DSA-65 key is not on file yet names the gap", () => {
+      const identity = freshIdentity();
+      const headers = signPeerRequestHybrid(identity, { method: "GET", path: "/v1/node", destinationKeyId: DEST });
+      const result = verifyPeerRequest({
+        method: "GET", path: "/v1/node", headers: headerValues(headers), destinationKeyId: DEST,
+        lookupPeer: () => ({ publicKey: identity.publicKey, tier: "control" }),
+        nonceClaim: new PeerNonceCache(), bootedAt: Date.now() - 60_000,
+      });
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.reason).toStartWith("peer_pq_key_unknown:");
+    });
+
+    test("the emergency switch accepts Ed25519-only requests again", () => {
+      const previous = process.env[ALLOW_CLASSICAL_CRYPTO_ENV];
+      process.env[ALLOW_CLASSICAL_CRYPTO_ENV] = "1";
+      try {
+        resetPostQuantumState();
+        const identity = freshIdentity();
+        const result = classicalRequest(identity, () => ({ publicKey: identity.publicKey, tier: "observe" }));
+        expect(result).toEqual({ ok: true, principal: { keyId: nodeKeyId(identity.publicKey), tier: "observe" } });
+      } finally {
+        if (previous === undefined) delete process.env[ALLOW_CLASSICAL_CRYPTO_ENV];
+        else process.env[ALLOW_CLASSICAL_CRYPTO_ENV] = previous;
+        resetPostQuantumState();
+      }
+    });
   });
 });

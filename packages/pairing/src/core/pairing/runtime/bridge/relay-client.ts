@@ -283,6 +283,9 @@ export function connectToRelay(
       send: (data) => {
         sendRelayMessage(clientId, data);
       },
+      close: (code, reason) => {
+        sendRelayClose(clientId, code, reason);
+      },
     };
 
     const transport = new SecureTransport(

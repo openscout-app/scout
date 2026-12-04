@@ -27,7 +27,8 @@ import {
 } from "../broker/service.ts";
 import {
   listMeshEnrollmentSessions,
-  listMeshTrustedPeers,
+  readMeshTrustedPeers,
+  type MeshPostQuantumStatus,
   readMeshNodeTrust,
 } from "./trust-service.ts";
 
@@ -66,7 +67,14 @@ export type MeshTrustSection = {
   peerCount: number;
   pendingEnrollments: number;
   fingerprintMismatches?: MeshPeerFingerprintMismatch[];
+  /** Scout 0.7.2 post-quantum posture; null when the runtime does not report it. */
+  postQuantum?: MeshTrustPostQuantum | null;
   error: string | null;
+};
+
+export type MeshTrustPostQuantum = MeshPostQuantumStatus & {
+  /** Active peers with no ML-DSA-65 key on file (enrolled before 0.7.2). */
+  peersWithoutPqKey: string[];
 };
 
 export type MeshDoctorReport = MeshStatusReport & {
@@ -453,6 +461,35 @@ export function computeMeshWarnings(
     );
   }
 
+  warnings.push(...postQuantumWarnings(trust?.postQuantum));
+
+  return warnings;
+}
+
+/**
+ * Scout 0.7.2 post-quantum warnings: the emergency switch, each refused
+ * classical-only peer with its upgrade, and peers whose ML-DSA-65 key this
+ * machine has not seen yet.
+ */
+export function postQuantumWarnings(postQuantum: MeshTrustPostQuantum | null | undefined): string[] {
+  if (!postQuantum) return [];
+  const warnings: string[] = [];
+  if (!postQuantum.strict) {
+    warnings.push(
+      `Post-quantum enforcement is OFF (${postQuantum.classicalAllowedBy ?? "classical crypto allowed"}). ` +
+      `Classical-only peers are accepted. Unset it once every peer runs Scout ${postQuantum.minimumPeerVersion} or newer.`,
+    );
+  }
+  for (const refusal of postQuantum.refusals) {
+    warnings.push(`${refusal.message} (refused ${refusal.count}x on ${refusal.channel})`);
+  }
+  if (postQuantum.peersWithoutPqKey.length > 0) {
+    warnings.push(
+      `No ML-DSA-65 key on file yet for ${postQuantum.peersWithoutPqKey.map((label) => `"${label}"`).join(", ")}: ` +
+      "requests from them are refused until this machine reads their signed card (it does on the next contact). " +
+      `If one runs Scout older than ${postQuantum.minimumPeerVersion}, run \`scout update\` on that machine.`,
+    );
+  }
   return warnings;
 }
 
@@ -477,11 +514,20 @@ async function loadMeshTrustSection(
     return unavailable("broker is not reachable");
   }
   try {
-    const [nodeTrust, peers, sessions] = await Promise.all([
+    const [nodeTrust, listing, sessions] = await Promise.all([
       readMeshNodeTrust(brokerUrl),
-      listMeshTrustedPeers(brokerUrl),
+      readMeshTrustedPeers(brokerUrl),
       listMeshEnrollmentSessions(brokerUrl),
     ]);
+    const peers = listing.peers;
+    const postQuantum: MeshTrustPostQuantum | null = listing.postQuantum
+      ? {
+        ...listing.postQuantum,
+        peersWithoutPqKey: peers
+          .filter((peer) => !peer.revokedAt && peer.postQuantum === false)
+          .map((peer) => peer.label),
+      }
+      : null;
     const presentedCards = await probeRemoteNodeCards(peers, remoteNodes);
     const fingerprintMismatches = detectMeshPeerFingerprintMismatches({
       trustedPeers: peers,
@@ -498,6 +544,7 @@ async function loadMeshTrustSection(
         (session) => session.state === "pending" || session.state === "ready",
       ).length,
       fingerprintMismatches,
+      postQuantum,
       error: null,
     };
   } catch (error) {

@@ -16,8 +16,14 @@
 //     { phase: "transport", payload: "<base64>" }
 
 import {
+  PeerNotPostQuantumError,
+  allowClassical,
+  recordPostQuantumRefusal,
+} from "../post-quantum-policy.js";
+import {
   NoiseHandshake,
   isHybridPattern,
+  noiseProtocolName,
   toClassicalPattern,
   toHybridPattern,
   MLKEM768_PUBLIC_KEY_BYTES,
@@ -44,7 +50,10 @@ const IKHFS_MIN_MSG0_BYTES = 32 + (MLKEM768_PUBLIC_KEY_BYTES + 16) + (32 + 16) +
 
 // Wire format (JSON envelopes; binary frames also accepted on receive)
 interface WireMessage {
-  phase: "handshake" | "transport";
+  phase: "handshake" | "transport" | "error";
+  /** Present on `error` frames: a refusal code and a message for the operator. */
+  code?: string;
+  message?: string;
   payload: string; // base64
   /** Optional handshake pattern hint sent on Msg 0 for hybrid PQ negotiation (XXhfs / IKhfs). */
   pattern?: HandshakePattern;
@@ -76,7 +85,16 @@ export interface SecureTransportReadyInfo {
 // Minimal WebSocket interface — works with both Bun.serve sockets and client WebSockets.
 export interface SocketLike {
   send(data: string | Uint8Array): void;
+  /** Optional: close the underlying socket (used to refuse a classical peer at once). */
+  close?(code: number, reason: string): void;
 }
+
+/** WebSocket close code sent to a peer refused for a classical-only handshake. */
+export const PAIRING_CLOSE_NOT_POST_QUANTUM = 4008;
+
+/** Upgrade advice for the phone or client on the other end of a pairing socket. */
+export const PAIRING_POST_QUANTUM_UPGRADE =
+  "update the Scout app on the phone (or the Scout client on that machine)";
 
 // ---------------------------------------------------------------------------
 // SecureTransport
@@ -119,10 +137,15 @@ export class SecureTransport {
     this.staticKey = staticKey;
     this.remoteStaticKey = options?.remoteStaticKey;
     this.trustOnComplete = options?.trustOnComplete ?? true;
-    this.requirePostQuantum = options?.requirePostQuantum ?? false;
+    // Scout 0.7.2+: classical XX/IK is refused unless the logged emergency
+    // switch OPENSCOUT_ALLOW_CLASSICAL_CRYPTO=1 is set.
+    this.requirePostQuantum = options?.requirePostQuantum ?? !allowClassical("pairing");
     this.skipTrustWrite = options?.skipTrustWrite ?? (() => false);
 
-    const pattern = options?.pattern ?? "XX";
+    const pattern = options?.pattern ?? "XXhfs";
+    if (role === "initiator" && this.requirePostQuantum && !isHybridPattern(pattern)) {
+      throw new Error(`SecureTransport: post-quantum handshake required, refusing to initiate classical ${pattern}`);
+    }
     this.configuredPattern = pattern;
     this.handshake = new NoiseHandshake(pattern, role, staticKey, options?.remoteStaticKey);
 
@@ -155,10 +178,38 @@ export class SecureTransport {
         this.handleHandshakeMessage(base64ToBytes(wire.payload), wire.pattern);
       } else if (wire.phase === "transport") {
         this.handleTransportMessage(base64ToBytes(wire.payload));
+      } else if (wire.phase === "error") {
+        // The responder refused this handshake in the clear (for example a
+        // classical-only initiator). Surface its reason as-is.
+        this.events.onError?.(new Error(typeof wire.message === "string" ? wire.message : "pairing peer refused the handshake"));
       }
     } catch (err: any) {
+      if (err instanceof PeerNotPostQuantumError) {
+        this.refuseClassicalPeer(err);
+        return;
+      }
       this.events.onError?.(err);
     }
+  }
+
+  /**
+   * Tell a classical-only peer why it is refused, in the clear (no session
+   * exists yet), then close. Newer apps show the message; older ones see the
+   * close code and reason.
+   */
+  private refuseClassicalPeer(error: PeerNotPostQuantumError): void {
+    recordPostQuantumRefusal(error);
+    try {
+      this.socket.send(JSON.stringify({ phase: "error", code: error.code, message: error.message }));
+    } catch {
+      // The socket may already be gone.
+    }
+    try {
+      this.socket.close?.(PAIRING_CLOSE_NOT_POST_QUANTUM, `${error.code}: update the Scout app`);
+    } catch {
+      // best effort
+    }
+    this.events.onError?.(error);
   }
 
   /** Encrypt and send an application message. */
@@ -227,7 +278,13 @@ export class SecureTransport {
     }
 
     if (this.requirePostQuantum && !isHybridPattern(incoming)) {
-      throw new Error(`SecureTransport: post-quantum handshake required, rejected classical ${incoming}`);
+      throw new PeerNotPostQuantumError({
+        channel: "pairing",
+        peer: "the pairing peer",
+        reason: `it opened a classical ${noiseProtocolName(incoming)} handshake without ML-KEM-768`,
+        upgrade: PAIRING_POST_QUANTUM_UPGRADE,
+        requirement: "a Scout app that pairs with hybrid ML-KEM-768 Noise (XXhfs/IKhfs)",
+      });
     }
     return incoming;
   }

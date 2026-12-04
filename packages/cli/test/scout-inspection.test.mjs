@@ -49,9 +49,14 @@ nodes = {
 };
 test.after(() => { local.closeAllConnections(); remote.closeAllConnections(); local.close(); remote.close(); });
 
-async function run(args, tty = false) {
+// These brokers predate signed node cards, so reading them needs the classical
+// emergency switch; Scout 0.7.2 refuses them by default (see the strict test).
+const CLASSICAL = { OPENSCOUT_ALLOW_CLASSICAL_CRYPTO: "1" };
+const withoutSwitchWarning = (stderr) => stderr.split("\n").filter(line => !line.includes("WARNING: OPENSCOUT_ALLOW_CLASSICAL_CRYPTO=1")).join("\n");
+
+async function run(args, tty = false, env = CLASSICAL) {
   const child = spawn(tty ? "/usr/bin/script" : "bun", tty ? ["-q", "/dev/null", "bun", cli, ...args] : [cli, ...args], {
-    cwd: home, env: isolatedEnvironment({ OPENSCOUT_BROKER_URL: localUrl }), stdio: ["ignore", "pipe", "pipe"],
+    cwd: home, env: isolatedEnvironment({ OPENSCOUT_BROKER_URL: localUrl, ...env }), stdio: ["ignore", "pipe", "pipe"],
   });
   let stdout = "", stderr = "";
   child.stdout.on("data", chunk => { stdout += chunk; });
@@ -66,7 +71,7 @@ async function run(args, tty = false) {
 test("real recent CLI joins work, queries both ambiguous ids on old brokers, and keeps pipes clean", async () => {
   const result = await run(["recent", "--machine", "mini", "--since", "2h", "--json"]);
   assert.equal(result.code, 0, result.stderr);
-  assert.equal(result.stderr, "", "legacy node-card diagnostics are not routine CLI output");
+  assert.equal(withoutSwitchWarning(result.stderr), "", "legacy node-card diagnostics are not routine CLI output");
   const report = JSON.parse(result.stdout);
   assert.deepEqual(report.machines.map(machine => machine.nodeId).sort(), Object.keys(nodes).sort());
   for (const machine of report.machines) {
@@ -91,6 +96,15 @@ test("real who CLI filters every matching machine while keeping its JSON array s
   const plain = await run(["who", "--machine", "mini", "--context-root", home]);
   assert.equal(plain.code, 0, plain.stderr);
   for (const id of Object.keys(nodes)) assert.ok(plain.stdout.includes(`mini (${id}):`));
+});
+
+test("Scout 0.7.2 refuses a remote broker without a signed node card and says how to fix it", async () => {
+  const result = await run(["recent", "--machine", "mini", "--since", "2h", "--json"], false, {});
+  assert.equal(result.code, 0, result.stderr);
+  const machines = JSON.parse(result.stdout).machines;
+  const remoteMachine = machines.find(machine => machine.nodeId === "mini-openscout");
+  assert.equal(remoteMachine.status, "unavailable");
+  assert.match(remoteMachine.error, /peer_not_post_quantum: .* must upgrade to Scout 0\.7\.2 or newer: run `scout update` on that machine/);
 });
 
 test("unknown machine names fail instead of silently returning an empty success", async () => {

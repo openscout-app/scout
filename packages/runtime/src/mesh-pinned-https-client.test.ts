@@ -1,3 +1,4 @@
+import { createServer as createHttpsServer } from "node:https";
 import { createServer } from "node:net";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -430,4 +431,51 @@ test("Bun cached-anchor certificate failure stays a trust error, not transport f
   servers.add(impostor);
   await expect(client.fetch(baseUrl, { spkiFingerprint: identity.spkiFingerprint })).rejects.toBeInstanceOf(PeerTlsPinError);
   expect(requests).toBe(0);
+});
+
+describe("Scout 0.7.2: the pinned client offers only hybrid ML-KEM key exchange", () => {
+  async function classicalOnlyPeer(identity: NodeTlsIdentity) {
+    let served = 0;
+    const server = createHttpsServer({
+      key: identity.keyPair.privateKey.export({ type: "pkcs8", format: "pem" }) as string,
+      cert: identity.certificatePem,
+      ecdhCurve: "X25519",
+    }, (_req, res) => { served += 1; res.writeHead(200, { "content-type": "application/json" }); res.end("{}"); });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    return {
+      baseUrl: `https://127.0.0.1:${(server.address() as { port: number }).port}`,
+      served: () => served,
+      close: () => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }),
+    };
+  }
+
+  test("a classical-only peer fails the handshake; nothing is sent", async () => {
+    const identity = await freshTlsIdentity();
+    const peer = await classicalOnlyPeer(identity);
+    try {
+      const client = makeClient({ connectTimeoutMs: 2_000 });
+      await expect(client.fetch(`${peer.baseUrl}/v1/node`, { spkiFingerprint: identity.spkiFingerprint })).rejects.toBeDefined();
+      await expect(client.probeFetch(`${peer.baseUrl}/v1/node`)).rejects.toBeDefined();
+      expect(peer.served()).toBe(0);
+    } finally {
+      await peer.close();
+    }
+  });
+
+  test("the emergency switch lets the pinned client reach a classical-only peer", async () => {
+    const identity = await freshTlsIdentity();
+    const peer = await classicalOnlyPeer(identity);
+    const previous = process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO;
+    process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO = "1";
+    try {
+      const client = makeClient({ connectTimeoutMs: 2_000 });
+      const response = await client.fetch(`${peer.baseUrl}/v1/node`, { spkiFingerprint: identity.spkiFingerprint });
+      expect(response.status).toBe(200);
+      expect(peer.served()).toBe(1);
+    } finally {
+      if (previous === undefined) delete process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO;
+      else process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO = previous;
+      await peer.close();
+    }
+  });
 });

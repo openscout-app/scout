@@ -1,9 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
 import { createServer, type Server } from "node:http";
-import { generateKeyPairSync } from "node:crypto";
+import { testNodeIdentity } from "./test-helpers/pq-node-identity.js";
 import { createMeshIngressGate } from "./mesh-ingress-gate.js";
 import { nodeKeyId, type NodeIdentity } from "./node-identity.js";
-import { PeerNonceCache, signPeerRequest } from "./mesh-peer-auth.js";
+import { PeerNonceCache, signPeerRequest, signPeerRequestHybrid } from "./mesh-peer-auth.js";
 
 const servers: Server[] = [];
 afterEach(async () => { await Promise.all(servers.splice(0).map((s) => new Promise<void>((r) => { s.closeAllConnections(); s.close(() => r()); }))); });
@@ -11,8 +11,7 @@ const endpointId = "a".repeat(64);
 const path = "/v1/mesh/invocations";
 const body = '{ "task": "hello ☃" }';
 function identity(): NodeIdentity {
-  const keys = generateKeyPairSync("ed25519");
-  return { version: 1, createdAt: Date.now(), publicKey: keys.publicKey.export({ type: "spki", format: "der" }).toString("base64"), privateKey: keys.privateKey.export({ type: "pkcs8", format: "der" }).toString("base64") };
+  return testNodeIdentity();
 }
 async function fixture(tier: "control" | "observe" | null = "control", options: { guest?: boolean; scoped?: boolean; configured?: boolean } = {}) {
   const peer = identity(), keyId = nodeKeyId(peer.publicKey);
@@ -20,7 +19,7 @@ async function fixture(tier: "control" | "observe" | null = "control", options: 
   let receiverEndpoint = options.configured === false ? undefined : endpointId;
   const gate = createMeshIngressGate({ mode: "verify-warn", destinationKeyId: "b".repeat(64), bootedAt: Date.now() - 60_000,
     irohEndpointId: () => receiverEndpoint,
-    lookupPeer: (id) => id === keyId && currentTier ? { publicKey: peer.publicKey, tier: currentTier } : undefined,
+    lookupPeer: (id) => id === keyId && currentTier ? { publicKey: peer.publicKey, pqPublicKey: peer.pqSigning!.publicKey, tier: currentTier } : undefined,
     lookupGuest: (id) => options.guest && id === keyId ? { publicKey: peer.publicKey, grantId: "guest" } : undefined,
     scopedAccess: { knownDevice: (id) => Boolean(options.scoped && id === keyId), verify: () => { throw new Error("unused"); }, accept: (p) => p },
     nonceClaim: new PeerNonceCache(), logger: { warn() {} } });
@@ -31,16 +30,22 @@ async function fixture(tier: "control" | "observe" | null = "control", options: 
   servers.push(server);
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-  const sign = (overrides: { path?: string; body?: string; destinationKeyId?: string } = {}) => signPeerRequest(peer, { method: "POST", path, body, destinationKeyId: `iroh:${endpointId}`, ...overrides });
+  const sign = (overrides: { path?: string; body?: string; destinationKeyId?: string } = {}) => signPeerRequestHybrid(peer, { method: "POST", path, body, destinationKeyId: `iroh:${endpointId}`, ...overrides });
+  const signClassical = () => signPeerRequest(peer, { method: "POST", path, body, destinationKeyId: `iroh:${endpointId}` });
   const send = (headers: Record<string, string> = {}, target = path, payload = body) => fetch(url + "/v1/iroh" + target, { method: "POST", body: payload, headers });
-  return { send, sign, keyId, url, peer, revoke: () => { currentTier = null; }, setEndpoint: (id: string) => { receiverEndpoint = id; } };
+  return { send, sign, signClassical, keyId, url, peer, revoke: () => { currentTier = null; }, setEndpoint: (id: string) => { receiverEndpoint = id; } };
 }
 test("unsigned Iroh remote traffic forwarded over loopback is never local, even in verify-warn", async () => {
   const f = await fixture(); expect((await f.send()).status).toBe(401);
 });
 test("enrolled control peer keeps its identity and exact body over Iroh", async () => {
   const f = await fixture(); const response = await f.send(f.sign()); expect(response.status).toBe(200);
-  expect(await response.json()).toEqual({ context: { transport: "remote", remoteAddress: "127.0.0.1", peer: { keyId: f.keyId, tier: "control" } }, body, path });
+  expect(await response.json()).toEqual({ context: { transport: "remote", remoteAddress: "127.0.0.1", peer: { keyId: f.keyId, tier: "control", algorithm: "ed25519+ml-dsa-65" } }, body, path });
+});
+test("Scout 0.7.2: an enrolled peer that signs Iroh traffic with Ed25519 only is refused", async () => {
+  const f = await fixture(); const response = await f.send(f.signClassical());
+  expect(response.status).toBe(401);
+  expect(JSON.stringify(await response.json())).toContain("peer_not_post_quantum");
 });
 test("Iroh denies unenrolled, observe-only, guest and scoped credentials on mesh writes", async () => {
   for (const [tier, options] of [[null, {}], ["observe", {}], [null, { guest: true }], [null, { scoped: true }]] as const) {

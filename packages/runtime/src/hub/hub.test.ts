@@ -9,7 +9,8 @@ import { ClaudeSource } from "../tail/claude-source.js";
 import { readSessionFileScan } from "../system-probes/sessions.js";
 import { connectClaudeCode, disconnectClaudeCode, reporterCommand, reporterSha256 } from "./connect.js";
 import { applyChunkToMirror, mirrorPathForHeader } from "./mirror.js";
-import { REPORTER_SOURCE } from "./reporter-source.js";
+import { REPORTER_SOURCE, REPORTER_VERSION } from "./reporter-source.js";
+import { PeerNotPostQuantumError } from "../post-quantum-policy.js";
 import {
   generateHubKeyPair,
   HUB_ENVELOPE_VERSION,
@@ -48,17 +49,10 @@ async function importReporter(): Promise<{
 }
 
 describe("Scout Hub sealing", () => {
-  test("the runtime opens what the reporter seals (v1 classical and v2 hybrid ML-KEM-768 + X25519), and nothing else", async () => {
+  test("the runtime opens what the reporter seals (v2 hybrid ML-KEM-768 + X25519), and nothing else", async () => {
     const reporter = await importReporter();
     const keys = generateHubKeyPair();
     const data = Buffer.from('{"type":"user"}\n');
-
-    // v1 classical fallback
-    const sealedV1 = reporter.seal(header(), data, Buffer.from(keys.publicKey));
-    expect(sealedV1[0]).toBe(HUB_ENVELOPE_VERSION);
-    const opened = openHubChunk(sealedV1, keys);
-    expect(opened.header).toEqual(header());
-    expect(Buffer.from(opened.data).toString()).toBe(data.toString());
 
     // v2 hybrid ML-KEM-768 + X25519 (runtime seal -> runtime open)
     const sealedV2 = sealHubChunk(header(), data, keys.publicKey, keys.pqPublicKey);
@@ -67,33 +61,42 @@ describe("Scout Hub sealing", () => {
     expect(openedV2.header).toEqual(header());
     expect(Buffer.from(openedV2.data).toString()).toBe(data.toString());
 
-    // Cross-runtime: Node 24 native crypto.encapsulate in report.mjs -> runtime @noble/post-quantum openHubChunk
+    // Cross-runtime: the reporter seals v2 with Node's native crypto.encapsulate
+    // (Node 24.7+). On an older Node it refuses, naming the Node version,
+    // rather than falling back to classical v1.
     const path = join(tempDir(), "report.mjs");
     writeFileSync(path, REPORTER_SOURCE);
     const nodeSeal = Bun.spawn([
       "node",
       "--input-type=module",
       "-e",
-      `import { seal } from ${JSON.stringify(path)};
-       const sealed = seal(${JSON.stringify(header())}, Buffer.from(${JSON.stringify(data.toString())}), Buffer.from(${JSON.stringify(Buffer.from(keys.publicKey).toString("base64url"))}, "base64url"), Buffer.from(${JSON.stringify(Buffer.from(keys.pqPublicKey!).toString("base64url"))}, "base64url"));
-       process.stdout.write(sealed.toString("base64"));`,
+      `import * as crypto from "node:crypto";
+       import { seal } from ${JSON.stringify(path)};
+       if (typeof crypto.encapsulate !== "function") { process.stdout.write("no-encapsulate"); }
+       try {
+         const sealed = seal(${JSON.stringify(header())}, Buffer.from(${JSON.stringify(data.toString())}), Buffer.from(${JSON.stringify(Buffer.from(keys.publicKey).toString("base64url"))}, "base64url"), Buffer.from(${JSON.stringify(Buffer.from(keys.pqPublicKey!).toString("base64url"))}, "base64url"));
+         process.stdout.write(" sealed:" + sealed.toString("base64"));
+       } catch (error) { process.stdout.write(" error:" + error.message); }`,
     ], { stdout: "pipe", env: { PATH: process.env.PATH! } });
-    const nodeSealedB64 = await new Response(nodeSeal.stdout).text();
+    const nodeOut = await new Response(nodeSeal.stdout).text();
     expect(await nodeSeal.exited).toBe(0);
-    const nodeSealed = Buffer.from(nodeSealedB64, "base64");
-    expect(nodeSealed[0]).toBe(HUB_ENVELOPE_VERSION_PQ);
-    const openedFromNode = openHubChunk(nodeSealed, keys);
-    expect(openedFromNode.header).toEqual(header());
-    expect(Buffer.from(openedFromNode.data).toString()).toBe(data.toString());
+    if (nodeOut.startsWith("no-encapsulate")) {
+      expect(nodeOut).toMatch(/ error:peer_not_post_quantum: Node v\S+ has no crypto\.encapsulate; Scout Hub needs Node 24\.7 or newer/);
+    } else {
+      const nodeSealed = Buffer.from(nodeOut.replace(/^ sealed:/, ""), "base64");
+      expect(nodeSealed[0]).toBe(HUB_ENVELOPE_VERSION_PQ);
+      const openedFromNode = openHubChunk(nodeSealed, keys);
+      expect(openedFromNode.header).toEqual(header());
+      expect(Buffer.from(openedFromNode.data).toString()).toBe(data.toString());
+    }
 
-    // Wrong key and tamper checks across both v1 and v2
+    // Bun has no crypto.encapsulate, and a hub.json without recipientPq names the fix.
+    expect(() => reporter.seal(header(), data, Buffer.from(keys.publicKey))).toThrow(/peer_not_post_quantum: hub\.json has no post-quantum recipient key/);
+
+    // Wrong key and tamper checks
     const other = generateHubKeyPair();
-    expect(() => openHubChunk(reporter.seal(header(), data, Buffer.from(other.publicKey)), keys)).toThrow();
     expect(() => openHubChunk(sealHubChunk(header(), data, other.publicKey, other.pqPublicKey), keys)).toThrow();
     expect(() => openHubChunk(sealHubChunk(header(), data, keys.publicKey, other.pqPublicKey), keys)).toThrow();
-    const tamperedV1 = sealHubChunk(header(), data, keys.publicKey);
-    tamperedV1[tamperedV1.length - 20] ^= 1;
-    expect(() => openHubChunk(tamperedV1, keys)).toThrow();
     const tamperedV2Ct = Buffer.from(sealedV2);
     tamperedV2Ct[40] ^= 1; // flip bit inside ML-KEM-768 ciphertext
     expect(() => openHubChunk(tamperedV2Ct, keys)).toThrow();
@@ -102,6 +105,38 @@ describe("Scout Hub sealing", () => {
     expect(() => openHubChunk(tamperedV2Body, keys)).toThrow();
     // v1-only runtime key cannot open v2 envelope
     expect(() => openHubChunk(sealedV2, { publicKey: keys.publicKey, privateKey: keys.privateKey })).toThrow(/ML-KEM-768/);
+  });
+
+  test("Scout 0.7.2 neither seals nor opens classical v1 chunks; the emergency switch allows both", async () => {
+    const reporter = await importReporter();
+    const keys = generateHubKeyPair();
+    const data = Buffer.from('{"type":"user"}\n');
+    expect(() => sealHubChunk(header(), data, keys.publicKey)).toThrow(PeerNotPostQuantumError);
+
+    const previous = process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO;
+    process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO = "1";
+    let sealedV1: Buffer;
+    try {
+      sealedV1 = reporter.seal(header(), data, Buffer.from(keys.publicKey));
+      expect(sealedV1[0]).toBe(HUB_ENVELOPE_VERSION);
+      const opened = openHubChunk(sealedV1, keys);
+      expect(opened.header).toEqual(header());
+      expect(Buffer.from(opened.data).toString()).toBe(data.toString());
+      const other = generateHubKeyPair();
+      expect(() => openHubChunk(reporter.seal(header(), data, Buffer.from(other.publicKey)), keys)).toThrow();
+      const tamperedV1 = sealHubChunk(header(), data, keys.publicKey);
+      tamperedV1[tamperedV1.length - 20] ^= 1;
+      expect(() => openHubChunk(tamperedV1, keys)).toThrow();
+    } finally {
+      if (previous === undefined) delete process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO;
+      else process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO = previous;
+    }
+
+    let refusal: unknown;
+    try { openHubChunk(sealedV1, keys); } catch (error) { refusal = error; }
+    expect(refusal).toBeInstanceOf(PeerNotPostQuantumError);
+    expect((refusal as Error).message).toStartWith("peer_not_post_quantum: a Scout Hub reporter is not post-quantum");
+    expect((refusal as Error).message).toContain("scout hub connect claude-code <repo>");
   });
 
   test("loadOrCreateHubIdentity upgrades an existing v1 X25519 identity in place without rotating X25519", () => {
@@ -140,7 +175,7 @@ describe("Scout Hub sealing", () => {
       return { code: await child.exited, out };
     };
     expect(await node(["--check", path])).toEqual({ code: 0, out: "" });
-    expect((await node([path, "version"])).out.trim()).toBe("scout-hub-reporter 2");
+    expect((await node([path, "version"])).out.trim()).toBe(`scout-hub-reporter ${REPORTER_VERSION}`);
     // Outside a cloud session it does nothing, even with a hook payload on stdin.
     expect(await node([path, "flush"], "{}")).toEqual({ code: 0, out: "" });
   });
@@ -212,7 +247,7 @@ describe("scout hub connect claude-code", () => {
       inbox: config.inbox,
       token: "shw_write",
       recipientPq: Buffer.from(keys.pqPublicKey!).toString("base64url"),
-      reporter: { version: 2, sha256: reporterSha256() },
+      reporter: { version: REPORTER_VERSION, sha256: reporterSha256() },
     });
     expect(JSON.stringify(hub)).not.toContain("shr_read");
     const settings = JSON.parse(readFileSync(join(repo, ".claude", "settings.json"), "utf8"));

@@ -28,6 +28,7 @@ const originalApnsTeamId = process.env.OPENSCOUT_APNS_TEAM_ID;
 const originalApnsKeyId = process.env.OPENSCOUT_APNS_KEY_ID;
 const originalApnsPrivateKey = process.env.OPENSCOUT_APNS_PRIVATE_KEY;
 const originalApnsPrivateKeyPath = process.env.OPENSCOUT_APNS_PRIVATE_KEY_PATH;
+const originalAllowClassical = process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO;
 
 afterEach(() => {
   closeMobilePushDb();
@@ -47,6 +48,7 @@ afterEach(() => {
     ["OPENSCOUT_APNS_KEY_ID", originalApnsKeyId],
     ["OPENSCOUT_APNS_PRIVATE_KEY", originalApnsPrivateKey],
     ["OPENSCOUT_APNS_PRIVATE_KEY_PATH", originalApnsPrivateKeyPath],
+    ["OPENSCOUT_ALLOW_CLASSICAL_CRYPTO", originalAllowClassical],
   ] as const) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
@@ -256,23 +258,36 @@ describe("mobile push relay", () => {
       return Response.json({ attemptedCount: 1, deliveredCount: 1, failedCount: 0, failures: [] });
     }) as typeof fetch;
 
-    const result = await broadcastApnsAlertToActiveMobileDevices({
+    const alert = {
       title: "Scout needs attention",
       body: "A local agent is asking for input.",
-      urgency: "interrupt",
+      urgency: "interrupt" as const,
       payload: { destination: "inbox", itemId: "item-1", kind: "approval" },
       notification: {
-        v: 1,
+        v: 1 as const,
         itemId: "item-1",
         sender: { name: "machiavelli" },
         project: "openscout",
-        level: "active",
+        level: "active" as const,
         createdAt: 1,
-        view: "turn.approve.command",
+        view: "turn.approve.command" as const,
         command: "bash apps/ios/scripts/release.sh",
-        risk: "high",
+        risk: "high" as const,
       },
-    });
+    };
+
+    // Scout 0.7.2: no session push secret is kept yet, so nothing is sealed
+    // classically; every phone gets the generic text in one plain broadcast.
+    const strict = await broadcastApnsAlertToActiveMobileDevices(alert);
+    expect(strict.deliveredCount).toBe(1);
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]!.sealed).toBeUndefined();
+    expect(JSON.stringify(bodies)).not.toContain("release.sh");
+    bodies.length = 0;
+
+    // Under the emergency switch the phone gets classical v1 sealed content.
+    process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO = "1";
+    const result = await broadcastApnsAlertToActiveMobileDevices(alert);
 
     expect(result.deliveredCount).toBe(2);
     expect(bodies.map((body) => body.deviceId).sort()).toEqual([phoneHex.slice(0, 16), "unpaired-device"].sort());

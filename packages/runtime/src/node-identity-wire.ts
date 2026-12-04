@@ -1,5 +1,12 @@
 import { createHash, createPrivateKey, createPublicKey, randomBytes, sign, verify } from "node:crypto";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
+import { PeerNotPostQuantumError, allowClassical } from "./post-quantum-policy.js";
+
+/**
+ * Signed-card capability of a Scout (0.7.2+) that signs every mesh request
+ * with the hybrid Ed25519 + ML-DSA-65 signature.
+ */
+export const MESH_PQ_REQUESTS_CAPABILITY = "mesh-pq-requests";
 
 export const NODE_FINGERPRINT_PREFIX = "osc1";
 export const NODE_CARD_TTL_MS = 24 * 60 * 60 * 1_000;
@@ -263,7 +270,12 @@ export function buildSignedNodeCard(
     keyId: nodeKeyId(identity.publicKey),
     fingerprint: nodeFingerprint(identity.publicKey),
     version: fields.version,
-    capabilities: [...fields.capabilities].sort(),
+    // Scout 0.7.2: a node with ML-DSA-65 keys signs every mesh request hybrid
+    // and says so in its signed card. 0.7.1 cards carry ML-DSA-65 but not this.
+    capabilities: [...new Set([
+      ...fields.capabilities,
+      ...(identity.pqSigning ? [MESH_PQ_REQUESTS_CAPABILITY] : []),
+    ])].sort(),
     endpoints: [...fields.endpoints].sort(),
     issuedAt: now,
     expiresAt: now + NODE_CARD_TTL_MS,
@@ -284,7 +296,52 @@ export function buildSignedNodeCard(
   };
 }
 
-export function verifySignedNodeCard(card: SignedNodeCard, now: number = Date.now()): boolean {
+/**
+ * Why a card is not post-quantum, or null when it carries a hybrid
+ * Ed25519 + ML-DSA-65 signature. Does not check that the signatures verify.
+ */
+export function nodeCardPostQuantumGap(card: Pick<SignedNodeCard, "pqSigning" | "pqSignature">): string | null {
+  if (!card.pqSigning || card.pqSigning.algorithm !== "ml-dsa-65") return "its node card has no ML-DSA-65 key";
+  if (!card.pqSignature || card.pqSignature.algorithm !== "ml-dsa-65") return "its node card has no ML-DSA-65 signature";
+  return null;
+}
+
+/**
+ * The refusal for a genuine card from a Scout that is not post-quantum: one
+ * without ML-DSA-65, or one without the `mesh-pq-requests` capability (0.7.1
+ * cards carry ML-DSA-65, but 0.7.1 signs mesh requests with Ed25519 only).
+ * Null when the card is post-quantum or the emergency switch is on. Call it
+ * on a card whose signature already verified, so its fields are genuine.
+ */
+export function nodeCardPostQuantumRefusal(
+  card: Pick<SignedNodeCard, "pqSigning" | "pqSignature" | "version" | "label" | "nodeId" | "capabilities">,
+): PeerNotPostQuantumError | null {
+  const gap = nodeCardPostQuantumGap(card)
+    ?? (card.capabilities?.includes(MESH_PQ_REQUESTS_CAPABILITY) ? null : "it signs mesh requests with Ed25519 only");
+  if (!gap || allowClassical("node-card")) return null;
+  return new PeerNotPostQuantumError({
+    channel: "node-card",
+    peer: card.label ? `${card.label} (${card.nodeId})` : card.nodeId,
+    peerVersion: card.version,
+    reason: gap,
+  });
+}
+
+/**
+ * Verify a signed node card. From Scout 0.7.2 a card must carry the hybrid
+ * Ed25519 + ML-DSA-65 signature; an Ed25519-only card is refused unless
+ * `requirePostQuantum: false` is passed or the logged emergency switch
+ * OPENSCOUT_ALLOW_CLASSICAL_CRYPTO=1 is set.
+ */
+export function verifySignedNodeCard(
+  card: SignedNodeCard,
+  now: number = Date.now(),
+  options: { requirePostQuantum?: boolean } = {},
+): boolean {
+  const requirePostQuantum = options.requirePostQuantum ?? !allowClassical("node-card");
+  if (requirePostQuantum && nodeCardPostQuantumGap(card)) {
+    return false;
+  }
   if (nodeKeyId(card.publicKey) !== card.keyId) {
     return false;
   }

@@ -8,8 +8,10 @@ import type { Duplex } from "node:stream";
 import { Readable } from "node:stream";
 
 import { json } from "./broker-http-helpers.js";
+import { PEER_NOT_POST_QUANTUM, recordPostQuantumRefusal } from "./post-quantum-policy.js";
 import {
   PEER_AUTH_HEADERS,
+  PEER_AUTH_PQ_HEADERS,
   verifyPeerRequest,
   verifyScopedPeerRequest,
   type PeerAuthLookup,
@@ -126,6 +128,8 @@ export function evaluateGuestIngress(input: {
     nonceClaim: guestNonceClaim(input.nonceClaim),
     bootedAt: input.bootedAt,
     now: input.now,
+    // Guest clients sign with Ed25519 only today (see post-quantum-policy.ts).
+    requirePostQuantum: false,
   });
   if (!verified.ok || !grantId) {
     return { action: "deny", status: 401, reason: verified.ok ? "guest grant missing" : verified.reason.replace(/^peer /, "guest ") };
@@ -146,7 +150,8 @@ export function evaluateScopedIngress(input: MeshIngressVerifyInput): MeshIngres
     const envelope = JSON.parse(input.body?.toString() ?? "");
     const proof = input.scopedAccess.verify(envelope);
     if (proof.deviceId !== input.headers.peer) return { action: "deny", status: 401, reason: "device proof mismatch", hard: true };
-    const verified = verifyScopedPeerRequest({ ...input, path: input.requestTarget, delegation: proof.delegation,
+    // Scoped devices sign with Ed25519 only today (see post-quantum-policy.ts).
+    const verified = verifyScopedPeerRequest({ ...input, requirePostQuantum: false, path: input.requestTarget, delegation: proof.delegation,
       lookupPeer: (id) => id === proof.deviceId ? { publicKey: proof.delegation.devicePublicKey, tier: "observe" } : undefined,
       nonceClaim: { claim: (id, nonce, now) => input.nonceClaim.claim(`scoped:${id}`, nonce, now) } });
     if (!verified.ok) return { action: "deny", status: 401, reason: "invalid scoped request signature", hard: true };
@@ -212,6 +217,14 @@ export function evaluateMeshIngress(input: MeshIngressVerifyInput): MeshIngressD
     now: input.now,
   });
   if (!verified.ok) {
+    if (verified.reason.startsWith(PEER_NOT_POST_QUANTUM) && input.headers.peer) {
+      const enrolled = input.lookupPeer(input.headers.peer);
+      recordPostQuantumRefusal({
+        channel: "mesh-signature",
+        peer: enrolled?.label ? `${enrolled.label} (${input.headers.peer.slice(0, 12)})` : `peer ${input.headers.peer.slice(0, 12)}`,
+        reason: "it signs mesh requests with Ed25519 only",
+      }, input.now);
+    }
     return { action: "deny", status: 401, reason: verified.reason };
   }
   if (!grantSatisfiesRouteTier(verified.principal.tier, routeTier)) {
@@ -485,6 +498,8 @@ export function peerAuthHeadersFrom(headers: RuntimeHttpHeaders): PeerRequestHea
     ts: headerValue(headers[PEER_AUTH_HEADERS.ts]),
     nonce: headerValue(headers[PEER_AUTH_HEADERS.nonce]),
     signature: headerValue(headers[PEER_AUTH_HEADERS.signature]),
+    pqSignature: headerValue(headers[PEER_AUTH_PQ_HEADERS.pqSignature]),
+    signatureAlgorithm: headerValue(headers[PEER_AUTH_PQ_HEADERS.signatureAlgorithm]),
   };
 }
 

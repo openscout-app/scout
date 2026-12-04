@@ -13,7 +13,13 @@ import {
   noiseProtocolName,
   type HandshakePattern,
 } from "./noise.js";
-import { SecureTransport, type SecureTransportReadyInfo } from "./transport.js";
+import { PAIRING_CLOSE_NOT_POST_QUANTUM, SecureTransport, type SecureTransportReadyInfo } from "./transport.js";
+import {
+  ALLOW_CLASSICAL_CRYPTO_ENV,
+  PeerNotPostQuantumError,
+  listPostQuantumRefusals,
+  resetPostQuantumState,
+} from "../post-quantum-policy.js";
 import { pairingTrustOwner } from "./trust-owner.js";
 
 const tempRoots: string[] = [];
@@ -21,6 +27,7 @@ const savedEnv = {
   OPENSCOUT_PAIRING_HOME: process.env.OPENSCOUT_PAIRING_HOME,
   OPENSCOUT_SUPPORT_DIRECTORY: process.env.OPENSCOUT_SUPPORT_DIRECTORY,
   OPENSCOUT_INSTANCE: process.env.OPENSCOUT_INSTANCE,
+  OPENSCOUT_ALLOW_CLASSICAL_CRYPTO: process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO,
 };
 
 function isolatePairingEnv(): void {
@@ -134,6 +141,8 @@ describe("SecureTransport hybrid PQ auto-negotiation", () => {
     initiatorPattern: HandshakePattern;
     responderPattern: HandshakePattern;
     requirePostQuantum?: boolean;
+    /** Lets a test stand in for a pre-0.7.2 app that initiates classically. */
+    initiatorRequirePostQuantum?: boolean;
     binary?: boolean;
   }) {
     const initiatorKey = generateKeyPair();
@@ -147,6 +156,9 @@ describe("SecureTransport hybrid PQ auto-negotiation", () => {
     const initReceived: string[] = [];
     const respReceived: string[] = [];
     const respErrors: Error[] = [];
+    const initErrors: Error[] = [];
+    const respCloses: Array<{ code: number; reason: string }> = [];
+    const respFrames: string[] = [];
 
     const toWire = (frame: string | Uint8Array): string | Uint8Array => {
       if (!opts.binary || typeof frame !== "string") return frame;
@@ -164,7 +176,13 @@ describe("SecureTransport hybrid PQ auto-negotiation", () => {
     };
 
     responder = new SecureTransport(
-      { send: (frame) => { queue.push(() => initiator.receive(toWire(frame))); } },
+      {
+        send: (frame) => {
+          if (typeof frame === "string") respFrames.push(frame);
+          queue.push(() => initiator.receive(toWire(frame)));
+        },
+        close: (code, reason) => { respCloses.push({ code, reason }); },
+      },
       "responder",
       responderKey,
       {
@@ -187,9 +205,11 @@ describe("SecureTransport hybrid PQ auto-negotiation", () => {
       {
         onReady: (_k, info) => { initReady = info; },
         onMessage: (msg) => { initReceived.push(msg); },
+        onError: (err) => { initErrors.push(err); },
       },
       {
         pattern: opts.initiatorPattern,
+        requirePostQuantum: opts.initiatorRequirePostQuantum,
         remoteStaticKey: needsRemote ? responderKey.publicKey : undefined,
         trustOnComplete: false,
         skipTrustWrite: () => true,
@@ -197,7 +217,7 @@ describe("SecureTransport hybrid PQ auto-negotiation", () => {
     );
 
     flush();
-    return { initiator, responder, initReady, respReady, initReceived, respReceived, respErrors, flush };
+    return { initiator, responder, initReady, respReady, initReceived, respReceived, respErrors, initErrors, respCloses, respFrames, flush };
   }
 
   for (const [initiatorPattern, responderPattern, expectedPq, binary] of [
@@ -208,7 +228,10 @@ describe("SecureTransport hybrid PQ auto-negotiation", () => {
     ["XX", "XXhfs", false, false],
     ["IK", "IKhfs", false, false],
   ] as Array<[HandshakePattern, HandshakePattern, boolean, boolean]>) {
-    test(`responder(${responderPattern}) negotiates with initiator(${initiatorPattern}) binary=${binary} -> postQuantum=${expectedPq}`, () => {
+    const name = `responder(${responderPattern}) negotiates with initiator(${initiatorPattern}) binary=${binary} -> postQuantum=${expectedPq}`;
+    // Scout 0.7.2 refuses classical pairing; the classical rows run under the emergency switch.
+    test(expectedPq ? name : `emergency switch: ${name}`, () => {
+      if (!expectedPq) process.env[ALLOW_CLASSICAL_CRYPTO_ENV] = "1";
       const ctx = pairTransports({ initiatorPattern, responderPattern, binary });
       expect(ctx.respErrors).toEqual([]);
       expect(ctx.initReady?.postQuantum).toBe(expectedPq);
@@ -226,15 +249,42 @@ describe("SecureTransport hybrid PQ auto-negotiation", () => {
     });
   }
 
-  test("requirePostQuantum rejects classical XX and IK handshakes", () => {
-    const xx = pairTransports({ initiatorPattern: "XX", responderPattern: "XX", requirePostQuantum: true });
-    expect(xx.respReady).toBeNull();
-    expect(xx.respErrors.length).toBe(1);
-    expect(xx.respErrors[0]!.message).toMatch(/post-quantum handshake required/);
+  test("by default the responder refuses classical XX and IK, tells the peer why, and closes with 4008", () => {
+    for (const pattern of ["XX", "IK"] as const) {
+      resetPostQuantumState();
+      const ctx = pairTransports({ initiatorPattern: pattern, responderPattern: pattern, initiatorRequirePostQuantum: false });
+      expect(ctx.respReady).toBeNull();
+      expect(ctx.initReady).toBeNull();
+      expect(ctx.respErrors).toHaveLength(1);
+      expect(ctx.respErrors[0]).toBeInstanceOf(PeerNotPostQuantumError);
+      expect(ctx.respErrors[0]!.message).toStartWith("peer_not_post_quantum: the pairing peer is not post-quantum");
+      expect(ctx.respErrors[0]!.message).toContain("update the Scout app");
+      expect(ctx.respCloses).toEqual([{ code: PAIRING_CLOSE_NOT_POST_QUANTUM, reason: "peer_not_post_quantum: update the Scout app" }]);
+      const frame = JSON.parse(ctx.respFrames.at(-1)!);
+      expect(frame).toMatchObject({ phase: "error", code: "peer_not_post_quantum" });
+      // The initiator surfaces the responder's reason.
+      expect(ctx.initErrors.map((error) => error.message)).toEqual([ctx.respErrors[0]!.message]);
+      expect(listPostQuantumRefusals()[0]).toMatchObject({ channel: "pairing" });
+    }
+    resetPostQuantumState();
+  });
 
-    const ik = pairTransports({ initiatorPattern: "IK", responderPattern: "IK", requirePostQuantum: true });
-    expect(ik.respReady).toBeNull();
-    expect(ik.respErrors.length).toBe(1);
-    expect(ik.respErrors[0]!.message).toMatch(/post-quantum handshake required/);
+  test("an initiator refuses to start a classical handshake by default", () => {
+    expect(() => pairTransports({ initiatorPattern: "XX", responderPattern: "XXhfs" })).toThrow(/post-quantum handshake required/);
+  });
+
+  test("the default pattern is hybrid on both sides", () => {
+    const initiatorKey = generateKeyPair();
+    const responderKey = generateKeyPair();
+    let initiator!: SecureTransport;
+    let responder!: SecureTransport;
+    const ready: boolean[] = [];
+    const queue: Array<() => void> = [];
+    responder = new SecureTransport({ send: (f) => { queue.push(() => initiator.receive(f)); } }, "responder", responderKey,
+      { onReady: (_k, info) => { ready.push(info.postQuantum); } }, { trustOnComplete: false, skipTrustWrite: () => true });
+    initiator = new SecureTransport({ send: (f) => { queue.push(() => responder.receive(f)); } }, "initiator", initiatorKey,
+      { onReady: (_k, info) => { ready.push(info.postQuantum); } }, { trustOnComplete: false, skipTrustWrite: () => true });
+    while (queue.length > 0) queue.shift()!();
+    expect(ready).toEqual([true, true]);
   });
 });

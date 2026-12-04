@@ -7,14 +7,14 @@
  * template literal. reporter.test.ts runs this text under Node.
  */
 
-export const REPORTER_VERSION = 2;
+export const REPORTER_VERSION = 3;
 
 export const REPORTER_SOURCE = String.raw`#!/usr/bin/env node
-// Scout Hub reporter for Claude Code cloud sessions, version 2.
-// Written by "scout hub connect claude-code". One file, no dependencies, Node 18+.
-// Uses hybrid post-quantum ML-KEM-768 + X25519 (Envelope v2) when recipientPq is
-// configured and Node exposes native crypto.encapsulate (Node 24.7+), falling
-// back to X25519 (Envelope v1) on older runtimes.
+// Scout Hub reporter for Claude Code cloud sessions, version 3.
+// Written by "scout hub connect claude-code". One file, no dependencies.
+// Seals with hybrid post-quantum ML-KEM-768 + X25519 (Envelope v2), which needs
+// recipientPq in hub.json and native crypto.encapsulate (Node 24.7+). Without
+// them it sends nothing and logs why: Scout 0.7.2+ refuses classical chunks.
 //
 // A hook runs it with the hook's JSON on stdin. It reads hub.json next to this
 // file, takes the transcript bytes added since its last run (whole lines only),
@@ -29,7 +29,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const REPORTER_VERSION = 2;
+export const REPORTER_VERSION = 3;
 const LABEL_V1 = Buffer.from("openscout.hub.v1", "utf8");
 const LABEL_V2 = Buffer.from("openscout.hub.v2", "utf8");
 const SPKI_X25519_PREFIX = Buffer.from("302a300506032b656e032100", "hex");
@@ -67,6 +67,18 @@ export function loadConfig() {
   return { inbox, token, recipient, recipientPq, label };
 }
 
+// Why this reporter cannot seal post-quantum here, or null when it can.
+export function postQuantumSealProblem(recipientPq) {
+  if (process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO === "1") return null;
+  if (!recipientPq || recipientPq.length !== MLKEM768_PUBLIC_KEY_BYTES) {
+    return "hub.json has no post-quantum recipient key; run scout hub connect claude-code again with Scout 0.7.2 or newer, then commit and push";
+  }
+  if (typeof nodeCrypto.encapsulate !== "function") {
+    return "Node " + process.version + " has no crypto.encapsulate; Scout Hub needs Node 24.7 or newer here";
+  }
+  return null;
+}
+
 export function seal(header, data, recipient, recipientPq) {
   const ephemeral = nodeCrypto.generateKeyPairSync("x25519");
   const ephemeralPublic = ephemeral.publicKey.export({ format: "der", type: "spki" }).subarray(12);
@@ -97,6 +109,8 @@ export function seal(header, data, recipient, recipientPq) {
     return Buffer.concat([Buffer.from([2]), ephemeralPublic, pqCiphertext, nonce, body, cipher.getAuthTag()]);
   }
 
+  const problem = postQuantumSealProblem(recipientPq);
+  if (problem) throw new Error("peer_not_post_quantum: " + problem);
   const key = Buffer.from(nodeCrypto.hkdfSync("sha256", shared, LABEL_V1, Buffer.concat([ephemeralPublic, recipient]), 32));
   const cipher = nodeCrypto.createCipheriv("aes-256-gcm", key, nonce);
   cipher.setAAD(LABEL_V1);
@@ -239,6 +253,8 @@ export async function flushSession(input, options) {
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   let config;
   try { config = opts.config || loadConfig(); } catch (error) { log(stateDir, "config: " + error.message); return { sent: 0, skipped: "config" }; }
+  const pqProblem = postQuantumSealProblem(config.recipientPq);
+  if (pqProblem) { log(stateDir, "peer_not_post_quantum: " + pqProblem + "; nothing sent"); return { sent: 0, skipped: "not-post-quantum" }; }
   const lock = acquireLock(stateDir, opts.lockWaitMs == null ? 0 : opts.lockWaitMs);
   if (!lock) return { sent: 0, skipped: "busy" };
   let sent = 0;

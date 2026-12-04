@@ -199,7 +199,7 @@ export function startBridgeServer(
         if (secure && identity) {
           // Wrap in SecureTransport. The bridge is always the responder —
           // the phone (or relay-forwarded phone) initiates the handshake.
-          const socketAdapter: SocketLike = { send: (data) => ws.send(data) };
+          const socketAdapter: SocketLike = { send: (data) => ws.send(data), close: (code, reason) => ws.close(code, reason) };
 
           const transport = new SecureTransport(
             socketAdapter,

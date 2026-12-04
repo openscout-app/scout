@@ -1,3 +1,5 @@
+import { TRUSTED_PEER_PQ_KEY_METADATA, trustedPeerPqSigningKey } from "./mesh-peer-auth.js";
+import { postQuantumStatus } from "./post-quantum-policy.js";
 import { onLifecycle, lifecycleTail, lifecycleErrors } from "./lifecycle/index.js";
 import { claudeAdapter } from "./lifecycle/adapters/claude.js";
 import { antigravityAdapter } from "./lifecycle/adapters/antigravity.js";
@@ -1135,7 +1137,8 @@ export function createBrokerHttpRouter(
     }
     try { json(response, 200, await deps.meshPing(input.target.trim())); }
     catch (error) { json(response, error instanceof MeshPingError ? error.status : 502,
-      { error: error instanceof MeshPingError ? error.code : "mesh_ping_failed" }); }
+      { error: error instanceof MeshPingError ? error.code : "mesh_ping_failed",
+        ...(error instanceof MeshPingError && error.detail ? { detail: error.detail } : {}) }); }
     return;
   }
   if ((method === "GET" && url.pathname === "/v1/mesh/bridge")
@@ -1974,7 +1977,16 @@ export function createBrokerHttpRouter(
       trustPersistenceUnavailable(response);
       return;
     }
-    json(response, 200, { peers: meshTrust.peers.listTrustedPeers() });
+    // Scout 0.7.2: say per peer whether its ML-DSA-65 key is on file, and
+    // which peers were refused for being classical-only, with the upgrade.
+    const postQuantum = postQuantumStatus();
+    json(response, 200, {
+      peers: meshTrust.peers.listTrustedPeers().map((peer) => ({
+        ...peer,
+        postQuantum: Boolean(trustedPeerPqSigningKey(peer.metadata)),
+      })),
+      postQuantum,
+    });
     return;
   }
 
@@ -2050,6 +2062,7 @@ export function createBrokerHttpRouter(
         nodeId?: string;
         grantedVia?: string;
         tlsSpkiFingerprint?: string;
+        pqSigningPublicKey?: string;
       }>(request);
       if (body.tier !== "observe" && body.tier !== "control") {
         badRequest(response, "tier must be observe or control");
@@ -2084,6 +2097,11 @@ export function createBrokerHttpRouter(
           badRequest(response, "tlsSpkiFingerprint must be 64 lowercase hex chars when provided");
           return;
         }
+        const pqKey = body.pqSigningPublicKey?.trim();
+        if (pqKey && Buffer.from(pqKey, "base64").length !== 1952 /* ML-DSA-65 public key */) {
+          badRequest(response, "pqSigningPublicKey must be a base64 ML-DSA-65 public key");
+          return;
+        }
         const peer: TrustedPeerRecord = {
           keyId,
           publicKey: body.publicKey,
@@ -2094,6 +2112,7 @@ export function createBrokerHttpRouter(
           grantedVia,
           grantedAt: Date.now(),
           ...(tlsPin ? { tlsSpkiFingerprint: tlsPin } : {}),
+          ...(pqKey ? { metadata: { [TRUSTED_PEER_PQ_KEY_METADATA]: pqKey } } : {}),
         };
         meshTrust.peers.upsertTrustedPeer(peer);
         json(response, 200, { peer });

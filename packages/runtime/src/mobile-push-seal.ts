@@ -12,6 +12,10 @@ import { pairingTrustOwner } from "./pairing-security/trust-owner.js";
  * derived from a hybrid ML-KEM-768 Noise handshake (XXhfs/IKhfs), Envelope v2
  * combines it with X25519 and a fresh per-notification 16-byte salt.
  *
+ * From Scout 0.7.2 only Envelope v2 is sealed or opened. v1 needs the logged
+ * emergency switch OPENSCOUT_ALLOW_CLASSICAL_CRYPTO=1. Without a post-quantum
+ * push secret for a phone, the push goes out with its generic text only.
+ *
  * Envelope v1 (legacy classical X25519), base64url:
  *   0x01 ‖ macPublicKey (32) ‖ nonce (12) ‖ AES-256-GCM ciphertext ‖ tag (16)
  * key = HKDF-SHA256(X25519(mac, phone), salt "openscout.push.v1",
@@ -49,6 +53,7 @@ import {
   type AgentNotification,
 } from "@openscout/protocol";
 import { resolveOpenScoutPairingHome } from "./support-paths.js";
+import { PeerNotPostQuantumError, allowClassical } from "./post-quantum-policy.js";
 
 export const SEALED_PUSH_VERSION = 1;
 export const SEALED_PUSH_VERSION_PQ = 2;
@@ -98,8 +103,9 @@ function deriveKeyV2(
 
 /**
  * Seal UTF-8 plaintext (the notification JSON) for one phone.
- * Uses Envelope v2 (hybrid PQ-seeded + X25519 + per-push salt) when
- * `pqPushSecret` (32 bytes) is provided, falling back to Envelope v1 otherwise.
+ * Uses Envelope v2 (hybrid PQ-seeded + X25519 + per-push salt). Without a
+ * 32-byte `pqPushSecret` this throws `PeerNotPostQuantumError`, unless the
+ * classical emergency switch allows Envelope v1.
  */
 export function sealPushContent(input: {
   plaintext: string;
@@ -131,6 +137,14 @@ export function sealPushContent(input: {
     ]).toString("base64url");
   }
 
+  if (!allowClassical("push")) {
+    throw new PeerNotPostQuantumError({
+      channel: "push",
+      peer: "this phone",
+      reason: "no post-quantum push secret from a hybrid ML-KEM-768 pairing session",
+      upgrade: "update the Scout app on the phone and reconnect it to this machine",
+    });
+  }
   const key = deriveKeyV1(shared, keys.macPublicKey, phonePublicKey);
   const cipher = createCipheriv("aes-256-gcm", key, nonce);
   cipher.setAAD(Buffer.from(input.itemId, "utf8"));
@@ -162,6 +176,13 @@ export function openPushContent(input: {
   const version = bytes[0];
 
   if (version === SEALED_PUSH_VERSION) {
+    if (!allowClassical("push")) {
+      throw new PeerNotPostQuantumError({
+        channel: "push",
+        peer: "the sending machine",
+        reason: "it sealed this push with classical Envelope v1",
+      });
+    }
     if (bytes.length < V1_HEADER_BYTES + TAG_BYTES) {
       throw new Error("Unsupported sealed push envelope");
     }
@@ -266,13 +287,26 @@ export function findTrustedPhoneKeyForDevice(
 // Agent notifications
 // ---------------------------------------------------------------------------
 
+const unsealedNoted = new Set<string>();
+
+function noteUnsealedForDevice(deviceId: string): void {
+  if (unsealedNoted.has(deviceId)) return;
+  unsealedNoted.add(deviceId);
+  console.warn(
+    `[openscout-runtime] push for device ${deviceId.slice(0, 8)}… goes out with generic text only: `
+    + "there is no post-quantum push secret for it, and classical sealing is off from Scout 0.7.2.",
+  );
+}
+
 /** What the relay accepts for `sealed`; APNs caps the whole push at 4 KB. */
 export const MAX_SEALED_PUSH_CHARS = 2800;
 
 /**
  * Seal an agent notification for the phone behind one push registration.
- * Returns null when this Mac has no pairing identity or the device isn't a
- * trusted phone; the push then goes out with its generic text only. A record
+ * Returns null when this Mac has no pairing identity, the device isn't a
+ * trusted phone, or there is no post-quantum push secret for it (classical
+ * v1 sealing is off from Scout 0.7.2); the push then goes out with its
+ * generic text only. A record
  * too large for one push is sealed as its lock-screen text instead.
  */
 export function sealAgentNotificationForDevice(
@@ -284,6 +318,10 @@ export function sealAgentNotificationForDevice(
   if (!keys) return null;
   const phonePublicKey = findTrustedPhoneKeyForDevice(deviceId, options.pairingDir);
   if (!phonePublicKey) return null;
+  if (!options.pqPushSecret && !allowClassical("push")) {
+    noteUnsealedForDevice(deviceId);
+    return null;
+  }
 
   const seal = (record: AgentNotification) => sealPushContent({
     plaintext: JSON.stringify(sealedAgentNotification(record)),

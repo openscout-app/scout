@@ -3,6 +3,9 @@
  * of transcript bytes to the runtime's public key; the inbox stores the sealed
  * bytes and cannot read them; the runtime opens them.
  *
+ * From Scout 0.7.2 only Envelope v2 is sealed or opened. v1 needs the logged
+ * emergency switch OPENSCOUT_ALLOW_CLASSICAL_CRYPTO=1.
+ *
  * Envelope v1 (classical X25519, legacy fallback for Node < 24.7):
  *   0x01 ‖ ephemeralPublicKey (32) ‖ nonce (12) ‖ AES-256-GCM ciphertext ‖ tag (16)
  * key = HKDF-SHA256(X25519(ephemeral, recipient), salt "openscout.hub.v1",
@@ -40,6 +43,7 @@ import {
   randomBytes,
 } from "node:crypto";
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
+import { PeerNotPostQuantumError, allowClassical } from "../post-quantum-policy.js";
 
 export const HUB_ENVELOPE_VERSION = 1;
 export const HUB_ENVELOPE_VERSION_PQ = 2;
@@ -170,9 +174,9 @@ function parseOpenedPlaintext(plain: Buffer): OpenedHubChunk {
 }
 
 /**
- * Seal a chunk for the runtime. Uses hybrid post-quantum Envelope v2
- * (ML-KEM-768 + X25519) when `recipientPqPublicKey` is supplied, and falls
- * back to classical Envelope v1 (X25519) otherwise.
+ * Seal a chunk for the runtime with hybrid post-quantum Envelope v2
+ * (ML-KEM-768 + X25519). Without `recipientPqPublicKey` this throws, unless
+ * the classical emergency switch allows Envelope v1.
  */
 export function sealHubChunk(
   header: HubChunkHeader,
@@ -203,6 +207,14 @@ export function sealHubChunk(
     ]);
   }
 
+  if (!allowClassical("hub")) {
+    throw new PeerNotPostQuantumError({
+      channel: "hub",
+      peer: "this Scout Hub runtime key",
+      reason: "no ML-KEM-768 recipient key to seal Envelope v2",
+      upgrade: "run `scout hub connect claude-code <repo>` again",
+    });
+  }
   const key = deriveKeyV1(x25519Shared, ephemeral.publicKey, recipientPublicKey);
   const cipher = createCipheriv("aes-256-gcm", key, nonce);
   cipher.setAAD(LABEL_V1);
@@ -216,6 +228,15 @@ export function openHubChunk(sealed: Uint8Array, keys: HubKeyPair): OpenedHubChu
   const version = bytes[0];
 
   if (version === HUB_ENVELOPE_VERSION) {
+    if (!allowClassical("hub")) {
+      throw new PeerNotPostQuantumError({
+        channel: "hub",
+        peer: "a Scout Hub reporter",
+        reason: "it sealed this chunk with classical Envelope v1",
+        upgrade: "run `scout hub connect claude-code <repo>` again with Scout "
+          + "0.7.2 or newer, commit and push, and run the sandbox on Node 24.7 or newer",
+      });
+    }
     if (bytes.length < V1_HEADER_BYTES + TAG_BYTES) {
       throw new Error("Unsupported Scout Hub envelope");
     }

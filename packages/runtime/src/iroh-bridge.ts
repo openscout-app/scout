@@ -1,5 +1,5 @@
 import { loadOrCreateNodeIdentity, type NodeIdentity } from "./node-identity.js";
-import { signPeerRequest } from "./mesh-peer-auth.js";
+import { signPeerRequestHybrid } from "./mesh-peer-auth.js";
 import { IROH_MESH_PATHS, irohDestinationKeyId } from "./iroh-peer-auth.js";
 import type { RuntimeChildProcessLike, RuntimeEnv, RuntimeReadableLike } from "./portable-types.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
@@ -285,7 +285,7 @@ export async function forwardIrohMeshEnvelope<TResponse>(
   }
   if (readEndpointId(entrypoint.endpointAddr) !== entrypoint.endpointId) throw new Error("Iroh endpoint identity mismatch");
   const body = JSON.stringify(payload);
-  const headers = signPeerRequest(options.nodeIdentity ?? loadOrCreateNodeIdentity(), {
+  const headers = signPeerRequestHybrid(options.nodeIdentity ?? loadOrCreateNodeIdentity(), {
     method: "POST", path: IROH_MESH_PATHS[route], body,
     destinationKeyId: irohDestinationKeyId(entrypoint.endpointId),
   });

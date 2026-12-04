@@ -14,6 +14,7 @@ import {
   sealPushContent,
 } from "./mobile-push-seal.js";
 import { generateKeyPair, NoiseHandshake } from "./pairing-security/noise.js";
+import { ALLOW_CLASSICAL_CRYPTO_ENV, PeerNotPostQuantumError } from "./post-quantum-policy.js";
 
 function rawKeyPair() {
   const { publicKey, privateKey } = generateKeyPairSync("x25519");
@@ -22,23 +23,45 @@ function rawKeyPair() {
   return { publicKey: Uint8Array.from(pub), privateKey: Uint8Array.from(priv) };
 }
 
+function withClassicalCrypto<T>(run: () => T): T {
+  const previous = process.env[ALLOW_CLASSICAL_CRYPTO_ENV];
+  process.env[ALLOW_CLASSICAL_CRYPTO_ENV] = "1";
+  try {
+    return run();
+  } finally {
+    if (previous === undefined) delete process.env[ALLOW_CLASSICAL_CRYPTO_ENV];
+    else process.env[ALLOW_CLASSICAL_CRYPTO_ENV] = previous;
+  }
+}
+
 describe("sealed push content", () => {
   const mac = rawKeyPair();
   const phone = rawKeyPair();
   const keys = { macPublicKey: mac.publicKey, macPrivateKey: mac.privateKey };
   const plaintext = JSON.stringify({ v: 1, view: "ask", note: "I need you" });
+  // Stands in for the session push secret both sides derive from an XXhfs/IKhfs pairing.
+  const pushSecret = randomBytes(32);
 
-  test("the paired phone opens what the Mac sealed (v1 classical and v2 hybrid PQ-seeded)", () => {
-    const sealed = sealPushContent({ plaintext, itemId: "item-1", keys, phonePublicKey: phone.publicKey });
+  test("Scout 0.7.2 seals only v2: without a session push secret sealing is refused, and v1 is not opened", () => {
+    expect(() => sealPushContent({ plaintext, itemId: "item-1", keys, phonePublicKey: phone.publicKey }))
+      .toThrow(PeerNotPostQuantumError);
+    const legacy = withClassicalCrypto(() => sealPushContent({ plaintext, itemId: "item-1", keys, phonePublicKey: phone.publicKey }));
+    expect(Buffer.from(legacy, "base64url")[0]).toBe(SEALED_PUSH_VERSION);
+    expect(() => openPushContent({ sealed: legacy, itemId: "item-1", phonePrivateKey: phone.privateKey, phonePublicKey: phone.publicKey }))
+      .toThrow(/peer_not_post_quantum/);
+  });
+
+  test("the paired phone opens what the Mac sealed (v2 hybrid PQ-seeded; v1 only under the emergency switch)", () => {
+    const sealed = withClassicalCrypto(() => sealPushContent({ plaintext, itemId: "item-1", keys, phonePublicKey: phone.publicKey }));
     expect(Buffer.from(sealed, "base64url")[0]).toBe(SEALED_PUSH_VERSION);
     expect(sealed).not.toContain("I need you");
-    expect(openPushContent({
+    expect(withClassicalCrypto(() => openPushContent({
       sealed,
       itemId: "item-1",
       phonePrivateKey: phone.privateKey,
       phonePublicKey: phone.publicKey,
       expectedMacPublicKey: mac.publicKey,
-    })).toBe(plaintext);
+    }))).toBe(plaintext);
 
     // v2 hybrid PQ-seeded push sealing using pushSecret derived from a real XXhfs handshake
     const macNoise = generateKeyPair();
@@ -86,16 +109,18 @@ describe("sealed push content", () => {
   });
 
   test("another phone, another item id, or another Mac can't open it", () => {
-    const sealed = sealPushContent({ plaintext, itemId: "item-1", keys, phonePublicKey: phone.publicKey });
+    const sealed = sealPushContent({ plaintext, itemId: "item-1", keys, phonePublicKey: phone.publicKey, pqPushSecret: pushSecret });
     const stranger = rawKeyPair();
-    expect(() => openPushContent({ sealed, itemId: "item-1", phonePrivateKey: stranger.privateKey, phonePublicKey: stranger.publicKey })).toThrow();
-    expect(() => openPushContent({ sealed, itemId: "item-2", phonePrivateKey: phone.privateKey, phonePublicKey: phone.publicKey })).toThrow();
+    expect(openPushContent({ sealed, itemId: "item-1", phonePrivateKey: phone.privateKey, phonePublicKey: phone.publicKey, pqPushSecret: pushSecret })).toBe(plaintext);
+    expect(() => openPushContent({ sealed, itemId: "item-1", phonePrivateKey: stranger.privateKey, phonePublicKey: stranger.publicKey, pqPushSecret: pushSecret })).toThrow();
+    expect(() => openPushContent({ sealed, itemId: "item-2", phonePrivateKey: phone.privateKey, phonePublicKey: phone.publicKey, pqPushSecret: pushSecret })).toThrow();
     expect(() => openPushContent({
       sealed,
       itemId: "item-1",
       phonePrivateKey: phone.privateKey,
       phonePublicKey: phone.publicKey,
       expectedMacPublicKey: stranger.publicKey,
+      pqPushSecret: pushSecret,
     })).toThrow("unexpected Mac");
   });
 
@@ -120,10 +145,14 @@ describe("sealed push content", () => {
     writeFileSync(join(dir, "trusted-peers.json"), JSON.stringify([{ publicKey: phoneHex, pairedAt: "2026-09-24" }]));
     const base = { v: 1 as const, itemId: "item-9", sender: { name: "fab" }, level: "time-sensitive" as const, createdAt: 1 };
     const open = (sealed: string) => JSON.parse(openPushContent({
-      sealed, itemId: "item-9", phonePrivateKey: phone.privateKey, phonePublicKey: phone.publicKey,
+      sealed, itemId: "item-9", phonePrivateKey: phone.privateKey, phonePublicKey: phone.publicKey, pqPushSecret: pushSecret,
     }));
+    const sealing = { keys, pairingDir: dir, pqPushSecret: pushSecret };
 
-    const small = sealAgentNotificationForDevice({ ...base, view: "ask", note: "I need you" }, phoneHex.slice(0, 16), { keys, pairingDir: dir });
+    // Scout 0.7.2: without the session push secret the Mac sends generic text, never classical v1.
+    expect(sealAgentNotificationForDevice({ ...base, view: "ask", note: "I need you" }, phoneHex.slice(0, 16), { keys, pairingDir: dir })).toBeNull();
+
+    const small = sealAgentNotificationForDevice({ ...base, view: "ask", note: "I need you" }, phoneHex.slice(0, 16), sealing);
     expect(open(small!)).toMatchObject({
       view: "ask",
       note: "I need you",
@@ -137,7 +166,7 @@ describe("sealed push content", () => {
       risk: "medium",
       files: Array.from({ length: 8 }, (_, i) => ({ path: `${"深い/".repeat(60)}file-${i}.ts`, added: 1, removed: 1 })),
       summary: "要約".repeat(150),
-    }, phoneHex.slice(0, 16), { keys, pairingDir: dir });
+    }, phoneHex.slice(0, 16), sealing);
     expect(big!.length).toBeLessThanOrEqual(2800);
     const fallback = open(big!);
     expect(fallback).toMatchObject({ view: "text", title: "Edit 8 files?" });
@@ -152,7 +181,7 @@ describe("sealed push content", () => {
     };
     const question = sealAgentNotificationForDevice({
       ...base, view: "turn.question.open", question: "問".repeat(400), project: "星".repeat(80), route,
-    }, phoneHex.slice(0, 16), { keys, pairingDir: dir });
+    }, phoneHex.slice(0, 16), sealing);
     expect(question).not.toBeNull();
     expect(question!.length).toBeLessThanOrEqual(2800);
     expect(open(question!)).toMatchObject({

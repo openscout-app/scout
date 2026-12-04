@@ -21,7 +21,7 @@ import {
 
 import type { PinnedHttpsClient } from "@openscout/runtime/mesh/pinned-https-client";
 
-import { buildSignedNodeCard } from "@openscout/runtime";
+import { buildSignedNodeCard, generateNodePqSigningKeyPair } from "@openscout/runtime";
 
 const TLS_PIN = "c".repeat(64);
 const dirs: string[] = [];
@@ -57,7 +57,8 @@ async function network() {
   await s.run(["policy", "sign", "--identity", "owner/identity.json", "--file", "policy-input.json", "--out", "policy.json"]);
   await s.run(["device", "create", "--directory", "device"]);
   await s.run(["device", "create", "--directory", "peer"]);
-  const peer = s.read("peer/device.json").identity;
+  // The peer is a Scout 0.7.2 node: its card carries ML-DSA-65.
+  const peer = { ...s.read("peer/device.json").identity, pqSigning: generateNodePqSigningKeyPair() };
   const card = buildSignedNodeCard(peer, { nodeId: "peer", label: "Peer", version: "test", capabilities: ["scout-access/1"], endpoints: ["https://peer.example"], tls: { spkiFingerprint: TLS_PIN } });
   const policy = s.read("policy.json");
   const device = s.read("device/device.json").identity;

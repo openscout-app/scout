@@ -118,7 +118,10 @@ test("protected broker with unavailable access persistence advertises no scoped 
 }, 15_000);
 
 test("principal and legacy/guest credentials cannot be reused in either enrollment order", async () => {
-  const h = await broker.startBroker({ protectedLocal: true, env: { OPENSCOUT_MESH_GATE: "enforce" } });
+  // The legacy peer here signs with Ed25519 only, as scoped fixtures do. Scout
+  // 0.7.2 refuses that by default; this test is about credential classes, so
+  // its broker runs with the classical emergency switch.
+  const h = await broker.startBroker({ protectedLocal: true, env: { OPENSCOUT_MESH_GATE: "enforce", OPENSCOUT_ALLOW_CLASSICAL_CRYPTO: "1" } });
   await broker.seedBasicConversation(h);
   const node = await broker.getJson<{ card: { keyId: string } }>(h.baseUrl, "/v1/node");
   const admin = (body: object) => broker.postJsonStatus(h.baseUrl, "/v1/access/admin", body);

@@ -1,12 +1,18 @@
 import type { NodeDefinition, TrustedPeerRecord } from "@openscout/protocol";
 import { httpMeshUrlsForNode } from "./mesh-dial-order.js";
 import {
+  PeerNotPostQuantumError,
+  allowClassical,
+  recordPostQuantumRefusal,
+} from "./post-quantum-policy.js";
+import {
   loadOrCreateNodeIdentity,
+  nodeCardPostQuantumRefusal,
   verifySignedNodeCard,
   type NodeIdentity,
   type SignedNodeCard,
 } from "./node-identity.js";
-import { signPeerRequest } from "./mesh-peer-auth.js";
+import { signPeerRequestHybrid } from "./mesh-peer-auth.js";
 import {
   PeerTlsPinError,
   PeerTransportError,
@@ -85,10 +91,11 @@ export class PeerTlsDowngradeError extends Error {
   }
 }
 
-export { PeerTlsPinError, PeerTransportError, PeerTimeoutError };
+export { PeerTlsPinError, PeerTransportError, PeerTimeoutError, PeerNotPostQuantumError };
 
 export function isMeshPeerTrustError(error: unknown): boolean {
   return error instanceof PeerCardVerificationError
+    || error instanceof PeerNotPostQuantumError
     || error instanceof PeerTlsDowngradeError
     || error instanceof PeerTlsPinError;
 }
@@ -140,6 +147,12 @@ export type MeshPeerClientDeps = {
   expectedPeerTlsPin?: (baseUrl: string) => string | undefined;
   /** injectable pinned connector, stubbed in tests exactly as `fetchImpl` is */
   pinnedClient?: PinnedHttpsClient;
+  /**
+   * Called with every card that passed verification (hybrid Ed25519 +
+   * ML-DSA-65 from Scout 0.7.2) and matched the expected key. The broker uses
+   * it to learn the ML-DSA-65 key of a peer enrolled before 0.7.2.
+   */
+  onVerifiedPeerCard?: (card: SignedNodeCard, baseUrl: string) => void;
 };
 
 type PeerCardCacheEntry =
@@ -242,6 +255,11 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
     log(`peer ${baseUrl} presents no signed node card; sending unsigned requests (pre-trust-cone build)`);
   }
 
+  function refusePeer(error: PeerNotPostQuantumError): PeerNotPostQuantumError {
+    recordPostQuantumRefusal(error, now());
+    return error;
+  }
+
   /**
    * The legacy unsigned/plaintext path is only for never-seen, pre-trust-cone
    * peers (§11.4 rule 3). An expected peer that presents no card is refused.
@@ -264,6 +282,15 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
         `peer ${baseUrl} is expected to prove key ${expectedKeyId} but ${why}; refusing the legacy unsigned path`,
         baseUrl,
       );
+    }
+    if (!allowClassical("mesh-signature")) {
+      // A peer with no signed node card predates the trust cone, so it can
+      // neither verify nor send hybrid signatures.
+      throw refusePeer(new PeerNotPostQuantumError({
+        channel: "mesh-signature",
+        peer: baseUrl,
+        reason: `${why}, so it predates signed mesh requests`,
+      }));
     }
     cardCache.set(baseUrl, { kind: "legacy", expiresAt: now() + cardMissCacheTtlMs });
     noteLegacyPeer(baseUrl);
@@ -368,7 +395,7 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
       return fallBackToLegacy(expectation, "it returned a legacy (non-card) node payload");
     }
 
-    if (!verifySignedNodeCard(card, now())) {
+    if (!verifySignedNodeCard(card, now(), { requirePostQuantum: false })) {
       cardCache.delete(baseUrl);
       throw new PeerCardVerificationError(
         `peer ${baseUrl} presented a node card that failed verification; refusing to send`,
@@ -384,6 +411,24 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
         baseUrl,
       );
     }
+
+    // Scout 0.7.2: a genuine card from a classical-only Scout is refused with
+    // what to upgrade, not as a forgery. Its version is signed into the card.
+    const refusal = nodeCardPostQuantumRefusal(card);
+    if (refusal) {
+      cardCache.delete(baseUrl);
+      throw refusePeer(refusal);
+    }
+    if (!allowClassical("node-card")) {
+      if (!verifySignedNodeCard(card, now())) {
+        cardCache.delete(baseUrl);
+        throw new PeerCardVerificationError(
+          `peer ${baseUrl} presented a node card whose ML-DSA-65 signature failed verification; refusing to send`,
+          baseUrl,
+        );
+      }
+    }
+    deps.onVerifiedPeerCard?.(card, baseUrl);
 
     const cardPin = card.tls?.spkiFingerprint;
     const previouslyAdvertised = tlsAdvertised.get(baseUrl);
@@ -464,7 +509,7 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
       const body = typeof init.body === "string" || Buffer.isBuffer(init.body)
         ? init.body
         : undefined;
-      const authHeaders = signPeerRequest(localIdentity(), {
+      const authHeaders = signPeerRequestHybrid(localIdentity(), {
         method,
         path: signingPath,
         body,
