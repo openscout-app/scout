@@ -90,6 +90,21 @@ export type NodeIdentity = {
    * (`ed25519+ml-dsa-65`) node card and peer request authentication.
    */
   pqSigning?: NodePqSigningKeyPair;
+  /**
+   * How this file came to exist on this host: `new` when the key was minted
+   * here (peers that trusted an earlier key must re-approve it), `adopted`
+   * when an existing key was copied into the identity home from a legacy
+   * store. Absent on files written before the identity home existed.
+   */
+  origin?: NodeIdentityOrigin;
+};
+
+export type NodeIdentityOrigin = {
+  reason: "new" | "adopted";
+  /** ms epoch when this file was written for that reason */
+  at: number;
+  /** For `adopted`: the legacy file the key was copied from. */
+  from?: string;
 };
 
 /** §11.2: additive TLS attestation on the signed node card (P1.5). */

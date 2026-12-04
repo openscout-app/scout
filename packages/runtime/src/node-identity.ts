@@ -3,10 +3,12 @@ import {
   generateNodePqSigningKeyPair,
   MLDSA65_PUBLIC_KEY_BYTES,
   MLDSA65_SECRET_KEY_BYTES,
+  nodeFingerprint,
+  nodeKeyId,
   stripBonjourCollisionSuffix,
 } from "./node-identity-wire.js";
 export * from "./node-identity-wire.js";
-import type { NodeIdentity } from "./node-identity-wire.js";
+import type { NodeIdentity, NodeIdentityOrigin } from "./node-identity-wire.js";
 import {
   createPrivateKey,
   createPublicKey,
@@ -24,7 +26,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 import {
   isProdOpenScoutInstance,
@@ -37,8 +39,8 @@ import {
 
 /**
  * Mesh trust cone v2 (docs/proposals/mesh-trust-cone.md): every node owns a
- * long-term Ed25519 identity. The private key never leaves the support
- * directory. Two derived identities have distinct roles:
+ * long-term Ed25519 identity. The private key never leaves the identity home
+ * (see `resolveNodeIdentityHome`). Two derived identities have distinct roles:
  *
  * - key ID — full SHA-256 hex of the public key; the canonical machine
  *   identity (trusted_peers PK, signing header, replay-claim key).
@@ -78,7 +80,9 @@ function hasExplicitIdentityDirectoryOverride(env: Record<string, string | undef
 }
 
 /**
- * Resolve the support directory that owns this host's `node-identity.json`.
+ * Legacy resolver: which state store held this host's `node-identity.json`
+ * before the identity home existed. Now used only to pick which legacy file
+ * the identity home adopts first (`resolveNodeIdentityHome`).
  *
  * On macOS prod installs where `scoutd` launches the broker with
  * `OPENSCOUT_SUPPORT_DIRECTORY=~/Library/Application Support/OpenScout` while
@@ -86,6 +90,9 @@ function hasExplicitIdentityDirectoryOverride(env: Record<string, string | undef
  * `~/.openscout/state`), prefer whichever directory holds the active broker's
  * `.host-info` + `node-identity.json` so outbound peer signing uses the exact
  * Ed25519 key enrolled by `scout mesh enroll`.
+ *
+ * @deprecated The identity no longer lives in a state store. Use
+ * `resolveNodeIdentityHome` (or `nodeIdentityPath`) to find it.
  */
 export function resolveNodeIdentitySupportDirectory(options: {
   supportDirectory?: string;
@@ -132,23 +139,305 @@ export function resolveNodeIdentitySupportDirectory(options: {
   return stateDir;
 }
 
-export function nodeIdentityPath(supportDirectory?: string): string {
-  const dir = resolveNodeIdentitySupportDirectory({ supportDirectory });
-  return join(dir, NODE_IDENTITY_FILE);
+/** Folder under the Scout home that holds this host's mesh keys. */
+export const NODE_IDENTITY_DIRECTORY = "identity";
+
+/** Injectable environment for locating the identity (tests, diagnostics). */
+export type NodeIdentityLocationOptions = {
+  env?: Record<string, string | undefined>;
+  platform?: NodeJS.Platform;
+  home?: string;
+};
+
+export type NodeIdentityHome = {
+  /** Folder that holds `node-identity.json` and `node-tls-identity.json`. */
+  directory: string;
+  /**
+   * True for the per-host identity home (`<Scout home>/identity`). False
+   * when a custom store or a non-prod instance keeps its identity in the
+   * store itself, as before.
+   */
+  canonical: boolean;
+  /**
+   * Stores that held the identity before the identity home existed, in the
+   * order a missing identity is adopted from them. Empty when not canonical.
+   */
+  legacyDirectories: string[];
+};
+
+function envValue(env: Record<string, string | undefined>, key: string): string | undefined {
+  const value = env[key]?.trim();
+  return value ? value : undefined;
 }
 
-export function loadOrCreateNodeIdentity(supportDirectory?: string): NodeIdentity {
-  const path = nodeIdentityPath(supportDirectory);
+function uniquePaths(paths: string[]): string[] {
+  const seen = new Set<string>();
+  return paths.filter((path) => {
+    const key = resolve(path);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/**
+ * Where this host's mesh identity lives.
+ *
+ * A host has one mesh identity. It must not depend on which state store a
+ * process happened to open: on macOS the service and a plain shell have
+ * pointed at different stores, and a store can be recreated by a reinstall.
+ * When either happened, the old resolver silently fell back to another
+ * store's key, and peers ended up trusting two keys for one node.
+ *
+ * For the prod instance, when the store is one of the standard stores
+ * (`<Scout home>/state`, and on macOS the legacy
+ * `~/Library/Application Support/OpenScout`), the identity lives in
+ * `<Scout home>/identity/` — `~/.openscout/identity`, or
+ * `$OPENSCOUT_HOME/identity`. That folder sits beside the stores, not in
+ * them, so moving, deleting or re-pointing a store leaves it alone.
+ *
+ * A custom store (an `OPENSCOUT_SUPPORT_DIRECTORY` outside the standard
+ * ones, as tests and fixtures use) and non-prod instances keep their identity
+ * in the store itself, as before: they are separate nodes by design.
+ */
+export function resolveNodeIdentityHome(
+  options: NodeIdentityLocationOptions & { supportDirectory?: string } = {},
+): NodeIdentityHome {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const home = options.home ?? (env.HOME?.trim() || homedir());
+  const effectiveEnv = options.home !== undefined ? { ...env, HOME: home } : env;
+  const store = options.supportDirectory ?? resolveOpenScoutStateDirectory(effectiveEnv);
+  const inStore: NodeIdentityHome = { directory: store, canonical: false, legacyDirectories: [] };
+  if (!isProdOpenScoutInstance(resolveOpenScoutInstanceName(effectiveEnv))) {
+    return inStore;
+  }
+
+  const defaultScoutHome = join(home, ".openscout");
+  const scoutHome = envValue(env, "OPENSCOUT_HOME") ?? envValue(env, "SCOUT_HOME") ?? defaultScoutHome;
+  const standardStores = [join(scoutHome, "state")];
+  // Stores under the user's home count only for the user's own Scout home.
+  // A relocated OPENSCOUT_HOME (a sandbox) must never adopt the user's key.
+  if (resolve(scoutHome) === resolve(defaultScoutHome)) {
+    standardStores.push(
+      platform === "darwin"
+        ? join(home, "Library", "Application Support", "OpenScout")
+        : join(envValue(env, "XDG_DATA_HOME") ?? join(home, ".local", "share"), "openscout"),
+    );
+  }
+  if (!standardStores.some((dir) => resolve(dir) === resolve(store))) {
+    return inStore;
+  }
+
+  // Keep the old precedence: the store the old resolver would have read
+  // first, then the store this process opened, then the other standard ones.
+  const preferred = resolveNodeIdentitySupportDirectory({
+    supportDirectory: options.supportDirectory,
+    env: effectiveEnv,
+    platform,
+    home,
+  });
+  return {
+    directory: join(scoutHome, NODE_IDENTITY_DIRECTORY),
+    canonical: true,
+    legacyDirectories: uniquePaths([preferred, store, ...standardStores]),
+  };
+}
+
+type IdentityFileSpec = {
+  file: string;
+  label: string;
+  /** Throws when the file at `path` is not a usable identity. */
+  validate: (path: string) => void;
+  /** Writes the adopted copy to `target` (exclusive create). */
+  copy: (source: string, target: string) => void;
+};
+
+function legacyIdentityFiles(home: NodeIdentityHome, file: string): string[] {
+  return home.legacyDirectories
+    .map((dir) => join(dir, file))
+    .filter((path) => existsSync(path));
+}
+
+/** Create the identity home with owner-only access. */
+export function ensureNodeIdentityDirectory(directory: string): void {
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(directory, 0o700);
+  } catch {
+    // best effort; created with a restrictive mode
+  }
+}
+
+function writeExclusive(target: string, contents: string | Buffer): void {
+  try {
+    writeFileSync(target, contents, { mode: 0o600, flag: "wx" });
+  } catch (error) {
+    // Another process adopted or created it first; theirs is the identity.
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return;
+    throw error;
+  }
+  try {
+    chmodSync(target, 0o600);
+  } catch {
+    // best effort; created with a restrictive mode
+  }
+}
+
+/**
+ * Resolve an identity file in the identity home. When it is missing there
+ * and a legacy store holds one, adopt the legacy file (copy, never move)
+ * before returning. Throws rather than letting a caller mint a new key when
+ * a legacy identity exists but none can be read.
+ */
+export function adoptNodeIdentityFile(
+  spec: IdentityFileSpec,
+  options: NodeIdentityLocationOptions & { supportDirectory?: string } = {},
+): string {
+  const home = resolveNodeIdentityHome(options);
+  const target = join(home.directory, spec.file);
+  if (!home.canonical || existsSync(target)) return target;
+  const candidates = legacyIdentityFiles(home, spec.file);
+  if (candidates.length === 0) return target;
+
+  if (!options.supportDirectory && !options.env && !options.home) {
+    assertTestIsolatedUserData(`adopt the ${spec.label}`, "OPENSCOUT_SUPPORT_DIRECTORY");
+  }
+  const unreadable: string[] = [];
+  for (const source of candidates) {
+    try {
+      spec.validate(source);
+    } catch (error) {
+      unreadable.push(`${source} (${error instanceof Error ? error.message : String(error)})`);
+      continue;
+    }
+    ensureNodeIdentityDirectory(home.directory);
+    spec.copy(source, target);
+    console.warn(`[openscout-runtime] mesh identity: adopted ${spec.label} from ${source} into ${home.directory}`);
+    return target;
+  }
+  throw new Error(
+    `Refusing to create a new ${spec.label}: legacy ${spec.file} exists but cannot be read: `
+    + `${unreadable.join("; ")}. Repair it, or move it aside to mint a new identity that peers must re-approve.`,
+  );
+}
+
+/**
+ * Path of an identity file without writing anything: the identity home's
+ * file when present, else the legacy file that would be adopted, else the
+ * identity home's (absent) file.
+ */
+export function peekNodeIdentityFile(
+  file: string,
+  options: NodeIdentityLocationOptions & { supportDirectory?: string } = {},
+): string {
+  const home = resolveNodeIdentityHome(options);
+  const target = join(home.directory, file);
+  if (!home.canonical || existsSync(target)) return target;
+  return legacyIdentityFiles(home, file)[0] ?? target;
+}
+
+const NODE_IDENTITY_SPEC: IdentityFileSpec = {
+  file: NODE_IDENTITY_FILE,
+  label: "node identity",
+  validate: (path) => {
+    readAndValidateNodeIdentity(path);
+  },
+  copy: (source, target) => {
+    const origin: NodeIdentityOrigin = { reason: "adopted", at: Date.now(), from: source };
+    writeExclusive(target, `${JSON.stringify({ ...readAndValidateNodeIdentity(source), origin }, null, 2)}\n`);
+  },
+};
+
+/** Copy a file byte for byte (exclusive create, mode 0600). */
+export function copyIdentityFileExclusive(source: string, target: string): void {
+  writeExclusive(target, readFileSync(source));
+}
+
+/**
+ * Path of this host's `node-identity.json`. Reads only: the file may still
+ * be in a legacy store until a writer adopts it.
+ */
+export function nodeIdentityPath(supportDirectory?: string, options: NodeIdentityLocationOptions = {}): string {
+  return peekNodeIdentityFile(NODE_IDENTITY_FILE, { ...options, supportDirectory });
+}
+
+function adoptedNodeIdentityPath(supportDirectory?: string, options: NodeIdentityLocationOptions = {}): string {
+  return adoptNodeIdentityFile(NODE_IDENTITY_SPEC, { ...options, supportDirectory });
+}
+
+export function loadOrCreateNodeIdentity(
+  supportDirectory?: string,
+  options: NodeIdentityLocationOptions = {},
+): NodeIdentity {
+  const path = adoptedNodeIdentityPath(supportDirectory, options);
   if (existsSync(path)) {
     return readAndValidateNodeIdentity(path);
   }
-  return createNodeIdentity(supportDirectory);
+  return createNodeIdentity(supportDirectory, options);
 }
 
 /** Read the existing host identity without minting a replacement key. */
-export function readNodeIdentity(supportDirectory?: string): NodeIdentity | null {
-  const path = nodeIdentityPath(supportDirectory);
+export function readNodeIdentity(supportDirectory?: string, options: NodeIdentityLocationOptions = {}): NodeIdentity | null {
+  const path = nodeIdentityPath(supportDirectory, options);
   return existsSync(path) ? readAndValidateNodeIdentity(path) : null;
+}
+
+export type NodeIdentityInspection = {
+  home: NodeIdentityHome;
+  /** The file that holds the identity now, or null when there is none. */
+  path: string | null;
+  /** True when the identity is still only in a legacy store (not adopted yet). */
+  pendingAdoption: boolean;
+  keyId: string | null;
+  fingerprint: string | null;
+  origin: NodeIdentityOrigin | null;
+  /** Legacy files whose key differs from the identity in use. */
+  conflictingLegacyFiles: string[];
+  error?: string;
+};
+
+/**
+ * Read-only report on this host's mesh identity, for `scout doctor`.
+ * Never writes, adopts or creates.
+ */
+export function inspectNodeIdentity(
+  options: NodeIdentityLocationOptions & { supportDirectory?: string } = {},
+): NodeIdentityInspection {
+  const home = resolveNodeIdentityHome(options);
+  const target = join(home.directory, NODE_IDENTITY_FILE);
+  const path = peekNodeIdentityFile(NODE_IDENTITY_FILE, options);
+  const base: NodeIdentityInspection = {
+    home,
+    path: existsSync(path) ? path : null,
+    pendingAdoption: home.canonical && path !== target && existsSync(path),
+    keyId: null,
+    fingerprint: null,
+    origin: null,
+    conflictingLegacyFiles: [],
+  };
+  if (!base.path) return base;
+  let identity: NodeIdentity;
+  try {
+    identity = readAndValidateNodeIdentity(base.path);
+  } catch (error) {
+    return { ...base, error: error instanceof Error ? error.message : String(error) };
+  }
+  const conflictingLegacyFiles = legacyIdentityFiles(home, NODE_IDENTITY_FILE).filter((legacy) => {
+    if (legacy === base.path) return false;
+    try {
+      return readAndValidateNodeIdentity(legacy).publicKey !== identity.publicKey;
+    } catch {
+      return false;
+    }
+  });
+  return {
+    ...base,
+    keyId: nodeKeyId(identity.publicKey),
+    fingerprint: nodeFingerprint(identity.publicKey),
+    origin: identity.origin ?? null,
+    conflictingLegacyFiles,
+  };
 }
 
 /**
@@ -159,13 +448,15 @@ export function readNodeIdentity(supportDirectory?: string): NodeIdentity | null
 export function loadOrCreateStableNodeQualifier(
   fallbackName: string,
   supportDirectory?: string,
+  options: NodeIdentityLocationOptions = {},
 ): string {
-  const path = nodeIdentityPath(supportDirectory);
-  const cached = stableNodeQualifierCache.get(path);
+  const cached = stableNodeQualifierCache.get(nodeIdentityPath(supportDirectory, options));
   if (cached) {
     return cached;
   }
-  const identity = loadOrCreateNodeIdentity(supportDirectory);
+  const identity = loadOrCreateNodeIdentity(supportDirectory, options);
+  // After load: the identity may just have been adopted into the identity home.
+  const path = nodeIdentityPath(supportDirectory, options);
   const existing = normalizeNodeQualifier(identity.nodeQualifier);
   if (existing) {
     if (identity.nodeQualifier !== existing) {
@@ -307,20 +598,27 @@ function persistNodeIdentity(path: string, identity: NodeIdentity): void {
   }
 }
 
-function createNodeIdentity(supportDirectory?: string): NodeIdentity {
-  if (!supportDirectory) {
+function createNodeIdentity(supportDirectory: string | undefined, options: NodeIdentityLocationOptions): NodeIdentity {
+  if (!supportDirectory && !options.env && !options.home) {
     assertTestIsolatedUserData("write the node identity", "OPENSCOUT_SUPPORT_DIRECTORY");
   }
-  const path = nodeIdentityPath(supportDirectory);
+  const home = resolveNodeIdentityHome({ ...options, supportDirectory });
+  const path = join(home.directory, NODE_IDENTITY_FILE);
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const createdAt = Date.now();
   const identity: NodeIdentity = {
     version: 1,
     publicKey: publicKey.export({ type: "spki", format: "der" }).toString("base64"),
     privateKey: privateKey.export({ type: "pkcs8", format: "der" }).toString("base64"),
-    createdAt: Date.now(),
+    createdAt,
     pqSigning: generateNodePqSigningKeyPair(),
+    origin: { reason: "new", at: createdAt },
   };
-  mkdirSync(dirname(path), { recursive: true });
+  if (home.canonical) {
+    ensureNodeIdentityDirectory(home.directory);
+  } else {
+    mkdirSync(dirname(path), { recursive: true });
+  }
   try {
     // Exclusive create: a concurrent first-run can never replace an identity
     // that another process already started announcing.
@@ -335,6 +633,13 @@ function createNodeIdentity(supportDirectory?: string): NodeIdentity {
     chmodSync(path, 0o600);
   } catch {
     // best effort; mode on create already restrictive
+  }
+  if (home.canonical) {
+    console.warn(
+      `[openscout-runtime] mesh identity: created a NEW node identity ${nodeFingerprint(identity.publicKey)} `
+      + `at ${path}. No earlier identity was found for this host; peers that trusted an earlier key `
+      + "must re-approve this one.",
+    );
   }
   return identity;
 }

@@ -1,4 +1,4 @@
-import { inspectMeshBridgeCredentialConfig } from "@openscout/runtime/mesh";
+import { inspectMeshBridgeCredentialConfig, inspectNodeIdentity, type NodeIdentityInspection } from "@openscout/runtime/mesh";
 import { resolveMeshRendezvousPublishConfig } from "@openscout/runtime";
 import { resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
 import {
@@ -24,7 +24,7 @@ export function doctorBunReport(version = process.versions.bun) {
     supported: supportedBunVersion(version), upgrade: "bun upgrade" };
 }
 
-export const DOCTOR_CHECK_NAMES = ["broker", "native", "runtimes", "mesh-bridge", "shared-mcp", "probes"] as const;
+export const DOCTOR_CHECK_NAMES = ["broker", "native", "runtimes", "mesh-bridge", "mesh-identity", "shared-mcp", "probes"] as const;
 export type DoctorCheckName = typeof DOCTOR_CHECK_NAMES[number];
 export type DoctorCheck = {
   name: DoctorCheckName;
@@ -91,6 +91,37 @@ export function doctorMeshBridgeCheck(
     ...(!report.ok ? { next: mode === "host-credential"
       ? "Remove unsupported dir from mcp-bridge.json; use the issuer origin or the default relay/rendezvous pair, then run scout mesh bridge connect."
       : "Repair unsupported fields in mcp-bridge.json before starting the bridge; host credential audience is not selected." } : {}) };
+}
+
+/** A newly minted identity stays called out for this long. */
+export const NEW_MESH_IDENTITY_NOTICE_MS = 14 * 24 * 60 * 60 * 1_000;
+
+/** One stable mesh identity per host (see resolveNodeIdentityHome). Read-only. */
+export function doctorMeshIdentityCheck(report: NodeIdentityInspection, now = Date.now()): DoctorCheck {
+  const name = "mesh-identity";
+  if (report.error) return {
+    name, state: "impaired", detail: brief(`Mesh identity unreadable: ${report.error}`),
+    next: "Repair the identity file; moving it aside mints a new key that every peer must re-approve.",
+  };
+  if (!report.path) return {
+    name, state: "working", detail: "No mesh identity yet; the broker creates one when it first starts.",
+  };
+  const key = report.fingerprint ?? "unknown key";
+  if (report.conflictingLegacyFiles.length) return {
+    name, state: "impaired",
+    detail: brief(`This host signs as ${key}, but ${report.conflictingLegacyFiles.join(", ")} holds a different key. `
+      + "Peers that enrolled the other key will refuse this host."),
+    next: "Re-approve this host on its peers (scout mesh enroll); keep only one key.",
+  };
+  if (report.pendingAdoption) return {
+    name, state: "working",
+    detail: brief(`Mesh identity ${key} is still in a legacy store (${report.path}); it moves to ${report.home.directory} at the next broker start.`),
+  };
+  if (report.origin?.reason === "new" && now - report.origin.at < NEW_MESH_IDENTITY_NOTICE_MS) return {
+    name, state: "working",
+    detail: brief(`This host has a new mesh identity ${key} (created ${new Date(report.origin.at).toISOString()}); peers must re-approve it.`),
+  };
+  return { name, state: "working", detail: brief(`Mesh identity ${key} in ${report.home.directory}.`) };
 }
 
 export async function doctorSharedMcpCheck(input: {
@@ -168,6 +199,9 @@ export async function collectDoctorCheck(name: DoctorCheckName, context: ScoutCo
       const config = resolveMeshRendezvousPublishConfig(context.env);
       return doctorMeshBridgeCheck(resolveOpenScoutSupportPaths().supportDirectory, config?.url,
         !config ? "disabled" : config.hostCredential ? "host-credential" : "external");
+    }
+    case "mesh-identity": {
+      return doctorMeshIdentityCheck(inspectNodeIdentity({ env: context.env }));
     }
     case "shared-mcp": {
       return doctorSharedMcpCheck({ env: context.env });

@@ -18,10 +18,15 @@ import {
   X509CertificateGenerator,
 } from "./x509.js";
 
+import { assertTestIsolatedUserData } from "./support-paths.js";
 import {
-  assertTestIsolatedUserData,
-  resolveOpenScoutSupportPaths,
-} from "./support-paths.js";
+  adoptNodeIdentityFile,
+  copyIdentityFileExclusive,
+  ensureNodeIdentityDirectory,
+  peekNodeIdentityFile,
+  resolveNodeIdentityHome,
+  type NodeIdentityLocationOptions,
+} from "./node-identity.js";
 
 /**
  * Mesh trust cone P1.5 (docs/proposals/mesh-trust-cone.md §11.1): every node
@@ -30,7 +35,7 @@ import {
  * does. Only the self-signed certificate is re-issued (expiry/hygiene); the
  * key is retained for the life of the node, so the SPKI fingerprint peers pin
  * (§11.2) never changes from routine renewal. The private key never leaves
- * the support directory.
+ * the identity home, beside `node-identity.json` (see `resolveNodeIdentityHome`).
  *
  * On disk (`node-tls-identity.json`, mode 0600): TLS private key (pkcs8 DER
  * base64), current cert (DER base64), `notAfter`. Written exclusive-first and
@@ -118,6 +123,8 @@ export type TlsCertificateOptions = {
    */
   algorithm?: TlsKeyAlgorithm;
   now?: number;
+  /** Injectable environment for locating the identity home (tests). */
+  location?: NodeIdentityLocationOptions;
 };
 
 /** WebCrypto import/sign parameters for a node:crypto TLS keypair. */
@@ -162,10 +169,22 @@ function generateTlsKeyPair(algorithm: TlsKeyAlgorithm): { publicKey: KeyObject;
     : generateKeyPairSync("ed25519");
 }
 
-export function nodeTlsIdentityPath(supportDirectory?: string): string {
-  const dir = supportDirectory ?? resolveOpenScoutSupportPaths().supportDirectory;
-  return join(dir, NODE_TLS_IDENTITY_FILE);
+/**
+ * Path of this host's `node-tls-identity.json`. Reads only: the file may
+ * still be in a legacy store until `loadOrCreateTlsIdentity` adopts it.
+ */
+export function nodeTlsIdentityPath(supportDirectory?: string, location: NodeIdentityLocationOptions = {}): string {
+  return peekNodeIdentityFile(NODE_TLS_IDENTITY_FILE, { ...location, supportDirectory });
 }
+
+const NODE_TLS_IDENTITY_SPEC = {
+  file: NODE_TLS_IDENTITY_FILE,
+  label: "node TLS identity",
+  validate: (path: string) => {
+    readAndValidateTlsIdentity(path);
+  },
+  copy: copyIdentityFileExclusive,
+};
 
 /**
  * Copy a Buffer into a fresh ArrayBuffer-backed view: WebCrypto's BufferSource
@@ -192,7 +211,7 @@ export async function loadOrCreateTlsIdentity(
   supportDirectory?: string,
   options: TlsCertificateOptions = {},
 ): Promise<NodeTlsIdentity> {
-  const path = nodeTlsIdentityPath(supportDirectory);
+  const path = adoptNodeIdentityFile(NODE_TLS_IDENTITY_SPEC, { ...options.location, supportDirectory });
   if (!existsSync(path)) {
     return createTlsIdentity(supportDirectory, options);
   }
@@ -295,10 +314,12 @@ async function createTlsIdentity(
   supportDirectory: string | undefined,
   options: TlsCertificateOptions,
 ): Promise<NodeTlsIdentity> {
-  if (!supportDirectory) {
+  if (!supportDirectory && !options.location?.env && !options.location?.home) {
     assertTestIsolatedUserData("write the node TLS identity", "OPENSCOUT_SUPPORT_DIRECTORY");
   }
-  const path = nodeTlsIdentityPath(supportDirectory);
+  const home = resolveNodeIdentityHome({ ...options.location, supportDirectory });
+  const path = join(home.directory, NODE_TLS_IDENTITY_FILE);
+  if (home.canonical) ensureNodeIdentityDirectory(home.directory);
   const { publicKey, privateKey } = generateTlsKeyPair(options.algorithm ?? DEFAULT_TLS_KEY_ALGORITHM);
   const keyPair = { publicKey, privateKey };
   const issued = await issueSelfSignedCertificate(keyPair, options);
@@ -332,7 +353,14 @@ async function createTlsIdentity(
     }
     throw error;
   }
-  return identityFromParts(keyPair, issued.der, issued.notAfter);
+  const identity = identityFromParts(keyPair, issued.der, issued.notAfter);
+  if (home.canonical) {
+    console.warn(
+      `[openscout-runtime] mesh identity: created a NEW node TLS identity (SPKI ${identity.spkiFingerprint}) `
+      + `at ${path}. Peers that pinned an earlier TLS key must re-approve this node.`,
+    );
+  }
+  return identity;
 }
 
 function readAndValidateTlsIdentity(path: string): NodeTlsIdentityFile {

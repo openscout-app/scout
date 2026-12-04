@@ -4,8 +4,9 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { DEFAULT_OPENSCOUT_MESH_RELAY_URL, DEFAULT_OPENSCOUT_MESH_RENDEZVOUS_URL } from "@openscout/protocol";
 import { expect, test } from "bun:test";
-import { collectDoctorCheck, doctorBunReport, doctorMeshBridgeCheck, doctorBrokerCheck, doctorNativeCheck, doctorSharedMcpCheck, doctorWorkerCommand, renderDoctorAssessment, renderDoctorCheck, runDoctorCheck } from "./doctor-checks.ts";
+import { collectDoctorCheck, doctorBunReport, doctorMeshBridgeCheck, doctorMeshIdentityCheck, doctorBrokerCheck, doctorNativeCheck, doctorSharedMcpCheck, doctorWorkerCommand, renderDoctorAssessment, renderDoctorCheck, runDoctorCheck } from "./doctor-checks.ts";
 import { writeSharedMcpOptIn } from "@openscout/runtime/extensions";
+import { inspectNodeIdentity, loadOrCreateNodeIdentity } from "@openscout/runtime/mesh";
 import type { BrokerServiceStatus } from "@openscout/runtime/daemon";
 
 const input = { cwd: process.cwd(), env: process.env };
@@ -252,3 +253,27 @@ test("shared-mcp doctor distinguishes opt-in on disk from live listener and flag
     rmSync(serviceDir, { recursive: true, force: true });
   }
 });
+
+test("mesh-identity doctor calls out a new identity and a second key on the same host", () => {
+  const home = mkdtempSync(join(tmpdir(), "scout-doctor-identity-"));
+  try {
+    const location = { env: { HOME: home, OPENSCOUT_INSTANCE: "prod" }, platform: "darwin" as const, home };
+    expect(doctorMeshIdentityCheck(inspectNodeIdentity(location)).detail).toContain("No mesh identity yet");
+
+    loadOrCreateNodeIdentity(undefined, location);
+    const fresh = doctorMeshIdentityCheck(inspectNodeIdentity(location));
+    expect(fresh.state).toBe("working");
+    expect(fresh.detail).toContain("This host has a new mesh identity");
+    expect(fresh.detail).toContain("peers must re-approve it");
+    expect(doctorMeshIdentityCheck(inspectNodeIdentity(location), Date.now() + 30 * 24 * 60 * 60 * 1_000).detail)
+      .toContain(join(home, ".openscout", "identity"));
+
+    loadOrCreateNodeIdentity(join(home, "Library", "Application Support", "OpenScout"));
+    const split = doctorMeshIdentityCheck(inspectNodeIdentity(location));
+    expect(split.state).toBe("impaired");
+    expect(split.detail).toContain("holds a different key");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
