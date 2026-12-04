@@ -260,6 +260,16 @@ function screenApps(input: Fields, params: Record<string, string>, required: boo
     if (app === "any-app" || app === "agent-screen" || !BUNDLE_ID.test(app)) throw new InvalidInput(`apps must be bundle ids such as com.apple.Safari, at most ${SCREEN_APPS_MAX}.`);
   }
   params.apps = apps.join(",");
+  // Pids pick one process of a named app (Scout's own browser, not the operator's
+  // instance of the same app). The agent checks each one belongs to a named app.
+  const pids = input.pids;
+  if (pids === undefined || pids === null) return;
+  const entries = Array.isArray(pids) ? pids : [pids];
+  if (!entries.length || entries.length > SCREEN_APPS_MAX
+    || !entries.every((pid) => typeof pid === "number" && Number.isInteger(pid) && pid > 0 && pid <= 99_999_999)) {
+    throw new InvalidInput(`pids must be a list of 1 to ${SCREEN_APPS_MAX} process ids, each of an app in apps.`);
+  }
+  params.pids = [...new Set(entries as number[])].join(",");
 }
 
 const capped = (value: unknown, max: number = HOST_AGENT_COMPUTER_LIMITS.resultString): string | undefined =>
@@ -1025,7 +1035,36 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
       if (typeof lease.releasedAt === "string" && lease.releasedAt) secrets.delete(leaseId);
       leases.push({ ...lease, held: secrets.has(leaseId) });
     }
-    return { status: 200, body: scrubbed({ connected: true, state: capped(snapshot.state, 64) ?? "idle", leases }) };
+    const liveScreenField = parsed(reply.result ?? {}, "liveScreen");
+    const rawLiveScreen = liveScreenField.value && typeof liveScreenField.value === "object" && !Array.isArray(liveScreenField.value)
+      ? liveScreenField.value as Fields
+      : null;
+    const liveScreen = rawLiveScreen && rawLiveScreen.active === true && typeof rawLiveScreen.screenId === "string"
+      ? {
+          active: true,
+          screenId: capped(rawLiveScreen.screenId, 128),
+          ...(typeof rawLiveScreen.agent === "string" ? { agent: capped(rawLiveScreen.agent, 128) } : {}),
+          ...(typeof rawLiveScreen.displayId === "number" ? { displayId: rawLiveScreen.displayId } : {}),
+          ...(typeof rawLiveScreen.width === "number" ? { width: rawLiveScreen.width } : {}),
+          ...(typeof rawLiveScreen.height === "number" ? { height: rawLiveScreen.height } : {}),
+          ...(typeof rawLiveScreen.originX === "number" ? { originX: rawLiveScreen.originX } : {}),
+          ...(typeof rawLiveScreen.originY === "number" ? { originY: rawLiveScreen.originY } : {}),
+          ...(typeof rawLiveScreen.pip === "boolean" ? { pip: rawLiveScreen.pip } : {}),
+          videoAvailable: typeof rawLiveScreen.videoPort === "number"
+            && rawLiveScreen.videoPort > 0
+            && typeof rawLiveScreen.videoToken === "string"
+            && rawLiveScreen.videoToken.length > 0,
+        }
+      : null;
+    return {
+      status: 200,
+      body: scrubbed({
+        connected: true,
+        state: capped(snapshot.state, 64) ?? "idle",
+        leases,
+        ...(liveScreen ? { liveScreen } : {}),
+      }),
+    };
   }
 
   async function driveTouch(input: Fields): Promise<HostAgentComputerAnswer> {

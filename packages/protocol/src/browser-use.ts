@@ -28,6 +28,34 @@ export const DEFAULT_BROWSER_ADAPTER_ORDER: readonly BrowserAdapterId[] = [
 
 export type BrowserSurfaceMode = "companion" | "managed" | "regular" | "remote";
 
+/**
+ * Where browser automation runs:
+ * - "agent" (default for managed Chrome): Scout Computer's virtual agent screen
+ *   with a live PiP preview and floating supervision HUD so the operator's
+ *   monitors, focus, and pointer stay untouched.
+ * - "live": the operator's live desktop space (explicit exception or companion).
+ */
+export type BrowserScreenSpace = "agent" | "live";
+
+export type BrowserWindowBounds = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+
+export type BrowserSupervisionReceipt = {
+  screen: BrowserScreenSpace;
+  active: boolean;
+  leaseId?: string;
+  screenId?: string;
+  pip?: boolean;
+  consent?: string;
+  note?: string;
+  windowBounds?: BrowserWindowBounds;
+  reason?: string;
+};
+
 export type BrowserActionKind =
   | "open"
   | "snapshot"
@@ -83,6 +111,7 @@ export type BrowserLease = {
   driverId: string;
   adapter: BrowserAdapterId;
   mode: BrowserSurfaceMode;
+  screen?: BrowserScreenSpace;
   profile?: string;
   acquiredAt: number;
   expiresAt: number;
@@ -94,6 +123,10 @@ export type BrowserActionRequest = {
   leaseId?: string;
   adapter?: BrowserAdapterId;
   mode?: BrowserSurfaceMode;
+  /** Where the browser runs: "agent" (virtual agent screen, default for managed Chrome) or "live" (user space). */
+  screen?: BrowserScreenSpace;
+  /** Show live PiP preview of the virtual agent screen when screen is "agent" (default true). */
+  pip?: boolean;
   profile?: string;
   url?: string;
   tabId?: string;
@@ -106,6 +139,8 @@ export type BrowserActionRequest = {
   viewport?: BrowserViewport;
   newTab?: boolean;
   background?: boolean;
+  /** Internal target window bounds resolved from Scout Computer's virtual agent screen. */
+  windowBounds?: BrowserWindowBounds;
   scope?: "tab" | "browser";
   policy?: BrowserOriginPolicy;
 };
@@ -115,6 +150,7 @@ export type BrowserReceipt = {
   action: BrowserActionKind;
   adapter: BrowserAdapterId;
   mode: BrowserSurfaceMode;
+  screen?: BrowserScreenSpace;
   leaseId?: string;
   url?: string;
   title?: string;
@@ -122,6 +158,7 @@ export type BrowserReceipt = {
   controlAvailable: boolean;
   artifactPath?: string;
   snapshot?: unknown;
+  supervision?: BrowserSupervisionReceipt;
   data?: unknown;
   error?: string;
   at: number;

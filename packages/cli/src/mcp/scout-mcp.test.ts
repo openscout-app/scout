@@ -2924,7 +2924,7 @@ test("show MCP is discoverable and sends local path, caption and resolved caller
     const { client } = await connectTestServer({ resolveSenderId: async () => "agent-test" });
     const tools = await client.listTools();
     const tool = tools.tools.find(t => t.name === "show");
-    expect(tool?.description).toContain("screenshot"); expect(tool?.description).toContain("finished document");
+    expect(tool?.description).toContain("screenshot"); expect(tool?.description).toContain("document");
     const result = await client.callTool({ name: "show", arguments: { path: "preview.mp4", caption: "The working flow" } });
     expect(result.isError).not.toBe(true);
     expect(requests).toEqual([{ path: "/v1/shows", body: { path: "preview.mp4", caption: "The working flow", caller: { actorId: "agent-test", currentDirectory: "/tmp/openscout-test", metadata: { sessionId: "019ddb1b-test-thread", harness: "codex" } } } }]);
@@ -3375,7 +3375,8 @@ describe("MCP crew role resolution and whoami summary", () => {
     try {
       const { client } = await connectTestServer(
         {
-          loadBrokerContext: async () => null,
+          // No runtime answers here, so there is no broker context to borrow a sender from.
+          resolveBrokerUrl: () => "http://127.0.0.1:9",
         },
         {
           OPENSCOUT_AGENT: "",

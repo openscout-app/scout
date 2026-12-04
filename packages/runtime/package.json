@@ -1,6 +1,6 @@
 {
   "name": "@openscout/runtime",
-  "version": "0.6.2",
+  "version": "0.7.0",
   "description": "Local runtime foundation for the OpenScout control plane",
   "type": "module",
   "bin": {
@@ -699,6 +699,7 @@
     "@openscout/agent-sessions": "workspace:*",
     "@openscout/protocol": "workspace:*",
     "@peculiar/x509": "1.12.3",
+    "reflect-metadata": "0.2.2",
     "@trpc/server": "^11.16.0",
     "bonjour-service": "^1.4.4",
     "drizzle-orm": "^0.45.2",

@@ -7,7 +7,7 @@
  */
 import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, readlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -17,6 +17,7 @@ import type {
   BrowserLease,
   BrowserProfileInfo,
   BrowserReceipt,
+  BrowserWindowBounds,
 } from "@openscout/protocol";
 import type { BrowserAdapter } from "./adapter.js";
 
@@ -50,6 +51,7 @@ export type ScoutNativeBrowserOptions = {
     cdpPort: number;
     url?: string;
     background?: boolean;
+    windowBounds?: BrowserWindowBounds;
   }) => Promise<void>;
   /** Optional injection for opening a URL in the user's regular Chrome. */
   openRegularUrl?: (url: string, options?: { profileDirectory?: string; profileName?: string }) => Promise<void>;
@@ -240,6 +242,72 @@ async function readDevToolsActivePort(profileDir: string): Promise<number | null
   }
 }
 
+/** The macOS app a Chrome binary belongs to, by bundle id: what a lease names to move its windows. */
+export function chromeBundleIdFor(chromeBin: string): string {
+  if (chromeBin.includes("Google Chrome Canary.app")) return "com.google.Chrome.canary";
+  if (chromeBin.includes("Chromium.app")) return "org.chromium.Chromium";
+  if (chromeBin.includes("Brave Browser.app")) return "com.brave.Browser";
+  return "com.google.Chrome";
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM: the process exists but belongs to someone else.
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * The browser process that holds a profile directory, or null when none is alive.
+ * Chrome writes `SingletonLock` as a symlink to `<host>-<pid>` while it runs, so this
+ * names the process whichever way it was launched (`open -n` hides the pid otherwise).
+ */
+export async function readProfileBrowserPid(
+  profileDir: string,
+  isAlive: (pid: number) => boolean = processAlive,
+): Promise<number | null> {
+  try {
+    const target = await readlink(join(profileDir, "SingletonLock"));
+    const pid = Number(target.slice(target.lastIndexOf("-") + 1));
+    return Number.isInteger(pid) && pid > 0 && isAlive(pid) ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A profile's directory under Scout's root, then Action's, without creating one. */
+function existingProfileDir(supportDir: string, profileName: string): string | null {
+  for (const root of ["Scout/ChromeProfiles", "Action/ChromeProfiles"]) {
+    const dir = join(supportDir, root, profileName);
+    if (existsSync(dir)) return dir;
+  }
+  return null;
+}
+
+export type BrowserProfileProcess = { profile: string; pid: number; bundleId: string };
+
+/**
+ * The running browser behind a Scout browser profile: its pid and its app's bundle id.
+ * The agent screen moves exactly this process, never another instance of the same app
+ * (such as the operator's own Chrome). Null when the profile has no live browser.
+ */
+export async function resolveBrowserProfileProcess(
+  profileName: string,
+  options: { supportDir?: string; chromeBin?: string; isAlive?: (pid: number) => boolean } = {},
+): Promise<BrowserProfileProcess | null> {
+  const name = profileName.trim();
+  if (!name || name.includes("/") || name.startsWith(".")) return null;
+  const dir = existingProfileDir(options.supportDir ?? join(homedir(), "Library/Application Support"), name);
+  if (!dir) return null;
+  const pid = await readProfileBrowserPid(dir, options.isAlive);
+  if (pid === null) return null;
+  const chromeBin = resolveChromeBinary(options.chromeBin);
+  return { profile: name, pid, bundleId: chromeBundleIdFor(chromeBin ?? "") };
+}
+
 const SNAPSHOT_SCRIPT = `(() => {
   const visible = (el) => {
     const r = el.getBoundingClientRect();
@@ -404,14 +472,6 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
   const defaultProfile = options.defaultProfile ?? process.env.SCOUT_BROWSER_PROFILE ?? DEFAULT_PROFILE_NAME;
   const fetchImpl = options.fetchImpl ?? fetch;
 
-  function existingProfileDir(profileName: string): string | null {
-    const scoutDir = join(supportDir, "Scout/ChromeProfiles", profileName);
-    if (existsSync(scoutDir)) return scoutDir;
-    const actionDir = join(supportDir, "Action/ChromeProfiles", profileName);
-    if (existsSync(actionDir)) return actionDir;
-    return null;
-  }
-
   async function discoverManagedProfiles(probeLive = false): Promise<BrowserProfileInfo[]> {
     const [scoutProfiles, actionProfiles] = await Promise.all([
       listProfileDir(join(supportDir, "Scout/ChromeProfiles"), "scout"),
@@ -421,7 +481,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     const merged = [...scoutProfiles, ...actionProfiles.filter((p) => !seen.has(p.name))];
     if (!probeLive) return merged;
     return Promise.all(merged.map(async (profile) => {
-      const dir = existingProfileDir(profile.name);
+      const dir = existingProfileDir(supportDir, profile.name);
       if (!dir) return profile;
       const activePort = await readDevToolsActivePort(dir);
       if (!activePort) return profile;
@@ -444,11 +504,17 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
   }
 
   async function resolveProfileDir(profileName: string): Promise<string> {
-    const existing = existingProfileDir(profileName);
+    const existing = existingProfileDir(supportDir, profileName);
     if (existing) return existing;
     const scoutDir = join(supportDir, "Scout/ChromeProfiles", profileName);
     await mkdir(scoutDir, { recursive: true });
     return scoutDir;
+  }
+
+  async function profilePid(profileName: string): Promise<{ pid?: number }> {
+    const dir = existingProfileDir(supportDir, profileName);
+    const pid = dir ? await readProfileBrowserPid(dir) : null;
+    return pid === null ? {} : { pid };
   }
 
   async function probeCdpPort(port: number): Promise<{ port: number; wsUrl?: string } | null> {
@@ -516,6 +582,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     cdpPort: number;
     url?: string;
     background?: boolean;
+    windowBounds?: BrowserWindowBounds;
   }): Promise<void> {
     const chromeArgs = [
       `--user-data-dir=${args.profileDir}`,
@@ -523,9 +590,15 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
       "--no-first-run",
       "--no-default-browser-check",
       "--disable-background-timer-throttling",
+      ...(args.windowBounds
+        ? [
+            `--window-position=${args.windowBounds.x},${args.windowBounds.y}`,
+            `--window-size=${args.windowBounds.width},${args.windowBounds.height}`,
+          ]
+        : []),
       ...(args.url ? [args.url] : ["about:blank"]),
     ];
-    if (process.platform === "darwin" && args.background) {
+    if (process.platform === "darwin" && (args.background || Boolean(args.windowBounds))) {
       const appBundle = args.chromeBin.includes(".app/Contents/MacOS/")
         ? args.chromeBin.slice(0, args.chromeBin.indexOf(".app/Contents/MacOS/") + 4)
         : args.chromeBin;
@@ -548,6 +621,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     explicitProfile: boolean,
     url?: string,
     background?: boolean,
+    windowBounds?: BrowserWindowBounds,
   ): Promise<{ port: number; wsUrl?: string }> {
     const existing = await findLiveCdpPort(profileName, explicitProfile);
     if (existing) return existing;
@@ -559,7 +633,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     const profileDir = await resolveProfileDir(profileName);
     const cdpPort = await allocateCdpPort();
     const launcher = options.launchChrome ?? defaultLaunchChrome;
-    await launcher({ chromeBin, profileDir, cdpPort, url, background });
+    await launcher({ chromeBin, profileDir, cdpPort, url, background, windowBounds });
 
     const deadline = Date.now() + CHROME_LAUNCH_TIMEOUT_MS;
     while (Date.now() < deadline) {
@@ -820,7 +894,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
       if (!profileName) {
         const managed = await discoverManagedProfiles(true);
         profileName = managed.find((p) => p.active)?.name ?? defaultProfile;
-      } else if (request.action === "open" && request.mode === undefined && !existingProfileDir(profileName)) {
+      } else if (request.action === "open" && request.mode === undefined && !existingProfileDir(supportDir, profileName)) {
         // Guard against accidentally creating a blank managed profile when the caller named a regular Chrome profile.
         const regularProfiles = await readRegularChromeProfiles(chromeUserDataDir);
         const regularMatch = matchRegularProfile(profileName, regularProfiles).match;
@@ -855,7 +929,9 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
             };
           }
           const wasRunning = Boolean(await findLiveCdpPort(profileName, explicitProfile));
-          const cdp = await ensureCdpReady(profileName, explicitProfile, request.url, request.background);
+          const isAgentSpace = request.screen !== "live";
+          const keepBackground = request.background ?? isAgentSpace;
+          const cdp = await ensureCdpReady(profileName, explicitProfile, request.url, keepBackground, request.windowBounds);
           let target: CdpTarget;
           if (!wasRunning) {
             target = await pickTarget(cdp.port, { ...request, url: request.url });
@@ -867,7 +943,26 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
           }
           const pageInfo = await withPage(target, async (session) => {
             await session.call("Page.enable");
-            if (!request.background) {
+            if (request.windowBounds) {
+              const win = await session
+                .call<{ windowId?: number }>("Browser.getWindowForTarget", { targetId: target.id })
+                .catch(() => null);
+              if (typeof win?.windowId === "number") {
+                await session
+                  .call("Browser.setWindowBounds", {
+                    windowId: win.windowId,
+                    bounds: {
+                      left: request.windowBounds.x,
+                      top: request.windowBounds.y,
+                      width: request.windowBounds.width,
+                      height: request.windowBounds.height,
+                      windowState: "normal",
+                    },
+                  })
+                  .catch(() => {});
+              }
+            }
+            if (!keepBackground) {
               await session.call("Page.bringToFront").catch(() => {});
             }
             if (wasRunning && !request.newTab && target.url !== request.url) {
@@ -897,7 +992,13 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
             url: pageInfo.url || request.url,
             title: pageInfo.title,
             controlAvailable: true,
-            data: { tabId: target.id, cdpPort: cdp.port, profile: profileName },
+            data: {
+              tabId: target.id,
+              cdpPort: cdp.port,
+              profile: profileName,
+              // The browser process, so the agent screen can take this instance alone.
+              ...(await profilePid(profileName)),
+            },
             at,
           };
         }

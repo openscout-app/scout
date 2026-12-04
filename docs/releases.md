@@ -145,6 +145,71 @@ node scripts/release-notes.mjs <version>
 `scripts/release-notes.test.mjs` fails when a section from 0.5.1 on has no
 headline bullet.
 
+## 0.7.0 agent space
+
+Scout agents now work on their own screen. Scout Computer gives them a private
+display, a browser of their own and a visual check of what they built, while
+the operator keeps working undisturbed. This release also adds scoped memory
+shared by every harness, revision-bound checkpoints, hybrid post-quantum
+encryption for hub and mesh traffic, and a self-hosted Vercel Board Console.
+Install with `bun add -g @openscout/scout`.
+
+### What's changed
+
+* Give agents their own screen, browser and visual QA with Scout Computer
+* Add scoped memory that every harness on a machine shares
+* Add revision-bound checkpoints and show them in Scout Show
+* Seal hub and mesh traffic with hybrid post-quantum encryption
+* Run a self-hosted Vercel Board Console with Board-native control
+* Add Scout MCP Apps, Session Hub and the Antigravity plugin
+
+### Scout Computer
+
+- Scout Computer MCP tools now share the `scua_` prefix, and its files live
+  under `~/.openscout/computer`.
+- Managed browser automation defaults to the agent's virtual screen. Pass
+  `profile` to `scua_layer_open` or `scua_layer_place` to move only Scout's
+  own browser there; the operator's own Chrome stays on their screen.
+- `scout computer verify` runs an off-screen visual QA pass, and
+  `scout computer doctor` checks readiness.
+- The live agent screen reports a sanitized status, and recordings resolve
+  locally.
+- `scout wm` arranges windows with grids, stages and a code mode.
+- Apps are named by bundle id only; the spawn path is gone.
+
+### Memory and checkpoints
+
+- `scout memory` and the memory MCP tools keep scoped entries (operator,
+  project or role) in a local SQLite store with full-text search. Entries are
+  superseded or forgotten, never edited in place.
+- `scout checkpoint` records an offline, revision-bound checkpoint, and Scout
+  Show displays Git revision metadata and checkpoint exhibits inline.
+- `scout show` bundles a folder into a deterministic brief for an audience.
+
+### Mesh and security
+
+- Hub chunks and mesh traffic can be sealed with hybrid ML-KEM-768 + X25519.
+- Every sender is verified: MCP, `scoutd`, `scout post` and pairing no longer
+  accept local-unverified senders.
+- `scout auth login` registers the host's fleet credential, and status shows
+  it.
+- Mesh enrollment accepts self-signed HTTPS peers and looks hosts up.
+- Host activity counts working sessions without cards and running flights.
+- Actor attribution has a provider-agnostic contract.
+
+### Boards, apps and harnesses
+
+- The self-hosted Vercel Board Console has a Home overview, host hardware
+  specs, a Commands view and Board-native control; boards scope to a project
+  by default.
+- Scout MCP Apps render flights in harnesses that support MCP Apps.
+- Session Hub adds a runner, a hook collector and an artifact sidecar.
+- Scout for Antigravity uses ACP as its default transport and a designated
+  listener.
+- Cursor is a setup target, and skills carry coordination metadata.
+- Unattended Claude runs and runtime-opened terminals use the stored Claude
+  token.
+
 ## 0.5.4 Vercel Board
 
 Scout can now run a Vercel team board: it mirrors the board's channels into

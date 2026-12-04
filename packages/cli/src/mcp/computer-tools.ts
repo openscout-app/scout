@@ -149,10 +149,12 @@ export function registerComputerTools(
       description: "Open the lease's own agent screen: a private virtual display, with a small PiP viewer, where Scout works off the operator's screen." + LEASED +
         " apps (or bundleId) names up to 4 apps by bundle id, each of which the lease must name: all the open windows of those apps move to the agent's own screen, " +
         "and they go back when the run ends. Without apps the screen opens empty. " +
+        "profile names a Scout browser profile (such as agent-browser) whose browser is already running: only that browser process moves, never the operator's own instance of the same app; the lease must name its app (data.apps shows which). " +
         "sharing says who else may use the screen: private (the default), watch (other agents may watch) or act (other agents may watch or act). It works only on a host that serves shared agent screens; anywhere else it is refused.",
       inputSchema: inputs({
         leaseId: z.string().optional(),
         apps: z.array(z.string().min(1)).max(4).optional(),
+        profile: z.string().min(1).optional(),
         sharing: z.enum(["private", "watch", "act"]).optional(),
         bundleId: z.string().optional(),
         width: z.number().int().positive().optional(),
@@ -174,16 +176,20 @@ export function registerComputerTools(
       title: "Scout Computer · Place Apps On Agent Screen",
       description:
         "Move apps onto the lease's agent screen. All the open windows of the named apps move to the agent's own screen, and they go back when the run ends. " +
-        "apps is 1 to 4 bundle ids; the lease must name each one and agent-screen, and include the act tier." + LEASED +
+        "apps is 1 to 4 bundle ids; the lease must name each one and agent-screen, and include the act tier. " +
+        "profile names a running Scout browser profile (such as agent-browser) instead of, or as well as, apps: only that browser process moves, never the operator's own instance of the same app." + LEASED +
         " Until data.apps shows an app onScreen, acts on that app are refused.",
       inputSchema: inputs({
-        apps: z.array(z.string().min(1)).min(1).max(4),
+        apps: z.array(z.string().min(1)).min(1).max(4).optional(),
+        profile: z.string().min(1).optional(),
         leaseId: z.string().optional(),
         screenId: z.string().optional(),
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
-    async (args) => formatReceipt(await client.layerPlace(args)),
+    async (args) => formatReceipt(args.apps?.length || args.profile
+      ? await client.layerPlace(args)
+      : { source: "scout-computer", ok: false, action: "layer_place", error: "pass apps (1 to 4 bundle ids) or profile. Nothing was run.", data: { code: "invalid_params" }, at: Date.now() }),
   );
 
   server.registerTool(

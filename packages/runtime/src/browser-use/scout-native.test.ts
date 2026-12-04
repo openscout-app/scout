@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createScoutNativeBrowserAdapter } from "./scout-native.ts";
+import { chromeBundleIdFor, createScoutNativeBrowserAdapter, readProfileBrowserPid, resolveBrowserProfileProcess } from "./scout-native.ts";
 
 function makeSupportDir(): { dir: string; cleanup: () => void } {
   const dir = mkdtempSync(join(tmpdir(), "scout-native-test-"));
@@ -345,5 +345,33 @@ describe("scout-native browser adapter", () => {
     } finally {
       cleanup();
     }
+  });
+});
+
+describe("scout-native browser profile process", () => {
+  test("reads the browser pid from the profile's SingletonLock, and only while that process lives", async () => {
+    const root = mkdtempSync(join(tmpdir(), "scout-profile-pid-"));
+    try {
+      const dir = join(root, "Scout/ChromeProfiles/agent-browser");
+      mkdirSync(dir, { recursive: true });
+      expect(await readProfileBrowserPid(dir)).toBeNull();
+      symlinkSync("host.local-5613", join(dir, "SingletonLock"));
+      expect(await readProfileBrowserPid(dir, (pid) => pid === 5613)).toBe(5613);
+      expect(await readProfileBrowserPid(dir, () => false)).toBeNull();
+      expect(await resolveBrowserProfileProcess("agent-browser", { supportDir: root, chromeBin: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", isAlive: () => true }))
+        .toEqual({ profile: "agent-browser", pid: 5613, bundleId: "com.google.Chrome" });
+      for (const name of ["work", "../agent-browser", ".hidden", " "]) {
+        expect(await resolveBrowserProfileProcess(name, { supportDir: root, isAlive: () => true })).toBeNull();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("names the app a Chrome binary belongs to", () => {
+    expect(chromeBundleIdFor("/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary")).toBe("com.google.Chrome.canary");
+    expect(chromeBundleIdFor("/Applications/Chromium.app/Contents/MacOS/Chromium")).toBe("org.chromium.Chromium");
+    expect(chromeBundleIdFor("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser")).toBe("com.brave.Browser");
+    expect(chromeBundleIdFor("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")).toBe("com.google.Chrome");
   });
 });
