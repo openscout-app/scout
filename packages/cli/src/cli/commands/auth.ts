@@ -1,7 +1,7 @@
 // `scout auth`: sign in to your Scout account from the terminal.
 //
 // `scout auth login` runs a device sign-in (RFC 8628) against the download
-// host. It shows a short code, opens console.openscout.app/device in the
+// host. It shows a short code, opens openscout.app/device in the
 // browser, and waits while you sign in (or make an account) and approve.
 // The approval comes back as a download key, saved where `scout web login`
 // has always saved it. `--key` keeps the paste path for keys made by hand.
@@ -237,7 +237,7 @@ export function renderAuthCommandHelp(): string {
     "  scout auth status                    Show account sign-in and host fleet identity",
     "  scout auth logout [--all|--host]     Forget saved download key (--all also revokes this host's fleet credential)",
     "",
-    "Signing in opens console.openscout.app, where you sign in or make an account and",
+    "Signing in opens openscout.app, where you sign in or make an account and",
     "approve this terminal with the code it shows. Credentials are saved in the macOS",
     "Keychain (the Secret Service on Linux, otherwise private mode-0600 files).",
     "SCOUT_DIST_KEY overrides the saved download key. OPENSCOUT_DIST_URL points at another host.",

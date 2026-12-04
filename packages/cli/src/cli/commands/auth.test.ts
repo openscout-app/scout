@@ -16,7 +16,7 @@ import { createScoutCommandContext } from "../context.ts";
 import { defaultHostNodeName, fileHostCredentialStore, runAuthCommand } from "./auth.ts";
 import { runWebCommand, type ScoutWebCommandDeps } from "./web.ts";
 
-const HOST = "https://console.openscout.app";
+const HOST = "https://openscout.app";
 const DEVICE_CODE = "a".repeat(64);
 const KEY = "osdist_fromthebrowser0123";
 const VERSION = "9.8.7";
@@ -315,7 +315,7 @@ describe("scout auth host fleet identity", () => {
     expect(defaultHostNodeName("!!!")).toBe("default");
   });
 
-  test("saves osbr_ host credential and valid mcp-bridge.json when server returns host, then reports in status and revokes via console.openscout.app on logout --all", async () => {
+  test("saves osbr_ host credential and valid mcp-bridge.json when server returns host, then reports in status and revokes via openscout.app on logout --all", async () => {
     const hostToken = `osbr_${"f".repeat(64)}`;
     const approvedWithHost = {
       status: 200,
@@ -377,7 +377,7 @@ describe("scout auth host fleet identity", () => {
     expect(softLogout.lines.join("\n")).toContain('Host fleet credential for node "arts-mini" is still saved');
     expect(await hostStore.read()).toBe(hostToken);
 
-    // Logout --all revokes on console.openscout.app and removes host credential
+    // Logout --all revokes on openscout.app and removes host credential
     const revokedUrls: string[] = [];
     const hardLogout = harness();
     const baseFetch = hardLogout.deps.fetchImpl!;
