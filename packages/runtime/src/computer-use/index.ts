@@ -221,13 +221,14 @@ export interface ScoutComputerClient {
     region?: { x: number; y: number; width: number; height: number };
     outputPath?: string;
   }): Promise<ComputerReceipt>;
-  /** Launches or brings forward an app, under a lease. `title` is refused. */
-  focus(options: ComputerTargetSelector & ComputerLeaseRef & { title?: string; launch?: boolean }): Promise<ComputerReceipt>;
-  inspect(options: ComputerTargetSelector & ComputerLeaseRef): Promise<ComputerReceipt>;
+  /** Launches or brings forward an app (or a specific existing window by windowId), under a lease. `title` is refused. */
+  focus(options: ComputerTargetSelector & ComputerLeaseRef & { windowId?: number; title?: string; launch?: boolean }): Promise<ComputerReceipt>;
+  inspect(options: ComputerTargetSelector & ComputerLeaseRef & { windowId?: number }): Promise<ComputerReceipt>;
   /** Every kind runs under a lease. `ocr` reads the target app's window. */
   act(options: {
     kind: ComputerActKind;
     target?: ComputerTargetSelector;
+    windowId?: number;
     leaseId?: string;
     driveToken?: string;
     x?: number;
@@ -562,13 +563,22 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         if (!opts.key) return incomplete("key", leaseId, "pass key.");
         const target = targeted();
         if ("receipt" in target) return target.receipt;
-        return underLease("key", "input.key", "/key", leaseId, { ...target.body, key: opts.key, ...(opts.modifiers?.length ? { modifiers: opts.modifiers } : {}) });
+        return underLease("key", "input.key", "/key", leaseId, {
+          ...target.body,
+          ...(opts.windowId !== undefined ? { windowId: opts.windowId } : {}),
+          key: opts.key,
+          ...(opts.modifiers?.length ? { modifiers: opts.modifiers } : {}),
+        });
       }
       case "type": {
         if (opts.text === undefined) return incomplete("type", leaseId, "pass text.");
         const target = targeted();
         if ("receipt" in target) return target.receipt;
-        return underLease("type", "input.text", "/text", leaseId, { ...target.body, text: opts.text });
+        return underLease("type", "input.text", "/text", leaseId, {
+          ...target.body,
+          ...(opts.windowId !== undefined ? { windowId: opts.windowId } : {}),
+          text: opts.text,
+        });
       }
       case "ax_press":
       case "ax_set": {
@@ -578,6 +588,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         if ("receipt" in target) return target.receipt;
         return underLease(opts.kind, set ? "ui.setValue" : "ui.press", set ? "/set-value" : "/press", leaseId, {
           ...target.body,
+          ...(opts.windowId !== undefined ? { windowId: opts.windowId } : {}),
           label: opts.title,
           ...(opts.role ? { role: opts.role } : {}),
           ...(set ? { value: opts.value } : {}),
@@ -587,7 +598,10 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         // The text in one app's window. The app is named so the host can check it against the lease.
         const target = targeted();
         if ("receipt" in target) return target.receipt;
-        return underLease("ocr", "capture.ocr", "/ocr", leaseId, target.body);
+        return underLease("ocr", "capture.ocr", "/ocr", leaseId, {
+          ...target.body,
+          ...(opts.windowId !== undefined ? { windowId: opts.windowId } : {}),
+        });
       }
       default:
         return incomplete(opts.kind, leaseId, "the host has no leased form of it.");
@@ -906,8 +920,11 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       if (opts.launch && opts.bundleId) return underLease("focus", "app.launch", "/launch", gate.leaseId, { bundleId: opts.bundleId });
       const target = leasedTarget("focus", gate.leaseId, opts);
       if ("receipt" in target) return target.receipt;
-      // Bringing an app forward is an act on the live screen, so it needs a lease that covers it.
-      return underLease("focus", "app.activate", "/activate", gate.leaseId, target.body);
+      // Bringing an app (or one existing window by windowId) forward is an act on the live screen.
+      return underLease("focus", "app.activate", "/activate", gate.leaseId, {
+        ...target.body,
+        ...(opts.windowId !== undefined ? { windowId: opts.windowId } : {}),
+      });
     },
 
     async inspect(opts): Promise<ComputerReceipt> {
@@ -918,7 +935,10 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       if (gate.use === "refuse") return gate.receipt;
       const target = leasedTarget("inspect", gate.leaseId, opts);
       if ("receipt" in target) return target.receipt;
-      return underLease("inspect", "ui.inspect", "/inspect", gate.leaseId, target.body);
+      return underLease("inspect", "ui.inspect", "/inspect", gate.leaseId, {
+        ...target.body,
+        ...(opts.windowId !== undefined ? { windowId: opts.windowId } : {}),
+      });
     },
 
     async act(opts): Promise<ComputerReceipt> {

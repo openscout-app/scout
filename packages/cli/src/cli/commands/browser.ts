@@ -211,10 +211,20 @@ export async function runBrowserCommand(
       adapter: parsed.adapter ?? "scout-native",
     });
     context.output.writeValue(receipt, () => {
-      const profiles = (receipt.data as { profiles?: Array<{ name: string; source: string }> } | undefined)?.profiles ?? [];
+      const profiles = (receipt.data as {
+        profiles?: Array<{ name: string; source: string; mode?: string; directory?: string; active?: boolean; cdpPort?: number }>;
+      } | undefined)?.profiles ?? [];
       return profiles.length
-        ? profiles.map((p) => `${p.name} (${p.source})`).join("\n")
-        : "No managed Chrome profiles found.";
+        ? profiles.map((p) => {
+            const tags = [
+              p.mode ?? "managed",
+              p.source,
+              p.directory && p.directory !== p.name ? `dir=${p.directory}` : null,
+              p.active ? (p.cdpPort ? `active:${p.cdpPort}` : "last-used") : null,
+            ].filter(Boolean).join(", ");
+            return `${p.name} (${tags})`;
+          }).join("\n")
+        : "No Chrome profiles found.";
     });
     return;
   }

@@ -304,10 +304,11 @@ export function registerComputerTools(
     "scua_focus",
     {
       title: "Scout Computer · Focus Window",
-      description: "Launch a macOS app (launch with bundleId) or bring it forward." + LEASED,
+      description: "Launch a macOS app (launch with bundleId), bring an app forward, or raise one existing window by windowId (from scua_windows)." + LEASED,
       inputSchema: inputs({
         bundleId: z.string().optional(),
         pid: z.number().int().positive().optional(),
+        windowId: z.number().int().positive().optional(),
         launch: z.boolean().optional(),
         leaseId: z.string().optional(),
       }, {
@@ -323,10 +324,11 @@ export function registerComputerTools(
     "scua_inspect",
     {
       title: "Scout Computer · Inspect Accessibility",
-      description: "Inspect a macOS app's Accessibility UI tree before acting." + LEASED,
+      description: "Inspect a macOS app's Accessibility UI tree (optionally scoped to one existing windowId from scua_windows) before acting." + LEASED,
       inputSchema: inputs({
         bundleId: z.string().optional(),
         pid: z.number().int().positive().optional(),
+        windowId: z.number().int().positive().optional(),
         leaseId: z.string().optional(),
       }, { app: REMOVED_APP_NAME }),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
@@ -341,13 +343,14 @@ export function registerComputerTools(
       description:
         "Act on an app under a scoped lease: click, type, key, scroll, drag, ax_press, ax_set, or ocr (read the text in the app's window). " +
         "Pass the leaseId from scua_drive_begin, or leave it out to use the last one this session began. The host checks each act against the lease, " +
-        "and it answers lease_pending until the operator decides. type, key, ax_press, ax_set and ocr need a target app (bundleId or pid), and click, scroll and drag need a point. " +
+        "and it answers lease_pending until the operator decides. type, key, ax_press, ax_set and ocr need a target app (bundleId or pid, plus optional windowId from scua_windows to target one exact window), and click, scroll and drag need a point. " +
         "Without a lease the act is refused (scoped_lease_required), an act the lease cannot carry is refused, and once the operator stops or refuses the lease every act is refused until a new drive begin.",
       inputSchema: inputs({
         kind: z.enum(["click", "type", "key", "scroll", "drag", "ax_press", "ax_set", "ocr"]),
         leaseId: z.string().optional(),
         bundleId: z.string().optional(),
         pid: z.number().int().positive().optional(),
+        windowId: z.number().int().positive().optional(),
         x: z.number().optional(),
         y: z.number().optional(),
         toX: z.number().optional(),
@@ -374,6 +377,7 @@ export function registerComputerTools(
         kind: args.kind,
         leaseId: args.leaseId,
         target,
+        windowId: args.windowId,
         x: args.x,
         y: args.y,
         toX: args.toX,

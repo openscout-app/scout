@@ -35,6 +35,8 @@ export interface CdpSessionLike {
 
 export type ScoutNativeBrowserOptions = {
   supportDir?: string;
+  /** Override regular Chrome's User Data directory (defaults to <supportDir>/Google/Chrome on macOS). */
+  chromeUserDataDir?: string;
   cdpPort?: number;
   chromeBin?: string;
   defaultProfile?: string;
@@ -50,7 +52,7 @@ export type ScoutNativeBrowserOptions = {
     background?: boolean;
   }) => Promise<void>;
   /** Optional injection for opening a URL in the user's regular Chrome. */
-  openRegularUrl?: (url: string) => Promise<void>;
+  openRegularUrl?: (url: string, options?: { profileDirectory?: string; profileName?: string }) => Promise<void>;
 };
 
 interface CdpTarget {
@@ -173,7 +175,55 @@ async function listProfileDir(root: string, source: "scout" | "action"): Promise
     const entries = await readdir(root, { withFileTypes: true });
     return entries
       .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
-      .map((entry) => ({ name: entry.name, source }));
+      .map((entry) => ({ name: entry.name, source, mode: "managed" as const }));
+  } catch {
+    return [];
+  }
+}
+
+const SKIPPED_CHROME_PROFILE_DIRS = new Set(["System Profile", "Guest Profile"]);
+
+/**
+ * Reads only non-secret profile directory + display-name metadata from Chrome's
+ * Local State (`profile.last_used` and `profile.info_cache[*].name`). Never reads
+ * emails, account IDs, cookies, or credentials.
+ */
+async function readRegularChromeProfiles(chromeUserDataDir: string): Promise<BrowserProfileInfo[]> {
+  try {
+    const raw = await readFile(join(chromeUserDataDir, "Local State"), "utf8");
+    const parsed = JSON.parse(raw) as {
+      profile?: {
+        last_used?: unknown;
+        info_cache?: Record<string, { name?: unknown; shortcut_name?: unknown } | null>;
+      };
+    };
+    const infoCache = parsed.profile?.info_cache;
+    if (!infoCache || typeof infoCache !== "object") return [];
+    const lastUsed = typeof parsed.profile?.last_used === "string" ? parsed.profile.last_used : null;
+    const profiles: BrowserProfileInfo[] = [];
+    for (const [directory, entry] of Object.entries(infoCache)) {
+      if (!directory || SKIPPED_CHROME_PROFILE_DIRS.has(directory)) continue;
+      if (!entry || typeof entry !== "object") continue;
+      const rawName = typeof entry.name === "string" && entry.name.trim()
+        ? entry.name.trim()
+        : typeof entry.shortcut_name === "string" && entry.shortcut_name.trim()
+          ? entry.shortcut_name.trim()
+          : directory;
+      profiles.push({
+        name: rawName,
+        source: "chrome",
+        mode: "regular",
+        directory,
+        ...(lastUsed === directory ? { active: true } : {}),
+      });
+    }
+    return profiles.sort((a, b) => {
+      if (a.active && !b.active) return -1;
+      if (!a.active && b.active) return 1;
+      if (a.directory === "Default" && b.directory !== "Default") return -1;
+      if (a.directory !== "Default" && b.directory === "Default") return 1;
+      return a.name.localeCompare(b.name);
+    });
   } catch {
     return [];
   }
@@ -345,25 +395,58 @@ function buildFillScript(selector: string | undefined, label: string | undefined
 
 export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptions = {}): BrowserAdapter {
   const supportDir = options.supportDir ?? join(homedir(), "Library/Application Support");
+  const chromeUserDataDir = options.chromeUserDataDir
+    ?? (process.platform === "darwin"
+      ? join(supportDir, "Google/Chrome")
+      : join(homedir(), ".config/google-chrome"));
   const defaultCdpPort = options.cdpPort
     ?? Number(process.env.SCOUT_BROWSER_DEBUG_PORT ?? process.env.ACTION_BROWSER_DEBUG_PORT ?? DEFAULT_CDP_PORT);
   const defaultProfile = options.defaultProfile ?? process.env.SCOUT_BROWSER_PROFILE ?? DEFAULT_PROFILE_NAME;
   const fetchImpl = options.fetchImpl ?? fetch;
 
-  async function discoverProfiles(): Promise<BrowserProfileInfo[]> {
+  function existingProfileDir(profileName: string): string | null {
+    const scoutDir = join(supportDir, "Scout/ChromeProfiles", profileName);
+    if (existsSync(scoutDir)) return scoutDir;
+    const actionDir = join(supportDir, "Action/ChromeProfiles", profileName);
+    if (existsSync(actionDir)) return actionDir;
+    return null;
+  }
+
+  async function discoverManagedProfiles(probeLive = false): Promise<BrowserProfileInfo[]> {
     const [scoutProfiles, actionProfiles] = await Promise.all([
       listProfileDir(join(supportDir, "Scout/ChromeProfiles"), "scout"),
       listProfileDir(join(supportDir, "Action/ChromeProfiles"), "action"),
     ]);
     const seen = new Set(scoutProfiles.map((p) => p.name));
-    return [...scoutProfiles, ...actionProfiles.filter((p) => !seen.has(p.name))];
+    const merged = [...scoutProfiles, ...actionProfiles.filter((p) => !seen.has(p.name))];
+    if (!probeLive) return merged;
+    return Promise.all(merged.map(async (profile) => {
+      const dir = existingProfileDir(profile.name);
+      if (!dir) return profile;
+      const activePort = await readDevToolsActivePort(dir);
+      if (!activePort) return profile;
+      const hit = await probeCdpPort(activePort);
+      if (!hit) return profile;
+      return { ...profile, active: true, cdpPort: hit.port };
+    }));
+  }
+
+  async function discoverProfiles(probeLive = false): Promise<{
+    managed: BrowserProfileInfo[];
+    regular: BrowserProfileInfo[];
+    all: BrowserProfileInfo[];
+  }> {
+    const [managed, regular] = await Promise.all([
+      discoverManagedProfiles(probeLive),
+      readRegularChromeProfiles(chromeUserDataDir),
+    ]);
+    return { managed, regular, all: [...managed, ...regular] };
   }
 
   async function resolveProfileDir(profileName: string): Promise<string> {
+    const existing = existingProfileDir(profileName);
+    if (existing) return existing;
     const scoutDir = join(supportDir, "Scout/ChromeProfiles", profileName);
-    if (existsSync(scoutDir)) return scoutDir;
-    const actionDir = join(supportDir, "Action/ChromeProfiles", profileName);
-    if (existsSync(actionDir)) return actionDir;
     await mkdir(scoutDir, { recursive: true });
     return scoutDir;
   }
@@ -381,18 +464,50 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     }
   }
 
-  async function findLiveCdpPort(profileName?: string): Promise<{ port: number; wsUrl?: string } | null> {
-    const names = [profileName, defaultProfile].filter((v): v is string => Boolean(v));
-    for (const name of names) {
-      for (const root of ["Scout/ChromeProfiles", "Action/ChromeProfiles"]) {
-        const activePort = await readDevToolsActivePort(join(supportDir, root, name));
-        if (activePort) {
-          const hit = await probeCdpPort(activePort);
-          if (hit) return hit;
-        }
+  async function findLiveCdpPortForProfile(profileName: string): Promise<{ port: number; wsUrl?: string } | null> {
+    for (const root of ["Scout/ChromeProfiles", "Action/ChromeProfiles"]) {
+      const activePort = await readDevToolsActivePort(join(supportDir, root, profileName));
+      if (activePort) {
+        const hit = await probeCdpPort(activePort);
+        if (hit) return hit;
       }
     }
-    return probeCdpPort(defaultCdpPort);
+    return null;
+  }
+
+  async function findLiveCdpPort(profileName?: string, explicit = false): Promise<{ port: number; wsUrl?: string; profile?: string } | null> {
+    if (profileName) {
+      const direct = await findLiveCdpPortForProfile(profileName);
+      if (direct) return { ...direct, profile: profileName };
+    }
+    // Check whether any other managed profile currently owns defaultCdpPort.
+    const managed = await discoverManagedProfiles(true);
+    const activeProfiles = managed.filter((p) => p.active && p.cdpPort !== undefined);
+    if (!explicit) {
+      if (activeProfiles[0]) {
+        const hit = await probeCdpPort(activeProfiles[0].cdpPort!);
+        if (hit) return { ...hit, profile: activeProfiles[0].name };
+      }
+      const fallback = await probeCdpPort(defaultCdpPort);
+      return fallback ? { ...fallback, profile: profileName ?? defaultProfile } : null;
+    }
+    // When an explicit profile was requested, never silently hijack a different running profile's port.
+    const ownerOfDefault = activeProfiles.find((p) => p.cdpPort === defaultCdpPort && p.name !== profileName);
+    if (ownerOfDefault) return null;
+    const fallback = await probeCdpPort(defaultCdpPort);
+    return fallback ? { ...fallback, profile: profileName } : null;
+  }
+
+  async function allocateCdpPort(): Promise<number> {
+    const managed = await discoverManagedProfiles(true);
+    const usedPorts = new Set(managed.map((p) => p.cdpPort).filter((p): p is number => typeof p === "number"));
+    for (let offset = 0; offset < 20; offset += 1) {
+      const candidate = defaultCdpPort + offset;
+      if (usedPorts.has(candidate)) continue;
+      const busy = await probeCdpPort(candidate);
+      if (!busy) return candidate;
+    }
+    return defaultCdpPort;
   }
 
   async function defaultLaunchChrome(args: {
@@ -428,8 +543,13 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     child.unref();
   }
 
-  async function ensureCdpReady(profileName: string, url?: string, background?: boolean): Promise<{ port: number; wsUrl?: string }> {
-    const existing = await findLiveCdpPort(profileName);
+  async function ensureCdpReady(
+    profileName: string,
+    explicitProfile: boolean,
+    url?: string,
+    background?: boolean,
+  ): Promise<{ port: number; wsUrl?: string }> {
+    const existing = await findLiveCdpPort(profileName, explicitProfile);
     if (existing) return existing;
 
     const chromeBin = resolveChromeBinary(options.chromeBin);
@@ -437,17 +557,18 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
       throw new Error("Google Chrome was not found on this host. Set SCOUT_CHROME_BIN or install Google Chrome.");
     }
     const profileDir = await resolveProfileDir(profileName);
+    const cdpPort = await allocateCdpPort();
     const launcher = options.launchChrome ?? defaultLaunchChrome;
-    await launcher({ chromeBin, profileDir, cdpPort: defaultCdpPort, url, background });
+    await launcher({ chromeBin, profileDir, cdpPort, url, background });
 
     const deadline = Date.now() + CHROME_LAUNCH_TIMEOUT_MS;
     while (Date.now() < deadline) {
-      const activePort = (await readDevToolsActivePort(profileDir)) ?? defaultCdpPort;
+      const activePort = (await readDevToolsActivePort(profileDir)) ?? cdpPort;
       const ready = await probeCdpPort(activePort);
       if (ready) return ready;
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
-    throw new Error(`Managed Chrome launched with profile '${profileName}' but DevTools did not respond on port ${defaultCdpPort}.`);
+    throw new Error(`Managed Chrome launched with profile '${profileName}' but DevTools did not respond on port ${cdpPort}.`);
   }
 
   async function listPageTargets(port: number): Promise<CdpTarget[]> {
@@ -507,28 +628,85 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     }
   }
 
-  async function defaultOpenRegularUrl(url: string): Promise<void> {
+  async function defaultOpenRegularUrl(
+    url: string,
+    regularOptions?: { profileDirectory?: string; profileName?: string },
+  ): Promise<void> {
     if (process.platform === "darwin") {
+      if (regularOptions?.profileDirectory) {
+        const chromeBin = resolveChromeBinary(options.chromeBin);
+        if (chromeBin) {
+          // Invoking the Chrome binary directly hands off over Chrome's singleton IPC
+          // to that exact profile window, whereas `open -a ... --args` drops `--args`
+          // when Chrome is already running.
+          const child = spawn(chromeBin, [`--profile-directory=${regularOptions.profileDirectory}`, url], {
+            detached: true,
+            stdio: "ignore",
+          });
+          child.unref();
+          return;
+        }
+      }
       await execFileAsync("open", ["-a", "Google Chrome", url], { timeout: 5_000 });
       return;
     }
+    if (regularOptions?.profileDirectory) {
+      const chromeBin = resolveChromeBinary(options.chromeBin);
+      if (chromeBin) {
+        const child = spawn(chromeBin, [`--profile-directory=${regularOptions.profileDirectory}`, url], {
+          detached: true,
+          stdio: "ignore",
+        });
+        child.unref();
+        return;
+      }
+    }
     await execFileAsync("xdg-open", [url], { timeout: 5_000 });
+  }
+
+  function matchRegularProfile(
+    requested: string | undefined,
+    regularProfiles: BrowserProfileInfo[],
+  ): { match: BrowserProfileInfo | null; error?: string } {
+    if (!requested) {
+      const lastUsed = regularProfiles.find((p) => p.active) ?? regularProfiles[0] ?? null;
+      return { match: lastUsed };
+    }
+    const needle = requested.trim().toLowerCase();
+    const byDir = regularProfiles.find((p) => p.directory?.toLowerCase() === needle);
+    if (byDir) return { match: byDir };
+    const byName = regularProfiles.find((p) => p.name.toLowerCase() === needle);
+    if (byName) return { match: byName };
+    if (regularProfiles.length > 0) {
+      const choices = regularProfiles
+        .map((p) => (p.directory && p.directory !== p.name ? `${p.name} (${p.directory})` : p.name))
+        .join(", ");
+      return {
+        match: null,
+        error: `Unknown regular Chrome profile '${requested}'. Available regular Chrome profiles: ${choices}.`,
+      };
+    }
+    return {
+      match: { name: requested.trim(), source: "chrome", mode: "regular", directory: requested.trim() },
+    };
   }
 
   return {
     id: "scout-native",
 
     async health(): Promise<BrowserAdapterHealth> {
-      const profiles = await discoverProfiles();
+      const discovered = await discoverProfiles(true);
       const live = await findLiveCdpPort();
       const chromeBin = resolveChromeBinary(options.chromeBin);
+      const activeManaged = discovered.managed.find((p) => p.active);
       if (live) {
         return {
           id: "scout-native",
           available: true,
           mode: "managed",
           bridgeUrl: `http://127.0.0.1:${live.port}`,
-          profiles: profiles.map((p, idx) => ({ ...p, active: idx === 0 })),
+          profiles: discovered.all,
+          ...(activeManaged ? {} : {}),
         };
       }
       return {
@@ -536,9 +714,9 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
         available: Boolean(chromeBin),
         mode: "managed",
         bridgeUrl: `http://127.0.0.1:${defaultCdpPort}`,
-        profiles,
+        profiles: discovered.all,
         reason: chromeBin
-          ? profiles.length > 0
+          ? discovered.managed.length > 0
             ? "Managed non-headless Chrome ready (auto-launches on first open)."
             : `Non-headless Chrome ready (auto-creates '${defaultProfile}' profile on first open).`
           : "Google Chrome binary not found on this host.",
@@ -547,10 +725,10 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
 
     async execute(request: BrowserActionRequest, lease?: BrowserLease): Promise<BrowserReceipt> {
       const at = Date.now();
-      const profileName = request.profile ?? lease?.profile ?? defaultProfile;
 
       if (request.action === "profiles") {
-        const profiles = await discoverProfiles();
+        const discovered = await discoverProfiles(true);
+        const activeManagedProfile = discovered.managed.find((p) => p.active)?.name ?? null;
         return {
           ok: true,
           action: "profiles",
@@ -558,7 +736,13 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
           mode: "managed",
           leaseId: lease?.leaseId,
           controlAvailable: true,
-          data: { profiles, defaultProfile },
+          data: {
+            profiles: discovered.all,
+            managedProfiles: discovered.managed,
+            regularProfiles: discovered.regular,
+            activeManagedProfile,
+            defaultProfile,
+          },
           at,
         };
       }
@@ -566,8 +750,29 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
       if (request.mode === "regular") {
         if (request.action === "open" && request.url) {
           try {
+            const regularProfiles = await readRegularChromeProfiles(chromeUserDataDir);
+            const resolved = matchRegularProfile(request.profile, regularProfiles);
+            if (resolved.error) {
+              return {
+                ok: false,
+                action: "open",
+                adapter: "scout-native",
+                mode: "regular",
+                leaseId: lease?.leaseId,
+                url: request.url,
+                controlAvailable: false,
+                error: resolved.error,
+                data: { regularProfiles },
+                at,
+              };
+            }
             const opener = options.openRegularUrl ?? defaultOpenRegularUrl;
-            await opener(request.url);
+            const profileDirectory = resolved.match?.directory;
+            const profileName = resolved.match?.name;
+            await opener(
+              request.url,
+              profileDirectory ? { profileDirectory, profileName } : undefined,
+            );
             return {
               ok: true,
               action: "open",
@@ -576,7 +781,11 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
               leaseId: lease?.leaseId,
               url: request.url,
               controlAvailable: false,
-              data: { note: "Opened in regular Chrome (open-only handoff; use Scout Computer or Scout Browser Companion for DOM control)." },
+              data: {
+                ...(profileName ? { profile: profileName } : {}),
+                ...(profileDirectory ? { profileDirectory } : {}),
+                note: "Opened in regular Chrome (open-only handoff; use Scout Computer or Scout Browser Companion for DOM control).",
+              },
               at,
             };
           } catch (error) {
@@ -606,6 +815,31 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
         };
       }
 
+      const explicitProfile = Boolean(request.profile);
+      let profileName = request.profile ?? lease?.profile;
+      if (!profileName) {
+        const managed = await discoverManagedProfiles(true);
+        profileName = managed.find((p) => p.active)?.name ?? defaultProfile;
+      } else if (request.action === "open" && request.mode === undefined && !existingProfileDir(profileName)) {
+        // Guard against accidentally creating a blank managed profile when the caller named a regular Chrome profile.
+        const regularProfiles = await readRegularChromeProfiles(chromeUserDataDir);
+        const regularMatch = matchRegularProfile(profileName, regularProfiles).match;
+        if (regularMatch) {
+          return {
+            ok: false,
+            action: "open",
+            adapter: "scout-native",
+            mode: "managed",
+            leaseId: lease?.leaseId,
+            url: request.url,
+            controlAvailable: true,
+            error: `Profile '${profileName}' is a regular Chrome profile (${regularMatch.directory}), not a managed Chrome profile. Pass mode: "regular" to open it in regular Chrome, or pass mode: "managed" to create a new managed profile.`,
+            data: { regularProfile: regularMatch },
+            at,
+          };
+        }
+      }
+
       try {
         if (request.action === "open") {
           if (!request.url) {
@@ -620,8 +854,8 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
               at,
             };
           }
-          const wasRunning = Boolean(await findLiveCdpPort(profileName));
-          const cdp = await ensureCdpReady(profileName, request.url, request.background);
+          const wasRunning = Boolean(await findLiveCdpPort(profileName, explicitProfile));
+          const cdp = await ensureCdpReady(profileName, explicitProfile, request.url, request.background);
           let target: CdpTarget;
           if (!wasRunning) {
             target = await pickTarget(cdp.port, { ...request, url: request.url });
@@ -668,7 +902,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
           };
         }
 
-        const cdp = await findLiveCdpPort(profileName);
+        const cdp = await findLiveCdpPort(profileName, explicitProfile);
         if (!cdp) {
           return {
             ok: false,
@@ -693,6 +927,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
             controlAvailable: true,
             data: {
               cdpPort: cdp.port,
+              profile: cdp.profile ?? profileName,
               tabs: targets.map((t, idx) => ({ id: t.id, title: t.title, url: t.url, active: idx === 0 })),
             },
             at,

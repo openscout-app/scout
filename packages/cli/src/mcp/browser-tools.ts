@@ -40,7 +40,7 @@ export function registerBrowserTools(
   server.registerTool(
     "scua_browser_profiles",
     {
-      description: "List persistent non-headless Chrome profiles available to Scout (including existing Action profiles).",
+      description: "List persistent Chrome profiles available to Scout: both managed Chrome profiles (Scout/Action CDP) with live active state, and regular Chrome profiles (name + directory from Local State).",
       inputSchema: {},
     },
     async () => {
@@ -56,7 +56,7 @@ export function registerBrowserTools(
   server.registerTool(
     "scua_browser_open",
     {
-      description: "Open a URL in a real non-headless browser through Scout (prefers live Chrome/Safari companion, then auto-launched managed Chrome over CDP, then Safari). Use this instead of headless browsers.",
+      description: "Open a URL in a real non-headless browser through Scout. Pass mode: 'regular' + profile (display name or directory, e.g. 'Work' or 'Profile 1') to target an exact regular Chrome profile, or mode: 'managed' + profile for a persistent CDP-controlled Chrome profile (defaults to the active running managed profile).",
       inputSchema: {
         url: z.string().url(),
         profile: z.string().optional(),
