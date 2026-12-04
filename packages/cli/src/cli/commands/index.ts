@@ -36,6 +36,7 @@ export type ScoutCommandName =
   | "decision"
   | "permissions"
   | "diff"
+  | "checkpoint"
   | "browser"
   | "computer"
   | "wm"
@@ -159,6 +160,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./permissions.ts")).runPermissionsCommand;
     case "diff":
       return (await import("./diff.ts")).runDiffCommand;
+    case "checkpoint":
+      return (await import("./checkpoint.ts")).runCheckpointCommand;
     case "browser":
       return (await import("./browser.ts")).runBrowserCommand;
     case "computer":
