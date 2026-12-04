@@ -12,6 +12,25 @@ import {
 } from "@openscout/protocol";
 
 import { resolveOpenScoutSupportPaths } from "./support-paths.js";
+import { PEER_NOT_POST_QUANTUM, recordPostQuantumRefusal } from "./post-quantum-policy.js";
+
+/**
+ * Records each `peer_not_post_quantum` refusal the iroh bridge printed: the
+ * QUIC connection negotiated a classical key exchange instead of
+ * X25519MLKEM768. Incoming refusals name the peer as `iroh peer <id>: ...`.
+ */
+export function recordIrohPostQuantumRefusals(text: string, fallbackPeer = "an iroh peer"): number {
+  let recorded = 0;
+  for (const line of text.split("\n")) {
+    const at = line.indexOf(`${PEER_NOT_POST_QUANTUM}: `);
+    if (at === -1) continue;
+    const peer = /iroh peer ([0-9a-z]+)/u.exec(line)?.[1] ?? fallbackPeer;
+    const reason = /negotiated ([^,]+), not X25519MLKEM768/u.exec(line)?.[1] ?? "classical QUIC key exchange";
+    recordPostQuantumRefusal({ channel: "iroh", peer: `iroh ${peer.slice(0, 16)}`, reason: `its iroh QUIC connection negotiated ${reason}` });
+    recorded += 1;
+  }
+  return recorded;
+}
 
 export type IrohBridgeMeshRoute =
   | "messages"
@@ -194,7 +213,9 @@ export async function startIrohBridgeServe(options: IrohBridgeServeOptions): Pro
     });
 
     child.stderr.on("data", (chunk) => {
-      stderrBuffer += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+      const text = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+      stderrBuffer += text;
+      recordIrohPostQuantumRefusals(text);
     });
 
     child.stdout.on("data", (chunk) => {
@@ -327,6 +348,7 @@ export async function forwardIrohMeshEnvelope<TResponse>(
 
   const [stdout, stderr] = await Promise.all([stdoutPromise, stderrPromise]);
   if (exitCode !== 0) {
+    recordIrohPostQuantumRefusals(stderr, entrypoint.endpointId);
     throw new Error(stderr.trim() || stdout.trim() || `Iroh bridge exited with ${exitCode}`);
   }
 

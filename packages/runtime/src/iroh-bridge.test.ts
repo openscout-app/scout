@@ -8,7 +8,9 @@ import {
   OPENSCOUT_MESH_PROTOCOL_VERSION,
 } from "@openscout/protocol";
 
+import { listPostQuantumRefusals, resetPostQuantumState } from "./post-quantum-policy.js";
 import {
+  recordIrohPostQuantumRefusals,
   resolveIrohMeshEntrypointFromEnv,
   startIrohBridgeServe,
   type IrohBridgeService,
@@ -108,4 +110,20 @@ test("rejects and terminates an old sidecar rather than advertising unsigned for
     try { process.kill(pid, 0); await Bun.sleep(10); } catch { alive = false; }
   }
   expect(alive).toBe(false);
+});
+
+describe("iroh post-quantum refusals", () => {
+  test("the bridge's refusal lines are recorded for scout doctor and scout hosts", () => {
+    resetPostQuantumState();
+    const stderr = [
+      "INFO accepted connection",
+      "Error: iroh peer 9f2c1d0a7b6e5f4d3c2b1a0918273645: peer_not_post_quantum: the iroh connection negotiated X25519, not X25519MLKEM768; the peer must upgrade to Scout 0.7.2 or newer: run `scout update` on that machine.",
+    ].join("\n");
+    expect(recordIrohPostQuantumRefusals(stderr)).toBe(1);
+    expect(listPostQuantumRefusals()).toMatchObject([{
+      channel: "iroh", peer: "iroh 9f2c1d0a7b6e5f4d", reason: "its iroh QUIC connection negotiated X25519",
+    }]);
+    expect(recordIrohPostQuantumRefusals("ordinary failure: connection reset")).toBe(0);
+    resetPostQuantumState();
+  });
 });

@@ -37,7 +37,8 @@ export type PostQuantumChannel =
   | "node-card"
   | "pairing"
   | "push"
-  | "hub";
+  | "hub"
+  | "iroh";
 
 type Env = Record<string, string | undefined>;
 

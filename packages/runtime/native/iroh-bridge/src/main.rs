@@ -157,6 +157,55 @@ fn install_post_quantum_tls_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
+const ALLOW_CLASSICAL_CRYPTO_ENV: &str = "OPENSCOUT_ALLOW_CLASSICAL_CRYPTO";
+
+fn classical_crypto_allowed() -> bool {
+    std::env::var(ALLOW_CLASSICAL_CRYPTO_ENV).as_deref() == Ok("1")
+}
+
+/// The TLS key-exchange group a QUIC connection negotiated.
+fn negotiated_key_exchange_group(
+    connection: &iroh::endpoint::Connection,
+) -> Option<rustls::NamedGroup> {
+    connection
+        .handshake_data()?
+        .downcast::<noq_proto::crypto::rustls::HandshakeData>()
+        .ok()
+        .map(|data| data.negotiated_key_exchange_group)
+}
+
+/// Scout 0.7.2: a peer connection must have negotiated hybrid X25519MLKEM768.
+///
+/// The endpoint's rustls provider also serves relay and address-lookup HTTPS,
+/// and the n0 relays offer only classical groups, so the provider cannot be
+/// pinned. Each peer connection is checked here instead, before any request
+/// is read or sent. `OPENSCOUT_ALLOW_CLASSICAL_CRYPTO=1` is the logged
+/// emergency switch.
+fn post_quantum_refusal(group: Option<rustls::NamedGroup>, allow_classical: bool) -> Option<String> {
+    if group == Some(rustls::NamedGroup::X25519MLKEM768) {
+        return None;
+    }
+    if allow_classical {
+        eprintln!(
+            "openscout-iroh-bridge: WARNING: {ALLOW_CLASSICAL_CRYPTO_ENV}=1 — accepting an iroh connection that negotiated {group:?}, not X25519MLKEM768"
+        );
+        return None;
+    }
+    Some(format!(
+        "peer_not_post_quantum: the iroh connection negotiated {group:?}, not X25519MLKEM768; the peer must upgrade to Scout 0.7.2 or newer: run `scout update` on that machine."
+    ))
+}
+
+fn require_post_quantum(connection: &iroh::endpoint::Connection) -> Result<()> {
+    if let Some(refusal) =
+        post_quantum_refusal(negotiated_key_exchange_group(connection), classical_crypto_allowed())
+    {
+        connection.close(4008u32.into(), b"peer_not_post_quantum");
+        anyhow::bail!(refusal);
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     install_post_quantum_tls_provider();
@@ -254,6 +303,10 @@ async fn forward_once(
         .connect(endpoint_addr, OPENSCOUT_IROH_MESH_ALPN)
         .await
         .context("connect to remote Iroh endpoint")?;
+    if let Err(error) = require_post_quantum(&connection) {
+        endpoint.close().await;
+        return Err(error);
+    }
     let (mut send, mut recv) = connection.open_bi().await.context("open stream")?;
     let request = BridgeRequest {
         route,
@@ -283,6 +336,9 @@ async fn handle_incoming(
     client: reqwest::Client,
 ) -> Result<()> {
     let connection = incoming.await.context("accept connection")?;
+    // The runtime reads this line from stderr and records the refusal.
+    require_post_quantum(&connection)
+        .with_context(|| format!("iroh peer {}", connection.remote_id()))?;
     let (mut send, mut recv) = connection.accept_bi().await.context("accept stream")?;
     let request_bytes = recv
         .read_to_end(MAX_MESH_FRAME_BYTES)
@@ -527,5 +583,66 @@ mod tests {
             provider.kx_groups.first().map(|group| group.name()),
             Some(rustls::NamedGroup::X25519MLKEM768)
         );
+    }
+
+    async fn local_endpoint(
+        kx_groups: Option<Vec<&'static dyn rustls::crypto::SupportedKxGroup>>,
+        alpn: bool,
+    ) -> Endpoint {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        if let Some(groups) = kx_groups {
+            provider.kx_groups = groups;
+        }
+        let mut builder = Endpoint::builder(presets::Minimal)
+            .crypto_provider(std::sync::Arc::new(provider))
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind_addr("127.0.0.1:0")
+            .unwrap();
+        if alpn {
+            builder = builder.alpns(vec![OPENSCOUT_IROH_MESH_ALPN.to_vec()]);
+        }
+        builder.bind().await.unwrap()
+    }
+
+    async fn negotiated_with(
+        server_groups: Option<Vec<&'static dyn rustls::crypto::SupportedKxGroup>>,
+    ) -> Option<rustls::NamedGroup> {
+        let server = local_endpoint(server_groups, true).await;
+        let client = local_endpoint(None, false).await;
+        let accept = server.clone();
+        let accepted = tokio::spawn(async move {
+            let connection = accept.accept().await.unwrap().await.unwrap();
+            negotiated_key_exchange_group(&connection)
+        });
+        let connection = client
+            .connect(server.addr(), OPENSCOUT_IROH_MESH_ALPN)
+            .await
+            .unwrap();
+        let client_group = negotiated_key_exchange_group(&connection);
+        let server_group = accepted.await.unwrap();
+        assert_eq!(client_group, server_group);
+        connection.close(0u32.into(), b"done");
+        client.close().await;
+        server.close().await;
+        client_group
+    }
+
+    #[tokio::test]
+    async fn bridge_peers_negotiate_x25519mlkem768() {
+        install_post_quantum_tls_provider();
+        let group = negotiated_with(None).await;
+        assert_eq!(group, Some(rustls::NamedGroup::X25519MLKEM768));
+        assert_eq!(post_quantum_refusal(group, false), None);
+    }
+
+    #[tokio::test]
+    async fn a_classical_only_peer_is_refused_unless_the_switch_is_on() {
+        install_post_quantum_tls_provider();
+        let group = negotiated_with(Some(vec![rustls::crypto::aws_lc_rs::kx_group::X25519])).await;
+        assert_eq!(group, Some(rustls::NamedGroup::X25519));
+        let refusal = post_quantum_refusal(group, false).unwrap();
+        assert!(refusal.starts_with("peer_not_post_quantum: the iroh connection negotiated Some(X25519), not X25519MLKEM768"));
+        assert!(refusal.contains("run `scout update` on that machine"));
+        assert_eq!(post_quantum_refusal(group, true), None);
     }
 }
