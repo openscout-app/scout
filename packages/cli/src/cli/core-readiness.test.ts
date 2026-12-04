@@ -32,7 +32,7 @@ function fixture() {
   return { root, marker, env };
 }
 test("the default assessment contains only core checks, never CA or private Web-PTY prerequisites", () => {
-  expect([...DOCTOR_CHECK_NAMES]).toEqual(["broker", "native", "runtimes", "mesh-bridge", "probes"]);
+  expect([...DOCTOR_CHECK_NAMES]).toEqual(["broker", "native", "runtimes", "mesh-bridge", "shared-mcp", "probes"]);
 });
 test("real source setup is headless/core-only even with hostile private dependency executables on PATH", () => {
   const f = fixture();

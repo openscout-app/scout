@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { DEFAULT_OPENSCOUT_MESH_RELAY_URL, DEFAULT_OPENSCOUT_MESH_RENDEZVOUS_URL } from "@openscout/protocol";
 import { expect, test } from "bun:test";
-import { collectDoctorCheck, doctorBunReport, doctorMeshBridgeCheck, doctorBrokerCheck, doctorNativeCheck, doctorWorkerCommand, renderDoctorAssessment, renderDoctorCheck, runDoctorCheck } from "./doctor-checks.ts";
+import { collectDoctorCheck, doctorBunReport, doctorMeshBridgeCheck, doctorBrokerCheck, doctorNativeCheck, doctorSharedMcpCheck, doctorWorkerCommand, renderDoctorAssessment, renderDoctorCheck, runDoctorCheck } from "./doctor-checks.ts";
+import { writeSharedMcpOptIn } from "@openscout/runtime/extensions";
 import type { BrokerServiceStatus } from "@openscout/runtime/daemon";
 
 const input = { cwd: process.cwd(), env: process.env };
@@ -183,4 +184,71 @@ test("doctor reports the executing Bun against the hard floor", () => {
   expect(doctorBunReport("1.4.3").supported).toBe(false);
   expect(doctorBunReport("1.3.14").supported).toBe(false);
   expect(doctorBunReport("1.4.4").supported).toBe(true);
+});
+
+test("shared-mcp doctor distinguishes opt-in on disk from live listener and flags state-dir mismatch", async () => {
+  const cliDir = mkdtempSync(join(tmpdir(), "doctor-shared-cli-"));
+  const serviceDir = mkdtempSync(join(tmpdir(), "doctor-shared-svc-"));
+  try {
+    const off = await doctorSharedMcpCheck({
+      resolution: {
+        cliSupportDirectory: cliDir,
+        serviceSupportDirectory: null,
+        serviceSupportSource: null,
+        effectiveSupportDirectory: cliDir,
+        mismatch: false,
+        explicitEnvOverride: false,
+      },
+    });
+    expect(off.state).toBe("working");
+
+    writeSharedMcpOptIn(cliDir, { port: 43115, profile: "default" }, 1);
+    const dead = await doctorSharedMcpCheck({
+      resolution: {
+        cliSupportDirectory: cliDir,
+        serviceSupportDirectory: null,
+        serviceSupportSource: null,
+        effectiveSupportDirectory: cliDir,
+        mismatch: false,
+        explicitEnvOverride: false,
+      },
+      probeServer: async () => ({ reachable: false, profile: null, status: null, error: "ECONNREFUSED" }),
+    });
+    expect(dead.state).toBe("impaired");
+    expect(dead.detail).toContain("opt-in on disk");
+    expect(dead.detail).toContain("ECONNREFUSED");
+
+    const live = await doctorSharedMcpCheck({
+      resolution: {
+        cliSupportDirectory: cliDir,
+        serviceSupportDirectory: null,
+        serviceSupportSource: null,
+        effectiveSupportDirectory: cliDir,
+        mismatch: false,
+        explicitEnvOverride: false,
+      },
+      probeServer: async () => ({ reachable: true, profile: "default", status: 200, error: null }),
+    });
+    expect(live.state).toBe("working");
+    expect(live.detail).toContain("listening at");
+
+    const split = await doctorSharedMcpCheck({
+      resolution: {
+        cliSupportDirectory: cliDir,
+        serviceSupportDirectory: serviceDir,
+        serviceSupportSource: "/tmp/app.openscout.plist",
+        effectiveSupportDirectory: serviceDir,
+        mismatch: true,
+        explicitEnvOverride: false,
+      },
+      probeServer: async () => ({ reachable: false, profile: null, status: null, error: "ECONNREFUSED" }),
+    });
+    expect(split.state).toBe("impaired");
+    expect(split.detail).toContain(cliDir);
+    expect(split.detail).toContain(serviceDir);
+    expect(split.detail).toContain("ECONNREFUSED");
+  } finally {
+    rmSync(cliDir, { recursive: true, force: true });
+    rmSync(serviceDir, { recursive: true, force: true });
+  }
 });

@@ -107,6 +107,7 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
     }
     context.output.writeText(renderScoutDoctorTailAfterStream(report));
     context.output.writeText(renderDoctorCheck(await collectDoctorCheck("mesh-bridge", context)));
+    context.output.writeText(renderDoctorCheck(await collectDoctorCheck("shared-mcp", context)));
     const nativeSection = renderNativeScoutdDoctorSection(native);
     if (nativeSection) {
       context.output.writeText(nativeSection);
@@ -118,5 +119,11 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
   const catalog = await loadHarnessCatalogSnapshot({ localOnly: true });
   const report = await loadScoutCoreReport({ env: context.env, catalog });
   const native = options.fix ? await loadNativeScoutdDoctorReport({ fix: true, yes: options.yes, env: context.env }) : null;
-  writeDoctorJsonLine(context, { phase: "complete", report, meshBridge: await collectDoctorCheck("mesh-bridge", context), ...(native ? { nativeDaemon: native } : {}) });
+  writeDoctorJsonLine(context, {
+    phase: "complete",
+    report,
+    meshBridge: await collectDoctorCheck("mesh-bridge", context),
+    sharedMcp: await collectDoctorCheck("shared-mcp", context),
+    ...(native ? { nativeDaemon: native } : {}),
+  });
 }

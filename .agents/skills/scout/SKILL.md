@@ -220,6 +220,9 @@ attach the thread to do this.
 
 **When Scout misbehaves**, report the error and the layer it came from. Don't
 reinstall, switch brokers, or override service ownership just to get a call through.
+File structured feedback via MCP `feedback_send` (in the default local and hosted
+tool profiles) or CLI `scout feedback "short summary" --category bug --json`
+(add `--local-only` / `localOnly: true` to record locally without submitting).
 
 **Native Codex app replies.** Discover the exact thread id with session inventory
 or route context; never launch a replacement beside a live app thread. To leave
