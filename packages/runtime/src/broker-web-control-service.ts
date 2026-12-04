@@ -5,6 +5,7 @@ import type { RuntimeChildProcessLike, RuntimeEnv, RuntimeHttpRequestLike, Runti
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, mkdirSync, openSync } from "node:fs";
+import { rotateLogFileIfNeeded } from "./log-rotation.js";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -707,7 +708,9 @@ export class BrokerWebControlService {
       brokerInternalUrl: env.OPENSCOUT_BROKER_INTERNAL_URL,
       trustedHost: context.trustedHost,
     });
-    const logFd = openSync(this.resolveLogPath(), "a");
+    const logPath = this.resolveLogPath();
+    rotateLogFileIfNeeded(logPath, { copyTruncate: false });
+    const logFd = openSync(logPath, "a");
     let child: RuntimeChildProcessLike;
     try {
       child = this.spawnImpl(

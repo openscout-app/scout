@@ -1,0 +1,7 @@
+{
+  "path": "packages/runtime/src/macos-storage-hygiene.ts",
+  "symbol": "node:child_process",
+  "category": "imperative",
+  "reason": "async execFile calls to macOS tmutil addexclusion and isexcluded for Scout churn directories",
+  "owner": "runtime"
+}

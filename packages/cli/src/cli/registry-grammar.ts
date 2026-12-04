@@ -19,6 +19,12 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
   "permissions": node("--agent= --decision= --limit= --project= --rule= --signal= --since= --tool= --until= --via=", { "log": node(), "stats": node(), "rules": node(), "dry-run": node() }),
   "diff": node("--all --changed --file= --raw --touched", { "worktree": node(), "session": node() }),
   "checkpoint": node("--attach= --audience= --base= --check= --cwd= --harness= --model= --note= --out= --session= --show --title=", { "verify": node("--strict") }),
+  "traces": node("--backend= --branch= --digests-only --dry-run --evict --harness= --include-user-harnesses --limit= --older-than= --out= --raw --repo=", {
+    "status": node("--harness= --include-user-harnesses"),
+    "rotate": node("--backend= --branch= --digests-only --dry-run --evict --harness= --include-user-harnesses --limit= --older-than= --repo="),
+    "protect": node(),
+    "fetch": node("--out= --raw"),
+  }),
   "browser": node("--adapter= --allow-origin= --height= --label= --mobile --mode= --output= --profile= --reset --scope= --tab= --url= --width=", {
     "status": node(),
     "profiles": node(),
