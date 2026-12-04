@@ -9,6 +9,9 @@
  * installers the later steps run; the runtime next, so the app it relaunches
  * reaches the new runtime; then the app and the web app.
  *
+ * `scout update` runs the same steps without the app: the apps are installed
+ * and updated with `scout app`.
+ *
  * Every step after the package runs from the newly installed package, never
  * from the CLI that started the install. An old CLI must not configure a newer
  * runtime.
@@ -31,7 +34,7 @@ import {
   symlinkSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
@@ -74,6 +77,8 @@ export type InstallAllResult = {
   check: boolean;
   parts: InstallAllPartResult[];
   backup: string | null;
+  /** Follow-up lines for the operator, such as an app that is behind. */
+  notes?: string[];
 };
 
 export type InstallAllOptions = {
@@ -81,6 +86,11 @@ export type InstallAllOptions = {
   force: boolean;
   check: boolean;
   restart: boolean;
+  /**
+   * Whether the app is one of the parts. `scout update` leaves it out: the
+   * apps are installed and updated with `scout app`.
+   */
+  app?: boolean;
 };
 
 export type InstallAllRunResult = {
@@ -113,9 +123,11 @@ export type InstallAllDependencies = {
   copyFile?: (from: string, to: string) => void;
   mkdir?: (path: string) => void;
   now?: () => Date;
+  /** Lines to add after the parts, given the release version. */
+  notes?: (target: string) => string[];
 };
 
-type Resolved = Required<Omit<InstallAllDependencies, "resolveTarget">> & Pick<InstallAllDependencies, "resolveTarget">;
+type Resolved = Required<Omit<InstallAllDependencies, "resolveTarget" | "notes">> & Pick<InstallAllDependencies, "resolveTarget">;
 
 function defaultRun(
   command: string,
@@ -522,14 +534,18 @@ function installApp(
   const tag = `v${target}`;
   const check = lastJsonObject(deps.run(scout, ["install", "--check", "--version", tag, "--json"], { env: deps.env }).stdout);
   const before = typeof check?.installed === "string" ? check.installed : null;
-  const elsewhere = runningAppsElsewhere(deps);
+  // A Scout.app running from a checkout holds a Scout.app install only. A
+  // package whose installer reports another bundle (Scout Desktop) is not
+  // installing over it. An installer that names no bundle is treated as Scout.app.
+  const bundlePath = typeof check?.bundlePath === "string" ? check.bundlePath : INSTALLED_APP_PATH;
+  const elsewhere = bundlePath.endsWith("/Scout.app") ? runningAppsElsewhere(deps) : [];
   if (elsewhere.length > 0 && !options.force) {
     return {
       part: "app",
       status: options.check ? "would-change" : "held",
       before,
       after: before,
-      message: `Scout runs from ${elsewhere.join(", ")}; --force installs ${INSTALLED_APP_PATH} ${target}, and the installer stops menu helpers from other copies`,
+      message: `Scout runs from ${elsewhere.join(", ")}; --force installs ${bundlePath} ${target}, and the installer stops menu helpers from other copies`,
     };
   }
   if (options.check) {
@@ -541,7 +557,7 @@ function installApp(
       message: typeof check?.message === "string" ? check.message : "the app's version could not be read",
     };
   }
-  context.stderr(`Installing Scout.app ${target}…`);
+  context.stderr(`Installing the app ${target}…`);
   const args = ["install", "--version", tag, "--json"];
   if (options.force) args.push("--force");
   if (!options.restart) args.push("--no-restart");
@@ -559,8 +575,8 @@ function installApp(
     after,
     // A forced reinstall of the same version reads as one, not as "0.5.3 → 0.5.3".
     message: before === after && status !== "up-to-date"
-      ? `Scout.app ${after} reinstalled${options.restart ? "" : "; restart Scout to use it"}`
-      : typeof value?.message === "string" ? value.message : `Scout.app ${after}`,
+      ? `${basename(bundlePath)} ${after} reinstalled${options.restart ? "" : "; restart it to use it"}`
+      : typeof value?.message === "string" ? value.message : `${basename(bundlePath)} ${after}`,
   };
 }
 
@@ -625,9 +641,12 @@ export function renderInstallAllResult(result: InstallAllResult): string {
     ...result.parts.map((part) => `  ${PART_NAMES[part.part].padEnd(8)} ${STATUS_WORDS[part.status].padEnd(12)} ${part.message}`),
   ];
   if (result.backup) lines.push(`  Service file before this run: ${result.backup}`);
+  for (const note of result.notes ?? []) lines.push(`  ${note}`);
   const held = result.parts.filter((part) => part.status === "held" || part.status === "would-change");
   if (!result.check && held.length > 0 && !result.force) {
-    lines.push("  Run `scout install --all --force` to move the held parts onto the release.");
+    lines.push(result.parts.some((part) => part.part === "app")
+      ? "  Run `scout install --all --force` to move the held parts onto the release."
+      : "  Run `scout update --force` to move the held parts onto the release.");
   }
   return lines.join("\n");
 }
@@ -638,6 +657,8 @@ export async function runInstallAll(
   dependencies: InstallAllDependencies,
 ): Promise<InstallAllResult> {
   const deps = resolveDependencies(dependencies);
+  const includeApp = options.app !== false;
+  const later = (["runtime", "app", "web"] as const).filter((part) => includeApp || part !== "app");
   const layout = bunGlobalLayout(deps.env, deps.home);
   context.stderr(options.version ? `Fetching release ${options.version}…` : "Fetching the latest Scout release…");
   const target = await deps.resolveTarget(options.version);
@@ -650,7 +671,7 @@ export async function runInstallAll(
   const packageReady = cli.status !== "failed" && (options.check || cli.after === target);
   if (!packageReady) {
     const why = `skipped: the ${target} package did not install`;
-    for (const part of ["runtime", "app", "web"] as const) {
+    for (const part of later) {
       parts.push({ part, status: "skipped", before: null, after: null, message: why });
     }
   } else if (options.check && !cli.after) {
@@ -664,17 +685,19 @@ export async function runInstallAll(
       after: null,
       message: service ? `the runtime service runs from ${serviceOwner(service)}` : "no runtime service; `scout setup` creates it",
     });
-    parts.push({ part: "app", status: "would-change", before: null, after: null, message: why });
+    if (includeApp) parts.push({ part: "app", status: "would-change", before: null, after: null, message: why });
     parts.push({ part: "web", status: "would-change", before: null, after: null, message: why });
   } else {
     const runtime = installRuntime(deps, layout, target, options.force || cli.before !== target, options, context);
     parts.push(runtime.result);
     backup = runtime.backup;
-    parts.push(installApp(deps, layout, target, options, context));
+    if (includeApp) parts.push(installApp(deps, layout, target, options, context));
     parts.push(installWeb(deps, layout, target, options, context));
   }
 
   const result: InstallAllResult = { action: "install-all", target, force: options.force, check: options.check, parts, backup };
+  const notes = dependencies.notes?.(target) ?? [];
+  if (notes.length > 0) result.notes = notes;
   context.output.writeValue(result, renderInstallAllResult);
   const failed = parts.filter((part) => part.status === "failed");
   if (failed.length > 0) {

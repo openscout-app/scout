@@ -1,5 +1,8 @@
 export type ScoutCliInput = { command: string | null; args: string[]; helpRequested: boolean; versionRequested: boolean; outputMode: "plain" | "json" };
-export type ScoutAppCommand = { action: "status" | "stop" | "start" | "restart"; scope: "apps" | "all"; json: boolean; now: boolean; drainTimeoutMs: number };
+export type ScoutAppLifecycleCommand = { action: "status" | "stop" | "start" | "restart"; scope: "apps" | "all"; json: boolean; now: boolean; drainTimeoutMs: number };
+export type ScoutAppInstallCommand = { action: "install" | "update"; args: string[]; json: boolean };
+export type ScoutAppCommand = ScoutAppLifecycleCommand | ScoutAppInstallCommand;
+export const APP_INSTALL_ACTIONS: readonly string[];
 export type ScoutUpOptions = { target: string; agentName?: string; harness?: string; model?: string; provider?: string; reasoningEffort?: string; permissionProfile?: string };
 export type ScoutSetupOptions = { currentDirectory: string; sourceRoots: string[]; defaultHarness: string | null };
 export const DEFAULT_DRAIN_TIMEOUT_MS: number;

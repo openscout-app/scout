@@ -34,6 +34,11 @@ export const OPENSCOUT_APP_BUNDLE_ID = "app.openscout.scout";
 /** Verified Developer ID TeamIdentifier. Not user-configurable. */
 export const OPENSCOUT_SIGNING_TEAM_ID = "2U83JFPW66";
 export const DEFAULT_OPENSCOUT_APP_PATH = `/Applications/${OPENSCOUT_APP_NAME}`;
+/** Scout Desktop, the default app. Shipped in the same release as Scout.app. */
+export const SCOUT_DESKTOP_APP_NAME = "Scout Desktop.app";
+/** Verified Scout Desktop bundle id. Not user-configurable. */
+export const SCOUT_DESKTOP_BUNDLE_ID = "app.openscout.desktop";
+export const DEFAULT_SCOUT_DESKTOP_APP_PATH = `/Applications/${SCOUT_DESKTOP_APP_NAME}`;
 const GITHUB_ASSET_DIGEST_ALGORITHM = "sha256";
 const GITHUB_ASSET_DIGEST_HEX_LENGTH = 64;
 const LATEST_DMG_ALIAS = "OpenScout.dmg";
@@ -46,6 +51,53 @@ const STOP_POLL_ATTEMPTS = 50;
 const STOP_POLL_MS = 100;
 const MENU_PROCESS_EXECUTABLE = "ScoutMenu";
 const HELP_FLAGS = new Set(["help", "--help", "-h"]);
+
+export type ScoutAppTargetName = "desktop" | "legacy";
+
+/** One installable app: where it goes, what it must be signed as, which asset carries it. */
+export type ScoutAppTarget = {
+  name: ScoutAppTargetName;
+  /** Product name used in messages. */
+  label: string;
+  /** Bundle name in the disk image and in /Applications. */
+  bundleName: string;
+  bundleId: string;
+  /** Earlier names of the same bundle: read from a DMG, retired after install. */
+  previousBundleNames: readonly string[];
+  /** Release asset names, in preference order. */
+  dmgAssetNames: (version: string, arch: string) => string[];
+  /** Whether stale ScoutMenu helpers from other copies block the install. */
+  reapsMenuHelpers: boolean;
+};
+
+export const SCOUT_DESKTOP_APP: ScoutAppTarget = {
+  name: "desktop",
+  label: "Scout Desktop",
+  bundleName: SCOUT_DESKTOP_APP_NAME,
+  bundleId: SCOUT_DESKTOP_BUNDLE_ID,
+  previousBundleNames: [],
+  dmgAssetNames: (version, arch) => [`Scout-Desktop-${version}-${arch}.dmg`],
+  reapsMenuHelpers: false,
+};
+
+export const SCOUT_LEGACY_APP: ScoutAppTarget = {
+  name: "legacy",
+  label: "Scout.app",
+  bundleName: OPENSCOUT_APP_NAME,
+  bundleId: OPENSCOUT_APP_BUNDLE_ID,
+  previousBundleNames: LEGACY_APP_BUNDLE_NAMES,
+  dmgAssetNames: (version) => [`OpenScout-${version}.dmg`, LATEST_DMG_ALIAS],
+  reapsMenuHelpers: true,
+};
+
+export const SCOUT_APP_TARGETS: Record<ScoutAppTargetName, ScoutAppTarget> = {
+  desktop: SCOUT_DESKTOP_APP,
+  legacy: SCOUT_LEGACY_APP,
+};
+
+export function defaultAppPath(app: ScoutAppTarget): string {
+  return `/Applications/${app.bundleName}`;
+}
 
 export type ScoutInstallOptions = {
   check: boolean;
@@ -122,7 +174,14 @@ export type ScoutInstallDependencies = {
   renameSync?: (from: string, to: string) => void;
   tmpdir?: () => string;
   sleep?: (ms: number) => void;
+  /** CPU architecture used to pick a Scout Desktop asset. Defaults to this process's. */
+  arch?: string;
+  /** The app to install or verify. Defaults to Scout.app for the exported helpers. */
+  app?: ScoutAppTarget;
+  /** Overrides the install path of whichever app is selected. */
   appPath?: string;
+  /** Per-app install paths, for commands that look at both apps. */
+  appPaths?: Partial<Record<ScoutAppTargetName, string>>;
   /** Overrides for `--all`; the release lookup always comes from this module. */
   all?: Omit<InstallAllDependencies, "resolveTarget">;
 };
@@ -139,6 +198,8 @@ type ResolvedInstallDependencies = {
   renameSync: (from: string, to: string) => void;
   tmpdir: () => string;
   sleep: (ms: number) => void;
+  arch: string;
+  app: ScoutAppTarget;
   appPath: string;
 };
 
@@ -298,6 +359,7 @@ function defaultSleep(ms: number): void {
 function resolveInstallDependencies(
   dependencies: ScoutInstallDependencies = {},
 ): ResolvedInstallDependencies {
+  const app = dependencies.app ?? SCOUT_LEGACY_APP;
   return {
     platform: dependencies.platform ?? process.platform,
     fetch: dependencies.fetch ?? fetch,
@@ -314,7 +376,9 @@ function resolveInstallDependencies(
     renameSync: dependencies.renameSync ?? fsRenameSync,
     tmpdir: dependencies.tmpdir ?? osTmpdir,
     sleep: dependencies.sleep ?? defaultSleep,
-    appPath: dependencies.appPath ?? DEFAULT_OPENSCOUT_APP_PATH,
+    arch: dependencies.arch ?? process.arch,
+    app,
+    appPath: dependencies.appPaths?.[app.name] ?? dependencies.appPath ?? defaultAppPath(app),
   };
 }
 
@@ -386,21 +450,23 @@ export function verifyDownloadedAsset(
 }
 
 /**
- * Pick the product DMG. Only the exact versioned name derived from
- * `release.tag_name` (OpenScout-<version>.dmg) or the exact OpenScout.dmg
- * latest alias are accepted.
+ * Pick the product DMG. Only exact names derived from `release.tag_name` are
+ * accepted: for Scout.app, OpenScout-<version>.dmg or the exact OpenScout.dmg
+ * latest alias; for Scout Desktop, Scout-Desktop-<version>-<arch>.dmg.
  */
-export function findAppDmgAsset(release: GithubRelease): GithubReleaseAsset {
+export function findAppDmgAsset(
+  release: GithubRelease,
+  app: ScoutAppTarget = SCOUT_LEGACY_APP,
+  arch = "arm64",
+): GithubReleaseAsset {
   const assets = release.assets ?? [];
-  const versionedName = `OpenScout-${normalizeReleaseVersion(release.tag_name)}.dmg`;
-  const versioned = assets.find((asset) => asset.name === versionedName);
-  if (versioned) return versioned;
-
-  const latestAlias = assets.find((asset) => asset.name === LATEST_DMG_ALIAS);
-  if (latestAlias) return latestAlias;
+  for (const name of app.dmgAssetNames(normalizeReleaseVersion(release.tag_name), arch)) {
+    const match = assets.find((asset) => asset.name === name);
+    if (match) return match;
+  }
 
   throw new ScoutCliError(
-    `no product DMG found in release ${release.tag_name}. Assets: ${
+    `no product DMG for ${app.label}${app.name === "desktop" ? ` (${arch})` : ""} found in release ${release.tag_name}. Assets: ${
       assets.map((asset) => asset.name).join(", ") || "(none)"
     }`,
   );
@@ -506,11 +572,12 @@ function unmountDmg(mountPoint: string, deps: ResolvedInstallDependencies): void
 function requireMountedOpenScoutApp(mountPoint: string, deps: ResolvedInstallDependencies): string {
   // Releases up to 0.2.105 carry `OpenScout.app`. The staged copy is always
   // written under the current name, so an old DMG still installs as Scout.app.
-  for (const name of [OPENSCOUT_APP_NAME, ...LEGACY_APP_BUNDLE_NAMES]) {
+  const candidates = [deps.app.bundleName, ...deps.app.previousBundleNames];
+  for (const name of candidates) {
     const source = join(mountPoint, name);
     if (deps.existsSync(source) && deps.existsSync(infoPlistPath(source))) return source;
   }
-  const names = [OPENSCOUT_APP_NAME, ...LEGACY_APP_BUNDLE_NAMES].join(" or ");
+  const names = candidates.join(" or ");
   throw new ScoutCliError(`no ${names} found in the mounted DMG at ${mountPoint}`);
 }
 
@@ -548,24 +615,25 @@ export function verifyStagedOpenScoutApp(
   expectedVersion?: string,
 ): string {
   const resolved = resolveInstallDependencies(deps);
+  const { bundleId: expectedBundleId, label } = resolved.app;
   if (!resolved.existsSync(infoPlistPath(bundlePath))) {
     throw new ScoutCliError(`${bundlePath} is missing Contents/Info.plist`);
   }
 
   const bundleId = readPlistString(resolved, infoPlistPath(bundlePath), "CFBundleIdentifier");
-  if (bundleId !== OPENSCOUT_APP_BUNDLE_ID) {
+  if (bundleId !== expectedBundleId) {
     throw new ScoutCliError(
-      `${OPENSCOUT_APP_NAME} bundle id is ${bundleId ?? "(missing)"}; expected ${OPENSCOUT_APP_BUNDLE_ID}`,
+      `${label} bundle id is ${bundleId ?? "(missing)"}; expected ${expectedBundleId}`,
     );
   }
 
   const version = readPlistString(resolved, infoPlistPath(bundlePath), "CFBundleShortVersionString");
   if (!version) {
-    throw new ScoutCliError(`${OPENSCOUT_APP_NAME} is missing CFBundleShortVersionString`);
+    throw new ScoutCliError(`${label} is missing CFBundleShortVersionString`);
   }
   if (expectedVersion && version !== expectedVersion) {
     throw new ScoutCliError(
-      `${OPENSCOUT_APP_NAME} version is ${version}; expected release ${expectedVersion}`,
+      `${label} version is ${version}; expected release ${expectedVersion}`,
     );
   }
 
@@ -581,21 +649,21 @@ export function verifyStagedOpenScoutApp(
   const detailsOutput = combinedOutput(details);
 
   const identifier = codesignField(detailsOutput, "Identifier");
-  if (identifier !== OPENSCOUT_APP_BUNDLE_ID) {
+  if (identifier !== expectedBundleId) {
     throw new ScoutCliError(
-      `${OPENSCOUT_APP_NAME} signature identifier is ${identifier ?? "(missing)"}; expected ${OPENSCOUT_APP_BUNDLE_ID}`,
+      `${label} signature identifier is ${identifier ?? "(missing)"}; expected ${expectedBundleId}`,
     );
   }
 
   const teamId = codesignField(detailsOutput, "TeamIdentifier");
   if (teamId !== OPENSCOUT_SIGNING_TEAM_ID) {
     throw new ScoutCliError(
-      `${OPENSCOUT_APP_NAME} signing Team ID is ${teamId ?? "(missing)"}; expected ${OPENSCOUT_SIGNING_TEAM_ID}`,
+      `${label} signing Team ID is ${teamId ?? "(missing)"}; expected ${OPENSCOUT_SIGNING_TEAM_ID}`,
     );
   }
 
   if (!/^Authority=Developer ID Application:/m.test(detailsOutput)) {
-    throw new ScoutCliError(`${OPENSCOUT_APP_NAME} is not signed with Developer ID Application`);
+    throw new ScoutCliError(`${label} is not signed with Developer ID Application`);
   }
 
   requireSuccess(
@@ -765,7 +833,7 @@ function replaceAppTransactionally(
     deps.rmSync(backupPath, { recursive: true, force: true });
   }
   if (!installedVersion) {
-    throw new ScoutCliError(`installed ${OPENSCOUT_APP_NAME} has no verified version`);
+    throw new ScoutCliError(`installed ${deps.app.label} has no verified version`);
   }
   return installedVersion;
 }
@@ -824,7 +892,8 @@ function inspectInstallProcessIds(
   requireSuccess(result, "could not inspect running Scout processes");
   return {
     installed: processIdsForInstalledApp(result.stdout, deps.appPath),
-    staleMenus: processIdsForMenuOutsideApp(result.stdout, deps.appPath),
+    // Scout Desktop has no menu helper; ScoutMenu belongs to Scout.app.
+    staleMenus: deps.app.reapsMenuHelpers ? processIdsForMenuOutsideApp(result.stdout, deps.appPath) : [],
   };
 }
 
@@ -861,7 +930,7 @@ function stopRunningApp(deps: ResolvedInstallDependencies): boolean {
   }
   if (waitUntilInstallUnblocked(deps, STOP_POLL_ATTEMPTS)) return hadInstalledRunning;
 
-  throw new ScoutCliError("could not stop Scout before replacing it");
+  throw new ScoutCliError(`could not stop ${deps.app.label} before replacing it`);
 }
 
 /**
@@ -905,7 +974,7 @@ function retireLegacyAppBundles(
   const removed: string[] = [];
   let hadRunning = false;
   let blocked = false;
-  for (const name of LEGACY_APP_BUNDLE_NAMES) {
+  for (const name of deps.app.previousBundleNames) {
     const legacyPath = join(dirname(deps.appPath), name);
     if (legacyPath === deps.appPath || !deps.existsSync(legacyPath)) continue;
     try {
@@ -946,14 +1015,16 @@ function renderInstallResult(result: ScoutInstallResult): string {
   return result.message;
 }
 
-async function runCheck(
-  context: ScoutCommandContext,
-  options: ScoutInstallOptions,
+function installCommandFor(app: ScoutAppTarget): string {
+  return app.name === "desktop" ? "scout app install" : "scout app install legacy";
+}
+
+function checkInstalledApp(
+  release: GithubRelease,
   deps: ResolvedInstallDependencies,
-): Promise<void> {
-  const release = options.candidate && options.dmg
-    ? loadInstallCandidate(options.candidate, options.dmg)
-    : await fetchRelease(options.version, deps);
+): ScoutInstallResult {
+  const { app } = deps;
+  const command = installCommandFor(app);
   const target = normalizeReleaseVersion(release.tag_name);
   let installed = getInstalledVersion(deps);
 
@@ -962,70 +1033,57 @@ async function runCheck(
   if (!deps.existsSync(deps.appPath)) {
     if (deps.existsSync(backupPathFor(deps.appPath))) {
       status = "repair-needed";
-      message = "An interrupted Scout install needs repair — run `scout install --force`.";
+      message = `An interrupted ${app.label} install needs repair — run \`${command} --force\`.`;
     } else {
       status = "not-installed";
-      message = "Scout is not installed — run `scout install`.";
+      message = `${app.label} is not installed — run \`${command}\`.`;
     }
   } else {
     try {
       installed = verifyStagedOpenScoutApp(deps.appPath, deps);
       if (installed === target) {
         status = "up-to-date";
-        message = `Scout ${installed} is up to date.`;
+        message = `${app.label} ${installed} is up to date.`;
       } else {
         status = "update-available";
-        message = `Update available: ${installed} → ${target}. Run \`scout install\`.`;
+        message = `Update available: ${app.label} ${installed} → ${target}. Run \`${command}\`.`;
       }
     } catch (error) {
       status = "repair-needed";
-      message = `Scout needs repair (${error instanceof Error ? error.message : String(error)}). `
-        + "Run `scout install --force`.";
+      message = `${app.label} needs repair (${error instanceof Error ? error.message : String(error)}). `
+        + `Run \`${command} --force\`.`;
     }
   }
 
-  context.output.writeValue(
-    { action: "check", status, installed, target, bundlePath: deps.appPath, message },
-    renderInstallResult,
-  );
+  return { action: "check", status, installed, target, bundlePath: deps.appPath, message };
 }
 
-export async function runInstallCommand(
-  context: ScoutCommandContext,
-  args: string[],
-  dependencies: ScoutInstallDependencies = {},
-): Promise<void> {
-  if (HELP_FLAGS.has(args[0] ?? "")) {
-    context.output.writeText(renderInstallCommandHelp());
-    return;
-  }
-
-  const deps = resolveInstallDependencies(dependencies);
-  if (deps.platform !== "darwin") {
-    throw new ScoutCliError("scout install is only supported on macOS.");
-  }
-
-  const options = parseInstallArgs(args);
-  if (options.version) normalizeReleaseVersion(options.version);
-
-  if (options.all) {
-    await runInstallAll(context, options, {
-      ...dependencies.all,
-      resolveTarget: async (version) => normalizeReleaseVersion((await fetchRelease(version, deps)).tag_name),
-    });
-    return;
-  }
-
-  if (options.check) {
-    await runCheck(context, options, deps);
-    return;
-  }
-
-  context.stderr(options.candidate ? "Verifying explicit local candidate (unpublished)…"
-    : options.version ? `Fetching release ${options.version}…` : "Fetching the latest Scout release…");
-  const release = options.candidate && options.dmg
+/** Fetch the release, or read the explicit local candidate. Returns it with its bare version. */
+async function loadRelease(
+  options: ScoutInstallOptions,
+  deps: ResolvedInstallDependencies,
+): Promise<GithubRelease> {
+  return options.candidate && options.dmg
     ? loadInstallCandidate(options.candidate, options.dmg)
     : await fetchRelease(options.version, deps);
+}
+
+/** The published release version, x.y.z, for `--version` or the latest. */
+export async function resolvePublishedReleaseVersion(
+  version: string | null,
+  dependencies: ScoutInstallDependencies = {},
+): Promise<string> {
+  return normalizeReleaseVersion((await fetchRelease(version, resolveInstallDependencies(dependencies))).tag_name);
+}
+
+/** Install one app from a release, verified, staged and rolled back on failure. */
+async function installAppFromRelease(
+  context: ScoutCommandContext,
+  options: ScoutInstallOptions,
+  release: GithubRelease,
+  deps: ResolvedInstallDependencies,
+): Promise<ScoutInstallResult> {
+  const { app } = deps;
   const target = normalizeReleaseVersion(release.tag_name);
   const releaseInstallLock = acquireInstallLock(deps);
 
@@ -1038,33 +1096,29 @@ export async function runInstallCommand(
     if (!options.force && installedBefore === target) {
       try {
         const verifiedVersion = verifyStagedOpenScoutApp(deps.appPath, deps, target);
-        context.output.writeValue(
-          {
-            action: "install",
-            status: "up-to-date",
-            installed: verifiedVersion,
-            target,
-            bundlePath: deps.appPath,
-            message: `Scout ${target} is already installed (use --force to reinstall).`,
-          } satisfies ScoutInstallResult,
-          renderInstallResult,
-        );
-        return;
+        return {
+          action: "install",
+          status: "up-to-date",
+          installed: verifiedVersion,
+          target,
+          bundlePath: deps.appPath,
+          message: `${app.label} ${target} is already installed (use --force to reinstall).`,
+        };
       } catch (error) {
         repairingInstalledApp = true;
         context.stderr(
-          `Installed Scout ${target} failed verification; repairing it: ${
+          `Installed ${app.label} ${target} failed verification; repairing it: ${
             error instanceof Error ? error.message : String(error)
           }`,
         );
       }
     }
 
-    const asset = findAppDmgAsset(release);
+    const asset = findAppDmgAsset(release, app, deps.arch);
     const workDir = deps.mkdtempSync(join(deps.tmpdir(), "scout-install-"));
     const dmgPath = join(workDir, asset.name);
     const mountPoint = join(workDir, "mnt");
-    const stagedPath = join(workDir, OPENSCOUT_APP_NAME);
+    const stagedPath = join(workDir, app.bundleName);
     let mounted = false;
     let wasRunning = false;
     let installedAfter = "";
@@ -1077,7 +1131,7 @@ export async function runInstallCommand(
       } else {
         await downloadDmg(asset, dmgPath, context, deps);
       }
-      context.stderr(`Installing Scout ${target} to ${deps.appPath}…`);
+      context.stderr(`Installing ${app.label} ${target} to ${deps.appPath}…`);
       verifyDownloadedDmg(dmgPath, deps);
       mountDmg(dmgPath, mountPoint, deps);
       mounted = true;
@@ -1107,7 +1161,7 @@ export async function runInstallCommand(
       : wasRunning
       ? options.restart
         ? " (relaunched)"
-        : " (restart Scout to use the new version)"
+        : ` (restart ${app.label} to use the new version)`
       : "";
     let verb = "Installed";
     if (repairingInstalledApp || (hadInstalledApp && !installedBefore)) {
@@ -1116,18 +1170,220 @@ export async function runInstallCommand(
       verb = `Updated ${installedBefore} →`;
     }
 
-    context.output.writeValue(
-      {
-        action: "install",
-        status,
-        installed: installedAfter,
-        target,
-        bundlePath: deps.appPath,
-        message: `${verb} Scout ${installedAfter} → ${deps.appPath}${relaunchNote}`,
-      } satisfies ScoutInstallResult,
-      renderInstallResult,
-    );
+    return {
+      action: "install",
+      status,
+      installed: installedAfter,
+      target,
+      bundlePath: deps.appPath,
+      message: `${verb} ${app.label} ${installedAfter} → ${deps.appPath}${relaunchNote}`,
+    };
   } finally {
     releaseInstallLock();
   }
+}
+
+/** Split a leading `desktop` or `legacy` off install arguments. */
+export function parseAppTargetArgs(args: string[]): { app: ScoutAppTargetName | null; rest: string[] } {
+  const index = args.findIndex((arg) => !arg.startsWith("-"));
+  const word = index >= 0 ? args[index] : undefined;
+  if (word === "desktop" || word === "legacy") {
+    return { app: word, rest: [...args.slice(0, index), ...args.slice(index + 1)] };
+  }
+  return { app: null, rest: args };
+}
+
+/**
+ * The app an install means. A signed local candidate is a Scout.app build, so
+ * it selects Scout.app; otherwise the default is Scout Desktop.
+ */
+export function selectInstallTarget(app: ScoutAppTargetName | null, options: ScoutInstallOptions): ScoutAppTarget {
+  if (options.candidate || options.dmg) {
+    if (app === "desktop") {
+      throw new ScoutCliError("--candidate installs a signed Scout.app build; use `scout app install legacy --candidate …`.");
+    }
+    return SCOUT_LEGACY_APP;
+  }
+  return SCOUT_APP_TARGETS[app ?? "desktop"];
+}
+
+function requireMacOS(platform: NodeJS.Platform, command: string): void {
+  if (platform !== "darwin") {
+    throw new ScoutCliError(`${command} is only supported on macOS.`);
+  }
+}
+
+/**
+ * `scout app install [desktop|legacy]`: install or update one signed app.
+ * `--all` keeps its meaning from `scout install --all`.
+ */
+export async function runAppInstallCommand(
+  context: ScoutCommandContext,
+  args: string[],
+  dependencies: ScoutInstallDependencies = {},
+): Promise<void> {
+  if (args.some((arg) => HELP_FLAGS.has(arg))) {
+    context.output.writeText(renderInstallCommandHelp());
+    return;
+  }
+
+  const base = resolveInstallDependencies(dependencies);
+  requireMacOS(base.platform, "scout app install");
+
+  const { app: requested, rest } = parseAppTargetArgs(args);
+  const options = parseInstallArgs(rest);
+  if (options.version) normalizeReleaseVersion(options.version);
+
+  if (options.all) {
+    if (requested) throw new ScoutCliError("--all installs every part of Scout; drop the app name.");
+    await runInstallAll(context, options, {
+      ...dependencies.all,
+      resolveTarget: async (version) => normalizeReleaseVersion((await fetchRelease(version, base)).tag_name),
+    });
+    return;
+  }
+
+  const deps = resolveInstallDependencies({ ...dependencies, app: selectInstallTarget(requested, options) });
+
+  if (options.check) {
+    context.output.writeValue(checkInstalledApp(await loadRelease(options, deps), deps), renderInstallResult);
+    return;
+  }
+
+  context.stderr(options.candidate ? "Verifying explicit local candidate (unpublished)…"
+    : options.version ? `Fetching release ${options.version}…` : "Fetching the latest Scout release…");
+  const release = await loadRelease(options, deps);
+  context.output.writeValue(await installAppFromRelease(context, options, release, deps), renderInstallResult);
+}
+
+/**
+ * `scout install`: kept for existing scripts as an alias of `scout app install`.
+ * `scout install --all` still brings every part of Scout to the release.
+ */
+export async function runInstallCommand(
+  context: ScoutCommandContext,
+  args: string[],
+  dependencies: ScoutInstallDependencies = {},
+): Promise<void> {
+  if (args.some((arg) => HELP_FLAGS.has(arg))) {
+    context.output.writeText(renderInstallCommandHelp());
+    return;
+  }
+  if (!args.includes("--all")) {
+    context.stderr("`scout install` is now `scout app install`; `scout update` updates the CLI and runtime.");
+  }
+  await runAppInstallCommand(context, args, dependencies);
+}
+
+export type ScoutInstalledApp = {
+  app: ScoutAppTargetName;
+  label: string;
+  bundlePath: string;
+  /** Null when the bundle is there but its version cannot be read. */
+  version: string | null;
+};
+
+/**
+ * Apps installed at their install paths. An interrupted install (only its
+ * backup left) counts as installed so an update can repair it, and the
+ * pre-rename OpenScout.app counts as Scout.app.
+ */
+export function findInstalledApps(dependencies: ScoutInstallDependencies = {}): ScoutInstalledApp[] {
+  const found: ScoutInstalledApp[] = [];
+  for (const app of [SCOUT_DESKTOP_APP, SCOUT_LEGACY_APP]) {
+    const deps = resolveInstallDependencies({ ...dependencies, app });
+    const previous = app.previousBundleNames.map((name) => join(dirname(deps.appPath), name));
+    const present = [deps.appPath, backupPathFor(deps.appPath), ...previous].find((path) => deps.existsSync(path));
+    if (!present) continue;
+    const bundlePath = present === backupPathFor(deps.appPath) ? deps.appPath : present;
+    found.push({
+      app: app.name,
+      label: app.label,
+      bundlePath,
+      version: readPlistString(deps, infoPlistPath(present), "CFBundleShortVersionString"),
+    });
+  }
+  return found;
+}
+
+/** One line naming installed apps behind `target`, or null when none is. */
+export function describeAppsBehind(installed: readonly ScoutInstalledApp[], target: string): string | null {
+  const behind = installed.filter((entry) => entry.version !== target);
+  if (behind.length === 0) return null;
+  const names = behind.map((entry) => `${entry.label} ${entry.version ?? "(unreadable version)"}`).join(", ");
+  return `${names} ${behind.length === 1 ? "is" : "are"} not on ${target}: run \`scout app update\`.`;
+}
+
+export type ScoutAppUpdateResult = {
+  action: "app-update";
+  check: boolean;
+  target: string | null;
+  apps: ScoutInstallResult[];
+  message: string;
+};
+
+function renderAppUpdateResult(result: ScoutAppUpdateResult): string {
+  const lines = result.apps.map(renderInstallResult);
+  return [...lines, ...(lines.length > 0 ? [] : [result.message])].join("\n\n");
+}
+
+/**
+ * `scout app update`: update the apps that are already installed, and only
+ * those. With none installed it changes nothing and says how to install one.
+ */
+export async function runAppUpdateCommand(
+  context: ScoutCommandContext,
+  args: string[],
+  dependencies: ScoutInstallDependencies = {},
+): Promise<ScoutAppUpdateResult> {
+  const base = resolveInstallDependencies(dependencies);
+  requireMacOS(base.platform, "scout app update");
+
+  const { app: requested, rest } = parseAppTargetArgs(args);
+  const options = parseInstallArgs(rest);
+  if (options.all) throw new ScoutCliError("`scout app update` updates the apps only; `scout update` updates the CLI and runtime.");
+  if (options.version) normalizeReleaseVersion(options.version);
+  if (options.candidate && requested === "desktop") selectInstallTarget(requested, options);
+
+  const installed = findInstalledApps(dependencies)
+    .filter((entry) => !requested || entry.app === requested)
+    // A signed candidate is a Scout.app build; it never touches Scout Desktop.
+    .filter((entry) => !options.candidate || entry.app === "legacy");
+
+  if (installed.length === 0) {
+    const result: ScoutAppUpdateResult = {
+      action: "app-update",
+      check: options.check,
+      target: null,
+      apps: [],
+      message: requested
+        ? `${SCOUT_APP_TARGETS[requested].label} is not installed; nothing to update. Run \`${installCommandFor(SCOUT_APP_TARGETS[requested])}\` to install it.`
+        : "No Scout app is installed; nothing to update. Run `scout app install` to install Scout Desktop.",
+    };
+    context.output.writeValue(result, renderAppUpdateResult);
+    return result;
+  }
+
+  if (!options.check) {
+    context.stderr(options.candidate ? "Verifying explicit local candidate (unpublished)…"
+      : options.version ? `Fetching release ${options.version}…` : "Fetching the latest Scout release…");
+  }
+  const release = await loadRelease(options, base);
+  const target = normalizeReleaseVersion(release.tag_name);
+  const apps: ScoutInstallResult[] = [];
+  for (const entry of installed) {
+    const deps = resolveInstallDependencies({ ...dependencies, app: SCOUT_APP_TARGETS[entry.app] });
+    apps.push(options.check
+      ? checkInstalledApp(release, deps)
+      : await installAppFromRelease(context, options, release, deps));
+  }
+  const result: ScoutAppUpdateResult = {
+    action: "app-update",
+    check: options.check,
+    target,
+    apps,
+    message: apps.map((entry) => entry.message).join(" "),
+  };
+  context.output.writeValue(result, renderAppUpdateResult);
+  return result;
 }
