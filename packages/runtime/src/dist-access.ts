@@ -14,7 +14,7 @@ import { dirname, join } from "node:path";
 
 import { execSystemFile, ProbeCommandError } from "./system-probes/exec.js";
 
-export const SCOUT_DIST_DEFAULT_URL = "https://console.openscout.app";
+export const SCOUT_DIST_DEFAULT_URL = "https://openscout.app";
 export const SCOUT_DIST_KEYS_URL = "https://console.openscout.app/#downloads";
 export const DIST_KEY_PREFIX = "osdist_";
 export const DIST_KEY_KEYCHAIN_SERVICE = "OPENSCOUT_DIST_KEY";

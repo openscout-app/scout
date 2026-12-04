@@ -39,7 +39,7 @@ describe("checkExpandedWebAccess", () => {
       keyWhere: "macOS Keychain (OPENSCOUT_DIST_KEY)",
       account: { login: "octo", label: "laptop" },
     });
-    expect(host.calls).toEqual([{ url: "https://console.openscout.app/v1/dist/whoami", auth: `Bearer ${KEY}` }]);
+    expect(host.calls).toEqual([{ url: "https://openscout.app/v1/dist/whoami", auth: `Bearer ${KEY}` }]);
   });
 
   test("403 not_entitled is denied", async () => {
