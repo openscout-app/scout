@@ -94,7 +94,8 @@ test("mandatory scoped ingress cannot fall through loopback, warn mode, proxy or
   const body = JSON.stringify({ operation: "discover", delegation: f.delegation });
   const headers = signScopedPeerRequest(f.device, { delegation: f.delegation, method: "POST", path: "/v1/access/rpc", body, destinationKeyId: f.audience, ts: f.now });
   const input = { transport: "loopback" as const, method: "POST", pathname: "/v1/access/rpc", requestTarget: "/v1/access/rpc", body,
-    headers: { peer: headers["x-openscout-peer"], ts: headers["x-openscout-ts"], nonce: headers["x-openscout-nonce"], signature: headers["x-openscout-signature"] },
+    headers: { peer: headers["x-openscout-peer"], ts: headers["x-openscout-ts"], nonce: headers["x-openscout-nonce"], signature: headers["x-openscout-signature"],
+      pqSignature: headers["x-openscout-signature-pq"], signatureAlgorithm: headers["x-openscout-signature-alg"] },
     destinationKeyId: f.audience, bootedAt: f.now - 1000, now: f.now, lookupPeer: () => undefined, nonceClaim: new PeerNonceCache(),
     scopedAccess: { accept: (proof: import("./mesh-access.js").AccessProof) => store.acceptDelegation(proof.delegation, f.now), knownDevice: (id: string) => store.knownDevice(id), verify: (body: any) => store.verifyDelegation(body.delegation, f.now) } };
   expect(evaluateMeshIngress(input).action).toBe("allow");

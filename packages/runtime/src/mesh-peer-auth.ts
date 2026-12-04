@@ -270,9 +270,21 @@ export type VerifyPeerRequestInput = {
    * Reject requests that do not verify a hybrid ML-DSA-65 co-signature.
    * Defaults to true from Scout 0.7.2 (false only under the logged emergency
    * switch OPENSCOUT_ALLOW_CLASSICAL_CRYPTO=1). Guest and scoped-device
-   * requests pass false: those clients sign with Ed25519 only today.
+   * requests are held to the same rule.
    */
   requirePostQuantum?: boolean;
+  /**
+   * How this kind of credential is upgraded, for the refusal message.
+   * Defaults to a Scout peer: upgrade to Scout 0.7.2 with `scout update`.
+   */
+  postQuantumUpgrade?: {
+    /** e.g. "guest", "scoped device" */
+    kind: string;
+    requirement: string;
+    upgrade: string;
+    /** what to do when the credential carries no ML-DSA-65 key */
+    missingKey: string;
+  };
 };
 
 export function verifyPeerRequest(input: VerifyPeerRequestInput): VerifyPeerRequestResult {
@@ -317,7 +329,8 @@ function verifySignedPeerRequest(input: VerifyPeerRequestInput, buildPayload: ty
   let verifiedAlgorithm: NodeSignatureAlgorithm = "ed25519";
   const requirePostQuantum = input.requirePostQuantum ?? !allowClassical("mesh-signature");
   if (enrolled.pqPublicKey || requirePostQuantum) {
-    const peerName = enrolled.label ? `${enrolled.label} (${peer.slice(0, 12)})` : `peer ${peer.slice(0, 12)}`;
+    const kind = input.postQuantumUpgrade?.kind ?? "peer";
+    const peerName = enrolled.label ? `${enrolled.label} (${peer.slice(0, 12)})` : `${kind} ${peer.slice(0, 12)}`;
     if (!pqSignature) {
       return {
         ok: false,
@@ -325,6 +338,9 @@ function verifySignedPeerRequest(input: VerifyPeerRequestInput, buildPayload: ty
           channel: "mesh-signature",
           peer: peerName,
           reason: "it signed this request with Ed25519 only",
+          ...(input.postQuantumUpgrade
+            ? { requirement: input.postQuantumUpgrade.requirement, upgrade: input.postQuantumUpgrade.upgrade }
+            : {}),
         }),
       };
     }
@@ -332,7 +348,8 @@ function verifySignedPeerRequest(input: VerifyPeerRequestInput, buildPayload: ty
       return {
         ok: false,
         reason: `${PEER_PQ_KEY_UNKNOWN}: this machine has no ML-DSA-65 key on file for ${peerName} yet; `
-          + "it is learned from that peer's signed node card on the next contact, or enroll it again (scout mesh enroll)",
+          + (input.postQuantumUpgrade?.missingKey
+            ?? "it is learned from that peer's signed node card on the next contact, or enroll it again (scout mesh enroll)"),
       };
     }
     if (signatureAlgorithm && signatureAlgorithm !== "ed25519+ml-dsa-65") {
@@ -353,6 +370,20 @@ function verifySignedPeerRequest(input: VerifyPeerRequestInput, buildPayload: ty
       : { keyId: peer, tier: enrolled.tier },
   };
 }
+
+export const SCOPED_DEVICE_POST_QUANTUM_UPGRADE = {
+  kind: "scoped device",
+  requirement: "a Scout 0.7.2 device key (Ed25519 + ML-DSA-65)",
+  upgrade: "create a new device with `scout mesh access device create` on Scout 0.7.2 and have its principal sign a new delegation that carries devicePqPublicKey",
+  missingKey: "its delegation carries no devicePqPublicKey; create a new device with `scout mesh access device create` on Scout 0.7.2 and sign a new delegation for it",
+};
+
+export const GUEST_POST_QUANTUM_UPGRADE = {
+  kind: "guest",
+  requirement: "scout-tailscale 0.4.0 or newer (Ed25519 + ML-DSA-65)",
+  upgrade: "upgrade scout-tailscale on the guest machine and pair again",
+  missingKey: "its guest grant carries no ML-DSA-65 key; upgrade scout-tailscale on the guest machine and pair again so the new grant includes it",
+};
 
 /** Scoped signatures use an explicit domain separate from legacy machine access.
  * The delegation hash includes its signature, binding the exact certificate.
@@ -378,20 +409,26 @@ function scopedContext(delegation: AccessDelegation) {
   return { networkId: delegation.networkId, principalId: delegation.principalId, delegationHash: sha256Hex(canonicalJson(delegation)) };
 }
 
+/** Signs with Ed25519, plus ML-DSA-65 when the device identity has it (Scout 0.7.2 devices do). */
 export function signScopedPeerRequest(identity: NodeIdentity, input: Parameters<typeof signPeerRequest>[1] & {
   delegation: AccessDelegation;
-}): ReturnType<typeof signPeerRequest> {
+}): Record<string, string> {
   const ts = input.ts ?? Date.now();
   const nonce = input.nonce ?? randomBytes(16).toString("base64");
   const payload = scopedPeerRequestSigningPayload({
     method: input.method, path: input.path, bodySha256Hex: sha256Hex(input.body ?? ""),
     destinationKeyId: input.destinationKeyId, ts, nonce, ...scopedContext(input.delegation),
   });
+  const pq = signNodePayloadPq(identity, payload);
   return {
     [PEER_AUTH_HEADERS.peer]: nodeKeyId(identity.publicKey),
     [PEER_AUTH_HEADERS.ts]: String(ts),
     [PEER_AUTH_HEADERS.nonce]: nonce,
     [PEER_AUTH_HEADERS.signature]: signNodePayload(identity, payload),
+    ...(pq ? {
+      [PEER_AUTH_PQ_HEADERS.signatureAlgorithm]: "ed25519+ml-dsa-65",
+      [PEER_AUTH_PQ_HEADERS.pqSignature]: pq.signature,
+    } : {}),
   };
 }
 
@@ -401,9 +438,13 @@ export function signScopedPeerRequest(identity: NodeIdentity, input: Parameters<
 export function verifyScopedPeerRequest(input: VerifyPeerRequestInput & {
   delegation: AccessDelegation;
 }): VerifyPeerRequestResult {
-  // Scoped devices sign with Ed25519 only today; Scout 0.7.2 does not make
-  // them post-quantum (see post-quantum-policy.ts).
-  return verifySignedPeerRequest({ ...input, requirePostQuantum: input.requirePostQuantum ?? false }, (components) => scopedPeerRequestSigningPayload({
+  // Scout 0.7.2: the device's ML-DSA-65 key is bound into the delegation its
+  // principal signed (`devicePqPublicKey`), and the request must carry the
+  // hybrid signature, strict by default like every mesh request.
+  return verifySignedPeerRequest({
+    ...input,
+    postQuantumUpgrade: input.postQuantumUpgrade ?? SCOPED_DEVICE_POST_QUANTUM_UPGRADE,
+  }, (components) => scopedPeerRequestSigningPayload({
     ...components, ...scopedContext(input.delegation),
   }));
 }

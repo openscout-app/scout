@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { expect, test } from "bun:test";
 import { signScopedPeerRequest, signPeerRequest } from "./mesh-peer-auth.js";
-import { nodeFingerprint, nodeKeyId } from "./node-identity.js";
+import { generateNodePqSigningKeyPair, nodeFingerprint, nodeKeyId } from "./node-identity.js";
 import { signAccessArtifact, type AccessGrant, type AccessPolicy, type AccessDelegation, type AccessRevocation } from "./mesh-access.js";
 import { accessTestFixture, accessTestKey } from "./test-helpers/access-fixture.test.ts";
 import { createBrokerDaemonTestHarness } from "./test-helpers/broker-daemon-harness.test";
@@ -73,10 +73,10 @@ test("scoped signed daemon roundtrip: no discovery leaks, no message wake, owned
   const legacyEnroll = await broker.postJsonStatus(h.baseUrl, "/v1/trust/grant", { keyId: nodeKeyId(f.device.publicKey), publicKey: f.device.publicKey, fingerprint: nodeFingerprint(f.device.publicKey), label: "Must reject", tier: "control" });
   expect(legacyEnroll.status).toBe(400);
   // An authorized owner in network A cannot use it as authority over network B.
-  const foreign = accessTestFixture(node.card.keyId), ownerDevice = accessTestKey();
+  const foreign = accessTestFixture(node.card.keyId), ownerDevice = { ...accessTestKey(), pqSigning: generateNodePqSigningKeyPair() };
   await admin({ operation: "policy.import", artifact: foreign.policy });
   const { signature: _signature, ...unsignedDelegation } = f.delegation;
-  const ownerDelegation = signAccessArtifact<AccessDelegation>(f.owner, { ...unsignedDelegation, id: "owner-device-01", principalId: f.policy.root.id, devicePublicKey: ownerDevice.publicKey });
+  const ownerDelegation = signAccessArtifact<AccessDelegation>(f.owner, { ...unsignedDelegation, id: "owner-device-01", principalId: f.policy.root.id, devicePublicKey: ownerDevice.publicKey, devicePqPublicKey: ownerDevice.pqSigning!.publicKey });
   const { signature: _policySignature, ...foreignUnsigned } = foreign.policy;
   const foreignUpdate = signAccessArtifact<AccessPolicy>(foreign.owner, { ...foreignUnsigned, revision: 2 });
   const crossBody = JSON.stringify({ operation: "policy.import", delegation: ownerDelegation, artifact: foreignUpdate });

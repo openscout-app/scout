@@ -572,6 +572,17 @@ WHERE latest.invocation_id = inv.id
     description: "Adds per-thread agent subscriptions and durable message-wake deduplication for Vercel Board rooms.",
     apply(database) { database.exec(VERCEL_BOARD_ROOM_ROUTER_SQL); },
   },
+  {
+    // Scout 0.7.2: guests sign hybrid Ed25519 + ML-DSA-65, verified against
+    // the ML-DSA-65 key stored with their grant. Additive and nullable.
+    id: "guest-grants-pq-key",
+    description: "Adds pq_public_key to guest_grants for hybrid guest request signatures.",
+    apply(database) {
+      if (hasTable(database, "guest_grants") && !hasColumn(database, "guest_grants", "pq_public_key")) {
+        database.exec("ALTER TABLE guest_grants ADD COLUMN pq_public_key TEXT");
+      }
+    },
+  },
 ];
 
 export function configureControlPlaneDatabase(database: ControlPlaneSqliteDatabase): void {

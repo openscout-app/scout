@@ -825,7 +825,9 @@ const meshIngressGate = createMeshIngressGate({
   },
   lookupGuest: (keyId) => {
     const grant = guestGrantStore?.activeByKeyId(keyId);
-    return grant ? { publicKey: grant.publicKey, grantId: grant.id } : undefined;
+    return grant
+      ? { publicKey: grant.publicKey, grantId: grant.id, label: grant.label, ...(grant.pqPublicKey ? { pqPublicKey: grant.pqPublicKey } : {}) }
+      : undefined;
   },
   nonceClaim: trustedPeerStore
     ? {
