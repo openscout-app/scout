@@ -6,10 +6,17 @@ import {
   leaveBrokerMesh,
   type TailscalePeerCandidate,
 } from "@openscout/runtime/mesh";
-import type { NodeDefinition } from "@openscout/protocol";
-import { meshPeerFetch } from "@openscout/runtime";
+import type { NodeDefinition, TrustedPeerRecord } from "@openscout/protocol";
+import { meshPeerFetch, type SignedNodeCard } from "@openscout/runtime";
 import { requestScoutBrokerJson } from "@openscout/runtime/client";
-import { execSystemFile, tailscaleStatusProbe } from "@openscout/runtime/setup";
+import { readServiceDefinitionEnvironment } from "@openscout/runtime/extensions";
+import {
+  checkTailscaleBinaryPath,
+  execSystemFile,
+  readTailscaleStatusDiagnosticLocal,
+  tailscaleStatusProbe,
+  type TailscaleProbeState,
+} from "@openscout/runtime/setup";
 
 import {
   readScoutBrokerHealth,
@@ -37,6 +44,19 @@ export type MeshStatusReport = {
   warnings: string[];
 };
 
+export type MeshPeerFingerprintMismatch = {
+  peerLabel: string;
+  peerNodeId: string | null;
+  matchedBy: "nodeId" | "name";
+  remoteNodeId: string;
+  remoteName: string;
+  remoteUrl: string | null;
+  recordedKeyId: string;
+  recordedFingerprint: string;
+  presentedKeyId: string | null;
+  presentedFingerprint: string;
+};
+
 /** Trust-cone summary for `scout mesh status` (docs/proposals/mesh-trust-cone.md §7). */
 export type MeshTrustSection = {
   available: boolean;
@@ -45,6 +65,7 @@ export type MeshTrustSection = {
   gateMode: string | null;
   peerCount: number;
   pendingEnrollments: number;
+  fingerprintMismatches?: MeshPeerFingerprintMismatch[];
   error: string | null;
 };
 
@@ -77,6 +98,10 @@ export type TailscaleStatus = {
   health: string[];
   peers: TailscalePeerCandidate[];
   onlineCount: number;
+  probeState?: TailscaleProbeState;
+  binPath?: string | null;
+  error?: string | null;
+  serviceBinWarning?: string | null;
 };
 
 export type MeshJoinReport = MeshStatusReport & {
@@ -97,6 +122,8 @@ export type MeshEnvVars = {
   nodeId: string | null;
   nodeName: string | null;
   discoveryIntervalMs: string | null;
+  tailscaleBin?: string | null;
+  serviceTailscaleBin?: string | null;
 };
 
 /* ── Helpers ── */
@@ -110,38 +137,263 @@ function isLoopbackBrokerUrl(url: string): boolean {
   }
 }
 
-function readMeshEnvVars(): MeshEnvVars {
+function normalizePeerMatchName(value: string | undefined | null): string | null {
+  const normalized = value?.trim().toLowerCase().replace(/\.$/, "");
+  if (!normalized) return null;
+  return normalized.endsWith(".local") ? normalized.slice(0, -".local".length) : normalized;
+}
+
+function readMeshEnvVars(env: NodeJS.ProcessEnv = process.env): MeshEnvVars {
+  const serviceEnv = readServiceDefinitionEnvironment({ env });
+  const serviceTailscaleBin = serviceEnv?.values.OPENSCOUT_TAILSCALE_BIN?.trim() || null;
   return {
-    meshId: process.env.OPENSCOUT_MESH_ID ?? null,
-    meshSeeds: process.env.OPENSCOUT_MESH_SEEDS ?? null,
-    brokerHost: process.env.OPENSCOUT_BROKER_HOST ?? null,
-    brokerPort: process.env.OPENSCOUT_BROKER_PORT ?? null,
-    brokerUrl: process.env.OPENSCOUT_BROKER_URL ?? null,
-    advertiseScope: process.env.OPENSCOUT_ADVERTISE_SCOPE ?? null,
-    nodeId: process.env.OPENSCOUT_NODE_ID ?? null,
-    nodeName: process.env.OPENSCOUT_NODE_NAME ?? null,
-    discoveryIntervalMs: process.env.OPENSCOUT_MESH_DISCOVERY_INTERVAL_MS ?? null,
+    meshId: env.OPENSCOUT_MESH_ID ?? null,
+    meshSeeds: env.OPENSCOUT_MESH_SEEDS ?? null,
+    brokerHost: env.OPENSCOUT_BROKER_HOST ?? null,
+    brokerPort: env.OPENSCOUT_BROKER_PORT ?? null,
+    brokerUrl: env.OPENSCOUT_BROKER_URL ?? null,
+    advertiseScope: env.OPENSCOUT_ADVERTISE_SCOPE ?? null,
+    nodeId: env.OPENSCOUT_NODE_ID ?? null,
+    nodeName: env.OPENSCOUT_NODE_NAME ?? null,
+    discoveryIntervalMs: env.OPENSCOUT_MESH_DISCOVERY_INTERVAL_MS ?? null,
+    tailscaleBin: env.OPENSCOUT_TAILSCALE_BIN?.trim() || null,
+    serviceTailscaleBin,
+  };
+}
+
+export async function readMeshTailscaleStatus(options: {
+  env?: NodeJS.ProcessEnv;
+  serviceEnv?: { values: Record<string, string>; source: string } | null;
+  exists?: (path: string) => boolean;
+} = {}): Promise<TailscaleStatus> {
+  const env = options.env ?? process.env;
+  const serviceEnv = options.serviceEnv !== undefined
+    ? options.serviceEnv
+    : readServiceDefinitionEnvironment({ env });
+  const serviceTailscaleBin = serviceEnv?.values.OPENSCOUT_TAILSCALE_BIN?.trim() || null;
+  const serviceBinCheck = serviceTailscaleBin
+    ? checkTailscaleBinaryPath({
+        env,
+        binOverride: serviceTailscaleBin,
+        sourceLabel: serviceEnv?.source ?? "service definition",
+        exists: options.exists,
+      })
+    : null;
+  const serviceBinWarning = serviceBinCheck?.missing ? serviceBinCheck.error : null;
+
+  const envBinCheck = checkTailscaleBinaryPath({ env, exists: options.exists });
+  if (envBinCheck.missing) {
+    return {
+      available: false,
+      running: false,
+      backendState: null,
+      health: [],
+      peers: [],
+      onlineCount: 0,
+      probeState: "missing_binary",
+      binPath: envBinCheck.binPath,
+      error: envBinCheck.error,
+      serviceBinWarning,
+    };
+  }
+
+  const usesProcessEnv = options.env === undefined;
+  const summary = usesProcessEnv ? tailscaleStatusProbe.read().value : null;
+  if (summary !== null) {
+    const peers = summary.peers ?? [];
+    return {
+      available: true,
+      running: summary.running,
+      backendState: summary.backendState,
+      health: summary.health,
+      peers,
+      onlineCount: peers.filter((p) => p.online).length,
+      probeState: "ok",
+      binPath: envBinCheck.binPath,
+      error: null,
+      serviceBinWarning,
+    };
+  }
+
+  const diagnostic = await readTailscaleStatusDiagnosticLocal(
+    {
+      probeId: "tailscale.status",
+      timeoutMs: 1_500,
+      startedAt: Date.now(),
+      signal: AbortSignal.timeout(1_500),
+    },
+    { env, exists: options.exists },
+  );
+  if (diagnostic.summary !== null) {
+    const peers = diagnostic.summary.peers ?? [];
+    return {
+      available: true,
+      running: diagnostic.summary.running,
+      backendState: diagnostic.summary.backendState,
+      health: diagnostic.summary.health,
+      peers,
+      onlineCount: peers.filter((p) => p.online).length,
+      probeState: "ok",
+      binPath: diagnostic.binPath,
+      error: null,
+      serviceBinWarning,
+    };
+  }
+
+  return {
+    available: false,
+    running: false,
+    backendState: null,
+    health: [],
+    peers: [],
+    onlineCount: 0,
+    probeState: diagnostic.probeState,
+    binPath: diagnostic.binPath,
+    error: diagnostic.error,
+    serviceBinWarning,
   };
 }
 
 async function readTailscaleStatus(): Promise<TailscaleStatus> {
-  const summary = tailscaleStatusProbe.read().value;
-  const peers = summary?.peers ?? [];
-  return {
-    available: summary !== null,
-    running: summary?.running ?? false,
-    backendState: summary?.backendState ?? null,
-    health: summary?.health ?? [],
-    peers,
-    onlineCount: peers.filter((p) => p.online).length,
-  };
+  return readMeshTailscaleStatus();
 }
 
-function computeWarnings(
+export type PresentedPeerCard = {
+  keyId?: string | null;
+  fingerprint: string;
+  url?: string | null;
+};
+
+function readNodeMetadataCard(node: NodeDefinition): PresentedPeerCard | null {
+  const metadata = node.metadata;
+  if (!metadata || typeof metadata !== "object") return null;
+  const nestedCard = metadata.card && typeof metadata.card === "object"
+    ? metadata.card as Record<string, unknown>
+    : null;
+  const fingerprint = typeof metadata.fingerprint === "string"
+    ? metadata.fingerprint.trim()
+    : typeof nestedCard?.fingerprint === "string"
+      ? nestedCard.fingerprint.trim()
+      : "";
+  if (!fingerprint) return null;
+  const keyId = typeof metadata.keyId === "string"
+    ? metadata.keyId.trim()
+    : typeof nestedCard?.keyId === "string"
+      ? nestedCard.keyId.trim()
+      : null;
+  return { fingerprint, keyId, url: node.brokerUrl ?? null };
+}
+
+function matchTrustedPeerToNode(
+  peer: TrustedPeerRecord,
+  node: NodeDefinition,
+): "nodeId" | "name" | null {
+  if (peer.nodeId && peer.nodeId === node.id) {
+    return "nodeId";
+  }
+  const peerLabel = normalizePeerMatchName(peer.label);
+  if (!peerLabel) return null;
+  const nodeNames = [node.name, node.hostName, node.id]
+    .map((candidate) => normalizePeerMatchName(candidate))
+    .filter((value): value is string => Boolean(value));
+  return nodeNames.includes(peerLabel) ? "name" : null;
+}
+
+/**
+ * Compare active trusted peers against discovered remote nodes' presented cards
+ * (from /v1/node probes or node metadata) and surface any peer sharing a nodeId
+ * or name whose presented fingerprint differs from the recorded trust grant.
+ */
+export function detectMeshPeerFingerprintMismatches(input: {
+  trustedPeers: TrustedPeerRecord[];
+  remoteNodes: NodeDefinition[];
+  presentedCards?: ReadonlyMap<string, PresentedPeerCard>;
+}): MeshPeerFingerprintMismatch[] {
+  const activePeers = input.trustedPeers.filter((peer) => !peer.revokedAt);
+  if (activePeers.length === 0 || input.remoteNodes.length === 0) return [];
+
+  const mismatches: MeshPeerFingerprintMismatch[] = [];
+  const seen = new Set<string>();
+
+  for (const peer of activePeers) {
+    for (const node of input.remoteNodes) {
+      const matchedBy = matchTrustedPeerToNode(peer, node);
+      if (!matchedBy) continue;
+      const presented = input.presentedCards?.get(node.id) ?? readNodeMetadataCard(node);
+      if (!presented?.fingerprint) continue;
+
+      const fingerprintDiffers = presented.fingerprint !== peer.fingerprint;
+      const keyIdDiffers = Boolean(presented.keyId && presented.keyId !== peer.keyId);
+      if (!fingerprintDiffers && !keyIdDiffers) continue;
+
+      const dedupeKey = `${peer.keyId}:${node.id}:${presented.fingerprint}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+
+      mismatches.push({
+        peerLabel: peer.label,
+        peerNodeId: peer.nodeId ?? null,
+        matchedBy,
+        remoteNodeId: node.id,
+        remoteName: node.name || node.hostName || node.id,
+        remoteUrl: presented.url ?? node.brokerUrl ?? null,
+        recordedKeyId: peer.keyId,
+        recordedFingerprint: peer.fingerprint,
+        presentedKeyId: presented.keyId ?? null,
+        presentedFingerprint: presented.fingerprint,
+      });
+    }
+  }
+
+  return mismatches;
+}
+
+async function probeRemoteNodeCards(
+  trustedPeers: TrustedPeerRecord[],
+  remoteNodes: NodeDefinition[],
+): Promise<Map<string, PresentedPeerCard>> {
+  const activePeers = trustedPeers.filter((peer) => !peer.revokedAt);
+  const candidateNodes = remoteNodes.filter((node) => {
+    if (readNodeMetadataCard(node)) return false;
+    return activePeers.some((peer) => matchTrustedPeerToNode(peer, node) !== null);
+  });
+
+  const cards = new Map<string, PresentedPeerCard>();
+  if (candidateNodes.length === 0) return cards;
+
+  await Promise.all(candidateNodes.map(async (node) => {
+    const urls = orderMeshDialUrls(httpMeshUrlsForNode(node));
+    for (const url of urls) {
+      try {
+        const response = await meshPeerFetch(url, "/v1/node", {
+          signal: AbortSignal.timeout(2_000),
+          headers: { accept: "application/json" },
+        });
+        if (!response.ok) continue;
+        const payload = await response.json() as { card?: SignedNodeCard };
+        if (payload?.card?.fingerprint) {
+          cards.set(node.id, {
+            keyId: payload.card.keyId ?? null,
+            fingerprint: payload.card.fingerprint,
+            url,
+          });
+          return;
+        }
+      } catch {
+        // Best-effort probe; try next address or leave unprobed.
+      }
+    }
+  }));
+
+  return cards;
+}
+
+export function computeMeshWarnings(
   health: ScoutBrokerHealthState,
   localNode: ScoutBrokerNodeRecord | null,
   nodes: Record<string, NodeDefinition>,
   tailscale: TailscaleStatus,
+  trust?: MeshTrustSection,
 ): string[] {
   const warnings: string[] = [];
 
@@ -162,6 +414,10 @@ function computeWarnings(
     );
   }
 
+  if (tailscale.serviceBinWarning) {
+    warnings.push(tailscale.serviceBinWarning);
+  }
+
   if (tailscale.available && !tailscale.running) {
     warnings.push(
       "Tailscale is installed but currently stopped on this machine. " +
@@ -171,10 +427,29 @@ function computeWarnings(
 
   const remoteNodes = Object.values(nodes).filter((n) => n.id !== localNode?.id);
 
-  if (!tailscale.available && remoteNodes.length === 0) {
+  if (!tailscale.available) {
+    if (tailscale.probeState === "missing_binary" || tailscale.probeState === "probe_failed") {
+      warnings.push(
+        `Tailscale probe failed: ${tailscale.error ?? `could not run ${tailscale.binPath ?? "tailscale"}`}.`,
+      );
+    } else if (remoteNodes.length === 0) {
+      warnings.push(
+        "Tailscale CLI unavailable and no mesh seeds configured. " +
+        "Install Tailscale, fix OPENSCOUT_TAILSCALE_BIN, or set OPENSCOUT_MESH_SEEDS.",
+      );
+    }
+  } else if (tailscale.peers.length === 0 && remoteNodes.length === 0) {
     warnings.push(
-      "No Tailscale peers found and no mesh seeds configured. " +
-      "Install Tailscale or set OPENSCOUT_MESH_SEEDS.",
+      "Tailscale probe succeeded with 0 peers and no mesh seeds configured. " +
+      "Join another machine to the tailnet or set OPENSCOUT_MESH_SEEDS.",
+    );
+  }
+
+  for (const mismatch of trust?.fingerprintMismatches ?? []) {
+    warnings.push(
+      `Peer trust fingerprint mismatch for "${mismatch.peerLabel}" (remote node "${mismatch.remoteName}"): ` +
+      `recorded ${mismatch.recordedFingerprint}, presented ${mismatch.presentedFingerprint}. ` +
+      "Verify the peer's identity before revoking or re-enrolling.",
     );
   }
 
@@ -186,6 +461,7 @@ function computeWarnings(
 async function loadMeshTrustSection(
   brokerUrl: string,
   brokerReachable: boolean,
+  remoteNodes: NodeDefinition[] = [],
 ): Promise<MeshTrustSection> {
   const unavailable = (error: string | null): MeshTrustSection => ({
     available: false,
@@ -194,6 +470,7 @@ async function loadMeshTrustSection(
     gateMode: null,
     peerCount: 0,
     pendingEnrollments: 0,
+    fingerprintMismatches: [],
     error,
   });
   if (!brokerReachable) {
@@ -205,6 +482,12 @@ async function loadMeshTrustSection(
       listMeshTrustedPeers(brokerUrl),
       listMeshEnrollmentSessions(brokerUrl),
     ]);
+    const presentedCards = await probeRemoteNodeCards(peers, remoteNodes);
+    const fingerprintMismatches = detectMeshPeerFingerprintMismatches({
+      trustedPeers: peers,
+      remoteNodes,
+      presentedCards,
+    });
     return {
       available: true,
       keyId: nodeTrust.card?.keyId ?? null,
@@ -214,6 +497,7 @@ async function loadMeshTrustSection(
       pendingEnrollments: sessions.filter(
         (session) => session.state === "pending" || session.state === "ready",
       ).length,
+      fingerprintMismatches,
       error: null,
     };
   } catch (error) {
@@ -231,9 +515,10 @@ export async function loadMeshStatus(options: { all?: boolean } = {}): Promise<M
 
   const localNode = context?.node ?? null;
   const nodes = visibleMeshNodes(context?.snapshot.nodes ?? {}, { ...options, localNodeId: localNode?.id });
+  const remoteNodes = Object.values(nodes).filter((node) => node.id !== localNode?.id);
   const meshId = health.meshId ?? localNode?.meshId ?? null;
-  const trust = await loadMeshTrustSection(brokerUrl, health.reachable);
-  const warnings = computeWarnings(health, localNode, nodes, tailscale);
+  const trust = await loadMeshTrustSection(brokerUrl, health.reachable, remoteNodes);
+  const warnings = computeMeshWarnings(health, localNode, nodes, tailscale, trust);
 
   return { brokerUrl, health, localNode, meshId, nodes, tailscale, trust, warnings };
 }

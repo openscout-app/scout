@@ -4,16 +4,19 @@ import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 
-import { deriveOpenScoutInstanceLayout, resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
+import { deriveOpenScoutInstanceLayout } from "@openscout/runtime/config";
 import {
   drainSharedMcpOptIn,
+  probeSharedMcpServer,
   readSharedMcpOptIn,
   removeSharedMcpOptIn,
+  resolveSharedMcpSupportDirectories,
   restoreSharedMcpOptIn,
   sharedMcpOptInPath,
   sharedMcpPort,
   sharedMcpUrl,
   writeSharedMcpOptIn,
+  type SharedMcpListenerProbe,
 } from "@openscout/runtime/extensions";
 
 import type { ScoutCommandContext } from "../context.ts";
@@ -534,9 +537,12 @@ export async function enableSharedScoutMcp(input: {
   context?: ScoutCommandContext;
   resolveHostPath?: (host: ScoutMcpInstallHost, env: NodeJS.ProcessEnv) => string | null;
   supportDirectory?: string;
+  serviceSupportDirectory?: string | null;
+  serviceSupportSource?: string | null;
   instance?: { name: string; isProd: boolean };
   port?: number;
   waitForServer?: (port: number, profile: string) => Promise<boolean>;
+  probeServer?: (port: number) => Promise<SharedMcpListenerProbe>;
 }): Promise<string[]> {
   const instance = input.instance ?? deriveOpenScoutInstanceLayout({ env: input.env });
   if (!instance.isProd) {
@@ -544,7 +550,16 @@ export async function enableSharedScoutMcp(input: {
       `scout mcp install --shared changes the global Codex and Claude Code configs, so it runs only on the main instance (this is "${instance.name}"). Run \`scout mcp serve\` to try the shared server here.`,
     );
   }
-  const supportDirectory = input.supportDirectory ?? resolveOpenScoutSupportPaths().supportDirectory;
+  const resolution = resolveSharedMcpSupportDirectories({
+    env: input.env,
+    supportDirectory: input.supportDirectory,
+    serviceSupportDirectory: input.serviceSupportDirectory !== undefined
+      ? input.serviceSupportDirectory
+      : (input.supportDirectory ? null : undefined),
+    serviceSupportSource: input.serviceSupportSource,
+  });
+  const supportDirectory = resolution.effectiveSupportDirectory;
+  const optInPath = sharedMcpOptInPath(supportDirectory);
   const previous = readSharedMcpOptIn(supportDirectory);
   const profile = input.profile?.name ?? previous?.profile ?? "default";
   // An active or draining server still has clients. Never silently change
@@ -554,6 +569,23 @@ export async function enableSharedScoutMcp(input: {
   }
   const port = previous?.port ?? input.port ?? sharedMcpPort(input.env);
   const url = sharedMcpUrl(port);
+  const mismatchLines: string[] = [];
+  if (resolution.mismatch && resolution.serviceSupportDirectory) {
+    const sourceSuffix = resolution.serviceSupportSource ? ` (${resolution.serviceSupportSource})` : "";
+    mismatchLines.push(
+      `State directory mismatch: CLI default is ${resolution.cliSupportDirectory}, while running service uses ${resolution.serviceSupportDirectory}${sourceSuffix}. Using ${supportDirectory}.`,
+    );
+    const otherDir = supportDirectory === resolution.cliSupportDirectory
+      ? resolution.serviceSupportDirectory
+      : resolution.cliSupportDirectory;
+    const otherOptIn = readSharedMcpOptIn(otherDir);
+    if (otherOptIn) {
+      const watchedByService = otherDir === resolution.serviceSupportDirectory;
+      mismatchLines.push(
+        `Note: ${sharedMcpOptInPath(otherDir)} has state "${otherOptIn.state}" (profile: ${otherOptIn.profile ?? "default"}), which scout-base is ${watchedByService ? "watching" : "not watching"}.`,
+      );
+    }
+  }
   const install = () => installScoutMcpForHosts({
     env: input.env,
     hosts: input.hosts,
@@ -567,10 +599,22 @@ export async function enableSharedScoutMcp(input: {
   const hostLines = (outcomes: HostInstallOutcome[]) => outcomes.map((outcome) => `[${outcome.host}] ${outcome.detail}`);
 
   if (input.dryRun) {
+    let statusLine: string;
+    if (previous?.state === "on") {
+      const probe = await (input.probeServer ?? probeSharedMcpServer)(port);
+      if (probe.reachable && (!probe.profile || probe.profile === profile)) {
+        statusLine = `The shared Scout MCP server is on and listening at ${url} (profile: ${profile}; opt-in: ${optInPath}).`;
+      } else if (probe.reachable && probe.profile && probe.profile !== profile) {
+        statusLine = `Opt-in file ${optInPath} says "on" (profile: ${profile}), but the listener at ${url} reports profile "${probe.profile}".`;
+      } else {
+        statusLine = `Opt-in file ${optInPath} says "on" (profile: ${profile}), but no shared Scout MCP server is listening at ${url}${probe.error ? ` (${probe.error})` : ""}.`;
+      }
+    } else {
+      statusLine = `Would write ${optInPath}; scout-base then runs the shared Scout MCP server at ${url} (profile: ${profile}).`;
+    }
     return [
-      previous?.state === "on"
-        ? `The shared Scout MCP server is already on at ${url} (profile: ${profile}).`
-        : `Would write ${sharedMcpOptInPath(supportDirectory)}; scout-base then runs the shared Scout MCP server at ${url} (profile: ${profile}).`,
+      ...mismatchLines,
+      statusLine,
       ...hostLines(install()),
     ];
   }
@@ -580,13 +624,17 @@ export async function enableSharedScoutMcp(input: {
     // Put the opt-in back as it was: gone, or still draining.
     if (!previous) removeSharedMcpOptIn(supportDirectory);
     else if (previous.state !== "on") restoreSharedMcpOptIn(supportDirectory, previous);
+    const mismatchHint = resolution.mismatch && resolution.serviceSupportDirectory
+      ? ` State directories differ (CLI default: ${resolution.cliSupportDirectory}; service: ${resolution.serviceSupportDirectory}).`
+      : "";
     throw new ScoutCliError(
-      `The shared Scout MCP server did not confirm profile "${profile}" at ${url} within ${SHARED_MCP_START_TIMEOUT_MS / 1000} s, so no host config was changed. scout-base runs it only from a Scout version with this command; see ${join(supportDirectory, "logs", "base", "shared-mcp.stderr.log")}.`,
+      `The shared Scout MCP server did not confirm profile "${profile}" at ${url} within ${SHARED_MCP_START_TIMEOUT_MS / 1000} s, so no host config was changed.${mismatchHint} Opt-in path: ${optInPath}. scout-base runs it only from a Scout version with this command; see ${join(supportDirectory, "logs", "base", "shared-mcp.stderr.log")}.`,
     );
   }
 
   const outcomes = install();
   return [
+    ...mismatchLines,
     `The shared Scout MCP server is on at ${url}, run by scout-base (profile: ${profile}).`,
     ...hostLines(outcomes),
     hostFailed(outcomes)
@@ -634,7 +682,10 @@ export async function runMcpInstallCommand(
   // --force puts the hosts back on their own server. The shared server
   // drains only once every detected Codex and Claude Code install was
   // switched back: sessions already using it keep it until they exit.
-  const supportDirectory = resolveOpenScoutSupportPaths().supportDirectory;
+  const resolution = resolveSharedMcpSupportDirectories({ env: context.env });
+  const supportDirectory = readSharedMcpOptIn(resolution.effectiveSupportDirectory)?.state === "on"
+    ? resolution.effectiveSupportDirectory
+    : resolution.cliSupportDirectory;
   if (options.force && readSharedMcpOptIn(supportDirectory)?.state === "on") {
     const switched = new Set(outcomes.filter((outcome) => outcome.status === "installed").map((outcome) => outcome.host));
     const pending = (Object.keys(CLI_HOSTS) as CliHost[])

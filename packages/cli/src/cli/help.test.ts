@@ -37,6 +37,7 @@ describe("renderScoutHelp", () => {
   expect(help).toContain("scout help --detail");
   expect(help).toContain("scout <command> --help");
   expect(help).toContain("doctor");
+  expect(help).toContain("feedback");
   for (const detail of [false, true]) {
     const output = renderScoutHelp("test", detail);
     expect(output).toContain("https://openscout.app/install.md");

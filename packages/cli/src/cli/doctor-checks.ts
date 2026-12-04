@@ -1,6 +1,14 @@
 import { inspectMeshBridgeCredentialConfig } from "@openscout/runtime/mesh";
 import { resolveMeshRendezvousPublishConfig } from "@openscout/runtime";
 import { resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
+import {
+  probeSharedMcpServer,
+  readSharedMcpOptIn,
+  resolveSharedMcpSupportDirectories,
+  sharedMcpOptInPath,
+  type SharedMcpListenerProbe,
+  type SharedMcpSupportResolution,
+} from "@openscout/runtime/extensions";
 import { MINIMUM_BUN_VERSION, supportedBunVersion } from "../../bin/bun-preflight.mjs";
 import { loadScoutCoreReport } from "../lib/core/setup/readiness.ts";
 import { assessCoreSetupCompletion, loadSystemProbeDoctorReport } from "@openscout/runtime/setup";
@@ -16,7 +24,7 @@ export function doctorBunReport(version = process.versions.bun) {
     supported: supportedBunVersion(version), upgrade: "bun upgrade" };
 }
 
-export const DOCTOR_CHECK_NAMES = ["broker", "native", "runtimes", "mesh-bridge", "probes"] as const;
+export const DOCTOR_CHECK_NAMES = ["broker", "native", "runtimes", "mesh-bridge", "shared-mcp", "probes"] as const;
 export type DoctorCheckName = typeof DOCTOR_CHECK_NAMES[number];
 export type DoctorCheck = {
   name: DoctorCheckName;
@@ -26,7 +34,7 @@ export type DoctorCheck = {
 };
 export const DOCTOR_CHECK_TIMEOUT_MS = 6_000;
 const NEXT_DETAIL = "scout doctor --detail";
-const brief = (text: string): string => text.replace(/\s+/g, " ").slice(0, 220);
+const brief = (text: string): string => text.replace(/\s+/g, " ").slice(0, 360);
 
 export function doctorBrokerCheck(broker: Awaited<ReturnType<typeof getRuntimeBrokerServiceStatus>>): DoctorCheck {
   // A transport failure cannot prove that the broker is unhealthy. A received
@@ -85,6 +93,73 @@ export function doctorMeshBridgeCheck(
       : "Repair unsupported fields in mcp-bridge.json before starting the bridge; host credential audience is not selected." } : {}) };
 }
 
+export async function doctorSharedMcpCheck(input: {
+  env?: NodeJS.ProcessEnv;
+  resolution?: SharedMcpSupportResolution;
+  probeServer?: (port: number) => Promise<SharedMcpListenerProbe>;
+} = {}): Promise<DoctorCheck> {
+  const env = input.env ?? process.env;
+  const resolution = input.resolution ?? resolveSharedMcpSupportDirectories({ env });
+  const probeFn = input.probeServer ?? probeSharedMcpServer;
+
+  if (resolution.mismatch && resolution.serviceSupportDirectory) {
+    const cliOptIn = readSharedMcpOptIn(resolution.cliSupportDirectory);
+    const serviceOptIn = readSharedMcpOptIn(resolution.serviceSupportDirectory);
+    const activeOptIn = serviceOptIn ?? cliOptIn;
+    const activeDir = serviceOptIn ? resolution.serviceSupportDirectory : resolution.cliSupportDirectory;
+    const dirs = `CLI ${resolution.cliSupportDirectory} vs service ${resolution.serviceSupportDirectory}`;
+    if (activeOptIn?.state === "on") {
+      const probe = await probeFn(activeOptIn.port);
+      const listener = probe.reachable
+        ? `listener reachable at ${activeOptIn.url}`
+        : `no listener at ${activeOptIn.url} (${probe.error ?? "unreachable"})`;
+      return {
+        name: "shared-mcp",
+        state: "impaired",
+        detail: `State directory mismatch (${dirs}); opt-in on disk at ${sharedMcpOptInPath(activeDir)} ("on"), ${listener}.`,
+        next: "scout mcp install --shared --dry-run",
+      };
+    }
+    return {
+      name: "shared-mcp",
+      state: "impaired",
+      detail: `State directory mismatch (${dirs}); shared MCP opt-in is off.`,
+      next: "scout doctor --detail",
+    };
+  }
+
+  const optIn = readSharedMcpOptIn(resolution.effectiveSupportDirectory);
+  if (!optIn) {
+    return {
+      name: "shared-mcp",
+      state: "working",
+      detail: "Shared MCP is off (per-session stdio MCP).",
+    };
+  }
+  const probe = await probeFn(optIn.port);
+  const optInPath = sharedMcpOptInPath(resolution.effectiveSupportDirectory);
+  if (optIn.state === "draining") {
+    return {
+      name: "shared-mcp",
+      state: "working",
+      detail: `Shared MCP opt-in (${optInPath}) is draining at ${optIn.url} (listener ${probe.reachable ? "still up" : "stopped"}).`,
+    };
+  }
+  if (probe.reachable) {
+    return {
+      name: "shared-mcp",
+      state: "working",
+      detail: `Shared MCP listening at ${optIn.url} (profile: ${probe.profile ?? optIn.profile ?? "default"}; opt-in: ${optInPath}).`,
+    };
+  }
+  return {
+    name: "shared-mcp",
+    state: "impaired",
+    detail: `Shared MCP opt-in on disk (${optInPath}) says "on", but no listener answered at ${optIn.url} (${probe.error ?? "unreachable"}).`,
+    next: "scout mcp install --shared --dry-run",
+  };
+}
+
 /** Internal read-only worker. Never routes through startup maintenance. */
 export async function collectDoctorCheck(name: DoctorCheckName, context: ScoutCommandContext): Promise<DoctorCheck> {
   switch (name) {
@@ -93,6 +168,9 @@ export async function collectDoctorCheck(name: DoctorCheckName, context: ScoutCo
       const config = resolveMeshRendezvousPublishConfig(context.env);
       return doctorMeshBridgeCheck(resolveOpenScoutSupportPaths().supportDirectory, config?.url,
         !config ? "disabled" : config.hostCredential ? "host-credential" : "external");
+    }
+    case "shared-mcp": {
+      return doctorSharedMcpCheck({ env: context.env });
     }
     case "broker": {
       const completion = assessCoreSetupCompletion({ report: await loadScoutCoreReport({ env: context.env }) });
