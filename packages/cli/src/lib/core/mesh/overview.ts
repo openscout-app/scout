@@ -81,12 +81,14 @@ export async function loadScoutMeshOverview(
     }
     const report = state.report;
     const projects = report.projects;
+    const workingSessions = report.sessions.items.filter((session) => session.state === "working").length;
+    const working = Math.max(report.workload.working, report.work.running, workingSessions);
     return {
       ...identity,
       reach: "answering",
       activity: {
         agents: report.workload.total,
-        working: report.workload.working,
+        working,
         liveSessions: report.sessions.total,
         runningWork: report.work.running,
       },
@@ -118,7 +120,8 @@ export function renderScoutMeshOverviewLines(overview: ScoutMeshOverview, option
     if (machine.reach === "no_answer") return `${name}: ${machine.fixOn ? "can't read" : "no answer"} (${machine.error}) · next: ${renderMeshFix(machine)}`;
     const parts: string[] = [];
     const a = machine.activity;
-    parts.push(a.working > 0 ? `${a.working} working` : "quiet");
+    const activeWork = Math.max(a.working, a.runningWork);
+    parts.push(activeWork > 0 ? `${activeWork} working` : "quiet");
     if (a.liveSessions > 0) parts.push(`${a.liveSessions} live session${a.liveSessions === 1 ? "" : "s"}`);
     if (machine.projects) {
       const names = machine.projects.items.slice(0, limit).map((project) => options.roots ? project.root : project.name);
