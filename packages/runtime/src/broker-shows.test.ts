@@ -228,4 +228,131 @@ test("showing a file inside a child Git repo from a non-git parent directory att
   const show = await store.show({ ...input, path: "child-repo/spec.md", currentDirectory: workspace });
   const { realpath } = await import("node:fs/promises");
   expect(show.projectRoot).toBe(await realpath(childRepo));
+  expect(show.revision?.head).toMatch(/^[a-f0-9]{40}$/);
+  expect(show.revision?.dirty).toBe(true);
+});
+
+test("records Git revision head and dirty state on file shows inside a Git worktree", async () => {
+  const { execSystemFile } = await import("./system-probes/exec.js");
+  const { workspace, store, input } = await fixture({ fileBytes: 1024, storeBytes: 8192, records: 100 });
+  const git = (args: string[]) => execSystemFile("git", args, { cwd: workspace, timeoutMs: 3000 });
+  await git(["init"]);
+  await writeFile(join(workspace, "shot.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2]));
+  await git(["add", "shot.png"]);
+  await git(["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-m", "Commit shot"]);
+  const head = (await git(["rev-parse", "HEAD"])).stdout.trim();
+
+  const cleanShow = await store.show({ ...input, path: "shot.png" });
+  expect(cleanShow.revision).toEqual({ head, dirty: false });
+
+  await writeFile(join(workspace, "extra.txt"), "dirty");
+  const dirtyShow = await store.show({ ...input, path: "shot.png" });
+  expect(dirtyShow.revision).toEqual({ head, dirty: true });
+});
+
+test("publishes inline scout.checkpoint/v1 exhibits and asset packets over /v1/shows with idempotency and preflight guards", async () => {
+  const { CHECKPOINT_SCHEMA, CHECKPOINT_SHOW_MEDIA_TYPE } = await import("@openscout/protocol");
+  const { workspace, store, input } = await fixture({ fileBytes: 16_384, storeBytes: 65_536, records: 100 });
+  await writeFile(join(workspace, "shot.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]));
+  await writeFile(join(workspace, ".env"), "SECRET=1");
+
+  const cap = JSON.parse((await http(store, "/v1/shows/capability")).bytes.toString()) as Record<string, unknown>;
+  expect(cap["shows.revision"]).toBe(true);
+  expect(cap["shows.checkpoint"]).toBe(true);
+
+  const head = "049929c7a1b2c3d4e5f60718293a4b5c6d7e8f90";
+  const checkpoint = {
+    schema: CHECKPOINT_SCHEMA,
+    createdAt: 1764790000000,
+    subject: {
+      vcs: "git",
+      objectFormat: "sha1",
+      head,
+      base: null,
+      remotes: ["github.com/openscout-app/scout"],
+      branch: "feat-checkpoint",
+      dirty: false,
+    },
+    checks: [
+      { command: "bun test", cwd: ".", exitCode: 0, revision: head, evidence: "observed", durationMs: 320 },
+    ],
+    assets: [],
+    source: null,
+    note: "Verified on HEAD",
+    missing: ["base_unknown"],
+  };
+
+  // Invalid checkpoint rejected cleanly
+  const badRes = await http(store, "/v1/shows", {
+    method: "POST",
+    body: {
+      checkpoint: { schema: "wrong" },
+      caller: { actorId: input.agentId, currentDirectory: workspace },
+    },
+  });
+  expect(badRes.status).toBe(400);
+  expect(JSON.parse(badRes.bytes.toString()).error).toBe("invalid_checkpoint_manifest");
+
+  // Forbidden attachment fails preflight without leaving a partial checkpoint exhibit
+  const forbiddenRes = await http(store, "/v1/shows", {
+    method: "POST",
+    body: {
+      checkpoint,
+      paths: [".env"],
+      caller: { actorId: input.agentId, currentDirectory: workspace },
+    },
+  });
+  expect(forbiddenRes.status).toBe(403);
+  expect(await store.listAll()).toHaveLength(0);
+
+  // Valid inline checkpoint + attached asset lands as a 2-exhibit Show packet
+  const created = await http(store, "/v1/shows", {
+    method: "POST",
+    body: {
+      checkpoint,
+      paths: ["shot.png"],
+      title: "Core PR B checkpoint",
+      caption: "Verified on HEAD",
+      audience: "review",
+      requestId: "req-cp-1",
+      caller: { actorId: input.agentId, currentDirectory: workspace },
+    },
+  });
+  expect(created.status).toBe(201);
+  const body = JSON.parse(created.bytes.toString()) as {
+    show: { id: string; mediaType: string; sourcePath: string; revision?: { head: string; dirty: boolean }; packetId?: string; packetIndex?: number };
+    shows: Array<{ id: string; mediaType: string; packetIndex?: number }>;
+    url: string;
+  };
+  expect(body.show.mediaType).toBe(CHECKPOINT_SHOW_MEDIA_TYPE);
+  expect(body.show.sourcePath).toBe("checkpoint.json");
+  expect(body.show.revision).toEqual({ head, dirty: false });
+  expect(body.show.packetId).toBeTruthy();
+  expect(body.shows).toHaveLength(2);
+  expect(body.shows[1]!.mediaType).toBe("image/png");
+  expect(body.shows[1]!.packetIndex).toBe(1);
+
+  // Blob bytes return exact canonical checkpoint JSON
+  const blobRes = await http(store, `/v1/shows/${body.show.id}/bytes`);
+  expect(blobRes.status).toBe(200);
+  expect(JSON.parse(blobRes.bytes.toString()).subject.head).toBe(head);
+
+  // Same requestId + same content replays cleanly with 200
+  const replay = await http(store, "/v1/shows", {
+    method: "POST",
+    body: {
+      checkpoint,
+      paths: ["shot.png"],
+      title: "Core PR B checkpoint",
+      caption: "Verified on HEAD",
+      audience: "review",
+      requestId: "req-cp-1",
+      caller: { actorId: input.agentId, currentDirectory: workspace },
+    },
+  });
+  expect(replay.status).toBe(200);
+  const replayBody = JSON.parse(replay.bytes.toString()) as { show: { id: string }; shows: Array<{ id: string }>; replayed: boolean };
+  expect(replayBody.replayed).toBe(true);
+  expect(replayBody.show.id).toBe(body.show.id);
+  expect(replayBody.shows).toHaveLength(2);
 });

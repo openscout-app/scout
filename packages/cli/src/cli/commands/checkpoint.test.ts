@@ -252,4 +252,89 @@ describe("scout checkpoint CLI", () => {
       await expect(runCheckpointCommand(ctx.context, ["--attach", badPath])).rejects.toThrow();
     }
   });
+
+  test("publishes inline checkpoint and attached assets over the broker socket when --show is passed", async () => {
+    const { repoDir, currentHead } = createTempGitRepo();
+    const sockPath = join(repoDir, "..", "broker.sock");
+    const savedBrokerUrl = process.env.OPENSCOUT_BROKER_URL;
+    const savedSocketPath = process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+
+    let capturedPath: string | undefined;
+    let capturedBody: Record<string, unknown> | undefined;
+    const server = Bun.serve({
+      unix: sockPath,
+      async fetch(request) {
+        capturedPath = new URL(request.url).pathname;
+        capturedBody = (await request.json()) as Record<string, unknown>;
+        return Response.json(
+          {
+            show: { id: "cp-show-1", title: "Ready checkpoint" },
+            shows: [{ id: "cp-show-1" }, { id: "cp-show-2" }],
+            url: "http://127.0.0.1:43120/show/cp-show-1",
+          },
+          { status: 201 },
+        );
+      },
+    });
+
+    try {
+      process.env.OPENSCOUT_BROKER_URL = "https://192.0.2.10:43110";
+      process.env.OPENSCOUT_BROKER_SOCKET_PATH = sockPath;
+
+      const out: string[] = [];
+      const context = createScoutCommandContext({
+        cwd: repoDir,
+        env: {
+          PATH: process.env.PATH,
+          OPENSCOUT_AGENT: "agent-test",
+          CODEX_THREAD_ID: "session-test",
+        },
+        stdout: (line) => out.push(line),
+        stderr: () => {},
+        outputMode: "plain",
+        isTty: false,
+      });
+
+      await runCheckpointCommand(context, [
+        "--base",
+        "main",
+        "--check",
+        "test -f packages/sub/index.ts",
+        "--attach",
+        "docs/shot.png",
+        "--note",
+        "All checks green.",
+        "--show",
+        "--title",
+        "Ready checkpoint",
+        "--audience",
+        "review",
+      ]);
+
+      expect(capturedPath).toBe("/v1/shows");
+      expect(capturedBody?.title).toBe("Ready checkpoint");
+      expect(capturedBody?.caption).toBe("All checks green.");
+      expect(capturedBody?.audience).toBe("review");
+      expect(Array.isArray(capturedBody?.paths)).toBe(true);
+      expect((capturedBody?.paths as string[])[0]?.endsWith("/docs/shot.png")).toBe(true);
+      const cp = capturedBody?.checkpoint as ScoutCheckpoint;
+      expect(cp.schema).toBe(CHECKPOINT_SCHEMA);
+      expect(cp.subject.head).toBe(currentHead);
+      expect(out.join("\n")).toContain("http://127.0.0.1:43120/show/cp-show-1");
+      expect(out.join("\n")).toContain("(2 exhibits)");
+
+      // Rejects --title/--audience without --show and --show with --out -
+      await expect(runCheckpointCommand(context, ["--title", "Oops"])).rejects.toThrow("--title requires --show");
+      await expect(runCheckpointCommand(context, ["--audience", "pair"])).rejects.toThrow("--audience requires --show");
+      await expect(runCheckpointCommand(context, ["--show", "--out", "-"])).rejects.toThrow(
+        "--show cannot be combined with --out -",
+      );
+    } finally {
+      server.stop(true);
+      if (savedBrokerUrl === undefined) delete process.env.OPENSCOUT_BROKER_URL;
+      else process.env.OPENSCOUT_BROKER_URL = savedBrokerUrl;
+      if (savedSocketPath === undefined) delete process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+      else process.env.OPENSCOUT_BROKER_SOCKET_PATH = savedSocketPath;
+    }
+  });
 });

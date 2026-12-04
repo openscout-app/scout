@@ -2,7 +2,17 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { mkdir, open, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { SHOW_LIMITS, type ScoutShow, type ShowAudience } from "@openscout/protocol";
+import {
+  CHECKPOINT_SCHEMA,
+  CHECKPOINT_SHOW_MEDIA_TYPE,
+  SHOW_LIMITS,
+  serializeCheckpoint,
+  validateCheckpoint,
+  type ScoutCheckpoint,
+  type ScoutShow,
+  type ScoutShowRevision,
+  type ShowAudience,
+} from "@openscout/protocol";
 import { execSystemFile } from "./system-probes/exec.js";
 
 export class ShowError extends Error {
@@ -37,6 +47,20 @@ export interface CommitShowPacketInput {
   requestId?: string;
 }
 
+export interface CommitCheckpointShowInput {
+  checkpoint: ScoutCheckpoint;
+  paths?: string[];
+  currentDirectory: string;
+  agentId: string;
+  sessionId?: string;
+  harness?: string;
+  title?: string;
+  caption?: string;
+  questions?: string[];
+  audience?: ShowAudience;
+  requestId?: string;
+}
+
 export interface ShowDetail {
   show: ScoutShow;
   revisions: ScoutShow[];
@@ -59,18 +83,36 @@ async function git(cwd: string, args: string[]): Promise<string> {
   catch { return ""; }
 }
 
+const FULL_GIT_OID_PATTERN = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
+
 /** The caller's checkout: linked worktrees join their main project root. */
-export async function resolveShowWorkspace(currentDirectory: string): Promise<{ cwd: string; worktree: string; projectRoot: string; branch?: string; inGit: boolean }> {
+export async function resolveShowWorkspace(currentDirectory: string): Promise<{
+  cwd: string;
+  worktree: string;
+  projectRoot: string;
+  branch?: string;
+  revision?: ScoutShowRevision;
+  inGit: boolean;
+}> {
   const cwd = await realpath(currentDirectory);
   const top = await git(cwd, ["rev-parse", "--show-toplevel"]);
   const worktree = top || cwd;
   const common = top ? await git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]) : "";
   const projectRoot = common ? await realpath(dirname(common)) : worktree;
+  let revision: ScoutShowRevision | undefined;
+  if (top) {
+    const head = await git(worktree, ["rev-parse", "--verify", "HEAD"]);
+    if (FULL_GIT_OID_PATTERN.test(head)) {
+      const status = await git(worktree, ["status", "--porcelain=v1", "--untracked-files=all"]);
+      revision = { head, dirty: status.length > 0 };
+    }
+  }
   return {
     cwd,
     worktree,
     projectRoot,
     branch: top ? (await git(cwd, ["symbolic-ref", "--short", "HEAD"])) || undefined : undefined,
+    ...(revision ? { revision } : {}),
     inGit: Boolean(top),
   };
 }
@@ -194,6 +236,163 @@ export class BrokerShowStore {
       this.busy = false;
     }
   }
+  async showCheckpoint(input: CommitCheckpointShowInput): Promise<{ show: ScoutShow; shows: ScoutShow[]; replayed: boolean }> {
+    const validated = validateCheckpoint(input.checkpoint);
+    if (!validated.ok) throw new ShowError("invalid_checkpoint_manifest", 400);
+    const assetPaths = input.paths ?? [];
+    if (1 + assetPaths.length > SHOW_LIMITS.maxPacketFiles) throw new ShowError("show_packet_too_large");
+    if (this.busy) throw new ShowError("show_busy_retry", 409);
+    this.busy = true;
+    try {
+      const callerWorkspace = await resolveShowWorkspace(input.currentDirectory);
+      // Preflight every attached asset path before committing the inline checkpoint so
+      // an invalid or escaping attachment never leaves a partial packet behind.
+      for (const rawPath of assetPaths) {
+        const lexical = resolve(input.currentDirectory, rawPath);
+        assertShowPath(lexical);
+        const resolved = await realpath(lexical);
+        assertShowPath(resolved);
+        const rel = relative(callerWorkspace.worktree, resolved);
+        if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+          throw new ShowError("show_outside_worktree", 403);
+        }
+      }
+      const packetId = assetPaths.length > 0 ? randomUUID() : undefined;
+      const manifestResult = await this.commitInlineCheckpoint(validated.checkpoint, callerWorkspace, {
+        agentId: input.agentId,
+        sessionId: input.sessionId,
+        harness: input.harness,
+        title: input.title,
+        caption: input.caption,
+        questions: input.questions,
+        audience: input.audience,
+        packetId,
+        packetIndex: packetId ? 0 : undefined,
+        requestId: input.requestId,
+      });
+      if (manifestResult.replayed) {
+        const detail = await this.detail(manifestResult.show.id);
+        return { show: detail.show, shows: detail.packet, replayed: true };
+      }
+      const shows: ScoutShow[] = [manifestResult.show];
+      for (let index = 0; index < assetPaths.length; index++) {
+        const assetResult = await this.commit({
+          path: assetPaths[index]!,
+          currentDirectory: input.currentDirectory,
+          agentId: input.agentId,
+          sessionId: input.sessionId,
+          harness: input.harness,
+          title: input.title,
+          audience: input.audience,
+          packetId,
+          packetIndex: index + 1,
+        });
+        shows.push(assetResult.show);
+      }
+      return { show: shows[0]!, shows, replayed: false };
+    } finally {
+      this.busy = false;
+    }
+  }
+  private async commitInlineCheckpoint(
+    checkpoint: ScoutCheckpoint,
+    workspace: { worktree: string; projectRoot: string; branch?: string },
+    input: {
+      agentId: string;
+      sessionId?: string;
+      harness?: string;
+      title?: string;
+      caption?: string;
+      questions?: string[];
+      audience?: ShowAudience;
+      packetId?: string;
+      packetIndex?: number;
+      requestId?: string;
+    },
+  ): Promise<{ show: ScoutShow; replayed: boolean }> {
+    const title = normalizeOptionalText(input.title, SHOW_LIMITS.titleCharacters, "show_title_too_long");
+    if (input.caption && input.caption.length > SHOW_LIMITS.captionCharacters) throw new ShowError("show_caption_too_long");
+    if (input.requestId !== undefined && (!input.requestId.trim() || input.requestId.length > SHOW_LIMITS.requestIdCharacters)) {
+      throw new ShowError("invalid_show_request_id");
+    }
+    const questions = normalizeQuestions(input.questions);
+    const serialized = Buffer.from(serializeCheckpoint(checkpoint), "utf8");
+    const maxManifestBytes = Math.min(this.limits.fileBytes, SHOW_LIMITS.inlineManifestBytes);
+    if (serialized.byteLength > maxManifestBytes) throw new ShowError("show_file_too_large", 413);
+    const sha256 = createHash("sha256").update(serialized).digest("hex");
+    const virtualSourcePath = "checkpoint.json";
+    const records = await this.records();
+    const earlier = input.requestId === undefined
+      ? undefined
+      : records.find(r => r.requestId === input.requestId && r.agentId === input.agentId);
+    if (earlier) {
+      if (earlier.mediaType !== CHECKPOINT_SHOW_MEDIA_TYPE || earlier.sha256 !== sha256 || earlier.caption !== input.caption) {
+        throw new ShowError("show_request_id_reused_with_other_content", 409);
+      }
+      return { show: earlier, replayed: true };
+    }
+    const live = new Set(records.flatMap(r => [`${r.id}.json`, `${r.id}.blob`]));
+    for (const file of await readdir(this.directory)) if (!live.has(file)) await rm(join(this.directory, file), { force: true });
+    const id = randomUUID();
+    const temporary = join(this.directory, `${id}.tmp`);
+    try {
+      const output = await open(temporary, "wx", 0o600);
+      try {
+        await output.writeFile(serialized);
+        await output.sync();
+      } finally {
+        await output.close();
+      }
+      const itemId = createHash("sha256")
+        .update(JSON.stringify([workspace.projectRoot, workspace.worktree, CHECKPOINT_SCHEMA, checkpoint.subject.head]))
+        .digest("hex");
+      const previous = records.filter(r => r.itemId === itemId).at(-1);
+      const newest = new Map(records.map(r => [r.itemId, r.id]));
+      const victims: ScoutShow[] = [];
+      let total = records.reduce((sum, r) => sum + r.byteSize, 0) + serialized.byteLength;
+      let count = records.length + 1;
+      for (const r of records) {
+        if (total <= this.limits.storeBytes && count <= this.limits.records) break;
+        if (newest.get(r.itemId) === r.id) continue;
+        victims.push(r); total -= r.byteSize; count--;
+      }
+      if (total > this.limits.storeBytes || count > this.limits.records) throw new ShowError("show_store_full_newest_protected", 507);
+      const record: ScoutShow = {
+        id,
+        itemId,
+        ...(previous ? { supersedes: previous.id } : {}),
+        agentId: input.agentId,
+        sessionId: input.sessionId,
+        harness: input.harness,
+        nodeId: this.nodeId,
+        projectRoot: workspace.projectRoot,
+        worktree: workspace.worktree,
+        branch: checkpoint.subject.branch ?? workspace.branch,
+        revision: { head: checkpoint.subject.head, dirty: checkpoint.subject.dirty },
+        sourcePath: virtualSourcePath,
+        kind: "document",
+        mediaType: CHECKPOINT_SHOW_MEDIA_TYPE,
+        byteSize: serialized.byteLength,
+        sha256,
+        ...(title ? { title } : {}),
+        ...(input.caption !== undefined ? { caption: input.caption } : {}),
+        ...(questions ? { questions } : {}),
+        ...(input.audience ? { audience: input.audience } : {}),
+        ...(input.packetId ? { packetId: input.packetId, packetIndex: input.packetIndex ?? 0 } : {}),
+        ...(input.requestId !== undefined ? { requestId: input.requestId, requestPath: virtualSourcePath } : {}),
+        createdAt: Math.max(Date.now(), (records.at(-1)?.createdAt ?? 0) + 1),
+      };
+      for (const r of victims) { await rm(join(this.directory, `${r.id}.json`), { force: true }); await rm(this.blobPath(r.id), { force: true }); }
+      await rename(temporary, this.blobPath(id));
+      const metadata = join(this.directory, `${id}.pending`);
+      await writeFile(metadata, JSON.stringify(record), { mode: 0o600 });
+      await rename(metadata, join(this.directory, `${id}.json`));
+      for (const listener of this.listeners) { try { listener(record); } catch {} }
+      return { show: record, replayed: false };
+    } finally {
+      await rm(temporary, { force: true });
+    }
+  }
   private async commit(input: CommitShowInput): Promise<{ show: ScoutShow; replayed: boolean }> {
     const title = normalizeOptionalText(input.title, SHOW_LIMITS.titleCharacters, "show_title_too_long");
     if (input.caption && input.caption.length > SHOW_LIMITS.captionCharacters) throw new ShowError("show_caption_too_long");
@@ -217,7 +416,7 @@ export class BrokerShowStore {
     if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw new ShowError("show_outside_worktree", 403);
     // When called from a multi-repo parent folder outside Git, attribute the show to the
     // containing child Git repo while still keeping containment inside callerWorkspace.worktree.
-    let { worktree, projectRoot, branch } = callerWorkspace;
+    let { worktree, projectRoot, branch, revision } = callerWorkspace;
     if (!callerWorkspace.inGit) {
       const targetWorkspace = await resolveShowWorkspace(dirname(sourcePath));
       if (targetWorkspace.inGit) {
@@ -226,6 +425,7 @@ export class BrokerShowStore {
           worktree = targetWorkspace.worktree;
           projectRoot = targetWorkspace.projectRoot;
           branch = targetWorkspace.branch;
+          revision = targetWorkspace.revision;
         }
       }
     }
@@ -283,6 +483,7 @@ export class BrokerShowStore {
         projectRoot,
         worktree,
         branch,
+        ...(revision ? { revision } : {}),
         sourcePath,
         kind: mediaType.startsWith("image/") ? "image" : mediaType.startsWith("video/") ? "video" : mediaType.startsWith("text/") || mediaType === "application/pdf" || [".json", ".docx", ".xlsx", ".pptx", ".rtf", ".odt"].includes(extension) ? "document" : "other",
         mediaType,
