@@ -99,9 +99,13 @@ function deriveKeyV2(
   phonePublicKey: Uint8Array,
 ): Buffer {
   const ikm = Buffer.concat([pqPushSecret, x25519Shared]);
-  const salt = Buffer.concat([SALT_V2, pushSalt]);
-  const info = Buffer.concat([macPublicKey, phonePublicKey]);
-  return Buffer.from(hkdfSync("sha256", ikm, salt, info, 32));
+  try {
+    const salt = Buffer.concat([SALT_V2, pushSalt]);
+    const info = Buffer.concat([macPublicKey, phonePublicKey]);
+    return Buffer.from(hkdfSync("sha256", ikm, salt, info, 32));
+  } finally {
+    ikm.fill(0);
+  }
 }
 
 /**
@@ -121,44 +125,56 @@ export function sealPushContent(input: {
   const shared = x25519(keys.macPrivateKey, phonePublicKey);
   const nonce = randomBytes(NONCE_BYTES);
 
-  if (pqPushSecret) {
-    if (pqPushSecret.length !== SEALED_PUSH_PQ_SECRET_BYTES) {
-      throw new Error(`pqPushSecret must be ${SEALED_PUSH_PQ_SECRET_BYTES} bytes`);
+  try {
+    if (pqPushSecret) {
+      if (pqPushSecret.length !== SEALED_PUSH_PQ_SECRET_BYTES) {
+        throw new Error(`pqPushSecret must be ${SEALED_PUSH_PQ_SECRET_BYTES} bytes`);
+      }
+      const pushSalt = randomBytes(PUSH_SALT_BYTES);
+      const key = deriveKeyV2(pqPushSecret, shared, pushSalt, keys.macPublicKey, phonePublicKey);
+      try {
+        const cipher = createCipheriv("aes-256-gcm", key, nonce);
+        cipher.setAAD(Buffer.from(input.itemId, "utf8"));
+        const ciphertext = Buffer.concat([cipher.update(input.plaintext, "utf8"), cipher.final()]);
+        return Buffer.concat([
+          Buffer.from([SEALED_PUSH_VERSION_PQ]),
+          keys.macPublicKey,
+          pushSalt,
+          nonce,
+          ciphertext,
+          cipher.getAuthTag(),
+        ]).toString("base64url");
+      } finally {
+        key.fill(0);
+      }
     }
-    const pushSalt = randomBytes(PUSH_SALT_BYTES);
-    const key = deriveKeyV2(pqPushSecret, shared, pushSalt, keys.macPublicKey, phonePublicKey);
-    const cipher = createCipheriv("aes-256-gcm", key, nonce);
-    cipher.setAAD(Buffer.from(input.itemId, "utf8"));
-    const ciphertext = Buffer.concat([cipher.update(input.plaintext, "utf8"), cipher.final()]);
-    return Buffer.concat([
-      Buffer.from([SEALED_PUSH_VERSION_PQ]),
-      keys.macPublicKey,
-      pushSalt,
-      nonce,
-      ciphertext,
-      cipher.getAuthTag(),
-    ]).toString("base64url");
-  }
 
-  if (!allowClassical("push")) {
-    throw new PeerNotPostQuantumError({
-      channel: "push",
-      peer: "this phone",
-      reason: "no post-quantum push secret from a hybrid ML-KEM-768 pairing session",
-      upgrade: "update the Scout app on the phone and reconnect it to this machine",
-    });
+    if (!allowClassical("push")) {
+      throw new PeerNotPostQuantumError({
+        channel: "push",
+        peer: "this phone",
+        reason: "no post-quantum push secret from a hybrid ML-KEM-768 pairing session",
+        upgrade: "update the Scout app on the phone and reconnect it to this machine",
+      });
+    }
+    const key = deriveKeyV1(shared, keys.macPublicKey, phonePublicKey);
+    try {
+      const cipher = createCipheriv("aes-256-gcm", key, nonce);
+      cipher.setAAD(Buffer.from(input.itemId, "utf8"));
+      const ciphertext = Buffer.concat([cipher.update(input.plaintext, "utf8"), cipher.final()]);
+      return Buffer.concat([
+        Buffer.from([SEALED_PUSH_VERSION]),
+        keys.macPublicKey,
+        nonce,
+        ciphertext,
+        cipher.getAuthTag(),
+      ]).toString("base64url");
+    } finally {
+      key.fill(0);
+    }
+  } finally {
+    shared.fill(0);
   }
-  const key = deriveKeyV1(shared, keys.macPublicKey, phonePublicKey);
-  const cipher = createCipheriv("aes-256-gcm", key, nonce);
-  cipher.setAAD(Buffer.from(input.itemId, "utf8"));
-  const ciphertext = Buffer.concat([cipher.update(input.plaintext, "utf8"), cipher.final()]);
-  return Buffer.concat([
-    Buffer.from([SEALED_PUSH_VERSION]),
-    keys.macPublicKey,
-    nonce,
-    ciphertext,
-    cipher.getAuthTag(),
-  ]).toString("base64url");
 }
 
 /**
@@ -218,17 +234,24 @@ export function openPushContent(input: {
     const nonce = bytes.subarray(33 + PUSH_SALT_BYTES, V2_HEADER_BYTES);
     const tag = bytes.subarray(bytes.length - TAG_BYTES);
     const ciphertext = bytes.subarray(V2_HEADER_BYTES, bytes.length - TAG_BYTES);
-    const key = deriveKeyV2(
-      input.pqPushSecret,
-      x25519(input.phonePrivateKey, macPublicKey),
-      pushSalt,
-      macPublicKey,
-      input.phonePublicKey,
-    );
-    const decipher = createDecipheriv("aes-256-gcm", key, nonce);
-    decipher.setAAD(Buffer.from(input.itemId, "utf8"));
-    decipher.setAuthTag(tag);
-    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+    const shared = x25519(input.phonePrivateKey, macPublicKey);
+    let key: Buffer | undefined;
+    try {
+      key = deriveKeyV2(
+        input.pqPushSecret,
+        shared,
+        pushSalt,
+        macPublicKey,
+        input.phonePublicKey,
+      );
+      const decipher = createDecipheriv("aes-256-gcm", key, nonce);
+      decipher.setAAD(Buffer.from(input.itemId, "utf8"));
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+    } finally {
+      shared.fill(0);
+      key?.fill(0);
+    }
   }
 
   throw new Error("Unsupported sealed push envelope");
