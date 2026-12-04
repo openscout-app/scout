@@ -25,6 +25,7 @@ import {
 } from "../../../broker/service.ts";
 import {
   SecureTransport,
+  type HandshakePattern,
   type SocketLike,
   type KeyPair,
   type QRPayload,
@@ -268,7 +269,7 @@ export function connectToRelay(
     peer?.transport.receive(payload);
   }
 
-  function createSecurePeer(clientId: string, pattern?: "XX" | "IK"): RelayPeerState | undefined {
+  function createSecurePeer(clientId: string, pattern?: HandshakePattern): RelayPeerState | undefined {
     if (!ws) return undefined;
 
     const peer: RelayPeerState = {
@@ -861,13 +862,28 @@ function buildRelayUrl(baseUrl: string, roomId: string, bridgePublicKey?: string
   return url.toString();
 }
 
-function detectHandshakePattern(payload: string): "XX" | "IK" | null {
+export function detectHandshakePattern(payload: string): HandshakePattern | null {
   try {
-    const wire = JSON.parse(payload) as { phase?: string; payload?: string };
+    const wire = JSON.parse(payload) as { phase?: string; payload?: string; pattern?: string };
     if (wire.phase !== "handshake" || typeof wire.payload !== "string") {
       return null;
     }
+    if (
+      wire.pattern === "XXhfs" ||
+      wire.pattern === "IKhfs" ||
+      wire.pattern === "XX" ||
+      wire.pattern === "IK"
+    ) {
+      return wire.pattern;
+    }
     const handshakePayload = Uint8Array.from(atob(wire.payload), (char) => char.charCodeAt(0));
+    // Msg 0 sizes:
+    // - Classical XX: 32 bytes (e)
+    // - Classical IK: >= 96 bytes (e + enc(s) + tag)
+    // - Hybrid XXhfs: 1216 bytes (e + ML-KEM-768 ek)
+    // - Hybrid IKhfs: >= 1280 bytes (e + ML-KEM-768 ek + enc(s) + tag)
+    if (handshakePayload.length >= 1280) return "IKhfs";
+    if (handshakePayload.length >= 1216) return "XXhfs";
     return handshakePayload.length > 32 ? "IK" : "XX";
   } catch {
     return null;
