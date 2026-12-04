@@ -6,11 +6,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
+import { meshBridgeConfigPath } from "@openscout/runtime";
+import { validateMeshBridgeConfig } from "@openscout/runtime/mesh";
 import { distKeyPath, fileDistKeyStore } from "@openscout/runtime/routing";
 import { resolveInstalledWebFullClient } from "@openscout/runtime/client";
 
 import { createScoutCommandContext } from "../context.ts";
-import { runAuthCommand } from "./auth.ts";
+import { defaultHostNodeName, fileHostCredentialStore, runAuthCommand } from "./auth.ts";
 import { runWebCommand, type ScoutWebCommandDeps } from "./web.ts";
 
 const HOST = "https://console.openscout.app";
@@ -124,7 +126,11 @@ describe("scout auth login", () => {
     const run = harness();
     await runAuthCommand(run.context, ["login"], run.deps);
 
-    expect(run.requests[0]).toEqual({ url: `${HOST}/v1/cli/device/code`, method: "POST", body: { label: "Scout CLI on mini" } });
+    expect(run.requests[0]).toEqual({
+      url: `${HOST}/v1/cli/device/code`,
+      method: "POST",
+      body: { label: "Scout CLI on mini", node: "mini" },
+    });
     expect(run.requests.slice(1).map((request) => request.body)).toEqual(Array(3).fill({ device_code: DEVICE_CODE }));
     expect(run.sleeps).toEqual([5000, 5000, 5000]);
     expect(run.opened).toEqual([GRANT.verification_uri_complete]);
@@ -298,5 +304,98 @@ describe("scout web through scout auth", () => {
     await runWebCommand(run.context, ["login"], run.deps);
     expect(run.requests[0]!.url).toBe(`${HOST}/v1/cli/device/code`);
     expect(savedKey()).toBe(KEY);
+  });
+});
+
+describe("scout auth host fleet identity", () => {
+  test("normalizes hostnames into valid node slugs", () => {
+    expect(defaultHostNodeName("Arts-Mini.local")).toBe("arts-mini");
+    expect(defaultHostNodeName("My Studio Mac")).toBe("my-studio-mac");
+    expect(defaultHostNodeName("!!!")).toBe("default");
+  });
+
+  test("saves osbr_ host credential and valid mcp-bridge.json when server returns host, then reports in status and revokes on logout --all", async () => {
+    const hostToken = `osbr_${"f".repeat(64)}`;
+    const approvedWithHost = {
+      status: 200,
+      body: {
+        key: KEY,
+        login: "arach",
+        label: "Scout CLI on mini",
+        key_id: "k1",
+        host: {
+          token: hostToken,
+          id: "cred-123",
+          node: "arts-mini",
+          relay: "https://mesh.oscout.net",
+        },
+      },
+    };
+    const run = harness({ polls: [approvedWithHost], json: true });
+    await runAuthCommand(run.context, ["login", "--node", "arts-mini"], run.deps);
+
+    expect(run.requests[0]).toEqual({
+      url: `${HOST}/v1/cli/device/code`,
+      method: "POST",
+      body: { label: "Scout CLI on mini", node: "arts-mini" },
+    });
+    const outJson = JSON.parse(run.lines[0]!) as { signedIn: boolean; host?: { node: string; relayUrl: string } };
+    expect(outJson.signedIn).toBe(true);
+    expect(outJson.host?.node).toBe("arts-mini");
+    expect(outJson.host?.relayUrl).toBe("https://mesh.oscout.net");
+
+    const hostStore = fileHostCredentialStore(support);
+    expect(await hostStore.read()).toBe(hostToken);
+    const cfg = JSON.parse(readFileSync(meshBridgeConfigPath(support), "utf8")) as Record<string, unknown>;
+    expect(cfg.node).toBe("arts-mini");
+    expect(cfg.enabled).toBe(false);
+    expect(validateMeshBridgeConfig(cfg, support).relayOrigin).toBe("https://mesh.oscout.net");
+
+    // Status surfaces connected fleet identity
+    const statusRun = harness({ json: true });
+    await runAuthCommand(statusRun.context, ["status"], statusRun.deps);
+    const statusJson = JSON.parse(statusRun.lines[0]!) as { fleet: { connected: boolean; node: string; relayUrl: string } };
+    expect(statusJson.fleet).toMatchObject({
+      connected: true,
+      node: "arts-mini",
+      relayUrl: "https://mesh.oscout.net",
+    });
+
+    // Default logout keeps host credential and prints a hint
+    const softLogout = harness();
+    await runAuthCommand(softLogout.context, ["logout"], softLogout.deps);
+    expect(softLogout.lines.join("\n")).toContain('Host fleet credential for node "arts-mini" is still saved');
+    expect(await hostStore.read()).toBe(hostToken);
+
+    // Logout --all revokes at relay and removes host credential
+    const revokedUrls: string[] = [];
+    const hardLogout = harness();
+    const baseFetch = hardLogout.deps.fetchImpl!;
+    hardLogout.deps.fetchImpl = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/v1/mcp/bridge/credential") && init?.method === "DELETE") {
+        revokedUrls.push(url);
+        return Response.json({ ok: true });
+      }
+      return baseFetch(input, init);
+    };
+    await runAuthCommand(hardLogout.context, ["logout", "--all"], hardLogout.deps);
+    expect(revokedUrls).toEqual(["https://mesh.oscout.net/v1/mcp/bridge/credential"]);
+    expect(await hostStore.read()).toBeNull();
+    expect(hardLogout.lines.join("\n")).toContain('Host fleet credential removed and revoked for node "arts-mini"');
+  });
+
+  test("--no-host skips node registration and rejects invalid --node names", async () => {
+    const run = harness();
+    await runAuthCommand(run.context, ["login", "--no-host"], run.deps);
+    expect(run.requests[0]).toEqual({
+      url: `${HOST}/v1/cli/device/code`,
+      method: "POST",
+      body: { label: "Scout CLI on mini" },
+    });
+    expect(existsSync(meshBridgeConfigPath(support))).toBe(false);
+
+    const bad = harness();
+    await expect(runAuthCommand(bad.context, ["login", "--node", "bad/node name"], bad.deps)).rejects.toThrow("--node must match");
   });
 });
