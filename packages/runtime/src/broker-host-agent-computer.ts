@@ -436,6 +436,7 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
     params(input) {
       const params: Record<string, string> = {};
       appTarget(input, params);
+      put(params, "windowId", number(input, "windowId", { min: 1, max: 4_294_967_295, integer: true }));
       put(params, "maxDepth", number(input, "maxDepth", { min: 1, max: HOST_AGENT_COMPUTER_LIMITS.inspectDepth, integer: true }));
       put(params, "maxNodes", number(input, "maxNodes", { min: 1, max: HOST_AGENT_COMPUTER_LIMITS.inspectNodes, integer: true }));
       return params;
@@ -510,6 +511,7 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
     params(input) {
       const params: Record<string, string> = {};
       appTarget(input, params);
+      put(params, "windowId", number(input, "windowId", { min: 1, max: 4_294_967_295, integer: true }));
       put(params, "key", text(input, "key", { pattern: KEY_NAME, required: true }));
       const modifiers = list(input, "modifiers", 8)?.map((modifier) => modifier.toLowerCase());
       if (modifiers?.some((modifier) => !MODIFIERS.has(modifier))) throw new InvalidInput(`modifiers must be from: ${[...MODIFIERS].join(", ")}.`);
@@ -523,6 +525,7 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
     params(input) {
       const params: Record<string, string> = {};
       appTarget(input, params);
+      put(params, "windowId", number(input, "windowId", { min: 1, max: 4_294_967_295, integer: true }));
       put(params, "text", text(input, "text", { max: HOST_AGENT_COMPUTER_LIMITS.textCharacters, required: true, multiline: true }));
       return params;
     },
@@ -533,6 +536,7 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
     params(input) {
       const params: Record<string, string> = {};
       appTarget(input, params);
+      put(params, "windowId", number(input, "windowId", { min: 1, max: 4_294_967_295, integer: true }));
       put(params, "label", text(input, "label", { max: HOST_AGENT_COMPUTER_LIMITS.labelCharacters, required: true }));
       put(params, "role", text(input, "role", { max: 64 }));
       return params;
@@ -544,6 +548,7 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
     params(input) {
       const params: Record<string, string> = {};
       appTarget(input, params);
+      put(params, "windowId", number(input, "windowId", { min: 1, max: 4_294_967_295, integer: true }));
       put(params, "label", text(input, "label", { max: HOST_AGENT_COMPUTER_LIMITS.labelCharacters, required: true }));
       put(params, "role", text(input, "role", { max: 64 }));
       const value = input.value;
@@ -562,12 +567,22 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
   },
   "POST /activate": {
     methods: ["app.activate"], lease: "required", timeoutMs: 15_000,
-    params(input) { const params: Record<string, string> = {}; appTarget(input, params); return params; },
+    params(input) {
+      const params: Record<string, string> = {};
+      appTarget(input, params);
+      put(params, "windowId", number(input, "windowId", { min: 1, max: 4_294_967_295, integer: true }));
+      return params;
+    },
     result: fields,
   },
   "POST /window/frame": {
     methods: ["window.getFrame"], lease: "required",
-    params(input) { const params: Record<string, string> = {}; appTarget(input, params); return params; },
+    params(input) {
+      const params: Record<string, string> = {};
+      appTarget(input, params);
+      put(params, "windowId", number(input, "windowId", { min: 1, max: 4_294_967_295, integer: true }));
+      return params;
+    },
     result: fields,
   },
   "POST /window/set-frame": {
@@ -575,6 +590,7 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
     params(input) {
       const params: Record<string, string> = {};
       appTarget(input, params);
+      put(params, "windowId", number(input, "windowId", { min: 1, max: 4_294_967_295, integer: true }));
       put(params, "x", point(input, "x"));
       put(params, "y", point(input, "y"));
       put(params, "width", number(input, "width", { min: 1, max: HOST_AGENT_COMPUTER_LIMITS.coordinate, required: true }));

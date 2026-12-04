@@ -79,8 +79,15 @@ export type BrowserViewport = {
 
 export type BrowserProfileInfo = {
   name: string;
-  source: "scout" | "action";
+  source: "scout" | "action" | "chrome";
+  /** Surface mode this profile runs in: managed (CDP) or regular (installed Chrome). */
+  mode?: "managed" | "regular";
+  /** Chrome profile directory name (e.g. "Default", "Profile 1") for regular Chrome profiles. */
+  directory?: string;
+  /** True when this managed profile currently has a live CDP port (or is regular Chrome's last_used profile). */
   active?: boolean;
+  /** Live CDP port when this managed profile is active. */
+  cdpPort?: number;
 };
 
 export type BrowserAdapterHealth = {
