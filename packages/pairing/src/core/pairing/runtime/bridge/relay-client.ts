@@ -279,11 +279,13 @@ export function connectToRelay(
       trustedPeer: false,
     };
 
+    let closedByTransport = false;
     const socketAdapter: SocketLike = {
       send: (data) => {
         sendRelayMessage(clientId, data);
       },
       close: (code, reason) => {
+        closedByTransport = true;
         sendRelayClose(clientId, code, reason);
       },
     };
@@ -330,7 +332,9 @@ export function connectToRelay(
           console.error("[relay-client] secure transport error:", err.message);
           log.error("trns:cry", `decrypt failed for ${clientId} — resetting handshake: ${err.message}`);
           events?.onError?.({ relayUrl: eventRelayUrl, room: qrPayload.room, error: err });
-          sendRelayClose(clientId, 4002, "Transport reset");
+          if (!closedByTransport) {
+            sendRelayClose(clientId, 4002, "Transport reset");
+          }
           teardownSecurePeer(clientId);
         },
 

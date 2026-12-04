@@ -12,7 +12,12 @@ import {
 } from "@openscout/protocol";
 
 import { resolveOpenScoutSupportPaths } from "./support-paths.js";
-import { PEER_NOT_POST_QUANTUM, recordPostQuantumRefusal } from "./post-quantum-policy.js";
+import {
+  allowClassical,
+  PEER_NOT_POST_QUANTUM,
+  PeerNotPostQuantumError,
+  recordPostQuantumRefusal,
+} from "./post-quantum-policy.js";
 
 /**
  * Records each `peer_not_post_quantum` refusal the iroh bridge printed: the
@@ -72,6 +77,8 @@ interface IrohBridgeServeOutput {
   endpointId: string;
   endpointAddr: unknown;
   identityPath: string;
+  /** True when the native openscout-iroh-bridge enforces X25519MLKEM768 and forwards hybrid proofs. */
+  postQuantum?: boolean;
 }
 
 export function resolveIrohBridgeBin(): string | null {
@@ -138,6 +145,14 @@ function entrypointFromServeOutput(output: IrohBridgeServeOutput): IrohMeshEntry
   }
   if (output.bridgeProtocolVersion !== OPENSCOUT_MESH_PROTOCOL_VERSION) {
     throw new Error(`Iroh bridge reported unsupported protocol version ${output.bridgeProtocolVersion}`);
+  }
+  if (output.postQuantum !== true && !allowClassical("iroh")) {
+    throw new PeerNotPostQuantumError({
+      channel: "iroh",
+      peer: "the local openscout-iroh-bridge binary",
+      reason: "it did not advertise post-quantum QUIC enforcement (postQuantum: true)",
+      upgrade: "rebuild or reinstall openscout-iroh-bridge from Scout 0.7.2 or newer",
+    });
   }
   if (!output.endpointId?.trim()) {
     throw new Error("Iroh bridge did not report an endpoint id");

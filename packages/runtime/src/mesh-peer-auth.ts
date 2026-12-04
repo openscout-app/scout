@@ -9,6 +9,7 @@ import {
   verifyNodeSignaturePq,
   type NodeIdentity,
   type NodeSignatureAlgorithm,
+  type SignedNodeCard,
 } from "./node-identity-wire.js";
 import type { AccessDelegation } from "./mesh-access.js";
 import { allowClassical, peerNotPostQuantumMessage } from "./post-quantum-policy.js";
@@ -56,7 +57,29 @@ export const PEER_AUTH_HEADERS = {
 export const PEER_AUTH_PQ_HEADERS = {
   pqSignature: "x-openscout-signature-pq",
   signatureAlgorithm: "x-openscout-signature-alg",
+  /** Optional base64url-encoded SignedNodeCard attached once on 401 peer_pq_key_unknown retry. */
+  nodeCard: "x-openscout-node-card",
 } as const;
+
+const MAX_PEER_NODE_CARD_HEADER_CHARS = 16 * 1024;
+
+export function encodePeerNodeCardHeader(card: SignedNodeCard): string {
+  return Buffer.from(JSON.stringify(card), "utf8").toString("base64url");
+}
+
+export function decodePeerNodeCardHeader(raw: string | undefined): SignedNodeCard | null {
+  if (!raw || raw.length === 0 || raw.length > MAX_PEER_NODE_CARD_HEADER_CHARS) return null;
+  if (!/^[A-Za-z0-9_-]+$/.test(raw)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as Partial<SignedNodeCard>;
+    if (!parsed || typeof parsed !== "object" || typeof parsed.publicKey !== "string" || typeof parsed.keyId !== "string") {
+      return null;
+    }
+    return parsed as SignedNodeCard;
+  } catch {
+    return null;
+  }
+}
 
 export type MeshPeerTier = "observe" | "control";
 
@@ -89,6 +112,7 @@ export type PeerRequestHeaders = {
   signature?: string | undefined;
   pqSignature?: string | undefined;
   signatureAlgorithm?: string | undefined;
+  nodeCard?: string | undefined;
 };
 
 export type VerifyPeerRequestResult =

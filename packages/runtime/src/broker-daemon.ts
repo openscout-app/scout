@@ -823,6 +823,7 @@ const meshIngressGate = createMeshIngressGate({
     const pqPublicKey = trustedPeerPqSigningKey(peer.metadata);
     return { publicKey: peer.publicKey, tier: peer.tier, label: peer.label, ...(pqPublicKey ? { pqPublicKey } : {}) };
   },
+  onLearnPeerPqKey: (card) => learnPeerPqKeyFromCard(card),
   lookupGuest: (keyId) => {
     const grant = guestGrantStore?.activeByKeyId(keyId);
     return grant
@@ -892,13 +893,14 @@ const daemonMeshPeerFetch = createMeshPeerFetch({
   expectedPeerKeyId: (baseUrl) => trustedPeerForBrokerBaseUrl(baseUrl)?.keyId,
   expectedPeerTlsPin: (baseUrl) => trustedPeerForBrokerBaseUrl(baseUrl)?.tlsSpkiFingerprint,
   onVerifiedPeerCard: (card) => learnPeerPqKeyFromCard(card),
+  localNodeCard: () => currentSignedNodeCard(),
 });
 
 // Scout 0.7.2: a peer enrolled before 0.7.2 has no ML-DSA-65 key on file;
 // learn it from its verified hybrid card (bound by the enrolled Ed25519 key).
-function learnPeerPqKeyFromCard(card: SignedNodeCard): void {
+function learnPeerPqKeyFromCard(card: SignedNodeCard): "stored" | "unchanged" | "conflict" | "unknown" {
   {
-    if (!card.pqSigning || !trustedPeerStore) return;
+    if (!card.pqSigning || !trustedPeerStore) return "unknown";
     try {
       const outcome = trustedPeerStore.learnTrustedPeerPqSigningKey(card.keyId, card.pqSigning.publicKey);
       if (outcome === "stored") {
@@ -906,8 +908,10 @@ function learnPeerPqKeyFromCard(card: SignedNodeCard): void {
       } else if (outcome === "conflict") {
         console.warn(`[openscout-runtime] mesh: ${card.label} (${card.keyId.slice(0, 12)}) presents an ML-DSA-65 key that differs from the one on file; it is not replaced. Revoke and re-enroll that peer if its key really changed.`);
       }
+      return outcome;
     } catch (error) {
       console.warn(`[openscout-runtime] mesh: could not store a peer ML-DSA-65 key: ${error instanceof Error ? error.message : String(error)}`);
+      return "unknown";
     }
   }
 }

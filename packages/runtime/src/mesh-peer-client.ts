@@ -12,7 +12,12 @@ import {
   type NodeIdentity,
   type SignedNodeCard,
 } from "./node-identity.js";
-import { signPeerRequestHybrid } from "./mesh-peer-auth.js";
+import {
+  encodePeerNodeCardHeader,
+  PEER_AUTH_PQ_HEADERS,
+  PEER_PQ_KEY_UNKNOWN,
+  signPeerRequestHybrid,
+} from "./mesh-peer-auth.js";
 import {
   PeerTlsPinError,
   PeerTransportError,
@@ -153,6 +158,12 @@ export type MeshPeerClientDeps = {
    * it to learn the ML-DSA-65 key of a peer enrolled before 0.7.2.
    */
   onVerifiedPeerCard?: (card: SignedNodeCard, baseUrl: string) => void;
+  /**
+   * Optional supplier of this machine's own hybrid SignedNodeCard. Attached
+   * once on a `401 peer_pq_key_unknown` retry so a peer enrolled before 0.7.2
+   * can learn our ML-DSA-65 key without needing to dial us back.
+   */
+  localNodeCard?: () => SignedNodeCard | null | undefined;
 };
 
 type PeerCardCacheEntry =
@@ -494,7 +505,7 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
       );
     }
 
-    const send = async (resolution: PeerResolution): Promise<Response> => {
+    const send = async (resolution: PeerResolution, extraHeaders?: Record<string, string>): Promise<Response> => {
       init.signal?.throwIfAborted();
       if (expectation.expectedKeyId !== deps.expectedPeerKeyId?.(normalized)
         || expectation.durablePin !== deps.expectedPeerTlsPin?.(normalized)) {
@@ -519,6 +530,11 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
       for (const [name, value] of Object.entries(authHeaders)) {
         headers.set(name, value);
       }
+      if (extraHeaders) {
+        for (const [name, value] of Object.entries(extraHeaders)) {
+          headers.set(name, value);
+        }
+      }
       const signed: RequestInit = { ...requestInit, headers };
       if (resolution.pin && expectation.isHttps) {
         return pinned.fetch(
@@ -530,9 +546,27 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
       return fetchImpl(url, signed);
     };
 
+    const sendWithPqCardRetry = async (resolution: PeerResolution): Promise<Response> => {
+      const response = await send(resolution);
+      if (response.status !== 401 || !resolution.keyId || !deps.localNodeCard) {
+        return response;
+      }
+      const reasonText = await response.clone().text().catch(() => "");
+      if (!reasonText.includes(PEER_PQ_KEY_UNKNOWN)) {
+        return response;
+      }
+      const card = deps.localNodeCard();
+      if (!card?.pqSigning || card.pqSigning.algorithm !== "ml-dsa-65") {
+        return response;
+      }
+      return send(resolution, {
+        [PEER_AUTH_PQ_HEADERS.nodeCard]: encodePeerNodeCardHeader(card),
+      });
+    };
+
     const resolution = await resolvePeer(expectation, init.signal ?? undefined);
     try {
-      return await send(resolution);
+      return await sendWithPqCardRetry(resolution);
     } catch (error) {
       if (!(error instanceof PeerTlsPinError) || !resolution.pin) {
         throw error;
@@ -546,7 +580,7 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
       pinned.invalidate(new URL(normalized).origin);
       try {
         const recovered = await resolvePeer(expectation, init.signal ?? undefined);
-        return await send(recovered);
+        return await sendWithPqCardRetry(recovered);
       } catch (retryError) {
         // Once the send observed a real pin failure, an unavailable recovery
         // probe cannot turn it into mere unreachability and authorize fallback.

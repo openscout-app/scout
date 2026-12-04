@@ -10,6 +10,12 @@ import { Readable } from "node:stream";
 import { json } from "./broker-http-helpers.js";
 import { PEER_NOT_POST_QUANTUM, recordPostQuantumRefusal } from "./post-quantum-policy.js";
 import {
+  nodeCardPostQuantumRefusal,
+  verifySignedNodeCard,
+  type SignedNodeCard,
+} from "./node-identity-wire.js";
+import {
+  decodePeerNodeCardHeader,
   GUEST_POST_QUANTUM_UPGRADE,
   PEER_AUTH_HEADERS,
   PEER_AUTH_PQ_HEADERS,
@@ -215,6 +221,12 @@ export type MeshIngressVerifyInput = {
   destinationKeyId: string;
   bootedAt: number;
   lookupPeer: PeerAuthLookup;
+  /**
+   * Optional hook to store an enrolled peer's ML-DSA-65 public key when it
+   * attaches its verified hybrid SignedNodeCard on a `peer_pq_key_unknown` retry.
+   * Must never overwrite an existing ML-DSA-65 key on file (return "conflict").
+   */
+  onLearnPeerPqKey?: (card: SignedNodeCard) => "stored" | "unchanged" | "conflict" | "unknown";
   lookupGuest?: GuestAuthLookup;
   scopedAccess?: ScopedIngressAccess;
   nonceClaim: PeerNonceClaim;
@@ -248,7 +260,7 @@ export function evaluateMeshIngress(input: MeshIngressVerifyInput): MeshIngressD
   if (routeTier === "local") {
     return { action: "deny", status: 403, reason: "route is local-only" };
   }
-  const verified = verifyPeerRequest({
+  let verified = verifyPeerRequest({
     method: input.method,
     path: input.requestTarget,
     body: input.body,
@@ -259,6 +271,45 @@ export function evaluateMeshIngress(input: MeshIngressVerifyInput): MeshIngressD
     bootedAt: input.bootedAt,
     now: input.now,
   });
+  // Self-heal pre-0.7.2 enrolled peers (including NAT'd callers the broker
+  // cannot dial back): if the enrolled peer sent a valid hybrid request plus
+  // its own Ed25519+ML-DSA-65 signed card matching the enrolled Ed25519 key,
+  // learn its ML-DSA-65 key once and immediately re-verify the same request.
+  if (
+    !verified.ok
+    && verified.reason.startsWith(PEER_PQ_KEY_UNKNOWN)
+    && input.headers.peer
+    && input.headers.nodeCard
+    && input.onLearnPeerPqKey
+  ) {
+    const enrolled = input.lookupPeer(input.headers.peer);
+    const card = decodePeerNodeCardHeader(input.headers.nodeCard);
+    const now = input.now ?? Date.now();
+    if (
+      enrolled
+      && !enrolled.pqPublicKey
+      && card
+      && card.keyId === input.headers.peer
+      && card.publicKey === enrolled.publicKey
+      && verifySignedNodeCard(card, now)
+      && nodeCardPostQuantumRefusal(card) === null
+    ) {
+      const outcome = input.onLearnPeerPqKey(card);
+      if (outcome === "stored" || outcome === "unchanged") {
+        verified = verifyPeerRequest({
+          method: input.method,
+          path: input.requestTarget,
+          body: input.body,
+          headers: input.headers,
+          destinationKeyId: input.destinationKeyId,
+          lookupPeer: input.lookupPeer,
+          nonceClaim: input.nonceClaim,
+          bootedAt: input.bootedAt,
+          now: input.now,
+        });
+      }
+    }
+  }
   if (!verified.ok) {
     if (verified.reason.startsWith(PEER_NOT_POST_QUANTUM) && input.headers.peer) {
       const enrolled = input.lookupPeer(input.headers.peer);
@@ -496,6 +547,7 @@ export type MeshIngressGateDeps = {
   /** process boot time; timestamps before it (minus grace) are rejected */
   bootedAt: number;
   lookupPeer: PeerAuthLookup;
+  onLearnPeerPqKey?: (card: SignedNodeCard) => "stored" | "unchanged" | "conflict" | "unknown";
   lookupGuest?: GuestAuthLookup;
   nonceClaim: PeerNonceClaim;
   logger?: MeshGateLogger;
@@ -543,6 +595,7 @@ export function peerAuthHeadersFrom(headers: RuntimeHttpHeaders): PeerRequestHea
     signature: headerValue(headers[PEER_AUTH_HEADERS.signature]),
     pqSignature: headerValue(headers[PEER_AUTH_PQ_HEADERS.pqSignature]),
     signatureAlgorithm: headerValue(headers[PEER_AUTH_PQ_HEADERS.signatureAlgorithm]),
+    nodeCard: headerValue(headers[PEER_AUTH_PQ_HEADERS.nodeCard]),
   };
 }
 
@@ -607,6 +660,7 @@ export function createMeshIngressGate(deps: MeshIngressGateDeps): MeshIngressGat
         destinationKeyId: deps.destinationKeyId,
         bootedAt: deps.bootedAt,
         lookupPeer: deps.lookupPeer,
+        onLearnPeerPqKey: deps.onLearnPeerPqKey,
         lookupGuest: deps.lookupGuest,
         scopedAccess: deps.scopedAccess,
         keyConflict: deps.keyConflict,

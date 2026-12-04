@@ -3,12 +3,15 @@ import { testNodeIdentity } from "./test-helpers/pq-node-identity.js";
 import { listPostQuantumRefusals, resetPostQuantumState } from "./post-quantum-policy.js";
 
 import {
+  buildSignedNodeCard,
   nodeKeyId,
   type NodeIdentity,
 } from "./node-identity.js";
 import {
+  encodePeerNodeCardHeader,
   PEER_AUTH_HEADERS,
   PEER_AUTH_PQ_HEADERS,
+  PEER_PQ_KEY_UNKNOWN,
   PeerNonceCache,
   signPeerRequest,
   signPeerRequestHybrid,
@@ -549,5 +552,102 @@ describe("Scout 0.7.2: classical-only peers", () => {
     expect(refusal).toMatchObject({ channel: "mesh-signature", code: "peer_not_post_quantum" });
     expect(refusal!.peer).toStartWith("peer-mac (");
     resetPostQuantumState();
+  });
+
+  test("self-heals peer_pq_key_unknown when an enrolled peer attaches its verified hybrid node card", () => {
+    const peer = testIdentity();
+    const dest = testIdentity();
+    const destinationKeyId = nodeKeyId(dest.publicKey);
+    const peerKeyId = nodeKeyId(peer.publicKey);
+    const nonces = new PeerNonceCache();
+    let storedPqKey: string | undefined;
+
+    const card = buildSignedNodeCard(peer, {
+      nodeId: "nat-laptop",
+      label: "Laptop",
+      version: "0.7.2",
+      capabilities: ["broker"],
+      endpoints: [],
+    });
+    const path = "/v1/mesh/nodes";
+    const lookupPeer: PeerAuthLookup = (id) =>
+      id === peerKeyId
+        ? { publicKey: peer.publicKey, tier: "control", label: "Laptop", ...(storedPqKey ? { pqPublicKey: storedPqKey } : {}) }
+        : undefined;
+
+    // 1. Without a node card header, a pre-0.7.2 enrollment fails with peer_pq_key_unknown.
+    const first = evaluateMeshIngress({
+      transport: "remote",
+      method: "GET",
+      pathname: path,
+      requestTarget: path,
+      headers: toPeerHeaders(signPeerRequestHybrid(peer, { method: "GET", path, destinationKeyId })),
+      destinationKeyId,
+      bootedAt: Date.now() - 60_000,
+      lookupPeer,
+      onLearnPeerPqKey: (verifiedCard) => {
+        storedPqKey = verifiedCard.pqSigning!.publicKey;
+        return "stored";
+      },
+      nonceClaim: nonces,
+    });
+    expect(first.action).toBe("deny");
+    if (first.action === "deny") {
+      expect(first.status).toBe(401);
+      expect(first.reason).toStartWith(PEER_PQ_KEY_UNKNOWN);
+    }
+    expect(storedPqKey).toBeUndefined();
+
+    // 2. Forged card from a different Ed25519 key is refused and never learned.
+    const impostor = testIdentity();
+    const impostorCard = buildSignedNodeCard(impostor, {
+      nodeId: "impostor",
+      label: "Impostor",
+      version: "0.7.2",
+      capabilities: ["broker"],
+      endpoints: [],
+    });
+    const forged = evaluateMeshIngress({
+      transport: "remote",
+      method: "GET",
+      pathname: path,
+      requestTarget: path,
+      headers: {
+        ...toPeerHeaders(signPeerRequestHybrid(peer, { method: "GET", path, destinationKeyId })),
+        nodeCard: encodePeerNodeCardHeader(impostorCard),
+      },
+      destinationKeyId,
+      bootedAt: Date.now() - 60_000,
+      lookupPeer,
+      onLearnPeerPqKey: (verifiedCard) => {
+        storedPqKey = verifiedCard.pqSigning!.publicKey;
+        return "stored";
+      },
+      nonceClaim: nonces,
+    });
+    expect(forged.action).toBe("deny");
+    expect(storedPqKey).toBeUndefined();
+
+    // 3. Genuine hybrid card signed by the enrolled Ed25519 key learns the ML-DSA-65 key and succeeds immediately.
+    const healed = evaluateMeshIngress({
+      transport: "remote",
+      method: "GET",
+      pathname: path,
+      requestTarget: path,
+      headers: {
+        ...toPeerHeaders(signPeerRequestHybrid(peer, { method: "GET", path, destinationKeyId })),
+        nodeCard: encodePeerNodeCardHeader(card),
+      },
+      destinationKeyId,
+      bootedAt: Date.now() - 60_000,
+      lookupPeer,
+      onLearnPeerPqKey: (verifiedCard) => {
+        storedPqKey = verifiedCard.pqSigning!.publicKey;
+        return "stored";
+      },
+      nonceClaim: nonces,
+    });
+    expect(healed.action).toBe("allow");
+    expect(storedPqKey).toBe(peer.pqSigning!.publicKey);
   });
 });
