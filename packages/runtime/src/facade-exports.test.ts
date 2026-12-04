@@ -33,6 +33,7 @@ const facadeSources = {
     "mesh-dial-order", "mesh-node-state", "mesh-peer-filter", "mesh-join", "mesh/tailscale",
     "mesh/iroh-bridge", "mesh-bridge-config", "mesh/node-identity", "mesh/access",
     "mesh/peer-auth", "mesh/local-auth", "mesh/client-wire", "open-scout-network", "relay-transport",
+    "./post-quantum-policy.js",
   ],
   "pairing-security": [
     "pairing-security/noise", "pairing-security/identity", "pairing-security/transport",

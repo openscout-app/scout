@@ -8,8 +8,13 @@ import type { Duplex } from "node:stream";
 import { Readable } from "node:stream";
 
 import { json } from "./broker-http-helpers.js";
+import { PEER_NOT_POST_QUANTUM, recordPostQuantumRefusal } from "./post-quantum-policy.js";
 import {
+  GUEST_POST_QUANTUM_UPGRADE,
   PEER_AUTH_HEADERS,
+  PEER_AUTH_PQ_HEADERS,
+  PEER_PQ_KEY_UNKNOWN,
+  SCOPED_DEVICE_POST_QUANTUM_UPGRADE,
   verifyPeerRequest,
   verifyScopedPeerRequest,
   type PeerAuthLookup,
@@ -80,8 +85,15 @@ export type MeshIngressDecision =
  * route tier alone and hold no peer tier.
  */
 export type GuestAuthLookup = (keyId: string) =>
-  | { publicKey: string; grantId: string }
+  | { publicKey: string; grantId: string; label?: string; pqPublicKey?: string }
   | undefined;
+
+/** The short reason of a post-quantum refusal from the request verifier, or null. */
+function postQuantumRefusalFrom(reason: string): string | null {
+  if (reason.startsWith(PEER_NOT_POST_QUANTUM)) return "it signs requests with Ed25519 only";
+  if (reason.startsWith(PEER_PQ_KEY_UNKNOWN)) return "its credential carries no ML-DSA-65 key";
+  return null;
+}
 
 /** Guest nonces share the durable claim table under a separate namespace. */
 export function guestNonceClaim(base: PeerNonceClaim): PeerNonceClaim {
@@ -109,6 +121,7 @@ export function evaluateGuestIngress(input: {
     return { action: "deny", status: 503, reason: "guest access is unavailable on this broker" };
   }
   let grantId: string | undefined;
+  let guestLabel: string | undefined;
   const verified = verifyPeerRequest({
     method: input.method,
     path: input.requestTarget,
@@ -119,14 +132,33 @@ export function evaluateGuestIngress(input: {
       const guest = lookupGuest(keyId);
       if (!guest) return undefined;
       grantId = guest.grantId;
+      guestLabel = guest.label;
       // The tier is a placeholder required by the shared verifier; guest
       // principals never flow into peer tier checks.
-      return { publicKey: guest.publicKey, tier: "observe" };
+      return {
+        publicKey: guest.publicKey,
+        tier: "observe",
+        ...(guest.label ? { label: `guest ${guest.label}` } : {}),
+        ...(guest.pqPublicKey ? { pqPublicKey: guest.pqPublicKey } : {}),
+      };
     },
     nonceClaim: guestNonceClaim(input.nonceClaim),
     bootedAt: input.bootedAt,
     now: input.now,
+    // Scout 0.7.2: guests sign hybrid too, against the ML-DSA-65 key in their grant.
+    postQuantumUpgrade: GUEST_POST_QUANTUM_UPGRADE,
   });
+  const postQuantum = verified.ok ? null : postQuantumRefusalFrom(verified.reason);
+  if (!verified.ok && postQuantum) {
+    recordPostQuantumRefusal({
+      channel: "mesh-signature",
+      peer: `guest ${guestLabel ?? input.headers.peer?.slice(0, 12) ?? "unknown"}`,
+      reason: postQuantum,
+      requirement: GUEST_POST_QUANTUM_UPGRADE.requirement,
+      upgrade: GUEST_POST_QUANTUM_UPGRADE.upgrade,
+    }, input.now);
+    return { action: "deny", status: 401, reason: verified.reason };
+  }
   if (!verified.ok || !grantId) {
     return { action: "deny", status: 401, reason: verified.ok ? "guest grant missing" : verified.reason.replace(/^peer /, "guest ") };
   }
@@ -146,10 +178,26 @@ export function evaluateScopedIngress(input: MeshIngressVerifyInput): MeshIngres
     const envelope = JSON.parse(input.body?.toString() ?? "");
     const proof = input.scopedAccess.verify(envelope);
     if (proof.deviceId !== input.headers.peer) return { action: "deny", status: 401, reason: "device proof mismatch", hard: true };
+    // Scout 0.7.2: the hybrid signature is checked against the ML-DSA-65 key
+    // the principal bound into the delegation.
     const verified = verifyScopedPeerRequest({ ...input, path: input.requestTarget, delegation: proof.delegation,
-      lookupPeer: (id) => id === proof.deviceId ? { publicKey: proof.delegation.devicePublicKey, tier: "observe" } : undefined,
+      lookupPeer: (id) => id === proof.deviceId ? {
+        publicKey: proof.delegation.devicePublicKey,
+        ...(proof.delegation.devicePqPublicKey ? { pqPublicKey: proof.delegation.devicePqPublicKey } : {}),
+        tier: "observe",
+      } : undefined,
       nonceClaim: { claim: (id, nonce, now) => input.nonceClaim.claim(`scoped:${id}`, nonce, now) } });
-    if (!verified.ok) return { action: "deny", status: 401, reason: "invalid scoped request signature", hard: true };
+    if (!verified.ok) {
+      const postQuantum = postQuantumRefusalFrom(verified.reason);
+      if (postQuantum) {
+        recordPostQuantumRefusal({
+          channel: "mesh-signature", peer: `scoped device ${proof.deviceId.slice(0, 12)}`, reason: postQuantum,
+          requirement: SCOPED_DEVICE_POST_QUANTUM_UPGRADE.requirement, upgrade: SCOPED_DEVICE_POST_QUANTUM_UPGRADE.upgrade,
+        }, input.now);
+        return { action: "deny", status: 401, reason: verified.reason, hard: true };
+      }
+      return { action: "deny", status: 401, reason: "invalid scoped request signature", hard: true };
+    }
     return { action: "allow", scoped: input.scopedAccess.accept(proof) };
   } catch { return { action: "deny", status: 403, reason: "scoped access denied", hard: true }; }
 }
@@ -212,6 +260,14 @@ export function evaluateMeshIngress(input: MeshIngressVerifyInput): MeshIngressD
     now: input.now,
   });
   if (!verified.ok) {
+    if (verified.reason.startsWith(PEER_NOT_POST_QUANTUM) && input.headers.peer) {
+      const enrolled = input.lookupPeer(input.headers.peer);
+      recordPostQuantumRefusal({
+        channel: "mesh-signature",
+        peer: enrolled?.label ? `${enrolled.label} (${input.headers.peer.slice(0, 12)})` : `peer ${input.headers.peer.slice(0, 12)}`,
+        reason: "it signs mesh requests with Ed25519 only",
+      }, input.now);
+    }
     return { action: "deny", status: 401, reason: verified.reason };
   }
   if (!grantSatisfiesRouteTier(verified.principal.tier, routeTier)) {
@@ -485,6 +541,8 @@ export function peerAuthHeadersFrom(headers: RuntimeHttpHeaders): PeerRequestHea
     ts: headerValue(headers[PEER_AUTH_HEADERS.ts]),
     nonce: headerValue(headers[PEER_AUTH_HEADERS.nonce]),
     signature: headerValue(headers[PEER_AUTH_HEADERS.signature]),
+    pqSignature: headerValue(headers[PEER_AUTH_PQ_HEADERS.pqSignature]),
+    signatureAlgorithm: headerValue(headers[PEER_AUTH_PQ_HEADERS.signatureAlgorithm]),
   };
 }
 

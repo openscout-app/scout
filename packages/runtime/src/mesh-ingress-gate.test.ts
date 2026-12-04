@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { generateKeyPairSync } from "node:crypto";
+import { testNodeIdentity } from "./test-helpers/pq-node-identity.js";
+import { listPostQuantumRefusals, resetPostQuantumState } from "./post-quantum-policy.js";
 
 import {
   nodeKeyId,
@@ -7,8 +8,10 @@ import {
 } from "./node-identity.js";
 import {
   PEER_AUTH_HEADERS,
+  PEER_AUTH_PQ_HEADERS,
   PeerNonceCache,
   signPeerRequest,
+  signPeerRequestHybrid,
   type PeerAuthLookup,
   type PeerRequestHeaders,
 } from "./mesh-peer-auth.js";
@@ -30,13 +33,7 @@ import type { MeshPeerTier } from "./mesh-peer-auth.js";
  */
 
 function testIdentity(): NodeIdentity {
-  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-  return {
-    version: 1,
-    publicKey: publicKey.export({ type: "spki", format: "der" }).toString("base64"),
-    privateKey: privateKey.export({ type: "pkcs8", format: "der" }).toString("base64"),
-    createdAt: Date.now(),
-  };
+  return testNodeIdentity();
 }
 
 function toPeerHeaders(signed: Record<string, string>): PeerRequestHeaders {
@@ -45,6 +42,8 @@ function toPeerHeaders(signed: Record<string, string>): PeerRequestHeaders {
     ts: signed[PEER_AUTH_HEADERS.ts],
     nonce: signed[PEER_AUTH_HEADERS.nonce],
     signature: signed[PEER_AUTH_HEADERS.signature],
+    pqSignature: signed[PEER_AUTH_PQ_HEADERS.pqSignature],
+    signatureAlgorithm: signed[PEER_AUTH_PQ_HEADERS.signatureAlgorithm],
   };
 }
 
@@ -53,8 +52,9 @@ function fixture() {
   const destinationKeyId = nodeKeyId(destination.publicKey);
   const peer = testIdentity();
   const peerKeyId = nodeKeyId(peer.publicKey);
-  const peers = new Map<string, { publicKey: string; tier: MeshPeerTier }>();
-  const enroll = (tier: MeshPeerTier) => peers.set(peerKeyId, { publicKey: peer.publicKey, tier });
+  const peers = new Map<string, { publicKey: string; pqPublicKey?: string; tier: MeshPeerTier; label?: string }>();
+  const enroll = (tier: MeshPeerTier) =>
+    peers.set(peerKeyId, { publicKey: peer.publicKey, pqPublicKey: peer.pqSigning!.publicKey, tier, label: "peer-mac" });
   enroll("observe");
   const lookupPeer: PeerAuthLookup = (keyId) => peers.get(keyId);
   const nonceClaim = new PeerNonceCache();
@@ -68,7 +68,7 @@ function fixture() {
     nonce?: string;
     destinationKeyId?: string;
   }): PeerRequestHeaders =>
-    toPeerHeaders(signPeerRequest(peer, {
+    toPeerHeaders(signPeerRequestHybrid(peer, {
       method: input.method,
       path: input.path,
       body: input.body,
@@ -165,7 +165,7 @@ describe("evaluateMeshIngress", () => {
       headers: signedHeaders({ method: "GET", path }),
     });
     expect(decision.action).toBe("allow");
-    expect(decision.action === "allow" && decision.principal).toEqual({ keyId: peerKeyId, tier: "observe" });
+    expect(decision.action === "allow" && decision.principal).toEqual({ keyId: peerKeyId, tier: "observe", algorithm: "ed25519+ml-dsa-65" });
   });
 
   test("control routes reject an observe-tier grant, accept a control grant", () => {
@@ -524,5 +524,30 @@ describe("DenialThrottle", () => {
     const peer0Lines = warnings.filter((message) => message.includes("peer=peer-0"));
     expect(peer0Lines).toHaveLength(2);
     expect(peer0Lines[1]).not.toContain("suppressed since last log");
+  });
+});
+
+describe("Scout 0.7.2: classical-only peers", () => {
+  test("an enrolled peer that signs with Ed25519 only is denied with peer_not_post_quantum and recorded", () => {
+    resetPostQuantumState();
+    const { evaluate, peer, destinationKeyId, enroll } = fixture();
+    enroll("control");
+    const path = "/v1/mesh/nodes";
+    const decision = evaluate({
+      transport: "remote",
+      method: "GET",
+      pathname: path,
+      headers: toPeerHeaders(signPeerRequest(peer, { method: "GET", path, destinationKeyId })),
+    });
+    expect(decision.action).toBe("deny");
+    if (decision.action === "deny") {
+      expect(decision.status).toBe(401);
+      expect(decision.reason).toStartWith("peer_not_post_quantum: peer-mac (");
+      expect(decision.reason).toContain("scout update");
+    }
+    const [refusal] = listPostQuantumRefusals();
+    expect(refusal).toMatchObject({ channel: "mesh-signature", code: "peer_not_post_quantum" });
+    expect(refusal!.peer).toStartWith("peer-mac (");
+    resetPostQuantumState();
   });
 });

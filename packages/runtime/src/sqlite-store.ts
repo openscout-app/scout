@@ -2688,6 +2688,31 @@ export class SQLiteControlPlaneStore {
     return (result.changes ?? 0) > 0;
   }
 
+  /**
+   * Scout 0.7.2: store an enrolled peer's ML-DSA-65 key, read from its
+   * verified hybrid node card, when none is on file. A different key already
+   * on file is never replaced from the wire ("conflict"): that is a
+   * re-enrollment event, like a TLS pin change.
+   */
+  learnTrustedPeerPqSigningKey(keyId: string, pqPublicKey: string): "stored" | "unchanged" | "conflict" | "unknown" {
+    const row = queryGet<{ metadata_json: string | null }, [string]>(
+      this.db,
+      "SELECT metadata_json FROM trusted_peers WHERE key_id = ?1 LIMIT 1",
+      keyId,
+    );
+    if (!row) return "unknown";
+    const metadata = parseJson<Record<string, unknown> | undefined>(row.metadata_json, undefined) ?? {};
+    const existing = metadata.pqSigningPublicKey;
+    if (typeof existing === "string" && existing.length > 0) {
+      return existing === pqPublicKey ? "unchanged" : "conflict";
+    }
+    this.db.query("UPDATE trusted_peers SET metadata_json = ?2 WHERE key_id = ?1").run(
+      keyId,
+      stringify({ ...metadata, pqSigningPublicKey: pqPublicKey }),
+    );
+    return "stored";
+  }
+
   knownTrustedPeerKey(keyId: string): boolean {
     return Boolean(this.db.query("SELECT key_id FROM trusted_peers WHERE key_id=?1").get(keyId));
   }

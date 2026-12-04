@@ -24,6 +24,8 @@ import {
   verifyNodeSignature,
   verifySignedNodeCard,
 } from "./node-identity.js";
+import { MESH_PQ_REQUESTS_CAPABILITY, nodeCardPostQuantumRefusal } from "./node-identity-wire.js";
+import { testNodeIdentity } from "./test-helpers/pq-node-identity.js";
 
 function tempSupportDirectory(): string {
   return mkdtempSync(join(tmpdir(), "openscout-node-identity-test-"));
@@ -141,7 +143,7 @@ describe("node identity", () => {
     expect(card.fingerprint).toBe(nodeFingerprint(identity.publicKey));
     expect(card.keyId).toBe(nodeKeyId(identity.publicKey));
     expect(card.keyId).toMatch(/^[0-9a-f]{64}$/);
-    expect(card.capabilities).toEqual(["control", "observe"]);
+    expect(card.capabilities).toEqual(identity.pqSigning ? ["control", MESH_PQ_REQUESTS_CAPABILITY, "observe"] : ["control", "observe"]);
     expect(card.expiresAt).toBeGreaterThan(card.issuedAt);
     expect(verifySignedNodeCard(card)).toBe(true);
 
@@ -471,3 +473,38 @@ describe("node identity home", () => {
     return JSON.parse(readFileSync(host.identityFile, "utf8")).publicKey;
   }
 });
+
+describe("Scout 0.7.2 node-card policy", () => {
+  const fields = { nodeId: "n", label: "Mac", version: "0.7.2", capabilities: ["broker"], endpoints: [] };
+
+  test("a hybrid card says it signs mesh requests with ML-DSA-65, and passes", () => {
+    const card = buildSignedNodeCard(testNodeIdentity(), fields);
+    expect(card.capabilities).toContain(MESH_PQ_REQUESTS_CAPABILITY);
+    expect(verifySignedNodeCard(card)).toBe(true);
+    expect(nodeCardPostQuantumRefusal(card)).toBeNull();
+  });
+
+  test("an Ed25519-only card is refused by default and accepted under the emergency switch", () => {
+    const card = buildSignedNodeCard(testNodeIdentity({ classical: true }), { ...fields, version: "0.7.0" });
+    expect(card.capabilities).not.toContain(MESH_PQ_REQUESTS_CAPABILITY);
+    expect(verifySignedNodeCard(card)).toBe(false);
+    expect(verifySignedNodeCard(card, Date.now(), { requirePostQuantum: false })).toBe(true);
+    expect(nodeCardPostQuantumRefusal(card)?.message)
+      .toBe("peer_not_post_quantum: Scout 0.7.0 on Mac (n) is not post-quantum (its node card has no ML-DSA-65 key); it must upgrade to Scout 0.7.2 or newer: run `scout update` on that machine.");
+    const previous = process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO;
+    process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO = "1";
+    try {
+      expect(verifySignedNodeCard(card)).toBe(true);
+      expect(nodeCardPostQuantumRefusal(card)).toBeNull();
+    } finally {
+      if (previous === undefined) delete process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO;
+      else process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO = previous;
+    }
+  });
+
+  test("a 0.7.1 card (hybrid keys, no mesh-pq-requests capability) is refused: 0.7.1 signs requests with Ed25519 only", () => {
+    const card = { ...buildSignedNodeCard(testNodeIdentity(), { ...fields, version: "0.7.1" }), capabilities: ["broker"] };
+    expect(nodeCardPostQuantumRefusal(card)?.message).toContain("Scout 0.7.1 on Mac (n) is not post-quantum (it signs mesh requests with Ed25519 only)");
+  });
+});
+

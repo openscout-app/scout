@@ -1,6 +1,6 @@
 import { scoutSessionHostForNode, type TrustedPeerRecord } from "@openscout/protocol";
 import type { MeshNodeStateProject } from "@openscout/runtime/mesh";
-import { checkAskAccess, diagnoseRefusal, type ScoutMeshAskAccess } from "./access.ts";
+import { checkAskAccess, diagnosePostQuantumRefusal, diagnoseRefusal, type ScoutMeshAskAccess } from "./access.ts";
 import { RECENT_TIMEOUT_MS, loadMachineNodeStates, recentReader, withinDeadline, type ScoutRecentDeps } from "./recent.ts";
 
 /**
@@ -61,6 +61,14 @@ export async function loadTrustedPeers(deps: ScoutRecentDeps, timeoutMs: number)
   }
 }
 
+/** A local refusal of a classical-only peer names the upgrade, not a generic doctor run. */
+function postQuantumFix<T extends object>(identity: T, error: string) {
+  const fix = diagnosePostQuantumRefusal(error);
+  return fix
+    ? { ...identity, reach: "no_answer" as const, error: fix.cause, next: fix.next, fixOn: fix.fixOn }
+    : { ...identity, reach: "no_answer" as const, error, next: "scout mesh doctor" };
+}
+
 export async function loadScoutMeshOverview(
   options: { machine?: string; all?: boolean; askCheck?: boolean } = {},
   deps: ScoutRecentDeps = {},
@@ -77,7 +85,7 @@ export async function loadScoutMeshOverview(
       const refusal = state.http ? diagnoseRefusal(state.http) : null;
       return refusal
         ? { ...identity, reach: "no_answer", error: refusal.cause, next: refusal.next, fixOn: refusal.fixOn, ...(refusal.then ? { then: refusal.then } : {}) }
-        : { ...identity, reach: "no_answer", error: state.error, next: "scout mesh doctor" };
+        : postQuantumFix(identity, state.error);
     }
     const report = state.report;
     const projects = report.projects;

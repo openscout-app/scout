@@ -5,7 +5,7 @@
  */
 import { createHash, createPublicKey } from "node:crypto";
 import { HOST_ACTIONS, type HostAction, type HostRole } from "@openscout/protocol";
-import { canonicalJson, nodeKeyId, signNodePayload, verifyNodeSignature, type NodeIdentity } from "./node-identity-wire.js";
+import { canonicalJson, MLDSA65_PUBLIC_KEY_BYTES, nodeKeyId, signNodePayload, verifyNodeSignature, type NodeIdentity } from "./node-identity-wire.js";
 
 export const ACCESS_PROTOCOL = "scout-access/1" as const;
 export const ACCESS_POLICY_TTL_MS = 30 * 24 * 60 * 60_000;
@@ -62,6 +62,12 @@ export type AccessDelegation = {
   networkId: string;
   principalId: string;
   devicePublicKey: string;
+  /**
+   * The device's ML-DSA-65 public key (base64, 1952 bytes). Scout 0.7.2
+   * requires it: scoped requests carry the hybrid Ed25519 + ML-DSA-65
+   * signature, verified against this key, which the principal signed.
+   */
+  devicePqPublicKey?: string;
   audience: string;
   issuedAt: number;
   expiresAt: number;
@@ -108,6 +114,10 @@ export function accessKeyId(publicKey: unknown): string {
 function exactKeys(value: object, expected: string[]): void {
   requireAccess(value && typeof value === "object" && !Array.isArray(value)
     && Object.keys(value).length === expected.length && Object.keys(value).every((key) => expected.includes(key)), "unexpected or missing access fields");
+}
+function validMlDsa65PublicKey(value: unknown): boolean {
+  return typeof value === "string" && value.length < 4_000 && /^[A-Za-z0-9+/]+={0,2}$/.test(value)
+    && Buffer.from(value, "base64").length === MLDSA65_PUBLIC_KEY_BYTES;
 }
 function validId(value: unknown): value is string { return typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._:@-]{0,199}$/.test(value); }
 function ids(value: unknown): asserts value is string[] {
@@ -208,7 +218,10 @@ export function validateAccessDelegation(delegation: AccessDelegation, policy: A
   return validateDelegationAgainstPolicy(delegation, policy, audience, now);
 }
 function validateDelegationAgainstPolicy(delegation: AccessDelegation, policy: AccessPolicy, audience: string, now: number): AccessProof {
-  exactKeys(delegation, ["protocol", "kind", "id", "networkId", "principalId", "devicePublicKey", "audience", "issuedAt", "expiresAt", "scope", "actions", "signature"]);
+  exactKeys(delegation, ["protocol", "kind", "id", "networkId", "principalId", "devicePublicKey",
+    ...(delegation && Object.hasOwn(delegation, "devicePqPublicKey") ? ["devicePqPublicKey"] : []),
+    "audience", "issuedAt", "expiresAt", "scope", "actions", "signature"]);
+  requireAccess(delegation.devicePqPublicKey === undefined || validMlDsa65PublicKey(delegation.devicePqPublicKey), "invalid device ML-DSA-65 key");
   requireAccess(delegation?.kind === "delegation" && delegation.networkId === policy.networkId
     && delegation.audience === audience && validId(delegation.id), "invalid delegation binding");
   times(delegation, now, ACCESS_DELEGATION_TTL_MS); validateAccessScope(delegation.scope); actions(delegation.actions);

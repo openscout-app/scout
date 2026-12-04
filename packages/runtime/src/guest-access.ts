@@ -1,6 +1,6 @@
 import { createPublicKey, randomBytes } from "node:crypto";
 
-import { nodeKeyId } from "./node-identity.js";
+import { MLDSA65_PUBLIC_KEY_BYTES, nodeKeyId } from "./node-identity.js";
 import type { ControlPlaneSqliteTransactionalDatabase } from "./sqlite-adapter.js";
 
 /**
@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS guest_grants (
   created_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL,
   revoked_at INTEGER,
-  last_used_at INTEGER
+  last_used_at INTEGER,
+  pq_public_key TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_guest_grants_request ON guest_grants (request_id);
 CREATE INDEX IF NOT EXISTS idx_guest_grants_key ON guest_grants (key_id);
@@ -43,6 +44,8 @@ export type GuestGrantRecord = {
   requestId: string;
   keyId: string;
   publicKey: string;
+  /** The guest's ML-DSA-65 public key (base64); Scout 0.7.2 requires it. Null on older grants. */
+  pqPublicKey: string | null;
   label: string;
   /** broker actor the guest speaks as; derived here, never from requests */
   actorId: string;
@@ -92,6 +95,16 @@ export function normalizeGuestPublicKey(value: unknown): { publicKey: string; ke
   return { publicKey, keyId: nodeKeyId(publicKey) };
 }
 
+/** ML-DSA-65 public key, base64 of 1952 bytes; null when absent. */
+export function normalizeGuestPqPublicKey(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string" || value.length > 4_000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)
+    || Buffer.from(value, "base64").length !== MLDSA65_PUBLIC_KEY_BYTES) {
+    throw new GuestAccessError("invalid_public_key", "clientPqPublicKey must be a base64 ML-DSA-65 public key");
+  }
+  return Buffer.from(value, "base64").toString("base64");
+}
+
 export function guestActorId(keyId: string): string {
   return `guest.${keyId}`;
 }
@@ -99,6 +112,8 @@ export function guestActorId(keyId: string): string {
 export type GuestGrantInstallInput = {
   requestId: unknown;
   clientPublicKey: unknown;
+  /** ML-DSA-65 public key of the guest (base64). Scout 0.7.2 guests sign hybrid with it. */
+  clientPqPublicKey?: unknown;
   label: unknown;
   allowedTargets: unknown;
   ownerHandle?: unknown;
@@ -108,6 +123,7 @@ export type GuestGrantInstallInput = {
 export function parseGuestGrantInstall(input: GuestGrantInstallInput, now: number): {
   requestId: string;
   publicKey: string;
+  pqPublicKey: string | null;
   keyId: string;
   label: string;
   allowedTargets: string[];
@@ -122,6 +138,7 @@ export function parseGuestGrantInstall(input: GuestGrantInstallInput, now: numbe
     throw new GuestAccessError("invalid_request", "requestId must be 1-80 letters, digits, or dashes");
   }
   const { publicKey, keyId } = normalizeGuestPublicKey(input.clientPublicKey);
+  const pqPublicKey = normalizeGuestPqPublicKey(input.clientPqPublicKey);
   const label = typeof input.label === "string" ? input.label.trim().slice(0, 80) : "";
   if (!label) throw new GuestAccessError("invalid_request", "label is required");
   if (!Array.isArray(input.allowedTargets) || input.allowedTargets.length === 0
@@ -148,7 +165,7 @@ export function parseGuestGrantInstall(input: GuestGrantInstallInput, now: numbe
     }
     expiresAt = Math.min(input.expiresAt, expiresAt);
   }
-  return { requestId, publicKey, keyId, label, allowedTargets, ownerHandle, expiresAt };
+  return { requestId, publicKey, pqPublicKey, keyId, label, allowedTargets, ownerHandle, expiresAt };
 }
 
 type GuestGrantRow = {
@@ -164,6 +181,7 @@ type GuestGrantRow = {
   expires_at: number;
   revoked_at: number | null;
   last_used_at: number | null;
+  pq_public_key?: string | null;
 };
 
 function fromRow(row: GuestGrantRow): GuestGrantRecord {
@@ -179,6 +197,7 @@ function fromRow(row: GuestGrantRow): GuestGrantRecord {
     requestId: row.request_id,
     keyId: row.key_id,
     publicKey: row.public_key,
+    pqPublicKey: row.pq_public_key ?? null,
     label: row.label,
     actorId: row.actor_id,
     allowedTargets,
@@ -188,6 +207,14 @@ function fromRow(row: GuestGrantRow): GuestGrantRecord {
     revokedAt: row.revoked_at,
     lastUsedAt: row.last_used_at,
   };
+}
+
+/** Adds `pq_public_key` to a guest_grants table created before Scout 0.7.2. */
+export function ensureGuestGrantPqColumn(db: { query: ControlPlaneSqliteTransactionalDatabase["query"]; exec: ControlPlaneSqliteTransactionalDatabase["exec"] }): void {
+  const columns = db.query<{ name: string }>("PRAGMA table_info(guest_grants)").all() as Array<{ name: string }>;
+  if (!columns.some((column) => column.name === "pq_public_key")) {
+    db.exec("ALTER TABLE guest_grants ADD COLUMN pq_public_key TEXT");
+  }
 }
 
 /**
@@ -206,6 +233,7 @@ export class GuestGrantStore {
   private ensure(): void {
     if (this.ready) return;
     this.db.exec(GUEST_GRANTS_SQLITE_SCHEMA);
+    ensureGuestGrantPqColumn(this.db);
     this.ready = true;
   }
 
@@ -230,6 +258,7 @@ export class GuestGrantStore {
         // Immutable binding: key, scope, owner, and label must all match.
         // Expiry is fixed at first install; a retry never extends it.
         if (grant.keyId !== parsed.keyId
+          || grant.pqPublicKey !== parsed.pqPublicKey
           || JSON.stringify(grant.allowedTargets) !== JSON.stringify(parsed.allowedTargets)
           || grant.ownerHandle !== parsed.ownerHandle
           || grant.label !== parsed.label) {
@@ -251,6 +280,7 @@ export class GuestGrantStore {
         requestId: parsed.requestId,
         keyId: parsed.keyId,
         publicKey: parsed.publicKey,
+        pqPublicKey: parsed.pqPublicKey,
         label: parsed.label,
         // Canonical coordination identity is the full key ID, so distinct
         // keys can never merge; the label is display-only.
@@ -264,11 +294,12 @@ export class GuestGrantStore {
       };
       this.db.query(
         `INSERT INTO guest_grants (id, request_id, key_id, public_key, label, actor_id,
-          allowed_targets_json, owner_handle, created_at, expires_at, revoked_at, last_used_at)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL)`,
+          allowed_targets_json, owner_handle, created_at, expires_at, revoked_at, last_used_at, pq_public_key)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, ?11)`,
       ).run(
         grant.id, grant.requestId, grant.keyId, grant.publicKey, grant.label, grant.actorId,
         JSON.stringify(grant.allowedTargets), grant.ownerHandle, grant.createdAt, grant.expiresAt,
+        grant.pqPublicKey,
       );
       return { grant, created: true };
     });

@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 
 import {
+  nodeCardPostQuantumRefusal,
   verifySignedNodeCard,
   type SignedNodeCard,
 } from "./node-identity-wire.js";
@@ -8,7 +9,7 @@ import {
   computeEnrollmentSas,
   verifyEnrollmentCommitment,
 } from "./mesh-sas.js";
-import type { MeshPeerTier } from "./mesh-peer-auth.js";
+import { trustedPeerPqMetadataFromCard, type MeshPeerTier } from "./mesh-peer-auth.js";
 
 /**
  * Enrollment state machine (docs/proposals/mesh-trust-cone.md v2).
@@ -48,6 +49,8 @@ export type TrustedPeerGrant = {
    * wire, so a MITM cannot plant a pin the identity key holder didn't attest.
    */
   tlsSpkiFingerprint?: string;
+  /** Carries the peer's ML-DSA-65 key (`pqSigningPublicKey`) from its verified card. */
+  metadata?: Record<string, unknown>;
 };
 
 export type EnrollmentSessionState = "pending" | "ready" | "approved" | "rejected";
@@ -123,6 +126,12 @@ export class TrustEnrollmentService {
   }): { enrollmentId: string; responderNonce: string } {
     const now = input.now ?? Date.now();
     this.sweep(now);
+    const refusal = verifySignedNodeCard(input.card, now, { requirePostQuantum: false })
+      ? nodeCardPostQuantumRefusal(input.card)
+      : null;
+    if (refusal) {
+      throw new TrustEnrollmentError("invalid-card", refusal.message);
+    }
     if (!verifySignedNodeCard(input.card, now)) {
       throw new TrustEnrollmentError("invalid-card", "initiator card failed verification");
     }
@@ -196,6 +205,9 @@ export class TrustEnrollmentService {
       // §11.2: the first verified TLS-advertising card writes the durable
       // pin. A tls-absent card leaves the field undefined — and the store's
       // never-clear rule keeps any existing pin intact on re-enrollment.
+      ...(session.remoteCard.pqSigning
+        ? { metadata: trustedPeerPqMetadataFromCard(session.remoteCard) }
+        : {}),
       ...(session.remoteCard.tls
         ? { tlsSpkiFingerprint: session.remoteCard.tls.spkiFingerprint }
         : {}),

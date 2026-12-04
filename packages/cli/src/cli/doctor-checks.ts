@@ -17,6 +17,9 @@ import type { getRuntimeBrokerServiceStatus } from "../lib/app/host/runtime-serv
 import { loadHarnessCatalogSnapshot } from "@openscout/runtime/harnesses";
 import { loadNativeScoutdDoctorReport, type NativeScoutdDoctorReport } from "./scoutd.ts";
 import { spawn } from "node:child_process";
+import { readMeshTrustedPeers, type MeshTrustedPeerListing } from "../lib/core/mesh/trust-service.ts";
+import { postQuantumWarnings } from "../lib/core/mesh/service.ts";
+import { resolveScoutBrokerUrl } from "../lib/core/broker/service.ts";
 
 /** The executing Bun, not a different executable found later on PATH. */
 export function doctorBunReport(version = process.versions.bun) {
@@ -24,7 +27,7 @@ export function doctorBunReport(version = process.versions.bun) {
     supported: supportedBunVersion(version), upgrade: "bun upgrade" };
 }
 
-export const DOCTOR_CHECK_NAMES = ["broker", "native", "runtimes", "mesh-bridge", "mesh-identity", "shared-mcp", "probes"] as const;
+export const DOCTOR_CHECK_NAMES = ["broker", "native", "runtimes", "mesh-bridge", "mesh-identity", "shared-mcp", "probes", "post-quantum"] as const;
 export type DoctorCheckName = typeof DOCTOR_CHECK_NAMES[number];
 export type DoctorCheck = {
   name: DoctorCheckName;
@@ -191,6 +194,35 @@ export async function doctorSharedMcpCheck(input: {
   };
 }
 
+/**
+ * Scout 0.7.2 post-quantum posture: impaired when the classical emergency
+ * switch is on or a classical-only peer was refused (with its upgrade), and
+ * inconclusive when the runtime predates the report.
+ */
+export function doctorPostQuantumCheck(
+  listing: MeshTrustedPeerListing | null,
+  error?: string,
+): DoctorCheck {
+  const name = "post-quantum" as const;
+  if (!listing) return { name, state: "inconclusive", detail: brief(`Trusted peers unavailable${error ? `: ${error}` : ""}.`), next: "scout mesh doctor" };
+  const pq = listing.postQuantum;
+  if (!pq) return { name, state: "inconclusive", detail: "The runtime does not report a post-quantum posture; it predates Scout 0.7.2.", next: "scout update" };
+  const missing = postQuantumWarnings({
+    ...pq,
+    peersWithoutPqKey: listing.peers.filter((peer) => !peer.revokedAt && peer.postQuantum === false).map((peer) => peer.label),
+  });
+  if (!pq.strict) {
+    return { name, state: "impaired", detail: brief(missing[0]!), next: `unset ${pq.classicalAllowedBy?.split("=")[0] ?? "OPENSCOUT_ALLOW_CLASSICAL_CRYPTO"} and restart Scout once every peer runs ${pq.minimumPeerVersion}+` };
+  }
+  if (pq.refusals.length > 0) {
+    return { name, state: "impaired", detail: brief(pq.refusals[0]!.message + (pq.refusals.length > 1 ? ` (+${pq.refusals.length - 1} more)` : "")), next: "scout mesh doctor" };
+  }
+  return {
+    name, state: "working",
+    detail: brief(`Post-quantum only: mesh TLS ${pq.meshTlsGroups ?? "X25519MLKEM768"}, hybrid ML-DSA-65 signatures, pairing, push and hub; peers older than Scout ${pq.minimumPeerVersion} are refused.${missing.length ? " " + missing.join(" ") : ""}`),
+  };
+}
+
 /** Internal read-only worker. Never routes through startup maintenance. */
 export async function collectDoctorCheck(name: DoctorCheckName, context: ScoutCommandContext): Promise<DoctorCheck> {
   switch (name) {
@@ -223,6 +255,13 @@ export async function collectDoctorCheck(name: DoctorCheckName, context: ScoutCo
         detail: `${ready.length} of ${catalog.entries.length} coding-agent executables found; sign-in and execution readiness not checked.`,
         ...(!ready.length ? { next: "scout runtimes" } : {}),
       };
+    }
+    case "post-quantum": {
+      try {
+        return doctorPostQuantumCheck(await readMeshTrustedPeers(resolveScoutBrokerUrl()));
+      } catch (error) {
+        return doctorPostQuantumCheck(null, error instanceof Error ? error.message : String(error));
+      }
     }
     case "probes": {
       const report = await loadSystemProbeDoctorReport({ repoRoot: context.cwd });

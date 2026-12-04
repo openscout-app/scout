@@ -418,6 +418,7 @@ import { AgentRosterStore } from "./agent-roster-store.js";
 import { LazyControlPlaneStore } from "./lazy-control-plane-store.js";
 import {
   buildSignedNodeCard,
+  type SignedNodeCard,
   loadOrCreateNodeIdentity,
   nodeFingerprint,
   nodeKeyId,
@@ -432,7 +433,9 @@ import {
 import {
   PEER_AUTH_MAX_SKEW_MS,
   PeerNonceCache,
+  trustedPeerPqSigningKey,
 } from "./mesh-peer-auth.js";
+import { postQuantumStatus } from "./post-quantum-policy.js";
 import { createMeshPeerFetch, trustedMeshPeerForBrokerUrl } from "./mesh-peer-client.js";
 import {
   TrustEndpointRateLimiter,
@@ -816,11 +819,15 @@ const meshIngressGate = createMeshIngressGate({
   bootedAt: brokerBootedAt,
   lookupPeer: (keyId) => {
     const peer = trustedPeerStore?.trustedPeer(keyId);
-    return peer ? { publicKey: peer.publicKey, tier: peer.tier } : undefined;
+    if (!peer) return undefined;
+    const pqPublicKey = trustedPeerPqSigningKey(peer.metadata);
+    return { publicKey: peer.publicKey, tier: peer.tier, label: peer.label, ...(pqPublicKey ? { pqPublicKey } : {}) };
   },
   lookupGuest: (keyId) => {
     const grant = guestGrantStore?.activeByKeyId(keyId);
-    return grant ? { publicKey: grant.publicKey, grantId: grant.id } : undefined;
+    return grant
+      ? { publicKey: grant.publicKey, grantId: grant.id, label: grant.label, ...(grant.pqPublicKey ? { pqPublicKey: grant.pqPublicKey } : {}) }
+      : undefined;
   },
   nonceClaim: trustedPeerStore
     ? {
@@ -884,7 +891,26 @@ const daemonMeshPeerFetch = createMeshPeerFetch({
   loadIdentity: () => nodeIdentity,
   expectedPeerKeyId: (baseUrl) => trustedPeerForBrokerBaseUrl(baseUrl)?.keyId,
   expectedPeerTlsPin: (baseUrl) => trustedPeerForBrokerBaseUrl(baseUrl)?.tlsSpkiFingerprint,
+  onVerifiedPeerCard: (card) => learnPeerPqKeyFromCard(card),
 });
+
+// Scout 0.7.2: a peer enrolled before 0.7.2 has no ML-DSA-65 key on file;
+// learn it from its verified hybrid card (bound by the enrolled Ed25519 key).
+function learnPeerPqKeyFromCard(card: SignedNodeCard): void {
+  {
+    if (!card.pqSigning || !trustedPeerStore) return;
+    try {
+      const outcome = trustedPeerStore.learnTrustedPeerPqSigningKey(card.keyId, card.pqSigning.publicKey);
+      if (outcome === "stored") {
+        console.log(`[openscout-runtime] mesh: stored the ML-DSA-65 key of ${card.label} (${card.keyId.slice(0, 12)}) from its signed card`);
+      } else if (outcome === "conflict") {
+        console.warn(`[openscout-runtime] mesh: ${card.label} (${card.keyId.slice(0, 12)}) presents an ML-DSA-65 key that differs from the one on file; it is not replaced. Revoke and re-enroll that peer if its key really changed.`);
+      }
+    } catch (error) {
+      console.warn(`[openscout-runtime] mesh: could not store a peer ML-DSA-65 key: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+}
 
 const threadEvents = new ThreadEventPlane({
   nodeId,
@@ -4863,6 +4889,7 @@ const routeRequest = createBrokerHttpRouter({
     nodes: () => Object.values(runtime.snapshot().nodes),
     peers: () => trustedPeerStore?.listTrustedPeers() ?? [],
     localNodeId: nodeId, meshId, identity: () => nodeIdentity,
+    onVerifiedPeerCard: (card) => learnPeerPqKeyFromCard(card),
   }),
   meshTrust: {
     enrollment: trustEnrollmentService,
@@ -5034,6 +5061,17 @@ const secretRedaction = await bootstrapSecretRedaction({ patchConsole: true });
 console.log(`[openscout-runtime] secret redaction armed (${secretRedaction.registered} value(s)${
   secretRedaction.schemaPath ? `, schema ${secretRedaction.schemaPath}` : ", no .env.schema found"
 })`);
+
+// Scout 0.7.2: say once, loudly, when this runtime runs with the classical
+// emergency switch on; otherwise name the post-quantum posture.
+{
+  const pq = postQuantumStatus();
+  if (pq.strict) {
+    console.log(`[openscout-runtime] post-quantum: strict (mesh TLS ${pq.meshTlsGroups}, hybrid ML-DSA-65 signatures, Noise *hfs pairing, sealed push and hub v2); peers older than Scout ${pq.minimumPeerVersion} are refused`);
+  } else {
+    console.warn(`[openscout-runtime] WARNING: post-quantum enforcement is OFF (${pq.classicalAllowedBy}). Classical-only peers, phones and hub reporters are accepted. Unset it once every peer runs Scout ${pq.minimumPeerVersion} or newer.`);
+  }
+}
 
 let projectionRetryDelayMs = 2_000;
 let projectionRetryTimer: ReturnType<typeof setTimeout> | undefined;

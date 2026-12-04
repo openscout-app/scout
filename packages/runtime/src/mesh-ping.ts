@@ -1,14 +1,15 @@
 import type { NodeDefinition, TrustedPeerRecord } from "@openscout/protocol";
 import { httpMeshUrlsForNode } from "./mesh-dial-order.js";
-import { signPeerRequest } from "./mesh-peer-auth.js";
+import { signPeerRequestHybrid } from "./mesh-peer-auth.js";
 import { createPinnedHttpsClient, PeerTlsPinError, PeerResponseTooLargeError, type PinnedHttpsClient } from "./mesh-pinned-https-client.js";
-import { verifySignedNodeCard, type NodeIdentity, type SignedNodeCard } from "./node-identity.js";
+import { nodeCardPostQuantumRefusal, verifySignedNodeCard, type NodeIdentity, type SignedNodeCard } from "./node-identity.js";
+import { PeerNotPostQuantumError, recordPostQuantumRefusal } from "./post-quantum-policy.js";
 
 export const MESH_PING_MAX_BYTES = 64 * 1024;
 export const MESH_PING_MAX_ATTEMPTS = 3;
 export const MESH_PING_TIMEOUT_MS = 6_000;
 export class MeshPingError extends Error {
-  constructor(readonly status: number, readonly code: string) { super(code); }
+  constructor(readonly status: number, readonly code: string, readonly detail?: string) { super(code); }
 }
 
 /** Streaming cap includes chunked/decompressed bodies, not just Content-Length. */
@@ -45,11 +46,27 @@ function baseUrl(raw: string): string | null {
   } catch { return null; }
 }
 function verifiedCard(body: unknown, peer: TrustedPeerRecord, pin: string, now: number): SignedNodeCard {
+  let card: SignedNodeCard | undefined;
   try {
-    const card = (body as { card?: SignedNodeCard } | null)?.card;
-    if (card && verifySignedNodeCard(card, now) && card.keyId === peer.keyId
-      && card.nodeId === peer.nodeId && card.tls?.spkiFingerprint === pin) return card;
-  } catch { /* malformed key/card data is an identity refusal, never a dial failure */ }
+    card = (body as { card?: SignedNodeCard } | null)?.card;
+    if (card && verifySignedNodeCard(card, now, { requirePostQuantum: false }) && card.keyId === peer.keyId
+      && card.nodeId === peer.nodeId && card.tls?.spkiFingerprint === pin) {
+      // The enrolled peer answered with its own genuine card. From Scout 0.7.2
+      // a classical-only card is refused with what to upgrade.
+      const refusal = nodeCardPostQuantumRefusal(card);
+      if (refusal) {
+        const error = new PeerNotPostQuantumError({
+          channel: "node-card", peer: peer.label || refusal.peer, peerVersion: card.version, reason: refusal.reason,
+        });
+        recordPostQuantumRefusal(error, now);
+        throw new MeshPingError(502, "peer_not_post_quantum", error.message);
+      }
+      if (verifySignedNodeCard(card, now)) return card;
+    }
+  } catch (error) {
+    if (error instanceof MeshPingError) throw error;
+    /* malformed key/card data is an identity refusal, never a dial failure */
+  }
   throw new MeshPingError(502, "peer_identity_mismatch");
 }
 
@@ -57,6 +74,8 @@ export type MeshPingDeps = {
   nodes: () => NodeDefinition[]; peers: () => TrustedPeerRecord[];
   meshId: string; localNodeId: string; identity: () => NodeIdentity;
   pinned?: PinnedHttpsClient; fetch?: typeof fetch; now?: () => number;
+  /** Called with a peer's verified hybrid card (learns a pre-0.7.2 enrollment's ML-DSA-65 key). */
+  onVerifiedPeerCard?: (card: SignedNodeCard) => void;
 };
 
 /** Narrow GET /v1/node probe. Never forwards caller headers, bodies, paths or methods. */
@@ -107,7 +126,9 @@ export function createMeshPing(deps: MeshPingDeps) {
           const channel = { spkiFingerprint: pin, expectedKeyId: peer.keyId };
           const probe = await pinned.fetch(url, channel, { method: "GET", redirect: "error", signal });
           if (!probe.ok) throw new MeshPingError(502, "peer_probe_failed");
-          verifiedCard(await readPingBody(probe, signal), peer, pin, now());
+          // Verify first: an optional call would skip evaluating its argument.
+          const probedCard = verifiedCard(await readPingBody(probe, signal), peer, pin, now());
+          deps.onVerifiedPeerCard?.(probedCard);
           // Revocation/config changes during card I/O must not authorize a signature.
           const current = activePeers();
           if (current.length !== 1 || current[0]!.keyId !== peer.keyId || current[0]!.tlsSpkiFingerprint !== pin
@@ -115,7 +136,7 @@ export function createMeshPing(deps: MeshPingDeps) {
               && httpMeshUrlsForNode(currentNode).some(candidate => baseUrl(candidate) === base))) {
             throw new MeshPingError(409, "peer_changed");
           }
-          const headers = signPeerRequest(deps.identity(), { method: "GET", path: "/v1/node", destinationKeyId: peer.keyId });
+          const headers = signPeerRequestHybrid(deps.identity(), { method: "GET", path: "/v1/node", destinationKeyId: peer.keyId });
           signed = true;
           const response = await pinned.fetch(url, channel, { method: "GET", headers, redirect: "error", signal });
           verifiedCard(await readPingBody(response, signal), peer, pin, now());
