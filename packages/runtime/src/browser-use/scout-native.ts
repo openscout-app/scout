@@ -7,7 +7,7 @@
  */
 import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, readlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -192,6 +192,72 @@ async function readDevToolsActivePort(profileDir: string): Promise<number | null
   }
 }
 
+/** The macOS app a Chrome binary belongs to, by bundle id: what a lease names to move its windows. */
+export function chromeBundleIdFor(chromeBin: string): string {
+  if (chromeBin.includes("Google Chrome Canary.app")) return "com.google.Chrome.canary";
+  if (chromeBin.includes("Chromium.app")) return "org.chromium.Chromium";
+  if (chromeBin.includes("Brave Browser.app")) return "com.brave.Browser";
+  return "com.google.Chrome";
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM: the process exists but belongs to someone else.
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * The browser process that holds a profile directory, or null when none is alive.
+ * Chrome writes `SingletonLock` as a symlink to `<host>-<pid>` while it runs, so this
+ * names the process whichever way it was launched (`open -n` hides the pid otherwise).
+ */
+export async function readProfileBrowserPid(
+  profileDir: string,
+  isAlive: (pid: number) => boolean = processAlive,
+): Promise<number | null> {
+  try {
+    const target = await readlink(join(profileDir, "SingletonLock"));
+    const pid = Number(target.slice(target.lastIndexOf("-") + 1));
+    return Number.isInteger(pid) && pid > 0 && isAlive(pid) ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A profile's directory under Scout's root, then Action's, without creating one. */
+function existingProfileDir(supportDir: string, profileName: string): string | null {
+  for (const root of ["Scout/ChromeProfiles", "Action/ChromeProfiles"]) {
+    const dir = join(supportDir, root, profileName);
+    if (existsSync(dir)) return dir;
+  }
+  return null;
+}
+
+export type BrowserProfileProcess = { profile: string; pid: number; bundleId: string };
+
+/**
+ * The running browser behind a Scout browser profile: its pid and its app's bundle id.
+ * The agent screen moves exactly this process, never another instance of the same app
+ * (such as the operator's own Chrome). Null when the profile has no live browser.
+ */
+export async function resolveBrowserProfileProcess(
+  profileName: string,
+  options: { supportDir?: string; chromeBin?: string; isAlive?: (pid: number) => boolean } = {},
+): Promise<BrowserProfileProcess | null> {
+  const name = profileName.trim();
+  if (!name || name.includes("/") || name.startsWith(".")) return null;
+  const dir = existingProfileDir(options.supportDir ?? join(homedir(), "Library/Application Support"), name);
+  if (!dir) return null;
+  const pid = await readProfileBrowserPid(dir, options.isAlive);
+  if (pid === null) return null;
+  const chromeBin = resolveChromeBinary(options.chromeBin);
+  return { profile: name, pid, bundleId: chromeBundleIdFor(chromeBin ?? "") };
+}
+
 const SNAPSHOT_SCRIPT = `(() => {
   const visible = (el) => {
     const r = el.getBoundingClientRect();
@@ -368,6 +434,12 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     if (existsSync(actionDir)) return actionDir;
     await mkdir(scoutDir, { recursive: true });
     return scoutDir;
+  }
+
+  async function profilePid(profileName: string): Promise<{ pid?: number }> {
+    const dir = existingProfileDir(supportDir, profileName);
+    const pid = dir ? await readProfileBrowserPid(dir) : null;
+    return pid === null ? {} : { pid };
   }
 
   async function probeCdpPort(port: number): Promise<{ port: number; wsUrl?: string } | null> {
@@ -698,7 +770,13 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
             url: pageInfo.url || request.url,
             title: pageInfo.title,
             controlAvailable: true,
-            data: { tabId: target.id, cdpPort: cdp.port, profile: profileName },
+            data: {
+              tabId: target.id,
+              cdpPort: cdp.port,
+              profile: profileName,
+              // The browser process, so the agent screen can take this instance alone.
+              ...(await profilePid(profileName)),
+            },
             at,
           };
         }

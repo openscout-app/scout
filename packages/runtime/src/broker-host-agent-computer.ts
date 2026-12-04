@@ -260,6 +260,16 @@ function screenApps(input: Fields, params: Record<string, string>, required: boo
     if (app === "any-app" || app === "agent-screen" || !BUNDLE_ID.test(app)) throw new InvalidInput(`apps must be bundle ids such as com.apple.Safari, at most ${SCREEN_APPS_MAX}.`);
   }
   params.apps = apps.join(",");
+  // Pids pick one process of a named app (Scout's own browser, not the operator's
+  // instance of the same app). The agent checks each one belongs to a named app.
+  const pids = input.pids;
+  if (pids === undefined || pids === null) return;
+  const entries = Array.isArray(pids) ? pids : [pids];
+  if (!entries.length || entries.length > SCREEN_APPS_MAX
+    || !entries.every((pid) => typeof pid === "number" && Number.isInteger(pid) && pid > 0 && pid <= 99_999_999)) {
+    throw new InvalidInput(`pids must be a list of 1 to ${SCREEN_APPS_MAX} process ids, each of an app in apps.`);
+  }
+  params.pids = [...new Set(entries as number[])].join(",");
 }
 
 const capped = (value: unknown, max: number = HOST_AGENT_COMPUTER_LIMITS.resultString): string | undefined =>
