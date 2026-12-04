@@ -293,6 +293,42 @@ describe("scout install --all", () => {
     expect(statuses(forced).app).toBe("updated");
   });
 
+  test("a checkout Scout.app does not hold an installer that targets Scout Desktop", async () => {
+    const host = currentHost();
+    host.app = "0.5.1";
+    host.ps = `${CHECKOUT}-apps/apps/macos/dist/Scout.app/Contents/MacOS/Scout\n`;
+    const deps = dependencies(host);
+    const run = deps.run!;
+    deps.run = (command, args, runOptions) => {
+      const result = run(command, args, runOptions);
+      if (args[0] === "install" && args.includes("--check")) {
+        const value = JSON.parse(result.stdout);
+        return ok(JSON.stringify({ ...value, bundlePath: "/Applications/Scout Desktop.app" }));
+      }
+      return result;
+    };
+    const { context } = quietContext();
+    const result = await runInstallAll(context, options(), deps);
+    expect(statuses(result).app).toBe("updated");
+  });
+
+  test("without the app part (scout update) no app installer runs, even when the app is behind", async () => {
+    const host = airHost();
+    host.bunFails = null;
+    const { context } = quietContext();
+    const result = await runInstallAll(context, options({ force: true, app: false }), {
+      ...dependencies(host),
+      notes: (target) => [`Scout.app ${host.app} is not on ${target}: run \`scout app update\`.`],
+    });
+    expect(statuses(result)).toEqual({ cli: "updated", runtime: "moved", web: "skipped" });
+    expect(host.calls.some((call) => call.args[0] === "install")).toBe(false);
+    expect(host.app).toBe("0.4.0");
+    expect(result.notes).toEqual(["Scout.app 0.4.0 is not on 0.5.3: run `scout app update`."]);
+
+    const check = await runInstallAll(context, options({ check: true, app: false }), dependencies(airHost()));
+    expect(check.parts.map((part) => part.part)).toEqual(["cli", "runtime", "web"]);
+  });
+
   test("only a running Scout executable counts, not a command line that names one", () => {
     const run = () => ok([
       "/Applications/Scout.app/Contents/MacOS/Scout",

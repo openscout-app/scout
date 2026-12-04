@@ -1,8 +1,10 @@
 /**
  * `scout update` — update this machine, or report on named ones.
  *
- * With no machine names this is exactly `scout install`, delegated verbatim so
- * the long-standing alias keeps its behaviour. With names it resolves them
+ * With no machine names it updates the npm side of this machine: the
+ * `@openscout/scout` package, the runtime service from that package, and the
+ * full web app when one is installed. It never downloads or installs an app;
+ * `scout app update` does that. With names it resolves them
  * against the machine inventory, reads each machine's app/CLI/runtime versions,
  * and reports what an update would do.
  *
@@ -42,7 +44,15 @@ import {
 } from "../machine-update.ts";
 import { loadMachines } from "../../lib/core/machines/service.ts";
 import { runRemoteCandidateInstall } from "../machine-update-remote.ts";
-import { runInstallCommand } from "./install.ts";
+import { runInstallAll, type InstallAllDependencies } from "./install-all.ts";
+import {
+  describeAppsBehind,
+  findInstalledApps,
+  parseInstallArgs,
+  resolvePublishedReleaseVersion,
+  runAppInstallCommand,
+  type ScoutInstallDependencies,
+} from "./install.ts";
 import { LAUNCH_AGENT_LABEL as MESH_BRIDGE_LAUNCH_AGENT_LABEL } from "./mesh-bridge.ts";
 
 const HELP_FLAGS = new Set(["--help", "-h", "help"]);
@@ -63,9 +73,20 @@ const REMOTE_RUNTIME_STATUS_JS = [
 const REMOTE_RUNTIME_STATUS_SHELL =
   `js=$(command -v node || command -v bun) || exit 127; exec "$js" -e '${REMOTE_RUNTIME_STATUS_JS}'`;
 
+export type ScoutLocalUpdateDependencies = {
+  platform?: NodeJS.Platform;
+  /** Release lookup and installed-app reads. */
+  install?: ScoutInstallDependencies;
+  /** Package, runtime and web steps. */
+  all?: Omit<InstallAllDependencies, "resolveTarget" | "notes">;
+};
+
 export type ScoutUpdateDependencies = {
   loadMachines?: () => Promise<{ machines: MachineRecord[] }>;
-  install?: typeof runInstallCommand;
+  /** The app installer, for a named machine's version lookup and local install. */
+  install?: typeof runAppInstallCommand;
+  /** The npm-side update of this machine. Injected in tests. */
+  local?: ScoutLocalUpdateDependencies;
   /** Reads one machine. Injected in tests so they never reach a network. */
   probe?: (machine: MachineRecord) => Promise<MachineUpdateReading>;
   /** Coordinator-owned remote installer; injected so tests never reach a host. */
@@ -87,11 +108,17 @@ function renderUpdateCommandHelp(): string {
   return [
     "Usage: scout update [machine…] [options]",
     "",
-    "With no machine name this updates the local install — the same as `scout install`.",
+    "With no machine name this updates this machine's npm side: the @openscout/scout",
+    "package (bun add -g), then the runtime service from it, then the full web app",
+    "when one is installed. It never installs an app; it says when one is behind.",
+    "The desktop apps are updated with `scout app update`.",
     "With machine names it reports app, CLI, and runtime versions per machine.",
     "",
     "Options:",
     "  --check            Report only; never install.",
+    "  --force            Reinstall current parts and move parts held by a checkout",
+    "                     onto the release (this machine only).",
+    "  --no-restart       Do not restart the web app after updating it.",
     "  --version <ver>    Target a published release instead of the latest.",
     "  --json             Emit the machine report as JSON.",
     "  --ssh-user <user>  Username for machines your ssh config does not already name.",
@@ -102,6 +129,7 @@ function renderUpdateCommandHelp(): string {
     "Examples:",
     "  scout update",
     "  scout update --check",
+    "  scout app update",
     "  scout update Air Mini",
     '  scout update "Art\'s Mini" --check',
     "",
@@ -183,7 +211,7 @@ function artifactArgs(options: ScoutUpdateOptions): string[] {
 async function resolvePublishedTarget(
   context: ScoutCommandContext,
   options: ScoutUpdateOptions,
-  install: typeof runInstallCommand,
+  install: typeof runAppInstallCommand,
 ): Promise<{ target: string | null; installed: string | null }> {
   const captured: string[] = [];
   const probeContext = createScoutCommandContext({
@@ -205,7 +233,7 @@ async function resolvePublishedTarget(
       installed: typeof payload.installed === "string" ? payload.installed : null,
     };
   } catch {
-    throw new ScoutCliError("could not read the published release version from `scout install --check`.");
+    throw new ScoutCliError("could not read the published release version from `scout app install --check`.");
   }
 }
 
@@ -537,6 +565,41 @@ function renderPlan(plan: MachineUpdatePlan): string {
   return lines.join("\n");
 }
 
+/**
+ * `scout update` on this machine: the package, the runtime service from it,
+ * and the full web app when installed — the `scout install --all` steps
+ * without the app. An installed app that is behind gets one line pointing at
+ * `scout app update`; it is never downloaded or installed here.
+ */
+export async function runLocalUpdate(
+  context: ScoutCommandContext,
+  args: string[],
+  dependencies: ScoutLocalUpdateDependencies = {},
+): Promise<void> {
+  if ((dependencies.platform ?? process.platform) !== "darwin") {
+    throw new ScoutCliError("scout update is only supported on macOS.");
+  }
+  const options = parseInstallArgs(args);
+  if (options.candidate || options.dmg) {
+    throw new ScoutCliError(
+      "A signed candidate is a Scout.app build. Install it with "
+      + "`scout app install legacy --candidate <receipt.json> --dmg <file>`.",
+    );
+  }
+  await runInstallAll(
+    context,
+    { version: options.version, force: options.force, check: options.check, restart: options.restart, app: false },
+    {
+      ...dependencies.all,
+      resolveTarget: (version) => resolvePublishedReleaseVersion(version, dependencies.install),
+      notes: (target) => {
+        const behind = describeAppsBehind(findInstalledApps(dependencies.install), target);
+        return behind ? [behind] : [];
+      },
+    },
+  );
+}
+
 export async function runUpdateCommand(
   context: ScoutCommandContext,
   args: string[],
@@ -547,14 +610,13 @@ export async function runUpdateCommand(
     return;
   }
 
-  const install = dependencies.install ?? runInstallCommand;
+  const install = dependencies.install ?? runAppInstallCommand;
   const options = parseUpdateArgs(args);
   const names = options.names.filter((name) => !name.startsWith("-"));
 
-  // No machine named: this is the local install, unchanged. Hand every argument
-  // through untouched so the alias keeps its exact behaviour and its flags.
+  // No machine named: update the npm side of this machine. Never an app.
   if (names.length === 0) {
-    await install(context, args);
+    await runLocalUpdate(context, args, dependencies.local);
     return;
   }
 
@@ -563,7 +625,7 @@ export async function runUpdateCommand(
   if (options.names.includes("--force") || args.some((arg) => arg === "--force")) {
     throw new ScoutCliError(
       "--force is not available for a named machine update — it bypasses the downgrade and "
-      + "convergence checks. Run `scout install --force` on that machine directly.",
+      + "convergence checks. Run `scout update --force` or `scout app install --force` on that machine directly.",
     );
   }
   // A candidate is served only when named in full, and only to this machine:
@@ -601,7 +663,7 @@ export async function runUpdateCommand(
     throw new ScoutCliError(
       "could not determine the published release to update to. A named update installs a "
       + "published artifact only, so a release that is not on the feed yet cannot be targeted "
-      + "here — install it per machine with `scout install --candidate <dir> --dmg <file>`.",
+      + "here — install it per machine with `scout app install legacy --candidate <dir> --dmg <file>`.",
     );
   }
   const probe = dependencies.probe

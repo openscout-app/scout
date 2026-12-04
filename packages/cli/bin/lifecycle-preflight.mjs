@@ -113,13 +113,21 @@ export function parseDrainTimeout(value) {
 
 export function renderAppCommandHelp() {
   return [
-    "scout app — OpenScout application lifecycle",
+    "scout app — install, update, and run the Scout desktop apps",
     "",
     "Usage:",
+    "  scout app install [desktop|legacy]  # install a signed app from the release (default: desktop)",
+    "  scout app update                    # update the apps that are already installed",
     "  scout app status",
     "  scout app stop",
     "  scout app start",
     "  scout app restart",
+    "",
+    "  `scout update` updates the CLI, the runtime, and the web app. The apps",
+    "  are separate: `scout app install` and `scout app update` manage them.",
+    "  Scout Desktop is the default app. Scout.app (legacy) is installed only",
+    "  when asked for, and updated only when it is already installed.",
+    "  `scout app install --help` lists the install and update options.",
     "",
     "Options:",
     "  --apps-only   Act only on the macOS app and its menu helper, leaving the",
@@ -145,6 +153,11 @@ export function renderAppCommandHelp() {
     "  launchd        -> scoutd -> base/probes -> pairing/broker/edge -> web",
     "  LaunchServices -> Scout  -> embedded ScoutMenu",
     "",
+    "  start and restart open Scout.app from this checkout's build, or an",
+    "  installed copy in /Applications or ~/Applications. A copy in Downloads,",
+    "  the Trash, a temporary folder, an install backup, or a read-only disk",
+    "  image is never launched, nor one older than this CLI.",
+    "",
     "Behavior:",
     "  Stop walks the tree leaf-first. The LaunchServices apps are signalled",
     "  individually (TERM, then KILL if they linger); the launchd tree comes down",
@@ -155,6 +168,8 @@ export function renderAppCommandHelp() {
     "  `scout up` / `scout down` manage local agents. This command manages the app.",
     "",
     "Examples:",
+    "  scout app install",
+    "  scout app update --check",
     "  scout app status",
     "  scout app restart",
     "  scout app restart --timeout 1h",
@@ -163,7 +178,18 @@ export function renderAppCommandHelp() {
   ].join("\n");
 }
 
+/** `scout app install|update` own their flags; only the verb is read here. */
+export const APP_INSTALL_ACTIONS = ["install", "update"];
+
 export function parseAppCommand(args) {
+  const verbIndex = args.findIndex((arg) => !arg.startsWith("-"));
+  if (verbIndex >= 0 && APP_INSTALL_ACTIONS.includes(args[verbIndex])) {
+    return {
+      action: args[verbIndex],
+      args: [...args.slice(0, verbIndex), ...args.slice(verbIndex + 1)],
+      json: args.includes("--json"),
+    };
+  }
   const json = args.includes("--json");
   const scope = args.includes("--apps-only") ? "apps" : "all";
   const now = args.includes("--now");
@@ -292,34 +318,40 @@ export function parseSetupCommandOptions(args, defaultCurrentDirectory) {
 }
 
 export const INSTALL_HELP = [
-  "scout install — download and install the Scout macOS app",
+  "scout app install — install or update the signed Scout desktop apps",
   "",
   "Usage:",
-  "  scout install                 # install or update to the latest signed release",
-  "  scout install --check         # report installed vs latest, install nothing",
-  "  scout install --version <tag> # install a specific release (e.g. v0.2.70)",
-  "  scout install --force         # reinstall even if already up to date",
-  "  scout install --no-restart    # do not relaunch Scout after installing",
-  "  scout install --all           # bring the CLI, runtime, app and web app to the release",
-  "  scout install --all --force   # also reinstall current parts and move held ones onto it",
+  "  scout app install                 # install or update Scout Desktop to the latest release",
+  "  scout app install legacy          # install or update Scout.app (the legacy Swift app)",
+  "  scout app install --check         # report installed vs latest, install nothing",
+  "  scout app install --version <tag> # install a specific release (e.g. v0.7.1)",
+  "  scout app install --force         # reinstall even if already up to date",
+  "  scout app install --no-restart    # do not relaunch the app after installing",
+  "  scout app install legacy --candidate <receipt.json> --dmg <file> # explicit local signed candidate",
+  "  scout app update [--check]        # update only the apps that are already installed",
   "  Aliases: -f = --force; --tag <tag> = --version <tag>",
-  "  scout install --candidate <receipt.json> --dmg <file> # explicit local signed candidate",
+  "",
+  "  `scout install` is an alias of `scout app install`.",
+  "  `scout install --all` brings the CLI, runtime, app and web app to the release.",
+  "  `scout install --all --force` also reinstalls current parts and moves held ones onto it.",
   "",
   "Behavior:",
-  "  Downloads the signed + notarized OpenScout.dmg from the GitHub release,",
-  "  verifies the published byte size and sha256 digest when GitHub provides one,",
-  "  then codesign and Gatekeeper-assess the DMG before mounting. Scout.app",
-  "  must match the pinned bundle id and Team ID, pass codesign --deep --strict,",
-  "  and pass Gatekeeper execute after staging. A running copy of the installed",
-  "  app and any stale ScoutMenu helpers from other checkouts are stopped first;",
-  "  replacement is staged and rolled back on failure.",
-  "  Quarantine attributes are not cleared.",
+  "  Downloads the signed + notarized DMG from the GitHub release",
+  "  (Scout-Desktop-<version>-arm64.dmg for Scout Desktop, OpenScout.dmg for",
+  "  Scout.app), verifies the published byte size and sha256 digest when GitHub",
+  "  provides one, then codesign and Gatekeeper-assess the DMG before mounting.",
+  "  The app must match its pinned bundle id and Team ID, pass codesign --deep",
+  "  --strict, and pass Gatekeeper execute after staging. A running copy of the",
+  "  installed app (and, for Scout.app, stale ScoutMenu helpers from other",
+  "  checkouts) is stopped first; replacement is staged and rolled back on",
+  "  failure. Quarantine attributes are not cleared.",
   "",
-  "  The app connects to the local service from @openscout/scout.",
-  "  Install with `bun add -g @openscout/scout`, or install everything with --all.",
+  "  The apps connect to the local service from @openscout/scout. Install it",
+  "  with `bun add -g @openscout/scout`; update it and the service with",
+  "  `scout update`.",
   "",
   "  --all installs, in order: the @openscout/scout package with bun, then the",
-  "  runtime service from that package, then Scout.app, then the full web app",
+  "  runtime service from that package, then the app, then the full web app",
   "  when one is installed. Each step after the package runs from the new",
   "  package. The service keeps its network and mesh settings. Restarting it",
   "  interrupts agent turns in flight.",
@@ -350,9 +382,13 @@ export function preflightLifecycle(argv, currentDirectory = process.cwd(), { run
   // Actual install parsing and execution stay with the install command handler.
   if (command === "install" && (input.helpRequested || args.some(arg => ["help", "--help", "-h"].includes(arg)))) return INSTALL_HELP;
   if (!["setup", "up", "app"].includes(command)) return null;
+  const appInstallVerb = command === "app" && APP_INSTALL_ACTIONS.includes(args.find((arg) => !arg.startsWith("-")));
+  if (appInstallVerb && (input.helpRequested || args.some(arg => ["help", "--help", "-h"].includes(arg)))) return INSTALL_HELP;
   if (input.helpRequested || args.includes("--help") || args.includes("-h") || (command === "app" && args.includes("help"))) {
     return command === "app" ? renderAppCommandHelp() : command === "up" ? UP_HELP : SETUP_HELP;
   }
+  // Install and update flags are validated by their handler.
+  if (appInstallVerb) return null;
   if (command === "app") parseAppCommand(args);
   else if (command === "up") parseUpCommandOptions(args);
   else parseSetupCommandOptions(args, currentDirectory);
