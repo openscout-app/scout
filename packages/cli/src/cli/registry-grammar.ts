@@ -146,6 +146,7 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
   "install": node("-f --all --candidate= --check --dmg= --force --no-restart --tag= --version=", { "desktop": node(), "legacy": node() }),
   "uninstall": node("-y --delete-data --dry-run --yes"),
   "update": node("--check --dry-run --force --version="),
+  "prompt": node("-m --cwd= --harness= --model= --read --system= --timeout="),
   "settings": node("--dry-run", { "list": node(), "get": node(), "set": node(), "unset": node(), "apply": node() }),
   "config": node("--empty --extend", { "show": node(), "list": node(), "get": node(), "set": node(), "agent-names": node("", { "show": node(), "init": node() }) }),
   "machines": node("", { "scan": node(), "show": node(), "name": node(), "note": node(), "pin": node(), "unpin": node(), "forget": node() }),

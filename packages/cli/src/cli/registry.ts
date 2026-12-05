@@ -35,6 +35,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "computer", summary: "Inspect and drive native macOS windows and apps via Scout Computer" },
   { name: "wm", summary: "Place, tile, map and undo windows on this host" },
   { name: "runtimes", summary: "Show harness catalog and readiness" },
+  { name: "prompt", summary: "Ask Claude or Codex one question and print the answer (also scout -p)" },
   { name: "providers", summary: "Show provider usage quota windows" },
   { name: "crew", summary: "Manage crew role bindings, presets, and live reachability" },
   { name: "role", summary: "Assign roles (orchestrator) and read/write mission logs" },

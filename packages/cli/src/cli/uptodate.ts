@@ -14,6 +14,8 @@ export function shouldEnsureBrokerUptodateForCommand(command: string | null, arg
   // download commands only restart the web server, never the broker. Signing
   // in only talks to the download host.
   if (command === "web" || command === "auth") return false;
+  // A one-shot prompt runs a harness CLI directly; it only reads quota gauges.
+  if (command === "prompt") return false;
   // Editing personal files, reading catalogs and previewing a run never dispatch work.
   if (command === "skills" || (command === "run" && args.includes("--dry-run"))) return false;
   // Settings, home layout, and local scope commands operate on local files/caches and must never restart the broker.

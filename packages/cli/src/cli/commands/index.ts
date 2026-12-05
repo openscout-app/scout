@@ -71,6 +71,7 @@ export type ScoutCommandName =
   | "observers"
   | "pair"
   | "ps"
+  | "prompt"
   | "providers"
   | "restart"
   | "role"
@@ -223,6 +224,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./pair.ts")).runPairCommand;
     case "ps":
       return (await import("./ps.ts")).runPsCommand;
+    case "prompt":
+      return (await import("./prompt.ts")).runPromptCommand;
     case "providers":
       return (await import("./providers.ts")).runProvidersCommand;
     case "restart":
