@@ -78,6 +78,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "show", summary: "Show a screenshot, recording, or finished file on the project canvas" },
   { name: "post", summary: "Post a short update, with an optional file or links, to the operator's Feed" },
   { name: "desk", summary: "Publish callouts and loose ends or run local routines for the Desk" },
+  { name: "scope", summary: "Validate composable scope cuts, sync local GitHub mirror, and materialize Eve role views" },
   { name: "workspace", summary: "Manage the zero-authority workspace suggestion box (allowlist, status, doctor, steer)" },
   {
     name: "observer",
@@ -124,7 +125,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "app", summary: "Install, update, start, stop, restart, or inspect the Scout desktop apps" },
   { name: "menu", summary: "Launch the OpenScout macOS menu bar app" },
   { name: "install", summary: "Alias of `scout app install`; every part of Scout with --all" },
-  { name: "update", summary: "Update the CLI, runtime and web app on this machine" },
+  { name: "update", summary: "Update the Scout npm package and runtime on this machine" },
   { name: "uninstall", summary: "Remove Scout from this machine; keeps collected data unless --delete-data" },
   { name: "settings", summary: "List, read and change Scout settings through one checked, logged entry point" },
   { name: "config", summary: "View or set user config (name, handle, agent name pool, etc.)" },
