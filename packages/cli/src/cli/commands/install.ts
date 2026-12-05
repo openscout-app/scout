@@ -1070,14 +1070,6 @@ async function loadRelease(
     : await fetchRelease(options.version, deps);
 }
 
-/** The published release version, x.y.z, for `--version` or the latest. */
-export async function resolvePublishedReleaseVersion(
-  version: string | null,
-  dependencies: ScoutInstallDependencies = {},
-): Promise<string> {
-  return normalizeReleaseVersion((await fetchRelease(version, resolveInstallDependencies(dependencies))).tag_name);
-}
-
 /** Install one app from a release, verified, staged and rolled back on failure. */
 async function installAppFromRelease(
   context: ScoutCommandContext,
@@ -1306,14 +1298,6 @@ export function findInstalledApps(dependencies: ScoutInstallDependencies = {}): 
     });
   }
   return found;
-}
-
-/** One line naming installed apps behind `target`, or null when none is. */
-export function describeAppsBehind(installed: readonly ScoutInstalledApp[], target: string): string | null {
-  const behind = installed.filter((entry) => entry.version !== target);
-  if (behind.length === 0) return null;
-  const names = behind.map((entry) => `${entry.label} ${entry.version ?? "(unreadable version)"}`).join(", ");
-  return `${names} ${behind.length === 1 ? "is" : "are"} not on ${target}: run \`scout app update\`.`;
 }
 
 export type ScoutAppUpdateResult = {
