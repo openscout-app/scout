@@ -105,6 +105,13 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
     "loose-end": node("--clear --key= --project= --session= --source= --subtitle= --url="),
     "routines": node("--dir= --run="),
   }),
+  "scope": node("", {
+    "validate": node("--json"),
+    "taxonomy": node("--json"),
+    "match": node("--json --limit= --workspace="),
+    "sync-github": node("--json --limit= --workspace="),
+    "materialize": node("--force --json --preview --workspace="),
+  }),
   "post": node("--file= --link= --milestone --text-file="),
   "workspace": node("--account= --allow= --disable --enable --engine= --file= --jev --labels= --lane= --limit= --no-jev --note= --spaces= --status= --version=", { "init": node(), "doctor": node(), "status": node(), "list": node(), "ls": node(), "ingest": node(), "copy": node(), "steer": node(), "dismiss": node() }),
   "memory": node("--body= --dir= --include-superseded --limit= --max-bytes= --pinned --scope= --source= --tags= --title= --trust= --ttl-hours=", { "put": node(), "search": node(), "list": node(), "get": node(), "supersede": node(), "forget": node(), "hot-block": node(), "sync": node() }),
