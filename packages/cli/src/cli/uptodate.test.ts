@@ -31,6 +31,7 @@ describe("CLI broker update check", () => {
     expect(shouldEnsureBrokerUptodateForCommand("home", ["migrate"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("home", ["status"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("web", ["install"])).toBe(false);
+    expect(shouldEnsureBrokerUptodateForCommand("prompt", ["hello"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("report")).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("feedback")).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("ask")).toBe(true);
