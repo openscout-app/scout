@@ -35,6 +35,7 @@ import { ASSISTANT_CLAIM_HEADER } from "./broker-assistant-claims.js";
 import { handleAttachmentRoute, executeHostAttachmentRead, ATTACHMENT_READ_PATH, type AttachmentHttpDeps } from "./broker-attachments-http.js";
 import { createSessionMaterialsRead } from "./broker-session-materials-read.js";
 import { createSessionBriefRead, createSessionRadarRead, type SessionBriefReadDeps } from "./broker-session-brief-read.js";
+import { createBrokerRoleStageRoutes } from "./broker-role-stage-routes.js";
 import { readObservedSessions, type ObservedSessionReadDeps } from "./broker-observed-sessions-read.js";
 import { productionHandoffReadiness } from "./supervision-handoff/contracts.js";
 import { MeshFeedback, MeshFeedbackError } from "./mesh-feedback.js";
@@ -724,6 +725,12 @@ export function createBrokerHttpRouter(
   };
   const readSessionBrief = createSessionBriefRead(sessionBriefDeps);
   const readSessionRadar = createSessionRadarRead(sessionBriefDeps);
+  const roleStageRoutes = createBrokerRoleStageRoutes({
+    readRadar: async () => {
+      const res = await readSessionRadar(new URL("http://local/v1/observed-sessions/radar?limit=100"));
+      return res.status === 200 ? (res.body as import("@openscout/protocol").ObservedSessionRadar) : null;
+    },
+  });
 
   const currentAttributionSnapshot = () => deps.attributionSnapshot?.() ?? runtime.snapshot() as RuntimeSnapshot;
   const routeRequest = async function(request: RuntimeHttpRequestLike, response: RuntimeHttpResponseLike): Promise<void> {
@@ -2693,6 +2700,73 @@ export function createBrokerHttpRouter(
       limit: parseLimit(url),
       recordId: url.searchParams.get("recordId") ?? undefined,
     }));
+    return;
+  }
+
+  // ── Scoped Eve roles & materialized views (local-only in v1) ──
+  const isStrictLocalRoleRequest =
+    request.transportContext?.transport !== "remote" &&
+    !request.transportContext?.guest &&
+    !request.transportContext?.peer &&
+    !request.transportContext?.scoped &&
+    !request.headers?.["x-openscout-forwarded-node-id"];
+
+  if (method === "GET" && url.pathname === "/v1/scopes/match") {
+    if (!isStrictLocalRoleRequest) {
+      json(response, 403, { error: "forbidden" });
+      return;
+    }
+    const result = await roleStageRoutes.matchScopeQuery(url);
+    json(response, result.status, result.body);
+    return;
+  }
+
+  const roleStageMatch = method === "GET"
+    ? url.pathname.match(/^\/v1\/roles\/([^/]+)\/stage$/)
+    : null;
+  if (roleStageMatch) {
+    if (!isStrictLocalRoleRequest) {
+      json(response, 403, { error: "forbidden" });
+      return;
+    }
+    const slug = decodeURIComponent(roleStageMatch[1]!);
+    const result = await roleStageRoutes.getRoleStage(slug, url);
+    json(response, result.status, result.body);
+    return;
+  }
+
+  const roleMaterializeMatch = method === "POST"
+    ? url.pathname.match(/^\/v1\/roles\/([^/]+)\/materialize$/)
+    : null;
+  if (roleMaterializeMatch) {
+    if (!isStrictLocalRoleRequest || request.headers?.origin) {
+      json(response, 403, { error: "forbidden" });
+      return;
+    }
+    const slug = decodeURIComponent(roleMaterializeMatch[1]!);
+    const body = await readRequestBody<{ force?: boolean; workspaceId?: string; viewerId?: string }>(request).catch(() => ({}));
+    const result = await roleStageRoutes.materializeRole(slug, body);
+    json(response, result.status, result.body);
+    return;
+  }
+
+  const roleSeenMatch = method === "POST"
+    ? url.pathname.match(/^\/v1\/roles\/([^/]+)\/seen$/)
+    : null;
+  if (roleSeenMatch) {
+    if (!isStrictLocalRoleRequest || request.headers?.origin) {
+      json(response, 403, { error: "forbidden" });
+      return;
+    }
+    const slug = decodeURIComponent(roleSeenMatch[1]!);
+    const body = await readRequestBody<{
+      workspaceId?: string;
+      viewerId?: string;
+      generation?: number;
+      seenItems?: Record<string, { kind: string; fingerprint: string }>;
+    }>(request).catch(() => ({}));
+    const result = await roleStageRoutes.markRoleSeen(slug, body);
+    json(response, result.status, result.body);
     return;
   }
 
