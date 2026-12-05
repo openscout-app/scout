@@ -26,7 +26,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 
-import { classifyScoutBridge } from "./machine-update.ts";
+import { classifyScoutBridgeCommand } from "@openscout/runtime/routing";
 
 export type ProcessRecord = {
   pid: number;
@@ -422,8 +422,8 @@ export function classifyProcesses(
     }
     // The suite's own mesh bridge, supervised by scout-base. Harness-held and
     // legacy launchd bridges are not descendants of our service roots; they
-    // stay out of the tree (machine-update reports them as unmanaged).
-    if (classifyScoutBridge(record.args) === "mesh") {
+    // stay out of the tree (they are reported as unmanaged).
+    if (classifyScoutBridgeCommand(record.args) === "mesh") {
       if (supervisedIsOurs(record)) push(record, "bridge", true);
       continue;
     }
