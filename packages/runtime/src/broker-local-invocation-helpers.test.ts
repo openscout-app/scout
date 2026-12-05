@@ -34,6 +34,8 @@ import {
   staleLocalEndpointReason,
   staleWorkingFlightReason,
   shouldNotifyInvocationRequester,
+  plainDeadFlightReason,
+  staleWorkingFlightFailure,
 } from "./broker-local-invocation-helpers.js";
 import { runtimeSessionHandleForEndpoint } from "./runtime-session-handle.js";
 
@@ -535,6 +537,41 @@ describe("broker local invocation helpers", () => {
     }
     // A tmux worker keeps running across the restart and can still reply.
     expect(reasonFor("tmux")).toBeNull();
+  });
+
+  test("a dead flight reads as what happened to the agent, not as endpoint internals", () => {
+    const working = testFlight({
+      id: "working",
+      invocationId: "invocation-1",
+      targetAgentId: "agent-1",
+      state: "running",
+      startedAt: 900,
+      metadata: { dispatchAck: { endpointId: "replayed" } },
+    });
+    const snapshot = createInMemoryControlRuntime({
+      agents: { "agent-1": testAgent() },
+      endpoints: {
+        replayed: testEndpoint({
+          id: "replayed",
+          transport: "codex_app_server",
+          state: "active",
+          metadata: { lastInvocationId: "invocation-1", lastStartedAt: 1_000 },
+        }),
+      },
+      flights: { working },
+    }, { localNodeId: "node-1" }).snapshot();
+    const failure = staleWorkingFlightFailure(snapshot, working, { isInvocationActive: () => false });
+    expect(failure?.why).toBe("runtime_restart");
+    // The technical detail is kept for the record and the logs.
+    expect(failure?.detail).toContain("without a live broker task");
+    const plain = plainDeadFlightReason(failure!, "Reviewer");
+    expect(plain).toBe("Scout's runtime restarted mid-run and ended Reviewer's session. This wasn't Reviewer's failure: send the ask again to retry.");
+    expect(plain).not.toMatch(/endpoint|invocation|broker/);
+
+    expect(plainDeadFlightReason({ cause: "session_gone", detail: "x" }, "Reviewer")).toBe("Reviewer's session ended before it replied.");
+    expect(plainDeadFlightReason({ cause: "session_gone", why: "never_online", detail: "x" }, "Reviewer")).toBe("Reviewer never came online to take this ask.");
+    expect(plainDeadFlightReason({ cause: "no_progress", why: "turn_ended_silent", detail: "x" }, "Reviewer")).toBe("Reviewer ended its turn without replying, then went quiet.");
+    expect(plainDeadFlightReason({ cause: "agent_retired", detail: "x" }, " ")).toBe("The agent was retired or replaced before it replied.");
   });
 
   test("a delivery into an open session is not reconciled by its endpoint going offline", () => {
