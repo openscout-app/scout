@@ -145,6 +145,116 @@ synchronous in the owning process so pending appends cannot race a rename.
 The tmux pipe is self-contained and works in packaged server bundles
 under Bun and Node ESM. Inactive historical logs are not swept retroactively.
 
+## Supervised service log rotation
+
+`rotateLogFileIfNeeded` and `rotateLogsInDirectory`
+(`packages/runtime/src/log-rotation.ts`) bound service log files to **20 MiB**
+per active file and retain at most **3** gzip-compressed archives (`.1.gz`
+through `.3.gz`).
+
+- `BrokerWebControlService` rotates `logs/web/supervised-web.log` with
+  `copyTruncate: false` (gzip, then unlink) before spawning a web server
+  process.
+- `BrokerStorageMaintenance.compact()` rotates live `.log` files in `logs/web`
+  and `logs/scoutbot` with `copyTruncate: true`. Copy-and-truncate writes the
+  gzipped archive and truncates the active file to 0 bytes in place so a
+  running child holding an `O_APPEND` file descriptor continues writing at
+  offset 0 without a restart.
+
+## Endpoint prompts and SQLite freelist
+
+- **Endpoint prompt compaction:** `compactEndpointForEvent`
+  (`packages/runtime/src/broker.ts`) strips `metadata.systemPrompt` and
+  `metadata.roleConfig.systemPrompt` values larger than **512 UTF-8 bytes**
+  from emitted `agent.endpoint.upserted` events and replaces each with
+  `systemPromptSha256` (16-character SHA-256 hex prefix) and
+  `systemPromptBytes`. The live registry and `agent_endpoints` table retain
+  the full prompt.
+- **Incremental SQLite freelist reclamation:** New control-plane databases
+  enable `PRAGMA auto_vacuum = INCREMENTAL` before creating their first table
+  (`packages/runtime/src/control-plane-migrations.ts`). During each
+  `BrokerStorageMaintenance.compact()` turn, `LazyControlPlaneStore.reclaimFreelistIfOpen({ maxPages: 512 })`
+  returns immediately if the store is closed, and otherwise calls
+  `SQLiteControlPlaneStore.reclaimFreelist({ maxPages: 512 })` to run
+  `PRAGMA incremental_vacuum(512)` and `PRAGMA wal_checkpoint(PASSIVE)` when
+  `auto_vacuum` is incremental (`2`) and `freelist_count` is nonzero. Existing
+  databases created with `auto_vacuum = 0` remain untouched until an offline
+  `VACUUM` enables incremental mode.
+
+## macOS Spotlight and Time Machine hygiene
+
+On macOS, `applyScoutStorageHygiene` (`packages/runtime/src/macos-storage-hygiene.ts`)
+runs asynchronously after broker startup and protects existing Scout churn
+directories without requiring `sudo`:
+
+- `runtime`
+- `runtime/codex-background-home` and `runtime/codex-background-home.noindex`
+- `logs`
+- `control-plane/history`
+- `trace-archives.noindex`
+
+Missing directories are skipped until they exist and hygiene runs again. For
+each existing directory, Scout runs `tmutil addexclusion` to keep future Time
+Machine backups and local snapshots from including that path (blocks already
+pinned in existing local snapshots are not dropped retroactively), and writes
+a `.metadata_never_index` marker. Because modern macOS Spotlight (`mds_stores`)
+does not reliably honor `.metadata_never_index` inside non-root subdirectories,
+Scout stores new cold trace archives under `trace-archives.noindex` and
+recognizes `codex-background-home.noindex` alongside `codex-background-home`
+in `local-agents.ts` and `tail/codex-source.ts`. Run `scout traces protect` to
+apply exclusions immediately and inspect Spotlight and Time Machine status.
+
+## Harness trace rotation and cold backends
+
+Scout spawns background Codex flights (`placement: "background"`) with
+`CODEX_HOME` pointed at `<supportDirectory>/runtime/codex-background-home`
+(`~/Library/Application Support/OpenScout/runtime/codex-background-home` by
+default on macOS) so automated flights stay separate from `~/.codex`.
+Foreground and pre-existing user threads continue to use `~/.codex`.
+
+`scout traces` (`packages/cli/src/cli/commands/traces.ts` and
+`packages/runtime/src/trace-rotation/`) rotates idle `.jsonl` transcripts for
+`codex-background` by default, and for user `~/.codex` and `~/.claude` stores
+only when opted in (`--include-user-harnesses` or `--harness`).
+
+Each rotation run follows five steps:
+
+1. Discover `.jsonl` files and skip any file held open by a process (`lsof`)
+   or modified more recently than `--older-than` (default `14d`).
+2. Build a deterministic, model-free Markdown digest (`digest.ts`) containing
+   conversation turns, working directory, GitHub PR links, and git commit
+   lines.
+3. Redact common secrets (`redact.ts`: GitHub tokens, OpenAI, Anthropic, AWS,
+   Google, and Slack keys, Bearer authorization headers, and PEM private keys)
+   from both the digest and the raw JSONL before writing or uploading.
+4. Gzip the redacted JSONL, compute its SHA-256 digest, write the digest and
+   compressed blob through the selected `TraceArchiveBackend`, and store a
+   local receipt in `<archiveRoot>/receipts/<id>.json`.
+5. Remove each local raw `.jsonl` file only when `--evict` is set, `--dry-run`
+   is false, and both `putBlob` and the local receipt write succeed. For the
+   `github` backend, `finalize()` commits and pushes staged digests after the
+   batch finishes.
+
+Three backends implement `TraceArchiveBackend`
+(`packages/runtime/src/trace-rotation/backends.ts`); the CLI `--backend` flag
+accepts `local` and `github`:
+
+| Backend | Digests | Cold `.jsonl.gz` blobs |
+| --- | --- | --- |
+| `local` | `<archiveRoot>/digests/<host>/<harness>/<YYYY-MM>/<date>-<id>.md` + `<archiveRoot>/digests/index.jsonl` | `<archiveRoot>/blobs/<host>/<harness>/<YYYY-MM>/<id>.jsonl.gz` with SHA-256 readback verification and optional byte cap |
+| `github` | Committed and pushed to a private GitHub repo (`--repo <owner/repo>`) | One GitHub Release asset per trace (`<harness>-<id>.jsonl.gz`) on monthly per-host tag `traces-<host>-<YYYY-MM>`, keeping raw traces out of Git history and GitHub's 100 MB file limit |
+| `object-http` | Programmatic blob-only backend (no `putDigest`) | Presigned HTTP `PUT`/`GET` for S3, R2, or GCS object storage |
+
+Common commands:
+
+```sh
+scout traces status
+scout traces rotate --dry-run --older-than 14d
+scout traces rotate --backend github --repo <owner/repo> --older-than 14d --evict
+scout traces protect
+scout traces fetch <trace-id> --out restored.jsonl
+```
+
 ## Control events reference their record
 
 Most control events announce the record their command just journaled:
