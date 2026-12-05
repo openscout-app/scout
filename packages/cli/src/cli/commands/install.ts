@@ -496,6 +496,8 @@ async function fetchRelease(
   version: string | null,
   deps: ResolvedInstallDependencies,
 ): Promise<GithubRelease> {
+  // Release tags carry a `v`; accept a bare version too (0.7.1 → v0.7.1).
+  if (version && /^\d/.test(version)) version = `v${version}`;
   const base = `https://api.github.com/repos/${OPENSCOUT_RELEASE_OWNER}/${OPENSCOUT_RELEASE_REPOSITORY}/releases`;
   const apiUrl = version ? `${base}/tags/${encodeURIComponent(version)}` : `${base}/latest`;
 
