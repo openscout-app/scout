@@ -4,6 +4,16 @@ import { dirname, join } from "node:path";
 
 import { Database } from "bun:sqlite";
 
+import {
+  DEFAULT_SCOPE_TAXONOMY,
+  canonicalizeFacets,
+  matchScope,
+  normalizeRepoFacet,
+  normalizeSlugSegment,
+  parseScope,
+  type ScopeTaxonomy,
+} from "@openscout/protocol";
+
 import { resolveOpenScoutHomeForEnv } from "../support-paths.js";
 
 /**
@@ -22,10 +32,14 @@ export const MEMORY_HOT_BLOCK_DEFAULT_BYTES = { operator: 1536, project: 3072, r
 
 export type MemoryEntry = {
   id: string;
+  workspaceId: string;
+  ownerId: string;
   scope: MemoryScope;
   title: string;
   body: string;
   tags: string[];
+  /** System-validated dotted taxonomy facets (e.g. ["platform.ios", "lang.typescript"]). */
+  facets: string[];
   pinned: boolean;
   trust: MemoryTrust;
   sourceRef: string | null;
@@ -39,9 +53,14 @@ export type MemoryEntry = {
 
 export type MemoryPutInput = {
   scope: string;
+  workspaceId?: string;
+  ownerId?: string;
+  idempotencyKey?: string | null;
   title: string;
   body: string;
   tags?: string[];
+  facets?: string[];
+  taxonomy?: ScopeTaxonomy;
   pinned?: boolean;
   trust?: MemoryTrust;
   sourceRef?: string | null;
@@ -54,6 +73,9 @@ export type MemorySupersedeInput = {
   body: string;
   /** Defaults to the superseded entry's tags. */
   tags?: string[];
+  /** Defaults to the superseded entry's facets. */
+  facets?: string[];
+  taxonomy?: ScopeTaxonomy;
   /** Defaults to the superseded entry's pin. */
   pinned?: boolean;
   trust?: MemoryTrust;
@@ -63,8 +85,20 @@ export type MemorySupersedeInput = {
 };
 
 export type MemoryListOptions = {
+  workspaceId?: string;
   scope?: string;
   scopes?: string[];
+  pinned?: boolean;
+  includeSuperseded?: boolean;
+  includeExpired?: boolean;
+  limit?: number;
+};
+
+export type MemoryScopeQueryOptions = {
+  scopeExpr: string;
+  roleSlug?: string;
+  workspaceId?: string;
+  taxonomy?: ScopeTaxonomy;
   pinned?: boolean;
   includeSuperseded?: boolean;
   includeExpired?: boolean;
@@ -77,6 +111,7 @@ export type MemorySearchHit = MemoryEntry & { rank: number };
 
 export type MemoryHotBlockOptions = {
   scopes: string[];
+  workspaceId?: string;
   /** Total UTF-8 byte cap for the block. Defaults to the sum of each scope's default budget. */
   maxBytes?: number;
 };
@@ -179,6 +214,58 @@ function validateTags(tags: unknown): string[] {
   return out;
 }
 
+function validateFacets(facets: unknown, taxonomy: ScopeTaxonomy = DEFAULT_SCOPE_TAXONOMY): string[] {
+  if (facets === undefined) return [];
+  if (!Array.isArray(facets)) {
+    throw new MemoryValidationError("invalid_facets", "memory facets must be an array of strings.");
+  }
+  const strings: string[] = [];
+  for (const raw of facets) {
+    if (typeof raw !== "string") {
+      throw new MemoryValidationError("invalid_facets", "memory facets must be strings.");
+    }
+    const trimmed = raw.trim();
+    if (trimmed) strings.push(trimmed);
+  }
+  if (strings.length > MAX_TAGS) {
+    throw new MemoryValidationError("invalid_facets", `memory entries take at most ${MAX_TAGS} facets.`);
+  }
+  const res = canonicalizeFacets(strings, taxonomy);
+  if (res.errors.length > 0) {
+    const first = res.errors[0]!;
+    const hint = first.suggestion ? ` Did you mean "${first.suggestion}"?` : "";
+    throw new MemoryValidationError("invalid_facets", `${first.error}${hint}`);
+  }
+  return res.facets;
+}
+
+const IDENTITY_TOKEN = /^[a-z0-9][a-z0-9._:@-]{0,127}$/;
+
+function validateIdToken(field: string, value: string | undefined, fallback: string): string {
+  const trimmed = value?.trim();
+  if (!trimmed) return fallback;
+  if (!IDENTITY_TOKEN.test(trimmed.toLowerCase())) {
+    throw new MemoryValidationError(
+      `invalid_${field}`,
+      `${field} must be lowercase letters, digits, ".", "_", ":", "@" or "-".`,
+    );
+  }
+  return trimmed.toLowerCase();
+}
+
+export function effectiveMemoryFacets(entry: Pick<MemoryEntry, "scope" | "facets">): string[] {
+  const set = new Set<string>(entry.facets);
+  if (entry.scope.startsWith("role:")) {
+    const slug = normalizeSlugSegment(entry.scope.slice("role:".length));
+    if (slug) set.add(`agent.${slug}`);
+  } else if (entry.scope.startsWith("project:")) {
+    const repoFacet = normalizeRepoFacet(entry.scope.slice("project:".length));
+    if (repoFacet) set.add(repoFacet);
+  }
+  set.add("kind.memory");
+  return Array.from(set).sort();
+}
+
 function validateEpoch(field: string, value: unknown): number | null {
   if (value === undefined || value === null) return null;
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
@@ -198,10 +285,13 @@ export function memoryFtsQuery(query: string): string {
 
 type EntryRow = {
   id: string;
+  workspace_id?: string | null;
+  owner_id?: string | null;
   scope: string;
   title: string;
   body: string;
   tags: string;
+  facets?: string | null;
   pinned: number;
   trust: string;
   source_ref: string | null;
@@ -214,20 +304,27 @@ type EntryRow = {
   rank?: number;
 };
 
-function rowToEntry(row: EntryRow): MemoryEntry {
-  let tags: string[] = [];
+function parseStringArrayJson(raw: string | null | undefined): string[] {
+  if (!raw) return [];
   try {
-    const parsed = JSON.parse(row.tags);
-    if (Array.isArray(parsed)) tags = parsed.filter((tag): tag is string => typeof tag === "string");
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parsed.filter((item): item is string => typeof item === "string");
   } catch {
-    tags = [];
+    return [];
   }
+  return [];
+}
+
+function rowToEntry(row: EntryRow): MemoryEntry {
   return {
     id: row.id,
+    workspaceId: row.workspace_id || "default",
+    ownerId: row.owner_id || "operator",
     scope: row.scope as MemoryScope,
     title: row.title,
     body: row.body,
-    tags,
+    tags: parseStringArrayJson(row.tags),
+    facets: parseStringArrayJson(row.facets),
     pinned: row.pinned === 1,
     trust: row.trust as MemoryTrust,
     sourceRef: row.source_ref,
@@ -243,10 +340,14 @@ function rowToEntry(row: EntryRow): MemoryEntry {
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS memory_entries (
   id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL DEFAULT 'default',
+  owner_id TEXT NOT NULL DEFAULT 'operator',
+  idempotency_key TEXT,
   scope TEXT NOT NULL,
   title TEXT NOT NULL,
   body TEXT NOT NULL,
   tags TEXT NOT NULL DEFAULT '[]',
+  facets TEXT NOT NULL DEFAULT '[]',
   pinned INTEGER NOT NULL DEFAULT 0,
   trust TEXT NOT NULL DEFAULT 'explicit' CHECK (trust IN ('explicit', 'receipt', 'inferred')),
   source_ref TEXT,
@@ -258,6 +359,9 @@ CREATE TABLE IF NOT EXISTS memory_entries (
   forgotten_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS memory_entries_scope_idx ON memory_entries (scope, pinned DESC, updated_at DESC);
+CREATE INDEX IF NOT EXISTS memory_entries_workspace_idx ON memory_entries (workspace_id, pinned DESC, updated_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS memory_entries_idempotency_idx
+  ON memory_entries (workspace_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_entries_fts USING fts5(
   entry_id UNINDEXED,
   title,
@@ -268,7 +372,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memory_entries_fts USING fts5(
 );
 `;
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 3;
 
 type SqliteDatabase = Database & {
   transaction<TArgs extends unknown[], TResult>(callback: (...args: TArgs) => TResult): (...args: TArgs) => TResult;
@@ -300,7 +404,31 @@ export class MemoryStore {
     }
     if (version === SCHEMA_VERSION) return;
     this.db.transaction(() => {
-      this.db.exec(SCHEMA);
+      if (version === 0) {
+        this.db.exec(SCHEMA);
+      } else {
+        const cols = new Set(
+          (this.db.query("PRAGMA table_info(memory_entries)").all() as Array<{ name: string }>).map((c) => c.name),
+        );
+        if (!cols.has("workspace_id")) {
+          this.db.exec("ALTER TABLE memory_entries ADD COLUMN workspace_id TEXT NOT NULL DEFAULT 'default'");
+        }
+        if (!cols.has("owner_id")) {
+          this.db.exec("ALTER TABLE memory_entries ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'operator'");
+        }
+        if (!cols.has("facets")) {
+          this.db.exec("ALTER TABLE memory_entries ADD COLUMN facets TEXT NOT NULL DEFAULT '[]'");
+        }
+        if (!cols.has("idempotency_key")) {
+          this.db.exec("ALTER TABLE memory_entries ADD COLUMN idempotency_key TEXT");
+        }
+        this.db.exec(
+          "CREATE INDEX IF NOT EXISTS memory_entries_workspace_idx ON memory_entries (workspace_id, pinned DESC, updated_at DESC)",
+        );
+        this.db.exec(
+          "CREATE UNIQUE INDEX IF NOT EXISTS memory_entries_idempotency_idx ON memory_entries (workspace_id, idempotency_key) WHERE idempotency_key IS NOT NULL",
+        );
+      }
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     })();
   }
@@ -311,32 +439,59 @@ export class MemoryStore {
 
   private indexFts(entry: MemoryEntry): void {
     this.db.query("DELETE FROM memory_entries_fts WHERE entry_id = ?").run(entry.id);
+    const searchableTags = [...entry.tags, ...entry.facets].join(" ");
     this.db
       .query("INSERT INTO memory_entries_fts (entry_id, title, body, tags, scope) VALUES (?, ?, ?, ?, ?)")
-      .run(entry.id, entry.title, entry.body, entry.tags.join(" "), entry.scope);
+      .run(entry.id, entry.title, entry.body, searchableTags, entry.scope);
   }
 
-  private insert(entry: MemoryEntry): void {
+  private insert(entry: MemoryEntry, idempotencyKey: string | null = null): void {
     this.db
       .query(`INSERT INTO memory_entries
-        (id, scope, title, body, tags, pinned, trust, source_ref, verified_at, created_at, updated_at, ttl_at, superseded_by, forgotten_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        (id, workspace_id, owner_id, idempotency_key, scope, title, body, tags, facets, pinned, trust, source_ref, verified_at, created_at, updated_at, ttl_at, superseded_by, forgotten_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(
-        entry.id, entry.scope, entry.title, entry.body, JSON.stringify(entry.tags), entry.pinned ? 1 : 0,
-        entry.trust, entry.sourceRef, entry.verifiedAt, entry.createdAt, entry.updatedAt, entry.ttlAt,
-        entry.supersededBy, entry.forgottenAt,
+        entry.id,
+        entry.workspaceId,
+        entry.ownerId,
+        idempotencyKey,
+        entry.scope,
+        entry.title,
+        entry.body,
+        JSON.stringify(entry.tags),
+        JSON.stringify(entry.facets),
+        entry.pinned ? 1 : 0,
+        entry.trust,
+        entry.sourceRef,
+        entry.verifiedAt,
+        entry.createdAt,
+        entry.updatedAt,
+        entry.ttlAt,
+        entry.supersededBy,
+        entry.forgottenAt,
       );
     this.indexFts(entry);
   }
 
   put(input: MemoryPutInput): MemoryEntry {
+    const workspaceId = validateIdToken("workspaceId", input.workspaceId, "default");
+    const idempotencyKey = input.idempotencyKey?.trim() || null;
+    if (idempotencyKey) {
+      const existing = this.db
+        .query("SELECT * FROM memory_entries WHERE workspace_id = ? AND idempotency_key = ? LIMIT 1")
+        .get(workspaceId, idempotencyKey) as EntryRow | null;
+      if (existing) return rowToEntry(existing);
+    }
     const now = this.now();
     const entry: MemoryEntry = {
       id: newMemoryId(now),
+      workspaceId,
+      ownerId: validateIdToken("ownerId", input.ownerId, "operator"),
       scope: parseMemoryScope(input.scope),
       title: validateText("title", input.title, MAX_TITLE_BYTES),
       body: validateText("body", input.body, MAX_BODY_BYTES),
       tags: validateTags(input.tags),
+      facets: validateFacets(input.facets, input.taxonomy),
       pinned: input.pinned === true,
       trust: validateTrust(input.trust),
       sourceRef: input.sourceRef?.trim() || null,
@@ -347,7 +502,7 @@ export class MemoryStore {
       supersededBy: null,
       forgottenAt: null,
     };
-    this.db.transaction(() => this.insert(entry))();
+    this.db.transaction(() => this.insert(entry, idempotencyKey))();
     return entry;
   }
 
@@ -359,6 +514,10 @@ export class MemoryStore {
   private filters(options: MemoryListOptions, alias = "e"): { where: string[]; params: (string | number)[] } {
     const where = [`${alias}.forgotten_at IS NULL`];
     const params: (string | number)[] = [];
+    if (options.workspaceId) {
+      where.push(`${alias}.workspace_id = ?`);
+      params.push(validateIdToken("workspaceId", options.workspaceId, "default"));
+    }
     const scopes = [
       ...(options.scope ? [options.scope] : []),
       ...(options.scopes ?? []),
@@ -385,6 +544,58 @@ export class MemoryStore {
          ORDER BY e.pinned DESC, e.updated_at DESC, e.id DESC LIMIT ?`,
       )
       .all(...params, limit) as EntryRow[]).map(rowToEntry);
+  }
+
+  /** Complete enumeration of active entries in a workspace without silent 500-row clipping. */
+  listAllActive(options: { workspaceId?: string } = {}): MemoryEntry[] {
+    const { where, params } = this.filters({ workspaceId: options.workspaceId ?? "default" });
+    return (this.db
+      .query(
+        `SELECT e.* FROM memory_entries e WHERE ${where.join(" AND ")}
+         ORDER BY e.pinned DESC, e.updated_at DESC, e.id DESC`,
+      )
+      .all(...params) as EntryRow[]).map(rowToEntry);
+  }
+
+  queryByScope(options: MemoryScopeQueryOptions): MemoryEntry[] {
+    const taxonomy = options.taxonomy ?? DEFAULT_SCOPE_TAXONOMY;
+    const parsed = parseScope(options.scopeExpr, taxonomy);
+    if (!parsed.ok) {
+      const first = parsed.errors[0]!;
+      const hint = first.suggestion ? ` Did you mean "${first.suggestion}"?` : "";
+      throw new MemoryValidationError("invalid_scope_expr", `${first.message}${hint}`);
+    }
+    const { where, params } = this.filters({
+      workspaceId: options.workspaceId,
+      pinned: options.pinned,
+      includeSuperseded: options.includeSuperseded,
+      includeExpired: options.includeExpired,
+    });
+    const roleScope = options.roleSlug ? `role:${options.roleSlug.trim().toLowerCase()}` : null;
+    const limit = clampLimit(options.limit, 500);
+    const matched: MemoryEntry[] = [];
+    const pageSize = 500;
+    let offset = 0;
+    while (matched.length < limit) {
+      const rows = this.db
+        .query(
+          `SELECT e.* FROM memory_entries e WHERE ${where.join(" AND ")}
+           ORDER BY e.pinned DESC, e.updated_at DESC, e.id DESC LIMIT ? OFFSET ?`,
+        )
+        .all(...params, pageSize, offset) as EntryRow[];
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        const entry = rowToEntry(row);
+        const directRole = roleScope !== null && entry.scope === roleScope;
+        if (directRole || matchScope(parsed.ast, effectiveMemoryFacets(entry), taxonomy)) {
+          matched.push(entry);
+          if (matched.length >= limit) break;
+        }
+      }
+      if (rows.length < pageSize) break;
+      offset += pageSize;
+    }
+    return matched;
   }
 
   search(query: string, options: MemorySearchOptions = {}): MemorySearchHit[] {
@@ -415,12 +626,16 @@ export class MemoryStore {
       const now = this.now();
       const entry: MemoryEntry = {
         id: newMemoryId(now),
+        workspaceId: old.workspaceId,
+        ownerId: old.ownerId,
         scope: old.scope,
         title: validateText("title", input.title, MAX_TITLE_BYTES),
         body: validateText("body", input.body, MAX_BODY_BYTES),
         tags: input.tags === undefined ? old.tags : validateTags(input.tags),
+        facets: input.facets === undefined ? old.facets : validateFacets(input.facets, input.taxonomy),
         pinned: input.pinned ?? old.pinned,
-        trust: validateTrust(input.trust),
+        // Preserve prior trust unless explicitly updated so inferred entries never silently promote to explicit.
+        trust: input.trust === undefined ? old.trust : validateTrust(input.trust),
         sourceRef: input.sourceRef?.trim() || null,
         verifiedAt: validateEpoch("verifiedAt", input.verifiedAt) ?? now,
         createdAt: now,
@@ -511,8 +726,9 @@ export class MemoryStore {
       return true;
     };
 
+    const workspaceId = validateIdToken("workspaceId", options.workspaceId, "default");
     for (const scope of scopes) {
-      const entries = this.list({ scope, limit: 200 });
+      const entries = this.list({ scope, workspaceId, limit: 200 });
       if (entries.length === 0) continue;
       // Without an explicit cap each scope keeps to its own default budget.
       const scopeCap = options.maxBytes === undefined ? used + defaultMemoryHotBlockBytes(scope) : maxBytes;
