@@ -857,12 +857,17 @@ function buildRelayUrl(baseUrl: string, roomId: string, bridgePublicKey?: string
   return url.toString();
 }
 
-function detectHandshakePattern(payload: string): "XX" | "IK" | null {
+export function detectHandshakePattern(payload: string): "XX" | "IK" | null {
   try {
-    const wire = JSON.parse(payload) as { phase?: string; payload?: string };
+    const wire = JSON.parse(payload) as { phase?: string; payload?: string; pattern?: unknown };
     if (wire.phase !== "handshake" || typeof wire.payload !== "string") {
       return null;
     }
+    // A post-quantum initiator names its pattern on the first message. Trust
+    // that over the size: an XXhfs first message carries the ML-KEM-768 key,
+    // so it is far over 32 bytes and would otherwise be taken for IK.
+    if (wire.pattern === "XX" || wire.pattern === "XXhfs") return "XX";
+    if (wire.pattern === "IK" || wire.pattern === "IKhfs") return "IK";
     const handshakePayload = Uint8Array.from(atob(wire.payload), (char) => char.charCodeAt(0));
     return handshakePayload.length > 32 ? "IK" : "XX";
   } catch {

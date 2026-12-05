@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { generateKeyPair } from "@openscout/runtime/pairing-security";
 
 import type { Bridge } from "./bridge.ts";
-import { connectToRelay } from "./relay-client.ts";
+import { connectToRelay, detectHandshakePattern } from "./relay-client.ts";
 
 /**
  * A relay the bridge connects out to, as mobile-relay.ts is: it records what
@@ -79,4 +79,16 @@ test("a relay without client ids gets no close it can't route", async () => {
   await wait(50);
 
   expect(relay.fromBridge).toEqual([]);
+});
+
+test("the relay reads a post-quantum phone's advertised pattern, not the size of its first message", () => {
+  const first = (bytes: number, pattern?: string) =>
+    JSON.stringify({ phase: "handshake", payload: btoa("x".repeat(bytes)), ...(pattern ? { pattern } : {}) });
+  // An XXhfs first message carries the 1184-byte ML-KEM-768 key.
+  expect(detectHandshakePattern(first(1216, "XXhfs"))).toBe("XX");
+  expect(detectHandshakePattern(first(1300, "IKhfs"))).toBe("IK");
+  // Without an advertised pattern the size still decides.
+  expect(detectHandshakePattern(first(32))).toBe("XX");
+  expect(detectHandshakePattern(first(96))).toBe("IK");
+  expect(detectHandshakePattern(JSON.stringify({ phase: "transport", payload: "AA==" }))).toBeNull();
 });

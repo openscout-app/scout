@@ -268,13 +268,10 @@ export class SecureTransport {
     const hybrid = toHybridPattern(this.configuredPattern);
 
     let incoming: HandshakePattern;
-    if (advertised === base || advertised === hybrid) {
-      incoming = advertised;
-    } else if (advertised === "XXhfs" || advertised === "IKhfs" || advertised === "XX" || advertised === "IK") {
-      // Allow explicit pattern match only within the configured XX/IK family.
-      if (toClassicalPattern(advertised) !== base) {
-        throw new Error(`SecureTransport: unexpected handshake pattern ${advertised} for ${this.configuredPattern} responder`);
-      }
+    if (advertised === "XXhfs" || advertised === "IKhfs" || advertised === "XX" || advertised === "IK") {
+      // The initiator chooses: a phone pairing fresh opens XX, a phone that
+      // already knows this host opens IK. A responder needs nothing in advance
+      // for either, so it follows the advertised pattern across families.
       incoming = advertised;
     } else {
       const minHybridBytes = base === "IK" ? IKHFS_MIN_MSG0_BYTES : XXHFS_MIN_MSG0_BYTES;
