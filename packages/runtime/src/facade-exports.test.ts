@@ -26,7 +26,7 @@ const facadeSources = {
     "harness-catalog", "harness-topology", "harness-model-preferences", "local-agents",
     "local-agent-harnesses", "control-plane-agents", "scoutbot-role", "agent-workspace", "agent-workspace-retirement",
     "./agent-workspace-gc.js", "live-terminal-session", "terminal-environment", "in-place", "tail", "pi-rpc",
-    "claude-stream-json", "claude-statusline", "tool-resolution", "broker-runtime-profiles",
+    "claude-stream-json", "claude-statusline", "./one-shot-prompt.js", "tool-resolution", "broker-runtime-profiles",
     "runtime-list-preferences",
   ],
   mesh: [
