@@ -265,6 +265,8 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/permissions/history": "local",
   "POST /v1/permissions/history/rule": "local",
   "GET /v1/permissions/log": "local",
+  "GET /v1/permissions/mode": "local",
+  "POST /v1/permissions/mode": "local",
   "GET /v1/permissions/rules": "local",
   "GET /v1/permissions/rules/dry-run": "local",
   "GET /v1/permissions/stats": "local",

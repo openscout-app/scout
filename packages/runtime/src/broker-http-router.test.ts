@@ -4,7 +4,7 @@ import { meshApprovalsConfigPath, readMeshApprovalsConfig, writeMeshApprovalsCon
 import { PermissionDeliveryUnconfirmedError, PermissionRequestEndedError } from "./broker-permission-service.js";
 import { NativePermissionAskError } from "./native-permission.js";
 import { HarnessHooksError } from "./harness-hooks.js";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BrokerRequestReceipts, canonicalRequest } from "./broker-request-receipts.js";
@@ -2059,6 +2059,55 @@ test("permission rules: only the operator reads the record or writes a rule", as
     const operator = await requestRouter(harness, "POST", "/v1/permissions/rules", { body, transportContext: { transport: "loopback", operator: true } as never });
     expect(operator.response.status).toBe(200);
     expect(JSON.parse(readFileSync(permissionFiles.policyPath, "utf8")).permissions.ask).toContain("Bash(npm publish:*)");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("permission mode: anyone local reads it, only the operator sets it, and each change is audited", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scout-permission-mode-"));
+  try {
+    const permissionFiles = { policyPath: join(dir, "continuation-policy.json"), auditPath: join(dir, "continuation-audit.jsonl") };
+    const original = { version: 1, allowModel: true, grants: [{ scope: "project", path: "/work/app", level: "workspace" }], permissions: { ask: ["Bash(git push:*)"] }, signals: { off: ["x"] } };
+    writeFileSync(permissionFiles.policyPath, JSON.stringify(original));
+    const harness = createHarness({ permissionFiles });
+    const operator = { transportContext: { transport: "loopback", operator: true } as never };
+
+    const initial = await requestRouter(harness, "GET", "/v1/permissions/mode", { transportContext: { transport: "loopback" } as never });
+    expect(initial.response.status).toBe(200);
+    expect(initial.body).toEqual({ mode: "default", path: permissionFiles.policyPath });
+
+    for (const transportContext of [{ transport: "loopback" }, { transport: "unix-socket" }]) {
+      const agent = await requestRouter(harness, "POST", "/v1/permissions/mode", { body: { mode: "auto" }, transportContext: transportContext as never });
+      expect(agent.response.status).toBe(403);
+      expect(agent.body).toEqual({ error: "operator_attribution_required" });
+    }
+    const remote = await requestRouter(harness, "POST", "/v1/permissions/mode", { body: { mode: "auto" }, transportContext: { transport: "remote", operator: true } as never });
+    expect(remote.response.status).toBe(403);
+    for (const mode of ["turbo", "", null, undefined]) {
+      const bad = await requestRouter(harness, "POST", "/v1/permissions/mode", { body: { mode }, ...operator });
+      expect(bad.response.status).toBe(400);
+    }
+    expect(JSON.parse(readFileSync(permissionFiles.policyPath, "utf8"))).toEqual(original);
+    expect(existsSync(permissionFiles.auditPath)).toBe(false);
+
+    const on = await requestRouter(harness, "POST", "/v1/permissions/mode", { body: { mode: "auto" }, ...operator });
+    expect(on.response.status).toBe(200);
+    expect(on.body).toEqual({ mode: "auto", path: permissionFiles.policyPath });
+    expect(JSON.parse(readFileSync(permissionFiles.policyPath, "utf8"))).toEqual({ ...original, permissions: { ...original.permissions, defaultMode: "auto" } });
+    expect((await requestRouter(harness, "GET", "/v1/permissions/mode", operator)).body).toEqual({ mode: "auto", path: permissionFiles.policyPath });
+
+    const off = await requestRouter(harness, "POST", "/v1/permissions/mode", { body: { mode: "default" }, ...operator });
+    expect(off.body).toEqual({ mode: "default", path: permissionFiles.policyPath });
+    expect(JSON.parse(readFileSync(permissionFiles.policyPath, "utf8"))).toEqual(original);
+
+    const lines = readFileSync(permissionFiles.auditPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    expect(lines.map((line) => [line.outcome, line.rule, line.grant, line.reason])).toEqual([
+      ["mode-set", "mode:auto", "operator", "operator set the default mode from default to auto"],
+      ["mode-set", "mode:default", "operator", "operator set the default mode from auto to default"],
+    ]);
+    // A mode change is not a decision: the record and its stats skip it.
+    expect((await requestRouter(harness, "GET", "/v1/permissions/log", operator)).body).toEqual({ records: [] });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
