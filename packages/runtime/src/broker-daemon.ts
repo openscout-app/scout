@@ -4686,6 +4686,8 @@ function scheduleOwnedWorktreeRetirement(sessionId: string): void {
   attempt(2);
 }
 
+let roleStageController: { startBackgroundLoop: (intervalMs?: number, workspaceId?: string) => void; close: () => void } | null = null;
+
 const routeRequest = createBrokerHttpRouter({
   workLifecycles,
   boards,
@@ -4693,6 +4695,7 @@ const routeRequest = createBrokerHttpRouter({
   derivedRecords,
   tasks: taskService,
   shows: { store: showStore, snapshot: () => runtime.snapshot() },
+  onRoleStageController: (controller) => { roleStageController = controller; },
   verifyTurnCredential: verifyTurnCredentialHere,
   searchSessionKnowledge: searchLocalSessionKnowledge,
   posts: { store: postStore, shows: showStore, snapshot: () => runtime.snapshot(), authorName: postAuthorName },
@@ -5453,6 +5456,7 @@ function startBrokerCoordination(): void {
   registerActiveScoutBrokerService(brokerService);
   peerDelivery.start();
   routineRunner.start();
+  roleStageController?.startBackgroundLoop(30_000);
   worktreeRetirement.start();
   setTimeout(recoverStartupWork, 0).unref();
 
@@ -5555,6 +5559,7 @@ async function shutdownBroker(exitCode = 0): Promise<void> {
   shuttingDown = true;
   clearTimeout(projectionRetryTimer);
   routineRunner.stop();
+  roleStageController?.close();
   worktreeRetirement.stop();
   for (const timer of ownedWorktreeRetirementTimers.values()) clearTimeout(timer);
   ownedWorktreeRetirementTimers.clear();
