@@ -52,7 +52,7 @@ describe("iroh bridge helpers", () => {
     await Bun.write(scriptPath, [
       "#!/bin/sh",
       'if [ "$1" = "--fixture-warmup" ]; then exit 0; fi',
-      "printf '%s\\n' '{\"bridgeProtocolVersion\":1,\"alpn\":\"openscout/mesh/1\",\"endpointId\":\"fake-endpoint\",\"endpointAddr\":{\"id\":\"fake-endpoint\",\"addrs\":[]},\"identityPath\":\"/tmp/fake.key\"}'",
+      "printf '%s\\n' '{\"bridgeProtocolVersion\":1,\"alpn\":\"openscout/mesh/1\",\"endpointId\":\"fake-endpoint\",\"endpointAddr\":{\"id\":\"fake-endpoint\",\"addrs\":[]},\"identityPath\":\"/tmp/fake.key\",\"postQuantum\":true}'",
       "sleep 30",
       "",
     ].join("\n"));
@@ -104,6 +104,19 @@ test("rejects and terminates an old sidecar rather than advertising unsigned for
   await Bun.write(scriptPath, `#!/bin/sh\necho $$ > '${pidPath}'\nprintf '%s\\n' '{"bridgeProtocolVersion":1,"alpn":"openscout/mesh/0","endpointId":"old"}'\nexec sleep 30\n`);
   await chmod(scriptPath, 0o755);
   await expect(startIrohBridgeServe({ bridgeBin: scriptPath, identityPath: join(dir, "iroh.key"), brokerUrl: "http://127.0.0.1:1", startupTimeoutMs: 1000 })).rejects.toThrow("unsupported ALPN");
+  const pid = Number(await Bun.file(pidPath).text());
+  let alive = true;
+  for (let i = 0; i < 50 && alive; i++) {
+    try { process.kill(pid, 0); await Bun.sleep(10); } catch { alive = false; }
+  }
+  expect(alive).toBe(false);
+});
+
+test("rejects and terminates a pre-PQ iroh-bridge binary that does not advertise postQuantum: true", async () => {
+  const dir = await makeTempDir(), scriptPath = join(dir, "pre-pq-bridge.sh"), pidPath = join(dir, "pid");
+  await Bun.write(scriptPath, `#!/bin/sh\necho $$ > '${pidPath}'\nprintf '%s\\n' '{"bridgeProtocolVersion":1,"alpn":"openscout/mesh/1","endpointId":"pre-pq","endpointAddr":{"id":"pre-pq","addrs":[]},"identityPath":"/tmp/fake.key"}'\nexec sleep 30\n`);
+  await chmod(scriptPath, 0o755);
+  await expect(startIrohBridgeServe({ bridgeBin: scriptPath, identityPath: join(dir, "iroh.key"), brokerUrl: "http://127.0.0.1:1", startupTimeoutMs: 1000 })).rejects.toThrow("peer_not_post_quantum");
   const pid = Number(await Bun.file(pidPath).text());
   let alive = true;
   for (let i = 0; i < 50 && alive; i++) {

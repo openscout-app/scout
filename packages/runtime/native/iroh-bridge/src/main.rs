@@ -59,6 +59,7 @@ struct IdentityOutput {
     alpn: String,
     endpoint_id: String,
     identity_path: String,
+    post_quantum: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -69,6 +70,7 @@ struct ServeOutput {
     endpoint_id: String,
     endpoint_addr: serde_json::Value,
     identity_path: String,
+    post_quantum: bool,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
@@ -218,6 +220,7 @@ async fn main() -> Result<()> {
                 alpn: alpn_string(),
                 endpoint_id: secret_key.public().to_string(),
                 identity_path: identity_path.display().to_string(),
+                post_quantum: !classical_crypto_allowed(),
             })?;
         }
         Command::Serve {
@@ -244,6 +247,7 @@ async fn main() -> Result<()> {
                 endpoint_addr: serde_json::to_value(endpoint.addr())
                     .context("serialize endpoint address")?,
                 identity_path: identity_path.display().to_string(),
+                post_quantum: !classical_crypto_allowed(),
             })?;
 
             let client = broker_client()?;

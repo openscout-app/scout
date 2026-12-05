@@ -97,3 +97,31 @@ export function loadPushSecret(
   if (typeof secret !== "string" || !/^[0-9a-f]{64}$/.test(secret)) return null;
   return Uint8Array.from(Buffer.from(secret, "hex"));
 }
+
+/** Drop a revoked/unpaired phone's push secret from disk. Returns true if removed. */
+export function deletePushSecret(
+  peerPublicKeyHex: string,
+  pairingDir: string = resolveOpenScoutPairingHome(),
+): boolean {
+  const peer = validPeerKey(peerPublicKeyHex);
+  if (!peer) return false;
+  const path = pushSecretsPath(pairingDir);
+  if (!existsSync(path)) return false;
+  const current = readPushSecrets(pairingDir);
+  if (!Object.prototype.hasOwnProperty.call(current.peers, peer)) return false;
+  delete current.peers[peer];
+  const stage = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  const fd = openSync(stage, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  try {
+    writeSync(fd, `${JSON.stringify(current, null, 2)}\n`);
+    fsyncSync(fd);
+  } catch (error) {
+    closeSync(fd);
+    try { unlinkSync(stage); } catch { /* already gone */ }
+    throw error;
+  }
+  closeSync(fd);
+  renameSync(stage, path);
+  chmodSync(path, 0o600);
+  return true;
+}

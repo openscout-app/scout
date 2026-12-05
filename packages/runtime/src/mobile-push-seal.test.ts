@@ -124,6 +124,35 @@ describe("sealed push content", () => {
     })).toThrow("unexpected Mac");
   });
 
+  test("cross-language Envelope v2 golden vector matches iOS ScoutNotificationService CryptoKit path", () => {
+    const macPublicKey = Uint8Array.from(Buffer.from("7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13", "hex"));
+    const phonePrivateKey = Uint8Array.from(Buffer.from("2222222222222222222222222222222222222222222222222222222222222222", "hex"));
+    const phonePublicKey = Uint8Array.from(Buffer.from("0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20", "hex"));
+    const pqPushSecret = Uint8Array.from(Buffer.from("3333333333333333333333333333333333333333333333333333333333333333", "hex"));
+    const itemId = "item-pq-golden-v2-001";
+    const expectedPlaintext = JSON.stringify({
+      v: 1,
+      itemId,
+      view: "text",
+      title: "Scout PQ Golden Vector",
+      body: "ML-KEM-768 + X25519 cross-runtime verified",
+      sender: "builder",
+      project: "scout",
+      host: "studio",
+      level: "info",
+      createdAt: 1733340000000,
+    });
+    const sealed = "AntOkJu-f_5ExGWiIAN9YI7jWJfTHvly8H90iSyw9z8TLZEejFtVEXo6zf3ItktrwrJmFoDHu7MHTsowghMAEJ4vvPbmmk0oMftzE-BVY5MvKnrxrzUdalGjAbuuDhFXjrc84FboK_7ONmRuU4kiAMScQvGqSkBgVvs7BIi1AAwfY2emvzzVPq9yGjZb9hRVLpgeN1kVwu1LtsNDsZEsfBpNfjZgoMigEX-waWLZIpDKpZfBvv7gppUZwOmTJhGHU2BSJbcll-nXHYR5xjtHD9F5-RF7Z2w_zvVFZhcobwEFnlkX2GIebYLZzTsJmdkb-QgglGj_bbYbdsbjHVxz4vv2jdiGaJ_GpuJsb7_sNWSqJEwuE76qvTZfnQlkZ7mqwCr7px4AqO0m3210Pd_YAUGNDB-M8w";
+    expect(openPushContent({
+      sealed,
+      itemId,
+      phonePrivateKey,
+      phonePublicKey,
+      expectedMacPublicKey: macPublicKey,
+      pqPushSecret,
+    })).toBe(expectedPlaintext);
+  });
+
   test("a registration's deviceId finds its trusted phone by key prefix", () => {
     const dir = mkdtempSync(join(tmpdir(), "scout-push-seal-"));
     const phoneHex = Buffer.from(phone.publicKey).toString("hex");

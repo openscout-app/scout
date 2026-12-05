@@ -3,7 +3,13 @@ import type { Socket } from "node:net";
 import { connect as tlsConnect, type ConnectionOptions, type TLSSocket } from "node:tls";
 
 import { tlsSpkiFingerprintFromCertificateDer } from "./node-tls-wire.js";
-import { meshTlsEcdhCurve, meshTlsMinVersion } from "./post-quantum-policy.js";
+import {
+  allowClassical,
+  meshTlsEcdhCurve,
+  meshTlsMinVersion,
+  PeerNotPostQuantumError,
+  recordPostQuantumRefusal,
+} from "./post-quantum-policy.js";
 
 /**
  * Mesh trust cone P1.5 §11.4: the client-side pinned TLS path for peer calls.
@@ -250,10 +256,12 @@ export function createPinnedHttpsClient(deps: PinnedHttpsClientDeps = {}): Pinne
         socket: {
           open: (opened) => { socket = opened; if (settled) opened.terminate(); },
           data: () => {},
-          handshake: (socket, _success, _authorizationError) => {
-            // `_success`/`_authorizationError` report chain validation, which is
+          handshake: (socket, success, authorizationError) => {
+            // `success`/`authorizationError` report chain validation, which is
             // always "self signed certificate" here and is not what authorizes
-            // the peer. The served key is.
+            // the peer. The served key is. When no certificate arrived at all
+            // and the handshake failed under strict PQ TLS, the peer likely
+            // could not negotiate TLS 1.3 X25519MLKEM768.
             deps.onHandshake?.(origin);
             let der: Buffer | undefined;
             try {
@@ -262,9 +270,27 @@ export function createPinnedHttpsClient(deps: PinnedHttpsClientDeps = {}): Pinne
             } catch {
               der = undefined;
             }
-            finish(der ? { der } : { error: new PeerTlsPinError(
-              `peer ${origin} presented no TLS certificate; refusing to send`, origin, peer?.spkiFingerprint ?? "",
-            ) });
+            if (der) {
+              finish({ der });
+              return;
+            }
+            if (!success && !authorizationError && !allowClassical("mesh-tls")) {
+              const pqError = new PeerNotPostQuantumError({
+                channel: "mesh-tls",
+                peer: origin,
+                reason: "it could not negotiate TLS 1.3 X25519MLKEM768",
+              });
+              recordPostQuantumRefusal(pqError, now());
+              finish({ error: pqError });
+              return;
+            }
+            finish({
+              error: new PeerTlsPinError(
+                `peer ${origin} presented no TLS certificate; refusing to send`,
+                origin,
+                peer?.spkiFingerprint ?? "",
+              ),
+            });
           },
           error: (_socket, error) => finish({ error }),
           close: () => finish({ error: new Error(`connection to ${origin} closed before the TLS handshake`) }),
@@ -290,7 +316,7 @@ export function createPinnedHttpsClient(deps: PinnedHttpsClientDeps = {}): Pinne
       der = await bunPeerCertificateDer(url.hostname, defaultPort(url), origin, peer, signal);
     } catch (error) {
       if (signal?.aborted) throw signal.reason;
-      if (error instanceof PeerTlsPinError || error instanceof PeerTimeoutError) throw error;
+      if (error instanceof PeerTlsPinError || error instanceof PeerTimeoutError || error instanceof PeerNotPostQuantumError) throw error;
       throw new PeerTlsConnectionError(origin, error);
     }
 

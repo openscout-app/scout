@@ -22,6 +22,14 @@ export const POST_QUANTUM_MIN_SCOUT_VERSION = "0.7.2";
 /** The emergency switch that re-enables classical fallbacks. */
 export const ALLOW_CLASSICAL_CRYPTO_ENV = "OPENSCOUT_ALLOW_CLASSICAL_CRYPTO";
 
+/**
+ * Time-bounded emergency override (Unix epoch ms or ISO-8601 timestamp).
+ * Automatically expires so a temporary rollback cannot linger indefinitely;
+ * capped at 24 hours from the current clock.
+ */
+export const ALLOW_CLASSICAL_CRYPTO_UNTIL_ENV = "OPENSCOUT_ALLOW_CLASSICAL_CRYPTO_UNTIL";
+export const MAX_CLASSICAL_OVERRIDE_WINDOW_MS = 24 * 60 * 60 * 1_000;
+
 /** Hybrid ML-KEM-768 + X25519 TLS 1.3 key-exchange group. */
 export const MESH_TLS_POST_QUANTUM_GROUP = "X25519MLKEM768";
 
@@ -42,8 +50,18 @@ export type PostQuantumChannel =
 
 type Env = Record<string, string | undefined>;
 
-export function classicalCryptoAllowed(env: Env = process.env): boolean {
-  return env[ALLOW_CLASSICAL_CRYPTO_ENV] === "1";
+function parseClassicalUntil(raw: string | undefined, now: number): number | null {
+  if (!raw?.trim()) return null;
+  const trimmed = raw.trim();
+  const parsed = /^\d+$/.test(trimmed) ? Number(trimmed) : Date.parse(trimmed);
+  if (!Number.isFinite(parsed) || parsed <= now) return null;
+  // Cap any time-bounded override at 24h so a far-future timestamp cannot act as permanent.
+  return Math.min(parsed, now + MAX_CLASSICAL_OVERRIDE_WINDOW_MS);
+}
+
+export function classicalCryptoAllowed(env: Env = process.env, now: number = Date.now()): boolean {
+  if (env[ALLOW_CLASSICAL_CRYPTO_ENV] === "1") return true;
+  return parseClassicalUntil(env[ALLOW_CLASSICAL_CRYPTO_UNTIL_ENV], now) !== null;
 }
 
 const warnedChannels = new Set<string>();
@@ -186,24 +204,76 @@ export function resetPostQuantumState(): void {
   warnedChannels.clear();
 }
 
+export type PostQuantumPrimitivePosture = {
+  meshTls: string;
+  meshSignatures: string;
+  nodeCards: string;
+  accessCertificates: string;
+  pairing: string;
+  push: string;
+  hub: string;
+  iroh: string;
+};
+
 export type PostQuantumStatus = {
   /** True unless the emergency switch is on. */
   strict: boolean;
   minimumPeerVersion: string;
   meshTlsGroups: string;
+  /** Exact cryptographic primitives enforced on every channel. */
+  primitives: PostQuantumPrimitivePosture;
   /** Present when the emergency switch is on; says so in one line. */
   classicalAllowedBy?: string;
+  /** Epoch ms when a time-bounded override expires, if set. */
+  classicalAllowedUntil?: number;
   refusals: PostQuantumRefusal[];
 };
 
-/** This runtime's posture, for status endpoints and doctors. */
-export function postQuantumStatus(env: Env = process.env): PostQuantumStatus {
-  const classical = classicalCryptoAllowed(env);
+/** Exact FIPS / IETF cryptographic primitives active on this runtime. */
+export function postQuantumPrimitives(strict: boolean): PostQuantumPrimitivePosture {
+  if (!strict) {
+    return {
+      meshTls: `TLS 1.3/1.2 (${MESH_TLS_CLASSICAL_FALLBACK_GROUPS})`,
+      meshSignatures: "Ed25519 + optional ML-DSA-65 (classical fallback active)",
+      nodeCards: "Ed25519 + optional ML-DSA-65 (classical fallback active)",
+      accessCertificates: "Ed25519 + optional ML-DSA-65 (classical fallback active)",
+      pairing: "Noise XXhfs/IKhfs or classical XX/IK (classical fallback active)",
+      push: "Envelope v2 or classical v1 (classical fallback active)",
+      hub: "Envelope v2 or classical v1 (classical fallback active)",
+      iroh: "QUIC X25519MLKEM768 or classical (classical fallback active)",
+    };
+  }
   return {
-    strict: !classical,
+    meshTls: "TLS 1.3 X25519MLKEM768 (SPKI-pinned)",
+    meshSignatures: "Ed25519 + FIPS 204 ML-DSA-65",
+    nodeCards: "Ed25519 + FIPS 204 ML-DSA-65 (mesh-pq-requests)",
+    accessCertificates: "Ed25519 + FIPS 204 ML-DSA-65 (scout-access/1)",
+    pairing: "Noise_XXhfs/IKhfs_25519+MLKEM768_AESGCM_SHA256",
+    push: "Envelope v2 (Noise PQ pushSecret + X25519, HKDF-SHA256, AES-256-GCM)",
+    hub: "Envelope v2 (FIPS 203 ML-KEM-768 + X25519 QSF combiner, HKDF-SHA256, AES-256-GCM)",
+    iroh: "QUIC TLS 1.3 X25519MLKEM768 + hybrid ML-DSA-65 proofs",
+  };
+}
+
+/** This runtime's posture, for status endpoints and doctors. */
+export function postQuantumStatus(env: Env = process.env, now: number = Date.now()): PostQuantumStatus {
+  const permanent = env[ALLOW_CLASSICAL_CRYPTO_ENV] === "1";
+  const until = permanent ? null : parseClassicalUntil(env[ALLOW_CLASSICAL_CRYPTO_UNTIL_ENV], now);
+  const classical = permanent || until !== null;
+  const strict = !classical;
+  return {
+    strict,
     minimumPeerVersion: POST_QUANTUM_MIN_SCOUT_VERSION,
     meshTlsGroups: classical ? MESH_TLS_CLASSICAL_FALLBACK_GROUPS : MESH_TLS_POST_QUANTUM_GROUP,
-    ...(classical ? { classicalAllowedBy: `${ALLOW_CLASSICAL_CRYPTO_ENV}=1` } : {}),
+    primitives: postQuantumPrimitives(strict),
+    ...(permanent
+      ? { classicalAllowedBy: `${ALLOW_CLASSICAL_CRYPTO_ENV}=1` }
+      : until !== null
+        ? {
+            classicalAllowedBy: `${ALLOW_CLASSICAL_CRYPTO_UNTIL_ENV}=${new Date(until).toISOString()}`,
+            classicalAllowedUntil: until,
+          }
+        : {}),
     refusals: listPostQuantumRefusals(),
   };
 }
