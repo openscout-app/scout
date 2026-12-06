@@ -238,6 +238,7 @@ import {
   setPermissionMode,
   type PermissionLogQuery,
 } from "./continuation/permission-log.js";
+import { advisePermissions } from "./continuation/permission-advisor.js";
 import type { PermissionList } from "./continuation/rules.js";
 
 const ACTIVE_FLIGHT_LIST_STATES = new Set(["queued", "waking", "running", "waiting"]);
@@ -1156,6 +1157,7 @@ export function createBrokerHttpRouter(
     return;
   }
   if (url.pathname === "/v1/permissions/history" || url.pathname === "/v1/permissions/history/rule" || url.pathname === "/v1/permissions/log" || url.pathname === "/v1/permissions/stats"
+    || url.pathname === "/v1/permissions/advise"
     || url.pathname === "/v1/permissions/rules" || url.pathname === "/v1/permissions/rules/dry-run" || url.pathname === "/v1/permissions/mode") {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest) {
       json(response, 403, { error: "forbidden", detail: "route is machine-local" }); return;
@@ -1194,6 +1196,17 @@ export function createBrokerHttpRouter(
       }
       if (method === "GET" && url.pathname === "/v1/permissions/stats") {
         json(response, 200, permissionStats({ since: number("since"), until: number("until"), agent: text("agent"), project: text("project") }, files.auditPath));
+        return;
+      }
+      if (method === "GET" && url.pathname === "/v1/permissions/advise") {
+        json(response, 200, advisePermissions({
+          since: number("since"),
+          until: number("until"),
+          minAsks: number("minAsks"),
+          agent: text("agent"),
+          project: text("project"),
+          limit: number("limit"),
+        }, loadContinuationPolicy(files.policyPath), files.auditPath, Date.now(), files.policyPath));
         return;
       }
       if (method === "GET" && url.pathname === "/v1/permissions/rules") {

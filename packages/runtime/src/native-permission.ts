@@ -50,6 +50,13 @@ export type NativePermissionAsk = {
    * Defaults to true.
    */
   escalate?: boolean;
+  /**
+   * Optional idempotency key for a specific tool call (e.g. toolCall.id).
+   * When a hook retries `open()` after a transient disconnect, matching this key
+   * reattaches to the active request or returns its buffered decision instead of
+   * opening a duplicate card.
+   */
+  requestKey?: string;
 };
 
 export type NativePermissionOpened =
@@ -57,7 +64,7 @@ export type NativePermissionOpened =
   | { decision: "allow"; reason: string; grant: string }
   /** A deny rule refused the call. The reason is generic; the rule goes to the record only. */
   | { decision: "deny"; reason: string; grant: string }
-  | { skipped: "no_live_session" | "scout_managed" | "no_escalation" };
+  | { skipped: "no_live_session" | "scout_managed" | "no_escalation"; allowCacheSeconds?: number };
 
 /** One `addRules` allow entry, in Claude Code's own PermissionUpdate shape. */
 export type NativeAllowRuleUpdate = {
@@ -92,6 +99,7 @@ function deferred<T>(): Deferred<T> {
 
 type Live = {
   id: string;
+  requestKey: string | null;
   pid: number;
   procStart: string | null;
   sessionId: string;
@@ -105,6 +113,9 @@ type Live = {
   lease: ReturnType<typeof setTimeout> | null;
 };
 
+type DecidedOutcome = Extract<NativePermissionOutcome, { state: "decided" }>;
+type BufferedDecision = { outcome: DecidedOutcome; expiresAt: number; requestKey: string | null };
+
 const SESSION_ID = /^[A-Za-z0-9._-]{1,128}$/u;
 const MAX_TEXT = 2_000;
 /** How long a hook may go between polls before its request is taken as abandoned. */
@@ -112,7 +123,13 @@ export const NATIVE_PERMISSION_LEASE_MS = 20_000;
 /** The longest one poll is held open. */
 export const NATIVE_PERMISSION_MAX_WAIT_MS = 10_000;
 /** How long a decision waits for its hook to take it before it counts as undelivered. */
-const DELIVERY_TIMEOUT_MS = 5_000;
+export const NATIVE_PERMISSION_DELIVERY_TIMEOUT_MS = 12_000;
+/**
+ * How long a delivered decision stays replayable for a reconnecting hook whose
+ * poll response dropped on the wire (`MAX_WAIT + 90s`).
+ */
+export const PRE_RESOLVED_DECISION_TTL_MS = NATIVE_PERMISSION_MAX_WAIT_MS + 90_000;
+const MAX_BUFFERED_DECISIONS = 256;
 
 export type NativePermissionDeps = {
   permissions: Pick<BrokerPermissionService, "raise" | "withdraw">;
@@ -126,19 +143,87 @@ export type NativePermissionDeps = {
   launchedByScout?: (record: ClaudeSessionRecord) => Promise<boolean>;
   /** Optional policy supervisor: auto-allows calls covered by an operator continuation grant. */
   supervisor?: (ask: NativePermissionAsk) => PermissionSupervisorVerdict;
+  /** Optional fast-path allow-cache TTL (seconds) returned when no escalation and no policy applies. */
+  allowCacheSeconds?: (ask: NativePermissionAsk) => number | undefined;
   notify?: (input: { requestId: string; prompt: ManagedPermissionPrompt; actorId: string; view: AgentNotificationView }) => void;
   leaseMs?: number;
   deliveryTimeoutMs?: number;
+  preResolvedTtlMs?: number;
   now?: () => number;
 };
 
 export class NativePermissionRequests {
   private readonly live = new Map<string, Live>();
+  private readonly liveByKey = new Map<string, Live>();
+  private readonly preResolved = new Map<string, BufferedDecision>();
+  private readonly preResolvedByKey = new Map<string, { requestId: string; outcome: DecidedOutcome; expiresAt: number }>();
   private unwatch: (() => void) | null = null;
   private readonly directory: string;
 
   constructor(private readonly deps: NativePermissionDeps) {
     this.directory = deps.directory ?? resolveClaudeSessionRecordsDirectory();
+  }
+
+  private now(): number {
+    return (this.deps.now ?? Date.now)();
+  }
+
+  private pruneBufferedDecisions(): void {
+    const current = this.now();
+    for (const [id, entry] of this.preResolved) {
+      if (entry.expiresAt <= current) {
+        this.preResolved.delete(id);
+        if (entry.requestKey && this.preResolvedByKey.get(entry.requestKey)?.requestId === id) {
+          this.preResolvedByKey.delete(entry.requestKey);
+        }
+      }
+    }
+    for (const [key, entry] of this.preResolvedByKey) {
+      if (entry.expiresAt <= current) this.preResolvedByKey.delete(key);
+    }
+  }
+
+  private rememberDelivered(live: Live, outcome: DecidedOutcome): void {
+    this.pruneBufferedDecisions();
+    const ttlMs = this.deps.preResolvedTtlMs ?? PRE_RESOLVED_DECISION_TTL_MS;
+    if (ttlMs <= 0) return;
+    const expiresAt = this.now() + ttlMs;
+    if (this.preResolved.size >= MAX_BUFFERED_DECISIONS) {
+      const oldest = this.preResolved.keys().next().value;
+      if (oldest !== undefined) {
+        const dropped = this.preResolved.get(oldest);
+        this.preResolved.delete(oldest);
+        if (dropped?.requestKey && this.preResolvedByKey.get(dropped.requestKey)?.requestId === oldest) {
+          this.preResolvedByKey.delete(dropped.requestKey);
+        }
+      }
+    }
+    this.preResolved.set(live.id, { outcome, expiresAt, requestKey: live.requestKey });
+    if (live.requestKey) {
+      this.preResolvedByKey.set(live.requestKey, { requestId: live.id, outcome, expiresAt });
+    }
+  }
+
+  private clearBuffered(requestId: string, requestKey: string | null): void {
+    this.preResolved.delete(requestId);
+    if (requestKey && this.preResolvedByKey.get(requestKey)?.requestId === requestId) {
+      this.preResolvedByKey.delete(requestKey);
+    }
+  }
+
+  private formatDecision(live: Live, decision: PermissionDecision): DecidedOutcome {
+    if (decision === "deny") return { state: "decided", decision: "deny" };
+    return {
+      state: "decided",
+      decision: "allow",
+      ...(decision === "project" && live.always.length ? { updatedPermissions: live.always } : {}),
+    };
+  }
+
+  private normalizeRequestKey(ask: NativePermissionAsk): string | null {
+    const raw = typeof ask.requestKey === "string" ? ask.requestKey.trim() : "";
+    if (!raw || raw.length > 200) return null;
+    return `${ask.harness}:${ask.sessionId}:${raw}`;
   }
 
   /** The watcher's verdict. One that throws never approves: the call goes to the operator. */
@@ -153,6 +238,20 @@ export class NativePermissionRequests {
   /** The hook saw a permission dialog: open a request for it, unless Scout already handles or auto-allows it. */
   async open(ask: NativePermissionAsk): Promise<NativePermissionOpened> {
     validateAsk(ask);
+    this.pruneBufferedDecisions();
+
+    const requestKey = this.normalizeRequestKey(ask);
+    if (requestKey) {
+      const existing = this.liveByKey.get(requestKey);
+      if (existing && !existing.ended.settled) {
+        this.renew(existing);
+        return { requestId: existing.id };
+      }
+      const buffered = this.preResolvedByKey.get(requestKey);
+      if (buffered && buffered.expiresAt > this.now()) {
+        return { requestId: buffered.requestId };
+      }
+    }
 
     if (ask.harness === "antigravity") {
       const verdict = this.verdictFor(ask);
@@ -161,12 +260,16 @@ export class NativePermissionRequests {
       }
       if (verdict?.act === "deny") return denied(verdict);
       if (ask.escalate === false) {
-        return { skipped: "no_escalation" };
+        const allowCacheSeconds = this.deps.allowCacheSeconds?.(ask);
+        return allowCacheSeconds && Number.isFinite(allowCacheSeconds) && allowCacheSeconds > 0
+          ? { skipped: "no_escalation", allowCacheSeconds }
+          : { skipped: "no_escalation" };
       }
 
-      const now = (this.deps.now ?? Date.now)();
+      const now = this.now();
       const live: Live = {
         id: "",
+        requestKey,
         pid: 0,
         procStart: null,
         sessionId: ask.sessionId,
@@ -188,11 +291,12 @@ export class NativePermissionRequests {
         isCurrent: async () => !live.ended.settled,
         answer: async (decision) => {
           if (live.ended.settled) throw new Error("The session no longer waits on this request.");
+          this.pauseLease(live);
           live.decision.resolve(decision);
           const taken = await Promise.race([
             live.delivered.promise.then(() => true),
             live.ended.promise.then(() => false),
-            new Promise<boolean>((resolve) => setTimeout(() => resolve(false), this.deps.deliveryTimeoutMs ?? DELIVERY_TIMEOUT_MS)),
+            new Promise<boolean>((resolve) => setTimeout(() => resolve(false), this.deps.deliveryTimeoutMs ?? NATIVE_PERMISSION_DELIVERY_TIMEOUT_MS)),
           ]);
           if (!taken) throw new Error("The session's hook did not take the decision. Answer it in the session.");
         },
@@ -209,6 +313,7 @@ export class NativePermissionRequests {
         },
       });
       this.live.set(live.id, live);
+      if (requestKey) this.liveByKey.set(requestKey, live);
       this.renew(live);
       this.deps.notify?.({ requestId: live.id, prompt, actorId, view: nativePermissionView(ask) });
       return { requestId: live.id };
@@ -227,10 +332,10 @@ export class NativePermissionRequests {
     }
     if (claudeVerdict?.act === "deny") return denied(claudeVerdict);
 
-    const now = (this.deps.now ?? Date.now)();
+    const now = this.now();
     const always = nativeAllowRuleUpdates(ask.suggestions);
     const live: Live = {
-      id: "", pid: record.pid, procStart: record.procStart, sessionId: ask.sessionId,
+      id: "", requestKey, pid: record.pid, procStart: record.procStart, sessionId: ask.sessionId,
       file: basename(record.recordPath), sawWaiting: record.status === "waiting",
       decision: deferred(), always, delivered: deferred(), ended: deferred(), lease: null,
     };
@@ -245,11 +350,12 @@ export class NativePermissionRequests {
       isCurrent: async () => !live.ended.settled,
       answer: async (decision) => {
         if (live.ended.settled) throw new Error("The session no longer waits on this request.");
+        this.pauseLease(live);
         live.decision.resolve(decision);
         const taken = await Promise.race([
           live.delivered.promise.then(() => true),
           live.ended.promise.then(() => false),
-          new Promise<boolean>((resolve) => setTimeout(() => resolve(false), this.deps.deliveryTimeoutMs ?? DELIVERY_TIMEOUT_MS)),
+          new Promise<boolean>((resolve) => setTimeout(() => resolve(false), this.deps.deliveryTimeoutMs ?? NATIVE_PERMISSION_DELIVERY_TIMEOUT_MS)),
         ]);
         if (!taken) throw new Error("The session's hook did not take the decision. Answer it in the session.");
       },
@@ -262,6 +368,7 @@ export class NativePermissionRequests {
         ...(always.length ? { alwaysRules: nativeAllowRuleLabels(always), rulePreview: nativeRulePreview(always) } : {}), ...(record.jobId ? { jobId: record.jobId } : {}) },
     });
     this.live.set(live.id, live);
+    if (requestKey) this.liveByKey.set(requestKey, live);
     this.renew(live);
     this.watchRegistry();
     this.deps.notify?.({ requestId: live.id, prompt, actorId, view: nativePermissionView(ask, context?.text) });
@@ -273,8 +380,15 @@ export class NativePermissionRequests {
    * stops waiting, otherwise open after `waitMs`. Each poll renews the lease.
    */
   async wait(requestId: string, waitMs: number): Promise<NativePermissionOutcome> {
+    this.pruneBufferedDecisions();
     const live = this.live.get(requestId);
-    if (!live) return { state: "ended", reason: "Nothing waits on this request." };
+    if (!live) {
+      const buffered = this.preResolved.get(requestId);
+      if (buffered && buffered.expiresAt > this.now()) {
+        return buffered.outcome;
+      }
+      return { state: "ended", reason: "Nothing waits on this request." };
+    }
     this.renew(live);
     const ms = Math.max(0, Math.min(NATIVE_PERMISSION_MAX_WAIT_MS, Math.floor(waitMs)));
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -287,11 +401,11 @@ export class NativePermissionRequests {
     // An end wins over a decision not yet taken: the session already moved on, so it is never delivered late.
     if (live.ended.settled) return { state: "ended", reason: await live.ended.promise };
     if (live.decision.settled) {
-      const decision = await live.decision.promise;
+      const outcome = this.formatDecision(live, await live.decision.promise);
+      this.rememberDelivered(live, outcome);
       live.delivered.resolve();
       this.forget(live);
-      if (decision === "deny") return { state: "decided", decision: "deny" };
-      return { state: "decided", decision: "allow", ...(decision === "project" && live.always.length ? { updatedPermissions: live.always } : {}) };
+      return outcome;
     }
     this.renew(live);
     return { state: "open" };
@@ -322,10 +436,19 @@ export class NativePermissionRequests {
   /** Stops watching and ends every open request, as the runtime shuts down. */
   async close(): Promise<void> {
     for (const live of [...this.live.values()]) await this.end(live, "The runtime stopped.");
+    this.preResolved.clear();
+    this.preResolvedByKey.clear();
+    this.liveByKey.clear();
     this.stopWatching();
   }
 
+  private pauseLease(live: Live): void {
+    if (live.lease) clearTimeout(live.lease);
+    live.lease = null;
+  }
+
   private renew(live: Live): void {
+    if (live.decision.settled || live.ended.settled) return;
     if (live.lease) clearTimeout(live.lease);
     live.lease = setTimeout(() => { void this.end(live, "The session stopped waiting."); }, this.deps.leaseMs ?? NATIVE_PERMISSION_LEASE_MS);
     live.lease.unref?.();
@@ -333,6 +456,7 @@ export class NativePermissionRequests {
 
   private async end(live: Live, reason: string): Promise<void> {
     if (live.ended.settled || live.delivered.settled) return;
+    this.clearBuffered(live.id, live.requestKey);
     live.ended.resolve(reason);
     this.forget(live);
     await this.deps.permissions.withdraw(live.id, reason).catch(() => undefined);
@@ -341,6 +465,9 @@ export class NativePermissionRequests {
   private forget(live: Live): void {
     if (live.lease) clearTimeout(live.lease);
     live.lease = null;
+    if (live.requestKey && this.liveByKey.get(live.requestKey) === live) {
+      this.liveByKey.delete(live.requestKey);
+    }
     // A request the hook is still polling stays readable until its end is taken.
     setTimeout(() => {
       if (this.live.get(live.id) === live) this.live.delete(live.id);

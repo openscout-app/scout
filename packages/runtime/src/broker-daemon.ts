@@ -62,7 +62,8 @@ import {
   permissionPromptTool,
   type PermissionSupervisorVerdict,
 } from "./permission-supervisor.js";
-import { appendContinuationAudit, continuationPolicyPath, type ContinuationAuditEntry } from "./continuation/grants.js";
+import { appendContinuationAudit, continuationPolicyPath, loadContinuationPolicy, type ContinuationAuditEntry } from "./continuation/grants.js";
+import { HOOK_ALLOW_CACHE_DEFAULT_TTL_SECONDS, isFastPathEligiblePolicy } from "./hook-allow-cache.js";
 import { FirstSeenPermissionTracker } from "./continuation/first-seen.js";
 import { readContinuationAudit } from "./continuation/permission-log.js";
 import { PermissionSignals, signalCallFor } from "./continuation/signals.js";
@@ -3696,6 +3697,12 @@ configureManagedPermissionHandler((invocation, prompt) => permissionService.wait
 /** Permission dialogs of Claude Code and Antigravity sessions, raised by their hooks. */
 const nativePermissions = new NativePermissionRequests({
   permissions: permissionService,
+  allowCacheSeconds: (ask) => {
+    if (ask.harness !== "antigravity" || ask.escalate !== false) return undefined;
+    const tool = ask.toolName.trim().toLowerCase();
+    if (tool !== "read_file" && tool !== "view_file") return undefined;
+    return isFastPathEligiblePolicy(loadContinuationPolicy()) ? HOOK_ALLOW_CACHE_DEFAULT_TTL_SECONDS : undefined;
+  },
   supervisor: (ask) => {
     const verdict = decideNativeToolSupervisor({
       projectRoot: ask.cwd,
@@ -4005,6 +4012,7 @@ const taskService = new BrokerTaskService({
     return response.json();
   },
 });
+const decisionModel = createDecisionModel();
 decisionCardService = new BrokerDecisionCardService({
   operatorActorId,
   record: id => { const record = runtime.collaborationRecord(id); return record?.kind === "question" ? record : undefined; },
@@ -4016,7 +4024,8 @@ decisionCardService = new BrokerDecisionCardService({
   where: ({ actorId, sessionId }) => decisionCardWhere(actorId, sessionId),
   reply: (input, extra) => taskService.reply(input, extra),
   decidePermission: (id, version, decision) => permissionService.decide(id, version, decision),
-  model: createDecisionModel(),
+  model: decisionModel,
+  attentionClassifier: decisionModel,
   log: (message, detail) => console.warn(message, detail),
 });
 

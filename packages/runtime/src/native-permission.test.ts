@@ -424,3 +424,92 @@ test("an ask rule raises the card and keeps the verdict on the record", async ()
     await h.native.close();
   }
 });
+
+describe("native permission reattach & pre-resolved replay buffer", () => {
+  test("a reconnecting hook whose wait response dropped still receives the delivered decision within the replay TTL", async () => {
+    let clock = 1_800_000_000_000;
+    const records = new Map<string, QuestionRecord>();
+    let ids = 0;
+    const service = new BrokerPermissionService({
+      operatorId: "operator", nodeId: "node", createId: () => `permission-${++ids}`,
+      record: async (record) => { assertValidCollaborationRecord(record); records.set(record.id, record); },
+      read: (id) => records.get(id), requests: () => [...records.values()], flight: () => undefined,
+      localInvocation: () => false, reattach: async () => ({ sessionOpen: false }),
+      transition: async () => undefined, notify: () => undefined, sleep: async () => undefined,
+    });
+    const native = new NativePermissionRequests({
+      permissions: service,
+      now: () => clock,
+      preResolvedTtlMs: 30_000,
+      deliveryTimeoutMs: 1_000,
+    });
+    try {
+      const opened = await native.open({
+        harness: "antigravity",
+        sessionId: "agy-replay-1",
+        cwd: "/tmp/project",
+        toolName: "run_command",
+        toolInput: { CommandLine: "git push origin feat" },
+        requestKey: "tool-call-123",
+        escalate: true,
+      });
+      if (!("requestId" in opened)) throw new Error("expected requestId");
+      const version = (records.get(opened.requestId)!.metadata!.permissionRequest as { version: string }).version;
+
+      // Retrying open() with the same requestKey reattaches instead of creating a second card.
+      const deduped = await native.open({
+        harness: "antigravity",
+        sessionId: "agy-replay-1",
+        cwd: "/tmp/project",
+        toolName: "run_command",
+        toolInput: { CommandLine: "git push origin feat" },
+        requestKey: "tool-call-123",
+        escalate: true,
+      });
+      expect(deduped).toEqual({ requestId: opened.requestId });
+      expect(records.size).toBe(1);
+
+      const firstWait = native.wait(opened.requestId, 5_000);
+      await service.decide(opened.requestId, version, "once");
+      expect(await firstWait).toEqual({ state: "decided", decision: "allow" });
+
+      // Wait past forget()'s 1s cleanup so live entry is gone, simulating a dropped response + retry.
+      await new Promise((resolve) => setTimeout(resolve, 1_100));
+      clock += 5_000;
+      expect(await native.wait(opened.requestId, 0)).toEqual({ state: "decided", decision: "allow" });
+
+      // Retrying open() with the same requestKey within TTL points back to the same requestId.
+      expect(await native.open({
+        harness: "antigravity",
+        sessionId: "agy-replay-1",
+        cwd: "/tmp/project",
+        toolName: "run_command",
+        toolInput: { CommandLine: "git push origin feat" },
+        requestKey: "tool-call-123",
+        escalate: true,
+      })).toEqual({ requestId: opened.requestId });
+
+      // Once TTL expires, the replay buffer evicts and wait() reports ended.
+      clock += 31_000;
+      expect(await native.wait(opened.requestId, 0)).toEqual({ state: "ended", reason: "Nothing waits on this request." });
+    } finally {
+      await native.close();
+    }
+  });
+
+  test("pauses the hook lease while a decision is actively awaiting hook pickup", async () => {
+    const h = harness({ leaseMs: 40, deliveryTimeoutMs: 500 });
+    try {
+      const id = await opened(h);
+      const version = (h.records.get(id)!.metadata!.permissionRequest as { version: string }).version;
+      const deciding = h.service.decide(id, version, "once");
+      // Exceed leaseMs before the hook reconnects; lease must not kill the in-flight delivery.
+      await new Promise((resolve) => setTimeout(resolve, 90));
+      expect(await h.native.wait(id, 500)).toEqual({ state: "decided", decision: "allow" });
+      await deciding;
+      expect(h.records.get(id)).toMatchObject({ state: "closed", answer: "once" });
+    } finally {
+      await h.native.close();
+    }
+  });
+});

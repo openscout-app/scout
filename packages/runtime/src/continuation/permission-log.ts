@@ -8,6 +8,7 @@
  */
 
 import { redactSecrets } from "./redact.js";
+import { revokeHookAllowCache } from "../hook-allow-cache.js";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import { dirname, isAbsolute, resolve, sep } from "node:path";
@@ -473,6 +474,7 @@ function writePolicyFile(path: string, raw: Record<string, unknown>): void {
   const temporary = `${path}.${process.pid}.tmp`;
   writeFileSync(temporary, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 });
   renameSync(temporary, path);
+  if (path === continuationPolicyPath()) revokeHookAllowCache();
 }
 
 /* ── the global mode (Turbo) ───────────────────────────────────────────── */

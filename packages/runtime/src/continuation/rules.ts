@@ -385,10 +385,69 @@ function mcpMatches(ruleTool: string, tool: string): boolean {
   return server.split("__").length === 2 && tool.startsWith(`${server}__`);
 }
 
-/** Characters an allow rule never reads past. */const UNSPLITTABLE = /[;&|<>`\n\\$"'#*?{}[\]!]/;
+/** Unquoted shell metacharacters that an allow rule or workspace classifier never reads past. */
+const UNQUOTED_META = /[;&|<>`\n\r\\$#*?{}[\]!()]/;
+/** Characters refused even inside double quotes so expansion or escaping never slips past. */
+const DOUBLE_QUOTE_META = /[$`\\!\n\r]/;
+
+/**
+ * Tokenizes a single simple shell command when its quotes are strictly balanced
+ * and free of chaining, redirects, globs, escapes, or substitutions.
+ * Returns null for any compound, unclosed, or dynamic command.
+ */
+export function safeSingleCommandWords(command: string | null | undefined): string[] | null {
+  if (typeof command !== "string") return null;
+  const trimmed = command.trim();
+  if (!trimmed) return null;
+  const words: string[] = [];
+  let current = "";
+  let inWord = false;
+  let quote: "'" | '"' | null = null;
+  for (let index = 0; index < trimmed.length; index++) {
+    const char = trimmed[index]!;
+    if (quote) {
+      if (char === quote) {
+        quote = null;
+        continue;
+      }
+      if (quote === "'" && (char === "\n" || char === "\r")) return null;
+      if (quote === '"' && DOUBLE_QUOTE_META.test(char)) return null;
+      current += char;
+      inWord = true;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      inWord = true;
+      continue;
+    }
+    if (/\s/.test(char)) {
+      if (char === "\n" || char === "\r") return null;
+      if (inWord) {
+        words.push(current);
+        current = "";
+        inWord = false;
+      }
+      continue;
+    }
+    if (UNQUOTED_META.test(char)) return null;
+    current += char;
+    inWord = true;
+  }
+  if (quote !== null) return null;
+  if (inWord) words.push(current);
+  if (!words.length) return null;
+  const segments = shellSegments(trimmed);
+  if (segments.length !== 1 || segments[0]!.redirects.length > 0) return null;
+  return words;
+}
+
+export function isSafeSingleCommand(command: string | null | undefined): boolean {
+  return safeSingleCommandWords(command) !== null;
+}
 
 function unsplittable(command: string | null | undefined): boolean {
-  return typeof command !== "string" || UNSPLITTABLE.test(command);
+  return !isSafeSingleCommand(command);
 }
 
 /**
