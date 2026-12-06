@@ -25,11 +25,14 @@ Usage:
   scout browser run <goal> [--adapter <id>] [--allow-origin <origin>] [--json]
   scout browser close [--scope <tab|browser>] [--profile <name>] [--tab <id>] [--adapter <id>] [--json]
 
-Adapters:
-  scout-companion   Scout Browser Companion MV3 extension over the local bridge (default when connected)
-  scout-native      Scout-owned non-headless Chrome over CDP (auto-launches; reads existing Action profiles too)
-  scout-safari      Direct macOS Safari tab control and DOM inspection
-  browser-use       External browser-use CLI behind Scout's lease and origin policy`;
+Adapters (default order: scout-companion -> scout-native -> scout-safari -> browser-use):
+  scout-native      Real non-headless Chrome over CDP (--mode managed for isolated persistent profiles; --mode regular for open-only). Supports screenshot, resize, profiles, and label-based click/fill.
+  scout-companion   Scout Browser Companion MV3 extension on signed-in Chrome/Safari tabs (CSS selectors only; active tab).
+  scout-safari      Direct macOS Safari tab control and DOM inspection (CSS selectors only; requires Safari Developer > Allow JavaScript from Apple Events).
+  browser-use       External browser-use CLI behind Scout's lease and origin policy.
+
+Profiles:
+  \`scout browser profiles\` lists managed Chrome profiles under Scout/ChromeProfiles and Action/ChromeProfiles (default: agent-browser; never regular Chrome profiles). Passing \`--mode managed\` routes directly to \`scout-native\`.`;
 
 function isAdapterId(value: string): value is BrowserAdapterId {
   return (BROWSER_ADAPTER_IDS as readonly string[]).includes(value);
