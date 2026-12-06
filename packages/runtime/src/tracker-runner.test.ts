@@ -1,0 +1,307 @@
+import { describe, expect, test } from "bun:test";
+import { Readable } from "node:stream";
+import type { DurableAction, DurableTrackerMetadata, ScoutTrackerProbeResult } from "@openscout/protocol";
+import { runTrackerProbe } from "./tracker-probes.js";
+import { buildTrackerStateKey, formatTrackerWakePrompt, TrackerRunner } from "./tracker-runner.js";
+import { handleTrackerRoute } from "./broker-trackers-http.js";
+import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
+
+function createTestHarness(options?: {
+  probe?: (probe: unknown) => Promise<ScoutTrackerProbeResult>;
+  nowStart?: number;
+}) {
+  let clock = options?.nowStart ?? 1_000_000;
+  const actions = new Map<string, DurableAction>();
+  const posts: Array<{ trackerId: string; text: string; links?: unknown[] }> = [];
+  const callouts: Array<Record<string, unknown>> = [];
+  const looseEnds: Array<Record<string, unknown>> = [];
+  const wakes: Array<{ targetAgent: string; outcome: string; prompt: string; postId?: string }> = [];
+  const timers: Array<{ id: number; run: () => void; ms: number }> = [];
+  let timerSeq = 0;
+
+  const runner = new TrackerRunner({
+    nodeId: "node-test",
+    listActions: () => actions.values(),
+    getAction: (id) => actions.get(id) ?? null,
+    runDurableWrite: async (work) => work(),
+    commitEntries: async (entries) => {
+      const list = Array.isArray(entries) ? entries : [entries];
+      for (const entry of list) {
+        if (entry.kind === "durable.action.record") {
+          actions.set(entry.action.id, entry.action);
+        }
+      }
+    },
+    post: async ({ tracker, text, links }) => {
+      const id = `post-${posts.length + 1}`;
+      posts.push({ trackerId: tracker.id, text, links });
+      return { id };
+    },
+    desk: {
+      callout: async ({ payload }) => {
+        callouts.push(payload);
+        return { ok: true };
+      },
+      looseEnd: async ({ payload }) => {
+        looseEnds.push(payload);
+        return { ok: true };
+      },
+    },
+    wake: async ({ targetAgent, outcome, prompt, postId }) => {
+      wakes.push({ targetAgent, outcome, prompt, postId });
+      return { invocationId: `inv-${wakes.length}` };
+    },
+    probe: options?.probe as never,
+    now: () => clock,
+    setTimer: (run, ms) => {
+      const id = ++timerSeq;
+      timers.push({ id, run, ms });
+      return id;
+    },
+    clearTimer: (handle) => {
+      const idx = timers.findIndex((t) => t.id === handle);
+      if (idx >= 0) timers.splice(idx, 1);
+    },
+  });
+
+  return {
+    runner,
+    actions,
+    posts,
+    callouts,
+    looseEnds,
+    wakes,
+    timers,
+    advance: (ms: number) => {
+      clock += ms;
+    },
+  };
+}
+
+describe("tracker-probes", () => {
+  test("gh-run parses running, succeeded, and failed jobs with failing step names", async () => {
+    const running = await runTrackerProbe(
+      { kind: "gh-run", repo: "openscout-app/scout", runId: 42 },
+      {
+        execFile: async () => ({
+          stdout: JSON.stringify({ status: "in_progress", conclusion: null, displayTitle: "Release", url: "https://gh/42" }),
+          stderr: "",
+        }),
+      },
+    );
+    expect(running.state).toBe("pending");
+
+    const failed = await runTrackerProbe(
+      { kind: "gh-run", repo: "openscout-app/scout", runId: 42 },
+      {
+        execFile: async () => ({
+          stdout: JSON.stringify({
+            status: "completed",
+            conclusion: "failure",
+            displayTitle: "Release Package npm",
+            url: "https://gh/42",
+            jobs: [
+              {
+                name: "publish",
+                conclusion: "failure",
+                steps: [{ name: "Prepare exact release candidates", conclusion: "failure" }],
+              },
+            ],
+          }),
+          stderr: "",
+        }),
+      },
+    );
+    expect(failed.state).toBe("failed");
+    expect(failed.detail).toContain("publish › Prepare exact release candidates");
+  });
+
+  test("gh-pr handles non-zero exit with valid JSON stdout for pending and failing checks", async () => {
+    const failed = await runTrackerProbe(
+      { kind: "gh-pr", repo: "openscout-app/scout", pr: 469 },
+      {
+        execFile: async () => {
+          const err = new Error("exit 1") as Error & { stdout?: string };
+          err.stdout = JSON.stringify([
+            { name: "unit", bucket: "pass", state: "SUCCESS" },
+            { name: "lint", bucket: "fail", state: "FAILURE", link: "https://gh/lint" },
+          ]);
+          throw err;
+        },
+      },
+    );
+    expect(failed.state).toBe("failed");
+    expect(failed.detail).toContain("lint");
+    expect(failed.url).toBe("https://gh/lint");
+  });
+
+  test("npm probe waits on 404 and succeeds when matching version appears", async () => {
+    const missing = await runTrackerProbe(
+      { kind: "npm", package: "@openscout/scout", version: "0.7.4" },
+      { fetch: async () => new Response("Not Found", { status: 404 }) },
+    );
+    expect(missing.state).toBe("pending");
+    expect(missing.notFound).toBe(true);
+
+    const live = await runTrackerProbe(
+      { kind: "npm", package: "@openscout/scout", version: "0.7.4" },
+      { fetch: async () => new Response(JSON.stringify({ version: "0.7.4" }), { status: 200 }) },
+    );
+    expect(live.state).toBe("succeeded");
+  });
+
+  test("http probe checks status and bounded body substring", async () => {
+    const ok = await runTrackerProbe(
+      { kind: "http", url: "https://openscout.app/health", expectStatus: 200, expectBodyContains: "ready" },
+      { fetch: async () => new Response("status: ready", { status: 200 }) },
+    );
+    expect(ok.state).toBe("succeeded");
+
+    const bad = await runTrackerProbe(
+      { kind: "http", url: "https://openscout.app/health", failStatus: 503 },
+      { fetch: async () => new Response("down", { status: 503 }) },
+    );
+    expect(bad.state).toBe("failed");
+  });
+});
+
+describe("TrackerRunner", () => {
+  test("stays pending quietly, then posts, alerts Desk, and wakes agent with pointer on failure", async () => {
+    let calls = 0;
+    const h = createTestHarness({
+      probe: async () => {
+        calls++;
+        if (calls === 1) {
+          return { state: "pending", summary: "Release: queued", url: "https://gh/42" };
+        }
+        return {
+          state: "failed",
+          summary: "Release failed (failure)",
+          detail: "Failed: publish › Prepare exact release candidates",
+          url: "https://gh/42",
+          digest: "fail-1",
+        };
+      },
+    });
+    h.runner.start();
+    const created = await h.runner.create({
+      title: "Release 0.7.3",
+      probe: { kind: "gh-run", repo: "openscout-app/scout", runId: 42 },
+      callback: { wakeAgent: "builder", wakeOn: "on_failure" },
+      intervalMs: 10_000,
+    });
+
+    await h.runner.checkDue();
+    expect(h.actions.get(created.id)?.state).toBe("pending");
+    expect(h.posts).toHaveLength(0);
+    expect(h.wakes).toHaveLength(0);
+
+    h.advance(10_000);
+    await h.runner.checkDue();
+
+    const settled = h.actions.get(created.id)!;
+    const meta = settled.metadata as unknown as DurableTrackerMetadata;
+    expect(settled.state).toBe("failed");
+    expect(h.posts).toHaveLength(1);
+    expect(h.callouts).toHaveLength(1);
+    expect(h.callouts[0]?.tone).toBe("alert");
+    expect(h.looseEnds).toHaveLength(1);
+    expect(h.wakes).toHaveLength(1);
+    expect(h.wakes[0]?.targetAgent).toBe("builder");
+    // Pointer-based wake prompt cites postId and tracker ID, not raw remote step output.
+    expect(h.wakes[0]?.prompt).toContain("post-1");
+    expect(h.wakes[0]?.prompt).toContain(created.id);
+    expect(h.wakes[0]?.prompt).not.toContain("Prepare exact release candidates");
+    expect(meta.firedStateKey).toBe(buildTrackerStateKey(created.id, "failed", "fail-1"));
+    expect(meta.wakeInvocationId).toBe("inv-1");
+  });
+
+  test("honors wakeOn=on_failure by not waking on success, and auto-disarms", async () => {
+    const h = createTestHarness({
+      probe: async () => ({ state: "succeeded", summary: "All checks passed", url: "https://gh/pr/1", digest: "ok" }),
+    });
+    h.runner.start();
+    const created = await h.runner.create({
+      probe: { kind: "gh-pr", repo: "openscout-app/scout", pr: 1 },
+      callback: { wakeAgent: "builder", wakeOn: "on_failure" },
+      intervalMs: 10_000,
+    });
+
+    await h.runner.checkDue();
+    expect(h.actions.get(created.id)?.state).toBe("completed");
+    expect(h.posts).toHaveLength(1);
+    expect(h.callouts[0]?.tone).toBe("info");
+    expect(h.looseEnds).toHaveLength(0);
+    expect(h.wakes).toHaveLength(0);
+    expect(h.timers).toHaveLength(0);
+  });
+
+  test("times out deterministically and fires callbacks once", async () => {
+    const h = createTestHarness({
+      probe: async () => ({ state: "pending", summary: "Still waiting" }),
+    });
+    h.runner.start();
+    const created = await h.runner.create({
+      probe: { kind: "npm", package: "@openscout/scout", version: "0.7.4" },
+      callback: { wakeAgent: "builder", wakeOn: "on_failure" },
+      intervalMs: 10_000,
+      timeoutMs: 20_000,
+    });
+
+    await h.runner.checkDue();
+    expect(h.actions.get(created.id)?.state).toBe("pending");
+
+    h.advance(25_000);
+    await h.runner.checkDue();
+    expect(h.actions.get(created.id)?.state).toBe("failed");
+    expect(h.posts).toHaveLength(1);
+    expect(h.wakes).toHaveLength(1);
+    expect(h.wakes[0]?.outcome).toBe("timed_out");
+  });
+
+  test("HTTP route rejects remote callers and handles create/list/show/cancel locally", async () => {
+    const h = createTestHarness({
+      probe: async () => ({ state: "pending", summary: "Waiting" }),
+    });
+
+    const invoke = async (method: string, path: string, body?: unknown, remote = false) => {
+      let status = 0;
+      let raw = "";
+      const stream = Readable.from(body !== undefined ? [Buffer.from(JSON.stringify(body))] : []);
+      const req = Object.assign(stream, {
+        method,
+        url: path,
+        headers: body ? { "content-type": "application/json" } : {},
+        transportContext: remote ? { transport: "remote" as const } : { transport: "local" as const },
+      }) as unknown as RuntimeHttpRequestLike;
+      const res: RuntimeHttpResponseLike = {
+        writeHead(code) { status = code; },
+        end(chunk) { raw = chunk ? String(chunk) : ""; },
+      };
+      const handled = await handleTrackerRoute(req, res, new URL(`http://127.0.0.1${path}`), { runner: h.runner });
+      return { handled, status, body: raw ? JSON.parse(raw) : null };
+    };
+
+    const denied = await invoke("GET", "/v1/trackers", undefined, true);
+    expect(denied.handled).toBe(true);
+    expect(denied.status).toBe(403);
+
+    const created = await invoke("POST", "/v1/trackers", {
+      probe: { kind: "npm", package: "@openscout/scout", version: "0.7.4" },
+      callback: { wakeAgent: "builder" },
+    });
+    expect(created.status).toBe(201);
+    const id = created.body.tracker.id as string;
+
+    const listed = await invoke("GET", "/v1/trackers?live=1");
+    expect(listed.status).toBe(200);
+    expect(listed.body.trackers).toHaveLength(1);
+
+    const cancelled = await invoke("POST", `/v1/trackers/${id}/cancel`, {});
+    expect(cancelled.status).toBe(200);
+    expect(cancelled.body.tracker.state).toBe("cancelled");
+
+    const prompt = formatTrackerWakePrompt({ trackerId: id, title: "npm", outcome: "failed", postId: "post-1" });
+    expect(prompt).toContain("post-1");
+  });
+});

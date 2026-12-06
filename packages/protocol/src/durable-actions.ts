@@ -14,7 +14,8 @@ export type DurableCheckbackMode =
   | "notify"
   | "scoutbot"
   | "agent"
-  | "routine";
+  | "routine"
+  | "tracker";
 
 export interface DurableCheckbackMetadata extends MetadataMap {
   dueAt: number;
@@ -59,6 +60,97 @@ export const SCOUT_ROUTINE_LIMITS = {
   /** Posts one firing may make. */
   postsPerRun: 3,
   codeCharacters: 16_000,
+} as const;
+
+export type ScoutTrackerProbe =
+  | {
+      kind: "gh-run";
+      repo: string;
+      runId?: number;
+      workflow?: string;
+      branch?: string;
+      tag?: string;
+    }
+  | {
+      kind: "gh-pr";
+      repo: string;
+      pr: number;
+    }
+  | {
+      kind: "npm";
+      package: string;
+      version: string;
+    }
+  | {
+      kind: "http";
+      url: string;
+      expectStatus?: number;
+      expectBodyContains?: string;
+      failStatus?: number;
+    };
+
+export type ScoutTrackerOutcomeState =
+  | "pending"
+  | "succeeded"
+  | "failed"
+  | "cancelled"
+  | "timed_out";
+
+export interface ScoutTrackerProbeResult {
+  state: Exclude<ScoutTrackerOutcomeState, "timed_out">;
+  summary: string;
+  url?: string;
+  detail?: string;
+  digest?: string;
+  /** True when the remote object has not appeared yet (honored during the first-run grace window). */
+  notFound?: boolean;
+}
+
+export type ScoutTrackerWakeOn = "on_failure" | "on_success" | "always";
+
+export interface ScoutTrackerCallback {
+  /** Publish a durable Feed post when the tracker settles. Defaults to true. */
+  post?: boolean;
+  /** Publish a Scout Desk callout (and looseEnd on failure/timeout). Defaults to true. */
+  notifyDesk?: boolean;
+  /** Optional Scout agent ID to wake with a pointer to the tracker outcome and post. */
+  wakeAgent?: ScoutId;
+  /** When to wake `wakeAgent`: defaults to "on_failure" if wakeAgent is set. */
+  wakeOn?: ScoutTrackerWakeOn;
+}
+
+export interface ScoutTrackerCheck {
+  at: number;
+  state: ScoutTrackerOutcomeState;
+  summary: string;
+  url?: string;
+  detail?: string;
+  error?: string;
+}
+
+export interface DurableTrackerMetadata extends DurableCheckbackMetadata {
+  mode: "tracker";
+  probe: ScoutTrackerProbe;
+  callback?: ScoutTrackerCallback;
+  intervalMs: number;
+  timeoutAt: number;
+  graceUntil: number;
+  checks: number;
+  lastCheck?: ScoutTrackerCheck;
+  firedStateKey?: string;
+  postId?: ScoutId;
+  wakeInvocationId?: ScoutId;
+  wakeError?: string;
+}
+
+export const SCOUT_TRACKER_LIMITS = {
+  minIntervalMs: 5_000,
+  defaultIntervalMs: 15_000,
+  defaultTimeoutMs: 30 * 60_000,
+  maxTimeoutMs: 24 * 60 * 60_000,
+  defaultGraceMs: 15_000,
+  maxTrackers: 50,
+  maxTitleChars: 120,
 } as const;
 
 export type DurableActionState =
