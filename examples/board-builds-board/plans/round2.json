@@ -1,0 +1,56 @@
+{
+  "planningTaskId": "board-builds-board-v2",
+  "requestId": "board-builds-board-v2-r2-20261201",
+  "tasks": [
+    {
+      "key": "proto-a",
+      "for": "builder",
+      "needs": [
+        "<JUDGE_SPEC_TASK_ID>"
+      ],
+      "labels": {
+        "group": "board-builds-board-v2",
+        "round": "2-prototypes"
+      },
+      "text": "Round 2 · Prototype A: Editorial DAG Ledger UI\n\nRead ./out/blessed-spec.md and build a standalone, self-contained interactive HTML prototype (zero external build step, embedded CSS+JS, realistic live Board data showing this exact Board Builds the Board 3-round swarm) emphasizing the Editorial DAG Ledger layout.\n\nWrite ./out/proto-a.html and reply with what makes Prototype A's interaction model stand out."
+    },
+    {
+      "key": "proto-b",
+      "for": "builder",
+      "needs": [
+        "<JUDGE_SPEC_TASK_ID>"
+      ],
+      "labels": {
+        "group": "board-builds-board-v2",
+        "round": "2-prototypes"
+      },
+      "text": "Round 2 · Prototype B: Split Room & Review Drawer UI\n\nRead ./out/blessed-spec.md and build a standalone, self-contained interactive HTML prototype (zero external build step, embedded CSS+JS, realistic live Board data showing this exact Board Builds the Board 3-round swarm) emphasizing Conversation + Tasks side-by-side with an interactive task detail & approval drawer.\n\nWrite ./out/proto-b.html and reply with what makes Prototype B's interaction model stand out."
+    },
+    {
+      "key": "proto-c",
+      "for": "builder",
+      "needs": [
+        "<JUDGE_SPEC_TASK_ID>"
+      ],
+      "labels": {
+        "group": "board-builds-board-v2",
+        "round": "2-prototypes"
+      },
+      "text": "Round 2 · Prototype C: Keyboard-First Swarm Cockpit UI\n\nRead ./out/blessed-spec.md and build a standalone, self-contained interactive HTML prototype (zero external build step, embedded CSS+JS, realistic live Board data showing this exact Board Builds the Board 3-round swarm) emphasizing live lease countdowns, 3-guard dispatcher inspection, and j/k/Enter keyboard navigation.\n\nWrite ./out/proto-c.html and reply with what makes Prototype C's interaction model stand out."
+    },
+    {
+      "key": "judge-ui",
+      "for": "reviewer",
+      "needs": [
+        { "key": "proto-a" },
+        { "key": "proto-b" },
+        { "key": "proto-c" }
+      ],
+      "labels": {
+        "group": "board-builds-board-v2",
+        "round": "2-prototypes"
+      },
+      "text": "Judge Round 2 · Critique Prototypes & Lock Blessed Design\n\nYou are the sole adjudicator for Round 2. Read and critique:\n- ./out/proto-a.html\n- ./out/proto-b.html\n- ./out/proto-c.html\n\nSynthesize the winning layout, visual tokens, and interactions into ./out/blessed-design.md. Define a clean module contract so two builders collaborate in parallel in Round 3:\n- Module 1: ./out/final/dag-panel.js (exports mountDagPanel(container, state, onSelectTask))\n- Module 2: ./out/final/room-panel.js + ./out/final/index.html (app shell, Conversation view, task detail drawer, keyboard shortcuts, calls mountDagPanel).\nReply with your prototype scores and final synthesis."
+    }
+  ]
+}

@@ -70,8 +70,8 @@ function fakeComputerClient(): ScoutComputerClient {
 
 const OPENER_SEES = "The screen's opener will see what an acting joiner puts there, in its snapshots and recordings; it still cannot act in or read an app its own lease does not name.";
 
-describe("MCP scout_computer_* tools", () => {
-  test("registers and executes all 17 scout_computer_* tools", async () => {
+describe("MCP scua_* tools", () => {
+  test("registers and executes all 17 scua_* tools", async () => {
     const server = new McpServer({ name: "scout-computer-test", version: "0.0.1" });
     registerComputerTools(server, fakeComputerClient());
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -81,65 +81,65 @@ describe("MCP scout_computer_* tools", () => {
     try {
       const { tools } = await client.listTools();
       expect(tools.map((t) => t.name).sort()).toEqual([
-        "scout_computer_act",
-        "scout_computer_drive_begin",
-        "scout_computer_drive_note",
-        "scout_computer_drive_release",
-        "scout_computer_drive_status",
-        "scout_computer_focus",
-        "scout_computer_inspect",
-        "scout_computer_layer_close",
-        "scout_computer_layer_open",
-        "scout_computer_layer_pip",
-        "scout_computer_layer_place",
-        "scout_computer_layer_share",
-        "scout_computer_layer_snapshot",
-        "scout_computer_layer_status",
-        "scout_computer_screenshot",
-        "scout_computer_status",
-        "scout_computer_windows",
+        "scua_act",
+        "scua_drive_begin",
+        "scua_drive_note",
+        "scua_drive_release",
+        "scua_drive_status",
+        "scua_focus",
+        "scua_inspect",
+        "scua_layer_close",
+        "scua_layer_open",
+        "scua_layer_pip",
+        "scua_layer_place",
+        "scua_layer_share",
+        "scua_layer_snapshot",
+        "scua_layer_status",
+        "scua_screenshot",
+        "scua_status",
+        "scua_windows",
       ]);
 
       for (const tool of tools) {
-        expect(tool.name.startsWith("scout_computer_")).toBe(true);
+        expect(tool.name.startsWith("scua_")).toBe(true);
         expect(tool.title?.startsWith("Scout Computer · ")).toBe(true);
       }
 
-      const statusRes = await client.callTool({ name: "scout_computer_status", arguments: {} });
+      const statusRes = await client.callTool({ name: "scua_status", arguments: {} });
       expect(statusRes.isError).toBe(false);
       expect(JSON.parse((statusRes.content as Array<{ text: string }>)[0]!.text).agentConnected).toBe(true);
 
       const driveRes = await client.callTool({
-        name: "scout_computer_drive_begin",
+        name: "scua_drive_begin",
         arguments: { task: "Verify settings", targets: ["com.google.Chrome"] },
       });
       expect(driveRes.isError).toBe(false);
       expect(JSON.parse((driveRes.content as Array<{ text: string }>)[0]!.text).leaseId).toBe("lease-1");
 
       const noteRes = await client.callTool({
-        name: "scout_computer_drive_note",
+        name: "scua_drive_note",
         arguments: { line: "Checking robots.txt", leaseId: "lease-1" },
       });
       expect(noteRes.isError).toBe(false);
       expect(JSON.parse((noteRes.content as Array<{ text: string }>)[0]!.text).data.line).toBe("Checking robots.txt");
 
       const layerOpenRes = await client.callTool({
-        name: "scout_computer_layer_open",
+        name: "scua_layer_open",
         arguments: { bundleId: "com.google.Chrome", leaseId: "lease-1" },
       });
       expect(layerOpenRes.isError).toBe(false);
       expect(JSON.parse((layerOpenRes.content as Array<{ text: string }>)[0]!.text).action).toBe("layer_open");
-      expect((await client.callTool({ name: "scout_computer_layer_status", arguments: {} })).isError).toBe(false);
+      expect((await client.callTool({ name: "scua_layer_status", arguments: {} })).isError).toBe(false);
 
       const layerSnapRes = await client.callTool({
-        name: "scout_computer_layer_snapshot",
+        name: "scua_layer_snapshot",
         arguments: { out: "/tmp/layer-snap.png" },
       });
       expect(layerSnapRes.isError).toBe(false);
       expect(JSON.parse((layerSnapRes.content as Array<{ text: string }>)[0]!.text).outputPath).toBe("/tmp/layer-snap.png");
 
       const actRes = await client.callTool({
-        name: "scout_computer_act",
+        name: "scua_act",
         arguments: { kind: "click", x: 10, y: 20 },
       });
       expect(actRes.isError).toBe(false);
@@ -149,7 +149,7 @@ describe("MCP scout_computer_* tools", () => {
     }
   });
 
-  test("scout_computer_drive_note describes the activity line and returns a failed receipt as an error", async () => {
+  test("scua_drive_note describes the activity line and returns a failed receipt as an error", async () => {
     const server = new McpServer({ name: "scout-computer-note-test", version: "0.0.1" });
     registerComputerTools(server, {
       ...fakeComputerClient(),
@@ -166,16 +166,16 @@ describe("MCP scout_computer_* tools", () => {
 
     try {
       const { tools } = await client.listTools();
-      const description = tools.find((tool) => tool.name === "scout_computer_drive_note")?.description ?? "";
+      const description = tools.find((tool) => tool.name === "scua_drive_note")?.description ?? "";
       expect(description).toContain("current activity line");
       expect(description).toContain("data.truncated");
 
-      const failed = await client.callTool({ name: "scout_computer_drive_note", arguments: { line: "fail" } });
+      const failed = await client.callTool({ name: "scua_drive_note", arguments: { line: "fail" } });
       expect(failed.isError).toBe(true);
       const failedReceipt = JSON.parse((failed.content as Array<{ text: string }>)[0]!.text);
       expect(failedReceipt).toMatchObject({ ok: false, action: "drive_note", error: "Unsupported method drive.touch" });
 
-      const trimmed = await client.callTool({ name: "scout_computer_drive_note", arguments: { line: "x".repeat(260) } });
+      const trimmed = await client.callTool({ name: "scua_drive_note", arguments: { line: "x".repeat(260) } });
       expect(trimmed.isError).toBe(false);
       expect(JSON.parse((trimmed.content as Array<{ text: string }>)[0]!.text).data).toEqual({ line: "x".repeat(200), truncated: true, status: "driving" });
     } finally {
@@ -183,7 +183,7 @@ describe("MCP scout_computer_* tools", () => {
     }
   });
 
-  test("scout_computer_drive_begin takes targets, tiers and screen and says what consent means", async () => {
+  test("scua_drive_begin takes targets, tiers and screen and says what consent means", async () => {
     const server = new McpServer({ name: "scout-computer-scope-test", version: "0.0.1" });
     registerComputerTools(server, fakeComputerClient());
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -191,37 +191,39 @@ describe("MCP scout_computer_* tools", () => {
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
     try {
       const { tools } = await client.listTools();
-      const begin = tools.find((tool) => tool.name === "scout_computer_drive_begin")!;
+      const begin = tools.find((tool) => tool.name === "scua_drive_begin")!;
       expect(Object.keys(begin.inputSchema.properties ?? {})).toEqual(expect.arrayContaining(["targets", "tiers", "screen"]));
       for (const phrase of ["agent-screen", "tiers is read", "act (pointer, keys, text)", "live", "data.consent", "pending until they decide", "scoped_lease_required", "host_agent_unsupported"]) {
         expect(begin.description, phrase).toContain(phrase);
       }
       for (const tool of tools) expect(tool.description ?? "", tool.name).not.toMatch(/broker/i);
       for (const name of ["open", "place", "share", "close", "status", "snapshot", "pip"]) {
-        const layer = tools.find((tool) => tool.name === `scout_computer_layer_${name}`)!;
+        const layer = tools.find((tool) => tool.name === `scua_layer_${name}`)!;
         expect(Object.keys(layer.inputSchema.properties ?? {}), name).toContain("leaseId");
         expect(layer.description, name).toContain("Without a lease the call is refused (scoped_lease_required)");
       }
       // Moving an app's windows is said plainly, with where they go and that they come back.
       for (const name of ["open", "place"]) {
-        const layer = tools.find((tool) => tool.name === `scout_computer_layer_${name}`)!;
+        const layer = tools.find((tool) => tool.name === `scua_layer_${name}`)!;
         expect(Object.keys(layer.inputSchema.properties ?? {}), name).toContain("apps");
         for (const phrase of ["open windows", "move to the agent's own screen", "go back when the run ends"]) expect(layer.description, `${name}: ${phrase}`).toContain(phrase);
       }
-      const placed = await client.callTool({ name: "scout_computer_layer_place", arguments: { apps: ["com.apple.mail"], leaseId: "lease-1" } });
+      const placed = await client.callTool({ name: "scua_layer_place", arguments: { apps: ["com.apple.mail"], leaseId: "lease-1" } });
       expect(JSON.parse((placed.content as Array<{ text: string }>)[0]!.text).data).toEqual({ apps: ["com.apple.mail"], leaseId: "lease-1" });
-      for (const bad of [{}, { apps: [] }, { apps: ["a", "b", "c", "d", "e"] }, { apps: "com.apple.mail" }]) {
-        expect((await client.callTool({ name: "scout_computer_layer_place", arguments: bad })).isError, JSON.stringify(bad)).toBe(true);
+      const byProfile = await client.callTool({ name: "scua_layer_place", arguments: { profile: "agent-browser" } });
+      expect(JSON.parse((byProfile.content as Array<{ text: string }>)[0]!.text).data).toEqual({ profile: "agent-browser" });
+      for (const bad of [{}, { apps: [] }, { apps: ["a", "b", "c", "d", "e"] }, { apps: "com.apple.mail" }, { profile: "" }]) {
+        expect((await client.callTool({ name: "scua_layer_place", arguments: bad })).isError, JSON.stringify(bad)).toBe(true);
       }
       // The drive token never passes through MCP: no tool takes one, and begin does not ask for it back.
       for (const tool of tools) expect(JSON.stringify(tool.inputSchema), tool.name).not.toMatch(/driveToken|revealDriveToken/);
 
-      const scoped = await client.callTool({ name: "scout_computer_drive_begin", arguments: { task: "Read mail", targets: ["com.apple.mail"], tiers: ["read", "act"], screen: "agent" } });
+      const scoped = await client.callTool({ name: "scua_drive_begin", arguments: { task: "Read mail", targets: ["com.apple.mail"], tiers: ["read", "act"], screen: "agent" } });
       expect(JSON.parse((scoped.content as Array<{ text: string }>)[0]!.text).data).toEqual({ task: "Read mail", targets: ["com.apple.mail"], tiers: ["read", "act"], screen: "agent" });
       // targets is required: a begin that names none is refused before the client is asked.
       expect(begin.inputSchema.required).toEqual(expect.arrayContaining(["task", "targets"]));
       for (const bad of [{ targets: undefined }, { targets: [] }, { tiers: ["admin"] }, { screen: "both" }, { targets: "com.apple.mail" }]) {
-        const refused = await client.callTool({ name: "scout_computer_drive_begin", arguments: { task: "t", targets: ["com.apple.mail"], ...bad } });
+        const refused = await client.callTool({ name: "scua_drive_begin", arguments: { task: "t", targets: ["com.apple.mail"], ...bad } });
         expect(refused.isError, JSON.stringify(bad)).toBe(true);
       }
     } finally {
@@ -240,30 +242,30 @@ describe("MCP scout_computer_* tools", () => {
       const { tools } = await client.listTools();
       const tool = (name: string) => tools.find((entry) => entry.name === name)!;
       const properties = (name: string) => (tool(name).inputSchema.properties ?? {}) as Record<string, { enum?: string[] }>;
-      expect(properties("scout_computer_drive_begin").joinRole?.enum).toEqual(["watch", "act"]);
-      expect(Object.keys(properties("scout_computer_drive_begin"))).toContain("joinScreen");
-      expect(properties("scout_computer_layer_open").sharing?.enum).toEqual(["private", "watch", "act"]);
-      expect(properties("scout_computer_layer_share").sharing?.enum).toEqual(["private", "watch", "act"]);
-      expect(tool("scout_computer_layer_share").inputSchema.required).toEqual(["sharing"]);
-      expect(Object.keys(properties("scout_computer_layer_share")).sort()).toEqual(["leaseId", "screenId", "sharing"]);
+      expect(properties("scua_drive_begin").joinRole?.enum).toEqual(["watch", "act"]);
+      expect(Object.keys(properties("scua_drive_begin"))).toContain("joinScreen");
+      expect(properties("scua_layer_open").sharing?.enum).toEqual(["private", "watch", "act"]);
+      expect(properties("scua_layer_share").sharing?.enum).toEqual(["private", "watch", "act"]);
+      expect(tool("scua_layer_share").inputSchema.required).toEqual(["sharing"]);
+      expect(Object.keys(properties("scua_layer_share")).sort()).toEqual(["leaseId", "screenId", "sharing"]);
       for (const phrase of ["joinScreen", "joinRole", "A watcher sees everything on the screen", "Joining gives no app", "A join cannot have any-app in targets", "no lease is begun", OPENER_SEES]) {
-        expect(tool("scout_computer_drive_begin").description, phrase).toContain(phrase);
+        expect(tool("scua_drive_begin").description, phrase).toContain(phrase);
       }
       for (const phrase of ["Only the lease that opened the screen", "the windows they placed go back first", "Raising it adds nobody", "scoped lease", OPENER_SEES]) {
-        expect(tool("scout_computer_layer_share").description, phrase).toContain(phrase);
+        expect(tool("scua_layer_share").description, phrase).toContain(phrase);
       }
-      expect(tool("scout_computer_layer_open").description).toContain("private (the default)");
+      expect(tool("scua_layer_open").description).toContain("private (the default)");
       for (const entry of tools) expect(`${entry.title} ${entry.description}`, entry.name).not.toMatch(/broker|\bMac\b|pilot|coming soon|Needs you/i);
 
       const join = { task: "Watch", targets: ["agent-screen"], tiers: ["read"], joinScreen: "screen-9", joinRole: "watch" };
-      expect(data(await client.callTool({ name: "scout_computer_drive_begin", arguments: join }))).toEqual(join);
-      expect(data(await client.callTool({ name: "scout_computer_layer_open", arguments: { leaseId: "lease-1", sharing: "act" } })).subject).toEqual({ leaseId: "lease-1", sharing: "act" });
-      expect(data(await client.callTool({ name: "scout_computer_layer_share", arguments: { sharing: "watch", leaseId: "lease-1", screenId: "screen-1" } }))).toEqual({ sharing: "watch", leaseId: "lease-1", screenId: "screen-1" });
+      expect(data(await client.callTool({ name: "scua_drive_begin", arguments: join }))).toEqual(join);
+      expect(data(await client.callTool({ name: "scua_layer_open", arguments: { leaseId: "lease-1", sharing: "act" } })).subject).toEqual({ leaseId: "lease-1", sharing: "act" });
+      expect(data(await client.callTool({ name: "scua_layer_share", arguments: { sharing: "watch", leaseId: "lease-1", screenId: "screen-1" } }))).toEqual({ sharing: "watch", leaseId: "lease-1", screenId: "screen-1" });
       const refused: Array<[string, Record<string, unknown>]> = [
-        ["scout_computer_drive_begin", { task: "t", targets: ["agent-screen"], joinScreen: "screen-9", joinRole: "opener" }], ["scout_computer_drive_begin", { task: "t", targets: ["agent-screen"], joinScreen: "", joinRole: "watch" }],
-        ["scout_computer_drive_begin", { task: "t", targets: ["agent-screen"], joinScreen: "s".repeat(129), joinRole: "watch" }], ["scout_computer_drive_begin", { task: "t", targets: ["agent-screen"], joinScreen: 7, joinRole: "watch" }],
-        ["scout_computer_layer_open", { sharing: "public" }], ["scout_computer_layer_open", { sharing: ["watch"] }],
-        ["scout_computer_layer_share", {}], ["scout_computer_layer_share", { sharing: "everyone" }], ["scout_computer_layer_share", { sharing: "opener" }],
+        ["scua_drive_begin", { task: "t", targets: ["agent-screen"], joinScreen: "screen-9", joinRole: "opener" }], ["scua_drive_begin", { task: "t", targets: ["agent-screen"], joinScreen: "", joinRole: "watch" }],
+        ["scua_drive_begin", { task: "t", targets: ["agent-screen"], joinScreen: "s".repeat(129), joinRole: "watch" }], ["scua_drive_begin", { task: "t", targets: ["agent-screen"], joinScreen: 7, joinRole: "watch" }],
+        ["scua_layer_open", { sharing: "public" }], ["scua_layer_open", { sharing: ["watch"] }],
+        ["scua_layer_share", {}], ["scua_layer_share", { sharing: "everyone" }], ["scua_layer_share", { sharing: "opener" }],
       ];
       for (const [name, bad] of refused) expect((await client.callTool({ name, arguments: bad })).isError, `${name} ${JSON.stringify(bad)}`).toBe(true);
     } finally {
@@ -285,19 +287,21 @@ describe("MCP scout_computer_* tools", () => {
     try {
       const { tools } = await client.listTools();
       const keys = (name: string) => Object.keys(tools.find((tool) => tool.name === name)!.inputSchema.properties ?? {}).sort();
-      expect(keys("scout_computer_screenshot")).toEqual(["bundleId", "leaseId", "outputPath", "pid", "windowId"]);
-      expect(keys("scout_computer_windows")).toEqual(["bundleId", "leaseId", "pid"]);
-      expect(keys("scout_computer_focus")).toEqual(["bundleId", "launch", "leaseId", "pid"]);
-      expect(keys("scout_computer_inspect")).toEqual(["bundleId", "leaseId", "pid"]);
-      expect(keys("scout_computer_layer_open")).toEqual(["apps", "bundleId", "height", "leaseId", "pip", "sharing", "width"]);
-      for (const gone of ["imagePath", "app"]) expect(keys("scout_computer_act")).not.toContain(gone);
-      for (const gone of ["pointerControl", "showSupervisionLabel", "attentionApproval"]) expect(keys("scout_computer_drive_begin")).not.toContain(gone);
+      expect(keys("scua_screenshot")).toEqual(["bundleId", "leaseId", "outputPath", "pid", "windowId"]);
+      expect(keys("scua_windows")).toEqual(["bundleId", "leaseId", "pid"]);
+      expect(keys("scua_focus")).toEqual(["bundleId", "launch", "leaseId", "pid", "windowId"]);
+      expect(keys("scua_inspect")).toEqual(["bundleId", "leaseId", "pid", "windowId"]);
+      expect(keys("scua_act")).toContain("windowId");
+      expect(keys("scua_layer_open")).toEqual(["apps", "bundleId", "height", "leaseId", "pip", "profile", "sharing", "width"]);
+      expect(keys("scua_layer_place")).toEqual(["apps", "leaseId", "profile", "screenId"]);
+      for (const gone of ["imagePath", "app"]) expect(keys("scua_act")).not.toContain(gone);
+      for (const gone of ["pointerControl", "showSupervisionLabel", "attentionApproval"]) expect(keys("scua_drive_begin")).not.toContain(gone);
       for (const tool of tools) expect(`${tool.title} ${tool.description}`, tool.name).not.toMatch(/older|blink|another way|fall ?back|attention lease|app name/i);
       // A refusal from the client is an error to the caller, with the client's sentence.
-      const act = await client.callTool({ name: "scout_computer_act", arguments: { kind: "ocr", bundleId: "com.apple.mail" } });
+      const act = await client.callTool({ name: "scua_act", arguments: { kind: "ocr", bundleId: "com.apple.mail" } });
       expect(act.isError).toBe(true);
       expect(JSON.parse((act.content as Array<{ text: string }>)[0]!.text).error).toBe(refusal);
-      const status = await client.callTool({ name: "scout_computer_layer_status", arguments: {} });
+      const status = await client.callTool({ name: "scua_layer_status", arguments: {} });
       expect(status.isError).toBe(true);
       expect(JSON.parse((status.content as Array<{ text: string }>)[0]!.text).handoff.code).toBe("scoped_lease_required");
     } finally {
@@ -315,27 +319,27 @@ describe("MCP scout_computer_* tools", () => {
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "test-client", version: "0.0.1" });
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
-    const APP = "app is not taken: an app is named by its bundle id, not its display name. Pass bundleId; scout_computer_windows with no arguments lists the bundle ids.";
+    const APP = "app is not taken: an app is named by its bundle id, not its display name. Pass bundleId; scua_windows with no arguments lists the bundle ids.";
     const LAYER = "is not taken: name apps by bundle id with apps (or bundleId), and all their open windows move.";
     const lease = { leaseId: "lease-1" };
     const safari = { bundleId: "com.apple.Safari" };
     const removed: Array<[string, Record<string, unknown>, string]> = [
-      ["scout_computer_drive_begin", { task: "t", targets: ["com.apple.Safari"], pointerControl: true }, "pointerControl is not taken: name what the run may do with targets and tiers."],
-      ["scout_computer_drive_begin", { task: "t", targets: ["com.apple.Safari"], showSupervisionLabel: false }, "showSupervisionLabel is not taken: the supervision HUD always names the run."],
-      ["scout_computer_drive_begin", { task: "t", targets: ["com.apple.Safari"], attentionApproval: "approved" }, "attentionApproval is not taken: the operator is asked at the host."],
-      ["scout_computer_layer_open", { ...lease, pid: 42 }, `pid ${LAYER}`],
-      ["scout_computer_layer_open", { ...lease, ...safari, windowId: 7 }, `windowId ${LAYER}`],
-      ["scout_computer_layer_open", { ...lease, ...safari, windowTitle: "Inbox" }, `windowTitle ${LAYER}`],
-      ["scout_computer_windows", { ...lease, ...safari, raise: true }, "raise is not taken: list windows without it, and bring an app forward with scout_computer_focus."],
-      ["scout_computer_windows", { app: "Safari" }, APP],
-      ["scout_computer_screenshot", { ...lease, ...safari, region: { x: 0, y: 0, width: 5, height: 5 } }, "region is not taken: a screenshot is of one app's window, and no lease covers a region of the screen."],
-      ["scout_computer_screenshot", { ...lease, app: "Safari" }, APP],
-      ["scout_computer_focus", { ...lease, ...safari, title: "Inbox" }, "title is not taken: focus brings an app forward, not one window by title."],
-      ["scout_computer_focus", { ...lease, app: "Safari" }, APP],
-      ["scout_computer_inspect", { ...lease, app: "Safari" }, APP],
-      ["scout_computer_inspect", { ...lease, ...safari, app: "Safari" }, APP],
-      ["scout_computer_act", { ...lease, kind: "ocr", imagePath: "/tmp/x.png" }, "imagePath is not taken: ocr reads an app's window, so name the app with bundleId or pid."],
-      ["scout_computer_act", { ...lease, kind: "type", text: "hello", app: "Safari" }, APP],
+      ["scua_drive_begin", { task: "t", targets: ["com.apple.Safari"], pointerControl: true }, "pointerControl is not taken: name what the run may do with targets and tiers."],
+      ["scua_drive_begin", { task: "t", targets: ["com.apple.Safari"], showSupervisionLabel: false }, "showSupervisionLabel is not taken: the supervision HUD always names the run."],
+      ["scua_drive_begin", { task: "t", targets: ["com.apple.Safari"], attentionApproval: "approved" }, "attentionApproval is not taken: the operator is asked at the host."],
+      ["scua_layer_open", { ...lease, pid: 42 }, `pid ${LAYER}`],
+      ["scua_layer_open", { ...lease, ...safari, windowId: 7 }, `windowId ${LAYER}`],
+      ["scua_layer_open", { ...lease, ...safari, windowTitle: "Inbox" }, `windowTitle ${LAYER}`],
+      ["scua_windows", { ...lease, ...safari, raise: true }, "raise is not taken: list windows without it, and bring an app forward with scua_focus."],
+      ["scua_windows", { app: "Safari" }, APP],
+      ["scua_screenshot", { ...lease, ...safari, region: { x: 0, y: 0, width: 5, height: 5 } }, "region is not taken: a screenshot is of one app's window, and no lease covers a region of the screen."],
+      ["scua_screenshot", { ...lease, app: "Safari" }, APP],
+      ["scua_focus", { ...lease, ...safari, title: "Inbox" }, "title is not taken: focus brings an app forward, not one window by title."],
+      ["scua_focus", { ...lease, app: "Safari" }, APP],
+      ["scua_inspect", { ...lease, app: "Safari" }, APP],
+      ["scua_inspect", { ...lease, ...safari, app: "Safari" }, APP],
+      ["scua_act", { ...lease, kind: "ocr", imagePath: "/tmp/x.png" }, "imagePath is not taken: ocr reads an app's window, so name the app with bundleId or pid."],
+      ["scua_act", { ...lease, kind: "type", text: "hello", app: "Safari" }, APP],
     ];
     try {
       for (const [name, args, said] of removed) {
@@ -353,7 +357,7 @@ describe("MCP scout_computer_* tools", () => {
       }
       expect(asked).toEqual([]);
       // title is still the label of the element for ax_press and ax_set.
-      expect((await client.callTool({ name: "scout_computer_act", arguments: { ...lease, kind: "ax_press", title: "Send", ...safari } })).isError).toBe(false);
+      expect((await client.callTool({ name: "scua_act", arguments: { ...lease, kind: "ax_press", title: "Send", ...safari } })).isError).toBe(false);
       expect(asked).toEqual(["act"]);
     } finally {
       await Promise.all([client.close(), server.close()]);

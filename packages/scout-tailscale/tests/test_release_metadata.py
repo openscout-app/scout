@@ -14,19 +14,19 @@ class ReleaseMetadata(unittest.TestCase):
     def test_version_protocol_and_runtime_requirements_agree(self):
         project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
         self.assertEqual(project["version"], __version__)
-        self.assertEqual(__version__, "0.3.2")
+        self.assertEqual(__version__, "0.4.0")
         self.assertEqual(PROTOCOL, "scout-guest/1")
         self.assertEqual(project["requires-python"], ">=3.11")
-        self.assertEqual(project["dependencies"], ["cryptography>=42,<51"])
+        self.assertEqual(project["dependencies"], ["cryptography>=48,<51"])
         self.assertEqual(project["license"], "MIT")
         self.assertEqual(project["license-files"], ["LICENSE"])
         self.assertEqual(project["scripts"], {"scout-tailscale": "scout_tailscale.cli:main"})
 
     def test_docs_do_not_claim_candidate_is_published(self):
         readme = (ROOT / "README.md").read_text()
-        self.assertIn("0.3.2, not published", readme)
+        self.assertIn("0.4.0, not published", readme)
         self.assertNotIn("releases/download/", readme)
-        self.assertIn("0.3.2 (unreleased candidate)", (ROOT / "CHANGELOG.md").read_text())
+        self.assertIn("0.4.0 (unreleased candidate)", (ROOT / "CHANGELOG.md").read_text())
         self.assertIn("it does not tag, upload, publish", (ROOT / "RELEASE.md").read_text())
 
     def test_bootstrap_help_describes_manual_enrollment(self):

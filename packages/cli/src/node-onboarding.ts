@@ -35,6 +35,7 @@ import {
   type ScoutOwnedRuntimeCatalog,
   type ScoutRuntimeCapabilityCatalog,
 } from "@openscout/runtime";
+import { SCOUT_APP_VERSION } from "./lib/shared/product.ts";
 import { resolve } from "node:path";
 
 type JsonMode = "plain" | "json";
@@ -108,7 +109,7 @@ try {
 }
 
 function writeHelp(): void {
-  const version = process.env.SCOUT_APP_VERSION?.trim();
+  const version = SCOUT_APP_VERSION;
   process.stdout.write(`${version ? `Scout ${version}` : "Scout"} headless CLI
 
 Usage:
@@ -441,9 +442,17 @@ async function runDoctorCommand(args: string[]): Promise<void> {
     catalog,
   });
   const support = resolveOpenScoutSupportPaths();
+  const coreReport = await loadScoutCoreReport({ catalog });
+  const assessment = coreReport.service.state === "working"
+    ? "ready"
+    : coreReport.service.state === "impaired"
+      ? "impaired"
+      : "inconclusive";
   const report = {
     schema: "scout.doctor.core.node/v1",
-    coreReport: await loadScoutCoreReport({ catalog }),
+    ok: assessment === "ready",
+    assessment,
+    coreReport,
     scope: "core",
     appReadiness: APP_READINESS_UNCHECKED,
     currentDirectory: options.currentDirectory,
@@ -458,6 +467,7 @@ async function runDoctorCommand(args: string[]): Promise<void> {
       detail: "Node headless doctor does not run macOS scoutd repairs.",
     },
   };
+  process.exitCode = assessment === "ready" ? 0 : assessment === "impaired" ? 1 : 2;
   if (options.output === "json") {
     writeJson(report);
     return;

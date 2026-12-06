@@ -554,7 +554,8 @@ export async function runMeshTrustInstallGrantCommand(
   const options = parseMeshTrustInstallGrantArgs(args);
   const raw = readCardSource(options.source);
   const card = parseCardPayload(raw);
-  if (!verifySignedNodeCard(card)) {
+  // A genuine card from a pre-0.7.2 Scout is refused below with the upgrade.
+  if (!verifySignedNodeCard(card, Date.now(), { requirePostQuantum: false })) {
     throw new ScoutCliError("install-grant: card failed verification");
   }
   const peer = await installMeshGrantFromCard(resolveScoutBrokerUrl(), card, options.tier);

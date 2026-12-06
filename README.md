@@ -285,6 +285,8 @@ and the [release guide](./docs/releases.md).
 ## Go deeper
 
 - [Quickstart](./docs/quickstart.md)
+- [Hosted Chat MCP & Runtime Hub](./docs/hosted-chat-hub.md) and [Scout for Antigravity](./plugins/antigravity/README.md)
+- [Vercel Board integration](./docs/vercel-board-guide.md)
 - [CLI guide](./packages/cli/README.md)
 - [Architecture](./docs/architecture.md) and [concepts](./docs/concepts.md)
 - [Crew roles](./docs/crew.md)

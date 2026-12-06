@@ -757,7 +757,7 @@ export function startBridgeServerTRPC(options: {
 
         if (secure && identity) {
           // --- Secure mode: Noise handshake first, then tRPC ----------------
-          const socketAdapter: SocketLike = { send: (data) => ws.send(data) };
+          const socketAdapter: SocketLike = { send: (data) => ws.send(data), close: (code, reason) => ws.close(code, reason) };
 
           const transport = new SecureTransport(
             socketAdapter,

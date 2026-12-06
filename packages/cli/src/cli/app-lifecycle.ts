@@ -24,9 +24,9 @@
 
 import { spawnSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 
-import { classifyScoutBridge } from "./machine-update.ts";
+import { classifyScoutBridgeCommand } from "@openscout/runtime/routing";
 
 export type ProcessRecord = {
   pid: number;
@@ -101,6 +101,12 @@ export type AppBundlePaths = {
    * answer by descent.
    */
   serviceRoot: string | null;
+  /**
+   * True for legacy Scout.app bundles that embed Contents/Library/LoginItems/ScoutMenu.app.
+   * False for Electron Scout Desktop.app, which owns its menu bar item in-process.
+   * Defaults to true when omitted in test fixtures.
+   */
+  hasEmbeddedMenu?: boolean;
 };
 
 export type LifecycleProcess = ProcessRecord & {
@@ -167,12 +173,15 @@ export function serviceRootForBundle(appBundlePath: string): string | null {
 
 export function resolveAppBundlePaths(appBundlePath: string): AppBundlePaths {
   const menuBundlePath = join(appBundlePath, "Contents", "Library", "LoginItems", "ScoutMenu.app");
+  const hasEmbeddedMenu = existsSync(menuBundlePath);
+  const fallbackExecutable = basename(appBundlePath, ".app") || "Scout";
   return {
     appBundlePath,
     menuBundlePath,
-    appExecutable: join(appBundlePath, "Contents", "MacOS", readBundleExecutableName(appBundlePath, "Scout")),
+    appExecutable: join(appBundlePath, "Contents", "MacOS", readBundleExecutableName(appBundlePath, fallbackExecutable)),
     menuExecutable: join(menuBundlePath, "Contents", "MacOS", readBundleExecutableName(menuBundlePath, "ScoutMenu")),
     serviceRoot: serviceRootForBundle(appBundlePath),
+    hasEmbeddedMenu,
   };
 }
 
@@ -422,8 +431,8 @@ export function classifyProcesses(
     }
     // The suite's own mesh bridge, supervised by scout-base. Harness-held and
     // legacy launchd bridges are not descendants of our service roots; they
-    // stay out of the tree (machine-update reports them as unmanaged).
-    if (classifyScoutBridge(record.args) === "mesh") {
+    // stay out of the tree (they are reported as unmanaged).
+    if (classifyScoutBridgeCommand(record.args) === "mesh") {
       if (supervisedIsOurs(record)) push(record, "bridge", true);
       continue;
     }
@@ -453,7 +462,24 @@ export function classifyProcesses(
       push(record, "menu", argvZeroIs(record, expectedMenu), expectedMenu);
       continue;
     }
+    if (
+      record.args.includes("/Scout Desktop.app/Contents/Frameworks/")
+      || record.args.includes(`${expected.appBundlePath}/Contents/Frameworks/`)
+    ) {
+      continue;
+    }
+    if (
+      record.args.includes("/Scout Desktop.app/Contents/MacOS/Scout Desktop")
+      && !record.args.includes("/Frameworks/")
+    ) {
+      push(record, "app", argvZeroIs(record, expectedApp), expectedApp);
+      continue;
+    }
     if (matchesName(record, "Scout")) {
+      const rest = record.args.slice(record.command.length);
+      if (rest.startsWith(" ") && /^ [^/\s]*\.app\//.test(rest)) {
+        continue;
+      }
       push(record, "app", argvZeroIs(record, expectedApp), expectedApp);
       continue;
     }
@@ -803,7 +829,7 @@ export function verifyTree(tree: LifecycleTree): VerifyProblem[] {
   ownedBy(web, broker, "web");
 
   const app = single("app");
-  const menu = single("menu");
+  const menu = tree.expected.hasEmbeddedMenu === false ? null : single("menu");
 
   const pairing = single("pairing");
   // Pairing normally belongs to the canonical base process. A direct

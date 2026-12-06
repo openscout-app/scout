@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { scoutBrokerPaths, type VercelBoardChannelDispatchConfig, type VercelBoardClaimStatus, type VercelBoardDispatchConfig, type VercelBoardDispatchDecision, type VercelBoardDispatcherStatus, type VercelBoardDispatchRunResponse, type VercelBoardClaimResponse, type VercelBoardConnectResponse, type VercelBoardConnectionStatus, type VercelBoardCredentialReference, type VercelBoardHandoff, type VercelBoardHandoffsResponse, type VercelBoardMessagesResponse, type VercelBoardPlanRequest, type VercelBoardPlanResponse, type VercelBoardPlanTask, type VercelBoardPromoteResponse, type VercelBoardRoleResponse } from "@openscout/protocol";
+import { scoutBrokerPaths, type VercelBoardChannelDispatchConfig, type VercelBoardClaimStatus, type VercelBoardDispatchConfig, type VercelBoardDispatchDecision, type VercelBoardDispatcherStatus, type VercelBoardDispatchRunResponse, type VercelBoardClaimResponse, type VercelBoardConnectResponse, type VercelBoardConnectionStatus, type VercelBoardCredentialReference, type VercelBoardFollowResponse, type VercelBoardHandoff, type VercelBoardHandoffsResponse, type VercelBoardMessagesResponse, type VercelBoardPlanRequest, type VercelBoardPlanResponse, type VercelBoardPlanTask, type VercelBoardPromoteResponse, type VercelBoardRoleResponse } from "@openscout/protocol";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { claimedSessionId } from "../../lib/core/broker/sender.ts";
@@ -15,6 +15,7 @@ export const VERCEL_BOARD_HELP = [
   "    [--id <connection>] [--channels scout/work,scout/decisions] [--mirror <channel>,...] [--follow-mode channels|board] [--probe-channel scout/probe] [--allow <principal>,...] [--no-probe]",
   "    [--roles scout,builder,reviewer] [--self-serve <channel>,...] [--sync-channels <channel>,...]",
   "scout integration status vercel-board [--connection <id>]",
+  "scout integration follow vercel-board --connection <id> --channel <channel> [--remove]",
   "scout integration claim vercel-board --connection <id> --task <board task id> --agent <scout agent id> [--confirm-owner]",
   "scout integration promote vercel-board --connection <id> --task <board task id>",
   "scout integration plan vercel-board --connection <id> --channel <channel> --file <plan.json> [--planning-task <id>] [--request-id <key>] [--post]",
@@ -76,7 +77,7 @@ export const VERCEL_BOARD_HELP = [
 
 type Parsed = {
   method: "GET" | "POST"; path: string; body?: Record<string, unknown>;
-  kind: "connect" | "status" | "claim" | "promote" | "plan" | "role" | "messages" | "handoffs" | "dispatcher" | "dispatcher-explain" | "dispatcher-run" | "dispatcher-set";
+  kind: "connect" | "follow" | "status" | "claim" | "promote" | "plan" | "role" | "messages" | "handoffs" | "dispatcher" | "dispatcher-explain" | "dispatcher-run" | "dispatcher-set";
   post?: boolean;
   /** dispatcher-set: the change to make to the saved settings, read first. */
   change?: (current: VercelBoardDispatchConfig) => VercelBoardDispatchConfig;
@@ -86,6 +87,7 @@ type Parsed = {
 
 const VALUE_FLAGS: Record<string, string[]> = {
   connect: ["--url", "--team", "--board", "--credential", "--id", "--channels", "--mirror", "--follow-mode", "--probe-channel", "--allow", "--roles", "--self-serve", "--sync-channels"],
+  follow: ["--connection", "--channel"],
   status: ["--connection"],
   claim: ["--connection", "--task", "--agent"],
   promote: ["--connection", "--task"],
@@ -97,6 +99,7 @@ const VALUE_FLAGS: Record<string, string[]> = {
 };
 const BOOLEAN_FLAGS: Record<string, string[]> = {
   connect: ["--no-probe"],
+  follow: ["--remove"],
   status: [],
   claim: ["--confirm-owner"],
   promote: [],
@@ -186,6 +189,20 @@ export function parseVercelBoardCommand(args: string[], env: NodeJS.ProcessEnv =
   const list = (value: string | undefined) => value?.split(",").map(item => item.trim()).filter(Boolean);
   if (command === "status") {
     return { kind: "status", method: "GET", path: `${scoutBrokerPaths.v1.vercelBoardStatus}${flags["--connection"] ? `?connection=${encodeURIComponent(flags["--connection"])}` : ""}` };
+  }
+  if (command === "follow") {
+    for (const flag of ["--connection", "--channel"]) if (!flags[flag]) throw new ScoutCliError(`scout integration follow vercel-board requires ${flag}.`);
+    return {
+      kind: "follow",
+      method: "POST",
+      path: scoutBrokerPaths.v1.vercelBoardFollow,
+      body: {
+        connectionId: flags["--connection"],
+        channel: flags["--channel"],
+        actorId: "operator",
+        ...(switches.has("--remove") ? { remove: true } : {}),
+      },
+    };
   }
   if (command === "claim") {
     for (const flag of ["--connection", "--task", "--agent"]) if (!flags[flag]) throw new ScoutCliError(`scout integration claim vercel-board requires ${flag}.`);
@@ -473,6 +490,16 @@ export async function runVercelBoardCommand(context: ScoutCommandContext, args: 
   if (request.kind === "status") {
     const connections = (payload.connections ?? []) as VercelBoardConnectionStatus[];
     context.output.writeValue(payload, () => connections.length ? connections.map(formatStatus).join("\n\n") : "No Vercel Board connections. Run: scout integration vercel-board --help");
+    return;
+  }
+  if (request.kind === "follow") {
+    const followed = payload as VercelBoardFollowResponse;
+    context.output.writeValue(payload, () => {
+      if (followed.followed) {
+        return `${followed.changed ? "Following" : "Already following"} ${followed.channel} on ${followed.connectionId}.${followed.conversationId ? ` Room: ${followed.conversationId}` : ""}`;
+      }
+      return `${followed.changed ? "Unfollowed" : "Not following"} ${followed.channel} on ${followed.connectionId}.`;
+    });
     return;
   }
   if (request.kind === "claim") {

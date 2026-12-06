@@ -14,6 +14,7 @@ import { gunzipSync } from "node:zlib";
 import { dirname, isAbsolute, resolve, sep } from "node:path";
 
 import {
+  appendContinuationAudit,
   continuationAuditPath,
   continuationPermissionScopes,
   continuationPolicyPath,
@@ -417,17 +418,7 @@ export function appendPermissionRule(
   auditPath = continuationAuditPath(),
 ): { added: boolean; dryRun: PermissionRuleDryRun } {
   const { list, rule, project } = validateRuleInput(input);
-  let raw: Record<string, unknown> = { version: 1, allowModel: false, grants: [] };
-  if (existsSync(path)) {
-    try {
-      raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
-    } catch {
-      throw new PermissionRuleError("the policy file is not valid JSON; fix it by hand first");
-    }
-    if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.version !== 1) {
-      throw new PermissionRuleError("the policy file is not version 1; fix it by hand first");
-    }
-  }
+  const raw = readPolicyForWrite(path);
   let target: Record<string, unknown>;
   let key: string = list;
   if (project && input.preserveGrant && list === "allow") {
@@ -458,12 +449,85 @@ export function appendPermissionRule(
     if (!parsePermissionRuleList(updated)?.includes(rule)) throw new PermissionRuleError("This rule list is full.");
     target[key] = updated;
   }
+  writePolicyFile(path, raw);
+  return { added, dryRun: dryRunPermissionRule({ list, rule, ...(project ? { project } : {}) }, loadContinuationPolicy(path), auditPath) };
+}
+
+/** The policy file as raw JSON, ready to change. A missing file starts empty; a malformed one is refused. */
+function readPolicyForWrite(path: string): Record<string, unknown> {
+  if (!existsSync(path)) return { version: 1, allowModel: false, grants: [] };
+  let raw: Record<string, unknown>;
+  try {
+    raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+  } catch {
+    throw new PermissionRuleError("the policy file is not valid JSON; fix it by hand first");
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.version !== 1) {
+    throw new PermissionRuleError("the policy file is not version 1; fix it by hand first");
+  }
+  return raw;
+}
+
+/** Writes the whole file beside itself, then renames it into place. */
+function writePolicyFile(path: string, raw: Record<string, unknown>): void {
   mkdirSync(dirname(path), { recursive: true });
   const temporary = `${path}.${process.pid}.tmp`;
   writeFileSync(temporary, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 });
   renameSync(temporary, path);
   if (path === continuationPolicyPath()) revokeHookAllowCache();
-  return { added, dryRun: dryRunPermissionRule({ list, rule, ...(project ? { project } : {}) }, loadContinuationPolicy(path), auditPath) };
+}
+
+/* ── the global mode (Turbo) ───────────────────────────────────────────── */
+
+export type PermissionModeView = { mode: PermissionMode; path: string };
+
+/** The mode outside every grant. A missing or unknown value reads as `default`. */
+export function readPermissionMode(path = continuationPolicyPath()): PermissionModeView {
+  return { mode: loadContinuationPolicy(path).defaultMode ?? "default", path };
+}
+
+/**
+ * Sets `permissions.defaultMode`, keeping every other key in the file.
+ * `default` removes the key, since only an explicit `auto` changes the mode.
+ * One audit line records the change; it is not a decision, so the record's
+ * rows and stats skip it.
+ */
+export function setPermissionMode(
+  input: { mode: unknown },
+  path = continuationPolicyPath(),
+  auditPath = continuationAuditPath(),
+  now = Date.now(),
+): PermissionModeView {
+  if (input.mode !== "auto" && input.mode !== "default") throw new PermissionRuleError("mode must be auto or default");
+  const mode: PermissionMode = input.mode;
+  const raw = readPolicyForWrite(path);
+  const previous = loadContinuationPolicy(path).defaultMode ?? "default";
+  const permissions = raw.permissions && typeof raw.permissions === "object" && !Array.isArray(raw.permissions)
+    ? raw.permissions as Record<string, unknown>
+    : undefined;
+  if (mode === "auto") {
+    raw.permissions = { ...(permissions ?? {}), defaultMode: "auto" };
+  } else if (permissions && "defaultMode" in permissions) {
+    delete permissions.defaultMode;
+    if (Object.keys(permissions).length === 0) delete raw.permissions;
+  }
+  writePolicyFile(path, raw);
+  appendContinuationAudit({
+    at: now,
+    outcome: "mode-set",
+    via: "operator",
+    rule: `mode:${mode}`,
+    list: "mode",
+    ruleScope: "policy",
+    level: "ask",
+    grant: "operator",
+    command: null,
+    risk: "none",
+    keys: null,
+    source: "rules",
+    reason: `operator set the default mode from ${previous} to ${mode}`,
+  }, auditPath);
+  return readPermissionMode(path);
 }
 
 function within(path: string, root: string): boolean {

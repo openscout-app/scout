@@ -3,10 +3,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { ScoutBrokerHttpError } from "@openscout/runtime/client";
 import { setCrewRole, type CrewReachabilityChecker } from "@openscout/runtime/crew";
 
 import { createScoutCommandContext } from "../context.ts";
 import { parseAskCommandOptions } from "../options.ts";
+import { DEFAULT_INLINE_ASK_TIMEOUT_SECONDS } from "../../lib/core/broker/ask-inline.ts";
+import { ScoutFlightWaitError } from "../../lib/core/broker/service.ts";
 import { resolveCliCrewRoleForAsk } from "../../lib/core/crew/service.ts";
 import {
   formatScoutAskReceiptError,
@@ -14,6 +17,7 @@ import {
   renderAskCommandHelp,
   renderScoutAskReceipt,
   resolveCrewRoleForAskOptions,
+  runAskWithOptions,
 } from "./ask.ts";
 
 describe("formatScoutAskReceiptError", () => {
@@ -432,6 +436,309 @@ describe("resolveCrewRoleForAskOptions", () => {
       ).rejects.toThrow("scout crew set systems <runtime>");
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("runAskWithOptions inline wait parity", () => {
+  const acceptedReceipt = {
+    ok: true,
+    state: "queued" as const,
+    ids: {
+      targetAgentId: "worker.main",
+      invocationId: "inv-inline",
+      flightId: "flight-inline",
+      conversationId: "dm.operator.worker",
+      messageId: "msg-inline",
+      workId: "work-inline",
+      bindingRef: "abc12345",
+    },
+  };
+
+  function captureAskContext() {
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    let writtenValue: Record<string, unknown> | undefined;
+    const base = createScoutCommandContext({
+      cwd: "/tmp",
+      env: { OPENSCOUT_SENDER_ID: "operator.main" },
+      stdout: (line) => stdout.push(line),
+      stderr: (line) => stderr.push(line),
+    });
+    const context = {
+      ...base,
+      output: {
+        ...base.output,
+        writeValue: <T>(value: T, render: (value: T) => string) => {
+          writtenValue = value as Record<string, unknown>;
+          base.output.writeValue(value, render);
+        },
+      },
+    };
+    return { context, stdout, stderr, getValue: () => writtenValue };
+  }
+
+  test("inline ask without --timeout uses the finite default budget and returns on acknowledgement", async () => {
+    const previousExitCode = process.exitCode;
+    process.exitCode = 0;
+    try {
+      const { context, stdout, getValue } = captureAskContext();
+      let receivedOptions: { timeoutSeconds?: number; invocationId?: string; waitUntil?: string } | undefined;
+
+      await runAskWithOptions(
+        context,
+        parseAskCommandOptions(["--to", "worker", "--reply-mode", "inline", "Check status"], "/tmp"),
+        {
+          brokerUrl: "http://broker.test",
+          askHandler: async () => acceptedReceipt,
+          waitForFlight: async (_baseUrl, _flightId, options) => {
+            receivedOptions = options;
+            return {
+              id: "flight-inline",
+              invocationId: "inv-inline",
+              requesterId: "operator.main",
+              targetAgentId: "worker.main",
+              state: "running",
+            };
+          },
+          loadFlight: async () => null,
+        },
+      );
+
+      expect(receivedOptions?.timeoutSeconds).toBe(DEFAULT_INLINE_ASK_TIMEOUT_SECONDS);
+      expect(receivedOptions?.invocationId).toBe("inv-inline");
+      expect(receivedOptions?.waitUntil).toBe("acknowledged");
+      expect(process.exitCode).toBe(0);
+      expect(getValue()).toMatchObject({
+        timedOut: false,
+        receipt: {
+          ok: true,
+          state: "queued",
+          delivery: "inline",
+          ids: acceptedReceipt.ids,
+          wait: {
+            status: "acknowledged",
+            timeoutSeconds: DEFAULT_INLINE_ASK_TIMEOUT_SECONDS,
+            flightState: "running",
+            taskOpen: true,
+          },
+        },
+      });
+      expect(stdout.join("\n")).toContain("acknowledged worker.main");
+    } finally {
+      process.exitCode = previousExitCode ?? 0;
+    }
+  });
+
+  test("inline ask surfaces a failed flight with accepted IDs and non-zero exit code", async () => {
+    const previousExitCode = process.exitCode;
+    process.exitCode = 0;
+    try {
+      const { context, stdout, getValue } = captureAskContext();
+
+      await runAskWithOptions(
+        context,
+        parseAskCommandOptions(["--to", "worker", "--reply-mode", "inline", "Run checks"], "/tmp"),
+        {
+          brokerUrl: "http://broker.test",
+          askHandler: async () => acceptedReceipt,
+          waitForFlight: async () => {
+            throw new ScoutFlightWaitError({
+              kind: "terminal_failure",
+              message: "Harness exited: no session",
+              flightId: "flight-inline",
+              originalFlightId: "flight-inline",
+              invocationId: "inv-inline",
+              flight: {
+                id: "flight-inline",
+                invocationId: "inv-inline",
+                requesterId: "operator.main",
+                targetAgentId: "worker.main",
+                state: "failed",
+                error: "Harness exited: no session",
+              },
+            });
+          },
+          loadFlight: async () => null,
+        },
+      );
+
+      expect(process.exitCode).toBe(1);
+      expect(getValue()).toMatchObject({
+        receipt: {
+          ok: false,
+          state: "failed",
+          delivery: "inline",
+          ids: acceptedReceipt.ids,
+          wait: {
+            status: "terminal_failure",
+            flightState: "failed",
+            taskOpen: false,
+            error: "Harness exited: no session",
+          },
+          error: {
+            code: "flight_failed",
+            message: "Harness exited: no session",
+          },
+        },
+      });
+      expect(stdout.join("\n")).toContain("failed worker.main");
+      expect(stdout.join("\n")).toContain("Harness exited: no session");
+    } finally {
+      process.exitCode = previousExitCode ?? 0;
+    }
+  });
+
+  test("inline ask timeout preserves accepted IDs and reports the task remains open", async () => {
+    const previousExitCode = process.exitCode;
+    process.exitCode = 0;
+    try {
+      const { context, stdout, getValue } = captureAskContext();
+
+      await runAskWithOptions(
+        context,
+        parseAskCommandOptions(["--to", "worker", "--reply-mode", "inline", "--timeout", "2", "Slow wake"], "/tmp"),
+        {
+          brokerUrl: "http://broker.test",
+          askHandler: async () => acceptedReceipt,
+          waitForFlight: async () => {
+            throw new ScoutFlightWaitError({
+              kind: "timeout",
+              message: "Timed out waiting for flight flight-inline.",
+              flightId: "flight-inline",
+              originalFlightId: "flight-inline",
+              invocationId: "inv-inline",
+              flight: {
+                id: "flight-inline",
+                invocationId: "inv-inline",
+                requesterId: "operator.main",
+                targetAgentId: "worker.main",
+                state: "queued",
+              },
+            });
+          },
+          loadFlight: async () => null,
+        },
+      );
+
+      expect(process.exitCode).toBe(0);
+      expect(getValue()).toMatchObject({
+        timedOut: true,
+        receipt: {
+          ok: true,
+          state: "queued",
+          delivery: "inline",
+          ids: acceptedReceipt.ids,
+          wait: {
+            status: "timed_out",
+            timeoutSeconds: 2,
+            flightState: "queued",
+            taskOpen: true,
+          },
+        },
+      });
+      expect(stdout.join("\n")).toContain("timed out after 2s; task remains open");
+      expect(stdout.join("\n")).toContain("scout wait inv-inline");
+    } finally {
+      process.exitCode = previousExitCode ?? 0;
+    }
+  });
+
+  test("inline ask distinguishes transport failure without undoing acceptance", async () => {
+    const previousExitCode = process.exitCode;
+    process.exitCode = 0;
+    try {
+      const { context, stdout, getValue } = captureAskContext();
+
+      await runAskWithOptions(
+        context,
+        parseAskCommandOptions(["--to", "worker", "--reply-mode", "inline", "Transient error"], "/tmp"),
+        {
+          brokerUrl: "http://broker.test",
+          askHandler: async () => acceptedReceipt,
+          waitForFlight: async () => {
+            throw new ScoutBrokerHttpError(503, "/v1/invocations/inv-inline", "broker unavailable");
+          },
+          loadFlight: async () => null,
+        },
+      );
+
+      expect(process.exitCode).toBe(1);
+      expect(getValue()).toMatchObject({
+        receipt: {
+          ok: false,
+          state: "queued",
+          delivery: "inline",
+          ids: acceptedReceipt.ids,
+          wait: {
+            status: "transport_error",
+            taskOpen: true,
+          },
+          error: {
+            code: "wait_transport_failed",
+            reason: "http_503",
+          },
+        },
+      });
+      expect(stdout.join("\n")).toContain("accepted worker.main");
+      expect(stdout.join("\n")).toContain("Wait failed due to transport error");
+      expect(stdout.join("\n")).toContain("Task may still be open");
+    } finally {
+      process.exitCode = previousExitCode ?? 0;
+    }
+  });
+
+  test("inline ask follows a peer handoff and exposes the updated flight ID", async () => {
+    const previousExitCode = process.exitCode;
+    process.exitCode = 0;
+    try {
+      const { context, stdout, getValue } = captureAskContext();
+
+      await runAskWithOptions(
+        context,
+        parseAskCommandOptions(["--to", "worker", "--reply-mode", "inline", "Cross host"], "/tmp"),
+        {
+          brokerUrl: "http://broker.test",
+          askHandler: async () => acceptedReceipt,
+          waitForFlight: async (_baseUrl, _flightId, options) => {
+            const handedOff = {
+              id: "flight-peer-home",
+              invocationId: "inv-inline",
+              requesterId: "operator.main",
+              targetAgentId: "worker.main",
+              state: "running",
+            };
+            options?.onHandoff?.({
+              invocationId: "inv-inline",
+              fromFlightId: "flight-inline",
+              toFlightId: "flight-peer-home",
+              flight: handedOff,
+            });
+            return handedOff;
+          },
+          loadFlight: async () => null,
+        },
+      );
+
+      expect(process.exitCode).toBe(0);
+      expect(getValue()).toMatchObject({
+        receipt: {
+          ok: true,
+          ids: {
+            invocationId: "inv-inline",
+            flightId: "flight-peer-home",
+            messageId: "msg-inline",
+          },
+          wait: {
+            status: "acknowledged",
+            handedOffFromFlightId: "flight-inline",
+          },
+        },
+      });
+      expect(stdout.join("\n")).toContain("flight flight-peer-home");
+      expect(stdout.join("\n")).toContain("handed off from flight-inline");
+    } finally {
+      process.exitCode = previousExitCode ?? 0;
     }
   });
 });

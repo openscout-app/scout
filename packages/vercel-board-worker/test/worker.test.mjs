@@ -189,3 +189,56 @@ test("with agentProfiles, a call may also write as any valid profile name: each 
   // Still narrowed by the bootstrap's can.
   assert.deepEqual(asked, [["session-k3v9q2ab-x7c4de", "work=read,post"]]);
 });
+
+test("edit, createSchema, and schemas operate cleanly on the in-memory @vercel/board", async () => {
+  const memBootstrap = {
+    generation: 1,
+    profile: "scout",
+    can: "*=read,manage;scout/control=read,post,label",
+    target: { kind: "memory" },
+  };
+  const client = await openClient(memBootstrap);
+  const created = await runOperation(client, "createSchema", {
+    name: "scout-channels",
+    version: 1,
+    description: "Scout channels manifest",
+    schema: {
+      type: "object",
+      required: ["channels"],
+      additionalProperties: false,
+      properties: { channels: { type: "object" } },
+    },
+  });
+  assert.equal(created.ok, true);
+  assert.equal(created.value.created, true);
+
+  const listed = await runOperation(client, "schemas", {});
+  assert.equal(listed.ok, true);
+  assert.equal(listed.value.schemas.some((entry) => entry.name === "scout-channels"), true);
+
+  const posted = await runOperation(client, "post", {
+    channel: "scout/control",
+    id: "manifest-1",
+    labels: { kind: "channels" },
+    text: "Manifest\n\n```json#scout-channels@1\n{\"channels\":{\"general\":{\"follow\":true}}}\n```",
+  });
+  assert.equal(posted.ok, true);
+  const firstRev = posted.value.message.revision;
+
+  const edited = await runOperation(client, "edit", {
+    id: posted.value.message.id,
+    revision: firstRev,
+    text: "Manifest\n\n```json#scout-channels@1\n{\"channels\":{\"general\":{\"follow\":true},\"scout/tasks\":{\"follow\":true}}}\n```",
+  });
+  assert.equal(edited.ok, true);
+
+  // Stale revision must fail with HTTP 409 revision_conflict.
+  const stale = await runOperation(client, "edit", {
+    id: posted.value.message.id,
+    revision: firstRev,
+    text: "Manifest\n\n```json#scout-channels@1\n{\"channels\":{}}\n```",
+  });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.error.status, 409);
+  assert.equal(stale.error.code, "revision_conflict");
+});

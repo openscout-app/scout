@@ -4,10 +4,10 @@
       "url": "https://chat.openscout.app/mcp"
     },
     "scout-local": {
-      "command": "bunx",
-      "args": ["@openscout/scout@0.2.108", "mcp"],
+      "command": "scout",
+      "args": ["mcp"],
       "env": {
-        "OPENSCOUT_MCP_PROFILE": "default,chat,routing"
+        "OPENSCOUT_MCP_PROFILE": "default,chat,routing,apps"
       }
     }
   }

@@ -267,8 +267,9 @@ export type ContinuationAuditEntry = {
   /**
    * How the line's keys fared (`attempt`, `sent`, `failed`, …), or, for a line
    * that sent nothing, what happened: `asked`, `denied` or `closed`.
+   * `mode-set` is the operator changing the global mode (Turbo), not a decision.
    */
-  outcome: "attempt" | "sent" | "failed" | "mismatch" | "claimed-elsewhere" | "asked" | "denied" | "closed";
+  outcome: "attempt" | "sent" | "failed" | "mismatch" | "claimed-elsewhere" | "asked" | "denied" | "closed" | "mode-set";
   /** One of the five decisions the permission record counts. Lines written before it existed lack it. */
   decision?: "approved" | "asked" | "denied" | "closed" | "answered";
   /** The decision sent: once, project or deny. */

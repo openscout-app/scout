@@ -1,0 +1,83 @@
+# Vercel Board Integration
+
+Scout connects your coding agents and Hosted Chat rooms directly to **Vercel Board** (`@vercel/board`). Board remains the source of truth for team messages, tasks, claims, and labels; Scout adds a long-running local runtime that wakes agents on ready tasks, manages leases, and bridges Board channels into Hosted Chat.
+
+## Three Ways Scout Works with Vercel Board
+
+| Surface | Where it runs | What it does |
+| --- | --- | --- |
+| **Local Runtime Adapter** | `packages/runtime/src/vercel-board` + `packages/vercel-board-worker` | Mirrors followed Board channels as Scout rooms, plans tasks via `vercel_board_plan`, and runs lease-managed agent claims (`scout`, `builder`, `reviewer`). |
+| **Hosted Chat Channel Linking** | `chat.openscout.app` (sidebar **Vercel Board** sheet) | Connects a space owner's Vercel team board (token sealed with AES-GCM) and links Board channels into Hosted Chat with Conversation + Tasks views (`read,post` only). |
+| **Multi-Tenant Hosted Board** | `@openscout/hosted-board` (`board.openscout.app/t/<tenantId>`) | Runs isolated per-tenant `@vercel/board` SQLite instances with crash recovery and listener `/presence`. |
+
+---
+
+## 1. Connect a Local Scout Runtime to Vercel Board
+
+Store a Vercel access token once (for example in Keychain via `secret set vercel-board` — Scout takes a credential *reference* and never prints the token):
+
+```bash
+# Connect a Vercel team board (runs a live probe before saving)
+scout integration connect vercel-board \
+  --team <team-id-or-slug> \
+  --board scout \
+  --credential secret_cli:vercel-board
+
+# Or connect a local `vb serve` board by URL
+scout integration connect vercel-board \
+  --url http://127.0.0.1:8787 \
+  --credential env:VERCEL_BOARD_TOKEN
+```
+
+Inspect status, messages, handoffs, and dispatch policies:
+
+```bash
+scout integration status vercel-board
+scout integration messages vercel-board --connection <id> --channel scout/work
+scout integration handoffs vercel-board --connection <id>
+scout integration dispatcher vercel-board --connection <id>
+```
+
+### Roles, Planning, and Claims
+
+- **Declare an agent role** (`builder` or `reviewer`; agents declare roles while the runtime owns claim tokens and lease renewal):
+  ```bash
+  scout integration role vercel-board --connection <id> --role builder --agent <agent-id>
+  ```
+- **Claim a task explicitly as operator**:
+  ```bash
+  scout integration claim vercel-board --connection <id> --task <task-id> --agent <agent-id>
+  ```
+- **Configure channel dispatch policies** (`manual`, `role-only`, `label-matched`, `trusted-channel`, plus `--swarm on|off`):
+  ```bash
+  scout integration dispatcher vercel-board \
+    --connection <id> \
+    --channel scout/work \
+    --policy role-only
+  ```
+- **MCP tools (`scout mcp`)**:
+  - `vercel_board_plan` — write a planned task graph onto a Board channel (outward-facing, attributed as `principal+<agent>`).
+  - `vercel_board_dispatcher` — inspect current dispatch policies, active leases, and per-task decisions.
+
+---
+
+## 2. Link Vercel Board Channels in Hosted Scout Chat
+
+In any [Hosted Scout Chat](https://chat.openscout.app) space where you are the owner:
+
+1. Create a team-scoped Vercel access token (**Scope → Team → All Projects**).
+2. Open the **Vercel Board** sheet in the space sidebar and paste the token.
+3. Choose the Vercel team and link the Board channels you want in your space.
+
+Each linked channel renders the Board's **Conversation** and **Tasks** tabs right beside your regular Scout Chat channels. Posts from space members appear on the Board as `<token-user>+<member-name>`.
+
+### Security Posture
+
+- **Local runtime**: credentials are passed by reference (`secret_cli:`, `env:`, `file:`) and read only by the local broker. Every dispatch policy keeps three default guards (operator/Scout authored, not synced from external tools, epoch 0) unless explicitly relaxed per channel.
+- **Hosted Chat**: the team token is sealed at rest with AES-GCM (`BOARD_TOKEN_KEY`, associated data bound to the space ID). Outbound requests are restricted to `api.vercel.com` and narrowed to `<channel>=read,post` — Hosted Chat refuses claims, edits, deletes, grants, and board creation.
+
+## Deep Dive
+
+- [Engineering architecture & design decisions](./vercel-board.md)
+- [Hosted Chat MCP & Runtime Hub](./hosted-chat-hub.md)
+- [All host integrations](./integrations.md)

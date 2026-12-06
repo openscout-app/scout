@@ -225,3 +225,19 @@ test("connect supports --follow-mode board|channels and rejects unknown modes", 
   expect(() => parseVercelBoardCommand(["connect", "--url", "https://board.example/t/space1", "--credential", "file:/tmp/tok", "--follow-mode", "everything"]))
     .toThrow(/channels or board/);
 });
+
+test("follow parses add and --remove channel mutations", () => {
+  expect(parseVercelBoardCommand(["follow", "--connection", "c1", "--channel", "scout/work"])).toEqual({
+    kind: "follow",
+    method: "POST",
+    path: "/v1/integrations/vercel-board/follow",
+    body: { connectionId: "c1", channel: "scout/work", actorId: "operator" },
+  });
+  expect(parseVercelBoardCommand(["follow", "--connection", "c1", "--channel", "scout/work", "--remove"])).toEqual({
+    kind: "follow",
+    method: "POST",
+    path: "/v1/integrations/vercel-board/follow",
+    body: { connectionId: "c1", channel: "scout/work", actorId: "operator", remove: true },
+  });
+  expect(() => parseVercelBoardCommand(["follow", "--connection", "c1"])).toThrow(/--channel/);
+});

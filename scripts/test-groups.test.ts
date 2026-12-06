@@ -6,7 +6,7 @@ import { allGroups, changedFiles, dependentsOf, GROUPS, groupNamed, importClosur
 
 const scripts = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).scripts as Record<string, string>;
 const names = (paths: string[]) => select(paths).groups.map(([name]) => name);
-const always = ["cli-happy", "remote-target-programs", "test-groups", "protocol", "release-scripts", "pairing-repo-checks"];
+const always = ["cli-happy", "test-groups", "protocol", "release-scripts", "pairing-repo-checks"];
 const scratch: string[] = [];
 const temporary = () => { const dir = mkdtempSync(join(tmpdir(), "scout-test-groups-")); scratch.push(dir); return dir; };
 afterEach(() => { for (const dir of scratch.splice(0)) rmSync(dir, { recursive: true, force: true }); });

@@ -8,6 +8,11 @@ import { isFailedWork, newestWorkFlight, projectWorkFlight } from "./broker-fail
 import { readMessageRecord } from "./broker-message-records.js";
 import { WorkLifecycleError } from "./broker-work-lifecycles.js";
 
+// Internal marker: never serialized, fingerprinted, or accepted from HTTP.
+// Lets delivery admission provision and pin a fresh local cardless endpoint
+// before admitting a retried task's preserved explicit completion contract.
+export const workRetryFreshCardlessCompletion = Symbol("workRetryFreshCardlessCompletion");
+
 /** `request` is dropped once the attempt's receipt is stored on the work item. */
 type RetryIntent = { refused?: true; attempt: number; sourceFlightId: string; request?: ScoutDeliverRequest };
 type ResolvedRetry = WorkRetryRequest & { attempt: number };
@@ -112,7 +117,11 @@ export class BrokerWorkRetryService {
         async () => { await this.options.apply(next); }, { enqueueProjection: false });
     });
     await this.options.durableStore.applyProjectedEntries(entries);
-    const result = await this.options.accept(intent.request!);
+    const request = intent.request!;
+    const deliveryRequest = request.completion?.mode === "explicit" && request.target?.kind === "project_path"
+      ? Object.defineProperty({ ...request }, workRetryFreshCardlessCompletion, { value: true })
+      : request;
+    const result = await this.options.accept(deliveryRequest);
     if (!result.accepted) {
       const refusedEntries = await this.options.durableStore.runWrite(async () => {
         const record = this.options.record(input.workId);

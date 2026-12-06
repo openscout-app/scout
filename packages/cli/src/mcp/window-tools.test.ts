@@ -19,20 +19,20 @@ test("the window tools list, place, distribute and undo", async () => {
   await Promise.all([server.connect(b), client.connect(a)]);
   const call = (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args });
   try {
-    const listed = await call("scout_wm_windows", { query: "safari" }) as { content: Array<{ text: string }> };
+    const listed = await call("scua_wm_windows", { query: "safari" }) as { content: Array<{ text: string }> };
     expect(JSON.parse(listed.content[0]!.text).windows).toEqual([window]);
-    await call("scout_wm_place", { query: "safari", slot: "left" });
-    await call("scout_wm_distribute", { windowIds: [9, 7], region: "right" });
-    await call("scout_wm_undo", {});
+    await call("scua_wm_place", { query: "safari", slot: "left" });
+    await call("scua_wm_distribute", { windowIds: [9, 7], region: "right" });
+    await call("scua_wm_undo", {});
     expect(sent).toEqual([
       ["/wm/arrange", { windowIds: [7], region: "left" }], ["/wm/arrange", { windowIds: [9, 7], region: "right" }], ["/wm/undo", {}],
     ]);
-    expect((await call("scout_wm_place", { query: "ghost", slot: "left" })).isError).toBe(true);
-    expect((await call("scout_wm_place", { query: "safari", slot: "left", raise: true })).isError).toBe(true);
-    expect((await call("scout_wm_distribute", { query: "safari", windowIds: [7] })).isError).toBe(true);
-    await call("scout_wm_stage", { grid: "3x2", windows: [{ window: "safari", slot: "r1c3" }] });
+    expect((await call("scua_wm_place", { query: "ghost", slot: "left" })).isError).toBe(true);
+    expect((await call("scua_wm_place", { query: "safari", slot: "left", raise: true })).isError).toBe(true);
+    expect((await call("scua_wm_distribute", { query: "safari", windowIds: [7] })).isError).toBe(true);
+    await call("scua_wm_stage", { grid: "3x2", windows: [{ window: "safari", slot: "r1c3" }] });
     expect(sent[3]).toMatchObject(["/wm/stage", { placements: [{ windowId: 7, y: 0, h: 0.5 }] }]);
-    expect((await call("scout_wm_stage", { windows: [{ window: "safari", slot: "9" }] })).isError).toBe(true);
+    expect((await call("scua_wm_stage", { windows: [{ window: "safari", slot: "9" }] })).isError).toBe(true);
     expect(sent).toHaveLength(4);
   } finally { await client.close(); await server.close(); }
 });

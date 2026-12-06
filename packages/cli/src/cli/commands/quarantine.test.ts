@@ -19,7 +19,7 @@ function context(json = false) {
 test("quarantine is discoverable and diagnostic operations never restart the broker", async () => {
   expect(findScoutCommandRegistration("quarantine")?.summary).toContain("preserved");
   expect(await loadScoutCommandHandler("quarantine")).toBe(runQuarantineCommand);
-  expect(renderScoutHelp()).toContain("quarantine");
+  expect(renderScoutHelp()).not.toContain("quarantine");
   expect(renderScoutHelp("test", true)).toContain("quarantine");
   expect(renderQuarantineCommandHelp()).toContain("never retries work");
   expect(shouldEnsureBrokerUptodateForCommand("quarantine")).toBe(false);

@@ -97,6 +97,7 @@ export function codexSessionRoots(): string[] {
     join(homedir(), ".codex", "sessions"),
     join(homedir(), ".openai-codex", "sessions"),
     ...(codexHome ? [join(resolve(codexHome), "sessions")] : []),
+    join(resolveOpenScoutSupportPaths().runtimeDirectory, "codex-background-home.noindex", "sessions"),
     join(resolveOpenScoutSupportPaths().runtimeDirectory, "codex-background-home", "sessions"),
   ];
   return [...new Set(roots)].filter((root) => existsSync(root));

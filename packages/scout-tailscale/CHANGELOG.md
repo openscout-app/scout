@@ -1,6 +1,18 @@
 # Changelog
 
-## 0.3.2 (unreleased candidate)
+## 0.4.0 (unreleased candidate)
+
+- Sign every guest request with Ed25519 and ML-DSA-65 together
+  (`x-openscout-signature-alg: ed25519+ml-dsa-65`). Scout 0.7.2 refuses a guest
+  request that is signed with Ed25519 only.
+- Keep the ML-DSA-65 key as a 32-byte seed in `pq.key` (0600) next to
+  `key.pem`; it never leaves the machine.
+- Send `pq_public_key` with the pairing request, and show `pqPublicKey` in
+  `scout-tailscale key`, so the owner's grant holds the ML-DSA-65 key. A
+  guest paired with 0.3.x must pair again.
+- Require `cryptography>=48,<51`: 48 is the first release with ML-DSA.
+
+## 0.3.2 (source baseline)
 
 - Document existing out-of-band bootstrap enrollment without a hosted service.
 - Make CLI bootstrap help describe manual enrollment, not only fixtures.

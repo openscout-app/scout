@@ -66,9 +66,9 @@ requirement below changes them.
   already includes `"waking"`. Today `broker.ts` sets it only for local agents
   when `invocation.ensureAwake` is true. No code sets it for a remote machine.
 - **Account sign-in.** `scout auth login` runs an RFC 8628 device flow against
-  `https://console.openscout.app` and stores an `osdist_*` key
-  (`packages/runtime/src/dist-access.ts`). The key is used for `/v1/dist/*`
-  today.
+  `https://openscout.app` (`https://openscout.app/device`) and stores an `osdist_*` key
+  (`packages/runtime/src/dist-access.ts`), alongside registering a host fleet
+  credential (`osbr_*`) when supported.
 - **Harness credentials.** `CREDENTIAL_DOMAINS` and `HARNESS_AUTH_MODELS`
   (`packages/agent-sessions/src/auth/domains.ts`) mark each credential with
   `portable` and `secret`.

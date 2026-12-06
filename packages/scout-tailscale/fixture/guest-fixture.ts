@@ -14,7 +14,7 @@
  * prints the node key id, TLS pin and card, and opens a loopback-only admin
  * listener. Enroll a guest from its PUBLIC key only:
  *
- *   bun packages/scout-tailscale/fixture/guest-fixture.ts grant --public-key <base64 SPKI> [--admin 43192]
+ *   bun packages/scout-tailscale/fixture/guest-fixture.ts grant --public-key <base64 SPKI> --pq-public-key <base64 ML-DSA-65> [--admin 43192]
  *
  * which installs a narrow grant (target fixture.echo, 24h) through the real
  * loopback admin route and prints the bootstrap the client imports.
@@ -101,7 +101,7 @@ async function serve(args: string[]) {
     lookupPeer: () => undefined,
     lookupGuest: (guestKeyId) => {
       const grant = grants.activeByKeyId(guestKeyId, Date.now());
-      return grant ? { publicKey: grant.publicKey, grantId: grant.id } : undefined;
+      return grant ? { publicKey: grant.publicKey, grantId: grant.id, ...(grant.pqPublicKey ? { pqPublicKey: grant.pqPublicKey } : {}) } : undefined;
     },
     nonceClaim: new PeerNonceCache(),
     logger: { warn: (message, detail) => console.warn(`[gate] ${message}`, detail ?? "") },
@@ -145,6 +145,7 @@ async function grant(args: string[]) {
     body: JSON.stringify({
       requestId: flag(args, "request-id", `fixture-${Date.now()}`),
       clientPublicKey: publicKey,
+      clientPqPublicKey: flag(args, "pq-public-key"),
       label: flag(args, "label", "muse-fixture-test"),
       allowedTargets: (flag(args, "targets") ?? ECHO_AGENT).split(",").filter(Boolean),
       expiresAt: Date.now() + hours * 3_600_000,

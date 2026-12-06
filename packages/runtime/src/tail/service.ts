@@ -1082,11 +1082,7 @@ export async function withPendingToolCalls(
     const sessionBusy = transcript.source === "antigravity" && transcript.status === "busy";
     const hookKey = `${hookTool ? `${hookTool.id ?? ""}:${hookTool.name}` : ""}:${sessionBusy ? "busy" : "idle"}`;
     let read = pendingCallReads.get(transcript.transcriptPath);
-    const needsPassiveRecheck = sessionBusy
-      && read?.pending === null
-      && nowMs - now.mtimeMs >= 1_500
-      && nowMs - now.mtimeMs <= 15_000;
-    if (!read || read.size !== now.size || read.mtimeMs !== now.mtimeMs || read.hookKey !== hookKey || needsPassiveRecheck) {
+    if (!read || read.size !== now.size || read.mtimeMs !== now.mtimeMs || read.hookKey !== hookKey) {
       const tailText = await readTail(transcript.transcriptPath, PENDING_CALL_READ_BYTES);
       const pending = transcript.source === "claude"
         ? findClaudePendingToolCall(tailText)

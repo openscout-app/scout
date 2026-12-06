@@ -31,12 +31,24 @@ describe("renderScoutHelp", () => {
   });
 });
 
- test("default help is short and points to command help and complete reference", () => {
+test("default help leads with core verbs and keeps internal tools in --detail", () => {
   const help = renderScoutHelp("test");
-  expect(help.split("\n").length).toBeLessThan(32);
+  expect(help.split("\n").length).toBeLessThan(36);
+  expect(help).toContain("Core:");
+  expect(help).toContain("Inspect:");
+  expect(help).toContain("Manage:");
+  expect(help).toContain('scout -p "<prompt>"');
+  expect(help.indexOf("  ask")).toBeGreaterThan(-1);
+  expect(help.indexOf("  ask")).toBeLessThan(help.indexOf("  status"));
+  expect(help.indexOf("  status")).toBeLessThan(help.indexOf("  doctor"));
+  expect(help).toContain("  search");
+  expect(help).toContain("  update");
+  expect(help).toContain("  desktop");
+  expect(help).not.toContain("quarantine");
   expect(help).toContain("scout help --detail");
   expect(help).toContain("scout <command> --help");
   expect(help).toContain("doctor");
+  expect(help).toContain("feedback");
   for (const detail of [false, true]) {
     const output = renderScoutHelp("test", detail);
     expect(output).toContain("https://openscout.app/install.md");

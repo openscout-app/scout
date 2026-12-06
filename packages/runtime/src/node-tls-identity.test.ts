@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createHash, createPrivateKey, createPublicKey } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -222,3 +222,41 @@ describe("node TLS identity (mesh-trust-cone §11.1)", () => {
     await expect(loadOrCreateTlsIdentity(dirA)).rejects.toThrow(/mismatched or invalid/);
   });
 });
+
+describe("node TLS identity home", () => {
+  function fakeHost() {
+    const home = tempSupportDirectory();
+    return {
+      location: { env: { HOME: home, OPENSCOUT_INSTANCE: "prod" }, platform: "darwin" as const, home },
+      stateDir: join(home, ".openscout", "state"),
+      appSupportDir: join(home, "Library", "Application Support", "OpenScout"),
+      identityDir: join(home, ".openscout", "identity"),
+    };
+  }
+
+  test("adopts the legacy TLS key into the identity home and keeps it after the store goes", async () => {
+    const host = fakeHost();
+    // Older builds wrote the TLS identity into the store the service opened.
+    const legacy = await loadOrCreateTlsIdentity(host.appSupportDir);
+
+    const adopted = await loadOrCreateTlsIdentity(host.appSupportDir, { location: host.location });
+    expect(adopted.spkiFingerprint).toBe(legacy.spkiFingerprint);
+    expect(statSync(join(host.identityDir, NODE_TLS_IDENTITY_FILE)).mode & 0o777).toBe(0o600);
+    expect(existsSync(join(host.appSupportDir, NODE_TLS_IDENTITY_FILE))).toBe(true);
+
+    rmSync(host.appSupportDir, { recursive: true, force: true });
+    const again = await loadOrCreateTlsIdentity(undefined, { location: host.location });
+    expect(again.spkiFingerprint).toBe(legacy.spkiFingerprint);
+  });
+
+  test("creates a new TLS key in the identity home only when no store has one", async () => {
+    const host = fakeHost();
+    const created = await loadOrCreateTlsIdentity(undefined, { location: host.location });
+    expect(storedFile(host.identityDir).privateKey.length).toBeGreaterThan(0);
+    expect(statSync(host.identityDir).mode & 0o777).toBe(0o700);
+    expect(existsSync(join(host.stateDir, NODE_TLS_IDENTITY_FILE))).toBe(false);
+    expect((await loadOrCreateTlsIdentity(host.stateDir, { location: host.location })).spkiFingerprint)
+      .toBe(created.spkiFingerprint);
+  });
+});
+

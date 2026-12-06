@@ -16,13 +16,25 @@
 //     { phase: "transport", payload: "<base64>" }
 
 import {
+  PeerNotPostQuantumError,
+  allowClassical,
+  recordPostQuantumRefusal,
+} from "../post-quantum-policy.js";
+import {
   NoiseHandshake,
+  isHybridPattern,
+  noiseProtocolName,
+  toClassicalPattern,
+  toHybridPattern,
+  MLKEM768_PUBLIC_KEY_BYTES,
   type KeyPair,
   type NoiseSession,
   type HandshakePattern,
   type Role,
 } from "./noise.js";
 import { saveTrustedPeer, refreshTrustedPeer, loadTrustedPeers, bytesToHex } from "./identity.js";
+import { savePushSecret } from "./push-secrets.js";
+import { persistPostQuantumRefusal } from "../post-quantum-refusal-log.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -32,10 +44,21 @@ import { saveTrustedPeer, refreshTrustedPeer, loadTrustedPeers, bytesToHex } fro
 const TAG_HANDSHAKE = 0x01;
 const TAG_TRANSPORT = 0x02;
 
-// Legacy JSON format (accepted on receive for backward compat)
+// Minimum Msg 0 byte sizes for hybrid PQ Noise HFS handshakes (empty payload):
+//   XXhfs: e (32) + e1 (1184) = 1216
+//   IKhfs: e (32) + enc(e1) (1200) + enc(s) (48) + enc(payload) (16) = 1296
+const XXHFS_MIN_MSG0_BYTES = 32 + MLKEM768_PUBLIC_KEY_BYTES;
+const IKHFS_MIN_MSG0_BYTES = 32 + (MLKEM768_PUBLIC_KEY_BYTES + 16) + (32 + 16) + 16;
+
+// Wire format (JSON envelopes; binary frames also accepted on receive)
 interface WireMessage {
-  phase: "handshake" | "transport";
+  phase: "handshake" | "transport" | "error";
+  /** Present on `error` frames: a refusal code and a message for the operator. */
+  code?: string;
+  message?: string;
   payload: string; // base64
+  /** Optional handshake pattern hint sent on Msg 0 for hybrid PQ negotiation (XXhfs / IKhfs). */
+  pattern?: HandshakePattern;
 }
 
 export interface SecureTransportEvents {
@@ -57,12 +80,23 @@ export interface SecureTransportReadyInfo {
   trustedPeer: boolean;
   /** True when this transport was allowed to persist a new trust record. */
   trustedOnComplete: boolean;
+  /** True when the session completed a hybrid post-quantum (ML-KEM-768 + X25519) handshake. */
+  postQuantum: boolean;
 }
 
 // Minimal WebSocket interface — works with both Bun.serve sockets and client WebSockets.
 export interface SocketLike {
   send(data: string | Uint8Array): void;
+  /** Optional: close the underlying socket (used to refuse a classical peer at once). */
+  close?(code: number, reason: string): void;
 }
+
+/** WebSocket close code sent to a peer refused for a classical-only handshake. */
+export const PAIRING_CLOSE_NOT_POST_QUANTUM = 4008;
+
+/** Upgrade advice for the phone or client on the other end of a pairing socket. */
+export const PAIRING_POST_QUANTUM_UPGRADE =
+  "update the Scout app on the phone (or the Scout client on that machine)";
 
 // ---------------------------------------------------------------------------
 // SecureTransport
@@ -73,6 +107,13 @@ export class SecureTransport {
   private session: NoiseSession | null = null;
   private socket: SocketLike;
   private events: SecureTransportEvents;
+  private role: Role;
+  private staticKey: KeyPair;
+  private remoteStaticKey?: Uint8Array;
+  private configuredPattern: HandshakePattern;
+  private requirePostQuantum: boolean;
+  private receivedFirstHandshake = false;
+  private sentFirstHandshake = false;
   private trustOnComplete: boolean;
   private skipTrustWrite: (remotePublicKeyHex: string) => boolean;
   private ready = false;
@@ -86,16 +127,28 @@ export class SecureTransport {
       pattern?: HandshakePattern;
       remoteStaticKey?: Uint8Array;
       trustOnComplete?: boolean;
+      /** Reject classical-only XX/IK handshakes and require hybrid PQ (XXhfs/IKhfs). */
+      requirePostQuantum?: boolean;
       /** Leave the trust store untouched for this peer, not even lastSeen. */
       skipTrustWrite?: (remotePublicKeyHex: string) => boolean;
     },
   ) {
     this.socket = socket;
     this.events = events;
+    this.role = role;
+    this.staticKey = staticKey;
+    this.remoteStaticKey = options?.remoteStaticKey;
     this.trustOnComplete = options?.trustOnComplete ?? true;
+    // Scout 0.7.2+: classical XX/IK is refused unless the logged emergency
+    // switch OPENSCOUT_ALLOW_CLASSICAL_CRYPTO=1 is set.
+    this.requirePostQuantum = options?.requirePostQuantum ?? !allowClassical("pairing");
     this.skipTrustWrite = options?.skipTrustWrite ?? (() => false);
 
-    const pattern = options?.pattern ?? "XX";
+    const pattern = options?.pattern ?? "XXhfs";
+    if (role === "initiator" && this.requirePostQuantum && !isHybridPattern(pattern)) {
+      throw new Error(`SecureTransport: post-quantum handshake required, refusing to initiate classical ${pattern}`);
+    }
+    this.configuredPattern = pattern;
     this.handshake = new NoiseHandshake(pattern, role, staticKey, options?.remoteStaticKey);
 
     // If it's our turn to send first, kick off the handshake.
@@ -121,16 +174,46 @@ export class SecureTransport {
         return;
       }
 
-      // Legacy JSON format (backward compat)
+      // JSON envelope format
       const wire: WireMessage = JSON.parse(raw);
       if (wire.phase === "handshake") {
-        this.handleHandshakeMessage(base64ToBytes(wire.payload));
+        this.handleHandshakeMessage(base64ToBytes(wire.payload), wire.pattern);
       } else if (wire.phase === "transport") {
         this.handleTransportMessage(base64ToBytes(wire.payload));
+      } else if (wire.phase === "error") {
+        // The responder refused this handshake in the clear (for example a
+        // classical-only initiator). Surface its reason as-is.
+        this.events.onError?.(new Error(typeof wire.message === "string" ? wire.message : "pairing peer refused the handshake"));
       }
     } catch (err: any) {
+      if (err instanceof PeerNotPostQuantumError) {
+        this.refuseClassicalPeer(err);
+        return;
+      }
       this.events.onError?.(err);
     }
+  }
+
+  /**
+   * Tell a classical-only peer why it is refused, in the clear (no session
+   * exists yet), then close. Newer apps show the message; older ones see the
+   * close code and reason.
+   */
+  private refuseClassicalPeer(error: PeerNotPostQuantumError): void {
+    // Pairing runs outside the runtime: keep the refusal where the runtime's
+    // status (scout doctor, scout hosts) reads it too.
+    persistPostQuantumRefusal(recordPostQuantumRefusal(error));
+    try {
+      this.socket.send(JSON.stringify({ phase: "error", code: error.code, message: error.message }));
+    } catch {
+      // The socket may already be gone.
+    }
+    try {
+      this.socket.close?.(PAIRING_CLOSE_NOT_POST_QUANTUM, `${error.code}: update the Scout app`);
+    } catch {
+      // best effort
+    }
+    this.events.onError?.(error);
   }
 
   /** Encrypt and send an application message. */
@@ -153,15 +236,25 @@ export class SecureTransport {
     return this.ready;
   }
 
+  /** True if the established session used hybrid post-quantum ML-KEM-768 + X25519. */
+  isPostQuantum(): boolean {
+    return this.session?.postQuantum ?? false;
+  }
+
   // ---------------------------------------------------------------------------
   // Handshake
   // ---------------------------------------------------------------------------
 
   private sendHandshakeMessage(): void {
     const payload = this.handshake.writeMessage();
+    const isInitial = !this.sentFirstHandshake;
+    this.sentFirstHandshake = true;
     const wire: WireMessage = {
       phase: "handshake",
       payload: bytesToBase64(payload),
+      ...(isInitial && this.role === "initiator" && this.handshake.isPostQuantum()
+        ? { pattern: this.handshake.getPattern() }
+        : {}),
     };
     this.socket.send(JSON.stringify(wire));
 
@@ -170,7 +263,44 @@ export class SecureTransport {
     }
   }
 
-  private handleHandshakeMessage(message: Uint8Array): void {
+  private resolveResponderPattern(message: Uint8Array, advertised?: HandshakePattern): HandshakePattern {
+    const base = toClassicalPattern(this.configuredPattern);
+    const hybrid = toHybridPattern(this.configuredPattern);
+
+    let incoming: HandshakePattern;
+    if (advertised === "XXhfs" || advertised === "IKhfs" || advertised === "XX" || advertised === "IK") {
+      // The initiator chooses: a phone pairing fresh opens XX, a phone that
+      // already knows this host opens IK. A responder needs nothing in advance
+      // for either, so it follows the advertised pattern across families.
+      incoming = advertised;
+    } else {
+      const minHybridBytes = base === "IK" ? IKHFS_MIN_MSG0_BYTES : XXHFS_MIN_MSG0_BYTES;
+      incoming = message.length >= minHybridBytes ? hybrid : base;
+    }
+
+    if (this.requirePostQuantum && !isHybridPattern(incoming)) {
+      throw new PeerNotPostQuantumError({
+        channel: "pairing",
+        peer: "the pairing peer",
+        reason: `it opened a classical ${noiseProtocolName(incoming)} handshake without ML-KEM-768`,
+        upgrade: PAIRING_POST_QUANTUM_UPGRADE,
+        requirement: "a Scout app that pairs with hybrid ML-KEM-768 Noise (XXhfs/IKhfs)",
+      });
+    }
+    return incoming;
+  }
+
+  private handleHandshakeMessage(message: Uint8Array, advertisedPattern?: HandshakePattern): void {
+    if (!this.receivedFirstHandshake) {
+      this.receivedFirstHandshake = true;
+      if (this.role === "responder") {
+        const negotiated = this.resolveResponderPattern(message, advertisedPattern);
+        if (negotiated !== this.handshake.getPattern()) {
+          this.handshake = new NoiseHandshake(negotiated, "responder", this.staticKey, this.remoteStaticKey);
+        }
+      }
+    }
+
     this.handshake.readMessage(message);
 
     if (this.handshake.isComplete()) {
@@ -196,6 +326,15 @@ export class SecureTransport {
       const now = new Date().toISOString();
       if (wasTrustedPeer) refreshTrustedPeer(remotePublicKeyHex, now);
       else saveTrustedPeer({ publicKey: remotePublicKeyHex, pairedAt: now, lastSeen: now });
+      // Keep this session's post-quantum push secret, so the runtime can seal
+      // rich (Envelope v2) pushes for the phone after the session ends.
+      if (session.postQuantum) {
+        try {
+          savePushSecret(remotePublicKeyHex, session.pushSecret);
+        } catch (error) {
+          console.warn(`[pairing] could not keep the push secret for ${remotePublicKeyHex.slice(0, 8)}…: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
     }
 
     // Authority failure must leave no usable session, even if the caller only
@@ -207,6 +346,7 @@ export class SecureTransport {
       wasTrustedPeer,
       trustedPeer,
       trustedOnComplete: this.trustOnComplete,
+      postQuantum: session.postQuantum,
     });
   }
 

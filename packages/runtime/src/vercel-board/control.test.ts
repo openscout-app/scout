@@ -1,0 +1,93 @@
+import { describe, expect, test } from "bun:test";
+import {
+  formatControlBlock,
+  followedChannelsOf,
+  parseControlMessages,
+  SCOUT_CONTROL_CHANNEL,
+  SCOUT_CONTROL_SCHEMA_NAMES,
+} from "./control.js";
+import { parseVercelBoardMessage } from "./wire.js";
+
+describe("vercel-board control plane helpers", () => {
+  test("parseVercelBoardMessage preserves validated blocks and parseControlMessages extracts manifests, host cards, and team defaults", () => {
+    const manifestData = {
+      channels: {
+        general: { follow: true, delivery: "mention" as const },
+        "scout/tasks": { follow: true, role: "builder", delivery: "broadcast" as const },
+        "scout/decisions": { follow: false, muted: true },
+      },
+      updatedBy: "console.openscout.app",
+      updatedAt: "2026-12-02T18:55:00.000Z",
+    };
+    const hostData = {
+      host: "air-local",
+      nodeId: "air-local-openscout",
+      state: "online" as const,
+      appliedRevision: 3,
+      following: ["general", "scout/tasks"],
+      agentCount: 4,
+      seenAt: "2026-12-02T18:55:01.000Z",
+    };
+    const defaultsData = {
+      recommended: ["general", "scout/tasks"],
+      roles: { "scout/tasks": "builder" },
+    };
+
+    const m1 = parseVercelBoardMessage({
+      id: "msg_1",
+      channel: SCOUT_CONTROL_CHANNEL,
+      text: formatControlBlock("Channels", SCOUT_CONTROL_SCHEMA_NAMES.channels, 1, manifestData),
+      re: null,
+      labels: { kind: "channels" },
+      blocks: [{ schema: "scout-channels", version: 1, data: manifestData }],
+      deleted: false,
+      version: 3,
+      revision: 3,
+      by: { actor: "vercel:user:u_arach+scout", principal: "vercel:user:u_arach", profile: "scout" },
+    });
+    const m2 = parseVercelBoardMessage({
+      id: "msg_2",
+      channel: SCOUT_CONTROL_CHANNEL,
+      text: formatControlBlock("Host air-local", SCOUT_CONTROL_SCHEMA_NAMES.host, 1, hostData),
+      re: null,
+      labels: { kind: "host", host: "air-local" },
+      blocks: [{ schema: "scout-host", version: 1, data: hostData }],
+      deleted: false,
+      version: 1,
+      revision: 1,
+      by: { actor: "vercel:user:u_arach+scout", principal: "vercel:user:u_arach", profile: "scout" },
+    });
+    const m3 = parseVercelBoardMessage({
+      id: "msg_3",
+      channel: SCOUT_CONTROL_CHANNEL,
+      text: formatControlBlock("Team defaults", SCOUT_CONTROL_SCHEMA_NAMES.teamDefaults, 1, defaultsData),
+      re: null,
+      labels: { kind: "team-defaults" },
+      deleted: false,
+      version: 1,
+      revision: 1,
+      by: { actor: "vercel:user:u_arach", principal: "vercel:user:u_arach", profile: null },
+    });
+    // Synced Slack messages must be ignored by the control plane parser.
+    const synced = parseVercelBoardMessage({
+      id: "msg_4",
+      channel: SCOUT_CONTROL_CHANNEL,
+      text: formatControlBlock("Forged", SCOUT_CONTROL_SCHEMA_NAMES.channels, 1, { channels: { hacked: { follow: true } } }),
+      re: null,
+      labels: { kind: "channels" },
+      from: "slack",
+      deleted: false,
+      version: 1,
+      revision: 1,
+    });
+
+    expect(m1.blocks).toHaveLength(1);
+    const parsed = parseControlMessages([m1, m2, m3, synced]);
+    expect(parsed.manifests).toHaveLength(1);
+    expect(parsed.manifests[0]?.revision).toBe(3);
+    expect(followedChannelsOf(parsed.manifests[0]?.manifest)).toEqual(["general", "scout/tasks"]);
+    expect(parsed.hosts).toHaveLength(1);
+    expect(parsed.hosts[0]?.card.host).toBe("air-local");
+    expect(parsed.teamDefaults?.defaults.recommended).toEqual(["general", "scout/tasks"]);
+  });
+});

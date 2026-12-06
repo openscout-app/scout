@@ -15,7 +15,14 @@ import { registerIntegrationTools } from "./integrations.ts";
 import { registerDiffTools } from "./diff-tools.ts";
 import { registerBrowserTools } from "./browser-tools.ts";
 import { registerComputerTools } from "./computer-tools.ts";
+import { registerMemoryTools } from "./memory-tools.ts";
 import { registerWindowTools } from "./window-tools.ts";
+import {
+  readSafeArtifactPreview,
+  registerScoutMcpApps,
+  SCOUT_FLIGHT_TAIL_TOOL_META,
+  SCOUT_SHOW_PREVIEW_TOOL_META,
+} from "./mcp-apps.ts";
 import { loadScoutMeshOverview, renderScoutMeshOverviewLines, type ScoutMeshMachine, type ScoutMeshOverview } from "../lib/core/mesh/overview.ts";
 import { loadCliCrewWhoAmISummary, resolveCliCrewRoleForAsk } from "../lib/core/crew/service.ts";
 import type { CrewRoleAskResolution } from "@openscout/runtime/crew";
@@ -41,6 +48,7 @@ import {
   FLIGHT_WAITING_ON_KINDS,
   type ScoutCompletionReply,
   formatMinimalAgentIdentity,
+  normalizeAgentSelectorSegment,
   parseScoutRuntimeSpec,
   parseAgentIdentity,
   parseScoutComposerRouteTarget,
@@ -67,6 +75,7 @@ import {
   type ObservedSessionRadar,
 } from "@openscout/protocol";
 import {
+  buildRelayAgentInstance,
   findNearestProjectRoot,
   loadResolvedRelayAgents,
   type ResolvedRelayAgentConfig,
@@ -75,7 +84,8 @@ import {
   type DiagnosticOptions,
   type DiagnosticReceipt,
 } from "@openscout/runtime/setup";
-import { resolveHost, resolveWebPort } from "@openscout/runtime/config";
+import { detectCodingAgentHost } from "@openscout/runtime";
+import { resolveHost, resolveOperatorName, resolveWebPort } from "@openscout/runtime/config";
 import { hostname } from "node:os";
 import * as z from "zod/v4";
 
@@ -116,10 +126,13 @@ import {
   readScoutDerivedRecord,
   writeScoutDerivedRecord,
   readScoutDerivedPending,
+  isScoutFlightWaitTimeoutError,
+  ScoutFlightWaitError,
   waitForScoutFlight,
   type ScoutAskByIdResult,
   type ScoutAskResult,
   type ScoutAgentBrokerFeed,
+  type ScoutFlightHandoffEvent,
   type ScoutFlightRecord,
   type ScoutInvocationLifecycleRecord,
   type ScoutLabelBrief,
@@ -145,9 +158,15 @@ import {
 } from "../lib/core/broker/ask.ts";
 import {
   ASK_ERROR_CODES,
+  INLINE_ASK_WAIT_STATUSES,
   type ScoutAskReplyMode,
   type ScoutAskReceipt,
 } from "../lib/core/broker/ask-types.ts";
+import {
+  DEFAULT_INLINE_ASK_TIMEOUT_SECONDS,
+  MAX_INLINE_ASK_TIMEOUT_SECONDS,
+  waitInlineForAskReceipt,
+} from "../lib/core/broker/ask-inline.ts";
 import { classifySendInteraction } from "../lib/core/broker/send-interaction.ts";
 import { SCOUT_APP_VERSION } from "../lib/shared/product.ts";
 import { registerAttachmentReaderTool } from "./attachment-reader.ts";
@@ -200,7 +219,7 @@ const TAIL_EVENT_KIND_VALUES = [
   "system",
   "other",
 ] as const;
-const DEFAULT_ASK_ACK_TIMEOUT_SECONDS = 30;
+const DEFAULT_ASK_ACK_TIMEOUT_SECONDS = DEFAULT_INLINE_ASK_TIMEOUT_SECONDS;
 export const SCOUT_MCP_UI_META_KEY = "openscout/ui";
 
 const scoutAgentNameInputSchema = z.string().min(1).superRefine((value, context) => {
@@ -366,10 +385,6 @@ function createToolUiMeta(fields?: Record<string, ScoutMcpAgentPickerFieldMeta>)
   } satisfies Record<string, unknown>;
 }
 
-function hasExplicitAgentSender(env: NodeJS.ProcessEnv): boolean {
-  return Boolean(env.OPENSCOUT_AGENT?.trim());
-}
-
 function defaultMcpSenderId(env: NodeJS.ProcessEnv): string | undefined {
   const replyContext = parseScoutReplyContextFromEnv(env);
   const activeAgentId = replyContext?.toAgentId?.trim();
@@ -377,10 +392,10 @@ function defaultMcpSenderId(env: NodeJS.ProcessEnv): string | undefined {
     return activeAgentId;
   }
 
-  // Let the shared sender resolver preserve OPENSCOUT_AGENT exactly when this
-  // MCP server is running inside a managed agent session. Human-started MCP
-  // clients keep the canonical operator actor id.
-  return hasExplicitAgentSender(env) ? undefined : "operator";
+  // Defer to the shared sender resolver so MCP clients resolve to their
+  // explicit OPENSCOUT_AGENT, nearest project agent, or non-person agent
+  // identity rather than claiming "operator" without an operator key.
+  return undefined;
 }
 
 async function resolveMcpSenderId(
@@ -664,8 +679,12 @@ type ScoutMcpDependencies = {
     flightId: string,
     options?: {
       timeoutSeconds?: number;
+      pollIntervalMs?: number;
       signal?: AbortSignal;
       invocationId?: string;
+      exactFlight?: boolean;
+      waitUntil?: "acknowledged" | "completed";
+      onHandoff?: (event: ScoutFlightHandoffEvent) => void;
       onUpdate?: (flight: ScoutFlightRecord, detail: string) => void;
     },
   ) => Promise<ScoutFlightRecord>;
@@ -847,6 +866,7 @@ const trackedWorkItemSchema = z.object({
   nextMoveOwnerId: z.string().nullable(),
   conversationId: z.string().nullable(),
   priority: z.enum(["low", "normal", "high", "urgent"]).nullable(),
+  revision: z.number().int().nonnegative().optional(),
 });
 
 const workItemInputSchema = z.object({
@@ -901,6 +921,8 @@ const workItemUpdateSchema = z.object({
   progress: progressSchema.nullable().optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
   eventSummary: z.string().optional(),
+  expectedRevision: z.number().int().nonnegative().optional(),
+  requestId: z.string().min(1).max(256).optional(),
 });
 
 const agentCandidateSchema = z.object({
@@ -1474,6 +1496,16 @@ const askReceiptSchema = z.object({
     bindingRef: z.string().optional(),
   }),
   delivery: z.enum(REPLY_DELIVERY_VALUES).optional(),
+  wait: z
+    .object({
+      status: z.enum(INLINE_ASK_WAIT_STATUSES),
+      timeoutSeconds: z.number().positive(),
+      flightState: z.string().optional(),
+      taskOpen: z.boolean(),
+      handedOffFromFlightId: z.string().optional(),
+      error: z.string().optional(),
+    })
+    .optional(),
   notification: z
     .object({
       method: z.literal("notifications/scout/reply"),
@@ -1793,12 +1825,36 @@ function renderMcpAskSummary(result: {
 }
 
 function renderMcpAskPrimitiveSummary(receipt: ScoutAskReceipt): string {
+  const target = receipt.ids.targetAgentId
+    ? ` to ${receipt.ids.targetAgentId}`
+    : "";
+  const flight = receipt.ids.flightId ? `; flight ${receipt.ids.flightId}` : "";
+  const handoff = receipt.wait?.handedOffFromFlightId
+    ? ` (handed off from ${receipt.wait.handedOffFromFlightId})`
+    : "";
+  const work = receipt.ids.workId ? `; work ${receipt.ids.workId}` : "";
+  const workPage = receipt.workPageUnavailable ? " Work was recorded, but its page is unavailable on this broker." : "";
+  const followHint = receipt.ids.flightId
+    ? ` use invocations_wait with flightId=${receipt.ids.flightId}.`
+    : "";
+
+  if (receipt.wait) {
+    const stateDetail = receipt.wait.flightState ? ` (${receipt.wait.flightState})` : "";
+    switch (receipt.wait.status) {
+      case "completed":
+        return `Ask completed${target}${flight}${handoff}${work}.${workPage}`;
+      case "acknowledged":
+        return `Ask acknowledged${stateDetail}${target}${flight}${handoff}${work}.${workPage} Task remains open;${followHint || " follow by task handle."}`;
+      case "timed_out":
+        return `Ask accepted; inline wait timed out after ${receipt.wait.timeoutSeconds}s${stateDetail}${target}${flight}${handoff}${work}.${workPage} Task remains open;${followHint || " follow by task handle."}`;
+      case "terminal_failure":
+        return `Ask failed after acceptance${stateDetail}${target}${flight}${handoff}${work}: ${receipt.wait.error ?? receipt.error?.message ?? "flight failed"}.${workPage}`;
+      case "transport_error":
+        return `Ask accepted, but inline wait failed due to transport error${stateDetail}${target}${flight}${handoff}${work}: ${receipt.wait.error ?? receipt.error?.message ?? "wait failed"}.${workPage} Task may still be open;${followHint || " inspect before retrying."}`;
+    }
+  }
+
   if (receipt.ok) {
-    const target = receipt.ids.targetAgentId
-      ? ` to ${receipt.ids.targetAgentId}`
-      : "";
-    const flight = receipt.ids.flightId ? `; flight ${receipt.ids.flightId}` : "";
-    const work = receipt.ids.workId ? `; work ${receipt.ids.workId}` : "";
     let delivery = "";
     if (receipt.notification?.status === "not_scheduled") {
       delivery = receipt.ids.flightId
@@ -1811,7 +1867,6 @@ function renderMcpAskPrimitiveSummary(receipt: ScoutAskReceipt): string {
           ? ` MCP notification was not scheduled; use invocations_wait with flightId=${receipt.ids.flightId}.`
           : " MCP notification was not scheduled.";
     }
-    const workPage = receipt.workPageUnavailable ? " Work was recorded, but its page is unavailable on this broker." : "";
     return `Ask ${receipt.state}${target}${flight}${work}.${workPage}${delivery}`;
   }
   if (receipt.next) {
@@ -3192,8 +3247,19 @@ function defaultScoutMcpDependencies(
   return {
     replyTask: replyToScoutTask,
     submitFeedback: (feedback) => submitDiagnosticReport(feedback),
-    resolveSenderId: (senderId, currentDirectory, scopedEnv) =>
-      resolveScoutSenderId(senderId, currentDirectory, scopedEnv),
+    resolveSenderId: async (senderId, currentDirectory, scopedEnv) => {
+      const resolved = await resolveScoutSenderId(senderId, currentDirectory, scopedEnv);
+      if (senderId?.trim() || scopedEnv.OPENSCOUT_AGENT?.trim()) {
+        return resolved;
+      }
+      const operatorName = resolveOperatorName().trim();
+      if (resolved !== "operator" && (!operatorName || resolved !== operatorName)) {
+        return resolved;
+      }
+      const directorySlug = normalizeAgentSelectorSegment(basename(currentDirectory));
+      const hostHarness = detectCodingAgentHost(scopedEnv)?.harness;
+      return buildRelayAgentInstance(directorySlug || hostHarness || "mcp", currentDirectory).id;
+    },
     resolveBrokerUrl: () =>
       env.OPENSCOUT_BROKER_URL?.trim() || resolveScoutBrokerUrl(),
     loadMessages: (input) => loadScoutMessages(input),
@@ -3547,7 +3613,119 @@ export function createScoutMcpServer(options: {
   registerDiffTools(server, aliasBrokerRequest);
   registerBrowserTools(server);
   registerComputerTools(server);
+  registerMemoryTools(server, { env });
   registerWindowTools(server);
+  registerScoutMcpApps(server, {
+    getFlight: async (flightId) => {
+      const brokerUrl = deps.resolveBrokerUrl();
+      const flight = await deps.getFlight(brokerUrl, flightId);
+      if (!flight) return null;
+      const follow = buildScoutFollowArtifacts({
+        flight,
+        flightId: flight.id,
+        invocationId: flight.invocationId,
+        targetAgentId: flight.targetAgentId,
+        conversationId: null,
+        workItem: null,
+      }, env);
+      return {
+        id: flight.id,
+        invocationId: flight.invocationId,
+        workId: flight.metadata?.workId ? String(flight.metadata.workId) : null,
+        requesterId: flight.requesterId ?? null,
+        targetAgentId: flight.targetAgentId,
+        sessionId: flight.metadata?.sessionId ? String(flight.metadata.sessionId) : null,
+        harness: flight.metadata?.harness ? String(flight.metadata.harness) : null,
+        state: flight.state,
+        summary: flight.summary ?? null,
+        output: flight.output ?? null,
+        error: flight.error ?? null,
+        startedAt: flight.startedAt ?? null,
+        completedAt: flight.completedAt ?? null,
+        lastActivityAt: flight.metadata?.lastActivityAt ? Number(flight.metadata.lastActivityAt) : null,
+        followUrl: follow.followUrl ?? follow.links.follow ?? null,
+      };
+    },
+    cancelFlight: (flightId) => cancelScoutFlight(deps.resolveBrokerUrl(), flightId),
+    readFlightTail: async ({ sessionId, flightId, limit }) => {
+      const brokerUrl = deps.resolveBrokerUrl();
+      try {
+        const result = await deps.readTailEvents({
+          baseUrl: brokerUrl,
+          limit,
+          sessionId: sessionId || undefined,
+          query: sessionId ? undefined : flightId,
+          transcripts: true,
+        });
+        return result.events.map((ev) => ({
+          ts: typeof ev.ts === "number" ? ev.ts : undefined,
+          kind: typeof ev.kind === "string" ? ev.kind : undefined,
+          source: typeof ev.source === "string" ? ev.source : undefined,
+          summary: typeof ev.summary === "string" ? ev.summary : undefined,
+        }));
+      } catch {
+        return [];
+      }
+    },
+    listRecentFlights: async (limit) => {
+      const brokerUrl = deps.resolveBrokerUrl();
+      const broker = await loadScoutBrokerContext(brokerUrl).catch(() => null);
+      const flightsMap = broker?.snapshot?.flights ?? {};
+      return Object.values(flightsMap)
+        .sort((a, b) => (b.completedAt ?? b.startedAt ?? 0) - (a.completedAt ?? a.startedAt ?? 0))
+        .slice(0, limit)
+        .map((flight) => {
+          const follow = buildScoutFollowArtifacts({
+            flight,
+            flightId: flight.id,
+            invocationId: flight.invocationId,
+            targetAgentId: flight.targetAgentId,
+            conversationId: null,
+            workItem: null,
+          }, env);
+          return {
+            id: flight.id,
+            invocationId: flight.invocationId,
+            targetAgentId: flight.targetAgentId,
+            sessionId: flight.metadata?.sessionId ? String(flight.metadata.sessionId) : null,
+            state: flight.state,
+            summary: flight.summary ?? null,
+            output: flight.output ?? null,
+            error: flight.error ?? null,
+            startedAt: flight.startedAt ?? null,
+            completedAt: flight.completedAt ?? null,
+            followUrl: follow.followUrl ?? follow.links.follow ?? null,
+          };
+        });
+    },
+    listShows: async (limit) => {
+      type ShowsPayload = { shows?: Array<Record<string, unknown>>; items?: Array<Record<string, unknown>> };
+      const payload: ShowsPayload = await aliasBrokerRequest<ShowsPayload>(
+        `/v1/shows?limit=${encodeURIComponent(String(limit))}`,
+      ).catch((): ShowsPayload => ({ shows: [] }));
+      const list: Array<Record<string, unknown>> = Array.isArray(payload.shows)
+        ? payload.shows
+        : (Array.isArray(payload.items) ? payload.items : []);
+      return list.slice(0, limit).map((item: Record<string, unknown>) => {
+        const rawPaths = Array.isArray(item.paths)
+          ? item.paths.filter((p: unknown): p is string => typeof p === "string")
+          : (typeof item.path === "string" ? [item.path] : []);
+        return {
+          id: String(item.id ?? item.showId ?? "show"),
+          title: typeof item.title === "string" ? item.title : undefined,
+          caption: typeof item.caption === "string" ? item.caption : undefined,
+          url: typeof item.url === "string" ? item.url : undefined,
+          paths: rawPaths,
+          questions: Array.isArray(item.questions)
+            ? item.questions.filter((q: unknown): q is string => typeof q === "string")
+            : undefined,
+          audience: typeof item.audience === "string" ? item.audience : undefined,
+          createdAt: typeof item.createdAt === "number" ? item.createdAt : undefined,
+          author: typeof item.author === "string" ? item.author : undefined,
+        };
+      });
+    },
+  });
   registerSessionRenameTools(server, aliasBrokerRequest, env);
 
   registerChatListeningTools(server, (operation, body) => chatListeningRequest(
@@ -3582,6 +3760,7 @@ export function createScoutMcpServer(options: {
       audience: z.enum(["pair", "review", "social"]).optional().describe("Target audience framing: pair (default collaborator), review (PR/design), or social (public, strips internal receipts/metadata)."),
     }),
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: false },
+    _meta: SCOUT_SHOW_PREVIEW_TOOL_META,
   }, async input => {
     if (!input.path && (!input.paths || input.paths.length === 0)) {
       throw new Error("show requires either `path` or `paths`");
@@ -3612,8 +3791,20 @@ export function createScoutMcpServer(options: {
         },
       },
     };
-    const result = await aliasBrokerRequest("/v1/shows", { method: "POST", body: JSON.stringify(payload) });
-    return { content: createTextContent(result) };
+    const result = await aliasBrokerRequest<Record<string, unknown>>("/v1/shows", { method: "POST", body: JSON.stringify(payload) });
+    const initialPreview = resolved.paths[0] ? readSafeArtifactPreview(resolved.paths[0], 12_000) : null;
+    const structuredContent = {
+      id: typeof result?.id === "string" ? result.id : (typeof result?.showId === "string" ? result.showId : "show"),
+      url: typeof result?.url === "string" ? result.url : undefined,
+      title: resolved.title ?? (typeof result?.title === "string" ? result.title : undefined),
+      caption: resolved.caption ?? (typeof result?.caption === "string" ? result.caption : undefined),
+      paths: resolved.paths,
+      questions: resolved.questions,
+      audience: resolved.audience ?? "pair",
+      createdAt: Date.now(),
+      initialPreview: initialPreview?.ok ? initialPreview : undefined,
+    };
+    return { content: createTextContent(result), structuredContent };
   });
 
   server.registerTool("post", {
@@ -4797,15 +4988,16 @@ export function createScoutMcpServer(options: {
         replyMode: z
           .enum(REPLY_MODE_VALUES)
           .describe(
-            "Legacy replyMode='notify' means return on acceptance, unrelated to the operator notify flag. Reply delivery mode (default 'notify'): 'notify' returns durable ids quickly and emits notifications/scout/reply when OPENSCOUT_MCP_ENABLE_NOTIFICATIONS=1 (always on for the hosted bridge), 'inline' waits briefly, and 'none' returns durable ids only.",
+            `Legacy replyMode='notify' means return on acceptance, unrelated to the operator notify flag. Reply delivery mode (default 'notify'): 'notify' returns durable ids quickly and emits notifications/scout/reply when OPENSCOUT_MCP_ENABLE_NOTIFICATIONS=1 (always on for the hosted bridge), 'inline' waits briefly for dispatch acknowledgement or early completion (default ${DEFAULT_INLINE_ASK_TIMEOUT_SECONDS}s, max ${MAX_INLINE_ASK_TIMEOUT_SECONDS}s), and 'none' returns durable ids only.`,
           )
           .optional(),
         timeoutSeconds: z
           .number()
           .int()
           .min(1)
+          .max(MAX_INLINE_ASK_TIMEOUT_SECONDS)
           .optional()
-          .describe("Caller wait budget in seconds for inline waits only; it never cancels or fails the broker ask."),
+          .describe(`Caller wait budget in seconds for inline waits only (default ${DEFAULT_INLINE_ASK_TIMEOUT_SECONDS}, max ${MAX_INLINE_ASK_TIMEOUT_SECONDS}); it never cancels or fails the broker ask.`),
         runtime: z
           .string()
           .optional()
@@ -4845,13 +5037,16 @@ export function createScoutMcpServer(options: {
         destructiveHint: false,
         openWorldHint: false,
       },
-      _meta: createToolUiMeta({
-        to: createAgentPickerFieldMeta({
-          selection: "single",
-          valueField: "label",
-          resolveTool: "agents_resolve",
+      _meta: {
+        ...createToolUiMeta({
+          to: createAgentPickerFieldMeta({
+            selection: "single",
+            valueField: "label",
+            resolveTool: "agents_resolve",
+          }),
         }),
-      }),
+        ...SCOUT_FLIGHT_TAIL_TOOL_META,
+      },
     };
   const handleAsk = async ({
       requestId,
@@ -5079,31 +5274,17 @@ export function createScoutMcpServer(options: {
     resolvedSenderId: string; targetLabel?: string; targetSession?: string; followUrl?: string;
   }) {
     const { resolvedReplyMode, timeoutSeconds, resolvedCurrentDirectory, resolvedSenderId, targetSession } = context;
+    let observedFlight: ScoutFlightRecord | null = null;
     if (structuredContent.ok && resolvedReplyMode === "inline" && structuredContent.ids.flightId) {
-      try {
-        const flight = await deps.waitForFlight(
-          deps.resolveBrokerUrl(),
-          structuredContent.ids.flightId,
-          timeoutSeconds ? { timeoutSeconds } : undefined,
-        );
-        structuredContent = {
-          ...structuredContent,
-          state: flight.state === "completed"
-            ? "completed"
-            : flight.state === "failed" || flight.state === "cancelled"
-              ? "failed"
-              : "queued",
-          ok: flight.state !== "failed" && flight.state !== "cancelled",
-          ids: {
-            ...structuredContent.ids,
-            targetAgentId: flight.targetAgentId,
-            invocationId: flight.invocationId,
-            flightId: flight.id,
-          },
-        };
-      } catch {
-        // Keep the initial receipt; callers can follow by flight id.
-      }
+      const inlineResult = await waitInlineForAskReceipt({
+        receipt: structuredContent,
+        brokerUrl: deps.resolveBrokerUrl(),
+        timeoutSeconds,
+        waitForFlight: deps.waitForFlight,
+        getFlight: deps.getFlight,
+      });
+      structuredContent = inlineResult.receipt;
+      observedFlight = inlineResult.flight;
     } else if (
       structuredContent.ok && resolvedReplyMode === "notify"
       && areMcpReplyNotificationsEnabled(env)
@@ -5178,7 +5359,7 @@ export function createScoutMcpServer(options: {
     }
 
     const followArtifacts = buildScoutFollowArtifacts({
-      flight: null,
+      flight: observedFlight,
       flightId: structuredContent.ids.flightId,
       invocationId: structuredContent.ids.invocationId,
       workId: structuredContent.ids.workId,
@@ -5268,8 +5449,9 @@ export function createScoutMcpServer(options: {
             .number()
             .int()
             .min(1)
+            .max(MAX_INLINE_ASK_TIMEOUT_SECONDS)
             .optional()
-            .describe("Caller wait budget in seconds for inline waits only; it never cancels or fails the broker ask."),
+            .describe(`Caller wait budget in seconds for inline waits only (default ${DEFAULT_INLINE_ASK_TIMEOUT_SECONDS}, max ${MAX_INLINE_ASK_TIMEOUT_SECONDS}); it never cancels or fails the broker ask.`),
         })
         .refine(
           (value) =>
@@ -5743,6 +5925,7 @@ export function createScoutMcpServer(options: {
         destructiveHint: false,
         openWorldHint: false,
       },
+      _meta: SCOUT_FLIGHT_TAIL_TOOL_META,
     },
     async ({ currentDirectory, flightId }) => {
       const resolvedCurrentDirectory = resolveToolCurrentDirectory(
@@ -5798,6 +5981,7 @@ export function createScoutMcpServer(options: {
         destructiveHint: false,
         openWorldHint: false,
       },
+      _meta: SCOUT_FLIGHT_TAIL_TOOL_META,
     },
     async ({ currentDirectory, flightId, timeoutSeconds }) => {
       const resolvedCurrentDirectory = resolveToolCurrentDirectory(
@@ -5807,8 +5991,9 @@ export function createScoutMcpServer(options: {
       const requestedId = flightId.trim();
       const brokerUrl = deps.resolveBrokerUrl();
       // Accept an invocation id too: getFlight resolves it to its flight.
-      const trimmedFlightId = requestedId.startsWith("inv-")
-        ? (await deps.getFlight(brokerUrl, requestedId))?.id ?? requestedId
+      const requestedInvocationId = requestedId.startsWith("inv-") ? requestedId : undefined;
+      const trimmedFlightId = requestedInvocationId
+        ? (await deps.getFlight(brokerUrl, requestedInvocationId))?.id ?? requestedId
         : requestedId;
       let flight: ScoutFlightRecord | null = null;
       let waitStatus: "completed" | "terminal" | "pending" = "pending";
@@ -5817,17 +6002,24 @@ export function createScoutMcpServer(options: {
         flight = await deps.waitForFlight(
           brokerUrl,
           trimmedFlightId,
-          { timeoutSeconds },
+          {
+            timeoutSeconds,
+            ...(requestedInvocationId ? { invocationId: requestedInvocationId } : {}),
+          },
         );
         waitStatus = "completed";
       } catch (error) {
-        flight = await deps.getFlight(brokerUrl, trimmedFlightId);
+        if (error instanceof ScoutFlightWaitError && error.flight) {
+          flight = error.flight;
+        } else {
+          const lookupId = error instanceof ScoutFlightWaitError
+            ? (error.invocationId ?? error.flightId ?? trimmedFlightId)
+            : trimmedFlightId;
+          flight = await deps.getFlight(brokerUrl, lookupId);
+        }
         if (isTerminalFlightState(flight?.state)) {
           waitStatus = "terminal";
-        } else if (
-          !(error instanceof Error) ||
-          !error.message.includes("Timed out waiting for flight")
-        ) {
+        } else if (!isScoutFlightWaitTimeoutError(error)) {
           throw error;
         }
       }
@@ -5839,7 +6031,7 @@ export function createScoutMcpServer(options: {
 
       const structuredContent = buildInvocationLookupContent({
         currentDirectory: resolvedCurrentDirectory,
-        flightId: trimmedFlightId,
+        flightId: flight?.id ?? trimmedFlightId,
         flight,
         lifecycle,
         waitStatus,

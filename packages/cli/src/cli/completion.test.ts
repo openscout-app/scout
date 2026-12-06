@@ -221,7 +221,7 @@ test("discovery honors instance homes without claiming or starting the instance"
 
 
 test("agent lifecycle help contains the exact human launcher help", () => {
-  for (const name of ["app", "install", "setup", "up"]) {
+  for (const name of ["desktop", "app", "install", "setup", "up"]) {
     const human = preflightLifecycle(["help", name]);
     expect(human).not.toBeNull();
     expect(scoutCommandHelp([name], "test", { OPENSCOUT_EXTENSIONS_HOME: "/nonexistent" }).markdown).toBe(human!);

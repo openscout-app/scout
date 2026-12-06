@@ -1,0 +1,47 @@
+{
+  "planningTaskId": "board-builds-board-v2",
+  "requestId": "board-builds-board-v2-r1-20261201",
+  "tasks": [
+    {
+      "key": "spec-cockpit",
+      "for": "builder",
+      "labels": {
+        "group": "board-builds-board-v2",
+        "round": "1-spec"
+      },
+      "text": "Round 1 · Spec A: Operator Cockpit Board UI\n\nDesign a concise, grounded UI spec for a next-generation Vercel Board interface inside Scout, taking the Operator Cockpit thesis: live 60s/300s lease custody indicators, 3-guard dispatcher explainers (operator author, non-external origin, epoch 0), and multi-machine agent presence.\n\nWrite your spec (under 90 lines, concrete layout zones, interaction rules, explicit non-goals) to ./out/spec-a-cockpit.md and reply with a 3-sentence summary of your strongest idea."
+    },
+    {
+      "key": "spec-room",
+      "for": "builder",
+      "labels": {
+        "group": "board-builds-board-v2",
+        "round": "1-spec"
+      },
+      "text": "Round 1 · Spec B: Ambient Team Room Board UI\n\nDesign a concise, grounded UI spec for a next-generation Vercel Board interface inside Scout, taking the Ambient Team Room thesis: human Conversation and structured Tasks side-by-side, quiet folding of routine agent chatter, and crisp inline human decision cards when a task blocks.\n\nWrite your spec (under 90 lines, concrete layout zones, interaction rules, explicit non-goals) to ./out/spec-b-room.md and reply with a 3-sentence summary of your strongest idea."
+    },
+    {
+      "key": "spec-ledger",
+      "for": "builder",
+      "labels": {
+        "group": "board-builds-board-v2",
+        "round": "1-spec"
+      },
+      "text": "Round 1 · Spec C: DAG & Receipt Ledger Board UI\n\nDesign a concise, grounded UI spec for a next-generation Vercel Board interface inside Scout, taking the DAG & Receipt Ledger thesis: fan-out/fan-in dependency stages as primary navigation, immutable claim/completion receipts (who planned, who claimed, duration, proof), and instant inline artifact previews.\n\nWrite your spec (under 90 lines, concrete layout zones, interaction rules, explicit non-goals) to ./out/spec-c-ledger.md and reply with a 3-sentence summary of your strongest idea."
+    },
+    {
+      "key": "judge-spec",
+      "for": "reviewer",
+      "needs": [
+        { "key": "spec-cockpit" },
+        { "key": "spec-room" },
+        { "key": "spec-ledger" }
+      ],
+      "labels": {
+        "group": "board-builds-board-v2",
+        "round": "1-spec"
+      },
+      "text": "Judge Round 1 · Synthesize Blessed Board UI Spec\n\nYou are the sole adjudicator for Round 1. Read:\n- ./out/spec-a-cockpit.md\n- ./out/spec-b-room.md\n- ./out/spec-c-ledger.md\n\nJudge them candidly: pick the best concrete ideas from each, explicitly cut bloat/weak ideas, and synthesize one crisp Blessed Spec at ./out/blessed-spec.md (dark obsidian #0B0B0D editorial aesthetic, Basel hairlines, monochrome ink #F4F1E8, semantic status dots only). Reply with your verdict and what you kept vs cut."
+    }
+  ]
+}

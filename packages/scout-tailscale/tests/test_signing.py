@@ -6,8 +6,15 @@ from pathlib import Path
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PublicKey
+
 from scout_tailscale.signing import (
     CardError,
+    generate_pq_key,
+    load_pq_key,
+    pq_key_bytes,
+    pq_public_key_b64,
     canonical_json,
     claim_proof,
     key_id,
@@ -60,6 +67,21 @@ class SigningVectors(unittest.TestCase):
         first = sign_request(key, "GET", "/v1/guest/whoami", b"", "a" * 64)
         second = sign_request(key, "GET", "/v1/guest/whoami", b"", "a" * 64)
         self.assertNotEqual(first["x-openscout-nonce"], second["x-openscout-nonce"])
+
+    def test_hybrid_signature_for_scout_0_7_2(self):
+        _, key = vector_key()
+        pq = generate_pq_key()
+        classical = sign_request(key, "GET", "/v1/guest/whoami", b"", "a" * 64, 1, "n")
+        self.assertNotIn("x-openscout-signature-pq", classical)
+        headers = sign_request(key, "POST", "/v1/guest/asks", b"{}", "a" * 64, 1, "n", pq_key=pq)
+        self.assertEqual(headers["x-openscout-signature-alg"], "ed25519+ml-dsa-65")
+        self.assertEqual(headers["x-openscout-signature"], sign_request(key, "POST", "/v1/guest/asks", b"{}", "a" * 64, 1, "n")["x-openscout-signature"])
+        public = MLDSA65PublicKey.from_public_bytes(base64.b64decode(pq_public_key_b64(pq)))
+        payload = signing_payload("POST", "/v1/guest/asks", b"{}", "a" * 64, 1, "n").encode()
+        public.verify(base64.b64decode(headers["x-openscout-signature-pq"]), payload)
+        with self.assertRaises(InvalidSignature):
+            public.verify(base64.b64decode(headers["x-openscout-signature-pq"]), payload + b" ")
+        self.assertEqual(pq_public_key_b64(load_pq_key(pq_key_bytes(pq))), pq_public_key_b64(pq))
 
     def test_claim_proof_is_bound_to_device_code(self):
         key = Ed25519PrivateKey.generate()

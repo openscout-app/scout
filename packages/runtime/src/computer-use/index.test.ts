@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { homedir } from "node:os";
+import { resolve as resolvePath } from "node:path";
 import {
+  COMPUTER_PROGRAMMATIC_DIR,
+  COMPUTER_USER_DIR,
+  computerProgrammaticRoot,
   createScoutComputerClient,
+  defaultAgentCapabilityTokenPath,
   DRIVE_NOTE_MAX_CHARACTERS,
   normalizeDriveNoteLine,
   withAgentCapabilityToken,
@@ -20,7 +26,7 @@ const OLDER_HOST: ComputerRuntimeAnswer = { status: 200, body: { reachable: true
 type Route = (body: Record<string, unknown>) => ComputerRuntimeAnswer | null;
 
 /** A client whose only two ways out are recorded: the runtime, and the one token-only read of the agent. */
-function harness(options: { capabilities?: ComputerRuntimeAnswer | null; routes?: Record<string, Route>; agent?: ComputerAgentCall } = {}) {
+function harness(options: { capabilities?: ComputerRuntimeAnswer | null; routes?: Record<string, Route>; agent?: ComputerAgentCall; browserProfiles?: Record<string, { pid: number; bundleId: string }> } = {}) {
   const runtime: Array<{ method: string; path: string; body?: unknown }> = [];
   const agent: string[] = [];
   const capabilities = "capabilities" in options ? options.capabilities : LEASED_HOST;
@@ -37,6 +43,10 @@ function harness(options: { capabilities?: ComputerRuntimeAnswer | null; routes?
     agentCallImpl: async (method, params, callOptions) => {
       agent.push(method);
       return options.agent ? options.agent(method, params, callOptions) : { ok: false, error: "not asked for in this test" };
+    },
+    browserProfileImpl: async (profile) => {
+      const found = options.browserProfiles?.[profile];
+      return found ? { profile, ...found } : null;
     },
   });
   /** What was sent beyond the two reads every gate may make. */
@@ -77,6 +87,18 @@ function appCalls(client: ScoutComputerClient, lease: { leaseId?: string } = {})
 }
 
 describe("scout computer agent capability token", () => {
+  test("places programmatic runtime state under ~/.openscout/computer and respects OPENSCOUT_HOME", () => {
+    expect(COMPUTER_PROGRAMMATIC_DIR).toBe(".openscout/computer");
+    expect(COMPUTER_USER_DIR).toBe("Library/Application Support/Scout Computer");
+    expect(computerProgrammaticRoot({})).toBe(resolvePath(homedir(), ".openscout/computer"));
+    expect(defaultAgentCapabilityTokenPath({})).toBe(
+      resolvePath(homedir(), ".openscout/computer/runtime/agent/capability-token"),
+    );
+    expect(defaultAgentCapabilityTokenPath({ OPENSCOUT_HOME: "/tmp/custom-openscout" })).toBe(
+      "/tmp/custom-openscout/computer/runtime/agent/capability-token",
+    );
+  });
+
   test("keeps a token and protocol version that the caller already set", () => {
     expect(withAgentCapabilityToken(
       { leaseId: "lease-1", authToken: "caller-token", protocolVersion: "3" },
@@ -253,6 +275,41 @@ describe("scout computer window order and targets", () => {
     expect(file).toMatchObject({ ok: false, data: { code: "invalid_params" } });
     expect(file.error).toContain("pass target");
     expect(h.sent().filter((entry) => entry.path === "/ocr")).toHaveLength(1);
+  });
+});
+
+describe("scout computer agent screen by browser profile", () => {
+  const browserProfiles = { "agent-browser": { pid: 5613, bundleId: "com.google.Chrome" } };
+
+  test("a profile places its own browser process alone, by the app's bundle id and that pid", async () => {
+    const h = harness({ browserProfiles });
+    await h.client.driveBegin({ task: "t", targets: ["agent-screen", "com.google.Chrome"], tiers: ["read", "act"] });
+    expect(await h.client.layerOpen({ profile: "agent-browser" })).toMatchObject({ ok: true });
+    expect(await h.client.layerPlace({ profile: "agent-browser", apps: ["com.google.Chrome", "com.apple.Safari"] })).toMatchObject({ ok: true });
+    const bodies = h.sent().filter((entry) => entry.path.startsWith("/screen/")).map((entry) => [entry.path, entry.body]);
+    expect(bodies).toEqual([
+      ["/screen/open", expect.objectContaining({ apps: ["com.google.Chrome"], pids: [5613] })],
+      ["/screen/place", expect.objectContaining({ apps: ["com.google.Chrome", "com.apple.Safari"], pids: [5613] })],
+    ]);
+  });
+
+  test("a profile with no running browser, or an empty one, is refused before the runtime is asked", async () => {
+    const h = harness({ browserProfiles });
+    await h.client.driveBegin({ task: "t", targets: ["agent-screen", "com.google.Chrome"], tiers: ["read", "act"] });
+    const before = h.sent().length;
+    const away = await h.client.layerPlace({ profile: "work" });
+    expect(away).toMatchObject({ ok: false, data: { code: "invalid_params" } });
+    expect(away.error).toContain("scua_browser_open with profile work");
+    expect(await h.client.layerOpen({ profile: " " })).toMatchObject({ ok: false, data: { code: "invalid_params" } });
+    expect(h.sent()).toHaveLength(before);
+  });
+
+  test("apps alone still send no pids", async () => {
+    const h = harness({ browserProfiles });
+    await h.client.driveBegin({ task: "t", targets: ["agent-screen", "com.apple.Safari"], tiers: ["read", "act"] });
+    await h.client.layerPlace({ apps: ["com.apple.Safari"] });
+    const place = h.sent().find((entry) => entry.path === "/screen/place");
+    expect(place?.body).not.toHaveProperty("pids");
   });
 });
 

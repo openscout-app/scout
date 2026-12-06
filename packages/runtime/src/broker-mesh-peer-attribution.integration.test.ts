@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import { generateKeyPairSync } from "node:crypto";
+import { testNodeIdentity } from "./test-helpers/pq-node-identity.js";
 import type { AgentEndpoint, FlightRecord, RuntimeSnapshot } from "@openscout/protocol";
 
 import { MESH_PEER_KEYS_METADATA_KEY } from "./broker-attribution.js";
-import { signPeerRequest } from "./mesh-peer-auth.js";
+import { signPeerRequestHybrid } from "./mesh-peer-auth.js";
 import { nodeFingerprint, nodeKeyId, type NodeIdentity } from "./node-identity.js";
 import { createBrokerDaemonTestHarness } from "./test-helpers/broker-daemon-harness.test";
 
@@ -14,22 +14,19 @@ async function brokerWithPeer() {
   const h = await broker.startBroker({ protectedLocal: true });
   await broker.seedBasicConversation(h);
   await broker.seedHangingReceiver(h, "fabric");
-  const keys = generateKeyPairSync("ed25519");
-  const identity: NodeIdentity = {
-    version: 1, createdAt: Date.now(),
-    publicKey: keys.publicKey.export({ type: "spki", format: "der" }).toString("base64"),
-    privateKey: keys.privateKey.export({ type: "pkcs8", format: "der" }).toString("base64"),
-  };
+  const identity: NodeIdentity = testNodeIdentity();
   const keyId = nodeKeyId(identity.publicKey);
+  // A Scout 0.7.2 grant carries the peer's ML-DSA-65 key from its verified card.
   await broker.postJson(h.baseUrl, "/v1/trust/grant", {
     keyId, publicKey: identity.publicKey, fingerprint: nodeFingerprint(identity.publicKey), label: "peer", tier: "control",
+    pqSigningPublicKey: identity.pqSigning!.publicKey,
   });
   const { card } = await broker.getJson<{ card: { keyId: string } }>(h.baseUrl, "/v1/node");
   const asPeer = async (path: string, input: unknown) => {
     const body = JSON.stringify(input);
     const response = await fetch(`${h.baseUrl}${path}`, { method: "POST", body, headers: {
       "content-type": "application/json",
-      ...signPeerRequest(identity, { method: "POST", path, body, destinationKeyId: card.keyId }),
+      ...signPeerRequestHybrid(identity, { method: "POST", path, body, destinationKeyId: card.keyId }),
     } });
     return { status: response.status, body: await response.json() as any };
   };

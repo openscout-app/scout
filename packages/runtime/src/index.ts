@@ -1,4 +1,5 @@
 export * from "./registry.js";
+export * from "./actor-identity-catalog.js";
 export * from "./harness-catalog.js";
 export * from "./planner.js";
 export * from "./schema.js";
@@ -14,6 +15,7 @@ export * from "./mesh-peer-client.js";
 export * from "./mesh-approvals.js";
 export * from "./mesh-rendezvous.js";
 export * from "./node-identity.js";
+export * from "./post-quantum-policy.js";
 export * from "./node-tls-identity.js";
 export * from "./mesh-bind-controller.js";
 export * from "./mesh-sas.js";
@@ -81,6 +83,19 @@ export * from "./computer-use/window-layout.js";
 // Canonical broker HTTP paths live in @openscout/protocol; re-exported here so
 // runtime-only consumers (e.g. the CLI) can reach them without a new dependency.
 export {
+  HARNESS_CAPABILITIES,
+  canonicalizeHarnessId,
+  harnessCapabilitiesFor,
+  harnessSupports,
+  listHarnessesByCapability,
+  type HarnessBooleanCapability,
+  type HarnessCapabilityDescriptor,
+  type HarnessEffortFamily,
+  type HarnessElicitationMode,
+  type HarnessForkMode,
+  type HarnessIntegrationMode,
+  type HarnessResumeMode,
+  type HarnessSteerMode,
   SCOUT_LAUNCHABLE_HARNESSES,
   SCOUT_RUNTIME_CATALOG,
   SCOUT_RUNTIME_DEFAULTS_BY_HARNESS,
@@ -152,3 +167,12 @@ export {
 export * from "./session-hub/index.js";
 export * from "./hook-allow-cache.js";
 export * from "./process-identity.js";
+export * from "./log-rotation.js";
+export * from "./macos-storage-hygiene.js";
+export * from "./trace-rotation/index.js";
+export * from "./scope-taxonomy-loader.js";
+export * from "./github-mirror.js";
+export * from "./scope-facets.js";
+export * from "./eve-role-store.js";
+export * from "./role-materializer.js";
+export * from "./broker-role-stage-routes.js";

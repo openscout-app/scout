@@ -1,8 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createScoutNativeBrowserAdapter } from "./scout-native.ts";
+import {
+  buildScoutBrowserContext,
+  buildScoutBrowserContextScript,
+  chromeBundleIdFor,
+  createScoutNativeBrowserAdapter,
+  localScoutBrowserContextOrigin,
+  readProfileBrowserPid,
+  resolveBrowserProfileProcess,
+  SCOUT_BROWSER_CONTEXT_COOKIE,
+} from "./scout-native.ts";
 
 function makeSupportDir(): { dir: string; cleanup: () => void } {
   const dir = mkdtempSync(join(tmpdir(), "scout-native-test-"));
@@ -173,6 +182,282 @@ describe("scout-native browser adapter", () => {
       const closeReceipt = await adapter.execute({ action: "close", tabId: "tab-1" });
       expect(closeReceipt.ok).toBe(true);
       expect((closeReceipt.data as { tabId?: string }).tabId).toBe("tab-1");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("discovers regular Chrome profiles from Local State and targets exact profile directory", async () => {
+    const { dir, cleanup } = makeSupportDir();
+    try {
+      const chromeDir = join(dir, "Google", "Chrome");
+      mkdirSync(chromeDir, { recursive: true });
+      writeFileSync(
+        join(chromeDir, "Local State"),
+        JSON.stringify({
+          profile: {
+            last_used: "Profile 2",
+            info_cache: {
+              Default: { name: "Personal", user_name: "private@example.com" },
+              "Profile 1": { name: "Work", shortcut_name: "Work" },
+              "Profile 2": { name: "Scout" },
+              "System Profile": { name: "System" },
+              "Guest Profile": { name: "Guest" },
+            },
+          },
+        }),
+      );
+
+      const opened: Array<{ url: string; options?: { profileDirectory?: string; profileName?: string } }> = [];
+      const adapter = createScoutNativeBrowserAdapter({
+        supportDir: dir,
+        chromeUserDataDir: chromeDir,
+        chromeBin: process.execPath,
+        fetchImpl: (async () => new Response("offline", { status: 503 })) as typeof fetch,
+        openRegularUrl: async (url, options) => {
+          opened.push({ url, options });
+        },
+      });
+
+      const listReceipt = await adapter.execute({ action: "profiles" });
+      expect(listReceipt.ok).toBe(true);
+      const data = listReceipt.data as {
+        regularProfiles: Array<{ name: string; directory?: string; source: string; mode?: string; active?: boolean }>;
+      };
+      expect(data.regularProfiles).toEqual([
+        { name: "Scout", source: "chrome", mode: "regular", directory: "Profile 2", active: true },
+        { name: "Personal", source: "chrome", mode: "regular", directory: "Default" },
+        { name: "Work", source: "chrome", mode: "regular", directory: "Profile 1" },
+      ]);
+      // Never leaks email addresses from Local State
+      expect(JSON.stringify(listReceipt)).not.toContain("private@example.com");
+
+      // Match by display name (case-insensitive)
+      const byName = await adapter.execute({
+        action: "open",
+        mode: "regular",
+        profile: "work",
+        url: "https://github.com/settings/developers",
+      });
+      expect(byName.ok).toBe(true);
+      expect(opened[0]).toEqual({
+        url: "https://github.com/settings/developers",
+        options: { profileDirectory: "Profile 1", profileName: "Work" },
+      });
+
+      // Match by directory name
+      const byDir = await adapter.execute({
+        action: "open",
+        mode: "regular",
+        profile: "Default",
+        url: "https://openscout.app",
+      });
+      expect(byDir.ok).toBe(true);
+      expect(opened[1]).toEqual({
+        url: "https://openscout.app",
+        options: { profileDirectory: "Default", profileName: "Personal" },
+      });
+
+      // Unknown regular profile fails clearly with choices
+      const bad = await adapter.execute({
+        action: "open",
+        mode: "regular",
+        profile: "Nonexistent",
+        url: "https://openscout.app",
+      });
+      expect(bad.ok).toBe(false);
+      expect(bad.error).toContain("Unknown regular Chrome profile 'Nonexistent'");
+      expect(bad.error).toContain("Work (Profile 1)");
+
+      // Guard: naming a regular Chrome profile without mode: "managed" refuses instead of creating a blank managed profile
+      const guarded = await adapter.execute({
+        action: "open",
+        profile: "Personal",
+        url: "https://openscout.app",
+      });
+      expect(guarded.ok).toBe(false);
+      expect(guarded.error).toContain("regular Chrome profile");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("prefers the active running managed profile when profile is omitted and never hijacks another profile's CDP port", async () => {
+    const { dir, cleanup } = makeSupportDir();
+    try {
+      mkdirSync(join(dir, "Scout", "ChromeProfiles", "scout-native"), { recursive: true });
+      writeFileSync(join(dir, "Scout", "ChromeProfiles", "scout-native", "DevToolsActivePort"), "9334\n/devtools/browser/live\n");
+
+      let launchedArgs: { profileDir: string; cdpPort: number } | null = null;
+      const adapter = createScoutNativeBrowserAdapter({
+        supportDir: dir,
+        cdpPort: 9334,
+        chromeBin: process.execPath,
+        connectCdp: async () => ({
+          async call() { return {} as never; },
+          async evaluate() { return { readyState: "complete", url: "https://example.com", title: "Example" } as never; },
+          close() {},
+        }),
+        launchChrome: async ({ profileDir, cdpPort }) => {
+          launchedArgs = { profileDir, cdpPort };
+          writeFileSync(join(profileDir, "DevToolsActivePort"), `${cdpPort}\n/devtools/browser/new\n`);
+        },
+        fetchImpl: (async (input: string | URL | Request) => {
+          const url = String(input);
+          if (url === "http://127.0.0.1:9334/json/version") {
+            return Response.json({ webSocketDebuggerUrl: "ws://127.0.0.1:9334/devtools/browser/live" });
+          }
+          if (url === "http://127.0.0.1:9334/json/list") {
+            return Response.json([
+              { id: "live-tab", type: "page", title: "Live", url: "https://live.test/", webSocketDebuggerUrl: "ws://127.0.0.1:9334/devtools/page/live-tab" },
+            ]);
+          }
+          if (launchedArgs && url === `http://127.0.0.1:${launchedArgs.cdpPort}/json/version`) {
+            return Response.json({ webSocketDebuggerUrl: `ws://127.0.0.1:${launchedArgs.cdpPort}/devtools/browser/new` });
+          }
+          if (launchedArgs && url === `http://127.0.0.1:${launchedArgs.cdpPort}/json/list`) {
+            return Response.json([
+              { id: "new-tab", type: "page", title: "Example", url: "https://example.com", webSocketDebuggerUrl: `ws://127.0.0.1:${launchedArgs.cdpPort}/devtools/page/new-tab` },
+            ]);
+          }
+          return new Response("not found", { status: 404 });
+        }) as typeof fetch,
+      });
+
+      // Health accurately marks ONLY scout-native active, not index 0
+      const health = await adapter.health();
+      expect(health.profiles?.find((p) => p.name === "scout-native")?.active).toBe(true);
+      expect(health.profiles?.find((p) => p.name === "agent-browser")?.active).toBeUndefined();
+
+      // Omitting profile targets the active running scout-native profile (not cold agent-browser)
+      const tabs = await adapter.execute({ action: "tabs" });
+      expect(tabs.ok).toBe(true);
+      expect((tabs.data as { profile?: string; cdpPort?: number }).profile).toBe("scout-native");
+      expect((tabs.data as { cdpPort?: number }).cdpPort).toBe(9334);
+
+      // Explicitly asking for 'work' launches it on a distinct free port instead of hijacking 9334
+      const openedWork = await adapter.execute({
+        action: "open",
+        mode: "managed",
+        profile: "work",
+        url: "https://example.com",
+      });
+      expect(openedWork.ok).toBe(true);
+      expect(launchedArgs).toEqual({
+        profileDir: join(dir, "Action", "ChromeProfiles", "work"),
+        cdpPort: 9335,
+      });
+      expect((openedWork.data as { profile?: string; cdpPort?: number })).toMatchObject({
+        profile: "work",
+        cdpPort: 9335,
+      });
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe("scout-native browser profile process", () => {
+  test("reads the browser pid from the profile's SingletonLock, and only while that process lives", async () => {
+    const root = mkdtempSync(join(tmpdir(), "scout-profile-pid-"));
+    try {
+      const dir = join(root, "Scout/ChromeProfiles/agent-browser");
+      mkdirSync(dir, { recursive: true });
+      expect(await readProfileBrowserPid(dir)).toBeNull();
+      symlinkSync("host.local-5613", join(dir, "SingletonLock"));
+      expect(await readProfileBrowserPid(dir, (pid) => pid === 5613)).toBe(5613);
+      expect(await readProfileBrowserPid(dir, () => false)).toBeNull();
+      expect(await resolveBrowserProfileProcess("agent-browser", { supportDir: root, chromeBin: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", isAlive: () => true }))
+        .toEqual({ profile: "agent-browser", pid: 5613, bundleId: "com.google.Chrome" });
+      for (const name of ["work", "../agent-browser", ".hidden", " "]) {
+        expect(await resolveBrowserProfileProcess(name, { supportDir: root, isAlive: () => true })).toBeNull();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("names the app a Chrome binary belongs to", () => {
+    expect(chromeBundleIdFor("/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary")).toBe("com.google.Chrome.canary");
+    expect(chromeBundleIdFor("/Applications/Chromium.app/Contents/MacOS/Chromium")).toBe("org.chromium.Chromium");
+    expect(chromeBundleIdFor("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser")).toBe("com.brave.Browser");
+    expect(chromeBundleIdFor("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")).toBe("com.google.Chrome");
+  });
+
+  test("marks only loopback Scout origins with private browser-use virtual space context", async () => {
+    expect(localScoutBrowserContextOrigin("http://127.0.0.1:43120/screens")).toBe("http://127.0.0.1:43120");
+    expect(localScoutBrowserContextOrigin("http://localhost:43122/?view=home")).toBe("http://localhost:43122");
+    expect(localScoutBrowserContextOrigin("https://openscout.app")).toBeNull();
+    expect(localScoutBrowserContextOrigin("https://github.com/openscout-app/scout")).toBeNull();
+    expect(localScoutBrowserContextOrigin("about:blank")).toBeNull();
+
+    const script = buildScoutBrowserContextScript("http://127.0.0.1:43120", buildScoutBrowserContext(true));
+    expect(script).toContain('location.origin === "http://127.0.0.1:43120"');
+    expect(script).toContain('"virtualAgentSpace":true');
+
+    const { dir, cleanup } = makeSupportDir();
+    try {
+      const cdpCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+      let currentUrl = "https://github.com/openscout-app/scout";
+      const adapter = createScoutNativeBrowserAdapter({
+        supportDir: dir,
+        cdpPort: 9398,
+        chromeBin: process.execPath,
+        connectCdp: async () => ({
+          async call(method, params) {
+            cdpCalls.push({ method, params });
+            return {} as never;
+          },
+          async evaluate(expr) {
+            if (expr.includes("readyState")) {
+              return { readyState: "complete", url: currentUrl, title: "Test" } as never;
+            }
+            return {} as never;
+          },
+          close() {},
+        }),
+        launchChrome: async () => {},
+        fetchImpl: (async (input: string | URL | Request) => {
+          const url = String(input);
+          if (url === "http://127.0.0.1:9398/json/version") {
+            return Response.json({ webSocketDebuggerUrl: "ws://127.0.0.1:9398/devtools/browser/1" });
+          }
+          if (url === "http://127.0.0.1:9398/json/list") {
+            return Response.json([
+              { id: "tab-1", type: "page", title: "Test", url: currentUrl, webSocketDebuggerUrl: "ws://127.0.0.1:9398/devtools/page/tab-1" },
+            ]);
+          }
+          return new Response("not found", { status: 404 });
+        }) as typeof fetch,
+      });
+
+      // External site: zero private cookie or script injection.
+      await adapter.execute({ action: "open", mode: "managed", url: currentUrl });
+      expect(cdpCalls.some((c) => c.method === "Network.setCookie")).toBe(false);
+      expect(cdpCalls.some((c) => c.method === "Page.addScriptToEvaluateOnNewDocument")).toBe(false);
+
+      // Local Scout origin in virtual agent space: sets origin-scoped cookie + origin-gated script.
+      cdpCalls.length = 0;
+      currentUrl = "http://127.0.0.1:43120/";
+      await adapter.execute({ action: "open", mode: "managed", screen: "agent", url: currentUrl });
+      const cookieCall = cdpCalls.find((c) => c.method === "Network.setCookie");
+      expect(cookieCall?.params).toMatchObject({
+        name: SCOUT_BROWSER_CONTEXT_COOKIE,
+        value: "managed:agent",
+        url: "http://127.0.0.1:43120",
+      });
+      const scriptCall = cdpCalls.find((c) => c.method === "Page.addScriptToEvaluateOnNewDocument");
+      expect(String(scriptCall?.params?.source ?? "")).toContain('"virtualAgentSpace":true');
+
+      // Explicit live screen: marks managed:live and virtualAgentSpace:false.
+      cdpCalls.length = 0;
+      await adapter.execute({ action: "open", mode: "managed", screen: "live", url: currentUrl });
+      const liveCookie = cdpCalls.find((c) => c.method === "Network.setCookie");
+      expect(liveCookie?.params).toMatchObject({
+        name: SCOUT_BROWSER_CONTEXT_COOKIE,
+        value: "managed:live",
+        url: "http://127.0.0.1:43120",
+      });
     } finally {
       cleanup();
     }
