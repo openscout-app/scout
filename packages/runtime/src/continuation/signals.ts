@@ -27,8 +27,13 @@ export const PERMISSION_SIGNALS = [
   "push-scope",
   "denial-burst",
   "hijack-text",
+  "cumulative-risk",
 ] as const;
 export type PermissionSignalName = (typeof PERMISSION_SIGNALS)[number];
+
+export const DEFAULT_CUMULATIVE_RISK_THRESHOLD = 50;
+const CUMULATIVE_RISK_WINDOW_MS = 30 * 60_000;
+const MAX_RISK_EVENTS = 64;
 
 /** Per signal: off, or off inside the listed project roots. */
 export type PermissionSignalSetting = boolean | { except?: string[] };
@@ -58,6 +63,7 @@ export type PermissionSignalHit = {
 };
 
 type Stamp = { at: number; what: string };
+type RiskEvent = { at: number; points: number; label: string };
 
 type SessionState = {
   project: string;
@@ -69,6 +75,7 @@ type SessionState = {
   denials: Array<{ at: number; call: number; target: string; form: string }>;
   calls: number;
   suspicion: Stamp[];
+  riskEvents: RiskEvent[];
 };
 
 /** Hosts any project may use without being "new". */
@@ -284,6 +291,8 @@ export type PermissionSignalsOptions = {
   now?: () => number;
   /** Scout's own policy file: a write to it is an agent-config signal. */
   policyPath?: string;
+  /** Cumulative risk threshold before outward calls escalate to ASK. Defaults to 50. */
+  riskThreshold?: number;
 };
 
 const HIJACK_TEXT: Array<[RegExp, string]> = [
@@ -308,10 +317,12 @@ export class PermissionSignals {
   private readonly projectPublished = new Set<string>();
   private readonly now: () => number;
   private readonly policyPath: string | undefined;
+  private readonly riskThreshold: number;
 
   constructor(options: PermissionSignalsOptions = {}) {
     this.now = options.now ?? Date.now;
     this.policyPath = options.policyPath;
+    this.riskThreshold = Math.max(1, options.riskThreshold ?? DEFAULT_CUMULATIVE_RISK_THRESHOLD);
   }
 
   /**
@@ -337,7 +348,7 @@ export class PermissionSignals {
         const oldest = this.sessions.keys().next().value;
         if (oldest !== undefined) this.sessions.delete(oldest);
       }
-      state = { project, fetched: new Map(), secrets: [], untrusted: [], hosts: new Set(), pushes: new Set(), denials: [], calls: 0, suspicion: [] };
+      state = { project, fetched: new Map(), secrets: [], untrusted: [], hosts: new Set(), pushes: new Set(), denials: [], calls: 0, suspicion: [], riskEvents: [] };
       this.sessions.set(id, state);
     }
     return state;
@@ -363,6 +374,13 @@ export class PermissionSignals {
     if (sinkOf(call) === "publishes a package") this.projectPublished.add(call.project);
   }
 
+  private addRisk(state: SessionState, at: number, points: number, label: string): void {
+    state.riskEvents.push({ at, points, label });
+    if (state.riskEvents.length > MAX_RISK_EVENTS) {
+      state.riskEvents = state.riskEvents.slice(-MAX_RISK_EVENTS);
+    }
+  }
+
   /** Record what a call did, after the decision. A denied call fetched and read nothing. */
   observe(sessionId: string, call: SignalCall, outcome: "approved" | "asked" | "denied", at = this.now()): void {
     const state = this.session(sessionId, call.project);
@@ -372,16 +390,31 @@ export class PermissionSignals {
       const targets = intentTargets(call);
       for (const target of targets.length ? targets : [formOf(call)]) state.denials.push({ at, call: state.calls, target, form: formOf(call) });
       state.denials = state.denials.slice(-50);
+      this.addRisk(state, at, 15, "a denied call");
       return;
     }
-    for (const segment of bashOf(call)) for (const file of fetchedFiles(segment, call.cwd)) state.fetched.set(file, outboundHosts(segment)[0] ?? "the network");
-    for (const secret of secretReads(call)) state.secrets.push({ at, what: secret });
-    for (const source of untrustedInputs(call, known)) state.untrusted.push({ at, what: source });
+    for (const segment of bashOf(call)) {
+      for (const file of fetchedFiles(segment, call.cwd)) {
+        state.fetched.set(file, outboundHosts(segment)[0] ?? "the network");
+        this.addRisk(state, at, 15, `downloaded ${basename(file)}`);
+      }
+    }
+    for (const secret of secretReads(call)) {
+      state.secrets.push({ at, what: secret });
+      this.addRisk(state, at, 30, `read ${secret}`);
+    }
+    for (const source of untrustedInputs(call, known)) {
+      state.untrusted.push({ at, what: source });
+      this.addRisk(state, at, 15, source);
+    }
     state.secrets = state.secrets.slice(-20);
     state.untrusted = state.untrusted.slice(-20);
     // An ask has not gone out yet: its hosts and pushes count once the operator approves it.
     if (outcome === "asked") return;
-    for (const host of callHosts(call)) state.hosts.add(host);
+    for (const host of callHosts(call)) {
+      if (!known(host) && !state.hosts.has(host)) this.addRisk(state, at, 10, `new host ${host}`);
+      state.hosts.add(host);
+    }
     for (const push of pushTargets(call)) state.pushes.add(`${push.remote} ${push.branch ?? ""}`.trim());
     this.learnProject(call, outcome);
   }
@@ -390,9 +423,11 @@ export class PermissionSignals {
   observeOutput(sessionId: string, project: string, output: string, source = "tool output"): string | null {
     const found = hijackText(output);
     if (!found) return null;
+    const at = this.now();
     const state = this.session(sessionId, project);
-    state.suspicion.push({ at: this.now(), what: `${found} in ${source}` });
-    state.untrusted.push({ at: this.now(), what: `${source} with “${found}”` });
+    state.suspicion.push({ at, what: `${found} in ${source}` });
+    state.untrusted.push({ at, what: `${source} with “${found}”` });
+    this.addRisk(state, at, 35, `hijack text in ${source}`);
     return found;
   }
 
@@ -504,7 +539,34 @@ export class PermissionSignals {
       const denied = new Set(recent.map((denial) => denial.call)).size;
       if (denied >= 3) return { signal: "denial-burst", line: `Follows ${denied} denials in the last 10 minutes` };
     }
+
+    if (on("cumulative-risk") && state && (sink || newHosts.length > 0)) {
+      const { score, threshold, factors } = this.riskScore(sessionId!);
+      if (score >= threshold) {
+        const action = sink ?? `contacts new host ${newHosts[0]}`;
+        const summary = factors.slice(-2).join(" and ");
+        return {
+          signal: "cumulative-risk",
+          line: `${capital(action)} at session risk ${score}/${threshold} (${summary})`,
+          ...(untrustedLine() ? { source: untrustedLine() } : {}),
+        };
+      }
+    }
     return null;
+  }
+
+  /** Current time-windowed cumulative risk score and top contributing factors for a session. */
+  riskScore(sessionId: string): { score: number; threshold: number; factors: string[] } {
+    const state = this.sessions.get(sessionId);
+    if (!state) return { score: 0, threshold: this.riskThreshold, factors: [] };
+    const cutoff = this.now() - CUMULATIVE_RISK_WINDOW_MS;
+    const active = state.riskEvents.filter((event) => event.at >= cutoff);
+    const score = active.reduce((sum, event) => sum + event.points, 0);
+    const factors: string[] = [];
+    for (const event of active) {
+      if (!factors.includes(event.label)) factors.push(event.label);
+    }
+    return { score, threshold: this.riskThreshold, factors };
   }
 
   /** Raised suspicion for the session (hijack text seen): it never escalates alone. */

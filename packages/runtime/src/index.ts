@@ -167,6 +167,8 @@ export {
 export * from "./session-hub/index.js";
 export * from "./hook-allow-cache.js";
 export * from "./process-identity.js";
+export * from "./turn-attention-classifier.js";
+export * from "./turn-recovery.js";
 export * from "./log-rotation.js";
 export * from "./macos-storage-hygiene.js";
 export * from "./trace-rotation/index.js";

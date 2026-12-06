@@ -7,6 +7,7 @@ import { readMessageRecord } from "./broker-message-records.js";
 import { callerContextForDelivery } from "./broker-delivery-routing.js";
 import type { RuntimeRegistrySnapshot } from "./registry.js";
 import { resolveBrokerMessageRefAsync, messageVisibilityForConversation } from "./broker-conversation-helpers.js";
+import { buildGroundedContinuePrompt } from "./turn-recovery.js";
 import { runtimeSessionHandleForEndpoint } from "./runtime-session-handle.js";
 
 export const taskTerminal = (flight: FlightRecord) => ["completed", "failed", "cancelled"].includes(flight.state);
@@ -472,7 +473,7 @@ export class BrokerTaskService {
    */
   async continueReady(input: { invocationId: string; requestId: string; actorId: string; notify: boolean; workId?: string; body?: string }): Promise<ScoutDeliverResponse> {
     const task = await this.resolve(input.invocationId);
-    const body = input.body ?? "Continue";
+    const body = input.body ?? buildGroundedContinuePrompt(task.flight, task.invocation);
     const finished = taskTerminal(task.flight);
     const response = await this.ask({
       requestId: input.requestId, body, intent: "consult", requesterId: input.actorId, caller: { actorId: input.actorId },
