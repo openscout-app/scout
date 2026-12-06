@@ -2,11 +2,14 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FAILED_RUN_CAUSES, type AgentDefinition, type FlightRecord, type InvocationRequest,
-  type ScoutDeliverRequest, type ScoutDeliverResponse, type WorkItemRecord } from "@openscout/protocol";
+import { FAILED_RUN_CAUSES, buildScoutReturnAddress, type AgentDefinition, type AgentEndpoint, type ConversationDefinition,
+  type FlightRecord, type InvocationRequest, type ScoutDeliverRequest, type ScoutDeliverResponse, type WorkItemRecord } from "@openscout/protocol";
+import { BrokerDeliveryAcceptanceService } from "./broker-delivery-acceptance-service.js";
 import { BrokerDurableStore } from "./broker-durable-store.js";
+import { prepareCompletionAdmission } from "./broker-explicit-completion.js";
 import { FileBackedBrokerJournal } from "./broker-journal.js";
 import { projectWorkFlight } from "./broker-failed-work.js";
+import { BrokerRequestReceipts, RetryablePreEffectFailure } from "./broker-request-receipts.js";
 import { BrokerWorkRetryService } from "./broker-work-retry.js";
 
 const paths: string[] = [];
@@ -248,5 +251,253 @@ test("a known admission refusal stays idempotent but allows a new attempt after 
     expect(f.calls).toHaveLength(1);
     await f.service().retry({ workId: "work-1", attempt: 2 });
     expect(f.calls).toHaveLength(2);
+  } finally { await f.close(); }
+});
+
+async function cardlessAcceptanceFixture() {
+  const directory = mkdtempSync(join(tmpdir(), "work-retry-acceptance-")); paths.push(directory);
+  const journalPath = join(directory, "journal.ndjson");
+  const receipts = new BrokerRequestReceipts(join(directory, "receipts"));
+  let journal = new FileBackedBrokerJournal(journalPath); await journal.load();
+  const durableStore = new BrokerDurableStore({ journal: { appendEntries: entries => journal.appendEntries(entries) },
+    projection: { applyEntries: async () => [] }, threadEvents: { publish() {} } });
+  const dispatched: InvocationRequest[] = [];
+  const createdSessions: Array<{ projectPath: string; host?: string; execution?: InvocationRequest["execution"] }> = [];
+  let sessionCount = 0;
+  let idCount = 0;
+  let failNextProvision: Error | null = null;
+
+  function wire() {
+    const acceptance = new BrokerDeliveryAcceptanceService({
+      nodeId: "node-1",
+      operatorActorId: "operator",
+      requestReceipts: receipts,
+      runtimeSnapshot: () => journal.snapshot(),
+      createId: prefix => `${prefix}-${++idCount}`,
+      syncRegisteredLocalAgentsIfChanged: async () => {},
+      metadataStringValue: (metadata, key) => typeof metadata?.[key] === "string" && metadata[key].trim() ? metadata[key].trim() : null,
+      messageRefCandidateForRouteTarget: () => null,
+      resolveBrokerMessageRef: () => null,
+      ensureBrokerActorForDelivery: async () => {},
+      ensureBrokerDeliveryConversation: async ({ requesterId, targetAgentId }) => {
+        const id = `dm.${requesterId}.${targetAgentId}`;
+        const existing = journal.snapshot().conversations[id];
+        if (existing) return existing;
+        const conversation: ConversationDefinition = {
+          id, kind: "direct", title: targetAgentId ?? "DM", visibility: "workspace", shareMode: "local",
+          authorityNodeId: "node-1", participantIds: [requesterId, ...(targetAgentId ? [targetAgentId] : [])], metadata: {},
+        };
+        await journal.appendEntries({ kind: "conversation.upsert", conversation });
+        return conversation;
+      },
+      brokerRouteKind: conversation => conversation.kind === "direct" ? "dm" : "channel",
+      messageVisibilityForConversation: conversation => conversation?.visibility ?? "workspace",
+      brokerActorDisplayName: (_snapshot, actorId) => actorId,
+      brokerTargetLabel: agent => agent.handle ?? agent.id,
+      homeEndpointForAgent: (snapshot, agentId) => Object.values(snapshot.endpoints).find(item => item.agentId === agentId) ?? null,
+      titleCaseName: value => value,
+      buildBrokerReturnAddressForActor: (_snapshot, actorId, options) => buildScoutReturnAddress({
+        actorId, handle: actorId, conversationId: options?.conversationId, replyToMessageId: options?.replyToMessageId, sessionId: options?.sessionId,
+      }),
+      isOperatorDeliveryTarget: () => false,
+      isLocalScoutProductTarget: () => false,
+      onlineConversationNotifyTargets: () => [],
+      resolveBrokerDeliveryTargetWithImplicitProjectAgent: async input => {
+        const sessionId = input.target?.kind === "session_id" ? input.target.sessionId : input.targetSessionId;
+        const endpoint = sessionId ? Object.values(journal.snapshot().endpoints).find(item => item.sessionId === sessionId) : undefined;
+        if (!endpoint) return { kind: "unknown", label: sessionId ?? "target", detail: "unknown" };
+        return { kind: "resolved_session", session: { sessionId: endpoint.sessionId!, actorId: endpoint.agentId, endpoint, label: endpoint.agentId, nodeId: endpoint.nodeId } };
+      },
+      createCardlessProjectSession: async input => {
+        createdSessions.push({ projectPath: input.projectPath, host: input.host, execution: input.execution });
+        if (failNextProvision) { const error = failNextProvision; failNextProvision = null; throw error; }
+        const index = ++sessionCount;
+        const sessionId = `session-cardless-${index}`;
+        const actorId = `cardless-actor-${index}`;
+        const harness = input.execution?.harness ?? "claude";
+        const endpoint: AgentEndpoint = {
+          id: `endpoint-cardless-${index}`, agentId: actorId, nodeId: "node-1", harness,
+          transport: harness === "claude" ? "tmux" : "codex_app_server", state: "idle",
+          sessionId, cwd: input.projectPath, projectRoot: input.projectPath, metadata: { cardless: true },
+        };
+        await journal.appendEntries({ kind: "agent.endpoint.upsert", endpoint });
+        return { kind: "resolved_session", session: { sessionId, actorId, endpoint, label: `board-${index}`, nodeId: "node-1" } };
+      },
+      recordScoutDispatch: async envelope => ({ record: { id: `dispatch-${++idCount}`, ...envelope } }),
+      describeUnavailableDeliveryTarget: () => null,
+      buildUnavailableDispatchEnvelope: () => { throw new Error("unexpected unavailable envelope"); },
+      recordDeliveryWorkItemIfNeeded: async ({ payload, requesterId, targetAgentId, createdAt }) => {
+        if (payload.collaborationRecordId) {
+          const existing = journal.getCollaborationRecord(payload.collaborationRecordId);
+          return { record: existing?.kind === "work_item" ? existing : undefined, collaborationRecordId: payload.collaborationRecordId };
+        }
+        const record: WorkItemRecord = {
+          id: "work-1", kind: "work_item", state: "working", acceptanceState: "none",
+          title: payload.workItem?.title ?? payload.body, ownerId: targetAgentId,
+          createdById: requesterId, requestedById: requesterId, nextMoveOwnerId: targetAgentId,
+          createdAt, updatedAt: createdAt,
+        };
+        await journal.appendEntries({ kind: "collaboration.record", record });
+        return { record, collaborationRecordId: record.id };
+      },
+      deliveryWorkItemResolutionForTell: () => ({}),
+      postConversationMessage: async message => { await journal.appendEntries({ kind: "message.record", message }); },
+      acceptInvocation: async (invocation, message) => {
+        let flight: FlightRecord = {
+          id: `flight-${++idCount}`, invocationId: invocation.id, requesterId: invocation.requesterId,
+          targetAgentId: invocation.targetAgentId, state: "queued", startedAt: invocation.createdAt,
+        };
+        const admitted = prepareCompletionAdmission(invocation, flight, journal.snapshot(), "node-1");
+        flight = admitted.flight;
+        await journal.appendEntries([
+          ...(message ? [{ kind: "message.record" as const, message }] : []),
+          { kind: "invocation.record", invocation },
+          { kind: "flight.record", flight },
+        ]);
+        return flight;
+      },
+      dispatchAcceptedInvocation: async invocation => { dispatched.push(invocation); },
+      queueOperatorDeliveryIssue: () => {},
+      queueOperatorSignal: () => {},
+    });
+    const retry = new BrokerWorkRetryService({
+      nodeId: "node-1", snapshot: () => journal.snapshot(), record: id => journal.getCollaborationRecord(id), durableStore,
+      apply: async () => {}, appendEvent: async () => {},
+      accept: request => acceptance.accept(request),
+    });
+    return { acceptance, retry };
+  }
+
+  let services = wire();
+  return {
+    createdSessions, dispatched,
+    journal: () => journal,
+    acceptance: () => services.acceptance,
+    retry: () => services.retry,
+    setFailNextProvision: (error: Error | null) => { failNextProvision = error; },
+    async failFlight(flightId: string, cause = "harness_start") {
+      const flight = journal.snapshot().flights[flightId]!;
+      const failed: FlightRecord = { ...flight, state: "failed", completedAt: Date.now(), metadata: { ...flight.metadata, failureCause: cause } };
+      const work = projectWorkFlight(journal.getCollaborationRecord("work-1") as WorkItemRecord, failed, Date.now());
+      await journal.appendEntries([{ kind: "flight.record", flight: failed }, { kind: "collaboration.record", record: work }]);
+    },
+    async reopen() {
+      await durableStore.flushProjectedEntries();
+      await journal.close();
+      journal = new FileBackedBrokerJournal(journalPath);
+      await journal.load();
+      services = wire();
+    },
+    async close() { await durableStore.flushProjectedEntries(); await journal.close(); },
+  };
+}
+
+test("retrying a failed auto-explicit local Claude cardless task creates and pins a fresh endpoint with explicit completion preserved", async () => {
+  const f = await cardlessAcceptanceFixture();
+  try {
+    const initial = await f.acceptance().accept({
+      requestId: "initial-claude-ask", intent: "consult", body: "Build the deck",
+      target: { kind: "project_path", projectPath: "/fixture/board" },
+      caller: { actorId: "operator", nodeId: "node-1" }, task: { version: 1 },
+      execution: { harness: "claude", model: "claude-opus-4-6", reasoningEffort: "high", session: "new" },
+    });
+    expect(initial.kind).toBe("delivery");
+    if (initial.kind !== "delivery" || !initial.flight) throw new Error("expected initial flight");
+    const firstInvocation = f.journal().snapshot().invocations[initial.flight.invocationId]!;
+    expect(firstInvocation.metadata).toMatchObject({
+      completion: { mode: "explicit" }, completionLocalNodeId: "node-1", completionEndpointId: "endpoint-cardless-1",
+    });
+
+    await f.failFlight(initial.flight.id);
+    const attempt1 = await f.retry().retry({ workId: "work-1" });
+    expect(attempt1).toMatchObject({ workId: "work-1", attempt: 1 });
+    expect(f.createdSessions[1]).toEqual({
+      projectPath: "/fixture/board", host: "node-1",
+      execution: { harness: "claude", model: "claude-opus-4-6", reasoningEffort: "high", session: "new" },
+    });
+    const retryInvocation = f.journal().snapshot().invocations[attempt1.invocationId]!;
+    const retryFlight = f.journal().snapshot().flights[attempt1.flightId]!;
+    expect(retryInvocation).toMatchObject({
+      targetAgentId: "cardless-actor-2", targetNodeId: "node-1",
+      execution: { harness: "claude", model: "claude-opus-4-6", reasoningEffort: "high", session: "existing", targetSessionId: "session-cardless-2" },
+      metadata: {
+        completion: { mode: "explicit" }, completionLocalNodeId: "node-1", completionEndpointId: "endpoint-cardless-2",
+        workRetryAttempt: 1, workRetrySourceFlightId: initial.flight.id, taskVersion: 1, taskHomeNodeId: "node-1",
+      },
+    });
+    expect(retryFlight.metadata?.completion).toEqual({ version: 1, revision: 0, obligations: [] });
+    expect(f.dispatched.at(-1)?.metadata?.completionFlightId).toBe(retryFlight.id);
+    expect(f.journal().getCollaborationRecord("work-1")).toMatchObject({ state: "working" });
+
+    // A second failure and retry after reopen keeps both explicit completion and execution preferences.
+    await f.failFlight(retryFlight.id, "endpoint_lost");
+    await f.reopen();
+    const attempt2 = await f.retry().retry({ workId: "work-1" });
+    expect(attempt2).toMatchObject({ workId: "work-1", attempt: 2 });
+    const secondInvocation = f.journal().snapshot().invocations[attempt2.invocationId]!;
+    const secondFlight = f.journal().snapshot().flights[attempt2.flightId]!;
+    expect(secondInvocation).toMatchObject({
+      targetAgentId: "cardless-actor-3", targetNodeId: "node-1",
+      execution: { harness: "claude", model: "claude-opus-4-6", reasoningEffort: "high", session: "existing", targetSessionId: "session-cardless-3" },
+      metadata: { completion: { mode: "explicit" }, completionLocalNodeId: "node-1", completionEndpointId: "endpoint-cardless-3" },
+    });
+    expect(secondFlight.metadata?.completion).toEqual({ version: 1, revision: 0, obligations: [] });
+  } finally { await f.close(); }
+});
+
+test("retrying a failed non-Claude cardless task preserves explicit completion instead of downgrading to harness-final", async () => {
+  const f = await cardlessAcceptanceFixture();
+  try {
+    const endpoint: AgentEndpoint = {
+      id: "endpoint-existing-codex", agentId: "codex-cardless-actor", nodeId: "node-1", harness: "codex",
+      transport: "codex_app_server", state: "idle", sessionId: "session-existing-codex",
+      cwd: "/fixture/codex-project", projectRoot: "/fixture/codex-project", metadata: { cardless: true },
+    };
+    await f.journal().appendEntries({ kind: "agent.endpoint.upsert", endpoint });
+    const initial = await f.acceptance().accept({
+      requestId: "initial-codex-explicit", intent: "consult", body: "Audit the protocol",
+      target: { kind: "session_id", sessionId: "session-existing-codex" },
+      caller: { actorId: "operator", nodeId: "node-1" },
+      completion: { mode: "explicit" }, workItem: { title: "Audit the protocol" },
+    });
+    expect(initial.kind).toBe("delivery");
+    if (initial.kind !== "delivery" || !initial.flight) throw new Error("expected initial flight");
+
+    await f.failFlight(initial.flight.id);
+    const retried = await f.retry().retry({ workId: "work-1" });
+    const retryInvocation = f.journal().snapshot().invocations[retried.invocationId]!;
+    const retryFlight = f.journal().snapshot().flights[retried.flightId]!;
+    expect(retryInvocation).toMatchObject({
+      targetAgentId: "cardless-actor-1", targetNodeId: "node-1",
+      execution: { harness: "codex", session: "existing", targetSessionId: "session-cardless-1" },
+      metadata: { completion: { mode: "explicit" }, completionLocalNodeId: "node-1", completionEndpointId: "endpoint-cardless-1" },
+    });
+    expect(retryFlight.metadata?.completion).toEqual({ version: 1, revision: 0, obligations: [] });
+  } finally { await f.close(); }
+});
+
+test("cardless explicit-completion retry recovers cleanly after a pre-effect provisioning failure and reopen", async () => {
+  const f = await cardlessAcceptanceFixture();
+  try {
+    const initial = await f.acceptance().accept({
+      requestId: "initial-claude-recoverable", intent: "consult", body: "Check the workspace",
+      target: { kind: "project_path", projectPath: "/fixture/board" },
+      caller: { actorId: "operator", nodeId: "node-1" }, task: { version: 1 },
+      execution: { harness: "claude", session: "new" },
+    });
+    if (initial.kind !== "delivery" || !initial.flight) throw new Error("expected initial flight");
+    await f.failFlight(initial.flight.id);
+
+    f.setFailNextProvision(new RetryablePreEffectFailure("project directory temporarily unavailable"));
+    await expect(f.retry().retry({ workId: "work-1" })).rejects.toThrow("temporarily unavailable");
+
+    await f.reopen();
+    const receipt = await f.retry().retry({ workId: "work-1" });
+    expect(receipt).toMatchObject({ workId: "work-1", attempt: 1 });
+    const retryInvocation = f.journal().snapshot().invocations[receipt.invocationId]!;
+    expect(retryInvocation.metadata).toMatchObject({
+      completion: { mode: "explicit" }, completionLocalNodeId: "node-1", completionEndpointId: "endpoint-cardless-2",
+    });
+    expect(f.journal().snapshot().flights[receipt.flightId]?.metadata?.completion).toEqual({ version: 1, revision: 0, obligations: [] });
   } finally { await f.close(); }
 });
