@@ -35,6 +35,9 @@ import {
   type DoctorCheck,
 } from "./doctor-checks.ts";
 import { renderScoutHelp } from "./help.ts";
+import { buildProviderUsageReport, type ProviderUsageReport } from "./commands/providers.ts";
+import { ONE_SHOT_DEFAULT_MODELS } from "@openscout/runtime/harnesses";
+import type { ProviderQuotaRead } from "@openscout/protocol";
 
 /** What the model is told about its job. Facts come from the context block. */
 export const GUIDE_SYSTEM = [
@@ -101,19 +104,68 @@ export function renderGuideHeader(version: string, runtime: "up" | "down"): stri
     "",
     `  ${bold("scout")} ${dim(version)}  ${light} ${dim(state)}`,
     `  ${dim("Ask what Scout does, how to start, or what's broken. Answers use your own Claude or Codex.")}`,
+    `  ${dim("/models  what Scout can run · /quota  what your plans have left")}`,
     "",
   ].join("\n");
 }
 
 /** Blank lines are ignored; `exit` or Ctrl-D leaves; anything else is a question. */
-export function resolveGuideInput(line: string): { kind: "quit" | "empty" } | { kind: "ask"; question: string } {
+export function resolveGuideInput(line: string): { kind: "quit" | "empty" | "models" | "quota" } | { kind: "ask"; question: string } {
   const text = line.trim();
   if (!text) return { kind: "empty" };
   if (["exit", "quit", "/exit", "/quit", "q"].includes(text)) return { kind: "quit" };
+  if (text === "/models") return { kind: "models" };
+  if (text === "/quota") return { kind: "quota" };
   return { kind: "ask", question: text };
 }
 
+export type GuideHarness = { id: string; state: string; models: string[]; efforts: string[] };
+
+/** One line a harness: is it ready, and which models Scout can pick for it. */
+export function renderGuideModels(harnesses: GuideHarness[], guideOrder: OneShotHarness[]): string {
+  if (!harnesses.length) return "Scout found no harnesses here. Install Claude Code or Codex, then run scout again.";
+  const width = Math.max(...harnesses.map(h => h.id.length)) + 2;
+  const lines = ["Harnesses Scout can start, and the models it can pick for each:", ""];
+  for (const h of harnesses) {
+    const room = 92 - width - 12;
+    let models = h.models.length ? "" : "default model only";
+    for (const [index, model] of h.models.entries()) {
+      const rest = h.models.length - index - 1;
+      const next = `${models ? `${models} · ` : ""}${model}`;
+      if (next.length + (rest ? ` · +${rest} more`.length : 0) > room) { models += ` · +${h.models.length - index} more`; break; }
+      models = next;
+    }
+    lines.push(`${h.id.padEnd(width)}${h.state.padEnd(12)}${h.state === "ready" ? models : ""}`);
+  }
+  const order = (guideOrder.length ? guideOrder : (["claude", "codex"] as OneShotHarness[]))
+    .map(h => `${h} · ${ONE_SHOT_DEFAULT_MODELS[h]}`).join(", then ");
+  lines.push("", `The guide answers with ${order}.`);
+  return lines.join("\n");
+}
+
+/** What each plan has left, from what the runtime has observed. Unknown is said, never shown as zero. */
+export function renderGuideQuota(report: ProviderUsageReport): string {
+  if (report.availability === "unknown" || !report.providers.length) {
+    return [
+      "Scout has no quota readings yet. Unknown is not zero: Scout learns quota only",
+      "when a Claude or Codex session reports it, and it never polls your accounts.",
+      "Until then the guide tries Claude first, then Codex.",
+    ].join("\n");
+  }
+  const lines: string[] = [];
+  if (report.availability === "stale") lines.push("These readings are over an hour old; treat them as history.", "");
+  for (const pool of report.providers) {
+    lines.push(`${pool.label}${pool.plan ? ` · ${pool.plan}` : ""}`);
+    for (const w of pool.windows) {
+      lines.push(`  ${w.label.padEnd(10)}${String(Math.round(w.usedPercent)).padStart(3)}% used   resets ${w.resetIn || w.resetAtLocal}   ${w.freshness.label}`);
+    }
+  }
+  return lines.join("\n");
+}
+
 export type GuideDependencies = {
+  harnesses?: () => Promise<GuideHarness[]>;
+  quota?: () => Promise<ProviderUsageReport>;
   runtimeUp?: () => Promise<boolean>;
   checks?: () => Promise<DoctorCheck[]>;
   answer?: (input: OneShotPromptInput) => Promise<OneShotPromptResult>;
@@ -130,6 +182,27 @@ async function defaultRuntimeUp(context: ScoutCommandContext): Promise<boolean> 
   } catch {
     return false;
   }
+}
+
+async function defaultHarnesses(context: ScoutCommandContext): Promise<GuideHarness[]> {
+  const { loadScoutRuntimesReport } = await import("../lib/core/setup/runtimes.ts");
+  const report = await loadScoutRuntimesReport(context.cwd, context.env);
+  const caps = report.runtimeCapabilities;
+  return caps.harnesses.map(h => ({
+    id: h.id,
+    state: h.state ?? "unknown",
+    models: caps.models.filter(m => m.harnesses.includes(h.id)).map(m => m.id),
+    efforts: caps.efforts.filter(e => e.harnesses.includes(h.id)).map(e => e.id),
+  }));
+}
+
+async function defaultQuota(context: ScoutCommandContext): Promise<ProviderUsageReport> {
+  const read = await requestScoutBrokerJson<ProviderQuotaRead>(
+    context.env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl(),
+    "/v1/provider-quotas?limit=200",
+    { socketPath: context.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || undefined, signal: AbortSignal.timeout(5_000) },
+  );
+  return buildProviderUsageReport(read);
 }
 
 function spinner(label: string): () => void {
@@ -189,6 +262,22 @@ export async function runScoutGuide(
       }
       const input = resolveGuideInput(line);
       if (input.kind === "quit") break;
+      if (input.kind === "models" || input.kind === "quota") {
+        const stop = spinner(input.kind === "models" ? "reading your harnesses…" : "reading your quota…");
+        let text: string;
+        try {
+          text = input.kind === "models"
+            ? renderGuideModels(await (dependencies.harnesses ?? (() => defaultHarnesses(context)))(), await (dependencies.harnessOrder ?? (async () => []))())
+            : renderGuideQuota(await (dependencies.quota ?? (() => defaultQuota(context)))());
+        } catch (error) {
+          text = input.kind === "quota" && runtime === "down"
+            ? "Quota comes from the runtime, and it isn't answering."
+            : `Couldn't read that: ${error instanceof Error ? error.message : String(error)}`;
+        }
+        stop();
+        process.stdout.write(`\n${text.split("\n").map(line => (line ? `  ${line}` : "")).join("\n")}\n\n`);
+        continue;
+      }
       if (input.kind !== "ask") continue;
 
       const stop = spinner("thinking…");

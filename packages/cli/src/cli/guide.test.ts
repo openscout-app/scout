@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { buildGuidePrompt, GUIDE_SYSTEM, indent, noHarnessHint, renderGuideHeader, resolveGuideInput, type GuideContext } from "./guide.ts";
+import { buildProviderUsageReport } from "./commands/providers.ts";
+import { buildGuidePrompt, GUIDE_SYSTEM, indent, renderGuideModels, renderGuideQuota, noHarnessHint, renderGuideHeader, resolveGuideInput, type GuideContext } from "./guide.ts";
 
 const context = (over: Partial<GuideContext> = {}): GuideContext => ({
   version: "0.7.2",
@@ -47,9 +48,10 @@ describe("scout guide", () => {
     expect(GUIDE_SYSTEM).toContain("Only name commands and flags that appear in the command list");
   });
 
-  test("the header is two short lines with the runtime's state", () => {
+  test("the header is three short lines with the runtime's state", () => {
     const header = renderGuideHeader("0.7.2", "down").trim().split("\n");
-    expect(header).toHaveLength(2);
+    expect(header).toHaveLength(3);
+    expect(header[2]).toContain("/models");
     expect(header[0]).toContain("runtime not answering");
   });
 
@@ -64,5 +66,27 @@ describe("scout guide", () => {
     expect(lines.every(line => line.length <= 80 || line.includes("scout doctor"))).toBe(true);
     expect(lines.some(line => line.startsWith("    item"))).toBe(true);
     expect(lines.filter(line => line.includes("scout doctor"))).toHaveLength(1);
+  });
+
+  test("/models and /quota are commands, not questions", () => {
+    expect(resolveGuideInput("/models")).toEqual({ kind: "models" });
+    expect(resolveGuideInput(" /quota ")).toEqual({ kind: "quota" });
+  });
+
+  test("/models lists each harness, its state and models, and what the guide answers with", () => {
+    const text = renderGuideModels([
+      { id: "claude", state: "ready", models: ["opus", "sonnet", "haiku", "fable", "opus-4"], efforts: ["low"] },
+      { id: "devin", state: "missing", models: [], efforts: [] },
+    ], ["codex", "claude"]);
+    expect(text).toContain("claude  ready       opus · sonnet · haiku · fable · opus-4");
+    expect(text).toMatch(/devin\s+missing/);
+    expect(text).toContain("The guide answers with codex · gpt-6-luna, then claude · sonnet.");
+  });
+
+  test("/quota says unknown when the runtime has no readings, never zero", () => {
+    const text = renderGuideQuota(buildProviderUsageReport({ schema: "scout.provider-quotas/v1", availability: "unknown", refresh: "not_requested", windows: [], generatedAt: Date.now(), coverage: { truncated: false, endpointsScanned: 0 } } as never));
+    expect(text).toContain("no quota readings yet");
+    expect(text).toContain("Unknown is not zero");
+    expect(text).not.toMatch(/0%/);
   });
 });
