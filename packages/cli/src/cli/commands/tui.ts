@@ -318,6 +318,16 @@ export function scoutTuiNeedsDownload(input: ScoutTuiResolveInput = {}): boolean
   }
 }
 
+/** True when the TUI starts at once: a built binary, with no download and no `cargo run` compile. */
+export function scoutTuiReadyToRun(input: ScoutTuiResolveInput = {}): boolean {
+  try {
+    const kind = resolveScoutTuiLaunch(input).kind;
+    return kind !== "download" && kind !== "cargo";
+  } catch {
+    return false;
+  }
+}
+
 export async function runTuiCommand(
   context: ScoutCommandContext,
   args: string[],

@@ -272,6 +272,10 @@ fn handle_key(app: &mut App, key: KeyEvent, terminal_width: u16) -> bool {
     }
 
     if app.calm() {
+        // q quits the calm home and the opened session. The fleet takes keep q for Quota.
+        if key.code == KeyCode::Char('q') && key.modifiers.is_empty() {
+            return true;
+        }
         if let Some(()) = handle_calm_key(app, key.code) {
             return false;
         }
@@ -402,7 +406,7 @@ fn handle_key(app: &mut App, key: KeyEvent, terminal_width: u16) -> bool {
 }
 
 /// The calm list's keys. None lets the key fall through to the legacy takes
-/// (1–7 switch views). No letter quits; Esc backs out one level.
+/// (1–7 switch views). q quits (handled before this); Esc backs out one level.
 fn handle_calm_key(app: &mut App, code: KeyCode) -> Option<()> {
     let detail = app.calm_detail;
     match code {
@@ -721,10 +725,10 @@ mod tests {
     }
 
     #[test]
-    fn no_letter_quits_and_esc_never_quits() {
+    fn q_quits_the_calm_home_and_esc_never_quits() {
         let mut app = App::new(Take::Now);
         add_agents(&mut app, 3);
-        for c in ['q', 'Q', 'x'] {
+        for c in ['Q', 'x'] {
             assert!(!handle_key(
                 &mut app,
                 KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
@@ -739,6 +743,18 @@ mod tests {
                 80
             ));
         }
+        assert!(handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+            80
+        ));
+        app.fleet_view = true;
+        assert!(!handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+            80
+        ));
+        assert_eq!(app.take, Take::Quota, "the fleet takes keep q for Quota");
         assert!(handle_key(
             &mut app,
             KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),

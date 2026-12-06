@@ -3722,7 +3722,7 @@ mod tests {
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let footer = rendered_footer(&terminal);
         assert!(footer.contains("a ask"));
-        assert!(footer.contains("⌃c quit"));
+        assert!(footer.contains("q quit"));
         assert!(footer.contains("? keys"));
         let text: String = terminal
             .backend()
@@ -3731,8 +3731,8 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(text.contains("Nothing is waiting on you."));
-        assert!(text.contains("a  to ask"));
+        assert!(text.contains("nothing is waiting on you"));
+        assert!(text.contains("› Ask"));
         assert!(!text.contains("FLEET FLOOR PLAN"));
     }
 
