@@ -97,11 +97,11 @@ describe("scout version contract", () => {
   }
 });
 
-describe("scout desktop rename and scout app alias", () => {
-  test("scout desktop is primary and scout app prints deprecation warning on stderr without polluting JSON stdout", async () => {
+describe("scout desktop and scout app alias", () => {
+  test("scout desktop and scout app route cleanly without stderr noise", async () => {
     const desktopHelp = await runEntry(sourceEntry, ["desktop", "--help"]);
     expect(desktopHelp.status, desktopHelp.stderr).toBe(0);
-    expect(desktopHelp.stdout).toContain("scout desktop — install, update, and run the Scout desktop apps");
+    expect(desktopHelp.stdout).toContain("scout desktop — open, install, update, and run the Scout desktop app");
     expect(desktopHelp.stderr).toBe("");
 
     // `scout app update --help` shows the desktop install help
@@ -109,7 +109,6 @@ describe("scout desktop rename and scout app alias", () => {
     expect(appNoInstall.status, appNoInstall.stderr).toBe(0);
     expect(appNoInstall.stdout).toContain("scout desktop install — install or update the signed Scout desktop apps");
 
-    // Verify deprecated `scout app` emits a one-line warning on stderr without polluting `--json` stdout.
     const dir = mkdtempSync(join(tmpdir(), "scout-desktop-alias-"));
     tempRoots.push(dir);
     const preload = join(dir, "preload.ts");
@@ -143,9 +142,14 @@ describe("scout desktop rename and scout app alias", () => {
       return { status, stdout, stderr };
     };
 
+    const viaBareApp = await runWithPreload(["app", "--json"]);
+    expect(viaBareApp.status, viaBareApp.stderr).toBe(0);
+    expect(viaBareApp.stderr).toBe("");
+    expect(JSON.parse(viaBareApp.stdout)).toEqual({ ok: true, handler: "desktop", args: [] });
+
     const viaApp = await runWithPreload(["app", "status", "--json"]);
     expect(viaApp.status, viaApp.stderr).toBe(0);
-    expect(viaApp.stderr.trim()).toBe("warning: `scout app` is deprecated; use `scout desktop`.");
+    expect(viaApp.stderr).toBe("");
     expect(JSON.parse(viaApp.stdout)).toEqual({ ok: true, handler: "desktop", args: ["status"] });
 
     const viaDesktop = await runWithPreload(["desktop", "status", "--json"]);

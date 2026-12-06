@@ -56,13 +56,15 @@ import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { SCOUT_APP_VERSION } from "../../lib/shared/product.ts";
 import {
+  SCOUT_DESKTOP_APP_NAME,
+  SCOUT_DESKTOP_BUNDLE_ID,
   runAppInstallCommand,
   runAppUpdateCommand,
   renderInstallCommandHelp,
   type ScoutInstallDependencies,
 } from "./install.ts";
 
-export type ScoutAppAction = "status" | "stop" | "start" | "restart";
+export type ScoutAppAction = "open" | "status" | "stop" | "start" | "restart";
 
 const HELP_FLAGS = new Set(["help", "--help", "-h"]);
 const INSTALLED_APP_BUNDLE_ID = "app.openscout.scout";
@@ -169,8 +171,9 @@ export function selectInstalledAppBundle(
     ? { pathExists: pathExistsOrOptions }
     : pathExistsOrOptions;
   const pathExists = options.pathExists ?? existsSync;
-  // Prefer the conventional install locations, current name first.
-  const names = [INSTALLED_APP_BUNDLE_NAME, ...LEGACY_INSTALLED_APP_BUNDLE_NAMES];
+  // Prefer Scout Desktop.app (the default app), then legacy Scout.app / OpenScout.app,
+  // checking conventional install locations first.
+  const names = [SCOUT_DESKTOP_APP_NAME, INSTALLED_APP_BUNDLE_NAME, ...LEGACY_INSTALLED_APP_BUNDLE_NAMES];
   for (const name of names) {
     for (const root of ["/Applications", join(home, "Applications")]) {
       const candidate = join(root, name);
@@ -183,11 +186,16 @@ export function selectInstalledAppBundle(
   // installed one. A relocated install (a writable external volume, say) stays
   // findable; downloads, the Trash, temporary folders, install backups and
   // mounted disk images do not.
-  return indexedPaths
+  const eligible = indexedPaths
     .map((line) => line.trim())
     .filter((candidate) => names.includes(basename(candidate)))
     .filter((candidate) => excludedAppLocation(candidate, home, options) === null)
-    .find(pathExists) ?? null;
+    .filter(pathExists);
+  for (const name of names) {
+    const hit = eligible.find((candidate) => basename(candidate) === name);
+    if (hit) return hit;
+  }
+  return null;
 }
 
 /** major.minor of a version string, or null when it has none. */
@@ -224,31 +232,43 @@ function readBundleVersion(bundlePath: string): string | null {
 }
 
 function findInstalledAppBundle(env: NodeJS.ProcessEnv): string | null {
-  const spotlight = spawnSync("mdfind", [`kMDItemCFBundleIdentifier == '${INSTALLED_APP_BUNDLE_ID}'`], {
+  const desktopSpotlight = spawnSync("mdfind", [`kMDItemCFBundleIdentifier == '${SCOUT_DESKTOP_BUNDLE_ID}'`], {
     encoding: "utf8",
     env,
   });
-  return selectInstalledAppBundle((spotlight.stdout ?? "").split("\n"), homedir());
+  const legacySpotlight = spawnSync("mdfind", [`kMDItemCFBundleIdentifier == '${INSTALLED_APP_BUNDLE_ID}'`], {
+    encoding: "utf8",
+    env,
+  });
+  const hits = [
+    ...(desktopSpotlight.stdout ?? "").split("\n"),
+    ...(legacySpotlight.stdout ?? "").split("\n"),
+  ];
+  return selectInstalledAppBundle(hits, homedir());
 }
 
 /**
- * A repo checkout wins over an installed app: inside a checkout, the bundle you
- * just built is the one you mean. This is also what makes cross-worktree
- * staleness detectable — the expected path is *this* checkout's bundle, so a
- * Scout from a sibling checkout lands in `foreign`.
+ * Resolve the Scout desktop app bundle to manage. Installed Scout Desktop.app
+ * is the default app and wins over a legacy Swift checkout build; when Scout
+ * Desktop is not installed, a repo checkout build or legacy Scout.app is used.
  */
 function resolveBundlePaths(context: ScoutCommandContext): AppBundlePaths {
+  const installed = findInstalledAppBundle(context.env);
+  if (installed && basename(installed) === SCOUT_DESKTOP_APP_NAME) {
+    assertAppNotOlderThanCli(installed, readBundleVersion(installed), SCOUT_APP_VERSION);
+    return resolveAppBundlePaths(installed);
+  }
+
   const repoBundle = findRepoDistDirectory(defaultScoutContextDirectory(context));
   if (repoBundle) return resolveAppBundlePaths(repoBundle);
 
-  const installed = findInstalledAppBundle(context.env);
   if (installed) {
     assertAppNotOlderThanCli(installed, readBundleVersion(installed), SCOUT_APP_VERSION);
     return resolveAppBundlePaths(installed);
   }
 
   throw new ScoutCliError(
-    "No installed Scout.app found. Build one with `bun run scout:build` from a checkout, or install it with `scout desktop install legacy`.",
+    "Scout Desktop is not installed. Run `scout desktop install`.",
   );
 }
 
@@ -282,7 +302,8 @@ async function waitFor(
 }
 
 export function startTreeReady(tree: LifecycleTree, scope: StopScope): boolean {
-  const appsReady = tree.layers.app.length > 0 && tree.layers.menu.length > 0;
+  const needsMenu = tree.expected.hasEmbeddedMenu !== false;
+  const appsReady = tree.layers.app.length > 0 && (!needsMenu || tree.layers.menu.length > 0);
   if (!appsReady || scope === "apps") {
     return appsReady;
   }
@@ -384,11 +405,12 @@ async function startSuite(
     (candidate) => startTreeReady(candidate, scope),
     READY_TIMEOUT_MS,
   );
+  const needsMenu = paths.hasEmbeddedMenu !== false;
   const appsMissing = LAUNCH_SERVICES_LAYERS.filter(
-    (layer) => layer !== "pairing" && tree.layers[layer].length === 0,
+    (layer) => layer !== "pairing" && (needsMenu || layer !== "menu") && tree.layers[layer].length === 0,
   );
   steps.push(appsMissing.length === 0
-    ? "Scout and embedded ScoutMenu ready"
+    ? (needsMenu ? "Scout and embedded ScoutMenu ready" : "Scout Desktop ready")
     : `apps incomplete — missing ${appsMissing.join(", ")}`);
 
   return tree;
@@ -533,10 +555,16 @@ function renderAppResult(result: ScoutAppResult): string {
   return lines.join("\n");
 }
 
+export type ScoutAppCommandDependencies = {
+  install?: ScoutInstallDependencies;
+  resolveBundle?: (context: ScoutCommandContext) => AppBundlePaths;
+  openBundle?: (bundlePath: string) => { status: number | null; stderr?: string };
+};
+
 export async function runAppCommand(
   context: ScoutCommandContext,
   args: string[],
-  dependencies: { install?: ScoutInstallDependencies } = {},
+  dependencies: ScoutAppCommandDependencies = {},
 ): Promise<void> {
   const verb = args.find((arg) => !arg.startsWith("-"));
   if (verb === "install" || verb === "update") {
@@ -560,13 +588,38 @@ export async function runAppCommand(
   }
 
   const command = parseAppCommand(args);
+  const resolveBundle = dependencies.resolveBundle ?? resolveBundlePaths;
+
+  if (command.action === "open") {
+    const paths = resolveBundle(context);
+    const opener = dependencies.openBundle ?? ((bundlePath: string) =>
+      spawnSync("open", [bundlePath], { encoding: "utf8" }));
+    const opened = opener(paths.appBundlePath);
+    if ((opened.status ?? 1) !== 0) {
+      throw new ScoutCliError(
+        `failed to open ${paths.appBundlePath}: ${(opened.stderr ?? "").trim() || "unknown error"}`,
+      );
+    }
+    const label = basename(paths.appBundlePath, ".app") || "Scout Desktop";
+    const message = `Opened ${label} (${paths.appBundlePath}).`;
+    context.output.writeValue(
+      {
+        action: "open" as const,
+        bundlePath: paths.appBundlePath,
+        launched: true,
+        message,
+      },
+      (value) => value.message,
+    );
+    return;
+  }
 
   // Nothing to stop is a stopped suite, not an error. `scout:up` opens with a
   // stop, so throwing here killed the very first step on a fresh clone — the
   // checkout that most needs the script to run is the one with no bundle yet.
   let paths: AppBundlePaths;
   try {
-    paths = resolveBundlePaths(context);
+    paths = resolveBundle(context);
   } catch (error) {
     if (command.action === "stop") {
       context.output.writeValue(

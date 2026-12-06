@@ -130,9 +130,10 @@ export function validateVersionArgs(input) {
 
 export function renderAppCommandHelp() {
   return [
-    "scout desktop — install, update, and run the Scout desktop apps",
+    "scout desktop — open, install, update, and run the Scout desktop app",
     "",
     "Usage:",
+    "  scout desktop [open]                    # open Scout Desktop (default; also `scout app`)",
     "  scout desktop install [desktop|legacy]  # install a signed app from the release (default: desktop)",
     "  scout desktop update                    # update the apps that are already installed",
     "  scout desktop status",
@@ -147,9 +148,9 @@ export function renderAppCommandHelp() {
     "  `scout desktop install --help` lists the install and update options.",
     "",
     "Options:",
-    "  --apps-only   Act only on the macOS app and its menu helper, leaving the",
-    "                launchd services alone — on start and restart as well as on",
-    "                stop. This is what a rebuild needs: the new bundle",
+    "  --apps-only   Act only on the macOS app (and its menu helper, when present),",
+    "                leaving the launchd services alone — on start and restart as",
+    "                well as on stop. This is what a rebuild needs: the new bundle",
     "                invalidates the processes running from it, but not the",
     "                services, and bouncing those disconnects every agent.",
     "  --now         Do not wait for in-flight work. Without it, stop and",
@@ -163,18 +164,18 @@ export function renderAppCommandHelp() {
     "  --json        Structured output.",
     "",
     "Aliases:",
-    "  scout app = scout desktop (deprecated)",
+    "  scout app = scout desktop",
     "  stop = down = quit",
     "  start = up",
     "",
     "Ownership:",
     "  launchd        -> scoutd -> base/probes -> pairing/broker/edge -> web",
-    "  LaunchServices -> Scout  -> embedded ScoutMenu",
+    "  LaunchServices -> Scout Desktop (or legacy Scout -> embedded ScoutMenu)",
     "",
-    "  start and restart open Scout.app from this checkout's build, or an",
-    "  installed copy in /Applications or ~/Applications. A copy in Downloads,",
-    "  the Trash, a temporary folder, an install backup, or a read-only disk",
-    "  image is never launched, nor one older than this CLI.",
+    "  open, start, and restart prefer installed Scout Desktop.app in",
+    "  /Applications or ~/Applications, falling back to Scout.app if needed.",
+    "  A copy in Downloads, the Trash, a temporary folder, an install backup,",
+    "  or a read-only disk image is never launched, nor one older than this CLI.",
     "",
     "Behavior:",
     "  Stop walks the tree leaf-first. The LaunchServices apps are signalled",
@@ -186,6 +187,8 @@ export function renderAppCommandHelp() {
     "  `scout up` / `scout down` manage local agents. This command manages the desktop app.",
     "",
     "Examples:",
+    "  scout app",
+    "  scout desktop",
     "  scout desktop install",
     "  scout desktop update --check",
     "  scout desktop status",
@@ -237,10 +240,12 @@ export function parseAppCommand(args) {
   const base = { scope, json, now, drainTimeoutMs };
 
   if (!first) {
-    return { action: "status", ...base };
+    return { action: "open", ...base };
   }
 
   switch (first) {
+    case "open":
+      return { action: "open", ...base };
     case "status":
       return { action: "status", ...base };
     case "stop":

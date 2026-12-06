@@ -1,5 +1,5 @@
 export type ScoutCliInput = { command: string | null; args: string[]; helpRequested: boolean; versionRequested: boolean; outputMode: "plain" | "json" };
-export type ScoutAppLifecycleCommand = { action: "status" | "stop" | "start" | "restart"; scope: "apps" | "all"; json: boolean; now: boolean; drainTimeoutMs: number };
+export type ScoutAppLifecycleCommand = { action: "open" | "status" | "stop" | "start" | "restart"; scope: "apps" | "all"; json: boolean; now: boolean; drainTimeoutMs: number };
 export type ScoutAppInstallCommand = { action: "install" | "update"; args: string[]; json: boolean };
 export type ScoutAppCommand = ScoutAppLifecycleCommand | ScoutAppInstallCommand;
 export const APP_INSTALL_ACTIONS: readonly string[];

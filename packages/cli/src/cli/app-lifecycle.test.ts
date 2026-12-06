@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  type AppBundlePaths,
   appBundlePathsForRoot,
   argvZeroIs,
   chooseLaunchdStartMethod,
@@ -572,6 +573,35 @@ describe("verifyTree", () => {
     const tree = classifyProcesses(parseProcessTable(table), paths);
 
     expect(tree.foreign.map((entry) => entry.pid)).toEqual([900]);
+    expect(verifyTree(tree)).toEqual([]);
+  });
+
+  test("classifies Scout Desktop cleanly without requiring ScoutMenu or flagging Electron helpers", () => {
+    const desktopPaths: AppBundlePaths = {
+      appBundlePath: "/Applications/Scout Desktop.app",
+      menuBundlePath: "/Applications/Scout Desktop.app/Contents/Library/LoginItems/ScoutMenu.app",
+      appExecutable: "/Applications/Scout Desktop.app/Contents/MacOS/Scout Desktop",
+      menuExecutable: "/Applications/Scout Desktop.app/Contents/Library/LoginItems/ScoutMenu.app/Contents/MacOS/ScoutMenu",
+      serviceRoot: null,
+      hasEmbeddedMenu: false,
+    };
+    const table = [
+      line(100, 1, "/usr/local/bin/scoutd supervise"),
+      line(200, 100, "scout-base"),
+      line(201, 100, "/usr/local/bin/scoutd probes serve"),
+      line(300, 200, "scout-broker"),
+      line(301, 200, "scout-edge"),
+      line(400, 300, "scout-web"),
+      line(650, 200, "pairing-runtime-controller"),
+      line(500, 1, "/Applications/Scout Desktop.app/Contents/MacOS/Scout Desktop"),
+      line(501, 500, "/Applications/Scout Desktop.app/Contents/Frameworks/Scout Desktop Helper (GPU).app/Contents/MacOS/Scout Desktop Helper (GPU)"),
+      line(502, 500, "/Applications/Scout Desktop.app/Contents/Frameworks/Scout Desktop Helper (Renderer).app/Contents/MacOS/Scout Desktop Helper (Renderer)"),
+      line(503, 1, "/Users/dev/apps/desk/dist/Scout Desk.app/Contents/MacOS/Scout Desk"),
+    ].join("\n");
+    const tree = classifyProcesses(parseProcessTable(table), desktopPaths);
+    expect(tree.layers.app.map((entry) => entry.pid)).toEqual([500]);
+    expect(tree.layers.menu).toEqual([]);
+    expect(tree.foreign).toEqual([]);
     expect(verifyTree(tree)).toEqual([]);
   });
 });
