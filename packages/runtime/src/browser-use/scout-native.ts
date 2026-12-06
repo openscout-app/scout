@@ -461,6 +461,46 @@ function buildFillScript(selector: string | undefined, label: string | undefined
   })()`;
 }
 
+export const SCOUT_BROWSER_CONTEXT_COOKIE = "scout_browser_context";
+export const SCOUT_BROWSER_CONTEXT_GLOBAL = "__SCOUT_BROWSER_CONTEXT__";
+
+export type ScoutBrowserPageContext = {
+  managed: true;
+  screen: "agent" | "live";
+  virtualAgentSpace: boolean;
+};
+
+/**
+ * Returns the canonical loopback origin when `url` targets a local host
+ * surface (`127.0.0.1`, `localhost`, or `::1`). Returns null for all external
+ * sites so private Scout browser-automation flags are never exposed off-host.
+ */
+export function localScoutBrowserContextOrigin(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]") {
+      return parsed.origin;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function buildScoutBrowserContext(isAgentSpace: boolean): ScoutBrowserPageContext {
+  return {
+    managed: true,
+    screen: isAgentSpace ? "agent" : "live",
+    virtualAgentSpace: isAgentSpace,
+  };
+}
+
+export function buildScoutBrowserContextScript(origin: string, context: ScoutBrowserPageContext): string {
+  return `(() => { if (location.origin === ${JSON.stringify(origin)}) { window.${SCOUT_BROWSER_CONTEXT_GLOBAL} = Object.freeze(${JSON.stringify(context)}); } })();`;
+}
+
 export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptions = {}): BrowserAdapter {
   const supportDir = options.supportDir ?? join(homedir(), "Library/Application Support");
   const chromeUserDataDir = options.chromeUserDataDir
@@ -943,6 +983,25 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
           }
           const pageInfo = await withPage(target, async (session) => {
             await session.call("Page.enable");
+            const localOrigin = localScoutBrowserContextOrigin(request.url!);
+            if (localOrigin) {
+              const browserContext = buildScoutBrowserContext(isAgentSpace);
+              const cookieValue = isAgentSpace ? "managed:agent" : "managed:live";
+              await session
+                .call("Network.setCookie", {
+                  name: SCOUT_BROWSER_CONTEXT_COOKIE,
+                  value: cookieValue,
+                  url: localOrigin,
+                  path: "/",
+                  sameSite: "Lax",
+                })
+                .catch(() => {});
+              const contextScript = buildScoutBrowserContextScript(localOrigin, browserContext);
+              await session
+                .call("Page.addScriptToEvaluateOnNewDocument", { source: contextScript })
+                .catch(() => {});
+              await session.evaluate(contextScript).catch(() => {});
+            }
             if (request.windowBounds) {
               const win = await session
                 .call<{ windowId?: number }>("Browser.getWindowForTarget", { targetId: target.id })
