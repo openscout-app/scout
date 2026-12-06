@@ -63,7 +63,7 @@ async function main() {
   if (input.helpRequested && command && command !== "--detail") {
     commandArgs = ["--help", ...commandArgs];
   } else if (!command && !input.helpRequested) {
-    // A bare `scout` in a terminal opens the guide; elsewhere it prints help.
+    // A bare `scout` opens the guide; only --json or SCOUT_NO_GUIDE=1 prints help.
     const { bareScoutAction } = await import("./bare-scout.ts");
     const action = bareScoutAction({
       stdinIsTty: Boolean(process.stdin.isTTY),

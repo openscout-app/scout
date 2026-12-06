@@ -15,12 +15,8 @@
 
 import { requestScoutBrokerJson } from "@openscout/runtime/client";
 import { resolveBrokerControlUrl } from "@openscout/runtime/config";
-import {
-  OneShotPromptError,
-  runOneShotPrompt,
-  type OneShotPromptInput,
-  type OneShotPromptResult,
-} from "@openscout/runtime/harnesses";
+import { ONE_SHOT_DEFAULT_MODELS } from "@openscout/runtime/harnesses";
+import { createLocalAgentClient, type LocalAgentClient } from "@openscout/agent-sessions/local";
 
 import type { ScoutCommandContext } from "./context.ts";
 import {
@@ -148,7 +144,8 @@ export function resolveGuideInput(line: string): GuideInput {
 export type GuideDependencies = GuideCommandDependencies & {
   runtimeUp?: () => Promise<boolean>;
   checks?: () => Promise<DoctorCheck[]>;
-  answer?: (input: OneShotPromptInput) => Promise<OneShotPromptResult>;
+  /** Answers one question in the guide's session. Defaults to a Codex session opened through agent-sessions. */
+  answer?: (input: { prompt: string; signal: AbortSignal }) => Promise<{ text: string; harness: string; model: string }>;
 };
 
 async function defaultRuntimeUp(context: ScoutCommandContext): Promise<boolean> {
@@ -206,6 +203,8 @@ export async function runScoutGuide(
   )))().catch(() => null);
   const on = color();
   const history: GuideTurn[] = [];
+  const session = dependencies.answer ? null : guideSession(context);
+  const answerQuestion = dependencies.answer ?? session!.answer;
 
   // Full screen in a real terminal; SCOUT_GUIDE=plain keeps the line-by-line guide.
   if (process.stdout.isTTY && process.stdin.isTTY && context.env.SCOUT_GUIDE !== "plain" && context.env.TERM !== "dumb") {
@@ -219,27 +218,21 @@ export async function runScoutGuide(
       onAnswer: (input, text) => { last = { input, text }; },
       ask: async (question, signal) => {
         const checks = await checksPromise;
-        const order = await (dependencies.harnessOrder ?? (async () => []))();
         try {
-          const result = await (dependencies.answer ?? runOneShotPrompt)({
+          const result = await answerQuestion({
             prompt: buildGuidePrompt(question, {
               version, runtime, checks, help: renderScoutHelp(version, true), cwd: context.cwd, platform: `${process.platform} ${process.arch}`,
-            }, history),
-            system: GUIDE_SYSTEM,
-            access: "none",
-            order,
-            timeoutMs: 120_000,
+            }, []),
             signal,
-            env: context.env,
           });
           history.push({ question, answer: result.text.trim() });
           return { text: result.text, meta: `${result.harness} · ${result.model}` };
         } catch (error) {
-          throw new Error(error instanceof OneShotPromptError ? noHarnessHint(error.message) : `Something went wrong: ${error instanceof Error ? error.message : String(error)}`);
+          throw new Error(signal.aborted ? "Stopped." : noHarnessHint(error instanceof Error ? error.message : String(error)));
         }
       },
     });
-    await app.done?.();
+    try { await app.done?.(); } finally { await session?.close(); }
     return;
   }
 
@@ -293,8 +286,7 @@ export async function runScoutGuide(
       const cancel = () => controller.abort();
       process.once("SIGINT", cancel);
       try {
-        const order = await (dependencies.harnessOrder ?? (async () => []))();
-        const result = await (dependencies.answer ?? runOneShotPrompt)({
+        const result = await answerQuestion({
           prompt: buildGuidePrompt(input.question, {
             version,
             runtime,
@@ -302,13 +294,8 @@ export async function runScoutGuide(
             help: renderScoutHelp(version, true),
             cwd: context.cwd,
             platform: `${process.platform} ${process.arch}`,
-          }, history),
-          system: GUIDE_SYSTEM,
-          access: "none",
-          order,
-          timeoutMs: 120_000,
+          }, []),
           signal: controller.signal,
-          env: context.env,
         });
         stop();
         const answer = result.text.trim();
@@ -317,9 +304,9 @@ export async function runScoutGuide(
         process.stdout.write(`\n${indent(result.text)}\n\n  ${paint(`${result.harness} · ${result.model}`, "ash", on)}\n\n`);
       } catch (error) {
         stop();
-        const message = error instanceof OneShotPromptError
-          ? noHarnessHint(error.message)
-          : controller.signal.aborted ? "Stopped." : `Something went wrong: ${error instanceof Error ? error.message : String(error)}`;
+        const message = controller.signal.aborted
+          ? "Stopped."
+          : noHarnessHint(error instanceof Error ? error.message : String(error));
         process.stdout.write(`\n${indent(message)}\n\n`);
       } finally {
         process.off("SIGINT", cancel);
@@ -327,7 +314,27 @@ export async function runScoutGuide(
     }
   } finally {
     footer.release();
+    await session?.close();
   }
+}
+
+/**
+ * The guide's one agent session, opened through agent-sessions on first use.
+ * Every question is a turn in it, so follow-ups keep their context.
+ */
+function guideSession(context: ScoutCommandContext) {
+  const model = ONE_SHOT_DEFAULT_MODELS.codex;
+  let client: Promise<LocalAgentClient> | null = null;
+  return {
+    async answer({ prompt, signal }: { prompt: string; signal: AbortSignal }) {
+      client ??= createLocalAgentClient({ harness: "codex", cwd: context.cwd, systemPrompt: `${GUIDE_SYSTEM}\n\nYou run as Codex (${model}) in a session the scout CLI opened on this machine. Say so if asked which model you are.`, model, warmth: "lazy" });
+      const result = await (await client).turn({ input: prompt, timeoutMs: 120_000, signal });
+      return { text: result.text, harness: result.harness, model };
+    },
+    async close() {
+      if (client) await (await client.catch(() => null))?.close().catch(() => undefined);
+    },
+  };
 }
 
 export function noHarnessHint(detail: string): string {

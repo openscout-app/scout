@@ -47,6 +47,7 @@
         "@modelcontextprotocol/ext-apps": "^2.0.4",
         "@modelcontextprotocol/sdk": "^1.29.0",
         "@modelcontextprotocol/server": "2.3.0",
+        "@openscout/agent-sessions": "workspace:*",
         "@openscout/pairing": "workspace:*",
         "@openscout/protocol": "workspace:*",
         "@openscout/runtime": "workspace:*",

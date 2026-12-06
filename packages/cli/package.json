@@ -92,6 +92,7 @@
     "access": "public"
   },
   "devDependencies": {
+    "@openscout/agent-sessions": "workspace:*",
     "@modelcontextprotocol/core": "2.3.0",
     "@modelcontextprotocol/ext-apps": "^2.0.4",
     "@modelcontextprotocol/sdk": "^1.29.0",
