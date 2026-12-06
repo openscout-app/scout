@@ -62,6 +62,23 @@ async function main() {
   }
   if (input.helpRequested && command && command !== "--detail") {
     commandArgs = ["--help", ...commandArgs];
+  } else if (!command && !input.helpRequested) {
+    // A bare `scout` in a terminal opens the guide; elsewhere it prints help.
+    const { bareScoutAction } = await import("./bare-scout.ts");
+    const action = bareScoutAction({
+      stdinIsTty: Boolean(process.stdin.isTTY),
+      stdoutIsTty: Boolean(process.stdout.isTTY),
+      outputMode: input.outputMode,
+      env: context.env,
+    });
+    if (action === "guide") {
+      const { runScoutGuide } = await import("./guide.ts");
+      const { readHarnessOrder } = await import("./commands/prompt.ts");
+      await runScoutGuide(context, SCOUT_APP_VERSION, { harnessOrder: () => readHarnessOrder(context) });
+    } else {
+      context.output.writeText(renderScoutHelp(SCOUT_APP_VERSION));
+    }
+    return;
   } else if (input.helpRequested || !command) {
     context.output.writeText(renderScoutHelp(SCOUT_APP_VERSION, command === "--detail"));
     return;

@@ -164,7 +164,7 @@ export function harnessOrderFromQuotas(read: ProviderQuotaRead): OneShotHarness[
   return [...ONE_SHOT_HARNESSES].sort((a, b) => (fill.get(a) ?? 50) - (fill.get(b) ?? 50));
 }
 
-async function readHarnessOrder(context: ScoutCommandContext): Promise<OneShotHarness[]> {
+export async function readHarnessOrder(context: ScoutCommandContext): Promise<OneShotHarness[]> {
   try {
     const read = await requestScoutBrokerJson<ProviderQuotaRead>(
       context.env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl(),

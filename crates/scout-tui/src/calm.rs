@@ -103,6 +103,74 @@ impl Frame0 {
     }
 }
 
+/// Where the runtime connection stands, as the header light and the empty states tell it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Conn {
+    /// No snapshot and no events yet.
+    Loading,
+    /// The last fetch or subscription failed.
+    Down,
+    Up,
+}
+
+impl Conn {
+    fn of(app: &App) -> Self {
+        if app.error.is_some() {
+            Conn::Down
+        } else if app.last_fetch.is_none() && app.events.is_empty() {
+            Conn::Loading
+        } else {
+            Conn::Up
+        }
+    }
+}
+
+/// The body when there is nothing to list: say why, instead of three empty groups.
+fn draw_state(frame: &mut Frame, app: &App, conn: Conn, body: Rect) {
+    let lines: Vec<Line> = match conn {
+        Conn::Loading => vec![
+            Line::default(),
+            Line::from(span("Loading sessions from the runtime…", ASH)),
+        ],
+        Conn::Down => vec![
+            Line::default(),
+            Line::from(span("The runtime isn't answering.", BONE)),
+            Line::from(span(
+                "Sessions come back here on their own when it does.",
+                ASH,
+            )),
+            Line::from(span(
+                truncate(
+                    app.error.as_deref().unwrap_or_default(),
+                    body.width as usize,
+                ),
+                HAIR,
+            )),
+            Line::default(),
+            Line::from(vec![
+                span("To see why, in another terminal:  ", ASH),
+                span("scout doctor", SMOKE),
+            ]),
+        ],
+        Conn::Up => vec![
+            Line::default(),
+            Line::from(span("No agent sessions yet.", BONE)),
+            Line::from(span(
+                "Start Claude Code or Codex in a project and it shows up here, live.",
+                ASH,
+            )),
+            Line::default(),
+            Line::from(vec![
+                span("From your shell:  ", ASH),
+                span("scout ask \"…\"", SMOKE),
+                span("   or a one-off answer:  ", ASH),
+                span("scout -p \"…\"", SMOKE),
+            ]),
+        ],
+    };
+    frame.render_widget(Paragraph::new(lines), body);
+}
+
 pub fn draw_calm(frame: &mut Frame, app: &mut App, area: Rect) {
     let inset = if area.width >= 100 { 2 } else { 1 };
     let f = Frame0 {
@@ -114,6 +182,7 @@ pub fn draw_calm(frame: &mut Frame, app: &mut App, area: Rect) {
     let agents = app.agents();
     let selected = app.selected_agent();
     let cursor_on = (f.ticks / 530).is_multiple_of(2);
+    let conn = Conn::of(app);
 
     // Top line: where we are, or the filter being typed.
     let top = if app.filtering || !app.filter.is_empty() {
@@ -132,15 +201,22 @@ pub fn draw_calm(frame: &mut Frame, app: &mut App, area: Rect) {
             .as_ref()
             .map(|a| format!("  {} · {}", a.project, a.host))
             .unwrap_or_default();
-        aligned(
-            vec![bold("scout", BONE), span(context, ASH)],
-            vec![
+        // The light is the runtime: ember when connected, red when it is not answering.
+        let light = match conn {
+            Conn::Loading => vec![span("◌ connecting to the runtime", ASH)],
+            Conn::Down => vec![span("● ", FAULT), span("runtime not reachable", SMOKE)],
+            Conn::Up => vec![
+                span("● ", if live > 0 { EMBER } else { ASH }),
+                span(format!("{live} live"), SMOKE),
                 span(
-                    format!("{} sessions · ", agents.len() + app.calm_silent_count()),
+                    format!(" · {} sessions", agents.len() + app.calm_silent_count()),
                     ASH,
                 ),
-                span(format!("{live} live"), if live > 0 { EMBER } else { ASH }),
             ],
+        };
+        aligned(
+            vec![bold("scout", EMBER), span(context, ASH)],
+            light,
             f.width,
         )
     };
@@ -149,18 +225,14 @@ pub fn draw_calm(frame: &mut Frame, app: &mut App, area: Rect) {
     let cy = area.bottom().saturating_sub(5);
     let body = Rect::new(f.x, area.y + 3, f.w, cy.saturating_sub(area.y + 4));
 
+    let quiet = agents.is_empty() && app.calm_silent_count() == 0 && app.filter.is_empty();
     match (&selected, app.calm_detail) {
         (Some(a), true) => draw_detail(frame, app, a, body, &f),
+        _ if quiet => draw_state(frame, app, conn, body),
         _ => draw_list(frame, app, &agents, selected.as_ref(), body, &f),
     }
 
-    if let Some(error) = &app.error {
-        frame.render_widget(
-            Paragraph::new(span(truncate(&format!("Feed: {error}"), f.width), ASH)),
-            Rect::new(f.x, cy.saturating_sub(1), f.w, 1),
-        );
-    }
-    draw_composer(frame, app, selected.as_ref(), cy, &f, cursor_on);
+    draw_composer(frame, app, selected.as_ref(), conn, cy, &f, cursor_on);
 
     let keys: &[(&str, &str)] = if app.calm_detail {
         &[
@@ -168,6 +240,7 @@ pub fn draw_calm(frame: &mut Frame, app: &mut App, area: Rect) {
             ("a", "ask"),
             ("↑↓", "scroll"),
             ("?", "keys"),
+            ("q", "quit"),
         ]
     } else {
         &[
@@ -175,14 +248,18 @@ pub fn draw_calm(frame: &mut Frame, app: &mut App, area: Rect) {
             ("⏎", "open"),
             ("a", "ask"),
             ("/", "filter"),
-            ("f", "fleet"),
             ("?", "keys"),
-            ("⌃c", "quit"),
+            ("q", "quit"),
         ]
     };
     let mut footer = Line::from(
         keys.iter()
-            .flat_map(|(k, what)| [span(format!("{k} "), BONE), span(format!("{what}   "), ASH)])
+            .flat_map(|(k, what)| {
+                [
+                    span(format!("{k} "), SMOKE),
+                    span(format!("{what}   "), ASH),
+                ]
+            })
             .collect::<Vec<_>>(),
     );
     crate::draw::fit_line(&mut footer, f.width);
@@ -240,10 +317,22 @@ fn row(app: &App, a: &Agent, chosen: bool, f: &Frame0, title_w: usize) -> Line<'
             ),
             span(outcome, if chosen { BONE } else { ASH }),
         ],
-        vec![
-            span(pad_right(&who, who_w), if chosen { ASH } else { HAIR }),
-            span(format!("{:>7}", a.age), age_color),
-        ],
+        {
+            // The harness reads; the short id stays a hairline.
+            let (name, id) = who.split_once(" · ").unwrap_or((who.as_str(), ""));
+            let id = if id.is_empty() {
+                String::new()
+            } else {
+                format!(" · {id}")
+            };
+            let pad = who_w.saturating_sub(name.width() + id.width());
+            vec![
+                span(name.to_string(), if chosen { BONE } else { SMOKE }),
+                span(id, HAIR),
+                span(" ".repeat(pad), HAIR),
+                span(format!("{:>7}", a.age), age_color),
+            ]
+        },
         f.width,
     );
     if chosen {
@@ -301,9 +390,14 @@ fn draw_list(
         }
     }
     lines.push(Line::default());
-    lines.push(heading("Requests", group(1).count(), f.width));
     if group(1).count() == 0 {
-        lines.push(Line::from(span("  Nothing is waiting on you.", HAIR)));
+        // Nothing waiting folds to one quiet line; a request brings the heading back.
+        lines.push(Line::from(vec![
+            span("Requests 0", ASH),
+            span("  nothing is waiting on you", HAIR),
+        ]));
+    } else {
+        lines.push(heading("Requests", group(1).count(), f.width));
     }
     for a in group(1) {
         if is_sel(a) {
@@ -484,60 +578,69 @@ fn draw_composer(
     frame: &mut Frame,
     app: &App,
     selected: Option<&Agent>,
+    conn: Conn,
     cy: u16,
     f: &Frame0,
     cursor_on: bool,
 ) {
     let inner = f.width.saturating_sub(2);
-    let edge = if app.composing { EMBER } else { ASH };
+    let edge = if app.composing { EMBER } else { HAIR };
     frame.render_widget(
         Paragraph::new(span(format!("╭{}╮", "─".repeat(inner)), edge)),
         Rect::new(f.x, cy, f.w, 1),
     );
-    let target = selected
-        .map(|a| format!("{} · {}", a.harness, short_id(a)))
-        .unwrap_or_else(|| "no session".into());
-    let (text, color) = if app.composing {
-        (format!("› {}", app.draft), BONE)
+    let target = selected.map(|a| format!("{} · {}", a.harness, short_id(a)));
+    let request = selected.is_some_and(|a| calm_group(a) == 1);
+    // (prompt color, text, text color, key hint)
+    let (mark, text, color, key) = if app.composing {
+        (EMBER, app.draft.clone(), BONE, "")
     } else if let Some(notice) = &app.composer_notice {
         (
-            format!("› {notice}"),
+            EMBER,
+            notice.clone(),
             if app.composer_ok { EMBER } else { ASH },
+            "",
         )
     } else if !app.draft.is_empty() {
-        (format!("› {}   draft kept", app.draft), ASH)
+        (EMBER, format!("{}   draft kept", app.draft), ASH, "a")
+    } else if conn == Conn::Down {
+        (HAIR, "Asking needs the runtime".to_string(), HAIR, "")
+    } else if let Some(t) = &target {
+        if request {
+            (EMBER, format!("Answer {t}"), SIGNAL, "a")
+        } else {
+            (EMBER, format!("Ask {t}"), ASH, "a")
+        }
     } else {
-        (format!("a  to ask {target}"), HAIR)
+        (HAIR, "Select a session to ask it".to_string(), HAIR, "")
     };
-    let text = truncate(&text, inner.saturating_sub(3));
-    let mut spans = vec![span("│ ", edge), span(text, color)];
+    let hint = if app.composing {
+        "⏎ send · Esc keeps draft"
+    } else {
+        key
+    };
+    let room = inner.saturating_sub(4 + hint.width() + 2);
+    let mut spans = vec![
+        span("│ ", edge),
+        span("› ", mark),
+        span(truncate(&text, room), color),
+    ];
     if app.composing {
         spans.push(span(if cursor_on { "█" } else { " " }, EMBER));
     }
     let used: usize = spans.iter().map(Span::width).sum();
-    spans.push(span(" ".repeat(f.width.saturating_sub(used + 1)), ASH));
-    spans.push(span("│", edge));
+    spans.push(span(
+        " ".repeat(f.width.saturating_sub(used + hint.width() + 2)),
+        ASH,
+    ));
+    spans.push(span(hint, if app.composing { ASH } else { SMOKE }));
+    spans.push(span(" │", edge));
     frame.render_widget(
         Paragraph::new(Line::from(spans)),
         Rect::new(f.x, cy + 1, f.w, 1),
     );
-
-    // The tail feed carries no approval policy, so the border names only the target.
-    let meta = truncate(&format!(" {target} "), inner.saturating_sub(28));
-    let hint = if app.composing {
-        " ⏎ send · Esc keeps draft "
-    } else {
-        ""
-    };
-    let fill = inner.saturating_sub(meta.width() + hint.width() + 1);
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            span("╰─", edge),
-            span(meta, ASH),
-            span("─".repeat(fill), edge),
-            span(hint, ASH),
-            span("╯", edge),
-        ])),
+        Paragraph::new(span(format!("╰{}╯", "─".repeat(inner)), edge)),
         Rect::new(f.x, cy + 2, f.w, 1),
     );
 }
@@ -551,15 +654,19 @@ pub const KEYS: &[(&str, &str)] = &[
     ("a  Tab", "ask the selected session"),
     ("/", "filter as you type"),
     ("f", "fleet"),
-    ("?", "keys"),
     ("⌃s", "background shimmer"),
-    ("⌃c", "quit"),
+    ("?", "keys"),
+    ("q  ⌃c", "quit"),
 ];
+
+pub fn draw_keys_overlay(frame: &mut Frame, area: Rect) {
+    draw_keys(frame, area);
+}
 
 fn draw_keys(frame: &mut Frame, area: Rect) {
     let key_w = KEYS.iter().map(|(k, _)| k.width()).max().unwrap_or(0) + 3;
-    let w = (key_w + KEYS.iter().map(|(_, v)| v.width()).max().unwrap_or(0) + 6) as u16;
-    let h = KEYS.len() as u16 + 4;
+    let w = (key_w + KEYS.iter().map(|(_, v)| v.width()).max().unwrap_or(0) + 6).max(44) as u16;
+    let h = KEYS.len() as u16 + 6;
     if area.width < w + 2 || area.height < h + 2 {
         return;
     }
@@ -571,24 +678,29 @@ fn draw_keys(frame: &mut Frame, area: Rect) {
     );
     frame.render_widget(Clear, rect);
     let inner = w as usize - 2;
-    let mut lines = vec![Line::from(span(format!("╭{}╮", "─".repeat(inner)), ASH))];
+    let mut lines = vec![Line::from(span(format!("╭{}╮", "─".repeat(inner)), HAIR))];
     let boxed = |content: Vec<Span<'static>>| {
         let used: usize = content.iter().map(Span::width).sum();
-        let mut spans = vec![span("│  ", ASH)];
+        let mut spans = vec![span("│  ", HAIR)];
         spans.extend(content);
         spans.push(span(" ".repeat(inner.saturating_sub(used + 2)), ASH));
-        spans.push(span("│", ASH));
+        spans.push(span("│", HAIR));
         Line::from(spans)
     };
     lines.push(boxed(vec![bold("Keys", BONE)]));
     lines.push(boxed(vec![]));
     for (k, what) in KEYS {
         lines.push(boxed(vec![
-            span(pad_right(k, key_w), BONE),
+            span(pad_right(k, key_w), SMOKE),
             span(*what, ASH),
         ]));
     }
-    lines.push(Line::from(span(format!("╰{}╯", "─".repeat(inner)), ASH)));
+    lines.push(boxed(vec![]));
+    lines.push(boxed(vec![span(
+        "All commands: scout help, in your shell",
+        HAIR,
+    )]));
+    lines.push(Line::from(span(format!("╰{}╯", "─".repeat(inner)), HAIR)));
     frame.render_widget(
         Paragraph::new(lines).style(Style::default().bg(GROUND)),
         rect,
@@ -657,8 +769,8 @@ mod tests {
                 "Working",
                 "Requests",
                 "Earlier",
-                "Nothing is waiting on you.",
-                "⌃c quit",
+                "nothing is waiting on you",
+                "q quit",
             ] {
                 assert!(text.contains(expected), "missing {expected}:\n{text}");
             }
@@ -784,6 +896,40 @@ mod tests {
         assert!(text.contains("Checking the design skill first."));
         assert!(text.contains("5 steps"), "{text}");
         assert!(text.contains("Esc back"));
+    }
+
+    #[test]
+    fn empty_home_says_whether_it_is_loading_down_or_new() {
+        let mut app = App::new(Take::Now);
+        let text = render(&mut app, 100, 30);
+        assert!(text.contains("Loading sessions from the runtime"), "{text}");
+        assert!(text.contains("connecting to the runtime"), "{text}");
+        assert!(!text.contains("Working"), "{text}");
+
+        app.error = Some("connect: connection refused".into());
+        let text = render(&mut app, 100, 30);
+        assert!(text.contains("runtime not reachable"), "{text}");
+        assert!(text.contains("The runtime isn't answering."), "{text}");
+        assert!(text.contains("scout doctor"), "{text}");
+        assert!(text.contains("Asking needs the runtime"), "{text}");
+
+        app.error = None;
+        app.last_fetch = Some(std::time::Instant::now());
+        let text = render(&mut app, 100, 30);
+        assert!(text.contains("No agent sessions yet."), "{text}");
+        assert!(text.contains("0 live"), "{text}");
+    }
+
+    #[test]
+    fn the_ask_box_names_the_session_once() {
+        let mut app = App::new(Take::Now);
+        said(&mut app, 1, now_ms(), "a", "assistant", "Done.");
+        let text = render(&mut app, 100, 30);
+        assert!(text.contains("› Ask grok"), "{text}");
+        assert!(
+            text.contains("Requests 0  nothing is waiting on you"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -411,6 +411,8 @@ enum DeckAssignment {
 pub struct App {
     pub ambient: crate::ambient::Ambient,
     pub ambient_elapsed: std::time::Duration,
+    /// Time on the start screen, for the crest crossing the mark.
+    pub arrival_elapsed: std::time::Duration,
     pub take: Take,
     pub filtering: bool,
     pub fleet_view: bool,
@@ -444,6 +446,8 @@ pub struct App {
     /// The body of the ask the worker is posting right now, if any.
     ask_in_flight: Option<String>,
     pub help: bool,
+    /// The start screen is up; any way in drops it.
+    pub arrival: bool,
     pub events: VecDeque<Row>,
     seen: HashMap<String, ()>,
     pub error: Option<String>,
@@ -517,6 +521,7 @@ impl App {
         Self {
             ambient: crate::ambient::Ambient::Off,
             ambient_elapsed: std::time::Duration::ZERO,
+            arrival_elapsed: std::time::Duration::ZERO,
             take,
             composition: Composition::Watch,
             focused_slot: 0,
@@ -543,6 +548,7 @@ impl App {
             ask_request: None,
             ask_in_flight: None,
             help: false,
+            arrival: false,
             filtering: false,
             fleet_view: false,
             calm_detail: false,
@@ -873,7 +879,7 @@ impl App {
         }
     }
 
-    fn select_session(&mut self, session_id: &str) {
+    pub fn select_session(&mut self, session_id: &str) {
         let agents = self.agents();
         if let Some(index) = agents.iter().position(|agent| agent.id == session_id) {
             self.cursor = index;
