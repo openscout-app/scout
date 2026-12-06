@@ -10,12 +10,14 @@
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   DEFAULT_SCOPE_TAXONOMY,
+  normalizeSlugSegment,
   parseScope,
   type RoleDefinitionMetadata,
   type RoleLimitsConfig,
+  type RoleOrigin,
   type RoleRoutineConfig,
   type RoleStore,
   type ScopeTaxonomy,
@@ -23,6 +25,15 @@ import {
 import { execSystemFile } from "./system-probes/exec.js";
 
 export const GLOBAL_AGENTS_DIR_ENV = "OPENSCOUT_GLOBAL_AGENTS_DIR";
+export const ROLE_SEARCH_DIRS_ENV = "OPENSCOUT_ROLE_SEARCH_DIRS";
+
+export type RoleSearchRoot = {
+  /** Absolute directory containing `<slug>/` role folders (typically `.../.agents`). */
+  dir: string;
+  origin: RoleOrigin;
+  /** Default scope expression applied when `agent.ts` omits `scope`. */
+  defaultScope?: string;
+};
 
 export type LocalEveRoleRecord = RoleDefinitionMetadata & {
   folderPath: string;
@@ -43,6 +54,10 @@ type CachedRoleRevision = {
 
 export type LocalEveRoleStoreOptions = {
   rootDir?: string;
+  /** Optional cascading search roots (highest precedence first: repo -> workspace -> local). */
+  searchRoots?: readonly RoleSearchRoot[];
+  /** Optional dynamic provider for active project/workspace roots (e.g. from runtime endpoints). */
+  resolveContextDirs?: () => readonly string[];
   env?: Record<string, string | undefined>;
   workspaceId?: string;
   ownerId?: string;
@@ -54,6 +69,64 @@ export function resolveGlobalAgentsDir(env: Record<string, string | undefined> =
   const explicit = env[GLOBAL_AGENTS_DIR_ENV]?.trim();
   if (explicit) return resolve(explicit);
   return join(homedir(), ".agents");
+}
+
+function isGitRootDir(dir: string): boolean {
+  return existsSync(join(dir, ".git"));
+}
+
+/**
+ * Derive cascading `.agents/` search roots walking upward from a context directory
+ * (repo -> workspace -> host `~/.agents`), matching `AGENTS.md` / rule precedence.
+ */
+export function buildCascadingRoleSearchRoots(options: {
+  contextDirs?: readonly string[];
+  globalAgentsDir: string;
+  extraSearchDirs?: readonly string[];
+}): RoleSearchRoot[] {
+  const roots: RoleSearchRoot[] = [];
+  const seen = new Set<string>();
+  const globalResolved = resolve(options.globalAgentsDir);
+  const homeDir = resolve(homedir());
+
+  const pushRoot = (dir: string, origin: RoleOrigin, defaultScope?: string): void => {
+    const resolvedDir = resolve(dir);
+    if (seen.has(resolvedDir)) return;
+    seen.add(resolvedDir);
+    roots.push({ dir: resolvedDir, origin, defaultScope });
+  };
+
+  for (const rawCtx of options.contextDirs ?? []) {
+    if (!rawCtx || !rawCtx.trim()) continue;
+    let current = resolve(rawCtx.trim());
+    // Walk upward up to 6 levels, stopping before homeDir (handled as global "local").
+    for (let depth = 0; depth < 6; depth += 1) {
+      if (current === homeDir || current === dirname(current)) break;
+      const agentsDir = join(current, ".agents");
+      if (agentsDir !== globalResolved) {
+        const isRepo = isGitRootDir(current);
+        const slugSeg = normalizeSlugSegment(basename(current));
+        const origin: RoleOrigin = isRepo ? "repo" : "workspace";
+        const defaultScope = isRepo && slugSeg ? `repo.${slugSeg}` : "*";
+        pushRoot(agentsDir, origin, defaultScope);
+      }
+      const parent = dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  }
+
+  for (const rawExtra of options.extraSearchDirs ?? []) {
+    if (!rawExtra || !rawExtra.trim()) continue;
+    const resolved = resolve(rawExtra.trim());
+    const parent = dirname(resolved);
+    const isRepo = basename(resolved) === ".agents" && isGitRootDir(parent);
+    const slugSeg = normalizeSlugSegment(basename(parent));
+    pushRoot(resolved, isRepo ? "repo" : "workspace", isRepo && slugSeg ? `repo.${slugSeg}` : "*");
+  }
+
+  pushRoot(globalResolved, "local", "*");
+  return roots;
 }
 
 function sha256File(path: string | null): string | null {
@@ -201,6 +274,10 @@ const VALID_ROLE_SLUG = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 export class LocalEveRoleStore implements RoleStore {
   readonly rootDir: string;
+  private readonly explicitSingleRoot: boolean;
+  private readonly explicitSearchRoots: readonly RoleSearchRoot[] | null;
+  private readonly extraEnvDirs: readonly string[];
+  private readonly resolveContextDirs?: () => readonly string[];
   private readonly defaultWorkspaceId: string;
   private readonly defaultOwnerId: string;
   private readonly taxonomy: ScopeTaxonomy;
@@ -209,7 +286,18 @@ export class LocalEveRoleStore implements RoleStore {
   private evalCount = 0;
 
   constructor(options: LocalEveRoleStoreOptions = {}) {
-    this.rootDir = options.rootDir ? resolve(options.rootDir) : resolveGlobalAgentsDir(options.env ?? process.env);
+    const env = options.env ?? process.env;
+    this.rootDir = options.rootDir ? resolve(options.rootDir) : resolveGlobalAgentsDir(env);
+    this.explicitSingleRoot = Boolean(options.rootDir && !options.searchRoots && !options.resolveContextDirs);
+    this.explicitSearchRoots = options.searchRoots ? [...options.searchRoots] : null;
+    const envDirsRaw = env[ROLE_SEARCH_DIRS_ENV]?.trim() ?? "";
+    this.extraEnvDirs = envDirsRaw
+      ? envDirsRaw
+          .split(":")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [];
+    this.resolveContextDirs = options.resolveContextDirs;
     this.defaultWorkspaceId = options.workspaceId ?? "default";
     this.defaultOwnerId = options.ownerId ?? "operator";
     this.taxonomy = options.taxonomy ?? DEFAULT_SCOPE_TAXONOMY;
@@ -221,7 +309,31 @@ export class LocalEveRoleStore implements RoleStore {
     return this.evalCount;
   }
 
-  private scanRoleFiles(cleanSlug: string): {
+  getSearchRoots(contextDir?: string): readonly RoleSearchRoot[] {
+    if (this.explicitSearchRoots) return this.explicitSearchRoots;
+    if (this.explicitSingleRoot) {
+      return [{ dir: this.rootDir, origin: "local", defaultScope: "*" }];
+    }
+    const contextDirs: string[] = [];
+    if (contextDir?.trim()) contextDirs.push(contextDir.trim());
+    if (this.resolveContextDirs) {
+      for (const dir of this.resolveContextDirs()) {
+        if (dir && dir.trim()) contextDirs.push(dir.trim());
+      }
+    }
+    return buildCascadingRoleSearchRoots({
+      contextDirs,
+      globalAgentsDir: this.rootDir,
+      extraSearchDirs: this.extraEnvDirs,
+    });
+  }
+
+  private scanRoleFilesInRoot(
+    root: RoleSearchRoot,
+    cleanSlug: string,
+  ): {
+    origin: RoleOrigin;
+    defaultScope: string;
     folderPath: string;
     agentFilePath: string | null;
     routineFilePath: string | null;
@@ -231,7 +343,7 @@ export class LocalEveRoleStore implements RoleStore {
     definitionDigest: string | null;
     viewDigest: string | null;
   } | null {
-    const folderPath = join(this.rootDir, cleanSlug);
+    const folderPath = join(root.dir, cleanSlug);
     if (!existsSync(folderPath)) return null;
     try {
       const folderStat = lstatSync(folderPath);
@@ -263,6 +375,8 @@ export class LocalEveRoleStore implements RoleStore {
     }
 
     return {
+      origin: root.origin,
+      defaultScope: root.defaultScope ?? "*",
       folderPath,
       agentFilePath,
       routineFilePath,
@@ -274,16 +388,25 @@ export class LocalEveRoleStore implements RoleStore {
     };
   }
 
+  private scanRoleFiles(cleanSlug: string, contextDir?: string) {
+    for (const root of this.getSearchRoots(contextDir)) {
+      const found = this.scanRoleFilesInRoot(root, cleanSlug);
+      if (found) return found;
+    }
+    return null;
+  }
+
   /**
    * Pure in-memory read of the last activated good role revision (zero child processes).
    * Never executes role TypeScript on GET /stage.
    */
-  getCachedRole(slug: string, workspaceId = this.defaultWorkspaceId): LocalEveRoleRecord | null {
+  getCachedRole(slug: string, workspaceId = this.defaultWorkspaceId, contextDir?: string): LocalEveRoleRecord | null {
     const cleanSlug = slug.trim().toLowerCase();
     if (!VALID_ROLE_SLUG.test(cleanSlug)) return null;
-    const entry = this.cache.get(`${workspaceId}:${cleanSlug}`);
+    const scanned = this.scanRoleFiles(cleanSlug, contextDir);
+    const cacheKey = scanned ? `${workspaceId}:${cleanSlug}:${scanned.folderPath}` : `${workspaceId}:${cleanSlug}`;
+    const entry = this.cache.get(cacheKey);
     if (!entry?.lastGood) return null;
-    const scanned = this.scanRoleFiles(cleanSlug);
     return {
       ...entry.lastGood,
       viewDigest: scanned?.viewDigest ?? entry.lastGood.viewDigest,
@@ -299,17 +422,16 @@ export class LocalEveRoleStore implements RoleStore {
   async activateRole(
     slug: string,
     workspaceId = this.defaultWorkspaceId,
-    options?: { taxonomy?: ScopeTaxonomy },
+    options?: { taxonomy?: ScopeTaxonomy; contextDir?: string },
   ): Promise<LocalEveRoleRecord | null> {
     const cleanSlug = slug.trim().toLowerCase();
     if (!VALID_ROLE_SLUG.test(cleanSlug)) return null;
-    const cacheKey = `${workspaceId}:${cleanSlug}`;
-    const existing = this.cache.get(cacheKey);
-    const scanned = this.scanRoleFiles(cleanSlug);
+    const scanned = this.scanRoleFiles(cleanSlug, options?.contextDir);
     if (!scanned) {
-      this.cache.delete(cacheKey);
       return null;
     }
+    const cacheKey = `${workspaceId}:${cleanSlug}:${scanned.folderPath}`;
+    const existing = this.cache.get(cacheKey);
 
     // Fast path: disk unchanged since last activation attempt
     if (existing && existing.lastAttemptedDigest === scanned.definitionDigest && existing.lastGood) {
@@ -357,10 +479,11 @@ export class LocalEveRoleStore implements RoleStore {
         ownerId: this.defaultOwnerId,
         slug: cleanSlug,
         title: cleanSlug,
-        scope: "*",
+        scope: scanned.defaultScope,
         binding: null,
         hasView: scanned.viewFilePath !== null,
-        origin: "local",
+        origin: scanned.origin,
+        originPath: scanned.folderPath,
         viewDigest: scanned.viewDigest,
         definitionDigest: scanned.definitionDigest,
         configError: errorMsg,
@@ -387,7 +510,7 @@ export class LocalEveRoleStore implements RoleStore {
       );
     }
 
-    const rawScope = asString(evaluated.agent?.scope) ?? "*";
+    const rawScope = asString(evaluated.agent?.scope) ?? scanned.defaultScope;
     const parsedScope = parseScope(rawScope, taxonomy);
     if (!parsedScope.ok) {
       const scopeErr = parsedScope.errors
@@ -406,7 +529,8 @@ export class LocalEveRoleStore implements RoleStore {
       scope: parsedScope.normalized,
       binding: asString(evaluated.agent?.binding) ?? null,
       hasView: scanned.viewFilePath !== null,
-      origin: "local",
+      origin: scanned.origin,
+      originPath: scanned.folderPath,
       viewDigest: scanned.viewDigest,
       definitionDigest: scanned.definitionDigest,
       configError: null,
@@ -430,21 +554,34 @@ export class LocalEveRoleStore implements RoleStore {
     return record;
   }
 
-  async listRoles(workspaceId = this.defaultWorkspaceId): Promise<readonly LocalEveRoleRecord[]> {
-    if (!existsSync(this.rootDir)) return [];
-    const entries = readdirSync(this.rootDir, { withFileTypes: true });
+  async listRoles(workspaceId = this.defaultWorkspaceId, contextDir?: string): Promise<readonly LocalEveRoleRecord[]> {
+    const seenSlugs = new Set<string>();
     const results: LocalEveRoleRecord[] = [];
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      if (!VALID_ROLE_SLUG.test(entry.name)) continue;
-      const role = await this.activateRole(entry.name, workspaceId);
-      if (role) results.push(role);
+    for (const root of this.getSearchRoots(contextDir)) {
+      if (!existsSync(root.dir)) continue;
+      let entries;
+      try {
+        entries = readdirSync(root.dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        if (!VALID_ROLE_SLUG.test(entry.name)) continue;
+        const cleanSlug = entry.name.toLowerCase();
+        if (seenSlugs.has(cleanSlug)) continue;
+        const role = await this.activateRole(cleanSlug, workspaceId, { contextDir });
+        if (role) {
+          seenSlugs.add(cleanSlug);
+          results.push(role);
+        }
+      }
     }
     return results.sort((a, b) => a.slug.localeCompare(b.slug));
   }
 
-  async getRole(slug: string, workspaceId = this.defaultWorkspaceId): Promise<LocalEveRoleRecord | null> {
-    return this.activateRole(slug, workspaceId);
+  async getRole(slug: string, workspaceId = this.defaultWorkspaceId, contextDir?: string): Promise<LocalEveRoleRecord | null> {
+    return this.activateRole(slug, workspaceId, { contextDir });
   }
 }
 

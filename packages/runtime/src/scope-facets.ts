@@ -12,11 +12,15 @@ import {
   matchScope,
   parseScope,
   type FacetedApproval,
+  type FacetedConversation,
+  type FacetedConversationMessage,
+  type FacetedFlight,
   type FacetedIssue,
   type FacetedMemory,
   type FacetedPullRequest,
   type FacetedSession,
   type FacetedShow,
+  type FacetedWorkItem,
   type ObservedSessionRadarRow,
   type RoleStageLiveSlice,
   type ScopeTaxonomy,
@@ -288,9 +292,243 @@ export function toFacetedShow(
   };
 }
 
+export type RawWorkItemForFacets = {
+  id: string;
+  title: string;
+  state: string;
+  acceptanceState?: string | null;
+  ownerId?: string | null;
+  requestedById?: string | null;
+  parentId?: string | null;
+  conversationId?: string | null;
+  summary?: string | null;
+  waitingOn?: string | null;
+  progressLabel?: string | null;
+  sourceAdapter?: string | null;
+  boardTitle?: string | null;
+  url?: string | null;
+  repoSlug?: string | null;
+  hostId?: string | null;
+  paths?: readonly string[];
+  labels?: readonly string[];
+  extraFacets?: readonly string[];
+  updatedAt: number;
+};
+
+function normalizeWorkItemStateFacet(state: string, waitingOn: string | null): string {
+  const s = state.trim().toLowerCase();
+  if (waitingOn && s !== "done" && s !== "cancelled") return "blocked";
+  if (s === "blocked") return "blocked";
+  if (s === "review" || s === "waiting" || s === "queued") return "waiting";
+  if (s === "working" || s === "in_progress" || s === "open" || s === "active") return "working";
+  if (s === "done" || s === "completed") return "ready";
+  if (s === "cancelled" || s === "canceled") return "idle";
+  return "unknown";
+}
+
+export function toFacetedWorkItem(
+  item: RawWorkItemForFacets,
+  taxonomy: ScopeTaxonomy = DEFAULT_SCOPE_TAXONOMY,
+): FacetedWorkItem {
+  const id = `work_item:${item.id}`;
+  const stateFacet = normalizeWorkItemStateFacet(item.state, item.waitingOn ?? null);
+  const facets = deriveFacets(
+    {
+      repoSlug: item.repoSlug,
+      paths: item.paths ?? [],
+      labels: item.labels ?? [],
+      hostId: item.hostId,
+      agentSlug: item.ownerId,
+      kind: "work_item",
+      state: stateFacet,
+      extraFacets: item.extraFacets ?? [],
+    },
+    taxonomy,
+  );
+  const fingerprint = sha256Short(
+    JSON.stringify([
+      item.state,
+      item.acceptanceState ?? null,
+      item.ownerId ?? null,
+      item.title,
+      item.waitingOn ?? null,
+      item.progressLabel ?? null,
+      item.parentId ?? null,
+    ]),
+  );
+  return {
+    id,
+    kind: "work_item",
+    title: item.title,
+    url: item.url ?? null,
+    repoSlug: item.repoSlug ?? null,
+    facets,
+    fingerprint,
+    updatedAt: item.updatedAt,
+    workItemId: item.id,
+    state: item.state,
+    acceptanceState: item.acceptanceState ?? null,
+    ownerId: item.ownerId ?? null,
+    requestedById: item.requestedById ?? null,
+    parentId: item.parentId ?? null,
+    conversationId: item.conversationId ?? null,
+    summary: item.summary ?? null,
+    waitingOn: item.waitingOn ?? null,
+    progressLabel: item.progressLabel ?? null,
+    sourceAdapter: item.sourceAdapter ?? null,
+    boardTitle: item.boardTitle ?? null,
+  };
+}
+
+export type RawFlightForFacets = {
+  id: string;
+  invocationId: string;
+  requesterId: string;
+  targetAgentId: string;
+  state: string;
+  summary?: string | null;
+  waitingOn?: string | null;
+  error?: string | null;
+  sessionId?: string | null;
+  repoSlug?: string | null;
+  hostId?: string | null;
+  labels?: readonly string[];
+  startedAt?: number | null;
+  completedAt?: number | null;
+  updatedAt: number;
+};
+
+function normalizeFlightStateFacet(state: string, waitingOn: string | null, error: string | null): string {
+  const s = state.trim().toLowerCase();
+  if (error || s === "failed") return "errored";
+  if (waitingOn || s === "waiting") return "blocked";
+  if (s === "running" || s === "waking") return "working";
+  if (s === "queued") return "waiting";
+  if (s === "completed") return "ready";
+  if (s === "cancelled" || s === "canceled") return "idle";
+  return "unknown";
+}
+
+export function toFacetedFlight(
+  item: RawFlightForFacets,
+  taxonomy: ScopeTaxonomy = DEFAULT_SCOPE_TAXONOMY,
+): FacetedFlight {
+  const id = `flight:${item.id}`;
+  const stateFacet = normalizeFlightStateFacet(item.state, item.waitingOn ?? null, item.error ?? null);
+  const facets = deriveFacets(
+    {
+      repoSlug: item.repoSlug,
+      labels: item.labels ?? [],
+      hostId: item.hostId,
+      agentSlug: item.targetAgentId,
+      kind: "flight",
+      state: stateFacet,
+    },
+    taxonomy,
+  );
+  const title = item.summary?.trim() || `${item.requesterId} -> ${item.targetAgentId}`;
+  const fingerprint = sha256Short(
+    JSON.stringify([
+      item.state,
+      item.targetAgentId,
+      item.waitingOn ?? null,
+      Boolean(item.error),
+      title.slice(0, 120),
+    ]),
+  );
+  return {
+    id,
+    kind: "flight",
+    title,
+    url: null,
+    repoSlug: item.repoSlug ?? null,
+    facets,
+    fingerprint,
+    updatedAt: item.updatedAt,
+    flightId: item.id,
+    invocationId: item.invocationId,
+    requesterId: item.requesterId,
+    targetAgentId: item.targetAgentId,
+    state: item.state,
+    summary: item.summary ?? null,
+    waitingOn: item.waitingOn ?? null,
+    error: item.error ?? null,
+    sessionId: item.sessionId ?? null,
+    startedAt: item.startedAt ?? null,
+    completedAt: item.completedAt ?? null,
+  };
+}
+
+export type RawConversationForFacets = {
+  id: string;
+  title: string;
+  conversationKind: string;
+  sourceAdapter?: string | null;
+  participants: readonly string[];
+  messageCount: number;
+  lastSpeakerId?: string | null;
+  lastMessageId?: string | null;
+  lastMessagePreview?: string | null;
+  recentMessages?: readonly FacetedConversationMessage[];
+  url?: string | null;
+  repoSlug?: string | null;
+  hostId?: string | null;
+  extraFacets?: readonly string[];
+  updatedAt: number;
+};
+
+export function toFacetedConversation(
+  item: RawConversationForFacets,
+  taxonomy: ScopeTaxonomy = DEFAULT_SCOPE_TAXONOMY,
+): FacetedConversation {
+  const id = `conversation:${item.id}`;
+  const agentParticipant = item.participants.find((p) => p !== "operator" && p !== "user") ?? item.lastSpeakerId ?? null;
+  const facets = deriveFacets(
+    {
+      repoSlug: item.repoSlug,
+      hostId: item.hostId,
+      agentSlug: agentParticipant,
+      kind: "conversation",
+      state: item.messageCount > 0 ? "working" : "idle",
+      extraFacets: item.extraFacets ?? [],
+    },
+    taxonomy,
+  );
+  const sortedParticipants = [...item.participants].sort();
+  const fingerprint = sha256Short(
+    JSON.stringify([
+      item.conversationKind,
+      sortedParticipants,
+      item.lastMessageId ?? null,
+      item.messageCount,
+    ]),
+  );
+  return {
+    id,
+    kind: "conversation",
+    title: item.title,
+    url: item.url ?? null,
+    repoSlug: item.repoSlug ?? null,
+    facets,
+    fingerprint,
+    updatedAt: item.updatedAt,
+    conversationId: item.id,
+    conversationKind: item.conversationKind,
+    sourceAdapter: item.sourceAdapter ?? null,
+    participants: item.participants,
+    messageCount: item.messageCount,
+    lastSpeakerId: item.lastSpeakerId ?? null,
+    lastMessagePreview: item.lastMessagePreview ?? null,
+    recentMessages: item.recentMessages ?? [],
+  };
+}
+
 export function computeBoundaryStateHash(slice: RoleStageLiveSlice): string {
   const entries: Array<[string, string]> = [];
   for (const s of slice.sessions) entries.push([s.id, s.fingerprint]);
+  for (const w of slice.workItems ?? []) entries.push([w.id, w.fingerprint]);
+  for (const f of slice.flights ?? []) entries.push([f.id, f.fingerprint]);
+  for (const c of slice.conversations ?? []) entries.push([c.id, c.fingerprint]);
   for (const pr of slice.prs) entries.push([pr.id, pr.fingerprint]);
   for (const issue of slice.issues) entries.push([issue.id, issue.fingerprint]);
   for (const approval of slice.approvals) entries.push([approval.id, approval.fingerprint]);
@@ -327,6 +565,31 @@ export function sliceLiveByScope(
   const matchedSessions = all.sessions
     .filter((item) => matchScope(parsed.ast, item.facets, taxonomy))
     .sort((a, b) => Number(b.hasBlocker) - Number(a.hasBlocker) || b.updatedAt - a.updatedAt);
+  const workItemPriority = (item: FacetedWorkItem): number => {
+    if (item.waitingOn || item.state === "blocked") return 0;
+    if (item.state === "working" || item.state === "open" || item.state === "in_progress") return 1;
+    if (item.state === "review" || item.state === "waiting") return 2;
+    return 3;
+  };
+  const matchedWorkItems = (all.workItems ?? [])
+    .filter((item) => matchScope(parsed.ast, item.facets, taxonomy))
+    .sort((a, b) => workItemPriority(a) - workItemPriority(b) || b.updatedAt - a.updatedAt);
+
+  const flightPriority = (item: FacetedFlight): number => {
+    if (item.waitingOn || item.state === "waiting") return 0;
+    if (item.error || item.state === "failed") return 1;
+    if (item.state === "running" || item.state === "waking") return 2;
+    if (item.state === "queued") return 3;
+    return 4;
+  };
+  const matchedFlights = (all.flights ?? [])
+    .filter((item) => matchScope(parsed.ast, item.facets, taxonomy))
+    .sort((a, b) => flightPriority(a) - flightPriority(b) || b.updatedAt - a.updatedAt);
+
+  const matchedConversations = (all.conversations ?? [])
+    .filter((item) => matchScope(parsed.ast, item.facets, taxonomy))
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+
   const matchedPrs = all.prs
     .filter((item) => matchScope(parsed.ast, item.facets, taxonomy))
     .sort((a, b) => b.updatedAt - a.updatedAt);
@@ -348,6 +611,9 @@ export function sliceLiveByScope(
 
   const counts = {
     sessions: matchedSessions.length,
+    workItems: matchedWorkItems.length,
+    flights: matchedFlights.length,
+    conversations: matchedConversations.length,
     prs: matchedPrs.length,
     issues: matchedIssues.length,
     approvals: matchedApprovals.length,
@@ -358,6 +624,9 @@ export function sliceLiveByScope(
   const cap = options?.limitPerKind;
   const clip = <T>(arr: readonly T[]): readonly T[] => (cap && arr.length > cap ? arr.slice(0, cap) : arr);
   const sessions = clip(matchedSessions);
+  const workItems = clip(matchedWorkItems);
+  const flights = clip(matchedFlights);
+  const conversations = clip(matchedConversations);
   const prs = clip(matchedPrs);
   const issues = clip(matchedIssues);
   const approvals = clip(matchedApprovals);
@@ -365,6 +634,9 @@ export function sliceLiveByScope(
   const memories = clip(matchedMemories);
   const truncated =
     sessions.length < counts.sessions ||
+    workItems.length < counts.workItems ||
+    flights.length < counts.flights ||
+    conversations.length < counts.conversations ||
     prs.length < counts.prs ||
     issues.length < counts.issues ||
     approvals.length < counts.approvals ||
@@ -373,6 +645,9 @@ export function sliceLiveByScope(
 
   const live: RoleStageLiveSlice = {
     sessions,
+    workItems,
+    flights,
+    conversations,
     prs,
     issues,
     approvals,
@@ -382,7 +657,17 @@ export function sliceLiveByScope(
     truncated,
   };
   const itemFingerprints = new Map<string, string>();
-  for (const item of [...matchedSessions, ...matchedPrs, ...matchedIssues, ...matchedApprovals, ...matchedShows, ...matchedMemories]) {
+  for (const item of [
+    ...matchedSessions,
+    ...matchedWorkItems,
+    ...matchedFlights,
+    ...matchedConversations,
+    ...matchedPrs,
+    ...matchedIssues,
+    ...matchedApprovals,
+    ...matchedShows,
+    ...matchedMemories,
+  ]) {
     itemFingerprints.set(item.id, item.fingerprint);
   }
 
@@ -392,6 +677,9 @@ export function sliceLiveByScope(
     itemFingerprints,
     stateHash: computeBoundaryStateHash({
       sessions: matchedSessions,
+      workItems: matchedWorkItems,
+      flights: matchedFlights,
+      conversations: matchedConversations,
       prs: matchedPrs,
       issues: matchedIssues,
       approvals: matchedApprovals,

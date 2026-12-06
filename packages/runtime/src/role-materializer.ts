@@ -847,6 +847,12 @@ function sourceKeyForItemKind(kind: string): string {
       return "github";
     case "session":
       return "radar";
+    case "work_item":
+      return "workItems";
+    case "flight":
+      return "flights";
+    case "conversation":
+      return "conversations";
     case "approval":
       return "approvals";
     case "show":
@@ -860,7 +866,17 @@ function sourceKeyForItemKind(kind: string): string {
 
 export function buildSnapshotItemMap(live: RoleStageLiveSlice): Record<string, { kind: string; fingerprint: string }> {
   const out: Record<string, { kind: string; fingerprint: string }> = {};
-  for (const item of [...live.sessions, ...live.prs, ...live.issues, ...live.approvals, ...live.shows, ...live.memories]) {
+  for (const item of [
+    ...live.sessions,
+    ...(live.workItems ?? []),
+    ...(live.flights ?? []),
+    ...(live.conversations ?? []),
+    ...live.prs,
+    ...live.issues,
+    ...live.approvals,
+    ...live.shows,
+    ...live.memories,
+  ]) {
     out[item.id] = { kind: item.kind, fingerprint: item.fingerprint };
   }
   return out;
@@ -945,7 +961,7 @@ export type RoleMaterializerOptions = {
 };
 
 export class RoleMaterializer {
-  private readonly store: SqliteMaterializationStore;
+  readonly store: SqliteMaterializationStore;
   private readonly taxonomy: ScopeTaxonomy;
   private readonly now: () => number;
   private readonly inFlight = new Map<string, Promise<RoleMaterializationRecord | null>>();
