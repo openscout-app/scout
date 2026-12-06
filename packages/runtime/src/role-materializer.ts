@@ -961,7 +961,7 @@ export type RoleMaterializerOptions = {
 };
 
 export class RoleMaterializer {
-  private readonly store: SqliteMaterializationStore;
+  readonly store: SqliteMaterializationStore;
   private readonly taxonomy: ScopeTaxonomy;
   private readonly now: () => number;
   private readonly inFlight = new Map<string, Promise<RoleMaterializationRecord | null>>();

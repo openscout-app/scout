@@ -611,6 +611,175 @@ export function createBrokerRoleStageRoutes(deps: RoleStageRoutesDeps = {}) {
       };
     },
 
+    /**
+     * Agent wake packet: returns the role's mission, scope compass, prior clues
+     * left in `workingState`, pinned SQL directives, and previous published
+     * payload so a non-deterministic agent can pick its own strategy without
+     * starting from scratch.
+     */
+    async wakeRole(slug: string, url: URL): Promise<RoleStageRouteResult> {
+      const workspaceId = url.searchParams.get("workspaceId")?.trim() || "default";
+      const contextDir = url.searchParams.get("cwd")?.trim() || undefined;
+      const loadedTax = loadScopeTaxonomy({ env });
+      const roleStore = getRoleStore();
+      const role = await roleStore.activateRole(slug, workspaceId, { taxonomy: loadedTax.taxonomy, contextDir });
+      if (!role) {
+        return { status: 404, body: { error: "role_not_found", slug } };
+      }
+      const materializer = getMaterializer();
+      const latest = await materializer.store.getLatest(role.slug, role.workspaceId);
+      const working = materializer.store.getWorkingState(role.slug, role.workspaceId);
+      const memStore = getMemStore();
+      const roleScope = `role:${role.slug}`;
+      const pinnedMemories = memStore
+        .listAllActive({ workspaceId: role.workspaceId })
+        .filter((m) => m.scope === roleScope || m.pinned)
+        .slice(0, 30)
+        .map((m) => ({
+          id: m.id,
+          scope: m.scope,
+          title: m.title,
+          body: m.body,
+          facets: m.facets,
+          pinned: m.pinned,
+          updatedAt: m.updatedAt,
+        }));
+
+      const cluesForNextWake = Array.isArray((working.state as Record<string, unknown>)?.cluesForNextWake)
+        ? ((working.state as Record<string, unknown>).cluesForNextWake as string[])
+        : [];
+      const lastCheckedAt =
+        typeof (working.state as Record<string, unknown>)?.lastCheckedAt === "number"
+          ? ((working.state as Record<string, unknown>).lastCheckedAt as number)
+          : latest?.materializedAt ?? null;
+
+      return {
+        status: 200,
+        body: {
+          schema: "scout.role-wake/v1",
+          role: {
+            slug: role.slug,
+            title: role.title,
+            summary: role.summary ?? null,
+            scope: role.scope,
+            origin: role.origin ?? "local",
+            originPath: role.originPath ?? role.folderPath,
+            hasView: role.hasView === true,
+          },
+          mission: role.instructions,
+          lastCheckedAt,
+          publishedGeneration: latest?.generation ?? 0,
+          previousClues: cluesForNextWake,
+          workingState: working.state,
+          workingStateRevision: working.revision,
+          previousPayload: latest?.payload ?? null,
+          pinnedDirectives: pinnedMemories,
+        },
+      };
+    },
+
+    /**
+     * Direct agent publication endpoint for Dynamic Studio Pages / non-deterministic
+     * wakes: publishes any agent-composed payload + persists clues/workingState with
+     * monotonic generation fencing and automatic `prevDiagram` preservation for Arc diffs.
+     */
+    async publishRole(
+      slug: string,
+      body: {
+        workspaceId?: string;
+        cwd?: string;
+        payload?: Record<string, unknown>;
+        workingState?: Record<string, unknown>;
+        cluesForNextWake?: string[];
+        citedRefs?: Array<{ kind: string; id: string; fingerprint: string }>;
+        mode?: "agent" | "hybrid" | "script";
+      },
+    ): Promise<RoleStageRouteResult> {
+      const workspaceId = body.workspaceId?.trim() || "default";
+      const contextDir = body.cwd?.trim() || undefined;
+      if (!body.payload || typeof body.payload !== "object" || Array.isArray(body.payload)) {
+        return { status: 400, body: { error: "invalid_payload", message: "An object `payload` is required." } };
+      }
+
+      const loadedTax = loadScopeTaxonomy({ env });
+      const roleStore = getRoleStore();
+      const role = await roleStore.activateRole(slug, workspaceId, { taxonomy: loadedTax.taxonomy, contextDir });
+      if (!role) {
+        return { status: 404, body: { error: "role_not_found", slug } };
+      }
+
+      const materializer = getMaterializer();
+      const prior = await materializer.store.getLatest(role.slug, role.workspaceId);
+      const priorWorking = materializer.store.getWorkingState(role.slug, role.workspaceId);
+      const { allLive, collected } = await gatherAllLive(role.workspaceId, loadedTax.taxonomy);
+      const sliced = sliceLiveByScope(role.scope, allLive, { roleSlug: role.slug, taxonomy: loadedTax.taxonomy });
+
+      // Automatically carry forward the previous Arc diagram into `prevDiagram` when the caller omits it
+      const nextPayload: Record<string, unknown> = { ...body.payload };
+      if (nextPayload.diagram && nextPayload.prevDiagram === undefined && prior?.payload && typeof prior.payload === "object") {
+        const priorDiagram = (prior.payload as Record<string, unknown>).diagram;
+        if (priorDiagram) nextPayload.prevDiagram = priorDiagram;
+      }
+
+      const ts = now();
+      const snapshotItems: Record<string, { kind: string; fingerprint: string }> = {};
+      for (const [id, fp] of sliced.itemFingerprints.entries()) {
+        snapshotItems[id] = { kind: id.split(":")[0] || "item", fingerprint: fp };
+      }
+
+      const nextWorking: Record<string, unknown> = {
+        ...priorWorking.state,
+        ...(body.workingState && typeof body.workingState === "object" ? body.workingState : {}),
+        lastCheckedAt: ts,
+        ...(Array.isArray(body.cluesForNextWake) ? { cluesForNextWake: body.cluesForNextWake } : {}),
+      };
+
+      const published = materializer.store.publishFenced({
+        expectedPriorGeneration: prior?.generation ?? 0,
+        record: {
+          workspaceId: role.workspaceId,
+          ownerId: role.ownerId,
+          roleSlug: role.slug,
+          scopeExpr: role.scope,
+          stateHash: sliced.stateHash,
+          definitionDigest: role.definitionDigest ?? null,
+          mode: body.mode ?? "agent",
+          payload: nextPayload,
+          citedRefs: Array.isArray(body.citedRefs) ? body.citedRefs : [],
+          snapshotItemIds: Array.from(sliced.itemFingerprints.keys()),
+          snapshotItems,
+          sourceCollected: collected,
+          artifactPath: null,
+          durationMs: 0,
+          materializedAt: ts,
+        },
+        workingStateUpdate: {
+          expectedRevision: priorWorking.revision,
+          nextState: nextWorking,
+          updatedAt: ts,
+        },
+      });
+      if (!published.ok) {
+        return { status: 409, body: { error: published.code } };
+      }
+
+      const stage = await materializer.buildStageRead({
+        role,
+        allLive,
+        collected,
+        taxonomy: loadedTax.taxonomy,
+      });
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          generation: published.record.generation,
+          publishedAt: ts,
+          stage,
+        },
+      };
+    },
+
     async markRoleSeen(
       slug: string,
       body: {

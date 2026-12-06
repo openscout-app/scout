@@ -3064,6 +3064,43 @@ export function createBrokerHttpRouter(
     return;
   }
 
+  const roleWakeMatch = method === "GET"
+    ? url.pathname.match(/^\/v1\/roles\/([^/]+)\/wake$/)
+    : null;
+  if (roleWakeMatch) {
+    if (!isStrictLocalRoleRequest) {
+      json(response, 403, { error: "forbidden" });
+      return;
+    }
+    const slug = decodeURIComponent(roleWakeMatch[1]!);
+    const result = await roleStageRoutes.wakeRole(slug, url);
+    json(response, result.status, result.body);
+    return;
+  }
+
+  const rolePublishMatch = method === "POST"
+    ? url.pathname.match(/^\/v1\/roles\/([^/]+)\/publish$/)
+    : null;
+  if (rolePublishMatch) {
+    if (!isStrictLocalRoleRequest || request.headers?.origin) {
+      json(response, 403, { error: "forbidden" });
+      return;
+    }
+    const slug = decodeURIComponent(rolePublishMatch[1]!);
+    const body = await readRequestBody<{
+      workspaceId?: string;
+      cwd?: string;
+      payload?: Record<string, unknown>;
+      workingState?: Record<string, unknown>;
+      cluesForNextWake?: string[];
+      citedRefs?: Array<{ kind: string; id: string; fingerprint: string }>;
+      mode?: "agent" | "hybrid" | "script";
+    }>(request).catch(() => ({}));
+    const result = await roleStageRoutes.publishRole(slug, body);
+    json(response, result.status, result.body);
+    return;
+  }
+
   // ── Assigned roles + mission log (broker-canonical writer) ──
   if (method === "GET" && url.pathname === "/v1/roles/catalog") {
     json(response, 200, brokerRolesCatalog());

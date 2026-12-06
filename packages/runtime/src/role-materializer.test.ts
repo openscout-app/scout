@@ -587,6 +587,26 @@ describe("Eve role store + isolated RoleMaterializer", () => {
       expect((unpinRes.body as { entry: { pinned: boolean } }).entry.pinned).toBe(false);
       const forgetRes = await routes.mutateRoleMemory("pm-overview", { action: "forget", id: unpinnedId });
       expect(forgetRes.status).toBe(200);
+
+      // Direct non-deterministic wake + publish cycle with automatic prevDiagram carry-forward and clue persistence
+      const pub1 = await routes.publishRole("pm-overview", {
+        payload: { thesis: "Pass 1", diagram: { id: "d1", nodes: { a: { x: 0, y: 0, size: "m" } } } },
+        cluesForNextWake: ["Check Swift test pass", "Skip historical backlog"],
+      });
+      expect(pub1.status).toBe(200);
+      const wake1 = await routes.wakeRole("pm-overview", new URL("http://local/v1/roles/pm-overview/wake"));
+      expect(wake1.status).toBe(200);
+      const wakeBody = wake1.body as { previousClues: string[]; previousPayload: { thesis: string } };
+      expect(wakeBody.previousClues).toEqual(["Check Swift test pass", "Skip historical backlog"]);
+      expect(wakeBody.previousPayload.thesis).toBe("Pass 1");
+
+      const pub2 = await routes.publishRole("pm-overview", {
+        payload: { thesis: "Pass 2", diagram: { id: "d2", nodes: { a: { x: 0, y: 0, size: "m" }, b: { x: 200, y: 0, size: "m" } } } },
+        cluesForNextWake: ["Verify merge"],
+      });
+      expect(pub2.status).toBe(200);
+      const pub2Stage = (pub2.body as { stage: { materialized: { data: { prevDiagram?: { id: string } } } } }).stage;
+      expect(pub2Stage.materialized.data.prevDiagram?.id).toBe("d1");
     } finally {
       routes.close();
       ghMirror.close();
