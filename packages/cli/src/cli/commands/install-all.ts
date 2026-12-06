@@ -9,8 +9,9 @@
  * installers the later steps run; the runtime next, so the app it relaunches
  * reaches the new runtime; then the app and the web app.
  *
- * `scout update` runs the same steps without the app: the apps are installed
- * and updated with `scout app`.
+ * `scout update` runs only the npm steps, the package and the runtime service
+ * from it: the apps are installed with `scout app`, the web app with
+ * `scout web install`.
  *
  * Every step after the package runs from the newly installed package, never
  * from the CLI that started the install. An old CLI must not configure a newer
@@ -91,6 +92,8 @@ export type InstallAllOptions = {
    * apps are installed and updated with `scout app`.
    */
   app?: boolean;
+  /** Whether the full web app is one of the parts. `scout update` leaves it out. */
+  web?: boolean;
 };
 
 export type InstallAllRunResult = {
@@ -658,7 +661,9 @@ export async function runInstallAll(
 ): Promise<InstallAllResult> {
   const deps = resolveDependencies(dependencies);
   const includeApp = options.app !== false;
-  const later = (["runtime", "app", "web"] as const).filter((part) => includeApp || part !== "app");
+  const includeWeb = options.web !== false;
+  const later = (["runtime", "app", "web"] as const)
+    .filter((part) => (includeApp || part !== "app") && (includeWeb || part !== "web"));
   const layout = bunGlobalLayout(deps.env, deps.home);
   context.stderr(options.version ? `Fetching release ${options.version}…` : "Fetching the latest Scout release…");
   const target = await deps.resolveTarget(options.version);
@@ -686,13 +691,13 @@ export async function runInstallAll(
       message: service ? `the runtime service runs from ${serviceOwner(service)}` : "no runtime service; `scout setup` creates it",
     });
     if (includeApp) parts.push({ part: "app", status: "would-change", before: null, after: null, message: why });
-    parts.push({ part: "web", status: "would-change", before: null, after: null, message: why });
+    if (includeWeb) parts.push({ part: "web", status: "would-change", before: null, after: null, message: why });
   } else {
     const runtime = installRuntime(deps, layout, target, options.force || cli.before !== target, options, context);
     parts.push(runtime.result);
     backup = runtime.backup;
     if (includeApp) parts.push(installApp(deps, layout, target, options, context));
-    parts.push(installWeb(deps, layout, target, options, context));
+    if (includeWeb) parts.push(installWeb(deps, layout, target, options, context));
   }
 
   const result: InstallAllResult = { action: "install-all", target, force: options.force, check: options.check, parts, backup };

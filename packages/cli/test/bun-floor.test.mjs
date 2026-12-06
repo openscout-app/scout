@@ -42,7 +42,7 @@ test("bundled pairing declares the shared Bun floor", () => {
   assert.equal(manifest.engines.bun, `>=${MINIMUM_BUN_VERSION}`);
 });
 
-test("remote update and knowledge child entries enforce first, before argument or state access", () => {
+test("the knowledge child entry enforces first, before argument or state access", () => {
   const directory = mkdtempSync(join(tmpdir(), "scout-child-floor-"));
   try {
     const preload = join(directory, "old-bun.cjs");
@@ -50,7 +50,7 @@ test("remote update and knowledge child entries enforce first, before argument o
     const env = childEnv();
     env.HOME = directory;
     env.BUN_RUNTIME_TRANSPILER_CACHE_PATH = "0";
-    for (const entry of ["packages/cli/src/update-helper.ts", "packages/runtime/src/knowledge-index-child.ts"]) {
+    for (const entry of ["packages/runtime/src/knowledge-index-child.ts"]) {
       const path = new URL(entry, root);
       assert.match(readFileSync(path, "utf8").match(/^import .+;$/m)?.[0] ?? "", /^import "\.\/bun-bootstrap\.ts";$/);
       const result = spawnSync("bun", ["--preload", preload, path.pathname, "malformed-json"], { env, encoding: "utf8", timeout: 5_000 });

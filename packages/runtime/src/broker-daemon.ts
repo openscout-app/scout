@@ -91,6 +91,8 @@ import { randomUUID } from "node:crypto";
 import { BrokerCommandAdmission, BrokerStorageMonitor } from "./broker-storage-pressure.js";
 import { BrokerHealthResponder, brokerHealthSocketPath } from "./broker-health-responder.js";
 import { BrokerStorageMaintenance } from "./broker-storage-maintenance.js";
+import { rotateLogsInDirectory } from "./log-rotation.js";
+import { applyScoutStorageHygiene } from "./macos-storage-hygiene.js";
 import { ControlPlaneHistoryReader, historicalRecordKey } from "./control-plane-history-store.js";
 import { constrainHistoryRotationBatch, selectHistoryRotationBatch } from "./history-rotation-batch.js";
 import { publishHistoryRotationPages } from "./history-rotation-publication.js";
@@ -2399,6 +2401,16 @@ const storageMaintenance = new BrokerStorageMaintenance({
     if (!boundary.ok) throw new Error(`Journal compaction deferred: ${boundary.reason}`);
     const report = await journal.compactIfNeeded({ signal, historicalCleanupApplied: true, historicalCleanupBoundary });
     if (report.state === "budget") console.warn(`[openscout-runtime] journal compaction retained source: ${report.reason}`);
+    signal.throwIfAborted();
+    sharedControlPlaneStore?.reclaimFreelistIfOpen({ maxPages: 512 });
+    signal.throwIfAborted();
+    try {
+      const supportPaths = resolveOpenScoutSupportPaths();
+      rotateLogsInDirectory(join(supportPaths.logsDirectory, "web"), { copyTruncate: true });
+      rotateLogsInDirectory(join(supportPaths.logsDirectory, "scoutbot"), { copyTruncate: true });
+    } catch (error) {
+      console.warn("[openscout-runtime] log rotation skipped:", error);
+    }
   },
   onError: error => console.error("[openscout-runtime] storage maintenance deferred; working records retained:", error),
 });
@@ -4678,6 +4690,8 @@ function scheduleOwnedWorktreeRetirement(sessionId: string): void {
   attempt(2);
 }
 
+let roleStageController: { startBackgroundLoop: (intervalMs?: number, workspaceId?: string) => void; close: () => void } | null = null;
+
 const routeRequest = createBrokerHttpRouter({
   workLifecycles,
   boards,
@@ -4685,6 +4699,7 @@ const routeRequest = createBrokerHttpRouter({
   derivedRecords,
   tasks: taskService,
   shows: { store: showStore, snapshot: () => runtime.snapshot() },
+  onRoleStageController: (controller) => { roleStageController = controller; },
   verifyTurnCredential: verifyTurnCredentialHere,
   searchSessionKnowledge: searchLocalSessionKnowledge,
   posts: { store: postStore, shows: showStore, snapshot: () => runtime.snapshot(), authorName: postAuthorName },
@@ -5390,7 +5405,12 @@ function recoverStartupWork(): void {
     .catch((error) => {
       console.error("[openscout-runtime] initial registry retention sweep failed:", error);
     })
-    .then(() => { if (!shuttingDown) storageMaintenance.start(); });
+    .then(() => {
+      if (!shuttingDown) {
+        storageMaintenance.start();
+        void applyScoutStorageHygiene(resolveOpenScoutSupportPaths());
+      }
+    });
   sweepAndCompactMeshNodes();
   relayAgentReaper.sweep("startup").catch((error) => {
     console.error("[openscout-runtime] startup relay-agent sweep failed:", error);
@@ -5440,6 +5460,7 @@ function startBrokerCoordination(): void {
   registerActiveScoutBrokerService(brokerService);
   peerDelivery.start();
   routineRunner.start();
+  roleStageController?.startBackgroundLoop(30_000);
   worktreeRetirement.start();
   setTimeout(recoverStartupWork, 0).unref();
 
@@ -5542,6 +5563,7 @@ async function shutdownBroker(exitCode = 0): Promise<void> {
   shuttingDown = true;
   clearTimeout(projectionRetryTimer);
   routineRunner.stop();
+  roleStageController?.close();
   worktreeRetirement.stop();
   for (const timer of ownedWorktreeRetirementTimers.values()) clearTimeout(timer);
   ownedWorktreeRetirementTimers.clear();

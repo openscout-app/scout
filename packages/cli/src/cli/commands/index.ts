@@ -71,6 +71,7 @@ export type ScoutCommandName =
   | "observers"
   | "pair"
   | "ps"
+  | "prompt"
   | "providers"
   | "restart"
   | "role"
@@ -79,6 +80,7 @@ export type ScoutCommandName =
   | "where"
   | "locate"
   | "search"
+  | "scope"
   | "send"
   | "session"
   | "server"
@@ -87,6 +89,7 @@ export type ScoutCommandName =
   | "voice"
   | "statusline"
   | "tail"
+  | "traces"
   | "tell"
   | "tui"
   | "up"
@@ -221,6 +224,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./pair.ts")).runPairCommand;
     case "ps":
       return (await import("./ps.ts")).runPsCommand;
+    case "prompt":
+      return (await import("./prompt.ts")).runPromptCommand;
     case "providers":
       return (await import("./providers.ts")).runProvidersCommand;
     case "restart":
@@ -236,6 +241,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./locate.ts")).runLocateCommand;
     case "search":
       return (await import("./search.ts")).runSearchCommand;
+    case "scope":
+      return (await import("./scope.ts")).runScopeCommand;
     case "session":
       return (await import("./session.ts")).runSessionCommand;
     case "server":
@@ -254,6 +261,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./auth.ts")).runAuthCommand;
     case "tail":
       return (await import("./tail.ts")).runTailCommand;
+    case "traces":
+      return (await import("./traces.ts")).runTracesCommand;
     case "tui":
       return (await import("./tui.ts")).runTuiCommand;
     case "up":

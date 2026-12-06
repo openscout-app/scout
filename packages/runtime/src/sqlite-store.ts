@@ -5657,4 +5657,57 @@ export class SQLiteControlPlaneStore {
     this.pendingEvents.push(event);
     this.schedulePendingEventFlush();
   }
+
+  storageStats(): {
+    pageSize: number;
+    pageCount: number;
+    freelistCount: number;
+    autoVacuum: number;
+    totalBytes: number;
+    freelistBytes: number;
+  } {
+    const pageSize = Number((this.db.query("PRAGMA page_size").get() as { page_size?: number } | null)?.page_size ?? 4096);
+    const pageCount = Number((this.db.query("PRAGMA page_count").get() as { page_count?: number } | null)?.page_count ?? 0);
+    const freelistCount = Number((this.db.query("PRAGMA freelist_count").get() as { freelist_count?: number } | null)?.freelist_count ?? 0);
+    const autoVacuum = Number((this.db.query("PRAGMA auto_vacuum").get() as { auto_vacuum?: number } | null)?.auto_vacuum ?? 0);
+    return {
+      pageSize,
+      pageCount,
+      freelistCount,
+      autoVacuum,
+      totalBytes: pageSize * pageCount,
+      freelistBytes: pageSize * freelistCount,
+    };
+  }
+
+  /**
+   * Return freed SQLite pages to the OS in bounded increments without blocking
+   * broker traffic. Only runs incremental_vacuum when auto_vacuum=INCREMENTAL (2).
+   */
+  reclaimFreelist(options: { maxPages?: number; checkpointWal?: boolean } = {}): {
+    autoVacuum: number;
+    freelistBefore: number;
+    freelistAfter: number;
+    reclaimedPages: number;
+    walCheckpointed: boolean;
+  } {
+    const maxPages = Math.max(1, Math.floor(options.maxPages ?? 512));
+    const before = this.storageStats();
+    let walCheckpointed = false;
+    if (before.autoVacuum === 2 && before.freelistCount > 0) {
+      this.db.exec(`PRAGMA incremental_vacuum(${maxPages});`);
+      if (options.checkpointWal !== false) {
+        this.db.exec("PRAGMA wal_checkpoint(PASSIVE);");
+        walCheckpointed = true;
+      }
+    }
+    const after = this.storageStats();
+    return {
+      autoVacuum: after.autoVacuum,
+      freelistBefore: before.freelistCount,
+      freelistAfter: after.freelistCount,
+      reclaimedPages: Math.max(0, before.freelistCount - after.freelistCount),
+      walCheckpointed,
+    };
+  }
 }

@@ -172,3 +172,15 @@ test("relay bridge accepts live XXhfs and IKhfs handshakes and refuses classical
   const closeFrames = classicalFrames.filter((m) => m.event === "close");
   expect(closeFrames.map((m) => m.code)).toEqual([4008]);
 });
+
+test("the relay reads a post-quantum phone's advertised pattern, not the size of its first message", () => {
+  const first = (bytes: number, pattern?: string) =>
+    JSON.stringify({ phase: "handshake", payload: btoa("x".repeat(bytes)), ...(pattern ? { pattern } : {}) });
+  // An XXhfs first message carries the 1184-byte ML-KEM-768 key.
+  expect(detectHandshakePattern(first(1216, "XXhfs"))).toBe("XXhfs");
+  expect(detectHandshakePattern(first(1300, "IKhfs"))).toBe("IKhfs");
+  // Without an advertised pattern the size still decides.
+  expect(detectHandshakePattern(first(32))).toBe("XX");
+  expect(detectHandshakePattern(first(96))).toBe("IK");
+  expect(detectHandshakePattern(JSON.stringify({ phase: "transport", payload: "AA==" }))).toBeNull();
+});

@@ -416,7 +416,8 @@ function codexAppServerExitMessage(input: {
     + (input.signal ? ` (${input.signal})` : "");
 }
 
-function normalizeCodexModelValue(value: string | null | undefined): string | null {
+/** Codex model shorthand (`astra`, `6`, `5.6`, `5.5`) to the full model id. */
+export function normalizeCodexModelValue(value: string | null | undefined): string | null {
   const trimmed = value?.trim();
   if (!trimmed) {
     return null;

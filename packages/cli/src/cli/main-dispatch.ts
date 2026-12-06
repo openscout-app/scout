@@ -55,6 +55,9 @@ async function main() {
     return;
   }
 
+  // `scout -p "…"` is `scout prompt "…"`, as in `claude -p`.
+  if (command === "-p" || command === "--print") command = "prompt";
+
   if (command === "relay") {
     command = commandArgs[0] ?? null;
     commandArgs = commandArgs.slice(1);

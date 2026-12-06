@@ -5,6 +5,7 @@ import { claudeAdapter } from "./lifecycle/adapters/claude.js";
 import { antigravityAdapter } from "./lifecycle/adapters/antigravity.js";
 import type { LifecyclePoint } from "./lifecycle/types.js";
 import { homedir } from "node:os";
+import { basename } from "node:path";
 import { SkillLookupError } from "./skills.js";
 import { skillAsk, skillRunSchema, skillRunResult, targetSkills } from "./broker-skills.js";
 import { HostLaunchDeferred } from "./host-launch-admission.js";
@@ -35,6 +36,7 @@ import { ASSISTANT_CLAIM_HEADER } from "./broker-assistant-claims.js";
 import { handleAttachmentRoute, executeHostAttachmentRead, ATTACHMENT_READ_PATH, type AttachmentHttpDeps } from "./broker-attachments-http.js";
 import { createSessionMaterialsRead } from "./broker-session-materials-read.js";
 import { createSessionBriefRead, createSessionRadarRead, type SessionBriefReadDeps } from "./broker-session-brief-read.js";
+import { createBrokerRoleStageRoutes } from "./broker-role-stage-routes.js";
 import { readObservedSessions, type ObservedSessionReadDeps } from "./broker-observed-sessions-read.js";
 import { productionHandoffReadiness } from "./supervision-handoff/contracts.js";
 import { MeshFeedback, MeshFeedbackError } from "./mesh-feedback.js";
@@ -306,6 +308,7 @@ export type BrokerHttpRouterDeps = {
   /** Test/embedding seam; default uses only the bounded public scoutd repo capability. */
   readRepoDiff?: RepoDiffRead;
   shows?: ShowHttpDeps;
+  onRoleStageController?: (controller: { startBackgroundLoop: (intervalMs?: number, workspaceId?: string) => void; close: () => void }) => void;
   posts?: PostHttpDeps;
   /** Checks a turn credential this runtime issued, including that its flight is still live. */
   verifyTurnCredential?: (credential: unknown) => TurnCredentialClaims;
@@ -724,6 +727,57 @@ export function createBrokerHttpRouter(
   };
   const readSessionBrief = createSessionBriefRead(sessionBriefDeps);
   const readSessionRadar = createSessionRadarRead(sessionBriefDeps);
+  const roleStageRoutes = createBrokerRoleStageRoutes({
+    readRadar: async () => {
+      const res = await readSessionRadar(new URL("http://local/v1/observed-sessions/radar?limit=100"));
+      return res.status === 200 ? (res.body as import("@openscout/protocol").ObservedSessionRadar) : null;
+    },
+    readApprovals: async () => {
+      const snap = runtime.snapshot() as RuntimeSnapshot;
+      const records = Object.values(snap.collaborationRecords ?? {});
+      const out: import("./scope-facets.js").RawApprovalForFacets[] = [];
+      for (const record of records) {
+        if (record.kind !== "question" || record.state !== "open") continue;
+        const meta = (record.metadata ?? {}) as Record<string, unknown>;
+        const perm = (meta.permissionRequest ?? null) as Record<string, unknown> | null;
+        const projectRoot = typeof perm?.projectRoot === "string" && perm.projectRoot.trim() ? perm.projectRoot.trim() : null;
+        const verdict = (meta.permissionVerdict ?? null) as Record<string, unknown> | null;
+        const risk = verdict?.risk === "one_way" || verdict?.risk === "two_way" ? verdict.risk : null;
+        out.push({
+          id: record.id,
+          title: record.title || "Approval request",
+          agentId: record.askedById ?? record.createdById ?? null,
+          conversationId: record.conversationId ?? null,
+          repoSlug: projectRoot ? basename(projectRoot) : null,
+          status: record.state,
+          risk,
+          summary: record.summary ?? null,
+          hostId: nodeId,
+          updatedAt: record.updatedAt ?? record.createdAt,
+        });
+      }
+      return out;
+    },
+    ...(deps.shows?.store ? {
+      readShows: async () => {
+        const shows = await deps.shows!.store!.listAll();
+        return shows.map((show) => ({
+          id: show.id,
+          title: show.title || show.sourcePath || show.id,
+          agentId: show.agentId ?? null,
+          repoSlug: show.projectRoot ? basename(show.projectRoot) : null,
+          hostId: show.nodeId || nodeId,
+          paths: show.sourcePath ? [show.sourcePath] : [],
+          mediaType: show.mediaType ?? null,
+          caption: show.caption ?? null,
+          packetId: show.packetId ?? null,
+          sha256: show.sha256 ?? null,
+          createdAt: show.createdAt,
+        }));
+      },
+    } : {}),
+  });
+  deps.onRoleStageController?.(roleStageRoutes);
 
   const currentAttributionSnapshot = () => deps.attributionSnapshot?.() ?? runtime.snapshot() as RuntimeSnapshot;
   const routeRequest = async function(request: RuntimeHttpRequestLike, response: RuntimeHttpResponseLike): Promise<void> {
@@ -2693,6 +2747,73 @@ export function createBrokerHttpRouter(
       limit: parseLimit(url),
       recordId: url.searchParams.get("recordId") ?? undefined,
     }));
+    return;
+  }
+
+  // ── Scoped Eve roles & materialized views (local-only in v1) ──
+  const isStrictLocalRoleRequest =
+    request.transportContext?.transport !== "remote" &&
+    !request.transportContext?.guest &&
+    !request.transportContext?.peer &&
+    !request.transportContext?.scoped &&
+    !request.headers?.["x-openscout-forwarded-node-id"];
+
+  if (method === "GET" && url.pathname === "/v1/scopes/match") {
+    if (!isStrictLocalRoleRequest) {
+      json(response, 403, { error: "forbidden" });
+      return;
+    }
+    const result = await roleStageRoutes.matchScopeQuery(url);
+    json(response, result.status, result.body);
+    return;
+  }
+
+  const roleStageMatch = method === "GET"
+    ? url.pathname.match(/^\/v1\/roles\/([^/]+)\/stage$/)
+    : null;
+  if (roleStageMatch) {
+    if (!isStrictLocalRoleRequest) {
+      json(response, 403, { error: "forbidden" });
+      return;
+    }
+    const slug = decodeURIComponent(roleStageMatch[1]!);
+    const result = await roleStageRoutes.getRoleStage(slug, url);
+    json(response, result.status, result.body);
+    return;
+  }
+
+  const roleMaterializeMatch = method === "POST"
+    ? url.pathname.match(/^\/v1\/roles\/([^/]+)\/materialize$/)
+    : null;
+  if (roleMaterializeMatch) {
+    if (!isStrictLocalRoleRequest || request.headers?.origin) {
+      json(response, 403, { error: "forbidden" });
+      return;
+    }
+    const slug = decodeURIComponent(roleMaterializeMatch[1]!);
+    const body = await readRequestBody<{ force?: boolean; workspaceId?: string; viewerId?: string }>(request).catch(() => ({}));
+    const result = await roleStageRoutes.materializeRole(slug, body);
+    json(response, result.status, result.body);
+    return;
+  }
+
+  const roleSeenMatch = method === "POST"
+    ? url.pathname.match(/^\/v1\/roles\/([^/]+)\/seen$/)
+    : null;
+  if (roleSeenMatch) {
+    if (!isStrictLocalRoleRequest || request.headers?.origin) {
+      json(response, 403, { error: "forbidden" });
+      return;
+    }
+    const slug = decodeURIComponent(roleSeenMatch[1]!);
+    const body = await readRequestBody<{
+      workspaceId?: string;
+      viewerId?: string;
+      generation?: number;
+      seenItems?: Record<string, { kind: string; fingerprint: string }>;
+    }>(request).catch(() => ({}));
+    const result = await roleStageRoutes.markRoleSeen(slug, body);
+    json(response, result.status, result.body);
     return;
   }
 

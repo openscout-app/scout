@@ -607,6 +607,38 @@
           "reason": "opt-in test starts only its scrubbed owned test child and reads disk capacity"
         }
       ]
+    },
+    {
+      "id": "scout-update-this-machine-only",
+      "sourceHead": "ee023bff665dddfa39e9112124bdeaffb3280e03",
+      "reason": "Remove named-machine scout update; its remote installer and that test are deleted.",
+      "fromCount": 149,
+      "toCount": 148,
+      "retired": [
+        {
+          "path": "packages/cli/src/cli/machine-update-remote.test.ts",
+          "symbol": "spawnSync",
+          "policySha256": "5201db2d7ec2575a5c892feca16d07bd3c8d32aed2a97bcffee851fcca347f1c",
+          "reason": "Remove named-machine scout update; its remote installer and that test are deleted."
+        }
+      ],
+      "added": []
+    },
+    {
+      "id": "scout-prompt-one-shot",
+      "sourceHead": "0e221b4b03b977242e8bc34c5bc9bb8728f7b398",
+      "reason": "Add scout -p: one bounded async claude -p / codex exec child per prompt, in its own process group with a deadline and cancellation.",
+      "fromCount": 148,
+      "toCount": 149,
+      "retired": [],
+      "added": [
+        {
+          "path": "packages/runtime/src/one-shot-prompt.ts",
+          "symbol": "node:child_process",
+          "policySha256": "cdbfb0a7bf05e85f138dbd46d5ebdc92c4802a0fd84d50712713b58dea8c25ea",
+          "reason": "Add scout -p: one bounded async claude -p / codex exec child per prompt, in its own process group with a deadline and cancellation."
+        }
+      ]
     }
   ]
 }
