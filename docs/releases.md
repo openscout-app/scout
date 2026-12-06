@@ -145,6 +145,58 @@ node scripts/release-notes.mjs <version>
 `scripts/release-notes.test.mjs` fails when a section from 0.5.1 on has no
 headline bullet.
 
+## 0.7.2 post-quantum and crisp CLI
+
+Scout 0.7.2 makes hybrid post-quantum encryption the default on every channel,
+tightens the CLI into a scriptable contract (`scout doctor`, `scout version --json`,
+`scout update`, `scout desktop`, and `scout -p`), and hardens core runtime task,
+work-update, retry, and flight-wait paths. Install with
+`bun add -g @openscout/scout`.
+
+### What's changed
+
+* Make every Scout channel post-quantum by default and tighten the CLI
+* Add one-shot prompts with scout -p using safe defaults
+* Tighten doctor, version, and update exit codes and promote scout desktop
+* Scope exact-session task refs and make work updates atomic under the writer
+* Bound inline ask waits, follow peer flight handoffs, and fix cardless retries
+* Add log rotation, SQLite vacuum, and composable scoped role stages
+
+### Post-quantum mesh and pairing
+
+- Hybrid post-quantum encryption is now enabled on every Scout channel by
+  default, including XXhfs phone pairing over the relay.
+- Hardened post-quantum mesh upgrades, push-secret cleanup, and iroh parity,
+  with one canonical mesh identity home per host.
+
+### CLI and desktop lifecycle
+
+- Added `scout -p "..."` for one-shot prompts with safe defaults (`--harness`,
+  `-m`, and `--read`).
+- `scout update` now updates only the local npm package with scriptable
+  `--check` exit codes (`0` current, `10` update available, `1` failed) and
+  honest `held` status for checkout-owned installs.
+- Promoted `scout desktop` for desktop app lifecycle while keeping `scout app`
+  as a deprecated alias printing its warning to `stderr`.
+- `scout doctor` now exits `0` when ready, `1` when impaired, and `2` when
+  inconclusive, surfaces remedies in default output, and checks store alignment.
+- Unified `scout --version`, `-v`, `-V`, and `scout version --json` behind one
+  build-identity source.
+
+### Runtime reliability and scopes
+
+- Exact-session task refs stay scoped to their own session, harness, and host
+  instead of broadening across all work owned by the same durable agent.
+- Added runtime-owned atomic `POST /v1/work/update` with revision checks and
+  task-owned lifecycle fences.
+- Retrying failed cardless tasks with explicit completion now provisions and
+  pins a fresh local endpoint instead of failing admission.
+- Bounded inline ask waits (`30s` default, `90s` max) across CLI and MCP,
+  classifying timeouts, terminal failures, and transport errors cleanly while
+  following legitimate peer flight handoffs.
+- Added automatic log rotation, SQLite vacuum, macOS hygiene, trace rotation,
+  composable scope taxonomy, GitHub mirror, and scoped Eve role stages.
+
 ## 0.7.1 agent space
 
 Scout agents now work on their own screen. Scout Computer gives them a private
