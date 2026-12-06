@@ -12,7 +12,7 @@ import { SCOUT_APP_VERSION } from "../../lib/shared/product.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 
-const FLAGS = ["--local-only", "--diagnostics"];
+const FLAGS = ["--local-only", "--diagnostics", "--note-only"];
 
 export async function runReportCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
   await run(context, args, true);
@@ -27,6 +27,7 @@ export function renderReportCommandHelp(): string {
     "       scout feedback <note> [--diagnostics] [--local-only]",
     "       scout feedback --file <path>     (the note is the file's contents)",
     "       scout feedback -                  (the note is read from stdin)",
+    "       --note-only                       Omit host, collector and sender details",
     "",
     "Reports include redacted, bounded service traces and data health; feedback sends only your note unless --diagnostics is set.",
     "When an agent files it, the report also names the sender (OPENSCOUT_AGENT, harness, project, host).",
@@ -61,15 +62,27 @@ async function run(context: ScoutCommandContext, args: string[], diagnostics: bo
   const body = file ? await readFile(file, "utf8") : fromStdin ? await Bun.stdin.text() : "";
   const message = [words.join(" "), body].map((part) => part.trim()).filter(Boolean).join("\n\n");
   if (!diagnostics && !message) throw new ScoutCliError("Feedback requires a note.");
-  const result = await submitDiagnosticReport({
+  const result = await sendFeedback(context, {
     message,
     diagnostics: diagnostics || args.includes("--diagnostics"),
     localOnly: args.includes("--local-only"),
-    version: SCOUT_APP_VERSION,
-    client: "cli",
-    reporter: await cliReporter(context),
+    noteOnly: args.includes("--note-only"),
   });
   context.output.writeValue(result, formatDiagnosticReceipt);
+}
+
+export async function sendFeedback(context: ScoutCommandContext, input: {
+  message: string; diagnostics: boolean; localOnly?: boolean; noteOnly?: boolean;
+}) {
+  return submitDiagnosticReport({
+    message: input.message,
+    diagnostics: input.diagnostics,
+    localOnly: input.localOnly,
+    version: SCOUT_APP_VERSION,
+    client: "cli",
+    noteOnly: input.noteOnly,
+    reporter: input.noteOnly && !input.diagnostics ? undefined : await cliReporter(context),
+  });
 }
 
 /** Environment-only: feedback must never wait on the broker to say who sent it. */

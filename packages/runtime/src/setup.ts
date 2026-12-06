@@ -3326,6 +3326,8 @@ function buildOverrideIndexByProjectRoot(overrides: Record<string, RelayAgentOve
 
 export async function loadResolvedRelayAgents(options: {
   currentDirectory?: string;
+  /** Inspect the inventory without migrating or persisting setup state. */
+  readOnly?: boolean;
   ensureCurrentProjectConfig?: boolean;
   syncLegacyMirror?: boolean;
   /** Plain-text doctor / UI: invoked after each project row is built (sorted by relative path). */
@@ -3335,22 +3337,24 @@ export async function loadResolvedRelayAgents(options: {
   /** Home used for ~/.claude/projects, Cursor workspaceStorage, ~/.codex hints. Defaults to os.homedir(). */
   userLevelHintsHome?: string;
 } = {}): Promise<SetupResult> {
-  ensureOpenScoutCleanSlateSync();
+  if (!options.readOnly) ensureOpenScoutCleanSlateSync();
   const supportPaths = resolveOpenScoutSupportPaths();
-  if (options.currentDirectory) {
-    const projectRoot = await findNearestProjectRoot(options.currentDirectory);
-    if (projectRoot) {
-      await removeLegacyRelayLink(projectRoot);
+  if (!options.readOnly) {
+    if (options.currentDirectory) {
+      const projectRoot = await findNearestProjectRoot(options.currentDirectory);
+      if (projectRoot) {
+        await removeLegacyRelayLink(projectRoot);
+      }
     }
+    await mkdir(supportPaths.supportDirectory, { recursive: true });
+    await mkdir(supportPaths.logsDirectory, { recursive: true });
+    await mkdir(supportPaths.appLogsDirectory, { recursive: true });
+    await mkdir(supportPaths.brokerLogsDirectory, { recursive: true });
+    await mkdir(supportPaths.catalogDirectory, { recursive: true });
+    await mkdir(supportPaths.relayAgentsDirectory, { recursive: true });
+    await mkdir(supportPaths.controlHome, { recursive: true });
+    await ensureHarnessCatalogOverrideFile(supportPaths.harnessCatalogPath);
   }
-  await mkdir(supportPaths.supportDirectory, { recursive: true });
-  await mkdir(supportPaths.logsDirectory, { recursive: true });
-  await mkdir(supportPaths.appLogsDirectory, { recursive: true });
-  await mkdir(supportPaths.brokerLogsDirectory, { recursive: true });
-  await mkdir(supportPaths.catalogDirectory, { recursive: true });
-  await mkdir(supportPaths.relayAgentsDirectory, { recursive: true });
-  await mkdir(supportPaths.controlHome, { recursive: true });
-  await ensureHarnessCatalogOverrideFile(supportPaths.harnessCatalogPath);
 
   const { settings, overrides } = await importLegacyState(options.currentDirectory);
   let currentProjectConfig: {
@@ -3364,7 +3368,7 @@ export async function loadResolvedRelayAgents(options: {
     created: false,
   };
 
-  if (options.currentDirectory && options.ensureCurrentProjectConfig) {
+  if (options.currentDirectory && options.ensureCurrentProjectConfig && !options.readOnly) {
     currentProjectConfig = await ensureProjectConfigForDirectory(options.currentDirectory, settings);
   } else if (options.currentDirectory) {
     const currentProjectRoot = await findNearestProjectRoot(options.currentDirectory);
@@ -3514,9 +3518,9 @@ export async function loadResolvedRelayAgents(options: {
     ),
   };
 
-  await writeRelayAgentOverrides(nextOverrides);
+  if (!options.readOnly) await writeRelayAgentOverrides(nextOverrides);
 
-  if (options.syncLegacyMirror) {
+  if (!options.readOnly && options.syncLegacyMirror) {
     await syncRelayAgentMirror(configuredAgents);
   }
 

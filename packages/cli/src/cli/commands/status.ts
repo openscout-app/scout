@@ -218,10 +218,7 @@ export async function runStatusCommand(context: ScoutCommandContext, args: strin
   if (options.nextActor === "self") {
     options.nextActor = await resolveScoutSenderId(undefined, defaultScoutContextDirectory(context), context.env);
   }
-  const snapshotResult = await readScoutBrokerSnapshotResult();
-  if (!snapshotResult.ok) throw new ScoutCliError(`broker snapshot unavailable — /v1/snapshot read failed: ${snapshotResult.detail}; work status is unknown (not an empty result)`);
-  const snapshot = snapshotResult.snapshot;
-  const work = selectWorkStatuses(buildWorkStatuses(snapshot), options);
+  const work = await readWorkStatuses(options);
   const result = {
     scope: "broker_snapshot", instance: currentInstanceSummary(), liveRemotePoll: false,
     coverage: "Broker-owned work only; native prompts must be captured. Remote machines are not polled.",
@@ -241,4 +238,11 @@ export async function runStatusCommand(context: ScoutCommandContext, args: strin
       ...(row.nextAction ? [`  Next: ${row.nextAction}`] : []),
     ].join("\n")) : ["No matching work in this snapshot."]),
   ].join("\n"));
+}
+
+export async function readWorkStatuses(options: StatusOptions): Promise<WorkStatus[]> {
+  const snapshotResult = await readScoutBrokerSnapshotResult();
+  if (!snapshotResult.ok) throw new ScoutCliError(`broker snapshot unavailable — /v1/snapshot read failed: ${snapshotResult.detail}; work status is unknown (not an empty result)`);
+  const snapshot = snapshotResult.snapshot;
+  return selectWorkStatuses(buildWorkStatuses(snapshot), options);
 }

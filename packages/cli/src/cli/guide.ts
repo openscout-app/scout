@@ -231,8 +231,10 @@ export async function runScoutGuide(
         }
         let stop = command.reading ? spinner(command.reading) : () => {};
         const quiet = () => { stop(); stop = () => {}; };
+        let cli = command.cli;
         const io: GuideIO = {
           context, runtime, args: input.args, last, deps: dependencies,
+          setCli: value => { cli = value; },
           print: out => { quiet(); process.stdout.write(renderAnswer(out, undefined, on)); },
           key: () => { quiet(); return readKey(); },
           read: label => { quiet(); return reader.read(`  ${paint(label, "ash", on)} `); },
@@ -244,8 +246,8 @@ export async function runScoutGuide(
           out = lines(`Couldn't read that: ${error instanceof Error ? error.message : String(error)}`, "fault");
         }
         quiet();
-        process.stdout.write(renderAnswer(out, command.cli, on));
-        last = { input: raw.trim(), text: plain(out) };
+        process.stdout.write(renderAnswer(out, cli, on));
+        if (command.id !== "feedback") last = { input: raw.trim(), text: plain(out) };
         continue;
       }
 

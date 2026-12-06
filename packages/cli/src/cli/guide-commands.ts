@@ -19,6 +19,10 @@ import type { ProviderQuotaRead } from "@openscout/protocol";
 
 import type { ScoutCommandContext } from "./context.ts";
 import { buildProviderUsageReport, type ProviderUsageReport } from "./commands/providers.ts";
+import {
+  guideAsk, guideAuth, guideFailed, guideFeedback, guideHosts, guideNow, guideProjects,
+  guideSearch, guideSkills, guideWaiting, type GuideActionDependencies,
+} from "./guide-actions.ts";
 import { line, lines, plain, renderCommandList, t, type GuideGroup, type Line } from "./guide-frame.ts";
 
 /** What a command gets: the host, its arguments, the last answer, and the keyboard. */
@@ -30,6 +34,8 @@ export type GuideIO = {
   /** The answer on screen before this command, so /feedback can say what it is about. */
   last: { input: string; text: string } | null;
   deps: GuideCommandDependencies;
+  /** Update the CLI line when the command knows its actual arguments. */
+  setCli?(command: string): void;
   /** Print lines now, before the command returns: a preview before a confirm. */
   print(out: Line[]): void;
   /** One key, no echo: "enter", "escape", "ctrl-c" or the character. */
@@ -54,7 +60,7 @@ export type GuideCommand = {
 };
 
 /** Seams for tests, and for reads that need the runtime. */
-export type GuideCommandDependencies = {
+export type GuideCommandDependencies = GuideActionDependencies & {
   harnesses?: () => Promise<GuideHarness[]>;
   quota?: () => Promise<ProviderUsageReport>;
   harnessOrder?: () => Promise<OneShotHarness[]>;
@@ -70,7 +76,7 @@ export function guideModelsLines(harnesses: GuideHarness[], guideOrder: OneShotH
   const width = Math.max(...harnesses.map(h => h.id.length)) + 2;
   const out: Line[] = [line("Harnesses Scout can start, and the models it can pick for each:", "ash"), []];
   for (const h of harnesses) {
-    const room = 92 - width - 12;
+    const room = 78 - width - 12;
     let models = h.models.length ? "" : "default model only";
     for (const [index, model] of h.models.entries()) {
       const rest = h.models.length - index - 1;
@@ -148,11 +154,6 @@ async function defaultQuota(context: ScoutCommandContext): Promise<ProviderUsage
   return buildProviderUsageReport(read);
 }
 
-/* ---------- not built yet ---------- */
-
-/** Until a command is built, it says so; the frame's CLI line underneath already works. */
-const notYet = async (): Promise<Line[]> => [line("Not in the guide yet. The command below gives the same answer in a shell.", "ash")];
-
 /* ---------- the registry ---------- */
 
 export const GUIDE_COMMANDS: GuideCommand[] = [
@@ -175,46 +176,46 @@ export const GUIDE_COMMANDS: GuideCommand[] = [
   {
     id: "auth", group: "sees", summary: "who you're signed in as", reading: "checking sign-ins…",
     cli: "claude auth status · codex login status · opencode auth list",
-    run: notYet,
+    run: guideAuth,
   },
   {
     id: "projects", group: "sees", summary: "which repos Scout found", cli: "scout doctor --detail", reading: "reading projects…",
-    run: notYet,
+    run: guideProjects,
   },
   {
     id: "hosts", group: "sees", summary: "your machines", cli: "scout hosts", reading: "reading hosts…",
-    run: notYet,
+    run: guideHosts,
   },
   {
     id: "now", group: "now", summary: "what's running", cli: "scout radar --active", reading: "reading agents…",
-    run: notYet,
+    run: guideNow,
   },
   {
     id: "waiting", group: "now", summary: "what's waiting on you", cli: "scout decision list · scout status --all --blocked",
     reading: "reading decisions…",
-    run: notYet,
+    run: guideWaiting,
   },
   {
-    id: "failed", group: "now", summary: "what broke", cli: "scout status --all --blocked · scout quarantine", reading: "reading failures…",
-    run: notYet,
+    id: "failed", group: "now", summary: "what broke", cli: "scout status --all --failed · scout quarantine", reading: "reading failures…",
+    run: guideFailed,
   },
   {
-    id: "ask", group: "does", summary: "hand work to an agent", usage: "/ask <task>", cli: 'scout ask "<task>"',
-    run: notYet,
+    id: "ask", group: "does", summary: "hand work to an agent", usage: "/ask <task>", cli: 'scout ask --project . --session new -- "<task>"',
+    run: guideAsk,
   },
   {
     id: "search", group: "does", summary: "find past work", usage: "/search <words>", cli: 'scout search query "<words>"',
     reading: "searching…",
-    run: notYet,
+    run: guideSearch,
   },
   {
     id: "skills", group: "does", summary: "saved procedures", cli: "scout skills", reading: "reading skills…",
-    run: notYet,
+    run: guideSkills,
   },
   {
     id: "feedback", aliases: ["f"], group: "does", summary: "tell us what broke", usage: "/feedback <note>",
-    cli: 'scout feedback "<note>" [--diagnostics] [--local-only]',
-    run: notYet,
+    cli: 'scout feedback - [--note-only | --diagnostics] [--local-only]',
+    run: guideFeedback,
   },
 ];
 

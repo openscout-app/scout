@@ -11,6 +11,7 @@ import { installSkillEntry } from "../skills-entry.ts";
 import { addSkill, editSkill, forkSkill, localSkillPath, newSkill } from "../skills-files.ts";
 
 const broker = (ctx: ScoutCommandContext) => skillClient(ctx.env.OPENSCOUT_BROKER_URL || resolveScoutBrokerUrl());
+export const readScoutSkills = (ctx: ScoutCommandContext, options: { all?: boolean; host?: string } = {}) => broker(ctx).list(options);
 const listUsage = "scout skills [--json] [--all] [--on <host>]\nscout skills setup\nscout skills new|edit|path|fork <name>\nscout skills add <path|git-url> [--as <name>]";
 const runUsage = 'scout run <skill> "brief" [--project <path>] [--harness <harness>] [--on <host>] [--request-id <id>] [--dry-run]';
 const targetOptions = { harness: { type: "string" }, on: { type: "string" } } as const;
@@ -40,7 +41,7 @@ export async function runSkillsCommand(ctx: ScoutCommandContext, args: string[])
   }
   const { values } = parseArgs({ args, options: { all: { type: "boolean" }, on: { type: "string" }, help: { type: "boolean", short: "h" } } });
   if (values.help) return ctx.output.writeText(listUsage);
-  const { skills } = await broker(ctx).list({ all: values.all, host: values.on });
+  const { skills } = await readScoutSkills(ctx, { all: values.all, host: values.on });
   ctx.output.writeValue(skills, items => items.map(s => `${s.name}  ${s.description}  [${s.source}] ${s.path}`).join("\n")
     || "No Scout skills registered. Use scout skills new <name> or scout skills add <path>.");
 }
