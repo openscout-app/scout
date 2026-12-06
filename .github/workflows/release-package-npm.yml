@@ -266,7 +266,7 @@ jobs:
           }
 
           const productSource = readFileSync("packages/cli/src/lib/shared/product.ts", "utf8");
-          const productMatch = /export const SCOUT_APP_VERSION = process\.env\.SCOUT_APP_VERSION\?\.trim\(\) \|\| "([^"]+)";/.exec(productSource);
+          const productMatch = /export const SCOUT_APP_VERSION = (?:process\.env\.SCOUT_APP_VERSION\?\.trim\(\) \|\| )?"([^"]+)";/.exec(productSource);
           if (!productMatch || productMatch[1] !== expected) {
             throw new Error(
               `SCOUT_APP_VERSION must match ${tag}, got ${productMatch?.[1] ?? "unreadable"}`,
