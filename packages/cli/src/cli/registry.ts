@@ -122,9 +122,16 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "down", summary: "Stop one or all local agents" },
   { name: "ps", summary: "List configured local agents" },
   { name: "restart", summary: "Restart configured local agents" },
-  { name: "app", summary: "Install, update, start, stop, restart, or inspect the Scout desktop apps" },
+  { name: "desktop", summary: "Install, update, start, stop, restart, or inspect the Scout desktop apps" },
+  {
+    name: "app",
+    summary: "Deprecated alias for desktop",
+    canonicalName: "desktop",
+    status: "deprecated",
+    deprecationMessage: "`scout app` is deprecated; use `scout desktop`.",
+  },
   { name: "menu", summary: "Launch the OpenScout macOS menu bar app" },
-  { name: "install", summary: "Alias of `scout app install`; every part of Scout with --all" },
+  { name: "install", summary: "Alias of `scout desktop install`; every part of Scout with --all" },
   { name: "update", summary: "Update the Scout npm package and runtime on this machine" },
   { name: "uninstall", summary: "Remove Scout from this machine; keeps collected data unless --delete-data" },
   { name: "settings", summary: "List, read and change Scout settings through one checked, logged entry point" },
@@ -153,7 +160,7 @@ for (const command of SCOUT_COMMANDS) {
   command.grammar ??= SCOUT_COMMAND_GRAMMAR[name] ?? SCOUT_COMMANDS.find((other) => other.name === name)?.grammar;
 }
 
-export const SCOUT_GLOBAL_FLAGS = "--help -h --json --instance= --version -v";
+export const SCOUT_GLOBAL_FLAGS = "--help -h --json --instance= --version -v -V";
 export const SCOUT_COMMAND_GLOBAL_FLAGS = "--help -h --json --instance=";
 
 export function listScoutPrimaryCommands(): ScoutCommandRegistration[] {

@@ -265,17 +265,29 @@ describe("scout install --all", () => {
     expect(host.calls.some((call) => call.args.includes("start") || call.args[0] === "install")).toBe(false);
   });
 
-  test("--check changes nothing", async () => {
+  test("--check changes nothing and reports checkout-held parts as held without --force", async () => {
     const host = currentHost();
     host.links.set(`${BIN}/scout`, `${CHECKOUT}/packages/cli/bin/scout`);
     host.app = "0.5.1";
     const { context } = quietContext();
     const result = await runInstallAll(context, options({ check: true }), dependencies(host));
 
-    expect(statuses(result)).toEqual({ cli: "would-change", runtime: "up-to-date", app: "would-change", web: "up-to-date" });
+    expect(statuses(result)).toEqual({ cli: "held", runtime: "up-to-date", app: "would-change", web: "up-to-date" });
     const readOnly = new Set(["/usr/bin/plutil", "/bin/ps"]);
     expect(host.calls.every((call) => readOnly.has(call.command) || call.args.includes("--check") || call.args.includes("status"))).toBe(true);
     expect(host.copies).toEqual([]);
+  });
+
+  test("--check reports a checkout-owned runtime service as held without --force and would-change with --force", async () => {
+    const host = airHost();
+    host.files.set(`${PKG}/package.json`, packageJson(TARGET));
+    host.links.set(`${BIN}/scout`, `${PKG}/bin/scout`);
+    const { context } = quietContext();
+    const heldCheck = await runInstallAll(context, options({ check: true, app: false, web: false }), dependencies(host));
+    expect(statuses(heldCheck)).toEqual({ cli: "up-to-date", runtime: "held" });
+
+    const forcedCheck = await runInstallAll(context, options({ check: true, force: true, app: false, web: false }), dependencies(host));
+    expect(statuses(forcedCheck)).toEqual({ cli: "would-change", runtime: "would-change" });
   });
 
   test("an app running from a checkout build is held without --force", async () => {

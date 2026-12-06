@@ -4,7 +4,22 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { DEFAULT_OPENSCOUT_MESH_RELAY_URL, DEFAULT_OPENSCOUT_MESH_RENDEZVOUS_URL } from "@openscout/protocol";
 import { expect, test } from "bun:test";
-import { collectDoctorCheck, doctorBunReport, doctorMeshBridgeCheck, doctorMeshIdentityCheck, doctorBrokerCheck, doctorNativeCheck, doctorSharedMcpCheck, doctorWorkerCommand, renderDoctorAssessment, renderDoctorCheck, runDoctorCheck } from "./doctor-checks.ts";
+import {
+  assessDoctorChecks,
+  collectDoctorCheck,
+  doctorBunReport,
+  doctorExitCode,
+  doctorMeshBridgeCheck,
+  doctorMeshIdentityCheck,
+  doctorBrokerCheck,
+  doctorNativeCheck,
+  doctorSharedMcpCheck,
+  doctorStoreCheck,
+  doctorWorkerCommand,
+  renderDoctorAssessment,
+  renderDoctorCheck,
+  runDoctorCheck,
+} from "./doctor-checks.ts";
 import { writeSharedMcpOptIn } from "@openscout/runtime/extensions";
 import { inspectNodeIdentity, loadOrCreateNodeIdentity } from "@openscout/runtime/mesh";
 import type { BrokerServiceStatus } from "@openscout/runtime/daemon";
@@ -65,11 +80,20 @@ test("source, bundled JS and compiled entry points relaunch correctly", () => {
 
 test("assessment stays bounded and selects the impaired check's next action", () => {
   const check = { name: "runtimes" as const, state: "impaired" as const, detail: "missing runtime", next: "scout doctor --detail" };
-  expect(renderDoctorCheck(check)).toBe("FAIL runtimes: missing runtime");
+  expect(renderDoctorCheck(check)).toBe("FAIL runtimes: missing runtime\n  → scout doctor --detail");
+  const okCheck = { name: "runtimes" as const, state: "working" as const, detail: "ready", next: "ignored" };
+  expect(renderDoctorCheck(okCheck)).toBe("OK runtimes: ready");
   const text = renderDoctorAssessment([check]);
   expect(text).toContain("Assessment: impaired");
   expect(text).toContain("Next: scout doctor --detail");
   expect(text.split("\n").length).toBeLessThan(9);
+  expect(assessDoctorChecks([okCheck])).toBe("ready");
+  expect(assessDoctorChecks([check])).toBe("impaired");
+  expect(assessDoctorChecks([{ state: "inconclusive" }])).toBe("inconclusive");
+  expect(assessDoctorChecks([okCheck], false)).toBe("impaired");
+  expect(doctorExitCode("ready")).toBe(0);
+  expect(doctorExitCode("impaired")).toBe(1);
+  expect(doctorExitCode("inconclusive")).toBe(2);
 });
 
 test("deadline reaps the diagnostic process instead of leaving it running", async () => {
@@ -111,7 +135,10 @@ test("bridge doctor names dir and the rejected pair together without resolving o
     writeFileSync(config, original);
     const result = doctorMeshBridgeCheck(support, DEFAULT_OPENSCOUT_MESH_RENDEZVOUS_URL);
     expect(result.state).toBe("impaired");
-    expect(renderDoctorCheck(result)).toBe(`FAIL mesh-bridge: Stored bridge config: unsupported dir field; relay/rendezvous pair outside issuer audience (relay=https://issuer.example.test; rendezvous=${new URL(DEFAULT_OPENSCOUT_MESH_RENDEZVOUS_URL).origin}).`);
+    expect(renderDoctorCheck(result)).toBe(
+      `FAIL mesh-bridge: Stored bridge config: unsupported dir field; relay/rendezvous pair outside issuer audience (relay=https://issuer.example.test; rendezvous=${new URL(DEFAULT_OPENSCOUT_MESH_RENDEZVOUS_URL).origin}).\n`
+      + "  → Remove unsupported dir from mcp-bridge.json; use the issuer origin or the default relay/rendezvous pair, then run scout mesh bridge connect.",
+    );
     expect(JSON.stringify(result)).not.toContain("DO-NOT-PRINT");
     expect(JSON.stringify(result)).not.toContain("/private/");
     expect(JSON.stringify(result)).not.toContain("NeverResolveThisService");
@@ -275,5 +302,50 @@ test("mesh-identity doctor calls out a new identity and a second key on the same
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("store doctor verifies CLI and service store directory alignment without mutating state", () => {
+  const aligned = doctorStoreCheck({
+    resolution: {
+      cliSupportDirectory: "/Users/example/.openscout/state",
+      serviceSupportDirectory: "/Users/example/.openscout/state",
+      serviceSupportSource: "/Users/example/Library/LaunchAgents/app.openscout.plist",
+      effectiveSupportDirectory: "/Users/example/.openscout/state",
+      mismatch: false,
+      explicitEnvOverride: false,
+    },
+  });
+  expect(aligned.state).toBe("working");
+  expect(aligned.detail).toContain("CLI and service use /Users/example/.openscout/state");
+
+  const split = doctorStoreCheck({
+    resolution: {
+      cliSupportDirectory: "/Users/example/.openscout/state",
+      serviceSupportDirectory: "/Users/example/Library/Application Support/OpenScout",
+      serviceSupportSource: "/Users/example/Library/LaunchAgents/app.openscout.plist",
+      effectiveSupportDirectory: "/Users/example/Library/Application Support/OpenScout",
+      mismatch: true,
+      explicitEnvOverride: false,
+    },
+  });
+  expect(split.state).toBe("impaired");
+  expect(split.detail).toContain("Store directory mismatch");
+  expect(split.detail).toContain("/Users/example/.openscout/state");
+  expect(split.detail).toContain("/Users/example/Library/Application Support/OpenScout");
+  expect(split.next).toContain("OPENSCOUT_SUPPORT_DIRECTORY");
+  expect(renderDoctorCheck(split)).toContain("→ Align OPENSCOUT_SUPPORT_DIRECTORY");
+
+  const noService = doctorStoreCheck({
+    resolution: {
+      cliSupportDirectory: "/Users/example/.openscout/state",
+      serviceSupportDirectory: null,
+      serviceSupportSource: null,
+      effectiveSupportDirectory: "/Users/example/.openscout/state",
+      mismatch: false,
+      explicitEnvOverride: false,
+    },
+  });
+  expect(noService.state).toBe("working");
+  expect(noService.detail).toContain("no service store definition found");
 });
 

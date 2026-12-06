@@ -268,7 +268,7 @@ export function parseInstallArgs(args: string[]): ScoutInstallOptions {
       options.version = value;
       continue;
     }
-    throw new ScoutCliError(`unknown option for install: ${arg} (try: scout install --help)`);
+    throw new ScoutCliError(`unknown option for install: ${arg} (try: scout desktop install --help)`);
   }
 
   if (Boolean(options.candidate) !== Boolean(options.dmg)) {
@@ -1018,7 +1018,7 @@ function renderInstallResult(result: ScoutInstallResult): string {
 }
 
 function installCommandFor(app: ScoutAppTarget): string {
-  return app.name === "desktop" ? "scout app install" : "scout app install legacy";
+  return app.name === "desktop" ? "scout desktop install" : "scout desktop install legacy";
 }
 
 function checkInstalledApp(
@@ -1194,7 +1194,7 @@ export function parseAppTargetArgs(args: string[]): { app: ScoutAppTargetName | 
 export function selectInstallTarget(app: ScoutAppTargetName | null, options: ScoutInstallOptions): ScoutAppTarget {
   if (options.candidate || options.dmg) {
     if (app === "desktop") {
-      throw new ScoutCliError("--candidate installs a signed Scout.app build; use `scout app install legacy --candidate …`.");
+      throw new ScoutCliError("--candidate installs a signed Scout.app build; use `scout desktop install legacy --candidate …`.");
     }
     return SCOUT_LEGACY_APP;
   }
@@ -1222,7 +1222,7 @@ export async function runAppInstallCommand(
   }
 
   const base = resolveInstallDependencies(dependencies);
-  requireMacOS(base.platform, "scout app install");
+  requireMacOS(base.platform, "scout desktop install");
 
   const { app: requested, rest } = parseAppTargetArgs(args);
   const options = parseInstallArgs(rest);
@@ -1264,7 +1264,7 @@ export async function runInstallCommand(
     return;
   }
   if (!args.includes("--all")) {
-    context.stderr("`scout install` is now `scout app install`; `scout update` updates the CLI and runtime.");
+    context.stderr("`scout install` is now `scout desktop install`; `scout update` updates the CLI and runtime.");
   }
   await runAppInstallCommand(context, args, dependencies);
 }
@@ -1323,11 +1323,11 @@ export async function runAppUpdateCommand(
   dependencies: ScoutInstallDependencies = {},
 ): Promise<ScoutAppUpdateResult> {
   const base = resolveInstallDependencies(dependencies);
-  requireMacOS(base.platform, "scout app update");
+  requireMacOS(base.platform, "scout desktop update");
 
   const { app: requested, rest } = parseAppTargetArgs(args);
   const options = parseInstallArgs(rest);
-  if (options.all) throw new ScoutCliError("`scout app update` updates the apps only; `scout update` updates the CLI and runtime.");
+  if (options.all) throw new ScoutCliError("`scout desktop update` updates the apps only; `scout update` updates the CLI and runtime.");
   if (options.version) normalizeReleaseVersion(options.version);
   if (options.candidate && requested === "desktop") selectInstallTarget(requested, options);
 
@@ -1344,7 +1344,7 @@ export async function runAppUpdateCommand(
       apps: [],
       message: requested
         ? `${SCOUT_APP_TARGETS[requested].label} is not installed; nothing to update. Run \`${installCommandFor(SCOUT_APP_TARGETS[requested])}\` to install it.`
-        : "No Scout app is installed; nothing to update. Run `scout app install` to install Scout Desktop.",
+        : "No Scout app is installed; nothing to update. Run `scout desktop install` to install Scout Desktop.",
     };
     context.output.writeValue(result, renderAppUpdateResult);
     return result;

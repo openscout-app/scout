@@ -3,13 +3,21 @@
  *
  * It installs `@openscout/scout` from npm and restarts the runtime service
  * from the new package. Nothing else: the desktop apps are updated with
- * `scout app update`, the full web app with `scout web install`. To update
+ * `scout desktop update`, the full web app with `scout web install`. To update
  * another machine, run `scout update` on that machine.
  */
 
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import { runInstallAll, SCOUT_PACKAGE_NAME, type InstallAllDependencies } from "./install-all.ts";
+import {
+  runInstallAll,
+  SCOUT_PACKAGE_NAME,
+  UPDATE_AVAILABLE_EXIT_CODE,
+  updateCheckExitCode,
+  type InstallAllDependencies,
+} from "./install-all.ts";
+
+export { UPDATE_AVAILABLE_EXIT_CODE, updateCheckExitCode };
 
 export type ScoutUpdateDependencies = {
   platform?: NodeJS.Platform;
@@ -35,7 +43,7 @@ export function renderUpdateCommandHelp(): string {
     `Update Scout's npm package on this machine: ${SCOUT_PACKAGE_NAME} (bun add -g),`,
     "then restart the runtime service from it.",
     "",
-    "Desktop apps: `scout app update`. Full web app: `scout web install`.",
+    "Desktop apps: `scout desktop update`. Full web app: `scout web install`.",
     "Another machine: run `scout update` there.",
     "",
     "Options:",
@@ -45,6 +53,11 @@ export function renderUpdateCommandHelp(): string {
     "  --version <ver>     Install this published version instead of the latest",
     "                      (0.7.1 or v0.7.1).",
     "  --json              Print the result as JSON.",
+    "",
+    "Exit codes (--check):",
+    "  0   Up to date (nothing to apply)",
+    `  ${UPDATE_AVAILABLE_EXIT_CODE}  Update available`,
+    "  1   Check failed",
     "",
     "Examples:",
     "  scout update",
@@ -100,7 +113,7 @@ export async function resolveNpmPackageVersion(
   version: string | null,
   options: { env: NodeJS.ProcessEnv; fetch: (url: string, init?: RequestInit) => Promise<Response> },
 ): Promise<string> {
-  const wanted = version?.trim().replace(/^v(?=\d)/, "") || null;
+  const wanted = version?.trim().replace(/^v(?=\d)/i, "") || null;
   const url = `${npmRegistryUrl(options.env)}/${SCOUT_PACKAGE_NAME.replace("/", "%2f")}`;
   let response: Response;
   try {
@@ -135,7 +148,7 @@ export async function runUpdateCommand(
   if ((dependencies.platform ?? process.platform) !== "darwin") {
     throw new ScoutCliError("scout update is only supported on macOS.");
   }
-  await runInstallAll(
+  const result = await runInstallAll(
     context,
     { version: options.version, force: options.force, check: options.check, restart: true, app: false, web: false },
     {
@@ -146,4 +159,7 @@ export async function runUpdateCommand(
       }),
     },
   );
+  if (options.check) {
+    process.exitCode = updateCheckExitCode(result);
+  }
 }

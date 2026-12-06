@@ -1,7 +1,17 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 
 import { createScoutCommandContext, type ScoutCommandContext } from "../context.ts";
-import { npmRegistryUrl, parseUpdateArgs, resolveNpmPackageVersion, runUpdateCommand } from "./update.ts";
+import {
+  npmRegistryUrl,
+  parseUpdateArgs,
+  resolveNpmPackageVersion,
+  runUpdateCommand,
+  UPDATE_AVAILABLE_EXIT_CODE,
+} from "./update.ts";
+
+afterEach(() => {
+  process.exitCode = 0;
+});
 
 function harness() {
   const stdout: string[] = [];
@@ -96,15 +106,27 @@ describe("scout update — npm only", () => {
   });
 
   for (const flag of ["--check", "--dry-run", "-n"]) {
-    test(`${flag} reads and installs nothing`, async () => {
+    test(`${flag} reads and installs nothing, and exits ${UPDATE_AVAILABLE_EXIT_CODE} when an update is available`, async () => {
       const { context, text } = harness();
       const host = localHost();
       await runUpdateCommand(context, [flag], host.local);
       expect(host.commands.some((line) => line.includes(" add -g "))).toBe(false);
       expect(text()).toContain("(check only)");
       expect(text()).not.toMatch(/^\s+(App|Web app) /m);
+      expect(process.exitCode).toBe(UPDATE_AVAILABLE_EXIT_CODE);
     });
   }
+
+  test("--check exits 0 when already on the target version (with or without v prefix)", async () => {
+    for (const version of ["0.2.100", "v0.2.100"]) {
+      process.exitCode = 0;
+      const { context, text } = harness();
+      const host = localHost();
+      await runUpdateCommand(context, ["--check", "--version", version], host.local);
+      expect(process.exitCode).toBe(0);
+      expect(text()).toContain("current");
+    }
+  });
 
   test("a failed bun install fails the command", async () => {
     const { context } = harness();
@@ -121,6 +143,8 @@ describe("scout update — npm only", () => {
       expect(host.fetched).toEqual([]);
       expect(text()).toContain("Usage: scout update [options]");
       expect(text()).toContain("npm package");
+      expect(text()).toContain("scout desktop update");
+      expect(text()).toContain("Exit codes (--check):");
     });
   }
 });

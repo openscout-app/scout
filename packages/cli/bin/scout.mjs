@@ -3,14 +3,15 @@
 import { enforceBunVersion } from "./bun-preflight.mjs";
 enforceBunVersion();
 
-import { constants, existsSync, readFileSync, accessSync } from "node:fs";
+import { constants, existsSync, readFileSync, accessSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { applyInstanceFlag, parseScoutArgv, preflightLifecycle, QUICK_LINKS } from "./lifecycle-preflight.mjs";
+import { applyInstanceFlag, parseScoutArgv, preflightLifecycle, QUICK_LINKS, validateVersionArgs, VERSION_HELP } from "./lifecycle-preflight.mjs";
 
 const binDir = dirname(fileURLToPath(import.meta.url));
+const packageDir = resolve(binDir, "..");
 const bunDistEntry = resolve(binDir, "../dist/main.mjs");
 const bunStatuslineEntry = resolve(binDir, "../dist/statusline.mjs");
 const nodeDistEntry = resolve(binDir, "../dist/node/main.mjs");
@@ -18,7 +19,7 @@ const nodeStatuslineEntry = resolve(binDir, "../dist/node/statusline.mjs");
 const packageJsonPath = resolve(binDir, "../package.json");
 
 const packageVersion = readPackageVersion();
-if (!process.env.SCOUT_APP_VERSION && packageVersion) {
+if (packageVersion) {
   process.env.SCOUT_APP_VERSION = packageVersion;
 }
 
@@ -41,8 +42,24 @@ async function main() {
     console.error(error.message);
     process.exit(1);
   }
-  if (command === "--version" || command === "-v" || command === "version") {
-    process.stdout.write(`${packageVersion ?? "0.0.0"}\n`);
+  const parsed = parseScoutArgv(process.argv.slice(2));
+  if (parsed.versionRequested) {
+    if (parsed.helpRequested) {
+      console.log(VERSION_HELP);
+      return;
+    }
+    try {
+      validateVersionArgs(parsed);
+    } catch (error) {
+      console.error(`error: ${error.message}`);
+      process.exit(1);
+    }
+    const info = buildVersionInfo();
+    if (parsed.outputMode === "json") {
+      process.stdout.write(`${JSON.stringify(info)}\n`);
+    } else {
+      process.stdout.write(`${info.version}\n`);
+    }
     return;
   }
 
@@ -169,6 +186,94 @@ function readPackageVersion() {
   } catch {
     return null;
   }
+}
+
+function readJsonFile(path) {
+  if (!existsSync(path)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function readRefFromPackedRefs(packedRefsPath, refName) {
+  if (!existsSync(packedRefsPath)) return null;
+  try {
+    for (const line of readFileSync(packedRefsPath, "utf8").split("\n")) {
+      if (!line || line.startsWith("#") || line.startsWith("^")) continue;
+      const [sha, ref] = line.trim().split(/\s+/);
+      if (ref === refName && sha && /^[0-9a-f]{40}$/i.test(sha)) return sha;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function readGitHeadCommit(startDirectory) {
+  let current = resolve(startDirectory);
+  for (let depth = 0; depth < 6; depth += 1) {
+    const dotGit = join(current, ".git");
+    if (existsSync(dotGit)) {
+      try {
+        let gitDir = dotGit;
+        if (statSync(dotGit).isFile()) {
+          const match = /^gitdir:\s*(.+)$/.exec(readFileSync(dotGit, "utf8").trim());
+          if (!match) return null;
+          gitDir = resolve(current, match[1].trim());
+        }
+        const headText = readFileSync(join(gitDir, "HEAD"), "utf8").trim();
+        if (/^[0-9a-f]{40}$/i.test(headText)) return headText;
+        const refMatch = /^ref:\s*(.+)$/.exec(headText);
+        if (!refMatch) return null;
+        const refName = refMatch[1].trim();
+        const directRef = join(gitDir, refName);
+        if (existsSync(directRef)) {
+          const sha = readFileSync(directRef, "utf8").trim();
+          if (/^[0-9a-f]{40}$/i.test(sha)) return sha;
+        }
+        const commonDirFile = join(gitDir, "commondir");
+        const commonDir = existsSync(commonDirFile)
+          ? resolve(gitDir, readFileSync(commonDirFile, "utf8").trim())
+          : gitDir;
+        const commonRef = join(commonDir, refName);
+        if (existsSync(commonRef)) {
+          const sha = readFileSync(commonRef, "utf8").trim();
+          if (/^[0-9a-f]{40}$/i.test(sha)) return sha;
+        }
+        return readRefFromPackedRefs(join(commonDir, "packed-refs"), refName);
+      } catch {
+        return null;
+      }
+    }
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return null;
+}
+
+function buildVersionInfo() {
+  const manifest = readJsonFile(resolve(packageDir, "dist/build-manifest.json"));
+  const manifestVersion = typeof manifest?.version === "string" && manifest.version.trim()
+    ? manifest.version.trim()
+    : null;
+  const isCheckout = existsSync(resolve(packageDir, "src/main.ts"))
+    || existsSync(resolve(packageDir, "../../.git"));
+  const manifestCommit = typeof manifest?.commit === "string" && manifest.commit.trim()
+    ? manifest.commit.trim()
+    : null;
+  const commit = isCheckout ? (readGitHeadCommit(packageDir) ?? manifestCommit) : manifestCommit;
+  return {
+    ok: true,
+    schema: "scout.version/v1",
+    version: packageVersion ?? manifestVersion ?? "0.0.0",
+    commit,
+    source: isCheckout ? "checkout" : "package",
+    executable: process.argv[1] ?? process.execPath,
+  };
 }
 
 function normalizeHost(value) {

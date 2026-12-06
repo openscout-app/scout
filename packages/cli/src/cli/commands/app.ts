@@ -12,7 +12,7 @@ function parseAppGrammar(args: string[]): ScoutAppGrammarCommand {
 export function parseAppCommand(args: string[]): ScoutAppLifecycleCommand {
   const command = parseAppGrammar(args);
   if ("args" in command) {
-    throw new ScoutCliError(`scout app ${command.action} is not a lifecycle action`);
+    throw new ScoutCliError(`scout desktop ${command.action} is not a lifecycle action`);
   }
   return command;
 }
@@ -211,7 +211,7 @@ export function assertAppNotOlderThanCli(
   if (!app || !cli) return;
   if (app[0] < cli[0] || (app[0] === cli[0] && app[1] < cli[1])) {
     throw new ScoutCliError(
-      `${basename(bundlePath)} ${appVersion} at ${bundlePath} is older than this CLI (${cliVersion}). Run \`scout app update\`.`,
+      `${basename(bundlePath)} ${appVersion} at ${bundlePath} is older than this CLI (${cliVersion}). Run \`scout desktop update\`.`,
     );
   }
 }
@@ -248,7 +248,7 @@ function resolveBundlePaths(context: ScoutCommandContext): AppBundlePaths {
   }
 
   throw new ScoutCliError(
-    "No installed Scout.app found. Build one with `bun run scout:build` from a checkout, or install it with `scout app install legacy`.",
+    "No installed Scout.app found. Build one with `bun run scout:build` from a checkout, or install it with `scout desktop install legacy`.",
   );
 }
 
@@ -556,7 +556,7 @@ export async function runAppCommand(
   }
 
   if (process.platform !== "darwin") {
-    throw new ScoutCliError("scout app is only supported on macOS.");
+    throw new ScoutCliError("scout desktop is only supported on macOS.");
   }
 
   const command = parseAppCommand(args);
