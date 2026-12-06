@@ -21,6 +21,7 @@ import {
   workspaceWatchConfigPath,
 } from "./workspace-suggestions/index.js";
 import { RoutineRunner } from "./routine-runner.js";
+import { TrackerRunner } from "./tracker-runner.js";
 import type { AgentNotificationView, DurableCheckbackMetadata } from "@openscout/protocol";
 import type { PostAuthorNamer } from "./broker-posts-http.js";
 import { queryFeedWork } from "./feed-work.js";
@@ -4500,6 +4501,81 @@ const routineRunner = new RoutineRunner({
   log: line => console.log(line),
 });
 
+const trackerRunner = new TrackerRunner({
+  nodeId,
+  listActions: () => journal.listDurableActions(),
+  getAction: actionId => journal.getDurableAction(actionId),
+  runDurableWrite,
+  commitEntries: commitDurableEntries,
+  post: ({ tracker, text, links }) => {
+    const metadata = (tracker.metadata ?? {}) as DurableCheckbackMetadata;
+    return postStore.post({
+      text,
+      links,
+      currentDirectory: typeof metadata.currentDirectory === "string" ? metadata.currentDirectory : homedir(),
+      author: {
+        agentId: typeof metadata.ownerId === "string" ? metadata.ownerId : operatorActorId,
+        name: String(metadata.title ?? "Tracker"),
+      },
+    });
+  },
+  desk: {
+    callout: async ({ tracker, payload }) => {
+      const metadata = (tracker.metadata ?? {}) as DurableCheckbackMetadata;
+      const source = String(metadata.title ?? tracker.id);
+      const callout = deskStore.publishCallout({
+        source,
+        text: typeof payload.text === "string" ? payload.text : "",
+        tone: typeof payload.tone === "string" ? payload.tone as "warm" | "atc" | "info" | "alert" : undefined,
+        action: payload.action && typeof payload.action === "object"
+          ? payload.action as { label: string; sessionId?: string; url?: string; expandZone?: "decisions" | "search" }
+          : undefined,
+      });
+      notifyDeskChanged({ kind: "callout", source: callout.source, key: callout.id });
+      return { ok: true, callout };
+    },
+    looseEnd: async ({ tracker, payload }) => {
+      const metadata = (tracker.metadata ?? {}) as DurableCheckbackMetadata;
+      const source = String(metadata.title ?? tracker.id);
+      const result = deskStore.upsertLooseEnd({
+        key: typeof payload.key === "string" ? payload.key : `tracker:${tracker.id}`,
+        source,
+        title: typeof payload.title === "string" ? payload.title : undefined,
+        subtitle: typeof payload.subtitle === "string" ? payload.subtitle : undefined,
+        url: typeof payload.url === "string" ? payload.url : undefined,
+      });
+      notifyDeskChanged({ kind: "looseEnd", source, key: typeof payload.key === "string" ? payload.key : `tracker:${tracker.id}` });
+      return { ok: true, ...result };
+    },
+  },
+  wake: async ({ tracker, targetAgent, outcome, summary, url, postId, prompt }) => {
+    const metadata = (tracker.metadata ?? {}) as DurableCheckbackMetadata;
+    const invocationId = `inv-${randomUUID()}`;
+    const result = await handleInvocationRequest({
+      id: invocationId,
+      origin: { source: "verified" },
+      requesterId: typeof metadata.ownerId === "string" ? metadata.ownerId : operatorActorId,
+      requesterNodeId: nodeId,
+      targetAgentId: targetAgent,
+      action: "consult",
+      task: prompt,
+      ensureAwake: true,
+      stream: false,
+      context: {
+        trackerId: tracker.id,
+        trackerOutcome: outcome,
+        trackerSummary: summary,
+        ...(postId ? { postId } : {}),
+        ...(url ? { url } : {}),
+      },
+      labels: ["tracker", outcome],
+      createdAt: Date.now(),
+    });
+    return { invocationId: result.invocationId ?? invocationId };
+  },
+  log: line => console.log(line),
+});
+
 // Retires dispatched-agent worktrees once they are idle, clean and merged.
 // Releasing a dead cardless session stamps its endpoint stopped first, so
 // nothing relaunches into the folder after it is gone.
@@ -4707,6 +4783,7 @@ const routeRequest = createBrokerHttpRouter({
   searchSessionKnowledge: searchLocalSessionKnowledge,
   posts: { store: postStore, shows: showStore, snapshot: () => runtime.snapshot(), authorName: postAuthorName },
   routines: { runner: routineRunner },
+  trackers: { runner: trackerRunner },
   desk: { store: deskStore, onChanged: notifyDeskChanged },
   workspaceSuggestions: { service: workspaceSuggestionService },
   worktreeRetirement: { service: worktreeRetirement },
@@ -5463,6 +5540,7 @@ function startBrokerCoordination(): void {
   registerActiveScoutBrokerService(brokerService);
   peerDelivery.start();
   routineRunner.start();
+  trackerRunner.start();
   roleStageController?.startBackgroundLoop(30_000);
   worktreeRetirement.start();
   setTimeout(recoverStartupWork, 0).unref();
@@ -5566,6 +5644,7 @@ async function shutdownBroker(exitCode = 0): Promise<void> {
   shuttingDown = true;
   clearTimeout(projectionRetryTimer);
   routineRunner.stop();
+  trackerRunner.stop();
   roleStageController?.close();
   worktreeRetirement.stop();
   for (const timer of ownedWorktreeRetirementTimers.values()) clearTimeout(timer);

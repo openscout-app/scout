@@ -14,6 +14,7 @@ import { TaskReadyError, type BrokerTaskReadyService } from "./broker-task-ready
 import { handleShowRoute, type ShowHttpDeps } from "./broker-shows-http.js";
 import { handlePostRoute, type PostHttpDeps } from "./broker-posts-http.js";
 import { handleRoutineRoute, type RoutineHttpDeps } from "./broker-routines-http.js";
+import { handleTrackerRoute, type TrackerHttpDeps } from "./broker-trackers-http.js";
 import { handleDeskRoute, type DeskHttpDeps } from "./broker-desk-http.js";
 import { handleWorkspaceSuggestionRoute, type WorkspaceSuggestionsHttpDeps } from "./workspace-suggestions/http.js";
 import { handleWorktreeRetirementRoute, type WorktreeRetirementHttpDeps } from "./broker-worktree-retirement-http.js";
@@ -317,6 +318,8 @@ export type BrokerHttpRouterDeps = {
   verifyTurnCredential?: (credential: unknown) => TurnCredentialClaims;
   /** Scheduled routines that post to the Feed (/v1/routines). */
   routines?: RoutineHttpDeps;
+  /** Deterministic trackers that watch external jobs and fire callbacks (/v1/trackers). */
+  trackers?: TrackerHttpDeps;
   /** Local Desk conduit for routine callouts and loose ends (/v1/desk). */
   desk?: DeskHttpDeps;
   workspaceSuggestions?: WorkspaceSuggestionsHttpDeps;
@@ -1484,6 +1487,7 @@ export function createBrokerHttpRouter(
   if (await handleShowRoute(request, response, url, deps.shows ?? { snapshot: () => ({ agents: {}, endpoints: {} }) })) return;
   if (await handlePostRoute(request, response, url, deps.posts ?? { snapshot: () => ({ agents: {}, endpoints: {} }) })) return;
   if (await handleRoutineRoute(request, response, url, deps.routines ?? {})) return;
+  if (await handleTrackerRoute(request, response, url, deps.trackers ?? {})) return;
   if (await handleDeskRoute(request, response, url, deps.desk ?? {})) return;
   if (await handleWorkspaceSuggestionRoute(request, response, url, deps.workspaceSuggestions ?? {})) return;
   if (await handleWorktreeRetirementRoute(request, response, url, deps.worktreeRetirement ?? {})) return;
