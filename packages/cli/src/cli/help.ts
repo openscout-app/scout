@@ -34,7 +34,7 @@ export function renderScoutHelp(version = "0.2.19", detail = false, extensions: 
     "",
     "Inspect:",
     "  status       Check a task handle, or list blocked/failed work",
-    "  who          List available agents (machines: hosts)",
+    "  who          Agent roster (machines: hosts)",
     "  search       Search past agent sessions",
     "",
     "Manage:",
