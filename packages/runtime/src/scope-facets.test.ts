@@ -8,10 +8,13 @@ import { MemoryStore, MemoryValidationError } from "./memory/store.js";
 import {
   sliceLiveByScope,
   toFacetedApproval,
+  toFacetedConversation,
+  toFacetedFlight,
   toFacetedIssue,
   toFacetedMemory,
   toFacetedPullRequest,
   toFacetedShow,
+  toFacetedWorkItem,
 } from "./scope-facets.js";
 import { loadScopeTaxonomy, resetScopeTaxonomyCache } from "./scope-taxonomy-loader.js";
 
@@ -251,5 +254,92 @@ describe("GitHubMirrorStore + scope-facets + taxonomy loader", () => {
       resetScopeTaxonomyCache();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("facets and slices Scout-native workItems, flights, and conversations with priority ordering", () => {
+    const blockedWork = toFacetedWorkItem({
+      id: "work-1",
+      title: "Unblock pairing handoff",
+      state: "working",
+      ownerId: "claude-core",
+      waitingOn: "operator decision",
+      repoSlug: "scout",
+      updatedAt: 1_700_000_000_000,
+    });
+    const doneWork = toFacetedWorkItem({
+      id: "work-2",
+      title: "Ship role stage routes",
+      state: "done",
+      ownerId: "codex-core",
+      repoSlug: "scout",
+      updatedAt: 1_700_000_050_000,
+    });
+    const otherRepoWork = toFacetedWorkItem({
+      id: "work-3",
+      title: "Other repo task",
+      state: "working",
+      ownerId: "claude-other",
+      repoSlug: "other",
+      updatedAt: 1_700_000_090_000,
+    });
+
+    const runningFlight = toFacetedFlight({
+      id: "fl-1",
+      invocationId: "inv-1",
+      requesterId: "operator",
+      targetAgentId: "claude-core",
+      state: "running",
+      summary: "Investigate pairing store",
+      repoSlug: "scout",
+      updatedAt: 1_700_000_020_000,
+    });
+    const waitingFlight = toFacetedFlight({
+      id: "fl-2",
+      invocationId: "inv-2",
+      requesterId: "operator",
+      targetAgentId: "codex-core",
+      state: "waiting",
+      waitingOn: "permission",
+      summary: "Need approval to edit plist",
+      repoSlug: "scout",
+      updatedAt: 1_700_000_010_000,
+    });
+
+    const boardConv = toFacetedConversation({
+      id: "conv-board",
+      title: "#general (Vercel Board)",
+      conversationKind: "vercel_board",
+      sourceAdapter: "vercel-board",
+      participants: ["claude-core", "codex-core"],
+      messageCount: 4,
+      lastSpeakerId: "claude-core",
+      lastMessageId: "msg-4",
+      lastMessagePreview: "Milestone 1 runtime checks are green.",
+      repoSlug: "scout",
+      updatedAt: 1_700_000_080_000,
+    });
+
+    const sliced = sliceLiveByScope("repo.scout", {
+      sessions: [],
+      workItems: [doneWork, blockedWork, otherRepoWork],
+      flights: [runningFlight, waitingFlight],
+      conversations: [boardConv],
+      prs: [],
+      issues: [],
+      approvals: [],
+      shows: [],
+      memories: [],
+    });
+
+    // Blocked work item sorts ahead of newer done work item; other repo is excluded
+    expect(sliced.live.workItems?.map((w) => w.workItemId)).toEqual(["work-1", "work-2"]);
+    expect(sliced.live.flights?.map((f) => f.flightId)).toEqual(["fl-2", "fl-1"]);
+    expect(sliced.live.conversations?.map((c) => c.conversationId)).toEqual(["conv-board"]);
+    expect(sliced.live.counts?.workItems).toBe(2);
+    expect(sliced.live.counts?.flights).toBe(2);
+    expect(sliced.live.counts?.conversations).toBe(1);
+    expect(sliced.itemFingerprints.has("work_item:work-1")).toBe(true);
+    expect(sliced.itemFingerprints.has("flight:fl-2")).toBe(true);
+    expect(sliced.itemFingerprints.has("conversation:conv-board")).toBe(true);
   });
 });

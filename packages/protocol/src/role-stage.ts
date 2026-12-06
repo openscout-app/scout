@@ -50,6 +50,8 @@ export type RoleDefinitionMetadata = {
   hasView?: boolean;
   /** Where this role folder lives (distinct from scopeExpr which selects matching records). */
   origin?: RoleOrigin;
+  /** Directory path where the role folder was discovered (local host only). */
+  originPath?: string | null;
   /** Content digest of view/index.tsx for deterministic cache busting & trust tracking. */
   viewDigest?: string | null;
   /** Content digest of the role folder (agent.ts, routine.ts, instructions.md, limits.ts). */
@@ -156,13 +158,63 @@ export type RoleStageProvenance = {
 
 export type FacetedItemBase = {
   id: string;
-  kind: "session" | "pr" | "issue" | "approval" | "show" | "memory";
+  kind: "session" | "work_item" | "flight" | "conversation" | "pr" | "issue" | "approval" | "show" | "memory";
   title: string;
   url?: string | null;
   repoSlug?: string | null;
   facets: readonly string[];
   fingerprint: string;
   updatedAt: number;
+};
+
+export type FacetedWorkItem = FacetedItemBase & {
+  kind: "work_item";
+  workItemId: string;
+  state: string;
+  acceptanceState: string | null;
+  ownerId: string | null;
+  requestedById: string | null;
+  parentId: string | null;
+  conversationId: string | null;
+  summary: string | null;
+  waitingOn: string | null;
+  progressLabel: string | null;
+  sourceAdapter: string | null;
+  boardTitle: string | null;
+};
+
+export type FacetedFlight = FacetedItemBase & {
+  kind: "flight";
+  flightId: string;
+  invocationId: string;
+  requesterId: string;
+  targetAgentId: string;
+  state: string;
+  summary: string | null;
+  waitingOn: string | null;
+  error: string | null;
+  sessionId: string | null;
+  startedAt: number | null;
+  completedAt: number | null;
+};
+
+export type FacetedConversationMessage = {
+  id: string;
+  actorId: string;
+  body: string;
+  createdAt: number;
+};
+
+export type FacetedConversation = FacetedItemBase & {
+  kind: "conversation";
+  conversationId: string;
+  conversationKind: string;
+  sourceAdapter: string | null;
+  participants: readonly string[];
+  messageCount: number;
+  lastSpeakerId: string | null;
+  lastMessagePreview: string | null;
+  recentMessages: readonly FacetedConversationMessage[];
 };
 
 export type FacetedPullRequest = FacetedItemBase & {
@@ -227,6 +279,9 @@ export type FacetedShow = FacetedItemBase & {
 
 export type RoleStageLiveCounts = {
   sessions: number;
+  workItems?: number;
+  flights?: number;
+  conversations?: number;
   prs: number;
   issues: number;
   approvals: number;
@@ -236,6 +291,9 @@ export type RoleStageLiveCounts = {
 
 export type RoleStageLiveSlice = {
   sessions: readonly FacetedSession[];
+  workItems?: readonly FacetedWorkItem[];
+  flights?: readonly FacetedFlight[];
+  conversations?: readonly FacetedConversation[];
   prs: readonly FacetedPullRequest[];
   issues: readonly FacetedIssue[];
   approvals: readonly FacetedApproval[];

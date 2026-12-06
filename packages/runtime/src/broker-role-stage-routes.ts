@@ -22,13 +22,19 @@ import { RoleMaterializer, openMaterializationStore, type SqliteMaterializationS
 import {
   sliceLiveByScope,
   toFacetedApproval,
+  toFacetedConversation,
+  toFacetedFlight,
   toFacetedIssue,
   toFacetedMemory,
   toFacetedPullRequest,
   toFacetedSession,
   toFacetedShow,
+  toFacetedWorkItem,
   type RawApprovalForFacets,
+  type RawConversationForFacets,
+  type RawFlightForFacets,
   type RawShowForFacets,
+  type RawWorkItemForFacets,
 } from "./scope-facets.js";
 import { loadScopeTaxonomy } from "./scope-taxonomy-loader.js";
 
@@ -39,8 +45,12 @@ export type RoleStageRouteResult = {
 
 export type RoleStageRoutesDeps = {
   readRadar?: () => Promise<ObservedSessionRadar | null>;
+  readWorkItems?: () => Promise<readonly RawWorkItemForFacets[]>;
+  readFlights?: () => Promise<readonly RawFlightForFacets[]>;
+  readConversations?: () => Promise<readonly RawConversationForFacets[]>;
   readApprovals?: () => Promise<readonly RawApprovalForFacets[]>;
   readShows?: () => Promise<readonly RawShowForFacets[]>;
+  resolveContextDirs?: () => readonly string[];
   roleStore?: LocalEveRoleStore;
   materializationStore?: SqliteMaterializationStore;
   githubMirrorStore?: GitHubMirrorStore;
@@ -62,7 +72,7 @@ export function createBrokerRoleStageRoutes(deps: RoleStageRoutesDeps = {}) {
 
   function getRoleStore(): LocalEveRoleStore {
     if (!roleStoreSingleton) {
-      roleStoreSingleton = openLocalEveRoleStore({ env });
+      roleStoreSingleton = openLocalEveRoleStore({ env, resolveContextDirs: deps.resolveContextDirs });
     }
     return roleStoreSingleton;
   }
@@ -151,7 +161,104 @@ export function createBrokerRoleStageRoutes(deps: RoleStageRoutesDeps = {}) {
       };
     }
 
-    // 2. Portable local GitHub mirror — complete pre-match enumeration (no silent LIMIT 500 clipping).
+    // 1b. Scout-native work items, flights, and agent conversations (the agent spine)
+    let workItems: ReturnType<typeof toFacetedWorkItem>[] = [];
+    if (deps.readWorkItems) {
+      try {
+        const raw = await deps.readWorkItems();
+        workItems = raw.map((item) => toFacetedWorkItem(item, taxonomy));
+        collected.workItems = {
+          at: now(),
+          ok: true,
+          coverage: "complete",
+          placement: "portable",
+          itemCount: workItems.length,
+        };
+      } catch (error) {
+        collected.workItems = {
+          at: null,
+          ok: false,
+          coverage: "unavailable",
+          note: error instanceof Error ? error.message : String(error),
+          placement: "portable",
+        };
+      }
+    } else {
+      collected.workItems = {
+        at: null,
+        ok: false,
+        coverage: "unavailable",
+        note: "source not wired",
+        placement: "portable",
+        itemCount: 0,
+      };
+    }
+
+    let flights: ReturnType<typeof toFacetedFlight>[] = [];
+    if (deps.readFlights) {
+      try {
+        const raw = await deps.readFlights();
+        flights = raw.map((item) => toFacetedFlight(item, taxonomy));
+        collected.flights = {
+          at: now(),
+          ok: true,
+          coverage: "complete",
+          placement: "portable",
+          itemCount: flights.length,
+        };
+      } catch (error) {
+        collected.flights = {
+          at: null,
+          ok: false,
+          coverage: "unavailable",
+          note: error instanceof Error ? error.message : String(error),
+          placement: "portable",
+        };
+      }
+    } else {
+      collected.flights = {
+        at: null,
+        ok: false,
+        coverage: "unavailable",
+        note: "source not wired",
+        placement: "portable",
+        itemCount: 0,
+      };
+    }
+
+    let conversations: ReturnType<typeof toFacetedConversation>[] = [];
+    if (deps.readConversations) {
+      try {
+        const raw = await deps.readConversations();
+        conversations = raw.map((item) => toFacetedConversation(item, taxonomy));
+        collected.conversations = {
+          at: now(),
+          ok: true,
+          coverage: "complete",
+          placement: "portable",
+          itemCount: conversations.length,
+        };
+      } catch (error) {
+        collected.conversations = {
+          at: null,
+          ok: false,
+          coverage: "unavailable",
+          note: error instanceof Error ? error.message : String(error),
+          placement: "portable",
+        };
+      }
+    } else {
+      collected.conversations = {
+        at: null,
+        ok: false,
+        coverage: "unavailable",
+        note: "source not wired",
+        placement: "portable",
+        itemCount: 0,
+      };
+    }
+
+    // 2. Portable local GitHub mirror — optional role-specific enrichment.
     let prs: ReturnType<typeof toFacetedPullRequest>[] = [];
     let issues: ReturnType<typeof toFacetedIssue>[] = [];
     try {
@@ -259,6 +366,9 @@ export function createBrokerRoleStageRoutes(deps: RoleStageRoutesDeps = {}) {
     return {
       allLive: {
         sessions,
+        workItems,
+        flights,
+        conversations,
         prs,
         issues,
         approvals,
@@ -416,14 +526,15 @@ export function createBrokerRoleStageRoutes(deps: RoleStageRoutesDeps = {}) {
     async getRoleStage(slug: string, url: URL): Promise<RoleStageRouteResult> {
       const workspaceId = url.searchParams.get("workspaceId")?.trim() || "default";
       const viewerId = url.searchParams.get("viewerId")?.trim() || undefined;
+      const contextDir = url.searchParams.get("cwd")?.trim() || undefined;
       const limitRaw = url.searchParams.get("limit");
       const limitPerKind = limitRaw ? Math.max(1, Math.min(200, Number.parseInt(limitRaw, 10) || 50)) : undefined;
 
       const loadedTax = loadScopeTaxonomy({ env });
       const roleStore = getRoleStore();
       const role =
-        roleStore.getCachedRole(slug, workspaceId) ??
-        (await roleStore.activateRole(slug, workspaceId, { taxonomy: loadedTax.taxonomy }));
+        roleStore.getCachedRole(slug, workspaceId, contextDir) ??
+        (await roleStore.activateRole(slug, workspaceId, { taxonomy: loadedTax.taxonomy, contextDir }));
       if (!role) {
         return { status: 404, body: { error: "role_not_found", slug } };
       }
@@ -446,12 +557,13 @@ export function createBrokerRoleStageRoutes(deps: RoleStageRoutesDeps = {}) {
 
     async materializeRole(
       slug: string,
-      body: { force?: boolean; workspaceId?: string; viewerId?: string },
+      body: { force?: boolean; workspaceId?: string; viewerId?: string; cwd?: string },
     ): Promise<RoleStageRouteResult> {
       const workspaceId = body.workspaceId?.trim() || "default";
+      const contextDir = body.cwd?.trim() || undefined;
       const loadedTax = loadScopeTaxonomy({ env });
       const roleStore = getRoleStore();
-      const role = await roleStore.activateRole(slug, workspaceId, { taxonomy: loadedTax.taxonomy });
+      const role = await roleStore.activateRole(slug, workspaceId, { taxonomy: loadedTax.taxonomy, contextDir });
       if (!role) {
         return { status: 404, body: { error: "role_not_found", slug } };
       }
@@ -529,6 +641,131 @@ export function createBrokerRoleStageRoutes(deps: RoleStageRoutesDeps = {}) {
         seenItems,
       });
       return { status: 200, body: res };
+    },
+
+    async listRoleDefinitions(url: URL): Promise<RoleStageRouteResult> {
+      const workspaceId = url.searchParams.get("workspaceId")?.trim() || "default";
+      const contextDir = url.searchParams.get("cwd")?.trim() || undefined;
+      const roleStore = getRoleStore();
+      const roles = await roleStore.listRoles(workspaceId, contextDir);
+      return {
+        status: 200,
+        body: {
+          schema: "scout.role-definitions/v1",
+          workspaceId,
+          roles: roles.map((r) => ({
+            slug: r.slug,
+            title: r.title,
+            summary: r.summary ?? null,
+            scope: r.scope,
+            origin: r.origin ?? "local",
+            originPath: r.originPath ?? r.folderPath,
+            hasView: r.hasView === true,
+            binding: r.binding ?? null,
+            configError: r.configError ?? null,
+          })),
+        },
+      };
+    },
+
+    async mutateRoleMemory(
+      slug: string,
+      body: {
+        action?: "put" | "pin" | "unpin" | "supersede" | "forget";
+        workspaceId?: string;
+        id?: string;
+        title?: string;
+        body?: string;
+        scope?: string;
+        facets?: string[];
+        tags?: string[];
+        pinned?: boolean;
+        trust?: "explicit" | "receipt" | "inferred";
+      },
+    ): Promise<RoleStageRouteResult> {
+      const cleanSlug = slug.trim().toLowerCase();
+      const workspaceId = body.workspaceId?.trim() || "default";
+      const action = body.action ?? "put";
+      const loadedTax = loadScopeTaxonomy({ env });
+      const store = getMemStore();
+
+      try {
+        if (action === "put") {
+          const title = typeof body.title === "string" ? body.title.trim() : "";
+          const text = typeof body.body === "string" ? body.body.trim() : "";
+          if (!title) {
+            return { status: 400, body: { error: "missing_title", message: "Memory title is required." } };
+          }
+          const entry = store.put({
+            workspaceId,
+            scope: body.scope?.trim() || `role:${cleanSlug}`,
+            title,
+            body: text || title,
+            facets: Array.isArray(body.facets) ? body.facets : [],
+            tags: Array.isArray(body.tags) ? body.tags : [],
+            taxonomy: loadedTax.taxonomy,
+            pinned: body.pinned === true,
+            trust: body.trust ?? "explicit",
+          });
+          return { status: 200, body: { ok: true, action, entry } };
+        }
+
+        const rawId = typeof body.id === "string" ? body.id.trim() : "";
+        const entryId = rawId.startsWith("memory:") ? rawId.slice("memory:".length) : rawId;
+        if (!entryId) {
+          return { status: 400, body: { error: "missing_id", message: "Memory id is required." } };
+        }
+
+        if (action === "forget") {
+          const forgotten = store.forget(entryId);
+          return { status: 200, body: { ok: true, action, entry: forgotten } };
+        }
+
+        const existing = store.get(entryId);
+        if (!existing) {
+          return { status: 404, body: { error: "memory_not_found", id: entryId } };
+        }
+
+        if (action === "pin" || action === "unpin") {
+          const updated = store.supersede(entryId, {
+            title: existing.title,
+            body: existing.body,
+            tags: existing.tags,
+            facets: existing.facets,
+            taxonomy: loadedTax.taxonomy,
+            pinned: action === "pin",
+            trust: existing.trust,
+            sourceRef: existing.sourceRef,
+          });
+          return { status: 200, body: { ok: true, action, entry: updated.entry, superseded: updated.superseded } };
+        }
+
+        if (action === "supersede") {
+          const title = typeof body.title === "string" && body.title.trim() ? body.title.trim() : existing.title;
+          const text = typeof body.body === "string" && body.body.trim() ? body.body.trim() : existing.body;
+          const updated = store.supersede(entryId, {
+            title,
+            body: text,
+            tags: Array.isArray(body.tags) ? body.tags : existing.tags,
+            facets: Array.isArray(body.facets) ? body.facets : existing.facets,
+            taxonomy: loadedTax.taxonomy,
+            pinned: typeof body.pinned === "boolean" ? body.pinned : existing.pinned,
+            trust: body.trust ?? existing.trust,
+            sourceRef: existing.sourceRef,
+          });
+          return { status: 200, body: { ok: true, action, entry: updated.entry, superseded: updated.superseded } };
+        }
+
+        return { status: 400, body: { error: "invalid_action", action } };
+      } catch (error) {
+        return {
+          status: 400,
+          body: {
+            error: "memory_mutation_failed",
+            message: error instanceof Error ? error.message : String(error),
+          },
+        };
+      }
     },
   };
 }

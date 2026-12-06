@@ -435,4 +435,164 @@ describe("Eve role store + isolated RoleMaterializer", () => {
       rmSync(rootDir, { recursive: true, force: true });
     }
   });
+
+  test("cascading multi-level role discovery (repo > workspace > host) with default repo scope and Scout spine + memory mutations", async () => {
+    const tmpBase = mkdtempSync(join(tmpdir(), "scout-cascade-roles-"));
+    const hostAgents = join(tmpBase, "home-agents");
+    const wsRoot = join(tmpBase, "openscout");
+    const wsAgents = join(wsRoot, ".agents");
+    const repoRoot = join(wsRoot, "scout");
+    const repoAgents = join(repoRoot, ".agents");
+
+    mkdirSync(join(repoRoot, ".git"), { recursive: true });
+    mkdirSync(join(hostAgents, "pm-overview"), { recursive: true });
+    mkdirSync(join(wsAgents, "pm-overview"), { recursive: true });
+    mkdirSync(join(repoAgents, "eng-overview"), { recursive: true });
+
+    writeFileSync(
+      join(hostAgents, "pm-overview", "agent.ts"),
+      `export default { title: "Host PM", scope: "*" };\n`,
+      "utf8",
+    );
+    writeFileSync(
+      join(wsAgents, "pm-overview", "agent.ts"),
+      `export default { title: "Workspace PM" };\n`,
+      "utf8",
+    );
+    writeFileSync(
+      join(wsAgents, "pm-overview", "routine.ts"),
+      `export default {
+        triggers: { onScopeChange: { debounceSec: 0 } },
+        materialize({ live }) {
+          return {
+            payload: {
+              workCount: (live.workItems ?? []).length,
+              flightCount: (live.flights ?? []).length,
+              conversationCount: (live.conversations ?? []).length,
+              milestoneCount: live.memories.filter((m) => m.facets.includes("kind.milestone")).length,
+            },
+          };
+        },
+      };\n`,
+      "utf8",
+    );
+    // Repo-level role omits `scope` -> should automatically default to `repo.scout`!
+    writeFileSync(
+      join(repoAgents, "eng-overview", "agent.ts"),
+      `export default { title: "Scout Core TLM" };\n`,
+      "utf8",
+    );
+
+    const { createBrokerRoleStageRoutes } = await import("./broker-role-stage-routes.js");
+    const { openGitHubMirrorStore } = await import("./github-mirror.js");
+    const { openMemoryStore } = await import("./memory/store.js");
+
+    const ghMirror = openGitHubMirrorStore({ path: ":memory:" });
+    const memStore = openMemoryStore({ path: ":memory:" });
+    const matStore = openMaterializationStore({ path: ":memory:" });
+    const roleStore = openLocalEveRoleStore({
+      env: { OPENSCOUT_GLOBAL_AGENTS_DIR: hostAgents },
+      resolveContextDirs: () => [repoRoot],
+    });
+    const routes = createBrokerRoleStageRoutes({
+      roleStore,
+      materializationStore: matStore,
+      githubMirrorStore: ghMirror,
+      memoryStore: memStore,
+      readWorkItems: async () => [
+        {
+          id: "w1",
+          title: "Land agent-centric role spine",
+          state: "working",
+          ownerId: "claude-scout",
+          repoSlug: "scout",
+          updatedAt: 1_700_000_000_000,
+        },
+      ],
+      readFlights: async () => [
+        {
+          id: "f1",
+          invocationId: "inv1",
+          requesterId: "operator",
+          targetAgentId: "claude-scout",
+          state: "running",
+          summary: "Wiring work items into role stage",
+          repoSlug: "scout",
+          updatedAt: 1_700_000_000_000,
+        },
+      ],
+      readConversations: async () => [
+        {
+          id: "c1",
+          title: "#general (Vercel Board)",
+          conversationKind: "vercel_board",
+          sourceAdapter: "vercel-board",
+          participants: ["claude-scout", "codex-web"],
+          messageCount: 2,
+          lastSpeakerId: "claude-scout",
+          lastMessageId: "m2",
+          lastMessagePreview: "Ready for web UI hookup",
+          repoSlug: "scout",
+          updatedAt: 1_700_000_000_000,
+        },
+      ],
+    });
+
+    try {
+      const defsRes = await routes.listRoleDefinitions(new URL("http://local/v1/roles/definitions"));
+      expect(defsRes.status).toBe(200);
+      const defs = (defsRes.body as { roles: Array<{ slug: string; title: string; origin: string; scope: string }> }).roles;
+      const eng = defs.find((r) => r.slug === "eng-overview");
+      const pm = defs.find((r) => r.slug === "pm-overview");
+      expect(eng?.origin).toBe("repo");
+      expect(eng?.scope).toBe("repo.scout");
+      // Workspace pm-overview overrides host pm-overview
+      expect(pm?.origin).toBe("workspace");
+      expect(pm?.title).toBe("Workspace PM");
+
+      // Add a milestone memory via POST /v1/roles/pm-overview/memory
+      const putRes = await routes.mutateRoleMemory("pm-overview", {
+        action: "put",
+        title: "M1: Agent-centric PM & TLM overviews",
+        body: "Live sessions, work items, flights, and conversations materialized without GitHub.",
+        facets: ["kind.milestone", "repo.scout"],
+        pinned: true,
+      });
+      expect(putRes.status).toBe(200);
+      const memId = (putRes.body as { entry: { id: string } }).entry.id;
+
+      // Materialize workspace pm-overview and confirm all Scout-native spine streams + milestone flowed in
+      const matRes = await routes.materializeRole("pm-overview", { force: true });
+      expect(matRes.status).toBe(200);
+      const stage = (matRes.body as {
+        stage: {
+          materialized: { data: { workCount: number; flightCount: number; conversationCount: number; milestoneCount: number } };
+          live: { workItems: unknown[]; flights: unknown[]; conversations: unknown[]; memories: unknown[] };
+        };
+      }).stage;
+      expect(stage.materialized.data).toEqual({
+        workCount: 1,
+        flightCount: 1,
+        conversationCount: 1,
+        milestoneCount: 1,
+      });
+      expect(stage.live.workItems).toHaveLength(1);
+      expect(stage.live.flights).toHaveLength(1);
+      expect(stage.live.conversations).toHaveLength(1);
+
+      // Unpin and forget memory cleanly
+      const unpinRes = await routes.mutateRoleMemory("pm-overview", { action: "unpin", id: memId });
+      expect(unpinRes.status).toBe(200);
+      const unpinnedId = (unpinRes.body as { entry: { id: string; pinned: boolean } }).entry.id;
+      expect((unpinRes.body as { entry: { pinned: boolean } }).entry.pinned).toBe(false);
+      const forgetRes = await routes.mutateRoleMemory("pm-overview", { action: "forget", id: unpinnedId });
+      expect(forgetRes.status).toBe(200);
+    } finally {
+      routes.close();
+      ghMirror.close();
+      memStore.close();
+      matStore.close();
+      rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
 });
