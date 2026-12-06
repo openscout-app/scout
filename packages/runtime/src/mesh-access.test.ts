@@ -163,3 +163,32 @@ test("a service credential cannot also act as an owner device, and delegation ID
   expect(() => store.verifyDelegation(changed, f.now)).toThrow("delegation IDs are immutable");
   db.close();
 });
+
+test("scout-access/1 certificates require hybrid Ed25519 + ML-DSA-65 signatures and reject stripped or forged PQ co-signatures", () => {
+  const f = accessTestFixture();
+  expect(typeof f.policy.pqSignature).toBe("string");
+  expect(typeof f.grant.pqSignature).toBe("string");
+  expect(typeof f.delegation.pqSignature).toBe("string");
+
+  // Stripping pqSignature from a hybrid policy or delegation fails closed.
+  const { pqSignature: _strippedPolicyPq, ...classicalPolicy } = f.policy;
+  expect(() => validateAccessPolicy(classicalPolicy as AccessPolicy, f.now)).toThrow("peer_not_post_quantum");
+  const { pqSignature: _strippedDelegationPq, ...classicalDelegation } = f.delegation;
+  expect(() => validateAccessDelegation(classicalDelegation as AccessDelegation, f.policy, f.audience, f.now)).toThrow("peer_not_post_quantum");
+
+  // Re-signing a classical-only principal (no pqPublicKey / pqSignature) fails closed by default.
+  const classicalOwner = { ...f.owner, pqSigning: undefined };
+  const classicalRoot = { id: f.policy.root.id, publicKey: f.policy.root.publicKey, kind: "person" as const, label: "Classical" };
+  const { signature: _s, pqSignature: _p, ...unsignedPolicy } = f.policy;
+  const classicalSigned = signAccessArtifact<AccessPolicy>(classicalOwner, { ...unsignedPolicy, root: classicalRoot, members: [] });
+  expect(() => validateAccessPolicy(classicalSigned, f.now)).toThrow("peer_not_post_quantum");
+
+  // Tampering with pqSignature (even with valid Ed25519 over the tampered pqSignature) fails ML-DSA-65 verification.
+  const tamperedPqSig = Buffer.from(f.policy.pqSignature!, "base64");
+  tamperedPqSig[0]! ^= 0xff;
+  const { signature: _oldSig, ...policyWithoutEd } = f.policy;
+  const forgedPqPolicy = { ...policyWithoutEd, pqSignature: tamperedPqSig.toString("base64") };
+  // Re-sign Ed25519 over the tampered pqSignature to prove ML-DSA-65 independently rejects it.
+  const reSignedClassical = signAccessArtifact<AccessPolicy>(classicalOwner, forgedPqPolicy as unknown as Omit<AccessPolicy, "signature" | "pqSignature">);
+  expect(() => validateAccessPolicy({ ...reSignedClassical, pqSignature: tamperedPqSig.toString("base64") }, f.now)).toThrow();
+});

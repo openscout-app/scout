@@ -25,6 +25,7 @@ import {
 } from "../../../broker/service.ts";
 import {
   SecureTransport,
+  type HandshakePattern,
   type SocketLike,
   type KeyPair,
   type QRPayload,
@@ -268,7 +269,7 @@ export function connectToRelay(
     peer?.transport.receive(payload);
   }
 
-  function createSecurePeer(clientId: string, pattern?: "XX" | "IK"): RelayPeerState | undefined {
+  function createSecurePeer(clientId: string, pattern?: HandshakePattern): RelayPeerState | undefined {
     if (!ws) return undefined;
 
     const peer: RelayPeerState = {
@@ -279,11 +280,13 @@ export function connectToRelay(
       trustedPeer: false,
     };
 
+    let closedByTransport = false;
     const socketAdapter: SocketLike = {
       send: (data) => {
         sendRelayMessage(clientId, data);
       },
       close: (code, reason) => {
+        closedByTransport = true;
         sendRelayClose(clientId, code, reason);
       },
     };
@@ -330,7 +333,9 @@ export function connectToRelay(
           console.error("[relay-client] secure transport error:", err.message);
           log.error("trns:cry", `decrypt failed for ${clientId} — resetting handshake: ${err.message}`);
           events?.onError?.({ relayUrl: eventRelayUrl, room: qrPayload.room, error: err });
-          sendRelayClose(clientId, 4002, "Transport reset");
+          if (!closedByTransport) {
+            sendRelayClose(clientId, 4002, "Transport reset");
+          }
           teardownSecurePeer(clientId);
         },
 
@@ -857,18 +862,31 @@ function buildRelayUrl(baseUrl: string, roomId: string, bridgePublicKey?: string
   return url.toString();
 }
 
-export function detectHandshakePattern(payload: string): "XX" | "IK" | null {
+export function detectHandshakePattern(payload: string): HandshakePattern | null {
   try {
-    const wire = JSON.parse(payload) as { phase?: string; payload?: string; pattern?: unknown };
+    const wire = JSON.parse(payload) as { phase?: string; payload?: string; pattern?: string };
     if (wire.phase !== "handshake" || typeof wire.payload !== "string") {
       return null;
     }
     // A post-quantum initiator names its pattern on the first message. Trust
     // that over the size: an XXhfs first message carries the ML-KEM-768 key,
     // so it is far over 32 bytes and would otherwise be taken for IK.
-    if (wire.pattern === "XX" || wire.pattern === "XXhfs") return "XX";
-    if (wire.pattern === "IK" || wire.pattern === "IKhfs") return "IK";
+    if (
+      wire.pattern === "XXhfs" ||
+      wire.pattern === "IKhfs" ||
+      wire.pattern === "XX" ||
+      wire.pattern === "IK"
+    ) {
+      return wire.pattern;
+    }
     const handshakePayload = Uint8Array.from(atob(wire.payload), (char) => char.charCodeAt(0));
+    // Msg 0 sizes:
+    // - Classical XX: 32 bytes (e)
+    // - Classical IK: >= 96 bytes (e + enc(s) + tag)
+    // - Hybrid XXhfs: 1216 bytes (e + ML-KEM-768 ek)
+    // - Hybrid IKhfs: >= 1280 bytes (e + ML-KEM-768 ek + enc(s) + tag)
+    if (handshakePayload.length >= 1280) return "IKhfs";
+    if (handshakePayload.length >= 1216) return "XXhfs";
     return handshakePayload.length > 32 ? "IK" : "XX";
   } catch {
     return null;

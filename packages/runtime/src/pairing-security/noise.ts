@@ -130,6 +130,11 @@ class CipherState {
     return this.key !== null;
   }
 
+  destroy(): void {
+    this.key?.fill(0);
+    this.key = null;
+  }
+
   encryptWithAd(ad: Uint8Array, plaintext: Uint8Array): Uint8Array {
     if (!this.key) return plaintext;
     if (this.nonce >= MAX_NONCE) throw new Error("Noise: nonce exhausted");
@@ -221,6 +226,12 @@ class SymmetricState {
 
   deriveSessionSecret(label: string): Uint8Array {
     return hkdf(sha256, this.ck, new TextEncoder().encode(label), this.h, 32);
+  }
+
+  destroy(): void {
+    this.ck.fill(0);
+    this.h.fill(0);
+    this.cipher.destroy();
   }
 }
 
@@ -382,7 +393,11 @@ export class NoiseHandshake {
           }
           const { cipherText, sharedSecret } = ml_kem768.encapsulate(this.re1);
           parts.push(this.ss.encryptAndHash(cipherText));
-          this.ss.mixKey(sharedSecret);
+          try {
+            this.ss.mixKey(sharedSecret);
+          } finally {
+            sharedSecret.fill(0);
+          }
           break;
         }
         case "s": {
@@ -450,9 +465,16 @@ export class NoiseHandshake {
           if (cipherText.length !== MLKEM768_CIPHERTEXT_BYTES) {
             throw new Error("Noise: invalid ML-KEM-768 ciphertext length");
           }
-          const sharedSecret = ml_kem768.decapsulate(cipherText, this.e1.secretKey);
+          const localKem = this.e1;
           this.e1 = null; // Destroy ephemeral secret key immediately after decapsulation
-          this.ss.mixKey(sharedSecret);
+          let sharedSecret: Uint8Array | undefined;
+          try {
+            sharedSecret = ml_kem768.decapsulate(cipherText, localKem.secretKey);
+            this.ss.mixKey(sharedSecret);
+          } finally {
+            localKem.secretKey.fill(0);
+            sharedSecret?.fill(0);
+          }
           break;
         }
         case "s": {
@@ -488,6 +510,14 @@ export class NoiseHandshake {
     const handshakeHash = this.ss.getHandshakeHash();
     const postQuantum = isHybridPattern(this.patternName);
     const pushSecret = this.ss.deriveSessionSecret("openscout.push.v2");
+
+    // Zeroize ephemeral handshake key material and chaining state once transport
+    // cipher states and session-bound secrets have been derived.
+    this.e?.privateKey.fill(0);
+    this.e = null;
+    this.e1?.secretKey.fill(0);
+    this.e1 = null;
+    this.ss.destroy();
 
     // c1 is initiator→responder, c2 is responder→initiator.
     const [sendCipher, recvCipher] =
@@ -526,7 +556,12 @@ export class NoiseHandshake {
     if (!myPrivate) throw new Error(`Noise: missing local ${myType} key for DH(${token})`);
     if (!theirPublic) throw new Error(`Noise: missing remote ${theirType} key for DH(${token})`);
 
-    this.ss.mixKey(dh(myPrivate, theirPublic));
+    const shared = dh(myPrivate, theirPublic);
+    try {
+      this.ss.mixKey(shared);
+    } finally {
+      shared.fill(0);
+    }
   }
 }
 

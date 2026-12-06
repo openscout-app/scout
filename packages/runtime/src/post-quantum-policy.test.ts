@@ -2,6 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 
 import {
   ALLOW_CLASSICAL_CRYPTO_ENV,
+  ALLOW_CLASSICAL_CRYPTO_UNTIL_ENV,
+  MAX_CLASSICAL_OVERRIDE_WINDOW_MS,
   PeerNotPostQuantumError,
   allowClassical,
   isPeerNotPostQuantum,
@@ -61,5 +63,30 @@ describe("post-quantum policy", () => {
     expect(postQuantumStatus({}).refusals).toHaveLength(2);
     for (let index = 0; index < 100; index += 1) recordPostQuantumRefusal({ channel: "hub", peer: `r${index}`, reason: "v1" });
     expect(listPostQuantumRefusals().length).toBe(64);
+  });
+
+  test("time-bounded override auto-expires, caps at 24h, and strict status attests exact primitives", () => {
+    const now = 1_750_000_000_000;
+    const strict = postQuantumStatus({}, now);
+    expect(strict.strict).toBe(true);
+    expect(strict.primitives.meshTls).toContain("X25519MLKEM768");
+    expect(strict.primitives.accessCertificates).toContain("ML-DSA-65");
+    expect(strict.primitives.hub).toContain("ML-KEM-768");
+
+    // Expired timestamp is ignored.
+    const expired = postQuantumStatus({ [ALLOW_CLASSICAL_CRYPTO_UNTIL_ENV]: String(now - 1) }, now);
+    expect(expired.strict).toBe(true);
+
+    // Active timestamp within 24h enables override and reports expiry.
+    const soon = now + 60_000;
+    const active = postQuantumStatus({ [ALLOW_CLASSICAL_CRYPTO_UNTIL_ENV]: String(soon) }, now);
+    expect(active.strict).toBe(false);
+    expect(active.classicalAllowedUntil).toBe(soon);
+    expect(active.classicalAllowedBy).toContain(ALLOW_CLASSICAL_CRYPTO_UNTIL_ENV);
+
+    // Far-future timestamp is capped at 24h from now.
+    const capped = postQuantumStatus({ [ALLOW_CLASSICAL_CRYPTO_UNTIL_ENV]: String(now + 30 * 24 * 60 * 60 * 1_000) }, now);
+    expect(capped.strict).toBe(false);
+    expect(capped.classicalAllowedUntil).toBe(now + MAX_CLASSICAL_OVERRIDE_WINDOW_MS);
   });
 });

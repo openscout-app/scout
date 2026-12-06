@@ -153,9 +153,13 @@ function deriveKeyV2(
   recipientPqPublicKey: Uint8Array,
 ): Buffer {
   const ikm = Buffer.concat([pqSharedSecret, x25519SharedSecret]);
-  const pqTranscriptHash = createHash("sha256").update(pqCiphertext).update(recipientPqPublicKey).digest();
-  const info = Buffer.concat([ephemeralPublicKey, recipientPublicKey, pqTranscriptHash]);
-  return Buffer.from(hkdfSync("sha256", ikm, LABEL_V2, info, 32));
+  try {
+    const pqTranscriptHash = createHash("sha256").update(pqCiphertext).update(recipientPqPublicKey).digest();
+    const info = Buffer.concat([ephemeralPublicKey, recipientPublicKey, pqTranscriptHash]);
+    return Buffer.from(hkdfSync("sha256", ikm, LABEL_V2, info, 32));
+  } finally {
+    ikm.fill(0);
+  }
 }
 
 export function frameChunk(header: HubChunkHeader, data: Uint8Array): Buffer {
@@ -186,40 +190,55 @@ export function sealHubChunk(
 ): Buffer {
   const ephemeral = generateEphemeralX25519KeyPair();
   const x25519Shared = x25519(ephemeral.privateKey, recipientPublicKey);
+  ephemeral.privateKey.fill(0);
   const nonce = randomBytes(NONCE_BYTES);
 
-  if (recipientPqPublicKey) {
-    if (recipientPqPublicKey.length !== HUB_MLKEM768_PUBLIC_KEY_BYTES) {
-      throw new Error(`ML-KEM-768 public key must be ${HUB_MLKEM768_PUBLIC_KEY_BYTES} bytes`);
+  try {
+    if (recipientPqPublicKey) {
+      if (recipientPqPublicKey.length !== HUB_MLKEM768_PUBLIC_KEY_BYTES) {
+        throw new Error(`ML-KEM-768 public key must be ${HUB_MLKEM768_PUBLIC_KEY_BYTES} bytes`);
+      }
+      const { cipherText: pqCiphertext, sharedSecret: pqShared } = ml_kem768.encapsulate(recipientPqPublicKey);
+      let key: Buffer | undefined;
+      try {
+        key = deriveKeyV2(pqShared, x25519Shared, ephemeral.publicKey, recipientPublicKey, pqCiphertext, recipientPqPublicKey);
+        const cipher = createCipheriv("aes-256-gcm", key, nonce);
+        cipher.setAAD(LABEL_V2);
+        const ciphertext = Buffer.concat([cipher.update(frameChunk(header, data)), cipher.final()]);
+        return Buffer.concat([
+          Buffer.from([HUB_ENVELOPE_VERSION_PQ]),
+          ephemeral.publicKey,
+          pqCiphertext,
+          nonce,
+          ciphertext,
+          cipher.getAuthTag(),
+        ]);
+      } finally {
+        pqShared.fill(0);
+        key?.fill(0);
+      }
     }
-    const { cipherText: pqCiphertext, sharedSecret: pqShared } = ml_kem768.encapsulate(recipientPqPublicKey);
-    const key = deriveKeyV2(pqShared, x25519Shared, ephemeral.publicKey, recipientPublicKey, pqCiphertext, recipientPqPublicKey);
-    const cipher = createCipheriv("aes-256-gcm", key, nonce);
-    cipher.setAAD(LABEL_V2);
-    const ciphertext = Buffer.concat([cipher.update(frameChunk(header, data)), cipher.final()]);
-    return Buffer.concat([
-      Buffer.from([HUB_ENVELOPE_VERSION_PQ]),
-      ephemeral.publicKey,
-      pqCiphertext,
-      nonce,
-      ciphertext,
-      cipher.getAuthTag(),
-    ]);
-  }
 
-  if (!allowClassical("hub")) {
-    throw new PeerNotPostQuantumError({
-      channel: "hub",
-      peer: "this Scout Hub runtime key",
-      reason: "no ML-KEM-768 recipient key to seal Envelope v2",
-      upgrade: "run `scout hub connect claude-code <repo>` again",
-    });
+    if (!allowClassical("hub")) {
+      throw new PeerNotPostQuantumError({
+        channel: "hub",
+        peer: "this Scout Hub runtime key",
+        reason: "no ML-KEM-768 recipient key to seal Envelope v2",
+        upgrade: "run `scout hub connect claude-code <repo>` again",
+      });
+    }
+    const key = deriveKeyV1(x25519Shared, ephemeral.publicKey, recipientPublicKey);
+    try {
+      const cipher = createCipheriv("aes-256-gcm", key, nonce);
+      cipher.setAAD(LABEL_V1);
+      const ciphertext = Buffer.concat([cipher.update(frameChunk(header, data)), cipher.final()]);
+      return Buffer.concat([Buffer.from([HUB_ENVELOPE_VERSION]), ephemeral.publicKey, nonce, ciphertext, cipher.getAuthTag()]);
+    } finally {
+      key.fill(0);
+    }
+  } finally {
+    x25519Shared.fill(0);
   }
-  const key = deriveKeyV1(x25519Shared, ephemeral.publicKey, recipientPublicKey);
-  const cipher = createCipheriv("aes-256-gcm", key, nonce);
-  cipher.setAAD(LABEL_V1);
-  const ciphertext = Buffer.concat([cipher.update(frameChunk(header, data)), cipher.final()]);
-  return Buffer.concat([Buffer.from([HUB_ENVELOPE_VERSION]), ephemeral.publicKey, nonce, ciphertext, cipher.getAuthTag()]);
 }
 
 /** Open a sealed v1 or v2 chunk. Throws when the envelope is malformed or fails authentication. */
@@ -268,11 +287,18 @@ export function openHubChunk(sealed: Uint8Array, keys: HubKeyPair): OpenedHubChu
     const ciphertext = bytes.subarray(V2_HEADER_BYTES, bytes.length - TAG_BYTES);
     const pqShared = ml_kem768.decapsulate(pqCiphertext, keys.pqSecretKey);
     const x25519Shared = x25519(keys.privateKey, ephemeralPublicKey);
-    const key = deriveKeyV2(pqShared, x25519Shared, ephemeralPublicKey, keys.publicKey, pqCiphertext, keys.pqPublicKey);
-    const decipher = createDecipheriv("aes-256-gcm", key, nonce);
-    decipher.setAAD(LABEL_V2);
-    decipher.setAuthTag(tag);
-    return parseOpenedPlaintext(Buffer.concat([decipher.update(ciphertext), decipher.final()]));
+    let key: Buffer | undefined;
+    try {
+      key = deriveKeyV2(pqShared, x25519Shared, ephemeralPublicKey, keys.publicKey, pqCiphertext, keys.pqPublicKey);
+      const decipher = createDecipheriv("aes-256-gcm", key, nonce);
+      decipher.setAAD(LABEL_V2);
+      decipher.setAuthTag(tag);
+      return parseOpenedPlaintext(Buffer.concat([decipher.update(ciphertext), decipher.final()]));
+    } finally {
+      pqShared.fill(0);
+      x25519Shared.fill(0);
+      key?.fill(0);
+    }
   }
 
   throw new Error("Unsupported Scout Hub envelope");

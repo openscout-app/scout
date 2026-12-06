@@ -134,6 +134,7 @@ function startPeerServer(input: {
   cardStatus?: number;
   onCardRequest?: () => void;
   postResponse?: Response;
+  postHandler?: (request: Request, body: string) => Response;
 }): { baseUrl: string; requests: CapturedRequest[] } {
   const requests: CapturedRequest[] = [];
   const server = Bun.serve({
@@ -155,13 +156,14 @@ function startPeerServer(input: {
           gateMode: "verify-warn",
         });
       }
+      const body = await request.text();
       requests.push({
         method: request.method,
         path: url.pathname + url.search,
         headers: request.headers,
-        body: await request.text(),
+        body,
       });
-      return input.postResponse ?? Response.json({ ok: true });
+      return input.postHandler?.(request, body) ?? input.postResponse ?? Response.json({ ok: true });
     },
   });
   servers.add(server);
@@ -330,6 +332,42 @@ describe("mesh peer client", () => {
     const learned: string[] = [];
     await postJson(makeClient(local, { onVerifiedPeerCard: (seen) => { learned.push(seen.keyId); } }), baseUrl, "/v1/mesh/messages", {});
     expect(learned).toEqual([card.keyId]);
+  });
+
+  test("retries once with x-openscout-node-card when a peer responds 401 peer_pq_key_unknown", async () => {
+    const local = freshIdentity();
+    const peer = freshIdentity();
+    const remoteCard = peerCard(peer);
+    const localCard = buildSignedNodeCard(local, {
+      nodeId: "local-node",
+      label: "Local",
+      version: "0.7.2-test",
+      capabilities: ["broker"],
+      endpoints: [],
+    });
+    const { baseUrl, requests } = startPeerServer({
+      card: remoteCard,
+      postHandler: (request) => {
+        if (!request.headers.get("x-openscout-node-card")) {
+          return Response.json(
+            { error: "peer_pq_key_unknown: this machine has no ML-DSA-65 key on file for Local yet" },
+            { status: 401 },
+          );
+        }
+        return Response.json({ ok: true, healed: true });
+      },
+    });
+    const client = makeClient(local, { localNodeCard: () => localCard });
+    const response = await postJson(client, baseUrl, "/v1/mesh/messages", { hello: "mesh" });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true, healed: true });
+    expect(requests).toHaveLength(2);
+    expect(requests[0]!.headers.get("x-openscout-node-card")).toBeNull();
+    expect(requests[1]!.headers.get("x-openscout-node-card")).toBeTruthy();
+    // Retry must use a fresh nonce so it never trips replay protection.
+    expect(requests[1]!.headers.get(PEER_AUTH_HEADERS.nonce)).not.toBe(
+      requests[0]!.headers.get(PEER_AUTH_HEADERS.nonce),
+    );
   });
 
   test("emergency switch: sends unsigned when the peer has no card endpoint (404), logging once per peer", withClassicalCrypto(async () => {

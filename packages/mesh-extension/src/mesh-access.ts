@@ -82,10 +82,10 @@ Existing mesh grants remain legacy machine access; there is no automatic migrati
 type JsonObject = Record<string, unknown>;
 type Artifact = AccessPolicy | AccessGrant | AccessDelegation | AccessRevocation;
 const FIELDS = {
-  revocation: ["protocol", "kind", "networkId", "issuerId", "issuerPublicKey", "targetKind", "targetId", "issuedAt", "signature"],
-  policy: ["protocol", "kind", "networkId", "root", "label", "revision", "issuedAt", "expiresAt", "members", "revokedGrantIds", "revokedDelegationIds", "revokedDeviceIds", "revokedPrincipalIds", "signature"],
-  grant: ["protocol", "kind", "id", "networkId", "issuerId", "subjectId", "audience", "revision", "issuedAt", "expiresAt", "revoked", "scope", "actions", "signature"],
-  delegation: ["protocol", "kind", "id", "networkId", "principalId", "devicePublicKey", "devicePqPublicKey", "audience", "issuedAt", "expiresAt", "scope", "actions", "signature"],
+  revocation: ["protocol", "kind", "networkId", "issuerId", "issuerPublicKey", "issuerPqPublicKey", "targetKind", "targetId", "issuedAt", "pqSignature", "signature"],
+  policy: ["protocol", "kind", "networkId", "root", "label", "revision", "issuedAt", "expiresAt", "members", "revokedGrantIds", "revokedDelegationIds", "revokedDeviceIds", "revokedPrincipalIds", "pqSignature", "signature"],
+  grant: ["protocol", "kind", "id", "networkId", "issuerId", "subjectId", "audience", "revision", "issuedAt", "expiresAt", "revoked", "scope", "actions", "pqSignature", "signature"],
+  delegation: ["protocol", "kind", "id", "networkId", "principalId", "devicePublicKey", "devicePqPublicKey", "audience", "issuedAt", "expiresAt", "scope", "actions", "pqSignature", "signature"],
 };
 
 /** Reject unknown/duplicate flags and extra positional text before reading keys. */
@@ -131,9 +131,10 @@ function readJson(path: string, privateFile = false): JsonObject {
 }
 function publicPrincipal(value: unknown): AccessPrincipal {
   const item = object(value);
-  fields(item, ["id", "publicKey", "kind", "label"]);
+  fields(item, ["id", "publicKey", "pqPublicKey", "kind", "label"]);
   if (accessKeyId(item.publicKey) !== item.id || !["person", "service"].includes(String(item.kind))
-    || typeof item.label !== "string" || !item.label.trim() || item.label.length > 100) throw new ScoutCliError("Invalid public principal.");
+    || typeof item.label !== "string" || !item.label.trim() || item.label.length > 100
+    || (item.pqPublicKey !== undefined && typeof item.pqPublicKey !== "string")) throw new ScoutCliError("Invalid public principal.");
   return item as AccessPrincipal;
 }
 /** Strict public schemas prevent accidental private-key export via extension fields. */
@@ -192,10 +193,10 @@ function readIdentity(path: string, device = false): { identity: NodeIdentity; p
   if (principal && principal.publicKey !== identity.publicKey) throw new ScoutCliError("Principal and private identity do not match.");
   return { identity, principal };
 }
-function freshIdentity(device = false): NodeIdentity {
+function freshIdentity(): NodeIdentity {
   const pair = generateKeyPairSync("ed25519");
-  // Scout 0.7.2: a device signs scoped requests hybrid, so it gets ML-DSA-65 keys too.
-  return { version: 1, publicKey: pair.publicKey.export({ format: "der", type: "spki" }).toString("base64"), privateKey: pair.privateKey.export({ format: "der", type: "pkcs8" }).toString("base64"), createdAt: Date.now(), ...(device ? { pqSigning: generateNodePqSigningKeyPair() } : {}) };
+  // Both principals and devices get ML-DSA-65 keys for hybrid Ed25519 + ML-DSA-65 signing.
+  return { version: 1, publicKey: pair.publicKey.export({ format: "der", type: "spki" }).toString("base64"), privateKey: pair.privateKey.export({ format: "der", type: "pkcs8" }).toString("base64"), createdAt: Date.now(), pqSigning: generateNodePqSigningKeyPair() };
 }
 function save(path: string, value: unknown): void {
   try { writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, flag: "wx" }); }
@@ -293,8 +294,8 @@ export async function runMeshAccessCommand(context: ScoutCommandContext, args: s
     const device = verb === "device create";
     const opts = parseMeshAccessFlags(tail, device ? ["directory"] : ["directory", "kind", "label"], device ? ["directory"] : ["directory", "kind", "label"]);
     if (!device && (!["person", "service"].includes(opts.kind!) || opts.label!.length > 100)) throw new ScoutCliError("Identity requires kind person|service and a label of 1–100 characters.");
-    const identity = freshIdentity(device);
-    const principal: AccessPrincipal = { id: accessKeyId(identity.publicKey), publicKey: identity.publicKey, kind: opts.kind as "person" | "service", label: opts.label! };
+    const identity = freshIdentity();
+    const principal: AccessPrincipal = { id: accessKeyId(identity.publicKey), publicKey: identity.publicKey, pqPublicKey: identity.pqSigning!.publicKey, kind: opts.kind as "person" | "service", label: opts.label! };
     const directory = path(opts.directory!);
     try { mkdirSync(directory, { mode: 0o700 }); } catch { throw new ScoutCliError("Identity directory must be new and its parent must exist."); }
     const publicValue = device ? { protocol: ACCESS_PROTOCOL, kind: "device", id: accessKeyId(identity.publicKey), publicKey: identity.publicKey, pqPublicKey: identity.pqSigning!.publicKey } : principal;
