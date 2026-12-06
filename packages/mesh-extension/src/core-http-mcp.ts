@@ -122,16 +122,12 @@ export class CoreHttpAdapter {
     }
 
     if (name === 'work_update') {
-      const s = await snapshot();const previous = values(s.collaborationRecords).find(v => v.kind === 'work_item' && v.id === a.work.workId);
-      if (!previous) throw new Error('unknown work item');
-      const now = Date.now(), state = a.work.state ?? previous.state;
-      const updated = { ...previous, waitingOn: a.work.waitingOn === undefined ? state === 'waiting' ? previous.waitingOn : undefined : a.work.waitingOn, ...pick(a.work, ['title','summary','state','acceptanceState','ownerId','nextMoveOwnerId','priority','labels','waitingOn','progress']), updatedAt: now,
-        metadata: { ...previous.metadata, ...a.work.metadata }, ...(state === 'working' ? { startedAt: previous.startedAt ?? now } : {}),
-        ...(state === 'review' ? { reviewRequestedAt: previous.reviewRequestedAt ?? now } : {}),
-        ...(['done','cancelled'].includes(state) ? { completedAt: previous.completedAt ?? now } : {}) };
-      await request('/v1/collaboration/records', updated);
-      await request('/v1/collaboration/events', { id: `evt.${randomUUID()}`, recordId: updated.id, recordKind: 'work_item', kind: updated.acceptanceState !== previous.acceptanceState && ['accepted','reopened'].includes(updated.acceptanceState) ? updated.acceptanceState : state !== previous.state ? ({ waiting: 'waiting', review: 'review_requested', done: 'done', cancelled: 'cancelled', working: previous.state === 'open' ? 'claimed' : 'progressed' } as Record<string,string>)[state] ?? 'progressed' : updated.ownerId !== previous.ownerId || updated.nextMoveOwnerId !== previous.nextMoveOwnerId ? 'handoff' : 'progressed', actorId: senderId, at: now, summary: a.work.eventSummary ?? updated.summary ?? updated.title, metadata: { source: 'scout-mesh-http' } });
-      return { ...context, usedBroker: true, workItem: updated, workId: updated.id };
+      const result = await request('/v1/work/update', {
+        ...pick(a.work, ['workId','title','summary','state','acceptanceState','ownerId','nextMoveOwnerId','priority','labels','waitingOn','progress','metadata','eventSummary','expectedRevision','requestId']),
+        actorId: senderId,
+        source: 'scout-mesh-http',
+      });
+      return { ...context, usedBroker: true, workItem: result.record, workId: result.workId ?? result.record?.id, revision: result.revision };
     }
     // The runtime decides every move; the relay principal is always the mover or reviewer.
     if (name === 'work_retry') return request('/v1/work/retry', pick(a, ['workId','attempt']));

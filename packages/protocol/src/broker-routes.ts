@@ -63,6 +63,7 @@ export const scoutBrokerPaths = {
     workReview: "/v1/work/review",
     workRetry: "/v1/work/retry",
     workClaim: "/v1/work/claim",
+    workUpdate: "/v1/work/update",
     worktreeRetirement: "/v1/worktrees/retirement",
     worktreeRetirementSweep: "/v1/worktrees/retirement/sweep",
     manualReviewOccurrences: "/v1/manual-review/occurrences",

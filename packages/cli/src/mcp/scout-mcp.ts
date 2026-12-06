@@ -853,6 +853,7 @@ const trackedWorkItemSchema = z.object({
   nextMoveOwnerId: z.string().nullable(),
   conversationId: z.string().nullable(),
   priority: z.enum(["low", "normal", "high", "urgent"]).nullable(),
+  revision: z.number().int().nonnegative().optional(),
 });
 
 const workItemInputSchema = z.object({
@@ -907,6 +908,8 @@ const workItemUpdateSchema = z.object({
   progress: progressSchema.nullable().optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
   eventSummary: z.string().optional(),
+  expectedRevision: z.number().int().nonnegative().optional(),
+  requestId: z.string().min(1).max(256).optional(),
 });
 
 const agentCandidateSchema = z.object({

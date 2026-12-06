@@ -1212,6 +1212,9 @@ const workLifecycles = new BrokerWorkLifecycleService({
   listEvents: options => journal.listCollaborationEvents(options),
   childrenOf: recordId => Object.values(runtime.peek().collaborationRecords).filter(record => record.parentId === recordId),
   listWorkItems: () => Object.values(runtime.peek().collaborationRecords).filter((record): record is WorkItemRecord => record.kind === "work_item"),
+  durableWorkItem: workId => journal.getCollaborationRecord(workId),
+  latestFlightForWork: workId => journal.newestFlightForWork(workId),
+  requestReceipts: () => requestReceipts,
   createId: createRuntimeId,
   operatorActorId,
 });

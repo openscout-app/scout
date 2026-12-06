@@ -167,7 +167,8 @@ import {
 import { WorkLifecycleError, type BrokerWorkLifecycleService } from "./broker-work-lifecycles.js";
 import type { BrokerBoardService } from "./broker-boards.js";
 import { WorkClaimConflictError } from "./broker-work-claims.js";
-import type { DerivedWriteRequest, WorkClaimRequest, WorkLifecycle, WorkMoveRequest, WorkReviewRequest } from "@openscout/protocol";
+import { WorkUpdateConflictError } from "./broker-work-update.js";
+import type { DerivedWriteRequest, WorkClaimRequest, WorkLifecycle, WorkMoveRequest, WorkReviewRequest, WorkUpdateRequest } from "@openscout/protocol";
 import { DerivedRecordError, type BrokerDerivedRecordService } from "./broker-derived-records.js";
 import { handleBrokerHttpEntityWriteRoute } from "./broker-http-entity-write-routes.js";
 import { handleBrokerGuestRoute, type BrokerGuestHttpDeps } from "./broker-guest-http-routes.js";
@@ -2718,9 +2719,22 @@ export function createBrokerHttpRouter(
         json(response, 200, await work.claim({ ...body, actorId: attribution.actorId }));
         return;
       }
+      if (method === "POST" && url.pathname === "/v1/work/update") {
+        const body = await readRequestBody<WorkUpdateRequest>(request, { maxBytes: 64 * 1024 });
+        const snapshot = currentAttributionSnapshot();
+        const parent = brokerAttributionFromMetadata(snapshot.collaborationRecords?.[body.workId]?.metadata);
+        const attribution = brokerAttributionFor({ claimedActorId: body.actorId ?? "operator", context: request.transportContext,
+          personActorIds: brokerPersonActorIds(snapshot), parent });
+        json(response, 200, await work.update({ ...body, actorId: attribution.actorId, attribution }, { requestReceipts }));
+        return;
+      }
     } catch (error) {
       if (error instanceof WorkClaimConflictError) json(response, error.status, error.conflict);
+      else if (error instanceof WorkUpdateConflictError) json(response, error.status, error.conflict);
       else if (error instanceof WorkLifecycleError) json(response, error.status, { error: error.message });
+      else if (error instanceof Error && error.message === "request id already assigned to different content") {
+        json(response, 409, { error: error.message, code: "request_id_conflict" });
+      }
       else badRequest(response, error);
       return;
     }

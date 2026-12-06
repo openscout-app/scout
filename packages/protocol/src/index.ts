@@ -21,6 +21,7 @@ export * from "./work-lifecycle.js";
 export * from "./derived-records.js";
 export * from "./boards.js";
 export * from "./work-claims.js";
+export * from "./work-update.js";
 export * from "./assigned-roles.js";
 export * from "./orchestrator-prompt.js";
 export * from "./orchestration-provider-map.js";
