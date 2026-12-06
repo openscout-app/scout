@@ -300,6 +300,70 @@ describe("permission supervisor", () => {
       const panePush = { ...pane, text: claude("git -C /work/app-hero push origin main") };
       expect(decidePermissionSupervisor(panePush, parentGrant()).act).toBe("notify");
     });
+
+    test("continues quoted single-segment commands and swift --package-path inside the grant", () => {
+      for (const command of [
+        "swift test --package-path /work/app-hero/apps/macos --filter \"MenuBarTests|ExpandingTests\"",
+        "swift build --package-path=/work/app-hero/apps/macos",
+        "git -C /work/app-hero rev-parse --short HEAD",
+        "git -C /work/app-hero merge-base --is-ancestor main HEAD",
+        "git -C /work/app-hero worktree list",
+        "rg \"MenuBarMark\" /work/app-hero/apps/macos/Sources",
+      ]) expect(run(command), command).toMatchObject({ act: "continue", risk: "workspace", level: "workspace" });
+    });
+
+    test("explicit operator allow rules match quoted commands and localized in-project git -C", () => {
+      const policy: ContinuationPolicyFile = {
+        allowModel: false,
+        grants: [{ scope: "project", path: parent, level: "workspace" }],
+        permissions: {
+          ask: [],
+          allow: ["Bash(gh pr create:*)", "Bash(git push:*)"],
+        },
+      };
+      expect(run('gh pr create --repo org/repo --base main --head feat/a --title "Add advisor"', policy)).toMatchObject({
+        act: "continue", list: "allow", rule: "Bash(gh pr create:*)",
+      });
+      expect(run("git -C /work/app-hero push -u origin feat/a", policy)).toMatchObject({
+        act: "continue", list: "allow", rule: "Bash(git push:*)",
+      });
+      // Quoted command substitution, chaining, or outside paths must never auto-approve.
+      expect(run('gh pr create --title "$(rm -rf /)"', policy).act).toBe("deny");
+      expect(run('gh pr create --title "$(whoami)"', policy).act).toBe("notify");
+      expect(run('gh pr create --title "ok" && git push', policy).act).toBe("notify");
+      expect(run('cat "/etc/passwd"', policy).act).toBe("notify");
+      expect(run("swift test --package-path /outside/repo", policy).act).toBe("notify");
+      expect(run("git -C /outside/repo push -u origin feat/a", policy).act).toBe("notify");
+    });
+
+    test("localized rule matching enforces stricter deny/ask, preserves argv[0], and respects narrower relative -C grants", () => {
+      const policy: ContinuationPolicyFile = {
+        allowModel: false,
+        grants: [
+          { scope: "project", path: parent, level: "workspace" },
+          { scope: "project", path: `${parent}/locked`, level: "ask" },
+        ],
+        permissions: {
+          deny: ["Bash(git push origin main:*)"],
+          ask: [],
+          allow: ["Bash(git push:*)", "Bash(git status:*)"],
+        },
+      };
+      // Opus #1: localized deny wins even when allow also matches or raw matched nothing.
+      expect(run(`git -C ${parent}/app-hero push origin main`, policy)).toMatchObject({
+        act: "deny", list: "deny", rule: "Bash(git push origin main:*)",
+      });
+      // Astra #1: project-local executable path in argv[0] is never rewritten to match system `git`.
+      expect(run(`${parent}/git status`, policy).act).toBe("notify");
+      expect(run(`${parent}/app-hero/git push origin feat`, policy).act).toBe("notify");
+      // Astra #2: relative `git -C locked` into a narrower `ask` grant must NOT be stripped or auto-allowed.
+      expect(run("git -C locked status", policy).act).toBe("notify");
+      expect(run("git -C locked push origin feat", policy).act).toBe("notify");
+      // Relative `git -C app-hero` inside the same workspace grant still works.
+      expect(run("git -C app-hero status", policy)).toMatchObject({ act: "continue" });
+      // Opus Nit (a): single-quoted `$` with spaces preserves literal quotes without breaking.
+      expect(run(`rg '$HOME value' ${parent}/app-hero/src`, policy)).toMatchObject({ act: "continue" });
+    });
   });
 
   describe("gh under a workspace grant", () => {

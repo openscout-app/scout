@@ -266,6 +266,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/observed-sessions/radar": "local",
   "GET /v1/observed-sessions/resolve": "local",
   "GET /v1/pairing/sessions": "local",
+  "GET /v1/permissions/advise": "local",
   "GET /v1/permissions/history": "local",
   "POST /v1/permissions/history/rule": "local",
   "GET /v1/permissions/log": "local",

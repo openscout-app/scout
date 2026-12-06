@@ -18,8 +18,10 @@ import {
   type ContinuationPolicyFile,
 } from "./continuation/grants.js";
 import {
+  isSafeSingleCommand,
   matchPermissionRules,
   permissionToolName,
+  safeSingleCommandWords,
   type PermissionCall,
   type PermissionList,
   type PermissionMode,
@@ -156,7 +158,26 @@ function ruleVerdict(
   const turbo = isTurbo(policy, grant);
   const mode: PermissionMode = grant.level === "ask" ? "default" : "auto";
   const scopes = continuationPermissionScopes(policy, resolved.source, mode, withinProject(sourceProject, root) ? sourceProject : undefined);
-  const match = call ? matchPermissionRules(turbo ? turboPermissionScopes(scopes) : scopes, { ...call, root }) : null;
+  const effectiveScopes = turbo ? turboPermissionScopes(scopes) : scopes;
+  let match = call ? matchPermissionRules(effectiveScopes, { ...call, root }) : null;
+  // Also evaluate the in-project localized form so `git -C /granted/worktree push`
+  // matches both stricter rules (deny/ask) and an operator's explicit `allow` rule
+  // without weakening any grant or rule precedence boundary.
+  if (call?.tool === "Bash" && call.command && isSafeSingleCommand(call.command)) {
+    const localized = localizeProjectCommand(call.command, projectPathScope(sourceProject, policy, resolved.source), root);
+    if (localized !== call.command) {
+      const localMatch = matchPermissionRules(effectiveScopes, { ...call, command: localized, root });
+      if (localMatch) {
+        const rank = (entry: ReturnType<typeof matchPermissionRules>): number => {
+          if (!entry) return 0;
+          if (entry.list === "deny") return entry.builtin ? 4 : 5;
+          if (entry.list === "ask") return entry.builtin ? 2 : 3;
+          return entry.builtin ? 0 : 1;
+        };
+        if (rank(localMatch) > rank(match)) match = localMatch;
+      }
+    }
+  }
   const named = match
     ? { rule: match.rule, list: match.list, ruleScope: match.scope, ...(match.overrides ? { overrides: match.overrides } : {}) }
     : null;
@@ -283,8 +304,9 @@ export function decidePermissionSupervisor(
     if (!offered.once) return notify("one-time approval is not offered");
 
     const inProject = projectPathScope(prompt.projectRoot, policy, grant.source);
+    const effectiveCwd = commandCwd ?? prompt.projectRoot;
     if (codex) {
-      const risk = classifyPermissionCommandRisk(codex.command, inProject);
+      const risk = classifyPermissionCommandRisk(codex.command, inProject, effectiveCwd);
       return allows(risk) ? passes(risk) : stops(risk);
     }
 
@@ -295,7 +317,7 @@ export function decidePermissionSupervisor(
     // Turbo judges any exact dialog by its risk; an inexact one was never read whole.
     const turboJudges = turbo && riskOnly && dialog!.commandExact;
     if (verdict.act !== "continue" && !localizedOnly && !turboJudges) return notify(verdict.reason, verdict.risk);
-    const risk = command ? classifyPermissionCommandRisk(dialog!.command, inProject) : verdict.risk;
+    const risk = command ? classifyPermissionCommandRisk(dialog!.command, inProject, effectiveCwd) : verdict.risk;
     return allows(risk) ? passes(risk) : stops(risk);
   }, context, prompt.projectRoot);
 }
@@ -319,9 +341,9 @@ export function permissionPromptTool(text: string): string | undefined {
 const LOCAL_SCRIPT = /^(?:[\w.-]+:)*(?:test|lint|typecheck|check|build)(?::[\w.-]+)*$/;
 /** Characters after which a command's words are no longer plain; the classifier refuses these itself. */
 const UNPLAIN = /[;&|<>`\n\\$"'#*?{}[\]!]/;
-/** Options that only move a package manager or git into another directory. */
-const DIRECTORY_OPTION = new Set(["--cwd", "--prefix", "--dir", "-C"]);
-const DIRECTORY_TOOLS = new Set(["bun", "npm", "pnpm", "yarn", "git"]);
+/** Options that only move a package manager, swift, or git into another directory. */
+const DIRECTORY_OPTION = new Set(["--cwd", "--prefix", "--dir", "--package-path", "-C"]);
+const DIRECTORY_TOOLS = new Set(["bun", "npm", "pnpm", "yarn", "git", "swift"]);
 const OUTSIDE_PROJECT_PATH = /(?:^|\s|=|@)(?:~|\/)|\.\./;
 const ATTACHED_ABSOLUTE_PATH = /^--?[A-Za-z][A-Za-z0-9-]*=?(?:\/|~)/;
 const HTTP_URL = /^https?:\/\/\S+$/i;
@@ -389,7 +411,7 @@ export function decideNativeToolSupervisor(
     if (tool === "run_command" || tool === "bash" || tool === "shell_exec") {
       const command = call.command;
       if (!command) return notify("command is missing");
-      const risk = classifyPermissionCommandRisk(command, projectPathScope(input.projectRoot, policy, grant.source));
+      const risk = classifyPermissionCommandRisk(command, projectPathScope(input.projectRoot, policy, grant.source), input.cwd ?? input.projectRoot);
       if (turbo) return turboAllowsRisk(risk) ? passes(risk) : notify(`turbo does not auto-continue ${risk}`, risk);
       if (!continuationAllowsRisk(grant.level, risk)) {
         return notify(`${grant.level} does not auto-continue ${risk}`, risk);
@@ -446,37 +468,70 @@ function projectPathScope(projectRoot: string, policy: ContinuationPolicyFile, g
  * every one of their commands reads as leaving the project. Anything that is not
  * plain words is returned unchanged, for the classifier to refuse.
  */
-export function localizeProjectCommand(command: string, inProject: ProjectPathScope): string {
-  if (UNPLAIN.test(command)) return command;
-  const words = command.trim().split(/\s+/).map((word) => {
+function quoteWordIfNeeded(word: string): string | null {
+  if (!/[\s|'"()&;<>#*?{}[\]!$`\\]/.test(word)) return word;
+  if (!word.includes("'") && !/[\n\r]/.test(word)) return `'${word}'`;
+  if (!/["$`\\!\n\r]/.test(word)) return `"${word}"`;
+  return null;
+}
+
+export function localizeProjectCommand(command: string, inProject: ProjectPathScope, cwd?: string): string {
+  const parsed = safeSingleCommandWords(command);
+  if (!parsed) return command;
+  let changed = false;
+  const words = parsed.map((word, index) => {
+    // Preserve argv[0] verbatim so a project-local binary never masquerades as a system tool.
+    if (index === 0) return word;
     const attached = /^(--?[A-Za-z][A-Za-z0-9-]*=)(\/.*)$/.exec(word);
     const prefix = attached?.[1] ?? "";
     const path = attached?.[2] ?? word;
     if (!path.startsWith("/")) return word;
     const local = inProject(path);
-    return local === null ? word : `${prefix}${local}`;
+    if (local === null) return word;
+    changed = true;
+    return `${prefix}${local}`;
   });
-  if (!DIRECTORY_TOOLS.has(words[0] ?? "")) return words.join(" ");
-  const at = words[0] !== "git" && words[1] === "run" ? 2 : 1;
-  const option = words[at] ?? "";
-  const [name, inline] = option.includes("=") ? [option.slice(0, option.indexOf("=")), option.slice(option.indexOf("=") + 1)] : [option, undefined];
-  if (!DIRECTORY_OPTION.has(name) || (name === "-C") !== (words[0] === "git" || words[0] === "pnpm")) return words.join(" ");
-  const target = inline ?? words[at + 1];
-  if (!target || target.startsWith("/") || target.startsWith("~") || target.split("/").includes("..") || target.startsWith("-")) {
-    return words.join(" ");
+  if (DIRECTORY_TOOLS.has(words[0] ?? "")) {
+    const at = words[0] === "swift" ? 2 : words[0] !== "git" && words[1] === "run" ? 2 : 1;
+    const option = words[at] ?? "";
+    const rawOption = parsed[at] ?? "";
+    const [name, inline] = option.includes("=") ? [option.slice(0, option.indexOf("=")), option.slice(option.indexOf("=") + 1)] : [option, undefined];
+    const rawInline = rawOption.includes("=") ? rawOption.slice(rawOption.indexOf("=") + 1) : undefined;
+    const toolAllowsOption = DIRECTORY_OPTION.has(name)
+      && ((name === "-C") === (words[0] === "git" || words[0] === "pnpm"))
+      && ((name === "--package-path") === (words[0] === "swift"));
+    if (toolAllowsOption) {
+      const target = inline ?? words[at + 1];
+      const rawTarget = rawInline ?? parsed[at + 1];
+      if (target && rawTarget && !target.startsWith("/") && !target.startsWith("~") && !target.split("/").includes("..") && !target.startsWith("-")) {
+        // An originally-absolute target was already verified by `inProject` above.
+        // An originally-relative target must resolve inside the same grant from `cwd`.
+        const targetAllowed = rawTarget.startsWith("/")
+          ? true
+          : Boolean(cwd && inProject(resolve(cwd, target)) !== null);
+        if (targetAllowed) {
+          words.splice(at, inline === undefined ? 2 : 1);
+          changed = true;
+        }
+      }
+    }
   }
-  words.splice(at, inline === undefined ? 2 : 1);
-  return words.join(" ");
+  if (!changed) return command;
+  const quoted = words.map(quoteWordIfNeeded);
+  if (quoted.some((word) => word === null)) return command;
+  return quoted.join(" ");
 }
 
-function classifyPermissionCommandRisk(rawCommand: string | null, inProject?: ProjectPathScope): ContinuationRisk {
-  const command = rawCommand && inProject ? localizeProjectCommand(rawCommand, inProject) : rawCommand;
+function classifyPermissionCommandRisk(rawCommand: string | null, inProject?: ProjectPathScope, cwd?: string): ContinuationRisk {
+  const command = rawCommand && inProject ? localizeProjectCommand(rawCommand, inProject, cwd) : rawCommand;
   const risk = classifyContinuationRisk(command);
   if (!command) return risk;
-  const words = command.trim().split(/\s+/);
-  const pathText = words.filter((word, index) => !HTTP_URL.test(word) || !remoteHttpOperand(words, index)).join(" ");
-  if (FILE_URL.test(pathText) || OUTSIDE_PROJECT_PATH.test(pathText)
-    || words.some(word => ATTACHED_ABSOLUTE_PATH.test(word))) return "unknown";
+  const words = safeSingleCommandWords(command);
+  if (!words) return "unknown";
+  const pathWords = words.filter((word, index) => !HTTP_URL.test(word) || !remoteHttpOperand(words, index));
+  if (pathWords.some((word) => FILE_URL.test(word) || OUTSIDE_PROJECT_PATH.test(word) || ATTACHED_ABSOLUTE_PATH.test(word))) {
+    return "unknown";
+  }
   if (risk !== "workspace") return risk;
   if (/^(?:bun|npm|pnpm|yarn)$/.test(words[0] ?? "") && words[1] === "run" && !LOCAL_SCRIPT.test(words[2] ?? "")) {
     return "unknown";
