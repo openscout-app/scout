@@ -76,23 +76,30 @@ export function parseLabelSelector(source: string): LabelSelector {
   return { source: tokens.join(" "), terms };
 }
 
-function termHolds(term: LabelSelectorTerm, labels: AgentLabelSet): boolean {
+function termHolds(term: LabelSelectorTerm, labels: AgentLabelSet, aliases?: AgentLabelSet): boolean {
   if (term.kind === "all") return true;
   const values = labels.get(term.key);
   if (term.kind === "present") return values !== undefined;
-  if (!values) return false;
-  return term.values.some((value) => values.has(value));
+  const aliasValues = aliases?.get(term.key);
+  return term.values.some((value) => Boolean(values?.has(value) || aliasValues?.has(value)));
 }
 
-export function matchesSelector(selector: LabelSelector, labels: AgentLabelSet): boolean {
-  return selector.terms.every((term) => termHolds(term, labels) !== term.negate);
+/**
+ * Whether a label set satisfies a selector. `aliases` are extra values a
+ * value term also accepts (a host's node id beside its name) without being
+ * shown as labels.
+ */
+export function matchesSelector(selector: LabelSelector, labels: AgentLabelSet, aliases?: AgentLabelSet): boolean {
+  return selector.terms.every((term) => termHolds(term, labels, aliases) !== term.negate);
 }
 
 export interface AgentLabelSource {
   /** Stored labels on the agent record (`ActorIdentity.labels`). */
   readonly labels?: readonly string[] | null;
-  /** Host name(s) for the agent's endpoint node: node name, then node id. */
-  readonly hosts?: readonly (string | null | undefined)[];
+  /** The endpoint node's name; the `host` label falls back to `hostId` without one. */
+  readonly host?: string | null;
+  /** The endpoint node's id. Matched by `host:` terms through `deriveAgentLabelAliases`. */
+  readonly hostId?: string | null;
   readonly harness?: string | null;
   readonly projectRoot?: string | null;
   readonly branch?: string | null;
@@ -125,9 +132,8 @@ export function deriveAgentLabels(source: AgentLabelSource): Map<string, Set<str
     const value = rawValue?.trim().toLowerCase();
     if (value) values.add(value);
   };
-  for (const host of source.hosts ?? []) {
-    if (host?.trim()) add("host", host);
-  }
+  const host = source.host?.trim() || source.hostId?.trim();
+  if (host) add("host", host);
   if (source.harness?.trim()) add("harness", source.harness);
   if (source.projectRoot?.trim()) {
     const project = basename(source.projectRoot);
@@ -142,6 +148,17 @@ export function deriveAgentLabels(source: AgentLabelSource): Map<string, Set<str
     else add(stored.slice(0, colon), stored.slice(colon + 1));
   }
   return labels;
+}
+
+/**
+ * Values a selector also accepts for an agent without listing them as labels:
+ * `host:<node id>` matches an agent whose `host` label is the node name.
+ */
+export function deriveAgentLabelAliases(source: Pick<AgentLabelSource, "hostId">): Map<string, Set<string>> {
+  const aliases = new Map<string, Set<string>>();
+  const hostId = source.hostId?.trim().toLowerCase();
+  if (hostId) aliases.set("host", new Set([hostId]));
+  return aliases;
 }
 
 /** Flatten a label set for display: `key:value` per value, bare `key` for tags. */

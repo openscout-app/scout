@@ -96,6 +96,12 @@ describe("AgentsCallService", () => {
     // Built-in labels select too.
     const byHost = await f.service.call(input({ select: "host:studio", dryRun: true }));
     expect(byHost.agents.map((a) => a.agentId)).toEqual(["c-remote"]);
+    // One host label, the node name; the node id still matches.
+    expect(byHost.agents[0]!.labels.filter((l) => l.startsWith("host:"))).toEqual(["host:studio"]);
+    const byNodeId = await f.service.call(input({ select: "host:node-peer", dryRun: true }));
+    expect(byNodeId.agents.map((a) => a.agentId)).toEqual(["c-remote"]);
+    // A node with no name is labelled by its id.
+    expect(call.agents.find((a) => a.agentId === "d-ghost")!.labels).toContain("host:node-unknown");
   });
 
   test("dryRun resolves without sending or storing; over-limit selectors are refused", async () => {
@@ -106,7 +112,7 @@ describe("AgentsCallService", () => {
     expect(dry.summary.matched).toBe(3);
     expect(dry.agents.every((a) => a.state === "pending" && a.deliveredAt === undefined)).toBe(true);
     expect(f.events).toHaveLength(0);
-    expect((await f.service.status({ reconcile: false, limit: 20 })).calls).toEqual([]);
+    expect(await f.service.status({ reconcile: false, limit: 20 })).toEqual({ calls: [] });
 
     const refused = await expectOperationError(f.service.call(input({ limit: 2 })), "selector_too_broad");
     expect(refused.status).toBe(422);
@@ -144,13 +150,16 @@ describe("AgentsCallService", () => {
     await f.service.reply({ id: call.id, text: "Feature branch.", agentId: "b" });
     f.advance(60_000);
     const status = await f.service.status({ id: call.id, reconcile: true, limit: 20 });
-    expect(status.call!.state).toBe("closed");
-    expect(status.call!.summary).toEqual({ matched: 4, pending: 0, replied: 2, silent: 1, skipped: 1 });
-    expect(status.call!.agents.find((a) => a.agentId === "c")!.state).toBe("silent");
+    if (!("id" in status)) throw new Error("status with an id returns the call record");
+    expect(status.state).toBe("closed");
+    expect(status.summary).toEqual({ matched: 4, pending: 0, replied: 2, silent: 1, skipped: 1 });
+    expect(status.agents.find((a) => a.agentId === "c")!.state).toBe("silent");
+    expect(status).not.toHaveProperty("call");
     await expectOperationError(f.service.reply({ id: call.id, text: "late", agentId: "c" }), "call_closed");
 
     const listed = await f.service.status({ reconcile: false, limit: 20 });
-    expect(listed.calls!.map((c) => c.id)).toEqual([call.id]);
+    if (!("calls" in listed)) throw new Error("status without an id lists calls");
+    expect(listed.calls.map((c) => c.id)).toEqual([call.id]);
   });
 
   test("a call that reaches nobody closes at once", async () => {

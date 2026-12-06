@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  deriveAgentLabelAliases,
   deriveAgentLabels,
   formatAgentLabels,
   LabelSelectorError,
@@ -8,7 +9,8 @@ import {
 } from "./agent-label-select.js";
 
 const reviewer = deriveAgentLabels({
-  hosts: ["Mini", "node-1"],
+  host: "Mini",
+  hostId: "node-1",
   harness: "claude",
   projectRoot: "/repos/scout-platform/",
   branch: "feat/agents-call",
@@ -46,13 +48,16 @@ describe("deriveAgentLabels", () => {
       "branch:feat/agents-call",
       "harness:claude",
       "host:mini",
-      "host:node-1",
       "managed",
       "project:scout-platform",
       "role:reviewer",
       "state:idle",
       "team:studio",
     ]);
+  });
+
+  test("host falls back to the node id when the node has no name", () => {
+    expect(formatAgentLabels(deriveAgentLabels({ hostId: "node-9" }))).toEqual(["host:node-9"]);
   });
 
   test("omits unknown facts", () => {
@@ -79,6 +84,16 @@ describe("matchesSelector", () => {
     expect(match("*")).toBe(true);
     expect(match("HOST:MINI role:REVIEWER")).toBe(true);
     expect(match("project:scout-platform branch:feat/agents-call")).toBe(true);
+  });
+
+  test("host terms also match the node id through aliases", () => {
+    const aliases = deriveAgentLabelAliases({ hostId: "node-1" });
+    const selectWith = (selector: string) => matchesSelector(parseLabelSelector(selector), reviewer, aliases);
+    expect(match("host:node-1")).toBe(false);
+    expect(selectWith("host:node-1")).toBe(true);
+    expect(selectWith("host:NODE-1 harness:claude")).toBe(true);
+    expect(selectWith("!host:node-1")).toBe(false);
+    expect(selectWith("host:node-2")).toBe(false);
   });
 
   test("a bare tag does not satisfy a value term", () => {

@@ -99,6 +99,12 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
     "read": node("--input-file= --limit= --room= --since="),
     "say": node("--actor-id= --as= --body= --idempotency-key= --input-file= --reply-to= --reply-to-message-id= --room="),
   }),
+  "agents": node("", {
+    "call": node("-m= -w= --body= --dry-run --from= --input-file= --limit= --select= --via= --window=", {
+      "status": node("--id= --input-file= --limit= --reconcile"),
+      "reply": node("--agent-id= --as= --id= --input-file= --text="),
+    }),
+  }),
   "desk": node("", {
     "status": node(),
     "callout": node("--action-label= --clear --expand= --id= --session= --source= --speak --tone= --ttl= --url="),

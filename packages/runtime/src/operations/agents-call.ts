@@ -120,10 +120,12 @@ export const AGENTS_CALL_STATUS_OPERATION = defineOperation({
     reconcile: z.boolean().default(true).describe("Close calls whose window has passed before returning."),
     limit: z.number().int().min(1).max(100).default(20).describe("Maximum recent calls to return when id is omitted."),
   }),
-  output: z.object({
-    call: AgentsCallRecordSchema.optional(),
-    calls: z.array(AgentsCallRecordSchema).optional(),
-  }),
+  // With an id: the bare call record, the same shape agents.call and
+  // agents.call.reply return. Without one: { calls } newest first.
+  output: z.union([
+    AgentsCallRecordSchema,
+    z.object({ calls: z.array(AgentsCallRecordSchema) }),
+  ]),
   cli: {
     command: ["agents", "call", "status"],
     examples: [

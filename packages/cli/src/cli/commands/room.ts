@@ -70,7 +70,7 @@ function formatConveneRecord(record: RoomConveneRecord, joinUrl?: string | null)
   return lines.join("\n");
 }
 
-async function brokerOperationRequest<T>(path: string, init?: RequestInit): Promise<T> {
+export async function brokerOperationRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const baseUrl = resolveScoutBrokerUrl();
   const method = (init?.method ?? "GET").toUpperCase() === "POST" ? "POST" : "GET";
   let body: unknown = undefined;

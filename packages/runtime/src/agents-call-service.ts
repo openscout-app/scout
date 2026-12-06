@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import type { AgentDefinition, AgentEndpoint, AgentState, NodeDefinition } from "@openscout/protocol";
 import type { ControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
 import {
+  deriveAgentLabelAliases,
   deriveAgentLabels,
   formatAgentLabels,
   LabelSelectorError,
@@ -168,13 +169,14 @@ export class AgentsCallService {
       const projectRoot = endpoint.projectRoot ?? endpoint.cwd;
       const labels = deriveAgentLabels({
         labels: agent.labels,
-        hosts: [node?.name, endpoint.nodeId],
+        host: node?.name,
+        hostId: endpoint.nodeId,
         harness: endpoint.harness,
         projectRoot,
         branch,
         state: endpoint.state,
       });
-      if (!matchesSelector(selector, labels)) continue;
+      if (!matchesSelector(selector, labels, deriveAgentLabelAliases({ hostId: endpoint.nodeId }))) continue;
       matched.push({
         agent,
         endpoint,
@@ -263,7 +265,7 @@ export class AgentsCallService {
     if (input.id) {
       const call = this.read(input.id);
       if (!call) throw new OperationError(404, "call_not_found", `No agents call ${input.id}.`, "List recent calls with agents_call_status and no id.");
-      return { call };
+      return call;
     }
     const ids = this.deps.db.query<{ id: string }>("SELECT id FROM agents_calls ORDER BY created_at DESC, id DESC LIMIT ?").all(input.limit);
     return { calls: ids.map((row) => this.read(row.id)!).filter(Boolean) };

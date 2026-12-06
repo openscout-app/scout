@@ -34,6 +34,13 @@ import {
 import { registerChatListeningTools } from "./chat-listening-tools.ts";
 import { DEFINED_OPERATIONS } from "@openscout/runtime/operations";
 import { registerOperationTools } from "./operation-tools.ts";
+import {
+  claudeChannelCallNotification,
+  openCallsForAgent,
+  pollCallEventsOverHttp,
+  startCallEventPoller,
+  type ScoutEventNotification,
+} from "./call-event-notifications.ts";
 import { chatListeningRequest } from "../cli/commands/chat-listening.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { readFileSync } from "node:fs";
@@ -2222,6 +2229,19 @@ function sendScoutReplyNotification(
   });
 }
 
+/**
+ * A Scout MCP event as `notifications/scout/event`. A `call.received` event
+ * also goes out as a Claude Code channel notification when the client
+ * declared `claude/channel`, so a live Claude Code session gets a turn.
+ */
+async function sendScoutEventNotification(server: McpServer, event: ScoutEventNotification): Promise<void> {
+  await server.server.notification({ method: "notifications/scout/event", params: event });
+  const experimental = server.server.getClientCapabilities()?.experimental as Record<string, unknown> | undefined;
+  if (event.name === "call.received" && experimental?.["claude/channel"]) {
+    await server.server.notification({ method: "notifications/claude/channel", params: claudeChannelCallNotification(event.data) });
+  }
+}
+
 const notificationLifetimes = new WeakMap<McpServer, AbortSignal>();
 // Active subscriptions only: terminal history remains in the broker. Retries
 // of the same canonical flight must not create more infinite polling tasks.
@@ -3732,6 +3752,27 @@ export function createScoutMcpServer(options: {
     { env },
     operation, body,
   ));
+  // Raise call.received for this connection's agent. Same gate as reply
+  // notifications; a server shared by many connections (sessionScope) has no
+  // single agent to poll for.
+  if (areMcpReplyNotificationsEnabled(env) && !options.sessionScope) {
+    const previousOnInitialized = server.server.oninitialized;
+    server.server.oninitialized = () => {
+      previousOnInitialized?.();
+      if (notificationLifetime.signal.aborted) return;
+      startCallEventPoller({
+        signal: notificationLifetime.signal,
+        resolveAgentId: () => resolveMcpSenderId(deps, undefined, options.defaultCurrentDirectory, env),
+        poll: (agentId, cursor) => pollCallEventsOverHttp(deps.resolveBrokerUrl(), agentId, cursor),
+        openCalls: async (agentId) => openCallsForAgent(
+          await aliasBrokerRequest<unknown>("/v1/agents/call?limit=20&reconcile=true", { method: "GET" }),
+          agentId,
+        ),
+        notify: (event) => sendScoutEventNotification(server, event),
+      });
+    };
+  }
+
   registerOperationTools(server, DEFINED_OPERATIONS, aliasBrokerRequest, {
     // Operations carry no caller identity; the agents call tools act as the
     // calling agent unless the input names one.
