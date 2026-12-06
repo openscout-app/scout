@@ -77,6 +77,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
 
   { name: "show", summary: "Show a screenshot, recording, or finished file on the project canvas" },
   { name: "post", summary: "Post a short update, with an optional file or links, to the operator's Feed" },
+  { name: "track", summary: "Track a long-running CI run, PR, npm publish, or URL and call back when it settles" },
   { name: "desk", summary: "Publish callouts and loose ends or run local routines for the Desk" },
   { name: "scope", summary: "Validate composable scope cuts, sync local GitHub mirror, and materialize Eve role views" },
   { name: "workspace", summary: "Manage the zero-authority workspace suggestion box (allowlist, status, doctor, steer)" },
