@@ -51,6 +51,7 @@ import {
   sendScoutMessage,
   sendScoutMessageToAgentIds,
   updateScoutWorkItem,
+  ScoutFlightWaitError,
   ScoutWorkClaimConflictError,
   waitForScoutFlight,
   watchScoutMessages,
@@ -2375,6 +2376,223 @@ describe("waitForScoutFlight", () => {
     });
 
     expect(flight.state).toBe("running");
+  });
+
+  test("follows a legitimate peer handoff on the same invocation without rejecting flight ID mismatch", async () => {
+    useIsolatedOpenScoutHome();
+    const paths: string[] = [];
+    const updates: Array<{ flightId: string; detail: string }> = [];
+    const handoffs: Array<{ fromFlightId: string; toFlightId: string; invocationId: string }> = [];
+    let invocationPolls = 0;
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+      paths.push(path);
+      if (path === "/v1/flights/flight-local") {
+        return jsonResponse({
+          flight: {
+            id: "flight-local",
+            invocationId: "inv-task",
+            requesterId: "operator",
+            targetAgentId: "worker.peer",
+            state: "running",
+          },
+        });
+      }
+      expect(path).toBe("/v1/invocations/inv-task");
+      invocationPolls += 1;
+      return jsonResponse({
+        invocationId: "inv-task",
+        flight: {
+          id: "flight-home",
+          invocationId: "inv-task",
+          requesterId: "operator",
+          targetAgentId: "worker.peer",
+          state: invocationPolls === 1 ? "running" : "completed",
+          output: invocationPolls === 1 ? undefined : "peer finished",
+        },
+      });
+    }) as typeof fetch;
+
+    const flight = await waitForScoutFlight("http://broker.test", "flight-local", {
+      pollIntervalMs: 5,
+      timeoutSeconds: 2,
+      onHandoff: (event) => {
+        handoffs.push({
+          fromFlightId: event.fromFlightId,
+          toFlightId: event.toFlightId,
+          invocationId: event.invocationId,
+        });
+      },
+      onUpdate: (current, detail) => {
+        updates.push({ flightId: current.id, detail });
+      },
+    });
+
+    expect(flight.id).toBe("flight-home");
+    expect(flight.invocationId).toBe("inv-task");
+    expect(flight.state).toBe("completed");
+    expect(flight.output).toBe("peer finished");
+    expect(paths).toEqual([
+      "/v1/flights/flight-local",
+      "/v1/invocations/inv-task",
+      "/v1/invocations/inv-task",
+    ]);
+    expect(handoffs).toEqual([
+      { fromFlightId: "flight-local", toFlightId: "flight-home", invocationId: "inv-task" },
+    ]);
+    expect(updates.some((u) => u.flightId === "flight-home" && u.detail.includes("handoff flight-local -> flight-home"))).toBe(true);
+  });
+
+  test("follows an already-superseded placeholder on the first poll to the invocation current flight", async () => {
+    useIsolatedOpenScoutHome();
+    const paths: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+      paths.push(path);
+      if (path === "/v1/flights/flight-placeholder") {
+        return jsonResponse({
+          flight: {
+            id: "flight-placeholder",
+            invocationId: "inv-handoff",
+            requesterId: "operator",
+            targetAgentId: "worker.peer",
+            state: "cancelled",
+            metadata: { supersededByFlightId: "flight-authority" },
+          },
+        });
+      }
+      expect(path).toBe("/v1/invocations/inv-handoff");
+      return jsonResponse({
+        invocationId: "inv-handoff",
+        flight: {
+          id: "flight-authority",
+          invocationId: "inv-handoff",
+          requesterId: "operator",
+          targetAgentId: "worker.peer",
+          state: "completed",
+          output: "authority result",
+        },
+      });
+    }) as typeof fetch;
+
+    const flight = await waitForScoutFlight("http://broker.test", "flight-placeholder", {
+      pollIntervalMs: 5,
+      timeoutSeconds: 2,
+    });
+
+    expect(flight.id).toBe("flight-authority");
+    expect(flight.state).toBe("completed");
+    expect(paths).toEqual(["/v1/flights/flight-placeholder", "/v1/invocations/inv-handoff"]);
+  });
+
+  test("exactFlight mode stays on exact flight reads instead of following invocation handoffs", async () => {
+    useIsolatedOpenScoutHome();
+    const paths: string[] = [];
+    let polls = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+      paths.push(path);
+      polls += 1;
+      expect(path).toBe("/v1/flights/flight-exact");
+      return jsonResponse({
+        flight: {
+          id: "flight-exact",
+          invocationId: "inv-exact",
+          requesterId: "operator",
+          targetAgentId: "worker",
+          state: polls === 1 ? "running" : "completed",
+        },
+      });
+    }) as typeof fetch;
+
+    const flight = await waitForScoutFlight("http://broker.test", "flight-exact", {
+      exactFlight: true,
+      invocationId: "inv-exact",
+      pollIntervalMs: 5,
+      timeoutSeconds: 2,
+    });
+
+    expect(flight.id).toBe("flight-exact");
+    expect(paths).toEqual(["/v1/flights/flight-exact", "/v1/flights/flight-exact"]);
+  });
+
+  test("preserves handed-off flight state on typed timeout and terminal failure errors", async () => {
+    useIsolatedOpenScoutHome();
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+      if (path === "/v1/flights/flight-local") {
+        return jsonResponse({
+          flight: {
+            id: "flight-local",
+            invocationId: "inv-err",
+            requesterId: "operator",
+            targetAgentId: "worker.peer",
+            state: "queued",
+          },
+        });
+      }
+      return jsonResponse({
+        invocationId: "inv-err",
+        flight: {
+          id: "flight-home",
+          invocationId: "inv-err",
+          requesterId: "operator",
+          targetAgentId: "worker.peer",
+          state: "failed",
+          error: "Harness exited: no session",
+        },
+      });
+    }) as typeof fetch;
+
+    let caught: unknown;
+    try {
+      await waitForScoutFlight("http://broker.test", "flight-local", {
+        pollIntervalMs: 5,
+        timeoutSeconds: 2,
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(ScoutFlightWaitError);
+    const waitError = caught as ScoutFlightWaitError;
+    expect(waitError.kind).toBe("terminal_failure");
+    expect(waitError.flightId).toBe("flight-home");
+    expect(waitError.originalFlightId).toBe("flight-local");
+    expect(waitError.handedOffFromFlightId).toBe("flight-local");
+    expect(waitError.flight?.state).toBe("failed");
+    expect(waitError.message).toBe("Harness exited: no session");
+  });
+
+  test("timeout throws typed ScoutFlightWaitError with latest flight state", async () => {
+    useIsolatedOpenScoutHome();
+    globalThis.fetch = (async () => jsonResponse({
+      flight: {
+        id: "flight-queued",
+        invocationId: "inv-queued",
+        requesterId: "operator",
+        targetAgentId: "worker",
+        state: "queued",
+      },
+    })) as unknown as typeof fetch;
+
+    let caught: unknown;
+    try {
+      await waitForScoutFlight("http://broker.test", "flight-queued", {
+        pollIntervalMs: 5,
+        timeoutSeconds: 0.02,
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(ScoutFlightWaitError);
+    const waitError = caught as ScoutFlightWaitError;
+    expect(waitError.kind).toBe("timeout");
+    expect(waitError.flightId).toBe("flight-queued");
+    expect(waitError.flight?.state).toBe("queued");
+    expect(waitError.message).toContain("Timed out waiting for flight flight-queued");
   });
 });
 

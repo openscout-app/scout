@@ -4992,42 +4992,196 @@ export async function waitForScoutInvocation(
   }
 }
 
+export type ScoutFlightWaitErrorKind =
+  | "timeout"
+  | "terminal_failure"
+  | "unavailable";
+
+export type ScoutFlightHandoffEvent = {
+  invocationId: string;
+  fromFlightId: string;
+  toFlightId: string;
+  flight: ScoutFlightRecord;
+};
+
+export class ScoutFlightWaitError extends Error {
+  readonly kind: ScoutFlightWaitErrorKind;
+  readonly flightId: string;
+  readonly originalFlightId: string;
+  readonly invocationId?: string;
+  readonly flight: ScoutFlightRecord | null;
+  readonly handedOffFromFlightId?: string;
+
+  constructor(input: {
+    kind: ScoutFlightWaitErrorKind;
+    message: string;
+    flightId: string;
+    originalFlightId: string;
+    invocationId?: string;
+    flight?: ScoutFlightRecord | null;
+    handedOffFromFlightId?: string;
+  }) {
+    super(input.message);
+    this.name = "ScoutFlightWaitError";
+    this.kind = input.kind;
+    this.flightId = input.flightId;
+    this.originalFlightId = input.originalFlightId;
+    this.invocationId = input.invocationId;
+    this.flight = input.flight ?? null;
+    this.handedOffFromFlightId = input.handedOffFromFlightId;
+  }
+}
+
+export function isScoutFlightWaitTimeoutError(error: unknown): boolean {
+  if (error instanceof ScoutFlightWaitError) {
+    return error.kind === "timeout";
+  }
+  return error instanceof Error && error.message.includes("Timed out waiting for flight");
+}
+
+async function loadInvocationFlight(
+  baseUrl: string,
+  invocationId: string,
+  signal?: AbortSignal,
+): Promise<ScoutFlightRecord | null> {
+  try {
+    const snapshot = await loadScoutInvocationSnapshot(baseUrl, invocationId, signal);
+    return snapshot?.flight ?? null;
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError && error.status === 404) return null;
+    throw error;
+  }
+}
+
+function supersededReplacementFlightId(flight: ScoutFlightRecord): string | null {
+  const replacement = flight.metadata?.supersededByFlightId;
+  return typeof replacement === "string" && replacement.length > 0 && replacement !== flight.id
+    ? replacement
+    : null;
+}
+
 export async function waitForScoutFlight(
   baseUrl: string,
   flightId: string,
   options: {
     timeoutSeconds?: number;
+    pollIntervalMs?: number;
     signal?: AbortSignal;
     invocationId?: string;
+    /**
+     * When true, always poll `/v1/flights/:flightId` and require an exact
+     * flight ID match instead of following invocation peer handoffs.
+     * Defaults to false so task waits follow the invocation's current flight.
+     */
+    exactFlight?: boolean;
     waitUntil?: "acknowledged" | "completed";
+    onHandoff?: (event: ScoutFlightHandoffEvent) => void;
     onUpdate?: (flight: ScoutFlightRecord, detail: string) => void;
   } = {},
 ): Promise<ScoutFlightRecord> {
+  const exactFlight = options.exactFlight === true;
+  const pollIntervalMs =
+    typeof options.pollIntervalMs === "number" && Number.isFinite(options.pollIntervalMs) && options.pollIntervalMs > 0
+      ? options.pollIntervalMs
+      : 1000;
   const deadline =
-    typeof options.timeoutSeconds === "number" && options.timeoutSeconds > 0
+    typeof options.timeoutSeconds === "number" && Number.isFinite(options.timeoutSeconds) && options.timeoutSeconds > 0
       ? Date.now() + options.timeoutSeconds * 1000
       : null;
-  let invocationId = options.invocationId;
+  const startedWithInvocationId = !exactFlight && flightId.startsWith("inv-");
+  let invocationId = exactFlight
+    ? undefined
+    : (options.invocationId || (startedWithInvocationId ? flightId : undefined));
+  let currentFlightId = startedWithInvocationId ? "" : flightId;
+  let handedOffFromFlightId: string | undefined;
+  let lastFlightId = "";
   let lastState = "";
   let lastSummary = "";
 
   while (true) {
     options.signal?.throwIfAborted();
-    // Resolve the invocation once; subsequent polls must not download the
-    // entire registry (including unrelated messages and coordination records).
-    const flight = invocationId
-      ? (await loadScoutInvocationSnapshot(baseUrl, invocationId, options.signal))?.flight
-      : await loadBrokerFlight(baseUrl, flightId, options.signal);
-    if (!flight || flight.id !== flightId) {
-      throw new Error(`Flight ${flightId} is no longer available.`);
+    let flight: ScoutFlightRecord | null;
+    if (exactFlight) {
+      flight = await loadBrokerFlight(baseUrl, flightId, options.signal);
+      if (!flight || flight.id !== flightId) {
+        throw new ScoutFlightWaitError({
+          kind: "unavailable",
+          message: `Flight ${flightId} is no longer available.`,
+          flightId,
+          originalFlightId: flightId,
+          flight: null,
+        });
+      }
+    } else if (invocationId) {
+      flight = await loadInvocationFlight(baseUrl, invocationId, options.signal);
+      if (!flight || (flight.invocationId && flight.invocationId !== invocationId)) {
+        const missingId = currentFlightId || flightId;
+        throw new ScoutFlightWaitError({
+          kind: "unavailable",
+          message: `Flight ${missingId} is no longer available.`,
+          flightId: missingId,
+          originalFlightId: flightId,
+          invocationId,
+          flight: null,
+          handedOffFromFlightId,
+        });
+      }
+    } else {
+      // Resolve the invocation once; subsequent polls follow `/v1/invocations/:id`
+      // so we neither pull the full registry nor reject peer handoffs.
+      flight = await loadBrokerFlight(baseUrl, flightId, options.signal);
+      if (!flight || flight.id !== flightId) {
+        throw new ScoutFlightWaitError({
+          kind: "unavailable",
+          message: `Flight ${flightId} is no longer available.`,
+          flightId,
+          originalFlightId: flightId,
+          flight: null,
+        });
+      }
+      if (flight.invocationId) {
+        invocationId = flight.invocationId;
+        if (supersededReplacementFlightId(flight)) {
+          const current = await loadInvocationFlight(baseUrl, invocationId, options.signal);
+          if (current && (!current.invocationId || current.invocationId === invocationId)) {
+            flight = current;
+          }
+        }
+      }
     }
 
-    invocationId = flight.invocationId;
-    if (flight.state !== lastState || (flight.summary ?? "") !== lastSummary) {
-      const detail = [flight.state, flight.summary].filter(Boolean).join(" - ");
+    if (!exactFlight && flight.invocationId) {
+      invocationId = flight.invocationId;
+    }
+
+    let handoffFrom: string | null = null;
+    if (!exactFlight) {
+      if (!currentFlightId) {
+        currentFlightId = flight.id;
+      } else if (flight.id !== currentFlightId) {
+        handoffFrom = currentFlightId;
+        currentFlightId = flight.id;
+        handedOffFromFlightId ??= handoffFrom;
+        if (invocationId) {
+          options.onHandoff?.({
+            invocationId,
+            fromFlightId: handoffFrom,
+            toFlightId: flight.id,
+            flight,
+          });
+        }
+      }
+    }
+
+    if (flight.id !== lastFlightId || flight.state !== lastState || (flight.summary ?? "") !== lastSummary) {
+      const baseDetail = [flight.state, flight.summary].filter(Boolean).join(" - ");
+      const detail = handoffFrom
+        ? `handoff ${handoffFrom} -> ${flight.id}${baseDetail ? ` (${baseDetail})` : ""}`
+        : baseDetail;
       if (detail) {
         options.onUpdate?.(flight, detail);
       }
+      lastFlightId = flight.id;
       lastState = flight.state;
       lastSummary = flight.summary ?? "";
     }
@@ -5040,14 +5194,31 @@ export async function waitForScoutFlight(
     }
     if (flight.state === "completed") return flight;
     if (flight.state === "failed" || flight.state === "cancelled") {
-      throw new Error(
-        flight.error || flight.summary || `Flight ${flight.id} failed.`,
-      );
+      throw new ScoutFlightWaitError({
+        kind: "terminal_failure",
+        message: flight.error || flight.summary || `Flight ${flight.id} failed.`,
+        flightId: flight.id,
+        originalFlightId: flightId,
+        invocationId: flight.invocationId || invocationId,
+        flight,
+        handedOffFromFlightId,
+      });
     }
-    if (deadline !== null && Date.now() > deadline) {
-      throw new Error(`Timed out waiting for flight ${flight.id}.`);
+    if (deadline !== null && Date.now() >= deadline) {
+      throw new ScoutFlightWaitError({
+        kind: "timeout",
+        message: `Timed out waiting for flight ${flight.id}.`,
+        flightId: flight.id,
+        originalFlightId: flightId,
+        invocationId: flight.invocationId || invocationId,
+        flight,
+        handedOffFromFlightId,
+      });
     }
-    await delay(1000, undefined, { signal: options.signal });
+    const remainingMs = deadline === null
+      ? pollIntervalMs
+      : Math.min(pollIntervalMs, Math.max(deadline - Date.now(), 1));
+    await delay(remainingMs, undefined, { signal: options.signal });
   }
 }
 
