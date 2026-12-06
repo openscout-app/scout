@@ -193,3 +193,99 @@ test("queue overflow is isolated and dropped sources remain seen", async () => {
   expect(count(full.id)).toBe(0);
   expect(count(healthy.id)).toBe(0);
 });
+
+test("work lifecycle events emit progressed, completed, and failed over both poll cursors and webhooks", async () => {
+  const f = fixture();
+  const baseWork = {
+    id: "w-release",
+    kind: "work_item",
+    state: "working",
+    title: "Ship Scout 0.7.4",
+    createdById: p.agentId,
+    updatedAt: f.now,
+    progress: { completedSteps: 1, totalSteps: 5, checkpoint: "preflight", summary: "Preflight ok" },
+  } as CollaborationRecord;
+  f.work.set(baseWork.id, baseWork);
+
+  // Initial poll establishes cursor without replaying historical records.
+  const initProg = f.service.poll(p, { name: "work.progressed", arguments: { work_id: baseWork.id }, cursor: null });
+  expect(initProg.events).toEqual([]);
+  const initDone = f.service.poll(p, { name: "work.completed", arguments: { work_id: baseWork.id }, cursor: null });
+  const initFail = f.service.poll(p, { name: "work.failed", arguments: { work_id: baseWork.id }, cursor: null });
+
+  // Unauthorized principal is refused before reading any cursor.
+  expect(() => f.service.poll({ ...p, agentId: "outsider" }, { name: "work.progressed", arguments: { work_id: baseWork.id }, cursor: null }))
+    .toThrow("not accessible");
+
+  // Also subscribe via webhook to work.completed.
+  await f.service.subscribe(p, subscribe({ name: "work.completed", arguments: { work_id: baseWork.id } }));
+
+  // Emit two progress updates (identical duplicate second write must not refire).
+  f.advance(1000);
+  const step2 = {
+    ...baseWork,
+    updatedAt: f.now,
+    progress: { completedSteps: 2, totalSteps: 5, checkpoint: "npm-publish", summary: "Publishing @openscout/scout" },
+  } as CollaborationRecord;
+  f.work.set(baseWork.id, step2);
+  f.service.capture([
+    { kind: "collaboration.record", record: step2 },
+    { kind: "collaboration.record", record: { ...step2, updatedAt: f.now + 10 } },
+  ] as BrokerJournalEntry[]);
+
+  const polledProg = f.service.poll(p, { name: "work.progressed", arguments: { work_id: baseWork.id }, cursor: initProg.cursor });
+  expect(polledProg.events).toHaveLength(1);
+  expect(polledProg.events[0]).toMatchObject({
+    name: "work.progressed",
+    data: {
+      work_id: baseWork.id,
+      title: "Ship Scout 0.7.4",
+      state: "working",
+      checkpoint: "npm-publish",
+      summary: "Publishing @openscout/scout",
+      progress: "2/5",
+    },
+  });
+
+  // Transition to failed_run waiting emits work.failed.
+  f.advance(1000);
+  const failed = {
+    ...step2,
+    state: "waiting",
+    updatedAt: f.now,
+    waitingOn: { kind: "failed_run", label: "npm workflow failed", cause: "command_failed" },
+  } as CollaborationRecord;
+  f.work.set(baseWork.id, failed);
+  f.service.capture([{ kind: "collaboration.record", record: failed }] as BrokerJournalEntry[]);
+
+  const polledFail = f.service.poll(p, { name: "work.failed", arguments: { work_id: baseWork.id }, cursor: initFail.cursor });
+  expect(polledFail.events).toHaveLength(1);
+  expect(polledFail.events[0]).toMatchObject({
+    name: "work.failed",
+    data: { work_id: baseWork.id, reason: "npm workflow failed", cause: "command_failed" },
+  });
+
+  // Transition to done emits work.completed over both poll and webhook.
+  f.advance(1000);
+  const done = {
+    ...failed,
+    state: "done",
+    waitingOn: undefined,
+    updatedAt: f.now,
+    progress: { completedSteps: 5, totalSteps: 5, checkpoint: "done", summary: "v0.7.4 live" },
+  } as CollaborationRecord;
+  f.work.set(baseWork.id, done);
+  f.service.capture([{ kind: "collaboration.record", record: done }] as BrokerJournalEntry[]);
+
+  const polledDone = f.service.poll(p, { name: "work.completed", arguments: { work_id: baseWork.id }, cursor: initDone.cursor });
+  expect(polledDone.events).toHaveLength(1);
+  expect(polledDone.events[0]).toMatchObject({
+    name: "work.completed",
+    data: { work_id: baseWork.id, title: "Ship Scout 0.7.4", summary: "v0.7.4 live" },
+  });
+  const webhookJob = f.service.claim(p.ownerKey, p.node)!;
+  expect(JSON.parse(webhookJob.body)).toMatchObject({
+    name: "work.completed",
+    data: { work_id: baseWork.id, summary: "v0.7.4 live" },
+  });
+});
