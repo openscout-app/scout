@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
 import { resolveAntigravitySessionRecordsDirectory } from "./antigravity-session-records.js";
+import { antigravityGuardedHookScript } from "./hook-allow-cache.js";
 import { isClaudeStatuslineWrapperIsolatedFromSettings } from "./claude-statusline.js";
 import { isProdOpenScoutInstance, resolveOpenScoutInstanceName } from "./instance.js";
 import { readManagedInstalls, removeManagedInstall, upsertManagedInstall } from "./managed-installs.js";
@@ -317,12 +318,7 @@ export function claudePermissionHookWrapper(scoutInvocation: string): string {
 }
 
 export function antigravityPermissionHookWrapper(scoutInvocation: string): string {
-  return [
-    "#!/bin/sh",
-    "# Scout's Antigravity session attention hook. `scout hooks remove` takes it out.",
-    `exec ${scoutInvocation} permission-hook antigravity`,
-    "",
-  ].join("\n");
+  return antigravityGuardedHookScript(scoutInvocation);
 }
 
 type SettingsFile = { exists: boolean; text: string | null; settings: Settings };
@@ -640,11 +636,14 @@ export class HarnessHooks {
         { unlinkWhenEmpty: true },
       );
       const hadScript = existsSync(this.antigravityWrapperPath);
+      const allowCacheDir = join(dirname(this.antigravityWrapperPath), "allow-cache");
+      const hadAllowCacheDir = existsSync(allowCacheDir);
       const hadSessionsDir = existsSync(this.antigravitySessionsDir);
       await rm(this.antigravityWrapperPath, { force: true });
+      await rm(allowCacheDir, { recursive: true, force: true });
       await rmdir(dirname(this.antigravityWrapperPath)).catch(() => undefined);
       await rm(this.antigravitySessionsDir, { recursive: true, force: true });
-      if (settingsChanged || hadScript || hadSessionsDir) anyChanged = true;
+      if (settingsChanged || hadScript || hadAllowCacheDir || hadSessionsDir) anyChanged = true;
     }
 
     if (this.options.managedInstalls !== false) {

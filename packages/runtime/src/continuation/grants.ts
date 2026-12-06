@@ -54,6 +54,7 @@ import {
   type PermissionRuleSet,
 } from "./rules.js";
 import { resolveOpenScoutHome } from "../support-paths.js";
+import { formatProcessClaimLine, isProcessClaimOwnedBy } from "../process-identity.js";
 
 export type ContinuationGrant =
   | { scope: "project"; path: string; level: ContinuationLevel; permissions?: Partial<PermissionRuleSet>; signals?: PermissionSignalSettings }
@@ -403,7 +404,7 @@ export function claimContinuationActuation(
     try {
       const fd = openSync(join(directory, `${id}.${slot}.lock`), "wx", 0o600);
       try {
-        writeSync(fd, `${process.pid} ${now}\n`);
+        writeSync(fd, formatProcessClaimLine(now));
       } finally {
         closeSync(fd);
       }
@@ -429,7 +430,7 @@ export function releaseContinuationActuation(
       if (!name.startsWith(`${id}.`) || !name.endsWith(".lock")) continue;
       const path = join(directory, name);
       try {
-        if (readFileSync(path, "utf8").startsWith(`${process.pid} `)) unlinkSync(path);
+        if (isProcessClaimOwnedBy(readFileSync(path, "utf8"))) unlinkSync(path);
       } catch {
         // Pruned or released already; fine.
       }

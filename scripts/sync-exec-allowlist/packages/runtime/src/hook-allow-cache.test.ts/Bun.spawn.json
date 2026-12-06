@@ -1,0 +1,7 @@
+{
+  "path": "packages/runtime/src/hook-allow-cache.test.ts",
+  "symbol": "Bun.spawn",
+  "category": "test",
+  "reason": "Exercises the generated POSIX /bin/sh hook wrapper script directly against a temporary fixture script in mkdtemp.",
+  "owner": "tests"
+}
