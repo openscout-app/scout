@@ -5,6 +5,7 @@ use crate::{
     app::{calm_group, plain, truncate, Agent, App},
     theme::*,
 };
+use ratatui::style::Color;
 use ratatui::{
     layout::Rect,
     style::{Modifier, Style},
@@ -42,24 +43,71 @@ pub const MARK_SMALL: &[(&str, &str)] = &[
     ("     ▀▀▀     ", "     rrr     "),
 ];
 
-/// One mark row as spans: ring in smoke, core in the light's colour.
-fn mark_row(glyphs: &str, mask: &str, core: ratatui::style::Color) -> Line<'static> {
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut run = String::new();
-    let mut run_kind = ' ';
-    for (g, k) in glyphs.chars().zip(mask.chars()) {
-        if k != run_kind && !run.is_empty() {
-            spans.push(span(
-                std::mem::take(&mut run),
-                if run_kind == 'c' { core } else { SMOKE },
-            ));
+/// Seconds for the crest to cross the mark, as on the web mark.
+pub const SWEEP: f32 = 1.3;
+/// Seconds between crests, as on the native resting band. The first one
+/// crosses as the screen opens.
+pub const PERIOD: f32 = 9.0;
+/// A short beat before the first crest, so it lands after the screen settles.
+const LEAD: f32 = 0.25;
+
+/// Where the crest is, from 0 (left edge) to 1 (right edge), or `None`
+/// between sweeps. The crest starts and ends off the mark so it enters and
+/// leaves rather than appearing.
+pub fn crest(elapsed: std::time::Duration) -> Option<f32> {
+    let t = elapsed.as_secs_f32() - LEAD;
+    if t < 0.0 {
+        return None;
+    }
+    let t = t % PERIOD;
+    (t < SWEEP).then(|| -0.25 + 1.5 * (t / SWEEP))
+}
+
+/// Whether a crest is crossing, so the loop knows to keep drawing.
+pub fn sweeping(elapsed: std::time::Duration) -> bool {
+    crest(elapsed).is_some()
+}
+
+fn lerp(a: Color, b: Color, t: f32) -> Color {
+    match (a, b) {
+        (Color::Rgb(ar, ag, ab), Color::Rgb(br, bg, bb)) => {
+            let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+            Color::Rgb(m(ar, br), m(ag, bg), m(ab, bb))
         }
-        run_kind = k;
-        run.push(g);
+        _ => {
+            if t > 0.5 {
+                b
+            } else {
+                a
+            }
+        }
     }
-    if !run.is_empty() {
-        spans.push(span(run, if run_kind == 'c' { core } else { SMOKE }));
-    }
+}
+
+/// The hottest the core gets as the crest passes: ember toward white.
+const EMBER_HOT: Color = Color::Rgb(255, 214, 168);
+
+/// One mark row, ring in smoke and core in the light's colour, lifted where
+/// the crest is passing. Text and shape never change; only colour does.
+fn mark_row(glyphs: &str, mask: &str, core: Color, crest: Option<f32>) -> Line<'static> {
+    let width = glyphs.chars().count().max(1) as f32;
+    let spans = glyphs
+        .chars()
+        .zip(mask.chars())
+        .enumerate()
+        .map(|(i, (g, k))| {
+            let lift = crest.map_or(0.0, |c| {
+                let x = (i as f32 + 0.5) / width;
+                (-((x - c) / 0.16).powi(2)).exp()
+            });
+            let color = match k {
+                'c' if core == EMBER => lerp(EMBER, EMBER_HOT, lift * 0.8),
+                'c' => core,
+                _ => lerp(SMOKE, BONE, lift),
+            };
+            span(g.to_string(), color)
+        })
+        .collect::<Vec<_>>();
     Line::from(spans)
 }
 
@@ -167,7 +215,10 @@ pub fn draw_arrival(frame: &mut Frame, app: &App, area: Rect) {
     };
     if let Some(mark) = mark {
         for (glyphs, mask) in mark {
-            lines.push(centred(mark_row(glyphs, mask, core), col));
+            lines.push(centred(
+                mark_row(glyphs, mask, core, crest(app.arrival_elapsed)),
+                col,
+            ));
         }
         lines.push(Line::default());
     }
@@ -355,6 +406,49 @@ mod tests {
         let text = render(&mut app, 110, 32);
         assert!(text.contains("waiting on you."), "{text}");
         assert!(text.contains("⏎ answer"), "{text}");
+    }
+
+    #[test]
+    fn a_crest_crosses_the_mark_on_open_then_rests() {
+        use std::time::Duration;
+        let at = |s: f32| super::crest(Duration::from_secs_f32(s));
+        assert_eq!(at(0.0), None, "a beat before the first crest");
+        let early = at(0.4).unwrap();
+        let late = at(1.2).unwrap();
+        assert!(early < late, "it moves left to right");
+        assert_eq!(at(2.0), None, "then the mark rests");
+        assert!(
+            at(super::PERIOD + 0.9).is_some(),
+            "and the crest comes back"
+        );
+
+        let mut app = App::new(Take::Now);
+        app.error = None;
+        said(&mut app, "a", "assistant", "Working on the docs");
+        app.arrival_elapsed = Duration::from_secs_f32(2.0);
+        let rest = colours(&mut app);
+        app.arrival_elapsed = Duration::from_secs_f32(0.9);
+        let lit = colours(&mut app);
+        assert_ne!(rest, lit, "the crest lifts the mark's colour");
+        assert_eq!(
+            render(&mut app, 110, 32),
+            {
+                app.arrival_elapsed = Duration::from_secs_f32(2.0);
+                render(&mut app, 110, 32)
+            },
+            "but never its text"
+        );
+    }
+
+    fn colours(app: &mut App) -> Vec<ratatui::style::Color> {
+        app.arrival = true;
+        let mut terminal = Terminal::new(TestBackend::new(110, 32)).unwrap();
+        terminal.draw(|f| crate::draw::draw(f, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        (0..12)
+            .flat_map(|y| (0..110).map(move |x| (x, y)))
+            .map(|(x, y)| buf[(x, y)].fg)
+            .collect()
     }
 
     #[test]

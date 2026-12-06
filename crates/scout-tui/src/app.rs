@@ -411,6 +411,8 @@ enum DeckAssignment {
 pub struct App {
     pub ambient: crate::ambient::Ambient,
     pub ambient_elapsed: std::time::Duration,
+    /// Time on the start screen, for the crest crossing the mark.
+    pub arrival_elapsed: std::time::Duration,
     pub take: Take,
     pub filtering: bool,
     pub fleet_view: bool,
@@ -519,6 +521,7 @@ impl App {
         Self {
             ambient: crate::ambient::Ambient::Off,
             ambient_elapsed: std::time::Duration::ZERO,
+            arrival_elapsed: std::time::Duration::ZERO,
             take,
             composition: Composition::Watch,
             focused_slot: 0,

@@ -612,6 +612,7 @@ fn main() -> io::Result<()> {
     let mut dirty = true;
     let mut tail_down = false;
     let mut last_draw = Instant::now();
+    let arrival_clock = Instant::now();
     let mut live_until = 0u64;
     let mut was_animated = false;
 
@@ -684,8 +685,10 @@ fn main() -> io::Result<()> {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
+        let sweeping = app.arrival && app.calm() && arrival::sweeping(arrival_clock.elapsed());
         let animated = focused
-            && (app.composing
+            && (sweeping
+                || app.composing
                 || app.filtering
                 || (app.take == Take::Now && !app.fleet_view && now < live_until));
         dirty |= animated != was_animated;
@@ -694,6 +697,7 @@ fn main() -> io::Result<()> {
             focused && app.ambient != ambient::Ambient::Off && last_draw.elapsed() >= ambient::TICK;
         if dirty || ambient_tick || (animated && last_draw.elapsed() >= ANIMATION_TICK) {
             app.ambient_elapsed = ambient_clock.elapsed(Instant::now());
+            app.arrival_elapsed = arrival_clock.elapsed();
             terminal.draw(|frame| draw::draw(frame, &mut app))?;
             dirty = false;
             last_draw = Instant::now();
