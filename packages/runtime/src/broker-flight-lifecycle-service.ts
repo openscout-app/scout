@@ -40,7 +40,9 @@ import {
   interruptedCodexFlight,
   isTerminalFlightState,
   staleLocalEndpointReason,
+  plainDeadFlightReason,
   staleWorkingFlightFailure,
+  type StaleWorkingFlightFailure,
   supersedingTwinFlight,
 } from "./broker-local-invocation-helpers.js";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
@@ -679,7 +681,7 @@ export class BrokerFlightLifecycleService {
 
   private async declareDead(
     flight: FlightRecord,
-    failure: { cause: string; detail: string; movedOnToFlightId?: string },
+    failure: StaleWorkingFlightFailure,
     now: number,
   ): Promise<void> {
     const snapshot = this.options.runtime.snapshot();
@@ -693,7 +695,8 @@ export class BrokerFlightLifecycleService {
       // that know only the seven states still treat it as terminal.
       state: "failed",
       summary: `${agent?.displayName ?? flight.targetAgentId} didn't finish.`,
-      error: `Didn't finish: ${failure.detail}`,
+      // People read `error`; the technical detail stays in `reconciledReason`.
+      error: `Didn't finish: ${plainDeadFlightReason(failure, agent?.displayName ?? flight.targetAgentId)}`,
       // Kept for storage and older readers. `flightFinishedAt` never reads
       // it for a dead flight.
       completedAt: now,
