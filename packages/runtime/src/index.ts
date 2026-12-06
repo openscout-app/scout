@@ -83,6 +83,19 @@ export * from "./computer-use/window-layout.js";
 // Canonical broker HTTP paths live in @openscout/protocol; re-exported here so
 // runtime-only consumers (e.g. the CLI) can reach them without a new dependency.
 export {
+  HARNESS_CAPABILITIES,
+  canonicalizeHarnessId,
+  harnessCapabilitiesFor,
+  harnessSupports,
+  listHarnessesByCapability,
+  type HarnessBooleanCapability,
+  type HarnessCapabilityDescriptor,
+  type HarnessEffortFamily,
+  type HarnessElicitationMode,
+  type HarnessForkMode,
+  type HarnessIntegrationMode,
+  type HarnessResumeMode,
+  type HarnessSteerMode,
   SCOUT_LAUNCHABLE_HARNESSES,
   SCOUT_RUNTIME_CATALOG,
   SCOUT_RUNTIME_DEFAULTS_BY_HARNESS,
