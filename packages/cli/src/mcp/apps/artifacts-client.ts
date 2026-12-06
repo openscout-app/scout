@@ -55,12 +55,15 @@ type ArtifactsPayload = {
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ToggleAuxPaneResult = z.object({ isError: z.boolean().optional() }).passthrough();
-const app = new App({ name: "Scout Artifacts & Flights", version: "0.3.0" }, {});
+const app = new App({ name: "Scout Artifacts & Flights", version: "0.3.1" }, {});
 
 let payload: ArtifactsPayload = { shows: [], flights: [] };
 let activeTab: "all" | "artifacts" | "flights" = "all";
 let flightFilter: "all" | "live" | "failed" = "all";
 let loading = false;
+let refreshSpinning = false;
+let refreshSpinFallbackTimer: number | null = null;
+let lastPayloadSignature = "";
 let expandedFlightId: string | null = null;
 let expandedShowId: string | null = null;
 let selectedTail: {
@@ -256,27 +259,117 @@ async function cancelFlight(flightId: string) {
   }
 }
 
+function iconRefresh(spinning = false): string {
+  return `<svg class="btn-icon${spinning ? " btn-spin" : ""}" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13.25 8a5.25 5.25 0 1 1-1.35-3.52M13.25 2.75v2.75H10.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
+function iconClose(): string {
+  return `<svg class="btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`;
+}
+
+function iconExternal(): string {
+  return `<svg class="btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M9.5 3h3.5v3.5M13 3l-5.75 5.75M6.75 4H4.5A1.5 1.5 0 0 0 3 5.5v6A1.5 1.5 0 0 0 4.5 13h6a1.5 1.5 0 0 0 1.5-1.5V9.25" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
+function clearRefreshSpinFallback() {
+  if (refreshSpinFallbackTimer !== null) {
+    window.clearTimeout(refreshSpinFallbackTimer);
+    refreshSpinFallbackTimer = null;
+  }
+}
+
+function stopRefreshSpinNow() {
+  clearRefreshSpinFallback();
+  refreshSpinning = false;
+  const btn = document.getElementById("btn-refresh") as HTMLButtonElement | null;
+  if (!btn) return;
+  btn.classList.remove("btn-refresh-busy");
+  btn.removeAttribute("aria-busy");
+  btn.querySelector("svg")?.classList.remove("btn-spin");
+}
+
+function updateRefreshButtonInPlace() {
+  const btn = document.getElementById("btn-refresh") as HTMLButtonElement | null;
+  if (!btn) return;
+  const svg = btn.querySelector("svg");
+  if (loading) {
+    clearRefreshSpinFallback();
+    refreshSpinning = true;
+    btn.classList.add("btn-refresh-busy");
+    btn.setAttribute("aria-busy", "true");
+    svg?.classList.add("btn-spin");
+    return;
+  }
+  btn.classList.remove("btn-refresh-busy");
+  btn.removeAttribute("aria-busy");
+  if (!refreshSpinning) {
+    svg?.classList.remove("btn-spin");
+    return;
+  }
+  if (svg && !document.hidden) {
+    const finish = () => {
+      if (!loading) stopRefreshSpinNow();
+    };
+    svg.addEventListener("animationiteration", finish, { once: true });
+    clearRefreshSpinFallback();
+    refreshSpinFallbackTimer = window.setTimeout(() => {
+      svg.removeEventListener("animationiteration", finish);
+      finish();
+    }, 700);
+  } else {
+    stopRefreshSpinNow();
+  }
+}
+
+function payloadSignature(p: ArtifactsPayload): string {
+  return JSON.stringify({
+    shows: p.shows ?? [],
+    flights: (p.flights ?? []).map((f) => ({
+      id: f.id,
+      state: f.state,
+      phase: f.phase,
+      terminal: f.terminal,
+      canCancel: f.canCancel,
+      summary: f.summary,
+      error: f.error,
+      completedAt: f.completedAt,
+      followUrl: f.followUrl,
+      files: f.files,
+    })),
+  });
+}
+
 async function refresh() {
   if (loading) return;
   loading = true;
-  render();
+  updateRefreshButtonInPlace();
+  let changed = false;
   try {
     const res = await app.callServerTool({
       name: "scout_artifacts",
       arguments: { limit: 25 },
     });
     const sc = ((res as any)?.structuredContent ?? {}) as ArtifactsPayload;
-    payload = {
+    const next: ArtifactsPayload = {
       generatedAt: sc.generatedAt ?? Date.now(),
       counts: sc.counts,
       shows: Array.isArray(sc.shows) ? sc.shows : [],
       flights: Array.isArray(sc.flights) ? sc.flights : [],
     };
+    const nextSig = payloadSignature(next);
+    if (nextSig !== lastPayloadSignature) {
+      lastPayloadSignature = nextSig;
+      payload = next;
+      changed = true;
+    }
   } catch {
     // Keep prior payload
   } finally {
     loading = false;
-    render();
+    if (changed) {
+      render();
+    }
+    updateRefreshButtonInPlace();
   }
 }
 
@@ -290,13 +383,13 @@ function renderPreviewDrawer(canContext: boolean): string {
     <div class="preview-box">
       <div class="preview-head">
         <div class="brand">
-          <span class="agent">${escapeHtml(p.name)}</span>
-          <span class="muted">${escapeHtml(p.mime)} · ${escapeHtml(formatBytes(p.size))}</span>
+          <span class="preview-name" title="${escapeHtml(p.path)}">${escapeHtml(p.name)}</span>
+          <span class="muted-dim" title="${escapeHtml(p.mime)}">${escapeHtml(formatBytes(p.size))}</span>
         </div>
         <div class="inline-actions">
-          <button class="btn" id="btn-preview-tab" type="button">Open in Tab</button>
-          ${canContext ? `<button class="btn" id="btn-preview-attach" type="button">Attach</button>` : ""}
-          <button class="btn btn-ghost" id="btn-preview-close" type="button">Close</button>
+          <button class="btn btn-ghost" id="btn-preview-tab" type="button">Open in Tab</button>
+          ${canContext ? `<button class="btn btn-ghost" id="btn-preview-attach" type="button">Attach</button>` : ""}
+          <button class="btn btn-ghost btn-icon-only" id="btn-preview-close" type="button" title="Close preview" aria-label="Close preview">${iconClose()}</button>
         </div>
       </div>
       ${
@@ -305,8 +398,8 @@ function renderPreviewDrawer(canContext: boolean): string {
           : p.kind === "image" && p.dataUri
             ? `<img class="preview-img" src="${p.dataUri}" alt="${escapeHtml(p.name)}" />`
             : p.kind === "text" && typeof p.content === "string"
-              ? `<pre class="preview-code">${escapeHtml(p.content)}</pre>${p.truncated ? `<div class="muted-dim">Truncated (${p.lineCount ?? 0} lines shown)</div>` : ""}`
-              : `<div class="empty">Binary asset (${escapeHtml(p.mime)}, ${escapeHtml(formatBytes(p.size))}).</div>`
+              ? `<pre class="preview-code">${escapeHtml(p.content)}</pre>${p.truncated ? `<div class="muted-dim">First ${p.lineCount ?? 0} lines</div>` : ""}`
+              : `<div class="empty">Binary file · ${escapeHtml(p.mime)}</div>`
       }
     </div>
   `;
@@ -340,11 +433,9 @@ function render() {
       <header class="topbar">
         <div class="brand">
           <span class="title">Scout</span>
-          <span class="count">
-            ${shows.length} ${shows.length === 1 ? "preview" : "previews"} · ${allFlights.length} flights${liveCount > 0 ? ` · <span class="tone-run">${liveCount} live</span>` : ""}
-          </span>
+          ${liveCount > 0 ? `<span class="state-cell tone-run"><span class="dot dot-run"></span><span>${liveCount} live</span></span>` : ""}
         </div>
-        <button class="btn btn-ghost" id="btn-refresh" type="button">${loading ? "Syncing…" : "Refresh"}</button>
+        <button class="btn btn-ghost btn-icon-only btn-refresh${loading ? " btn-refresh-busy" : ""}" id="btn-refresh" type="button" title="Refresh" aria-label="Refresh"${loading ? ' aria-busy="true"' : ""}>${iconRefresh(refreshSpinning)}</button>
       </header>
 
       <nav class="tabbar" aria-label="Scout sections">
@@ -368,7 +459,7 @@ function render() {
         statusBanner
           ? `<div class="info-strip">
               <span>${escapeHtml(statusBanner)}</span>
-              <button class="btn btn-ghost" id="btn-dismiss-banner" type="button">Dismiss</button>
+              <button class="btn btn-ghost btn-icon-only" id="btn-dismiss-banner" type="button" title="Dismiss" aria-label="Dismiss">${iconClose()}</button>
             </div>`
           : ""
       }
@@ -379,18 +470,11 @@ function render() {
         ${
           showArtifactsSection
             ? `<section class="section">
-                <div class="sec-bar">
-                  <span class="sec-head">Previews</span>
-                  <span class="muted-dim">${shows.length}</span>
-                </div>
+                ${activeTab === "all" ? `<div class="sec-bar"><span class="sec-head">Previews</span></div>` : ""}
                 ${
                   shows.length === 0
                     ? `<div class="empty">No previews yet. Run <code>scout show &lt;file&gt;</code> to publish one.</div>`
-                    : `<div class="ledger-head ledger-head-shows">
-                        <span>Title</span>
-                        <span>Ref</span>
-                        <span class="col-r">Age</span>
-                      </div>
+                    : `<div class="ledger-rule"></div>
                       ${shows
                         .map((item, idx) => {
                           const meta = displayShowMeta(item);
@@ -409,7 +493,7 @@ function render() {
                               isOpen
                                 ? `<div class="inspector">
                                     <div class="kv-grid">
-                                      <span class="kv-k">Show ID</span><span class="kv-v">${escapeHtml(item.id)}</span>
+                                      <span class="kv-k">ID</span><span class="kv-v">${escapeHtml(item.id)}</span>
                                       ${item.audience ? `<span class="kv-k">Audience</span><span class="kv-v">${escapeHtml(item.audience)}</span>` : ""}
                                       ${item.author ? `<span class="kv-k">Author</span><span class="kv-v">${escapeHtml(item.author)}</span>` : ""}
                                     </div>
@@ -438,10 +522,14 @@ function render() {
         ${
           showFlightsSection
             ? `<section class="section">
-                <div class="sec-bar">
-                  <span class="sec-head">Flights</span>
-                  <span class="muted-dim">${visibleFlights.length}${flightFilter !== "all" ? ` of ${allFlights.length}` : ""}</span>
-                </div>
+                ${
+                  activeTab === "all" || flightFilter !== "all"
+                    ? `<div class="sec-bar">
+                        <span class="sec-head">${activeTab === "all" ? "Flights" : ""}</span>
+                        ${flightFilter !== "all" ? `<span class="muted-dim">${visibleFlights.length} of ${allFlights.length}</span>` : ""}
+                      </div>`
+                    : ""
+                }
                 ${
                   visibleFlights.length === 0
                     ? `<div class="empty">${flightFilter === "all" ? "No recent flights on this broker." : `No ${flightFilter} flights right now.`}</div>`
@@ -490,7 +578,6 @@ function render() {
                                       <span class="kv-k">Flight</span><span class="kv-v">${escapeHtml(f.id)}</span>
                                       ${f.harness ? `<span class="kv-k">Harness</span><span class="kv-v">${escapeHtml(f.harness)}</span>` : ""}
                                       ${f.host ? `<span class="kv-k">Host</span><span class="kv-v">${escapeHtml(f.host)}</span>` : ""}
-                                      <span class="kv-k">Duration</span><span class="kv-v">${escapeHtml(dur)}</span>
                                     </div>
                                     ${f.summary ? `<div class="inspector-copy">${escapeHtml(f.summary.slice(0, 420))}</div>` : ""}
                                     ${cleanErr ? `<div class="err-quote">${escapeHtml(cleanErr.slice(0, 420))}</div>` : ""}
@@ -515,7 +602,7 @@ function render() {
                                       }
                                       <button class="btn" data-tail-flight="${escapeHtml(f.id)}" type="button">${isTailOpen ? "Hide tail" : "Tail"}</button>
                                       ${canMessage ? `<button class="btn" data-continue-flight="${escapeHtml(f.id)}" type="button">${f.terminal ? "Continue" : "Follow up"}</button>` : ""}
-                                      ${f.canCancel && !f.terminal ? `<button class="btn btn-danger" data-cancel-flight="${escapeHtml(f.id)}" type="button">Cancel</button>` : ""}
+                                      ${f.canCancel && !f.terminal ? `<button class="btn btn-ghost btn-cancel" data-cancel-flight="${escapeHtml(f.id)}" type="button">Cancel</button>` : ""}
                                     </div>
                                     ${
                                       openFollowFlightId === f.id && f.followUrl
@@ -524,9 +611,9 @@ function render() {
                                               <span class="follow-url" title="${escapeHtml(f.followUrl)}">${escapeHtml(f.followUrl.replace(/^https?:\/\//, ""))}</span>
                                               <div class="follow-bar-actions">
                                                 ${canMessage ? `<button class="btn btn-ghost" data-browser-url="${escapeHtml(f.followUrl)}" type="button">In-app browser</button>` : ""}
-                                                ${canOpenLinks ? `<button class="btn btn-ghost" data-open-url="${escapeHtml(f.followUrl)}" type="button">External</button>` : ""}
-                                                <button class="btn btn-ghost" data-reload-follow="1" type="button">Reload</button>
-                                                <button class="btn btn-ghost" data-close-follow="1" type="button">Close</button>
+                                                ${canOpenLinks ? `<button class="btn btn-ghost" data-open-url="${escapeHtml(f.followUrl)}" type="button" title="Open in system browser">${iconExternal()}<span class="label-wide">External</span></button>` : ""}
+                                                <button class="btn btn-ghost btn-icon-only" data-reload-follow="1" type="button" title="Reload" aria-label="Reload">${iconRefresh()}</button>
+                                                <button class="btn btn-ghost btn-icon-only" data-close-follow="1" type="button" title="Close details" aria-label="Close details">${iconClose()}</button>
                                               </div>
                                             </div>
                                             <iframe class="follow-frame" src="${escapeHtml(followFrameNonce > 0 ? `${f.followUrl}${f.followUrl.includes("?") ? "&" : "?"}_reload=${followFrameNonce}` : f.followUrl)}" title="Scout task details" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe>
@@ -734,6 +821,7 @@ app.ontoolresult = (result) => {
       shows: Array.isArray(sc.shows) ? sc.shows : [],
       flights: Array.isArray(sc.flights) ? sc.flights : [],
     };
+    lastPayloadSignature = payloadSignature(payload);
     render();
   }
 };

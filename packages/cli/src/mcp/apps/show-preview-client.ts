@@ -57,6 +57,10 @@ function formatBytes(size: number): string {
   return `${(size / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function iconExternal(): string {
+  return `<svg class="btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M9.5 3h3.5v3.5M13 3l-5.75 5.75M6.75 4H4.5A1.5 1.5 0 0 0 3 5.5v6A1.5 1.5 0 0 0 4.5 13h6a1.5 1.5 0 0 0 1.5-1.5V9.25" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
 function openFileInTab(filePath: string) {
   void app
     .request(
@@ -113,16 +117,12 @@ function render() {
     <div class="card">
       <div class="head">
         <div class="head-left">
-          <span class="state-cell tone-ok">
-            <span class="dot dot-ok"></span>
-            <span>Preview</span>
-          </span>
-          <span class="agent">${escapeHtml(displayTitle)}</span>
+          <span class="title">${escapeHtml(displayTitle)}</span>
           ${showData.audience ? `<span class="meta-tag">${escapeHtml(showData.audience)}</span>` : ""}
         </div>
         <div class="head-right">
           ${selectedPath ? `<button class="btn btn-ghost" id="btn-tab" type="button">Open in Tab</button>` : ""}
-          ${canOpenLinks ? `<button class="btn btn-ghost" id="btn-url" type="button">Scout</button>` : ""}
+          ${canOpenLinks ? `<button class="btn btn-ghost btn-icon-only" id="btn-url" type="button" title="Open ${escapeHtml(showData.url ?? "")}" aria-label="Open in Scout">${iconExternal()}</button>` : ""}
         </div>
       </div>
 
@@ -131,13 +131,23 @@ function render() {
 
       ${
         paths.length > 0
-          ? `<div class="files">
-              ${paths
-                .map(
-                  (p, idx) =>
-                    `<button class="pill ${selectedPath === p ? "pill-active" : ""}" data-path-idx="${idx}" type="button" title="${escapeHtml(p)}">${escapeHtml(basename(p))}</button>`,
-                )
-                .join("")}
+          ? `<div class="flight-meta-row">
+              <div class="files">
+                ${paths
+                  .map(
+                    (p, idx) =>
+                      `<button class="pill ${selectedPath === p ? "pill-active" : ""}" data-path-idx="${idx}" type="button" title="${escapeHtml(p)}">${escapeHtml(basename(p))}</button>`,
+                  )
+                  .join("")}
+              </div>
+              ${
+                preview && !loadingPreview
+                  ? `<div class="inline-actions">
+                      <span class="muted-dim" title="${escapeHtml(preview.mime)}">${escapeHtml(formatBytes(preview.size))}${preview.truncated ? ` · first ${preview.lineCount ?? 0} lines` : ""}</span>
+                      ${canContext ? `<button class="btn btn-ghost" id="btn-attach" type="button">Attach</button>` : ""}
+                    </div>`
+                  : ""
+              }
             </div>`
           : ""
       }
@@ -147,10 +157,6 @@ function render() {
           ? `<div class="preview-box"><div class="empty">Loading preview…</div></div>`
           : preview
             ? `<div class="preview-box">
-                <div class="preview-head">
-                  <span class="muted">${escapeHtml(preview.name)} · ${escapeHtml(preview.mime)} · ${escapeHtml(formatBytes(preview.size))}</span>
-                  ${canContext ? `<button class="btn btn-ghost" id="btn-attach" type="button">Attach</button>` : ""}
-                </div>
                 ${
                   !preview.ok
                     ? `<div class="err-quote">${escapeHtml(preview.error ?? "Unable to preview.")}</div>`
@@ -158,7 +164,7 @@ function render() {
                       ? `<img class="preview-img" src="${preview.dataUri}" alt="${escapeHtml(preview.name)}" />`
                       : preview.kind === "text" && typeof preview.content === "string"
                         ? `<pre class="preview-code">${escapeHtml(preview.content)}</pre>`
-                        : `<div class="empty">Binary file (${escapeHtml(preview.mime)}, ${escapeHtml(formatBytes(preview.size))}).</div>`
+                        : `<div class="empty">Binary file · ${escapeHtml(preview.mime)}</div>`
                 }
               </div>`
             : ""
@@ -167,10 +173,7 @@ function render() {
       ${
         questions.length > 0
           ? `<div class="section">
-              <div class="sec-bar">
-                <span class="sec-head">Open review questions</span>
-                <span class="muted-dim">${questions.length}</span>
-              </div>
+              <div class="sec-bar"><span class="sec-head">Review questions</span></div>
               <div class="questions">
                 ${questions
                   .map(
