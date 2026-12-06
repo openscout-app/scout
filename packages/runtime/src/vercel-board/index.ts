@@ -1,5 +1,6 @@
 export * from "./client.js";
 export * from "./connection.js";
+export * from "./control.js";
 export * from "./credential.js";
 export * from "./custody.js";
 export * from "./follower.js";

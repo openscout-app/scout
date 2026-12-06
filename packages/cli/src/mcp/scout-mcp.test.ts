@@ -15,6 +15,9 @@ import {
   type ScoutMcpAgentCandidate,
 } from "./scout-mcp.ts";
 import { ASK_ERROR_CODES, type ScoutAskCommand } from "../lib/core/broker/ask-types.ts";
+import { DEFAULT_INLINE_ASK_TIMEOUT_SECONDS, MAX_INLINE_ASK_TIMEOUT_SECONDS } from "../lib/core/broker/ask-inline.ts";
+import { ScoutFlightWaitError } from "../lib/core/broker/service.ts";
+import { ScoutBrokerHttpError } from "@openscout/runtime/client";
 
 const openClients = new Set<Client>();
 const openServers = new Set<ReturnType<typeof createScoutMcpServer>>();
@@ -1379,6 +1382,397 @@ describe("createScoutMcpServer", () => {
     });
   });
 
+  test("inline ask without timeoutSeconds enforces the finite default budget and acknowledgement wait", async () => {
+    let receivedOptions: { timeoutSeconds?: number; invocationId?: string; waitUntil?: string } | undefined;
+    const { client } = await connectTestServer({
+      resolveSenderId: async () => "operator.main",
+      resolveBrokerUrl: () => "http://broker.test",
+      scoutAskHandler: async () => ({
+        ok: true,
+        state: "queued",
+        ids: {
+          targetAgentId: "talkie.main",
+          invocationId: "inv-default",
+          flightId: "flight-default",
+          messageId: "msg-default",
+          workId: "work-default",
+        },
+      }),
+      waitForFlight: async (_baseUrl, _flightId, options) => {
+        receivedOptions = options;
+        return {
+          id: "flight-default",
+          invocationId: "inv-default",
+          requesterId: "operator.main",
+          targetAgentId: "talkie.main",
+          state: "running",
+        };
+      },
+    });
+
+    const result = await client.callTool({
+      name: "ask",
+      arguments: {
+        to: "talkie",
+        body: "Check default budget.",
+        replyMode: "inline",
+      },
+    });
+
+    expect(receivedOptions?.timeoutSeconds).toBe(DEFAULT_INLINE_ASK_TIMEOUT_SECONDS);
+    expect(receivedOptions?.invocationId).toBe("inv-default");
+    expect(receivedOptions?.waitUntil).toBe("acknowledged");
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      ok: true,
+      state: "queued",
+      delivery: "inline",
+      ids: {
+        targetAgentId: "talkie.main",
+        invocationId: "inv-default",
+        flightId: "flight-default",
+        messageId: "msg-default",
+        workId: "work-default",
+      },
+      wait: {
+        status: "acknowledged",
+        timeoutSeconds: DEFAULT_INLINE_ASK_TIMEOUT_SECONDS,
+        flightState: "running",
+        taskOpen: true,
+      },
+    });
+    const text = (result.content as Array<{ type: string; text: string }> | undefined)?.[0]?.text ?? "";
+    expect(text).toContain("Task remains open");
+    expect(text).toContain("invocations_wait with flightId=flight-default");
+  });
+
+  test("inline ask rejects timeoutSeconds above the bounded MCP maximum", async () => {
+    const { client } = await connectTestServer({
+      resolveSenderId: async () => "operator.main",
+      resolveBrokerUrl: () => "http://broker.test",
+    });
+
+    const result = await client.callTool({
+      name: "ask",
+      arguments: {
+        to: "talkie",
+        body: "Too long.",
+        replyMode: "inline",
+        timeoutSeconds: MAX_INLINE_ASK_TIMEOUT_SECONDS + 1,
+      },
+    });
+
+    expect(result.isError).toBe(true);
+  });
+
+  test("inline ask surfaces terminal flight failure without swallowing it or undoing acceptance", async () => {
+    for (const throwError of [
+      () => new Error("Harness exited: no session"),
+      () => new ScoutFlightWaitError({
+        kind: "terminal_failure",
+        message: "Harness exited: no session",
+        flightId: "flight-fail",
+        originalFlightId: "flight-fail",
+        invocationId: "inv-fail",
+        flight: {
+          id: "flight-fail",
+          invocationId: "inv-fail",
+          requesterId: "operator.main",
+          targetAgentId: "talkie.main",
+          state: "failed",
+          error: "Harness exited: no session",
+        },
+      }),
+    ]) {
+      const { client } = await connectTestServer({
+        resolveSenderId: async () => "operator.main",
+        resolveBrokerUrl: () => "http://broker.test",
+        scoutAskHandler: async () => ({
+          ok: true,
+          state: "queued",
+          ids: {
+            targetAgentId: "talkie.main",
+            invocationId: "inv-fail",
+            flightId: "flight-fail",
+            messageId: "msg-fail",
+            workId: "work-fail",
+          },
+        }),
+        getFlight: async () => null,
+        waitForFlight: async () => {
+          throw throwError();
+        },
+      });
+
+      const result = await client.callTool({
+        name: "ask",
+        arguments: {
+          to: "talkie",
+          body: "Run diagnostics.",
+          replyMode: "inline",
+        },
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        ok: false,
+        state: "failed",
+        delivery: "inline",
+        ids: {
+          targetAgentId: "talkie.main",
+          invocationId: "inv-fail",
+          flightId: "flight-fail",
+          messageId: "msg-fail",
+          workId: "work-fail",
+        },
+        wait: {
+          status: "terminal_failure",
+          timeoutSeconds: DEFAULT_INLINE_ASK_TIMEOUT_SECONDS,
+          flightState: "failed",
+          taskOpen: false,
+          error: "Harness exited: no session",
+        },
+        error: {
+          code: "flight_failed",
+          message: "Harness exited: no session",
+          reason: "failed",
+        },
+      });
+      const text = (result.content as Array<{ type: string; text: string }> | undefined)?.[0]?.text ?? "";
+      expect(text).toContain("Ask failed after acceptance");
+      expect(text).toContain("Harness exited: no session");
+      expect(text).not.toContain("Ask was not sent");
+    }
+  });
+
+  test("inline ask timeout preserves accepted IDs and reports the task remains open", async () => {
+    const { client } = await connectTestServer({
+      resolveSenderId: async () => "operator.main",
+      resolveBrokerUrl: () => "http://broker.test",
+      scoutAskHandler: async () => ({
+        ok: true,
+        state: "queued",
+        ids: {
+          targetAgentId: "talkie.main",
+          invocationId: "inv-timeout",
+          flightId: "flight-timeout",
+          messageId: "msg-timeout",
+          conversationId: "dm.operator.talkie",
+          workId: "work-timeout",
+        },
+      }),
+      getFlight: async () => ({
+        id: "flight-timeout",
+        invocationId: "inv-timeout",
+        requesterId: "operator.main",
+        targetAgentId: "talkie.main",
+        state: "queued",
+      }),
+      waitForFlight: async () => {
+        throw new ScoutFlightWaitError({
+          kind: "timeout",
+          message: "Timed out waiting for flight flight-timeout.",
+          flightId: "flight-timeout",
+          originalFlightId: "flight-timeout",
+          invocationId: "inv-timeout",
+          flight: {
+            id: "flight-timeout",
+            invocationId: "inv-timeout",
+            requesterId: "operator.main",
+            targetAgentId: "talkie.main",
+            state: "queued",
+          },
+        });
+      },
+    });
+
+    const result = await client.callTool({
+      name: "ask",
+      arguments: {
+        to: "talkie",
+        body: "Slow start.",
+        replyMode: "inline",
+        timeoutSeconds: 2,
+      },
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      ok: true,
+      state: "queued",
+      delivery: "inline",
+      ids: {
+        targetAgentId: "talkie.main",
+        invocationId: "inv-timeout",
+        flightId: "flight-timeout",
+        messageId: "msg-timeout",
+        conversationId: "dm.operator.talkie",
+        workId: "work-timeout",
+      },
+      wait: {
+        status: "timed_out",
+        timeoutSeconds: 2,
+        flightState: "queued",
+        taskOpen: true,
+      },
+    });
+    const text = (result.content as Array<{ type: string; text: string }> | undefined)?.[0]?.text ?? "";
+    expect(text).toContain("inline wait timed out after 2s");
+    expect(text).toContain("Task remains open");
+    expect(text).toContain("flightId=flight-timeout");
+  });
+
+  test("inline ask distinguishes wait transport failures without undoing acceptance", async () => {
+    const { client } = await connectTestServer({
+      resolveSenderId: async () => "operator.main",
+      resolveBrokerUrl: () => "http://broker.test",
+      scoutAskHandler: async () => ({
+        ok: true,
+        state: "queued",
+        ids: {
+          targetAgentId: "talkie.main",
+          invocationId: "inv-net",
+          flightId: "flight-net",
+          messageId: "msg-net",
+          workId: "work-net",
+        },
+      }),
+      waitForFlight: async () => {
+        throw new ScoutBrokerHttpError(503, "/v1/invocations/inv-net", "broker restarting");
+      },
+    });
+
+    const result = await client.callTool({
+      name: "ask",
+      arguments: {
+        to: "talkie",
+        body: "Wait through 503.",
+        replyMode: "inline",
+        timeoutSeconds: 5,
+      },
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      ok: false,
+      state: "queued",
+      delivery: "inline",
+      ids: {
+        targetAgentId: "talkie.main",
+        invocationId: "inv-net",
+        flightId: "flight-net",
+        messageId: "msg-net",
+        workId: "work-net",
+      },
+      wait: {
+        status: "transport_error",
+        timeoutSeconds: 5,
+        taskOpen: true,
+      },
+      error: {
+        code: "wait_transport_failed",
+        reason: "http_503",
+      },
+    });
+    const text = (result.content as Array<{ type: string; text: string }> | undefined)?.[0]?.text ?? "";
+    expect(text).toContain("Ask accepted, but inline wait failed due to transport error");
+    expect(text).toContain("Task may still be open");
+    expect(text).not.toContain("Ask was not sent");
+  });
+
+  test("inline ask and invocations_wait follow a peer handoff and report the handed-off flight ID", async () => {
+    const { client } = await connectTestServer({
+      resolveSenderId: async () => "operator.main",
+      resolveBrokerUrl: () => "http://broker.test",
+      scoutAskHandler: async () => ({
+        ok: true,
+        state: "queued",
+        ids: {
+          targetAgentId: "worker.peer",
+          invocationId: "inv-handoff",
+          flightId: "flight-local",
+          messageId: "msg-handoff",
+        },
+      }),
+      getFlight: async () => null,
+      getInvocationLifecycle: async () => null,
+      waitForFlight: async (_baseUrl, flightId, options) => {
+        if (flightId === "flight-local") {
+          const handedOff = {
+            id: "flight-home",
+            invocationId: "inv-handoff",
+            requesterId: "operator.main",
+            targetAgentId: "worker.peer",
+            state: "running",
+          };
+          options?.onHandoff?.({
+            invocationId: "inv-handoff",
+            fromFlightId: "flight-local",
+            toFlightId: "flight-home",
+            flight: handedOff,
+          });
+          return handedOff;
+        }
+        throw new ScoutFlightWaitError({
+          kind: "timeout",
+          message: "Timed out waiting for flight flight-home.",
+          flightId: "flight-home",
+          originalFlightId: "flight-local",
+          invocationId: "inv-handoff",
+          handedOffFromFlightId: "flight-local",
+          flight: {
+            id: "flight-home",
+            invocationId: "inv-handoff",
+            requesterId: "operator.main",
+            targetAgentId: "worker.peer",
+            state: "running",
+            summary: "Still running on peer",
+          },
+        });
+      },
+    });
+
+    const askResult = await client.callTool({
+      name: "ask",
+      arguments: {
+        to: "worker.peer",
+        body: "Handoff check.",
+        replyMode: "inline",
+      },
+    });
+    expect(askResult.structuredContent).toMatchObject({
+      ok: true,
+      state: "queued",
+      delivery: "inline",
+      ids: {
+        invocationId: "inv-handoff",
+        flightId: "flight-home",
+        messageId: "msg-handoff",
+      },
+      wait: {
+        status: "acknowledged",
+        flightState: "running",
+        taskOpen: true,
+        handedOffFromFlightId: "flight-local",
+      },
+    });
+
+    const waitResult = await client.callTool({
+      name: "invocations_wait",
+      arguments: {
+        flightId: "flight-home",
+        timeoutSeconds: 1,
+      },
+    });
+    expect(waitResult.structuredContent).toMatchObject({
+      found: true,
+      flightId: "flight-home",
+      waitStatus: "pending",
+      terminal: false,
+      flight: { id: "flight-home", invocationId: "inv-handoff", state: "running" },
+    });
+  });
+
   test("creates a reply-ready card from the current sender and directory", async () => {
     let receivedModel: string | undefined;
     let receivedOneTimeUse: boolean | undefined;
@@ -2397,7 +2791,7 @@ describe("createScoutMcpServer", () => {
     };
 
     expect(resolveSenderCalls).toEqual([
-      { senderId: "operator", currentDirectory: "/tmp/openscout-test" },
+      { senderId: undefined, currentDirectory: "/tmp/openscout-test" },
     ]);
     expect(receivedAsk).toMatchObject({
       senderId: "operator.main.mini",
@@ -2924,7 +3318,7 @@ test("show MCP is discoverable and sends local path, caption and resolved caller
     const { client } = await connectTestServer({ resolveSenderId: async () => "agent-test" });
     const tools = await client.listTools();
     const tool = tools.tools.find(t => t.name === "show");
-    expect(tool?.description).toContain("screenshot"); expect(tool?.description).toContain("finished document");
+    expect(tool?.description).toContain("screenshot"); expect(tool?.description).toContain("document");
     const result = await client.callTool({ name: "show", arguments: { path: "preview.mp4", caption: "The working flow" } });
     expect(result.isError).not.toBe(true);
     expect(requests).toEqual([{ path: "/v1/shows", body: { path: "preview.mp4", caption: "The working flow", caller: { actorId: "agent-test", currentDirectory: "/tmp/openscout-test", metadata: { sessionId: "019ddb1b-test-thread", harness: "codex" } } } }]);
@@ -3368,5 +3762,30 @@ describe("MCP crew role resolution and whoami summary", () => {
       arguments: { allHosts: true, on: "remote-box" },
     });
     expect(conflictingResult.isError).toBe(true);
+  });
+
+  test("never defaults MCP sender identity to operator outside a project", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "scout-mcp-sender-"));
+    try {
+      const { client } = await connectTestServer(
+        {
+          // No runtime answers here, so there is no broker context to borrow a sender from.
+          resolveBrokerUrl: () => "http://127.0.0.1:9",
+        },
+        {
+          OPENSCOUT_AGENT: "",
+          OPENSCOUT_OPERATOR_NAME: "operator",
+        },
+      );
+      const whoami = await client.callTool({
+        name: "whoami",
+        arguments: { currentDirectory: tempDir },
+      });
+      const structured = whoami.structuredContent as { defaultSenderId: string };
+      expect(structured.defaultSenderId).not.toBe("operator");
+      expect(structured.defaultSenderId.length).toBeGreaterThan(0);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });

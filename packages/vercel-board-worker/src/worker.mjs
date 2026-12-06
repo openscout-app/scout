@@ -25,11 +25,13 @@ export const VERCEL_API = "https://api.vercel.com";
 
 /** The closed set. Anything else is refused. */
 export const OPERATIONS = Object.freeze([
-  "me", "ensureChannel", "events", "tasks", "messages", "message", "post", "postById", "createTask", "createBatch", "batch",
+  "me", "ensureChannel", "events", "tasks", "messages", "message", "post", "postById", "edit",
+  "createTask", "createBatch", "batch",
   "claim", "renew", "complete", "fail", "release", "block", "unblock", "labels",
+  "createSchema", "schemas",
   "boards", "channels", "boardMessages",
 ]);
-const WRITES = new Set(["ensureChannel", "post", "createTask", "createBatch", "claim", "renew", "complete", "fail", "release", "block", "unblock", "labels"]);
+const WRITES = new Set(["ensureChannel", "post", "edit", "createTask", "createBatch", "claim", "renew", "complete", "fail", "release", "block", "unblock", "labels", "createSchema"]);
 const BLOCK_KINDS = new Set(["needs_input", "awaiting_approval"]);
 const SECRET_ENV = ["VERCEL_BOARD_TOKEN", "BOARD_TOKEN", "BOARD_URL", "VERCEL_OIDC_TOKEN", "VERCEL_AUTH_TOKEN", "VERCEL_TOKEN"];
 const CLAIM_PATH = /\/messageboard\/.*\/claim\/?$/;
@@ -186,6 +188,30 @@ export const operations = {
   async postById(client, args) {
     try { return { message: withoutMentions(await client.posted(text(args.id, "id"))) }; }
     catch (error) { if (notFound(error)) return { message: null }; throw error; }
+  },
+  async edit(client, args) {
+    const opts = Number.isInteger(args.revision) ? { revision: args.revision } : undefined;
+    const answer = await client.edit(text(args.id, "id"), typeof args.text === "string" ? args.text : "", opts);
+    return { ok: answer?.ok !== false };
+  },
+  async createSchema(client, args) {
+    if (!Number.isInteger(args.version) || args.version < 1) {
+      throw Object.assign(new Error("version must be a positive integer"), { status: 400, code: "invalid_request" });
+    }
+    if (!args.schema || typeof args.schema !== "object" || Array.isArray(args.schema)) {
+      throw Object.assign(new Error("schema is required"), { status: 400, code: "invalid_request" });
+    }
+    const answer = await client.createSchema({
+      name: text(args.name, "name"),
+      version: args.version,
+      ...(typeof args.description === "string" ? { description: args.description } : {}),
+      schema: args.schema,
+    });
+    return { schema: answer.schema, created: answer.created === true };
+  },
+  async schemas(client) {
+    const list = await client.schemas();
+    return { schemas: Array.isArray(list) ? list : [] };
   },
   async createTask(client, args) {
     const answer = await client.tasks.create(text(args.channel, "channel"), {

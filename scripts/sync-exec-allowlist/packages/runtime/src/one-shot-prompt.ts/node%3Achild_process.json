@@ -1,0 +1,7 @@
+{
+  "path": "packages/runtime/src/one-shot-prompt.ts",
+  "symbol": "node:child_process",
+  "category": "process-lifecycle",
+  "reason": "async argv-only claude -p / codex exec one-shot in its own process group, with a deadline, caller cancellation, an 8 MiB output cap, and TERM then KILL of the group",
+  "owner": "runtime"
+}

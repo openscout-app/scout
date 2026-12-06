@@ -74,4 +74,25 @@ describe("mesh overview", () => {
     expect(row.projects).toBeUndefined();
     expect(row.startWork).toContain("--project <path on archie>");
   });
+
+  test("never reports quiet when running work or working sessions exist despite workload.working === 0", async () => {
+    const overview = await loadScoutMeshOverview({ machine: "archie" }, deps({
+      "http://archie:43110": report(archie, {
+        workload: { total: 4, working: 0, available: 4, offline: 0, truncated: false },
+        sessions: {
+          total: 2,
+          truncated: false,
+          items: [
+            { id: "ep-1", agentId: "session-cardless-1", harness: "claude", transport: "claude_stream_json", state: "working", sessionId: "s1", projectRoot: "/repo" },
+          ],
+        },
+        work: { total: 3, running: 3, truncated: false, items: [] },
+      }),
+    }));
+
+    const row = overview.machines[0]!;
+    if (row.reach !== "answering") throw new Error("archie should answer");
+    expect(row.activity.working).toBe(3);
+    expect(renderScoutMeshOverviewLines(overview)[0]).toBe("archie: 3 working · 2 live sessions");
+  });
 });

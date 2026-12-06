@@ -96,7 +96,7 @@ describe("broker daemon reconciliation", () => {
 
     const secondHarness = await broker.startBroker({ controlHome });
     const snapshot = await broker.waitFor(async () => broker.getJson<{
-      flights: Record<string, { state: string; error?: string; completedAt?: number }>;
+      flights: Record<string, { state: string; error?: string; completedAt?: number; metadata?: Record<string, unknown> }>;
     }>(secondHarness.baseUrl, "/v1/snapshot"), (next) => next.flights["flt-stale-arc"]?.state === "failed");
     const flight = snapshot.flights["flt-stale-arc"];
 
@@ -216,7 +216,7 @@ describe("broker daemon reconciliation", () => {
     const secondHarness = await broker.startBroker({ controlHome });
     await Bun.sleep(300);
     const snapshot = await broker.getJson<{
-      flights: Record<string, { state: string; error?: string; completedAt?: number }>;
+      flights: Record<string, { state: string; error?: string; completedAt?: number; metadata?: Record<string, unknown> }>;
     }>(secondHarness.baseUrl, "/v1/snapshot");
     const flight = snapshot.flights["flt-arc-claude"];
 
@@ -432,8 +432,12 @@ describe("broker daemon reconciliation", () => {
       (value) => value.flights["flt-ranger-already-queued"]?.state === "failed",
     );
     const flight = snapshot.flights["flt-ranger-already-queued"];
-    expect(flight?.error).toContain("superseded local registration replaced by current setup");
-    expect(flight?.metadata).toMatchObject({ outcome: "dead", deathCause: "agent_retired" });
+    expect(flight?.error).toBe("Didn't finish: Ranger was retired or replaced before it replied.");
+    expect(flight?.metadata).toMatchObject({
+      outcome: "dead",
+      deathCause: "agent_retired",
+      reconciledReason: expect.stringContaining("superseded local registration replaced by current setup"),
+    });
   }, 15_000);
 
   test("reconciles pending message deliveries that target stale local endpoints", async () => {
@@ -656,12 +660,13 @@ describe("broker daemon reconciliation", () => {
       flights: Record<string, { state: string }>;
     }>(secondHarness.baseUrl, "/v1/snapshot"), (next) => Boolean(next.flights["flt-same-arc"]));
     const snapshot = await broker.waitFor(async () => broker.getJson<{
-      flights: Record<string, { state: string; error?: string; completedAt?: number }>;
+      flights: Record<string, { state: string; error?: string; completedAt?: number; metadata?: Record<string, unknown> }>;
     }>(secondHarness.baseUrl, "/v1/snapshot"), (next) => next.flights["flt-same-arc"]?.state === "failed");
 
     // claude_stream_json runs as a child of the runtime, so it died with it.
     expect(snapshot.flights["flt-same-arc"]?.state).toBe("failed");
-    expect(snapshot.flights["flt-same-arc"]?.error).toContain("without a live broker task");
+    expect(snapshot.flights["flt-same-arc"]?.error).toContain("Scout's runtime restarted mid-run");
+    expect(snapshot.flights["flt-same-arc"]?.metadata?.reconciledReason).toContain("without a live broker task");
     expect(typeof snapshot.flights["flt-same-arc"]?.completedAt).toBe("number");
   }, 15_000);
 
@@ -813,7 +818,8 @@ describe("broker daemon reconciliation", () => {
 
     expect(snapshot.flights["flt-awaiting-final"]).toMatchObject({
       state: "failed", output: "The deck is half built.",
-      error: expect.stringContaining("no task reply can arrive"),
+      error: "Didn't finish: Fabric's session ended before it replied.",
+      metadata: expect.objectContaining({ reconciledReason: expect.stringContaining("no task reply can arrive") }),
     });
   }, 40_000);
 });

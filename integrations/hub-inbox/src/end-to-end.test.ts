@@ -33,10 +33,16 @@ test("a cloud transcript arrives in the mirror byte for byte", async () => {
   saveHubConfig(config, hubHome);
   const identity = loadOrCreateHubIdentity(hubHome);
 
-  // The repo, connected.
+  // The repo, connected (with hybrid ML-KEM-768 + X25519 recipient keys).
   const repo = join(work, "repo");
   mkdirSync(join(repo, ".git"), { recursive: true });
-  connectClaudeCode({ repoRoot: repo, config, recipientPublicKey: identity.publicKey, label: "hub-spike" });
+  connectClaudeCode({
+    repoRoot: repo,
+    config,
+    recipientPublicKey: identity.publicKey,
+    recipientPqPublicKey: identity.pqPublicKey,
+    label: "hub-spike",
+  });
 
   // The sandbox's transcript, with an image and a subagent.
   const session = "4f1d2c3b-aaaa-4bbb-8ccc-0123456789ab";
@@ -111,7 +117,7 @@ test("collect reports the first waiting offset per file until the gap fills", as
     const body = sealHubChunk({
       v: 1, kind: "claude-code.transcript", label, sessionId, file, offset, seq: offset,
       remoteSessionId: "cse_gap", cwd: "/home/user/repo", sentAt: new Date().toISOString(),
-    }, Buffer.from("{}\n"), identity.publicKey);
+    }, Buffer.from("{}\n"), identity.publicKey, identity.pqPublicKey);
     const response = await fetch(`${inbox.url}/v1/inbox/chunks`, {
       method: "POST", headers: { authorization: "Bearer shw_e2e" }, body,
     });

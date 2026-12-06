@@ -24,6 +24,7 @@ import {PAIRING_HOST_BINDING_FILE, readPairingHostBinding, publishPairingHostBin
 
 import {reclaimCapsuleStaging, type CapsuleReclamationReceipt} from "./trust-reclamation.js";
 export type {CapsuleReclamationReceipt} from "./trust-reclamation.js";
+import { deletePushSecret } from "./push-secrets.js";
 
 export type TrustedPeer = { publicKey: string; name?: string; pairedAt: string; lastSeen?: string };
 /** Authenticated authority id when bound; legacy physical id only for maintenance. */
@@ -1576,7 +1577,7 @@ export class PairingTrustOwner {
     else if (mutation.type !== "manage") refuse("invalid_mutation");
     this.root(true);
     this.initializeBinding();
-    return this.operation(context, (bound, invocation) => {
+    const result = this.operation(context, (bound, invocation) => {
       const root = bound!, state = this.readyState(root);
       const request = JSON.stringify([expectedRevision, mutation.type,
         mutation.type === "grant" ? mutation.peer : mutation.type === "manage" ? null : mutation.publicKey,
@@ -1650,6 +1651,10 @@ export class PairingTrustOwner {
         }
       }
     });
+    if (result.type === "revoke" && result.changed && result.publicKey) {
+      try { deletePushSecret(result.publicKey, this.path); } catch { /* best-effort secret hygiene */ }
+    }
+    return result;
   }
   revokePrefix(prefix: string, mutationId = randomUUID()): boolean {
     if (!/^[0-9a-f]{16}$/.test(prefix) && !/^[0-9a-f]{64}$/.test(prefix)) refuse("invalid_prefix");

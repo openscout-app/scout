@@ -14,6 +14,7 @@ import { join } from "node:path";
 
 import {
   DEFAULT_WORK_LIFECYCLE,
+  WORK_REVISION_METADATA_KEY,
   type BoardPage,
   type BoardReadQuery,
   assertValidCollaborationEvent,
@@ -26,10 +27,12 @@ import {
   validateWorkLifecycle,
   workLifecycleToXState,
   workPlacementOf,
+  workRevisionOf,
   type CollaborationEvent,
   type CollaborationEventKind,
   type CollaborationRecord,
   type CompiledWorkLifecycle,
+  type FlightRecord,
   type WorkItemRecord,
   type WorkItemState,
   type WorkLifecycle,
@@ -46,10 +49,23 @@ import {
   type WorkClaim,
   type WorkClaimRequest,
   type WorkClaimResponse,
+  type WorkUpdateRequest,
+  type WorkUpdateResponse,
 } from "@openscout/protocol";
 
 import type { BrokerJournalEntry } from "./broker-journal.js";
-import { applyWorkClaim, dropClaimWhenTerminal, planWorkClaim } from "./broker-work-claims.js";
+import { RetryablePreEffectFailure, type BrokerRequestReceipts } from "./broker-request-receipts.js";
+import { WorkClaimConflictError, applyWorkClaim, dropClaimWhenTerminal, planWorkClaim } from "./broker-work-claims.js";
+import {
+  WORK_UPDATE_FINGERPRINT_METADATA_KEY,
+  WORK_UPDATE_REQUEST_ID_METADATA_KEY,
+  WorkUpdateConflictError,
+  WorkUpdateValidationError,
+  planWorkUpdate,
+  validateWorkUpdateRequest,
+  workUpdateFingerprint,
+  workUpdateFingerprintPayload,
+} from "./broker-work-update.js";
 
 export interface WorkItemPosition {
   /** The tracker that owns this work item, or null for native Scout work. */
@@ -74,6 +90,12 @@ export interface WorkBoard {
 export class WorkLifecycleError extends Error {
   constructor(readonly status: number, message: string) {
     super(message);
+  }
+}
+
+class WorkUpdatePreEffectFailure extends RetryablePreEffectFailure {
+  constructor(readonly original: Error) {
+    super(original.message);
   }
 }
 
@@ -216,7 +238,11 @@ function placeRecord(
     reviewRequestedAt: state === "review" ? input.now : record.reviewRequestedAt,
     completedAt: terminal ? record.completedAt ?? input.now : undefined,
     nextMoveOwnerId: record.nextMoveOwnerId ?? record.ownerId,
-    metadata: { ...(record.metadata ?? {}), workPlacement: placement },
+    metadata: {
+      ...(record.metadata ?? {}),
+      workPlacement: placement,
+      [WORK_REVISION_METADATA_KEY]: Math.max(workRevisionOf(record) + 1, placement.revision),
+    },
   };
   if (!next.waitingOn) delete next.waitingOn;
   if (next.completedAt === undefined) delete next.completedAt;
@@ -312,7 +338,14 @@ export function placeRuntimeChange(
     lifecycleId: machine.id, lifecycleVersion: machine.version, station: to,
     revision: (previous?.revision ?? 0) + 1, movedAt: context.now, ...(reviewPending ? { reviewPending: true } : {}),
   };
-  const record: WorkItemRecord = dropClaimWhenTerminal({ ...after, metadata: { ...(after.metadata ?? {}), workPlacement: placement } });
+  const record: WorkItemRecord = dropClaimWhenTerminal({
+    ...after,
+    metadata: {
+      ...(after.metadata ?? {}),
+      workPlacement: placement,
+      [WORK_REVISION_METADATA_KEY]: Math.max(workRevisionOf(before) + 1, placement.revision),
+    },
+  });
   const move: WorkMoveRecord = {
     id: context.moveId, itemId: after.id, lifecycleId: machine.id, lifecycleVersion: machine.version,
     from, to, moverId: context.actorId, verdict: decision.verdict, decision: { ...decision, review: reviewPending ? "pending" : "not_needed" },
@@ -361,7 +394,11 @@ export function planWorkReview(
       ...record,
       updatedAt: Math.max(context.now, record.updatedAt),
       acceptanceState: record.requestedById ? "accepted" : record.acceptanceState,
-      metadata: { ...(record.metadata ?? {}), workPlacement: settled },
+      metadata: {
+        ...(record.metadata ?? {}),
+        workPlacement: settled,
+        [WORK_REVISION_METADATA_KEY]: workRevisionOf(record) + 1,
+      },
     };
     return { status: "confirmed", record: next, event: { ...base, kind: "accepted", summary: `Review confirmed the move to ${stationName(machine, move.to)}.${request.note ? ` ${request.note}` : ""}`, metadata: { workReview: review("confirmed") } } };
   }
@@ -423,6 +460,9 @@ export interface BrokerWorkLifecycleServiceOptions {
   listEvents(options: { recordId?: string; limit?: number }): CollaborationEvent[];
   childrenOf(recordId: string): CollaborationRecord[];
   listWorkItems(): WorkItemRecord[];
+  durableWorkItem?: (workId: string) => CollaborationRecord | undefined;
+  latestFlightForWork?: (workId: string) => FlightRecord | undefined;
+  requestReceipts?: BrokerRequestReceipts | (() => BrokerRequestReceipts | undefined);
   createId(prefix: string): string;
   operatorActorId: string;
   now?: () => number;
@@ -434,9 +474,50 @@ export class BrokerWorkLifecycleService {
   private now(): number { return this.options.now?.() ?? Date.now(); }
 
   private workItem(workId: string): WorkItemRecord {
-    const record = this.options.runtime.collaborationRecord(workId);
+    const record = this.options.durableWorkItem?.(workId) ?? this.options.runtime.collaborationRecord(workId);
     if (!record || record.kind !== "work_item") throw new WorkLifecycleError(404, `No work item ${workId}.`);
     return record;
+  }
+
+  private resolveRequestReceipts(override?: BrokerRequestReceipts): BrokerRequestReceipts | undefined {
+    if (override) return override;
+    const configured = this.options.requestReceipts;
+    return typeof configured === "function" ? configured() : configured;
+  }
+
+  private findCommittedWorkUpdate(
+    workId: string,
+    actorId: string,
+    requestId: string,
+    fingerprint: string,
+  ): WorkUpdateResponse | null {
+    const events = this.options.listEvents({ recordId: workId, limit: 1000 });
+    const match = events.find(
+      (event) =>
+        event.recordId === workId
+        && event.actorId === actorId
+        && event.metadata?.[WORK_UPDATE_REQUEST_ID_METADATA_KEY] === requestId,
+    );
+    if (!match) return null;
+    const storedFingerprint = match.metadata?.[WORK_UPDATE_FINGERPRINT_METADATA_KEY];
+    if (typeof storedFingerprint === "string" && storedFingerprint !== fingerprint) {
+      throw new WorkLifecycleError(409, "request id already assigned to different content");
+    }
+    const record = this.options.durableWorkItem?.(workId) ?? this.options.runtime.collaborationRecord(workId);
+    if (!record || record.kind !== "work_item") return null;
+    const revision =
+      typeof match.metadata?.[WORK_REVISION_METADATA_KEY] === "number"
+        ? match.metadata[WORK_REVISION_METADATA_KEY]
+        : workRevisionOf(record);
+    const claimMeta = match.metadata?.workClaim as { action?: string } | undefined;
+    return {
+      ok: true,
+      workId: record.id,
+      revision,
+      record,
+      event: match,
+      ...(claimMeta?.action === "claim" ? { claimRecorded: true } : {}),
+    };
   }
 
   private async commit(record: WorkItemRecord | undefined, event: CollaborationEvent | undefined): Promise<void> {
@@ -571,6 +652,94 @@ export class BrokerWorkLifecycleService {
       await this.commit(plan.record, plan.event);
       return plan.response;
     });
+
+  /** Apply a partial update and its ledger event atomically under the writer. */
+  readonly update = async (
+    request: WorkUpdateRequest,
+    options?: { requestReceipts?: BrokerRequestReceipts },
+  ): Promise<WorkUpdateResponse> => {
+    let validated: { workId: string; requestId?: string };
+    try {
+      validated = validateWorkUpdateRequest(request);
+    } catch (error) {
+      if (error instanceof WorkUpdateValidationError) {
+        throw new WorkLifecycleError(error.status, error.message);
+      }
+      throw error;
+    }
+
+    const actorId = request.actorId?.trim() || this.options.operatorActorId;
+    const { workId, requestId } = validated;
+    const fingerprint = requestId ? workUpdateFingerprint(request, actorId) : undefined;
+
+    const runUnderWriter = (): Promise<WorkUpdateResponse> =>
+      this.options.durableStore.runWrite(async () => {
+        if (requestId && fingerprint) {
+          const existing = this.findCommittedWorkUpdate(workId, actorId, requestId, fingerprint);
+          if (existing) return existing;
+        }
+        const record = this.workItem(workId);
+        const machine = this.options.registry.forRecord(record);
+        const latestFlight = this.options.latestFlightForWork?.(record.id);
+        let planned: ReturnType<typeof planWorkUpdate>;
+        try {
+          planned = planWorkUpdate(
+            machine,
+            record,
+            { ...request, workId, actorId },
+            {
+              now: this.now(),
+              eventId: this.options.createId("evt"),
+              latestFlight,
+              requestId,
+              fingerprint,
+            },
+          );
+        } catch (error) {
+          if (error instanceof WorkUpdateValidationError) {
+            throw new WorkLifecycleError(error.status, error.message);
+          }
+          throw error;
+        }
+        await this.commit(planned.record, planned.event);
+        return planned.response;
+      });
+
+    const receipts = this.resolveRequestReceipts(options?.requestReceipts);
+    if (!requestId || !receipts) {
+      return runUnderWriter();
+    }
+
+    try {
+      return await receipts.run(
+        actorId,
+        requestId,
+        "work_update",
+        workUpdateFingerprintPayload(request, actorId),
+        async () => {
+          try {
+            return await runUnderWriter();
+          } catch (error) {
+            if (
+              error instanceof WorkUpdateConflictError
+              || error instanceof WorkClaimConflictError
+              || error instanceof WorkLifecycleError
+            ) {
+              // All conflict, validation, and not-found checks run before commitEntries.
+              throw new WorkUpdatePreEffectFailure(error);
+            }
+            throw error;
+          }
+        },
+        async () => this.findCommittedWorkUpdate(workId, actorId, requestId, fingerprint!),
+      );
+    } catch (error) {
+      if (error instanceof WorkUpdatePreEffectFailure) {
+        throw error.original;
+      }
+      throw error;
+    }
+  };
 
   readonly review = (request: WorkReviewRequest): Promise<WorkReviewResponse> =>
     this.options.durableStore.runWrite(async () => {

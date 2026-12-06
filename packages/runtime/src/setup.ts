@@ -2138,7 +2138,7 @@ type ScoutSkillInstallTarget = {
   target: string;
 };
 
-function scoutSkillInstallTargets(home: string = homedir()): ScoutSkillInstallTarget[] {
+function scoutSkillInstallTargets(home: string = process.env.HOME?.trim() || homedir()): ScoutSkillInstallTarget[] {
   return [
     {
       id: "claude",
@@ -2165,13 +2165,19 @@ function scoutSkillInstallTargets(home: string = homedir()): ScoutSkillInstallTa
       id: "opencode",
       target: join(home, ".config", "opencode", "skills", "scout", SCOUT_SKILL_FILE_NAME),
     },
+    // Cursor host skill root.
+    {
+      id: "cursor",
+      target: join(home, ".cursor", "skills", "scout", SCOUT_SKILL_FILE_NAME),
+    },
   ];
 }
 
 function resolveScoutSkillSourcePath(): string | null {
+  const home = process.env.HOME?.trim() || homedir();
   const candidates = [
     join(SCOUT_SKILL_REPO_ROOT, ".agents", "skills", "scout", SCOUT_SKILL_FILE_NAME),
-    join(homedir(), ".agents", "skills", "scout", SCOUT_SKILL_FILE_NAME),
+    join(home, ".agents", "skills", "scout", SCOUT_SKILL_FILE_NAME),
   ];
   for (const path of candidates) {
     if (existsSync(path)) return path;

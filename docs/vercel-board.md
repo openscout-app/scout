@@ -1,8 +1,9 @@
-# Vercel Board adapter: engineering plan
+# Vercel Board adapter: engineering notes
 
-Status: plan and implementation notes, 2026-11-19. The adapter is under
-`packages/runtime/src/vercel-board/`. This document states intended behavior.
-Read it before you change that directory.
+> Looking for setup and CLI/MCP usage? Start with the [Vercel Board guide](./vercel-board-guide.md).
+
+Status: architecture and design decisions for `packages/runtime/src/vercel-board/`
+and `packages/vercel-board-worker/`. Read this before changing those directories.
 
 Evidence: every statement about Board comes from the Board 0.52.0 documentation
 shipped in the `@vercel/board` package. No statement here was verified against

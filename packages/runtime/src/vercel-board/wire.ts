@@ -19,6 +19,12 @@ export interface VercelBoardWireTask {
   reason: string | null;
 }
 
+export interface VercelBoardWireBlock {
+  schema: string;
+  version: number;
+  data: unknown;
+}
+
 export interface VercelBoardWireMessage {
   id: string;
   channel: string;
@@ -27,6 +33,8 @@ export interface VercelBoardWireMessage {
   /** The exact message replied to, when it is not the root. */
   replyTo?: string | null;
   labels: Record<string, string>;
+  /** Server-parsed structured JSON blocks validated against registered Board schemas. */
+  blocks?: VercelBoardWireBlock[];
   deleted: boolean;
   /** Set when the message must not be copied out to a synced platform. */
   noSync?: boolean;
@@ -99,6 +107,14 @@ export function parseVercelBoardMessage(value: unknown): VercelBoardWireMessage 
   for (const [key, label] of Object.entries(labels)) if (typeof label !== "string") throw new VercelBoardWireError(`label ${key} is not a string`);
   if (m.version !== undefined && (!Number.isSafeInteger(m.version) || m.version < 0)) throw new VercelBoardWireError("message.version is not a count");
   const by = m.by && typeof m.by === "object" ? m.by : undefined;
+  const blocks = Array.isArray(m.blocks)
+    ? m.blocks.flatMap((entry: unknown): VercelBoardWireBlock[] => {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
+        const b = entry as Record<string, unknown>;
+        if (typeof b.schema !== "string" || !b.schema || !Number.isSafeInteger(b.version) || (b.version as number) < 1) return [];
+        return [{ schema: b.schema, version: b.version as number, data: b.data }];
+      })
+    : undefined;
   return {
     id: id(m.id, "message.id"),
     channel: text(m.channel, "message.channel", 2048),
@@ -106,6 +122,7 @@ export function parseVercelBoardMessage(value: unknown): VercelBoardWireMessage 
     re: optionalId(m.re, "message.re"),
     ...(m.replyTo !== undefined ? { replyTo: optionalId(m.replyTo, "message.replyTo") } : {}),
     labels: labels as Record<string, string>,
+    ...(blocks !== undefined ? { blocks } : {}),
     deleted: m.deleted === true,
     ...(typeof m.noSync === "boolean" ? { noSync: m.noSync } : {}),
     ...(typeof m.from === "string" && m.from.length <= 64 ? { from: m.from } : m.from === null ? { from: null } : {}),

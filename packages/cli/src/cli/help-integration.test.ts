@@ -98,7 +98,7 @@ describe("streamed doctor fixture", () => {
       import * as actual from ${JSON.stringify(checksModule)};
       const runCheck = actual.runDoctorCheck;
       mock.module(${JSON.stringify(checksModule)}, () => ({ ...actual,
-        runDoctorCheck: (name, input) => runCheck(name, { ...input, timeoutMs: 1000 }),
+        runDoctorCheck: (name, input) => runCheck(name, { ...input, timeoutMs: 2500 }),
         collectDoctorCheck: async name => {
           if (name === "native") return new Promise(() => setInterval(() => {}, 1000));
           return {name, state: name === "probes" ? "impaired" : "working",
@@ -114,14 +114,14 @@ describe("streamed doctor fixture", () => {
   test("default doctor streams partial results and finishes with a concise assessment", async () => {
     const child = Bun.spawn([process.execPath, fixture, "doctor"], { stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-    expect({ stderr, code }).toEqual({ stderr: "", code: 0 });
+    expect({ stderr, code }).toEqual({ stderr: "", code: 1 });
     expect(stdout).toContain("OK broker: Check completed.");
-    expect(stdout).toContain("FAIL probes: Probe observation failed.");
-    expect(stdout).toContain("? native: No result within 1s");
+    expect(stdout).toContain("FAIL probes: Probe observation failed.\n  → scout doctor --detail");
+    expect(stdout).toContain("? native: No result within 2.5s");
     expect(stdout.indexOf("OK broker:")).toBeLessThan(stdout.indexOf("? native:"));
-    expect(stdout).toContain("3 working, 1 impaired, 1 inconclusive");
+    expect(stdout).toContain("7 working, 1 impaired, 1 inconclusive");
     expect(stdout).toContain("Next: scout doctor --detail");
-    expect(stdout.split("\n").length).toBeLessThan(17);
+    expect(stdout.split("\n").length).toBeLessThan(24);
     expect(stdout).not.toContain("Discovering projects");
   });
 });

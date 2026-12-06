@@ -11,7 +11,14 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { join } from "node:path";
 
 import { resolveOpenScoutHome } from "../support-paths.js";
-import { generateHubKeyPair, publicKeyFromPrivate, type HubKeyPair } from "./seal.js";
+import {
+  generateHubKeyPair,
+  generateHubPqKeyPair,
+  HUB_MLKEM768_PUBLIC_KEY_BYTES,
+  HUB_MLKEM768_SECRET_KEY_BYTES,
+  publicKeyFromPrivate,
+  type HubKeyPair,
+} from "./seal.js";
 
 export type HubConfig = {
   v: 1;
@@ -85,16 +92,45 @@ export function saveHubConfig(config: HubConfig, home = resolveHubHome()): void 
   writePrivateJson(join(home, "config.json"), config);
 }
 
-/** This runtime's key pair, created on first use. */
+/** This runtime's key pair, created on first use and upgraded in-place with ML-KEM-768 keys. */
 export function loadOrCreateHubIdentity(home = resolveHubHome()): HubKeyPair {
   const existing = loadHubIdentity(home);
-  if (existing) return existing;
+  if (existing) {
+    if (existing.pqPublicKey && existing.pqSecretKey) return existing;
+    // Upgrade v1 X25519-only identity in place without rotating the X25519 key.
+    const path = join(home, "identity.json");
+    let createdAt = new Date().toISOString();
+    try {
+      const parsed = JSON.parse(readFileSync(path, "utf8")) as { createdAt?: unknown };
+      if (typeof parsed.createdAt === "string" && parsed.createdAt) createdAt = parsed.createdAt;
+    } catch { /* keep fresh timestamp */ }
+    const pq = generateHubPqKeyPair();
+    const upgraded: HubKeyPair = {
+      publicKey: existing.publicKey,
+      privateKey: existing.privateKey,
+      pqPublicKey: pq.pqPublicKey,
+      pqSecretKey: pq.pqSecretKey,
+    };
+    writePrivateJson(path, {
+      v: 2,
+      publicKey: Buffer.from(upgraded.publicKey).toString("base64url"),
+      privateKey: Buffer.from(upgraded.privateKey).toString("base64url"),
+      pqAlgorithm: "ml-kem-768",
+      pqPublicKey: Buffer.from(pq.pqPublicKey).toString("base64url"),
+      pqSecretKey: Buffer.from(pq.pqSecretKey).toString("base64url"),
+      createdAt,
+    });
+    return upgraded;
+  }
   ensureHubHome(home);
   const keys = generateHubKeyPair();
   writePrivateJson(join(home, "identity.json"), {
-    v: 1,
+    v: 2,
     publicKey: Buffer.from(keys.publicKey).toString("base64url"),
     privateKey: Buffer.from(keys.privateKey).toString("base64url"),
+    pqAlgorithm: "ml-kem-768",
+    pqPublicKey: Buffer.from(keys.pqPublicKey!).toString("base64url"),
+    pqSecretKey: Buffer.from(keys.pqSecretKey!).toString("base64url"),
     createdAt: new Date().toISOString(),
   });
   return keys;
@@ -103,8 +139,22 @@ export function loadOrCreateHubIdentity(home = resolveHubHome()): HubKeyPair {
 export function loadHubIdentity(home = resolveHubHome()): HubKeyPair | null {
   const path = join(home, "identity.json");
   if (!existsSync(path)) return null;
-  const parsed = JSON.parse(readFileSync(path, "utf8")) as { privateKey?: string };
+  const parsed = JSON.parse(readFileSync(path, "utf8")) as {
+    privateKey?: string;
+    pqPublicKey?: string;
+    pqSecretKey?: string;
+  };
   const privateKey = Uint8Array.from(Buffer.from(String(parsed.privateKey ?? ""), "base64url"));
   if (privateKey.length !== 32) throw new Error(`${path} does not hold a 32-byte private key`);
-  return { privateKey, publicKey: publicKeyFromPrivate(privateKey) };
+  const identity: HubKeyPair = { privateKey, publicKey: publicKeyFromPrivate(privateKey) };
+  if (typeof parsed.pqPublicKey === "string" || typeof parsed.pqSecretKey === "string") {
+    const pqPublicKey = Uint8Array.from(Buffer.from(String(parsed.pqPublicKey ?? ""), "base64url"));
+    const pqSecretKey = Uint8Array.from(Buffer.from(String(parsed.pqSecretKey ?? ""), "base64url"));
+    if (pqPublicKey.length !== HUB_MLKEM768_PUBLIC_KEY_BYTES || pqSecretKey.length !== HUB_MLKEM768_SECRET_KEY_BYTES) {
+      throw new Error(`${path} holds an invalid ML-KEM-768 key pair`);
+    }
+    identity.pqPublicKey = pqPublicKey;
+    identity.pqSecretKey = pqSecretKey;
+  }
+  return identity;
 }

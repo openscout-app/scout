@@ -804,6 +804,7 @@ pub(super) fn operator_notify_command(config: &Config, body: &str) -> Option<Com
         .arg(body)
         .current_dir(&config.runtime_directory)
         .env_remove("OPENSCOUT_CLIENT_INSTANCE")
+        .env("OPENSCOUT_AGENT", "scoutd")
         .env("OPENSCOUT_HOME", &config.open_scout_home)
         .env("OPENSCOUT_SUPPORT_DIRECTORY", &config.support_directory)
         .env("OPENSCOUT_BROKER_SOCKET_PATH", &config.broker_socket_path)

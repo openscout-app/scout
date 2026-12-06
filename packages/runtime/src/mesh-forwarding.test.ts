@@ -18,6 +18,18 @@ import {
   type MeshMessageBundle,
   PeerUnreachableError,
 } from "./mesh-forwarding.js";
+import { createMeshPeerFetch } from "./mesh-peer-client.js";
+import { buildSignedNodeCard } from "./node-identity.js";
+import { testNodeIdentity } from "./test-helpers/pq-node-identity.js";
+
+/** A Scout 0.7.2 peer's hybrid card, and a client that signs as a 0.7.2 node. */
+function postQuantumPeer() {
+  const card = buildSignedNodeCard(testNodeIdentity(), {
+    nodeId: "peer-node", label: "Peer", version: "0.7.2", capabilities: ["broker"], endpoints: [],
+  });
+  const local = testNodeIdentity();
+  return { card, peerFetch: createMeshPeerFetch({ loadIdentity: () => local, log: () => {} }) };
+}
 
 test("invocation envelope carries the exact Scout request anchor, including cold history reads", async () => {
   const request = { id: "msg-request", conversationId: "chn-request", actorId: "requester", body: "smoke", class: "agent", visibility: "private", policy: "durable", originNodeId: "origin", createdAt: 1 } satisfies MessageRecord;
@@ -348,12 +360,10 @@ describe("mesh forwarding", () => {
   });
 
   test("falls back to HTTP when Iroh forwarding cannot reach a peer with a broker URL", async () => {
+    const { card, peerFetch } = postQuantumPeer();
     const brokerUrl = startJsonServer(async (request) => {
       const pathname = new URL(request.url).pathname;
-      if (pathname === "/v1/node") {
-        // Legacy peer: no signed node card yet, client falls back to unsigned.
-        return new Response(null, { status: 404 });
-      }
+      if (pathname === "/v1/node") return Response.json({ card });
       expect(pathname).toBe("/v1/mesh/messages");
       return Response.json({ ok: true, duplicate: false });
     });
@@ -363,6 +373,7 @@ describe("mesh forwarding", () => {
     });
 
     const result = await forwardMeshMessage(peer, makeBundle(), {
+      peerFetch,
       iroh: {
         forwarder: async () => {
           throw new Error("iroh unavailable");
@@ -389,11 +400,10 @@ describe("mesh forwarding", () => {
   });
 
   test("falls back to a later HTTP entrypoint when the first dial fails", async () => {
+    const { card, peerFetch } = postQuantumPeer();
     const liveUrl = startJsonServer(async (request) => {
       const pathname = new URL(request.url).pathname;
-      if (pathname === "/v1/node") {
-        return new Response(null, { status: 404 });
-      }
+      if (pathname === "/v1/node") return Response.json({ card });
       expect(pathname).toBe("/v1/mesh/messages");
       return Response.json({ ok: true, duplicate: false });
     });
@@ -402,7 +412,7 @@ describe("mesh forwarding", () => {
       meshEntrypoints: [{ kind: "http", url: liveUrl }],
     });
 
-    const result = await forwardMeshMessage(peer, makeBundle(), { timeoutMs: 250 });
+    const result = await forwardMeshMessage(peer, makeBundle(), { timeoutMs: 250, peerFetch });
     expect(result).toEqual({ ok: true, duplicate: false });
   });
 

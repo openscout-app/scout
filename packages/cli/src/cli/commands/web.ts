@@ -57,7 +57,7 @@ export function renderWebCommandHelp(): string {
     "scout web — the full Scout web app",
     "",
     "The Scout core contains no web app. The Scout apps supply the web server; signed-in",
-    "accounts download the full app for this Scout version from console.openscout.app.",
+    "accounts download the full app for this Scout version from openscout.app.",
     "",
     "Usage:",
     "  scout web install [--version <x.y.z>] [--no-restart] [--no-browser]",

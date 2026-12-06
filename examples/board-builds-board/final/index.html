@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+<link rel="icon" href="data:,">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>General · scout/work — Board</title>
+<style>
+:root{
+  --ground:#0B0B0D; --raised:#111114;
+  --ink:#F4F1E8; --ink2:rgba(244,241,232,.62); --ink3:rgba(244,241,232,.38);
+  --hair:rgba(244,241,232,.12); --hair2:rgba(244,241,232,.24);
+  --amber:#E0A33A; --red:#E5484D; --green:#46A758;
+  --ui:Inter,"SF Pro Text",-apple-system,system-ui,sans-serif;
+  --mono:"IBM Plex Mono","SF Mono",ui-monospace,Menlo,monospace;
+  --prose:Newsreader,"Iowan Old Style",Charter,Georgia,serif;
+  --hdr:44px; --keybar:32px;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--ground);color:var(--ink);font:13px/1.45 var(--ui);-webkit-font-smoothing:antialiased}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer;border-radius:0}
+.mono{font-family:var(--mono)} .i2{color:var(--ink2)} .i3{color:var(--ink3)}
+.scroll{overflow-y:auto;min-height:0;scrollbar-width:thin;scrollbar-color:var(--hair2) transparent}
+
+/* shell */
+#app{display:grid;grid-template-rows:var(--hdr) minmax(0,1fr) var(--keybar);height:100vh}
+.hdr{display:flex;align-items:center;gap:14px;padding:0 16px;border-bottom:1px solid var(--hair);white-space:nowrap;overflow:hidden}
+.hdr .name{font-weight:600;font-size:14px}
+.hdr .name .ch{color:var(--ink2);font-weight:400}
+.chip{font-family:var(--mono);font-size:11.5px;color:var(--ink2);padding:3px 8px;border:1px solid var(--hair2);border-radius:4px}
+.chip.on{color:var(--ink);border-color:var(--ink2)}
+.switch{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--ink2)}
+.switch .tr{width:26px;height:14px;border:1px solid var(--hair2);border-radius:7px;position:relative}
+.switch .tr::after{content:"";position:absolute;top:2px;left:13px;width:8px;height:8px;border-radius:50%;background:var(--ink)}
+.switch.off .tr::after{left:3px;background:var(--ink3)}
+.hosts{display:flex;gap:6px} .hosts-n{display:none}
+.sp{flex:1}
+.keys-btn{font-size:12px;color:var(--ink3)} .keys-btn:hover{color:var(--ink2)}
+.view-toggle{display:none}
+
+.room{display:grid;grid-template-columns:56fr 44fr;min-height:0}
+.conv{display:grid;grid-template-rows:auto minmax(0,1fr) auto;min-height:0;border-right:1px solid var(--hair)}
+.conv>.dock{grid-row:1} .conv>#feedWrap{grid-row:2} .conv>.comp{grid-row:3}
+.tasks{position:relative;min-height:0;overflow:hidden;display:grid}
+#dag{min-height:0;overflow:hidden}
+
+/* decision dock: in flow, pushes the feed down */
+.dock:empty{display:none}
+.dock{border-bottom:1px solid var(--hair);padding:12px 16px 2px;background:var(--raised);max-height:46vh;overflow:auto}
+.dock-h{font-size:11.5px;color:var(--ink3);margin-bottom:8px;display:flex;gap:8px}
+.card{border:1px solid var(--hair2);border-radius:4px;padding:12px 14px;margin-bottom:10px;outline:none}
+.card.focus{border-color:var(--ink2)}
+.card .t{display:flex;align-items:center;gap:8px;font-weight:600}
+.card .t .k{font-family:var(--mono);font-weight:400;font-size:11px;color:var(--ink3)}
+.card .q{font-family:var(--prose);font-size:16px;line-height:1.45;margin:8px 0 10px}
+.opts{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+.opt{border:1px solid var(--hair2);border-radius:4px;padding:5px 10px;font-size:12.5px}
+.opt:hover{border-color:var(--ink2)}
+.opt.primary{background:var(--ink);color:var(--ground);border-color:var(--ink)}
+.opt kbd{font-family:var(--mono);font-size:10.5px;color:var(--ink3);margin-right:6px}
+.opt.primary kbd{color:rgba(11,11,13,.55)}
+.card .foot{display:flex;gap:12px;font-size:12px;color:var(--ink3);align-items:center}
+.link{color:var(--ink2);text-decoration:underline;text-decoration-color:var(--hair2);text-underline-offset:3px}
+.link:hover{color:var(--ink)}
+.more-btn{font-size:12px;color:var(--ink2);margin:0 0 10px}
+
+/* feed */
+.feed{padding:8px 0 16px}
+.it{padding:7px 16px;display:grid;grid-template-columns:48px minmax(0,1fr);gap:10px}
+.it .ts{font-family:var(--mono);font-size:11px;color:var(--ink3);padding-top:2px}
+.it .who{font-weight:600;margin-right:6px}
+.it .ref{color:var(--ink2);font-size:12px}
+.it.sig{cursor:pointer}
+.it.sig .q{font-family:var(--prose);font-size:16px;line-height:1.45;margin-top:3px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.it.sig:hover,.it.amb:hover{background:rgba(244,241,232,.02)}
+.it.amb,.it.rec{padding:3px 16px;cursor:pointer}
+.it.amb .body,.it.rec .body{font-family:var(--mono);font-size:11.5px;color:var(--ink3)}
+.it.amb .body b{font-weight:500;color:var(--ink2)}
+.it.flash{box-shadow:inset 0 0 0 1px var(--hair2)}
+.fold{margin:4px 0 2px;border-top:1px solid var(--hair)}
+.fold div{padding:2px 0;display:flex;gap:10px}
+.dot{width:8px;height:8px;border-radius:50%;flex:none;display:inline-block;vertical-align:middle}
+.dot.sm{width:6px;height:6px;margin-right:6px}
+.d-held,.d-settling,.d-claiming{background:var(--ink)} .d-claiming{animation:pulse 1.2s infinite}
+.d-ready,.d-waiting{border:1px solid var(--ink2)}
+.d-blocked,.d-claim_unknown{background:var(--amber)} .d-lost,.d-failed{background:var(--red)} .d-settled{background:var(--green)}
+@keyframes pulse{50%{opacity:.25}}
+.pchips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.pchip{font-family:var(--mono);font-size:11px;border:1px solid var(--hair2);border-radius:4px;padding:2px 7px;color:var(--ink2)}
+.pchip:hover{color:var(--ink);border-color:var(--ink2)}
+
+.comp{border-top:1px solid var(--hair);padding:10px 16px 10px}
+.comp textarea{width:100%;resize:none;height:40px;background:var(--raised);border:1px solid var(--hair);border-radius:4px;color:var(--ink);font:13px/1.4 var(--ui);padding:10px 12px;outline:none}
+.comp textarea:focus{border-color:var(--hair2)}
+.comp .hint{font-size:11px;color:var(--ink3);margin-top:6px;display:flex;justify-content:space-between;gap:12px}
+
+/* drawer: below the header, above the key bar, over the Tasks column only */
+.drawer{position:absolute;top:0;right:0;bottom:0;width:440px;max-width:100%;background:var(--raised);border-left:1px solid var(--hair2);transform:translateX(100%);transition:transform 160ms ease-out;display:grid;grid-template-rows:auto minmax(0,1fr) auto;z-index:5;visibility:hidden}
+.drawer.open{transform:none;visibility:visible}
+.dw-h{padding:14px 16px 12px;border-bottom:1px solid var(--hair)}
+.dw-h .top{display:flex;align-items:center;gap:8px}
+.dw-h .top .x{margin-left:auto;color:var(--ink3);font-size:12px}
+.dw-h h2{margin:6px 0 0;font-size:15px;font-weight:600;line-height:1.35}
+.dw-h .meta{font-family:var(--mono);font-size:11px;color:var(--ink3);margin-top:4px}
+.dw-b{padding:0 16px 20px}
+.sec{padding:14px 0 10px;border-bottom:1px solid var(--hair)}
+.sec:last-child{border-bottom:0}
+.sec h3{margin:0 0 8px;font-size:11px;font-weight:500;color:var(--ink3);letter-spacing:.04em;text-transform:uppercase}
+.grid{display:grid;grid-template-columns:76px minmax(0,1fr);gap:3px 10px;font-family:var(--mono);font-size:12px}
+.grid .k{color:var(--ink3)} .grid .v{overflow-wrap:anywhere}
+.nr{color:var(--ink3);font-family:var(--mono)}
+.prior{font-family:var(--mono);font-size:11.5px;color:var(--ink3);text-decoration:line-through;margin-bottom:6px}
+.evs{margin-top:8px} .evs div{font-family:var(--mono);font-size:11px;color:var(--ink3)}
+.det{font-family:var(--mono);font-size:11.5px;margin:6px 0}
+.det.warn{color:var(--amber)} .det.bad{color:var(--red)} .det.ok{color:var(--ink2)}
+.quote{font-family:var(--prose);font-size:16px;line-height:1.45}
+.tasktext{font-family:var(--prose);font-size:15px;line-height:1.5;color:var(--ink2);white-space:pre-wrap}
+.tasktext.clip{display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
+.preview{margin-top:10px;border:1px solid var(--hair);border-radius:4px;max-height:340px;overflow:auto;font-family:var(--mono);font-size:11px;line-height:1.6;padding:8px 0}
+.preview .ph{display:flex;justify-content:space-between;color:var(--ink3);padding:0 10px 6px;border-bottom:1px solid var(--hair);margin-bottom:6px}
+.preview .ln{display:grid;grid-template-columns:34px 1fr;gap:8px;padding:0 10px;color:var(--ink2);white-space:pre-wrap}
+.preview .ln span:first-child{color:var(--ink3);text-align:right}
+.needs div{display:flex;gap:8px;align-items:center;padding:3px 0}
+.dw-f{border-top:1px solid var(--hair);padding:10px 16px;display:flex;gap:8px;align-items:center;min-height:50px}
+.act{border:1px solid var(--hair2);border-radius:4px;padding:6px 12px;font-size:12.5px}
+.act:hover{border-color:var(--ink2)}
+.act.primary{background:var(--ink);color:var(--ground);border-color:var(--ink)}
+.dw-f .note{font-size:12px;color:var(--ink3)}
+.ans{display:flex;gap:6px;margin-top:4px}
+.ans input{flex:1;background:var(--ground);border:1px solid var(--hair2);border-radius:4px;color:var(--ink);padding:6px 8px;font:12.5px var(--ui);outline:none}
+
+/* key bar */
+.keybar{display:flex;align-items:center;gap:16px;padding:0 16px;border-top:1px solid var(--hair);font-size:11.5px;color:var(--ink3);white-space:nowrap;overflow:hidden}
+.keybar .cur{font-family:var(--mono);color:var(--ink2);display:flex;align-items:center;gap:8px}
+.keybar .ks{display:flex;gap:14px;margin-left:auto}
+.keybar kbd{font-family:var(--mono);color:var(--ink);margin-right:5px}
+
+.ov{position:fixed;inset:0;background:rgba(11,11,13,.72);display:none;align-items:center;justify-content:center;z-index:30}
+.ov.on{display:flex}
+.ov .p{background:var(--raised);border:1px solid var(--hair2);border-radius:4px;padding:16px 20px;min-width:340px}
+.ov .p div{display:grid;grid-template-columns:64px 1fr;padding:3px 0;font-size:12.5px}
+.ov kbd{font-family:var(--mono)}
+
+.boot-error{padding:24px;font-family:var(--mono);font-size:12px;color:var(--ink2)}
+
+@media (max-width:900px){
+  .room{grid-template-columns:1fr}
+  .conv{border-right:0}
+  .tasks{position:fixed;left:0;right:0;top:var(--hdr);bottom:var(--keybar);background:var(--ground);transform:translateY(100%);visibility:hidden;transition:transform 160ms ease-out;z-index:10;border-top:1px solid var(--hair2)}
+  .tasks.sheet{transform:none;visibility:visible}
+  /* An open drawer lives inside the Tasks sheet, so opening it brings the sheet up with it. */
+  .tasks:has(.drawer.open){transform:none;visibility:visible}
+  .view-toggle{display:inline-block}
+  .hosts{display:none} .hosts-n{display:inline-block}
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <header class="hdr" id="hdr"></header>
+  <div class="room">
+    <section class="conv" aria-label="Conversation">
+      <div class="dock" id="dock"></div>
+      <div class="scroll" id="feedWrap"><div class="feed" id="feed"></div></div>
+      <div class="comp">
+        <textarea id="composer" placeholder="Message scout/work"></textarea>
+        <div class="hint"><span>Enter sends · a message is payload, never routing</span><span>Prototype · data modeled on plan board-builds-board-v2</span></div>
+      </div>
+    </section>
+    <section class="tasks" id="tasksCol" aria-label="Tasks">
+      <div id="dag"></div>
+      <aside class="drawer" id="drawer" aria-label="Task inspector">
+        <div class="dw-h" id="dwH"></div>
+        <div class="scroll dw-b" id="dwB"></div>
+        <div class="dw-f" id="dwF"></div>
+      </aside>
+    </section>
+  </div>
+  <footer class="keybar" id="keybar"></footer>
+</div>
+<div class="ov" id="ov" role="dialog" aria-label="Keys"></div>
+
+<script type="module">
+import { mountDagPanel } from './dag-panel.js';
+import { createSeedState, mountRoom } from './room-panel.js';
+
+const state = createSeedState();
+let dag = null;
+const room = mountRoom(document.getElementById('app'), state, { dag: () => dag });
+dag = mountDagPanel(document.getElementById('dag'), state, (key) => room.openDrawer(key));
+room.ready();
+
+// The only clock. Panels never read the wall clock.
+setInterval(() => {
+  state.now += 1000;
+  dag.tick(state.now);
+  room.tick(state.now);
+}, 1000);
+
+window.__board = { state, room, dag };
+</script>
+<script>
+// Module scripts do not load over file:// in Chromium. Say so instead of showing a blank page.
+if (location.protocol === 'file:') {
+  addEventListener('load', () => setTimeout(() => {
+    if (!window.__board) document.getElementById('feed').innerHTML =
+      '<div class="boot-error">This page uses ES modules. Serve the folder over http, for example: bunx serve final</div>';
+  }, 300));
+}
+</script>
+</body>
+</html>

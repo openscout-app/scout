@@ -75,6 +75,8 @@ export function guestGrantView(grant: GuestGrantRecord, now: number) {
     id: grant.id,
     requestId: grant.requestId,
     keyId: grant.keyId,
+    /** Scout 0.7.2 refuses a guest whose grant has no ML-DSA-65 key. */
+    postQuantum: grant.pqPublicKey !== null,
     label: grant.label,
     actorId: grant.actorId,
     allowedTargets: grant.allowedTargets,
@@ -247,6 +249,7 @@ async function handleGrantAdmin(
       const { grant, created } = grants.install({
         requestId: body.requestId,
         clientPublicKey: body.clientPublicKey,
+        clientPqPublicKey: body.clientPqPublicKey,
         label: body.label,
         allowedTargets: body.allowedTargets,
         ownerHandle: body.ownerHandle,

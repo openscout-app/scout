@@ -11,6 +11,8 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { parseScoutArgv } from "./argv.ts";
+import { validateVersionArgs, VERSION_HELP } from "../../bin/lifecycle-preflight.mjs";
+import { resolveCliVersionInfo } from "./version.ts";
 import { createScoutCommandContext, defaultScoutContextDirectory } from "./context.ts";
 import { ScoutCliError } from "./errors.ts";
 import { resolveReservedScoutExtension, ScoutCommandUnavailableError, renderScoutCommandUnavailable } from "./command-unavailable.ts";
@@ -45,7 +47,17 @@ async function main() {
   }
 
   if (input.versionRequested) {
-    context.output.writeText(SCOUT_APP_VERSION);
+    if (input.helpRequested) {
+      context.output.writeText(VERSION_HELP);
+      return;
+    }
+    try {
+      validateVersionArgs(input);
+    } catch (error) {
+      throw new ScoutCliError(error instanceof Error ? error.message : String(error));
+    }
+    const info = resolveCliVersionInfo();
+    context.output.writeValue(info, (value) => value.version);
     return;
   }
   if (input.helpRequested && command && command !== "--detail") {
@@ -54,6 +66,9 @@ async function main() {
     context.output.writeText(renderScoutHelp(SCOUT_APP_VERSION, command === "--detail"));
     return;
   }
+
+  // `scout -p "…"` is `scout prompt "…"`, as in `claude -p`.
+  if (command === "-p" || command === "--print") command = "prompt";
 
   if (command === "relay") {
     command = commandArgs[0] ?? null;

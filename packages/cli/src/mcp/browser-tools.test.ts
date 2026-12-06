@@ -29,7 +29,7 @@ function fakeAdapter(id: BrowserAdapter["id"]): BrowserAdapter {
 }
 
 describe("MCP browser tools", () => {
-  test("registers and executes all 10 Scout browser_* tools cleanly", async () => {
+  test("registers and executes all 10 Scout scua_browser_* tools cleanly", async () => {
     const server = new McpServer({ name: "scout-test", version: "0.0.1" });
     const router = new BrowserRouter([fakeAdapter("scout-companion"), fakeAdapter("scout-native")]);
     registerBrowserTools(server, router);
@@ -41,24 +41,24 @@ describe("MCP browser tools", () => {
     try {
       const { tools } = await client.listTools();
       expect(tools.map((t) => t.name).sort()).toEqual([
-        "browser_click",
-        "browser_close",
-        "browser_fill",
-        "browser_open",
-        "browser_profiles",
-        "browser_resize",
-        "browser_screenshot",
-        "browser_snapshot",
-        "browser_status",
-        "browser_tabs",
+        "scua_browser_click",
+        "scua_browser_close",
+        "scua_browser_fill",
+        "scua_browser_open",
+        "scua_browser_profiles",
+        "scua_browser_resize",
+        "scua_browser_screenshot",
+        "scua_browser_snapshot",
+        "scua_browser_status",
+        "scua_browser_tabs",
       ]);
 
-      const tabsRes = await client.callTool({ name: "browser_tabs", arguments: {} });
+      const tabsRes = await client.callTool({ name: "scua_browser_tabs", arguments: {} });
       expect(tabsRes.isError).toBe(false);
       expect(JSON.parse((tabsRes.content as Array<{ text: string }>)[0]!.text).data.tabs).toHaveLength(1);
 
       const resizeRes = await client.callTool({
-        name: "browser_resize",
+        name: "scua_browser_resize",
         arguments: { width: 390, height: 844, mobile: true },
       });
       expect(resizeRes.isError).toBe(false);

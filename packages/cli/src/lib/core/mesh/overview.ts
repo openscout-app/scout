@@ -1,6 +1,6 @@
 import { scoutSessionHostForNode, type TrustedPeerRecord } from "@openscout/protocol";
 import type { MeshNodeStateProject } from "@openscout/runtime/mesh";
-import { checkAskAccess, diagnoseRefusal, type ScoutMeshAskAccess } from "./access.ts";
+import { checkAskAccess, diagnosePostQuantumRefusal, diagnoseRefusal, type ScoutMeshAskAccess } from "./access.ts";
 import { RECENT_TIMEOUT_MS, loadMachineNodeStates, recentReader, withinDeadline, type ScoutRecentDeps } from "./recent.ts";
 
 /**
@@ -61,6 +61,14 @@ export async function loadTrustedPeers(deps: ScoutRecentDeps, timeoutMs: number)
   }
 }
 
+/** A local refusal of a classical-only peer names the upgrade, not a generic doctor run. */
+function postQuantumFix<T extends object>(identity: T, error: string) {
+  const fix = diagnosePostQuantumRefusal(error);
+  return fix
+    ? { ...identity, reach: "no_answer" as const, error: fix.cause, next: fix.next, fixOn: fix.fixOn }
+    : { ...identity, reach: "no_answer" as const, error, next: "scout mesh doctor" };
+}
+
 export async function loadScoutMeshOverview(
   options: { machine?: string; all?: boolean; askCheck?: boolean } = {},
   deps: ScoutRecentDeps = {},
@@ -77,16 +85,18 @@ export async function loadScoutMeshOverview(
       const refusal = state.http ? diagnoseRefusal(state.http) : null;
       return refusal
         ? { ...identity, reach: "no_answer", error: refusal.cause, next: refusal.next, fixOn: refusal.fixOn, ...(refusal.then ? { then: refusal.then } : {}) }
-        : { ...identity, reach: "no_answer", error: state.error, next: "scout mesh doctor" };
+        : postQuantumFix(identity, state.error);
     }
     const report = state.report;
     const projects = report.projects;
+    const workingSessions = report.sessions.items.filter((session) => session.state === "working").length;
+    const working = Math.max(report.workload.working, report.work.running, workingSessions);
     return {
       ...identity,
       reach: "answering",
       activity: {
         agents: report.workload.total,
-        working: report.workload.working,
+        working,
         liveSessions: report.sessions.total,
         runningWork: report.work.running,
       },
@@ -118,7 +128,8 @@ export function renderScoutMeshOverviewLines(overview: ScoutMeshOverview, option
     if (machine.reach === "no_answer") return `${name}: ${machine.fixOn ? "can't read" : "no answer"} (${machine.error}) · next: ${renderMeshFix(machine)}`;
     const parts: string[] = [];
     const a = machine.activity;
-    parts.push(a.working > 0 ? `${a.working} working` : "quiet");
+    const activeWork = Math.max(a.working, a.runningWork);
+    parts.push(activeWork > 0 ? `${activeWork} working` : "quiet");
     if (a.liveSessions > 0) parts.push(`${a.liveSessions} live session${a.liveSessions === 1 ? "" : "s"}`);
     if (machine.projects) {
       const names = machine.projects.items.slice(0, limit).map((project) => options.roots ? project.root : project.name);

@@ -63,6 +63,7 @@ export const INHERITED_MULTIPLEXER_PANE_ENV_KEYS = [
   "ZELLIJ_PANE_ID",
   "REX_SESSION",
   "REX_BLOCK",
+  "OSC7577_TOKEN",
 ] as const;
 
 /**

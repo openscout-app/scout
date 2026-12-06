@@ -49,6 +49,7 @@ export {
   isCodexAppServerLocalAgentAlive,
   isCodexThreadHeldExternallyError,
   normalizeCodexAppServerLaunchArgs,
+  normalizeCodexModelValue,
   readCodexAppServerModelFromLaunchArgs,
   readCodexAppServerReasoningEffortFromLaunchArgs,
   sendCodexAppServerLocalAgent,

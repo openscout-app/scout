@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentEndpoint } from "@openscout/protocol";
 import { attachedLiveTerminalExitedError } from "./live-terminal-session.js";
-import { isRexSurface, readRexStatus, sendRexPrompt, startRexAgent, type RexSurface } from "./rex-terminal.js";
+import { isRexSurface, readRexStatus, resolveRexBlockSurface, sendRexPrompt, startRexAgent, type RexSurface } from "./rex-terminal.js";
 
 const uuid = "61d4a135-ee83-46b0-b598-9ec8ee75c913";
 const surface: RexSurface = { backend: "rex", sessionId: "session:" + uuid, windowId: "window:" + uuid, blockId: "block:" + uuid };
@@ -50,6 +50,18 @@ if (args.includes("new")) {
   else if (html) reply({ content: typed ? "&#10095;&#160;" + typed
     : '&#10095;&#160;<div style="display: inline;opacity: 0.5;">Try &quot;edit&quot;</div>' });
   else reply({ content: "❯ " + (mode === "slow" ? "" : typed) });
+} else if (args.includes("inspect")) {
+  fs.writeFileSync(path.join(dir, "inspected-env"), JSON.stringify({
+    REX_SESSION: process.env.REX_SESSION ?? null,
+    REX_BLOCK: process.env.REX_BLOCK ?? null,
+    OSC7577_TOKEN: process.env.OSC7577_TOKEN ?? null,
+  }));
+  reply({
+    session_id: target.sessionId,
+    label: "work",
+    active_window_id: target.windowId,
+    windows: [{ window_id: target.windowId, label: "main", layers: [{ blocks: [{ block_id: target.blockId, label: "shell" }] }] }],
+  });
 } else if (!args.includes("close")) {
   throw Error("unexpected rex command");
 }
@@ -151,3 +163,21 @@ test("keeps waiting for a delivered ask when a Rex read fails, and ends it when 
   const dead = { ...endpoint, metadata: { ...endpoint.metadata, livePid: 2 ** 22 + 7 } } as AgentEndpoint;
   expect(await attachedLiveTerminalExitedError(dead, "gone")).toBe("gone");
 }, SEND_TIMEOUT_MS);
+
+test("resolves a Rex block ID to its live surface and scrubs OSC7577_TOKEN", async () => {
+  const prevToken = process.env.OSC7577_TOKEN;
+  const prevBin = process.env.OPENSCOUT_REX_BIN;
+  process.env.OSC7577_TOKEN = "secret-resume-token";
+  process.env.OPENSCOUT_REX_BIN = join(dir, "rex");
+  try {
+    expect(await resolveRexBlockSurface(surface.blockId)).toEqual(surface);
+    expect(await resolveRexBlockSurface("not-a-block")).toBeNull();
+    const seenEnv = JSON.parse(await readFile(join(dir, "inspected-env"), "utf8"));
+    expect(seenEnv).toEqual({ REX_SESSION: null, REX_BLOCK: null, OSC7577_TOKEN: null });
+  } finally {
+    if (prevToken === undefined) delete process.env.OSC7577_TOKEN;
+    else process.env.OSC7577_TOKEN = prevToken;
+    if (prevBin === undefined) delete process.env.OPENSCOUT_REX_BIN;
+    else process.env.OPENSCOUT_REX_BIN = prevBin;
+  }
+});

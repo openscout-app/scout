@@ -14,7 +14,7 @@ function formatReceipt(receipt: BrowserReceipt) {
 }
 
 /**
- * Register Scout Computer's browser_* MCP tools onto the Scout MCP server.
+ * Register Scout Computer's scua_browser_* MCP tools onto the Scout MCP server.
  * All calls route through one shared BrowserRouter so leases, origin
  * allow-lists, secret cutoffs, and adapter fallback apply uniformly.
  */
@@ -24,7 +24,7 @@ export function registerBrowserTools(
   defaultDriverId = "scout-mcp",
 ): void {
   server.registerTool(
-    "browser_status",
+    "scua_browser_status",
     {
       description: "Check Scout's real non-headless browser adapters (Chrome/Safari companion, managed Chrome over CDP, Safari, external engines) and active lease. Prefer Scout browser tools over headless browsing.",
       inputSchema: {},
@@ -38,9 +38,9 @@ export function registerBrowserTools(
   );
 
   server.registerTool(
-    "browser_profiles",
+    "scua_browser_profiles",
     {
-      description: "List persistent non-headless Chrome profiles available to Scout (including existing Action profiles).",
+      description: "List persistent Chrome profiles available to Scout: both managed Chrome profiles (Scout/Action CDP) with live active state, and regular Chrome profiles (name + directory from Local State).",
       inputSchema: {},
     },
     async () => {
@@ -54,11 +54,13 @@ export function registerBrowserTools(
   );
 
   server.registerTool(
-    "browser_open",
+    "scua_browser_open",
     {
-      description: "Open a URL in a real non-headless browser through Scout (prefers live Chrome/Safari companion, then auto-launched managed Chrome over CDP, then Safari). Use this instead of headless browsers.",
+      description: "Open a URL in a real non-headless browser through Scout (defaults managed Chrome to Scout Computer's virtual agent screen with live PiP preview and supervision HUD; pass screen='live' for the user's screen). Pass mode='regular' + profile (display name or directory, e.g. 'Work' or 'Profile 1') to target an exact regular Chrome profile, or mode='managed' + profile for a persistent CDP profile (defaults to the active running managed profile).",
       inputSchema: {
         url: z.string().url(),
+        screen: z.enum(["agent", "live"]).optional(),
+        pip: z.boolean().optional(),
         profile: z.string().optional(),
         adapter: adapterSchema,
         mode: modeSchema,
@@ -72,6 +74,8 @@ export function registerBrowserTools(
         action: "open",
         driverId: defaultDriverId,
         url: args.url,
+        screen: args.screen,
+        pip: args.pip,
         profile: args.profile,
         adapter: args.adapter,
         mode: args.mode,
@@ -84,7 +88,7 @@ export function registerBrowserTools(
   );
 
   server.registerTool(
-    "browser_tabs",
+    "scua_browser_tabs",
     {
       description: "List open tabs in Scout's active non-headless browser session.",
       inputSchema: {
@@ -104,7 +108,7 @@ export function registerBrowserTools(
   );
 
   server.registerTool(
-    "browser_snapshot",
+    "scua_browser_snapshot",
     {
       description: "Inspect the live DOM, interactive elements, selectors, and text of the active non-headless browser page.",
       inputSchema: {
@@ -130,7 +134,7 @@ export function registerBrowserTools(
   );
 
   server.registerTool(
-    "browser_click",
+    "scua_browser_click",
     {
       description: "Click an element on the active page by CSS selector or visible text label.",
       inputSchema: {
@@ -156,7 +160,7 @@ export function registerBrowserTools(
   );
 
   server.registerTool(
-    "browser_fill",
+    "scua_browser_fill",
     {
       description: "Fill text into an input, textarea, or editable field on the active page by CSS selector or visible label.",
       inputSchema: {
@@ -184,7 +188,7 @@ export function registerBrowserTools(
   );
 
   server.registerTool(
-    "browser_resize",
+    "scua_browser_resize",
     {
       description: "Resize the active browser viewport (with optional mobile emulation) or reset it to default.",
       inputSchema: {
@@ -220,7 +224,7 @@ export function registerBrowserTools(
   );
 
   server.registerTool(
-    "browser_screenshot",
+    "scua_browser_screenshot",
     {
       description: "Capture a PNG screenshot of the active non-headless browser tab and return the saved file path.",
       inputSchema: {
@@ -248,7 +252,7 @@ export function registerBrowserTools(
   );
 
   server.registerTool(
-    "browser_close",
+    "scua_browser_close",
     {
       description: "Close the active tab or managed browser session.",
       inputSchema: {

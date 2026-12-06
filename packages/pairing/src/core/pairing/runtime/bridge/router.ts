@@ -38,6 +38,8 @@ import {
   type NativePermissionDisplay,
   type SessionAttentionItem,
 } from "@openscout/runtime";
+import { requestScoutBrokerJson } from "@openscout/runtime/broker-api";
+import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/broker-process-manager";
 import {
   readSessionFileScan,
   readSessionSearch,
@@ -1733,17 +1735,18 @@ const mobileRouter = t.router({
   clearDeskLooseEnd: protectedMobileProcedure
     .input(z.object({ key: z.string().min(1).max(200) }))
     .mutation(async ({ input }) => {
-      const res = await fetch(`http://127.0.0.1:${resolveBrokerPort()}/v1/desk/loose-end`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ key: input.key, clear: true }),
-        signal: AbortSignal.timeout(3_000),
-      });
-      if (!res.ok) {
+      const baseUrl = `http://127.0.0.1:${resolveBrokerPort()}`;
+      try {
+        const data = await requestScoutBrokerJson<{ ok?: boolean; removed?: boolean }>(baseUrl, "/v1/desk/loose-end", {
+          method: "POST",
+          body: { key: input.key, clear: true },
+          socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl),
+          signal: AbortSignal.timeout(3_000),
+        });
+        return { ok: data?.ok !== false, removed: data?.removed === true };
+      } catch {
         return { ok: false, removed: false };
       }
-      const data = await res.json().catch(() => ({})) as { ok?: boolean; removed?: boolean };
-      return { ok: data.ok !== false, removed: data.removed === true };
     }),
 
   // Reply to a harness session Scout did not start (one the phone saw in the

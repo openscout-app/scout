@@ -3,10 +3,12 @@ import { createHash } from "node:crypto";
 import { isTerminalFlightState } from "./broker-local-invocation-helpers.js";
 
 import {
+  WORK_REVISION_METADATA_KEY,
   taskReadyOf,
   assertValidCollaborationEvent,
   assertValidCollaborationRecord,
   rolePassAssignmentId,
+  workRevisionOf,
   type CollaborationEvent,
   type CollaborationPriority,
   type CollaborationRecord,
@@ -382,7 +384,16 @@ export class BrokerWorkItemStore {
       const placed = this.options.placeWorkChange?.(record, promotedRecord, {
         now, actorId: flight.targetAgentId, moveId: `${intent.eventId}:move`,
       });
-      const nextRecord = placed?.record ?? promotedRecord;
+      const candidateRecord = placed?.record ?? promotedRecord;
+      const nextRecord = workRevisionOf(candidateRecord) > workRevisionOf(record)
+        ? candidateRecord
+        : {
+          ...candidateRecord,
+          metadata: {
+            ...(candidateRecord.metadata ?? {}),
+            [WORK_REVISION_METADATA_KEY]: workRevisionOf(record) + 1,
+          },
+        };
       const event: CollaborationEvent = {
         id: intent.eventId,
         recordId: nextRecord.id,

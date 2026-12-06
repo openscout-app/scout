@@ -1,7 +1,16 @@
 import { describe, expect, test } from "bun:test";
 
 import type { LifecycleProcess, LifecycleTree } from "../app-lifecycle.ts";
-import { lifecycleProblems, parseAppCommand, runAppCommand, selectInstalledAppBundle, startTreeReady } from "./app.ts";
+import {
+  assertAppNotOlderThanCli,
+  excludedAppLocation,
+  lifecycleProblems,
+  parseAppCommand,
+  runAppCommand,
+  selectInstalledAppBundle,
+  startTreeReady,
+} from "./app.ts";
+import { parseAppCommand as parseAppGrammar } from "../../../bin/lifecycle-preflight.mjs";
 
 function process(layer: LifecycleProcess["layer"], pid: number): LifecycleProcess {
   return {
@@ -112,9 +121,31 @@ describe("startTreeReady", () => {
   test("keeps apps-only starts scoped to Scout and its menu helper", () => {
     expect(startTreeReady(treeWith({ owned: appProcesses }), "apps")).toBe(true);
   });
+
+  test("does not wait for an embedded menu helper on Scout Desktop bundles", () => {
+    const desktopTree = treeWith({ owned: [process("app", 200)] });
+    desktopTree.expected.appBundlePath = "/Applications/Scout Desktop.app";
+    desktopTree.expected.hasEmbeddedMenu = false;
+    expect(startTreeReady(desktopTree, "apps")).toBe(true);
+  });
 });
 
 describe("selectInstalledAppBundle", () => {
+  test("prefers Scout Desktop.app over legacy Scout.app in conventional locations and Spotlight", () => {
+    const desktop = "/Applications/Scout Desktop.app";
+    const legacy = "/Applications/Scout.app";
+    const existing = new Set([desktop, legacy]);
+    expect(selectInstalledAppBundle([], "/Users/you", (path) => existing.has(path))).toBe(desktop);
+
+    const relocatedDesktop = "/Volumes/Apps/Scout Desktop.app";
+    const relocatedLegacy = "/Volumes/Apps/Scout.app";
+    expect(selectInstalledAppBundle(
+      [relocatedLegacy, relocatedDesktop],
+      "/Users/you",
+      { pathExists: (path) => path === relocatedLegacy || path === relocatedDesktop, isWritable: () => true },
+    )).toBe(relocatedDesktop);
+  });
+
   test("prefers the conventional installed app over Spotlight worktree matches", () => {
     const installed = "/Applications/OpenScout.app";
     const existing = new Set([
@@ -139,18 +170,79 @@ describe("selectInstalledAppBundle", () => {
     )).toBeNull();
   });
 
-  test("accepts a relocated OpenScout.app when no conventional install exists", () => {
+  test("accepts a relocated OpenScout.app on a writable volume when no conventional install exists", () => {
     const relocated = "/Volumes/Apps/OpenScout.app";
 
     expect(selectInstalledAppBundle(
       [relocated],
       "/Users/you",
-      (path) => path === relocated,
+      { pathExists: (path) => path === relocated, isWritable: () => true },
     )).toBe(relocated);
+  });
+
+  const home = "/Users/you";
+  const excluded: Array<[string, string]> = [
+    ["/Users/you/Downloads/backup-2026-11/Scout.app", "Downloads"],
+    ["/Users/you/.Trash/Scout.app", "the Trash"],
+    ["/Volumes/External/.Trashes/501/Scout.app", "the Trash"],
+    ["/private/var/folders/xy/abc/T/scout-install-1/Scout.app", "a temporary folder"],
+    ["/var/folders/xy/abc/T/Scout.app", "a temporary folder"],
+    ["/tmp/Scout.app", "a temporary folder"],
+    ["/private/tmp/unpacked/Scout.app", "a temporary folder"],
+    ["/custom-tmp/Scout.app", "a temporary folder"],
+    ["/Users/you/Apps/Scout.app.openscout-previous", "an install backup"],
+    ["/Users/you/Apps/Scout.app.openscout-previous/Scout.app", "an install backup"],
+    ["/Volumes/Scout 0.6.1/Scout.app", "a read-only volume (a mounted disk image)"],
+    ["/Users/you/dev/openscout/apps/macos/dist/Scout.app", "a checkout build"],
+  ];
+  for (const [path, reason] of excluded) {
+    test(`never launches a Spotlight hit in ${reason}: ${path}`, () => {
+      const options = {
+        pathExists: (candidate: string) => candidate === path,
+        tmpdir: "/custom-tmp",
+        isWritable: (candidate: string) => !candidate.startsWith("/Volumes/Scout "),
+      };
+      expect(excludedAppLocation(path, home, options)).toBe(reason);
+      expect(selectInstalledAppBundle([path], home, options)).toBeNull();
+    });
+  }
+
+  test("skips excluded hits and takes the next installed copy", () => {
+    const kept = "/Users/you/Applications/Tools/Scout.app";
+    const hits = ["/Users/you/Downloads/old/Scout.app", "/Users/you/.Trash/Scout.app", kept];
+    expect(selectInstalledAppBundle(hits, home, { pathExists: (path) => hits.includes(path), tmpdir: "/custom-tmp" }))
+      .toBe(kept);
+  });
+
+  test("/Applications and ~/Applications win before any Spotlight hit", () => {
+    const existing = new Set(["/Users/you/Applications/Scout.app", "/Volumes/Apps/Scout.app"]);
+    expect(selectInstalledAppBundle([...existing], home, { pathExists: (path) => existing.has(path), isWritable: () => true }))
+      .toBe("/Users/you/Applications/Scout.app");
+  });
+});
+
+describe("assertAppNotOlderThanCli", () => {
+  test("refuses an app whose major.minor is older than the CLI, with the next step", () => {
+    expect(() => assertAppNotOlderThanCli("/Applications/Scout.app", "0.6.1", "0.7.1")).toThrow(
+      "Scout.app 0.6.1 at /Applications/Scout.app is older than this CLI (0.7.1). Run `scout desktop update`.",
+    );
+    expect(() => assertAppNotOlderThanCli("/Applications/Scout.app", "0.9.4", "1.0.0")).toThrow("older than this CLI");
+  });
+
+  test("accepts the same or a newer major.minor, a patch behind, or an unreadable version", () => {
+    for (const version of ["0.7.0", "0.7.1", "0.7.9", "0.8.0", "1.0.0", null, "unknown"]) {
+      expect(() => assertAppNotOlderThanCli("/Applications/Scout.app", version, "0.7.1")).not.toThrow();
+    }
   });
 });
 
 describe("parseAppCommand", () => {
+  test("bare command and explicit open default to opening Scout Desktop", () => {
+    expect(parseAppCommand([]).action).toBe("open");
+    expect(parseAppCommand(["open"]).action).toBe("open");
+    expect(parseAppCommand(["status"]).action).toBe("status");
+  });
+
   test("restart waits for in-flight work by default", () => {
     const command = parseAppCommand(["restart"]);
     expect(command.action).toBe("restart");
@@ -169,7 +261,44 @@ describe("parseAppCommand", () => {
   });
 });
 
-describe("runAppCommand help", () => {
+describe("runAppCommand help and open", () => {
+  test("bare command opens Scout Desktop without touching services", async () => {
+    const opened: string[] = [];
+    const values: Array<{ value: unknown; rendered: string }> = [];
+    const context = {
+      output: {
+        writeText: () => { throw new Error("unexpected text"); },
+        writeValue: (value: unknown, render: (v: unknown) => string) => {
+          values.push({ value, rendered: render(value) });
+        },
+      },
+    } as unknown as Parameters<typeof runAppCommand>[0];
+    await runAppCommand(context, [], {
+      resolveBundle: () => ({
+        appBundlePath: "/Applications/Scout Desktop.app",
+        menuBundlePath: "/Applications/Scout Desktop.app/Contents/Library/LoginItems/ScoutMenu.app",
+        appExecutable: "/Applications/Scout Desktop.app/Contents/MacOS/Scout Desktop",
+        menuExecutable: "/Applications/Scout Desktop.app/Contents/Library/LoginItems/ScoutMenu.app/Contents/MacOS/ScoutMenu",
+        serviceRoot: null,
+        hasEmbeddedMenu: false,
+      }),
+      openBundle: (bundlePath) => {
+        opened.push(bundlePath);
+        return { status: 0, stderr: "" };
+      },
+    });
+    expect(opened).toEqual(["/Applications/Scout Desktop.app"]);
+    expect(values).toEqual([{
+      value: {
+        action: "open",
+        bundlePath: "/Applications/Scout Desktop.app",
+        launched: true,
+        message: "Opened Scout Desktop (/Applications/Scout Desktop.app).",
+      },
+      rendered: "Opened Scout Desktop (/Applications/Scout Desktop.app).",
+    }]);
+  });
+
   test("--help after a verb prints help instead of running the verb", async () => {
     const written: string[] = [];
     const context = {
@@ -179,8 +308,29 @@ describe("runAppCommand help", () => {
       },
     } as unknown as Parameters<typeof runAppCommand>[0];
     await runAppCommand(context, ["restart", "--help"]);
-    expect(written[0]).toContain("scout app — OpenScout application lifecycle");
+    expect(written[0]).toContain("scout desktop — open, install, update, and run the Scout desktop app");
   });
+
+  test("install and update help is the installer's help", async () => {
+    for (const args of [["install", "--help"], ["update", "-h"]]) {
+      const written: string[] = [];
+      const context = {
+        output: {
+          writeText: (text: string) => written.push(text),
+          writeValue: () => { throw new Error("installer ran"); },
+        },
+      } as unknown as Parameters<typeof runAppCommand>[0];
+      await runAppCommand(context, args);
+      expect(written[0]).toContain("scout desktop install — install or update the signed Scout desktop apps");
+    }
+  });
+});
+
+test("the app grammar hands install and update their own arguments", () => {
+  expect(parseAppGrammar(["install", "legacy", "--version", "v0.7.1"]))
+    .toEqual({ action: "install", args: ["legacy", "--version", "v0.7.1"], json: false });
+  expect(parseAppGrammar(["update", "--check"])).toEqual({ action: "update", args: ["--check"], json: false });
+  expect(() => parseAppCommand(["update"])).toThrow("not a lifecycle action");
 });
 
 test("app rejects unsupported flags and extra actions before lifecycle work", () => {

@@ -14,6 +14,7 @@ import {
 } from "./broker-http-router.js";
 import {
   PEER_AUTH_HEADERS,
+  PEER_AUTH_PQ_HEADERS,
   PeerNonceCache,
   sha256Hex,
   peerRequestSigningPayload,
@@ -42,6 +43,13 @@ import {
   type SignedNodeCard,
 } from "./node-identity.js";
 import { loadOrCreateTlsIdentity, type NodeTlsIdentity } from "./node-tls-identity.js";
+import {
+  ALLOW_CLASSICAL_CRYPTO_ENV,
+  PeerNotPostQuantumError,
+  listPostQuantumRefusals,
+  resetPostQuantumState,
+} from "./post-quantum-policy.js";
+import { testNodeIdentity } from "./test-helpers/pq-node-identity.js";
 
 const servers = new Set<ReturnType<typeof Bun.serve>>();
 
@@ -52,6 +60,21 @@ afterEach(() => {
   servers.clear();
 });
 
+function withClassicalCrypto(run: () => Promise<void>): () => Promise<void> {
+  return async () => {
+    const previous = process.env[ALLOW_CLASSICAL_CRYPTO_ENV];
+    process.env[ALLOW_CLASSICAL_CRYPTO_ENV] = "1";
+    resetPostQuantumState();
+    try {
+      await run();
+    } finally {
+      if (previous === undefined) delete process.env[ALLOW_CLASSICAL_CRYPTO_ENV];
+      else process.env[ALLOW_CLASSICAL_CRYPTO_ENV] = previous;
+      resetPostQuantumState();
+    }
+  };
+}
+
 function freshIdentity(): NodeIdentity {
   return loadOrCreateNodeIdentity(mkdtempSync(join(tmpdir(), "openscout-peer-client-test-")));
 }
@@ -60,7 +83,7 @@ function peerCard(identity: NodeIdentity, now?: number, tls?: { spkiFingerprint:
   return buildSignedNodeCard(identity, {
     nodeId: "peer-node",
     label: "Peer",
-    version: "0.0.0-test",
+    version: "0.7.2-test",
     capabilities: ["broker"],
     endpoints: [],
     tls,
@@ -111,6 +134,7 @@ function startPeerServer(input: {
   cardStatus?: number;
   onCardRequest?: () => void;
   postResponse?: Response;
+  postHandler?: (request: Request, body: string) => Response;
 }): { baseUrl: string; requests: CapturedRequest[] } {
   const requests: CapturedRequest[] = [];
   const server = Bun.serve({
@@ -132,13 +156,14 @@ function startPeerServer(input: {
           gateMode: "verify-warn",
         });
       }
+      const body = await request.text();
       requests.push({
         method: request.method,
         path: url.pathname + url.search,
         headers: request.headers,
-        body: await request.text(),
+        body,
       });
-      return input.postResponse ?? Response.json({ ok: true });
+      return input.postHandler?.(request, body) ?? input.postResponse ?? Response.json({ ok: true });
     },
   });
   servers.add(server);
@@ -256,20 +281,96 @@ describe("mesh peer client", () => {
         ts: ts ?? undefined,
         nonce: nonce ?? undefined,
         signature: signature ?? undefined,
+        pqSignature: received.headers.get(PEER_AUTH_PQ_HEADERS.pqSignature) ?? undefined,
+        signatureAlgorithm: received.headers.get(PEER_AUTH_PQ_HEADERS.signatureAlgorithm) ?? undefined,
       },
-      lookupPeer: () => ({ publicKey: local.publicKey, tier: "control" as const }),
+      lookupPeer: () => ({ publicKey: local.publicKey, pqPublicKey: local.pqSigning!.publicKey, tier: "control" as const }),
       nonceClaim: new PeerNonceCache(),
       bootedAt: Date.now() - 60_000,
     };
     expect(verifyPeerRequest({ ...base, destinationKeyId: card.keyId })).toEqual({
       ok: true,
-      principal: { keyId: nodeKeyId(local.publicKey), tier: "control" },
+      principal: { keyId: nodeKeyId(local.publicKey), tier: "control", algorithm: "ed25519+ml-dsa-65" },
     });
     const wrongDestination = verifyPeerRequest({ ...base, destinationKeyId: "f".repeat(64) });
     expect(wrongDestination.ok).toBe(false);
   });
 
-  test("sends unsigned when the peer has no card endpoint (404), logging once per peer", async () => {
+  test("Scout 0.7.2: refuses a peer with no card endpoint (404) before sending anything", async () => {
+    resetPostQuantumState();
+    const local = freshIdentity();
+    const { baseUrl, requests } = startPeerServer({ cardStatus: 404 });
+    const failure = await postJson(makeClient(local, { log: () => {} }), baseUrl, "/v1/mesh/messages", { n: 1 })
+      .then(() => null, (error) => error);
+    expect(failure).toBeInstanceOf(PeerNotPostQuantumError);
+    expect(String(failure.message)).toStartWith("peer_not_post_quantum: ");
+    expect(String(failure.message)).toContain("run `scout update` on that machine");
+    expect(requests).toHaveLength(0);
+    expect(listPostQuantumRefusals()[0]).toMatchObject({ channel: "mesh-signature", peer: baseUrl });
+    resetPostQuantumState();
+  });
+
+  test("Scout 0.7.2: refuses a genuine classical-only card, naming its version", async () => {
+    resetPostQuantumState();
+    const local = freshIdentity();
+    const peer = testNodeIdentity({ classical: true });
+    const card = buildSignedNodeCard(peer, { nodeId: "old-node", label: "Old", version: "0.7.0", capabilities: ["broker"], endpoints: [] });
+    const { baseUrl, requests } = startPeerServer({ card });
+    const failure = await postJson(makeClient(local, { log: () => {} }), baseUrl, "/v1/mesh/messages", { n: 1 })
+      .then(() => null, (error) => error);
+    expect(failure).toBeInstanceOf(PeerNotPostQuantumError);
+    expect(failure.message).toContain("Scout 0.7.0 on Old (old-node) is not post-quantum");
+    expect(requests).toHaveLength(0);
+    resetPostQuantumState();
+  });
+
+  test("hands every verified hybrid card to the key-learning hook", async () => {
+    const local = freshIdentity();
+    const peer = freshIdentity();
+    const card = peerCard(peer);
+    const { baseUrl } = startPeerServer({ card });
+    const learned: string[] = [];
+    await postJson(makeClient(local, { onVerifiedPeerCard: (seen) => { learned.push(seen.keyId); } }), baseUrl, "/v1/mesh/messages", {});
+    expect(learned).toEqual([card.keyId]);
+  });
+
+  test("retries once with x-openscout-node-card when a peer responds 401 peer_pq_key_unknown", async () => {
+    const local = freshIdentity();
+    const peer = freshIdentity();
+    const remoteCard = peerCard(peer);
+    const localCard = buildSignedNodeCard(local, {
+      nodeId: "local-node",
+      label: "Local",
+      version: "0.7.2-test",
+      capabilities: ["broker"],
+      endpoints: [],
+    });
+    const { baseUrl, requests } = startPeerServer({
+      card: remoteCard,
+      postHandler: (request) => {
+        if (!request.headers.get("x-openscout-node-card")) {
+          return Response.json(
+            { error: "peer_pq_key_unknown: this machine has no ML-DSA-65 key on file for Local yet" },
+            { status: 401 },
+          );
+        }
+        return Response.json({ ok: true, healed: true });
+      },
+    });
+    const client = makeClient(local, { localNodeCard: () => localCard });
+    const response = await postJson(client, baseUrl, "/v1/mesh/messages", { hello: "mesh" });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true, healed: true });
+    expect(requests).toHaveLength(2);
+    expect(requests[0]!.headers.get("x-openscout-node-card")).toBeNull();
+    expect(requests[1]!.headers.get("x-openscout-node-card")).toBeTruthy();
+    // Retry must use a fresh nonce so it never trips replay protection.
+    expect(requests[1]!.headers.get(PEER_AUTH_HEADERS.nonce)).not.toBe(
+      requests[0]!.headers.get(PEER_AUTH_HEADERS.nonce),
+    );
+  });
+
+  test("emergency switch: sends unsigned when the peer has no card endpoint (404), logging once per peer", withClassicalCrypto(async () => {
     const local = freshIdentity();
     const logs: string[] = [];
     let cardProbes = 0;
@@ -291,9 +392,9 @@ describe("mesh peer client", () => {
     expect(cardProbes).toBe(1);
     expect(logs).toHaveLength(1);
     expect(logs[0]).toContain("unsigned");
-  });
+  }));
 
-  test("sends unsigned when the peer returns a legacy (non-card) node payload", async () => {
+  test("emergency switch: sends unsigned when the peer returns a legacy (non-card) node payload", withClassicalCrypto(async () => {
     const local = freshIdentity();
     // No `card` field in the envelope at all — a pre-trust-cone build.
     const { baseUrl, requests } = startPeerServer({});
@@ -302,7 +403,7 @@ describe("mesh peer client", () => {
 
     expect(requests).toHaveLength(1);
     expect(requests[0]!.headers.get(PEER_AUTH_HEADERS.signature)).toBeNull();
-  });
+  }));
 
   test("caches the verified peer key ID until the TTL elapses", async () => {
     const local = freshIdentity();
@@ -750,7 +851,7 @@ describe("mesh peer client — pinned TLS (§11.4)", () => {
     expect(requests).toHaveLength(0);
   });
 
-  test("an unpinned, never-enrolled peer still gets today's plain http path", async () => {
+  test("emergency switch: an unpinned, never-enrolled peer still gets the plain http path", withClassicalCrypto(async () => {
     const local = freshIdentity();
     const { baseUrl, requests } = startPeerServer({ cardStatus: 404 });
 
@@ -768,7 +869,7 @@ describe("mesh peer client — pinned TLS (§11.4)", () => {
     expect(response.ok).toBe(true);
     expect(requests).toHaveLength(1);
     expect(requests[0]!.headers.get(PEER_AUTH_HEADERS.signature)).toBeNull();
-  });
+  }));
 
   test("pin mismatch recovery re-fetches the card, retries once, then fails closed", async () => {
     const local = freshIdentity();

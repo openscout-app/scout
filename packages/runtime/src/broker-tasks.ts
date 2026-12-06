@@ -1,14 +1,14 @@
 import { createHash } from "node:crypto";
-import { flightCompletion, flightSessionTrace, parseScoutComposerRouteTarget, REPLY_POINTS_CAPABILITY, replyPointsRecord, SCOUT_TASKS_CAPABILITY, validateTaskReply,
-  type AgentHarness, type FlightRecord, type InvocationRequest, type MessageRecord, type ScoutDeliverRequest,
-  type ScoutDeliverResponse, type ScoutTaskReply, parseReplyWaitingOn, flightWaitingOn } from "@openscout/protocol";
+import { flightCompletion, flightSessionTrace, normalizeScoutSessionHost, parseScoutComposerRouteTarget, parseScoutSessionHostAddress, REPLY_POINTS_CAPABILITY, replyPointsRecord, SCOUT_TASKS_CAPABILITY, scoutNodeMatchesSessionHost, validateTaskReply,
+  type AgentEndpoint, type AgentHarness, type FlightRecord, type InvocationRequest, type MessageRecord, type ScoutDeliverRequest,
+  type ScoutDeliverResponse, type ScoutExecutionResolution, type ScoutTaskReply, parseReplyWaitingOn, flightWaitingOn } from "@openscout/protocol";
 import { ProvenRequestFailure } from "./broker-request-receipts.js";
 import { readMessageRecord } from "./broker-message-records.js";
-import { endpointStronglyMatchesSession } from "./broker-endpoint-selection.js";
 import { callerContextForDelivery } from "./broker-delivery-routing.js";
 import type { RuntimeRegistrySnapshot } from "./registry.js";
 import { resolveBrokerMessageRefAsync, messageVisibilityForConversation } from "./broker-conversation-helpers.js";
 import { buildGroundedContinuePrompt } from "./turn-recovery.js";
+import { runtimeSessionHandleForEndpoint } from "./runtime-session-handle.js";
 
 export const taskTerminal = (flight: FlightRecord) => ["completed", "failed", "cancelled"].includes(flight.state);
 export const taskMessageId = (actor: string, request: string) => `msg.request.${createHash("sha256").update(JSON.stringify([actor, request])).digest("hex")}`;
@@ -18,6 +18,241 @@ export function finishedTaskError(id: string): Error {
 
 /** `named` is the flight the ref spelled out, when it named one; `flight` is always current. */
 type Task = { invocation: InvocationRequest; flight: FlightRecord; named?: FlightRecord };
+
+type SessionTaskRef = {
+  sessionId: string;
+  harness?: AgentHarness;
+  host?: string;
+};
+
+type VerifiedSessionAliasGroup = {
+  endpointId: string;
+  nodeId: string;
+  harness: AgentHarness;
+  handle: string | null;
+  aliases: ReadonlySet<string>;
+};
+
+type CandidateSessionBinding = {
+  sessionIds: readonly string[];
+  harness?: AgentHarness;
+  nodeId?: string;
+  /**
+   * True when the binding came only from `invocation.targetAgentId` for an
+   * actor that is not explicitly a session actor. Such a fallback may only
+   * match when a verified endpoint alias group proves that ID is a session ID
+   * (never a durable agent card ID).
+   */
+  requiresVerifiedAlias?: boolean;
+};
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function resolutionHarness(resolution: ScoutExecutionResolution | undefined): AgentHarness | undefined {
+  const value = nonEmptyString(resolution?.harness?.observed)
+    ?? nonEmptyString(resolution?.harness?.resolved)
+    ?? nonEmptyString(resolution?.harness?.requested);
+  return value as AgentHarness | undefined;
+}
+
+function nodeMatchesHost(snapshot: RuntimeRegistrySnapshot, nodeId: string | undefined, host: string): boolean {
+  const trimmedNodeId = nonEmptyString(nodeId);
+  if (!trimmedNodeId) return false;
+  const node = snapshot.nodes[trimmedNodeId];
+  return node
+    ? scoutNodeMatchesSessionHost(node, host)
+    : normalizeScoutSessionHost(trimmedNodeId) === normalizeScoutSessionHost(host);
+}
+
+/**
+ * Strong session identifiers that prove an endpoint represents one concrete
+ * session. Never includes a durable agent's card ID or shared transport names
+ * (tmux, pairing, runtime instance).
+ */
+function endpointVerifiedSessionAliases(
+  endpoint: AgentEndpoint,
+  snapshot: RuntimeRegistrySnapshot,
+): Set<string> {
+  const aliases = new Set<string>();
+  const add = (value: unknown) => {
+    const trimmed = nonEmptyString(value);
+    if (trimmed) aliases.add(trimmed);
+  };
+  add(endpoint.sessionId);
+  add(endpoint.metadata?.sessionId);
+  add(endpoint.metadata?.nativeSessionId);
+  add(endpoint.metadata?.externalSessionId);
+  add(endpoint.metadata?.threadId);
+  add(endpoint.metadata?.observedSessionId);
+  add(endpoint.metadata?.handle);
+  add(runtimeSessionHandleForEndpoint(endpoint));
+  if (endpoint.metadata?.cardless === true || snapshot.actors[endpoint.agentId]?.kind === "session") {
+    add(endpoint.agentId);
+  }
+  return aliases;
+}
+
+function matchingSessionAliasGroups(
+  snapshot: RuntimeRegistrySnapshot,
+  query: SessionTaskRef,
+): VerifiedSessionAliasGroup[] {
+  const wanted = query.sessionId.trim();
+  if (!wanted) return [];
+  const groups: VerifiedSessionAliasGroup[] = [];
+  for (const endpoint of Object.values(snapshot.endpoints)) {
+    if (query.harness && endpoint.harness !== query.harness) continue;
+    if (query.host && !nodeMatchesHost(snapshot, endpoint.nodeId, query.host)) continue;
+    const aliases = endpointVerifiedSessionAliases(endpoint, snapshot);
+    if (!aliases.has(wanted)) continue;
+    groups.push({
+      endpointId: endpoint.id,
+      nodeId: endpoint.nodeId,
+      harness: endpoint.harness,
+      handle: runtimeSessionHandleForEndpoint(endpoint),
+      aliases,
+    });
+  }
+  return groups;
+}
+
+function candidateSessionBindings(
+  snapshot: RuntimeRegistrySnapshot,
+  invocation: InvocationRequest,
+  flight: FlightRecord | undefined,
+): CandidateSessionBinding[] {
+  const bindings: CandidateSessionBinding[] = [];
+  const invocationHarness = resolutionHarness(invocation.executionResolution) ?? invocation.execution?.harness;
+  const invocationNodeId = nonEmptyString(invocation.targetNodeId)
+    ?? nonEmptyString(invocation.metadata?.completionLocalNodeId)
+    ?? nonEmptyString(snapshot.agents[invocation.targetAgentId]?.homeNodeId);
+
+  const trace = flightSessionTrace(flight);
+  let lastObservedHarness: AgentHarness | undefined;
+  let lastObservedNodeId: string | undefined;
+
+  for (const entry of trace) {
+    const entrySessionIds = [
+      ...new Set([
+        nonEmptyString(entry.sessionId),
+        nonEmptyString(entry.executionResolution?.sessionId),
+      ].filter((value): value is string => Boolean(value))),
+    ];
+    if (entrySessionIds.length === 0) continue;
+
+    const traceEndpoint = entry.endpointId ? snapshot.endpoints[entry.endpointId] : undefined;
+    const traceEndpointMatchesEntry = Boolean(
+      traceEndpoint && (() => {
+        const aliases = endpointVerifiedSessionAliases(traceEndpoint, snapshot);
+        return entrySessionIds.some((id) => aliases.has(id));
+      })(),
+    );
+    const harness = entry.harness
+      ?? resolutionHarness(entry.executionResolution)
+      ?? (traceEndpointMatchesEntry ? traceEndpoint?.harness : undefined)
+      ?? invocationHarness;
+    const nodeId = nonEmptyString(entry.nodeId)
+      ?? (traceEndpointMatchesEntry ? nonEmptyString(traceEndpoint?.nodeId) : undefined)
+      ?? invocationNodeId;
+    if (harness) lastObservedHarness = harness;
+    if (nodeId) lastObservedNodeId = nodeId;
+    bindings.push({ sessionIds: entrySessionIds, harness, nodeId });
+  }
+
+  if (trace.length === 0) {
+    const projectedSessionId = nonEmptyString(flight?.sessionId);
+    if (projectedSessionId) {
+      bindings.push({
+        sessionIds: [projectedSessionId],
+        harness: invocationHarness,
+        nodeId: invocationNodeId,
+      });
+    }
+  }
+
+  const declaredSessionIds = [
+    ...new Set([
+      nonEmptyString(invocation.execution?.targetSessionId),
+      nonEmptyString(invocation.executionResolution?.sessionId),
+      nonEmptyString(invocation.metadata?.targetSessionId),
+    ].filter((value): value is string => Boolean(value))),
+  ];
+  if (declaredSessionIds.length > 0) {
+    const completionEndpointId = nonEmptyString(invocation.metadata?.completionEndpointId);
+    const completionEndpoint = completionEndpointId ? snapshot.endpoints[completionEndpointId] : undefined;
+    const completionEndpointMatchesDeclared = Boolean(
+      completionEndpoint
+      && completionEndpoint.agentId === invocation.targetAgentId
+      && (() => {
+        const aliases = endpointVerifiedSessionAliases(completionEndpoint, snapshot);
+        return declaredSessionIds.some((id) => aliases.has(id));
+      })(),
+    );
+    bindings.push({
+      sessionIds: declaredSessionIds,
+      harness: lastObservedHarness
+        ?? invocationHarness
+        ?? (completionEndpointMatchesDeclared ? completionEndpoint?.harness : undefined),
+      nodeId: lastObservedNodeId
+        ?? invocationNodeId
+        ?? (completionEndpointMatchesDeclared ? nonEmptyString(completionEndpoint?.nodeId) : undefined),
+    });
+  }
+
+  // Only when an invocation has no execution/trace session binding and did not
+  // ask for a fresh session may a session-scoped actor ID stand in — and only
+  // when verified as a session identity, never as a durable agent ID.
+  if (bindings.length === 0 && invocation.execution?.session !== "new") {
+    const targetActorId = nonEmptyString(invocation.targetAgentId);
+    if (targetActorId) {
+      const actorIsSession = snapshot.actors[targetActorId]?.kind === "session";
+      bindings.push({
+        sessionIds: [targetActorId],
+        harness: invocationHarness,
+        nodeId: invocationNodeId,
+        requiresVerifiedAlias: !actorIsSession,
+      });
+    }
+  }
+
+  return bindings;
+}
+
+function bindingMatchesSessionRef(
+  snapshot: RuntimeRegistrySnapshot,
+  binding: CandidateSessionBinding,
+  query: SessionTaskRef,
+  aliasGroups: readonly VerifiedSessionAliasGroup[],
+): boolean {
+  const wanted = query.sessionId.trim();
+  if (!wanted) return false;
+
+  if (!binding.requiresVerifiedAlias && binding.sessionIds.includes(wanted)) {
+    const harnessMatches = !query.harness || binding.harness === query.harness;
+    const hostMatches = !query.host || nodeMatchesHost(snapshot, binding.nodeId, query.host);
+    if (harnessMatches && hostMatches) return true;
+  }
+
+  for (const group of aliasGroups) {
+    if (!binding.sessionIds.some((id) => group.aliases.has(id))) continue;
+    if (binding.harness && binding.harness !== group.harness) continue;
+    if (binding.nodeId) {
+      if (binding.nodeId !== group.nodeId) continue;
+    } else if (!group.handle || !binding.sessionIds.includes(group.handle)) {
+      const conflictsWithOtherNode = Object.values(snapshot.endpoints).some((endpoint) => {
+        if (endpoint.nodeId === group.nodeId) return false;
+        if (binding.harness && endpoint.harness !== binding.harness) return false;
+        const aliases = endpointVerifiedSessionAliases(endpoint, snapshot);
+        return binding.sessionIds.some((id) => aliases.has(id));
+      });
+      if (conflictsWithOtherNode) continue;
+    }
+    return true;
+  }
+
+  return false;
+}
 
 /**
  * A flight the ref named that is no longer its invocation's current flight:
@@ -141,10 +376,16 @@ export class BrokerTaskService {
     const ref = raw.replace(/^ref:/, "");
     const snapshot = this.options.snapshot();
     // A session route is parsed before flight-suffix matching, so `session:`
-    // cannot be swallowed by an unrelated flight id that happens to end the same way.
-    const sessionRoute = ref.startsWith("session:") ? parseScoutComposerRouteTarget(ref) : null;
+    // or a host-scoped `sess.<token>@<host>` address cannot be swallowed by an
+    // unrelated flight id that happens to end the same way.
+    const explicitSessionRoute = /^(?:session|session-id|session_id|sid):/i.test(ref) || Boolean(parseScoutSessionHostAddress(ref));
+    const sessionRoute = explicitSessionRoute ? parseScoutComposerRouteTarget(ref) : null;
     if (sessionRoute?.kind === "session_id") {
-      return this.taskForInvocation(raw, this.invocationForSession(snapshot, raw, sessionRoute.sessionId, sessionRoute.harness));
+      return this.taskForInvocation(raw, this.invocationForSession(snapshot, raw, {
+        sessionId: sessionRoute.sessionId,
+        harness: sessionRoute.harness,
+        host: sessionRoute.host,
+      }));
     }
     let invocation = this.options.invocation(ref) ?? (ref.startsWith("msg-request-") ? this.options.invocation(ref.replace(/^msg-request-/, "inv-request-")) : undefined);
     const directFlight = this.options.flight(ref);
@@ -160,7 +401,7 @@ export class BrokerTaskService {
     const message = !invocation ? await resolveBrokerMessageRefAsync(snapshot, ref) : null;
     if (message) invocation = Object.values(snapshot.invocations).find(item => item.messageId === message.id);
     if (!invocation && message) throw new Error("an FYI has no task; use --to with a new ask");
-    if (!invocation) invocation = this.invocationForWork(snapshot, raw, ref) ?? this.invocationForSession(snapshot, raw, ref);
+    if (!invocation) invocation = this.invocationForWork(snapshot, raw, ref) ?? this.invocationForSession(snapshot, raw, { sessionId: ref });
     return this.taskForInvocation(raw, invocation);
   }
   private taskForInvocation(raw: string, invocation: InvocationRequest | undefined): Task {
@@ -180,7 +421,10 @@ export class BrokerTaskService {
       return Boolean(flight && !taskTerminal(flight));
     });
     const pool = open.length > 0 ? open : unique;
-    if (pool.length > 1) throw new Error(`ambiguous task ${raw}; use the full invocation or flight ID`);
+    if (pool.length > 1) {
+      const candidates = pool.map(item => item.id).sort((left, right) => left.localeCompare(right)).join(", ");
+      throw new Error(`ambiguous task ${raw} (candidates: ${candidates}); use the full invocation or flight ID`);
+    }
     return pool[0];
   }
   private invocationForWork(snapshot: RuntimeRegistrySnapshot, raw: string, ref: string): InvocationRequest | undefined {
@@ -194,14 +438,14 @@ export class BrokerTaskService {
     if (!record && matches.length === 0) return undefined;
     return this.selectInvocation(raw, matches);
   }
-  private invocationForSession(snapshot: RuntimeRegistrySnapshot, raw: string, sessionId: string, harness?: AgentHarness): InvocationRequest | undefined {
-    const agentIds = new Set<string>();
-    for (const endpoint of Object.values(snapshot.endpoints)) {
-      if (endpointStronglyMatchesSession(endpoint, sessionId, harness)) agentIds.add(endpoint.agentId);
-    }
-    if (!harness && snapshot.agents[sessionId]) agentIds.add(sessionId);
-    const matches = Object.values(snapshot.invocations).filter(item => agentIds.has(item.targetAgentId)
-      || (!harness && item.execution?.targetSessionId === sessionId));
+  private invocationForSession(snapshot: RuntimeRegistrySnapshot, raw: string, query: SessionTaskRef): InvocationRequest | undefined {
+    const aliasGroups = matchingSessionAliasGroups(snapshot, query);
+    const matches = Object.values(snapshot.invocations).filter(item => {
+      const loaded = this.options.invocation(item.id) ?? item;
+      const flight = this.options.currentFlight(loaded.id);
+      const bindings = candidateSessionBindings(snapshot, loaded, flight);
+      return bindings.some(binding => bindingMatchesSessionRef(snapshot, binding, query, aliasGroups));
+    });
     if (matches.length === 0) return undefined;
     return this.selectInvocation(raw, matches);
   }

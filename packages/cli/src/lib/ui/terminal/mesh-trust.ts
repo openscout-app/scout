@@ -62,6 +62,20 @@ export function renderMeshTrustSection(trust: MeshTrustSection): string {
   if (trust.pendingEnrollments > 0) {
     lines.push(`  Pending enrollments: ${trust.pendingEnrollments} (see \`scout mesh enroll\`)`);
   }
+  if (trust.fingerprintMismatches && trust.fingerprintMismatches.length > 0) {
+    lines.push("  Fingerprint mismatches:");
+    for (const mismatch of trust.fingerprintMismatches) {
+      lines.push(
+        `    ! ${mismatch.peerLabel} (remote ${mismatch.remoteName}, matched by ${mismatch.matchedBy})`,
+      );
+      lines.push(
+        `      Recorded:  ${mismatch.recordedFingerprint} (key ${shortKeyId(mismatch.recordedKeyId)})`,
+      );
+      lines.push(
+        `      Presented: ${mismatch.presentedFingerprint}${mismatch.presentedKeyId ? ` (key ${shortKeyId(mismatch.presentedKeyId)})` : ""}`,
+      );
+    }
+  }
   return lines.join("\n");
 }
 

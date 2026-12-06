@@ -1,4 +1,4 @@
-# Prepare scout-tailscale 0.3.2
+# Prepare scout-tailscale 0.4.0
 
 Status: unreleased candidate. This checklist builds and checks local artifacts;
 it does not tag, upload, publish, enroll a device, install a grant, or start an
@@ -24,11 +24,11 @@ From `packages/scout-tailscale`, with Python 3.11 or newer:
 
 ```sh
 python3 -m venv .release-venv &&
-.release-venv/bin/python -m pip install --only-binary=:all: build setuptools wheel twine 'cryptography>=42,<51' &&
+.release-venv/bin/python -m pip install --only-binary=:all: build setuptools wheel twine 'cryptography>=48,<51' &&
 PYTHONPATH=src .release-venv/bin/python -m unittest discover -s tests &&
 SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" .release-venv/bin/python -m build --wheel --no-isolation --outdir dist &&
-.release-venv/bin/python -m twine check dist/scout_tailscale-0.3.2-py3-none-any.whl &&
-(cd dist && shasum -a 256 scout_tailscale-0.3.2-py3-none-any.whl > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+.release-venv/bin/python -m twine check dist/scout_tailscale-0.4.0-py3-none-any.whl &&
+(cd dist && shasum -a 256 scout_tailscale-0.4.0-py3-none-any.whl > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
 ```
 
 Use a clean build directory. Inspect wheel contents and metadata: only the

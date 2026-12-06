@@ -1,8 +1,11 @@
+import { TRUSTED_PEER_PQ_KEY_METADATA, trustedPeerPqSigningKey } from "./mesh-peer-auth.js";
+import { postQuantumStatusWithPairing } from "./post-quantum-refusal-log.js";
 import { onLifecycle, lifecycleTail, lifecycleErrors } from "./lifecycle/index.js";
 import { claudeAdapter } from "./lifecycle/adapters/claude.js";
 import { antigravityAdapter } from "./lifecycle/adapters/antigravity.js";
 import type { LifecyclePoint } from "./lifecycle/types.js";
 import { homedir } from "node:os";
+import { basename } from "node:path";
 import { SkillLookupError } from "./skills.js";
 import { skillAsk, skillRunSchema, skillRunResult, targetSkills } from "./broker-skills.js";
 import { HostLaunchDeferred } from "./host-launch-admission.js";
@@ -11,6 +14,7 @@ import { TaskReadyError, type BrokerTaskReadyService } from "./broker-task-ready
 import { handleShowRoute, type ShowHttpDeps } from "./broker-shows-http.js";
 import { handlePostRoute, type PostHttpDeps } from "./broker-posts-http.js";
 import { handleRoutineRoute, type RoutineHttpDeps } from "./broker-routines-http.js";
+import { handleTrackerRoute, type TrackerHttpDeps } from "./broker-trackers-http.js";
 import { handleDeskRoute, type DeskHttpDeps } from "./broker-desk-http.js";
 import { handleWorkspaceSuggestionRoute, type WorkspaceSuggestionsHttpDeps } from "./workspace-suggestions/http.js";
 import { handleWorktreeRetirementRoute, type WorktreeRetirementHttpDeps } from "./broker-worktree-retirement-http.js";
@@ -19,6 +23,8 @@ import { RoleSlotError } from "./role-slots-store.js";
 import { RolePassError } from "./role-pass-scheduler.js";
 import { roleSlotBoardCards } from "./broker-roles-http.js";
 import { BrokerVercelBoardService, VercelBoardServiceError, VercelBoardConnectionError } from "./vercel-board/service.js";
+import { buildActorIdentityCatalog } from "./actor-identity-catalog.js";
+import { resolveVercelBoardActors } from "./vercel-board/attribution.js";
 import type { ObserverSupervisor } from "./observers/supervisor.js";
 import { DEFINED_OPERATIONS, dispatchOperationHttp } from "./operations/index.js";
 import type { RoomConveneService } from "./room-convene-service.js";
@@ -31,6 +37,7 @@ import { ASSISTANT_CLAIM_HEADER } from "./broker-assistant-claims.js";
 import { handleAttachmentRoute, executeHostAttachmentRead, ATTACHMENT_READ_PATH, type AttachmentHttpDeps } from "./broker-attachments-http.js";
 import { createSessionMaterialsRead } from "./broker-session-materials-read.js";
 import { createSessionBriefRead, createSessionRadarRead, type SessionBriefReadDeps } from "./broker-session-brief-read.js";
+import { createBrokerRoleStageRoutes } from "./broker-role-stage-routes.js";
 import { readObservedSessions, type ObservedSessionReadDeps } from "./broker-observed-sessions-read.js";
 import { productionHandoffReadiness } from "./supervision-handoff/contracts.js";
 import { MeshFeedback, MeshFeedbackError } from "./mesh-feedback.js";
@@ -161,7 +168,8 @@ import {
 import { WorkLifecycleError, type BrokerWorkLifecycleService } from "./broker-work-lifecycles.js";
 import type { BrokerBoardService } from "./broker-boards.js";
 import { WorkClaimConflictError } from "./broker-work-claims.js";
-import type { DerivedWriteRequest, WorkClaimRequest, WorkLifecycle, WorkMoveRequest, WorkReviewRequest } from "@openscout/protocol";
+import { WorkUpdateConflictError } from "./broker-work-update.js";
+import type { DerivedWriteRequest, WorkClaimRequest, WorkLifecycle, WorkMoveRequest, WorkReviewRequest, WorkUpdateRequest } from "@openscout/protocol";
 import { DerivedRecordError, type BrokerDerivedRecordService } from "./broker-derived-records.js";
 import { handleBrokerHttpEntityWriteRoute } from "./broker-http-entity-write-routes.js";
 import { handleBrokerGuestRoute, type BrokerGuestHttpDeps } from "./broker-guest-http-routes.js";
@@ -225,6 +233,8 @@ import {
   permissionRulesView,
   permissionStats,
   readPermissionLog,
+  readPermissionMode,
+  setPermissionMode,
   type PermissionLogQuery,
 } from "./continuation/permission-log.js";
 import type { PermissionList } from "./continuation/rules.js";
@@ -302,11 +312,14 @@ export type BrokerHttpRouterDeps = {
   /** Test/embedding seam; default uses only the bounded public scoutd repo capability. */
   readRepoDiff?: RepoDiffRead;
   shows?: ShowHttpDeps;
+  onRoleStageController?: (controller: { startBackgroundLoop: (intervalMs?: number, workspaceId?: string) => void; close: () => void }) => void;
   posts?: PostHttpDeps;
   /** Checks a turn credential this runtime issued, including that its flight is still live. */
   verifyTurnCredential?: (credential: unknown) => TurnCredentialClaims;
   /** Scheduled routines that post to the Feed (/v1/routines). */
   routines?: RoutineHttpDeps;
+  /** Deterministic trackers that watch external jobs and fire callbacks (/v1/trackers). */
+  trackers?: TrackerHttpDeps;
   /** Local Desk conduit for routine callouts and loose ends (/v1/desk). */
   desk?: DeskHttpDeps;
   workspaceSuggestions?: WorkspaceSuggestionsHttpDeps;
@@ -720,6 +733,268 @@ export function createBrokerHttpRouter(
   };
   const readSessionBrief = createSessionBriefRead(sessionBriefDeps);
   const readSessionRadar = createSessionRadarRead(sessionBriefDeps);
+  const resolveAgentRepoSlug = (snap: RuntimeSnapshot, agentId: string | null | undefined): string | null => {
+    if (!agentId) return null;
+    for (const ep of Object.values(snap.endpoints ?? {})) {
+      if (ep.agentId !== agentId) continue;
+      const root = ep.projectRoot || ep.cwd;
+      if (typeof root === "string" && root.trim()) return basename(root.trim());
+    }
+    const agent = snap.agents?.[agentId];
+    if (agent?.workspaceQualifier?.trim()) return agent.workspaceQualifier.trim();
+    return null;
+  };
+
+  const roleStageRoutes = createBrokerRoleStageRoutes({
+    resolveContextDirs: () => {
+      const snap = runtime.peek ? runtime.peek() : (runtime.snapshot() as RuntimeSnapshot);
+      const dirs = new Set<string>();
+      for (const ep of Object.values(snap.endpoints ?? {})) {
+        if (typeof ep.projectRoot === "string" && ep.projectRoot.trim()) dirs.add(ep.projectRoot.trim());
+        else if (typeof ep.cwd === "string" && ep.cwd.trim()) dirs.add(ep.cwd.trim());
+      }
+      return Array.from(dirs);
+    },
+    readRadar: async () => {
+      const res = await readSessionRadar(new URL("http://local/v1/observed-sessions/radar?limit=100"));
+      return res.status === 200 ? (res.body as import("@openscout/protocol").ObservedSessionRadar) : null;
+    },
+    readWorkItems: async () => {
+      const snap = runtime.snapshot() as RuntimeSnapshot;
+      const records = Object.values(snap.collaborationRecords ?? {});
+      const out: import("./scope-facets.js").RawWorkItemForFacets[] = [];
+      for (const record of records) {
+        if (record.kind !== "work_item") continue;
+        const meta = (record.metadata ?? {}) as Record<string, unknown>;
+        const ext = record.externalContext;
+        const projectRoot = typeof meta.projectRoot === "string" && meta.projectRoot.trim()
+          ? meta.projectRoot.trim()
+          : typeof meta.cwd === "string" && meta.cwd.trim()
+            ? meta.cwd.trim()
+            : null;
+        const repoSlug =
+          (projectRoot ? basename(projectRoot) : null) ??
+          (typeof ext?.source?.projectId === "string" && ext.source.projectId.trim() ? ext.source.projectId.trim() : null) ??
+          resolveAgentRepoSlug(snap, record.ownerId ?? record.requestedById ?? null);
+        const waitingOn = record.waitingOn
+          ? record.waitingOn.label || record.waitingOn.kind || null
+          : null;
+        const progressLabel = record.progress
+          ? record.progress.summary ||
+            record.progress.checkpoint ||
+            (typeof record.progress.percent === "number"
+              ? `${record.progress.percent}%`
+              : typeof record.progress.completedSteps === "number" && typeof record.progress.totalSteps === "number"
+                ? `${record.progress.completedSteps}/${record.progress.totalSteps}`
+                : null)
+          : null;
+        out.push({
+          id: record.id,
+          title: record.title || "Untitled work item",
+          state: record.state,
+          acceptanceState: record.acceptanceState ?? null,
+          ownerId: record.ownerId ?? null,
+          requestedById: record.requestedById ?? null,
+          parentId: record.parentId ?? null,
+          conversationId: record.conversationId ?? null,
+          summary: record.summary ?? null,
+          waitingOn,
+          progressLabel,
+          sourceAdapter: ext?.source?.adapterId ?? null,
+          boardTitle: ext?.board?.title ?? null,
+          url: ext?.source?.url ?? null,
+          repoSlug,
+          hostId: nodeId,
+          labels: Array.isArray(record.labels) ? record.labels : [],
+          updatedAt: record.updatedAt ?? record.createdAt,
+        });
+      }
+      return out;
+    },
+    readFlights: async () => {
+      const snap = runtime.snapshot() as RuntimeSnapshot;
+      const flights = Object.values(snap.flights ?? {});
+      const out: import("./scope-facets.js").RawFlightForFacets[] = [];
+      for (const flight of flights) {
+        const meta = (flight.metadata ?? {}) as Record<string, unknown>;
+        const projectRoot = typeof meta.projectRoot === "string" && meta.projectRoot.trim()
+          ? meta.projectRoot.trim()
+          : typeof meta.cwd === "string" && meta.cwd.trim()
+            ? meta.cwd.trim()
+            : null;
+        const repoSlug =
+          (projectRoot ? basename(projectRoot) : null) ??
+          resolveAgentRepoSlug(snap, flight.targetAgentId);
+        const waitingOn = flight.waitingOn?.summary ?? null;
+        const updatedAt = flight.completedAt ?? flight.startedAt ?? 0;
+        out.push({
+          id: flight.id,
+          invocationId: flight.invocationId,
+          requesterId: flight.requesterId,
+          targetAgentId: flight.targetAgentId,
+          state: flight.state,
+          summary: flight.summary ?? null,
+          waitingOn,
+          error: flight.error ?? null,
+          sessionId: flight.sessionId ?? null,
+          repoSlug,
+          hostId: nodeId,
+          labels: Array.isArray(flight.labels) ? flight.labels : [],
+          startedAt: flight.startedAt ?? null,
+          completedAt: flight.completedAt ?? null,
+          updatedAt,
+        });
+      }
+      return out;
+    },
+    readConversations: async () => {
+      const snap = runtime.snapshot() as RuntimeSnapshot;
+      const conversations = Object.values(snap.conversations ?? {});
+      const allMessages = Object.values(snap.messages ?? {});
+      const byConversation = new Map<string, typeof allMessages>();
+      for (const msg of allMessages) {
+        const list = byConversation.get(msg.conversationId);
+        if (list) list.push(msg);
+        else byConversation.set(msg.conversationId, [msg]);
+      }
+
+      const out: import("./scope-facets.js").RawConversationForFacets[] = [];
+      const seenIds = new Set<string>();
+      for (const conv of conversations) {
+        const msgs = (byConversation.get(conv.id) ?? []).sort((a, b) => a.createdAt - b.createdAt);
+        if (msgs.length === 0 && conv.kind === "direct") continue;
+        const recent = msgs.slice(-5).map((m) => ({
+          id: m.id,
+          actorId: m.actorId,
+          body: (m.body ?? "").slice(0, 280),
+          createdAt: m.createdAt,
+        }));
+        const last = msgs[msgs.length - 1];
+        const meta = (conv.metadata ?? {}) as Record<string, unknown>;
+        const isVercelBoard =
+          meta.source === "vercel-board" ||
+          typeof meta.vercelBoardChannel === "string" ||
+          typeof meta.boardConnectionId === "string";
+        const projectRoot = typeof meta.projectRoot === "string" && meta.projectRoot.trim() ? meta.projectRoot.trim() : null;
+        const firstAgentParticipant = conv.participantIds.find((pid) => Boolean(snap.agents?.[pid]));
+        const repoSlug =
+          (projectRoot ? basename(projectRoot) : null) ??
+          resolveAgentRepoSlug(snap, firstAgentParticipant ?? last?.actorId ?? null);
+
+        seenIds.add(conv.id);
+        out.push({
+          id: conv.id,
+          title: conv.title || conv.id,
+          conversationKind: isVercelBoard ? "vercel_board" : conv.kind,
+          sourceAdapter: isVercelBoard ? "vercel-board" : null,
+          participants: conv.participantIds,
+          messageCount: msgs.length,
+          lastSpeakerId: last?.actorId ?? null,
+          lastMessageId: last?.id ?? null,
+          lastMessagePreview: last?.body ? last.body.slice(0, 240) : null,
+          recentMessages: recent,
+          repoSlug,
+          hostId: conv.authorityNodeId || nodeId,
+          updatedAt: last?.createdAt ?? 0,
+        });
+      }
+
+      // Also include mirrored Vercel Board channels when connected and not already represented as a Scout room.
+      if (deps.vercelBoardService) {
+        try {
+          const statuses = await deps.vercelBoardService.status();
+          for (const conn of statuses) {
+            const channels = Array.isArray(conn.mirror) ? conn.mirror : [];
+            for (const ch of channels) {
+              const roomKey = `vercel-board:${conn.id}:${ch.channel}`;
+              if (seenIds.has(roomKey)) continue;
+              const boardMessages = await deps.vercelBoardService
+                .messages({ connectionId: conn.id, channel: ch.channel, limit: 5 })
+                .catch(() => null);
+              if (!boardMessages) continue;
+              if (boardMessages.conversationId && seenIds.has(boardMessages.conversationId)) continue;
+              const msgs = boardMessages.messages ?? [];
+              const last = msgs[msgs.length - 1];
+              const actorOf = (m: (typeof msgs)[number]): string =>
+                m.by?.scoutActorId || m.by?.actor || "board";
+              const participants = Array.from(
+                new Set(msgs.map(actorOf).filter((a): a is string => a.length > 0)),
+              );
+              out.push({
+                id: boardMessages.conversationId || roomKey,
+                title: `#${ch.channel} (Vercel Board)`,
+                conversationKind: "vercel_board",
+                sourceAdapter: "vercel-board",
+                participants,
+                messageCount: msgs.length,
+                lastSpeakerId: last ? actorOf(last) : null,
+                lastMessageId: last?.id ?? null,
+                lastMessagePreview: last?.text ? last.text.slice(0, 240) : null,
+                recentMessages: msgs.slice(-5).map((m) => ({
+                  id: m.id,
+                  actorId: actorOf(m),
+                  body: (m.text ?? "").slice(0, 280),
+                  createdAt: typeof m.createdAt === "number" ? m.createdAt : 0,
+                })),
+                repoSlug: null,
+                hostId: nodeId,
+                updatedAt: typeof last?.createdAt === "number" ? last.createdAt : conn.lastGoodReadAt ?? 0,
+              });
+            }
+          }
+        } catch {
+          // Vercel Board mirror is optional; never block role stage reads.
+        }
+      }
+
+      return out;
+    },
+    readApprovals: async () => {
+      const snap = runtime.snapshot() as RuntimeSnapshot;
+      const records = Object.values(snap.collaborationRecords ?? {});
+      const out: import("./scope-facets.js").RawApprovalForFacets[] = [];
+      for (const record of records) {
+        if (record.kind !== "question" || record.state !== "open") continue;
+        const meta = (record.metadata ?? {}) as Record<string, unknown>;
+        const perm = (meta.permissionRequest ?? null) as Record<string, unknown> | null;
+        const projectRoot = typeof perm?.projectRoot === "string" && perm.projectRoot.trim() ? perm.projectRoot.trim() : null;
+        const verdict = (meta.permissionVerdict ?? null) as Record<string, unknown> | null;
+        const risk = verdict?.risk === "one_way" || verdict?.risk === "two_way" ? verdict.risk : null;
+        out.push({
+          id: record.id,
+          title: record.title || "Approval request",
+          agentId: record.askedById ?? record.createdById ?? null,
+          conversationId: record.conversationId ?? null,
+          repoSlug: projectRoot ? basename(projectRoot) : null,
+          status: record.state,
+          risk,
+          summary: record.summary ?? null,
+          hostId: nodeId,
+          updatedAt: record.updatedAt ?? record.createdAt,
+        });
+      }
+      return out;
+    },
+    ...(deps.shows?.store ? {
+      readShows: async () => {
+        const shows = await deps.shows!.store!.listAll();
+        return shows.map((show) => ({
+          id: show.id,
+          title: show.title || show.sourcePath || show.id,
+          agentId: show.agentId ?? null,
+          repoSlug: show.projectRoot ? basename(show.projectRoot) : null,
+          hostId: show.nodeId || nodeId,
+          paths: show.sourcePath ? [show.sourcePath] : [],
+          mediaType: show.mediaType ?? null,
+          caption: show.caption ?? null,
+          packetId: show.packetId ?? null,
+          sha256: show.sha256 ?? null,
+          createdAt: show.createdAt,
+        }));
+      },
+    } : {}),
+  });
+  deps.onRoleStageController?.(roleStageRoutes);
 
   const currentAttributionSnapshot = () => deps.attributionSnapshot?.() ?? runtime.snapshot() as RuntimeSnapshot;
   const routeRequest = async function(request: RuntimeHttpRequestLike, response: RuntimeHttpResponseLike): Promise<void> {
@@ -880,12 +1155,13 @@ export function createBrokerHttpRouter(
     return;
   }
   if (url.pathname === "/v1/permissions/history" || url.pathname === "/v1/permissions/history/rule" || url.pathname === "/v1/permissions/log" || url.pathname === "/v1/permissions/stats"
-    || url.pathname === "/v1/permissions/rules" || url.pathname === "/v1/permissions/rules/dry-run") {
+    || url.pathname === "/v1/permissions/rules" || url.pathname === "/v1/permissions/rules/dry-run" || url.pathname === "/v1/permissions/mode") {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest) {
       json(response, 403, { error: "forbidden", detail: "route is machine-local" }); return;
     }
     // The record holds every session's commands: only the operator reads it, as only the operator writes rules.
-    if (url.pathname !== "/v1/permissions/rules" && !brokerAttributionRequiresOperator(request.transportContext)) {
+    // The rule view and the mode hold no commands; they stay readable locally.
+    if (url.pathname !== "/v1/permissions/rules" && url.pathname !== "/v1/permissions/mode" && !brokerAttributionRequiresOperator(request.transportContext)) {
       json(response, 403, { error: "operator_attribution_required" }); return;
     }
     const files = deps.permissionFiles ?? { policyPath: continuationPolicyPath(), auditPath: continuationAuditPath() };
@@ -938,6 +1214,17 @@ export function createBrokerHttpRouter(
         json(response, 200, appendPermissionRule({
           list: body.list as PermissionList, rule: body.rule as string, ...(body.project !== undefined ? { project: body.project as string } : {}),
         }, files.policyPath, files.auditPath));
+        return;
+      }
+      if (method === "GET" && url.pathname === "/v1/permissions/mode") {
+        json(response, 200, readPermissionMode(files.policyPath));
+        return;
+      }
+      if (method === "POST" && url.pathname === "/v1/permissions/mode") {
+        // Turbo answers for the operator everywhere no rule covers: only the operator sets it.
+        if (!brokerAttributionRequiresOperator(request.transportContext)) { json(response, 403, { error: "operator_attribution_required" }); return; }
+        const body = await readRequestBody<{ mode?: unknown }>(request, { maxBytes: 1024 });
+        json(response, 200, setPermissionMode({ mode: body?.mode }, files.policyPath, files.auditPath));
         return;
       }
       json(response, 405, { error: "method_not_allowed" });
@@ -1133,7 +1420,8 @@ export function createBrokerHttpRouter(
     }
     try { json(response, 200, await deps.meshPing(input.target.trim())); }
     catch (error) { json(response, error instanceof MeshPingError ? error.status : 502,
-      { error: error instanceof MeshPingError ? error.code : "mesh_ping_failed" }); }
+      { error: error instanceof MeshPingError ? error.code : "mesh_ping_failed",
+        ...(error instanceof MeshPingError && error.detail ? { detail: error.detail } : {}) }); }
     return;
   }
   if ((method === "GET" && url.pathname === "/v1/mesh/bridge")
@@ -1199,6 +1487,7 @@ export function createBrokerHttpRouter(
   if (await handleShowRoute(request, response, url, deps.shows ?? { snapshot: () => ({ agents: {}, endpoints: {} }) })) return;
   if (await handlePostRoute(request, response, url, deps.posts ?? { snapshot: () => ({ agents: {}, endpoints: {} }) })) return;
   if (await handleRoutineRoute(request, response, url, deps.routines ?? {})) return;
+  if (await handleTrackerRoute(request, response, url, deps.trackers ?? {})) return;
   if (await handleDeskRoute(request, response, url, deps.desk ?? {})) return;
   if (await handleWorkspaceSuggestionRoute(request, response, url, deps.workspaceSuggestions ?? {})) return;
   if (await handleWorktreeRetirementRoute(request, response, url, deps.worktreeRetirement ?? {})) return;
@@ -1368,8 +1657,33 @@ export function createBrokerHttpRouter(
         return;
       }
       const number = (name: string) => { const raw = url.searchParams.get(name); return raw === null || !/^\d+$/.test(raw) ? undefined : Number(raw); };
+      const resolveBoardActors = async (connectionId: string, payload: { messages?: import("@openscout/protocol").VercelBoardMirroredMessage[]; handoffs?: import("@openscout/protocol").VercelBoardHandoff[] }) => {
+        const snapshot = currentAttributionSnapshot();
+        const peekEndpoints = runtime.peek?.()?.endpoints ?? snapshot.endpoints;
+        const conn = (await board.status(connectionId).catch(() => []))[0];
+        const catalog = buildActorIdentityCatalog({
+          agents: snapshot.agents,
+          endpoints: peekEndpoints,
+          nodes: snapshot.nodes,
+          rosterTags: agentRosterService?.tags(),
+          localNodeId: nodeId,
+          operatorId: "operator",
+        });
+        return resolveVercelBoardActors(
+          payload,
+          {
+            operatorPrincipal: conn?.principal ?? "",
+            custodianProfile: conn?.profile ?? "scout",
+            operatorId: "operator",
+          },
+          catalog,
+        );
+      };
       if (method === "GET" && url.pathname === "/v1/integrations/vercel-board/messages") {
-        json(response, 200, await board.messages({ connectionId: url.searchParams.get("connection") ?? "", channel: url.searchParams.get("channel") ?? "", limit: number("limit"), board: url.searchParams.get("board") ?? undefined }));
+        const connectionId = url.searchParams.get("connection") ?? "";
+        const result = await board.messages({ connectionId, channel: url.searchParams.get("channel") ?? "", limit: number("limit"), board: url.searchParams.get("board") ?? undefined });
+        const resolvedActors = await resolveBoardActors(result.connectionId, { messages: result.messages });
+        json(response, 200, { ...result, resolvedActors });
         return;
       }
       if (method === "GET" && url.pathname === "/v1/integrations/vercel-board/boards") {
@@ -1379,7 +1693,10 @@ export function createBrokerHttpRouter(
       if (method === "GET" && url.pathname === "/v1/integrations/vercel-board/handoffs") {
         const context = request.transportContext;
         const includeScoutResult = Boolean(context && context.transport !== "remote" && !context.peer && !context.guest && !forwardedNodeId);
-        json(response, 200, await board.handoffs({ connectionId: url.searchParams.get("connection") ?? "", taskId: url.searchParams.get("task") ?? undefined, since: number("since"), limit: number("limit"), includeScoutResult }));
+        const connectionId = url.searchParams.get("connection") ?? "";
+        const result = await board.handoffs({ connectionId, taskId: url.searchParams.get("task") ?? undefined, since: number("since"), limit: number("limit"), includeScoutResult });
+        const resolvedActors = await resolveBoardActors(result.connectionId, { handoffs: result.handoffs });
+        json(response, 200, { ...result, resolvedActors });
         return;
       }
       if (method !== "POST") { notFound(response); return; }
@@ -1388,6 +1705,7 @@ export function createBrokerHttpRouter(
       if (forwardedNodeId) { json(response, 403, { error: "vercel_board_local_only" }); return; }
       const input = await readRequestBody<Record<string, any>>(request, { maxBytes: 256 * 1024 });
       if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/connect") { json(response, 200, await board.connect(input as any)); return; }
+      if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/follow") { json(response, 200, await board.followChannel(input as any)); return; }
       if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/claim") { json(response, 200, await board.claim(input as any)); return; }
       if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/dispatcher") { json(response, 200, await board.setDispatch(input as any)); return; }
       if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/dispatcher/run") { json(response, 200, await board.runDispatcher(input as any)); return; }
@@ -1943,7 +2261,16 @@ export function createBrokerHttpRouter(
       trustPersistenceUnavailable(response);
       return;
     }
-    json(response, 200, { peers: meshTrust.peers.listTrustedPeers() });
+    // Scout 0.7.2: say per peer whether its ML-DSA-65 key is on file, and
+    // which peers were refused for being classical-only, with the upgrade.
+    const postQuantum = postQuantumStatusWithPairing();
+    json(response, 200, {
+      peers: meshTrust.peers.listTrustedPeers().map((peer) => ({
+        ...peer,
+        postQuantum: Boolean(trustedPeerPqSigningKey(peer.metadata)),
+      })),
+      postQuantum,
+    });
     return;
   }
 
@@ -2019,6 +2346,7 @@ export function createBrokerHttpRouter(
         nodeId?: string;
         grantedVia?: string;
         tlsSpkiFingerprint?: string;
+        pqSigningPublicKey?: string;
       }>(request);
       if (body.tier !== "observe" && body.tier !== "control") {
         badRequest(response, "tier must be observe or control");
@@ -2053,6 +2381,11 @@ export function createBrokerHttpRouter(
           badRequest(response, "tlsSpkiFingerprint must be 64 lowercase hex chars when provided");
           return;
         }
+        const pqKey = body.pqSigningPublicKey?.trim();
+        if (pqKey && Buffer.from(pqKey, "base64").length !== 1952 /* ML-DSA-65 public key */) {
+          badRequest(response, "pqSigningPublicKey must be a base64 ML-DSA-65 public key");
+          return;
+        }
         const peer: TrustedPeerRecord = {
           keyId,
           publicKey: body.publicKey,
@@ -2063,6 +2396,7 @@ export function createBrokerHttpRouter(
           grantedVia,
           grantedAt: Date.now(),
           ...(tlsPin ? { tlsSpkiFingerprint: tlsPin } : {}),
+          ...(pqKey ? { metadata: { [TRUSTED_PEER_PQ_KEY_METADATA]: pqKey } } : {}),
         };
         meshTrust.peers.upsertTrustedPeer(peer);
         json(response, 200, { peer });
@@ -2614,9 +2948,22 @@ export function createBrokerHttpRouter(
         json(response, 200, await work.claim({ ...body, actorId: attribution.actorId }));
         return;
       }
+      if (method === "POST" && url.pathname === "/v1/work/update") {
+        const body = await readRequestBody<WorkUpdateRequest>(request, { maxBytes: 64 * 1024 });
+        const snapshot = currentAttributionSnapshot();
+        const parent = brokerAttributionFromMetadata(snapshot.collaborationRecords?.[body.workId]?.metadata);
+        const attribution = brokerAttributionFor({ claimedActorId: body.actorId ?? "operator", context: request.transportContext,
+          personActorIds: brokerPersonActorIds(snapshot), parent });
+        json(response, 200, await work.update({ ...body, actorId: attribution.actorId, attribution }, { requestReceipts }));
+        return;
+      }
     } catch (error) {
       if (error instanceof WorkClaimConflictError) json(response, error.status, error.conflict);
+      else if (error instanceof WorkUpdateConflictError) json(response, error.status, error.conflict);
       else if (error instanceof WorkLifecycleError) json(response, error.status, { error: error.message });
+      else if (error instanceof Error && error.message === "request id already assigned to different content") {
+        json(response, 409, { error: error.message, code: "request_id_conflict" });
+      }
       else badRequest(response, error);
       return;
     }
@@ -2643,6 +2990,146 @@ export function createBrokerHttpRouter(
       limit: parseLimit(url),
       recordId: url.searchParams.get("recordId") ?? undefined,
     }));
+    return;
+  }
+
+  // ── Scoped Eve roles & materialized views (local-only in v1) ──
+  const isStrictLocalRoleRequest =
+    request.transportContext?.transport !== "remote" &&
+    !request.transportContext?.guest &&
+    !request.transportContext?.peer &&
+    !request.transportContext?.scoped &&
+    !request.headers?.["x-openscout-forwarded-node-id"];
+
+  if (method === "GET" && url.pathname === "/v1/scopes/match") {
+    if (!isStrictLocalRoleRequest) {
+      json(response, 403, { error: "forbidden" });
+      return;
+    }
+    const result = await roleStageRoutes.matchScopeQuery(url);
+    json(response, result.status, result.body);
+    return;
+  }
+
+  const roleStageMatch = method === "GET"
+    ? url.pathname.match(/^\/v1\/roles\/([^/]+)\/stage$/)
+    : null;
+  if (roleStageMatch) {
+    if (!isStrictLocalRoleRequest) {
+      json(response, 403, { error: "forbidden" });
+      return;
+    }
+    const slug = decodeURIComponent(roleStageMatch[1]!);
+    const result = await roleStageRoutes.getRoleStage(slug, url);
+    json(response, result.status, result.body);
+    return;
+  }
+
+  const roleMaterializeMatch = method === "POST"
+    ? url.pathname.match(/^\/v1\/roles\/([^/]+)\/materialize$/)
+    : null;
+  if (roleMaterializeMatch) {
+    if (!isStrictLocalRoleRequest || request.headers?.origin) {
+      json(response, 403, { error: "forbidden" });
+      return;
+    }
+    const slug = decodeURIComponent(roleMaterializeMatch[1]!);
+    const body = await readRequestBody<{ force?: boolean; workspaceId?: string; viewerId?: string; cwd?: string }>(request).catch(() => ({}));
+    const result = await roleStageRoutes.materializeRole(slug, body);
+    json(response, result.status, result.body);
+    return;
+  }
+
+  const roleSeenMatch = method === "POST"
+    ? url.pathname.match(/^\/v1\/roles\/([^/]+)\/seen$/)
+    : null;
+  if (roleSeenMatch) {
+    if (!isStrictLocalRoleRequest || request.headers?.origin) {
+      json(response, 403, { error: "forbidden" });
+      return;
+    }
+    const slug = decodeURIComponent(roleSeenMatch[1]!);
+    const body = await readRequestBody<{
+      workspaceId?: string;
+      viewerId?: string;
+      generation?: number;
+      seenItems?: Record<string, { kind: string; fingerprint: string }>;
+    }>(request).catch(() => ({}));
+    const result = await roleStageRoutes.markRoleSeen(slug, body);
+    json(response, result.status, result.body);
+    return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/roles/definitions") {
+    if (!isStrictLocalRoleRequest) {
+      json(response, 403, { error: "forbidden" });
+      return;
+    }
+    const result = await roleStageRoutes.listRoleDefinitions(url);
+    json(response, result.status, result.body);
+    return;
+  }
+
+  const roleMemoryMatch = method === "POST"
+    ? url.pathname.match(/^\/v1\/roles\/([^/]+)\/memory$/)
+    : null;
+  if (roleMemoryMatch) {
+    if (!isStrictLocalRoleRequest || request.headers?.origin) {
+      json(response, 403, { error: "forbidden" });
+      return;
+    }
+    const slug = decodeURIComponent(roleMemoryMatch[1]!);
+    const body = await readRequestBody<{
+      action?: "put" | "pin" | "unpin" | "supersede" | "forget";
+      workspaceId?: string;
+      id?: string;
+      title?: string;
+      body?: string;
+      scope?: string;
+      facets?: string[];
+      tags?: string[];
+      pinned?: boolean;
+      trust?: "explicit" | "receipt" | "inferred";
+    }>(request).catch(() => ({}));
+    const result = await roleStageRoutes.mutateRoleMemory(slug, body);
+    json(response, result.status, result.body);
+    return;
+  }
+
+  const roleWakeMatch = method === "GET"
+    ? url.pathname.match(/^\/v1\/roles\/([^/]+)\/wake$/)
+    : null;
+  if (roleWakeMatch) {
+    if (!isStrictLocalRoleRequest) {
+      json(response, 403, { error: "forbidden" });
+      return;
+    }
+    const slug = decodeURIComponent(roleWakeMatch[1]!);
+    const result = await roleStageRoutes.wakeRole(slug, url);
+    json(response, result.status, result.body);
+    return;
+  }
+
+  const rolePublishMatch = method === "POST"
+    ? url.pathname.match(/^\/v1\/roles\/([^/]+)\/publish$/)
+    : null;
+  if (rolePublishMatch) {
+    if (!isStrictLocalRoleRequest || request.headers?.origin) {
+      json(response, 403, { error: "forbidden" });
+      return;
+    }
+    const slug = decodeURIComponent(rolePublishMatch[1]!);
+    const body = await readRequestBody<{
+      workspaceId?: string;
+      cwd?: string;
+      payload?: Record<string, unknown>;
+      workingState?: Record<string, unknown>;
+      cluesForNextWake?: string[];
+      citedRefs?: Array<{ kind: string; id: string; fingerprint: string }>;
+      mode?: "agent" | "hybrid" | "script";
+    }>(request).catch(() => ({}));
+    const result = await roleStageRoutes.publishRole(slug, body);
+    json(response, result.status, result.body);
     return;
   }
 

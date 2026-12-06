@@ -82,17 +82,12 @@ person whose machine it is.
 - Do not create or comment on GitHub issues unless the operator explicitly
   asks. Report internal failures in the handoff or through private Scout
   feedback when authorized. Public issues are not an agent work queue.
-- Follow [branches and promotion](CONTRIBUTING.md#branches-and-promotion).
-  Start topic worktrees from fork `origin/main` and open pull requests against
-  `arach/scout:main` with `gh pr create --repo arach/scout --base main`. A
-  plain `gh pr create` in a fork checkout targets the parent repository,
-  `openscout-app/scout`, unless `gh repo set-default arach/scout` has been run
-  in that clone. Drafts, reviews and fixes stay on the fork. When a fork
-  pull request merges, promote it the same day with a pull request from
-  `arach:main` into `openscout-app/scout:main`, then fast-forward fork `main`.
-  Never push topic branches or open topic pull requests on
-  `openscout-app/scout`. Historical integration branches are not PR or
-  release bases.
+- Follow [branches](CONTRIBUTING.md#branches). Maintainer work happens
+  directly on `openscout-app/scout`: start each topic worktree from its
+  `main`, push the topic branch there, and open the pull request with
+  `gh pr create --repo openscout-app/scout --base main`. There is no
+  maintainer fork and no promotion step. Historical integration branches are
+  not PR or release bases.
 - Commit subjects are plain sentences: `Fix session route resolution`,
   `Clarify runtime ownership`.
 - Do not add AI co-author trailers or "Generated with" lines.

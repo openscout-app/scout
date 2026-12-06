@@ -1,0 +1,7 @@
+{
+  "path": "packages/runtime/src/trace-rotation/rotator.ts",
+  "symbol": "node:child_process",
+  "category": "probe-exec",
+  "reason": "async execFile lsof probe to ensure open harness trace files are never evicted",
+  "owner": "runtime"
+}
