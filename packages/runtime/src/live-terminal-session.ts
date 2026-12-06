@@ -1,4 +1,4 @@
-import { isRexSurface, rexHarnessPresent, type RexSurface } from "./rex-terminal.js";
+import { isRexSurface, resolveRexBlockSurface, rexHarnessPresent, type RexSurface } from "./rex-terminal.js";
 import { writeFile } from "node:fs/promises";
 import { basename } from "node:path";
 
@@ -23,8 +23,9 @@ export type LiveTerminalHarness = (typeof LIVE_TERMINAL_HARNESSES)[number];
 
 type DetectedTerminalSurface =
   | { backend: "tmux"; pane: string; session: string }
-  | { backend: "ghostty"; terminalId: string };
-export type LiveTerminalSurface = DetectedTerminalSurface | RexSurface;
+  | { backend: "ghostty"; terminalId: string }
+  | RexSurface;
+export type LiveTerminalSurface = DetectedTerminalSurface;
 
 type HarnessProcess = {
   harness: LiveTerminalHarness;
@@ -186,6 +187,19 @@ export async function detectCurrentLiveTerminalSession(input: {
     return { ok: true, session: { ...base, surface: { backend: "tmux", pane: tmuxPane, session: pane.session } } };
   }
 
+  const rexBlock = env.REX_BLOCK?.trim();
+  if (env.TERM_PROGRAM?.trim().toLowerCase() === "rex" && rexBlock) {
+    const surface = await resolveRexBlockSurface(rexBlock).catch(() => null);
+    if (!surface || !(await rexHarnessPresent(surface, harness.pid, harness.harness).catch(() => false))) {
+      return {
+        ok: false,
+        reason: "surface_unreadable",
+        detail: `Rex block ${rexBlock} could not be matched to ${harness.harness} (pid ${harness.pid}, ${tty}).`,
+      };
+    }
+    return { ok: true, session: { ...base, surface } };
+  }
+
   if (env.TERM_PROGRAM?.trim().toLowerCase() === "ghostty" && process.platform === "darwin") {
     const terminalId = await findGhosttyTerminalForTty(tty);
     if (!terminalId) {
@@ -202,7 +216,7 @@ export async function detectCurrentLiveTerminalSession(input: {
     ok: false,
     reason: "no_surface",
     detail: `${harness.harness} is running in ${env.TERM_PROGRAM?.trim() || "a terminal"} outside tmux, `
-      + "and Scout can only deliver into tmux panes and Ghostty terminals.",
+      + "and Scout can only deliver into tmux panes, Rex blocks, and Ghostty terminals.",
   };
 }
 

@@ -25,6 +25,7 @@ import { execSystemFile } from "../system-probes/exec.js";
 export type ProcessHostLocation =
   | { host: "herdr"; session: string; paneId: string }
   | { host: "orca"; terminalHandle: string; paneKey: string | null; worktreeId: string | null }
+  | { host: "rex"; blockId: string; sessionId: string | null }
   | { host: "tmux"; pane: string }
   | { host: "t3"; threadId: string };
 
@@ -36,6 +37,8 @@ const HOST_VARIABLES = [
   "ORCA_TERMINAL_HANDLE",
   "ORCA_PANE_KEY",
   "ORCA_WORKTREE_ID",
+  "REX_BLOCK",
+  "REX_SESSION",
   "TMUX",
   "TMUX_PANE",
   "T3CODE_THREAD_ID",
@@ -81,6 +84,9 @@ export function processHostLocations(env: ProcessHostEnv): ProcessHostLocation[]
   if (env.HERDR_SESSION && env.HERDR_PANE_ID) {
     locations.push({ host: "herdr", session: env.HERDR_SESSION, paneId: env.HERDR_PANE_ID });
   }
+  if (env.REX_BLOCK) {
+    locations.push({ host: "rex", blockId: env.REX_BLOCK, sessionId: env.REX_SESSION ?? null });
+  }
   if (env.TMUX && env.TMUX_PANE) {
     locations.push({ host: "tmux", pane: env.TMUX_PANE });
   }
@@ -93,6 +99,7 @@ export function processHostLocations(env: ProcessHostEnv): ProcessHostLocation[]
 const TERM_PROGRAM_HOSTS: Record<string, Exclude<ProcessHostLocation["host"], "t3">> = {
   herdr: "herdr",
   orca: "orca",
+  rex: "rex",
   tmux: "tmux",
 };
 
