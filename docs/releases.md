@@ -145,6 +145,34 @@ node scripts/release-notes.mjs <version>
 `scripts/release-notes.test.mjs` fails when a section from 0.5.1 on has no
 headline bullet.
 
+## 0.7.3 desktop launch, core help, and Turbo mode
+
+Scout 0.7.3 focuses default `scout --help` on the core workflow verbs, opens
+Scout Desktop directly from `scout app` and `scout desktop`, and adds runtime
+operator permission-mode routes with full Turbo auto-approval behavior. Install
+with `bun add -g @openscout/scout`.
+
+### What's changed
+
+* Open Scout Desktop directly from scout app and scout desktop
+* Group default scout --help into Core, Inspect, and Manage sections
+* Add operator permission-mode runtime routes and update Turbo mode matching
+
+### CLI and desktop
+
+- Bare `scout app`, `scout desktop`, and `open` now launch or focus Scout
+  Desktop directly without restarting `scoutd` or printing a noisy deprecation
+  warning on `scout app`.
+- Default `scout --help` leads with `ask`, `reply`, `wait`, `latest`, and
+  `scout -p`, moving less-common diagnostic verbs into `scout help --detail`.
+
+### Runtime permission policy
+
+- Added runtime routes for reading and updating the global operator permission
+  mode (`auto` / `ask`).
+- Updated Turbo (`auto`) mode to allow actions by default unless matched by an
+  explicit disallow rule.
+
 ## 0.7.2 post-quantum and crisp CLI
 
 Scout 0.7.2 makes hybrid post-quantum encryption the default on every channel,
