@@ -1,10 +1,9 @@
 /**
  * What a bare `scout` (no command) does.
  *
- * In an interactive terminal it opens the TUI, when one is available on this
- * machine without a download. Everywhere else (pipes, `--json`, CI, or
- * `SCOUT_NO_TUI=1`) it prints help, as before. A bare `scout` never downloads
- * the TUI: when it is missing, help ends with the install hint instead.
+ * In an interactive terminal it opens the guide (`guide.ts`): ask what Scout
+ * does, how to start, or what is broken. Everywhere else (pipes, `--json`, CI,
+ * or `SCOUT_NO_GUIDE=1`) it prints help, as before.
  */
 
 export type BareScoutInput = {
@@ -12,11 +11,9 @@ export type BareScoutInput = {
   stdoutIsTty: boolean;
   outputMode: string;
   env: NodeJS.ProcessEnv;
-  /** False when `scout tui` would have to download first. */
-  tuiAvailable: () => boolean;
 };
 
-export type BareScoutAction = "tui" | "help" | "help-with-tui-hint";
+export type BareScoutAction = "guide" | "help";
 
 function envFlag(value: string | undefined): boolean {
   const normalized = value?.trim().toLowerCase();
@@ -26,7 +23,7 @@ function envFlag(value: string | undefined): boolean {
 export function bareScoutAction(input: BareScoutInput): BareScoutAction {
   if (!input.stdinIsTty || !input.stdoutIsTty) return "help";
   if (input.outputMode === "json") return "help";
-  if (envFlag(input.env.CI) || envFlag(input.env.SCOUT_NO_TUI)) return "help";
+  if (envFlag(input.env.CI) || envFlag(input.env.SCOUT_NO_GUIDE)) return "help";
   if (input.env.TERM === "dumb") return "help";
-  return input.tuiAvailable() ? "tui" : "help-with-tui-hint";
+  return "guide";
 }
