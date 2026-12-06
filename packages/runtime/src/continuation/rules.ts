@@ -118,6 +118,26 @@ export const DEFAULT_PERMISSION_RULES: Readonly<PermissionRuleSet> = Object.free
   ],
 });
 
+/**
+ * Hosted CI triggers. They spend the operator's Actions minutes, so they ask
+ * in every mode, Turbo included, whatever the operator's own ask list says.
+ */
+export const HOSTED_CI_ASK_RULES: readonly string[] = Object.freeze([
+  "Bash(gh workflow run:*)",
+  "Bash(gh run rerun:*)",
+]);
+
+/**
+ * The scopes Turbo (`defaultMode: "auto"`) reads: allow everything except
+ * disallows. Every deny stays. Asks the operator wrote stay. The built-in
+ * asks give way, except the hosted CI triggers, which always ask.
+ */
+export function turboPermissionScopes(scopes: readonly PermissionRuleScope[]): PermissionRuleScope[] {
+  const kept = scopes.map((scope) => scope.builtin.ask ? { ...scope, rules: { ...scope.rules, ask: [] } } : scope);
+  kept.push({ scope: "turbo", rules: { allow: [], ask: [...HOSTED_CI_ASK_RULES], deny: [] }, builtin: { ask: true } });
+  return kept;
+}
+
 const RULE = /^([A-Za-z][\w-]*(?:__\*)?)(?:\(([^\n]*)\))?$/;
 const MAX_RULE_CHARS = 500;
 const MAX_RULES_PER_LIST = 500;
