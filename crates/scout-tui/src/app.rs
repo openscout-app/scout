@@ -444,6 +444,8 @@ pub struct App {
     /// The body of the ask the worker is posting right now, if any.
     ask_in_flight: Option<String>,
     pub help: bool,
+    /// The start screen is up; any way in drops it.
+    pub arrival: bool,
     pub events: VecDeque<Row>,
     seen: HashMap<String, ()>,
     pub error: Option<String>,
@@ -543,6 +545,7 @@ impl App {
             ask_request: None,
             ask_in_flight: None,
             help: false,
+            arrival: false,
             filtering: false,
             fleet_view: false,
             calm_detail: false,
@@ -873,7 +876,7 @@ impl App {
         }
     }
 
-    fn select_session(&mut self, session_id: &str) {
+    pub fn select_session(&mut self, session_id: &str) {
         let agents = self.agents();
         if let Some(index) = agents.iter().position(|agent| agent.id == session_id) {
             self.cursor = index;

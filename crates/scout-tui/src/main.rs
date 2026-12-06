@@ -6,6 +6,7 @@
 
 mod ambient;
 mod app;
+mod arrival;
 mod ask;
 mod calm;
 mod classify;
@@ -222,6 +223,10 @@ fn handle_key(app: &mut App, key: KeyEvent, terminal_width: u16) -> bool {
         return false;
     }
 
+    if app.arrival && app.calm() && !app.help {
+        return handle_arrival_key(app, key);
+    }
+
     if app.help {
         match key.code {
             KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Esc | KeyCode::Enter => {
@@ -405,6 +410,38 @@ fn handle_key(app: &mut App, key: KeyEvent, terminal_width: u16) -> bool {
     false
 }
 
+/// The start screen: q leaves, ⏎ opens the first thing that matters, a asks it,
+/// ? shows the keys, and anything else goes in to the session list.
+fn handle_arrival_key(app: &mut App, key: KeyEvent) -> bool {
+    if key.code == KeyCode::Char('q') && key.modifiers.is_empty() {
+        return true;
+    }
+    if key.code == KeyCode::Char('?') {
+        app.help = true;
+        return false;
+    }
+    app.arrival = false;
+    let first = crate::arrival::brief(&app.agents()).into_iter().next();
+    if let Some(a) = &first {
+        app.select_session(&a.id);
+    }
+    match key.code {
+        KeyCode::Enter if first.is_some() => {
+            let request = first.as_ref().is_some_and(|a| a.needs);
+            if request {
+                app.begin_compose();
+            } else {
+                app.calm_detail = true;
+                app.detail_scroll = 0;
+            }
+        }
+        KeyCode::Char('a') | KeyCode::Tab if first.is_some() => app.begin_compose(),
+        KeyCode::Char('/') => app.filtering = true,
+        _ => {}
+    }
+    false
+}
+
 /// The calm list's keys. None lets the key fall through to the legacy takes
 /// (1–7 switch views). q quits (handled before this); Esc backs out one level.
 fn handle_calm_key(app: &mut App, code: KeyCode) -> Option<()> {
@@ -563,6 +600,8 @@ fn main() -> io::Result<()> {
     let (ask_tx, ask_rx) = spawn_asker();
     let mut sent_cwds: Vec<String> = Vec::new();
     let mut app = App::new(args.take);
+    // Opening on the calm home starts at the start screen.
+    app.arrival = args.take == Take::Now && !args.probe;
     app.ambient = args.ambient;
     let mut ambient_clock = ambient::Clock::new(Instant::now());
     let mut focused = true;
@@ -722,6 +761,37 @@ mod tests {
                 raw: None,
             });
         }
+    }
+
+    #[test]
+    fn the_start_screen_goes_in_or_lets_you_leave() {
+        let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
+        let mut app = App::new(Take::Now);
+        add_agents(&mut app, 3);
+        app.arrival = true;
+        assert!(!handle_key(&mut app, key(KeyCode::Char('?')), 80));
+        assert!(
+            app.arrival && app.help,
+            "? shows the keys over the start screen"
+        );
+        assert!(!handle_key(&mut app, key(KeyCode::Esc), 80));
+        assert!(app.arrival && !app.help);
+        assert!(!handle_key(&mut app, key(KeyCode::Char('s')), 80));
+        assert!(
+            !app.arrival && !app.calm_detail,
+            "s goes to the session list"
+        );
+
+        app.arrival = true;
+        assert!(!handle_key(&mut app, key(KeyCode::Enter), 80));
+        assert!(!app.arrival);
+        assert!(app.selected_agent().is_some());
+
+        app.arrival = true;
+        assert!(
+            handle_key(&mut app, key(KeyCode::Char('q')), 80),
+            "q leaves from the start screen"
+        );
     }
 
     #[test]

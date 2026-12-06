@@ -254,7 +254,12 @@ pub fn draw_calm(frame: &mut Frame, app: &mut App, area: Rect) {
     };
     let mut footer = Line::from(
         keys.iter()
-            .flat_map(|(k, what)| [span(format!("{k} "), SMOKE), span(format!("{what}   "), ASH)])
+            .flat_map(|(k, what)| {
+                [
+                    span(format!("{k} "), SMOKE),
+                    span(format!("{what}   "), ASH),
+                ]
+            })
             .collect::<Vec<_>>(),
     );
     crate::draw::fit_line(&mut footer, f.width);
@@ -315,7 +320,11 @@ fn row(app: &App, a: &Agent, chosen: bool, f: &Frame0, title_w: usize) -> Line<'
         {
             // The harness reads; the short id stays a hairline.
             let (name, id) = who.split_once(" · ").unwrap_or((who.as_str(), ""));
-            let id = if id.is_empty() { String::new() } else { format!(" · {id}") };
+            let id = if id.is_empty() {
+                String::new()
+            } else {
+                format!(" · {id}")
+            };
             let pad = who_w.saturating_sub(name.width() + id.width());
             vec![
                 span(name.to_string(), if chosen { BONE } else { SMOKE }),
@@ -586,7 +595,12 @@ fn draw_composer(
     let (mark, text, color, key) = if app.composing {
         (EMBER, app.draft.clone(), BONE, "")
     } else if let Some(notice) = &app.composer_notice {
-        (EMBER, notice.clone(), if app.composer_ok { EMBER } else { ASH }, "")
+        (
+            EMBER,
+            notice.clone(),
+            if app.composer_ok { EMBER } else { ASH },
+            "",
+        )
     } else if !app.draft.is_empty() {
         (EMBER, format!("{}   draft kept", app.draft), ASH, "a")
     } else if conn == Conn::Down {
@@ -600,9 +614,17 @@ fn draw_composer(
     } else {
         (HAIR, "Select a session to ask it".to_string(), HAIR, "")
     };
-    let hint = if app.composing { "⏎ send · Esc keeps draft" } else { key };
+    let hint = if app.composing {
+        "⏎ send · Esc keeps draft"
+    } else {
+        key
+    };
     let room = inner.saturating_sub(4 + hint.width() + 2);
-    let mut spans = vec![span("│ ", edge), span("› ", mark), span(truncate(&text, room), color)];
+    let mut spans = vec![
+        span("│ ", edge),
+        span("› ", mark),
+        span(truncate(&text, room), color),
+    ];
     if app.composing {
         spans.push(span(if cursor_on { "█" } else { " " }, EMBER));
     }
@@ -637,6 +659,10 @@ pub const KEYS: &[(&str, &str)] = &[
     ("q  ⌃c", "quit"),
 ];
 
+pub fn draw_keys_overlay(frame: &mut Frame, area: Rect) {
+    draw_keys(frame, area);
+}
+
 fn draw_keys(frame: &mut Frame, area: Rect) {
     let key_w = KEYS.iter().map(|(k, _)| k.width()).max().unwrap_or(0) + 3;
     let w = (key_w + KEYS.iter().map(|(_, v)| v.width()).max().unwrap_or(0) + 6).max(44) as u16;
@@ -670,7 +696,10 @@ fn draw_keys(frame: &mut Frame, area: Rect) {
         ]));
     }
     lines.push(boxed(vec![]));
-    lines.push(boxed(vec![span("All commands: scout help, in your shell", HAIR)]));
+    lines.push(boxed(vec![span(
+        "All commands: scout help, in your shell",
+        HAIR,
+    )]));
     lines.push(Line::from(span(format!("╰{}╯", "─".repeat(inner)), HAIR)));
     frame.render_widget(
         Paragraph::new(lines).style(Style::default().bg(GROUND)),
@@ -897,7 +926,10 @@ mod tests {
         said(&mut app, 1, now_ms(), "a", "assistant", "Done.");
         let text = render(&mut app, 100, 30);
         assert!(text.contains("› Ask grok"), "{text}");
-        assert!(text.contains("Requests 0  nothing is waiting on you"), "{text}");
+        assert!(
+            text.contains("Requests 0  nothing is waiting on you"),
+            "{text}"
+        );
     }
 
     #[test]
