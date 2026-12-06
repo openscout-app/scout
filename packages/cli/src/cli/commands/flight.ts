@@ -4,8 +4,10 @@ import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import {
   cancelScoutFlight,
+  isScoutFlightWaitTimeoutError,
   loadScoutFlight,
   resolveScoutBrokerUrl,
+  ScoutFlightWaitError,
   waitForScoutFlight,
   type ScoutFlightRecord,
 } from "../../lib/core/broker/service.ts";
@@ -187,7 +189,14 @@ export async function runFlightCommand(
       onUpdate: (_flight, detail) => context.stderr(detail),
     });
   } catch (error) {
-    flight = await loadScoutFlight(brokerUrl, options.flightId);
+    if (error instanceof ScoutFlightWaitError && error.flight) {
+      flight = error.flight;
+    } else {
+      const lookupId = error instanceof ScoutFlightWaitError
+        ? (error.invocationId ?? error.flightId ?? options.flightId)
+        : options.flightId;
+      flight = await loadScoutFlight(brokerUrl, lookupId);
+    }
     if (isFlightWaitTimeout(error)) {
       timedOut = true;
     } else if (!flight || !isTerminalFlightState(flight.state)) {
@@ -385,7 +394,7 @@ function parseFlightTimeout(value: string): number {
 }
 
 function isFlightWaitTimeout(error: unknown): boolean {
-  return error instanceof Error && error.message.includes("Timed out waiting for flight");
+  return isScoutFlightWaitTimeoutError(error);
 }
 
 function isTerminalFlightState(state: string | null | undefined): boolean {

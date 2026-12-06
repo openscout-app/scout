@@ -47,7 +47,7 @@ const READ_TIMEOUT_MS = 30_000;
 // `@vercel/board` retries a write on 429 and 503 with backoff, which can take
 // about 25 seconds. A write that runs past this reads as outcome unknown.
 const WRITE_TIMEOUT_MS = 45_000;
-const WRITES = new Set(["ensureChannel", "post", "createTask", "createBatch", "claim", "renew", "complete", "fail", "release", "labels"]);
+const WRITES = new Set(["ensureChannel", "post", "edit", "createTask", "createBatch", "claim", "renew", "complete", "fail", "release", "labels", "createSchema"]);
 
 /** Resolve only the worker shipped with this runtime, never a command from a caller. */
 export function resolveVercelBoardWorkerScript(): string {
@@ -401,6 +401,21 @@ export class VercelBoardWorkerTransport implements VercelBoardTransport {
   async postById(id: string): Promise<VercelBoardWireMessage | null> {
     const answer = record(await this.call("postById", { id }), "post");
     return answer.message ? parseVercelBoardMessage(answer.message) : null;
+  }
+
+  async edit(id: string, text: string, options?: { revision?: number }): Promise<{ ok: true }> {
+    await this.call("edit", { id, text, ...(Number.isInteger(options?.revision) ? { revision: options!.revision } : {}) });
+    return { ok: true };
+  }
+
+  async createSchema(input: { name: string; version: number; description?: string; schema: Record<string, unknown> }): Promise<{ schema: Record<string, unknown>; created: boolean }> {
+    const answer = record(await this.call("createSchema", { ...input }), "schema");
+    return { schema: (answer.schema && typeof answer.schema === "object" ? answer.schema : {}) as Record<string, unknown>, created: answer.created === true };
+  }
+
+  async schemas(): Promise<Array<Record<string, unknown>>> {
+    const answer = record(await this.call("schemas", {}), "schemas");
+    return Array.isArray(answer.schemas) ? answer.schemas as Array<Record<string, unknown>> : [];
   }
 
   async createTask(input: { channel: string; text: string; labels?: Record<string, string>; id: string; needs?: string[]; noSync?: boolean }) {

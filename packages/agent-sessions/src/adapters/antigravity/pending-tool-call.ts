@@ -10,9 +10,6 @@
  * The transcript is observed source material. Nothing here answers the prompt.
  */
 
-import { homedir } from "node:os";
-import { resolve } from "node:path";
-
 import { shapeAttentionContext, type AttentionContext } from "../../attention-context.js";
 import { redactSecrets } from "../../secret-redaction.js";
 
@@ -279,45 +276,14 @@ function isFeedbackArtifactCall(call: PlannerCall): boolean {
   return bool(metadata.RequestFeedback);
 }
 
-const PASSIVE_APPROVAL_MIN_WAIT_MS = 1_500;
-
-function isWithinAllowedRoots(targetPath: string, roots: string[]): boolean {
-  const home = homedir();
-  const expanded = targetPath.startsWith("~/") ? `${home}${targetPath.slice(1)}` : targetPath;
-  const resolved = resolve(expanded);
-  for (const root of roots) {
-    const cleanRoot = resolve(root);
-    if (resolved === cleanRoot || resolved.startsWith(`${cleanRoot}/`)) return true;
-  }
-  return false;
-}
-
-function isPassivePermissionGatedCall(call: PlannerCall, workspaceRoot?: string | null): boolean {
-  const normalized = call.tool.trim().toLowerCase();
-  if (normalized === "run_command" || normalized === "shell_exec") {
-    return bool(call.args.BypassSandbox) && !bool(call.args.IsDaemon);
-  }
-  if (normalized === "write_file" || normalized === "edit_file" || normalized === "read_file" || normalized === "view_file") {
-    const rawPath = text(call.args.Path) ?? text(call.args.TargetFile);
-    if (!rawPath || !workspaceRoot?.trim()) return false;
-    const home = homedir();
-    const allowedRoots = [
-      workspaceRoot.trim(),
-      resolve(home, ".gemini", "antigravity-cli", "brain"),
-      resolve(home, ".gemini", "antigravity", "brain"),
-      resolve(home, ".gemini", "antigravity-ide", "brain"),
-      "/tmp",
-      "/private/tmp",
-    ];
-    return !isWithinAllowedRoots(rawPath, allowedRoots);
-  }
-  return false;
-}
-
 /**
  * Inspect the bounded tail of an Antigravity `transcript.jsonl` for an open
- * user question, plan feedback gate, unsandboxed/out-of-workspace approval
- * prompt, or step halted in `WAITING` status.
+ * user question, plan feedback gate, hook-reported tool prompt, or step
+ * explicitly halted in `WAITING` status.
+ *
+ * Deliberately does NOT infer permission prompts from elapsed wall time on
+ * `BypassSandbox` or file calls: auto-approved or already-approved commands
+ * stay unresolved until they finish, so guessing produces false `ASKING` rows.
  */
 export function findAntigravityPendingToolCall(
   jsonl: string,
@@ -445,24 +411,6 @@ export function findAntigravityPendingToolCall(
       at: askCall.at,
       alsoPending: Math.max(0, remaining.length - askCallIndex - 1),
     };
-  }
-
-  if (options.sessionBusy === true) {
-    const now = options.now ?? Date.now();
-    const gatedIndex = remaining.findIndex((call) => (
-      isPassivePermissionGatedCall(call, options.workspaceRoot)
-      && (call.at === null || now - call.at >= PASSIVE_APPROVAL_MIN_WAIT_MS)
-    ));
-    if (gatedIndex >= 0) {
-      const gatedCall = remaining[gatedIndex]!;
-      return {
-        toolUseId: gatedCall.id,
-        tool: gatedCall.tool,
-        ...describeAntigravityToolCall(gatedCall.tool, gatedCall.args),
-        at: gatedCall.at,
-        alsoPending: Math.max(0, remaining.length - gatedIndex - 1),
-      };
-    }
   }
 
   // An artifact written with RequestFeedback=true at the end of a turn waits on the user's Proceed action.

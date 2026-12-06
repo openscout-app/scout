@@ -33,6 +33,8 @@ export const CONTROL_PROBE_PATH = "/v1/mesh/observers";
 /** Why a machine refused a read, from the reason its gate sent. Null when the answer names no cause we know. */
 export function diagnoseRefusal(http: ScoutMeshRefusal): ScoutMeshFix | null {
   const detail = http.detail ?? "";
+  const postQuantum = diagnosePostQuantumRefusal(detail);
+  if (postQuantum) return postQuantum;
   if (http.status === 404 || (http.status === 403 && /route is local-only/.test(detail))) {
     return { cause: "it runs an older Scout without this read", next: "update Scout there", fixOn: "that machine" };
   }
@@ -49,6 +51,30 @@ export function diagnoseRefusal(http: ScoutMeshRefusal): ScoutMeshFix | null {
     return { cause: "its clock and this one disagree", next: "correct the clock on both machines", fixOn: "that machine" };
   }
   if (http.status === 403 && /grant tier \w+ does not satisfy/.test(detail)) return controlGrantFix();
+  return null;
+}
+
+/**
+ * Scout 0.7.2 refuses classical-only peers. `peer_not_post_quantum` names the
+ * machine that must upgrade; `peer_pq_key_unknown` means the refusing machine
+ * has not yet read this machine's hybrid card.
+ */
+export function diagnosePostQuantumRefusal(text: string): ScoutMeshFix | null {
+  if (/peer_not_post_quantum/.test(text)) {
+    const version = /Scout (\S+) on /.exec(text)?.[1];
+    return {
+      cause: `it is not post-quantum${version ? ` (Scout ${version})` : ""}; Scout 0.7.2 or newer is required`,
+      next: "scout update",
+      fixOn: "that machine",
+    };
+  }
+  if (/peer_pq_key_unknown/.test(text)) {
+    return {
+      cause: "it has not read this machine's post-quantum key yet",
+      next: "scout mesh doctor",
+      fixOn: "that machine",
+    };
+  }
   return null;
 }
 

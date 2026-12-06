@@ -11,6 +11,7 @@ import {
   enrollViaSsh,
   formatSas,
   grantFromVerifiedCard,
+  nodeCardPostQuantumRefusal,
   verifySignedNodeCard,
   type EnrollmentSessionSummary,
   type SignedNodeCard,
@@ -175,10 +176,33 @@ export async function listMeshTrustedPeers(
   brokerUrl: string,
   fetchImpl: MeshTrustFetch = fetch,
 ): Promise<TrustedPeerRecord[]> {
+  return (await readMeshTrustedPeers(brokerUrl, fetchImpl)).peers;
+}
+
+/** The runtime's post-quantum posture, as `/v1/trust/peers` reports it (Scout 0.7.2+). */
+export type MeshPostQuantumStatus = {
+  strict: boolean;
+  minimumPeerVersion: string;
+  meshTlsGroups?: string;
+  classicalAllowedBy?: string;
+  refusals: Array<{ channel: string; peer: string; peerVersion: string | null; message: string; lastAt: number; count: number }>;
+};
+
+export type MeshTrustedPeerListing = {
+  peers: Array<TrustedPeerRecord & { postQuantum?: boolean }>;
+  /** Absent when the runtime predates Scout 0.7.2. */
+  postQuantum: MeshPostQuantumStatus | null;
+};
+
+export async function readMeshTrustedPeers(
+  brokerUrl: string,
+  fetchImpl: MeshTrustFetch = fetch,
+): Promise<MeshTrustedPeerListing> {
   const payload = await requestJson(fetchImpl, brokerUrlFor(brokerUrl, "/v1/trust/peers")) as {
-    peers: TrustedPeerRecord[];
+    peers: Array<TrustedPeerRecord & { postQuantum?: boolean }>;
+    postQuantum?: MeshPostQuantumStatus;
   };
-  return payload.peers;
+  return { peers: payload.peers, postQuantum: payload.postQuantum ?? null };
 }
 
 export async function revokeMeshTrustedPeer(
@@ -229,6 +253,10 @@ export async function installMeshGrantFromCard(
   fetchImpl: MeshTrustFetch = fetch,
   now: number = Date.now(),
 ): Promise<TrustedPeerRecord> {
+  const refusal = verifySignedNodeCard(card, now, { requirePostQuantum: false })
+    ? nodeCardPostQuantumRefusal(card)
+    : null;
+  if (refusal) throw refusal;
   if (!verifySignedNodeCard(card, now)) {
     throw new Error("node card failed verification; refusing to install grant");
   }
@@ -244,6 +272,7 @@ export async function installMeshGrantFromCard(
       tier: grant.tier,
       grantedVia: grant.grantedVia,
       ...(grant.tlsSpkiFingerprint ? { tlsSpkiFingerprint: grant.tlsSpkiFingerprint } : {}),
+      ...(card.pqSigning?.algorithm === "ml-dsa-65" ? { pqSigningPublicKey: card.pqSigning.publicKey } : {}),
     },
   }) as { peer: TrustedPeerRecord };
   return payload.peer;
@@ -338,6 +367,8 @@ export type MeshEnrollmentHandshake = {
     nodeId?: string;
     label: string;
     tlsSpkiFingerprint?: string;
+    /** The responder's ML-DSA-65 key from its verified card (Scout 0.7.2). */
+    pqSigningPublicKey?: string;
   };
   createdAt: number;
 };
@@ -426,6 +457,10 @@ export async function beginMeshEnrollment(input: {
     }
 
     const responderCard = begun.card;
+    const refusal = responderCard && verifySignedNodeCard(responderCard, Date.now(), { requirePostQuantum: false })
+      ? nodeCardPostQuantumRefusal(responderCard)
+      : null;
+    if (refusal) throw refusal;
     if (!responderCard || !verifySignedNodeCard(responderCard)) {
       throw new Error("the peer returned an invalid node card; aborting enrollment");
     }
@@ -494,6 +529,9 @@ export async function beginMeshEnrollment(input: {
         label: responderCard.label,
         ...(responderCard.tls
           ? { tlsSpkiFingerprint: responderCard.tls.spkiFingerprint }
+          : {}),
+        ...(responderCard.pqSigning?.algorithm === "ml-dsa-65"
+          ? { pqSigningPublicKey: responderCard.pqSigning.publicKey }
           : {}),
       },
       createdAt: Date.now(),

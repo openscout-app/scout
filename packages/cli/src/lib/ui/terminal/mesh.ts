@@ -58,7 +58,11 @@ export function renderMeshStatus(report: MeshStatusReport): string {
   lines.push(`  Scope: ${report.localNode?.advertiseScope === "mesh" ? "mesh-reachable" : "local-only"}`);
 
   const tsLabel = !report.tailscale.available
-    ? "not available"
+    ? report.tailscale.probeState === "missing_binary"
+      ? `probe failed (missing executable: ${report.tailscale.binPath ?? "tailscale"})`
+      : report.tailscale.probeState === "probe_failed"
+        ? `probe failed (${report.tailscale.error ?? report.tailscale.binPath ?? "tailscale"})`
+        : "not available"
     : report.tailscale.running
       ? `running (${report.tailscale.onlineCount} peer${report.tailscale.onlineCount === 1 ? "" : "s"} online)`
       : `not running (${report.tailscale.backendState ?? "unknown"})`;
@@ -125,6 +129,9 @@ export function renderMeshDoctor(report: MeshDoctorReport): string {
     lines.push(
       `  Status: ${report.tailscale.running ? `running (${state})` : `not running (${state})`} (${report.tailscale.peers.length} peer${report.tailscale.peers.length === 1 ? "" : "s"})`,
     );
+    if (report.tailscale.serviceBinWarning) {
+      lines.push(`  ! ${report.tailscale.serviceBinWarning}`);
+    }
     for (const detail of report.tailscale.health) {
       lines.push(`  ! ${detail}`);
     }
@@ -133,9 +140,23 @@ export function renderMeshDoctor(report: MeshDoctorReport): string {
       const status = peer.online ? "online" : "offline";
       lines.push(`  ${dot(peer.online)} ${peer.name} (${ips}) — ${status}`);
     }
+  } else if (report.tailscale.probeState === "missing_binary") {
+    lines.push(`  Status: probe failed — missing executable (${report.tailscale.binPath ?? "tailscale"})`);
+    if (report.tailscale.error) {
+      lines.push(`  ! ${report.tailscale.error}`);
+    }
+  } else if (report.tailscale.probeState === "probe_failed") {
+    lines.push(`  Status: probe failed${report.tailscale.binPath ? ` (${report.tailscale.binPath})` : ""}`);
+    if (report.tailscale.error) {
+      lines.push(`  ! ${report.tailscale.error}`);
+    }
   } else {
-    lines.push("  Status: not available (no peers found)");
+    lines.push(`  Status: probe unavailable${report.tailscale.error ? ` (${report.tailscale.error})` : ""}`);
   }
+
+  // Trust cone
+  lines.push("");
+  lines.push(renderMeshTrustSection(report.trust));
 
   // Nodes
   const allNodes = Object.values(report.nodes);
@@ -170,6 +191,10 @@ export function renderMeshDoctor(report: MeshDoctorReport): string {
   lines.push(`  OPENSCOUT_NODE_NAME: ${env.nodeName ?? "(default: hostname)"}`);
   lines.push(`  OPENSCOUT_NODE_ID: ${env.nodeId ?? "(auto-derived)"}`);
   lines.push(`  OPENSCOUT_MESH_DISCOVERY_INTERVAL_MS: ${env.discoveryIntervalMs ?? "0 (disabled)"}`);
+  lines.push(`  OPENSCOUT_TAILSCALE_BIN: ${env.tailscaleBin ?? "(default: tailscale on PATH)"}`);
+  if (env.serviceTailscaleBin) {
+    lines.push(`  Service OPENSCOUT_TAILSCALE_BIN: ${env.serviceTailscaleBin}`);
+  }
 
   return lines.join("\n");
 }

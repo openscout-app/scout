@@ -32,7 +32,7 @@ function fixture() {
   return { root, marker, env };
 }
 test("the default assessment contains only core checks, never CA or private Web-PTY prerequisites", () => {
-  expect([...DOCTOR_CHECK_NAMES]).toEqual(["broker", "native", "runtimes", "mesh-bridge", "probes"]);
+  expect([...DOCTOR_CHECK_NAMES]).toEqual(["broker", "store", "native", "runtimes", "mesh-bridge", "mesh-identity", "shared-mcp", "probes", "post-quantum"]);
 });
 test("real source setup is headless/core-only even with hostile private dependency executables on PATH", () => {
   const f = fixture();
@@ -88,10 +88,13 @@ const {runDoctorCommand}=await import(${JSON.stringify(source("./commands/doctor
 const {createScoutCommandContext}=await import(${JSON.stringify(source("./context.ts"))});
 for(const args of [["--json"],["--detail"],["--fix","--yes"]]) {
  const lines=[];const json=args.includes("--json");
+ process.exitCode=0;
  await runDoctorCommand(createScoutCommandContext({cwd:process.env.HOME,env:process.env,outputMode:json?"json":"plain",stdout:s=>lines.push(s)}),args);
- if(json){const events=lines.map(s=>JSON.parse(s));expect(events.every(e=>e.schema==="scout.doctor.core/v1"&&e.scope==="core")).toBe(true);const report=events.at(-1).report;expect(report.optional.app.availability).toBe("not_checked");expect(report.localEdge).toBeUndefined();expect(report.terminalPty).toBeUndefined();}
+ expect(process.exitCode).toBe(2);
+ if(json){const events=lines.map(s=>JSON.parse(s));expect(events.every(e=>e.schema==="scout.doctor.core/v1"&&e.scope==="core")).toBe(true);const last=events.at(-1);expect(last.ok).toBe(false);expect(last.assessment).toBe("inconclusive");expect(last.store.name).toBe("store");const report=last.report;expect(report.optional.app.availability).toBe("not_checked");expect(report.localEdge).toBeUndefined();expect(report.terminalPty).toBeUndefined();}
  else {expect(lines.join("\\n")).toContain("Scope: core only");expect(lines.join("\\n")).not.toContain("Web terminal (Node PTY relay)");}
 }
+process.exitCode=0;
 expect(reads).toBe(3);expect(fixes).toEqual([false,true]);
 `);
   const result = Bun.spawnSync([process.execPath, child], { cwd: f.root, env: f.env, timeout: 20000, killSignal: "SIGKILL" });
@@ -126,7 +129,7 @@ for (const args of [["setup", "--source-root", root, "--json"], ["doctor", "--js
   const result = Bun.spawnSync([${JSON.stringify(node)}, join(root, "node.mjs"), ...args], {
     cwd: root, env: process.env, timeout: 20_000, killSignal: "SIGKILL",
   });
-  expect(result.exitCode, result.stderr.toString()).toBe(0);
+  expect(result.exitCode, result.stderr.toString()).toBe(args[0] === "setup" ? 0 : 2);
   const report = JSON.parse(result.stdout.toString());
   expect(report).toMatchObject({
     schema: args[0] === "setup" ? "scout.setup.v2" : "scout.doctor.core.node/v1",

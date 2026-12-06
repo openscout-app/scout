@@ -21,6 +21,7 @@ import {
   workspaceWatchConfigPath,
 } from "./workspace-suggestions/index.js";
 import { RoutineRunner } from "./routine-runner.js";
+import { TrackerRunner } from "./tracker-runner.js";
 import type { AgentNotificationView, DurableCheckbackMetadata } from "@openscout/protocol";
 import type { PostAuthorNamer } from "./broker-posts-http.js";
 import { queryFeedWork } from "./feed-work.js";
@@ -92,6 +93,8 @@ import { randomUUID } from "node:crypto";
 import { BrokerCommandAdmission, BrokerStorageMonitor } from "./broker-storage-pressure.js";
 import { BrokerHealthResponder, brokerHealthSocketPath } from "./broker-health-responder.js";
 import { BrokerStorageMaintenance } from "./broker-storage-maintenance.js";
+import { rotateLogsInDirectory } from "./log-rotation.js";
+import { applyScoutStorageHygiene } from "./macos-storage-hygiene.js";
 import { ControlPlaneHistoryReader, historicalRecordKey } from "./control-plane-history-store.js";
 import { constrainHistoryRotationBatch, selectHistoryRotationBatch } from "./history-rotation-batch.js";
 import { publishHistoryRotationPages } from "./history-rotation-publication.js";
@@ -419,6 +422,7 @@ import { AgentRosterStore } from "./agent-roster-store.js";
 import { LazyControlPlaneStore } from "./lazy-control-plane-store.js";
 import {
   buildSignedNodeCard,
+  type SignedNodeCard,
   loadOrCreateNodeIdentity,
   nodeFingerprint,
   nodeKeyId,
@@ -433,7 +437,9 @@ import {
 import {
   PEER_AUTH_MAX_SKEW_MS,
   PeerNonceCache,
+  trustedPeerPqSigningKey,
 } from "./mesh-peer-auth.js";
+import { postQuantumStatus } from "./post-quantum-policy.js";
 import { createMeshPeerFetch, trustedMeshPeerForBrokerUrl } from "./mesh-peer-client.js";
 import {
   TrustEndpointRateLimiter,
@@ -817,11 +823,16 @@ const meshIngressGate = createMeshIngressGate({
   bootedAt: brokerBootedAt,
   lookupPeer: (keyId) => {
     const peer = trustedPeerStore?.trustedPeer(keyId);
-    return peer ? { publicKey: peer.publicKey, tier: peer.tier } : undefined;
+    if (!peer) return undefined;
+    const pqPublicKey = trustedPeerPqSigningKey(peer.metadata);
+    return { publicKey: peer.publicKey, tier: peer.tier, label: peer.label, ...(pqPublicKey ? { pqPublicKey } : {}) };
   },
+  onLearnPeerPqKey: (card) => learnPeerPqKeyFromCard(card),
   lookupGuest: (keyId) => {
     const grant = guestGrantStore?.activeByKeyId(keyId);
-    return grant ? { publicKey: grant.publicKey, grantId: grant.id } : undefined;
+    return grant
+      ? { publicKey: grant.publicKey, grantId: grant.id, label: grant.label, ...(grant.pqPublicKey ? { pqPublicKey: grant.pqPublicKey } : {}) }
+      : undefined;
   },
   nonceClaim: trustedPeerStore
     ? {
@@ -885,7 +896,29 @@ const daemonMeshPeerFetch = createMeshPeerFetch({
   loadIdentity: () => nodeIdentity,
   expectedPeerKeyId: (baseUrl) => trustedPeerForBrokerBaseUrl(baseUrl)?.keyId,
   expectedPeerTlsPin: (baseUrl) => trustedPeerForBrokerBaseUrl(baseUrl)?.tlsSpkiFingerprint,
+  onVerifiedPeerCard: (card) => learnPeerPqKeyFromCard(card),
+  localNodeCard: () => currentSignedNodeCard(),
 });
+
+// Scout 0.7.2: a peer enrolled before 0.7.2 has no ML-DSA-65 key on file;
+// learn it from its verified hybrid card (bound by the enrolled Ed25519 key).
+function learnPeerPqKeyFromCard(card: SignedNodeCard): "stored" | "unchanged" | "conflict" | "unknown" {
+  {
+    if (!card.pqSigning || !trustedPeerStore) return "unknown";
+    try {
+      const outcome = trustedPeerStore.learnTrustedPeerPqSigningKey(card.keyId, card.pqSigning.publicKey);
+      if (outcome === "stored") {
+        console.log(`[openscout-runtime] mesh: stored the ML-DSA-65 key of ${card.label} (${card.keyId.slice(0, 12)}) from its signed card`);
+      } else if (outcome === "conflict") {
+        console.warn(`[openscout-runtime] mesh: ${card.label} (${card.keyId.slice(0, 12)}) presents an ML-DSA-65 key that differs from the one on file; it is not replaced. Revoke and re-enroll that peer if its key really changed.`);
+      }
+      return outcome;
+    } catch (error) {
+      console.warn(`[openscout-runtime] mesh: could not store a peer ML-DSA-65 key: ${error instanceof Error ? error.message : String(error)}`);
+      return "unknown";
+    }
+  }
+}
 
 const threadEvents = new ThreadEventPlane({
   nodeId,
@@ -1185,6 +1218,9 @@ const workLifecycles = new BrokerWorkLifecycleService({
   listEvents: options => journal.listCollaborationEvents(options),
   childrenOf: recordId => Object.values(runtime.peek().collaborationRecords).filter(record => record.parentId === recordId),
   listWorkItems: () => Object.values(runtime.peek().collaborationRecords).filter((record): record is WorkItemRecord => record.kind === "work_item"),
+  durableWorkItem: workId => journal.getCollaborationRecord(workId),
+  latestFlightForWork: workId => journal.newestFlightForWork(workId),
+  requestReceipts: () => requestReceipts,
   createId: createRuntimeId,
   operatorActorId,
 });
@@ -2370,6 +2406,16 @@ const storageMaintenance = new BrokerStorageMaintenance({
     if (!boundary.ok) throw new Error(`Journal compaction deferred: ${boundary.reason}`);
     const report = await journal.compactIfNeeded({ signal, historicalCleanupApplied: true, historicalCleanupBoundary });
     if (report.state === "budget") console.warn(`[openscout-runtime] journal compaction retained source: ${report.reason}`);
+    signal.throwIfAborted();
+    sharedControlPlaneStore?.reclaimFreelistIfOpen({ maxPages: 512 });
+    signal.throwIfAborted();
+    try {
+      const supportPaths = resolveOpenScoutSupportPaths();
+      rotateLogsInDirectory(join(supportPaths.logsDirectory, "web"), { copyTruncate: true });
+      rotateLogsInDirectory(join(supportPaths.logsDirectory, "scoutbot"), { copyTruncate: true });
+    } catch (error) {
+      console.warn("[openscout-runtime] log rotation skipped:", error);
+    }
   },
   onError: error => console.error("[openscout-runtime] storage maintenance deferred; working records retained:", error),
 });
@@ -4456,6 +4502,81 @@ const routineRunner = new RoutineRunner({
   log: line => console.log(line),
 });
 
+const trackerRunner = new TrackerRunner({
+  nodeId,
+  listActions: () => journal.listDurableActions(),
+  getAction: actionId => journal.getDurableAction(actionId),
+  runDurableWrite,
+  commitEntries: commitDurableEntries,
+  post: ({ tracker, text, links }) => {
+    const metadata = (tracker.metadata ?? {}) as DurableCheckbackMetadata;
+    return postStore.post({
+      text,
+      links,
+      currentDirectory: typeof metadata.currentDirectory === "string" ? metadata.currentDirectory : homedir(),
+      author: {
+        agentId: typeof metadata.ownerId === "string" ? metadata.ownerId : operatorActorId,
+        name: String(metadata.title ?? "Tracker"),
+      },
+    });
+  },
+  desk: {
+    callout: async ({ tracker, payload }) => {
+      const metadata = (tracker.metadata ?? {}) as DurableCheckbackMetadata;
+      const source = String(metadata.title ?? tracker.id);
+      const callout = deskStore.publishCallout({
+        source,
+        text: typeof payload.text === "string" ? payload.text : "",
+        tone: typeof payload.tone === "string" ? payload.tone as "warm" | "atc" | "info" | "alert" : undefined,
+        action: payload.action && typeof payload.action === "object"
+          ? payload.action as { label: string; sessionId?: string; url?: string; expandZone?: "decisions" | "search" }
+          : undefined,
+      });
+      notifyDeskChanged({ kind: "callout", source: callout.source, key: callout.id });
+      return { ok: true, callout };
+    },
+    looseEnd: async ({ tracker, payload }) => {
+      const metadata = (tracker.metadata ?? {}) as DurableCheckbackMetadata;
+      const source = String(metadata.title ?? tracker.id);
+      const result = deskStore.upsertLooseEnd({
+        key: typeof payload.key === "string" ? payload.key : `tracker:${tracker.id}`,
+        source,
+        title: typeof payload.title === "string" ? payload.title : undefined,
+        subtitle: typeof payload.subtitle === "string" ? payload.subtitle : undefined,
+        url: typeof payload.url === "string" ? payload.url : undefined,
+      });
+      notifyDeskChanged({ kind: "looseEnd", source, key: typeof payload.key === "string" ? payload.key : `tracker:${tracker.id}` });
+      return { ok: true, ...result };
+    },
+  },
+  wake: async ({ tracker, targetAgent, outcome, summary, url, postId, prompt }) => {
+    const metadata = (tracker.metadata ?? {}) as DurableCheckbackMetadata;
+    const invocationId = `inv-${randomUUID()}`;
+    const result = await handleInvocationRequest({
+      id: invocationId,
+      origin: { source: "verified" },
+      requesterId: typeof metadata.ownerId === "string" ? metadata.ownerId : operatorActorId,
+      requesterNodeId: nodeId,
+      targetAgentId: targetAgent,
+      action: "consult",
+      task: prompt,
+      ensureAwake: true,
+      stream: false,
+      context: {
+        trackerId: tracker.id,
+        trackerOutcome: outcome,
+        trackerSummary: summary,
+        ...(postId ? { postId } : {}),
+        ...(url ? { url } : {}),
+      },
+      labels: ["tracker", outcome],
+      createdAt: Date.now(),
+    });
+    return { invocationId: result.invocationId ?? invocationId };
+  },
+  log: line => console.log(line),
+});
+
 // Retires dispatched-agent worktrees once they are idle, clean and merged.
 // Releasing a dead cardless session stamps its endpoint stopped first, so
 // nothing relaunches into the folder after it is gone.
@@ -4649,6 +4770,8 @@ function scheduleOwnedWorktreeRetirement(sessionId: string): void {
   attempt(2);
 }
 
+let roleStageController: { startBackgroundLoop: (intervalMs?: number, workspaceId?: string) => void; close: () => void } | null = null;
+
 const routeRequest = createBrokerHttpRouter({
   workLifecycles,
   boards,
@@ -4656,10 +4779,12 @@ const routeRequest = createBrokerHttpRouter({
   derivedRecords,
   tasks: taskService,
   shows: { store: showStore, snapshot: () => runtime.snapshot() },
+  onRoleStageController: (controller) => { roleStageController = controller; },
   verifyTurnCredential: verifyTurnCredentialHere,
   searchSessionKnowledge: searchLocalSessionKnowledge,
   posts: { store: postStore, shows: showStore, snapshot: () => runtime.snapshot(), authorName: postAuthorName },
   routines: { runner: routineRunner },
+  trackers: { runner: trackerRunner },
   desk: { store: deskStore, onChanged: notifyDeskChanged },
   workspaceSuggestions: { service: workspaceSuggestionService },
   worktreeRetirement: { service: worktreeRetirement },
@@ -4864,6 +4989,7 @@ const routeRequest = createBrokerHttpRouter({
     nodes: () => Object.values(runtime.snapshot().nodes),
     peers: () => trustedPeerStore?.listTrustedPeers() ?? [],
     localNodeId: nodeId, meshId, identity: () => nodeIdentity,
+    onVerifiedPeerCard: (card) => learnPeerPqKeyFromCard(card),
   }),
   meshTrust: {
     enrollment: trustEnrollmentService,
@@ -5035,6 +5161,17 @@ const secretRedaction = await bootstrapSecretRedaction({ patchConsole: true });
 console.log(`[openscout-runtime] secret redaction armed (${secretRedaction.registered} value(s)${
   secretRedaction.schemaPath ? `, schema ${secretRedaction.schemaPath}` : ", no .env.schema found"
 })`);
+
+// Scout 0.7.2: say once, loudly, when this runtime runs with the classical
+// emergency switch on; otherwise name the post-quantum posture.
+{
+  const pq = postQuantumStatus();
+  if (pq.strict) {
+    console.log(`[openscout-runtime] post-quantum: strict (mesh TLS ${pq.meshTlsGroups}, hybrid ML-DSA-65 signatures, Noise *hfs pairing, sealed push and hub v2); peers older than Scout ${pq.minimumPeerVersion} are refused`);
+  } else {
+    console.warn(`[openscout-runtime] WARNING: post-quantum enforcement is OFF (${pq.classicalAllowedBy}). Classical-only peers, phones and hub reporters are accepted. Unset it once every peer runs Scout ${pq.minimumPeerVersion} or newer.`);
+  }
+}
 
 let projectionRetryDelayMs = 2_000;
 let projectionRetryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -5350,7 +5487,12 @@ function recoverStartupWork(): void {
     .catch((error) => {
       console.error("[openscout-runtime] initial registry retention sweep failed:", error);
     })
-    .then(() => { if (!shuttingDown) storageMaintenance.start(); });
+    .then(() => {
+      if (!shuttingDown) {
+        storageMaintenance.start();
+        void applyScoutStorageHygiene(resolveOpenScoutSupportPaths());
+      }
+    });
   sweepAndCompactMeshNodes();
   relayAgentReaper.sweep("startup").catch((error) => {
     console.error("[openscout-runtime] startup relay-agent sweep failed:", error);
@@ -5400,6 +5542,8 @@ function startBrokerCoordination(): void {
   registerActiveScoutBrokerService(brokerService);
   peerDelivery.start();
   routineRunner.start();
+  trackerRunner.start();
+  roleStageController?.startBackgroundLoop(30_000);
   worktreeRetirement.start();
   setTimeout(recoverStartupWork, 0).unref();
 
@@ -5502,6 +5646,8 @@ async function shutdownBroker(exitCode = 0): Promise<void> {
   shuttingDown = true;
   clearTimeout(projectionRetryTimer);
   routineRunner.stop();
+  trackerRunner.stop();
+  roleStageController?.close();
   worktreeRetirement.stop();
   for (const timer of ownedWorktreeRetirementTimers.values()) clearTimeout(timer);
   ownedWorktreeRetirementTimers.clear();

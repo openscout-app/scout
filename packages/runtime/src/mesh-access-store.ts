@@ -162,6 +162,8 @@ export class MeshAccessStore {
     const current = [policy.root, ...policy.members.map((m) => m.principal)].find((p) => p.id === revocation.issuerId);
     if ((historical?.public_key ?? current?.publicKey) !== revocation.issuerPublicKey)
       throw new MeshAccessError("revocation_authority", "revocation signer is not a known network principal");
+    if (current?.pqPublicKey && revocation.issuerPqPublicKey && current.pqPublicKey !== revocation.issuerPqPublicKey)
+      throw new MeshAccessError("revocation_authority", "revocation ML-DSA-65 key does not match the network principal");
     const target = accessRevocationTarget(revocation.issuerId, revocation.targetId);
     let expiresAt: number | null = null;
     let unknownTarget = false;

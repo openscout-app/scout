@@ -26,13 +26,14 @@ const facadeSources = {
     "harness-catalog", "harness-topology", "harness-model-preferences", "local-agents",
     "local-agent-harnesses", "control-plane-agents", "scoutbot-role", "agent-workspace", "agent-workspace-retirement",
     "./agent-workspace-gc.js", "live-terminal-session", "terminal-environment", "in-place", "tail", "pi-rpc",
-    "claude-stream-json", "claude-statusline", "tool-resolution", "broker-runtime-profiles",
+    "claude-stream-json", "claude-statusline", "./one-shot-prompt.js", "tool-resolution", "broker-runtime-profiles",
     "runtime-list-preferences",
   ],
   mesh: [
     "mesh-dial-order", "mesh-node-state", "mesh-peer-filter", "mesh-join", "mesh/tailscale",
     "mesh/iroh-bridge", "mesh-bridge-config", "mesh/node-identity", "mesh/access",
     "mesh/peer-auth", "mesh/local-auth", "mesh/client-wire", "open-scout-network", "relay-transport",
+    "./post-quantum-policy.js",
   ],
   "pairing-security": [
     "pairing-security/noise", "pairing-security/identity", "pairing-security/transport",

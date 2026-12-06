@@ -14,7 +14,13 @@ import { scoutAskHandler, type ScoutAskHandler } from "../../lib/core/broker/ask
 import { resolveCliCrewRoleForAsk } from "../../lib/core/crew/service.ts";
 import type {
   ScoutAskReceipt,
+  ScoutAskWaitSummary,
 } from "../../lib/core/broker/ask-types.ts";
+import {
+  DEFAULT_INLINE_ASK_TIMEOUT_SECONDS,
+  MAX_INLINE_ASK_TIMEOUT_SECONDS,
+  waitInlineForAskReceipt,
+} from "../../lib/core/broker/ask-inline.ts";
 import {
   loadScoutFlight,
   parseScoutHarness,
@@ -27,7 +33,6 @@ import {
 } from "../../lib/core/broker/service.ts";
 
 const HELP_FLAGS = new Set(["--help", "-h"]);
-const DEFAULT_ASK_ACK_TIMEOUT_SECONDS = 30;
 const DEFAULT_ASK_DISPATCH_SETTLE_MS = 4_000;
 
 export function renderAskCommandHelp(): string {
@@ -58,7 +63,7 @@ export function renderAskCommandHelp(): string {
     "                        attachments; labels become --option. See docs/agent/decision-cards.agent.md",
     "  --prompt-file <path>  read the message from a UTF-8 file (--body-file also accepted)",
     "  --label <label>      attach a searchable task label; repeatable",
-    "  --reply-mode <notify|inline|none>  notify means acceptance, NOT operator push",
+    `  --reply-mode <notify|inline|none>  notify means acceptance, NOT operator push; inline waits briefly (default ${DEFAULT_INLINE_ASK_TIMEOUT_SECONDS}s, max ${MAX_INLINE_ASK_TIMEOUT_SECONDS}s)`,
     "  --callback <file>     a JavaScript module the worker's runtime runs when the task",
     "                        ends; its default export gets { result, scout }. result has",
     "                        taskId, state, reply and files; scout.open(path) opens an",
@@ -409,6 +414,9 @@ export async function runAskWithOptions(
   deps: {
     askHandler?: ScoutAskHandler;
     resolveCrewRole?: typeof resolveCliCrewRoleForAsk;
+    brokerUrl?: string;
+    waitForFlight?: typeof waitForScoutFlight;
+    loadFlight?: typeof loadScoutFlight;
   } = {},
 ): Promise<void> {
   const options = await resolveCrewRoleForAskOptions(
@@ -552,55 +560,61 @@ export async function runAskWithOptions(
   }
 
   if (!receipt.ids.flightId) throw new Error("Accepted task returned no task handle; inspect the receipt before retrying.");
-  const brokerUrl = resolveScoutBrokerUrl();
-  let completed: ScoutFlightRecord;
-  let timedOut = false;
-  try {
-    completed = await waitForScoutFlight(
-      brokerUrl,
-      receipt.ids.flightId,
-      {
-        timeoutSeconds: options.timeoutSeconds ?? DEFAULT_ASK_ACK_TIMEOUT_SECONDS,
-        waitUntil: "acknowledged",
-        onUpdate: (_flight, detail) => context.stderr(detail),
-      },
-    );
-  } catch (error) {
-    if (!(error instanceof Error) || !error.message.includes("Timed out waiting for flight")) {
-      throw error;
-    }
-    timedOut = true;
-    completed = await loadScoutFlight(brokerUrl, receipt.ids.flightId) ?? {
-      id: receipt.ids.flightId,
-      invocationId: receipt.ids.invocationId ?? receipt.ids.flightId,
-      requesterId: senderId,
-      targetAgentId: receipt.ids.targetAgentId ?? options.targetLabel ?? options.existingTargetHandle ?? options.runtimeProfile ?? (options.onHost && options.projectPath ? `${options.projectPath} on ${options.onHost}` : options.projectPath) ?? "target",
-      state: "queued",
-    };
-  }
+  const brokerUrl = deps.brokerUrl ?? resolveScoutBrokerUrl();
+  const inlineResult = await waitInlineForAskReceipt({
+    receipt,
+    brokerUrl,
+    timeoutSeconds: options.timeoutSeconds,
+    waitForFlight: deps.waitForFlight ?? waitForScoutFlight,
+    getFlight: deps.loadFlight ?? loadScoutFlight,
+    onUpdate: (_flight, detail) => context.stderr(detail),
+  });
+  const finalReceipt = inlineResult.receipt;
+  const fallbackTarget = finalReceipt.ids.targetAgentId
+    ?? options.targetLabel
+    ?? options.existingTargetHandle
+    ?? options.runtimeProfile
+    ?? (options.onHost && options.projectPath ? `${options.projectPath} on ${options.onHost}` : options.projectPath)
+    ?? "target";
+  const completed: ScoutFlightRecord = inlineResult.flight ?? {
+    id: finalReceipt.ids.flightId ?? receipt.ids.flightId,
+    invocationId: finalReceipt.ids.invocationId ?? finalReceipt.ids.flightId ?? receipt.ids.flightId,
+    requesterId: senderId,
+    targetAgentId: fallbackTarget,
+    state: inlineResult.wait.status === "terminal_failure" ? "failed" : "queued",
+    ...(inlineResult.wait.error ? { error: inlineResult.wait.error } : {}),
+  };
+  const timedOut = inlineResult.wait.status === "timed_out";
 
   context.output.writeValue(
     {
+      requestId,
       senderId,
-      conversationId: receipt.ids.conversationId ?? null,
-      messageId: receipt.ids.messageId ?? null,
-      bindingRef: renderBindingRef(receipt.ids.bindingRef),
-      receipt,
+      conversationId: finalReceipt.ids.conversationId ?? null,
+      messageId: finalReceipt.ids.messageId ?? null,
+      bindingRef: renderBindingRef(finalReceipt.ids.bindingRef),
+      receipt: finalReceipt,
       flight: completed,
-      links: buildAskLinks(receipt, context.env),
+      timedOut,
+      wait: inlineResult.wait,
+      links: buildAskLinks(finalReceipt, context.env),
       output: renderScoutAskInlineResult({
-        conversationId: receipt.ids.conversationId ?? null,
-        messageId: receipt.ids.messageId ?? null,
-        bindingRef: renderBindingRef(receipt.ids.bindingRef),
-        sessionAlias: receipt.ids.sessionAlias ?? null,
+        conversationId: finalReceipt.ids.conversationId ?? null,
+        messageId: finalReceipt.ids.messageId ?? null,
+        bindingRef: renderBindingRef(finalReceipt.ids.bindingRef),
+        sessionAlias: finalReceipt.ids.sessionAlias ?? null,
         flight: completed,
         timedOut,
+        wait: inlineResult.wait,
       }),
     },
     (value) => [value.output,
       value.receipt.workPageUnavailable ? "Work was recorded, but its page is unavailable on this broker." : null,
       value.links.work ? `Follow the task: ${value.links.work}` : null].filter(Boolean).join("\n"),
   );
+  if (!finalReceipt.ok) {
+    process.exitCode = 1;
+  }
 }
 
 function renderScoutAskInlineResult(value: {
@@ -610,17 +624,49 @@ function renderScoutAskInlineResult(value: {
   sessionAlias?: string | null;
   flight: ScoutFlightRecord;
   timedOut?: boolean;
+  wait?: ScoutAskWaitSummary;
 }): string {
   if (value.flight.state === "completed") {
     return value.flight.output ?? value.flight.summary ?? "";
   }
 
+  const handoff = value.wait?.handedOffFromFlightId
+    ? `handed off from ${value.wait.handedOffFromFlightId}`
+    : null;
+
+  if (value.wait?.status === "terminal_failure") {
+    const pieces = [
+      `failed ${value.flight.targetAgentId}`,
+      `state ${value.wait.flightState ?? value.flight.state}`,
+      `flight ${value.flight.id}`,
+      handoff,
+      value.conversationId ? renderConversationRoute(value.conversationId) : null,
+      value.sessionAlias ? `alias ${value.sessionAlias}` : null,
+      value.bindingRef,
+    ].filter((piece): piece is string => Boolean(piece));
+    return `${pieces.join(" · ")}: ${value.wait.error ?? value.flight.error ?? value.flight.summary ?? "flight failed"}.`;
+  }
+
+  if (value.wait?.status === "transport_error") {
+    const pieces = [
+      `accepted ${value.flight.targetAgentId}`,
+      `flight ${value.flight.id}`,
+      handoff,
+      value.conversationId ? renderConversationRoute(value.conversationId) : null,
+      value.sessionAlias ? `alias ${value.sessionAlias}` : null,
+      value.bindingRef,
+    ].filter((piece): piece is string => Boolean(piece));
+    return `${pieces.join(" · ")}. Wait failed due to transport error: ${value.wait.error ?? "wait failed"}. Task may still be open. Next: scout wait ${waitReferenceForFlight(value.flight)} --timeout 600.`;
+  }
+
+  const timedOut = value.wait?.status === "timed_out" || value.timedOut === true;
   const pieces = [
-    value.timedOut
-      ? `not yet acknowledged ${value.flight.targetAgentId}`
+    timedOut
+      ? `not yet acknowledged ${value.flight.targetAgentId} (timed out after ${value.wait?.timeoutSeconds ?? DEFAULT_INLINE_ASK_TIMEOUT_SECONDS}s; task remains open)`
       : `acknowledged ${value.flight.targetAgentId}`,
     `state ${value.flight.state}`,
     `flight ${value.flight.id}`,
+    handoff,
     value.conversationId ? renderConversationRoute(value.conversationId) : null,
     value.sessionAlias ? `alias ${value.sessionAlias}` : null,
     value.bindingRef,

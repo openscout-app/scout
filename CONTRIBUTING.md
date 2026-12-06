@@ -20,7 +20,7 @@ evidence proportionate to their risk.
 Use the public Scout checkout for public CLI, TUI, protocol, pairing, harness,
 and runtime work. Outside contributors push a topic branch to their fork and
 open its pull request against `openscout-app/scout`. Maintainer work follows
-[branches and promotion](#branches-and-promotion). Keep private Scout product work in its
+[branches](#branches). Keep private Scout product work in its
 private repository. See [the source boundary](./docs/public-source-boundary.md)
 for ownership details; inspect mixed changes before copying them across repos.
 
@@ -29,37 +29,32 @@ Before editing, committing, or pushing, verify `pwd`,
 project placement does not prove the shell's working directory. Set the command
 working directory explicitly when the recorded chat directory is stale.
 
-## Branches and promotion
+## Branches
 
-`openscout-app/scout:main` is the release base. The maintainer fork,
-`arach/scout`, is where maintainer work is built and reviewed. Drafts, review
-rounds, fix-up commits and rebases happen on the fork. The public repository
-receives only finished changes, and it receives them quickly.
+`openscout-app/scout:main` is the only integration and release base.
+Maintainers work directly in this repository: topic branches, drafts, review
+rounds and fix-ups all live here. There is no maintainer fork and no promotion
+step.
 
 | Ref | Purpose |
 | --- | --- |
-| `origin/main` | Fork `main`, where maintainer pull requests merge |
-| `upstream/main` | Release base; receives fork `main` through promotion pull requests |
-| Local `main` | Tracks `origin/main` |
-| `origin/<topic>` | One topic branch for each pull request into fork `main` |
+| `origin/main` | Release base, where every pull request merges |
+| `origin/<topic>` | One topic branch for each pull request |
 
-Fork `main` is ahead of upstream `main` only by fork pull requests that are
-merged and not yet promoted. Promote them the same day, so the two stay close.
-
-Configure a fork-based checkout once, after verifying its remotes:
+Here `origin` is `openscout-app/scout`. Configure a checkout once, after
+verifying its remotes:
 
 ```bash
 git config --local branch.main.remote origin
 git config --local branch.main.merge refs/heads/main
-git config --local remote.pushDefault origin
 git config --local push.default simple
 git config --local pull.ff only
 ```
 
-### Work on the fork
+### Work on a topic branch
 
-1. Start each task in its own worktree from fork `main`, so the main checkout
-   can keep running the developer's suite:
+1. Start each task in its own worktree from `main`, so the main checkout can
+   keep running the developer's suite:
 
    ```bash
    git fetch origin main
@@ -69,56 +64,17 @@ git config --local pull.ff only
    Use `fix/<description>`, `feat/<description>`, `docs/<description>`, or
    another descriptive name. Existing `develop`, `core-split`, or historical
    branches are not integration or release bases.
-2. Push the topic branch and open its pull request against `arach/scout:main`.
-   Keep it a draft until it is ready for review. Name the repository:
+2. Push the topic branch and open its pull request against `main`. Keep it a
+   draft until it is ready for review:
 
    ```bash
-   gh pr create --repo arach/scout --base main
+   gh pr create --repo openscout-app/scout --base main
    ```
 
-   In a fork checkout, a plain `gh pr create` targets the parent repository,
-   `openscout-app/scout`, unless `gh repo set-default arach/scout` has been
-   run in that clone.
-3. If fork `main` advances, merge it into the topic branch and repeat the
-   affected checks on the new head. Keep published history intact unless its
-   owner authorizes a rewrite.
-4. Merge when local checks pass on the exact head and a review clears it. Use a
-   merge commit, so the reviewed head stays in history.
-
-### Promote to the public repository
-
-Promote each merged fork pull request the same day; do not hold changes back
-to batch them. One promotion for each fork pull request is normal. When several
-fork merges land before a promotion merges, they ride on the same promotion.
-
-1. Open a pull request from `arach:main` into `openscout-app/scout:main`, unless
-   one is already open. Give it the fork pull request's title. In the body, link
-   each fork pull request it carries and copy their outcome and local check
-   results.
-2. Merge it with a merge commit when its head is the reviewed fork head. It
-   needs no second review.
-3. Fast-forward fork `main` to the result:
-
-   ```bash
-   git fetch origin main
-   git fetch upstream main
-   git merge-base --is-ancestor origin/main upstream/main &&
-     git push origin upstream/main:refs/heads/main
-   git fetch origin main
-   git rev-list --left-right --count origin/main...upstream/main
-   ```
-
-   The final command must print `0 0`. If the ancestor check or the push fails,
-   inspect the divergence and stop. Never force-push either `main`.
-
-### Keep the public repository quiet
-
-- Open maintainer topic pull requests only on the fork. Do not push topic
-  branches to `openscout-app/scout`.
-- Do not open drafts, review rounds, or fix-up pull requests on the public
-  repository.
-- Outside contributors open pull requests against `openscout-app/scout` as
-  usual. After one merges, sync fork `main` with the commands above.
+3. If `main` advances, merge it into the topic branch and repeat the affected
+   checks on the new head. Keep published history intact unless its owner
+   authorizes a rewrite.
+4. Merge when local checks pass on the exact head and a review clears it.
 
 Update local `main` with `git merge --ff-only origin/main` when that checkout
 is on `main` and clean. If it contains work, preserve that work and coordinate
@@ -126,10 +82,9 @@ with its owner before updating it. Retire a topic branch and its worktree only
 after its merge and ownership are confirmed.
 
 Release tags name reviewed commits on `openscout-app/scout:main`. A source
-merge, a promotion, a fork sync, a local build, an installation, and a
-publication are separate delivery states. Record each state explicitly. Run
-proportional local checks; hosted CI and publication require explicit
-maintainer authorization.
+merge, a local build, an installation, and a publication are separate delivery
+states. Record each state explicitly. Run proportional local checks; hosted CI
+and publication require explicit maintainer authorization.
 
 ## Set up the repository
 

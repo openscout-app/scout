@@ -21,7 +21,7 @@ import {
 
 import type { PinnedHttpsClient } from "@openscout/runtime/mesh/pinned-https-client";
 
-import { buildSignedNodeCard } from "@openscout/runtime";
+import { buildSignedNodeCard, generateNodePqSigningKeyPair } from "@openscout/runtime";
 
 const TLS_PIN = "c".repeat(64);
 const dirs: string[] = [];
@@ -57,11 +57,12 @@ async function network() {
   await s.run(["policy", "sign", "--identity", "owner/identity.json", "--file", "policy-input.json", "--out", "policy.json"]);
   await s.run(["device", "create", "--directory", "device"]);
   await s.run(["device", "create", "--directory", "peer"]);
-  const peer = s.read("peer/device.json").identity;
+  // The peer is a Scout 0.7.2 node: its card carries ML-DSA-65.
+  const peer = { ...s.read("peer/device.json").identity, pqSigning: generateNodePqSigningKeyPair() };
   const card = buildSignedNodeCard(peer, { nodeId: "peer", label: "Peer", version: "test", capabilities: ["scout-access/1"], endpoints: ["https://peer.example"], tls: { spkiFingerprint: TLS_PIN } });
   const policy = s.read("policy.json");
   const device = s.read("device/device.json").identity;
-  const unsigned = { protocol: "scout-access/1", kind: "delegation", id: "test-delegation", networkId: policy.networkId, principalId: policy.root.id, devicePublicKey: device.publicKey, audience: card.keyId, issuedAt: Date.now(), expiresAt: Date.now() + 60_000, scope: { all: false, agentIds: ["agent:one"], projectIds: [] }, actions: ["discover", "message"] };
+  const unsigned = { protocol: "scout-access/1", kind: "delegation", id: "test-delegation", networkId: policy.networkId, principalId: policy.root.id, devicePublicKey: device.publicKey, devicePqPublicKey: device.pqSigning.publicKey, audience: card.keyId, issuedAt: Date.now(), expiresAt: Date.now() + 60_000, scope: { all: false, agentIds: ["agent:one"], projectIds: [] }, actions: ["discover", "message"] };
   s.save("unsigned.json", unsigned);
   await s.run(["delegate", "--identity", "owner/identity.json", "--policy", "policy.json", "--file", "unsigned.json", "--out", "delegation.json"]);
   return { ...s, policy, device, peer, card, delegation: s.read("delegation.json") };
@@ -365,6 +366,19 @@ describe("mesh access CLI", () => {
     await s.run(["preview", "--file", "preview.json", "--broker", "http://127.0.0.1:1234"], fetchImpl);
     expect(s.output.some((line) => line.includes('"warning":"request-execution-authority"'))).toBe(true);
   });
+  test("Scout 0.7.2: devices get ML-DSA-65 keys, and a call with a delegation that does not bind them sends nothing", async () => {
+    const s = await network();
+    expect(typeof s.read("device/public.json").pqPublicKey).toBe("string");
+    expect(s.delegation.devicePqPublicKey).toBe(s.device.pqSigning.publicKey);
+    const { devicePqPublicKey: _bound, signature: _signature, ...unbound } = s.delegation;
+    s.save("unbound-unsigned.json", unbound);
+    await s.run(["delegate", "--identity", "owner/identity.json", "--policy", "policy.json", "--file", "unbound-unsigned.json", "--out", "unbound.json"]);
+    s.save("operation.json", { operation: "discover" });
+    let calls = 0;
+    const fetchImpl = (async () => { calls++; return Response.json({}); }) as unknown as typeof fetch;
+    await expect(s.run(["call", "--url", "https://peer.example", "--tls-pin", TLS_PIN, "--device", "device/device.json", "--delegation", "unbound.json", "--policy", "policy.json", "--file", "operation.json"], fetchImpl)).rejects.toThrow("peer_not_post_quantum");
+    expect(calls).toBe(0);
+  });
   test("remote call binds envelope and audience to device proof without exposing private keys", async () => {
     const s = await network();
     s.save("operation.json", { operation: "discover" });
@@ -375,8 +389,8 @@ describe("mesh access CLI", () => {
       expect(String(url)).toBe("https://peer.example/v1/access/rpc");
       expect(init.redirect).toBe("error");
       expect(String(init.body)).not.toContain(s.device.privateKey);
-      const verified = verifyScopedPeerRequest({ delegation: s.delegation, method: "POST", path: "/v1/access/rpc", body: String(init.body), headers: { peer: new Headers(init.headers).get(PEER_AUTH_HEADERS.peer) ?? undefined, ts: new Headers(init.headers).get(PEER_AUTH_HEADERS.ts) ?? undefined, nonce: new Headers(init.headers).get(PEER_AUTH_HEADERS.nonce) ?? undefined, signature: new Headers(init.headers).get(PEER_AUTH_HEADERS.signature) ?? undefined }, destinationKeyId: s.delegation.audience, lookupPeer: (id: string) => id === accessKeyId(s.device.publicKey) ? { publicKey: s.device.publicKey, tier: "observe" } : undefined, nonceClaim: new PeerNonceCache(), bootedAt: Date.now() });
-      expect(verified.ok).toBe(true);
+      const verified = verifyScopedPeerRequest({ delegation: s.delegation, method: "POST", path: "/v1/access/rpc", body: String(init.body), headers: { peer: new Headers(init.headers).get(PEER_AUTH_HEADERS.peer) ?? undefined, ts: new Headers(init.headers).get(PEER_AUTH_HEADERS.ts) ?? undefined, nonce: new Headers(init.headers).get(PEER_AUTH_HEADERS.nonce) ?? undefined, signature: new Headers(init.headers).get(PEER_AUTH_HEADERS.signature) ?? undefined, pqSignature: new Headers(init.headers).get("x-openscout-signature-pq") ?? undefined, signatureAlgorithm: new Headers(init.headers).get("x-openscout-signature-alg") ?? undefined }, destinationKeyId: s.delegation.audience, lookupPeer: (id: string) => id === accessKeyId(s.device.publicKey) ? { publicKey: s.device.publicKey, pqPublicKey: s.delegation.devicePqPublicKey, tier: "observe" } : undefined, nonceClaim: new PeerNonceCache(), bootedAt: Date.now() });
+      expect(verified).toMatchObject({ ok: true, principal: { algorithm: "ed25519+ml-dsa-65" } });
       expect(JSON.parse(String(init.body))).toEqual({ operation: "discover", delegation: s.delegation });
       return Response.json({ agents: [] });
     }) as typeof fetch;

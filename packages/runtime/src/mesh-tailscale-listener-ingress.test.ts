@@ -1,3 +1,4 @@
+import { testNodeIdentity } from "./test-helpers/pq-node-identity.js";
 import { expect, test } from "bun:test";
 import { createServer, request as httpRequest, type IncomingMessage } from "node:http";
 import { createServer as createTcpServer, connect } from "node:net";
@@ -7,7 +8,7 @@ import { join } from "node:path";
 import type { Duplex } from "node:stream";
 import { createMeshIngressGate } from "./mesh-ingress-gate.js";
 import { createTailscaleListenerGuard, isRuntimeLoopbackTcpSocket, TAILSCALE_GUARD_ERROR } from "./mesh-tailscale-listener-guard.js";
-import { PeerNonceCache, signPeerRequest } from "./mesh-peer-auth.js";
+import { PeerNonceCache, signPeerRequestHybrid as signPeerRequest } from "./mesh-peer-auth.js";
 import { accessTestKey } from "./test-helpers/access-fixture.test.js";
 import { nodeKeyId } from "./node-identity.js";
 import { requestScoutBrokerJson } from "./broker-api.js";
@@ -17,14 +18,14 @@ async function fixture(mode: "verify-warn" | "enforce") {
   const dir = mkdtempSync(join(tmpdir(), "runtime-ts-guard-")), socketPath = join(dir, "runtime.sock");
   let port = 0, now = 0, status = "{}", ok = true;
   let guard: ReturnType<typeof createTailscaleListenerGuard>;
-  const peer = accessTestKey(), destinationKeyId = "b".repeat(64);
+  const peer = testNodeIdentity(), destinationKeyId = "b".repeat(64);
   const listenerKinds = new WeakMap<object, "tcp" | "unix">();
   const gate = createMeshIngressGate({ mode, destinationKeyId, bootedAt: Date.now() - 1000,
     guardedLocalListener: (socket) => {
       const listener = listenerKinds.get(socket);
       return Boolean(listener && guard.isGuarded(listener));
     },
-    lookupPeer: (id) => id === nodeKeyId(peer.publicKey) ? { publicKey: peer.publicKey, tier: "observe" } : undefined,
+    lookupPeer: (id) => id === nodeKeyId(peer.publicKey) ? { publicKey: peer.publicKey, pqPublicKey: peer.pqSigning!.publicKey, tier: "observe" } : undefined,
     nonceClaim: new PeerNonceCache(), logger: { warn() {} } });
   const serve = (listener: "tcp" | "unix") => {
     const server = createServer((req, res) => { if (listener === "unix" || isRuntimeLoopbackTcpSocket(req.socket, port)) listenerKinds.set(req.socket, listener); void gate.gateHttpRequest(req, res, async () => {

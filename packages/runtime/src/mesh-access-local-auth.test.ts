@@ -1,3 +1,4 @@
+import { testNodeIdentity } from "./test-helpers/pq-node-identity.js";
 import { expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync, chmodSync, symlinkSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -9,7 +10,7 @@ import { createMeshIngressGate } from "./mesh-ingress-gate.js";
 import { meshRouteMatrixEntries } from "./mesh-route-matrix.js";
 import { accessTestKey } from "./test-helpers/access-fixture.test.ts";
 import { nodeKeyId } from "./node-identity.js";
-import { PeerNonceCache, signPeerRequest } from "./mesh-peer-auth.js";
+import { PeerNonceCache, signPeerRequestHybrid as signPeerRequest } from "./mesh-peer-auth.js";
 const secret = "a1".repeat(32);
 
 test("admin key is explicit owner-only material; Unicode and malformed values never throw or authenticate", () => {
@@ -26,8 +27,8 @@ test("admin key is explicit owner-only material; Unicode and malformed values ne
 
 test("protected gate authenticates TCP, Unix and upgrades even in verify-warn; relay headers cannot restore local trust", async () => {
   const dir = mkdtempSync(join(tmpdir(), "scoped-local-gate-"));
-  const peer = accessTestKey();
-  const gate = createMeshIngressGate({ mode: "verify-warn", localAdminKey: secret, destinationKeyId: "a".repeat(64), bootedAt: Date.now(), lookupPeer: (id) => id === nodeKeyId(peer.publicKey) ? { publicKey: peer.publicKey, tier: "observe" } : undefined, nonceClaim: new PeerNonceCache(), logger: { warn() {} } });
+  const peer = testNodeIdentity();
+  const gate = createMeshIngressGate({ mode: "verify-warn", localAdminKey: secret, destinationKeyId: "a".repeat(64), bootedAt: Date.now(), lookupPeer: (id) => id === nodeKeyId(peer.publicKey) ? { publicKey: peer.publicKey, pqPublicKey: peer.pqSigning!.publicKey, tier: "observe" } : undefined, nonceClaim: new PeerNonceCache(), logger: { warn() {} } });
   let executed = 0;
   const serve = () => createServer((req, res) => { void gate.gateHttpRequest(req, res, async () => { executed++; res.writeHead(200); res.end("operator"); }); });
   const tcp = serve(), unix = serve();

@@ -572,11 +572,29 @@ WHERE latest.invocation_id = inv.id
     description: "Adds per-thread agent subscriptions and durable message-wake deduplication for Vercel Board rooms.",
     apply(database) { database.exec(VERCEL_BOARD_ROOM_ROUTER_SQL); },
   },
+  {
+    // Scout 0.7.2: guests sign hybrid Ed25519 + ML-DSA-65, verified against
+    // the ML-DSA-65 key stored with their grant. Additive and nullable.
+    id: "guest-grants-pq-key",
+    description: "Adds pq_public_key to guest_grants for hybrid guest request signatures.",
+    apply(database) {
+      if (hasTable(database, "guest_grants") && !hasColumn(database, "guest_grants", "pq_public_key")) {
+        database.exec("ALTER TABLE guest_grants ADD COLUMN pq_public_key TEXT");
+      }
+    },
+  },
 ];
 
 export function configureControlPlaneDatabase(database: ControlPlaneSqliteDatabase): void {
   // busy_timeout must be set before WAL, because journal_mode can need a write lock.
   database.exec("PRAGMA busy_timeout = 5000;");
+  // Enable incremental auto_vacuum on virgin databases before the first table is
+  // written so BrokerStorageMaintenance can return freed pages to the OS without
+  // blocking on a full offline VACUUM.
+  const pageCount = (database.query("PRAGMA page_count").get() as { page_count?: number } | null)?.page_count ?? 0;
+  if (pageCount === 0) {
+    database.exec("PRAGMA auto_vacuum = INCREMENTAL;");
+  }
   database.exec("PRAGMA journal_mode = WAL;");
   database.exec("PRAGMA synchronous = NORMAL;");
   database.exec("PRAGMA foreign_keys = ON;");

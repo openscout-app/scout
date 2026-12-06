@@ -220,20 +220,20 @@ test("Scoutbot's configured stdio server reads a turn attachment from its own Sc
 test("default, additive groups and full partition the actual local registrations", async () => {
   const names = (env: NodeJS.ProcessEnv) => withClient({ env }, async c => (await c.listTools()).tools.map(t => t.name).sort());
   const defaults = await names({});
-  expect(defaults).toHaveLength(53);
+  expect(defaults).toHaveLength(54);
   expect(defaults).toEqual([
     "agents_resolve", "agents_search", "ask", "attachments_read", "broker_feed",
-    "browser_click", "browser_close", "browser_fill", "browser_open", "browser_profiles",
-    "browser_resize", "browser_screenshot", "browser_snapshot", "browser_status", "browser_tabs",
-    "current_reply_context",
+    "current_reply_context", "feedback_send",
     "hosts_list", "invocations_get", "invocations_wait", "messages_channel", "messages_inbox", "reply",
     "rooms_convene", "rooms_convene_status", "rooms_read", "rooms_say",
-    "scout_computer_act", "scout_computer_drive_begin", "scout_computer_drive_note",
-    "scout_computer_drive_release", "scout_computer_drive_status", "scout_computer_focus",
-    "scout_computer_inspect", "scout_computer_layer_close", "scout_computer_layer_open",
-    "scout_computer_layer_pip", "scout_computer_layer_place", "scout_computer_layer_share", "scout_computer_layer_snapshot", "scout_computer_layer_status",
-    "scout_computer_screenshot", "scout_computer_status", "scout_computer_windows",
-    "scout_wm_distribute", "scout_wm_place", "scout_wm_stage", "scout_wm_undo", "scout_wm_windows",
+    "scua_act",
+    "scua_browser_click", "scua_browser_close", "scua_browser_fill", "scua_browser_open", "scua_browser_profiles",
+    "scua_browser_resize", "scua_browser_screenshot", "scua_browser_snapshot", "scua_browser_status", "scua_browser_tabs",
+    "scua_drive_begin", "scua_drive_note", "scua_drive_release", "scua_drive_status", "scua_focus",
+    "scua_inspect", "scua_layer_close", "scua_layer_open",
+    "scua_layer_pip", "scua_layer_place", "scua_layer_share", "scua_layer_snapshot", "scua_layer_status",
+    "scua_screenshot", "scua_status", "scua_windows",
+    "scua_wm_distribute", "scua_wm_place", "scua_wm_stage", "scua_wm_undo", "scua_wm_windows",
     "session_attach_current", "session_peek", "sessions_radar", "show", "whoami",
   ]);
   const legacyFlag = { OPENSCOUT_EXPOSE_DEPRECATED_INVOCATIONS_ASK: "1" };

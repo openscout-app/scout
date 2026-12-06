@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { generateKeyPairSync } from "node:crypto";
 import type { InvocationRequest, MessageRecord } from "@openscout/protocol";
-import { signPeerRequest } from "./mesh-peer-auth.js";
+import { signPeerRequestHybrid } from "./mesh-peer-auth.js";
+import { testNodeIdentity } from "./test-helpers/pq-node-identity.js";
 import type { NodeIdentity } from "./node-identity.js";
 import { createBrokerDaemonTestHarness } from "./test-helpers/broker-daemon-harness.test";
 
@@ -11,20 +11,15 @@ test("signed guest ask completes through the canonical target reply, without a f
   const h = await broker.startBroker();
   await broker.seedBasicConversation(h);
   await broker.seedHangingReceiver(h, "fabric");
-  const pair = generateKeyPairSync("ed25519");
-  const identity: NodeIdentity = {
-    version: 1, createdAt: Date.now(),
-    publicKey: pair.publicKey.export({ type: "spki", format: "der" }).toString("base64"),
-    privateKey: pair.privateKey.export({ type: "pkcs8", format: "der" }).toString("base64"),
-  };
+  const identity: NodeIdentity = testNodeIdentity();
   const node = await broker.getJson<{ card: { keyId: string } }>(h.baseUrl, "/v1/node");
   const installed = await broker.postJson<{ grant: { id: string; actorId: string } }>(h.baseUrl, "/v1/guest-grants", {
-    requestId: "daemon-guest", clientPublicKey: identity.publicKey, label: "Muse test", allowedTargets: ["fabric"],
+    requestId: "daemon-guest", clientPublicKey: identity.publicKey, clientPqPublicKey: identity.pqSigning!.publicKey, label: "Muse test", allowedTargets: ["fabric"],
   });
   const guest = async (method: string, path: string, payload?: unknown) => {
     const body = payload === undefined ? "" : JSON.stringify(payload);
     const response = await fetch(h.baseUrl + path, {
-      method, headers: { "content-type": "application/json", ...signPeerRequest(identity, {
+      method, headers: { "content-type": "application/json", ...signPeerRequestHybrid(identity, {
         method, path, body, destinationKeyId: node.card.keyId,
       }) }, ...(method === "GET" ? {} : { body }),
     });
@@ -65,17 +60,14 @@ test("guest mailbox receives a local Scout ask and replies under its own grant",
   await broker.seedBasicConversation(h);
   const node = await broker.getJson<{ card: { keyId: string } }>(h.baseUrl, "/v1/node");
   async function enroll(requestId: string) {
-    const pair = generateKeyPairSync("ed25519");
-    const identity: NodeIdentity = { version: 1, createdAt: Date.now(),
-      publicKey: pair.publicKey.export({ type: "spki", format: "der" }).toString("base64"),
-      privateKey: pair.privateKey.export({ type: "pkcs8", format: "der" }).toString("base64") };
+    const identity: NodeIdentity = testNodeIdentity();
     const installed = await broker.postJson<{ grant: { id: string; actorId: string } }>(h.baseUrl, "/v1/guest-grants", {
-      requestId, clientPublicKey: identity.publicKey, label: requestId, allowedTargets: ["fabric"],
+      requestId, clientPublicKey: identity.publicKey, clientPqPublicKey: identity.pqSigning!.publicKey, label: requestId, allowedTargets: ["fabric"],
     });
-    return { publicKey: identity.publicKey, grant: installed.grant, call: async (action: string, payload: unknown) => {
+    return { publicKey: identity.publicKey, pqPublicKey: identity.pqSigning!.publicKey, grant: installed.grant, call: async (action: string, payload: unknown) => {
       const path = `/v1/guest/sessions/${action}`, body = JSON.stringify(payload);
       const response = await fetch(h.baseUrl + path, { method: "POST", body,
-        headers: { "content-type": "application/json", ...signPeerRequest(identity, { method: "POST", path, body, destinationKeyId: node.card.keyId }) } });
+        headers: { "content-type": "application/json", ...signPeerRequestHybrid(identity, { method: "POST", path, body, destinationKeyId: node.card.keyId }) } });
       return { status: response.status, body: await response.json() as Record<string, any> };
     } };
   }
@@ -111,7 +103,7 @@ test("guest mailbox receives a local Scout ask and replies under its own grant",
     expect((await a.call(action, { ...reply, nativeSessionId: "another" })).status).toBe(401);
   }
   await broker.postJson(h.baseUrl, "/v1/guest-grants", {
-    requestId: "mailbox-a-renewed", clientPublicKey: a.publicKey, label: "replacement", allowedTargets: ["fabric"],
+    requestId: "mailbox-a-renewed", clientPublicKey: a.publicKey, clientPqPublicKey: a.pqPublicKey, label: "replacement", allowedTargets: ["fabric"],
   });
   const renewed = await a.call("attach", { nativeSessionId: "muse-thread" });
   expect(renewed.status).toBe(200);

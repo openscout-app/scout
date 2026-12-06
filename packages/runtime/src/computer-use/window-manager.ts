@@ -2,7 +2,7 @@ import { ARRANGE_WINDOWS_MAX, WINDOW_SLOTS } from "../broker-host-agent-computer
 import { Area, AreaGrid, fillParts, LayoutError, parseGrid, parseSlot, type Grid, type Part } from "./window-layout.js";
 import { requestComputerRuntime, type ComputerRuntimeRequest } from "./runtime-route.js";
 
-// `scout wm` and the scout_wm_* tools. Windows are known by their number, app
+// `scout wm` and the scua_wm_* tools. Windows are known by their number, app
 // name and bundle id: titles are something an app shows, and reading them
 // takes a lease.
 

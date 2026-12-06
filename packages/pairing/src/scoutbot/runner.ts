@@ -10,6 +10,8 @@ import type {
   OutgoingAttachmentInput,
 } from "../core/broker/service.ts";
 import type { ActorIdentity } from "@openscout/protocol";
+import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/broker-api";
+import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/broker-process-manager";
 import { resolveOperatorName } from "@openscout/runtime/config";
 import {
   loadScoutBrokerContext,
@@ -940,17 +942,19 @@ async function postJson<T = { ok: true }>(
     ? setTimeout(() => controller.abort(), options.timeoutMs)
     : null;
   try {
-    const res = await fetch(new URL(path, baseUrl), {
+    const result = await requestScoutBrokerJson<T>(baseUrl, path, {
       method: "POST",
-      headers: { "content-type": "application/json", ...assistantClaimHeaders() },
-      body: JSON.stringify(body),
+      headers: assistantClaimHeaders(),
+      body,
+      socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl),
       ...(controller ? { signal: controller.signal } : {}),
     });
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      throw new Error(`POST ${path} ${res.status}${text ? ` - ${text}` : ""}`);
+    return result ?? ({ ok: true } as T);
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError) {
+      throw new Error(`POST ${path} ${error.status}${error.body ? ` - ${error.body}` : ""}`);
     }
-    return await res.json().catch(() => ({ ok: true }) as T);
+    throw error;
   } finally {
     if (timer) clearTimeout(timer);
   }

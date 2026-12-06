@@ -4,6 +4,7 @@ import { generateKeyPairSync } from "node:crypto";
 import {
   TrustEnrollmentService,
   buildSignedNodeCard,
+  generateNodePqSigningKeyPair,
   nodeFingerprint,
   nodeKeyId,
   type NodeIdentity,
@@ -157,6 +158,7 @@ function testIdentity(): NodeIdentity {
     publicKey: publicKey.export({ type: "spki", format: "der" }).toString("base64"),
     privateKey: privateKey.export({ type: "pkcs8", format: "der" }).toString("base64"),
     createdAt: Date.now(),
+    pqSigning: generateNodePqSigningKeyPair(),
   };
 }
 
@@ -270,6 +272,7 @@ describe("mesh enrollment handshake", () => {
     expect(wire.grantBodies).toEqual([{
       keyId: wire.responderCard.keyId,
       publicKey: wire.responderCard.publicKey,
+      pqSigningPublicKey: wire.responderCard.pqSigning!.publicKey,
       fingerprint: wire.responderCard.fingerprint,
       nodeId: "node-peer",
       label: "peer-node",
@@ -439,6 +442,7 @@ describe("mesh-extension HTTPS SAS enrollment and host resolution", () => {
     expect(grantBodies).toEqual([{
       keyId: responderCard.keyId,
       publicKey: responderCard.publicKey,
+      pqSigningPublicKey: responderCard.pqSigning!.publicKey,
       fingerprint: responderCard.fingerprint,
       nodeId: "node-peer",
       label: "peer-node",

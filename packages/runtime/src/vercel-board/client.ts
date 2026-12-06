@@ -39,6 +39,9 @@ export interface VercelBoardTransport {
   message(id: string): Promise<VercelBoardWireMessage | null>;
   post(input: { channel?: string; re?: string; text: string; labels?: Record<string, string>; id: string; noSync?: boolean }): Promise<VercelBoardWireMessage>;
   postById(id: string): Promise<VercelBoardWireMessage | null>;
+  edit?(id: string, text: string, options?: { revision?: number }): Promise<{ ok: true }>;
+  createSchema?(input: { name: string; version: number; description?: string; schema: Record<string, unknown> }): Promise<{ schema: Record<string, unknown>; created: boolean }>;
+  schemas?(): Promise<Array<Record<string, unknown>>>;
   createTask(input: { channel: string; text: string; labels?: Record<string, string>; id: string; needs?: string[]; noSync?: boolean }): Promise<VercelBoardWireMessage>;
   createBatch(input: { channel: string; tasks: VercelBoardPlanTask[]; id: string; noSync?: boolean }): Promise<VercelBoardWireMessage[]>;
   batch(id: string): Promise<VercelBoardWireMessage[] | null>;
@@ -249,6 +252,22 @@ export class VercelBoardHttpTransport implements VercelBoardTransport {
       if (error instanceof VercelBoardHttpError && error.status === 404) return null;
       throw error;
     }
+  }
+
+  async edit(id: string, text: string, options?: { revision?: number }): Promise<{ ok: true }> {
+    const body = { text, ...(Number.isInteger(options?.revision) ? { revision: options!.revision } : {}) };
+    await this.request<Record<string, any>>("POST", `/messages/${encodeURIComponent(id)}/edit`, { body, operation: "edit" });
+    return { ok: true };
+  }
+
+  async createSchema(input: { name: string; version: number; description?: string; schema: Record<string, unknown> }): Promise<{ schema: Record<string, unknown>; created: boolean }> {
+    const answer = await this.request<Record<string, any>>("POST", "/schemas", { body: input, operation: "create_schema" });
+    return { schema: (answer.schema && typeof answer.schema === "object" ? answer.schema : {}) as Record<string, unknown>, created: answer.created === true };
+  }
+
+  async schemas(): Promise<Array<Record<string, unknown>>> {
+    const answer = await this.request<Record<string, any>>("GET", "/schemas", { operation: "schemas" });
+    return Array.isArray(answer.schemas) ? answer.schemas as Array<Record<string, unknown>> : Array.isArray(answer) ? answer as Array<Record<string, unknown>> : [];
   }
 
   async createTask(input: { channel: string; text: string; labels?: Record<string, string>; id: string; needs?: string[]; noSync?: boolean }) {

@@ -29,6 +29,7 @@ import { deliverScoutRequest, prepareScoutSessionReply } from "./delivery-client
 import { createHash } from "node:crypto";
 import { canonicalRequest } from "./broker-request-receipts.js";
 import { BrokerDeliveryAcceptanceService, defaultTaskWorkItemTitle, validateTaskDelivery, type BrokerDeliveryAcceptanceServiceOptions } from "./broker-delivery-acceptance-service.js";
+import { workRetryFreshCardlessCompletion } from "./broker-work-retry.js";
 import type { InvocationResolution } from "./broker-delivery-routing.js";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 
@@ -131,6 +132,7 @@ function createHarness(input: {
   isOperatorTarget?: (payload: ScoutDeliverRequest) => boolean;
   isScoutTarget?: (payload: ScoutDeliverRequest) => boolean;
   cardlessEndpointHarness?: AgentEndpoint["harness"];
+  cardlessEndpointOverride?: Partial<AgentEndpoint>;
   runtimeCatalog?: ScoutOwnedRuntimeCatalog;
   now?: number;
   requestReceipts?: BrokerRequestReceipts;
@@ -156,6 +158,7 @@ function createHarness(input: {
   const dispatchedInvocations: InvocationRequest[] = [];
   const cardlessProjectSessionCalls: Array<{
     projectPath: string;
+    host?: string;
     execution?: InvocationRequest["execution"];
     projectAgent?: ScoutDeliverRequest["projectAgent"];
     workspace?: "new_worktree";
@@ -241,6 +244,7 @@ function createHarness(input: {
         sessionId: "session-cardless",
         harness: input.cardlessEndpointHarness ?? "codex",
         metadata: { cardless: true },
+        ...input.cardlessEndpointOverride,
       });
       return {
         kind: "resolved_session",
@@ -1710,6 +1714,34 @@ describe("explicit completion local rollout", () => {
     for (const endpoint of [testEndpoint({ nodeId: "remote" }), testEndpoint({ transport: "http", metadata: { externalSession: true } })]) {
       const h = createHarness({ snapshot: testSnapshot({ endpoints: { [endpoint.id]: endpoint } }) });
       await expect(h.service.accept(payload)).rejects.toThrow("completion_route_unsupported"); expect(h.acceptedInvocations).toEqual([]);
+    }
+  });
+  test("internal cardless retry provisions and pins a fresh local endpoint while public callers stay rejected", async () => {
+    const retryPayload: ScoutDeliverRequest = {
+      requestId: "retry-explicit-1", requesterId: "operator", requesterNodeId: "node-1", intent: "consult", body: "inspect",
+      target: { kind: "project_path", projectPath: "/tmp/project" }, completion: { mode: "explicit" },
+      execution: { harness: "claude", session: "new" },
+    };
+    const publicHarness = createHarness({ cardlessEndpointHarness: "claude" });
+    await expect(publicHarness.service.accept(retryPayload)).rejects.toThrow("completion_route_unsupported");
+    expect(publicHarness.cardlessProjectSessionCalls).toEqual([]);
+
+    const retryHarness = createHarness({ cardlessEndpointHarness: "claude" });
+    const marked = Object.defineProperty({ ...retryPayload }, workRetryFreshCardlessCompletion, { value: true });
+    await retryHarness.service.accept(marked);
+    expect(retryHarness.cardlessProjectSessionCalls[0]).toMatchObject({ projectPath: "/tmp/project", host: "node-1", execution: { harness: "claude", session: "new" } });
+    expect(retryHarness.acceptedInvocations[0]).toMatchObject({
+      targetNodeId: "node-1",
+      metadata: { completion: { mode: "explicit" }, completionLocalNodeId: "node-1", completionEndpointId: "endpoint-cardless" },
+    });
+    expect(retryHarness.dispatchedInvocations[0]?.metadata?.completionFlightId).toBe("flight-1");
+
+    for (const override of [{ nodeId: "remote" }, { transport: "http" as const }, { metadata: { cardless: true, externalSession: true } }]) {
+      const badEndpointHarness = createHarness({ cardlessEndpointHarness: "claude", cardlessEndpointOverride: override });
+      const markedRetry = Object.defineProperty({ ...retryPayload }, workRetryFreshCardlessCompletion, { value: true });
+      await expect(badEndpointHarness.service.accept(markedRetry)).rejects.toThrow("completion_route_unsupported");
+      expect(badEndpointHarness.acceptedInvocations).toEqual([]);
+      expect(badEndpointHarness.dispatchedInvocations).toEqual([]);
     }
   });
 });

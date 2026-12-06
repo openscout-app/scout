@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { buildManagedAgentEnvironment } from "./managed-agent-environment.js";
 import { createMeshPeerFetch } from "./mesh-peer-client.js";
+import { buildSignedNodeCard, loadOrCreateNodeIdentity } from "./node-identity.js";
 import {
   OtlpTraceExporter,
   configureOtlpTracingFromEnv,
@@ -81,14 +85,25 @@ describe("W3C Trace Context parsing, formatting, and propagation", () => {
     const rootHeader = `00-${"c".repeat(32)}-${"d".repeat(16)}-01`;
     const rootParent = parseTraceparent(rootHeader, "scout=mesh")!;
 
+    const identityDir = mkdtempSync(join(tmpdir(), "openscout-trace-test-"));
     try {
+      const localIdentity = loadOrCreateNodeIdentity(join(identityDir, "local"));
+      const peerIdentity = loadOrCreateNodeIdentity(join(identityDir, "peer"));
+      const card = buildSignedNodeCard(peerIdentity, {
+        nodeId: "peer-1",
+        label: "Peer",
+        version: "0.7.3-test",
+        capabilities: ["broker"],
+        endpoints: [],
+      });
       const seenOutboundHeaders: Array<string | null> = [];
       const seenOutboundStates: Array<string | null> = [];
       const peerFetch = createMeshPeerFetch({
+        identity: localIdentity,
         fetchImpl: (async (url, init) => {
           const target = String(url);
           if (target.endsWith("/v1/node")) {
-            return new Response(JSON.stringify({ id: "peer-1" }), { status: 200 });
+            return new Response(JSON.stringify({ id: "peer-1", card }), { status: 200 });
           }
           const headers = new Headers(init?.headers);
           seenOutboundHeaders.push(headers.get("traceparent"));
@@ -145,6 +160,7 @@ describe("W3C Trace Context parsing, formatting, and propagation", () => {
       expect(outbound?.spanId).toBe(clientSpan!.spanId);
     } finally {
       unsubscribe();
+      rmSync(identityDir, { recursive: true, force: true });
     }
   });
 

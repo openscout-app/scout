@@ -11,7 +11,7 @@ import {
   readProjectConfig,
   readRelayAgentOverrides,
 } from "@openscout/runtime/setup";
-import { isCodingAgentHost } from "@openscout/runtime";
+import { detectCodingAgentHost, isCodingAgentHost } from "@openscout/runtime";
 import { resolveOperatorName } from "@openscout/runtime/config";
 
 export function resolveScoutAgentName(agentName?: string | null): string {
@@ -150,9 +150,16 @@ export async function resolveScoutSenderId(
   const herdrAgentName = resolveHerdrAgentName(env);
   const projectRoot = await findNearestProjectRoot(currentDirectory);
   if (!projectRoot) {
-    return herdrAgentName
-      ? buildRelayAgentInstance(herdrAgentName, currentDirectory).id
-      : resolveOperatorName();
+    if (herdrAgentName) {
+      return buildRelayAgentInstance(herdrAgentName, currentDirectory).id;
+    }
+    const codingAgentHost = detectCodingAgentHost(env);
+    if (codingAgentHost) {
+      const directorySlug = normalizeAgentSelectorSegment(basename(currentDirectory));
+      const definitionId = directorySlug || codingAgentHost.harness || "agent";
+      return buildRelayAgentInstance(definitionId, currentDirectory).id;
+    }
+    return resolveOperatorName();
   }
   return inferSenderIdForProjectRoot(
     projectRoot,

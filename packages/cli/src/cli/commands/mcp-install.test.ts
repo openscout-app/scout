@@ -180,6 +180,56 @@ describe("shared Scout MCP install", () => {
     expect(calls.every((call) => call.args[1] === "get")).toBe(true);
     expect(lines).toContain(`[codex] Would run: /tmp/codex mcp add scout --url ${SHARED_URL}`);
   });
+
+  test("dry-run distinguishes opt-in on disk from a live listening server", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-shared-mcp-"));
+    writeSharedMcpOptIn(dir, { port: 43115, profile: "default" }, 1);
+
+    const downLines = await enableSharedScoutMcp(sharedInput(dir, [], {
+      dryRun: true,
+      probeServer: async () => ({ reachable: false, profile: null, status: null, error: "ECONNREFUSED" }),
+    }));
+    expect(downLines[0]).toContain("says \"on\"");
+    expect(downLines[0]).toContain("no shared Scout MCP server is listening");
+    expect(downLines[0]).toContain("ECONNREFUSED");
+    expect(downLines[0]).not.toContain("is already on");
+
+    const upLines = await enableSharedScoutMcp(sharedInput(dir, [], {
+      dryRun: true,
+      probeServer: async () => ({ reachable: true, profile: "default", status: 200, error: null }),
+    }));
+    expect(upLines[0]).toContain("is on and listening at");
+  });
+
+  test("discovers running service state directory and surfaces both directories on mismatch", async () => {
+    const root = mkdtempSync(join(tmpdir(), "scout-shared-mcp-mismatch-"));
+    const cliDir = join(root, ".openscout", "state");
+    const serviceDir = join(root, "Library", "Application Support", "OpenScout");
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(cliDir, { recursive: true });
+    mkdirSync(serviceDir, { recursive: true });
+    writeSharedMcpOptIn(cliDir, { port: 43115, profile: "default" }, 1);
+
+    const calls: Call[] = [];
+    const lines = await enableSharedScoutMcp({
+      env: { HOME: root },
+      hosts: ["codex"],
+      dryRun: false,
+      serviceSupportDirectory: serviceDir,
+      serviceSupportSource: join(root, "Library", "LaunchAgents", "app.openscout.plist"),
+      instance: { name: "prod", isProd: true },
+      port: 43115,
+      resolveHostPath: () => "/tmp/codex",
+      run: recordingRunner(calls),
+      waitForServer: async () => true,
+    });
+
+    expect(lines[0]).toContain("State directory mismatch");
+    expect(lines[0]).toContain(cliDir);
+    expect(lines[0]).toContain(serviceDir);
+    expect(lines[1]).toContain("not watching");
+    expect(readSharedMcpOptIn(serviceDir)?.state).toBe("on");
+  });
 });
 
 test("a shared install verifies the running profile, not just an answering port", async () => {

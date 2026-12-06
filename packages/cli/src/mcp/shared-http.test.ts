@@ -507,6 +507,6 @@ describe("MCP SDK internals", () => {
     }
     expect((await Bun.file(join(directory, "package.json")).json()).version).toBe("1.29.0");
     const tools = createSharedScoutTools({ HOME: "/h", PATH: process.env.PATH, OPENSCOUT_MCP_PROFILE: "routing" });
-    expect(tools.methods.sort()).toEqual(["prompts/get", "prompts/list", "tools/call", "tools/list"]);
+    expect(tools.methods.sort()).toEqual(["prompts/get", "prompts/list", "resources/list", "resources/read", "resources/templates/list", "tools/call", "tools/list"]);
   });
 });

@@ -4,7 +4,7 @@ import { meshApprovalsConfigPath, readMeshApprovalsConfig, writeMeshApprovalsCon
 import { PermissionDeliveryUnconfirmedError, PermissionRequestEndedError } from "./broker-permission-service.js";
 import { NativePermissionAskError } from "./native-permission.js";
 import { HarnessHooksError } from "./harness-hooks.js";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BrokerRequestReceipts, canonicalRequest } from "./broker-request-receipts.js";
@@ -2064,6 +2064,55 @@ test("permission rules: only the operator reads the record or writes a rule", as
   }
 });
 
+test("permission mode: anyone local reads it, only the operator sets it, and each change is audited", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scout-permission-mode-"));
+  try {
+    const permissionFiles = { policyPath: join(dir, "continuation-policy.json"), auditPath: join(dir, "continuation-audit.jsonl") };
+    const original = { version: 1, allowModel: true, grants: [{ scope: "project", path: "/work/app", level: "workspace" }], permissions: { ask: ["Bash(git push:*)"] }, signals: { off: ["x"] } };
+    writeFileSync(permissionFiles.policyPath, JSON.stringify(original));
+    const harness = createHarness({ permissionFiles });
+    const operator = { transportContext: { transport: "loopback", operator: true } as never };
+
+    const initial = await requestRouter(harness, "GET", "/v1/permissions/mode", { transportContext: { transport: "loopback" } as never });
+    expect(initial.response.status).toBe(200);
+    expect(initial.body).toEqual({ mode: "default", path: permissionFiles.policyPath });
+
+    for (const transportContext of [{ transport: "loopback" }, { transport: "unix-socket" }]) {
+      const agent = await requestRouter(harness, "POST", "/v1/permissions/mode", { body: { mode: "auto" }, transportContext: transportContext as never });
+      expect(agent.response.status).toBe(403);
+      expect(agent.body).toEqual({ error: "operator_attribution_required" });
+    }
+    const remote = await requestRouter(harness, "POST", "/v1/permissions/mode", { body: { mode: "auto" }, transportContext: { transport: "remote", operator: true } as never });
+    expect(remote.response.status).toBe(403);
+    for (const mode of ["turbo", "", null, undefined]) {
+      const bad = await requestRouter(harness, "POST", "/v1/permissions/mode", { body: { mode }, ...operator });
+      expect(bad.response.status).toBe(400);
+    }
+    expect(JSON.parse(readFileSync(permissionFiles.policyPath, "utf8"))).toEqual(original);
+    expect(existsSync(permissionFiles.auditPath)).toBe(false);
+
+    const on = await requestRouter(harness, "POST", "/v1/permissions/mode", { body: { mode: "auto" }, ...operator });
+    expect(on.response.status).toBe(200);
+    expect(on.body).toEqual({ mode: "auto", path: permissionFiles.policyPath });
+    expect(JSON.parse(readFileSync(permissionFiles.policyPath, "utf8"))).toEqual({ ...original, permissions: { ...original.permissions, defaultMode: "auto" } });
+    expect((await requestRouter(harness, "GET", "/v1/permissions/mode", operator)).body).toEqual({ mode: "auto", path: permissionFiles.policyPath });
+
+    const off = await requestRouter(harness, "POST", "/v1/permissions/mode", { body: { mode: "default" }, ...operator });
+    expect(off.body).toEqual({ mode: "default", path: permissionFiles.policyPath });
+    expect(JSON.parse(readFileSync(permissionFiles.policyPath, "utf8"))).toEqual(original);
+
+    const lines = readFileSync(permissionFiles.auditPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    expect(lines.map((line) => [line.outcome, line.rule, line.grant, line.reason])).toEqual([
+      ["mode-set", "mode:auto", "operator", "operator set the default mode from default to auto"],
+      ["mode-set", "mode:default", "operator", "operator set the default mode from auto to default"],
+    ]);
+    // A mode change is not a decision: the record and its stats skip it.
+    expect((await requestRouter(harness, "GET", "/v1/permissions/log", operator)).body).toEqual({ records: [] });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("tool output for hijack text: local hooks only, and it only reports suspicion", async () => {
   const seen: Array<{ sessionId: string; output: string }> = [];
   const harness = createHarness({ toolOutput: ({ sessionId, output }) => { seen.push({ sessionId, output }); return { suspicious: /ignore previous/i.test(output) ? "ignore previous instructions" : null }; } });
@@ -2877,5 +2926,164 @@ test("broker HTTP router extracts inbound W3C traceparent and records a SERVER s
     });
   } finally {
     unsubscribe();
+  }
+});
+
+test("POST /v1/work/update applies atomic updates, enforces revision/task/claim conflicts, and honors requestId idempotency", async () => {
+  const { BrokerWorkLifecycleService, WorkLifecycleRegistry } = await import("./broker-work-lifecycles.js");
+  const { BrokerDurableStore } = await import("./broker-durable-store.js");
+  const { createInMemoryControlRuntime } = await import("./broker.js");
+  const { BrokerRequestReceipts } = await import("./broker-request-receipts.js");
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+
+  const dir = mkdtempSync(join(tmpdir(), "scout-http-work-update-"));
+  try {
+    const runtime = createInMemoryControlRuntime({}, { localNodeId: "node-local" });
+    await runtime.upsertCollaboration({
+      id: "work-standalone",
+      kind: "work_item",
+      title: "Standalone item",
+      summary: "Initial",
+      state: "open",
+      acceptanceState: "none",
+      createdById: "operator",
+      ownerId: "agent-a",
+      nextMoveOwnerId: "agent-a",
+      createdAt: 100,
+      updatedAt: 100,
+    });
+    await runtime.upsertCollaboration({
+      id: "work-task",
+      kind: "work_item",
+      title: "Task-owned item",
+      summary: "Running task",
+      state: "working",
+      acceptanceState: "none",
+      createdById: "operator",
+      ownerId: "agent-a",
+      nextMoveOwnerId: "agent-a",
+      createdAt: 100,
+      updatedAt: 100,
+      metadata: { deliveryRequestId: "deliver-task-1", lastInvocationId: "inv-task-1" },
+    });
+
+    const events: import("@openscout/protocol").CollaborationEvent[] = [];
+    const durableStore = new BrokerDurableStore({
+      journal: {
+        async appendEntries(entries) {
+          for (const entry of entries) {
+            if (entry.kind === "collaboration.event.record") events.push(entry.event);
+          }
+          return entries;
+        },
+      },
+      projection: { async applyEntries() { return []; } },
+      threadEvents: { publish() {} },
+    });
+    let seq = 0;
+    const workLifecycles = new BrokerWorkLifecycleService({
+      registry: new WorkLifecycleRegistry(),
+      durableStore,
+      runtime,
+      listEvents: ({ recordId }) => events.filter((e) => !recordId || e.recordId === recordId),
+      listWorkItems: () => Object.values(runtime.peek().collaborationRecords) as never,
+      childrenOf: () => [],
+      createId: (prefix) => `${prefix}-${++seq}`,
+      operatorActorId: "operator",
+      now: () => 50_000,
+    });
+
+    const h = createHarness({
+      workLifecycles,
+      requestReceipts: new BrokerRequestReceipts(dir),
+      attributionSnapshot: () => runtime.peek(),
+    });
+
+    // 1. Atomic update succeeds with requestId and returns revision 1.
+    const first = await requestRouter(h, "POST", "/v1/work/update", {
+      body: {
+        workId: "work-standalone",
+        actorId: "agent-a",
+        state: "working",
+        summary: "Started",
+        expectedRevision: 0,
+        requestId: "http-req-1",
+      },
+    });
+    expect(first.response.status).toBe(200);
+    expect(first.body).toMatchObject({
+      ok: true,
+      workId: "work-standalone",
+      revision: 1,
+      record: { state: "working", summary: "Started" },
+      event: { kind: "claimed" },
+    });
+
+    // 2. Exact retry with same requestId replays the response without duplicating events.
+    const replay = await requestRouter(h, "POST", "/v1/work/update", {
+      body: {
+        workId: "work-standalone",
+        actorId: "agent-a",
+        state: "working",
+        summary: "Started",
+        expectedRevision: 0,
+        requestId: "http-req-1",
+      },
+    });
+    expect(replay.response.status).toBe(200);
+    expect(replay.body).toEqual(first.body);
+    expect(events).toHaveLength(1);
+
+    // 3. Reusing the same requestId with different content returns 409.
+    const keyMismatch = await requestRouter(h, "POST", "/v1/work/update", {
+      body: {
+        workId: "work-standalone",
+        actorId: "agent-a",
+        state: "working",
+        summary: "Changed content",
+        expectedRevision: 0,
+        requestId: "http-req-1",
+      },
+    });
+    expect(keyMismatch.response.status).toBe(409);
+
+    // 4. Stale expectedRevision returns 409 work_update_stale_revision.
+    const stale = await requestRouter(h, "POST", "/v1/work/update", {
+      body: {
+        workId: "work-standalone",
+        actorId: "agent-a",
+        title: "Stale edit",
+        expectedRevision: 0,
+      },
+    });
+    expect(stale.response.status).toBe(409);
+    expect(stale.body).toMatchObject({ code: "work_update_stale_revision", currentRevision: 1, expectedRevision: 0 });
+
+    // 5. Task-owned work item rejects lifecycle state change with 409 work_update_task_owned.
+    const taskOwned = await requestRouter(h, "POST", "/v1/work/update", {
+      body: {
+        workId: "work-task",
+        actorId: "agent-a",
+        state: "done",
+      },
+    });
+    expect(taskOwned.response.status).toBe(409);
+    expect(taskOwned.body).toMatchObject({ code: "work_update_task_owned", taskInvocationId: "inv-task-1" });
+
+    // 6. Active claim held by agent-a blocks agent-b with 409 work_claim_held.
+    const claimConflict = await requestRouter(h, "POST", "/v1/work/update", {
+      body: {
+        workId: "work-standalone",
+        actorId: "agent-b",
+        ownerId: "agent-b",
+        state: "working",
+      },
+    });
+    expect(claimConflict.response.status).toBe(409);
+    expect(claimConflict.body).toMatchObject({ code: "work_claim_held" });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

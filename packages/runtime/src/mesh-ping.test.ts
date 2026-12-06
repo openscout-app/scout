@@ -1,21 +1,20 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, test } from "bun:test";
-import { generateKeyPairSync } from "node:crypto";
+import { testNodeIdentity } from "./test-helpers/pq-node-identity.js";
+import { listPostQuantumRefusals, resetPostQuantumState } from "./post-quantum-policy.js";
 import type { NodeDefinition, TrustedPeerRecord } from "@openscout/protocol";
 import { buildSignedNodeCard, nodeKeyId, type NodeIdentity } from "./node-identity.js";
 import { createMeshPing, readPingBody, MESH_PING_MAX_BYTES } from "./mesh-ping.js";
 import { PeerTlsPinError, type PinnedHttpsClient } from "./mesh-pinned-https-client.js";
-function identity(): NodeIdentity {
-  const keys = generateKeyPairSync("ed25519");
-  return { version: 1, publicKey: keys.publicKey.export({ type: "spki", format: "der" }).toString("base64"),
-    privateKey: keys.privateKey.export({ type: "pkcs8", format: "der" }).toString("base64"), createdAt: Date.now() };
+function identity(options: { classical?: boolean } = {}): NodeIdentity {
+  return testNodeIdentity(options);
 }
-function fixture() {
-  const remote = identity(), local = identity(), pin = "a".repeat(64);
+function fixture(options: { classicalRemote?: boolean } = {}) {
+  const remote = identity({ classical: options.classicalRemote }), local = identity(), pin = "a".repeat(64);
   const card = buildSignedNodeCard(remote, { nodeId: "peer", label: "Peer", version: "test", capabilities: [],
     endpoints: ["https://peer.example"], tls: { spkiFingerprint: pin } });
   const nodes = [{ id: "peer", meshId: "mesh", name: "Peer", brokerUrl: "https://peer.example" }] as NodeDefinition[];
-  let peers = [{ keyId: nodeKeyId(remote.publicKey), nodeId: "peer", tlsSpkiFingerprint: pin }] as TrustedPeerRecord[];
+  let peers = [{ keyId: nodeKeyId(remote.publicKey), nodeId: "peer", label: "Peer", tlsSpkiFingerprint: pin }] as TrustedPeerRecord[];
   let signed = 0;
   const calls: { url: string; headers: Headers; pin: string }[] = [];
   const pinned = { fetch: async (url, channel, init) => {
@@ -67,6 +66,22 @@ describe("bounded runtime mesh ping", () => {
       await expect(createMeshPing(f.deps)("peer")).rejects.toBeDefined();
       expect(f.signed).toBe(0); expect(calls).toBe(1);
     }
+  });
+  test("Scout 0.7.2: an enrolled peer with a classical-only card is refused with the upgrade, unsigned", async () => {
+    resetPostQuantumState();
+    const f = fixture({ classicalRemote: true });
+    const failure = await createMeshPing(f.deps)("peer").then(() => null, (error) => error);
+    expect(failure).toMatchObject({ status: 502, code: "peer_not_post_quantum" });
+    expect(failure.detail).toContain("Scout test on Peer is not post-quantum");
+    expect(failure.detail).toContain("run `scout update` on that machine");
+    expect(f.signed).toBe(0);
+    expect(listPostQuantumRefusals()[0]).toMatchObject({ channel: "node-card", peer: "Peer", peerVersion: "test" });
+    resetPostQuantumState();
+  });
+  test("a verified hybrid card is handed to the key-learning hook before signing", async () => {
+    const f = fixture(); const learned: string[] = [];
+    await createMeshPing({ ...f.deps, onVerifiedPeerCard: (card) => { learned.push(card.pqSigning!.publicKey); } })("peer");
+    expect(learned).toEqual([f.card.pqSigning!.publicKey]);
   });
   test("revocation during card fetch is checked again before signing", async () => {
     const f = fixture(); f.deps.pinned.fetch = async () => { f.revoke(); return Response.json({ card: f.card }); };

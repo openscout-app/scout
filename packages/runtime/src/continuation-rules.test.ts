@@ -173,7 +173,8 @@ describe("policy file", () => {
     }, policy);
     expect(call("bun test")).toMatchObject({ act: "continue", rule: "Bash(bun test:*)", list: "allow" });
     expect(call("make")).toMatchObject({ act: "continue", rule: "mode:auto", list: "mode" });
-    expect(call("echo hi")).toMatchObject({ act: "notify", rule: "mode:auto" });
+    // Turbo: anything no disallow covers goes through, and the record says auto passed it.
+    expect(call("echo hi")).toMatchObject({ act: "continue", rule: "mode:auto", list: "mode" });
   });
 });
 

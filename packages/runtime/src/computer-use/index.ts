@@ -6,6 +6,7 @@
  * Nothing here starts a process, and a call that has no lease is refused.
  */
 import { randomUUID } from "node:crypto";
+import { resolveBrowserProfileProcess, type BrowserProfileProcess } from "../browser-use/scout-native.js";
 import { copyFile, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { resolve as resolvePath } from "node:path";
@@ -37,6 +38,11 @@ export type ScoutComputerOptions = {
    * Defaults to one request on its own connection, closed after the answer.
    */
   agentCallImpl?: ComputerAgentCall;
+  /**
+   * The running browser behind a Scout browser profile. Defaults to the managed
+   * Chrome adapter's own lookup (the profile's SingletonLock).
+   */
+  browserProfileImpl?: (profile: string) => Promise<BrowserProfileProcess | null>;
 };
 
 /** What a drive lease may touch. Bundle ids, or "agent-screen" for the agent's own screen. */
@@ -99,8 +105,31 @@ function agentUrlFor(port: number): string {
   return `ws://127.0.0.1:${port}`;
 }
 
-export function defaultAgentCapabilityTokenPath(): string {
-  return resolvePath(homedir(), "Library/Application Support/Computer/runtime/agent/capability-token");
+export const COMPUTER_PROGRAMMATIC_DIR = ".openscout/computer";
+export const COMPUTER_USER_DIR = "Library/Application Support/Scout Computer";
+const LEGACY_COMPUTER_DIR = "Library/Application Support/Computer";
+
+export function computerProgrammaticRoot(env: NodeJS.ProcessEnv = process.env): string {
+  const openscoutHome = env.OPENSCOUT_HOME?.trim() || env.SCOUT_HOME?.trim();
+  if (openscoutHome) return resolvePath(openscoutHome, "computer");
+  return resolvePath(homedir(), COMPUTER_PROGRAMMATIC_DIR);
+}
+
+export function defaultAgentCapabilityTokenPath(env: NodeJS.ProcessEnv = process.env): string {
+  return resolvePath(computerProgrammaticRoot(env), "runtime/agent/capability-token");
+}
+
+function legacyAgentCapabilityTokenPath(): string {
+  return resolvePath(homedir(), LEGACY_COMPUTER_DIR, "runtime/agent/capability-token");
+}
+
+async function readTrimmedToken(path: string): Promise<string | undefined> {
+  try {
+    const token = (await readFile(path, "utf8")).trim();
+    return token || undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -110,12 +139,12 @@ export function defaultAgentCapabilityTokenPath(): string {
  * host without Scout Computer).
  */
 export async function readAgentCapabilityToken(path: string): Promise<string | undefined> {
-  try {
-    const token = (await readFile(path, "utf8")).trim();
-    return token || undefined;
-  } catch {
-    return undefined;
+  const primary = await readTrimmedToken(path);
+  if (primary) return primary;
+  if (path === defaultAgentCapabilityTokenPath()) {
+    return readTrimmedToken(legacyAgentCapabilityTokenPath());
   }
+  return undefined;
 }
 
 /**
@@ -182,11 +211,12 @@ export interface ScoutComputerClient {
    * Opens the lease's own agent screen. `apps` (or `bundleId`) names up to four apps whose open windows
    * move there; they go back when the run ends. Each must be named on the lease.
    */
-  layerOpen(options?: ComputerLayerOpenOptions & ComputerLayerRef & { apps?: string[]; sharing?: ComputerScreenSharing }): Promise<ComputerReceipt>;
+  layerOpen(options?: ComputerLayerOpenOptions & ComputerLayerRef & { apps?: string[]; profile?: string; sharing?: ComputerScreenSharing }): Promise<ComputerReceipt>;
   /** Changes who else may use the agent screen this lease opened. Only for the opener. */
   layerShare(options: { sharing: ComputerScreenSharing } & ComputerLayerRef): Promise<ComputerReceipt>;
   /** Moves the named apps' open windows onto the lease's agent screen. */
-  layerPlace(options: { apps: string[] } & ComputerLayerRef): Promise<ComputerReceipt>;
+  /** `profile` names Scout's own browser: only that browser process moves, never another instance of its app. */
+  layerPlace(options: { apps?: string[]; profile?: string } & ComputerLayerRef): Promise<ComputerReceipt>;
   layerClose(options?: ComputerLayerRef): Promise<ComputerReceipt>;
   layerSnapshot(options?: { windowId?: number; full?: boolean; out?: string } & ComputerLayerRef): Promise<ComputerReceipt>;
   layerPip(options?: ComputerLayerRef): Promise<ComputerReceipt>;
@@ -198,13 +228,14 @@ export interface ScoutComputerClient {
     region?: { x: number; y: number; width: number; height: number };
     outputPath?: string;
   }): Promise<ComputerReceipt>;
-  /** Launches or brings forward an app, under a lease. `title` is refused. */
-  focus(options: ComputerTargetSelector & ComputerLeaseRef & { title?: string; launch?: boolean }): Promise<ComputerReceipt>;
-  inspect(options: ComputerTargetSelector & ComputerLeaseRef): Promise<ComputerReceipt>;
+  /** Launches or brings forward an app (or a specific existing window by windowId), under a lease. `title` is refused. */
+  focus(options: ComputerTargetSelector & ComputerLeaseRef & { windowId?: number; title?: string; launch?: boolean }): Promise<ComputerReceipt>;
+  inspect(options: ComputerTargetSelector & ComputerLeaseRef & { windowId?: number }): Promise<ComputerReceipt>;
   /** Every kind runs under a lease. `ocr` reads the target app's window. */
   act(options: {
     kind: ComputerActKind;
     target?: ComputerTargetSelector;
+    windowId?: number;
     leaseId?: string;
     driveToken?: string;
     x?: number;
@@ -296,6 +327,24 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
   // (the CLI, which is one process per command and has to hand it on).
   const runtimeDriveTokens = new Map<string, string>();
   let lastRuntimeLeaseId: string | undefined;
+  const browserProfile = options.browserProfileImpl ?? ((profile: string) => resolveBrowserProfileProcess(profile));
+
+  /**
+   * Scout's own browser, named by profile: its app's bundle id and the one pid
+   * that may move. The operator's own instance of the same app stays where it is.
+   */
+  async function profileTarget(tool: string, leaseId: string, profile: string | undefined):
+    Promise<{ target?: BrowserProfileProcess; receipt?: ComputerReceipt }> {
+    if (profile === undefined) return {};
+    const name = profile.trim();
+    if (!name) return { receipt: incomplete(tool, leaseId, "profile names a Scout browser profile, such as agent-browser.") };
+    const target = await browserProfile(name);
+    if (!target) {
+      return { receipt: incomplete(tool, leaseId,
+        `Scout's browser for profile ${name} is not running. Open a page in it first (scua_browser_open with profile ${name}), then place it.`) };
+    }
+    return { target };
+  }
 
   // Leases that ended while this process was using them, with the reason. The
   // operator pressed Stop or No, and a plain retry must get that answer again.
@@ -539,13 +588,22 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         if (!opts.key) return incomplete("key", leaseId, "pass key.");
         const target = targeted();
         if ("receipt" in target) return target.receipt;
-        return underLease("key", "input.key", "/key", leaseId, { ...target.body, key: opts.key, ...(opts.modifiers?.length ? { modifiers: opts.modifiers } : {}) });
+        return underLease("key", "input.key", "/key", leaseId, {
+          ...target.body,
+          ...(opts.windowId !== undefined ? { windowId: opts.windowId } : {}),
+          key: opts.key,
+          ...(opts.modifiers?.length ? { modifiers: opts.modifiers } : {}),
+        });
       }
       case "type": {
         if (opts.text === undefined) return incomplete("type", leaseId, "pass text.");
         const target = targeted();
         if ("receipt" in target) return target.receipt;
-        return underLease("type", "input.text", "/text", leaseId, { ...target.body, text: opts.text });
+        return underLease("type", "input.text", "/text", leaseId, {
+          ...target.body,
+          ...(opts.windowId !== undefined ? { windowId: opts.windowId } : {}),
+          text: opts.text,
+        });
       }
       case "ax_press":
       case "ax_set": {
@@ -555,6 +613,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         if ("receipt" in target) return target.receipt;
         return underLease(opts.kind, set ? "ui.setValue" : "ui.press", set ? "/set-value" : "/press", leaseId, {
           ...target.body,
+          ...(opts.windowId !== undefined ? { windowId: opts.windowId } : {}),
           label: opts.title,
           ...(opts.role ? { role: opts.role } : {}),
           ...(set ? { value: opts.value } : {}),
@@ -564,7 +623,10 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         // The text in one app's window. The app is named so the host can check it against the lease.
         const target = targeted();
         if ("receipt" in target) return target.receipt;
-        return underLease("ocr", "capture.ocr", "/ocr", leaseId, target.body);
+        return underLease("ocr", "capture.ocr", "/ocr", leaseId, {
+          ...target.body,
+          ...(opts.windowId !== undefined ? { windowId: opts.windowId } : {}),
+        });
       }
       default:
         return incomplete(opts.kind, leaseId, "the host has no leased form of it.");
@@ -726,10 +788,17 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       rememberDriveToken(opts);
       const gate = await leaseGate("layer_place", opts.leaseId);
       if (gate.use === "refuse") return gate.receipt;
-      const apps = (opts.apps ?? []).map((app) => app.trim()).filter(Boolean);
-      if (!apps.length || apps.length > 4) return incomplete("layer_place", gate.leaseId, "pass apps: 1 to 4 bundle ids, each named on the lease.");
+      const browser = await profileTarget("layer_place", gate.leaseId, opts.profile);
+      if (browser.receipt) return browser.receipt;
+      const apps = [...(opts.apps ?? []), ...(browser.target ? [browser.target.bundleId] : [])]
+        .map((app) => app.trim()).filter((app, index, all) => app && all.indexOf(app) === index);
+      if (!apps.length || apps.length > 4) return incomplete("layer_place", gate.leaseId, "pass apps: 1 to 4 bundle ids, each named on the lease, or profile.");
       const screenId = opts.screenId?.trim() || runtimeScreens.get(gate.leaseId);
-      return underLease("layer_place", "screen.place", "/screen/place", gate.leaseId, { apps, ...(screenId ? { screenId } : {}) });
+      return underLease("layer_place", "screen.place", "/screen/place", gate.leaseId, {
+        apps,
+        ...(browser.target ? { pids: [browser.target.pid] } : {}),
+        ...(screenId ? { screenId } : {}),
+      });
     },
 
     async layerShare(opts): Promise<ComputerReceipt> {
@@ -741,7 +810,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       return underLease("layer_share", SHARED_SCREEN_METHOD, "/screen/share", gate.leaseId, { sharing: opts.sharing, ...(screenId ? { screenId } : {}) });
     },
 
-    async layerOpen(opts: ComputerLayerOpenOptions & ComputerLayerRef & { apps?: string[]; sharing?: ComputerScreenSharing } = {}): Promise<ComputerReceipt> {
+    async layerOpen(opts: ComputerLayerOpenOptions & ComputerLayerRef & { apps?: string[]; profile?: string; sharing?: ComputerScreenSharing } = {}): Promise<ComputerReceipt> {
       rememberDriveToken(opts);
       const gate = await leaseGate("layer_open", opts.leaseId);
       if (gate.use === "refuse") return gate.receipt;
@@ -756,7 +825,10 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         return incomplete("layer_open", gate.leaseId,
           "an app is named by bundle id and all its open windows move. Pass apps (or bundleId); leave pid, windowId and windowTitle out.");
       }
-      const apps = [...(opts.apps ?? []), ...(opts.bundleId ? [opts.bundleId] : [])].map((app) => app.trim()).filter((app, index, all) => app && all.indexOf(app) === index);
+      const browser = await profileTarget("layer_open", gate.leaseId, opts.profile);
+      if (browser.receipt) return browser.receipt;
+      const apps = [...(opts.apps ?? []), ...(opts.bundleId ? [opts.bundleId] : []), ...(browser.target ? [browser.target.bundleId] : [])]
+        .map((app) => app.trim()).filter((app, index, all) => app && all.indexOf(app) === index);
       if (apps.length > 4) return incomplete("layer_open", gate.leaseId, "pass at most 4 apps.");
       if ((opts.width === undefined) !== (opts.height === undefined)) {
         return incomplete("layer_open", gate.leaseId, "pass width and height together, or neither.");
@@ -766,6 +838,8 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         ...(opts.width !== undefined ? { width: opts.width, height: opts.height } : {}),
         ...(opts.pip !== undefined ? { pip: opts.pip } : {}),
         ...(apps.length ? { apps } : {}),
+        // Scout's own browser moves alone: the agent takes only this process of its app.
+        ...(browser.target ? { pids: [browser.target.pid] } : {}),
         ...(opts.sharing !== undefined ? { sharing: opts.sharing } : {}),
       });
       const screenId = receipt.ok ? (receipt.data as { screenId?: unknown }).screenId : undefined;
@@ -883,8 +957,11 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       if (opts.launch && opts.bundleId) return underLease("focus", "app.launch", "/launch", gate.leaseId, { bundleId: opts.bundleId });
       const target = leasedTarget("focus", gate.leaseId, opts);
       if ("receipt" in target) return target.receipt;
-      // Bringing an app forward is an act on the live screen, so it needs a lease that covers it.
-      return underLease("focus", "app.activate", "/activate", gate.leaseId, target.body);
+      // Bringing an app (or one existing window by windowId) forward is an act on the live screen.
+      return underLease("focus", "app.activate", "/activate", gate.leaseId, {
+        ...target.body,
+        ...(opts.windowId !== undefined ? { windowId: opts.windowId } : {}),
+      });
     },
 
     async inspect(opts): Promise<ComputerReceipt> {
@@ -895,7 +972,10 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       if (gate.use === "refuse") return gate.receipt;
       const target = leasedTarget("inspect", gate.leaseId, opts);
       if ("receipt" in target) return target.receipt;
-      return underLease("inspect", "ui.inspect", "/inspect", gate.leaseId, target.body);
+      return underLease("inspect", "ui.inspect", "/inspect", gate.leaseId, {
+        ...target.body,
+        ...(opts.windowId !== undefined ? { windowId: opts.windowId } : {}),
+      });
     },
 
     async act(opts): Promise<ComputerReceipt> {
@@ -907,4 +987,53 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       return actUnderLease(opts, gate.leaseId);
     },
   };
+}
+
+/**
+ * Local-only descriptor of the active virtual agent screen's hardware H.264
+ * WebSocket stream. `videoToken` must never be forwarded to browser clients;
+ * the trusted local server authenticates upstream on the viewer's behalf.
+ */
+export type LocalAgentScreenVideo = {
+  active: true;
+  screenId: string;
+  agent?: string;
+  displayId?: number;
+  width?: number;
+  height?: number;
+  originX?: number;
+  originY?: number;
+  pip?: boolean;
+  videoPort?: number;
+  videoToken?: string;
+};
+
+export async function resolveLocalAgentScreenVideo(
+  agentCall: ComputerAgentCall = callComputerAgent,
+): Promise<LocalAgentScreenVideo | null> {
+  const reply = await agentCall("drive.status", {}, { timeoutMs: 3_000 }).catch(() => null);
+  if (!reply?.ok) return null;
+  const raw = reply.result?.liveScreen;
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (parsed.active !== true || typeof parsed.screenId !== "string" || !parsed.screenId) {
+      return null;
+    }
+    return {
+      active: true,
+      screenId: parsed.screenId,
+      ...(typeof parsed.agent === "string" ? { agent: parsed.agent } : {}),
+      ...(typeof parsed.displayId === "number" ? { displayId: parsed.displayId } : {}),
+      ...(typeof parsed.width === "number" ? { width: parsed.width } : {}),
+      ...(typeof parsed.height === "number" ? { height: parsed.height } : {}),
+      ...(typeof parsed.originX === "number" ? { originX: parsed.originX } : {}),
+      ...(typeof parsed.originY === "number" ? { originY: parsed.originY } : {}),
+      ...(typeof parsed.pip === "boolean" ? { pip: parsed.pip } : {}),
+      ...(typeof parsed.videoPort === "number" && parsed.videoPort > 0 ? { videoPort: parsed.videoPort } : {}),
+      ...(typeof parsed.videoToken === "string" && parsed.videoToken.length > 0 ? { videoToken: parsed.videoToken } : {}),
+    };
+  } catch {
+    return null;
+  }
 }

@@ -18,7 +18,7 @@ from . import PROTOCOL, __version__
 from .core import (GuestClient, ScoutError, Store, client_for_ask, import_bootstrap, machine_label, machines, node_proxy,
                    pair, resolve_machine, state_dir)
 from .machines import choose_machine, match_peer, probe_all, sync_directory, tailnet_peers
-from .signing import key_id, public_key_b64
+from .signing import key_id, pq_public_key_b64, public_key_b64
 from .transport import PinMismatch, TransportError, proxy_for, redact_url
 
 
@@ -89,7 +89,9 @@ def cmd_connect(args, store: Store) -> int:
 def cmd_key(args, store: Store) -> int:
     """Public half only: this is what the owner enrolls. The private key never leaves state."""
     key = store.key(create=True)
-    _emit(args, {"publicKey": public_key_b64(key), "keyId": key_id(key)}, f"public key: {public_key_b64(key)}\nkey id:     {key_id(key)}")
+    pq_public = pq_public_key_b64(store.pq_key(create=True))
+    _emit(args, {"publicKey": public_key_b64(key), "pqPublicKey": pq_public, "keyId": key_id(key)},
+          f"public key:    {public_key_b64(key)}\npq public key: {pq_public}\nkey id:        {key_id(key)}")
     return 0
 
 

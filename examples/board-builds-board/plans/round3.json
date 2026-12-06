@@ -1,0 +1,43 @@
+{
+  "planningTaskId": "board-builds-board-v2",
+  "requestId": "board-builds-board-v2-r3-20261201",
+  "tasks": [
+    {
+      "key": "collab-dag",
+      "for": "builder",
+      "needs": [
+        "<JUDGE_UI_TASK_ID>"
+      ],
+      "labels": {
+        "group": "board-builds-board-v2",
+        "round": "3-collaborate"
+      },
+      "text": "Round 3 · Collaborate Slice 1: Live Task DAG, Lease Rail & Guard Inspector\n\nRead ./out/blessed-design.md and implement ./out/final/dag-panel.js exporting mountDagPanel(container, state, onSelectTask). Include interactive stage rows (Fan-out / Fan-in), live lease countdown badges, and a clickable 3-guard dispatcher explainer panel. Reply with the implemented contract."
+    },
+    {
+      "key": "collab-room",
+      "for": "builder",
+      "needs": [
+        "<JUDGE_UI_TASK_ID>"
+      ],
+      "labels": {
+        "group": "board-builds-board-v2",
+        "round": "3-collaborate"
+      },
+      "text": "Round 3 · Collaborate Slice 2: App Shell, Conversation View & Detail Drawer\n\nRead ./out/blessed-design.md and implement ./out/final/index.html and ./out/final/room-panel.js. Wire the dark-obsidian shell, channel rail, Conversation/Tasks toggle, task detail & approval drawer, keyboard nav (j/k/Enter/1/2), and mount mountDagPanel from ./dag-panel.js. Reply with what you wired."
+    },
+    {
+      "key": "final-ship",
+      "for": "reviewer",
+      "needs": [
+        { "key": "collab-dag" },
+        { "key": "collab-room" }
+      ],
+      "labels": {
+        "group": "board-builds-board-v2",
+        "round": "3-collaborate"
+      },
+      "text": "Round 3 · Final Integration & Verification\n\nInspect ./out/final/index.html, dag-panel.js, and room-panel.js. Fix any integration mismatch between the two builders' modules so the page loads cleanly with ES modules and zero runtime errors, and write a concise summary report to ./out/REPORT.md. Reply with the final status and file paths."
+    }
+  ]
+}

@@ -145,6 +145,152 @@ node scripts/release-notes.mjs <version>
 `scripts/release-notes.test.mjs` fails when a section from 0.5.1 on has no
 headline bullet.
 
+## 0.7.3 desktop launch, core help, and Turbo mode
+
+Scout 0.7.3 focuses default `scout --help` on the core workflow verbs, opens
+Scout Desktop directly from `scout app` and `scout desktop`, and adds runtime
+operator permission-mode routes with full Turbo auto-approval behavior. Install
+with `bun add -g @openscout/scout`.
+
+### What's changed
+
+* Open Scout Desktop directly from scout app and scout desktop
+* Group default scout --help into Core, Inspect, and Manage sections
+* Add operator permission-mode runtime routes and update Turbo mode matching
+
+### CLI and desktop
+
+- Bare `scout app`, `scout desktop`, and `open` now launch or focus Scout
+  Desktop directly without restarting `scoutd` or printing a noisy deprecation
+  warning on `scout app`.
+- Default `scout --help` leads with `ask`, `reply`, `wait`, `latest`, and
+  `scout -p`, moving less-common diagnostic verbs into `scout help --detail`.
+
+### Runtime permission policy
+
+- Added runtime routes for reading and updating the global operator permission
+  mode (`auto` / `ask`).
+- Updated Turbo (`auto`) mode to allow actions by default unless matched by an
+  explicit disallow rule.
+
+## 0.7.2 post-quantum and crisp CLI
+
+Scout 0.7.2 makes hybrid post-quantum encryption the default on every channel,
+tightens the CLI into a scriptable contract (`scout doctor`, `scout version --json`,
+`scout update`, `scout desktop`, and `scout -p`), and hardens core runtime task,
+work-update, retry, and flight-wait paths. Install with
+`bun add -g @openscout/scout`.
+
+### What's changed
+
+* Make every Scout channel post-quantum by default and tighten the CLI
+* Add one-shot prompts with scout -p using safe defaults
+* Tighten doctor, version, and update exit codes and promote scout desktop
+* Scope exact-session task refs and make work updates atomic under the writer
+* Bound inline ask waits, follow peer flight handoffs, and fix cardless retries
+* Add log rotation, SQLite vacuum, and composable scoped role stages
+
+### Post-quantum mesh and pairing
+
+- Hybrid post-quantum encryption is now enabled on every Scout channel by
+  default, including XXhfs phone pairing over the relay.
+- Hardened post-quantum mesh upgrades, push-secret cleanup, and iroh parity,
+  with one canonical mesh identity home per host.
+
+### CLI and desktop lifecycle
+
+- Added `scout -p "..."` for one-shot prompts with safe defaults (`--harness`,
+  `-m`, and `--read`).
+- `scout update` now updates only the local npm package with scriptable
+  `--check` exit codes (`0` current, `10` update available, `1` failed) and
+  honest `held` status for checkout-owned installs.
+- Promoted `scout desktop` for desktop app lifecycle while keeping `scout app`
+  as a deprecated alias printing its warning to `stderr`.
+- `scout doctor` now exits `0` when ready, `1` when impaired, and `2` when
+  inconclusive, surfaces remedies in default output, and checks store alignment.
+- Unified `scout --version`, `-v`, `-V`, and `scout version --json` behind one
+  build-identity source.
+
+### Runtime reliability and scopes
+
+- Exact-session task refs stay scoped to their own session, harness, and host
+  instead of broadening across all work owned by the same durable agent.
+- Added runtime-owned atomic `POST /v1/work/update` with revision checks and
+  task-owned lifecycle fences.
+- Retrying failed cardless tasks with explicit completion now provisions and
+  pins a fresh local endpoint instead of failing admission.
+- Bounded inline ask waits (`30s` default, `90s` max) across CLI and MCP,
+  classifying timeouts, terminal failures, and transport errors cleanly while
+  following legitimate peer flight handoffs.
+- Added automatic log rotation, SQLite vacuum, macOS hygiene, trace rotation,
+  composable scope taxonomy, GitHub mirror, and scoped Eve role stages.
+
+## 0.7.1 agent space
+
+Scout agents now work on their own screen. Scout Computer gives them a private
+display, a browser of their own and a visual check of what they built, while
+the operator keeps working undisturbed. This release also adds scoped memory
+shared by every harness, revision-bound checkpoints, hybrid post-quantum
+encryption for hub and mesh traffic, and a self-hosted Vercel Board Console.
+Install with `bun add -g @openscout/scout`.
+
+### What's changed
+
+* Give agents their own screen, browser and visual QA with Scout Computer
+* Target an exact browser profile, and scope Scout Computer acts to one window
+* Add scoped memory that every harness on a machine shares
+* Add revision-bound checkpoints and show them in Scout Show
+* Seal hub and mesh traffic with hybrid post-quantum encryption
+* Run a self-hosted Vercel Board Console with Board-native control
+* Add Scout MCP Apps, Session Hub and the Antigravity plugin
+
+### Scout Computer
+
+- Scout Computer MCP tools now share the `scua_` prefix, and its files live
+  under `~/.openscout/computer`.
+- Managed browser automation defaults to the agent's virtual screen. Pass
+  `profile` to `scua_layer_open` or `scua_layer_place` to move only Scout's
+  own browser there; the operator's own Chrome stays on their screen.
+- `scout computer verify` runs an off-screen visual QA pass, and
+  `scout computer doctor` checks readiness.
+- The live agent screen reports a sanitized status, and recordings resolve
+  locally.
+- `scout wm` arranges windows with grids, stages and a code mode.
+- Apps are named by bundle id only; the spawn path is gone.
+
+### Memory and checkpoints
+
+- `scout memory` and the memory MCP tools keep scoped entries (operator,
+  project or role) in a local SQLite store with full-text search. Entries are
+  superseded or forgotten, never edited in place.
+- `scout checkpoint` records an offline, revision-bound checkpoint, and Scout
+  Show displays Git revision metadata and checkpoint exhibits inline.
+- `scout show` bundles a folder into a deterministic brief for an audience.
+
+### Mesh and security
+
+- Hub chunks and mesh traffic can be sealed with hybrid ML-KEM-768 + X25519.
+- Every sender is verified: MCP, `scoutd`, `scout post` and pairing no longer
+  accept local-unverified senders.
+- `scout auth login` registers the host's fleet credential, and status shows
+  it.
+- Mesh enrollment accepts self-signed HTTPS peers and looks hosts up.
+- Host activity counts working sessions without cards and running flights.
+- Actor attribution has a provider-agnostic contract.
+
+### Boards, apps and harnesses
+
+- The self-hosted Vercel Board Console has a Home overview, host hardware
+  specs, a Commands view and Board-native control; boards scope to a project
+  by default.
+- Scout MCP Apps render flights in harnesses that support MCP Apps.
+- Session Hub adds a runner, a hook collector and an artifact sidecar.
+- Scout for Antigravity uses ACP as its default transport and a designated
+  listener.
+- Cursor is a setup target, and skills carry coordination metadata.
+- Unattended Claude runs and runtime-opened terminals use the stored Claude
+  token.
+
 ## 0.5.4 Vercel Board
 
 Scout can now run a Vercel team board: it mirrors the board's channels into

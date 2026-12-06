@@ -86,3 +86,24 @@ test('the hosted release path dispatches the MCP Registry listing for stable ver
   assert.match(step, /if: \$\{\{ !contains\(needs\.resolve\.outputs\.version, '-'\) \}\}/);
   assert.match(step, /gh workflow run publish-mcp-registry\.yml --repo "\$GITHUB_REPOSITORY" --ref main -f tag="\$TAG"/);
 });
+test('release-package-npm manifest validator accepts the current SCOUT_APP_VERSION declaration', () => {
+  const source = workflow('release-package-npm');
+  const startMarker = "          node --input-type=module <<'JS'\n";
+  const start = source.indexOf(startMarker);
+  assert.ok(start >= 0, 'Validate release manifest script missing');
+  const end = source.indexOf('\n          JS', start + startMarker.length);
+  assert.ok(end > start, 'Validate release manifest heredoc end missing');
+  const script = source
+    .slice(start + startMarker.length, end)
+    .split('\n')
+    .map(line => line.replace(/^          /, ''))
+    .join('\n');
+  const repo = fileURLToPath(new URL('..', import.meta.url));
+  const version = JSON.parse(readFileSync(join(repo, 'package.json'), 'utf8')).version;
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: repo,
+    env: { ...process.env, RELEASE_VERSION: version, RELEASE_TAG: `v${version}` },
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+});

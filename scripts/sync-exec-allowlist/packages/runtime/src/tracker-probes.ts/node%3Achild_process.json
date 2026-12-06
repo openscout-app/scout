@@ -1,0 +1,7 @@
+{
+  "path": "packages/runtime/src/tracker-probes.ts",
+  "symbol": "node:child_process",
+  "category": "probe-exec",
+  "reason": "deterministic tracker probes invoke `gh` asynchronously via promisified execFile with bounded timeout and maxBuffer",
+  "owner": "runtime"
+}

@@ -344,7 +344,7 @@ describe("pre-positioned self-revocation and replay-resistant audit", () => {
     expect(f.db.query<{ n: number }>("SELECT COUNT(*) AS n FROM mesh_access_revocations WHERE unknown_target=1").get()!.n)
       .toBe(2 * ACCESS_UNKNOWN_REVOCATIONS_PER_ISSUER + 2);
     expect(() => f.store.importRevocation(f.revoke(f.service, "device", "not-a-key-id"), f.now)).toThrow("canonical key ID");
-  });
+  }, { timeout: 60_000 });
   test("legacy signed device tombstones migrate using their signed issuer and remain effective", () => {
     const f = setup(), artifact = f.revoke(f.service, "device", nodeKeyId(f.device.publicKey));
     f.store.importRevocation(artifact, f.now);

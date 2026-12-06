@@ -5,6 +5,7 @@
  */
 
 import { validateVercelBoardDispatchConfig, type VercelBoardClaimStatus, type VercelBoardDispatchConfig } from "./vercel-board-dispatch.js";
+import type { ResolvedActorIdentity } from "./actor-attribution.js";
 
 export const VERCEL_BOARD_ADAPTER_ID = "vercel-board";
 
@@ -497,6 +498,26 @@ export interface VercelBoardPromoteResponse {
   created: boolean;
 }
 
+/** Add or remove a followed channel on an existing Board connection without re-probing. */
+export interface VercelBoardFollowRequest {
+  connectionId: string;
+  channel: string;
+  actorId: string;
+  /** When true, unfollow the channel instead of following it. */
+  remove?: boolean;
+}
+
+export interface VercelBoardFollowResponse {
+  connectionId: string;
+  channel: string;
+  followed: boolean;
+  /** The channel's Scout room when followed; null when unfollowed. */
+  conversationId: string | null;
+  /** True when the connection's followed channel list changed. */
+  changed: boolean;
+  status: VercelBoardConnectionStatus;
+}
+
 /**
  * A channel's mirror. `not_mirrored`: Scout keeps no copy, and views read the
  * board. `backfilling`: the first bulk read. `mirrored`: a local copy kept up
@@ -561,6 +582,8 @@ export interface VercelBoardMessagesResponse {
   /** Where a caller follows on from. */
   cursor: string | null;
   messages: VercelBoardMirroredMessage[];
+  /** Provider-agnostic resolved Scout identities keyed by Board actor ID or Scout agent ID. */
+  resolvedActors?: Record<string, ResolvedActorIdentity>;
 }
 
 /** One channel of a board, as the board list shows it: a name and the counts the board keeps. No content. */
@@ -663,4 +686,6 @@ export interface VercelBoardHandoffsResponse {
   handoffs: VercelBoardHandoff[];
   /** Latest local settlement when the task has no corresponding mirrored hand-off yet. */
   scoutSettlement?: { taskId: string; epoch: number; outcome: "completed" | "failed"; result: string };
+  /** Provider-agnostic resolved Scout identities keyed by Board actor ID or Scout agent ID. */
+  resolvedActors?: Record<string, ResolvedActorIdentity>;
 }

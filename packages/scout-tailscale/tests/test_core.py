@@ -97,6 +97,9 @@ class Pairing(TempStore):
         pair(self.store, "arach", "muse", wait=False, post=hosted)
         self.assertEqual([url for url, _ in hosted.calls].count("https://oscout.net/arach/join"), 2)
         self.assertEqual(hosted.calls[-1][1]["public_key"], hosted.calls[0][1]["public_key"])
+        # 0.4.0: the join carries the ML-DSA-65 key the grant must hold, and it is stable too.
+        self.assertEqual(len(base64.b64decode(hosted.calls[0][1]["pq_public_key"])), 1952)
+        self.assertEqual(hosted.calls[-1][1]["pq_public_key"], hosted.calls[0][1]["pq_public_key"])
         with self.assertRaises(ScoutError) as caught:
             pair(self.store, "someone-else", "muse", wait=False, post=hosted)
         self.assertEqual(caught.exception.code, "other_owner")
@@ -125,7 +128,7 @@ class Pairing(TempStore):
     def test_state_is_owner_only(self):
         pair(self.store, "arach", "muse", wait=False, post=FakeHosted(self.store, []))
         self.assertEqual(stat.S_IMODE(os.stat(self.store.root).st_mode), 0o700)
-        for name in ("key.pem", "state.json"):
+        for name in ("key.pem", "pq.key", "state.json"):
             self.assertEqual(stat.S_IMODE(os.stat(self.store.root / name).st_mode), 0o600)
         self.assertEqual(self.store.permission_problems(), [])
 

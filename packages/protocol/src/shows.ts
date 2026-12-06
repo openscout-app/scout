@@ -1,6 +1,16 @@
 export const SHOW_AUDIENCES = ["pair", "review", "social"] as const;
 export type ShowAudience = (typeof SHOW_AUDIENCES)[number];
 
+/** Media type for an inline `scout.checkpoint/v1` exhibit stored in ScoutShow. */
+export const CHECKPOINT_SHOW_MEDIA_TYPE = "application/vnd.openscout.checkpoint+json" as const;
+
+export interface ScoutShowRevision {
+  /** Full Git commit OID when the show was captured inside a Git worktree. */
+  head: string;
+  /** True when the worktree had tracked or untracked changes at capture time. */
+  dirty: boolean;
+}
+
 /** Immutable, runtime-owned snapshots selected by an agent, not conversation attachments. */
 export interface ScoutShow {
   id: string;
@@ -13,6 +23,8 @@ export interface ScoutShow {
   projectRoot: string;
   worktree: string;
   branch?: string;
+  /** Git revision active when the show was captured inside a Git worktree. */
+  revision?: ScoutShowRevision;
   sourcePath: string;
   kind: "image" | "video" | "document" | "other";
   mediaType: string;
@@ -50,6 +62,7 @@ export const SHOW_LIMITS = {
   questionCharacters: 400,
   maxQuestions: 8,
   maxPacketFiles: 12,
+  inlineManifestBytes: 256 * 1024,
   requestIdCharacters: 256,
 } as const;
 

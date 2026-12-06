@@ -1,6 +1,14 @@
-import { inspectMeshBridgeCredentialConfig } from "@openscout/runtime/mesh";
+import { inspectMeshBridgeCredentialConfig, inspectNodeIdentity, type NodeIdentityInspection } from "@openscout/runtime/mesh";
 import { resolveMeshRendezvousPublishConfig } from "@openscout/runtime";
 import { resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
+import {
+  probeSharedMcpServer,
+  readSharedMcpOptIn,
+  resolveSharedMcpSupportDirectories,
+  sharedMcpOptInPath,
+  type SharedMcpListenerProbe,
+  type SharedMcpSupportResolution,
+} from "@openscout/runtime/extensions";
 import { MINIMUM_BUN_VERSION, supportedBunVersion } from "../../bin/bun-preflight.mjs";
 import { loadScoutCoreReport } from "../lib/core/setup/readiness.ts";
 import { assessCoreSetupCompletion, loadSystemProbeDoctorReport } from "@openscout/runtime/setup";
@@ -9,6 +17,9 @@ import type { getRuntimeBrokerServiceStatus } from "../lib/app/host/runtime-serv
 import { loadHarnessCatalogSnapshot } from "@openscout/runtime/harnesses";
 import { loadNativeScoutdDoctorReport, type NativeScoutdDoctorReport } from "./scoutd.ts";
 import { spawn } from "node:child_process";
+import { readMeshTrustedPeers, type MeshTrustedPeerListing } from "../lib/core/mesh/trust-service.ts";
+import { postQuantumWarnings } from "../lib/core/mesh/service.ts";
+import { resolveScoutBrokerUrl } from "../lib/core/broker/service.ts";
 
 /** The executing Bun, not a different executable found later on PATH. */
 export function doctorBunReport(version = process.versions.bun) {
@@ -16,7 +27,7 @@ export function doctorBunReport(version = process.versions.bun) {
     supported: supportedBunVersion(version), upgrade: "bun upgrade" };
 }
 
-export const DOCTOR_CHECK_NAMES = ["broker", "native", "runtimes", "mesh-bridge", "probes"] as const;
+export const DOCTOR_CHECK_NAMES = ["broker", "store", "native", "runtimes", "mesh-bridge", "mesh-identity", "shared-mcp", "probes", "post-quantum"] as const;
 export type DoctorCheckName = typeof DOCTOR_CHECK_NAMES[number];
 export type DoctorCheck = {
   name: DoctorCheckName;
@@ -24,9 +35,29 @@ export type DoctorCheck = {
   detail: string;
   next?: string;
 };
+export type DoctorAssessmentState = "ready" | "impaired" | "inconclusive";
+
+export function coreServiceStateToDoctorState(state: "working" | "starting" | "impaired" | "inconclusive"): DoctorCheck["state"] {
+  if (state === "working") return "working";
+  if (state === "impaired") return "impaired";
+  return "inconclusive";
+}
+
+export function assessDoctorChecks(
+  checks: readonly Pick<DoctorCheck, "state">[],
+  bunSupported = true,
+): DoctorAssessmentState {
+  if (!bunSupported || checks.some(check => check.state === "impaired")) return "impaired";
+  if (checks.some(check => check.state === "inconclusive")) return "inconclusive";
+  return "ready";
+}
+
+export function doctorExitCode(assessment: DoctorAssessmentState): 0 | 1 | 2 {
+  return assessment === "ready" ? 0 : assessment === "impaired" ? 1 : 2;
+}
 export const DOCTOR_CHECK_TIMEOUT_MS = 6_000;
 const NEXT_DETAIL = "scout doctor --detail";
-const brief = (text: string): string => text.replace(/\s+/g, " ").slice(0, 220);
+const brief = (text: string): string => text.replace(/\s+/g, " ").slice(0, 360);
 
 export function doctorBrokerCheck(broker: Awaited<ReturnType<typeof getRuntimeBrokerServiceStatus>>): DoctorCheck {
   // A transport failure cannot prove that the broker is unhealthy. A received
@@ -85,14 +116,183 @@ export function doctorMeshBridgeCheck(
       : "Repair unsupported fields in mcp-bridge.json before starting the bridge; host credential audience is not selected." } : {}) };
 }
 
+/** A newly minted identity stays called out for this long. */
+export const NEW_MESH_IDENTITY_NOTICE_MS = 14 * 24 * 60 * 60 * 1_000;
+
+/** One stable mesh identity per host (see resolveNodeIdentityHome). Read-only. */
+export function doctorMeshIdentityCheck(report: NodeIdentityInspection, now = Date.now()): DoctorCheck {
+  const name = "mesh-identity";
+  if (report.error) return {
+    name, state: "impaired", detail: brief(`Mesh identity unreadable: ${report.error}`),
+    next: "Repair the identity file; moving it aside mints a new key that every peer must re-approve.",
+  };
+  if (!report.path) return {
+    name, state: "working", detail: "No mesh identity yet; the broker creates one when it first starts.",
+  };
+  const key = report.fingerprint ?? "unknown key";
+  if (report.conflictingLegacyFiles.length) return {
+    name, state: "impaired",
+    detail: brief(`This host signs as ${key}, but ${report.conflictingLegacyFiles.join(", ")} holds a different key. `
+      + "Peers that enrolled the other key will refuse this host."),
+    next: "Re-approve this host on its peers (scout mesh enroll); keep only one key.",
+  };
+  if (report.pendingAdoption) return {
+    name, state: "working",
+    detail: brief(`Mesh identity ${key} is still in a legacy store (${report.path}); it moves to ${report.home.directory} at the next broker start.`),
+  };
+  if (report.origin?.reason === "new" && now - report.origin.at < NEW_MESH_IDENTITY_NOTICE_MS) return {
+    name, state: "working",
+    detail: brief(`This host has a new mesh identity ${key} (created ${new Date(report.origin.at).toISOString()}); peers must re-approve it.`),
+  };
+  return { name, state: "working", detail: brief(`Mesh identity ${key} in ${report.home.directory}.`) };
+}
+
+/** Verify that the CLI and installed runtime service point at the same store directory. Read-only. */
+export function doctorStoreCheck(input: {
+  env?: NodeJS.ProcessEnv;
+  resolution?: SharedMcpSupportResolution;
+} = {}): DoctorCheck {
+  const env = input.env ?? process.env;
+  const resolution = input.resolution ?? resolveSharedMcpSupportDirectories({ env });
+  const source = resolution.serviceSupportSource ? ` (${resolution.serviceSupportSource})` : "";
+  if (resolution.mismatch && resolution.serviceSupportDirectory) {
+    return {
+      name: "store",
+      state: "impaired",
+      detail: brief(
+        `Store directory mismatch: CLI uses ${resolution.cliSupportDirectory}, `
+        + `but service${source} uses ${resolution.serviceSupportDirectory}.`,
+      ),
+      next: `Align OPENSCOUT_SUPPORT_DIRECTORY in the service definition with ${resolution.cliSupportDirectory} before restarting the runtime.`,
+    };
+  }
+  if (resolution.serviceSupportDirectory) {
+    return {
+      name: "store",
+      state: "working",
+      detail: brief(`CLI and service use ${resolution.cliSupportDirectory}${source}.`),
+    };
+  }
+  return {
+    name: "store",
+    state: "working",
+    detail: brief(`CLI uses ${resolution.cliSupportDirectory} (no service store definition found to compare).`),
+  };
+}
+
+export async function doctorSharedMcpCheck(input: {
+  env?: NodeJS.ProcessEnv;
+  resolution?: SharedMcpSupportResolution;
+  probeServer?: (port: number) => Promise<SharedMcpListenerProbe>;
+} = {}): Promise<DoctorCheck> {
+  const env = input.env ?? process.env;
+  const resolution = input.resolution ?? resolveSharedMcpSupportDirectories({ env });
+  const probeFn = input.probeServer ?? probeSharedMcpServer;
+
+  if (resolution.mismatch && resolution.serviceSupportDirectory) {
+    const cliOptIn = readSharedMcpOptIn(resolution.cliSupportDirectory);
+    const serviceOptIn = readSharedMcpOptIn(resolution.serviceSupportDirectory);
+    const activeOptIn = serviceOptIn ?? cliOptIn;
+    const activeDir = serviceOptIn ? resolution.serviceSupportDirectory : resolution.cliSupportDirectory;
+    const dirs = `CLI ${resolution.cliSupportDirectory} vs service ${resolution.serviceSupportDirectory}`;
+    if (activeOptIn?.state === "on") {
+      const probe = await probeFn(activeOptIn.port);
+      const listener = probe.reachable
+        ? `listener reachable at ${activeOptIn.url}`
+        : `no listener at ${activeOptIn.url} (${probe.error ?? "unreachable"})`;
+      return {
+        name: "shared-mcp",
+        state: "impaired",
+        detail: `State directory mismatch (${dirs}); opt-in on disk at ${sharedMcpOptInPath(activeDir)} ("on"), ${listener}.`,
+        next: "scout mcp install --shared --dry-run",
+      };
+    }
+    return {
+      name: "shared-mcp",
+      state: "impaired",
+      detail: `State directory mismatch (${dirs}); shared MCP opt-in is off.`,
+      next: "scout doctor --detail",
+    };
+  }
+
+  const optIn = readSharedMcpOptIn(resolution.effectiveSupportDirectory);
+  if (!optIn) {
+    return {
+      name: "shared-mcp",
+      state: "working",
+      detail: "Shared MCP is off (per-session stdio MCP).",
+    };
+  }
+  const probe = await probeFn(optIn.port);
+  const optInPath = sharedMcpOptInPath(resolution.effectiveSupportDirectory);
+  if (optIn.state === "draining") {
+    return {
+      name: "shared-mcp",
+      state: "working",
+      detail: `Shared MCP opt-in (${optInPath}) is draining at ${optIn.url} (listener ${probe.reachable ? "still up" : "stopped"}).`,
+    };
+  }
+  if (probe.reachable) {
+    return {
+      name: "shared-mcp",
+      state: "working",
+      detail: `Shared MCP listening at ${optIn.url} (profile: ${probe.profile ?? optIn.profile ?? "default"}; opt-in: ${optInPath}).`,
+    };
+  }
+  return {
+    name: "shared-mcp",
+    state: "impaired",
+    detail: `Shared MCP opt-in on disk (${optInPath}) says "on", but no listener answered at ${optIn.url} (${probe.error ?? "unreachable"}).`,
+    next: "scout mcp install --shared --dry-run",
+  };
+}
+
+/**
+ * Scout 0.7.2 post-quantum posture: impaired when the classical emergency
+ * switch is on or a classical-only peer was refused (with its upgrade), and
+ * inconclusive when the runtime predates the report.
+ */
+export function doctorPostQuantumCheck(
+  listing: MeshTrustedPeerListing | null,
+  error?: string,
+): DoctorCheck {
+  const name = "post-quantum" as const;
+  if (!listing) return { name, state: "inconclusive", detail: brief(`Trusted peers unavailable${error ? `: ${error}` : ""}.`), next: "scout mesh doctor" };
+  const pq = listing.postQuantum;
+  if (!pq) return { name, state: "inconclusive", detail: "The runtime does not report a post-quantum posture; it predates Scout 0.7.2.", next: "scout update" };
+  const missing = postQuantumWarnings({
+    ...pq,
+    peersWithoutPqKey: listing.peers.filter((peer) => !peer.revokedAt && peer.postQuantum === false).map((peer) => peer.label),
+  });
+  if (!pq.strict) {
+    return { name, state: "impaired", detail: brief(missing[0]!), next: `unset ${pq.classicalAllowedBy?.split("=")[0] ?? "OPENSCOUT_ALLOW_CLASSICAL_CRYPTO"} and restart Scout once every peer runs ${pq.minimumPeerVersion}+` };
+  }
+  if (pq.refusals.length > 0) {
+    return { name, state: "impaired", detail: brief(pq.refusals[0]!.message + (pq.refusals.length > 1 ? ` (+${pq.refusals.length - 1} more)` : "")), next: "scout mesh doctor" };
+  }
+  return {
+    name, state: "working",
+    detail: brief(`Post-quantum only: mesh TLS ${pq.meshTlsGroups ?? "X25519MLKEM768"}, hybrid ML-DSA-65 signatures, pairing, push and hub; peers older than Scout ${pq.minimumPeerVersion} are refused.${missing.length ? " " + missing.join(" ") : ""}`),
+  };
+}
+
 /** Internal read-only worker. Never routes through startup maintenance. */
 export async function collectDoctorCheck(name: DoctorCheckName, context: ScoutCommandContext): Promise<DoctorCheck> {
   switch (name) {
+    case "store": {
+      return doctorStoreCheck({ env: context.env });
+    }
     case "mesh-bridge": {
       // Use the publisher's real selection rules; constructing its credential source does not read a secret.
       const config = resolveMeshRendezvousPublishConfig(context.env);
       return doctorMeshBridgeCheck(resolveOpenScoutSupportPaths().supportDirectory, config?.url,
         !config ? "disabled" : config.hostCredential ? "host-credential" : "external");
+    }
+    case "mesh-identity": {
+      return doctorMeshIdentityCheck(inspectNodeIdentity({ env: context.env }));
+    }
+    case "shared-mcp": {
+      return doctorSharedMcpCheck({ env: context.env });
     }
     case "broker": {
       const completion = assessCoreSetupCompletion({ report: await loadScoutCoreReport({ env: context.env }) });
@@ -111,6 +311,13 @@ export async function collectDoctorCheck(name: DoctorCheckName, context: ScoutCo
         detail: `${ready.length} of ${catalog.entries.length} coding-agent executables found; sign-in and execution readiness not checked.`,
         ...(!ready.length ? { next: "scout runtimes" } : {}),
       };
+    }
+    case "post-quantum": {
+      try {
+        return doctorPostQuantumCheck(await readMeshTrustedPeers(resolveScoutBrokerUrl()));
+      } catch (error) {
+        return doctorPostQuantumCheck(null, error instanceof Error ? error.message : String(error));
+      }
     }
     case "probes": {
       const report = await loadSystemProbeDoctorReport({ repoRoot: context.cwd });
@@ -188,17 +395,22 @@ export async function runDoctorCheck(
 }
 
 export function renderDoctorCheck(check: DoctorCheck): string {
-  return `${check.state === "working" ? "OK" : check.state === "impaired" ? "FAIL" : "?"} ${check.name}: ${brief(check.detail)}`;
+  const head = `${check.state === "working" ? "OK" : check.state === "impaired" ? "FAIL" : "?"} ${check.name}: ${brief(check.detail)}`;
+  if (check.state !== "working" && check.next) {
+    return `${head}\n  → ${brief(check.next)}`;
+  }
+  return head;
 }
 
-export function renderDoctorAssessment(checks: DoctorCheck[]): string {
+export function renderDoctorAssessment(checks: DoctorCheck[], bunSupported = true): string {
   const working = checks.filter(check => check.state === "working");
   const impaired = checks.filter(check => check.state === "impaired");
   const unknown = checks.filter(check => check.state === "inconclusive");
+  const assessment = assessDoctorChecks(checks, bunSupported);
   const next = checks.find(check => check.name === "broker" && check.state !== "working")?.next
     ?? impaired.find(check => check.next)?.next ?? unknown.find(check => check.next)?.next;
   return [
-    `Assessment: ${impaired.length ? "impaired" : unknown.length ? "inconclusive" : "ready"} — ${working.length} working, ${impaired.length} impaired, ${unknown.length} inconclusive.`,
+    `Assessment: ${assessment} — ${working.length} working, ${impaired.length} impaired, ${unknown.length} inconclusive.`,
     `Works: ${working.map(check => check.name).join(", ") || "none confirmed"}.`,
     ...(impaired.length ? [`Impaired: ${impaired.map(check => check.name).join(", ")}.`] : []),
     ...(unknown.length ? [`Inconclusive: ${unknown.map(check => check.name).join(", ")} (not a confirmed failure).`] : []),

@@ -1,0 +1,7 @@
+{
+  "path": "packages/cli/src/mcp/mcp-apps.test.ts",
+  "symbol": "Bun.spawn",
+  "category": "test",
+  "reason": "runs the generated hook script in a child node process with a temp snapshot file to assert what it records",
+  "owner": "tests"
+}

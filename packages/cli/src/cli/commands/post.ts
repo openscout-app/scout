@@ -1,5 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/broker-api";
+import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/broker-process-manager";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { resolveScoutBrokerUrl, resolveScoutSenderId } from "../../lib/core/broker/service.ts";
@@ -40,17 +42,33 @@ export async function runPostCommand(context: ScoutCommandContext, args: string[
   const text = parsed.text ?? await readFile(resolve(context.cwd, parsed.textFile!), "utf8");
   const agentId = await resolveScoutSenderId(null, context.cwd, context.env);
   const sessionId = context.env.OPENSCOUT_SESSION_ID || context.env.CODEX_THREAD_ID || context.env.CLAUDE_CODE_SESSION_ID || context.env.ANTIGRAVITY_CONVERSATION_ID;
-  const response = await fetch(new URL("/v1/posts", resolveScoutBrokerUrl()), {
-    method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      text,
-      ...(parsed.file ? { file: resolve(context.cwd, parsed.file) } : {}),
-      ...(parsed.links.length ? { links: parsed.links.map(url => ({ url })) } : {}),
-      ...(parsed.milestone ? { milestone: true } : {}),
-      caller: { actorId: agentId, currentDirectory: context.cwd, metadata: { sessionId, harness: callerHarness(context.env) } },
-    }),
-  });
-  const result = await response.json() as { error?: string; detail?: string; post?: { id: string } };
-  if (!response.ok) throw new ScoutCliError(result.detail ? `${result.error}: ${result.detail}` : result.error || `post failed (${response.status})`);
+  const baseUrl = resolveScoutBrokerUrl();
+  let result: { error?: string; detail?: string; post?: { id: string } };
+  try {
+    result = await requestScoutBrokerJson<{ error?: string; detail?: string; post?: { id: string } }>(baseUrl, "/v1/posts", {
+      method: "POST",
+      body: {
+        text,
+        ...(parsed.file ? { file: resolve(context.cwd, parsed.file) } : {}),
+        ...(parsed.links.length ? { links: parsed.links.map(url => ({ url })) } : {}),
+        ...(parsed.milestone ? { milestone: true } : {}),
+        caller: { actorId: agentId, currentDirectory: context.cwd, metadata: { sessionId, harness: callerHarness(context.env) } },
+      },
+      socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl) ?? undefined,
+    });
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError) {
+      let parsedError: { error?: string; detail?: string } | undefined;
+      try {
+        parsedError = JSON.parse(error.body) as { error?: string; detail?: string };
+      } catch {}
+      throw new ScoutCliError(
+        parsedError?.detail
+          ? `${parsedError.error}: ${parsedError.detail}`
+          : parsedError?.error || `post failed (${error.status})`,
+      );
+    }
+    throw error;
+  }
   context.output.writeValue(result, value => `Posted ${value.post?.id}`);
 }
