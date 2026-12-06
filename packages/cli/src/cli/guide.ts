@@ -13,14 +13,11 @@
  * first question.
  */
 
-import { createInterface, type Interface } from "node:readline/promises";
-
 import { requestScoutBrokerJson } from "@openscout/runtime/client";
 import { resolveBrokerControlUrl } from "@openscout/runtime/config";
 import {
   OneShotPromptError,
   runOneShotPrompt,
-  type OneShotHarness,
   type OneShotPromptInput,
   type OneShotPromptResult,
 } from "@openscout/runtime/harnesses";
@@ -35,9 +32,32 @@ import {
   type DoctorCheck,
 } from "./doctor-checks.ts";
 import { renderScoutHelp } from "./help.ts";
-import { buildProviderUsageReport, type ProviderUsageReport } from "./commands/providers.ts";
-import { ONE_SHOT_DEFAULT_MODELS } from "@openscout/runtime/harnesses";
-import type { ProviderQuotaRead } from "@openscout/protocol";
+import {
+  findGuideCommand,
+  GUIDE_COMMANDS,
+  suggestGuideCommand,
+  type GuideCommand,
+  type GuideCommandDependencies,
+  type GuideIO,
+} from "./guide-commands.ts";
+import {
+  FOOTER,
+  footerSafe,
+  lineReader,
+  lines,
+  paint,
+  pinFooter,
+  plain,
+  readKey,
+  renderAnswer,
+  renderCommandList,
+  slashCompleter,
+  spinner,
+  t,
+  type Line,
+} from "./guide-frame.ts";
+
+export { renderGuideModels, renderGuideQuota, type GuideHarness } from "./guide-commands.ts";
 
 /** What the model is told about its job. Facts come from the context block. */
 export const GUIDE_SYSTEM = [
@@ -91,92 +111,51 @@ export function buildGuidePrompt(question: string, context: GuideContext, histor
   ].join("\n");
 }
 
-const tty = (code: string) => (text: string) => process.stdout.isTTY ? `\x1b[${code}m${text}\x1b[0m` : text;
-const dim = tty("2");
-const ember = tty("38;2;255;133;51");
-const bold = tty("1");
-const fault = tty("38;2;232;96;80");
+const color = () => Boolean(process.stdout.isTTY) && !process.env.NO_COLOR;
 
 export function renderGuideHeader(version: string, runtime: "up" | "down"): string {
-  const light = runtime === "up" ? ember("●") : fault("●");
+  const on = color();
+  const light = paint("●", runtime === "up" ? "ember" : "fault", on);
   const state = runtime === "up" ? "runtime answering" : "runtime not answering";
+  const bold = (text: string) => (on ? `\x1b[1m${text}\x1b[22m` : text);
   return [
     "",
-    `  ${bold("scout")} ${dim(version)}  ${light} ${dim(state)}`,
-    `  ${dim("Ask what Scout does, how to start, or what's broken. Answers use your own Claude or Codex.")}`,
-    `  ${dim("/models  what Scout can run · /quota  what your plans have left")}`,
+    `  ${bold("scout")} ${paint(version, "ash", on)}  ${light} ${paint(state, "ash", on)}`,
+    `  ${paint("Ask what Scout does, how to start, or what's broken. Answers use your own Claude or Codex.", "ash", on)}`,
+    `  ${paint("/", "smoke", on)}${paint(" for commands, ", "ash", on)}${paint("/feedback", "smoke", on)}${paint(" to tell us what broke.", "ash", on)}`,
     "",
   ].join("\n");
 }
 
-/** Blank lines are ignored; `exit` or Ctrl-D leaves; anything else is a question. */
-export function resolveGuideInput(line: string): { kind: "quit" | "empty" | "models" | "quota" } | { kind: "ask"; question: string } {
+export type GuideInput =
+  | { kind: "quit" }
+  | { kind: "empty" }
+  | { kind: "list" }
+  | { kind: "command"; name: string; args: string }
+  | { kind: "ask"; question: string };
+
+/** Blank lines wait; `exit` or Ctrl-D leaves; `/` lists; `/name words` runs a command; anything else is a question. */
+export function resolveGuideInput(line: string): GuideInput {
   const text = line.trim();
   if (!text) return { kind: "empty" };
   if (["exit", "quit", "/exit", "/quit", "q"].includes(text)) return { kind: "quit" };
-  if (text === "/models") return { kind: "models" };
-  if (text === "/quota") return { kind: "quota" };
+  if (text === "/" || text === "/help" || text === "?") return { kind: "list" };
+  const slash = text.match(/^\/([a-z][\w-]*)(?:\s+([\s\S]*))?$/i);
+  if (slash) return { kind: "command", name: slash[1]!.toLowerCase(), args: (slash[2] ?? "").trim() };
   return { kind: "ask", question: text };
 }
 
-export type GuideHarness = { id: string; state: string; models: string[]; efforts: string[] };
-
-/** One line a harness: is it ready, and which models Scout can pick for it. */
-export function renderGuideModels(harnesses: GuideHarness[], guideOrder: OneShotHarness[]): string {
-  if (!harnesses.length) return "Scout found no harnesses here. Install Claude Code or Codex, then run scout again.";
-  const width = Math.max(...harnesses.map(h => h.id.length)) + 2;
-  const lines = ["Harnesses Scout can start, and the models it can pick for each:", ""];
-  for (const h of harnesses) {
-    const room = 92 - width - 12;
-    let models = h.models.length ? "" : "default model only";
-    for (const [index, model] of h.models.entries()) {
-      const rest = h.models.length - index - 1;
-      const next = `${models ? `${models} · ` : ""}${model}`;
-      if (next.length + (rest ? ` · +${rest} more`.length : 0) > room) { models += ` · +${h.models.length - index} more`; break; }
-      models = next;
-    }
-    lines.push(`${h.id.padEnd(width)}${h.state.padEnd(12)}${h.state === "ready" ? models : ""}`);
-  }
-  const order = (guideOrder.length ? guideOrder : (["claude", "codex"] as OneShotHarness[]))
-    .map(h => `${h} · ${ONE_SHOT_DEFAULT_MODELS[h]}`).join(", then ");
-  lines.push("", `The guide answers with ${order}.`);
-  return lines.join("\n");
-}
-
-/** What each plan has left, from what the runtime has observed. Unknown is said, never shown as zero. */
-export function renderGuideQuota(report: ProviderUsageReport): string {
-  if (report.availability === "unknown" || !report.providers.length) {
-    return [
-      "Scout has no quota readings yet. Unknown is not zero: Scout learns quota only",
-      "when a Claude or Codex session reports it, and it never polls your accounts.",
-      "Until then the guide tries Claude first, then Codex.",
-    ].join("\n");
-  }
-  const lines: string[] = [];
-  if (report.availability === "stale") lines.push("These readings are over an hour old; treat them as history.", "");
-  for (const pool of report.providers) {
-    lines.push(`${pool.label}${pool.plan ? ` · ${pool.plan}` : ""}`);
-    for (const w of pool.windows) {
-      lines.push(`  ${w.label.padEnd(10)}${String(Math.round(w.usedPercent)).padStart(3)}% used   resets ${w.resetIn || w.resetAtLocal}   ${w.freshness.label}`);
-    }
-  }
-  return lines.join("\n");
-}
-
-export type GuideDependencies = {
-  harnesses?: () => Promise<GuideHarness[]>;
-  quota?: () => Promise<ProviderUsageReport>;
+export type GuideDependencies = GuideCommandDependencies & {
   runtimeUp?: () => Promise<boolean>;
   checks?: () => Promise<DoctorCheck[]>;
   answer?: (input: OneShotPromptInput) => Promise<OneShotPromptResult>;
-  harnessOrder?: () => Promise<OneShotHarness[]>;
 };
 
 async function defaultRuntimeUp(context: ScoutCommandContext): Promise<boolean> {
   try {
     await requestScoutBrokerJson(context.env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl(), "/health", {
       socketPath: context.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || undefined,
-      signal: AbortSignal.timeout(1_500),
+      signal: AbortSignal.timeout(3_000),
     });
     return true;
   } catch {
@@ -184,38 +163,14 @@ async function defaultRuntimeUp(context: ScoutCommandContext): Promise<boolean> 
   }
 }
 
-async function defaultHarnesses(context: ScoutCommandContext): Promise<GuideHarness[]> {
-  const { loadScoutRuntimesReport } = await import("../lib/core/setup/runtimes.ts");
-  const report = await loadScoutRuntimesReport(context.cwd, context.env);
-  const caps = report.runtimeCapabilities;
-  return caps.harnesses.map(h => ({
-    id: h.id,
-    state: h.state ?? "unknown",
-    models: caps.models.filter(m => m.harnesses.includes(h.id)).map(m => m.id),
-    efforts: caps.efforts.filter(e => e.harnesses.includes(h.id)).map(e => e.id),
-  }));
-}
-
-async function defaultQuota(context: ScoutCommandContext): Promise<ProviderUsageReport> {
-  const read = await requestScoutBrokerJson<ProviderQuotaRead>(
-    context.env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl(),
-    "/v1/provider-quotas?limit=200",
-    { socketPath: context.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || undefined, signal: AbortSignal.timeout(5_000) },
-  );
-  return buildProviderUsageReport(read);
-}
-
-function spinner(label: string): () => void {
-  if (!process.stdout.isTTY) return () => {};
-  const frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-  let index = 0;
-  const timer = setInterval(() => {
-    process.stdout.write(`\r  ${ember(frames[index++ % frames.length]!)} ${dim(label)}`);
-  }, 90);
-  return () => {
-    clearInterval(timer);
-    process.stdout.write("\r\x1b[2K");
-  };
+/** What an unknown `/name` prints: the closest command, or the way to the list. */
+export function unknownCommandLines(name: string, commands: GuideCommand[] = GUIDE_COMMANDS): Line[] {
+  const near = suggestGuideCommand(name, commands);
+  return [[
+    t(`No /${name} here. `, "ash"),
+    ...(near ? [t("Did you mean ", "ash"), t(`/${near.id}`, "ember"), t("? ", "ash")] : []),
+    t("/", "smoke"), t(" lists them all.", "ash"),
+  ]];
 }
 
 /** Indent two spaces and wrap at a readable width, keeping list and command indents. */
@@ -241,44 +196,58 @@ export async function runScoutGuide(
   context: ScoutCommandContext,
   version: string,
   dependencies: GuideDependencies = {},
+  commands: GuideCommand[] = GUIDE_COMMANDS,
 ): Promise<void> {
+  // Probe the runtime before the doctor checks start: they can hold the event
+  // loop long enough to time the probe out and report a healthy runtime down.
+  const runtime = (await (dependencies.runtimeUp ?? (() => defaultRuntimeUp(context)))()) ? "up" : "down";
   const checksPromise = (dependencies.checks ?? (() => Promise.all(
     DOCTOR_CHECK_NAMES.map(name => runDoctorCheck(name, { cwd: context.cwd, env: context.env })),
   )))().catch(() => null);
-  const runtime = (await (dependencies.runtimeUp ?? (() => defaultRuntimeUp(context)))()) ? "up" : "down";
+  const on = color();
   process.stdout.write(`${renderGuideHeader(version, runtime)}\n`);
 
   const history: GuideTurn[] = [];
-  const rl: Interface = createInterface({ input: process.stdin, output: process.stdout, terminal: true });
-  let closed = false;
-  rl.on("close", () => { closed = true; });
+  const footer = pinFooter(FOOTER);
+  const reader = lineReader(slashCompleter(commands.flatMap(c => [c.id, ...(c.aliases ?? [])])), footerSafe(process.stdout, footer.redraw));
+  const prompt = `  ${paint("›", "ember", on)} `;
+  let last: GuideIO["last"] = null;
   try {
-    while (!closed) {
-      let line: string;
-      try {
-        line = await rl.question(`  ${ember("›")} `);
-      } catch {
-        break; // Ctrl-C or Ctrl-D at the prompt leaves.
-      }
-      const input = resolveGuideInput(line);
+    while (true) {
+      const raw = await reader.read(prompt);
+      if (raw === null) break; // Ctrl-C or Ctrl-D at the prompt leaves.
+      const input = resolveGuideInput(raw);
       if (input.kind === "quit") break;
-      if (input.kind === "models" || input.kind === "quota") {
-        const stop = spinner(input.kind === "models" ? "reading your harnesses…" : "reading your quota…");
-        let text: string;
-        try {
-          text = input.kind === "models"
-            ? renderGuideModels(await (dependencies.harnesses ?? (() => defaultHarnesses(context)))(), await (dependencies.harnessOrder ?? (async () => []))())
-            : renderGuideQuota(await (dependencies.quota ?? (() => defaultQuota(context)))());
-        } catch (error) {
-          text = input.kind === "quota" && runtime === "down"
-            ? "Quota comes from the runtime, and it isn't answering."
-            : `Couldn't read that: ${error instanceof Error ? error.message : String(error)}`;
-        }
-        stop();
-        process.stdout.write(`\n${text.split("\n").map(line => (line ? `  ${line}` : "")).join("\n")}\n\n`);
+      if (input.kind === "empty") continue;
+      if (input.kind === "list") {
+        process.stdout.write(renderAnswer(renderCommandList(commands), undefined, on));
         continue;
       }
-      if (input.kind !== "ask") continue;
+      if (input.kind === "command") {
+        const command = findGuideCommand(input.name, commands);
+        if (!command) {
+          process.stdout.write(renderAnswer(unknownCommandLines(input.name, commands), undefined, on));
+          continue;
+        }
+        let stop = command.reading ? spinner(command.reading) : () => {};
+        const quiet = () => { stop(); stop = () => {}; };
+        const io: GuideIO = {
+          context, runtime, args: input.args, last, deps: dependencies,
+          print: out => { quiet(); process.stdout.write(renderAnswer(out, undefined, on)); },
+          key: () => { quiet(); return readKey(); },
+          read: label => { quiet(); return reader.read(`  ${paint(label, "ash", on)} `); },
+        };
+        let out: Line[];
+        try {
+          out = await command.run(io);
+        } catch (error) {
+          out = lines(`Couldn't read that: ${error instanceof Error ? error.message : String(error)}`, "fault");
+        }
+        quiet();
+        process.stdout.write(renderAnswer(out, command.cli, on));
+        last = { input: raw.trim(), text: plain(out) };
+        continue;
+      }
 
       const stop = spinner("thinking…");
       const checks = await checksPromise;
@@ -304,8 +273,10 @@ export async function runScoutGuide(
           env: context.env,
         });
         stop();
-        history.push({ question: input.question, answer: result.text.trim() });
-        process.stdout.write(`\n${indent(result.text)}\n\n  ${dim(`${result.harness} · ${result.model}`)}\n\n`);
+        const answer = result.text.trim();
+        history.push({ question: input.question, answer });
+        last = { input: input.question, text: answer };
+        process.stdout.write(`\n${indent(result.text)}\n\n  ${paint(`${result.harness} · ${result.model}`, "ash", on)}\n\n`);
       } catch (error) {
         stop();
         const message = error instanceof OneShotPromptError
@@ -317,7 +288,7 @@ export async function runScoutGuide(
       }
     }
   } finally {
-    if (!closed) rl.close();
+    footer.release();
   }
 }
 

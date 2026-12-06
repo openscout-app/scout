@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { buildProviderUsageReport } from "./commands/providers.ts";
-import { buildGuidePrompt, GUIDE_SYSTEM, indent, renderGuideModels, renderGuideQuota, noHarnessHint, renderGuideHeader, resolveGuideInput, type GuideContext } from "./guide.ts";
+import { findGuideCommand, GUIDE_COMMANDS } from "./guide-commands.ts";
+import { plain, renderAnswer, renderCommandList, slashCompleter, t } from "./guide-frame.ts";
+import { unknownCommandLines, buildGuidePrompt, GUIDE_SYSTEM, indent, renderGuideModels, renderGuideQuota, noHarnessHint, renderGuideHeader, resolveGuideInput, type GuideContext } from "./guide.ts";
 
 const context = (over: Partial<GuideContext> = {}): GuideContext => ({
   version: "0.7.2",
@@ -51,7 +53,7 @@ describe("scout guide", () => {
   test("the header is three short lines with the runtime's state", () => {
     const header = renderGuideHeader("0.7.2", "down").trim().split("\n");
     expect(header).toHaveLength(3);
-    expect(header[2]).toContain("/models");
+    expect(header[2]).toContain("/feedback");
     expect(header[0]).toContain("runtime not answering");
   });
 
@@ -68,9 +70,48 @@ describe("scout guide", () => {
     expect(lines.filter(line => line.includes("scout doctor"))).toHaveLength(1);
   });
 
-  test("/models and /quota are commands, not questions", () => {
-    expect(resolveGuideInput("/models")).toEqual({ kind: "models" });
-    expect(resolveGuideInput(" /quota ")).toEqual({ kind: "quota" });
+  test("a slash starts a command with its words; a bare slash lists them", () => {
+    expect(resolveGuideInput("/models")).toEqual({ kind: "command", name: "models", args: "" });
+    expect(resolveGuideInput(" /Search  pairing bridge ")).toEqual({ kind: "command", name: "search", args: "pairing bridge" });
+    expect(resolveGuideInput("/")).toEqual({ kind: "list" });
+    expect(resolveGuideInput("/help")).toEqual({ kind: "list" });
+    expect(resolveGuideInput("/usr/bin is missing?")).toEqual({ kind: "ask", question: "/usr/bin is missing?" });
+  });
+
+  test("every command has a unique name, a group, and the CLI it stands for", () => {
+    const names = GUIDE_COMMANDS.flatMap(c => [c.id, ...(c.aliases ?? [])]);
+    expect(new Set(names).size).toBe(names.length);
+    for (const c of GUIDE_COMMANDS) {
+      expect(c.cli).toMatch(/^(scout|claude) /);
+      expect(c.summary).toMatch(/^[a-z].*[^.]$/);
+    }
+    expect(findGuideCommand("f")?.id).toBe("feedback");
+  });
+
+  test("the command list groups commands under the question they answer", () => {
+    const text = plain(renderCommandList(GUIDE_COMMANDS));
+    expect(text.indexOf("Does Scout see my world?")).toBeLessThan(text.indexOf("/models"));
+    expect(text.indexOf("What's going on?")).toBeLessThan(text.indexOf("/now"));
+    expect(text).toContain("/search <words>");
+    expect(text.split("\n").every(row => row.length <= 78)).toBe(true);
+  });
+
+  test("a mistyped command points at the nearest one", () => {
+    expect(plain(unknownCommandLines("mod"))).toContain("Did you mean /models?");
+    expect(plain(unknownCommandLines("zzz"))).toBe("No /zzz here. / lists them all.");
+  });
+
+  test("an answer ends with the plain CLI line, and is uncoloured off a terminal", () => {
+    const text = renderAnswer([[t("ready", "ok")]], "scout runtimes", false);
+    expect(text).toBe("\n  ready\n\n  = scout runtimes\n\n");
+    expect(renderAnswer([[t("ready", "ok")]], undefined, true)).toContain("\x1b[38;2;138;196;128mready");
+  });
+
+  test("tab completes a slash command and leaves questions alone", () => {
+    const complete = slashCompleter(["models", "most", "quota"]);
+    expect(complete("/q")).toEqual([["/quota "], "/q"]);
+    expect(complete("/mo")).toEqual([["/models", "/most"], "/mo"]);
+    expect(complete("why")).toEqual([[], "why"]);
   });
 
   test("/models lists each harness, its state and models, and what the guide answers with", () => {
