@@ -375,6 +375,7 @@ const expectedRouteInventory = [
   "POST /v1/work/move",
   "POST /v1/work/retry",
   "POST /v1/work/review",
+  "POST /v1/work/update",
   "POST /v1/workspace/ingest",
   "POST /v1/worktrees/retirement/sweep",
 ];

@@ -16,6 +16,7 @@ import {
 import type { BrokerJournalEntry } from "./broker-journal.js";
 import type { CollaborationWriteOptions } from "./broker-durable-record-store.js";
 import { reconcileWorkClaimOnWrite } from "./broker-work-claims.js";
+import { reconcileWorkRevisionOnWrite } from "./broker-work-update.js";
 import type {
   ChannelInviteCommandResult,
   ChannelInviteRedeemResult,
@@ -152,10 +153,17 @@ export class BrokerCommandService {
       }
     }
 
-    // A client write keeps the runtime's claim and derived records, and cannot hand a claimed item to someone else.
+    // A client write keeps the runtime's claim, revision monotonicity, and derived records, and cannot hand a claimed item to someone else.
     const entries = await this.deps.recordCollaboration(record, {
       enqueueProjection: false,
-      reconcile: (existing, incoming) => keepDerivedRecords(existing, reconcileWorkClaimOnWrite(existing, incoming, this.deps.now?.() ?? Date.now())),
+      reconcile: (existing, incoming) =>
+        keepDerivedRecords(
+          existing,
+          reconcileWorkRevisionOnWrite(
+            existing,
+            reconcileWorkClaimOnWrite(existing, incoming, this.deps.now?.() ?? Date.now()),
+          ),
+        ),
     });
     const mesh = record.conversationId
       ? { forwarded: [], failed: [] }
