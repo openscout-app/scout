@@ -210,7 +210,9 @@ describe("MCP scua_* tools", () => {
       }
       const placed = await client.callTool({ name: "scua_layer_place", arguments: { apps: ["com.apple.mail"], leaseId: "lease-1" } });
       expect(JSON.parse((placed.content as Array<{ text: string }>)[0]!.text).data).toEqual({ apps: ["com.apple.mail"], leaseId: "lease-1" });
-      for (const bad of [{}, { apps: [] }, { apps: ["a", "b", "c", "d", "e"] }, { apps: "com.apple.mail" }]) {
+      const byProfile = await client.callTool({ name: "scua_layer_place", arguments: { profile: "agent-browser" } });
+      expect(JSON.parse((byProfile.content as Array<{ text: string }>)[0]!.text).data).toEqual({ profile: "agent-browser" });
+      for (const bad of [{}, { apps: [] }, { apps: ["a", "b", "c", "d", "e"] }, { apps: "com.apple.mail" }, { profile: "" }]) {
         expect((await client.callTool({ name: "scua_layer_place", arguments: bad })).isError, JSON.stringify(bad)).toBe(true);
       }
       // The drive token never passes through MCP: no tool takes one, and begin does not ask for it back.
@@ -287,9 +289,11 @@ describe("MCP scua_* tools", () => {
       const keys = (name: string) => Object.keys(tools.find((tool) => tool.name === name)!.inputSchema.properties ?? {}).sort();
       expect(keys("scua_screenshot")).toEqual(["bundleId", "leaseId", "outputPath", "pid", "windowId"]);
       expect(keys("scua_windows")).toEqual(["bundleId", "leaseId", "pid"]);
-      expect(keys("scua_focus")).toEqual(["bundleId", "launch", "leaseId", "pid"]);
-      expect(keys("scua_inspect")).toEqual(["bundleId", "leaseId", "pid"]);
-      expect(keys("scua_layer_open")).toEqual(["apps", "bundleId", "height", "leaseId", "pip", "sharing", "width"]);
+      expect(keys("scua_focus")).toEqual(["bundleId", "launch", "leaseId", "pid", "windowId"]);
+      expect(keys("scua_inspect")).toEqual(["bundleId", "leaseId", "pid", "windowId"]);
+      expect(keys("scua_act")).toContain("windowId");
+      expect(keys("scua_layer_open")).toEqual(["apps", "bundleId", "height", "leaseId", "pip", "profile", "sharing", "width"]);
+      expect(keys("scua_layer_place")).toEqual(["apps", "leaseId", "profile", "screenId"]);
       for (const gone of ["imagePath", "app"]) expect(keys("scua_act")).not.toContain(gone);
       for (const gone of ["pointerControl", "showSupervisionLabel", "attentionApproval"]) expect(keys("scua_drive_begin")).not.toContain(gone);
       for (const tool of tools) expect(`${tool.title} ${tool.description}`, tool.name).not.toMatch(/older|blink|another way|fall ?back|attention lease|app name/i);

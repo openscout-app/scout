@@ -29,10 +29,13 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "decision", summary: "Read and answer operator asks as decision cards" },
   { name: "permissions", summary: "Read the permission watcher's rules, record and stats" },
   { name: "diff", summary: "Inspect worktree or session-scoped diffs" },
+  { name: "checkpoint", summary: "Create or verify an offline, revision-bound checkpoint (scout.checkpoint/v1)" },
+  { name: "traces", summary: "Rotate, digest, archive, and protect harness session traces" },
   { name: "browser", summary: "Drive and introspect real browsers via Scout Computer" },
   { name: "computer", summary: "Inspect and drive native macOS windows and apps via Scout Computer" },
   { name: "wm", summary: "Place, tile, map and undo windows on this host" },
   { name: "runtimes", summary: "Show harness catalog and readiness" },
+  { name: "prompt", summary: "Ask Claude or Codex one question and print the answer (also scout -p)" },
   { name: "providers", summary: "Show provider usage quota windows" },
   { name: "crew", summary: "Manage crew role bindings, presets, and live reachability" },
   { name: "role", summary: "Assign roles (orchestrator) and read/write mission logs" },
@@ -74,7 +77,9 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
 
   { name: "show", summary: "Show a screenshot, recording, or finished file on the project canvas" },
   { name: "post", summary: "Post a short update, with an optional file or links, to the operator's Feed" },
+  { name: "track", summary: "Track a long-running CI run, PR, npm publish, or URL and call back when it settles" },
   { name: "desk", summary: "Publish callouts and loose ends or run local routines for the Desk" },
+  { name: "scope", summary: "Validate composable scope cuts, sync local GitHub mirror, and materialize Eve role views" },
   { name: "workspace", summary: "Manage the zero-authority workspace suggestion box (allowlist, status, doctor, steer)" },
   {
     name: "observer",
@@ -118,10 +123,15 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "down", summary: "Stop one or all local agents" },
   { name: "ps", summary: "List configured local agents" },
   { name: "restart", summary: "Restart configured local agents" },
-  { name: "app", summary: "Start, stop, restart, or inspect the OpenScout app and its services" },
+  { name: "desktop", summary: "Open, install, update, or manage the Scout Desktop app" },
+  {
+    name: "app",
+    summary: "Alias for desktop (opens Scout Desktop)",
+    canonicalName: "desktop",
+  },
   { name: "menu", summary: "Launch the OpenScout macOS menu bar app" },
-  { name: "install", summary: "Install the Scout Mac app, or every part of Scout with --all" },
-  { name: "update", summary: "Update this machine, or report on named machines" },
+  { name: "install", summary: "Alias of `scout desktop install`; every part of Scout with --all" },
+  { name: "update", summary: "Update the Scout npm package and runtime on this machine" },
   { name: "uninstall", summary: "Remove Scout from this machine; keeps collected data unless --delete-data" },
   { name: "settings", summary: "List, read and change Scout settings through one checked, logged entry point" },
   { name: "config", summary: "View or set user config (name, handle, agent name pool, etc.)" },
@@ -149,7 +159,7 @@ for (const command of SCOUT_COMMANDS) {
   command.grammar ??= SCOUT_COMMAND_GRAMMAR[name] ?? SCOUT_COMMANDS.find((other) => other.name === name)?.grammar;
 }
 
-export const SCOUT_GLOBAL_FLAGS = "--help -h --json --instance= --version -v";
+export const SCOUT_GLOBAL_FLAGS = "--help -h --json --instance= --version -v -V";
 export const SCOUT_COMMAND_GLOBAL_FLAGS = "--help -h --json --instance=";
 
 export function listScoutPrimaryCommands(): ScoutCommandRegistration[] {

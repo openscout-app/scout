@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { projectFlightRecord } from "@openscout/protocol";
 import { stampAskContext, assertAskTrace } from "./ask-context.js";
 import type {
@@ -38,6 +39,51 @@ import {
   type RuntimeRegistrySnapshot,
 } from "./registry.js";
 import type { ControlRuntime } from "./service.js";
+
+const ENDPOINT_EVENT_PROMPT_INLINE_MAX_BYTES = 512;
+
+function promptDigest(prompt: string): { sha256: string; bytes: number } {
+  const bytes = Buffer.byteLength(prompt, "utf8");
+  const sha256 = createHash("sha256").update(prompt, "utf8").digest("hex").slice(0, 16);
+  return { sha256, bytes };
+}
+
+/**
+ * Strip oversized static system prompts from emitted `agent.endpoint.upserted`
+ * events while keeping the full endpoint intact in the live registry and
+ * `agent_endpoints` table. Repeated endpoint state flips (e.g. isolated
+ * scoutbot sessions) otherwise duplicate multi-kilobyte prompt text into both
+ * SQLite `events` and `broker-journal.jsonl` on every transition.
+ */
+export function compactEndpointForEvent(endpoint: AgentEndpoint): AgentEndpoint {
+  const metadata = endpoint.metadata;
+  if (!metadata || typeof metadata !== "object") return endpoint;
+  const rawSystemPrompt = typeof metadata.systemPrompt === "string" ? metadata.systemPrompt : null;
+  const roleConfig = metadata.roleConfig && typeof metadata.roleConfig === "object" && !Array.isArray(metadata.roleConfig)
+    ? metadata.roleConfig as Record<string, unknown>
+    : null;
+  const rawRolePrompt = roleConfig && typeof roleConfig.systemPrompt === "string" ? roleConfig.systemPrompt : null;
+  const stripTopPrompt = rawSystemPrompt !== null && Buffer.byteLength(rawSystemPrompt, "utf8") > ENDPOINT_EVENT_PROMPT_INLINE_MAX_BYTES;
+  const stripRolePrompt = rawRolePrompt !== null && Buffer.byteLength(rawRolePrompt, "utf8") > ENDPOINT_EVENT_PROMPT_INLINE_MAX_BYTES;
+  if (!stripTopPrompt && !stripRolePrompt) return endpoint;
+
+  const nextMetadata: Record<string, unknown> = { ...metadata };
+  if (stripTopPrompt && rawSystemPrompt !== null) {
+    delete nextMetadata.systemPrompt;
+    const digest = promptDigest(rawSystemPrompt);
+    nextMetadata.systemPromptSha256 = digest.sha256;
+    nextMetadata.systemPromptBytes = digest.bytes;
+  }
+  if (stripRolePrompt && roleConfig && rawRolePrompt !== null) {
+    const nextRoleConfig: Record<string, unknown> = { ...roleConfig };
+    delete nextRoleConfig.systemPrompt;
+    const digest = promptDigest(rawRolePrompt);
+    nextRoleConfig.systemPromptSha256 = digest.sha256;
+    nextRoleConfig.systemPromptBytes = digest.bytes;
+    nextMetadata.roleConfig = nextRoleConfig;
+  }
+  return { ...endpoint, metadata: nextMetadata };
+}
 
 function createRuntimeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -531,7 +577,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
       ts: Date.now(),
       actorId: endpoint.agentId,
       nodeId: endpoint.nodeId,
-      payload: { endpoint },
+      payload: { endpoint: compactEndpointForEvent(endpoint) },
     });
   }
 

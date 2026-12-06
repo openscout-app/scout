@@ -1,4 +1,4 @@
-import { CHANNEL_ID_PREFIX, EMPTY_SESSION_TASK_LINK, REPLY_POINTS_CAPABILITY, SCOUT_TASKS_CAPABILITY,agentRosterTag, resolveSessionTaskLink, type SessionTaskLink, flightSessionTrace, workClaimOf, workClaimStatus, type AgentRosterListResult, type AgentRosterTag, type ScoutTaskReply, type AttachmentUpload, type WorkClaimConflict, type WorkClaimRequest, type WorkClaimResponse } from "@openscout/protocol";
+import { CHANNEL_ID_PREFIX, EMPTY_SESSION_TASK_LINK, REPLY_POINTS_CAPABILITY, SCOUT_TASKS_CAPABILITY,agentRosterTag, resolveSessionTaskLink, type SessionTaskLink, flightSessionTrace, workRevisionOf, type AgentRosterListResult, type AgentRosterTag, type ScoutTaskReply, type AttachmentUpload, type WorkClaimConflict, type WorkClaimRequest, type WorkClaimResponse, type WorkUpdateConflict, type WorkUpdateRequest, type WorkUpdateResponse } from "@openscout/protocol";
 import { WatchFrameAccumulator, WatchReferenceCache } from "./watch-retention.ts";
 import { assertLocalAttachmentBroker, postOperatorAttachment } from "../../../cli/notify-attachment-runtime.ts";
 import { setTimeout as delay } from "node:timers/promises";
@@ -38,7 +38,6 @@ import {
   type ControlEvent,
   type CollaborationAcceptanceState,
   type CollaborationEvent,
-  type CollaborationEventKind,
   type CollaborationProgress,
   type CollaborationPriority,
   type CollaborationRecord,
@@ -528,6 +527,7 @@ export type ScoutTrackedWorkItem = {
   nextMoveOwnerId: string | null;
   conversationId: string | null;
   priority: CollaborationPriority | null;
+  revision?: number;
 };
 
 export type ScoutWorkItemUpdate = {
@@ -549,6 +549,10 @@ export type ScoutWorkItemUpdate = {
   source?: string;
   /** The caller's session, recorded on a claim this update takes. */
   sessionAddress?: string;
+  /** Optional optimistic concurrency guard against the item's revision. */
+  expectedRevision?: number;
+  /** Optional caller-supplied idempotency key for safe retries. */
+  requestId?: string;
 };
 
 export type ScoutAskTargetDiagnostic = ScoutTargetDiagnostic;
@@ -2932,6 +2936,7 @@ function createTrackedWorkItemSummary(
     nextMoveOwnerId: record.nextMoveOwnerId ?? null,
     conversationId: record.conversationId ?? null,
     priority: record.priority ?? null,
+    revision: workRevisionOf(record),
   };
 }
 
@@ -3062,16 +3067,6 @@ async function createScoutTrackedWorkItem(input: {
   return createTrackedWorkItemSummary(record);
 }
 
-function normalizeOptionalString(
-  value: string | null | undefined,
-): string | undefined {
-  if (value === null || value === undefined) {
-    return undefined;
-  }
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
-
 function normalizeWorkItemLabels(
   labels: string[] | undefined,
 ): string[] | undefined {
@@ -3082,114 +3077,19 @@ function normalizeWorkItemLabels(
   return normalized.length > 0 ? normalized : undefined;
 }
 
-function normalizeWorkItemProgress(
-  progress: CollaborationProgress | null | undefined,
-): CollaborationProgress | undefined {
-  if (!progress) {
-    return undefined;
-  }
-
-  const normalized: CollaborationProgress = {};
-  if (typeof progress.completedSteps === "number") {
-    normalized.completedSteps = progress.completedSteps;
-  }
-  if (typeof progress.totalSteps === "number") {
-    normalized.totalSteps = progress.totalSteps;
-  }
-  if (typeof progress.percent === "number") {
-    normalized.percent = progress.percent;
-  }
-  if (typeof progress.checkpoint === "string" && progress.checkpoint.trim()) {
-    normalized.checkpoint = progress.checkpoint.trim();
-  }
-  if (typeof progress.summary === "string" && progress.summary.trim()) {
-    normalized.summary = progress.summary.trim();
-  }
-
-  return Object.keys(normalized).length > 0 ? normalized : undefined;
-}
-
-function normalizeWorkItemWaitingOn(
-  waitingOn: CollaborationWaitingOn | null | undefined,
-): CollaborationWaitingOn | undefined {
-  if (!waitingOn) {
-    return undefined;
-  }
-  const label = waitingOn.label.trim();
-  if (!label) {
-    return undefined;
-  }
-  return {
-    ...waitingOn,
-    label,
-    targetId: normalizeOptionalString(waitingOn.targetId),
-  };
-}
-
-function deriveWorkItemEventKind(
-  previous: WorkItemRecord,
-  next: WorkItemRecord,
-): CollaborationEventKind {
-  if (next.acceptanceState !== previous.acceptanceState) {
-    if (next.acceptanceState === "accepted") {
-      return "accepted";
-    }
-    if (next.acceptanceState === "reopened") {
-      return "reopened";
-    }
-  }
-
-  if (next.state !== previous.state) {
-    switch (next.state) {
-      case "waiting":
-        return "waiting";
-      case "review":
-        return "review_requested";
-      case "done":
-        return "done";
-      case "cancelled":
-        return "cancelled";
-      case "working":
-        return previous.state === "open" ? "claimed" : "progressed";
-      case "open":
-      default:
-        return "progressed";
-    }
-  }
-
-  if (
-    next.ownerId !== previous.ownerId ||
-    next.nextMoveOwnerId !== previous.nextMoveOwnerId
-  ) {
-    return "handoff";
-  }
-
-  return "progressed";
-}
-
-function summarizeWorkItemUpdate(record: WorkItemRecord): string {
-  if (record.progress?.summary?.trim()) {
-    return record.progress.summary.trim();
-  }
-  if (record.summary?.trim()) {
-    return record.summary.trim();
-  }
-  return record.title.trim();
-}
-
-function brokerSnapshotWorkItem(
-  snapshot: ScoutBrokerSnapshot,
-  workId: string,
-): WorkItemRecord | null {
-  const record = snapshot.collaborationRecords[workId];
-  return record?.kind === "work_item" ? record : null;
-}
-
 /** A claim the runtime refused. The message names the holder, the lease left and what to do. */
 export class ScoutWorkClaimConflictError extends Error {
   constructor(readonly conflict: WorkClaimConflict) {
     super(conflict.error);
     this.name = "ScoutWorkClaimConflictError";
+  }
+}
+
+/** A work update the runtime refused (stale revision, terminal reopen, or task-owned lifecycle). */
+export class ScoutWorkUpdateConflictError extends Error {
+  constructor(readonly conflict: WorkUpdateConflict) {
+    super(conflict.error);
+    this.name = "ScoutWorkUpdateConflictError";
   }
 }
 
@@ -3213,6 +3113,25 @@ function workClaimConflictFrom(error: unknown): ScoutWorkClaimConflictError | nu
   return null;
 }
 
+function workUpdateConflictFrom(error: unknown): ScoutWorkUpdateConflictError | null {
+  if (error instanceof ScoutWorkUpdateConflictError) return error;
+  if (error instanceof ScoutBrokerHttpError && error.status === 409) {
+    try {
+      const body = JSON.parse(error.body) as Partial<WorkUpdateConflict>;
+      if (typeof body.code === "string" && body.code.startsWith("work_update_") && typeof body.error === "string") {
+        return new ScoutWorkUpdateConflictError(body as WorkUpdateConflict);
+      }
+    } catch {
+      return null;
+    }
+  }
+  const conflict = (error as { conflict?: WorkUpdateConflict } | null)?.conflict;
+  if (conflict && typeof conflict.code === "string" && conflict.code.startsWith("work_update_")) {
+    return new ScoutWorkUpdateConflictError(conflict);
+  }
+  return null;
+}
+
 /** Claim, renew or release a work item. The runtime decides as one compare-and-set. */
 export async function claimScoutWorkItem(
   input: WorkClaimRequest,
@@ -3225,150 +3144,52 @@ export async function claimScoutWorkItem(
   }
 }
 
+/**
+ * Patch a work item through the runtime's atomic work-update command.
+ * The runtime evaluates lifecycle fences, revision checks, and claims under
+ * its single writer and commits the record and event in one journal batch.
+ */
 export async function updateScoutWorkItem(
   input: ScoutWorkItemUpdate,
+  baseUrl = resolveScoutBrokerUrl(),
 ): Promise<ScoutTrackedWorkItem | null> {
-  const broker = await loadScoutBrokerContext();
-  if (!broker) {
+  const health = await readScoutBrokerHealth(baseUrl);
+  if (!health.reachable || !health.ok) {
     return null;
   }
 
-  let current = brokerSnapshotWorkItem(broker.snapshot, input.workId.trim());
-  if (!current) {
-    throw new Error(`unknown work item: ${input.workId}`);
-  }
-
-  // Ownership is the runtime's call. Taking the item is a claim; handing off a
-  // held item releases the claim first. A lost claim throws before any write.
-  const actorId = input.actorId?.trim();
-  const requestedOwnerId =
-    input.ownerId === undefined ? current.ownerId : normalizeOptionalString(input.ownerId);
-  const heldClaim = workClaimOf(current);
-  const holding = Boolean(
-    actorId && heldClaim?.claimantId === actorId && workClaimStatus(heldClaim, Date.now()) === "active",
-  );
-  const takes = Boolean(
-    actorId && requestedOwnerId === actorId
-      && (current.ownerId !== actorId || ((input.state ?? current.state) === "working" && current.state === "open")),
-  );
-  let claimRecorded = false;
-  if (actorId && takes) {
-    try {
-      const result = await claimScoutWorkItem(
-        { workId: current.id, action: "claim", actorId, sessionAddress: input.sessionAddress },
-        broker.baseUrl,
-      );
-      claimRecorded = !result.renewed;
-    } catch (error) {
-      // A runtime from before claims has no claim route; keep its old write path.
-      if (!(error instanceof ScoutBrokerHttpError && error.status === 404)) throw error;
-    }
-  } else if (actorId && holding && requestedOwnerId !== actorId) {
-    await claimScoutWorkItem(
-      { workId: current.id, action: "release", actorId, sessionAddress: input.sessionAddress, leaseGeneration: heldClaim?.leaseGeneration },
-      broker.baseUrl,
-    );
-  }
-  if (claimRecorded && current.ownerId !== actorId) {
-    current = { ...current, ownerId: actorId, nextMoveOwnerId: actorId };
-  }
-
-  const updatedAtMs = input.updatedAtMs ?? Date.now();
-  const nextState = input.state ?? current.state;
-  const nextSummary =
-    input.summary === undefined
-      ? current.summary
-      : (normalizeOptionalString(input.summary) ?? undefined);
-  const nextOwnerId =
-    input.ownerId === undefined
-      ? current.ownerId
-      : normalizeOptionalString(input.ownerId);
-  const nextMoveOwnerId =
-    input.nextMoveOwnerId === undefined
-      ? current.nextMoveOwnerId
-      : normalizeOptionalString(input.nextMoveOwnerId);
-  const nextPriority =
-    input.priority === undefined
-      ? current.priority
-      : (input.priority ?? undefined);
-  const nextLabels =
-    input.labels === undefined
-      ? current.labels
-      : normalizeWorkItemLabels(input.labels);
-  const nextProgress =
-    input.progress === undefined
-      ? current.progress
-      : normalizeWorkItemProgress(input.progress);
-  const waitingOn =
-    input.waitingOn === undefined
-      ? nextState === "waiting"
-        ? current.waitingOn
-        : undefined
-      : normalizeWorkItemWaitingOn(input.waitingOn);
-
-  const updated: WorkItemRecord = {
-    ...current,
-    title: normalizeOptionalString(input.title) ?? current.title,
-    summary: nextSummary,
-    state: nextState,
-    acceptanceState: input.acceptanceState ?? current.acceptanceState,
-    ownerId: nextOwnerId,
-    nextMoveOwnerId: nextMoveOwnerId,
-    priority: nextPriority,
-    labels: nextLabels,
-    waitingOn,
-    progress: nextProgress,
-    updatedAt: updatedAtMs,
-    startedAt:
-      current.startedAt ??
-      (nextState === "working" ? updatedAtMs : current.startedAt),
-    reviewRequestedAt:
-      nextState === "review"
-        ? (current.reviewRequestedAt ?? updatedAtMs)
-        : current.reviewRequestedAt,
-    completedAt:
-      nextState === "done" || nextState === "cancelled"
-        ? (current.completedAt ?? updatedAtMs)
-        : current.completedAt,
-    metadata: input.metadata
-      ? { ...(current.metadata ?? {}), ...input.metadata }
-      : current.metadata,
+  const payload: WorkUpdateRequest = {
+    workId: input.workId.trim(),
+    actorId: input.actorId,
+    ...(input.title !== undefined ? { title: input.title } : {}),
+    ...(input.summary !== undefined ? { summary: input.summary } : {}),
+    ...(input.state !== undefined ? { state: input.state } : {}),
+    ...(input.acceptanceState !== undefined ? { acceptanceState: input.acceptanceState } : {}),
+    ...(input.ownerId !== undefined ? { ownerId: input.ownerId } : {}),
+    ...(input.nextMoveOwnerId !== undefined ? { nextMoveOwnerId: input.nextMoveOwnerId } : {}),
+    ...(input.priority !== undefined ? { priority: input.priority } : {}),
+    ...(input.labels !== undefined ? { labels: input.labels } : {}),
+    ...(input.waitingOn !== undefined ? { waitingOn: input.waitingOn } : {}),
+    ...(input.progress !== undefined ? { progress: input.progress } : {}),
+    ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
+    ...(input.eventSummary !== undefined ? { eventSummary: input.eventSummary } : {}),
+    ...(input.expectedRevision !== undefined ? { expectedRevision: input.expectedRevision } : {}),
+    ...(input.requestId !== undefined ? { requestId: input.requestId } : {}),
+    ...(input.sessionAddress !== undefined ? { sessionAddress: input.sessionAddress } : {}),
+    ...(input.updatedAtMs !== undefined ? { updatedAtMs: input.updatedAtMs } : {}),
+    source: input.source?.trim() || "scout-mcp",
   };
 
   try {
-    await brokerPostJson(
-      broker.baseUrl,
-      scoutBrokerPaths.v1.collaborationRecords,
-      updated,
+    const response = await brokerPostJson<WorkUpdateResponse>(
+      baseUrl,
+      scoutBrokerPaths.v1.workUpdate,
+      payload,
     );
+    return createTrackedWorkItemSummary(response.record);
   } catch (error) {
-    throw workClaimConflictFrom(error) ?? error;
+    throw workClaimConflictFrom(error) ?? workUpdateConflictFrom(error) ?? error;
   }
-
-  const derivedKind = deriveWorkItemEventKind(current, updated);
-  const event: CollaborationEvent = {
-    id: buildScoutEntityId("evt", updatedAtMs),
-    recordId: updated.id,
-    recordKind: "work_item",
-    // The runtime already recorded the claim.
-    kind: claimRecorded && derivedKind === "claimed" ? "progressed" : derivedKind,
-    actorId: input.actorId,
-    at: updatedAtMs,
-    summary:
-      normalizeOptionalString(input.eventSummary) ??
-      summarizeWorkItemUpdate(updated),
-    metadata: {
-      source: input.source?.trim() || "scout-mcp",
-    },
-  };
-
-  await brokerPostJson(
-    broker.baseUrl,
-    scoutBrokerPaths.v1.collaborationEvents,
-    event,
-  );
-
-  return createTrackedWorkItemSummary(updated);
 }
 
 async function ensureBrokerDirectConversationBetween(
@@ -4992,42 +4813,196 @@ export async function waitForScoutInvocation(
   }
 }
 
+export type ScoutFlightWaitErrorKind =
+  | "timeout"
+  | "terminal_failure"
+  | "unavailable";
+
+export type ScoutFlightHandoffEvent = {
+  invocationId: string;
+  fromFlightId: string;
+  toFlightId: string;
+  flight: ScoutFlightRecord;
+};
+
+export class ScoutFlightWaitError extends Error {
+  readonly kind: ScoutFlightWaitErrorKind;
+  readonly flightId: string;
+  readonly originalFlightId: string;
+  readonly invocationId?: string;
+  readonly flight: ScoutFlightRecord | null;
+  readonly handedOffFromFlightId?: string;
+
+  constructor(input: {
+    kind: ScoutFlightWaitErrorKind;
+    message: string;
+    flightId: string;
+    originalFlightId: string;
+    invocationId?: string;
+    flight?: ScoutFlightRecord | null;
+    handedOffFromFlightId?: string;
+  }) {
+    super(input.message);
+    this.name = "ScoutFlightWaitError";
+    this.kind = input.kind;
+    this.flightId = input.flightId;
+    this.originalFlightId = input.originalFlightId;
+    this.invocationId = input.invocationId;
+    this.flight = input.flight ?? null;
+    this.handedOffFromFlightId = input.handedOffFromFlightId;
+  }
+}
+
+export function isScoutFlightWaitTimeoutError(error: unknown): boolean {
+  if (error instanceof ScoutFlightWaitError) {
+    return error.kind === "timeout";
+  }
+  return error instanceof Error && error.message.includes("Timed out waiting for flight");
+}
+
+async function loadInvocationFlight(
+  baseUrl: string,
+  invocationId: string,
+  signal?: AbortSignal,
+): Promise<ScoutFlightRecord | null> {
+  try {
+    const snapshot = await loadScoutInvocationSnapshot(baseUrl, invocationId, signal);
+    return snapshot?.flight ?? null;
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError && error.status === 404) return null;
+    throw error;
+  }
+}
+
+function supersededReplacementFlightId(flight: ScoutFlightRecord): string | null {
+  const replacement = flight.metadata?.supersededByFlightId;
+  return typeof replacement === "string" && replacement.length > 0 && replacement !== flight.id
+    ? replacement
+    : null;
+}
+
 export async function waitForScoutFlight(
   baseUrl: string,
   flightId: string,
   options: {
     timeoutSeconds?: number;
+    pollIntervalMs?: number;
     signal?: AbortSignal;
     invocationId?: string;
+    /**
+     * When true, always poll `/v1/flights/:flightId` and require an exact
+     * flight ID match instead of following invocation peer handoffs.
+     * Defaults to false so task waits follow the invocation's current flight.
+     */
+    exactFlight?: boolean;
     waitUntil?: "acknowledged" | "completed";
+    onHandoff?: (event: ScoutFlightHandoffEvent) => void;
     onUpdate?: (flight: ScoutFlightRecord, detail: string) => void;
   } = {},
 ): Promise<ScoutFlightRecord> {
+  const exactFlight = options.exactFlight === true;
+  const pollIntervalMs =
+    typeof options.pollIntervalMs === "number" && Number.isFinite(options.pollIntervalMs) && options.pollIntervalMs > 0
+      ? options.pollIntervalMs
+      : 1000;
   const deadline =
-    typeof options.timeoutSeconds === "number" && options.timeoutSeconds > 0
+    typeof options.timeoutSeconds === "number" && Number.isFinite(options.timeoutSeconds) && options.timeoutSeconds > 0
       ? Date.now() + options.timeoutSeconds * 1000
       : null;
-  let invocationId = options.invocationId;
+  const startedWithInvocationId = !exactFlight && flightId.startsWith("inv-");
+  let invocationId = exactFlight
+    ? undefined
+    : (options.invocationId || (startedWithInvocationId ? flightId : undefined));
+  let currentFlightId = startedWithInvocationId ? "" : flightId;
+  let handedOffFromFlightId: string | undefined;
+  let lastFlightId = "";
   let lastState = "";
   let lastSummary = "";
 
   while (true) {
     options.signal?.throwIfAborted();
-    // Resolve the invocation once; subsequent polls must not download the
-    // entire registry (including unrelated messages and coordination records).
-    const flight = invocationId
-      ? (await loadScoutInvocationSnapshot(baseUrl, invocationId, options.signal))?.flight
-      : await loadBrokerFlight(baseUrl, flightId, options.signal);
-    if (!flight || flight.id !== flightId) {
-      throw new Error(`Flight ${flightId} is no longer available.`);
+    let flight: ScoutFlightRecord | null;
+    if (exactFlight) {
+      flight = await loadBrokerFlight(baseUrl, flightId, options.signal);
+      if (!flight || flight.id !== flightId) {
+        throw new ScoutFlightWaitError({
+          kind: "unavailable",
+          message: `Flight ${flightId} is no longer available.`,
+          flightId,
+          originalFlightId: flightId,
+          flight: null,
+        });
+      }
+    } else if (invocationId) {
+      flight = await loadInvocationFlight(baseUrl, invocationId, options.signal);
+      if (!flight || (flight.invocationId && flight.invocationId !== invocationId)) {
+        const missingId = currentFlightId || flightId;
+        throw new ScoutFlightWaitError({
+          kind: "unavailable",
+          message: `Flight ${missingId} is no longer available.`,
+          flightId: missingId,
+          originalFlightId: flightId,
+          invocationId,
+          flight: null,
+          handedOffFromFlightId,
+        });
+      }
+    } else {
+      // Resolve the invocation once; subsequent polls follow `/v1/invocations/:id`
+      // so we neither pull the full registry nor reject peer handoffs.
+      flight = await loadBrokerFlight(baseUrl, flightId, options.signal);
+      if (!flight || flight.id !== flightId) {
+        throw new ScoutFlightWaitError({
+          kind: "unavailable",
+          message: `Flight ${flightId} is no longer available.`,
+          flightId,
+          originalFlightId: flightId,
+          flight: null,
+        });
+      }
+      if (flight.invocationId) {
+        invocationId = flight.invocationId;
+        if (supersededReplacementFlightId(flight)) {
+          const current = await loadInvocationFlight(baseUrl, invocationId, options.signal);
+          if (current && (!current.invocationId || current.invocationId === invocationId)) {
+            flight = current;
+          }
+        }
+      }
     }
 
-    invocationId = flight.invocationId;
-    if (flight.state !== lastState || (flight.summary ?? "") !== lastSummary) {
-      const detail = [flight.state, flight.summary].filter(Boolean).join(" - ");
+    if (!exactFlight && flight.invocationId) {
+      invocationId = flight.invocationId;
+    }
+
+    let handoffFrom: string | null = null;
+    if (!exactFlight) {
+      if (!currentFlightId) {
+        currentFlightId = flight.id;
+      } else if (flight.id !== currentFlightId) {
+        handoffFrom = currentFlightId;
+        currentFlightId = flight.id;
+        handedOffFromFlightId ??= handoffFrom;
+        if (invocationId) {
+          options.onHandoff?.({
+            invocationId,
+            fromFlightId: handoffFrom,
+            toFlightId: flight.id,
+            flight,
+          });
+        }
+      }
+    }
+
+    if (flight.id !== lastFlightId || flight.state !== lastState || (flight.summary ?? "") !== lastSummary) {
+      const baseDetail = [flight.state, flight.summary].filter(Boolean).join(" - ");
+      const detail = handoffFrom
+        ? `handoff ${handoffFrom} -> ${flight.id}${baseDetail ? ` (${baseDetail})` : ""}`
+        : baseDetail;
       if (detail) {
         options.onUpdate?.(flight, detail);
       }
+      lastFlightId = flight.id;
       lastState = flight.state;
       lastSummary = flight.summary ?? "";
     }
@@ -5040,14 +5015,31 @@ export async function waitForScoutFlight(
     }
     if (flight.state === "completed") return flight;
     if (flight.state === "failed" || flight.state === "cancelled") {
-      throw new Error(
-        flight.error || flight.summary || `Flight ${flight.id} failed.`,
-      );
+      throw new ScoutFlightWaitError({
+        kind: "terminal_failure",
+        message: flight.error || flight.summary || `Flight ${flight.id} failed.`,
+        flightId: flight.id,
+        originalFlightId: flightId,
+        invocationId: flight.invocationId || invocationId,
+        flight,
+        handedOffFromFlightId,
+      });
     }
-    if (deadline !== null && Date.now() > deadline) {
-      throw new Error(`Timed out waiting for flight ${flight.id}.`);
+    if (deadline !== null && Date.now() >= deadline) {
+      throw new ScoutFlightWaitError({
+        kind: "timeout",
+        message: `Timed out waiting for flight ${flight.id}.`,
+        flightId: flight.id,
+        originalFlightId: flightId,
+        invocationId: flight.invocationId || invocationId,
+        flight,
+        handedOffFromFlightId,
+      });
     }
-    await delay(1000, undefined, { signal: options.signal });
+    const remainingMs = deadline === null
+      ? pollIntervalMs
+      : Math.min(pollIntervalMs, Math.max(deadline - Date.now(), 1));
+    await delay(remainingMs, undefined, { signal: options.signal });
   }
 }
 

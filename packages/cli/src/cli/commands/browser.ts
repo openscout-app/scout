@@ -3,6 +3,7 @@ import {
   type BrowserActionKind,
   type BrowserActionRequest,
   type BrowserAdapterId,
+  type BrowserScreenSpace,
   type BrowserSurfaceMode,
 } from "@openscout/protocol";
 import { createDefaultBrowserRouter, type BrowserRouter } from "@openscout/runtime";
@@ -14,7 +15,7 @@ const BROWSER_HELP = `scout browser — Scout Computer's real non-headless brows
 Usage:
   scout browser status [--json]
   scout browser profiles [--json]
-  scout browser open <url> [--profile <name>] [--adapter <id>] [--mode <companion|managed|regular|remote>] [--new-tab] [--background] [--allow-origin <origin>] [--json]
+  scout browser open <url> [--screen <agent|live>] [--no-pip] [--profile <name>] [--adapter <id>] [--mode <companion|managed|regular|remote>] [--new-tab] [--background] [--allow-origin <origin>] [--json]
   scout browser tabs [--profile <name>] [--adapter <id>] [--json]
   scout browser snapshot [--profile <name>] [--tab <id>] [--adapter <id>] [--url <url>] [--json]
   scout browser click <selector-or-label> [--label <text>] [--profile <name>] [--adapter <id>] [--json]
@@ -42,6 +43,8 @@ function parseFlags(args: string[]): {
   positional: string[];
   adapter?: BrowserAdapterId;
   mode?: BrowserSurfaceMode;
+  screen?: BrowserScreenSpace;
+  pip?: boolean;
   profile?: string;
   url?: string;
   tabId?: string;
@@ -61,6 +64,8 @@ function parseFlags(args: string[]): {
   const allowOrigins: string[] = [];
   let adapter: BrowserAdapterId | undefined;
   let mode: BrowserSurfaceMode | undefined;
+  let screen: BrowserScreenSpace | undefined;
+  let pip: boolean | undefined;
   let profile: string | undefined;
   let url: string | undefined;
   let tabId: string | undefined;
@@ -92,6 +97,15 @@ function parseFlags(args: string[]): {
     if (arg === "--reset") { reset = true; continue; }
     if (arg === "--background") { background = true; continue; }
     if (arg === "--new-tab") { newTab = true; continue; }
+    if (arg === "--no-pip") { pip = false; continue; }
+    if (arg === "--pip") { pip = true; continue; }
+    if (arg === "--screen" || arg.startsWith("--screen=")) {
+      const [val, next] = takeValue(i, "--screen");
+      i = next;
+      if (val !== "agent" && val !== "live") throw new ScoutCliError(`unknown browser screen: ${val} (expected agent|live)`);
+      screen = val;
+      continue;
+    }
     if (arg === "--adapter" || arg.startsWith("--adapter=")) {
       const [val, next] = takeValue(i, "--adapter");
       i = next;
@@ -164,7 +178,7 @@ function parseFlags(args: string[]): {
     if (arg.startsWith("--")) throw new ScoutCliError(`unknown option for scout browser: ${arg}`);
     positional.push(arg);
   }
-  return { positional, adapter, mode, profile, url, tabId, label, outputPath, width, height, mobile, reset, background, newTab, scope, allowOrigins, help };
+  return { positional, adapter, mode, screen, pip, profile, url, tabId, label, outputPath, width, height, mobile, reset, background, newTab, scope, allowOrigins, help };
 }
 
 export async function runBrowserCommand(
@@ -211,10 +225,20 @@ export async function runBrowserCommand(
       adapter: parsed.adapter ?? "scout-native",
     });
     context.output.writeValue(receipt, () => {
-      const profiles = (receipt.data as { profiles?: Array<{ name: string; source: string }> } | undefined)?.profiles ?? [];
+      const profiles = (receipt.data as {
+        profiles?: Array<{ name: string; source: string; mode?: string; directory?: string; active?: boolean; cdpPort?: number }>;
+      } | undefined)?.profiles ?? [];
       return profiles.length
-        ? profiles.map((p) => `${p.name} (${p.source})`).join("\n")
-        : "No managed Chrome profiles found.";
+        ? profiles.map((p) => {
+            const tags = [
+              p.mode ?? "managed",
+              p.source,
+              p.directory && p.directory !== p.name ? `dir=${p.directory}` : null,
+              p.active ? (p.cdpPort ? `active:${p.cdpPort}` : "last-used") : null,
+            ].filter(Boolean).join(", ");
+            return `${p.name} (${tags})`;
+          }).join("\n")
+        : "No Chrome profiles found.";
     });
     return;
   }
@@ -240,6 +264,8 @@ export async function runBrowserCommand(
     driverId,
     adapter: parsed.adapter,
     mode: parsed.mode,
+    screen: parsed.screen,
+    pip: parsed.pip,
     profile: parsed.profile,
     url: parsed.url,
     tabId: parsed.tabId,

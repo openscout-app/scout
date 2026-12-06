@@ -10,7 +10,8 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { flightCompletion, type FlightRecord, type InvocationRequest, type MessageRecord } from "@openscout/protocol";
+import { flightCompletion, recordFlightSessionDispatch, type FlightRecord, type InvocationRequest, type MessageRecord } from "@openscout/protocol";
+import { runtimeSessionHandleForEndpoint } from "./runtime-session-handle.js";
 import { createInMemoryControlRuntime } from "./broker.js";
 import { FileBackedBrokerJournal, type BrokerJournalEntry } from "./broker-journal.js";
 import { BrokerDurableRecordStore } from "./broker-durable-record-store.js";
@@ -494,6 +495,238 @@ test("session handles resolve to the open task and ignore a shared tmux alias", 
   const other = { ...invocation("other-open", { completion: undefined, taskVersion: 1 }), targetAgentId: scoutSessionId };
   await h.accept(other);
   await expect(tasks.resolve(scoutSessionId)).rejects.toThrow("ambiguous task");
+});
+
+test("exact-session task refs stay scoped to their own session and never broaden to another session on the same durable agent", async () => {
+  const h = await fixture();
+  const successors: any[] = [];
+  let interrupts = 0;
+  const tasks = new BrokerTaskService({
+    nodeId: "node", operatorActorId: "operator", snapshot: () => h.runtime.snapshot(),
+    openOperatorTasks: () => h.journal.openOperatorTasks(),
+    invocation: id => h.journal.getInvocation(id), flight: id => h.journal.getFlight(id),
+    currentFlight: id => h.journal.getCurrentFlightForInvocation(id),
+    postMessage: async message => h.messages.postConversationMessage(message),
+    recordFlight: (value, eligible) => h.lifecycle.recordFlight(value, eligible),
+    accept: async input => { successors.push(input); return { accepted: true } as any; },
+    interrupt: async () => { interrupts++; return true; },
+  });
+
+  await h.runtime.upsertAgent({
+    id: "worker", kind: "agent", definitionId: "worker", displayName: "Worker",
+    agentClass: "general", capabilities: ["chat"], wakePolicy: "on_demand", homeNodeId: "node",
+    authorityNodeId: "node", advertiseScope: "local", labels: [], metadata: {},
+  });
+  const oldEndpoint = {
+    id: "ep-worker-old", agentId: "worker", nodeId: "node", harness: "claude" as const, transport: "http" as const,
+    state: "idle" as const, sessionId: "old-session",
+    metadata: { externalSessionId: "native-old", observedSessionId: "native-old" },
+  };
+  const newEndpoint = {
+    id: "ep-worker-new", agentId: "worker", nodeId: "node", harness: "claude" as const, transport: "http" as const,
+    state: "active" as const, sessionId: "new-session",
+    metadata: { externalSessionId: "native-new", observedSessionId: "native-new" },
+  };
+  await h.runtime.upsertEndpoint(oldEndpoint);
+  await h.runtime.upsertEndpoint(newEndpoint);
+  const oldHandle = runtimeSessionHandleForEndpoint(oldEndpoint)!;
+  const newHandle = runtimeSessionHandleForEndpoint(newEndpoint)!;
+
+  // Only new-session has an open task; old-session has no task yet.
+  const newTask = {
+    ...invocation("inv-new", { completion: undefined, taskVersion: 1, completionEndpointId: newEndpoint.id }),
+    execution: { harness: "claude" as const, session: "existing" as const, targetSessionId: "new-session" },
+  };
+  await h.accept(newTask);
+  await h.lifecycle.recordFlight({
+    ...h.runtime.flightForInvocation("inv-new")!,
+    metadata: recordFlightSessionDispatch({}, {
+      sessionId: "new-session", endpointId: newEndpoint.id, nodeId: "node", harness: "claude", acknowledgedAt: 10,
+    }),
+  });
+  // An un-bound fresh-session ask for the same agent must also not match old-session.
+  const queuedFresh = {
+    ...invocation("inv-fresh", { completion: undefined, taskVersion: 1, completionEndpointId: undefined }),
+    execution: { harness: "claude" as const, session: "new" as const },
+  };
+  await h.accept(queuedFresh);
+  await h.lifecycle.recordFlight({ ...h.runtime.flightForInvocation("inv-fresh")!, state: "queued" });
+
+  await expect(tasks.resolve("session:claude:old-session")).rejects.toThrow("unknown task");
+  await expect(tasks.resolve("session:claude:native-old")).rejects.toThrow("unknown task");
+  await expect(tasks.resolve("old-session")).rejects.toThrow("unknown task");
+  await expect(tasks.resolve("native-old")).rejects.toThrow("unknown task");
+  await expect(tasks.resolve(oldHandle)).rejects.toThrow("unknown task");
+  await expect(tasks.resolve("worker")).rejects.toThrow("unknown task");
+
+  expect((await tasks.resolve("session:claude:new-session")).invocation.id).toBe("inv-new");
+  expect((await tasks.resolve("session:claude:native-new")).invocation.id).toBe("inv-new");
+  expect((await tasks.resolve("native-new")).invocation.id).toBe("inv-new");
+  expect((await tasks.resolve(newHandle)).invocation.id).toBe("inv-new");
+
+  // Add a completed task on old-session: old-session refs must resolve to it (never to new-session's open task).
+  const oldTask = {
+    ...invocation("inv-old", { completion: undefined, taskVersion: 1, completionEndpointId: oldEndpoint.id }),
+    execution: { harness: "claude" as const, session: "existing" as const, targetSessionId: "old-session" },
+  };
+  await h.accept(oldTask);
+  await h.lifecycle.recordFlight({
+    ...h.runtime.flightForInvocation("inv-old")!,
+    state: "completed", output: "old result", completedAt: 12,
+    metadata: recordFlightSessionDispatch({}, {
+      sessionId: "old-session", endpointId: oldEndpoint.id, nodeId: "node", harness: "claude", acknowledgedAt: 11,
+    }),
+  });
+
+  expect((await tasks.resolve("session:claude:old-session")).invocation.id).toBe("inv-old");
+  expect((await tasks.resolve("session:claude:native-old")).invocation.id).toBe("inv-old");
+  expect((await tasks.resolve(oldHandle)).invocation.id).toBe("inv-old");
+
+  // Cancel by old-session ref rejects because inv-old is finished and never cancels inv-new.
+  await expect(tasks.ask({
+    requestId: "cancel-old", requesterId: "operator", intent: "consult", body: "stop",
+    target: { kind: "binding_ref", ref: "session:claude:old-session" },
+    task: { version: 1, ref: "session:claude:old-session", cancel: true },
+  })).rejects.toThrow("inv-old is finished");
+  expect(h.runtime.flightForInvocation("inv-new")?.state).toBe("running");
+  expect(interrupts).toBe(0);
+
+  // Continue by old-session ref creates a successor from inv-old, not inv-new.
+  await tasks.ask({
+    requestId: "continue-old", requesterId: "operator", intent: "consult", body: "next step",
+    target: { kind: "binding_ref", ref: "session:claude:native-old" },
+    task: { version: 1, continue: "session:claude:native-old" },
+  });
+  expect(successors).toHaveLength(1);
+  expect(successors[0].invocationMetadata.predecessorTaskId).toBe("inv-old");
+
+  // Two open tasks on separate sessions resolve cleanly to their own task for ask, reply, and cancel.
+  const oldOpen = {
+    ...invocation("inv-old-open", { completion: undefined, taskVersion: 1, completionEndpointId: oldEndpoint.id }),
+    execution: { harness: "claude" as const, session: "existing" as const, targetSessionId: "old-session" },
+  };
+  await h.accept(oldOpen);
+  await h.lifecycle.recordFlight({ ...h.runtime.flightForInvocation("inv-old-open")!, state: "queued" });
+
+  const followup = await tasks.ask({
+    requestId: "followup-old-open", requesterId: "operator", intent: "consult", body: "extra note",
+    target: { kind: "binding_ref", ref: "session:claude:native-old" },
+    task: { version: 1, ref: "session:claude:native-old" },
+  });
+  expect(followup).toMatchObject({ accepted: true, message: { metadata: { taskFollowup: { invocationId: "inv-old-open" } } } });
+
+  await tasks.reply({ ref: "session:claude:native-new", senderId: "worker", requestId: "reply-new", body: "new done" });
+  expect(h.runtime.flightForInvocation("inv-new")?.state).toBe("completed");
+  expect(h.runtime.flightForInvocation("inv-old-open")?.state).toBe("queued");
+
+  // Two genuinely open tasks in the SAME session report ambiguity with candidate invocation IDs.
+  const oldOpenSecond = {
+    ...invocation("inv-old-open-2", { completion: undefined, taskVersion: 1, completionEndpointId: oldEndpoint.id }),
+    execution: { harness: "claude" as const, session: "existing" as const, targetSessionId: "old-session" },
+  };
+  await h.accept(oldOpenSecond);
+  await h.lifecycle.recordFlight({ ...h.runtime.flightForInvocation("inv-old-open-2")!, state: "queued" });
+  await expect(tasks.resolve("session:claude:old-session")).rejects.toThrow("ambiguous task session:claude:old-session (candidates: inv-old-open, inv-old-open-2)");
+
+  // Cancel one directly so old-session has a single open task again, then cancel via session ref.
+  await tasks.ask({
+    requestId: "cancel-second", requesterId: "operator", intent: "consult", body: "drop second",
+    target: { kind: "binding_ref", ref: "inv-old-open-2" },
+    task: { version: 1, ref: "inv-old-open-2", cancel: true },
+  });
+  await tasks.ask({
+    requestId: "cancel-old-open", requesterId: "operator", intent: "consult", body: "drop first",
+    target: { kind: "binding_ref", ref: "session:claude:old-session" },
+    task: { version: 1, ref: "session:claude:old-session", cancel: true },
+  });
+  expect(h.runtime.flightForInvocation("inv-old-open")?.state).toBe("cancelled");
+  expect(h.runtime.flightForInvocation("inv-fresh")?.state).toBe("queued");
+});
+
+test("session task refs enforce harness, node/host, verified aliases, and endpoint reuse boundaries", async () => {
+  const h = await fixture();
+  const tasks = tasksFor(h);
+
+  await h.runtime.upsertNode({
+    id: "mini-a-openscout", meshId: "openscout", name: "mini-a.local", hostName: "mini-a",
+    advertiseScope: "mesh", registeredAt: 1,
+  });
+  await h.runtime.upsertNode({
+    id: "studio-b-openscout", meshId: "openscout", name: "studio-b.local", hostName: "studio-b",
+    advertiseScope: "mesh", registeredAt: 1,
+  });
+
+  const claudeMini = {
+    id: "ep-claude-mini", agentId: "worker", nodeId: "mini-a-openscout", harness: "claude" as const,
+    transport: "http" as const, state: "active" as const, sessionId: "shared-sess",
+    metadata: { externalSessionId: "native-claude-mini" },
+  };
+  const codexMini = {
+    id: "ep-codex-mini", agentId: "worker", nodeId: "mini-a-openscout", harness: "codex" as const,
+    transport: "http" as const, state: "active" as const, sessionId: "shared-sess",
+    metadata: { externalSessionId: "native-codex-mini" },
+  };
+  const claudeStudio = {
+    id: "ep-claude-studio", agentId: "worker", nodeId: "studio-b-openscout", harness: "claude" as const,
+    transport: "http" as const, state: "active" as const, sessionId: "shared-sess",
+    metadata: { externalSessionId: "native-claude-studio" },
+  };
+  // Endpoint reused from a prior session ("retired-session") to a newer session ("reused-new-session").
+  const reusedEndpoint = {
+    id: "ep-reused", agentId: "worker", nodeId: "mini-a-openscout", harness: "claude" as const,
+    transport: "http" as const, state: "active" as const, sessionId: "reused-new-session",
+    metadata: { externalSessionId: "native-reused-new" },
+  };
+  for (const endpoint of [claudeMini, codexMini, claudeStudio, reusedEndpoint]) {
+    await h.runtime.upsertEndpoint(endpoint);
+  }
+
+  const acceptWithTrace = async (id: string, trace: { sessionId: string; endpointId: string; nodeId: string; harness: "claude" | "codex" }) => {
+    const req = {
+      ...invocation(id, { completion: undefined, taskVersion: 1, completionLocalNodeId: trace.nodeId, completionEndpointId: trace.endpointId }),
+      targetNodeId: trace.nodeId,
+    };
+    await h.accept(req);
+    await h.lifecycle.recordFlight({
+      ...h.runtime.flightForInvocation(id)!,
+      metadata: recordFlightSessionDispatch({}, { ...trace, acknowledgedAt: 20 }),
+    });
+  };
+
+  await acceptWithTrace("inv-claude-mini", { sessionId: "shared-sess", endpointId: claudeMini.id, nodeId: "mini-a-openscout", harness: "claude" });
+  await acceptWithTrace("inv-codex-mini", { sessionId: "shared-sess", endpointId: codexMini.id, nodeId: "mini-a-openscout", harness: "codex" });
+  await acceptWithTrace("inv-claude-studio", { sessionId: "shared-sess", endpointId: claudeStudio.id, nodeId: "studio-b-openscout", harness: "claude" });
+  await acceptWithTrace("inv-reused-old", { sessionId: "retired-session", endpointId: reusedEndpoint.id, nodeId: "mini-a-openscout", harness: "claude" });
+
+  // Verified native aliases stay scoped to their endpoint's (node, harness).
+  expect((await tasks.resolve("session:claude:native-claude-mini")).invocation.id).toBe("inv-claude-mini");
+  expect((await tasks.resolve("native-claude-mini")).invocation.id).toBe("inv-claude-mini");
+  expect((await tasks.resolve("session:codex:native-codex-mini")).invocation.id).toBe("inv-codex-mini");
+  expect((await tasks.resolve("session:claude:native-claude-studio")).invocation.id).toBe("inv-claude-studio");
+  await expect(tasks.resolve("session:codex:native-claude-mini")).rejects.toThrow("unknown task");
+  await expect(tasks.resolve("session:pi:shared-sess")).rejects.toThrow("unknown task");
+
+  // Unqualified harness across claude + codex + two nodes is ambiguous with all matching candidates.
+  await expect(tasks.resolve("session:shared-sess")).rejects.toThrow("ambiguous task session:shared-sess (candidates: inv-claude-mini, inv-claude-studio, inv-codex-mini)");
+  await expect(tasks.resolve("session:claude:shared-sess")).rejects.toThrow("ambiguous task session:claude:shared-sess (candidates: inv-claude-mini, inv-claude-studio)");
+  expect((await tasks.resolve("session:codex:shared-sess")).invocation.id).toBe("inv-codex-mini");
+
+  // Host-scoped canonical session handles enforce the host boundary.
+  const miniHandle = runtimeSessionHandleForEndpoint(claudeMini)!;
+  const studioHandle = runtimeSessionHandleForEndpoint(claudeStudio)!;
+  expect((await tasks.resolve(`${miniHandle}@mini-a`)).invocation.id).toBe("inv-claude-mini");
+  expect((await tasks.resolve(`session:${miniHandle}@mini-a`)).invocation.id).toBe("inv-claude-mini");
+  expect((await tasks.resolve(`ref:${miniHandle}@mini-a`)).invocation.id).toBe("inv-claude-mini");
+  expect((await tasks.resolve(`${studioHandle}@studio-b`)).invocation.id).toBe("inv-claude-studio");
+  await expect(tasks.resolve(`${miniHandle}@studio-b`)).rejects.toThrow("unknown task");
+  await expect(tasks.resolve(`session:${studioHandle}@mini-a`)).rejects.toThrow("unknown task");
+
+  // A reused endpoint moving to a new session does not match an earlier flight whose trace ran in the retired session.
+  await expect(tasks.resolve("session:claude:reused-new-session")).rejects.toThrow("unknown task");
+  await expect(tasks.resolve("session:claude:native-reused-new")).rejects.toThrow("unknown task");
+  // The earlier flight still resolves directly from its own session trace even though the endpoint moved on.
+  expect((await tasks.resolve("session:claude:retired-session")).invocation.id).toBe("inv-reused-old");
+  await expect(tasks.resolve("session:codex:retired-session")).rejects.toThrow("unknown task");
 });
 
 test.each(["explicit", "cancel", "claimed"])("remote %s supersedes an automatic result durably without retrying it", async winner => {

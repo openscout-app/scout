@@ -1,5 +1,5 @@
 import { loadOrCreateNodeIdentity, type NodeIdentity } from "./node-identity.js";
-import { signPeerRequest } from "./mesh-peer-auth.js";
+import { signPeerRequestHybrid } from "./mesh-peer-auth.js";
 import { IROH_MESH_PATHS, irohDestinationKeyId } from "./iroh-peer-auth.js";
 import type { RuntimeChildProcessLike, RuntimeEnv, RuntimeReadableLike } from "./portable-types.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
@@ -12,6 +12,30 @@ import {
 } from "@openscout/protocol";
 
 import { resolveOpenScoutSupportPaths } from "./support-paths.js";
+import {
+  allowClassical,
+  PEER_NOT_POST_QUANTUM,
+  PeerNotPostQuantumError,
+  recordPostQuantumRefusal,
+} from "./post-quantum-policy.js";
+
+/**
+ * Records each `peer_not_post_quantum` refusal the iroh bridge printed: the
+ * QUIC connection negotiated a classical key exchange instead of
+ * X25519MLKEM768. Incoming refusals name the peer as `iroh peer <id>: ...`.
+ */
+export function recordIrohPostQuantumRefusals(text: string, fallbackPeer = "an iroh peer"): number {
+  let recorded = 0;
+  for (const line of text.split("\n")) {
+    const at = line.indexOf(`${PEER_NOT_POST_QUANTUM}: `);
+    if (at === -1) continue;
+    const peer = /iroh peer ([0-9a-z]+)/u.exec(line)?.[1] ?? fallbackPeer;
+    const reason = /negotiated ([^,]+), not X25519MLKEM768/u.exec(line)?.[1] ?? "classical QUIC key exchange";
+    recordPostQuantumRefusal({ channel: "iroh", peer: `iroh ${peer.slice(0, 16)}`, reason: `its iroh QUIC connection negotiated ${reason}` });
+    recorded += 1;
+  }
+  return recorded;
+}
 
 export type IrohBridgeMeshRoute =
   | "messages"
@@ -53,6 +77,8 @@ interface IrohBridgeServeOutput {
   endpointId: string;
   endpointAddr: unknown;
   identityPath: string;
+  /** True when the native openscout-iroh-bridge enforces X25519MLKEM768 and forwards hybrid proofs. */
+  postQuantum?: boolean;
 }
 
 export function resolveIrohBridgeBin(): string | null {
@@ -119,6 +145,14 @@ function entrypointFromServeOutput(output: IrohBridgeServeOutput): IrohMeshEntry
   }
   if (output.bridgeProtocolVersion !== OPENSCOUT_MESH_PROTOCOL_VERSION) {
     throw new Error(`Iroh bridge reported unsupported protocol version ${output.bridgeProtocolVersion}`);
+  }
+  if (output.postQuantum !== true && !allowClassical("iroh")) {
+    throw new PeerNotPostQuantumError({
+      channel: "iroh",
+      peer: "the local openscout-iroh-bridge binary",
+      reason: "it did not advertise post-quantum QUIC enforcement (postQuantum: true)",
+      upgrade: "rebuild or reinstall openscout-iroh-bridge from Scout 0.7.2 or newer",
+    });
   }
   if (!output.endpointId?.trim()) {
     throw new Error("Iroh bridge did not report an endpoint id");
@@ -194,7 +228,9 @@ export async function startIrohBridgeServe(options: IrohBridgeServeOptions): Pro
     });
 
     child.stderr.on("data", (chunk) => {
-      stderrBuffer += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+      const text = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+      stderrBuffer += text;
+      recordIrohPostQuantumRefusals(text);
     });
 
     child.stdout.on("data", (chunk) => {
@@ -285,7 +321,7 @@ export async function forwardIrohMeshEnvelope<TResponse>(
   }
   if (readEndpointId(entrypoint.endpointAddr) !== entrypoint.endpointId) throw new Error("Iroh endpoint identity mismatch");
   const body = JSON.stringify(payload);
-  const headers = signPeerRequest(options.nodeIdentity ?? loadOrCreateNodeIdentity(), {
+  const headers = signPeerRequestHybrid(options.nodeIdentity ?? loadOrCreateNodeIdentity(), {
     method: "POST", path: IROH_MESH_PATHS[route], body,
     destinationKeyId: irohDestinationKeyId(entrypoint.endpointId),
   });
@@ -327,6 +363,7 @@ export async function forwardIrohMeshEnvelope<TResponse>(
 
   const [stdout, stderr] = await Promise.all([stdoutPromise, stderrPromise]);
   if (exitCode !== 0) {
+    recordIrohPostQuantumRefusals(stderr, entrypoint.endpointId);
     throw new Error(stderr.trim() || stdout.trim() || `Iroh bridge exited with ${exitCode}`);
   }
 

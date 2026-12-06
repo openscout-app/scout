@@ -1,10 +1,11 @@
 import { spawn } from "node:child_process";
 
 import {
+  nodeCardPostQuantumRefusal,
   verifySignedNodeCard,
   type SignedNodeCard,
 } from "./node-identity-wire.js";
-import type { MeshPeerTier } from "./mesh-peer-auth.js";
+import { trustedPeerPqMetadataFromCard, type MeshPeerTier } from "./mesh-peer-auth.js";
 import type { TrustedPeerGrant } from "./mesh-trust-enrollment.js";
 
 /**
@@ -182,6 +183,7 @@ export function grantFromVerifiedCard(
     grantedVia: "ssh",
     grantedAt: options.grantedAt ?? Date.now(),
     ...(card.tls ? { tlsSpkiFingerprint: card.tls.spkiFingerprint } : {}),
+    ...(card.pqSigning ? { metadata: trustedPeerPqMetadataFromCard(card) } : {}),
   };
 }
 
@@ -416,6 +418,12 @@ export async function enrollViaSsh(input: {
     { timeoutMs, step: "fetch remote card" },
   );
   const remoteCard = parseCardJson(fetchResult.stdout, "remote");
+  const refusal = verifySignedNodeCard(remoteCard, now, { requirePostQuantum: false })
+    ? nodeCardPostQuantumRefusal(remoteCard)
+    : null;
+  if (refusal) {
+    throw new SshEnrollError("invalid-card", `${refusal.message} No grants written.`);
+  }
   if (!verifySignedNodeCard(remoteCard, now)) {
     throw new SshEnrollError(
       "invalid-card",

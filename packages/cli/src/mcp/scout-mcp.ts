@@ -126,10 +126,13 @@ import {
   readScoutDerivedRecord,
   writeScoutDerivedRecord,
   readScoutDerivedPending,
+  isScoutFlightWaitTimeoutError,
+  ScoutFlightWaitError,
   waitForScoutFlight,
   type ScoutAskByIdResult,
   type ScoutAskResult,
   type ScoutAgentBrokerFeed,
+  type ScoutFlightHandoffEvent,
   type ScoutFlightRecord,
   type ScoutInvocationLifecycleRecord,
   type ScoutLabelBrief,
@@ -155,9 +158,15 @@ import {
 } from "../lib/core/broker/ask.ts";
 import {
   ASK_ERROR_CODES,
+  INLINE_ASK_WAIT_STATUSES,
   type ScoutAskReplyMode,
   type ScoutAskReceipt,
 } from "../lib/core/broker/ask-types.ts";
+import {
+  DEFAULT_INLINE_ASK_TIMEOUT_SECONDS,
+  MAX_INLINE_ASK_TIMEOUT_SECONDS,
+  waitInlineForAskReceipt,
+} from "../lib/core/broker/ask-inline.ts";
 import { classifySendInteraction } from "../lib/core/broker/send-interaction.ts";
 import { SCOUT_APP_VERSION } from "../lib/shared/product.ts";
 import { registerAttachmentReaderTool } from "./attachment-reader.ts";
@@ -210,7 +219,7 @@ const TAIL_EVENT_KIND_VALUES = [
   "system",
   "other",
 ] as const;
-const DEFAULT_ASK_ACK_TIMEOUT_SECONDS = 30;
+const DEFAULT_ASK_ACK_TIMEOUT_SECONDS = DEFAULT_INLINE_ASK_TIMEOUT_SECONDS;
 export const SCOUT_MCP_UI_META_KEY = "openscout/ui";
 
 const scoutAgentNameInputSchema = z.string().min(1).superRefine((value, context) => {
@@ -670,8 +679,12 @@ type ScoutMcpDependencies = {
     flightId: string,
     options?: {
       timeoutSeconds?: number;
+      pollIntervalMs?: number;
       signal?: AbortSignal;
       invocationId?: string;
+      exactFlight?: boolean;
+      waitUntil?: "acknowledged" | "completed";
+      onHandoff?: (event: ScoutFlightHandoffEvent) => void;
       onUpdate?: (flight: ScoutFlightRecord, detail: string) => void;
     },
   ) => Promise<ScoutFlightRecord>;
@@ -853,6 +866,7 @@ const trackedWorkItemSchema = z.object({
   nextMoveOwnerId: z.string().nullable(),
   conversationId: z.string().nullable(),
   priority: z.enum(["low", "normal", "high", "urgent"]).nullable(),
+  revision: z.number().int().nonnegative().optional(),
 });
 
 const workItemInputSchema = z.object({
@@ -907,6 +921,8 @@ const workItemUpdateSchema = z.object({
   progress: progressSchema.nullable().optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
   eventSummary: z.string().optional(),
+  expectedRevision: z.number().int().nonnegative().optional(),
+  requestId: z.string().min(1).max(256).optional(),
 });
 
 const agentCandidateSchema = z.object({
@@ -1480,6 +1496,16 @@ const askReceiptSchema = z.object({
     bindingRef: z.string().optional(),
   }),
   delivery: z.enum(REPLY_DELIVERY_VALUES).optional(),
+  wait: z
+    .object({
+      status: z.enum(INLINE_ASK_WAIT_STATUSES),
+      timeoutSeconds: z.number().positive(),
+      flightState: z.string().optional(),
+      taskOpen: z.boolean(),
+      handedOffFromFlightId: z.string().optional(),
+      error: z.string().optional(),
+    })
+    .optional(),
   notification: z
     .object({
       method: z.literal("notifications/scout/reply"),
@@ -1799,12 +1825,36 @@ function renderMcpAskSummary(result: {
 }
 
 function renderMcpAskPrimitiveSummary(receipt: ScoutAskReceipt): string {
+  const target = receipt.ids.targetAgentId
+    ? ` to ${receipt.ids.targetAgentId}`
+    : "";
+  const flight = receipt.ids.flightId ? `; flight ${receipt.ids.flightId}` : "";
+  const handoff = receipt.wait?.handedOffFromFlightId
+    ? ` (handed off from ${receipt.wait.handedOffFromFlightId})`
+    : "";
+  const work = receipt.ids.workId ? `; work ${receipt.ids.workId}` : "";
+  const workPage = receipt.workPageUnavailable ? " Work was recorded, but its page is unavailable on this broker." : "";
+  const followHint = receipt.ids.flightId
+    ? ` use invocations_wait with flightId=${receipt.ids.flightId}.`
+    : "";
+
+  if (receipt.wait) {
+    const stateDetail = receipt.wait.flightState ? ` (${receipt.wait.flightState})` : "";
+    switch (receipt.wait.status) {
+      case "completed":
+        return `Ask completed${target}${flight}${handoff}${work}.${workPage}`;
+      case "acknowledged":
+        return `Ask acknowledged${stateDetail}${target}${flight}${handoff}${work}.${workPage} Task remains open;${followHint || " follow by task handle."}`;
+      case "timed_out":
+        return `Ask accepted; inline wait timed out after ${receipt.wait.timeoutSeconds}s${stateDetail}${target}${flight}${handoff}${work}.${workPage} Task remains open;${followHint || " follow by task handle."}`;
+      case "terminal_failure":
+        return `Ask failed after acceptance${stateDetail}${target}${flight}${handoff}${work}: ${receipt.wait.error ?? receipt.error?.message ?? "flight failed"}.${workPage}`;
+      case "transport_error":
+        return `Ask accepted, but inline wait failed due to transport error${stateDetail}${target}${flight}${handoff}${work}: ${receipt.wait.error ?? receipt.error?.message ?? "wait failed"}.${workPage} Task may still be open;${followHint || " inspect before retrying."}`;
+    }
+  }
+
   if (receipt.ok) {
-    const target = receipt.ids.targetAgentId
-      ? ` to ${receipt.ids.targetAgentId}`
-      : "";
-    const flight = receipt.ids.flightId ? `; flight ${receipt.ids.flightId}` : "";
-    const work = receipt.ids.workId ? `; work ${receipt.ids.workId}` : "";
     let delivery = "";
     if (receipt.notification?.status === "not_scheduled") {
       delivery = receipt.ids.flightId
@@ -1817,7 +1867,6 @@ function renderMcpAskPrimitiveSummary(receipt: ScoutAskReceipt): string {
           ? ` MCP notification was not scheduled; use invocations_wait with flightId=${receipt.ids.flightId}.`
           : " MCP notification was not scheduled.";
     }
-    const workPage = receipt.workPageUnavailable ? " Work was recorded, but its page is unavailable on this broker." : "";
     return `Ask ${receipt.state}${target}${flight}${work}.${workPage}${delivery}`;
   }
   if (receipt.next) {
@@ -4939,15 +4988,16 @@ export function createScoutMcpServer(options: {
         replyMode: z
           .enum(REPLY_MODE_VALUES)
           .describe(
-            "Legacy replyMode='notify' means return on acceptance, unrelated to the operator notify flag. Reply delivery mode (default 'notify'): 'notify' returns durable ids quickly and emits notifications/scout/reply when OPENSCOUT_MCP_ENABLE_NOTIFICATIONS=1 (always on for the hosted bridge), 'inline' waits briefly, and 'none' returns durable ids only.",
+            `Legacy replyMode='notify' means return on acceptance, unrelated to the operator notify flag. Reply delivery mode (default 'notify'): 'notify' returns durable ids quickly and emits notifications/scout/reply when OPENSCOUT_MCP_ENABLE_NOTIFICATIONS=1 (always on for the hosted bridge), 'inline' waits briefly for dispatch acknowledgement or early completion (default ${DEFAULT_INLINE_ASK_TIMEOUT_SECONDS}s, max ${MAX_INLINE_ASK_TIMEOUT_SECONDS}s), and 'none' returns durable ids only.`,
           )
           .optional(),
         timeoutSeconds: z
           .number()
           .int()
           .min(1)
+          .max(MAX_INLINE_ASK_TIMEOUT_SECONDS)
           .optional()
-          .describe("Caller wait budget in seconds for inline waits only; it never cancels or fails the broker ask."),
+          .describe(`Caller wait budget in seconds for inline waits only (default ${DEFAULT_INLINE_ASK_TIMEOUT_SECONDS}, max ${MAX_INLINE_ASK_TIMEOUT_SECONDS}); it never cancels or fails the broker ask.`),
         runtime: z
           .string()
           .optional()
@@ -5224,31 +5274,17 @@ export function createScoutMcpServer(options: {
     resolvedSenderId: string; targetLabel?: string; targetSession?: string; followUrl?: string;
   }) {
     const { resolvedReplyMode, timeoutSeconds, resolvedCurrentDirectory, resolvedSenderId, targetSession } = context;
+    let observedFlight: ScoutFlightRecord | null = null;
     if (structuredContent.ok && resolvedReplyMode === "inline" && structuredContent.ids.flightId) {
-      try {
-        const flight = await deps.waitForFlight(
-          deps.resolveBrokerUrl(),
-          structuredContent.ids.flightId,
-          timeoutSeconds ? { timeoutSeconds } : undefined,
-        );
-        structuredContent = {
-          ...structuredContent,
-          state: flight.state === "completed"
-            ? "completed"
-            : flight.state === "failed" || flight.state === "cancelled"
-              ? "failed"
-              : "queued",
-          ok: flight.state !== "failed" && flight.state !== "cancelled",
-          ids: {
-            ...structuredContent.ids,
-            targetAgentId: flight.targetAgentId,
-            invocationId: flight.invocationId,
-            flightId: flight.id,
-          },
-        };
-      } catch {
-        // Keep the initial receipt; callers can follow by flight id.
-      }
+      const inlineResult = await waitInlineForAskReceipt({
+        receipt: structuredContent,
+        brokerUrl: deps.resolveBrokerUrl(),
+        timeoutSeconds,
+        waitForFlight: deps.waitForFlight,
+        getFlight: deps.getFlight,
+      });
+      structuredContent = inlineResult.receipt;
+      observedFlight = inlineResult.flight;
     } else if (
       structuredContent.ok && resolvedReplyMode === "notify"
       && areMcpReplyNotificationsEnabled(env)
@@ -5323,7 +5359,7 @@ export function createScoutMcpServer(options: {
     }
 
     const followArtifacts = buildScoutFollowArtifacts({
-      flight: null,
+      flight: observedFlight,
       flightId: structuredContent.ids.flightId,
       invocationId: structuredContent.ids.invocationId,
       workId: structuredContent.ids.workId,
@@ -5413,8 +5449,9 @@ export function createScoutMcpServer(options: {
             .number()
             .int()
             .min(1)
+            .max(MAX_INLINE_ASK_TIMEOUT_SECONDS)
             .optional()
-            .describe("Caller wait budget in seconds for inline waits only; it never cancels or fails the broker ask."),
+            .describe(`Caller wait budget in seconds for inline waits only (default ${DEFAULT_INLINE_ASK_TIMEOUT_SECONDS}, max ${MAX_INLINE_ASK_TIMEOUT_SECONDS}); it never cancels or fails the broker ask.`),
         })
         .refine(
           (value) =>
@@ -5954,8 +5991,9 @@ export function createScoutMcpServer(options: {
       const requestedId = flightId.trim();
       const brokerUrl = deps.resolveBrokerUrl();
       // Accept an invocation id too: getFlight resolves it to its flight.
-      const trimmedFlightId = requestedId.startsWith("inv-")
-        ? (await deps.getFlight(brokerUrl, requestedId))?.id ?? requestedId
+      const requestedInvocationId = requestedId.startsWith("inv-") ? requestedId : undefined;
+      const trimmedFlightId = requestedInvocationId
+        ? (await deps.getFlight(brokerUrl, requestedInvocationId))?.id ?? requestedId
         : requestedId;
       let flight: ScoutFlightRecord | null = null;
       let waitStatus: "completed" | "terminal" | "pending" = "pending";
@@ -5964,17 +6002,24 @@ export function createScoutMcpServer(options: {
         flight = await deps.waitForFlight(
           brokerUrl,
           trimmedFlightId,
-          { timeoutSeconds },
+          {
+            timeoutSeconds,
+            ...(requestedInvocationId ? { invocationId: requestedInvocationId } : {}),
+          },
         );
         waitStatus = "completed";
       } catch (error) {
-        flight = await deps.getFlight(brokerUrl, trimmedFlightId);
+        if (error instanceof ScoutFlightWaitError && error.flight) {
+          flight = error.flight;
+        } else {
+          const lookupId = error instanceof ScoutFlightWaitError
+            ? (error.invocationId ?? error.flightId ?? trimmedFlightId)
+            : trimmedFlightId;
+          flight = await deps.getFlight(brokerUrl, lookupId);
+        }
         if (isTerminalFlightState(flight?.state)) {
           waitStatus = "terminal";
-        } else if (
-          !(error instanceof Error) ||
-          !error.message.includes("Timed out waiting for flight")
-        ) {
+        } else if (!isScoutFlightWaitTimeoutError(error)) {
           throw error;
         }
       }
@@ -5986,7 +6031,7 @@ export function createScoutMcpServer(options: {
 
       const structuredContent = buildInvocationLookupContent({
         currentDirectory: resolvedCurrentDirectory,
-        flightId: trimmedFlightId,
+        flightId: flight?.id ?? trimmedFlightId,
         flight,
         lifecycle,
         waitStatus,

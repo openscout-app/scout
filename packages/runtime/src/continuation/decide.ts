@@ -199,6 +199,15 @@ export function continuationAllowsRisk(policy: ContinuationLevel, risk: Continua
   return riskAllowed(policy, risk);
 }
 
+/**
+ * Turbo (`defaultMode: "auto"`) continues every risk class but the two that
+ * stay stopped: destructive commands and secrets. Publish, network, identity
+ * and unknown (shell syntax, paths outside the project) all go through.
+ */
+export function turboAllowsRisk(risk: ContinuationRisk): boolean {
+  return risk !== "destructive" && risk !== "secrets";
+}
+
 function riskAllowed(policy: ContinuationLevel, risk: ContinuationRisk): boolean {
   if (risk === "unknown") return false;
   if (policy === "workspace") return risk === "workspace";

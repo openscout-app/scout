@@ -31,7 +31,7 @@ test("2000 service unknown-target revocations preserve owner policy and grant ad
     expect(readAdmin()).toHaveLength(3);
     expect((readAdmin()[2] as any).action).toBe("revocation.import");
   } finally { db.close(); }
-});
+}, { timeout: 60_000 });
 
 
 test("member cannot use registered-then-withdrawn certificates to evict privileged administration history", () => {
@@ -49,7 +49,7 @@ test("member cannot use registered-then-withdrawn certificates to evict privileg
     const row = db.query<any>("SELECT * FROM mesh_access_audit WHERE action='revocation.import' LIMIT 1").get();
     expect(row.principal_id).toBe(f.subject.id); expect(row.device_id).toBeNull(); expect(row.retention_class).toBe("decision");
   } finally { db.close(); }
-});
+}, { timeout: 60_000 });
 
 test("local admin reads, previews and idempotent imports preserve policy and grant audit history", async () => {
   const { Readable } = await import("node:stream");

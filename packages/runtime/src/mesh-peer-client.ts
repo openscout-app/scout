@@ -1,12 +1,23 @@
 import type { NodeDefinition, TrustedPeerRecord } from "@openscout/protocol";
 import { httpMeshUrlsForNode } from "./mesh-dial-order.js";
 import {
+  PeerNotPostQuantumError,
+  allowClassical,
+  recordPostQuantumRefusal,
+} from "./post-quantum-policy.js";
+import {
   loadOrCreateNodeIdentity,
+  nodeCardPostQuantumRefusal,
   verifySignedNodeCard,
   type NodeIdentity,
   type SignedNodeCard,
 } from "./node-identity.js";
-import { signPeerRequest } from "./mesh-peer-auth.js";
+import {
+  encodePeerNodeCardHeader,
+  PEER_AUTH_PQ_HEADERS,
+  PEER_PQ_KEY_UNKNOWN,
+  signPeerRequestHybrid,
+} from "./mesh-peer-auth.js";
 import {
   PeerTlsPinError,
   PeerTransportError,
@@ -85,10 +96,11 @@ export class PeerTlsDowngradeError extends Error {
   }
 }
 
-export { PeerTlsPinError, PeerTransportError, PeerTimeoutError };
+export { PeerTlsPinError, PeerTransportError, PeerTimeoutError, PeerNotPostQuantumError };
 
 export function isMeshPeerTrustError(error: unknown): boolean {
   return error instanceof PeerCardVerificationError
+    || error instanceof PeerNotPostQuantumError
     || error instanceof PeerTlsDowngradeError
     || error instanceof PeerTlsPinError;
 }
@@ -140,6 +152,18 @@ export type MeshPeerClientDeps = {
   expectedPeerTlsPin?: (baseUrl: string) => string | undefined;
   /** injectable pinned connector, stubbed in tests exactly as `fetchImpl` is */
   pinnedClient?: PinnedHttpsClient;
+  /**
+   * Called with every card that passed verification (hybrid Ed25519 +
+   * ML-DSA-65 from Scout 0.7.2) and matched the expected key. The broker uses
+   * it to learn the ML-DSA-65 key of a peer enrolled before 0.7.2.
+   */
+  onVerifiedPeerCard?: (card: SignedNodeCard, baseUrl: string) => void;
+  /**
+   * Optional supplier of this machine's own hybrid SignedNodeCard. Attached
+   * once on a `401 peer_pq_key_unknown` retry so a peer enrolled before 0.7.2
+   * can learn our ML-DSA-65 key without needing to dial us back.
+   */
+  localNodeCard?: () => SignedNodeCard | null | undefined;
 };
 
 type PeerCardCacheEntry =
@@ -242,6 +266,11 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
     log(`peer ${baseUrl} presents no signed node card; sending unsigned requests (pre-trust-cone build)`);
   }
 
+  function refusePeer(error: PeerNotPostQuantumError): PeerNotPostQuantumError {
+    recordPostQuantumRefusal(error, now());
+    return error;
+  }
+
   /**
    * The legacy unsigned/plaintext path is only for never-seen, pre-trust-cone
    * peers (§11.4 rule 3). An expected peer that presents no card is refused.
@@ -264,6 +293,15 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
         `peer ${baseUrl} is expected to prove key ${expectedKeyId} but ${why}; refusing the legacy unsigned path`,
         baseUrl,
       );
+    }
+    if (!allowClassical("mesh-signature")) {
+      // A peer with no signed node card predates the trust cone, so it can
+      // neither verify nor send hybrid signatures.
+      throw refusePeer(new PeerNotPostQuantumError({
+        channel: "mesh-signature",
+        peer: baseUrl,
+        reason: `${why}, so it predates signed mesh requests`,
+      }));
     }
     cardCache.set(baseUrl, { kind: "legacy", expiresAt: now() + cardMissCacheTtlMs });
     noteLegacyPeer(baseUrl);
@@ -368,7 +406,7 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
       return fallBackToLegacy(expectation, "it returned a legacy (non-card) node payload");
     }
 
-    if (!verifySignedNodeCard(card, now())) {
+    if (!verifySignedNodeCard(card, now(), { requirePostQuantum: false })) {
       cardCache.delete(baseUrl);
       throw new PeerCardVerificationError(
         `peer ${baseUrl} presented a node card that failed verification; refusing to send`,
@@ -384,6 +422,24 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
         baseUrl,
       );
     }
+
+    // Scout 0.7.2: a genuine card from a classical-only Scout is refused with
+    // what to upgrade, not as a forgery. Its version is signed into the card.
+    const refusal = nodeCardPostQuantumRefusal(card);
+    if (refusal) {
+      cardCache.delete(baseUrl);
+      throw refusePeer(refusal);
+    }
+    if (!allowClassical("node-card")) {
+      if (!verifySignedNodeCard(card, now())) {
+        cardCache.delete(baseUrl);
+        throw new PeerCardVerificationError(
+          `peer ${baseUrl} presented a node card whose ML-DSA-65 signature failed verification; refusing to send`,
+          baseUrl,
+        );
+      }
+    }
+    deps.onVerifiedPeerCard?.(card, baseUrl);
 
     const cardPin = card.tls?.spkiFingerprint;
     const previouslyAdvertised = tlsAdvertised.get(baseUrl);
@@ -449,7 +505,7 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
       );
     }
 
-    const send = async (resolution: PeerResolution): Promise<Response> => {
+    const send = async (resolution: PeerResolution, extraHeaders?: Record<string, string>): Promise<Response> => {
       init.signal?.throwIfAborted();
       if (expectation.expectedKeyId !== deps.expectedPeerKeyId?.(normalized)
         || expectation.durablePin !== deps.expectedPeerTlsPin?.(normalized)) {
@@ -464,7 +520,7 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
       const body = typeof init.body === "string" || Buffer.isBuffer(init.body)
         ? init.body
         : undefined;
-      const authHeaders = signPeerRequest(localIdentity(), {
+      const authHeaders = signPeerRequestHybrid(localIdentity(), {
         method,
         path: signingPath,
         body,
@@ -473,6 +529,11 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
       const headers = new Headers(init.headers);
       for (const [name, value] of Object.entries(authHeaders)) {
         headers.set(name, value);
+      }
+      if (extraHeaders) {
+        for (const [name, value] of Object.entries(extraHeaders)) {
+          headers.set(name, value);
+        }
       }
       const signed: RequestInit = { ...requestInit, headers };
       if (resolution.pin && expectation.isHttps) {
@@ -485,9 +546,27 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
       return fetchImpl(url, signed);
     };
 
+    const sendWithPqCardRetry = async (resolution: PeerResolution): Promise<Response> => {
+      const response = await send(resolution);
+      if (response.status !== 401 || !resolution.keyId || !deps.localNodeCard) {
+        return response;
+      }
+      const reasonText = await response.clone().text().catch(() => "");
+      if (!reasonText.includes(PEER_PQ_KEY_UNKNOWN)) {
+        return response;
+      }
+      const card = deps.localNodeCard();
+      if (!card?.pqSigning || card.pqSigning.algorithm !== "ml-dsa-65") {
+        return response;
+      }
+      return send(resolution, {
+        [PEER_AUTH_PQ_HEADERS.nodeCard]: encodePeerNodeCardHeader(card),
+      });
+    };
+
     const resolution = await resolvePeer(expectation, init.signal ?? undefined);
     try {
-      return await send(resolution);
+      return await sendWithPqCardRetry(resolution);
     } catch (error) {
       if (!(error instanceof PeerTlsPinError) || !resolution.pin) {
         throw error;
@@ -501,7 +580,7 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
       pinned.invalidate(new URL(normalized).origin);
       try {
         const recovered = await resolvePeer(expectation, init.signal ?? undefined);
-        return await send(recovered);
+        return await sendWithPqCardRetry(recovered);
       } catch (retryError) {
         // Once the send observed a real pin failure, an unavailable recovery
         // probe cannot turn it into mere unreachability and authorize fallback.

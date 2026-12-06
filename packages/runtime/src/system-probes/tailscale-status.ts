@@ -1,4 +1,5 @@
 import type { RuntimeEnv } from "../portable-types.js";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 
 import { defineProbe, type ProbeCtx } from "./registry.js";
@@ -168,6 +169,135 @@ function isDomainUnavailableError(error: unknown): boolean {
     return false;
   }
   return error.code === "ENOENT" || error.code === "spawn" || error.code === "exit";
+}
+
+export type TailscaleProbeState = "ok" | "missing_binary" | "probe_failed" | "unavailable";
+
+export interface TailscaleStatusDiagnostic {
+  summary: TailscaleStatusSummary | null;
+  probeState: TailscaleProbeState;
+  binPath: string;
+  explicitBin: string | null;
+  error: string | null;
+}
+
+function isExplicitFilePath(candidate: string): boolean {
+  return candidate.includes("/") || candidate.includes("\\");
+}
+
+function formatProbeError(error: unknown): string {
+  if (error instanceof ProbeCommandError) {
+    const stderr = error.stderr?.trim();
+    if (stderr) return stderr.split(/\r?\n/)[0]!;
+    return error.message;
+  }
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Inspect whether an explicit OPENSCOUT_TAILSCALE_BIN path is missing before
+ * running the CLI probe. Returns a missing_binary diagnostic when the path is
+ * explicitly configured and does not exist on disk.
+ */
+export function checkTailscaleBinaryPath(options: {
+  env?: RuntimeEnv;
+  binOverride?: string | null;
+  sourceLabel?: string | null;
+  exists?: (path: string) => boolean;
+} = {}): { binPath: string; explicitBin: string | null; missing: boolean; error: string | null } {
+  const env = options.env ?? process.env;
+  const explicitBin = options.binOverride?.trim() || env.OPENSCOUT_TAILSCALE_BIN?.trim() || null;
+  const binPath = explicitBin ?? "tailscale";
+  const exists = options.exists ?? existsSync;
+  if (explicitBin && isExplicitFilePath(explicitBin) && !exists(explicitBin)) {
+    const sourceSuffix = options.sourceLabel ? ` (from ${options.sourceLabel})` : "";
+    return {
+      binPath: explicitBin,
+      explicitBin,
+      missing: true,
+      error: `OPENSCOUT_TAILSCALE_BIN points to a missing executable: ${explicitBin}${sourceSuffix}`,
+    };
+  }
+  return { binPath, explicitBin, missing: false, error: null };
+}
+
+/**
+ * Run the local tailscale status probe and preserve structured failure detail
+ * so diagnostics distinguish a missing executable or failed command from a
+ * healthy probe returning zero peers.
+ */
+export async function readTailscaleStatusDiagnosticLocal(
+  ctx: ProbeCtx,
+  options: { env?: RuntimeEnv; exists?: (path: string) => boolean } = {},
+): Promise<TailscaleStatusDiagnostic> {
+  const env = options.env ?? process.env;
+  const fixturePath = env.OPENSCOUT_TAILSCALE_STATUS_JSON?.trim();
+  if (fixturePath) {
+    try {
+      const raw = await readFile(fixturePath, "utf8");
+      const summary = summarizeTailscaleStatus(parseTailscaleStatusJson(raw));
+      return {
+        summary,
+        probeState: "ok",
+        binPath: fixturePath,
+        explicitBin: fixturePath,
+        error: null,
+      };
+    } catch (error) {
+      return {
+        summary: null,
+        probeState: "probe_failed",
+        binPath: fixturePath,
+        explicitBin: fixturePath,
+        error: `Failed to read OPENSCOUT_TAILSCALE_STATUS_JSON (${fixturePath}): ${formatProbeError(error)}`,
+      };
+    }
+  }
+
+  const binCheck = checkTailscaleBinaryPath({ env, exists: options.exists });
+  if (binCheck.missing) {
+    return {
+      summary: null,
+      probeState: "missing_binary",
+      binPath: binCheck.binPath,
+      explicitBin: binCheck.explicitBin,
+      error: binCheck.error,
+    };
+  }
+
+  try {
+    const { stdout } = await execProbeFile(ctx, binCheck.binPath, ["status", "--json"], {
+      maxStdoutBytes: 4 * 1024 * 1024,
+      maxStderrBytes: 256 * 1024,
+    });
+    const summary = summarizeTailscaleStatus(parseTailscaleStatusJson(stdout));
+    return {
+      summary,
+      probeState: "ok",
+      binPath: binCheck.binPath,
+      explicitBin: binCheck.explicitBin,
+      error: null,
+    };
+  } catch (error) {
+    if (error instanceof ProbeCommandError && error.code === "ENOENT") {
+      return {
+        summary: null,
+        probeState: "missing_binary",
+        binPath: binCheck.binPath,
+        explicitBin: binCheck.explicitBin,
+        error: binCheck.explicitBin
+          ? `OPENSCOUT_TAILSCALE_BIN executable not found: ${binCheck.binPath}`
+          : "tailscale executable not found on PATH",
+      };
+    }
+    return {
+      summary: null,
+      probeState: "probe_failed",
+      binPath: binCheck.binPath,
+      explicitBin: binCheck.explicitBin,
+      error: `${binCheck.binPath} status --json failed: ${formatProbeError(error)}`,
+    };
+  }
 }
 
 export async function readTailscaleStatusSummaryLocal(ctx: ProbeCtx): Promise<TailscaleStatusSummary | null> {

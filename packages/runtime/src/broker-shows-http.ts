@@ -1,6 +1,6 @@
 import { open, realpath } from "node:fs/promises";
 import { z } from "zod";
-import { buildShowUrl, SHOW_AUDIENCES, SHOW_LIMITS } from "@openscout/protocol";
+import { buildShowUrl, SHOW_AUDIENCES, SHOW_LIMITS, validateCheckpoint } from "@openscout/protocol";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
 import { json, readRequestBody } from "./broker-http-helpers.js";
@@ -10,6 +10,7 @@ import { CallerMismatchError, callerSchema, resolveCallerSession } from "./broke
 const inputSchema = z.object({
   path: z.string().min(1).max(4096).optional(),
   paths: z.array(z.string().min(1).max(4096)).min(1).max(SHOW_LIMITS.maxPacketFiles).optional(),
+  checkpoint: z.unknown().optional(),
   title: z.string().max(SHOW_LIMITS.titleCharacters).optional(),
   caption: z.string().max(SHOW_LIMITS.captionCharacters).optional(),
   questions: z.array(z.string().min(1).max(SHOW_LIMITS.questionCharacters)).max(SHOW_LIMITS.maxQuestions).optional(),
@@ -17,7 +18,7 @@ const inputSchema = z.object({
   // Reuse it on a retry after an uncertain response; a repeat returns the first show with 200.
   requestId: z.string().trim().min(1).max(SHOW_LIMITS.requestIdCharacters).optional(),
   caller: callerSchema,
-}).strict().refine(v => Boolean(v.path || v.paths?.length), { message: "path_or_paths_required" });
+}).strict().refine(v => Boolean(v.path || v.paths?.length || v.checkpoint !== undefined), { message: "path_or_paths_or_checkpoint_required" });
 
 function resolveShowWebOrigin(deps: ShowHttpDeps): string | undefined {
   return deps.webOrigin?.() ?? process.env.OPENSCOUT_WEB_URL ?? process.env.SCOUT_WEB_URL;
@@ -57,20 +58,32 @@ export async function handleShowRoute(request: RuntimeHttpRequestLike, response:
     // Browser-origin writes cannot turn this local-file verb into a cross-site file reader.
     if (create && request.headers.origin) throw new ShowError("show_forbidden", 403);
     const store = deps.store;
-    if (capability) { json(response, 200, { "shows.v1": Boolean(store), "shows.requestId": Boolean(store), ...SHOW_LIMITS }); return true; }
+    if (capability) {
+      json(response, 200, {
+        "shows.v1": Boolean(store),
+        "shows.requestId": Boolean(store),
+        "shows.revision": Boolean(store),
+        "shows.checkpoint": Boolean(store),
+        ...SHOW_LIMITS,
+      });
+      return true;
+    }
     if (!store) throw new ShowError("shows_unavailable", 503);
     const webOrigin = resolveShowWebOrigin(deps);
     if (create) {
-      const parsed = inputSchema.safeParse(await readRequestBody(request, { maxBytes: 32_768, requireJsonContentType: true }));
+      const parsed = inputSchema.safeParse(await readRequestBody(request, { maxBytes: SHOW_LIMITS.inlineManifestBytes + 32_768, requireJsonContentType: true }));
       if (!parsed.success) throw new ShowError("invalid_show_request");
-      const { caller, path, paths, title, caption, questions, audience, requestId } = parsed.data;
+      const { caller, path, paths, checkpoint, title, caption, questions, audience, requestId } = parsed.data;
       let session: ReturnType<typeof resolveCallerSession>;
       try { session = resolveCallerSession(deps.snapshot(), caller, "show"); }
       catch (error) { if (error instanceof CallerMismatchError) { json(response, 409, { error: error.message, detail: error.detail }); return true; } throw error; }
-      const targetPaths = paths && paths.length > 0 ? paths : [path!];
-      if (targetPaths.length > 1) {
-        const result = await store.showPacket({
-          paths: targetPaths,
+      if (checkpoint !== undefined) {
+        const validated = validateCheckpoint(checkpoint);
+        if (!validated.ok) throw new ShowError("invalid_checkpoint_manifest", 400);
+        const assetPaths = paths && paths.length > 0 ? paths : path ? [path] : [];
+        const result = await store.showCheckpoint({
+          checkpoint: validated.checkpoint,
+          paths: assetPaths,
           currentDirectory: caller.currentDirectory,
           agentId: caller.actorId,
           sessionId: session.sessionId,
@@ -83,28 +96,50 @@ export async function handleShowRoute(request: RuntimeHttpRequestLike, response:
         });
         json(response, result.replayed ? 200 : 201, {
           show: result.show,
-          shows: result.shows,
+          ...(result.shows.length > 1 ? { shows: result.shows } : {}),
           url: buildShowUrl(result.show.id, webOrigin),
           ...(result.replayed ? { replayed: true } : {}),
         });
       } else {
-        const { show, replayed } = await store.showRequest({
-          path: targetPaths[0]!,
-          currentDirectory: caller.currentDirectory,
-          agentId: caller.actorId,
-          sessionId: session.sessionId,
-          harness: session.harness,
-          title,
-          caption,
-          questions,
-          audience,
-          requestId,
-        });
-        json(response, replayed ? 200 : 201, {
-          show,
-          url: buildShowUrl(show.id, webOrigin),
-          ...(replayed ? { replayed: true } : {}),
-        });
+        const targetPaths = paths && paths.length > 0 ? paths : [path!];
+        if (targetPaths.length > 1) {
+          const result = await store.showPacket({
+            paths: targetPaths,
+            currentDirectory: caller.currentDirectory,
+            agentId: caller.actorId,
+            sessionId: session.sessionId,
+            harness: session.harness,
+            title,
+            caption,
+            questions,
+            audience,
+            requestId,
+          });
+          json(response, result.replayed ? 200 : 201, {
+            show: result.show,
+            shows: result.shows,
+            url: buildShowUrl(result.show.id, webOrigin),
+            ...(result.replayed ? { replayed: true } : {}),
+          });
+        } else {
+          const { show, replayed } = await store.showRequest({
+            path: targetPaths[0]!,
+            currentDirectory: caller.currentDirectory,
+            agentId: caller.actorId,
+            sessionId: session.sessionId,
+            harness: session.harness,
+            title,
+            caption,
+            questions,
+            audience,
+            requestId,
+          });
+          json(response, replayed ? 200 : 201, {
+            show,
+            url: buildShowUrl(show.id, webOrigin),
+            ...(replayed ? { replayed: true } : {}),
+          });
+        }
       }
     } else if (list || events) {
       const project = url.searchParams.get("projectRoot");

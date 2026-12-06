@@ -20,6 +20,10 @@ export function renderPermissionsCommandHelp(): string {
     "  scout permissions advise [--since 14d] [--min-asks 3] [--agent <id or name>] [--project <path>] [--limit N] [--local] [--json]",
     "  scout permissions rules [--json]",
     "  scout permissions dry-run <allow|ask|deny> '<rule>' [--project <path>] [--since 30d] [--json]",
+    "  scout permissions mode [auto|default] [--json]",
+    "",
+    "mode shows or sets the mode outside every grant: auto (Turbo) answers what no rule",
+    "covers, default asks. Only the operator sets it; each change goes in the record.",
     "",
     "The permission watcher's record: every call it approved or denied, every one it asked",
     "you about, every one that closed on its own, and every answer you gave, with the rule",
@@ -39,9 +43,11 @@ export function renderPermissionsCommandHelp(): string {
 }
 
 type Options = {
-  command: "log" | "stats" | "advise" | "rules" | "dry-run";
+  command: "log" | "stats" | "advise" | "rules" | "dry-run" | "mode";
   query: URLSearchParams;
   local: boolean;
+  /** For `mode`: the mode to set; absent only reads it. */
+  mode?: "auto" | "default";
 };
 
 const VALUE_FLAGS = new Set(["--since", "--until", "--decision", "--agent", "--rule", "--tool", "--project", "--limit", "--via", "--signal", "--min-asks"]);
@@ -63,7 +69,7 @@ export function parseSince(value: string, now = Date.now()): number {
 function parse(args: string[]): Options | "help" {
   if (!args.length || args.includes("--help") || args.includes("-h")) return "help";
   const [command, ...rest] = args;
-  if (command !== "log" && command !== "stats" && command !== "advise" && command !== "rules" && command !== "dry-run") {
+  if (command !== "log" && command !== "stats" && command !== "advise" && command !== "rules" && command !== "dry-run" && command !== "mode") {
     throw new ScoutCliError(`unknown permissions command ${command} (see scout permissions --help)`);
   }
   const query = new URLSearchParams();
@@ -91,6 +97,11 @@ function parse(args: string[]): Options | "help" {
     if (!rule) throw new ScoutCliError("scout permissions dry-run needs a rule, e.g. 'Bash(bun run *build)'");
     query.set("list", list);
     query.set("rule", rule);
+  } else if (command === "mode") {
+    const [mode, ...extra] = positional;
+    if (extra.length || (mode !== undefined && mode !== "auto" && mode !== "default")) throw new ScoutCliError("scout permissions mode takes auto or default, or nothing to show it");
+    if (query.size) throw new ScoutCliError("scout permissions mode takes no flags but --json");
+    return { command, query, ...(mode ? { mode } : {}) };
   } else if (positional.length) {
     throw new ScoutCliError(`scout permissions ${command} takes no arguments`);
   }
@@ -267,6 +278,13 @@ export async function runPermissionsCommand(context: ScoutCommandContext, args: 
   if (options.command === "rules") {
     const result = await requestScoutBrokerJson<RulesView>(baseUrl, "/v1/permissions/rules", { method: "GET", socketPath, signal });
     context.output.writeValue(result, renderRules);
+    return;
+  }
+  if (options.command === "mode") {
+    const result = await requestScoutBrokerJson<{ mode: string; path: string }>(baseUrl, "/v1/permissions/mode", options.mode
+      ? { method: "POST", socketPath, signal, body: { mode: options.mode } }
+      : { method: "GET", socketPath, signal });
+    context.output.writeValue(result, (value) => `mode ${value.mode}${value.mode === "auto" ? " (Turbo on)" : " (Turbo off)"}  ${value.path}`);
     return;
   }
   const result = await requestScoutBrokerJson<DryRun>(baseUrl, path("/v1/permissions/rules/dry-run"), { method: "GET", socketPath, signal });

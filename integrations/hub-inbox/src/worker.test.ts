@@ -41,6 +41,16 @@ describe("Scout Hub inbox", () => {
     expect(env.INBOX.objects.size).toBe(0);
   });
 
+  test("it accepts v2 hybrid PQ envelopes and rejects malformed v2 envelopes", async () => {
+    const env = setup();
+    const shortV2 = new Uint8Array(120);
+    shortV2[0] = 2;
+    expect((await call(env, "POST", "/v1/inbox/chunks", "write-token", shortV2)).status).toBe(400);
+    const validV2 = new Uint8Array(1160);
+    validV2[0] = 2;
+    expect((await call(env, "POST", "/v1/inbox/chunks", "write-token", validV2)).status).toBe(201);
+  });
+
   test("it refuses what is not an envelope and what is too large", async () => {
     const env = { ...setup(), MAX_CHUNK_BYTES: "100" };
     expect((await call(env, "POST", "/v1/inbox/chunks", "write-token", new Uint8Array(80))).status).toBe(400);

@@ -53,8 +53,9 @@ class Fixture:
             time.sleep(0.1)
         self.info = json.loads((state / "fixture.json").read_text())
 
-    def grant(self, public_key: str, request_id: str, targets: str) -> dict:
+    def grant(self, public_key: str, request_id: str, targets: str, pq_public_key: str | None = None) -> dict:
         out = subprocess.run(["bun", str(FIXTURE), "grant", "--admin", str(self.admin), "--public-key", public_key,
+                              *(["--pq-public-key", pq_public_key] if pq_public_key else []),
                               "--request-id", request_id, "--targets", targets], check=True, capture_output=True, text=True)
         return json.loads(out.stdout)
 
@@ -136,7 +137,8 @@ class DiscoveryEndToEnd(unittest.TestCase):
         """Pairs with mini the normal way: join, owner approves on mini, signed claim."""
         _, key = self.run_cli("key")
         self.public_key = key["publicKey"]
-        self.mini_claim = self.mini.grant(self.public_key, "req-mini-1", "fixture.echo,mini.builder")
+        self.pq_public_key = key["pqPublicKey"]
+        self.mini_claim = self.mini.grant(self.public_key, "req-mini-1", "fixture.echo,mini.builder", self.pq_public_key)
         self.directory.add(self.mini_claim, request_id="req-mini-1")
         hosted_polls = [(200, self.mini_claim)]
 
@@ -152,7 +154,7 @@ class DiscoveryEndToEnd(unittest.TestCase):
     def test_discovery_choice_and_authority(self):
         self.pair_first_machine()
         # The owner approves a second request on the laptop; the client learns it from the directory.
-        laptop_claim = self.laptop.grant(self.public_key, "req-laptop-1", "fixture.echo")
+        laptop_claim = self.laptop.grant(self.public_key, "req-laptop-1", "fixture.echo", self.pq_public_key)
         self.directory.add(laptop_claim, request_id="req-laptop-1")
 
         code, listing = self.run_cli("machines")
@@ -211,7 +213,7 @@ class DiscoveryEndToEnd(unittest.TestCase):
         # The owner revokes on mini, then approves the same key on mini again.
         self.mini.revoke("req-mini-1")
         self.directory.set_state(old_grant, "revoked")
-        again = self.mini.grant(self.public_key, "req-mini-2", "fixture.echo")
+        again = self.mini.grant(self.public_key, "req-mini-2", "fixture.echo", self.pq_public_key)
         self.directory.add(again, request_id="req-mini-2")
         self.assertNotEqual(again["bootstrap"]["grantId"], old_grant)
 
@@ -232,7 +234,7 @@ class DiscoveryEndToEnd(unittest.TestCase):
 
     def test_revoked_machine_is_reported_and_not_chosen(self):
         self.pair_first_machine()
-        laptop_claim = self.laptop.grant(self.public_key, "req-laptop-1", "fixture.echo")
+        laptop_claim = self.laptop.grant(self.public_key, "req-laptop-1", "fixture.echo", self.pq_public_key)
         self.directory.add(laptop_claim, request_id="req-laptop-1")
         self.run_cli("machines")
         self.laptop.revoke("req-laptop-1")

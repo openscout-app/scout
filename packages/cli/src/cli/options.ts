@@ -19,6 +19,7 @@ import {
 } from "@openscout/protocol";
 
 import { ScoutCliError } from "./errors.ts";
+import { MAX_INLINE_ASK_TIMEOUT_SECONDS } from "../lib/core/broker/ask-inline.ts";
 
 type ContextRootOptions = {
   currentDirectory: string;
@@ -1108,8 +1109,8 @@ export function parseAskCommandOptions(
     if (current === "--timeout" || current.startsWith("--timeout=")) {
       const value = parseAskFlagValue(parsed.args, index, "--timeout");
       const parsedTimeout = Number.parseInt(value.value, 10);
-      if (!Number.isFinite(parsedTimeout) || parsedTimeout <= 0) {
-        throw new ScoutCliError(`invalid timeout: ${value.value}`);
+      if (!Number.isFinite(parsedTimeout) || parsedTimeout <= 0 || parsedTimeout > MAX_INLINE_ASK_TIMEOUT_SECONDS) {
+        throw new ScoutCliError(`invalid timeout: ${value.value} (must be between 1 and ${MAX_INLINE_ASK_TIMEOUT_SECONDS} seconds)`);
       }
       timeoutSeconds = parsedTimeout;
       index = value.nextIndex;

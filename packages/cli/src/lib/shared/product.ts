@@ -1,2 +1,2 @@
 export const SCOUT_PRODUCT_NAME = "Scout";
-export const SCOUT_APP_VERSION = process.env.SCOUT_APP_VERSION?.trim() || "0.6.2";
+export const SCOUT_APP_VERSION = "0.7.3";

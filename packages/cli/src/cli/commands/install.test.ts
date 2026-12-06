@@ -30,7 +30,12 @@ import {
   processIdsForInstalledApp,
   processIdsForMenuOutsideApp,
   renderInstallCommandHelp,
+  runAppInstallCommand,
+  runAppUpdateCommand,
   runInstallCommand,
+  SCOUT_DESKTOP_APP,
+  SCOUT_DESKTOP_APP_NAME,
+  SCOUT_DESKTOP_BUNDLE_ID,
   verifyDownloadedAsset,
   verifyDownloadedDmg,
   verifyStagedOpenScoutApp,
@@ -708,7 +713,7 @@ describe("runInstallCommand", () => {
     const deps = createHarness(world);
     deps.fetch = async () => { throw new Error("Candidate must not contact GitHub"); };
     const result = captureContext();
-    await runInstallCommand(result.context, ["--candidate", receipt, "--dmg", dmg], deps);
+    await runInstallCommand(result.context, ["legacy", "--candidate", receipt, "--dmg", dmg], deps);
     expect(parseJsonOutput(result.stdout).installed).toBe("0.2.70");
     expect(world.calls.some(c => c.command === "codesign")).toBe(true);
     expect(world.calls.some(c => c.command === "spctl")).toBe(true);
@@ -728,14 +733,14 @@ describe("runInstallCommand", () => {
   });
   test("rejects non-macOS hosts", async () => {
     const { context } = captureContext();
-    await expect(runInstallCommand(context, [], { platform: "linux" })).rejects.toThrow(
+    await expect(runInstallCommand(context, ["legacy"], { platform: "linux" })).rejects.toThrow(
       /only supported on macOS/,
     );
   });
 
   test("prints help without contacting GitHub", async () => {
     const { context, stdout } = captureContext("plain");
-    await runInstallCommand(context, ["--help"], {
+    await runInstallCommand(context, ["legacy", "--help"], {
       platform: "linux",
       fetch: async () => {
         throw new Error("should not fetch");
@@ -749,25 +754,25 @@ describe("runInstallCommand", () => {
     const deps = createHarness(world);
 
     const missing = captureContext();
-    await runInstallCommand(missing.context, ["--check"], deps);
+    await runInstallCommand(missing.context, ["legacy", "--check"], deps);
     expect(parseJsonOutput(missing.stdout)).toEqual({
       action: "check",
       status: "not-installed",
       installed: null,
       target: "0.2.70",
       bundlePath: world.appPath,
-      message: "Scout is not installed — run `scout install`.",
+      message: "Scout.app is not installed — run `scout desktop install legacy`.",
     });
 
     mkdirSync(join(world.appPath, "Contents"), { recursive: true });
     writeFileSync(join(world.appPath, "Contents", "Info.plist"), "old");
     const update = captureContext();
-    await runInstallCommand(update.context, ["--check"], deps);
+    await runInstallCommand(update.context, ["legacy", "--check"], deps);
     expect(parseJsonOutput(update.stdout).status).toBe("update-available");
 
     writeFileSync(join(world.appPath, "Contents", "Info.plist"), "new");
     const current = captureContext();
-    await runInstallCommand(current.context, ["--check"], deps);
+    await runInstallCommand(current.context, ["legacy", "--check"], deps);
     expect(parseJsonOutput(current.stdout)).toMatchObject({
       action: "check",
       status: "up-to-date",
@@ -780,7 +785,7 @@ describe("runInstallCommand", () => {
     const world = createWorld({ installed: true });
     writeFileSync(join(world.appPath, "Contents", "Info.plist"), "new");
     const { context, stdout } = captureContext();
-    await runInstallCommand(context, ["--check"], createHarness(world, { failNthDeepVerify: 1 }));
+    await runInstallCommand(context, ["legacy", "--check"], createHarness(world, { failNthDeepVerify: 1 }));
     expect(parseJsonOutput(stdout)).toMatchObject({
       action: "check",
       status: "repair-needed",
@@ -793,7 +798,7 @@ describe("runInstallCommand", () => {
     const world = createWorld({ installed: true });
     writeFileSync(join(world.appPath, "Contents", "Info.plist"), "new");
     const { context, stdout } = captureContext();
-    await runInstallCommand(context, [], createHarness(world));
+    await runInstallCommand(context, ["legacy"], createHarness(world));
     expect(parseJsonOutput(stdout)).toMatchObject({
       action: "install",
       status: "up-to-date",
@@ -807,13 +812,13 @@ describe("runInstallCommand", () => {
     const world = createWorld({ installed: true });
     writeFileSync(join(world.appPath, "Contents", "Info.plist"), "new");
     const { context, stdout, stderr } = captureContext();
-    await runInstallCommand(context, [], createHarness(world, { failNthDeepVerify: 1 }));
+    await runInstallCommand(context, ["legacy"], createHarness(world, { failNthDeepVerify: 1 }));
     expect(parseJsonOutput(stdout)).toMatchObject({
       action: "install",
       status: "updated",
       installed: "0.2.70",
     });
-    expect(parseJsonOutput(stdout).message).toContain("Repaired Scout 0.2.70");
+    expect(parseJsonOutput(stdout).message).toContain("Repaired Scout.app 0.2.70");
     expect(stderr.join("\n")).toContain("failed verification; repairing");
     expect(world.calls.some((call) => call.command === "hdiutil" && call.args[0] === "attach")).toBe(true);
   });
@@ -823,7 +828,7 @@ describe("runInstallCommand", () => {
     const { context } = captureContext();
     await expect(runInstallCommand(
       context,
-      [],
+      ["legacy"],
       createHarness(world, { lock: failed("lock held") }),
     )).rejects.toThrow(/another scout install is already updating/);
     expect(world.calls.some((call) => (
@@ -839,7 +844,7 @@ describe("runInstallCommand", () => {
   test("installs a verified Scout.app transactionally and preserves JSON output", async () => {
     const world = createWorld();
     const { context, stdout } = captureContext();
-    await runInstallCommand(context, [], createHarness(world));
+    await runInstallCommand(context, ["legacy"], createHarness(world));
 
     expect(parseJsonOutput(stdout)).toEqual({
       action: "install",
@@ -847,7 +852,7 @@ describe("runInstallCommand", () => {
       installed: "0.2.70",
       target: "0.2.70",
       bundlePath: world.appPath,
-      message: `Installed Scout 0.2.70 → ${world.appPath}`,
+      message: `Installed Scout.app 0.2.70 → ${world.appPath}`,
     });
     expect(existsSync(join(world.appPath, "Contents", "Info.plist"))).toBe(true);
     expect(existsSync(`${world.appPath}.openscout-install.lock`)).toBe(false);
@@ -872,7 +877,7 @@ describe("runInstallCommand", () => {
   test("falls back to gh when the GitHub API fetch fails", async () => {
     const world = createWorld();
     const { context, stdout } = captureContext();
-    await runInstallCommand(context, [], createHarness(world, { fetchRelease: "fail" }));
+    await runInstallCommand(context, ["legacy"], createHarness(world, { fetchRelease: "fail" }));
     expect(world.calls.some((call) => call.command === "gh")).toBe(true);
     expect(parseJsonOutput(stdout).status).toBe("installed");
   });
@@ -882,7 +887,7 @@ describe("runInstallCommand", () => {
     const { context } = captureContext();
     await expect(runInstallCommand(
       context,
-      [],
+      ["legacy"],
       createHarness(world, { dmgSpctl: failed("DMG rejected") }),
     )).rejects.toThrow(/Gatekeeper rejected/);
     expect(world.calls.some((call) => call.command === "hdiutil")).toBe(false);
@@ -894,7 +899,7 @@ describe("runInstallCommand", () => {
     const { context } = captureContext();
     await expect(runInstallCommand(
       context,
-      [],
+      ["legacy"],
       createHarness(world, { downloadBody: Buffer.alloc(world.body.length, 7) }),
     )).rejects.toThrow(/digest mismatch/);
     expect(world.calls.some((call) => call.command === "hdiutil")).toBe(false);
@@ -907,7 +912,7 @@ describe("runInstallCommand", () => {
 
     // Every release up to 0.2.105 ships `OpenScout.app`; `--version v0.2.103`
     // must still work, and must land as Scout.app like any other install.
-    await runInstallCommand(context, [], createHarness(world, { attachAppName: "OpenScout.app" }));
+    await runInstallCommand(context, ["legacy"], createHarness(world, { attachAppName: "OpenScout.app" }));
 
     expect(world.appPath.endsWith("/Scout.app")).toBe(true);
     expect(existsSync(world.appPath)).toBe(true);
@@ -918,7 +923,7 @@ describe("runInstallCommand", () => {
     const world = createWorld({ legacyInstalled: true });
     const { context } = captureContext();
 
-    await runInstallCommand(context, [], createHarness(world));
+    await runInstallCommand(context, ["legacy"], createHarness(world));
 
     expect(existsSync(world.appPath)).toBe(true);
     // Both carry app.openscout.scout, so leaving it behind gives
@@ -932,7 +937,7 @@ describe("runInstallCommand", () => {
 
     // `stopRunningApp` only knows the new path, so without the retirement pass
     // this install would leave the old app running and never relaunch.
-    await runInstallCommand(context, [], createHarness(world, { legacyRunning: true }));
+    await runInstallCommand(context, ["legacy"], createHarness(world, { legacyRunning: true }));
 
     expect(world.calls.some((call) => call.command === "kill" && call.args.includes("789"))).toBe(true);
     expect(existsSync(world.legacyAppPath)).toBe(false);
@@ -942,7 +947,7 @@ describe("runInstallCommand", () => {
   test("retains a legacy app that survives KILL and skips relaunch", async () => {
     const world = createWorld({ legacyInstalled: true });
     const { context, stdout, stderr } = captureContext();
-    await runInstallCommand(context, [], createHarness(world, {
+    await runInstallCommand(context, ["legacy"], createHarness(world, {
       legacyRunning: true, legacyKillFails: true,
     }));
     expect(existsSync(world.appPath)).toBe(true);
@@ -959,7 +964,7 @@ describe("runInstallCommand", () => {
 
     await expect(runInstallCommand(
       context,
-      [],
+      ["legacy"],
       createHarness(world, { spctl: failed("Gatekeeper rejected") }),
     )).rejects.toThrow();
 
@@ -976,7 +981,7 @@ describe("runInstallCommand", () => {
       size: world.body.length + 4,
     }));
     const { context } = captureContext();
-    await expect(runInstallCommand(context, [], createHarness(world))).rejects.toThrow(/size mismatch/);
+    await expect(runInstallCommand(context, ["legacy"], createHarness(world))).rejects.toThrow(/size mismatch/);
   });
 
   test("requires a Scout.app or legacy OpenScout.app in the mounted image", async () => {
@@ -984,7 +989,7 @@ describe("runInstallCommand", () => {
     const { context } = captureContext();
     await expect(runInstallCommand(
       context,
-      [],
+      ["legacy"],
       createHarness(world, { attachAppName: "Other.app" }),
     )).rejects.toThrow(/no Scout\.app or OpenScout\.app found/);
     expect(existsSync(world.appPath)).toBe(false);
@@ -995,7 +1000,7 @@ describe("runInstallCommand", () => {
     const { context } = captureContext();
     await expect(runInstallCommand(
       context,
-      ["--force"],
+      ["legacy", "--force"],
       createHarness(world, { codesignVerify: failed("signature invalid") }),
     )).rejects.toThrow(/codesign --verify --deep --strict/);
     expect(readFileSync(join(world.appPath, "Contents", "Info.plist"), "utf8")).toBe("old");
@@ -1007,7 +1012,7 @@ describe("runInstallCommand", () => {
     const { context } = captureContext();
     await expect(runInstallCommand(
       context,
-      ["--force"],
+      ["legacy", "--force"],
       createHarness(world, { mountedPlistBody: "wrong-version" }),
     )).rejects.toThrow(/version is 0\.2\.71; expected release 0\.2\.70/);
     expect(readFileSync(join(world.appPath, "Contents", "Info.plist"), "utf8")).toBe("old");
@@ -1020,7 +1025,7 @@ describe("runInstallCommand", () => {
     const { context, stdout } = captureContext();
     await runInstallCommand(
       context,
-      [],
+      ["legacy"],
       createHarness(world, {
         running: true,
         renameSync: (from, to) => {
@@ -1052,7 +1057,7 @@ describe("runInstallCommand", () => {
     const { context, stdout } = captureContext();
     await runInstallCommand(
       context,
-      [],
+      ["legacy"],
       createHarness(world, { staleMenuRunning: true }),
     );
     expect(world.calls.some((call) => call.command === "kill" && call.args[0] === "456")).toBe(true);
@@ -1065,7 +1070,7 @@ describe("runInstallCommand", () => {
     const { context, stdout } = captureContext();
     await runInstallCommand(
       context,
-      [],
+      ["legacy"],
       createHarness(world, { running: true, staleMenuRunning: true }),
     );
     expect(world.calls.some((call) => call.command === "kill" && call.args[0] === "123")).toBe(true);
@@ -1080,7 +1085,7 @@ describe("runInstallCommand", () => {
     const { context } = captureContext();
     await runInstallCommand(
       context,
-      ["--no-restart"],
+      ["legacy", "--no-restart"],
       createHarness(world, { running: true, termStops: false }),
     );
     expect(world.calls.some((call) => call.command === "pkill")).toBe(false);
@@ -1094,7 +1099,7 @@ describe("runInstallCommand", () => {
     const { context } = captureContext();
     await expect(runInstallCommand(
       context,
-      ["--force"],
+      ["legacy", "--force"],
       createHarness(world, { running: true, psFailuresAt: [1] }),
     )).rejects.toThrow(/could not inspect running Scout processes/);
     expect(readFileSync(join(world.appPath, "Contents", "Info.plist"), "utf8")).toBe("old");
@@ -1105,7 +1110,7 @@ describe("runInstallCommand", () => {
     const { context } = captureContext();
     await expect(runInstallCommand(
       context,
-      ["--force"],
+      ["legacy", "--force"],
       createHarness(world, { running: true, psFailuresAt: [2] }),
     )).rejects.toThrow(/could not inspect running Scout processes/);
     expect(world.calls.some((call) => call.command === "kill" && call.args[0] === "123")).toBe(true);
@@ -1115,7 +1120,7 @@ describe("runInstallCommand", () => {
   test("leaves a running app stopped without relaunching when --no-restart is set", async () => {
     const world = createWorld({ installed: true });
     const { context, stdout } = captureContext();
-    await runInstallCommand(context, ["--no-restart"], createHarness(world, { running: true }));
+    await runInstallCommand(context, ["legacy", "--no-restart"], createHarness(world, { running: true }));
     expect(world.calls.some((call) => call.command === "kill" && call.args[0] === "123")).toBe(true);
     expect(world.calls.some((call) => call.command === "osascript")).toBe(false);
     expect(world.calls.some((call) => call.command === "open")).toBe(false);
@@ -1127,7 +1132,7 @@ describe("runInstallCommand", () => {
     const { context, stdout } = captureContext();
     await expect(runInstallCommand(
       context,
-      [],
+      ["legacy"],
       createHarness(world, { running: true, open: failed("LaunchServices failed") }),
     )).rejects.toThrow(/could not relaunch/);
     expect(stdout).toHaveLength(0);
@@ -1144,7 +1149,7 @@ describe("runInstallCommand", () => {
     const { context } = captureContext();
     await expect(runInstallCommand(
       context,
-      ["--force"],
+      ["legacy", "--force"],
       createHarness(world, {
         renameSync: (from, to) => {
           if (from === stagedPath) {
@@ -1175,7 +1180,7 @@ describe("runInstallCommand", () => {
     writeFileSync(join(backupPath, "Contents", "Info.plist"), "old");
     const { context, stdout } = captureContext();
 
-    await runInstallCommand(context, [], createHarness(world));
+    await runInstallCommand(context, ["legacy"], createHarness(world));
 
     expect(parseJsonOutput(stdout).status).toBe("up-to-date");
     expect(readFileSync(join(world.appPath, "Contents", "Info.plist"), "utf8")).toBe("new");
@@ -1199,7 +1204,7 @@ describe("runInstallCommand", () => {
     };
     const { context, stdout } = captureContext();
 
-    await runInstallCommand(context, [], createHarness(world, { failNthDeepVerify: 1 }));
+    await runInstallCommand(context, ["legacy"], createHarness(world, { failNthDeepVerify: 1 }));
 
     expect(parseJsonOutput(stdout).status).toBe("up-to-date");
     expect(readFileSync(join(world.appPath, "Contents", "Info.plist"), "utf8")).toBe("old");
@@ -1213,7 +1218,7 @@ describe("runInstallCommand", () => {
     const { context } = captureContext();
     await expect(runInstallCommand(
       context,
-      [],
+      ["legacy"],
       createHarness(world, {
         renameSync: (from, to) => {
           if (from === stagedPath) {
@@ -1242,7 +1247,7 @@ describe("runInstallCommand", () => {
     const { context } = captureContext();
     await expect(runInstallCommand(
       context,
-      ["--force"],
+      ["legacy", "--force"],
       createHarness(world, { failNthDeepVerify: 2 }),
     )).rejects.toThrow(/codesign --verify --deep --strict/);
     expect(readFileSync(join(world.appPath, "Contents", "Info.plist"), "utf8")).toBe("old");
@@ -1255,7 +1260,7 @@ describe("runInstallCommand", () => {
     const { context } = captureContext();
     await expect(runInstallCommand(
       context,
-      ["--force"],
+      ["legacy", "--force"],
       createHarness(world, {
         rmSync: (path, options) => {
           if (path === backupPath) throw new Error("backup cleanup denied");
@@ -1273,7 +1278,7 @@ describe("runInstallCommand", () => {
     try {
       await runInstallCommand(
         context,
-        ["--force"],
+        ["legacy", "--force"],
         createHarness(world, {
           renameSync: (from, to) => {
             if (from === world.appPath) {
@@ -1296,9 +1301,182 @@ describe("runInstallCommand", () => {
   test("never clears quarantine attributes", async () => {
     const world = createWorld();
     const { context } = captureContext();
-    await runInstallCommand(context, [], createHarness(world));
+    await runInstallCommand(context, ["legacy"], createHarness(world));
     expect(world.calls.map((call) => call.command)).not.toContain("xattr");
     expect(JSON.stringify(world.calls)).not.toContain("com.apple.quarantine");
     expect(JSON.stringify(world.calls)).not.toContain("stapler");
+  });
+});
+
+const DESKTOP_DMG = "Scout-Desktop-0.2.70-arm64.dmg";
+
+function desktopWorld(input: Parameters<typeof createWorld>[0] = {}): World & { desktopPath: string } {
+  const body = Buffer.from("signed-openscout-dmg");
+  const digest = sha256(body);
+  const world = createWorld({
+    ...input,
+    assets: input.assets ?? [
+      releaseAsset("OpenScout-0.2.70.dmg", { size: body.length, digest }),
+      releaseAsset("OpenScout.dmg", { size: body.length, digest }),
+      releaseAsset(DESKTOP_DMG, { size: body.length, digest }),
+    ],
+  });
+  return { ...world, desktopPath: join(world.root, "Applications", SCOUT_DESKTOP_APP_NAME) };
+}
+
+function installDesktop(world: World & { desktopPath: string }, version = "old") {
+  mkdirSync(join(world.desktopPath, "Contents"), { recursive: true });
+  writeFileSync(join(world.desktopPath, "Contents", "Info.plist"), version);
+}
+
+/** The Scout.app harness, with Scout Desktop's bundle id and signature for its paths. */
+function desktopHarness(
+  world: World & { desktopPath: string },
+  input: Parameters<typeof createHarness>[1] & { desktopIdentifier?: string } = {},
+): ScoutInstallDependencies {
+  const base = createHarness(world, { attachAppName: SCOUT_DESKTOP_APP_NAME, ...input });
+  const identifier = input.desktopIdentifier ?? SCOUT_DESKTOP_BUNDLE_ID;
+  return {
+    ...base,
+    appPath: undefined,
+    appPaths: { desktop: world.desktopPath, legacy: world.appPath },
+    arch: "arm64",
+    run: (command, args) => {
+      const isDesktop = (args.at(-1) ?? "").includes(SCOUT_DESKTOP_APP_NAME);
+      if (isDesktop && command === "plutil" && args[1] === "CFBundleIdentifier") {
+        world.calls.push({ command, args: [...args] });
+        return ok(`${identifier}\n`);
+      }
+      if (isDesktop && command === "codesign" && args[0] === "-dvv") {
+        world.calls.push({ command, args: [...args] });
+        return { status: 0, stdout: "", stderr: codesignDetails({ identifier }) };
+      }
+      return base.run!(command, args);
+    },
+  };
+}
+
+function downloaded(world: World): string[] {
+  return world.calls
+    .filter((call) => call.command === "hdiutil" && call.args[0] === "attach")
+    .map((call) => call.args[1]!.split("/").at(-1)!);
+}
+
+describe("Scout Desktop install target", () => {
+  test("picks only the exact versioned arm64 Desktop DMG", () => {
+    const release: GithubRelease = {
+      tag_name: "v0.2.70",
+      name: "Scout v0.2.70",
+      assets: [releaseAsset("OpenScout.dmg"), releaseAsset("Scout-Desktop-0.2.69-arm64.dmg"), releaseAsset(DESKTOP_DMG)],
+    };
+    expect(findAppDmgAsset(release, SCOUT_DESKTOP_APP, "arm64").name).toBe(DESKTOP_DMG);
+    expect(() => findAppDmgAsset(release, SCOUT_DESKTOP_APP, "x64")).toThrow(/no product DMG for Scout Desktop \(x64\)/);
+  });
+
+  test("`scout app install` with no app name installs Scout Desktop, verified, and never Scout.app", async () => {
+    const world = desktopWorld();
+    const { context, stdout } = captureContext();
+    await runAppInstallCommand(context, [], desktopHarness(world));
+    expect(parseJsonOutput(stdout)).toMatchObject({
+      action: "install",
+      status: "installed",
+      installed: "0.2.70",
+      bundlePath: world.desktopPath,
+    });
+    expect(downloaded(world)).toEqual([DESKTOP_DMG]);
+    expect(existsSync(world.desktopPath)).toBe(true);
+    expect(existsSync(world.appPath)).toBe(false);
+    // Same gates as Scout.app: DMG signature, Gatekeeper on the DMG and the app.
+    const commands = world.calls.map((call) => `${call.command} ${call.args.join(" ")}`);
+    expect(commands.some((line) => line.startsWith("codesign --verify --strict") && line.endsWith(DESKTOP_DMG))).toBe(true);
+    expect(commands.some((line) => line.startsWith("spctl --assess --type open"))).toBe(true);
+    expect(commands.some((line) => line.startsWith("spctl --assess --type execute") && line.includes(SCOUT_DESKTOP_APP_NAME))).toBe(true);
+  });
+
+  test("refuses a Desktop bundle that carries another bundle id", async () => {
+    const world = desktopWorld();
+    const { context } = captureContext();
+    await expect(runAppInstallCommand(context, ["desktop"], desktopHarness(world, {
+      desktopIdentifier: OPENSCOUT_APP_BUNDLE_ID,
+    }))).rejects.toThrow(`Scout Desktop bundle id is ${OPENSCOUT_APP_BUNDLE_ID}; expected ${SCOUT_DESKTOP_BUNDLE_ID}`);
+    expect(existsSync(world.desktopPath)).toBe(false);
+  });
+
+  test("a signed candidate is a Scout.app build and never targets Scout Desktop", async () => {
+    const { context } = captureContext();
+    await expect(runAppInstallCommand(context, ["desktop", "--candidate", "r.json", "--dmg", "a.dmg"], {
+      platform: "darwin",
+    })).rejects.toThrow("--candidate installs a signed Scout.app build");
+  });
+});
+
+describe("scout install alias", () => {
+  test("says it is `scout desktop install` and installs Scout Desktop", async () => {
+    const world = desktopWorld();
+    const { context, stdout, stderr } = captureContext();
+    await runInstallCommand(context, [], desktopHarness(world));
+    expect(stderr[0]).toBe("`scout install` is now `scout desktop install`; `scout update` updates the CLI and runtime.");
+    expect(parseJsonOutput(stdout)).toMatchObject({ action: "install", bundlePath: world.desktopPath });
+  });
+
+  test("keeps the `--check --json` shape that remote probes read", async () => {
+    const world = desktopWorld();
+    installDesktop(world);
+    const { context, stdout } = captureContext();
+    await runInstallCommand(context, ["--check"], desktopHarness(world));
+    expect(parseJsonOutput(stdout)).toEqual({
+      action: "check",
+      status: "update-available",
+      installed: "0.2.69",
+      target: "0.2.70",
+      bundlePath: world.desktopPath,
+      message: "Update available: Scout Desktop 0.2.69 → 0.2.70. Run `scout desktop install`.",
+    });
+    expect(downloaded(world)).toEqual([]);
+  });
+});
+
+describe("scout app update", () => {
+  test("updates only the apps already installed: Scout.app alone stays Scout.app", async () => {
+    const world = desktopWorld({ installed: true });
+    const { context, stdout } = captureContext();
+    const result = await runAppUpdateCommand(context, [], desktopHarness(world, { attachAppName: OPENSCOUT_APP_NAME }));
+    expect(result.apps.map((entry) => entry.bundlePath)).toEqual([world.appPath]);
+    expect(result.apps[0]).toMatchObject({ status: "updated", installed: "0.2.70" });
+    expect(downloaded(world)).toEqual(["OpenScout-0.2.70.dmg"]);
+    expect(existsSync(world.desktopPath)).toBe(false);
+    expect(JSON.parse(stdout[0]!).action).toBe("app-update");
+  });
+
+  test("updates Scout Desktop when only it is installed", async () => {
+    const world = desktopWorld();
+    installDesktop(world);
+    const { context } = captureContext();
+    const result = await runAppUpdateCommand(context, [], desktopHarness(world));
+    expect(result.apps.map((entry) => [entry.bundlePath, entry.status])).toEqual([[world.desktopPath, "updated"]]);
+    expect(downloaded(world)).toEqual([DESKTOP_DMG]);
+    expect(existsSync(world.appPath)).toBe(false);
+  });
+
+  test("with no app installed it fetches and installs nothing", async () => {
+    const world = desktopWorld();
+    const { context, stdout } = captureContext();
+    const result = await runAppUpdateCommand(context, [], desktopHarness(world));
+    expect(result.apps).toEqual([]);
+    expect(result.message).toContain("Run `scout desktop install` to install Scout Desktop.");
+    expect(world.calls).toEqual([]);
+    expect(JSON.parse(stdout[0]!)).toMatchObject({ action: "app-update", apps: [] });
+  });
+
+  test("--check reports each installed app and installs nothing", async () => {
+    const world = desktopWorld({ installed: true });
+    installDesktop(world, "new");
+    const { context } = captureContext();
+    const result = await runAppUpdateCommand(context, ["--check"], desktopHarness(world));
+    expect(result.apps.map((entry) => [entry.bundlePath, entry.status])).toEqual([
+      [world.desktopPath, "up-to-date"],
+      [world.appPath, "update-available"],
+    ]);
+    expect(downloaded(world)).toEqual([]);
   });
 });

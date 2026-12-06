@@ -4,6 +4,8 @@ State lives in one owner-only directory ($SCOUT_TAILSCALE_HOME, else
 $XDG_CONFIG_HOME/scout-tailscale, else ~/.config/scout-tailscale):
 
     key.pem       Ed25519 private key (0600). Never leaves this machine.
+    pq.key        ML-DSA-65 seed (0600). Never leaves this machine. Scout
+                  0.7.2 brokers require the hybrid signature it makes.
     state.json    owner, pending request, and `machines`: per Scout node its
                   pinned identity (id, key id, endpoints, pin) and the grant
                   that node's owner approved. Grants are per node.
@@ -36,6 +38,10 @@ from .signing import (
     CardError,
     claim_proof,
     generate_key,
+    generate_pq_key,
+    load_pq_key,
+    pq_key_bytes,
+    pq_public_key_b64,
     key_id,
     load_private_key_pem,
     new_request_id,
@@ -152,6 +158,10 @@ class Store:
     def key_path(self) -> Path:
         return self.root / "key.pem"
 
+    @property
+    def pq_key_path(self) -> Path:
+        return self.root / "pq.key"
+
     def _read(self, name: str) -> dict:
         try:
             value = json.loads((self.root / name).read_text("utf-8"))
@@ -203,15 +213,28 @@ class Store:
         write_private(self.key_path, private_key_pem(key))
         return key
 
+    def pq_key(self, create: bool = False):
+        """The ML-DSA-65 key that makes the post-quantum half of each request
+        signature. A guest paired before 0.4.0 gets one on its next run, but its
+        grant has no ML-DSA-65 key yet: it must pair again."""
+        try:
+            return load_pq_key(self.pq_key_path.read_bytes())
+        except FileNotFoundError:
+            if not create:
+                return None
+        key = generate_pq_key()
+        write_private(self.pq_key_path, pq_key_bytes(key))
+        return key
+
     def permission_problems(self) -> list[str]:
         problems = []
-        for path in [self.root, self.key_path, self.root / "state.json", self.root / "asks.json"]:
+        for path in [self.root, self.key_path, self.pq_key_path, self.root / "state.json", self.root / "asks.json"]:
             if path.exists() and path.stat().st_mode & 0o077:
                 problems.append(f"{path} is readable by other users (chmod {'700' if path.is_dir() else '600'})")
         return problems
 
     def clear(self, keep_key: bool = False) -> None:
-        for name in ["state.json", "asks.json"] + ([] if keep_key else ["key.pem"]):
+        for name in ["state.json", "asks.json"] + ([] if keep_key else ["key.pem", "pq.key"]):
             try:
                 (self.root / name).unlink()
             except FileNotFoundError:
@@ -410,13 +433,15 @@ def pair(store: Store, owner: str, name: str, *, wait: bool = True, proxy: str |
     if state.get("owner") and state["owner"] != handle and machines(state):
         raise ScoutError("other_owner", f"this state is paired with {state['owner']}; use a separate SCOUT_TAILSCALE_HOME for another owner", 2)
     key = store.key(create=True)
+    pq_key = store.pq_key(create=True)
     pending = state.get("pending")
     if pending and pending.get("expiresAt", 0) > clock() and pending.get("keyId") == key_id(key):
         if pending.get("owner") != handle:
             raise ScoutError("pairing_in_progress", f"a request to {pending.get('owner')} is still waiting; finish it or disconnect", 2)
         resumed = True
     else:
-        status, body = post(f"{PROFILE_ORIGIN}/{handle}/join", {"agent": name, "label": name, "public_key": public_key_b64(key)})
+        status, body = post(f"{PROFILE_ORIGIN}/{handle}/join", {"agent": name, "label": name, "public_key": public_key_b64(key),
+                                                          "pq_public_key": pq_public_key_b64(pq_key)})
         if status == 404:
             raise ScoutError("owner_unavailable", f"{handle} is not accepting connection requests")
         if status == 429:
@@ -508,6 +533,7 @@ class GuestClient:
         self.node = self.entry["node"]
         self.grant = self.entry.get("grant") or {}
         self.key = key
+        self.pq_key = store.pq_key(create=True)
         self.proxy = node_proxy(state)
         self._factory = endpoint_factory
         self.endpoint = endpoint_factory(self.node["endpoint"], self.node["pin"], proxy=self.proxy)
@@ -517,7 +543,7 @@ class GuestClient:
         return machine_label(self.entry)
 
     def _send(self, endpoint, method: str, path: str, data: bytes, timeout: float | None):
-        headers = sign_request(self.key, method, path, data, self.node["keyId"])
+        headers = sign_request(self.key, method, path, data, self.node["keyId"], pq_key=self.pq_key)
         return endpoint.request(method, path, data, headers, timeout=timeout)
 
     def _exchange(self, method: str, path: str, data: bytes, timeout: float | None):

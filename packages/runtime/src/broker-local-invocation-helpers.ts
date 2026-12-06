@@ -500,7 +500,45 @@ export type StaleWorkingFlightFailure = {
   detail: string;
   /** For `session_moved_on`: the later flight the session finished. */
   movedOnToFlightId?: string;
+  /**
+   * A finer reason than `cause`, where one exists, for the sentence a person
+   * reads. `detail` stays the technical record.
+   */
+  why?: "runtime_restart" | "never_online" | "turn_ended_silent";
 };
+
+/**
+ * The sentence a person reads for a dead flight. `detail` names endpoints and
+ * invocation ids for the logs; this says what happened to the agent and, where
+ * Scout itself lost the run, says so.
+ */
+export function plainDeadFlightReason(failure: StaleWorkingFlightFailure, agentName: string): string {
+  const agent = agentName.trim() || "The agent";
+  switch (failure.why) {
+    case "runtime_restart":
+      return `Scout's runtime restarted mid-run and ended ${agent}'s session. This wasn't ${agent}'s failure: send the ask again to retry.`;
+    case "never_online":
+      return `${agent} never came online to take this ask.`;
+    case "turn_ended_silent":
+      return `${agent} ended its turn without replying, then went quiet.`;
+  }
+  switch (failure.cause) {
+    case "session_gone":
+      return `${agent}'s session ended before it replied.`;
+    case "session_moved_on":
+      return `${agent} moved on to later work without replying to this one.`;
+    case "agent_retired":
+      return `${agent} was retired or replaced before it replied.`;
+    case "no_progress":
+      return `${agent} stopped making progress and never replied.`;
+    case "handoff_unconfirmed":
+      return `The handoff to another machine was never confirmed, so ${agent} may not have started.`;
+    case "owner_unreachable":
+      return `The machine running ${agent} stayed unreachable, so its reply can't arrive.`;
+    default:
+      return `${agent} stopped before it replied.`;
+  }
+}
 
 export function staleWorkingFlightFailure(
   snapshot: RuntimeSnapshot,
@@ -523,7 +561,11 @@ export function staleWorkingFlightFailure(
     // The idle window is the one exit where the session itself is still there.
     const idle = awaitingExit.startsWith("the session ended its turn");
     const retired = awaitingExit.startsWith("target agent ");
-    return { cause: idle ? "no_progress" : retired ? "agent_retired" : "session_gone", detail: awaitingExit };
+    return {
+      cause: idle ? "no_progress" : retired ? "agent_retired" : "session_gone",
+      detail: awaitingExit,
+      ...(idle ? { why: "turn_ended_silent" as const } : {}),
+    };
   }
   if (options.isInvocationActive(flight.invocationId)) {
     return null;
@@ -583,7 +625,7 @@ export function staleWorkingFlightFailure(
     const now = options.now ?? Date.now();
     const ageMs = now - startedAt;
     if (startedAt > 0 && ageMs >= STALE_WORKING_FLIGHT_NO_ENDPOINT_GRACE_MS) {
-      return { cause: "session_gone", detail: `target agent ${flight.targetAgentId} has no registered endpoint after ${Math.floor(ageMs / 1000)}s` };
+      return { cause: "session_gone", why: "never_online", detail: `target agent ${flight.targetAgentId} has no registered endpoint after ${Math.floor(ageMs / 1000)}s` };
     }
     return null;
   }
@@ -621,7 +663,7 @@ export function staleWorkingFlightFailure(
     if (flight.metadata?.requesterTimedOut === true && !turnPredatesBoot) {
       return null;
     }
-    return { cause: "session_gone", detail: `endpoint ${endpoint.id} was replayed active for invocation ${flight.invocationId} without a live broker task` };
+    return { cause: "session_gone", why: "runtime_restart", detail: `endpoint ${endpoint.id} was replayed active for invocation ${flight.invocationId} without a live broker task` };
   }
   // Positive offline, stale or superseded endpoint evidence still reconciles
   // every transport normally.

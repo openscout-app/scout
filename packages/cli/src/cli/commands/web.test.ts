@@ -118,7 +118,7 @@ describe("scout web", () => {
   test("login checks the key with the host and saves it privately", async () => {
     const { context, deps, lines, requests } = harness();
     await runWebCommand(context, ["login", "--key", KEY], deps);
-    expect(requests[0]).toEqual({ url: "https://console.openscout.app/v1/dist/whoami", auth: `Bearer ${KEY}` });
+    expect(requests[0]).toEqual({ url: "https://openscout.app/v1/dist/whoami", auth: `Bearer ${KEY}` });
     expect(readFileSync(distKeyPath(support), "utf8").trim()).toBe(KEY);
     expect(statSync(distKeyPath(support)).mode & 0o777).toBe(0o600);
     expect(lines.join("\n")).toContain('Signed in as arach (key "mini")');
@@ -138,7 +138,7 @@ describe("scout web", () => {
     const { context, deps, lines, requests } = harness({ tarball, env: { SCOUT_DIST_KEY: KEY }, restarted });
     await runWebCommand(context, ["install"], deps);
 
-    expect(requests[0]!.url).toBe(`https://console.openscout.app/v1/dist/web-full/${VERSION}`);
+    expect(requests[0]!.url).toBe(`https://openscout.app/v1/dist/web-full/${VERSION}`);
     const installed = resolveInstalledWebFullClient(VERSION, { env: {}, supportDirectory: support });
     expect(installed).toBe(join(support, "web", "full", VERSION));
     expect(readFileSync(join(installed!, "index.html"), "utf8")).toContain("Scout");

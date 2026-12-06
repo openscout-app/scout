@@ -299,6 +299,51 @@ test("the secret is dropped on release, on an ending answer and when the connect
   await status.begin();
   expect((await status.send("GET", "/drive/status")).body).toEqual({ connected: true, state: "idle", leases: [{ leaseId: LEASE, status: "released", releasedAt: "2026-11-30T10:00:00Z", held: false }] });
   expect(status.computer.heldLeaseIds()).toEqual([]);
+
+  const live = harness({
+    answers: {
+      "drive.status": {
+        ok: true,
+        result: {
+          snapshot: JSON.stringify({ state: "driving", leases: [] }),
+          liveScreen: JSON.stringify({
+            active: true,
+            screenId: "screen-live-1",
+            agent: "scout-browser",
+            displayId: 6,
+            width: 1440,
+            height: 900,
+            originX: 3440,
+            originY: 1440,
+            pip: true,
+            videoPort: 54321,
+            videoToken: "secret-video-token",
+          }),
+        },
+      },
+    },
+  });
+  const liveRes = await live.send("GET", "/drive/status");
+  expect(liveRes.status).toBe(200);
+  expect(liveRes.body).toEqual({
+    connected: true,
+    state: "driving",
+    leases: [],
+    liveScreen: {
+      active: true,
+      screenId: "screen-live-1",
+      agent: "scout-browser",
+      displayId: 6,
+      width: 1440,
+      height: 900,
+      originX: 3440,
+      originY: 1440,
+      pip: true,
+      videoAvailable: true,
+    },
+  });
+  expect(JSON.stringify(liveRes.body)).not.toContain("secret-video-token");
+  expect(JSON.stringify(liveRes.body)).not.toContain("54321");
 });
 
 test("a lease id is not enough: every leased route needs the drive token that begin returned", async () => {
@@ -397,7 +442,7 @@ test("each method group sends only validated params and passes back the agent's 
       expect: { status: "window-order", windows: JSON.parse(windows), count: "1", truncated: "false" } },
     { path: "/windows/list", body: { leaseId: LEASE, bundleId: "com.apple.Safari" }, method: "windows.list", params: { bundleId: "com.apple.Safari", ...lease },
       result: { windows: JSON.stringify([{ windowId: 7, title: "Inbox" }]) }, expect: { windows: [{ windowId: 7, title: "Inbox" }], leaseId: LEASE } },
-    { path: "/inspect", body: { leaseId: LEASE, pid: 501, maxDepth: 4, maxNodes: 200 }, method: "ui.inspect", params: { pid: "501", maxDepth: "4", maxNodes: "200", ...lease },
+    { path: "/inspect", body: { leaseId: LEASE, pid: 501, windowId: 134, maxDepth: 4, maxNodes: 200 }, method: "ui.inspect", params: { pid: "501", windowId: "134", maxDepth: "4", maxNodes: "200", ...lease },
       result: { nodes: JSON.stringify([{ role: "AXButton", title: "OK" }]) }, expect: { nodes: [{ role: "AXButton", title: "OK" }], leaseId: LEASE } },
     { path: "/ocr", body: { leaseId: LEASE, bundleId: "com.apple.Safari", windowId: 7 }, method: "capture.ocr", params: { bundleId: "com.apple.Safari", windowId: "7", ...lease },
       result: { text: "hello", blocks: JSON.stringify([{ text: "hello" }]) }, expect: { text: "hello", blocks: [{ text: "hello" }], leaseId: LEASE } },
@@ -411,7 +456,7 @@ test("each method group sends only validated params and passes back the agent's 
     { path: "/drag", body: { leaseId: LEASE, fromX: 1, fromY: 2, toX: 3, toY: 4, durationMs: 300 }, method: "pointer.drag", params: { fromX: "1", fromY: "2", toX: "3", toY: "4", durationMs: "300", ...lease }, result: { status: "dragged", target: "a.b", toTarget: "c.d", screen: "agent" }, expect: { status: "dragged", target: "a.b", toTarget: "c.d", screen: "agent", leaseId: LEASE } },
     { path: "/key", body: { leaseId: LEASE, bundleId: "com.apple.Safari", key: "l", modifiers: ["Cmd", "shift"] }, method: "input.key", params: { bundleId: "com.apple.Safari", key: "l", modifiers: "cmd,shift", ...lease }, result: { status: "pressed" }, expect: { status: "pressed", leaseId: LEASE } },
     { path: "/text", body: { leaseId: LEASE, pid: 501, text: "line one\nline two" }, method: "input.text", params: { pid: "501", text: "line one\nline two", ...lease }, result: { status: "typed", characters: "17" }, expect: { status: "typed", characters: "17", leaseId: LEASE } },
-    { path: "/press", body: { leaseId: LEASE, pid: 9, label: "Reload", role: "AXButton" }, method: "ui.press", params: { pid: "9", label: "Reload", role: "AXButton", ...lease },
+    { path: "/press", body: { leaseId: LEASE, pid: 9, windowId: 134, label: "Reload", role: "AXButton" }, method: "ui.press", params: { pid: "9", windowId: "134", label: "Reload", role: "AXButton", ...lease },
       result: { status: "pressed", element: JSON.stringify({ role: "AXButton" }) }, expect: { status: "pressed", element: { role: "AXButton" }, leaseId: LEASE } },
     { path: "/set-value", body: { leaseId: LEASE, bundleId: "com.apple.Safari", label: "Address", value: "" }, method: "ui.setValue", params: { bundleId: "com.apple.Safari", label: "Address", value: "", ...lease }, result: { status: "set" }, expect: { status: "set", leaseId: LEASE } },
     { path: "/launch", body: { leaseId: LEASE, bundleId: "com.apple.Safari" }, method: "app.launch", params: { bundleId: "com.apple.Safari", ...lease }, result: { status: "launched", pid: "777" }, expect: { status: "launched", pid: "777", leaseId: LEASE } },
@@ -432,6 +477,10 @@ test("each method group sends only validated params and passes back the agent's 
     { path: "/screen/place", body: { leaseId: LEASE, apps: "com.apple.Safari,com.apple.mail", screenId: "screen-1" }, method: "screen.place", params: { apps: "com.apple.Safari,com.apple.mail", screenId: "screen-1", ...lease },
       result: { status: "placed", screenId: "screen-1", count: "1", apps: JSON.stringify(Array.from({ length: 9 }, (_, n) => ({ bundleId: `com.example.app${n}`, onScreen: false, pid: 10 + n, windows: 0 }))) },
       expect: { status: "placed", screenId: "screen-1", count: "1", leaseId: LEASE, apps: Array.from({ length: 4 }, (_, n) => ({ bundleId: `com.example.app${n}`, onScreen: false, pid: 10 + n, windows: 0 })) } },
+    { path: "/screen/place", body: { leaseId: LEASE, apps: ["com.google.Chrome"], pids: [5613, 5613] }, method: "screen.place", params: { apps: "com.google.Chrome", pids: "5613", ...lease },
+      result: { status: "placed" }, expect: { status: "placed", leaseId: LEASE } },
+    { path: "/screen/open", body: { leaseId: LEASE, apps: ["com.google.Chrome"], pids: [5613] }, method: "screen.open", params: { apps: "com.google.Chrome", pids: "5613", ...lease },
+      result: { status: "open" }, expect: { status: "open", leaseId: LEASE } },
     { path: "/screen/place", body: { leaseId: LEASE, apps: ["com.apple.Safari"] }, method: "screen.place", params: { apps: "com.apple.Safari", ...lease },
       result: { status: "placed", apps: "not json" }, expect: { status: "placed", appsUnreadable: "true", leaseId: LEASE } },
     { path: "/screen/snapshot", body: { leaseId: LEASE }, method: "screen.snapshot", params: { ...lease },
@@ -441,7 +490,7 @@ test("each method group sends only validated params and passes back the agent's 
       result: { status: "recorded", recordingId: "helper-1a2b", outputPath: "/agent/own/out/movie.mov" }, expect: { status: "recorded", recordingId: "helper-1a2b", outputPath: "/agent/own/out/movie.mov", leaseId: LEASE } },
     { path: "/screen/open", body: { leaseId: LEASE, width: 640, height: 400 }, method: "screen.open", params: { width: "640", height: "400", ...lease }, result: { status: "open" }, expect: { status: "open", leaseId: LEASE } },
     { path: "/screen/open", body: { leaseId: LEASE, width: 3840, height: 2160 }, method: "screen.open", params: { width: "3840", height: "2160", ...lease }, result: { status: "open" }, expect: { status: "open", leaseId: LEASE } },
-    { path: "/activate", body: { leaseId: LEASE, bundleId: "com.apple.Safari" }, method: "app.activate", params: { bundleId: "com.apple.Safari", ...lease }, result: { status: "activated", pid: "9" }, expect: { status: "activated", pid: "9", leaseId: LEASE } },
+    { path: "/activate", body: { leaseId: LEASE, bundleId: "com.apple.Safari", windowId: 134 }, method: "app.activate", params: { bundleId: "com.apple.Safari", windowId: "134", ...lease }, result: { status: "activated", pid: "9", windowId: "134" }, expect: { status: "activated", pid: "9", windowId: "134", leaseId: LEASE } },
     { path: "/window/frame", body: { leaseId: LEASE, pid: 9 }, method: "window.getFrame", params: { pid: "9", ...lease },
       result: { status: "window-frame", x: "0", y: "25", width: "800", height: "600" }, expect: { status: "window-frame", x: "0", y: "25", width: "800", height: "600", leaseId: LEASE } },
     { path: "/window/set-frame", body: { leaseId: LEASE, pid: 9, x: 0, y: 25, width: 800, height: 600 }, method: "window.setFrame", params: { pid: "9", x: "0", y: "25", width: "800", height: "600", ...lease },
@@ -585,6 +634,9 @@ test("an invalid body is refused with 400 before the agent is asked anything", a
     ["/screen/open", { leaseId: LEASE, width: 800 }], ["/screen/open", { leaseId: LEASE, width: 10, height: 10 }], ["/screen/open", { leaseId: LEASE, pip: "off" }], ["/screen/open", { leaseId: LEASE, apps: ["any-app"] }],
     ["/screen/open", { leaseId: LEASE, apps: ["a.b", "c.d", "e.f", "g.h", "i.j"] }], ["/screen/open", { leaseId: LEASE, apps: ["com.apple.Safari; rm -rf"] }], ["/screen/open", { leaseId: LEASE, apps: [7] }],
     ["/screen/place", { leaseId: LEASE }], ["/screen/place", { leaseId: LEASE, apps: [] }], ["/screen/place", { leaseId: LEASE, apps: ["agent-screen"] }], ["/screen/place", { leaseId: LEASE, apps: ["any-app"] }],
+    ["/screen/place", { leaseId: LEASE, apps: ["com.google.Chrome"], pids: [] }], ["/screen/place", { leaseId: LEASE, apps: ["com.google.Chrome"], pids: ["5613"] }],
+    ["/screen/place", { leaseId: LEASE, apps: ["com.google.Chrome"], pids: [0] }], ["/screen/place", { leaseId: LEASE, apps: ["com.google.Chrome"], pids: [1.5] }],
+    ["/screen/place", { leaseId: LEASE, apps: ["com.google.Chrome"], pids: [1, 2, 3, 4, 5] }],
     ["/screen/place", { leaseId: LEASE, apps: "a.b,c.d,e.f,g.h,i.j" }], ["/screen/place", { leaseId: LEASE, apps: ["com.apple.Safari"], screenId: "../x" }],
     ["/record/stop", { leaseId: LEASE }], ["/record/stop", { leaseId: LEASE, recordingId: "../../etc/passwd" }], ["/record/stop", { leaseId: LEASE, recordingId: "a b" }], ["/screen/open", { leaseId: LEASE, width: 639, height: 400 }], ["/screen/open", { leaseId: LEASE, width: 640, height: 399 }],
     ["/screen/open", { leaseId: LEASE, width: 3841, height: 2160 }], ["/screen/open", { leaseId: LEASE, width: 3840, height: 2161 }], ["/screen/snapshot", { leaseId: LEASE, screenId: "screen-1", windowId: 0 }], ["/screen/snapshot", { leaseId: LEASE, screenId: "screen-1", full: "yes" }], ["/screen/open", { leaseId: LEASE, record: "yes" }],

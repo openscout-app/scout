@@ -2688,6 +2688,31 @@ export class SQLiteControlPlaneStore {
     return (result.changes ?? 0) > 0;
   }
 
+  /**
+   * Scout 0.7.2: store an enrolled peer's ML-DSA-65 key, read from its
+   * verified hybrid node card, when none is on file. A different key already
+   * on file is never replaced from the wire ("conflict"): that is a
+   * re-enrollment event, like a TLS pin change.
+   */
+  learnTrustedPeerPqSigningKey(keyId: string, pqPublicKey: string): "stored" | "unchanged" | "conflict" | "unknown" {
+    const row = queryGet<{ metadata_json: string | null }, [string]>(
+      this.db,
+      "SELECT metadata_json FROM trusted_peers WHERE key_id = ?1 LIMIT 1",
+      keyId,
+    );
+    if (!row) return "unknown";
+    const metadata = parseJson<Record<string, unknown> | undefined>(row.metadata_json, undefined) ?? {};
+    const existing = metadata.pqSigningPublicKey;
+    if (typeof existing === "string" && existing.length > 0) {
+      return existing === pqPublicKey ? "unchanged" : "conflict";
+    }
+    this.db.query("UPDATE trusted_peers SET metadata_json = ?2 WHERE key_id = ?1").run(
+      keyId,
+      stringify({ ...metadata, pqSigningPublicKey: pqPublicKey }),
+    );
+    return "stored";
+  }
+
   knownTrustedPeerKey(keyId: string): boolean {
     return Boolean(this.db.query("SELECT key_id FROM trusted_peers WHERE key_id=?1").get(keyId));
   }
@@ -5631,5 +5656,58 @@ export class SQLiteControlPlaneStore {
   recordEvent(event: ControlEvent): void {
     this.pendingEvents.push(event);
     this.schedulePendingEventFlush();
+  }
+
+  storageStats(): {
+    pageSize: number;
+    pageCount: number;
+    freelistCount: number;
+    autoVacuum: number;
+    totalBytes: number;
+    freelistBytes: number;
+  } {
+    const pageSize = Number((this.db.query("PRAGMA page_size").get() as { page_size?: number } | null)?.page_size ?? 4096);
+    const pageCount = Number((this.db.query("PRAGMA page_count").get() as { page_count?: number } | null)?.page_count ?? 0);
+    const freelistCount = Number((this.db.query("PRAGMA freelist_count").get() as { freelist_count?: number } | null)?.freelist_count ?? 0);
+    const autoVacuum = Number((this.db.query("PRAGMA auto_vacuum").get() as { auto_vacuum?: number } | null)?.auto_vacuum ?? 0);
+    return {
+      pageSize,
+      pageCount,
+      freelistCount,
+      autoVacuum,
+      totalBytes: pageSize * pageCount,
+      freelistBytes: pageSize * freelistCount,
+    };
+  }
+
+  /**
+   * Return freed SQLite pages to the OS in bounded increments without blocking
+   * broker traffic. Only runs incremental_vacuum when auto_vacuum=INCREMENTAL (2).
+   */
+  reclaimFreelist(options: { maxPages?: number; checkpointWal?: boolean } = {}): {
+    autoVacuum: number;
+    freelistBefore: number;
+    freelistAfter: number;
+    reclaimedPages: number;
+    walCheckpointed: boolean;
+  } {
+    const maxPages = Math.max(1, Math.floor(options.maxPages ?? 512));
+    const before = this.storageStats();
+    let walCheckpointed = false;
+    if (before.autoVacuum === 2 && before.freelistCount > 0) {
+      this.db.exec(`PRAGMA incremental_vacuum(${maxPages});`);
+      if (options.checkpointWal !== false) {
+        this.db.exec("PRAGMA wal_checkpoint(PASSIVE);");
+        walCheckpointed = true;
+      }
+    }
+    const after = this.storageStats();
+    return {
+      autoVacuum: after.autoVacuum,
+      freelistBefore: before.freelistCount,
+      freelistAfter: after.freelistCount,
+      reclaimedPages: Math.max(0, before.freelistCount - after.freelistCount),
+      walCheckpointed,
+    };
   }
 }

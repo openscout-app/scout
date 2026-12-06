@@ -85,7 +85,27 @@ export type ScoutAskNextCall = {
 export const ASK_ERROR_CODES = [
   "broker_unreachable", "invalid_request", "preflight_failed", "target_unroutable",
   "task_followup_not_sent", "task_followup_unauthorized",
+  "flight_failed", "wait_transport_failed",
 ] as const;
+
+export const INLINE_ASK_WAIT_STATUSES = [
+  "completed",
+  "acknowledged",
+  "timed_out",
+  "terminal_failure",
+  "transport_error",
+] as const;
+
+export type ScoutAskWaitStatus = (typeof INLINE_ASK_WAIT_STATUSES)[number];
+
+export type ScoutAskWaitSummary = {
+  status: ScoutAskWaitStatus;
+  timeoutSeconds: number;
+  flightState?: string;
+  taskOpen: boolean;
+  handedOffFromFlightId?: string;
+  error?: string;
+};
 
 export type ScoutAskError = {
   code: (typeof ASK_ERROR_CODES)[number];
@@ -109,6 +129,7 @@ export type ScoutAskReceipt = {
     sessionAlias?: string;
   };
   delivery?: "none" | "inline" | "mcp_notification";
+  wait?: ScoutAskWaitSummary;
   executionResolution?: ScoutExecutionResolution;
   workerInterrupted?: boolean;
   recording?: "recorded";

@@ -65,7 +65,7 @@ class FixtureEndToEnd(unittest.TestCase):
     def enroll(self, home, request_id, targets="fixture.echo"):
         _, key = self.run_cli(home, "key")
         claim = home.parent / f"{request_id}.json"
-        subprocess.run(["bun", str(FIXTURE), "grant", "--admin", str(self.admin), "--public-key", key["publicKey"],
+        subprocess.run(["bun", str(FIXTURE), "grant", "--admin", str(self.admin), "--public-key", key["publicKey"], "--pq-public-key", key["pqPublicKey"],
                         "--request-id", request_id, "--targets", targets, "--out", str(claim)], check=True, capture_output=True)
         code, result = self.run_cli(home, "connect", "--bootstrap", str(claim), "--node-key", self.info["nodeKeyId"],
                                     "--endpoint", f"https://127.0.0.1:{self.port}")
@@ -94,7 +94,7 @@ class FixtureEndToEnd(unittest.TestCase):
                                     check=True, capture_output=True, text=True, env=env, timeout=20)
             return json.loads(result.stdout)
 
-        claim = owner("grant", key["publicKey"], "--label", "CLI guest", "--agent", "fixture.echo",
+        claim = owner("grant", key["publicKey"], "--pq-public-key", key["pqPublicKey"], "--label", "CLI guest", "--agent", "fixture.echo",
                       "--expires-at", str(int(time.time() * 1000) + 60_000), "--request-id", "cli-bootstrap")
         self.assertEqual(claim["allowed_targets"], ["fixture.echo"])
         self.assertIsInstance(claim["expires_at"], str)
@@ -159,7 +159,7 @@ class FixtureEndToEnd(unittest.TestCase):
         home = self.dir / "client-c" / "state"
         _, key = self.run_cli(home, "key")
         claim = self.dir / "c.json"
-        subprocess.run(["bun", str(FIXTURE), "grant", "--admin", str(self.admin), "--public-key", key["publicKey"],
+        subprocess.run(["bun", str(FIXTURE), "grant", "--admin", str(self.admin), "--public-key", key["publicKey"], "--pq-public-key", key["pqPublicKey"],
                         "--request-id", "e2e-c", "--out", str(claim)], check=True, capture_output=True)
         code, result = self.run_cli(home, "connect", "--bootstrap", str(claim), "--node-key", "f" * 64)
         self.assertEqual((code, result["error"]), (1, "invalid_bootstrap"))

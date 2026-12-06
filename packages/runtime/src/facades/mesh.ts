@@ -10,6 +10,7 @@ export * from "../mesh-bridge-config.js";
 export * from "../node-identity.js";
 export * from "../mesh-access.js";
 export * from "../mesh-peer-auth.js";
+export * from "../post-quantum-policy.js";
 export * from "../mesh-access-local-auth.js";
 export * from "../mesh-client-wire.js";
 export * from "../open-scout-network.js";

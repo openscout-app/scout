@@ -18,7 +18,8 @@
  */
 import type { ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 
 import { deriveOpenScoutInstanceLayout } from "./instance.js";
 
@@ -322,4 +323,194 @@ export function createSharedMcpSupervisor(options: {
       if (current) await options.terminate(current);
     },
   };
+}
+
+export type ServiceDefinitionEnvironment = {
+  values: Record<string, string>;
+  source: string;
+};
+
+export type SharedMcpSupportResolution = {
+  cliSupportDirectory: string;
+  serviceSupportDirectory: string | null;
+  serviceSupportSource: string | null;
+  effectiveSupportDirectory: string;
+  mismatch: boolean;
+  explicitEnvOverride: boolean;
+};
+
+export type SharedMcpListenerProbe = {
+  reachable: boolean;
+  profile: string | null;
+  status: number | null;
+  error: string | null;
+};
+
+function decodeXmlEntities(text: string): string {
+  return text
+    .replaceAll("&amp;", "&")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", "\"")
+    .replaceAll("&apos;", "'");
+}
+
+function parseLaunchAgentEnvironmentVariables(plistXml: string): Record<string, string> {
+  const envBlockMatch = plistXml.match(
+    /<key>\s*EnvironmentVariables\s*<\/key>\s*<dict>([\s\S]*?)<\/dict>/,
+  );
+  if (!envBlockMatch) return {};
+  const values: Record<string, string> = {};
+  const entryPattern = /<key>([\s\S]*?)<\/key>\s*<string>([\s\S]*?)<\/string>/g;
+  for (const match of envBlockMatch[1]!.matchAll(entryPattern)) {
+    const key = decodeXmlEntities(match[1]!.trim());
+    const value = decodeXmlEntities(match[2]!.trim());
+    if (key) values[key] = value;
+  }
+  return values;
+}
+
+function parseSystemdEnvironmentVariables(unitText: string): Record<string, string> {
+  const values: Record<string, string> = {};
+  for (const rawLine of unitText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith("Environment=")) continue;
+    let body = line.slice("Environment=".length).trim();
+    if ((body.startsWith("\"") && body.endsWith("\"")) || (body.startsWith("'") && body.endsWith("'"))) {
+      body = body.slice(1, -1);
+    }
+    const eq = body.indexOf("=");
+    if (eq <= 0) continue;
+    const key = body.slice(0, eq).trim();
+    const value = body.slice(eq + 1).trim();
+    if (key) values[key] = value;
+  }
+  return values;
+}
+
+/**
+ * Inspect the installed LaunchAgent plist (macOS) or user systemd unit (Linux)
+ * to read the environment variables configured for the running Scout service.
+ */
+export function readServiceDefinitionEnvironment(options: {
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  home?: string;
+  serviceLabel?: string;
+} = {}): ServiceDefinitionEnvironment | null {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const home = options.home ?? env.HOME?.trim() ?? homedir();
+  const layout = deriveOpenScoutInstanceLayout({ env, home });
+
+  if (platform === "darwin") {
+    const label = options.serviceLabel ?? env.OPENSCOUT_SERVICE_LABEL?.trim() ?? env.OPENSCOUT_BROKER_SERVICE_LABEL?.trim() ?? layout.serviceLabel;
+    const plistPath = join(home, "Library", "LaunchAgents", `${label}.plist`);
+    if (!existsSync(plistPath)) return null;
+    try {
+      const xml = readFileSync(plistPath, "utf8");
+      return { values: parseLaunchAgentEnvironmentVariables(xml), source: plistPath };
+    } catch {
+      return null;
+    }
+  }
+
+  if (platform === "linux") {
+    const unitName = options.serviceLabel ?? (layout.isProd ? "openscout-broker.service" : `openscout-broker-${layout.name}.service`);
+    const unitPath = join(home, ".config", "systemd", "user", unitName);
+    if (!existsSync(unitPath)) return null;
+    try {
+      const unitText = readFileSync(unitPath, "utf8");
+      return { values: parseSystemdEnvironmentVariables(unitText), source: unitPath };
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Discover the support/state directory configured on the installed Scout service
+ * definition, if any. Useful when the service runs with an explicit
+ * OPENSCOUT_SUPPORT_DIRECTORY or OPENSCOUT_STATE_DIR that differs from the CLI default.
+ */
+export function readServiceSupportDirectory(options: {
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  home?: string;
+  serviceLabel?: string;
+} = {}): { supportDirectory: string; source: string } | null {
+  const serviceEnv = readServiceDefinitionEnvironment(options);
+  if (!serviceEnv) return null;
+  const raw = serviceEnv.values.OPENSCOUT_STATE_DIR?.trim() || serviceEnv.values.OPENSCOUT_SUPPORT_DIRECTORY?.trim();
+  if (!raw) return null;
+  return { supportDirectory: resolve(raw), source: serviceEnv.source };
+}
+
+/**
+ * Compare the CLI's resolved state directory against the running/installed
+ * scout-base service's configured state directory. When the caller did not
+ * explicitly override OPENSCOUT_STATE_DIR/OPENSCOUT_SUPPORT_DIRECTORY and a
+ * service directory is discovered, effectiveSupportDirectory follows the
+ * service so `shared-mcp.json` lands where scout-base watches it.
+ */
+export function resolveSharedMcpSupportDirectories(options: {
+  env?: NodeJS.ProcessEnv;
+  supportDirectory?: string;
+  serviceSupportDirectory?: string | null;
+  serviceSupportSource?: string | null;
+  platform?: NodeJS.Platform;
+  home?: string;
+} = {}): SharedMcpSupportResolution {
+  const env = options.env ?? process.env;
+  const explicitEnv = env.OPENSCOUT_STATE_DIR?.trim() || env.OPENSCOUT_SUPPORT_DIRECTORY?.trim() || null;
+  const home = options.home ?? (env.HOME?.trim() || undefined);
+  const layout = deriveOpenScoutInstanceLayout({ env, ...(home ? { home } : {}) });
+  const cliSupportDirectory = resolve(options.supportDirectory ?? explicitEnv ?? layout.supportDirectory);
+
+  const discoveredService = options.serviceSupportDirectory !== undefined
+    ? (options.serviceSupportDirectory
+        ? { supportDirectory: resolve(options.serviceSupportDirectory), source: options.serviceSupportSource ?? "running service" }
+        : null)
+    : readServiceSupportDirectory({ env, platform: options.platform, home });
+
+  const serviceSupportDirectory = discoveredService?.supportDirectory ?? null;
+  const serviceSupportSource = discoveredService?.source ?? null;
+  const mismatch = serviceSupportDirectory !== null && serviceSupportDirectory !== cliSupportDirectory;
+  const explicitEnvOverride = Boolean(explicitEnv);
+  const effectiveSupportDirectory = options.supportDirectory
+    ? resolve(options.supportDirectory)
+    : (!explicitEnvOverride && serviceSupportDirectory ? serviceSupportDirectory : cliSupportDirectory);
+
+  return {
+    cliSupportDirectory,
+    serviceSupportDirectory,
+    serviceSupportSource,
+    effectiveSupportDirectory,
+    mismatch,
+    explicitEnvOverride,
+  };
+}
+
+/** Single fast probe against the shared Scout MCP HTTP listener (/stats). */
+export async function probeSharedMcpServer(port: number, timeoutMs = 1_000): Promise<SharedMcpListenerProbe> {
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/stats`, {
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response.ok) {
+      return { reachable: false, profile: null, status: response.status, error: `HTTP ${response.status}` };
+    }
+    const payload = await response.json().catch(() => null) as { profile?: unknown } | null;
+    const profile = typeof payload?.profile === "string" ? payload.profile : null;
+    return { reachable: true, profile, status: response.status, error: null };
+  } catch (error) {
+    const cause = error && typeof error === "object" && "cause" in error
+      ? (error as { cause?: { code?: string; message?: string } }).cause
+      : undefined;
+    const code = cause?.code ?? (error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : null);
+    const detail = code || (error instanceof Error ? error.message : String(error));
+    return { reachable: false, profile: null, status: null, error: detail };
+  }
 }

@@ -73,12 +73,21 @@ function newKey(now = Date.now()): string {
   return `${PREFIX}${now.toString(36).padStart(9, "0")}-${hex}`;
 }
 
+const V1_MIN_ENVELOPE_BYTES = 1 + 32 + 12 + 16; // 61
+const V2_MIN_ENVELOPE_BYTES = 1 + 32 + 1088 + 12 + 16; // 1149
+
+function isSupportedEnvelope(body: Uint8Array): boolean {
+  if (body[0] === 1) return body.length >= V1_MIN_ENVELOPE_BYTES;
+  if (body[0] === 2) return body.length >= V2_MIN_ENVELOPE_BYTES;
+  return false;
+}
+
 async function readBody(request: Request, max: number): Promise<Uint8Array | Response> {
   const declared = Number(request.headers.get("content-length") ?? "0");
   if (declared > max) return error(413, `A chunk may be at most ${max} bytes`);
   const body = new Uint8Array(await request.arrayBuffer());
   if (body.length > max) return error(413, `A chunk may be at most ${max} bytes`);
-  if (body.length < 61 || body[0] !== 1) return error(400, "Not a Scout Hub envelope");
+  if (!isSupportedEnvelope(body)) return error(400, "Not a Scout Hub envelope");
   return body;
 }
 

@@ -1,14 +1,20 @@
 import { describe, expect, test } from "bun:test";
-import { generateKeyPairSync } from "node:crypto";
+import { testNodeIdentity } from "./test-helpers/pq-node-identity.js";
+import { listPostQuantumRefusals, resetPostQuantumState } from "./post-quantum-policy.js";
 
 import {
+  buildSignedNodeCard,
   nodeKeyId,
   type NodeIdentity,
 } from "./node-identity.js";
 import {
+  encodePeerNodeCardHeader,
   PEER_AUTH_HEADERS,
+  PEER_AUTH_PQ_HEADERS,
+  PEER_PQ_KEY_UNKNOWN,
   PeerNonceCache,
   signPeerRequest,
+  signPeerRequestHybrid,
   type PeerAuthLookup,
   type PeerRequestHeaders,
 } from "./mesh-peer-auth.js";
@@ -30,13 +36,7 @@ import type { MeshPeerTier } from "./mesh-peer-auth.js";
  */
 
 function testIdentity(): NodeIdentity {
-  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-  return {
-    version: 1,
-    publicKey: publicKey.export({ type: "spki", format: "der" }).toString("base64"),
-    privateKey: privateKey.export({ type: "pkcs8", format: "der" }).toString("base64"),
-    createdAt: Date.now(),
-  };
+  return testNodeIdentity();
 }
 
 function toPeerHeaders(signed: Record<string, string>): PeerRequestHeaders {
@@ -45,6 +45,8 @@ function toPeerHeaders(signed: Record<string, string>): PeerRequestHeaders {
     ts: signed[PEER_AUTH_HEADERS.ts],
     nonce: signed[PEER_AUTH_HEADERS.nonce],
     signature: signed[PEER_AUTH_HEADERS.signature],
+    pqSignature: signed[PEER_AUTH_PQ_HEADERS.pqSignature],
+    signatureAlgorithm: signed[PEER_AUTH_PQ_HEADERS.signatureAlgorithm],
   };
 }
 
@@ -53,8 +55,9 @@ function fixture() {
   const destinationKeyId = nodeKeyId(destination.publicKey);
   const peer = testIdentity();
   const peerKeyId = nodeKeyId(peer.publicKey);
-  const peers = new Map<string, { publicKey: string; tier: MeshPeerTier }>();
-  const enroll = (tier: MeshPeerTier) => peers.set(peerKeyId, { publicKey: peer.publicKey, tier });
+  const peers = new Map<string, { publicKey: string; pqPublicKey?: string; tier: MeshPeerTier; label?: string }>();
+  const enroll = (tier: MeshPeerTier) =>
+    peers.set(peerKeyId, { publicKey: peer.publicKey, pqPublicKey: peer.pqSigning!.publicKey, tier, label: "peer-mac" });
   enroll("observe");
   const lookupPeer: PeerAuthLookup = (keyId) => peers.get(keyId);
   const nonceClaim = new PeerNonceCache();
@@ -68,7 +71,7 @@ function fixture() {
     nonce?: string;
     destinationKeyId?: string;
   }): PeerRequestHeaders =>
-    toPeerHeaders(signPeerRequest(peer, {
+    toPeerHeaders(signPeerRequestHybrid(peer, {
       method: input.method,
       path: input.path,
       body: input.body,
@@ -165,7 +168,7 @@ describe("evaluateMeshIngress", () => {
       headers: signedHeaders({ method: "GET", path }),
     });
     expect(decision.action).toBe("allow");
-    expect(decision.action === "allow" && decision.principal).toEqual({ keyId: peerKeyId, tier: "observe" });
+    expect(decision.action === "allow" && decision.principal).toEqual({ keyId: peerKeyId, tier: "observe", algorithm: "ed25519+ml-dsa-65" });
   });
 
   test("control routes reject an observe-tier grant, accept a control grant", () => {
@@ -524,5 +527,127 @@ describe("DenialThrottle", () => {
     const peer0Lines = warnings.filter((message) => message.includes("peer=peer-0"));
     expect(peer0Lines).toHaveLength(2);
     expect(peer0Lines[1]).not.toContain("suppressed since last log");
+  });
+});
+
+describe("Scout 0.7.2: classical-only peers", () => {
+  test("an enrolled peer that signs with Ed25519 only is denied with peer_not_post_quantum and recorded", () => {
+    resetPostQuantumState();
+    const { evaluate, peer, destinationKeyId, enroll } = fixture();
+    enroll("control");
+    const path = "/v1/mesh/nodes";
+    const decision = evaluate({
+      transport: "remote",
+      method: "GET",
+      pathname: path,
+      headers: toPeerHeaders(signPeerRequest(peer, { method: "GET", path, destinationKeyId })),
+    });
+    expect(decision.action).toBe("deny");
+    if (decision.action === "deny") {
+      expect(decision.status).toBe(401);
+      expect(decision.reason).toStartWith("peer_not_post_quantum: peer-mac (");
+      expect(decision.reason).toContain("scout update");
+    }
+    const [refusal] = listPostQuantumRefusals();
+    expect(refusal).toMatchObject({ channel: "mesh-signature", code: "peer_not_post_quantum" });
+    expect(refusal!.peer).toStartWith("peer-mac (");
+    resetPostQuantumState();
+  });
+
+  test("self-heals peer_pq_key_unknown when an enrolled peer attaches its verified hybrid node card", () => {
+    const peer = testIdentity();
+    const dest = testIdentity();
+    const destinationKeyId = nodeKeyId(dest.publicKey);
+    const peerKeyId = nodeKeyId(peer.publicKey);
+    const nonces = new PeerNonceCache();
+    let storedPqKey: string | undefined;
+
+    const card = buildSignedNodeCard(peer, {
+      nodeId: "nat-laptop",
+      label: "Laptop",
+      version: "0.7.2",
+      capabilities: ["broker"],
+      endpoints: [],
+    });
+    const path = "/v1/mesh/nodes";
+    const lookupPeer: PeerAuthLookup = (id) =>
+      id === peerKeyId
+        ? { publicKey: peer.publicKey, tier: "control", label: "Laptop", ...(storedPqKey ? { pqPublicKey: storedPqKey } : {}) }
+        : undefined;
+
+    // 1. Without a node card header, a pre-0.7.2 enrollment fails with peer_pq_key_unknown.
+    const first = evaluateMeshIngress({
+      transport: "remote",
+      method: "GET",
+      pathname: path,
+      requestTarget: path,
+      headers: toPeerHeaders(signPeerRequestHybrid(peer, { method: "GET", path, destinationKeyId })),
+      destinationKeyId,
+      bootedAt: Date.now() - 60_000,
+      lookupPeer,
+      onLearnPeerPqKey: (verifiedCard) => {
+        storedPqKey = verifiedCard.pqSigning!.publicKey;
+        return "stored";
+      },
+      nonceClaim: nonces,
+    });
+    expect(first.action).toBe("deny");
+    if (first.action === "deny") {
+      expect(first.status).toBe(401);
+      expect(first.reason).toStartWith(PEER_PQ_KEY_UNKNOWN);
+    }
+    expect(storedPqKey).toBeUndefined();
+
+    // 2. Forged card from a different Ed25519 key is refused and never learned.
+    const impostor = testIdentity();
+    const impostorCard = buildSignedNodeCard(impostor, {
+      nodeId: "impostor",
+      label: "Impostor",
+      version: "0.7.2",
+      capabilities: ["broker"],
+      endpoints: [],
+    });
+    const forged = evaluateMeshIngress({
+      transport: "remote",
+      method: "GET",
+      pathname: path,
+      requestTarget: path,
+      headers: {
+        ...toPeerHeaders(signPeerRequestHybrid(peer, { method: "GET", path, destinationKeyId })),
+        nodeCard: encodePeerNodeCardHeader(impostorCard),
+      },
+      destinationKeyId,
+      bootedAt: Date.now() - 60_000,
+      lookupPeer,
+      onLearnPeerPqKey: (verifiedCard) => {
+        storedPqKey = verifiedCard.pqSigning!.publicKey;
+        return "stored";
+      },
+      nonceClaim: nonces,
+    });
+    expect(forged.action).toBe("deny");
+    expect(storedPqKey).toBeUndefined();
+
+    // 3. Genuine hybrid card signed by the enrolled Ed25519 key learns the ML-DSA-65 key and succeeds immediately.
+    const healed = evaluateMeshIngress({
+      transport: "remote",
+      method: "GET",
+      pathname: path,
+      requestTarget: path,
+      headers: {
+        ...toPeerHeaders(signPeerRequestHybrid(peer, { method: "GET", path, destinationKeyId })),
+        nodeCard: encodePeerNodeCardHeader(card),
+      },
+      destinationKeyId,
+      bootedAt: Date.now() - 60_000,
+      lookupPeer,
+      onLearnPeerPqKey: (verifiedCard) => {
+        storedPqKey = verifiedCard.pqSigning!.publicKey;
+        return "stored";
+      },
+      nonceClaim: nonces,
+    });
+    expect(healed.action).toBe("allow");
+    expect(storedPqKey).toBe(peer.pqSigning!.publicKey);
   });
 });

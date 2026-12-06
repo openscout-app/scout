@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -10,10 +10,13 @@ import {
   createSharedMcpSupervisor,
   drainSharedMcpOptIn,
   liveSharedMcpClients,
+  readServiceDefinitionEnvironment,
+  readServiceSupportDirectory,
   readSharedMcpOptIn,
   registerSharedMcpClient,
   removeSharedMcpOptIn,
   resolveSharedMcpCommand,
+  resolveSharedMcpSupportDirectories,
   sharedMcpLaunchEnvironment,
   sharedMcpOptInPath,
   sharedMcpPort,
@@ -268,5 +271,59 @@ describe("createSharedMcpSupervisor", () => {
     h.advance(120_000);
     await h.supervisor.reconcile();
     expect(h.children.length).toBe(1);
+  });
+});
+
+describe("service support directory discovery", () => {
+  test("reads OPENSCOUT_SUPPORT_DIRECTORY from macOS LaunchAgent plist and detects CLI mismatch", () => {
+    const home = mkdtempSync(join(tmpdir(), "scout-plist-env-"));
+    try {
+      const agentsDir = join(home, "Library", "LaunchAgents");
+      const legacySupport = join(home, "Library", "Application Support", "OpenScout");
+      mkdirSync(agentsDir, { recursive: true });
+      const plistPath = join(agentsDir, "app.openscout.plist");
+      writeFileSync(plistPath, `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>app.openscout</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>OPENSCOUT_SUPPORT_DIRECTORY</key>
+    <string>${legacySupport}</string>
+    <key>OPENSCOUT_TAILSCALE_BIN</key>
+    <string>/opt/tailscale/bin/tailscale</string>
+  </dict>
+</dict></plist>`);
+
+      const parsed = readServiceDefinitionEnvironment({ env: { HOME: home }, platform: "darwin", home });
+      expect(parsed?.source).toBe(plistPath);
+      expect(parsed?.values.OPENSCOUT_TAILSCALE_BIN).toBe("/opt/tailscale/bin/tailscale");
+
+      const serviceDir = readServiceSupportDirectory({ env: { HOME: home }, platform: "darwin", home });
+      expect(serviceDir).toEqual({ supportDirectory: legacySupport, source: plistPath });
+
+      const resolution = resolveSharedMcpSupportDirectories({ env: { HOME: home }, platform: "darwin", home });
+      expect(resolution.mismatch).toBe(true);
+      expect(resolution.cliSupportDirectory).toBe(join(home, ".openscout", "state"));
+      expect(resolution.serviceSupportDirectory).toBe(legacySupport);
+      expect(resolution.effectiveSupportDirectory).toBe(legacySupport);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("reads OPENSCOUT_SUPPORT_DIRECTORY from Linux systemd user unit", () => {
+    const home = mkdtempSync(join(tmpdir(), "scout-systemd-env-"));
+    try {
+      const unitDir = join(home, ".config", "systemd", "user");
+      const customSupport = join(home, "custom-scout-state");
+      mkdirSync(unitDir, { recursive: true });
+      const unitPath = join(unitDir, "openscout-broker.service");
+      writeFileSync(unitPath, `[Service]\nEnvironment="OPENSCOUT_SUPPORT_DIRECTORY=${customSupport}"\n`);
+
+      const serviceDir = readServiceSupportDirectory({ env: { HOME: home }, platform: "linux", home });
+      expect(serviceDir).toEqual({ supportDirectory: customSupport, source: unitPath });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });
