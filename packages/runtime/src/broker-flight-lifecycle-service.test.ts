@@ -719,7 +719,7 @@ describe("broker flight lifecycle helpers", () => {
         id: "flight-1",
         state: "failed",
         summary: "Agent One didn't finish.",
-        error: "Didn't finish: target agent agent-1 has no registered endpoint after 120s",
+        error: "Didn't finish: Agent One never came online to take this ask.",
         completedAt: 130_000,
         metadata: expect.objectContaining({
           outcome: "dead",

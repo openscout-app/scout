@@ -149,10 +149,12 @@ export function registerComputerTools(
       description: "Open the lease's own agent screen: a private virtual display, with a small PiP viewer, where Scout works off the operator's screen." + LEASED +
         " apps (or bundleId) names up to 4 apps by bundle id, each of which the lease must name: all the open windows of those apps move to the agent's own screen, " +
         "and they go back when the run ends. Without apps the screen opens empty. " +
+        "profile names a Scout browser profile (such as agent-browser) whose browser is already running: only that browser process moves, never the operator's own instance of the same app; the lease must name its app (data.apps shows which). " +
         "sharing says who else may use the screen: private (the default), watch (other agents may watch) or act (other agents may watch or act). It works only on a host that serves shared agent screens; anywhere else it is refused.",
       inputSchema: inputs({
         leaseId: z.string().optional(),
         apps: z.array(z.string().min(1)).max(4).optional(),
+        profile: z.string().min(1).optional(),
         sharing: z.enum(["private", "watch", "act"]).optional(),
         bundleId: z.string().optional(),
         width: z.number().int().positive().optional(),
@@ -174,16 +176,20 @@ export function registerComputerTools(
       title: "Scout Computer · Place Apps On Agent Screen",
       description:
         "Move apps onto the lease's agent screen. All the open windows of the named apps move to the agent's own screen, and they go back when the run ends. " +
-        "apps is 1 to 4 bundle ids; the lease must name each one and agent-screen, and include the act tier." + LEASED +
+        "apps is 1 to 4 bundle ids; the lease must name each one and agent-screen, and include the act tier. " +
+        "profile names a running Scout browser profile (such as agent-browser) instead of, or as well as, apps: only that browser process moves, never the operator's own instance of the same app." + LEASED +
         " Until data.apps shows an app onScreen, acts on that app are refused.",
       inputSchema: inputs({
-        apps: z.array(z.string().min(1)).min(1).max(4),
+        apps: z.array(z.string().min(1)).min(1).max(4).optional(),
+        profile: z.string().min(1).optional(),
         leaseId: z.string().optional(),
         screenId: z.string().optional(),
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
-    async (args) => formatReceipt(await client.layerPlace(args)),
+    async (args) => formatReceipt(args.apps?.length || args.profile
+      ? await client.layerPlace(args)
+      : { source: "scout-computer", ok: false, action: "layer_place", error: "pass apps (1 to 4 bundle ids) or profile. Nothing was run.", data: { code: "invalid_params" }, at: Date.now() }),
   );
 
   server.registerTool(
@@ -304,10 +310,11 @@ export function registerComputerTools(
     "scua_focus",
     {
       title: "Scout Computer · Focus Window",
-      description: "Launch a macOS app (launch with bundleId) or bring it forward." + LEASED,
+      description: "Launch a macOS app (launch with bundleId), bring an app forward, or raise one existing window by windowId (from scua_windows)." + LEASED,
       inputSchema: inputs({
         bundleId: z.string().optional(),
         pid: z.number().int().positive().optional(),
+        windowId: z.number().int().positive().optional(),
         launch: z.boolean().optional(),
         leaseId: z.string().optional(),
       }, {
@@ -323,10 +330,11 @@ export function registerComputerTools(
     "scua_inspect",
     {
       title: "Scout Computer · Inspect Accessibility",
-      description: "Inspect a macOS app's Accessibility UI tree before acting." + LEASED,
+      description: "Inspect a macOS app's Accessibility UI tree (optionally scoped to one existing windowId from scua_windows) before acting." + LEASED,
       inputSchema: inputs({
         bundleId: z.string().optional(),
         pid: z.number().int().positive().optional(),
+        windowId: z.number().int().positive().optional(),
         leaseId: z.string().optional(),
       }, { app: REMOVED_APP_NAME }),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
@@ -341,13 +349,14 @@ export function registerComputerTools(
       description:
         "Act on an app under a scoped lease: click, type, key, scroll, drag, ax_press, ax_set, or ocr (read the text in the app's window). " +
         "Pass the leaseId from scua_drive_begin, or leave it out to use the last one this session began. The host checks each act against the lease, " +
-        "and it answers lease_pending until the operator decides. type, key, ax_press, ax_set and ocr need a target app (bundleId or pid), and click, scroll and drag need a point. " +
+        "and it answers lease_pending until the operator decides. type, key, ax_press, ax_set and ocr need a target app (bundleId or pid, plus optional windowId from scua_windows to target one exact window), and click, scroll and drag need a point. " +
         "Without a lease the act is refused (scoped_lease_required), an act the lease cannot carry is refused, and once the operator stops or refuses the lease every act is refused until a new drive begin.",
       inputSchema: inputs({
         kind: z.enum(["click", "type", "key", "scroll", "drag", "ax_press", "ax_set", "ocr"]),
         leaseId: z.string().optional(),
         bundleId: z.string().optional(),
         pid: z.number().int().positive().optional(),
+        windowId: z.number().int().positive().optional(),
         x: z.number().optional(),
         y: z.number().optional(),
         toX: z.number().optional(),
@@ -374,6 +383,7 @@ export function registerComputerTools(
         kind: args.kind,
         leaseId: args.leaseId,
         target,
+        windowId: args.windowId,
         x: args.x,
         y: args.y,
         toX: args.toX,

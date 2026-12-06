@@ -187,14 +187,10 @@ export function readMeshNodeState(deps: MeshNodeStateDeps, query: MeshNodeStateQ
     // Do not use the home projection's cwd fallback, even for filtering.
     .filter((agent) => !query.projectRoot || repoRoot(snapshot, agent.id, nodeSessions) === query.projectRoot);
 
-  const workload = { total: own.length, working: 0, available: 0, offline: 0 };
-  for (const agent of own) {
-    if (agent.state === "working") workload.working += 1;
-    else if (agent.state === "available") workload.available += 1;
-    else workload.offline += 1;
-  }
-
   const ownAgentIds = new Set(own.map((agent) => agent.id));
+  const workingAgentIds = new Set(
+    own.filter((agent) => agent.state === "working").map((agent) => agent.id),
+  );
   const sessionLimit = deps.sessionLimit ?? MESH_NODE_STATE_SESSION_LIMIT;
   const workLimit = deps.workLimit ?? MESH_NODE_STATE_WORK_LIMIT;
 
@@ -218,6 +214,26 @@ export function readMeshNodeState(deps: MeshNodeStateDeps, query: MeshNodeStateQ
   const work = Object.values(snapshot.flights ?? {})
     .filter((flight) => workTargetIds.has(flight.targetAgentId))
     .sort((a, b) => flightRank(b) - flightRank(a));
+
+  // Count working cardless sessions and running-flight targets so a machine
+  // with active cardless work never reports workload.working === 0.
+  for (const endpoint of sessions) {
+    if (endpoint.state === "working" || runningFlightAgentIds.has(endpoint.agentId)) {
+      workingAgentIds.add(endpoint.agentId);
+    }
+  }
+  for (const flight of work) {
+    if (isWorkingFlightState(flight.state)) {
+      workingAgentIds.add(flight.targetAgentId);
+    }
+  }
+
+  const workload = { total: own.length, working: workingAgentIds.size, available: 0, offline: 0 };
+  for (const agent of own) {
+    if (workingAgentIds.has(agent.id)) continue;
+    if (agent.state === "available") workload.available += 1;
+    else workload.offline += 1;
+  }
 
   const projects = projectList(snapshot, own.map((agent) => agent.id), sessions, nodeSessions, observedAt, runningFlightAgentIds);
   const projectLimit = deps.projectLimit ?? MESH_NODE_STATE_PROJECT_LIMIT;

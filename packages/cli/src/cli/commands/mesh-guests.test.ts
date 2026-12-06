@@ -27,6 +27,10 @@ describe("guest grant arguments", () => {
       expect(command.body.requestId).toMatch(/^[a-z0-9-]+$/);
     }
   });
+  test("Scout 0.7.2: --pq-public-key carries the guest's ML-DSA-65 key to the grant", () => {
+    const command = parseMeshGuestsArgs([...grantArgs, "--pq-public-key=pq-key", "--request-id=pq-1"]);
+    expect(command).toMatchObject({ kind: "grant", body: { clientPublicKey: "public-key", clientPqPublicKey: "pq-key" } });
+  });
   test("requires explicit scope, label and expiry; refuses ambiguous or unknown input", () => {
     for (const args of [
       ["grant"], grantArgs.slice(0, -2), [...grantArgs, "--public-key=other"],

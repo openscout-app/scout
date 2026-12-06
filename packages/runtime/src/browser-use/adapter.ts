@@ -15,6 +15,7 @@ import {
   type BrowserLease,
   type BrowserReceipt,
 } from "@openscout/protocol";
+import type { BrowserSupervisionController } from "./supervision.js";
 
 export interface BrowserAdapter {
   readonly id: BrowserAdapterId;
@@ -28,15 +29,21 @@ export class BrowserRouter {
   private readonly adapters: Map<BrowserAdapterId, BrowserAdapter>;
   private readonly order: readonly BrowserAdapterId[];
   private readonly now: () => number;
+  private readonly supervision?: BrowserSupervisionController;
   private lease: BrowserLease | null = null;
 
   constructor(
     adapters: readonly BrowserAdapter[],
-    options: { order?: readonly BrowserAdapterId[]; now?: () => number } = {},
+    options: {
+      order?: readonly BrowserAdapterId[];
+      now?: () => number;
+      supervision?: BrowserSupervisionController;
+    } = {},
   ) {
     this.adapters = new Map(adapters.map((adapter) => [adapter.id, adapter]));
     this.order = options.order ?? DEFAULT_BROWSER_ADAPTER_ORDER;
     this.now = options.now ?? (() => Date.now());
+    this.supervision = options.supervision;
   }
 
   /** Health reading for every registered adapter, in preference order. */
@@ -100,6 +107,7 @@ export class BrowserRouter {
     if (active.driverId !== driverId) return false;
     if (leaseId && active.leaseId !== leaseId) return false;
     this.lease = null;
+    void this.supervision?.release(driverId, "done");
     return true;
   }
 
@@ -175,6 +183,17 @@ export class BrowserRouter {
       };
     }
 
-    return adapter.execute(request, active ?? undefined);
+    if (!this.supervision) {
+      return adapter.execute(request, active ?? undefined);
+    }
+
+    const prepared = await this.supervision.prepare(request, adapter.id);
+    const enrichedRequest: BrowserActionRequest = {
+      ...request,
+      screen: prepared.screen,
+      ...(prepared.windowBounds ? { windowBounds: prepared.windowBounds } : {}),
+    };
+    const receipt = await adapter.execute(enrichedRequest, active ?? undefined);
+    return this.supervision.record(enrichedRequest, receipt, prepared);
   }
 }

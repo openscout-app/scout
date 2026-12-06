@@ -8,16 +8,31 @@ import { pairingTrustOwner } from "./pairing-security/trust-owner.js";
  *
  * Keys are the pairing keys both sides already hold: the Mac's static X25519
  * identity (~/.scout/pairing/identity.json) and the phone's static key from
- * its trusted-peer record. A push registration's deviceId is the first 16 hex
- * characters of that phone key, which is how a registration finds its peer.
+ * its trusted-peer record. When a peer has a 32-byte post-quantum push secret
+ * derived from a hybrid ML-KEM-768 Noise handshake (XXhfs/IKhfs), Envelope v2
+ * combines it with X25519 and a fresh per-notification 16-byte salt.
  *
- * Envelope v1, base64url:
+ * From Scout 0.7.2 only Envelope v2 is sealed or opened. v1 needs the logged
+ * emergency switch OPENSCOUT_ALLOW_CLASSICAL_CRYPTO=1. The pairing bridge
+ * keeps the push secret of the latest hybrid session with each phone in
+ * push-secrets.json (0600, next to identity.json). Without a post-quantum
+ * push secret for a phone, the push goes out with its generic text only.
+ *
+ * Envelope v1 (legacy classical X25519), base64url:
  *   0x01 ‖ macPublicKey (32) ‖ nonce (12) ‖ AES-256-GCM ciphertext ‖ tag (16)
  * key = HKDF-SHA256(X25519(mac, phone), salt "openscout.push.v1",
  *                   info macPublicKey ‖ phonePublicKey, 32 bytes)
- * AAD = the item id (UTF-8), so a sealed body can't be replayed under another id.
+ * AAD = the item id (UTF-8)
  *
- * Bytes 33… are exactly CryptoKit's `AES.GCM.SealedBox(combined:)` layout.
+ * Envelope v2 (hybrid PQ-seeded + X25519 + per-push salt), base64url:
+ *   0x02 ‖ macPublicKey (32) ‖ pushSalt (16) ‖ nonce (12) ‖ AES-256-GCM ciphertext ‖ tag (16)
+ * ikm  = pqPushSecret (32) ‖ X25519(mac, phone) (32)
+ * salt = "openscout.push.v2" ‖ pushSalt (16)
+ * key  = HKDF-SHA256(ikm, salt, info macPublicKey ‖ phonePublicKey, 32 bytes)
+ * AAD  = the item id (UTF-8)
+ *
+ * Bytes after the prefix (33… for v1, 49… for v2) are exact CryptoKit
+ * `AES.GCM.SealedBox(combined:)` layout.
  */
 
 import {
@@ -40,14 +55,21 @@ import {
   type AgentNotification,
 } from "@openscout/protocol";
 import { resolveOpenScoutPairingHome } from "./support-paths.js";
+import { PeerNotPostQuantumError, allowClassical } from "./post-quantum-policy.js";
+import { loadPushSecret } from "./pairing-security/push-secrets.js";
 
 export const SEALED_PUSH_VERSION = 1;
-const SALT = Buffer.from("openscout.push.v1", "utf8");
+export const SEALED_PUSH_VERSION_PQ = 2;
+export const SEALED_PUSH_PQ_SECRET_BYTES = 32;
+const SALT_V1 = Buffer.from("openscout.push.v1", "utf8");
+const SALT_V2 = Buffer.from("openscout.push.v2", "utf8");
 const PKCS8_X25519_PREFIX = Buffer.from("302e020100300506032b656e04220420", "hex");
 const SPKI_X25519_PREFIX = Buffer.from("302a300506032b656e032100", "hex");
+const PUSH_SALT_BYTES = 16;
 const NONCE_BYTES = 12;
 const TAG_BYTES = 16;
-const HEADER_BYTES = 1 + 32 + NONCE_BYTES;
+const V1_HEADER_BYTES = 1 + 32 + NONCE_BYTES;
+const V2_HEADER_BYTES = 1 + 32 + PUSH_SALT_BYTES + NONCE_BYTES;
 
 export type PushSealingKeys = {
   macPublicKey: Uint8Array;
@@ -64,37 +86,102 @@ function x25519(privateKey: Uint8Array, publicKey: Uint8Array): Buffer {
   });
 }
 
-function deriveKey(shared: Buffer, macPublicKey: Uint8Array, phonePublicKey: Uint8Array): Buffer {
+function deriveKeyV1(shared: Buffer, macPublicKey: Uint8Array, phonePublicKey: Uint8Array): Buffer {
   const info = Buffer.concat([macPublicKey, phonePublicKey]);
-  return Buffer.from(hkdfSync("sha256", shared, SALT, info, 32));
+  return Buffer.from(hkdfSync("sha256", shared, SALT_V1, info, 32));
 }
 
-/** Seal UTF-8 plaintext (the notification JSON) for one phone. */
+function deriveKeyV2(
+  pqPushSecret: Uint8Array,
+  x25519Shared: Buffer,
+  pushSalt: Uint8Array,
+  macPublicKey: Uint8Array,
+  phonePublicKey: Uint8Array,
+): Buffer {
+  const ikm = Buffer.concat([pqPushSecret, x25519Shared]);
+  try {
+    const salt = Buffer.concat([SALT_V2, pushSalt]);
+    const info = Buffer.concat([macPublicKey, phonePublicKey]);
+    return Buffer.from(hkdfSync("sha256", ikm, salt, info, 32));
+  } finally {
+    ikm.fill(0);
+  }
+}
+
+/**
+ * Seal UTF-8 plaintext (the notification JSON) for one phone.
+ * Uses Envelope v2 (hybrid PQ-seeded + X25519 + per-push salt). Without a
+ * 32-byte `pqPushSecret` this throws `PeerNotPostQuantumError`, unless the
+ * classical emergency switch allows Envelope v1.
+ */
 export function sealPushContent(input: {
   plaintext: string;
   itemId: string;
   keys: PushSealingKeys;
   phonePublicKey: Uint8Array;
+  pqPushSecret?: Uint8Array;
 }): string {
-  const { keys, phonePublicKey } = input;
-  const key = deriveKey(x25519(keys.macPrivateKey, phonePublicKey), keys.macPublicKey, phonePublicKey);
+  const { keys, phonePublicKey, pqPushSecret } = input;
+  const shared = x25519(keys.macPrivateKey, phonePublicKey);
   const nonce = randomBytes(NONCE_BYTES);
-  const cipher = createCipheriv("aes-256-gcm", key, nonce);
-  cipher.setAAD(Buffer.from(input.itemId, "utf8"));
-  const ciphertext = Buffer.concat([cipher.update(input.plaintext, "utf8"), cipher.final()]);
-  return Buffer.concat([
-    Buffer.from([SEALED_PUSH_VERSION]),
-    keys.macPublicKey,
-    nonce,
-    ciphertext,
-    cipher.getAuthTag(),
-  ]).toString("base64url");
+
+  try {
+    if (pqPushSecret) {
+      if (pqPushSecret.length !== SEALED_PUSH_PQ_SECRET_BYTES) {
+        throw new Error(`pqPushSecret must be ${SEALED_PUSH_PQ_SECRET_BYTES} bytes`);
+      }
+      const pushSalt = randomBytes(PUSH_SALT_BYTES);
+      const key = deriveKeyV2(pqPushSecret, shared, pushSalt, keys.macPublicKey, phonePublicKey);
+      try {
+        const cipher = createCipheriv("aes-256-gcm", key, nonce);
+        cipher.setAAD(Buffer.from(input.itemId, "utf8"));
+        const ciphertext = Buffer.concat([cipher.update(input.plaintext, "utf8"), cipher.final()]);
+        return Buffer.concat([
+          Buffer.from([SEALED_PUSH_VERSION_PQ]),
+          keys.macPublicKey,
+          pushSalt,
+          nonce,
+          ciphertext,
+          cipher.getAuthTag(),
+        ]).toString("base64url");
+      } finally {
+        key.fill(0);
+      }
+    }
+
+    if (!allowClassical("push")) {
+      throw new PeerNotPostQuantumError({
+        channel: "push",
+        peer: "this phone",
+        reason: "no post-quantum push secret from a hybrid ML-KEM-768 pairing session",
+        upgrade: "update the Scout app on the phone and reconnect it to this machine",
+      });
+    }
+    const key = deriveKeyV1(shared, keys.macPublicKey, phonePublicKey);
+    try {
+      const cipher = createCipheriv("aes-256-gcm", key, nonce);
+      cipher.setAAD(Buffer.from(input.itemId, "utf8"));
+      const ciphertext = Buffer.concat([cipher.update(input.plaintext, "utf8"), cipher.final()]);
+      return Buffer.concat([
+        Buffer.from([SEALED_PUSH_VERSION]),
+        keys.macPublicKey,
+        nonce,
+        ciphertext,
+        cipher.getAuthTag(),
+      ]).toString("base64url");
+    } finally {
+      key.fill(0);
+    }
+  } finally {
+    shared.fill(0);
+  }
 }
 
 /**
  * The phone's side, in TypeScript: used by tests and as the reference the
- * Swift extension mirrors. Throws when the envelope is malformed, from an
- * unexpected Mac, or fails authentication.
+ * Swift extension mirrors. Opens both Envelope v1 (classical) and Envelope v2
+ * (hybrid PQ-seeded). Throws when malformed, from an unexpected Mac, or
+ * authentication fails.
  */
 export function openPushContent(input: {
   sealed: string;
@@ -102,23 +189,72 @@ export function openPushContent(input: {
   phonePrivateKey: Uint8Array;
   phonePublicKey: Uint8Array;
   expectedMacPublicKey?: Uint8Array;
+  pqPushSecret?: Uint8Array;
 }): string {
   const bytes = Buffer.from(input.sealed, "base64url");
-  if (bytes.length < HEADER_BYTES + TAG_BYTES || bytes[0] !== SEALED_PUSH_VERSION) {
-    throw new Error("Unsupported sealed push envelope");
+  const version = bytes[0];
+
+  if (version === SEALED_PUSH_VERSION) {
+    if (!allowClassical("push")) {
+      throw new PeerNotPostQuantumError({
+        channel: "push",
+        peer: "the sending machine",
+        reason: "it sealed this push with classical Envelope v1",
+      });
+    }
+    if (bytes.length < V1_HEADER_BYTES + TAG_BYTES) {
+      throw new Error("Unsupported sealed push envelope");
+    }
+    const macPublicKey = bytes.subarray(1, 33);
+    if (input.expectedMacPublicKey && !Buffer.from(input.expectedMacPublicKey).equals(macPublicKey)) {
+      throw new Error("Sealed push is from an unexpected Mac");
+    }
+    const nonce = bytes.subarray(33, V1_HEADER_BYTES);
+    const tag = bytes.subarray(bytes.length - TAG_BYTES);
+    const ciphertext = bytes.subarray(V1_HEADER_BYTES, bytes.length - TAG_BYTES);
+    const key = deriveKeyV1(x25519(input.phonePrivateKey, macPublicKey), macPublicKey, input.phonePublicKey);
+    const decipher = createDecipheriv("aes-256-gcm", key, nonce);
+    decipher.setAAD(Buffer.from(input.itemId, "utf8"));
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
   }
-  const macPublicKey = bytes.subarray(1, 33);
-  if (input.expectedMacPublicKey && !Buffer.from(input.expectedMacPublicKey).equals(macPublicKey)) {
-    throw new Error("Sealed push is from an unexpected Mac");
+
+  if (version === SEALED_PUSH_VERSION_PQ) {
+    if (bytes.length < V2_HEADER_BYTES + TAG_BYTES) {
+      throw new Error("Unsupported sealed push envelope");
+    }
+    if (!input.pqPushSecret || input.pqPushSecret.length !== SEALED_PUSH_PQ_SECRET_BYTES) {
+      throw new Error("Missing 32-byte pqPushSecret for v2 sealed push envelope");
+    }
+    const macPublicKey = bytes.subarray(1, 33);
+    if (input.expectedMacPublicKey && !Buffer.from(input.expectedMacPublicKey).equals(macPublicKey)) {
+      throw new Error("Sealed push is from an unexpected Mac");
+    }
+    const pushSalt = bytes.subarray(33, 33 + PUSH_SALT_BYTES);
+    const nonce = bytes.subarray(33 + PUSH_SALT_BYTES, V2_HEADER_BYTES);
+    const tag = bytes.subarray(bytes.length - TAG_BYTES);
+    const ciphertext = bytes.subarray(V2_HEADER_BYTES, bytes.length - TAG_BYTES);
+    const shared = x25519(input.phonePrivateKey, macPublicKey);
+    let key: Buffer | undefined;
+    try {
+      key = deriveKeyV2(
+        input.pqPushSecret,
+        shared,
+        pushSalt,
+        macPublicKey,
+        input.phonePublicKey,
+      );
+      const decipher = createDecipheriv("aes-256-gcm", key, nonce);
+      decipher.setAAD(Buffer.from(input.itemId, "utf8"));
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+    } finally {
+      shared.fill(0);
+      key?.fill(0);
+    }
   }
-  const nonce = bytes.subarray(33, HEADER_BYTES);
-  const tag = bytes.subarray(bytes.length - TAG_BYTES);
-  const ciphertext = bytes.subarray(HEADER_BYTES, bytes.length - TAG_BYTES);
-  const key = deriveKey(x25519(input.phonePrivateKey, macPublicKey), macPublicKey, input.phonePublicKey);
-  const decipher = createDecipheriv("aes-256-gcm", key, nonce);
-  decipher.setAAD(Buffer.from(input.itemId, "utf8"));
-  decipher.setAuthTag(tag);
-  return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+
+  throw new Error("Unsupported sealed push envelope");
 }
 
 // ---------------------------------------------------------------------------
@@ -177,30 +313,53 @@ export function findTrustedPhoneKeyForDevice(
 // Agent notifications
 // ---------------------------------------------------------------------------
 
+const unsealedNoted = new Set<string>();
+
+function noteUnsealedForDevice(deviceId: string): void {
+  if (unsealedNoted.has(deviceId)) return;
+  unsealedNoted.add(deviceId);
+  console.warn(
+    `[openscout-runtime] push for device ${deviceId.slice(0, 8)}… goes out with generic text only: `
+    + "there is no post-quantum push secret for it yet (it arrives with the next post-quantum pairing session), and classical sealing is off from Scout 0.7.2.",
+  );
+}
+
 /** What the relay accepts for `sealed`; APNs caps the whole push at 4 KB. */
 export const MAX_SEALED_PUSH_CHARS = 2800;
 
 /**
  * Seal an agent notification for the phone behind one push registration.
- * Returns null when this Mac has no pairing identity or the device isn't a
- * trusted phone; the push then goes out with its generic text only. A record
+ * Returns null when this Mac has no pairing identity, the device isn't a
+ * trusted phone, or there is no post-quantum push secret for it (classical
+ * v1 sealing is off from Scout 0.7.2); the push then goes out with its
+ * generic text only. A record
  * too large for one push is sealed as its lock-screen text instead.
  */
 export function sealAgentNotificationForDevice(
   notification: AgentNotification,
   deviceId: string,
-  options: { keys?: PushSealingKeys | null; pairingDir?: string } = {},
+  options: { keys?: PushSealingKeys | null; pairingDir?: string; pqPushSecret?: Uint8Array } = {},
 ): string | null {
   const keys = options.keys === undefined ? loadPushSealingKeys(options.pairingDir) : options.keys;
   if (!keys) return null;
   const phonePublicKey = findTrustedPhoneKeyForDevice(deviceId, options.pairingDir);
   if (!phonePublicKey) return null;
+  // The secret the pairing bridge kept from the latest post-quantum session
+  // with this phone (pairing-security/push-secrets.ts).
+  const pqPushSecret = options.pqPushSecret
+    ?? loadPushSecret(Buffer.from(phonePublicKey).toString("hex"), options.pairingDir ?? defaultPairingDir())
+    ?? undefined;
+  if (!pqPushSecret && !allowClassical("push")) {
+    noteUnsealedForDevice(deviceId);
+    return null;
+  }
 
   const seal = (record: AgentNotification) => sealPushContent({
     plaintext: JSON.stringify(sealedAgentNotification(record)),
     itemId: record.itemId,
     keys,
     phonePublicKey,
+    pqPushSecret,
   });
   const preview = agentNotificationPreview(notification);
   const { v, itemId, sender, project, host, level, createdAt, route } = notification;

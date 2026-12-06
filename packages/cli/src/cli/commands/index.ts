@@ -5,7 +5,8 @@ export type ScoutCommandHandler = (context: ScoutCommandContext, args: string[])
 
 export type ScoutCommandName =
     | "permission-hook"
-| "app"
+  | "desktop"
+  | "app"
   | "status"
   | "quarantine"
   | "lifecycle"
@@ -20,6 +21,7 @@ export type ScoutCommandName =
   | "reply"
   | "show"
   | "post"
+  | "track"
   | "desk"
   | "workspace"
   | "alias"
@@ -36,6 +38,7 @@ export type ScoutCommandName =
   | "decision"
   | "permissions"
   | "diff"
+  | "checkpoint"
   | "browser"
   | "computer"
   | "wm"
@@ -70,6 +73,7 @@ export type ScoutCommandName =
   | "observers"
   | "pair"
   | "ps"
+  | "prompt"
   | "providers"
   | "restart"
   | "role"
@@ -78,6 +82,7 @@ export type ScoutCommandName =
   | "where"
   | "locate"
   | "search"
+  | "scope"
   | "send"
   | "session"
   | "server"
@@ -86,6 +91,7 @@ export type ScoutCommandName =
   | "voice"
   | "statusline"
   | "tail"
+  | "traces"
   | "tell"
   | "tui"
   | "up"
@@ -103,6 +109,7 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
   switch (name) {
     case "integration":
       return (await import("./integration.ts")).runIntegrationCommand;
+    case "desktop":
     case "app":
       return (await import("./app.ts")).runAppCommand;
     case "quarantine":
@@ -129,6 +136,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./show.ts")).runShowCommand;
     case "post":
       return (await import("./post.ts")).runPostCommand;
+    case "track":
+      return (await import("./track.ts")).runTrackCommand;
     case "desk":
       return (await import("./desk.ts")).runDeskCommand;
     case "workspace":
@@ -159,6 +168,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./permissions.ts")).runPermissionsCommand;
     case "diff":
       return (await import("./diff.ts")).runDiffCommand;
+    case "checkpoint":
+      return (await import("./checkpoint.ts")).runCheckpointCommand;
     case "browser":
       return (await import("./browser.ts")).runBrowserCommand;
     case "computer":
@@ -218,6 +229,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./pair.ts")).runPairCommand;
     case "ps":
       return (await import("./ps.ts")).runPsCommand;
+    case "prompt":
+      return (await import("./prompt.ts")).runPromptCommand;
     case "providers":
       return (await import("./providers.ts")).runProvidersCommand;
     case "restart":
@@ -233,6 +246,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./locate.ts")).runLocateCommand;
     case "search":
       return (await import("./search.ts")).runSearchCommand;
+    case "scope":
+      return (await import("./scope.ts")).runScopeCommand;
     case "session":
       return (await import("./session.ts")).runSessionCommand;
     case "server":
@@ -251,6 +266,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./auth.ts")).runAuthCommand;
     case "tail":
       return (await import("./tail.ts")).runTailCommand;
+    case "traces":
+      return (await import("./traces.ts")).runTracesCommand;
     case "tui":
       return (await import("./tui.ts")).runTuiCommand;
     case "up":

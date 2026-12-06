@@ -9,7 +9,8 @@ import { Readable } from "node:stream";
 import type { ActorIdentity, FlightRecord, InvocationRequest, MessageRecord } from "@openscout/protocol";
 
 import { guestMessageId, handleBrokerGuestRoute, type BrokerGuestHttpDeps } from "./broker-guest-http-routes.js";
-import { GuestGrantStore, guestActorId, guestInvocationId } from "./guest-access.js";
+import { listPostQuantumRefusals, resetPostQuantumState } from "./post-quantum-policy.js";
+import { GUEST_GRANTS_SQLITE_SCHEMA, GuestGrantStore, guestActorId, guestInvocationId } from "./guest-access.js";
 import {
   applyMeshGateMode,
   evaluateMeshIngress,
@@ -21,8 +22,10 @@ import {
   peerRequestSigningPayload,
   sha256Hex,
   signPeerRequest,
+  signPeerRequestHybrid,
   type PeerRequestHeaders,
 } from "./mesh-peer-auth.js";
+import { enrolledPeerKeys, testNodeIdentity } from "./test-helpers/pq-node-identity.js";
 import { nodeKeyId, signNodePayload, verifyNodeSignature, type NodeIdentity } from "./node-identity.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike, RuntimeRequestTransportContext } from "./portable-types.js";
 
@@ -42,6 +45,8 @@ function headersOf(signed: Record<string, string>): PeerRequestHeaders {
     ts: signed[PEER_AUTH_HEADERS.ts],
     nonce: signed[PEER_AUTH_HEADERS.nonce],
     signature: signed[PEER_AUTH_HEADERS.signature],
+    pqSignature: signed["x-openscout-signature-pq"],
+    signatureAlgorithm: signed["x-openscout-signature-alg"],
   };
 }
 
@@ -129,24 +134,25 @@ describe("guest grant store", () => {
   });
 });
 
-function gateFixture() {
+function gateFixture(options: { classicalGuest?: boolean; grantPqKey?: boolean } = {}) {
   const node = identity();
   const destinationKeyId = nodeKeyId(node.publicKey);
-  const guest = identity();
-  const peer = identity();
+  const guest = testNodeIdentity({ classical: options.classicalGuest });
+  const peer = testNodeIdentity();
+  const grantPq = (options.grantPqKey ?? true) && guest.pqSigning ? { pqPublicKey: guest.pqSigning.publicKey } : {};
   const guestKeyId = nodeKeyId(guest.publicKey);
   const peerKeyId = nodeKeyId(peer.publicKey);
   let guestActive = true;
   const lookupGuest: GuestAuthLookup = (keyId) =>
-    keyId === guestKeyId && guestActive ? { publicKey: guest.publicKey, grantId: "gg_1" } : undefined;
+    keyId === guestKeyId && guestActive ? { publicKey: guest.publicKey, grantId: "gg_1", label: "assistant", ...grantPq } : undefined;
   const lookupPeer = (keyId: string) =>
-    keyId === peerKeyId ? { publicKey: peer.publicKey, tier: "control" as const } : undefined;
+    keyId === peerKeyId ? { ...enrolledPeerKeys(peer), tier: "control" as const } : undefined;
   const nonceClaim = new PeerNonceCache();
   const evaluate = (input: {
     signer: NodeIdentity; method: string; path: string; body?: string; transport?: "remote" | "loopback";
     destination?: string; ts?: number; nonce?: string;
   }) => {
-    const signed = signPeerRequest(input.signer, {
+    const signed = signPeerRequestHybrid(input.signer, {
       method: input.method, path: input.path, body: input.body ?? "",
       destinationKeyId: input.destination ?? destinationKeyId, ts: input.ts, nonce: input.nonce,
     });
@@ -168,6 +174,29 @@ function gateFixture() {
 }
 
 const quietLogger = { warn: () => undefined };
+
+describe("guest grant ML-DSA-65 key (Scout 0.7.2)", () => {
+  test("install stores the guest's ML-DSA-65 key, rejects a malformed one, and binds it to the request id", () => {
+    const grants = store();
+    const guest = testNodeIdentity();
+    const pq = guest.pqSigning!.publicKey;
+    const grant = grants.install({ requestId: "pq", clientPublicKey: guest.publicKey, clientPqPublicKey: pq, label: "a", allowedTargets: ["x"] }, NOW).grant;
+    expect(grant.pqPublicKey).toBe(pq);
+    expect(grants.activeByKeyId(grant.keyId, NOW)?.pqPublicKey).toBe(pq);
+    expect(() => grants.install({ requestId: "bad", clientPublicKey: testNodeIdentity().publicKey, clientPqPublicKey: "AAAA", label: "a", allowedTargets: ["x"] }, NOW)).toThrow(/ML-DSA-65/);
+    expect(() => grants.install({ requestId: "pq", clientPublicKey: guest.publicKey, clientPqPublicKey: testNodeIdentity().pqSigning!.publicKey, label: "a", allowedTargets: ["x"] }, NOW)).toThrow();
+  });
+
+  test("a guest_grants table from before 0.7.2 gains the column on first use", () => {
+    const db = new Database(":memory:");
+    db.exec(GUEST_GRANTS_SQLITE_SCHEMA.replace(",\n  pq_public_key TEXT", ""));
+    expect((db.query("PRAGMA table_info(guest_grants)").all() as Array<{ name: string }>).some((c) => c.name === "pq_public_key")).toBe(false);
+    const grants = new GuestGrantStore(db as never);
+    const guest = testNodeIdentity();
+    expect(grants.install({ requestId: "old", clientPublicKey: guest.publicKey, label: "a", allowedTargets: ["x"] }, NOW).grant.pqPublicKey).toBeNull();
+    expect((db.query("PRAGMA table_info(guest_grants)").all() as Array<{ name: string }>).some((c) => c.name === "pq_public_key")).toBe(true);
+  });
+});
 
 describe("guest ingress tier", () => {
   test("an active guest key is admitted to guest routes on remote and loopback transports", () => {
@@ -227,15 +256,45 @@ describe("guest ingress tier", () => {
 
   test("the signature covers the body", () => {
     const { guest } = gateFixture();
-    const signed = signPeerRequest(guest, { method: "POST", path: "/v1/guest/asks", body: "{\"task\":\"a\"}", destinationKeyId: "d".repeat(64) });
+    const signed = signPeerRequestHybrid(guest, { method: "POST", path: "/v1/guest/asks", body: "{\"task\":\"a\"}", destinationKeyId: "d".repeat(64) });
     const decision = evaluateMeshIngress({
       transport: "remote", method: "POST", pathname: "/v1/guest/asks", requestTarget: "/v1/guest/asks",
       headers: headersOf(signed), body: "{\"task\":\"b\"}", destinationKeyId: "d".repeat(64), bootedAt: 0,
       lookupPeer: () => undefined,
-      lookupGuest: () => ({ publicKey: guest.publicKey, grantId: "gg_1" }),
+      lookupGuest: () => ({ publicKey: guest.publicKey, grantId: "gg_1", pqPublicKey: guest.pqSigning!.publicKey }),
       nonceClaim: new PeerNonceCache(),
     });
     expect(decision).toMatchObject({ action: "deny", reason: "invalid signature" });
+  });
+
+  test("Scout 0.7.2: an Ed25519-only guest is refused with the upgrade path and recorded", () => {
+    resetPostQuantumState();
+    const { guest, evaluate } = gateFixture({ classicalGuest: true });
+    const decision = evaluate({ signer: guest, method: "GET", path: "/v1/guest/whoami" });
+    expect(decision).toMatchObject({ action: "deny", status: 401 });
+    expect(decision.action === "deny" && decision.reason).toStartWith("peer_not_post_quantum: guest assistant");
+    expect(decision.action === "deny" && decision.reason).toContain("scout-tailscale 0.4.0");
+    expect(listPostQuantumRefusals()).toMatchObject([{ channel: "mesh-signature", peer: "guest assistant", reason: "it signs requests with Ed25519 only" }]);
+    resetPostQuantumState();
+  });
+
+  test("a guest grant installed without an ML-DSA-65 key is refused", () => {
+    const { guest, evaluate } = gateFixture({ grantPqKey: false });
+    const decision = evaluate({ signer: guest, method: "GET", path: "/v1/guest/whoami" });
+    expect(decision.action === "deny" && decision.reason).toStartWith("peer_pq_key_unknown: ");
+    resetPostQuantumState();
+  });
+
+  test("the emergency switch admits an Ed25519-only guest", () => {
+    const previous = process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO;
+    process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO = "1";
+    try {
+      const { guest, evaluate } = gateFixture({ classicalGuest: true });
+      expect(evaluate({ signer: guest, method: "GET", path: "/v1/guest/whoami" }).action).toBe("allow");
+    } finally {
+      if (previous === undefined) delete process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO;
+      else process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO = previous;
+    }
   });
 });
 
@@ -507,7 +566,7 @@ describe("guest gate at the HTTP server edge", () => {
     const { createServer } = await import("node:http");
     const { createMeshIngressGate } = await import("./mesh-ingress-gate.js");
     const node = identity();
-    const guest = identity();
+    const guest = testNodeIdentity();
     const guestKeyId = nodeKeyId(guest.publicKey);
     const seen: Array<{ path: string; guest?: unknown }> = [];
     const gate = createMeshIngressGate({
@@ -515,7 +574,7 @@ describe("guest gate at the HTTP server edge", () => {
       destinationKeyId: nodeKeyId(node.publicKey),
       bootedAt: Date.now() - 60_000,
       lookupPeer: () => undefined,
-      lookupGuest: (keyId) => keyId === guestKeyId ? { publicKey: guest.publicKey, grantId: "gg_1" } : undefined,
+      lookupGuest: (keyId) => keyId === guestKeyId ? { publicKey: guest.publicKey, grantId: "gg_1", pqPublicKey: guest.pqSigning!.publicKey } : undefined,
       nonceClaim: new PeerNonceCache(),
       logger: quietLogger,
     });
@@ -529,7 +588,7 @@ describe("guest gate at the HTTP server edge", () => {
     const port = (server.address() as { port: number }).port;
     const send = async (method: string, path: string, body = "", signer?: NodeIdentity) => {
       const headers: Record<string, string> = { "content-type": "application/json" };
-      if (signer) Object.assign(headers, signPeerRequest(signer, { method, path, body, destinationKeyId: nodeKeyId(node.publicKey) }));
+      if (signer) Object.assign(headers, signPeerRequestHybrid(signer, { method, path, body, destinationKeyId: nodeKeyId(node.publicKey) }));
       return (await fetch(`http://127.0.0.1:${port}${path}`, { method, headers, body: method === "GET" ? undefined : body })).status;
     };
     try {

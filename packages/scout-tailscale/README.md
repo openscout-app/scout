@@ -19,7 +19,7 @@ request and message. Queued retries recheck grant validity before proceeding.
 
 ## Install
 
-Source release candidate: **0.3.2, not published by this change**. See
+Source release candidate: **0.4.0, not published by this change**. See
 [CHANGELOG.md](CHANGELOG.md) and the maintainer [release checklist](RELEASE.md).
 A version bump or local build is not evidence that a public release exists.
 No candidate download URL is asserted here. Obtain the reviewed wheel and
@@ -28,7 +28,7 @@ This client uses its own version, not the main Scout version. Do not
 install a similarly named PyPI/npm package or replace the full `scout` CLI.
 
 Requires macOS or Linux and Python 3.11+. The only runtime dependency is
-`cryptography>=42,<51`. Never use sudo pip or `--break-system-packages`.
+`cryptography>=48,<51`. Never use sudo pip or `--break-system-packages`.
 Check the release's exact requirements and artifact identity before installing.
 Checksums verify bytes, not the identity of an untrusted checksum publisher.
 
@@ -39,7 +39,7 @@ access. For a fresh installation from reviewed local files:
 
 ```sh
 shasum -a 256 -c SHA256SUMS &&
-uv tool install ./scout_tailscale-0.3.2-py3-none-any.whl &&
+uv tool install ./scout_tailscale-0.4.0-py3-none-any.whl &&
 scout-tailscale --version
 ```
 
@@ -48,7 +48,7 @@ If uv is unavailable, use a dedicated virtualenv:
 ```sh
 shasum -a 256 -c SHA256SUMS &&
 python3 -m venv "$HOME/.local/share/scout-tailscale" &&
-"$HOME/.local/share/scout-tailscale/bin/python" -m pip install --only-binary=:all: ./scout_tailscale-0.3.2-py3-none-any.whl &&
+"$HOME/.local/share/scout-tailscale/bin/python" -m pip install --only-binary=:all: ./scout_tailscale-0.4.0-py3-none-any.whl &&
 "$HOME/.local/share/scout-tailscale/bin/scout-tailscale" --version
 ```
 

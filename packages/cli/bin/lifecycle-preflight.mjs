@@ -79,7 +79,7 @@ export function parseScoutArgv(argv) {
       continue;
     }
 
-    if (command === null && (token === "--version" || token === "-v" || token === "version")) {
+    if (command === null && (token === "--version" || token === "-v" || token === "-V" || token === "version")) {
       versionRequested = true;
       continue;
     }
@@ -111,20 +111,46 @@ export function parseDrainTimeout(value) {
   return Number.isSafeInteger(duration) ? duration : null;
 }
 
+export const VERSION_HELP = [
+  "Usage: scout version [--json]",
+  "",
+  "Print the Scout CLI version and build identity.",
+  "Aliases: --version, -v, -V",
+  "",
+  "Options:",
+  "  --json  Print structured version metadata as JSON.",
+].join("\n");
+
+export function validateVersionArgs(input) {
+  const extra = [input.command, ...input.args].filter(Boolean);
+  if (extra.length > 0) {
+    throw new Error(`unexpected arguments for version: ${extra.join(" ")}`);
+  }
+}
+
 export function renderAppCommandHelp() {
   return [
-    "scout app — OpenScout application lifecycle",
+    "scout desktop — open, install, update, and run the Scout desktop app",
     "",
     "Usage:",
-    "  scout app status",
-    "  scout app stop",
-    "  scout app start",
-    "  scout app restart",
+    "  scout desktop [open]                    # open Scout Desktop (default; also `scout app`)",
+    "  scout desktop install [desktop|legacy]  # install a signed app from the release (default: desktop)",
+    "  scout desktop update                    # update the apps that are already installed",
+    "  scout desktop status",
+    "  scout desktop stop",
+    "  scout desktop start",
+    "  scout desktop restart",
+    "",
+    "  `scout update` updates the CLI and the runtime. The desktop apps",
+    "  are separate: `scout desktop install` and `scout desktop update` manage them.",
+    "  Scout Desktop is the default app. Scout.app (legacy) is installed only",
+    "  when asked for, and updated only when it is already installed.",
+    "  `scout desktop install --help` lists the install and update options.",
     "",
     "Options:",
-    "  --apps-only   Act only on the macOS app and its menu helper, leaving the",
-    "                launchd services alone — on start and restart as well as on",
-    "                stop. This is what a rebuild needs: the new bundle",
+    "  --apps-only   Act only on the macOS app (and its menu helper, when present),",
+    "                leaving the launchd services alone — on start and restart as",
+    "                well as on stop. This is what a rebuild needs: the new bundle",
     "                invalidates the processes running from it, but not the",
     "                services, and bouncing those disconnects every agent.",
     "  --now         Do not wait for in-flight work. Without it, stop and",
@@ -138,12 +164,18 @@ export function renderAppCommandHelp() {
     "  --json        Structured output.",
     "",
     "Aliases:",
+    "  scout app = scout desktop",
     "  stop = down = quit",
     "  start = up",
     "",
     "Ownership:",
     "  launchd        -> scoutd -> base/probes -> pairing/broker/edge -> web",
-    "  LaunchServices -> Scout  -> embedded ScoutMenu",
+    "  LaunchServices -> Scout Desktop (or legacy Scout -> embedded ScoutMenu)",
+    "",
+    "  open, start, and restart prefer installed Scout Desktop.app in",
+    "  /Applications or ~/Applications, falling back to Scout.app if needed.",
+    "  A copy in Downloads, the Trash, a temporary folder, an install backup,",
+    "  or a read-only disk image is never launched, nor one older than this CLI.",
     "",
     "Behavior:",
     "  Stop walks the tree leaf-first. The LaunchServices apps are signalled",
@@ -152,18 +184,35 @@ export function renderAppCommandHelp() {
     "  start a new one. Processes are matched by executable path, so a Scout from",
     "  another checkout is reported rather than killed.",
     "",
-    "  `scout up` / `scout down` manage local agents. This command manages the app.",
+    "  `scout up` / `scout down` manage local agents. This command manages the desktop app.",
     "",
     "Examples:",
-    "  scout app status",
-    "  scout app restart",
-    "  scout app restart --timeout 1h",
-    "  scout app restart --now",
-    "  scout app status --json",
+    "  scout app",
+    "  scout desktop",
+    "  scout desktop install",
+    "  scout desktop update --check",
+    "  scout desktop status",
+    "  scout desktop restart",
+    "  scout desktop restart --timeout 1h",
+    "  scout desktop restart --now",
+    "  scout desktop status --json",
   ].join("\n");
 }
 
+export const renderDesktopCommandHelp = renderAppCommandHelp;
+
+/** `scout app install|update` own their flags; only the verb is read here. */
+export const APP_INSTALL_ACTIONS = ["install", "update"];
+
 export function parseAppCommand(args) {
+  const verbIndex = args.findIndex((arg) => !arg.startsWith("-"));
+  if (verbIndex >= 0 && APP_INSTALL_ACTIONS.includes(args[verbIndex])) {
+    return {
+      action: args[verbIndex],
+      args: [...args.slice(0, verbIndex), ...args.slice(verbIndex + 1)],
+      json: args.includes("--json"),
+    };
+  }
   const json = args.includes("--json");
   const scope = args.includes("--apps-only") ? "apps" : "all";
   const now = args.includes("--now");
@@ -182,19 +231,21 @@ export function parseAppCommand(args) {
     }
     if (arg.startsWith("-")) {
       if (!["--json", "--apps-only", "--now"].includes(arg)) {
-        throw new Error(`unexpected argument for app: ${arg}`);
+        throw new Error(`unexpected argument for desktop: ${arg}`);
       }
     } else positional.push(arg);
   }
-  if (positional.length > 1) throw new Error(`unexpected arguments for app: ${positional.join(" ")}`);
+  if (positional.length > 1) throw new Error(`unexpected arguments for desktop: ${positional.join(" ")}`);
   const first = positional[0];
   const base = { scope, json, now, drainTimeoutMs };
 
   if (!first) {
-    return { action: "status", ...base };
+    return { action: "open", ...base };
   }
 
   switch (first) {
+    case "open":
+      return { action: "open", ...base };
     case "status":
       return { action: "status", ...base };
     case "stop":
@@ -207,7 +258,7 @@ export function parseAppCommand(args) {
     case "restart":
       return { action: "restart", ...base };
     default:
-      throw new Error(`unknown subcommand: ${first} (try: scout app)`);
+      throw new Error(`unknown subcommand: ${first} (try: scout desktop)`);
   }
 }
 
@@ -228,6 +279,7 @@ export const DOCTOR_HELP = [
     "Usage: scout doctor [--detail | --json] [--context-root <path>] [--fix [--yes]]",
     "", "Bun CLI:", "Default: concise checks as they finish, with a 6-second deadline per check.",
     "FAIL means observed impairment; ? means inconclusive, not confirmed failure.",
+    "Exit codes: 0 ready, 1 impaired, 2 inconclusive.",
     "--detail  Full core report, including project inventory and internal paths.",
     "--json    Core-only scout.doctor.core/v1 NDJSON stream; ends with phase complete.",
     "Detailed output retains the full-scan wait behavior. Private app readiness is not checked.",
@@ -292,34 +344,40 @@ export function parseSetupCommandOptions(args, defaultCurrentDirectory) {
 }
 
 export const INSTALL_HELP = [
-  "scout install — download and install the Scout macOS app",
+  "scout desktop install — install or update the signed Scout desktop apps",
   "",
   "Usage:",
-  "  scout install                 # install or update to the latest signed release",
-  "  scout install --check         # report installed vs latest, install nothing",
-  "  scout install --version <tag> # install a specific release (e.g. v0.2.70)",
-  "  scout install --force         # reinstall even if already up to date",
-  "  scout install --no-restart    # do not relaunch Scout after installing",
-  "  scout install --all           # bring the CLI, runtime, app and web app to the release",
-  "  scout install --all --force   # also reinstall current parts and move held ones onto it",
+  "  scout desktop install                 # install or update Scout Desktop to the latest release",
+  "  scout desktop install legacy          # install or update Scout.app (the legacy Swift app)",
+  "  scout desktop install --check         # report installed vs latest, install nothing",
+  "  scout desktop install --version <tag> # install a specific release (e.g. 0.7.1 or v0.7.1)",
+  "  scout desktop install --force         # reinstall even if already up to date",
+  "  scout desktop install --no-restart    # do not relaunch the app after installing",
+  "  scout desktop install legacy --candidate <receipt.json> --dmg <file> # explicit local signed candidate",
+  "  scout desktop update [--check]        # update only the apps that are already installed",
   "  Aliases: -f = --force; --tag <tag> = --version <tag>",
-  "  scout install --candidate <receipt.json> --dmg <file> # explicit local signed candidate",
+  "",
+  "  `scout install` and `scout app install` are aliases of `scout desktop install`.",
+  "  `scout install --all` brings the CLI, runtime, app and web app to the release.",
+  "  `scout install --all --force` also reinstalls current parts and moves held ones onto it.",
   "",
   "Behavior:",
-  "  Downloads the signed + notarized OpenScout.dmg from the GitHub release,",
-  "  verifies the published byte size and sha256 digest when GitHub provides one,",
-  "  then codesign and Gatekeeper-assess the DMG before mounting. Scout.app",
-  "  must match the pinned bundle id and Team ID, pass codesign --deep --strict,",
-  "  and pass Gatekeeper execute after staging. A running copy of the installed",
-  "  app and any stale ScoutMenu helpers from other checkouts are stopped first;",
-  "  replacement is staged and rolled back on failure.",
-  "  Quarantine attributes are not cleared.",
+  "  Downloads the signed + notarized DMG from the GitHub release",
+  "  (Scout-Desktop-<version>-arm64.dmg for Scout Desktop, OpenScout.dmg for",
+  "  Scout.app), verifies the published byte size and sha256 digest when GitHub",
+  "  provides one, then codesign and Gatekeeper-assess the DMG before mounting.",
+  "  The app must match its pinned bundle id and Team ID, pass codesign --deep",
+  "  --strict, and pass Gatekeeper execute after staging. A running copy of the",
+  "  installed app (and, for Scout.app, stale ScoutMenu helpers from other",
+  "  checkouts) is stopped first; replacement is staged and rolled back on",
+  "  failure. Quarantine attributes are not cleared.",
   "",
-  "  The app connects to the local service from @openscout/scout.",
-  "  Install with `bun add -g @openscout/scout`, or install everything with --all.",
+  "  The apps connect to the local service from @openscout/scout. Install it",
+  "  with `bun add -g @openscout/scout`; update it and the service with",
+  "  `scout update`.",
   "",
   "  --all installs, in order: the @openscout/scout package with bun, then the",
-  "  runtime service from that package, then Scout.app, then the full web app",
+  "  runtime service from that package, then the app, then the full web app",
   "  when one is installed. Each step after the package runs from the new",
   "  package. The service keeps its network and mesh settings. Restarting it",
   "  interrupts agent turns in flight.",
@@ -349,11 +407,16 @@ export function preflightLifecycle(argv, currentDirectory = process.cwd(), { run
   // Installation help is also available before Bun or a runtime bundle exists.
   // Actual install parsing and execution stay with the install command handler.
   if (command === "install" && (input.helpRequested || args.some(arg => ["help", "--help", "-h"].includes(arg)))) return INSTALL_HELP;
-  if (!["setup", "up", "app"].includes(command)) return null;
-  if (input.helpRequested || args.includes("--help") || args.includes("-h") || (command === "app" && args.includes("help"))) {
-    return command === "app" ? renderAppCommandHelp() : command === "up" ? UP_HELP : SETUP_HELP;
+  if (!["setup", "up", "desktop", "app"].includes(command)) return null;
+  const isDesktop = command === "desktop" || command === "app";
+  const appInstallVerb = isDesktop && APP_INSTALL_ACTIONS.includes(args.find((arg) => !arg.startsWith("-")));
+  if (appInstallVerb && (input.helpRequested || args.some(arg => ["help", "--help", "-h"].includes(arg)))) return INSTALL_HELP;
+  if (input.helpRequested || args.includes("--help") || args.includes("-h") || (isDesktop && args.includes("help"))) {
+    return isDesktop ? renderAppCommandHelp() : command === "up" ? UP_HELP : SETUP_HELP;
   }
-  if (command === "app") parseAppCommand(args);
+  // Install and update flags are validated by their handler.
+  if (appInstallVerb) return null;
+  if (isDesktop) parseAppCommand(args);
   else if (command === "up") parseUpCommandOptions(args);
   else parseSetupCommandOptions(args, currentDirectory);
   return null;

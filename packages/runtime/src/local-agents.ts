@@ -3011,7 +3011,10 @@ export function codexHomeForEndpoint(endpoint: AgentEndpoint): string {
     ? "background"
     : "foreground";
   if (placement === "background") {
-    return join(resolveOpenScoutSupportPaths().runtimeDirectory, "codex-background-home");
+    const runtimeDir = resolveOpenScoutSupportPaths().runtimeDirectory;
+    const noIndexHome = join(runtimeDir, "codex-background-home.noindex");
+    if (existsSync(noIndexHome)) return noIndexHome;
+    return join(runtimeDir, "codex-background-home");
   }
 
   return operatorCodexHome();

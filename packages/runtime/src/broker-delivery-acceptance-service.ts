@@ -1,5 +1,6 @@
 import { skillBrief } from "./skills.js";
 import { manualReviewDeliveryGuard } from "./manual-review-dispatch.js";
+import { workRetryFreshCardlessCompletion } from "./broker-work-retry.js";
 import { sessionSenderMetadata } from "./broker-session-sender-profile.js";
 import { isOperatorDeliveryTarget } from "./broker-conversation-helpers.js";
 import { decodeAttachment, imageMimes, postWithAttachmentsSchema, validateAttachmentBytes } from "./attachment-contract.js";
@@ -239,6 +240,19 @@ function throwIfAborted(signal?: AbortSignal): void {
   }
 }
 
+function isExplicitCompletionEndpointSupported(
+  endpoint: AgentEndpoint | null | undefined,
+  localNodeId: string,
+): endpoint is AgentEndpoint {
+  return Boolean(
+    endpoint
+    && endpoint.nodeId === localNodeId
+    && endpoint.metadata?.externalSession !== true
+    && !isExternalSessionEndpoint(endpoint)
+    && !["http", "mcp_poll", "pairing_bridge", "devin_cloud_cli"].includes(endpoint.transport),
+  );
+}
+
 function normalizeDeliveryAttachments(
   attachments: ScoutDeliverRequest["attachments"],
   createId: (prefix: string) => string,
@@ -441,6 +455,7 @@ export class BrokerDeliveryAcceptanceService {
     options: { signal?: AbortSignal } = {},
   ): Promise<ScoutDeliverResponse> {
     const reviewGuard = (payload as ScoutDeliverRequest & { [manualReviewDeliveryGuard]?: () => void })[manualReviewDeliveryGuard];
+    const allowFreshCardlessCompletion = (payload as ScoutDeliverRequest & { [workRetryFreshCardlessCompletion]?: boolean })[workRetryFreshCardlessCompletion] === true;
     try { reviewGuard?.(); }
     catch (error) {
       // The reservation exists but this command has not performed any effects.
@@ -502,29 +517,57 @@ export class BrokerDeliveryAcceptanceService {
     }
     const initialSnapshot = this.options.runtimeSnapshot();
     let completionEndpointId: string | undefined;
+    let deferFreshCardlessCompletion = false;
     if (payload.completion || payload.relation) {
-      // Before resolution can wake/start any session. The first version accepts
+      // Before resolution can wake/start any session. Public callers may target
       // only exact known local identities, never aliases, fresh projects or mesh.
+      // Internal failed-work retry may provision and pin a fresh local cardless
+      // endpoint before admitting its preserved explicit completion contract.
       const target = payload.target;
-      const agentId = target?.kind === "agent_id" ? target.agentId : payload.targetAgentId;
-      const sessionId = target?.kind === "session_id" ? target.sessionId : payload.targetSessionId;
-      const sessionSelector = target?.kind === "session_id" && target.host ? `${sessionId}@${target.host}` : sessionId;
-      const matches = sessionSelector ? Object.values(initialSnapshot.endpoints).filter(item =>
-        endpointMatchesTargetSessionAddress(initialSnapshot, item, sessionSelector) && (!agentId || item.agentId === agentId)) : [];
-      const endpoint = sessionId ? matches.length === 1 ? matches[0] : undefined
-        : agentId ? this.options.homeEndpointForAgent(initialSnapshot, agentId) : null;
-      if (payload.intent !== "consult" || !payload.requestId?.trim() || requesterNodeId !== this.options.nodeId
-        || payload.channel || payload.sessionDelivery || payload.execution?.session === "fork"
-        || payload.execution?.harness || payload.execution?.model || payload.execution?.reasoningEffort
-        || payload.execution?.placement || payload.projectAgent
-        || payload.execution?.forkFromSessionId || payload.execution?.forkFromStateId
-        || (payload.completion && payload.completion.mode !== "explicit") || (target && target.kind !== "agent_id" && target.kind !== "session_id")
-        || (target?.kind === "session_id" && target.forkIfLive)
-        || !endpoint || endpoint.nodeId !== this.options.nodeId || isExternalSessionEndpoint(endpoint)
-        || ["http", "mcp_poll", "pairing_bridge", "devin_cloud_cli"].includes(endpoint.transport)) {
-        throw new Error("completion_route_unsupported: use a stable requestId and an exact existing local agent id or session");
+      const canProvisionFreshRetryEndpoint = allowFreshCardlessCompletion
+        && payload.completion?.mode === "explicit"
+        && !payload.relation
+        && payload.intent === "consult"
+        && Boolean(payload.requestId?.trim())
+        && requesterNodeId === this.options.nodeId
+        && !payload.channel
+        && !payload.sessionDelivery
+        && !payload.projectAgent
+        && target?.kind === "project_path"
+        && Boolean(target.projectPath?.trim())
+        && !target.host?.trim()
+        && !payload.targetAgentId?.trim()
+        && !payload.targetLabel?.trim()
+        && !payload.targetSessionId?.trim()
+        && (payload.execution?.session ?? "new") === "new"
+        && !payload.execution?.targetSessionId?.trim()
+        && !payload.execution?.forkFromSessionId
+        && !payload.execution?.forkFromStateId
+        && !this.options.metadataStringValue(payload.invocationMetadata, "targetSessionId")
+        && !this.options.metadataStringValue(payload.messageMetadata, "targetSessionId")
+        && Boolean(this.options.createCardlessProjectSession);
+      if (canProvisionFreshRetryEndpoint) {
+        deferFreshCardlessCompletion = true;
+      } else {
+        const agentId = target?.kind === "agent_id" ? target.agentId : payload.targetAgentId;
+        const sessionId = target?.kind === "session_id" ? target.sessionId : payload.targetSessionId;
+        const sessionSelector = target?.kind === "session_id" && target.host ? `${sessionId}@${target.host}` : sessionId;
+        const matches = sessionSelector ? Object.values(initialSnapshot.endpoints).filter(item =>
+          endpointMatchesTargetSessionAddress(initialSnapshot, item, sessionSelector) && (!agentId || item.agentId === agentId)) : [];
+        const endpoint = sessionId ? matches.length === 1 ? matches[0] : undefined
+          : agentId ? this.options.homeEndpointForAgent(initialSnapshot, agentId) : null;
+        if (payload.intent !== "consult" || !payload.requestId?.trim() || requesterNodeId !== this.options.nodeId
+          || payload.channel || payload.sessionDelivery || payload.execution?.session === "fork"
+          || payload.execution?.harness || payload.execution?.model || payload.execution?.reasoningEffort
+          || payload.execution?.placement || payload.projectAgent
+          || payload.execution?.forkFromSessionId || payload.execution?.forkFromStateId
+          || (payload.completion && payload.completion.mode !== "explicit") || (target && target.kind !== "agent_id" && target.kind !== "session_id")
+          || (target?.kind === "session_id" && target.forkIfLive)
+          || !isExplicitCompletionEndpointSupported(endpoint, this.options.nodeId)) {
+          throw new Error("completion_route_unsupported: use a stable requestId and an exact existing local agent id or session");
+        }
+        completionEndpointId = endpoint.id;
       }
-      completionEndpointId = endpoint.id;
     }
     const clientMessageId = this.options.metadataStringValue(
       payload.messageMetadata,
@@ -1097,6 +1140,9 @@ export class BrokerDeliveryAcceptanceService {
     if (reviewGuard && !shouldCreateCardlessProjectSession) {
       throw new RetryablePreEffectFailure("A Board review requires a fresh local native session.");
     }
+    if (deferFreshCardlessCompletion && !shouldCreateCardlessProjectSession) {
+      throw new Error("completion_route_unsupported: use a stable requestId and an exact existing local agent id or session");
+    }
     if (projectHost && !shouldCreateCardlessProjectSession) {
       throw new Error(
         `--on ${projectHost} starts a fresh session in ${projectPath}; it cannot continue or target an existing session or agent. `
@@ -1109,7 +1155,7 @@ export class BrokerDeliveryAcceptanceService {
           projectPath: projectPath!,
           // Explicitly name this node to prevent the project resolver from
           // falling back to a mesh peer if the local directory disappears.
-          ...(reviewGuard || (skillSelector && !projectHost) ? { host: this.options.nodeId } : projectHost ? { host: projectHost } : {}),
+          ...(reviewGuard || deferFreshCardlessCompletion || (skillSelector && !projectHost) ? { host: this.options.nodeId } : projectHost ? { host: projectHost } : {}),
           execution,
           projectAgent: payload.projectAgent,
           ...(askWorkspaceFromPayload(payload) === "new_worktree" ? { workspace: "new_worktree" as const } : {}),
@@ -1180,6 +1226,12 @@ export class BrokerDeliveryAcceptanceService {
         };
     if (reviewGuard && (!target.endpoint || target.endpoint.nodeId !== this.options.nodeId || isExternalSessionEndpoint(target.endpoint))) {
       throw new Error("A Board review requires a local native session that can read its pinned source file.");
+    }
+    if (deferFreshCardlessCompletion) {
+      if (!isExplicitCompletionEndpointSupported(target.endpoint, this.options.nodeId)) {
+        throw new Error("completion_route_unsupported: use a stable requestId and an exact existing local agent id or session");
+      }
+      completionEndpointId = target.endpoint.id;
     }
     if (payload.task) {
       const snapshot = this.options.runtimeSnapshot();

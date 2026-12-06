@@ -209,6 +209,7 @@ describe("parseAskCommandOptions", () => {
       [["--session", "reuse", "--harness", "codex", "review", "this"], "/tmp/workspace", "invalid session: reuse"],
       [["--to", "hudson", "--project", "../talkie", "review"], "/tmp/workspace", "exactly one routing mode"],
       [["--to", "hudson", "--prompt-file", "handoff.md", "review", "this"], "/tmp/workspace", "provide either an inline question or --prompt-file/--body-file"],
+      [["--to", "hudson", "--reply-mode", "inline", "--timeout", "91", "review", "this"], "/tmp/workspace", "invalid timeout: 91 (must be between 1 and 90 seconds)"],
       [["--completion", "automatic", "hi"], "/tmp", "must be explicit"],
       [["--join-to", "one", "--continue-for", "two", "hi"], "/tmp", "mutually exclusive"],
       [["--join-to=", "hi"], "/tmp", /./],

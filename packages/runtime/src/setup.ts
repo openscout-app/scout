@@ -2142,7 +2142,7 @@ type ScoutSkillInstallTarget = {
   target: string;
 };
 
-function scoutSkillInstallTargets(skillId: string = "scout", home: string = homedir()): ScoutSkillInstallTarget[] {
+function scoutSkillInstallTargets(skillId: string = "scout", home: string = process.env.HOME?.trim() || homedir()): ScoutSkillInstallTarget[] {
   return [
     {
       id: "claude",
@@ -2173,10 +2173,16 @@ function scoutSkillInstallTargets(skillId: string = "scout", home: string = home
       id: "opencode",
       target: join(home, ".config", "opencode", "skills", skillId, SCOUT_SKILL_FILE_NAME),
     },
+    // Cursor host skill root.
+    {
+      id: "cursor",
+      target: join(home, ".cursor", "skills", skillId, SCOUT_SKILL_FILE_NAME),
+    },
   ];
 }
 
 function resolveScoutSkillSourcePath(skillId: string = "scout"): string | null {
+  const home = process.env.HOME?.trim() || homedir();
   const candidates = [
     // Bundled inside published @openscout/scout (packages/cli/dist/../skills/<id>/SKILL.md)
     resolve(SETUP_MODULE_DIRECTORY, "..", "skills", skillId, SCOUT_SKILL_FILE_NAME),
@@ -2186,6 +2192,7 @@ function resolveScoutSkillSourcePath(skillId: string = "scout"): string | null {
     join(SCOUT_SKILL_REPO_ROOT, "packages", "cli", "skills", skillId, SCOUT_SKILL_FILE_NAME),
     // Legacy docs path fallback
     join(SCOUT_SKILL_REPO_ROOT, "docs", "skills", skillId, SCOUT_SKILL_FILE_NAME),
+    join(home, ".agents", "skills", skillId, SCOUT_SKILL_FILE_NAME),
   ];
   for (const path of candidates) {
     if (existsSync(path)) return path;

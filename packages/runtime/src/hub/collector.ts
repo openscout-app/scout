@@ -10,6 +10,7 @@ import { join } from "node:path";
 
 import { applyChunkToMirror, mirrorPathForHeader } from "./mirror.js";
 import { openHubChunk, type HubChunkHeader, type HubKeyPair } from "./seal.js";
+import { PeerNotPostQuantumError, recordPostQuantumRefusal } from "../post-quantum-policy.js";
 import { loadHubConfig, loadHubIdentity, resolveHubClaudeMirrorRoot, resolveHubHome } from "./state.js";
 
 export type HubInboxItem = { key: string; size: number; uploaded: string };
@@ -188,6 +189,8 @@ export class HubCollectorService {
           opened.push({ key: item.key, uploaded: item.uploaded, header, data, target: target.path });
         } catch (error) {
           // Not sealed to this runtime, or not a chunk we accept. It can never apply.
+          // A classical (v1) chunk is recorded so status names the upgrade.
+          if (error instanceof PeerNotPostQuantumError) recordPostQuantumRefusal(error);
           summary.rejected += 1;
           summary.notes.push(`${item.key}: ${error instanceof Error ? error.message : String(error)}`);
           await client.delete(item.key);

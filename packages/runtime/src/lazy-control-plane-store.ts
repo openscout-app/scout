@@ -13,6 +13,7 @@ type SharedStoreSurface = Pick<
   | "knownTrustedPeerKey"
   | "listTrustedPeers"
   | "upsertTrustedPeer"
+  | "learnTrustedPeerPqSigningKey"
   | "revokeTrustedPeer"
   | "claimPeerNonce"
   | "listMachines"
@@ -26,7 +27,7 @@ type SharedStoreSurface = Pick<
   | "actorCreatedAtById"
   | "memberConversationIds"
   | "close"
->;
+> & Partial<Pick<SQLiteControlPlaneStore, "reclaimFreelist" | "storageStats">>;
 
 /**
  * Owns the broker's one lazily-opened control-plane store.
@@ -57,6 +58,13 @@ export class LazyControlPlaneStore<TStore extends SharedStoreSurface = SQLiteCon
     return this.current;
   }
 
+  reclaimFreelistIfOpen(options?: { maxPages?: number; checkpointWal?: boolean }): ReturnType<SQLiteControlPlaneStore["reclaimFreelist"]> | null {
+    if (this.permanentlyClosed || !this.current || this.current.isClosed || !this.current.reclaimFreelist) {
+      return null;
+    }
+    return this.current.reclaimFreelist(options);
+  }
+
   knownTrustedPeerKey(keyId: string): boolean { return this.get().knownTrustedPeerKey(keyId); }
 
   trustedPeer(...args: Parameters<SQLiteControlPlaneStore["trustedPeer"]>): ReturnType<SQLiteControlPlaneStore["trustedPeer"]> {
@@ -65,6 +73,10 @@ export class LazyControlPlaneStore<TStore extends SharedStoreSurface = SQLiteCon
 
   listTrustedPeers(...args: Parameters<SQLiteControlPlaneStore["listTrustedPeers"]>): ReturnType<SQLiteControlPlaneStore["listTrustedPeers"]> {
     return this.get().listTrustedPeers(...args);
+  }
+
+  learnTrustedPeerPqSigningKey(...args: Parameters<SQLiteControlPlaneStore["learnTrustedPeerPqSigningKey"]>): ReturnType<SQLiteControlPlaneStore["learnTrustedPeerPqSigningKey"]> {
+    return this.get().learnTrustedPeerPqSigningKey(...args);
   }
 
   upsertTrustedPeer(...args: Parameters<SQLiteControlPlaneStore["upsertTrustedPeer"]>): ReturnType<SQLiteControlPlaneStore["upsertTrustedPeer"]> {

@@ -562,7 +562,7 @@ export async function runComputerVerify(
               durationMs: now() - stepStart,
             });
           } else {
-            const inspected = await client.inspect({ ...ref, target: { bundleId } }).catch(() => ({ ok: false, data: undefined, error: undefined }));
+            const inspected = await client.inspect({ ...ref, bundleId }).catch(() => ({ ok: false, data: undefined, error: undefined }));
             if (!inspected.ok) {
               throw new Error(ocr.error ?? inspected.error ?? "OCR and inspect failed");
             }

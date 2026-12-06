@@ -70,25 +70,101 @@ Legacy machine trust (docs/proposals/mesh-trust-cone.md):
   scout mesh trust        install-grant (machine-local SSH half)
 `;
 
+const HELP_FLAGS = new Set(["--help", "-h"]);
+
+const MESH_SUBCOMMAND_HELP: Record<string, string> = {
+  status: `scout mesh status — Show mesh status
+
+Usage:
+  scout mesh [status] [--all] [--json]
+
+Options:
+  --all   Include dormant hosts unseen for 7 days
+  --json  Emit structured JSON output
+`,
+  doctor: `scout mesh doctor — Full mesh diagnostics
+
+Usage:
+  scout mesh doctor [--all] [--json]
+
+Options:
+  --all   Include dormant hosts unseen for 7 days
+  --json  Emit structured JSON output
+`,
+  nodes: `scout mesh nodes — List known mesh nodes
+
+Usage:
+  scout mesh nodes [--all] [--json]
+
+Options:
+  --all   Include dormant hosts unseen for 7 days
+  --json  Emit structured JSON output
+`,
+  discover: `scout mesh discover — Probe for remote mesh nodes
+
+Usage:
+  scout mesh discover [--json]
+`,
+  ping: `scout mesh ping — Ping a specific node by ID, name, or URL
+
+Usage:
+  scout mesh ping <node-id|name|url> [--json]
+`,
+  join: `scout mesh join — Announce this broker on the mesh, discover peers, and sync agents
+
+Usage:
+  scout mesh join [--json]
+
+Notes:
+  Changes advertise scope to mesh, wakes Tailscale if stopped on macOS,
+  runs peer discovery, and syncs remote agents.
+`,
+  leave: `scout mesh leave — Withdraw mesh announcement and return to local-only mode
+
+Usage:
+  scout mesh leave [--json]
+`,
+  announce: `scout mesh announce — Alias for \`scout mesh join\`
+
+Usage:
+  scout mesh announce [--json]
+`,
+  bind: `scout mesh bind — Switch mesh presence between mesh and local-only
+
+Usage:
+  scout mesh bind <mesh|local> [--json]
+`,
+};
+
+function hasHelpFlag(args: string[]): boolean {
+  return args.some((arg) => HELP_FLAGS.has(arg));
+}
+
 export async function runMeshCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
   const subcommand = args[0] ?? "";
+  const rest = args.slice(1);
+
+  if (subcommand in MESH_SUBCOMMAND_HELP && hasHelpFlag(rest)) {
+    context.output.writeText(MESH_SUBCOMMAND_HELP[subcommand]!);
+    return;
+  }
 
   switch (subcommand) {
     case "":
     case "status": {
-      const report = await loadMeshStatus({ all: args.includes("--all") });
+      const report = await loadMeshStatus({ all: rest.includes("--all") });
       context.output.writeValue(report, renderMeshStatus);
       return;
     }
 
     case "doctor": {
-      const report = await loadMeshDoctorReport({ all: args.includes("--all") });
+      const report = await loadMeshDoctorReport({ all: rest.includes("--all") });
       context.output.writeValue(report, renderMeshDoctor);
       return;
     }
 
     case "nodes": {
-      const result = await loadMeshNodes({ all: args.includes("--all") });
+      const result = await loadMeshNodes({ all: rest.includes("--all") });
       context.output.writeValue(result, renderMeshNodes);
       return;
     }
@@ -100,7 +176,7 @@ export async function runMeshCommand(context: ScoutCommandContext, args: string[
     }
 
     case "ping": {
-      const target = args[1]?.trim();
+      const target = rest[0]?.trim();
       if (!target) {
         context.stderr("Usage: scout mesh ping <node-id|name|url>");
         return;
@@ -129,7 +205,7 @@ export async function runMeshCommand(context: ScoutCommandContext, args: string[
     }
 
     case "bind": {
-      const scope = args[1]?.trim().toLowerCase();
+      const scope = rest[0]?.trim().toLowerCase();
       if (scope === "mesh") {
         const report = await runMeshJoin();
         context.output.writeValue(report, renderMeshJoin);
@@ -146,51 +222,60 @@ export async function runMeshCommand(context: ScoutCommandContext, args: string[
 
     case "bridge": {
       const { runMeshBridgeCommand } = await import("./mesh-bridge.ts");
-      await runMeshBridgeCommand(context, args.slice(1));
+      await runMeshBridgeCommand(context, rest);
       return;
     }
 
     case "access": {
       const { runMeshAccessCommand } = await import("./mesh-access.ts");
-      await runMeshAccessCommand(context, args.slice(1));
+      await runMeshAccessCommand(context, rest);
       return;
     }
 
     case "approvals": {
       const { runMeshApprovalsCommand } = await import("./mesh-approvals.ts");
-      await runMeshApprovalsCommand(context, args.slice(1));
+      await runMeshApprovalsCommand(context, rest);
       return;
     }
 
     case "guests":
-      await runMeshGuestsCommand(context, args.slice(1), { brokerUrl: resolveScoutBrokerUrl() });
+      await runMeshGuestsCommand(context, rest, { brokerUrl: resolveScoutBrokerUrl() });
       return;
 
     case "peers":
-      await runMeshPeersCommand(context, args.slice(1));
+      await runMeshPeersCommand(context, rest);
       return;
 
     case "grant":
-      await runMeshGrantCommand(context, args.slice(1));
+      await runMeshGrantCommand(context, rest);
       return;
 
     case "revoke":
-      await runMeshRevokeCommand(context, args.slice(1));
+      await runMeshRevokeCommand(context, rest);
       return;
 
     case "card":
-      await runMeshCardCommand(context, args.slice(1));
+      await runMeshCardCommand(context, rest);
       return;
 
     case "enroll":
-      await runMeshEnrollCommand(context, args.slice(1));
+      await runMeshEnrollCommand(context, rest);
       return;
 
     case "trust":
-      await runMeshTrustCommand(context, args.slice(1));
+      await runMeshTrustCommand(context, rest);
       return;
 
-    case "help":
+    case "help": {
+      const topic = rest[0]?.trim().toLowerCase();
+      if (topic && topic in MESH_SUBCOMMAND_HELP) {
+        context.output.writeText(MESH_SUBCOMMAND_HELP[topic]!);
+        return;
+      }
+      context.output.writeText(MESH_HELP);
+      return;
+    }
+
     case "--help":
     case "-h": {
       context.output.writeText(MESH_HELP);

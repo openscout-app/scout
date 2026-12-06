@@ -38,7 +38,7 @@ function createFakeClient(opts: {
   const calls: Array<{ method: string; args: unknown }> = [];
   let statusPolls = 0;
 
-  const client: ScoutComputerClient = {
+  const client = ({
     async status() {
       calls.push({ method: "status", args: {} });
       return {
@@ -92,14 +92,14 @@ function createFakeClient(opts: {
         source: "scout-computer",
         ok: true,
         action: "layer_open",
-        leaseId: args.leaseId,
-        data: { screenId: "screen-42", pip: args.pip ? "on" : "off" },
+        leaseId: args?.leaseId,
+        data: { screenId: "screen-42", pip: args?.pip ? "on" : "off" },
         at: 1000,
       };
     },
     async layerClose(args) {
       calls.push({ method: "layerClose", args });
-      return { source: "scout-computer", ok: true, action: "layer_close", leaseId: args.leaseId, at: 1000 };
+      return { source: "scout-computer", ok: true, action: "layer_close", leaseId: args?.leaseId, at: 1000 };
     },
     async layerSnapshot(args) {
       calls.push({ method: "layerSnapshot", args });
@@ -107,7 +107,7 @@ function createFakeClient(opts: {
         source: "scout-computer",
         ok: true,
         action: "layer_snapshot",
-        leaseId: args.leaseId,
+        leaseId: args?.leaseId,
         outputPath: opts.snapshotSourceFile,
         at: 1000,
       };
@@ -135,7 +135,7 @@ function createFakeClient(opts: {
       }
       return { source: "scout-computer", ok: true, action: args.kind, leaseId: args.leaseId, at: 1000 };
     },
-  } as unknown as ScoutComputerClient;
+  } satisfies Partial<ScoutComputerClient>) as unknown as ScoutComputerClient;
 
   return { client, calls };
 }

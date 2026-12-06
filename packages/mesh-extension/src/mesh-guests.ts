@@ -14,6 +14,8 @@ export const MESH_GUESTS_HELP = `scout mesh guests — direct guest grants (not 
   scout mesh guests revoke --request-id <id> [--json]
 
 Grant also accepts --public-key <base64-Ed25519-SPKI> instead of a positional key.
+Grant takes --pq-public-key <base64-ML-DSA-65> too: Scout 0.7.2 refuses guest
+requests that are not signed with the guest's ML-DSA-65 key.
 Repeat --agent for each exact agent ID. Expiry is required; the runtime caps it
 at 30 days. Reuse --request-id after a lost response; retries never extend expiry.
 Grant --json prints a bootstrap file accepted by scout-tailscale connect.
@@ -46,7 +48,7 @@ export function parseMeshGuestsArgs(args: string[], now = Date.now()): GuestComm
   const flags = new Map<string, string[]>();
   const positional: string[] = [];
   const allowed = kind === "grant"
-    ? ["--public-key", "--label", "--agent", "--expires-at", "--request-id"]
+    ? ["--public-key", "--pq-public-key", "--label", "--agent", "--expires-at", "--request-id"]
     : kind === "revoke" ? ["--request-id"] : [];
   for (let index = 0; index < rest.length; index++) {
     const token = rest[index]!;
@@ -69,7 +71,8 @@ export function parseMeshGuestsArgs(args: string[], now = Date.now()): GuestComm
     if (positional.length > (flags.has("--public-key") ? 0 : 1)) throw new ScoutCliError("provide one public key, not both positional and --public-key");
     if (!clientPublicKey || !label || !allowedTargets.length || !expiry) throw new ScoutCliError("grant requires a public key, --label, at least one --agent, and --expires-at");
     if (!Number.isFinite(expiresAt) || expiresAt <= now) throw new ScoutCliError("--expires-at must be a future ISO-8601 timestamp or epoch millisecond time");
-    return { kind, body: { clientPublicKey, label, allowedTargets, expiresAt, requestId: flags.get("--request-id")?.[0] ?? randomUUID() } };
+    const clientPqPublicKey = flags.get("--pq-public-key")?.[0];
+    return { kind, body: { clientPublicKey, ...(clientPqPublicKey ? { clientPqPublicKey } : {}), label, allowedTargets, expiresAt, requestId: flags.get("--request-id")?.[0] ?? randomUUID() } };
   }
   if (kind === "revoke") {
     const requestId = flags.get("--request-id")?.[0];

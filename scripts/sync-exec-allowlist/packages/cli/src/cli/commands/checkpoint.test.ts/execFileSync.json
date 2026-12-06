@@ -1,0 +1,7 @@
+{
+  "path": "packages/cli/src/cli/commands/checkpoint.test.ts",
+  "symbol": "execFileSync",
+  "category": "test",
+  "reason": "runs git in a temp repository to build the commits and trees that the checkpoint tests read",
+  "owner": "tests"
+}

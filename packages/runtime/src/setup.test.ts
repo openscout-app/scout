@@ -299,6 +299,12 @@ describe("setup inventory", () => {
         || entry.targetPath?.includes("/.config/opencode/skills/scout/")
       ),
     ).toBe(true);
+    expect(
+      skillInstalls.some((entry) =>
+        entry.metadata?.installTarget === "cursor"
+        || entry.targetPath?.includes("/.cursor/skills/scout/")
+      ),
+    ).toBe(true);
     expect(skillInstalls.every((entry) => entry.kind === "skill" && entry.owner === "openscout")).toBe(true);
     expect(skillInstalls.every((entry) => entry.status === "active" && entry.targetPath)).toBe(true);
   });

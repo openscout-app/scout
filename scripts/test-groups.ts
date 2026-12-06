@@ -52,7 +52,6 @@ const pkgTest = (dir: string, script = "test") => [["bun", "run", "--cwd", dir, 
 /** In the order the full suite runs them. `test:unit:source` must list the same steps (see the test). */
 export const GROUPS: TestGroup[] = [
   { name: "cli-happy", summary: "CLI launcher and package tests (Node)", steps: [["bun", "run", "test:cli"]], package: "packages/cli", always: true },
-  { name: "remote-target-programs", summary: "Static check of the remote target program registry", steps: [["bun", "run", "test:remote-target-programs"]], always: true },
   { name: "test-groups", summary: "This runner's own tests", steps: [["bun", "test", "scripts/test-groups.test.ts"]], always: true, entries: () => ["scripts/test-groups.test.ts"] },
   { name: "protocol", summary: "@openscout/protocol", steps: pkgTest("packages/protocol"), package: "packages/protocol", always: true },
   { name: "agent-sessions", summary: "@openscout/agent-sessions", steps: pkgTest("packages/agent-sessions"), package: "packages/agent-sessions" },

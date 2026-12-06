@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -8,12 +8,15 @@ import {
   buildSignedNodeCard,
   canonicalJson,
   canonicalMeshNodeId,
+  ensureNodeIdentityPqSigning,
+  inspectNodeIdentity,
   loadOrCreateNodeIdentity,
   loadOrCreateStableNodeQualifier,
   nodeFingerprint,
   nodeIdentityPath,
   nodeKeyId,
   readStableNodeQualifier,
+  resolveNodeIdentityHome,
   resolveNodeIdentitySupportDirectory,
   resolveStableLocalNodeId,
   signNodePayload,
@@ -21,6 +24,8 @@ import {
   verifyNodeSignature,
   verifySignedNodeCard,
 } from "./node-identity.js";
+import { MESH_PQ_REQUESTS_CAPABILITY, nodeCardPostQuantumRefusal } from "./node-identity-wire.js";
+import { testNodeIdentity } from "./test-helpers/pq-node-identity.js";
 
 function tempSupportDirectory(): string {
   return mkdtempSync(join(tmpdir(), "openscout-node-identity-test-"));
@@ -138,7 +143,7 @@ describe("node identity", () => {
     expect(card.fingerprint).toBe(nodeFingerprint(identity.publicKey));
     expect(card.keyId).toBe(nodeKeyId(identity.publicKey));
     expect(card.keyId).toMatch(/^[0-9a-f]{64}$/);
-    expect(card.capabilities).toEqual(["control", "observe"]);
+    expect(card.capabilities).toEqual(identity.pqSigning ? ["control", MESH_PQ_REQUESTS_CAPABILITY, "observe"] : ["control", "observe"]);
     expect(card.expiresAt).toBeGreaterThan(card.issuedAt);
     expect(verifySignedNodeCard(card)).toBe(true);
 
@@ -224,7 +229,43 @@ describe("node identity", () => {
     const identity = loadOrCreateNodeIdentity(dir);
     const stored = JSON.parse(readFileSync(join(dir, "node-identity.json"), "utf8"));
     expect(stored.publicKey).toBe(identity.publicKey);
-    expect(Object.keys(stored).sort()).toEqual(["createdAt", "privateKey", "publicKey", "version"]);
+    expect(Object.keys(stored).sort()).toEqual(["createdAt", "origin", "pqSigning", "privateKey", "publicKey", "version"]);
+    expect(stored.origin).toEqual({ reason: "new", at: stored.createdAt });
+    expect(stored.pqSigning.algorithm).toBe("ml-dsa-65");
+  });
+
+  test("hybrid Ed25519 + ML-DSA-65 node cards detect PQ tampering and upgrade legacy identities in place", () => {
+    const dir = tempSupportDirectory();
+    const identity = loadOrCreateNodeIdentity(dir);
+    expect(identity.pqSigning?.algorithm).toBe("ml-dsa-65");
+
+    const card = buildSignedNodeCard(identity, {
+      nodeId: "node-pq",
+      label: "Studio",
+      version: "0.2.0",
+      capabilities: ["mesh"],
+      endpoints: ["https://100.64.0.1:43110"],
+    });
+    expect(card.pqSigning?.algorithm).toBe("ml-dsa-65");
+    expect(card.pqSignature?.algorithm).toBe("ml-dsa-65");
+    expect(verifySignedNodeCard(card)).toBe(true);
+
+    // Tampering with pqSignature fails verification
+    const badPqSig = {
+      ...card,
+      pqSignature: { algorithm: "ml-dsa-65" as const, signature: Buffer.alloc(3309, 7).toString("base64") },
+    };
+    expect(verifySignedNodeCard(badPqSig)).toBe(false);
+
+    // Legacy Ed25519-only identity file loads cleanly and upgrades in place without rotating Ed25519
+    const legacyDir = tempSupportDirectory();
+    const { pqSigning: _omit, ...legacyOnly } = identity;
+    writeFileSync(join(legacyDir, "node-identity.json"), JSON.stringify(legacyOnly, null, 2), { mode: 0o600 });
+    const loadedLegacy = loadOrCreateNodeIdentity(legacyDir);
+    expect(loadedLegacy.pqSigning).toBeUndefined();
+    const upgraded = ensureNodeIdentityPqSigning(legacyDir);
+    expect(upgraded.publicKey).toBe(legacyOnly.publicKey);
+    expect(upgraded.pqSigning?.algorithm).toBe("ml-dsa-65");
   });
 
   test("prefers the live macOS Application Support identity when scoutd runs there without env override", () => {
@@ -260,3 +301,210 @@ describe("node identity", () => {
     ).toBe(stateDir);
   });
 });
+
+describe("node identity home", () => {
+  // A fake prod host: the user's home is a temp dir, so the standard stores
+  // (~/.openscout/state, ~/Library/Application Support/OpenScout) and the
+  // identity home (~/.openscout/identity) all live under it.
+  function fakeHost(platform: NodeJS.Platform = "darwin") {
+    const home = tempSupportDirectory();
+    const location = { env: { HOME: home, OPENSCOUT_INSTANCE: "prod" }, platform, home };
+    return {
+      home,
+      location,
+      stateDir: join(home, ".openscout", "state"),
+      appSupportDir: join(home, "Library", "Application Support", "OpenScout"),
+      identityDir: join(home, ".openscout", "identity"),
+      identityFile: join(home, ".openscout", "identity", "node-identity.json"),
+    };
+  }
+
+  // Writes a legacy identity straight into a store, the way older builds did.
+  function seedLegacy(dir: string) {
+    return loadOrCreateNodeIdentity(dir);
+  }
+
+  test("resolves the identity home beside the stores, not inside them", () => {
+    const host = fakeHost();
+    const resolved = resolveNodeIdentityHome(host.location);
+    expect(resolved.canonical).toBe(true);
+    expect(resolved.directory).toBe(host.identityDir);
+    expect(resolved.legacyDirectories).toEqual([host.stateDir, host.appSupportDir]);
+
+    // The service's store (launchd points at Application Support) resolves to the same home.
+    expect(resolveNodeIdentityHome({ ...host.location, supportDirectory: host.appSupportDir }).directory)
+      .toBe(host.identityDir);
+    // A relocated Scout home keeps its own identity home and never reaches into the user's stores.
+    const relocated = join(host.home, "sandbox");
+    const sandboxed = resolveNodeIdentityHome({ ...host.location, env: { ...host.location.env, OPENSCOUT_HOME: relocated } });
+    expect(sandboxed.directory).toBe(join(relocated, "identity"));
+    expect(sandboxed.legacyDirectories).toEqual([join(relocated, "state")]);
+    // A custom store and a non-prod instance keep the identity in the store, as before.
+    const custom = join(host.home, "custom-store");
+    expect(resolveNodeIdentityHome({ ...host.location, supportDirectory: custom }))
+      .toEqual({ directory: custom, canonical: false, legacyDirectories: [] });
+    const dev = resolveNodeIdentityHome({ ...host.location, env: { HOME: host.home, OPENSCOUT_INSTANCE: "dev" } });
+    expect(dev.canonical).toBe(false);
+  });
+
+  test("uses the identity in the identity home when present, ignoring legacy stores", () => {
+    const host = fakeHost();
+    const canonical = loadOrCreateNodeIdentity(undefined, host.location);
+    seedLegacy(host.stateDir);
+    seedLegacy(host.appSupportDir);
+
+    expect(loadOrCreateNodeIdentity(undefined, host.location).publicKey).toBe(canonical.publicKey);
+    expect(loadOrCreateNodeIdentity(host.appSupportDir, host.location).publicKey).toBe(canonical.publicKey);
+    expect(nodeIdentityPath(undefined, host.location)).toBe(host.identityFile);
+  });
+
+  test("adopts a legacy identity from Application Support", () => {
+    const host = fakeHost();
+    const legacy = seedLegacy(host.appSupportDir);
+
+    const loaded = loadOrCreateNodeIdentity(undefined, host.location);
+    expect(loaded.publicKey).toBe(legacy.publicKey);
+    expect(loaded.privateKey).toBe(legacy.privateKey);
+    const stored = JSON.parse(readFileSync(host.identityFile, "utf8"));
+    expect(stored.origin).toMatchObject({ reason: "adopted", from: join(host.appSupportDir, "node-identity.json") });
+    expect(statSync(host.identityFile).mode & 0o777).toBe(0o600);
+    expect(statSync(host.identityDir).mode & 0o777).toBe(0o700);
+    // Legacy files stay where they were.
+    expect(existsSync(join(host.appSupportDir, "node-identity.json"))).toBe(true);
+  });
+
+  test("adopts a legacy identity from ~/.openscout/state", () => {
+    const host = fakeHost();
+    const legacy = seedLegacy(host.stateDir);
+
+    // A read finds the legacy file without writing anything.
+    expect(nodeIdentityPath(undefined, host.location)).toBe(join(host.stateDir, "node-identity.json"));
+    expect(existsSync(host.identityFile)).toBe(false);
+
+    expect(loadOrCreateNodeIdentity(undefined, host.location).publicKey).toBe(legacy.publicKey);
+    expect(nodeIdentityPath(undefined, host.location)).toBe(host.identityFile);
+    expect(JSON.parse(readFileSync(host.identityFile, "utf8")).origin.reason).toBe("adopted");
+  });
+
+  test("with both legacy stores present, adopts the one the old resolver chose", () => {
+    // Plain shell, no live-broker evidence: ~/.openscout/state wins.
+    const plain = fakeHost();
+    const plainState = seedLegacy(plain.stateDir);
+    seedLegacy(plain.appSupportDir);
+    expect(loadOrCreateNodeIdentity(undefined, plain.location).publicKey).toBe(plainState.publicKey);
+
+    // The live broker wrote .host-info to Application Support last: it wins.
+    const live = fakeHost();
+    seedLegacy(live.stateDir);
+    const liveAppSupport = seedLegacy(live.appSupportDir);
+    writeFileSync(join(live.appSupportDir, ".host-info"), JSON.stringify({ updatedAtMs: 2_000 }), "utf8");
+    expect(loadOrCreateNodeIdentity(undefined, live.location).publicKey).toBe(liveAppSupport.publicKey);
+
+    // The service, launched with OPENSCOUT_SUPPORT_DIRECTORY at Application Support, adopts that store's key.
+    const service = fakeHost();
+    seedLegacy(service.stateDir);
+    const serviceAppSupport = seedLegacy(service.appSupportDir);
+    const serviceLocation = {
+      ...service.location,
+      env: { ...service.location.env, OPENSCOUT_SUPPORT_DIRECTORY: service.appSupportDir },
+    };
+    expect(loadOrCreateNodeIdentity(undefined, serviceLocation).publicKey).toBe(serviceAppSupport.publicKey);
+    // Every later process on the host, whatever store it opens, now gets that one key.
+    expect(loadOrCreateNodeIdentity(undefined, service.location).publicKey).toBe(serviceAppSupport.publicKey);
+    expect(inspectNodeIdentity(service.location).conflictingLegacyFiles)
+      .toEqual([join(service.stateDir, "node-identity.json")]);
+  });
+
+  test("mints a new identity only when no identity exists anywhere, and marks it", () => {
+    const host = fakeHost();
+    const created = loadOrCreateNodeIdentity(undefined, host.location);
+    const stored = JSON.parse(readFileSync(host.identityFile, "utf8"));
+    expect(stored.publicKey).toBe(created.publicKey);
+    expect(stored.origin).toEqual({ reason: "new", at: stored.createdAt });
+    expect(statSync(host.identityDir).mode & 0o777).toBe(0o700);
+    expect(existsSync(join(host.stateDir, "node-identity.json"))).toBe(false);
+
+    const report = inspectNodeIdentity(host.location);
+    expect(report.path).toBe(host.identityFile);
+    expect(report.origin?.reason).toBe("new");
+    expect(report.keyId).toBe(nodeKeyId(created.publicKey));
+  });
+
+  test("refuses to mint a new key while an unreadable legacy identity exists", () => {
+    const host = fakeHost();
+    mkdirSync(host.stateDir, { recursive: true });
+    writeFileSync(join(host.stateDir, "node-identity.json"), '{"version":2}\n', "utf8");
+    expect(() => loadOrCreateNodeIdentity(undefined, host.location)).toThrow(/Refusing to create a new node identity/);
+    expect(existsSync(host.identityFile)).toBe(false);
+  });
+
+  test("the identity survives deleting the store it was adopted from", () => {
+    const host = fakeHost();
+    const original = seedLegacy(host.stateDir);
+    expect(loadOrCreateNodeIdentity(undefined, host.location).publicKey).toBe(original.publicKey);
+
+    // A reinstall recreates ~/.openscout/state; another store still holds a different key.
+    rmSync(host.stateDir, { recursive: true, force: true });
+    seedLegacy(host.appSupportDir);
+
+    expect(loadOrCreateNodeIdentity(undefined, host.location).publicKey).toBe(original.publicKey);
+    expect(readNodeIdentityKey(host)).toBe(original.publicKey);
+    expect(inspectNodeIdentity(host.location).conflictingLegacyFiles)
+      .toEqual([join(host.appSupportDir, "node-identity.json")]);
+  });
+
+  test("the stable qualifier is written to the identity home, not the legacy store", () => {
+    const host = fakeHost();
+    seedLegacy(host.stateDir);
+    expect(loadOrCreateStableNodeQualifier("Host-12.local", host.stateDir, host.location)).toBe("host-local");
+    expect(JSON.parse(readFileSync(host.identityFile, "utf8")).nodeQualifier).toBe("host-local");
+    expect(JSON.parse(readFileSync(join(host.stateDir, "node-identity.json"), "utf8")).nodeQualifier).toBeUndefined();
+  });
+
+  test("non-darwin prod adopts from ~/.openscout/state and the old XDG store", () => {
+    const host = fakeHost("linux");
+    const xdgDir = join(host.home, ".local", "share", "openscout");
+    const legacy = seedLegacy(xdgDir);
+    expect(loadOrCreateNodeIdentity(undefined, host.location).publicKey).toBe(legacy.publicKey);
+    expect(existsSync(host.identityFile)).toBe(true);
+  });
+
+  function readNodeIdentityKey(host: ReturnType<typeof fakeHost>): string {
+    return JSON.parse(readFileSync(host.identityFile, "utf8")).publicKey;
+  }
+});
+
+describe("Scout 0.7.2 node-card policy", () => {
+  const fields = { nodeId: "n", label: "Mac", version: "0.7.2", capabilities: ["broker"], endpoints: [] };
+
+  test("a hybrid card says it signs mesh requests with ML-DSA-65, and passes", () => {
+    const card = buildSignedNodeCard(testNodeIdentity(), fields);
+    expect(card.capabilities).toContain(MESH_PQ_REQUESTS_CAPABILITY);
+    expect(verifySignedNodeCard(card)).toBe(true);
+    expect(nodeCardPostQuantumRefusal(card)).toBeNull();
+  });
+
+  test("an Ed25519-only card is refused by default and accepted under the emergency switch", () => {
+    const card = buildSignedNodeCard(testNodeIdentity({ classical: true }), { ...fields, version: "0.7.0" });
+    expect(card.capabilities).not.toContain(MESH_PQ_REQUESTS_CAPABILITY);
+    expect(verifySignedNodeCard(card)).toBe(false);
+    expect(verifySignedNodeCard(card, Date.now(), { requirePostQuantum: false })).toBe(true);
+    expect(nodeCardPostQuantumRefusal(card)?.message)
+      .toBe("peer_not_post_quantum: Scout 0.7.0 on Mac (n) is not post-quantum (its node card has no ML-DSA-65 key); it must upgrade to Scout 0.7.2 or newer: run `scout update` on that machine.");
+    const previous = process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO;
+    process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO = "1";
+    try {
+      expect(verifySignedNodeCard(card)).toBe(true);
+      expect(nodeCardPostQuantumRefusal(card)).toBeNull();
+    } finally {
+      if (previous === undefined) delete process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO;
+      else process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO = previous;
+    }
+  });
+
+  test("a 0.7.1 card (hybrid keys, no mesh-pq-requests capability) is refused: 0.7.1 signs requests with Ed25519 only", () => {
+    const card = { ...buildSignedNodeCard(testNodeIdentity(), { ...fields, version: "0.7.1" }), capabilities: ["broker"] };
+    expect(nodeCardPostQuantumRefusal(card)?.message).toContain("Scout 0.7.1 on Mac (n) is not post-quantum (it signs mesh requests with Ed25519 only)");
+  });
+});
+

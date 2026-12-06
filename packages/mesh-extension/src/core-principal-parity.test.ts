@@ -38,9 +38,8 @@ function httpIdentity(name: string, calls: any[], result: any): unknown {
   if (name === "feedback_send") return calls[0]?.body?.principal?.agentId;
   if (name === "messages_inbox") return calls[0]?.query?.participantId;
   if (name === "broker_feed") return calls[0]?.query?.agentId;
-  if (name === "work_update") return calls.find(c => c.path === "/v1/collaboration/events")?.body?.actorId;
+  if (name === "work_update" || name === "work_move" || name === "work_review") return calls.find(c => c.path.startsWith("/v1/work/"))?.body?.actorId;
   if (name === "reply") return calls.find(c => c.path === "/v1/messages/reply")?.body?.senderId;
-  if (name === "work_move" || name === "work_review") return calls.find(c => c.path.startsWith("/v1/work/"))?.body?.actorId;
   return calls.find(c => c.path === "/v1/deliver")?.body?.caller?.actorId;
 }
 async function connect(server: any) {
@@ -90,6 +89,7 @@ test("all core SDK tools retain authenticated identity across HTTP and relay-con
       const result = url.pathname === "/v1/snapshot" ? snapshot : url.pathname === "/v1/node" ? { nodeId: "fixture-node", capabilities: ["ask-reply/1"] }
         : url.pathname.endsWith("/collect") ? { id: "r", status: "saved" } : url.pathname === "/v1/messages" && !body ? []
         : url.pathname === "/v1/tail/recent" ? { events: [], limit: 80, cursor: null, generatedAt: 1 } : url.pathname === "/v1/deliver" ? { kind: "delivery", message: { id: "m" } }
+        : url.pathname === "/v1/work/update" ? { ok: true, workId: body.workId, revision: 1, record: { ...snapshot.collaborationRecords.w, state: body.state ?? "open", metadata: { workRevision: 1 } }, event: { id: "evt-1", recordId: body.workId, recordKind: "work_item", kind: "claimed", actorId: body.actorId, at: 2 } }
         : url.pathname === "/v1/work/retry" ? {workId:"w",attempt:1,requestId:"r",invocationId:"i",flightId:"f"}
         : url.pathname === "/v1/work/move" ? {applied:true,decision:{verdict:"allow",from:"todo",to:"doing",toState:"working",review:"none",reasons:[]},move:{id:"mv",revision:1}} : url.pathname === "/v1/work/review" ? { status: "confirmed", station: "done" }
         : url.pathname === "/v1/work/lifecycles" ? {lifecycles:[{lifecycle:{id:"default",name:"Default",version:1,stations:[{id:"doing",name:"Doing",state:"working"}]}}],position:{workId:"w",lifecycleId:"default",station:"doing",stationName:"Doing",state:"working",reviewPending:false,revision:1,next:[]}} : url.pathname === "/v1/work/moves" ? { moves: [] } : { ok: true };

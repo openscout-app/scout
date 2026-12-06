@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +14,7 @@ import {
 import {loadOrCreateNodeIdentity} from "./node-identity.ts";
 import {pairingTrustOwner} from "./pairing-security/trust-owner.ts";
 import { openPushContent } from "./mobile-push-seal.ts";
+import { savePushSecret } from "./pairing-security/push-secrets.ts";
 import { SQLiteControlPlaneStore } from "./sqlite-store.ts";
 
 const tempRoots = new Set<string>();
@@ -28,6 +29,7 @@ const originalApnsTeamId = process.env.OPENSCOUT_APNS_TEAM_ID;
 const originalApnsKeyId = process.env.OPENSCOUT_APNS_KEY_ID;
 const originalApnsPrivateKey = process.env.OPENSCOUT_APNS_PRIVATE_KEY;
 const originalApnsPrivateKeyPath = process.env.OPENSCOUT_APNS_PRIVATE_KEY_PATH;
+const originalAllowClassical = process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO;
 
 afterEach(() => {
   closeMobilePushDb();
@@ -47,6 +49,7 @@ afterEach(() => {
     ["OPENSCOUT_APNS_KEY_ID", originalApnsKeyId],
     ["OPENSCOUT_APNS_PRIVATE_KEY", originalApnsPrivateKey],
     ["OPENSCOUT_APNS_PRIVATE_KEY_PATH", originalApnsPrivateKeyPath],
+    ["OPENSCOUT_ALLOW_CLASSICAL_CRYPTO", originalAllowClassical],
   ] as const) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
@@ -256,23 +259,52 @@ describe("mobile push relay", () => {
       return Response.json({ attemptedCount: 1, deliveredCount: 1, failedCount: 0, failures: [] });
     }) as typeof fetch;
 
-    const result = await broadcastApnsAlertToActiveMobileDevices({
+    const alert = {
       title: "Scout needs attention",
       body: "A local agent is asking for input.",
-      urgency: "interrupt",
+      urgency: "interrupt" as const,
       payload: { destination: "inbox", itemId: "item-1", kind: "approval" },
       notification: {
-        v: 1,
+        v: 1 as const,
         itemId: "item-1",
         sender: { name: "machiavelli" },
         project: "openscout",
-        level: "active",
+        level: "active" as const,
         createdAt: 1,
-        view: "turn.approve.command",
+        view: "turn.approve.command" as const,
         command: "bash apps/ios/scripts/release.sh",
-        risk: "high",
+        risk: "high" as const,
       },
-    });
+    };
+
+    // Scout 0.7.2: no session push secret is kept yet, so nothing is sealed
+    // classically; every phone gets the generic text in one plain broadcast.
+    const strict = await broadcastApnsAlertToActiveMobileDevices(alert);
+    expect(strict.deliveredCount).toBe(1);
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]!.sealed).toBeUndefined();
+    expect(JSON.stringify(bodies)).not.toContain("release.sh");
+    bodies.length = 0;
+
+    // A post-quantum pairing session kept its push secret: the phone now gets
+    // rich Envelope v2 content without the switch.
+    const pushSecret = randomBytes(32);
+    savePushSecret(phoneHex, pushSecret);
+    const rich = await broadcastApnsAlertToActiveMobileDevices(alert);
+    expect(rich.deliveredCount).toBe(2);
+    const richBody = bodies.find((body) => body.deviceId === phoneHex.slice(0, 16))!;
+    expect(String(richBody.sealed)).toBeTruthy();
+    expect(JSON.stringify(bodies)).not.toContain("release.sh");
+    expect(JSON.parse(openPushContent({
+      sealed: String(richBody.sealed), itemId: "item-1", phonePrivateKey: phone.privateKey, phonePublicKey: phone.publicKey,
+      expectedMacPublicKey: mac.publicKey, pqPushSecret: pushSecret,
+    }))).toMatchObject({ view: "turn.approve.command", command: "bash apps/ios/scripts/release.sh" });
+    bodies.length = 0;
+    rmSync(join(root, ".scout", "pairing", "push-secrets.json"));
+
+    // Under the emergency switch the phone gets classical v1 sealed content.
+    process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO = "1";
+    const result = await broadcastApnsAlertToActiveMobileDevices(alert);
 
     expect(result.deliveredCount).toBe(2);
     expect(bodies.map((body) => body.deviceId).sort()).toEqual([phoneHex.slice(0, 16), "unpaired-device"].sort());

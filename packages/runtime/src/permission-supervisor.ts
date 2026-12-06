@@ -4,6 +4,7 @@ import {
   classifyContinuationRisk,
   continuationAllowsRisk,
   decideContinuation,
+  turboAllowsRisk,
   type ContinuationRisk,
 } from "./continuation/decide.js";
 import { parseContinuationDialog } from "./continuation/dialog.js";
@@ -23,6 +24,7 @@ import {
   type PermissionList,
   type PermissionMode,
   parsePermissionRule,
+  turboPermissionScopes,
 } from "./continuation/rules.js";
 import { absolutePath, agentConfigTarget, autoProjectRoot, readFiles, scoutPolicyTarget, secretTarget, shellSegments, writtenFiles } from "./continuation/shell.js";
 import type { PermissionSignalName, PermissionSignals } from "./continuation/signals.js";
@@ -61,7 +63,35 @@ export type PermissionSignalContext = { signals: PermissionSignals; sessionId?: 
 /** Signals that judge the call alone: an operator allow naming the call settles them. */
 const CALL_SIGNALS: ReadonlySet<PermissionSignalName> = new Set(["download-execute", "agent-config", "push-scope"]);
 
+/**
+ * Signals Turbo lets through: they judge the call alone and name no secret,
+ * no agent config and no retry around a denial. Every other signal still holds.
+ */
+const TURBO_PASSED_SIGNALS: ReadonlySet<PermissionSignalName> = new Set(["download-execute", "push-scope"]);
+
+/** Native tools that put a question or a plan to the operator; Turbo never answers them. */
+const OPERATOR_TOOLS = new Set(["askuserquestion", "exitplanmode"]);
+
 type Grant = ReturnType<typeof resolveContinuationGrant>;
+
+/**
+ * The grant a call is judged under. Only an explicit `defaultMode: "auto"`
+ * judges calls outside every grant, and never with `/`, the home folder or
+ * a folder above it as the project.
+ */
+function judgedGrant(policy: ContinuationPolicyFile, resolved: Grant, root: string): Grant {
+  const outside = resolved.level === "ask" && resolved.source === "default" && policy.defaultMode === "auto" && autoProjectRoot(root);
+  return outside ? { ...resolved, level: "workspace" } : resolved;
+}
+
+/**
+ * Turbo: `defaultMode: "auto"` with a grant that judges. It allows everything
+ * except disallows: deny rules, the operator's own asks, hosted CI triggers,
+ * destructive and secret risks, Scout's policy file and agent config.
+ */
+function isTurbo(policy: ContinuationPolicyFile, grant: Grant): boolean {
+  return policy.defaultMode === "auto" && grant.level !== "ask";
+}
 
 /**
  * Deny, then ask, then allow, then the mode. `judge` is the mode's own
@@ -80,10 +110,11 @@ function withRules(
   call: Omit<PermissionCall, "root"> | null,
   root: string,
   offered: { once: boolean; deny: boolean },
-  judge: (grant: Grant) => PermissionSupervisorVerdict,
+  judge: (grant: Grant, turbo: boolean) => PermissionSupervisorVerdict,
   context?: PermissionSignalContext,
   project?: string,
 ): PermissionSupervisorVerdict {
+  const turbo = isTurbo(policy, judgedGrant(policy, resolved, root));
   const decided = ruleVerdict(policy, resolved, call, root, offered, judge, project ?? root);
   if (!context || !call) return decided;
   const signalCall = { tool: call.tool, command: call.command ?? null, path: call.path ?? null, url: call.url ?? null, project: project ?? root, cwd: root };
@@ -98,7 +129,9 @@ function withRules(
       && (hit.signal !== "download-execute" || hit.inCall === true);
     if (hit && !settled) {
       const named = { signal: hit.signal, signalLine: hit.line, ...(hit.source ? { signalSource: hit.source } : {}) };
-      verdict = decided.act === "continue"
+      // Turbo names a call signal on the record but does not hold the call for it.
+      const passed = turbo && TURBO_PASSED_SIGNALS.has(hit.signal);
+      verdict = decided.act === "continue" && !passed
         ? { ...decided, act: "notify", level: undefined, reason: `signal ${hit.signal}: ${hit.line}`, held: true, ...named }
         : { ...decided, ...named };
       if (verdict.level === undefined) delete verdict.level;
@@ -116,15 +149,14 @@ function ruleVerdict(
   call: Omit<PermissionCall, "root"> | null,
   root: string,
   offered: { once: boolean; deny: boolean },
-  judge: (grant: Grant) => PermissionSupervisorVerdict,
+  judge: (grant: Grant, turbo: boolean) => PermissionSupervisorVerdict,
   sourceProject: string,
 ): PermissionSupervisorVerdict {
-  // Only an explicit `defaultMode: "auto"` judges calls outside every grant,
-  // and never with `/`, the home folder or a folder above it as the project.
-  const outside = resolved.level === "ask" && resolved.source === "default" && policy.defaultMode === "auto" && autoProjectRoot(root);
-  const grant: Grant = outside ? { ...resolved, level: "workspace" } : resolved;
+  const grant = judgedGrant(policy, resolved, root);
+  const turbo = isTurbo(policy, grant);
   const mode: PermissionMode = grant.level === "ask" ? "default" : "auto";
-  const match = call ? matchPermissionRules(continuationPermissionScopes(policy, resolved.source, mode, withinProject(sourceProject, root) ? sourceProject : undefined), { ...call, root }) : null;
+  const scopes = continuationPermissionScopes(policy, resolved.source, mode, withinProject(sourceProject, root) ? sourceProject : undefined);
+  const match = call ? matchPermissionRules(turbo ? turboPermissionScopes(scopes) : scopes, { ...call, root }) : null;
   const named = match
     ? { rule: match.rule, list: match.list, ruleScope: match.scope, ...(match.overrides ? { overrides: match.overrides } : {}) }
     : null;
@@ -143,7 +175,7 @@ function ruleVerdict(
       ? { act: "continue", level: grant.level, reason: permissionRuleLabel(match), risk, grant: grant.source, ...named }
       : { act: "notify", reason: "one-time approval is not offered", risk, grant: grant.source, ...named };
   } else {
-    const judged = judge(grant);
+    const judged = judge(grant, turbo);
     // A built-in allow rule names what auto passed; it never passes anything itself.
     verdict = judged.act === "continue" && match?.builtin ? { ...judged, ...named! } : { ...judged, rule: `mode:${mode}`, list: "mode" };
   }
@@ -233,13 +265,18 @@ export function decidePermissionSupervisor(
     : dialogCall(dialog!);
   const offered = { once: prompt.decisions.includes("once"), deny: prompt.decisions.includes("deny") };
   const context = signals ? { signals, ...(prompt.sessionId ? { sessionId: prompt.sessionId } : {}) } : undefined;
-  return withRules(policy, resolved, call, commandCwd ?? prompt.projectRoot, offered, (grant) => {
+  return withRules(policy, resolved, call, commandCwd ?? prompt.projectRoot, offered, (grant, turbo) => {
     const notify = (reason: string, risk: ContinuationRisk = "unknown"): PermissionSupervisorVerdict => ({
       act: "notify", reason, risk, grant: grant.source,
     });
+    const allows = (risk: ContinuationRisk) => turbo ? turboAllowsRisk(risk) : continuationAllowsRisk(grant.level, risk);
+    const passes = (risk: ContinuationRisk): PermissionSupervisorVerdict => ({
+      act: "continue", level: grant.level, reason: `${turbo ? "turbo" : grant.level} continues ${risk}`, risk, grant: grant.source,
+    });
+    const stops = (risk: ContinuationRisk) => notify(`${turbo ? "turbo" : grant.level} does not auto-continue ${risk}`, risk);
     if (codex && "invalid" in codex) return notify("unparsed Codex command");
     if (codex && !codex.cwd) return notify("command has no working directory");
-    if (commandCwd !== undefined && !withinProject(prompt.projectRoot, commandCwd)) {
+    if (!turbo && commandCwd !== undefined && !withinProject(prompt.projectRoot, commandCwd)) {
       return notify("command leaves the granted project");
     }
     if (grant.level === "ask") return notify("no project continuation grant");
@@ -248,21 +285,18 @@ export function decidePermissionSupervisor(
     const inProject = projectPathScope(prompt.projectRoot, policy, grant.source);
     if (codex) {
       const risk = classifyPermissionCommandRisk(codex.command, inProject);
-      if (!continuationAllowsRisk(grant.level, risk)) {
-        return notify(`${grant.level} does not auto-continue ${risk}`, risk);
-      }
-      return { act: "continue", level: grant.level, reason: `${grant.level} continues ${risk}`, risk, grant: grant.source };
+      return allows(risk) ? passes(risk) : stops(risk);
     }
 
     const verdict = decideContinuation({ paneBody: prompt.text, policy: grant.level });
-    const localizedOnly = verdict.act === "notify" && verdict.risk === "unknown" && dialog!.commandExact
-      && dialog!.action !== "edit" && dialog!.action !== "write" && verdict.reason === `${grant.level} does not auto-continue unknown`;
-    if (verdict.act !== "continue" && !localizedOnly) return notify(verdict.reason, verdict.risk);
-    const risk = dialog!.commandExact && dialog!.action !== "edit" && dialog!.action !== "write"
-      ? classifyPermissionCommandRisk(dialog!.command, inProject)
-      : verdict.risk;
-    if (!continuationAllowsRisk(grant.level, risk)) return notify(`${grant.level} does not auto-continue ${risk}`, risk);
-    return { act: "continue", level: grant.level, reason: `${grant.level} continues ${risk}`, risk, grant: grant.source };
+    const riskOnly = verdict.act === "notify" && verdict.reason === `${grant.level} does not auto-continue ${verdict.risk}`;
+    const command = dialog!.commandExact && dialog!.action !== "edit" && dialog!.action !== "write";
+    const localizedOnly = riskOnly && verdict.risk === "unknown" && command;
+    // Turbo judges any exact dialog by its risk; an inexact one was never read whole.
+    const turboJudges = turbo && riskOnly && dialog!.commandExact;
+    if (verdict.act !== "continue" && !localizedOnly && !turboJudges) return notify(verdict.reason, verdict.risk);
+    const risk = command ? classifyPermissionCommandRisk(dialog!.command, inProject) : verdict.risk;
+    return allows(risk) ? passes(risk) : stops(risk);
   }, context, prompt.projectRoot);
 }
 
@@ -337,14 +371,17 @@ export function decideNativeToolSupervisor(
       : ruleTool === "WebFetch"
         ? { tool: ruleTool, url: stringField(input.toolInput, ["url", "Url"]) }
         : { tool: ruleTool };
-  return withRules(policy, resolved, call, input.cwd ?? input.projectRoot, { once: true, deny: true }, (grant) => {
+  return withRules(policy, resolved, call, input.cwd ?? input.projectRoot, { once: true, deny: true }, (grant, turbo) => {
     const notify = (reason: string, risk: ContinuationRisk = "unknown"): PermissionSupervisorVerdict => ({
       act: "notify",
       reason,
       risk,
       grant: grant.source,
     });
-    if (input.cwd !== undefined && !withinProject(input.projectRoot, input.cwd)) {
+    const passes = (risk: ContinuationRisk): PermissionSupervisorVerdict => ({
+      act: "continue", level: grant.level, reason: `${turbo ? "turbo" : grant.level} continues ${risk}`, risk, grant: grant.source,
+    });
+    if (!turbo && input.cwd !== undefined && !withinProject(input.projectRoot, input.cwd)) {
       return notify("command leaves the granted project");
     }
     if (grant.level === "ask") return notify("no project continuation grant");
@@ -353,10 +390,11 @@ export function decideNativeToolSupervisor(
       const command = call.command;
       if (!command) return notify("command is missing");
       const risk = classifyPermissionCommandRisk(command, projectPathScope(input.projectRoot, policy, grant.source));
+      if (turbo) return turboAllowsRisk(risk) ? passes(risk) : notify(`turbo does not auto-continue ${risk}`, risk);
       if (!continuationAllowsRisk(grant.level, risk)) {
         return notify(`${grant.level} does not auto-continue ${risk}`, risk);
       }
-      return { act: "continue", level: grant.level, reason: `${grant.level} continues ${risk}`, risk, grant: grant.source };
+      return passes(risk);
     }
 
     if (
@@ -373,7 +411,7 @@ export function decideNativeToolSupervisor(
       if (SECRET_PATH.test(rawPath)) return notify("path matches secret pattern", "secrets");
       const resolvedTarget = isAbsolute(rawPath) ? resolve(rawPath) : resolve(input.projectRoot, rawPath);
       if (!withinProject(input.projectRoot, resolvedTarget)) {
-        return notify("file path leaves the granted project", "unknown");
+        return turbo ? passes("unknown") : notify("file path leaves the granted project", "unknown");
       }
       if (!continuationAllowsRisk(grant.level, "workspace")) {
         return notify(`${grant.level} does not auto-continue workspace`, "workspace");
@@ -381,6 +419,8 @@ export function decideNativeToolSupervisor(
       return { act: "continue", level: grant.level, reason: `${grant.level} continues workspace`, risk: "workspace", grant: grant.source };
     }
 
+    // Turbo passes any other tool, but never answers a question or a plan meant for the operator.
+    if (turbo && !OPERATOR_TOOLS.has(tool)) return passes("unknown");
     return notify(`${input.toolName} requires operator approval`);
   }, context, input.projectRoot);
 }

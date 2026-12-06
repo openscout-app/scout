@@ -51,7 +51,9 @@ import {
   sendScoutMessage,
   sendScoutMessageToAgentIds,
   updateScoutWorkItem,
+  ScoutFlightWaitError,
   ScoutWorkClaimConflictError,
+  ScoutWorkUpdateConflictError,
   waitForScoutFlight,
   watchScoutMessages,
   replyToScoutTask,
@@ -2376,109 +2378,274 @@ describe("waitForScoutFlight", () => {
 
     expect(flight.state).toBe("running");
   });
+
+  test("follows a legitimate peer handoff on the same invocation without rejecting flight ID mismatch", async () => {
+    useIsolatedOpenScoutHome();
+    const paths: string[] = [];
+    const updates: Array<{ flightId: string; detail: string }> = [];
+    const handoffs: Array<{ fromFlightId: string; toFlightId: string; invocationId: string }> = [];
+    let invocationPolls = 0;
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+      paths.push(path);
+      if (path === "/v1/flights/flight-local") {
+        return jsonResponse({
+          flight: {
+            id: "flight-local",
+            invocationId: "inv-task",
+            requesterId: "operator",
+            targetAgentId: "worker.peer",
+            state: "running",
+          },
+        });
+      }
+      expect(path).toBe("/v1/invocations/inv-task");
+      invocationPolls += 1;
+      return jsonResponse({
+        invocationId: "inv-task",
+        flight: {
+          id: "flight-home",
+          invocationId: "inv-task",
+          requesterId: "operator",
+          targetAgentId: "worker.peer",
+          state: invocationPolls === 1 ? "running" : "completed",
+          output: invocationPolls === 1 ? undefined : "peer finished",
+        },
+      });
+    }) as typeof fetch;
+
+    const flight = await waitForScoutFlight("http://broker.test", "flight-local", {
+      pollIntervalMs: 5,
+      timeoutSeconds: 2,
+      onHandoff: (event) => {
+        handoffs.push({
+          fromFlightId: event.fromFlightId,
+          toFlightId: event.toFlightId,
+          invocationId: event.invocationId,
+        });
+      },
+      onUpdate: (current, detail) => {
+        updates.push({ flightId: current.id, detail });
+      },
+    });
+
+    expect(flight.id).toBe("flight-home");
+    expect(flight.invocationId).toBe("inv-task");
+    expect(flight.state).toBe("completed");
+    expect(flight.output).toBe("peer finished");
+    expect(paths).toEqual([
+      "/v1/flights/flight-local",
+      "/v1/invocations/inv-task",
+      "/v1/invocations/inv-task",
+    ]);
+    expect(handoffs).toEqual([
+      { fromFlightId: "flight-local", toFlightId: "flight-home", invocationId: "inv-task" },
+    ]);
+    expect(updates.some((u) => u.flightId === "flight-home" && u.detail.includes("handoff flight-local -> flight-home"))).toBe(true);
+  });
+
+  test("follows an already-superseded placeholder on the first poll to the invocation current flight", async () => {
+    useIsolatedOpenScoutHome();
+    const paths: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+      paths.push(path);
+      if (path === "/v1/flights/flight-placeholder") {
+        return jsonResponse({
+          flight: {
+            id: "flight-placeholder",
+            invocationId: "inv-handoff",
+            requesterId: "operator",
+            targetAgentId: "worker.peer",
+            state: "cancelled",
+            metadata: { supersededByFlightId: "flight-authority" },
+          },
+        });
+      }
+      expect(path).toBe("/v1/invocations/inv-handoff");
+      return jsonResponse({
+        invocationId: "inv-handoff",
+        flight: {
+          id: "flight-authority",
+          invocationId: "inv-handoff",
+          requesterId: "operator",
+          targetAgentId: "worker.peer",
+          state: "completed",
+          output: "authority result",
+        },
+      });
+    }) as typeof fetch;
+
+    const flight = await waitForScoutFlight("http://broker.test", "flight-placeholder", {
+      pollIntervalMs: 5,
+      timeoutSeconds: 2,
+    });
+
+    expect(flight.id).toBe("flight-authority");
+    expect(flight.state).toBe("completed");
+    expect(paths).toEqual(["/v1/flights/flight-placeholder", "/v1/invocations/inv-handoff"]);
+  });
+
+  test("exactFlight mode stays on exact flight reads instead of following invocation handoffs", async () => {
+    useIsolatedOpenScoutHome();
+    const paths: string[] = [];
+    let polls = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+      paths.push(path);
+      polls += 1;
+      expect(path).toBe("/v1/flights/flight-exact");
+      return jsonResponse({
+        flight: {
+          id: "flight-exact",
+          invocationId: "inv-exact",
+          requesterId: "operator",
+          targetAgentId: "worker",
+          state: polls === 1 ? "running" : "completed",
+        },
+      });
+    }) as typeof fetch;
+
+    const flight = await waitForScoutFlight("http://broker.test", "flight-exact", {
+      exactFlight: true,
+      invocationId: "inv-exact",
+      pollIntervalMs: 5,
+      timeoutSeconds: 2,
+    });
+
+    expect(flight.id).toBe("flight-exact");
+    expect(paths).toEqual(["/v1/flights/flight-exact", "/v1/flights/flight-exact"]);
+  });
+
+  test("preserves handed-off flight state on typed timeout and terminal failure errors", async () => {
+    useIsolatedOpenScoutHome();
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+      if (path === "/v1/flights/flight-local") {
+        return jsonResponse({
+          flight: {
+            id: "flight-local",
+            invocationId: "inv-err",
+            requesterId: "operator",
+            targetAgentId: "worker.peer",
+            state: "queued",
+          },
+        });
+      }
+      return jsonResponse({
+        invocationId: "inv-err",
+        flight: {
+          id: "flight-home",
+          invocationId: "inv-err",
+          requesterId: "operator",
+          targetAgentId: "worker.peer",
+          state: "failed",
+          error: "Harness exited: no session",
+        },
+      });
+    }) as typeof fetch;
+
+    let caught: unknown;
+    try {
+      await waitForScoutFlight("http://broker.test", "flight-local", {
+        pollIntervalMs: 5,
+        timeoutSeconds: 2,
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(ScoutFlightWaitError);
+    const waitError = caught as ScoutFlightWaitError;
+    expect(waitError.kind).toBe("terminal_failure");
+    expect(waitError.flightId).toBe("flight-home");
+    expect(waitError.originalFlightId).toBe("flight-local");
+    expect(waitError.handedOffFromFlightId).toBe("flight-local");
+    expect(waitError.flight?.state).toBe("failed");
+    expect(waitError.message).toBe("Harness exited: no session");
+  });
+
+  test("timeout throws typed ScoutFlightWaitError with latest flight state", async () => {
+    useIsolatedOpenScoutHome();
+    globalThis.fetch = (async () => jsonResponse({
+      flight: {
+        id: "flight-queued",
+        invocationId: "inv-queued",
+        requesterId: "operator",
+        targetAgentId: "worker",
+        state: "queued",
+      },
+    })) as unknown as typeof fetch;
+
+    let caught: unknown;
+    try {
+      await waitForScoutFlight("http://broker.test", "flight-queued", {
+        pollIntervalMs: 5,
+        timeoutSeconds: 0.02,
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(ScoutFlightWaitError);
+    const waitError = caught as ScoutFlightWaitError;
+    expect(waitError.kind).toBe("timeout");
+    expect(waitError.flightId).toBe("flight-queued");
+    expect(waitError.flight?.state).toBe("queued");
+    expect(waitError.message).toContain("Timed out waiting for flight flight-queued");
+  });
 });
 
 describe("updateScoutWorkItem", () => {
-  test("updates an existing work item and appends a collaboration event", async () => {
+  test("posts a partial patch to the atomic /v1/work/update command without snapshot reads", async () => {
     useIsolatedOpenScoutHome();
 
-    const snapshot: {
-      actors: Record<string, unknown>;
-      agents: Record<string, unknown>;
-      endpoints: Record<string, unknown>;
-      conversations: Record<string, unknown>;
-      messages: Record<string, unknown>;
-      flights: Record<string, unknown>;
-      collaborationRecords: Record<string, {
-        id: string;
-        kind: string;
-        title: string;
-        summary?: string;
-        state: string;
-        acceptanceState: string;
-        createdById?: string;
-        ownerId?: string;
-        nextMoveOwnerId?: string;
-        requestedById?: string;
-        conversationId?: string;
-        createdAt: number;
-        updatedAt: number;
-        reviewRequestedAt?: number;
-      }>;
-    } = {
-      actors: {},
-      agents: {},
-      endpoints: {},
-      conversations: {},
-      messages: {},
-      flights: {},
-      collaborationRecords: {
-        "work-1": {
-          id: "work-1",
-          kind: "work_item",
-          title: "Render the promo clip",
-          summary: "Initial request",
-          state: "working",
-          acceptanceState: "pending",
-          createdById: "premotion.master.mini",
-          requestedById: "premotion.master.mini",
-          ownerId: "hudson.main",
-          nextMoveOwnerId: "hudson.main",
-          conversationId: "dm.premotion.master.mini.hudson.main",
-          createdAt: 100,
-          updatedAt: 100,
-        },
-      },
-    };
-    const captured = {
-      postedRecord: null as {
-        id: string;
-        kind: string;
-        title: string;
-        summary?: string;
-        state: string;
-        acceptanceState: string;
-        createdById?: string;
-        ownerId?: string;
-        nextMoveOwnerId?: string;
-        requestedById?: string;
-        conversationId?: string;
-        createdAt: number;
-        updatedAt: number;
-        reviewRequestedAt?: number;
-      } | null,
-      postedEvent: null as { kind: string; summary?: string } | null,
-    };
+    const calls: Array<{ method: string; path: string }> = [];
+    const captured = { postedUpdate: null as Record<string, unknown> | null };
 
     globalThis.fetch = (async (input, init) => {
       const request =
         input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
+      calls.push({ method: request.method, path: url.pathname });
 
       if (request.method === "GET" && url.pathname === "/health") {
         return jsonResponse({ ok: true, nodeId: "node-1", meshId: "mesh-1" });
       }
-      if (request.method === "GET" && url.pathname === "/v1/node") {
-        return jsonResponse({ id: "node-1", capabilities: ["ask-reply/1"] });
-      }
-      if (request.method === "GET" && url.pathname === "/v1/snapshot") {
-        return jsonResponse(snapshot);
-      }
-      if (
-        request.method === "POST" &&
-        url.pathname === "/v1/collaboration/records"
-      ) {
-        const body = (await request.json()) as NonNullable<typeof captured.postedRecord>;
-        captured.postedRecord = body;
-        snapshot.collaborationRecords["work-1"] = body;
-        return jsonResponse({ ok: true, recordId: body.id });
-      }
-      if (
-        request.method === "POST" &&
-        url.pathname === "/v1/collaboration/events"
-      ) {
-        captured.postedEvent = (await request.json()) as NonNullable<typeof captured.postedEvent>;
-        return jsonResponse({ ok: true, eventId: "evt-1" });
+      if (request.method === "POST" && url.pathname === "/v1/work/update") {
+        captured.postedUpdate = (await request.json()) as Record<string, unknown>;
+        return jsonResponse({
+          ok: true,
+          workId: "work-1",
+          revision: 2,
+          record: {
+            id: "work-1",
+            kind: "work_item",
+            title: "Render the promo clip",
+            summary: "Ready for operator review",
+            state: "review",
+            acceptanceState: "pending",
+            createdById: "premotion.master.mini",
+            requestedById: "premotion.master.mini",
+            ownerId: "hudson.main",
+            nextMoveOwnerId: "hudson.main",
+            conversationId: "dm.premotion.master.mini.hudson.main",
+            createdAt: 100,
+            updatedAt: 200,
+            reviewRequestedAt: 200,
+            metadata: { workRevision: 2 },
+          },
+          event: {
+            id: "evt-1",
+            recordId: "work-1",
+            recordKind: "work_item",
+            kind: "review_requested",
+            actorId: "hudson.main",
+            at: 200,
+            summary: "Ready for operator review",
+          },
+        });
       }
 
       return jsonResponse({ error: "not found" }, 404);
@@ -2489,58 +2656,113 @@ describe("updateScoutWorkItem", () => {
       actorId: "hudson.main",
       state: "review",
       summary: "Ready for operator review",
+      expectedRevision: 1,
+      requestId: "req-update-1",
+      sessionAddress: "sess.aaaaaaaaaaaa",
     });
 
+    expect(calls).toEqual([
+      { method: "GET", path: "/health" },
+      { method: "POST", path: "/v1/work/update" },
+    ]);
+    expect(captured.postedUpdate).toEqual({
+      workId: "work-1",
+      actorId: "hudson.main",
+      state: "review",
+      summary: "Ready for operator review",
+      expectedRevision: 1,
+      requestId: "req-update-1",
+      sessionAddress: "sess.aaaaaaaaaaaa",
+      source: "scout-mcp",
+    });
     expect(updated?.id).toBe("work-1");
     expect(updated?.state).toBe("review");
     expect(updated?.summary).toBe("Ready for operator review");
-    expect(captured.postedRecord?.state).toBe("review");
-    expect(captured.postedRecord?.summary).toBe("Ready for operator review");
-    expect(typeof captured.postedRecord?.reviewRequestedAt).toBe("number");
-    expect(captured.postedEvent?.kind).toBe("review_requested");
-    expect(captured.postedEvent?.summary).toBe("Ready for operator review");
+    expect(updated?.revision).toBe(2);
+  });
+
+  test("surfaces typed work update conflicts (stale revision / task-owned / terminal reopen)", async () => {
+    useIsolatedOpenScoutHome();
+
+    const conflict = {
+      error: "Update refused: work-1 is at revision 3 (done), not expected revision 1. Read the current work item and retry with expectedRevision 3.",
+      code: "work_update_stale_revision" as const,
+      workId: "work-1",
+      currentState: "done" as const,
+      currentRevision: 3,
+      expectedRevision: 1,
+      hint: "Read the current work item and retry with expectedRevision 3.",
+    };
+
+    globalThis.fetch = (async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      const url = new URL(request.url);
+      if (request.method === "GET" && url.pathname === "/health") {
+        return jsonResponse({ ok: true, nodeId: "node-1", meshId: "mesh-1" });
+      }
+      if (request.method === "POST" && url.pathname === "/v1/work/update") {
+        return jsonResponse(conflict, 409);
+      }
+      return jsonResponse({ error: "not found" }, 404);
+    }) as typeof fetch;
+
+    let caught: unknown;
+    try {
+      await updateScoutWorkItem({
+        workId: "work-1",
+        actorId: "agent-a",
+        title: "Late title edit",
+        expectedRevision: 1,
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(ScoutWorkUpdateConflictError);
+    expect((caught as ScoutWorkUpdateConflictError).conflict).toEqual(conflict);
   });
 });
 
 describe("updateScoutWorkItem claims", () => {
-  function claimBroker(claimResponse: { status: number; body: unknown }) {
+  function workUpdateBroker(response: { status: number; body: unknown }) {
     const calls: string[] = [];
-    const claimBodies: unknown[] = [];
-    const snapshot = {
-      actors: {}, agents: {}, endpoints: {}, conversations: {}, messages: {}, flights: {},
-      collaborationRecords: {
-        "work-1": {
-          id: "work-1", kind: "work_item", title: "Fix the race", state: "open", acceptanceState: "none",
-          createdById: "operator", ownerId: "planner", nextMoveOwnerId: "planner", createdAt: 100, updatedAt: 100,
-        },
-      } as Record<string, Record<string, unknown>>,
-    };
+    const bodies: unknown[] = [];
     globalThis.fetch = (async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
       if (request.method === "GET" && url.pathname === "/health") return jsonResponse({ ok: true, nodeId: "node-1", meshId: "mesh-1" });
-      if (request.method === "GET" && url.pathname === "/v1/node") return jsonResponse({ id: "node-1", capabilities: [] });
-      if (request.method === "GET" && url.pathname === "/v1/snapshot") return jsonResponse(snapshot);
       if (request.method === "POST") calls.push(url.pathname);
-      if (request.method === "POST" && url.pathname === "/v1/work/claim") {
-        claimBodies.push(await request.json());
-        return jsonResponse(claimResponse.body, claimResponse.status);
+      if (request.method === "POST" && url.pathname === "/v1/work/update") {
+        bodies.push(await request.json());
+        return jsonResponse(response.body, response.status);
       }
-      if (request.method === "POST" && url.pathname === "/v1/collaboration/records") return jsonResponse({ ok: true, recordId: "work-1" });
-      if (request.method === "POST" && url.pathname === "/v1/collaboration/events") return jsonResponse({ ok: true, eventId: "evt-1" });
       return jsonResponse({ error: "not found" }, 404);
     }) as typeof fetch;
-    return { calls, claimBodies };
+    return { calls, bodies };
   }
 
-  test("taking an item claims it on the runtime before writing", async () => {
+  test("taking an item delegates claim and update together to /v1/work/update", async () => {
     useIsolatedOpenScoutHome();
-    const claim = { claimantId: "agent-a", sessionAddress: "sess.aaaaaaaaaaaa", leaseGeneration: 1, claimedAt: 1, renewedAt: 1, leaseExpiresAt: 2 };
-    const { calls, claimBodies } = claimBroker({ status: 200, body: { workId: "work-1", action: "claim", claim, ownerId: "agent-a" } });
+    const { calls, bodies } = workUpdateBroker({
+      status: 200,
+      body: {
+        ok: true,
+        workId: "work-1",
+        revision: 1,
+        claimRecorded: true,
+        record: {
+          id: "work-1", kind: "work_item", title: "Fix the race", state: "working", acceptanceState: "none",
+          createdById: "operator", ownerId: "agent-a", nextMoveOwnerId: "agent-a", createdAt: 100, updatedAt: 200,
+          metadata: { workRevision: 1 },
+        },
+        event: { id: "evt-1", recordId: "work-1", recordKind: "work_item", kind: "claimed", actorId: "agent-a", at: 200 },
+      },
+    });
     const updated = await updateScoutWorkItem({ workId: "work-1", actorId: "agent-a", ownerId: "agent-a", state: "working", sessionAddress: "sess.aaaaaaaaaaaa" });
     expect(updated?.ownerId).toBe("agent-a");
-    expect(calls).toEqual(["/v1/work/claim", "/v1/collaboration/records", "/v1/collaboration/events"]);
-    expect(claimBodies[0]).toMatchObject({ workId: "work-1", action: "claim", actorId: "agent-a", sessionAddress: "sess.aaaaaaaaaaaa" });
+    expect(updated?.revision).toBe(1);
+    expect(calls).toEqual(["/v1/work/update"]);
+    expect(bodies[0]).toMatchObject({ workId: "work-1", actorId: "agent-a", ownerId: "agent-a", state: "working", sessionAddress: "sess.aaaaaaaaaaaa" });
   });
 
   test("a lost claim throws the runtime's conflict and writes nothing", async () => {
@@ -2550,7 +2772,7 @@ describe("updateScoutWorkItem claims", () => {
       code: "work_claim_held", workId: "work-1", hint: "Pick other work, ask agent-b to release it, or claim it after the lease ends.",
       holder: { claimantId: "agent-b", leaseGeneration: 1, claimedAt: 1, renewedAt: 1, leaseExpiresAt: 2 }, retryAfterMs: 840_000,
     };
-    const { calls } = claimBroker({ status: 409, body: conflict });
+    const { calls } = workUpdateBroker({ status: 409, body: conflict });
     let caught: unknown;
     try {
       await updateScoutWorkItem({ workId: "work-1", actorId: "agent-a", ownerId: "agent-a", state: "working" });
@@ -2560,7 +2782,7 @@ describe("updateScoutWorkItem claims", () => {
     expect(caught).toBeInstanceOf(ScoutWorkClaimConflictError);
     expect((caught as Error).message).toBe(conflict.error);
     expect((caught as ScoutWorkClaimConflictError).conflict.holder?.claimantId).toBe("agent-b");
-    expect(calls).toEqual(["/v1/work/claim"]);
+    expect(calls).toEqual(["/v1/work/update"]);
   });
 });
 

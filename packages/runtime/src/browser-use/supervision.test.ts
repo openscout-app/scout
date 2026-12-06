@@ -1,0 +1,259 @@
+import { describe, expect, test } from "bun:test";
+import type { BrowserActionRequest, BrowserReceipt, ComputerReceipt } from "@openscout/protocol";
+import type { ScoutComputerClient } from "../computer-use/index.js";
+import { BrowserRouter, type BrowserAdapter } from "./adapter.js";
+import {
+  createComputerBrowserSupervision,
+  extractAgentScreenBounds,
+  formatBrowserSupervisionNote,
+  resolveBrowserScreenSpace,
+} from "./supervision.js";
+
+function makeFakeComputerClient(options: {
+  consent?: "active" | "pending";
+  available?: boolean;
+  approveAfterPolls?: number;
+} = {}) {
+  const calls: Array<{ method: string; args: unknown }> = [];
+  const available = options.available ?? true;
+  const consent = options.consent ?? "active";
+  let statusPolls = 0;
+
+  const client: ScoutComputerClient = {
+    async status() {
+      return { source: "scout-computer", available, agentConnected: available };
+    },
+    async driveStatus() {
+      statusPolls += 1;
+      const leaseStatus =
+        options.approveAfterPolls !== undefined && statusPolls >= options.approveAfterPolls
+          ? "driving"
+          : consent === "pending"
+            ? "pending"
+            : "driving";
+      return {
+        connected: available,
+        state: leaseStatus,
+        leases: [
+          {
+            leaseId: "lease-browser-1",
+            agent: "agent-1",
+            task: "Browsing openscout.app",
+            mode: "background",
+            status: leaseStatus,
+            startedAt: "2026-12-02T00:00:00Z",
+            lastActAt: "2026-12-02T00:00:00Z",
+          },
+        ],
+      };
+    },
+    async driveBegin(args): Promise<ComputerReceipt> {
+      calls.push({ method: "driveBegin", args });
+      if (!available) {
+        return { source: "scout-computer", ok: false, action: "drive.begin", error: "Host offline", at: 1 };
+      }
+      return {
+        source: "scout-computer",
+        ok: true,
+        action: "drive.begin",
+        leaseId: "lease-browser-1",
+        data: { consent },
+        at: 1,
+      };
+    },
+    async driveNote(args): Promise<ComputerReceipt> {
+      calls.push({ method: "driveNote", args });
+      return { source: "scout-computer", ok: true, action: "drive.note", leaseId: args.leaseId, at: 1 };
+    },
+    async driveRelease(args): Promise<ComputerReceipt> {
+      calls.push({ method: "driveRelease", args });
+      return { source: "scout-computer", ok: true, action: "drive.release", leaseId: args.leaseId, at: 1 };
+    },
+    async layerOpen(args): Promise<ComputerReceipt> {
+      calls.push({ method: "layerOpen", args });
+      return {
+        source: "scout-computer",
+        ok: true,
+        action: "layer.open",
+        leaseId: args.leaseId,
+        data: {
+          status: "open",
+          screenId: "screen-browser-1",
+          originX: "2560",
+          originY: "0",
+          width: "1440",
+          height: "900",
+          pip: args.pip === false ? "off" : "on",
+        },
+        at: 1,
+      };
+    },
+    async layerClose(args): Promise<ComputerReceipt> {
+      calls.push({ method: "layerClose", args });
+      return { source: "scout-computer", ok: true, action: "layer.close", leaseId: args.leaseId, at: 1 };
+    },
+    async layerStatus() { return { active: true }; },
+    async layerShare() { throw new Error("unused"); },
+    async layerPlace() { throw new Error("unused"); },
+    async layerSnapshot() { throw new Error("unused"); },
+    async layerPip() { throw new Error("unused"); },
+    async listWindows() { throw new Error("unused"); },
+    async screenshot() { throw new Error("unused"); },
+    async focus() { throw new Error("unused"); },
+    async inspect() { throw new Error("unused"); },
+    async act() { throw new Error("unused"); },
+  };
+  return { client, calls };
+}
+
+function makeRecordingAdapter(id: "scout-native" | "scout-companion"): {
+  adapter: BrowserAdapter;
+  requests: BrowserActionRequest[];
+} {
+  const requests: BrowserActionRequest[] = [];
+  return {
+    requests,
+    adapter: {
+      id,
+      async health() {
+        return { id, available: true, mode: id === "scout-native" ? "managed" : "companion" };
+      },
+      async execute(request): Promise<BrowserReceipt> {
+        requests.push(request);
+        return {
+          ok: true,
+          action: request.action,
+          adapter: id,
+          mode: id === "scout-native" ? "managed" : "companion",
+          url: request.url,
+          controlAvailable: true,
+          at: 1,
+        };
+      },
+    },
+  };
+}
+
+describe("Browser Use virtual agent space & supervision", () => {
+  test("defaults managed Chrome to agent space and companion/regular to live space", () => {
+    expect(resolveBrowserScreenSpace({ action: "open", driverId: "a" }, "scout-native")).toBe("agent");
+    expect(resolveBrowserScreenSpace({ action: "open", driverId: "a", screen: "live" }, "scout-native")).toBe("live");
+    expect(resolveBrowserScreenSpace({ action: "open", driverId: "a", mode: "regular" }, "scout-native")).toBe("live");
+    expect(resolveBrowserScreenSpace({ action: "open", driverId: "a" }, "scout-companion")).toBe("live");
+  });
+
+  test("extracts virtual display bounds and formats concise HUD notes", () => {
+    expect(extractAgentScreenBounds({ originX: "2560", originY: "0", width: "1440", height: "900" })).toEqual({
+      x: 2560,
+      y: 0,
+      width: 1440,
+      height: 900,
+    });
+    expect(formatBrowserSupervisionNote({ action: "open", driverId: "a", url: "https://openscout.app/docs" })).toBe(
+      "Browsing openscout.app",
+    );
+    expect(formatBrowserSupervisionNote({ action: "click", driverId: "a", label: "Sign in" })).toBe(
+      'Clicking "Sign in"',
+    );
+  });
+
+  test("opens virtual agent screen with PiP, passes display bounds, updates HUD notes, and closes cleanly", async () => {
+    const { client, calls } = makeFakeComputerClient();
+    const { adapter, requests } = makeRecordingAdapter("scout-native");
+    const router = new BrowserRouter([adapter], {
+      supervision: createComputerBrowserSupervision({ client }),
+    });
+
+    const openReceipt = await router.execute({
+      action: "open",
+      driverId: "agent-1",
+      url: "https://openscout.app",
+    });
+
+    expect(openReceipt.ok).toBe(true);
+    expect(openReceipt.screen).toBe("agent");
+    expect(openReceipt.supervision).toMatchObject({
+      screen: "agent",
+      active: true,
+      leaseId: "lease-browser-1",
+      screenId: "screen-browser-1",
+      pip: true,
+      windowBounds: { x: 2560, y: 0, width: 1440, height: 900 },
+    });
+    expect(requests[0]?.windowBounds).toEqual({ x: 2560, y: 0, width: 1440, height: 900 });
+    expect(calls.map((c) => c.method)).toEqual(["driveBegin", "layerOpen", "driveNote"]);
+    expect(calls[0]?.args).toMatchObject({
+      targets: ["com.google.Chrome", "agent-screen"],
+      tiers: ["read", "act"],
+      screen: "agent",
+    });
+
+    await router.execute({ action: "click", driverId: "agent-1", label: "Get started" });
+    expect(calls.filter((c) => c.method === "driveBegin")).toHaveLength(1);
+    expect(calls.filter((c) => c.method === "layerOpen")).toHaveLength(1);
+
+    await router.execute({ action: "close", driverId: "agent-1", scope: "browser" });
+    expect(calls.map((c) => c.method)).toContain("layerClose");
+    expect(calls.map((c) => c.method)).toContain("driveRelease");
+  });
+
+  test("honors explicit screen='live' without opening virtual agent screen", async () => {
+    const { client, calls } = makeFakeComputerClient();
+    const { adapter, requests } = makeRecordingAdapter("scout-native");
+    const router = new BrowserRouter([adapter], {
+      supervision: createComputerBrowserSupervision({ client }),
+    });
+
+    const receipt = await router.execute({
+      action: "open",
+      driverId: "agent-1",
+      url: "https://openscout.app",
+      screen: "live",
+    });
+
+    expect(receipt.ok).toBe(true);
+    expect(receipt.screen).toBe("live");
+    expect(requests[0]?.windowBounds).toBeUndefined();
+    expect(calls).toEqual([]);
+  });
+
+  test("degrades gracefully when Scout Computer is offline or consent is pending", async () => {
+    const { client } = makeFakeComputerClient({ available: false });
+    const { adapter } = makeRecordingAdapter("scout-native");
+    const router = new BrowserRouter([adapter], {
+      supervision: createComputerBrowserSupervision({ client }),
+    });
+
+    const receipt = await router.execute({
+      action: "open",
+      driverId: "agent-1",
+      url: "https://openscout.app",
+    });
+    expect(receipt.ok).toBe(true);
+    expect(receipt.screen).toBe("agent");
+    expect(receipt.supervision?.active).toBe(false);
+  });
+
+  test("waits for pending operator approval before opening virtual agent screen", async () => {
+    const { client, calls } = makeFakeComputerClient({ consent: "pending", approveAfterPolls: 2 });
+    const { adapter, requests } = makeRecordingAdapter("scout-native");
+    const router = new BrowserRouter([adapter], {
+      supervision: createComputerBrowserSupervision({
+        client,
+        consentWaitMs: 500,
+        consentPollMs: 5,
+      }),
+    });
+
+    const receipt = await router.execute({
+      action: "open",
+      driverId: "agent-1",
+      url: "https://openscout.app",
+    });
+
+    expect(receipt.ok).toBe(true);
+    expect(receipt.supervision?.active).toBe(true);
+    expect(requests[0]?.windowBounds).toEqual({ x: 2560, y: 0, width: 1440, height: 900 });
+    expect(calls.map((c) => c.method)).toEqual(["driveBegin", "layerOpen", "driveNote"]);
+  });
+});

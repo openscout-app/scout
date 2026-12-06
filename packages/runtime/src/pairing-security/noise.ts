@@ -1,19 +1,25 @@
 // Noise Protocol Framework implementation for Pairing.
 //
 // Implements the core Noise machinery (CipherState, SymmetricState,
-// HandshakeState) with two patterns:
+// HandshakeState) with classical and hybrid post-quantum (HFS) patterns:
 //
-//   XX  — mutual authentication, both sides anonymous at first (QR pairing)
-//   IK  — initiator knows responder's key (trusted reconnect)
+//   XX     — mutual authentication, both sides anonymous at first (legacy QR pairing)
+//   IK     — initiator knows responder's key (legacy trusted reconnect)
+//   XXhfs  — XX + ephemeral ML-KEM-768 hybrid forward secrecy (PQ QR pairing)
+//   IKhfs  — IK + ephemeral ML-KEM-768 hybrid forward secrecy (PQ trusted reconnect)
 //
-// Cipher suite: Noise_XX_25519_AESGCM_SHA256
+// Cipher suites:
+//   Classical: Noise_{XX,IK}_25519_AESGCM_SHA256
+//   Hybrid PQ: Noise_{XXhfs,IKhfs}_25519+MLKEM768_AESGCM_SHA256
 //
 // Built on @noble/* libraries (audited, zero-dep, pure JS):
 //   - @noble/curves: X25519 key agreement
+//   - @noble/post-quantum: FIPS 203 ML-KEM-768 key encapsulation
 //   - @noble/ciphers: AES-256-GCM
 //   - @noble/hashes: SHA-256, HKDF
 
 import { x25519 } from "@noble/curves/ed25519.js";
+import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import { gcm } from "@noble/ciphers/aes.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { hkdf } from "@noble/hashes/hkdf.js";
@@ -27,9 +33,14 @@ export interface KeyPair {
   privateKey: Uint8Array;  // 32 bytes
 }
 
+export interface KemKeyPair {
+  publicKey: Uint8Array;   // 1184 bytes (FIPS 203 ML-KEM-768)
+  secretKey: Uint8Array;   // 2400 bytes (FIPS 203 ML-KEM-768)
+}
+
 export type Role = "initiator" | "responder";
 
-export type HandshakePattern = "XX" | "IK";
+export type HandshakePattern = "XX" | "IK" | "XXhfs" | "IKhfs";
 
 /** The result of a completed handshake. */
 export interface NoiseSession {
@@ -41,6 +52,10 @@ export interface NoiseSession {
   remoteStaticKey: Uint8Array;
   /** The handshake hash — unique channel binding value. */
   handshakeHash: Uint8Array;
+  /** True when the session completed a hybrid post-quantum (ML-KEM-768 + X25519) handshake. */
+  postQuantum: boolean;
+  /** 32-byte session-bound key material for v2 sealed push notifications (derived from Noise ck + h). */
+  pushSecret: Uint8Array;
 }
 
 // ---------------------------------------------------------------------------
@@ -50,9 +65,34 @@ export interface NoiseSession {
 const DHLEN = 32;
 const HASHLEN = 32;
 const TAGLEN = 16;
+export const MLKEM768_PUBLIC_KEY_BYTES = 1184;
+export const MLKEM768_SECRET_KEY_BYTES = 2400;
+export const MLKEM768_CIPHERTEXT_BYTES = 1088;
 
 // Max nonce before rekey is needed (2^64 - 1 in practice, but we use Number).
 const MAX_NONCE = Number.MAX_SAFE_INTEGER;
+
+// ---------------------------------------------------------------------------
+// Pattern helpers
+// ---------------------------------------------------------------------------
+
+export function isHybridPattern(pattern: HandshakePattern): boolean {
+  return pattern === "XXhfs" || pattern === "IKhfs";
+}
+
+export function toHybridPattern(pattern: HandshakePattern): "XXhfs" | "IKhfs" {
+  return pattern === "IK" || pattern === "IKhfs" ? "IKhfs" : "XXhfs";
+}
+
+export function toClassicalPattern(pattern: HandshakePattern): "XX" | "IK" {
+  return pattern === "IK" || pattern === "IKhfs" ? "IK" : "XX";
+}
+
+export function noiseProtocolName(pattern: HandshakePattern): string {
+  return isHybridPattern(pattern)
+    ? `Noise_${pattern}_25519+MLKEM768_AESGCM_SHA256`
+    : `Noise_${pattern}_25519_AESGCM_SHA256`;
+}
 
 // ---------------------------------------------------------------------------
 // Key generation
@@ -62,6 +102,11 @@ export function generateKeyPair(): KeyPair {
   const privateKey = x25519.utils.randomSecretKey();
   const publicKey = x25519.getPublicKey(privateKey);
   return { publicKey, privateKey };
+}
+
+export function generateKemKeyPair(): KemKeyPair {
+  const { publicKey, secretKey } = ml_kem768.keygen();
+  return { publicKey, secretKey };
 }
 
 export function dh(privateKey: Uint8Array, publicKey: Uint8Array): Uint8Array {
@@ -83,6 +128,11 @@ class CipherState {
 
   hasKey(): boolean {
     return this.key !== null;
+  }
+
+  destroy(): void {
+    this.key?.fill(0);
+    this.key = null;
   }
 
   encryptWithAd(ad: Uint8Array, plaintext: Uint8Array): Uint8Array {
@@ -173,6 +223,16 @@ class SymmetricState {
     const k2 = output.slice(32, 64);
     return [new CipherState(k1), new CipherState(k2)];
   }
+
+  deriveSessionSecret(label: string): Uint8Array {
+    return hkdf(sha256, this.ck, new TextEncoder().encode(label), this.h, 32);
+  }
+
+  destroy(): void {
+    this.ck.fill(0);
+    this.h.fill(0);
+    this.cipher.destroy();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -181,7 +241,10 @@ class SymmetricState {
 
 // Pattern definitions.
 // Each message is an array of tokens processed in order.
-// "e" = ephemeral key, "s" = static key, "ee"/"es"/"se"/"ss" = DH operations.
+// "e" = ephemeral X25519 key, "s" = static X25519 key,
+// "ee"/"es"/"se"/"ss" = X25519 DH operations,
+// "e1" = ephemeral ML-KEM-768 encapsulation key (Noise HFS),
+// "ekem1" = ML-KEM-768 encapsulation/decapsulation ciphertext + mixKey (Noise HFS).
 
 const PATTERNS: Record<HandshakePattern, { pre: string[][]; messages: string[][] }> = {
   XX: {
@@ -200,23 +263,42 @@ const PATTERNS: Record<HandshakePattern, { pre: string[][]; messages: string[][]
       ["e", "ee", "se"],        // ← e, ee, se
     ],
   },
+  XXhfs: {
+    pre: [],
+    messages: [
+      ["e", "e1"],                        // → e, e1
+      ["e", "ee", "ekem1", "s", "es"],   // ← e, ee, ekem1, s, es
+      ["s", "se"],                        // → s, se
+    ],
+  },
+  IKhfs: {
+    // Pre-message: initiator knows responder's existing static X25519 key.
+    pre: [[], ["s"]],
+    messages: [
+      ["e", "es", "e1", "s", "ss"],      // → e, es, e1, s, ss
+      ["e", "ee", "ekem1", "se"],        // ← e, ee, ekem1, se
+    ],
+  },
 };
 
 export class NoiseHandshake {
   private ss: SymmetricState;
   private s: KeyPair;                          // local static
-  private e: KeyPair | null = null;            // local ephemeral
+  private e: KeyPair | null = null;            // local ephemeral X25519
+  private e1: KemKeyPair | null = null;        // local ephemeral ML-KEM-768
   private rs: Uint8Array | null = null;        // remote static public
-  private re: Uint8Array | null = null;        // remote ephemeral public
+  private re: Uint8Array | null = null;        // remote ephemeral X25519 public
+  private re1: Uint8Array | null = null;       // remote ephemeral ML-KEM-768 public
   private role: Role;
+  private patternName: HandshakePattern;
   private pattern: string[][];
   private messageIndex = 0;
 
   /**
-   * @param pattern   XX or IK
+   * @param pattern   XX, IK, XXhfs, or IKhfs
    * @param role      initiator or responder
    * @param staticKey local static key pair
-   * @param remoteStaticKey  remote static public key (required for IK initiator)
+   * @param remoteStaticKey  remote static public key (required for IK/IKhfs initiator)
    */
   constructor(
     pattern: HandshakePattern,
@@ -224,10 +306,11 @@ export class NoiseHandshake {
     staticKey: KeyPair,
     remoteStaticKey?: Uint8Array,
   ) {
-    const protocolName = `Noise_${pattern}_25519_AESGCM_SHA256`;
+    const protocolName = noiseProtocolName(pattern);
     this.ss = new SymmetricState(protocolName);
     this.s = staticKey;
     this.role = role;
+    this.patternName = pattern;
     this.pattern = PATTERNS[pattern].messages;
 
     // Process pre-messages — mix known static keys into the hash.
@@ -269,6 +352,16 @@ export class NoiseHandshake {
     return this.messageIndex >= this.pattern.length;
   }
 
+  /** True when the handshake uses a hybrid post-quantum pattern (XXhfs / IKhfs). */
+  isPostQuantum(): boolean {
+    return isHybridPattern(this.patternName);
+  }
+
+  /** Active handshake pattern name. */
+  getPattern(): HandshakePattern {
+    return this.patternName;
+  }
+
   /**
    * Write the next handshake message (our turn to send).
    * Returns the message bytes to transmit.
@@ -287,6 +380,24 @@ export class NoiseHandshake {
           this.e = generateKeyPair();
           parts.push(this.e.publicKey);
           this.ss.mixHash(this.e.publicKey);
+          break;
+        }
+        case "e1": {
+          this.e1 = generateKemKeyPair();
+          parts.push(this.ss.encryptAndHash(this.e1.publicKey));
+          break;
+        }
+        case "ekem1": {
+          if (!this.re1 || this.re1.length !== MLKEM768_PUBLIC_KEY_BYTES) {
+            throw new Error("Noise: missing remote ML-KEM-768 ephemeral key for ekem1");
+          }
+          const { cipherText, sharedSecret } = ml_kem768.encapsulate(this.re1);
+          parts.push(this.ss.encryptAndHash(cipherText));
+          try {
+            this.ss.mixKey(sharedSecret);
+          } finally {
+            sharedSecret.fill(0);
+          }
           break;
         }
         case "s": {
@@ -322,14 +433,54 @@ export class NoiseHandshake {
     for (const token of tokens) {
       switch (token) {
         case "e": {
+          if (offset + DHLEN > message.length) throw new Error("Noise: message too short");
           this.re = message.slice(offset, offset + DHLEN);
           offset += DHLEN;
           this.ss.mixHash(this.re);
           break;
         }
+        case "e1": {
+          const len = this.ss["cipher"].hasKey()
+            ? MLKEM768_PUBLIC_KEY_BYTES + TAGLEN
+            : MLKEM768_PUBLIC_KEY_BYTES;
+          if (offset + len > message.length) throw new Error("Noise: message too short for e1");
+          const temp = message.slice(offset, offset + len);
+          offset += len;
+          const ek = this.ss.decryptAndHash(temp);
+          if (ek.length !== MLKEM768_PUBLIC_KEY_BYTES) {
+            throw new Error("Noise: invalid ML-KEM-768 ephemeral key length");
+          }
+          this.re1 = ek;
+          break;
+        }
+        case "ekem1": {
+          if (!this.e1) throw new Error("Noise: missing local ML-KEM-768 ephemeral key for ekem1");
+          const len = this.ss["cipher"].hasKey()
+            ? MLKEM768_CIPHERTEXT_BYTES + TAGLEN
+            : MLKEM768_CIPHERTEXT_BYTES;
+          if (offset + len > message.length) throw new Error("Noise: message too short for ekem1");
+          const temp = message.slice(offset, offset + len);
+          offset += len;
+          const cipherText = this.ss.decryptAndHash(temp);
+          if (cipherText.length !== MLKEM768_CIPHERTEXT_BYTES) {
+            throw new Error("Noise: invalid ML-KEM-768 ciphertext length");
+          }
+          const localKem = this.e1;
+          this.e1 = null; // Destroy ephemeral secret key immediately after decapsulation
+          let sharedSecret: Uint8Array | undefined;
+          try {
+            sharedSecret = ml_kem768.decapsulate(cipherText, localKem.secretKey);
+            this.ss.mixKey(sharedSecret);
+          } finally {
+            localKem.secretKey.fill(0);
+            sharedSecret?.fill(0);
+          }
+          break;
+        }
         case "s": {
           // If the cipher has a key, the static key is encrypted (+ 16 byte tag).
           const len = this.ss["cipher"].hasKey() ? DHLEN + TAGLEN : DHLEN;
+          if (offset + len > message.length) throw new Error("Noise: message too short");
           const temp = message.slice(offset, offset + len);
           offset += len;
           this.rs = this.ss.decryptAndHash(temp);
@@ -357,6 +508,16 @@ export class NoiseHandshake {
 
     const [c1, c2] = this.ss.split();
     const handshakeHash = this.ss.getHandshakeHash();
+    const postQuantum = isHybridPattern(this.patternName);
+    const pushSecret = this.ss.deriveSessionSecret("openscout.push.v2");
+
+    // Zeroize ephemeral handshake key material and chaining state once transport
+    // cipher states and session-bound secrets have been derived.
+    this.e?.privateKey.fill(0);
+    this.e = null;
+    this.e1?.secretKey.fill(0);
+    this.e1 = null;
+    this.ss.destroy();
 
     // c1 is initiator→responder, c2 is responder→initiator.
     const [sendCipher, recvCipher] =
@@ -371,6 +532,8 @@ export class NoiseHandshake {
       },
       remoteStaticKey: new Uint8Array(this.rs),
       handshakeHash,
+      postQuantum,
+      pushSecret,
     };
   }
 
@@ -393,7 +556,12 @@ export class NoiseHandshake {
     if (!myPrivate) throw new Error(`Noise: missing local ${myType} key for DH(${token})`);
     if (!theirPublic) throw new Error(`Noise: missing remote ${theirType} key for DH(${token})`);
 
-    this.ss.mixKey(dh(myPrivate, theirPublic));
+    const shared = dh(myPrivate, theirPublic);
+    try {
+      this.ss.mixKey(shared);
+    } finally {
+      shared.fill(0);
+    }
   }
 }
 
