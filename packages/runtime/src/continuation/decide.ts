@@ -4,6 +4,7 @@ import {
   DEFAULT_CONTINUATION_LEVEL,
   type ContinuationLevel,
 } from "./policy.js";
+import { safeSingleCommandWords } from "./rules.js";
 
 export type ContinuationRisk =
   | "workspace"
@@ -55,7 +56,7 @@ const WORKSPACE_COMMAND = new RegExp([
   "^(?:cargo|go|swift)\\s+(?:test|build|check|vet)(?:\\s|$)",
   "^(?:pytest|tsc|make)(?:\\s|$)",
   "^(?:ls|pwd|cat|head|tail|wc|grep|rg)(?:\\s|$)",
-  "^git\\s+(?:status|diff|log|show)(?:\\s|$)",
+  "^git\\s+(?:status|diff|log|show|rev-parse|merge-base|worktree\\s+list)(?:\\s|$)",
 ].join("|"));
 
 export function classifyContinuationRisk(command: string | null | undefined): ContinuationRisk {
@@ -63,13 +64,15 @@ export function classifyContinuationRisk(command: string | null | undefined): Co
   if (!value) return "unknown";
   if (DESTRUCTIVE.test(value)) return "destructive";
   if (SECRETS.test(value)) return "secrets";
-  if (SHELL_META.test(value)) return "unknown";
-  if (PUBLISH.test(value)) return "publish";
-  if (OUTSIDE_PATH.test(value.replace(/\bhttps?:\/\/\S+/giu, ""))) return "unknown";
-  if (NETWORK.test(value)) return "network";
-  if (IDENTITY.test(value)) return "identity";
-  if (/^gh(?:\s|$)/.test(value)) return classifyGh(value.split(/\s+/));
-  if (WORKSPACE_COMMAND.test(value)) return "workspace";
+  const words = safeSingleCommandWords(value);
+  if (!words) return "unknown";
+  const normalized = words.join(" ");
+  if (PUBLISH.test(normalized)) return "publish";
+  if (words.some((word) => OUTSIDE_PATH.test(word.replace(/\bhttps?:\/\/\S+/giu, "")))) return "unknown";
+  if (NETWORK.test(normalized)) return "network";
+  if (IDENTITY.test(normalized)) return "identity";
+  if (words[0] === "gh") return classifyGh(words);
+  if (WORKSPACE_COMMAND.test(normalized)) return "workspace";
   return "unknown";
 }
 

@@ -49,6 +49,25 @@ describe("BrowserRouter", () => {
     expect(fallback.adapter).toBe("browser-use");
   });
 
+  test("honors mode=managed/regular and mode=companion when adapter is omitted", async () => {
+    const router = new BrowserRouter([
+      fakeAdapter("scout-companion", true, "companion"),
+      fakeAdapter("scout-native", true, "managed"),
+      fakeAdapter("scout-safari", true, "managed"),
+    ]);
+    const managed = await router.execute({ action: "open", driverId: "agent-1", mode: "managed", url: "https://example.com" });
+    expect(managed.ok).toBe(true);
+    expect(managed.adapter).toBe("scout-native");
+
+    const regular = await router.execute({ action: "open", driverId: "agent-1", mode: "regular", url: "https://example.com" });
+    expect(regular.ok).toBe(true);
+    expect(regular.adapter).toBe("scout-native");
+
+    const companion = await router.execute({ action: "open", driverId: "agent-1", mode: "companion", url: "https://example.com" });
+    expect(companion.ok).toBe(true);
+    expect(companion.adapter).toBe("scout-companion");
+  });
+
   test("enforces single-driver lease exclusivity", async () => {
     const router = new BrowserRouter([fakeAdapter("scout-companion", true, "companion")], { now: () => 10_000 });
     const acquired = await router.acquireLease({ driverId: "agent-a" });

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
@@ -211,6 +211,7 @@ describe("scout permission-hook antigravity", () => {
           cwd: "/tmp/workspace",
           toolName: "run_command",
           toolInput: { CommandLine: "bun test", BypassSandbox: false },
+          requestKey: "t1",
           escalate: false,
         },
       }]);
@@ -280,9 +281,43 @@ describe("scout permission-hook antigravity", () => {
         workspacePaths: ["/tmp/workspace"],
         toolCall: { id: "w1", name: "write_file", args: { Path: outside } },
       }), { ...write.deps, recordsDirectory, now: () => now });
-      expect(write.posts[0]).toMatchObject({ body: { toolName: "write_file", escalate: true } });
+      expect(write.posts[0]).toMatchObject({ body: { toolName: "write_file", escalate: true, requestKey: "w1" } });
     } finally {
       rmSync(recordsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  test("records a bounded allow-cache window on no_escalation and revokes it on policy decisions", async () => {
+    const recordsDirectory = mkdtempSync(join(tmpdir(), "scout-agy-cache-rec-"));
+    const allowCacheDirectory = mkdtempSync(join(tmpdir(), "scout-agy-cache-dir-"));
+    const sessionId = "4b213f37-7348-47d7-bf30-7263a39ffbbf";
+    const now = 1_800_000_000_000;
+    try {
+      const read = runtime([{ skipped: "no_escalation", allowCacheSeconds: 120 }]);
+      await handleAntigravityPermissionHook(JSON.stringify({
+        hookEventName: "PreToolUse",
+        conversationId: sessionId,
+        cwd: "/tmp/workspace",
+        workspacePaths: ["/tmp/workspace"],
+        toolCall: { id: "r1", name: "read_file", args: { Path: "/tmp/workspace/a.ts" } },
+      }), { ...read.deps, recordsDirectory, allowCacheDirectory, now: () => now });
+      expect(read.out).toEqual(['{"decision":"ask"}\n']);
+      expect(existsSync(join(allowCacheDirectory, "antigravity_allow_until"))).toBe(true);
+      expect(existsSync(join(allowCacheDirectory, "antigravity_allow_until.revoked"))).toBe(false);
+
+      const allowed = runtime([{ decision: "allow", reason: "allow rule", grant: "project:/tmp/workspace" }]);
+      await handleAntigravityPermissionHook(JSON.stringify({
+        hookEventName: "PreToolUse",
+        conversationId: sessionId,
+        cwd: "/tmp/workspace",
+        workspacePaths: ["/tmp/workspace"],
+        toolCall: { id: "r2", name: "read_file", args: { Path: "/tmp/workspace/b.ts" } },
+      }), { ...allowed.deps, recordsDirectory, allowCacheDirectory, now: () => now + 1_000 });
+      expect(allowed.out).toEqual(['{"decision":"allow"}\n']);
+      expect(existsSync(join(allowCacheDirectory, "antigravity_allow_until.revoked"))).toBe(true);
+    } finally {
+      rmSync(recordsDirectory, { recursive: true, force: true });
+      rmSync(allowCacheDirectory, { recursive: true, force: true });
     }
   });
 });
