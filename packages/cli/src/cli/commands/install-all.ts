@@ -284,10 +284,24 @@ function installPackage(
 
   if (options.check) {
     const held = foreignBefore.filter((entry) => entry.current);
-    const notes = held.map((entry) => `\`${entry.name}\` runs ${entry.current}`);
+    if (!needsInstall && held.length > 0 && !options.force) {
+      const notes = held.map((entry) => `\`${entry.name}\` runs ${entry.current}; --force points it at the package`);
+      return {
+        part: "cli",
+        status: "held",
+        before,
+        after: before,
+        message: [`${SCOUT_PACKAGE_NAME} ${target} is installed`, ...notes].join("; "),
+      };
+    }
+    const notes = held.map((entry) =>
+      options.force
+        ? `\`${entry.name}\` runs ${entry.current} → package`
+        : `\`${entry.name}\` runs ${entry.current}; --force points it at the package`,
+    );
     return {
       part: "cli",
-      status: needsInstall || held.length > 0 ? "would-change" : "up-to-date",
+      status: needsInstall ? "would-change" : "up-to-date",
       before,
       after: before,
       message: [
@@ -430,7 +444,7 @@ function installRuntime(
 
   if (!runsPackage && !options.force) {
     return part(
-      options.check ? "would-change" : "held",
+      "held",
       `the runtime service runs from ${owner ?? "an unknown location"}; --force moves it onto the ${target} package`,
       owner,
       owner,
@@ -545,7 +559,7 @@ function installApp(
   if (elsewhere.length > 0 && !options.force) {
     return {
       part: "app",
-      status: options.check ? "would-change" : "held",
+      status: "held",
       before,
       after: before,
       message: `Scout runs from ${elsewhere.join(", ")}; --force installs ${bundlePath} ${target}, and the installer stops menu helpers from other copies`,
@@ -638,15 +652,29 @@ const PART_NAMES: Record<InstallAllPart, string> = {
   web: "Web app",
 };
 
+export const UPDATE_AVAILABLE_EXIT_CODE = 10;
+
+/**
+ * Scriptable exit code for `--check`:
+ *   0  — up to date (no actionable changes to apply)
+ *   10 — update / change available
+ *   1  — check failed
+ */
+export function updateCheckExitCode(result: InstallAllResult): 0 | 1 | 10 {
+  if (result.parts.some((part) => part.status === "failed")) return 1;
+  if (result.parts.some((part) => part.status === "would-change")) return UPDATE_AVAILABLE_EXIT_CODE;
+  return 0;
+}
+
 export function renderInstallAllResult(result: InstallAllResult): string {
   const lines = [
     `Scout ${result.target}${result.check ? " (check only)" : ""}`,
-    ...result.parts.map((part) => `  ${PART_NAMES[part.part].padEnd(8)} ${STATUS_WORDS[part.status].padEnd(12)} ${part.message}`),
+    ...result.parts.map((part) => `  ${PART_NAMES[part.part].padEnd(8)} ${STATUS_WORDS[part.status].padEnd(13)} ${part.message}`),
   ];
   if (result.backup) lines.push(`  Service file before this run: ${result.backup}`);
   for (const note of result.notes ?? []) lines.push(`  ${note}`);
-  const held = result.parts.filter((part) => part.status === "held" || part.status === "would-change");
-  if (!result.check && held.length > 0 && !result.force) {
+  const held = result.parts.filter((part) => part.status === "held");
+  if (held.length > 0 && !result.force) {
     lines.push(result.parts.some((part) => part.part === "app")
       ? "  Run `scout install --all --force` to move the held parts onto the release."
       : "  Run `scout update --force` to move the held parts onto the release.");
@@ -683,12 +711,17 @@ export async function runInstallAll(
     // No package is installed yet, so nothing can read the app or the web app.
     const why = `reported after the ${target} package is installed`;
     const service = readServiceFile(deps, join(deps.home, "Library", "LaunchAgents", `${SHARED_SERVICE_LABEL}.plist`));
+    const serviceHeld = Boolean(service && !serviceRunsPackage(deps, service, layout.packageDirectory) && !options.force);
     parts.push({
       part: "runtime",
-      status: service ? "would-change" : "skipped",
+      status: !service ? "skipped" : serviceHeld ? "held" : "would-change",
       before: service ? serviceOwner(service) : null,
       after: null,
-      message: service ? `the runtime service runs from ${serviceOwner(service)}` : "no runtime service; `scout setup` creates it",
+      message: !service
+        ? "no runtime service; `scout setup` creates it"
+        : serviceHeld
+          ? `the runtime service runs from ${serviceOwner(service) ?? "an unknown location"}; --force moves it onto the ${target} package`
+          : `the runtime service runs from ${serviceOwner(service)}`,
     });
     if (includeApp) parts.push({ part: "app", status: "would-change", before: null, after: null, message: why });
     if (includeWeb) parts.push({ part: "web", status: "would-change", before: null, after: null, message: why });

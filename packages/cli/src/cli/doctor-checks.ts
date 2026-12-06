@@ -27,7 +27,7 @@ export function doctorBunReport(version = process.versions.bun) {
     supported: supportedBunVersion(version), upgrade: "bun upgrade" };
 }
 
-export const DOCTOR_CHECK_NAMES = ["broker", "native", "runtimes", "mesh-bridge", "mesh-identity", "shared-mcp", "probes", "post-quantum"] as const;
+export const DOCTOR_CHECK_NAMES = ["broker", "store", "native", "runtimes", "mesh-bridge", "mesh-identity", "shared-mcp", "probes", "post-quantum"] as const;
 export type DoctorCheckName = typeof DOCTOR_CHECK_NAMES[number];
 export type DoctorCheck = {
   name: DoctorCheckName;
@@ -35,6 +35,26 @@ export type DoctorCheck = {
   detail: string;
   next?: string;
 };
+export type DoctorAssessmentState = "ready" | "impaired" | "inconclusive";
+
+export function coreServiceStateToDoctorState(state: "working" | "starting" | "impaired" | "inconclusive"): DoctorCheck["state"] {
+  if (state === "working") return "working";
+  if (state === "impaired") return "impaired";
+  return "inconclusive";
+}
+
+export function assessDoctorChecks(
+  checks: readonly Pick<DoctorCheck, "state">[],
+  bunSupported = true,
+): DoctorAssessmentState {
+  if (!bunSupported || checks.some(check => check.state === "impaired")) return "impaired";
+  if (checks.some(check => check.state === "inconclusive")) return "inconclusive";
+  return "ready";
+}
+
+export function doctorExitCode(assessment: DoctorAssessmentState): 0 | 1 | 2 {
+  return assessment === "ready" ? 0 : assessment === "impaired" ? 1 : 2;
+}
 export const DOCTOR_CHECK_TIMEOUT_MS = 6_000;
 const NEXT_DETAIL = "scout doctor --detail";
 const brief = (text: string): string => text.replace(/\s+/g, " ").slice(0, 360);
@@ -125,6 +145,39 @@ export function doctorMeshIdentityCheck(report: NodeIdentityInspection, now = Da
     detail: brief(`This host has a new mesh identity ${key} (created ${new Date(report.origin.at).toISOString()}); peers must re-approve it.`),
   };
   return { name, state: "working", detail: brief(`Mesh identity ${key} in ${report.home.directory}.`) };
+}
+
+/** Verify that the CLI and installed runtime service point at the same store directory. Read-only. */
+export function doctorStoreCheck(input: {
+  env?: NodeJS.ProcessEnv;
+  resolution?: SharedMcpSupportResolution;
+} = {}): DoctorCheck {
+  const env = input.env ?? process.env;
+  const resolution = input.resolution ?? resolveSharedMcpSupportDirectories({ env });
+  const source = resolution.serviceSupportSource ? ` (${resolution.serviceSupportSource})` : "";
+  if (resolution.mismatch && resolution.serviceSupportDirectory) {
+    return {
+      name: "store",
+      state: "impaired",
+      detail: brief(
+        `Store directory mismatch: CLI uses ${resolution.cliSupportDirectory}, `
+        + `but service${source} uses ${resolution.serviceSupportDirectory}.`,
+      ),
+      next: `Align OPENSCOUT_SUPPORT_DIRECTORY in the service definition with ${resolution.cliSupportDirectory} before restarting the runtime.`,
+    };
+  }
+  if (resolution.serviceSupportDirectory) {
+    return {
+      name: "store",
+      state: "working",
+      detail: brief(`CLI and service use ${resolution.cliSupportDirectory}${source}.`),
+    };
+  }
+  return {
+    name: "store",
+    state: "working",
+    detail: brief(`CLI uses ${resolution.cliSupportDirectory} (no service store definition found to compare).`),
+  };
 }
 
 export async function doctorSharedMcpCheck(input: {
@@ -226,6 +279,9 @@ export function doctorPostQuantumCheck(
 /** Internal read-only worker. Never routes through startup maintenance. */
 export async function collectDoctorCheck(name: DoctorCheckName, context: ScoutCommandContext): Promise<DoctorCheck> {
   switch (name) {
+    case "store": {
+      return doctorStoreCheck({ env: context.env });
+    }
     case "mesh-bridge": {
       // Use the publisher's real selection rules; constructing its credential source does not read a secret.
       const config = resolveMeshRendezvousPublishConfig(context.env);
@@ -339,17 +395,22 @@ export async function runDoctorCheck(
 }
 
 export function renderDoctorCheck(check: DoctorCheck): string {
-  return `${check.state === "working" ? "OK" : check.state === "impaired" ? "FAIL" : "?"} ${check.name}: ${brief(check.detail)}`;
+  const head = `${check.state === "working" ? "OK" : check.state === "impaired" ? "FAIL" : "?"} ${check.name}: ${brief(check.detail)}`;
+  if (check.state !== "working" && check.next) {
+    return `${head}\n  → ${brief(check.next)}`;
+  }
+  return head;
 }
 
-export function renderDoctorAssessment(checks: DoctorCheck[]): string {
+export function renderDoctorAssessment(checks: DoctorCheck[], bunSupported = true): string {
   const working = checks.filter(check => check.state === "working");
   const impaired = checks.filter(check => check.state === "impaired");
   const unknown = checks.filter(check => check.state === "inconclusive");
+  const assessment = assessDoctorChecks(checks, bunSupported);
   const next = checks.find(check => check.name === "broker" && check.state !== "working")?.next
     ?? impaired.find(check => check.next)?.next ?? unknown.find(check => check.next)?.next;
   return [
-    `Assessment: ${impaired.length ? "impaired" : unknown.length ? "inconclusive" : "ready"} — ${working.length} working, ${impaired.length} impaired, ${unknown.length} inconclusive.`,
+    `Assessment: ${assessment} — ${working.length} working, ${impaired.length} impaired, ${unknown.length} inconclusive.`,
     `Works: ${working.map(check => check.name).join(", ") || "none confirmed"}.`,
     ...(impaired.length ? [`Impaired: ${impaired.map(check => check.name).join(", ")}.`] : []),
     ...(unknown.length ? [`Inconclusive: ${unknown.map(check => check.name).join(", ")} (not a confirmed failure).`] : []),

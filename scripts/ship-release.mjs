@@ -45,7 +45,7 @@ const DOCS_VERSION_SOURCE = "docs.json";
 const REGISTRY_SERVER_SOURCE = "packages/cli/server.json";
 const LOCKFILE_SOURCE = "bun.lock";
 const APP_VERSION_PATTERN =
-  /export const SCOUT_APP_VERSION = process\.env\.SCOUT_APP_VERSION\?\.trim\(\) \|\| "([^"]+)";/;
+  /export const SCOUT_APP_VERSION = (?:process\.env\.SCOUT_APP_VERSION\?\.trim\(\) \|\| )?"([^"]+)";/;
 
 function usage() {
   return [

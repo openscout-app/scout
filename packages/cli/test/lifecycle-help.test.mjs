@@ -35,7 +35,7 @@ for (const wrapper of ["packages/runtime/bin/openscout-runtime.mjs", "packages/c
           cwd: dir, timeout: 3000, encoding: "utf8",
           env: { ...process.env, HOME: join(dir, "home"), PATH: "", OPENSCOUT_RUNTIME_HOST: "node", SCOUT_TEST_IMPORT_MARKER: marker },
         });
-        for (const args of [["install", "--help"], ["help", "install"], ["app", "help"], ["help", "setup"], ["--help", "up"], ["--json", "app", "restart", "--help"], ["relay", "app", "help"]]) {
+        for (const args of [["install", "--help"], ["help", "install"], ["desktop", "help"], ["app", "help"], ["help", "setup"], ["--help", "up"], ["--json", "desktop", "restart", "--help"], ["--json", "app", "restart", "--help"], ["relay", "app", "help"]]) {
           const result = run(args);
           assert.equal(result.status, 0, result.stderr);
           assert.match(result.stdout, /Usage:/);
@@ -47,7 +47,7 @@ for (const wrapper of ["packages/runtime/bin/openscout-runtime.mjs", "packages/c
           }
         }
         for (const args of [
-          ["app", "restart", "extra"], ["app", "restart", "--timeout="], ["setup", "--source-root="],
+          ["desktop", "restart", "extra"], ["app", "restart", "extra"], ["app", "restart", "--timeout="], ["setup", "--source-root="],
           ["setup", "--context-root", "--source-root=x"], ["--json", "app", "restart", "--unsupported"],
           ["up", ".", "--name="], ["up", ".", "extra"], ["relay", "app", "restart", "extra"],
           ["setup", "--default-harness=unknown"],
@@ -58,7 +58,7 @@ for (const wrapper of ["packages/runtime/bin/openscout-runtime.mjs", "packages/c
           assert.match(result.stderr, /unexpected|invalid|missing/);
           assert.equal(existsSync(marker), false, JSON.stringify(args));
         }
-        for (const args of [["up", ".", "--json"], ["--json", "up", "."], ["setup", "--source-root=.", "--json"], ["app", "restart", "--timeout=90s"]]) {
+        for (const args of [["up", ".", "--json"], ["--json", "up", "."], ["setup", "--source-root=.", "--json"], ["desktop", "restart", "--timeout=90s"], ["app", "restart", "--timeout=90s"]]) {
           // Valid inputs reach the poisoned runtime; the test never starts services.
           assert.match(run(args).stderr, /LIFECYCLE ENTRY IMPORTED/);
           assert.equal(existsSync(marker), true, JSON.stringify(args));

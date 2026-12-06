@@ -44,7 +44,7 @@ export function scoutCommandHelp(path: string[], version: string, env: NodeJS.Pr
   const tree = grammarView(grammar);
   flags = [...new Map(flags.map(flag => [flag.name, flag])).values()];
   const usage = `scout ${path.join(" ")}${Object.keys(tree.subcommands).length ? " <subcommand>" : ""} [options]`;
-  const lifecycleMarkdown: Record<string, string> = { app: renderAppCommandHelp(), install: INSTALL_HELP, setup: SETUP_HELP, up: UP_HELP };
+  const lifecycleMarkdown: Record<string, string> = { desktop: renderAppCommandHelp(), app: renderAppCommandHelp(), install: INSTALL_HELP, setup: SETUP_HELP, up: UP_HELP };
   const markdown = lifecycleMarkdown[name] ?? [`Usage: ${usage}`, "", registration!.summary,
     ...(flags.length ? ["", "Flags:", ...flags.map(flag => `  ${flag.name}${flag.takesValue ? " <value>" : ""}`)] : []),
     ...(Object.keys(tree.subcommands).length ? ["", "Subcommands:", ...Object.keys(tree.subcommands).map(child => `  ${child}`)] : []),

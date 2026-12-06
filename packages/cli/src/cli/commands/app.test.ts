@@ -202,7 +202,7 @@ describe("selectInstalledAppBundle", () => {
 describe("assertAppNotOlderThanCli", () => {
   test("refuses an app whose major.minor is older than the CLI, with the next step", () => {
     expect(() => assertAppNotOlderThanCli("/Applications/Scout.app", "0.6.1", "0.7.1")).toThrow(
-      "Scout.app 0.6.1 at /Applications/Scout.app is older than this CLI (0.7.1). Run `scout app update`.",
+      "Scout.app 0.6.1 at /Applications/Scout.app is older than this CLI (0.7.1). Run `scout desktop update`.",
     );
     expect(() => assertAppNotOlderThanCli("/Applications/Scout.app", "0.9.4", "1.0.0")).toThrow("older than this CLI");
   });
@@ -243,7 +243,7 @@ describe("runAppCommand help", () => {
       },
     } as unknown as Parameters<typeof runAppCommand>[0];
     await runAppCommand(context, ["restart", "--help"]);
-    expect(written[0]).toContain("scout app — install, update, and run the Scout desktop apps");
+    expect(written[0]).toContain("scout desktop — install, update, and run the Scout desktop apps");
   });
 
   test("install and update help is the installer's help", async () => {
@@ -256,7 +256,7 @@ describe("runAppCommand help", () => {
         },
       } as unknown as Parameters<typeof runAppCommand>[0];
       await runAppCommand(context, args);
-      expect(written[0]).toContain("scout app install — install or update the signed Scout desktop apps");
+      expect(written[0]).toContain("scout desktop install — install or update the signed Scout desktop apps");
     }
   });
 });

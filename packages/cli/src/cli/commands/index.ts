@@ -5,7 +5,8 @@ export type ScoutCommandHandler = (context: ScoutCommandContext, args: string[])
 
 export type ScoutCommandName =
     | "permission-hook"
-| "app"
+  | "desktop"
+  | "app"
   | "status"
   | "quarantine"
   | "lifecycle"
@@ -107,6 +108,7 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
   switch (name) {
     case "integration":
       return (await import("./integration.ts")).runIntegrationCommand;
+    case "desktop":
     case "app":
       return (await import("./app.ts")).runAppCommand;
     case "quarantine":

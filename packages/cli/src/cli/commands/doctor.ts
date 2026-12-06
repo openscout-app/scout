@@ -1,7 +1,18 @@
 import { loadScoutCoreReport, resolveScoutCoreReportTarget } from "../../lib/core/setup/readiness.ts";
 import { loadHarnessCatalogSnapshot } from "@openscout/runtime/harnesses";
 import { DOCTOR_HELP } from "../../../bin/lifecycle-preflight.mjs";
-import { collectDoctorCheck, doctorBunReport, DOCTOR_CHECK_NAMES, runDoctorCheck, renderDoctorCheck, renderDoctorAssessment } from "../doctor-checks.ts";
+import {
+  assessDoctorChecks,
+  collectDoctorCheck,
+  coreServiceStateToDoctorState,
+  doctorBunReport,
+  doctorExitCode,
+  doctorNativeCheck,
+  DOCTOR_CHECK_NAMES,
+  runDoctorCheck,
+  renderDoctorCheck,
+  renderDoctorAssessment,
+} from "../doctor-checks.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { parseDoctorCommandOptions } from "../options.ts";
@@ -49,8 +60,8 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
   }
   const options = parseDoctorCommandOptions(args, defaultScoutContextDirectory(context));
   const outputJson = context.output.mode === "json" || options.json;
+  const bun = doctorBunReport();
   if (!outputJson) {
-    const bun = doctorBunReport();
     context.output.writeText(`${bun.supported ? "OK" : "FAIL"} Bun: ${bun.version ?? "not running"} (required >=${bun.minimum})${bun.supported ? "" : `; upgrade: ${bun.upgrade}`}`);
   }
   if (!outputJson && !options.detail && !options.fix) {
@@ -61,11 +72,13 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
       context.output.writeText(renderDoctorCheck(check));
       return check;
     }));
-    context.output.writeText(renderDoctorAssessment(checks));
+    const assessment = assessDoctorChecks(checks, bun.supported);
+    context.output.writeText(renderDoctorAssessment(checks, bun.supported));
     // An offer only; doctor never downloads it.
     if (scoutTuiNeedsDownload({ env: context.env, cwd: options.currentDirectory })) {
       context.output.writeText(SCOUT_TUI_INSTALL_OFFER);
     }
+    process.exitCode = doctorExitCode(assessment);
     return;
   }
   const repoRoot = (() => {
@@ -106,12 +119,24 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
       context.output.writeText("  No projects discovered yet.\n");
     }
     context.output.writeText(renderScoutDoctorTailAfterStream(report));
-    context.output.writeText(renderDoctorCheck(await collectDoctorCheck("mesh-bridge", context)));
-    context.output.writeText(renderDoctorCheck(await collectDoctorCheck("shared-mcp", context)));
+    const storeCheck = await collectDoctorCheck("store", context);
+    const meshBridgeCheck = await collectDoctorCheck("mesh-bridge", context);
+    const sharedMcpCheck = await collectDoctorCheck("shared-mcp", context);
+    context.output.writeText(renderDoctorCheck(storeCheck));
+    context.output.writeText(renderDoctorCheck(meshBridgeCheck));
+    context.output.writeText(renderDoctorCheck(sharedMcpCheck));
     const nativeSection = renderNativeScoutdDoctorSection(native);
     if (nativeSection) {
       context.output.writeText(nativeSection);
     }
+    const assessment = assessDoctorChecks([
+      { state: coreServiceStateToDoctorState(report.coreReport.service.state) },
+      storeCheck,
+      meshBridgeCheck,
+      sharedMcpCheck,
+      doctorNativeCheck(native),
+    ], bun.supported);
+    process.exitCode = doctorExitCode(assessment);
     return;
   }
 
@@ -119,11 +144,25 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
   const catalog = await loadHarnessCatalogSnapshot({ localOnly: true });
   const report = await loadScoutCoreReport({ env: context.env, catalog });
   const native = options.fix ? await loadNativeScoutdDoctorReport({ fix: true, yes: options.yes, env: context.env }) : null;
+  const store = await collectDoctorCheck("store", context);
+  const meshBridge = await collectDoctorCheck("mesh-bridge", context);
+  const sharedMcp = await collectDoctorCheck("shared-mcp", context);
+  const assessment = assessDoctorChecks([
+    { state: coreServiceStateToDoctorState(report.service.state) },
+    store,
+    meshBridge,
+    sharedMcp,
+    ...(native ? [doctorNativeCheck(native)] : []),
+  ], bun.supported);
   writeDoctorJsonLine(context, {
     phase: "complete",
+    ok: assessment === "ready",
+    assessment,
     report,
-    meshBridge: await collectDoctorCheck("mesh-bridge", context),
-    sharedMcp: await collectDoctorCheck("shared-mcp", context),
+    store,
+    meshBridge,
+    sharedMcp,
     ...(native ? { nativeDaemon: native } : {}),
   });
+  process.exitCode = doctorExitCode(assessment);
 }

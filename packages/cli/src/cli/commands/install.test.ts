@@ -761,7 +761,7 @@ describe("runInstallCommand", () => {
       installed: null,
       target: "0.2.70",
       bundlePath: world.appPath,
-      message: "Scout.app is not installed — run `scout app install legacy`.",
+      message: "Scout.app is not installed — run `scout desktop install legacy`.",
     });
 
     mkdirSync(join(world.appPath, "Contents"), { recursive: true });
@@ -1411,11 +1411,11 @@ describe("Scout Desktop install target", () => {
 });
 
 describe("scout install alias", () => {
-  test("says it is `scout app install` and installs Scout Desktop", async () => {
+  test("says it is `scout desktop install` and installs Scout Desktop", async () => {
     const world = desktopWorld();
     const { context, stdout, stderr } = captureContext();
     await runInstallCommand(context, [], desktopHarness(world));
-    expect(stderr[0]).toBe("`scout install` is now `scout app install`; `scout update` updates the CLI and runtime.");
+    expect(stderr[0]).toBe("`scout install` is now `scout desktop install`; `scout update` updates the CLI and runtime.");
     expect(parseJsonOutput(stdout)).toMatchObject({ action: "install", bundlePath: world.desktopPath });
   });
 
@@ -1430,7 +1430,7 @@ describe("scout install alias", () => {
       installed: "0.2.69",
       target: "0.2.70",
       bundlePath: world.desktopPath,
-      message: "Update available: Scout Desktop 0.2.69 → 0.2.70. Run `scout app install`.",
+      message: "Update available: Scout Desktop 0.2.69 → 0.2.70. Run `scout desktop install`.",
     });
     expect(downloaded(world)).toEqual([]);
   });
@@ -1463,7 +1463,7 @@ describe("scout app update", () => {
     const { context, stdout } = captureContext();
     const result = await runAppUpdateCommand(context, [], desktopHarness(world));
     expect(result.apps).toEqual([]);
-    expect(result.message).toContain("Run `scout app install` to install Scout Desktop.");
+    expect(result.message).toContain("Run `scout desktop install` to install Scout Desktop.");
     expect(world.calls).toEqual([]);
     expect(JSON.parse(stdout[0]!)).toMatchObject({ action: "app-update", apps: [] });
   });
