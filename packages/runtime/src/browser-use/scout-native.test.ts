@@ -2,7 +2,16 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chromeBundleIdFor, createScoutNativeBrowserAdapter, readProfileBrowserPid, resolveBrowserProfileProcess } from "./scout-native.ts";
+import {
+  buildScoutBrowserContext,
+  buildScoutBrowserContextScript,
+  chromeBundleIdFor,
+  createScoutNativeBrowserAdapter,
+  localScoutBrowserContextOrigin,
+  readProfileBrowserPid,
+  resolveBrowserProfileProcess,
+  SCOUT_BROWSER_CONTEXT_COOKIE,
+} from "./scout-native.ts";
 
 function makeSupportDir(): { dir: string; cleanup: () => void } {
   const dir = mkdtempSync(join(tmpdir(), "scout-native-test-"));
@@ -373,5 +382,84 @@ describe("scout-native browser profile process", () => {
     expect(chromeBundleIdFor("/Applications/Chromium.app/Contents/MacOS/Chromium")).toBe("org.chromium.Chromium");
     expect(chromeBundleIdFor("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser")).toBe("com.brave.Browser");
     expect(chromeBundleIdFor("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")).toBe("com.google.Chrome");
+  });
+
+  test("marks only loopback Scout origins with private browser-use virtual space context", async () => {
+    expect(localScoutBrowserContextOrigin("http://127.0.0.1:43120/screens")).toBe("http://127.0.0.1:43120");
+    expect(localScoutBrowserContextOrigin("http://localhost:43122/?view=home")).toBe("http://localhost:43122");
+    expect(localScoutBrowserContextOrigin("https://openscout.app")).toBeNull();
+    expect(localScoutBrowserContextOrigin("https://github.com/openscout-app/scout")).toBeNull();
+    expect(localScoutBrowserContextOrigin("about:blank")).toBeNull();
+
+    const script = buildScoutBrowserContextScript("http://127.0.0.1:43120", buildScoutBrowserContext(true));
+    expect(script).toContain('location.origin === "http://127.0.0.1:43120"');
+    expect(script).toContain('"virtualAgentSpace":true');
+
+    const { dir, cleanup } = makeSupportDir();
+    try {
+      const cdpCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+      let currentUrl = "https://github.com/openscout-app/scout";
+      const adapter = createScoutNativeBrowserAdapter({
+        supportDir: dir,
+        cdpPort: 9398,
+        chromeBin: process.execPath,
+        connectCdp: async () => ({
+          async call(method, params) {
+            cdpCalls.push({ method, params });
+            return {} as never;
+          },
+          async evaluate(expr) {
+            if (expr.includes("readyState")) {
+              return { readyState: "complete", url: currentUrl, title: "Test" } as never;
+            }
+            return {} as never;
+          },
+          close() {},
+        }),
+        launchChrome: async () => {},
+        fetchImpl: (async (input: string | URL | Request) => {
+          const url = String(input);
+          if (url === "http://127.0.0.1:9398/json/version") {
+            return Response.json({ webSocketDebuggerUrl: "ws://127.0.0.1:9398/devtools/browser/1" });
+          }
+          if (url === "http://127.0.0.1:9398/json/list") {
+            return Response.json([
+              { id: "tab-1", type: "page", title: "Test", url: currentUrl, webSocketDebuggerUrl: "ws://127.0.0.1:9398/devtools/page/tab-1" },
+            ]);
+          }
+          return new Response("not found", { status: 404 });
+        }) as typeof fetch,
+      });
+
+      // External site: zero private cookie or script injection.
+      await adapter.execute({ action: "open", mode: "managed", url: currentUrl });
+      expect(cdpCalls.some((c) => c.method === "Network.setCookie")).toBe(false);
+      expect(cdpCalls.some((c) => c.method === "Page.addScriptToEvaluateOnNewDocument")).toBe(false);
+
+      // Local Scout origin in virtual agent space: sets origin-scoped cookie + origin-gated script.
+      cdpCalls.length = 0;
+      currentUrl = "http://127.0.0.1:43120/";
+      await adapter.execute({ action: "open", mode: "managed", screen: "agent", url: currentUrl });
+      const cookieCall = cdpCalls.find((c) => c.method === "Network.setCookie");
+      expect(cookieCall?.params).toMatchObject({
+        name: SCOUT_BROWSER_CONTEXT_COOKIE,
+        value: "managed:agent",
+        url: "http://127.0.0.1:43120",
+      });
+      const scriptCall = cdpCalls.find((c) => c.method === "Page.addScriptToEvaluateOnNewDocument");
+      expect(String(scriptCall?.params?.source ?? "")).toContain('"virtualAgentSpace":true');
+
+      // Explicit live screen: marks managed:live and virtualAgentSpace:false.
+      cdpCalls.length = 0;
+      await adapter.execute({ action: "open", mode: "managed", screen: "live", url: currentUrl });
+      const liveCookie = cdpCalls.find((c) => c.method === "Network.setCookie");
+      expect(liveCookie?.params).toMatchObject({
+        name: SCOUT_BROWSER_CONTEXT_COOKIE,
+        value: "managed:live",
+        url: "http://127.0.0.1:43120",
+      });
+    } finally {
+      cleanup();
+    }
   });
 });
