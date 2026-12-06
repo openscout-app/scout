@@ -41,7 +41,7 @@ export function renderScoutHelp(version = "0.2.19", detail = false, extensions: 
     "  setup        Configure projects and runtimes",
     "  doctor       Check what works and what needs attention",
     "  update       Check for or install CLI updates",
-    "  desktop      Install or manage the Scout Desktop app",
+    "  desktop      Open, install, or manage Scout Desktop (alias: app)",
     "",
     "Examples:",
     '  scout ask --harness codex "review this project"',

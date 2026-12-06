@@ -40,6 +40,11 @@ describe("CLI broker update check", () => {
     expect(shouldEnsureBrokerUptodateForCommand("update", ["--check"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("update", ["--dry-run"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("update", ["-n"])).toBe(false);
+    expect(shouldEnsureBrokerUptodateForCommand("desktop", [])).toBe(false);
+    expect(shouldEnsureBrokerUptodateForCommand("desktop", ["open"])).toBe(false);
+    expect(shouldEnsureBrokerUptodateForCommand("desktop", ["status"])).toBe(false);
+    expect(shouldEnsureBrokerUptodateForCommand("app", [])).toBe(false);
+    expect(shouldEnsureBrokerUptodateForCommand("app", ["open"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("desktop", ["install", "--check"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("app", ["update", "--check"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("install", ["--check"])).toBe(false);

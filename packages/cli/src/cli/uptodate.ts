@@ -18,9 +18,15 @@ export function shouldEnsureBrokerUptodateForCommand(command: string | null, arg
   if (command === "prompt") return false;
   // Editing personal files, reading catalogs and previewing a run never dispatch work.
   if (command === "skills" || (command === "run" && args.includes("--dry-run"))) return false;
-  // Read-only update/install checks must never auto-restart the broker.
+  // Opening or checking the desktop app and read-only update/install checks must never auto-restart the broker.
+  if (command === "desktop" || command === "app") {
+    const verb = args.find((arg) => !arg.startsWith("-"));
+    if (!verb || verb === "open" || verb === "status" || args.includes("--check") || args.includes("--dry-run") || args.includes("-n")) {
+      return false;
+    }
+  }
   if (
-    (command === "update" || command === "install" || command === "desktop" || command === "app")
+    (command === "update" || command === "install")
     && (args.includes("--check") || args.includes("--dry-run") || args.includes("-n"))
   ) {
     return false;

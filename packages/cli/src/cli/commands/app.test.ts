@@ -121,9 +121,31 @@ describe("startTreeReady", () => {
   test("keeps apps-only starts scoped to Scout and its menu helper", () => {
     expect(startTreeReady(treeWith({ owned: appProcesses }), "apps")).toBe(true);
   });
+
+  test("does not wait for an embedded menu helper on Scout Desktop bundles", () => {
+    const desktopTree = treeWith({ owned: [process("app", 200)] });
+    desktopTree.expected.appBundlePath = "/Applications/Scout Desktop.app";
+    desktopTree.expected.hasEmbeddedMenu = false;
+    expect(startTreeReady(desktopTree, "apps")).toBe(true);
+  });
 });
 
 describe("selectInstalledAppBundle", () => {
+  test("prefers Scout Desktop.app over legacy Scout.app in conventional locations and Spotlight", () => {
+    const desktop = "/Applications/Scout Desktop.app";
+    const legacy = "/Applications/Scout.app";
+    const existing = new Set([desktop, legacy]);
+    expect(selectInstalledAppBundle([], "/Users/you", (path) => existing.has(path))).toBe(desktop);
+
+    const relocatedDesktop = "/Volumes/Apps/Scout Desktop.app";
+    const relocatedLegacy = "/Volumes/Apps/Scout.app";
+    expect(selectInstalledAppBundle(
+      [relocatedLegacy, relocatedDesktop],
+      "/Users/you",
+      { pathExists: (path) => path === relocatedLegacy || path === relocatedDesktop, isWritable: () => true },
+    )).toBe(relocatedDesktop);
+  });
+
   test("prefers the conventional installed app over Spotlight worktree matches", () => {
     const installed = "/Applications/OpenScout.app";
     const existing = new Set([
@@ -215,6 +237,12 @@ describe("assertAppNotOlderThanCli", () => {
 });
 
 describe("parseAppCommand", () => {
+  test("bare command and explicit open default to opening Scout Desktop", () => {
+    expect(parseAppCommand([]).action).toBe("open");
+    expect(parseAppCommand(["open"]).action).toBe("open");
+    expect(parseAppCommand(["status"]).action).toBe("status");
+  });
+
   test("restart waits for in-flight work by default", () => {
     const command = parseAppCommand(["restart"]);
     expect(command.action).toBe("restart");
@@ -233,7 +261,44 @@ describe("parseAppCommand", () => {
   });
 });
 
-describe("runAppCommand help", () => {
+describe("runAppCommand help and open", () => {
+  test("bare command opens Scout Desktop without touching services", async () => {
+    const opened: string[] = [];
+    const values: Array<{ value: unknown; rendered: string }> = [];
+    const context = {
+      output: {
+        writeText: () => { throw new Error("unexpected text"); },
+        writeValue: (value: unknown, render: (v: unknown) => string) => {
+          values.push({ value, rendered: render(value) });
+        },
+      },
+    } as unknown as Parameters<typeof runAppCommand>[0];
+    await runAppCommand(context, [], {
+      resolveBundle: () => ({
+        appBundlePath: "/Applications/Scout Desktop.app",
+        menuBundlePath: "/Applications/Scout Desktop.app/Contents/Library/LoginItems/ScoutMenu.app",
+        appExecutable: "/Applications/Scout Desktop.app/Contents/MacOS/Scout Desktop",
+        menuExecutable: "/Applications/Scout Desktop.app/Contents/Library/LoginItems/ScoutMenu.app/Contents/MacOS/ScoutMenu",
+        serviceRoot: null,
+        hasEmbeddedMenu: false,
+      }),
+      openBundle: (bundlePath) => {
+        opened.push(bundlePath);
+        return { status: 0, stderr: "" };
+      },
+    });
+    expect(opened).toEqual(["/Applications/Scout Desktop.app"]);
+    expect(values).toEqual([{
+      value: {
+        action: "open",
+        bundlePath: "/Applications/Scout Desktop.app",
+        launched: true,
+        message: "Opened Scout Desktop (/Applications/Scout Desktop.app).",
+      },
+      rendered: "Opened Scout Desktop (/Applications/Scout Desktop.app).",
+    }]);
+  });
+
   test("--help after a verb prints help instead of running the verb", async () => {
     const written: string[] = [];
     const context = {
@@ -243,7 +308,7 @@ describe("runAppCommand help", () => {
       },
     } as unknown as Parameters<typeof runAppCommand>[0];
     await runAppCommand(context, ["restart", "--help"]);
-    expect(written[0]).toContain("scout desktop — install, update, and run the Scout desktop apps");
+    expect(written[0]).toContain("scout desktop — open, install, update, and run the Scout desktop app");
   });
 
   test("install and update help is the installer's help", async () => {
