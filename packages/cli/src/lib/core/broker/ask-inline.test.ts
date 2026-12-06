@@ -1,0 +1,192 @@
+import { afterEach, describe, expect, test } from "bun:test";
+
+import {
+  DEFAULT_INLINE_ASK_TIMEOUT_SECONDS,
+  MAX_INLINE_ASK_TIMEOUT_SECONDS,
+  resolveInlineAskTimeoutSeconds,
+  waitInlineForAskReceipt,
+} from "./ask-inline.ts";
+import { loadScoutFlight, waitForScoutFlight } from "./service.ts";
+
+const originalFetch = globalThis.fetch;
+
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+});
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+describe("resolveInlineAskTimeoutSeconds", () => {
+  test("defaults to a finite budget and clamps values above the maximum", () => {
+    expect(resolveInlineAskTimeoutSeconds(undefined)).toBe(DEFAULT_INLINE_ASK_TIMEOUT_SECONDS);
+    expect(resolveInlineAskTimeoutSeconds(0)).toBe(DEFAULT_INLINE_ASK_TIMEOUT_SECONDS);
+    expect(resolveInlineAskTimeoutSeconds(-5)).toBe(DEFAULT_INLINE_ASK_TIMEOUT_SECONDS);
+    expect(resolveInlineAskTimeoutSeconds(12)).toBe(12);
+    expect(resolveInlineAskTimeoutSeconds(MAX_INLINE_ASK_TIMEOUT_SECONDS + 50)).toBe(MAX_INLINE_ASK_TIMEOUT_SECONDS);
+  });
+});
+
+describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
+  const acceptedReceipt = {
+    ok: true,
+    state: "queued" as const,
+    ids: {
+      targetAgentId: "worker.peer",
+      invocationId: "inv-task",
+      flightId: "flight-local",
+      messageId: "msg-1",
+      conversationId: "dm.operator.worker",
+      workId: "work-1",
+    },
+  };
+
+  test("follows a peer handoff through the real waiter and surfaces the handed-off flight", async () => {
+    let invocationPolls = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+      expect(path).toBe("/v1/invocations/inv-task");
+      invocationPolls += 1;
+      return jsonResponse({
+        invocationId: "inv-task",
+        flight: {
+          id: invocationPolls === 1 ? "flight-local" : "flight-home",
+          invocationId: "inv-task",
+          requesterId: "operator",
+          targetAgentId: "worker.peer",
+          state: invocationPolls === 1 ? "queued" : "running",
+        },
+      });
+    }) as typeof fetch;
+
+    const result = await waitInlineForAskReceipt({
+      receipt: acceptedReceipt,
+      brokerUrl: "http://broker.test",
+      timeoutSeconds: 2,
+      waitForFlight: (baseUrl, flightId, options) => waitForScoutFlight(baseUrl, flightId, {
+        ...options,
+        pollIntervalMs: 5,
+      }),
+      getFlight: loadScoutFlight,
+    });
+
+    expect(result.receipt).toMatchObject({
+      ok: true,
+      state: "queued",
+      delivery: "inline",
+      ids: {
+        invocationId: "inv-task",
+        flightId: "flight-home",
+        messageId: "msg-1",
+        workId: "work-1",
+      },
+      wait: {
+        status: "acknowledged",
+        flightState: "running",
+        taskOpen: true,
+        handedOffFromFlightId: "flight-local",
+      },
+    });
+  });
+
+  test("distinguishes timeout, terminal failure, and HTTP 503 transport failure", async () => {
+    // 1. Timeout
+    globalThis.fetch = (async () => jsonResponse({
+      invocationId: "inv-task",
+      flight: {
+        id: "flight-local",
+        invocationId: "inv-task",
+        requesterId: "operator",
+        targetAgentId: "worker.peer",
+        state: "queued",
+      },
+    })) as unknown as typeof fetch;
+
+    const timedOut = await waitInlineForAskReceipt({
+      receipt: acceptedReceipt,
+      brokerUrl: "http://broker.test",
+      timeoutSeconds: 0.02,
+      waitForFlight: (baseUrl, flightId, options) => waitForScoutFlight(baseUrl, flightId, {
+        ...options,
+        pollIntervalMs: 5,
+      }),
+      getFlight: loadScoutFlight,
+    });
+    expect(timedOut.receipt).toMatchObject({
+      ok: true,
+      state: "queued",
+      delivery: "inline",
+      ids: acceptedReceipt.ids,
+      wait: { status: "timed_out", flightState: "queued", taskOpen: true },
+    });
+    expect(timedOut.receipt.error).toBeUndefined();
+
+    // 2. Terminal failure
+    globalThis.fetch = (async () => jsonResponse({
+      invocationId: "inv-task",
+      flight: {
+        id: "flight-home",
+        invocationId: "inv-task",
+        requesterId: "operator",
+        targetAgentId: "worker.peer",
+        state: "failed",
+        error: "Harness exited: no session",
+      },
+    })) as unknown as typeof fetch;
+
+    const failed = await waitInlineForAskReceipt({
+      receipt: acceptedReceipt,
+      brokerUrl: "http://broker.test",
+      timeoutSeconds: 2,
+      waitForFlight: (baseUrl, flightId, options) => waitForScoutFlight(baseUrl, flightId, {
+        ...options,
+        pollIntervalMs: 5,
+      }),
+      getFlight: loadScoutFlight,
+    });
+    expect(failed.receipt).toMatchObject({
+      ok: false,
+      state: "failed",
+      delivery: "inline",
+      ids: { ...acceptedReceipt.ids, flightId: "flight-home" },
+      wait: {
+        status: "terminal_failure",
+        flightState: "failed",
+        taskOpen: false,
+        handedOffFromFlightId: "flight-local",
+        error: "Harness exited: no session",
+      },
+      error: {
+        code: "flight_failed",
+        message: "Harness exited: no session",
+        reason: "failed",
+      },
+    });
+
+    // 3. HTTP 503 transport failure
+    globalThis.fetch = (async () => jsonResponse({ error: "broker_restarting" }, 503)) as unknown as typeof fetch;
+
+    const transport = await waitInlineForAskReceipt({
+      receipt: acceptedReceipt,
+      brokerUrl: "http://broker.test",
+      timeoutSeconds: 2,
+      waitForFlight: (baseUrl, flightId, options) => waitForScoutFlight(baseUrl, flightId, {
+        ...options,
+        pollIntervalMs: 5,
+      }),
+      getFlight: loadScoutFlight,
+    });
+    expect(transport.receipt).toMatchObject({
+      ok: false,
+      state: "queued",
+      delivery: "inline",
+      ids: acceptedReceipt.ids,
+      wait: { status: "transport_error", taskOpen: true },
+      error: { code: "wait_transport_failed", reason: "http_503" },
+    });
+  });
+});
