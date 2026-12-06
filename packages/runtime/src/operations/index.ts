@@ -57,9 +57,34 @@ export {
   type RoomsSayOutput,
 } from "./room-convene.js";
 
+export {
+  AGENTS_CALL_OPERATION,
+  AGENTS_CALL_STATUS_OPERATION,
+  AGENTS_CALL_REPLY_OPERATION,
+  AGENTS_CALL_OPERATIONS,
+  AgentsCallViaSchema,
+  AgentsCallStateSchema,
+  AgentsCallAgentStateSchema,
+  AgentsCallAgentRecordSchema,
+  AgentsCallRecordSchema,
+  type AgentsCallVia,
+  type AgentsCallState,
+  type AgentsCallAgentState,
+  type AgentsCallAgentRecord,
+  type AgentsCallRecord,
+  type AgentsCallInput,
+  type AgentsCallOutput,
+  type AgentsCallStatusInput,
+  type AgentsCallStatusOutput,
+  type AgentsCallReplyInput,
+  type AgentsCallReplyOutput,
+} from "./agents-call.js";
+
 import { ROOM_OPERATIONS } from "./room-convene.js";
+import { AGENTS_CALL_OPERATIONS } from "./agents-call.js";
 
 /** All operations registered through `defineOperation` across HTTP, MCP, and CLI. */
 export const DEFINED_OPERATIONS = [
   ...ROOM_OPERATIONS,
+  ...AGENTS_CALL_OPERATIONS,
 ] as const;

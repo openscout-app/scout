@@ -27,6 +27,7 @@ import { resolveVercelBoardActors } from "./vercel-board/attribution.js";
 import type { ObserverSupervisor } from "./observers/supervisor.js";
 import { DEFINED_OPERATIONS, dispatchOperationHttp } from "./operations/index.js";
 import type { RoomConveneService } from "./room-convene-service.js";
+import type { AgentsCallService } from "./agents-call-service.js";
 import { readHerdrWorkspaces, type HerdrWorkspacesReadDeps } from "./broker-herdr-workspaces-read.js";
 import { focusHostAgentTerminal, readHostAgentTerminals, type HostAgentTerminalsDeps } from "./broker-host-agent-terminals.js";
 import { handleHostAgentComputerRoute, type HostAgentComputer } from "./broker-host-agent-computer.js";
@@ -457,6 +458,8 @@ export type BrokerHttpRouterDeps = {
   observerSupervisor?: ObserverSupervisor;
   /** Durable room convene orchestrator exposed through defineOperation. */
   roomConveneService?: RoomConveneService;
+  /** Label-selected agents call (query, not command) exposed through defineOperation. */
+  agentsCallService?: AgentsCallService;
   routeAliasService?: BrokerRouteAliasService;
   agentRosterService?: AgentRosterService;
   /** Operator session names; absent without broker SQLite persistence. */
@@ -1610,6 +1613,15 @@ export function createBrokerHttpRouter(
         : undefined,
       "rooms.say": deps.roomConveneService
         ? (input) => deps.roomConveneService!.say(input)
+        : undefined,
+      "agents.call": deps.agentsCallService
+        ? (input) => deps.agentsCallService!.call(input)
+        : undefined,
+      "agents.call.status": deps.agentsCallService
+        ? (input) => deps.agentsCallService!.status(input)
+        : undefined,
+      "agents.call.reply": deps.agentsCallService
+        ? (input) => deps.agentsCallService!.reply(input)
         : undefined,
     },
     forwardedNodeId,

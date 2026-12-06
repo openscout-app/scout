@@ -289,3 +289,38 @@ test("work lifecycle events emit progressed, completed, and failed over both pol
     data: { work_id: baseWork.id, summary: "v0.7.4 live" },
   });
 });
+
+test("call.received is readable only by the addressed agent, over poll cursors and webhooks", async () => {
+  const f = fixture();
+  const other: McpEventPrincipal = { ...p, id: "grant-b", agentId: "agent:b" };
+  const poll = (principal: McpEventPrincipal, agentId: string, cursor: string | null) =>
+    f.service.poll(principal, { name: "call.received", arguments: { agent_id: agentId }, cursor });
+
+  expect(f.service.list().events.map((event) => event.name)).toContain("call.received");
+  const start = poll(p, p.agentId, null);
+  // Another agent cannot poll or subscribe to someone else's calls, and the filter is required.
+  expect(() => poll(other, p.agentId, null)).toThrow("not accessible");
+  expect(() => f.service.poll(p, { name: "call.received", arguments: {}, cursor: null })).toThrow("Invalid event filter");
+  await expect(f.service.subscribe(other, subscribe({ name: "call.received", arguments: { agent_id: p.agentId } }))).rejects.toThrow("not accessible");
+  await f.service.subscribe(p, subscribe({ name: "call.received", arguments: { agent_id: p.agentId } }));
+
+  f.advance(1000);
+  const replyWith = "agents_call_reply with id \"call-1\"";
+  f.service.emitCallReceived({ callId: "call-1", agentId: p.agentId, select: "team:studio", body: "Which branch?", replyWith });
+  f.service.emitCallReceived({ callId: "call-1", agentId: other.agentId, select: "team:studio", body: "Which branch?", replyWith });
+  // Emitting the same call to the same agent again does not duplicate it.
+  f.service.emitCallReceived({ callId: "call-1", agentId: p.agentId, select: "team:studio", body: "Which branch?", replyWith });
+
+  const polled = poll(p, p.agentId, start.cursor);
+  expect(polled.events).toHaveLength(1);
+  expect(polled.events[0]).toMatchObject({
+    name: "call.received",
+    data: { call_id: "call-1", agent_id: p.agentId, select: "team:studio", body: "Which branch?", reply_with: replyWith },
+  });
+  expect(poll(other, other.agentId, start.cursor).events.map((event) => (event.data as Record<string, string>).agent_id)).toEqual([other.agentId]);
+
+  const job = f.service.claim(p.ownerKey, p.node)!;
+  expect(JSON.parse(job.body).data).toMatchObject({ call_id: "call-1", agent_id: p.agentId });
+  f.service.settle(job.id, job.lease, 200);
+  expect(f.service.claim(p.ownerKey, p.node)).toBeNull();
+});

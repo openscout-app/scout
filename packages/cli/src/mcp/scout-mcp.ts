@@ -3732,7 +3732,19 @@ export function createScoutMcpServer(options: {
     { env },
     operation, body,
   ));
-  registerOperationTools(server, DEFINED_OPERATIONS, aliasBrokerRequest);
+  registerOperationTools(server, DEFINED_OPERATIONS, aliasBrokerRequest, {
+    // Operations carry no caller identity; the agents call tools act as the
+    // calling agent unless the input names one.
+    enrichInput: async (operation, input) => {
+      if (operation.name === "agents.call.reply" && !input.agentId) {
+        return { ...input, agentId: await resolveMcpSenderId(deps, undefined, options.defaultCurrentDirectory, env) };
+      }
+      if (operation.name === "agents.call" && !input.from) {
+        return { ...input, from: await resolveMcpSenderId(deps, undefined, options.defaultCurrentDirectory, env) };
+      }
+      return input;
+    },
+  });
 
   const aliasToolCaller = async (senderId: string | undefined, currentDirectory: string) => {
     const callerSessionId = env.OPENSCOUT_SESSION_ID?.trim()

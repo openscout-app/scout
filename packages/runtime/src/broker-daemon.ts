@@ -7,6 +7,7 @@ import { BrokerVercelBoardService } from "./vercel-board/service.js";
 import { createVercelBoardRoomBridge, selectActiveVercelBoardLocalAgents } from "./vercel-board/room-bridge.js";
 import { createBoardObserverAdapter, createObserverConfigReader, ObserverSupervisor } from "./observers/index.js";
 import { RoomConveneService } from "./room-convene-service.js";
+import { AgentsCallService } from "./agents-call-service.js";
 import { HubCollectorService } from "./hub/collector.js";
 import { ManagedAgentsPuller } from "./hub/managed-agents.js";
 import { BrokerShowStore } from "./broker-show-store.js";
@@ -4672,6 +4673,18 @@ const roomConveneService = new RoomConveneService({
   warn: (message, error) => console.warn(`[openscout-runtime] ${message}`, error ?? ""),
 });
 
+// agents.call keeps its call rows beside the MCP event log; it sends through
+// call.received, so without MCP events it can only resolve (dryRun).
+const agentsCallService = sharedControlPlaneStore
+  ? new AgentsCallService({
+      db: sharedControlPlaneStore.routeAliasDatabase,
+      nodeId,
+      operatorId: operatorActorId,
+      registry: () => runtime.peek(),
+      emitCallReceived: mcpEvents ? (event) => mcpEvents.emitCallReceived(event) : undefined,
+    })
+  : undefined;
+
 const ownedWorktreeRetirementTimers = new Map<string, ReturnType<typeof setTimeout>>();
 function scheduleOwnedWorktreeRetirement(sessionId: string): void {
   if (shuttingDown || ownedWorktreeRetirementTimers.has(sessionId)
@@ -4858,6 +4871,7 @@ const routeRequest = createBrokerHttpRouter({
   vercelBoardService,
   observerSupervisor,
   roomConveneService,
+  agentsCallService,
   routeAliasService,
   agentRosterService,
   sessionNameService,

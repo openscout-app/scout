@@ -220,8 +220,9 @@ test("Scoutbot's configured stdio server reads a turn attachment from its own Sc
 test("default, additive groups and full partition the actual local registrations", async () => {
   const names = (env: NodeJS.ProcessEnv) => withClient({ env }, async c => (await c.listTools()).tools.map(t => t.name).sort());
   const defaults = await names({});
-  expect(defaults).toHaveLength(54);
+  expect(defaults).toHaveLength(57);
   expect(defaults).toEqual([
+    "agents_call", "agents_call_reply", "agents_call_status",
     "agents_resolve", "agents_search", "ask", "attachments_read", "broker_feed",
     "current_reply_context", "feedback_send",
     "hosts_list", "invocations_get", "invocations_wait", "messages_channel", "messages_inbox", "reply",

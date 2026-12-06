@@ -65,7 +65,10 @@ describe("operation CLI & MCP projections", () => {
       await Promise.all([server.connect(b), client.connect(a)]);
       const { tools } = await client.listTools();
       const names = tools.map((t) => t.name).sort();
-      expect(names).toEqual(["rooms_convene", "rooms_convene_status", "rooms_read", "rooms_say"]);
+      expect(names).toEqual([
+        "agents_call", "agents_call_reply", "agents_call_status",
+        "rooms_convene", "rooms_convene_status", "rooms_read", "rooms_say",
+      ]);
 
       await client.callTool({
         name: "rooms_convene",
