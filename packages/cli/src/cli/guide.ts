@@ -205,9 +205,45 @@ export async function runScoutGuide(
     DOCTOR_CHECK_NAMES.map(name => runDoctorCheck(name, { cwd: context.cwd, env: context.env })),
   )))().catch(() => null);
   const on = color();
-  process.stdout.write(`${renderGuideHeader(version, runtime)}\n`);
-
   const history: GuideTurn[] = [];
+
+  // Full screen in a real terminal; SCOUT_GUIDE=plain keeps the line-by-line guide.
+  if (process.stdout.isTTY && process.stdin.isTTY && context.env.SCOUT_GUIDE !== "plain" && context.env.TERM !== "dumb") {
+    const { startGuideApp } = await import("./guide-app.ts");
+    let last: GuideIO["last"] = null;
+    const app = startGuideApp({
+      version,
+      runtime,
+      commands,
+      makeIO: (_command, args, hooks) => ({ context, runtime, args, last, deps: dependencies, ...hooks }),
+      onAnswer: (input, text) => { last = { input, text }; },
+      ask: async (question, signal) => {
+        const checks = await checksPromise;
+        const order = await (dependencies.harnessOrder ?? (async () => []))();
+        try {
+          const result = await (dependencies.answer ?? runOneShotPrompt)({
+            prompt: buildGuidePrompt(question, {
+              version, runtime, checks, help: renderScoutHelp(version, true), cwd: context.cwd, platform: `${process.platform} ${process.arch}`,
+            }, history),
+            system: GUIDE_SYSTEM,
+            access: "none",
+            order,
+            timeoutMs: 120_000,
+            signal,
+            env: context.env,
+          });
+          history.push({ question, answer: result.text.trim() });
+          return { text: result.text, meta: `${result.harness} · ${result.model}` };
+        } catch (error) {
+          throw new Error(error instanceof OneShotPromptError ? noHarnessHint(error.message) : `Something went wrong: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      },
+    });
+    await app.done?.();
+    return;
+  }
+
+  process.stdout.write(`${renderGuideHeader(version, runtime)}\n`);
   const footer = pinFooter(FOOTER);
   const reader = lineReader(slashCompleter(commands.flatMap(c => [c.id, ...(c.aliases ?? [])])), footerSafe(process.stdout, footer.redraw));
   const prompt = `  ${paint("›", "ember", on)} `;
