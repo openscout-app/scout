@@ -232,6 +232,8 @@ import {
   permissionRulesView,
   permissionStats,
   readPermissionLog,
+  readPermissionMode,
+  setPermissionMode,
   type PermissionLogQuery,
 } from "./continuation/permission-log.js";
 import type { PermissionList } from "./continuation/rules.js";
@@ -1150,12 +1152,13 @@ export function createBrokerHttpRouter(
     return;
   }
   if (url.pathname === "/v1/permissions/history" || url.pathname === "/v1/permissions/history/rule" || url.pathname === "/v1/permissions/log" || url.pathname === "/v1/permissions/stats"
-    || url.pathname === "/v1/permissions/rules" || url.pathname === "/v1/permissions/rules/dry-run") {
+    || url.pathname === "/v1/permissions/rules" || url.pathname === "/v1/permissions/rules/dry-run" || url.pathname === "/v1/permissions/mode") {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest) {
       json(response, 403, { error: "forbidden", detail: "route is machine-local" }); return;
     }
     // The record holds every session's commands: only the operator reads it, as only the operator writes rules.
-    if (url.pathname !== "/v1/permissions/rules" && !brokerAttributionRequiresOperator(request.transportContext)) {
+    // The rule view and the mode hold no commands; they stay readable locally.
+    if (url.pathname !== "/v1/permissions/rules" && url.pathname !== "/v1/permissions/mode" && !brokerAttributionRequiresOperator(request.transportContext)) {
       json(response, 403, { error: "operator_attribution_required" }); return;
     }
     const files = deps.permissionFiles ?? { policyPath: continuationPolicyPath(), auditPath: continuationAuditPath() };
@@ -1208,6 +1211,17 @@ export function createBrokerHttpRouter(
         json(response, 200, appendPermissionRule({
           list: body.list as PermissionList, rule: body.rule as string, ...(body.project !== undefined ? { project: body.project as string } : {}),
         }, files.policyPath, files.auditPath));
+        return;
+      }
+      if (method === "GET" && url.pathname === "/v1/permissions/mode") {
+        json(response, 200, readPermissionMode(files.policyPath));
+        return;
+      }
+      if (method === "POST" && url.pathname === "/v1/permissions/mode") {
+        // Turbo answers for the operator everywhere no rule covers: only the operator sets it.
+        if (!brokerAttributionRequiresOperator(request.transportContext)) { json(response, 403, { error: "operator_attribution_required" }); return; }
+        const body = await readRequestBody<{ mode?: unknown }>(request, { maxBytes: 1024 });
+        json(response, 200, setPermissionMode({ mode: body?.mode }, files.policyPath, files.auditPath));
         return;
       }
       json(response, 405, { error: "method_not_allowed" });
