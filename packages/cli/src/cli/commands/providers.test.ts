@@ -142,6 +142,8 @@ const serviceBudgetsPayload: ServiceBudgetsPayload = {
 };
 
 const formatOptions = {
+  // The Scout app is not answering here unless a test says so: these cover the runtime read.
+  readApp: async () => null,
   now: NOW,
   locale: "en-US",
   timeZone: "UTC",

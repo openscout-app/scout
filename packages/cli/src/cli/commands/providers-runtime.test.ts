@@ -18,7 +18,8 @@ function quota(windows = [window()], overrides: Partial<ProviderQuotaRead> = {})
   return { schema: "scout.provider-quotas/v1", generatedAt: NOW, availability: windows.length ? "available" : "unknown", refresh: "unsupported",
     windows, coverage: { endpointsScanned: windows.length, truncated: false }, ...overrides };
 }
-const format = { now: NOW, locale: "en-US", timeZone: "UTC" };
+// The Scout app is not answering in these tests: they cover the runtime read.
+const format = { now: NOW, locale: "en-US", timeZone: "UTC", readApp: async () => null };
 async function fixture(run: (value: { context: ReturnType<typeof createScoutCommandContext>; lines: string[]; paths: URL[] }) => Promise<void>, response: (url: URL) => Response = url => Response.json(quota(undefined, { refresh: url.searchParams.has("refresh") ? "unsupported" : "not_requested" })), mode: "json" | "plain" = "json") {
   const lines: string[] = [], paths: URL[] = [];
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) { const url = new URL(request.url); paths.push(url); return response(url); } });

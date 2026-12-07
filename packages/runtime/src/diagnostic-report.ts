@@ -31,6 +31,8 @@ export type DiagnosticReporter = {
 };
 export type DiagnosticOptions = {
   message?: string; diagnostics?: boolean; localOnly?: boolean; version?: string;
+  /** Keep the wire envelope, but omit host and collector details without diagnostics. */
+  noteOnly?: boolean;
   client?: DiagnosticClient; reporter?: DiagnosticReporter;
   supportDirectory?: string; controlHome?: string; endpoint?: string;
   fetch?: typeof fetch;
@@ -155,13 +157,15 @@ export async function collectDiagnosticReport(options: DiagnosticOptions = {}): 
   const support = options.supportDirectory ?? paths.supportDirectory;
   const control = options.controlHome ?? paths.controlHome;
   const sections: DiagnosticSection[] = [];
+  const minimal = options.noteOnly && options.diagnostics === false;
   const report: DiagnosticReport = {
     id: randomUUID(), timestamp: new Date().toISOString(),
-    system: { os: platform(), osVersion: release(), chip: arch(), memory: String(totalmem()) },
-    apps: { collector: { running: true, pid: process.pid, version: options.version ?? loadOpenScoutRuntimeBuildIdentity().version ?? undefined } },
+    system: minimal ? { os: "", osVersion: "", chip: "", memory: "" }
+      : { os: platform(), osVersion: release(), chip: arch(), memory: String(totalmem()) },
+    apps: minimal ? {} : { collector: { running: true, pid: process.pid, version: options.version ?? loadOpenScoutRuntimeBuildIdentity().version ?? undefined } },
     context: { source: diagnosticSource(options.client), userDescription: (options.message ?? "").slice(0, 8000), reportSections: sections }, logs: [],
   };
-  const reporterEntries = Object.entries(options.reporter ?? {})
+  const reporterEntries = Object.entries(minimal ? {} : options.reporter ?? {})
     .filter(([, value]) => typeof value === "string" && value.trim())
     .map(([label, value]) => ({ label, value: (value as string).trim().slice(0, 200) }));
   if (reporterEntries.length) sections.push({ id: "reporter", title: "Sender", entries: reporterEntries });

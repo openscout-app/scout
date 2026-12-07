@@ -190,7 +190,7 @@ function formatHit(hit: KnowledgeSearchHit, index: number): string {
   return lines.join("\n");
 }
 
-function facetValue(facets: KnowledgeSearchHit["facets"], key: string): string | null {
+export function facetValue(facets: KnowledgeSearchHit["facets"], key: string): string | null {
   const raw = facets[key];
   if (typeof raw === "string" && raw.trim()) return raw;
   if (Array.isArray(raw) && raw[0]?.trim()) return raw[0];
@@ -436,23 +436,66 @@ async function runQuery(context: ScoutCommandContext, args: string[]): Promise<v
     return;
   }
 
+  const payload = queryLocalSessionHistory(q, { harness, project, limit, windowHours, offset, ftsMode });
+  const coverage = payload.coverage;
+  if (!("status" in payload) && coverage.kind === "index_off") {
+    context.output.writeValue(payload, () => KNOWLEDGE_INDEX_OFF);
+    return;
+  }
+  if (coverage.kind === "index_off" || coverage.kind === "empty_index" || coverage.kind === "not_warmed") {
+    context.output.writeValue(payload, value => [
+      `No search run for ${JSON.stringify(value.q)} — index is not covered for this query.`,
+      ...formatCoverageNote(value.coverage),
+    ].join("\n"));
+    return;
+  }
+  const next = "next" in payload ? payload.next : null;
+  context.output.writeValue(payload, (value) => {
+    const header = [
+      `${value.hitCount} hit(s) for ${JSON.stringify(value.q)}`,
+      ...formatCoverageNote(value.coverage),
+    ];
+    if (value.hits.length === 0) {
+      if (offset > 0) return [...header, "", "No more matches in this window."].join("\n");
+      return [
+        ...header,
+        "",
+        coverage.kind === "bounded"
+          ? "No matching chunks in retained history; evicted history was not searched."
+          : "Warmed for this span, but no matching chunks.",
+        "Try different terms, drop a facet, or re-index if the work is newer than the last warm-up.",
+      ].join("\n");
+    }
+    return [
+      ...header,
+      "",
+      ...value.hits.map((hit, index) => formatHit(hit, index)),
+      ...(next
+        ? ["", `More results: scout search query ${JSON.stringify(value.q)} --limit ${value.hits.length} ${[
+          ...harness.map((entry) => `--harness ${entry}`),
+          ...(project ? [`--project ${JSON.stringify(project)}`] : []),
+          ...(windowHours != null ? [`--hours ${windowHours}`] : []),
+          `--after ${next}`,
+        ].join(" ")}`]
+        : []),
+    ].join("\n");
+  });
+}
+
+/** Same retained, read-only session query for the CLI and the guide. */
+export function queryLocalSessionHistory(q: string, {
+  harness = [], project, limit = 20, windowHours, offset = 0, ftsMode,
+}: { harness?: string[]; project?: string; limit?: number; windowHours?: number; offset?: number; ftsMode?: "and" | "or" } = {}) {
   const facets: Record<string, string | string[]> = {};
   if (harness.length === 1) facets.harness = harness[0]!;
   else if (harness.length > 1) facets.harness = harness;
   if (project) facets.project = project;
 
-  let sourceUpdatedAfterMs: number | undefined;
-  if (hours != null) sourceUpdatedAfterMs = Date.now() - hours * 60 * 60 * 1000;
-  else if (days != null) sourceUpdatedAfterMs = Date.now() - days * 24 * 60 * 60 * 1000;
-
-  let lookbackMs: number | undefined;
-  if (hours != null) lookbackMs = hours * 60 * 60 * 1000;
-  else if (days != null) lookbackMs = days * 24 * 60 * 60 * 1000;
-
+  const lookbackMs = windowHours == null ? undefined : windowHours * 60 * 60 * 1000;
+  const sourceUpdatedAfterMs = lookbackMs == null ? undefined : Date.now() - lookbackMs;
   // Read path: never open a writable connection (no DDL / FTS migration on query).
   if (!knowledgeIndexEnabled()) {
-    context.output.writeValue({ q, hits: [], hitCount: 0, coverage: { kind: "index_off", suggestion: KNOWLEDGE_INDEX_OFF } }, () => KNOWLEDGE_INDEX_OFF);
-    return;
+    return { q, hits: [] as KnowledgeSearchHit[], hitCount: 0, coverage: { kind: "index_off" as const, suggestion: KNOWLEDGE_INDEX_OFF } };
   }
   const store = new SQLiteKnowledgeStore(undefined, undefined, { readonly: true });
   try {
@@ -475,13 +518,7 @@ async function runQuery(context: ScoutCommandContext, args: string[]): Promise<v
         },
         hits: [] as KnowledgeSearchHit[],
       };
-      context.output.writeValue(payload, (value) =>
-        [
-          `No search run for ${JSON.stringify(value.q)} — index is not covered for this query.`,
-          ...formatCoverageNote(value.coverage),
-        ].join("\n")
-      );
-      return;
+      return payload;
     }
 
     const pageSize = Math.min(limit, SEARCH_PAGE_LIMIT);
@@ -506,7 +543,7 @@ async function runQuery(context: ScoutCommandContext, args: string[]): Promise<v
         ftsMode: page.ftsMode,
       })
       : null;
-    const payload = {
+    return {
       q,
       hitCount: hits.length,
       coverage,
@@ -518,36 +555,6 @@ async function runQuery(context: ScoutCommandContext, args: string[]): Promise<v
       hits,
       next,
     };
-    context.output.writeValue(payload, (value) => {
-      const header = [
-        `${value.hitCount} hit(s) for ${JSON.stringify(value.q)}`,
-        ...formatCoverageNote(value.coverage),
-      ];
-      if (value.hits.length === 0) {
-        if (offset > 0) return [...header, "", "No more matches in this window."].join("\n");
-        return [
-          ...header,
-          "",
-          coverage.kind === "bounded"
-            ? "No matching chunks in retained history; evicted history was not searched."
-            : "Warmed for this span, but no matching chunks.",
-          "Try different terms, drop a facet, or re-index if the work is newer than the last warm-up.",
-        ].join("\n");
-      }
-      return [
-        ...header,
-        "",
-        ...value.hits.map((hit, index) => formatHit(hit, index)),
-        ...(value.next
-          ? ["", `More results: scout search query ${JSON.stringify(value.q)} --limit ${value.hits.length} ${[
-            ...harness.map((entry) => `--harness ${entry}`),
-            ...(project ? [`--project ${JSON.stringify(project)}`] : []),
-            ...(windowHours != null ? [`--hours ${windowHours}`] : []),
-            `--after ${value.next}`,
-          ].join(" ")}`]
-          : []),
-      ].join("\n");
-    });
   } finally {
     store.close();
   }

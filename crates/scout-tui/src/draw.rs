@@ -210,7 +210,7 @@ fn draw_content(frame: &mut Frame, app: &mut App) {
 
     if area.height < 6 || area.width < 30 {
         let msg = Line::from(Span::styled(
-            "terminal too small for scout night instrument",
+            "Make the terminal a little larger for scout.",
             Style::default().fg(ASH),
         ));
         frame.render_widget(Paragraph::new(msg), area);
@@ -218,6 +218,13 @@ fn draw_content(frame: &mut Frame, app: &mut App) {
     }
 
     // The calm list draws its own keys overlay on top of itself.
+    if app.calm() && app.arrival {
+        crate::arrival::draw_arrival(frame, app, area);
+        if app.help {
+            crate::calm::draw_keys_overlay(frame, area);
+        }
+        return;
+    }
     if app.calm() {
         crate::calm::draw_calm(frame, app, area);
         return;
@@ -3722,7 +3729,7 @@ mod tests {
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let footer = rendered_footer(&terminal);
         assert!(footer.contains("a ask"));
-        assert!(footer.contains("⌃c quit"));
+        assert!(footer.contains("q quit"));
         assert!(footer.contains("? keys"));
         let text: String = terminal
             .backend()
@@ -3731,8 +3738,8 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(text.contains("Nothing is waiting on you."));
-        assert!(text.contains("a  to ask"));
+        assert!(text.contains("nothing is waiting on you"));
+        assert!(text.contains("› Ask"));
         assert!(!text.contains("FLEET FLOOR PLAN"));
     }
 

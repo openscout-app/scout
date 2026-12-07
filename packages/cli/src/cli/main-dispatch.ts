@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { parseScoutArgv } from "./argv.ts";
+import { isGuideFlag } from "./bare-scout.ts";
 import { validateVersionArgs, VERSION_HELP } from "../../bin/lifecycle-preflight.mjs";
 import { resolveCliVersionInfo } from "./version.ts";
 import { createScoutCommandContext, defaultScoutContextDirectory } from "./context.ts";
@@ -62,6 +63,30 @@ async function main() {
   }
   if (input.helpRequested && command && command !== "--detail") {
     commandArgs = ["--help", ...commandArgs];
+  } else if ((!command || isGuideFlag(command)) && !input.helpRequested) {
+    // A bare `scout` opens the guide; only --json or SCOUT_NO_GUIDE=1 prints help.
+    // `scout --model opus --effort high` opens it with that pick, as `claude --model` does.
+    const { bareScoutAction, parseGuideFlags } = await import("./bare-scout.ts");
+    let flags = {};
+    try {
+      flags = command ? parseGuideFlags([command, ...commandArgs]) : {};
+    } catch (error) {
+      throw new ScoutCliError(error instanceof Error ? error.message : String(error));
+    }
+    const action = bareScoutAction({
+      stdinIsTty: Boolean(process.stdin.isTTY),
+      stdoutIsTty: Boolean(process.stdout.isTTY),
+      outputMode: input.outputMode,
+      env: context.env,
+    });
+    if (action === "guide") {
+      const { runScoutGuide } = await import("./guide.ts");
+      const { readHarnessOrder } = await import("./commands/prompt.ts");
+      await runScoutGuide(context, SCOUT_APP_VERSION, { harnessOrder: () => readHarnessOrder(context) }, undefined, flags);
+    } else {
+      context.output.writeText(renderScoutHelp(SCOUT_APP_VERSION));
+    }
+    return;
   } else if (input.helpRequested || !command) {
     context.output.writeText(renderScoutHelp(SCOUT_APP_VERSION, command === "--detail"));
     return;

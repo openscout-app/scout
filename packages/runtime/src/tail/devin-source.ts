@@ -1,4 +1,5 @@
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
+import { createRequire } from "node:module";
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -23,6 +24,12 @@ import type {
   TailEventKind,
   TranscriptSource,
 } from "./types.js";
+
+/** bun:sqlite loads on first use, so the Node headless entry can bundle this module. */
+function openReadonlySqlite(path: string): Database {
+  const { Database: SqliteDatabase } = createRequire(import.meta.url)("bun:sqlite") as typeof import("bun:sqlite");
+  return new SqliteDatabase(path, { readonly: true, create: false });
+}
 
 const SOURCE_NAME = "devin";
 const MAX_SUMMARY_LEN = 200;
@@ -201,7 +208,7 @@ function readSessionMetadataFromDb(dbPath: string): Map<string, DevinSessionMeta
     // Devin's CLI session index is the only proven cwd/project store. Transcript
     // ATIF documents do not carry working_directory; never infer it from tool
     // command text. bun:sqlite is the runtime's existing readonly sqlite seam.
-    const db = new Database(dbPath, { readonly: true, create: false });
+    const db = openReadonlySqlite(dbPath);
     try {
       const rows = db.query("SELECT id, working_directory FROM sessions").all() as Array<{
         id?: unknown;

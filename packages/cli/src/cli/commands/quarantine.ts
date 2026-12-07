@@ -65,18 +65,23 @@ export function parseQuarantineCommandOptions(args: string[]): QuarantineOptions
   return result;
 }
 
-export async function runQuarantineCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
-  const options = parseQuarantineCommandOptions(args);
-  if (options.help) { context.output.writeText(renderQuarantineCommandHelp()); return; }
+type QuarantineList = { status: QuarantineSummary; records: QuarantineMetadata[] };
+type QuarantineRecord = { record: QuarantineMetadata | QuarantineEvidence; outcome?: string; detail?: string | null };
+
+export function readQuarantine(context: ScoutCommandContext): Promise<QuarantineList> {
+  return requestQuarantine(context, { ...parseQuarantineCommandOptions([]), command: "list" });
+}
+
+function requestQuarantine(context: ScoutCommandContext, options: QuarantineOptions & { command: "list" }): Promise<QuarantineList>;
+function requestQuarantine(context: ScoutCommandContext, options: QuarantineOptions): Promise<QuarantineList | QuarantineRecord>;
+async function requestQuarantine(context: ScoutCommandContext, options: QuarantineOptions): Promise<QuarantineList | QuarantineRecord> {
   const baseUrl = context.env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl();
   const params = new URLSearchParams({ status: options.status, limit: String(options.limit) });
   if (options.sessionId) params.set("sessionId", options.sessionId);
   const path = options.command === "list" ? `/v1/quarantine?${params}`
     : `/v1/quarantine/${encodeURIComponent(options.id!)}${options.command === "show" ? "" : `/${options.command}`}`;
-  type Response = { status: QuarantineSummary; records: QuarantineMetadata[] } | { record: QuarantineMetadata | QuarantineEvidence; outcome?: string; detail?: string | null };
-  let result: Response;
   try {
-    result = await requestScoutBrokerJson<Response>(baseUrl, path, {
+    return await requestScoutBrokerJson<QuarantineList | QuarantineRecord>(baseUrl, path, {
       method: options.command === "list" || options.command === "show" ? "GET" : "POST",
       socketPath: context.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || undefined,
       signal: AbortSignal.timeout(10_000),
@@ -87,6 +92,12 @@ export async function runQuarantineCommand(context: ScoutCommandContext, args: s
     if (error instanceof ScoutBrokerHttpError && error.status === 503) throw new ScoutCliError("Quarantine storage is unavailable (HTTP 503). Retry the same observation or acknowledgement.");
     throw error;
   }
+}
+
+export async function runQuarantineCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
+  const options = parseQuarantineCommandOptions(args);
+  if (options.help) { context.output.writeText(renderQuarantineCommandHelp()); return; }
+  const result = await requestQuarantine(context, options);
   if (options.json) { context.output.writeText(JSON.stringify(result, null, 2)); return; }
   context.output.writeValue(result, value => {
     if ("records" in value) return [

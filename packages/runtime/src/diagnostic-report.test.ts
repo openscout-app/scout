@@ -97,8 +97,11 @@ test("prepared submissions refuse unsafe IDs and changed saved copies before upl
 });
 test("local-only and note-only never read logs or upload", async () => {
   const opts = await fixture();
-  const receipt = await submitDiagnosticReport({ ...opts, diagnostics: false, localOnly: true, message: "UX feedback", fetch: (() => { throw new Error("must not fetch"); }) as typeof fetch });
+  const receipt = await submitDiagnosticReport({ ...opts, diagnostics: false, noteOnly: true, reporter: { host: "private-host" }, localOnly: true, message: "UX feedback", fetch: (() => { throw new Error("must not fetch"); }) as typeof fetch });
   const report = JSON.parse(await readFile(receipt.localPath, "utf8"));
+  expect(report.apps).toEqual({});
+  expect(Object.values(report.system)).toEqual(["", "", "", ""]);
+  expect(report.context.userDescription).toBe("UX feedback");
   expect(report.logs).toEqual([]);
   expect(report.context.reportSections).toEqual([]);
 });

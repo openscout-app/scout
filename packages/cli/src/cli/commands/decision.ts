@@ -130,7 +130,7 @@ export async function runDecisionCommand(context: ScoutCommandContext, args: str
   const signal = AbortSignal.timeout(15_000);
   try {
     if (options.command === "list") {
-      const result = await requestScoutBrokerJson<{ decisions: OperatorCardView[] }>(baseUrl, `/v1/decisions${options.all ? "?state=all" : ""}`, { method: "GET", socketPath, signal });
+      const result = await readOpenDecisions(context.env, options.all);
       context.output.writeValue(result, (value) => value.decisions.length ? value.decisions.map(renderDecisionView).join("\n\n") : "No open operator asks.");
       return;
     }
@@ -164,5 +164,13 @@ export async function readBrokerDecisions(
   if (input.id) {
     return requestScoutBrokerJson<{ decision: OperatorCardView }>(baseUrl, `/v1/decisions/${encodeURIComponent(input.id)}`, { method: "GET", socketPath, signal });
   }
-  return requestScoutBrokerJson<{ decisions: OperatorCardView[] }>(baseUrl, `/v1/decisions${input.all ? "?state=all" : ""}`, { method: "GET", socketPath, signal });
+  return readOpenDecisions(env, input.all);
+}
+
+export function readOpenDecisions(env: NodeJS.ProcessEnv, all = false) {
+  return requestScoutBrokerJson<{ decisions: OperatorCardView[] }>(
+    env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl(),
+    `/v1/decisions${all ? "?state=all" : ""}`,
+    { socketPath: env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || undefined, signal: AbortSignal.timeout(15_000) },
+  );
 }

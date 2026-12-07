@@ -341,7 +341,7 @@ export function doctorWorkerCommand(execPath = process.execPath, scriptPath = pr
  * diagnostic's process group is stopped; no existing service is touched. */
 export async function runDoctorCheck(
   name: DoctorCheckName,
-  input: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs?: number; command?: string[] },
+  input: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs?: number; command?: string[]; signal?: AbortSignal },
 ): Promise<DoctorCheck> {
   const command = input.command ?? [...doctorWorkerCommand(), "__doctor-check", name];
   return new Promise(resolve => {
@@ -363,6 +363,7 @@ export async function runDoctorCheck(
       process.off("exit", stop);
       process.off("SIGINT", interrupt);
       process.off("SIGTERM", terminate);
+      input.signal?.removeEventListener("abort", cancel);
       stop();
       resolve(result);
     };
@@ -375,6 +376,10 @@ export async function runDoctorCheck(
       detail: `No result within ${(input.timeoutMs ?? DOCTOR_CHECK_TIMEOUT_MS) / 1000}s; service state is unknown.`,
       next: "Retry scout doctor; use scout doctor --detail if it persists.",
     }), input.timeoutMs ?? DOCTOR_CHECK_TIMEOUT_MS);
+    // A caller that no longer needs the result stops the check, so it does not hold the process open.
+    const cancel = () => finish({ name, state: "inconclusive", detail: "Check stopped before it finished.", next: NEXT_DETAIL });
+    if (input.signal?.aborted) cancel();
+    else input.signal?.addEventListener("abort", cancel, { once: true });
     child.stdout.on("data", data => {
       stdout += data.toString();
       if (stdout.length > 1_048_576) finish({ name, state: "inconclusive", detail: "Diagnostic output exceeded its limit.", next: NEXT_DETAIL });
