@@ -48,6 +48,11 @@ export type GuideIO = {
   read(prompt: string): Promise<string | null>;
   /** The agent that answers questions, for /model and /effort. */
   agent?: GuideAgent;
+  /**
+   * Load the last conversation into this one and show it: what `/resume` runs.
+   * Returns "3 questions from 2 hours ago", or null when there is none.
+   */
+  resume?(): string | null;
   /** Pick one row with the arrow keys; null when cancelled. Only the full-screen guide has it. */
   choose?(title: string, rows: GuideChoice[], initial?: number): Promise<number | null>;
 };
@@ -347,6 +352,16 @@ export const GUIDE_COMMANDS: GuideCommand[] = [
     id: "search", group: "does", summary: "find past work", usage: "/search <words>", cli: 'scout search query "<words>"',
     reading: "searching…",
     run: guideSearch,
+  },
+  {
+    id: "resume", group: "does", summary: "pick up your last conversation", cli: "scout --continue",
+    run: async io => {
+      if (!io.resume) return [line("Only the guide keeps conversations. To pick one up: scout --continue", "signal")];
+      const picked = io.resume();
+      return picked
+        ? [[t("Picked up "), t(picked, "ember"), t(". Ask on: the answers keep the last three in mind.", "ash")]]
+        : [line("Nothing to pick up yet. Ask something and it is kept for next time.", "ash")];
+    },
   },
   {
     id: "skills", group: "does", summary: "saved procedures", cli: "scout skills", reading: "reading skills…",

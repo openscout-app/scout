@@ -2,7 +2,7 @@
 
 Scout has three layers: the public core, separate apps, and hosted services.
 This repository, `openscout-app/scout`, owns the core that runs on each host. Its
-interface is the terminal. It contains no web app.
+interfaces are the terminal and MCP. It contains no standalone Scout web app.
 
 ## Ownership
 
@@ -63,9 +63,9 @@ handoff helpers through closed exports. It is not an app extension or a
 separately published npm package.
 
 The core does not import app source or require an app checkout. Its npm artifact
-contains no web client, app source, app assets, or private credentials. The Mac,
-iOS, Android, and web apps are clients, not directories or packages in this
-repository. Voice presentation and other app-owned interfaces stay with apps;
+contains no Scout web client, separate app source or assets, or private
+credentials. The Mac, iOS, Android, and web apps are clients, not directories
+or packages in this repository. Voice presentation and other app-owned interfaces stay with apps;
 only native services needed by core commands belong here.
 
 ## Building clients and extensions
@@ -130,8 +130,8 @@ enterprise, compliance, or hardened untrusted multi-tenant readiness.
 5. Private consumers pin released core dependencies instead of copying source.
 6. Core builds, focused tests, and packed-artifact checks need no private
    workspace or app source.
-7. The packed CLI contains no app or web files. Installed web clients are
-   separately supplied artifacts, not a hidden part of the core package.
+7. The packed CLI contains no standalone Scout web client. Installed web
+   clients are separately supplied artifacts, not part of the core package.
 
 The former five-package plan, including a public web package and a
 zero-extension web distribution, is not this boundary. Do not use that plan to
@@ -170,8 +170,10 @@ version, claim, and audit guards; moving it does not activate a newer authority.
 
 ## Optional web app
 
-The npm CLI contains no web server, browser client, app assets, or compatibility
-web bundle. A reused build directory is cleaned before packaging.
+The npm CLI contains no server or browser bundle for the separate Scout web
+app. The MCP server can serve embedded MCP App resources to MCP clients. The
+Board view is one such resource; it is not a web server or a standalone client.
+A reused build directory is cleaned before packaging.
 
 Apps select their server through `OPENSCOUT_WEB_SERVER_ENTRY` or the existing
 instance-scoped app-service configuration. No source-tree or stale installed

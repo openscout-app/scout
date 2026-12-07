@@ -4,8 +4,9 @@ import { isDeliveryBlockedError } from "./delivery-blocked.js";
 import { exactClaudeNativeSessionForDelivery, flatSessionEndpointLaunchArgs, requireClaudeNativeSessionBeforeDelivery } from "./local-agents.js";
 import { runtimeSessionHandleForEndpoint } from "./runtime-session-handle.js";
 
-test("flat tmux Claude continuation explicitly resumes its requested native id", () => {
-  const endpoint = { transport: "tmux", harness: "claude", metadata: { flatDispatch: true, nativeSessionId: "native-target", launchArgs: ["--model", "opus", "--continue", "--resume", "wrong", "--fork-session", "--session-id=wrong"] } } as AgentEndpoint;
+test.each([{ flatDispatch: true }, { cardless: true, placement: "background" }])(
+  "tmux Claude continuation for %j resumes its requested native id", (owner) => {
+  const endpoint = { transport: "tmux", harness: "claude", metadata: { ...owner, nativeSessionId: "native-target", launchArgs: ["--model", "opus", "--continue", "--resume", "wrong", "--fork-session", "--session-id=wrong"] } } as AgentEndpoint;
   expect(flatSessionEndpointLaunchArgs(endpoint)).toEqual(["--model", "opus", "--resume", "native-target"]);
 });
 

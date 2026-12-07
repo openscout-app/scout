@@ -1,3 +1,4 @@
+import { canResumeOneOffTmuxWorker } from "./broker-cardless-session-reaper.js";
 import { admitAgentWorkspaceDispatch } from "./agent-workspace.js";
 import type {
   ActorIdentity,
@@ -477,9 +478,10 @@ ForInvocation` settles that debt for the transports that can be asked directly
         throw new Error(`session_runtime_unobserved: session ${target ?? endpoint.sessionId ?? endpoint.id} has no current model or effort observation`);
       }
       if (!adopted && exactNative && endpoint.transport === "tmux" && endpoint.harness === "claude") {
-        // A configured-agent restart creates a fresh context. Only a stopped
-        // flat-dispatch endpoint has the supported native --resume path.
-        const canResume = endpoint.metadata?.flatDispatch === true && options.invocation.ensureAwake
+        // A configured-agent restart creates a fresh context. A flat
+        // dispatch or a one-off with a durable native id can use --resume.
+        const canResume = (endpoint.metadata?.flatDispatch === true || canResumeOneOffTmuxWorker(endpoint))
+          && options.invocation.ensureAwake
           && !(await this.endpointIsAlive(endpoint));
         if (!canResume) throw new Error(`session_identity_unobserved: cannot verify native session ${target} on ${endpoint.sessionId ?? endpoint.id}`);
         const awaitingResume: AgentEndpoint = { ...endpoint, metadata: { ...endpoint.metadata,
@@ -551,7 +553,8 @@ ForInvocation` settles that debt for the transports that can be asked directly
    * that cannot be checked, so that it is never resumed beside itself.
    */
   private async sessionEndpointOpenInPlace(endpoint: AgentEndpoint): Promise<AgentEndpoint | null> {
-    const session = inPlaceSessionForEndpoint(endpoint);
+    const session = inPlaceSessionForEndpoint(canResumeOneOffTmuxWorker(endpoint)
+      ? { ...endpoint, metadata: { ...endpoint.metadata, flatDispatch: true } } : endpoint);
     if (!session || !this.options.probeInPlace) return null;
     let probe: InPlaceProbe;
     try {

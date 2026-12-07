@@ -66,6 +66,7 @@ type SessionRequestOptions = CodexAppServerSessionOptions & {
   approvalPolicy?: CodexApprovalPolicy;
   sandbox?: CodexSandboxMode;
   crewRole?: string;
+  minimalBackgroundMcp?: boolean;
 };
 
 type InvocationOptions = CodexAppServerInvocationOptions & SessionRequestOptions;
@@ -1156,13 +1157,36 @@ async function prepareManagedCodexAuthentication(options: SessionRequestOptions)
   }
 }
 
+/** Suppress inherited heavyweight helpers, not Scout or explicit launch config. */
+export function backgroundCodexMcpOverrides(config: string): string[] {
+  try {
+    const parsed = Bun.TOML.parse(config) as { mcp_servers?: Record<string, { command?: unknown; args?: unknown }> };
+    return Object.entries(parsed.mcp_servers ?? {}).flatMap(([name, server]) => {
+      if (name === "scout" || !/^[a-zA-Z0-9_-]+$/.test(name) || !server) return [];
+      const command = [server.command, ...(Array.isArray(server.args) ? server.args : [])].join(" ");
+      return /(?:^|[\s/])(?:cua-repl|scout-studio)\.mjs(?:\s|$)/.test(command)
+        ? ["-c", `mcp_servers.${name}.enabled=false`] : [];
+    });
+  } catch {
+    // Let Codex handle invalid config and report the real launch error.
+    return [];
+  }
+}
+
 async function withPreparedManagedCodexEnvironment<T extends SessionRequestOptions>(options: T): Promise<T> {
   // An attached app-server already has its own CODEX_HOME and auth; Scout's
   // environment never reaches it.
   if (options.connection?.mode === "attach") return options;
   await prepareManagedCodexAuthentication(options);
   const requestPermission = bindManagedPermissionRequester();
+  const home = options.env?.CODEX_HOME;
+  const explicitProfile = options.launchArgs?.some((arg) => arg === "-p" || arg === "--profile" || arg.startsWith("--profile="));
+  const inheritedConfig = options.minimalBackgroundMcp && !options.crewRole && !explicitProfile && home
+    ? await readFile(join(home, "config.toml"), "utf8").catch(() => "") : "";
+  const overrides = backgroundCodexMcpOverrides(inheritedConfig);
   return withManagedCodexEnvironment({ ...options,
+    // Explicit -c launch overrides come last, including an explicit re-enable.
+    ...(overrides.length ? { launchArgs: [...overrides, ...(options.launchArgs ?? [])] } : {}),
     onPermissionRequest: async (request, controls) => {
       const params = request.params ?? {};
       const available = params.availableDecisions;

@@ -54,7 +54,16 @@ import {
   t,
   type Line,
 } from "./guide-frame.ts";
+import {
+  describeGuideConversation,
+  readGuideConversation,
+  saveGuideConversation,
+  type GuideTurn,
+  type SavedGuideConversation,
+} from "./guide-history.ts";
+import { quickGuideCommands, readQuickCommands } from "./guide-quick-commands.ts";
 
+export type { GuideTurn } from "./guide-history.ts";
 export { renderGuideModels, renderGuideQuota, type GuideHarness } from "./guide-commands.ts";
 
 /** What the model is told about its job. Facts come from the context block. */
@@ -72,8 +81,6 @@ export const GUIDE_SYSTEM = [
   "- You cannot run anything. Never say you ran, changed or fixed something. Tell the person what to run.",
   "- Say \"runtime\", not \"broker\".",
 ].join("\n");
-
-export type GuideTurn = { question: string; answer: string };
 
 export type GuideContext = {
   version: string;
@@ -148,7 +155,14 @@ export type GuideDependencies = GuideCommandDependencies & {
   checks?: () => Promise<DoctorCheck[]>;
   /** The agent that answers. Defaults to an agent-sessions session (`guide-agent.ts`). */
   agent?: GuideAgent;
+  /** Where the last conversation is kept. Defaults to `guide-history.ts`. */
+  conversation?: { read(): SavedGuideConversation | null; save(turns: GuideTurn[]): void };
+  /** The user's own commands. Defaults to `guide.commands` in user.json, with the built-in registry. */
+  quickCommands?: () => ReturnType<typeof readQuickCommands>;
 };
+
+/** How the guide opens: `scout --continue`, `scout "how do I start?"`, and the agent flags. */
+export type GuideOpening = Partial<GuideAgentChoice> & { continue?: boolean; question?: string };
 
 async function defaultRuntimeUp(context: ScoutCommandContext): Promise<boolean> {
   try {
@@ -195,9 +209,12 @@ export async function runScoutGuide(
   context: ScoutCommandContext,
   version: string,
   dependencies: GuideDependencies = {},
-  commands: GuideCommand[] = GUIDE_COMMANDS,
-  flags: Partial<GuideAgentChoice> = {},
+  builtins: GuideCommand[] = GUIDE_COMMANDS,
+  flags: GuideOpening = {},
 ): Promise<void> {
+  // The user's commands join the built-in registry; a test's own registry stays as given.
+  const quick = dependencies.quickCommands ?? (builtins === GUIDE_COMMANDS ? readQuickCommands : null);
+  const commands = quick ? [...builtins, ...quickGuideCommands(quick(), builtins)] : builtins;
   // Probe the runtime before the doctor checks start: they can hold the event
   // loop long enough to time the probe out and report a healthy runtime down.
   const runtime = (await (dependencies.runtimeUp ?? (() => defaultRuntimeUp(context)))()) ? "up" : "down";
@@ -209,16 +226,39 @@ export async function runScoutGuide(
   const on = color();
   const history: GuideTurn[] = [];
   const agent = dependencies.agent ?? openGuideAgent(context.cwd, await startingChoice(context, dependencies, flags), GUIDE_SYSTEM);
+  const conversation = dependencies.conversation ?? {
+    read: () => readGuideConversation(context.env),
+    save: (turns: GuideTurn[]) => saveGuideConversation(turns, context.env),
+  };
+  const remember = (question: string, answer: string) => {
+    history.push({ question, answer });
+    conversation.save(history);
+  };
+  /** Loads the last conversation in place of this one; the next answer starts a session that is told it. */
+  const resume = (show: (turns: GuideTurn[]) => void): string | null => {
+    const saved = conversation.read();
+    if (!saved) return null;
+    history.splice(0, history.length, ...saved.turns);
+    if (!agent.fresh()) agent.set(agent.get());
+    show(saved.turns);
+    return describeGuideConversation(saved);
+  };
+  const resumeNote = (picked: string | null): Line[] => picked
+    ? [[t("Picked up ", "ash"), t(picked, "ember"), t(". Ask on.", "ash")]]
+    : [[t("Nothing to pick up yet: this is a new conversation.", "ash")]];
 
   // Full screen in a real terminal; SCOUT_GUIDE=plain keeps the line-by-line guide.
   if (process.stdout.isTTY && process.stdin.isTTY && context.env.SCOUT_GUIDE !== "plain" && context.env.TERM !== "dumb") {
     const { startGuideApp } = await import("./guide-app.ts");
     let last: GuideIO["last"] = null;
+    let earlier: GuideTurn[] = [];
+    const picked = flags.continue ? resume(turns => { earlier = turns; }) : null;
     const app = startGuideApp({
       version,
       runtime,
       commands,
-      makeIO: (_command, args, hooks) => ({ context, runtime, args, last, deps: dependencies, agent, ...hooks }),
+      opening: { turns: earlier, note: flags.continue ? resumeNote(picked) : undefined, question: flags.question },
+      makeIO: (_command, args, hooks) => ({ context, runtime, args, last, deps: dependencies, agent, resume: () => resume(hooks.show), ...hooks }),
       agentLabel: () => guideChoiceLabel(agent.get()),
       onAnswer: (input, text) => { last = { input, text }; },
       ask: async (question, signal) => {
@@ -230,7 +270,7 @@ export async function runScoutGuide(
             }, agent.fresh() ? history : []),
             signal,
           });
-          history.push({ question, answer: result.text.trim() });
+          remember(question, result.text.trim());
           return { text: result.text, meta: [result.harness, result.model, agent.get().effort].filter(Boolean).join(" · ") };
         } catch (error) {
           throw new Error(signal.aborted ? "Stopped." : noHarnessHint(error instanceof Error ? error.message : String(error)));
@@ -246,9 +286,19 @@ export async function runScoutGuide(
   const reader = lineReader(slashCompleter(commands.flatMap(c => [c.id, ...(c.aliases ?? [])])), footerSafe(process.stdout, footer.redraw));
   const prompt = `  ${paint("›", "ember", on)} `;
   let last: GuideIO["last"] = null;
+  const showTurns = (turns: GuideTurn[]) => {
+    for (const turn of turns) {
+      process.stdout.write(`${prompt}${turn.question}\n\n${indent(turn.answer)}\n\n  ${paint("earlier", "ash", on)}\n\n`);
+    }
+  };
+  if (flags.continue) process.stdout.write(renderAnswer(resumeNote(resume(showTurns)), undefined, on));
+  // `scout "how do I start?"` asks first, as if typed.
+  let opening = flags.question;
+  if (opening) process.stdout.write(`${prompt}${opening}\n`);
   try {
     while (true) {
-      const raw = await reader.read(prompt);
+      const raw = opening ?? await reader.read(prompt);
+      opening = undefined;
       if (raw === null) break; // Ctrl-C or Ctrl-D at the prompt leaves.
       const input = resolveGuideInput(raw);
       if (input.kind === "quit") break;
@@ -268,6 +318,7 @@ export async function runScoutGuide(
         let cli = command.cli;
         const io: GuideIO = {
           context, runtime, args: input.args, last, deps: dependencies, agent,
+          resume: () => resume(showTurns),
           setCli: value => { cli = value; },
           print: out => { quiet(); process.stdout.write(renderAnswer(out, undefined, on)); },
           key: () => { quiet(); return readKey(); },
@@ -304,7 +355,7 @@ export async function runScoutGuide(
         });
         stop();
         const answer = result.text.trim();
-        history.push({ question: input.question, answer });
+        remember(input.question, answer);
         last = { input: input.question, text: answer };
         process.stdout.write(`\n${indent(result.text)}\n\n  ${paint([result.harness, result.model, agent.get().effort].filter(Boolean).join(" · "), "ash", on)}\n\n`);
       } catch (error) {

@@ -104,15 +104,17 @@ test("the window defaults to 60 minutes and reads OPENSCOUT_CODEX_IDLE_PARK_MS",
   expect(resolveCodexIdleParkMs(250, { OPENSCOUT_CODEX_IDLE_PARK_MS: "0" })).toBe(250);
 });
 
-test("an idle session parks, stays routable, and the next send resumes the same thread", async () => {
-  const { options, log } = session(150);
+test("broker parking keeps the session routable and the next send resumes the same thread", async () => {
+  const { options, log } = session(0);
   const client = getOrCreateCodexAppServerClient(options);
   expect((await client.send("hello")).output).toBe("reply to hello");
   const threadId = client.threadId;
   const firstPid = client.identity?.pid ?? 0;
   expect(firstPid).toBeGreaterThan(0);
 
-  await eventually(() => settledParked(client));
+  expect(await client.parkIdle("broker sweep", () => false)).toBe(false);
+  expect(await client.parkIdle("broker sweep", () => true)).toBe(true);
+  expect(settledParked(client)).toBe(true);
   await eventually(() => !processExists(firstPid));
   expect(client.isAlive()).toBe(false);
   expect(isCodexAppServerLocalAgentAlive(options)).toBe(true);

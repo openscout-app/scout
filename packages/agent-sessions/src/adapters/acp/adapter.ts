@@ -1,3 +1,4 @@
+import { isolateStdioProcessGroup, ownedStdioProcessCleanup } from "../../local/owned-stdio-process.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -760,6 +761,12 @@ export class AcpAdapter extends BaseAdapter {
     }
   }
 
+  canReopenSession(): boolean {
+    return Boolean(this.agentCapabilities?.sessionCapabilities?.resume || this.agentCapabilities?.loadSession);
+  }
+
+  private stopProcess: (() => Promise<void>) | undefined;
+
   async shutdown(): Promise<void> {
     this.cancelPendingPermissions();
     this.cancelCursorInteractions("Cursor interaction cancelled because the session closed.");
@@ -774,14 +781,14 @@ export class AcpAdapter extends BaseAdapter {
     }
     this.pendingRequests.clear();
 
-    if (this.process && !this.process.killed) {
-      this.process.kill();
-    }
+    const stop = this.stopProcess;
+    this.stopProcess = undefined;
     this.process = null;
     if (this.cancelTimer) clearTimeout(this.cancelTimer);
     this.cancelTimer = null;
     this.removeAntigravityTmpDir();
     this.setStatus("closed");
+    await stop?.();
   }
 
   private removeAntigravityTmpDir(): void {
@@ -827,8 +834,10 @@ export class AcpAdapter extends BaseAdapter {
     const child = spawn(options.command, options.args, {
       cwd: options.cwd,
       env: { ...baseEnv, ...(this.config.env ?? {}) },
+      detached: isolateStdioProcessGroup,
       stdio: ["pipe", "pipe", "pipe"],
     });
+    this.stopProcess = ownedStdioProcessCleanup(child);
     const childTmpDir = this.antigravityTmpDir;
     if (childTmpDir) {
       // Remove only this process's directory: a later process has its own.

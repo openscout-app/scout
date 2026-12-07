@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Vercel Board</title>
+<!-- Single-file MCP App. build.mjs inlines the viewer CSS, Geist / Geist Mono (OFL, data: woff2
+     because the host CSP blocks external fonts), and the bundled app (ext-apps SDK + mountBoardView). -->
+<style>/*__VIEWER_CSS__*/</style>
+<style>
+  html, body { margin: 0; background: transparent; }
+  body[data-surface="pane"], body[data-surface="pane"] #root { height: 100vh; overflow: hidden; }
+</style>
+</head>
+<body data-surface="inline">
+<div id="root"></div>
+<script type="module">/*__APP_JS__*/</script>
+</body>
+</html>

@@ -52,42 +52,15 @@ function endpoint(overrides: Partial<AgentEndpoint> = {}): AgentEndpoint {
 }
 
 describe("idleRelayAgentSessionCandidates", () => {
-  test("a stale active launch placeholder does not outvote the newer idle endpoint", () => {
-    const snapshot = createRuntimeRegistrySnapshot();
-    const placeholder = endpoint({
-      id: "endpoint.session-old.launch.tmux",
-      state: "active",
-      metadata: { pendingExternalSession: true, startedAt: NOW - TTL * 5 },
-    });
-    const registry = endpoint({ state: "idle", metadata: { startedAt: NOW - TTL * 4 } });
-    snapshot.endpoints[placeholder.id] = placeholder;
-    snapshot.endpoints[registry.id] = registry;
-    expect(idleRelayAgentSessionCandidates({
-      sessions: [session()],
-      owners: owners(),
-      snapshot,
-      now: NOW,
-      idleTtlMs: TTL,
-    }).map((candidate) => candidate.session.name)).toEqual(["session-old"]);
-
-    // The newest endpoint being active still spares the session.
-    snapshot.endpoints[placeholder.id] = { ...placeholder, metadata: { startedAt: NOW - TTL * 3 } };
-    expect(idleRelayAgentSessionCandidates({
-      sessions: [session()],
-      owners: owners(),
-      snapshot,
-      now: NOW,
-      idleTtlMs: TTL,
-    })).toEqual([]);
-  });
-
-  test("reaps an attributed relay session idle past its TTL", () => {
+  test("defaults to 30 minutes for an attributed relay", () => {
     const candidates = idleRelayAgentSessionCandidates({
-      sessions: [session()],
-      owners: owners(),
+      sessions: [
+        session({ activityAtMs: NOW - 30 * 60_000, createdAtMs: NOW - 60 * 60_000 }),
+        session({ name: "recent", activityAtMs: NOW - 30 * 60_000 + 1, createdAtMs: NOW - 60 * 60_000 }),
+      ],
+      owners: owners({ "session-old": "session-old", recent: "recent" }),
       snapshot: createRuntimeRegistrySnapshot(),
       now: NOW,
-      idleTtlMs: TTL,
     });
     expect(candidates.map((candidate) => candidate.session.name)).toEqual(["session-old"]);
     expect(candidates[0]?.agentId).toBe("session-old");
@@ -141,7 +114,7 @@ describe("idleRelayAgentSessionCandidates", () => {
     })).toEqual([]);
   });
 
-  test("spares an agent with an active flight, active collaboration, or active endpoint", () => {
+  test("spares an active flight but not an open work item or stale active endpoint", () => {
     const base = {
       sessions: [session()],
       owners: owners(),
@@ -163,18 +136,18 @@ describe("idleRelayAgentSessionCandidates", () => {
       state: "waiting",
       acceptanceState: "accepted",
       createdAt: NOW - TTL * 5,
-      updatedAt: NOW - TTL * 5,
+      updatedAt: NOW - 1,
     };
     expect(idleRelayAgentSessionCandidates({
       ...base,
       snapshot: createRuntimeRegistrySnapshot({ collaborationRecords: { [work.id]: work } }),
-    })).toEqual([]);
+    })).toHaveLength(1);
 
     const active = endpoint({ state: "active" });
     expect(idleRelayAgentSessionCandidates({
       ...base,
       snapshot: createRuntimeRegistrySnapshot({ endpoints: { [active.id]: active } }),
-    })).toEqual([]);
+    })).toHaveLength(1);
   });
 
   test("spares an agent whose flight targets the instance-qualified id", () => {
@@ -258,6 +231,29 @@ describe("RelayAgentSessionReaper", () => {
 
     expect(await reaper.sweep("periodic")).toBe(0);
     expect(killed).toEqual([]);
+  });
+
+  test("the cap is shared across transports, and critical pressure drains the rest", async () => {
+    let stdioLive = true;
+    let tmuxLive = true;
+    const slept: string[] = [];
+    const reaper = new RelayAgentSessionReaper({
+      snapshot: () => createRuntimeRegistrySnapshot(),
+      now: () => NOW,
+      maxIdleWorkers: 1,
+      listTmuxSessions: async () => tmuxLive ? [session({ activityAtMs: NOW - 50_000 })] : [],
+      listSessionOwners: async () => owners(),
+      killSession: async () => { tmuxLive = false; slept.push("tmux"); },
+      listStdioWorkers: async () => stdioLive ? [{
+        key: "stdio", idleMs: 70_000, ttlMs: 15 * 60_000,
+        sleep: async () => { stdioLive = false; slept.push("stdio"); return true; },
+      }] : [],
+    });
+
+    expect(await reaper.sweep("periodic")).toBe(1);
+    expect(slept).toEqual(["stdio"]);
+    expect(await reaper.sweep("pressure")).toBe(1);
+    expect(slept).toEqual(["stdio", "tmux"]);
   });
 
   test("a kill failure is contained and the sweep continues", async () => {

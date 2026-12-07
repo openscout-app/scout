@@ -1,6 +1,7 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
 import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./instance-checkout-bootstrap.js";
 import { OperatorHubStore } from "./operator-hub.js";
+import { closeOwnedStdioProcessGroups } from "@openscout/agent-sessions/local";
 import { createTurnCredentialIssuer, installTurnCredentialIssuer, verifyTurnCredential } from "./turn-credentials.js";
 import { withMeshPeerKeyIds } from "./broker-attribution.js";
 import { BrokerWorkRetryService } from "./broker-work-retry.js";
@@ -178,8 +179,10 @@ import { createRelayAgentRegistrySignatureReader } from "./relay-agent-registry-
 import { relayEndpointsTakingObservation } from "./relay-endpoint-session-observation.js";
 import {
   DEFAULT_CARDLESS_SESSION_IDLE_TTL_MS,
-  idleCardlessSessionExpiryCandidates,
+  canResumeOneOffTmuxWorker,
+  isOneOffReaperEndpoint,
 } from "./broker-cardless-session-reaper.js";
+import { DEFAULT_MAX_IDLE_WORKERS, idleStdioWorkers } from "./broker-stdio-session-reaper.js";
 import {
   applyRegistryRetentionPlan,
   createRegistryRetentionEvaluator,
@@ -213,6 +216,7 @@ import {
   isLocalAgentSessionAlive,
   isLocalAgentSessionAliveAsync,
   invokeLocalAgentEndpoint,
+  idleLocalStdioWorker,
   interruptLocalAgent,
   listRelayAgentTmuxSessionOwners,
   listScoutLaunchedTmuxSessions,
@@ -256,7 +260,7 @@ import {
   subscribeObservedSessionReducer,
 } from "./observed-session-reducer.js";
 import { replacePersistedActiveObservedSessionSeeds, tailMemoryStats } from "./tail/service.js";
-import { macHostLaunchAdmission } from "./host-launch-admission.js";
+import { macHostLaunchAdmission, readMacHostPressure } from "./host-launch-admission.js";
 import { installMemorySnapshot } from "./memory-snapshot.js";
 import { ThreadEventPlane } from "./thread-events.js";
 import { invokeA2AHttpEndpoint } from "./a2a-http-endpoint.js";
@@ -560,12 +564,12 @@ const configuredCoreAgentIds = (process.env.OPENSCOUT_CORE_AGENTS ?? "")
 const discoveryIntervalMs = Number.parseInt(process.env.OPENSCOUT_MESH_DISCOVERY_INTERVAL_MS ?? "60000", 10);
 const parentPid = Number.parseInt(process.env.OPENSCOUT_PARENT_PID ?? "0", 10);
 const localAgentSyncIntervalMs = Number.parseInt(process.env.OPENSCOUT_LOCAL_AGENT_SYNC_INTERVAL_MS ?? "30000", 10);
-const cardlessSessionSweepIntervalMs = Number.parseInt(
+const registryRetentionSweepIntervalMs = Number.parseInt(
   process.env.OPENSCOUT_CARDLESS_SESSION_SWEEP_INTERVAL_MS ?? "300000",
   10,
 );
 const cardlessSessionIdleTtlMs = Number.parseInt(
-  process.env.OPENSCOUT_CARDLESS_SESSION_IDLE_TTL_MS ?? String(DEFAULT_CARDLESS_SESSION_IDLE_TTL_MS),
+  process.env.OPENSCOUT_IDLE_SESSION_TTL_MS ?? process.env.OPENSCOUT_CARDLESS_SESSION_IDLE_TTL_MS ?? String(DEFAULT_CARDLESS_SESSION_IDLE_TTL_MS),
   10,
 );
 const relayAgentSweepIntervalMs = Number.parseInt(
@@ -573,7 +577,7 @@ const relayAgentSweepIntervalMs = Number.parseInt(
   10,
 );
 const relayAgentIdleTtlMs = Number.parseInt(
-  process.env.OPENSCOUT_RELAY_AGENT_IDLE_TTL_MS ?? String(DEFAULT_RELAY_AGENT_SESSION_IDLE_TTL_MS),
+  process.env.OPENSCOUT_RELAY_IDLE_TTL_MS ?? process.env.OPENSCOUT_RELAY_AGENT_IDLE_TTL_MS ?? String(DEFAULT_RELAY_AGENT_SESSION_IDLE_TTL_MS),
   10,
 );
 // Registry retention reaps rotation-old unreferenced registrations. The day
@@ -2041,53 +2045,6 @@ async function persistEndpoint(endpoint: AgentEndpoint): Promise<void> {
   }
 }
 
-async function sweepIdleCardlessSessions(): Promise<void> {
-  const configuredTtlMs = Number.isFinite(cardlessSessionIdleTtlMs)
-    ? cardlessSessionIdleTtlMs
-    : DEFAULT_CARDLESS_SESSION_IDLE_TTL_MS;
-  const initialCandidates = idleCardlessSessionExpiryCandidates(runtime.snapshot(), {
-    nodeId,
-    idleTtlMs: configuredTtlMs,
-  });
-  let reaped = 0;
-
-  for (const initialCandidate of initialCandidates) {
-    // Re-evaluate immediately before shutdown so a newly assigned flight or work
-    // item wins the race against the periodic reaper.
-    const candidate = idleCardlessSessionExpiryCandidates(runtime.snapshot(), {
-      nodeId,
-      idleTtlMs: configuredTtlMs,
-    }).find((endpoint) => endpoint.id === initialCandidate.id);
-    if (!candidate) continue;
-
-    try {
-      await shutdownLocalSessionEndpoint(candidate);
-    } catch (error) {
-      console.warn(`[openscout-runtime] failed to stop expired cardless session ${candidate.agentId}:`, error);
-      continue;
-    }
-
-    const retiredAt = Date.now();
-    await persistEndpoint({
-      ...candidate,
-      state: "stopped",
-      metadata: {
-        ...(candidate.metadata ?? {}),
-        cardlessSessionExpired: true,
-        staleLocalRegistration: true,
-        retiredAt,
-        lastError: `idle cardless session expired after ${configuredTtlMs}ms`,
-        lastFailedAt: retiredAt,
-      },
-    });
-    reaped += 1;
-  }
-
-  if (reaped > 0) {
-    console.log(`[openscout-runtime] retired ${reaped} idle cardless session${reaped === 1 ? "" : "s"}`);
-  }
-}
-
 /**
  * Remove rotation-old, unreferenced registry records — retired endpoints, then
  * agents, then actors. The plan comes from the in-memory snapshot; agents and
@@ -2422,17 +2379,34 @@ const storageMaintenance = new BrokerStorageMaintenance({
   onError: error => console.error("[openscout-runtime] storage maintenance deferred; working records retained:", error),
 });
 
-// Relay agents live in detached tmux sessions parented to launchd, so nothing
-// reaps them for free. The reaper puts idle relays back to sleep (the wake
-// path recreates them on demand) and its startup pass collects orphans left
-// behind by previous runs.
+// One resident-worker budget covers the tmux and stdio owners. A sweep
+// stops processes, not registrations; dispatch retains the wake path.
+const oneOffWorkerTtlMs = cardlessSessionIdleTtlMs > 0
+  ? cardlessSessionIdleTtlMs : DEFAULT_CARDLESS_SESSION_IDLE_TTL_MS;
+const namedWorkerTtlMs = relayAgentIdleTtlMs > 0
+  ? relayAgentIdleTtlMs : DEFAULT_RELAY_AGENT_SESSION_IDLE_TTL_MS;
+const configuredIdleCap = Number(process.env.OPENSCOUT_MAX_IDLE_WORKERS?.trim() || DEFAULT_MAX_IDLE_WORKERS);
+const maxIdleWorkers = Number.isSafeInteger(configuredIdleCap) && configuredIdleCap >= 0
+  ? configuredIdleCap : DEFAULT_MAX_IDLE_WORKERS;
+const localOneOffTmuxEndpoints = () => Object.values(runtime.peek().endpoints)
+  .filter((endpoint) => endpoint.nodeId === nodeId && endpoint.transport === "tmux"
+    && isOneOffReaperEndpoint(endpoint));
+const tmuxNameForReaper = (endpoint: AgentEndpoint) => endpoint.metadata?.tmuxSession ?? endpoint.sessionId;
 const relayAgentReaper = new RelayAgentSessionReaper({
+  maxIdleWorkers,
+  ttlForSession: (name) => localOneOffTmuxEndpoints().some((endpoint) => tmuxNameForReaper(endpoint) === name)
+    ? oneOffWorkerTtlMs : namedWorkerTtlMs,
+  listStdioWorkers: () => idleStdioWorkers({
+    snapshot: () => runtime.peek(), nodeId, now: Date.now(),
+    oneOffTtlMs: oneOffWorkerTtlMs, relayTtlMs: namedWorkerTtlMs, owner: idleLocalStdioWorker,
+  }),
   snapshot: () => runtime.snapshot(),
   listTmuxSessions: async () => {
     const [probe, launched] = await Promise.all([
-      tmuxSessionsProbe.for({}).fresh({ maxAgeMs: 5_000 }),
+      tmuxSessionsProbe.for({}).fresh({ maxAgeMs: 0 }),
       listScoutLaunchedTmuxSessions(),
     ]);
+    if (probe.status !== "fresh" || probe.error) throw new Error("tmux activity is not fresh");
     return (probe.value ?? []).map((session) => ({
       name: session.name,
       attached: session.attached,
@@ -2441,14 +2415,22 @@ const relayAgentReaper = new RelayAgentSessionReaper({
       launchedByScout: launched.has(session.name),
     }));
   },
-  listSessionOwners: () => listRelayAgentTmuxSessionOwners(),
+  listSessionOwners: async () => {
+    const owners = await listRelayAgentTmuxSessionOwners();
+    for (const endpoint of localOneOffTmuxEndpoints()) {
+      const name = tmuxNameForReaper(endpoint);
+      if (typeof name !== "string") continue;
+      // A lease can also name a one-off pane. Do not stop it if its transport
+      // can't recreate the pane around the exact native session.
+      if (!canResumeOneOffTmuxWorker(endpoint)) owners.delete(name);
+      else owners.set(name, endpoint.agentId);
+    }
+    return owners;
+  },
   killSession: (sessionName) => sleepLocalAgentSession(sessionName),
   reconcileLeases: ({ liveSessionNames, owners }) => {
     reconcileRelayAgentProcessLeases({ liveSessionNames, owners });
   },
-  idleTtlMs: Number.isFinite(relayAgentIdleTtlMs) && relayAgentIdleTtlMs > 0
-    ? relayAgentIdleTtlMs
-    : DEFAULT_RELAY_AGENT_SESSION_IDLE_TTL_MS,
   log: (message) => console.log(message),
   warn: (message) => console.warn(message),
 });
@@ -5488,9 +5470,6 @@ function recoverStartupWork(): void {
   reconcileStaleLocalDeliveries().catch((error) => {
     console.error("[openscout-runtime] stale delivery reconciliation failed:", error);
   });
-  sweepIdleCardlessSessions().catch((error) => {
-    console.error("[openscout-runtime] initial cardless session sweep failed:", error);
-  });
   reconcilePermissionRequests("startup");
   void decisionCardService?.resume().catch((error) => {
     console.error("[openscout-runtime] decision card startup pass failed:", error);
@@ -5581,23 +5560,32 @@ function startBrokerCoordination(): void {
     }, localAgentSyncIntervalMs).unref();
   }
 
-  if (Number.isFinite(cardlessSessionSweepIntervalMs) && cardlessSessionSweepIntervalMs > 0) {
+  if (Number.isFinite(registryRetentionSweepIntervalMs) && registryRetentionSweepIntervalMs > 0) {
     setInterval(() => {
-      sweepIdleCardlessSessions().catch((error) => {
-        console.error("[openscout-runtime] periodic cardless session sweep failed:", error);
-      });
       sweepRegistryRetention().catch((error) => {
         console.error("[openscout-runtime] periodic registry retention sweep failed:", error);
       });
-    }, Math.max(60_000, cardlessSessionSweepIntervalMs)).unref();
+    }, Math.max(60_000, registryRetentionSweepIntervalMs)).unref();
   }
 
   if (Number.isFinite(relayAgentSweepIntervalMs) && relayAgentSweepIntervalMs > 0) {
     setInterval(() => {
+      if (shuttingDown) return;
       relayAgentReaper.sweep("periodic").catch((error) => {
         console.error("[openscout-runtime] periodic relay-agent sweep failed:", error);
       });
     }, Math.max(60_000, relayAgentSweepIntervalMs)).unref();
+  }
+
+  // Share macOS pressure evidence with launch admission. Under critical
+  // pressure reclaim all eligible idle workers, not just the excess over cap.
+  if (process.platform === "darwin" && relayAgentSweepIntervalMs > 0) {
+    setInterval(() => {
+      if (shuttingDown) return;
+      void readMacHostPressure().catch(() => undefined).then((pressure) => {
+        if (pressure === "critical" && !shuttingDown) return relayAgentReaper.sweep("pressure");
+      }).catch((error) => console.warn("[openscout-runtime] memory-pressure idle sweep failed:", error));
+    }, 30_000).unref();
   }
 
   setInterval(() => reconcilePermissionRequests("periodic"), 60_000).unref();
@@ -5697,6 +5685,9 @@ async function shutdownBroker(exitCode = 0): Promise<void> {
     agentRosterDebounce = null;
   }
   await scoutbotService.stop();
+  await closeOwnedStdioProcessGroups().catch((error) => {
+    console.warn("[openscout-runtime] managed stdio shutdown failed:", error);
+  });
   await webControl.stop();
   // Publisher-first, transport-last: the final checkpoint pass needs a live
   // server to ack against, and an owned sidecar must outlive the broker's drain.

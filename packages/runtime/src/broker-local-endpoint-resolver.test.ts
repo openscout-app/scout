@@ -731,10 +731,11 @@ describe("BrokerLocalEndpointResolver", () => {
     expect(harness.ensuredSessionEndpoints).toHaveLength(0);
   });
 
-  test("only permits unobserved flat native resume when stopped, with no exact model or effort", async () => {
+  test.each([{ flatDispatch: true }, { isolatedExecution: true, placement: "background" }])(
+    "permits unobserved native resume for %j only when stopped, with no exact model or effort", async (owner) => {
     const harness = createResolver({ observe: async () => null });
     const endpoint = pendingTmuxEndpoint({ metadata: {
-      flatDispatch: true, pendingExternalSession: false, externalSessionId: nativeId,
+      ...owner, pendingExternalSession: false, externalSessionId: nativeId,
       observedRuntime: { harness: "claude", model: "claude-opus-5", reasoningEffort: "high" },
     } });
     await harness.runtime.upsertEndpoint(endpoint);

@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { parseScoutArgv } from "./argv.ts";
-import { isGuideFlag } from "./bare-scout.ts";
+import { isGuideFlag, isGuideQuestion } from "./bare-scout.ts";
 import { validateVersionArgs, VERSION_HELP } from "../../bin/lifecycle-preflight.mjs";
 import { resolveCliVersionInfo } from "./version.ts";
 import { createScoutCommandContext, defaultScoutContextDirectory } from "./context.ts";
@@ -63,11 +63,12 @@ async function main() {
   }
   if (input.helpRequested && command && command !== "--detail") {
     commandArgs = ["--help", ...commandArgs];
-  } else if ((!command || isGuideFlag(command)) && !input.helpRequested) {
+  } else if ((!command || isGuideFlag(command) || opensGuideWithQuestion(command, commandArgs, context.env)) && !input.helpRequested) {
     // A bare `scout` opens the guide; only --json or SCOUT_NO_GUIDE=1 prints help.
-    // `scout --model opus --effort high` opens it with that pick, as `claude --model` does.
+    // `scout --model opus --effort high` opens it with that pick, as `claude --model` does,
+    // and `scout how do I start` opens it with that asked, as `claude "…"` does.
     const { bareScoutAction, parseGuideFlags } = await import("./bare-scout.ts");
-    let flags = {};
+    let flags: ReturnType<typeof parseGuideFlags> = {};
     try {
       flags = command ? parseGuideFlags([command, ...commandArgs]) : {};
     } catch (error) {
@@ -79,6 +80,9 @@ async function main() {
       outputMode: input.outputMode,
       env: context.env,
     });
+    if (action !== "guide" && flags.question) {
+      throw new ScoutCliError(`The guide is off here (--json or SCOUT_NO_GUIDE). To ask from a script: scout -p "${flags.question}"`);
+    }
     if (action === "guide") {
       const { runScoutGuide } = await import("./guide.ts");
       const { readHarnessOrder } = await import("./commands/prompt.ts");
@@ -209,6 +213,16 @@ function readCurrentCliMtime(): number | null {
 
 function cliMtimeCheckpointPath(): string {
   return join(resolveOpenScoutScoutHome(), "cli-mtime");
+}
+
+/**
+ * Words that are no command, no extension and no removed verb, and read as a
+ * question (`isGuideQuestion`), open the guide with that question asked.
+ */
+function opensGuideWithQuestion(command: string, args: string[], env: NodeJS.ProcessEnv): boolean {
+  if (!isGuideQuestion([command, ...args])) return false;
+  if (findScoutCommandRegistration(command) || removedScoutVerbError(command, args)) return false;
+  return !findScoutExtension(command, env);
 }
 
 try {

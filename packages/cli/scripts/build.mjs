@@ -148,6 +148,21 @@ if ((result.status ?? 1) !== 0) {
   process.exit(result.status ?? 1);
 }
 
+// Like the other MCP Apps, the board resource must work from the packed CLI.
+await import("../../board-app/build.mjs");
+const boardHtml = resolve(repoRoot, "packages/board-app/dist/board-view.html");
+copyFileSync(boardHtml, resolve(outputDirectory, "board-view.html"));
+const boardBackend = resolve(outputDirectory, "board-app.mjs");
+// Keep the SDK out of the CLI entrypoint: default MCP and unrelated commands
+// should not parse or initialize it.
+const boardResult = spawnSync("bun", [
+  "build", resolve(repoRoot, "packages/board-app/lib/app-server.mjs"),
+  "--target=node", "--outfile", boardBackend,
+], { cwd: packageDirectory, stdio: "inherit" });
+if ((boardResult.status ?? 1) !== 0) process.exit(boardResult.status ?? 1);
+copyFileSync(resolve(repoRoot, "packages/board-app/LICENSE"), resolve(outputDirectory, "board-app.LICENSE"));
+copyFileSync(resolve(repoRoot, "packages/board-app/src/assets/OFL.txt"), resolve(outputDirectory, "board-app-fonts.OFL.txt"));
+
 const statuslineResult = spawnSync(
   "bun",
   ["build", statuslineEntryFile, "--target=bun", "--format=esm", "--outfile", statuslineOutput, REFLECT_METADATA_BANNER],

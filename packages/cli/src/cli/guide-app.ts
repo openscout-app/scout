@@ -29,6 +29,7 @@ import {
 import type { GuideChoice, GuideCommand, GuideIO } from "./guide-commands.ts";
 import { findGuideCommand, suggestGuideCommand } from "./guide-commands.ts";
 import { GUIDE_GROUPS, plain, type Line, type Tone } from "./guide-frame.ts";
+import type { GuideTurn } from "./guide-history.ts";
 
 /* ---------- colour ---------- */
 
@@ -109,17 +110,21 @@ export type GuideAppOptions = {
   version: string;
   runtime: "up" | "down";
   commands: GuideCommand[];
-  /** Runs one command with the frame's keyboard and output. */
-  makeIO: (command: GuideCommand, args: string, hooks: Pick<GuideIO, "print" | "key" | "read" | "setCli" | "choose">) => GuideIO;
+  /** Runs one command with the frame's keyboard and output; `show` replays earlier turns as answers. */
+  makeIO: (command: GuideCommand, args: string, hooks: GuideAppHooks) => GuideIO;
   /** Answers one question; the signal aborts it on Ctrl-C. */
   ask: (question: string, signal: AbortSignal) => Promise<{ text: string; meta: string }>;
   /** What /feedback says it is about. */
   onAnswer: (input: string, text: string) => void;
   /** Who answers, shown at the right of the footer: "claude · claude-sonnet-5-5 · high". */
   agentLabel?: () => string;
+  /** What the guide opens on: `scout --continue`'s earlier turns, a note, and `scout "…"`'s question. */
+  opening?: { turns?: GuideTurn[]; note?: Line[]; question?: string };
   /** For tests: runs the app without a terminal (tui's `createTestApp`). */
   run?: (options: AppOptions) => GuideAppHandle;
 };
+
+export type GuideAppHooks = Pick<GuideIO, "print" | "key" | "read" | "setCli" | "choose"> & { show(turns: GuideTurn[]): void };
 
 export type GuideAppHandle = { redraw(): void; stop(): void; done?: () => Promise<number> };
 
@@ -152,6 +157,14 @@ export function startGuideApp(options: GuideAppOptions) {
   const push = (entry: Entry) => { log.push(entry); scroll = 0; app.redraw(); };
   const say = (lines: Line[]) => push({ kind: "lines", lines });
   const echo = (input: string) => say([[["› ", "ember"], [input, "bone"]]]);
+  /** Earlier turns, as they looked when they were answered. */
+  const show = (turns: GuideTurn[]) => {
+    for (const turn of turns) {
+      log.push({ kind: "lines", lines: [[["› ", "ember"], [turn.question, "bone"]]] }, { kind: "markdown", text: turn.answer, meta: "earlier" });
+    }
+    scroll = 0;
+    app.redraw();
+  };
 
   async function runCommand(command: GuideCommand, args: string, raw: string) {
     let cli = command.cli;
@@ -161,6 +174,7 @@ export function startGuideApp(options: GuideAppOptions) {
     const io = options.makeIO(command, args, {
       setCli: value => { cli = value; },
       print: out => { quiet(); say(out); },
+      show: turns => { quiet(); show(turns); },
       key: () => { quiet(); app.redraw(); return new Promise(resolve => { waitingKey = resolve; }); },
       read: label => {
         quiet();
@@ -432,6 +446,10 @@ export function startGuideApp(options: GuideAppOptions) {
   }
 
   const app: GuideAppHandle = (options.run ?? runApp)({ view, keys: key => keys(key), theme: THEME });
+  const { turns, note, question } = options.opening ?? {};
+  if (turns?.length) show(turns);
+  if (note?.length) say(note);
+  if (question) submit(question);
   return app;
 }
 

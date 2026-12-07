@@ -109,13 +109,29 @@ Happy path: `registered → waking → idle ↔ working → idle`.
 
 After broker restart: assume `reachability_unknown` until proven.
 
-Runtime-created cardless sessions are disposable. The runtime checks them every
-five minutes and stops an `idle` local session after 24 hours without endpoint,
-flight, work-item, or question activity. Sessions with a nonterminal flight,
-open owned work/question, or a non-idle endpoint state are never TTL candidates.
-Set `OPENSCOUT_CARDLESS_SESSION_IDLE_TTL_MS` or
-`OPENSCOUT_CARDLESS_SESSION_SWEEP_INTERVAL_MS` to tune the policy; setting the
-sweep interval to `0` disables the runtime sweep for debugging.
+The broker checks its managed workers at startup and every five minutes. It
+puts an idle one-off worker to sleep after 15 minutes and a named relay after
+30 minutes. It also puts the oldest idle workers to sleep when more than four
+eligible workers remain. On macOS, critical memory pressure triggers a sweep
+with a cap of zero. The broker keeps the registrations. The next ask
+wakes the worker and resumes its session when supported.
+
+A nonterminal flight or an attached tmux client protects a worker. A work
+item or question that awaits an operator does not. The broker leaves
+operator-owned processes and workers without a safe resume path alone.
+On POSIX, managed stdio workers run in private process groups so the broker
+can stop their child MCP servers too.
+
+| Setting | Default |
+|---|---:|
+| `OPENSCOUT_IDLE_SESSION_TTL_MS` | 900000 |
+| `OPENSCOUT_RELAY_IDLE_TTL_MS` | 1800000 |
+| `OPENSCOUT_MAX_IDLE_WORKERS` | 4 |
+| `OPENSCOUT_RELAY_AGENT_SWEEP_INTERVAL_MS` | 300000 |
+
+Set `OPENSCOUT_MAX_IDLE_WORKERS=0` to keep no eligible worker idle at a
+sweep. Set the sweep interval to `0` to disable periodic idle sweeps.
+The older TTL variables remain accepted when the new variables are unset.
 
 ## Adapter Registry (pairing/runtime)
 
