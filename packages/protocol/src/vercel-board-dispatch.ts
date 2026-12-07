@@ -10,6 +10,8 @@
  * name like any other.
  */
 
+import type { VercelBoardPlanLineage } from "./vercel-board.js";
+
 /** The policies the runtime ships. A connection can define more in `policies`. */
 export const VERCEL_BOARD_DISPATCH_POLICIES = ["manual", "role-only", "label-matched", "trusted-channel", "swarm"] as const;
 export type VercelBoardBuiltinDispatchPolicy = typeof VERCEL_BOARD_DISPATCH_POLICIES[number];
@@ -167,8 +169,10 @@ export interface VercelBoardLeadStatus {
   /** The Scout task that planned it: the `scout.plan` label. */
   planId: string;
   channel: string;
-  /** The Scout agent told when the plan's tasks finish, fail or wait on the operator. Null: nobody is told. */
+  /** The Scout agent ID or session address (`sess.<token>@<host>`) told when the plan's tasks finish, fail or wait on the operator. Null: nobody is told. */
   lead: string | null;
+  /** Purely factual provenance of where this plan originated, when recorded. */
+  lineage?: VercelBoardPlanLineage;
   /** The last task event the lead has been told about. */
   cursor: number;
   tasks: { open: number; completed: number; failed: number; blocked: number };

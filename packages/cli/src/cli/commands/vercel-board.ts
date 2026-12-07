@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { scoutBrokerPaths, type VercelBoardChannelDispatchConfig, type VercelBoardClaimStatus, type VercelBoardDispatchConfig, type VercelBoardDispatchDecision, type VercelBoardDispatcherStatus, type VercelBoardDispatchRunResponse, type VercelBoardClaimResponse, type VercelBoardConnectResponse, type VercelBoardConnectionStatus, type VercelBoardCredentialReference, type VercelBoardFollowResponse, type VercelBoardHandoff, type VercelBoardHandoffsResponse, type VercelBoardMessagesResponse, type VercelBoardPlanRequest, type VercelBoardPlanResponse, type VercelBoardPlanTask, type VercelBoardPromoteResponse, type VercelBoardRoleResponse } from "@openscout/protocol";
+import { formatVercelBoardPlanLineage, normalizeVercelBoardPlanLineage, scoutBrokerPaths, type VercelBoardChannelDispatchConfig, type VercelBoardClaimStatus, type VercelBoardDispatchConfig, type VercelBoardDispatchDecision, type VercelBoardDispatcherStatus, type VercelBoardDispatchRunResponse, type VercelBoardClaimResponse, type VercelBoardConnectResponse, type VercelBoardConnectionStatus, type VercelBoardCredentialReference, type VercelBoardFollowResponse, type VercelBoardHandoff, type VercelBoardHandoffsResponse, type VercelBoardMessagesResponse, type VercelBoardPlanLineage, type VercelBoardPlanRequest, type VercelBoardPlanResponse, type VercelBoardPlanTask, type VercelBoardPromoteResponse, type VercelBoardRoleResponse } from "@openscout/protocol";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { claimedSessionId } from "../../lib/core/broker/sender.ts";
@@ -18,7 +18,7 @@ export const VERCEL_BOARD_HELP = [
   "scout integration follow vercel-board --connection <id> --channel <channel> [--remove]",
   "scout integration claim vercel-board --connection <id> --task <board task id> --agent <scout agent id> [--confirm-owner]",
   "scout integration promote vercel-board --connection <id> --task <board task id>",
-  "scout integration plan vercel-board --connection <id> --channel <channel> --file <plan.json> [--planning-task <id>] [--request-id <key>] [--post]",
+  "scout integration plan vercel-board --connection <id> --channel <channel> --file <plan.json> [--planning-task <id>] [--request-id <key>] [--lead <agent-or-session>] [--origin-session <sess>] [--post]",
   "scout integration role vercel-board --connection <id> --role builder|reviewer [--agent <scout agent id>] [--remove]",
   "scout integration messages vercel-board --connection <id> --channel <channel> [--limit 100]",
   "scout integration handoffs vercel-board --connection <id> [--task <board task id>] [--limit 200]",
@@ -67,8 +67,8 @@ export const VERCEL_BOARD_HELP = [
   "(capabilities, defined policies, per-label trust) with a JSON file; see docs/vercel-board.md.",
   "plan prints the tasks a plan file would write and writes nothing. With --post it writes them. OUTWARD-FACING: --post",
   "puts each task on the team's board as the operator, and Board's own sync can carry it to Slack or GitHub. There is no undo.",
-  "The file holds { planningTaskId, requestId, lead, tasks: [{ key, text, labels, needs, for }] }, or just the tasks array.",
-  "The optional lead is the Scout agent to notify about plan progress; it does not change who submitted the plan.",
+  "The file holds { planningTaskId, requestId, lead, lineage, tasks: [{ key, text, labels, needs, for }] }, or just the tasks array.",
+  "The optional lead (a Scout agent ID or sess.<token>@<host> session address) is notified about plan progress; lineage records where the plan came from.",
   "planningTaskId (or --planning-task) names the Scout task the plan serves. requestId (or --request-id) defaults to a hash",
   "of the plan, so posting the same plan again returns the same tasks. Use plan for planned work only; ask carries ordinary tasks.",
   "--sync-channels opts followed channels into Board's outbound sync. Every other Scout write stays noSync; enable this",
@@ -91,7 +91,7 @@ const VALUE_FLAGS: Record<string, string[]> = {
   status: ["--connection"],
   claim: ["--connection", "--task", "--agent"],
   promote: ["--connection", "--task"],
-  plan: ["--connection", "--channel", "--file", "--planning-task", "--request-id"],
+  plan: ["--connection", "--channel", "--file", "--planning-task", "--request-id", "--lead", "--origin-session"],
   role: ["--connection", "--role", "--agent"],
   messages: ["--connection", "--channel", "--limit"],
   handoffs: ["--connection", "--task", "--limit"],
@@ -129,7 +129,7 @@ function reportedCaller(env: NodeJS.ProcessEnv): string | undefined {
 }
 
 /** Reads a plan file into tasks, checking locally what the runtime would refuse. Roles and channels are checked at --post. */
-export function parseVercelBoardPlanFile(text: string): { tasks: VercelBoardPlanTask[]; planningTaskId?: string; requestId?: string; lead?: string } {
+export function parseVercelBoardPlanFile(text: string): { tasks: VercelBoardPlanTask[]; planningTaskId?: string; requestId?: string; lead?: string; lineage?: VercelBoardPlanLineage } {
   let raw: unknown;
   try { raw = JSON.parse(text); } catch (error) { throw new ScoutCliError(`The plan file is not JSON: ${error instanceof Error ? error.message : String(error)}`); }
   const file = (Array.isArray(raw) ? { tasks: raw } : raw) as Record<string, unknown> | null;
@@ -168,9 +168,13 @@ export function parseVercelBoardPlanFile(text: string): { tasks: VercelBoardPlan
   };
   const lead = file.lead;
   if (lead !== undefined && (typeof lead !== "string" || !lead.trim() || lead.length > 256 || /[\u0000-\u001f\u007f]/.test(lead))) {
-    throw new ScoutCliError("lead must be a Scout agent ID.");
+    throw new ScoutCliError("lead must be a Scout agent ID or session address.");
   }
-  return { tasks: parsed, planningTaskId: id("planningTaskId"), requestId: id("requestId"), lead };
+  const { lineage, error: lineageError } = normalizeVercelBoardPlanLineage(file.lineage);
+  if (lineageError) {
+    throw new ScoutCliError(lineageError);
+  }
+  return { tasks: parsed, planningTaskId: id("planningTaskId"), requestId: id("requestId"), lead, ...(lineage ? { lineage } : {}) };
 }
 
 export function parseVercelBoardCommand(args: string[], env: NodeJS.ProcessEnv = process.env, readFile: (path: string) => string = path => readFileSync(path, "utf8")): Parsed {
@@ -226,12 +230,31 @@ export function parseVercelBoardCommand(args: string[], env: NodeJS.ProcessEnv =
     if (!planningTaskId) throw new ScoutCliError("Name the Scout task this plan serves: planningTaskId in the file, or --planning-task.");
     const connectionId = flags["--connection"]!;
     const channel = flags["--channel"]!;
+    const lead = flags["--lead"] ?? file.lead;
+    if (lead !== undefined && (!lead.trim() || lead.length > 256 || /[\u0000-\u001f\u007f]/.test(lead))) {
+      throw new ScoutCliError("lead must be a Scout agent ID or session address.");
+    }
+    const { lineage, error: lineageError } = normalizeVercelBoardPlanLineage({
+      ...(file.lineage ?? {}),
+      ...(flags["--origin-session"] ? { originSession: flags["--origin-session"] } : {}),
+    });
+    if (lineageError) throw new ScoutCliError(lineageError);
     // The same plan gets the same key, so posting it twice returns the same tasks.
     const requestId = flags["--request-id"] ?? file.requestId
-      ?? `cli-plan-${createHash("sha256").update(JSON.stringify([connectionId, channel, planningTaskId, file.tasks, ...(file.lead ? [file.lead] : [])])).digest("hex").slice(0, 24)}`;
+      ?? `cli-plan-${createHash("sha256").update(JSON.stringify([connectionId, channel, planningTaskId, file.tasks, ...(lead ? [lead] : [])])).digest("hex").slice(0, 24)}`;
     const reportedCallerId = reportedCaller(env);
     // The runtime takes a plan only from the operator; the CLI acts under that authority, as claim does.
-    const body = { connectionId, channel, planningTaskId, requestId, actorId: "operator", ...(reportedCallerId ? { reportedCallerId } : {}), tasks: file.tasks, ...(file.lead ? { lead: file.lead } : {}) } satisfies VercelBoardPlanRequest;
+    const body = {
+      connectionId,
+      channel,
+      planningTaskId,
+      requestId,
+      actorId: "operator",
+      ...(reportedCallerId ? { reportedCallerId } : {}),
+      tasks: file.tasks,
+      ...(lead ? { lead } : {}),
+      ...(lineage ? { lineage } : {}),
+    } satisfies VercelBoardPlanRequest;
     return { kind: "plan", method: "POST", path: scoutBrokerPaths.v1.vercelBoardPlan, body, post: switches.has("--post") };
   }
   if (command === "role") {
@@ -401,7 +424,7 @@ function formatDispatcher(status: VercelBoardDispatcherStatus): string {
     ...(Object.keys(status.capabilities).length ? [`  Capabilities: ${Object.entries(status.capabilities).map(([selector, agents]) => `${selector} -> ${agents.join(", ")}`).join("; ")}`] : []),
     ...(Object.keys(status.policies).length ? [`  Defined policies: ${Object.entries(status.policies).map(([name, steps]) => `${name} (${steps.join(" > ")})`).join("; ")}`] : []),
     ...(status.leads.length ? ["  Plans:", ...status.leads.slice(0, 10).map(plan =>
-      `    ${plan.planId} in ${plan.channel}: lead ${plan.lead ?? "none"}; ${plan.tasks.open} open, ${plan.tasks.completed} completed, ${plan.tasks.failed} failed, ${plan.tasks.blocked} waiting on the operator${plan.done ? "; ended" : ""}${plan.lastError ? `; last notice failed: ${plan.lastError}` : ""}`)] : []),
+      `    ${plan.planId} in ${plan.channel}: lead ${plan.lead ?? "none"}${plan.lineage ? `; lineage ${formatVercelBoardPlanLineage(plan.lineage)}` : ""}; ${plan.tasks.open} open, ${plan.tasks.completed} completed, ${plan.tasks.failed} failed, ${plan.tasks.blocked} waiting on the operator${plan.done ? "; ended" : ""}${plan.lastError ? `; last notice failed: ${plan.lastError}` : ""}`)] : []),
     `  Claims:${status.claims.length ? "" : " none held"}`,
     ...status.claims.map(claim => formatClaim(claim)),
     ...(status.recent.length ? ["  Recent decisions:", ...status.recent.slice(-10).map(decision => `    ${formatDecision(decision)}`)] : []),
@@ -567,7 +590,7 @@ export function formatPlanPreview(plan: VercelBoardPlanRequest): string {
       ].filter(Boolean).join("; ");
       return `  ${index + 1}. ${task.text.split("\n")[0]!.trim()}${details ? ` (${details})` : ""}`;
     }),
-    `Planning task: ${plan.planningTaskId}; request ID: ${plan.requestId}${plan.lead ? `; lead: ${plan.lead}` : ""}${plan.reportedCallerId ? `; reported caller: ${plan.reportedCallerId}` : ""}.`,
+    `Planning task: ${plan.planningTaskId}; request ID: ${plan.requestId}${plan.lead ? `; lead: ${plan.lead}` : ""}${plan.lineage ? `; lineage: ${formatVercelBoardPlanLineage(plan.lineage)}` : ""}${plan.reportedCallerId ? `; reported caller: ${plan.reportedCallerId}` : ""}.`,
     "Run again with --post to write these tasks to the team's board as the operator. Board's sync can carry them to Slack or GitHub.",
   ].join("\n");
 }

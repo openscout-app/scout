@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS vercel_board_leads (
   plan_id TEXT NOT NULL,
   channel TEXT NOT NULL,
   lead TEXT,
+  lineage_json TEXT,
   cursor INTEGER NOT NULL DEFAULT 0,
   done INTEGER NOT NULL DEFAULT 0,
   last_notice_at INTEGER,

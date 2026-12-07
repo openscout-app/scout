@@ -1591,7 +1591,7 @@ test("the operator turns the swarm off per channel or connection, and planned ta
 });
 
 test("the lead loop wakes on an event that lands while it is telling the lead, and tells it next", async () => {
-  const rows: VercelBoardLeadRow[] = [{ planId: "p1", channel: "work", lead: "agent-lead", cursor: 0, done: false, lastNoticeAt: null, lastError: null, createdAt: 1 }];
+  const rows: VercelBoardLeadRow[] = [{ planId: "p1", channel: "work", lead: "agent-lead", lineage: null, cursor: 0, done: false, lastNoticeAt: null, lastError: null, createdAt: 1 }];
   const events: VercelBoardPlanEventRow[] = [];
   const event = (seq: number, taskId: string, kind: "completed" | "claimed"): VercelBoardPlanEventRow => ({
     connectionId: "c1", cursor: String(seq), channel: "work", taskId, kind, at: seq, actor: null, to: null, epoch: 1, detail: {}, derived: false, seq, title: `Task ${taskId}`,
@@ -1633,4 +1633,66 @@ test("the lead loop wakes on an event that lands while it is telling the lead, a
   await lead.pass();
   expect(told.at(-1)!.events.map(row => row.taskId)).toEqual(["c"]);
   expect(rows[0]).toMatchObject({ cursor: 4, lastError: null });
+});
+
+test("a session-addressed lead routes to session_id and carries factual plan lineage", async () => {
+  const h = await swarmHarness();
+  const lineage = {
+    originSession: "sess.1111222233334444@origin-host",
+    originConversationId: "conv-origin-1",
+    originHarness: "antigravity",
+    originHost: "origin-host",
+    parentPlanId: "env-root",
+    operator: "op-1",
+  };
+  const plan = await h.service.plan({
+    connectionId: "c1",
+    channel: "work",
+    planningTaskId: "work-plan-lineage",
+    requestId: "req-lineage-1",
+    actorId: "operator",
+    lead: "sess.5555666677778888@worker-host",
+    lineage,
+    tasks: [{ key: "build", text: "Build with lineage", for: "builder" }],
+  });
+  expect(plan).toMatchObject({ swarm: true, lead: "sess.5555666677778888@worker-host", lineage });
+
+  await h.service.pump("c1");
+  h.flights.set(h.flightOf("agent-build"), done("Done."));
+  await h.service.pump("c1");
+  await h.service.pump("c1");
+
+  const updates = h.leadUpdates();
+  expect(updates).toHaveLength(1);
+  expect(updates[0]!.target).toEqual({
+    kind: "session_id",
+    sessionId: "sess.5555666677778888",
+    host: "worker-host",
+  });
+  expect(updates[0]!.body).toContain("Lineage: originSession=sess.1111222233334444@origin-host");
+  expect(updates[0]!.body).toContain("parentPlanId=env-root");
+  expect(updates[0]!.invocationMetadata).toEqual({
+    vercelBoardPlanId: "work-plan-lineage",
+    planLineage: lineage,
+  });
+
+  const status = await h.service.dispatcherStatus("c1");
+  expect(status.leads).toEqual([
+    expect.objectContaining({
+      planId: "work-plan-lineage",
+      lead: "sess.5555666677778888@worker-host",
+      lineage,
+      done: true,
+    }),
+  ]);
+
+  await expect(h.service.plan({
+    connectionId: "c1",
+    channel: "work",
+    planningTaskId: "work-plan-bad-lineage",
+    requestId: "req-lineage-bad",
+    actorId: "operator",
+    lineage: { unknownField: "nope" } as never,
+    tasks: [{ text: "Reject invalid lineage" }],
+  })).rejects.toMatchObject({ status: 400, code: "invalid_request" });
 });
