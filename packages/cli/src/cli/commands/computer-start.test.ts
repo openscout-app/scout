@@ -1,0 +1,208 @@
+import { describe, expect, test } from "bun:test";
+import type { ScoutComputerClient } from "@openscout/runtime";
+import { createScoutCommandContext, type ScoutCommandContext } from "../context.ts";
+import { ScoutCliError } from "../errors.ts";
+import {
+  resolveScoutComputerBundle,
+  runComputerStartCommand,
+  type ComputerStartDependencies,
+} from "./computer-start.ts";
+import { runComputerCommand } from "./computer.ts";
+
+function makeContext(
+  outputMode: "plain" | "json" = "plain",
+  env: Record<string, string> = {},
+): { context: ScoutCommandContext; lines: string[] } {
+  const lines: string[] = [];
+  const context = createScoutCommandContext({
+    cwd: "/",
+    env,
+    outputMode,
+    stdout: (line) => { lines.push(line); },
+    stderr: (line) => { lines.push(line); },
+    isTty: false,
+  });
+  return { context, lines };
+}
+
+function makeDeps(overrides: Partial<ComputerStartDependencies> = {}): ComputerStartDependencies {
+  let clock = 1_000;
+  return {
+    platform: "darwin",
+    isDirectory: async () => false,
+    isExecutable: async () => false,
+    findBundlesByIdentifier: async () => [],
+    launchBundle: async () => {},
+    sleep: async (ms) => { clock += ms; },
+    now: () => clock,
+    ...overrides,
+  };
+}
+
+describe("scout computer start", () => {
+  test("help hook prints usage without touching the host", async () => {
+    const { context, lines } = makeContext("plain");
+    await runComputerCommand(context, ["start", "--help"], {} as ScoutComputerClient);
+    expect(lines).toEqual(["Usage: scout computer start [--no-wait] [--timeout <seconds>] [--json]"]);
+  });
+
+  test("skips a half-built bundle with no executable and selects the next valid bundle", async () => {
+    const broken = "/Applications/Scout.app/Contents/Library/LoginItems/ScoutComputer.app";
+    const healthy = "/Applications/Scout Desktop.app/Contents/Library/LoginItems/ScoutComputer.app";
+    const resolved = await resolveScoutComputerBundle(
+      {},
+      makeDeps({
+        isDirectory: async (p) => p === broken || p === healthy,
+        isExecutable: async (p) => p === `${healthy}/Contents/MacOS/ScoutComputer`,
+      }),
+    );
+
+    expect(resolved).toEqual({
+      ok: true,
+      bundlePath: healthy,
+      executablePath: `${healthy}/Contents/MacOS/ScoutComputer`,
+      skippedBroken: [broken],
+    });
+  });
+
+  test("reports a clear error when only a broken bundle without an executable exists", async () => {
+    const broken = "/Applications/Scout.app/Contents/Library/LoginItems/ScoutComputer.app";
+    const resolved = await resolveScoutComputerBundle(
+      {},
+      makeDeps({
+        isDirectory: async (p) => p === broken,
+        isExecutable: async () => false,
+      }),
+    );
+
+    expect(resolved.ok).toBe(false);
+    if (!resolved.ok) {
+      expect(resolved.skippedBroken).toEqual([broken]);
+      expect(resolved.error).toContain("has no executable");
+      expect(resolved.error).toContain("mid-rebuild");
+    }
+  });
+
+  test("is idempotent when Scout Computer is already running and connected", async () => {
+    const launched: string[] = [];
+    const { context, lines } = makeContext("json");
+    const client = {
+      async status() {
+        return {
+          source: "scout-computer" as const,
+          available: true,
+          agentConnected: true,
+          permissions: { accessibility: "granted" as const, screenRecording: "granted" as const },
+        };
+      },
+    };
+
+    await runComputerStartCommand(context, ["--json"], client, makeDeps({
+      launchBundle: async (p) => { launched.push(p); },
+    }));
+
+    expect(launched).toEqual([]);
+    expect(JSON.parse(lines[0]!)).toMatchObject({
+      ok: true,
+      started: false,
+      alreadyRunning: true,
+      agentConnected: true,
+    });
+  });
+
+  test("launches the resolved bundle and waits until agentConnected becomes true", async () => {
+    const bundle = "/Applications/Scout Desktop.app/Contents/Library/LoginItems/ScoutComputer.app";
+    const launched: string[] = [];
+    let polls = 0;
+    const client = {
+      async status() {
+        polls += 1;
+        const connected = polls >= 3;
+        return {
+          source: "scout-computer" as const,
+          available: connected,
+          agentConnected: connected,
+        };
+      },
+    };
+    const { context, lines } = makeContext("json");
+
+    await runComputerStartCommand(context, ["--json", "--timeout", "5"], client, makeDeps({
+      isDirectory: async (p) => p === bundle,
+      isExecutable: async (p) => p === `${bundle}/Contents/MacOS/ScoutComputer`,
+      launchBundle: async (p) => { launched.push(p); },
+    }));
+
+    expect(launched).toEqual([bundle]);
+    expect(polls).toBe(3);
+    expect(JSON.parse(lines[0]!)).toMatchObject({
+      ok: true,
+      started: true,
+      alreadyRunning: false,
+      agentConnected: true,
+      bundlePath: bundle,
+    });
+  });
+
+  test("supports --no-wait and returns immediately after launch", async () => {
+    const bundle = "/custom/ScoutComputer.app";
+    const launched: string[] = [];
+    let statusCalls = 0;
+    const client = {
+      async status() {
+        statusCalls += 1;
+        return { source: "scout-computer" as const, available: false, agentConnected: false };
+      },
+    };
+    const { context, lines } = makeContext("plain", { SCOUT_COMPUTER_APP_PATH: bundle });
+
+    await runComputerStartCommand(context, ["--no-wait"], client, makeDeps({
+      isDirectory: async (p) => p === bundle,
+      isExecutable: async (p) => p === `${bundle}/Contents/MacOS/ScoutComputer`,
+      launchBundle: async (p) => { launched.push(p); },
+    }));
+
+    expect(launched).toEqual([bundle]);
+    expect(statusCalls).toBe(1);
+    expect(lines[0]).toContain("Launched Scout Computer");
+  });
+
+  test("reports timeout cleanly in plain and json modes", async () => {
+    const bundle = "/Applications/Scout.app/Contents/Library/LoginItems/ScoutComputer.app";
+    const offlineClient = {
+      async status() {
+        return { source: "scout-computer" as const, available: false, agentConnected: false };
+      },
+    };
+    const deps = () => makeDeps({
+      isDirectory: async (p) => p === bundle,
+      isExecutable: async (p) => p === `${bundle}/Contents/MacOS/ScoutComputer`,
+    });
+
+    const jsonRun = makeContext("json");
+    await runComputerStartCommand(jsonRun.context, ["--json", "--timeout", "1"], offlineClient, deps());
+    expect(JSON.parse(jsonRun.lines[0]!)).toMatchObject({
+      ok: false,
+      started: true,
+      agentConnected: false,
+      bundlePath: bundle,
+    });
+
+    const plainRun = makeContext("plain");
+    await expect(
+      runComputerStartCommand(plainRun.context, ["--timeout", "1"], offlineClient, deps()),
+    ).rejects.toThrow("did not connect within 1s");
+  });
+
+  test("fails cleanly on non-macOS hosts with direct browser guidance", async () => {
+    const { context } = makeContext("plain");
+    await expect(
+      runComputerStartCommand(
+        context,
+        [],
+        { async status() { return { source: "scout-computer", available: false, agentConnected: false }; } },
+        makeDeps({ platform: "linux" }),
+      ),
+    ).rejects.toBeInstanceOf(ScoutCliError);
+  });
+});

@@ -109,6 +109,20 @@ describe("scout computer CLI", () => {
     await runComputerCommand(plainRun.context, ["status"], client);
     expect(plainRun.lines[0]).toContain("available: yes");
     expect(plainRun.lines[0]).toContain("agent: connected");
+    expect(plainRun.lines[0]).not.toContain("scout computer start");
+
+    const offlineClient: ScoutComputerClient = {
+      ...client,
+      async status() {
+        return { source: "scout-computer", available: false, agentConnected: false, reason: "offline" };
+      },
+    };
+    const offlineJson = makeContext("json");
+    await runComputerCommand(offlineJson.context, ["status", "--json"], offlineClient);
+    expect(JSON.parse(offlineJson.lines[0]!).startHint).toContain("scout computer start");
+    const offlinePlain = makeContext("plain");
+    await runComputerCommand(offlinePlain.context, ["status"], offlineClient);
+    expect(offlinePlain.lines[0]).toContain("next: Run `scout computer start`");
   });
 
   test("dispatches drive, layer, windows, screenshot, focus, click, key, and ocr subcommands", async () => {

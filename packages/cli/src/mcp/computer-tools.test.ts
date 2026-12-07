@@ -107,7 +107,9 @@ describe("MCP scua_* tools", () => {
 
       const statusRes = await client.callTool({ name: "scua_status", arguments: {} });
       expect(statusRes.isError).toBe(false);
-      expect(JSON.parse((statusRes.content as Array<{ text: string }>)[0]!.text).agentConnected).toBe(true);
+      const statusPayload = JSON.parse((statusRes.content as Array<{ text: string }>)[0]!.text);
+      expect(statusPayload.agentConnected).toBe(true);
+      expect(statusPayload.startHint).toBeUndefined();
 
       const driveRes = await client.callTool({
         name: "scua_drive_begin",
@@ -359,6 +361,29 @@ describe("MCP scua_* tools", () => {
       // title is still the label of the element for ax_press and ax_set.
       expect((await client.callTool({ name: "scua_act", arguments: { ...lease, kind: "ax_press", title: "Send", ...safari } })).isError).toBe(false);
       expect(asked).toEqual(["act"]);
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
+
+  test("scua_status includes startHint when Scout Computer host agent is offline", async () => {
+    const server = new McpServer({ name: "scout-computer-offline-test", version: "0.0.1" });
+    registerComputerTools(server, {
+      ...fakeComputerClient(),
+      async status() {
+        return { source: "scout-computer", available: false, agentConnected: false, reason: "offline" };
+      },
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test-client", version: "0.0.1" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const res = await client.callTool({ name: "scua_status", arguments: {} });
+      expect(res.isError).toBe(true);
+      const payload = JSON.parse((res.content as Array<{ text: string }>)[0]!.text);
+      expect(payload.agentConnected).toBe(false);
+      expect(payload.startHint).toContain("scout computer start");
+      expect(payload.startHint).toContain("direct=true");
     } finally {
       await Promise.all([client.close(), server.close()]);
     }

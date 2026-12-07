@@ -68,6 +68,42 @@ describe("MCP browser tools", () => {
         deviceScaleFactor: undefined,
         mobile: true,
       });
+
+      const conflictRes = await client.callTool({
+        name: "scua_browser_open",
+        arguments: { url: "https://example.com", direct: true, screen: "agent" },
+      });
+      expect(conflictRes.isError).toBe(true);
+      expect(JSON.parse((conflictRes.content as Array<{ text: string }>)[0]!.text).error).toContain("direct=true cannot be combined");
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
+
+  test("scua_browser_open maps direct=true to screen='live'", async () => {
+    const seen: BrowserActionRequest[] = [];
+    const server = new McpServer({ name: "scout-direct-test", version: "0.0.1" });
+    const adapter: BrowserAdapter = {
+      id: "scout-native",
+      async health() { return { id: "scout-native", available: true, mode: "managed" }; },
+      async execute(request) {
+        seen.push(request);
+        return { ok: true, action: request.action, adapter: "scout-native", mode: "managed", url: request.url, controlAvailable: true, at: 1000 };
+      },
+    };
+    const router = new BrowserRouter([adapter]);
+    registerBrowserTools(server, router);
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test-client", version: "0.0.1" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const openRes = await client.callTool({
+        name: "scua_browser_open",
+        arguments: { url: "https://example.com", direct: true, mode: "managed" },
+      });
+      expect(openRes.isError).toBe(false);
+      expect(seen[0]?.screen).toBe("live");
     } finally {
       await Promise.all([client.close(), server.close()]);
     }

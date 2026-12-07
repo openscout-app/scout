@@ -45,12 +45,20 @@ const READ_ONLY_NO_HUD_ACTIONS = new Set(["profiles", "companion_status"]);
 export function resolveBrowserScreenSpace(
   request: BrowserActionRequest,
   adapterId: BrowserAdapterId,
+  env: Record<string, string | undefined> = process.env,
 ): BrowserScreenSpace {
   if (request.screen === "agent" || request.screen === "live") {
     return request.screen;
   }
   if (request.mode === "regular" || request.mode === "companion") {
     return "live";
+  }
+  const envDefault = env.SCOUT_BROWSER_SCREEN?.trim().toLowerCase();
+  if (envDefault === "live" || envDefault === "direct") {
+    return "live";
+  }
+  if (envDefault === "agent") {
+    return "agent";
   }
   if (adapterId === "scout-native") {
     return "agent";
@@ -167,7 +175,8 @@ export function createComputerBrowserSupervision(
   const unavailableBackoffMs = options.unavailableBackoffMs ?? 20_000;
   const now = options.now ?? (() => Date.now());
   let unavailableUntilMs = 0;
-  let lastUnavailableReason = "Scout Computer virtual agent screen is unavailable; running managed Chrome in background.";
+  let lastUnavailableReason =
+    "Scout Computer is not running; browser ran directly over CDP. Run 'scout computer start' for Virtual Agent Space, or pass screen='live' (direct=true) to skip this check.";
 
   const getClient = (): ScoutComputerClient => {
     if (!sharedClient) {
@@ -255,12 +264,15 @@ export function createComputerBrowserSupervision(
         }).catch(() => null);
 
         if (!begin?.ok || !begin.leaseId) {
-          const reason = begin?.error ?? "Scout Computer virtual agent screen is unavailable; running managed Chrome in background.";
+          const rawReason = begin?.error ?? "";
           const errorCode = (begin?.data as { code?: unknown } | undefined)?.code;
           const unreachable = !begin
             || errorCode === "host_agent_unavailable"
             || errorCode === "host_agent_unsupported"
-            || /host_agent_unavailable|not reachable|not running|offline|ECONNREFUSED/i.test(reason);
+            || /host_agent_unavailable|not reachable|not running|offline|ECONNREFUSED/i.test(rawReason);
+          const reason = unreachable
+            ? "Scout Computer is not running; browser ran directly over CDP. Run 'scout computer start' for Virtual Agent Space, or pass screen='live' (direct=true) to skip this check."
+            : (rawReason || lastUnavailableReason);
           if (unreachable && unavailableBackoffMs > 0) {
             unavailableUntilMs = now() + unavailableBackoffMs;
             lastUnavailableReason = reason;

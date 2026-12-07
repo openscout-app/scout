@@ -3,12 +3,14 @@ import { createScoutComputerClient, type ScoutComputerClient } from "@openscout/
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { runComputerDoctorCommand } from "./computer-doctor.ts";
+import { COMPUTER_START_HINT, runComputerStartCommand } from "./computer-start.ts";
 import { runComputerVerifyCommand } from "./computer-verify.ts";
 
 const COMPUTER_HELP = `scout computer — Scout Computer: computer use on this host, under a lease
 
 Usage:
   scout computer status [--json]
+  scout computer start [--no-wait] [--timeout <seconds>] [--json]
   scout computer doctor [--strict] [--json]
   scout computer drive status [--json]
   scout computer drive begin --task <text> --targets <id,id,...> [--tiers read|act|read,act] [--screen agent|live]
@@ -40,7 +42,10 @@ Usage:
 Every command that reads or acts on an app goes through the Scout runtime under
 a lease. Without one it is refused (scoped_lease_required). On a host whose
 Scout Computer does not serve leases it is refused (host_agent_unsupported).
-status, drive status and windows with no app need no lease.
+status, start, drive status and windows with no app need no lease.
+
+start launches ScoutComputer.app in the background without stealing focus and
+waits for the host agent to connect.
 
 drive begin --targets names what the run may touch: app bundle ids such as
 com.apple.Safari, or agent-screen for the agent's own off-screen display.
@@ -174,6 +179,7 @@ async function runComputerCommandWith(
     return;
   }
 
+  if (subcommand === "start") return runComputerStartCommand(context, args.slice(1), client);
   if (subcommand === "doctor") return runComputerDoctorCommand(context, args.slice(1), client);
   if (subcommand === "verify") return runComputerVerifyCommand(context, args.slice(1), client);
 
@@ -336,13 +342,15 @@ async function runComputerCommandWith(
 
   if (subcommand === "status") {
     const status = await client.status();
-    context.output.writeValue(status, () => [
+    const payload = !status.agentConnected ? { ...status, startHint: COMPUTER_START_HINT } : status;
+    context.output.writeValue(payload, () => [
       `available: ${status.available ? "yes" : "no"}`,
       `agent: ${status.agentConnected ? "connected" : "offline"}`,
       status.driveState ? `drive: ${status.driveState}${status.activeLeaseId ? ` (${status.activeLeaseId})` : ""}` : null,
       status.permissions?.accessibility ? `accessibility: ${status.permissions.accessibility}` : null,
       status.permissions?.screenRecording ? `screenRecording: ${status.permissions.screenRecording}` : null,
       status.reason ? `note: ${status.reason}` : null,
+      !status.agentConnected ? `next: ${COMPUTER_START_HINT}` : null,
     ].filter(Boolean).join("\n"));
     return;
   }
@@ -400,7 +408,7 @@ async function runComputerCommandWith(
     }
     receipt = await client.act(payload);
   } else {
-    throw new ScoutCliError(`unknown computer subcommand: ${subcommand} (try: scout computer status|drive|layer|windows|screenshot|focus|inspect|click|type|key|scroll|drag|ocr)`);
+    throw new ScoutCliError(`unknown computer subcommand: ${subcommand} (try: scout computer status|start|doctor|drive|layer|windows|screenshot|focus|inspect|click|type|key|scroll|drag|ocr)`);
   }
 
   if (context.output.mode === "json") {
