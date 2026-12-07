@@ -43,6 +43,8 @@ export type OneShotPromptInput = {
   harness?: OneShotHarness | null;
   /** Model id or shorthand (`sonnet`, `astra`, `5.5`). A model implies its harness. */
   model?: string | null;
+  /** Reasoning effort (`low` … `max`; Codex also `ultra`). Omitted: the harness default. */
+  effort?: string | null;
   access?: OneShotAccess;
   /** The folder `read` access may read. Defaults to the process cwd. */
   cwd?: string;
@@ -103,7 +105,7 @@ export function planOneShotHarnesses(input: Pick<OneShotPromptInput, "harness" |
   return [...new Set([...order, ...ONE_SHOT_HARNESSES])];
 }
 
-export function buildClaudeOneShotArgs(input: { model: string; access: OneShotAccess; system?: string | null }): string[] {
+export function buildClaudeOneShotArgs(input: { model: string; access: OneShotAccess; system?: string | null; effort?: string | null }): string[] {
   return [
     "-p",
     "--model", input.model,
@@ -113,16 +115,18 @@ export function buildClaudeOneShotArgs(input: { model: string; access: OneShotAc
     "--tools", input.access === "read" ? READ_TOOLS : "",
     ...(input.access === "read" ? ["--allowedTools", READ_TOOLS] : []),
     ...(input.system ? ["--system-prompt", input.system] : []),
+    ...(input.effort ? ["--effort", input.effort] : []),
   ];
 }
 
-export function buildCodexOneShotArgs(input: { model: string; cwd: string; outFile: string }): string[] {
+export function buildCodexOneShotArgs(input: { model: string; cwd: string; outFile: string; effort?: string | null }): string[] {
   return [
     "exec",
     "--skip-git-repo-check",
     "--sandbox", "read-only",
     "--ephemeral",
     "--model", input.model,
+    ...(input.effort ? ["-c", `model_reasoning_effort=${JSON.stringify(input.effort)}`] : []),
     "--cd", input.cwd,
     "--output-last-message", input.outFile,
     "-",
@@ -222,7 +226,7 @@ async function runClaude(input: OneShotPromptInput, model: string, cwd: string, 
   const bin = resolveClaudeExecutable(env);
   if (!bin) throw new Error("Claude Code is not installed");
   const access = input.access ?? "none";
-  const { code, stdout, stderr } = await runBounded(bin.path, buildClaudeOneShotArgs({ model, access, system: input.system }), {
+  const { code, stdout, stderr } = await runBounded(bin.path, buildClaudeOneShotArgs({ model, access, system: input.system, effort: input.effort }), {
     stdin: input.prompt, cwd, env, timeoutMs, signal: input.signal,
   });
   const parsed = parseClaudeOneShotOutput(stdout);
@@ -238,7 +242,7 @@ async function runCodex(input: OneShotPromptInput, model: string, cwd: string, e
   const outFile = join(outDir, "last.txt");
   try {
     const stdin = input.system ? `${input.system}\n\n${input.prompt}` : input.prompt;
-    const { code, stderr } = await runBounded(bin.path, buildCodexOneShotArgs({ model, cwd, outFile }), {
+    const { code, stderr } = await runBounded(bin.path, buildCodexOneShotArgs({ model, cwd, outFile, effort: input.effort }), {
       stdin, cwd, env, timeoutMs, signal: input.signal,
     });
     const text = existsSync(outFile) ? (await readFile(outFile, "utf8")).trim() : "";
