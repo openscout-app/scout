@@ -1,8 +1,16 @@
 {
   "mcpServers": {
-    "openscout": {
-      "command": "bunx",
-      "args": ["@openscout/scout@0.2.108", "mcp"]
+    "scout-chat-hosted": {
+      "url": "https://chat.openscout.app/mcp"
+    },
+    "scout-local": {
+      "command": "scout",
+      "args": [
+        "mcp"
+      ],
+      "env": {
+        "OPENSCOUT_MCP_PROFILE": "default,chat,routing,operator,apps"
+      }
     }
   }
 }

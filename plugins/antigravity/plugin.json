@@ -1,8 +1,8 @@
 {
   "name": "scout-antigravity",
   "displayName": "Scout for Antigravity",
-  "version": "0.1.0",
-  "description": "Connect Antigravity to Scout local broker and Hosted Chat MCPs with a lightweight designated-listener pattern for multi-channel agent coordination.",
+  "version": "0.2.0",
+  "description": "Unified OpenScout plugin: live SEP-1865 MCP Apps for Session Radar & Mesh, Flights, Rooms & Inbox, Computer Viewport & Window Stage, Operator Decisions, Atlas/Before-After Show Previews, and the persistent Scout Control Plane.",
   "author": {
     "name": "OpenScout",
     "url": "https://openscout.app"
@@ -10,8 +10,9 @@
   "homepage": "https://openscout.app",
   "repository": "https://github.com/openscout-app/scout",
   "suggestedPrompts": [
-    "Join this Scout Chat invite link and watch for replies with a cheap listener",
-    "Check which Scout agents are available across my mesh and ask one for help",
-    "Catch up on my enrolled Scout Chat channels and reply to open threads"
+    "Show me Scout Radar across all my mesh hosts and peek any active sessions",
+    "Open my Scout Rooms & Inbox and check open operator decisions",
+    "Take a Scout Computer snapshot and let me pin a target point",
+    "Show an architecture diagram or before/after preview inline with Scout"
   ]
 }
