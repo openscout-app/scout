@@ -1928,76 +1928,194 @@ function render() {
                       }
                       ${renderPreviewDrawer(canContext)}
 
-                      <div class="cp-launch-head">
-                        <div class="cp-launch-brand" title="Scout MCP">
-                          ${scoutMark()}
+                      <div class="cp-stage-atm">
+                        <div class="cp-launch-head">
+                          <div class="cp-reticle" title="Scout MCP">
+                            ${scoutMark()}
+                          </div>
+                          <div class="cp-launch-sub">${escapeHtml(launchSubtitleParts.join(" · "))}</div>
                         </div>
-                        <div class="cp-launch-sub">${escapeHtml(launchSubtitleParts.join(" · "))}</div>
+
+                        <div class="cp-launch-search-wrap">
+                          <div class="cp-launch-search">
+                            <svg class="cp-launch-search-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7.25" cy="7.25" r="4.75" stroke="currentColor" stroke-width="1.35"/><path d="M11 11l3 3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>
+                            <input id="cp-launch-search" type="text" value="${escapeHtml(launchQuery)}" placeholder="Search flights, previews, sessions, rooms…" autocomplete="off" />
+                            <kbd class="cp-kbd">⌘K</kbd>
+                          </div>
+                          <div class="cp-launch-results" id="cp-launch-results"${launchQuery.trim() ? "" : " hidden"}>${launchQuery.trim() ? renderLaunchResultsHtml(launchMatches) : ""}</div>
+                        </div>
                       </div>
 
-                      <div class="cp-launch-search-wrap">
-                        <div class="cp-launch-search">
-                          <svg class="cp-launch-search-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7.25" cy="7.25" r="4.75" stroke="currentColor" stroke-width="1.35"/><path d="M11 11l3 3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>
-                          <input id="cp-launch-search" type="text" value="${escapeHtml(launchQuery)}" placeholder="Search flights, previews, sessions, rooms…" autocomplete="off" />
-                          <kbd class="cp-kbd">⌘K</kbd>
-                        </div>
-                        <div class="cp-launch-results" id="cp-launch-results"${launchQuery.trim() ? "" : " hidden"}>${launchQuery.trim() ? renderLaunchResultsHtml(launchMatches) : ""}</div>
-                      </div>
+                      <section class="cp-matrix-wrap" aria-label="Scout MCP Destinations">
+                        <span class="cp-cross cp-cross-tl" aria-hidden="true"></span>
+                        <span class="cp-cross cp-cross-tr" aria-hidden="true"></span>
+                        <span class="cp-cross cp-cross-bl" aria-hidden="true"></span>
+                        <span class="cp-cross cp-cross-br" aria-hidden="true"></span>
+                        <div class="cp-matrix">
+                          ${(() => {
+                            const barFlights = scopedFlights.slice(0, 24).reverse();
+                            const maxDur = Math.max(1, ...barFlights.map((f) => f.durationMs ?? 15_000));
+                            const barcodeHtml =
+                              barFlights.length > 0
+                                ? `<div class="cp-barcode" aria-hidden="true">${barFlights
+                                    .map((f) => {
+                                      const t = stateTone(f.phase || f.state);
+                                      const cls =
+                                        t === "run"
+                                          ? "cp-bar cp-bar-live"
+                                          : t === "err"
+                                            ? "cp-bar cp-bar-err"
+                                            : t === "muted"
+                                              ? "cp-bar cp-bar-muted"
+                                              : "cp-bar cp-bar-ok";
+                                      const pct = Math.max(28, Math.min(100, Math.round(Math.sqrt((f.durationMs ?? 15_000) / maxDur) * 100)));
+                                      return `<span class="${cls}" style="height:${pct}%" title="${escapeHtml(flightHeadline(f))}"></span>`;
+                                    })
+                                    .join("")}</div>`
+                                : `<div class="cp-barcode" aria-hidden="true">${Array.from({ length: 16 }, () => `<span class="cp-bar cp-bar-muted" style="height:28%"></span>`).join("")}</div>`;
 
-                      <section aria-label="Destinations">
-                        <div class="cp-shortcuts">
-                          ${shortcuts
-                            .map((sc) => {
-                              const toneClass =
-                                sc.tone === "hot"
-                                  ? " cp-shortcut-hot"
-                                  : sc.tone === "live"
-                                    ? " cp-shortcut-live"
-                                    : sc.tone === "err"
-                                      ? " cp-shortcut-err"
-                                      : sc.tone === "quiet"
-                                        ? " cp-shortcut-quiet"
-                                        : "";
-                              const statClass =
-                                sc.tone === "hot"
-                                  ? " cp-shortcut-stat-hot"
-                                  : sc.tone === "live"
-                                    ? " cp-shortcut-stat-live"
-                                    : sc.tone === "err"
-                                      ? " cp-shortcut-stat-err"
-                                      : "";
-                              const statDot =
-                                sc.tone === "live"
-                                  ? dot("ok", true)
-                                  : sc.tone === "hot"
-                                    ? dot("warn")
-                                    : sc.tone === "err"
-                                      ? dot("err")
-                                      : "";
-                              return `
-                                <button class="cp-shortcut${toneClass}" data-jump-tab="${sc.tab}" type="button">
-                                  <span class="cp-shortcut-top">
-                                    ${navIconFor(sc.tab)}
-                                    <span class="cp-shortcut-name">${escapeHtml(sc.name)}</span>
-                                    <span class="cp-shortcut-stat${statClass}">${statDot}${escapeHtml(sc.stat)}</span>
-                                    <span class="cp-shortcut-go" aria-hidden="true">→</span>
+                            const wireframeFor = (item: ShowItem) => {
+                              const p = (item.paths?.[0] ?? "").toLowerCase();
+                              if (/\.(png|jpg|jpeg|webp|gif)$/.test(p)) {
+                                return `<svg width="20" height="14" viewBox="0 0 20 14" fill="none" aria-hidden="true"><rect x="1" y="1" width="18" height="12" stroke="currentColor" stroke-width="1"/><path d="M2 11l4.5-4.5 3.5 3.5 2.5-2.5L18 11" stroke="currentColor" stroke-width="1"/></svg>`;
+                              }
+                              if (/\.(svg|mmd|atlas)$/.test(p) || /diagram|atlas|studio/i.test(item.title ?? "")) {
+                                return `<svg width="22" height="14" viewBox="0 0 22 14" fill="none" aria-hidden="true"><rect x="1.5" y="4.5" width="5" height="5" stroke="currentColor" stroke-width="1"/><rect x="15.5" y="1.5" width="5" height="4" stroke="currentColor" stroke-width="1"/><rect x="15.5" y="8.5" width="5" height="4" stroke="currentColor" stroke-width="1"/><path d="M6.5 7h4.5M11 3.5h4.5M11 10.5h4.5M11 3.5v7" stroke="currentColor" stroke-width="1"/></svg>`;
+                              }
+                              return `<svg width="20" height="14" viewBox="0 0 20 14" fill="none" aria-hidden="true"><path d="M2 3h11M2 7h15M2 11h8" stroke="currentColor" stroke-width="1.1"/></svg>`;
+                            };
+
+                            const decCountPad = String(openDecisions).padStart(2, "0");
+                            const meshChipHosts = (onlineHosts.length > 0 ? onlineHosts : hosts.length > 0 ? hosts : [primaryHost]).slice(0, 3);
+                            const roomSender = latestRoomMsg
+                              ? shortAgentLabel(String(latestRoomMsg.senderId || latestRoomMsg.author || latestRoomMsg.from || "agent"))
+                              : "";
+
+                            return `
+                              <button class="cp-cell cp-cell-4${flightsCard.tone === "live" ? " cp-cell-live" : flightsCard.tone === "err" ? " cp-cell-err" : flightsCard.tone === "quiet" ? " cp-cell-quiet" : ""}" data-jump-tab="flights" type="button">
+                                <span class="cp-cell-top">
+                                  <span class="cp-cell-idx"><span>01 /</span><b>Flights</b></span>
+                                  <span class="cp-cell-stat${flightsCard.tone === "live" ? " cp-cell-stat-live" : flightsCard.tone === "err" ? " cp-cell-stat-err" : ""}">${flightsCard.tone === "live" ? dot("ok", true) : flightsCard.tone === "err" ? dot("err") : ""}${escapeHtml(flightsCard.stat)}</span>
+                                  <span class="cp-cell-go" aria-hidden="true">↗</span>
+                                </span>
+                                ${barcodeHtml}
+                                <span class="cp-cell-body">
+                                  <span class="cp-cell-primary" title="${escapeHtml(flightsCard.primary)}">${inlineCode(flightsCard.primary)}</span>
+                                  <span class="cp-cell-secondary" title="${escapeHtml(flightsCard.secondary)}">${escapeHtml(flightsCard.secondary)}</span>
+                                </span>
+                              </button>
+
+                              <button class="cp-cell cp-cell-2${decisionsCard.tone === "hot" ? " cp-cell-hot" : " cp-cell-quiet"}" data-jump-tab="decisions" type="button">
+                                <span class="cp-cell-top">
+                                  <span class="cp-cell-idx"><span>02 /</span><b>Decisions</b></span>
+                                  <span class="cp-cell-go" aria-hidden="true">↗</span>
+                                </span>
+                                <span class="cp-big-row">
+                                  <span class="cp-big-num${openDecisions > 0 ? " cp-big-num-hot" : ""}">${decCountPad}</span>
+                                  <span class="cp-big-tag">${openDecisions > 0 ? "Action" : "Clear"}</span>
+                                </span>
+                                <span class="cp-cell-body">
+                                  <span class="cp-cell-primary" title="${escapeHtml(decisionsCard.primary)}">${inlineCode(decisionsCard.primary)}</span>
+                                  <span class="cp-cell-secondary" title="${escapeHtml(decisionsCard.secondary)}">${escapeHtml(decisionsCard.secondary)}</span>
+                                </span>
+                              </button>
+
+                              <button class="cp-cell cp-cell-3${previewsCard.tone === "quiet" ? " cp-cell-quiet" : ""}" data-jump-tab="artifacts" type="button">
+                                <span class="cp-cell-top">
+                                  <span class="cp-cell-idx"><span>03 /</span><b>Previews</b></span>
+                                  <span class="cp-cell-stat">${escapeHtml(previewsCard.stat)}</span>
+                                  <span class="cp-cell-go" aria-hidden="true">↗</span>
+                                </span>
+                                ${
+                                  shows.length > 0
+                                    ? `<div class="cp-thumb-stack">
+                                        ${shows
+                                          .slice(0, 2)
+                                          .map((item) => {
+                                            const m = displayShowMeta(item);
+                                            const fileTag = item.paths?.[0] ? basename(item.paths[0]) : m.shortId;
+                                            return `
+                                              <div class="cp-thumb-row">
+                                                <span class="cp-wireframe">${wireframeFor(item)}</span>
+                                                <span class="cp-cell-body" style="margin-top:0;">
+                                                  <span class="cp-cell-primary" style="font-size:12px;" title="${escapeHtml(m.primary)}">${escapeHtml(m.primary)}</span>
+                                                  <span class="cp-cell-secondary">${escapeHtml(fileTag)} · ${escapeHtml(relAge(item.createdAt))}</span>
+                                                </span>
+                                              </div>
+                                            `;
+                                          })
+                                          .join("")}
+                                      </div>`
+                                    : `<span class="cp-cell-body">
+                                        <span class="cp-cell-primary">${escapeHtml(previewsCard.primary)}</span>
+                                        <span class="cp-cell-secondary">${escapeHtml(previewsCard.secondary)}</span>
+                                      </span>`
+                                }
+                              </button>
+
+                              <button class="cp-cell cp-cell-3${radarCard.tone === "live" ? " cp-cell-live" : radarCard.tone === "quiet" ? " cp-cell-quiet" : ""}" data-jump-tab="radar" type="button">
+                                <span class="cp-cell-top">
+                                  <span class="cp-cell-idx"><span>04 /</span><b>Radar</b></span>
+                                  <span class="cp-cell-stat${radarCard.tone === "live" ? " cp-cell-stat-live" : ""}">${radarCard.tone === "live" ? dot("ok", true) : ""}${escapeHtml(radarCard.stat)}</span>
+                                  <span class="cp-cell-go" aria-hidden="true">↗</span>
+                                </span>
+                                <div class="cp-node-strip">
+                                  ${meshChipHosts
+                                    .map(
+                                      (h) =>
+                                        `<span class="cp-node-chip">${dot(radarWorking > 0 ? "ok" : "muted", radarWorking > 0)}<span>${escapeHtml(h)}</span></span>`,
+                                    )
+                                    .join("")}
+                                </div>
+                                <span class="cp-cell-body">
+                                  <span class="cp-cell-primary" title="${escapeHtml(radarCard.primary)}">${inlineCode(radarCard.primary)}</span>
+                                  <span class="cp-cell-secondary" title="${escapeHtml(radarCard.secondary)}">${escapeHtml(radarCard.secondary)}</span>
+                                </span>
+                              </button>
+
+                              <button class="cp-cell cp-cell-3${roomsCard.tone === "quiet" ? " cp-cell-quiet" : ""}" data-jump-tab="rooms" type="button">
+                                <span class="cp-cell-top">
+                                  <span class="cp-cell-idx"><span>05 /</span><b>Rooms</b></span>
+                                  <span class="cp-cell-stat">${escapeHtml(roomsCard.stat)}</span>
+                                  <span class="cp-cell-go" aria-hidden="true">↗</span>
+                                </span>
+                                <div class="cp-room-pulse">
+                                  ${roomSender ? avatar(roomSender) : ""}
+                                  <span class="cp-cell-body" style="margin-top:0;">
+                                    <span class="cp-cell-primary" title="${escapeHtml(roomsCard.primary)}">${inlineCode(roomsCard.primary)}</span>
+                                    <span class="cp-cell-secondary" title="${escapeHtml(roomsCard.secondary)}">${escapeHtml(roomsCard.secondary)}</span>
                                   </span>
-                                  <span class="cp-shortcut-body">
-                                    <span class="cp-shortcut-primary" title="${escapeHtml(sc.primary)}">${inlineCode(sc.primary)}</span>
-                                    <span class="cp-shortcut-secondary" title="${escapeHtml(sc.secondary)}">${escapeHtml(sc.secondary)}</span>
+                                </div>
+                              </button>
+
+                              <button class="cp-cell cp-cell-3${desktopCard.tone === "live" ? " cp-cell-live" : " cp-cell-quiet"}" data-jump-tab="desktop" type="button">
+                                <span class="cp-cell-top">
+                                  <span class="cp-cell-idx"><span>06 /</span><b>Desktop</b></span>
+                                  <span class="cp-cell-stat${desktopCard.tone === "live" ? " cp-cell-stat-live" : ""}">${desktopCard.tone === "live" ? dot("ok", true) : ""}${escapeHtml(desktopCard.stat)}</span>
+                                  <span class="cp-cell-go" aria-hidden="true">↗</span>
+                                </span>
+                                <div class="cp-stage-row">
+                                  <span class="cp-blueprint" aria-hidden="true">
+                                    <span class="cp-bp-pane cp-bp-pane-main"></span>
+                                    <span class="cp-bp-pane"></span>
+                                    <span class="cp-bp-pane"></span>
                                   </span>
-                                </button>
-                              `;
-                            })
-                            .join("")}
+                                  <span class="cp-cell-body" style="margin-top:0;">
+                                    <span class="cp-cell-primary" title="${escapeHtml(desktopCard.primary)}">${escapeHtml(desktopCard.primary)}</span>
+                                    <span class="cp-cell-secondary" title="${escapeHtml(desktopCard.secondary)}">${escapeHtml(desktopCard.secondary)}</span>
+                                  </span>
+                                </div>
+                              </button>
+                            `;
+                          })()}
                         </div>
                       </section>
 
                       ${
                         interestItems.length > 0
-                          ? `<section class="cp-interest" aria-label="Right now">
+                          ? `<section class="cp-interest" aria-label="Recent signal">
                               <div class="cp-interest-head">
-                                <span>Right now</span>
+                                <span>Recent signal</span>
                                 <button class="cp-sec-link" data-jump-tab="flights" type="button">All flights →</button>
                               </div>
                               <div class="cp-interest-list">
