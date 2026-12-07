@@ -40,9 +40,9 @@ export function branchTag(branch?: string): string {
   return `<span class="branch-tag" title="Branch ${esc(branch)}"><svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="5" cy="3.5" r="1.6" stroke="currentColor" stroke-width="1.3"/><circle cx="5" cy="12.5" r="1.6" stroke="currentColor" stroke-width="1.3"/><circle cx="11" cy="5.5" r="1.6" stroke="currentColor" stroke-width="1.3"/><path d="M5 5.1v5.8M11 7.1c0 2.4-2.2 2.9-6 3.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg><span>${esc(branch)}</span></span>`;
 }
 
-/** Crisp 14px Scout compass mark for headers. */
+/** Real Scout hexagonal geometric mark (matching ScoutMark.tsx). */
 export function scoutMark(): string {
-  return `<svg class="scout-mark" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6.25" stroke="currentColor" stroke-width="1.3"/><path d="M10.8 5.2L9.1 9.1L5.2 10.8L6.9 6.9L10.8 5.2Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>`;
+  return `<svg class="scout-mark" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor"/></svg>`;
 }
 
 /** Monochrome harness badge (opus, claude, codex, antigravity, kimi, pi). */
