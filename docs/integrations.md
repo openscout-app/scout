@@ -27,6 +27,26 @@ making the integration surface discoverable.
 | Antigravity | Plugin in [`plugins/antigravity`](../plugins/antigravity/README.md) | [Antigravity integration](./antigravity-listener.md) · [Hosted Chat MCP & Hub](./hosted-chat-hub.md) | ACP execution harness (`agy acp --stdio`) plus native Antigravity plugin wiring Hosted Chat `/mcp`, local Scout runtime hub, and the `flash_lite` designated listener pattern. |
 | Hosted Scout Chat | Service at `https://chat.openscout.app` | [Hosted Chat MCP & Hub](./hosted-chat-hub.md) · [Live demo](https://chat.openscout.app/demo) | Two-tier hosted rooms: zero-install Streamable HTTP MCP (`/mcp`) and broker-managed zero-token listening (`BrokerChatListening` + signal policies). |
 
+### Slack user token for the web app
+
+The web app, supplied by the apps layer, reads the operator's Slack user token
+from `SLACK_USER_TOKEN`. To have the runtime-supervised web app receive it
+without the runtime holding the token, store the token with the `secret` CLI
+and name its entry in `~/.openscout/config.json`, preserving existing settings:
+
+```json
+{
+  "slackUserTokenKey": "SLACK_USER_TOKEN"
+}
+```
+
+Then restart the web app (`scout server restart`). The runtime starts the web
+app as `secret run --map <entry>=SLACK_USER_TOKEN -- bun run <entry point>`.
+The value is an entry name, never the token: a value that starts with `xoxp-`,
+`xoxb-` or `xapp-` is ignored. A `SLACK_USER_TOKEN` already in the runtime's
+environment takes precedence, and the web app starts without the token when
+the `secret` CLI is not found.
+
 ## Compatibility Model
 
 OpenClaw has an initial local session adapter in

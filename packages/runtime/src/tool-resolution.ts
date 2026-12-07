@@ -182,6 +182,17 @@ export function resolveBunExecutable(env: RuntimeEnv = process.env): ResolvedExe
   });
 }
 
+/** The `secret` CLI that injects Keychain entries into a child's environment. */
+export function resolveSecretExecutable(env: RuntimeEnv = process.env): ResolvedExecutable | null {
+  const home = env.HOME ?? homedir();
+  return resolveExecutableFromSearch({
+    env,
+    envKeys: ["OPENSCOUT_SECRET_BIN", "SECRET_BIN"],
+    names: ["secret"],
+    commonDirectories: [join(home, ".local", "bin"), ...DEFAULT_COMMON_EXECUTABLE_DIRECTORIES],
+  });
+}
+
 export function resolveClaudeExecutable(env: RuntimeEnv = process.env): ResolvedExecutable | null {
   for (const envKey of ["OPENSCOUT_CLAUDE_BIN", "SCOUT_CLAUDE_BIN", "CLAUDE_BIN"]) {
     const explicit = env[envKey]?.trim();
