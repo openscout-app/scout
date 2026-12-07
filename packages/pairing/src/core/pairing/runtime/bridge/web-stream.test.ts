@@ -67,6 +67,21 @@ describe("bridgeRuntimeStream", () => {
     ending.opened[0]!.observer.onComplete();
     expect(await last).toEqual({ value: undefined, done: true });
   });
+
+  test("relays topology.events through the bridge stream", async () => {
+    const runtime = fakeRuntime();
+    const abort = new AbortController();
+    const iterator = bridgeRuntimeStream("topology.events", { sources: ["claude"] }, abort.signal, { subscribe: runtime.subscribe });
+
+    const first = iterator.next();
+    runtime.opened[0]!.observer.onData({ id: "topology:snapshot:claude:1", data: { kind: "snapshot", source: "claude" } });
+    expect(await first).toEqual({
+      value: { id: "topology:snapshot:claude:1", data: { kind: "snapshot", source: "claude" } },
+      done: false,
+    });
+    expect(runtime.opened[0]!.stream).toBe("topology.events");
+    abort.abort();
+  });
 });
 
 describe("bridgeEventStream", () => {

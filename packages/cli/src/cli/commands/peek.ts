@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { resolveBrokerControlUrl } from "@openscout/runtime/config";
 import {
   parseScoutComposerRouteTarget,
   type ObservedSessionActionSummary,
@@ -25,7 +26,7 @@ Options:
   --on <machine>                Read a session on another mesh machine (aliases: --host, --machine)
   --harness <name>              Narrow session lookup by harness (claude, codex, pi)
   --node <id>                   Narrow session lookup by node id
-  --watch                       Poll read-only every 2s until the condition holds
+  --watch                       Watch live session events (with 2s fallback) until the condition holds
   --until <idle|changed|blocked> Condition for --watch (default: idle)
   --timeout <sec>               Watch timeout in seconds (default: 120)
   --json                        Emit exact ObservedSessionBrief JSON
@@ -162,10 +163,77 @@ export type PeekCommandDependencies = {
     opts: ReadObservedSessionBriefOptions,
   ) => Promise<ObservedSessionBrief>;
   sleep?: (ms: number) => Promise<void>;
+  /**
+   * Optional event-driven waiter used by `--watch` on local sessions.
+   * Resolves early when live activity arrives on the session's tail stream,
+   * or after `maxWaitMs` as a fallback tick.
+   */
+  waitForActivity?: (input: {
+    context: Pick<ScoutCommandContext, "env">;
+    sessionId: string;
+    maxWaitMs: number;
+  }) => Promise<void>;
   now?: () => number;
   intervalMs?: number;
   interpret?: Interpreter;
 };
+
+/**
+ * Subscribe to the runtime's scoped `/v1/tail/stream` SSE endpoint for one
+ * session and wake immediately when any `tail.event` arrives, falling back to
+ * `maxWaitMs` if the stream is quiet or unavailable.
+ */
+export async function waitForTailStreamActivity(input: {
+  context: Pick<ScoutCommandContext, "env">;
+  sessionId: string;
+  maxWaitMs: number;
+  fetchImpl?: typeof fetch;
+}): Promise<void> {
+  const maxWaitMs = Math.max(1, input.maxWaitMs);
+  const baseUrl = input.context.env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl();
+  const streamUrl = new URL("/v1/tail/stream", baseUrl);
+  streamUrl.searchParams.set("sessionId", input.sessionId);
+  streamUrl.searchParams.set("limit", "1");
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), maxWaitMs);
+  timer.unref?.();
+
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  try {
+    const fetchFn = input.fetchImpl ?? fetch;
+    const response = await fetchFn(streamUrl, {
+      headers: { accept: "text/event-stream" },
+      signal: controller.signal,
+    });
+    if (!response.ok || !response.body) {
+      await delay(maxWaitMs, undefined, { signal: controller.signal }).catch(() => {});
+      return;
+    }
+    reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (!controller.signal.aborted) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      buffer += decoder.decode(chunk.value, { stream: true });
+      if (buffer.includes("event: tail.event")) {
+        // Brief coalesce so the transcript write settles before reading the brief.
+        await delay(Math.min(50, maxWaitMs)).catch(() => {});
+        return;
+      }
+      if (buffer.length > 16_384) {
+        buffer = buffer.slice(-2_048);
+      }
+    }
+  } catch {
+    // Aborted on timeout or runtime unreachable; fall through to next brief read.
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+    await reader?.cancel().catch(() => {});
+  }
+}
 
 /** Peek never messages the session it reads, so that session cannot interpret itself. */
 function refusePeekedSession(brief: ObservedSessionBrief, ref: string, target: InterpretTarget): string | null {
@@ -202,6 +270,11 @@ export async function runPeekCommand(
   const readBrief = deps.readBrief ?? readObservedSessionBrief;
   const now = deps.now ?? Date.now;
   const sleep = deps.sleep ?? ((ms: number) => delay(ms));
+  const waitForActivity = deps.waitForActivity ?? (
+    !options.on && !deps.sleep
+      ? waitForTailStreamActivity
+      : undefined
+  );
   const intervalMs = deps.intervalMs ?? PEEK_WATCH_INTERVAL_MS;
 
   const writeBrief = (brief: ObservedSessionBrief) => writeFacts(context, {
@@ -243,7 +316,16 @@ export async function runPeekCommand(
         `peek watch timed out after ${options.timeoutSeconds}s waiting for ${condition} on ${formatBriefIdentity(current)}`,
       );
     }
-    await sleep(Math.min(intervalMs, remainingMs));
+    const waitBudgetMs = Math.min(intervalMs, remainingMs);
+    if (waitForActivity) {
+      await waitForActivity({
+        context,
+        sessionId: baseline.identity.nativeSessionId,
+        maxWaitMs: waitBudgetMs,
+      });
+    } else {
+      await sleep(waitBudgetMs);
+    }
     isInitialRead = false;
     current = await readBrief(context, {
       on: options.on,

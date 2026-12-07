@@ -17,7 +17,7 @@ import {
   readObservedSessionBrief,
   readObservedSessionRadar,
 } from "../runtime-read.ts";
-import { renderObservedSessionBrief, runPeekCommand } from "./peek.ts";
+import { renderObservedSessionBrief, runPeekCommand, waitForTailStreamActivity } from "./peek.ts";
 import { renderObservedSessionFleetRadar, renderObservedSessionRadar, runRadarCommand } from "./radar.ts";
 
 const originalFetch = globalThis.fetch;
@@ -739,5 +739,42 @@ describe("scout radar and scout peek commands", () => {
       readFleetRadar: async () => fleet,
     });
     expect(JSON.parse(json.lines[0]!)).toEqual(fleet);
+  });
+
+  test("waitForTailStreamActivity wakes promptly on tail.event SSE frames instead of sleeping full interval", async () => {
+    const encoder = new TextEncoder();
+    let seenUrl = "";
+    const fetchImpl = (async (url: URL | RequestInfo) => {
+      seenUrl = String(url);
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode("event: ready\ndata: {\"epoch\":\"e1\"}\n\n"));
+          setTimeout(() => {
+            try {
+              controller.enqueue(encoder.encode("id: ev-1\nevent: tail.event\ndata: {\"id\":\"ev-1\"}\n\n"));
+            } catch {
+              /* stream already cancelled */
+            }
+          }, 30);
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    }) as typeof fetch;
+
+    const startedAt = Date.now();
+    await waitForTailStreamActivity({
+      context: { env: { OPENSCOUT_BROKER_URL: "http://127.0.0.1:43110" } },
+      sessionId: "sess-live-1",
+      maxWaitMs: 2_000,
+      fetchImpl,
+    });
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(seenUrl).toContain("/v1/tail/stream");
+    expect(seenUrl).toContain("sessionId=sess-live-1");
+    expect(elapsedMs).toBeLessThan(800);
   });
 });
