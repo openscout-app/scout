@@ -2049,11 +2049,48 @@ svg.chev { width: 10px; height: 10px; }
   justify-content: center;
   position: relative;
 }
+.cp-rail-collapsed .cp-rail-item .cp-rail-pip {
+  display: block;
+}
+.cp-rail-pip {
+  display: none;
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+}
+.cp-rail-pip-hot { background: var(--s-accent); }
+.cp-rail-pip-live { background: var(--s-ok); }
 .cp-rail-collapsed .cp-rail-jump {
   width: 34px;
   height: 30px;
   padding: 0;
   justify-content: center;
+}
+.cp-rail-collapsed .cp-rail-status-text {
+  display: none;
+}
+.cp-rail-status {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 26px;
+  padding: 0 8px;
+  color: var(--s-ink-3);
+  font-family: var(--s-mono);
+  font-size: 10.5px;
+  min-width: 0;
+}
+.cp-rail-collapsed .cp-rail-status {
+  justify-content: center;
+  padding: 0;
+}
+.cp-rail-status-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Live now pinned list inside the rail */
@@ -2500,6 +2537,12 @@ svg.chev { width: 10px; height: 10px; }
   display: grid;
   grid-template-columns: minmax(0, 1fr);
 }
+.cp-split.cp-split-launchpad {
+  grid-template-columns: minmax(0, 1fr) !important;
+}
+.cp-split.cp-split-launchpad .cp-inspector-pane {
+  display: none !important;
+}
 .cp-ledger {
   overflow-y: auto;
   padding: 6px 20px 36px;
@@ -2519,7 +2562,220 @@ svg.chev { width: 10px; height: 10px; }
   padding: 18px 20px 36px;
   min-width: 0;
 }
+
+/* Calm Scout MCP Overview Launchpad */
+.cp-launchpad {
+  width: 100%;
+  max-width: 680px;
+  margin: 0 auto;
+  padding: 34px 4px 44px;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+.cp-launch-head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 6px;
+}
+.cp-launch-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 16px;
+  font-weight: 550;
+  letter-spacing: -0.02em;
+  color: var(--s-ink-1);
+}
+.cp-launch-brand .scout-mark {
+  width: 18px;
+  height: 18px;
+}
+.cp-launch-sub {
+  font-size: 12px;
+  color: var(--s-ink-3);
+}
+.cp-launch-search-wrap {
+  position: relative;
+  width: 100%;
+  max-width: 540px;
+  margin: 0 auto;
+}
+.cp-launch-search {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 40px;
+  padding: 0 12px;
+  border: 1px solid var(--sc-edge);
+  border-radius: 8px;
+  background: var(--sc-well);
+  transition: border-color 120ms ease, background 120ms ease;
+}
+.cp-launch-search:focus-within {
+  border-color: var(--sc-edge-strong);
+  background: var(--sc-plane-raised);
+}
+.cp-launch-search-ico {
+  width: 14px;
+  height: 14px;
+  color: var(--s-ink-3);
+  flex-shrink: 0;
+}
+.cp-launch-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--s-ink-1);
+  font-family: var(--s-sans);
+  font-size: 13px;
+  outline: none;
+}
+.cp-launch-search input::placeholder {
+  color: var(--s-ink-3);
+}
+.cp-launch-results {
+  margin-top: 6px;
+  border: 1px solid var(--sc-edge);
+  border-radius: 8px;
+  background: var(--sc-plane-raised);
+  padding: 6px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+.cp-shortcuts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.cp-shortcut {
+  appearance: none;
+  background: var(--sc-well);
+  border: 1px solid var(--sc-edge-soft);
+  border-radius: 7px;
+  padding: 11px 12px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  transition: background 110ms ease, border-color 110ms ease;
+}
+.cp-shortcut:hover {
+  background: var(--sc-plane-raised);
+  border-color: var(--sc-edge);
+}
+.cp-shortcut-hot {
+  border-color: var(--s-accent-line);
+}
+.cp-shortcut-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.cp-shortcut-name {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--s-ink-1);
+  letter-spacing: -0.01em;
+}
+.cp-shortcut-stat {
+  margin-left: auto;
+  font-family: var(--s-mono);
+  font-size: 10.5px;
+  color: var(--s-ink-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.cp-shortcut-stat-hot { color: var(--s-accent); font-weight: 550; }
+.cp-shortcut-stat-live { color: var(--s-ok); font-weight: 550; }
+.cp-shortcut-desc {
+  font-size: 11.5px;
+  color: var(--s-ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cp-interest {
+  display: flex;
+  flex-direction: column;
+}
+.cp-interest-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 2px 7px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--s-ink-3);
+}
+.cp-interest-list {
+  border-top: 1px solid var(--sc-edge-soft);
+}
+.cp-interest-row {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--sc-edge-soft);
+  width: 100%;
+  padding: 9px 8px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  transition: background 100ms ease;
+}
+.cp-interest-row:hover {
+  background: var(--s-hover);
+}
+.cp-interest-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 480;
+  color: var(--s-ink-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cp-interest-meta {
+  font-family: var(--s-mono);
+  font-size: 10.5px;
+  color: var(--s-ink-3);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.cp-interest-go {
+  color: var(--s-ink-3);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.cp-sheet-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 28px;
+  padding: 0 14px;
+  border-top: 1px solid var(--sc-edge-soft);
+  font-family: var(--s-mono);
+  font-size: 10.5px;
+  color: var(--s-ink-3);
+  flex-shrink: 0;
+}
+.cp-sheet-foot-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
 @media (min-width: 960px) {
+  .cp-sheet-foot { display: none; }
   .cp-split {
     grid-template-columns: minmax(0, 1fr) 400px;
   }
@@ -2536,6 +2792,10 @@ svg.chev { width: 10px; height: 10px; }
   .cp-split {
     grid-template-columns: minmax(0, 1fr) 420px;
   }
+}
+@media (max-width: 620px) {
+  .cp-launchpad { padding: 18px 0 32px; gap: 18px; }
+  .cp-shortcuts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 520px) {
   .cp-ledger { padding: 6px 12px 28px; }
@@ -2835,7 +3095,7 @@ const viewportJs = await bundleScript("viewport-client.ts");
 const decisionJs = await bundleScript("decision-client.ts");
 
 const flightTailHtml = wrapHtml("Scout Flight Tail", flightTailJs);
-const artifactsHtml = wrapHtml("Scout Control Plane", artifactsJs);
+const artifactsHtml = wrapHtml("Scout MCP", artifactsJs);
 const showPreviewHtml = wrapHtml("Scout Show Preview", showPreviewJs);
 const radarHtml = wrapHtml("Scout Radar & Mesh", radarJs);
 const roomsHtml = wrapHtml("Scout Rooms & Inbox", roomsJs);

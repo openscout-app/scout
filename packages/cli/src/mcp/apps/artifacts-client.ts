@@ -71,12 +71,14 @@ let payload: ArtifactsPayload = { shows: [], flights: [] };
 let activeTab: ControlPlaneTab = "all";
 let flightFilter: "all" | "live" | "failed" = "all";
 let scopeHost = "all";
-let railCollapsed = false;
+let railCollapsed = true;
 let destMenuOpen = false;
 let paletteOpen = false;
 let paletteQuery = "";
 let paletteIndex = 0;
-let routeStack: RouteEntry[] = [{ tab: "all", target: null, label: "Overview" }];
+let launchQuery = "";
+let launchIndex = 0;
+let routeStack: RouteEntry[] = [{ tab: "all", target: null, label: "Scout MCP" }];
 let loading = false;
 let refreshSpinning = false;
 let refreshSpinFallbackTimer: number | null = null;
@@ -1151,7 +1153,8 @@ const NAV_ITEMS: NavItemDef[] = [
 ];
 
 function tabLabelFor(tab: ControlPlaneTab): string {
-  return NAV_ITEMS.find((n) => n.tab === tab)?.label ?? "Overview";
+  if (tab === "all") return "Scout MCP";
+  return NAV_ITEMS.find((n) => n.tab === tab)?.label ?? "Scout MCP";
 }
 
 function ensureTabHydrated(tab: ControlPlaneTab) {
@@ -1434,6 +1437,7 @@ function render() {
                 ${b.live ? dot("ok", true) : ""}
                 ${b.count !== undefined ? `<span class="cp-rail-count${b.hot ? " cp-rail-count-hot" : ""}">${b.count}</span>` : ""}
                 <span class="cp-rail-key">${it.key}</span>
+                ${b.hot ? `<span class="cp-rail-pip cp-rail-pip-hot" aria-hidden="true"></span>` : b.live ? `<span class="cp-rail-pip cp-rail-pip-live" aria-hidden="true"></span>` : ""}
               </button>
             `;
           })
@@ -1442,9 +1446,11 @@ function render() {
     `;
   };
 
-  const showArtifactsSection = activeTab === "all" || activeTab === "artifacts";
-  const showFlightsSection = activeTab === "all" || activeTab === "flights";
-  const flightsToRender = activeTab === "all" ? visibleFlights.slice(0, 8) : visibleFlights;
+  const isOverview = activeTab === "all";
+  const primaryHost = scopeHost !== "all" ? scopeHost : hosts[0] ?? "local";
+  const showArtifactsSection = activeTab === "artifacts";
+  const showFlightsSection = activeTab === "flights";
+  const flightsToRender = visibleFlights;
   const selectedFlightId = inspectorTarget?.kind === "flight" ? inspectorTarget.id : expandedFlightId ?? scopedFlights[0]?.id ?? null;
   const selectedShowId = inspectorTarget?.kind === "show" ? inspectorTarget.id : expandedShowId;
 
@@ -1462,16 +1468,155 @@ function render() {
     if (paletteIndex >= currentPaletteEntries.length) paletteIndex = Math.max(0, currentPaletteEntries.length - 1);
   }
 
+  let launchMatches: PaletteEntry[] = [];
+  if (isOverview && launchQuery.trim()) {
+    const prevQ = paletteQuery;
+    paletteQuery = launchQuery;
+    launchMatches = buildPaletteEntries(allFlights, shows, radarSessionsAll, decisions, hosts).slice(0, 8);
+    paletteQuery = prevQ;
+    if (launchIndex >= launchMatches.length) launchIndex = Math.max(0, launchMatches.length - 1);
+  }
+
+  const renderLaunchResultsHtml = (entries: PaletteEntry[]): string => {
+    if (entries.length === 0) {
+      return `<div class="empty" style="padding:10px 8px;">No matches for “${escapeHtml(launchQuery.trim())}”.</div>`;
+    }
+    return entries
+      .map(
+        (it, idx) => `
+          <button class="cp-pal-item ${idx === launchIndex ? "active" : ""}" data-launch-idx="${idx}" type="button">
+            <span class="cp-pal-title">${escapeHtml(it.label)}</span>
+            <span class="cp-pal-hint">${escapeHtml(it.hint || it.group)}</span>
+          </button>
+        `,
+      )
+      .join("");
+  };
+
+  const navIconFor = (tab: ControlPlaneTab) => NAV_ITEMS.find((n) => n.tab === tab)?.icon ?? "";
+
+  type ShortcutDef = {
+    tab: ControlPlaneTab;
+    name: string;
+    desc: string;
+    stat: string;
+    tone?: "hot" | "live";
+  };
+  const shortcuts: ShortcutDef[] = [
+    {
+      tab: "flights",
+      name: "Flights",
+      desc: "Delegated agent runs & tails",
+      stat: liveCount > 0 ? `${liveCount} live` : `${scopedFlights.length} recent`,
+      tone: liveCount > 0 ? "live" : undefined,
+    },
+    {
+      tab: "decisions",
+      name: "Decisions",
+      desc: "Approvals & operator asks",
+      stat: openDecisions > 0 ? `${openDecisions} waiting` : "All clear",
+      tone: openDecisions > 0 ? "hot" : undefined,
+    },
+    {
+      tab: "radar",
+      name: "Radar",
+      desc: "Observed harness sessions & mesh",
+      stat: radarWorking > 0 ? `${radarWorking} active` : radarSessions.length > 0 ? `${radarSessions.length} seen` : "Quiet",
+      tone: radarWorking > 0 ? "live" : undefined,
+    },
+    {
+      tab: "artifacts",
+      name: "Previews",
+      desc: "Diagrams, captures & files",
+      stat: shows.length > 0 ? `${shows.length} saved` : "None yet",
+    },
+    {
+      tab: "rooms",
+      name: "Rooms",
+      desc: "Channels, inbox & broker feed",
+      stat: roomsCount > 0 ? `${roomsCount} msgs` : "Quiet",
+    },
+    {
+      tab: "desktop",
+      name: "Desktop",
+      desc: "Window stage & computer use",
+      stat: desktopLeaseActive ? "Active lease" : "Idle",
+      tone: desktopLeaseActive ? "live" : undefined,
+    },
+  ];
+
+  type InterestItem = {
+    dotTone: string;
+    live?: boolean;
+    title: string;
+    meta: string;
+    age: string;
+    actionAttr: string;
+  };
+  const interestItems: InterestItem[] = [];
+  for (const d of decisions.slice(0, 2)) {
+    const title = String(d.card?.title || d.title || d.question || "Open decision");
+    interestItems.push({
+      dotTone: "warn",
+      title,
+      meta: "Decision · open",
+      age: relAge(d.createdAt ?? d.ts),
+      actionAttr: `data-jump-tab="decisions"`,
+    });
+  }
+  for (const f of liveFlights.slice(0, 2)) {
+    interestItems.push({
+      dotTone: "ok",
+      live: true,
+      title: flightHeadline(f),
+      meta: `${f.harness || shortAgentLabel(f.targetAgentId || f.id)} · working`,
+      age: formatDurationMs(f.durationMs),
+      actionAttr: `data-open-flight="${escapeHtml(f.id)}"`,
+    });
+  }
+  if (interestItems.length < 4) {
+    const seenIds = new Set(liveFlights.map((f) => f.id));
+    for (const f of scopedFlights) {
+      if (interestItems.length >= 4) break;
+      if (seenIds.has(f.id)) continue;
+      const phase = f.phase || f.state;
+      const tone = stateTone(phase);
+      interestItems.push({
+        dotTone: tone === "run" ? "ok" : tone,
+        title: flightHeadline(f),
+        meta: `${f.harness || shortAgentLabel(f.targetAgentId || f.id)} · ${stateLabel(phase)}`,
+        age: relAge(f.completedAt ?? f.startedAt),
+        actionAttr: `data-open-flight="${escapeHtml(f.id)}"`,
+      });
+    }
+  }
+  if (shows[0] && interestItems.length < 5) {
+    const meta = displayShowMeta(shows[0]);
+    interestItems.push({
+      dotTone: "muted",
+      title: meta.primary,
+      meta: "Preview",
+      age: relAge(shows[0].createdAt),
+      actionAttr: `data-open-show="${escapeHtml(shows[0].id)}"`,
+    });
+  }
+
+  const launchSubtitleParts: string[] = [];
+  if (liveCount > 0) launchSubtitleParts.push(`${liveCount} live`);
+  if (openDecisions > 0) launchSubtitleParts.push(`${openDecisions} waiting on you`);
+  if (launchSubtitleParts.length === 0) launchSubtitleParts.push("Quiet");
+  if (scopedFlights.length > 0) launchSubtitleParts.push(`${scopedFlights.length} recent flights`);
+  if (shows.length > 0) launchSubtitleParts.push(`${shows.length} previews`);
+
   root.innerHTML = `
     <div class="cp-shell${railCollapsed ? " cp-rail-collapsed" : ""}">
-      <aside class="cp-rail" aria-label="Scout navigation">
+      <aside class="cp-rail" aria-label="Scout MCP navigation">
         <div class="cp-rail-head">
-          <div class="cp-rail-brand">
+          <div class="cp-rail-brand" title="Scout MCP">
             ${scoutMark()}
-            <span class="cp-rail-brand-label">Scout</span>
-            ${liveCount > 0 ? dot("ok", true) : openDecisions > 0 ? dot("warn") : ""}
+            <span class="cp-rail-brand-label">Scout MCP</span>
           </div>
-          <button class="cp-rail-collapse" id="btn-rail-collapse" type="button" title="${railCollapsed ? "Expand sidebar" : "Collapse sidebar"}" aria-label="${railCollapsed ? "Expand sidebar" : "Collapse sidebar"}">
+          <button class="cp-rail-collapse" id="btn-rail-collapse" type="button" title="${railCollapsed ? "Expand navigation" : "Collapse navigation"}" aria-label="${railCollapsed ? "Expand navigation" : "Collapse navigation"}">
             <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5" stroke="currentColor" stroke-width="1.3"/><path d="M6 2.5v11" stroke="currentColor" stroke-width="1.3"/></svg>
           </button>
         </div>
@@ -1519,10 +1664,14 @@ function render() {
         </div>
 
         <div class="cp-rail-foot">
-          <button class="cp-rail-jump" data-open-palette="1" type="button" title="Jump to anything (⌘K or /)">
-            <span class="cp-rail-jump-label">Jump…</span>
+          <button class="cp-rail-jump" data-open-palette="1" type="button" title="Search & jump (⌘K or /)">
+            <span class="cp-rail-jump-label">Search…</span>
             <kbd class="cp-kbd">⌘K</kbd>
           </button>
+          <div class="cp-rail-status" title="Scout MCP · ${escapeHtml(primaryHost)}">
+            ${dot(liveCount > 0 ? "ok" : "muted", liveCount > 0)}
+            <span class="cp-rail-status-text">${escapeHtml(primaryHost)} · mcp</span>
+          </div>
         </div>
       </aside>
 
@@ -1540,12 +1689,16 @@ function render() {
                   ? `<button class="cp-attn-pip" data-nav-tab="decisions" type="button" title="Open decisions">${dot("warn")}<span>${openDecisions}</span></button>`
                   : ""
               }
-              <button class="cp-back-btn" data-open-palette="1" type="button" title="Jump (⌘K)">⌘K</button>
+              <button class="cp-back-btn" data-open-palette="1" type="button" title="Search (⌘K)">⌘K</button>
             </div>
           </header>
 
           <div class="cp-trail-bar">
-            <button class="cp-back-btn" id="btn-nav-back" type="button" ${routeStack.length <= 1 ? "disabled" : ""} title="Back (⌘[ or Esc)">← Back</button>
+            ${
+              routeStack.length > 1
+                ? `<button class="cp-back-btn" id="btn-nav-back" type="button" title="Back (⌘[ or Esc)">← Back</button>`
+                : ""
+            }
             <nav class="cp-crumbs" aria-label="Breadcrumb">
               ${visibleCrumbs
                 .map((c, i) => {
@@ -1570,191 +1723,209 @@ function render() {
                       <button class="${flightFilter === "live" ? "active" : ""}" data-filter="live" type="button">Live${liveCount > 0 ? ` (${liveCount})` : ""}</button>
                       <button class="${flightFilter === "failed" ? "active" : ""}" data-filter="failed" type="button">Failed${failedCount > 0 ? ` (${failedCount})` : ""}</button>
                     </div>`
-                  : ""
+                  : `<span class="state-cell ${liveCount > 0 ? "tone-ok" : openDecisions > 0 ? "tone-warn" : "tone-muted"}">${dot(liveCount > 0 ? "ok" : openDecisions > 0 ? "warn" : "muted", liveCount > 0)}<span>${liveCount > 0 ? `${liveCount} live` : openDecisions > 0 ? `${openDecisions} waiting` : "Quiet"}</span></span>`
               }
               <button class="btn btn-ghost btn-icon-only btn-refresh${loading ? " btn-refresh-busy" : ""}" id="btn-refresh" type="button" title="Refresh" aria-label="Refresh"${loading ? ' aria-busy="true"' : ""}>${iconRefresh(refreshSpinning)}</button>
             </div>
           </div>
 
-          <div class="cp-split">
+          <div class="cp-split${isOverview ? " cp-split-launchpad" : ""}">
             <main class="cp-ledger">
-              <div class="cp-ledger-inner">
-                ${
-                  statusBanner
-                    ? `<div class="info-strip">
-                        <span>${escapeHtml(statusBanner)}</span>
-                        <button class="btn btn-ghost btn-icon-only" id="btn-dismiss-banner" type="button" title="Dismiss" aria-label="Dismiss">${iconClose()}</button>
-                      </div>`
-                    : ""
-                }
+              ${
+                isOverview
+                  ? `<div class="cp-launchpad">
+                      ${
+                        statusBanner
+                          ? `<div class="info-strip">
+                              <span>${escapeHtml(statusBanner)}</span>
+                              <button class="btn btn-ghost btn-icon-only" id="btn-dismiss-banner" type="button" title="Dismiss" aria-label="Dismiss">${iconClose()}</button>
+                            </div>`
+                          : ""
+                      }
+                      ${renderPreviewDrawer(canContext)}
 
-                ${renderPreviewDrawer(canContext)}
-
-                ${
-                  activeTab === "all"
-                    ? `<div class="cp-metrics" aria-label="Control Plane summary">
-                        <button class="cp-metric" data-jump-tab="flights" data-jump-filter="${liveCount > 0 ? "live" : "all"}" type="button">
-                          <span class="cp-metric-k">${dot(liveCount > 0 ? "ok" : "muted", liveCount > 0)}Live flights</span>
-                          <span class="cp-metric-v">${liveCount}</span>
-                          <span class="cp-metric-sub">${scopedFlights.length} recent${failedCount > 0 ? ` · ${failedCount} failed` : ""}</span>
-                        </button>
-                        <button class="cp-metric" data-jump-tab="decisions" type="button">
-                          <span class="cp-metric-k">${dot(openDecisions > 0 ? "warn" : "muted")}Decisions</span>
-                          <span class="cp-metric-v${openDecisions > 0 ? " cp-metric-v-hot" : ""}">${openDecisions}</span>
-                          <span class="cp-metric-sub">${openDecisions > 0 ? "Waiting on you" : "All clear"}</span>
-                        </button>
-                        <button class="cp-metric" data-jump-tab="rooms" type="button">
-                          <span class="cp-metric-k">${dot(roomsCount > 0 ? "ok" : "muted")}Rooms</span>
-                          <span class="cp-metric-v">${roomsCount}</span>
-                          <span class="cp-metric-sub">${roomsCount > 0 ? "Inbox messages" : "Quiet"}</span>
-                        </button>
-                        <button class="cp-metric" data-jump-tab="radar" type="button">
-                          <span class="cp-metric-k">${dot(radarWorking > 0 ? "ok" : "muted", radarWorking > 0)}Radar</span>
-                          <span class="cp-metric-v">${radarSessions.length}</span>
-                          <span class="cp-metric-sub">${radarWorking > 0 ? `${radarWorking} working` : "Observed sessions"}</span>
-                        </button>
-                      </div>`
-                    : ""
-                }
-
-                ${activeTab === "radar" ? renderRadarTab(canContext, canMessage) : ""}
-                ${activeTab === "rooms" ? renderRoomsTab(canContext) : ""}
-                ${activeTab === "decisions" ? renderDecisionsTab(canContext, canMessage) : ""}
-                ${activeTab === "desktop" ? renderDesktopTab() : ""}
-
-                ${
-                  showArtifactsSection && activeTab === "all" && shows.length > 0
-                    ? `<section class="section">
-                        <div class="cp-sec-head">
-                          <span>Previews</span>
-                          ${shows.length > 3 ? `<button class="cp-sec-link" data-jump-tab="artifacts" type="button">All ${shows.length} →</button>` : ""}
+                      <div class="cp-launch-head">
+                        <div class="cp-launch-brand">
+                          ${scoutMark()}
+                          <span>Scout MCP</span>
                         </div>
-                        <div class="cp-preview-strip">
-                          ${shows
-                            .slice(0, 6)
-                            .map((item) => {
-                              const meta = displayShowMeta(item);
-                              const paths = item.paths ?? [];
-                              const isSelected = selectedShowId === item.id;
-                              return `
-                                <button class="cp-preview-chip ${isSelected ? "selected" : ""}" data-toggle-show="${escapeHtml(item.id)}" type="button">
-                                  <span class="cp-preview-chip-title" title="${escapeHtml(meta.primary)}">${escapeHtml(meta.primary)}</span>
-                                  <span class="cp-row-meta" style="padding-left:0;">
-                                    <span class="mono">${paths.length > 0 ? escapeHtml(basename(paths[0])) : escapeHtml(meta.shortId)}</span>
-                                    <span>${escapeHtml(relAge(item.createdAt))}</span>
+                        <div class="cp-launch-sub">${escapeHtml(launchSubtitleParts.join(" · "))}</div>
+                      </div>
+
+                      <div class="cp-launch-search-wrap">
+                        <div class="cp-launch-search">
+                          <svg class="cp-launch-search-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7.25" cy="7.25" r="4.75" stroke="currentColor" stroke-width="1.35"/><path d="M11 11l3 3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>
+                          <input id="cp-launch-search" type="text" value="${escapeHtml(launchQuery)}" placeholder="Search flights, previews, sessions, rooms…" autocomplete="off" />
+                          <kbd class="cp-kbd">⌘K</kbd>
+                        </div>
+                        <div class="cp-launch-results" id="cp-launch-results"${launchQuery.trim() ? "" : " hidden"}>${launchQuery.trim() ? renderLaunchResultsHtml(launchMatches) : ""}</div>
+                      </div>
+
+                      <section aria-label="Shortcuts">
+                        <div class="cp-shortcuts">
+                          ${shortcuts
+                            .map(
+                              (sc) => `
+                                <button class="cp-shortcut${sc.tone === "hot" ? " cp-shortcut-hot" : ""}" data-jump-tab="${sc.tab}" type="button">
+                                  <span class="cp-shortcut-top">
+                                    ${navIconFor(sc.tab)}
+                                    <span class="cp-shortcut-name">${escapeHtml(sc.name)}</span>
+                                    <span class="cp-shortcut-stat${sc.tone === "hot" ? " cp-shortcut-stat-hot" : sc.tone === "live" ? " cp-shortcut-stat-live" : ""}">${escapeHtml(sc.stat)}</span>
                                   </span>
+                                  <span class="cp-shortcut-desc">${escapeHtml(sc.desc)}</span>
                                 </button>
-                              `;
-                            })
+                              `,
+                            )
                             .join("")}
                         </div>
-                      </section>`
-                    : ""
-                }
+                      </section>
 
-                ${
-                  showArtifactsSection && activeTab === "artifacts"
-                    ? `<section class="section">
-                        ${
-                          shows.length === 0
-                            ? `<div class="empty">No previews yet. Run <code>scout show &lt;file&gt;</code> to publish one.</div>`
-                            : `<div class="ledger-rule"></div>
-                              ${shows
-                                .map((item, idx) => {
-                                  const meta = displayShowMeta(item);
-                                  const isOpen = expandedShowId === item.id;
-                                  const isSelected = selectedShowId === item.id;
-                                  const paths = item.paths ?? [];
-                                  return `
-                                    <div class="ledger-row ledger-row-shows ${isSelected ? "selected" : ""}" data-toggle-show="${escapeHtml(item.id)}">
-                                      <div class="cell-primary">
-                                        <span class="chev">${isOpen ? "▾" : "▸"}</span>
-                                        <span class="row-label" title="${escapeHtml(meta.primary)}">${escapeHtml(meta.primary)}</span>
-                                      </div>
-                                      <span class="row-id-tag cell-trunc">${paths.length > 0 ? escapeHtml(basename(paths[0])) : escapeHtml(meta.shortId)}</span>
-                                      <span class="muted-dim col-r">${escapeHtml(relAge(item.createdAt))}</span>
-                                    </div>
-                                    ${isOpen ? `<div class="inspector cp-inline-only">${renderShowDetailContent(item, idx, canOpenLinks, canContext, false)}${renderShowLinks(item, allFlights)}</div>` : ""}`;
-                                })
-                                .join("")}`
-                        }
-                      </section>`
-                    : ""
-                }
+                      ${
+                        interestItems.length > 0
+                          ? `<section class="cp-interest" aria-label="Right now">
+                              <div class="cp-interest-head">
+                                <span>Right now</span>
+                                <button class="cp-sec-link" data-jump-tab="flights" type="button">All flights →</button>
+                              </div>
+                              <div class="cp-interest-list">
+                                ${interestItems
+                                  .map(
+                                    (item) => `
+                                      <button class="cp-interest-row" ${item.actionAttr} type="button">
+                                        ${dot(item.dotTone, Boolean(item.live))}
+                                        <span class="cp-interest-title" title="${escapeHtml(item.title)}">${inlineCode(item.title)}</span>
+                                        <span class="cp-interest-meta">${escapeHtml(item.meta)}</span>
+                                        <span class="cp-interest-meta">${escapeHtml(item.age)}</span>
+                                        <span class="cp-interest-go" aria-hidden="true">›</span>
+                                      </button>
+                                    `,
+                                  )
+                                  .join("")}
+                              </div>
+                            </section>`
+                          : ""
+                      }
+                    </div>`
+                  : `<div class="cp-ledger-inner">
+                      ${
+                        statusBanner
+                          ? `<div class="info-strip">
+                              <span>${escapeHtml(statusBanner)}</span>
+                              <button class="btn btn-ghost btn-icon-only" id="btn-dismiss-banner" type="button" title="Dismiss" aria-label="Dismiss">${iconClose()}</button>
+                            </div>`
+                          : ""
+                      }
 
-                ${
-                  showFlightsSection
-                    ? `<section class="section">
-                        ${
-                          activeTab === "all" || flightFilter !== "all"
-                            ? `<div class="cp-sec-head">
-                                <span>${activeTab === "all" ? "Recent Flights" : "Flights"}</span>
-                                ${
-                                  activeTab === "all" && visibleFlights.length > flightsToRender.length
-                                    ? `<button class="cp-sec-link" data-jump-tab="flights" type="button">All ${visibleFlights.length} →</button>`
-                                    : flightFilter !== "all"
-                                      ? `<span class="muted-dim">${visibleFlights.length} of ${scopedFlights.length}</span>`
-                                      : ""
-                                }
-                              </div>`
-                            : ""
-                        }
-                        ${
-                          flightsToRender.length === 0
-                            ? `<div class="empty">${flightFilter === "all" ? "No recent flights on this broker." : `No ${flightFilter} flights right now.`}</div>`
-                            : `<div class="ledger-rule"></div>
-                              ${flightsToRender
-                                .map((f) => {
-                                  const origIdx = allFlights.indexOf(f);
-                                  const phase = f.phase || f.state;
-                                  const tone = stateTone(phase);
-                                  const label = stateLabel(phase);
-                                  const isOpen = expandedFlightId === f.id;
-                                  const isSelected = selectedFlightId === f.id;
-                                  const dur = formatDurationMs(f.durationMs);
-                                  const isCancelled = tone === "muted";
-                                  const headline = flightHeadline(f);
-                                  const excerpt = flightExcerpt(f, headline, isCancelled);
-                                  const agentName = shortAgentLabel(f.targetAgentId || f.id);
-                                  const files = f.files ?? [];
-                                  return `
-                                    <div class="cp-row ${isCancelled ? "cp-row-cancelled" : ""} ${isSelected ? "selected" : ""}" data-toggle-flight="${escapeHtml(f.id)}">
-                                      <div class="cp-row-top">
-                                        ${dot(tone === "run" ? "ok" : tone, tone === "run")}
-                                        <span class="cp-row-title" title="${escapeHtml(headline)}">${inlineCode(headline)}</span>
-                                        <span class="cp-row-times">
-                                          <span>${escapeHtml(dur)}</span>
-                                          <span>${escapeHtml(relAge(f.completedAt ?? f.startedAt))}</span>
-                                        </span>
-                                      </div>
-                                      ${
-                                        excerpt.text
-                                          ? `<div class="cp-row-excerpt ${excerpt.isError ? "cp-row-excerpt-err" : ""}">${inlineCode(excerpt.text.slice(0, 220))}</div>`
-                                          : ""
-                                      }
-                                      <div class="cp-row-meta">
-                                        <span class="state-cell tone-${tone}">${escapeHtml(label)}</span>
-                                        ${agentName.toLowerCase() !== headline.toLowerCase() ? `<span class="mono">${escapeHtml(agentName)}</span>` : ""}
-                                        ${harnessTag(f.harness)}
-                                        ${f.host ? hostTag(f.host) : ""}
-                                        ${f.project ? `<span class="meta-tag">${escapeHtml(f.project)}</span>` : ""}
-                                        ${files.length > 0 ? `<span class="mono">${files.length} file${files.length === 1 ? "" : "s"}</span>` : ""}
-                                      </div>
-                                    </div>
-                                    ${isOpen ? `<div class="inspector cp-inline-only">${renderFlightDetailContent(f, origIdx, canOpenLinks, canMessage, false)}${renderFlightLinks(f, shows, radarSessionsAll, decisions)}</div>` : ""}`;
-                                })
-                                .join("")}`
-                        }
-                      </section>`
-                    : ""
-                }
-              </div>
+                      ${renderPreviewDrawer(canContext)}
+
+                      ${activeTab === "radar" ? renderRadarTab(canContext, canMessage) : ""}
+                      ${activeTab === "rooms" ? renderRoomsTab(canContext) : ""}
+                      ${activeTab === "decisions" ? renderDecisionsTab(canContext, canMessage) : ""}
+                      ${activeTab === "desktop" ? renderDesktopTab() : ""}
+
+                      ${
+                        showArtifactsSection
+                          ? `<section class="section">
+                              ${
+                                shows.length === 0
+                                  ? `<div class="empty">No previews yet. Run <code>scout show &lt;file&gt;</code> to publish one.</div>`
+                                  : `<div class="ledger-rule"></div>
+                                    ${shows
+                                      .map((item, idx) => {
+                                        const meta = displayShowMeta(item);
+                                        const isOpen = expandedShowId === item.id;
+                                        const isSelected = selectedShowId === item.id;
+                                        const paths = item.paths ?? [];
+                                        return `
+                                          <div class="ledger-row ledger-row-shows ${isSelected ? "selected" : ""}" data-toggle-show="${escapeHtml(item.id)}">
+                                            <div class="cell-primary">
+                                              <span class="chev">${isOpen ? "▾" : "▸"}</span>
+                                              <span class="row-label" title="${escapeHtml(meta.primary)}">${escapeHtml(meta.primary)}</span>
+                                            </div>
+                                            <span class="row-id-tag cell-trunc">${paths.length > 0 ? escapeHtml(basename(paths[0])) : escapeHtml(meta.shortId)}</span>
+                                            <span class="muted-dim col-r">${escapeHtml(relAge(item.createdAt))}</span>
+                                          </div>
+                                          ${isOpen ? `<div class="inspector cp-inline-only">${renderShowDetailContent(item, idx, canOpenLinks, canContext, false)}${renderShowLinks(item, allFlights)}</div>` : ""}`;
+                                      })
+                                      .join("")}`
+                              }
+                            </section>`
+                          : ""
+                      }
+
+                      ${
+                        showFlightsSection
+                          ? `<section class="section">
+                              ${
+                                flightFilter !== "all"
+                                  ? `<div class="cp-sec-head">
+                                      <span>Flights</span>
+                                      <span class="muted-dim">${visibleFlights.length} of ${scopedFlights.length}</span>
+                                    </div>`
+                                  : ""
+                              }
+                              ${
+                                flightsToRender.length === 0
+                                  ? `<div class="empty">${flightFilter === "all" ? "No recent flights on this broker." : `No ${flightFilter} flights right now.`}</div>`
+                                  : `<div class="ledger-rule"></div>
+                                    ${flightsToRender
+                                      .map((f) => {
+                                        const origIdx = allFlights.indexOf(f);
+                                        const phase = f.phase || f.state;
+                                        const tone = stateTone(phase);
+                                        const label = stateLabel(phase);
+                                        const isOpen = expandedFlightId === f.id;
+                                        const isSelected = selectedFlightId === f.id;
+                                        const dur = formatDurationMs(f.durationMs);
+                                        const isCancelled = tone === "muted";
+                                        const headline = flightHeadline(f);
+                                        const excerpt = flightExcerpt(f, headline, isCancelled);
+                                        const agentName = shortAgentLabel(f.targetAgentId || f.id);
+                                        const files = f.files ?? [];
+                                        return `
+                                          <div class="cp-row ${isCancelled ? "cp-row-cancelled" : ""} ${isSelected ? "selected" : ""}" data-toggle-flight="${escapeHtml(f.id)}">
+                                            <div class="cp-row-top">
+                                              ${dot(tone === "run" ? "ok" : tone, tone === "run")}
+                                              <span class="cp-row-title" title="${escapeHtml(headline)}">${inlineCode(headline)}</span>
+                                              <span class="cp-row-times">
+                                                <span>${escapeHtml(dur)}</span>
+                                                <span>${escapeHtml(relAge(f.completedAt ?? f.startedAt))}</span>
+                                              </span>
+                                            </div>
+                                            ${
+                                              excerpt.text
+                                                ? `<div class="cp-row-excerpt ${excerpt.isError ? "cp-row-excerpt-err" : ""}">${inlineCode(excerpt.text.slice(0, 220))}</div>`
+                                                : ""
+                                            }
+                                            <div class="cp-row-meta">
+                                              <span class="state-cell tone-${tone}">${escapeHtml(label)}</span>
+                                              ${agentName.toLowerCase() !== headline.toLowerCase() ? `<span class="mono">${escapeHtml(agentName)}</span>` : ""}
+                                              ${harnessTag(f.harness)}
+                                              ${f.host ? hostTag(f.host) : ""}
+                                              ${f.project ? `<span class="meta-tag">${escapeHtml(f.project)}</span>` : ""}
+                                              ${files.length > 0 ? `<span class="mono">${files.length} file${files.length === 1 ? "" : "s"}</span>` : ""}
+                                            </div>
+                                          </div>
+                                          ${isOpen ? `<div class="inspector cp-inline-only">${renderFlightDetailContent(f, origIdx, canOpenLinks, canMessage, false)}${renderFlightLinks(f, shows, radarSessionsAll, decisions)}</div>` : ""}`;
+                                      })
+                                      .join("")}`
+                              }
+                            </section>`
+                          : ""
+                      }
+                    </div>`
+              }
             </main>
 
             <aside class="cp-inspector-pane" aria-label="Inspector">
               ${renderInspectorPane(allFlights, scopedFlights, shows, radarSessionsAll, decisions, canOpenLinks, canContext, canMessage)}
             </aside>
           </div>
+
+          <footer class="cp-sheet-foot">
+            <span class="cp-sheet-foot-left">${dot(liveCount > 0 ? "ok" : "muted", liveCount > 0)}<span>Scout MCP · ${escapeHtml(primaryHost)}</span></span>
+            <span>${scopedFlights.length} flights</span>
+          </footer>
         </div>
       </div>
 
@@ -1899,6 +2070,79 @@ function render() {
         paletteOpen = false;
         render();
       }
+    });
+  }
+
+  const launchInput = document.getElementById("cp-launch-search") as HTMLInputElement | null;
+  const launchResultsEl = document.getElementById("cp-launch-results");
+  const bindLaunchItems = () => {
+    for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>("[data-launch-idx]"))) {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.launchIdx);
+        launchQuery = "";
+        launchMatches[idx]?.run();
+      });
+    }
+  };
+  if (launchInput && launchResultsEl) {
+    bindLaunchItems();
+    const syncLaunchResults = () => {
+      if (!launchQuery.trim()) {
+        launchResultsEl.hidden = true;
+        launchResultsEl.innerHTML = "";
+        return;
+      }
+      const prevQ = paletteQuery;
+      paletteQuery = launchQuery;
+      launchMatches = buildPaletteEntries(allFlights, shows, radarSessionsAll, decisions, hosts).slice(0, 8);
+      paletteQuery = prevQ;
+      if (launchIndex >= launchMatches.length) launchIndex = Math.max(0, launchMatches.length - 1);
+      launchResultsEl.hidden = false;
+      launchResultsEl.innerHTML = renderLaunchResultsHtml(launchMatches);
+      bindLaunchItems();
+    };
+    launchInput.addEventListener("input", () => {
+      launchQuery = launchInput.value;
+      launchIndex = 0;
+      syncLaunchResults();
+    });
+    launchInput.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        launchIndex = Math.min(Math.max(0, launchMatches.length - 1), launchIndex + 1);
+        syncLaunchResults();
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        launchIndex = Math.max(0, launchIndex - 1);
+        syncLaunchResults();
+      } else if (e.key === "Enter" && launchMatches[launchIndex]) {
+        e.preventDefault();
+        const run = launchMatches[launchIndex]!.run;
+        launchQuery = "";
+        run();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        launchQuery = "";
+        launchInput.value = "";
+        syncLaunchResults();
+        launchInput.blur();
+      }
+    });
+  }
+
+  for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>("[data-open-flight]"))) {
+    btn.addEventListener("click", () => {
+      const fid = btn.dataset.openFlight;
+      const flight = allFlights.find((f) => f.id === fid);
+      if (flight) navigateToEntity({ kind: "flight", id: flight.id }, flightHeadline(flight), true, "flights");
+    });
+  }
+
+  for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>("[data-open-show]"))) {
+    btn.addEventListener("click", () => {
+      const sid = btn.dataset.openShow;
+      const show = shows.find((s) => s.id === sid);
+      if (show) navigateToEntity({ kind: "show", id: show.id }, displayShowMeta(show).primary, true, "artifacts");
     });
   }
 
