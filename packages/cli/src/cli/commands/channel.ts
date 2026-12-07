@@ -61,7 +61,8 @@ export function renderChannelCommandHelp(): string {
     "Launch with: claude --channels server:scout-channel",
     "",
     "Do not name this server scout if you also use the full Scout MCP server.",
-    "The channel server only exposes scout_send/scout_reply; scout mcp exposes",
+    "It also delivers agents calls addressed to this agent (call.received).",
+    "The channel server only exposes scout_send/scout_reply/agents_call_reply; scout mcp exposes",
     "ask, agents_start, invocations_get, invocations_wait, and the rest of the coordination tools.",
   ].join("\n");
 }

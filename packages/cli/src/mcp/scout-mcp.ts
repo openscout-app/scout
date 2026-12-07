@@ -35,7 +35,6 @@ import { registerChatListeningTools } from "./chat-listening-tools.ts";
 import { DEFINED_OPERATIONS } from "@openscout/runtime/operations";
 import { registerOperationTools } from "./operation-tools.ts";
 import {
-  claudeChannelCallNotification,
   openCallsForAgent,
   pollCallEventsOverHttp,
   startCallEventPoller,
@@ -2230,16 +2229,12 @@ function sendScoutReplyNotification(
 }
 
 /**
- * A Scout MCP event as `notifications/scout/event`. A `call.received` event
- * also goes out as a Claude Code channel notification when the client
- * declared `claude/channel`, so a live Claude Code session gets a turn.
+ * A Scout MCP event as `notifications/scout/event`. A live Claude Code
+ * session gets a turn for `call.received` through the Scout channel server
+ * (`scout channel`), which declares `claude/channel`; this server does not.
  */
 async function sendScoutEventNotification(server: McpServer, event: ScoutEventNotification): Promise<void> {
   await server.server.notification({ method: "notifications/scout/event", params: event });
-  const experimental = server.server.getClientCapabilities()?.experimental as Record<string, unknown> | undefined;
-  if (event.name === "call.received" && experimental?.["claude/channel"]) {
-    await server.server.notification({ method: "notifications/claude/channel", params: claudeChannelCallNotification(event.data) });
-  }
 }
 
 const notificationLifetimes = new WeakMap<McpServer, AbortSignal>();

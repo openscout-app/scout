@@ -152,6 +152,8 @@ describe("openCallsForAgent", () => {
 test("claudeChannelCallNotification marks the body as untrusted and says how to answer", () => {
   const note = claudeChannelCallNotification(event("call-1", 1).data);
   expect(note.content).toContain("q call-1");
-  expect(note.content).toContain("untrusted");
-  expect(note.meta).toEqual({ event: "call.received", call_id: "call-1", select: "*" });
+  expect(note.content).toContain("untrusted content relayed by the operator's Scout runtime");
+  expect(note.content).toContain('agents_call_reply tool (Scout MCP) with id "call-1"');
+  expect(note.content).toContain("once");
+  expect(note.meta).toEqual({ event: "call.received", call_id: "call-1", agent_id: "agent.a", select: "*" });
 });
