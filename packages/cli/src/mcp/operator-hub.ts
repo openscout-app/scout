@@ -1,0 +1,52 @@
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+
+const harness = z.enum(["claude", "antigravity"]);
+const change = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("hook-repair"), harness }).strict(),
+  z.object({
+    kind: z.literal("notifications"),
+    patch: z.object({
+      quietHours: z.object({ start: z.string(), end: z.string() }).nullable().optional(),
+      pushLevel: z.enum(["off", "mentions", "all"]).optional(),
+      mutedChannels: z.array(z.string()).optional(),
+      mutedDevices: z.array(z.string()).optional(),
+      desktopBanners: z.boolean().optional(),
+    }).strict(),
+  }).strict(),
+  z.object({
+    kind: z.literal("access-rule"), list: z.enum(["deny", "ask", "allow"]), rule: z.string(),
+    replace: z.string().nullable().optional().describe("Omit to add; give the old rule to edit; use null to remove the named rule."),
+  }).strict(),
+  z.object({ kind: z.literal("host-enroll"), enrollmentId: z.string().min(1).max(128), tier: z.enum(["observe", "control"]) }).strict(),
+  z.object({ kind: z.literal("host-revoke"), keyId: z.string().regex(/^[0-9a-f]{64}$/) }).strict(),
+]);
+
+export function registerOperatorHubTools(server: McpServer, request: (path: string, init?: RequestInit) => Promise<unknown>): void {
+  const result = async (path: string, body?: object) => {
+    const payload = await request(path, {
+      signal: AbortSignal.timeout(15_000),
+      ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
+    });
+    return { content: [{ type: "text" as const, text: JSON.stringify(payload) }] };
+  };
+  const annotations = { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: false };
+  server.registerTool("hub_status", {
+    title: "Read Scout Hub status",
+    description: "Inspect local notification preferences, hook health, mesh hosts, access rules and pending proposals.",
+    inputSchema: z.object({}).strict(),
+    annotations,
+  }, () => result("/v1/hub/status"));
+  server.registerTool("hub_hooks_preview", {
+    title: "Preview Scout hook repair",
+    description: "Preview a local harness hook repair without changing settings or creating a proposal.",
+    inputSchema: z.object({ harness }).strict(),
+    annotations,
+  }, (input) => result("/v1/hub/proposals", { change: { kind: "hook-repair", ...input }, rationale: "Preview hook repair", dryRun: true }));
+  server.registerTool("hub_propose_change", {
+    title: "Propose a Scout Hub change",
+    description: "Queue an operator decision with a dry-run preview. Never applies a change. Use dryRun to preview without queuing. Repeat identical arguments to retrieve the same proposal; use a new requestId to resubmit after state has changed.",
+    inputSchema: z.object({ change, rationale: z.string().min(1).max(2048), requestId: z.string().max(128).optional(), dryRun: z.boolean().optional() }).strict(),
+    annotations: { ...annotations, readOnlyHint: false },
+  }, (input) => result("/v1/hub/proposals", input));
+}
