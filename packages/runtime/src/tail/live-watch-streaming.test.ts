@@ -78,13 +78,15 @@ describe("live watch streaming in runtime", () => {
       });
 
       expect(__testing.fsWatcherCount()).toBe(1);
+      // Let macOS kqueue/FSEvents finish arming the newly attached watcher before appending.
+      await Bun.sleep(50);
 
       appendFileSync(
         transcriptPath,
         `${JSON.stringify({ type: "assistant", timestamp: new Date().toISOString(), message: { content: [{ type: "text", text: "live fs event!" }] } })}\n`,
       );
 
-      const deadline = Date.now() + 2_500;
+      const deadline = Date.now() + 5_000;
       while (received.length === 0 && Date.now() < deadline) {
         await Bun.sleep(25);
       }
