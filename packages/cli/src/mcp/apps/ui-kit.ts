@@ -40,6 +40,25 @@ export function branchTag(branch?: string): string {
   return `<span class="branch-tag" title="Branch ${esc(branch)}"><svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="5" cy="3.5" r="1.6" stroke="currentColor" stroke-width="1.3"/><circle cx="5" cy="12.5" r="1.6" stroke="currentColor" stroke-width="1.3"/><circle cx="11" cy="5.5" r="1.6" stroke="currentColor" stroke-width="1.3"/><path d="M5 5.1v5.8M11 7.1c0 2.4-2.2 2.9-6 3.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg><span>${esc(branch)}</span></span>`;
 }
 
+/** Crisp 14px Scout compass mark for headers. */
+export function scoutMark(): string {
+  return `<svg class="scout-mark" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6.25" stroke="currentColor" stroke-width="1.3"/><path d="M10.8 5.2L9.1 9.1L5.2 10.8L6.9 6.9L10.8 5.2Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>`;
+}
+
+/** Monochrome harness badge (opus, claude, codex, antigravity, kimi, pi). */
+export function harnessTag(harness?: string): string {
+  if (!harness) return "";
+  const clean = harness.trim().toLowerCase();
+  if (!clean) return "";
+  return `<span class="harness-tag" title="Harness ${esc(clean)}">${esc(clean)}</span>`;
+}
+
+/** Safe inline formatter turning backticks into inline code spans. */
+export function inlineCode(text: string): string {
+  const escaped = esc(text);
+  return escaped.replace(/`([^`\n]{1,120})`/g, '<code class="cp-code">$1</code>');
+}
+
 /** Status dot; `live` adds the soft pulse ring used for working sessions. */
 export function dot(tone: string, live = false): string {
   return `<span class="dot dot-${tone}${live ? " dot-live" : ""}"></span>`;

@@ -1759,6 +1759,286 @@ svg.chev { width: 10px; height: 10px; }
   font-variant-numeric: tabular-nums;
 }
 
+/* ───────────── Editorial Split Control Plane (Global + Pane) ───────────── */
+.harness-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 5px;
+  border: 1px solid var(--s-line-strong);
+  border-radius: 3px;
+  color: var(--s-ink-2);
+  font-family: var(--s-mono);
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  text-transform: lowercase;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.cp-code {
+  font-family: var(--s-mono);
+  font-size: 0.91em;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: var(--s-hover);
+  color: var(--s-ink-1);
+}
+.cp-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  background: var(--s-bg);
+  overflow: hidden;
+}
+.cp-shell .cp-sticky {
+  padding: 10px 20px 0;
+  margin: 0;
+  position: relative;
+  border-bottom: 0;
+  background: var(--s-bg);
+}
+.cp-split {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.cp-ledger {
+  overflow-y: auto;
+  padding: 6px 20px 36px;
+  min-width: 0;
+}
+.cp-ledger-inner {
+  max-width: 780px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.cp-inspector-pane {
+  display: none;
+  overflow-y: auto;
+  border-left: 1px solid var(--s-line);
+  background: var(--s-sheet);
+  padding: 18px 20px 36px;
+  min-width: 0;
+}
+@media (min-width: 960px) {
+  .cp-split {
+    grid-template-columns: minmax(0, 1fr) 420px;
+  }
+  .cp-inspector-pane {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .cp-inline-only {
+    display: none !important;
+  }
+}
+@media (max-width: 520px) {
+  .cp-shell .cp-sticky { padding: 8px 12px 0; }
+  .cp-ledger { padding: 6px 12px 28px; }
+}
+
+/* 4-metric hairline overview strip */
+.cp-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border-bottom: 1px solid var(--s-line);
+}
+@media (max-width: 620px) {
+  .cp-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.cp-metric {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 13px 14px 13px 0;
+  transition: background 120ms ease;
+}
+.cp-metric:hover { background: var(--s-hover); }
+.cp-metric + .cp-metric {
+  padding-left: 14px;
+  border-left: 1px solid var(--s-line);
+}
+@media (max-width: 620px) {
+  .cp-metric:nth-child(3) { border-left: 0; padding-left: 0; border-top: 1px solid var(--s-line); }
+  .cp-metric:nth-child(4) { border-top: 1px solid var(--s-line); }
+}
+.cp-metric-k {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--s-ink-2);
+}
+.cp-metric-v {
+  font-size: 24px;
+  font-weight: 500;
+  line-height: 1.05;
+  letter-spacing: -0.02em;
+  color: var(--s-ink-1);
+  font-variant-numeric: tabular-nums;
+}
+.cp-metric-v-hot { color: var(--s-accent); }
+.cp-metric-sub {
+  font-size: 11px;
+  color: var(--s-ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Editorial 3-line flight rows — selection is a soft fill, no left strip */
+.cp-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 0 6px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--s-ink-3);
+}
+.cp-sec-link {
+  appearance: none;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 450;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--s-ink-3);
+}
+.cp-sec-link:hover { color: var(--s-ink-1); }
+.cp-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 11px 10px;
+  margin: 0 -10px;
+  border-bottom: 1px solid var(--s-line);
+  cursor: pointer;
+  transition: background 110ms ease;
+}
+.cp-row:hover { background: var(--s-hover); }
+.cp-row.selected { background: var(--s-selected); }
+.cp-row-cancelled { opacity: 0.62; }
+.cp-row-cancelled:hover, .cp-row-cancelled.selected { opacity: 1; }
+.cp-row-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.cp-row-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 550;
+  letter-spacing: -0.01em;
+  color: var(--s-ink-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cp-row-times {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  font-family: var(--s-mono);
+  font-size: 11px;
+  color: var(--s-ink-3);
+  font-variant-numeric: tabular-nums;
+}
+.cp-row-excerpt {
+  padding-left: 14px;
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--s-ink-2);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.cp-row-excerpt-err { color: var(--s-err); }
+.cp-row-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding-left: 14px;
+  font-size: 11px;
+  color: var(--s-ink-3);
+}
+.cp-preview-strip {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+.cp-preview-chip {
+  appearance: none;
+  flex: 0 0 210px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 12px;
+  border: 1px solid var(--s-line);
+  border-radius: 6px;
+  background: var(--s-sheet);
+  transition: border-color 120ms ease, background 120ms ease;
+}
+.cp-preview-chip:hover { border-color: var(--s-line-hover); background: var(--s-hover); }
+.cp-preview-chip.selected { border-color: var(--s-accent-line); background: var(--s-selected); }
+.cp-preview-chip-title {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--s-ink-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cp-insp-head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--s-line);
+}
+.cp-insp-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.35;
+  color: var(--s-ink-1);
+}
+.cp-insp-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.cp-insp-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--s-ink-3);
+}
+
 /* ───────────── Unified Control Plane ───────────── */
 .cp-sticky {
   position: sticky;

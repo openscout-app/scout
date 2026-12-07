@@ -118,6 +118,8 @@ export interface ScoutMcpAppFlightSummary {
   targetAgentId?: string | null;
   sessionId?: string | null;
   harness?: string | null;
+  project?: string | null;
+  title?: string | null;
   state: string;
   summary?: string | null;
   output?: string | null;
@@ -978,6 +980,12 @@ export function registerScoutMcpApps(
       ]);
       const flights = rawFlights.map((f) => {
         const lc = deriveFlightLifecycle(f);
+        const rawSummary = f.summary ?? undefined;
+        const rawOutput = f.output ?? undefined;
+        const cleanSummary =
+          rawSummary && !/^[\w .-]+ replied\.?$/i.test(rawSummary.trim())
+            ? rawSummary
+            : rawOutput ?? rawSummary;
         return {
           id: f.id,
           invocationId: f.invocationId ?? undefined,
@@ -986,15 +994,20 @@ export function registerScoutMcpApps(
           phase: lc.phase,
           terminal: lc.terminal,
           canCancel: lc.canCancel,
-          host: lc.host ?? undefined,
-          harness: lc.harness ?? undefined,
+          host: f.hostName ?? lc.host ?? undefined,
+          harness: f.harness ?? lc.harness ?? undefined,
+          project: f.project ?? undefined,
+          title: f.title ?? undefined,
+          prompt: truncatePrompt(f.prompt) ?? undefined,
           durationMs: lc.durationMs ?? undefined,
           targetAgentId: f.targetAgentId ?? undefined,
-          summary: f.summary ?? f.output ?? undefined,
+          summary: cleanSummary,
+          output: rawOutput,
           error: f.error ?? undefined,
           startedAt: f.startedAt ?? undefined,
           completedAt: f.completedAt ?? undefined,
           followUrl: f.followUrl ?? undefined,
+          workUrl: f.workUrl ?? undefined,
           files: extractSafeFilePaths([f.summary, f.output].filter(Boolean).join("\n")),
         };
       });

@@ -3821,23 +3821,65 @@ export function createScoutMcpServer(options: {
       const brokerUrl = deps.resolveBrokerUrl();
       const broker = await loadScoutBrokerContext(brokerUrl).catch(() => null);
       const flightsMap = broker?.snapshot?.flights ?? {};
-      return Object.values(flightsMap)
+      const agentsMap = (broker?.snapshot?.agents ?? {}) as unknown as Record<string, Record<string, unknown>>;
+      const endpointsList = Object.values((broker?.snapshot?.endpoints ?? {}) as unknown as Record<string, Record<string, unknown>>);
+      const snapAny = (broker?.snapshot ?? {}) as Record<string, unknown>;
+      const invocationsMap = (snapAny.invocations ?? {}) as Record<string, Record<string, unknown>>;
+      const workItemsMap = (snapAny.workItems ?? snapAny.work ?? {}) as Record<string, Record<string, unknown>>;
+
+      const sorted = Object.values(flightsMap)
         .sort((a, b) => (b.completedAt ?? b.startedAt ?? 0) - (a.completedAt ?? a.startedAt ?? 0))
-        .slice(0, limit)
-        .map((flight) => {
+        .slice(0, limit);
+
+      return Promise.all(
+        sorted.map(async (flight) => {
+          const meta = (flight.metadata ?? {}) as Record<string, unknown>;
+          const workId = typeof meta.workId === "string" ? meta.workId : null;
+          const inv = flight.invocationId ? invocationsMap[flight.invocationId] : undefined;
+          const workItem = workId ? workItemsMap[workId] : undefined;
+          let prompt: string | null =
+            typeof inv?.task === "string" && inv.task.trim()
+              ? inv.task.trim()
+              : (typeof meta.prompt === "string" && meta.prompt.trim() ? meta.prompt.trim() : null);
+          if (!prompt && flight.invocationId) {
+            const ctx = await readAppInvocationContext(brokerUrl, flight.invocationId).catch(() => ({ prompt: null, targetNodeId: null }));
+            prompt = ctx.prompt;
+          }
+          const agent = flight.targetAgentId ? agentsMap[flight.targetAgentId] : undefined;
+          const endpoint = endpointsList.find((e) => e.agentId === flight.targetAgentId);
+          const harness =
+            (typeof meta.harness === "string" && meta.harness) ||
+            (typeof endpoint?.harness === "string" && endpoint.harness) ||
+            (typeof agent?.harness === "string" && agent.harness) ||
+            (typeof (inv?.metadata as Record<string, unknown> | undefined)?.harness === "string"
+              ? String((inv?.metadata as Record<string, unknown>).harness)
+              : null);
+          const project =
+            (typeof meta.project === "string" && meta.project) ||
+            (typeof agent?.project === "string" && agent.project) ||
+            (typeof endpoint?.cwd === "string" && endpoint.cwd ? basename(endpoint.cwd) : null);
+          const workTitle =
+            (typeof workItem?.title === "string" && workItem.title.trim()) ||
+            (typeof meta.title === "string" && meta.title.trim()) ||
+            (prompt ? prompt.split("\n").map((l) => l.trim()).find(Boolean)?.slice(0, 120) ?? null : null);
           const follow = buildScoutFollowArtifacts({
             flight,
             flightId: flight.id,
             invocationId: flight.invocationId,
             targetAgentId: flight.targetAgentId,
             conversationId: null,
-            workItem: null,
+            workItem: workId ? { id: workId } as any : null,
           }, env);
           return {
             id: flight.id,
             invocationId: flight.invocationId,
+            workId,
             targetAgentId: flight.targetAgentId,
-            sessionId: flight.metadata?.sessionId ? String(flight.metadata.sessionId) : null,
+            sessionId: meta.sessionId ? String(meta.sessionId) : null,
+            harness,
+            project,
+            title: workTitle,
+            prompt,
             state: flight.state,
             summary: flight.summary ?? null,
             output: flight.output ?? null,
@@ -3845,8 +3887,10 @@ export function createScoutMcpServer(options: {
             startedAt: flight.startedAt ?? null,
             completedAt: flight.completedAt ?? null,
             followUrl: follow.followUrl ?? follow.links.follow ?? null,
+            workUrl: follow.links.work ?? null,
           };
-        });
+        }),
+      );
     },
     listShows: async (limit) => {
       type ShowsPayload = { shows?: Array<Record<string, unknown>>; items?: Array<Record<string, unknown>> };
