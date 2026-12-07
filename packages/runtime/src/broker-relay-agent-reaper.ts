@@ -1,6 +1,5 @@
-import type { AgentEndpoint, CollaborationRecord, FlightRecord } from "@openscout/protocol";
-
-import { isTerminalFlightState } from "./broker-local-invocation-helpers.js";
+import { activeFlightForAgent, endpointActivity, lastAgentFlightActivity, matchesReaperAgentId } from "./broker-cardless-session-reaper.js";
+import { planIdleWorkerSleeps, type IdleWorker } from "./broker-stdio-session-reaper.js";
 import type { RuntimeRegistrySnapshot } from "./registry.js";
 
 /**
@@ -21,7 +20,7 @@ import type { RuntimeRegistrySnapshot } from "./registry.js";
  * separate, eligibility-constrained problem.
  */
 
-export const DEFAULT_RELAY_AGENT_SESSION_IDLE_TTL_MS = 4 * 60 * 60 * 1_000;
+export const DEFAULT_RELAY_AGENT_SESSION_IDLE_TTL_MS = 30 * 60_000;
 
 export type RelayAgentTmuxSession = {
   name: string;
@@ -46,95 +45,12 @@ export type RelayAgentSessionExpiryCandidate = {
   idleMs: number;
 };
 
-/**
- * Broker-side records may carry either the bare registry agent id or its
- * instance-qualified form (`<agentId>.<workspace>.<node>`). Vetoes match both
- * spellings in both directions so a busy relay is never reaped because of an
- * id-qualification mismatch.
- */
-function matchesAgentId(candidate: string | undefined, agentId: string): boolean {
-  if (!candidate) return false;
-  return candidate === agentId
-    || candidate.startsWith(`${agentId}.`)
-    || agentId.startsWith(`${candidate}.`);
-}
-
-function activeFlightForAgent(flight: FlightRecord, agentId: string): boolean {
-  return matchesAgentId(flight.targetAgentId, agentId) && !isTerminalFlightState(flight.state);
-}
-
-function activeCollaborationForAgent(record: CollaborationRecord, agentId: string): boolean {
-  const addressed = matchesAgentId(record.ownerId, agentId) || matchesAgentId(record.nextMoveOwnerId, agentId);
-  if (!addressed) return false;
-  if (record.kind === "work_item") {
-    return record.state !== "done" && record.state !== "cancelled";
-  }
-  return record.state !== "closed" && record.state !== "declined";
-}
-
-function metadataTimestamp(endpoint: AgentEndpoint, key: string): number {
-  const raw = endpoint.metadata?.[key];
-  const value = typeof raw === "number" ? raw : Number(raw);
-  if (!Number.isFinite(value) || value <= 0) return 0;
-  // Some writers stamp epoch seconds (10 digits), others milliseconds.
-  return value >= 1e9 && value < 1e10 ? value * 1_000 : value;
-}
-
-function endpointStampedAt(endpoint: AgentEndpoint): number {
-  return Math.max(
-    metadataTimestamp(endpoint, "startedAt"),
-    metadataTimestamp(endpoint, "lastStartedAt"),
-    metadataTimestamp(endpoint, "lastResumedAt"),
-    metadataTimestamp(endpoint, "lastCompletedAt"),
-    metadataTimestamp(endpoint, "lastFailedAt"),
-  );
-}
-
-/**
- * Whether the session's current endpoint is mid-turn. Several endpoints can
- * name one tmux session (a launch placeholder, then the registry's own), and
- * a placeholder left "active" must not outvote the newer record that says
- * idle, or the session is never reaped.
- */
-function sessionEndpointActive(snapshot: RuntimeRegistrySnapshot, agentId: string, sessionName: string): boolean {
-  let latest: AgentEndpoint | null = null;
-  let latestAt = -1;
+function lastBrokerActivity(snapshot: RuntimeRegistrySnapshot, agentId: string, sessionName: string): number {
+  let latest = lastAgentFlightActivity(snapshot, agentId);
   for (const endpoint of Object.values(snapshot.endpoints)) {
-    if (!endpointMatchesSession(endpoint, agentId, sessionName)) continue;
-    const at = endpointStampedAt(endpoint);
-    if (at > latestAt || (at === latestAt && endpoint.state === "active")) {
-      latest = endpoint;
-      latestAt = at;
-    }
-  }
-  return latest?.state === "active";
-}
-
-function endpointMatchesSession(endpoint: AgentEndpoint, agentId: string, sessionName: string): boolean {
-  if (!matchesAgentId(endpoint.agentId, agentId)) return false;
-  const sessionId = endpoint.sessionId
-    ?? (typeof endpoint.metadata?.tmuxSession === "string" ? endpoint.metadata.tmuxSession : null);
-  return !sessionId || sessionId === sessionName;
-}
-
-function lastBrokerActivity(
-  snapshot: RuntimeRegistrySnapshot,
-  agentId: string,
-  sessionName: string,
-): number {
-  let latest = 0;
-  for (const endpoint of Object.values(snapshot.endpoints)) {
-    if (!endpointMatchesSession(endpoint, agentId, sessionName)) continue;
-    latest = Math.max(latest, endpointStampedAt(endpoint));
-  }
-  for (const flight of Object.values(snapshot.flights)) {
-    if (!matchesAgentId(flight.targetAgentId, agentId)) continue;
-    latest = Math.max(latest, flight.completedAt ?? flight.startedAt ?? 0);
-  }
-  for (const record of Object.values(snapshot.collaborationRecords)) {
-    if (matchesAgentId(record.ownerId, agentId) || matchesAgentId(record.nextMoveOwnerId, agentId)) {
-      latest = Math.max(latest, record.updatedAt);
-    }
+    if (endpoint.transport !== "tmux" || !matchesReaperAgentId(endpoint.agentId, agentId)) continue;
+    const name = endpoint.metadata?.tmuxSession ?? endpoint.sessionId;
+    if (!name || name === sessionName) latest = Math.max(latest, endpointActivity(endpoint));
   }
   return latest;
 }
@@ -145,9 +61,10 @@ export function idleRelayAgentSessionCandidates(input: {
   snapshot: RuntimeRegistrySnapshot;
   now?: number;
   idleTtlMs?: number;
+  ttlForSession?: (sessionName: string) => number;
 }): RelayAgentSessionExpiryCandidate[] {
   const now = input.now ?? Date.now();
-  const idleTtlMs = Math.max(60_000, input.idleTtlMs ?? DEFAULT_RELAY_AGENT_SESSION_IDLE_TTL_MS);
+  const defaultTtl = input.idleTtlMs ?? DEFAULT_RELAY_AGENT_SESSION_IDLE_TTL_MS;
   const candidates: RelayAgentSessionExpiryCandidate[] = [];
 
   for (const session of input.sessions) {
@@ -161,17 +78,7 @@ export function idleRelayAgentSessionCandidates(input: {
     // A human attached to the pane is using it, whatever the broker thinks.
     if (session.attached > 0) continue;
 
-    if (sessionEndpointActive(input.snapshot, agentId, session.name)) {
-      continue;
-    }
-    if (Object.values(input.snapshot.flights).some((flight) => activeFlightForAgent(flight, agentId))) {
-      continue;
-    }
-    if (Object.values(input.snapshot.collaborationRecords).some((record) =>
-      activeCollaborationForAgent(record, agentId),
-    )) {
-      continue;
-    }
+    if (Object.values(input.snapshot.flights).some((flight) => activeFlightForAgent(flight, agentId))) continue;
 
     // tmux's own activity clock is ground truth for the pane: a relay doing
     // broker-invisible work still produces terminal output. Broker-side
@@ -181,7 +88,7 @@ export function idleRelayAgentSessionCandidates(input: {
       session.createdAtMs ?? 0,
       lastBrokerActivity(input.snapshot, agentId, session.name),
     );
-    if (lastActivity <= 0 || lastActivity + idleTtlMs > now) {
+    if (lastActivity <= 0 || lastActivity + (input.ttlForSession?.(session.name) ?? defaultTtl) > now) {
       continue;
     }
 
@@ -196,6 +103,9 @@ export type RelayAgentSessionReaperOptions = {
   listTmuxSessions: () => Promise<RelayAgentTmuxSession[]>;
   listSessionOwners: () => Promise<RelayAgentSessionOwnership>;
   killSession: (sessionName: string) => Promise<void>;
+  listStdioWorkers?: () => Promise<IdleWorker[]>;
+  maxIdleWorkers?: number;
+  ttlForSession?: (sessionName: string) => number;
   reconcileLeases?: (input: {
     liveSessionNames: ReadonlySet<string>;
     owners: RelayAgentSessionOwnership;
@@ -207,7 +117,13 @@ export type RelayAgentSessionReaperOptions = {
 };
 
 export class RelayAgentSessionReaper {
+  private sweeping: Promise<number> | undefined;
+
   constructor(private readonly options: RelayAgentSessionReaperOptions) {}
+
+  sweep(reason: "startup" | "periodic" | "pressure"): Promise<number> {
+    return this.sweeping ??= this.runSweep(reason).finally(() => { this.sweeping = undefined; });
+  }
 
   /**
    * One pass: enumerate live tmux sessions, put expired relays to sleep, and
@@ -215,51 +131,53 @@ export class RelayAgentSessionReaper {
    * (previous-run orphans carry a stale tmux activity clock, so the same pass
    * reaps them) and on an interval.
    */
-  async sweep(reason: "startup" | "periodic"): Promise<number> {
+  private async runSweep(reason: "startup" | "periodic" | "pressure"): Promise<number> {
     const [sessions, owners] = await Promise.all([
-      this.options.listTmuxSessions(),
-      this.options.listSessionOwners(),
+      this.options.listTmuxSessions().catch(() => null),
+      this.options.listSessionOwners().catch(() => null),
     ]);
 
-    const initialCandidates = idleRelayAgentSessionCandidates({
-      sessions,
-      owners,
-      snapshot: this.options.snapshot(),
-      now: this.now(),
-      idleTtlMs: this.options.idleTtlMs,
-    });
+    const now = this.now();
+    const defaultTtl = this.options.idleTtlMs ?? DEFAULT_RELAY_AGENT_SESSION_IDLE_TTL_MS;
+    const workers = await this.options.listStdioWorkers?.() ?? [];
+    const reapedNames = new Set<string>();
+    for (const initial of idleRelayAgentSessionCandidates({
+      sessions: sessions ?? [], owners: owners ?? new Map(), snapshot: this.options.snapshot(), now, idleTtlMs: 0,
+    })) {
+      workers.push({
+        key: `tmux:${initial.session.name}`,
+        idleMs: initial.idleMs,
+        ttlMs: this.options.ttlForSession?.(initial.session.name) ?? defaultTtl,
+        sleep: async () => {
+          // Re-probe attached clients and never use stale ownership/activity
+          // evidence to kill a session after dispatch or operator activity.
+          const live = (await this.options.listTmuxSessions()).find((session) => session.name === initial.session.name);
+          if (!live || live.createdAtMs !== initial.session.createdAtMs || live.activityAtMs !== initial.session.activityAtMs) return false;
+          const current = idleRelayAgentSessionCandidates({
+            sessions: [live], owners: owners ?? new Map(), snapshot: this.options.snapshot(), now, idleTtlMs: 0,
+          })[0];
+          if (!current || current.idleMs < initial.idleMs) return false;
+          await this.options.killSession(live.name);
+          reapedNames.add(live.name);
+          return true;
+        },
+      });
+    }
 
     let reaped = 0;
-    const reapedNames = new Set<string>();
-    for (const initialCandidate of initialCandidates) {
-      // Re-evaluate against a fresh snapshot immediately before the kill so a
-      // just-dispatched flight wins the race against the reaper.
-      const candidate = idleRelayAgentSessionCandidates({
-        sessions: [initialCandidate.session],
-        owners,
-        snapshot: this.options.snapshot(),
-        now: this.now(),
-        idleTtlMs: this.options.idleTtlMs,
-      })[0];
-      if (!candidate) continue;
-
+    const cap = reason === "pressure" ? 0 : this.options.maxIdleWorkers ?? Infinity;
+    for (const worker of planIdleWorkerSleeps(workers, cap)) {
       try {
-        await this.options.killSession(candidate.session.name);
+        if (!await worker.sleep()) continue;
+        reaped++;
+        this.options.log?.(`[openscout-runtime] put idle worker ${worker.key} to sleep (idle ${Math.round(worker.idleMs / 60_000)}m, ${reason} sweep)`);
       } catch (error) {
-        this.options.warn?.(
-          `[openscout-runtime] failed to put relay agent ${candidate.agentId} to sleep (session ${candidate.session.name}): ${error instanceof Error ? error.message : error}`,
-        );
-        continue;
+        this.options.warn?.(`[openscout-runtime] failed to put idle worker ${worker.key} to sleep: ${error instanceof Error ? error.message : error}`);
       }
-      reaped += 1;
-      reapedNames.add(candidate.session.name);
-      this.options.log?.(
-        `[openscout-runtime] put idle relay agent ${candidate.agentId} to sleep (session ${candidate.session.name}, idle ${Math.round(candidate.idleMs / 60_000)}m, ${reason} sweep)`,
-      );
     }
 
     try {
-      this.options.reconcileLeases?.({
+      if (sessions && owners) this.options.reconcileLeases?.({
         liveSessionNames: new Set(
           sessions.map((session) => session.name).filter((name) => !reapedNames.has(name)),
         ),

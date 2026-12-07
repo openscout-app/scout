@@ -21,7 +21,7 @@
 // the entries this sweep removed. See docs/eng/isolation-cow-vs-worktrees.md
 // for the teardown blockers this narrow routine is built around.
 
-import type { AgentEndpoint } from "@openscout/protocol";
+import type { AgentEndpoint, CollaborationRecord } from "@openscout/protocol";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -35,7 +35,6 @@ import {
   withAgentWorkspaceRetirement,
 } from "./agent-workspace.js";
 import {
-  activeCollaborationForAgent,
   activeFlightForAgent,
   lastSessionActivity,
 } from "./broker-cardless-session-reaper.js";
@@ -154,6 +153,13 @@ function endpointsInWorktree(snapshot: RuntimeRegistrySnapshot, nodeId: string, 
  * and owes nothing can be released; the sweep stops its endpoint before it
  * removes the folder.
  */
+function collaborationHoldsWorktree(record: CollaborationRecord, agentId: string): boolean {
+  if (record.ownerId !== agentId && record.nextMoveOwnerId !== agentId) return false;
+  return record.kind === "work_item"
+    ? record.state !== "done" && record.state !== "cancelled"
+    : record.state !== "closed" && record.state !== "declined";
+}
+
 export async function scoutWorktreeUsage(
   snapshot: RuntimeRegistrySnapshot,
   worktreePath: string,
@@ -172,7 +178,10 @@ export async function scoutWorktreeUsage(
       usage.holds.push(`flight in progress for ${endpoint.agentId}`);
       continue;
     }
-    if (Object.values(snapshot.collaborationRecords).some((record) => activeCollaborationForAgent(record, endpoint.agentId))) {
+    const relatedWork = Object.values(snapshot.collaborationRecords)
+      .filter((record) => record.ownerId === endpoint.agentId || record.nextMoveOwnerId === endpoint.agentId);
+    for (const record of relatedWork) usage.lastActivityAt = Math.max(usage.lastActivityAt, record.updatedAt);
+    if (relatedWork.some((record) => collaborationHoldsWorktree(record, endpoint.agentId))) {
       usage.holds.push(`open work item for ${endpoint.agentId}`);
       continue;
     }

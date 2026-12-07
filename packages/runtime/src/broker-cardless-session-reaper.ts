@@ -1,66 +1,52 @@
-import type { AgentEndpoint, CollaborationRecord, FlightRecord } from "@openscout/protocol";
+import type { AgentEndpoint, FlightRecord } from "@openscout/protocol";
 
 import { isTerminalFlightState } from "./broker-local-invocation-helpers.js";
 import { isCardlessSessionEndpoint } from "./broker-cardless-session.js";
 import type { RuntimeRegistrySnapshot } from "./registry.js";
 
-export const DEFAULT_CARDLESS_SESSION_IDLE_TTL_MS = 24 * 60 * 60 * 1_000;
+export const DEFAULT_CARDLESS_SESSION_IDLE_TTL_MS = 15 * 60_000;
 
-function metadataTimestamp(endpoint: AgentEndpoint, key: string): number {
-  const raw = endpoint.metadata?.[key];
-  const value = typeof raw === "number" ? raw : Number(raw);
-  return Number.isFinite(value) && value > 0 ? value : 0;
+/** Relay flights can address either the bare id or its qualified instance id. */
+export function matchesReaperAgentId(candidate: string | undefined, agentId: string): boolean {
+  return Boolean(candidate && (candidate === agentId
+    || candidate.startsWith(`${agentId}.`) || agentId.startsWith(`${candidate}.`)));
 }
 
 export function activeFlightForAgent(flight: FlightRecord, agentId: string): boolean {
-  return flight.targetAgentId === agentId && !isTerminalFlightState(flight.state);
+  return matchesReaperAgentId(flight.targetAgentId, agentId) && !isTerminalFlightState(flight.state);
 }
 
-export function activeCollaborationForAgent(record: CollaborationRecord, agentId: string): boolean {
-  const addressed = record.ownerId === agentId || record.nextMoveOwnerId === agentId;
-  if (!addressed) return false;
-  if (record.kind === "work_item") {
-    return record.state !== "done" && record.state !== "cancelled";
-  }
-  return record.state !== "closed" && record.state !== "declined";
+export function endpointActivity(endpoint: AgentEndpoint): number {
+  return Math.max(0, ...["startedAt", "lastStartedAt", "lastResumedAt", "lastCompletedAt", "lastFailedAt"].map((key) => {
+    const value = Number(endpoint.metadata?.[key]);
+    if (!Number.isFinite(value) || value <= 0) return 0;
+    return value >= 1e9 && value < 1e10 ? value * 1_000 : value;
+  }));
 }
 
-export function lastSessionActivity(snapshot: RuntimeRegistrySnapshot, endpoint: AgentEndpoint): number {
-  let latest = Math.max(
-    metadataTimestamp(endpoint, "startedAt"),
-    metadataTimestamp(endpoint, "lastCompletedAt"),
-    metadataTimestamp(endpoint, "lastFailedAt"),
-  );
+export function lastAgentFlightActivity(snapshot: RuntimeRegistrySnapshot, agentId: string): number {
+  let latest = 0;
   for (const flight of Object.values(snapshot.flights)) {
-    if (flight.targetAgentId !== endpoint.agentId) continue;
-    latest = Math.max(latest, flight.completedAt ?? flight.startedAt ?? 0);
-  }
-  for (const record of Object.values(snapshot.collaborationRecords)) {
-    if (record.ownerId === endpoint.agentId || record.nextMoveOwnerId === endpoint.agentId) {
-      latest = Math.max(latest, record.updatedAt);
+    if (matchesReaperAgentId(flight.targetAgentId, agentId)) {
+      latest = Math.max(latest, flight.completedAt ?? flight.startedAt ?? 0);
     }
   }
   return latest;
 }
 
-export function idleCardlessSessionExpiryCandidates(
-  snapshot: RuntimeRegistrySnapshot,
-  input: { nodeId: string; now?: number; idleTtlMs?: number },
-): AgentEndpoint[] {
-  const now = input.now ?? Date.now();
-  const idleTtlMs = Math.max(60_000, input.idleTtlMs ?? DEFAULT_CARDLESS_SESSION_IDLE_TTL_MS);
-  return Object.values(snapshot.endpoints).filter((endpoint) => {
-    if (endpoint.nodeId !== input.nodeId || endpoint.state !== "idle") return false;
-    if (!isCardlessSessionEndpoint(endpoint)) return false;
-    if (Object.values(snapshot.flights).some((flight) => activeFlightForAgent(flight, endpoint.agentId))) {
-      return false;
-    }
-    if (Object.values(snapshot.collaborationRecords).some((record) =>
-      activeCollaborationForAgent(record, endpoint.agentId),
-    )) {
-      return false;
-    }
-    const lastActivity = lastSessionActivity(snapshot, endpoint);
-    return lastActivity > 0 && lastActivity + idleTtlMs <= now;
-  });
+export function lastSessionActivity(snapshot: RuntimeRegistrySnapshot, endpoint: AgentEndpoint): number {
+  return Math.max(endpointActivity(endpoint), lastAgentFlightActivity(snapshot, endpoint.agentId));
+}
+
+export function isOneOffReaperEndpoint(endpoint: AgentEndpoint): boolean {
+  return isCardlessSessionEndpoint(endpoint) || endpoint.metadata?.isolatedExecution === true;
+}
+
+/** A managed Claude pane can be recreated around the same provider session. */
+export function canResumeOneOffTmuxWorker(endpoint: AgentEndpoint): boolean {
+  return isOneOffReaperEndpoint(endpoint) && endpoint.transport === "tmux" && endpoint.harness === "claude"
+    && endpoint.metadata?.placement === "background" && endpoint.metadata.pendingExternalSession !== true
+    && typeof endpoint.metadata.externalSessionAdoptedAt !== "number"
+    && [endpoint.metadata.nativeSessionId, endpoint.metadata.externalSessionId]
+      .some((id) => typeof id === "string" && Boolean(id.trim()));
 }

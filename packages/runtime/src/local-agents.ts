@@ -1,3 +1,5 @@
+import { canResumeOneOffTmuxWorker } from "./broker-cardless-session-reaper.js";
+import { existingCodexNativeSession } from "@openscout/agent-sessions/local";
 import { isDirectLocalAgentTransport } from "./local-agent-transports.js";
 import { macHostLaunchAdmission, warmWorkerContinuation } from "./host-launch-admission.js";
 import { FailedRunError, failureCauseForError } from "./failed-run-error.js";
@@ -75,12 +77,13 @@ import { invokeKimiAcpAgent } from "./kimi-acp-invocation.js";
 import { invokeCursorAcpAgent } from "./cursor-acp-invocation.js";
 import { invokeOpencodeAcpAgent } from "./opencode-acp-invocation.js";
 import { invokeDevinAcpAgent } from "./devin-acp-invocation.js";
-import { invokeAntigravityAcpAgent, shutdownAcpAgentSession } from "./acp-agent-invocation.js";
+import { idleAcpWorker, invokeAntigravityAcpAgent, shutdownAcpAgentSession } from "./acp-agent-invocation.js";
 import { findHarnessEntry } from "./harness-catalog.js";
 
 import {
   answerClaudeStreamJsonQuestion,
   ensureClaudeStreamJsonAgentOnline,
+  existingClaudeNativeSession,
   getClaudeStreamJsonAgentSnapshot,
   invokeClaudeStreamJsonAgent,
   isClaudeStreamJsonAgentAlive,
@@ -109,6 +112,7 @@ import {
   ensurePiRpcAgentOnline,
   getPiRpcAgentSnapshot,
   invokePiRpcAgent,
+  idlePiRpcWorker,
   isPiRpcAgentAlive,
   parsePiRpcLaunchArgs,
   shutdownPiRpcAgent,
@@ -2281,6 +2285,45 @@ export function endpointStateAfterSuccessfulSessionWarmup(
   return state === "active" ? "active" : "idle";
 }
 
+/** Resolve only live process owners. Never attach or launch from the reaper. */
+export async function idleLocalStdioWorker(endpoint: AgentEndpoint) {
+  if (endpoint.transport.endsWith("_acp")) {
+    const nativeId = endpointMetadataString(endpoint, "externalSessionId");
+    const sleep = nativeId && await idleAcpWorker(endpoint.id, nativeId);
+    return sleep ? { key: `acp:${endpoint.id}`, sleep } : undefined;
+  }
+
+  const sessionId = endpointRuntimeInstanceId(endpoint);
+  if (endpoint.transport === "pi_rpc") {
+    const sleep = idlePiRpcWorker(sessionId);
+    return sleep ? { key: `pi:${sessionId}`, sleep } : undefined;
+  }
+  const agentNames = endpoint.metadata?.source === "relay-agent-registry" || endpoint.metadata?.source === "project-inferred"
+    ? [endpoint.agentId, endpointAgentName(endpoint)] : [endpointAgentName(endpoint)];
+  for (const agentName of new Set(agentNames)) {
+    if (endpoint.transport === "codex_app_server") {
+      const owner = existingCodexNativeSession(agentName, sessionId);
+      if (owner?.canParkIdle()) return {
+        key: `codex:${agentName}:${sessionId}`,
+        sleep: (current: () => boolean) => owner.parkIdle("OpenScout put an idle broker worker to sleep", current),
+      };
+    } else if (endpoint.transport === "claude_stream_json") {
+      const owner = existingClaudeNativeSession(agentName, sessionId);
+      const idle = owner?.observe();
+      if (idle?.state === "idle") return {
+        key: `claude:${agentName}:${sessionId}`,
+        sleep: async (current: () => boolean) => {
+          const latest = owner?.observe();
+          if (latest?.state !== "idle" || latest.token !== idle.token || !current()) return false;
+          await shutdownClaudeStreamJsonAgent({ ...buildClaudeEndpointSessionOptions(endpoint), agentName });
+          return true;
+        },
+      };
+    }
+  }
+  return undefined;
+}
+
 export async function shutdownLocalSessionEndpoint(endpoint: AgentEndpoint): Promise<void> {
   if (endpoint.transport === "tmux") {
     const sessionName = endpoint.sessionId
@@ -2694,6 +2737,7 @@ function buildCodexAgentSessionOptions(
     runtimeDirectory: relayAgentRuntimeDirectory(agentName),
     logsDirectory: relayAgentLogsDirectory(agentName),
     launchArgs: normalizeLaunchArgsForHarness("codex", record.launchArgs),
+    idleParkMs: 0,
     permissionProfile: permissionPosture.profile,
     approvalPolicy: permissionPosture.approvalPolicy,
     sandbox: permissionPosture.sandbox,
@@ -2916,6 +2960,7 @@ export function buildCodexEndpointSessionOptions(endpoint: AgentEndpoint): Codex
   logsDirectory: string;
   launchArgs: string[];
   crewRole?: string;
+  minimalBackgroundMcp?: boolean;
   threadId?: string;
   requireExistingThread?: boolean;
 } {
@@ -2949,6 +2994,8 @@ export function buildCodexEndpointSessionOptions(endpoint: AgentEndpoint): Codex
       } : {}),
     },
     launchArgs: attachedCodexEndpointLaunchArgs(endpoint),
+    idleParkMs: 0,
+    minimalBackgroundMcp: endpoint.metadata?.placement === "background",
     ...(crewRole ? { crewRole } : {}),
     ...(isScoutbot ? { profiledScoutMcp: scoutbotMcpConfig() } : {}),
     approvalPolicy: attachedCodexApprovalPolicy(endpoint),
@@ -4586,7 +4633,7 @@ export function exactClaudeNativeSessionForDelivery(endpoint: AgentEndpoint, inv
   }
   const stableSelectors = [endpoint.id, endpoint.sessionId, endpointMetadataString(endpoint, "tmuxSession")];
   if (target && !stableSelectors.includes(target)) return target;
-  if (endpoint.metadata?.flatDispatch !== true) return null;
+  if (endpoint.metadata?.flatDispatch !== true && !canResumeOneOffTmuxWorker(endpoint)) return null;
   if (!nativeId) throw new Error("Exact Claude continuation has no native session id; no task was sent.");
   return nativeId;
 }
@@ -4630,7 +4677,8 @@ export function flatSessionEndpointLaunchArgs(
   options: { claudeSessionExists?: (nativeSessionId: string) => boolean } = {},
 ): string[] {
   const args = normalizeLocalAgentLaunchArgs(endpoint.metadata?.launchArgs);
-  if (endpoint.transport !== "tmux" || endpoint.harness !== "claude" || endpoint.metadata?.flatDispatch !== true) return args;
+  if (endpoint.transport !== "tmux" || endpoint.harness !== "claude"
+    || (endpoint.metadata?.flatDispatch !== true && !canResumeOneOffTmuxWorker(endpoint))) return args;
   const nativeId = endpointMetadataString(endpoint, "nativeSessionId") ?? endpointMetadataString(endpoint, "externalSessionId");
   if (!nativeId) throw new Error("Exact Claude continuation has no native session id.");
   const forkSource = endpointMetadataString(endpoint, "forkedFromSessionId");
@@ -4858,13 +4906,13 @@ async function killAgentSession(sessionName: string): Promise<void> {
 }
 
 /**
- * Put a relay agent's tmux session to sleep. Identical to the internal kill
- * path (`scout down`, restarts): the registration stays; the wake path
- * recreates the session on the next dispatch. Exposed for the broker's
- * relay-agent reaper.
+ * Stop only the exact session observed by the reaper. Prefix matching could
+ * otherwise stop a different session if the observed session disappeared.
  */
 export async function sleepLocalAgentSession(sessionName: string): Promise<void> {
-  await killAgentSession(sessionName);
+  await execSystemFile("tmux", ["kill-session", "-t", `=${sessionName}`], { timeoutMs: 3_000 });
+  invalidateTmuxSessions({ reason: "local-agent.sleep-session" });
+  removeRelayAgentProcessLease(sessionName);
 }
 
 function isShellCommandAvailable(binary: string): boolean {
@@ -6398,7 +6446,8 @@ async function invokeFlatSessionInPlace(
   invocation: InvocationRequest,
   hooks: LocalAgentInvocationHooks,
 ): Promise<LocalAgentInvocationResult | null> {
-  const session = inPlaceSessionForEndpoint(endpoint);
+  const session = inPlaceSessionForEndpoint(canResumeOneOffTmuxWorker(endpoint) && !await isLocalAgentEndpointAliveAsync(endpoint)
+    ? { ...endpoint, metadata: { ...endpoint.metadata, flatDispatch: true } } : endpoint);
   if (!session) return null;
   const agentRuntimeId = endpoint.agentId;
   // An endpoint Scout already runs holds the session itself. A Claude session
@@ -6679,7 +6728,9 @@ export async function invokeLocalAgentEndpoint(
       : undefined);
 
   if (!existing && endpoint.transport === "codex_app_server") {
-    await ensureLocalSessionEndpointOnline(endpoint);
+    const launchEndpoint = crewRole && !endpoint.metadata?.crewRole
+      ? { ...endpoint, metadata: { ...endpoint.metadata, crewRole } } : endpoint;
+    await ensureLocalSessionEndpointOnline(launchEndpoint);
     const invoke = isSessionBackedEndpoint(endpoint)
       ? sendCodexAppServerAgentForBroker
       : invokeCodexAppServerAgentForBroker;
@@ -6909,7 +6960,8 @@ export async function invokeLocalAgentEndpoint(
   }
 
   const selectedRecord = recordForHarness(record, requestedHarness);
-  if (endpoint.metadata?.flatDispatch === true && endpoint.transport === "tmux" && endpoint.harness === "claude") {
+  if ((endpoint.metadata?.flatDispatch === true || canResumeOneOffTmuxWorker(endpoint))
+    && endpoint.transport === "tmux" && endpoint.harness === "claude") {
     selectedRecord.launchArgs = flatSessionEndpointLaunchArgs(endpoint);
     const profile = selectedRecord.harnessProfiles?.claude;
     if (profile) profile.launchArgs = selectedRecord.launchArgs;

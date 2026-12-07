@@ -396,6 +396,8 @@ function terminalTurnError(snapshot: SessionState | null, turnId: string): strin
 class PiRpcAgentSession {
   private adapter: Adapter | null = null;
   private readonly tracker = new StateTracker();
+  private pendingRuns = 0;
+
   private currentRun: Promise<unknown> = Promise.resolve();
   private lastError: Error | null = null;
 
@@ -476,8 +478,15 @@ class PiRpcAgentSession {
     return { sessionId: this.options.sessionId };
   }
 
+  get idle(): boolean {
+    // A directory alone does not instruct Pi to reopen the same session.
+    const launch = parsePiRpcLaunchArgs(this.options.launchArgs, { runtimeDirectory: this.options.runtimeDirectory });
+    return Boolean(launch.session) && this.alive && this.pendingRuns === 0 && this.snapshot?.session.status === "idle";
+  }
+
   async invoke(prompt: string, timeoutMs = DEFAULT_PI_RPC_TIMEOUT_MS): Promise<string> {
-    const run = this.currentRun.then(() => this.invokeNow(prompt, timeoutMs));
+    this.pendingRuns++;
+    const run = this.currentRun.then(() => this.invokeNow(prompt, timeoutMs)).finally(() => { this.pendingRuns--; });
     this.currentRun = run.catch(() => undefined);
     return run;
   }
@@ -611,6 +620,18 @@ export function getPiRpcAgentSnapshot(options: Pick<PiRpcSessionRequestOptions, 
 
 export function isPiRpcAgentAlive(options: Pick<PiRpcSessionRequestOptions, "sessionId">): boolean {
   return sessions.get(sessionKey(options))?.alive ?? false;
+}
+
+export function idlePiRpcWorker(sessionId: string) {
+  const key = sessionKey({ sessionId });
+  const session = sessions.get(key);
+  if (!session?.idle) return undefined;
+  return async (stillCurrent: () => boolean) => {
+    if (sessions.get(key) !== session || !session.idle || !stillCurrent()) return false;
+    sessions.delete(key);
+    await session.shutdown();
+    return true;
+  };
 }
 
 export async function shutdownPiRpcAgent(options: Pick<PiRpcSessionRequestOptions, "sessionId">): Promise<void> {

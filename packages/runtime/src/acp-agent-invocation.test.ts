@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   acpTurnCeilingMs,
   hasLiveAcpWorker,
+  idleAcpWorker,
   invokeAcpAgent,
   shutdownAcpAgentSession,
   shutdownAllAcpAgentSessions,
@@ -156,11 +157,11 @@ for await (const line of rl) {
     expect(log.match(/session\/prompt:/g)).toHaveLength(2);
     expect(log).not.toContain("session/load:");
 
-    await shutdownAcpAgentSession({
-      adapterType: "cursor-acp",
-      sessionId: common.sessionId,
-      poolKey: common.poolKey,
-    });
+    const sleep = await idleAcpWorker(common.poolKey, first.sessionId);
+    expect(sleep).toBeDefined();
+    expect(await sleep!(() => false)).toBe(false);
+    expect(await sleep!(() => true)).toBe(true);
+    expect(await hasLiveAcpWorker(common.poolKey)).toBe(false);
     const resumed = await invokeAcpAgent({ ...common, resumeSessionId: first.sessionId });
     expect(resumed.sessionId).toBe("provider-session-42");
 
