@@ -1,7 +1,8 @@
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { canonicalRequest } from "./broker-request-receipts.js";
+import { evaluatePrincipalAccess, parsePrincipalPolicy, parsePrincipalSelector, principalMatches, type PrincipalAccessTarget, type PrincipalPolicy, type ScoutPrincipal } from "@openscout/protocol";
 import type { HubChange, HubNotificationPrefs, HubProposal } from "@openscout/protocol";
 
 export function hubObject(value: unknown): Record<string, unknown> {
@@ -38,6 +39,10 @@ export function notificationPatch(input: unknown): Partial<HubNotificationPrefs>
 
 export function hubChange(value: unknown): HubChange {
   const { kind, harness, patch, list, rule, replace, keyId, enrollmentId, tier } = hubObject(value);
+  if (kind === "principal-policy") {
+    const { kind: _, ...policy } = hubObject(value);
+    return principalPolicyChange(policy);
+  }
   if (kind === "notifications") return { kind, patch: notificationPatch(patch) };
   if (kind === "hook-repair" && (harness === "claude" || harness === "antigravity")) return { kind, harness };
   if (kind === "access-rule" && (list === "allow" || list === "ask" || list === "deny")
@@ -50,17 +55,60 @@ export function hubChange(value: unknown): HubChange {
   throw new Error("Invalid Hub change");
 }
 
-type State = { prefs: HubNotificationPrefs; proposals: HubProposal[] };
+type State = { prefs: HubNotificationPrefs; proposals: HubProposal[]; principalPolicies: PrincipalPolicy[] };
+type PolicyChange = Extract<HubChange, { kind: "principal-policy" }>;
+export function principalPolicyChange(input: unknown): PolicyChange {
+  const policy = hubObject(input);
+  if (policy.rules === null) {
+    const { selector } = parsePrincipalPolicy({ ...policy, rules: [] });
+    return { kind: "principal-policy", selector, rules: null };
+  }
+  return { kind: "principal-policy", ...parsePrincipalPolicy(policy) };
+}
+const selectorKey = (selector: PrincipalPolicy["selector"]) => JSON.stringify(parsePrincipalSelector(selector));
+
+/** Pure change preview; null removes management, [] means deny all. */
+export function principalPolicyPreview(policies: PrincipalPolicy[], change: PolicyChange) {
+  const before = policies.find(p => selectorKey(p.selector) === selectorKey(change.selector)) ?? null;
+  const after = change.rules === null ? null : { selector: change.selector, rules: change.rules };
+  return { before, after };
+}
+export function applyPrincipalPolicy(policies: PrincipalPolicy[], change: PolicyChange): PrincipalPolicy[] {
+  const { before, after } = principalPolicyPreview(policies, change);
+  const next = policies.filter(p => p !== before);
+  if (after) next.push(after);
+  if (next.length > 256) throw new Error("Principal policy limit exceeded");
+  return next;
+}
 
 export class OperatorHubStore {
   constructor(private readonly path: string) {}
 
+  // The runtime is the only writer and atomically renames on change. Never
+  // turn a read/parse error into an empty policy. Observe replacements on disk.
+  private cache?: { stamp: string; policies: PrincipalPolicy[] };
+  policies(): PrincipalPolicy[] {
+    const stat = statSync(this.path, { throwIfNoEntry: false, bigint: true });
+    const stamp = stat ? [stat.ino, stat.ctimeNs, stat.size].join(":") : "absent";
+    if (this.cache?.stamp !== stamp) this.cache = { stamp, policies: this.read().principalPolicies };
+    return this.cache.policies;
+  }
+  managed(principal: ScoutPrincipal): boolean {
+    return this.policies().some(policy => principalMatches(policy.selector, principal));
+  }
+  permits(principal: ScoutPrincipal, target: PrincipalAccessTarget): boolean {
+    return evaluatePrincipalAccess(this.policies(), principal, target) !== "deny";
+  }
   read(): State {
     try {
-      return JSON.parse(readFileSync(this.path, "utf8")) as State;
+      const state = JSON.parse(readFileSync(this.path, "utf8"));
+      if (!state?.prefs || !Array.isArray(state.proposals)) throw new Error("Invalid Hub state");
+      const raw = Object.hasOwn(state, "principalPolicies") ? state.principalPolicies : [];
+      if (!Array.isArray(raw) || raw.length > 256) throw new Error("Invalid principal policies");
+      return { ...state, principalPolicies: raw.map(parsePrincipalPolicy) };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      return { prefs: { quietHours: null, pushLevel: "mentions", mutedChannels: [], mutedDevices: [], desktopBanners: true }, proposals: [] };
+      return { prefs: { quietHours: null, pushLevel: "mentions", mutedChannels: [], mutedDevices: [], desktopBanners: true }, proposals: [], principalPolicies: [] };
     }
   }
 
@@ -75,7 +123,7 @@ export class OperatorHubStore {
     }
   }
 
-  proposalId(change: HubChange, rationale: string, requestId: string): string {
-    return createHash("sha256").update(canonicalRequest([change, rationale, requestId])).digest("hex");
+  proposalId(change: HubChange, rationale: string, requestId: string, proposedBy?: ScoutPrincipal): string {
+    return createHash("sha256").update(canonicalRequest(change.kind === "principal-policy" ? [change, rationale, requestId, proposedBy ?? null] : [change, rationale, requestId])).digest("hex");
   }
 }

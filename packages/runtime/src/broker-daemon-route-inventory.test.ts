@@ -276,6 +276,7 @@ const expectedRouteInventory = [
   "POST /v1/host-agent/computer/wm/undo",
   "POST /v1/host-agent/terminals/focus",
   "POST /v1/hosts/web-request",
+  "POST /v1/hub/access/evaluate",
   "POST /v1/hub/proposals",
   "POST /v1/hub/proposals/:id/approve",
   "POST /v1/hub/proposals/:id/decline",

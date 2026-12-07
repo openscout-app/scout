@@ -172,6 +172,8 @@ import {
 import {
   type CodexApprovalPolicy,
   type CodexSandboxMode,
+  isolatedCodexPermissionMetadata,
+  assertLocalPlacement,
   compileCodexPermissionProfile,
   parseScoutPermissionProfile,
 } from "./permission-policy.js";
@@ -2046,7 +2048,7 @@ export async function getLocalAgentSessionSnapshot(agentId: string): Promise<Ses
   }
 
   if (record.transport === "codex_app_server") {
-    return getCodexAppServerAgentSnapshot(buildCodexAgentSessionOptions(agentId, record));
+    return getCodexAppServerAgentSnapshot(codexAgentLocation(agentId, record));
   }
 
   if (record.transport === "claude_stream_json") {
@@ -2071,12 +2073,12 @@ export async function connectCodexDeckThread(
 
 export async function isCodexDeckThreadConnected(agentId: string): Promise<boolean> {
   const record = await requireCodexDeckRecord(agentId);
-  return isCodexAppServerAgentAlive(buildCodexAgentSessionOptions(agentId, record));
+  return isCodexAppServerAgentAlive(codexAgentLocation(agentId, record));
 }
 
 export async function getCodexDeckThreadSnapshot(agentId: string): Promise<SessionState | null> {
   const record = await requireCodexDeckRecord(agentId);
-  return getCodexAppServerAgentSnapshot(buildCodexAgentSessionOptions(agentId, record));
+  return getCodexAppServerAgentSnapshot(codexAgentLocation(agentId, record));
 }
 
 export async function startCodexDeckTurn(
@@ -2125,7 +2127,7 @@ export async function interruptCodexDeckTurn(
   agentId: string,
 ): Promise<{ accepted: true; agentId: string; threadId: string | null; mode: "interrupt" }> {
   const record = await requireCodexDeckRecord(agentId);
-  const options = buildCodexAgentSessionOptions(agentId, record);
+  const options = codexAgentLocation(agentId, record);
   const snapshot = await getCodexAppServerAgentSnapshot(options);
   if (!activeCodexDeckTurnId(snapshot)) {
     throw new Error(`Codex agent ${agentId} has no active turn to interrupt.`);
@@ -2242,6 +2244,7 @@ export async function ensureLocalSessionEndpointOnline(endpoint: AgentEndpoint):
   externalSessionId?: string | null;
   metadata?: Record<string, unknown>;
 }> {
+  assertLocalPlacement(endpoint.metadata?.permissionProfile);
   if (endpoint.transport === "codex_app_server") {
     const result = await ensureCodexAppServerAgentOnline(buildCodexEndpointSessionOptions(endpoint));
     // thread/start returns an in-memory id before Codex creates its rollout.
@@ -2710,6 +2713,20 @@ export async function retireLocalAgent(agentId: string): Promise<ScoutLocalAgent
   };
 }
 
+// Observation, interrupt and shutdown do not compile or grant a launch posture.
+function codexAgentLocation(agentName: string, record: LocalAgentRecord, systemPrompt?: string) {
+  return {
+    agentName,
+    sessionId: record.tmuxSession,
+    cwd: record.cwd,
+    systemPrompt: systemPrompt ?? buildLocalAgentSystemPrompt(agentName, record.project, record.cwd, { transport: "codex_app_server" }),
+    runtimeDirectory: relayAgentRuntimeDirectory(agentName),
+    logsDirectory: relayAgentLogsDirectory(agentName),
+    launchArgs: normalizeLaunchArgsForHarness("codex", record.launchArgs),
+    idleParkMs: 0,
+  };
+}
+
 function buildCodexAgentSessionOptions(
   agentName: string,
   record: LocalAgentRecord,
@@ -2730,14 +2747,7 @@ function buildCodexAgentSessionOptions(
 } {
   const permissionPosture = compileCodexPermissionProfile(record.permissionProfile);
   return withScoutReplyContextEnvironment({
-    agentName,
-    sessionId: record.tmuxSession,
-    cwd: record.cwd,
-    systemPrompt: systemPrompt ?? buildLocalAgentSystemPrompt(agentName, record.project, record.cwd, { transport: "codex_app_server" }),
-    runtimeDirectory: relayAgentRuntimeDirectory(agentName),
-    logsDirectory: relayAgentLogsDirectory(agentName),
-    launchArgs: normalizeLaunchArgsForHarness("codex", record.launchArgs),
-    idleParkMs: 0,
+    ...codexAgentLocation(agentName, record, systemPrompt),
     permissionProfile: permissionPosture.profile,
     approvalPolicy: permissionPosture.approvalPolicy,
     sandbox: permissionPosture.sandbox,
@@ -3135,7 +3145,7 @@ function buildPiEndpointSessionOptions(endpoint: AgentEndpoint): {
 function isLocalAgentRecordOnline(agentName: string, record: LocalAgentRecord): boolean {
   const normalizedRecord = normalizeLocalAgentRecord(agentName, record);
   if (normalizedRecord.transport === "codex_app_server") {
-    return isCodexAppServerAgentAlive(buildCodexAgentSessionOptions(agentName, normalizedRecord));
+    return isCodexAppServerAgentAlive(codexAgentLocation(agentName, normalizedRecord));
   }
 
   if (normalizedRecord.transport === "claude_stream_json") {
@@ -4984,6 +4994,7 @@ export function areHarnessBinariesAvailable(record: Pick<LocalAgentRecord, "harn
 
 async function ensureLocalAgentOnline(agentName: string, record: LocalAgentRecord): Promise<LocalAgentRecord> {
   const normalizedRecord = normalizeLocalAgentRecord(agentName, record);
+  assertLocalPlacement(normalizedRecord.permissionProfile);
   const flightKey = localAgentOnlineFlightKey(agentName, normalizedRecord);
   const existingFlight = localAgentOnlineFlights.get(flightKey);
   if (existingFlight) {
@@ -5306,6 +5317,7 @@ export async function restartLocalAgent(
   }
 
   const normalizedRecord = normalizeLocalAgentRecord(agentId, record);
+  assertLocalPlacement(normalizedRecord.permissionProfile);
   const sessionsToStop = new Set<string>([
     normalizedRecord.tmuxSession,
     ...(options.previousSessionId?.trim() ? [options.previousSessionId.trim()] : []),
@@ -5314,7 +5326,7 @@ export async function restartLocalAgent(
   if (normalizedRecord.transport === "codex_app_server") {
     for (const sessionName of sessionsToStop) {
       await shutdownCodexAppServerAgent({
-        ...buildCodexAgentSessionOptions(agentId, normalizedRecord),
+        ...codexAgentLocation(agentId, normalizedRecord),
         sessionId: sessionName,
       }, {
         // Resume stored thread on bring-up; resetThread mints a new Codex rollout per agent.
@@ -5554,6 +5566,7 @@ export async function startLocalAgent(input: StartLocalAgentInput): Promise<Scou
   const effectiveCwd = input.cwdOverride ? normalizeProjectPath(input.cwdOverride) : undefined;
   const shouldEnsureOnline = input.ensureOnline !== false;
   const requestedPermissionProfile = parseScoutPermissionProfile(input.permissionProfile);
+  if (shouldEnsureOnline) assertLocalPlacement(requestedPermissionProfile);
   const cardLifecycle = normalizeLocalAgentCardLifecycle(input.card);
   const requestedDefinitionId = input.agentName?.trim()
     ? assertScoutAgentNameForWrite(input.agentName.trim())
@@ -5872,7 +5885,7 @@ export async function stopLocalAgent(agentId: string): Promise<ScoutLocalAgentSt
   if (normalizedRecord.transport === "codex_app_server") {
     for (const sessionName of sessionsToStop) {
       await shutdownCodexAppServerAgent({
-        ...buildCodexAgentSessionOptions(agentId, normalizedRecord),
+        ...codexAgentLocation(agentId, normalizedRecord),
         sessionId: sessionName,
       }, {
         resetThread: true,
@@ -6035,9 +6048,10 @@ function buildLocalAgentBinding(
     normalizeLocalAgentHarness(normalizedRecord.harness),
     normalizedRecord.launchArgs,
   );
-  const codexPermissionPosture = normalizeLocalAgentHarness(normalizedRecord.harness) === "codex"
-    ? compileCodexPermissionProfile(normalizedRecord.permissionProfile)
-    : null;
+  // A stored card is still inspectable when its required placement is unavailable.
+  const permissionMetadata = normalizedRecord.permissionProfile === "external_sandbox"
+    ? { permissionProfile: "external_sandbox", permissionEnforcement: "unsupported" }
+    : isolatedCodexPermissionMetadata(normalizeLocalAgentHarness(normalizedRecord.harness), null, normalizedRecord.permissionProfile ?? "trusted_local");
   const cardLifecycle = normalizeLocalAgentCardLifecycle(normalizedRecord.card);
   const definitionId = normalizedRecord.definitionId ?? agentId;
   const displayName = titleCaseLocalAgentName(definitionId);
@@ -6096,12 +6110,7 @@ function buildLocalAgentBinding(
         ...(configuredModel ? { model: configuredModel } : {}),
         ...(configuredProvider ? { provider: configuredProvider } : {}),
         ...(cardLifecycle ? { cardLifecycle } : {}),
-        ...(codexPermissionPosture ? {
-          permissionProfile: codexPermissionPosture.profile,
-          approvalPolicy: codexPermissionPosture.approvalPolicy,
-          sandbox: codexPermissionPosture.sandbox,
-          permissionEnforcement: codexPermissionPosture.enforcement,
-        } : {}),
+        ...permissionMetadata,
       },
     },
     agent: {
@@ -6139,12 +6148,7 @@ function buildLocalAgentBinding(
         ...(configuredModel ? { model: configuredModel } : {}),
         ...(configuredProvider ? { provider: configuredProvider } : {}),
         ...(cardLifecycle ? { cardLifecycle } : {}),
-        ...(codexPermissionPosture ? {
-          permissionProfile: codexPermissionPosture.profile,
-          approvalPolicy: codexPermissionPosture.approvalPolicy,
-          sandbox: codexPermissionPosture.sandbox,
-          permissionEnforcement: codexPermissionPosture.enforcement,
-        } : {}),
+        ...permissionMetadata,
       },
       agentClass: "general",
       capabilities: normalizeLocalAgentCapabilities(normalizedRecord.capabilities),
@@ -6185,12 +6189,7 @@ function buildLocalAgentBinding(
         ...(configuredModel ? { model: configuredModel } : {}),
         ...(configuredProvider ? { provider: configuredProvider } : {}),
         ...(cardLifecycle ? { cardLifecycle } : {}),
-        ...(codexPermissionPosture ? {
-          permissionProfile: codexPermissionPosture.profile,
-          approvalPolicy: codexPermissionPosture.approvalPolicy,
-          sandbox: codexPermissionPosture.sandbox,
-          permissionEnforcement: codexPermissionPosture.enforcement,
-        } : {}),
+        ...permissionMetadata,
         ...(externalSessionId ? { externalSessionId } : {}),
         ...(externalSessionId && normalizedRecord.transport === "codex_app_server" ? { threadId: externalSessionId } : {}),
       },
@@ -6694,6 +6693,7 @@ export async function invokeLocalAgentEndpoint(
   invocation: InvocationRequest,
   hooks: LocalAgentInvocationHooks = {},
 ): Promise<LocalAgentInvocationResult> {
+  assertLocalPlacement(invocation.execution?.permissionProfile, endpoint.metadata?.permissionProfile);
   // A session that is open where the operator works takes the ask there.
   // Resuming it here would run a second copy beside the one they are using.
   const inPlace = await invokeFlatSessionInPlace(endpoint, invocation, hooks);

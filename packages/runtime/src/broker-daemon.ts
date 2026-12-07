@@ -1,10 +1,11 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
 import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./instance-checkout-bootstrap.js";
+import { brokerPrincipalAccess } from "./broker-principal-access.js";
 import { createLoopbackAuthority } from "./loopback-proof.js";
 import { eventsKeyFile, publishLoopbackKey } from "./loopback-key-file.js";
 import { OperatorHubStore } from "./operator-hub.js";
 import { closeOwnedStdioProcessGroups } from "@openscout/agent-sessions/local";
-import { createTurnCredentialIssuer, installTurnCredentialIssuer, verifyTurnCredential } from "./turn-credentials.js";
+import { darwinSleepClocks, LiveTurnWindow, createTurnCredentialIssuer, installTurnCredentialIssuer, verifyTurnCredential } from "./turn-credentials.js";
 import { withMeshPeerKeyIds } from "./broker-attribution.js";
 import { BrokerWorkRetryService } from "./broker-work-retry.js";
 import { BrokerVercelBoardService } from "./vercel-board/service.js";
@@ -778,15 +779,21 @@ const nodeIdentityFingerprint = nodeFingerprint(nodeIdentity.publicKey);
 const brokerBootedAt = Date.now();
 // Each agent turn dispatched for an ask carries a credential signed by this
 // node key, so an action can name its turn and nothing else can claim it.
+const liveTurnWindow = new LiveTurnWindow(darwinSleepClocks());
 installTurnCredentialIssuer(createTurnCredentialIssuer({
+  liveWindow: liveTurnWindow,
   identity: nodeIdentity,
   nodeId: () => nodeId,
   flightForInvocation: (invocationId) => runtime.flightForInvocation(invocationId),
 }));
 const verifyTurnCredentialHere = (credential: unknown) => verifyTurnCredential(credential, {
+  liveWindow: liveTurnWindow,
   publicKey: nodeIdentity.publicKey,
   nodeId,
-  flight: (flightId) => runtime.routingSnapshot().flights[flightId],
+  flight: (flightId) => {
+    const flight = runtime.routingSnapshot().flights[flightId];
+    return flight && runtime.flightForInvocation(flight.invocationId)?.id === flightId ? flight : undefined;
+  },
 });
 const trustedPeerStore = sharedControlPlaneStore;
 // Guest grants (docs/proposals/scout-tailscale.md) share the control-plane
@@ -810,6 +817,7 @@ const localIngressSockets = new WeakMap<object, LocalListenerKind>();
 const tailscaleListenerGuard = createTailscaleListenerGuard({ port, socketPath: brokerSocketPath });
 const eventsAuthority = process.env.OPENSCOUT_MCP_EVENTS === "1" && sharedControlPlaneStore ? createLoopbackAuthority("mcp-events") : undefined;
 const meshIngressGate = createMeshIngressGate({
+  verifyTurnCredential: verifyTurnCredentialHere,
   eventsAuthority,
   guardedLocalListener: (socket) => {
     if (localAdminKey) return false; // Explicit protected mode keeps its own policy/errors.
@@ -960,12 +968,13 @@ const jetStreamService = !localAdminKey && jetStreamConfig?.enabled
       error: (message, detail) => (detail === undefined ? console.error(message) : console.error(message, detail)),
     })
   : null;
+const operatorHub = new OperatorHubStore(join(supportDirectory, "operator-hub.json"));
 const mcpEvents = process.env.OPENSCOUT_MCP_EVENTS === "1" && sharedControlPlaneStore
   ? new BrokerMcpEvents(sharedControlPlaneStore.routeAliasDatabase, {
       flight: (id) => runtime.flight(id),
       work: (id) => runtime.collaborationRecord(id),
       channel: (id) => runtime.conversation(id),
-    })
+    }, { permits: (principal, target) => operatorHub.permits(principal, { ...target, host: nodeId }) })
   : undefined;
 const durableStore = new BrokerDurableStore({
   memoryMaintenance,
@@ -4843,7 +4852,7 @@ const routeRequest = createBrokerHttpRouter({
   toolOutput: ({ harness, sessionId, cwd, toolName, output }) => ({
     suspicious: permissionSignals.observeOutput(`native:${harness}:${sessionId}`, cwd, output, toolName ? `${toolName} output` : "tool output"),
   }),
-  operatorHub: new OperatorHubStore(join(supportDirectory, "operator-hub.json")),
+  operatorHub,
 
   harnessHooks: new HarnessHooks({
     scoutInvocation: resolveRuntimeScoutCliInvocation,
@@ -5129,6 +5138,8 @@ function handleBrokerUpgrade(
     if (!meshIngressGate.gateUpgrade(request, socket)) {
       return;
     }
+    try { brokerPrincipalAccess(request, "/trpc", operatorHub); }
+    catch { socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"); return; }
     trpcWss.handleUpgrade(request, socket, head, (ws) => {
       trpcWss.emit("connection", ws, request);
     });

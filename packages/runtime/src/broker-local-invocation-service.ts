@@ -1,3 +1,4 @@
+import { assertLocalPlacement } from "./permission-policy.js";
 import { admitAgentWorkspaceDispatch } from "./agent-workspace.js";
 import { hasLiveAcpWorker } from "./acp-agent-invocation.js";
 import { warmWorkerContinuation, HostLaunchDeferred, type HostLaunchAdmission } from "./host-launch-admission.js";
@@ -362,6 +363,7 @@ export class BrokerLocalInvocationService {
       return admitted;
     };
     try {
+      assertLocalPlacement(invocation.execution?.permissionProfile, actor?.metadata?.permissionProfile, previousEndpoint?.metadata?.permissionProfile);
       endpoint = await this.options.endpointResolver.resolveLocalEndpointForInvocation(invocation, admit);
     } catch (error) {
       await this.handlePreparationError(invocation, target, error);
@@ -511,6 +513,7 @@ export class BrokerLocalInvocationService {
         if (targetSessionId && !endpointMatchesTargetSession(endpoint, targetSessionId)) {
           throw new Error(`Session ${targetSessionId} no longer belongs to endpoint ${endpoint.id}.`);
         }
+        assertLocalPlacement(invocation.execution?.permissionProfile, actor.metadata?.permissionProfile, endpoint.metadata?.permissionProfile);
         endpoint = await this.options.endpointResolver.prepareLocalEndpointForInvocation(endpoint);
       }
     } catch (error) {

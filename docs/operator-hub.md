@@ -37,3 +37,66 @@ through as operator proof. Existing non-Hub administrative routes are unchanged.
 If the runtime stops during an approval, it does not replay the action.
 Inspect an `applying` proposal and the affected subsystem before submitting
 a replacement.
+
+### Principal access policies
+
+A `principal-policy` proposal replaces the rules for one selector. A selector
+is a ScoutPrincipal kind plus literal identity fields, not a claimed actor
+name. For example, the following change allows one agent's verified turns to
+reply to one flight on one broker:
+
+```json
+{
+  "kind": "principal-policy",
+  "selector": { "kind": "turn", "agentId": "worker" },
+  "rules": [
+    { "effect": "allow", "actions": ["message"], "hosts": ["node-a"], "resourceIds": ["flight-a"] }
+  ]
+}
+```
+
+Submit it using the normal proposal envelope. Only the verified local operator
+can approve or decline. Approval updates the active rules and the card in one
+atomic write; approving a stale preview returns 409. An empty rule list denies
+everything for that selector. Set `rules: null` to propose removing the cap.
+Verified local operator access to the Hub itself remains available for recovery.
+
+`POST /v1/hub/access/evaluate` takes a complete hypothetical `principal`, a
+`target` (action and optional host, domain, repo, resourceId), and optionally
+one proposed `policy` (selector and rules). It returns `allow`, `deny`, or
+`unmanaged` without writing a card or applying a rule. Unmanaged means
+existing authorization decides, **not** that the caller has permission.
+A rule must match all its dimensions. A deny overrides an allow, overlapping
+selectors intersect, and a missing fact cannot satisfy a constrained allow
+or evade a deny. DNS names match exactly after canonicalization; no wildcard
+or suffix matching. Repos are canonical worktree paths, not filesystem globs.
+
+Policy is a cap on broker operations, not a harness firewall or an OS sandbox.
+The broker resolves targets at the effect: the worktree path for a diff read,
+the message ID for a reaction, the flight ID for a turn reply, or
+`hub/proposals` for a proposal. MCP webhook subscription checks use the verified
+gateway identity, the broker's node ID, the actual callback hostname and the
+event filter ID; delivery checks policy again before releasing a lease.
+Unmapped HTTP routes and new WebSocket sessions are denied for managed
+principals. Existing streams are not recalled. An ambient trusted local
+process is a separate principal: applying a cap to a turn does not sandbox
+unrelated processes running as the same OS user.
+
+### Turn-authenticated mutations
+
+A direct local transport may present `Authorization: Bearer <st1 credential>`
+or `x-openscout-turn-credential` (not both). Protected ingress accepts the
+same narrow surface. The broker verifies the issuing node, signature, time,
+current nonterminal flight, and scope; the credential never grants operator
+authority. With `message` scope it can reply at `/v1/messages/reply` with its
+full flight or invocation ID as `ref`, or react to its own invocation's message. With
+`write` it can submit a principal-policy proposal, not decide it. Other
+mutations and credential mixes are refused. The broker derives the sender
+from the signed turn, not the body.
+
+Offline expiration stays one hour by default. On a macOS Bun broker, the same
+issuer process can discount measured system sleep for a still-live default
+turn, up to 24 hours total from issue. An awake hour is still an hour; short
+explicit TTLs, missing clock evidence, process restart and completed flights
+do not get a grace period. No external sandbox placement provider is wired:
+a local launch requesting `external_sandbox` fails before dispatch.

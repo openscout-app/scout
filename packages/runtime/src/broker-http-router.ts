@@ -1,5 +1,6 @@
-import { hubChange, hubObject, notificationPatch, OperatorHubStore } from "./operator-hub.js";
-import type { HubChange, HubProposal } from "@openscout/protocol";
+import { brokerPrincipalAccess, PrincipalAccessError } from "./broker-principal-access.js";
+import { applyPrincipalPolicy, principalPolicyChange, principalPolicyPreview, hubChange, hubObject, notificationPatch, OperatorHubStore } from "./operator-hub.js";
+import { evaluatePrincipalAccess, parsePrincipalAccessTarget, parsePolicyPrincipal, type HubChange, type HubProposal } from "@openscout/protocol";
 import { TRUSTED_PEER_PQ_KEY_METADATA, trustedPeerPqSigningKey } from "./mesh-peer-auth.js";
 import { postQuantumStatusWithPairing } from "./post-quantum-refusal-log.js";
 import { onLifecycle, lifecycleTail, lifecycleErrors } from "./lifecycle/index.js";
@@ -1036,6 +1037,17 @@ export function createBrokerHttpRouter(
     }
   };
   const url = new URL(request.url ?? "/", `http://${request.headers.host ?? `${host}:${port}`}`);
+  let access: ReturnType<typeof brokerPrincipalAccess>;
+  try { access = brokerPrincipalAccess(request, url.pathname, deps.operatorHub, deps.verifyTurnCredential); }
+  catch (error) {
+    request.resume();
+    json(response, error instanceof PrincipalAccessError ? error.status : 503, { error: error instanceof PrincipalAccessError ? error.code : "principal_policy_unavailable" });
+    return;
+  }
+  if (access.claims && (access.claims.agentId === operatorActorId || access.claims.agentId === "operator"
+    || currentAttributionSnapshot().actors?.[access.claims.agentId]?.kind === "person")) {
+    json(response, 403, { error: "turn_agent_required" }); return;
+  }
   if (url.pathname.startsWith("/v1/hub/")) {
     const context = request.transportContext;
     if (!context || !["loopback", "unix-socket"].includes(context.transport) || context.guest || context.peer
@@ -1055,6 +1067,7 @@ export function createBrokerHttpRouter(
     const peers = () => (meshTrust?.peers?.listTrustedPeers() ?? []).map(({ keyId, label, tier, nodeId }) => ({ keyId, label, tier, nodeId }));
     const preview = (change: HubChange): unknown => {
       switch (change.kind) {
+        case "principal-policy": return principalPolicyPreview(store.policies(), change);
         case "notifications": {
           const before = store.read().prefs;
           return { before, after: { ...before, ...change.patch } };
@@ -1093,6 +1106,7 @@ export function createBrokerHttpRouter(
               .map(({ id, remoteCard, expiresAt }) => ({ id, remoteCard, expiresAt })) ?? [],
           },
           accessRules: permissionRulesView(loadContinuationPolicy(policyPath), policyPath),
+          principalPolicies: store.policies(),
           pendingProposals: proposals.filter(proposal => proposal.state === "pending"),
         });
       } else if (method === "GET" && url.pathname === "/v1/hub/notifications/prefs") {
@@ -1103,19 +1117,33 @@ export function createBrokerHttpRouter(
         state.prefs = { ...state.prefs, ...patch };
         store.write(state);
         json(response, 200, state.prefs);
+      } else if (method === "POST" && url.pathname === "/v1/hub/access/evaluate") {
+        const body = hubObject(await readRequestBody(request, { maxBytes: 32 * 1024 }));
+        const subject = parsePolicyPrincipal(body.principal);
+        const target = parsePrincipalAccessTarget(body.target);
+        const policies = store.policies();
+        const proposed = body.policy === undefined ? policies : applyPrincipalPolicy(policies, principalPolicyChange(body.policy));
+        json(response, 200, { effect: evaluatePrincipalAccess(proposed, subject, target), dryRun: true });
       } else if (method === "GET" && url.pathname === "/v1/hub/proposals") {
         json(response, 200, { proposals: store.read().proposals });
       } else if (method === "POST" && url.pathname === "/v1/hub/proposals") {
         const body = hubObject(await readRequestBody(request, { maxBytes: 32 * 1024 }));
         const change = hubChange(body.change);
+        const proposalAllowed = () => isLocalReviewOperator(request) || (
+          (!access.restricted() || change.kind === "principal-policy")
+          && access.permits({ action: "write", host: nodeId, resourceId: "hub/proposals" })
+        );
+        if (!proposalAllowed()) {
+          json(response, 403, { error: "proposal_not_allowed" }); return;
+        }
         const rationale = typeof body.rationale === "string" ? body.rationale.trim() : "";
         if (!rationale || rationale.length > 2048) throw new Error("Provide a rationale of 1–2048 characters");
         if (body.requestId !== undefined && (typeof body.requestId !== "string" || body.requestId.length > 128)) throw new Error("Invalid requestId");
-        const id = store.proposalId(change, rationale, String(body.requestId ?? ""));
+        const id = store.proposalId(change, rationale, String(body.requestId ?? ""), access.principal);
         const existing = store.read().proposals.find(proposal => proposal.id === id);
         if (body.dryRun === true) { json(response, 200, { change, preview: await preview(change) }); return; }
         if (existing) { json(response, 200, existing); return; }
-        const proposal: HubProposal = { id, change, rationale, preview: await preview(change), state: "pending" };
+        const proposal: HubProposal = { id, change, rationale, proposedBy: access.principal, preview: await preview(change), state: "pending" };
         const state = store.read();
         const duplicate = state.proposals.find(entry => entry.id === id);
         if (duplicate) { json(response, 200, duplicate); return; }
@@ -1123,6 +1151,9 @@ export function createBrokerHttpRouter(
           const settled = state.proposals.findIndex(entry => entry.state !== "pending" && entry.state !== "applying");
           if (settled < 0) { json(response, 409, { error: "hub_proposal_limit" }); return; }
           state.proposals.splice(settled, 1);
+        }
+        if (!proposalAllowed()) {
+          json(response, 403, { error: "proposal_not_allowed" }); return;
         }
         state.proposals.push(proposal);
         store.write(state);
@@ -1135,6 +1166,18 @@ export function createBrokerHttpRouter(
         if (proposal.state === target) { json(response, 200, proposal); return; }
         if (proposal.state !== "pending") { json(response, 409, { error: "proposal_not_pending" }); return; }
         const change = proposal.change;
+        if (change.kind === "principal-policy") {
+          // Preview, decision and active policy share one atomic file replacement.
+          const current = principalPolicyPreview(state.principalPolicies, change);
+          if (approve && JSON.stringify(current) !== JSON.stringify(proposal.preview)) {
+            json(response, 409, { error: "proposal_changed" }); return;
+          }
+          if (approve) state.principalPolicies = applyPrincipalPolicy(state.principalPolicies, change);
+          proposal.state = target;
+          proposal.decidedBy = { kind: "local_operator" };
+          store.write(state);
+          json(response, 200, proposal); return;
+        }
         if (target === "approved") {
           if (change.kind === "host-enroll") {
             // The operator compares the SAS out of band. Do not accept an
@@ -3782,7 +3825,7 @@ export function createBrokerHttpRouter(
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest) {
       json(response, 403, { error: "forbidden" }); return;
     }
-    const result = await readRepoDiff(url);
+    const result = await readRepoDiff(url, repo => access.permits({ action: "read", host: nodeId, repo, resourceId: repo }));
     json(response, result.status, result.body); return;
   }
 
@@ -4514,6 +4557,18 @@ export function createBrokerHttpRouter(
     if (request.transportContext?.guest) { json(response, 403, { error: "access_denied" }); return; }
     try {
       const input = await readRequestBody<MessageRecord | import("@openscout/protocol").ScoutTaskReply>(request);
+      if (access.restricted()) {
+        const claims = access.claims;
+        if (!claims || !("ref" in input) || (input.ref !== claims.flightId && input.ref !== claims.invocationId) || input.to !== undefined || input.attachments || input.image
+          || !access.permits({ action: "message", host: nodeId, resourceId: claims.flightId })) {
+          json(response, 403, { error: "task_reply_not_allowed" }); return;
+        }
+        if (!deps.tasks) throw new Error("ask-reply/1 is unavailable on this runtime");
+        json(response, 200, await deps.tasks.reply(attributedTaskReply({ ...input, metadata: undefined, senderId: claims.agentId }),
+          { boundTurn: { flightId: claims.flightId, invocationId: claims.invocationId, agentId: claims.agentId, nodeId,
+            permits: () => access.permits({ action: "message", host: nodeId, resourceId: claims.flightId }) } }));
+        return;
+      }
       if (url.pathname === "/v1/messages/reply" && ("ref" in input || "to" in input)) {
         if (!deps.tasks) throw new Error("ask-reply/1 is unavailable on this runtime");
         json(response, 200, await deps.tasks.reply(attributedTaskReply(input as import("@openscout/protocol").ScoutTaskReply)));
@@ -4561,6 +4616,15 @@ export function createBrokerHttpRouter(
       const emoji = body.emoji?.trim();
       if (!channelId || !messageId || !actorId || !emoji) {
         throw new Error("channelId, messageId, actorId, and emoji are required");
+      }
+      if (access.restricted()) {
+        const snapshot = currentAttributionSnapshot();
+        const invocation = access.claims && snapshot.invocations?.[access.claims.invocationId];
+        if (snapshot.messages?.[messageId]?.conversationId !== channelId
+          || (access.claims && (invocation?.messageId !== messageId || invocation.conversationId !== channelId))
+          || !access.permits({ action: "message", host: nodeId, resourceId: messageId })) {
+          json(response, 403, { error: "reaction_not_allowed" }); return;
+        }
       }
       const removing = url.pathname === "/v1/message-reactions/remove";
       const actor = attributedActorId(actorId);

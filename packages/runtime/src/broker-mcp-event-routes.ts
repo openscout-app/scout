@@ -25,6 +25,7 @@ export async function handleBrokerMcpEvents(request: RuntimeHttpRequestLike, res
       z.object({ operation: z.literal("claim"), ownerKey: z.string().min(1), node: z.string().min(1) }).strict(),
       z.object({ operation: z.literal("settle"), id: z.string().min(1), lease: z.string().min(1), status: z.number().int(), revoked: z.boolean().optional() }).strict(),
     ]).parse(await readRequestBody(request));
+    if (body.operation === "rpc" && body.method !== "events/subscribe" && body.method !== "events/unsubscribe" && !events.permits(body.principal, "discover")) throw new McpEventError(-32024, "Principal policy denied");
     let result: unknown;
     if (body.operation === "prepare") result = events.prepare(body.id, body.lease, body.revoked);
     else if (body.operation === "claim") result = events.claim(body.ownerKey, body.node);

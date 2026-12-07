@@ -465,6 +465,15 @@ describe("BrokerLocalInvocationService", () => {
     }
   });
 
+  test("external placement refuses before endpoint resolution or execution", async () => {
+    let resolutions = 0;
+    const h = createHarness({ resolveEndpoint: async () => { resolutions++; return testEndpoint(); } });
+    h.seedFlight(testFlight());
+    await h.service.execute(testInvocation({ execution: { permissionProfile: "external_sandbox" } }));
+    expect(resolutions).toBe(0);
+    expect(h.persistedFlights.at(-1)).toMatchObject({ state: "failed", error: expect.stringContaining("external placement") });
+  });
+
   test("queues when no runnable endpoint is available", async () => {
     const harness = createHarness({ endpoint: undefined, now: 11_000 });
 

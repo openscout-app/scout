@@ -15,7 +15,7 @@ const subscribe = (extra = {}) => ({ name: "message.created", arguments: { chann
 const message = (id: string, at: number, extra = {}) => ({ kind: "message.record", message: { id, conversationId: "channel:a", actorId: "agent:writer", body: "hello", createdAt: at, visibility: "workspace", ...extra } } as unknown as BrokerJournalEntry);
 const cleanup: Array<() => void> = [];
 afterEach(() => { while (cleanup.length) cleanup.pop()!(); });
-function fixture(post?: WebhookPost) {
+function fixture(post?: WebhookPost, permits?: NonNullable<ConstructorParameters<typeof BrokerMcpEvents>[2]>["permits"]) {
   const dir = mkdtempSync(join(tmpdir(), "scout-mcp-events-test-"));
   let db = new Database(join(dir, "events.sqlite"));
   let now = 1_800_000_000_000;
@@ -24,7 +24,7 @@ function fixture(post?: WebhookPost) {
   const flights = new Map<string, FlightRecord>();
   const work = new Map<string, CollaborationRecord>();
   const resources = { channel: (id: string) => id === channel.id ? channel : undefined, flight: (id: string) => flights.get(id), work: (id: string) => work.get(id) };
-  const options = { now: () => now, post: post ?? (async (_url: string, body: string) => { verified++; return { status: 200, body: JSON.stringify({ challenge: JSON.parse(body).challenge }) }; }) };
+  const options = { permits, now: () => now, post: post ?? (async (_url: string, body: string) => { verified++; return { status: 200, body: JSON.stringify({ challenge: JSON.parse(body).challenge }) }; }) };
   let service = new BrokerMcpEvents(db, resources, options);
   cleanup.push(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
   return { get service() { return service; }, get db() { return db; }, get now() { return now; }, get verified() { return verified; }, channel, flights, work,
@@ -192,4 +192,19 @@ test("queue overflow is isolated and dropped sources remain seen", async () => {
   f.service.capture([message("all-full", f.now)]);
   expect(count(full.id)).toBe(0);
   expect(count(healthy.id)).toBe(0);
+});
+
+test("principal destination policy precedes verification and is rechecked before releasing a leased webhook", async () => {
+  let allowed = false;
+  const f = fixture(undefined, (principal, target) => allowed && principal.id === p.id && target.domain === "example.com" && target.resourceId === "channel:a");
+  await expect(f.service.subscribe(p, subscribe())).rejects.toThrow("not accessible");
+  expect(f.verified).toBe(0);
+  allowed = true;
+  await f.service.subscribe(p, subscribe());
+  f.service.capture([message("policy-event", f.now)]);
+  const job = f.service.claim(p.ownerKey, p.node)!;
+  expect(job).not.toBeNull();
+  allowed = false;
+  expect(f.service.prepare(job.id, job.lease)).toBeNull();
+  expect(f.service.isActive(job.id, job.lease)).toBe(false);
 });

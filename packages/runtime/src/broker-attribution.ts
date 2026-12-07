@@ -16,7 +16,7 @@ export function brokerAttributionFor(input: {
   const person = claimed === "operator" || Boolean(claimed && input.personActorIds?.has(claimed));
   const principal = transportPrincipal(input.context);
   const operator = !input.unverifiedPeer && principal?.kind === "local_operator" && brokerAttributionRequiresOperator(input.context);
-  const source = operator ? "local-admin" : principal?.kind === "scoped_device" ? "scoped" : "unverified";
+  const source = operator ? "local-admin" : principal?.kind === "scoped_device" ? "scoped" : principal?.kind === "turn" ? "turn" : "unverified";
   const peerKeyId = principal?.kind === "mesh_peer" ? principal.keyId : undefined;
   // A mesh signature authenticates a machine, not the actor name it carries.
   // Keep the forwarded name as unverified attribution; never default it to a person.
@@ -43,7 +43,7 @@ export function brokerAttributionFromMetadata(metadata: MetadataMap | undefined)
   const value = metadata?.attribution as Partial<ScoutAttribution> | undefined;
   if (!value || typeof value.actorId !== "string" || !value.actorId.trim()
     || typeof value.rootActorId !== "string" || !value.rootActorId.trim()
-    || !["local-admin", "scoped", "system", "unverified"].includes(value.source ?? "")) return undefined;
+    || !["local-admin", "scoped", "system", "unverified", "turn"].includes(value.source ?? "")) return undefined;
   return {
     actorId: value.actorId,
     rootActorId: value.rootActorId,

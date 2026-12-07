@@ -1,0 +1,8 @@
+{
+  "path": "packages/runtime/src/turn-credentials.ts",
+  "symbol": "dlopen",
+  "category": "dlopen",
+  "libraryPaths": ["/usr/lib/libSystem.B.dylib"],
+  "reason": "Read only the two Darwin kernel uptime clocks via clock_gettime_nsec_np for issuer-local suspend credit; fixed library and signature, no caller input or process effects.",
+  "owner": "runtime"
+}

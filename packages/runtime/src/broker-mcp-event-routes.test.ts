@@ -23,12 +23,12 @@ test("event administration is local-only even with otherwise privileged peer/gue
 });
 
 test("local event calls validate principal and translate schema failures without reflecting secrets", async () => {
-  const events = { list: () => ({ events: [] }) } as unknown as BrokerMcpEvents;
+  const events = { permits: () => true, list: () => ({ events: [] }) } as unknown as BrokerMcpEvents;
   const principal = { kind: "agent_token", id: "t", ownerKey: "owner:a", node: "default", agentId: "agent:a" };
   expect(await call({ transport: "unix-socket" }, { operation: "rpc", principal, method: "events/list", params: {} }, events))
     .toEqual({ status: 200, payload: { result: { events: [] } } });
   const unavailableMode = await call(verifiedBridge, { operation: "rpc", principal, method: "events/poll", params: { name: "flight.completed" } },
-    { list: () => ({ events: [{ name: "flight.completed" }] }) } as unknown as BrokerMcpEvents);
+    { permits: () => true, list: () => ({ events: [{ name: "flight.completed" }] }) } as unknown as BrokerMcpEvents);
   expect(unavailableMode.payload.error).toMatchObject({ code: -32026, data: { feature: "deliveryMode", value: "poll" } });
   const invalid = await call(verifiedBridge, { operation: "rpc", principal: { ...principal, secret: "do-not-reflect" }, method: "events/list" }, events);
   expect(invalid.payload.error.code).toBe(-32602);

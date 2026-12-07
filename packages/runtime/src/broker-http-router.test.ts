@@ -3164,3 +3164,75 @@ test("Hub rule approval rejects a stale preview and preserves the intervening ed
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("principal caps activate only with operator custody; dry runs, stale cards and duplicate decisions have no side effects", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "principal-policy-"));
+  try {
+    const path = join(dir, "hub.json"), store = new OperatorHubStore(path);
+    const repo = realpathSync(dir);
+    let reads = 0;
+    const h = createHarness({ operatorHub: store, readRepoDiff: async options => {
+      reads++; expect(options.worktreePath).toBe(repo); return { worktreePath: repo } as never;
+    } });
+    const local = { transport: "loopback" } as const;
+    const op = { ...local, operator: true } as const;
+    const post = (suffix: string, body: unknown, operator = false) => requestRouter(h, "POST", "/v1/hub/" + suffix, { body, transportContext: operator ? op : local });
+    const selector = { kind: "local_process", transport: "loopback" };
+    const rules = [{ effect: "allow", actions: ["read"], repos: [repo] }];
+    const change = { kind: "principal-policy", selector, rules };
+    const req = { change, rationale: "Limit the local client to the demo repo" };
+    expect((await post("access/evaluate", { principal: selector, target: { action: "read", repo }, policy: { selector, rules } })).body).toEqual({ effect: "allow", dryRun: true });
+    expect((await post("proposals", { ...req, dryRun: true })).response.status).toBe(200);
+    expect(existsSync(path)).toBe(false);
+    const card = await post("proposals", req);
+    const stale = await post("proposals", { ...req, change: { ...change, rules: [] } });
+    expect(card.body).toMatchObject({ state: "pending", proposedBy: selector, preview: { before: null } });
+    expect(store.policies()).toEqual([]);
+    const decide = (c: typeof card) => `proposals/${(c.body as {id: string}).id}/approve`;
+    expect((await post(decide(card), {}, false)).response.status).toBe(403);
+    expect((await post(decide(card), {}, true)).body).toMatchObject({ state: "approved", decidedBy: { kind: "local_operator" } });
+    expect((await post(decide(card), {}, true)).response.status).toBe(200);
+    expect((await post(decide(stale), {}, true)).response.status).toBe(409);
+    expect(new OperatorHubStore(path).policies()).toEqual([{ selector, rules }]);
+    const diff = (path: string) => requestRouter(h, "GET", "/v1/repo-diff/worktree?path=" + encodeURIComponent(path), { transportContext: local });
+    expect((await diff(dir)).response.status).toBe(200);
+    expect((await diff(tmpdir())).response.status).toBe(403);
+    expect(reads).toBe(1);
+    expect((await requestRouter(h, "GET", "/v1/messages", { transportContext: local })).response.status).toBe(403);
+    const evalResult = await post("access/evaluate", { principal: selector, target: { action: "read", repo: "/other" } }, true);
+    expect(evalResult.body).toEqual({ effect: "deny", dryRun: true });
+    const revoke = await post("proposals", { ...req, change: { ...change, rules: null } }, true);
+    expect((await post(decide(revoke), {}, true)).response.status).toBe(200);
+    expect(store.policies()).toEqual([]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("st1 broker mutations verify signatures, scope, direct transport and the exact live flight", async () => {
+  const { issueTurnCredential, verifyTurnCredential } = await import("./turn-credentials.js");
+  const keys = generateKeyPairSync("ed25519");
+  const identity = { publicKey: keys.publicKey.export({ type: "spki", format: "der" }).toString("base64"), privateKey: keys.privateKey.export({ type: "pkcs8", format: "der" }).toString("base64") } as import("./node-identity-wire.js").NodeIdentity;
+  const invocation = { id: "i", requesterId: "asker", targetAgentId: "worker", conversationId: "chat", messageId: "msg" } as import("@openscout/protocol").InvocationRequest;
+  const flight = { id: "f", invocationId: "i", state: "running", targetAgentId: "worker" } as import("@openscout/protocol").FlightRecord;
+  const nodeId = "node-1";
+  const mint = (scope: string[]) => issueTurnCredential({ identity, nodeId, flight, invocation: { ...invocation, metadata: { accessScope: scope } } }).credential;
+  const token = mint(["message"]);
+  const writes: unknown[] = [];
+  const h = createHarness({
+    verifyTurnCredential: value => verifyTurnCredential(value, { publicKey: identity.publicKey, nodeId, flight: () => flight }),
+    tasks: { reply: async (input: unknown) => { writes.push(input); return { accepted: true }; } } as never,
+    attributionSnapshot: () => ({ actors: {}, messages: { msg: { conversationId: "chat" } }, invocations: { i: invocation } }) as never,
+  });
+  const body = { ref: "f", requestId: "reply", body: "done", senderId: "operator" };
+  const post = (credential: string, path = "/v1/messages/reply", overrides = {}, payload: unknown = body) =>
+    requestRouter(h, "POST", path, { body: payload, headers: { authorization: "Bearer " + credential }, transportContext: { transport: "loopback" }, ...overrides });
+  expect((await post(token)).response.status).toBe(200);
+  expect(writes).toMatchObject([{ senderId: "worker", metadata: { attribution: { source: "turn", actorId: "worker" } } }]);
+  expect((await post(mint(["read"]))).response.status).toBe(403);
+  expect((await post(token, "/v1/messages/reply", {}, { ...body, ref: "another-flight" })).response.status).toBe(403);
+  expect((await post(token, "/v1/hub/proposals/card/approve")).response.status).toBe(403);
+  expect((await post(token, undefined, { transportContext: { transport: "remote" } })).response.status).toBe(403);
+  expect((await post("st1.invalid")).response.status).toBe(401);
+  flight.state = "completed";
+  expect((await post(token)).response.status).toBe(401);
+  expect(writes.length).toBe(1);
+});

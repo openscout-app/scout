@@ -23,6 +23,8 @@
  * Fails closed on anything it does not recognise.
  */
 
+import type { ScoutPrincipal } from "./mcp-events.js";
+
 export const HOST_ROLES = ["owner", "admin", "member", "service"] as const;
 export type HostRole = (typeof HOST_ROLES)[number];
 
@@ -152,6 +154,7 @@ export const ACCESS_DENY_REASONS = [
   "initiator_unknown",
   "initiator_lacks_permission",
   "check_never",
+  "principal_policy_denied",
 ] as const;
 export type AccessDenyReason = (typeof ACCESS_DENY_REASONS)[number];
 
@@ -160,7 +163,14 @@ export type AccessDecision =
   | { effect: "ask"; reason: "check_ask" }
   | { effect: "never"; reason: AccessDenyReason };
 
-export type AccessEvaluationOptions = { now?: number };
+export type AccessEvaluationOptions = {
+  now?: number;
+  /** An additional operator cap, never a substitute for role, grant, or turn. */
+  principalPolicy?: {
+    principal: ScoutPrincipal; policies: readonly PrincipalPolicy[];
+    host?: string; domain?: string; repo?: string;
+  };
+};
 
 const ALLOW: AccessDecision = { effect: "allow" };
 const never = (reason: AccessDenyReason): AccessDecision => ({ effect: "never", reason });
@@ -262,6 +272,9 @@ export function can(
 ): AccessDecision {
   if (!isAccessAction(action)) return never("unknown_action");
   if (!resource || (resource.kind !== "content" && resource.kind !== "host")) return never("unknown_resource");
+  const cap = options.principalPolicy;
+  if (cap && evaluatePrincipalAccess(cap.policies, cap.principal, { action, resourceId: resource.id,
+    host: resource.kind === "host" ? resource.id : cap.host, domain: cap.domain, repo: cap.repo }) === "deny") return never("principal_policy_denied");
   const now = options.now ?? Date.now();
   const rights = principal.kind === "person"
     ? personRights(principal, action, resource)
@@ -277,4 +290,121 @@ export function can(
   if (checks.effect === "never") return checks;
   if (rights.effect !== "allow") return rights;
   return checks;
+}
+
+// A principal policy narrows existing authority; it never supplies a role or a
+// credential. Match literal identifiers only (no globs, paths-as-prefixes or
+// caller-supplied identity). A selector may cover a whole kind, or a subset.
+type SelectorOf<P> = P extends { kind: string } ? Pick<P, "kind"> & Partial<Omit<P, "kind">> : never;
+export type ScoutPrincipalSelector = SelectorOf<ScoutPrincipal>;
+export type PrincipalRule = {
+  effect: "allow" | "deny"; actions: AccessAction[];
+  hosts?: string[]; domains?: string[]; repos?: string[]; resourceIds?: string[];
+};
+export type PrincipalPolicy = { selector: ScoutPrincipalSelector; rules: PrincipalRule[] };
+export type PrincipalAccessTarget = { action: AccessAction; host?: string; domain?: string; repo?: string; resourceId?: string };
+
+const selectorFields = {
+  local_process: ["transport", "pid"], local_operator: [], mesh_peer: ["keyId", "tier"],
+  scoped_device: ["networkId", "deviceId", "principalId"], guest: ["keyId", "grantId"],
+  oauth: ["id", "userId", "ownerKey", "node", "agentId"], agent_token: ["id", "userId", "ownerKey", "node", "agentId"],
+  hub_runner: ["hostId", "spaceId", "ownerId", "sessionId"], turn: ["id", "issuerKeyId", "nodeId", "agentId", "invocationId", "flightId"],
+} satisfies { [K in ScoutPrincipal["kind"]]: (keyof Extract<ScoutPrincipal, { kind: K }>)[] };
+const dimensions = [["hosts", "host"], ["domains", "domain"], ["repos", "repo"], ["resourceIds", "resourceId"]] as const;
+
+function accessObject(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Expected access policy object");
+  return value as Record<string, unknown>;
+}
+function exactId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 4096 && value.trim() === value && !/[\x00-\x1f\x7f]/.test(value);
+}
+function canonicalDomain(raw: string): string {
+  // A DNS name, not a URL, wildcard or suffix pattern. The same WHATWG
+  // hostname canonicalization is used for validated webhook destinations.
+  if (!exactId(raw) || /[\\/?#@:%*\s]/u.test(raw)) throw new Error("Invalid DNS domain");
+  const domain = new URL("https://" + raw).hostname.replace(/\.$/, "");
+  if (!domain || domain.length > 253 || domain.split(".").some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) throw new Error("Invalid DNS domain");
+  return domain;
+}
+function onlyKeys(obj: Record<string, unknown>, keys: readonly string[]): void {
+  if (Object.keys(obj).some(k => !keys.includes(k))) throw new Error("Unknown access policy field");
+}
+export function parsePrincipalSelector(input: unknown): ScoutPrincipalSelector {
+  const obj = accessObject(input);
+  if (typeof obj.kind !== "string" || !Object.hasOwn(selectorFields, obj.kind)) throw new Error("Invalid principal kind");
+  const fields = selectorFields[obj.kind as ScoutPrincipal["kind"]];
+  onlyKeys(obj, ["kind", ...fields]);
+  const selector: Record<string, unknown> = { kind: obj.kind };
+  for (const field of fields) {
+    if (!Object.hasOwn(obj, field)) continue;
+    const v = obj[field];
+    if (field === "pid" ? !(typeof v === "number" && Number.isSafeInteger(v) && v > 0)
+      : field === "transport" ? v !== "loopback" && v !== "unix-socket"
+      : field === "tier" ? v !== "observe" && v !== "control" : !exactId(v)) throw new Error("Invalid principal selector");
+    selector[field] = v;
+  }
+  return selector as ScoutPrincipalSelector;
+}
+/** Unlike a selector, a hypothetical identity in a dry run must carry all required evidence fields. */
+export function parsePolicyPrincipal(input: unknown): ScoutPrincipal {
+  const principal = parsePrincipalSelector(input);
+  const optional = principal.kind === "local_process" ? "pid" : "userId";
+  if (selectorFields[principal.kind].some(key => key !== optional && !Object.hasOwn(principal, key))) throw new Error("Incomplete principal identity");
+  return principal as ScoutPrincipal;
+}
+export function parsePrincipalPolicy(input: unknown): PrincipalPolicy {
+  const obj = accessObject(input);
+  onlyKeys(obj, ["selector", "rules"]);
+  const selector = parsePrincipalSelector(obj.selector);
+  if (!Array.isArray(obj.rules) || obj.rules.length > 64) throw new Error("Invalid principal rules");
+  const rules = obj.rules.map((raw): PrincipalRule => {
+    const r = accessObject(raw);
+    onlyKeys(r, ["effect", "actions", ...dimensions.map(([key]) => key)]);
+    if (r.effect !== "allow" && r.effect !== "deny") throw new Error("Invalid access effect");
+    if (!Array.isArray(r.actions) || !r.actions.length || r.actions.length > 32 || !r.actions.every(isAccessAction)) throw new Error("Invalid access actions");
+    const rule: PrincipalRule = { effect: r.effect, actions: [...new Set(r.actions)].sort() };
+    for (const [key] of dimensions) {
+      if (!Object.hasOwn(r, key)) continue;
+      const values = r[key];
+      if (!Array.isArray(values) || !values.length || values.length > 128 || !values.every(exactId)) throw new Error("Invalid access targets");
+      rule[key] = [...new Set<string>(key === "domains" ? values.map(canonicalDomain) : values)].sort();
+    }
+    return rule;
+  });
+  return { selector, rules };
+}
+export function principalMatches(selector: ScoutPrincipalSelector, principal: ScoutPrincipalSelector): boolean {
+  return Object.entries(selector).every(([key, value]) => Object.hasOwn(principal, key) && principal[key as keyof typeof principal] === value);
+}
+export function parsePrincipalAccessTarget(input: unknown): PrincipalAccessTarget {
+  const obj = accessObject(input);
+  onlyKeys(obj, ["action", ...dimensions.map(([,key]) => key)]);
+  if (!isAccessAction(obj.action) || dimensions.some(([, key]) => Object.hasOwn(obj, key) && !exactId(obj[key]))) throw new Error("Invalid access target");
+  return obj as PrincipalAccessTarget;
+}
+
+/** Same side-effect-free decision for previews and enforcement. Overlapping policies intersect. */
+export function evaluatePrincipalAccess(policies: readonly PrincipalPolicy[], principal: ScoutPrincipal, target: PrincipalAccessTarget): "unmanaged" | "allow" | "deny" {
+  if (!isAccessAction(target.action)) return "deny";
+  let domain: string | undefined;
+  try { domain = target.domain === undefined ? undefined : canonicalDomain(target.domain); }
+  catch { domain = undefined; }
+  const resolved = { ...target, domain };
+  let managed = false;
+  for (const policy of policies) {
+    if (!principalMatches(policy.selector, principal)) continue;
+    managed = true;
+    let allowed = false;
+    for (const rule of policy.rules) {
+      if (!rule.actions.includes(target.action)) continue;
+      // An unknown fact cannot satisfy an allow or be used to evade a deny.
+      if (!dimensions.every(([list, key]) => !rule[list] || (resolved[key] === undefined
+        ? rule.effect === "deny" : rule[list]!.includes(resolved[key]!)))) continue;
+      if (rule.effect === "deny") return "deny";
+      allowed = true;
+    }
+    if (!allowed) return "deny";
+  }
+  return managed ? "allow" : "unmanaged";
 }

@@ -1,3 +1,4 @@
+import { brokerPrincipalAccess, presentedTurn, PrincipalAccessError } from "./broker-principal-access.js";
 import { LOOPBACK_PROOF_HEADER, type createLoopbackAuthority } from "./loopback-proof.js";
 import { transportPrincipal } from "./transport-principal.js";
 import { TAILSCALE_GUARD_ERROR, TAILSCALE_GUARD_DETAIL } from "./mesh-tailscale-listener-guard.js";
@@ -536,6 +537,7 @@ export function applyMeshGateMode(
 }
 
 export type MeshIngressGateDeps = {
+  verifyTurnCredential?: (token: unknown) => import("@openscout/protocol").TurnCredentialClaims;
   eventsAuthority?: ReturnType<typeof createLoopbackAuthority>;
   /** Fresh per-listener evidence only; does not enable protected/scoped mode. */
   guardedLocalListener?: (socket: { localPort?: number; localAddress?: string }) => boolean;
@@ -712,6 +714,27 @@ export function createMeshIngressGate(deps: MeshIngressGateDeps): MeshIngressGat
       const method = request.method ?? "GET";
       const headers = peerAuthHeadersFrom(request.headers);
       const routeTier = meshRouteTierFor(method, url.pathname);
+      // A verified turn may enter even in protected mode, but only through the
+      // direct physical socket and its narrow method/path allowlist. Never
+      // reclassify a proxy, a peer, or an unverified request as local.
+      let turnRequest = false;
+      try {
+        if (presentedTurn(request.headers) !== undefined) {
+          const physical = classifyMeshTransport(remoteAddress);
+          if (guarded || physical === "remote" || headers.peer || request.headers[LOCAL_ADMIN_HEADER] !== undefined)
+            throw new PrincipalAccessError("turn_requires_direct_local_transport");
+          const local = request as RuntimeHttpRequestLike;
+          local.transportContext = verifiedTransportContext({ transport: physical, ...(remoteAddress ? { remoteAddress } : {}) });
+          brokerPrincipalAccess(local, url.pathname, undefined, deps.verifyTurnCredential);
+          turnRequest = true;
+        }
+      } catch (error) {
+        request.resume();
+        json(response, error instanceof PrincipalAccessError ? error.status : 403,
+          { error: error instanceof PrincipalAccessError ? error.code : "invalid_turn_credential" });
+        return;
+      }
+      if (turnRequest) { await next(request as RuntimeHttpRequestLike); return; }
       // This mount can ONLY reduce authority: it never uses local-admin proof or
       // verify-warn. The Rust bridge cannot forward remote input to a local route.
       if (url.pathname.startsWith(`${IROH_INGRESS_PREFIX}/`)) {
