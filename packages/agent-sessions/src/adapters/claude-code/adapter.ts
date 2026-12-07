@@ -116,11 +116,27 @@ export class ClaudeCodeAdapter extends BaseAdapter {
       "--input-format", "stream-json",
       "--output-format", "stream-json",
       "--include-partial-messages",
+      // Claude Code refuses stream-json output under --print without it.
+      "--verbose",
     ];
 
     const model = this.config.options?.["model"] as string | undefined;
     if (model) {
       args.push("--model", model);
+    }
+
+    // Session settings Claude Code takes as flags. `tools: ""` turns tools off.
+    const systemPrompt = this.config.options?.["systemPrompt"];
+    if (typeof systemPrompt === "string" && systemPrompt.trim()) {
+      args.push("--system-prompt", systemPrompt);
+    }
+    const effort = this.config.options?.["reasoningEffort"];
+    if (typeof effort === "string" && effort.trim()) {
+      args.push("--effort", effort.trim());
+    }
+    const tools = this.config.options?.["tools"];
+    if (typeof tools === "string") {
+      args.push("--tools", tools);
     }
 
     // Resume an existing Claude Code session if specified.

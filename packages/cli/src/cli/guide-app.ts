@@ -115,6 +115,8 @@ export type GuideAppOptions = {
   ask: (question: string, signal: AbortSignal) => Promise<{ text: string; meta: string }>;
   /** What /feedback says it is about. */
   onAnswer: (input: string, text: string) => void;
+  /** Who answers, shown at the right of the footer: "claude · claude-sonnet-5-5 · high". */
+  agentLabel?: () => string;
   /** For tests: runs the app without a terminal (tui's `createTestApp`). */
   run?: (options: AppOptions) => GuideAppHandle;
 };
@@ -340,6 +342,8 @@ export function startGuideApp(options: GuideAppOptions) {
       ? [["ctrl-c", "smoke"], [" stops the answer", "ash"]]
       : [["/feedback", "smoke"], [" anytime  ·  ", "ash"], ["/", "smoke"], [" commands  ·  ", "ash"], ["pgup", "smoke"], [" history  ·  ", "ash"], ["ctrl-c", "smoke"], [" quit", "ash"]];
     for (const [t, tone] of footer) x = text(frame, x, foot!.y, t, style(frame, tone));
+    const label = options.agentLabel?.();
+    if (label && x + label.length + 4 <= foot!.columns) text(frame, foot!.columns - label.length - 2, foot!.y, label, style(frame, "ash"));
   }
 
   function keys(key: Key): boolean {

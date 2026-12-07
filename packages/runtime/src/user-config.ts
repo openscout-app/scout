@@ -68,6 +68,8 @@ export type OpenScoutUserConfig = {
   worktreeRetire?: WorktreeRetireMode;
   /** Hours a Scout worktree must sit idle before the sweep retires it. Default 24. */
   worktreeRetireIdleHours?: number;
+  /** The harness, model and effort the `scout` guide answers with, as last picked there. */
+  guide?: { harness?: string; model?: string; effort?: string };
 };
 
 export type RuntimePresetConfig = {

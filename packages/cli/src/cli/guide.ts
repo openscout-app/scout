@@ -1,12 +1,12 @@
 /**
  * The guide: what a bare `scout` opens in a terminal.
  *
- * It is not a harness and runs no inference of its own. Each question goes to
- * the operator's own Claude Code or Codex through the same one-shot path as
- * `scout -p`, with a short brief on Scout and this host's live state: the
- * version, whether the runtime answers, the doctor checks, and the command
- * list. The model gets no tools; it answers from that context and says so
- * when it cannot.
+ * It is not a harness and runs no inference of its own. Questions go to one
+ * agent-sessions session on the operator's own Claude Code or Codex
+ * (`guide-agent.ts`), with a short brief on Scout and this host's live state:
+ * the version, whether the runtime answers, the doctor checks, and the
+ * command list. /model and /effort change who answers. Claude Code gets no
+ * tools; the guide answers from that context and says so when it cannot.
  *
  * Most people ask what Scout does, how to start, and why something is not
  * working, so the doctor checks start as the guide opens and are ready by the
@@ -15,8 +15,10 @@
 
 import { requestScoutBrokerJson } from "@openscout/runtime/client";
 import { resolveBrokerControlUrl } from "@openscout/runtime/config";
-import { ONE_SHOT_DEFAULT_MODELS } from "@openscout/runtime/harnesses";
-import { createLocalAgentClient, type LocalAgentClient } from "@openscout/agent-sessions/local";
+import {
+  guideChoiceLabel, initialGuideChoice, openGuideAgent, readSavedGuideChoice, resolveGuideModel,
+  type GuideAgent, type GuideAgentChoice,
+} from "./guide-agent.ts";
 
 import type { ScoutCommandContext } from "./context.ts";
 import {
@@ -144,8 +146,8 @@ export function resolveGuideInput(line: string): GuideInput {
 export type GuideDependencies = GuideCommandDependencies & {
   runtimeUp?: () => Promise<boolean>;
   checks?: () => Promise<DoctorCheck[]>;
-  /** Answers one question in the guide's session. Defaults to a Codex session opened through agent-sessions. */
-  answer?: (input: { prompt: string; signal: AbortSignal }) => Promise<{ text: string; harness: string; model: string }>;
+  /** The agent that answers. Defaults to an agent-sessions session (`guide-agent.ts`). */
+  agent?: GuideAgent;
 };
 
 async function defaultRuntimeUp(context: ScoutCommandContext): Promise<boolean> {
@@ -194,6 +196,7 @@ export async function runScoutGuide(
   version: string,
   dependencies: GuideDependencies = {},
   commands: GuideCommand[] = GUIDE_COMMANDS,
+  flags: Partial<GuideAgentChoice> = {},
 ): Promise<void> {
   // Probe the runtime before the doctor checks start: they can hold the event
   // loop long enough to time the probe out and report a healthy runtime down.
@@ -203,8 +206,7 @@ export async function runScoutGuide(
   )))().catch(() => null);
   const on = color();
   const history: GuideTurn[] = [];
-  const session = dependencies.answer ? null : guideSession(context);
-  const answerQuestion = dependencies.answer ?? session!.answer;
+  const agent = dependencies.agent ?? openGuideAgent(context.cwd, await startingChoice(context, dependencies, flags), GUIDE_SYSTEM);
 
   // Full screen in a real terminal; SCOUT_GUIDE=plain keeps the line-by-line guide.
   if (process.stdout.isTTY && process.stdin.isTTY && context.env.SCOUT_GUIDE !== "plain" && context.env.TERM !== "dumb") {
@@ -214,25 +216,26 @@ export async function runScoutGuide(
       version,
       runtime,
       commands,
-      makeIO: (_command, args, hooks) => ({ context, runtime, args, last, deps: dependencies, ...hooks }),
+      makeIO: (_command, args, hooks) => ({ context, runtime, args, last, deps: dependencies, agent, ...hooks }),
+      agentLabel: () => guideChoiceLabel(agent.get()),
       onAnswer: (input, text) => { last = { input, text }; },
       ask: async (question, signal) => {
         const checks = await checksPromise;
         try {
-          const result = await answerQuestion({
+          const result = await agent.answer({
             prompt: buildGuidePrompt(question, {
               version, runtime, checks, help: renderScoutHelp(version, true), cwd: context.cwd, platform: `${process.platform} ${process.arch}`,
-            }, []),
+            }, agent.fresh() ? history : []),
             signal,
           });
           history.push({ question, answer: result.text.trim() });
-          return { text: result.text, meta: `${result.harness} · ${result.model}` };
+          return { text: result.text, meta: [result.harness, result.model, agent.get().effort].filter(Boolean).join(" · ") };
         } catch (error) {
           throw new Error(signal.aborted ? "Stopped." : noHarnessHint(error instanceof Error ? error.message : String(error)));
         }
       },
     });
-    try { await app.done?.(); } finally { await session?.close(); }
+    try { await app.done?.(); } finally { await agent.close(); }
     return;
   }
 
@@ -262,7 +265,7 @@ export async function runScoutGuide(
         const quiet = () => { stop(); stop = () => {}; };
         let cli = command.cli;
         const io: GuideIO = {
-          context, runtime, args: input.args, last, deps: dependencies,
+          context, runtime, args: input.args, last, deps: dependencies, agent,
           setCli: value => { cli = value; },
           print: out => { quiet(); process.stdout.write(renderAnswer(out, undefined, on)); },
           key: () => { quiet(); return readKey(); },
@@ -286,7 +289,7 @@ export async function runScoutGuide(
       const cancel = () => controller.abort();
       process.once("SIGINT", cancel);
       try {
-        const result = await answerQuestion({
+        const result = await agent.answer({
           prompt: buildGuidePrompt(input.question, {
             version,
             runtime,
@@ -294,14 +297,14 @@ export async function runScoutGuide(
             help: renderScoutHelp(version, true),
             cwd: context.cwd,
             platform: `${process.platform} ${process.arch}`,
-          }, []),
+          }, agent.fresh() ? history : []),
           signal: controller.signal,
         });
         stop();
         const answer = result.text.trim();
         history.push({ question: input.question, answer });
         last = { input: input.question, text: answer };
-        process.stdout.write(`\n${indent(result.text)}\n\n  ${paint(`${result.harness} · ${result.model}`, "ash", on)}\n\n`);
+        process.stdout.write(`\n${indent(result.text)}\n\n  ${paint([result.harness, result.model, agent.get().effort].filter(Boolean).join(" · "), "ash", on)}\n\n`);
       } catch (error) {
         stop();
         const message = controller.signal.aborted
@@ -314,27 +317,25 @@ export async function runScoutGuide(
     }
   } finally {
     footer.release();
-    await session?.close();
+    await agent.close();
   }
 }
 
-/**
- * The guide's one agent session, opened through agent-sessions on first use.
- * Every question is a turn in it, so follow-ups keep their context.
- */
-function guideSession(context: ScoutCommandContext) {
-  const model = ONE_SHOT_DEFAULT_MODELS.codex;
-  let client: Promise<LocalAgentClient> | null = null;
-  return {
-    async answer({ prompt, signal }: { prompt: string; signal: AbortSignal }) {
-      client ??= createLocalAgentClient({ harness: "codex", cwd: context.cwd, systemPrompt: `${GUIDE_SYSTEM}\n\nYou run as Codex (${model}) in a session the scout CLI opened on this machine. Say so if asked which model you are.`, model, warmth: "lazy" });
-      const result = await (await client).turn({ input: prompt, timeoutMs: 120_000, signal });
-      return { text: result.text, harness: result.harness, model };
-    },
-    async close() {
-      if (client) await (await client.catch(() => null))?.close().catch(() => undefined);
-    },
-  };
+/** Flags, then the saved pick, then the harness with more quota left. A flag's model name resolves like /model's. */
+async function startingChoice(
+  context: ScoutCommandContext,
+  dependencies: GuideDependencies,
+  flags: Partial<GuideAgentChoice>,
+): Promise<GuideAgentChoice> {
+  const saved = readSavedGuideChoice();
+  const order = flags.harness || saved?.harness ? [] : await (dependencies.harnessOrder ?? (async () => []))().catch(() => []);
+  const choice = initialGuideChoice(flags, saved, order);
+  if (!flags.model) return choice;
+  const { guideCatalog, loadGuideHarnesses } = await import("./guide-commands.ts");
+  const harnesses = await (dependencies.harnesses ?? (() => loadGuideHarnesses(context)))().catch(() => []);
+  const catalog = guideCatalog(harnesses);
+  const found = resolveGuideModel(flags.model, choice.harness, flags.harness ? { [choice.harness]: catalog[choice.harness] } : catalog);
+  return found ? { ...choice, ...found } : choice;
 }
 
 export function noHarnessHint(detail: string): string {

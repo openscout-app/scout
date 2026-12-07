@@ -24,6 +24,10 @@ import {
   guideSearch, guideSkills, guideWaiting, type GuideActionDependencies,
 } from "./guide-actions.ts";
 import { line, lines, plain, renderCommandList, t, type GuideGroup, type Line } from "./guide-frame.ts";
+import {
+  guideChoiceLabel, isGuideHarness, resolveGuideModel, saveGuideChoice,
+  type GuideAgent, type GuideAgentChoice, type GuideCatalog,
+} from "./guide-agent.ts";
 
 /** What a command gets: the host, its arguments, the last answer, and the keyboard. */
 export type GuideIO = {
@@ -42,6 +46,8 @@ export type GuideIO = {
   key(): Promise<string>;
   /** One line of input, with a prompt. Null when cancelled. */
   read(prompt: string): Promise<string | null>;
+  /** The agent that answers questions, for /model and /effort. */
+  agent?: GuideAgent;
 };
 
 export type GuideCommand = {
@@ -64,6 +70,7 @@ export type GuideCommandDependencies = GuideActionDependencies & {
   harnesses?: () => Promise<GuideHarness[]>;
   quota?: () => Promise<ProviderUsageReport>;
   harnessOrder?: () => Promise<OneShotHarness[]>;
+  saveChoice?: (choice: GuideAgentChoice) => void;
 };
 
 /* ---------- /models ---------- */
@@ -71,7 +78,7 @@ export type GuideCommandDependencies = GuideActionDependencies & {
 export type GuideHarness = { id: string; state: string; models: string[]; efforts: string[] };
 
 /** One line a harness: is it ready, and which models Scout can pick for it. */
-export function guideModelsLines(harnesses: GuideHarness[], guideOrder: OneShotHarness[]): Line[] {
+export function guideModelsLines(harnesses: GuideHarness[], guideOrder: OneShotHarness[], current?: GuideAgentChoice): Line[] {
   if (!harnesses.length) return lines("Scout found no harnesses here. Install Claude Code or Codex, then run scout again.", "signal");
   const width = Math.max(...harnesses.map(h => h.id.length)) + 2;
   const out: Line[] = [line("Harnesses Scout can start, and the models it can pick for each:", "ash"), []];
@@ -91,6 +98,11 @@ export function guideModelsLines(harnesses: GuideHarness[], guideOrder: OneShotH
       ...(ready ? [t(models, h.models.length ? "smoke" : "ash")] : []),
     ]);
   }
+  if (current) {
+    out.push([], [t("The guide answers with "), t(guideChoiceLabel(current), "ember"), t(".")],
+      line("Change it with /model <name> and /effort <level>.", "ash"));
+    return out;
+  }
   const order = guideOrder.length ? guideOrder : (["claude", "codex"] as OneShotHarness[]);
   const answer: Line = [t("The guide answers with ")];
   order.forEach((h, i) => answer.push(...(i ? [t(", then ")] : []), t(`${h} · ${ONE_SHOT_DEFAULT_MODELS[h]}`, "ember")));
@@ -100,7 +112,7 @@ export function guideModelsLines(harnesses: GuideHarness[], guideOrder: OneShotH
 
 export const renderGuideModels = (harnesses: GuideHarness[], order: OneShotHarness[]): string => plain(guideModelsLines(harnesses, order));
 
-async function defaultHarnesses(context: ScoutCommandContext): Promise<GuideHarness[]> {
+export async function loadGuideHarnesses(context: ScoutCommandContext): Promise<GuideHarness[]> {
   const { loadScoutRuntimesReport } = await import("../lib/core/setup/runtimes.ts");
   const report = await loadScoutRuntimesReport(context.cwd, context.env);
   const caps = report.runtimeCapabilities;
@@ -110,6 +122,72 @@ async function defaultHarnesses(context: ScoutCommandContext): Promise<GuideHarn
     models: caps.models.filter(m => m.harnesses.includes(h.id)).map(m => m.id),
     efforts: caps.efforts.filter(e => e.harnesses.includes(h.id)).map(e => e.id),
   }));
+}
+
+/* ---------- /model and /effort ---------- */
+
+export function guideCatalog(harnesses: GuideHarness[]): GuideCatalog {
+  const catalog: GuideCatalog = {};
+  for (const h of harnesses) if (isGuideHarness(h.id)) catalog[h.id] = { models: h.models, efforts: h.efforts };
+  return catalog;
+}
+
+function pick(io: GuideIO, next: GuideAgentChoice, note?: string): Line[] {
+  const before = io.agent!.get();
+  io.agent!.set(next);
+  (io.deps.saveChoice ?? saveGuideChoice)(next);
+  io.setCli?.(["scout", `--model ${next.model}`, ...(next.effort ? [`--effort ${next.effort}`] : [])].join(" "));
+  const out: Line[] = [[t("The guide answers with "), t(guideChoiceLabel(next), "ember"), t(" from the next question.")]];
+  if (note) out.push(line(note, "ash"));
+  if (before.harness !== next.harness) out.push(line("A new session starts; your recent questions go with it.", "ash"));
+  return out;
+}
+
+/** `/model` lists; `/model opus`, `/model codex` or `/model codex sol` switches. */
+export async function guideModel(io: GuideIO): Promise<Line[]> {
+  const harnesses = await (io.deps.harnesses ?? (() => loadGuideHarnesses(io.context)))();
+  if (!io.agent) return guideModelsLines(harnesses, await (io.deps.harnessOrder ?? (async () => []))());
+  const words = io.args.split(/\s+/).filter(Boolean);
+  if (!words.length) return guideModelsLines(harnesses, [], io.agent.get());
+  const current = io.agent.get();
+  const catalog = guideCatalog(harnesses);
+  const named = isGuideHarness(words[0]) ? words[0] : undefined;
+  const name = (named ? words.slice(1) : words).join(" ");
+  const harness = named ?? current.harness;
+  const found = name
+    ? resolveGuideModel(name, harness, named ? { [harness]: catalog[harness] } : catalog)
+    : { harness, model: ONE_SHOT_DEFAULT_MODELS[harness] };
+  if (!found) {
+    return [line(`No ${named ?? "Claude or Codex"} model Scout knows matches "${name}".`, "signal"), [],
+      line("Use /model to see the models for each harness.", "ash")];
+  }
+  const keepEffort = current.effort && catalog[found.harness]?.efforts.includes(current.effort);
+  const dropped = current.effort && !keepEffort ? `Effort ${current.effort} isn't a ${found.harness} level, so it goes back to the default.` : undefined;
+  return pick(io, { ...found, ...(keepEffort ? { effort: current.effort } : {}) }, dropped);
+}
+
+/** `/effort` lists the levels; `/effort high` sets one; `/effort default` clears it. */
+export async function guideEffort(io: GuideIO): Promise<Line[]> {
+  if (!io.agent) return lines("The guide picks its own effort here.", "signal");
+  const current = io.agent.get();
+  const harnesses = await (io.deps.harnesses ?? (() => loadGuideHarnesses(io.context)))();
+  const levels = guideCatalog(harnesses)[current.harness]?.efforts ?? [];
+  const wanted = io.args.trim().toLowerCase();
+  if (!wanted) {
+    return [
+      [t("Effort is "), t(current.effort ?? `${current.harness}'s default`, "ember"), t(".")],
+      ...(levels.length ? [[t(`${current.harness} takes `), t(levels.join(" · "), "smoke"), t(", or default.")] as Line] : []),
+    ];
+  }
+  if (wanted === "default") {
+    const { effort: _drop, ...rest } = current;
+    return pick(io, rest);
+  }
+  if (levels.length && !levels.includes(wanted)) {
+    return [line(`${current.harness} doesn't take effort ${wanted}.`, "signal"), [],
+      [t("Levels: "), t(levels.join(" · "), "smoke"), t(", or default.")]];
+  }
+  return pick(io, { ...current, effort: wanted });
 }
 
 /* ---------- /quota ---------- */
@@ -161,9 +239,20 @@ export const GUIDE_COMMANDS: GuideCommand[] = [
     id: "models", group: "sees", summary: "what Scout can run", cli: "scout runtimes · scout hooks",
     reading: "reading your harnesses…",
     run: async io => guideModelsLines(
-      await (io.deps.harnesses ?? (() => defaultHarnesses(io.context)))(),
-      await (io.deps.harnessOrder ?? (async () => []))(),
+      await (io.deps.harnesses ?? (() => loadGuideHarnesses(io.context)))(),
+      io.agent ? [] : await (io.deps.harnessOrder ?? (async () => []))(),
+      io.agent?.get(),
     ),
+  },
+  {
+    id: "model", group: "sees", summary: "pick the model that answers here", usage: "/model <name>",
+    cli: "scout --model <name>", reading: "reading your harnesses…",
+    run: guideModel,
+  },
+  {
+    id: "effort", group: "sees", summary: "pick how hard it thinks", usage: "/effort <level>",
+    cli: "scout --effort <level>", reading: "reading your harnesses…",
+    run: guideEffort,
   },
   {
     id: "quota", group: "sees", summary: "what your plans have left", cli: "scout providers usage",

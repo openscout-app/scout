@@ -14,6 +14,7 @@ import { createAdapter as createOpenclawAcpAdapter } from "../adapters/openclaw-
 import { createAdapter as createAntigravityAcpAdapter } from "../adapters/antigravity-acp/adapter.js";
 import { createAdapter as createDevinAcpAdapter } from "../adapters/devin-acp/index.js";
 import { createAdapter as createPiAdapter } from "../adapters/pi/index.js";
+import { createAdapter as createClaudeCodeAdapter } from "../adapters/claude-code/index.js";
 import type { SequencedEvent } from "../buffer.js";
 import type { AdapterFactory, AgentSessionStreamEvent, Session } from "../protocol/index.js";
 import { SessionRegistry } from "../registry.js";
@@ -80,9 +81,10 @@ export type {
 } from "./transports/codex-app-server.js";
 import { scoutStateHome } from "../scout-state-paths.js";
 
-export type LocalAgentHarness = "codex" | "pi" | "grok" | "grok-acp" | "kimi" | "cursor" | "opencode" | "devin" | "antigravity" | "openclaw";
-export type LocalAgentResolvedHarness = "codex" | "pi" | "grok" | "kimi" | "cursor" | "opencode" | "devin" | "antigravity" | "openclaw";
+export type LocalAgentHarness = "claude" | "codex" | "pi" | "grok" | "grok-acp" | "kimi" | "cursor" | "opencode" | "devin" | "antigravity" | "openclaw";
+export type LocalAgentResolvedHarness = "claude" | "codex" | "pi" | "grok" | "kimi" | "cursor" | "opencode" | "devin" | "antigravity" | "openclaw";
 export type LocalAgentTransport =
+  | "claude_code"
   | "codex_app_server"
   | "pi_rpc"
   | "grok_acp"
@@ -224,6 +226,10 @@ function resolveLocalTransport(
   harness: LocalAgentResolvedHarness,
   requested: LocalAgentTransport | undefined,
 ): LocalAgentTransport {
+  if (harness === "claude") {
+    if (requested && requested !== "claude_code") throw new Error(`Local harness claude does not support transport ${requested}.`);
+    return "claude_code";
+  }
   if (harness === "antigravity") {
     if (requested && requested !== "antigravity_acp") throw new Error(`Local harness antigravity does not support transport ${requested}.`);
     return "antigravity_acp";
@@ -284,6 +290,7 @@ export function defaultOpenCodeTransport(
 }
 
 function adapterSpecForTransport(transport: LocalAgentTransport): LocalAdapterSpec {
+  if (transport === "claude_code") return { adapterType: "claude-code", createAdapter: createClaudeCodeAdapter };
   if (transport === "openclaw_acp") {
     return { adapterType: "openclaw-acp", createAdapter: createOpenclawAcpAdapter };
   }
@@ -342,6 +349,7 @@ function adapterSpecForTransport(transport: LocalAgentTransport): LocalAdapterSp
 }
 
 function localSessionName(harness: LocalAgentResolvedHarness): string {
+  if (harness === "claude") return "Local Claude Code";
   if (harness === "openclaw") return "Local OpenClaw ACP";
   if (harness === "codex") {
     return "Local Codex";
@@ -362,6 +370,17 @@ function buildAdapterOptions(options: {
   reuseKey?: string;
   adapterOptions?: Record<string, unknown>;
 }): Record<string, unknown> {
+  if (options.transport === "claude_code") {
+    // Claude Code takes these as launch flags: --model, --effort, --system-prompt, --resume.
+    return {
+      ...(options.adapterOptions ?? {}),
+      ...(options.model ? { model: options.model } : {}),
+      ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+      ...(options.systemPrompt ? { systemPrompt: options.systemPrompt } : {}),
+      ...(options.reuseKey ? { resume: options.reuseKey } : {}),
+    };
+  }
+
   if (options.transport === "pi_rpc") {
     return {
       ...(options.adapterOptions ?? {}),
@@ -665,6 +684,8 @@ function metadataFromSnapshot(snapshot: SessionState | null, turn: TurnState | u
   const observedAt = nestedRecord(snapshot.session.providerMeta, "acp")?.configObservedAt;
   return {
     adapterType: snapshot.session.adapterType,
+    ...(model ? { model } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(snapshot.session.adapterType === "antigravity-acp" && typeof observedAt === "number" ? {
       observedRuntime: { harness: "antigravity", model, reasoningEffort },
       observedRuntimeAt: observedAt,
@@ -878,7 +899,7 @@ export async function createLocalAgentClient(
     },
   });
   const sessionId = options.sessionId?.trim() || options.reuseKey?.trim() || randomUUID();
-  const sessionSystemPromptAppliedByAdapter = transport === "pi_rpc";
+  const sessionSystemPromptAppliedByAdapter = transport === "pi_rpc" || transport === "claude_code";
   let active: ActiveLocalSession | null = null;
   let closed = false;
   let turnCount = 0;
