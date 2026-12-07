@@ -58,7 +58,7 @@ const ToggleAuxPaneResult = z.object({ isError: z.boolean().optional() }).passth
 const app = new App({ name: "Scout Artifacts & Flights", version: "0.3.1" }, {});
 
 let payload: ArtifactsPayload = { shows: [], flights: [] };
-let activeTab: "all" | "artifacts" | "flights" = "all";
+let activeTab: "all" | "radar" | "flights" | "rooms" | "decisions" | "artifacts" | "desktop" = "all";
 let flightFilter: "all" | "live" | "failed" = "all";
 let loading = false;
 let refreshSpinning = false;
@@ -77,6 +77,19 @@ let previewLoadingPath: string | null = null;
 let statusBanner: string | null = null;
 let openFollowFlightId: string | null = null;
 let followFrameNonce = 0;
+
+// Lazy-loaded unified Control Plane state
+let radarData: Record<string, any> | null = null;
+let radarLoading = false;
+let expandedRadarRef: string | null = null;
+let radarBriefs = new Map<string, Record<string, any>>();
+let roomsData: Record<string, any> | null = null;
+let roomsLoading = false;
+let roomsDraft = "";
+let decisionsData: Array<Record<string, any>> | null = null;
+let decisionsLoading = false;
+let desktopData: Record<string, any> | null = null;
+let desktopLoading = false;
 
 function escapeHtml(text: string): string {
   return text
@@ -405,6 +418,279 @@ function renderPreviewDrawer(canContext: boolean): string {
   `;
 }
 
+async function loadRadarTab() {
+  if (radarLoading) return;
+  radarLoading = true;
+  render();
+  try {
+    const res = await app.callServerTool({ name: "scout_radar_snapshot", arguments: { mode: "local", limit: 20 } });
+    radarData = ((res as any)?.structuredContent ?? { sessions: [], machines: [] }) as Record<string, any>;
+  } catch {
+    radarData = { sessions: [], machines: [] };
+  } finally {
+    radarLoading = false;
+    render();
+  }
+}
+
+async function loadRoomsTab() {
+  if (roomsLoading) return;
+  roomsLoading = true;
+  render();
+  try {
+    const res = await app.callServerTool({ name: "scout_rooms_snapshot", arguments: { view: "inbox", limit: 25 } });
+    roomsData = ((res as any)?.structuredContent ?? { messages: [] }) as Record<string, any>;
+  } catch {
+    roomsData = { messages: [] };
+  } finally {
+    roomsLoading = false;
+    render();
+  }
+}
+
+async function loadDecisionsTab() {
+  if (decisionsLoading) return;
+  decisionsLoading = true;
+  render();
+  try {
+    const res = await app.callServerTool({ name: "scout_decisions_snapshot", arguments: { all: false } });
+    const sc = (res as any)?.structuredContent ?? {};
+    decisionsData = Array.isArray(sc.decisions) ? sc.decisions : sc.decision ? [sc.decision] : [];
+  } catch {
+    decisionsData = [];
+  } finally {
+    decisionsLoading = false;
+    render();
+  }
+}
+
+async function loadDesktopTab() {
+  if (desktopLoading) return;
+  desktopLoading = true;
+  render();
+  try {
+    const res = await app.callServerTool({ name: "scout_viewport_snapshot", arguments: { includeWindows: true } });
+    desktopData = ((res as any)?.structuredContent ?? { windows: [], displays: [] }) as Record<string, any>;
+  } catch {
+    desktopData = { windows: [], displays: [] };
+  } finally {
+    desktopLoading = false;
+    render();
+  }
+}
+
+async function refreshActive() {
+  if (activeTab === "radar") return loadRadarTab();
+  if (activeTab === "rooms") return loadRoomsTab();
+  if (activeTab === "decisions") return loadDecisionsTab();
+  if (activeTab === "desktop") return loadDesktopTab();
+  return refresh();
+}
+
+function renderRadarTab(canContext: boolean, canMessage: boolean): string {
+  if (radarLoading && !radarData) return `<div class="empty">Loading live session radar…</div>`;
+  const sessions: Array<Record<string, any>> = Array.isArray(radarData?.sessions) ? radarData.sessions : [];
+  const machines: Array<Record<string, any>> = Array.isArray(radarData?.machines) ? radarData.machines : [];
+  return `
+    <section class="section">
+      <div class="sec-bar"><span class="sec-head">Observed Sessions</span><span class="muted-dim">${sessions.length}</span></div>
+      ${
+        sessions.length === 0
+          ? `<div class="empty">No active or recent observed sessions.</div>`
+          : `<div class="ledger-rule"></div>
+            ${sessions
+              .map((s) => {
+                const ref = String(s.ref || s.id || s.sessionId || s.linkedAgentId || "session");
+                const st = String(s.state || s.activity || s.status || "idle").toLowerCase();
+                const tone = st.includes("wait") || st.includes("block") ? "warn" : st.includes("work") || st.includes("run") || st.includes("active") ? "run" : "muted";
+                const label = String(s.linkedAgentId || s.harness || ref.slice(0, 14));
+                const summary = String(s.headline || s.goal || s.repo || "—");
+                const isOpen = expandedRadarRef === ref;
+                const brief = radarBriefs.get(ref);
+                return `
+                  <div class="ledger-row ledger-row-radar ${isOpen ? "selected" : ""}" data-panel-peek="${escapeHtml(ref)}">
+                    <div class="cell-primary">
+                      <span class="chev">${isOpen ? "▾" : "▸"}</span>
+                      <span class="dot dot-${tone}"></span>
+                      <span class="row-label">${escapeHtml(label)}</span>
+                    </div>
+                    <span class="row-sub">${escapeHtml(summary)}</span>
+                    <span class="muted-dim col-r">${escapeHtml(relAge(s.updatedAt ?? s.lastActivityAt))}</span>
+                  </div>
+                  ${
+                    isOpen
+                      ? `<div class="inspector">
+                          <div class="kv-grid">
+                            <span class="kv-k">Ref</span><span class="kv-v">${escapeHtml(ref)}</span>
+                            ${brief?.branch || s.branch ? `<span class="kv-k">Branch</span><span class="kv-v">${escapeHtml(String(brief?.branch ?? s.branch))}</span>` : ""}
+                            ${brief?.goal ? `<span class="kv-k">Goal</span><span class="kv-v">${escapeHtml(String(brief.goal))}</span>` : ""}
+                          </div>
+                          <div class="inline-actions">
+                            ${canContext ? `<button class="btn" data-attach-radar="${escapeHtml(ref)}" type="button">Attach</button>` : ""}
+                            ${canMessage ? `<button class="btn" data-ask-radar="${escapeHtml(ref)}" type="button">Follow up</button>` : ""}
+                          </div>
+                        </div>`
+                      : ""
+                  }
+                `;
+              })
+              .join("")}`
+      }
+    </section>
+    ${
+      machines.length > 0
+        ? `<section class="section">
+            <div class="sec-bar"><span class="sec-head">Mesh Hosts</span><span class="muted-dim">${machines.length}</span></div>
+            <div class="ledger-rule"></div>
+            ${machines
+              .map((m) => {
+                const name = String(m.name || m.hostName || m.nodeId || m.id || "host");
+                const ok = m.reachable !== false && m.online !== false && !m.reason;
+                return `
+                  <div class="ledger-row ledger-row-radar">
+                    <div class="cell-primary">
+                      <span class="dot dot-${ok ? "ok" : "err"}"></span>
+                      <span class="row-label">${escapeHtml(name)}</span>
+                    </div>
+                    <span class="row-sub">${escapeHtml(String(ok ? (m.status || "online") : (m.reason || "offline")))}</span>
+                    <span class="muted-dim col-r">${m.local || m.isLocal ? "local" : "mesh"}</span>
+                  </div>
+                `;
+              })
+              .join("")}
+          </section>`
+        : ""
+    }
+  `;
+}
+
+function renderRoomsTab(canContext: boolean): string {
+  if (roomsLoading && !roomsData) return `<div class="empty">Loading rooms & inbox…</div>`;
+  const inbox: Array<Record<string, any>> = Array.isArray(roomsData?.messages) ? roomsData.messages : [];
+  const shared: Array<Record<string, any>> = Array.isArray(roomsData?.sharedMessages) ? roomsData.sharedMessages : [];
+  const list = inbox.length > 0 ? inbox : shared;
+  const targetChannel = String(roomsData?.channel || "shared");
+  return `
+    <section class="section">
+      <div class="sec-bar"><span class="sec-head">${inbox.length > 0 ? "Inbox" : `#${escapeHtml(targetChannel)}`}</span><span class="muted-dim">${list.length}</span></div>
+      ${
+        list.length === 0
+          ? `<div class="empty">No recent broker messages.</div>`
+          : `<div class="room-list">
+              ${list
+                .slice(-16)
+                .map((m, idx) => {
+                  const author = String(m.senderId || m.author || m.from || "agent");
+                  const body = String(m.body || m.text || m.summary || "");
+                  return `
+                    <div class="room-msg">
+                      <div class="room-msg-head">
+                        <div class="head-left">
+                          <span class="agent">${escapeHtml(author)}</span>
+                          ${m.channel ? `<span class="meta-tag">#${escapeHtml(String(m.channel))}</span>` : ""}
+                          <span class="muted-dim">${escapeHtml(relAge(m.createdAt ?? m.ts))}</span>
+                        </div>
+                        ${canContext ? `<button class="btn btn-ghost" data-pull-room-msg="${idx}" type="button">Pull</button>` : ""}
+                      </div>
+                      <div class="inspector-copy">${escapeHtml(body)}</div>
+                    </div>
+                  `;
+                })
+                .join("")}
+            </div>`
+      }
+      <form class="followup" id="panel-room-form" style="margin-top:8px;">
+        <input class="input" id="panel-room-input" type="text" value="${escapeHtml(roomsDraft)}" placeholder="Post to #${escapeHtml(targetChannel)}…" />
+        <button class="btn" type="submit">Post</button>
+      </form>
+    </section>
+  `;
+}
+
+function renderDecisionsTab(canContext: boolean, canMessage: boolean): string {
+  if (decisionsLoading && !decisionsData) return `<div class="empty">Loading operator decisions…</div>`;
+  const list = decisionsData ?? [];
+  if (list.length === 0) return `<div class="empty">No open operator decisions.</div>`;
+  return `
+    <section class="section">
+      <div class="sec-bar"><span class="sec-head">Open Decisions</span><span class="muted-dim">${list.length}</span></div>
+      ${list
+        .map((d, idx) => {
+          const id = String(d.id || d.questionId || d.taskId || `dec-${idx}`);
+          const title = String(d.card?.title || d.title || d.question || d.prompt || `Decision ${id}`);
+          const body = String(d.card?.summary || d.summary || d.context || "");
+          const options: unknown[] = Array.isArray(d.card?.options) ? d.card.options : Array.isArray(d.options) ? d.options : [];
+          return `
+            <div class="room-msg">
+              <div class="room-msg-head">
+                <div class="head-left">
+                  <span class="dot dot-warn"></span>
+                  <span class="agent">${escapeHtml(title)}</span>
+                </div>
+                ${canContext ? `<button class="btn btn-ghost" data-attach-dec="${idx}" type="button">Attach</button>` : ""}
+              </div>
+              ${body && body !== title ? `<div class="inspector-copy">${escapeHtml(body)}</div>` : ""}
+              ${
+                options.length && canMessage
+                  ? `<div class="files" style="margin-top:6px;">
+                      ${options
+                        .map((o) => {
+                          const lbl = typeof o === "string" ? o : String((o as any)?.label || (o as any)?.title || (o as any)?.id || "Option");
+                          return `<button class="btn" data-answer-dec="${escapeHtml(id)}" data-answer-val="${escapeHtml(lbl)}" type="button">${escapeHtml(lbl)}</button>`;
+                        })
+                        .join("")}
+                    </div>`
+                  : ""
+              }
+            </div>
+          `;
+        })
+        .join("")}
+    </section>
+  `;
+}
+
+function renderDesktopTab(): string {
+  if (desktopLoading && !desktopData) return `<div class="empty">Loading desktop & computer state…</div>`;
+  const status = desktopData?.status as Record<string, any> | undefined;
+  const ds = desktopData?.driveStatus as Record<string, any> | undefined;
+  const lease = ds?.active ?? ds?.activeLease ?? (Array.isArray(ds?.leases) ? ds.leases.find((l: any) => l?.active || l?.state === "active") : null);
+  const windows: Array<Record<string, any>> = Array.isArray(desktopData?.windows) ? desktopData.windows : [];
+  return `
+    <section class="section">
+      <div class="sec-bar">
+        <span class="sec-head">Scout Computer</span>
+        <div class="inline-actions">
+          ${lease ? `<button class="btn btn-ghost" data-vp-ctrl="pip" type="button">PiP</button><button class="btn btn-ghost" data-vp-ctrl="release" type="button">Release</button>` : ""}
+          <button class="btn btn-ghost" data-vp-ctrl="undo_wm" type="button">Undo WM</button>
+        </div>
+      </div>
+      <div class="kv-grid">
+        <span class="kv-k">Status</span><span class="kv-v">${status?.available ? "Reachable" : "Unavailable"}</span>
+        <span class="kv-k">Drive</span><span class="kv-v">${lease ? escapeHtml(String(lease.task || lease.leaseId || "Active lease")) : "Idle"}</span>
+        <span class="kv-k">Windows</span><span class="kv-v">${windows.length} visible</span>
+      </div>
+      ${
+        windows.length > 0
+          ? `<div class="ledger-rule" style="margin-top:10px;"></div>
+            ${windows
+              .slice(0, 12)
+              .map((w) => `
+                <div class="ledger-row ledger-row-radar">
+                  <div class="cell-primary">
+                    <span class="row-label">${escapeHtml(String(w.app || w.bundleId || `#${w.windowId}`))}</span>
+                  </div>
+                  <span class="row-sub">${escapeHtml(String(w.bundleId || ""))}</span>
+                  <span class="muted-dim col-r">d${escapeHtml(String(w.display ?? 0))}</span>
+                </div>
+              `)
+              .join("")}`
+          : ""
+      }
+    </section>
+  `;
+}
+
 function render() {
   const root = document.getElementById("app");
   if (!root) return;
@@ -441,8 +727,12 @@ function render() {
       <nav class="tabbar" aria-label="Scout sections">
         <div class="tabs">
           <button class="tab ${activeTab === "all" ? "active" : ""}" data-tab="all" type="button">Overview</button>
-          <button class="tab ${activeTab === "artifacts" ? "active" : ""}" data-tab="artifacts" type="button">Previews <span class="tab-num">${shows.length}</span></button>
+          <button class="tab ${activeTab === "radar" ? "active" : ""}" data-tab="radar" type="button">Radar</button>
           <button class="tab ${activeTab === "flights" ? "active" : ""}" data-tab="flights" type="button">Flights <span class="tab-num">${allFlights.length}</span></button>
+          <button class="tab ${activeTab === "rooms" ? "active" : ""}" data-tab="rooms" type="button">Rooms</button>
+          <button class="tab ${activeTab === "decisions" ? "active" : ""}" data-tab="decisions" type="button">Decisions</button>
+          <button class="tab ${activeTab === "artifacts" ? "active" : ""}" data-tab="artifacts" type="button">Previews <span class="tab-num">${shows.length}</span></button>
+          <button class="tab ${activeTab === "desktop" ? "active" : ""}" data-tab="desktop" type="button">Desktop</button>
         </div>
         ${
           showFlightsSection
@@ -467,6 +757,10 @@ function render() {
       ${renderPreviewDrawer(canContext)}
 
       <main class="body">
+        ${activeTab === "radar" ? renderRadarTab(canContext, canMessage) : ""}
+        ${activeTab === "rooms" ? renderRoomsTab(canContext) : ""}
+        ${activeTab === "decisions" ? renderDecisionsTab(canContext, canMessage) : ""}
+        ${activeTab === "desktop" ? renderDesktopTab() : ""}
         ${
           showArtifactsSection
             ? `<section class="section">
@@ -654,7 +948,7 @@ function render() {
     </div>
   `;
 
-  document.getElementById("btn-refresh")?.addEventListener("click", () => void refresh());
+  document.getElementById("btn-refresh")?.addEventListener("click", () => void refreshActive());
   document.getElementById("btn-dismiss-banner")?.addEventListener("click", () => {
     statusBanner = null;
     render();
@@ -674,6 +968,116 @@ function render() {
     tabBtn.addEventListener("click", () => {
       activeTab = tabBtn.dataset.tab as typeof activeTab;
       render();
+      if (activeTab === "radar" && !radarData) void loadRadarTab();
+      if (activeTab === "rooms" && !roomsData) void loadRoomsTab();
+      if (activeTab === "decisions" && !decisionsData) void loadDecisionsTab();
+      if (activeTab === "desktop" && !desktopData) void loadDesktopTab();
+    });
+  }
+
+  for (const row of Array.from(document.querySelectorAll<HTMLElement>("[data-panel-peek]"))) {
+    row.addEventListener("click", () => {
+      const ref = row.dataset.panelPeek ?? "";
+      if (!ref) return;
+      if (expandedRadarRef === ref) {
+        expandedRadarRef = null;
+        render();
+        return;
+      }
+      expandedRadarRef = ref;
+      render();
+      if (!radarBriefs.has(ref)) {
+        void app
+          .callServerTool({ name: "scout_session_peek", arguments: { ref } })
+          .then((res) => {
+            const sc = (res as any)?.structuredContent;
+            if (sc && typeof sc === "object") {
+              radarBriefs.set(ref, sc);
+              render();
+            }
+          })
+          .catch(() => {});
+      }
+    });
+  }
+
+  for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>("[data-attach-radar]"))) {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const ref = btn.dataset.attachRadar ?? "";
+      const brief = radarBriefs.get(ref);
+      attachText(`Scout session ${ref}${brief ? `:\n${JSON.stringify(brief, null, 2)}` : ""}`);
+    });
+  }
+
+  for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>("[data-ask-radar]"))) {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const ref = btn.dataset.askRadar ?? "";
+      void app.sendMessage({ role: "user", content: [{ type: "text", text: `Inspect and follow up on Scout session ${ref}.` }] }).catch(() => {});
+    });
+  }
+
+  for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>("[data-pull-room-msg]"))) {
+    btn.addEventListener("click", () => {
+      const list: Array<Record<string, any>> = Array.isArray(roomsData?.messages) && roomsData.messages.length > 0 ? roomsData.messages : (roomsData?.sharedMessages ?? []);
+      const msg = list.slice(-16)[Number(btn.dataset.pullRoomMsg)];
+      if (!msg) return;
+      attachText(`Scout message from ${msg.senderId || msg.author || "agent"}:\n${msg.body || msg.text || ""}`);
+    });
+  }
+
+  const roomInput = document.getElementById("panel-room-input") as HTMLInputElement | null;
+  roomInput?.addEventListener("input", () => {
+    roomsDraft = roomInput.value;
+  });
+  document.getElementById("panel-room-form")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const body = roomsDraft.trim();
+    if (!body) return;
+    const channel = String(roomsData?.channel || "shared");
+    roomsDraft = "";
+    render();
+    void app
+      .callServerTool({ name: "scout_rooms_reply", arguments: { channel, body } })
+      .then(() => {
+        statusBanner = `Posted to #${channel}.`;
+        void loadRoomsTab();
+      })
+      .catch(() => {
+        statusBanner = "Could not post message.";
+        render();
+      });
+  });
+
+  for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>("[data-attach-dec]"))) {
+    btn.addEventListener("click", () => {
+      const dec = decisionsData?.[Number(btn.dataset.attachDec)];
+      if (dec) attachText(`Scout decision:\n${JSON.stringify(dec, null, 2)}`);
+    });
+  }
+
+  for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>("[data-answer-dec]"))) {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.answerDec ?? "";
+      const val = btn.dataset.answerVal ?? "";
+      void app.sendMessage({ role: "user", content: [{ type: "text", text: `Answer Scout decision ${id}: ${val}` }] }).catch(() => {});
+    });
+  }
+
+  for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>("[data-vp-ctrl]"))) {
+    btn.addEventListener("click", () => {
+      const action = btn.dataset.vpCtrl as "pip" | "release" | "undo_wm";
+      void app
+        .callServerTool({ name: "scout_viewport_control", arguments: { action } })
+        .then((res) => {
+          statusBanner = String((res as any)?.structuredContent?.detail ?? `Ran ${action}.`);
+          void loadDesktopTab();
+        })
+        .catch(() => {
+          statusBanner = `Action ${action} failed.`;
+          render();
+        });
     });
   }
 

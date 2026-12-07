@@ -53,9 +53,13 @@ export function registerOperationTools(
       operation: OperationDefinition<any, any>,
       input: Record<string, unknown>,
     ) => Promise<Record<string, unknown>> | Record<string, unknown>;
+    toolMetaFor?: (
+      operation: OperationDefinition<any, any>,
+    ) => Record<string, unknown> | undefined;
   } = {},
 ): void {
   for (const operation of operations) {
+    const meta = options.toolMetaFor?.(operation);
     server.registerTool(
       operation.mcpName,
       {
@@ -68,6 +72,7 @@ export function registerOperationTools(
           destructiveHint: operation.annotations.destructive,
           openWorldHint: operation.annotations.openWorld,
         },
+        ...(meta ? { _meta: meta } : {}),
       },
       async (rawInput: Record<string, unknown>) => {
         const input = options.enrichInput
@@ -80,8 +85,12 @@ export function registerOperationTools(
               method: operation.method,
               body: JSON.stringify(input),
             });
+        const structuredContent = result && typeof result === "object" && !Array.isArray(result)
+          ? { ...(result as Record<string, unknown>), _operation: operation.mcpName }
+          : undefined;
         return {
           content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }],
+          ...(structuredContent ? { structuredContent } : {}),
         };
       },
     );

@@ -20,9 +20,13 @@ import { registerComputerTools } from "./computer-tools.ts";
 import { registerMemoryTools } from "./memory-tools.ts";
 import { registerWindowTools } from "./window-tools.ts";
 import {
+  detectBeforeAfterPairs,
   readSafeArtifactPreview,
   registerScoutMcpApps,
+  SCOUT_DECISION_TOOL_META,
   SCOUT_FLIGHT_TAIL_TOOL_META,
+  SCOUT_RADAR_TOOL_META,
+  SCOUT_ROOMS_TOOL_META,
   SCOUT_SHOW_PREVIEW_TOOL_META,
 } from "./mcp-apps.ts";
 import { loadScoutMeshOverview, renderScoutMeshOverviewLines, type ScoutMeshMachine, type ScoutMeshOverview } from "../lib/core/mesh/overview.ts";
@@ -86,7 +90,11 @@ import {
   type DiagnosticOptions,
   type DiagnosticReceipt,
 } from "@openscout/runtime/setup";
-import { detectCodingAgentHost } from "@openscout/runtime";
+import {
+  createScoutComputerClient,
+  createScoutWindowManager,
+  detectCodingAgentHost,
+} from "@openscout/runtime";
 import { resolveHost, resolveOperatorName, resolveWebPort } from "@openscout/runtime/config";
 import { hostname } from "node:os";
 import * as z from "zod/v4";
@@ -104,6 +112,7 @@ import {
   listScoutAgents,
   loadScoutFlight,
   loadScoutInvocationLifecycle,
+  loadScoutInvocationSnapshot,
   loadScoutBrokerContext,
   loadScoutMessages,
   readScoutBrokerFeed,
@@ -700,6 +709,15 @@ type ScoutMcpDependencies = {
     baseUrl: string,
     invocationId: string,
   ) => Promise<ScoutInvocationLifecycleRecord | null>;
+  /** The prompt an invocation carried and the node it targets, for the inline tracker card. */
+  getInvocationContext?: (
+    baseUrl: string,
+    invocationId: string,
+  ) => Promise<{ prompt: string | null; targetNodeId: string | null } | null>;
+  /** This broker's own node, used to label a target on this machine as `local`. */
+  getLocalNode?: (
+    baseUrl: string,
+  ) => Promise<{ id: string | null; name: string | null; hostName: string | null } | null>;
   readLabelBrief: (
     label: string,
     baseUrl: string,
@@ -3562,6 +3580,20 @@ function defaultScoutMcpDependencies(
     getFlight: (baseUrl, flightId) => loadScoutFlight(baseUrl, flightId),
     getInvocationLifecycle: (baseUrl, invocationId) =>
       loadScoutInvocationLifecycle(baseUrl, invocationId),
+    getInvocationContext: async (baseUrl, invocationId) => {
+      const snapshot = await loadScoutInvocationSnapshot(baseUrl, invocationId);
+      if (!snapshot?.invocation) return null;
+      return {
+        prompt: typeof snapshot.invocation.task === "string" ? snapshot.invocation.task : null,
+        targetNodeId: snapshot.invocation.targetNodeId ?? null,
+      };
+    },
+    getLocalNode: async (baseUrl) => {
+      const response = await fetch(new URL("/v1/node", baseUrl), { headers: { accept: "application/json" } });
+      if (!response.ok) return null;
+      const node = await response.json() as { id?: string; name?: string; hostName?: string };
+      return { id: node.id ?? null, name: node.name ?? null, hostName: node.hostName ?? null };
+    },
     readLabelBrief: (label, baseUrl) => readScoutLabelBrief(label, baseUrl),
     readLabelFeed: (label, baseUrl, options) =>
       readScoutLabelFeed(label, options, baseUrl),
@@ -3674,9 +3706,11 @@ export function createScoutMcpServer(options: {
   registerIntegrationTools(server, aliasBrokerRequest, { env, get defaultCurrentDirectory() { return options.defaultCurrentDirectory; } });
   registerDiffTools(server, aliasBrokerRequest);
   registerBrowserTools(server);
-  registerComputerTools(server);
+  const computerClient = createScoutComputerClient();
+  const windowManager = createScoutWindowManager();
+  registerComputerTools(server, computerClient);
   registerMemoryTools(server, { env });
-  registerWindowTools(server);
+  registerWindowTools(server, windowManager);
   const configuredWebPort = (env.OPENSCOUT_WEB_PORT ?? env.SCOUT_WEB_PORT ?? "").trim();
   const extraFrameDomains = [
     deps.resolveBrokerUrl(),
@@ -3684,12 +3718,54 @@ export function createScoutMcpServer(options: {
       ? [`http://127.0.0.1:${configuredWebPort}`, `http://localhost:${configuredWebPort}`]
       : []),
   ];
+  // Card context for the inline tracker: the prompt sent and whether the worker is
+  // on this node. Both are fixed for an invocation, so read them once per invocation.
+  const appInvocationContext = new Map<string, Promise<{ prompt: string | null; targetNodeId: string | null }>>();
+  let appLocalNode: Promise<{ id: string | null; name: string | null; hostName: string | null }> | null = null;
+  const readAppInvocationContext = (brokerUrl: string, invocationId: string) => {
+    let pending = appInvocationContext.get(invocationId);
+    if (!pending) {
+      pending = (deps.getInvocationContext?.(brokerUrl, invocationId) ?? Promise.resolve(null))
+        .then((context) => context ?? { prompt: null, targetNodeId: null })
+        .catch(() => {
+          appInvocationContext.delete(invocationId);
+          return { prompt: null, targetNodeId: null };
+        });
+      appInvocationContext.set(invocationId, pending);
+    }
+    return pending;
+  };
+  const readAppLocalNode = (brokerUrl: string) => {
+    appLocalNode ??= (deps.getLocalNode?.(brokerUrl) ?? Promise.resolve(null))
+      .then((node) => node ?? { id: null, name: null, hostName: null })
+      .catch(() => {
+        appLocalNode = null;
+        return { id: null, name: null, hostName: null };
+      });
+    return appLocalNode;
+  };
+
   registerScoutMcpApps(server, {
     frameDomains: extraFrameDomains,
     getFlight: async (flightId) => {
       const brokerUrl = deps.resolveBrokerUrl();
       const flight = await deps.getFlight(brokerUrl, flightId);
       if (!flight) return null;
+      const [invocationContext, localNode] = await Promise.all([
+        flight.invocationId
+          ? readAppInvocationContext(brokerUrl, flight.invocationId)
+          : Promise.resolve({ prompt: null, targetNodeId: null }),
+        readAppLocalNode(brokerUrl),
+      ]);
+      const targetNodeId = invocationContext.targetNodeId
+        ?? metadataStringValue(flight.metadata, "targetNodeId");
+      const agentHost = flight.targetAgentId?.includes(".")
+        ? flight.targetAgentId.slice(flight.targetAgentId.indexOf(".") + 1)
+        : null;
+      const hostIsLocal = targetNodeId
+        ? Boolean(localNode.id && targetNodeId === localNode.id)
+        : localNode.id !== null
+          && (!agentHost || [localNode.name, localNode.hostName].some((name) => name && name.toLowerCase().startsWith(agentHost.toLowerCase())));
       const follow = buildScoutFollowArtifacts({
         flight,
         flightId: flight.id,
@@ -3714,6 +3790,10 @@ export function createScoutMcpServer(options: {
         completedAt: flight.completedAt ?? null,
         lastActivityAt: flight.metadata?.lastActivityAt ? Number(flight.metadata.lastActivityAt) : null,
         followUrl: follow.followUrl ?? follow.links.follow ?? null,
+        workUrl: follow.links.work ?? null,
+        prompt: invocationContext.prompt,
+        hostIsLocal,
+        hostName: hostIsLocal ? (localNode.name ?? localNode.hostName ?? agentHost) : agentHost,
       };
     },
     cancelFlight: (flightId) => cancelScoutFlight(deps.resolveBrokerUrl(), flightId),
@@ -3795,6 +3875,168 @@ export function createScoutMcpServer(options: {
         };
       });
     },
+    readRadar: async ({ mode, on, limit }) => {
+      const cap = limit ?? 20;
+      if (mode === "hosts") {
+        const load = deps.loadMeshOverview ?? ((machine?: string) => loadScoutMeshOverview(machine ? { machine } : {}));
+        const overview = await load(on?.trim() || undefined).catch(() => null);
+        return { mode: "hosts", ...(overview ? (overview as unknown as Record<string, unknown>) : { machines: [] }) };
+      }
+      if (mode === "fleet") {
+        const fleet = await (deps.readSessionFleetRadar ?? ((input) => readObservedSessionFleetRadar({ env }, input)))({
+          limit: cap,
+        }).catch(() => null);
+        const hosts = await (deps.loadMeshOverview ?? (() => loadScoutMeshOverview({})))().catch(() => null);
+        return {
+          mode: "fleet",
+          ...(fleet ? (fleet as unknown as Record<string, unknown>) : {}),
+          ...(hosts ? { machines: (hosts as any).machines ?? [] } : {}),
+        };
+      }
+      const radar = await (deps.readSessionRadar ?? ((input) => readObservedSessionRadar({ env }, input)))({
+        ...(on ? { on } : {}),
+        limit: cap,
+      }).catch(() => null);
+      const hosts = await (deps.loadMeshOverview ?? (() => loadScoutMeshOverview({})))().catch(() => null);
+      return {
+        mode: "local",
+        ...(radar ? (radar as unknown as Record<string, unknown>) : { sessions: [] }),
+        ...(hosts ? { machines: (hosts as any).machines ?? [] } : {}),
+      };
+    },
+    peekSession: async ({ ref, on }) => {
+      const brief = await (deps.readSessionBrief ?? ((input) => readObservedSessionBrief({ env }, input)))({
+        ref,
+        ...(on ? { on } : {}),
+      });
+      return brief as unknown as Record<string, unknown>;
+    },
+    readRooms: async ({ view, channel, roomId, limit }) => {
+      const brokerUrl = deps.resolveBrokerUrl();
+      const cap = limit ?? 30;
+      const resolvedCurrentDirectory = resolveToolCurrentDirectory(undefined, options.defaultCurrentDirectory);
+      const resolvedSenderId = await resolveMcpSenderId(deps, undefined, resolvedCurrentDirectory, env).catch(() => "operator");
+      if (view === "room" && roomId) {
+        const roomData = await aliasBrokerRequest<Record<string, unknown>>(
+          `/v1/rooms/${encodeURIComponent(roomId)}/messages?limit=${encodeURIComponent(String(cap))}`,
+        ).catch(() => ({ messages: [] }));
+        return { view: "room", roomId, senderId: resolvedSenderId, ...roomData };
+      }
+      if (view === "channel") {
+        const resolvedChannel = channel?.trim() || "shared";
+        const messages = await deps.loadMessages({
+          channel: resolvedChannel,
+          limit: cap,
+          baseUrl: brokerUrl,
+        }).catch(() => []);
+        return { view: "channel", channel: resolvedChannel, senderId: resolvedSenderId, messages };
+      }
+      if (view === "feed") {
+        const feed = await deps.readBrokerFeed({
+          agentId: resolvedSenderId,
+          since: null,
+          limit: cap,
+          includeAcknowledged: false,
+          baseUrl: brokerUrl,
+        }).catch(() => null);
+        return { view: "feed", ...(feed ?? { agentId: resolvedSenderId, items: [], counts: { items: 0 } }) };
+      }
+      if (view === "chat") {
+        const status = await chatListeningRequest({ env }, "status", { agentId: resolvedSenderId }).catch(() => ({ subscriptions: [] }));
+        return { view: "chat_status", agentId: resolvedSenderId, ...(status && typeof status === "object" ? (status as Record<string, unknown>) : {}) };
+      }
+      const [inbox, shared, chatStatus] = await Promise.all([
+        deps.loadMessages({ participantId: resolvedSenderId, inboxOnly: true, limit: cap, baseUrl: brokerUrl }).catch(() => []),
+        deps.loadMessages({ channel: channel?.trim() || "shared", limit: Math.min(cap, 20), baseUrl: brokerUrl }).catch(() => []),
+        chatListeningRequest({ env }, "status", { agentId: resolvedSenderId }).catch(() => null),
+      ]);
+      return {
+        view: "inbox",
+        senderId: resolvedSenderId,
+        channel: channel?.trim() || "shared",
+        messages: inbox,
+        sharedMessages: shared,
+        chatStatus,
+      };
+    },
+    replyRoom: async ({ channel, roomId, body, replyTo }) => {
+      const resolvedCurrentDirectory = resolveToolCurrentDirectory(undefined, options.defaultCurrentDirectory);
+      const resolvedSenderId = await resolveMcpSenderId(deps, undefined, resolvedCurrentDirectory, env).catch(() => "operator");
+      if (roomId) {
+        try {
+          const res = await aliasBrokerRequest<Record<string, unknown>>("/v1/rooms/say", {
+            method: "POST",
+            body: JSON.stringify({ roomId, body, ...(replyTo ? { replyTo } : {}) }),
+          });
+          return { ok: true, roomId, ...res };
+        } catch (error) {
+          return { ok: false, detail: error instanceof Error ? error.message : String(error) };
+        }
+      }
+      try {
+        const res = await aliasBrokerRequest<Record<string, unknown>>("/v1/messages", {
+          method: "POST",
+          body: JSON.stringify({
+            senderId: resolvedSenderId,
+            channel: channel?.trim() || "shared",
+            body,
+            ...(replyTo ? { replyToMessageId: replyTo } : {}),
+          }),
+        });
+        return { ok: true, channel: channel?.trim() || "shared", ...res };
+      } catch (error) {
+        return { ok: false, detail: error instanceof Error ? error.message : String(error) };
+      }
+    },
+    readViewport: async ({ includeWindows }) => {
+      const [status, driveStatus, desktop] = await Promise.all([
+        computerClient.status().catch(() => ({ available: false })),
+        computerClient.driveStatus().catch(() => ({ connected: false, leases: [] })),
+        includeWindows !== false
+          ? windowManager.desktop().catch(() => ({ windows: [], displays: [] }))
+          : Promise.resolve({ windows: [], displays: [] }),
+      ]);
+      return {
+        ok: true,
+        kind: "viewport_snapshot",
+        status,
+        driveStatus,
+        windows: (desktop as any).windows ?? [],
+        displays: (desktop as any).displays ?? [],
+      };
+    },
+    controlViewport: async ({ action, leaseId, screenId, summary }) => {
+      if (action === "undo_wm") {
+        try {
+          const res = await windowManager.undo();
+          return { ok: true, action, detail: "Restored previous window arrangement.", result: res };
+        } catch (error) {
+          return { ok: false, action, detail: error instanceof Error ? error.message : String(error) };
+        }
+      }
+      if (action === "pip") {
+        const receipt = await computerClient.layerPip({ leaseId, screenId });
+        return { ok: receipt.ok, action, detail: receipt.ok ? "Agent Layer viewer shown." : (receipt.error ?? "Could not show PiP."), receipt };
+      }
+      if (action === "release") {
+        let targetLeaseId = leaseId;
+        if (!targetLeaseId) {
+          const ds = await computerClient.driveStatus().catch(() => null) as any;
+          targetLeaseId = ds?.active?.leaseId ?? ds?.activeLease?.id ?? ds?.leases?.find((l: any) => l.active || l.state === "active")?.leaseId;
+        }
+        if (!targetLeaseId) {
+          return { ok: false, action, detail: "No active drive lease to release." };
+        }
+        const receipt = await computerClient.driveRelease({ leaseId: targetLeaseId, outcome: "cancelled", summary: summary ?? "Released from Scout MCP panel" });
+        return { ok: receipt.ok, action, detail: receipt.ok ? `Released drive lease ${targetLeaseId}.` : (receipt.error ?? "Release failed."), receipt };
+      }
+      return { ok: false, action, detail: "Unsupported viewport action." };
+    },
+    readDecisions: async ({ all }) => {
+      const read = deps.readDecisions ?? readBrokerDecisions;
+      const result = await read({ ...(all ? { all } : {}) }).catch(() => ({ decisions: [] }));
+      return result as unknown as Record<string, unknown>;
+    },
   });
   registerSessionRenameTools(server, aliasBrokerRequest, env);
 
@@ -3802,7 +4044,12 @@ export function createScoutMcpServer(options: {
     { env },
     operation, body,
   ));
-  registerOperationTools(server, DEFINED_OPERATIONS, aliasBrokerRequest);
+  registerOperationTools(server, DEFINED_OPERATIONS, aliasBrokerRequest, {
+    toolMetaFor: (op) =>
+      op.mcpName === "rooms_read" || op.mcpName === "rooms_convene"
+        ? SCOUT_ROOMS_TOOL_META
+        : undefined,
+  });
 
   const aliasToolCaller = async (senderId: string | undefined, currentDirectory: string) => {
     const callerSessionId = env.OPENSCOUT_SESSION_ID?.trim()
@@ -3862,7 +4109,10 @@ export function createScoutMcpServer(options: {
       },
     };
     const result = await aliasBrokerRequest<Record<string, unknown>>("/v1/shows", { method: "POST", body: JSON.stringify(payload) });
-    const initialPreview = resolved.paths[0] ? readSafeArtifactPreview(resolved.paths[0], 12_000) : null;
+    const firstPath = resolved.paths[0];
+    const initialCap = firstPath && firstPath.toLowerCase().endsWith(".arc.json") ? 160_000 : 12_000;
+    const initialPreview = firstPath ? readSafeArtifactPreview(firstPath, initialCap) : null;
+    const beforeAfterPairs = detectBeforeAfterPairs(resolved.paths);
     const structuredContent = {
       id: typeof result?.id === "string" ? result.id : (typeof result?.showId === "string" ? result.showId : "show"),
       url: typeof result?.url === "string" ? result.url : undefined,
@@ -3873,6 +4123,7 @@ export function createScoutMcpServer(options: {
       audience: resolved.audience ?? "pair",
       createdAt: Date.now(),
       initialPreview: initialPreview?.ok ? initialPreview : undefined,
+      ...(beforeAfterPairs.length > 0 ? { beforeAfterPairs } : {}),
     };
     return { content: createTextContent(result), structuredContent };
   });
@@ -4144,6 +4395,7 @@ export function createScoutMcpServer(options: {
         destructiveHint: false,
         openWorldHint: false,
       },
+      _meta: SCOUT_RADAR_TOOL_META,
     },
     async ({ host }) => {
       const load = deps.loadMeshOverview ?? ((machine?: string) => loadScoutMeshOverview(machine ? { machine } : {}));
@@ -4166,6 +4418,7 @@ export function createScoutMcpServer(options: {
         all: z.boolean().optional().describe("Include settled asks when listing."),
       }),
       annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: false },
+      _meta: SCOUT_DECISION_TOOL_META,
     },
     async ({ id, all }) => {
       const read = deps.readDecisions ?? readBrokerDecisions;
@@ -4254,6 +4507,7 @@ export function createScoutMcpServer(options: {
         destructiveHint: false,
         openWorldHint: false,
       },
+      _meta: SCOUT_ROOMS_TOOL_META,
     },
     async ({ currentDirectory, senderId, limit, since }) => {
       const resolvedCurrentDirectory = resolveToolCurrentDirectory(
@@ -4309,6 +4563,7 @@ export function createScoutMcpServer(options: {
         destructiveHint: false,
         openWorldHint: false,
       },
+      _meta: SCOUT_ROOMS_TOOL_META,
     },
     async ({ currentDirectory, channel, limit, since }) => {
       const resolvedCurrentDirectory = resolveToolCurrentDirectory(
@@ -4360,6 +4615,7 @@ export function createScoutMcpServer(options: {
         destructiveHint: false,
         openWorldHint: false,
       },
+      _meta: SCOUT_ROOMS_TOOL_META,
     },
     async ({ currentDirectory, senderId, agentId, since, limit, includeAcknowledged }) => {
       const resolvedCurrentDirectory = resolveToolCurrentDirectory(
@@ -6754,6 +7010,7 @@ export function createScoutMcpServer(options: {
         destructiveHint: false,
         openWorldHint: false,
       },
+      _meta: SCOUT_RADAR_TOOL_META,
     },
     async ({ on, allHosts, project, activeOnly, since, all, limit }) => {
       if (allHosts && on !== undefined) {
@@ -6843,6 +7100,7 @@ export function createScoutMcpServer(options: {
         destructiveHint: false,
         openWorldHint: false,
       },
+      _meta: SCOUT_RADAR_TOOL_META,
     },
     async ({ on, ref, nodeId, harness, nativeSessionId }) => {
       const brief = await (deps.readSessionBrief ?? ((input) => readObservedSessionBrief({ env }, input)))({
