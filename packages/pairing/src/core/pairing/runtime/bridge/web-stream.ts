@@ -16,7 +16,7 @@ import { resolveWebAuthToken, resolveWebPort } from "@openscout/runtime/config";
 import { resolveScoutBrokerUrl } from "../../../broker/service.ts";
 import { isAllowedBridgeWebPath } from "./web-request.ts";
 
-export const BRIDGE_WEB_STREAMS = ["control.events", "tail.events"] as const;
+export const BRIDGE_WEB_STREAMS = ["control.events", "tail.events", "topology.events"] as const;
 export type BridgeWebStream = (typeof BRIDGE_WEB_STREAMS)[number];
 
 /**
@@ -62,9 +62,13 @@ function defaultRuntimeSubscribe(): RuntimeSubscribe {
       onComplete: observer.onComplete,
       onStopped: observer.onComplete,
     };
-    return stream === "control.events"
-      ? trpc.control.events.subscribe(input as never, handlers)
-      : trpc.tail.events.subscribe(input as never, handlers);
+    if (stream === "control.events") {
+      return trpc.control.events.subscribe(input as never, handlers);
+    }
+    if (stream === "topology.events") {
+      return trpc.topology.events.subscribe(input as never, handlers);
+    }
+    return trpc.tail.events.subscribe(input as never, handlers);
   };
 }
 
