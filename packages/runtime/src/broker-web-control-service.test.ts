@@ -110,6 +110,7 @@ describe("BrokerWebControlService", () => {
 
   test("reports child service snapshots without probing web health", () => {
     const service = new BrokerWebControlService({
+      slackUserTokenKey: () => null,
       brokerControlUrl: "http://127.0.0.1:4321",
       env: { OPENSCOUT_WEB_AUTH_TOKEN: "test-web-token", OPENSCOUT_WEB_PORT: "4321" },
       healthCheck: async () => false,
@@ -128,6 +129,7 @@ describe("BrokerWebControlService", () => {
 
   test("retains explicit web intent when the configured entry is missing", async () => {
     const service = new BrokerWebControlService({
+      slackUserTokenKey: () => null,
       brokerControlUrl: "http://127.0.0.1:4321",
       env: { OPENSCOUT_WEB_AUTH_TOKEN: "test-web-token" },
       healthCheck: async () => false,
@@ -142,6 +144,7 @@ describe("BrokerWebControlService", () => {
 
   test("refuses to restart a healthy web server the broker does not own", async () => {
     const service = new BrokerWebControlService({
+      slackUserTokenKey: () => null,
       brokerControlUrl: "http://127.0.0.1:4321",
       env: { OPENSCOUT_WEB_AUTH_TOKEN: "test-web-token", OPENSCOUT_WEB_PORT: "4321" },
       healthCheck: async () => true,
@@ -163,6 +166,7 @@ describe("BrokerWebControlService", () => {
     const spawns: Array<{ command: string; args: string[]; options: SpawnOptions }> = [];
     let healthChecks = 0;
     const service = new BrokerWebControlService({
+      slackUserTokenKey: () => null,
       brokerControlUrl: "http://127.0.0.1:4321",
       tailnetWebHosts: ["tailnet.example.test"],
       env: {
@@ -311,6 +315,7 @@ describe("BrokerWebControlService", () => {
       const child = fakeChild(1357);
       let healthChecks = 0;
       const service = new BrokerWebControlService({
+        slackUserTokenKey: () => null,
         brokerControlUrl: "http://127.0.0.1:4321",
         env: { OPENSCOUT_WEB_AUTH_TOKEN: "test-web-token", OPENSCOUT_WEB_PORT: "4321", OPENSCOUT_SETUP_CWD: "/repo" },
         ...(operatorAttributionKeyFile ? { operatorAttributionKeyFile } : {}),
@@ -345,6 +350,7 @@ describe("BrokerWebControlService", () => {
     const child = fakeChild(2468);
     let healthChecks = 0;
     const service = new BrokerWebControlService({
+      slackUserTokenKey: () => null,
       brokerControlUrl: "http://127.0.0.1:4321",
       env: { OPENSCOUT_WEB_AUTH_TOKEN: "test-web-token", OPENSCOUT_WEB_PORT: "4321" },
       healthCheck: async () => {
@@ -385,6 +391,7 @@ describe("BrokerWebControlService", () => {
     };
     let healthChecks = 0;
     const service = new BrokerWebControlService({
+      slackUserTokenKey: () => null,
       brokerControlUrl: "http://127.0.0.1:4321",
       env: { OPENSCOUT_WEB_AUTH_TOKEN: "test-web-token", OPENSCOUT_WEB_PORT: "4321" },
       healthCheck: async () => {
@@ -412,6 +419,7 @@ describe("BrokerWebControlService", () => {
     let resolveHealthCheck: ((healthy: boolean) => void) | null = null;
     let spawnCount = 0;
     const service = new BrokerWebControlService({
+      slackUserTokenKey: () => null,
       brokerControlUrl: "http://127.0.0.1:4321",
       env: { OPENSCOUT_WEB_AUTH_TOKEN: "test-web-token", OPENSCOUT_WEB_PORT: "4321" },
       healthCheck: () => new Promise<boolean>((resolve) => {
@@ -439,6 +447,7 @@ describe("BrokerWebControlService", () => {
     let spawnCount = 0;
     let healthy = false;
     const service = new BrokerWebControlService({
+      slackUserTokenKey: () => null,
       brokerControlUrl: "http://127.0.0.1:4321",
       env: { OPENSCOUT_WEB_AUTH_TOKEN: "test-web-token", OPENSCOUT_WEB_PORT: "4321" },
       healthCheck: async () => healthy,
@@ -479,6 +488,7 @@ function monitoredService(options: { startupHealthy?: boolean; healthMaxRestarts
   const events: string[] = [];
   let probes = 0;
   const service = new BrokerWebControlService({
+    slackUserTokenKey: () => null,
     brokerControlUrl: "http://127.0.0.1:4321",
     env: { OPENSCOUT_WEB_AUTH_TOKEN: "test-token", OPENSCOUT_WEB_PORT: "4321", OPENSCOUT_WEB_LAN_SCOPE: "pairing" },
     now: () => now,
@@ -615,6 +625,7 @@ describe("managed web health recovery", () => {
   test("unowned services are never monitored or killed", async () => {
     let probes = 0;
     const service = new BrokerWebControlService({
+      slackUserTokenKey: () => null,
       brokerControlUrl: "http://localhost:4321",
       env: { OPENSCOUT_WEB_AUTH_TOKEN: "test-token", OPENSCOUT_WEB_PORT: "4321" },
       healthCheck: async () => { probes++; return false; },
