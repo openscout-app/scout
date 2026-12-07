@@ -299,6 +299,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/scopes/match": "local",
   "GET /v1/roster": "local",
   "GET /v1/session-names": "local",
+  "GET /v1/sessions/:id/graph": "local",
   "GET /v1/snapshot": "local",
   "GET /v1/notification-routing": "local",
   "GET /v1/tail/discover": "local",

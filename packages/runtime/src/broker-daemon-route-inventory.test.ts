@@ -153,6 +153,7 @@ const expectedRouteInventory = [
   "GET /v1/runtime-catalog",
   "GET /v1/scopes/match",
   "GET /v1/session-names",
+  "GET /v1/sessions/:id/graph",
   "GET /v1/shows",
   "GET /v1/shows/:id",
   "GET /v1/shows/:id/bytes",

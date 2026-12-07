@@ -11,6 +11,7 @@ import { basename } from "node:path";
 import { SkillLookupError } from "./skills.js";
 import { skillAsk, skillRunSchema, skillRunResult, targetSkills } from "./broker-skills.js";
 import { HostLaunchDeferred } from "./host-launch-admission.js";
+import { readSessionCausalGraph, queryFlightsByOrigin } from "./broker-session-graph-read.js";
 import { serveTailSseStream } from "./tail/sse-stream.js";
 import { readRexStatus, rexBindings, type RexStartInput, type RexStatusInput } from "./rex-terminal.js";
 import { TaskReadyError, type BrokerTaskReadyService } from "./broker-task-ready.js";
@@ -4816,16 +4817,59 @@ export function createBrokerHttpRouter(
 
   // Local endpoint inventory. Registration already uses POST /v1/endpoints;
   // this read avoids pretending agents-only discovery carries live sessions.
-  // Bounded live read: unfinished flights only, never history. Read one
-  // flight, finished or not, with /v1/flights/<id>.
+  // Bounded live read: unfinished flights (`?active=1`), or bounded origin-filtered
+  // flights (`?requesterSessionId=...`, `?traceId=...`, `?originFlightId=...`).
+  // Read one flight, finished or not, with /v1/flights/<id>.
   if (method === "GET" && url.pathname === "/v1/flights") {
-    if (url.searchParams.get("active") !== "1") {
-      json(response, 400, { error: "flight_list_requires_active", detail: "Use /v1/flights?active=1, or /v1/flights/<id> for one flight." });
-      return;
-    }
     const flights = runtime.peek?.().flights;
     if (!flights) { json(response, 503, { error: "flight_inventory_unavailable" }); return; }
+    const requesterSessionId = url.searchParams.get("requesterSessionId")?.trim() || undefined;
+    const traceId = url.searchParams.get("traceId")?.trim() || undefined;
+    const originFlightId = url.searchParams.get("originFlightId")?.trim() || undefined;
+    if (requesterSessionId || traceId || originFlightId) {
+      const limit = parseLimit(url);
+      json(response, 200, queryFlightsByOrigin(
+        {
+          knownInvocations,
+          flights,
+          flightForInvocation: (invocationId) => runtime.flightForInvocation(invocationId),
+        },
+        { requesterSessionId, traceId, originFlightId, limit },
+      ));
+      return;
+    }
+    if (url.searchParams.get("active") !== "1") {
+      json(response, 400, { error: "flight_list_requires_active", detail: "Use /v1/flights?active=1, /v1/flights?requesterSessionId=<ref>, or /v1/flights/<id> for one flight." });
+      return;
+    }
     json(response, 200, { flights: Object.values(flights).filter(flight => ACTIVE_FLIGHT_LIST_STATES.has(flight.state)) });
+    return;
+  }
+
+  const sessionGraphMatch = method === "GET"
+    ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/graph$/)
+    : null;
+  if (sessionGraphMatch) {
+    const sessionRef = decodeURIComponent(sessionGraphMatch[1] ?? "").trim();
+    if (!sessionRef) {
+      json(response, 400, { error: "session_ref_required" });
+      return;
+    }
+    const flights = runtime.peek?.().flights ?? {};
+    const [discovery, topology] = await Promise.all([
+      Promise.resolve(getTailDiscovery(false)).catch(() => null),
+      Promise.resolve(getHarnessTopologySnapshot(false)).catch(() => null),
+    ]);
+    json(response, 200, readSessionCausalGraph(
+      {
+        knownInvocations,
+        flights,
+        flightForInvocation: (invocationId) => runtime.flightForInvocation(invocationId),
+        discovery,
+        topology: topology as import("./harness-topology/types.js").HarnessTopologySnapshot | null,
+      },
+      sessionRef,
+    ));
     return;
   }
 
