@@ -1,5 +1,40 @@
+import { basename, dirname } from "node:path";
 import type { TailEvent } from "./types.js";
 export type TailRecentFilter = { sources?: string[]; kinds?: string[]; sessionId?: string; project?: string; cwd?: string; query?: string };
+
+const ANTIGRAVITY_BRAIN_ID = /^[0-9a-f-]{8,}$/iu;
+
+function normalizeSessionRefForMatch(value: string | null | undefined): string | null {
+  const trimmed = value?.trim();
+  if (!trimmed) return null;
+  const routeMatch = /^session:[^:]+:(.+)$/iu.exec(trimmed);
+  const candidate = routeMatch?.[1]?.trim() || trimmed;
+  const logs = dirname(candidate);
+  const generated = dirname(logs);
+  const session = dirname(generated);
+  const agId = basename(session);
+  if (
+    basename(candidate) === "transcript.jsonl"
+    && basename(logs) === "logs"
+    && basename(generated) === ".system_generated"
+    && basename(dirname(session)) === "brain"
+    && ANTIGRAVITY_BRAIN_ID.test(agId)
+  ) {
+    return agId.toLowerCase();
+  }
+  const leaf = basename(candidate);
+  const bare = leaf.endsWith(".jsonl") ? leaf.slice(0, -".jsonl".length) : leaf;
+  return bare ? bare.toLowerCase() : null;
+}
+
+export function tailEventMatchesSessionRef(
+  eventSessionId: string | null | undefined,
+  requestedRef: string | null | undefined,
+): boolean {
+  const left = normalizeSessionRefForMatch(eventSessionId);
+  const right = normalizeSessionRefForMatch(requestedRef);
+  return Boolean(left && right && left === right);
+}
 
 // Antigravity assigns native step numbers and can timestamp a whole parallel
 // batch in the same millisecond. Cursors retain their original unpadded IDs.

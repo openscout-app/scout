@@ -1,5 +1,5 @@
 import { isPlainTailEvent } from "./tail/display.js";
-import { compareRecentEvents, tailEventMatches } from "./tail/recent-filter.js";
+import { compareRecentEvents, tailEventMatches, tailEventMatchesSessionRef } from "./tail/recent-filter.js";
 // Broker tRPC router — typed surface for cross-process consumers (bridge, web).
 //
 // Today: tail.events plus topology snapshots/events. Future: agent-activity,
@@ -72,6 +72,8 @@ const tailEventsInput = z
   .object({
     since: z.string().optional(),
     sources: z.array(z.string()).optional(),
+    kinds: z.array(z.string()).optional(),
+    sessionId: z.string().optional(),
     tailProtocol: z.literal(1).optional(),
     sinceEpoch: z.string().uuid().optional(),
   })
@@ -166,11 +168,14 @@ function tailEvents(
       : new StreamResyncRequired(lastDeliveredId);
   const iterator = (async function* () {
     const sources = input?.sources;
+    const kinds = input?.kinds;
+    const sessionId = input?.sessionId?.trim() || undefined;
     const filter = sources && sources.length > 0 ? new Set(sources) : null;
+    const kindFilter = kinds && kinds.length > 0 ? new Set(kinds) : null;
 
     epoch = tailReplayEpoch();
     try {
-      capture = attachTailReplay({ limit: TAIL_BACKLOG_LIMIT, sources, signal });
+      capture = attachTailReplay({ limit: TAIL_BACKLOG_LIMIT, sources, kinds, sessionId, signal });
       const backlog = capture.image.entries;
       epoch = capture.image.epoch;
       const { startIndex: startIdx, status } = tailReplaySelection(capture.image, input);
@@ -181,6 +186,8 @@ function tailEvents(
         if (!capture.check()) return;
         const event = backlog[i].event;
         if (filter && !filter.has(event.source)) continue;
+        if (kindFilter && !kindFilter.has(event.kind)) continue;
+        if (sessionId && !tailEventMatchesSessionRef(event.sessionId, sessionId)) continue;
         const frame = tracked(event.id, event);
         lastDeliveredId = event.id;
         yield frame;

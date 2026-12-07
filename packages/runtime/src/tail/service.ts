@@ -1,5 +1,6 @@
 import { basename } from "node:path";
 import { TailReplayBuffer, type TailReplayCapture } from "./replay-buffer.js";
+import { watch as fsWatch, type FSWatcher } from "node:fs";
 import { open, stat, type FileHandle } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
@@ -36,7 +37,7 @@ import { KimiSource } from "./kimi-source.js";
 import { OpenCodeSource } from "./opencode-source.js";
 import { ManagedAgentsSource } from "./managed-agents-source.js";
 import { PiSource } from "./pi-source.js";
-import { compareTailTimes, normalizedFilterSet, tailLineKey } from "./recent-filter.js";
+import { compareTailTimes, normalizedFilterSet, tailEventMatchesSessionRef, tailLineKey } from "./recent-filter.js";
 import { sessionRegistryKey } from "./registry.js";
 import { parsedEventsToArray } from "./types.js";
 import type {
@@ -64,6 +65,15 @@ const TAIL_POLL_INTERVAL_MS = readPositiveIntEnv(
   "OPENSCOUT_TAIL_POLL_INTERVAL_MS",
   DEFAULT_TAIL_POLL_INTERVAL_MS,
 );
+const TAIL_FS_WATCH_DEBOUNCE_MS = readPositiveIntEnv(
+  "OPENSCOUT_TAIL_FS_WATCH_DEBOUNCE_MS",
+  100,
+);
+const TAIL_MAX_FS_WATCHERS = readPositiveIntEnv(
+  "OPENSCOUT_TAIL_MAX_FS_WATCHERS",
+  64,
+);
+const TAIL_FS_WATCH_ENABLED = process.env.OPENSCOUT_TAIL_FS_WATCH !== "0";
 const HOT_DISCOVERY_INTERVAL_MS = readPositiveIntEnv(
   "OPENSCOUT_TAIL_HOT_DISCOVERY_INTERVAL_MS",
   DEFAULT_HOT_DISCOVERY_INTERVAL_MS,
@@ -223,6 +233,8 @@ type Watcher = {
   internalObserved: boolean;
   lastInternalEvent: TailEvent | null;
   pumpInFlight: Promise<void> | null;
+  fsWatcher: FSWatcher | null;
+  fsDebounceTimer: ReturnType<typeof setTimeout> | null;
 };
 
 const sources: TranscriptSource[] = [AntigravitySource, GrokSource, KimiSource, ClaudeSource, CodexSource, CursorSource, OpenCodeSource, PiSource, DevinSource, ManagedAgentsSource];
@@ -251,6 +263,75 @@ let shallowDiscoveryTimer: ReturnType<typeof setInterval> | null = null;
 let deepDiscoveryTimer: ReturnType<typeof setInterval> | null = null;
 let discoveryInFlight: Promise<DiscoverySnapshot> | null = null;
 let lastDiscovery: DiscoverySnapshot | null = null;
+let activeFsWatcherCount = 0;
+
+function detachWatcherFsWatch(watcher: Watcher): void {
+  if (watcher.fsDebounceTimer) {
+    clearTimeout(watcher.fsDebounceTimer);
+    watcher.fsDebounceTimer = null;
+  }
+  if (watcher.fsWatcher) {
+    const handle = watcher.fsWatcher;
+    watcher.fsWatcher = null;
+    activeFsWatcherCount = Math.max(0, activeFsWatcherCount - 1);
+    try {
+      handle.close();
+    } catch {
+      /* closing an already-closed watcher is safe to ignore */
+    }
+  }
+}
+
+function scheduleFsTriggeredPump(watcher: Watcher): void {
+  if (watcher.fsDebounceTimer) return;
+  watcher.fsDebounceTimer = setTimeout(() => {
+    watcher.fsDebounceTimer = null;
+    if (publicSubscriberCount() === 0 && internalSubscribers.size === 0) return;
+    void pumpWatcher(watcher);
+  }, TAIL_FS_WATCH_DEBOUNCE_MS);
+  watcher.fsDebounceTimer.unref?.();
+}
+
+function attachWatcherFsWatch(watcher: Watcher): void {
+  if (!TAIL_FS_WATCH_ENABLED || watcher.fsWatcher) return;
+  if (activeFsWatcherCount >= TAIL_MAX_FS_WATCHERS) return;
+  try {
+    const handle = fsWatch(watcher.transcriptPath, { persistent: false }, (eventType) => {
+      if (eventType === "rename") {
+        // Atomic replace or rotation: close the old inode handle so the next
+        // pump or discovery pass can re-attach cleanly to the new file.
+        detachWatcherFsWatch(watcher);
+      }
+      scheduleFsTriggeredPump(watcher);
+    });
+    handle.on("error", () => {
+      detachWatcherFsWatch(watcher);
+    });
+    watcher.fsWatcher = handle;
+    activeFsWatcherCount += 1;
+  } catch {
+    // Missing file, non-file source, or EMFILE: fall back to the poll timer.
+  }
+}
+
+function reconcileFsWatchers(): void {
+  if (!TAIL_FS_WATCH_ENABLED) return;
+  if (publicSubscriberCount() === 0 && internalSubscribers.size === 0) {
+    for (const watcher of watchers.values()) detachWatcherFsWatch(watcher);
+    return;
+  }
+  const ranked = [...watchers.values()].sort((left, right) => (
+    right.lastObservedChangeAt - left.lastObservedChangeAt
+    || right.lastKnownMtimeMs - left.lastKnownMtimeMs
+  ));
+  const keep = new Set(ranked.slice(0, TAIL_MAX_FS_WATCHERS));
+  for (const watcher of watchers.values()) {
+    if (!keep.has(watcher)) detachWatcherFsWatch(watcher);
+  }
+  for (const watcher of keep) {
+    attachWatcherFsWatch(watcher);
+  }
+}
 
 function emptyDiscoverySnapshot(): DiscoverySnapshot {
   return {
@@ -842,6 +923,7 @@ function selectWatchersForCurrentDemand(now = Date.now()): Watcher[] {
 async function pumpWatchersForCurrentDemand(now = Date.now()): Promise<void> {
   const selected = selectWatchersForCurrentDemand(now);
   await Promise.allSettled(selected.map((watcher) => pumpWatcher(watcher, now)));
+  reconcileFsWatchers();
 }
 
 async function seedTail(
@@ -940,6 +1022,7 @@ function reconcileMissingWatchers(
       continue;
     }
     notifyWatcherLifecycle(watcher, "missing", observedAt);
+    detachWatcherFsWatch(watcher);
     watchers.delete(sessionKey);
     knownTranscripts.delete(sessionKey);
   }
@@ -1233,16 +1316,20 @@ async function refreshDiscoveryPass(
           internalObserved: false,
           lastInternalEvent: null,
           pumpInFlight: null,
+          fsWatcher: null,
+          fsDebounceTimer: null,
         };
         const reconcileInternal = remainingInternalReconciliations > 0;
         if (reconcileInternal) remainingInternalReconciliations--;
         await seedTail(watcher, { reconcileInternal });
         applyPersistedObservedSeedToWatcher(watcher);
         watchers.set(sessionKey, watcher);
+        attachWatcherFsWatch(watcher);
         continue;
       }
 
       if (watcher.transcriptPath !== transcriptPath) {
+        detachWatcherFsWatch(watcher);
         watcher.transcriptPath = transcriptPath;
         watcher.lineCounter = 0;
         watcher.carry = "";
@@ -1284,6 +1371,7 @@ async function refreshDiscoveryPass(
       observedAt,
     );
   }
+  reconcileFsWatchers();
 
   const allTranscripts = await withPendingToolCalls(
     joinAntigravitySessionStatus(
@@ -1382,6 +1470,7 @@ function stopLoopIfIdle(): void {
     clearInterval(deepDiscoveryTimer);
     deepDiscoveryTimer = null;
   }
+  for (const watcher of watchers.values()) detachWatcherFsWatch(watcher);
   watchers.clear();
   persistedObservedSessions.clear();
 }
@@ -1431,19 +1520,30 @@ export function tailReplayEpoch(): string {
   return aggregateBuffer.epoch;
 }
 
+export { tailEventMatchesSessionRef };
+
 /** Internal router seam: register, capture one replay image, then start shared demand. */
 export function attachTailReplay(
-  options: { limit: number; sources?: string[]; signal?: AbortSignal },
+  options: { limit: number; sources?: string[]; kinds?: string[]; sessionId?: string; signal?: AbortSignal },
   start: () => void = startTailLoopForSubscriber,
 ): TailReplayCapture {
-  const filter = options.sources?.length ? new Set(options.sources) : null;
+  const sourceFilter = options.sources?.length ? new Set(options.sources) : null;
+  const kindFilter = options.kinds?.length ? new Set(options.kinds) : null;
+  const sessionFilter = options.sessionId?.trim() || null;
   const capture = aggregateBuffer.attach({
     ...options,
-    accepts: (event) => !filter || filter.has(event.source),
+    accepts: (event) => (
+      (!sourceFilter || sourceFilter.has(event.source))
+      && (!kindFilter || kindFilter.has(event.kind))
+      && (!sessionFilter || tailEventMatchesSessionRef(event.sessionId, sessionFilter))
+    ),
     onClose: stopLoopIfIdle,
   });
   try {
-    if (capture.check()) start();
+    if (capture.check()) {
+      start();
+      if (sessionFilter) nudgeTailWatcher(sessionFilter);
+    }
     return capture;
   } catch (error) {
     capture.close();
@@ -1496,6 +1596,7 @@ export function tailMemoryStats() {
   for (const bucket of perSessionBuffer.values()) sessionEvents += bucket.length;
   return {
     watchers: watchers.size,
+    fsWatchers: activeFsWatcherCount,
     knownTranscripts: knownTranscripts.size,
     emittedIds,
     carryChars,
@@ -1510,6 +1611,54 @@ export function tailMemoryStats() {
   };
 }
 
+/**
+ * Direct live ingestion seam for in-process programmatic harness adapters
+ * (ACP, Claude stream-json, Codex app-server, Pi RPC) so managed turns stream
+ * immediately without waiting for transcript flushes or poll ticks.
+ */
+export function ingestLiveTailEvent(rawEvent: TailEvent): TailEvent {
+  const event = pushEvent(rawEvent);
+  const now = Number.isFinite(event.ts) && event.ts > 0 ? event.ts : Date.now();
+  const normalizedId = event.sessionId.trim();
+  if (normalizedId) {
+    for (const watcher of watchers.values()) {
+      if (
+        watcher.source.name === event.source
+        && (watcher.transcript.sessionId?.trim() === normalizedId || watcher.lastInternalEvent?.sessionId.trim() === normalizedId)
+      ) {
+        watcher.lastObservedChangeAt = Math.max(watcher.lastObservedChangeAt, now);
+        watcher.staleObservations = 0;
+        watcher.lifecycleNotification = "none";
+        attachWatcherFsWatch(watcher);
+      }
+    }
+  }
+  return event;
+}
+
+/**
+ * Promptly pump any active watcher matching a session id or transcript path,
+ * ensuring its FSEvents handle is attached.
+ */
+export function nudgeTailWatcher(sessionIdOrPath: string): boolean {
+  const target = sessionIdOrPath.trim();
+  if (!target) return false;
+  const normalizedRef = normalizeTailSessionRef(target);
+  let matched = false;
+  for (const watcher of watchers.values()) {
+    if (
+      watcher.transcriptPath === target
+      || (normalizedRef && transcriptMatchesSessionRef(watcher.transcript, normalizedRef))
+      || watcher.lastInternalEvent?.sessionId.trim() === target
+    ) {
+      matched = true;
+      attachWatcherFsWatch(watcher);
+      void pumpWatcher(watcher);
+    }
+  }
+  return matched;
+}
+
 export function snapshotRecentEvents(limit = 500): TailEvent[] {
   return aggregateBuffer.recent(limit);
 }
@@ -1519,6 +1668,7 @@ async function installWatcherForTest(input: {
   process: DiscoveredProcess;
   transcript: DiscoveredTranscript;
   reconcileInternal?: boolean;
+  attachFsWatch?: boolean;
 }): Promise<string> {
   const sessionKey = sessionRegistryKey(input.transcript);
   const watcher: Watcher = {
@@ -1545,11 +1695,14 @@ async function installWatcherForTest(input: {
     internalObserved: false,
     lastInternalEvent: null,
     pumpInFlight: null,
+    fsWatcher: null,
+    fsDebounceTimer: null,
   };
   await seedTail(watcher, { reconcileInternal: input.reconcileInternal === true });
   applyPersistedObservedSeedToWatcher(watcher);
   watchers.set(sessionKey, watcher);
   knownTranscripts.set(sessionKey, input.transcript);
+  if (input.attachFsWatch) attachWatcherFsWatch(watcher);
   return sessionKey;
 }
 
@@ -1616,10 +1769,13 @@ export const __testing = {
     return () => subscribers.delete(handler);
   },
   clearWatchers: () => {
+    for (const watcher of watchers.values()) detachWatcherFsWatch(watcher);
     watchers.clear();
     knownTranscripts.clear();
     persistedObservedSessions.clear();
   },
+  fsWatcherCount: () => activeFsWatcherCount,
+  reconcileFsWatchers,
   watcherCount: () => watchers.size,
   watcherInternalObserved: (sessionKey: string) => watchers.get(sessionKey)?.internalObserved,
   persistedObservedSessionCount: () => persistedObservedSessions.size,

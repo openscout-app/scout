@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
+import { existsSync, watch as fsWatch, type FSWatcher } from "node:fs";
 import { homedir } from "node:os";
+import { join } from "node:path";
 
 import { readClaudeAgentTeamTopology } from "@openscout/agent-sessions/adapters/claude-code/team-topology";
 import { readClaudeSubagentTopology } from "@openscout/agent-sessions/adapters/claude-code/subagent-topology";
@@ -16,8 +18,10 @@ import type {
 } from "./types.js";
 
 const DEFAULT_POLL_INTERVAL_MS = readPositiveIntEnv("OPENSCOUT_TOPOLOGY_POLL_INTERVAL_MS", 10_000);
+const DEFAULT_FS_DEBOUNCE_MS = readPositiveIntEnv("OPENSCOUT_TOPOLOGY_FS_DEBOUNCE_MS", 500);
 const DEFAULT_MIN_SCAN_INTERVAL_MS = 15_000;
 const EVENT_BUFFER_LIMIT = 500;
+const TOPOLOGY_FS_WATCH_ENABLED = process.env.OPENSCOUT_TOPOLOGY_FS_WATCH !== "0";
 
 /**
  * Minimum wall-clock interval between actual topology scans. scanNow() is a
@@ -139,12 +143,87 @@ export function scanObservedHarnessTopologies(
   return topologies;
 }
 
+function topologyWatchRoots(options: HarnessTopologyObserverOptions): string[] {
+  const sources = normalizeSources(options.sources);
+  const homeDir = options.homeDir ?? homedir();
+  const candidates: string[] = [];
+  if (sources.includes("claude")) {
+    candidates.push(
+      join(homeDir, ".claude", "teams"),
+      join(homeDir, ".claude", "tasks"),
+      join(homeDir, ".claude", "projects"),
+    );
+  }
+  if (sources.includes("codex")) {
+    candidates.push(join(homeDir, ".codex", "sessions"));
+  }
+  return candidates.filter((dir) => existsSync(dir));
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+async function scanObservedHarnessTopologiesAsync(
+  options: HarnessTopologyObserverOptions = {},
+): Promise<ObservedHarnessTopology[]> {
+  const sources = normalizeSources(options.sources);
+  const homeDir = options.homeDir ?? homedir();
+  const now = options.now;
+  const topologies: ObservedHarnessTopology[] = [];
+
+  if (sources.includes("claude")) {
+    const topology = readClaudeAgentTeamTopology({
+      homeDir,
+      cwd: options.cwd,
+      includeUnmatchedTeams: options.includeUnmatchedClaudeTeams ?? true,
+      now,
+    });
+    if (topology) topologies.push(topology);
+
+    await yieldToEventLoop();
+    const workflowTopology = readClaudeWorkflowTopology({
+      homeDir,
+      cwd: options.cwd,
+      claudeSessionId: options.claudeSessionId,
+      includeUnmatchedWorkflows: options.includeUnmatchedClaudeWorkflows ?? true,
+      now,
+    });
+    if (workflowTopology) topologies.push(workflowTopology);
+
+    await yieldToEventLoop();
+    const subagentTopology = readClaudeSubagentTopology({
+      homeDir,
+      cwd: options.cwd,
+      claudeSessionId: options.claudeSessionId,
+      includeUnmatchedSubagents: options.includeUnmatchedClaudeSubagents ?? true,
+      now,
+    });
+    if (subagentTopology) topologies.push(subagentTopology);
+  }
+
+  if (sources.includes("codex")) {
+    await yieldToEventLoop();
+    const tracker = new CodexObservedTopologyTracker({
+      homeDir,
+      cwd: options.cwd,
+      now,
+    });
+    const topology = tracker.toTopology();
+    if (topology) topologies.push(topology);
+  }
+
+  return topologies;
+}
+
 export class HarnessTopologyObserver {
   private readonly options: HarnessTopologyObserverOptions;
   private readonly observations = new Map<string, HarnessTopologyObservation>();
   private readonly subscribers = new Set<Subscriber>();
   private readonly eventBuffer: HarnessTopologyEvent[] = [];
   private timer: ReturnType<typeof setInterval> | null = null;
+  private readonly fsWatchers: FSWatcher[] = [];
+  private fsDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private scanInFlight: Promise<HarnessTopologySnapshot> | null = null;
   private eventCounter = 0;
   private lastSnapshot: HarnessTopologySnapshot | null = null;
@@ -158,8 +237,8 @@ export class HarnessTopologyObserver {
   /** Runs a scan unconditionally (coalescing concurrent callers). Prefer getSnapshot(). */
   async scan(): Promise<HarnessTopologySnapshot> {
     if (this.scanInFlight) return this.scanInFlight;
-    this.scanInFlight = Promise.resolve()
-      .then(() => this.scanNow())
+    this.scanInFlight = scanObservedHarnessTopologiesAsync(this.options)
+      .then((topologies) => this.applyScannedTopologies(topologies))
       .finally(() => {
         this.scanInFlight = null;
       });
@@ -213,9 +292,8 @@ export class HarnessTopologyObserver {
     return this.eventBuffer.slice(-limit);
   }
 
-  private scanNow(): HarnessTopologySnapshot {
+  private applyScannedTopologies(topologies: ObservedHarnessTopology[]): HarnessTopologySnapshot {
     const nowMs = (this.options.now ?? (() => new Date()))().getTime();
-    const topologies = scanObservedHarnessTopologies(this.options);
     const seen = new Set<string>();
 
     for (const topology of topologies) {
@@ -304,15 +382,66 @@ export class HarnessTopologyObserver {
   }
 
   private ensureLoopRunning(): void {
-    if (this.timer) return;
-    this.timer = setInterval(() => {
-      // The poll loop also respects the minimum scan interval; ticks that land
-      // inside it are no-ops rather than event-loop-blocking rescans.
-      void this.scanThrottled();
-    }, this.options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
+    if (!this.timer) {
+      this.timer = setInterval(() => {
+        // The poll loop also respects the minimum scan interval; ticks that land
+        // inside it are no-ops rather than event-loop-blocking rescans.
+        void this.scanThrottled();
+      }, this.options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
+    }
+    this.attachFsWatchers();
+  }
+
+  private scheduleFsScan(): void {
+    if (this.fsDebounceTimer || this.subscribers.size === 0) return;
+    this.fsDebounceTimer = setTimeout(() => {
+      this.fsDebounceTimer = null;
+      if (this.subscribers.size === 0) return;
+      // An FSEvents trigger means a watched topology file actually changed on disk.
+      void this.scan();
+    }, DEFAULT_FS_DEBOUNCE_MS);
+    this.fsDebounceTimer.unref?.();
+  }
+
+  private attachFsWatchers(): void {
+    if (!TOPOLOGY_FS_WATCH_ENABLED || this.fsWatchers.length > 0) return;
+    for (const root of topologyWatchRoots(this.options)) {
+      try {
+        const watcher = fsWatch(root, { persistent: false, recursive: true }, () => {
+          this.scheduleFsScan();
+        });
+        watcher.on("error", () => {
+          try {
+            watcher.close();
+          } catch {
+            /* ignore close errors */
+          }
+        });
+        this.fsWatchers.push(watcher);
+      } catch {
+        // Recursive fs.watch may be unsupported on some platforms/filesystems;
+        // the poll timer remains active as a safety net.
+      }
+    }
+  }
+
+  private detachFsWatchers(): void {
+    if (this.fsDebounceTimer) {
+      clearTimeout(this.fsDebounceTimer);
+      this.fsDebounceTimer = null;
+    }
+    while (this.fsWatchers.length > 0) {
+      const watcher = this.fsWatchers.pop();
+      try {
+        watcher?.close();
+      } catch {
+        /* ignore close errors */
+      }
+    }
   }
 
   private stopLoop(): void {
+    this.detachFsWatchers();
     if (!this.timer) return;
     clearInterval(this.timer);
     this.timer = null;
