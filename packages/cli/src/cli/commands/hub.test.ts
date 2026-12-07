@@ -1,9 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import type { HubEventInput, HubRunnerOutboundFrame } from "@openscout/protocol";
+import { resolveSessionHubSpoolDir, saveSessionHubConfig } from "@openscout/runtime/session-hub";
+
 import { createScoutCommandContext } from "../context.ts";
+import { ScoutCliError } from "../errors.ts";
 import { findScoutCommandRegistration } from "../registry.ts";
 import { shouldEnsureBrokerUptodateForCommand } from "../uptodate.ts";
 import { ingestRawHookPayload, parseHookCommandOptions } from "./hook.ts";
@@ -60,6 +64,99 @@ describe("scout hub & hook CLI commands", () => {
       harness: "claude",
       help: false,
     });
+  });
+
+  test("parses runner flags and limits --once to runner", () => {
+    expect(parseHubCommandOptions(["runner"])).toMatchObject({ command: "runner", once: false, json: false });
+    expect(parseHubCommandOptions(["runner", "--once", "--json"])).toMatchObject({ command: "runner", once: true, json: true });
+    expect(() => parseHubCommandOptions(["status", "--once"])).toThrow(ScoutCliError);
+  });
+
+  test("runner requires enabled enrollment and a credential", async () => {
+    const cwd = makeTempDir("shr-");
+    const env = { OPENSCOUT_SUPPORT_DIRECTORY: cwd };
+    const { context } = captureContext({ cwd, env });
+    const config = {
+      hubUrl: "https://hub.example.test", hostId: "host_1", hostLabel: "test-host", spaceId: "test-space",
+      shadowRefs: false, consentAcceptedAt: new Date().toISOString(), acceptedItems: [],
+    };
+    const run = () => runHubCommand(context, ["runner", "--once"]);
+    await expect(run()).rejects.toThrow("scout hub join <url> --accept");
+    saveSessionHubConfig({ ...config, enabled: false }, { env });
+    await expect(run()).rejects.toThrow("scout hub join <url> --accept");
+    saveSessionHubConfig({ ...config, enabled: true }, { env });
+    await expect(run()).rejects.toThrow("Set OPENSCOUT_HUB_TOKEN or run `scout mesh bridge connect`");
+  });
+
+  test("runner --once delivers spooled hooks and removes its socket before returning", async () => {
+    const cwd = makeTempDir("shr-");
+    const socketPath = join(cwd, "ingest.sock");
+    const token = "test-token-not-for-output";
+    const env = {
+      OPENSCOUT_SUPPORT_DIRECTORY: cwd,
+      OPENSCOUT_SESSION_HUB_SOCKET: socketPath,
+      OPENSCOUT_HUB_TOKEN: token,
+    };
+    const spoolDir = resolveSessionHubSpoolDir({ env });
+    let spoolRetainedUntilAck = false;
+    const events: HubEventInput[] = [];
+    const hellos: HubRunnerOutboundFrame[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req, server) {
+        if (req.headers.get("authorization") !== `Bearer ${token}`) return new Response(null, { status: 401 });
+        const { pathname } = new URL(req.url);
+        if (pathname === "/v1/hub/runner/sess_once" && server.upgrade(req)) return;
+        if (pathname === "/v1/hub/sessions/sess_once/events" && req.method === "POST") {
+          events.push(...((await req.json()) as { events: HubEventInput[] }).events);
+          spoolRetainedUntilAck = readdirSync(spoolDir).length === 1;
+          return Response.json({ lastSeq: events.length });
+        }
+        return new Response(null, { status: 404 });
+      },
+      websocket: {
+        message(ws, message) {
+          const frame = JSON.parse(message.toString()) as HubRunnerOutboundFrame;
+          if (frame.type === "runner.hello") {
+            hellos.push(frame);
+            ws.send(JSON.stringify({ type: "hub.hello", lastSeq: 0, pendingCommands: [] }));
+          } else if (frame.type === "events.push") {
+            events.push(...frame.events);
+            spoolRetainedUntilAck = readdirSync(spoolDir).length === 1;
+            ws.send(JSON.stringify({ type: "events.ack", lastSeq: events.length }));
+          }
+        },
+      },
+    });
+    try {
+      const hubUrl = server.url.origin;
+      const hostLabel = "test-host";
+      const spaceId = "test-space";
+      saveSessionHubConfig({
+        hubUrl, hostId: "host_1", hostLabel, spaceId, ownerId: "owner_1", enabled: true,
+        shadowRefs: false, consentAcceptedAt: new Date().toISOString(), acceptedItems: [],
+      }, { env });
+      const spoolFile = join(spoolDir, "sess_once.ndjson");
+      const hook = await ingestRawHookPayload(
+        JSON.stringify({ hook_event_name: "Stop", session_id: "sess_once" }),
+        { supportDirectory: cwd, harness: "claude" },
+      );
+      expect(hook).toEqual({ ok: true, delivered: "spool" });
+      expect(existsSync(spoolFile)).toBe(true);
+
+      const { context, stdout, stderr } = captureContext({ cwd, env });
+      await runHubCommand(context, ["runner", "--once", "--json"]);
+      expect(JSON.parse(stdout.join(""))).toEqual({ hubUrl, spaceId, hostLabel, socketPath, once: true });
+      expect(hellos).toContainEqual(expect.objectContaining({ hostId: "host_1", ownerId: "owner_1", hostLabel, spaceId }));
+      expect(events.map((event) => event.kind)).toEqual(["turn.done", "session.status"]);
+      expect(existsSync(socketPath)).toBe(false);
+      expect(spoolRetainedUntilAck).toBe(true);
+      expect(readdirSync(spoolDir)).toEqual([]);
+      expect([...stdout, ...stderr].join("\n")).not.toContain(token);
+    } finally {
+      await server.stop(true);
+    }
   });
 
   test("join requires --accept, persists hub.json with --accept without printing token, status reports it, leave removes it", async () => {
@@ -183,6 +280,7 @@ describe("scout hub & hook CLI commands", () => {
     const hook = findScoutCommandRegistration("hook");
     expect(hub?.grammar?.subcommands?.join).toBeDefined();
     expect(hub?.grammar?.subcommands?.leave).toBeDefined();
+    expect(hub?.grammar?.subcommands?.runner).toBeDefined();
     expect(hub?.grammar?.subcommands?.hooks?.subcommands?.install).toBeDefined();
     expect(hook?.grammar?.subcommands?.ingest).toBeDefined();
 
@@ -190,6 +288,7 @@ describe("scout hub & hook CLI commands", () => {
     expect(shouldEnsureBrokerUptodateForCommand("hub", ["join", "https://hub.example.test"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("hub", ["status"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("hub", ["leave"])).toBe(false);
+    expect(shouldEnsureBrokerUptodateForCommand("hub", ["runner", "--once"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("hub", ["hooks", "install"])).toBe(false);
   });
 });

@@ -63,7 +63,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
     grammar: { flags: "--context-root= --harness= --host= --interpret= --machine= --node= --on= --question= --runtime= --timeout= --until= --watch" },
   },
   { name: "statusline", summary: "Capture harness statusline metadata" },
-  { name: "hub", summary: "Connect local sessions to Session Hub (join/status/leave/hooks) or sealed cloud inbox" },
+  { name: "hub", summary: "Connect local sessions to Session Hub (join/status/leave/runner/hooks) or sealed cloud inbox" },
   { name: "hook", hidden: true, summary: "Ingest harness hook payloads into the local Session Hub runner" },
   { name: "lifecycle", summary: "Show local lifecycle events" },
   { name: "hooks", summary: "Apply or remove Scout's hooks in harness settings (Claude Code and Antigravity)" },
