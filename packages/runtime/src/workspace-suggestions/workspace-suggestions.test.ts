@@ -489,7 +489,7 @@ describe("WorkspaceSuggestionService, engines, steering, and HTTP routes", () =>
             "content-type": "application/json",
             ...(opts.origin ? { origin: opts.origin } : {}),
           },
-          transportContext: opts.transport ?? { transport: "unix_socket", operator: true },
+          transportContext: opts.transport ?? { transport: "unix-socket", operator: true },
         }) as unknown as RuntimeHttpRequestLike;
         const res = {
           writeHead(code: number) {
