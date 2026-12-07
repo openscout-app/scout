@@ -1,3 +1,4 @@
+import { registerBoardApp } from "./apps/board-app.ts";
 import { resolveLocalMcpProfile, type LocalMcpProfile } from "./local-tool-profile.ts";
 import { claimedSessionHarness, claimedSessionId } from "../lib/core/broker/sender.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -3637,6 +3638,8 @@ export function createScoutMcpServer(options: {
     if (!toolFilter(name)) return undefined;
     return registerTool(name, ...rest);
   }) as typeof server.registerTool;
+
+  if (!options.sessionScope) registerBoardApp(server, env, toolFilter);
 
   registerRoutingTools(server, routingToolDependencies(deps.resolveBrokerUrl()));
   registerRouteContext(server, routeContextDependencies({ brokerUrl: deps.resolveBrokerUrl() }),
