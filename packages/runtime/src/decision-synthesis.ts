@@ -10,6 +10,8 @@ import {
   type DecisionUndo,
 } from "@openscout/protocol";
 
+import { createSpotlightNonce, wrapUntrustedContent } from "./turn-attention-classifier.js";
+
 /**
  * Synthesis turns a plain operator ask into a decision card, once per ask.
  *
@@ -110,12 +112,9 @@ export const DECISION_SYSTEM_PROMPT = [
   "Keep labels to one or two words. Keep the question short and plain.",
 ].join(" ");
 
-export function decisionModelPrompt(source: DecisionSynthesisSource): string {
-  const lines = [
-    "<question>",
-    source.body.trim(),
-    "</question>",
-  ];
+export function decisionModelPrompt(source: DecisionSynthesisSource, nonce?: string): string {
+  const bodyBlock = nonce ? wrapUntrustedContent(source.body, nonce).wrapped : ["<question>", source.body.trim(), "</question>"].join("\n");
+  const lines = [bodyBlock];
   if (source.because?.trim()) lines.push("<asker_reason>", source.because.trim(), "</asker_reason>");
   if (source.options.length) {
     lines.push("<fixed_labels>", ...source.options.map((option) => `- ${option}`), "</fixed_labels>",
@@ -320,8 +319,14 @@ export async function synthesizeDecisionCard(
   now: () => number = Date.now,
 ): Promise<DecisionSynthesisResult> {
   const started = now();
+  const nonce = createSpotlightNonce();
+  const { envelopeNotice } = wrapUntrustedContent(source.body, nonce);
   try {
-    const { output } = await model.extract({ system: DECISION_SYSTEM_PROMPT, prompt: decisionModelPrompt(source), schema: DECISION_MODEL_OUTPUT_SCHEMA as unknown as Record<string, unknown> });
+    const { output } = await model.extract({
+      system: `${DECISION_SYSTEM_PROMPT} ${envelopeNotice}`,
+      prompt: decisionModelPrompt(source, nonce),
+      schema: DECISION_MODEL_OUTPUT_SCHEMA as unknown as Record<string, unknown>,
+    });
     const durationMs = now() - started;
     if (output === null || output === undefined) return { outcome: "failed", error: "the harness returned no JSON", durationMs };
     const problems = decisionModelOutputProblems(output);

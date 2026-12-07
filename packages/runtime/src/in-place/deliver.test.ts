@@ -147,6 +147,7 @@ function noHosts(overrides: Partial<DeliverInPlaceDeps> = {}): DeliverInPlaceDep
     composerEmpty: async () => true,
     promptHerdr: never,
     promptOrca: never,
+    promptRex: never,
     promptTmux: never,
     promptT3: never,
     tmuxComposerDraft: async () => null,
@@ -156,7 +157,7 @@ function noHosts(overrides: Partial<DeliverInPlaceDeps> = {}): DeliverInPlaceDep
     codexHeldByApp: async () => false,
     askClaudeChannel: async () => ({ ok: false, code: "channel_unavailable", message: "no channel" }),
     computerAgentCall: computerAgent(),
-    order: ["herdr", "orca", "tmux", "terminal"],
+    order: ["herdr", "orca", "rex", "tmux", "terminal"],
     ...overrides,
   };
 }
@@ -205,16 +206,27 @@ describe("innermostProcessHost", () => {
     expect(innermostProcessHost({ ...orcaInsideHerdr, TERM_PROGRAM: "ghostty" })).toBeNull();
     expect(innermostProcessHost({ HERDR_SESSION: "scout", HERDR_PANE_ID: "w1:p1" })).toBeNull();
   });
+
+  test("recognizes a Rex block from TERM_PROGRAM=rex and REX_BLOCK", () => {
+    const env = parseProcessHostEnv(
+      "claude TERM_PROGRAM=rex REX_BLOCK=block:61d4a135-ee83-46b0-b598-9ec8ee75c913 REX_SESSION=session:61d4a135-ee83-46b0-b598-9ec8ee75c913",
+    );
+    expect(innermostProcessHost(env)).toEqual({
+      host: "rex",
+      blockId: "block:61d4a135-ee83-46b0-b598-9ec8ee75c913",
+      sessionId: "session:61d4a135-ee83-46b0-b598-9ec8ee75c913",
+    });
+  });
 });
 
 describe("resolveInPlaceOrder", () => {
-  test("defaults to herdr, orca, tmux, t3, channel, terminal", () => {
-    expect(resolveInPlaceOrder({})).toEqual(["herdr", "orca", "tmux", "t3", "channel", "terminal"]);
+  test("defaults to herdr, orca, rex, tmux, t3, channel, terminal", () => {
+    expect(resolveInPlaceOrder({})).toEqual(["herdr", "orca", "rex", "tmux", "t3", "channel", "terminal"]);
   });
 
   test("a partial override moves named hosts first and keeps the rest", () => {
-    expect(resolveInPlaceOrder({ OPENSCOUT_IN_PLACE_ORDER: "orca, bogus" })).toEqual(["orca", "herdr", "tmux", "t3", "channel", "terminal"]);
-    expect(resolveInPlaceOrder({ OPENSCOUT_IN_PLACE_ORDER: "lattices,tmux" })).toEqual(["terminal", "tmux", "herdr", "orca", "t3", "channel"]);
+    expect(resolveInPlaceOrder({ OPENSCOUT_IN_PLACE_ORDER: "orca, bogus" })).toEqual(["orca", "herdr", "rex", "tmux", "t3", "channel", "terminal"]);
+    expect(resolveInPlaceOrder({ OPENSCOUT_IN_PLACE_ORDER: "lattices,tmux" })).toEqual(["terminal", "tmux", "herdr", "orca", "rex", "t3", "channel"]);
   });
 });
 
@@ -235,6 +247,22 @@ describe("parseOrcaWorktreeAgents", () => {
 });
 
 describe("deliverInPlace", () => {
+  test("delivers into the Rex block its process environment names", async () => {
+    const sent: Array<[string, number, string, string]> = [];
+    const uuid = "61d4a135-ee83-46b0-b598-9ec8ee75c913";
+    const surface = { backend: "rex" as const, sessionId: `session:${uuid}`, windowId: `window:${uuid}`, blockId: `block:${uuid}` };
+    const result = await deliverInPlace({ sessionId: SESSION, harness: "claude", body: "next step" }, noHosts({
+      findClaudeRecord: async () => claudeRecord(),
+      locateProcess: async (pid) => pid === 77085
+        ? { host: "rex", blockId: surface.blockId, sessionId: surface.sessionId }
+        : null,
+      resolveRexBlock: async (blockId) => blockId === surface.blockId ? surface : null,
+      promptRex: async (resolved, pid, harness, body) => { sent.push([resolved.blockId, pid, harness, body]); },
+    }));
+    expect(result).toEqual({ ok: true, via: "rex", location: `Rex ${surface.blockId}` });
+    expect(sent).toEqual([[surface.blockId, 77085, "claude", "next step"]]);
+  });
+
   test("types into the Orca terminal its process environment names", async () => {
     const sent: Array<[string, string]> = [];
     const result = await deliverInPlace({ sessionId: SESSION, harness: "claude", body: "next step" }, noHosts({

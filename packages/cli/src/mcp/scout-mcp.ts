@@ -573,7 +573,7 @@ type ScoutMcpDependencies = {
   }) => Promise<ScoutAgentStatus>;
   attachCurrentLocalSession: (input: {
     externalSessionId: string;
-    transport: "codex_app_server" | "antigravity_acp" | "tmux" | "ghostty";
+    transport: "codex_app_server" | "antigravity_acp" | "tmux" | "ghostty" | "rex";
     currentDirectory: string;
     projectRoot?: string;
     agentId?: string;
@@ -3540,6 +3540,10 @@ export const SCOUT_MCP_INSTRUCTIONS = [
   "- The operator: `ask` with operator=true for a task, fyi=true for news; notify=true requests a push for news.",
   "- notify=true on an agent task tells the operator when it is done (Ready). Use it only when the operator is waiting on that work.",
   "- Answer with `reply` by task ref. progress=true updates its work record without closing it. If the ask requires a task reply, only a final reply by ref completes it; otherwise the harness final turn is already the answer.",
+  "- Real browsers first (never headless Playwright/Puppeteer by default): `scua_browser_*` drives Chrome (`adapter: \"scout-native\"` or `mode: \"managed\"`, full DOM/screenshot/resize/profiles via `scua_browser_profiles`), signed-in tabs (`adapter: \"scout-companion\"`), or Safari (`adapter: \"scout-safari\"`). No `scua_drive_begin` needed.",
+  "- Off-screen Virtual Agent Space & native macOS apps: start a scoped lease with `scua_drive_begin` (`targets: [\"agent-screen\", \"<bundleId>\"]`), then use `scua_layer_open` / `scua_layer_snapshot` / `scua_act` so you never steal the user's focus. Use `screen: \"live\"` only when acting on something in front of the user.",
+  "- Window tiling & layout: `scua_wm_*` (`scua_wm_windows`, `scua_wm_place`, `scua_wm_stage`, `scua_wm_distribute`, `scua_wm_undo`) needs no lease and never steals focus.",
+  "- Visual progress, before/after captures, or diagrams: publish with `show`.",
   "- When Scout cannot do what you need, say which call failed and how, instead of working around it silently.",
 ].join("\n");
 
@@ -4630,14 +4634,16 @@ export function createScoutMcpServer(options: {
         throw new Error(
           `This session cannot be attached: ${detection.detail}`
             + (detection.reason === "no_surface"
-              ? " Run the harness inside tmux or Ghostty to make it reachable in place."
+              ? " Run the harness inside tmux, Ghostty, or Rex to make it reachable in place."
               : ""),
         );
       }
       const live = detection.session;
       const surfaceLabel = live.surface.backend === "tmux"
         ? `tmux pane ${live.surface.pane} (${live.surface.session})`
-        : `Ghostty terminal ${live.surface.terminalId}`;
+        : live.surface.backend === "rex"
+          ? `Rex block ${live.surface.blockId} (${live.surface.sessionId})`
+          : `Ghostty terminal ${live.surface.terminalId}`;
       const attached = await deps.attachCurrentLocalSession({
         ...common,
         externalSessionId: live.nativeSessionId ?? "",

@@ -34,6 +34,7 @@ import { handleHostAgentComputerRoute, type HostAgentComputer } from "./broker-h
 import { createRepoDiffReadHandler, type RepoDiffRead } from "./broker-repo-diff-read.js";
 import { readProviderQuotas } from "./broker-provider-quota-read.js";
 import { ASSISTANT_CLAIM_HEADER } from "./broker-assistant-claims.js";
+import { extractTraceContextFromHeaders, withTraceSpan } from "./trace-context.js";
 import { handleAttachmentRoute, executeHostAttachmentRead, ATTACHMENT_READ_PATH, type AttachmentHttpDeps } from "./broker-attachments-http.js";
 import { createSessionMaterialsRead } from "./broker-session-materials-read.js";
 import { createSessionBriefRead, createSessionRadarRead, type SessionBriefReadDeps } from "./broker-session-brief-read.js";
@@ -237,6 +238,7 @@ import {
   setPermissionMode,
   type PermissionLogQuery,
 } from "./continuation/permission-log.js";
+import { advisePermissions } from "./continuation/permission-advisor.js";
 import type { PermissionList } from "./continuation/rules.js";
 
 const ACTIVE_FLIGHT_LIST_STATES = new Set(["queued", "waking", "running", "waiting"]);
@@ -1155,6 +1157,7 @@ export function createBrokerHttpRouter(
     return;
   }
   if (url.pathname === "/v1/permissions/history" || url.pathname === "/v1/permissions/history/rule" || url.pathname === "/v1/permissions/log" || url.pathname === "/v1/permissions/stats"
+    || url.pathname === "/v1/permissions/advise"
     || url.pathname === "/v1/permissions/rules" || url.pathname === "/v1/permissions/rules/dry-run" || url.pathname === "/v1/permissions/mode") {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest) {
       json(response, 403, { error: "forbidden", detail: "route is machine-local" }); return;
@@ -1193,6 +1196,17 @@ export function createBrokerHttpRouter(
       }
       if (method === "GET" && url.pathname === "/v1/permissions/stats") {
         json(response, 200, permissionStats({ since: number("since"), until: number("until"), agent: text("agent"), project: text("project") }, files.auditPath));
+        return;
+      }
+      if (method === "GET" && url.pathname === "/v1/permissions/advise") {
+        json(response, 200, advisePermissions({
+          since: number("since"),
+          until: number("until"),
+          minAsks: number("minAsks"),
+          agent: text("agent"),
+          project: text("project"),
+          limit: number("limit"),
+        }, loadContinuationPolicy(files.policyPath), files.auditPath, Date.now(), files.policyPath));
         return;
       }
       if (method === "GET" && url.pathname === "/v1/permissions/rules") {
@@ -4684,8 +4698,44 @@ export function createBrokerHttpRouter(
     const header = request.headers[ASSISTANT_CLAIM_HEADER];
     const local = request.transportContext?.transport !== "remote" && !request.transportContext?.guest && !request.transportContext?.scoped && !request.headers.origin && !request.headers["x-openscout-forwarded-node-id"];
     const token = local && typeof header === "string" && header.length <= 512 ? header : undefined;
-    return brokerService.assistantClaims
+    const method = (request.method ?? "GET").toUpperCase();
+    const rawUrl = request.url ?? "/";
+    const queryIndex = rawUrl.indexOf("?");
+    const pathname = queryIndex >= 0 ? rawUrl.slice(0, queryIndex) : rawUrl;
+    const parent = extractTraceContextFromHeaders(request.headers);
+    const run = () => brokerService.assistantClaims
       ? brokerService.assistantClaims.withToken(token, () => routeRequest(request, response))
       : routeRequest(request, response);
+    return withTraceSpan({
+      name: `HTTP ${method} ${pathname}`,
+      kind: "SERVER",
+      ...(parent ? { parent } : {}),
+      attributes: {
+        "http.request.method": method,
+        "url.path": pathname,
+        "scout.node_id": nodeId,
+        "scout.transport": request.transportContext?.transport ?? "local",
+      },
+    }, async (span) => {
+      const originalWriteHead = typeof response.writeHead === "function" ? response.writeHead.bind(response) : null;
+      let recordedStatus: number | undefined;
+      if (originalWriteHead) {
+        response.writeHead = ((statusCode: number, ...rest: unknown[]) => {
+          recordedStatus = statusCode;
+          return (originalWriteHead as (...args: unknown[]) => unknown)(statusCode, ...rest);
+        }) as typeof response.writeHead;
+      }
+      try {
+        await run();
+      } finally {
+        if (originalWriteHead) response.writeHead = originalWriteHead as typeof response.writeHead;
+        const fallbackStatus = (response as unknown as { statusCode?: unknown }).statusCode;
+        const status = recordedStatus ?? (typeof fallbackStatus === "number" ? fallbackStatus : undefined);
+        if (status !== undefined) {
+          span.setAttribute("http.response.status_code", status);
+          if (status >= 500) span.setStatus("ERROR", `HTTP ${status}`);
+        }
+      }
+    });
   };
 }

@@ -4,9 +4,14 @@ import { resolve } from "node:path";
 import { scoutBrokerPaths } from "@openscout/protocol";
 import {
   describeAntigravityToolCall,
+  extractTraceContextFromEnv,
   formatAntigravityWaitingFor,
+  injectTraceHeaders,
   isValidAntigravitySessionId,
+  readHookAllowGeneration,
+  recordHookAllowWindow,
   removeAntigravitySessionRecord,
+  revokeHookAllowCache,
   unwrapAntigravityToolArgs,
   writeAntigravitySessionRecord,
 } from "@openscout/runtime";
@@ -78,7 +83,7 @@ function postToolOutput(input: AntigravityHookInput & Record<string, unknown>): 
   return null;
 }
 
-type Opened = { requestId?: string; skipped?: string; decision?: "allow" | "deny"; reason?: string; grant?: string; rule?: string };
+type Opened = { requestId?: string; skipped?: string; allowCacheSeconds?: number; decision?: "allow" | "deny"; reason?: string; grant?: string; rule?: string };
 
 /**
  * What the harness tells its agent when one of the operator's deny rules
@@ -94,6 +99,7 @@ export type PermissionHookDeps = {
   post?: <T>(path: string, body: unknown, timeoutMs: number) => Promise<T>;
   write?: (text: string) => void;
   recordsDirectory?: string;
+  allowCacheDirectory?: string;
   now?: () => number;
   maxWaitMs?: number;
   /** Sends the raw hook input to the runtime's lifecycle route. The CLI passes the real one; tests and other callers send nothing. */
@@ -267,9 +273,11 @@ async function forwardLifecycleRaw(point: string, raw: string): Promise<void> {
     const url = new URL("/v1/lifecycle/raw", resolvePermissionHookBrokerUrl());
     url.searchParams.set("harness", "antigravity");
     url.searchParams.set("point", point);
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    injectTraceHeaders(headers, extractTraceContextFromEnv());
     const response = await fetch(url, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers,
       body: raw,
       signal: AbortSignal.timeout(1_000),
     });
@@ -364,6 +372,12 @@ async function answerAntigravityHook(raw: string, deps: PermissionHookDeps): Pro
       // immediately, and true escalations open an Allow/Deny card across Scout surfaces.
       const effectiveCwd = cwd ?? workspaces[0] ?? null;
       if (toolName && effectiveCwd && isAntigravityPolicyGatedTool(toolName)) {
+        const allowCacheDir = deps.allowCacheDirectory;
+        const generationBefore = allowCacheDir !== undefined || !deps.post
+          ? readHookAllowGeneration(allowCacheDir)
+          : null;
+        const requestedAtSeconds = Math.floor(nowFn() / 1_000);
+        const requestKey = typeof toolObj?.id === "string" && toolObj.id.trim() ? toolObj.id.trim() : undefined;
         let opened: Opened | null = null;
         try {
           opened = await post<Opened>(scoutBrokerPaths.v1.permissionsNative, {
@@ -373,6 +387,7 @@ async function answerAntigravityHook(raw: string, deps: PermissionHookDeps): Pro
             toolName,
             toolInput: args,
             ...(transcriptPath ? { transcriptPath } : {}),
+            ...(requestKey ? { requestKey } : {}),
             escalate: needsEscalation,
           }, OPEN_TIMEOUT_MS);
         } catch {
@@ -380,18 +395,21 @@ async function answerAntigravityHook(raw: string, deps: PermissionHookDeps): Pro
         }
 
         if (opened?.decision === "allow") {
+          if (generationBefore !== null) revokeHookAllowCache(allowCacheDir);
           await removeAntigravitySessionRecord(sessionId, { directory });
           write(`${JSON.stringify({ decision: "allow" })}\n`);
           return;
         }
 
         if (opened?.decision === "deny") {
+          if (generationBefore !== null) revokeHookAllowCache(allowCacheDir);
           await removeAntigravitySessionRecord(sessionId, { directory });
           write(`${JSON.stringify({ decision: "deny", reason: ruleDeniedMessage(opened) })}\n`);
           return;
         }
 
         if (typeof opened?.requestId === "string" && opened.requestId) {
+          if (generationBefore !== null) revokeHookAllowCache(allowCacheDir);
           const requestId = opened.requestId;
           await recordWaiting();
           const deadline = nowFn() + maxWaitMs;
@@ -429,6 +447,20 @@ async function answerAntigravityHook(raw: string, deps: PermissionHookDeps): Pro
           // Timed out or broker disconnected: hand back to Antigravity's native UI.
           write(ANTIGRAVITY_DEFER);
           return;
+        }
+
+        if (
+          opened?.skipped === "no_escalation"
+          && typeof opened.allowCacheSeconds === "number"
+          && opened.allowCacheSeconds > 0
+          && generationBefore !== null
+        ) {
+          recordHookAllowWindow({
+            cacheDir: allowCacheDir,
+            generationBefore,
+            ttlSeconds: opened.allowCacheSeconds,
+            requestedAtSeconds,
+          });
         }
       }
 
@@ -487,9 +519,11 @@ export function resolvePermissionHookBrokerUrl(
 }
 
 async function postJson<T>(path: string, body: unknown, timeoutMs: number): Promise<T> {
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  injectTraceHeaders(headers, extractTraceContextFromEnv());
   const response = await fetch(new URL(path, resolvePermissionHookBrokerUrl()), {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers,
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(timeoutMs),
   });

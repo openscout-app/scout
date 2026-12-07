@@ -90,3 +90,15 @@ export {
   type PermissionRecordRow,
   type PermissionStats,
 } from "./continuation/permission-log.js";
+export {
+  advisePermissions,
+  type AdvisorCategory,
+  type AdvisorProngA,
+  type AdvisorProngB,
+  type AdvisorSafetyTier,
+  type PermissionAdvisorOptions,
+  type PermissionAdvisorRecommendation,
+  type PermissionAdvisorReport,
+  type PermissionAdvisorSignalReport,
+  type PermissionAdvisorStaleRule,
+} from "./continuation/permission-advisor.js";

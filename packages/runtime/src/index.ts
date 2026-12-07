@@ -83,6 +83,19 @@ export * from "./computer-use/window-layout.js";
 // Canonical broker HTTP paths live in @openscout/protocol; re-exported here so
 // runtime-only consumers (e.g. the CLI) can reach them without a new dependency.
 export {
+  HARNESS_CAPABILITIES,
+  canonicalizeHarnessId,
+  harnessCapabilitiesFor,
+  harnessSupports,
+  listHarnessesByCapability,
+  type HarnessBooleanCapability,
+  type HarnessCapabilityDescriptor,
+  type HarnessEffortFamily,
+  type HarnessElicitationMode,
+  type HarnessForkMode,
+  type HarnessIntegrationMode,
+  type HarnessResumeMode,
+  type HarnessSteerMode,
   SCOUT_LAUNCHABLE_HARNESSES,
   SCOUT_RUNTIME_CATALOG,
   SCOUT_RUNTIME_DEFAULTS_BY_HARNESS,
@@ -152,6 +165,11 @@ export {
   type DiscoveredDeskRoutine,
 } from "./desk-routines.js";
 export * from "./session-hub/index.js";
+export * from "./hook-allow-cache.js";
+export * from "./process-identity.js";
+export * from "./turn-attention-classifier.js";
+export * from "./turn-recovery.js";
+export * from "./trace-context.js";
 export * from "./log-rotation.js";
 export * from "./macos-storage-hygiene.js";
 export * from "./trace-rotation/index.js";

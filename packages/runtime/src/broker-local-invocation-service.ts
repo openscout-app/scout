@@ -54,6 +54,7 @@ import { isDispatchStalledError } from "./dispatch-stalled.js";
 import { isDeliveryBlockedError } from "./delivery-blocked.js";
 import { IN_PLACE_CHECKPOINT_KEY, readInPlaceCheckpoint, type InPlaceCheckpoint } from "./in-place/checkpoint.js";
 import { invokeCodexAppServerAgent, isCodexAppServerExitError, isCodexThreadHeldExternallyError } from "./codex-app-server.js";
+import { currentTraceContext, traceContextFromAskTrace, withTraceSpan } from "./trace-context.js";
 import { sessionAliasAckSummary } from "./session-alias.js";
 import { createInvocationResultReplyIntent, invocationResultMessageId } from "./broker-invocation-result-delivery-service.js";
 
@@ -321,6 +322,20 @@ export class BrokerLocalInvocationService {
   }
 
   async execute(invocation: InvocationRequest): Promise<void> {
+    const parent = traceContextFromAskTrace(invocation.trace) ?? currentTraceContext();
+    return withTraceSpan({
+      name: "invocation.execute",
+      kind: "INTERNAL",
+      ...(parent ? { parent } : {}),
+      attributes: {
+        "scout.invocation_id": invocation.id,
+        "scout.target_agent_id": invocation.targetAgentId,
+        ...(invocation.execution?.harness ? { "scout.harness": invocation.execution.harness } : {}),
+      },
+    }, () => this.executeTraced(invocation));
+  }
+
+  private async executeTraced(invocation: InvocationRequest): Promise<void> {
     if (this.currentFlightIsTerminal(invocation.id)) return;
     const agent = this.options.runtime.agent(invocation.targetAgentId);
     const actor = this.options.runtime.actor(invocation.targetAgentId) ?? agent;
