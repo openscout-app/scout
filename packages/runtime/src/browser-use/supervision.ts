@@ -154,12 +154,20 @@ export function createComputerBrowserSupervision(
     consentWaitMs?: number;
     /** Poll interval while waiting for operator consent. */
     consentPollMs?: number;
+    /** Cooldown after Scout Computer reports unreachable before retrying driveBegin. */
+    unavailableBackoffMs?: number;
+    /** Clock injection for deterministic unit tests. */
+    now?: () => number;
   } = {},
 ): BrowserSupervisionController {
   let sharedClient: ScoutComputerClient | null = options.client ?? null;
   const heldByDriver = new Map<string, HeldBrowserSupervision>();
   const consentWaitMs = options.consentWaitMs ?? 30_000;
   const consentPollMs = options.consentPollMs ?? 500;
+  const unavailableBackoffMs = options.unavailableBackoffMs ?? 20_000;
+  const now = options.now ?? (() => Date.now());
+  let unavailableUntilMs = 0;
+  let lastUnavailableReason = "Scout Computer virtual agent screen is unavailable; running managed Chrome in background.";
 
   const getClient = (): ScoutComputerClient => {
     if (!sharedClient) {
@@ -223,6 +231,18 @@ export function createComputerBrowserSupervision(
       let held = heldByDriver.get(request.driverId);
 
       if (!held) {
+        if (unavailableBackoffMs > 0 && now() < unavailableUntilMs) {
+          return {
+            screen,
+            supervision: {
+              screen,
+              active: false,
+              pip,
+              note,
+              reason: lastUnavailableReason,
+            },
+          };
+        }
         const browserBundleId = targetBundleIdForBrowser(adapterId);
         const targets = browserBundleId ? [browserBundleId, "agent-screen"] : ["agent-screen"];
         const begin = await client.driveBegin({
@@ -235,6 +255,16 @@ export function createComputerBrowserSupervision(
         }).catch(() => null);
 
         if (!begin?.ok || !begin.leaseId) {
+          const reason = begin?.error ?? "Scout Computer virtual agent screen is unavailable; running managed Chrome in background.";
+          const errorCode = (begin?.data as { code?: unknown } | undefined)?.code;
+          const unreachable = !begin
+            || errorCode === "host_agent_unavailable"
+            || errorCode === "host_agent_unsupported"
+            || /host_agent_unavailable|not reachable|not running|offline|ECONNREFUSED/i.test(reason);
+          if (unreachable && unavailableBackoffMs > 0) {
+            unavailableUntilMs = now() + unavailableBackoffMs;
+            lastUnavailableReason = reason;
+          }
           return {
             screen,
             supervision: {
@@ -242,10 +272,11 @@ export function createComputerBrowserSupervision(
               active: false,
               pip,
               note,
-              reason: begin?.error ?? "Scout Computer virtual agent screen is unavailable; running managed Chrome in background.",
+              reason,
             },
           };
         }
+        unavailableUntilMs = 0;
 
         let consent = typeof (begin.data as { consent?: unknown } | undefined)?.consent === "string"
           ? (begin.data as { consent: string }).consent
