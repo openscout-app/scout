@@ -139,7 +139,7 @@ test.each([
     const registered = new Map(tools.map(tool => [tool.name, tool]));
     for (const name of allowlist) expect(registered.has(name)).toBe(true);
     for (const name of mentionedTools(options.systemPrompt)) expect(allowlist).toContain(name);
-    for (const name of SCOUTBOT_ROLE_CONFIG.grants.read) expect(registered.get(name)?.annotations?.readOnlyHint).toBe(true);
+    for (const name of SCOUTBOT_ROLE_CONFIG.grants.read) expect({ name, readOnly: registered.get(name)?.annotations?.readOnlyHint }).toEqual({ name, readOnly: true });
   });
 });
 
@@ -220,11 +220,10 @@ test("Scoutbot's configured stdio server reads a turn attachment from its own Sc
 test("default, additive groups and full partition the actual local registrations", async () => {
   const names = (env: NodeJS.ProcessEnv) => withClient({ env }, async c => (await c.listTools()).tools.map(t => t.name).sort());
   const defaults = await names({});
-  expect(defaults).toHaveLength(54);
   expect(defaults).toEqual([
     "agents_resolve", "agents_search", "ask", "attachments_read", "broker_feed",
     "current_reply_context", "feedback_send",
-    "hosts_list", "invocations_get", "invocations_wait", "messages_channel", "messages_inbox", "reply",
+    "hosts_list", "hub_hooks_preview", "hub_propose_change", "hub_status", "invocations_get", "invocations_wait", "messages_channel", "messages_inbox", "reply",
     "rooms_convene", "rooms_convene_status", "rooms_read", "rooms_say",
     "scua_act",
     "scua_browser_click", "scua_browser_close", "scua_browser_fill", "scua_browser_open", "scua_browser_profiles",
@@ -259,7 +258,7 @@ test("harness allowlists and attached-session prompts use the default local tool
   const allowed = DEFAULT_CLAUDE_SCOUT_ALLOWED_TOOLS.filter(name => name.startsWith("mcp__scout__"))
     .map(name => name.replace("mcp__scout__", ""));
   expect(allowed.sort()).toEqual([...registered.keys()].sort());
-  for (const name of SCOUT_READ_ONLY_TOOLS) expect(registered.get(name)?.annotations?.readOnlyHint).toBe(true);
+  for (const name of SCOUT_READ_ONLY_TOOLS) expect({ name, readOnly: registered.get(name)?.annotations?.readOnlyHint }).toEqual({ name, readOnly: true });
   for (const metadata of [{}, { completion: { mode: "explicit" } }, { completion: { mode: "explicit" }, completionFlightId: "flight-contract" }]) {
     const prompt = buildAttachedSessionInvocationPrompt({
       origin: { source: "unknown" }, id: "inv-contract", requesterId: "operator", requesterNodeId: "node", targetAgentId: "scoutbot",
@@ -273,3 +272,10 @@ test("harness allowlists and attached-session prompts use the default local tool
     for (const name of names) expect({ name, registered: registered.has(name) }).toEqual({ name, registered: true });
   }
 }));
+
+test("Hub tools are local by default and expose no decision mutation", () =>
+  withClient({ env: {} }, async client => {
+    const { tools } = await client.listTools();
+    expect(tools.filter(tool => tool.name.startsWith("hub_")).map(tool => [tool.name, tool.annotations?.readOnlyHint]).sort())
+      .toEqual([["hub_hooks_preview", true], ["hub_propose_change", false], ["hub_status", true]]);
+  }));

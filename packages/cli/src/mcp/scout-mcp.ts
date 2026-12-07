@@ -1,3 +1,4 @@
+import { registerOperatorHubTools } from "./operator-hub.ts";
 import { registerBoardApp } from "./apps/board-app.ts";
 import { resolveLocalMcpProfile, type LocalMcpProfile } from "./local-tool-profile.ts";
 import { claimedSessionHarness, claimedSessionId } from "../lib/core/broker/sender.js";
@@ -3667,6 +3668,8 @@ export function createScoutMcpServer(options: {
     if (!response.ok) throw new Error(payload.detail ?? payload.error ?? `broker returned HTTP ${response.status}`);
     return payload;
   };
+
+  registerOperatorHubTools(server, aliasBrokerRequest);
 
   registerIntegrationTools(server, aliasBrokerRequest, { env, get defaultCurrentDirectory() { return options.defaultCurrentDirectory; } });
   registerDiffTools(server, aliasBrokerRequest);

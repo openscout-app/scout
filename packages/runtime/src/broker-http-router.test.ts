@@ -1,3 +1,5 @@
+import { OperatorHubStore } from "./operator-hub.js";
+
 import { realpathSync } from "node:fs";
 import { BrokerAssistantClaims, protectAssistantService, ASSISTANT_CLAIM_HEADER } from "./broker-assistant-claims.js";
 import { meshApprovalsConfigPath, readMeshApprovalsConfig, writeMeshApprovalsConfig } from "./mesh-approvals.js";
@@ -3086,6 +3088,76 @@ test("POST /v1/work/update applies atomic updates, enforces revision/task/claim 
     });
     expect(claimConflict.response.status).toBe(409);
     expect(claimConflict.body).toMatchObject({ code: "work_claim_held" });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Hub prefs persist and only a verified local operator can apply or decline proposals", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scout-operator-hub-"));
+  try {
+    const path = join(dir, "hub.json");
+    const h = createHarness({
+      operatorHub: new OperatorHubStore(path),
+      permissionFiles: { policyPath: join(dir, "policy.json"), auditPath: join(dir, "audit.jsonl") },
+    });
+    const local = { transport: "loopback" } as const;
+    const operator = { ...local, operator: true } as const;
+    const send = (method: string, suffix: string, body?: unknown, transportContext: typeof local | typeof operator = local) =>
+      requestRouter(h, method, `/v1/hub/${suffix}`, { body, transportContext });
+    const proposed = { change: { kind: "notifications", patch: { desktopBanners: false } }, rationale: "Reduce interruptions" };
+    expect((await send("POST", "proposals", { ...proposed, dryRun: true })).response.status).toBe(200);
+    expect(existsSync(path)).toBe(false);
+    const created = await send("POST", "proposals", proposed);
+    expect(created.response.status).toBe(201);
+    const { id } = created.body as { id: string };
+    expect((await send("POST", "proposals", proposed)).body).toEqual(created.body);
+    expect((await send("PATCH", "notifications/prefs", proposed.change.patch)).response.status).toBe(403);
+    expect((await send("POST", `proposals/${id}/approve`)).response.status).toBe(403);
+    expect((await send("POST", `proposals/${id}/decline`)).response.status).toBe(403);
+    expect((await send("GET", "status")).body).toMatchObject({
+      notifications: { prefs: { desktopBanners: true } }, hooks: null,
+      hosts: { known: 1 }, accessRules: { defaultMode: "default" }, pendingProposals: [{ id }],
+    });
+    expect((await send("POST", `proposals/${id}/approve`, undefined, operator)).body).toMatchObject({ state: "approved" });
+    expect(new OperatorHubStore(path).read().prefs.desktopBanners).toBe(false);
+    const other = await send("POST", "proposals", { ...proposed, requestId: "other" });
+    const otherId = (other.body as { id: string }).id;
+    expect((await send("POST", `proposals/${otherId}/decline`, undefined, operator)).body).toMatchObject({ state: "declined" });
+    expect((await send("POST", `proposals/${otherId}/approve`, undefined, operator)).response.status).toBe(409);
+    expect((await send("PATCH", "notifications/prefs", { quietHours: { start: "22:00", end: "07:00" } }, operator)).response.status).toBe(200);
+    expect(new OperatorHubStore(path).read().prefs.quietHours).toEqual({ start: "22:00", end: "07:00" });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Hub rule approval rejects a stale preview and preserves the intervening edit", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scout-operator-rule-"));
+  try {
+    const policyPath = join(dir, "policy.json");
+    const h = createHarness({
+      operatorHub: new OperatorHubStore(join(dir, "hub.json")),
+      permissionFiles: { policyPath, auditPath: join(dir, "audit.jsonl") },
+    });
+    const local = { transport: "loopback" } as const;
+    const operator = { ...local, operator: true } as const;
+    const post = (path: string, body?: unknown, verified = false) =>
+      requestRouter(h, "POST", path, { body, transportContext: verified ? operator : local });
+    writeFileSync(policyPath, JSON.stringify({ version: 1, permissions: { ask: ["Bash(git push:*)"] } }));
+    const proposal = await post("/v1/hub/proposals", {
+      rationale: "Ask before force pushes",
+      change: { kind: "access-rule", list: "ask", rule: "Bash(git push --force:*)", replace: "Bash(git push:*)" },
+    });
+    expect(proposal.response.status, JSON.stringify(proposal.body)).toBe(201);
+    const { id } = proposal.body as { id: string };
+    const approve = `/v1/hub/proposals/${id}/approve`;
+    const changed = JSON.stringify({ version: 1, permissions: { ask: ["Bash(git push:*)", "Bash(git reset:*)"] } });
+    writeFileSync(policyPath, changed);
+    expect((await post(approve, undefined, true)).response.status).toBe(409);
+    expect(readFileSync(policyPath, "utf8")).toBe(changed);
+    const denied = await requestRouter(h, "POST", approve, { transportContext: operator, headers: { origin: "http://localhost" } });
+    expect(denied.response.status).toBe(403);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

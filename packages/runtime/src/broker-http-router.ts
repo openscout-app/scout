@@ -1,3 +1,5 @@
+import { hubChange, hubObject, notificationPatch, OperatorHubStore } from "./operator-hub.js";
+import type { HubChange, HubProposal } from "@openscout/protocol";
 import { TRUSTED_PEER_PQ_KEY_METADATA, trustedPeerPqSigningKey } from "./mesh-peer-auth.js";
 import { postQuantumStatusWithPairing } from "./post-quantum-refusal-log.js";
 import { onLifecycle, lifecycleTail, lifecycleErrors } from "./lifecycle/index.js";
@@ -233,6 +235,7 @@ import {
   dryRunPermissionRule,
   permissionRulesView,
   permissionStats,
+  changeGlobalPermissionRule,
   readPermissionLog,
   readPermissionMode,
   setPermissionMode,
@@ -346,6 +349,7 @@ export type BrokerHttpRouterDeps = {
   nodeId: string;
   meshId: string;
   operatorActorId: string;
+  operatorHub?: OperatorHubStore;
   runtime: BrokerHttpRuntime;
   attributionSnapshot?: () => RuntimeSnapshot;
   requestReceipts?: BrokerRequestReceipts;
@@ -999,6 +1003,20 @@ export function createBrokerHttpRouter(
   deps.onRoleStageController?.(roleStageRoutes);
 
   const currentAttributionSnapshot = () => deps.attributionSnapshot?.() ?? runtime.snapshot() as RuntimeSnapshot;
+  const approvePeerEnrollment = (enrollmentId: string, tier: "observe" | "control") => {
+    if (!meshTrust) throw new Error("Mesh trust is unavailable");
+    const grant = meshTrust.enrollment.approve({ enrollmentId, tier });
+    return meshTrust.persistGrant(grant) ? grant : null;
+  };
+  const revokeHubPeer = (keyId: string): boolean => {
+    const approvals = deps.meshApprovals?.config;
+    if (approvals) {
+      const config = approvals.read();
+      const share = config.share.filter(peerKeyId => peerKeyId !== keyId);
+      if (share.length !== config.share.length) approvals.write({ ...config, share });
+    }
+    return meshTrust?.peers?.revokeTrustedPeer(keyId, Date.now()) ?? false;
+  };
   const routeRequest = async function(request: RuntimeHttpRequestLike, response: RuntimeHttpResponseLike): Promise<void> {
   const method = request.method ?? "GET";
   const attributedActorId = (claimedActorId?: string) => brokerAttributionFor({ claimedActorId,
@@ -1018,6 +1036,162 @@ export function createBrokerHttpRouter(
     }
   };
   const url = new URL(request.url ?? "/", `http://${request.headers.host ?? `${host}:${port}`}`);
+  if (url.pathname.startsWith("/v1/hub/")) {
+    const context = request.transportContext;
+    if (!context || !["loopback", "unix-socket"].includes(context.transport) || context.guest || context.peer
+      || context.scoped || request.headers.origin !== undefined || request.headers["x-openscout-forwarded-node-id"] !== undefined) {
+      json(response, 403, { error: "local_only" }); return;
+    }
+    const store = deps.operatorHub;
+    if (!store) { json(response, 503, { error: "hub_unavailable" }); return; }
+    const approve = method === "POST" ? url.pathname.match(/^\/v1\/hub\/proposals\/([^/]+)\/approve$/) : null;
+    const decline = method === "POST" ? url.pathname.match(/^\/v1\/hub\/proposals\/([^/]+)\/decline$/) : null;
+    const decision = approve ?? decline;
+    const prefsWrite = method === "PATCH" && url.pathname === "/v1/hub/notifications/prefs";
+    if ((prefsWrite || decision) && !isLocalReviewOperator(request)) {
+      json(response, 403, { error: "operator_attribution_required" }); return;
+    }
+    const policyPath = deps.permissionFiles?.policyPath ?? continuationPolicyPath();
+    const peers = () => (meshTrust?.peers?.listTrustedPeers() ?? []).map(({ keyId, label, tier, nodeId }) => ({ keyId, label, tier, nodeId }));
+    const preview = (change: HubChange): unknown => {
+      switch (change.kind) {
+        case "notifications": {
+          const before = store.read().prefs;
+          return { before, after: { ...before, ...change.patch } };
+        }
+        case "hook-repair":
+          if (!deps.harnessHooks) throw new Error("Harness hooks are unavailable");
+          return deps.harnessHooks.apply(change.harness, { dryRun: true });
+        case "access-rule":
+          return changeGlobalPermissionRule(change, policyPath);
+        case "host-enroll": {
+          const enrollment = meshTrust?.enrollment.list().find(entry => entry.id === change.enrollmentId && entry.state === "ready");
+          if (!enrollment) throw new Error("No ready mesh enrollment with that ID");
+          return { before: peers().find(peer => peer.keyId === enrollment.remoteCard.keyId) ?? null,
+            after: { ...enrollment.remoteCard, tier: change.tier }, expiresAt: enrollment.expiresAt };
+        }
+        case "host-revoke": {
+          const before = peers().find(peer => peer.keyId === change.keyId);
+          if (!before) throw new Error("No active trusted peer with that key ID");
+          return { before, after: null };
+        }
+      }
+    };
+    try {
+      if (method === "GET" && url.pathname === "/v1/hub/status") {
+        const hooks = deps.harnessHooks;
+        const hookHealth = hooks ? await Promise.all([hooks.status(), hooks.lifecycleStatus()])
+          .then(([hooks, lifecycle]) => ({ hooks, lifecycle, lifecycleErrors: lifecycleErrors() }))
+          .catch(() => ({ error: "hook_health_unavailable" })) : null;
+        const { prefs, proposals } = store.read();
+        json(response, 200, {
+          notifications: { prefs, routing: await brokerService.readNotificationRouting?.().catch(() => null) ?? null },
+          hooks: hookHealth,
+          hosts: {
+            localNodeId: nodeId, known: Object.keys(runtime.snapshot().nodes).length, trusted: peers(),
+            enrollments: meshTrust?.enrollment.list().filter(entry => entry.state === "ready")
+              .map(({ id, remoteCard, expiresAt }) => ({ id, remoteCard, expiresAt })) ?? [],
+          },
+          accessRules: permissionRulesView(loadContinuationPolicy(policyPath), policyPath),
+          pendingProposals: proposals.filter(proposal => proposal.state === "pending"),
+        });
+      } else if (method === "GET" && url.pathname === "/v1/hub/notifications/prefs") {
+        json(response, 200, store.read().prefs);
+      } else if (prefsWrite) {
+        const patch = notificationPatch(await readRequestBody(request, { maxBytes: 32 * 1024 }));
+        const state = store.read();
+        state.prefs = { ...state.prefs, ...patch };
+        store.write(state);
+        json(response, 200, state.prefs);
+      } else if (method === "GET" && url.pathname === "/v1/hub/proposals") {
+        json(response, 200, { proposals: store.read().proposals });
+      } else if (method === "POST" && url.pathname === "/v1/hub/proposals") {
+        const body = hubObject(await readRequestBody(request, { maxBytes: 32 * 1024 }));
+        const change = hubChange(body.change);
+        const rationale = typeof body.rationale === "string" ? body.rationale.trim() : "";
+        if (!rationale || rationale.length > 2048) throw new Error("Provide a rationale of 1–2048 characters");
+        if (body.requestId !== undefined && (typeof body.requestId !== "string" || body.requestId.length > 128)) throw new Error("Invalid requestId");
+        const id = store.proposalId(change, rationale, String(body.requestId ?? ""));
+        const existing = store.read().proposals.find(proposal => proposal.id === id);
+        if (body.dryRun === true) { json(response, 200, { change, preview: await preview(change) }); return; }
+        if (existing) { json(response, 200, existing); return; }
+        const proposal: HubProposal = { id, change, rationale, preview: await preview(change), state: "pending" };
+        const state = store.read();
+        const duplicate = state.proposals.find(entry => entry.id === id);
+        if (duplicate) { json(response, 200, duplicate); return; }
+        if (state.proposals.length >= 256) {
+          const settled = state.proposals.findIndex(entry => entry.state !== "pending" && entry.state !== "applying");
+          if (settled < 0) { json(response, 409, { error: "hub_proposal_limit" }); return; }
+          state.proposals.splice(settled, 1);
+        }
+        state.proposals.push(proposal);
+        store.write(state);
+        json(response, 201, proposal);
+      } else if (decision) {
+        let state = store.read();
+        let proposal = state.proposals.find(entry => entry.id === decision[1]);
+        if (!proposal) { notFound(response); return; }
+        const target = approve ? "approved" : "declined";
+        if (proposal.state === target) { json(response, 200, proposal); return; }
+        if (proposal.state !== "pending") { json(response, 409, { error: "proposal_not_pending" }); return; }
+        const change = proposal.change;
+        if (target === "approved") {
+          if (change.kind === "host-enroll") {
+            // The operator compares the SAS out of band. Do not accept an
+            // agent's rationale as proof or include the words in the proposal.
+            const body = hubObject(await readRequestBody(request, { maxBytes: 4096 }));
+            const words = meshTrust?.enrollment.list().find(entry => entry.id === change.enrollmentId && entry.state === "ready")?.sasWords;
+            if (!words || JSON.stringify(words) !== JSON.stringify(body.sasWords)) {
+              json(response, 409, { error: "enrollment_words_not_confirmed" }); return;
+            }
+          }
+          const current = change.kind === "hook-repair" ? await preview(change) : preview(change);
+          state = store.read();
+          proposal = state.proposals.find(entry => entry.id === decision[1])!;
+          if (proposal.state !== "pending" || JSON.stringify(current) !== JSON.stringify(proposal.preview)) {
+            json(response, 409, { error: "proposal_changed", detail: "Refresh the preview and submit a new proposal." }); return;
+          }
+          proposal.state = "applying";
+          store.write(state);
+          let failed = false;
+          try {
+            switch (change.kind) {
+              case "notifications":
+                state.prefs = { ...state.prefs, ...change.patch };
+                store.write(state);
+                break;
+              case "access-rule":
+                changeGlobalPermissionRule(change, policyPath, true);
+                break;
+              case "hook-repair":
+                if ((await deps.harnessHooks!.apply(change.harness)).outcome === "skipped") throw new Error("Hook repair skipped");
+                break;
+              case "host-enroll":
+                if (!approvePeerEnrollment(change.enrollmentId, change.tier)) throw new Error("Trust grant could not be persisted");
+                break;
+              case "host-revoke":
+                if (!revokeHubPeer(change.keyId)) throw new Error("Peer unavailable");
+                break;
+            }
+          } catch {
+            failed = true;
+          }
+          state = store.read();
+          proposal = state.proposals.find(entry => entry.id === decision[1])!;
+          proposal.state = failed ? "failed" : "approved";
+        } else {
+          proposal.state = "declined";
+        }
+        store.write(state);
+        json(response, proposal.state === "failed" ? 409 : 200, proposal);
+      } else {
+        notFound(response);
+      }
+    } catch (error) {
+      badRequest(response, error);
+    }
+    return;
+  }
   if (method === "GET" && url.pathname === "/v1/supervision-handoff") {
     const context = request.transportContext;
     if (!context || !["unix-socket", "loopback"].includes(context.transport) || context.guest || context.scoped
@@ -2219,8 +2393,8 @@ export function createBrokerHttpRouter(
         badRequest(response, "tier must be observe or control");
         return;
       }
-      const grant = meshTrust.enrollment.approve({ enrollmentId: body.enrollmentId, tier: body.tier });
-      if (!meshTrust.persistGrant(grant)) {
+      const grant = approvePeerEnrollment(body.enrollmentId, body.tier);
+      if (!grant) {
         json(response, 503, {
           error: "trust_persistence_unavailable",
           detail: "broker SQLite persistence is disabled; the grant was not persisted",
@@ -2305,21 +2479,15 @@ export function createBrokerHttpRouter(
         badRequest(response, "keyId must be the full 64-char lowercase SHA-256 hex key ID");
         return;
       }
-      // Withdraw approval consent first, through the same runtime-owned writer.
-      // If this write fails, do not report a completed trust revocation. If the
-      // later trust write fails, sharing stays withdrawn (the safe direction).
-      const approvals = deps.meshApprovals?.config;
-      if (approvals) {
-        try {
-          const config = approvals.read();
-          const share = config.share.filter(peerKeyId => peerKeyId !== keyId);
-          if (share.length !== config.share.length) approvals.write({ ...config, share });
-        } catch {
-          json(response, 503, { error: "approvals_config_unavailable" });
-          return;
-        }
+      // Withdraw approval consent before revoking trust, including on Hub approvals.
+      let revoked: boolean;
+      try {
+        revoked = revokeHubPeer(keyId);
+      } catch {
+        json(response, 503, { error: "approvals_config_unavailable" });
+        return;
       }
-      if (!meshTrust.peers.revokeTrustedPeer(keyId, Date.now())) {
+      if (!revoked) {
         json(response, 404, {
           error: "unknown_peer",
           detail: "no active trusted peer with that key ID",

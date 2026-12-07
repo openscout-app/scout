@@ -1,5 +1,6 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
 import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./instance-checkout-bootstrap.js";
+import { OperatorHubStore } from "./operator-hub.js";
 import { closeOwnedStdioProcessGroups } from "@openscout/agent-sessions/local";
 import { createTurnCredentialIssuer, installTurnCredentialIssuer, verifyTurnCredential } from "./turn-credentials.js";
 import { withMeshPeerKeyIds } from "./broker-attribution.js";
@@ -4838,6 +4839,8 @@ const routeRequest = createBrokerHttpRouter({
   toolOutput: ({ harness, sessionId, cwd, toolName, output }) => ({
     suspicious: permissionSignals.observeOutput(`native:${harness}:${sessionId}`, cwd, output, toolName ? `${toolName} output` : "tool output"),
   }),
+  operatorHub: new OperatorHubStore(join(supportDirectory, "operator-hub.json")),
+
   harnessHooks: new HarnessHooks({
     scoutInvocation: resolveRuntimeScoutCliInvocation,
     lifecycle: new LifecycleHooks({

@@ -117,6 +117,8 @@ export function runAgentGuide(options: {
  * harness's normal approval on purpose.
  */
 export const SCOUT_READ_ONLY_TOOLS = [
+  "hub_status",
+  "hub_hooks_preview",
   "whoami",
   "hosts_list",
   "agents_search",

@@ -453,6 +453,35 @@ export function appendPermissionRule(
   return { added, dryRun: dryRunPermissionRule({ list, rule, ...(project ? { project } : {}) }, loadContinuationPolicy(path), auditPath) };
 }
 
+/** Preview or update a global rule without changing other policy keys. */
+export function changeGlobalPermissionRule(
+  input: { list: PermissionList; rule: string; replace?: string | null },
+  path: string,
+  apply = false,
+): { before: string[]; after: string[] } {
+  const { list, rule } = validateRuleInput(input);
+  const raw = readPolicyForWrite(path);
+  const permissions = raw.permissions ?? {};
+  if (!permissions || typeof permissions !== "object" || Array.isArray(permissions)) throw new PermissionRuleError("Invalid permissions");
+  const target = permissions as Record<string, unknown>;
+  const configured = target[list];
+  const before = configured === undefined ? [...DEFAULT_PERMISSION_RULES[list]] : parsePermissionRuleList(configured);
+  if (!before || (Array.isArray(configured) && configured.length !== before.length)) throw new PermissionRuleError("Invalid rule list");
+  const old = input.replace === null ? rule : input.replace;
+  if (old !== undefined) {
+    validateRuleInput({ list, rule: old });
+    if (configured === undefined || !before.includes(old)) throw new PermissionRuleError("No matching explicit rule");
+  }
+  const after = before.filter(entry => entry !== old);
+  if (input.replace !== null && !after.includes(rule)) after.push(rule);
+  const validated = parsePermissionRuleList(after);
+  if (!validated || validated.length !== after.length) throw new PermissionRuleError("Invalid or full rule list");
+  if (apply && JSON.stringify(before) !== JSON.stringify(after)) {
+    writePolicyFile(path, { ...raw, permissions: { ...target, [list]: after } });
+  }
+  return { before, after };
+}
+
 /** The policy file as raw JSON, ready to change. A missing file starts empty; a malformed one is refused. */
 function readPolicyForWrite(path: string): Record<string, unknown> {
   if (!existsSync(path)) return { version: 1, allowModel: false, grants: [] };
