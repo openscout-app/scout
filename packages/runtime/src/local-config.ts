@@ -297,6 +297,18 @@ export function localConfigExists(): boolean {
   return existsSync(localConfigReadPath());
 }
 
+/** The web app's token as stored, for local clients that call its API. Never creates one; null when there is none. */
+export function readWebAuthToken(env: NodeJS.ProcessEnv = process.env): string | null {
+  const envToken = env.OPENSCOUT_WEB_AUTH_TOKEN?.trim();
+  if (envToken) return envToken;
+  try {
+    const stored = readFileSync(join(resolveOpenScoutStateDirectory(env), "runtime", "web-auth-token"), "utf8").trim();
+    return stored || null;
+  } catch {
+    return null;
+  }
+}
+
 export function resolveWebAuthToken(env: NodeJS.ProcessEnv = process.env): string {
   const envToken = env.OPENSCOUT_WEB_AUTH_TOKEN?.trim();
   if (envToken) return envToken;

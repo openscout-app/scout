@@ -18,7 +18,7 @@ import { ONE_SHOT_DEFAULT_MODELS, type OneShotHarness } from "@openscout/runtime
 import type { ProviderQuotaRead } from "@openscout/protocol";
 
 import type { ScoutCommandContext } from "./context.ts";
-import { buildProviderUsageReport, type ProviderUsageReport } from "./commands/providers.ts";
+import { buildProviderUsageReport, readProviderUsage, type ProviderUsageReport } from "./commands/providers.ts";
 import {
   guideAsk, guideAuth, guideFailed, guideFeedback, guideHosts, guideNow, guideProjects,
   guideSearch, guideSkills, guideWaiting, type GuideActionDependencies,
@@ -280,12 +280,7 @@ export function guideQuotaLines(report: ProviderUsageReport): Line[] {
 export const renderGuideQuota = (report: ProviderUsageReport): string => plain(guideQuotaLines(report));
 
 async function defaultQuota(context: ScoutCommandContext): Promise<ProviderUsageReport> {
-  const read = await requestScoutBrokerJson<ProviderQuotaRead>(
-    context.env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl(),
-    "/v1/provider-quotas?limit=200",
-    { socketPath: context.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || undefined, signal: AbortSignal.timeout(5_000) },
-  );
-  return buildProviderUsageReport(read);
+  return readProviderUsage(context);
 }
 
 /* ---------- the registry ---------- */
