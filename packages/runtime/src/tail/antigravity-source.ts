@@ -1,5 +1,6 @@
 import { redactSecrets } from "@openscout/agent-sessions/secret-redaction";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
+import { createRequire } from "node:module";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -14,6 +15,12 @@ import { oneLine } from "./tool-format.js";
 import { execSystemFile } from "../system-probes/exec.js";
 import { buildParentChain, classifyAttribution, commandBasename, listProcesses, processResourceFields, readCwd } from "./discover.js";
 import type { DiscoveredProcess, DiscoveredTranscript, TailContext, TailDiscoveryScope, TailEvent, ParsedTailEvents, AnyTranscriptSource } from "./types.js";
+
+/** bun:sqlite loads on first use, so the Node headless entry can bundle this module. */
+function openReadonlySqlite(path: string): Database {
+  const { Database: SqliteDatabase } = createRequire(import.meta.url)("bun:sqlite") as typeof import("bun:sqlite");
+  return new SqliteDatabase(path, { readonly: true, create: false });
+}
 
 const SOURCE = "antigravity";
 const nativeId = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/iu;
@@ -77,7 +84,7 @@ function enrich(root: string, rows: DiscoveredTranscript[]): DiscoveredTranscrip
     if (filename !== path && existsSync(path + "-wal")) break;
     let db: Database | undefined;
     try {
-      db = new Database(filename, { readonly: true, create: false });
+      db = openReadonlySqlite(filename);
       const query = db.query("SELECT title, workspace_uris, status, last_modified_time FROM conversation_summaries WHERE conversation_id = ?");
       for (const row of rows) {
         const meta = query.get(row.sessionId!) as SessionMeta | null;
