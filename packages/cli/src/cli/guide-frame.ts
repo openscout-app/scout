@@ -56,12 +56,13 @@ export function renderAnswer(out: Line[], cli: string | undefined, color: boolea
 
 /* ---------- the command list ---------- */
 
-export type GuideGroup = "sees" | "now" | "does";
+export type GuideGroup = "sees" | "now" | "does" | "yours";
 
 export const GUIDE_GROUPS: { id: GuideGroup; label: string }[] = [
   { id: "sees", label: "Does Scout see my world?" },
   { id: "now", label: "What's going on?" },
   { id: "does", label: "What can it do for me?" },
+  { id: "yours", label: "Your commands" },
 ];
 
 export type GuideCommandSummary = { id: string; aliases?: string[]; group: GuideGroup; summary: string; usage?: string };

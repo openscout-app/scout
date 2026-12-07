@@ -25,6 +25,7 @@ export function renderScoutHelp(version = "0.2.19", detail = false, extensions: 
     "",
     "Usage: scout [--json] <command> [options]",
     '       scout -p "<prompt>"',
+    '       scout ["<question>"] [--continue]   the guide; /resume, / for commands',
     "",
     "Core:",
     "  ask          Send a task to an agent (--to, --harness, --operator, --fyi)",
