@@ -67,6 +67,27 @@ describe("scout browser CLI", () => {
     const router = new BrowserRouter([stubAdapter("scout-native", true, "managed")]);
     const { context, lines } = makeContext("plain");
     await runBrowserCommand(context, ["profiles"], router);
-    expect(lines[0]).toBe("work (action)");
+    expect(lines[0]).toBe("work (managed, action)");
+  });
+
+  test("--direct maps to screen='live' and rejects conflicting --screen agent", async () => {
+    const seen: BrowserActionRequest[] = [];
+    const recordingAdapter: BrowserAdapter = {
+      id: "scout-native",
+      async health() { return { id: "scout-native", available: true, mode: "managed" }; },
+      async execute(request) {
+        seen.push(request);
+        return { ok: true, action: request.action, adapter: "scout-native", mode: "managed", url: request.url, controlAvailable: true, at: 1000 };
+      },
+    };
+    const router = new BrowserRouter([recordingAdapter]);
+    const okRun = makeContext("plain");
+    await runBrowserCommand(okRun.context, ["open", "https://example.com", "--direct", "--mode", "managed"], router);
+    expect(seen[0]?.screen).toBe("live");
+
+    const badRun = makeContext("plain");
+    await expect(
+      runBrowserCommand(badRun.context, ["open", "https://example.com", "--direct", "--screen", "agent"], router),
+    ).rejects.toThrow("--direct cannot be combined with --screen agent");
   });
 });

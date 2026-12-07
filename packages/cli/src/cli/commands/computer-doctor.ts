@@ -106,9 +106,9 @@ async function hostChecks(client: Pick<ScoutComputerClient, "status" | "layerSta
   const connected = !!status?.agentConnected;
   const available = !!status?.available;
   const agent = check("host_agent", available && connected ? "pass" : "fail", status
-    ? `available=${available}, agentConnected=${connected}, driveState=${status.driveState ?? "unknown"}.${!connected ? " Open Scout Computer setup to connect the host agent." : !available ? " Update Scout Desktop to a host that supports leases." : ""}`
+    ? `available=${available}, agentConnected=${connected}, driveState=${status.driveState ?? "unknown"}.${!connected ? " Run `scout computer start` to launch the host agent, or open Scout Computer setup." : !available ? " Update Scout Desktop to a host that supports leases." : ""}`
     : `Host status ${statusProblem}; confirm Scout Desktop is running.`,
-  !connected ? SETUP : !available ? INSTALL : undefined);
+  !connected ? (status ? `scout computer start\n${SETUP}` : SETUP) : !available ? INSTALL : undefined);
 
   const ax = status?.permissions?.accessibility;
   const screen = status?.permissions?.screenRecording;

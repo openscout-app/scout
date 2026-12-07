@@ -15,7 +15,7 @@ const BROWSER_HELP = `scout browser — Scout Computer's real non-headless brows
 Usage:
   scout browser status [--json]
   scout browser profiles [--json]
-  scout browser open <url> [--screen <agent|live>] [--no-pip] [--profile <name>] [--adapter <id>] [--mode <companion|managed|regular|remote>] [--new-tab] [--background] [--allow-origin <origin>] [--json]
+  scout browser open <url> [--direct | --screen <agent|live>] [--no-pip] [--profile <name>] [--adapter <id>] [--mode <companion|managed|regular|remote>] [--new-tab] [--background] [--allow-origin <origin>] [--json]
   scout browser tabs [--profile <name>] [--adapter <id>] [--json]
   scout browser snapshot [--profile <name>] [--tab <id>] [--adapter <id>] [--url <url>] [--json]
   scout browser click <selector-or-label> [--label <text>] [--profile <name>] [--adapter <id>] [--json]
@@ -32,7 +32,11 @@ Adapters (default order: scout-companion -> scout-native -> scout-safari -> brow
   browser-use       External browser-use CLI behind Scout's lease and origin policy.
 
 Profiles:
-  \`scout browser profiles\` lists managed Chrome profiles under Scout/ChromeProfiles and Action/ChromeProfiles (default: agent-browser; never regular Chrome profiles). Passing \`--mode managed\` routes directly to \`scout-native\`.`;
+  \`scout browser profiles\` lists managed Chrome profiles under Scout/ChromeProfiles and Action/ChromeProfiles (default: agent-browser; never regular Chrome profiles). Passing \`--mode managed\` routes directly to \`scout-native\`.
+
+Screen / direct mode:
+  Managed Chrome defaults to Scout Computer's off-screen Virtual Agent Space (\`--screen agent\`) when connected, and degrades to direct CDP when Scout Computer is offline.
+  Pass \`--direct\` (alias for \`--screen live\`) or set \`SCOUT_BROWSER_SCREEN=live\` to drive Chrome directly over CDP without Scout Computer.`;
 
 function isAdapterId(value: string): value is BrowserAdapterId {
   return (BROWSER_ADAPTER_IDS as readonly string[]).includes(value);
@@ -68,6 +72,7 @@ function parseFlags(args: string[]): {
   let adapter: BrowserAdapterId | undefined;
   let mode: BrowserSurfaceMode | undefined;
   let screen: BrowserScreenSpace | undefined;
+  let direct: boolean | undefined;
   let pip: boolean | undefined;
   let profile: string | undefined;
   let url: string | undefined;
@@ -102,6 +107,7 @@ function parseFlags(args: string[]): {
     if (arg === "--new-tab") { newTab = true; continue; }
     if (arg === "--no-pip") { pip = false; continue; }
     if (arg === "--pip") { pip = true; continue; }
+    if (arg === "--direct") { direct = true; continue; }
     if (arg === "--screen" || arg.startsWith("--screen=")) {
       const [val, next] = takeValue(i, "--screen");
       i = next;
@@ -180,6 +186,12 @@ function parseFlags(args: string[]): {
     }
     if (arg.startsWith("--")) throw new ScoutCliError(`unknown option for scout browser: ${arg}`);
     positional.push(arg);
+  }
+  if (direct) {
+    if (screen === "agent") {
+      throw new ScoutCliError("--direct cannot be combined with --screen agent");
+    }
+    screen = "live";
   }
   return { positional, adapter, mode, screen, pip, profile, url, tabId, label, outputPath, width, height, mobile, reset, background, newTab, scope, allowOrigins, help };
 }

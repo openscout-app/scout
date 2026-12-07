@@ -3,6 +3,7 @@ import * as z from "zod/v4";
 import type { ComputerReceipt } from "@openscout/protocol";
 import { createScoutComputerClient, type ScoutComputerClient } from "@openscout/runtime";
 import { readSafeArtifactPreview, SCOUT_VIEWPORT_TOOL_META } from "./mcp-apps.ts";
+import { COMPUTER_START_HINT } from "../cli/commands/computer-start.ts";
 
 const LEASED = " Needs a scoped lease: pass its leaseId, or leave it out to use the last one this session began. Without a lease the call is refused (scoped_lease_required).";
 
@@ -71,16 +72,17 @@ export function registerComputerTools(
     "scua_status",
     {
       title: "Scout Computer · Status",
-      description: "Check whether the Scout runtime reaches a Scout Computer that serves leases on this host, the drive state and active lease, and the agent's macOS Accessibility and Screen Recording permissions. Needs no lease.",
+      description: "Check whether the Scout runtime reaches a Scout Computer that serves leases on this host, the drive state and active lease, and the agent's macOS Accessibility and Screen Recording permissions. If agentConnected is false, run `scout computer start` to launch Scout Computer in the background. Needs no lease.",
       inputSchema: inputs({}),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
       _meta: SCOUT_VIEWPORT_TOOL_META,
     },
     async () => {
       const status = await client.status();
+      const payload = !status.agentConnected ? { ...status, startHint: COMPUTER_START_HINT } : status;
       return {
-        content: [{ type: "text" as const, text: JSON.stringify(status, null, 2) }],
-        structuredContent: { kind: "computer_status", status },
+        content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }],
+        structuredContent: { kind: "computer_status", status: payload },
         isError: !status.available,
       };
     },

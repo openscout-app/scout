@@ -135,11 +135,14 @@ function makeRecordingAdapter(id: "scout-native" | "scout-companion"): {
 }
 
 describe("Browser Use virtual agent space & supervision", () => {
-  test("defaults managed Chrome to agent space and companion/regular to live space", () => {
-    expect(resolveBrowserScreenSpace({ action: "open", driverId: "a" }, "scout-native")).toBe("agent");
-    expect(resolveBrowserScreenSpace({ action: "open", driverId: "a", screen: "live" }, "scout-native")).toBe("live");
-    expect(resolveBrowserScreenSpace({ action: "open", driverId: "a", mode: "regular" }, "scout-native")).toBe("live");
-    expect(resolveBrowserScreenSpace({ action: "open", driverId: "a" }, "scout-companion")).toBe("live");
+  test("defaults managed Chrome to agent space, honors SCOUT_BROWSER_SCREEN, and keeps companion/regular on live", () => {
+    expect(resolveBrowserScreenSpace({ action: "open", driverId: "a" }, "scout-native", {})).toBe("agent");
+    expect(resolveBrowserScreenSpace({ action: "open", driverId: "a", screen: "live" }, "scout-native", {})).toBe("live");
+    expect(resolveBrowserScreenSpace({ action: "open", driverId: "a", mode: "regular" }, "scout-native", {})).toBe("live");
+    expect(resolveBrowserScreenSpace({ action: "open", driverId: "a" }, "scout-companion", {})).toBe("live");
+    expect(resolveBrowserScreenSpace({ action: "open", driverId: "a" }, "scout-native", { SCOUT_BROWSER_SCREEN: "live" })).toBe("live");
+    expect(resolveBrowserScreenSpace({ action: "open", driverId: "a" }, "scout-native", { SCOUT_BROWSER_SCREEN: "direct" })).toBe("live");
+    expect(resolveBrowserScreenSpace({ action: "open", driverId: "a", screen: "agent" }, "scout-native", { SCOUT_BROWSER_SCREEN: "live" })).toBe("agent");
   });
 
   test("extracts virtual display bounds and formats concise HUD notes", () => {
@@ -232,6 +235,8 @@ describe("Browser Use virtual agent space & supervision", () => {
     expect(receipt.ok).toBe(true);
     expect(receipt.screen).toBe("agent");
     expect(receipt.supervision?.active).toBe(false);
+    expect(receipt.supervision?.reason).toContain("scout computer start");
+    expect(receipt.supervision?.reason).toContain("direct=true");
   });
 
   test("waits for pending operator approval before opening virtual agent screen", async () => {

@@ -26,8 +26,9 @@ export function registerBrowserTools(
   server.registerTool(
     "scua_browser_status",
     {
-      description: "Check Scout's real non-headless browser adapters (Chrome/Safari companion, managed Chrome over CDP, Safari, external engines) and active lease. Prefer Scout browser tools over headless browsing.",
+      description: "Check Scout's real non-headless browser adapters (Chrome/Safari companion, managed Chrome over CDP, Safari, external engines) and active lease. Managed Chrome works directly over CDP even when Scout Computer is offline (pass direct=true or screen='live' on scua_browser_open). Prefer Scout browser tools over headless browsing.",
       inputSchema: {},
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
     async () => {
       const [adapters, lease] = [await router.health(), router.currentLease()];
@@ -42,6 +43,7 @@ export function registerBrowserTools(
     {
       description: "List persistent Chrome profiles available to Scout: both managed Chrome profiles (Scout/Action CDP) with live active state, and regular Chrome profiles (name + directory from Local State).",
       inputSchema: {},
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
     async () => {
       const receipt = await router.execute({
@@ -56,9 +58,10 @@ export function registerBrowserTools(
   server.registerTool(
     "scua_browser_open",
     {
-      description: "Open a URL in a real non-headless browser through Scout (defaults managed Chrome to Scout Computer's virtual agent screen with live PiP preview and supervision HUD; pass screen='live' for the user's screen). Pass mode='regular' + profile (display name or directory, e.g. 'Work' or 'Profile 1') to target an exact regular Chrome profile, or mode='managed' + profile for a persistent CDP profile (defaults to the active running managed profile).",
+      description: "Open a URL in a real non-headless browser through Scout. Managed Chrome defaults to Scout Computer's off-screen virtual agent screen with live PiP preview and supervision HUD when Scout Computer is connected; pass direct=true (or screen='live') to drive Chrome directly over CDP without Scout Computer, or set SCOUT_BROWSER_SCREEN=live. Pass mode='regular' + profile (display name or directory, e.g. 'Work' or 'Profile 1') to target an exact regular Chrome profile, or mode='managed' + profile for a persistent CDP profile (defaults to the active running managed profile).",
       inputSchema: {
         url: z.string().url(),
+        direct: z.boolean().optional(),
         screen: z.enum(["agent", "live"]).optional(),
         pip: z.boolean().optional(),
         profile: z.string().optional(),
@@ -70,11 +73,22 @@ export function registerBrowserTools(
       },
     },
     async (args) => {
+      if (args.direct && args.screen === "agent") {
+        return formatReceipt({
+          ok: false,
+          action: "open",
+          adapter: args.adapter ?? "scout-native",
+          mode: args.mode ?? "managed",
+          controlAvailable: false,
+          error: "direct=true cannot be combined with screen='agent'. Pass direct=true (or screen='live') for direct browsing, or screen='agent' for Virtual Agent Space.",
+          at: Date.now(),
+        });
+      }
       const receipt = await router.execute({
         action: "open",
         driverId: defaultDriverId,
         url: args.url,
-        screen: args.screen,
+        screen: args.screen ?? (args.direct ? "live" : undefined),
         pip: args.pip,
         profile: args.profile,
         adapter: args.adapter,
@@ -95,6 +109,7 @@ export function registerBrowserTools(
         profile: z.string().optional(),
         adapter: adapterSchema,
       },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
     async (args) => {
       const receipt = await router.execute({
@@ -118,6 +133,7 @@ export function registerBrowserTools(
         url: z.string().optional(),
         secretCutoffOrigins: z.array(z.string()).optional(),
       },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
     async (args) => {
       const receipt = await router.execute({
