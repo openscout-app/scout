@@ -22,11 +22,48 @@ import {
 import type { ScoutCommandContext } from "../context.ts";
 import { selectedLocalMcpProfile, type LocalMcpProfile } from "../../mcp/local-tool-profile.ts";
 import { ScoutCliError } from "../errors.ts";
+import {
+  claudeDesktopConfigPath,
+  cursorMcpConfigPath,
+  hermesConfigPath,
+  openCodeConfigPath,
+  planHermesMcpConfig,
+  planJsonMcpServerEntry,
+  t3SettingsPath,
+  type ConfigEditPlan,
+} from "./host-config-planners.ts";
 import { planZedScoutContextServer, zedSettingsPath } from "./zed-settings.ts";
 
-export type ScoutMcpInstallHost = "claude" | "codex" | "zed" | "antigravity";
+export type ScoutMcpInstallHost =
+  | "claude"
+  | "claude-desktop"
+  | "codex"
+  | "t3"
+  | "cursor"
+  | "opencode"
+  | "hermes"
+  | "zed"
+  | "antigravity";
 
-const SUPPORTED_HOSTS = ["codex", "claude", "zed", "antigravity"] as const;
+const SUPPORTED_HOSTS = [
+  "codex",
+  "claude",
+  "claude-desktop",
+  "t3",
+  "cursor",
+  "opencode",
+  "hermes",
+  "zed",
+  "antigravity",
+] as const;
+
+const HOST_ALIASES: Record<string, ScoutMcpInstallHost> = {
+  "t3-code": "t3",
+  "claude-code": "claude",
+  "agy": "antigravity",
+};
+
+const UI_MCP_APPS_DEFAULT_PROFILE = "default,chat,routing,operator,apps";
 
 type ScoutMcpInstallOptions = {
   profile?: LocalMcpProfile;
@@ -117,28 +154,76 @@ export function resolveExecutableFromSearchPath(
  * settings file. Zed counts as installed when its config directory, its app,
  * or its CLI is present.
  */
+function hasMacApp(appName: string, env: NodeJS.ProcessEnv): boolean {
+  if (process.platform !== "darwin") return false;
+  const home = env.HOME || homedir();
+  return [join("/Applications", appName), join(home, "Applications", appName)].some((app) => existsSync(app));
+}
+
 function resolveZedSettingsPath(env: NodeJS.ProcessEnv): string | null {
   const settingsPath = zedSettingsPath(env);
-  const home = env.HOME || homedir();
   const installed = existsSync(dirname(settingsPath))
-    || (process.platform === "darwin"
-      && [join("/Applications", "Zed.app"), join(home, "Applications", "Zed.app")].some((app) => existsSync(app)))
+    || hasMacApp("Zed.app", env)
     || resolveExecutableFromSearchPath(["zed", "zeditor"], env) !== null;
   return installed ? settingsPath : null;
 }
 
-/** The host's executable, or for Zed its settings file. */
+function resolveClaudeDesktopConfigPath(env: NodeJS.ProcessEnv): string | null {
+  const configPath = claudeDesktopConfigPath(env);
+  const installed = existsSync(configPath)
+    || existsSync(dirname(configPath))
+    || hasMacApp("Claude.app", env);
+  return installed ? configPath : null;
+}
+
+function resolveT3SettingsPath(env: NodeJS.ProcessEnv): string | null {
+  const settingsPath = t3SettingsPath(env);
+  const home = env.HOME || homedir();
+  const installed = existsSync(settingsPath)
+    || existsSync(join(home, ".t3"))
+    || hasMacApp("T3 Code.app", env)
+    || resolveExecutableFromSearchPath(["t3", "t3code"], env) !== null;
+  return installed ? settingsPath : null;
+}
+
+function resolveCursorMcpConfigPath(env: NodeJS.ProcessEnv): string | null {
+  const configPath = cursorMcpConfigPath(env);
+  const installed = existsSync(configPath)
+    || existsSync(dirname(configPath))
+    || hasMacApp("Cursor.app", env)
+    || resolveExecutableFromSearchPath(["cursor"], env) !== null;
+  return installed ? configPath : null;
+}
+
+function resolveOpenCodeConfigPath(env: NodeJS.ProcessEnv): string | null {
+  const configPath = openCodeConfigPath(env);
+  const installed = existsSync(configPath)
+    || existsSync(dirname(configPath))
+    || resolveExecutableFromSearchPath(["opencode"], env) !== null;
+  return installed ? configPath : null;
+}
+
+function resolveHermesConfigPath(env: NodeJS.ProcessEnv): string | null {
+  const configPath = hermesConfigPath(env);
+  const installed = existsSync(configPath)
+    || existsSync(dirname(configPath))
+    || resolveExecutableFromSearchPath(["hermes"], env) !== null;
+  return installed ? configPath : null;
+}
+
+/** The host's executable, or for config-file hosts its user config path. */
 function resolveHostPath(
   host: ScoutMcpInstallHost,
   env: NodeJS.ProcessEnv,
 ): string | null {
   if (host === "antigravity") return resolveExecutableFromSearchPath(["agy"], env);
-  if (host === "codex") {
-    return resolveExecutableFromSearchPath(["codex"], env);
-  }
-  if (host === "zed") {
-    return resolveZedSettingsPath(env);
-  }
+  if (host === "codex") return resolveExecutableFromSearchPath(["codex"], env);
+  if (host === "zed") return resolveZedSettingsPath(env);
+  if (host === "claude-desktop") return resolveClaudeDesktopConfigPath(env);
+  if (host === "t3") return resolveT3SettingsPath(env);
+  if (host === "cursor") return resolveCursorMcpConfigPath(env);
+  if (host === "opencode") return resolveOpenCodeConfigPath(env);
+  if (host === "hermes") return resolveHermesConfigPath(env);
   return resolveExecutableFromSearchPath(["claude"], env);
 }
 
@@ -174,45 +259,47 @@ export function resolveCurrentScoutMcpLaunchCommand(
 }
 
 function parseHostValue(value: string): ScoutMcpInstallHost {
-  if ((SUPPORTED_HOSTS as readonly string[]).includes(value)) {
-    return value as ScoutMcpInstallHost;
+  const normalized = HOST_ALIASES[value] ?? value;
+  if ((SUPPORTED_HOSTS as readonly string[]).includes(normalized)) {
+    return normalized as ScoutMcpInstallHost;
   }
-  throw new ScoutCliError(`unsupported MCP host "${value}" (expected codex, claude, zed, or antigravity)`);
+  throw new ScoutCliError(
+    `unsupported MCP host "${value}" (expected codex, claude, claude-desktop, t3, cursor, opencode, hermes, zed, or antigravity)`,
+  );
 }
 
 export function renderMcpInstallHelp(): string {
   return [
-    "Usage: scout mcp install [--profile <selection>] [--host <codex|claude|zed|antigravity>] [--shared] [--force] [--dry-run]",
+    "Usage: scout mcp install [--profile <selection>] [--host <codex|claude|claude-desktop|t3|cursor|opencode|hermes|zed|antigravity>] [--shared] [--force] [--dry-run]",
     "",
     "Register the current Scout MCP server command with supported local hosts.",
     "",
-    "Defaults to every detected host. Codex is installed through its global",
-    "config, and Claude Code is installed at user scope. Zed is installed as",
-    "context_servers.scout in its user settings.json; the rest of that file,",
-    "comments included, stays as it was, and Zed reloads it without a restart.",
+    "Defaults to every detected host. Codex and Claude Code install via their",
+    "native `mcp` commands; Antigravity installs via `agy mcp`; Claude Desktop,",
+    "T3 Code (`t3` / `t3-code`), Cursor, OpenCode, Hermes, and Zed safely merge",
+    "into their user config files and save a `.scout-backup` copy first.",
+    "",
+    "UI-capable hosts (`claude-desktop`, `t3`, `cursor`) default to the full",
+    "SEP-1865 MCP Apps profile (`default,chat,routing,operator,apps`) unless",
+    "an explicit `--profile` is provided.",
     "",
     "--shared turns on one shared Scout MCP server for every session on this",
     "host, run by scout-base at http://127.0.0.1:43115/mcp, and points Codex",
-    "and Claude Code at it instead of starting a server per session. Zed keeps",
-    "its own server, as does Antigravity. Sessions that are already running keep theirs until they",
-    "restart. Run on the main instance only, since the host configs are global.",
+    "and Claude Code at it instead of starting a server per session. Other hosts",
+    "keep their own stdio server. Run on the main instance only, since host",
+    "configs are global.",
     "",
-    "--force without --shared replaces the entries with the per-session",
-    "command, then turns the shared server off for new sessions. scout-base",
-    "stops it once every session it served has exited.",
-    "",
-    "An explicit --profile (or OPENSCOUT_MCP_PROFILE) is saved in the host",
-    "entry for stdio or in the server opt-in for --shared. Use --force to",
-    "replace an existing stdio entry. All shared connections use one profile.",
+    "--force without --shared replaces existing entries with the per-session",
+    "command, then turns the shared server off for new sessions.",
     "",
     "Examples:",
     "  scout mcp install",
+    "  scout mcp install --host t3",
+    "  scout mcp install --host claude-desktop",
+    "  scout mcp install --host opencode --host hermes",
     "  scout mcp install --host codex --profile git,work --force",
     "  scout mcp install --host claude --dry-run",
-    "  scout mcp install --host zed",
-    "  scout mcp install --host antigravity",
     "  scout mcp install --shared",
-    "  scout mcp install --force",
   ].join("\n");
 }
 
@@ -422,6 +509,140 @@ function installForZed(input: {
   };
 }
 
+type ConfigFileHost = "claude-desktop" | "t3" | "cursor" | "opencode" | "hermes";
+
+const CONFIG_HOST_LABELS: Record<ConfigFileHost, string> = {
+  "claude-desktop": "Claude Desktop",
+  t3: "T3 Code",
+  cursor: "Cursor",
+  opencode: "OpenCode",
+  hermes: "Hermes",
+};
+
+function installForConfigFileHost(input: {
+  host: ConfigFileHost;
+  configPath: string;
+  launch: ScoutMcpLaunchCommand;
+  profile?: string;
+  force: boolean;
+  dryRun: boolean;
+}): HostInstallOutcome {
+  const label = CONFIG_HOST_LABELS[input.host];
+  let text = "";
+  try {
+    text = readFileSync(input.configPath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      return {
+        host: input.host,
+        status: "failed",
+        detail: `Could not read ${input.configPath}: ${(error as Error).message}`,
+      };
+    }
+  }
+
+  const effectiveProfile =
+    input.profile
+    ?? (input.host === "claude-desktop" || input.host === "t3" || input.host === "cursor"
+      ? UI_MCP_APPS_DEFAULT_PROFILE
+      : undefined);
+
+  let plan: ConfigEditPlan;
+  try {
+    if (input.host === "hermes") {
+      plan = planHermesMcpConfig(
+        text,
+        {
+          command: input.launch.command,
+          args: input.launch.args,
+          ...(effectiveProfile ? { env: { OPENSCOUT_MCP_PROFILE: effectiveProfile } } : {}),
+        },
+        { force: input.force },
+      );
+    } else if (input.host === "opencode") {
+      const entry: Record<string, unknown> = {
+        type: "local",
+        command: [input.launch.command, ...input.launch.args],
+        ...(effectiveProfile ? { environment: { OPENSCOUT_MCP_PROFILE: effectiveProfile } } : {}),
+        enabled: true,
+      };
+      plan = planJsonMcpServerEntry(text, {
+        rootKey: "mcp",
+        serverKey: "scout",
+        entry,
+        force: input.force,
+        schemaUrl: "https://opencode.ai/config.json",
+      });
+    } else {
+      const entry: Record<string, unknown> = {
+        command: input.launch.command,
+        args: input.launch.args,
+        ...(effectiveProfile ? { env: { OPENSCOUT_MCP_PROFILE: effectiveProfile } } : {}),
+      };
+      plan = planJsonMcpServerEntry(text, {
+        rootKey: "mcpServers",
+        serverKey: "scout",
+        entry,
+        force: input.force,
+      });
+    }
+  } catch (error) {
+    return {
+      host: input.host,
+      status: "failed",
+      detail: `${(error as Error).message} (${input.configPath})`,
+    };
+  }
+
+  const keyLabel = input.host === "opencode" ? "mcp.scout" : input.host === "hermes" ? "mcp_servers.scout" : "mcpServers.scout";
+  if (plan.action === "unchanged") {
+    return {
+      host: input.host,
+      status: "already_installed",
+      detail: `${label} already has a scout MCP entry.`,
+    };
+  }
+  if (plan.action === "conflict") {
+    return {
+      host: input.host,
+      status: "skipped",
+      detail: `${label} has a different scout entry in ${input.configPath}. Rerun with --force to replace it.`,
+    };
+  }
+
+  const change = plan.replaced ? "replace" : "add";
+  if (input.dryRun) {
+    return {
+      host: input.host,
+      status: "installed",
+      detail: `Would ${change} ${keyLabel} in ${input.configPath}: ${input.launch.command} ${input.launch.args.join(" ")}${effectiveProfile ? ` (profile: ${effectiveProfile})` : ""}`,
+    };
+  }
+
+  try {
+    mkdirSync(dirname(input.configPath), { recursive: true });
+    if (text !== "") {
+      writeFileSync(`${input.configPath}.scout-backup`, text);
+    }
+    writeFileSync(input.configPath, plan.text);
+  } catch (error) {
+    return {
+      host: input.host,
+      status: "failed",
+      detail: `Could not write ${input.configPath}: ${(error as Error).message}`,
+    };
+  }
+
+  const backupName = `${input.configPath.split("/").pop()}.scout-backup`;
+  return {
+    host: input.host,
+    status: "installed",
+    detail: text === ""
+      ? `Installed scout MCP for ${label} in ${input.configPath}.`
+      : `Installed scout MCP for ${label} in ${input.configPath} (previous file saved as ${backupName}).`,
+  };
+}
+
 export function installScoutMcpForHosts(input: {
   profile?: LocalMcpProfile;
   env: NodeJS.ProcessEnv;
@@ -451,18 +672,21 @@ export function installScoutMcpForHosts(input: {
   }
 
   return input.hosts.map((host): HostInstallOutcome => {
-    if (sharedUrl && host === "antigravity") {
-      return { host, status: "skipped", detail: "Skipped antigravity: it keeps its own Scout MCP server." };
-    }
-    if (sharedUrl && host === "zed") {
-      return { host, status: "skipped", detail: "Skipped zed: it keeps its own Scout MCP server." };
+    const isConfigFileHost =
+      host === "claude-desktop" || host === "t3" || host === "cursor" || host === "opencode" || host === "hermes";
+    if (sharedUrl && (host === "antigravity" || host === "zed" || isConfigFileHost)) {
+      return { host, status: "skipped", detail: `Skipped ${host}: it keeps its own Scout MCP server.` };
     }
     const executablePath = resolvePath(host, input.env);
     if (!executablePath) {
       return {
         host,
         status: "skipped",
-        detail: host === "zed" ? "Skipped zed: Zed not found." : `Skipped ${host}: executable not found.`,
+        detail: host === "zed"
+          ? "Skipped zed: Zed not found."
+          : isConfigFileHost
+            ? `Skipped ${host}: ${CONFIG_HOST_LABELS[host]} not found.`
+            : `Skipped ${host}: executable not found.`,
       };
     }
     if (host === "antigravity") {
@@ -485,6 +709,17 @@ export function installScoutMcpForHosts(input: {
       return installForZed({
         settingsPath: executablePath,
         launch: stdioLaunch(host),
+        force: input.force,
+        dryRun: input.dryRun,
+      });
+    }
+    if (isConfigFileHost) {
+      launch ??= (input.resolveLaunchCommand ?? resolveCurrentScoutMcpLaunchCommand)(input.env);
+      return installForConfigFileHost({
+        host,
+        configPath: executablePath,
+        launch,
+        profile: input.profile?.name,
         force: input.force,
         dryRun: input.dryRun,
       });
@@ -665,7 +900,9 @@ export async function runMcpInstallCommand(
     return;
   }
   if (options.hosts.length === 0) {
-    context.output.writeText("No supported hosts detected. Looked for codex, claude, zed, and antigravity.");
+    context.output.writeText(
+      "No supported hosts detected. Looked for codex, claude, claude-desktop, t3, cursor, opencode, hermes, zed, and antigravity.",
+    );
     return;
   }
 

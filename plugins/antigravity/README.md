@@ -10,5 +10,5 @@ Unified OpenScout plugin: live SEP-1865 MCP Apps for Session Radar & Mesh, Fligh
 ## Install
 
 ```bash
-cp -R plugins/antigravity ~/.gemini/config/plugins/scout-antigravity
+bun run deploy:plugins --host antigravity
 ```

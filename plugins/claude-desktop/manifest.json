@@ -1,0 +1,59 @@
+{
+  "manifest_version": "0.3",
+  "name": "openscout",
+  "display_name": "Scout MCP",
+  "version": "0.2.0",
+  "description": "Unified OpenScout plugin: live SEP-1865 MCP Apps for Session Radar & Mesh, Flights, Rooms & Inbox, Computer Viewport & Window Stage, Operator Decisions, Atlas/Before-After Show Previews, and the persistent Scout Control Plane.",
+  "author": {
+    "name": "OpenScout",
+    "url": "https://openscout.app"
+  },
+  "homepage": "https://openscout.app",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/openscout-app/scout"
+  },
+  "license": "Apache-2.0",
+  "icon": "assets/logo.svg",
+  "server": {
+    "type": "binary",
+    "entry_point": "scout",
+    "mcp_config": {
+      "command": "scout",
+      "args": [
+        "mcp"
+      ],
+      "env": {
+        "OPENSCOUT_MCP_PROFILE": "default,chat,routing,operator,apps"
+      }
+    }
+  },
+  "prompts": [
+    {
+      "name": "scout_prompt_1",
+      "description": "Show me Scout Radar across all my mesh hosts and peek any active sessions",
+      "text": "Show me Scout Radar across all my mesh hosts and peek any active sessions"
+    },
+    {
+      "name": "scout_prompt_2",
+      "description": "Open my Scout Rooms & Inbox and check open operator decisions",
+      "text": "Open my Scout Rooms & Inbox and check open operator decisions"
+    },
+    {
+      "name": "scout_prompt_3",
+      "description": "Take a Scout Computer snapshot and let me pin a target point",
+      "text": "Take a Scout Computer snapshot and let me pin a target point"
+    },
+    {
+      "name": "scout_prompt_4",
+      "description": "Show an architecture diagram or before/after preview inline with Scout",
+      "text": "Show an architecture diagram or before/after preview inline with Scout"
+    }
+  ],
+  "compatibility": {
+    "platforms": [
+      "darwin",
+      "linux"
+    ]
+  }
+}
