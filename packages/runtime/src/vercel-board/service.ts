@@ -1130,6 +1130,8 @@ export class BrokerVercelBoardService {
     replyToMessageId?: string;
     actorId?: string;
     idempotencyKey?: string;
+    /** Extra labels for the post. The writer's `scout.agent` label is always the runtime's and cannot be set here. */
+    labels?: Record<string, string>;
   }): Promise<{ message: VercelBoardWireMessage; conversationId: string; actorId: string; profile: string | null }> {
     const live = this.requireLive(request.connectionId);
     const allowed = live.config.channels.includes(request.channel)
@@ -1160,7 +1162,7 @@ export class BrokerVercelBoardService {
     const lane = request.replyToMessageId
       ? `thread:${request.replyToMessageId}`
       : `room:${request.channel}`;
-    const labels = agentLabel(actorId === this.options.operatorId ? "operator" : actorId);
+    const labels = { ...request.labels, ...agentLabel(actorId === this.options.operatorId ? "operator" : actorId) };
     const noSync = !live.config.syncChannels?.includes(request.channel);
 
     let posted: VercelBoardWireMessage;

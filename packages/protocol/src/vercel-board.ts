@@ -26,6 +26,12 @@ export const VERCEL_BOARD_LABELS = {
   agent: "scout.agent",
   /** The Scout task that planned a Board task through the planning tool. */
   plan: "scout.plan",
+  /** The Scout agents call a message belongs to: the call's root post, each relayed reply, and its closing summary. The call delivers; room wakes skip these. */
+  call: "scout.call",
+  /** The label selector an agents call resolved, on its root post. */
+  select: "scout.select",
+  /** The called agent a relayed agents-call reply is from. The runtime posts it, so it is not `scout.agent`. */
+  callAgent: "scout.call.agent",
 } as const;
 
 /**

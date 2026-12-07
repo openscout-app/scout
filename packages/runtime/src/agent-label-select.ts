@@ -170,3 +170,70 @@ export function formatAgentLabels(labels: AgentLabelSet): string[] {
   }
   return out;
 }
+
+/** The label keys a selector names (`*` names none). */
+export function selectorKeys(selector: LabelSelector): Set<string> {
+  const keys = new Set<string>();
+  for (const term of selector.terms) if (term.kind !== "all") keys.add(term.key);
+  return keys;
+}
+
+/**
+ * The selector without the terms on `keys`. Every term must hold, so an agent
+ * that fails this narrower selector fails the whole one: a cheap prefilter
+ * before costly labels are worked out.
+ */
+export function selectorWithoutKeys(selector: LabelSelector, keys: ReadonlySet<string>): LabelSelector {
+  return { source: selector.source, terms: selector.terms.filter((term) => term.kind === "all" || !keys.has(term.key)) };
+}
+
+/** What a label provider knows about one candidate agent. */
+export interface AgentLabelProviderSubject {
+  readonly agentId: string;
+  /** Checkout paths to read, best first (endpoint cwd, then project root). Empty for a remote agent. */
+  readonly checkoutPaths: readonly string[];
+  /** The branch the agent's card or endpoint reports, if any. */
+  readonly branch?: string;
+  /** Whether the agent's endpoint is on this host. A provider must not read another host's paths. */
+  readonly local: boolean;
+}
+
+export interface AgentLabelProviderResult {
+  /** Labels per agent id: `[key, value]`, or `[key]` for a bare tag. */
+  readonly labels: ReadonlyMap<string, ReadonlyArray<readonly [string, string?]>>;
+  /** Why some labels could not be worked out. The call keeps these as warnings and goes on. */
+  readonly warnings?: readonly string[];
+}
+
+/**
+ * Labels that cost something to work out (a file read, a `gh` call). The
+ * runtime asks a provider only when the parsed selector names one of its
+ * `keys`, and only about agents that already pass every other term. Built-in
+ * labels never come from a provider.
+ */
+export interface AgentLabelProvider {
+  readonly id: string;
+  readonly keys: readonly string[];
+  resolve(subjects: readonly AgentLabelProviderSubject[]): Promise<AgentLabelProviderResult>;
+}
+
+/** The providers a selector needs: those owning a key it names. */
+export function providersForSelector(selector: LabelSelector, providers: readonly AgentLabelProvider[]): AgentLabelProvider[] {
+  const keys = selectorKeys(selector);
+  return providers.filter((provider) => provider.keys.some((key) => keys.has(key.toLowerCase())));
+}
+
+/** Add provider labels to a derived label set, lowercased like built-ins. */
+export function addAgentLabels(labels: Map<string, Set<string>>, entries: ReadonlyArray<readonly [string, string?]>): void {
+  for (const [rawKey, rawValue] of entries) {
+    const key = rawKey.trim().toLowerCase();
+    if (!key) continue;
+    let values = labels.get(key);
+    if (!values) {
+      values = new Set<string>();
+      labels.set(key, values);
+    }
+    const value = rawValue?.trim().toLowerCase();
+    if (value) values.add(value);
+  }
+}

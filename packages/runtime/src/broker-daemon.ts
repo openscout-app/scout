@@ -8,6 +8,7 @@ import { createVercelBoardRoomBridge, selectActiveVercelBoardLocalAgents } from 
 import { createBoardObserverAdapter, createObserverConfigReader, ObserverSupervisor } from "./observers/index.js";
 import { RoomConveneService } from "./room-convene-service.js";
 import { AgentsCallService } from "./agents-call-service.js";
+import { createOpenPullRequestLabelProvider } from "./agent-label-open-pr.js";
 import { HubCollectorService } from "./hub/collector.js";
 import { ManagedAgentsPuller } from "./hub/managed-agents.js";
 import { BrokerShowStore } from "./broker-show-store.js";
@@ -4682,6 +4683,25 @@ const agentsCallService = sharedControlPlaneStore
       operatorId: operatorActorId,
       registry: () => runtime.peek(),
       emitCallReceived: mcpEvents ? (event) => mcpEvents.emitCallReceived(event) : undefined,
+      // via "board": the runtime posts the call and relays replies as itself (the operator's Scout profile).
+      board: vercelBoardService
+        ? {
+            connections: async () => (await vercelBoardService.status())
+              .map((connection) => ({ id: connection.id, url: connection.url, channels: connection.channels })),
+            post: async (input) => {
+              const posted = await vercelBoardService.postRoomMessage({
+                connectionId: input.connectionId,
+                channel: input.channel,
+                text: input.text,
+                labels: input.labels,
+                idempotencyKey: input.idempotencyKey,
+                ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
+              });
+              return { messageId: posted.message.id };
+            },
+          }
+        : undefined,
+      labelProviders: [createOpenPullRequestLabelProvider()],
     })
   : undefined;
 
@@ -5593,6 +5613,7 @@ async function shutdownBroker(exitCode = 0): Promise<void> {
   await nativePermissions.close().catch(() => undefined);
   await slackWorkerSupervisor?.stop();
   await observerSupervisor.stop();
+  agentsCallService?.stop();
   await vercelBoardService?.stop();
   roomConveneService.stop();
   await hubCollector?.stop();

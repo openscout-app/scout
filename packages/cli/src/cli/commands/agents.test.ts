@@ -6,7 +6,7 @@ import {
   type AgentsCallRecord,
 } from "@openscout/runtime/operations";
 import { parseOperationCliArgs } from "../operation-cli.ts";
-import { formatAgentsCall, formatAgentsCallLine } from "./agents.ts";
+import { formatAgentsCall, formatAgentsCallLine, takeBoardFlags } from "./agents.ts";
 
 const now = 1_000_000;
 const record: AgentsCallRecord = {
@@ -18,6 +18,7 @@ const record: AgentsCallRecord = {
     { agentId: "b", host: "mini", labels: [], state: "pending", followUps: [] },
     { agentId: "c-remote", host: "studio", labels: [], state: "skipped", reason: "remote host: direct delivery reaches agents on this host only", followUps: [] },
   ],
+  warnings: [],
 };
 
 describe("scout agents call", () => {
@@ -41,5 +42,25 @@ describe("scout agents call", () => {
     expect((await parseOperationCliArgs(AGENTS_CALL_STATUS_OPERATION, ["call-1"])).input).toEqual({ id: "call-1" });
     expect((await parseOperationCliArgs(AGENTS_CALL_REPLY_OPERATION, ["call-1", "On main.", "--as", "agent.a"])).input)
       .toEqual({ id: "call-1", text: "On main.", agentId: "agent.a" });
+  });
+
+  test("--board-connection and --board-channel become board, and the rest parses as before", async () => {
+    const taken = takeBoardFlags(["has:open-pr", "Left?", "--via", "board", "--board-connection", "team", "--board-channel=scout/calls"]);
+    expect(taken).toEqual({ args: ["has:open-pr", "Left?", "--via", "board"], board: { connectionId: "team", channel: "scout/calls" } });
+    expect((await parseOperationCliArgs(AGENTS_CALL_OPERATION, taken.args)).input).toEqual({ select: "has:open-pr", body: "Left?", via: "board" });
+    expect(takeBoardFlags(["*", "hi"])).toEqual({ args: ["*", "hi"] });
+    expect(() => takeBoardFlags(["*", "hi", "--board-channel"])).toThrow("--board-channel requires a value.");
+  });
+
+  test("shows the board post, a board error and warnings under the call line", () => {
+    const board = { ...record, via: "board" as const, board: { connectionId: "team", channel: "scout/calls", messageId: "msg-1", labels: {}, text: "Scout call call-1: ...\n\nWhich branch?" },
+      boardError: "board said 503", warnings: ["has:open-pr: gh pr list --repo o/r failed (gh missing); its agents get no pr labels."] };
+    expect(formatAgentsCall(board, now).split("\n").slice(1, 4)).toEqual([
+      "  board team scout/calls, message msg-1",
+      "  board error: board said 503",
+      "  warning: has:open-pr: gh pr list --repo o/r failed (gh missing); its agents get no pr labels.",
+    ]);
+    const dry = { ...board, dryRun: true, boardError: undefined, warnings: [], board: { ...board.board, messageId: undefined } };
+    expect(formatAgentsCall(dry, now).split("\n")[1]).toBe("  board team scout/calls (would post: Scout call call-1: ...)");
   });
 });

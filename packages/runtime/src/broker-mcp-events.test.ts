@@ -318,9 +318,18 @@ test("call.received is readable only by the addressed agent, over poll cursors a
     data: { call_id: "call-1", agent_id: p.agentId, select: "team:studio", body: "Which branch?", reply_with: replyWith },
   });
   expect(poll(other, other.agentId, start.cursor).events.map((event) => (event.data as Record<string, string>).agent_id)).toEqual([other.agentId]);
+  // A direct call names no board.
+  expect(polled.events[0]!.data).not.toHaveProperty("board_ref");
 
   const job = f.service.claim(p.ownerKey, p.node)!;
   expect(JSON.parse(job.body).data).toMatchObject({ call_id: "call-1", agent_id: p.agentId });
   f.service.settle(job.id, job.lease, 200);
   expect(f.service.claim(p.ownerKey, p.node)).toBeNull();
+
+  // A board call names its root post.
+  f.service.emitCallReceived({ callId: "call-2", agentId: p.agentId, select: "team:studio", body: "Which branch?", replyWith,
+    boardRef: "board:team:scout/calls", boardMessageId: "msg-1", boardUrl: "https://board.example/b" });
+  expect(poll(p, p.agentId, polled.cursor).events[0]!.data).toMatchObject({
+    call_id: "call-2", board_ref: "board:team:scout/calls", board_message_id: "msg-1", board_url: "https://board.example/b",
+  });
 });

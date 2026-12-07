@@ -1,7 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import type { AgentDefinition, AgentEndpoint, AgentState, NodeDefinition } from "@openscout/protocol";
-import { AgentsCallService, type AgentsCallRegistry, type CallReceivedEvent } from "./agents-call-service.js";
+import {
+  AgentsCallService,
+  type AgentsCallBoardConnection,
+  type AgentsCallBoardPort,
+  type AgentsCallRegistry,
+  type CallReceivedEvent,
+} from "./agents-call-service.js";
+import type { AgentLabelProvider, AgentLabelProviderSubject } from "./agent-label-select.js";
 import { OperationError } from "./operations/define-operation.js";
 import { AGENTS_CALL_OPERATION } from "./operations/agents-call.js";
 
@@ -20,7 +27,7 @@ function endpoint(agentId: string, state: AgentState, extra: Partial<AgentEndpoi
     projectRoot: "/repos/scout", ...extra } as AgentEndpoint;
 }
 
-function fixture(options: { events?: boolean } = {}) {
+function fixture(options: { events?: boolean; board?: AgentsCallBoardPort; labelProviders?: AgentLabelProvider[] } = {}) {
   const db = new Database(":memory:");
   cleanup.push(() => db.close());
   let now = 1_800_000_000_000;
@@ -38,14 +45,37 @@ function fixture(options: { events?: boolean } = {}) {
   };
   const events: CallReceivedEvent[] = [];
   let seq = 0;
+  const timers: Array<{ run: () => void; delayMs: number; cancelled: boolean }> = [];
   const service = new AgentsCallService({
     db, nodeId: LOCAL, operatorId: "operator",
     registry: () => registry as AgentsCallRegistry,
     emitCallReceived: options.events === false ? undefined : (event) => { events.push(event); },
+    ...(options.board ? { board: options.board } : {}),
+    ...(options.labelProviders ? { labelProviders: options.labelProviders } : {}),
+    schedule: (run, delayMs) => {
+      const timer = { run, delayMs, cancelled: false };
+      timers.push(timer);
+      return { cancel: () => { timer.cancelled = true; } };
+    },
     now: () => now,
     createId: () => `call-${++seq}`,
   });
-  return { service, registry, add, events, db, advance: (ms: number) => { now += ms; } };
+  return { service, registry, add, events, db, timers, advance: (ms: number) => { now += ms; } };
+}
+
+type BoardPost = Parameters<AgentsCallBoardPort["post"]>[0];
+function fakeBoard(connections: AgentsCallBoardConnection[] = [{ id: "team", url: "https://board.example/b", channels: ["scout/calls"] }]) {
+  const posts: BoardPost[] = [];
+  const state = { fail: false };
+  const board: AgentsCallBoardPort = {
+    connections: async () => connections,
+    post: async (request) => {
+      if (state.fail) throw new Error("board said 503");
+      posts.push(request);
+      return { messageId: `msg-${posts.length}` };
+    },
+  };
+  return { board, posts, state };
 }
 
 const input = (extra: Record<string, unknown>) => AGENTS_CALL_OPERATION.input.parse({ select: "*", body: "Which branch?", ...extra });
@@ -118,7 +148,8 @@ describe("AgentsCallService", () => {
     expect(refused.status).toBe(422);
     expect(f.events).toHaveLength(0);
     await expectOperationError(f.service.call(input({ select: "host:" })), "invalid_selector");
-    await expectOperationError(f.service.call(input({ via: "board" })), "via_not_available");
+    await expectOperationError(f.service.call(input({ via: "room" })), "via_not_available");
+    await expectOperationError(f.service.call(input({ via: "board" })), "board_unavailable");
   });
 
   test("without MCP events a call can only be a dry run", async () => {
@@ -168,5 +199,173 @@ describe("AgentsCallService", () => {
     const call = await f.service.call(input({}));
     expect(call.state).toBe("closed");
     expect(call.summary).toMatchObject({ matched: 1, skipped: 1 });
+  });
+});
+
+describe("AgentsCallService via board", () => {
+  test("posts one labelled root, pokes agents with the board reference, threads replies, and posts one closing summary", async () => {
+    const b = fakeBoard();
+    const f = fixture({ board: b.board });
+    for (const id of ["a", "b", "c"]) f.add(agent(id), endpoint(id, "idle"));
+    f.add(agent("z"), endpoint("z", "offline"));
+
+    const call = await f.service.call(input({ via: "board", window: 60, select: "harness:claude" }));
+    expect(b.posts).toHaveLength(1);
+    const root = b.posts[0]!;
+    expect(root).toMatchObject({ connectionId: "team", channel: "scout/calls", idempotencyKey: "agents-call:call-1:root" });
+    expect(root.replyToMessageId).toBeUndefined();
+    expect(root.labels).toEqual({ "scout.call": "call-1", "scout.select": "harness:claude" });
+    expect(root.text.split("\n")[0]).toBe('Scout call call-1: 4 agents matched "harness:claude"; 3 called, 1 skipped. Replies thread here for 60s.');
+    expect(root.text).toEndWith("\n\nWhich branch?");
+    expect(call.board).toMatchObject({ connectionId: "team", channel: "scout/calls", messageId: "msg-1", url: "https://board.example/b" });
+    expect(f.events.map((e) => e.agentId)).toEqual(["a", "b", "c"]);
+    expect(f.events[0]).toMatchObject({ boardRef: "board:team:scout/calls", boardMessageId: "msg-1", boardUrl: "https://board.example/b" });
+    // The close timer is armed for the window.
+    expect(f.timers.at(-1)!.delayMs).toBe(60_050);
+
+    await f.service.reply({ id: call.id, text: "On feat/x.", agentId: "a" });
+    await f.service.reply({ id: call.id, text: "Pushed now.", agentId: "a" });
+    expect(b.posts.slice(1).map((post) => [post.replyToMessageId, post.labels, post.idempotencyKey, post.text.split("\n")[0]])).toEqual([
+      ["msg-1", { "scout.call": "call-1", "scout.call.agent": "a" }, "agents-call:call-1:a:0", "a replied (call call-1):"],
+      ["msg-1", { "scout.call": "call-1", "scout.call.agent": "a" }, "agents-call:call-1:a:1", "a followed up (call call-1):"],
+    ]);
+    expect(b.posts[1]!.text).toEndWith("\n\nOn feat/x.");
+
+    await f.service.reply({ id: call.id, text: "Main.", agentId: "b" });
+    f.advance(60_000);
+    // The armed timer closes the call without anyone reading it.
+    f.timers.filter((timer) => !timer.cancelled).at(-1)!.run();
+    await f.service.settleBoardWrites();
+    const closing = b.posts.at(-1)!;
+    expect(closing).toMatchObject({ replyToMessageId: "msg-1", labels: { "scout.call": "call-1" }, idempotencyKey: "agents-call:call-1:closed" });
+    expect(closing.text).toBe("Scout call call-1 closed: 2 replied, 1 silent, 1 skipped. Silent: c.");
+    const count = b.posts.length;
+    f.service.reconcile();
+    await f.service.status({ id: call.id, reconcile: true, limit: 20 });
+    await f.service.settleBoardWrites();
+    expect(b.posts).toHaveLength(count);
+    const final = f.service.read(call.id)!;
+    expect(final.state).toBe("closed");
+    expect(final.boardError).toBeUndefined();
+  });
+
+  test("a board failure on a reply is recorded, not thrown, and the reply is kept", async () => {
+    const b = fakeBoard();
+    const f = fixture({ board: b.board });
+    f.add(agent("a"), endpoint("a", "idle"));
+    const call = await f.service.call(input({ via: "board" }));
+    b.state.fail = true;
+    const replied = await f.service.reply({ id: call.id, text: "On main.", agentId: "a" });
+    expect(replied.agents[0]).toMatchObject({ state: "replied", reply: "On main." });
+    expect(replied.boardError).toContain("board said 503");
+    expect(b.posts).toHaveLength(1);
+  });
+
+  test("a failed root post sends and stores nothing", async () => {
+    const b = fakeBoard();
+    b.state.fail = true;
+    const f = fixture({ board: b.board });
+    f.add(agent("a"), endpoint("a", "idle"));
+    const error = await expectOperationError(f.service.call(input({ via: "board" })), "board_post_failed");
+    expect(error.status).toBe(502);
+    expect(f.events).toHaveLength(0);
+    expect(await f.service.status({ reconcile: false, limit: 20 })).toEqual({ calls: [] });
+  });
+
+  test("dryRun with via board reports the post and posts nothing", async () => {
+    const b = fakeBoard();
+    const f = fixture({ board: b.board });
+    f.add(agent("a"), endpoint("a", "idle"));
+    const dry = await f.service.call(input({ via: "board", dryRun: true }));
+    expect(b.posts).toHaveLength(0);
+    expect(f.events).toHaveLength(0);
+    expect(dry.board).toMatchObject({ connectionId: "team", channel: "scout/calls", labels: { "scout.select": "*" } });
+    expect(dry.board!.messageId).toBeUndefined();
+    expect(dry.board!.text).toStartWith("Scout call call-dry-");
+  });
+
+  test("a call that reaches nobody still posts its root and closing summary", async () => {
+    const b = fakeBoard();
+    const f = fixture({ board: b.board });
+    f.add(agent("z"), endpoint("z", "offline"));
+    const call = await f.service.call(input({ via: "board" }));
+    expect(call.state).toBe("closed");
+    expect(b.posts.map((post) => post.text.split("\n")[0])).toEqual([
+      'Scout call call-1: 1 agent matched "*"; 0 called, 1 skipped. Replies thread here for 1800s.',
+      "Scout call call-1 closed: 0 replied, 0 silent, 1 skipped.",
+    ]);
+  });
+
+  test("picks the only connection and channel, else refuses with the choices", async () => {
+    const two = fakeBoard([
+      { id: "team", channels: ["scout/calls", "scout/ops"] },
+      { id: "home", channels: ["general"] },
+    ]);
+    const f = fixture({ board: two.board });
+    f.add(agent("a"), endpoint("a", "idle"));
+    const required = await expectOperationError(f.service.call(input({ via: "board", dryRun: true })), "board_connection_required");
+    expect(required.fix).toContain("team (channels: scout/calls, scout/ops); home (channels: general)");
+    await expectOperationError(f.service.call(input({ via: "board", dryRun: true, board: { connectionId: "nope" } })), "board_connection_unknown");
+    await expectOperationError(f.service.call(input({ via: "board", dryRun: true, board: { connectionId: "team" } })), "board_channel_required");
+    await expectOperationError(f.service.call(input({ via: "board", dryRun: true, board: { connectionId: "team", channel: "x" } })), "board_channel_unknown");
+    const home = await f.service.call(input({ via: "board", dryRun: true, board: { connectionId: "home" } }));
+    expect(home.board).toMatchObject({ connectionId: "home", channel: "general" });
+    await expectOperationError(f.service.call(input({ board: { connectionId: "home" } })), "board_requires_via_board");
+
+    const none = fixture({ board: fakeBoard([]).board });
+    none.add(agent("a"), endpoint("a", "idle"));
+    await expectOperationError(none.service.call(input({ via: "board", dryRun: true })), "board_not_connected");
+  });
+});
+
+describe("AgentsCallService label providers", () => {
+  function provider(labels: Record<string, Array<[string, string?]>>, warnings: string[] = []) {
+    const seen: AgentLabelProviderSubject[][] = [];
+    const value: AgentLabelProvider = {
+      id: "open-pr",
+      keys: ["has", "pr"],
+      resolve: async (subjects) => {
+        seen.push([...subjects]);
+        return { labels: new Map(Object.entries(labels)), warnings };
+      },
+    };
+    return { value, seen };
+  }
+
+  test("asks a provider only when the selector names its keys, and only about agents passing the other terms", async () => {
+    const p = provider({ a: [["has", "open-pr"], ["pr", "2705"]] }, ["has:open-pr: gh pr list --repo o/r failed (gh missing); its agents get no pr labels."]);
+    const f = fixture({ labelProviders: [p.value] });
+    f.add(agent("a", undefined, { branch: "feat/x" }), endpoint("a", "idle", { cwd: "/repos/scout-x" }));
+    f.add(agent("b"), endpoint("b", "idle"));
+    f.add(agent("c"), endpoint("c", "idle", { harness: "codex" }));
+    f.add(agent("r"), endpoint("r", "idle", { nodeId: "node-peer" }));
+
+    const plain = await f.service.call(input({ select: "harness:claude", dryRun: true }));
+    expect(p.seen).toHaveLength(0);
+    expect(plain.warnings).toEqual([]);
+
+    const prs = await f.service.call(input({ select: "has:open-pr harness:claude" }));
+    expect(p.seen).toHaveLength(1);
+    expect(p.seen[0]!.map((s) => s.agentId).sort()).toEqual(["a", "b", "r"]);
+    expect(p.seen[0]!.find((s) => s.agentId === "a")).toMatchObject({ local: true, branch: "feat/x", checkoutPaths: ["/repos/scout-x", "/repos/scout"] });
+    expect(p.seen[0]!.find((s) => s.agentId === "r")).toMatchObject({ local: false, checkoutPaths: [] });
+    expect(prs.agents.map((a) => a.agentId)).toEqual(["a"]);
+    expect(prs.agents[0]!.labels).toEqual(expect.arrayContaining(["has:open-pr", "pr:2705"]));
+    expect(prs.warnings).toEqual(["has:open-pr: gh pr list --repo o/r failed (gh missing); its agents get no pr labels."]);
+    // Stored with the call.
+    expect(f.service.read(prs.id)!.warnings).toEqual(prs.warnings);
+
+    const byNumber = await f.service.call(input({ select: "pr:2705", dryRun: true }));
+    expect(byNumber.agents.map((a) => a.agentId)).toEqual(["a"]);
+  });
+
+  test("a provider that throws becomes a warning, not a failed call", async () => {
+    const f = fixture({
+      labelProviders: [{ id: "open-pr", keys: ["has", "pr"], resolve: async () => { throw new Error("boom"); } }],
+    });
+    f.add(agent("a"), endpoint("a", "idle"));
+    const call = await f.service.call(input({ select: "!has:open-pr", dryRun: true }));
+    expect(call.agents.map((a) => a.agentId)).toEqual(["a"]);
+    expect(call.warnings).toEqual(["open-pr: labels has, pr unavailable (boom)."]);
   });
 });

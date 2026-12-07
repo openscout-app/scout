@@ -34,6 +34,20 @@ export const AgentsCallAgentRecordSchema = z.object({
 });
 export type AgentsCallAgentRecord = z.infer<typeof AgentsCallAgentRecordSchema>;
 
+export const AgentsCallBoardSchema = z.object({
+  connectionId: z.string(),
+  channel: z.string(),
+  /** The call's root post; absent on a dry run. Replies and the closing summary thread under it. */
+  messageId: z.string().optional(),
+  /** The board connection's URL. */
+  url: z.string().optional(),
+  /** The labels on the root post. */
+  labels: z.record(z.string(), z.string()),
+  /** The root post's text: a first line naming the call, then the body. */
+  text: z.string(),
+});
+export type AgentsCallBoard = z.infer<typeof AgentsCallBoardSchema>;
+
 export const AgentsCallRecordSchema = z.object({
   id: z.string(),
   select: z.string(),
@@ -56,6 +70,12 @@ export const AgentsCallRecordSchema = z.object({
     skipped: z.number().int().nonnegative(),
   }),
   agents: z.array(AgentsCallAgentRecordSchema),
+  /** Where a via "board" call lives on the board. */
+  board: AgentsCallBoardSchema.optional(),
+  /** The last board write that failed (a reply relay or the closing summary). Replies are kept regardless. */
+  boardError: z.string().optional(),
+  /** Labels that could not be worked out while resolving the selector (for example `gh` unavailable for has:open-pr). */
+  warnings: z.array(z.string()),
 });
 export type AgentsCallRecord = z.infer<typeof AgentsCallRecordSchema>;
 
@@ -67,7 +87,7 @@ export const AGENTS_CALL_OPERATION = defineOperation({
   title: "Call Agents",
   summary: "Send one body to every agent a label selector matches and collect one reply each",
   description:
-    "Resolve a label selector against agent records (space = AND, key:a,b = OR, !term = NOT, bare key = present, * = every agent; built-in labels host, harness, project, branch, state), validate each match, send each reachable agent a call.received event, and collect one reply each within the window. A query, not a command: it creates no flight, invocation or work item. The result lists who matched, replied, stayed silent, or was skipped and why. Use dryRun to see the matched set without sending.",
+    "Resolve a label selector against agent records (space = AND, key:a,b = OR, !term = NOT, bare key = present, * = every agent; built-in labels host, harness, project, branch, state; has:open-pr and pr:<number> are looked up only when the selector names has or pr), validate each match, send each reachable agent a call.received event, and collect one reply each within the window. With via board the runtime also posts the call to a Vercel Board channel, relays each reply into that post's thread, and posts a closing summary. A query, not a command: it creates no flight, invocation or work item. The result lists who matched, replied, stayed silent, or was skipped and why. Use dryRun to see the matched set (and the board post) without sending.",
   localOnly: true,
   annotations: {
     readOnly: false,
@@ -77,7 +97,11 @@ export const AGENTS_CALL_OPERATION = defineOperation({
   },
   input: z.object({
     select: z.string().min(1).max(400).describe('Label selector, e.g. "harness:claude project:scout !state:offline" or "*".'),
-    via: AgentsCallViaSchema.default("direct").describe("Delivery: direct (call.received event per agent). board and room are not available yet."),
+    via: AgentsCallViaSchema.default("direct").describe("Delivery: direct (call.received event per agent), or board (the same, plus one Vercel Board post with replies threaded under it). room is not available yet."),
+    board: z.object({
+      connectionId: z.string().min(1).optional().describe("Board connection ID. Default: the only connection."),
+      channel: z.string().min(1).optional().describe("Board channel. Default: the connection's only channel."),
+    }).optional().describe('Where a via "board" call posts. Omit to use the only connection and channel.'),
     body: z.string().min(1).max(8000).describe("The question or note every matched agent receives."),
     window: z.number().int().min(10).max(86400).default(1800).describe("Seconds replies are collected before unreplied agents count as silent."),
     limit: z.number().int().min(1).max(200).default(50).describe("Refuse the call when the selector matches more agents than this."),
@@ -90,6 +114,7 @@ export const AGENTS_CALL_OPERATION = defineOperation({
     examples: [
       'scout agents call "harness:claude !state:offline" "Which branch are you on, and is it pushed?"',
       'scout agents call "project:scout" "Anyone touching the runtime router?" --dry-run',
+      'scout agents call "has:open-pr" "What is left before your PR merges?" --via board --board-channel scout/calls',
     ],
     options: {
       select: { positional: 0, valueHint: "<selector>" },

@@ -201,6 +201,17 @@ describe("VercelBoardRoomRouter", () => {
     expect(router.status().subscribedThreads).toBe(2);
   });
 
+  test("an agents call's posts wake and subscribe nobody: the call delivers to its own agents", async () => {
+    const { router, store, deliveries } = setupRouter();
+    router.observe("general", [
+      makeWireMessage({ id: "40", text: "Scout call call-1: 2 agents matched. @astra which branch?", labels: { "scout.call": "call-1" } }),
+      makeWireMessage({ id: "41", re: "40", text: "astra replied: main", labels: { "scout.call": "call-1", "scout.call.agent": "astra" } }),
+    ]);
+    await router.idle();
+    expect(deliveries).toHaveLength(0);
+    expect(store.threadSubscribers(connection.id, "40")).toEqual([]);
+  });
+
   test("prevents self-post loops even when an agent mentions itself, while still waking other mentioned agents", async () => {
     const { router, deliveries } = setupRouter();
 
@@ -801,6 +812,19 @@ describe("Board-backed rooms.read and rooms.say", () => {
 
     // 5. Posting as `astra` subscribed `astra` to the thread in SQLite!
     expect(boardService.roomRouterStatus("hosted-room-1").subscribedThreads).toBe(1);
+
+    // 5b. Extra labels ride along (an agents call's), but the writer's scout.agent label stays the runtime's.
+    const callsBefore = board.requests.filter(r => r.method === "POST" && r.path === "/messages").length;
+    await boardService.postRoomMessage({
+      connectionId: "hosted-room-1",
+      channel: "general",
+      text: "Scout call call-9 closed: 0 replied, 0 silent, 1 skipped.",
+      replyToMessageId: rootPost.messageId,
+      labels: { "scout.call": "call-9", "scout.agent": "forged" },
+      idempotencyKey: "agents-call:call-9:closed",
+    });
+    const labelledReq = board.requests.filter(r => r.method === "POST" && r.path === "/messages")[callsBefore]!;
+    expect((labelledReq.body as any)?.labels).toEqual({ "scout.call": "call-9", "scout.agent": "operator" });
 
     // 6. Convened vercel-board room can also be read and posted to by convene ID or title.
     const convened = await roomConvene.convene({

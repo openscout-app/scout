@@ -332,6 +332,8 @@ export class VercelBoardRoomRouter {
 
     for (const message of messages) {
       if (message.deleted) continue;
+      // An agents call delivers to its own agents (call.received); its posts never wake or subscribe anyone here.
+      if (message.labels?.[VERCEL_BOARD_LABELS.call]) continue;
       const msgChannel = message.channel || channel;
       const threadRootId = message.re ?? message.id;
 

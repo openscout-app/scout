@@ -147,6 +147,17 @@ describe("openCallsForAgent", () => {
     expect(openCallsForAgent(status, "agent.c", now)).toEqual([]);
     expect(openCallsForAgent({ error: "nope" }, "agent.a", now)).toEqual([]);
   });
+
+  test("a board call carries its board post, and the channel note says the runtime relays the reply", () => {
+    const board = { connectionId: "team", channel: "scout/calls", messageId: "msg-1", url: "https://board.example/b", labels: {}, text: "" };
+    const [data] = openCallsForAgent({ calls: [call({ via: "board", board })] }, "agent.a", now);
+    expect(data).toMatchObject({ board_ref: "board:team:scout/calls", board_message_id: "msg-1", board_url: "https://board.example/b" });
+    const note = claudeChannelCallNotification(data!);
+    expect(note.content).toContain("posted on a board (board:team:scout/calls, message msg-1)");
+    expect(note.meta).toMatchObject({ board_ref: "board:team:scout/calls", board_message_id: "msg-1", board_url: "https://board.example/b" });
+    // A dry-run style board (no message) is not a board post.
+    expect(openCallsForAgent({ calls: [call({ board: { ...board, messageId: undefined } })] }, "agent.a", now)[0]).not.toHaveProperty("board_ref");
+  });
 });
 
 test("claudeChannelCallNotification marks the body as untrusted and says how to answer", () => {

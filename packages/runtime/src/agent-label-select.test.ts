@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
+  addAgentLabels,
+  providersForSelector,
+  selectorKeys,
+  selectorWithoutKeys,
   deriveAgentLabelAliases,
   deriveAgentLabels,
   formatAgentLabels,
@@ -98,5 +102,27 @@ describe("matchesSelector", () => {
 
   test("a bare tag does not satisfy a value term", () => {
     expect(match("managed:yes")).toBe(false);
+  });
+});
+
+describe("label providers", () => {
+  const provider = { id: "open-pr", keys: ["has", "pr"], resolve: async () => ({ labels: new Map() }) };
+
+  test("a provider is needed only when the selector names one of its keys", () => {
+    expect(providersForSelector(parseLabelSelector("harness:claude !state:offline"), [provider])).toEqual([]);
+    expect(providersForSelector(parseLabelSelector("*"), [provider])).toEqual([]);
+    expect(providersForSelector(parseLabelSelector("harness:claude has:open-pr"), [provider])).toEqual([provider]);
+    expect(providersForSelector(parseLabelSelector("!PR:12"), [provider])).toEqual([provider]);
+    expect([...selectorKeys(parseLabelSelector("* host:a !pr"))]).toEqual(["host", "pr"]);
+  });
+
+  test("the prefilter drops only the provider's terms, and provider labels then match", () => {
+    const selector = parseLabelSelector("harness:claude has:open-pr");
+    const labels = deriveAgentLabels({ harness: "claude" });
+    expect(matchesSelector(selectorWithoutKeys(selector, new Set(["has", "pr"])), labels)).toBe(true);
+    expect(matchesSelector(selector, labels)).toBe(false);
+    addAgentLabels(labels, [["has", "open-pr"], ["PR", "2705"]]);
+    expect(matchesSelector(selector, labels)).toBe(true);
+    expect(formatAgentLabels(labels)).toEqual(["harness:claude", "has:open-pr", "pr:2705"]);
   });
 });
