@@ -5,7 +5,20 @@ import { buildMark, crestAt, startGuideApp, type GuideAppHandle, type GuideAppOp
 import type { GuideCommand } from "./guide-commands.ts";
 import { t } from "./guide-frame.ts";
 
+const picked: Array<number | null> = [];
 const commands: GuideCommand[] = [
+  {
+    id: "model", group: "sees", summary: "pick the model that answers here", cli: "scout --model <name>",
+    run: async io => {
+      const index = await io.choose!("Model", [
+        { label: "claude-opus-5-5", group: "claude" },
+        { label: "sonnet", group: "claude", current: true },
+        { label: "gpt-6-luna", group: "codex" },
+      ], 1);
+      picked.push(index);
+      return [[t(index === null ? "Kept." : `Picked ${index}.`)]];
+    },
+  },
   { id: "models", group: "sees", summary: "what Scout can run", cli: "scout runtimes", run: async () => [[t("claude  ready", "ok")]] },
   { id: "now", group: "now", summary: "what's running", cli: "scout radar --active", run: async () => [[t("3 active sessions")]] },
   { id: "waiting", group: "now", summary: "what's waiting on you", cli: "scout decision list", run: async () => [[t("nothing waiting")]] },
@@ -73,9 +86,9 @@ describe("full-screen guide", () => {
 
   test("a mistyped command points at the nearest one", async () => {
     const g = guide();
-    g.app.type("/mod ");
+    g.app.type("/wait ");
     g.app.press("enter");
-    expect(await g.screen()).toContain("Did you mean /models?");
+    expect(await g.screen()).toContain("Did you mean /waiting?");
   });
 
   test("a confirm step waits for one key and nothing else", async () => {
@@ -108,5 +121,35 @@ describe("full-screen guide", () => {
     expect(crestAt(0)).toBeNull();
     expect(crestAt(500 + 650)).toBeCloseTo(0.5, 1);
     expect(crestAt(500 + 2000)).toBeNull();
+  });
+
+  test("a picker opens in the menu's place, moves with the arrows, and Esc keeps what you have", async () => {
+    picked.length = 0;
+    const g = guide({ agentLabel: () => "claude · sonnet" });
+    g.app.type("/model");
+    g.app.press("enter");
+    let screen = await g.screen();
+    expect(screen).toContain("Model");
+    expect(screen).toContain("sonnet ●");
+    expect(screen).toContain("codex");
+    expect(screen).toContain("enter picks");
+    expect(screen).toMatch(/› sonnet/);
+    g.app.press("down");
+    screen = await g.screen();
+    expect(screen).toMatch(/› gpt-6-luna/);
+    g.app.type("x"); // Typing does nothing while a picker is open.
+    g.app.press("enter");
+    screen = await g.screen();
+    expect(picked).toEqual([2]);
+    expect(screen).toContain("Picked 2.");
+    expect(screen).not.toContain("enter picks");
+    expect(screen).toContain("claude · sonnet");
+    g.app.type("/model");
+    g.app.press("enter");
+    await g.screen();
+    g.app.press("escape");
+    screen = await g.screen();
+    expect(picked).toEqual([2, null]);
+    expect(screen).toContain("Kept.");
   });
 });

@@ -48,7 +48,12 @@ export type GuideIO = {
   read(prompt: string): Promise<string | null>;
   /** The agent that answers questions, for /model and /effort. */
   agent?: GuideAgent;
+  /** Pick one row with the arrow keys; null when cancelled. Only the full-screen guide has it. */
+  choose?(title: string, rows: GuideChoice[], initial?: number): Promise<number | null>;
 };
+
+/** One row of a picker: the label, a note beside it, the group it sits under, and whether it is the current pick. */
+export type GuideChoice = { label: string; hint?: string; group?: string; current?: boolean };
 
 export type GuideCommand = {
   id: string;
@@ -137,7 +142,7 @@ function pick(io: GuideIO, next: GuideAgentChoice, note?: string): Line[] {
   io.agent!.set(next);
   (io.deps.saveChoice ?? saveGuideChoice)(next);
   io.setCli?.(["scout", `--model ${next.model}`, ...(next.effort ? [`--effort ${next.effort}`] : [])].join(" "));
-  const out: Line[] = [[t("The guide answers with "), t(guideChoiceLabel(next), "ember"), t(" from the next question.")]];
+  const out: Line[] = [[t("Next answers come from "), t(guideChoiceLabel(next), "ember"), t(".")]];
   if (note) out.push(line(note, "ash"));
   if (before.harness !== next.harness) out.push(line("A new session starts; your recent questions go with it.", "ash"));
   return out;
@@ -148,9 +153,10 @@ export async function guideModel(io: GuideIO): Promise<Line[]> {
   const harnesses = await (io.deps.harnesses ?? (() => loadGuideHarnesses(io.context)))();
   if (!io.agent) return guideModelsLines(harnesses, await (io.deps.harnessOrder ?? (async () => []))());
   const words = io.args.split(/\s+/).filter(Boolean);
-  if (!words.length) return guideModelsLines(harnesses, [], io.agent.get());
   const current = io.agent.get();
   const catalog = guideCatalog(harnesses);
+  if (!words.length && io.choose) return chooseModel(io, harnesses, catalog, current);
+  if (!words.length) return guideModelsLines(harnesses, [], current);
   const named = isGuideHarness(words[0]) ? words[0] : undefined;
   const name = (named ? words.slice(1) : words).join(" ");
   const harness = named ?? current.harness;
@@ -166,6 +172,46 @@ export async function guideModel(io: GuideIO): Promise<Line[]> {
   return pick(io, { ...found, ...(keepEffort ? { effort: current.effort } : {}) }, dropped);
 }
 
+/** The picker rows for a harness's effort levels: its default first, then each level. */
+function effortRows(choice: GuideAgentChoice, levels: string[], current: GuideAgentChoice): { rows: GuideChoice[]; initial: number } {
+  const same = choice.harness === current.harness;
+  const rows: GuideChoice[] = [
+    { label: "default", hint: `${choice.harness} decides`, current: same && !current.effort },
+    ...levels.map(level => ({ label: level, current: same && current.effort === level })),
+  ];
+  return { rows, initial: Math.max(0, rows.findIndex(row => row.current)) };
+}
+
+/** `/model` with no name in the full-screen guide: pick a model, then its effort. Esc at either step changes nothing. */
+async function chooseModel(io: GuideIO, harnesses: GuideHarness[], catalog: GuideCatalog, current: GuideAgentChoice): Promise<Line[]> {
+  const kept = (): Line[] => [[t("Still answering with "), t(guideChoiceLabel(current), "ember"), t(".")]];
+  const options: Array<{ harness: OneShotHarness; model: string }> = [];
+  for (const h of harnesses) {
+    if (!isGuideHarness(h.id) || h.state !== "ready") continue;
+    const models = h.models.length ? h.models : [ONE_SHOT_DEFAULT_MODELS[h.id]];
+    // A model picked by alias (sonnet) is not in the list; keep it where it can be seen.
+    if (h.id === current.harness && !models.includes(current.model)) options.push({ harness: h.id, model: current.model });
+    for (const model of models) options.push({ harness: h.id, model });
+  }
+  if (!options.length) return lines("Neither Claude Code nor Codex is ready here. Use /models to see why.", "signal");
+  const rows = options.map(o => ({
+    label: o.model, group: o.harness,
+    current: o.harness === current.harness && o.model === current.model,
+  }));
+  const index = await io.choose!("Model", rows, Math.max(0, rows.findIndex(row => row.current)));
+  if (index === null) return kept();
+  const chosen = options[index]!;
+  const levels = catalog[chosen.harness]?.efforts ?? [];
+  let effort: string | undefined;
+  if (levels.length) {
+    const { rows: levelRows, initial } = effortRows({ ...chosen }, levels, current);
+    const level = await io.choose!(`Effort for ${chosen.model}`, levelRows, initial);
+    if (level === null) return kept();
+    effort = level === 0 ? undefined : levels[level - 1];
+  }
+  return pick(io, { ...chosen, ...(effort ? { effort } : {}) });
+}
+
 /** `/effort` lists the levels; `/effort high` sets one; `/effort default` clears it. */
 export async function guideEffort(io: GuideIO): Promise<Line[]> {
   if (!io.agent) return lines("The guide picks its own effort here.", "signal");
@@ -173,6 +219,16 @@ export async function guideEffort(io: GuideIO): Promise<Line[]> {
   const harnesses = await (io.deps.harnesses ?? (() => loadGuideHarnesses(io.context)))();
   const levels = guideCatalog(harnesses)[current.harness]?.efforts ?? [];
   const wanted = io.args.trim().toLowerCase();
+  if (!wanted && io.choose && levels.length) {
+    const { rows, initial } = effortRows(current, levels, current);
+    const level = await io.choose(`Effort for ${current.model}`, rows, initial);
+    if (level === null) return [[t("Effort stays "), t(current.effort ?? "default", "ember"), t(".")]];
+    if (level === 0) {
+      const { effort: _drop, ...rest } = current;
+      return pick(io, rest);
+    }
+    return pick(io, { ...current, effort: levels[level - 1]! });
+  }
   if (!wanted) {
     return [
       [t("Effort is "), t(current.effort ?? `${current.harness}'s default`, "ember"), t(".")],

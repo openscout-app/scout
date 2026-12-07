@@ -26,7 +26,7 @@ import {
   type Line as TuiLine,
 } from "tui";
 
-import type { GuideCommand, GuideIO } from "./guide-commands.ts";
+import type { GuideChoice, GuideCommand, GuideIO } from "./guide-commands.ts";
 import { findGuideCommand, suggestGuideCommand } from "./guide-commands.ts";
 import { GUIDE_GROUPS, plain, type Line, type Tone } from "./guide-frame.ts";
 
@@ -110,7 +110,7 @@ export type GuideAppOptions = {
   runtime: "up" | "down";
   commands: GuideCommand[];
   /** Runs one command with the frame's keyboard and output. */
-  makeIO: (command: GuideCommand, args: string, hooks: Pick<GuideIO, "print" | "key" | "read" | "setCli">) => GuideIO;
+  makeIO: (command: GuideCommand, args: string, hooks: Pick<GuideIO, "print" | "key" | "read" | "setCli" | "choose">) => GuideIO;
   /** Answers one question; the signal aborts it on Ctrl-C. */
   ask: (question: string, signal: AbortSignal) => Promise<{ text: string; meta: string }>;
   /** What /feedback says it is about. */
@@ -135,10 +135,17 @@ export function startGuideApp(options: GuideAppOptions) {
   let busy: { label: string; abort?: AbortController } | null = null;
   let waitingKey: ((key: string) => void) | null = null;
   let reading: { label: string; resolve: (value: string | null) => void } | null = null;
+  let choosing: { title: string; rows: GuideChoice[]; at: number; resolve: (index: number | null) => void } | null = null;
+  const endChoice = (index: number | null) => {
+    const { resolve } = choosing!;
+    choosing = null;
+    app.redraw();
+    resolve(index);
+  };
   let markdown: ReturnType<typeof createMarkdown> | null = null;
 
   const menu = () => {
-    if (reading || waitingKey || !draft.startsWith("/") || /\s/.test(draft)) return [];
+    if (reading || waitingKey || choosing || !draft.startsWith("/") || /\s/.test(draft)) return [];
     const q = draft.slice(1).toLowerCase();
     return commands.filter(c => c.id.startsWith(q) || c.aliases?.some(a => a.startsWith(q)));
   };
@@ -160,6 +167,14 @@ export function startGuideApp(options: GuideAppOptions) {
         draft = "";
         app.redraw();
         return new Promise(resolve => { reading = { label, resolve }; });
+      },
+      choose: (title, rows, initial = 0) => {
+        quiet();
+        if (!rows.length) return Promise.resolve(null);
+        return new Promise(resolve => {
+          choosing = { title, rows, at: Math.max(0, Math.min(initial, rows.length - 1)), resolve };
+          app.redraw();
+        });
       },
     });
     let out: Line[];
@@ -273,7 +288,8 @@ export function startGuideApp(options: GuideAppOptions) {
     const landing = log.length === 0 && !busy;
     const roomForMark = frame.rect.rows >= 24 && frame.rect.columns >= 60;
     const headRows = landing && roomForMark ? MARK.length + 3 : 3;
-    const menuRows = shown.length ? shown.length + 1 : 0;
+    const picker = choosing ? Math.min(choosing.rows.length, Math.max(3, frame.rect.rows - 12), 14) : 0;
+    const menuRows = choosing ? picker + 1 : shown.length ? shown.length + 1 : 0;
     const [head, body, menuRect, entry, foot] = split(frame.rect, "rows", [headRows, -1, menuRows, 1, 1]);
 
     if (landing && roomForMark) {
@@ -299,8 +315,32 @@ export function startGuideApp(options: GuideAppOptions) {
       frame.animate();
     }
 
+    // A picker (/model, /effort): a window of rows around the highlighted one.
+    if (choosing) {
+      let y = menuRect!.y;
+      const rule = Math.max(0, frame.rect.columns - 4);
+      const title = ` ${choosing.title} `;
+      text(frame, 2, y, "─".repeat(rule), style(frame, "ash", { dim: true }));
+      text(frame, 4, y++, title, style(frame, "smoke"));
+      const top = Math.max(0, Math.min(choosing.at - Math.floor(picker / 2), choosing.rows.length - picker));
+      const width = Math.max(...choosing.rows.map(r => r.label.length)) + 4;
+      for (let i = top; i < top + picker; i++) {
+        const row = choosing.rows[i]!;
+        const on = i === choosing.at;
+        const bg = on ? { bg: PICKED } : {};
+        if (on) text(frame, 2, y, " ".repeat(rule), frame.styles.style({ bg: PICKED }));
+        text(frame, 2, y, on ? "›" : " ", style(frame, "ember", bg));
+        const after = text(frame, 4, y, row.label, style(frame, row.current ? "ember" : on ? "bone" : "smoke", { ...bg, bold: on }));
+        if (row.current) text(frame, after + 1, y, "●", style(frame, "ember", bg));
+        if (row.hint) text(frame, 4 + width, y, row.hint, style(frame, "ash", bg));
+        const group = row.group && (i === top || choosing.rows[i - 1]!.group !== row.group) ? row.group : "";
+        if (group && frame.rect.columns >= 60) text(frame, frame.rect.columns - group.length - 3, y, group, style(frame, "ash", bg));
+        y++;
+      }
+    }
+
     // The command menu.
-    if (shown.length) {
+    if (shown.length && !choosing) {
       let y = menuRect!.y;
       text(frame, 2, y++, "─".repeat(Math.max(0, frame.rect.columns - 4)), style(frame, "ash", { dim: true }));
       pick = Math.min(pick, shown.length - 1);
@@ -319,8 +359,11 @@ export function startGuideApp(options: GuideAppOptions) {
       }
     }
 
-    // The input, or the keys a confirm step takes.
-    if (waitingKey) {
+    // The input, or the keys a confirm step or a picker takes.
+    if (choosing) {
+      text(frame, 2, entry!.y, "›", style(frame, "ember"));
+      text(frame, 4, entry!.y, "↑↓ move  ·  enter picks  ·  esc keeps what you have", style(frame, "ash"));
+    } else if (waitingKey) {
       text(frame, 2, entry!.y, "›", style(frame, "ember"));
       text(frame, 4, entry!.y, "press a key", style(frame, "ash"));
     } else {
@@ -347,6 +390,16 @@ export function startGuideApp(options: GuideAppOptions) {
   }
 
   function keys(key: Key): boolean {
+    if (choosing) {
+      const n = choosing.rows.length;
+      if (key.name === "down") { choosing.at = (choosing.at + 1) % n; app.redraw(); }
+      else if (key.name === "up") { choosing.at = (choosing.at - 1 + n) % n; app.redraw(); }
+      else if (key.name === "pagedown") { choosing.at = Math.min(n - 1, choosing.at + 10); app.redraw(); }
+      else if (key.name === "pageup") { choosing.at = Math.max(0, choosing.at - 10); app.redraw(); }
+      else if (key.name === "enter") endChoice(choosing.at);
+      else if (key.name === "escape" || (key.ctrl && key.base === "c")) endChoice(null);
+      return true; // A picker takes every key while it is open.
+    }
     if (waitingKey) {
       const resolve = waitingKey;
       waitingKey = null;
