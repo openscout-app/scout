@@ -102,7 +102,8 @@ export type ScoutCommandName =
   | "web"
   | "auth"
   | "who"
-  | "whoami";
+  | "whoami"
+  | "here";
 
 export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<ScoutCommandHandler> {
   if (removedScoutVerbError(name, [])) return async (_context, args) => { throw removedScoutVerbError(name, args)!; };
@@ -289,6 +290,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./hosts.ts")).runHostsCommand;
     case "whoami":
       return (await import("./whoami.ts")).runWhoAmICommand;
+    case "here":
+      return (await import("./here.ts")).runHereCommand;
   }
   throw new Error(`No handler for reserved command ${name}`);
 }
