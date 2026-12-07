@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { chmod, rm } from "node:fs/promises";
 import { createConnection, createServer, type Server as NetServer } from "node:net";
 import { basename, dirname, join } from "node:path";
@@ -115,6 +115,7 @@ class SessionRunnerConnection {
   private pendingEvents: HubEventInput[] = [];
   private pendingEventIds = new Set<string>();
   private inFlightEvents: HubEventInput[] | null = null;
+  private inFlightOverWebSocket = false;
   private ackedCommandIds = new Set<string>();
   private readyResolvers: Array<() => void> = [];
   private drainResolvers: Array<() => void> = [];
@@ -229,6 +230,7 @@ class SessionRunnerConnection {
     if (this.ws && this.connected && this.handshakeComplete && this.ws.readyState === WebSocket.OPEN) {
       const batch = this.pendingEvents.splice(0, 100);
       this.inFlightEvents = batch;
+      this.inFlightOverWebSocket = true;
       this.sendFrame({ type: "events.push", events: batch });
       return;
     }
@@ -347,9 +349,10 @@ class SessionRunnerConnection {
       this.handshakeComplete = false;
       this.stopHeartbeat();
       // Restore any unacknowledged in-flight events to the front of the queue.
-      if (this.inFlightEvents) {
+      if (this.inFlightOverWebSocket && this.inFlightEvents) {
         this.pendingEvents.unshift(...this.inFlightEvents);
         this.inFlightEvents = null;
+        this.inFlightOverWebSocket = false;
       }
       if (!this.stopped) {
         this.scheduleReconnect();
@@ -383,11 +386,12 @@ class SessionRunnerConnection {
         if (typeof frame.lastSeq === "number" && frame.lastSeq >= this.lastSeq) {
           this.lastSeq = frame.lastSeq;
         }
-        if (this.inFlightEvents) {
+        if (this.inFlightOverWebSocket && this.inFlightEvents) {
           for (const ev of this.inFlightEvents) {
             this.pendingEventIds.delete(ev.eventId);
           }
           this.inFlightEvents = null;
+          this.inFlightOverWebSocket = false;
         }
         if (this.pendingEvents.length > 0) {
           void this.flush();
@@ -572,7 +576,6 @@ export class SessionHubRunner {
   private readonly sidecar: ArtifactSidecar;
   private ingestServer: NetServer | null = null;
   private spoolPollTimer: ReturnType<typeof setInterval> | null = null;
-  private running = false;
 
   constructor(options: SessionHubRunnerOptions) {
     this.hubUrl = options.hubUrl.replace(/\/+$/, "");
@@ -759,12 +762,20 @@ export class SessionHubRunner {
     };
   }
 
-  async startLocalIngestServer(): Promise<string> {
-    if (this.ingestServer) return this.socketPath;
-    this.running = true;
+  async start(options: { once?: boolean } = {}): Promise<string> {
+    return this.startLocalIngestServer(options);
+  }
 
+  async startLocalIngestServer({ once = false }: { once?: boolean } = {}): Promise<string> {
+    if (this.ingestServer) return this.socketPath;
     mkdirSync(dirname(this.socketPath), { recursive: true });
     if (existsSync(this.socketPath)) {
+      if (!lstatSync(this.socketPath).isSocket()) {
+        throw new Error(`Session Hub socket path is occupied by a non-socket file: ${this.socketPath}`);
+      }
+      if (await isLocalHubIngestSocketReady(this.socketPath)) {
+        throw new Error(`Another Session Hub runner is already listening on ${this.socketPath}`);
+      }
       await rm(this.socketPath, { force: true }).catch(() => undefined);
     }
 
@@ -813,6 +824,7 @@ export class SessionHubRunner {
     await chmod(this.socketPath, 0o600).catch(() => undefined);
     this.ingestServer = server;
 
+    if (once) return this.socketPath;
     await this.drainSpool();
     if (this.spoolPollIntervalMs > 0) {
       this.spoolPollTimer = setInterval(() => {
@@ -823,37 +835,56 @@ export class SessionHubRunner {
     return this.socketPath;
   }
 
-  async drainSpool(): Promise<number> {
+  async drainSpool({ waitForDelivery = false }: { waitForDelivery?: boolean } = {}): Promise<number> {
     if (!existsSync(this.spoolDir)) return 0;
     let files: string[];
     try {
       files = readdirSync(this.spoolDir).filter((name) => name.endsWith(".ndjson")).sort();
-    } catch {
+    } catch (error) {
+      if (waitForDelivery) throw error;
       return 0;
     }
 
     let processed = 0;
     for (const file of files) {
-      const fullPath = join(this.spoolDir, file);
+      let fullPath = join(this.spoolDir, file);
       let content: string;
       try {
+        if (waitForDelivery && !file.startsWith(".draining-")) {
+          // Claim the file so new hooks can spool separately while delivery is pending.
+          const claimed = join(this.spoolDir, `.draining-${crypto.randomUUID()}.ndjson`);
+          renameSync(fullPath, claimed);
+          fullPath = claimed;
+        }
         content = readFileSync(fullPath, "utf8");
-        rmSync(fullPath, { force: true });
-      } catch {
+        if (!waitForDelivery) rmSync(fullPath, { force: true });
+      } catch (error) {
+        if (waitForDelivery) throw error;
         continue;
       }
+      const sessions = new Set<string>();
       for (const line of content.split("\n")) {
         const trimmed = line.trim();
         if (!trimmed) continue;
+        let parsed: HubHookEnvelope;
         try {
-          const parsed = JSON.parse(trimmed) as HubHookEnvelope;
+          parsed = JSON.parse(trimmed) as HubHookEnvelope;
+        } catch {
+          continue;
+        }
+        try {
           if (isRecord(parsed) && isRecord(parsed.payload)) {
-            await this.ingestHookEnvelope(parsed);
+            const { sessionId } = await this.ingestHookEnvelope(parsed);
+            if (waitForDelivery && sessionId) sessions.add(sessionId);
             processed += 1;
           }
-        } catch {
-          // Skip malformed spool lines.
+        } catch (error) {
+          if (waitForDelivery) throw error;
         }
+      }
+      if (waitForDelivery) {
+        await Promise.all([...sessions].map((sessionId) => this.waitUntilDrained(sessionId)));
+        rmSync(fullPath, { force: true });
       }
     }
     return processed;
@@ -867,7 +898,6 @@ export class SessionHubRunner {
   }
 
   async stop(): Promise<void> {
-    this.running = false;
     if (this.spoolPollTimer) {
       clearInterval(this.spoolPollTimer);
       this.spoolPollTimer = null;

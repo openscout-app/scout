@@ -37,12 +37,14 @@ import {
   resolveSessionHubSocketPath,
   resolveSessionHubSpoolDir,
   saveSessionHubConfig,
+  SessionHubRunner,
   type HubHookInstallTarget,
 } from "@openscout/runtime/session-hub";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { createScoutOutput } from "../output.ts";
 
-type HubCommand = "status" | "init" | "connect" | "disconnect" | "collect" | "join" | "leave" | "hooks";
+type HubCommand = "status" | "init" | "connect" | "disconnect" | "collect" | "join" | "leave" | "hooks" | "runner";
 type HubOptions = {
   command: HubCommand;
   subcommand?: string;
@@ -62,6 +64,7 @@ type HubOptions = {
   shadowRefs: boolean;
   accept: boolean;
   dryRun: boolean;
+  once: boolean;
   json: boolean;
   help: boolean;
 };
@@ -72,6 +75,7 @@ export function renderHubCommandHelp(): string {
     "  scout hub join <url> [--space <id>] [--label <name>] [--shadow-refs] [--accept]",
     "  scout hub status [--json]",
     "  scout hub leave",
+    "  scout hub runner [--once] [--json]",
     "  scout hub hooks install [--harness claude|codex|all] [--project <dir>] [--dry-run]",
     "  scout hub init --inbox <url> [--read-token <t> --write-token <t>]",
     "  scout hub connect claude-code [<repo>] [--label <name>]",
@@ -80,11 +84,12 @@ export function renderHubCommandHelp(): string {
     "  scout hub disconnect managed-agents",
     "  scout hub collect",
     "",
-    "Session Hub (join / status / leave / hooks install):",
+    "Session Hub (join / status / leave / runner / hooks install):",
     "  Streams opt-in local Claude Code and Codex session events and allowlisted",
     "  artifacts to a remote Session Hub over an outbound WebSocket runner.",
     "",
     "  join          Enroll this host with a Session Hub URL (requires --accept).",
+    "  runner        Stream hook events in the foreground; --once drains queued hooks and exits.",
     "  leave         Disable and remove local Session Hub enrollment.",
     "  hooks install Non-destructively install `scout hook ingest` hooks into",
     "                Claude Code settings.json and/or Codex hooks.json.",
@@ -111,6 +116,7 @@ export function parseHubCommandOptions(args: string[]): HubOptions {
     shadowRefs: false,
     accept: false,
     dryRun: false,
+    once: false,
     json: false,
     help: false,
   };
@@ -129,6 +135,7 @@ export function parseHubCommandOptions(args: string[]): HubOptions {
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
     if (arg === "--help" || arg === "-h" || arg === "help") return { ...result, help: true };
+    if (arg === "--once") { result.once = true; continue; }
     if (arg === "--json") { result.json = true; continue; }
     if (arg === "--shadow-refs") { result.shadowRefs = true; continue; }
     if (arg === "--accept") { result.accept = true; continue; }
@@ -153,10 +160,11 @@ export function parseHubCommandOptions(args: string[]): HubOptions {
     positional.push(arg);
   }
   const command = (positional.shift() ?? "status") as HubCommand;
-  if (!["status", "init", "connect", "disconnect", "collect", "join", "leave", "hooks"].includes(command)) {
+  if (!["status", "init", "connect", "disconnect", "collect", "join", "leave", "hooks", "runner"].includes(command)) {
     throw new ScoutCliError(`Unknown hub command: ${command}`);
   }
   result.command = command;
+  if (result.once && command !== "runner") throw new ScoutCliError("--once requires scout hub runner");
   if (command === "join") {
     const url = positional.shift();
     if (!url) throw new ScoutCliError("scout hub join requires a Hub URL: scout hub join <url> [--space <id>] [--accept]");
@@ -274,6 +282,61 @@ async function runJoin(options: HubOptions, env: Record<string, string | undefin
     },
     text: lines.join("\n"),
   };
+}
+
+async function runRunner(context: ScoutCommandContext, options: HubOptions): Promise<void> {
+  const { env } = context;
+  const config = loadSessionHubConfig({ env });
+  if (!config?.enabled) {
+    throw new ScoutCliError("Session Hub enrollment is missing or disabled. Run `scout hub join <url> --accept`.");
+  }
+  const credential = await resolveSessionHubCredential({ env });
+  if (!credential) {
+    throw new ScoutCliError("Session Hub credential is missing. Set OPENSCOUT_HUB_TOKEN or run `scout mesh bridge connect`.");
+  }
+
+  const { token } = credential;
+  const { hubUrl, hostId, hostLabel, spaceId, shadowRefs } = config;
+  const socketPath = resolveSessionHubSocketPath({ env });
+  const runner = new SessionHubRunner({
+    hubUrl,
+    token,
+    hostId,
+    hostLabel,
+    ownerId: config.ownerId ?? hostId,
+    spaceId,
+    shadowRefs,
+    socketPath,
+    spoolDir: resolveSessionHubSpoolDir({ env }),
+    onError: (error, source) => context.stderr(redact(`Session Hub runner${source ? ` (${source})` : ""}: ${error.message}`)),
+  });
+
+  function redact(message: string): string {
+    return message.replaceAll(token, "[redacted]");
+  }
+
+  let shutdown: () => void = () => {};
+  const stopped = new Promise<void>((resolve) => { shutdown = resolve; });
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+  try {
+    await runner.start({ once: options.once });
+    const output = options.json ? createScoutOutput("json", context.stdout) : context.output;
+    output.writeValue({ hubUrl, spaceId, hostLabel, socketPath, once: options.once }, () =>
+      `Session Hub runner listening on ${socketPath} for ${hubUrl} (space "${spaceId}", host "${hostLabel}").`,
+    );
+    if (options.once) await runner.drainSpool({ waitForDelivery: true });
+    else await stopped;
+  } catch (error) {
+    throw new ScoutCliError(redact(`Session Hub runner failed: ${error instanceof Error ? error.message : String(error)}`));
+  } finally {
+    try {
+      await runner.stop();
+    } finally {
+      process.off("SIGINT", shutdown);
+      process.off("SIGTERM", shutdown);
+    }
+  }
 }
 
 function runLeave(env: Record<string, string | undefined>): { value: Record<string, unknown>; text: string } {
@@ -592,6 +655,7 @@ export async function runHubCommand(context: ScoutCommandContext, args: string[]
   if (options.help) { context.output.writeText(renderHubCommandHelp()); return; }
   let result: { value: Record<string, unknown>; text: string };
   switch (options.command) {
+    case "runner": return runRunner(context, options);
     case "join": result = await runJoin(options, context.env); break;
     case "leave": result = runLeave(context.env); break;
     case "hooks": result = runHooksInstall(options, context.cwd, context.env); break;
