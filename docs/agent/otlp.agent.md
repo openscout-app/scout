@@ -5,8 +5,7 @@ Human reference: `packages/runtime/src/otlp/README.md`.
 
 ## Role
 
-Local OTLP/HTTP inspection evidence. No canonical Scout domain writes, usage
-rollups, quota readings, exporter configuration, forwarding or public `scout otel` command. Do not infer installed-release availability from this worktree.
+Local OTLP/HTTP inspection evidence. No canonical Scout domain writes, quota readings, automatic exporter configuration or public `scout otel` command. Enrolled hosts can explicitly opt into compact Session Hub forwarding; see the human reference for the exporter setup, consent and loss counters. Do not infer installed-release availability from this worktree.
 
 ## Model and flow
 

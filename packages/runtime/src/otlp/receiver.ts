@@ -8,8 +8,11 @@ import { buildInspectionView } from "./inspection-view.js";
 import { sanitizeOtlpRequest, type OtlpObservation, type OtlpSignal } from "./sanitize.js";
 import { OtlpObservationStore } from "./store.js";
 
+import type { createOtlpHubBridge } from "./hub-bridge.js";
+
 export type OtlpReceiverOptions = {
   databasePath: string;
+  hubBridge?: ReturnType<typeof createOtlpHubBridge>;
   port?: number;
   limits?: Partial<OtlpLimits>;
   now?: () => number;
@@ -76,7 +79,9 @@ async function decompress(body: Buffer, encoding: string | undefined, limit: num
 }
 
 export async function startOtlpReceiver(options: OtlpReceiverOptions) {
-  const limits = resolveOtlpLimits(options.limits);
+  // A native Codex exit flush can send >512 items from one resource in a burst.
+  // Keep the same global byte/item caps, with room for multiple fleet emitters.
+  const limits = resolveOtlpLimits({ ...(options.hubBridge && { maxResourceQueueItems: 1024 }), ...options.limits });
   const port = resolveOtlpPort(options.port, true);
   if (!options.databasePath) throw new Error("OTLP database path required");
   const now = options.now ?? Date.now;
@@ -101,11 +106,13 @@ export async function startOtlpReceiver(options: OtlpReceiverOptions) {
       else perResource.set(item.record.resourceKey, left);
     }
     try { store.append(batch.map((item) => item.record)); }
-    catch { counters.persistenceFailures += 1; counters.persistenceLost += batch.length; }
+    catch { counters.persistenceFailures += 1; counters.persistenceLost += batch.length; return; }
+    if (options.hubBridge) for (const { record } of batch) options.hubBridge.observe(record);
   };
   const flush = async () => { while (queue.length) drain(limits.flushBatchSize); };
   const status = () => ({
-    mode: "inspection-only", durableAcknowledgement: false, closing,
+    mode: options.hubBridge ? "hub-summaries" : "inspection-only",
+    ...(options.hubBridge && { hub: options.hubBridge.status() }), durableAcknowledgement: false, closing,
     ...structuredClone(counters), queue: { items: queue.length, bytes: queuedBytes, resources: perResource.size },
     inFlightRequests: active, store: store.status(),
   });
@@ -189,6 +196,8 @@ export async function startOtlpReceiver(options: OtlpReceiverOptions) {
   if (!address || typeof address === "string") { await closeServer(server); store.close(); throw new Error("Missing OTLP listener address"); }
   const flushTimer = setInterval(() => drain(limits.flushBatchSize), limits.flushIntervalMs);
   flushTimer.unref();
+  const hubTimer = options.hubBridge && setInterval(() => { void options.hubBridge!.flush(); }, 10_000);
+  hubTimer?.unref();
   const cleanupTimer = setInterval(() => {
     try { store.cleanup(); } catch { counters.cleanupFailures += 1; }
   }, Math.min(limits.ttlMs, 60_000));
@@ -200,11 +209,15 @@ export async function startOtlpReceiver(options: OtlpReceiverOptions) {
       if (closePromise) return closePromise;
       closing = true;
       clearInterval(flushTimer);
+      clearInterval(hubTimer);
       clearInterval(cleanupTimer);
       closePromise = (async () => {
         await closeServer(server, Math.min(limits.requestTimeoutMs, 1000));
         await flush();
         store.close();
+        // Finish any in-flight window, then send rows persisted during shutdown.
+        await options.hubBridge?.flush();
+        await options.hubBridge?.flush();
       })();
       return closePromise;
     },

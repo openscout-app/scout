@@ -1,4 +1,5 @@
 import { otlpBaseUrl, otlpPaths, resolveOtlpPort } from "./config.js";
+import { createOtlpHubBridge } from "./hub-bridge.js";
 import { startOtlpReceiver } from "./receiver.js";
 
 export function parseOtlpArguments(args: string[], env: NodeJS.ProcessEnv = process.env) {
@@ -30,7 +31,7 @@ export async function mainOtlp(args: string[]): Promise<void> {
   }
   const options = parseOtlpArguments(args);
   if (options.command === "serve") {
-    const receiver = await startOtlpReceiver({ databasePath: options.databasePath!, port: options.port });
+    const receiver = await startOtlpReceiver({ databasePath: options.databasePath!, port: options.port, hubBridge: createOtlpHubBridge(process.env) });
     console.log(`Scout OTLP inspection receiver listening at ${receiver.url}`);
     await new Promise<void>((resolve, reject) => {
       const stop = () => {

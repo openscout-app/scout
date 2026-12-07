@@ -1,3 +1,4 @@
+import { nativeSessionIds } from "./sanitize.js";
 import type { OtlpObservation, OtlpScalar, OtlpSignal } from "./sanitize.js";
 
 export type InspectionHealth = {
@@ -64,16 +65,6 @@ function bucket(value: OtlpScalar | undefined): string | undefined {
   if (typeof value === "number") return Number.isSafeInteger(value) && value >= 0 ? String(value) : undefined;
   return typeof value === "string" && /^\d{1,20}$/.test(value) ? BigInt(value).toString() : undefined;
 }
-function nativeId(record: OtlpObservation): string | undefined {
-  const ids = new Set<string>();
-  for (const source of [record.resource, record.attributes]) {
-    for (const key of ["session.id", "conversation.id", "gen_ai.conversation.id"]) {
-      const id = text(source[key]);
-      if (id) ids.add(id);
-    }
-  }
-  return ids.size === 1 ? [...ids][0] : undefined;
-}
 function occurrence(record: OtlpObservation): number {
   const raw = record.data.timeUnixNano ?? record.data.startTimeUnixNano;
   if (typeof raw !== "string" || !/^\d{1,20}$/.test(raw)) return record.receivedAt;
@@ -100,7 +91,8 @@ export function buildInspectionView(
   const counts = { traces: 0, logs: 0, metrics: 0 };
   for (const record of records) {
     counts[record.signal] += 1;
-    const id = nativeId(record);
+    const ids = nativeSessionIds(record);
+    const id = ids.size === 1 ? [...ids][0] : undefined;
     const key = JSON.stringify([record.resourceKey, id ?? null]);
     let group = groups.get(key);
     if (!group) {
