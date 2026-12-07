@@ -33,6 +33,13 @@ describe("parsePromptArgs", () => {
     expect(() => parsePromptArgs(["hi", "--harness", "gemini"])).toThrow("--harness must be claude or codex");
     expect(() => parsePromptArgs(["hi", "--model"])).toThrow("--model needs a value");
     expect(() => parsePromptArgs(["hi", "--timeout", "soon"])).toThrow("--timeout needs a duration");
+    expect(() => parsePromptArgs(["hi", "--effort", "extreme"])).toThrow("--effort must be one of");
+  });
+
+  test("reads --effort and leaves it unset by default", () => {
+    expect(parsePromptArgs(["hi", "--effort", "High"])).toMatchObject({ effort: "high" });
+    expect(parsePromptArgs(["hi", "--effort=ultra", "--harness", "codex"])).toMatchObject({ effort: "ultra", harness: "codex" });
+    expect(parsePromptArgs(["hi"]).effort).toBeNull();
   });
 });
 

@@ -25,7 +25,7 @@ import {
   type CodexAppServerClient,
   type CodexAppServerSessionOptions,
 } from "./transports/codex-app-server.js";
-import { buildLocalCodexLaunchArgs } from "./codex-launch-args.js";
+import { buildLocalCodexLaunchArgs, codexAdapterOptions } from "./codex-launch-args.js";
 
 export { inspectLoadedCodexThread, sendToLoadedCodexThread, type LoadedCodexThread } from "./transports/codex-loaded-thread.js";
 
@@ -729,8 +729,10 @@ function buildCodexSessionOptions(options: {
   systemPrompt?: string;
   model?: string;
   reasoningEffort?: string;
+  adapterOptions?: Record<string, unknown>;
 }): CodexAppServerSessionOptions {
   const paths = codexLocalSessionPaths(options.sessionId);
+  const extra = codexAdapterOptions(options.adapterOptions);
   return {
     agentName: "Local Codex",
     sessionId: options.sessionId,
@@ -738,10 +740,15 @@ function buildCodexSessionOptions(options: {
     systemPrompt: options.systemPrompt?.trim() || "You are a helpful local Codex agent.",
     runtimeDirectory: paths.runtimeDirectory,
     logsDirectory: paths.logsDirectory,
-    launchArgs: buildLocalCodexLaunchArgs({
-      model: options.model,
-      reasoningEffort: options.reasoningEffort,
-    }),
+    launchArgs: [
+      ...buildLocalCodexLaunchArgs({
+        model: options.model,
+        reasoningEffort: options.reasoningEffort,
+      }),
+      ...(extra.launchArgs ?? []),
+    ],
+    ...(extra.sandbox ? { sandbox: extra.sandbox } : {}),
+    ...(extra.approvalPolicy ? { approvalPolicy: extra.approvalPolicy } : {}),
     clientInfo: {
       name: "openscout-agent-sessions",
       title: "OpenScout Agent Sessions",
@@ -793,6 +800,7 @@ async function createCodexLocalAgentClient(
     systemPrompt: options.systemPrompt,
     model: options.model,
     reasoningEffort: options.reasoningEffort,
+    adapterOptions: options.adapterOptions,
   });
   let client = getOrCreateCodexAppServerClient(currentSessionOptions);
   let closed = false;
@@ -818,6 +826,7 @@ async function createCodexLocalAgentClient(
       systemPrompt: options.systemPrompt,
       model,
       reasoningEffort: options.reasoningEffort,
+      adapterOptions: options.adapterOptions,
     });
     currentSessionOptions = nextSessionOptions;
     client = getOrCreateCodexAppServerClient(nextSessionOptions);

@@ -20,6 +20,7 @@ export type PromptCommandOptions = {
   prompt: string;
   harness: OneShotHarness | null;
   model: string | null;
+  effort: string | null;
   read: boolean;
   cwd: string | null;
   system: string | null;
@@ -37,11 +38,14 @@ const VALUE_FLAGS: Record<string, keyof PromptCommandOptions> = {
   "--harness": "harness",
   "--model": "model",
   "-m": "model",
+  "--effort": "effort",
   "--cwd": "cwd",
   "-C": "cwd",
   "--system": "system",
   "--timeout": "timeoutMs",
 };
+
+const PROMPT_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
 
 export function renderPromptCommandHelp(): string {
   return [
@@ -56,6 +60,8 @@ export function renderPromptCommandHelp(): string {
     "                            then the other if it fails.",
     `  -m, --model <model>       Model or shorthand (sonnet, opus, astra, 5.5). Implies its harness.`,
     `                            Default: ${ONE_SHOT_DEFAULT_MODELS.claude} (Claude), ${ONE_SHOT_DEFAULT_MODELS.codex} (Codex).`,
+    "  --effort <level>          Reasoning effort: low, medium, high, xhigh or max (Codex also ultra).",
+    "                            Default: the harness's own.",
     "  --read                    Let the model read the current folder, read-only.",
     "  -C, --cwd <dir>           The folder --read may read (implies --read).",
     "  --system <text>           Replace the system prompt.",
@@ -82,7 +88,7 @@ function parseTimeout(value: string): number {
 }
 
 export function parsePromptArgs(args: string[]): PromptCommandOptions {
-  const options: PromptCommandOptions = { help: false, prompt: "", harness: null, model: null, read: false, cwd: null, system: null, timeoutMs: null };
+  const options: PromptCommandOptions = { help: false, prompt: "", harness: null, model: null, effort: null, read: false, cwd: null, system: null, timeoutMs: null };
   const words: string[] = [];
   let literal = false;
   for (let index = 0; index < args.length; index += 1) {
@@ -102,6 +108,10 @@ export function parsePromptArgs(args: string[]): PromptCommandOptions {
         const harness = value.toLowerCase() === "claude-code" ? "claude" : value.toLowerCase();
         if (!ONE_SHOT_HARNESSES.includes(harness as OneShotHarness)) throw new ScoutCliError(`--harness must be claude or codex, not ${value}`);
         options.harness = harness as OneShotHarness;
+      } else if (key === "effort") {
+        const effort = value.toLowerCase();
+        if (!PROMPT_EFFORTS.includes(effort)) throw new ScoutCliError(`--effort must be one of ${PROMPT_EFFORTS.join(", ")}, not ${value}`);
+        options.effort = effort;
       } else if (key === "timeoutMs") {
         options.timeoutMs = parseTimeout(value);
       } else if (key === "cwd") {
@@ -201,6 +211,7 @@ export async function runPromptCommand(
       system: options.system,
       harness: options.harness,
       model: options.model,
+      effort: options.effort,
       access: options.read ? "read" : "none",
       cwd: options.cwd ?? context.cwd,
       order,

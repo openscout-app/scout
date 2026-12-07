@@ -63,6 +63,16 @@ describe("one-shot harness arguments", () => {
     expect(args.at(-1)).toBe("-");
   });
 
+  test("an effort goes to each harness in its own form, and nothing is added without one", () => {
+    const claude = buildClaudeOneShotArgs({ model: "opus", access: "none", effort: "high" });
+    expect(claude.slice(claude.indexOf("--effort"), claude.indexOf("--effort") + 2)).toEqual(["--effort", "high"]);
+    const codex = buildCodexOneShotArgs({ model: "gpt-6-astra", cwd: "/work", outFile: "/tmp/out", effort: "low" });
+    expect(codex).toContain('model_reasoning_effort="low"');
+    expect(codex.at(-1)).toBe("-");
+    expect(buildClaudeOneShotArgs({ model: "opus", access: "none" })).not.toContain("--effort");
+    expect(buildCodexOneShotArgs({ model: "gpt-6-astra", cwd: "/work", outFile: "/tmp/out" }).join(" ")).not.toContain("model_reasoning_effort");
+  });
+
   test("Claude JSON output gives the text and usage, or the error", () => {
     expect(parseClaudeOneShotOutput(JSON.stringify({ result: "hi", usage: { input_tokens: 3, cache_read_input_tokens: 2, output_tokens: 1 }, total_cost_usd: 0.01 })))
       .toEqual({ text: "hi", usage: { inputTokens: 5, outputTokens: 1, costUsd: 0.01 } });

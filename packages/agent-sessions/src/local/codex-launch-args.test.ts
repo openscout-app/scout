@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { buildLocalCodexLaunchArgs } from "./codex-launch-args";
+import { buildLocalCodexLaunchArgs, codexAdapterOptions } from "./codex-launch-args";
 
 describe("buildLocalCodexLaunchArgs", () => {
   test("normalizes GPT-6 Astra aliases", () => {
@@ -29,5 +29,18 @@ describe("buildLocalCodexLaunchArgs", () => {
       model: "   ",
       reasoningEffort: "\t",
     })).toEqual([]);
+  });
+});
+
+describe("codexAdapterOptions", () => {
+  test("passes a known sandbox, approval policy and extra launch args", () => {
+    expect(codexAdapterOptions({ sandbox: "read-only", approvalPolicy: "never", launchArgs: ["-c", "mcp_servers={}"] }))
+      .toEqual({ sandbox: "read-only", approvalPolicy: "never", launchArgs: ["-c", "mcp_servers={}"] });
+  });
+
+  test("drops unknown values and keeps the app-server defaults when unset", () => {
+    expect(codexAdapterOptions({ sandbox: "everything", approvalPolicy: "sometimes", launchArgs: ["", 3, "-c"] }))
+      .toEqual({ launchArgs: ["-c"] });
+    expect(codexAdapterOptions(undefined)).toEqual({});
   });
 });

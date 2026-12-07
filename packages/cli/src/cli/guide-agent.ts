@@ -90,6 +90,22 @@ export type GuideAgent = {
   close(): Promise<void>;
 };
 
+/** Codex features that reach past the folder: off for the guide's session. */
+const GUIDE_CODEX_FEATURES_OFF = [
+  "plugins", "apps", "remote_plugin", "computer_use", "browser_use", "browser_use_external",
+  "in_app_browser", "goals", "image_generation", "multi_agent", "multi_agent_v2", "view_image",
+];
+
+export const GUIDE_CODEX_LOCKDOWN = {
+  sandbox: "read-only",
+  approvalPolicy: "never",
+  launchArgs: [
+    "-c", "mcp_servers={}",
+    "-c", 'web_search="disabled"',
+    ...GUIDE_CODEX_FEATURES_OFF.flatMap(feature => ["-c", `features.${feature}=false`]),
+  ],
+};
+
 export function openGuideAgent(cwd: string, initial: GuideAgentChoice, system: string): GuideAgent {
   let choice = initial;
   let client: Promise<LocalAgentClient> | null = null;
@@ -113,8 +129,10 @@ export function openGuideAgent(cwd: string, initial: GuideAgentChoice, system: s
         systemPrompt: `${system}\n\nYou run as ${current.harness === "claude" ? "Claude Code" : "Codex"} (${current.model}) in a session the scout CLI opened on this machine. Say so if asked which model you are.`,
         model: current.model,
         ...(current.effort ? { reasoningEffort: current.effort } : {}),
-        // Claude Code gets no tools; the guide answers from the context it is given.
-        ...(current.harness === "claude" ? { adapterOptions: { tools: "" } } : {}),
+        // The guide answers from the context it is given. Claude Code gets no tools;
+        // Codex cannot drop its shell, so it reads only: a read-only sandbox, no approvals,
+        // and no MCP servers, plugins, browser, computer use, web search or image tools.
+        adapterOptions: current.harness === "claude" ? { tools: "" } : GUIDE_CODEX_LOCKDOWN,
         warmth: "lazy",
       });
       const result = await (await client).turn({ input: prompt, timeoutMs: 120_000, signal });
