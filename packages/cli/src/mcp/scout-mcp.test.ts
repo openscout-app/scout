@@ -3162,6 +3162,59 @@ describe("explicit completion MCP contract", () => {
   });
 });
 
+describe("swarm follow links", () => {
+  async function askWith(args: Record<string, unknown>) {
+    const { client } = await connectTestServer({
+      resolveSenderId: async () => "operator",
+      scoutAskHandler: async () => ({ ok: true, state: "queued", ids: { flightId: "flt-1", invocationId: "inv-1", workId: "work-1" } }),
+    }, { OPENSCOUT_WEB_PUBLIC_ORIGIN: "http://scout.test" });
+    const result = await client.callTool({ name: "ask", arguments: { to: "id:child", body: "Review", replyMode: "none", ...args } });
+    expect(result.isError).not.toBe(true);
+    const text = (result.content as Array<{ text: string }>)[0]!.text;
+    return { links: (result.structuredContent as { links: Record<string, string | null> }).links, text };
+  }
+
+  test("a plain ask has no swarm link", async () => {
+    const { links, text } = await askWith({});
+    expect(links.work).toBe("http://scout.test/work/work-1");
+    expect(links.swarm ?? null).toBeNull();
+    expect(text).not.toContain("Follow the swarm");
+  });
+
+  test("a joined child ask links its parent's swarm", async () => {
+    const { links, text } = await askWith({ requestId: "child-1", relation: { kind: "joined", parentFlightId: "parent flight" } });
+    expect(links.swarm).toBe("http://scout.test/swarms/parent%20flight");
+    expect(links.work).toBe("http://scout.test/work/work-1");
+    expect(text).toContain("Follow the task: http://scout.test/work/work-1 Follow the swarm: http://scout.test/swarms/parent%20flight");
+  });
+
+  test("a child work item links its parent work's swarm", async () => {
+    const { links } = await askWith({ workItem: { title: "Child", parentId: "work-parent" } });
+    expect(links.swarm).toBe("http://scout.test/swarms/work-parent");
+  });
+
+  test("an explicit plan envelope wins over the parent", async () => {
+    expect((await askWith({ workItem: { title: "Child", parentId: "work-parent", metadata: { envelopeId: "env-1" } } })).links.swarm)
+      .toBe("http://scout.test/swarms/env-1");
+    expect((await askWith({ labels: ["scout.plan=plan-7"] })).links.swarm).toBe("http://scout.test/swarms/plan-7");
+  });
+
+  test("vercel_board_plan returns the plan's swarm link", async () => {
+    const { client } = await connectTestServer({
+      resolveSenderId: async () => "operator",
+      planBoardTasks: async request => ({ connectionId: request.connectionId, channel: request.channel, conversationId: "conv-room",
+        tasks: [{ taskId: "11", state: "ready" }], swarm: true }),
+    }, { OPENSCOUT_WEB_PUBLIC_ORIGIN: "http://scout.test" });
+    const result = await client.callTool({ name: "vercel_board_plan", arguments: {
+      connectionId: "c1", channel: "work", planningTaskId: "work-1", requestId: "r1", tasks: [{ text: "First" }],
+    } });
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({ swarm: true, swarmUrl: "http://scout.test/swarms/work-1",
+      links: { swarm: "http://scout.test/swarms/work-1" } });
+    expect((result.content as Array<{ text: string }>).at(-1)!.text).toBe("Follow the swarm: http://scout.test/swarms/work-1");
+  });
+});
+
 test("pending reply subscriptions coalesce retries by canonical flight and release terminal ownership", async () => {
   const flight = { id: "retry-flight", invocationId: "retry-invocation", requesterId: "operator", targetAgentId: "worker", state: "running" as const };
   let waits = 0;

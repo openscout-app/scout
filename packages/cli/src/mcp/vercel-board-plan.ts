@@ -5,6 +5,8 @@ import type { VercelBoardDispatcherStatus, VercelBoardDispatchRunResponse, Verce
 export type VercelBoardPlanToolDeps = {
   plan: (request: VercelBoardPlanRequest) => Promise<VercelBoardPlanResponse>;
   resolveSender: (senderId: string | undefined, currentDirectory: string | undefined) => Promise<string>;
+  /** The web view of the plan's swarm, keyed by planningTaskId. Absent when no web origin is known. */
+  resolveSwarmUrl?: (planningTaskId: string) => string | null;
 };
 
 function createTextContent(value: unknown): [{ type: "text"; text: string }] {
@@ -24,7 +26,8 @@ export function registerVercelBoardPlanTool(server: McpServer, deps: VercelBoard
         + "The agent swarm is on unless the operator turned it off: in a channel with no dispatch policy of its own, Scout's runtime starts each planned task for a free agent once its needs complete (a role-kept task for an agent that declared the role, an open task for any free agent). Off, a planned task waits for the channel's policy or the operator's claim. The response says which (swarm). "
         + "Name a lead (a Scout agent) to be told when the plan's tasks complete, fail, or wait on the operator. The lead coordinates; the operator answers the decisions. "
         + "The tool creates Board tasks only. They show in the channel's Scout room (conversationId); none becomes a Scout work item unless the operator promotes it. "
-        + "Pass the Scout task you are planning for as planningTaskId (it is written on each task as a label) and a stable requestId: the same requestId returns the same tasks.",
+        + "Pass the Scout task you are planning for as planningTaskId (it is written on each task as a label) and a stable requestId: the same requestId returns the same tasks. "
+        + "The response's links.swarm (also swarmUrl) is the live swarm board view for the plan; share it with the user as 'Follow the swarm'.",
       inputSchema: z.object({
         currentDirectory: z.string().optional(),
         senderId: z.string().optional(),
@@ -49,14 +52,18 @@ export function registerVercelBoardPlanTool(server: McpServer, deps: VercelBoard
         tasks: z.array(z.object({ taskId: z.string(), key: z.string().optional(), state: z.string() })),
         swarm: z.boolean(),
         lead: z.string().optional(),
+        swarmUrl: z.string().nullable().optional(),
+        links: z.object({ swarm: z.string().nullable() }).optional(),
       }),
       annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false, openWorldHint: true },
     },
     async ({ currentDirectory, senderId, connectionId, channel, planningTaskId, requestId, lead, tasks }) => {
       const resolvedSenderId = await deps.resolveSender(senderId, currentDirectory);
       const result = await deps.plan({ connectionId, channel, planningTaskId, requestId, actorId: resolvedSenderId, tasks, ...(lead ? { lead } : {}) });
-      const structuredContent = { senderId: resolvedSenderId, ...result };
-      return { content: createTextContent(structuredContent), structuredContent };
+      const swarmUrl = deps.resolveSwarmUrl?.(planningTaskId) ?? null;
+      const structuredContent = { senderId: resolvedSenderId, ...result, ...(swarmUrl ? { swarmUrl, links: { swarm: swarmUrl } } : {}) };
+      const content = createTextContent(structuredContent);
+      return { content: swarmUrl ? [...content, { type: "text" as const, text: `Follow the swarm: ${swarmUrl}` }] : content, structuredContent };
     },
   );
 }

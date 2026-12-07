@@ -306,6 +306,8 @@ type ScoutFollowLinks = {
   work: string | null;
   agent: string | null;
   observe: string | null;
+  /** The swarm board view, present when the ask or plan belongs to a swarm. */
+  swarm?: string | null;
 };
 
 type ScoutReplyNotificationParams = {
@@ -1291,6 +1293,7 @@ const followLinksSchema = z.object({
   work: z.string().nullable().describe("Durable work ticket: request, status, progress, and results. Preferred user-facing task link."),
   agent: z.string().nullable(),
   observe: z.string().nullable(),
+  swarm: z.string().nullable().optional().describe("Swarm board view for a plan envelope or a parent's fanned-out children. Share it as 'Follow the swarm'."),
 });
 
 const sendRoutingAdviceSchema = z.object({
@@ -1668,7 +1671,18 @@ function isSessionObserveUrl(url: string | null | undefined): boolean {
   }
 }
 
+function renderSwarmLinkText(links: ScoutFollowLinks | undefined): string {
+  return links?.swarm ? ` Follow the swarm: ${links.swarm}` : "";
+}
+
 function renderFollowLinkText(result: {
+  followUrl?: string | null;
+  links?: ScoutFollowLinks;
+}): string {
+  return renderPrimaryFollowLinkText(result) + renderSwarmLinkText(result.links);
+}
+
+function renderPrimaryFollowLinkText(result: {
   followUrl?: string | null;
   links?: ScoutFollowLinks;
 }): string {
@@ -1942,6 +1956,42 @@ function buildScoutPath(origin: string, path: string): string {
   return `${origin}${path.startsWith("/") ? path : `/${path}`}`;
 }
 
+function buildScoutSwarmUrl(origin: string, swarmId: string): string {
+  return buildScoutPath(origin, `/swarms/${encodeURIComponent(swarmId)}`);
+}
+
+const SCOUT_PLAN_LABEL_PREFIX = "scout.plan=";
+
+/**
+ * The swarm an ask belongs to. An explicit plan envelope (workItem.metadata.envelopeId
+ * or a scout.plan=<id> label) wins; otherwise a child fanned out under a parent
+ * (workItem.parentId, or a joined relation's parentFlightId) shares its parent's swarm.
+ */
+export function resolveAskSwarmId(input: {
+  workItem?: { parentId?: string; labels?: string[]; metadata?: Record<string, unknown> } | null;
+  labels?: string[] | null;
+  relation?: { kind: "joined" | "continuation"; parentFlightId: string } | null;
+}): string | null {
+  const envelopeId = input.workItem?.metadata?.envelopeId;
+  if (typeof envelopeId === "string" && envelopeId.trim()) {
+    return envelopeId.trim();
+  }
+  for (const label of [...(input.labels ?? []), ...(input.workItem?.labels ?? [])]) {
+    if (label.startsWith(SCOUT_PLAN_LABEL_PREFIX)) {
+      const planId = label.slice(SCOUT_PLAN_LABEL_PREFIX.length).trim();
+      if (planId) return planId;
+    }
+  }
+  const parentWorkId = input.workItem?.parentId?.trim();
+  if (parentWorkId) {
+    return parentWorkId;
+  }
+  if (input.relation?.kind === "joined" && input.relation.parentFlightId.trim()) {
+    return input.relation.parentFlightId.trim();
+  }
+  return null;
+}
+
 function buildFollowPath(
   ids: ScoutFollowIds,
   preferredView: ScoutFollowPreferredView,
@@ -1969,6 +2019,7 @@ function buildScoutFollowArtifacts(
     invocationId?: string | null;
     targetSessionId?: string | null;
     targetAgentId: string | null;
+    swarmId?: string | null;
   },
   env: NodeJS.ProcessEnv,
   runtimeFollowUrl?: string,
@@ -2015,6 +2066,7 @@ function buildScoutFollowArtifacts(
       ? buildScoutPath(origin, `/agents/${encodeURIComponent(ids.targetAgentId)}?tab=message`)
       : null,
     observe,
+    ...(input.swarmId ? { swarm: buildScoutSwarmUrl(origin, input.swarmId) } : {}),
   };
 
   return { ids, links, followUrl: follow };
@@ -5272,12 +5324,12 @@ export function createScoutMcpServer(options: {
           });
 
       return presentAskReceipt(structuredContent, { resolvedReplyMode, timeoutSeconds, resolvedCurrentDirectory, resolvedSenderId,
-        targetLabel: targetTo ?? targetProjectPath, targetSession });
+        targetLabel: targetTo ?? targetProjectPath, targetSession, swarmId: resolveAskSwarmId({ workItem, labels, relation }) });
     };
 
   async function presentAskReceipt(structuredContent: ScoutAskReceipt, context: {
     resolvedReplyMode: "notify" | "inline" | "none"; timeoutSeconds?: number; resolvedCurrentDirectory: string;
-    resolvedSenderId: string; targetLabel?: string; targetSession?: string; followUrl?: string;
+    resolvedSenderId: string; targetLabel?: string; targetSession?: string; followUrl?: string; swarmId?: string | null;
   }) {
     const { resolvedReplyMode, timeoutSeconds, resolvedCurrentDirectory, resolvedSenderId, targetSession } = context;
     let observedFlight: ScoutFlightRecord | null = null;
@@ -5313,6 +5365,7 @@ export function createScoutMcpServer(options: {
           conversationId: structuredContent.ids.conversationId ?? null,
           workItem: null,
           targetAgentId: structuredContent.ids.targetAgentId ?? flight?.targetAgentId ?? null,
+          swarmId: context.swarmId ?? null,
         },
         env, context.followUrl,
       );
@@ -5374,10 +5427,11 @@ export function createScoutMcpServer(options: {
       conversationId: structuredContent.ids.conversationId ?? null,
       targetAgentId: structuredContent.ids.targetAgentId ?? null,
       targetSessionId: targetSession ?? null,
+      swarmId: context.swarmId ?? null,
     }, env, context.followUrl);
     return {
       content: createPlainTextContent(
-        renderMcpAskPrimitiveSummary(structuredContent) + (context.followUrl ? ` Follow the task: ${context.followUrl}` : renderFollowLinkText(followArtifacts)),
+        renderMcpAskPrimitiveSummary(structuredContent) + (context.followUrl ? ` Follow the task: ${context.followUrl}${renderSwarmLinkText(followArtifacts.links)}` : renderFollowLinkText(followArtifacts)),
       ),
       structuredContent: {
         ...structuredContent,
@@ -6310,6 +6364,7 @@ export function createScoutMcpServer(options: {
 
   registerVercelBoardPlanTool(server, {
     plan: deps.planBoardTasks ?? planScoutBoardTasks,
+    resolveSwarmUrl: planningTaskId => buildScoutSwarmUrl(resolveScoutWebOrigin(env), planningTaskId),
     resolveSender: async (senderId, currentDirectory) => resolveMcpSenderId(deps, senderId, resolveToolCurrentDirectory(currentDirectory, options.defaultCurrentDirectory), env),
   });
   registerVercelBoardDispatcherTool(server, { status: readScoutBoardDispatcher, explain: explainScoutBoardDispatch });
