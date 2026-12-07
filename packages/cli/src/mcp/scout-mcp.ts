@@ -573,7 +573,7 @@ type ScoutMcpDependencies = {
   }) => Promise<ScoutAgentStatus>;
   attachCurrentLocalSession: (input: {
     externalSessionId: string;
-    transport: "codex_app_server" | "antigravity_acp" | "tmux" | "ghostty";
+    transport: "codex_app_server" | "antigravity_acp" | "tmux" | "ghostty" | "rex";
     currentDirectory: string;
     projectRoot?: string;
     agentId?: string;
@@ -4634,14 +4634,16 @@ export function createScoutMcpServer(options: {
         throw new Error(
           `This session cannot be attached: ${detection.detail}`
             + (detection.reason === "no_surface"
-              ? " Run the harness inside tmux or Ghostty to make it reachable in place."
+              ? " Run the harness inside tmux, Ghostty, or Rex to make it reachable in place."
               : ""),
         );
       }
       const live = detection.session;
       const surfaceLabel = live.surface.backend === "tmux"
         ? `tmux pane ${live.surface.pane} (${live.surface.session})`
-        : `Ghostty terminal ${live.surface.terminalId}`;
+        : live.surface.backend === "rex"
+          ? `Rex block ${live.surface.blockId} (${live.surface.sessionId})`
+          : `Ghostty terminal ${live.surface.terminalId}`;
       const attached = await deps.attachCurrentLocalSession({
         ...common,
         externalSessionId: live.nativeSessionId ?? "",
