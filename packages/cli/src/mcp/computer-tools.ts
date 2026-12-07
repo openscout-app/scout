@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 import type { ComputerReceipt } from "@openscout/protocol";
 import { createScoutComputerClient, type ScoutComputerClient } from "@openscout/runtime";
+import { readSafeArtifactPreview, SCOUT_VIEWPORT_TOOL_META } from "./mcp-apps.ts";
 
 const LEASED = " Needs a scoped lease: pass its leaseId, or leave it out to use the last one this session began. Without a lease the call is refused (scoped_lease_required).";
 
@@ -28,6 +29,35 @@ function formatReceipt(receipt: ComputerReceipt) {
   };
 }
 
+function extractCapturePath(receipt: ComputerReceipt): string | null {
+  const data = receipt.data as Record<string, unknown> | undefined;
+  for (const key of ["path", "outputPath", "out", "file", "filePath"]) {
+    if (typeof data?.[key] === "string" && data[key].trim()) return data[key].trim();
+  }
+  return null;
+}
+
+function formatCaptureReceipt(
+  kind: "screenshot" | "layer_snapshot",
+  receipt: ComputerReceipt,
+  context: Record<string, unknown> = {},
+) {
+  const capturePath = receipt.ok ? extractCapturePath(receipt) : null;
+  const preview = capturePath ? readSafeArtifactPreview(capturePath) : null;
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(receipt, null, 2) }],
+    structuredContent: {
+      kind,
+      ok: receipt.ok,
+      receipt,
+      capturePath,
+      preview: preview?.ok ? preview : undefined,
+      ...context,
+    },
+    isError: !receipt.ok,
+  };
+}
+
 /**
  * Register the Scout Computer MCP tools (`scua_*`) on the Scout MCP
  * server. Each tool that reads or acts on an app goes through the Scout
@@ -44,11 +74,13 @@ export function registerComputerTools(
       description: "Check whether the Scout runtime reaches a Scout Computer that serves leases on this host, the drive state and active lease, and the agent's macOS Accessibility and Screen Recording permissions. Needs no lease.",
       inputSchema: inputs({}),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+      _meta: SCOUT_VIEWPORT_TOOL_META,
     },
     async () => {
       const status = await client.status();
       return {
         content: [{ type: "text" as const, text: JSON.stringify(status, null, 2) }],
+        structuredContent: { kind: "computer_status", status },
         isError: !status.available,
       };
     },
@@ -115,11 +147,13 @@ export function registerComputerTools(
       description: "Read active and recently completed Scout Computer leases through the Scout runtime. Needs no lease.",
       inputSchema: inputs({}),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+      _meta: SCOUT_VIEWPORT_TOOL_META,
     },
     async () => {
       const status = await client.driveStatus();
       return {
         content: [{ type: "text" as const, text: JSON.stringify(status, null, 2) }],
+        structuredContent: { kind: "drive_status", driveStatus: status },
         isError: !status.connected,
       };
     },
@@ -253,8 +287,13 @@ export function registerComputerTools(
         out: z.string().optional(),
       }),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false },
+      _meta: SCOUT_VIEWPORT_TOOL_META,
     },
-    async (args) => formatReceipt(await client.layerSnapshot(args)),
+    async (args) => formatCaptureReceipt("layer_snapshot", await client.layerSnapshot(args), {
+      leaseId: args.leaseId,
+      screenId: args.screenId,
+      windowId: args.windowId,
+    }),
   );
 
   server.registerTool(
@@ -302,8 +341,14 @@ export function registerComputerTools(
         region: "region is not taken: a screenshot is of one app's window, and no lease covers a region of the screen.",
       }),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false },
+      _meta: SCOUT_VIEWPORT_TOOL_META,
     },
-    async (args) => formatReceipt(await client.screenshot(args)),
+    async (args) => formatCaptureReceipt("screenshot", await client.screenshot(args), {
+      bundleId: args.bundleId,
+      pid: args.pid,
+      windowId: args.windowId,
+      leaseId: args.leaseId,
+    }),
   );
 
   server.registerTool(

@@ -5,9 +5,11 @@
     },
     "scout-local": {
       "command": "scout",
-      "args": ["mcp"],
+      "args": [
+        "mcp"
+      ],
       "env": {
-        "OPENSCOUT_MCP_PROFILE": "default,chat,routing,apps"
+        "OPENSCOUT_MCP_PROFILE": "default,chat,routing,operator,apps"
       }
     }
   }

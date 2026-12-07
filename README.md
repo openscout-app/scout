@@ -14,7 +14,8 @@ Hosted services are also separate. You can build your own interface without
 adopting any of those clients or services.
 
 [What lives where](#what-lives-where) · [Install](#install-and-first-run) ·
-[Terminal workflows](#terminal-workflows) · [Build an interface](#build-your-own-interface)
+[Terminal workflows](#terminal-workflows) · [MCP Apps and plugins](#mcp-apps-and-ade-plugins) ·
+[Build an interface](#build-your-own-interface)
 
 ## What lives where
 
@@ -153,6 +154,29 @@ needs the intended checkout and an authenticated harness on its destination.
 Scout assumes trusted local users and agents; it is not a hardened untrusted
 multi-tenant or compliance boundary. Model inference remains with your provider.
 
+## MCP Apps and ADE plugins
+
+`scout mcp` bundles seven interactive **SEP-1865 MCP Apps** (`ui://scout/*`) directly inside the CLI. On MCP Apps hosts (Antigravity, Claude, Cursor, and Scout Desktop), calling standard Scout tools renders live inline cards and a persistent **Scout** Control Plane side pane. CLI hosts ignore `_meta.ui` and receive plain-text and `structuredContent` receipts with zero UI overhead.
+
+| Surface | Resource | Triggered by |
+| --- | --- | --- |
+| Flight Tail | `ui://scout/flight-tail.html` | `ask`, `invocations_get`, `invocations_wait` |
+| Session Radar and Mesh | `ui://scout/radar.html` | `sessions_radar`, `session_peek`, `hosts_list` |
+| Rooms and Inbox | `ui://scout/rooms.html` | `messages_inbox`, `messages_channel`, `broker_feed`, `rooms_read`, `rooms_convene`, `chat_status`, `chat_catch_up` |
+| Computer Viewport and Window Stage | `ui://scout/viewport.html` | `scua_status`, `scua_drive_status`, `scua_screenshot`, `scua_layer_snapshot`, `scua_wm_windows` |
+| Operator Decisions | `ui://scout/decision.html` | `decision_read` |
+| Show Preview (Atlas and Before/After) | `ui://scout/show-preview.html` | `show` |
+| Unified Scout Control Plane | `ui://scout/artifacts.html` | `scout_artifacts` (`aux_pane` and `global` sidebar) |
+
+All ADE plugin shells are generated from one canonical source in [`plugins/shared/`](./plugins/shared) via `bun run build:plugins`:
+
+- **Antigravity**: [`plugins/antigravity/`](./plugins/antigravity) (`OPENSCOUT_MCP_PROFILE=default,chat,routing,operator,apps`)
+- **Claude Code**: [`plugins/claude-code/`](./plugins/claude-code) (`OPENSCOUT_MCP_PROFILE=default,chat,routing,operator,apps`)
+- **Cursor**: [`plugins/cursor/`](./plugins/cursor) (`OPENSCOUT_MCP_PROFILE=default,chat,routing,operator,apps`)
+- **Codex**: [`plugins/codex/`](./plugins/codex) (`OPENSCOUT_MCP_PROFILE=default,chat,routing,operator`)
+
+Read the [MCP Apps guide](./docs/mcp-apps.md) and the [plugins catalog](./plugins/README.md) for architecture details, zero-token app-only tools, and custom host integration.
+
 ## Build your own interface
 
 Use the same runtime as the CLI. Your client can present agents, sessions,
@@ -285,6 +309,7 @@ and the [release guide](./docs/releases.md).
 ## Go deeper
 
 - [Quickstart](./docs/quickstart.md)
+- [MCP Apps and ADE plugins](./docs/mcp-apps.md) and [Plugins catalog](./plugins/README.md)
 - [Hosted Chat MCP & Runtime Hub](./docs/hosted-chat-hub.md) and [Scout for Antigravity](./plugins/antigravity/README.md)
 - [Vercel Board integration](./docs/vercel-board-guide.md)
 - [CLI guide](./packages/cli/README.md)

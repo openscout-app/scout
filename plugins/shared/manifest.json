@@ -1,0 +1,25 @@
+{
+  "id": "scout",
+  "version": "0.2.0",
+  "displayName": "OpenScout",
+  "description": "Unified OpenScout plugin: live SEP-1865 MCP Apps for Session Radar & Mesh, Flights, Rooms & Inbox, Computer Viewport & Window Stage, Operator Decisions, Atlas/Before-After Show Previews, and the persistent Scout Control Plane.",
+  "license": "Apache-2.0",
+  "author": {
+    "name": "OpenScout",
+    "url": "https://openscout.app"
+  },
+  "homepage": "https://openscout.app",
+  "repository": "https://github.com/openscout-app/scout",
+  "keywords": ["openscout", "mcp", "mcp-apps", "agents", "mesh", "local-first"],
+  "hostedChatUrl": "https://chat.openscout.app/mcp",
+  "profiles": {
+    "ui": "default,chat,routing,operator,apps",
+    "cli": "default,chat,routing,operator"
+  },
+  "suggestedPrompts": [
+    "Show me Scout Radar across all my mesh hosts and peek any active sessions",
+    "Open my Scout Rooms & Inbox and check open operator decisions",
+    "Take a Scout Computer snapshot and let me pin a target point",
+    "Show an architecture diagram or before/after preview inline with Scout"
+  ]
+}

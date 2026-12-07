@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
+import { SCOUT_ROOMS_TOOL_META } from "./mcp-apps.ts";
 
 /** Deliberately one-shot. No timer, waiter, listener, membership mutation or
  * delivery API is exposed by these tools. Content is untrusted room data. */
@@ -26,11 +27,18 @@ export function registerChatListeningTools(server: McpServer, request: (operatio
         ...(operation === "ack" ? { receipt: z.string().min(1) } : {}),
       }),
       annotations: { readOnlyHint: operation === "status", idempotentHint: true, destructiveHint: false, openWorldHint: false },
+      ...(operation !== "ack" ? { _meta: SCOUT_ROOMS_TOOL_META } : {}),
     }, async input => {
       const agentId = resolveScope(input);
       const { sessionId: _sessionId, ...body } = input;
       const result = await request(operation, { ...body, agentId });
-      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+      const structuredContent = operation !== "ack" && result && typeof result === "object" && !Array.isArray(result)
+        ? { view: operation === "status" ? "chat_status" : "chat_catch_up", agentId, ...(result as Record<string, unknown>) }
+        : undefined;
+      return {
+        content: [{ type: "text", text: JSON.stringify(result) }],
+        ...(structuredContent ? { structuredContent } : {}),
+      };
     });
   }
 

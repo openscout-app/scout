@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * Antigravity lifecycle hook for Scout task coordination.
+ * Cross-ADE lifecycle hook for Scout task coordination (Antigravity & Claude Code).
  * - SessionStart: surfaces active local Scout flights (if any) without noise when idle.
  * - Stop: guards against exiting while an active Scout flight owned by this conversation
- *   is still running (respects `continuationActive` so it never loops).
+ *   is still running (respects continuation/stop-hook guards so it never loops).
  * Always fails open with `{}` when the local Scout broker is unreachable.
  */
 
@@ -62,14 +62,18 @@ function ownedByConversation(flight, conversationId) {
   return (
     meta.replyToSessionId === conversationId ||
     meta.antigravityConversationId === conversationId ||
+    meta.claudeSessionId === conversationId ||
     meta.requesterSessionId === conversationId
   );
 }
 
 async function main() {
   const input = await readStdin();
-  const event = String(input.hookEventName ?? "");
-  const conversationId = typeof input.conversationId === "string" ? input.conversationId : "";
+  const isClaude = typeof input.hook_event_name === "string" && typeof input.hookEventName !== "string";
+  const event = String(input.hookEventName ?? input.hook_event_name ?? "");
+  const conversationId = typeof input.conversationId === "string"
+    ? input.conversationId
+    : (typeof input.session_id === "string" ? input.session_id : "");
   const brokerUrl = process.env.OPENSCOUT_BROKER_URL || "http://127.0.0.1:65535";
 
   if (event === "SessionStart") {
@@ -87,22 +91,26 @@ async function main() {
       .slice(0, 5)
       .map((f) => `${f.id} (${f.state} -> ${f.targetAgentId ?? "agent"})`)
       .join(", ");
+    const msg = `Scout broker active (${active.length} live flight${active.length === 1 ? "" : "s"}: ${summary}). Use \`scout_artifacts\` to open the Scout side pane or \`invocations_get\` to inspect a flight.`;
+    if (isClaude) {
+      process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: msg } }) + "\n");
+      return;
+    }
     process.stdout.write(
       JSON.stringify({
-        injectSteps: [
-          {
-            systemMessage: {
-              systemMessage: `Scout broker active (${active.length} live flight${active.length === 1 ? "" : "s"}: ${summary}). Use \`scout_artifacts\` to open the Scout side pane or \`invocations_get\` to inspect a flight.`,
-            },
-          },
-        ],
+        injectSteps: [{ systemMessage: { systemMessage: msg } }],
       }) + "\n",
     );
     return;
   }
 
   if (event === "Stop") {
-    if (input.continuationActive === true || input.terminationReason !== "NO_TOOL_CALL") {
+    if (isClaude) {
+      if (input.stop_hook_active === true) {
+        process.stdout.write("{}\n");
+        return;
+      }
+    } else if (input.continuationActive === true || input.terminationReason !== "NO_TOOL_CALL") {
       process.stdout.write("{}\n");
       return;
     }
@@ -117,10 +125,11 @@ async function main() {
       return;
     }
     const ids = ownedActive.map((f) => `${f.id} (${f.state})`).join(", ");
+    const reason = `Scout flight(s) started by this session are still active: ${ids}. Check \`invocations_get\` or \`invocations_wait\` so you don't drop their result.`;
     process.stdout.write(
       JSON.stringify({
-        decision: "continue",
-        reason: `Scout flight(s) started by this session are still active: ${ids}. Check \`invocations_get\` or \`invocations_wait\` so you don't drop their result.`,
+        decision: isClaude ? "block" : "continue",
+        reason,
       }) + "\n",
     );
     return;

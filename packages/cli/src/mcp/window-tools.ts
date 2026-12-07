@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 import { createScoutWindowManager, matchWindows, WINDOW_SLOTS, WindowManagerError, type ScoutWindowManager } from "@openscout/runtime";
+import { SCOUT_VIEWPORT_TOOL_META } from "./mcp-apps.ts";
 
 const NAMED = "A window is named by its number, app name or bundle id. Titles are not read.";
 const query = z.string().min(1).max(256);
@@ -8,9 +9,16 @@ const slot = z.string().min(1).max(40);
 const SLOT = `${WINDOW_SLOTS.join(", ")}, or cells of a grid: 3x2:3 (cell 3, counted left to right then down), 3x2:1-5 (the block from cell 1 to 5), 3x2:r1c3 (row 1, slot 3).`;
 const display = z.number().int().min(0).max(31);
 
-async function answer(run: () => Promise<unknown>) {
+async function answer(run: () => Promise<unknown>, includeStructured = false) {
   try {
-    return { content: [{ type: "text" as const, text: JSON.stringify(await run(), null, 2) }] };
+    const data = await run();
+    const structuredContent = includeStructured && data && typeof data === "object" && !Array.isArray(data)
+      ? { kind: "windows", ...(data as Record<string, unknown>) }
+      : undefined;
+    return {
+      content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }],
+      ...(structuredContent ? { structuredContent } : {}),
+    };
   } catch (error) {
     if (!(error instanceof WindowManagerError)) throw error;
     return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: error.message, code: error.code }, null, 2) }], isError: true };
@@ -24,10 +32,11 @@ export function registerWindowTools(server: McpServer, manager: ScoutWindowManag
     description: "List the windows on this host's displays, front to back: number, app, bundle id, display and frame. No titles and no content. Pass query to keep the matching ones. Needs no lease.",
     inputSchema: z.strictObject({ query: query.optional() }),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    _meta: SCOUT_VIEWPORT_TOOL_META,
   }, (args) => answer(async () => {
     const desktop = await manager.desktop();
     return args.query === undefined ? desktop : { ...desktop, windows: matchWindows(desktop.windows, args.query) };
-  }));
+  }, true));
 
   server.registerTool("scua_wm_place", {
     title: "Scout · Place Window",

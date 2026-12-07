@@ -4,14 +4,49 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 import {
   SCOUT_ARTIFACTS_APP_HTML,
+  SCOUT_DECISION_APP_HTML,
   SCOUT_FLIGHT_TAIL_APP_HTML,
+  SCOUT_RADAR_APP_HTML,
+  SCOUT_ROOMS_APP_HTML,
   SCOUT_SHOW_PREVIEW_APP_HTML,
+  SCOUT_VIEWPORT_APP_HTML,
 } from "./apps/generated-apps.ts";
 
 export const SCOUT_MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
 export const SCOUT_FLIGHT_TAIL_APP_URI = "ui://scout/flight-tail.html";
 export const SCOUT_ARTIFACTS_APP_URI = "ui://scout/artifacts.html";
 export const SCOUT_SHOW_PREVIEW_APP_URI = "ui://scout/show-preview.html";
+export const SCOUT_RADAR_APP_URI = "ui://scout/radar.html";
+export const SCOUT_ROOMS_APP_URI = "ui://scout/rooms.html";
+export const SCOUT_VIEWPORT_APP_URI = "ui://scout/viewport.html";
+export const SCOUT_DECISION_APP_URI = "ui://scout/decision.html";
+
+export const DEFAULT_SCOUT_MCP_APP_FRAME_DOMAINS = [
+  "http://127.0.0.1:43120",
+  "http://localhost:43120",
+  "http://127.0.0.1:43110",
+  "https://127.0.0.1:43110",
+  "http://localhost:43110",
+  "https://localhost:43110",
+  "https://openscout.app",
+] as const;
+
+export function resolveScoutMcpAppFrameDomains(extra?: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const candidate of [...DEFAULT_SCOUT_MCP_APP_FRAME_DOMAINS, ...(extra ?? [])]) {
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+      if (seen.has(parsed.origin)) continue;
+      seen.add(parsed.origin);
+      out.push(parsed.origin);
+    } catch {
+      // Ignore malformed origin hints.
+    }
+  }
+  return out;
+}
 
 /**
  * Standard SEP-1865 MCP Apps metadata for inline flight tail rendering.
@@ -26,6 +61,26 @@ export const SCOUT_FLIGHT_TAIL_TOOL_META: Record<string, unknown> = {
  */
 export const SCOUT_SHOW_PREVIEW_TOOL_META: Record<string, unknown> = {
   ui: { resourceUri: SCOUT_SHOW_PREVIEW_APP_URI },
+};
+
+/** Standard SEP-1865 MCP Apps metadata for inline Radar, Session Peek & Mesh cards. */
+export const SCOUT_RADAR_TOOL_META: Record<string, unknown> = {
+  ui: { resourceUri: SCOUT_RADAR_APP_URI },
+};
+
+/** Standard SEP-1865 MCP Apps metadata for inline Rooms, Channels & Inbox cards. */
+export const SCOUT_ROOMS_TOOL_META: Record<string, unknown> = {
+  ui: { resourceUri: SCOUT_ROOMS_APP_URI },
+};
+
+/** Standard SEP-1865 MCP Apps metadata for inline Computer Viewport & Window Stage cards. */
+export const SCOUT_VIEWPORT_TOOL_META: Record<string, unknown> = {
+  ui: { resourceUri: SCOUT_VIEWPORT_APP_URI },
+};
+
+/** Standard SEP-1865 MCP Apps metadata for inline Operator Decision cards. */
+export const SCOUT_DECISION_TOOL_META: Record<string, unknown> = {
+  ui: { resourceUri: SCOUT_DECISION_APP_URI },
 };
 
 /**
@@ -63,6 +118,8 @@ export interface ScoutMcpAppFlightSummary {
   targetAgentId?: string | null;
   sessionId?: string | null;
   harness?: string | null;
+  project?: string | null;
+  title?: string | null;
   state: string;
   summary?: string | null;
   output?: string | null;
@@ -71,6 +128,14 @@ export interface ScoutMcpAppFlightSummary {
   completedAt?: number | null;
   lastActivityAt?: number | null;
   followUrl?: string | null;
+  /** Scout work page for this flight, when it has a work item. */
+  workUrl?: string | null;
+  /** The prompt (task body) the ask sent to the target agent. */
+  prompt?: string | null;
+  /** True when the target agent runs on this node. */
+  hostIsLocal?: boolean | null;
+  /** Full node name of the host that runs the target agent. */
+  hostName?: string | null;
 }
 
 export interface ScoutMcpAppTailEvent {
@@ -116,12 +181,26 @@ export interface ScoutArtifactPreviewResult {
   error?: string;
 }
 
+export interface ScoutBeforeAfterPair {
+  stem: string;
+  before: string;
+  after: string;
+}
+
 export interface ScoutMcpAppsDependencies {
   getFlight: (flightId: string) => Promise<ScoutMcpAppFlightSummary | null>;
   readFlightTail: (input: { sessionId?: string | null; flightId: string; limit: number }) => Promise<ScoutMcpAppTailEvent[]>;
   listRecentFlights: (limit: number) => Promise<ScoutMcpAppFlightSummary[]>;
   listShows: (limit: number) => Promise<ScoutMcpAppShowSummary[]>;
   cancelFlight?: (flightId: string) => Promise<ScoutMcpAppCancelResult>;
+  readRadar?: (input: { mode?: "local" | "fleet" | "hosts"; on?: string; limit?: number }) => Promise<Record<string, unknown>>;
+  peekSession?: (input: { ref: string; on?: string }) => Promise<Record<string, unknown>>;
+  readRooms?: (input: { view?: "inbox" | "channel" | "feed" | "room" | "chat"; channel?: string; roomId?: string; limit?: number }) => Promise<Record<string, unknown>>;
+  replyRoom?: (input: { channel?: string; roomId?: string; body: string; replyTo?: string }) => Promise<Record<string, unknown>>;
+  readViewport?: (input: { path?: string; includeWindows?: boolean }) => Promise<Record<string, unknown>>;
+  controlViewport?: (input: { action: "pip" | "release" | "undo_wm"; leaseId?: string; screenId?: string; summary?: string }) => Promise<Record<string, unknown>>;
+  readDecisions?: (input: { all?: boolean }) => Promise<Record<string, unknown>>;
+  frameDomains?: readonly string[];
 }
 
 const ABS_FILE_PATH_RE = /(?:^|[\s(`"'])((?:\/Users\/|\/home\/|\/workspace\/|\/tmp\/|\/private\/tmp\/|\/var\/folders\/)[^\s)`"',;:<>]*\/[^/\s.`"',;:<>]+\.[a-zA-Z0-9]{1,10})(?=$|[\s)`"',;:<>])/g;
@@ -201,6 +280,17 @@ export function extractSafeFilePaths(text?: string | null): string[] {
   return out;
 }
 
+export const SCOUT_MCP_APP_PROMPT_MAX_CHARS = 8_000;
+
+export function truncatePrompt(prompt?: string | null): string | null {
+  if (typeof prompt !== "string") return null;
+  const trimmed = prompt.trim();
+  if (!trimmed) return null;
+  return trimmed.length > SCOUT_MCP_APP_PROMPT_MAX_CHARS
+    ? `${trimmed.slice(0, SCOUT_MCP_APP_PROMPT_MAX_CHARS)}…`
+    : trimmed;
+}
+
 export function deriveFlightLifecycle(
   flight: Pick<ScoutMcpAppFlightSummary, "state" | "targetAgentId" | "harness" | "startedAt" | "completedAt"> | null,
   events?: ScoutMcpAppTailEvent[],
@@ -240,6 +330,33 @@ export function deriveFlightLifecycle(
   const durationMs = startedAt ? Math.max(0, (completedAt ?? Date.now()) - startedAt) : null;
 
   return { phase, terminal, canCancel, host, harness, durationMs };
+}
+
+/** Detect paired `<stem>-before.<ext>` and `<stem>-after.<ext>` image paths for slider comparison. */
+export function detectBeforeAfterPairs(paths: readonly string[]): ScoutBeforeAfterPair[] {
+  const beforeByStem = new Map<string, string>();
+  const afterByStem = new Map<string, string>();
+  for (const p of paths) {
+    const file = basename(p);
+    const ext = extname(file).toLowerCase();
+    if (!IMAGE_MIMES[ext]) continue;
+    const stem = file.slice(0, file.length - ext.length);
+    const beforeMatch = stem.match(/^(.+?)[-_]before$/i);
+    if (beforeMatch?.[1]) {
+      beforeByStem.set(beforeMatch[1].toLowerCase(), p);
+      continue;
+    }
+    const afterMatch = stem.match(/^(.+?)[-_]after$/i);
+    if (afterMatch?.[1]) {
+      afterByStem.set(afterMatch[1].toLowerCase(), p);
+    }
+  }
+  const pairs: ScoutBeforeAfterPair[] = [];
+  for (const [stem, before] of beforeByStem.entries()) {
+    const after = afterByStem.get(stem);
+    if (after) pairs.push({ stem, before, after });
+  }
+  return pairs;
 }
 
 /** Read a safe in-panel preview of a local workspace/show file for MCP Apps. */
@@ -318,7 +435,8 @@ export function readSafeArtifactPreview(filePath: string, maxBytes = 24_000): Sc
   }
 
   if (TEXT_MIMES[ext] || (size > 0 && size <= 8192 && !BINARY_MIMES[ext])) {
-    const cap = Math.max(512, Math.min(maxBytes, 48_000));
+    const isArcDiagram = name.toLowerCase().endsWith(".arc.json");
+    const cap = Math.max(512, Math.min(maxBytes, isArcDiagram ? 160_000 : 48_000));
     const buf = readFileSync(trimmed);
     const slice = buf.length > cap ? buf.subarray(0, cap) : buf;
     // Detect binary NUL bytes before returning as text
@@ -363,6 +481,14 @@ export function registerScoutMcpApps(
   server: McpServer,
   deps: ScoutMcpAppsDependencies,
 ): void {
+  const frameDomains = resolveScoutMcpAppFrameDomains(deps.frameDomains);
+  const resourceMeta = {
+    ui: {
+      prefersBorder: false,
+      csp: { frameDomains },
+    },
+  };
+
   // 1. Register ui:// resources (SEP-1865 MCP Apps)
   server.registerResource(
     "scout-flight-tail-app",
@@ -371,7 +497,7 @@ export function registerScoutMcpApps(
       title: "Scout Flight Tail",
       description: "Live inline Scout task lifecycle and harness tail card.",
       mimeType: SCOUT_MCP_APP_MIME_TYPE,
-      _meta: { ui: { prefersBorder: false } },
+      _meta: resourceMeta,
     },
     async () => ({
       contents: [
@@ -391,7 +517,7 @@ export function registerScoutMcpApps(
       title: "Scout Artifacts & Flights",
       description: "Persistent Scout artifacts, live previews, and task lifecycle panel.",
       mimeType: SCOUT_MCP_APP_MIME_TYPE,
-      _meta: { ui: { prefersBorder: false } },
+      _meta: resourceMeta,
     },
     async () => ({
       contents: [
@@ -409,9 +535,9 @@ export function registerScoutMcpApps(
     SCOUT_SHOW_PREVIEW_APP_URI,
     {
       title: "Scout Show Preview",
-      description: "Inline preview card for `scout show` packets, images, code, and review questions.",
+      description: "Inline preview card for `scout show` packets, Atlas diagrams, before/after captures, code, and review questions.",
       mimeType: SCOUT_MCP_APP_MIME_TYPE,
-      _meta: { ui: { prefersBorder: false } },
+      _meta: resourceMeta,
     },
     async () => ({
       contents: [
@@ -419,6 +545,86 @@ export function registerScoutMcpApps(
           uri: SCOUT_SHOW_PREVIEW_APP_URI,
           mimeType: SCOUT_MCP_APP_MIME_TYPE,
           text: SCOUT_SHOW_PREVIEW_APP_HTML,
+        },
+      ],
+    }),
+  );
+
+  server.registerResource(
+    "scout-radar-app",
+    SCOUT_RADAR_APP_URI,
+    {
+      title: "Scout Radar & Mesh",
+      description: "Live inline Scout session radar, session peek brief, and mesh host health card.",
+      mimeType: SCOUT_MCP_APP_MIME_TYPE,
+      _meta: resourceMeta,
+    },
+    async () => ({
+      contents: [
+        {
+          uri: SCOUT_RADAR_APP_URI,
+          mimeType: SCOUT_MCP_APP_MIME_TYPE,
+          text: SCOUT_RADAR_APP_HTML,
+        },
+      ],
+    }),
+  );
+
+  server.registerResource(
+    "scout-rooms-app",
+    SCOUT_ROOMS_APP_URI,
+    {
+      title: "Scout Rooms & Inbox",
+      description: "Live inline Scout rooms, channels, broker feed, and enrolled chat console card.",
+      mimeType: SCOUT_MCP_APP_MIME_TYPE,
+      _meta: resourceMeta,
+    },
+    async () => ({
+      contents: [
+        {
+          uri: SCOUT_ROOMS_APP_URI,
+          mimeType: SCOUT_MCP_APP_MIME_TYPE,
+          text: SCOUT_ROOMS_APP_HTML,
+        },
+      ],
+    }),
+  );
+
+  server.registerResource(
+    "scout-viewport-app",
+    SCOUT_VIEWPORT_APP_URI,
+    {
+      title: "Scout Computer Viewport",
+      description: "Inline Scout Computer capture viewer, click-to-target crosshair, drive lease HUD, and window stage map.",
+      mimeType: SCOUT_MCP_APP_MIME_TYPE,
+      _meta: resourceMeta,
+    },
+    async () => ({
+      contents: [
+        {
+          uri: SCOUT_VIEWPORT_APP_URI,
+          mimeType: SCOUT_MCP_APP_MIME_TYPE,
+          text: SCOUT_VIEWPORT_APP_HTML,
+        },
+      ],
+    }),
+  );
+
+  server.registerResource(
+    "scout-decision-app",
+    SCOUT_DECISION_APP_URI,
+    {
+      title: "Scout Operator Decisions",
+      description: "Inline operator decision cards and permission triage queue.",
+      mimeType: SCOUT_MCP_APP_MIME_TYPE,
+      _meta: resourceMeta,
+    },
+    async () => ({
+      contents: [
+        {
+          uri: SCOUT_DECISION_APP_URI,
+          mimeType: SCOUT_MCP_APP_MIME_TYPE,
+          text: SCOUT_DECISION_APP_HTML,
         },
       ],
     }),
@@ -474,6 +680,10 @@ export function registerScoutMcpApps(
         completedAt: flight?.completedAt ?? null,
         lastActivityAt: flight?.lastActivityAt ?? null,
         followUrl: flight?.followUrl ?? null,
+        links: { follow: flight?.followUrl ?? null, work: flight?.workUrl ?? null },
+        prompt: truncatePrompt(flight?.prompt),
+        hostIsLocal: flight?.hostIsLocal ?? null,
+        hostName: flight?.hostName ?? lifecycle.host,
         files,
         events,
       };
@@ -530,7 +740,7 @@ export function registerScoutMcpApps(
       description: "App-only safe preview reader for Scout artifacts and flight files across inline, aux_pane, and global views.",
       inputSchema: z.object({
         path: z.string().min(1),
-        maxBytes: z.number().int().min(512).max(48_000).optional(),
+        maxBytes: z.number().int().min(512).max(160_000).optional(),
       }),
       annotations: {
         readOnlyHint: true,
@@ -556,13 +766,201 @@ export function registerScoutMcpApps(
     },
   );
 
-  // 5. Entrypoint tool for persistent Scout Artifacts & Flights panel (aux_pane + global)
+  // 5. App-only Radar & Mesh snapshot + session peek tools (zero LLM token cost)
+  server.registerTool(
+    "scout_radar_snapshot",
+    {
+      title: "Scout Radar Snapshot (App)",
+      description: "App-only live snapshot of observed sessions and mesh hosts for Scout MCP Apps.",
+      inputSchema: z.object({
+        mode: z.enum(["local", "fleet", "hosts"]).optional(),
+        on: z.string().trim().min(1).max(256).optional(),
+        limit: z.number().int().min(1).max(50).optional(),
+      }),
+      annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: false },
+      _meta: SCOUT_APP_ONLY_TOOL_META,
+    },
+    async ({ mode, on, limit }) => {
+      if (!deps.readRadar) {
+        const sc = { ok: false, mode: mode ?? "local", sessions: [], machines: [], detail: "Radar snapshot unavailable." };
+        return { content: [{ type: "text" as const, text: sc.detail }], structuredContent: sc };
+      }
+      const sc = await deps.readRadar({ mode: mode ?? "local", on, limit: limit ?? 20 });
+      return {
+        content: [{ type: "text" as const, text: `Scout radar snapshot (${mode ?? "local"})` }],
+        structuredContent: sc,
+      };
+    },
+  );
+
+  server.registerTool(
+    "scout_session_peek",
+    {
+      title: "Scout Session Peek (App)",
+      description: "App-only live brief reader for one observed harness session in Scout MCP Apps.",
+      inputSchema: z.object({
+        ref: z.string().trim().min(1).max(1024),
+        on: z.string().trim().min(1).max(256).optional(),
+      }),
+      annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: false },
+      _meta: SCOUT_APP_ONLY_TOOL_META,
+    },
+    async ({ ref, on }) => {
+      if (!deps.peekSession) {
+        const sc = { ok: false, ref, detail: "Session peek unavailable." };
+        return { content: [{ type: "text" as const, text: sc.detail }], structuredContent: sc };
+      }
+      const sc = await deps.peekSession({ ref, on });
+      return {
+        content: [{ type: "text" as const, text: `Session brief for ${ref}` }],
+        structuredContent: sc,
+      };
+    },
+  );
+
+  // 6. App-only Rooms, Channels & Inbox snapshot + reply tools
+  server.registerTool(
+    "scout_rooms_snapshot",
+    {
+      title: "Scout Rooms Snapshot (App)",
+      description: "App-only live snapshot of broker inbox, channels, rooms, and enrolled chat status for Scout MCP Apps.",
+      inputSchema: z.object({
+        view: z.enum(["inbox", "channel", "feed", "room", "chat"]).optional(),
+        channel: z.string().trim().min(1).max(200).optional(),
+        roomId: z.string().trim().min(1).max(200).optional(),
+        limit: z.number().int().min(1).max(100).optional(),
+      }),
+      annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: false },
+      _meta: SCOUT_APP_ONLY_TOOL_META,
+    },
+    async ({ view, channel, roomId, limit }) => {
+      if (!deps.readRooms) {
+        const sc = { ok: false, view: view ?? "inbox", messages: [], items: [], detail: "Rooms snapshot unavailable." };
+        return { content: [{ type: "text" as const, text: sc.detail }], structuredContent: sc };
+      }
+      const sc = await deps.readRooms({ view: view ?? "inbox", channel, roomId, limit: limit ?? 30 });
+      return {
+        content: [{ type: "text" as const, text: `Scout rooms snapshot (${view ?? "inbox"})` }],
+        structuredContent: sc,
+      };
+    },
+  );
+
+  server.registerTool(
+    "scout_rooms_reply",
+    {
+      title: "Scout Room Reply (App)",
+      description: "App-only message post or reply helper for Scout MCP Apps.",
+      inputSchema: z.object({
+        channel: z.string().trim().min(1).max(200).optional(),
+        roomId: z.string().trim().min(1).max(200).optional(),
+        body: z.string().trim().min(1).max(8000),
+        replyTo: z.string().trim().min(1).max(200).optional(),
+      }),
+      annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: false },
+      _meta: SCOUT_APP_ONLY_TOOL_META,
+    },
+    async ({ channel, roomId, body, replyTo }) => {
+      if (!deps.replyRoom) {
+        const sc = { ok: false, detail: "Direct room reply is unavailable on this server." };
+        return { content: [{ type: "text" as const, text: sc.detail }], structuredContent: sc };
+      }
+      const sc = await deps.replyRoom({ channel, roomId, body, replyTo });
+      return {
+        content: [{ type: "text" as const, text: sc.ok === false ? String(sc.detail ?? "Reply failed.") : "Sent room reply." }],
+        structuredContent: sc,
+      };
+    },
+  );
+
+  // 7. App-only Computer Viewport & Window Stage snapshot + safe operator controls
+  server.registerTool(
+    "scout_viewport_snapshot",
+    {
+      title: "Scout Viewport Snapshot (App)",
+      description: "App-only snapshot of desktop computer status, drive leases, window stage layout, and optional capture preview.",
+      inputSchema: z.object({
+        path: z.string().min(1).optional(),
+        includeWindows: z.boolean().optional(),
+      }),
+      annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: false },
+      _meta: SCOUT_APP_ONLY_TOOL_META,
+    },
+    async ({ path, includeWindows }) => {
+      const preview = path ? readSafeArtifactPreview(path) : null;
+      if (!deps.readViewport) {
+        const sc = { ok: true, preview: preview?.ok ? preview : undefined, windows: [], displays: [] };
+        return { content: [{ type: "text" as const, text: "Viewport snapshot ready." }], structuredContent: sc };
+      }
+      const sc = await deps.readViewport({ path, includeWindows: includeWindows ?? true });
+      const merged = preview?.ok ? { ...sc, preview } : sc;
+      return {
+        content: [{ type: "text" as const, text: "Scout viewport snapshot ready." }],
+        structuredContent: merged,
+      };
+    },
+  );
+
+  server.registerTool(
+    "scout_viewport_control",
+    {
+      title: "Scout Viewport Control (App)",
+      description: "App-only operator control for showing the agent layer viewer, releasing a drive lease, or undoing a window move.",
+      inputSchema: z.object({
+        action: z.enum(["pip", "release", "undo_wm"]),
+        leaseId: z.string().trim().min(1).max(200).optional(),
+        screenId: z.string().trim().min(1).max(200).optional(),
+        summary: z.string().trim().max(400).optional(),
+      }),
+      annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: false },
+      _meta: SCOUT_APP_ONLY_TOOL_META,
+    },
+    async (args) => {
+      if (!deps.controlViewport) {
+        const sc = { ok: false, action: args.action, detail: "Viewport controls unavailable on this server." };
+        return { content: [{ type: "text" as const, text: sc.detail }], structuredContent: sc };
+      }
+      const sc = await deps.controlViewport(args);
+      return {
+        content: [{ type: "text" as const, text: String(sc.detail ?? `Viewport action ${args.action} finished.`) }],
+        structuredContent: sc,
+      };
+    },
+  );
+
+  // 8. App-only Operator Decisions snapshot
+  server.registerTool(
+    "scout_decisions_snapshot",
+    {
+      title: "Scout Decisions Snapshot (App)",
+      description: "App-only live snapshot of open and settled operator decision cards for Scout MCP Apps.",
+      inputSchema: z.object({
+        all: z.boolean().optional(),
+      }),
+      annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: false },
+      _meta: SCOUT_APP_ONLY_TOOL_META,
+    },
+    async ({ all }) => {
+      if (!deps.readDecisions) {
+        const sc = { ok: true, decisions: [] };
+        return { content: [{ type: "text" as const, text: "0 operator decisions." }], structuredContent: sc };
+      }
+      const sc = await deps.readDecisions({ all });
+      const list = Array.isArray((sc as any).decisions) ? (sc as any).decisions : [];
+      return {
+        content: [{ type: "text" as const, text: `${list.length} operator decision cards.` }],
+        structuredContent: sc,
+      };
+    },
+  );
+
+  // 9. Entrypoint tool for persistent Scout Control Plane panel (aux_pane + global)
   server.registerTool(
     "scout_artifacts",
     {
       title: "Scout",
       description:
-        "Open the persistent Scout Artifacts & Flights panel showing Scout-generated artifacts (`scout show`), live previews, and task lifecycles.",
+        "Open the persistent Scout Control Plane panel (Radar, Flights, Rooms, Decisions, Artifacts, Desktop) with live previews and inline actions.",
       inputSchema: z.object({
         limit: z.number().int().min(1).max(50).optional(),
       }),
@@ -582,6 +980,12 @@ export function registerScoutMcpApps(
       ]);
       const flights = rawFlights.map((f) => {
         const lc = deriveFlightLifecycle(f);
+        const rawSummary = f.summary ?? undefined;
+        const rawOutput = f.output ?? undefined;
+        const cleanSummary =
+          rawSummary && !/^[\w .-]+ replied\.?$/i.test(rawSummary.trim())
+            ? rawSummary
+            : rawOutput ?? rawSummary;
         return {
           id: f.id,
           invocationId: f.invocationId ?? undefined,
@@ -590,15 +994,20 @@ export function registerScoutMcpApps(
           phase: lc.phase,
           terminal: lc.terminal,
           canCancel: lc.canCancel,
-          host: lc.host ?? undefined,
-          harness: lc.harness ?? undefined,
+          host: f.hostName ?? lc.host ?? undefined,
+          harness: f.harness ?? lc.harness ?? undefined,
+          project: f.project ?? undefined,
+          title: f.title ?? undefined,
+          prompt: truncatePrompt(f.prompt) ?? undefined,
           durationMs: lc.durationMs ?? undefined,
           targetAgentId: f.targetAgentId ?? undefined,
-          summary: f.summary ?? f.output ?? undefined,
+          summary: cleanSummary,
+          output: rawOutput,
           error: f.error ?? undefined,
           startedAt: f.startedAt ?? undefined,
           completedAt: f.completedAt ?? undefined,
           followUrl: f.followUrl ?? undefined,
+          workUrl: f.workUrl ?? undefined,
           files: extractSafeFilePaths([f.summary, f.output].filter(Boolean).join("\n")),
         };
       });
