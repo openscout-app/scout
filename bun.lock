@@ -28,6 +28,17 @@
         "typescript": "^5",
       },
     },
+    "packages/board-app": {
+      "name": "@openscout/board-app",
+      "version": "0.1.0",
+      "dependencies": {
+        "@modelcontextprotocol/ext-apps": "^2.0.4",
+        "@vercel/board": "0.52.0",
+      },
+      "devDependencies": {
+        "esbuild": "0.25.12",
+      },
+    },
     "packages/cli": {
       "name": "@openscout/scout",
       "version": "0.7.3",
@@ -48,6 +59,7 @@
         "@modelcontextprotocol/sdk": "^1.29.0",
         "@modelcontextprotocol/server": "2.3.0",
         "@openscout/agent-sessions": "workspace:*",
+        "@openscout/board-app": "workspace:*",
         "@openscout/pairing": "workspace:*",
         "@openscout/protocol": "workspace:*",
         "@openscout/runtime": "workspace:*",
@@ -403,6 +415,8 @@
     "@opencode/schema": ["@opencode/schema@2.0.21", "", { "dependencies": { "@standard-schema/spec": "1.1.0", "effect": "4.0.0-rc.112" } }, "sha512-HMIU9sCNOvbMWQeslxbTtCLfvhMyar40+VHkZq9hNjXTaPWJrGxSzbuHJQhKzeOeDaiP7t1zllUDHTxTA/5SOw=="],
 
     "@openscout/agent-sessions": ["@openscout/agent-sessions@workspace:packages/agent-sessions"],
+
+    "@openscout/board-app": ["@openscout/board-app@workspace:packages/board-app"],
 
     "@openscout/mesh-extension": ["@openscout/mesh-extension@workspace:packages/mesh-extension"],
 

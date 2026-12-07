@@ -1,0 +1,26 @@
+{
+  "name": "@openscout/board-app",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Scout's host-served Vercel Board MCP App",
+  "license": "MIT",
+  "engines": { "node": ">=22.18.0" },
+  "exports": {
+    ".": "./lib/index.mjs",
+    "./server": "./server.mjs",
+    "./app-server": "./lib/app-server.mjs",
+    "./tools": "./lib/tools.mjs"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node build.mjs && node --test --test-force-exit test/*.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "@vercel/board": "0.52.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12"
+  }
+}
