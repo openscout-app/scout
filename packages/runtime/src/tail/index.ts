@@ -8,6 +8,8 @@
 export {
   getTailDiscovery,
   getCachedTailDiscovery,
+  ingestLiveTailEvent,
+  nudgeTailWatcher,
   refreshTailDiscovery,
   readRecentLiveEvents,
   readRecentTranscriptEvents,

@@ -1,3 +1,4 @@
+import { basename } from "node:path";
 import { warmWorkerContinuation } from "./host-launch-admission.js";
 import {
   createLocalAgentClient,
@@ -5,6 +6,8 @@ import {
   type LocalAgentHarness,
   type LocalAgentTransport,
 } from "@openscout/agent-sessions/local";
+import type { Action, AgentSessionStreamEvent } from "@openscout/agent-sessions";
+import { ingestLiveTailEvent, type TailEvent } from "./tail/index.js";
 
 import type { RuntimeTimer } from "./portable-types.js";
 import { buildManagedAgentEnvironment } from "./managed-agent-environment.js";
@@ -242,6 +245,111 @@ async function entryForInvocation(options: AcpAgentInvocationOptions): Promise<A
   }
 }
 
+function describeAcpAction(action: Action): string {
+  switch (action.kind) {
+    case "command":
+      return action.command ? `Shell · ${action.command.slice(0, 140)}` : "Shell";
+    case "file_change":
+      return action.path ? `File · ${action.path}` : "File change";
+    case "tool_call":
+      return action.toolName ? `Tool · ${action.toolName}` : "Tool call";
+    case "subagent":
+      return action.agentName ? `Subagent · ${action.agentName}` : "Subagent";
+  }
+}
+
+/**
+ * Translate a live ACP adapter stream event into a TailEvent for immediate
+ * zero-disk-latency streaming on the runtime tail bus. Returns null for
+ * high-frequency token chunks so the bus stays crisp.
+ */
+export function acpStreamEventToTailEvent(input: {
+  source: string;
+  sessionId: string;
+  cwd: string;
+  seq: number;
+  event: AgentSessionStreamEvent;
+  ts?: number;
+}): TailEvent | null {
+  const { source, sessionId, cwd, seq, event } = input;
+  const ts = input.ts ?? Date.now();
+  const base = {
+    id: `acp-live:${source}:${sessionId}:${seq}`,
+    ts,
+    source,
+    sessionId,
+    pid: process.pid,
+    parentPid: process.ppid || null,
+    project: cwd ? basename(cwd) : "",
+    cwd,
+    harness: "scout-managed" as const,
+  };
+
+  switch (event.event) {
+    case "turn:start":
+      return { ...base, kind: "system", summary: "turn started", raw: { event: event.event, turnId: event.turn.id } };
+    case "turn:end":
+      return { ...base, kind: "system", summary: `turn ${event.status}`, raw: { event: event.event, turnId: event.turnId, status: event.status } };
+    case "turn:error":
+      return { ...base, kind: "system", summary: `turn error · ${event.message.slice(0, 200)}`, raw: { event: event.event, turnId: event.turnId } };
+    case "block:start": {
+      const { block } = event;
+      if (block.type === "action") {
+        return {
+          ...base,
+          kind: "tool",
+          summary: describeAcpAction(block.action),
+          raw: { event: event.event, turnId: event.turnId, blockId: block.id, actionKind: block.action.kind },
+        };
+      }
+      if (block.type === "reasoning") {
+        return {
+          ...base,
+          kind: "system",
+          summary: "thinking",
+          raw: { event: event.event, turnId: event.turnId, blockId: block.id },
+        };
+      }
+      if (block.type === "question") {
+        return {
+          ...base,
+          kind: "assistant",
+          summary: block.question.slice(0, 240),
+          raw: { event: event.event, turnId: event.turnId, blockId: block.id },
+        };
+      }
+      if (block.type === "error") {
+        return {
+          ...base,
+          kind: "system",
+          summary: `error · ${block.message.slice(0, 200)}`,
+          raw: { event: event.event, turnId: event.turnId, blockId: block.id },
+        };
+      }
+      return null;
+    }
+    case "block:action:status":
+      if (event.status === "completed" || event.status === "failed") {
+        return {
+          ...base,
+          kind: "tool-result",
+          summary: `tool ${event.status}`,
+          raw: { event: event.event, turnId: event.turnId, blockId: event.blockId, status: event.status },
+        };
+      }
+      return null;
+    case "block:action:approval":
+      return {
+        ...base,
+        kind: "system",
+        summary: `permission requested · ${(event.approval.description ?? "approval required").slice(0, 200)}`,
+        raw: { event: event.event, turnId: event.turnId, blockId: event.blockId, version: event.approval.version },
+      };
+    default:
+      return null;
+  }
+}
+
 export async function invokeAcpAgent(
   options: AcpAgentInvocationOptions,
 ): Promise<AcpAgentInvocationResult> {
@@ -250,9 +358,21 @@ export async function invokeAcpAgent(
   const key = resolvedPoolKey(options);
   const entry = await entryForInvocation(options);
   const onNativeSession = options.onNativeSession;
+  const tailSource = harnessForAdapter(options.adapterType);
+  let liveSessionId = entry.nativeSessionId ?? options.resumeSessionId ?? options.sessionId;
   const turn = entry.client.turn({
     input: options.prompt,
     timeoutMs: acpTurnCeilingMs(options),
+    onEvent: (seqEntry) => {
+      const tailEvent = acpStreamEventToTailEvent({
+        source: tailSource,
+        sessionId: entry.nativeSessionId ?? liveSessionId,
+        cwd: options.cwd,
+        seq: seqEntry.seq,
+        event: seqEntry.event,
+      });
+      if (tailEvent) ingestLiveTailEvent(tailEvent);
+    },
     onPermission: async (request) => {
       const tool = await acpPermissionTool(options.cwd, request.acpToolCall);
       const verdict = tool ? acpSupervisorVerdict(tool, options.sessionId) : null;
@@ -283,14 +403,15 @@ export async function invokeAcpAgent(
       }
       return decision;
     },
-    ...(onNativeSession ? {
-      onSessionReady: (session: { nativeId?: string }) => {
-        const nativeSessionId = session.nativeId?.trim();
-        if (!nativeSessionId) return;
-        entry.nativeSessionId = nativeSessionId;
+    onSessionReady: (session: { nativeId?: string }) => {
+      const nativeSessionId = session.nativeId?.trim();
+      if (!nativeSessionId) return;
+      entry.nativeSessionId = nativeSessionId;
+      liveSessionId = nativeSessionId;
+      if (onNativeSession) {
         void Promise.resolve().then(() => onNativeSession(nativeSessionId)).catch(() => undefined);
-      },
-    } : {}),
+      }
+    },
   }).then((result) => {
     const nativeSessionId = result.session.nativeId?.trim()
       || entry.nativeSessionId

@@ -11,6 +11,7 @@ import { basename } from "node:path";
 import { SkillLookupError } from "./skills.js";
 import { skillAsk, skillRunSchema, skillRunResult, targetSkills } from "./broker-skills.js";
 import { HostLaunchDeferred } from "./host-launch-admission.js";
+import { serveTailSseStream } from "./tail/sse-stream.js";
 import { readRexStatus, rexBindings, type RexStartInput, type RexStatusInput } from "./rex-terminal.js";
 import { TaskReadyError, type BrokerTaskReadyService } from "./broker-task-ready.js";
 import { handleShowRoute, type ShowHttpDeps } from "./broker-shows-http.js";
@@ -2815,6 +2816,11 @@ export function createBrokerHttpRouter(
     jsonWithHeaders(response, 200, result.payload, {
       "Server-Timing": serverTimingHeader(result.timings),
     });
+    return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/tail/stream") {
+    serveTailSseStream({ request, response, url });
     return;
   }
 

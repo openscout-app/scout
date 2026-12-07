@@ -184,6 +184,11 @@ export type LocalAgentClientTurnOptions = {
    * turn can then be tracked by that id while it runs, not only after it ends.
    */
   onSessionReady?: (session: { id: string; nativeId?: string }) => void;
+  /**
+   * Live stream tap for normalized adapter events emitted during this turn.
+   * Observer failures are isolated and never fail the turn.
+   */
+  onEvent?: (entry: SequencedEvent) => void;
 };
 
 export type LocalAgentClient = {
@@ -499,6 +504,7 @@ export async function waitForTurnEnd(options: {
   timeoutMs: number;
   signal?: AbortSignal;
   onPermission?: LocalAgentClientTurnOptions["onPermission"];
+  onEvent?: LocalAgentClientTurnOptions["onEvent"];
 }): Promise<string | undefined> {
   const { registry, sessionId, text, signal } = options;
   if (signal?.aborted) {
@@ -541,6 +547,13 @@ export async function waitForTurnEnd(options: {
 
       unsubscribe = registry.onEvent((entry: SequencedEvent) => {
         const event = entry.event;
+        if (options.onEvent && ("sessionId" in event ? event.sessionId === sessionId : event.session.id === sessionId)) {
+          try {
+            options.onEvent(entry);
+          } catch {
+            // Live observers must never disrupt the turn.
+          }
+        }
         if (event.event === "block:action:approval" && event.sessionId === sessionId && options.onPermission) {
           const request = {
             sessionId,
@@ -982,6 +995,7 @@ export async function createLocalAgentClient(
       timeoutMs: Math.max(1, turnOptions.timeoutMs ?? options.timeoutMs ?? DEFAULT_LOCAL_AGENT_TIMEOUT_MS),
       signal: turnOptions.signal ?? options.signal,
       onPermission: turnOptions.onPermission,
+      onEvent: turnOptions.onEvent,
     });
     turnCount += 1;
 

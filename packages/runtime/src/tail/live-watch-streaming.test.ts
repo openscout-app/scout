@@ -1,0 +1,300 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { acpStreamEventToTailEvent } from "../acp-agent-invocation.js";
+import { HarnessTopologyObserver } from "../harness-topology/service.js";
+import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "../portable-types.js";
+import { ClaudeSource } from "./claude-source.js";
+import {
+  __testing,
+  ingestLiveTailEvent,
+  nudgeTailWatcher,
+  tailEventMatchesSessionRef,
+} from "./service.js";
+import { serveTailSseStream } from "./sse-stream.js";
+import type { TailEvent } from "./types.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  __testing.clearWatchers();
+  __testing.resetTailEventBuffers();
+  __testing.resetQuietTailCoalescer();
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("live watch streaming in runtime", () => {
+  test("fs.watch pumps newly appended transcript lines promptly and cleans up handles", async () => {
+    const dir = makeTempDir("scout-tail-fswatch-");
+    const transcriptPath = join(dir, "session-fs-1.jsonl");
+    writeFileSync(
+      transcriptPath,
+      `${JSON.stringify({ type: "user", timestamp: new Date().toISOString(), message: { content: "initial" } })}\n`,
+    );
+
+    const received: TailEvent[] = [];
+    const unsubscribe = __testing.addPublicSubscriberWithoutLoop((event) => {
+      received.push(event);
+    });
+
+    try {
+      await __testing.installWatcher({
+        source: ClaudeSource,
+        process: {
+          pid: 12345,
+          ppid: 1,
+          command: "claude",
+          etime: "00:10",
+          cwd: dir,
+          harness: "unattributed",
+          parentChain: [],
+          source: "claude",
+        },
+        transcript: {
+          source: "claude",
+          sessionId: "session-fs-1",
+          transcriptPath,
+          mtimeMs: Date.now(),
+          size: 0,
+          project: "test-proj",
+          cwd: dir,
+          harness: "unattributed",
+          pid: 12345,
+          parentPid: 1,
+        },
+        attachFsWatch: true,
+      });
+
+      expect(__testing.fsWatcherCount()).toBe(1);
+
+      appendFileSync(
+        transcriptPath,
+        `${JSON.stringify({ type: "assistant", timestamp: new Date().toISOString(), message: { content: [{ type: "text", text: "live fs event!" }] } })}\n`,
+      );
+
+      const deadline = Date.now() + 2_500;
+      while (received.length === 0 && Date.now() < deadline) {
+        await Bun.sleep(25);
+      }
+
+      expect(received.length).toBeGreaterThanOrEqual(1);
+      expect(received.some((event) => event.summary.includes("live fs event!"))).toBe(true);
+    } finally {
+      unsubscribe();
+      __testing.clearWatchers();
+    }
+
+    expect(__testing.fsWatcherCount()).toBe(0);
+  });
+
+  test("ingestLiveTailEvent publishes immediately and acpStreamEventToTailEvent translates lifecycle events", () => {
+    const received: TailEvent[] = [];
+    const unsubscribe = __testing.addPublicSubscriberWithoutLoop((event) => {
+      received.push(event);
+    });
+
+    try {
+      const toolEvent = acpStreamEventToTailEvent({
+        source: "antigravity",
+        sessionId: "ag-session-42",
+        cwd: "/tmp/demo-repo",
+        seq: 1,
+        ts: 1_700_000_000_000,
+        event: {
+          event: "block:start",
+          sessionId: "internal-1",
+          turnId: "turn-1",
+          block: {
+            id: "blk-1",
+            turnId: "turn-1",
+            status: "started",
+            index: 0,
+            type: "action",
+            action: {
+              kind: "command",
+              command: "bun test",
+              status: "running",
+              output: "",
+            },
+          },
+        },
+      });
+      expect(toolEvent).not.toBeNull();
+      expect(toolEvent?.kind).toBe("tool");
+      expect(toolEvent?.summary).toBe("Shell · bun test");
+
+      const deltaIgnored = acpStreamEventToTailEvent({
+        source: "antigravity",
+        sessionId: "ag-session-42",
+        cwd: "/tmp/demo-repo",
+        seq: 2,
+        event: {
+          event: "block:delta",
+          sessionId: "internal-1",
+          turnId: "turn-1",
+          blockId: "blk-2",
+          text: "token",
+        },
+      });
+      expect(deltaIgnored).toBeNull();
+
+      ingestLiveTailEvent(toolEvent!);
+      expect(received).toHaveLength(1);
+      expect(received[0]?.id).toBe("acp-live:antigravity:ag-session-42:1");
+      expect(received[0]?.project).toBe("demo-repo");
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  test("tailEventMatchesSessionRef normalizes route prefixes and serveTailSseStream filters by sessionId", async () => {
+    expect(tailEventMatchesSessionRef("abc-123", "session:claude:abc-123")).toBe(true);
+    expect(tailEventMatchesSessionRef("abc-123", "abc-123.jsonl")).toBe(true);
+    expect(tailEventMatchesSessionRef("abc-123", "other-999")).toBe(false);
+
+    const req = new EventEmitter() as unknown as RuntimeHttpRequestLike;
+    (req as { headers: Record<string, string> }).headers = {};
+
+    const chunks: string[] = [];
+    const resEmitter = new EventEmitter();
+    const res = Object.assign(resEmitter, {
+      destroyed: false,
+      writableEnded: false,
+      writeHead: () => res,
+      write: (chunk: string) => {
+        chunks.push(chunk);
+        return true;
+      },
+      end: () => {
+        res.writableEnded = true;
+      },
+    }) as unknown as RuntimeHttpResponseLike;
+
+    serveTailSseStream({
+      request: req,
+      response: res,
+      url: new URL("http://127.0.0.1:43110/v1/tail/stream?sessionId=session:claude:target-sess&kinds=tool"),
+    });
+
+    ingestLiveTailEvent({
+      id: "ev-wrong-sess",
+      ts: Date.now(),
+      source: "claude",
+      sessionId: "other-sess",
+      pid: 1,
+      parentPid: null,
+      project: "p",
+      cwd: "/tmp/p",
+      harness: "scout-managed",
+      kind: "tool",
+      summary: "ignored other session",
+    });
+    ingestLiveTailEvent({
+      id: "ev-wrong-kind",
+      ts: Date.now(),
+      source: "claude",
+      sessionId: "target-sess",
+      pid: 1,
+      parentPid: null,
+      project: "p",
+      cwd: "/tmp/p",
+      harness: "scout-managed",
+      kind: "system",
+      summary: "ignored system kind",
+    });
+    ingestLiveTailEvent({
+      id: "ev-match",
+      ts: Date.now(),
+      source: "claude",
+      sessionId: "target-sess",
+      pid: 1,
+      parentPid: null,
+      project: "p",
+      cwd: "/tmp/p",
+      harness: "scout-managed",
+      kind: "tool",
+      summary: "matched tool call",
+    });
+
+    await Bun.sleep(40);
+    (req as unknown as EventEmitter).emit("close");
+    await Bun.sleep(20);
+
+    const streamText = chunks.join("");
+    expect(streamText).toContain("event: ready");
+    expect(streamText).toContain("id: ev-match");
+    expect(streamText).toContain("matched tool call");
+    expect(streamText).not.toContain("ev-wrong-sess");
+    expect(streamText).not.toContain("ev-wrong-kind");
+    expect(nudgeTailWatcher("nonexistent-session")).toBe(false);
+  });
+
+  test("HarnessTopologyObserver triggers promptly via fs.watch when team files change", async () => {
+    const homeDir = makeTempDir("scout-topo-fswatch-");
+    const teamDir = join(homeDir, ".claude", "teams", "alpha");
+    mkdirSync(teamDir, { recursive: true });
+    writeFileSync(
+      join(teamDir, "config.json"),
+      JSON.stringify({
+        name: "alpha",
+        description: "Initial team",
+        members: [{ name: "lead", agentId: "lead@alpha", agentType: "team-lead" }],
+      }),
+    );
+
+    const observer = new HarnessTopologyObserver({
+      homeDir,
+      sources: ["claude"],
+      pollIntervalMs: 60_000,
+    });
+
+    const events: Array<{ kind: string; agents: number }> = [];
+    const unsubscribe = observer.subscribe((event) => {
+      events.push({
+        kind: event.kind,
+        agents: event.observation?.summary.agents ?? 0,
+      });
+    });
+
+    try {
+      const initialDeadline = Date.now() + 2_000;
+      while (events.length < 1 && Date.now() < initialDeadline) {
+        await Bun.sleep(25);
+      }
+      expect(events.length).toBeGreaterThanOrEqual(1);
+
+      writeFileSync(
+        join(teamDir, "config.json"),
+        JSON.stringify({
+          name: "alpha",
+          description: "Updated team",
+          members: [
+            { name: "lead", agentId: "lead@alpha", agentType: "team-lead" },
+            { name: "worker-1", agentId: "worker-1@alpha", agentType: "general-purpose" },
+          ],
+        }),
+      );
+
+      const updateDeadline = Date.now() + 3_000;
+      while (!events.some((event) => event.agents >= 2) && Date.now() < updateDeadline) {
+        await Bun.sleep(40);
+      }
+
+      expect(events.some((event) => event.agents >= 2)).toBe(true);
+    } finally {
+      unsubscribe();
+    }
+  });
+});
