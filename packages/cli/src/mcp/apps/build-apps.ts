@@ -2566,12 +2566,12 @@ svg.chev { width: 10px; height: 10px; }
 /* Calm Scout MCP Overview Launchpad */
 .cp-launchpad {
   width: 100%;
-  max-width: 720px;
+  max-width: 780px;
   margin: 0 auto;
-  padding: 36px 4px 44px;
+  padding: 32px 4px 44px;
   display: flex;
   flex-direction: column;
-  gap: 24px;
+  gap: 22px;
 }
 .cp-launch-head {
   display: flex;
@@ -2622,15 +2622,15 @@ svg.chev { width: 10px; height: 10px; }
 .cp-launch-search-wrap {
   position: relative;
   width: 100%;
-  max-width: 560px;
+  max-width: 540px;
   margin: 0 auto;
 }
 .cp-launch-search {
   display: flex;
   align-items: center;
   gap: 9px;
-  height: 42px;
-  padding: 0 13px;
+  height: 38px;
+  padding: 0 12px;
   border: 1px solid var(--sc-edge);
   border-radius: 8px;
   background: var(--sc-well);
@@ -2641,8 +2641,8 @@ svg.chev { width: 10px; height: 10px; }
   background: var(--sc-plane-raised);
 }
 .cp-launch-search-ico {
-  width: 15px;
-  height: 15px;
+  width: 14px;
+  height: 14px;
   color: var(--s-ink-3);
   flex-shrink: 0;
 }
@@ -2653,7 +2653,7 @@ svg.chev { width: 10px; height: 10px; }
   background: transparent;
   color: var(--s-ink-1);
   font-family: var(--s-sans);
-  font-size: 13px;
+  font-size: 12.5px;
   outline: none;
 }
 .cp-launch-search input::placeholder {
@@ -2680,21 +2680,38 @@ svg.chev { width: 10px; height: 10px; }
   background: var(--sc-well);
   border: 1px solid var(--sc-edge-soft);
   border-radius: 8px;
-  padding: 14px 15px;
+  padding: 14px 15px 13px;
+  min-height: 94px;
   text-align: left;
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
-  transition: background 110ms ease, border-color 110ms ease;
+  transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
 }
 .cp-shortcut:hover {
   background: var(--sc-plane-raised);
-  border-color: var(--sc-edge);
+  border-color: var(--sc-edge-strong);
+  opacity: 1;
 }
 .cp-shortcut-hot {
   border-color: var(--s-accent-line);
+  background: linear-gradient(180deg, var(--s-accent-wash) 0%, transparent 62%), var(--sc-well);
+}
+.cp-shortcut-hot:hover {
+  background: linear-gradient(180deg, var(--s-accent-wash) 0%, transparent 68%), var(--sc-plane-raised);
+  border-color: var(--s-accent);
+}
+.cp-shortcut-err {
+  border-color: color-mix(in srgb, var(--s-err) 45%, var(--sc-edge));
+  background: linear-gradient(180deg, var(--s-err-wash) 0%, transparent 62%), var(--sc-well);
+}
+.cp-shortcut-live {
+  border-color: color-mix(in srgb, var(--s-ok) 36%, var(--sc-edge));
+}
+.cp-shortcut-quiet {
+  opacity: 0.78;
 }
 .cp-shortcut-top {
   display: flex;
@@ -2705,6 +2722,14 @@ svg.chev { width: 10px; height: 10px; }
 .cp-shortcut .cp-rail-ico {
   width: 16px;
   height: 16px;
+  color: var(--s-ink-2);
+}
+.cp-shortcut:hover .cp-rail-ico,
+.cp-shortcut-live .cp-rail-ico {
+  color: var(--s-ink-1);
+}
+.cp-shortcut-hot .cp-rail-ico {
+  color: var(--s-accent);
 }
 .cp-shortcut-name {
   font-size: 13.5px;
@@ -2714,16 +2739,53 @@ svg.chev { width: 10px; height: 10px; }
 }
 .cp-shortcut-stat {
   margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-family: var(--s-mono);
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--s-ink-3);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.cp-shortcut-stat-hot { color: var(--s-accent); font-weight: 550; }
-.cp-shortcut-stat-live { color: var(--s-ok); font-weight: 550; }
-.cp-shortcut-desc {
+.cp-shortcut-stat-hot { color: var(--s-accent); font-weight: 560; }
+.cp-shortcut-stat-live { color: var(--s-ok); font-weight: 560; }
+.cp-shortcut-stat-err { color: var(--s-err); font-weight: 560; }
+.cp-shortcut-go {
+  color: var(--s-ink-3);
   font-size: 12px;
+  opacity: 0;
+  transform: translateX(-2px);
+  transition: opacity 110ms ease, transform 110ms ease;
+}
+.cp-shortcut:hover .cp-shortcut-go {
+  opacity: 0.9;
+  transform: translateX(0);
+}
+.cp-shortcut-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  margin-top: auto;
+}
+.cp-shortcut-primary {
+  font-size: 12.25px;
+  line-height: 1.38;
+  font-weight: 460;
+  color: var(--s-ink-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cp-shortcut-quiet .cp-shortcut-primary {
+  color: var(--s-ink-2);
+  font-weight: 420;
+}
+.cp-shortcut-secondary {
+  font-family: var(--s-mono);
+  font-size: 10.5px;
+  line-height: 1.35;
   color: var(--s-ink-3);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2870,9 +2932,13 @@ svg.chev { width: 10px; height: 10px; }
     grid-template-columns: minmax(0, 1fr) 420px;
   }
 }
-@media (max-width: 620px) {
+@media (max-width: 720px) {
   .cp-launchpad { padding: 18px 0 32px; gap: 18px; }
   .cp-shortcuts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 440px) {
+  .cp-shortcuts { grid-template-columns: minmax(0, 1fr); }
+  .cp-shortcut { min-height: 78px; }
 }
 @media (max-width: 520px) {
   .cp-ledger { padding: 6px 12px 28px; }

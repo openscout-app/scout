@@ -1407,11 +1407,16 @@ function render() {
   const canMessage = Boolean(caps?.message);
 
   const radarWorking = radarSessions.filter((s) => /work|run|active/.test(String(s.state || s.activity || s.status || ""))).length;
-  const roomsCount = Array.isArray(roomsData?.messages) ? roomsData.messages.length : 0;
+  const roomsInbox: Array<Record<string, any>> = Array.isArray(roomsData?.messages) ? roomsData.messages : [];
+  const roomsShared: Array<Record<string, any>> = Array.isArray(roomsData?.sharedMessages) ? roomsData.sharedMessages : [];
+  const roomsAll = roomsInbox.length > 0 ? roomsInbox : roomsShared;
+  const roomsCount = roomsAll.length;
   const decisions = decisionsData ?? [];
   const openDecisions = decisions.length;
   const dsk = desktopData?.driveStatus as Record<string, any> | undefined;
-  const desktopLeaseActive = Boolean(dsk?.active || dsk?.activeLease || (Array.isArray(dsk?.leases) && dsk.leases.some((l: any) => l?.active || l?.state === "active")));
+  const desktopLease = dsk?.active ?? dsk?.activeLease ?? (Array.isArray(dsk?.leases) ? dsk.leases.find((l: any) => l?.active || l?.state === "active") : null);
+  const desktopLeaseActive = Boolean(desktopLease);
+  const desktopWindows: Array<Record<string, any>> = Array.isArray(desktopData?.windows) ? desktopData.windows : [];
 
   const badgeFor = (tab: ControlPlaneTab): { count?: number; hot?: boolean; live?: boolean } => {
     if (tab === "decisions") return { count: openDecisions || undefined, hot: openDecisions > 0 };
@@ -1500,52 +1505,225 @@ function render() {
   type ShortcutDef = {
     tab: ControlPlaneTab;
     name: string;
-    desc: string;
     stat: string;
-    tone?: "hot" | "live";
+    primary: string;
+    secondary: string;
+    tone: "hot" | "live" | "err" | "normal" | "quiet";
   };
-  const shortcuts: ShortcutDef[] = [
-    {
-      tab: "flights",
-      name: "Flights",
-      desc: "Delegated agent runs & tails",
-      stat: liveCount > 0 ? `${liveCount} live` : `${scopedFlights.length} recent`,
-      tone: liveCount > 0 ? "live" : undefined,
-    },
-    {
-      tab: "decisions",
-      name: "Decisions",
-      desc: "Approvals & operator asks",
-      stat: openDecisions > 0 ? `${openDecisions} waiting` : "All clear",
-      tone: openDecisions > 0 ? "hot" : undefined,
-    },
-    {
-      tab: "radar",
-      name: "Radar",
-      desc: "Observed harness sessions & mesh",
-      stat: radarWorking > 0 ? `${radarWorking} active` : radarSessions.length > 0 ? `${radarSessions.length} seen` : "Quiet",
-      tone: radarWorking > 0 ? "live" : undefined,
-    },
-    {
-      tab: "artifacts",
-      name: "Previews",
-      desc: "Diagrams, captures & files",
-      stat: shows.length > 0 ? `${shows.length} saved` : "None yet",
-    },
-    {
-      tab: "rooms",
-      name: "Rooms",
-      desc: "Channels, inbox & broker feed",
-      stat: roomsCount > 0 ? `${roomsCount} msgs` : "Quiet",
-    },
-    {
-      tab: "desktop",
-      name: "Desktop",
-      desc: "Window stage & computer use",
-      stat: desktopLeaseActive ? "Active lease" : "Idle",
-      tone: desktopLeaseActive ? "live" : undefined,
-    },
-  ];
+
+  // Flights contextual preview
+  const latestFlight = liveFlights[0] ?? scopedFlights[0];
+  const latestFailed = scopedFlights.find((f) => stateTone(f.phase || f.state) === "err");
+  const flightsCard: ShortcutDef =
+    liveCount > 0 && liveFlights[0]
+      ? {
+          tab: "flights",
+          name: "Flights",
+          stat: `${liveCount} live`,
+          primary: flightHeadline(liveFlights[0]),
+          secondary: [
+            liveFlights[0].harness || shortAgentLabel(liveFlights[0].targetAgentId || liveFlights[0].id),
+            formatDurationMs(liveFlights[0].durationMs),
+            liveCount > 1 ? `+${liveCount - 1} more live` : liveFlights[0].host,
+          ]
+            .filter(Boolean)
+            .join(" · "),
+          tone: "live",
+        }
+      : failedCount > 0 && latestFailed && latestFailed === latestFlight
+        ? {
+            tab: "flights",
+            name: "Flights",
+            stat: `${failedCount} failed`,
+            primary: flightHeadline(latestFailed),
+            secondary: [
+              shortAgentLabel(latestFailed.targetAgentId || latestFailed.id),
+              relAge(latestFailed.completedAt ?? latestFailed.startedAt),
+              `${scopedFlights.length} recent`,
+            ]
+              .filter(Boolean)
+              .join(" · "),
+            tone: "err",
+          }
+        : latestFlight
+          ? {
+              tab: "flights",
+              name: "Flights",
+              stat: `${scopedFlights.length} recent`,
+              primary: flightHeadline(latestFlight),
+              secondary: [
+                latestFlight.harness || shortAgentLabel(latestFlight.targetAgentId || latestFlight.id),
+                stateLabel(latestFlight.phase || latestFlight.state),
+                relAge(latestFlight.completedAt ?? latestFlight.startedAt),
+              ]
+                .filter(Boolean)
+                .join(" · "),
+              tone: "normal",
+            }
+          : {
+              tab: "flights",
+              name: "Flights",
+              stat: "Quiet",
+              primary: "No recent flights",
+              secondary: "Broker idle",
+              tone: "quiet",
+            };
+
+  // Decisions contextual preview
+  const firstDecision = decisions[0];
+  const decisionsCard: ShortcutDef =
+    openDecisions > 0 && firstDecision
+      ? {
+          tab: "decisions",
+          name: "Decisions",
+          stat: `${openDecisions} waiting`,
+          primary: String(firstDecision.card?.title || firstDecision.title || firstDecision.question || "Needs your decision"),
+          secondary: [
+            openDecisions > 1 ? `+${openDecisions - 1} more waiting` : String(firstDecision.card?.kind || firstDecision.kind || "Needs input"),
+            relAge(firstDecision.createdAt ?? firstDecision.ts),
+          ]
+            .filter((s) => s && s !== "—")
+            .join(" · "),
+          tone: "hot",
+        }
+      : {
+          tab: "decisions",
+          name: "Decisions",
+          stat: decisionsLoading && !decisionsData ? "…" : "All clear",
+          primary: decisionsLoading && !decisionsData ? "Checking asks…" : "Nothing waiting on you",
+          secondary: "No pending approvals",
+          tone: "quiet",
+        };
+
+  // Radar contextual preview
+  const activeRadarSession =
+    radarSessions.find((s) => /work|run|active/.test(String(s.state || s.activity || s.status || ""))) ?? radarSessions[0];
+  const onlineHosts = machines
+    .filter((m) => m.reachable !== false && m.online !== false && !m.reason)
+    .map((m) => String(m.name || m.hostName || m.nodeId || ""))
+    .filter(Boolean);
+  const radarCard: ShortcutDef =
+    radarWorking > 0 && activeRadarSession
+      ? {
+          tab: "radar",
+          name: "Radar",
+          stat: `${radarWorking} working`,
+          primary: String(activeRadarSession.headline || activeRadarSession.goal || activeRadarSession.linkedAgentId || "Active session"),
+          secondary: [
+            String(activeRadarSession.machine || activeRadarSession.host || ""),
+            activeRadarSession.branch ? String(activeRadarSession.branch) : "",
+            `${radarSessions.length} seen`,
+          ]
+            .filter(Boolean)
+            .join(" · "),
+          tone: "live",
+        }
+      : activeRadarSession
+        ? {
+            tab: "radar",
+            name: "Radar",
+            stat: `${radarSessions.length} seen`,
+            primary: String(activeRadarSession.headline || activeRadarSession.goal || activeRadarSession.linkedAgentId || "Observed session"),
+            secondary: [
+              String(activeRadarSession.machine || activeRadarSession.host || ""),
+              relAge(activeRadarSession.updatedAt ?? activeRadarSession.lastActivityAt),
+            ]
+              .filter((s) => s && s !== "—")
+              .join(" · "),
+            tone: "normal",
+          }
+        : {
+            tab: "radar",
+            name: "Radar",
+            stat: radarLoading && !radarData ? "…" : "Quiet",
+            primary: radarLoading && !radarData ? "Scanning sessions…" : "No active sessions",
+            secondary: onlineHosts.length > 0 ? `${onlineHosts.slice(0, 3).join(", ")} online` : "Mesh quiet",
+            tone: "quiet",
+          };
+
+  // Previews contextual preview
+  const latestShow = shows[0];
+  const secondShow = shows[1];
+  const previewsCard: ShortcutDef = latestShow
+    ? (() => {
+        const m1 = displayShowMeta(latestShow);
+        const m2 = secondShow ? displayShowMeta(secondShow) : null;
+        const firstFile = latestShow.paths?.[0] ? basename(latestShow.paths[0]) : m1.shortId;
+        return {
+          tab: "artifacts",
+          name: "Previews",
+          stat: `${shows.length} saved`,
+          primary: m1.primary,
+          secondary: m2 ? `${relAge(latestShow.createdAt)} · + ${m2.primary}` : `${firstFile} · ${relAge(latestShow.createdAt)}`,
+          tone: "normal",
+        };
+      })()
+    : {
+        tab: "artifacts",
+        name: "Previews",
+        stat: "None",
+        primary: "No saved previews",
+        secondary: "Run scout show <file>",
+        tone: "quiet",
+      };
+
+  // Rooms contextual preview
+  const latestRoomMsg = roomsAll.length > 0 ? roomsAll[roomsAll.length - 1] : null;
+  const roomsCard: ShortcutDef = latestRoomMsg
+    ? (() => {
+        const sender = shortAgentLabel(String(latestRoomMsg.senderId || latestRoomMsg.author || latestRoomMsg.from || "agent"));
+        const body = String(latestRoomMsg.body || latestRoomMsg.text || latestRoomMsg.summary || "").replace(/\s+/g, " ").trim();
+        const ch = String(latestRoomMsg.channel || roomsData?.channel || "shared");
+        return {
+          tab: "rooms",
+          name: "Rooms",
+          stat: `${roomsCount} msg${roomsCount === 1 ? "" : "s"}`,
+          primary: body ? `${sender}: ${body}` : `Message from ${sender}`,
+          secondary: [`#${ch}`, relAge(latestRoomMsg.createdAt ?? latestRoomMsg.ts)].filter((s) => s && s !== "—").join(" · "),
+          tone: "normal",
+        };
+      })()
+    : {
+        tab: "rooms",
+        name: "Rooms",
+        stat: roomsLoading && !roomsData ? "…" : "Quiet",
+        primary: roomsLoading && !roomsData ? "Loading rooms…" : "No recent messages",
+        secondary: "Inbox & #shared quiet",
+        tone: "quiet",
+      };
+
+  // Desktop contextual preview
+  const uniqueApps = Array.from(
+    new Set(desktopWindows.map((w) => String(w.app || "")).filter(Boolean)),
+  ).slice(0, 3);
+  const desktopCard: ShortcutDef = desktopLeaseActive
+    ? {
+        tab: "desktop",
+        name: "Desktop",
+        stat: "Active lease",
+        primary: String(desktopLease?.task || desktopLease?.leaseId || "Scout Computer driving"),
+        secondary: desktopWindows.length > 0 ? `${desktopWindows.length} visible windows` : "Lease active",
+        tone: "live",
+      }
+    : desktopWindows.length > 0
+      ? {
+          tab: "desktop",
+          name: "Desktop",
+          stat: `${desktopWindows.length} win`,
+          primary: uniqueApps.length > 0 ? uniqueApps.join(", ") : `${desktopWindows.length} visible windows`,
+          secondary: desktopData?.status?.available ? "Scout Computer ready · idle" : "Window stage idle",
+          tone: "quiet",
+        }
+      : {
+          tab: "desktop",
+          name: "Desktop",
+          stat: desktopLoading && !desktopData ? "…" : "Idle",
+          primary: desktopLoading && !desktopData ? "Checking desktop…" : "No active drive lease",
+          secondary: desktopData?.status?.available ? "Scout Computer reachable" : "Window stage idle",
+          tone: "quiet",
+        };
+
+  const shortcuts: ShortcutDef[] = [flightsCard, decisionsCard, radarCard, previewsCard, roomsCard, desktopCard];
 
   type InterestItem = {
     dotTone: string;
@@ -1766,21 +1944,51 @@ function render() {
                         <div class="cp-launch-results" id="cp-launch-results"${launchQuery.trim() ? "" : " hidden"}>${launchQuery.trim() ? renderLaunchResultsHtml(launchMatches) : ""}</div>
                       </div>
 
-                      <section aria-label="Shortcuts">
+                      <section aria-label="Destinations">
                         <div class="cp-shortcuts">
                           ${shortcuts
-                            .map(
-                              (sc) => `
-                                <button class="cp-shortcut${sc.tone === "hot" ? " cp-shortcut-hot" : ""}" data-jump-tab="${sc.tab}" type="button">
+                            .map((sc) => {
+                              const toneClass =
+                                sc.tone === "hot"
+                                  ? " cp-shortcut-hot"
+                                  : sc.tone === "live"
+                                    ? " cp-shortcut-live"
+                                    : sc.tone === "err"
+                                      ? " cp-shortcut-err"
+                                      : sc.tone === "quiet"
+                                        ? " cp-shortcut-quiet"
+                                        : "";
+                              const statClass =
+                                sc.tone === "hot"
+                                  ? " cp-shortcut-stat-hot"
+                                  : sc.tone === "live"
+                                    ? " cp-shortcut-stat-live"
+                                    : sc.tone === "err"
+                                      ? " cp-shortcut-stat-err"
+                                      : "";
+                              const statDot =
+                                sc.tone === "live"
+                                  ? dot("ok", true)
+                                  : sc.tone === "hot"
+                                    ? dot("warn")
+                                    : sc.tone === "err"
+                                      ? dot("err")
+                                      : "";
+                              return `
+                                <button class="cp-shortcut${toneClass}" data-jump-tab="${sc.tab}" type="button">
                                   <span class="cp-shortcut-top">
                                     ${navIconFor(sc.tab)}
                                     <span class="cp-shortcut-name">${escapeHtml(sc.name)}</span>
-                                    <span class="cp-shortcut-stat${sc.tone === "hot" ? " cp-shortcut-stat-hot" : sc.tone === "live" ? " cp-shortcut-stat-live" : ""}">${escapeHtml(sc.stat)}</span>
+                                    <span class="cp-shortcut-stat${statClass}">${statDot}${escapeHtml(sc.stat)}</span>
+                                    <span class="cp-shortcut-go" aria-hidden="true">→</span>
                                   </span>
-                                  <span class="cp-shortcut-desc">${escapeHtml(sc.desc)}</span>
+                                  <span class="cp-shortcut-body">
+                                    <span class="cp-shortcut-primary" title="${escapeHtml(sc.primary)}">${inlineCode(sc.primary)}</span>
+                                    <span class="cp-shortcut-secondary" title="${escapeHtml(sc.secondary)}">${escapeHtml(sc.secondary)}</span>
+                                  </span>
                                 </button>
-                              `,
-                            )
+                              `;
+                            })
                             .join("")}
                         </div>
                       </section>
