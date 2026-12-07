@@ -211,6 +211,12 @@ describe("guide command answers", () => {
     expect(out).toContain("age unknown");
     expect(out).toContain("Live state incomplete");
     expect(await commandText("now", { deps: { radar: async () => ({ ...base, availability: "not_scanned", totalMatched: 0, sessions: [] }) } })).toContain("unknown");
+    const sourced = await commandText("now", { deps: { radar: async () => ({ ...base, availability: "partial", totalMatched: 0, sessions: [],
+      sources: [{ harness: "claude", availability: "available", processes: "available" }, { harness: "codex", availability: "unknown", processes: "available" },
+        { harness: "kimi", availability: "unavailable", processes: "available" }] }) } });
+    expect(sourced).toContain("Nothing recent from codex.");
+    expect(sourced).toContain("Could not read kimi");
+    expect(sourced).not.toContain("Live state incomplete");
   });
 
   test("/waiting keeps decisions and reviews separate and preserves a partial read", async () => {

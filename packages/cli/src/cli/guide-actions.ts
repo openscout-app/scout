@@ -148,9 +148,17 @@ export async function guideNow(io: GuideIO): Promise<Line[]> {
   }
   out.push(...more(radar.totalMatched - Math.min(radar.sessions.length, MAX_ROWS)));
   if (radar.availability === "partial") {
-    const missing = describePartialRadarSources(radar);
-    out.push(line("Live state incomplete.", "signal"));
-    if (missing.length) out.push(...preview("Not seen: " + missing.join(", "), "ash"));
+    // A source the runtime scanned that turned up no recent transcript is "unknown": quiet, not broken.
+    const sources = radar.sources ?? [];
+    const quiet = sources.filter(source => source.availability === "unknown" && source.processes === "available").map(source => source.harness);
+    const unread = sources.filter(source => source.availability !== "available" && !quiet.includes(source.harness)).map(source => source.harness);
+    if (unread.length) out.push(...preview(`Could not read ${unread.join(", ")}; their sessions may be missing.`, "signal"));
+    if (quiet.length) out.push(...preview(`Nothing recent from ${quiet.join(", ")}.`, "ash"));
+    if (!sources.length) {
+      const missing = describePartialRadarSources(radar);
+      out.push(line("Live state incomplete.", "signal"));
+      if (missing.length) out.push(...preview("Not seen: " + missing.join(", "), "ash"));
+    }
   }
   return out;
 }

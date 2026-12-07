@@ -1,8 +1,6 @@
 import { fstatSync } from "node:fs";
 
 import type { ProviderQuotaRead } from "@openscout/protocol";
-import { requestScoutBrokerJson } from "@openscout/runtime/client";
-import { resolveBrokerControlUrl } from "@openscout/runtime/config";
 import {
   ONE_SHOT_DEFAULT_MODELS,
   ONE_SHOT_HARNESSES,
@@ -14,6 +12,7 @@ import {
 } from "@openscout/runtime/harnesses";
 
 import type { ScoutCommandContext } from "../context.ts";
+import { readProviderUsage } from "./providers.ts";
 import { ScoutCliError } from "../errors.ts";
 
 export type PromptCommandOptions = {
@@ -165,17 +164,15 @@ export function harnessOrderFromQuotas(read: ProviderQuotaRead): OneShotHarness[
 }
 
 export async function readHarnessOrder(context: ScoutCommandContext): Promise<OneShotHarness[]> {
-  try {
-    const read = await requestScoutBrokerJson<ProviderQuotaRead>(
-      context.env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl(),
-      "/v1/provider-quotas?limit=200",
-      { socketPath: context.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || undefined, signal: AbortSignal.timeout(1_500) },
-    );
-    return harnessOrderFromQuotas(read);
-  } catch {
-    // No runtime is fine: Claude first, then Codex.
-    return [];
-  }
+  // The same quota the Scout app shows; the runtime's read when the app is not answering.
+  const read = readProviderUsage(context).then(report => harnessOrderFromQuotas({
+    schema: "scout.provider-quotas/v1", generatedAt: report.generatedAt, availability: report.availability === "unknown" ? "unknown" : "available",
+    refresh: report.refresh, coverage: report.coverage,
+    windows: report.providers.flatMap(pool => pool.windows.filter(window => !window.freshness.stale).map(window => window.facts)),
+  }));
+  // Startup does not wait on a slow read: Claude first, then Codex.
+  const late = new Promise<OneShotHarness[]>(resolve => setTimeout(() => resolve([]), 2_000).unref?.());
+  return Promise.race([read, late]).catch(() => []);
 }
 
 export async function runPromptCommand(
