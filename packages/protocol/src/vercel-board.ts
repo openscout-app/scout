@@ -4,7 +4,7 @@
  * docs/vercel-board.md for the plan these types serve.
  */
 
-import { validateVercelBoardDispatchConfig, type VercelBoardClaimStatus, type VercelBoardDispatchConfig } from "./vercel-board-dispatch.js";
+import { validateVercelBoardDispatchConfig, type VercelBoardClaimStatus, type VercelBoardDispatchConfig, type VercelBoardLeadStatus } from "./vercel-board-dispatch.js";
 import type { ResolvedActorIdentity } from "./actor-attribution.js";
 import { parseScoutSessionAddress, parseScoutSessionHostAddress, type ScoutSessionHandle } from "./session-handle.js";
 
@@ -558,6 +558,29 @@ export interface VercelBoardPlanResponse {
   swarm: boolean;
   lead?: string;
   lineage?: VercelBoardPlanLineage;
+}
+
+/**
+ * Attach, migrate, or clear the lead and factual lineage on a plan.
+ * The lead can be a dedicated orchestrator session (`sess.<token>@<host>`),
+ * a Scout agent ID, or a player-coach worker already executing tasks on the board.
+ */
+export interface VercelBoardLeadSetRequest {
+  connectionId: string;
+  planId: string;
+  /** Required only when attaching to a plan that is not yet tracked locally. */
+  channel?: string;
+  /** New lead (Scout agent ID or `sess.<token>@<host>`). Pass `null` to clear. Omit to leave unchanged. */
+  lead?: string | null;
+  /** Factual provenance fields to record or merge onto the plan. */
+  lineage?: VercelBoardPlanLineage;
+  /** Whose Board authority the caller is acting under. Must be the operator. */
+  actorId: string;
+}
+
+export interface VercelBoardLeadSetResponse {
+  connectionId: string;
+  plan: VercelBoardLeadStatus;
 }
 
 /** The operator starts each claim in v1. */

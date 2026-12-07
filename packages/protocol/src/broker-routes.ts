@@ -82,6 +82,7 @@ export const scoutBrokerPaths = {
     vercelBoardStatus: "/v1/integrations/vercel-board/status",
     vercelBoardClaim: "/v1/integrations/vercel-board/claim",
     vercelBoardPlan: "/v1/integrations/vercel-board/plan",
+    vercelBoardLead: "/v1/integrations/vercel-board/lead",
     vercelBoardPromote: "/v1/integrations/vercel-board/promote",
     vercelBoardMessages: "/v1/integrations/vercel-board/messages",
     vercelBoardBoards: "/v1/integrations/vercel-board/boards",

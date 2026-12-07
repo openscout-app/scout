@@ -214,6 +214,58 @@ export class VercelBoardStore {
       .run(row.connectionId, row.planId, row.channel, row.lead, lineageJson, row.cursor, at);
   }
 
+  /** One plan this connection follows, or null if not yet tracked. */
+  plan(connectionId: string, planId: string): VercelBoardLeadRow | null {
+    const row = this.database.query<{ plan_id: string; channel: string; lead: string | null; lineage_json?: string | null; cursor: number; done: number; last_notice_at: number | null; last_error: string | null; created_at: number }>(
+      "SELECT * FROM vercel_board_leads WHERE connection_id = ?1 AND plan_id = ?2").get(connectionId, planId);
+    if (!row) return null;
+    return {
+      planId: row.plan_id,
+      channel: row.channel,
+      lead: row.lead,
+      lineage: parseLineageJson(row.lineage_json),
+      cursor: row.cursor,
+      done: row.done === 1,
+      lastNoticeAt: row.last_notice_at,
+      lastError: row.last_error,
+      createdAt: row.created_at,
+    };
+  }
+
+  /** Attach, migrate, or clear a plan's lead and/or merge factual lineage fields. */
+  setPlanLead(input: {
+    connectionId: string;
+    planId: string;
+    channel?: string;
+    lead?: string | null;
+    lineage?: VercelBoardPlanLineage;
+    initialCursor?: number;
+  }): VercelBoardLeadRow {
+    const existing = this.plan(input.connectionId, input.planId);
+    const at = this.now();
+    if (!existing) {
+      const channel = input.channel!;
+      const lead = input.lead ?? null;
+      const lineageJson = input.lineage ? JSON.stringify(input.lineage) : null;
+      const cursor = input.initialCursor ?? 0;
+      this.database.query(`INSERT INTO vercel_board_leads (connection_id, plan_id, channel, lead, lineage_json, cursor, done, created_at, updated_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7)`)
+        .run(input.connectionId, input.planId, channel, lead, lineageJson, cursor, at);
+      return this.plan(input.connectionId, input.planId)!;
+    }
+    const nextLead = input.lead !== undefined ? input.lead : existing.lead;
+    const mergedLineage = input.lineage
+      ? { ...(existing.lineage ?? {}), ...input.lineage }
+      : existing.lineage;
+    const lineageJson = mergedLineage ? JSON.stringify(mergedLineage) : null;
+    const clearError = input.lead !== undefined && input.lead !== existing.lead;
+    this.database.query(`UPDATE vercel_board_leads
+      SET lead = ?3, lineage_json = ?4, last_error = ?5, updated_at = ?6
+      WHERE connection_id = ?1 AND plan_id = ?2`)
+      .run(input.connectionId, input.planId, nextLead, lineageJson, clearError ? null : existing.lastError, at);
+    return this.plan(input.connectionId, input.planId)!;
+  }
+
   /** The plans a connection follows, newest first. */
   plans(connectionId: string): VercelBoardLeadRow[] {
     return this.database.query<{ plan_id: string; channel: string; lead: string | null; lineage_json?: string | null; cursor: number; done: number; last_notice_at: number | null; last_error: string | null; created_at: number }>(

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { formatVercelBoardPlanLineage, normalizeVercelBoardPlanLineage, scoutBrokerPaths, type VercelBoardChannelDispatchConfig, type VercelBoardClaimStatus, type VercelBoardDispatchConfig, type VercelBoardDispatchDecision, type VercelBoardDispatcherStatus, type VercelBoardDispatchRunResponse, type VercelBoardClaimResponse, type VercelBoardConnectResponse, type VercelBoardConnectionStatus, type VercelBoardCredentialReference, type VercelBoardFollowResponse, type VercelBoardHandoff, type VercelBoardHandoffsResponse, type VercelBoardMessagesResponse, type VercelBoardPlanLineage, type VercelBoardPlanRequest, type VercelBoardPlanResponse, type VercelBoardPlanTask, type VercelBoardPromoteResponse, type VercelBoardRoleResponse } from "@openscout/protocol";
+import { formatVercelBoardPlanLineage, normalizeVercelBoardPlanLineage, scoutBrokerPaths, type VercelBoardChannelDispatchConfig, type VercelBoardClaimStatus, type VercelBoardDispatchConfig, type VercelBoardDispatchDecision, type VercelBoardDispatcherStatus, type VercelBoardDispatchRunResponse, type VercelBoardClaimResponse, type VercelBoardConnectResponse, type VercelBoardConnectionStatus, type VercelBoardCredentialReference, type VercelBoardFollowResponse, type VercelBoardHandoff, type VercelBoardHandoffsResponse, type VercelBoardLeadSetRequest, type VercelBoardLeadSetResponse, type VercelBoardMessagesResponse, type VercelBoardPlanLineage, type VercelBoardPlanRequest, type VercelBoardPlanResponse, type VercelBoardPlanTask, type VercelBoardPromoteResponse, type VercelBoardRoleResponse } from "@openscout/protocol";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { claimedSessionId } from "../../lib/core/broker/sender.ts";
@@ -19,6 +19,7 @@ export const VERCEL_BOARD_HELP = [
   "scout integration claim vercel-board --connection <id> --task <board task id> --agent <scout agent id> [--confirm-owner]",
   "scout integration promote vercel-board --connection <id> --task <board task id>",
   "scout integration plan vercel-board --connection <id> --channel <channel> --file <plan.json> [--planning-task <id>] [--request-id <key>] [--lead <agent-or-session>] [--origin-session <sess>] [--post]",
+  "scout integration lead vercel-board --connection <id> --plan <planId> [--channel <channel>] [--lead <agent-or-session> | --clear] [--origin-session <sess>] [--parent-plan <id>]",
   "scout integration role vercel-board --connection <id> --role builder|reviewer [--agent <scout agent id>] [--remove]",
   "scout integration messages vercel-board --connection <id> --channel <channel> [--limit 100]",
   "scout integration handoffs vercel-board --connection <id> [--task <board task id>] [--limit 200]",
@@ -77,7 +78,7 @@ export const VERCEL_BOARD_HELP = [
 
 type Parsed = {
   method: "GET" | "POST"; path: string; body?: Record<string, unknown>;
-  kind: "connect" | "follow" | "status" | "claim" | "promote" | "plan" | "role" | "messages" | "handoffs" | "dispatcher" | "dispatcher-explain" | "dispatcher-run" | "dispatcher-set";
+  kind: "connect" | "follow" | "status" | "claim" | "promote" | "plan" | "lead" | "role" | "messages" | "handoffs" | "dispatcher" | "dispatcher-explain" | "dispatcher-run" | "dispatcher-set";
   post?: boolean;
   /** dispatcher-set: the change to make to the saved settings, read first. */
   change?: (current: VercelBoardDispatchConfig) => VercelBoardDispatchConfig;
@@ -92,6 +93,7 @@ const VALUE_FLAGS: Record<string, string[]> = {
   claim: ["--connection", "--task", "--agent"],
   promote: ["--connection", "--task"],
   plan: ["--connection", "--channel", "--file", "--planning-task", "--request-id", "--lead", "--origin-session"],
+  lead: ["--connection", "--plan", "--channel", "--lead", "--origin-session", "--parent-plan"],
   role: ["--connection", "--role", "--agent"],
   messages: ["--connection", "--channel", "--limit"],
   handoffs: ["--connection", "--task", "--limit"],
@@ -104,6 +106,7 @@ const BOOLEAN_FLAGS: Record<string, string[]> = {
   claim: ["--confirm-owner"],
   promote: [],
   plan: ["--post"],
+  lead: ["--clear"],
   role: ["--remove"],
   messages: [],
   handoffs: [],
@@ -179,7 +182,7 @@ export function parseVercelBoardPlanFile(text: string): { tasks: VercelBoardPlan
 
 export function parseVercelBoardCommand(args: string[], env: NodeJS.ProcessEnv = process.env, readFile: (path: string) => string = path => readFileSync(path, "utf8")): Parsed {
   const [command, ...rest] = args;
-  if (!command || !(command in VALUE_FLAGS)) throw new ScoutCliError("Use scout integration connect, status, claim, promote, plan, role, messages, handoffs or dispatcher vercel-board. See scout integration vercel-board --help.");
+  if (!command || !(command in VALUE_FLAGS)) throw new ScoutCliError("Use scout integration connect, status, claim, promote, plan, lead, role, messages, handoffs or dispatcher vercel-board. See scout integration vercel-board --help.");
   const flags: Record<string, string> = {};
   const switches = new Set<string>();
   for (let i = 0; i < rest.length; i++) {
@@ -256,6 +259,27 @@ export function parseVercelBoardCommand(args: string[], env: NodeJS.ProcessEnv =
       ...(lineage ? { lineage } : {}),
     } satisfies VercelBoardPlanRequest;
     return { kind: "plan", method: "POST", path: scoutBrokerPaths.v1.vercelBoardPlan, body, post: switches.has("--post") };
+  }
+  if (command === "lead") {
+    for (const flag of ["--connection", "--plan"]) if (!flags[flag]) throw new ScoutCliError(`scout integration lead vercel-board requires ${flag}.`);
+    if (flags["--lead"] && switches.has("--clear")) throw new ScoutCliError("Use --lead or --clear, not both.");
+    const { lineage, error: lineageError } = normalizeVercelBoardPlanLineage({
+      ...(flags["--origin-session"] ? { originSession: flags["--origin-session"] } : {}),
+      ...(flags["--parent-plan"] ? { parentPlanId: flags["--parent-plan"] } : {}),
+    });
+    if (lineageError) throw new ScoutCliError(lineageError);
+    if (!flags["--lead"] && !switches.has("--clear") && !lineage) {
+      throw new ScoutCliError("scout integration lead vercel-board requires --lead, --clear, --origin-session, or --parent-plan.");
+    }
+    const body = {
+      connectionId: flags["--connection"]!,
+      planId: flags["--plan"]!,
+      actorId: "operator",
+      ...(flags["--channel"] ? { channel: flags["--channel"] } : {}),
+      ...(switches.has("--clear") ? { lead: null } : flags["--lead"] ? { lead: flags["--lead"] } : {}),
+      ...(lineage ? { lineage } : {}),
+    } satisfies VercelBoardLeadSetRequest;
+    return { kind: "lead", method: "POST", path: scoutBrokerPaths.v1.vercelBoardLead, body };
   }
   if (command === "role") {
     for (const flag of ["--connection", "--role"]) if (!flags[flag]) throw new ScoutCliError(`scout integration role vercel-board requires ${flag}.`);
@@ -541,6 +565,14 @@ export async function runVercelBoardCommand(context: ScoutCommandContext, args: 
       `Posted ${planned.tasks.length} task${planned.tasks.length === 1 ? "" : "s"} to ${planned.channel} on ${planned.connectionId}. Room: ${planned.conversationId}`,
       ...planned.tasks.map(task => `  ${task.taskId}${task.key ? ` (${task.key})` : ""}: ${task.state}`),
     ].join("\n"));
+    return;
+  }
+  if (request.kind === "lead") {
+    const updated = payload as VercelBoardLeadSetResponse;
+    const { plan } = updated;
+    context.output.writeValue(payload, () =>
+      `Plan ${plan.planId} in ${plan.channel} on ${updated.connectionId}: lead ${plan.lead ?? "none"}${plan.lineage ? `; lineage ${formatVercelBoardPlanLineage(plan.lineage)}` : ""}.`,
+    );
     return;
   }
   if (request.kind === "role") {

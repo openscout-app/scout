@@ -62,6 +62,10 @@ export class VercelBoardLead {
     return this.deps.store.plans(this.deps.connectionId).map(row => this.statusOf(row));
   }
 
+  statusFor(row: VercelBoardLeadRow): VercelBoardLeadStatus {
+    return this.statusOf(row);
+  }
+
   private statusOf(row: VercelBoardLeadRow): VercelBoardLeadStatus {
     return {
       planId: row.planId, channel: row.channel, lead: row.lead,

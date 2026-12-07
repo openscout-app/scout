@@ -1696,3 +1696,108 @@ test("a session-addressed lead routes to session_id and carries factual plan lin
     tasks: [{ text: "Reject invalid lineage" }],
   })).rejects.toMatchObject({ status: 400, code: "invalid_request" });
 });
+
+test("a declared worker can act as a player-coach lead while executing its own board tasks", async () => {
+  const h = await swarmHarness();
+  const lineage = {
+    originSession: "sess.1111222233334444@origin-host",
+    originHost: "origin-host",
+    operator: "op-1",
+  };
+  // agent-review is declared as reviewer on the board AND leads the plan.
+  const plan = await h.service.plan({
+    connectionId: "c1",
+    channel: "work",
+    planningTaskId: "work-plan-player-coach",
+    requestId: "req-player-coach-1",
+    actorId: "operator",
+    lead: "agent-review",
+    lineage,
+    tasks: [
+      { key: "build", text: "Build feature", for: "builder" },
+      { key: "review", text: "Review feature", for: "reviewer", needs: [{ key: "build" }] },
+    ],
+  });
+  const [build, review] = plan.tasks.map(task => task.taskId) as [string, string];
+  await h.service.pump("c1");
+  expect(h.board.task(build)!.claim!.actor).toBe(h.builder);
+
+  // Builder finishes: agent-review both claims the review task AND receives the lead update with lineage.
+  h.flights.set(h.flightOf("agent-build"), done("Built cleanly."));
+  await h.service.pump("c1");
+  await h.service.pump("c1");
+  expect(h.board.task(review)!.claim!.actor).toBe(h.reviewer);
+  expect(h.leadUpdates().map(update => (update.target as { agentId: string }).agentId)).toEqual(["agent-review"]);
+  expect(h.leadUpdates()[0]!.body).toContain("Lineage: originSession=sess.1111222233334444@origin-host");
+
+  // Player-coach finishes its own review task and gets the final plan-ended lead notice.
+  h.flights.set(h.flightOf("agent-review"), done("Reviewed and verified."));
+  await h.service.pump("c1");
+  await h.service.pump("c1");
+  expect(h.board.task(review)!.state).toBe("completed");
+  expect(h.leadUpdates()).toHaveLength(2);
+  expect(h.leadUpdates()[1]!.body).toContain("Every task in the plan has ended.");
+});
+
+test("setLead attaches, migrates, or clears a plan's lead and merges factual lineage mid-flight", async () => {
+  const h = await swarmHarness();
+  const plan = await h.service.plan({
+    connectionId: "c1",
+    channel: "work",
+    planningTaskId: "work-plan-migrate",
+    requestId: "req-migrate-1",
+    actorId: "operator",
+    lineage: { originHost: "origin-host" },
+    tasks: [{ key: "build", text: "Build without initial lead", for: "builder" }],
+  });
+  expect(plan.lead).toBeUndefined();
+
+  // Operator attaches a session-addressed lead and merges originSession mid-flight.
+  const rebound = await h.service.setLead({
+    connectionId: "c1",
+    planId: "work-plan-migrate",
+    lead: "sess.9999888877776666@remote-host",
+    lineage: { originSession: "sess.1111222233334444@origin-host", parentPlanId: "env-parent" },
+    actorId: "operator",
+  });
+  expect(rebound.plan).toMatchObject({
+    planId: "work-plan-migrate",
+    lead: "sess.9999888877776666@remote-host",
+    lineage: {
+      originHost: "origin-host",
+      originSession: "sess.1111222233334444@origin-host",
+      parentPlanId: "env-parent",
+    },
+  });
+
+  await h.service.pump("c1");
+  h.flights.set(h.flightOf("agent-build"), done("Shipped."));
+  await h.service.pump("c1");
+  await h.service.pump("c1");
+
+  const updates = h.leadUpdates();
+  expect(updates).toHaveLength(1);
+  expect(updates[0]!.target).toEqual({
+    kind: "session_id",
+    sessionId: "sess.9999888877776666",
+    host: "remote-host",
+  });
+  expect(updates[0]!.body).toContain("originSession=sess.1111222233334444@origin-host");
+  expect(updates[0]!.body).toContain("originHost=origin-host");
+
+  // Non-operator cannot change lead; operator can clear it.
+  await expect(h.service.setLead({
+    connectionId: "c1",
+    planId: "work-plan-migrate",
+    lead: "agent-build",
+    actorId: "agent-build",
+  })).rejects.toMatchObject({ status: 403, code: "operator_required" });
+
+  const cleared = await h.service.setLead({
+    connectionId: "c1",
+    planId: "work-plan-migrate",
+    lead: null,
+    actorId: "operator",
+  });
+  expect(cleared.plan.lead).toBeNull();
+});

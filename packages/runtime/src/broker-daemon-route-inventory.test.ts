@@ -293,6 +293,7 @@ const expectedRouteInventory = [
   "POST /v1/integrations/vercel-board/dispatcher",
   "POST /v1/integrations/vercel-board/dispatcher/run",
   "POST /v1/integrations/vercel-board/follow",
+  "POST /v1/integrations/vercel-board/lead",
   "POST /v1/integrations/vercel-board/plan",
   "POST /v1/integrations/vercel-board/promote",
   "POST /v1/integrations/vercel-board/roles",
