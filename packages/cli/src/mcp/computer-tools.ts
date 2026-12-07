@@ -97,7 +97,7 @@ export function registerComputerTools(
     "scua_drive_release",
     {
       title: "Scout Computer · Release Drive Lease",
-      description: "Give control back to the operator and record a terminal outcome on a lease this session began.",
+      description: "Give control back to the operator and record a terminal outcome on a lease this session began with scua_drive_begin. Do not call this for internal browser supervision leases returned by scua_browser_open; scua_browser_close releases those automatically.",
       inputSchema: inputs({
         leaseId: z.string().min(1),
         outcome: z.enum(["done", "failed", "cancelled"]).optional(),

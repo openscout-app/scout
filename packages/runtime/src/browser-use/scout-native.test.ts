@@ -462,4 +462,94 @@ describe("scout-native browser profile process", () => {
       cleanup();
     }
   });
+
+  test("auto-creates missing parent directories on screenshot, retries click/fill hydration, and makes close idempotent", async () => {
+    const { dir, cleanup } = makeSupportDir();
+    try {
+      let cdpRunning = false;
+      let clickAttempts = 0;
+      let fillAttempts = 0;
+      const adapter = createScoutNativeBrowserAdapter({
+        supportDir: dir,
+        cdpPort: 9397,
+        chromeBin: process.execPath,
+        interactionRetryMs: 250,
+        interactionRetryPollMs: 10,
+        connectCdp: async () => ({
+          async call(method) {
+            if (method === "Page.captureScreenshot") {
+              return { data: Buffer.from("fake-png").toString("base64") } as never;
+            }
+            if (method === "Page.navigate") {
+              throw new Error("CDP Page.navigate timed out");
+            }
+            return {} as never;
+          },
+          async evaluate(expr) {
+            if (expr.includes("readyState")) {
+              return { readyState: "interactive", url: "http://127.0.0.1:43128/hub", title: "Hub" } as never;
+            }
+            if (expr.includes("Element not found:")) {
+              clickAttempts += 1;
+              if (clickAttempts < 2) {
+                return { ok: false, error: "Element not found: Save", candidates: [{ tagName: "button", label: "Save", selector: "button" }] } as never;
+              }
+              return { ok: true, url: "http://127.0.0.1:43128/hub", title: "Hub", tagName: "button", text: "Save" } as never;
+            }
+            if (expr.includes("Editable element not found:")) {
+              fillAttempts += 1;
+              if (fillAttempts < 2) {
+                return { ok: false, error: "Editable element not found: #note" } as never;
+              }
+              return { ok: true, url: "http://127.0.0.1:43128/hub", title: "Hub", tagName: "textarea" } as never;
+            }
+            return { url: "http://127.0.0.1:43128/hub", title: "Hub" } as never;
+          },
+          close() {},
+        }),
+        launchChrome: async () => { cdpRunning = true; },
+        fetchImpl: (async (input: string | URL | Request) => {
+          const url = String(input);
+          if (!cdpRunning) return new Response("down", { status: 503 });
+          if (url === "http://127.0.0.1:9397/json/version") {
+            return Response.json({ webSocketDebuggerUrl: "ws://127.0.0.1:9397/devtools/browser/1" });
+          }
+          if (url === "http://127.0.0.1:9397/json/list") {
+            return Response.json([
+              { id: "tab-1", type: "page", title: "Hub", url: "http://127.0.0.1:43128/old", webSocketDebuggerUrl: "ws://127.0.0.1:9397/devtools/page/tab-1" },
+            ]);
+          }
+          return new Response("not found", { status: 404 });
+        }) as typeof fetch,
+      });
+
+      // Idempotent close when Chrome is not running yet.
+      const closedEarly = await adapter.execute({ action: "close", scope: "tab" });
+      expect(closedEarly.ok).toBe(true);
+      expect((closedEarly.data as { alreadyClosed?: boolean }).alreadyClosed).toBe(true);
+
+      // Navigate timeout recovers when the page actually reached interactive state.
+      cdpRunning = true;
+      const opened = await adapter.execute({ action: "open", mode: "managed", url: "http://127.0.0.1:43128/hub" });
+      expect(opened.ok).toBe(true);
+      expect(opened.url).toBe("http://127.0.0.1:43128/hub");
+
+      // Screenshot creates nested parent directories automatically.
+      const nestedPng = join(dir, "nested", "shots", "hub.png");
+      const shot = await adapter.execute({ action: "screenshot", outputPath: nestedPng });
+      expect(shot.ok).toBe(true);
+      expect(shot.artifactPath).toBe(nestedPng);
+
+      // Click and fill retry through brief SPA hydration lag.
+      const clicked = await adapter.execute({ action: "click", label: "Save" });
+      expect(clicked.ok).toBe(true);
+      expect(clickAttempts).toBe(2);
+
+      const filled = await adapter.execute({ action: "fill", selector: "#note", text: "hello" });
+      expect(filled.ok).toBe(true);
+      expect(fillAttempts).toBe(2);
+    } finally {
+      cleanup();
+    }
+  });
 });

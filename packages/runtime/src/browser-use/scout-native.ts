@@ -9,7 +9,7 @@ import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, readlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import type {
   BrowserActionRequest,
@@ -53,6 +53,10 @@ export type ScoutNativeBrowserOptions = {
     background?: boolean;
     windowBounds?: BrowserWindowBounds;
   }) => Promise<void>;
+  /** Optional override for click/fill hydration retry window (defaults to 1500ms). */
+  interactionRetryMs?: number;
+  /** Optional override for click/fill retry poll interval (defaults to 150ms). */
+  interactionRetryPollMs?: number;
   /** Optional injection for opening a URL in the user's regular Chrome. */
   openRegularUrl?: (url: string, options?: { profileDirectory?: string; profileName?: string }) => Promise<void>;
 };
@@ -380,25 +384,81 @@ function buildClickScript(selector?: string, label?: string): string {
       const s = getComputedStyle(el);
       return s.visibility !== "hidden" && s.display !== "none";
     };
+    const queryAllDeep = (sel) => {
+      const out = [];
+      const seen = new Set();
+      const visit = (root) => {
+        try {
+          for (const el of root.querySelectorAll(sel)) {
+            if (!seen.has(el)) { seen.add(el); out.push(el); }
+          }
+        } catch {}
+        for (const el of root.querySelectorAll("*")) {
+          if (el.shadowRoot) visit(el.shadowRoot);
+        }
+      };
+      visit(document);
+      return out;
+    };
+    const labelledByText = (el) => {
+      const ids = (el.getAttribute("aria-labelledby") || "").trim().split(/\\s+/).filter(Boolean);
+      if (!ids.length) return "";
+      return ids.map((id) => document.getElementById(id)?.textContent || "").join(" ").replace(/\\s+/g, " ").trim();
+    };
+    const labelOf = (el) => [
+      el.getAttribute("aria-label"),
+      labelledByText(el),
+      el.getAttribute("title"),
+      el.getAttribute("placeholder"),
+      el.innerText,
+      el.textContent,
+      el.value,
+    ]
+      .filter((v) => typeof v === "string")
+      .map((v) => v.replace(/\\s+/g, " ").trim().toLowerCase())
+      .filter(Boolean);
+    const shortSelector = (el) => {
+      if (el.id) return "#" + CSS.escape(el.id);
+      const testId = el.getAttribute("data-testid");
+      if (testId) return '[data-testid="' + testId.replace(/"/g, '\\\\"') + '"]';
+      const aria = el.getAttribute("aria-label");
+      if (aria) return el.tagName.toLowerCase() + '[aria-label="' + aria.replace(/"/g, '\\\\"') + '"]';
+      return el.tagName.toLowerCase();
+    };
     let target = null;
     if (query.selector) {
       try {
-        target = [...document.querySelectorAll(query.selector)].find(visible) || document.querySelector(query.selector);
+        const matches = queryAllDeep(query.selector);
+        target = matches.find(visible) || matches[0] || null;
       } catch {
         // selector might actually be a human label
       }
     }
     const want = (query.label || (!target && query.selector) || "").trim().toLowerCase();
+    const candidates = queryAllDeep('a, button, input, textarea, select, [role="button"], [role="link"], [role="tab"], [role="menuitem"], label').filter(visible);
     if (!target && want) {
-      const candidates = [...document.querySelectorAll('a, button, input, textarea, select, [role="button"], [role="link"], [role="tab"], [role="menuitem"], label')].filter(visible);
-      const labelOf = (el) => [el.getAttribute("aria-label"), el.getAttribute("title"), el.getAttribute("placeholder"), el.innerText, el.textContent, el.value]
-        .filter((v) => typeof v === "string")
-        .map((v) => v.replace(/\\s+/g, " ").trim().toLowerCase())
-        .filter(Boolean);
       target = candidates.find((el) => labelOf(el).some((v) => v === want))
         || candidates.find((el) => labelOf(el).some((v) => v.includes(want)));
     }
-    if (!target) return { ok: false, error: "Element not found: " + (query.selector || query.label) };
+    if (!target) {
+      const tokens = want.split(/\\s+/).filter((t) => t.length > 1);
+      const ranked = candidates
+        .map((el) => {
+          const labels = labelOf(el);
+          const display = (el.getAttribute("aria-label") || el.innerText || el.textContent || el.getAttribute("title") || el.value || "").replace(/\\s+/g, " ").trim().slice(0, 80);
+          let score = 0;
+          for (const tok of tokens) {
+            if (labels.some((v) => v.includes(tok))) score += 2;
+          }
+          return { el, display, score };
+        })
+        .filter((item) => item.display)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 5)
+        .map((item) => ({ tagName: item.el.tagName.toLowerCase(), label: item.display, selector: shortSelector(item.el) }));
+      const hint = ranked.length > 0 ? " Closest interactive elements: " + ranked.map((c) => JSON.stringify(c.label)).join(", ") : "";
+      return { ok: false, error: "Element not found: " + (query.selector || query.label) + hint, candidates: ranked };
+    }
     target.scrollIntoView({ block: "center", inline: "center" });
     if (typeof target.focus === "function") target.focus();
     target.click();
@@ -421,23 +481,84 @@ function buildFillScript(selector: string | undefined, label: string | undefined
       const s = getComputedStyle(el);
       return s.visibility !== "hidden" && s.display !== "none";
     };
+    const queryAllDeep = (sel) => {
+      const out = [];
+      const seen = new Set();
+      const visit = (root) => {
+        try {
+          for (const el of root.querySelectorAll(sel)) {
+            if (!seen.has(el)) { seen.add(el); out.push(el); }
+          }
+        } catch {}
+        for (const el of root.querySelectorAll("*")) {
+          if (el.shadowRoot) visit(el.shadowRoot);
+        }
+      };
+      visit(document);
+      return out;
+    };
+    const associatedLabel = (el) => {
+      const parts = [];
+      if (el.labels && el.labels.length) {
+        for (const l of el.labels) parts.push(l.textContent || "");
+      }
+      const closestLabel = el.closest && el.closest("label");
+      if (closestLabel) parts.push(closestLabel.textContent || "");
+      const ids = (el.getAttribute("aria-labelledby") || "").trim().split(/\\s+/).filter(Boolean);
+      for (const id of ids) parts.push(document.getElementById(id)?.textContent || "");
+      return parts.join(" ").replace(/\\s+/g, " ").trim();
+    };
+    const labelOf = (el) => [
+      el.getAttribute("aria-label"),
+      associatedLabel(el),
+      el.getAttribute("placeholder"),
+      el.getAttribute("name"),
+      el.getAttribute("title"),
+      el.id,
+    ]
+      .filter((v) => typeof v === "string")
+      .map((v) => v.replace(/\\s+/g, " ").trim().toLowerCase())
+      .filter(Boolean);
+    const shortSelector = (el) => {
+      if (el.id) return "#" + CSS.escape(el.id);
+      const name = el.getAttribute("name");
+      if (name) return el.tagName.toLowerCase() + '[name="' + name.replace(/"/g, '\\\\"') + '"]';
+      const placeholder = el.getAttribute("placeholder");
+      if (placeholder) return el.tagName.toLowerCase() + '[placeholder="' + placeholder.replace(/"/g, '\\\\"') + '"]';
+      return el.tagName.toLowerCase();
+    };
     let target = null;
     if (query.selector) {
       try {
-        target = [...document.querySelectorAll(query.selector)].find(visible) || document.querySelector(query.selector);
+        const matches = queryAllDeep(query.selector);
+        target = matches.find(visible) || matches[0] || null;
       } catch {}
     }
     const want = (query.label || (!target && query.selector) || "").trim().toLowerCase();
+    const candidates = queryAllDeep('input, textarea, [contenteditable="true"], [role="textbox"]').filter(visible);
     if (!target && want) {
-      const candidates = [...document.querySelectorAll('input, textarea, [contenteditable="true"], [role="textbox"]')].filter(visible);
-      const labelOf = (el) => [el.getAttribute("aria-label"), el.getAttribute("placeholder"), el.getAttribute("name"), el.getAttribute("title"), el.id]
-        .filter((v) => typeof v === "string")
-        .map((v) => v.replace(/\\s+/g, " ").trim().toLowerCase())
-        .filter(Boolean);
       target = candidates.find((el) => labelOf(el).some((v) => v === want))
         || candidates.find((el) => labelOf(el).some((v) => v.includes(want)));
     }
-    if (!target) return { ok: false, error: "Editable element not found: " + (query.selector || query.label) };
+    if (!target) {
+      const tokens = want.split(/\\s+/).filter((t) => t.length > 1);
+      const ranked = candidates
+        .map((el) => {
+          const labels = labelOf(el);
+          const display = (el.getAttribute("aria-label") || associatedLabel(el) || el.getAttribute("placeholder") || el.getAttribute("name") || el.id || "").replace(/\\s+/g, " ").trim().slice(0, 80);
+          let score = 0;
+          for (const tok of tokens) {
+            if (labels.some((v) => v.includes(tok))) score += 2;
+          }
+          return { el, display, score };
+        })
+        .filter((item) => item.display)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 5)
+        .map((item) => ({ tagName: item.el.tagName.toLowerCase(), label: item.display, selector: shortSelector(item.el) }));
+      const hint = ranked.length > 0 ? " Closest editable elements: " + ranked.map((c) => JSON.stringify(c.label)).join(", ") : "";
+      return { ok: false, error: "Editable element not found: " + (query.selector || query.label) + hint, candidates: ranked };
+    }
     target.scrollIntoView({ block: "center", inline: "center" });
     if (typeof target.focus === "function") target.focus();
     if (target.isContentEditable) {
@@ -1025,7 +1146,20 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
               await session.call("Page.bringToFront").catch(() => {});
             }
             if (wasRunning && !request.newTab && target.url !== request.url) {
-              await session.call("Page.navigate", { url: request.url! });
+              try {
+                await session.call("Page.navigate", { url: request.url! });
+              } catch (navError) {
+                const msg = navError instanceof Error ? navError.message : String(navError);
+                if (!/timed out/i.test(msg)) throw navError;
+                // Slow dev routes can finish DOM load even when Page.navigate stalls waiting on subresources.
+                const probed = await session.evaluate<{ readyState: string; url: string; title: string }>(
+                  "({ readyState: document.readyState, url: location.href, title: document.title })",
+                ).catch(() => null);
+                if (!probed || probed.url === "about:blank") {
+                  throw navError;
+                }
+                return probed;
+              }
             }
             // Wait briefly for initial DOM ready so immediate snapshot/screenshot sees the page.
             const waitDeadline = Date.now() + 4_000;
@@ -1064,6 +1198,22 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
 
         const cdp = await findLiveCdpPort(profileName, explicitProfile);
         if (!cdp) {
+          if (request.action === "close") {
+            return {
+              ok: true,
+              action: "close",
+              adapter: "scout-native",
+              mode: "managed",
+              leaseId: lease?.leaseId,
+              controlAvailable: false,
+              data: {
+                closed: request.scope === "browser" ? "browser" : "tab",
+                alreadyClosed: true,
+                profile: profileName,
+              },
+              at,
+            };
+          }
           return {
             ok: false,
             action: request.action,
@@ -1160,11 +1310,18 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
         }
 
         if (request.action === "click") {
-          const result = await withPage(target, (session) =>
-            session.evaluate<{ ok: boolean; error?: string; url?: string; title?: string; tagName?: string; text?: string }>(
-              buildClickScript(request.selector, request.label),
-            ),
-          );
+          const retryMs = options.interactionRetryMs ?? 1_500;
+          const pollMs = Math.max(10, options.interactionRetryPollMs ?? 150);
+          const script = buildClickScript(request.selector, request.label);
+          const result = await withPage(target, async (session) => {
+            const deadline = Date.now() + Math.max(0, retryMs);
+            let latest = await session.evaluate<{ ok: boolean; error?: string; url?: string; title?: string; tagName?: string; text?: string; candidates?: unknown[] }>(script);
+            while (!latest.ok && Date.now() < deadline) {
+              await new Promise((resolve) => setTimeout(resolve, pollMs));
+              latest = await session.evaluate<{ ok: boolean; error?: string; url?: string; title?: string; tagName?: string; text?: string; candidates?: unknown[] }>(script);
+            }
+            return latest;
+          });
           return {
             ok: result.ok,
             action: "click",
@@ -1181,11 +1338,18 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
         }
 
         if (request.action === "fill") {
-          const result = await withPage(target, (session) =>
-            session.evaluate<{ ok: boolean; error?: string; url?: string; title?: string; tagName?: string }>(
-              buildFillScript(request.selector, request.label, request.text ?? ""),
-            ),
-          );
+          const retryMs = options.interactionRetryMs ?? 1_500;
+          const pollMs = Math.max(10, options.interactionRetryPollMs ?? 150);
+          const script = buildFillScript(request.selector, request.label, request.text ?? "");
+          const result = await withPage(target, async (session) => {
+            const deadline = Date.now() + Math.max(0, retryMs);
+            let latest = await session.evaluate<{ ok: boolean; error?: string; url?: string; title?: string; tagName?: string; candidates?: unknown[] }>(script);
+            while (!latest.ok && Date.now() < deadline) {
+              await new Promise((resolve) => setTimeout(resolve, pollMs));
+              latest = await session.evaluate<{ ok: boolean; error?: string; url?: string; title?: string; tagName?: string; candidates?: unknown[] }>(script);
+            }
+            return latest;
+          });
           return {
             ok: result.ok,
             action: "fill",
@@ -1243,6 +1407,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
           const outPath = request.outputPath?.trim()
             || join(tmpdir(), `scout-browser-${at}.png`);
           const bytes = Buffer.from(shot.data, "base64");
+          await mkdir(dirname(outPath), { recursive: true });
           await writeFile(outPath, bytes);
           return {
             ok: true,

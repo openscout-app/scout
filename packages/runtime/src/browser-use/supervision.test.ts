@@ -256,4 +256,26 @@ describe("Browser Use virtual agent space & supervision", () => {
     expect(requests[0]?.windowBounds).toEqual({ x: 2560, y: 0, width: 1440, height: 900 });
     expect(calls.map((c) => c.method)).toEqual(["driveBegin", "layerOpen", "driveNote"]);
   });
+
+  test("backs off repeated driveBegin calls while Scout Computer is unavailable and retries after cooldown", async () => {
+    let clock = 10_000;
+    const { client, calls } = makeFakeComputerClient({ available: false });
+    const { adapter } = makeRecordingAdapter("scout-native");
+    const router = new BrowserRouter([adapter], {
+      supervision: createComputerBrowserSupervision({
+        client,
+        unavailableBackoffMs: 20_000,
+        now: () => clock,
+      }),
+    });
+
+    await router.execute({ action: "open", driverId: "agent-1", url: "https://openscout.app" });
+    await router.execute({ action: "click", driverId: "agent-1", label: "Docs" });
+    await router.execute({ action: "screenshot", driverId: "agent-1" });
+    expect(calls.filter((c) => c.method === "driveBegin")).toHaveLength(1);
+
+    clock += 20_001;
+    await router.execute({ action: "screenshot", driverId: "agent-1" });
+    expect(calls.filter((c) => c.method === "driveBegin")).toHaveLength(2);
+  });
 });
