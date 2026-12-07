@@ -1,5 +1,7 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
 import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./instance-checkout-bootstrap.js";
+import { createLoopbackAuthority } from "./loopback-proof.js";
+import { eventsKeyFile, publishLoopbackKey } from "./loopback-key-file.js";
 import { OperatorHubStore } from "./operator-hub.js";
 import { closeOwnedStdioProcessGroups } from "@openscout/agent-sessions/local";
 import { createTurnCredentialIssuer, installTurnCredentialIssuer, verifyTurnCredential } from "./turn-credentials.js";
@@ -806,7 +808,9 @@ let localIrohEntrypoint = resolveIrohMeshEntrypointFromEnv();
 // Server-bound identity prevents callers from choosing the guarded listener.
 const localIngressSockets = new WeakMap<object, LocalListenerKind>();
 const tailscaleListenerGuard = createTailscaleListenerGuard({ port, socketPath: brokerSocketPath });
+const eventsAuthority = process.env.OPENSCOUT_MCP_EVENTS === "1" && sharedControlPlaneStore ? createLoopbackAuthority("mcp-events") : undefined;
 const meshIngressGate = createMeshIngressGate({
+  eventsAuthority,
   guardedLocalListener: (socket) => {
     if (localAdminKey) return false; // Explicit protected mode keeps its own policy/errors.
     const listener = localIngressSockets.get(socket);
@@ -5261,6 +5265,7 @@ try {
   // bind controller (never a 0.0.0.0 plaintext default).
   await listenTcp(server, { host: isLoopbackHost(host) || host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host, port });
   await listenUnixSocket(socketServer, brokerSocketPath);
+  if (eventsAuthority) publishLoopbackKey(eventsKeyFile(supportDirectory), eventsAuthority.key);
   brokerSocketRebindGuard.start();
   // Started only after the TCP bind proved this process owns the instance, so
   // a second runtime can never replace the live one's health socket.

@@ -31,6 +31,7 @@ import {
   loadSessionHubConfig,
   normalizeSessionHubUrl,
   removeSessionHubConfig,
+  defaultSessionHubHostLabel,
   resolveDefaultSessionHubHostIdentity,
   resolveSessionHubConfigPath,
   resolveSessionHubCredential,
@@ -206,8 +207,7 @@ async function runJoin(options: HubOptions, env: Record<string, string | undefin
 
   const acceptedItems = defaultConsentItems(options.shadowRefs);
   const spaceId = options.space?.trim() || "default";
-  const defaults = resolveDefaultSessionHubHostIdentity({ env });
-  const hostLabel = options.label?.trim() || defaults.hostLabel;
+  const hostLabel = options.label?.trim() || defaultSessionHubHostLabel();
 
   if (!options.accept) {
     const lines = [
@@ -238,7 +238,7 @@ async function runJoin(options: HubOptions, env: Record<string, string | undefin
     {
       hubUrl,
       spaceId,
-      hostId: defaults.hostId,
+      hostId: resolveDefaultSessionHubHostIdentity({ env }).hostId,
       hostLabel,
       enabled: true,
       shadowRefs: options.shadowRefs,

@@ -248,7 +248,7 @@ const ACTIVE_FLIGHT_LIST_STATES = new Set(["queued", "waking", "running", "waiti
 
 function isLocalReviewOperator(request: RuntimeHttpRequestLike): boolean {
   const context = request.transportContext;
-  return !!context && ["loopback", "unix-socket"].includes(context.transport) && context.operator === true
+  return !!context && brokerAttributionRequiresOperator(context)
     && !context.guest && !context.scoped && !context.peer
     && request.headers.origin === undefined && request.headers["x-openscout-forwarded-node-id"] === undefined;
 }
@@ -4511,6 +4511,7 @@ export function createBrokerHttpRouter(
   }
 
   if (method === "POST" && (url.pathname === "/v1/messages" || url.pathname === "/v1/messages/reply")) {
+    if (request.transportContext?.guest) { json(response, 403, { error: "access_denied" }); return; }
     try {
       const input = await readRequestBody<MessageRecord | import("@openscout/protocol").ScoutTaskReply>(request);
       if (url.pathname === "/v1/messages/reply" && ("ref" in input || "to" in input)) {

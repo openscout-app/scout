@@ -62,6 +62,19 @@ change it, run `scout mcp install --force` to switch hosts back to stdio,
 let the old sessions exit and the shared server drain, then install the new
 shared profile. A session cannot enlarge the server's tool list at call time.
 
+The shared listener's `/stats` and `/sessions` are local diagnostics, not
+anonymous health checks. Use `scout doctor --detail` to probe the listener.
+Local diagnostic clients sign each GET with `sharedMcpDiagnosticsHeaders`
+from `@openscout/runtime/extensions`, using the instance's support directory.
+Restarting the listener invalidates outstanding proofs. MCP clients still use
+`/mcp`; they do not need a diagnostics key.
+
+On loopback TCP, the MCP event bridge must also sign each `/v1/mcp-events`
+request. Its key is separate from the diagnostics and operator keys. The
+supervisor supplies the detached bridge with a key-file path, not a secret in
+its environment. The owner-only files protect against callers without access
+to the instance's files, not against other code running as the same OS user.
+
 The hosted gateway uses its own `mcp:core` catalog. Local flags and environment
 settings do not change that contract.
 

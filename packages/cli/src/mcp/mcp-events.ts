@@ -1,10 +1,11 @@
+import { resolveOpenScoutStateDirectory } from "@openscout/runtime/config";
 import { CallToolResultSchema, ListToolsResultSchema } from "@modelcontextprotocol/core";
 import { createMcpHandler, readRequestBody, Server, ProtocolError } from "@modelcontextprotocol/server";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { McpEventDelivery, McpEventPrincipal } from "@openscout/protocol";
-import { McpEventError, postWebhook, webhookHeaders, type WebhookPost } from "@openscout/runtime/client";
+import { eventsKeyFile, isLoopbackProofOrigin, loopbackProofHeaders, readLoopbackKey, McpEventError, postWebhook, webhookHeaders, type WebhookPost } from "@openscout/runtime/client";
 import * as z from "zod/v4";
 
 export type EventBrokerCall = (body: Record<string, unknown>) => Promise<unknown>;
@@ -54,10 +55,14 @@ export async function createModernScoutHandler(principal: McpEventPrincipal, leg
   return { fetch: fetchEventRequest, async close() { await handler.close(); await client.close(); await legacy.close(); } };
 }
 
-export function eventBrokerClient(brokerUrl: string): EventBrokerCall {
+export function eventBrokerClient(brokerUrl: string, directory = resolveOpenScoutStateDirectory()): EventBrokerCall {
   return async (body) => {
-    const response = await fetch(new URL("/v1/mcp-events", brokerUrl), {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(20_000),
+    const url = new URL("/v1/mcp-events", brokerUrl);
+    if (!isLoopbackProofOrigin(url)) throw new Error("MCP events require a direct local broker");
+    const text = JSON.stringify(body);
+    const proof = loopbackProofHeaders(readLoopbackKey(eventsKeyFile(directory)), "mcp-events", { method: "POST", path: url.pathname, body: text });
+    const response = await fetch(url, {
+      method: "POST", redirect: "error", headers: { "content-type": "application/json", ...proof }, body: text, signal: AbortSignal.timeout(20_000),
     });
     const payload = await response.json() as { result?: unknown; error?: { code?: number; message?: string; data?: Record<string, unknown> } };
     if (!response.ok) throw new Error("Scout event service is unavailable");

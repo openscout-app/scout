@@ -1,3 +1,4 @@
+import { transportPrincipal } from "./transport-principal.js";
 import { z } from "zod";
 import type { BrokerMcpEvents } from "./broker-mcp-events.js";
 import { mcpEventPrincipalSchema } from "./broker-mcp-events.js";
@@ -6,8 +7,14 @@ import { json, readRequestBody } from "./broker-http-helpers.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
 
 export async function handleBrokerMcpEvents(request: RuntimeHttpRequestLike, response: RuntimeHttpResponseLike, events?: BrokerMcpEvents) {
-  if (!request.transportContext || request.transportContext.transport === "remote" || request.transportContext.guest || request.transportContext.scoped) {
+  const context = request.transportContext;
+  const principal = transportPrincipal(context);
+  if (!context || (context.transport !== "loopback" && context.transport !== "unix-socket")
+    || (principal?.kind !== "local_process" && principal?.kind !== "local_operator")) {
     json(response, 403, { error: "local_bridge_required" }); return;
+  }
+  if (context.transport === "loopback" && !context.mcpEventsProof) {
+    json(response, 403, { error: "loopback_proof_required" }); return;
   }
   if (!events) { json(response, 503, { error: "mcp_events_disabled" }); return; }
   try {

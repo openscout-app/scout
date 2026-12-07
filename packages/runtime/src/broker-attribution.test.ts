@@ -1,9 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { brokerAttributionFor, brokerAttributionFromMetadata, UNAUTHENTICATED_LOCAL_ACTOR_ID } from "./broker-attribution.js";
+import { brokerAttributionFor, brokerAttributionRequiresOperator, brokerAttributionFromMetadata, UNAUTHENTICATED_LOCAL_ACTOR_ID } from "./broker-attribution.js";
 
 const people = new Set(["operator", "person-two"]);
 
 describe("broker attribution", () => {
+  test("missing ingress is not operator proof; canonical principal wins over legacy flags", () => {
+    expect(brokerAttributionFor({})).toEqual({ actorId: UNAUTHENTICATED_LOCAL_ACTOR_ID, rootActorId: UNAUTHENTICATED_LOCAL_ACTOR_ID, source: "unverified" });
+    expect(brokerAttributionRequiresOperator(undefined)).toBe(false);
+    const guest = { transport: "loopback", operator: true, principal: { kind: "guest", grantId: "g", keyId: "guest-key" } } as const;
+    expect(brokerAttributionFor({ context: guest, claimedActorId: "operator" })).toMatchObject({ actorId: "guest-key", claimedActorId: "operator", source: "unverified" });
+    expect(brokerAttributionRequiresOperator(guest)).toBe(false);
+  });
+
   test("an unverified person claim becomes a non-person local identity", () => {
     expect(brokerAttributionFor({ claimedActorId: "operator", context: { transport: "loopback" }, personActorIds: people })).toEqual({
       actorId: UNAUTHENTICATED_LOCAL_ACTOR_ID,

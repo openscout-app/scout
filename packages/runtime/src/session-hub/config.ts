@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -12,7 +11,7 @@ import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 
 import { readMeshBridgeCredential, type MeshBridgeCredentialOptions } from "../mesh-bridge-credential.js";
-import { NODE_IDENTITY_FILE } from "../node-identity.js";
+import { nodeKeyId, readNodeIdentity } from "../node-identity.js";
 import { assertTestIsolatedUserData, resolveOpenScoutStateDirectory } from "../support-paths.js";
 
 export const SESSION_HUB_CONFIG_FILE = "hub.json";
@@ -128,36 +127,14 @@ export function defaultConsentItems(shadowRefs: boolean): string[] {
     : [...SESSION_HUB_CONSENT_ITEMS];
 }
 
-export function resolveDefaultSessionHubHostIdentity(options: SessionHubPathOptions = {}): {
-  hostId: string;
-  hostLabel: string;
-} {
-  const supportDirectory = resolveSessionHubSupportDirectory(options);
-  const rawHost = hostname().trim() || "local-host";
-  const hostLabel = rawHost.replace(/\.local$/i, "");
+export function defaultSessionHubHostLabel(): string {
+  return (hostname().trim() || "local-host").replace(/\.local$/i, "");
+}
 
-  const nodeIdentityPath = join(supportDirectory, NODE_IDENTITY_FILE);
-  if (existsSync(nodeIdentityPath)) {
-    try {
-      const parsed = JSON.parse(readFileSync(nodeIdentityPath, "utf8")) as {
-        nodeId?: unknown;
-        keyId?: unknown;
-      };
-      const existingId = typeof parsed.keyId === "string" && parsed.keyId.trim()
-        ? parsed.keyId.trim()
-        : typeof parsed.nodeId === "string" && parsed.nodeId.trim()
-          ? parsed.nodeId.trim()
-          : null;
-      if (existingId) {
-        return { hostId: existingId, hostLabel };
-      }
-    } catch {
-      // Fall back to deterministic host hash if identity file is unreadable.
-    }
-  }
-
-  const digest = createHash("sha256").update(`openscout-host:${rawHost}`).digest("hex").slice(0, 24);
-  return { hostId: `host_${digest}`, hostLabel };
+export function resolveDefaultSessionHubHostIdentity(options: SessionHubPathOptions = {}) {
+  const identity = readNodeIdentity(resolveSessionHubSupportDirectory(options), { env: options.env });
+  if (!identity) throw new Error("No Scout node identity found. Start this instance's runtime before joining Session Hub.");
+  return { hostId: nodeKeyId(identity.publicKey), hostLabel: defaultSessionHubHostLabel() };
 }
 
 function isNonEmptyString(value: unknown): value is string {

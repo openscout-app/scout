@@ -1,10 +1,12 @@
+import { loadOrCreateNodeIdentity, nodeKeyId } from "../node-identity.js";
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
   defaultConsentItems,
+  resolveDefaultSessionHubHostIdentity,
   loadSessionHubConfig,
   normalizeSessionHubUrl,
   removeSessionHubConfig,
@@ -29,6 +31,16 @@ afterEach(() => {
 });
 
 describe("session-hub config", () => {
+  test("enrolls the canonical node key, not a store-local ID or hostname hash", () => {
+    const home = makeTempDir("scout-hub-node-");
+    const env = { HOME: home, OPENSCOUT_HOME: join(home, ".openscout"), OPENSCOUT_INSTANCE: "prod" };
+    const state = join(env.OPENSCOUT_HOME, "state");
+    expect(() => resolveDefaultSessionHubHostIdentity({ supportDirectory: state, env })).toThrow("No Scout node identity");
+    const identity = loadOrCreateNodeIdentity(state, { env });
+    expect(existsSync(join(env.OPENSCOUT_HOME, "identity", "node-identity.json"))).toBe(true);
+    expect(resolveDefaultSessionHubHostIdentity({ supportDirectory: state, env }).hostId).toBe(nodeKeyId(identity.publicKey));
+  });
+
   test("validates and normalizes hub URLs and WS endpoints", () => {
     expect(normalizeSessionHubUrl("https://hub.example.test/")).toBe("https://hub.example.test");
     expect(normalizeSessionHubUrl("http://127.0.0.1:8787/")).toBe("http://127.0.0.1:8787");

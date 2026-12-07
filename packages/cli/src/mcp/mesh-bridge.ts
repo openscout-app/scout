@@ -1,3 +1,4 @@
+import { resolveOpenScoutStateDirectory } from "@openscout/runtime/config";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
@@ -326,7 +327,7 @@ export async function startScoutMeshMcpBridge(
   };
 
   const eventsEnabled = (options.env ?? process.env).OPENSCOUT_MCP_EVENTS === "1";
-  const broker = eventBrokerClient(options.env?.OPENSCOUT_BROKER_URL?.trim() || resolveScoutBrokerUrl());
+  const broker = eventBrokerClient(options.env?.OPENSCOUT_BROKER_URL?.trim() || resolveScoutBrokerUrl(), resolveOpenScoutStateDirectory(options.env ?? process.env));
   const modernInstances = new Map<string, Promise<Awaited<ReturnType<typeof createModernScoutHandler>>>>();
   const modernRequests = new Map<string, AbortController>();
   const deliveryWorker = eventsEnabled ? startMcpEventDeliveryWorker({ relayUrl: options.relayUrl, token: options.token, broker, log }) : undefined;

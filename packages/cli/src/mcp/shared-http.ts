@@ -19,9 +19,11 @@
  * sessions; the stats endpoint reports event-loop delay so a stall shows up
  * as a number instead of a guess.
  */
+import { createLoopbackAuthority, LOOPBACK_PROOF_HEADER, publishLoopbackKey, sharedMcpKeyFile } from "@openscout/runtime/client";
+import { resolveOpenScoutStateDirectory } from "@openscout/runtime/config";
 import { randomUUID } from "node:crypto";
 import { homedir, hostname, networkInterfaces } from "node:os";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -405,6 +407,7 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
     return true;
   };
 
+  const diagnostics = createLoopbackAuthority("shared-mcp");
   const httpServer = Bun.serve({
     hostname: options.host ?? "127.0.0.1",
     port: options.port ?? 0,
@@ -413,8 +416,13 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
       const refused = refuseForeignRequest(request);
       if (refused) return refused;
       const url = new URL(request.url);
-      if (url.pathname === "/stats") return Response.json(stats());
-      if (url.pathname === "/sessions") {
+      if (url.pathname === "/stats" || url.pathname === "/sessions") {
+        const address = srv.requestIP(request)?.address;
+        if (!address || !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(address) || request.method !== "GET"
+          || !diagnostics.verify(request.headers.get(LOOPBACK_PROOF_HEADER), { method: "GET", path: url.pathname + url.search })) {
+          return new Response("local diagnostics proof required", { status: 403 });
+        }
+        if (url.pathname === "/stats") return Response.json(stats());
         const now = Date.now();
         return Response.json([...connections.values()].map((c) => describe(c, now)));
       }
@@ -465,16 +473,23 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
       }
     }
   };
+  const port = httpServer.port!;
+  const keyFile = sharedMcpKeyFile(resolveOpenScoutStateDirectory(baseEnv), port);
+  try { publishLoopbackKey(keyFile, diagnostics.key); }
+  catch (error) { lag.stop(); httpServer.stop(true); throw error; }
   const reaper = setInterval(reap, options.reapIntervalMs ?? 15_000);
   reaper.unref?.();
 
-  const port = httpServer.port ?? 0;
+  let stopping = false;
   return {
     url: `http://${options.host ?? "127.0.0.1"}:${port}/mcp`,
     port,
     connections: () => [...connections.values()],
     stats,
     stop: async () => {
+      if (stopping) return;
+      stopping = true;
+      rmSync(keyFile, { force: true });
       clearInterval(reaper);
       lag.stop();
       await Promise.all([...connections.values()].map((c) => close(c, "server stopping")));

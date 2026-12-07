@@ -240,6 +240,8 @@ function createHarness(overrides: Partial<BrokerHttpRouterDeps> = {}): Harness {
   };
 }
 
+const verifiedOperator = { transport: "loopback", operator: true } as const;
+
 async function requestRouter(
   harness: Harness,
   method: string,
@@ -969,10 +971,10 @@ describe("createBrokerHttpRouter", () => {
       target: "agent-1",
       body: "hello",
       intent: "tell",
-      caller: { actorId: "operator" },
-      requesterId: "operator",
-      messageMetadata: { attribution: { actorId: "operator", rootActorId: "operator", source: "system" } },
-      invocationMetadata: { attribution: { actorId: "operator", rootActorId: "operator", source: "system" } },
+      caller: { actorId: "local-unverified" },
+      requesterId: "local-unverified",
+      messageMetadata: { attribution: { actorId: "local-unverified", rootActorId: "local-unverified", source: "unverified" } },
+      invocationMetadata: { attribution: { actorId: "local-unverified", rootActorId: "local-unverified", source: "unverified" } },
     });
     expect(harness.deliverCalls[0]?.signal).toBeInstanceOf(AbortSignal);
 
@@ -1938,32 +1940,32 @@ test("permission decision route is machine-local and forwards the exact decision
   const decisions: unknown[][] = [];
   const harness = createHarness({ permissionService: { decide: async (...args: unknown[]) => { decisions.push(args); } } as unknown as NonNullable<BrokerHttpRouterDeps["permissionService"]> });
   const body = { requestId: "permission-1", version: "v", decision: "project" };
-  const result = await requestRouter(harness, "POST", "/v1/permissions/decide", { body });
+  const result = await requestRouter(harness, "POST", "/v1/permissions/decide", { transportContext: verifiedOperator, body });
   expect(result.response.status).toBe(200); expect(decisions).toEqual([["permission-1", "v", "project", undefined, {
-    actorId: "operator", rootActorId: "operator", source: "system",
+    actorId: "operator", rootActorId: "operator", source: "local-admin",
   }]]);
   const remote = await requestRouter(harness, "POST", "/v1/permissions/decide", { body, transportContext: { transport: "remote" } });
   expect(remote.response.status).toBe(403); expect(decisions).toHaveLength(1);
-  const invalid = await requestRouter(harness, "POST", "/v1/permissions/decide", { body: { ...body, decision: "allow-all" } });
+  const invalid = await requestRouter(harness, "POST", "/v1/permissions/decide", { transportContext: verifiedOperator, body: { ...body, decision: "allow-all" } });
   expect(invalid.response.status).toBe(409); expect(decisions).toHaveLength(1);
 });
 
 test("permission decision conflicts do not become successful receipts", async () => {
   const harness = createHarness({ permissionService: { decide: async () => { throw new Error("Permission request changed"); } } as unknown as NonNullable<BrokerHttpRouterDeps["permissionService"]> });
-  const result = await requestRouter(harness, "POST", "/v1/permissions/decide", { body: { requestId: "p", version: "v", decision: "once" } });
+  const result = await requestRouter(harness, "POST", "/v1/permissions/decide", { transportContext: verifiedOperator, body: { requestId: "p", version: "v", decision: "once" } });
   expect(result.response.status).toBe(409); expect(result.body).toEqual({ error: "Permission request changed", outcome: "refused" });
 });
 
 test("a permission request nothing can answer is ended, not refused", async () => {
   const harness = createHarness({ permissionService: { decide: async () => { throw new PermissionRequestEndedError("The session no longer shows this prompt.", true); } } as unknown as NonNullable<BrokerHttpRouterDeps["permissionService"]> });
-  const result = await requestRouter(harness, "POST", "/v1/permissions/decide", { body: { requestId: "p", version: "v", decision: "once" } });
+  const result = await requestRouter(harness, "POST", "/v1/permissions/decide", { transportContext: verifiedOperator, body: { requestId: "p", version: "v", decision: "once" } });
   expect(result.response.status).toBe(410);
   expect(result.body).toEqual({ error: "The session no longer shows this prompt.", outcome: "ended", sessionOpen: true });
 });
 
 test("unconfirmed permission actuation is not a refused decision", async () => {
   const harness = createHarness({ permissionService: { decide: async () => { throw new PermissionDeliveryUnconfirmedError("Acknowledgement timed out"); } } as unknown as NonNullable<BrokerHttpRouterDeps["permissionService"]> });
-  const result = await requestRouter(harness, "POST", "/v1/permissions/decide", { body: { requestId: "p", version: "v", decision: "once" } });
+  const result = await requestRouter(harness, "POST", "/v1/permissions/decide", { transportContext: verifiedOperator, body: { requestId: "p", version: "v", decision: "once" } });
   expect(result.response.status).toBe(502);
   expect(result.body).toEqual({ error: "Acknowledgement timed out", outcome: "unconfirmed" });
 });
@@ -1976,15 +1978,15 @@ test("request dismissal is machine-local; a settled request is ended and a waite
     dismissed.push(id);
   };
   const harness = createHarness({ permissionService: { dismiss } as unknown as NonNullable<BrokerHttpRouterDeps["permissionService"]> });
-  const result = await requestRouter(harness, "POST", "/v1/operator-requests/dismiss", { body: { requestId: "permission-1" } });
+  const result = await requestRouter(harness, "POST", "/v1/operator-requests/dismiss", { transportContext: verifiedOperator, body: { requestId: "permission-1" } });
   expect(result.response.status).toBe(200); expect(dismissed).toEqual(["permission-1"]);
   const remote = await requestRouter(harness, "POST", "/v1/operator-requests/dismiss", { body: { requestId: "permission-2" }, transportContext: { transport: "remote" } });
   expect(remote.response.status).toBe(403);
-  const missing = await requestRouter(harness, "POST", "/v1/operator-requests/dismiss", { body: {} });
+  const missing = await requestRouter(harness, "POST", "/v1/operator-requests/dismiss", { transportContext: verifiedOperator, body: {} });
   expect(missing.response.status).toBe(409);
-  const settled = await requestRouter(harness, "POST", "/v1/operator-requests/dismiss", { body: { requestId: "settled" } });
+  const settled = await requestRouter(harness, "POST", "/v1/operator-requests/dismiss", { transportContext: verifiedOperator, body: { requestId: "settled" } });
   expect(settled.response.status).toBe(410); expect(settled.body).toEqual({ error: "Request is already settled.", outcome: "ended" });
-  const live = await requestRouter(harness, "POST", "/v1/operator-requests/dismiss", { body: { requestId: "live" } });
+  const live = await requestRouter(harness, "POST", "/v1/operator-requests/dismiss", { transportContext: verifiedOperator, body: { requestId: "live" } });
   expect(live.response.status).toBe(409); expect(live.body.outcome).toBe("refused");
   expect(dismissed).toEqual(["permission-1"]);
 });
@@ -2267,10 +2269,10 @@ describe("exclusive assistant HTTP contract", () => {
       completionReply: { kind: "final", invocationId: "inv-1", flightId: "flt-1", revision: 1 }, assistantClaim: "not-proof",
     } };
     const body = path === "/v1/commands" ? { kind: "conversation.post", message } : message;
-    expect((await requestRouter(h, "POST", path, { body })).response.status).toBe(409); expect(writes).toHaveLength(0);
+    expect((await requestRouter(h, "POST", path, { transportContext: verifiedOperator, body })).response.status).toBe(409); expect(writes).toHaveLength(0);
     const first = claims.acquire("scoutbot", "first"); advance(31); const next = claims.acquire("scoutbot", "second");
-    expect((await requestRouter(h, "POST", path, { body, headers: { [ASSISTANT_CLAIM_HEADER]: first.token } })).response.status).toBe(409); expect(writes).toHaveLength(0);
-    const accepted = await requestRouter(h, "POST", path, { body, headers: { [ASSISTANT_CLAIM_HEADER]: next.token } });
+    expect((await requestRouter(h, "POST", path, { transportContext: verifiedOperator, body, headers: { [ASSISTANT_CLAIM_HEADER]: first.token } })).response.status).toBe(409); expect(writes).toHaveLength(0);
+    const accepted = await requestRouter(h, "POST", path, { transportContext: verifiedOperator, body, headers: { [ASSISTANT_CLAIM_HEADER]: next.token } });
     expect(accepted.response.status).toBe(200); expect(writes).toHaveLength(1);
     expect(JSON.stringify(writes)).not.toContain(next.token);
   });
@@ -2304,7 +2306,7 @@ describe("exclusive assistant HTTP contract", () => {
     const transportContext = { transport: "loopback" as const, [flag]: true };
     expect((await requestRouter(h, "POST", "/v1/assistant-claims", { transportContext, body: { agentId: "scoutbot", holderId: "other" } })).response.status).toBe(403);
     const posted = await requestRouter(h, "POST", "/v1/messages", { transportContext, headers: { [ASSISTANT_CLAIM_HEADER]: lease.token }, body: { actorId: "scoutbot" } });
-    expect(posted.response.status).toBe(flag === "scoped" ? 403 : 409); expect(writes).toHaveLength(0);
+    expect(posted.response.status).toBe(403); expect(writes).toHaveLength(0);
   });
   test("an older/non-claim service is explicitly discoverable as unsupported", async () => {
     const h = createHarness();
@@ -2370,7 +2372,7 @@ test("legacy requester-only delivery receipts keep their original fingerprint", 
       requesterId: "operator", requestId: body.requestId, operation: "deliver", fingerprint, state: "done", result: original,
     }));
     const harness = createHarness({ requestReceipts: new BrokerRequestReceipts(directory) });
-    const result = await requestRouter(harness, "POST", "/v1/deliver", { body });
+    const result = await requestRouter(harness, "POST", "/v1/deliver", { transportContext: verifiedOperator, body });
     expect(result.response.status).toBe(202);
     expect(result.body).toEqual(original);
     expect(harness.deliverCalls).toHaveLength(0);
@@ -2387,7 +2389,7 @@ test("pre-origin invocation receipts replay unchanged after upgrade and changing
     const harness = createHarness({ requestReceipts: new BrokerRequestReceipts(directory) });
     for (const traceparent of [undefined, `00-${"a".repeat(32)}-${"b".repeat(16)}-01`, undefined]) {
       const response = await requestRouter(harness, "POST", "/v1/invocations", {
-        body: command, headers: traceparent ? { traceparent } : {},
+        transportContext: verifiedOperator, body: command, headers: traceparent ? { traceparent } : {},
       });
       expect(response.response.status).toBe(202);
       expect(response.body).toEqual(original);

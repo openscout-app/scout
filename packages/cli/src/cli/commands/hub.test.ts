@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { HubEventInput, HubRunnerOutboundFrame } from "@openscout/protocol";
+import { loadOrCreateNodeIdentity, nodeKeyId } from "@openscout/runtime/mesh";
 import { resolveSessionHubSpoolDir, saveSessionHubConfig } from "@openscout/runtime/session-hub";
 
 import { createScoutCommandContext } from "../context.ts";
@@ -174,6 +175,8 @@ describe("scout hub & hook CLI commands", () => {
     expect(existsSync(join(stateDir, "hub.json"))).toBe(false);
 
     // With --accept: writes hub.json and never prints the token.
+    await expect(runHubCommand(c1.context, ["join", "https://hub.example.test", "--accept"])).rejects.toThrow("No Scout node identity");
+    const identity = loadOrCreateNodeIdentity(stateDir, { env });
     const c2 = captureContext({ cwd: stateDir, env });
     await runHubCommand(c2.context, [
       "join",
@@ -189,7 +192,7 @@ describe("scout hub & hook CLI commands", () => {
     expect(joinOut).toContain("Joined Session Hub at https://hub.example.test");
     expect(joinOut).toContain("ready (env)");
     expect(joinOut).not.toContain("osbr_super_secret_do_not_print");
-    expect(existsSync(join(stateDir, "hub.json"))).toBe(true);
+    expect(JSON.parse(readFileSync(join(stateDir, "hub.json"), "utf8")).hostId).toBe(nodeKeyId(identity.publicKey));
 
     // Status --json reports sessionHub enrollment and readiness.
     const c3 = captureContext({ cwd: stateDir, env, json: true });

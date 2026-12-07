@@ -5,3 +5,5 @@ export * from "../broker-trpc-router.js";
 export * from "../broker-mcp-events.js";
 export * from "../mcp-event-webhook.js";
 export * from "../remote-tail.js";
+export * from "../loopback-proof.js";
+export * from "../loopback-key-file.js";

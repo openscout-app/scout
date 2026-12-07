@@ -1,3 +1,4 @@
+import { transportPrincipal } from "./transport-principal.js";
 import type { AgentEndpoint, MetadataMap, ScoutAttribution } from "@openscout/protocol";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 import type { RuntimeRequestTransportContext } from "./portable-types.js";
@@ -13,15 +14,20 @@ export function brokerAttributionFor(input: {
 }): ScoutAttribution {
   const claimed = input.claimedActorId?.trim() || undefined;
   const person = claimed === "operator" || Boolean(claimed && input.personActorIds?.has(claimed));
-  const source = input.unverifiedPeer ? "unverified" : !input.context ? "system" : input.context.operator ? "local-admin" : input.context.scoped ? "scoped" : "unverified";
-  const actorId = input.context?.scoped?.principalId
-    ?? ((input.context?.peer || input.unverifiedPeer) && claimed ? claimed
-      : source === "unverified"
-        ? person || !claimed ? UNAUTHENTICATED_LOCAL_ACTOR_ID : claimed ?? "operator"
-        : source === "local-admin" && person && claimed !== "operator" ? UNAUTHENTICATED_LOCAL_ACTOR_ID : claimed ?? "operator");
-  // The key comes only from the verified ingress context or a stored parent,
-  // never from a request body.
-  const peerKeyId = input.context?.peer?.keyId;
+  const principal = transportPrincipal(input.context);
+  const operator = !input.unverifiedPeer && principal?.kind === "local_operator" && brokerAttributionRequiresOperator(input.context);
+  const source = operator ? "local-admin" : principal?.kind === "scoped_device" ? "scoped" : "unverified";
+  const peerKeyId = principal?.kind === "mesh_peer" ? principal.keyId : undefined;
+  // A mesh signature authenticates a machine, not the actor name it carries.
+  // Keep the forwarded name as unverified attribution; never default it to a person.
+  let actorId: string;
+  if (principal?.kind === "scoped_device") actorId = principal.principalId;
+  else if (principal?.kind === "guest") actorId = principal.keyId;
+  else if (principal?.kind === "hub_runner") actorId = principal.hostId;
+  else if (principal && "agentId" in principal) actorId = principal.agentId;
+  else if (operator) actorId = person && claimed !== "operator" ? UNAUTHENTICATED_LOCAL_ACTOR_ID : claimed ?? "operator";
+  else if (peerKeyId || input.unverifiedPeer) actorId = claimed ?? peerKeyId ?? UNAUTHENTICATED_LOCAL_ACTOR_ID;
+  else actorId = person || !claimed ? UNAUTHENTICATED_LOCAL_ACTOR_ID : claimed;
   const rootPeerKeyId = input.parent?.rootPeerKeyId ?? peerKeyId;
   return {
     actorId,
@@ -69,7 +75,8 @@ export function brokerPersonActorIds(snapshot: RuntimeSnapshot): ReadonlySet<str
 }
 
 export function brokerAttributionRequiresOperator(context: RuntimeRequestTransportContext | undefined): boolean {
-  return !context || context.operator === true;
+  return !!context && (context.transport === "loopback" || context.transport === "unix-socket")
+    && transportPrincipal(context)?.kind === "local_operator";
 }
 
 export function brokerAttributionParentForRef(snapshot: RuntimeSnapshot, raw: string): ScoutAttribution | undefined {

@@ -1,3 +1,4 @@
+import { isLoopbackProofOrigin, loopbackProofHeaders } from "@openscout/runtime/client";
 import { constants, openSync, fstatSync, readFileSync, closeSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { execFile } from 'node:child_process';
@@ -17,7 +18,7 @@ export const launchConfigSchema = z.object({
   remoteDiagnostics: z.array(z.unknown()).max(128).optional(),
   localAdmin: z.object({ keyFile: path, destinationKeyId: z.string().regex(/^[a-f0-9]{64}$/) }).strict().optional(),
   supervisor: z.object({ parentPid: z.number().int().min(2) }).strict().optional(),
-  eventsEnabled: z.boolean().optional(),
+  eventsEnabled: z.boolean().optional(), eventsKeyFile: path.optional(),
 }).strict();
 /** Read only explicit user-owned regular files, including the configuration. */
 export function readSecretFile(path: string, maxBytes = 8192): string {
@@ -36,8 +37,13 @@ export function loadLaunchConfig(file: string) {
   const config = launchConfigSchema.parse(JSON.parse(readSecretFile(file,64*1024)));
   const base = dirname(resolve(file));
   const filePath = (p: string) => resolve(base,p);
-  const client = new RuntimeHttpClient({ brokerUrl: config.brokerUrl,
-    proof: config.localAdmin ? localAdminProof(readSecretFile(filePath(config.localAdmin.keyFile)).trim(),config.localAdmin.destinationKeyId) : undefined });
+  const admin = config.localAdmin && localAdminProof(readSecretFile(filePath(config.localAdmin.keyFile)).trim(), config.localAdmin.destinationKeyId);
+  const client = new RuntimeHttpClient({ brokerUrl: config.brokerUrl, proof: async (request) => {
+    const headers: Record<string, string> = admin ? await admin(request) : {};
+    if (request.path !== "/v1/mcp-events") return headers;
+    if (!config.eventsKeyFile || !isLoopbackProofOrigin(new URL(config.brokerUrl))) throw new Error("MCP events require a local bridge proof");
+    return { ...headers, ...loopbackProofHeaders(readSecretFile(filePath(config.eventsKeyFile), 256).trim(), "mcp-events", request) };
+  } });
   return { config, client, filePath, currentDirectory: config.dir ? filePath(config.dir) : base };
 }
 export async function bridgeLaunch(file: string, overrideTools?: 'core' | string[]) {
