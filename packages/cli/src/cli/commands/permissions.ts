@@ -101,7 +101,7 @@ function parse(args: string[]): Options | "help" {
     const [mode, ...extra] = positional;
     if (extra.length || (mode !== undefined && mode !== "auto" && mode !== "default")) throw new ScoutCliError("scout permissions mode takes auto or default, or nothing to show it");
     if (query.size) throw new ScoutCliError("scout permissions mode takes no flags but --json");
-    return { command, query, ...(mode ? { mode } : {}) };
+    return { command, query, local: false, ...(mode ? { mode } : {}) };
   } else if (positional.length) {
     throw new ScoutCliError(`scout permissions ${command} takes no arguments`);
   }
