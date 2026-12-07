@@ -349,3 +349,13 @@ test("store doctor verifies CLI and service store directory alignment without mu
   expect(noService.detail).toContain("no service store definition found");
 });
 
+
+test("a cancelled check stops its process and settles at once", async () => {
+  const stop = new AbortController();
+  const started = Date.now();
+  const pending = runDoctorCheck("broker", { cwd: process.cwd(), env: process.env, command: ["sleep", "30"], signal: stop.signal });
+  setTimeout(() => stop.abort(), 50);
+  const result = await pending;
+  expect(result.state).toBe("inconclusive");
+  expect(Date.now() - started).toBeLessThan(5_000);
+});

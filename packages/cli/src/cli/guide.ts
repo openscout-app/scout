@@ -201,8 +201,10 @@ export async function runScoutGuide(
   // Probe the runtime before the doctor checks start: they can hold the event
   // loop long enough to time the probe out and report a healthy runtime down.
   const runtime = (await (dependencies.runtimeUp ?? (() => defaultRuntimeUp(context)))()) ? "up" : "down";
+  // Leaving the guide stops checks still running, so they do not keep `scout` open.
+  const stopChecks = new AbortController();
   const checksPromise = (dependencies.checks ?? (() => Promise.all(
-    DOCTOR_CHECK_NAMES.map(name => runDoctorCheck(name, { cwd: context.cwd, env: context.env })),
+    DOCTOR_CHECK_NAMES.map(name => runDoctorCheck(name, { cwd: context.cwd, env: context.env, signal: stopChecks.signal })),
   )))().catch(() => null);
   const on = color();
   const history: GuideTurn[] = [];
@@ -235,7 +237,7 @@ export async function runScoutGuide(
         }
       },
     });
-    try { await app.done?.(); } finally { await agent.close(); }
+    try { await app.done?.(); } finally { stopChecks.abort(); await agent.close(); }
     return;
   }
 
@@ -317,6 +319,7 @@ export async function runScoutGuide(
     }
   } finally {
     footer.release();
+    stopChecks.abort();
     await agent.close();
   }
 }
