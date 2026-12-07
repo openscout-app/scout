@@ -74,7 +74,10 @@ export function readSavedGuideChoice(): { harness?: string; model?: string; effo
 
 export function saveGuideChoice(choice: GuideAgentChoice): void {
   try {
-    saveUserConfig({ ...loadUserConfig(), guide: { ...choice } });
+    const config = loadUserConfig();
+    // Replace the pick; keep the rest of `guide`, such as its commands.
+    const { harness: _harness, model: _model, effort: _effort, ...rest } = config.guide ?? {};
+    saveUserConfig({ ...config, guide: { ...rest, ...choice } });
   } catch {
     // The pick still applies to this run; only remembering it failed.
   }

@@ -68,8 +68,18 @@ export type OpenScoutUserConfig = {
   worktreeRetire?: WorktreeRetireMode;
   /** Hours a Scout worktree must sit idle before the sweep retires it. Default 24. */
   worktreeRetireIdleHours?: number;
-  /** The harness, model and effort the `scout` guide answers with, as last picked there. */
-  guide?: { harness?: string; model?: string; effort?: string };
+  /** The harness, model and effort the `scout` guide answers with, as last picked there, and its own commands. */
+  guide?: {
+    harness?: string;
+    model?: string;
+    effort?: string;
+    /**
+     * The guide's own slash commands: `/name` runs the shell command without
+     * asking the model. `{ "deploy": "git push" }` or
+     * `{ "deploy": { "run": "git push", "summary": "push this branch" } }`.
+     */
+    commands?: Record<string, string | { run: string; summary?: string }>;
+  };
 };
 
 export type RuntimePresetConfig = {
