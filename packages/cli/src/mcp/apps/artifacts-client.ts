@@ -78,6 +78,8 @@ let paletteQuery = "";
 let paletteIndex = 0;
 let launchQuery = "";
 let launchIndex = 0;
+let launchIntroPlayed = false;
+let launchIntroTimer: number | null = null;
 let routeStack: RouteEntry[] = [{ tab: "all", target: null, label: "Scout MCP" }];
 let loading = false;
 let refreshSpinning = false;
@@ -1700,15 +1702,19 @@ function render() {
                 : ""
             }
             <nav class="cp-crumbs" aria-label="Breadcrumb">
-              ${visibleCrumbs
-                .map((c, i) => {
-                  const isLast = i === visibleCrumbs.length - 1;
-                  const sep = i > 0 ? `<span class="cp-crumb-sep" aria-hidden="true">/</span>` : "";
-                  if (c.ellipsis) return `${sep}<span class="cp-crumb-sep">…</span>`;
-                  if (isLast) return `${sep}<span class="cp-crumb cp-crumb-current">${escapeHtml(c.entry.label)}</span>`;
-                  return `${sep}<button class="cp-crumb" data-crumb-idx="${c.idx}" type="button">${escapeHtml(c.entry.label)}</button>`;
-                })
-                .join("")}
+              ${
+                routeStack.length === 1 && isOverview
+                  ? `<span class="cp-frame-title"><span>Scout</span><span class="cp-frame-badge">MCP</span></span>`
+                  : visibleCrumbs
+                      .map((c, i) => {
+                        const isLast = i === visibleCrumbs.length - 1;
+                        const sep = i > 0 ? `<span class="cp-crumb-sep" aria-hidden="true">/</span>` : "";
+                        if (c.ellipsis) return `${sep}<span class="cp-crumb-sep">…</span>`;
+                        if (isLast) return `${sep}<span class="cp-crumb cp-crumb-current">${escapeHtml(c.entry.label)}</span>`;
+                        return `${sep}<button class="cp-crumb" data-crumb-idx="${c.idx}" type="button">${escapeHtml(c.entry.label)}</button>`;
+                      })
+                      .join("")
+              }
             </nav>
             <div class="cp-trail-right">
               ${
@@ -1733,7 +1739,7 @@ function render() {
             <main class="cp-ledger">
               ${
                 isOverview
-                  ? `<div class="cp-launchpad">
+                  ? `<div class="cp-launchpad${launchIntroPlayed ? "" : " cp-launch-intro"}">
                       ${
                         statusBanner
                           ? `<div class="info-strip">
@@ -1745,9 +1751,8 @@ function render() {
                       ${renderPreviewDrawer(canContext)}
 
                       <div class="cp-launch-head">
-                        <div class="cp-launch-brand">
+                        <div class="cp-launch-brand" title="Scout MCP">
                           ${scoutMark()}
-                          <span>Scout MCP</span>
                         </div>
                         <div class="cp-launch-sub">${escapeHtml(launchSubtitleParts.join(" · "))}</div>
                       </div>
@@ -1966,6 +1971,14 @@ function render() {
       }
     </div>
   `;
+
+  if (isOverview && !launchIntroPlayed && launchIntroTimer === null) {
+    launchIntroTimer = window.setTimeout(() => {
+      launchIntroPlayed = true;
+      launchIntroTimer = null;
+      document.querySelector(".cp-launchpad")?.classList.remove("cp-launch-intro");
+    }, 1250);
+  }
 
   document.getElementById("btn-refresh")?.addEventListener("click", () => void refreshActive());
   document.getElementById("btn-rail-collapse")?.addEventListener("click", () => {
