@@ -1,4 +1,5 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps/app-with-deps";
+import { avatar, branchTag, dot, hostTag } from "./ui-kit";
 import { z } from "zod";
 
 type ShowItem = {
@@ -505,25 +506,29 @@ function renderRadarTab(canContext: boolean, canMessage: boolean): string {
                 const tone = st.includes("wait") || st.includes("block") ? "warn" : st.includes("work") || st.includes("run") || st.includes("active") ? "run" : "muted";
                 const label = String(s.linkedAgentId || s.harness || ref.slice(0, 14));
                 const summary = String(s.headline || s.goal || s.repo || "—");
+                const host = String(s.machine || s.host || s.nodeId || "");
                 const isOpen = expandedRadarRef === ref;
                 const brief = radarBriefs.get(ref);
                 return `
                   <div class="ledger-row ledger-row-radar ${isOpen ? "selected" : ""}" data-panel-peek="${escapeHtml(ref)}">
                     <div class="cell-primary">
-                      <span class="chev">${isOpen ? "▾" : "▸"}</span>
-                      <span class="dot dot-${tone}"></span>
+                      <svg class="chev ${isOpen ? "chev-open" : ""}" viewBox="0 0 10 10" aria-hidden="true"><path d="M3.5 2l3 3-3 3" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                      ${dot(tone, tone === "run")}
                       <span class="row-label">${escapeHtml(label)}</span>
                     </div>
-                    <span class="row-sub">${escapeHtml(summary)}</span>
+                    <div class="radar-row-main">
+                      <span class="row-sub" title="${escapeHtml(summary)}">${escapeHtml(summary)}</span>
+                      ${host || s.branch ? `<span class="tag-row">${hostTag(host)}${branchTag(s.branch ? String(s.branch) : undefined)}</span>` : ""}
+                    </div>
                     <span class="muted-dim col-r">${escapeHtml(relAge(s.updatedAt ?? s.lastActivityAt))}</span>
                   </div>
                   ${
                     isOpen
-                      ? `<div class="inspector">
+                      ? `<div class="inspector brief">
                           <div class="kv-grid">
                             <span class="kv-k">Ref</span><span class="kv-v">${escapeHtml(ref)}</span>
                             ${brief?.branch || s.branch ? `<span class="kv-k">Branch</span><span class="kv-v">${escapeHtml(String(brief?.branch ?? s.branch))}</span>` : ""}
-                            ${brief?.goal ? `<span class="kv-k">Goal</span><span class="kv-v">${escapeHtml(String(brief.goal))}</span>` : ""}
+                            ${brief?.goal ? `<span class="kv-k">Goal</span><span class="kv-v kv-prose">${escapeHtml(String(brief.goal))}</span>` : ""}
                           </div>
                           <div class="inline-actions">
                             ${canContext ? `<button class="btn" data-attach-radar="${escapeHtml(ref)}" type="button">Attach</button>` : ""}
@@ -549,7 +554,7 @@ function renderRadarTab(canContext: boolean, canMessage: boolean): string {
                 return `
                   <div class="ledger-row ledger-row-radar">
                     <div class="cell-primary">
-                      <span class="dot dot-${ok ? "ok" : "err"}"></span>
+                      ${dot(ok ? "ok" : "err")}
                       <span class="row-label">${escapeHtml(name)}</span>
                     </div>
                     <span class="row-sub">${escapeHtml(String(ok ? (m.status || "online") : (m.reason || "offline")))}</span>
@@ -584,24 +589,26 @@ function renderRoomsTab(canContext: boolean): string {
                   const body = String(m.body || m.text || m.summary || "");
                   return `
                     <div class="room-msg">
+                      ${avatar(author)}
                       <div class="room-msg-head">
                         <div class="head-left">
-                          <span class="agent">${escapeHtml(author)}</span>
+                          <span class="agent" title="${escapeHtml(author)}">${escapeHtml(author)}</span>
                           ${m.channel ? `<span class="meta-tag">#${escapeHtml(String(m.channel))}</span>` : ""}
                           <span class="muted-dim">${escapeHtml(relAge(m.createdAt ?? m.ts))}</span>
                         </div>
-                        ${canContext ? `<button class="btn btn-ghost" data-pull-room-msg="${idx}" type="button">Pull</button>` : ""}
+                        ${canContext ? `<div class="room-msg-actions"><button class="btn btn-ghost" data-pull-room-msg="${idx}" type="button">Pull</button></div>` : ""}
                       </div>
-                      <div class="inspector-copy">${escapeHtml(body)}</div>
+                      ${m.replyToMessageId ? `<span class="reply-ref">in thread <span class="mono">${escapeHtml(String(m.replyToMessageId).slice(0, 8))}</span></span>` : ""}
+                      <div class="room-msg-body">${escapeHtml(body)}</div>
                     </div>
                   `;
                 })
                 .join("")}
             </div>`
       }
-      <form class="followup" id="panel-room-form" style="margin-top:8px;">
-        <input class="input" id="panel-room-input" type="text" value="${escapeHtml(roomsDraft)}" placeholder="Post to #${escapeHtml(targetChannel)}…" />
-        <button class="btn" type="submit">Post</button>
+      <form class="flight-dock" id="panel-room-form" style="margin-top:8px;border:1px solid var(--s-line);border-radius:6px;">
+        <input class="flight-dock-input" id="panel-room-input" type="text" value="${escapeHtml(roomsDraft)}" placeholder="Message #${escapeHtml(targetChannel)}…" />
+        <button class="flight-dock-btn ${roomsDraft.trim() ? "" : "flight-dock-btn-idle"}" type="submit">Post</button>
       </form>
     </section>
   `;
@@ -614,38 +621,41 @@ function renderDecisionsTab(canContext: boolean, canMessage: boolean): string {
   return `
     <section class="section">
       <div class="sec-bar"><span class="sec-head">Open Decisions</span><span class="muted-dim">${list.length}</span></div>
+      <div class="decision-list">
       ${list
         .map((d, idx) => {
           const id = String(d.id || d.questionId || d.taskId || `dec-${idx}`);
           const title = String(d.card?.title || d.title || d.question || d.prompt || `Decision ${id}`);
           const body = String(d.card?.summary || d.summary || d.context || "");
           const options: unknown[] = Array.isArray(d.card?.options) ? d.card.options : Array.isArray(d.options) ? d.options : [];
+          const kind = String(d.card?.kind || d.kind || "decision");
           return `
-            <div class="room-msg">
-              <div class="room-msg-head">
-                <div class="head-left">
-                  <span class="dot dot-warn"></span>
-                  <span class="agent">${escapeHtml(title)}</span>
+            <article class="decision decision-open">
+              <div class="decision-head">
+                <div style="min-width:0;">
+                  <div class="decision-title">${escapeHtml(title)}</div>
+                  <div class="decision-meta"><span class="state-cell state-open">${dot("warn")}open</span><span>${escapeHtml(kind)}</span></div>
                 </div>
                 ${canContext ? `<button class="btn btn-ghost" data-attach-dec="${idx}" type="button">Attach</button>` : ""}
               </div>
-              ${body && body !== title ? `<div class="inspector-copy">${escapeHtml(body)}</div>` : ""}
+              ${body && body !== title ? `<div class="decision-body">${escapeHtml(body)}</div>` : ""}
               ${
                 options.length && canMessage
-                  ? `<div class="files" style="margin-top:6px;">
+                  ? `<div class="opt-row" role="group" aria-label="Answer options">
                       ${options
-                        .map((o) => {
+                        .map((o, i) => {
                           const lbl = typeof o === "string" ? o : String((o as any)?.label || (o as any)?.title || (o as any)?.id || "Option");
-                          return `<button class="btn" data-answer-dec="${escapeHtml(id)}" data-answer-val="${escapeHtml(lbl)}" type="button">${escapeHtml(lbl)}</button>`;
+                          return `<button class="opt-btn" data-answer-dec="${escapeHtml(id)}" data-answer-val="${escapeHtml(lbl)}" type="button">${i < 9 ? `<kbd class="opt-key">${i + 1}</kbd>` : ""}<span>${escapeHtml(lbl)}</span></button>`;
                         })
                         .join("")}
                     </div>`
                   : ""
               }
-            </div>
+            </article>
           `;
         })
         .join("")}
+      </div>
     </section>
   `;
 }
@@ -711,28 +721,47 @@ function render() {
   const canContext = Boolean(caps?.updateModelContext);
   const canMessage = Boolean(caps?.message);
 
+  const radarSessions: Array<Record<string, any>> = Array.isArray(radarData?.sessions) ? radarData.sessions : [];
+  const radarWorking = radarSessions.filter((s) => /work|run|active/.test(String(s.state || s.activity || s.status || ""))).length;
+  const roomsCount = Array.isArray(roomsData?.messages) ? roomsData.messages.length : 0;
+  const openDecisions = decisionsData?.length ?? 0;
+  const dsk = desktopData?.driveStatus as Record<string, any> | undefined;
+  const desktopLeaseActive = Boolean(dsk?.active || dsk?.activeLease || (Array.isArray(dsk?.leases) && dsk.leases.some((l: any) => l?.active || l?.state === "active")));
+  const tabButton = (key: typeof activeTab, label: string, count?: number, status?: "run" | "warn") => {
+    const on = activeTab === key;
+    return `<button class="tab ${on ? "active" : ""}" data-tab="${key}" type="button" role="tab" aria-selected="${on}" tabindex="${on ? 0 : -1}">${status ? `<span class="tab-dot tab-dot-${status}"></span>` : ""}${label}${count !== undefined ? ` <span class="tab-num${status === "warn" ? " tab-num-hot" : ""}">${count}</span>` : ""}</button>`;
+  };
+
   const showArtifactsSection = activeTab === "all" || activeTab === "artifacts";
   const showFlightsSection = activeTab === "all" || activeTab === "flights";
 
   root.innerHTML = `
     <div class="shell">
+      <div class="cp-sticky">
       <header class="topbar">
         <div class="brand">
           <span class="title">Scout</span>
-          ${liveCount > 0 ? `<span class="state-cell tone-run"><span class="dot dot-run"></span><span>${liveCount} live</span></span>` : ""}
+          <span class="brand-sep" aria-hidden="true"></span>
+          ${
+            liveCount > 0
+              ? `<span class="state-cell tone-run">${dot("run", true)}<span>${liveCount} live</span></span>`
+              : openDecisions > 0
+                ? `<span class="state-cell tone-warn">${dot("warn")}<span>${openDecisions} waiting on you</span></span>`
+                : `<span class="state-cell tone-muted">${dot("muted")}<span>Quiet</span></span>`
+          }
         </div>
         <button class="btn btn-ghost btn-icon-only btn-refresh${loading ? " btn-refresh-busy" : ""}" id="btn-refresh" type="button" title="Refresh" aria-label="Refresh"${loading ? ' aria-busy="true"' : ""}>${iconRefresh(refreshSpinning)}</button>
       </header>
 
       <nav class="tabbar" aria-label="Scout sections">
-        <div class="tabs">
-          <button class="tab ${activeTab === "all" ? "active" : ""}" data-tab="all" type="button">Overview</button>
-          <button class="tab ${activeTab === "radar" ? "active" : ""}" data-tab="radar" type="button">Radar</button>
-          <button class="tab ${activeTab === "flights" ? "active" : ""}" data-tab="flights" type="button">Flights <span class="tab-num">${allFlights.length}</span></button>
-          <button class="tab ${activeTab === "rooms" ? "active" : ""}" data-tab="rooms" type="button">Rooms</button>
-          <button class="tab ${activeTab === "decisions" ? "active" : ""}" data-tab="decisions" type="button">Decisions</button>
-          <button class="tab ${activeTab === "artifacts" ? "active" : ""}" data-tab="artifacts" type="button">Previews <span class="tab-num">${shows.length}</span></button>
-          <button class="tab ${activeTab === "desktop" ? "active" : ""}" data-tab="desktop" type="button">Desktop</button>
+        <div class="tabs" role="tablist">
+          ${tabButton("all", "Overview")}
+          ${tabButton("radar", "Radar", radarSessions.length || undefined, radarWorking > 0 ? "run" : undefined)}
+          ${tabButton("flights", "Flights", allFlights.length, liveCount > 0 ? "run" : undefined)}
+          ${tabButton("rooms", "Rooms", roomsCount || undefined)}
+          ${tabButton("decisions", "Decisions", openDecisions || undefined, openDecisions > 0 ? "warn" : undefined)}
+          ${tabButton("artifacts", "Previews", shows.length)}
+          ${tabButton("desktop", "Desktop", undefined, desktopLeaseActive ? "run" : undefined)}
         </div>
         ${
           showFlightsSection
@@ -744,6 +773,7 @@ function render() {
             : ""
         }
       </nav>
+      </div>
 
       ${
         statusBanner
@@ -972,7 +1002,23 @@ function render() {
       if (activeTab === "rooms" && !roomsData) void loadRoomsTab();
       if (activeTab === "decisions" && !decisionsData) void loadDecisionsTab();
       if (activeTab === "desktop" && !desktopData) void loadDesktopTab();
+      document.querySelector<HTMLButtonElement>(".tab.active")?.focus({ preventScroll: true });
     });
+    tabBtn.addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+      e.preventDefault();
+      const all = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-tab]"));
+      const i = all.indexOf(tabBtn);
+      all[(i + (e.key === "ArrowRight" ? 1 : all.length - 1)) % all.length]?.click();
+    });
+  }
+  // Keep the active tab visible in a narrow aux pane without scrolling the host frame.
+  const rail = document.querySelector<HTMLElement>(".tabs");
+  const activeTabEl = rail?.querySelector<HTMLElement>(".tab.active");
+  if (rail && activeTabEl) {
+    const left = activeTabEl.offsetLeft - rail.offsetLeft;
+    if (left < rail.scrollLeft) rail.scrollLeft = left - 8;
+    else if (left + activeTabEl.offsetWidth > rail.scrollLeft + rail.clientWidth - 18) rail.scrollLeft = left + activeTabEl.offsetWidth - rail.clientWidth + 26;
   }
 
   for (const row of Array.from(document.querySelectorAll<HTMLElement>("[data-panel-peek]"))) {

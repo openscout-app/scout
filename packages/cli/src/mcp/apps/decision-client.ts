@@ -1,4 +1,5 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps/app-with-deps";
+import { dot, esc, refreshButton, segRail } from "./ui-kit";
 
 type DecisionOption = string | { id?: string; label?: string; title?: string; description?: string };
 
@@ -33,14 +34,8 @@ let showAll = false;
 let decisions: DecisionItem[] = [];
 let loading = false;
 let notice: string | null = null;
-
-function esc(text: string): string {
-  return String(text ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
-}
+/** Decision id -> option label the operator picked in this session (sent to chat, awaiting the broker). */
+const sentAnswers = new Map<string, string>();
 
 function decisionState(d: DecisionItem): string {
   return String(d.state || d.status || "open").toLowerCase();
@@ -51,6 +46,57 @@ function toneFor(state: string): "ok" | "warn" | "err" | "muted" {
   if (state === "answered" || state === "approved") return "ok";
   if (state === "denied" || state === "failed") return "err";
   return "muted";
+}
+
+function isOpenState(state: string): boolean {
+  return state === "open" || state === "needs_material" || state === "pending";
+}
+
+function decisionId(d: DecisionItem, idx: number): string {
+  return d.id || d.questionId || d.taskId || `dec-${idx}`;
+}
+
+function renderDecision(d: DecisionItem, idx: number, canContext: boolean, canMessage: boolean): string {
+  const id = decisionId(d, idx);
+  const state = decisionState(d);
+  const kind = d.card?.kind || d.kind || "decision";
+  const title = d.card?.title || d.title || d.question || d.prompt || `Decision ${id}`;
+  const body = d.card?.summary || d.card?.prompt || d.summary || d.context || "";
+  const options = d.card?.options ?? d.options ?? [];
+  const isOpen = isOpenState(state);
+  const sent = sentAnswers.get(id);
+  const who = d.agent || d.senderId || "";
+  return `
+    <article class="decision ${isOpen ? "decision-open" : "decision-settled"}" data-decision-idx="${idx}" tabindex="${isOpen && options.length && canMessage ? 0 : -1}" aria-label="${esc(title)}">
+      <div class="decision-head">
+        <div style="min-width:0;">
+          <div class="decision-title">${esc(title)}</div>
+          <div class="decision-meta">
+            <span class="state-cell ${isOpen ? "state-open" : `tone-${toneFor(state)}`}">${dot(toneFor(state))}${esc(state.replaceAll("_", " "))}</span>
+            <span>${esc(kind)}</span>
+            ${who ? `<span>${esc(who)}</span>` : ""}
+          </div>
+        </div>
+        ${canContext ? `<button class="btn btn-ghost" data-attach-idx="${idx}" type="button">Attach</button>` : ""}
+      </div>
+      ${body && body !== title ? `<div class="decision-body">${esc(body)}</div>` : ""}
+      ${d.answer ? `<div class="decision-answer"><span class="kv-k">Answer</span><strong>${esc(d.answer)}</strong></div>` : ""}
+      ${
+        isOpen && options.length && canMessage
+          ? `<div class="opt-row" role="group" aria-label="Answer options">
+              ${options
+                .map((opt, i) => {
+                  const lbl = optionLabel(opt);
+                  const desc = typeof opt === "string" ? "" : opt.description || "";
+                  const picked = sent === lbl;
+                  return `<button class="opt-btn ${picked ? "opt-sent" : ""}" data-answer-id="${esc(id)}" data-answer-val="${esc(lbl)}" type="button" ${sent && !picked ? "disabled" : ""} ${desc ? `title="${esc(desc)}"` : ""}>${i < 9 ? `<kbd class="opt-key">${i + 1}</kbd>` : ""}<span>${esc(lbl)}</span>${picked ? `<span class="meta-tag">sent</span>` : ""}</button>`;
+                })
+                .join("")}
+            </div>`
+          : ""
+      }
+    </article>
+  `;
 }
 
 function optionLabel(opt: DecisionOption): string {
@@ -86,20 +132,24 @@ function render() {
   const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
   const canContext = Boolean(caps?.updateModelContext);
   const canMessage = Boolean(caps?.message);
+  const openIdx: number[] = [];
+  const settledIdx: number[] = [];
+  decisions.forEach((d, i) => (isOpenState(decisionState(d)) ? openIdx : settledIdx).push(i));
 
   root.innerHTML = `
     <div class="flight-card">
       <div class="flight-head">
         <div class="head-left">
+          ${openIdx.length ? dot("warn") : ""}
           <span class="title">Operator Decisions</span>
-          <span class="muted-dim">${decisions.length} ${showAll ? "total" : "open"}</span>
+          <span class="head-sub">${openIdx.length} open${showAll && settledIdx.length ? ` · ${settledIdx.length} settled` : ""}</span>
         </div>
         <div class="head-right">
-          <button class="pill ${!showAll ? "pill-active" : ""}" data-filter="open" type="button">Open</button>
-          <button class="pill ${showAll ? "pill-active" : ""}" data-filter="all" type="button">All</button>
-          <button class="btn btn-ghost btn-icon-only ${loading ? "btn-refresh-busy" : ""}" id="btn-refresh" type="button" title="Refresh" aria-label="Refresh">
-            <svg class="btn-icon ${loading ? "btn-spin" : ""}" viewBox="0 0 16 16" fill="none"><path d="M13.25 8a5.25 5.25 0 1 1-1.35-3.52M13.25 2.75v2.75H10.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          </button>
+          ${segRail([
+            { key: "open", label: "Open", active: !showAll, attr: "data-filter" },
+            { key: "all", label: "All", active: showAll, attr: "data-filter" },
+          ])}
+          ${refreshButton(loading)}
         </div>
       </div>
 
@@ -108,47 +158,12 @@ function render() {
       <div class="flight-body">
         ${
           decisions.length === 0
-            ? `<div class="empty">No ${showAll ? "" : "open "}operator decision cards.</div>`
-            : decisions
-                .map((d, idx) => {
-                  const id = d.id || d.questionId || d.taskId || `dec-${idx}`;
-                  const state = decisionState(d);
-                  const kind = d.card?.kind || d.kind || "decision";
-                  const title = d.card?.title || d.title || d.question || d.prompt || `Decision ${id}`;
-                  const body = d.card?.summary || d.card?.prompt || d.summary || d.context || "";
-                  const options = d.card?.options ?? d.options ?? [];
-                  const isOpen = state === "open" || state === "needs_material" || state === "pending";
-                  return `
-                    <div class="room-msg">
-                      <div class="room-msg-head">
-                        <div class="head-left">
-                          <span class="dot dot-${toneFor(state)}"></span>
-                          <span class="agent">${esc(title)}</span>
-                          <span class="meta-tag">${esc(kind)}</span>
-                          <span class="muted-dim">${esc(state)}</span>
-                        </div>
-                        <div class="inline-actions">
-                          ${canContext ? `<button class="btn btn-ghost" data-attach-idx="${idx}" type="button">Attach</button>` : ""}
-                        </div>
-                      </div>
-                      ${body && body !== title ? `<div class="inspector-copy">${esc(body)}</div>` : ""}
-                      ${d.answer ? `<div class="muted">Answer: ${esc(d.answer)}</div>` : ""}
-                      ${
-                        isOpen && options.length && canMessage
-                          ? `<div class="files" style="margin-top: 6px;">
-                              ${options
-                                .map((opt) => {
-                                  const lbl = optionLabel(opt);
-                                  return `<button class="btn" data-answer-id="${esc(id)}" data-answer-val="${esc(lbl)}" type="button">${esc(lbl)}</button>`;
-                                })
-                                .join("")}
-                            </div>`
-                          : ""
-                      }
-                    </div>
-                  `;
-                })
-                .join("")
+            ? `<div class="empty">${showAll ? "No operator decision cards." : "Nothing waiting on you. Open asks will land here."}</div>`
+            : `<div class="decision-list">
+                ${openIdx.map((i) => renderDecision(decisions[i]!, i, canContext, canMessage)).join("")}
+                ${settledIdx.length ? `<div class="decision-divider">Settled · ${settledIdx.length}</div>` : ""}
+                ${settledIdx.map((i) => renderDecision(decisions[i]!, i, canContext, canMessage)).join("")}
+              </div>`
         }
       </div>
     </div>
@@ -163,10 +178,27 @@ function render() {
     btn.addEventListener("click", () => {
       const id = btn.dataset.answerId ?? "";
       const val = btn.dataset.answerVal ?? "";
+      sentAnswers.set(id, val);
+      notice = `Sent "${val}" to chat for ${id}.`;
+      render();
       void app.sendMessage({
         role: "user",
         content: [{ type: "text", text: `Answer Scout decision ${id}: ${val}` }],
       }).catch(() => {});
+    });
+  });
+
+  // Digit keys pick an option on the focused open card.
+  root.querySelectorAll<HTMLElement>("[data-decision-idx]").forEach((card) => {
+    card.addEventListener("keydown", (e) => {
+      if (e.target !== card || e.metaKey || e.ctrlKey || e.altKey) return;
+      const n = Number(e.key);
+      if (!Number.isInteger(n) || n < 1 || n > 9) return;
+      const opt = card.querySelectorAll<HTMLButtonElement>(".opt-btn")[n - 1];
+      if (opt && !opt.disabled) {
+        e.preventDefault();
+        opt.click();
+      }
     });
   });
 

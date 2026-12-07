@@ -1,5 +1,6 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps/app-with-deps";
 import { z } from "zod";
+import { avatar, branchTag, dot, esc, hostTag, refreshButton, segRail } from "./ui-kit";
 
 type RadarSession = {
   id?: string;
@@ -70,14 +71,6 @@ let peekLoadingRef: string | null = null;
 let loading = false;
 let notice: string | null = null;
 let nudgeDraft = "";
-
-function esc(text: string): string {
-  return String(text ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
-}
 
 function relAge(ts?: number): string {
   if (!ts) return "—";
@@ -224,20 +217,22 @@ function renderBriefBlock(brief: SessionBrief, canContext: boolean, canMessage: 
   const blockers = brief.blockers ?? [];
   const actions = brief.recentActions ?? [];
   const ref = brief.ref || "session";
+  const repo = brief.repo ? basename(brief.repo) : "";
   return `
-    <div class="inspector">
+    <div class="inspector brief">
       <div class="kv-grid">
-        ${brief.harness ? `<span class="kv-k">Harness</span><span class="kv-v">${esc(brief.harness)}</span>` : ""}
-        ${brief.nodeId ? `<span class="kv-k">Host</span><span class="kv-v">${esc(brief.nodeId)}</span>` : ""}
-        ${brief.repo || brief.branch ? `<span class="kv-k">Repo</span><span class="kv-v">${esc([brief.repo, brief.branch].filter(Boolean).join(" · "))}</span>` : ""}
-        ${brief.goal ? `<span class="kv-k">Goal</span><span class="kv-v">${esc(brief.goal)}</span>` : ""}
-        ${brief.latestIntent ? `<span class="kv-k">Latest</span><span class="kv-v">${esc(brief.latestIntent)}</span>` : ""}
+        ${brief.goal ? `<span class="kv-k">Goal</span><span class="kv-v kv-prose">${esc(brief.goal)}</span>` : ""}
+        ${brief.latestIntent ? `<span class="kv-k">Latest</span><span class="kv-v kv-prose">${esc(brief.latestIntent)}</span>` : ""}
+        ${repo || brief.branch ? `<span class="kv-k">Repo</span><span class="kv-v"><span class="tag-row">${repo ? `<span>${esc(repo)}</span>` : ""}${branchTag(brief.branch)}</span></span>` : ""}
+        ${brief.harness || brief.nodeId ? `<span class="kv-k">Runs</span><span class="kv-v"><span class="tag-row">${brief.harness ? `<span>${esc(brief.harness)}</span>` : ""}${hostTag(brief.nodeId ?? "")}</span></span>` : ""}
+        <span class="kv-k">Ref</span><span class="kv-v">${esc(ref)}</span>
       </div>
       ${blockers.length ? `<div class="err-quote">${blockers.map((b) => `• ${esc(b)}`).join("\n")}</div>` : ""}
       ${
         files.length
           ? `<div class="files">
               ${files.slice(0, 8).map((f) => `<button class="pill" data-open-file="${esc(f)}" type="button" title="${esc(f)}">${esc(basename(f))}</button>`).join("")}
+              ${files.length > 8 ? `<span class="muted-dim">+${files.length - 8}</span>` : ""}
             </div>`
           : ""
       }
@@ -252,19 +247,29 @@ function renderBriefBlock(brief: SessionBrief, canContext: boolean, canMessage: 
             </div>`
           : ""
       }
-      <div class="inline-actions">
-        ${canContext ? `<button class="btn" data-attach-ref="${esc(ref)}" type="button">Attach Brief</button>` : ""}
-        ${canMessage ? `<button class="btn" data-nudge-ref="${esc(ref)}" type="button">Ask in Chat</button>` : ""}
-      </div>
+      ${
+        canContext || canMessage
+          ? `<div class="inline-actions">
+              ${canContext ? `<button class="btn" data-attach-ref="${esc(ref)}" type="button">Attach brief</button>` : ""}
+              ${canMessage ? `<button class="btn btn-ghost" data-nudge-ref="${esc(ref)}" type="button">Ask in chat</button>` : ""}
+            </div>`
+          : ""
+      }
     </div>
   `;
 }
 
+const GROUP_TONE: Record<string, { tone: string; cls: string }> = {
+  "Waiting on Operator": { tone: "warn", cls: "radar-group-waiting" },
+  "Working Now": { tone: "run", cls: "radar-group-working" },
+  "Recent Sessions": { tone: "muted", cls: "radar-group-recent" },
+};
+
 function renderSessionRows(title: string, list: RadarSession[], canContext: boolean, canMessage: boolean): string {
   if (!list.length) return "";
   return `
-    <div class="section">
-      <div class="sec-bar"><span class="sec-head">${esc(title)}</span><span class="muted-dim">${list.length}</span></div>
+    <div class="section radar-group ${GROUP_TONE[title]?.cls ?? ""}">
+      <div class="sec-bar"><span class="sec-head sec-head-dot">${dot(GROUP_TONE[title]?.tone ?? "muted", title === "Working Now")}${esc(title)}</span><span class="muted-dim">${list.length}</span></div>
       <div class="ledger-rule"></div>
       ${list
         .map((s) => {
@@ -276,21 +281,24 @@ function renderSessionRows(title: string, list: RadarSession[], canContext: bool
           const headline = s.headline || s.goal || s.latestIntent || s.summary || (s.repo ? `${basename(s.repo)}${s.branch ? ` (${s.branch})` : ""}` : "—");
           const isOpen = expandedRef === ref;
           const brief = peekCache.get(ref);
+          const live = tone === "run";
           return `
-            <div class="ledger-row ledger-row-radar ${isOpen ? "selected" : ""}" data-peek-ref="${esc(ref)}" data-peek-host="${esc(host)}">
+            <div class="ledger-row ledger-row-radar ${isOpen ? "selected" : ""}" data-peek-ref="${esc(ref)}" data-peek-host="${esc(host)}" role="button" tabindex="0" aria-expanded="${isOpen}">
               <div class="cell-primary">
-                <span class="chev">${isOpen ? "▾" : "▸"}</span>
-                <span class="dot dot-${tone}"></span>
-                <span class="row-label">${esc(label)}</span>
-                ${host ? `<span class="row-id-tag">@${esc(host)}</span>` : ""}
+                <svg class="chev ${isOpen ? "chev-open" : ""}" viewBox="0 0 10 10" aria-hidden="true"><path d="M3.5 2l3 3-3 3" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                ${dot(tone, live)}
+                <span class="row-label" title="${esc(ref)}">${esc(label)}</span>
               </div>
-              <span class="row-sub">${esc(headline)}</span>
-              <span class="muted-dim col-r">${esc(relAge(s.updatedAt ?? s.lastActivityAt))}</span>
+              <div class="radar-row-main">
+                <span class="row-sub" title="${esc(headline)}">${esc(headline)}</span>
+                ${host || s.branch ? `<span class="tag-row">${hostTag(host)}${branchTag(s.branch)}</span>` : ""}
+              </div>
+              <span class="muted-dim col-r" title="${live ? "active" : "last activity"}">${esc(relAge(s.updatedAt ?? s.lastActivityAt))}</span>
             </div>
             ${
               isOpen
                 ? peekLoadingRef === ref
-                  ? `<div class="inspector"><div class="empty">Loading session brief…</div></div>`
+                  ? `<div class="inspector brief"><div class="empty">Loading session brief…</div></div>`
                   : renderBriefBlock(
                       brief ?? {
                         ref,
@@ -330,13 +338,13 @@ function renderMachines(machines: MeshMachine[], canContext: boolean, canMessage
           const tone = online ? "ok" : "err";
           const projects = (m.projects ?? []).slice(0, 6);
           return `
-            <div class="inspector" style="padding-left: 8px;">
+            <div class="host-card">
               <div class="head">
                 <div class="head-left">
-                  <span class="dot dot-${tone}"></span>
+                  ${avatar(name, "avatar-sm")}
                   <span class="agent">${esc(name)}</span>
-                  ${m.local || m.isLocal ? `<span class="meta-tag">local</span>` : ""}
-                  <span class="muted-dim">${esc(online ? (m.status || "online") : (m.reason || "unreachable"))}</span>
+                  ${m.local || m.isLocal ? `<span class="host-tag host-tag-local">local</span>` : ""}
+                  <span class="state-cell tone-${tone}">${dot(tone)}<span class="muted-dim">${esc(online ? (m.status || "online") : (m.reason || "unreachable"))}${typeof m.activeCount === "number" && m.activeCount > 0 ? ` · ${m.activeCount} active` : ""}</span></span>
                 </div>
                 <div class="head-right">
                   ${canContext ? `<button class="btn btn-ghost" data-attach-host="${esc(name)}" type="button">Attach</button>` : ""}
@@ -381,16 +389,17 @@ function render() {
     <div class="flight-card">
       <div class="flight-head">
         <div class="head-left">
+          ${working.length ? dot("run", true) : waiting.length ? dot("warn") : ""}
           <span class="title">Scout Radar</span>
-          <span class="muted-dim">${isSingleBrief ? "brief" : `${totalSessions} sessions · ${machines.length} hosts`}</span>
+          <span class="head-sub">${isSingleBrief ? "brief" : `${working.length ? `${working.length} live · ` : ""}${totalSessions} sessions${machines.length ? ` · ${machines.length} hosts` : ""}`}</span>
         </div>
         <div class="head-right">
-          <button class="pill ${mode === "local" ? "pill-active" : ""}" data-mode="local" type="button">Local</button>
-          <button class="pill ${mode === "fleet" ? "pill-active" : ""}" data-mode="fleet" type="button">Fleet</button>
-          <button class="pill ${mode === "hosts" ? "pill-active" : ""}" data-mode="hosts" type="button">Hosts</button>
-          <button class="btn btn-ghost btn-icon-only ${loading ? "btn-refresh-busy" : ""}" id="btn-refresh" type="button" title="Refresh" aria-label="Refresh">
-            <svg class="btn-icon ${loading ? "btn-spin" : ""}" viewBox="0 0 16 16" fill="none"><path d="M13.25 8a5.25 5.25 0 1 1-1.35-3.52M13.25 2.75v2.75H10.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          </button>
+          ${segRail([
+            { key: "local", label: "Local", active: mode === "local", attr: "data-mode" },
+            { key: "fleet", label: "Fleet", active: mode === "fleet", attr: "data-mode" },
+            { key: "hosts", label: "Hosts", active: mode === "hosts", count: machines.length || undefined, attr: "data-mode" },
+          ])}
+          ${refreshButton(loading)}
         </div>
       </div>
 
@@ -433,9 +442,18 @@ function render() {
   document.getElementById("btn-refresh")?.addEventListener("click", () => void refresh());
 
   root.querySelectorAll<HTMLElement>("[data-peek-ref]").forEach((row) => {
-    row.addEventListener("click", () => {
+    const toggle = () => {
       const ref = row.dataset.peekRef;
-      if (ref) void togglePeek(ref, row.dataset.peekHost || undefined);
+      if (ref) void togglePeek(ref, row.dataset.peekHost || undefined).then(() => {
+        root.querySelector<HTMLElement>(`[data-peek-ref="${CSS.escape(ref)}"]`)?.focus({ preventScroll: true });
+      });
+    };
+    row.addEventListener("click", toggle);
+    row.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        toggle();
+      }
     });
   });
 

@@ -1,4 +1,5 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps/app-with-deps";
+import { dot, esc, refreshButton } from "./ui-kit";
 
 type WindowItem = {
   windowId?: number;
@@ -40,14 +41,6 @@ let data: Record<string, any> = {};
 let pin: PinTarget | null = null;
 let loading = false;
 let notice: string | null = null;
-
-function esc(text: string): string {
-  return String(text ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
-}
 
 function activeLeaseFrom(sc: Record<string, any>): Record<string, any> | null {
   const ds = sc.driveStatus ?? sc.status?.drive ?? sc.status;
@@ -119,22 +112,28 @@ function renderStageMap(displays: DisplayItem[], windows: WindowItem[]): string 
   const totalH = Math.max(1, maxY - minY);
   const svgW = 560;
   const svgH = Math.max(140, Math.min(260, Math.round((totalH / totalW) * svgW)));
-  const scale = Math.min((svgW - 16) / totalW, (svgH - 16) / totalH);
-  const tx = (x: number) => 8 + (x - minX) * scale;
-  const ty = (y: number) => 8 + (y - minY) * scale;
+  const scale = Math.min((svgW - 24) / totalW, (svgH - 24) / totalH);
+  const offX = (svgW - totalW * scale) / 2;
+  const offY = (svgH - totalH * scale) / 2;
+  const tx = (x: number) => offX + (x - minX) * scale;
+  const ty = (y: number) => offY + (y - minY) * scale;
 
   return `
     <div class="section">
       <div class="sec-bar">
         <span class="sec-head">Window Stage</span>
-        <span class="muted-dim">${windows.length} windows</span>
+        <span class="muted-dim">${windows.length} windows${displays.length ? ` · ${displays.length} display${displays.length === 1 ? "" : "s"}` : ""}</span>
       </div>
       <div class="stage-canvas">
         <svg viewBox="0 0 ${svgW} ${svgH}" width="100%" height="${svgH}" preserveAspectRatio="xMidYMid meet">
           ${displays
             .map((d, i) => {
               const b = d.bounds ?? { x: 0, y: 0, width: d.width ?? 1440, height: d.height ?? 900 };
-              return `<rect x="${tx(b.x)}" y="${ty(b.y)}" width="${Math.max(4, b.width * scale)}" height="${Math.max(4, b.height * scale)}" rx="4" fill="var(--s-bg)" stroke="var(--s-line-strong)" stroke-dasharray="3 3" /><text x="${tx(b.x) + 6}" y="${ty(b.y) + 13}" fill="var(--s-ink-3)" font-size="9.5" font-family="var(--s-mono)">Display ${d.index ?? i}</text>`;
+              const x = tx(b.x);
+              const y = ty(b.y);
+              const w = Math.max(4, b.width * scale);
+              const h = Math.max(4, b.height * scale);
+              return `<rect class="stage-display-bezel" x="${x - 3}" y="${y - 3}" width="${w + 6}" height="${h + 6}" rx="6" /><rect class="stage-display-screen" x="${x}" y="${y}" width="${w}" height="${h}" rx="3" /><text x="${x + w - 6}" y="${y + h - 6}" text-anchor="end" fill="var(--s-ink-3)" font-size="9" font-family="var(--s-mono)">${esc(d.name || `Display ${d.index ?? i}`)}${b.width ? ` · ${b.width}×${b.height}` : ""}</text>`;
             })
             .join("")}
           ${[...windows]
@@ -147,17 +146,22 @@ function renderStageMap(displays: DisplayItem[], windows: WindowItem[]): string 
               const rw = Math.max(12, b.width * scale);
               const rh = Math.max(12, b.height * scale);
               const isFront = idx === windows.length - 1;
+              const name = w.app || w.bundleId || `#${w.windowId}`;
+              const maxChars = Math.max(0, Math.floor((rw - 10) / 5.6));
+              const label = name.length > maxChars ? `${name.slice(0, Math.max(0, maxChars - 1))}…` : name;
               return `
-                <g class="stage-win">
-                  <rect x="${rx}" y="${ry}" width="${rw}" height="${rh}" rx="3" fill="var(--s-surface)" fill-opacity="0.88" stroke="${isFront ? "var(--s-accent)" : "var(--s-line-strong)"}" stroke-width="${isFront ? 1.4 : 1}" />
-                  <text x="${rx + 5}" y="${ry + 13}" fill="var(--s-ink-1)" font-size="9.5" font-family="var(--s-sans)">${esc((w.app || w.bundleId || `#${w.windowId}`).slice(0, 22))}</text>
+                <g class="stage-win ${isFront ? "stage-win-front" : ""}" tabindex="0" role="button" data-attach-win="${esc(`${name} (windowId=${w.windowId}, bundleId=${w.bundleId})`)}" aria-label="${esc(name)}">
+                  <title>${esc(name)}${b.width ? ` · ${b.width}×${b.height} @ ${b.x},${b.y}` : ""}</title>
+                  <rect class="stage-win-frame" x="${rx}" y="${ry}" width="${rw}" height="${rh}" rx="3" fill="var(--s-surface)" fill-opacity="0.9" stroke="var(--s-line-strong)" stroke-width="${isFront ? 1.4 : 1}" />
+                  ${rh > 14 ? `<rect x="${rx}" y="${ry}" width="${rw}" height="${Math.min(11, rh)}" rx="3" fill="var(--s-hover)" />` : ""}
+                  ${maxChars > 2 && rh > 14 ? `<text x="${rx + 5}" y="${ry + 8.5}" fill="${isFront ? "var(--s-ink-1)" : "var(--s-ink-2)"}" font-size="8.5" font-weight="${isFront ? 600 : 450}" font-family="var(--s-sans)">${esc(label)}</text>` : ""}
                 </g>
               `;
             })
             .join("")}
         </svg>
       </div>
-      <div class="files" style="margin-top: 6px;">
+      <div class="files" style="margin-top: 8px;">
         ${windows
           .slice(0, 10)
           .map((w) => `<button class="pill" data-attach-win="${esc(`${w.app || w.bundleId} (windowId=${w.windowId}, bundleId=${w.bundleId})`)}" type="button">${esc(w.app || w.bundleId || `#${w.windowId}`)}</button>`)
@@ -167,7 +171,25 @@ function renderStageMap(displays: DisplayItem[], windows: WindowItem[]): string 
   `;
 }
 
+function hudHtml(p: PinTarget, live: boolean): string {
+  const flip = `${p.pctX > 72 ? " viewport-hud-flip-x" : ""}${p.pctY > 80 ? " viewport-hud-flip-y" : ""}`;
+  return `<span class="viewport-hud${live ? " viewport-hud-live" : ""}${flip}" style="left:${p.pctX}%;top:${p.pctY}%;">x ${p.pxX} · y ${p.pxY}</span>`;
+}
+
+let escBound = false;
+function bindEscape() {
+  if (escBound) return;
+  escBound = true;
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && pin) {
+      pin = null;
+      render();
+    }
+  });
+}
+
 function render() {
+  bindEscape();
   const root = document.getElementById("app");
   if (!root) return;
 
@@ -187,16 +209,14 @@ function render() {
     <div class="flight-card">
       <div class="flight-head">
         <div class="head-left">
-          <span class="dot dot-${lease ? "run" : available ? "ok" : "err"}"></span>
+          ${dot(lease ? "run" : available ? "ok" : "err", Boolean(lease))}
           <span class="title">Scout Computer</span>
           ${bundleLabel ? `<span class="meta-tag">${esc(bundleLabel)}</span>` : ""}
         </div>
         <div class="head-right">
           ${lease ? `<button class="btn btn-ghost" id="btn-pip" type="button">PiP</button><button class="btn btn-ghost" id="btn-release" type="button">Release</button>` : ""}
           ${windows.length ? `<button class="btn btn-ghost" id="btn-undo" type="button">Undo WM</button>` : ""}
-          <button class="btn btn-ghost btn-icon-only ${loading ? "btn-refresh-busy" : ""}" id="btn-refresh" type="button" title="Refresh" aria-label="Refresh">
-            <svg class="btn-icon ${loading ? "btn-spin" : ""}" viewBox="0 0 16 16" fill="none"><path d="M13.25 8a5.25 5.25 0 1 1-1.35-3.52M13.25 2.75v2.75H10.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          </button>
+          ${refreshButton(loading)}
         </div>
       </div>
 
@@ -205,32 +225,43 @@ function render() {
       <div class="flight-body">
         ${
           lease
-            ? `<div class="kv-grid">
-                <span class="kv-k">Lease</span><span class="kv-v">${esc(String(lease.leaseId || lease.id || "active"))}</span>
-                ${lease.task ? `<span class="kv-k">Task</span><span class="kv-v">${esc(String(lease.task))}</span>` : ""}
-                ${Array.isArray(lease.targets) ? `<span class="kv-k">Targets</span><span class="kv-v">${esc(lease.targets.join(", "))}</span>` : ""}
-                ${Array.isArray(lease.tiers) ? `<span class="kv-k">Tiers</span><span class="kv-v">${esc(lease.tiers.join(", "))}</span>` : ""}
+            ? `<div class="lease-strip lease-strip-active" role="status">
+                ${dot("run", true)}
+                <span class="lease-label">Driving</span>
+                <span class="lease-sep"></span>
+                <span class="lease-task" title="${esc(String(lease.task || ""))}">${esc(String(lease.task || "Active drive lease"))}</span>
+                ${Array.isArray(lease.targets) && lease.targets.length ? `<span class="meta-tag">${esc(lease.targets.join(", "))}</span>` : ""}
+                ${Array.isArray(lease.tiers) && lease.tiers.length ? `<span class="meta-tag">${esc(lease.tiers.join("/"))}</span>` : ""}
+                <span class="meta-tag" title="Lease id">${esc(String(lease.leaseId || lease.id || "active").slice(0, 12))}</span>
               </div>`
             : status
-              ? `<div class="info-strip"><span>${available ? "Scout Computer reachable · no active drive lease" : "Scout Computer unavailable on this host"}</span></div>`
+              ? `<div class="lease-strip" role="status">
+                  ${dot(available ? "ok" : "err")}
+                  <span class="lease-label">${available ? "Idle" : "Unavailable"}</span>
+                  <span class="lease-sep"></span>
+                  <span class="lease-task">${available ? "Scout Computer reachable · no active drive lease" : "Scout Computer unavailable on this host"}</span>
+                </div>`
               : ""
         }
 
         ${
           preview?.dataUri
-            ? `<div class="viewport-frame" id="viewport-frame" title="Click anywhere to place a target coordinate pin">
-                <img class="viewport-img" id="viewport-img" src="${preview.dataUri}" alt="${esc(preview.name || "Capture")}" />
-                ${pin ? `<span class="viewport-pin" style="left:${pin.pctX}%;top:${pin.pctY}%;"></span>` : ""}
+            ? `<div class="viewport-frame ${pin ? "has-pin" : ""}" id="viewport-frame">
+                <img class="viewport-img" id="viewport-img" src="${preview.dataUri}" alt="${esc(preview.name || "Capture")}" draggable="false" />
+                <span class="viewport-guide viewport-guide-x" id="vp-guide-x" style="left:${pin ? pin.pctX : 50}%;"></span>
+                <span class="viewport-guide viewport-guide-y" id="vp-guide-y" style="top:${pin ? pin.pctY : 50}%;"></span>
+                ${pin ? `<span class="viewport-pin" style="left:${pin.pctX}%;top:${pin.pctY}%;"></span>${hudHtml(pin, false)}` : ""}
+                <span class="viewport-hud viewport-hud-live" id="vp-hud-live" hidden></span>
               </div>
               <div class="info-strip">
                 <span class="muted-dim">${
                   pin
-                    ? `Target pin: (${pin.pxX}, ${pin.pxY}) · ${pin.pctX.toFixed(1)}%, ${pin.pctY.toFixed(1)}%`
-                    : "Click anywhere on the capture to pin exact coordinates."
+                    ? `Pinned (${pin.pxX}, ${pin.pxY}) · ${pin.pctX.toFixed(1)}%, ${pin.pctY.toFixed(1)}% · Esc clears`
+                    : "Click the capture to pin a target coordinate."
                 }</span>
                 <div class="inline-actions">
-                  ${pin && canContext ? `<button class="btn" id="btn-attach-pin" type="button">Attach Point</button>` : ""}
-                  ${pin && canMessage ? `<button class="btn" id="btn-click-pin" type="button">Click Here</button>` : ""}
+                  ${pin && canContext ? `<button class="btn" id="btn-attach-pin" type="button">Attach point</button>` : ""}
+                  ${pin && canMessage ? `<button class="btn btn-follow-active" id="btn-click-pin" type="button">Click here</button>` : ""}
                 </div>
               </div>`
             : ""
@@ -247,6 +278,32 @@ function render() {
   document.getElementById("btn-undo")?.addEventListener("click", () => void runControl("undo_wm"));
 
   const img = document.getElementById("viewport-img") as HTMLImageElement | null;
+  const liveHud = document.getElementById("vp-hud-live");
+  const gx = document.getElementById("vp-guide-x");
+  const gy = document.getElementById("vp-guide-y");
+  img?.addEventListener("mousemove", (e) => {
+    const rect = img.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const relX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const relY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    const natW = img.naturalWidth || rect.width;
+    const natH = img.naturalHeight || rect.height;
+    if (!pin) {
+      if (gx) gx.style.left = `${relX * 100}%`;
+      if (gy) gy.style.top = `${relY * 100}%`;
+    }
+    if (liveHud) {
+      liveHud.hidden = false;
+      liveHud.textContent = `${Math.round(relX * natW)}, ${Math.round(relY * natH)}`;
+      liveHud.style.left = `${relX * 100}%`;
+      liveHud.style.top = `${relY * 100}%`;
+      liveHud.classList.toggle("viewport-hud-flip-x", relX > 0.72);
+      liveHud.classList.toggle("viewport-hud-flip-y", relY > 0.8);
+    }
+  });
+  img?.addEventListener("mouseleave", () => {
+    if (liveHud) liveHud.hidden = true;
+  });
   img?.addEventListener("click", (e) => {
     const rect = img.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
@@ -282,12 +339,20 @@ function render() {
     }).catch(() => {});
   });
 
-  root.querySelectorAll<HTMLElement>("[data-attach-win]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const desc = btn.dataset.attachWin ?? "";
+  root.querySelectorAll<Element>("[data-attach-win]").forEach((btn) => {
+    const attach = () => {
+      const desc = btn.getAttribute("data-attach-win") ?? "";
       void app.updateModelContext({ content: [{ type: "text", text: `Window: ${desc}` }] }).catch(() => {});
       notice = `Attached ${desc}.`;
       render();
+    };
+    btn.addEventListener("click", attach);
+    btn.addEventListener("keydown", (e) => {
+      const k = (e as KeyboardEvent).key;
+      if (k === "Enter" || k === " ") {
+        e.preventDefault();
+        attach();
+      }
     });
   });
 }

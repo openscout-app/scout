@@ -1,0 +1,64 @@
+/**
+ * Small shared markup helpers for the Scout MCP App clients. Each client is
+ * bundled on its own, so this module stays dependency-free and tiny.
+ */
+
+export function esc(text: unknown): string {
+  return String(text ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+/** Stable hue (0–359) for an author or host label, so monograms stay consistent across renders. */
+export function hueFor(label: string): number {
+  let h = 0;
+  for (let i = 0; i < label.length; i++) h = (h * 31 + label.charCodeAt(i)) >>> 0;
+  return h % 360;
+}
+
+/** Two-letter monogram from an agent id such as `codex.scout@mini` or `session-abc`. */
+export function monogram(label: string): string {
+  const base = String(label || "?").replace(/@.*$/, "");
+  const parts = base.split(/[.\-_/\s]+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0]![0]! + parts[1]![0]!).toUpperCase();
+  return base.slice(0, 2).toUpperCase() || "?";
+}
+
+export function avatar(label: string, extraClass = ""): string {
+  return `<span class="avatar ${extraClass}" style="--av-h:${hueFor(label)}" aria-hidden="true">${esc(monogram(label))}</span>`;
+}
+
+export function hostTag(host: string, local = false): string {
+  if (!host) return "";
+  return `<span class="host-tag${local ? " host-tag-local" : ""}" title="Host ${esc(host)}">${esc(host)}</span>`;
+}
+
+export function branchTag(branch?: string): string {
+  if (!branch) return "";
+  return `<span class="branch-tag" title="Branch ${esc(branch)}"><svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="5" cy="3.5" r="1.6" stroke="currentColor" stroke-width="1.3"/><circle cx="5" cy="12.5" r="1.6" stroke="currentColor" stroke-width="1.3"/><circle cx="11" cy="5.5" r="1.6" stroke="currentColor" stroke-width="1.3"/><path d="M5 5.1v5.8M11 7.1c0 2.4-2.2 2.9-6 3.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg><span>${esc(branch)}</span></span>`;
+}
+
+/** Status dot; `live` adds the soft pulse ring used for working sessions. */
+export function dot(tone: string, live = false): string {
+  return `<span class="dot dot-${tone}${live ? " dot-live" : ""}"></span>`;
+}
+
+export function refreshButton(loading: boolean, extraClass = ""): string {
+  return `<button class="btn btn-ghost btn-icon-only ${extraClass} ${loading ? "btn-refresh-busy" : ""}" id="btn-refresh" type="button" title="Refresh" aria-label="Refresh"${loading ? ' aria-busy="true"' : ""}>
+    <svg class="btn-icon ${loading ? "btn-spin" : ""}" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13.25 8a5.25 5.25 0 1 1-1.35-3.52M13.25 2.75v2.75H10.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+  </button>`;
+}
+
+/** Underline segmented rail used in card heads instead of a row of boxed pills. */
+export function segRail(items: Array<{ key: string; label: string; active: boolean; count?: number | string; attr: string }>): string {
+  return `<div class="seg" role="tablist">${items
+    .map(
+      (it) =>
+        `<button class="seg-btn${it.active ? " seg-active" : ""}" ${it.attr}="${esc(it.key)}" role="tab" aria-selected="${it.active}" type="button">${esc(it.label)}${
+          it.count !== undefined && it.count !== "" && it.count !== 0 ? `<span class="seg-num">${esc(it.count)}</span>` : ""
+        }</button>`,
+    )
+    .join("")}</div>`;
+}
