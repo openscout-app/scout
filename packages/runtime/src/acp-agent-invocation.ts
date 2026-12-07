@@ -114,6 +114,7 @@ export function acpTurnCeilingMs(
 }
 
 const activeAcpSessions = new Map<string, Promise<AcpPoolEntry>>();
+const sleepingAcpSessions = new Map<string, Promise<void>>();
 
 /** Only a native idle observation proves this pool entry can accept another turn. */
 export async function hasLiveAcpWorker(poolKey: string): Promise<boolean> {
@@ -197,6 +198,8 @@ async function closeEntry(entryPromise: Promise<AcpPoolEntry>): Promise<void> {
 
 async function entryForInvocation(options: AcpAgentInvocationOptions): Promise<AcpPoolEntry> {
   const key = resolvedPoolKey(options);
+  const sleeping = sleepingAcpSessions.get(key);
+  if (sleeping) await sleeping.catch(() => undefined);
   const fingerprint = sessionFingerprint(options);
   let detachedNativeSessionId: string | undefined;
   const continuation = warmWorkerContinuation.getStore();
@@ -312,6 +315,27 @@ export async function invokeAcpAgent(
   });
 
   return await waitForRequesterResult(turn, options.timeoutMs, options.label);
+}
+
+/** Only sleep the exact idle incarnation whose native id the broker can resume. */
+export async function idleAcpWorker(poolKey: string, nativeSessionId: string) {
+  const pending = activeAcpSessions.get(poolKey);
+  if (!pending) return undefined;
+  const entry = await pending.catch(() => undefined);
+  if (!entry?.client.nativeAttention?.canResume?.()) return undefined;
+  const idle = () => {
+    const state = entry.client.nativeAttention?.observe();
+    return activeAcpSessions.get(poolKey) === pending && state?.state === "idle" && state.sessionId === nativeSessionId;
+  };
+  if (!idle()) return undefined;
+  return async (stillCurrent: () => boolean) => {
+    if (!idle() || !stillCurrent()) return false;
+    activeAcpSessions.delete(poolKey);
+    const sleeping = entry.client.close().finally(() => { sleepingAcpSessions.delete(poolKey); });
+    sleepingAcpSessions.set(poolKey, sleeping);
+    await sleeping;
+    return true;
+  };
 }
 
 export async function shutdownAcpAgentSession(input: {

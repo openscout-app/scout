@@ -112,10 +112,9 @@ the broker writer or routing path.
 - every five minutes, sweep exact Scout-owned stale-process evidence: expired managed
   process leases and orphaned duplicate `_oscout-pair._tcp` advertisements that
   have a live replacement; set `OPENSCOUT_PROCESS_SWEEP=0` only for debugging
-- the supervised broker separately sweeps idle cardless sessions every five
-  minutes and retires them after 24 hours with no endpoint, flight, work-item,
-  or question activity; tune with `OPENSCOUT_CARDLESS_SESSION_IDLE_TTL_MS` and
-  `OPENSCOUT_CARDLESS_SESSION_SWEEP_INTERVAL_MS`
+- the supervised broker separately puts idle workers to sleep without
+  removing their registrations; see [runtime sessions](runtime-sessions.agent.md)
+  for the idle time limits and worker cap
 - SIGINT/SIGTERM → `stopping` → terminate child (12s budget) → `stopped`
 - forwards optional launch env: mesh, node, tailscale, web portal hosts
 

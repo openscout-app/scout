@@ -317,6 +317,7 @@ export class PiAdapter extends BaseAdapter {
     const child = await spawnHarnessProcess("pi", args, {
       cwd: this.config.cwd,
       env,
+      ownedGroup: true,
     });
     this.process = child;
 
@@ -386,11 +387,10 @@ export class PiAdapter extends BaseAdapter {
   }
 
   async shutdown(): Promise<void> {
-    if (this.process && !this.process.killed) {
-      this.process.kill();
-    }
+    const child = this.process;
     this.process = null;
     this.setStatus("closed");
+    await child?.stopOwnedGroup?.();
   }
 
   // ---------------------------------------------------------------------------

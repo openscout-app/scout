@@ -1,3 +1,4 @@
+import { isolateStdioProcessGroup, ownedStdioProcessCleanup } from "../owned-stdio-process.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { connect, type Socket } from "node:net";
@@ -85,8 +86,10 @@ export function spawnCodexAppServerStdioConnection(input: {
   const child: ChildProcessWithoutNullStreams = spawn(input.executable, input.args, {
     cwd: input.cwd,
     env: input.env,
+    detached: isolateStdioProcessGroup,
     stdio: ["pipe", "pipe", "pipe"],
   });
+  const stop = ownedStdioProcessCleanup(child);
   let handlers: CodexAppServerConnectionHandlers | null = input.handlers;
   let lineBuffer = "";
 
@@ -130,17 +133,9 @@ export function spawnCodexAppServerStdioConnection(input: {
       if (paused) { child.stdout.pause(); child.stderr.pause(); }
       else { child.stdout.resume(); child.stderr.resume(); }
     },
-    async close() {
-      if (child.exitCode !== null || child.killed) return;
-      child.kill("SIGTERM");
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGKILL");
-      }
-    },
+    close: stop,
     detach() {
       handlers = null;
-      child.removeAllListeners();
       child.stdout.removeAllListeners();
       child.stderr.removeAllListeners();
     },

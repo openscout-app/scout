@@ -1,3 +1,4 @@
+import { isolateStdioProcessGroup, ownedStdioProcessCleanup } from "../local/owned-stdio-process.js";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import type { Subprocess } from "bun";
 
@@ -14,6 +15,7 @@ export interface HarnessProcess {
     write(chunk: string): void;
   };
   kill(signal?: number | NodeJS.Signals): void;
+  stopOwnedGroup?: () => Promise<void>;
   onError(handler: (error: Error) => void): void;
   onExit(handler: (code: number | null, signal: NodeJS.Signals | null) => void): void;
   readStdoutLines(onLine: (line: string) => void, onEnd?: () => void): void;
@@ -24,6 +26,7 @@ export interface HarnessProcess {
 }
 
 export interface HarnessSpawnOptions {
+  ownedGroup?: boolean;
   cwd?: string;
   env?: ProcessEnv;
   stdin?: "pipe" | "ignore";
@@ -36,7 +39,7 @@ export async function spawnHarnessProcess(
   args: readonly string[],
   options: HarnessSpawnOptions,
 ): Promise<HarnessProcess> {
-  if (typeof Bun !== "undefined") {
+  if (!options.ownedGroup && typeof Bun !== "undefined") {
     return wrapBunProcess(Bun.spawn([command, ...args], {
       cwd: options.cwd,
       env: options.env,
@@ -47,15 +50,19 @@ export async function spawnHarnessProcess(
   }
 
   const { spawn } = await import("node:child_process");
-  return wrapNodeProcess(spawn(command, [...args], {
+  const child = spawn(command, [...args], {
     cwd: options.cwd,
     env: options.env,
+    detached: options.ownedGroup && isolateStdioProcessGroup,
     stdio: [
       options.stdin ?? "pipe",
       options.stdout ?? "pipe",
       options.stderr ?? "pipe",
     ],
-  }) as ChildProcessWithoutNullStreams);
+  }) as ChildProcessWithoutNullStreams;
+  const wrapped = wrapNodeProcess(child);
+  if (options.ownedGroup) wrapped.stopOwnedGroup = ownedStdioProcessCleanup(child);
+  return wrapped;
 }
 
 function wrapBunProcess(child: Subprocess<"pipe", "pipe", "pipe">): HarnessProcess {

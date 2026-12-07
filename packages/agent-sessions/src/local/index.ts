@@ -1,3 +1,4 @@
+export { closeOwnedStdioProcessGroups, isolateStdioProcessGroup, ownedStdioProcessCleanup } from "./owned-stdio-process.js";
 import type { AcpPermissionToolCall } from "../protocol/primitives.js";
 import { AcpAdapter } from "../adapters/acp/adapter.js";
 import { randomUUID } from "node:crypto";
@@ -190,7 +191,7 @@ export type LocalAgentClient = {
   close(): Promise<void>;
   interrupt?(): void;
   isAlive?(): boolean;
-  nativeAttention?: { observe: () => { state: "idle" | "active" | "unknown" | "gone"; sessionId?: string; turnId?: string; token: string; steer: boolean }; submit: AcpAdapter["submitExisting"] };
+  nativeAttention?: { canResume?: () => boolean; observe: () => { state: "idle" | "active" | "unknown" | "gone"; sessionId?: string; turnId?: string; token: string; steer: boolean }; submit: AcpAdapter["submitExisting"] };
 };
 
 type LocalAdapterSpec = {
@@ -1003,6 +1004,7 @@ export async function createLocalAgentClient(
 
   return {
     nativeAttention: {
+      canResume: () => nativeAdapter?.canReopenSession() ?? false,
       observe: () => !nativeAdapter || closed ? { state: "unknown", steer: false, token: "" }
         : pendingTurns && nativeAdapter.observeExisting().state === "idle" ? { state: "unknown", steer: false, token: "" } : nativeAdapter.observeExisting(),
       submit: (expected, action, prompt) => !nativeAdapter || closed || pendingTurns

@@ -1,3 +1,5 @@
+import { backgroundCodexMcpOverrides } from "./codex-app-server.js";
+
 import { configureManagedPermissionHandler, withManagedPermissionContext } from "./managed-permission.js";
 import type { InvocationRequest } from "@openscout/protocol";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -2241,4 +2243,20 @@ describe("ensureCodexAppServerAgentOnline", () => {
     await shutdownCodexAppServerAgent(options);
   });
 
+});
+
+test("background MCP profile disables inherited heavy helpers without disabling Scout", () => {
+  expect(backgroundCodexMcpOverrides(`
+[mcp_servers.scout]
+command = "scout"
+args = ["mcp"]
+[mcp_servers.computer]
+command = "node"
+args = ["/opt/scout tools/cua-repl.mjs"]
+[mcp_servers.studio]
+command = "bun"
+args = ["/opt/scout-studio.mjs", "mcp"]
+[mcp_servers.custom]
+command = "custom-mcp"
+`)).toEqual(["-c", "mcp_servers.computer.enabled=false", "-c", "mcp_servers.studio.enabled=false"]);
 });

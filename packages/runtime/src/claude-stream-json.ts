@@ -1,3 +1,4 @@
+import { isolateStdioProcessGroup, ownedStdioProcessCleanup } from "@openscout/agent-sessions/local";
 import { appendBoundedLog } from "@openscout/agent-sessions/local/bounded-log";
 import type { RuntimeTimer } from "./portable-types.js";
 import { randomUUID } from "node:crypto";
@@ -993,6 +994,8 @@ class ClaudeStreamJsonSession {
     );
   }
 
+  private stopProcess: (() => Promise<void>) | undefined;
+
   async shutdown(options: { resetSession?: boolean } = {}): Promise<void> {
     const turn = this.activeTurn;
     this.activeTurn = null;
@@ -1000,16 +1003,15 @@ class ClaudeStreamJsonSession {
       turn.reject(new Error(`Claude stream-json session for ${this.options.agentName} was shut down.`));
     }
 
-    const child = this.process;
+    const stop = this.stopProcess;
+    this.stopProcess = undefined;
     this.process = null;
     this.starting = null;
     this.startGeneration += 1;
     this.lineBuffer = "";
     this.resumedSessionId = null;
 
-    if (child && !child.killed && child.exitCode === null) {
-      child.kill();
-    }
+    await stop?.();
 
     if (options.resetSession) {
       this.claudeSessionId = null;
@@ -1088,12 +1090,14 @@ class ClaudeStreamJsonSession {
       child = spawn(claudeExecutable, args, {
         cwd: this.options.cwd,
         stdio: "pipe",
+        detached: isolateStdioProcessGroup,
         env,
       });
     } catch (error) {
       throw new Error(`Failed to spawn claude: ${errorMessage(error)}`);
     }
 
+    this.stopProcess = ownedStdioProcessCleanup(child);
     this.liveRevision++;
     this.process = child;
 

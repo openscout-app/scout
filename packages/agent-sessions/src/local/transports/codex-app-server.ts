@@ -2280,6 +2280,17 @@ export class CodexAppServerClient {
     return this.queuedOperations === 0 && this.isIdleIgnoringQueue();
   }
 
+  canParkIdle(): boolean {
+    return this.isIdle() && this.threadIsDurable();
+  }
+
+  parkIdle(reason: string, stillIdle: () => boolean): Promise<boolean> {
+    if (!this.canParkIdle() || !stillIdle()) return Promise.resolve(false);
+    this.liveRevision++;
+    return this.enqueue(() => this.queuedOperations === 1 && this.isIdleIgnoringQueue() && stillIdle()
+      ? this.transport.park(reason) : Promise.resolve(false));
+  }
+
   private parkIfIdle(idleParkMs: number): void {
     this.idleTimer = null;
     if (!this.isIdle()) return;
@@ -2584,7 +2595,9 @@ export function getOrCreateCodexAppServerClient(options: CodexAppServerSessionOp
 export function existingCodexNativeSession(agentName: string, sessionId: string) {
   const client = codexAppServerClients.get(`${agentName}:${sessionId}`);
   if (!client) return undefined;
-  return { observe: () => client.observeExisting(),
+  return { canParkIdle: () => client.canParkIdle(),
+    parkIdle: (reason: string, stillIdle: () => boolean) => client.parkIdle(reason, stillIdle),
+    observe: () => client.observeExisting(),
     submit: (expected: { sessionId: string; token: string }, action: "revive" | "steer", prompt: string) => client.submitExisting(expected, action, prompt) };
 }
 
