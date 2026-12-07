@@ -56,6 +56,7 @@ export function renderMcpCommandHelp(): string {
     "pass a comma-separated list, for example --profile git,work. Available groups:",
     `  ${Object.keys(LOCAL_MCP_TOOL_GROUPS).join(", ")}`,
     "The flag overrides OPENSCOUT_MCP_PROFILE. Use --profile default for no groups.",
+    "--profile computer serves only the computer-use (scua_*) tools, for hosts such as T3 Code.",
     "",
     "Route with tool fields, not quoted handles in the body. Use ask for tasks,",
     "ask with fyi=true for news, and reply by ref to answer an existing task.",

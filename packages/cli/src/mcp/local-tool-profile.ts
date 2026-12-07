@@ -38,9 +38,21 @@ export const LOCAL_MCP_TOOL_GROUPS = {
 
 export type LocalMcpProfile = { name: string; includes: (tool: string) => boolean };
 
+/**
+ * Computer use alone: the `scua_*` tools and nothing else. For hosts that bring
+ * their own agents and threads (T3 Code, other IDEs) and only want Scout to see
+ * and drive apps, browsers and windows on this Mac.
+ */
+export const COMPUTER_PROFILE_TOOLS: readonly string[] = SCOUT_MCP_LOCAL_DEFAULT_TOOLS.filter(tool => tool.startsWith("scua_"));
+
 export function resolveLocalMcpProfile(value = "default"): LocalMcpProfile {
   const groups = new Set(value.split(",").map(part => part.trim()));
   if (groups.size === 1 && groups.has("full")) return { name: "full", includes: () => true };
+  if (groups.has("computer")) {
+    if (groups.size !== 1) throw new ScoutCliError(`Invalid MCP profile "${value}". Use computer on its own.`);
+    const tools = new Set(COMPUTER_PROFILE_TOOLS);
+    return { name: "computer", includes: tool => tools.has(tool) };
+  }
   groups.delete("default");
   const names = [...groups].sort();
   const tools = new Set<string>(SCOUT_MCP_LOCAL_DEFAULT_TOOLS);
