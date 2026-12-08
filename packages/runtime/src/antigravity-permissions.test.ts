@@ -75,6 +75,7 @@ describe("readAntigravityPermissionRulesFromPaths", () => {
     });
     expect(paths).toEqual([
       "/home/alice/.gemini/antigravity-cli/settings.json",
+      "/home/alice/.gemini/settings.json",
       "/work/repo/.gemini/settings.json",
       "/work/extra/.gemini/settings.json",
     ]);
@@ -90,6 +91,8 @@ describe("isAllowedByAntigravityPermissionRules", () => {
     };
     expect(isAllowedByAntigravityPermissionRules("run_command", { CommandLine: "scout" }, rules)).toBe(true);
     expect(isAllowedByAntigravityPermissionRules("run_command", { CommandLine: "scout ask --project /repo --harness codex" }, rules)).toBe(true);
+    expect(isAllowedByAntigravityPermissionRules("run_command", { CommandLine: "/usr/local/bin/scout ask --project /repo --harness codex" }, rules)).toBe(true);
+    expect(isAllowedByAntigravityPermissionRules("run_command", { CommandLine: "./scout ask --project /repo" }, rules)).toBe(false);
     expect(isAllowedByAntigravityPermissionRules("run_command", { CommandLine: "git push origin feat/fix" }, rules)).toBe(true);
     expect(isAllowedByAntigravityPermissionRules("run_command", { CommandLine: "gh pr list --state open" }, rules)).toBe(true);
     expect(isAllowedByAntigravityPermissionRules("run_command", { CommandLine: "bun test packages/runtime" }, rules)).toBe(true);
