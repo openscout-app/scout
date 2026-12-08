@@ -3633,6 +3633,14 @@ export const SCOUT_MCP_INSTRUCTIONS = [
   "- When Scout cannot do what you need, say which call failed and how, instead of working around it silently.",
 ].join("\n");
 
+/** Instructions for the computer-only profile, which serves no coordination tools. */
+export const SCOUT_COMPUTER_MCP_INSTRUCTIONS = [
+  "Scout computer use: see and drive apps, browsers and windows on the operator's Mac.",
+  SCOUT_MCP_INSTRUCTIONS.split("\n").filter(line => line.includes("scua_")).join("\n"),
+  "- Release every lease with `scua_drive_release` when you are done, with a one-line summary of what you did.",
+  "- When Scout cannot do what you need, say which call failed and how, instead of working around it silently.",
+].join("\n");
+
 export function createScoutMcpServer(options: {
   defaultCurrentDirectory: string;
   env?: NodeJS.ProcessEnv;
@@ -3647,11 +3655,16 @@ export function createScoutMcpServer(options: {
     ...options.dependencies,
   };
 
+  // Tool exposure policy must gate registration itself, not a later
+  // tools/list projection: an unregistered tool rejects tools/call too.
+  const toolFilter = options.toolFilter ?? resolveLocalMcpProfile(env.OPENSCOUT_MCP_PROFILE).includes;
+  const computerOnly = !toolFilter("ask") && toolFilter("scua_act");
+
   const server = new McpServer({
     name: "openscout",
     version: SCOUT_APP_VERSION,
   }, {
-    instructions: SCOUT_MCP_INSTRUCTIONS,
+    instructions: computerOnly ? SCOUT_COMPUTER_MCP_INSTRUCTIONS : SCOUT_MCP_INSTRUCTIONS,
   });
 
   if (options.sessionScope) sessionScopeResolvers.set(server, options.sessionScope);
@@ -3663,9 +3676,6 @@ export function createScoutMcpServer(options: {
     previousOnClose?.();
   };
 
-  // Tool exposure policy must gate registration itself, not a later
-  // tools/list projection: an unregistered tool rejects tools/call too.
-  const toolFilter = options.toolFilter ?? resolveLocalMcpProfile(env.OPENSCOUT_MCP_PROFILE).includes;
   const registerTool = server.registerTool.bind(server) as (...args: unknown[]) => unknown;
   server.registerTool = ((name: string, ...rest: unknown[]) => {
     if (!toolFilter(name)) return undefined;

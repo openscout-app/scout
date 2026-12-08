@@ -44,6 +44,10 @@ OPENSCOUT_MCP_PROFILE=sessions scout mcp serve
 scout mcp install --host codex --profile full --force
 ```
 
+`--profile computer`, on its own, serves only the computer-use `scua_*` tools
+and none of the coordination tools. It is for hosts that bring their own
+agents and threads, such as T3 Code (see `arach/t3-cua`).
+
 The flag overrides `OPENSCOUT_MCP_PROFILE`; `--profile default` explicitly
 selects the 54 default tools. Use `full` on its own. Unknown names and empty selections
 are errors. The deprecated `invocations_ask` requires **both** `full` and
