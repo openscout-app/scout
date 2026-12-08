@@ -1,0 +1,214 @@
+#!/usr/bin/env bun
+/**
+ * Unified one-command deployment wrapper for Scout MCP Apps & ADE plugins.
+ *
+ * 1. Regenerates all 8 target packages from `plugins/shared/` via `generateAllPlugins()`.
+ * 2. Syncs full plugin / skill directories for installed hosts on this machine:
+ *    - Antigravity (`~/.gemini/config/plugins/scout-antigravity`)
+ *    - Claude Desktop, T3 Code, Cursor, OpenCode, Hermes skills & MCP configs
+ *    - Codex & Claude Code via `scout mcp install`
+ *
+ * Usage:
+ *   bun run deploy:plugins [--dry-run] [--force] [--no-build] [--profile <sel>] [--host <name>...]
+ */
+import { spawnSync } from "node:child_process";
+import { cpSync, existsSync, mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+
+import { generateAllPlugins } from "./build-plugins.ts";
+import {
+  installScoutMcpForHosts,
+  parseMcpInstallCommandOptions,
+  type ScoutMcpInstallHost,
+} from "../packages/cli/src/cli/commands/mcp-install.ts";
+
+export interface DeployAction {
+  target: string;
+  kind: "plugin-dir" | "skill-dir" | "mcp-config";
+  status: "installed" | "already_installed" | "skipped" | "failed";
+  detail: string;
+}
+
+export function syncDirectoryIfParentExists(input: {
+  target: string;
+  kind: "plugin-dir" | "skill-dir";
+  src: string;
+  dest: string;
+  detectDir: string;
+  dryRun: boolean;
+  explicit: boolean;
+}): DeployAction {
+  if (!input.explicit && !existsSync(input.detectDir)) {
+    return {
+      target: input.target,
+      kind: input.kind,
+      status: "skipped",
+      detail: `Skipped ${input.target} ${input.kind}: ${input.detectDir} not found.`,
+    };
+  }
+  if (input.dryRun) {
+    return {
+      target: input.target,
+      kind: input.kind,
+      status: "installed",
+      detail: `Would sync ${input.src} -> ${input.dest}`,
+    };
+  }
+  mkdirSync(dirname(input.dest), { recursive: true });
+  cpSync(input.src, input.dest, { recursive: true, force: true });
+  return {
+    target: input.target,
+    kind: input.kind,
+    status: "installed",
+    detail: `Synced ${input.dest}`,
+  };
+}
+
+export function deployPlugins(options: {
+  repoRoot: string;
+  env?: NodeJS.ProcessEnv;
+  hosts?: ScoutMcpInstallHost[];
+  explicitHosts?: boolean;
+  profile?: ReturnType<typeof parseMcpInstallCommandOptions>["profile"];
+  dryRun?: boolean;
+  force?: boolean;
+  noBuild?: boolean;
+}): DeployAction[] {
+  const env = options.env ?? process.env;
+  const home = env.HOME || homedir();
+  const xdgConfig = env.XDG_CONFIG_HOME || join(home, ".config");
+  const dryRun = Boolean(options.dryRun);
+  const force = Boolean(options.force);
+  const explicit = Boolean(options.explicitHosts);
+
+  if (!options.noBuild) {
+    generateAllPlugins(options.repoRoot);
+  }
+
+  const actions: DeployAction[] = [];
+  const wanted = new Set<ScoutMcpInstallHost>(options.hosts ?? []);
+  const wants = (host: ScoutMcpInstallHost) => !explicit || wanted.size === 0 || wanted.has(host);
+
+  // 1. Full Antigravity plugin directory sync (hooks, rules, agents, skills, mcp_config)
+  if (wants("antigravity")) {
+    const agyAction = syncDirectoryIfParentExists({
+      target: "antigravity",
+      kind: "plugin-dir",
+      src: join(options.repoRoot, "plugins", "antigravity"),
+      dest: join(home, ".gemini", "config", "plugins", "scout-antigravity"),
+      detectDir: join(home, ".gemini", "config"),
+      dryRun,
+      explicit,
+    });
+    if (explicit || agyAction.status !== "skipped") {
+      actions.push(agyAction);
+    }
+  }
+
+  // 2. Shared designated-listener skill sync for config-file ADEs
+  const skillSrc = join(options.repoRoot, "plugins", "shared", "skills", "scout-listener");
+  const skillTargets: Array<{ host: ScoutMcpInstallHost; detectDir: string; dest: string }> = [
+    { host: "t3", detectDir: join(home, ".t3"), dest: join(home, ".t3", "skills", "scout-listener") },
+    { host: "cursor", detectDir: join(home, ".cursor"), dest: join(home, ".cursor", "skills", "scout-listener") },
+    { host: "opencode", detectDir: join(xdgConfig, "opencode"), dest: join(xdgConfig, "opencode", "skills", "scout-listener") },
+    { host: "hermes", detectDir: join(home, ".hermes"), dest: join(home, ".hermes", "skills", "scout-listener") },
+  ];
+  for (const st of skillTargets) {
+    if (!wants(st.host)) continue;
+    const skillAction = syncDirectoryIfParentExists({
+      target: st.host,
+      kind: "skill-dir",
+      src: skillSrc,
+      dest: st.dest,
+      detectDir: st.detectDir,
+      dryRun,
+      explicit,
+    });
+    if (explicit || skillAction.status !== "skipped") {
+      actions.push(skillAction);
+    }
+  }
+
+  // 3. Register `scout mcp` across all non-Antigravity targets (Antigravity gets its MCP config via the plugin bundle)
+  const mcpHosts = (options.hosts ?? []).filter((h) => h !== "antigravity");
+  if (mcpHosts.length > 0) {
+    const outcomes = installScoutMcpForHosts({
+      env,
+      hosts: mcpHosts,
+      profile: options.profile,
+      force,
+      dryRun,
+      run: (command, args) => {
+        const res = spawnSync(command, args, { env, encoding: "utf8", stdio: "pipe" });
+        return {
+          status: res.status,
+          stdout: res.stdout ?? "",
+          stderr: res.stderr ?? "",
+          error: res.error,
+        };
+      },
+    });
+    for (const outcome of outcomes) {
+      actions.push({
+        target: outcome.host,
+        kind: "mcp-config",
+        status: outcome.status,
+        detail: outcome.detail,
+      });
+    }
+  }
+
+  return actions;
+}
+
+if (import.meta.main) {
+  const rawArgs = process.argv.slice(2);
+  if (rawArgs.includes("--help") || rawArgs.includes("-h")) {
+    console.log(
+      [
+        "Usage: bun run deploy:plugins [--host <antigravity|claude|claude-desktop|t3|cursor|codex|opencode|hermes|zed>...] [--profile <sel>] [--force] [--dry-run] [--no-build]",
+        "",
+        "Rebuilds all generated Scout ADE plugin packages from plugins/shared/ and deploys",
+        "plugins, skills, and MCP server entries to every detected host on this machine.",
+      ].join("\n"),
+    );
+    process.exit(0);
+  }
+
+  const { values } = parseArgs({
+    args: rawArgs,
+    options: {
+      host: { type: "string", multiple: true },
+      profile: { type: "string" },
+      force: { type: "boolean" },
+      "dry-run": { type: "boolean" },
+      "no-build": { type: "boolean" },
+    },
+  });
+
+  const forwardedArgs: string[] = [];
+  for (const h of values.host ?? []) forwardedArgs.push("--host", h);
+  if (values.profile) forwardedArgs.push("--profile", values.profile);
+  if (values.force) forwardedArgs.push("--force");
+  if (values["dry-run"]) forwardedArgs.push("--dry-run");
+
+  const parsed = parseMcpInstallCommandOptions(forwardedArgs, process.env);
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const actions = deployPlugins({
+    repoRoot,
+    env: process.env,
+    hosts: parsed.hosts,
+    explicitHosts: Boolean(values.host?.length),
+    profile: parsed.profile,
+    dryRun: parsed.dryRun,
+    force: parsed.force,
+    noBuild: Boolean(values["no-build"]),
+  });
+
+  for (const a of actions) {
+    console.log(`[${a.target}:${a.kind}] (${a.status}) ${a.detail}`);
+  }
+}

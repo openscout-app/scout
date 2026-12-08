@@ -3,13 +3,13 @@
 `scout mcp` ships seven interactive **SEP-1865 MCP Apps** (`ui://scout/*`) bundled directly inside the CLI. When an MCP Apps host calls standard Scout tools (`ask`, `sessions_radar`, `messages_inbox`, `scua_screenshot`, `decision_read`, `show`, `scout_artifacts`), the host renders live interactive cards inline or in a persistent side pane. CLI and TUI hosts ignore `_meta.ui` and receive the same plain-text and `structuredContent` receipts with zero UI overhead.
 
 ```text
-                       plugins/shared/  (single canonical source)
-                                  │  bun run build:plugins
-          ┌───────────────────────┼───────────────────────┬──────────────────────┐
-          ▼                       ▼                       ▼                      ▼
-  plugins/antigravity     plugins/claude-code      plugins/cursor          plugins/codex
-  profile: ui (+apps)     profile: ui (+apps)      profile: ui (+apps)     profile: cli
-          └───────────────────────┴───────────────────────┴──────────────────────┘
+                           plugins/shared/  (single canonical source)
+                              │  bun run build:plugins / deploy:plugins
+   ┌──────────────┬───────────┼───────────┬──────────┬──────────┬──────────┬──────────┐
+   ▼              ▼           ▼           ▼          ▼          ▼          ▼          ▼
+antigravity  claude-code  claude-desk  t3-code    cursor     codex     opencode    hermes
+profile: ui  profile: ui  profile: ui  profile:ui profile:ui cli       cli         cli
+   └──────────────┴───────────┴───────────┴──────────┴──────────┴──────────┴──────────┘
                                           │ stdio
                                           ▼
                                      scout mcp
@@ -47,15 +47,16 @@ Configure `OPENSCOUT_MCP_PROFILE` based on whether the host renders SEP-1865 UI 
 
 | Host class | Profile | Behavior |
 | --- | --- | --- |
-| UI hosts (Antigravity, Claude Code UI, Cursor, Scout Desktop) | `default,chat,routing,operator,apps` | Exposes `scout_artifacts` side-pane entrypoints and app-only snapshot/control tools alongside inline `_meta.ui` cards. |
-| CLI and TUI hosts (Codex CLI, headless agents) | `default,chat,routing,operator` | Keeps context lean without app-only tools; tools still return full plain-text and `structuredContent` receipts. |
+| UI hosts (Antigravity, Claude Desktop, Claude Code UI, T3 Code, Cursor, Scout Desktop) | `default,chat,routing,operator,apps` | Exposes `scout_artifacts` side-pane entrypoints and app-only snapshot/control tools alongside inline `_meta.ui` cards. |
+| CLI and TUI hosts (Codex CLI, OpenCode, Hermes, headless agents) | `default,chat,routing,operator` | Keeps context lean without app-only tools; tools still return full plain-text and `structuredContent` receipts. |
 
-## Single-source ADE plugins
+## Single-source ADE plugins and deployment wrapper
 
-All ADE plugin packages are generated from [`plugins/shared/`](../plugins/shared) so manifests, rules, skills, and lifecycle hooks stay in lockstep across hosts. See [`plugins/README.md`](../plugins/README.md) for install commands per client.
+All eight ADE plugin packages are generated from [`plugins/shared/`](../plugins/shared) so manifests, rules, skills, and lifecycle hooks stay in lockstep across hosts. Use `bun run deploy:plugins` (or `scout mcp install --host <target>`) to deploy across every detected host on your machine. See [`plugins/README.md`](../plugins/README.md) for the full target matrix.
 
 ```bash
 bun run build:plugins
+bun run deploy:plugins --dry-run
 ```
 
 ## Hosting Scout MCP Apps in your own client
@@ -75,12 +76,15 @@ Scout Desktop and Scout Web use this exact pattern through their native `<McpApp
 # Re-bundle the 7 ui://scout/* single-file HTML apps
 bun packages/cli/src/mcp/apps/build-apps.ts
 
-# Regenerate all 4 ADE plugin folders from plugins/shared/
+# Regenerate all 8 ADE plugin folders from plugins/shared/
 bun run build:plugins
 
-# Typecheck and run MCP Apps + plugin generator tests
+# Preview or deploy across every detected local ADE
+bun run deploy:plugins --dry-run
+
+# Typecheck and run MCP Apps + plugin generator + host installer tests
 bun run --cwd packages/cli check
-bun test packages/cli/src/mcp/mcp-apps.test.ts scripts/build-plugins.test.ts
+bun test packages/cli/src/mcp/mcp-apps.test.ts scripts/build-plugins.test.ts packages/cli/src/cli/commands/mcp-install.test.ts
 
 # Rebuild the CLI distribution bundle
 bun run --cwd packages/cli build

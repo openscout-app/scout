@@ -256,11 +256,16 @@ describe("parseMcpInstallCommandOptions", () => {
     expect(parseMcpInstallCommandOptions(["--shared", "--host", "codex"], process.env).shared).toBe(true);
   });
 
-  test("accepts Antigravity and Zed and rejects unknown hosts", () => {
+  test("accepts Antigravity, Zed, Claude Desktop, T3 Code, Cursor, OpenCode, and Hermes and rejects unknown hosts", () => {
     expect(parseMcpInstallCommandOptions(["--host", "antigravity"], process.env).hosts).toEqual(["antigravity"]);
     expect(parseMcpInstallCommandOptions(["--host", "zed"], process.env).hosts).toEqual(["zed"]);
+    expect(parseMcpInstallCommandOptions(["--host", "claude-desktop"], process.env).hosts).toEqual(["claude-desktop"]);
+    expect(parseMcpInstallCommandOptions(["--host", "t3-code"], process.env).hosts).toEqual(["t3"]);
+    expect(parseMcpInstallCommandOptions(["--host", "cursor"], process.env).hosts).toEqual(["cursor"]);
+    expect(parseMcpInstallCommandOptions(["--host", "opencode"], process.env).hosts).toEqual(["opencode"]);
+    expect(parseMcpInstallCommandOptions(["--host", "hermes"], process.env).hosts).toEqual(["hermes"]);
     expect(() => parseMcpInstallCommandOptions(["--host", "vim"], process.env))
-      .toThrow("expected codex, claude, zed, or antigravity");
+      .toThrow("expected codex, claude, claude-desktop, t3, cursor, opencode, hermes, zed, or antigravity");
   });
 });
 
@@ -467,5 +472,131 @@ describe("installScoutMcpForHosts for Zed", () => {
       status: "skipped",
       detail: "Skipped zed: Zed not found.",
     });
+  });
+});
+
+describe("installScoutMcpForHosts for Claude Desktop, T3 Code, Cursor, OpenCode, and Hermes", () => {
+  const launch = { command: "/opt/scout/bin/scout", args: ["mcp"] };
+  const noopRun = () => ({ status: 0, stdout: "", stderr: "" });
+
+  test("merges mcpServers.scout with full UI profile into T3 Code and Claude Desktop configs and saves backups", () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-t3-claude-"));
+    const t3Path = join(dir, "t3-settings.json");
+    const desktopPath = join(dir, "claude_desktop_config.json");
+    writeFileSync(t3Path, JSON.stringify({ providerInstances: { claudeAgent: { enabled: true } } }, null, 2));
+
+    const outcomes = installScoutMcpForHosts({
+      env: process.env,
+      hosts: ["t3", "claude-desktop"],
+      force: false,
+      dryRun: false,
+      resolveHostPath: (host) => (host === "t3" ? t3Path : desktopPath),
+      resolveLaunchCommand: () => launch,
+      run: noopRun,
+    });
+    expect(outcomes.map((o) => o.status)).toEqual(["installed", "installed"]);
+    expect(existsSync(`${t3Path}.scout-backup`)).toBe(true);
+
+    const t3Json = JSON.parse(readFileSync(t3Path, "utf8"));
+    expect(t3Json.providerInstances.claudeAgent.enabled).toBe(true);
+    expect(t3Json.mcpServers.scout).toEqual({
+      command: "/opt/scout/bin/scout",
+      args: ["mcp"],
+      env: { OPENSCOUT_MCP_PROFILE: "default,chat,routing,operator,apps" },
+    });
+
+    const desktopJson = JSON.parse(readFileSync(desktopPath, "utf8"));
+    expect(desktopJson.mcpServers.scout.env.OPENSCOUT_MCP_PROFILE).toBe("default,chat,routing,operator,apps");
+
+    // Re-running without changes is idempotent
+    const second = installScoutMcpForHosts({
+      env: process.env,
+      hosts: ["t3", "claude-desktop"],
+      force: false,
+      dryRun: false,
+      resolveHostPath: (host) => (host === "t3" ? t3Path : desktopPath),
+      resolveLaunchCommand: () => launch,
+      run: noopRun,
+    });
+    expect(second.map((o) => o.status)).toEqual(["already_installed", "already_installed"]);
+  });
+
+  test("installs OpenCode mcp.scout and Hermes YAML mcp_servers.scout while preserving comments", () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-oc-hermes-"));
+    const ocPath = join(dir, "opencode.json");
+    const hermesPath = join(dir, "config.yaml");
+    writeFileSync(
+      hermesPath,
+      [
+        "# Personal Hermes config",
+        "model: claude-opus",
+        "mcp_servers:",
+        "  filesystem:",
+        '    command: "npx"',
+        '    args: ["-y", "@modelcontextprotocol/server-filesystem"]',
+        "other_flag: true",
+        "",
+      ].join("\n"),
+    );
+
+    const outcomes = installScoutMcpForHosts({
+      env: process.env,
+      hosts: ["opencode", "hermes"],
+      force: false,
+      dryRun: false,
+      resolveHostPath: (host) => (host === "opencode" ? ocPath : hermesPath),
+      resolveLaunchCommand: () => launch,
+      run: noopRun,
+    });
+    expect(outcomes.map((o) => o.status)).toEqual(["installed", "installed"]);
+
+    const ocJson = JSON.parse(readFileSync(ocPath, "utf8"));
+    expect(ocJson.$schema).toBe("https://opencode.ai/config.json");
+    expect(ocJson.mcp.scout).toEqual({
+      type: "local",
+      command: ["/opt/scout/bin/scout", "mcp"],
+      enabled: true,
+    });
+
+    const hermesText = readFileSync(hermesPath, "utf8");
+    expect(hermesText).toContain("# Personal Hermes config");
+    expect(hermesText).toContain("filesystem:");
+    expect(hermesText).toContain("  scout:\n    command: \"/opt/scout/bin/scout\"\n    args: [\"mcp\"]");
+    expect(hermesText).toContain("other_flag: true");
+
+    // Re-running is idempotent, and conflicting entry requires --force
+    const repeat = installScoutMcpForHosts({
+      env: process.env,
+      hosts: ["hermes"],
+      force: false,
+      dryRun: false,
+      resolveHostPath: () => hermesPath,
+      resolveLaunchCommand: () => launch,
+      run: noopRun,
+    });
+    expect(repeat[0]?.status).toBe("already_installed");
+
+    const conflict = installScoutMcpForHosts({
+      env: process.env,
+      hosts: ["hermes"],
+      force: false,
+      dryRun: false,
+      resolveHostPath: () => hermesPath,
+      resolveLaunchCommand: () => ({ command: "/other/scout", args: ["mcp"] }),
+      run: noopRun,
+    });
+    expect(conflict[0]?.status).toBe("skipped");
+
+    const forced = installScoutMcpForHosts({
+      env: process.env,
+      hosts: ["hermes"],
+      force: true,
+      dryRun: false,
+      resolveHostPath: () => hermesPath,
+      resolveLaunchCommand: () => ({ command: "/other/scout", args: ["mcp"] }),
+      run: noopRun,
+    });
+    expect(forced[0]?.status).toBe("installed");
+    expect(readFileSync(hermesPath, "utf8")).toContain('command: "/other/scout"');
   });
 });

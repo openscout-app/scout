@@ -1,0 +1,107 @@
+{
+  "generatedBy": "scripts/build-plugins.ts",
+  "version": "0.2.0",
+  "hostedChatUrl": "https://chat.openscout.app/mcp",
+  "profiles": {
+    "ui": "default,chat,routing,operator,apps",
+    "cli": "default,chat,routing,operator"
+  },
+  "targets": [
+    {
+      "id": "antigravity",
+      "displayName": "Antigravity",
+      "path": "plugins/antigravity",
+      "profileKind": "ui",
+      "profile": "default,chat,routing,operator,apps",
+      "mcpApps": "native",
+      "configFormat": "plugin.json + mcp_config.json + hooks.json",
+      "defaultUserConfig": "~/.gemini/config/plugins/scout-antigravity",
+      "installCommand": "bun run deploy:plugins --host antigravity",
+      "mcpInstallHost": "antigravity"
+    },
+    {
+      "id": "claude-code",
+      "displayName": "Claude Code",
+      "path": "plugins/claude-code",
+      "profileKind": "ui",
+      "profile": "default,chat,routing,operator,apps",
+      "mcpApps": "native",
+      "configFormat": ".claude-plugin/plugin.json + .mcp.json + hooks/hooks.json",
+      "defaultUserConfig": "~/.claude.json",
+      "installCommand": "claude plugin install ./plugins/claude-code",
+      "mcpInstallHost": "claude"
+    },
+    {
+      "id": "claude-desktop",
+      "displayName": "Claude Desktop",
+      "path": "plugins/claude-desktop",
+      "profileKind": "ui",
+      "profile": "default,chat,routing,operator,apps",
+      "mcpApps": "native",
+      "configFormat": "manifest.json (.mcpb v0.3) + claude_desktop_config.json",
+      "defaultUserConfig": "~/Library/Application Support/Claude/claude_desktop_config.json",
+      "installCommand": "scout mcp install --host claude-desktop",
+      "mcpInstallHost": "claude-desktop"
+    },
+    {
+      "id": "t3-code",
+      "displayName": "T3 Code",
+      "path": "plugins/t3-code",
+      "profileKind": "ui",
+      "profile": "default,chat,routing,operator,apps",
+      "mcpApps": "native",
+      "configFormat": "settings.json (mcpServers) + AGENTS.md + skills/",
+      "defaultUserConfig": "~/.t3/userdata/settings.json",
+      "installCommand": "scout mcp install --host t3",
+      "mcpInstallHost": "t3"
+    },
+    {
+      "id": "cursor",
+      "displayName": "Cursor",
+      "path": "plugins/cursor",
+      "profileKind": "ui",
+      "profile": "default,chat,routing,operator,apps",
+      "mcpApps": "native",
+      "configFormat": ".cursor-plugin/plugin.json + mcp.json + .cursor/rules/scout.mdc",
+      "defaultUserConfig": "~/.cursor/mcp.json",
+      "installCommand": "scout mcp install --host cursor",
+      "mcpInstallHost": "cursor"
+    },
+    {
+      "id": "codex",
+      "displayName": "Codex",
+      "path": "plugins/codex",
+      "profileKind": "cli",
+      "profile": "default,chat,routing,operator",
+      "mcpApps": "tools-only",
+      "configFormat": "config.toml + AGENTS.md + skills/",
+      "defaultUserConfig": "~/.codex/config.toml",
+      "installCommand": "scout mcp install --host codex",
+      "mcpInstallHost": "codex"
+    },
+    {
+      "id": "opencode",
+      "displayName": "OpenCode",
+      "path": "plugins/opencode",
+      "profileKind": "cli",
+      "profile": "default,chat,routing,operator",
+      "mcpApps": "tools-only",
+      "configFormat": "opencode.json + AGENTS.md + .opencode/skills/",
+      "defaultUserConfig": "~/.config/opencode/opencode.json",
+      "installCommand": "scout mcp install --host opencode",
+      "mcpInstallHost": "opencode"
+    },
+    {
+      "id": "hermes",
+      "displayName": "Hermes",
+      "path": "plugins/hermes",
+      "profileKind": "cli",
+      "profile": "default,chat,routing,operator",
+      "mcpApps": "tools-only",
+      "configFormat": "config.yaml (mcp_servers) + AGENTS.md + skills/",
+      "defaultUserConfig": "~/.hermes/config.yaml",
+      "installCommand": "scout mcp install --host hermes",
+      "mcpInstallHost": "hermes"
+    }
+  ]
+}

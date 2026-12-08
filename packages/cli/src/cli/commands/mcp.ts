@@ -46,7 +46,7 @@ export function renderMcpCommandHelp(): string {
     "Usage:",
     "  scout mcp [--profile <selection>] [--context-root <path>] [--notifications]",
     "  scout mcp serve [--profile <selection>] [--port <n>] [--host 127.0.0.1] [--idle-timeout <seconds>] [--notifications]",
-    "  scout mcp install [--profile <selection>] [--host <codex|claude|zed|antigravity>] [--shared] [--force] [--dry-run]",
+    "  scout mcp install [--profile <selection>] [--host <codex|claude|claude-desktop|t3|cursor|opencode|hermes|zed|antigravity>] [--shared] [--force] [--dry-run]",
     "",
     "Run a local MCP server over stdio, or use serve for one shared HTTP server.",
     "Both register the default coordination tools:",

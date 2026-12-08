@@ -156,7 +156,7 @@ multi-tenant or compliance boundary. Model inference remains with your provider.
 
 ## MCP Apps and ADE plugins
 
-`scout mcp` bundles seven interactive **SEP-1865 MCP Apps** (`ui://scout/*`) directly inside the CLI. On MCP Apps hosts (Antigravity, Claude, Cursor, and Scout Desktop), calling standard Scout tools renders live inline cards and a persistent **Scout** Control Plane side pane. CLI hosts ignore `_meta.ui` and receive plain-text and `structuredContent` receipts with zero UI overhead.
+`scout mcp` bundles seven interactive **SEP-1865 MCP Apps** (`ui://scout/*`) directly inside the CLI. On MCP Apps hosts (Antigravity, Claude Desktop, Claude Code, T3 Code, Cursor, and Scout Desktop), calling standard Scout tools renders live inline cards and a persistent **Scout MCP** Control Plane. CLI hosts (Codex, OpenCode, Hermes) ignore `_meta.ui` and receive plain-text and `structuredContent` receipts with zero UI overhead.
 
 | Surface | Resource | Triggered by |
 | --- | --- | --- |
@@ -166,14 +166,12 @@ multi-tenant or compliance boundary. Model inference remains with your provider.
 | Computer Viewport and Window Stage | `ui://scout/viewport.html` | `scua_status`, `scua_drive_status`, `scua_screenshot`, `scua_layer_snapshot`, `scua_wm_windows` |
 | Operator Decisions | `ui://scout/decision.html` | `decision_read` |
 | Show Preview (Atlas and Before/After) | `ui://scout/show-preview.html` | `show` |
-| Unified Scout Control Plane | `ui://scout/artifacts.html` | `scout_artifacts` (`aux_pane` and `global` sidebar) |
+| Unified Scout MCP Control Plane | `ui://scout/artifacts.html` | `scout_artifacts` (`aux_pane` and `global` sidebar) |
 
-All ADE plugin shells are generated from one canonical source in [`plugins/shared/`](./plugins/shared) via `bun run build:plugins`:
+All eight ADE plugin shells are generated from one canonical source in [`plugins/shared/`](./plugins/shared) via `bun run build:plugins` and deployed across detected hosts with `bun run deploy:plugins` (or `scout mcp install --host <target>`):
 
-- **Antigravity**: [`plugins/antigravity/`](./plugins/antigravity) (`OPENSCOUT_MCP_PROFILE=default,chat,routing,operator,apps`)
-- **Claude Code**: [`plugins/claude-code/`](./plugins/claude-code) (`OPENSCOUT_MCP_PROFILE=default,chat,routing,operator,apps`)
-- **Cursor**: [`plugins/cursor/`](./plugins/cursor) (`OPENSCOUT_MCP_PROFILE=default,chat,routing,operator,apps`)
-- **Codex**: [`plugins/codex/`](./plugins/codex) (`OPENSCOUT_MCP_PROFILE=default,chat,routing,operator`)
+- **UI / MCP Apps hosts (`default,chat,routing,operator,apps`)**: [Antigravity](./plugins/antigravity), [Claude Code](./plugins/claude-code), [Claude Desktop](./plugins/claude-desktop) (`.mcpb` v0.3 + config), [T3 Code](./plugins/t3-code), [Cursor](./plugins/cursor)
+- **CLI / Headless hosts (`default,chat,routing,operator`)**: [Codex](./plugins/codex), [OpenCode](./plugins/opencode), [Hermes](./plugins/hermes)
 
 Read the [MCP Apps guide](./docs/mcp-apps.md) and the [plugins catalog](./plugins/README.md) for architecture details, zero-token app-only tools, and custom host integration.
 

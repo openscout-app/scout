@@ -1,7 +1,18 @@
 #!/usr/bin/env bun
 /**
- * Generates thin host-specific plugin packages for Antigravity, Claude Code,
- * Cursor, and Codex from the single canonical source in `plugins/shared/`.
+ * Generates thin host-specific plugin packages for all core ADEs from the
+ * single canonical source in `plugins/shared/`:
+ *   - Antigravity      (`plugins/antigravity`)
+ *   - Claude Code      (`plugins/claude-code`)
+ *   - Claude Desktop   (`plugins/claude-desktop`)
+ *   - T3 Code          (`plugins/t3-code`)
+ *   - Cursor           (`plugins/cursor`)
+ *   - Codex            (`plugins/codex`)
+ *   - OpenCode         (`plugins/opencode`)
+ *   - Hermes           (`plugins/hermes`)
+ *
+ * Also writes `plugins/manifest.index.json` so `scripts/deploy-plugins.ts`
+ * and documentation consume one canonical target matrix.
  *
  * Run via: `bun run build:plugins`
  */
@@ -22,6 +33,19 @@ export interface SharedPluginManifest {
   hostedChatUrl: string;
   profiles: { ui: string; cli: string };
   suggestedPrompts: string[];
+}
+
+export interface PluginTargetDescriptor {
+  id: string;
+  displayName: string;
+  path: string;
+  profileKind: "ui" | "cli";
+  profile: string;
+  mcpApps: "native" | "tools-only";
+  configFormat: string;
+  defaultUserConfig: string;
+  installCommand: string;
+  mcpInstallHost: string;
 }
 
 function writeText(filePath: string, content: string): void {
@@ -55,7 +79,13 @@ function buildMcpServers(manifest: SharedPluginManifest, profile: string) {
   };
 }
 
-function buildReadme(targetLabel: string, installSnippet: string, manifest: SharedPluginManifest, profile: string): string {
+function buildReadme(
+  targetLabel: string,
+  installSnippet: string,
+  manifest: SharedPluginManifest,
+  profile: string,
+  extraNotes?: string,
+): string {
   return `# Scout for ${targetLabel}
 
 > Generated from \`plugins/shared/\` via \`bun run build:plugins\`. Do not edit generated files by hand.
@@ -70,10 +100,14 @@ ${manifest.description}
 \`\`\`bash
 ${installSnippet}
 \`\`\`
-`;
+${extraNotes ? `\n${extraNotes.trim()}\n` : ""}`;
 }
 
-export function generateAllPlugins(repoRoot: string): { targets: string[]; version: string } {
+export function generateAllPlugins(repoRoot: string): {
+  targets: string[];
+  version: string;
+  descriptors: PluginTargetDescriptor[];
+} {
   const sharedDir = join(repoRoot, "plugins", "shared");
   const manifest = JSON.parse(readFileSync(join(sharedDir, "manifest.json"), "utf8")) as SharedPluginManifest;
   const coreRules = readFileSync(join(sharedDir, "rules", "core.md"), "utf8");
@@ -81,6 +115,8 @@ export function generateAllPlugins(repoRoot: string): { targets: string[]; versi
   const listenerAgentSrc = join(sharedDir, "agents", "scout-listener.md");
   const listenerSkillSrc = join(sharedDir, "skills", "scout-listener");
   const logoSrc = join(sharedDir, "assets", "logo.svg");
+
+  const descriptors: PluginTargetDescriptor[] = [];
 
   // 1. Antigravity (`plugins/antigravity`)
   const agyDir = join(repoRoot, "plugins", "antigravity");
@@ -108,8 +144,20 @@ export function generateAllPlugins(repoRoot: string): { targets: string[]; versi
   writeText(join(agyDir, "rules", "AGENTS.md"), coreRules);
   writeText(
     join(agyDir, "README.md"),
-    buildReadme("Antigravity", "cp -R plugins/antigravity ~/.gemini/config/plugins/scout-antigravity", manifest, manifest.profiles.ui),
+    buildReadme("Antigravity", "bun run deploy:plugins --host antigravity", manifest, manifest.profiles.ui),
   );
+  descriptors.push({
+    id: "antigravity",
+    displayName: "Antigravity",
+    path: "plugins/antigravity",
+    profileKind: "ui",
+    profile: manifest.profiles.ui,
+    mcpApps: "native",
+    configFormat: "plugin.json + mcp_config.json + hooks.json",
+    defaultUserConfig: "~/.gemini/config/plugins/scout-antigravity",
+    installCommand: "bun run deploy:plugins --host antigravity",
+    mcpInstallHost: "antigravity",
+  });
 
   // 2. Claude Code (`plugins/claude-code`)
   const claudeDir = join(repoRoot, "plugins", "claude-code");
@@ -138,8 +186,110 @@ export function generateAllPlugins(repoRoot: string): { targets: string[]; versi
     join(claudeDir, "README.md"),
     buildReadme("Claude Code", "claude plugin install ./plugins/claude-code", manifest, manifest.profiles.ui),
   );
+  descriptors.push({
+    id: "claude-code",
+    displayName: "Claude Code",
+    path: "plugins/claude-code",
+    profileKind: "ui",
+    profile: manifest.profiles.ui,
+    mcpApps: "native",
+    configFormat: ".claude-plugin/plugin.json + .mcp.json + hooks/hooks.json",
+    defaultUserConfig: "~/.claude.json",
+    installCommand: "claude plugin install ./plugins/claude-code",
+    mcpInstallHost: "claude",
+  });
 
-  // 3. Cursor (`plugins/cursor`)
+  // 3. Claude Desktop (`plugins/claude-desktop`) — .mcpb Desktop Extension + claude_desktop_config.json
+  const claudeDesktopDir = join(repoRoot, "plugins", "claude-desktop");
+  writeJson(join(claudeDesktopDir, "manifest.json"), {
+    manifest_version: "0.3",
+    name: "openscout",
+    display_name: "Scout MCP",
+    version: manifest.version,
+    description: manifest.description,
+    author: manifest.author,
+    homepage: manifest.homepage,
+    repository: { type: "git", url: manifest.repository },
+    license: manifest.license,
+    icon: "assets/logo.svg",
+    server: {
+      type: "binary",
+      entry_point: "scout",
+      mcp_config: {
+        command: "scout",
+        args: ["mcp"],
+        env: {
+          OPENSCOUT_MCP_PROFILE: manifest.profiles.ui,
+        },
+      },
+    },
+    prompts: manifest.suggestedPrompts.map((text, index) => ({
+      name: `scout_prompt_${index + 1}`,
+      description: text,
+      text,
+    })),
+    compatibility: {
+      platforms: ["darwin", "linux"],
+    },
+  });
+  writeJson(join(claudeDesktopDir, "claude_desktop_config.json"), buildMcpServers(manifest, manifest.profiles.ui));
+  copyTree(logoSrc, join(claudeDesktopDir, "assets", "logo.svg"));
+  copyTree(listenerSkillSrc, join(claudeDesktopDir, "skills", "scout-listener"));
+  writeText(
+    join(claudeDesktopDir, "README.md"),
+    buildReadme(
+      "Claude Desktop",
+      "scout mcp install --host claude-desktop",
+      manifest,
+      manifest.profiles.ui,
+      "Claude Desktop renders all 7 bundled `ui://scout/*` SEP-1865 MCP Apps natively. `manifest.json` also conforms to the `.mcpb` Desktop Extension spec v0.3.",
+    ),
+  );
+  descriptors.push({
+    id: "claude-desktop",
+    displayName: "Claude Desktop",
+    path: "plugins/claude-desktop",
+    profileKind: "ui",
+    profile: manifest.profiles.ui,
+    mcpApps: "native",
+    configFormat: "manifest.json (.mcpb v0.3) + claude_desktop_config.json",
+    defaultUserConfig: "~/Library/Application Support/Claude/claude_desktop_config.json",
+    installCommand: "scout mcp install --host claude-desktop",
+    mcpInstallHost: "claude-desktop",
+  });
+
+  // 4. T3 Code (`plugins/t3-code`) — ~/.t3/userdata/settings.json + AGENTS.md + skills
+  const t3Dir = join(repoRoot, "plugins", "t3-code");
+  writeJson(join(t3Dir, "settings.json"), buildMcpServers(manifest, manifest.profiles.ui));
+  writeText(join(t3Dir, "AGENTS.md"), coreRules);
+  copyTree(listenerSkillSrc, join(t3Dir, "skills", "scout-listener"));
+  copyTree(logoSrc, join(t3Dir, "assets", "logo.svg"));
+  writeText(
+    join(t3Dir, "README.md"),
+    buildReadme(
+      "T3 Code",
+      "scout mcp install --host t3",
+      manifest,
+      manifest.profiles.ui,
+      "Merges `mcpServers.scout` into `~/.t3/userdata/settings.json` with the full UI profile (`OPENSCOUT_MCP_PROFILE=" +
+        manifest.profiles.ui +
+        "`) while preserving your existing T3 Code providers and settings.",
+    ),
+  );
+  descriptors.push({
+    id: "t3-code",
+    displayName: "T3 Code",
+    path: "plugins/t3-code",
+    profileKind: "ui",
+    profile: manifest.profiles.ui,
+    mcpApps: "native",
+    configFormat: "settings.json (mcpServers) + AGENTS.md + skills/",
+    defaultUserConfig: "~/.t3/userdata/settings.json",
+    installCommand: "scout mcp install --host t3",
+    mcpInstallHost: "t3",
+  });
+
+  // 5. Cursor (`plugins/cursor`)
   const cursorDir = join(repoRoot, "plugins", "cursor");
   writeJson(join(cursorDir, ".cursor-plugin", "plugin.json"), {
     name: "openscout",
@@ -160,10 +310,22 @@ export function generateAllPlugins(repoRoot: string): { targets: string[]; versi
   copyTree(listenerSkillSrc, join(cursorDir, "skills", "scout-listener"));
   writeText(
     join(cursorDir, "README.md"),
-    buildReadme("Cursor", "scout mcp install --client cursor", manifest, manifest.profiles.ui),
+    buildReadme("Cursor", "scout mcp install --host cursor", manifest, manifest.profiles.ui),
   );
+  descriptors.push({
+    id: "cursor",
+    displayName: "Cursor",
+    path: "plugins/cursor",
+    profileKind: "ui",
+    profile: manifest.profiles.ui,
+    mcpApps: "native",
+    configFormat: ".cursor-plugin/plugin.json + mcp.json + .cursor/rules/scout.mdc",
+    defaultUserConfig: "~/.cursor/mcp.json",
+    installCommand: "scout mcp install --host cursor",
+    mcpInstallHost: "cursor",
+  });
 
-  // 4. Codex (`plugins/codex`) — CLI profile without app-only UI tool overhead
+  // 6. Codex (`plugins/codex`) — CLI profile without app-only UI tool overhead
   const codexDir = join(repoRoot, "plugins", "codex");
   const codexToml = `# Generated from plugins/shared/ via \`bun run build:plugins\`
 [mcp_servers.scout-chat-hosted]
@@ -181,12 +343,120 @@ OPENSCOUT_MCP_PROFILE = "${manifest.profiles.cli}"
   copyTree(listenerSkillSrc, join(codexDir, "skills", "scout-listener"));
   writeText(
     join(codexDir, "README.md"),
-    buildReadme("Codex", "scout mcp install --client codex", manifest, manifest.profiles.cli),
+    buildReadme("Codex", "scout mcp install --host codex", manifest, manifest.profiles.cli),
   );
+  descriptors.push({
+    id: "codex",
+    displayName: "Codex",
+    path: "plugins/codex",
+    profileKind: "cli",
+    profile: manifest.profiles.cli,
+    mcpApps: "tools-only",
+    configFormat: "config.toml + AGENTS.md + skills/",
+    defaultUserConfig: "~/.codex/config.toml",
+    installCommand: "scout mcp install --host codex",
+    mcpInstallHost: "codex",
+  });
+
+  // 7. OpenCode (`plugins/opencode`) — opencode.json + AGENTS.md + .opencode/skills/
+  const opencodeDir = join(repoRoot, "plugins", "opencode");
+  writeJson(join(opencodeDir, "opencode.json"), {
+    $schema: "https://opencode.ai/config.json",
+    mcp: {
+      "scout-chat-hosted": {
+        type: "remote",
+        url: manifest.hostedChatUrl,
+        enabled: true,
+      },
+      "scout-local": {
+        type: "local",
+        command: ["scout", "mcp"],
+        environment: {
+          OPENSCOUT_MCP_PROFILE: manifest.profiles.cli,
+        },
+        enabled: true,
+      },
+    },
+  });
+  writeText(join(opencodeDir, "AGENTS.md"), coreRules);
+  copyTree(listenerSkillSrc, join(opencodeDir, ".opencode", "skills", "scout-listener"));
+  writeText(
+    join(opencodeDir, "README.md"),
+    buildReadme(
+      "OpenCode",
+      "scout mcp install --host opencode",
+      manifest,
+      manifest.profiles.cli,
+      "Merges `mcp.scout` into `~/.config/opencode/opencode.json`. OpenCode also reads skills from `~/.config/opencode/skills/` and `~/.agents/skills/`.",
+    ),
+  );
+  descriptors.push({
+    id: "opencode",
+    displayName: "OpenCode",
+    path: "plugins/opencode",
+    profileKind: "cli",
+    profile: manifest.profiles.cli,
+    mcpApps: "tools-only",
+    configFormat: "opencode.json + AGENTS.md + .opencode/skills/",
+    defaultUserConfig: "~/.config/opencode/opencode.json",
+    installCommand: "scout mcp install --host opencode",
+    mcpInstallHost: "opencode",
+  });
+
+  // 8. Hermes (`plugins/hermes`) — config.yaml (mcp_servers) + AGENTS.md + skills/
+  const hermesDir = join(repoRoot, "plugins", "hermes");
+  const hermesYaml = `# Generated from plugins/shared/ via \`bun run build:plugins\`
+# Merge under mcp_servers in ~/.hermes/config.yaml (or run \`scout mcp install --host hermes\`)
+mcp_servers:
+  scout_chat_hosted:
+    url: "${manifest.hostedChatUrl}"
+    timeout: 120
+  scout_local:
+    command: "scout"
+    args: ["mcp"]
+    env:
+      OPENSCOUT_MCP_PROFILE: "${manifest.profiles.cli}"
+    timeout: 120
+    connect_timeout: 30
+`;
+  writeText(join(hermesDir, "config.yaml"), hermesYaml);
+  writeText(join(hermesDir, "AGENTS.md"), coreRules);
+  copyTree(listenerSkillSrc, join(hermesDir, "skills", "scout-listener"));
+  writeText(
+    join(hermesDir, "README.md"),
+    buildReadme(
+      "Hermes",
+      "scout mcp install --host hermes",
+      manifest,
+      manifest.profiles.cli,
+      "Merges `mcp_servers.scout` into `~/.hermes/config.yaml` and preserves existing YAML comments and keys.",
+    ),
+  );
+  descriptors.push({
+    id: "hermes",
+    displayName: "Hermes",
+    path: "plugins/hermes",
+    profileKind: "cli",
+    profile: manifest.profiles.cli,
+    mcpApps: "tools-only",
+    configFormat: "config.yaml (mcp_servers) + AGENTS.md + skills/",
+    defaultUserConfig: "~/.hermes/config.yaml",
+    installCommand: "scout mcp install --host hermes",
+    mcpInstallHost: "hermes",
+  });
+
+  writeJson(join(repoRoot, "plugins", "manifest.index.json"), {
+    generatedBy: "scripts/build-plugins.ts",
+    version: manifest.version,
+    hostedChatUrl: manifest.hostedChatUrl,
+    profiles: manifest.profiles,
+    targets: descriptors,
+  });
 
   return {
-    targets: ["antigravity", "claude-code", "cursor", "codex"],
+    targets: descriptors.map((d) => d.id),
     version: manifest.version,
+    descriptors,
   };
 }
 

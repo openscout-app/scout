@@ -1,34 +1,137 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { generateAllPlugins } from "./build-plugins.ts";
+import { deployPlugins } from "./deploy-plugins.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 
 describe("build-plugins multi-ADE generator", () => {
-  test("generates Antigravity, Claude Code, Cursor, and Codex targets from plugins/shared", () => {
+  test("generates all 8 core ADE targets and manifest.index.json from plugins/shared", () => {
     const result = generateAllPlugins(REPO_ROOT);
-    expect(result.targets).toEqual(["antigravity", "claude-code", "cursor", "codex"]);
+    expect(result.targets).toEqual([
+      "antigravity",
+      "claude-code",
+      "claude-desktop",
+      "t3-code",
+      "cursor",
+      "codex",
+      "opencode",
+      "hermes",
+    ]);
 
     const shared = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/shared/manifest.json"), "utf8"));
 
+    // Antigravity
     const agyMcp = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/antigravity/mcp_config.json"), "utf8"));
     expect(agyMcp.mcpServers["scout-local"].env.OPENSCOUT_MCP_PROFILE).toBe(shared.profiles.ui);
 
+    // Claude Code
     const claudePlugin = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/claude-code/.claude-plugin/plugin.json"), "utf8"));
     expect(claudePlugin.version).toBe(shared.version);
     expect(existsSync(join(REPO_ROOT, "plugins/claude-code/.mcp.json"))).toBe(true);
     expect(existsSync(join(REPO_ROOT, "plugins/claude-code/hooks/hooks.json"))).toBe(true);
 
+    // Claude Desktop (.mcpb v0.3 + claude_desktop_config.json)
+    const desktopManifest = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/claude-desktop/manifest.json"), "utf8"));
+    expect(desktopManifest.manifest_version).toBe("0.3");
+    expect(desktopManifest.server.mcp_config.env.OPENSCOUT_MCP_PROFILE).toBe(shared.profiles.ui);
+    const desktopConfig = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/claude-desktop/claude_desktop_config.json"), "utf8"));
+    expect(desktopConfig.mcpServers["scout-local"].command).toBe("scout");
+
+    // T3 Code
+    const t3Settings = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/t3-code/settings.json"), "utf8"));
+    expect(t3Settings.mcpServers["scout-local"].env.OPENSCOUT_MCP_PROFILE).toBe(shared.profiles.ui);
+    expect(t3Settings.mcpServers["scout-chat-hosted"].url).toBe(shared.hostedChatUrl);
+    expect(existsSync(join(REPO_ROOT, "plugins/t3-code/AGENTS.md"))).toBe(true);
+    expect(existsSync(join(REPO_ROOT, "plugins/t3-code/skills/scout-listener/SKILL.md"))).toBe(true);
+
+    // Cursor
     const cursorMcp = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/cursor/mcp.json"), "utf8"));
     expect(cursorMcp.mcpServers["scout-local"].command).toBe("scout");
     expect(cursorMcp.mcpServers["scout-local"].env.OPENSCOUT_MCP_PROFILE).toBe(shared.profiles.ui);
     expect(existsSync(join(REPO_ROOT, "plugins/cursor/.cursor/rules/scout.mdc"))).toBe(true);
 
+    // Codex
     const codexToml = readFileSync(join(REPO_ROOT, "plugins/codex/config.toml"), "utf8");
     expect(codexToml).toContain(`OPENSCOUT_MCP_PROFILE = "${shared.profiles.cli}"`);
     expect(codexToml).not.toContain(",apps");
+
+    // OpenCode
+    const opencodeJson = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/opencode/opencode.json"), "utf8"));
+    expect(opencodeJson.mcp["scout-local"].type).toBe("local");
+    expect(opencodeJson.mcp["scout-local"].command).toEqual(["scout", "mcp"]);
+    expect(opencodeJson.mcp["scout-local"].environment.OPENSCOUT_MCP_PROFILE).toBe(shared.profiles.cli);
+    expect(opencodeJson.mcp["scout-chat-hosted"].type).toBe("remote");
+    expect(existsSync(join(REPO_ROOT, "plugins/opencode/.opencode/skills/scout-listener/SKILL.md"))).toBe(true);
+
+    // Hermes
+    const hermesYaml = readFileSync(join(REPO_ROOT, "plugins/hermes/config.yaml"), "utf8");
+    expect(hermesYaml).toContain("mcp_servers:");
+    expect(hermesYaml).toContain(`OPENSCOUT_MCP_PROFILE: "${shared.profiles.cli}"`);
+    expect(existsSync(join(REPO_ROOT, "plugins/hermes/skills/scout-listener/SKILL.md"))).toBe(true);
+
+    // Index
+    const index = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/manifest.index.json"), "utf8"));
+    expect(index.targets).toHaveLength(8);
+  });
+
+  test("deployPlugins syncs plugins, skills, and MCP configs cleanly into an isolated HOME", () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), "scout-deploy-home-"));
+    const fakeBin = join(fakeHome, "scout-bin");
+    writeFileSync(fakeBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+    // Seed existing host dirs for Antigravity, T3 Code, OpenCode, and Hermes
+    mkdirSync(join(fakeHome, ".gemini", "config"), { recursive: true });
+    mkdirSync(join(fakeHome, ".t3", "userdata"), { recursive: true });
+    writeFileSync(
+      join(fakeHome, ".t3", "userdata", "settings.json"),
+      JSON.stringify({ providerInstances: { claudeAgent: { enabled: true } } }, null, 2),
+      "utf8",
+    );
+    mkdirSync(join(fakeHome, ".config", "opencode"), { recursive: true });
+    mkdirSync(join(fakeHome, ".hermes"), { recursive: true });
+    writeFileSync(join(fakeHome, ".hermes", "config.yaml"), "# User comment\nmodel: claude-opus\n", "utf8");
+
+    try {
+      const actions = deployPlugins({
+        repoRoot: REPO_ROOT,
+        env: {
+          ...process.env,
+          HOME: fakeHome,
+          XDG_CONFIG_HOME: join(fakeHome, ".config"),
+          OPENSCOUT_CLI_BIN: fakeBin,
+        },
+        hosts: ["antigravity", "t3", "opencode", "hermes"],
+        explicitHosts: true,
+        noBuild: true,
+        dryRun: false,
+      });
+
+      expect(actions.every((a) => a.status === "installed")).toBe(true);
+      expect(existsSync(join(fakeHome, ".gemini", "config", "plugins", "scout-antigravity", "plugin.json"))).toBe(true);
+      expect(existsSync(join(fakeHome, ".t3", "skills", "scout-listener", "SKILL.md"))).toBe(true);
+      expect(existsSync(join(fakeHome, ".config", "opencode", "skills", "scout-listener", "SKILL.md"))).toBe(true);
+      expect(existsSync(join(fakeHome, ".hermes", "skills", "scout-listener", "SKILL.md"))).toBe(true);
+
+      const t3Saved = JSON.parse(readFileSync(join(fakeHome, ".t3", "userdata", "settings.json"), "utf8"));
+      expect(t3Saved.providerInstances.claudeAgent.enabled).toBe(true);
+      expect(t3Saved.mcpServers.scout.command).toBe(fakeBin);
+      expect(t3Saved.mcpServers.scout.env.OPENSCOUT_MCP_PROFILE).toContain(",apps");
+
+      const ocSaved = JSON.parse(readFileSync(join(fakeHome, ".config", "opencode", "opencode.json"), "utf8"));
+      expect(ocSaved.mcp.scout.type).toBe("local");
+      expect(ocSaved.mcp.scout.command).toEqual([fakeBin, "mcp"]);
+
+      const hermesSaved = readFileSync(join(fakeHome, ".hermes", "config.yaml"), "utf8");
+      expect(hermesSaved).toContain("# User comment");
+      expect(hermesSaved).toContain("model: claude-opus");
+      expect(hermesSaved).toContain("mcp_servers:");
+      expect(hermesSaved).toContain(`command: "${fakeBin}"`);
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
   });
 
   test("shared scout-lifecycle.mjs supports both Antigravity and Claude Code hook payloads", async () => {

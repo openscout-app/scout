@@ -10,5 +10,5 @@ Unified OpenScout plugin: live SEP-1865 MCP Apps for Session Radar & Mesh, Fligh
 ## Install
 
 ```bash
-scout mcp install --client codex
+scout mcp install --host codex
 ```
