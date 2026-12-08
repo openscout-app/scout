@@ -2,13 +2,15 @@
  * Scout browser-use protocol contracts: adapters, surface modes, leases,
  * origin allow-lists, and structured receipts.
  *
- * One interface for Scout's own browser stack (Chrome Companion extension +
- * managed Chrome profiles over CDP) and pluggable external engines
+ * One interface for Scout's own browser stack (Chrome Companion extension,
+ * Scout Desktop's browser tabs, managed Chrome profiles over CDP) and
+ * pluggable external engines
  * (browser-use, browserbase).
  */
 
 export const BROWSER_ADAPTER_IDS = [
   "scout-companion",
+  "scout-desktop",
   "scout-native",
   "scout-safari",
   "browser-use",
@@ -17,9 +19,13 @@ export const BROWSER_ADAPTER_IDS = [
 
 export type BrowserAdapterId = (typeof BROWSER_ADAPTER_IDS)[number];
 
-/** Default preference order: Scout's own companion, managed Chrome, Safari, then external engines. */
+/**
+ * Default preference order: Scout's own companion, Scout Desktop's tabs,
+ * managed Chrome, Safari, then external engines.
+ */
 export const DEFAULT_BROWSER_ADAPTER_ORDER: readonly BrowserAdapterId[] = [
   "scout-companion",
+  "scout-desktop",
   "scout-native",
   "scout-safari",
   "browser-use",

@@ -1,7 +1,7 @@
 /**
  * Browser adapter interface and single-lease router for Scout browser use.
  * Enforces one driver at a time, origin allow-lists, secret-cutoff protection,
- * and adapter selection (Scout companion -> Scout native -> browser-use -> browserbase).
+ * and adapter selection (Scout companion -> Scout Desktop -> Scout native -> browser-use -> browserbase).
  */
 import { randomUUID } from "node:crypto";
 import {
