@@ -3198,12 +3198,22 @@ test("principal caps activate only with operator custody; dry runs, stale cards 
     expect((await diff(dir)).response.status).toBe(200);
     expect((await diff(tmpdir())).response.status).toBe(403);
     expect(reads).toBe(1);
-    expect((await requestRouter(h, "GET", "/v1/messages", { transportContext: local })).response.status).toBe(403);
+    const messages = await requestRouter(h, "GET", "/v1/messages", { transportContext: local });
+    expect(messages.response.status).toBe(403);
+    expect(messages.body).toEqual({ error: "principal_route_not_allowed" });
+    // Deny by default: routes the policy cannot evaluate stay closed to the managed client.
+    for (const path of ["/v1/flights?active=1", "/v1/agents", "/v1/roles/catalog"])
+      expect((await requestRouter(h, "GET", path, { transportContext: local })).response.status).toBe(403);
+    expect((await requestRouter(h, "POST", "/v1/messages", { body: { body: "hi" }, transportContext: local })).response.status).toBe(403);
+    // Health and the local Hub stay open, and the operator is not a managed principal.
+    expect((await requestRouter(h, "GET", "/health", { transportContext: local })).response.status).not.toBe(403);
+    expect((await requestRouter(h, "GET", "/v1/messages", { transportContext: op })).response.status).toBe(200);
     const evalResult = await post("access/evaluate", { principal: selector, target: { action: "read", repo: "/other" } }, true);
     expect(evalResult.body).toEqual({ effect: "deny", dryRun: true });
     const revoke = await post("proposals", { ...req, change: { ...change, rules: null } }, true);
     expect((await post(decide(revoke), {}, true)).response.status).toBe(200);
     expect(store.policies()).toEqual([]);
+    expect((await requestRouter(h, "GET", "/v1/messages", { transportContext: local })).response.status).toBe(200);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
