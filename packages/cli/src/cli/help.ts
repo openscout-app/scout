@@ -115,6 +115,7 @@ export function renderScoutHelp(version = "0.2.19", detail = false, extensions: 
     "",
     "Orientation (only when route or sender is unclear):",
     "  scout whoami",
+    "  scout here --title                            # match this terminal to its Scout session",
     "  scout inbox --latest 10 --json",
     "  scout who",
     "  scout channel triage --latest 10 --json",

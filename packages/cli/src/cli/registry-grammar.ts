@@ -70,6 +70,7 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
   "home": node("--dry-run", { "status": node(), "migrate": node("--dry-run") }),
   "instance": node("--force --purge", { "list": node(), "release": node(), "repair": node() }),
   "whoami": node("--context-root="),
+  "here": node("--context-root= --label= --open --title -o -t"),
   "where": node("--corrected-to= --explain --full --kind= --machine= --outcome= --target=", { "index": node(), "status": node(), "feedback": node() }),
   "locate": node("--agent= --machine= --project="),
   "route": node("--corrected-to= --explain --full --kind= --machine= --outcome= --target=", { "index": node(), "status": node(), "feedback": node() }),
