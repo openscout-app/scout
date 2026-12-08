@@ -110,6 +110,7 @@ describe("BrokerWebControlService", () => {
 
   test("reports child service snapshots without probing web health", () => {
     const service = new BrokerWebControlService({
+      slackUserTokenKey: () => null,
       brokerControlUrl: "http://127.0.0.1:4321",
       env: { OPENSCOUT_WEB_AUTH_TOKEN: "test-web-token", OPENSCOUT_WEB_PORT: "4321" },
       healthCheck: async () => false,
@@ -128,6 +129,7 @@ describe("BrokerWebControlService", () => {
 
   test("retains explicit web intent when the configured entry is missing", async () => {
     const service = new BrokerWebControlService({
+      slackUserTokenKey: () => null,
       brokerControlUrl: "http://127.0.0.1:4321",
       env: { OPENSCOUT_WEB_AUTH_TOKEN: "test-web-token" },
       healthCheck: async () => false,
@@ -142,6 +144,7 @@ describe("BrokerWebControlService", () => {
 
   test("refuses to restart a healthy web server the broker does not own", async () => {
     const service = new BrokerWebControlService({
+      slackUserTokenKey: () => null,
       brokerControlUrl: "http://127.0.0.1:4321",
       env: { OPENSCOUT_WEB_AUTH_TOKEN: "test-web-token", OPENSCOUT_WEB_PORT: "4321" },
       healthCheck: async () => true,
@@ -163,6 +166,7 @@ describe("BrokerWebControlService", () => {
     const spawns: Array<{ command: string; args: string[]; options: SpawnOptions }> = [];
     let healthChecks = 0;
     const service = new BrokerWebControlService({
+      slackUserTokenKey: () => null,
       brokerControlUrl: "http://127.0.0.1:4321",
       tailnetWebHosts: ["tailnet.example.test"],
       env: {
@@ -223,12 +227,95 @@ describe("BrokerWebControlService", () => {
     expect(child.killed).toBe(true);
   });
 
+  describe("Slack user token", () => {
+    const entry = "/repo/packages/web/server/index.ts";
+    const spawnWith = async (options: {
+      env?: Record<string, string>;
+      slackUserTokenKey?: () => string | null;
+      resolveSecret?: () => { path: string } | null;
+    }) => {
+      const child = fakeChild(1122);
+      const spawns: Array<{ command: string; args: string[] }> = [];
+      let healthChecks = 0;
+      const service = new BrokerWebControlService({
+        brokerControlUrl: "http://127.0.0.1:4321",
+        env: { OPENSCOUT_WEB_AUTH_TOKEN: "test-web-token", OPENSCOUT_WEB_PORT: "4321", ...options.env },
+        healthCheck: async () => {
+          healthChecks += 1;
+          return healthChecks >= 2;
+        },
+        spawnProcess(command, args) {
+          spawns.push({ command, args });
+          return child;
+        },
+        resolveEntry: () => entry,
+        resolveBun: () => ({ path: "/usr/local/bin/bun" }),
+        resolveSecret: options.resolveSecret,
+        slackUserTokenKey: options.slackUserTokenKey,
+        resolveLogPath: () => "/dev/null",
+        startPollTimeoutMs: 1_000,
+        startPollIntervalMs: 1,
+        sleep: async () => {
+          if (child.killed && child.exitCode === null) {
+            child.emitExit();
+          }
+        },
+        log() {},
+      });
+      await service.startIfNeeded();
+      await service.stop();
+      expect(spawns).toHaveLength(1);
+      return spawns[0]!;
+    };
+    const direct = { command: "/usr/local/bin/bun", args: ["run", entry] };
+
+    test("starts the web app under secret run when config names an entry", async () => {
+      expect(await spawnWith({
+        slackUserTokenKey: () => "SLACK_USER_TOKEN",
+        resolveSecret: () => ({ path: "/usr/local/bin/secret" }),
+      })).toEqual({
+        command: "/usr/local/bin/secret",
+        args: ["run", "--map", "SLACK_USER_TOKEN=SLACK_USER_TOKEN", "--", "/usr/local/bin/bun", "run", entry],
+      });
+    });
+
+    test("a token already in the runtime environment wins", async () => {
+      expect(await spawnWith({
+        env: { SLACK_USER_TOKEN: "from-env" },
+        slackUserTokenKey: () => "SLACK_USER_TOKEN",
+        resolveSecret: () => ({ path: "/usr/local/bin/secret" }),
+      })).toEqual(direct);
+    });
+
+    test("starts bun directly when the secret CLI is missing", async () => {
+      expect(await spawnWith({
+        slackUserTokenKey: () => "SLACK_USER_TOKEN",
+        resolveSecret: () => null,
+      })).toEqual(direct);
+    });
+
+    test("ignores a key that looks like a token value", async () => {
+      expect(await spawnWith({
+        slackUserTokenKey: () => "xoxp-abc",
+        resolveSecret: () => ({ path: "/usr/local/bin/secret" }),
+      })).toEqual(direct);
+    });
+
+    test("starts bun directly when no entry is configured", async () => {
+      expect(await spawnWith({
+        slackUserTokenKey: () => null,
+        resolveSecret: () => ({ path: "/usr/local/bin/secret" }),
+      })).toEqual(direct);
+    });
+  });
+
   test("hands scout-web the operator attribution key file only when the runtime has one", async () => {
     const spawned: SpawnOptions[] = [];
     const start = async (operatorAttributionKeyFile?: string) => {
       const child = fakeChild(1357);
       let healthChecks = 0;
       const service = new BrokerWebControlService({
+        slackUserTokenKey: () => null,
         brokerControlUrl: "http://127.0.0.1:4321",
         env: { OPENSCOUT_WEB_AUTH_TOKEN: "test-web-token", OPENSCOUT_WEB_PORT: "4321", OPENSCOUT_SETUP_CWD: "/repo" },
         ...(operatorAttributionKeyFile ? { operatorAttributionKeyFile } : {}),
@@ -263,6 +350,7 @@ describe("BrokerWebControlService", () => {
     const child = fakeChild(2468);
     let healthChecks = 0;
     const service = new BrokerWebControlService({
+      slackUserTokenKey: () => null,
       brokerControlUrl: "http://127.0.0.1:4321",
       env: { OPENSCOUT_WEB_AUTH_TOKEN: "test-web-token", OPENSCOUT_WEB_PORT: "4321" },
       healthCheck: async () => {
@@ -303,6 +391,7 @@ describe("BrokerWebControlService", () => {
     };
     let healthChecks = 0;
     const service = new BrokerWebControlService({
+      slackUserTokenKey: () => null,
       brokerControlUrl: "http://127.0.0.1:4321",
       env: { OPENSCOUT_WEB_AUTH_TOKEN: "test-web-token", OPENSCOUT_WEB_PORT: "4321" },
       healthCheck: async () => {
@@ -330,6 +419,7 @@ describe("BrokerWebControlService", () => {
     let resolveHealthCheck: ((healthy: boolean) => void) | null = null;
     let spawnCount = 0;
     const service = new BrokerWebControlService({
+      slackUserTokenKey: () => null,
       brokerControlUrl: "http://127.0.0.1:4321",
       env: { OPENSCOUT_WEB_AUTH_TOKEN: "test-web-token", OPENSCOUT_WEB_PORT: "4321" },
       healthCheck: () => new Promise<boolean>((resolve) => {
@@ -357,6 +447,7 @@ describe("BrokerWebControlService", () => {
     let spawnCount = 0;
     let healthy = false;
     const service = new BrokerWebControlService({
+      slackUserTokenKey: () => null,
       brokerControlUrl: "http://127.0.0.1:4321",
       env: { OPENSCOUT_WEB_AUTH_TOKEN: "test-web-token", OPENSCOUT_WEB_PORT: "4321" },
       healthCheck: async () => healthy,
@@ -397,6 +488,7 @@ function monitoredService(options: { startupHealthy?: boolean; healthMaxRestarts
   const events: string[] = [];
   let probes = 0;
   const service = new BrokerWebControlService({
+    slackUserTokenKey: () => null,
     brokerControlUrl: "http://127.0.0.1:4321",
     env: { OPENSCOUT_WEB_AUTH_TOKEN: "test-token", OPENSCOUT_WEB_PORT: "4321", OPENSCOUT_WEB_LAN_SCOPE: "pairing" },
     now: () => now,
@@ -533,6 +625,7 @@ describe("managed web health recovery", () => {
   test("unowned services are never monitored or killed", async () => {
     let probes = 0;
     const service = new BrokerWebControlService({
+      slackUserTokenKey: () => null,
       brokerControlUrl: "http://localhost:4321",
       env: { OPENSCOUT_WEB_AUTH_TOKEN: "test-token", OPENSCOUT_WEB_PORT: "4321" },
       healthCheck: async () => { probes++; return false; },

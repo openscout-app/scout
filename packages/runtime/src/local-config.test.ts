@@ -4,6 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  isCredentialEntryName,
   LOCAL_CONFIG_VERSION,
   loadLocalConfig,
   normalizeLocalHostname,
@@ -105,6 +106,18 @@ describe("broker control config", () => {
     mkdirSync(join(home, ".openscout"), { recursive: true });
     writeFileSync(join(home, ".openscout", "config.json"), JSON.stringify({ version: 1, ports: { broker: 45110 } }));
     expect(loadLocalConfig().ports?.broker).toBe(45110);
+  });
+
+  test("keeps a Slack user token entry name and drops a token value", () => {
+    useIsolatedConfigHome();
+    writeLocalConfig({ version: LOCAL_CONFIG_VERSION, slackUserTokenKey: "SLACK_USER_TOKEN" });
+    expect(loadLocalConfig().slackUserTokenKey).toBe("SLACK_USER_TOKEN");
+
+    writeLocalConfig({ version: LOCAL_CONFIG_VERSION, slackUserTokenKey: "xoxp-123-abc" });
+    expect(loadLocalConfig().slackUserTokenKey).toBeUndefined();
+    expect(isCredentialEntryName("slack.user-token_1")).toBe(true);
+    expect(isCredentialEntryName("xoxb-1")).toBe(false);
+    expect(isCredentialEntryName("has space")).toBe(false);
   });
 });
 

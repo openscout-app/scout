@@ -69,6 +69,12 @@ export type LocalConfig = {
   webLanScope?: "full" | "pairing" | "chat";
   /** Publish the node doorway on its physical LAN and reject remote web clients. */
   webLanOnly?: boolean;
+  /**
+   * The `secret` entry that holds the operator's Slack user token. When set,
+   * the supervised web app starts under `secret run --map <entry>=SLACK_USER_TOKEN`,
+   * so its Slack place connects without the runtime holding the token.
+   */
+  slackUserTokenKey?: string;
 };
 
 export const DEFAULT_LOCAL_CONFIG = {
@@ -184,6 +190,7 @@ function validateLocalConfig(input: unknown): LocalConfig {
     out.webLanScope = raw.webLanScope;
   }
   if (typeof raw.webLanOnly === "boolean") out.webLanOnly = raw.webLanOnly;
+  if (isCredentialEntryName(raw.slackUserTokenKey)) out.slackUserTokenKey = raw.slackUserTokenKey;
   if (raw.ports && typeof raw.ports === "object") {
     const ports = raw.ports as Record<string, unknown>;
     const p: LocalPortsConfig = {};
@@ -193,6 +200,11 @@ function validateLocalConfig(input: unknown): LocalConfig {
     if (Object.keys(p).length > 0) out.ports = p;
   }
   return out;
+}
+
+/** A credential entry name, never a token value. */
+export function isCredentialEntryName(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z][A-Za-z0-9_.-]{0,127}$/.test(value) && !/^(xapp|xoxb|xoxp)-/.test(value);
 }
 
 function isValidPort(value: unknown): value is number {

@@ -442,6 +442,7 @@ export async function ensureOpenScoutOnboardingLocalConfig(options: {
   if (shouldWrite) {
     const current = loadLocalConfig();
     writeLocalConfig({
+      ...current,
       version: 1,
       host: options.host ?? current.host ?? DEFAULT_LOCAL_CONFIG.host,
       ports: {

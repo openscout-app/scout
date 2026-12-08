@@ -11,8 +11,8 @@ import { fileURLToPath } from "node:url";
 
 import type { ScoutBrokerChildServiceSnapshots } from "./broker-api.js";
 import { resolveBrokerServiceConfig } from "./broker-process-manager.js";
-import { loadLocalConfig, resolveWebAuthToken, resolveWebPort } from "./local-config.js";
-import { resolveBunExecutable } from "./tool-resolution.js";
+import { isCredentialEntryName, loadLocalConfig, resolveWebAuthToken, resolveWebPort } from "./local-config.js";
+import { resolveBunExecutable, resolveSecretExecutable } from "./tool-resolution.js";
 import { resolveLegacyWebEntry } from "./legacy-app-services.js";
 
 export type WebRecoveryStatus = {
@@ -61,6 +61,10 @@ export type BrokerWebControlServiceOptions = {
   healthCheck?: (webUrl: string) => Promise<boolean>;
   resolveEntry?: () => string | null;
   resolveBun?: () => BunExecutable | null;
+  /** The `secret` CLI used to map the Slack user token into the web app; null when absent. */
+  resolveSecret?: () => BunExecutable | null;
+  /** The `secret` entry for the Slack user token; defaults to config.json `slackUserTokenKey`. */
+  slackUserTokenKey?: () => string | null;
   resolveLogPath?: () => string;
   resolveWebPort?: () => number;
   startPollTimeoutMs?: number;
@@ -648,6 +652,25 @@ export class BrokerWebControlService {
     return join(logDirectory, "supervised-web.log");
   }
 
+  /**
+   * The web app reads the operator's Slack user token from SLACK_USER_TOKEN.
+   * The runtime never holds it: when config names a `secret` entry, the web
+   * app starts under `secret run`, which execs bun with the token mapped in
+   * and keeps the same pid. A token already in the runtime's environment wins.
+   */
+  private webServerCommand(bunPath: string, entry: string): { executable: string; args: string[] } {
+    const direct = { executable: bunPath, args: ["run", entry] };
+    if (this.env.SLACK_USER_TOKEN?.trim()) return direct;
+    const key = this.options.slackUserTokenKey ? this.options.slackUserTokenKey() : loadLocalConfig().slackUserTokenKey ?? null;
+    if (!key || !isCredentialEntryName(key)) return direct;
+    const secret = this.options.resolveSecret ? this.options.resolveSecret() : resolveSecretExecutable(this.env);
+    if (!secret) {
+      this.options.log?.("[openscout-runtime] slackUserTokenKey is set but the secret CLI was not found; starting Scout web without a Slack user token");
+      return direct;
+    }
+    return { executable: secret.path, args: ["run", "--map", `${key}=SLACK_USER_TOKEN`, "--", bunPath, "run", entry] };
+  }
+
   private spawnWebServer(context: WebStartContext = {}): RuntimeChildProcessLike {
     const entry = this.resolveEntry();
     if (!entry) {
@@ -711,11 +734,12 @@ export class BrokerWebControlService {
     const logPath = this.resolveLogPath();
     rotateLogFileIfNeeded(logPath, { copyTruncate: false });
     const logFd = openSync(logPath, "a");
+    const command = this.webServerCommand(bun.path, entry);
     let child: RuntimeChildProcessLike;
     try {
       child = this.spawnImpl(
-        bun.path,
-        ["run", entry],
+        command.executable,
+        command.args,
         {
           argv0: this.webProcessName,
           env,
