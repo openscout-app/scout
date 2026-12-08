@@ -4,6 +4,7 @@ import {
 import type { OperatorHubStore } from "./operator-hub.js";
 import type { RuntimeHttpHeaders, RuntimeHttpRequestLike } from "./portable-types.js";
 import { transportPrincipal } from "./transport-principal.js";
+import { meshRouteTierFor } from "./mesh-route-matrix.js";
 
 export class PrincipalAccessError extends Error {
   constructor(readonly code: string, readonly status = 403) { super(code); }
@@ -29,6 +30,18 @@ function operation(method: string, pathname: string): BrokerPolicyOperation | un
   if (method === "POST" && pathname === "/v1/hub/proposals") return "proposal";
   if (method === "GET" && pathname === "/v1/repo-diff/worktree") return "repo-read";
 }
+/**
+ * Routes a policy-managed principal keeps without an explicit rule: the public
+ * node card and enrollment handshake, health, and the local Hub (which applies
+ * its own local-only and operator checks) so a limited client can still see
+ * and propose its policy. Everything else is denied by default.
+ */
+export function principalOpenRoute(method: string, pathname: string): boolean {
+  if (pathname === "/v1/hub" || pathname.startsWith("/v1/hub/")) return true;
+  if (method === "GET" && pathname === "/health") return true;
+  return meshRouteTierFor(method, pathname) === "public";
+}
+
 export function brokerPrincipalAccess(request: RuntimeHttpRequestLike, pathname: string, store?: OperatorHubStore,
   verify?: (token: unknown) => TurnCredentialClaims) {
   const established = transportPrincipal(request.transportContext);
@@ -62,12 +75,17 @@ export function brokerPrincipalAccess(request: RuntimeHttpRequestLike, pathname:
   const principals = [carrier, ...(claims ? [principal] : [])].filter((p): p is ScoutPrincipal => !!p);
   const op = operation(request.method ?? "GET", pathname);
   if (claims && (!op || op === "repo-read")) throw new PrincipalAccessError("turn_route_not_allowed");
-  // Public bootstrap and non-policy routes stay reachable even when principal
-  // policies are configured; only policy-evaluated operations require a principal.
+  // Public bootstrap stays reachable for unidentified callers; only
+  // policy-evaluated operations require a verified principal.
   if (!principal && op && store?.policies().length) throw new PrincipalAccessError("verified_principal_required");
+  // A principal under an operator policy is limited to what its rules allow.
+  // Routes the policy cannot evaluate are denied by default, not left open.
+  const managed = () => principals.some(p => store?.managed(p));
+  if (!op && managed() && !principalOpenRoute(request.method ?? "GET", pathname))
+    throw new PrincipalAccessError("principal_route_not_allowed");
   return {
     principal, claims,
-    restricted: () => !!claims || principals.some(p => store?.managed(p)),
+    restricted: () => !!claims || managed(),
     permits(target: PrincipalAccessTarget): boolean {
       // Bodies can arrive slowly. Re-check the flight and latest operator policy
       // after parsing and immediately before the effect, not just at HTTP entry.

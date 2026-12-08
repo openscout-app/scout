@@ -166,6 +166,8 @@ was tagged but not published to npm. Install with
 
 - Scout principals are unified, and the runtime enforces principal access
   policies.
+- A client under an operator policy is denied by default: it reaches only
+  what its rules allow, plus health, the node card and the Hub.
 - Each Claude channel session gets its own Scout address.
 
 ### CLI and agents
