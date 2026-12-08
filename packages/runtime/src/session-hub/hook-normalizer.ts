@@ -49,7 +49,7 @@ const EXTRA_SECRET_PATTERNS: readonly { regex: RegExp; replace: string }[] = [
   },
 ];
 
-function redactHookText(text: string): string {
+export function redactHookText(text: string): string {
   let scrubbed = redactRegisteredSecrets(text);
   scrubbed = redactTraceSecrets(scrubbed).text;
   for (const { regex, replace } of EXTRA_SECRET_PATTERNS) {
@@ -85,7 +85,11 @@ function sanitizeToolInput(input: unknown): unknown {
         out[key] = val;
       } else if (Array.isArray(val)) {
         out[key] = val.slice(0, 12).map((item) =>
-          typeof item === "string" ? truncateText(item, 512) : item,
+          typeof item === "string"
+            ? truncateText(item, 512)
+            : isRecord(item) || Array.isArray(item)
+              ? sanitizeToolInput(item)
+              : item,
         );
       } else if (isRecord(val)) {
         out[key] = "[object]";

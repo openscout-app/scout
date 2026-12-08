@@ -3,7 +3,7 @@ import { open, stat } from "node:fs/promises";
 
 import type { HubEventInput, HubHookHarness } from "@openscout/protocol";
 
-import { extractCandidatePathsFromToolData } from "./hook-normalizer.js";
+import { extractCandidatePathsFromToolData, redactHookText } from "./hook-normalizer.js";
 
 export interface TranscriptTailOptions {
   sessionId: string;
@@ -37,7 +37,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function truncateText(text: string, maxChars: number): string {
-  return text.length > maxChars ? `${text.slice(0, maxChars - 1)}…` : text;
+  const safe = redactHookText(text);
+  return safe.length > maxChars ? `${safe.slice(0, maxChars - 1)}…` : safe;
 }
 
 function parseTimestamp(value: unknown, fallback: number): number {
