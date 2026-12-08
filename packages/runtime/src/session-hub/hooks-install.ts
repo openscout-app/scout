@@ -58,6 +58,18 @@ function isHubIngestCommand(command: unknown, harness: HubHookHarness): boolean 
   return /\bhook\s+ingest\b/.test(command) && command.includes(`--harness ${harness}`);
 }
 
+export function formatSessionHubScoutCommand(scoutCommand: string): string {
+  const trimmed = scoutCommand.trim() || "scout";
+  if (
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+    || (trimmed.startsWith('"') && trimmed.endsWith('"'))
+    || /^[A-Za-z0-9_./:-]+$/.test(trimmed)
+  ) {
+    return trimmed;
+  }
+  return `'${trimmed.replace(/'/g, "'\\''")}'`;
+}
+
 function mergeHookGroups(
   existingGroups: unknown,
   command: string,
@@ -195,7 +207,7 @@ export function installSessionHubHooks(
 ): InstallSessionHubHooksResult {
   const target: HubHookInstallTarget = options.harness ?? "all";
   const harnesses: HubHookHarness[] = target === "all" ? ["claude", "codex"] : [target];
-  const scoutCommand = options.scoutCommand?.trim() || "scout";
+  const scoutCommand = formatSessionHubScoutCommand(options.scoutCommand ?? "scout");
   const dryRun = options.dryRun === true;
 
   const results: SessionHubHookInstallEntry[] = [];

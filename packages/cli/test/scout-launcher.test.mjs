@@ -138,6 +138,20 @@ test("prints a direct next step after headless setup", { timeout: 15_000 }, () =
   assert.doesNotMatch(result.stdout, /service adapter cannot/);
 });
 
+test("exits 0 silently for hook ingest on Node when Bun is unavailable", () => {
+  assert.ok(existsSync(nodeEntrypoint), "headless entry must be built for this test");
+  const result = spawnSync(process.execPath, [scoutBin, "hook", "ingest", "--harness", "claude"], {
+    cwd: repoRoot,
+    env: bunlessEnv({ OPENSCOUT_RUNTIME_HOST: "node" }),
+    input: JSON.stringify({ hook_event_name: "SessionStart", session_id: "node-hook-1" }),
+    encoding: "utf8",
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "");
+  assert.equal(result.stderr.trim(), "");
+});
+
 test("runs bundled statusline directly on Node when Bun is unavailable", () => {
   const result = spawnSync(process.execPath, [scoutBin, "statusline", "claude"], {
     cwd: repoRoot,
