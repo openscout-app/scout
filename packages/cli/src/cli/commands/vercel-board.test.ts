@@ -84,6 +84,70 @@ test("plan refuses a file the runtime would refuse, before anything is sent", ()
   expect(() => parse({ planningTaskId: "p", tasks: [{ key: "a", text: "x" }, { key: "a", text: "y" }] })).toThrow(/unique/);
   expect(() => parse({ planningTaskId: "p", tasks: [{ text: "x", needs: [{ key: "later" }] }, { key: "later", text: "y" }] })).toThrow(/earlier task/);
   expect(() => parse({ planningTaskId: "p", tasks: [{ text: "x", labels: { a: 1 } }] })).toThrow(/labels/);
+  expect(() => parse({ planningTaskId: "p", lineage: { bogus: "x" }, tasks: [{ text: "x" }] })).toThrow(/bogus/);
+});
+
+test("plan parses lineage from the file and --lead / --origin-session overrides and shows them in preview", () => {
+  const file = JSON.stringify({
+    planningTaskId: "work-lineage",
+    lineage: { originHost: "origin-host", parentPlanId: "env-root" },
+    tasks: [{ text: "Ship it" }],
+  });
+  const parsed = parseVercelBoardCommand(
+    [
+      "plan",
+      "--connection", "c1",
+      "--channel", "scout/work",
+      "--file", "plan.json",
+      "--lead", "sess.5555666677778888@worker-host",
+      "--origin-session", "sess.1111222233334444@origin-host",
+    ],
+    {},
+    () => file,
+  );
+  expect(parsed.body).toMatchObject({
+    lead: "sess.5555666677778888@worker-host",
+    lineage: {
+      originSession: "sess.1111222233334444@origin-host",
+      originHost: "origin-host",
+      parentPlanId: "env-root",
+    },
+  });
+  const preview = formatPlanPreview(parsed.body as any);
+  expect(preview).toContain("lead: sess.5555666677778888@worker-host");
+  expect(preview).toContain("lineage: originSession=sess.1111222233334444@origin-host, originHost=origin-host, parentPlanId=env-root");
+});
+
+test("lead attaches, migrates, or clears a plan's lead and factual lineage", () => {
+  const set = parseVercelBoardCommand([
+    "lead",
+    "--connection", "c1",
+    "--plan", "env-demo",
+    "--channel", "scout/work",
+    "--lead", "sess.5555666677778888@worker-host",
+    "--origin-session", "sess.1111222233334444@origin-host",
+    "--parent-plan", "env-root",
+  ]);
+  expect(set).toMatchObject({
+    kind: "lead",
+    method: "POST",
+    path: "/v1/integrations/vercel-board/lead",
+    body: {
+      connectionId: "c1",
+      planId: "env-demo",
+      channel: "scout/work",
+      actorId: "operator",
+      lead: "sess.5555666677778888@worker-host",
+      lineage: {
+        originSession: "sess.1111222233334444@origin-host",
+        parentPlanId: "env-root",
+      },
+    },
+  });
+  const cleared = parseVercelBoardCommand(["lead", "--connection", "c1", "--plan", "env-demo", "--clear"]);
+  expect(cleared.body).toEqual({ connectionId: "c1", planId: "env-demo", actorId: "operator", lead: null });
+  expect(() => parseVercelBoardCommand(["lead", "--connection", "c1", "--plan", "env-demo", "--lead", "a", "--clear"])).toThrow(/not both/);
+  expect(() => parseVercelBoardCommand(["lead", "--connection", "c1", "--plan", "env-demo"])).toThrow(/requires --lead/);
 });
 
 test("role declares the calling agent, or another agent as the operator", () => {

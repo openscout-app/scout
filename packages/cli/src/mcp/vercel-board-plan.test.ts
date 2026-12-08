@@ -29,6 +29,56 @@ test("board_plan sends the plan as the resolved sender and says it is outward-fa
   } finally { await client.close(); await server.close(); }
 });
 
+test("board_plan forwards session-addressed lead and factual lineage", async () => {
+  const server = new McpServer({ name: "test", version: "1" });
+  const sent: VercelBoardPlanRequest[] = [];
+  registerVercelBoardPlanTool(server, {
+    resolveSender: async senderId => senderId ?? "agent.planner",
+    plan: async request => {
+      sent.push(request);
+      return {
+        connectionId: request.connectionId,
+        channel: request.channel,
+        conversationId: "conv-room",
+        tasks: [{ taskId: "12", state: "ready" }],
+        swarm: true,
+        ...(request.lead ? { lead: request.lead } : {}),
+        ...(request.lineage ? { lineage: request.lineage } : {}),
+      };
+    },
+  });
+  const client = new Client({ name: "test", version: "1" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(a), client.connect(b)]);
+  try {
+    const lineage = {
+      originSession: "sess.1111222233334444@origin-host",
+      originHost: "origin-host",
+      parentPlanId: "env-parent",
+    };
+    const result = await client.callTool({
+      name: "vercel_board_plan",
+      arguments: {
+        connectionId: "c1",
+        channel: "work",
+        planningTaskId: "work-2",
+        requestId: "r2",
+        lead: "sess.5555666677778888@worker-host",
+        lineage,
+        tasks: [{ text: "Run with lineage" }],
+      },
+    });
+    expect(result.structuredContent).toMatchObject({
+      lead: "sess.5555666677778888@worker-host",
+      lineage,
+    });
+    expect(sent[0]).toMatchObject({
+      lead: "sess.5555666677778888@worker-host",
+      lineage,
+    });
+  } finally { await client.close(); await server.close(); }
+});
+
 test("scout board parses a credential reference and refuses anything else", () => {
   expect(parseCredentialReference("secret_cli:vercel-board")).toEqual({ backend: "secret_cli", key: "vercel-board" });
   expect(() => parseCredentialReference("vcp_abc123")).toThrow("never pass the token");

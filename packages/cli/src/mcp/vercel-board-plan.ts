@@ -13,6 +13,16 @@ function createTextContent(value: unknown): [{ type: "text"; text: string }] {
   return [{ type: "text", text: JSON.stringify(value, null, 2) }];
 }
 
+const lineageSchema = z.object({
+  originSession: z.string().optional().describe("Copyable sess.<token>@<host> or sess.<token> of the launching session."),
+  originConversationId: z.string().optional().describe("Native harness conversation or thread ID."),
+  originHarness: z.string().optional().describe("Harness that originated the plan (for example antigravity, codex, claude)."),
+  originHost: z.string().optional().describe("Host or mesh node label where the plan originated."),
+  originWorkspace: z.string().optional().describe("Workspace or repository path where the plan originated."),
+  parentPlanId: z.string().optional().describe("Parent plan or envelope ID when spawned from another swarm or wave."),
+  operator: z.string().optional().describe("Operator handle or ID behind the plan."),
+});
+
 /** The Board planning tool. It writes planned tasks to a connected Board; ordinary tasks between agents stay in Scout. */
 export function registerVercelBoardPlanTool(server: McpServer, deps: VercelBoardPlanToolDeps): void {
   server.registerTool(
@@ -24,7 +34,8 @@ export function registerVercelBoardPlanTool(server: McpServer, deps: VercelBoard
         + "OUTWARD-FACING: each task is posted on the team's board as the operator, and Board's own sync can carry it to Slack or GitHub. "
         + "A planned task is open to any worker under the operator's principal from the moment it is written, unless `for` keeps it for one role (scout, builder or reviewer by default). "
         + "The agent swarm is on unless the operator turned it off: in a channel with no dispatch policy of its own, Scout's runtime starts each planned task for a free agent once its needs complete (a role-kept task for an agent that declared the role, an open task for any free agent). Off, a planned task waits for the channel's policy or the operator's claim. The response says which (swarm). "
-        + "Name a lead (a Scout agent) to be told when the plan's tasks complete, fail, or wait on the operator. The lead coordinates; the operator answers the decisions. "
+        + "Name a lead (a Scout agent ID or a concrete session address sess.<token>@<host>) to be told when the plan's tasks complete, fail, or wait on the operator. A session address targets that exact conversation and never spawns a fresh one. The lead coordinates; the operator answers the decisions. "
+        + "Pass optional factual lineage (originSession, originConversationId, originHarness, originHost, originWorkspace, parentPlanId, operator) to record where the plan came from without creating a runtime dependency. "
         + "The tool creates Board tasks only. They show in the channel's Scout room (conversationId); none becomes a Scout work item unless the operator promotes it. "
         + "Pass the Scout task you are planning for as planningTaskId (it is written on each task as a label) and a stable requestId: the same requestId returns the same tasks. "
         + "The response's links.swarm (also swarmUrl) is the live swarm board view for the plan; share it with the user as 'Follow the swarm'.",
@@ -35,7 +46,8 @@ export function registerVercelBoardPlanTool(server: McpServer, deps: VercelBoard
         channel: z.string().describe("A followed Board channel, for example scout/work."),
         planningTaskId: z.string().describe("The Scout task or work item this plan serves."),
         requestId: z.string().describe("Idempotency key for the whole plan."),
-        lead: z.string().optional().describe("A Scout agent ID to tell when this plan's tasks complete, fail, or wait on the operator."),
+        lead: z.string().optional().describe("A Scout agent ID or session address (sess.<token>@<host>) to tell when this plan's tasks complete, fail, or wait on the operator."),
+        lineage: lineageSchema.optional().describe("Factual provenance of where this plan originated. Descriptive history, not a runtime dependency."),
         tasks: z.array(z.object({
           key: z.string().optional().describe("A name for this task inside the plan, so later tasks can need it."),
           text: z.string().describe("The task as the board shows it. First line is the title."),
@@ -52,14 +64,24 @@ export function registerVercelBoardPlanTool(server: McpServer, deps: VercelBoard
         tasks: z.array(z.object({ taskId: z.string(), key: z.string().optional(), state: z.string() })),
         swarm: z.boolean(),
         lead: z.string().optional(),
+        lineage: lineageSchema.optional(),
         swarmUrl: z.string().nullable().optional(),
         links: z.object({ swarm: z.string().nullable() }).optional(),
       }),
       annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false, openWorldHint: true },
     },
-    async ({ currentDirectory, senderId, connectionId, channel, planningTaskId, requestId, lead, tasks }) => {
+    async ({ currentDirectory, senderId, connectionId, channel, planningTaskId, requestId, lead, lineage, tasks }) => {
       const resolvedSenderId = await deps.resolveSender(senderId, currentDirectory);
-      const result = await deps.plan({ connectionId, channel, planningTaskId, requestId, actorId: resolvedSenderId, tasks, ...(lead ? { lead } : {}) });
+      const result = await deps.plan({
+        connectionId,
+        channel,
+        planningTaskId,
+        requestId,
+        actorId: resolvedSenderId,
+        tasks,
+        ...(lead ? { lead } : {}),
+        ...(lineage ? { lineage } : {}),
+      });
       const swarmUrl = deps.resolveSwarmUrl?.(planningTaskId) ?? null;
       const structuredContent = { senderId: resolvedSenderId, ...result, ...(swarmUrl ? { swarmUrl, links: { swarm: swarmUrl } } : {}) };
       const content = createTextContent(structuredContent);

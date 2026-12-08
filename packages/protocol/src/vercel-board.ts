@@ -4,8 +4,9 @@
  * docs/vercel-board.md for the plan these types serve.
  */
 
-import { validateVercelBoardDispatchConfig, type VercelBoardClaimStatus, type VercelBoardDispatchConfig } from "./vercel-board-dispatch.js";
+import { validateVercelBoardDispatchConfig, type VercelBoardClaimStatus, type VercelBoardDispatchConfig, type VercelBoardLeadStatus } from "./vercel-board-dispatch.js";
 import type { ResolvedActorIdentity } from "./actor-attribution.js";
+import { parseScoutSessionAddress, parseScoutSessionHostAddress, type ScoutSessionHandle } from "./session-handle.js";
 
 export const VERCEL_BOARD_ADAPTER_ID = "vercel-board";
 
@@ -424,6 +425,102 @@ export interface VercelBoardPlanTask {
 }
 
 /**
+ * Purely factual provenance of where a Board plan originated.
+ * Descriptive history, never a runtime dependency or callback topology:
+ * the swarm keeps moving even if the origin session closes or migrates.
+ */
+export interface VercelBoardPlanLineage {
+  /** Copyable `sess.<token>@<host>` or `sess.<token>` of the launching session. */
+  originSession?: string;
+  /** Native harness conversation or thread ID. */
+  originConversationId?: string;
+  /** Harness that originated the plan (e.g. antigravity, codex, claude). */
+  originHarness?: string;
+  /** Host or mesh node label where the plan originated. */
+  originHost?: string;
+  /** Workspace or repository path where the plan originated. */
+  originWorkspace?: string;
+  /** Parent plan or envelope ID when spawned from another swarm or wave. */
+  parentPlanId?: string;
+  /** Human operator handle or ID behind the plan. */
+  operator?: string;
+}
+
+export const VERCEL_BOARD_PLAN_LINEAGE_FIELDS = [
+  "originSession",
+  "originConversationId",
+  "originHarness",
+  "originHost",
+  "originWorkspace",
+  "parentPlanId",
+  "operator",
+] as const;
+
+type VercelBoardPlanLineageField = typeof VERCEL_BOARD_PLAN_LINEAGE_FIELDS[number];
+
+const VERCEL_BOARD_PLAN_LINEAGE_FIELD_SET = new Set<string>(VERCEL_BOARD_PLAN_LINEAGE_FIELDS);
+
+export function normalizeVercelBoardPlanLineage(
+  value: unknown,
+): { lineage?: VercelBoardPlanLineage; error?: string } {
+  if (value === undefined || value === null) return {};
+  if (typeof value !== "object" || Array.isArray(value)) {
+    return { error: "lineage must be an object." };
+  }
+  const normalized: VercelBoardPlanLineage = {};
+  let count = 0;
+  for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+    if (!VERCEL_BOARD_PLAN_LINEAGE_FIELD_SET.has(key)) {
+      return { error: `lineage.${key} is not a recognized lineage field.` };
+    }
+    if (raw === undefined || raw === null) continue;
+    if (typeof raw !== "string") {
+      return { error: `lineage.${key} must be a string.` };
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (trimmed.length > 512 || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+      return { error: `lineage.${key} must be a single line up to 512 characters.` };
+    }
+    normalized[key as VercelBoardPlanLineageField] = trimmed;
+    count += 1;
+  }
+  return count > 0 ? { lineage: normalized } : {};
+}
+
+export function formatVercelBoardPlanLineage(lineage: VercelBoardPlanLineage): string {
+  const parts: string[] = [];
+  for (const key of VERCEL_BOARD_PLAN_LINEAGE_FIELDS) {
+    const value = lineage[key];
+    if (value) parts.push(`${key}=${value}`);
+  }
+  return parts.join(", ");
+}
+
+export type VercelBoardLeadRouteTarget =
+  | { kind: "session_id"; sessionId: ScoutSessionHandle; host?: string }
+  | { kind: "agent_id"; agentId: string };
+
+/**
+ * Resolve a plan's `lead` string into a delivery target.
+ * A `sess.<token>@<host>` or `sess.<token>` (with optional `session:` prefix)
+ * routes strictly to that concrete session and never falls back to a fresh one;
+ * any other value is routed as a Scout agent ID.
+ */
+export function parseVercelBoardLeadTarget(lead: string): VercelBoardLeadRouteTarget {
+  const trimmed = lead.trim();
+  const hostAddress = parseScoutSessionHostAddress(trimmed);
+  if (hostAddress) {
+    return { kind: "session_id", sessionId: hostAddress.handle, host: hostAddress.host };
+  }
+  const sessionHandle = parseScoutSessionAddress(trimmed);
+  if (sessionHandle) {
+    return { kind: "session_id", sessionId: sessionHandle };
+  }
+  return { kind: "agent_id", agentId: trimmed };
+}
+
+/**
  * The planning tool's request. It creates only Board tasks. They appear in the
  * channel's Scout room when their events arrive; none becomes a work item
  * until someone promotes it.
@@ -439,11 +536,14 @@ export interface VercelBoardPlanRequest {
   /** Whose Board authority the caller is acting under. Must be the operator. */
   actorId: string;
   /**
-   * The Scout agent that leads the plan: told when its tasks complete, fail,
-   * or wait on the operator, and when the operator answers. It coordinates; the
-   * operator answers the decisions. Omit it and nobody is told.
+   * The Scout agent ID or session address (`sess.<token>@<host>`) that leads the
+   * plan: told when its tasks complete, fail, or wait on the operator, and when
+   * the operator answers. A session address routes strictly to that conversation
+   * and never spawns a fresh one. Omit it and nobody is told.
    */
   lead?: string;
+  /** Purely factual provenance of where this plan originated. */
+  lineage?: VercelBoardPlanLineage;
   /** Caller-reported Scout agent or harness session, written as the agent label. For audit, not authorization. */
   reportedCallerId?: string;
 }
@@ -457,6 +557,30 @@ export interface VercelBoardPlanResponse {
   /** Whether the swarm claims these tasks: on unless the operator turned it off, and the channel sets no policy of its own. */
   swarm: boolean;
   lead?: string;
+  lineage?: VercelBoardPlanLineage;
+}
+
+/**
+ * Attach, migrate, or clear the lead and factual lineage on a plan.
+ * The lead can be a dedicated orchestrator session (`sess.<token>@<host>`),
+ * a Scout agent ID, or a player-coach worker already executing tasks on the board.
+ */
+export interface VercelBoardLeadSetRequest {
+  connectionId: string;
+  planId: string;
+  /** Required only when attaching to a plan that is not yet tracked locally. */
+  channel?: string;
+  /** New lead (Scout agent ID or `sess.<token>@<host>`). Pass `null` to clear. Omit to leave unchanged. */
+  lead?: string | null;
+  /** Factual provenance fields to record or merge onto the plan. */
+  lineage?: VercelBoardPlanLineage;
+  /** Whose Board authority the caller is acting under. Must be the operator. */
+  actorId: string;
+}
+
+export interface VercelBoardLeadSetResponse {
+  connectionId: string;
+  plan: VercelBoardLeadStatus;
 }
 
 /** The operator starts each claim in v1. */

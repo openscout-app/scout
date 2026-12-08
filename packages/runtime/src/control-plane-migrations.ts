@@ -583,6 +583,15 @@ WHERE latest.invocation_id = inv.id
       }
     },
   },
+  {
+    id: "vercel-board-leads-lineage",
+    description: "Adds lineage_json to vercel_board_leads for factual plan provenance.",
+    apply(database) {
+      if (hasTable(database, "vercel_board_leads") && !hasColumn(database, "vercel_board_leads", "lineage_json")) {
+        database.exec("ALTER TABLE vercel_board_leads ADD COLUMN lineage_json TEXT");
+      }
+    },
+  },
 ];
 
 export function configureControlPlaneDatabase(database: ControlPlaneSqliteDatabase): void {

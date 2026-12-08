@@ -1,3 +1,4 @@
+import type { VercelBoardPlanLineage } from "@openscout/protocol";
 import type { ControlPlaneSqliteTransactionalDatabase } from "../sqlite-adapter.js";
 import { VERCEL_BOARD_ROOM_ROUTER_SQL } from "./schema.js";
 
@@ -85,6 +86,7 @@ export interface VercelBoardLeadRow {
   planId: string;
   channel: string;
   lead: string | null;
+  lineage: VercelBoardPlanLineage | null;
   cursor: number;
   done: boolean;
   lastNoticeAt: number | null;
@@ -92,7 +94,19 @@ export interface VercelBoardLeadRow {
   createdAt: number;
 }
 
-export type PlanFollow = Pick<VercelBoardLeadRow, "planId" | "channel" | "lead" | "cursor">;
+export type PlanFollow = Pick<VercelBoardLeadRow, "planId" | "channel" | "lead" | "cursor"> & {
+  lineage?: VercelBoardPlanLineage | null;
+};
+
+function parseLineageJson(raw: string | null | undefined): VercelBoardPlanLineage | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as VercelBoardPlanLineage : null;
+  } catch {
+    return null;
+  }
+}
 
 export class VercelBoardStore {
   /*
@@ -187,19 +201,86 @@ export class VercelBoardStore {
   }
 
   /** Record that an agent takes a role on a connection. Declaring twice keeps the first time. */
-  /** Follow a plan. A plan followed already keeps its cursor; a named lead replaces the old one. */
-  followPlan(row: { connectionId: string; planId: string; channel: string; lead: string | null; cursor: number }): void {
+  /** Follow a plan. A plan followed already keeps its cursor; a named lead or lineage fills in. */
+  followPlan(row: { connectionId: string; planId: string; channel: string; lead: string | null; lineage?: VercelBoardPlanLineage | null; cursor: number }): void {
     const at = this.now();
-    this.database.query(`INSERT INTO vercel_board_leads (connection_id, plan_id, channel, lead, cursor, done, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)
-      ON CONFLICT (connection_id, plan_id) DO UPDATE SET lead = COALESCE(excluded.lead, vercel_board_leads.lead), done = 0, updated_at = excluded.updated_at`)
-      .run(row.connectionId, row.planId, row.channel, row.lead, row.cursor, at);
+    const lineageJson = row.lineage ? JSON.stringify(row.lineage) : null;
+    this.database.query(`INSERT INTO vercel_board_leads (connection_id, plan_id, channel, lead, lineage_json, cursor, done, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7)
+      ON CONFLICT (connection_id, plan_id) DO UPDATE SET
+        lead = COALESCE(excluded.lead, vercel_board_leads.lead),
+        lineage_json = COALESCE(excluded.lineage_json, vercel_board_leads.lineage_json),
+        done = 0,
+        updated_at = excluded.updated_at`)
+      .run(row.connectionId, row.planId, row.channel, row.lead, lineageJson, row.cursor, at);
+  }
+
+  /** One plan this connection follows, or null if not yet tracked. */
+  plan(connectionId: string, planId: string): VercelBoardLeadRow | null {
+    const row = this.database.query<{ plan_id: string; channel: string; lead: string | null; lineage_json?: string | null; cursor: number; done: number; last_notice_at: number | null; last_error: string | null; created_at: number }>(
+      "SELECT * FROM vercel_board_leads WHERE connection_id = ?1 AND plan_id = ?2").get(connectionId, planId);
+    if (!row) return null;
+    return {
+      planId: row.plan_id,
+      channel: row.channel,
+      lead: row.lead,
+      lineage: parseLineageJson(row.lineage_json),
+      cursor: row.cursor,
+      done: row.done === 1,
+      lastNoticeAt: row.last_notice_at,
+      lastError: row.last_error,
+      createdAt: row.created_at,
+    };
+  }
+
+  /** Attach, migrate, or clear a plan's lead and/or merge factual lineage fields. */
+  setPlanLead(input: {
+    connectionId: string;
+    planId: string;
+    channel?: string;
+    lead?: string | null;
+    lineage?: VercelBoardPlanLineage;
+    initialCursor?: number;
+  }): VercelBoardLeadRow {
+    const existing = this.plan(input.connectionId, input.planId);
+    const at = this.now();
+    if (!existing) {
+      const channel = input.channel!;
+      const lead = input.lead ?? null;
+      const lineageJson = input.lineage ? JSON.stringify(input.lineage) : null;
+      const cursor = input.initialCursor ?? 0;
+      this.database.query(`INSERT INTO vercel_board_leads (connection_id, plan_id, channel, lead, lineage_json, cursor, done, created_at, updated_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7)`)
+        .run(input.connectionId, input.planId, channel, lead, lineageJson, cursor, at);
+      return this.plan(input.connectionId, input.planId)!;
+    }
+    const nextLead = input.lead !== undefined ? input.lead : existing.lead;
+    const mergedLineage = input.lineage
+      ? { ...(existing.lineage ?? {}), ...input.lineage }
+      : existing.lineage;
+    const lineageJson = mergedLineage ? JSON.stringify(mergedLineage) : null;
+    const clearError = input.lead !== undefined && input.lead !== existing.lead;
+    this.database.query(`UPDATE vercel_board_leads
+      SET lead = ?3, lineage_json = ?4, last_error = ?5, updated_at = ?6
+      WHERE connection_id = ?1 AND plan_id = ?2`)
+      .run(input.connectionId, input.planId, nextLead, lineageJson, clearError ? null : existing.lastError, at);
+    return this.plan(input.connectionId, input.planId)!;
   }
 
   /** The plans a connection follows, newest first. */
   plans(connectionId: string): VercelBoardLeadRow[] {
-    return this.database.query<{ plan_id: string; channel: string; lead: string | null; cursor: number; done: number; last_notice_at: number | null; last_error: string | null; created_at: number }>(
+    return this.database.query<{ plan_id: string; channel: string; lead: string | null; lineage_json?: string | null; cursor: number; done: number; last_notice_at: number | null; last_error: string | null; created_at: number }>(
       "SELECT * FROM vercel_board_leads WHERE connection_id = ?1 ORDER BY created_at DESC, rowid DESC").all(connectionId)
-      .map(row => ({ planId: row.plan_id, channel: row.channel, lead: row.lead, cursor: row.cursor, done: row.done === 1, lastNoticeAt: row.last_notice_at, lastError: row.last_error, createdAt: row.created_at }));
+      .map(row => ({
+        planId: row.plan_id,
+        channel: row.channel,
+        lead: row.lead,
+        lineage: parseLineageJson(row.lineage_json),
+        cursor: row.cursor,
+        done: row.done === 1,
+        lastNoticeAt: row.last_notice_at,
+        lastError: row.last_error,
+        createdAt: row.created_at,
+      }));
   }
 
   updatePlan(connectionId: string, planId: string, patch: { cursor?: number; done?: boolean; lastNoticeAt?: number; lastError?: string | null }): void {

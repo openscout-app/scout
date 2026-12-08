@@ -1,4 +1,4 @@
-import type { VercelBoardLeadStatus } from "@openscout/protocol";
+import type { VercelBoardLeadStatus, VercelBoardPlanLineage } from "@openscout/protocol";
 import type { VercelBoardMirror, VercelBoardPlanEventRow } from "./mirror.js";
 import type { VercelBoardLeadRow, VercelBoardStore } from "./store.js";
 
@@ -10,6 +10,7 @@ export interface VercelBoardLeadNotice {
   lead: string;
   planId: string;
   channel: string;
+  lineage?: VercelBoardPlanLineage;
   /** The first event this notice covers, for an idempotent delivery. */
   from: number;
   events: VercelBoardPlanEventRow[];
@@ -61,9 +62,15 @@ export class VercelBoardLead {
     return this.deps.store.plans(this.deps.connectionId).map(row => this.statusOf(row));
   }
 
+  statusFor(row: VercelBoardLeadRow): VercelBoardLeadStatus {
+    return this.statusOf(row);
+  }
+
   private statusOf(row: VercelBoardLeadRow): VercelBoardLeadStatus {
     return {
-      planId: row.planId, channel: row.channel, lead: row.lead, cursor: row.cursor,
+      planId: row.planId, channel: row.channel, lead: row.lead,
+      ...(row.lineage ? { lineage: row.lineage } : {}),
+      cursor: row.cursor,
       tasks: this.deps.mirror.planCounts(this.deps.connectionId, row.planId), done: row.done,
       ...(row.lastNoticeAt ? { lastNoticeAt: row.lastNoticeAt } : {}), ...(row.lastError ? { lastError: row.lastError } : {}),
     };
@@ -86,7 +93,16 @@ export class VercelBoardLead {
       const finished = done && events.length < BATCH;
       if (heard.length && row.lead) {
         try {
-          await this.deps.tell({ lead: row.lead, planId: row.planId, channel: row.channel, from: events[0]!.seq, events: heard, counts, done: finished });
+          await this.deps.tell({
+            lead: row.lead,
+            planId: row.planId,
+            channel: row.channel,
+            ...(row.lineage ? { lineage: row.lineage } : {}),
+            from: events[0]!.seq,
+            events: heard,
+            counts,
+            done: finished,
+          });
         } catch (error) {
           store.updatePlan(connectionId, row.planId, { lastError: (error instanceof Error ? error.message : String(error)).slice(0, 500) });
           continue;
