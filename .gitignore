@@ -59,3 +59,7 @@ yarn-error.log*
 env.d.ts
 # OpenScout local state
 .openscout/project.json
+
+# Copied from .agents/skills by packages/cli/scripts/build.mjs
+/packages/cli/skills/scout/
+/packages/cli/skills/scout-computer/
