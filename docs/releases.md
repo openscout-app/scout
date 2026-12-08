@@ -145,6 +145,65 @@ node scripts/release-notes.mjs <version>
 `scripts/release-notes.test.mjs` fails when a section from 0.5.1 on has no
 headline bullet.
 
+## 0.7.4 guide, hub and live watch
+
+Scout 0.7.4 opens a guide on a bare `scout`, adds the agent-first Scout Hub
+API and Scout MCP Apps, streams live watch sessions, and hardens permission
+hooks and browser use. Install with `bun add -g @openscout/scout`.
+
+### What's changed
+
+* Open the Scout guide on a bare scout command
+* Add the agent-first Scout Hub API and a foreground Session Hub runner
+* Add the Scout MCP Apps suite, Control Plane rail and plugins for eight hosts
+* Stream live watch sessions with an ACP event tap and session causal graph
+* Add deterministic trackers and pointer-based callbacks with scout track
+* Harden permission hooks, elicitation replay, lock claims and quote checks
+
+### CLI and guide
+
+- A bare `scout` opens the guide, answered through agent-sessions. It opens
+  with a question, resumes its last conversation and runs user commands; its
+  Codex session runs read-only. `scout -p` accepts `--effort`.
+- `scout track` adds deterministic trackers and pointer-based callbacks.
+- `scout computer start` starts Scout Computer, with a first-class direct
+  browser mode.
+- Agents that stop early now say in plain words why they didn't finish.
+
+### Runtime and hub
+
+- The agent-first Scout Hub API and a foreground Session Hub runner.
+- Idle broker workers sleep.
+- W3C `traceparent` propagates across the broker, mesh, hooks and agents.
+- Live watch streaming, an ACP event tap and a session causal graph; peek
+  watch wakes on tail SSE, and the pairing bridge relays topology events.
+- A turn-attention classifier, grounded recovery and cumulative risk scoring.
+
+### MCP Apps and plugins
+
+- A unified Scout MCP Apps suite with the Board MCP App, the Control Plane
+  rail and the Scout MCP launchpad.
+- Plugins for eight agent hosts; setup bundles the unified Scout Computer and
+  Browser skills.
+- Ask and Vercel Board plan receipts return swarm board links.
+
+### Permissions and safety
+
+- Native permission hooks, elicitation replay and lock claims are hardened.
+- Single-command quote checks are relaxed, with a permission advisor.
+- Antigravity allowlists are respected, and asks that don't escalate return
+  early.
+- The hook ingest command is pinned to the installed `scout` binary, and
+  implicit asks are guarded.
+- A `scoutd` signing guard.
+
+### Browser use and Rex
+
+- Browser-use screenshots, element matching, close and supervision backoff
+  are hardened.
+- Rex binary lookup, OSC 7577 hygiene, live attach and in-place delivery are
+  improved; session input receipts include Rex.
+
 ## 0.7.3 desktop launch, core help, and Turbo mode
 
 Scout 0.7.3 focuses default `scout --help` on the core workflow verbs, opens
