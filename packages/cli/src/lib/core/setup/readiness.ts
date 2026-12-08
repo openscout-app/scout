@@ -85,7 +85,13 @@ export function assessScoutSetupCompletion(input: {
     headline: handoff ? "Scout is set up. Start the broker to finish." : completion.headline,
     nextStep: handoff?.command ?? (completion.outcome === "failed" && !input.broker.health.ok && input.broker.serviceAdapter === "headless-foreground"
       ? "openscout-runtime broker" : completion.nextStep),
-    alsoAvailable: ["scout whoami — check caller identity", "scout runtimes — inspect coding-agent presence", "scout --help — terminal and coding-agent tools"],
+    alsoAvailable: [
+      "scout setup claude --plugin — wire Claude MCP, skills, hooks, and plugin in one step",
+      "scout setup <host> --dry-run --json — inspect MCP, skills, hooks, and plugin steps for any host",
+      "scout whoami — check caller identity",
+      "scout runtimes — inspect coding-agent presence",
+      "scout --help — terminal and coding-agent tools",
+    ],
     webUrl: null, browserGuidance: null,
   };
 }

@@ -4,7 +4,8 @@ export type ScoutAppInstallCommand = { action: "install" | "update"; args: strin
 export type ScoutAppCommand = ScoutAppLifecycleCommand | ScoutAppInstallCommand;
 export const APP_INSTALL_ACTIONS: readonly string[];
 export type ScoutUpOptions = { target: string; agentName?: string; harness?: string; model?: string; provider?: string; reasoningEffort?: string; permissionProfile?: string };
-export type ScoutSetupOptions = { currentDirectory: string; sourceRoots: string[]; defaultHarness: string | null };
+export const SETUP_SUBCOMMANDS: readonly string[];
+export type ScoutSetupOptions = { currentDirectory: string; sourceRoots: string[]; defaultHarness: string | null; installMcp: boolean };
 export const DEFAULT_DRAIN_TIMEOUT_MS: number;
 export const UP_HELP: string;
 export const SETUP_HELP: string;

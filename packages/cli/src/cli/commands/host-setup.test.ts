@@ -1,0 +1,226 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, test } from "bun:test";
+
+import { preflightLifecycle } from "../../../bin/lifecycle-preflight.mjs";
+import {
+  buildSetupHostHints,
+  detectHostPluginState,
+  normalizeSetupHost,
+  parseHostSetupOptions,
+  renderHostSetupReport,
+  runHostSetup,
+} from "./host-setup.ts";
+
+describe("scout setup <host>", () => {
+  test("normalizes host aliases and lets setup subcommands through preflightLifecycle", () => {
+    expect(normalizeSetupHost("claude")).toBe("claude");
+    expect(normalizeSetupHost("claude-code")).toBe("claude");
+    expect(normalizeSetupHost("agy")).toBe("antigravity");
+    expect(normalizeSetupHost("t3-code")).toBe("t3");
+    expect(normalizeSetupHost("opencode")).toBe("opencode");
+    expect(normalizeSetupHost("unknown")).toBeNull();
+
+    for (const argv of [
+      ["setup", "claude"],
+      ["setup", "claude", "--plugin", "--json"],
+      ["setup", "claude", "--help"],
+      ["setup", "agents-md", "--dry-run"],
+      ["setup", "permissions"],
+      ["setup", "--no-mcp"],
+    ]) {
+      expect(preflightLifecycle(argv), argv.join(" ")).toBeNull();
+    }
+  });
+
+  test("parses host setup flags and rejects unknown flags", () => {
+    expect(parseHostSetupOptions("claude", ["--plugin", "--shared", "--no-hooks", "--force", "--dry-run", "--json"])).toEqual({
+      host: "claude",
+      plugin: true,
+      shared: true,
+      noHooks: true,
+      force: true,
+      dryRun: true,
+      help: false,
+    });
+    expect(() => parseHostSetupOptions("claude", ["--bogus"])).toThrow("unexpected argument for setup claude");
+  });
+
+  test("detects Claude plugin installation vs legacy openscout-dev install", () => {
+    const home = mkdtempSync(join(tmpdir(), "scout-host-setup-plugin-"));
+    try {
+      expect(detectHostPluginState("claude", home)).toMatchObject({ installed: false, staleDevInstall: false });
+
+      const pluginsDir = join(home, ".claude", "plugins");
+      mkdirSync(pluginsDir, { recursive: true });
+      writeFileSync(join(pluginsDir, "installed_plugins.json"), JSON.stringify({
+        version: 2,
+        plugins: {
+          "scout@openscout-dev": [{ version: "0.2.0" }],
+        },
+      }));
+      expect(detectHostPluginState("claude", home)).toMatchObject({
+        installed: false,
+        version: "0.2.0",
+        staleDevInstall: true,
+      });
+
+      writeFileSync(join(pluginsDir, "installed_plugins.json"), JSON.stringify({
+        version: 2,
+        plugins: {
+          "scout@openscout": [{ version: "0.7.5" }],
+        },
+      }));
+      expect(detectHostPluginState("claude", home)).toMatchObject({
+        installed: true,
+        version: "0.7.5",
+        staleDevInstall: false,
+      });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("wires Claude skills, MCP, statusline, hooks, and surfaces plugin install commands in one shot", async () => {
+    const home = mkdtempSync(join(tmpdir(), "scout-host-setup-claude-"));
+    try {
+      const skillCalls: Array<{ targetIds?: readonly string[]; dryRun?: boolean }> = [];
+      const mcpCalls: Array<{ host: string; force: boolean; dryRun: boolean; shared: boolean }> = [];
+      const hookCalls: Array<{ harness: string; dryRun: boolean }> = [];
+      const report = await runHostSetup(
+        parseHostSetupOptions("claude", []),
+        undefined,
+        {
+          homeDirectory: home,
+          installSkills: async (opts) => {
+            skillCalls.push(opts);
+            return {
+              source: "/bundled/scout/SKILL.md",
+              entries: [
+                { id: "claude", skillId: "scout", harness: "claude", target: join(home, ".claude/skills/scout/SKILL.md"), status: "installed" },
+                { id: "claude", skillId: "scout-computer", harness: "claude", target: join(home, ".claude/skills/scout-computer/SKILL.md"), status: "installed" },
+                { id: "claude", skillId: "scout-skills", harness: "claude", target: join(home, ".claude/skills/scout-skills/SKILL.md"), status: "installed" },
+              ],
+            };
+          },
+          installMcp: async (input) => {
+            mcpCalls.push({ host: input.host, force: input.force, dryRun: input.dryRun, shared: input.shared });
+            return { host: "claude", status: "installed", detail: "Installed scout MCP for Claude Code." };
+          },
+          installStatusline: async () => ({
+            status: "installed",
+            settingsPath: join(home, ".claude/settings.json"),
+            wrapperPath: join(home, ".openscout/claude-statusline.sh"),
+            delegatePath: "",
+            command: "sh",
+          }),
+          applyHooks: async (input) => {
+            hookCalls.push(input);
+            return { status: "applied", detail: "Applied claude hooks via local runtime." };
+          },
+        },
+      );
+
+      expect(skillCalls).toEqual([{ targetIds: ["claude"], dryRun: false }]);
+      expect(mcpCalls).toEqual([{ host: "claude", force: false, dryRun: false, shared: false }]);
+      expect(hookCalls).toEqual([{ harness: "claude", dryRun: false }]);
+      expect(report.ready).toBe(true);
+      expect(report.agentGuideUrl).toBe("https://openscout.app/claude/agents.md");
+      expect(report.plugin).toMatchObject({
+        status: "available",
+        pluginName: "scout@openscout",
+        repositoryUrl: "https://github.com/openscout-app/claude-scout",
+        applyCommand: "scout setup claude --plugin",
+        installCommands: ["claude plugin install --marketplace openscout-app/claude-scout scout"],
+      });
+      expect(report.nextSteps).toContain("Install Claude Code plugin (slash commands / channel): scout setup claude --plugin");
+
+      const rendered = renderHostSetupReport(report);
+      expect(rendered).toContain("scout, scout-computer, scout-skills");
+      expect(rendered).toContain("Installed scout MCP for Claude Code.");
+      expect(rendered).toContain("scout setup claude --plugin");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("runs native host plugin installer when --plugin is passed and supports --dry-run", async () => {
+    const home = mkdtempSync(join(tmpdir(), "scout-host-setup-plugin-run-"));
+    try {
+      const executed: Array<{ command: string; args: readonly string[] }> = [];
+      const dryReport = await runHostSetup(
+        parseHostSetupOptions("claude", ["--plugin", "--dry-run"]),
+        undefined,
+        {
+          homeDirectory: home,
+          installSkills: async () => ({ source: "/bundled/scout/SKILL.md", entries: [] }),
+          installMcp: async () => ({ host: "claude", status: "installed", detail: "Would install scout MCP." }),
+          applyHooks: async () => ({ status: "applied", detail: "Would apply claude hooks." }),
+          resolveExecutable: () => "/usr/local/bin/claude",
+          runCommand: async (command, args) => {
+            executed.push({ command, args });
+            return { exitCode: 0, stdout: "", stderr: "" };
+          },
+        },
+      );
+      expect(executed).toEqual([]);
+      expect(dryReport.plugin.status).toBe("installed");
+      expect(dryReport.plugin.detail).toContain("Would run: claude plugin install --marketplace openscout-app/claude-scout scout");
+
+      const liveReport = await runHostSetup(
+        parseHostSetupOptions("claude", ["--plugin", "--no-hooks"]),
+        undefined,
+        {
+          homeDirectory: home,
+          installSkills: async () => ({ source: "/bundled/scout/SKILL.md", entries: [] }),
+          installMcp: async () => ({ host: "claude", status: "already_installed", detail: "Already installed." }),
+          installStatusline: async () => ({
+            status: "installed",
+            settingsPath: join(home, ".claude/settings.json"),
+            wrapperPath: join(home, ".openscout/claude-statusline.sh"),
+            delegatePath: "",
+            command: "sh",
+          }),
+          resolveExecutable: () => "/usr/local/bin/claude",
+          runCommand: async (command, args) => {
+            executed.push({ command, args });
+            return { exitCode: 0, stdout: "ok", stderr: "" };
+          },
+        },
+      );
+      expect(executed).toEqual([
+        { command: "/usr/local/bin/claude", args: ["plugin", "install", "--marketplace", "openscout-app/claude-scout", "scout"] },
+      ]);
+      expect(liveReport.hooks?.status).toBe("skipped");
+      expect(liveReport.plugin.status).toBe("installed");
+      expect(liveReport.ready).toBe(true);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("buildSetupHostHints lists only detected hosts with setup, plugin, and guide metadata", () => {
+    const hints = buildSetupHostHints([
+      { host: "claude", status: "installed", detail: "Installed." },
+      { host: "codex", status: "already_installed", detail: "Already installed." },
+      { host: "zed", status: "skipped", detail: "Zed not found." },
+    ]);
+    expect(hints).toEqual([
+      {
+        host: "claude",
+        label: "Claude Code",
+        setupCommand: "scout setup claude",
+        pluginCommand: "scout setup claude --plugin",
+        agentGuideUrl: "https://openscout.app/claude/agents.md",
+      },
+      {
+        host: "codex",
+        label: "Codex",
+        setupCommand: "scout setup codex",
+        pluginCommand: "scout setup codex --plugin",
+        agentGuideUrl: "https://openscout.app/codex/agents.md",
+      },
+    ]);
+  });
+});
