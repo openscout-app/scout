@@ -1,6 +1,6 @@
 {
   "name": "openscout",
-  "version": "0.7.4",
+  "version": "0.7.5",
   "description": "Your personal agent cloud: a local control plane and mesh network for coding agents",
   "private": true,
   "packageManager": "bun@1.4.4",

@@ -145,6 +145,43 @@ node scripts/release-notes.mjs <version>
 `scripts/release-notes.test.mjs` fails when a section from 0.5.1 on has no
 headline bullet.
 
+## 0.7.5 principals, channel addresses and Desktop tabs
+
+Scout 0.7.5 unifies Scout principals under enforced access policies, gives each
+Claude channel session its own Scout address, and lets agents drive Scout
+Desktop's browser tabs. It also carries everything listed under 0.7.4, which
+was tagged but not published to npm. Install with
+`bun add -g @openscout/scout`.
+
+### What's changed
+
+* Unify Scout principals and enforce principal access policies
+* Give each Claude channel session its own Scout address
+* Add a scout-desktop browser adapter for Scout Desktop's tabs
+* Add scout here to match terminals to sessions and sync tab titles
+* Add a computer-only MCP profile for T3 Code
+* Forward opt-in fleet telemetry summaries to Session Hub
+
+### Access and identity
+
+- Scout principals are unified, and the runtime enforces principal access
+  policies.
+- Each Claude channel session gets its own Scout address.
+
+### CLI and agents
+
+- `scout here` matches terminals to sessions and syncs tab titles.
+- A `scout-desktop` browser adapter drives Scout Desktop's tabs.
+- A computer-only MCP profile for T3 Code.
+- Vercel Board swarms record factual plan lineage and session-addressed leads.
+
+### Runtime
+
+- Opt-in fleet telemetry summaries are forwarded to Session Hub.
+- The supervised web app starts with the Slack user token from `secret`.
+- Antigravity permission requests are no longer pre-empted; only Scout policy
+  approvals are applied automatically.
+
 ## 0.7.4 guide, hub and live watch
 
 Scout 0.7.4 opens a guide on a bare `scout`, adds the agent-first Scout Hub
