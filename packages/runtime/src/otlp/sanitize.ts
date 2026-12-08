@@ -23,6 +23,17 @@ export type OtlpSanitizeResult = {
   rejected: number;
 };
 
+export function nativeSessionIds(record: OtlpObservation): Set<string> {
+  const ids = new Set<string>();
+  for (const source of [record.resource, record.attributes]) {
+    for (const key of ["session.id", "conversation.id", "gen_ai.conversation.id"]) {
+      const id = source[key];
+      if (typeof id === "string" && id.length > 0) ids.add(id);
+    }
+  }
+  return ids;
+}
+
 type ObjectValue = Record<string, unknown>;
 
 const resourceKeys = new Set([
@@ -40,6 +51,7 @@ const tokenKeys = new Set([
   "gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_creation.input_tokens",
   "gen_ai.usage.reasoning.output_tokens", "input_tokens", "output_tokens",
   "cache_read_tokens", "cache_creation_tokens",
+  "input_token_count", "output_token_count", "cached_token_count", "cache_write_token_count", "reasoning_token_count",
 ]);
 const metricKinds = ["gauge", "sum", "histogram", "exponentialHistogram", "summary"] as const;
 
@@ -78,7 +90,7 @@ function attributes(value: unknown, resource: boolean, limits: OtlpSanitizeLimit
       clean = key === "process.pid" ? integer(item.intValue)
         : identifier(item.stringValue, limits.maxStringLength);
     } else if (!resource && tokenKeys.has(key)) {
-      clean = integer(item.intValue);
+      clean = integer(item.intValue ?? item.stringValue);
     } else if (!resource && key === "http.response.status_code") {
       const status = integer(item.intValue);
       if (status !== undefined && Number(status) >= 100 && Number(status) <= 599) clean = Number(status);

@@ -1,12 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { basename, isAbsolute, resolve } from "node:path";
 
+import { redactSecrets as redactRegisteredSecrets } from "@openscout/agent-sessions/secret-redaction";
 import type {
   HubEventInput,
   HubHookEnvelope,
   HubHookHarness,
   HubNormalizedHookResult,
 } from "@openscout/protocol";
+
+import { redactSecrets as redactTraceSecrets } from "../trace-rotation/redact.js";
 
 export interface NormalizeHookOptions {
   now?: () => number;
@@ -29,8 +32,36 @@ function firstString(...values: unknown[]): string | undefined {
   return undefined;
 }
 
+const EXTRA_SECRET_PATTERNS: readonly { regex: RegExp; replace: string }[] = [
+  // Scout Hub runner, bridge, and turn credentials
+  { regex: /\b(?:oshub|osbr)_[A-Za-z0-9._-]{12,}\b/g, replace: "[redacted]" },
+  { regex: /\bst1\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\b/g, replace: "[redacted]" },
+  // Vercel access/personal tokens
+  { regex: /\b(?:vcp|vca)_[A-Za-z0-9_-]{16,}\b/g, replace: "[redacted]" },
+  // Standalone Bearer tokens (with or without Authorization header prefix)
+  { regex: /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}/gi, replace: "$1[redacted]" },
+  // URL userinfo credentials (https://user:pass@host)
+  { regex: /(https?:\/\/[^/\s:@]+:)[^/\s@]+(@)/gi, replace: "$1[redacted]$2" },
+  // Key=value / JSON key:"value" secret assignments in free-form tool output
+  {
+    regex: /((?:["']?)(?:[A-Z0-9_]*?(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|AUTH_?KEY|PRIVATE_?KEY))(?:["']?)\s*[:=]\s*["']?)([^\s"',;}\]]{8,})/gi,
+    replace: "$1[redacted]",
+  },
+];
+
+export function redactHookText(text: string): string {
+  let scrubbed = redactRegisteredSecrets(text);
+  scrubbed = redactTraceSecrets(scrubbed).text;
+  for (const { regex, replace } of EXTRA_SECRET_PATTERNS) {
+    regex.lastIndex = 0;
+    scrubbed = scrubbed.replace(regex, replace);
+  }
+  return scrubbed;
+}
+
 function truncateText(text: string, maxChars: number): string {
-  return text.length > maxChars ? `${text.slice(0, maxChars - 1)}…` : text;
+  const safe = redactHookText(text);
+  return safe.length > maxChars ? `${safe.slice(0, maxChars - 1)}…` : safe;
 }
 
 function sanitizeToolInput(input: unknown): unknown {
@@ -54,7 +85,11 @@ function sanitizeToolInput(input: unknown): unknown {
         out[key] = val;
       } else if (Array.isArray(val)) {
         out[key] = val.slice(0, 12).map((item) =>
-          typeof item === "string" ? truncateText(item, 512) : item,
+          typeof item === "string"
+            ? truncateText(item, 512)
+            : isRecord(item) || Array.isArray(item)
+              ? sanitizeToolInput(item)
+              : item,
         );
       } else if (isRecord(val)) {
         out[key] = "[object]";
@@ -85,7 +120,7 @@ function summarizeOutput(value: unknown): string | undefined {
     const direct = firstString(value.stdout, value.output, value.text, value.message, value.error);
     if (direct) return truncateText(direct, MAX_SUMMARY_CHARS);
     try {
-      return truncateText(JSON.stringify(value), MAX_SUMMARY_CHARS);
+      return truncateText(JSON.stringify(sanitizeToolInput(value)), MAX_SUMMARY_CHARS);
     } catch {
       return undefined;
     }
