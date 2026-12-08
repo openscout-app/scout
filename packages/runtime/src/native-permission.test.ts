@@ -331,22 +331,26 @@ test("open stores hook-time context from registry cwd even after the hook cwd mo
   }
 });
 
-test("antigravity native permissions auto-allow in-policy calls, skip non-escalating asks, and deliver Allow/Deny on escalations", async () => {
+test("antigravity native permissions skip non-escalating asks before supervisor, auto-allow in-policy escalations, and deliver Allow/Deny on operator escalations", async () => {
   const policy = {
     allowModel: false,
     grants: [{ scope: "project" as const, path: "/tmp/project", level: "workspace" as const }],
   };
+  let supervisorCalls = 0;
   const h = harness({
-    supervisor: (req) => decideNativeToolSupervisor({
-      projectRoot: req.cwd,
-      cwd: req.cwd,
-      toolName: req.toolName,
-      toolInput: req.toolInput,
-    }, policy),
+    supervisor: (req) => {
+      supervisorCalls++;
+      return decideNativeToolSupervisor({
+        projectRoot: req.cwd,
+        cwd: req.cwd,
+        toolName: req.toolName,
+        toolInput: req.toolInput,
+      }, policy);
+    },
   });
   try {
-    // 1. In-policy workspace test command auto-allows without raising a card.
-    const auto = await h.native.open({
+    // 1. Non-escalating call short-circuits cleanly before supervisor (zero supervisor evaluations).
+    const skippedInProject = await h.native.open({
       harness: "antigravity",
       sessionId: "agy-session-1",
       cwd: "/tmp/project",
@@ -354,11 +358,9 @@ test("antigravity native permissions auto-allow in-policy calls, skip non-escala
       toolInput: { CommandLine: "bun test" },
       escalate: false,
     });
-    expect(auto).toMatchObject({ decision: "allow" });
-    expect(h.notified).toEqual([]);
+    expect(skippedInProject).toEqual({ skipped: "no_escalation" });
 
-    // 2. Out-of-policy non-escalating call skips cleanly so Antigravity handles it locally.
-    const skipped = await h.native.open({
+    const skippedOutside = await h.native.open({
       harness: "antigravity",
       sessionId: "agy-session-1",
       cwd: "/tmp/other",
@@ -366,9 +368,24 @@ test("antigravity native permissions auto-allow in-policy calls, skip non-escala
       toolInput: { CommandLine: "bun test" },
       escalate: false,
     });
-    expect(skipped).toEqual({ skipped: "no_escalation" });
+    expect(skippedOutside).toEqual({ skipped: "no_escalation" });
+    expect(supervisorCalls).toBe(0);
+    expect(h.notified).toEqual([]);
 
-    // 3. Escalated command opens a live permission card and delivers Allow to the waiting hook.
+    // 2. Escalated call covered by Scout policy auto-allows without raising a card.
+    const auto = await h.native.open({
+      harness: "antigravity",
+      sessionId: "agy-session-1",
+      cwd: "/tmp/project",
+      toolName: "run_command",
+      toolInput: { CommandLine: "bun test", BypassSandbox: true },
+      escalate: true,
+    });
+    expect(auto).toMatchObject({ decision: "allow" });
+    expect(supervisorCalls).toBe(1);
+    expect(h.notified).toEqual([]);
+
+    // 3. Escalated command outside policy opens a live permission card and delivers Allow to the waiting hook.
     const opened = await h.native.open({
       harness: "antigravity",
       sessionId: "agy-session-1",
@@ -391,14 +408,75 @@ test("antigravity native permissions auto-allow in-policy calls, skip non-escala
   }
 });
 
-test("a deny rule refuses a native call straight back, with no card, for both harnesses", async () => {
+test("escalate: false short-circuits before supervisor even when a built-in deny rule would match, without auditing or denying", async () => {
+  const policy = {
+    allowModel: false,
+    grants: [{ scope: "project" as const, path: "/tmp/project", level: "workspace" as const }],
+  };
+  let supervisorCalls = 0;
+  let auditCalls = 0;
+  const records = new Map<string, QuestionRecord>();
+  const service = new BrokerPermissionService({
+    operatorId: "operator", nodeId: "node", createId: () => "permission-1",
+    record: async (record) => { assertValidCollaborationRecord(record); records.set(record.id, record); },
+    read: (id) => records.get(id), requests: () => [...records.values()], flight: () => undefined,
+    localInvocation: () => false, reattach: async () => ({ sessionOpen: false }),
+    transition: async () => undefined, notify: () => undefined, sleep: async () => undefined,
+  });
+  const native = new NativePermissionRequests({
+    permissions: service,
+    allowCacheSeconds: (req) => req.toolName === "read_file" ? 120 : undefined,
+    supervisor: (req) => {
+      supervisorCalls++;
+      const verdict = decideNativeToolSupervisor({
+        projectRoot: req.cwd,
+        cwd: req.cwd,
+        toolName: req.toolName,
+        toolInput: req.toolInput,
+      }, policy);
+      if (verdict.act === "continue" || verdict.act === "deny") auditCalls++;
+      return verdict;
+    },
+  });
+  try {
+    // Routine sandboxed/non-escalating calls that would hit Scout's built-in deny rules must pass through untouched.
+    expect(await native.open({
+      harness: "antigravity", sessionId: "agy-session-1", cwd: "/tmp/project",
+      toolName: "run_command", toolInput: { CommandLine: "sudo ls" }, escalate: false,
+    })).toEqual({ skipped: "no_escalation" });
+
+    expect(await native.open({
+      harness: "antigravity", sessionId: "agy-session-1", cwd: "/tmp/project",
+      toolName: "run_command", toolInput: { CommandLine: "rm -rf dist" }, escalate: false,
+    })).toEqual({ skipped: "no_escalation" });
+
+    expect(await native.open({
+      harness: "antigravity", sessionId: "agy-session-1", cwd: "/tmp/project",
+      toolName: "read_file", toolInput: { Path: "/tmp/project/.env" }, escalate: false,
+    })).toEqual({ skipped: "no_escalation", allowCacheSeconds: 120 });
+
+    // Non-escalating Claude call also short-circuits cleanly before supervisor/registry.
+    expect(await native.open({
+      ...ask,
+      escalate: false,
+    })).toEqual({ skipped: "no_escalation" });
+
+    expect(supervisorCalls).toBe(0);
+    expect(auditCalls).toBe(0);
+    expect(records.size).toBe(0);
+  } finally {
+    await native.close();
+  }
+});
+
+test("a deny rule refuses an escalated native call straight back, with no card, for both harnesses", async () => {
   const policy = { allowModel: false, grants: [{ scope: "project" as const, path: "/tmp/project", level: "workspace" as const }] };
   const h = harness({
     supervisor: (req) => decideNativeToolSupervisor({ projectRoot: req.cwd, cwd: req.cwd, toolName: req.toolName, toolInput: req.toolInput }, policy),
   });
   try {
     for (const call of [
-      { harness: "antigravity" as const, sessionId: "agy-session-1", cwd: "/tmp/project", toolName: "run_command", toolInput: { CommandLine: "sudo ls" }, escalate: false },
+      { harness: "antigravity" as const, sessionId: "agy-session-1", cwd: "/tmp/project", toolName: "run_command", toolInput: { CommandLine: "sudo ls" }, escalate: true },
       ask,
     ]) {
       // The agent hears a generic refusal; the rule goes to the record only.

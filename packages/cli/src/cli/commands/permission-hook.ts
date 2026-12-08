@@ -3,17 +3,21 @@ import { resolve } from "node:path";
 
 import { scoutBrokerPaths } from "@openscout/protocol";
 import {
+  defaultAntigravityPermissionSettingsPaths,
   describeAntigravityToolCall,
   extractTraceContextFromEnv,
   formatAntigravityWaitingFor,
   injectTraceHeaders,
+  isAllowedByAntigravityPermissionRules,
   isValidAntigravitySessionId,
+  readAntigravityPermissionRulesFromPaths,
   readHookAllowGeneration,
   recordHookAllowWindow,
   removeAntigravitySessionRecord,
   revokeHookAllowCache,
   unwrapAntigravityToolArgs,
   writeAntigravitySessionRecord,
+  type AntigravityPermissionRules,
 } from "@openscout/runtime";
 
 import { resolveScoutBrokerControlUrl } from "@openscout/runtime/daemon";
@@ -106,6 +110,10 @@ export type PermissionHookDeps = {
   forwardLifecycle?: (point: string, raw: string) => Promise<void>;
   /** How long the hook waits for that send after answering. */
   lifecycleWaitMs?: number;
+  /** Override Antigravity settings paths checked for harness-native allow/deny rules (used by tests). */
+  antigravitySettingsPaths?: readonly string[];
+  /** Override parsed Antigravity permission rules directly (used by tests). */
+  antigravityPermissionRules?: AntigravityPermissionRules;
 };
 
 /** The longest an Antigravity hook stays open after its answer, for the lifecycle send. */
@@ -199,13 +207,17 @@ function shouldRecordAntigravityWaiting(
   toolName: string,
   args: Record<string, unknown>,
   allowedRoots: string[],
+  antigravityRules: AntigravityPermissionRules,
+  cwd: string | null,
 ): boolean {
   const normalized = toolName.trim().toLowerCase();
   if (normalized === "ask_question" || normalized === "notify_user" || normalized === "plan_input") {
     return true;
   }
   if (normalized === "run_command" || normalized === "shell_exec") {
-    return args.BypassSandbox === true || args.BypassSandbox === "true";
+    const bypass = args.BypassSandbox === true || args.BypassSandbox === "true";
+    if (!bypass) return false;
+    return !isAllowedByAntigravityPermissionRules(toolName, args, antigravityRules, { cwd });
   }
   if (normalized === "write_file" || normalized === "edit_file" || normalized === "read_file" || normalized === "view_file") {
     const metadata = unwrapAntigravityToolArgs(args.ArtifactMetadata);
@@ -214,7 +226,7 @@ function shouldRecordAntigravityWaiting(
     if (normalized === "read_file" || normalized === "view_file") return false;
     const rawPath = typeof args.Path === "string" ? args.Path.trim() : "";
     if (rawPath && allowedRoots.length > 0 && !isWithinAllowedRoots(rawPath, allowedRoots)) {
-      return true;
+      return !isAllowedByAntigravityPermissionRules(toolName, args, antigravityRules, { cwd });
     }
   }
   return false;
@@ -331,10 +343,16 @@ async function answerAntigravityHook(raw: string, deps: PermissionHookDeps): Pro
         ? [input.artifactDirectoryPath.trim()]
         : [];
       const allowedRoots = [...workspaces, ...(cwd ? [cwd] : []), ...artifactDir, "/tmp", "/private/tmp"];
+      const effectiveCwd = cwd ?? workspaces[0] ?? null;
       const transcriptPath = typeof input.transcriptPath === "string" && input.transcriptPath.trim()
         ? input.transcriptPath.trim()
         : null;
-      const needsEscalation = Boolean(toolName && shouldRecordAntigravityWaiting(toolName, args, allowedRoots));
+      const antigravityRules = deps.antigravityPermissionRules
+        ?? readAntigravityPermissionRulesFromPaths(
+          deps.antigravitySettingsPaths
+            ?? defaultAntigravityPermissionSettingsPaths({ cwd: effectiveCwd, workspacePaths: workspaces }),
+        );
+      const needsEscalation = Boolean(toolName && shouldRecordAntigravityWaiting(toolName, args, allowedRoots, antigravityRules, effectiveCwd));
 
       const recordWaiting = async () => {
         if (!toolName) return;
@@ -368,9 +386,9 @@ async function answerAntigravityHook(raw: string, deps: PermissionHookDeps): Pro
         return;
       }
 
-      // Route tool calls through Scout's permission engine: in-policy actions auto-allow
-      // immediately, and true escalations open an Allow/Deny card across Scout surfaces.
-      const effectiveCwd = cwd ?? workspaces[0] ?? null;
+      // Route tool calls through Scout's permission engine: non-escalating calls
+      // short-circuit quietly back to Antigravity, and true escalations either
+      // auto-allow under Scout policy or open an Allow/Deny card across Scout surfaces.
       if (toolName && effectiveCwd && isAntigravityPolicyGatedTool(toolName)) {
         const allowCacheDir = deps.allowCacheDirectory;
         const generationBefore = allowCacheDir !== undefined || !deps.post

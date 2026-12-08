@@ -148,6 +148,14 @@ export {
   type AntigravitySessionRecordToolCall,
 } from "./antigravity-session-records.js";
 export {
+  EMPTY_ANTIGRAVITY_PERMISSION_RULES,
+  defaultAntigravityPermissionSettingsPaths,
+  isAllowedByAntigravityPermissionRules,
+  parseAntigravityPermissionRule,
+  readAntigravityPermissionRulesFromPaths,
+  type AntigravityPermissionRules,
+} from "./antigravity-permissions.js";
+export {
   BrokerDeskStore,
   DeskStoreError,
   type PublishDeskCalloutInput,

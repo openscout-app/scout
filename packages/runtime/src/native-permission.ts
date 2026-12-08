@@ -45,9 +45,10 @@ export type NativePermissionAsk = {
   /** Claude Code's `permission_suggestions` for this dialog, as the hook received them. */
   suggestions?: unknown;
   /**
-   * When false (e.g. routine in-workspace Antigravity calls), only auto-allow
-   * if the policy supervisor approves; otherwise skip raising an operator card.
-   * Defaults to true.
+   * When false (e.g. routine in-workspace Antigravity calls or calls already
+   * covered by the harness's own allow rules), short-circuit immediately before
+   * running the policy supervisor or writing audit rows so Scout stays out of
+   * the way and defers to the harness. Defaults to true.
    */
   escalate?: boolean;
   /**
@@ -240,6 +241,13 @@ export class NativePermissionRequests {
     validateAsk(ask);
     this.pruneBufferedDecisions();
 
+    if (ask.escalate === false) {
+      const allowCacheSeconds = this.deps.allowCacheSeconds?.(ask);
+      return allowCacheSeconds && Number.isFinite(allowCacheSeconds) && allowCacheSeconds > 0
+        ? { skipped: "no_escalation", allowCacheSeconds }
+        : { skipped: "no_escalation" };
+    }
+
     const requestKey = this.normalizeRequestKey(ask);
     if (requestKey) {
       const existing = this.liveByKey.get(requestKey);
@@ -259,12 +267,6 @@ export class NativePermissionRequests {
         return { decision: "allow", reason: verdict.reason, grant: verdict.grant };
       }
       if (verdict?.act === "deny") return denied(verdict);
-      if (ask.escalate === false) {
-        const allowCacheSeconds = this.deps.allowCacheSeconds?.(ask);
-        return allowCacheSeconds && Number.isFinite(allowCacheSeconds) && allowCacheSeconds > 0
-          ? { skipped: "no_escalation", allowCacheSeconds }
-          : { skipped: "no_escalation" };
-      }
 
       const now = this.now();
       const live: Live = {
