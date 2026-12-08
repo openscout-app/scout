@@ -8,6 +8,7 @@ import {
   scoutConversationIdForChannel,
 } from "../../lib/core/broker/service.ts";
 import { runScoutChannelServer } from "../../mcp/scout-channel.ts";
+import { resolveScoutChannelDirectory } from "../../mcp/scout-channel-identity.ts";
 import { renderScoutMessageList } from "../../lib/ui/terminal/broker.ts";
 
 function newestMessagesFirst<T extends { createdAt: number }>(messages: T[]): T[] {
@@ -102,8 +103,13 @@ export async function runChannelCommand(
     return;
   }
 
+  // A channel speaks for its own session's folder, not the folder the host
+  // launches every channel from. --context-root still names it outright.
+  const contextRootGiven = args.some((arg) => arg === "--context-root" || arg.startsWith("--context-root="));
   await runScoutChannelServer({
-    defaultCurrentDirectory: options.currentDirectory,
+    defaultCurrentDirectory: contextRootGiven
+      ? options.currentDirectory
+      : resolveScoutChannelDirectory(context.env, options.currentDirectory),
     env: context.env,
   });
 }
