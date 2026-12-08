@@ -127,8 +127,8 @@ describe("handleBrokerHttpEntityWriteRoute", () => {
     expect(result.handled).toBe(true);
     expect(result.response.status).toBe(200);
     expect(result.body).toEqual({ ok: true, flightId: "flight-1" });
-    expect(harness.flights).toEqual([{ ...flight, requesterId: "operator", metadata: {
-      attribution: { actorId: "operator", rootActorId: "operator", source: "system" },
+    expect(harness.flights).toEqual([{ ...flight, requesterId: "local-unverified", metadata: {
+      attribution: { actorId: "local-unverified", rootActorId: "local-unverified", source: "unverified" },
     } }]);
   });
 

@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { sharedMcpDiagnosticsHeaders, probeSharedMcpServer } from "@openscout/runtime/extensions";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -9,7 +10,7 @@ import { SCOUT_MCP_LOCAL_DEFAULT_TOOLS } from "@openscout/protocol";
 import { resolveLocalMcpProfile } from "./local-tool-profile.ts";
 import { createSharedScoutTools } from "./shared-tools.ts";
 import { codexThreadIdFromMeta, codexTurnIdFromMeta, findCodexRollout, readCodexRolloutCwd, uuidV7Time } from "./codex-threads.ts";
-import { parseLsofPeer, parseProcArgs2, readProcessEnvironment, resolvePeerIdentity, type PeerIdentity } from "./peer-process.ts";
+import { parseLinuxPeerEnvironment, parseLsofPeer, parseProcArgs2, readProcessEnvironment, resolvePeerIdentity, type PeerIdentity } from "./peer-process.ts";
 import { runtimeMismatch, sessionEnvironment, startSharedScoutMcpServer, type SharedMcpServerHandle } from "./shared-http.ts";
 
 const THREAD = "01a1de30-0d85-7523-91ab-a55828c0e4ac";
@@ -107,6 +108,11 @@ describe("peer process lookup", () => {
     expect(parsed.env).toEqual({ HOME: "/Users/x", SUPPORT: "/Library/Application Support/X", Q: "a=b" });
   });
 
+  test("reads only session hints from a Linux environ block", () => {
+    expect(parseLinuxPeerEnvironment("PWD=/work dir\0CODEX_THREAD_ID=a=b\0UNRELATED=private\0broken\0"))
+      .toEqual({ PWD: "/work dir", CODEX_THREAD_ID: "a=b" });
+  });
+
   test("picks the client end of a loopback socket pair from lsof output", () => {
     const output = ["p100", "n127.0.0.1:43198->127.0.0.1:52001", "p200", "n127.0.0.1:52001->127.0.0.1:43198", ""].join("\n");
     expect(parseLsofPeer(output, 52001)).toBe(200);
@@ -115,12 +121,12 @@ describe("peer process lookup", () => {
     expect(parseLsofPeer("p100\nn127.0.0.1:1->127.0.0.1:2\n", 52003)).toBeNull();
   });
 
-  test.if(process.platform === "darwin")("reads this process's own environment", async () => {
+  test.if(process.platform === "darwin" || process.platform === "linux")("reads this process's own environment", async () => {
     const env = await readProcessEnvironment(process.pid);
     expect(env?.HOME).toBe(process.env.HOME);
   });
 
-  test.if(process.platform === "darwin")("a session id in a non-harness process's own environment names it", async () => {
+  test.if(process.platform === "darwin" || process.platform === "linux")("a session id in a non-harness process's own environment names it", async () => {
     // Same precedence as the stdio server: OPENSCOUT_SESSION_ID, then
     // CODEX_THREAD_ID, then CLAUDE_CODE_SESSION_ID. Start from a clean slate.
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(CLAUDE_|CODEX_|OPENSCOUT_SESSION_ID$)/.test(k)));
@@ -219,12 +225,38 @@ describe("shared tool definitions", () => {
   });
 });
 
+test("diagnostics require a fresh proof for this listener, method and target", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "scout-shared-proof-"));
+  const start = (port = 0) => startSharedScoutMcpServer({ port, env: { ...process.env, OPENSCOUT_STATE_DIR: directory } });
+  let handle = start();
+  const port = handle.port;
+  const read = (path: string, headers?: Record<string, string>, method = "GET") => fetch(new URL(path, handle.url), { headers, method });
+  try {
+    for (const path of ["/stats", "/sessions"]) expect((await read(path)).status).toBe(403);
+    const proof = sharedMcpDiagnosticsHeaders(directory, port, "/sessions");
+    expect((await read("/stats", proof)).status).toBe(403);
+    expect((await read("/sessions", proof, "POST")).status).toBe(403);
+    expect((await read("/sessions", proof)).status).toBe(200);
+    expect((await read("/sessions", proof)).status).toBe(403);
+    const beforeRestart = sharedMcpDiagnosticsHeaders(directory, port, "/stats");
+    await handle.stop();
+    handle = start(port);
+    expect((await read("/stats", beforeRestart)).status).toBe(403);
+    expect(await probeSharedMcpServer(port, 1_000, directory)).toMatchObject({ reachable: true });
+  } finally { await handle.stop(); rmSync(directory, { recursive: true, force: true }); }
+});
+
 describe.if(process.platform === "darwin")("shared server", () => {
+  let directory: string;
   let handle: SharedMcpServerHandle | undefined;
-  afterEach(async () => { await handle?.stop(); handle = undefined; });
+  beforeEach(() => { directory = mkdtempSync(join(tmpdir(), "scout-shared-instance-")); });
+  const start = (options: Parameters<typeof startSharedScoutMcpServer>[0] = {}) => startSharedScoutMcpServer({
+    ...options, env: { ...(options.env ?? process.env), OPENSCOUT_STATE_DIR: directory },
+  });
+  afterEach(async () => { await handle?.stop(); handle = undefined; rmSync(directory, { recursive: true, force: true }); });
 
   test("serves the selected profile to every connection, regardless of peer environment", async () => {
-    handle = startSharedScoutMcpServer({ profile: resolveLocalMcpProfile("git"), log: () => {},
+    handle = start({ profile: resolveLocalMcpProfile("git"), log: () => {},
       resolveIdentity: stubIdentity({ env: { OPENSCOUT_MCP_PROFILE: "full" } }),
     });
     const clients = await Promise.all([0, 1, 2].map(async () => {
@@ -237,6 +269,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
       expect(tools.map(t => t.name).sort()).toEqual([...SCOUT_MCP_LOCAL_DEFAULT_TOOLS, "diff_read", "worktrees_changes"].sort());
     }
     expect(handle.stats().profile).toBe("git");
+    expect(await probeSharedMcpServer(handle.port, 1_000, directory)).toMatchObject({ reachable: true, profile: "git" });
     expect(handle.connections()).toHaveLength(3);
     expect(new Set(handle.connections().map((c) => c.id)).size).toBe(3);
     expect(handle.connections().every((c) => c.identity.pid === process.pid)).toBe(true);
@@ -244,7 +277,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
   });
 
   test("an unknown session id gets 404 so the client starts over", async () => {
-    handle = startSharedScoutMcpServer({ log: () => {} });
+    handle = start({ log: () => {} });
     const response = await fetch(handle.url, {
       method: "POST",
       headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-session-id": "missing" },
@@ -257,7 +290,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
     const runtime = recordingRuntime();
     const { home } = codexHomeWithRollout("/work/latest-turn");
     try {
-      handle = startSharedScoutMcpServer({
+      handle = start({
         env: { HOME: "/h", PATH: process.env.PATH, OPENSCOUT_BROKER_URL: runtime.url },
         log: () => {},
         resolveIdentity: stubIdentity({ env: { HOME: "/h", PATH: process.env.PATH ?? "", CODEX_HOME: home } }),
@@ -271,7 +304,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
       const caller = runtime.bodies.at(-1).caller;
       expect([caller.metadata.sessionId, caller.metadata.harness, caller.currentDirectory]).toEqual([THREAD, "codex", "/work/latest-turn"]);
 
-      const [listed] = await (await fetch(handle.url.replace("/mcp", "/sessions"))).json() as any[];
+      const [listed] = await (await fetch(handle.url.replace("/mcp", "/sessions"), { headers: sharedMcpDiagnosticsHeaders(directory, handle.port, "/sessions") })).json() as any[];
       expect(listed).toMatchObject({ harness: "codex", sessionId: THREAD, cwd: "/work/latest-turn" });
       // The MCP session id authorizes requests; /sessions never shows it.
       expect(JSON.stringify(listed)).not.toContain(handle.connections()[0]!.id);
@@ -293,7 +326,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
     const { home, rollout } = codexHomeWithRollout("/work/thread-a");
     writeRollout(home, OTHER_THREAD, [JSON.stringify({ type: "turn_context", payload: { turn_id: "turn-b", cwd: "/work/thread-b" } }), ""]);
     try {
-      handle = startSharedScoutMcpServer({
+      handle = start({
         env: { HOME: "/h", PATH: process.env.PATH, OPENSCOUT_BROKER_URL: runtime.url },
         log: () => {},
         resolveIdentity: stubIdentity({ env: { HOME: "/h", PATH: process.env.PATH ?? "", CODEX_HOME: home } }),
@@ -322,7 +355,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
     const runtime = recordingRuntime();
     const home = mkdtempSync(join(tmpdir(), "scout-codex-home-"));
     try {
-      handle = startSharedScoutMcpServer({
+      handle = start({
         env: { HOME: "/h", PATH: process.env.PATH, OPENSCOUT_BROKER_URL: runtime.url },
         log: () => {},
         resolveIdentity: stubIdentity({ env: { HOME: "/h", PATH: process.env.PATH ?? "", CODEX_HOME: home } }),
@@ -341,7 +374,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
   });
 
   test("a session id works only from the process that opened it", async () => {
-    handle = startSharedScoutMcpServer({ log: () => {} });
+    handle = start({ log: () => {} });
     const { client } = await connectClient(handle.url);
     const sessionId = handle.connections()[0]!.id;
     const script = `const r = await fetch(${JSON.stringify(handle.url)}, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-session-id": ${JSON.stringify(sessionId)} }, body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list" }) }); console.log(r.status);`;
@@ -353,7 +386,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
   });
 
   test("refuses foreign hosts and browser origins", async () => {
-    handle = startSharedScoutMcpServer({ log: () => {} });
+    handle = start({ log: () => {} });
     const init = { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } } };
     expect((await rpc(handle.url, init, { origin: "https://example.com" })).status).toBe(403);
     expect((await rpc(handle.url, init, { host: "attacker.example" })).status).toBe(403);
@@ -364,7 +397,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
   test("answers a probe without a session before resolving the peer", async () => {
     let resolved = 0;
     const resolveIdentity = stubIdentity();
-    handle = startSharedScoutMcpServer({ log: () => {}, resolveIdentity: (pid) => { resolved += 1; return resolveIdentity(pid); } });
+    handle = start({ log: () => {}, resolveIdentity: (pid) => { resolved += 1; return resolveIdentity(pid); } });
     // Claude sends server/discover before initialize.
     const response = await rpc(handle.url, { jsonrpc: "2.0", id: 0, method: "server/discover", params: {} });
     expect(response.status).toBe(400);
@@ -373,7 +406,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
   });
 
   test("refuses a session that names another runtime", async () => {
-    handle = startSharedScoutMcpServer({
+    handle = start({
       env: { HOME: "/h", PATH: process.env.PATH, OPENSCOUT_BROKER_URL: "http://127.0.0.1:43110" },
       log: () => {},
       resolveIdentity: stubIdentity({ env: { OPENSCOUT_BROKER_URL: "http://127.0.0.1:24400" } }),
@@ -385,21 +418,21 @@ describe.if(process.platform === "darwin")("shared server", () => {
   });
 
   test("drops an idle Codex connection; Codex gets 404 and starts over", async () => {
-    handle = startSharedScoutMcpServer({ log: () => {}, idleTimeoutMs: 150, reapIntervalMs: 50, resolveIdentity: stubIdentity() });
+    handle = start({ log: () => {}, idleTimeoutMs: 150, reapIntervalMs: 50, resolveIdentity: stubIdentity() });
     const { client } = await connectClient(handle.url);
     const sessionId = handle.connections()[0]!.id;
     await Bun.sleep(400);
     expect(handle.connections()).toHaveLength(0);
     expect((await rpc(handle.url, { jsonrpc: "2.0", id: 9, method: "tools/list" }, { "mcp-session-id": sessionId })).status).toBe(404);
     // Still a client: it reconnects on its next call, so a draining server stays up for it.
-    const stats = await (await fetch(handle.url.replace(/\/mcp$/, "/stats"))).json() as { clientPids: number[] };
+    const stats = await (await fetch(handle.url.replace(/\/mcp$/, "/stats"), { headers: sharedMcpDiagnosticsHeaders(directory, handle.port, "/stats") })).json() as { clientPids: number[] };
     expect(stats.clientPids).toEqual([process.pid]);
     await client.close().catch(() => {});
   });
 
   test("registers each process it serves on disk before answering, for a drain", async () => {
     const clientsDir = join(mkdtempSync(join(tmpdir(), "scout-shared-clients-")), "clients");
-    handle = startSharedScoutMcpServer({
+    handle = start({
       log: () => {}, resolveIdentity: stubIdentity(),
       env: { ...process.env, OPENSCOUT_MCP_SHARED_CLIENTS_DIR: clientsDir },
     });
@@ -409,7 +442,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
   });
 
   test("keeps an idle Claude connection: its process exiting ends it", async () => {
-    handle = startSharedScoutMcpServer({ log: () => {}, idleTimeoutMs: 150, reapIntervalMs: 50, resolveIdentity: stubIdentity({ harness: "claude", processName: "claude" }) });
+    handle = start({ log: () => {}, idleTimeoutMs: 150, reapIntervalMs: 50, resolveIdentity: stubIdentity({ harness: "claude", processName: "claude" }) });
     const { client } = await connectClient(handle.url);
     await Bun.sleep(400);
     expect(handle.connections()).toHaveLength(1);

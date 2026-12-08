@@ -16,6 +16,9 @@
  * server when a session opens, before it answers. scout-base removes the
  * opt-in, which stops the server, once no registered process is alive.
  */
+import { readLoopbackKey, sharedMcpKeyFile } from "./loopback-key-file.js";
+import { loopbackProofHeaders } from "./loopback-proof.js";
+import { resolveOpenScoutStateDirectory } from "./support-paths.js";
 import type { ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -493,10 +496,16 @@ export function resolveSharedMcpSupportDirectories(options: {
   };
 }
 
+/** Read at use: a listener restart rotates the key even if the port stays put. */
+export function sharedMcpDiagnosticsHeaders(directory: string, port: number, path: "/stats" | "/sessions") {
+  return loopbackProofHeaders(readLoopbackKey(sharedMcpKeyFile(directory, port)), "shared-mcp", { method: "GET", path });
+}
+
 /** Single fast probe against the shared Scout MCP HTTP listener (/stats). */
-export async function probeSharedMcpServer(port: number, timeoutMs = 1_000): Promise<SharedMcpListenerProbe> {
+export async function probeSharedMcpServer(port: number, timeoutMs = 1_000, supportDirectory = resolveOpenScoutStateDirectory()): Promise<SharedMcpListenerProbe> {
   try {
     const response = await fetch(`http://127.0.0.1:${port}/stats`, {
+      headers: sharedMcpDiagnosticsHeaders(supportDirectory, port, "/stats"), redirect: "error",
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!response.ok) {

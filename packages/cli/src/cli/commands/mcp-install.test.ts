@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { startSharedScoutMcpServer } from "../../mcp/shared-http.ts";
+import { resolveLocalMcpProfile } from "../../mcp/local-tool-profile.ts";
 import { drainSharedMcpOptIn, readSharedMcpOptIn, writeSharedMcpOptIn } from "@openscout/runtime/extensions";
 
 import {
@@ -233,11 +235,12 @@ describe("shared Scout MCP install", () => {
 });
 
 test("a shared install verifies the running profile, not just an answering port", async () => {
-  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ profile: "git" }) });
+  const dir = mkdtempSync(join(tmpdir(), "scout-install-probe-"));
+  const server = startSharedScoutMcpServer({ profile: resolveLocalMcpProfile("git"), env: { ...process.env, OPENSCOUT_STATE_DIR: dir } });
   try {
-    expect(await waitForSharedMcpServer(server.port!, "git", 0)).toBe(true);
-    expect(await waitForSharedMcpServer(server.port!, "full", 0)).toBe(false);
-  } finally { server.stop(true); }
+    expect(await waitForSharedMcpServer(server.port, "git", 0, dir)).toBe(true);
+    expect(await waitForSharedMcpServer(server.port, "full", 0, dir)).toBe(false);
+  } finally { await server.stop(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 describe("parseMcpInstallCommandOptions", () => {

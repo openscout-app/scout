@@ -204,6 +204,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/hub/notifications/prefs": "local",
   "PATCH /v1/hub/notifications/prefs": "local",
   "GET /v1/hub/proposals": "local",
+  "POST /v1/hub/access/evaluate": "local",
   "POST /v1/hub/proposals": "local",
   "POST /v1/hub/proposals/:id/approve": "local",
   "POST /v1/hub/proposals/:id/decline": "local",

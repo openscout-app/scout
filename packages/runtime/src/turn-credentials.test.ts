@@ -15,6 +15,8 @@ import {
 import { buildScoutReplyContext } from "./local-agents.js";
 import { signNodePayload, type NodeIdentity } from "./node-identity-wire.js";
 import {
+  darwinSleepClocks,
+  LiveTurnWindow,
   createTurnCredentialIssuer,
   installTurnCredentialIssuer,
   issueTurnCredential,
@@ -120,4 +122,31 @@ describe("turn credentials", () => {
     expect(can(helper, "write", channel, turn, { now: NOW })).toEqual({ effect: "never", reason: "initiator_lacks_permission" });
     expect(can(helper, "write", channel, null, { now: NOW })).toEqual({ effect: "never", reason: "turn_required" });
   });
+});
+
+
+test("overnight wake allows only this issuer's still-live default turn, without renewing offline or explicit TTLs", async () => {
+  let awake = 5000, continuous = 7000;
+  const key = identity(), liveWindow = new LiveTurnWindow(() => ({ awake, continuous }));
+  const input = { identity: key, nodeId: "node-a", invocation, flight: running, now: NOW, liveWindow };
+  const { credential, claims } = issueTurnCredential(input);
+  const wake = NOW + 12 * 3600_000;
+  const verify = { publicKey: key.publicKey, nodeId: "node-a", flight: () => running, now: wake, liveWindow };
+  // Wall-clock jump alone is not suspend evidence.
+  expect(() => verifyTurnCredential(credential, verify)).toThrow("expired");
+  awake += 500; continuous += wake - NOW;
+  expect(verifyTurnCredential(credential, verify)).toEqual(claims);
+  await expect(verifyTurnCredentialOffline(credential, key.publicKey, { now: wake })).rejects.toThrow("expired");
+  expect(() => verifyTurnCredential(credential, { ...verify, liveWindow: new LiveTurnWindow() })).toThrow("expired");
+  expect(() => verifyTurnCredential(credential, { ...verify, flight: () => ({ ...running, state: "cancelled" }) })).toThrow("flight");
+  expect(() => verifyTurnCredential(credential, { ...verify, now: NOW + 24 * 3600_000 })).toThrow("expired");
+  const short = issueTurnCredential({ ...input, ttlMs: 500 });
+  expect(() => verifyTurnCredential(short.credential, { ...verify, now: NOW + 500 })).toThrow("expired");
+});
+
+
+test.skipIf(process.platform !== "darwin")("Darwin broker can sample both native sleep clocks", () => {
+  const clocks = darwinSleepClocks()!();
+  expect(clocks.awake).toBeGreaterThan(0);
+  expect(clocks.continuous).toBeGreaterThanOrEqual(clocks.awake);
 });

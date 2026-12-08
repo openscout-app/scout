@@ -40,3 +40,11 @@ describe("isolated Codex permission inheritance", () => {
     expect(isolatedCodexPermissionMetadata("codex", { ...base, harness: "claude" })).toEqual({});
   });
 });
+
+test("required external placement cannot become a local launch or be weakened on inheritance", () => {
+  expect(() => compileCodexPermissionProfile("external-sandbox")).toThrow("external placement");
+  const card = { harness: "codex", metadata: { permissionProfile: "external_sandbox", sandbox: "workspace-write" } };
+  expect(() => isolatedCodexPermissionMetadata("codex", card, "trusted_local")).toThrow("external placement");
+  expect(() => isolatedCodexPermissionMetadata("claude", null, "external_sandbox")).toThrow("external placement");
+  expect(compileCodexPermissionProfile("sandboxed_write").enforcement).toBe("advisory");
+});

@@ -1,3 +1,4 @@
+import type { PrincipalPolicy, ScoutPrincipalSelector } from "./access-evaluator.js";
 export type HubNotificationPrefs = {
   quietHours: { start: string; end: string } | null;
   pushLevel: "off" | "mentions" | "all";
@@ -7,6 +8,7 @@ export type HubNotificationPrefs = {
 };
 
 export type HubChange =
+  | { kind: "principal-policy"; selector: ScoutPrincipalSelector; rules: PrincipalPolicy["rules"] | null }
   | { kind: "notifications"; patch: Partial<HubNotificationPrefs> }
   | { kind: "hook-repair"; harness: "claude" | "antigravity" }
   | { kind: "access-rule"; list: "allow" | "ask" | "deny"; rule: string; replace?: string | null }
@@ -16,6 +18,8 @@ export type HubChange =
 export type HubProposal = {
   id: string;
   rationale: string;
+  proposedBy?: import("./mcp-events.js").ScoutPrincipal;
+  decidedBy?: { kind: "local_operator" };
   change: HubChange;
   preview: unknown;
   state: "pending" | "applying" | "approved" | "declined" | "failed";

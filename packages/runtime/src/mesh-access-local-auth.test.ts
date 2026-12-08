@@ -80,3 +80,29 @@ test("every matrix non-public route rejects loopback and Unix without operator p
     expect(executed).toBe(0);
   } finally { await Promise.all([new Promise((resolve) => tcp.close(resolve)), new Promise((resolve) => unix.close(resolve))]); rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("protected ingress admits a verified direct turn mutation, not an operator or forwarded request", async () => {
+  const { issueTurnCredential, verifyTurnCredential } = await import("./turn-credentials.js");
+  const identity = testNodeIdentity();
+  const flight = { id: "flight", invocationId: "invocation", targetAgentId: "worker", state: "running" } as const;
+  const { credential } = issueTurnCredential({ identity, nodeId: "test-node", flight, invocation: { id: "invocation", requesterId: "requester" } as never });
+  const gate = createMeshIngressGate({ mode: "enforce", localAdminKey: secret, destinationKeyId: nodeKeyId(identity.publicKey), bootedAt: Date.now(),
+    lookupPeer: () => undefined, nonceClaim: new PeerNonceCache(),
+    verifyTurnCredential: value => verifyTurnCredential(value, { publicKey: identity.publicKey, nodeId: "test-node", flight: () => flight }),
+  });
+  let calls = 0;
+  const server = createServer((req, res) => { void gate.gateHttpRequest(req, res, async r => {
+    calls++; res.end(JSON.stringify(r.transportContext)); }); });
+  try {
+    server.listen(0, "127.0.0.1"); await once(server, "listening");
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const post = (path: string, auth: string, headers = {}) => fetch(base + path, { method: "POST", headers: { authorization: "Bearer " + auth, ...headers } });
+    const reply = await post("/v1/messages/reply", credential);
+    expect(await reply.json()).toMatchObject({ transport: "loopback", principal: { kind: "turn", agentId: "worker" } });
+    expect((await post("/v1/messages/reply", "st1.invalid")).status).toBe(401);
+    expect((await post("/v1/messages/reply", credential, { origin: "https://example.org" })).status).toBe(403);
+    expect((await post("/v1/messages/reply", credential, { "x-forwarded-for": "127.0.0.1" })).status).toBe(403);
+    expect((await post("/v1/access/admin", credential)).status).toBe(403);
+    expect(calls).toBe(1);
+  } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+});

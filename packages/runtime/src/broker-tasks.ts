@@ -619,11 +619,15 @@ export class BrokerTaskService {
    * `extra.metadata` is for runtime callers only (a decision answer rides on
    * its reply this way); it never comes from a client and is not forwarded.
    */
-  async reply(input: ScoutTaskReply, extra: { metadata?: Record<string, unknown> } = {}): Promise<unknown> {
+  async reply(input: ScoutTaskReply, extra: { metadata?: Record<string, unknown>; boundTurn?: { flightId: string; invocationId: string; agentId: string; nodeId: string; permits: () => boolean } } = {}): Promise<unknown> {
     validateTaskReply(input);
     if (!input.requestId?.trim() || !input.body?.trim() || !input.senderId?.trim()) throw new Error("reply requires requestId, senderId and non-empty body");
     if (input.ref) {
       const task = await this.resolve(input.ref);
+      const bound = extra.boundTurn;
+      if (bound && (task.flight.id !== bound.flightId || task.invocation.id !== bound.invocationId
+        || task.invocation.targetAgentId !== bound.agentId || this.home(task) !== bound.nodeId
+        || this.options.currentFlight(bound.invocationId)?.id !== bound.flightId || taskTerminal(task.flight) || !bound.permits())) throw new Error("turn_not_live");
       if (this.home(task) !== this.options.nodeId) return this.forward(task, "reply", input);
       const { invocation, flight } = task;
       if (input.senderId !== invocation.targetAgentId) throw new Error("only the task's current recipient may reply");

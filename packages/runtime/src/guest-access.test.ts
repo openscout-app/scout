@@ -568,7 +568,7 @@ describe("guest gate at the HTTP server edge", () => {
     const node = identity();
     const guest = testNodeIdentity();
     const guestKeyId = nodeKeyId(guest.publicKey);
-    const seen: Array<{ path: string; guest?: unknown }> = [];
+    const seen: Array<{ path: string; guest?: unknown; principal?: unknown }> = [];
     const gate = createMeshIngressGate({
       mode: "verify-warn",
       destinationKeyId: nodeKeyId(node.publicKey),
@@ -580,7 +580,7 @@ describe("guest gate at the HTTP server edge", () => {
     });
     const server = createServer((request, response) => {
       void gate.gateHttpRequest(request, response, (gated) => {
-        seen.push({ path: gated.url ?? "", guest: gated.transportContext?.guest });
+        seen.push({ path: gated.url ?? "", guest: gated.transportContext?.guest, principal: gated.transportContext?.principal });
         response.writeHead(200).end("{}");
       });
     });
@@ -601,6 +601,8 @@ describe("guest gate at the HTTP server edge", () => {
       expect(seen.map((entry) => entry.path)).toEqual(["/v1/invocations", "/v1/guest/whoami", "/v1/guest/asks"]);
       expect(seen[1]?.guest).toEqual({ keyId: guestKeyId, grantId: "gg_1" });
       expect(seen[0]?.guest).toBeUndefined();
+      expect(seen[0]?.principal).toEqual({ kind: "local_process", transport: "loopback" });
+      expect(seen[1]?.principal).toEqual({ kind: "guest", keyId: guestKeyId, grantId: "gg_1" });
     } finally {
       server.close();
     }

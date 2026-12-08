@@ -8,7 +8,7 @@ export const LOCAL_ADMIN_HEADER = "x-openscout-local-admin";
 /** Explicit opt-in only. Never create or print a credential at broker startup. */
 export function readLocalAdminKey(path: string | undefined): string | undefined {
   if (!path) return undefined;
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.size > 256 || (stat.mode & 0o077) !== 0 || (process.getuid && stat.uid !== process.getuid()))

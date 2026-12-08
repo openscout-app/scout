@@ -40,7 +40,7 @@ test("unsigned Iroh remote traffic forwarded over loopback is never local, even 
 });
 test("enrolled control peer keeps its identity and exact body over Iroh", async () => {
   const f = await fixture(); const response = await f.send(f.sign()); expect(response.status).toBe(200);
-  expect(await response.json()).toEqual({ context: { transport: "remote", remoteAddress: "127.0.0.1", peer: { keyId: f.keyId, tier: "control", algorithm: "ed25519+ml-dsa-65" } }, body, path });
+  expect(await response.json()).toEqual({ context: { transport: "remote", remoteAddress: "127.0.0.1", principal: { kind: "mesh_peer", keyId: f.keyId, tier: "control" }, peer: { keyId: f.keyId, tier: "control", algorithm: "ed25519+ml-dsa-65" } }, body, path });
 });
 test("Scout 0.7.2: an enrolled peer that signs Iroh traffic with Ed25519 only is refused", async () => {
   const f = await fixture(); const response = await f.send(f.signClassical());

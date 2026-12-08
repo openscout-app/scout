@@ -4,6 +4,7 @@
  * turn is still live. The wire form and offline check live in
  * @openscout/protocol (turn-credentials.ts).
  */
+import { createRequire } from "node:module";
 import { randomBytes } from "node:crypto";
 import {
   DEFAULT_TURN_SCOPE,
@@ -38,6 +39,48 @@ export function requestedTurnScope(invocation: Pick<InvocationRequest, "metadata
   return [...new Set(raw.filter(isAccessAction))];
 }
 
+type SleepClocks = { awake: number; continuous: number };
+type ReadClocks = () => SleepClocks;
+
+/** Darwin's monotonic raw clock includes suspend; uptime raw excludes it.
+ * Resolve the fixed system library only on supported brokers. Never estimate
+ * sleep from a missed heartbeat or credit a wall-clock adjustment. */
+export function darwinSleepClocks(): ReadClocks | undefined {
+  if (process.platform !== "darwin" || !process.versions.bun) return undefined;
+  try {
+    const { dlopen } = createRequire(import.meta.url)("bun:ffi") as typeof import("bun:ffi");
+    const lib = dlopen("/usr/lib/libSystem.B.dylib", { clock_gettime_nsec_np: { args: ["i32"], returns: "u64" } });
+    const read = (id: number) => Number(lib.symbols.clock_gettime_nsec_np(id) / 1_000_000n);
+    return () => ({ awake: read(8), continuous: read(4) }); // CLOCK_UPTIME_RAW, CLOCK_MONOTONIC_RAW
+  } catch { return undefined; }
+}
+
+/** Issuer-local suspend credit. Nothing is persisted, renewed on use, or
+ * trusted from the client. Eviction, restart or absent clocks lose grace. */
+const LIVE_WINDOW_MS = 24 * 60 * 60_000;
+export class LiveTurnWindow {
+  private readonly samples = new Map<string, SleepClocks>();
+  constructor(private readonly clocks?: ReadClocks) {}
+  record(claims: TurnCredentialClaims): void {
+    if (!this.clocks) return;
+    if (this.samples.size >= 8192) this.samples.delete(this.samples.keys().next().value!);
+    this.samples.set(claims.id, this.clocks());
+  }
+  coversSleep(claims: TurnCredentialClaims, now: number): boolean {
+    const start = this.samples.get(claims.id);
+    if (!start || !this.clocks) return false;
+    const current = this.clocks();
+    const awake = current.awake - start.awake, elapsed = current.continuous - start.continuous;
+    const suspended = elapsed - awake;
+    const ttl = claims.expiresAt - claims.issuedAt;
+    if (now >= claims.issuedAt + LIVE_WINDOW_MS || elapsed >= LIVE_WINDOW_MS || awake >= ttl) {
+      this.samples.delete(claims.id);
+      return false;
+    }
+    return awake >= 0 && suspended >= 1000 && now - suspended < claims.expiresAt;
+  }
+}
+
 export type TurnCredentialIssueInput = {
   identity: NodeIdentity;
   nodeId: string;
@@ -45,6 +88,7 @@ export type TurnCredentialIssueInput = {
   flight: Pick<FlightRecord, "id" | "invocationId" | "targetAgentId">;
   now?: number;
   ttlMs?: number;
+  liveWindow?: LiveTurnWindow;
 };
 
 export function issueTurnCredential(input: TurnCredentialIssueInput): { credential: string; claims: TurnCredentialClaims } {
@@ -67,12 +111,15 @@ export function issueTurnCredential(input: TurnCredentialIssueInput): { credenti
     expiresAt: now + Math.min(input.ttlMs ?? TURN_CREDENTIAL_TTL_MS, TURN_CREDENTIAL_TTL_MS),
   };
   const signature = Buffer.from(signNodePayload(input.identity, Buffer.from(turnCredentialSigningInput(claims))), "base64");
-  return { credential: encodeTurnCredential(claims, signature), claims };
+  const credential = encodeTurnCredential(claims, signature);
+  if (input.ttlMs === undefined) input.liveWindow?.record(claims);
+  return { credential, claims };
 }
 
 export type TurnCredentialVerifyInput = {
   publicKey: string;
   nodeId: string;
+  liveWindow?: LiveTurnWindow;
   flight: (flightId: string) => Pick<FlightRecord, "id" | "invocationId" | "targetAgentId" | "state"> | undefined;
   now?: number;
 };
@@ -86,9 +133,10 @@ export function verifyTurnCredential(token: unknown, input: TurnCredentialVerify
   if (!verifyNodeSignature(input.publicKey, Buffer.from(signedBytes), Buffer.from(signature).toString("base64"))) {
     throw new TurnCredentialError("turn_credential_signature", "turn credential signature does not verify");
   }
-  checkTurnCredentialTime(claims, input.now ?? Date.now());
+  const now = input.now ?? Date.now();
+  if (!(now >= claims.expiresAt && input.liveWindow?.coversSleep(claims, now))) checkTurnCredentialTime(claims, now);
   const flight = input.flight(claims.flightId);
-  if (!flight || flight.invocationId !== claims.invocationId || flight.targetAgentId !== claims.agentId || isTerminalFlightState(flight.state)) {
+  if (!flight || flight.id !== claims.flightId || flight.invocationId !== claims.invocationId || flight.targetAgentId !== claims.agentId || !["waking", "running", "waiting"].includes(flight.state)) {
     throw new TurnCredentialError("turn_not_live", "the turn's flight has ended or does not match");
   }
   return claims;
@@ -114,13 +162,14 @@ export function turnCredentialForInvocation(invocation: InvocationRequest): Scou
 export function createTurnCredentialIssuer(input: {
   identity: NodeIdentity;
   nodeId: () => string;
+  liveWindow?: LiveTurnWindow;
   flightForInvocation: (invocationId: string) => Pick<FlightRecord, "id" | "invocationId" | "targetAgentId" | "state"> | undefined;
   now?: () => number;
 }): TurnCredentialIssuer {
   return (invocation) => {
     const flight = input.flightForInvocation(invocation.id);
     if (!flight || isTerminalFlightState(flight.state)) return undefined;
-    const { credential, claims } = issueTurnCredential({ identity: input.identity, nodeId: input.nodeId(), invocation, flight, now: input.now?.() });
+    const { credential, claims } = issueTurnCredential({ identity: input.identity, nodeId: input.nodeId(), invocation, flight, liveWindow: input.liveWindow, now: input.now?.() });
     return { credential, flightId: claims.flightId, expiresAt: claims.expiresAt };
   };
 }

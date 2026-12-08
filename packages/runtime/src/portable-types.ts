@@ -105,6 +105,10 @@ export type RuntimePeerAuthPrincipal = {
 
 /** Server-edge transport/auth context attached to a request by the ingress gate. */
 export type RuntimeRequestTransportContext = {
+  /** Derived by ingress, never deserialized from request metadata. */
+  principal?: import("@openscout/protocol").ScoutPrincipal;
+  /** Verified bridge proof, bound to the bytes of this MCP events request. */
+  mcpEventsProof?: true;
   transport: RuntimeTransportKind;
   /** socket remote address when one exists (TCP), for rate limiting/auditing */
   remoteAddress?: string;

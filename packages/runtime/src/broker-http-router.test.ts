@@ -240,6 +240,8 @@ function createHarness(overrides: Partial<BrokerHttpRouterDeps> = {}): Harness {
   };
 }
 
+const verifiedOperator = { transport: "loopback", operator: true } as const;
+
 async function requestRouter(
   harness: Harness,
   method: string,
@@ -969,10 +971,10 @@ describe("createBrokerHttpRouter", () => {
       target: "agent-1",
       body: "hello",
       intent: "tell",
-      caller: { actorId: "operator" },
-      requesterId: "operator",
-      messageMetadata: { attribution: { actorId: "operator", rootActorId: "operator", source: "system" } },
-      invocationMetadata: { attribution: { actorId: "operator", rootActorId: "operator", source: "system" } },
+      caller: { actorId: "local-unverified" },
+      requesterId: "local-unverified",
+      messageMetadata: { attribution: { actorId: "local-unverified", rootActorId: "local-unverified", source: "unverified" } },
+      invocationMetadata: { attribution: { actorId: "local-unverified", rootActorId: "local-unverified", source: "unverified" } },
     });
     expect(harness.deliverCalls[0]?.signal).toBeInstanceOf(AbortSignal);
 
@@ -1938,32 +1940,32 @@ test("permission decision route is machine-local and forwards the exact decision
   const decisions: unknown[][] = [];
   const harness = createHarness({ permissionService: { decide: async (...args: unknown[]) => { decisions.push(args); } } as unknown as NonNullable<BrokerHttpRouterDeps["permissionService"]> });
   const body = { requestId: "permission-1", version: "v", decision: "project" };
-  const result = await requestRouter(harness, "POST", "/v1/permissions/decide", { body });
+  const result = await requestRouter(harness, "POST", "/v1/permissions/decide", { transportContext: verifiedOperator, body });
   expect(result.response.status).toBe(200); expect(decisions).toEqual([["permission-1", "v", "project", undefined, {
-    actorId: "operator", rootActorId: "operator", source: "system",
+    actorId: "operator", rootActorId: "operator", source: "local-admin",
   }]]);
   const remote = await requestRouter(harness, "POST", "/v1/permissions/decide", { body, transportContext: { transport: "remote" } });
   expect(remote.response.status).toBe(403); expect(decisions).toHaveLength(1);
-  const invalid = await requestRouter(harness, "POST", "/v1/permissions/decide", { body: { ...body, decision: "allow-all" } });
+  const invalid = await requestRouter(harness, "POST", "/v1/permissions/decide", { transportContext: verifiedOperator, body: { ...body, decision: "allow-all" } });
   expect(invalid.response.status).toBe(409); expect(decisions).toHaveLength(1);
 });
 
 test("permission decision conflicts do not become successful receipts", async () => {
   const harness = createHarness({ permissionService: { decide: async () => { throw new Error("Permission request changed"); } } as unknown as NonNullable<BrokerHttpRouterDeps["permissionService"]> });
-  const result = await requestRouter(harness, "POST", "/v1/permissions/decide", { body: { requestId: "p", version: "v", decision: "once" } });
+  const result = await requestRouter(harness, "POST", "/v1/permissions/decide", { transportContext: verifiedOperator, body: { requestId: "p", version: "v", decision: "once" } });
   expect(result.response.status).toBe(409); expect(result.body).toEqual({ error: "Permission request changed", outcome: "refused" });
 });
 
 test("a permission request nothing can answer is ended, not refused", async () => {
   const harness = createHarness({ permissionService: { decide: async () => { throw new PermissionRequestEndedError("The session no longer shows this prompt.", true); } } as unknown as NonNullable<BrokerHttpRouterDeps["permissionService"]> });
-  const result = await requestRouter(harness, "POST", "/v1/permissions/decide", { body: { requestId: "p", version: "v", decision: "once" } });
+  const result = await requestRouter(harness, "POST", "/v1/permissions/decide", { transportContext: verifiedOperator, body: { requestId: "p", version: "v", decision: "once" } });
   expect(result.response.status).toBe(410);
   expect(result.body).toEqual({ error: "The session no longer shows this prompt.", outcome: "ended", sessionOpen: true });
 });
 
 test("unconfirmed permission actuation is not a refused decision", async () => {
   const harness = createHarness({ permissionService: { decide: async () => { throw new PermissionDeliveryUnconfirmedError("Acknowledgement timed out"); } } as unknown as NonNullable<BrokerHttpRouterDeps["permissionService"]> });
-  const result = await requestRouter(harness, "POST", "/v1/permissions/decide", { body: { requestId: "p", version: "v", decision: "once" } });
+  const result = await requestRouter(harness, "POST", "/v1/permissions/decide", { transportContext: verifiedOperator, body: { requestId: "p", version: "v", decision: "once" } });
   expect(result.response.status).toBe(502);
   expect(result.body).toEqual({ error: "Acknowledgement timed out", outcome: "unconfirmed" });
 });
@@ -1976,15 +1978,15 @@ test("request dismissal is machine-local; a settled request is ended and a waite
     dismissed.push(id);
   };
   const harness = createHarness({ permissionService: { dismiss } as unknown as NonNullable<BrokerHttpRouterDeps["permissionService"]> });
-  const result = await requestRouter(harness, "POST", "/v1/operator-requests/dismiss", { body: { requestId: "permission-1" } });
+  const result = await requestRouter(harness, "POST", "/v1/operator-requests/dismiss", { transportContext: verifiedOperator, body: { requestId: "permission-1" } });
   expect(result.response.status).toBe(200); expect(dismissed).toEqual(["permission-1"]);
   const remote = await requestRouter(harness, "POST", "/v1/operator-requests/dismiss", { body: { requestId: "permission-2" }, transportContext: { transport: "remote" } });
   expect(remote.response.status).toBe(403);
-  const missing = await requestRouter(harness, "POST", "/v1/operator-requests/dismiss", { body: {} });
+  const missing = await requestRouter(harness, "POST", "/v1/operator-requests/dismiss", { transportContext: verifiedOperator, body: {} });
   expect(missing.response.status).toBe(409);
-  const settled = await requestRouter(harness, "POST", "/v1/operator-requests/dismiss", { body: { requestId: "settled" } });
+  const settled = await requestRouter(harness, "POST", "/v1/operator-requests/dismiss", { transportContext: verifiedOperator, body: { requestId: "settled" } });
   expect(settled.response.status).toBe(410); expect(settled.body).toEqual({ error: "Request is already settled.", outcome: "ended" });
-  const live = await requestRouter(harness, "POST", "/v1/operator-requests/dismiss", { body: { requestId: "live" } });
+  const live = await requestRouter(harness, "POST", "/v1/operator-requests/dismiss", { transportContext: verifiedOperator, body: { requestId: "live" } });
   expect(live.response.status).toBe(409); expect(live.body.outcome).toBe("refused");
   expect(dismissed).toEqual(["permission-1"]);
 });
@@ -2267,10 +2269,10 @@ describe("exclusive assistant HTTP contract", () => {
       completionReply: { kind: "final", invocationId: "inv-1", flightId: "flt-1", revision: 1 }, assistantClaim: "not-proof",
     } };
     const body = path === "/v1/commands" ? { kind: "conversation.post", message } : message;
-    expect((await requestRouter(h, "POST", path, { body })).response.status).toBe(409); expect(writes).toHaveLength(0);
+    expect((await requestRouter(h, "POST", path, { transportContext: verifiedOperator, body })).response.status).toBe(409); expect(writes).toHaveLength(0);
     const first = claims.acquire("scoutbot", "first"); advance(31); const next = claims.acquire("scoutbot", "second");
-    expect((await requestRouter(h, "POST", path, { body, headers: { [ASSISTANT_CLAIM_HEADER]: first.token } })).response.status).toBe(409); expect(writes).toHaveLength(0);
-    const accepted = await requestRouter(h, "POST", path, { body, headers: { [ASSISTANT_CLAIM_HEADER]: next.token } });
+    expect((await requestRouter(h, "POST", path, { transportContext: verifiedOperator, body, headers: { [ASSISTANT_CLAIM_HEADER]: first.token } })).response.status).toBe(409); expect(writes).toHaveLength(0);
+    const accepted = await requestRouter(h, "POST", path, { transportContext: verifiedOperator, body, headers: { [ASSISTANT_CLAIM_HEADER]: next.token } });
     expect(accepted.response.status).toBe(200); expect(writes).toHaveLength(1);
     expect(JSON.stringify(writes)).not.toContain(next.token);
   });
@@ -2304,7 +2306,7 @@ describe("exclusive assistant HTTP contract", () => {
     const transportContext = { transport: "loopback" as const, [flag]: true };
     expect((await requestRouter(h, "POST", "/v1/assistant-claims", { transportContext, body: { agentId: "scoutbot", holderId: "other" } })).response.status).toBe(403);
     const posted = await requestRouter(h, "POST", "/v1/messages", { transportContext, headers: { [ASSISTANT_CLAIM_HEADER]: lease.token }, body: { actorId: "scoutbot" } });
-    expect(posted.response.status).toBe(flag === "scoped" ? 403 : 409); expect(writes).toHaveLength(0);
+    expect(posted.response.status).toBe(403); expect(writes).toHaveLength(0);
   });
   test("an older/non-claim service is explicitly discoverable as unsupported", async () => {
     const h = createHarness();
@@ -2370,7 +2372,7 @@ test("legacy requester-only delivery receipts keep their original fingerprint", 
       requesterId: "operator", requestId: body.requestId, operation: "deliver", fingerprint, state: "done", result: original,
     }));
     const harness = createHarness({ requestReceipts: new BrokerRequestReceipts(directory) });
-    const result = await requestRouter(harness, "POST", "/v1/deliver", { body });
+    const result = await requestRouter(harness, "POST", "/v1/deliver", { transportContext: verifiedOperator, body });
     expect(result.response.status).toBe(202);
     expect(result.body).toEqual(original);
     expect(harness.deliverCalls).toHaveLength(0);
@@ -2387,7 +2389,7 @@ test("pre-origin invocation receipts replay unchanged after upgrade and changing
     const harness = createHarness({ requestReceipts: new BrokerRequestReceipts(directory) });
     for (const traceparent of [undefined, `00-${"a".repeat(32)}-${"b".repeat(16)}-01`, undefined]) {
       const response = await requestRouter(harness, "POST", "/v1/invocations", {
-        body: command, headers: traceparent ? { traceparent } : {},
+        transportContext: verifiedOperator, body: command, headers: traceparent ? { traceparent } : {},
       });
       expect(response.response.status).toBe(202);
       expect(response.body).toEqual(original);
@@ -3161,4 +3163,76 @@ test("Hub rule approval rejects a stale preview and preserves the intervening ed
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("principal caps activate only with operator custody; dry runs, stale cards and duplicate decisions have no side effects", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "principal-policy-"));
+  try {
+    const path = join(dir, "hub.json"), store = new OperatorHubStore(path);
+    const repo = realpathSync(dir);
+    let reads = 0;
+    const h = createHarness({ operatorHub: store, readRepoDiff: async options => {
+      reads++; expect(options.worktreePath).toBe(repo); return { worktreePath: repo } as never;
+    } });
+    const local = { transport: "loopback" } as const;
+    const op = { ...local, operator: true } as const;
+    const post = (suffix: string, body: unknown, operator = false) => requestRouter(h, "POST", "/v1/hub/" + suffix, { body, transportContext: operator ? op : local });
+    const selector = { kind: "local_process", transport: "loopback" };
+    const rules = [{ effect: "allow", actions: ["read"], repos: [repo] }];
+    const change = { kind: "principal-policy", selector, rules };
+    const req = { change, rationale: "Limit the local client to the demo repo" };
+    expect((await post("access/evaluate", { principal: selector, target: { action: "read", repo }, policy: { selector, rules } })).body).toEqual({ effect: "allow", dryRun: true });
+    expect((await post("proposals", { ...req, dryRun: true })).response.status).toBe(200);
+    expect(existsSync(path)).toBe(false);
+    const card = await post("proposals", req);
+    const stale = await post("proposals", { ...req, change: { ...change, rules: [] } });
+    expect(card.body).toMatchObject({ state: "pending", proposedBy: selector, preview: { before: null } });
+    expect(store.policies()).toEqual([]);
+    const decide = (c: typeof card) => `proposals/${(c.body as {id: string}).id}/approve`;
+    expect((await post(decide(card), {}, false)).response.status).toBe(403);
+    expect((await post(decide(card), {}, true)).body).toMatchObject({ state: "approved", decidedBy: { kind: "local_operator" } });
+    expect((await post(decide(card), {}, true)).response.status).toBe(200);
+    expect((await post(decide(stale), {}, true)).response.status).toBe(409);
+    expect(new OperatorHubStore(path).policies()).toEqual([{ selector, rules }]);
+    const diff = (path: string) => requestRouter(h, "GET", "/v1/repo-diff/worktree?path=" + encodeURIComponent(path), { transportContext: local });
+    expect((await diff(dir)).response.status).toBe(200);
+    expect((await diff(tmpdir())).response.status).toBe(403);
+    expect(reads).toBe(1);
+    expect((await requestRouter(h, "GET", "/v1/messages", { transportContext: local })).response.status).toBe(403);
+    const evalResult = await post("access/evaluate", { principal: selector, target: { action: "read", repo: "/other" } }, true);
+    expect(evalResult.body).toEqual({ effect: "deny", dryRun: true });
+    const revoke = await post("proposals", { ...req, change: { ...change, rules: null } }, true);
+    expect((await post(decide(revoke), {}, true)).response.status).toBe(200);
+    expect(store.policies()).toEqual([]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("st1 broker mutations verify signatures, scope, direct transport and the exact live flight", async () => {
+  const { issueTurnCredential, verifyTurnCredential } = await import("./turn-credentials.js");
+  const keys = generateKeyPairSync("ed25519");
+  const identity = { publicKey: keys.publicKey.export({ type: "spki", format: "der" }).toString("base64"), privateKey: keys.privateKey.export({ type: "pkcs8", format: "der" }).toString("base64") } as import("./node-identity-wire.js").NodeIdentity;
+  const invocation = { id: "i", requesterId: "asker", targetAgentId: "worker", conversationId: "chat", messageId: "msg" } as import("@openscout/protocol").InvocationRequest;
+  const flight = { id: "f", invocationId: "i", state: "running", targetAgentId: "worker" } as import("@openscout/protocol").FlightRecord;
+  const nodeId = "node-1";
+  const mint = (scope: string[]) => issueTurnCredential({ identity, nodeId, flight, invocation: { ...invocation, metadata: { accessScope: scope } } }).credential;
+  const token = mint(["message"]);
+  const writes: unknown[] = [];
+  const h = createHarness({
+    verifyTurnCredential: value => verifyTurnCredential(value, { publicKey: identity.publicKey, nodeId, flight: () => flight }),
+    tasks: { reply: async (input: unknown) => { writes.push(input); return { accepted: true }; } } as never,
+    attributionSnapshot: () => ({ actors: {}, messages: { msg: { conversationId: "chat" } }, invocations: { i: invocation } }) as never,
+  });
+  const body = { ref: "f", requestId: "reply", body: "done", senderId: "operator" };
+  const post = (credential: string, path = "/v1/messages/reply", overrides = {}, payload: unknown = body) =>
+    requestRouter(h, "POST", path, { body: payload, headers: { authorization: "Bearer " + credential }, transportContext: { transport: "loopback" }, ...overrides });
+  expect((await post(token)).response.status).toBe(200);
+  expect(writes).toMatchObject([{ senderId: "worker", metadata: { attribution: { source: "turn", actorId: "worker" } } }]);
+  expect((await post(mint(["read"]))).response.status).toBe(403);
+  expect((await post(token, "/v1/messages/reply", {}, { ...body, ref: "another-flight" })).response.status).toBe(403);
+  expect((await post(token, "/v1/hub/proposals/card/approve")).response.status).toBe(403);
+  expect((await post(token, undefined, { transportContext: { transport: "remote" } })).response.status).toBe(403);
+  expect((await post("st1.invalid")).response.status).toBe(401);
+  flight.state = "completed";
+  expect((await post(token)).response.status).toBe(401);
+  expect(writes.length).toBe(1);
 });

@@ -18,6 +18,15 @@ const change = z.discriminatedUnion("kind", [
     kind: z.literal("access-rule"), list: z.enum(["deny", "ask", "allow"]), rule: z.string(),
     replace: z.string().nullable().optional().describe("Omit to add; give the old rule to edit; use null to remove the named rule."),
   }).strict(),
+  z.object({
+    kind: z.literal("principal-policy"),
+    selector: z.record(z.string(), z.union([z.string(), z.number()])).describe("ScoutPrincipal kind and literal identity fields to match."),
+    rules: z.array(z.object({
+      effect: z.enum(["allow", "deny"]), actions: z.array(z.string()).min(1),
+      hosts: z.array(z.string()).optional(), domains: z.array(z.string()).optional(),
+      repos: z.array(z.string()).optional(), resourceIds: z.array(z.string()).optional(),
+    }).strict()).max(64).nullable().describe("Empty rules deny all. Null removes the policy upon approval."),
+  }).strict(),
   z.object({ kind: z.literal("host-enroll"), enrollmentId: z.string().min(1).max(128), tier: z.enum(["observe", "control"]) }).strict(),
   z.object({ kind: z.literal("host-revoke"), keyId: z.string().regex(/^[0-9a-f]{64}$/) }).strict(),
 ]);

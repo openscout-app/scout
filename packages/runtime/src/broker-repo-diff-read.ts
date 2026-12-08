@@ -64,11 +64,12 @@ export const readCoreRepoDiff = createCoreRepoDiffRead();
 /** Coalesce nothing across identities; refuse overload rather than queue patches. */
 export function createRepoDiffReadHandler(read: RepoDiffRead = readCoreRepoDiff) {
   let active = 0;
-  return async (url: URL): Promise<{ status: number; body: unknown }> => {
+  return async (url: URL, permits?: (repo: string) => boolean): Promise<{ status: number; body: unknown }> => {
     if (active >= 2) return { status: 503, body: { error: "repo_diff_busy", retryable: true } };
     active++;
     try {
       const options = await parseRepoDiffRead(url);
+      if (permits && !permits(options.worktreePath)) return { status: 403, body: { error: "principal_policy_denied" } };
       const snapshot = await read(options);
       return { status: 200, body: { ...snapshot, scope: { kind: "worktree", label: "Worktree diff", worktreePath: options.worktreePath, filteredPaths: options.paths ?? [] } } };
     } catch (error) {

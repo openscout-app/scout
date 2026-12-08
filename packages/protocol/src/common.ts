@@ -1,6 +1,6 @@
 export type ScoutId = string;
 
-export type ScoutAttributionSource = "local-admin" | "scoped" | "system" | "unverified";
+export type ScoutAttributionSource = "local-admin" | "scoped" | "system" | "unverified" | "turn";
 
 export interface ScoutAttribution {
   actorId: ScoutId;

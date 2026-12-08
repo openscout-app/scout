@@ -1,12 +1,29 @@
-/** Authenticated by the public gateway, never taken from MCP arguments. No bearer secrets. */
-export interface McpEventPrincipal {
-  kind: "oauth" | "agent_token";
+import type { HubSessionMeta } from "./session-hub.js";
+import type { TurnCredentialClaims } from "./turn-credentials.js";
+
+type GatewayPrincipal<K extends "oauth" | "agent_token"> = {
+  kind: K;
   id: string;
   userId?: string;
   ownerKey: string;
   node: string;
   agentId: string;
-}
+};
+
+/** Identity established at a trusted boundary. Never carries proof material. */
+export type ScoutPrincipal =
+  | GatewayPrincipal<"oauth">
+  | GatewayPrincipal<"agent_token">
+  | { kind: "local_process"; transport: "loopback" | "unix-socket"; pid?: number }
+  | { kind: "local_operator" }
+  | { kind: "mesh_peer"; keyId: string; tier: "observe" | "control" }
+  | { kind: "scoped_device"; networkId: string; deviceId: string; principalId: string }
+  | { kind: "guest"; keyId: string; grantId: string }
+  | ({ kind: "hub_runner" } & Pick<HubSessionMeta, "hostId" | "spaceId" | "ownerId" | "sessionId">)
+  | ({ kind: "turn" } & Pick<TurnCredentialClaims, "id" | "issuerKeyId" | "nodeId" | "agentId" | "invocationId" | "flightId">);
+
+/** The public gateway's original wire contract; it cannot assert a local identity. */
+export type McpEventPrincipal = Extract<ScoutPrincipal, { kind: "oauth" | "agent_token" }>;
 
 export interface McpEventDelivery {
   id: string;

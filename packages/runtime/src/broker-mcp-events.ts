@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import type { CollaborationRecord, ConversationDefinition, FlightRecord, McpEventDelivery, McpEventPrincipal } from "@openscout/protocol";
+import type { PrincipalAccessTarget, CollaborationRecord, ConversationDefinition, FlightRecord, McpEventDelivery, McpEventPrincipal } from "@openscout/protocol";
 import type { ControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
 import type { BrokerJournalEntry } from "./broker-journal.js";
 import { McpEventError, parseWebhookUrl, validateWebhookSecret, verifyWebhook, type WebhookPost } from "./mcp-event-webhook.js";
@@ -47,7 +47,7 @@ export class BrokerMcpEvents {
   private readonly pending = new Map<string, Promise<unknown>>();
   private readonly verifications = new Map<string, { until: number; at: Promise<number> }>();
   constructor(private readonly db: ControlPlaneSqliteDatabase, private readonly resources: BrokerMcpEventResources,
-    private readonly options: { now?: () => number; post?: WebhookPost } = {}) {
+    private readonly options: { now?: () => number; post?: WebhookPost; permits?: (p: McpEventPrincipal, target: PrincipalAccessTarget) => boolean } = {}) {
     db.exec(`CREATE TABLE IF NOT EXISTS mcp_event_subscriptions (
       id TEXT PRIMARY KEY, principal TEXT NOT NULL, name TEXT NOT NULL, args TEXT NOT NULL, url TEXT NOT NULL,
       secret TEXT NOT NULL, previous_secret TEXT, rotate_until INTEGER NOT NULL DEFAULT 0,
@@ -79,6 +79,11 @@ export class BrokerMcpEvents {
     return check.at;
   }
   private now() { return this.options.now?.() ?? Date.now(); }
+  permits(p: McpEventPrincipal, action: PrincipalAccessTarget["action"], url?: string, args?: Record<string, unknown>) {
+    const id = args?.channel_id ?? args?.work_id ?? args?.flight_id;
+    return this.options.permits?.(p, { action, domain: url ? new URL(url).hostname : undefined,
+      resourceId: typeof id === "string" ? id : undefined }) !== false;
+  }
   list() { return { events: MCP_EVENT_DEFINITIONS }; }
   private identity(principal: McpEventPrincipal, input: unknown, subscribe: boolean) {
     const p = mcpEventPrincipalSchema.parse(principal);
@@ -122,14 +127,14 @@ export class BrokerMcpEvents {
   async subscribe(principal: McpEventPrincipal, input: unknown) {
     const { p, params, url, id } = this.identity(principal, input, true);
     const task = (this.pending.get(id) ?? Promise.resolve()).catch(() => {}).then(async () => {
-      if (!this.authorized(p, params.name, params.arguments)) throw new McpEventError(-32024, "Event resource is not accessible");
+      if (!this.permits(p, "write", url, params.arguments) || !this.permits(p, "read", url, params.arguments) || !this.authorized(p, params.name, params.arguments)) throw new McpEventError(-32024, "Event resource is not accessible");
       const secret = params.delivery.secret!;
       const old = this.db.query<Sub>("SELECT * FROM mcp_event_subscriptions WHERE id = ?").get(id);
       const now = this.now();
       const activeCount = this.db.query<{ count: number }>("SELECT COUNT(*) AS count FROM mcp_event_subscriptions WHERE principal = ? AND expires_at > ?").get(canonical(p), now)?.count ?? 0;
       if ((!old || old.expires_at <= now) && activeCount >= 100) throw new McpEventError(-32025, "Subscription limit reached", { limit: "subscriptions", max: 100 });
       const verifiedAt = await this.verifyDestination(p, url, id, secret);
-      if (!this.authorized(p, params.name, params.arguments)) throw new McpEventError(-32024, "Event resource is not accessible");
+      if (!this.permits(p, "write", url, params.arguments) || !this.permits(p, "read", url, params.arguments) || !this.authorized(p, params.name, params.arguments)) throw new McpEventError(-32024, "Event resource is not accessible");
       const at = this.now();
       const expires = at + Math.min(params.ttlMs ?? 86_400_000, 7 * 86_400_000);
       const count = this.db.query<{ count: number }>("SELECT COUNT(*) AS count FROM mcp_event_subscriptions WHERE principal = ? AND expires_at > ?").get(canonical(p), at)?.count ?? 0;
@@ -151,8 +156,9 @@ export class BrokerMcpEvents {
     try { return await task; } finally { if (this.pending.get(id) === task) this.pending.delete(id); }
   }
   async unsubscribe(principal: McpEventPrincipal, input: unknown) {
-    const { id } = this.identity(principal, input, false);
+    const { id, p, url, params } = this.identity(principal, input, false);
     const task = (this.pending.get(id) ?? Promise.resolve()).catch(() => {}).then(() => {
+      if (!this.permits(p, "write", url, params.arguments)) throw new McpEventError(-32024, "Principal policy denied");
       const active = this.db.query("SELECT id FROM mcp_event_subscriptions WHERE id = ? AND expires_at > ?").get(id, this.now());
       if (!active) throw new McpEventError(-32023, "Unknown subscription", { kind: "subscription" });
       this.remove(id);
@@ -227,6 +233,7 @@ export class BrokerMcpEvents {
     for (const row of rows) {
       const principal = JSON.parse(row.principal) as McpEventPrincipal;
       if (principal.ownerKey !== ownerKey || principal.node !== node) continue;
+      if (!this.permits(principal, "read", row.url, JSON.parse(row.args))) { this.remove(row.id); continue; }
       const allowed = this.deliveryAllowed(row, principal);
       if (!allowed && row.name === "flight.completed" && !JSON.parse(row.args).flight_id) {
         // One inaccessible flight cannot end a subscription to the caller's other flights.
@@ -250,12 +257,13 @@ export class BrokerMcpEvents {
   }
   isActive(id: string, lease: string): boolean {
     const row = this.leasedRow(id, lease);
-    return Boolean(row && this.deliveryAllowed(row, JSON.parse(row.principal)));
+    return Boolean(row && this.permits(JSON.parse(row.principal), "read", row.url, JSON.parse(row.args)) && this.deliveryAllowed(row, JSON.parse(row.principal)));
   }
   prepare(id: string, lease: string, revoked = false): McpEventDelivery | null {
     const row = this.leasedRow(id, lease);
     if (!row) return null;
     const principal = JSON.parse(row.principal) as McpEventPrincipal;
+    if (!this.permits(principal, "read", row.url, JSON.parse(row.args))) { this.remove(row.id); return null; }
     let body = row.body;
     if (revoked || !this.deliveryAllowed(row, principal)) {
       if (!revoked && row.name === "flight.completed" && !JSON.parse(row.args).flight_id) {

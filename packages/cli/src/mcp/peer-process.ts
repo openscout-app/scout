@@ -8,7 +8,7 @@
  * Same-user, same-host only: this is Scout's local trust model, and it does
  * not hold once a connection comes from another machine.
  */
-import { readFile } from "node:fs/promises";
+import { open, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -77,12 +77,41 @@ export function parseProcArgs2(buffer: Uint8Array): { argv: string[]; env: Recor
   return { argv, env };
 }
 
+const LINUX_PEER_ENV = new Set([
+  "HOME", "PWD", "CODEX_HOME", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID",
+  "ANTIGRAVITY_CONVERSATION_ID", "OPENSCOUT_AGENT", "OPENSCOUT_SESSION_ID", "OPENSCOUT_BROKER_URL",
+  "OPENSCOUT_INSTANCE", "OPENSCOUT_REPLY_CONTEXT", "OPENSCOUT_REPLY_CONTEXT_FILE", "TMUX", "TMUX_PANE", "TERM_PROGRAM", "REX_SESSION", "REX_BLOCK",
+]);
+
+/** Linux exposes NUL-delimited entries, not Darwin's argv-prefixed buffer. */
+export function parseLinuxPeerEnvironment(raw: string): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const entry of raw.split("\0")) {
+    const eq = entry.indexOf("=");
+    const key = entry.slice(0, eq);
+    if (eq > 0 && LINUX_PEER_ENV.has(key)) env[key] = entry.slice(eq + 1);
+  }
+  return env;
+}
+
 /**
  * The environment a local process runs with, or null when it cannot be read.
  * Same user only. macOS returns an empty environment for its own platform
  * binaries (/bin/*); harnesses are not platform binaries.
  */
 export async function readProcessEnvironment(pid: number): Promise<Record<string, string> | null> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  if (process.platform === "linux") {
+    // procfs enforces access; also check the opened file's uid if Scout was
+    // launched with elevated privileges. Only retain session/routing hints.
+    const file = await open(`/proc/${pid}/environ`, "r").catch(() => null);
+    if (!file) return null;
+    try {
+      if ((await file.stat()).uid !== process.getuid?.()) return null;
+      return parseLinuxPeerEnvironment(await file.readFile("utf8"));
+    } catch { return null; }
+    finally { await file.close(); }
+  }
   const fn = await loadSysctl();
   if (!fn) return null;
   const buffer = new Uint8Array(PROCARGS_BUFFER_BYTES);

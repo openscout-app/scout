@@ -57,8 +57,9 @@ Attribution V1 separates the acting actor from the original root actor. Runtime
 writes carry `metadata.attribution` with `actorId`, `rootActorId`, `source`, and
 an optional `claimedActorId`. An unauthenticated loopback caller cannot become a
 person: a claimed person identity is normalized to `local-unverified`, while an
-agent remains identified as an agent. In-process control-plane writers are marked
-`system`. Authenticated relay principals and valid operator proofs keep their
+agent remains identified as an agent. A request missing ingress context is also
+unverified; only an explicit internal writer can attribute work to `system`.
+Authenticated relay principals and valid operator proofs keep their
 verified identities. Mesh routes preserve origin actor ids but always mark them
 unverified, including on loopback forwards; a local operator proof does not
 verify a mesh payload's person identity. Parent links carry the root actor

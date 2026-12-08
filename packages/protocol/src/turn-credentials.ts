@@ -44,7 +44,7 @@ export type TurnCredentialClaims = {
 };
 
 const CLAIM_KEYS = ["protocol", "id", "issuerKeyId", "nodeId", "invocationId", "flightId", "agentId", "initiatorId", "initiatorSource", "scope", "issuedAt", "expiresAt"] as const;
-const SOURCES: readonly ScoutAttributionSource[] = ["local-admin", "scoped", "system", "unverified"];
+const SOURCES: readonly ScoutAttributionSource[] = ["local-admin", "scoped", "system", "unverified", "turn"];
 
 export class TurnCredentialError extends Error {
   constructor(readonly code: TurnCredentialErrorCode, message: string) { super(message); this.name = "TurnCredentialError"; }

@@ -1,3 +1,6 @@
+import { brokerPrincipalAccess, presentedTurn, PrincipalAccessError } from "./broker-principal-access.js";
+import { LOOPBACK_PROOF_HEADER, type createLoopbackAuthority } from "./loopback-proof.js";
+import { transportPrincipal } from "./transport-principal.js";
 import { TAILSCALE_GUARD_ERROR, TAILSCALE_GUARD_DETAIL } from "./mesh-tailscale-listener-guard.js";
 import { refusesLoopbackHttpProxy, LOOPBACK_HTTP_PROXY_DETAIL, LOOPBACK_HTTP_PROXY_REFUSAL } from "./mesh-loopback-proxy.js";
 import { IROH_INGRESS_PREFIX, IROH_MESH_PATHS, irohDestinationKeyId } from "./iroh-peer-auth.js";
@@ -534,6 +537,8 @@ export function applyMeshGateMode(
 }
 
 export type MeshIngressGateDeps = {
+  verifyTurnCredential?: (token: unknown) => import("@openscout/protocol").TurnCredentialClaims;
+  eventsAuthority?: ReturnType<typeof createLoopbackAuthority>;
   /** Fresh per-listener evidence only; does not enable protected/scoped mode. */
   guardedLocalListener?: (socket: { localPort?: number; localAddress?: string }) => boolean;
   /** Protected mode removes ambient loopback/Unix trust; never sent to remote peers. */
@@ -582,6 +587,11 @@ export type MeshIngressGate = {
    */
   gateUpgrade(request: IncomingMessage, socket: Duplex): boolean;
 };
+
+function verifiedTransportContext(evidence: RuntimeRequestTransportContext): RuntimeRequestTransportContext {
+  const principal = transportPrincipal(evidence);
+  return principal ? { ...evidence, principal } : evidence;
+}
 
 function headerValue(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value;
@@ -632,7 +642,7 @@ function replayBufferedRequest(
     method: request.method,
     url: request.url,
     headers: request.headers,
-    transportContext,
+    transportContext: verifiedTransportContext(transportContext),
   }) as unknown as RuntimeHttpRequestLike;
 }
 
@@ -704,6 +714,27 @@ export function createMeshIngressGate(deps: MeshIngressGateDeps): MeshIngressGat
       const method = request.method ?? "GET";
       const headers = peerAuthHeadersFrom(request.headers);
       const routeTier = meshRouteTierFor(method, url.pathname);
+      // A verified turn may enter even in protected mode, but only through the
+      // direct physical socket and its narrow method/path allowlist. Never
+      // reclassify a proxy, a peer, or an unverified request as local.
+      let turnRequest = false;
+      try {
+        if (presentedTurn(request.headers) !== undefined) {
+          const physical = classifyMeshTransport(remoteAddress);
+          if (guarded || physical === "remote" || headers.peer || request.headers[LOCAL_ADMIN_HEADER] !== undefined)
+            throw new PrincipalAccessError("turn_requires_direct_local_transport");
+          const local = request as RuntimeHttpRequestLike;
+          local.transportContext = verifiedTransportContext({ transport: physical, ...(remoteAddress ? { remoteAddress } : {}) });
+          brokerPrincipalAccess(local, url.pathname, undefined, deps.verifyTurnCredential);
+          turnRequest = true;
+        }
+      } catch (error) {
+        request.resume();
+        json(response, error instanceof PrincipalAccessError ? error.status : 403,
+          { error: error instanceof PrincipalAccessError ? error.code : "invalid_turn_credential" });
+        return;
+      }
+      if (turnRequest) { await next(request as RuntimeHttpRequestLike); return; }
       // This mount can ONLY reduce authority: it never uses local-admin proof or
       // verify-warn. The Rust bridge cannot forward remote input to a local route.
       if (url.pathname.startsWith(`${IROH_INGRESS_PREFIX}/`)) {
@@ -812,7 +843,6 @@ export function createMeshIngressGate(deps: MeshIngressGateDeps): MeshIngressGat
         await next(replayBufferedRequest(request, body, {
           transport,
           ...(remoteAddress ? { remoteAddress } : {}),
-          ...(adminBody !== undefined ? { operator: true as const } : {}),
           ...(decision.guest ? { guest: decision.guest } : {}),
         }));
         return;
@@ -825,6 +855,22 @@ export function createMeshIngressGate(deps: MeshIngressGateDeps): MeshIngressGat
         return;
       }
 
+      // The event bridge speaks for gateway identities. Socket provenance (or an
+      // operator proof) alone cannot authorize it to submit a principal.
+      if (method === "POST" && url.pathname === "/v1/mcp-events" && transport === "loopback" && deps.eventsAuthority) {
+        const header = request.headers[LOOPBACK_PROOF_HEADER];
+        if (!header) { request.resume(); json(response, 403, { error: "loopback_proof_required" }); return; }
+        let body: Buffer;
+        try { body = adminBody ?? await bufferRequestBody(request, 1024 * 1024); }
+        catch { json(response, 413, { error: "payload_too_large" }); return; }
+        if (!deps.eventsAuthority.verify(header, { method, path: request.url ?? url.pathname, body })) {
+          json(response, 403, { error: "loopback_proof_required" }); return;
+        }
+        await next(replayBufferedRequest(request, body, { transport, remoteAddress, mcpEventsProof: true,
+          ...(adminBody !== undefined ? { operator: true as const } : {}) }));
+        return;
+      }
+
       // Local transports and remote public routes pass through untouched —
       // the router reads the body stream itself, exactly as before the gate.
       if (transport !== "remote" || routeTier === "public") {
@@ -833,8 +879,11 @@ export function createMeshIngressGate(deps: MeshIngressGateDeps): MeshIngressGat
           ...(remoteAddress ? { remoteAddress } : {}),
           ...(adminBody !== undefined ? { operator: true as const } : {}),
         };
-        (request as RuntimeHttpRequestLike).transportContext = context;
-        await next(adminBody ? replayBufferedRequest(request, adminBody, context) : request as RuntimeHttpRequestLike);
+        if (adminBody !== undefined) await next(replayBufferedRequest(request, adminBody, context));
+        else {
+          (request as RuntimeHttpRequestLike).transportContext = verifiedTransportContext(context);
+          await next(request as RuntimeHttpRequestLike);
+        }
         return;
       }
 
@@ -846,11 +895,7 @@ export function createMeshIngressGate(deps: MeshIngressGateDeps): MeshIngressGat
           return;
         }
         // verify-warn: logged above, fall through unauthenticated.
-        (request as RuntimeHttpRequestLike).transportContext = {
-          transport,
-          ...(remoteAddress ? { remoteAddress } : {}),
-          ...(adminBody !== undefined ? { operator: true as const } : {}),
-        };
+        (request as RuntimeHttpRequestLike).transportContext = verifiedTransportContext({ transport, ...(remoteAddress ? { remoteAddress } : {}) });
         await next(request as RuntimeHttpRequestLike);
         return;
       }
@@ -869,11 +914,7 @@ export function createMeshIngressGate(deps: MeshIngressGateDeps): MeshIngressGat
           json(response, decision.status, { error: "payload_too_large", detail: decision.reason });
           return;
         }
-        (request as RuntimeHttpRequestLike).transportContext = {
-          transport,
-          ...(remoteAddress ? { remoteAddress } : {}),
-          ...(adminBody !== undefined ? { operator: true as const } : {}),
-        };
+        (request as RuntimeHttpRequestLike).transportContext = verifiedTransportContext({ transport, ...(remoteAddress ? { remoteAddress } : {}) });
         await next(request as RuntimeHttpRequestLike);
         return;
       }
@@ -925,6 +966,9 @@ export function createMeshIngressGate(deps: MeshIngressGateDeps): MeshIngressGat
           headers,
         }, guarded);
       if (decision.action === "allow") {
+        (request as RuntimeHttpRequestLike).transportContext = verifiedTransportContext({
+          transport, ...(remoteAddress ? { remoteAddress } : {}), ...(decision.principal ? { peer: decision.principal } : {}),
+        });
         return true;
       }
       const statusText = decision.status === 401 ? "Unauthorized" : "Forbidden";

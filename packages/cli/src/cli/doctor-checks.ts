@@ -187,7 +187,7 @@ export async function doctorSharedMcpCheck(input: {
 } = {}): Promise<DoctorCheck> {
   const env = input.env ?? process.env;
   const resolution = input.resolution ?? resolveSharedMcpSupportDirectories({ env });
-  const probeFn = input.probeServer ?? probeSharedMcpServer;
+  const probeFn = (port: number, dir: string) => input.probeServer?.(port) ?? probeSharedMcpServer(port, 1_000, dir);
 
   if (resolution.mismatch && resolution.serviceSupportDirectory) {
     const cliOptIn = readSharedMcpOptIn(resolution.cliSupportDirectory);
@@ -196,7 +196,7 @@ export async function doctorSharedMcpCheck(input: {
     const activeDir = serviceOptIn ? resolution.serviceSupportDirectory : resolution.cliSupportDirectory;
     const dirs = `CLI ${resolution.cliSupportDirectory} vs service ${resolution.serviceSupportDirectory}`;
     if (activeOptIn?.state === "on") {
-      const probe = await probeFn(activeOptIn.port);
+      const probe = await probeFn(activeOptIn.port, activeDir);
       const listener = probe.reachable
         ? `listener reachable at ${activeOptIn.url}`
         : `no listener at ${activeOptIn.url} (${probe.error ?? "unreachable"})`;
@@ -223,7 +223,7 @@ export async function doctorSharedMcpCheck(input: {
       detail: "Shared MCP is off (per-session stdio MCP).",
     };
   }
-  const probe = await probeFn(optIn.port);
+  const probe = await probeFn(optIn.port, resolution.effectiveSupportDirectory);
   const optInPath = sharedMcpOptInPath(resolution.effectiveSupportDirectory);
   if (optIn.state === "draining") {
     return {

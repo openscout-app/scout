@@ -26,6 +26,15 @@ export function parseScoutPermissionProfile(
   return profile;
 }
 
+const PLACEMENT_REFUSAL = "external_sandbox requires verified external placement; no external executor is configured. Local execution refused.";
+
+/** No local executor currently attests external placement. Refuse before wake or delivery. */
+export function assertLocalPlacement(...profiles: unknown[]): void {
+  if (profiles.some(profile => typeof profile === "string" && normalizeScoutPermissionProfile(profile) === "external_sandbox")) {
+    throw new Error(PLACEMENT_REFUSAL);
+  }
+}
+
 export function compileCodexPermissionProfile(
   profileInput: ScoutPermissionProfile | string | null | undefined,
 ): CodexPermissionPosture {
@@ -58,13 +67,7 @@ export function compileCodexPermissionProfile(
         note: "External sandbox placement is not wired yet; Codex receives its native workspace-write sandbox.",
       };
     case "external_sandbox":
-      return {
-        profile,
-        sandbox: "workspace-write",
-        approvalPolicy: "on-request",
-        enforcement: "advisory",
-        note: "External sandbox placement is not wired yet; Codex receives its native workspace-write sandbox.",
-      };
+      throw new Error(PLACEMENT_REFUSAL);
     case "trusted_local":
       return {
         profile,
@@ -81,6 +84,7 @@ export function isolatedCodexPermissionMetadata(
   base: { harness?: string; metadata?: Record<string, unknown> } | null,
   requested?: ScoutPermissionProfile,
 ): Record<string, unknown> {
+  assertLocalPlacement(requested, base?.metadata?.permissionProfile);
   if (harness !== "codex") return {};
   if (requested) {
     const posture = compileCodexPermissionProfile(requested);

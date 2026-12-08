@@ -739,15 +739,11 @@ export function installScoutMcpForHosts(input: {
 const SHARED_MCP_START_TIMEOUT_MS = 20_000;
 
 /** True once the shared server confirms its profile at /stats; scout-base starts it within a reconcile tick. */
-export async function waitForSharedMcpServer(port: number, profile: string, timeoutMs = SHARED_MCP_START_TIMEOUT_MS): Promise<boolean> {
+export async function waitForSharedMcpServer(port: number, profile: string, timeoutMs = SHARED_MCP_START_TIMEOUT_MS, supportDirectory?: string): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (true) {
-    try {
-      const response = await fetch(`http://127.0.0.1:${port}/stats`, { signal: AbortSignal.timeout(1_000) });
-      if (response.ok && (await response.json())?.profile === profile) return true;
-    } catch {
-      // Not listening yet.
-    }
+    const probe = await probeSharedMcpServer(port, 1_000, supportDirectory);
+    if (probe.reachable && probe.profile === profile) return true;
     if (Date.now() >= deadline) return false;
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
@@ -836,7 +832,7 @@ export async function enableSharedScoutMcp(input: {
   if (input.dryRun) {
     let statusLine: string;
     if (previous?.state === "on") {
-      const probe = await (input.probeServer ?? probeSharedMcpServer)(port);
+      const probe = await (input.probeServer?.(port) ?? probeSharedMcpServer(port, 1_000, supportDirectory));
       if (probe.reachable && (!probe.profile || probe.profile === profile)) {
         statusLine = `The shared Scout MCP server is on and listening at ${url} (profile: ${profile}; opt-in: ${optInPath}).`;
       } else if (probe.reachable && probe.profile && probe.profile !== profile) {
@@ -855,7 +851,9 @@ export async function enableSharedScoutMcp(input: {
   }
 
   if (previous?.state !== "on") writeSharedMcpOptIn(supportDirectory, { port, profile });
-  if (!(await (input.waitForServer ?? waitForSharedMcpServer)(port, profile))) {
+  const listening = await (input.waitForServer?.(port, profile)
+    ?? waitForSharedMcpServer(port, profile, SHARED_MCP_START_TIMEOUT_MS, supportDirectory));
+  if (!listening) {
     // Put the opt-in back as it was: gone, or still draining.
     if (!previous) removeSharedMcpOptIn(supportDirectory);
     else if (previous.state !== "on") restoreSharedMcpOptIn(supportDirectory, previous);

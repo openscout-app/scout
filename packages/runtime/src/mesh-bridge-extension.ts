@@ -1,3 +1,4 @@
+import { eventsKeyFile } from "./loopback-key-file.js";
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -34,6 +35,7 @@ export function writeMeshBridgeLaunchConfig(input:{supportDirectory:string;confi
     ...(token?{token}:raw.tokenKeychainService?{tokenKeychainService:raw.tokenKeychainService}:existsSync(fixedToken)?{tokenFile:fixedToken}:{}),
     ...(typeof raw.sender==='string'?{sender:raw.sender}:{}),dir:input.supportDirectory,
     supervisor:{parentPid:input.parentPid},eventsEnabled:input.eventsEnabled,
+    ...(input.eventsEnabled ? {eventsKeyFile:eventsKeyFile(input.supportDirectory)} : {}),
     ...(input.localAdmin?{localAdmin:{keyFile:resolve(input.localAdmin.keyFile),destinationKeyId:input.localAdmin.destinationKeyId}}:{})};
   const target=meshBridgeLaunchConfigPath(input.supportDirectory),tmp=`${target}.${randomUUID()}.tmp`;
   mkdirSync(dirname(target),{recursive:true,mode:0o700});
