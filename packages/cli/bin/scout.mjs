@@ -12,6 +12,10 @@ import { applyInstanceFlag, parseScoutArgv, preflightLifecycle, QUICK_LINKS, val
 
 const binDir = dirname(fileURLToPath(import.meta.url));
 const packageDir = resolve(binDir, "..");
+const scoutBin = resolve(binDir, "scout");
+if (!process.env.SCOUT_CLI_BIN && existsSync(scoutBin)) {
+  process.env.SCOUT_CLI_BIN = scoutBin;
+}
 const bunDistEntry = resolve(binDir, "../dist/main.mjs");
 const bunStatuslineEntry = resolve(binDir, "../dist/statusline.mjs");
 const nodeDistEntry = resolve(binDir, "../dist/node/main.mjs");

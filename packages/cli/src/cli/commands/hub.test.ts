@@ -11,7 +11,7 @@ import { ScoutCliError } from "../errors.ts";
 import { findScoutCommandRegistration } from "../registry.ts";
 import { shouldEnsureBrokerUptodateForCommand } from "../uptodate.ts";
 import { ingestRawHookPayload, parseHookCommandOptions } from "./hook.ts";
-import { parseHubCommandOptions, runHubCommand } from "./hub.ts";
+import { parseHubCommandOptions, resolveHubHookScoutCommand, runHubCommand } from "./hub.ts";
 
 const tempDirs: string[] = [];
 
@@ -231,7 +231,7 @@ describe("scout hub & hook CLI commands", () => {
     };
     writeFileSync(join(projectDir, ".claude", "settings.json"), JSON.stringify(existingClaude, null, 2));
 
-    const env = { ...process.env, OPENSCOUT_SUPPORT_DIRECTORY: projectDir };
+    const env = { ...process.env, OPENSCOUT_SUPPORT_DIRECTORY: projectDir, SCOUT_CLI_BIN: undefined };
 
     // Dry-run does not modify files.
     const dry = captureContext({ cwd: projectDir, env });
@@ -290,5 +290,39 @@ describe("scout hub & hook CLI commands", () => {
     expect(shouldEnsureBrokerUptodateForCommand("hub", ["leave"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("hub", ["runner", "--once"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("hub", ["hooks", "install"])).toBe(false);
+  });
+
+  test("hub hooks install pins SCOUT_CLI_BIN, quotes paths with spaces, and upgrades bare hook entries", async () => {
+    const projectDir = makeTempDir("scout-cli-hooks-pin-");
+    const binDir = join(projectDir, "bin dir");
+    mkdirSync(binDir, { recursive: true });
+    const fakeScoutBin = join(binDir, "scout");
+    writeFileSync(fakeScoutBin, "#!/bin/sh\nexit 0\n");
+
+    expect(resolveHubHookScoutCommand({ SCOUT_CLI_BIN: fakeScoutBin }, undefined)).toBe(fakeScoutBin);
+
+    // Seed an older bare `scout hook ingest` command so install upgrades it in place.
+    mkdirSync(join(projectDir, ".claude"), { recursive: true });
+    writeFileSync(
+      join(projectDir, ".claude", "settings.json"),
+      JSON.stringify({
+        hooks: {
+          SessionStart: [{ hooks: [{ type: "command", command: "scout hook ingest --harness claude", timeout: 5 }] }],
+        },
+      }, null, 2),
+    );
+
+    const env = { ...process.env, OPENSCOUT_SUPPORT_DIRECTORY: projectDir, SCOUT_CLI_BIN: fakeScoutBin };
+    const apply = captureContext({ cwd: projectDir, env });
+    await runHubCommand(apply.context, ["hooks", "install", "--harness", "claude", "--project", projectDir]);
+
+    const saved = JSON.parse(readFileSync(join(projectDir, ".claude", "settings.json"), "utf8")) as {
+      hooks: Record<string, Array<{ hooks: Array<{ command: string }> }>>;
+    };
+    const expectedCommand = `'${fakeScoutBin}' hook ingest --harness claude`;
+    expect(saved.hooks.SessionStart).toHaveLength(1);
+    expect(saved.hooks.SessionStart?.[0]?.hooks).toHaveLength(1);
+    expect(saved.hooks.SessionStart?.[0]?.hooks[0]?.command).toBe(expectedCommand);
+    expect(saved.hooks.Stop?.[0]?.hooks[0]?.command).toBe(expectedCommand);
   });
 });

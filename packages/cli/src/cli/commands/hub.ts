@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 import {
   connectClaudeCode,
@@ -350,6 +350,29 @@ function runLeave(env: Record<string, string | undefined>): { value: Record<stri
   };
 }
 
+export function resolveHubHookScoutCommand(
+  env: Record<string, string | undefined>,
+  argv1: string | undefined = process.argv[1],
+): string {
+  const explicit = env.SCOUT_CLI_BIN?.trim();
+  if (explicit && isAbsolute(explicit) && existsSync(explicit)) {
+    return explicit;
+  }
+  if (argv1 && isAbsolute(argv1)) {
+    const file = basename(argv1);
+    const candidates: string[] = [];
+    if (file === "scout.mjs") {
+      candidates.push(resolve(dirname(argv1), "scout"));
+    } else if (file === "main.mjs" && basename(dirname(argv1)) === "dist") {
+      candidates.push(resolve(dirname(argv1), "..", "bin", "scout"));
+    }
+    for (const candidate of candidates) {
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return "scout";
+}
+
 function runHooksInstall(options: HubOptions, cwd: string, env: Record<string, string | undefined>): { value: Record<string, unknown>; text: string } {
   const projectDir = options.project ? resolve(cwd, options.project) : undefined;
   let result;
@@ -358,6 +381,7 @@ function runHooksInstall(options: HubOptions, cwd: string, env: Record<string, s
       harness: options.harness ?? "all",
       projectDir,
       homeDir: env.HOME?.trim() || undefined,
+      scoutCommand: resolveHubHookScoutCommand(env),
       dryRun: options.dryRun,
     });
   } catch (error) {

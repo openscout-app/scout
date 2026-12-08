@@ -160,6 +160,17 @@ async function main() {
     if (commandArgs.includes("--help") || commandArgs.includes("-h")) {
       throw new ScoutCliError(unknownScoutCommandMessage(command, SCOUT_APP_VERSION));
     }
+    // Never turn harness hook invocations or hook verbs into implicit asks:
+    // spawning a new agent from inside a harness hook creates a fork bomb.
+    const reservedHookVerbs = new Set(["hook", "hooks", "lifecycle", "permission-hook"]);
+    if (
+      reservedHookVerbs.has(command)
+      || Boolean(context.env.CLAUDE_HOOK_EVENT_NAME?.trim())
+      || Boolean(context.env.CODEX_HOOK_EVENT_NAME?.trim())
+      || context.env.OPENSCOUT_HOOK_SUBPROCESS === "1"
+    ) {
+      throw new ScoutCliError(unknownScoutCommandMessage(command, SCOUT_APP_VERSION));
+    }
     const implicitPromptArgs = [command, ...commandArgs];
     const routeFlags = ["--to", "--operator", "--channel", "--project", "--ref", "--continue",
       "--role", "--harness", "--runtime", "--profile", "--model", "--effort", "--reasoning-effort", "--session", "--new", "--on", "--host"];
@@ -193,8 +204,12 @@ let _scoutBinPath: string | null = null;
 
 function getScoutBinPath(): string {
   if (_scoutBinPath) return _scoutBinPath;
+  const envBin = process.env.SCOUT_CLI_BIN?.trim();
+  if (envBin && existsSync(envBin)) {
+    _scoutBinPath = envBin;
+    return _scoutBinPath;
+  }
   // Bun scripts: process.execPath is the bun binary, not the shim.
-  // The shim is always at ~/.bun/bin/scout on macOS.
   _scoutBinPath = join(homedir(), ".bun", "bin", "scout");
   if (!existsSync(_scoutBinPath)) {
     // Fallback: resolve via $PATH
