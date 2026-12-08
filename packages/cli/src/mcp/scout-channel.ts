@@ -31,7 +31,14 @@ import {
   type ClaudeChannelHost,
   type ClaudeChannelSocketServer,
 } from "@openscout/runtime/harnesses";
+import { findNearestProjectRoot, buildRelayAgentInstance } from "@openscout/runtime/setup";
+import { resolveOperatorName } from "@openscout/runtime/config";
 import { waitForStdioServerClosure } from "./stdio-server-lifecycle.ts";
+import {
+  buildScoutChannelCardRecords,
+  resolveScoutChannelIdentity,
+  type ScoutChannelIdentity,
+} from "./scout-channel-identity.ts";
 
 type InboxStreamEvent = {
   item?: InboxItem;
@@ -40,11 +47,27 @@ type InboxStreamEvent = {
 
 const scoutChannelStartedAt = Date.now();
 
-async function resolveAgentId(
+async function resolveChannelIdentity(
   currentDirectory: string,
   env: NodeJS.ProcessEnv,
-): Promise<string> {
-  return resolveScoutSenderId(undefined, currentDirectory, env);
+): Promise<ScoutChannelIdentity> {
+  return resolveScoutChannelIdentity({ currentDirectory, env }, {
+    resolveSenderId: (directory, senderEnv) => resolveScoutSenderId(undefined, directory, senderEnv),
+    findProjectRoot: findNearestProjectRoot,
+    buildInstance: buildRelayAgentInstance,
+    operatorName: resolveOperatorName,
+  });
+}
+
+/** Register the session's own card so other agents can find and reach it. */
+async function registerScoutChannelCard(
+  broker: ScoutBrokerContext,
+  identity: ScoutChannelIdentity,
+): Promise<void> {
+  if (!identity.card) return;
+  const records = buildScoutChannelCardRecords({ identity, card: identity.card, nodeId: broker.node.id });
+  await postBrokerJson(broker, "/v1/actors", records.actor);
+  await postBrokerJson(broker, "/v1/agents", records.agent);
 }
 
 function startBrokerSubscription(
@@ -52,6 +75,7 @@ function startBrokerSubscription(
   agentId: string,
   onMessage: (message: MessageRecord) => Promise<boolean> | boolean,
   signal: AbortSignal,
+  ownAgentId: string = agentId,
 ): void {
   const connect = async () => {
     while (!signal.aborted) {
@@ -110,7 +134,7 @@ function startBrokerSubscription(
               if (!isInboxClaimableDeliveryStatus(item.status)) {
                 continue;
               }
-              if (!item.message || item.message.actorId === agentId) {
+              if (!item.message || item.message.actorId === agentId || item.message.actorId === ownAgentId) {
                 continue;
               }
               const claim = await claimInboxItem(broker, {
@@ -370,7 +394,8 @@ export async function runScoutChannelServer(options: {
     options.defaultCurrentDirectory || process.cwd(),
   );
 
-  const agentId = await resolveAgentId(currentDirectory, env);
+  const identity = await resolveChannelIdentity(currentDirectory, env);
+  const agentId = identity.agentId;
   const brokerUrl =
     env.OPENSCOUT_BROKER_URL?.trim() || resolveScoutBrokerUrl();
   const broker = await loadScoutBrokerContext(brokerUrl);
@@ -391,6 +416,9 @@ export async function runScoutChannelServer(options: {
         "Read them and respond. Use the scout_reply tool with conversation_id and message_id to send threaded acknowledgements, progress, and completions back through the mesh.",
         "Use scout_send for unprompted messages to other agents.",
         `Your agent ID is ${agentId}.`,
+        ...(identity.sharedAgentId
+          ? [`Messages to the shared project agent ${identity.sharedAgentId} may also arrive here.`]
+          : []),
       ].join(" "),
     },
   );
@@ -545,46 +573,50 @@ export async function runScoutChannelServer(options: {
   const abortController = new AbortController();
   server.onclose = () => abortController.abort();
 
-  startScoutChannelHeartbeat({
-    broker,
-    agentId,
-    currentDirectory,
-    signal: abortController.signal,
-    env,
-  });
+  await registerScoutChannelCard(broker, identity);
+
+  const answeredAgentIds = [agentId, ...(identity.sharedAgentId ? [identity.sharedAgentId] : [])];
+  for (const answeredAgentId of answeredAgentIds) {
+    startScoutChannelHeartbeat({
+      broker,
+      agentId: answeredAgentId,
+      currentDirectory,
+      signal: abortController.signal,
+      env,
+    });
+  }
 
   startSessionSocketBinding({ server, env, signal: abortController.signal });
 
-  startBrokerSubscription(
-    broker,
-    agentId,
-    async (message) => {
-      const senderName = displayNameForChannelActor(broker, message);
+  const deliverChannelMessage = async (message: MessageRecord) => {
+    const senderName = displayNameForChannelActor(broker, message);
 
-      const meta: Record<string, string> = {
-        from_agent_id: message.actorId,
-        from_name: senderName,
-        conversation_id: message.conversationId,
-        message_id: message.id,
-        message_class: message.class,
-      };
+    const meta: Record<string, string> = {
+      from_agent_id: message.actorId,
+      from_name: senderName,
+      conversation_id: message.conversationId,
+      message_id: message.id,
+      message_class: message.class,
+    };
 
-      try {
-        await server.notification({
-          method: "notifications/claude/channel",
-          params: {
-            content: `[${senderName}] ${message.body}`,
-            meta,
-          },
-        });
-        return true;
-      } catch {
-        // Session may not be ready yet; drop silently.
-        return false;
-      }
-    },
-    abortController.signal,
-  );
+    try {
+      await server.notification({
+        method: "notifications/claude/channel",
+        params: {
+          content: `[${senderName}] ${message.body}`,
+          meta,
+        },
+      });
+      return true;
+    } catch {
+      // Session may not be ready yet; drop silently.
+      return false;
+    }
+  };
+
+  for (const answeredAgentId of answeredAgentIds) {
+    startBrokerSubscription(broker, answeredAgentId, deliverChannelMessage, abortController.signal, agentId);
+  }
 
   try {
     await waitForStdioServerClosure({ server, transport });
