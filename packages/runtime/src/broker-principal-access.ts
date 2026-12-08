@@ -61,10 +61,10 @@ export function brokerPrincipalAccess(request: RuntimeHttpRequestLike, pathname:
   const principal = transportPrincipal(request.transportContext);
   const principals = [carrier, ...(claims ? [principal] : [])].filter((p): p is ScoutPrincipal => !!p);
   const op = operation(request.method ?? "GET", pathname);
-  const operatorRecovery = carrier?.kind === "local_operator" && pathname.startsWith("/v1/hub/");
   if (claims && (!op || op === "repo-read")) throw new PrincipalAccessError("turn_route_not_allowed");
-  if (!op && !operatorRecovery && principals.some(p => store?.managed(p))) throw new PrincipalAccessError("principal_route_not_allowed");
-  if (!principal && store?.policies().length) throw new PrincipalAccessError("verified_principal_required");
+  // Public bootstrap and non-policy routes stay reachable even when principal
+  // policies are configured; only policy-evaluated operations require a principal.
+  if (!principal && op && store?.policies().length) throw new PrincipalAccessError("verified_principal_required");
   return {
     principal, claims,
     restricted: () => !!claims || principals.some(p => store?.managed(p)),

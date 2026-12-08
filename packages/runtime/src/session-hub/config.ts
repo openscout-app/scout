@@ -11,7 +11,7 @@ import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 
 import { readMeshBridgeCredential, type MeshBridgeCredentialOptions } from "../mesh-bridge-credential.js";
-import { nodeKeyId, readNodeIdentity } from "../node-identity.js";
+import { loadOrCreateNodeIdentity, nodeKeyId } from "../node-identity.js";
 import { assertTestIsolatedUserData, resolveOpenScoutStateDirectory } from "../support-paths.js";
 
 export const SESSION_HUB_CONFIG_FILE = "hub.json";
@@ -132,8 +132,7 @@ export function defaultSessionHubHostLabel(): string {
 }
 
 export function resolveDefaultSessionHubHostIdentity(options: SessionHubPathOptions = {}) {
-  const identity = readNodeIdentity(resolveSessionHubSupportDirectory(options), { env: options.env });
-  if (!identity) throw new Error("No Scout node identity found. Start this instance's runtime before joining Session Hub.");
+  const identity = loadOrCreateNodeIdentity(resolveSessionHubSupportDirectory(options), { env: options.env });
   return { hostId: nodeKeyId(identity.publicKey), hostLabel: defaultSessionHubHostLabel() };
 }
 

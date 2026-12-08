@@ -31,14 +31,14 @@ afterEach(() => {
 });
 
 describe("session-hub config", () => {
-  test("enrolls the canonical node key, not a store-local ID or hostname hash", () => {
+  test("enrolls the canonical node key, creating it on first join instead of a hostname hash", () => {
     const home = makeTempDir("scout-hub-node-");
     const env = { HOME: home, OPENSCOUT_HOME: join(home, ".openscout"), OPENSCOUT_INSTANCE: "prod" };
     const state = join(env.OPENSCOUT_HOME, "state");
-    expect(() => resolveDefaultSessionHubHostIdentity({ supportDirectory: state, env })).toThrow("No Scout node identity");
-    const identity = loadOrCreateNodeIdentity(state, { env });
+    const resolved = resolveDefaultSessionHubHostIdentity({ supportDirectory: state, env });
     expect(existsSync(join(env.OPENSCOUT_HOME, "identity", "node-identity.json"))).toBe(true);
-    expect(resolveDefaultSessionHubHostIdentity({ supportDirectory: state, env }).hostId).toBe(nodeKeyId(identity.publicKey));
+    const identity = loadOrCreateNodeIdentity(state, { env });
+    expect(resolved.hostId).toBe(nodeKeyId(identity.publicKey));
   });
 
   test("validates and normalizes hub URLs and WS endpoints", () => {
