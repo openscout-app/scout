@@ -3695,7 +3695,9 @@ const nativePermissions = new NativePermissionRequests({
       sessionId: `native:${ask.harness}:${ask.sessionId}`,
     }, undefined, permissionSignals);
     // The hook takes an allow or a deny straight back; this line is the only trace of it.
-    if (verdict.act === "continue" || verdict.act === "deny") {
+    // Antigravity PreToolUse never pre-emptively denies (it defers to Antigravity), so only audit
+    // decisions Scout actually applies.
+    if (verdict.act === "continue" || (verdict.act === "deny" && ask.harness !== "antigravity")) {
       auditSupervisorAnswer({
         backend: `native:${ask.harness}`, outcome: verdict.act === "deny" ? "denied" : "sent", sessionId: ask.sessionId, projectRoot: ask.cwd,
         tool: ask.toolName, command: describeNativeToolInput(ask.toolInput), verdict, agentId: `native:${ask.harness}:${ask.sessionId}`,

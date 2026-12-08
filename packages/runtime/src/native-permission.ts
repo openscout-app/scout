@@ -65,7 +65,7 @@ export type NativePermissionOpened =
   | { decision: "allow"; reason: string; grant: string }
   /** A deny rule refused the call. The reason is generic; the rule goes to the record only. */
   | { decision: "deny"; reason: string; grant: string }
-  | { skipped: "no_live_session" | "scout_managed" | "no_escalation"; allowCacheSeconds?: number };
+  | { skipped: "no_live_session" | "scout_managed" | "no_escalation" | "defer"; allowCacheSeconds?: number };
 
 /** One `addRules` allow entry, in Claude Code's own PermissionUpdate shape. */
 export type NativeAllowRuleUpdate = {
@@ -266,59 +266,11 @@ export class NativePermissionRequests {
       if (verdict?.act === "continue") {
         return { decision: "allow", reason: verdict.reason, grant: verdict.grant };
       }
-      if (verdict?.act === "deny") return denied(verdict);
-
-      const now = this.now();
-      const live: Live = {
-        id: "",
-        requestKey,
-        pid: 0,
-        procStart: null,
-        sessionId: ask.sessionId,
-        file: "",
-        sawWaiting: true,
-        decision: deferred(),
-        always: [],
-        delivered: deferred(),
-        ended: deferred(),
-        lease: null,
-      };
-      const prompt: ManagedPermissionPrompt = {
-        sessionId: ask.sessionId,
-        projectRoot: ask.cwd,
-        cwd: ask.cwd,
-        text: describeNativePermission(ask),
-        version: createHash("sha256").update(JSON.stringify([ask.harness, ask.sessionId, ask.toolName, ask.toolInput ?? null, now])).digest("hex"),
-        decisions: ["once", "deny"],
-        isCurrent: async () => !live.ended.settled,
-        answer: async (decision) => {
-          if (live.ended.settled) throw new Error("The session no longer waits on this request.");
-          this.pauseLease(live);
-          live.decision.resolve(decision);
-          const taken = await Promise.race([
-            live.delivered.promise.then(() => true),
-            live.ended.promise.then(() => false),
-            new Promise<boolean>((resolve) => setTimeout(() => resolve(false), this.deps.deliveryTimeoutMs ?? NATIVE_PERMISSION_DELIVERY_TIMEOUT_MS)),
-          ]);
-          if (!taken) throw new Error("The session's hook did not take the decision. Answer it in the session.");
-        },
-      };
-      const actorId = `native:antigravity:${ask.sessionId}`;
-      live.id = await this.deps.permissions.raise({
-        prompt,
-        actorId,
-        ...(verdict ? { verdict } : {}),
-        native: {
-          harness: "antigravity",
-          tool: ask.toolName,
-          display: nativePermissionDisplay(ask),
-        },
-      });
-      this.live.set(live.id, live);
-      if (requestKey) this.liveByKey.set(requestKey, live);
-      this.renew(live);
-      this.deps.notify?.({ requestId: live.id, prompt, actorId, view: nativePermissionView(ask) });
-      return { requestId: live.id };
+      // Antigravity's PreToolUse fires before the harness evaluates its own
+      // permission rules and prompt UI. Never pre-empt it with a Scout card or
+      // a pre-emptive refusal: only auto-apply approvals granted by Scout's own
+      // policy, and defer everything else immediately to Antigravity.
+      return { skipped: "defer" };
     }
 
     const records = (await (this.deps.readRecords ?? (() => readClaudeSessionRecords({ directory: this.directory })))())

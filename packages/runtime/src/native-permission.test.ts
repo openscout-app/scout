@@ -331,7 +331,7 @@ test("open stores hook-time context from registry cwd even after the hook cwd mo
   }
 });
 
-test("antigravity native permissions skip non-escalating asks before supervisor, auto-allow in-policy escalations, and deliver Allow/Deny on operator escalations", async () => {
+test("antigravity native permissions skip non-escalating asks before supervisor, auto-allow in-policy escalations, and defer non-approved escalations without raising cards", async () => {
   const policy = {
     allowModel: false,
     grants: [{ scope: "project" as const, path: "/tmp/project", level: "workspace" as const }],
@@ -385,8 +385,8 @@ test("antigravity native permissions skip non-escalating asks before supervisor,
     expect(supervisorCalls).toBe(1);
     expect(h.notified).toEqual([]);
 
-    // 3. Escalated command outside policy opens a live permission card and delivers Allow to the waiting hook.
-    const opened = await h.native.open({
+    // 3. Escalated command outside policy defers immediately to Antigravity (no card raised, no pre-emption).
+    const deferredResult = await h.native.open({
       harness: "antigravity",
       sessionId: "agy-session-1",
       cwd: "/tmp/project",
@@ -394,15 +394,9 @@ test("antigravity native permissions skip non-escalating asks before supervisor,
       toolInput: { CommandLine: "git push origin main", toolSummary: "Push branch" },
       escalate: true,
     });
-    if (!("requestId" in opened)) throw new Error("Expected requestId for escalated Antigravity call");
-    expect(h.notified).toEqual([opened.requestId]);
-    const record = h.records.get(opened.requestId);
-    const meta = record?.metadata?.permissionRequest as { version: string; native?: { harness?: string; display?: { command?: string } } };
-    expect(meta.native).toMatchObject({ harness: "antigravity", display: { action: "Run a command", command: "git push origin main" } });
-
-    const waiting = h.native.wait(opened.requestId, 5_000);
-    await h.service.decide(opened.requestId, meta.version, "once");
-    expect(await waiting).toEqual({ state: "decided", decision: "allow" });
+    expect(deferredResult).toEqual({ skipped: "defer" });
+    expect(h.notified).toEqual([]);
+    expect(h.records.size).toBe(0);
   } finally {
     await h.native.close();
   }
@@ -469,19 +463,29 @@ test("escalate: false short-circuits before supervisor even when a built-in deny
   }
 });
 
-test("a deny rule refuses an escalated native call straight back, with no card, for both harnesses", async () => {
+test("a deny rule refuses an escalated Claude call straight back, while Antigravity defers instead of pre-empting", async () => {
   const policy = { allowModel: false, grants: [{ scope: "project" as const, path: "/tmp/project", level: "workspace" as const }] };
   const h = harness({
     supervisor: (req) => decideNativeToolSupervisor({ projectRoot: req.cwd, cwd: req.cwd, toolName: req.toolName, toolInput: req.toolInput }, policy),
   });
   try {
-    for (const call of [
-      { harness: "antigravity" as const, sessionId: "agy-session-1", cwd: "/tmp/project", toolName: "run_command", toolInput: { CommandLine: "sudo ls" }, escalate: true },
-      ask,
-    ]) {
-      // The agent hears a generic refusal; the rule goes to the record only.
-      expect(await h.native.open(call)).toEqual({ decision: "deny", reason: "The operator's Scout permission rules deny this call.", grant: "project:/tmp/project" });
-    }
+    // Claude PermissionRequest fires after escalation: Scout deny rules refuse it straight back.
+    expect(await h.native.open(ask)).toEqual({
+      decision: "deny",
+      reason: "The operator's Scout permission rules deny this call.",
+      grant: "project:/tmp/project",
+    });
+
+    // Antigravity PreToolUse fires before Antigravity's own engine: never pre-empt with a denial.
+    expect(await h.native.open({
+      harness: "antigravity",
+      sessionId: "agy-session-1",
+      cwd: "/tmp/project",
+      toolName: "run_command",
+      toolInput: { CommandLine: "sudo ls" },
+      escalate: true,
+    })).toEqual({ skipped: "defer" });
+
     expect(h.notified).toEqual([]);
     expect(h.records.size).toBe(0);
   } finally {
@@ -517,32 +521,28 @@ describe("native permission reattach & pre-resolved replay buffer", () => {
     });
     const native = new NativePermissionRequests({
       permissions: service,
+      directory: "/sessions",
+      readRecords: async () => [session()],
+      readRecord: async () => session(),
+      watch: () => () => undefined,
       now: () => clock,
       preResolvedTtlMs: 30_000,
       deliveryTimeoutMs: 1_000,
     });
     try {
       const opened = await native.open({
-        harness: "antigravity",
-        sessionId: "agy-replay-1",
-        cwd: "/tmp/project",
-        toolName: "run_command",
-        toolInput: { CommandLine: "git push origin feat" },
+        ...ask,
+        toolInput: { command: "git push origin feat" },
         requestKey: "tool-call-123",
-        escalate: true,
       });
       if (!("requestId" in opened)) throw new Error("expected requestId");
       const version = (records.get(opened.requestId)!.metadata!.permissionRequest as { version: string }).version;
 
       // Retrying open() with the same requestKey reattaches instead of creating a second card.
       const deduped = await native.open({
-        harness: "antigravity",
-        sessionId: "agy-replay-1",
-        cwd: "/tmp/project",
-        toolName: "run_command",
-        toolInput: { CommandLine: "git push origin feat" },
+        ...ask,
+        toolInput: { command: "git push origin feat" },
         requestKey: "tool-call-123",
-        escalate: true,
       });
       expect(deduped).toEqual({ requestId: opened.requestId });
       expect(records.size).toBe(1);
@@ -558,13 +558,9 @@ describe("native permission reattach & pre-resolved replay buffer", () => {
 
       // Retrying open() with the same requestKey within TTL points back to the same requestId.
       expect(await native.open({
-        harness: "antigravity",
-        sessionId: "agy-replay-1",
-        cwd: "/tmp/project",
-        toolName: "run_command",
-        toolInput: { CommandLine: "git push origin feat" },
+        ...ask,
+        toolInput: { command: "git push origin feat" },
         requestKey: "tool-call-123",
-        escalate: true,
       })).toEqual({ requestId: opened.requestId });
 
       // Once TTL expires, the replay buffer evicts and wait() reports ended.

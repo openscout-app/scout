@@ -64,7 +64,9 @@ export function defaultAntigravityPermissionSettingsPaths(options: {
   const home = options.home ?? homedir();
   const candidates: string[] = [
     join(home, ".gemini", "antigravity-cli", "settings.json"),
+    join(home, ".gemini", "settings.json"),
   ];
+  const seen = new Set(candidates.map((candidate) => resolve(candidate)));
   const roots = new Set<string>();
   for (const root of [...(options.workspacePaths ?? []), ...(options.cwd ? [options.cwd] : [])]) {
     if (typeof root === "string" && root.trim()) {
@@ -72,7 +74,12 @@ export function defaultAntigravityPermissionSettingsPaths(options: {
     }
   }
   for (const root of roots) {
-    candidates.push(join(root, ".gemini", "settings.json"));
+    const projectSettings = join(root, ".gemini", "settings.json");
+    const resolved = resolve(projectSettings);
+    if (!seen.has(resolved)) {
+      seen.add(resolved);
+      candidates.push(projectSettings);
+    }
   }
   return candidates;
 }
@@ -206,7 +213,7 @@ function commandRuleMatches(target: string | null, rawCommand: string, mode: "al
     if (!commandWords || !commandWords.length) return false;
     const firstBin = basename(commandWords[0]!).toLowerCase();
     if (PREFIX_DISABLED_WRAPPERS.has(firstBin)) return false;
-    return wordsMatchPrefix(commandWords, patternWords, false);
+    return wordsMatchPrefix(commandWords, patternWords, isAbsolute(commandWords[0]!));
   }
 
   // In restrict mode (deny / ask), match both single commands and individual

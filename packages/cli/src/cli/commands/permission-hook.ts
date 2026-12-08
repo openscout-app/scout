@@ -3,13 +3,16 @@ import { resolve } from "node:path";
 
 import { scoutBrokerPaths } from "@openscout/protocol";
 import {
+  HOOK_ALLOW_CACHE_DEFAULT_TTL_SECONDS,
   defaultAntigravityPermissionSettingsPaths,
   describeAntigravityToolCall,
   extractTraceContextFromEnv,
   formatAntigravityWaitingFor,
   injectTraceHeaders,
   isAllowedByAntigravityPermissionRules,
+  isFastPathEligiblePolicy,
   isValidAntigravitySessionId,
+  loadContinuationPolicy,
   readAntigravityPermissionRulesFromPaths,
   readHookAllowGeneration,
   recordHookAllowWindow,
@@ -30,17 +33,18 @@ import type { ScoutCommandContext } from "../context.ts";
  *   request on this machine's runtime and waits so the operator can answer it
  *   from Scout or in the terminal.
  * - `antigravity`: Antigravity's `PreToolUse` / `PostToolUse` / `Stop` hook.
- *   Records when a conversation pauses on a question, unsandboxed command,
- *   plan review, or out-of-workspace file access, and immediately writes `{}`
- *   so Antigravity's own UI is never delayed or double-prompted. PreToolUse replies
- *   `{"decision":"ask"}` (Antigravity denies a call when the decision is missing).
+ *   Never pre-empts Antigravity's permission requests (no Scout card or
+ *   blocking wait loop, no pre-emptive denial). On `PreToolUse`, routine calls
+ *   defer immediately with `{"decision":"ask"}`; calls that would escalate
+ *   check Scout's own policy and auto-apply `{"decision":"allow"}` only when
+ *   explicitly approved, deferring everything else back to Antigravity while
+ *   recording passive waiting state for Scout's session radar.
  */
 
 const MAX_INPUT_BYTES = 256 * 1024;
 const OPEN_TIMEOUT_MS = 3_000;
 const WAIT_MS = 8_000;
 const WAIT_TIMEOUT_MS = WAIT_MS + 4_000;
-const ANTIGRAVITY_MAX_WAIT_MS = 270_000;
 const MAX_FAILED_POLLS = 3;
 const DENIED_MESSAGE = "The operator denied this from Scout.";
 
@@ -114,6 +118,8 @@ export type PermissionHookDeps = {
   antigravitySettingsPaths?: readonly string[];
   /** Override parsed Antigravity permission rules directly (used by tests). */
   antigravityPermissionRules?: AntigravityPermissionRules;
+  /** Override local fast-path policy eligibility check for read-only allow-cache windows (used by tests). */
+  isFastPathEligible?: () => boolean;
 };
 
 /** The longest an Antigravity hook stays open after its answer, for the lifecycle send. */
@@ -203,6 +209,23 @@ function isWithinAllowedRoots(targetPath: string, roots: string[]): boolean {
   return false;
 }
 
+function antigravityToolFilePath(args: Record<string, unknown>): string {
+  for (const key of ["Path", "file_path", "TargetFile", "path"] as const) {
+    const value = args[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+
+function isAntigravityArtifactFeedbackRequest(toolName: string, args: Record<string, unknown>): boolean {
+  const normalized = toolName.trim().toLowerCase();
+  if (normalized !== "write_file" && normalized !== "edit_file" && normalized !== "read_file" && normalized !== "view_file") {
+    return false;
+  }
+  const metadata = unwrapAntigravityToolArgs(args.ArtifactMetadata);
+  return metadata.RequestFeedback === true || metadata.RequestFeedback === "true";
+}
+
 function shouldRecordAntigravityWaiting(
   toolName: string,
   args: Record<string, unknown>,
@@ -220,11 +243,10 @@ function shouldRecordAntigravityWaiting(
     return !isAllowedByAntigravityPermissionRules(toolName, args, antigravityRules, { cwd });
   }
   if (normalized === "write_file" || normalized === "edit_file" || normalized === "read_file" || normalized === "view_file") {
-    const metadata = unwrapAntigravityToolArgs(args.ArtifactMetadata);
-    if (metadata.RequestFeedback === true || metadata.RequestFeedback === "true") return true;
+    if (isAntigravityArtifactFeedbackRequest(toolName, args)) return true;
     // A read changes nothing, so it never raises a card. Antigravity's own policy still decides it.
     if (normalized === "read_file" || normalized === "view_file") return false;
-    const rawPath = typeof args.Path === "string" ? args.Path.trim() : "";
+    const rawPath = antigravityToolFilePath(args);
     if (rawPath && allowedRoots.length > 0 && !isWithinAllowedRoots(rawPath, allowedRoots)) {
       return !isAllowedByAntigravityPermissionRules(toolName, args, antigravityRules, { cwd });
     }
@@ -232,9 +254,12 @@ function shouldRecordAntigravityWaiting(
   return false;
 }
 
-function isAntigravityInteractivePromptTool(toolName: string): boolean {
+function isAntigravityInteractivePromptTool(toolName: string, args: Record<string, unknown>): boolean {
   const normalized = toolName.trim().toLowerCase();
-  return normalized === "ask_question" || normalized === "notify_user" || normalized === "plan_input";
+  if (normalized === "ask_question" || normalized === "notify_user" || normalized === "plan_input") {
+    return true;
+  }
+  return isAntigravityArtifactFeedbackRequest(toolName, args);
 }
 
 function isAntigravityPolicyGatedTool(toolName: string): boolean {
@@ -305,7 +330,6 @@ async function answerAntigravityHook(raw: string, deps: PermissionHookDeps): Pro
   const nowFn = deps.now ?? Date.now;
   const now = nowFn();
   const directory = deps.recordsDirectory;
-  const maxWaitMs = deps.maxWaitMs ?? ANTIGRAVITY_MAX_WAIT_MS;
   let event = "";
   try {
     const input = JSON.parse(raw) as AntigravityHookInput & Record<string, unknown>;
@@ -380,21 +404,47 @@ async function answerAntigravityHook(raw: string, deps: PermissionHookDeps): Pro
       };
 
       // Interactive questions and plan reviews stay observe-only so Antigravity's native UI handles them.
-      if (toolName && isAntigravityInteractivePromptTool(toolName)) {
+      if (toolName && isAntigravityInteractivePromptTool(toolName, args)) {
         await recordWaiting();
         write(ANTIGRAVITY_DEFER);
         return;
       }
 
-      // Route tool calls through Scout's permission engine: non-escalating calls
-      // short-circuit quietly back to Antigravity, and true escalations either
-      // auto-allow under Scout policy or open an Allow/Deny card across Scout surfaces.
+      const allowCacheDir = deps.allowCacheDirectory;
+      const trackAllowCache = allowCacheDir !== undefined || !deps.post;
+
+      // Non-escalating calls skip the broker completely and defer immediately to Antigravity.
+      if (!needsEscalation) {
+        const normalizedTool = toolName.trim().toLowerCase();
+        if (
+          trackAllowCache
+          && (normalizedTool === "read_file" || normalizedTool === "view_file")
+        ) {
+          const fastPathEligible = deps.isFastPathEligible
+            ? deps.isFastPathEligible()
+            : isFastPathEligiblePolicy(loadContinuationPolicy());
+          if (fastPathEligible) {
+            const generationBefore = readHookAllowGeneration(allowCacheDir);
+            if (generationBefore !== null) {
+              recordHookAllowWindow({
+                cacheDir: allowCacheDir,
+                generationBefore,
+                ttlSeconds: HOOK_ALLOW_CACHE_DEFAULT_TTL_SECONDS,
+                requestedAtSeconds: Math.floor(nowFn() / 1_000),
+              });
+            }
+          }
+        }
+        await removeAntigravitySessionRecord(sessionId, { directory });
+        write(ANTIGRAVITY_DEFER);
+        return;
+      }
+
+      // For calls that would escalate in Antigravity, ask Scout only whether
+      // Scout's own policy explicitly auto-approves them. Never pre-empt
+      // Antigravity's permission prompt with a Scout card, wait loop, or denial.
       if (toolName && effectiveCwd && isAntigravityPolicyGatedTool(toolName)) {
-        const allowCacheDir = deps.allowCacheDirectory;
-        const generationBefore = allowCacheDir !== undefined || !deps.post
-          ? readHookAllowGeneration(allowCacheDir)
-          : null;
-        const requestedAtSeconds = Math.floor(nowFn() / 1_000);
+        const generationBefore = trackAllowCache ? readHookAllowGeneration(allowCacheDir) : null;
         const requestKey = typeof toolObj?.id === "string" && toolObj.id.trim() ? toolObj.id.trim() : undefined;
         let opened: Opened | null = null;
         try {
@@ -406,7 +456,7 @@ async function answerAntigravityHook(raw: string, deps: PermissionHookDeps): Pro
             toolInput: args,
             ...(transcriptPath ? { transcriptPath } : {}),
             ...(requestKey ? { requestKey } : {}),
-            escalate: needsEscalation,
+            escalate: true,
           }, OPEN_TIMEOUT_MS);
         } catch {
           opened = null;
@@ -418,75 +468,9 @@ async function answerAntigravityHook(raw: string, deps: PermissionHookDeps): Pro
           write(`${JSON.stringify({ decision: "allow" })}\n`);
           return;
         }
-
-        if (opened?.decision === "deny") {
-          if (generationBefore !== null) revokeHookAllowCache(allowCacheDir);
-          await removeAntigravitySessionRecord(sessionId, { directory });
-          write(`${JSON.stringify({ decision: "deny", reason: ruleDeniedMessage(opened) })}\n`);
-          return;
-        }
-
-        if (typeof opened?.requestId === "string" && opened.requestId) {
-          if (generationBefore !== null) revokeHookAllowCache(allowCacheDir);
-          const requestId = opened.requestId;
-          await recordWaiting();
-          const deadline = nowFn() + maxWaitMs;
-          let failed = 0;
-          while (nowFn() < deadline) {
-            let outcome: Outcome;
-            try {
-              const remaining = Math.max(100, deadline - nowFn());
-              outcome = await post<Outcome>(
-                scoutBrokerPaths.v1.permissionsNativeWait,
-                { requestId, waitMs: Math.min(WAIT_MS, remaining) },
-                WAIT_TIMEOUT_MS,
-              );
-              failed = 0;
-            } catch {
-              if (++failed >= MAX_FAILED_POLLS) break;
-              await new Promise((resolve) => setTimeout(resolve, 1_000));
-              continue;
-            }
-            if (outcome?.state === "decided") {
-              await removeAntigravitySessionRecord(sessionId, { directory });
-              if (outcome.decision === "allow") {
-                write(`${JSON.stringify({ decision: "allow" })}\n`);
-              } else {
-                write(`${JSON.stringify({ decision: "deny", reason: DENIED_MESSAGE })}\n`);
-              }
-              return;
-            }
-            if (outcome?.state !== "open") {
-              await removeAntigravitySessionRecord(sessionId, { directory });
-              write(ANTIGRAVITY_DEFER);
-              return;
-            }
-          }
-          // Timed out or broker disconnected: hand back to Antigravity's native UI.
-          write(ANTIGRAVITY_DEFER);
-          return;
-        }
-
-        if (
-          opened?.skipped === "no_escalation"
-          && typeof opened.allowCacheSeconds === "number"
-          && opened.allowCacheSeconds > 0
-          && generationBefore !== null
-        ) {
-          recordHookAllowWindow({
-            cacheDir: allowCacheDir,
-            generationBefore,
-            ttlSeconds: opened.allowCacheSeconds,
-            requestedAtSeconds,
-          });
-        }
       }
 
-      if (needsEscalation) {
-        await recordWaiting();
-      } else {
-        await removeAntigravitySessionRecord(sessionId, { directory });
-      }
+      await recordWaiting();
     }
   } catch {
     // Never block Antigravity when hook input or disk state fails.
