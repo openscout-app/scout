@@ -1,6 +1,11 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { registerSecretValue, resetSecretRegistryForTests } from "@openscout/agent-sessions/secret-redaction";
 
 import { normalizeHookPayload } from "./hook-normalizer.js";
+
+afterEach(() => {
+  resetSecretRegistryForTests();
+});
 
 function deterministicIds() {
   let seq = 0;
@@ -183,5 +188,88 @@ describe("hook-normalizer", () => {
     );
     expect(postPatch.events.map((e) => e.kind)).toEqual(["tool.end"]);
     expect(postPatch.candidatePaths).toEqual(["/workspace/service/docs/report.md"]);
+  });
+
+  test("redacts registered secrets and credential patterns in free-form tool output before truncation", () => {
+    const createEventId = deterministicIds();
+    const customSecret = "my-custom-registered-secret-value-99";
+    registerSecretValue(customSecret, "test");
+
+    const hubToken = "oshub_live_abcdef1234567890abcd";
+    const bridgeToken = "osbr_live_9876543210fedcba9876";
+    const turnCred = "st1.payloadSegment123456.signatureSegment123456";
+    const ghToken = "ghp_1234567890abcdefghij1234567890abcdef";
+    const bearer = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.parttwo.partthree";
+    const envSecret = "super_secret_env_value_42";
+
+    const rawOutput = [
+      `Hub: ${hubToken}`,
+      `Bridge: ${bridgeToken}`,
+      `Turn: ${turnCred}`,
+      `GitHub: ${ghToken}`,
+      `Header: Authorization: Bearer ${bearer}`,
+      `URL: https://deploy:s3cr3tpass@example.com/hook`,
+      `OPENSCOUT_API_KEY=${envSecret}`,
+      `Registered: ${customSecret}`,
+      "x".repeat(2_020),
+      // Secret placed across the 2048-char truncation boundary must still be scrubbed before clipping.
+      `sk-ant-boundarysecret1234567890abcdef`,
+    ].join("\n");
+
+    const res = normalizeHookPayload(
+      {
+        harness: "claude",
+        receivedAt: 1_700_000_020_000,
+        payload: {
+          session_id: "sess_redact_1",
+          cwd: "/workspace/demo-app",
+          hook_event_name: "PostToolUse",
+          tool_name: "Bash",
+          tool_use_id: "tu_redact",
+          tool_input: { command: `curl -H "Authorization: Bearer ${bearer}" https://api.example.com` },
+          tool_response: { stdout: rawOutput },
+        },
+      },
+      { createEventId },
+    );
+
+    const payload = res.events[0]?.payload as {
+      outputSummary?: string;
+      toolInput?: { command?: string };
+    };
+    const serialized = JSON.stringify(payload);
+    for (const secret of [
+      customSecret,
+      hubToken,
+      bridgeToken,
+      turnCred,
+      ghToken,
+      bearer,
+      "s3cr3tpass",
+      envSecret,
+      "boundarysecret1234567890abcdef",
+    ]) {
+      expect(serialized).not.toContain(secret);
+    }
+    expect(payload.outputSummary).toContain("[redacted]");
+
+    const preRes = normalizeHookPayload(
+      {
+        harness: "claude",
+        receivedAt: 1_700_000_021_000,
+        payload: {
+          session_id: "sess_redact_1",
+          cwd: "/workspace/demo-app",
+          hook_event_name: "PreToolUse",
+          tool_name: "Bash",
+          tool_use_id: "tu_redact_pre",
+          tool_input: { command: `curl -H "Authorization: Bearer ${bearer}" https://api.example.com` },
+        },
+      },
+      { createEventId },
+    );
+    const prePayload = preRes.events[0]?.payload as { toolInput?: { command?: string } };
+    expect(prePayload.toolInput?.command).toContain("Bearer [REDACTED:bearer-token]");
+    expect(prePayload.toolInput?.command).not.toContain(bearer);
   });
 });
