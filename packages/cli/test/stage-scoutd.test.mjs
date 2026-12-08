@@ -29,3 +29,20 @@ for (const scenario of ["failure", "success", "throw"]) {
     } finally { rmSync(directory, { recursive: true, force: true }); }
   });
 }
+
+for (const allowDowngrade of [false, true]) {
+  test(`scoutd staging guards a team signature: allowDowngrade=${allowDowngrade}`, () => {
+    const directory = mkdtempSync(join(tmpdir(), "scoutd-stage-test-"));
+    const sourceBinary = join(directory, "release-scoutd");
+    const packagedBinary = join(directory, "scoutd");
+    writeFileSync(sourceBinary, "ad-hoc binary");
+    writeFileSync(packagedBinary, "team binary");
+    try {
+      assert.equal(stageScoutd({ sourceBinary, packagedBinary, requireSignature: false, allowDowngrade,
+        sign: () => true,
+        isTeamSigned: binary => readFileSync(binary, "utf8") === "team binary",
+      }), allowDowngrade);
+      assert.equal(readFileSync(packagedBinary, "utf8"), allowDowngrade ? "ad-hoc binary" : "team binary");
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+  });
+}

@@ -319,6 +319,10 @@ function buildAndPackageScoutd() {
     sourceBinary: scoutdReleaseBinary,
     packagedBinary: scoutdPackagedBinary,
     requireSignature: signatureRequired,
+    allowDowngrade:
+      (process.env.OPENSCOUT_SCOUTD_SIGN_IDENTITY || process.env.OPENSCOUT_SIGN_IDENTITY) === "-" ||
+      process.env.OPENSCOUT_SKIP_SCOUTD_SIGN === "1" ||
+      process.env.SKIP_SIGN === "1",
     sign: (stagedBinary) => {
       const result = spawnSync("bash", [scoutdSignScript, scoutdReleaseBinary, stagedBinary], {
         cwd: repoRoot, stdio: "inherit",
