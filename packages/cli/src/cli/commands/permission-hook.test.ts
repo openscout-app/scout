@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
@@ -10,6 +10,8 @@ const hook = JSON.stringify({
   hook_event_name: "PermissionRequest", session_id: "0f10496b", cwd: "/tmp/project", permission_mode: "default",
   tool_name: "Bash", tool_input: { command: "rm -rf dist", description: "Remove the build output" },
 });
+
+const EMPTY_AGY_RULES = { allow: [], ask: [], deny: [] };
 
 function runtime(replies: Array<unknown | Error>) {
   const posts: Array<{ path: string; body: unknown }> = [];
@@ -138,7 +140,7 @@ describe("scout permission-hook antigravity", () => {
         cwd: "/tmp/workspace",
         workspacePaths: ["/tmp/workspace"],
         toolCall: { id: "t1", name: "run_command", args: { CommandLine: "bun test", BypassSandbox: false } },
-      }), { recordsDirectory, now: () => now, post: offlinePost, write: (t) => out.push(t) });
+      }), { recordsDirectory, now: () => now, post: offlinePost, write: (t) => out.push(t), antigravityPermissionRules: EMPTY_AGY_RULES });
       expect(await readAntigravitySessionRecords({ directory: recordsDirectory, now })).toEqual([]);
       expect(out).toEqual(['{"decision":"ask"}\n']);
 
@@ -148,7 +150,7 @@ describe("scout permission-hook antigravity", () => {
         cwd: "/tmp/workspace",
         workspacePaths: ["/tmp/workspace"],
         toolCall: { id: "t2", name: "run_command", args: { CommandLine: "gh pr create", BypassSandbox: true, toolSummary: "Create PR" } },
-      }), { recordsDirectory, now: () => now, post: offlinePost, write: (t) => out.push(t) });
+      }), { recordsDirectory, now: () => now, post: offlinePost, write: (t) => out.push(t), antigravityPermissionRules: EMPTY_AGY_RULES });
       const waiting = await readAntigravitySessionRecords({ directory: recordsDirectory, now });
       expect(waiting).toHaveLength(1);
       expect(waiting[0]).toMatchObject({
@@ -233,7 +235,7 @@ describe("scout permission-hook antigravity", () => {
         cwd: "/tmp/workspace",
         workspacePaths: ["/tmp/workspace"],
         toolCall: { id: "t2", name: "run_command", args: { CommandLine: "git push origin main", BypassSandbox: true } },
-      }), { ...allowRun.deps, recordsDirectory, now: () => now });
+      }), { ...allowRun.deps, recordsDirectory, now: () => now, antigravityPermissionRules: EMPTY_AGY_RULES });
       expect(allowRun.posts[0]).toMatchObject({ path: "/v1/permissions/native", body: { harness: "antigravity", escalate: true } });
       expect(allowRun.out.map((l) => JSON.parse(l))).toEqual([{ decision: "allow" }]);
       expect(await readAntigravitySessionRecords({ directory: recordsDirectory, now })).toEqual([]);
@@ -246,7 +248,7 @@ describe("scout permission-hook antigravity", () => {
         cwd: "/tmp/workspace",
         workspacePaths: ["/tmp/workspace"],
         toolCall: { id: "t3", name: "run_command", args: { CommandLine: "rm -rf /tmp/foo", BypassSandbox: true } },
-      }), { ...denyRun.deps, recordsDirectory, now: () => now });
+      }), { ...denyRun.deps, recordsDirectory, now: () => now, antigravityPermissionRules: EMPTY_AGY_RULES });
       expect(denyRun.out.map((l) => JSON.parse(l))).toEqual([{ decision: "deny", reason: "The operator denied this from Scout." }]);
     } finally {
       rmSync(recordsDirectory, { recursive: true, force: true });
@@ -280,9 +282,117 @@ describe("scout permission-hook antigravity", () => {
         cwd: "/tmp/workspace",
         workspacePaths: ["/tmp/workspace"],
         toolCall: { id: "w1", name: "write_file", args: { Path: outside } },
-      }), { ...write.deps, recordsDirectory, now: () => now });
+      }), { ...write.deps, recordsDirectory, now: () => now, antigravityPermissionRules: EMPTY_AGY_RULES });
       expect(write.posts[0]).toMatchObject({ body: { toolName: "write_file", escalate: true, requestKey: "w1" } });
     } finally {
+      rmSync(recordsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  test("respects Antigravity permissions.allow from settings.json so allowed BypassSandbox commands and writes do not escalate", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-agy-settings-"));
+    const recordsDirectory = mkdtempSync(join(tmpdir(), "scout-agy-settings-rec-"));
+    const settingsPath = join(dir, "settings.json");
+    const sessionId = "4b213f37-7348-47d7-bf30-7263a39ffbbf";
+    const now = 1_800_000_000_000;
+    try {
+      writeFileSync(settingsPath, JSON.stringify({
+        permissions: {
+          allow: [
+            "command(git push)",
+            "command(scout)",
+            "write_file(/tmp/outside-allowed)",
+          ],
+          deny: [
+            "command(git push --force)",
+          ],
+        },
+      }));
+
+      // 1. BypassSandbox command matching permissions.allow does NOT escalate and defers cleanly.
+      for (const cmd of ["git push origin feat", "scout ask --project /tmp/workspace --harness codex"]) {
+        const r = runtime([{ skipped: "no_escalation" }]);
+        await handleAntigravityPermissionHook(JSON.stringify({
+          hookEventName: "PreToolUse",
+          conversationId: sessionId,
+          cwd: "/tmp/workspace",
+          workspacePaths: ["/tmp/workspace"],
+          toolCall: { id: `allow-${cmd}`, name: "run_command", args: { CommandLine: cmd, BypassSandbox: true } },
+        }), { ...r.deps, recordsDirectory, now: () => now, antigravitySettingsPaths: [settingsPath] });
+        expect(r.posts[0]).toMatchObject({ body: { toolName: "run_command", escalate: false } });
+        expect(r.out).toEqual(['{"decision":"ask"}\n']);
+        expect(await readAntigravitySessionRecords({ directory: recordsDirectory, now })).toEqual([]);
+      }
+
+      // 2. Unmatched, denied, or shell-chained commands with BypassSandbox STILL escalate.
+      for (const cmd of [
+        "gh pr create --title test",
+        "git push --force origin feat",
+        "git push origin feat && rm -rf /tmp/x",
+        "scout status; rm -rf /tmp/x",
+        "scout status | sh",
+        "scout status $(whoami)",
+      ]) {
+        const r = runtime([{ requestId: "perm-esc" }, { state: "decided", decision: "allow" }]);
+        await handleAntigravityPermissionHook(JSON.stringify({
+          hookEventName: "PreToolUse",
+          conversationId: sessionId,
+          cwd: "/tmp/workspace",
+          workspacePaths: ["/tmp/workspace"],
+          toolCall: { id: `esc-${cmd}`, name: "run_command", args: { CommandLine: cmd, BypassSandbox: true } },
+        }), { ...r.deps, recordsDirectory, now: () => now, antigravitySettingsPaths: [settingsPath] });
+        expect(r.posts[0], cmd).toMatchObject({ body: { toolName: "run_command", escalate: true } });
+      }
+
+      // 3. Out-of-workspace write covered by write_file(...) does NOT escalate, unless RequestFeedback is set.
+      const allowedWrite = runtime([{ skipped: "no_escalation" }]);
+      await handleAntigravityPermissionHook(JSON.stringify({
+        hookEventName: "PreToolUse",
+        conversationId: sessionId,
+        cwd: "/tmp/workspace",
+        workspacePaths: ["/tmp/workspace"],
+        toolCall: { id: "w-allow", name: "write_file", args: { Path: "/tmp/outside-allowed/notes.md" } },
+      }), { ...allowedWrite.deps, recordsDirectory, now: () => now, antigravitySettingsPaths: [settingsPath] });
+      expect(allowedWrite.posts[0]).toMatchObject({ body: { toolName: "write_file", escalate: false } });
+
+      const feedbackWrite = runtime([{ requestId: "perm-fb" }, { state: "decided", decision: "allow" }]);
+      await handleAntigravityPermissionHook(JSON.stringify({
+        hookEventName: "PreToolUse",
+        conversationId: sessionId,
+        cwd: "/tmp/workspace",
+        workspacePaths: ["/tmp/workspace"],
+        toolCall: { id: "w-fb", name: "write_file", args: { Path: "/tmp/outside-allowed/plan.md", ArtifactMetadata: { RequestFeedback: true } } },
+      }), { ...feedbackWrite.deps, recordsDirectory, now: () => now, antigravitySettingsPaths: [settingsPath] });
+      expect(feedbackWrite.posts[0]).toMatchObject({ body: { toolName: "write_file", escalate: true } });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(recordsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  test("degrades gracefully when Antigravity settings.json is missing or malformed", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-agy-bad-settings-"));
+    const recordsDirectory = mkdtempSync(join(tmpdir(), "scout-agy-bad-rec-"));
+    const malformedPath = join(dir, "bad.json");
+    const missingPath = join(dir, "missing.json");
+    const sessionId = "4b213f37-7348-47d7-bf30-7263a39ffbbf";
+    const now = 1_800_000_000_000;
+    try {
+      writeFileSync(malformedPath, "{ invalid json");
+      for (const settingsPath of [missingPath, malformedPath]) {
+        const r = runtime([{ requestId: "perm-fallback" }, { state: "decided", decision: "allow" }]);
+        await handleAntigravityPermissionHook(JSON.stringify({
+          hookEventName: "PreToolUse",
+          conversationId: sessionId,
+          cwd: "/tmp/workspace",
+          workspacePaths: ["/tmp/workspace"],
+          toolCall: { id: "t-bad", name: "run_command", args: { CommandLine: "git push origin main", BypassSandbox: true } },
+        }), { ...r.deps, recordsDirectory, now: () => now, antigravitySettingsPaths: [settingsPath] });
+        expect(r.posts[0]).toMatchObject({ body: { toolName: "run_command", escalate: true } });
+        expect(r.out.map((line) => JSON.parse(line))).toEqual([{ decision: "allow" }]);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
       rmSync(recordsDirectory, { recursive: true, force: true });
     }
   });
