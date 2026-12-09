@@ -734,6 +734,13 @@ export class OciSandboxProvider implements SandboxProvider {
           `OPENSCOUT_EGRESS_ALLOW=${(spec.config.egress ?? []).join(",")}`,
         ];
         if (validatedBridgeSocket) {
+          if (
+            process.platform === "linux"
+            && typeof process.getuid === "function"
+            && typeof process.getgid === "function"
+          ) {
+            sidecarCreateArgs.push("--user", `${process.getuid()}:${process.getgid()}`);
+          }
           sidecarCreateArgs.push(
             "--mount",
             `type=bind,source=${validatedBridgeSocket},target=/run/scout-sidecar/bridge.sock`,

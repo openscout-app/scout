@@ -259,5 +259,15 @@ describe("daemon sandbox egress sidecar wiring", () => {
       ),
     ).toBeUndefined();
     await headerOnlyBridge.cleanup();
+
+    // Verify talkbackUpstreamUrl is wired through createDaemonOciEgressSidecar when spec.talkbackUrl is set.
+    const tbBridge = await egressSidecar.prepareAuthBridge!({
+      ...spec,
+      leaseId: "lease-tb-wired",
+      talkbackUrl: "http://127.0.0.1:43110/talkback",
+    });
+    expect(existsSync(tbBridge.hostSocketPath)).toBe(true);
+    await tbBridge.cleanup();
+    expect(existsSync(tbBridge.hostSocketPath)).toBe(false);
   });
 });

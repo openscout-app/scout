@@ -279,6 +279,7 @@ export function createDaemonOciEgressSidecar(
           leaseId: spec.leaseId,
           egressAllow: spec.config.egress ?? [],
           proxiedRoutes: spec.config.proxiedRoutes ?? [],
+          ...(spec.talkbackUrl ? { talkbackUpstreamUrl: spec.talkbackUrl } : {}),
           bindSocketPath: hostSocketPath,
           resolveHostSecret: (envVar) => resolveDaemonProxiedHostSecret(envVar, env, hostedWag),
           mintWorkloadGrant,

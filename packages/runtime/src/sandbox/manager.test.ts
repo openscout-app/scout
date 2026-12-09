@@ -1636,7 +1636,7 @@ describe("SandboxManager", () => {
       const appleReport = await appleManager.reclaim({ dryRun: false });
       expect(appleCmds.some((args) => args[0] === "list")).toBe(true);
       expect(appleCmds.some((args) => args[0] === "stop" && args.includes("apple-ctr-expired"))).toBe(true);
-      expect(appleCmds.some((args) => args[0] === "rm" && args.includes("apple-ctr-expired"))).toBe(true);
+      expect(appleCmds.some((args) => args[0] === "delete" && args.includes("--force") && args.includes("apple-ctr-expired"))).toBe(true);
       expect(appleReport.candidates.map((c) => `${c.action}:${c.leaseId}`).sort()).toEqual([
         "destroy_clean:lease-apple-expired",
         "mark_lost:lease-apple-missing",
