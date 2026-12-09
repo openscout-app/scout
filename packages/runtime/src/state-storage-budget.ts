@@ -1,10 +1,11 @@
-import { createReadStream, createWriteStream, type Dirent } from "node:fs";
-import { lstat, readdir, readFile, rename, rm, rmdir, unlink, utimes } from "node:fs/promises";
+import { createReadStream, createWriteStream, existsSync, type Dirent } from "node:fs";
+import { lstat, readdir, readFile, rename, rm, rmdir, statfs, unlink, utimes } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { createGzip } from "node:zlib";
 
 import { ControlPlaneHistoryStore, type HistoricalPartitionPruneReport } from "./control-plane-history-store.js";
+import { openControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
 
 const MIB = 1024 * 1024;
 const HOUR_MS = 60 * 60 * 1_000;
@@ -1070,5 +1071,224 @@ export class StateStorageBudgetController {
       },
     };
     return report;
+  }
+}
+
+export type ControlPlaneCompactReport = {
+  ranAt: number;
+  dryRun: boolean;
+  dbPath: string;
+  exists: boolean;
+  beforeBytes: number;
+  afterBytes: number;
+  reclaimedBytes: number;
+  autoVacuumBefore: number;
+  autoVacuumAfter: number;
+  freelistBytesBefore: number;
+  freelistBytesAfter: number;
+  legacyEventsCount: number;
+  deletedLegacyEvents: number;
+  migratedBriefingsConfirmed: boolean;
+  migratedBriefingsCount: number;
+  deletedMigratedBriefings: number;
+  vacuumNeeded: boolean;
+  vacuumed: boolean;
+  freeDiskBytes: number;
+  requiredFreeDiskBytes: number;
+  blockedReason: string | null;
+};
+
+function hasSqliteTable(db: ReturnType<typeof openControlPlaneSqliteDatabase>, tableName: string): boolean {
+  const row = db
+    .query<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1")
+    .get(tableName);
+  return Boolean(row?.name);
+}
+
+function isWebStateBriefingsImportComplete(webStateDbPath: string): boolean {
+  if (!existsSync(webStateDbPath)) return false;
+  let webDb: ReturnType<typeof openControlPlaneSqliteDatabase> | null = null;
+  try {
+    webDb = openControlPlaneSqliteDatabase(webStateDbPath, { readonly: true, create: false });
+    if (!hasSqliteTable(webDb, "web_state_meta")) return false;
+    const row = webDb
+      .query<{ value: string }>("SELECT value FROM web_state_meta WHERE key = 'control-plane-import-v1' LIMIT 1")
+      .get();
+    return Boolean(row);
+  } catch {
+    return false;
+  } finally {
+    webDb?.close?.();
+  }
+}
+
+/**
+ * Safely inspect or compact `control-plane.sqlite`:
+ * - Clears legacy zero-reader entity-echo rows from `events` (keeping
+ *   event-only `mesh.bridge.lifecycle` records).
+ * - Clears orphaned `briefings` rows ONLY when `web-state.sqlite` proves
+ *   `control-plane-import-v1` already migrated them.
+ * - Upgrades `PRAGMA auto_vacuum` from `0 (NONE)` to `2 (INCREMENTAL)` via a
+ *   disk-checked `VACUUM` (requiring free disk >= 2x database size) so ongoing
+ *   broker `reclaimFreelistIfOpen()` calls return freed pages to the OS.
+ */
+export async function compactControlPlaneSqlite(options: {
+  dbPath: string;
+  webStateDbPath?: string;
+  dryRun?: boolean;
+  dropLegacyEvents?: boolean;
+  dropMigratedBriefings?: boolean;
+  freeDiskBytes?: number;
+  now?: number;
+}): Promise<ControlPlaneCompactReport> {
+  const ranAt = options.now ?? Date.now();
+  const dryRun = options.dryRun === true;
+  const dropLegacyEvents = options.dropLegacyEvents !== false;
+  const dropMigratedBriefings = options.dropMigratedBriefings !== false;
+  const dbPath = options.dbPath;
+  const webStateDbPath = options.webStateDbPath ?? join(dirname(dbPath), "web-state.sqlite");
+
+  if (!existsSync(dbPath)) {
+    return {
+      ranAt,
+      dryRun,
+      dbPath,
+      exists: false,
+      beforeBytes: 0,
+      afterBytes: 0,
+      reclaimedBytes: 0,
+      autoVacuumBefore: 0,
+      autoVacuumAfter: 0,
+      freelistBytesBefore: 0,
+      freelistBytesAfter: 0,
+      legacyEventsCount: 0,
+      deletedLegacyEvents: 0,
+      migratedBriefingsConfirmed: false,
+      migratedBriefingsCount: 0,
+      deletedMigratedBriefings: 0,
+      vacuumNeeded: false,
+      vacuumed: false,
+      freeDiskBytes: 0,
+      requiredFreeDiskBytes: 0,
+      blockedReason: null,
+    };
+  }
+
+  const beforeDbBytes = await safeFileBytes(dbPath);
+  const beforeWalBytes = await safeFileBytes(`${dbPath}-wal`);
+  const beforeBytes = beforeDbBytes + beforeWalBytes;
+
+  let freeDiskBytes = options.freeDiskBytes;
+  if (freeDiskBytes === undefined) {
+    const fsStats = await statfs(dirname(dbPath));
+    freeDiskBytes = fsStats.bavail * fsStats.bsize;
+  }
+  const requiredFreeDiskBytes = beforeBytes * 2;
+  const migratedBriefingsConfirmed = isWebStateBriefingsImportComplete(webStateDbPath);
+
+  const db = openControlPlaneSqliteDatabase(dbPath, dryRun ? { readonly: true, create: false } : { create: false });
+  try {
+    const pragmaNumber = (name: string): number => {
+      const row = db.query<Record<string, unknown>>(`PRAGMA ${name}`).get();
+      const first = row ? Object.values(row)[0] : 0;
+      return Number(first ?? 0);
+    };
+
+    const autoVacuumBefore = pragmaNumber("auto_vacuum");
+    const pageSize = pragmaNumber("page_size") || 4096;
+    const freelistBefore = pragmaNumber("freelist_count");
+    const freelistBytesBefore = freelistBefore * pageSize;
+
+    const legacyEventsCount = hasSqliteTable(db, "events")
+      ? Number(db.query<{ n: number }>("SELECT COUNT(*) AS n FROM events WHERE kind != 'mesh.bridge.lifecycle'").get()?.n ?? 0)
+      : 0;
+    const migratedBriefingsCount = migratedBriefingsConfirmed && hasSqliteTable(db, "briefings")
+      ? Number(db.query<{ n: number }>("SELECT COUNT(*) AS n FROM briefings").get()?.n ?? 0)
+      : 0;
+
+    const vacuumNeeded = autoVacuumBefore !== 2
+      || freelistBytesBefore > 0
+      || (dropLegacyEvents && legacyEventsCount > 0)
+      || (dropMigratedBriefings && migratedBriefingsCount > 0);
+
+    const blockedReason = vacuumNeeded && freeDiskBytes < requiredFreeDiskBytes
+      ? `VACUUM needs at least ${formatStorageBytes(requiredFreeDiskBytes)} free disk (only ${formatStorageBytes(freeDiskBytes)} available)`
+      : null;
+
+    if (dryRun || !vacuumNeeded || blockedReason) {
+      return {
+        ranAt,
+        dryRun,
+        dbPath,
+        exists: true,
+        beforeBytes,
+        afterBytes: beforeBytes,
+        reclaimedBytes: 0,
+        autoVacuumBefore,
+        autoVacuumAfter: autoVacuumBefore,
+        freelistBytesBefore,
+        freelistBytesAfter: freelistBytesBefore,
+        legacyEventsCount,
+        deletedLegacyEvents: 0,
+        migratedBriefingsConfirmed,
+        migratedBriefingsCount,
+        deletedMigratedBriefings: 0,
+        vacuumNeeded,
+        vacuumed: false,
+        freeDiskBytes,
+        requiredFreeDiskBytes,
+        blockedReason,
+      };
+    }
+
+    let deletedLegacyEvents = 0;
+    if (dropLegacyEvents && legacyEventsCount > 0) {
+      const res = db.query("DELETE FROM events WHERE kind != 'mesh.bridge.lifecycle'").run();
+      deletedLegacyEvents = Number((res as { changes?: number } | undefined)?.changes ?? legacyEventsCount);
+    }
+
+    let deletedMigratedBriefings = 0;
+    if (dropMigratedBriefings && migratedBriefingsConfirmed && migratedBriefingsCount > 0) {
+      const res = db.query("DELETE FROM briefings").run();
+      deletedMigratedBriefings = Number((res as { changes?: number } | undefined)?.changes ?? migratedBriefingsCount);
+    }
+
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    db.exec("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;");
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+
+    const autoVacuumAfter = pragmaNumber("auto_vacuum");
+    const freelistAfter = pragmaNumber("freelist_count");
+    const freelistBytesAfter = freelistAfter * pageSize;
+
+    const afterDbBytes = await safeFileBytes(dbPath);
+    const afterWalBytes = await safeFileBytes(`${dbPath}-wal`);
+    const afterBytes = afterDbBytes + afterWalBytes;
+
+    return {
+      ranAt,
+      dryRun: false,
+      dbPath,
+      exists: true,
+      beforeBytes,
+      afterBytes,
+      reclaimedBytes: Math.max(0, beforeBytes - afterBytes),
+      autoVacuumBefore,
+      autoVacuumAfter,
+      freelistBytesBefore,
+      freelistBytesAfter,
+      legacyEventsCount,
+      deletedLegacyEvents,
+      migratedBriefingsConfirmed,
+      migratedBriefingsCount,
+      deletedMigratedBriefings,
+      vacuumNeeded,
+      vacuumed: true,
+      freeDiskBytes,
+      requiredFreeDiskBytes,
+      blockedReason: null,
+    };
+  } finally {
+    db.close?.();
   }
 }

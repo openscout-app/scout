@@ -6,23 +6,30 @@ import {
   resolveOpenScoutInstanceName,
 } from "@openscout/runtime/config";
 import {
+  compactControlPlaneSqlite,
   formatStorageBytes,
   measureStateStorageBudget,
   pruneStateStorageBudget,
   resolveStateStorageBudgetConfig,
+  type ControlPlaneCompactReport,
   type StateStorageBudgetStatus,
   type StateStoragePruneReport,
 } from "@openscout/runtime/storage";
 
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { assertHomeMigrationWritersStopped } from "./home.ts";
+
+export type RunStorageCommandDeps = {
+  assertWritersStopped?: () => Promise<void> | void;
+};
 
 const HELP_FLAGS = new Set(["help", "--help", "-h"]);
 
 const USAGE = [
-  "Usage: scout storage [status|prune] [--dry-run] [--json]",
+  "Usage: scout storage [status|prune|compact] [--dry-run] [--json]",
   "",
-  "Inspect or pull back Scout's bounded operational state footprint",
+  "Inspect, pull back, or compact Scout's bounded operational state footprint",
   "(control-plane live files, history partitions, background harness runtimes,",
   "dead dev instances, and rotated logs). User files such as grabs and videos",
   "are never modified by state storage enforcement.",
@@ -30,9 +37,10 @@ const USAGE = [
   "Subcommands:",
   "  status            Show current state footprint vs. configured caps (default)",
   "  prune             Pull back over-budget cold/ephemeral state buckets",
+  "  compact           Upgrade control-plane.sqlite to auto_vacuum=INCREMENTAL and VACUUM",
   "",
   "Flags:",
-  "  --dry-run         Preview what prune would reclaim without deleting files",
+  "  --dry-run         Preview prune or compact without modifying files",
   "  --json            Print structured JSON output",
   "",
   "Environment overrides (MiB):",
@@ -123,16 +131,62 @@ function resolveStoragePathsForEnv(env: NodeJS.ProcessEnv) {
   };
 }
 
+function renderCompactLines(report: ControlPlaneCompactReport): string[] {
+  const lines: string[] = [];
+  if (!report.exists) {
+    lines.push(`No control-plane database found at ${report.dbPath}.`);
+    return lines;
+  }
+  const avLabel = (mode: number) => mode === 2 ? "2 (INCREMENTAL)" : mode === 1 ? "1 (FULL)" : "0 (NONE)";
+  if (report.dryRun) {
+    lines.push(`Control-plane SQLite compact preview (${report.dbPath}):`);
+    lines.push(`  Current size:       ${formatStorageBytes(report.beforeBytes)}`);
+    lines.push(`  auto_vacuum mode:   ${avLabel(report.autoVacuumBefore)}${report.autoVacuumBefore !== 2 ? " -> would upgrade to 2 (INCREMENTAL)" : ""}`);
+    lines.push(`  Dead freelist:      ${formatStorageBytes(report.freelistBytesBefore)}`);
+    lines.push(`  Legacy events rows: ${report.legacyEventsCount}`);
+    lines.push(`  Migrated briefings: ${report.migratedBriefingsConfirmed ? `${report.migratedBriefingsCount} (confirmed in web-state.sqlite)` : "not confirmed (kept)"}`);
+    lines.push(`  Free disk check:    ${formatStorageBytes(report.freeDiskBytes)} available / ${formatStorageBytes(report.requiredFreeDiskBytes)} required`);
+    if (report.blockedReason) {
+      lines.push(`  Blocked:            ${report.blockedReason}`);
+    } else if (!report.vacuumNeeded) {
+      lines.push("  Status:             Already compact and on auto_vacuum=INCREMENTAL.");
+    } else {
+      lines.push("  Next:               Stop the Scout broker, then run `scout storage compact`.");
+    }
+    return lines;
+  }
+
+  if (report.blockedReason) {
+    lines.push(`Compact skipped: ${report.blockedReason}`);
+    return lines;
+  }
+  if (!report.vacuumed) {
+    lines.push(`Control-plane SQLite is already compact (${formatStorageBytes(report.beforeBytes)}, auto_vacuum=${avLabel(report.autoVacuumBefore)}).`);
+    return lines;
+  }
+  lines.push(
+    `Compacted control-plane.sqlite: ${formatStorageBytes(report.beforeBytes)} -> ${formatStorageBytes(report.afterBytes)} `
+    + `(-${formatStorageBytes(report.reclaimedBytes)}, auto_vacuum ${avLabel(report.autoVacuumBefore)} -> ${avLabel(report.autoVacuumAfter)}).`,
+  );
+  if (report.deletedLegacyEvents > 0 || report.deletedMigratedBriefings > 0) {
+    lines.push(
+      `  Cleared ${report.deletedLegacyEvents} legacy event row(s) and ${report.deletedMigratedBriefings} migrated briefing row(s).`,
+    );
+  }
+  return lines;
+}
+
 export async function runStorageCommand(
   context: ScoutCommandContext,
   args: string[],
+  deps: RunStorageCommandDeps = {},
 ): Promise<void> {
   if (args.some((arg) => HELP_FLAGS.has(arg))) {
     context.output.writeText(USAGE);
     return;
   }
 
-  let subcommand: "status" | "prune" = "status";
+  let subcommand: "status" | "prune" | "compact" = "status";
   let dryRun = false;
   let explicitSubcommand = false;
 
@@ -146,7 +200,7 @@ export async function runStorageCommand(
       subcommand = "prune";
       continue;
     }
-    if (!explicitSubcommand && (arg === "status" || arg === "prune")) {
+    if (!explicitSubcommand && (arg === "status" || arg === "prune" || arg === "compact")) {
       subcommand = arg;
       explicitSubcommand = true;
       continue;
@@ -155,7 +209,7 @@ export async function runStorageCommand(
   }
 
   if (subcommand === "status" && dryRun) {
-    throw new ScoutCliError("`--dry-run` is only supported with `scout storage prune`.");
+    throw new ScoutCliError("`--dry-run` is only supported with `scout storage prune` or `scout storage compact`.");
   }
 
   const config = resolveStateStorageBudgetConfig(context.env);
@@ -164,6 +218,23 @@ export async function runStorageCommand(
   if (subcommand === "status") {
     const status = await measureStateStorageBudget(paths, { config });
     context.output.writeValue(status, (value) => renderStatusLines(value).join("\n"));
+    return;
+  }
+
+  if (subcommand === "compact") {
+    if (!dryRun) {
+      if (deps.assertWritersStopped) {
+        await deps.assertWritersStopped();
+      } else {
+        await assertHomeMigrationWritersStopped(context);
+      }
+    }
+    const report = await compactControlPlaneSqlite({
+      dbPath: join(paths.controlHome, "control-plane.sqlite"),
+      webStateDbPath: join(paths.controlHome, "web-state.sqlite"),
+      dryRun,
+    });
+    context.output.writeValue(report, (value) => renderCompactLines(value).join("\n"));
     return;
   }
 

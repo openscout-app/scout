@@ -16,10 +16,12 @@ import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 
 import { ControlPlaneHistoryReader, ControlPlaneHistoryStore } from "./control-plane-history-store.js";
+import { openControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
 import {
   DEFAULT_STATE_STORAGE_BUDGET_MB,
   REGISTERED_RUNTIME_SQLITE_STORES,
   StateStorageBudgetController,
+  compactControlPlaneSqlite,
   describeStateStorageBudgetHealth,
   measureStateStorageBudget,
   pruneStateStorageBudget,
@@ -380,5 +382,75 @@ describe("runtime SQLite store registration guardrail", () => {
 
     walk(srcRoot);
     expect(unregistered).toEqual([]);
+  });
+});
+
+describe("compactControlPlaneSqlite", () => {
+  test("upgrades auto_vacuum=0 to INCREMENTAL, drops legacy events while keeping mesh.bridge.lifecycle, respects briefings migration gate, and enforces 2x free disk safety", async () => {
+    const dir = makeTempDir("scout-cp-compact-");
+    const dbPath = join(dir, "control-plane.sqlite");
+    const webStateDbPath = join(dir, "web-state.sqlite");
+
+    // Create a legacy auto_vacuum=0 database with events, briefings, and dead freelist pages.
+    const db = openControlPlaneSqliteDatabase(dbPath, { create: true });
+    try {
+      db.exec(`
+        PRAGMA auto_vacuum = NONE;
+        CREATE TABLE events (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload_json TEXT NOT NULL);
+        CREATE TABLE briefings (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+        CREATE TABLE junk (id INTEGER PRIMARY KEY, blob TEXT NOT NULL);
+      `);
+      for (let i = 0; i < 40; i++) {
+        db.query("INSERT INTO events (id, kind, payload_json) VALUES (?1, ?2, ?3)").run(`ev-${i}`, "flight.updated", "x".repeat(4000));
+        db.query("INSERT INTO junk (blob) VALUES (?1)").run("y".repeat(4000));
+      }
+      db.query("INSERT INTO events (id, kind, payload_json) VALUES ('ev-bridge', 'mesh.bridge.lifecycle', '{}')").run();
+      db.query("INSERT INTO briefings (id, body) VALUES ('b-1', ?1)").run("z".repeat(8000));
+      db.exec("DELETE FROM junk;");
+    } finally {
+      db.close?.();
+    }
+
+    // Without web-state.sqlite import marker, briefings are NOT confirmed and must be kept.
+    const dryWithoutWeb = await compactControlPlaneSqlite({ dbPath, webStateDbPath, dryRun: true, freeDiskBytes: 100 * 1024 * 1024 });
+    expect(dryWithoutWeb.autoVacuumBefore).toBe(0);
+    expect(dryWithoutWeb.legacyEventsCount).toBe(40);
+    expect(dryWithoutWeb.migratedBriefingsConfirmed).toBe(false);
+    expect(dryWithoutWeb.migratedBriefingsCount).toBe(0);
+    expect(dryWithoutWeb.freelistBytesBefore).toBeGreaterThan(0);
+
+    // Insufficient free disk (< 2x DB size) blocks compaction cleanly without modifying the DB.
+    const blocked = await compactControlPlaneSqlite({ dbPath, webStateDbPath, dryRun: false, freeDiskBytes: 1024 });
+    expect(blocked.vacuumed).toBe(false);
+    expect(blocked.blockedReason).toContain("VACUUM needs at least");
+
+    // Now create web-state.sqlite with control-plane-import-v1 proof.
+    const webDb = openControlPlaneSqliteDatabase(webStateDbPath, { create: true });
+    try {
+      webDb.exec("CREATE TABLE web_state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);");
+      webDb.query("INSERT INTO web_state_meta (key, value) VALUES ('control-plane-import-v1', '1')").run();
+    } finally {
+      webDb.close?.();
+    }
+
+    const compacted = await compactControlPlaneSqlite({ dbPath, webStateDbPath, dryRun: false, freeDiskBytes: 100 * 1024 * 1024 });
+    expect(compacted.vacuumed).toBe(true);
+    expect(compacted.autoVacuumBefore).toBe(0);
+    expect(compacted.autoVacuumAfter).toBe(2);
+    expect(compacted.deletedLegacyEvents).toBe(40);
+    expect(compacted.deletedMigratedBriefings).toBe(1);
+    expect(compacted.afterBytes).toBeLessThan(compacted.beforeBytes);
+    expect(compacted.freelistBytesAfter).toBe(0);
+
+    // Verify mesh.bridge.lifecycle event survived intact while legacy entity events and migrated briefings were cleared.
+    const check = openControlPlaneSqliteDatabase(dbPath, { readonly: true, create: false });
+    try {
+      const remainingEvents = check.query<{ id: string; kind: string }>("SELECT id, kind FROM events").all();
+      expect(remainingEvents).toEqual([{ id: "ev-bridge", kind: "mesh.bridge.lifecycle" }]);
+      const remainingBriefings = check.query<{ n: number }>("SELECT COUNT(*) AS n FROM briefings").get();
+      expect(remainingBriefings?.n).toBe(0);
+    } finally {
+      check.close?.();
+    }
   });
 });

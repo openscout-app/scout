@@ -83,7 +83,7 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
   "role": node("--actor= --agent= --all --allow-multiple --by= --checkpoint= --intent= --kind= --limit= --mission= --note= --project= --role= --standing --status=", { "catalog": node(), "list": node(), "assign": node(), "revoke": node(), "log": node(), "log-append": node() }),
   "env": node("--context-root="),
   "home": node("--dry-run", { "status": node(), "migrate": node("--dry-run") }),
-  "storage": node("--dry-run --prune", { "status": node(), "prune": node("--dry-run") }),
+  "storage": node("--dry-run --prune", { "status": node(), "prune": node("--dry-run"), "compact": node("--dry-run") }),
   "instance": node("--force --purge", { "list": node(), "release": node(), "repair": node() }),
   "whoami": node("--context-root="),
   "here": node("--context-root= --label= --open --title -o -t"),

@@ -83,4 +83,27 @@ describe("scout storage command", () => {
       runStorageCommand(createScoutCommandContext({ env, stdout: () => {} }), ["bogus"]),
     ).rejects.toThrow(/Unknown argument/i);
   });
+
+  test("supports compact --dry-run and gates live compact on stopped writers", async () => {
+    const root = makeTempDir("scout-cli-storage-compact-");
+    const stateDir = join(root, "state");
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, OPENSCOUT_INSTANCE: "prod", OPENSCOUT_STATE_DIR: stateDir };
+
+    const dryLines: string[] = [];
+    await runStorageCommand(
+      createScoutCommandContext({ env, outputMode: "json", stdout: (line) => dryLines.push(line) }),
+      ["compact", "--dry-run"],
+    );
+    const dryJson = JSON.parse(dryLines.join("\n"));
+    expect(dryJson.dryRun).toBe(true);
+    expect(dryJson.exists).toBe(false);
+
+    await expect(
+      runStorageCommand(
+        createScoutCommandContext({ env, outputMode: "json", stdout: () => {} }),
+        ["compact"],
+        { assertWritersStopped: () => { throw new Error("broker is still running"); } },
+      ),
+    ).rejects.toThrow(/broker is still running/i);
+  });
 });
