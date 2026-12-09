@@ -1102,4 +1102,168 @@ describe("SandboxManager", () => {
       store.close();
     }
   });
+
+  test("reclaim blocks cross-context lease claims and finalizes stale post-removal reclaiming leases", async () => {
+    const store = new SandboxLeaseStore(":memory:");
+    const removedNetworks: Array<{ context: string; networkId: string }> = [];
+    let failTransientRm = true;
+    const oci = new OciSandboxProvider({
+      defaultContext: "default",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      runCommand: async (_bin, args) => {
+        const ctxIdx = args.indexOf("--context");
+        const ctx = ctxIdx >= 0 ? args[ctxIdx + 1]! : "default";
+        if (args.includes("version")) {
+          return { stdout: `27.4.0|${ctx}\n`, stderr: "", exitCode: 0 };
+        }
+        if (args.includes("ps")) {
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        if (args.includes("network") && args.includes("ls")) {
+          if (ctx === "default") {
+            return {
+              stdout:
+                `net-wrong-ctx\t${SANDBOX_LABEL_KEYS.node}=node-1,${SANDBOX_LABEL_KEYS.lease}=lease-in-ctx-a,${SANDBOX_LABEL_KEYS.generation}=1,${SANDBOX_LABEL_KEYS.profile}=linux-proxied\n`,
+              stderr: "",
+              exitCode: 0,
+            };
+          }
+          if (ctx === "ctx-a") {
+            return {
+              stdout: [
+                `net-retry-rm\t${SANDBOX_LABEL_KEYS.node}=node-1,${SANDBOX_LABEL_KEYS.lease}=lease-reclaim-retry,${SANDBOX_LABEL_KEYS.generation}=1,${SANDBOX_LABEL_KEYS.profile}=linux-proxied`,
+                `net-transient\t${SANDBOX_LABEL_KEYS.node}=node-1,${SANDBOX_LABEL_KEYS.lease}=lease-transient-rm,${SANDBOX_LABEL_KEYS.generation}=1,${SANDBOX_LABEL_KEYS.profile}=linux-proxied`,
+              ].join("\n") + "\n",
+              stderr: "",
+              exitCode: 0,
+            };
+          }
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        if (args.includes("network") && args.includes("inspect")) {
+          if (ctx === "default") {
+            return { stdout: "net-wrong-ctx\t0\n", stderr: "", exitCode: 0 };
+          }
+          if (ctx === "ctx-a") {
+            return { stdout: "net-retry-rm\t0\nnet-transient\t0\n", stderr: "", exitCode: 0 };
+          }
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        if (args.includes("network") && args.includes("rm")) {
+          const networkId = args.at(-1)!;
+          if (networkId === "net-transient" && failTransientRm) {
+            return { stdout: "", stderr: "transient daemon error", exitCode: 1 };
+          }
+          removedNetworks.push({ context: ctx, networkId });
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+    });
+
+    try {
+      const declared = await oci.describe({
+        leaseId: "preview",
+        ownerNodeId: "node-1",
+        generation: 1,
+        profile: "linux-proxied",
+        config: { provider: "oci", network: "none" },
+      });
+
+      // 1. Expired provisioning lease in ctx-a whose label appears ONLY on a network in default context.
+      const leaseInCtxA = createDefaultSandboxLease({
+        leaseId: "lease-in-ctx-a",
+        provider: "oci",
+        profile: "linux-proxied",
+        ownerNodeId: "node-1",
+        declared,
+        baseCommit: "abc",
+        branch: "scout/ctx-a",
+        config: { provider: "oci", context: "ctx-a", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
+        now: 1_000,
+      });
+      leaseInCtxA.state = "provisioning";
+      store.create(leaseInCtxA);
+
+      // 2. Stale reclaiming lease whose network was already removed before a crash (absent from ctx-a inventory).
+      const postRemovalCrash = createDefaultSandboxLease({
+        leaseId: "lease-post-removal-crash",
+        provider: "oci",
+        profile: "linux-proxied",
+        ownerNodeId: "node-1",
+        declared,
+        baseCommit: "abc",
+        branch: "scout/post-rm",
+        config: { provider: "oci", context: "ctx-a", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
+        now: 1_000,
+      });
+      postRemovalCrash.state = "reclaiming";
+      postRemovalCrash.generation = 2;
+      postRemovalCrash.networkId = "net-already-gone";
+      store.create(postRemovalCrash);
+
+      // 3. Stale reclaiming lease whose network still exists in ctx-a and needs retry removal.
+      const retryReclaim = createDefaultSandboxLease({
+        leaseId: "lease-reclaim-retry",
+        provider: "oci",
+        profile: "linux-proxied",
+        ownerNodeId: "node-1",
+        declared,
+        baseCommit: "abc",
+        branch: "scout/retry-rm",
+        config: { provider: "oci", context: "ctx-a", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
+        now: 1_000,
+      });
+      retryReclaim.state = "reclaiming";
+      retryReclaim.generation = 2;
+      retryReclaim.networkId = "net-retry-rm";
+      store.create(retryReclaim);
+
+      // 4. Expired provisioning lease in ctx-a whose destroyNetwork transiently fails:
+      // claim must persist networkId + context so a subsequent pass can retry or finalize.
+      const transientLease = createDefaultSandboxLease({
+        leaseId: "lease-transient-rm",
+        provider: "oci",
+        profile: "linux-proxied",
+        ownerNodeId: "node-1",
+        declared,
+        baseCommit: "abc",
+        branch: "scout/transient",
+        config: { provider: "oci", context: "ctx-a", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
+        now: 1_000,
+      });
+      transientLease.state = "provisioning";
+      store.create(transientLease);
+
+      const manager = new SandboxManager({
+        ownerNodeId: "node-1",
+        store,
+        providers: [oci],
+        now: () => 200_000,
+      });
+
+      const dryReport = await manager.reclaim({ dryRun: true });
+      expect(dryReport.candidates.some((c) => c.leaseId === "lease-in-ctx-a" || c.resourceId === "net-wrong-ctx")).toBe(false);
+      expect(dryReport.candidates.some((c) => c.leaseId === "lease-post-removal-crash" && c.action === "destroy_clean")).toBe(true);
+      expect(dryReport.candidates.some((c) => c.leaseId === "lease-reclaim-retry" && c.action === "destroy_clean")).toBe(true);
+
+      const report = await manager.reclaim({ dryRun: false });
+      // Cross-context match MUST NOT remove net-wrong-ctx or transition lease-in-ctx-a.
+      expect(removedNetworks).toEqual([{ context: "ctx-a", networkId: "net-retry-rm" }]);
+      expect(store.get("lease-in-ctx-a")?.state).toBe("provisioning");
+      // Post-removal crash lease is finalized to failed even with no network row remaining.
+      expect(store.get("lease-post-removal-crash")?.state).toBe("failed");
+      // Existing-network reclaiming lease is retried and finalized to failed.
+      expect(store.get("lease-reclaim-retry")?.state).toBe("failed");
+      // Transient removal failure persists target networkId + context on reclaiming state.
+      const afterTransient = store.get("lease-transient-rm");
+      expect(afterTransient?.state).toBe("reclaiming");
+      expect(afterTransient?.networkId).toBe("net-transient");
+      expect(afterTransient?.context).toBe("ctx-a");
+      expect(report.candidates.some((c) => c.leaseId === "lease-transient-rm" && c.action === "cleanup_failed")).toBe(true);
+    } finally {
+      store.close();
+    }
+  });
 });
