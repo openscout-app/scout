@@ -12,7 +12,7 @@ function substantiveRecord(kind: RegistryRecordKind, record: object, renewal: bo
     delete value.lastSeenAt;
     if (renewal) {
       const card = { ...(value.card as Record<string, unknown>) };
-      for (const field of ["issuedAt", "expiresAt", "nonce", "signature"]) delete card[field];
+      for (const field of ["issuedAt", "expiresAt", "nonce", "signature", "pqSignature"]) delete card[field];
       value.card = card;
     }
     if (Array.isArray(value.meshEntrypoints)) {
@@ -73,7 +73,12 @@ export function registrySubstanceChanged(kind: RegistryRecordKind, previous: obj
 function renewedCard(before: Record<string, unknown> | undefined, after: Record<string, unknown> | undefined): boolean {
   if (!before || !after) return false;
   const a = before.issuedAt, b = before.expiresAt, c = after.issuedAt, d = after.expiresAt;
-  return typeof a === "number" && typeof b === "number" && typeof c === "number" && typeof d === "number"
+  const beforePq = before.pqSignature;
+  const afterPq = after.pqSignature;
+  const pqCompatible = (beforePq === undefined && afterPq === undefined)
+    || (typeof beforePq === "string" && typeof afterPq === "string" && beforePq.length > 0 && afterPq.length > 0);
+  return pqCompatible
+    && typeof a === "number" && typeof b === "number" && typeof c === "number" && typeof d === "number"
     && [a, b, c, d].every(Number.isFinite) && b > a && c > a && d > b && b - a === d - c
     && typeof before.nonce === "string" && typeof after.nonce === "string" && before.nonce !== after.nonce
     && typeof before.signature === "string" && typeof after.signature === "string" && before.signature !== after.signature;

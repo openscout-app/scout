@@ -1096,11 +1096,13 @@ const meshForwardingService = new BrokerMeshForwardingService({
   projectRootForTarget: brokerTargetProjectRoot,
   peerFetch: daemonMeshPeerFetch,
 });
+const journalDerivedControlEvents = process.env.OPENSCOUT_JOURNAL_CONTROL_EVENTS === "1";
 const controlStreams = new BrokerControlStreamService({
   enqueueEvent: (event) => {
-    // Runtime emissions occur inside the serialized durable commit. Its
-    // afterRuntime hook drains these writes before admitting the next command.
-    // Retain at most one command's events, not the entire hydration interval.
+    if (!journalDerivedControlEvents) return;
+    // Opt-in diagnostic mode: mirror derived entity ControlEvents to the
+    // journal. By default, canonical entity records already own durable truth
+    // and live SSE/WebSocket fan-out stays strictly in memory.
     controlEventWrites = journal.appendEntries([{ kind: "control.event.record", event }]).then(() => {});
     void controlEventWrites.catch(() => {});
   },

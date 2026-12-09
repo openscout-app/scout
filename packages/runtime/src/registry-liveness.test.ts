@@ -23,6 +23,12 @@ test("signed-card renewal is liveness but keys, claims, TTL and anomalous envelo
   expect(registrySubstanceChanged("node", before, { card: { ...before.card, signature: "new" } })).toBe(true);
   expect(registrySubstanceChanged("node", before, {})).toBe(true);
   expect(registrySubstanceChanged("node", {}, after)).toBe(true);
+
+  const pqBefore = { card: { ...before.card, pqSignature: "pq-sig-1" } };
+  const pqAfter = { card: { ...after.card, pqSignature: "pq-sig-2" } };
+  expect(registrySubstanceChanged("node", pqBefore, pqAfter)).toBe(false);
+  expect(registrySubstanceChanged("node", before, pqAfter)).toBe(true);
+  expect(registrySubstanceChanged("node", pqBefore, after)).toBe(true);
 });
 
 test("repeated stale/failure observations keep transitions and replacement identities eventful", () => {
