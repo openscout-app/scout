@@ -1,0 +1,22 @@
+{
+  "name": "scout-switchboard-cloudflare",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Self-hosted Scout MCP Switchboard on your own Cloudflare account (1 Durable Object + 1 KV namespace, free-plan compatible).",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "check": "tsc --noEmit",
+    "test": "bun test test/*.test.ts"
+  },
+  "dependencies": {
+    "@cloudflare/workers-oauth-provider": "^0.10.3"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250503.0",
+    "typescript": "^5.8.0",
+    "wrangler": "^4.14.0"
+  }
+}

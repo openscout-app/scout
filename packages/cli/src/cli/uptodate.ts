@@ -32,7 +32,7 @@ export function shouldEnsureBrokerUptodateForCommand(command: string | null, arg
     return false;
   }
   // Settings, home layout, and local scope commands operate on local files/caches and must never restart the broker.
-  if (command === "settings" || command === "home" || command === "scope") return false;
+  if (command === "settings" || command === "home" || command === "scope" || command === "storage") return false;
   // Worktree GC only reads the broker to protect running sessions.
   if (command === "worktree") return false;
   // Session Hub commands and the foreground runner do not need the broker.

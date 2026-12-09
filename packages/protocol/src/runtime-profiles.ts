@@ -35,6 +35,21 @@ export function normalizeReservedRuntimeProfileId(
   return SCOUT_RESERVED_RUNTIME_PROFILE_IDS.find((id) => id === normalized) ?? null;
 }
 
+/**
+ * Recognizes a bare launch profile name (or `@profile`) passed in a `--to` / `to`
+ * target field, without hijacking qualified handles, `id:`, `session:`, `alias:`,
+ * `target:`, or dotted agent ids like `fable.copy`.
+ */
+export function resolveRuntimeProfileFromTo(
+  value: string | undefined,
+): ScoutReservedRuntimeProfileId | null {
+  const trimmed = value?.trim() ?? "";
+  if (!trimmed || /[:/.\s]/u.test(trimmed)) return null;
+  const bare = trimmed.replace(/^@+/u, "");
+  if (!bare) return null;
+  return normalizeReservedRuntimeProfileId(bare);
+}
+
 export function normalizeRuntimeProfileReasoningEffort(
   value: string,
 ): ScoutRuntimeProfileReasoningEffort | null {

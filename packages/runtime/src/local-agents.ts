@@ -5147,6 +5147,7 @@ async function ensureLocalAgentOnlineOnce(agentName: string, record: LocalAgentR
       ...buildManagedAgentShellExports({
         agentName,
         currentDirectory: projectPath,
+        harness: normalizeLocalAgentHarness(normalizedRecord.harness),
         ...(normalizedRecord.crewRole ? { crewRole: normalizedRecord.crewRole } : {}),
       }),
       ...buildRelayAgentWatchdogDirectives({

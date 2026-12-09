@@ -317,7 +317,17 @@ and the [release guide](./docs/releases.md).
 - [Coding-agent collaboration](./docs/coding-agent-collaboration-2026.md)
 - [Public-source boundary](./docs/public-source-boundary.md)
 - [Linux desktop integrations](./docs/linux-desktop.md) and [Omarchy launcher](./integrations/omarchy/README.md)
+- [Agent integration contract & open harness standards](./docs/agent-integration-contract.md#harness-detection-and-open-standards)
 - [Integration repositories](https://github.com/openscout-app)
+
+## Open standards & credits
+
+Scout's harness detection builds on open ecosystem standards rather than
+requiring Scout-only markers. Thank you to [Rex](https://www.superlogical.com/rex/docs)
+(Superlogical) for openly specifying OSC 7501 (Program Status) and OSC 7577
+(Program Resume), and to the [AGENTS.md](https://agents.md) community for
+championing the vendor-neutral [`AI_AGENT` / `AGENT`](https://github.com/agentsmd/agents.md/issues/136)
+convention for coding agents.
 
 ## License
 

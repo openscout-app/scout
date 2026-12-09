@@ -72,7 +72,7 @@ export function registerComputerTools(
     "scua_status",
     {
       title: "Scout Computer · Status",
-      description: "Check whether the Scout runtime reaches a Scout Computer that serves leases on this host, the drive state and active lease, and the agent's macOS Accessibility and Screen Recording permissions. If agentConnected is false, run `scout computer start` to launch Scout Computer in the background. Needs no lease.",
+      description: "Check whether Scout Computer is reachable on this host, the drive state and active lease, and macOS Accessibility / Screen Recording permissions. Scout Computer starts automatically on demand on your first authorized call (or run `scout computer start` in the CLI). Needs no lease.",
       inputSchema: inputs({}),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
       _meta: SCOUT_VIEWPORT_TOOL_META,

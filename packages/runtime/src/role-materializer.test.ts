@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RoleStageLiveSlice, SourceCollectionStatus } from "@openscout/protocol";
@@ -9,6 +9,7 @@ import {
   isWithinQuietHours,
   openMaterializationStore,
   parseIntervalMs,
+  shouldMaterializeRole,
 } from "./role-materializer.js";
 import { toFacetedIssue, toFacetedPullRequest } from "./scope-facets.js";
 
@@ -612,6 +613,142 @@ describe("Eve role store + isolated RoleMaterializer", () => {
       ghMirror.close();
       memStore.close();
       matStore.close();
+      rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  test("keeps materialized views purely in memory, overwrites in place, and respects interval-only triggers without thrashing", async () => {
+    const tmpBase = mkdtempSync(join(tmpdir(), "scout-role-ephemeral-"));
+    const dbPath = join(tmpBase, "roles", "role-state.sqlite");
+    try {
+      const store = openMaterializationStore({ path: dbPath, env: { OPENSCOUT_HOME: tmpBase } });
+      try {
+        expect(store.path).toBe(":memory:");
+        expect(existsSync(dbPath)).toBe(false);
+
+        let priorGen = 0;
+        for (let step = 1; step <= 25; step += 1) {
+          const res = store.publishFenced({
+            expectedPriorGeneration: priorGen,
+            record: {
+              workspaceId: "default",
+              ownerId: "operator",
+              roleSlug: "eng-overview",
+              scopeExpr: "*",
+              stateHash: `hash-${step}`,
+              definitionDigest: "digest-1",
+              mode: "script",
+              payload: { step },
+              citedRefs: [],
+              snapshotItemIds: [`session:${step}`],
+              snapshotItems: { ignored: { kind: "session", fingerprint: "y".repeat(4096) } },
+              sourceCollected: {},
+              artifactPath: null,
+              durationMs: 5,
+              materializedAt: 1_700_000_000_000 + step * 1_000,
+            },
+          });
+          expect(res.ok).toBe(true);
+          if (res.ok) priorGen = res.record.generation;
+        }
+
+        // Single mutable latest slot in memory, monotonic generation preserved, nothing written to disk
+        expect(priorGen).toBe(25);
+        expect((await store.getLatest("eng-overview"))?.generation).toBe(25);
+        expect((await store.getLatest("eng-overview"))?.snapshotItems).toEqual({});
+        expect((await store.getByStateHash("eng-overview", "hash-25"))?.generation).toBe(25);
+        expect(await store.getByStateHash("eng-overview", "hash-1")).toBeNull();
+        expect(existsSync(dbPath)).toBe(false);
+
+        // Stale writer is still rejected by monotonic generation fence
+        const stale = store.publishFenced({
+          expectedPriorGeneration: 24,
+          record: {
+            workspaceId: "default",
+            ownerId: "operator",
+            roleSlug: "eng-overview",
+            scopeExpr: "*",
+            stateHash: "hash-stale",
+            definitionDigest: "digest-1",
+            mode: "script",
+            payload: { stale: true },
+            citedRefs: [],
+            snapshotItemIds: [],
+            sourceCollected: {},
+            artifactPath: null,
+            durationMs: 1,
+            materializedAt: 1_700_000_999_000,
+          },
+        });
+        expect(stale.ok).toBe(false);
+        if (!stale.ok) expect(stale.code).toBe("stale_generation");
+
+        // Role configured with `triggers: { every: "20m" }` (no onScopeChange) must NOT thrash when stateHash changes
+        const latest = (await store.getLatest("eng-overview"))!;
+        const intervalOnlyDecision = shouldMaterializeRole({
+          role: {
+            workspaceId: "default",
+            ownerId: "operator",
+            slug: "eng-overview",
+            title: "Eng Overview",
+            summary: null,
+            scope: "*",
+            scopeError: null,
+            configError: null,
+            binding: null,
+            hasView: false,
+            origin: "workspace",
+            originPath: tmpBase,
+            folderPath: tmpBase,
+            viewDigest: null,
+            definitionDigest: "digest-1",
+            instructions: "",
+            routineFilePath: null,
+            routine: { mode: "hybrid", triggers: { every: "20m" } },
+            limits: { autonomy: "propose", maxRunning: 1 },
+          },
+          currentStateHash: "hash-changed-every-minute",
+          latest,
+          runState: { lastAttemptAt: latest.materializedAt, lastError: null, throttleReason: null, recentStartTimes: [] },
+          inFlightCount: 0,
+          nowMs: latest.materializedAt + 120_000, // 2 minutes later
+        });
+        expect(intervalOnlyDecision).toEqual({ run: false, reason: "up_to_date" });
+
+        // Once the 20m interval actually elapses, it runs
+        const afterIntervalDecision = shouldMaterializeRole({
+          role: {
+            workspaceId: "default",
+            ownerId: "operator",
+            slug: "eng-overview",
+            title: "Eng Overview",
+            summary: null,
+            scope: "*",
+            scopeError: null,
+            configError: null,
+            binding: null,
+            hasView: false,
+            origin: "workspace",
+            originPath: tmpBase,
+            folderPath: tmpBase,
+            viewDigest: null,
+            definitionDigest: "digest-1",
+            instructions: "",
+            routineFilePath: null,
+            routine: { mode: "hybrid", triggers: { every: "20m" } },
+            limits: { autonomy: "propose", maxRunning: 1 },
+          },
+          currentStateHash: "hash-changed-every-minute",
+          latest,
+          runState: { lastAttemptAt: latest.materializedAt, lastError: null, throttleReason: null, recentStartTimes: [] },
+          inFlightCount: 0,
+          nowMs: latest.materializedAt + 21 * 60_000,
+        });
+        expect(afterIntervalDecision).toEqual({ run: true, reason: "interval_elapsed" });
+      } finally {
+        store.close();
+      }
+    } finally {
       rmSync(tmpBase, { recursive: true, force: true });
     }
   });

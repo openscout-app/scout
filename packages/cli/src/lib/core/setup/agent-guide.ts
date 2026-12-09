@@ -14,12 +14,12 @@ export const SCOUT_BLOCK_END = "<!-- scout:end -->";
 export const SCOUT_BLOCK_BODY = [
   "## Scout",
   "",
-  "- Work for another agent, or on another machine, goes through Scout: `scout ask` (MCP `ask`).",
+  "- Ask another agent, a launch profile (`fable`, `opus`, `kimi`, `grok`), or another machine: `scout ask` (MCP `ask`).",
   "- An ask creates a task; use `--fyi` only for news. Answer with `scout reply --ref <task>`; `--progress` keeps it open. A harness final is already an answer: do not reply twice.",
   "- Another machine: `scout ask --on <host> --project <path on that host> --harness <claude|codex>`; `scout hosts` lists machines and their projects. Don't ssh in to launch agents.",
   "- Check what is waiting or running across every machine in one read: `scout radar --all-hosts` (MCP `sessions_radar` with `allHosts: true`).",
-  "- Real browsers first (never headless by default): `scout browser` (MCP `scua_browser_*`) drives managed Chrome (`--mode managed`, `--profile`), signed-in Companion tabs, or Safari (`--adapter scout-safari`).",
-  "- Native macOS apps & off-screen Virtual Agent Space: `scout computer` (MCP `scua_drive_begin` + `scua_layer_*` / `scua_*`) keeps work off the user's screen; `scout wm` (MCP `scua_wm_*`) tiles windows with no lease.",
+  "- Real browsers first (never headless by default): `scout browser` (MCP `scua_browser_open` with `mode: \"managed\"`, Companion, or Safari).",
+  "- Native macOS apps on the off-screen Agent Screen: `scua_drive_begin` (`targets: [\"agent-screen\", \"<bundleId>\"]`) + `scua_layer_open` / `scua_layer_snapshot` / `scua_act`. Scout Computer starts automatically on demand; `scout wm` (`scua_wm_*`) tiles windows with no lease.",
   "- Show visual work, architecture diagrams (`*.arc.json` with `nodeData.<id>.source.path`), or paired before/after captures: `scout show <path...>` (MCP `show`); live guide at `GET http://127.0.0.1:43120/show/agent.md`.",
   "- Syntax: `scout ask --help`, `scout help --detail`. Added by `scout setup agents-md`; `scout setup agents-md --remove` takes it out.",
 ].join("\n");

@@ -115,7 +115,9 @@ describe("parseAskCommandOptions", () => {
 
   test("parses profiles, --to targets, refs, project/harness launches, runtime specs, labels, and prompt files", () => {
     const validCases: Array<[string[], string, Record<string, unknown>]> = [
-      [["--to", "Fable", "review", "this"], "/tmp/workspace", { targetLabel: "Fable", runtimeProfile: undefined, message: "review this" }],
+      [["--to", "Fable", "review", "this"], "/tmp/workspace", { targetLabel: undefined, runtimeProfile: "fable", message: "review this" }],
+      [["--to", "@Opus", "--project", "../talkie", "review"], "/tmp/workspace", { targetLabel: undefined, runtimeProfile: "opus", projectPath: "/tmp/talkie", message: "review" }],
+      [["--to", "fable.copy", "review", "this"], "/tmp/workspace", { targetLabel: "fable.copy", runtimeProfile: undefined, message: "review this" }],
       [["--to", "composer-review", "fix", "the", "tests"], "/tmp/workspace", { targetLabel: "composer-review", message: "fix the tests" }],
       [["--to", "session:codex:native-thread-123", "continue", "there"], "/tmp/workspace", { targetLabel: "session:codex:native-thread-123", message: "continue there" }],
       [["--profile", "Fable", "review", "this"], "/tmp/workspace", { runtimeProfile: "fable", projectPath: undefined, session: undefined, message: "review this" }],
@@ -169,6 +171,18 @@ describe("parseAskCommandOptions", () => {
       .toBe("notify");
     expect(parseAskCommandOptions(["--harness", "codex", "--placement", "attached", "review"], "/tmp/workspace").placement)
       .toBe("attached");
+    expect(parseAskCommandOptions(["--to", "reviewer", "--sandbox", "linux-clean", "run tests"], "/tmp/workspace").sandbox)
+      .toEqual({ profile: "linux-clean" });
+    expect(parseAskCommandOptions(["--to", "reviewer", "--sandbox=none", "run local"], "/tmp/workspace").sandbox)
+      .toEqual({ profile: "none" });
+    expect(parseAskCommandOptions(["--to", "reviewer", "--sandbox", "linux-clean", "--placement", "sandboxed", "run tests"], "/tmp/workspace").placement)
+      .toBe("sandboxed");
+    expect(() => parseAskCommandOptions(["--to", "reviewer", "--sandbox", "linux-clean", "--sandbox", "other", "bad"], "/tmp/workspace"))
+      .toThrow("conflicting sandbox profile");
+    expect(() => parseAskCommandOptions(["--to", "reviewer", "--sandbox", "../escape", "bad"], "/tmp/workspace"))
+      .toThrow("invalid sandbox profile");
+    expect(() => parseAskCommandOptions(["--to", "reviewer", "--sandbox", "linux-clean", "--placement", "foreground", "bad"], "/tmp/workspace"))
+      .toThrow("cannot be combined with --placement foreground");
 
     expect(parseAskCommandOptions([
       "--to", "id:reviewer", "--completion", "explicit", "--join-to", "flight-parent",

@@ -12,13 +12,13 @@
  *   bun run deploy:plugins [--dry-run] [--force] [--no-build] [--profile <sel>] [--host <name>...]
  */
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
-import { generateAllPlugins } from "./build-plugins.ts";
+import { BUNDLED_PLUGIN_SKILLS, generateAllPlugins } from "./build-plugins.ts";
 import {
   installScoutMcpForHosts,
   parseMcpInstallCommandOptions,
@@ -40,6 +40,7 @@ export function syncDirectoryIfParentExists(input: {
   detectDir: string;
   dryRun: boolean;
   explicit: boolean;
+  force?: boolean;
 }): DeployAction {
   if (!input.explicit && !existsSync(input.detectDir)) {
     return {
@@ -49,15 +50,34 @@ export function syncDirectoryIfParentExists(input: {
       detail: `Skipped ${input.target} ${input.kind}: ${input.detectDir} not found.`,
     };
   }
+  let destIsSymlink = false;
+  try {
+    destIsSymlink = lstatSync(input.dest).isSymbolicLink();
+  } catch {
+    destIsSymlink = false;
+  }
+  if (destIsSymlink && existsSync(input.dest) && !input.force) {
+    return {
+      target: input.target,
+      kind: input.kind,
+      status: "already_installed",
+      detail: `Preserved existing symlinked ${input.kind} at ${input.dest}`,
+    };
+  }
   if (input.dryRun) {
     return {
       target: input.target,
       kind: input.kind,
       status: "installed",
-      detail: `Would sync ${input.src} -> ${input.dest}`,
+      detail: destIsSymlink
+        ? `Would replace symlink ${input.dest} with ${input.src}`
+        : `Would sync ${input.src} -> ${input.dest}`,
     };
   }
   mkdirSync(dirname(input.dest), { recursive: true });
+  if (destIsSymlink) {
+    unlinkSync(input.dest);
+  }
   cpSync(input.src, input.dest, { recursive: true, force: true });
   return {
     target: input.target,
@@ -102,33 +122,37 @@ export function deployPlugins(options: {
       detectDir: join(home, ".gemini", "config"),
       dryRun,
       explicit,
+      force,
     });
     if (explicit || agyAction.status !== "skipped") {
       actions.push(agyAction);
     }
   }
 
-  // 2. Shared designated-listener skill sync for config-file ADEs
-  const skillSrc = join(options.repoRoot, "plugins", "shared", "skills", "scout-listener");
-  const skillTargets: Array<{ host: ScoutMcpInstallHost; detectDir: string; dest: string }> = [
-    { host: "t3", detectDir: join(home, ".t3"), dest: join(home, ".t3", "skills", "scout-listener") },
-    { host: "cursor", detectDir: join(home, ".cursor"), dest: join(home, ".cursor", "skills", "scout-listener") },
-    { host: "opencode", detectDir: join(xdgConfig, "opencode"), dest: join(xdgConfig, "opencode", "skills", "scout-listener") },
-    { host: "hermes", detectDir: join(home, ".hermes"), dest: join(home, ".hermes", "skills", "scout-listener") },
+  // 2. Bundled Scout skill sync for config-file ADEs (scout, scout-computer, scout-skills, scout-listener)
+  const skillTargets: Array<{ host: ScoutMcpInstallHost; detectDir: string; skillsRoot: string }> = [
+    { host: "t3", detectDir: join(home, ".t3"), skillsRoot: join(home, ".t3", "skills") },
+    { host: "cursor", detectDir: join(home, ".cursor"), skillsRoot: join(home, ".cursor", "skills") },
+    { host: "opencode", detectDir: join(xdgConfig, "opencode"), skillsRoot: join(xdgConfig, "opencode", "skills") },
+    { host: "hermes", detectDir: join(home, ".hermes"), skillsRoot: join(home, ".hermes", "skills") },
   ];
   for (const st of skillTargets) {
     if (!wants(st.host)) continue;
-    const skillAction = syncDirectoryIfParentExists({
-      target: st.host,
-      kind: "skill-dir",
-      src: skillSrc,
-      dest: st.dest,
-      detectDir: st.detectDir,
-      dryRun,
-      explicit,
-    });
-    if (explicit || skillAction.status !== "skipped") {
-      actions.push(skillAction);
+    for (const skill of BUNDLED_PLUGIN_SKILLS) {
+      const skillAction = syncDirectoryIfParentExists({
+        target: st.host,
+        kind: "skill-dir",
+        src: join(options.repoRoot, skill.relativeSourceDir),
+        dest: join(st.skillsRoot, skill.id),
+        detectDir: st.detectDir,
+        dryRun,
+        explicit,
+        force,
+      });
+      if (explicit || skillAction.status !== "skipped") {
+        actions.push(skillAction);
+      }
+      if (skillAction.status === "skipped") break;
     }
   }
 

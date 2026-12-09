@@ -7,6 +7,7 @@ import {
   SCOUT_TASK_CALLBACK_MAX_CODE_LENGTH,
   SHOW_ID_PATTERN,
   SHOW_ITEM_ID_PATTERN,
+  validateSandboxProfileName,
   validateScoutRuntimeTuple,
   validateInvocationExecutionPreference,
   type DecisionCardSubmission,
@@ -140,12 +141,40 @@ const invocationSessionLineageSchema = z.object({
   metadata: metadataMapSchema.optional(),
 }).passthrough();
 
+export const sandboxRequirementSchema = z.object({
+  boundary: z.array(z.enum(["none", "process", "container", "vm", "remote_vm"])).optional(),
+  sharedKernelWithHost: z.literal(false).optional(),
+  filesystem: z.enum(["host_shared", "readonly_bind", "copy_in"]).optional(),
+  network: z.enum(["open", "egress_allowlist", "none"]).optional(),
+  hostLoopbackReachable: z.literal(false).optional(),
+  lanReachable: z.literal(false).optional(),
+  tailnetReachable: z.literal(false).optional(),
+  credentials: z.array(z.enum(["host_ambient", "proxied", "sandbox_signin", "injected_bearer", "none"])).optional(),
+  gui: z.enum(["none", "virtual_display", "macos_desktop"]).optional(),
+  ports: z.boolean().optional(),
+}).strict().refine(
+  (value) => Object.keys(value).length > 0,
+  { message: "Sandbox require object must specify at least one constraint" },
+);
+
+export const sandboxRequestSchema = z.object({
+  profile: z.string().refine(
+    (value) => value === "none" || validateSandboxProfileName(value),
+    { message: "Invalid sandbox profile name" },
+  ).optional(),
+  require: sandboxRequirementSchema.optional(),
+}).strict().refine(
+  (value) => value.profile !== undefined || value.require !== undefined,
+  { message: "Sandbox request must specify a profile or require constraints" },
+);
+
 const invocationExecutionPreferenceSchema = (runtimeCatalog?: ScoutOwnedRuntimeCatalog) => z.object({
   harness: z.enum(AGENT_HARNESSES).optional(),
   model: optionalNonEmptyString,
   reasoningEffort: z.enum(SCOUT_REASONING_EFFORTS).optional(),
   permissionProfile: z.enum(SCOUT_PERMISSION_PROFILES).optional(),
-  placement: z.enum(["background", "foreground", "attached"]).optional(),
+  placement: z.enum(["background", "foreground", "attached", "sandboxed"]).optional(),
+  sandbox: sandboxRequestSchema.optional(),
   session: z.enum(INVOCATION_SESSION_POLICIES).optional(),
   targetSessionId: optionalNonEmptyString,
   forkFromStateId: optionalNonEmptyString,
@@ -156,6 +185,23 @@ const invocationExecutionPreferenceSchema = (runtimeCatalog?: ScoutOwnedRuntimeC
   // turn should run, so this is capped independently of timeoutMs.
   turnBudgetMs: z.number().int().positive().max(6 * 60 * 60_000).optional(),
 }).passthrough().superRefine((execution, ctx) => {
+  const requestingSandbox =
+    execution.sandbox !== undefined
+    && (execution.sandbox.profile !== "none" || execution.sandbox.require !== undefined);
+  if (requestingSandbox && execution.placement === "foreground") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["placement"],
+      message: "Sandboxed execution cannot use placement='foreground'.",
+    });
+  }
+  if (execution.placement === "sandboxed" && execution.sandbox?.profile === "none") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["placement"],
+      message: "placement='sandboxed' cannot be combined with sandbox profile 'none'.",
+    });
+  }
   for (const message of validateInvocationExecutionPreference(execution)) {
     ctx.addIssue({ code: "custom", message });
   }
@@ -219,6 +265,15 @@ export const brokerDeliverRequestSchema: z.ZodType<ScoutDeliverRequest> = z.obje
   operatorSignal: brokerOperatorSignalSchema.optional(),
   sessionDelivery: z.literal("in_place_or_resume").optional(),
 }).passthrough().refine(
+  (payload) => {
+    const invMeta = (payload as Record<string, unknown>).invocationMetadata;
+    const msgMeta = (payload as Record<string, unknown>).messageMetadata;
+    const hasReserved = (meta: unknown) =>
+      Boolean(meta && typeof meta === "object" && "brokerAuthorizedProjectRoot" in (meta as Record<string, unknown>));
+    return !hasReserved(invMeta) && !hasReserved(msgMeta);
+  },
+  "reserved broker sandbox workspace metadata cannot be supplied by caller",
+).refine(
   payload => (payload.intent === "session_input") === (payload.sessionDelivery === "in_place_or_resume"),
   "session input requires its versioned wire intent and delivery option",
 ).refine(
@@ -257,7 +312,9 @@ export function brokerInvocationRequestSchemaFor(
   targetLabel: nonEmptyString.nullish(),
   routePolicy: scoutRoutePolicySchema.nullish(),
 }).passthrough().refine(payload => payload.metadata?.completion === undefined
-  && payload.metadata?.completionRelation === undefined && payload.metadata?.completionLocalNodeId === undefined,
+  && payload.metadata?.completionRelation === undefined
+  && payload.metadata?.completionLocalNodeId === undefined
+  && payload.metadata?.brokerAuthorizedProjectRoot === undefined,
   "completion contracts must enter through ask /v1/deliver");
 }
 

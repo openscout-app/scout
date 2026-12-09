@@ -39,7 +39,7 @@ This is not yet a hardened security perimeter:
 - no tenant isolation model
 - no formal audit/compliance story
 - no guarantee that every harness permission prompt is runtime-owned yet
-- no universal sandbox contract across Codex, Claude, and future harnesses
+- a provider contract where isolation is stated per claim (`enforced` vs `declared`) across `host`, `oci`, and `apple-container` providers; optional sandbox routing, zero-secret egress sidecars, and per-agent Workload Authorization Grants are documented in [`sandboxes-and-workload-identity.md`](./sandboxes-and-workload-identity.md)
 
 The privileged web server is loopback-only by default. A non-loopback bind must
 be explicitly enabled with `OPENSCOUT_WEB_ALLOW_LAN=1`. Privileged HTTP and

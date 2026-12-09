@@ -3,7 +3,7 @@ import { registerBoardApp } from "./apps/board-app.ts";
 import { resolveLocalMcpProfile, type LocalMcpProfile } from "./local-tool-profile.ts";
 import { claimedSessionHarness, claimedSessionId } from "../lib/core/broker/sender.js";
 import { createHash, randomUUID } from "node:crypto";
-import { parseRosterAddress, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS,REPLY_POINT_STANCES, validateTaskAsk, validateTaskReply, type AgentRosterTag, type ScoutTaskReply } from "@openscout/protocol";
+import { parseRosterAddress, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS, REPLY_POINT_STANCES, resolveRuntimeProfileFromTo, validateTaskAsk, validateTaskReply, type AgentRosterTag, type ScoutTaskReply } from "@openscout/protocol";
 import { readTaskImage } from "../cli/task-image.ts";
 import { prepareDecision, readDecisionFile } from "../cli/decision-file.ts";
 import { readBrokerDecisions, renderDecisionView } from "../cli/commands/decision.ts";
@@ -91,9 +91,11 @@ import {
   type DiagnosticReceipt,
 } from "@openscout/runtime/setup";
 import {
+  CODING_AGENT_DETECTION_HINTS,
   createScoutComputerClient,
   createScoutWindowManager,
   detectCodingAgentHost,
+  detectRexBlockHarness,
 } from "@openscout/runtime";
 import { resolveHost, resolveOperatorName, resolveWebPort } from "@openscout/runtime/config";
 import { hostname } from "node:os";
@@ -1063,6 +1065,14 @@ const whoAmISchema = z.object({
   currentDirectory: z.string(),
   brokerUrl: z.string(),
   defaultSenderId: z.string(),
+  harness: z.string().optional(),
+  harnessSignal: z.string().optional(),
+  harnessHints: z.array(z.object({
+    standard: z.enum(["env", "osc7501", "osc7577", "scout"]),
+    signal: z.string(),
+    example: z.string(),
+    detail: z.string(),
+  })).optional(),
   crew: crewWhoAmISummarySchema.optional(),
 });
 
@@ -3619,16 +3629,13 @@ function resolveToolCurrentDirectory(
  */
 export const SCOUT_MCP_INSTRUCTIONS = [
   "Scout carries work between agents on this machine and on the operator's other mesh machines.",
-  "- Another agent should do something: `ask` (owned work, returns a receipt). An FYI only: `ask` with fyi=true.",
-  "- Work on another machine: `ask` with `on` (the machine, e.g. build-host), `projectPath` (the folder on that machine) and `runtime` or `harness`. Scout starts a fresh session there and forwards the ask. Do not ssh in to launch an agent or copy briefs by hand.",
-  "- Which machines exist, what they hold: `hosts_list` (live; each machine's projects and the exact ask for it). Don't know an agent's name: `agents_search`. Never invent names.",
-  "- After an ask: the receipt is proof it was accepted; `invocations_wait` / `invocations_get` follow it, including work running on another machine.",
-  "- The operator: `ask` with operator=true for a task, fyi=true for news; notify=true requests a push for news.",
-  "- notify=true on an agent task tells the operator when it is done (Ready). Use it only when the operator is waiting on that work.",
-  "- Answer with `reply` by task ref. progress=true updates its work record without closing it. If the ask requires a task reply, only a final reply by ref completes it; otherwise the harness final turn is already the answer.",
-  "- Real browsers first (never headless Playwright/Puppeteer by default): `scua_browser_*` drives Chrome (`adapter: \"scout-native\"` or `mode: \"managed\"`, full DOM/screenshot/resize/profiles via `scua_browser_profiles`), signed-in tabs (`adapter: \"scout-companion\"`), or Safari (`adapter: \"scout-safari\"`). No `scua_drive_begin` needed.",
-  "- Off-screen Virtual Agent Space & native macOS apps: start a scoped lease with `scua_drive_begin` (`targets: [\"agent-screen\", \"<bundleId>\"]`), then use `scua_layer_open` / `scua_layer_snapshot` / `scua_act` so you never steal the user's focus. Use `screen: \"live\"` only when acting on something in front of the user.",
-  "- Window tiling & layout: `scua_wm_*` (`scua_wm_windows`, `scua_wm_place`, `scua_wm_stage`, `scua_wm_distribute`, `scua_wm_undo`) needs no lease and never steals focus.",
+  "- Ask another agent: `ask` (owned work, returns a receipt). Target a launch profile directly (`to: \"fable\"`, `\"opus\"`, `\"kimi\"`, `\"grok\"`, or `profile`), a `projectPath` + `harness`, or an existing agent/session. Use fyi=true for news only.",
+  "- Only look up recipients (`agents_search`, `hosts_list`) when the target is ambiguous or you are continuing prior work; if you already know the target or launch profile, call `ask` directly.",
+  "- Work on another machine: `ask` with `on` (e.g. build-host), `projectPath` (folder on that machine), and `runtime` or `harness`. Do not ssh in to launch agents.",
+  "- Follow up on an ask with `invocations_wait` / `invocations_get`. Reach the operator with `ask` (operator=true). Answer an assigned task with `reply` by task ref (the harness final turn is already an answer).",
+  "- Web pages (real browsers first, never headless Playwright/Puppeteer): `scua_browser_open` (`mode: \"managed\"` for screenshots/resize/clean profiles, or Companion/Safari) then `scua_browser_snapshot` / `scua_browser_click` / `scua_browser_fill` / `scua_browser_screenshot`. No `scua_drive_begin` needed.",
+  "- Native macOS apps on the off-screen Agent Screen: `scua_drive_begin` (`targets: [\"agent-screen\", \"<bundleId>\"]`, `tiers: [\"read\", \"act\"]`) then `scua_layer_open` / `scua_layer_snapshot` / `scua_act` / `scua_drive_release`. Scout Computer starts automatically on demand; errors return `retryable` and `next`.",
+  "- Window layout: `scua_wm_*` (`scua_wm_windows`, `scua_wm_place`, `scua_wm_stage`, `scua_wm_distribute`, `scua_wm_undo`) needs no lease.",
   "- Visual progress, before/after captures, or diagrams: publish with `show`.",
   "- When Scout cannot do what you need, say which call failed and how, instead of working around it silently.",
 ].join("\n");
@@ -4202,7 +4209,7 @@ export function createScoutMcpServer(options: {
     const caller = await aliasToolCaller(undefined, currentDirectory);
     const result = await aliasBrokerRequest("/v1/posts", { method: "POST", body: JSON.stringify({
       ...input, caller: { ...caller, metadata: { ...caller.metadata,
-        harness: env.CODEX_THREAD_ID ? "codex" : env.CLAUDE_CODE_SESSION_ID ? "claude" : env.ANTIGRAVITY_CONVERSATION_ID ? "antigravity" : undefined,
+        harness: reporterHarness(env),
       } },
     }) });
     return { content: createTextContent(result) };
@@ -4421,10 +4428,18 @@ export function createScoutMcpServer(options: {
         currentDirectory: resolvedCurrentDirectory,
         env,
       });
+      const { OPENSCOUT_AGENT: _agent, OPENSCOUT_MANAGED_AGENT: _managed, ...harnessEnv } = env;
+      let detectedHost = detectCodingAgentHost(harnessEnv) ?? detectCodingAgentHost(env);
+      if ((!detectedHost || detectedHost.harness === "scout") && env.REX_BLOCK?.trim()) {
+        const rexHost = await detectRexBlockHarness(env);
+        if (rexHost) detectedHost = rexHost;
+      }
       const structuredContent = {
         currentDirectory: resolvedCurrentDirectory,
         brokerUrl: deps.resolveBrokerUrl(),
         defaultSenderId,
+        ...(detectedHost ? { harness: detectedHost.harness, harnessSignal: detectedHost.signal } : {}),
+        ...(!detectedHost || detectedHost.harness === "scout" ? { harnessHints: [...CODING_AGENT_DETECTION_HINTS] } : {}),
         ...(crewSummary ? { crew: crewSummary } : {}),
       };
       return {
@@ -4521,6 +4536,10 @@ export function createScoutMcpServer(options: {
       const agentId = await resolveMcpSenderId(deps, senderId, resolvedCurrentDirectory, env)
         .catch(() => env.OPENSCOUT_AGENT?.trim() || undefined);
       const projectRoot = await findNearestProjectRoot(resolvedCurrentDirectory).catch(() => null);
+      let harness = reporterHarness(env);
+      if ((!harness || harness === "scout") && env.REX_BLOCK?.trim()) {
+        harness = (await detectRexBlockHarness(env))?.harness ?? harness;
+      }
       const receipt = await deps.submitFeedback({
         message: note,
         diagnostics: diagnostics ?? false,
@@ -4529,7 +4548,7 @@ export function createScoutMcpServer(options: {
         client: "mcp",
         reporter: {
           agentId,
-          harness: reporterHarness(env),
+          harness,
           project: basename(projectRoot ?? resolvedCurrentDirectory),
           host: hostname(),
         },
@@ -5342,7 +5361,7 @@ export function createScoutMcpServer(options: {
           .string()
           .min(1)
           .optional()
-          .describe("Agent id, label, sibling, specialist, recent collaborator, target:<name>, or ⌖name."),
+          .describe("Agent id, label, launch profile (fable, opus, kimi, grok, etc.), target:<name>, or ⌖name."),
         targetSessionId: targetSessionIdInputSchema,
         projectPath: projectPathInputSchema,
         on: z
@@ -5397,11 +5416,38 @@ export function createScoutMcpServer(options: {
         model: z.string().min(1).optional(),
         reasoningEffort: z.enum(SCOUT_REASONING_EFFORTS).optional(),
         placement: z
-          .enum(["background", "foreground", "attached"])
+          .enum(["background", "foreground", "attached", "sandboxed"])
           .optional()
           .describe(
-            "Where a newly created harness session lives. Background is Scout-managed (default); foreground is openable in the operator's native harness UI. Codex supports foreground. Attached means a terminal-backed session; an existing session must already match the requested placement.",
+            "Where a newly created harness session lives. Background is Scout-managed (default); foreground is openable in the operator's native harness UI. Codex supports foreground. Attached means a terminal-backed session; sandboxed runs inside a leased sandbox provider.",
           ),
+        sandbox: z
+          .union([
+            z.string().min(1).refine(
+              (value) => value === "none" || /^[a-z0-9][a-z0-9._-]{0,63}$/.test(value),
+              "invalid sandbox profile name",
+            ),
+            z.object({
+              profile: z.string().min(1).refine(
+                (value) => value === "none" || /^[a-z0-9][a-z0-9._-]{0,63}$/.test(value),
+                "invalid sandbox profile name",
+              ).optional(),
+              require: z.object({
+                boundary: z.array(z.enum(["none", "process", "container", "vm", "remote_vm"])).optional(),
+                sharedKernelWithHost: z.literal(false).optional(),
+                filesystem: z.enum(["host_shared", "readonly_bind", "copy_in"]).optional(),
+                network: z.enum(["open", "egress_allowlist", "none"]).optional(),
+                hostLoopbackReachable: z.literal(false).optional(),
+                lanReachable: z.literal(false).optional(),
+                tailnetReachable: z.literal(false).optional(),
+                credentials: z.array(z.enum(["host_ambient", "proxied", "sandbox_signin", "injected_bearer", "none"])).optional(),
+                gui: z.enum(["none", "virtual_display", "macos_desktop"]).optional(),
+                ports: z.boolean().optional(),
+              }).strict().optional(),
+            }).strict(),
+          ])
+          .optional()
+          .describe("Optional sandbox profile name (or { profile, require } requirements) resolved fail-closed on the target host."),
         workspace: z.enum(["same", "new_worktree"]).optional(),
         session: z
           .enum(["reuse", "new"])
@@ -5458,6 +5504,7 @@ export function createScoutMcpServer(options: {
       model,
       reasoningEffort,
       placement,
+      sandbox: inputSandbox,
       workspace,
       session,
       wait,
@@ -5485,14 +5532,24 @@ export function createScoutMcpServer(options: {
       });
       if (to && targetSessionId) throw new Error("use exactly one of to or targetSessionId");
       const targetSession = targetSessionId?.trim();
-      const targetTo = targetSession ? `session:${targetSession}` : to?.trim();
+      const rawTargetTo = targetSession ? `session:${targetSession}` : to?.trim();
+      const promotedProfile =
+        !profile
+        && !targetSession
+        && !onHost?.trim()
+        && !completion
+        && !relation
+          ? resolveRuntimeProfileFromTo(rawTargetTo)
+          : null;
+      const effectiveProfile = profile ?? promotedProfile ?? undefined;
+      const targetTo = promotedProfile ? undefined : rawTargetTo;
       const harness = normalizeScoutLaunchableHarness(inputHarness) ?? undefined;
       const shouldResolveRole = Boolean(
         role?.trim()
         && !targetTo
         && !runtime
         && !harness
-        && !profile
+        && !effectiveProfile
         && !operator
         && !ref
         && !predecessor
@@ -5534,7 +5591,7 @@ export function createScoutMcpServer(options: {
         ? projectPath.trim()
         : projectPath?.trim()
         ? resolve(resolvedCurrentDirectory, projectPath.trim())
-        : !operator && !ref && !predecessor && !channel && !targetTo && !profile && (effectiveRuntime || resolvedHarness || resolvedModel || resolvedReasoningEffort || shouldResolveRole)
+        : !operator && !ref && !predecessor && !channel && !targetTo && !effectiveProfile && (effectiveRuntime || resolvedHarness || resolvedModel || resolvedReasoningEffort || shouldResolveRole)
           ? resolvedCurrentDirectory
         : undefined;
       // The callback file is read on this side: the task may run on another host.
@@ -5545,8 +5602,11 @@ export function createScoutMcpServer(options: {
         : await prepareDecision(decision, resolvedCurrentDirectory);
       const task = { version: 1 as const, operator, ref, continue: predecessor, cancel, fyi, notify, defaultAction, options: answerOptions, permission, because, skill, window,
         ...(taskCallback ? { callback: taskCallback } : {}), ...(taskDecision ? { decision: taskDecision.decision } : {}), ...(subject ? { subject } : {}) };
-      validateTaskAsk(task, { to: targetTo, channel, capability: !predecessor && Boolean(targetProjectPath || profile),
-        execution: Boolean(effectiveRuntime || harness || model || reasoningEffort || placement || effectiveOnHost || projectPath || profile || shouldResolveRole || workspace === "new_worktree" || session === "new"), relation: Boolean(relation),
+      const resolvedSandbox = typeof inputSandbox === "string"
+        ? { profile: inputSandbox }
+        : inputSandbox;
+      validateTaskAsk(task, { to: targetTo, channel, capability: !predecessor && Boolean(targetProjectPath || effectiveProfile),
+        execution: Boolean(effectiveRuntime || harness || model || reasoningEffort || placement || resolvedSandbox || effectiveOnHost || projectPath || effectiveProfile || shouldResolveRole || workspace === "new_worktree" || session === "new"), relation: Boolean(relation),
         decisionImages: taskDecision?.images.length ?? 0 });
       const taskImage = image ? await readTaskImage(resolve(resolvedCurrentDirectory, image)) : undefined;
       let structuredContent: ScoutAskReceipt = crewResolution && !crewResolution.ok
@@ -5573,7 +5633,7 @@ export function createScoutMcpServer(options: {
                 message: `runtime_conflict: conflicting runtime ${runtimeConflict[0]}: explicit ${runtimeConflict[1]} and literal ${runtimeConflict[2]}`,
               },
             }
-        : profile && targetTo
+        : effectiveProfile && targetTo
           ? {
               ok: false,
               state: "failed" as const,
@@ -5601,9 +5661,9 @@ export function createScoutMcpServer(options: {
             ...(completion ? { completion } : {}),
             ...(relation ? { relation } : {}),
             senderId: resolvedSenderId,
-            ...(profile
+            ...(effectiveProfile
               ? {
-                  runtimeProfile: profile,
+                  runtimeProfile: effectiveProfile,
                   ...(targetProjectPath ? { projectPath: targetProjectPath } : {}),
                 }
               : targetProjectPath
@@ -5614,6 +5674,7 @@ export function createScoutMcpServer(options: {
             ...(resolvedModel ? { model: resolvedModel } : {}),
             ...(resolvedReasoningEffort ? { reasoningEffort: resolvedReasoningEffort } : {}),
             ...(placement ? { placement } : {}),
+            ...(resolvedSandbox ? { sandbox: resolvedSandbox } : {}),
             ...(effectiveRuntime ? { runtimeLiteral: effectiveRuntime } : {}),
             ...(crewResolution?.ok ? { crewRole: crewResolution.role } : {}),
             ...((effectiveRuntime || harness || model || reasoningEffort) ? {

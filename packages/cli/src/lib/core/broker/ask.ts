@@ -4,6 +4,7 @@ import { basename, resolve } from "node:path";
 import {
   parseScoutComposerRouteTarget,
   flightCompletion,
+  resolveRuntimeProfileFromTo,
   type ScoutRouteTarget,
 } from "@openscout/protocol";
 import { ScoutBrokerHttpError } from "@openscout/runtime/client";
@@ -378,6 +379,15 @@ export function buildScoutAskRoute(input: {
   if (!input.to) {
     return null;
   }
+  const profileFromTo = resolveRuntimeProfileFromTo(input.to);
+  if (profileFromTo) {
+    return {
+      kind: "runtime_profile" as const,
+      profile: profileFromTo,
+      projectPath: resolve(input.currentDirectory, input.projectPath?.trim() || "."),
+      ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
+    };
+  }
   const parsedTarget = askTargetFor(input.to);
   const target = parsedTarget?.kind === "route_alias" && input.aliasScope
     ? { ...parsedTarget, scope: input.aliasScope }
@@ -404,14 +414,14 @@ const submitAsk: ScoutAskHandler = async (command) => {
   const currentDirectory = command.currentDirectory ?? process.cwd();
   if (command.task) validateTaskAsk(command.task, { to: command.to, channel: command.channel,
     capability: !command.task?.continue && Boolean(command.projectPath || command.runtimeProfile || command.existingHandle),
-    execution: Boolean(command.harness || command.model || command.reasoningEffort || command.placement || command.host || command.projectPath || command.runtimeProfile),
+    execution: Boolean(command.harness || command.model || command.reasoningEffort || command.placement || command.sandbox || command.host || command.projectPath || command.runtimeProfile),
     relation: Boolean(command.relation), decisionImages: command.decisionImages?.length ?? 0 });
   if (command.completion || command.relation) {
     const target = command.to?.trim();
     const exactTarget = target && /^(id|session):[^\s]+$/.test(target);
     if (!exactTarget || command.projectPath || command.runtimeProfile || command.existingHandle
       || command.host || command.aliasScope || command.harness || command.model || command.reasoningEffort
-      || command.placement || command.workspace === "new_worktree" || command.session === "new") {
+      || command.placement || command.sandbox || command.workspace === "new_worktree" || command.session === "new") {
       return { ok: false, state: "failed", ids: {}, error: { code: "invalid_request",
         message: "Explicit completion requires an exact local id:<agent> or session:<id> target without launch options." } };
     }
@@ -451,8 +461,18 @@ const submitAsk: ScoutAskHandler = async (command) => {
       command.projectPath,
       currentDirectory,
     );
-  const requestedTo = command.to?.trim() || "";
-  const requestedRuntimeProfile = command.runtimeProfile?.trim() || "";
+  const rawTo = command.to?.trim() || "";
+  const rawRuntimeProfile = command.runtimeProfile?.trim() || "";
+  const promotedProfile =
+    !rawRuntimeProfile
+    && !host
+    && !command.completion
+    && !command.relation
+    && !command.aliasScope
+      ? resolveRuntimeProfileFromTo(rawTo)
+      : null;
+  const requestedTo = promotedProfile ? "" : rawTo;
+  const requestedRuntimeProfile = rawRuntimeProfile || promotedProfile || "";
   const requestedExistingHandle = command.existingHandle?.trim() || "";
   const inferredProjectPath =
     !command.task?.operator && !command.task?.ref && !command.task?.continue && !command.channel
@@ -559,6 +579,7 @@ const submitAsk: ScoutAskHandler = async (command) => {
     executionModel: command.model,
     executionReasoningEffort: command.reasoningEffort,
     executionPlacement: command.placement,
+    ...(command.sandbox ? { executionSandbox: command.sandbox } : {}),
     executionSource: command.executionSource,
     crewRole: command.crewRole,
     executionSession: executionSessionForAsk(host ? command.session ?? "new" : command.session),

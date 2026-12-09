@@ -70,7 +70,14 @@ export const CREDENTIAL_DOMAINS: Record<string, CredentialDomain> = {
       envCredential("ANTHROPIC_OAUTH_TOKEN", { billing: "subscription" }),
     ],
   },
-  openai: { id: "openai", label: "OpenAI", env: [envCredential("OPENAI_API_KEY")] },
+  openai: {
+    id: "openai",
+    label: "OpenAI",
+    env: [
+      envCredential("OPENAI_API_KEY", { billing: "api" }),
+      envCredential("CODEX_ACCESS_TOKEN", { billing: "subscription" }),
+    ],
+  },
   xai: {
     id: "xai",
     label: "xAI",
@@ -220,6 +227,44 @@ export const HARNESS_AUTH_MODELS: Record<string, HarnessAuthModel> = {
     ],
     login: { command: "grok login", interactive: true },
     notReadyMessage: "Grok is installed but not authenticated yet.",
+  },
+
+  codex: {
+    harness: "codex",
+    mode: "hybrid",
+    domains: ["openai"],
+    credentials: [
+      {
+        // ChatGPT login writes rotating refresh tokens here. Copying or
+        // bind-mounting auth.json across a host and sandbox creates two
+        // refreshers on one token family and can sign out the host.
+        kind: "file",
+        path: "~/.codex/auth.json",
+        portable: false,
+        fileType: "file",
+      },
+      ...domainEnv("openai"),
+    ],
+    login: { command: "codex login --device-auth", interactive: true },
+    notReadyMessage: "Codex is installed but still needs codex login --device-auth or OPENAI_API_KEY.",
+  },
+
+  antigravity: {
+    harness: "antigravity",
+    mode: "delegated",
+    domains: ["gemini"],
+    credentials: [
+      {
+        // Google OAuth state is backed by the macOS Keychain and interactive
+        // sign-in; it cannot be copied into a Linux container.
+        kind: "file",
+        path: "~/.gemini/antigravity-cli/installation_id",
+        portable: false,
+        fileType: "file",
+      },
+    ],
+    login: { command: "agy acp --login", interactive: true },
+    notReadyMessage: "Antigravity is installed but still needs agy acp --login.",
   },
 
   devin: {

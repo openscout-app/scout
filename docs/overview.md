@@ -76,6 +76,7 @@ release invariants.
 ## Next
 
 - [Quickstart](./quickstart.md)
+- [Sandboxes and workload identity](./sandboxes-and-workload-identity.md)
 - [CLI guide](../packages/cli/README.md)
 - [Runtime guide](../packages/runtime/README.md)
 - [Protocol guide](../packages/protocol/README.md)

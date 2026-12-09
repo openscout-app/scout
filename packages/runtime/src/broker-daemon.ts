@@ -27,7 +27,19 @@ import {
 } from "./workspace-suggestions/index.js";
 import { RoutineRunner } from "./routine-runner.js";
 import { TrackerRunner } from "./tracker-runner.js";
-import type { AgentNotificationView, DurableCheckbackMetadata } from "@openscout/protocol";
+import {
+  AppleContainerSandboxProvider,
+  createDaemonOciEgressSidecar,
+  defaultSandboxLeaseDbPath,
+  executeSandboxedTurn,
+  HostSandboxProvider,
+  loadDaemonSandboxSidecarSettings,
+  loadSandboxProfiles,
+  OciSandboxProvider,
+  SandboxLeaseStore,
+  SandboxManager,
+} from "./sandbox/index.js";
+import type { AgentNotificationView, DurableCheckbackMetadata, SandboxReceipt } from "@openscout/protocol";
 import type { PostAuthorNamer } from "./broker-posts-http.js";
 import { queryFeedWork } from "./feed-work.js";
 import { configuredOperatorActorIds } from "./conversations/legacy-ids.js";
@@ -99,6 +111,11 @@ import { randomUUID } from "node:crypto";
 import { BrokerCommandAdmission, BrokerStorageMonitor } from "./broker-storage-pressure.js";
 import { BrokerHealthResponder, brokerHealthSocketPath } from "./broker-health-responder.js";
 import { BrokerStorageMaintenance } from "./broker-storage-maintenance.js";
+import {
+  StateStorageBudgetController,
+  describeStateStorageBudgetHealth,
+  formatStorageBytes,
+} from "./state-storage-budget.js";
 import { rotateLogsInDirectory } from "./log-rotation.js";
 import { applyScoutStorageHygiene } from "./macos-storage-hygiene.js";
 import { ControlPlaneHistoryReader, historicalRecordKey } from "./control-plane-history-store.js";
@@ -106,7 +123,7 @@ import { constrainHistoryRotationBatch, selectHistoryRotationBatch } from "./his
 import { publishHistoryRotationPages } from "./history-rotation-publication.js";
 import { revalidateHistoryRotation } from "./history-rotation-revalidation.js";
 import { createServer, type IncomingMessage } from "node:http";
-import { statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir, hostname } from "node:os";
@@ -440,6 +457,9 @@ import {
   resolveStableLocalNodeId,
 } from "./node-identity.js";
 import {
+  createWorkloadSigningJwksReader,
+} from "./workload-grant.js";
+import {
   createMeshBindController,
   readPersistedAdvertiseScope,
   type MeshBindController,
@@ -510,6 +530,30 @@ const port = Number.parseInt(
   10,
 );
 const supportDirectory = resolveOpenScoutSupportPaths().supportDirectory;
+const stateStorageBudget = new StateStorageBudgetController(
+  {
+    supportDirectory,
+    controlHome,
+    logsDirectory: resolveOpenScoutSupportPaths().logsDirectory,
+    runtimeDirectory: resolveOpenScoutSupportPaths().runtimeDirectory,
+  },
+  {
+    activeInstanceName: openScoutInstanceBootstrap.layout.name,
+    readStaleAgentCount: () => {
+      try {
+        let stale = 0;
+        for (const agent of Object.values(runtime.peek().agents)) {
+          if (agent.metadata && (agent.metadata as Record<string, unknown>).staleLocalRegistration === true) {
+            stale += 1;
+          }
+        }
+        return stale;
+      } catch {
+        return null;
+      }
+    },
+  },
+);
 // §11.5: persisted bind posture wins over env so reboot restores announce.
 const bootAdvertiseScope = resolveAdvertiseScope(
   process.env,
@@ -778,6 +822,7 @@ const agentRosterService = routeAliasDatabase
 const nodeIdentity = loadOrCreateNodeIdentity();
 const nodeIdentityKeyId = nodeKeyId(nodeIdentity.publicKey);
 const nodeIdentityFingerprint = nodeFingerprint(nodeIdentity.publicKey);
+const readWorkloadSigningJwks = createWorkloadSigningJwksReader();
 const brokerBootedAt = Date.now();
 // Each agent turn dispatched for an ask carries a credential signed by this
 // node key, so an action can name its turn and nothing else can claim it.
@@ -2003,6 +2048,33 @@ async function cancelSupersededFlight(flightId: string, summary: string): Promis
   });
 }
 
+/**
+ * Durably attach a captured SandboxReceipt to a specific executing flight by
+ * ID inside the serialized writer without changing which flight is current.
+ */
+async function attachSandboxReceiptToFlight(
+  flightId: string,
+  receipt: SandboxReceipt,
+): Promise<void> {
+  await durableStore.runWrite(async () => {
+    const flight = journal.getFlight(flightId) ?? runtime.peek().flights[flightId];
+    if (!flight || flight.metadata?.sandboxReceipt !== undefined) return;
+    const enriched: FlightRecord = {
+      ...flight,
+      metadata: {
+        ...(flight.metadata ?? {}),
+        sandboxReceipt: receipt,
+      },
+    };
+    await durableStore.commitEntries(
+      { kind: "flight.record", flight: enriched, preserveCurrent: true },
+      async () => {
+        await runtime.upsertFlight(enriched, { preserveCurrent: true });
+      },
+    );
+  });
+}
+
 /** Fail a delivery that stayed parked before submission too long, if it is still that park. */
 async function expireDeferredDispatch(invocation: InvocationRequest, flight: FlightRecord, detail: string): Promise<boolean> {
   const parkedAt = deferredDispatchCheckedAt(flight);
@@ -2389,6 +2461,35 @@ const storageMaintenance = new BrokerStorageMaintenance({
       rotateLogsInDirectory(join(supportPaths.logsDirectory, "scoutbot"), { copyTruncate: true });
     } catch (error) {
       console.warn("[openscout-runtime] log rotation skipped:", error);
+    }
+    signal.throwIfAborted();
+    try {
+      const activeAgentIds = new Set<string>();
+      for (const endpoint of Object.values(runtime.peek().endpoints)) {
+        if (endpoint.state === "offline" || endpoint.metadata?.staleLocalRegistration === true) continue;
+        activeAgentIds.add(endpoint.agentId);
+        if (endpoint.sessionId) activeAgentIds.add(endpoint.sessionId);
+      }
+      const pullback = await stateStorageBudget.enforce({
+        signal,
+        activeAgentIds,
+        pruneHistory: (maxBytes, dryRun) => projection.pruneHistoryPartitions({ maxBytes, dryRun, maxPartitions: 256 }),
+      });
+      if (pullback?.historyReport) {
+        const evicted = [...pullback.historyReport.orphanPartitions, ...pullback.historyReport.prunedPartitions];
+        if (evicted.length > 0) historicalReader.evictOpenPartitions(evicted);
+      }
+      if (pullback && pullback.reclaimedBytes > 0) {
+        console.log(
+          `[openscout-runtime] state storage pullback reclaimed ${formatStorageBytes(pullback.reclaimedBytes)} `
+          + `(${pullback.compressedItems.length} zipped, ${pullback.removedItems.length} evicted; `
+          + `${formatStorageBytes(pullback.afterTotalBytes)} remaining)`,
+        );
+      }
+    } catch (error) {
+      if (!signal.aborted) {
+        console.warn("[openscout-runtime] state storage budget pullback skipped:", error);
+      }
     }
   },
   onError: error => console.error("[openscout-runtime] storage maintenance deferred; working records retained:", error),
@@ -2793,6 +2894,32 @@ function recoverInvocationResultReplies(): void {
   }
 }
 
+const sandboxHarnessHomeRoot = join(supportDirectory, "sandboxes");
+const sandboxBridgeRoot = join(supportDirectory, "sandbox-bridges");
+const sandboxLeaseStore = new SandboxLeaseStore(defaultSandboxLeaseDbPath(supportDirectory));
+const daemonSidecarSettings = loadDaemonSandboxSidecarSettings();
+const daemonOciEgressSidecar = daemonSidecarSettings
+  ? createDaemonOciEgressSidecar({
+      image: daemonSidecarSettings.image,
+      listenPort: daemonSidecarSettings.listenPort,
+      bridgeRootDir: sandboxBridgeRoot,
+      localWagIssuerUrl: brokerControlUrl,
+    })
+  : undefined;
+const sandboxManager = new SandboxManager({
+  ownerNodeId: nodeId,
+  store: sandboxLeaseStore,
+  profiles: loadSandboxProfiles(),
+  providers: [
+    new HostSandboxProvider(),
+    new OciSandboxProvider({
+      allowedHarnessHomeRoot: sandboxHarnessHomeRoot,
+      ...(daemonOciEgressSidecar ? { egressSidecar: daemonOciEgressSidecar } : {}),
+    }),
+    new AppleContainerSandboxProvider({ allowedHarnessHomeRoot: sandboxHarnessHomeRoot }),
+  ],
+});
+
 const localInvocationService = new BrokerLocalInvocationService({
   launchAdmission: macHostLaunchAdmission,
   pendingTaskFollowups: id => journal.pendingTaskFollowups(id),
@@ -2817,6 +2944,127 @@ const localInvocationService = new BrokerLocalInvocationService({
   invokePairingSessionEndpoint,
   invokeA2AHttpEndpoint,
   invokeLocalAgentEndpoint,
+  sandboxManager,
+  attachSandboxReceiptToFlight,
+  invokeSandboxedInvocation: async ({ invocation, flightId, decision, actor, agent, previousEndpoint, signal, timeoutMs }) => {
+    // Resolve the authorized target workspace strictly from destination-broker records:
+    // durable target actor/agent/endpoint root or broker-stamped fresh project root.
+    // Never trust raw caller invocation.context or fall back to daemon process.cwd().
+    const brokerAuthorizedRoot =
+      typeof invocation.metadata?.brokerAuthorizedProjectRoot === "string"
+      && invocation.metadata.brokerAuthorizedProjectRoot.trim()
+        ? invocation.metadata.brokerAuthorizedProjectRoot.trim()
+        : undefined;
+    const targetEndpointRoot =
+      typeof previousEndpoint?.projectRoot === "string" && previousEndpoint.projectRoot.trim()
+        ? previousEndpoint.projectRoot.trim()
+        : typeof previousEndpoint?.cwd === "string" && previousEndpoint.cwd.trim()
+          ? previousEndpoint.cwd.trim()
+          : undefined;
+    const targetAgentRoot =
+      typeof agent?.metadata?.projectRoot === "string" && agent.metadata.projectRoot.trim()
+        ? agent.metadata.projectRoot.trim()
+        : typeof agent?.metadata?.cwd === "string" && agent.metadata.cwd.trim()
+          ? agent.metadata.cwd.trim()
+          : typeof actor?.metadata?.projectRoot === "string" && actor.metadata.projectRoot.trim()
+            ? actor.metadata.projectRoot.trim()
+            : typeof actor?.metadata?.cwd === "string" && actor.metadata.cwd.trim()
+              ? actor.metadata.cwd.trim()
+              : undefined;
+    // Named agent/endpoint roots take precedence over brokerAuthorizedProjectRoot;
+    // fresh sandbox project targets carry brokerAuthorizedProjectRoot with no named endpoint.
+    const recordedTargetRoot = targetAgentRoot ?? targetEndpointRoot;
+    const authorizedRawRoot = recordedTargetRoot ?? brokerAuthorizedRoot;
+    if (!authorizedRawRoot) {
+      throw new Error(
+        `Cannot determine an authorized target workspace for sandboxed invocation ${invocation.id} (target=${invocation.targetAgentId}).`,
+      );
+    }
+    const projectRoot = realpathSync(authorizedRawRoot);
+    if (recordedTargetRoot && brokerAuthorizedRoot && realpathSync(brokerAuthorizedRoot) !== projectRoot) {
+      throw new Error(
+        `Broker project root conflicts with target agent workspace (${brokerAuthorizedRoot} !== ${projectRoot}).`,
+      );
+    }
+    if (!statSync(projectRoot).isDirectory() || !existsSync(join(projectRoot, ".git"))) {
+      throw new Error(`Authorized sandbox workspace is not a Git repository directory: ${projectRoot}`);
+    }
+    const callerRootRaw =
+      typeof invocation.context?.projectRoot === "string" && invocation.context.projectRoot.trim()
+        ? invocation.context.projectRoot.trim()
+        : undefined;
+    if (callerRootRaw) {
+      const callerCanonical = realpathSync(callerRootRaw);
+      if (callerCanonical !== projectRoot) {
+        throw new Error(
+          `Caller-supplied projectRoot conflicts with authorized target workspace (${callerCanonical} !== ${projectRoot}).`,
+        );
+      }
+    }
+
+    const resolvedTargetHarness =
+      invocation.execution?.harness
+      ?? previousEndpoint?.harness
+      ?? (typeof agent?.metadata?.harness === "string" ? agent.metadata.harness : undefined);
+    if (resolvedTargetHarness !== "claude" && resolvedTargetHarness !== "codex") {
+      throw new Error(
+        `Harness '${resolvedTargetHarness ?? "(unspecified)"}' is not supported inside Linux sandboxes in v1 (specify 'claude' or 'codex').`,
+      );
+    }
+    const model = invocation.execution?.model?.trim();
+    if (model && model.startsWith("-")) {
+      throw new Error(`Invalid sandbox model flag value: ${model}`);
+    }
+    // Note: in-sandbox talkback forwarding requires a container-reachable egress sidecar
+    // transport (wired in the follow-up sidecar PR) and is intentionally omitted here
+    // rather than advertising unreachable host loopback.
+    const result = await executeSandboxedTurn({
+      ownerNodeId: nodeId,
+      provider: decision.provider,
+      profile: decision.profile,
+      config: decision.config,
+      projectRoot,
+      agentId: invocation.targetAgentId,
+      invocationId: invocation.id,
+      flightId,
+      conversationId: invocation.conversationId,
+      prompt: invocation.task,
+      harness: resolvedTargetHarness,
+      model,
+      harnessHomeRootDir: sandboxHarnessHomeRoot,
+      store: sandboxLeaseStore,
+      signal,
+      timeoutMs,
+      buildCommand: ({ prompt, harness: activeHarness, model: activeModel }) => {
+        if (activeHarness === "codex") {
+          return {
+            command: [
+              "codex",
+              "exec",
+              ...(activeModel ? ["--model", activeModel] : []),
+              "--",
+              prompt,
+            ],
+          };
+        }
+        return {
+          command: [
+            "claude",
+            "-p",
+            ...(activeModel ? ["--model", activeModel] : []),
+            "--",
+            prompt,
+          ],
+        };
+      },
+    });
+    return {
+      ok: result.ok,
+      output: result.stdout.trim() || result.stderr.trim(),
+      receipt: result.receipt,
+      error: result.error,
+    };
+  },
   error: (message, detail) => console.error(message, detail),
   warn: (message) => console.warn(message),
 });
@@ -4247,7 +4495,7 @@ const brokerService = createBrokerCoreService({
     ...(jetStreamService ? { jetstream: jetStreamService.status() } : {}),
   }),
   readProjectionStatus: () => projection.statusSnapshot(),
-  readMemoryStatus: () => ({ storage: storageMonitor.status(), admission: commandAdmission.status(), requestReceipts: requestReceipts.status(), quarantine: projection.statusSnapshot().quarantine ?? null, journalCompaction: journal.liveCompactionStatus(), historyRotation: historyRotationPressure, storageMaintenance: storageMaintenance.status(), maintenance: memoryMaintenance?.status() ?? { enabled: false }, messageBodies: journal.messageBodyCacheStatus(), messageHistory: messageHistory?.status() ?? {enabled:false} }),
+  readMemoryStatus: () => ({ storage: storageMonitor.status(), stateBudget: stateStorageBudget.status(), admission: commandAdmission.status(), requestReceipts: requestReceipts.status(), quarantine: projection.statusSnapshot().quarantine ?? null, journalCompaction: journal.liveCompactionStatus(), historyRotation: historyRotationPressure, storageMaintenance: storageMaintenance.status(), maintenance: memoryMaintenance?.status() ?? { enabled: false }, messageBodies: journal.messageBodyCacheStatus(), messageHistory: messageHistory?.status() ?? {enabled:false} }),
   readStartupStatus: () => ({ ...startupTrafficGate.snapshot(), journal: journal.startupStatus() }),
   readStorageStatus: () => ({ journal: journal.writeStatus() }),
   readHome: () => homeService.read(),
@@ -4787,6 +5035,8 @@ const lifecycleHooks = new LifecycleHooks({
   socketPath: brokerSocketPath,
 });
 
+const tcpBindHost = isLoopbackHost(host) || host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
+const defaultWorkloadIssuer = `http://${tcpBindHost.includes(":") ? `[${tcpBindHost}]` : tcpBindHost}:${port}`;
 const routeRequest = createBrokerHttpRouter({
   workLifecycles,
   boards,
@@ -4796,6 +5046,11 @@ const routeRequest = createBrokerHttpRouter({
   shows: { store: showStore, snapshot: () => runtime.snapshot() },
   onRoleStageController: (controller) => { roleStageController = controller; },
   verifyTurnCredential: verifyTurnCredentialHere,
+  workloadGrantDiscovery: {
+    issuer: process.env.OPENSCOUT_WORKLOAD_ISSUER?.trim() || defaultWorkloadIssuer,
+    jwks: readWorkloadSigningJwks,
+    allowLoopbackHttp: true,
+  },
   searchSessionKnowledge: searchLocalSessionKnowledge,
   posts: { store: postStore, shows: showStore, snapshot: () => runtime.snapshot(), authorName: postAuthorName },
   routines: { runner: routineRunner },
@@ -5280,7 +5535,7 @@ const brokerSocketRebindGuard = createUnixSocketRebindGuard({
 try {
   // §11.3: plaintext always on loopback; mesh TLS listeners are added by the
   // bind controller (never a 0.0.0.0 plaintext default).
-  await listenTcp(server, { host: isLoopbackHost(host) || host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host, port });
+  await listenTcp(server, { host: tcpBindHost, port });
   await listenUnixSocket(socketServer, brokerSocketPath);
   if (eventsAuthority) publishLoopbackKey(eventsKeyFile(supportDirectory), eventsAuthority.key);
   brokerSocketRebindGuard.start();
@@ -5435,6 +5690,7 @@ function reportStorageHealthFlags(): void {
     : null);
   const maintenance = storageMaintenance.status();
   healthResponder.report("storage_maintenance", maintenance.phase === "error" ? describeRuntimeFault(maintenance.lastError ?? "failed") : null);
+  healthResponder.report("storage_budget", describeStateStorageBudgetHealth(stateStorageBudget.status()));
   reportDependencyLinks();
 }
 let dependencyLinksCheckedAt = 0;
@@ -5456,7 +5712,10 @@ function reportDependencyLinks(): void {
   const report = lastDependencyLinkReport();
   healthResponder.report("dependencies", report ? describeDependencyLinkReport(report) : null);
 }
-const refreshStorageStatus = () => storageMonitor.refresh().then(reportStorageHealthFlags, (error) => {
+const refreshStorageStatus = () => Promise.all([
+  storageMonitor.refresh(),
+  stateStorageBudget.refreshIfDue(),
+]).then(reportStorageHealthFlags, (error) => {
   console.warn("[openscout-runtime] storage status refresh failed:", error);
 });
 void refreshStorageStatus();
@@ -5582,7 +5841,7 @@ function startBrokerCoordination(): void {
   peerDelivery.start();
   routineRunner.start();
   trackerRunner.start();
-  roleStageController?.startBackgroundLoop(30_000);
+  roleStageController?.startBackgroundLoop(300_000);
   worktreeRetirement.start();
   setTimeout(recoverStartupWork, 0).unref();
 

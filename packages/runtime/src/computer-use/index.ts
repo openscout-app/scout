@@ -11,10 +11,11 @@ import { copyFile, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { resolve as resolvePath } from "node:path";
 import {
-  readComputerRuntimeCapabilities,
+  readComputerRuntimeCapabilitiesDetailed,
   requestComputerRuntime,
   type ComputerRuntimeAnswer,
   type ComputerRuntimeCapabilities,
+  type ComputerRuntimeCapabilitiesResult,
   type ComputerRuntimeRequest,
 } from "./runtime-route.js";
 import type {
@@ -24,7 +25,7 @@ import type {
   ComputerStatus,
 } from "@openscout/protocol";
 
-export type { ComputerRuntimeAnswer, ComputerRuntimeCapabilities, ComputerRuntimeRequest } from "./runtime-route.js";
+export type { ComputerRuntimeAnswer, ComputerRuntimeCapabilities, ComputerRuntimeCapabilitiesResult, ComputerRuntimeRequest } from "./runtime-route.js";
 
 const DEFAULT_AGENT_PORT = 4319;
 /** Protocol version that ScoutComputerAgent requires alongside `authToken`. */
@@ -183,6 +184,8 @@ export function normalizeDriveNoteLine(raw: string): { line: string; truncated: 
 
 export interface ScoutComputerClient {
   status(): Promise<ComputerStatus>;
+  /** Ask the runtime to start Scout Computer on demand (subject to computer policy). */
+  start?(options?: { wait?: boolean; timeoutMs?: number; agent?: string }): Promise<ComputerReceipt>;
   driveStatus(): Promise<{ connected: boolean; state: string; leases: ComputerDriveLeaseSummary[] }>;
   /**
    * Begins a scoped lease through the runtime. `targets` is required: without
@@ -320,7 +323,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
   const runtimeRequest: ComputerRuntimeRequest = options.runtimeRequestImpl ?? requestComputerRuntime;
   const agentCall: ComputerAgentCall = options.agentCallImpl ?? callComputerAgent;
   const RUNTIME_CAPABILITY_TTL_MS = 5_000;
-  let runtimeCapability: { at: number; value: ComputerRuntimeCapabilities | null } | undefined;
+  let runtimeCapability: { at: number; result: ComputerRuntimeCapabilitiesResult } | undefined;
   // The runtime gives a drive token with each lease it begins, and asks for it
   // with every later call under that lease. It is kept here, in this process's
   // memory, and is never put in a receipt unless the caller asked for it
@@ -399,12 +402,29 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     };
   }
 
+  const RETRYABLE_CODES = new Set([
+    "runtime_timeout",
+    "host_agent_starting",
+    "host_agent_timeout",
+    "host_agent_busy",
+    "host_agent_closed",
+    "host_agent_unavailable",
+    "lease_pending",
+  ]);
+
   /** A call that was not sent. `why` is one plain sentence. */
-  function refused(action: string, leaseId: string | undefined, code: string, why: string): ComputerReceipt {
+  function refused(
+    action: string,
+    leaseId: string | undefined,
+    code: string,
+    why: string,
+    extra?: { retryable?: boolean; next?: string },
+  ): ComputerReceipt {
+    const retryable = extra?.retryable ?? RETRYABLE_CODES.has(code);
     return {
       source: "scout-computer", ok: false, action, ...(leaseId ? { leaseId } : {}), at: Date.now(),
       error: `${why} Nothing was run. (${code})`,
-      data: { code, via: "runtime" },
+      data: { code, via: "runtime", retryable, ...(extra?.next ? { next: extra.next } : {}) },
     };
   }
 
@@ -412,11 +432,42 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
   const incomplete = (action: string, leaseId: string | undefined, what: string): ComputerReceipt =>
     refused(action, leaseId, "invalid_params", `Every ${action} goes through the Scout runtime under a lease, and this one cannot: ${what}`);
 
+  async function runtimeCapabilitiesDetailed(options: { autoStart?: boolean; agent?: string } = {}): Promise<ComputerRuntimeCapabilitiesResult> {
+    let result: ComputerRuntimeCapabilitiesResult;
+    if (runtimeCapability && Date.now() - runtimeCapability.at < RUNTIME_CAPABILITY_TTL_MS) {
+      result = runtimeCapability.result;
+    } else {
+      result = await readComputerRuntimeCapabilitiesDetailed(runtimeRequest);
+      runtimeCapability = { at: Date.now(), result };
+    }
+    if (!result.ok && options.autoStart && result.runtimeReached && result.code === "host_agent_unavailable") {
+      const startAnswer = await runtimeRequest("POST", "/start", {
+        wait: true,
+        timeoutMs: 6_000,
+        ...(options.agent?.trim() ? { agent: options.agent.trim() } : {}),
+      }).catch(() => null);
+      if (startAnswer && startAnswer.status === 200) {
+        runtimeCapability = undefined;
+        result = await readComputerRuntimeCapabilitiesDetailed(runtimeRequest);
+        runtimeCapability = { at: Date.now(), result };
+      } else if (startAnswer && startAnswer.status !== 404) {
+        const body = startAnswer.body && typeof startAnswer.body === "object" && !Array.isArray(startAnswer.body)
+          ? startAnswer.body as Record<string, unknown>
+          : {};
+        const code = typeof body.error === "string" && body.error ? body.error : result.code;
+        const detail = typeof body.detail === "string" && body.detail ? body.detail : result.detail;
+        const retryable = typeof body.retryable === "boolean" ? body.retryable : undefined;
+        const next = typeof body.next === "string" && body.next ? body.next : undefined;
+        result = { ok: false, code, detail, runtimeReached: true, ...(retryable !== undefined ? { retryable } : {}), ...(next ? { next } : {}) };
+        runtimeCapability = { at: Date.now(), result };
+      }
+    }
+    return result;
+  }
+
   async function runtimeCapabilities(): Promise<ComputerRuntimeCapabilities | null> {
-    if (runtimeCapability && Date.now() - runtimeCapability.at < RUNTIME_CAPABILITY_TTL_MS) return runtimeCapability.value;
-    const value = await readComputerRuntimeCapabilities(runtimeRequest);
-    runtimeCapability = { at: Date.now(), value };
-    return value;
+    const detailed = await runtimeCapabilitiesDetailed();
+    return detailed.ok ? detailed.capabilities : null;
   }
 
   /** Whether the agent serves leased computer use and has one of `methods`. */
@@ -482,12 +533,23 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     }
     const code = typeof body.error === "string" ? body.error : `http_${answer.status}`;
     const detail = typeof body.detail === "string" && body.detail ? body.detail : "The host refused the call.";
+    const retryable = typeof body.retryable === "boolean" ? body.retryable : RETRYABLE_CODES.has(code);
+    const next = code === "lease_pending"
+      ? DRIVE_CONSENT_PENDING_NEXT
+      : (typeof body.next === "string" && body.next ? body.next : undefined);
     if (["lease_unknown", "lease_refused", "lease_ended", "lease_stopped", "drive_token_mismatch"].includes(code) && leaseId) endRuntimeLease(leaseId, code, detail);
     return {
       ...base,
       ok: false,
       error: code === "lease_pending" ? `${DRIVE_CONSENT_PENDING_NEXT} (lease_pending)` : `${detail} (${code})`,
-      data: { code, status: answer.status, via: "runtime", ...(code === "lease_pending" ? { consent: "pending", next: DRIVE_CONSENT_PENDING_NEXT } : {}) },
+      data: {
+        code,
+        status: answer.status,
+        via: "runtime",
+        retryable,
+        ...(code === "lease_pending" ? { consent: "pending" } : {}),
+        ...(next ? { next } : {}),
+      },
     };
   }
 
@@ -504,8 +566,9 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
 
   /** The host's window order. It needs no lease: the agent asks for the token only, which the runtime holds. */
   async function windowOrder(action: string): Promise<ComputerReceipt> {
-    const capabilities = await runtimeCapabilities();
-    if (!capabilities) return refused(action, undefined, "host_agent_unavailable", NO_HOST);
+    const detailed = await runtimeCapabilitiesDetailed({ autoStart: true });
+    if (!detailed.ok) return refused(action, undefined, detailed.code, detailed.detail, { retryable: detailed.retryable, next: detailed.next });
+    const capabilities = detailed.capabilities;
     if (!capabilities.leased || !capabilities.methods.has("windows.order")) {
       return refused(action, undefined, "host_agent_unsupported", "This host's Scout Computer does not serve windows.order.");
     }
@@ -635,10 +698,14 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
 
   return {
     async status(): Promise<ComputerStatus> {
-      const capabilities = await runtimeCapabilities();
-      if (!capabilities) {
-        return { source: "scout-computer", available: false, agentConnected: false, driveState: "disconnected", activeLeaseId: null, reason: NO_HOST };
+      const detailed = await runtimeCapabilitiesDetailed();
+      if (!detailed.ok) {
+        const reason = detailed.code === "host_agent_unavailable"
+          ? detailed.detail
+          : `${detailed.detail} (${detailed.code})`;
+        return { source: "scout-computer", available: false, agentConnected: false, driveState: "disconnected", activeLeaseId: null, reason };
       }
+      const capabilities = detailed.capabilities;
       // The agent holds the grants, so its own report is the one that counts.
       // One token-only read on its own connection, closed after the answer.
       const [drive, snapshot] = await Promise.all([
@@ -668,6 +735,18 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       };
     },
 
+    async start(opts = {}): Promise<ComputerReceipt> {
+      runtimeCapability = undefined;
+      const answer = await runtimeRequest("POST", "/start", {
+        ...(opts.wait !== undefined ? { wait: opts.wait } : {}),
+        ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+        ...(opts.agent?.trim() ? { agent: opts.agent.trim() } : {}),
+      }).catch(() => null);
+      const receipt = runtimeReceipt("start", answer);
+      if (receipt.ok) runtimeCapability = undefined;
+      return receipt;
+    },
+
     async driveStatus() {
       const viaRuntime = await runtimeDriveStatus();
       return viaRuntime ? { connected: true, ...viaRuntime } : { connected: false, state: "disconnected", leases: [] };
@@ -675,20 +754,33 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
 
     async driveBegin(opts): Promise<ComputerReceipt> {
       const at = Date.now();
-      const refuse = (error: string, code: string): ComputerReceipt =>
-        ({ source: "scout-computer", ok: false, action: "drive_begin", error: `${error} No lease was begun. (${code})`, data: { code, via: "runtime" }, at });
+      const refuse = (error: string, code: string, extra?: { retryable?: boolean; next?: string }): ComputerReceipt => ({
+        source: "scout-computer",
+        ok: false,
+        action: "drive_begin",
+        error: `${error} No lease was begun. (${code})`,
+        data: {
+          code,
+          via: "runtime",
+          retryable: extra?.retryable ?? RETRYABLE_CODES.has(code),
+          ...(extra?.next ? { next: extra.next } : {}),
+        },
+        at,
+      });
       const joinScreen = opts.joinScreen?.trim() || undefined;
       const joinRole = opts.joinRole;
       const joining = joinScreen !== undefined || joinRole !== undefined;
       if (joining && (!joinScreen || (joinRole !== "watch" && joinRole !== "act"))) {
         return refuse("Joining an agent screen takes joinScreen (the screen id) and joinRole (watch or act) together.", "invalid_params");
       }
-      const capabilities = await runtimeCapabilities();
-      if (capabilities && !capabilities.leased) return refuse(NO_LEASED_HOST, "host_agent_unsupported");
+      const agent = opts.agent?.trim() || process.env.OPENSCOUT_AGENT?.trim() || "scout";
+      const detailed = await runtimeCapabilitiesDetailed({ autoStart: Boolean(opts.targets?.length), agent });
+      if (detailed.ok && !detailed.capabilities.leased) return refuse(NO_LEASED_HOST, "host_agent_unsupported");
       if (!opts.targets?.length) {
         return refuse("Every lease is scoped: pass targets, the app bundle ids the run may touch (such as com.apple.Safari), or agent-screen for the agent's own screen.", "scoped_lease_required");
       }
-      if (!capabilities) return refuse(NO_HOST, "host_agent_unavailable");
+      if (!detailed.ok) return refuse(detailed.detail, detailed.code, { retryable: detailed.retryable, next: detailed.next });
+      const capabilities = detailed.capabilities;
       if (!capabilities.methods.has("drive.begin")) return refuse("This host's Scout Computer does not serve drive.begin under a lease.", "host_agent_unsupported");
       if (joining && !capabilities.methods.has(SHARED_SCREEN_METHOD)) {
         return refuse("This host's Scout Computer does not serve shared agent screens, so a screen cannot be joined.", "host_agent_unsupported");

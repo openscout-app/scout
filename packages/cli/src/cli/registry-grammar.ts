@@ -51,6 +51,21 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
     "drag": node(),
     "ocr": node(),
   }),
+  "sandbox": node("--all --dry-run", {
+    "doctor": node(),
+    "ls": node("--all"),
+    "list": node("--all"),
+    "describe": node(),
+    "reclaim": node("--dry-run"),
+  }),
+  "wag": node("--aud= --create --hosted --init --iss= --issuer= --jwks-file= --nickname= --scope= --sub= --ttl=", {
+    "status": node(),
+    "jwks": node("--init"),
+    "rotate": node(),
+    "workload-id": node("--create"),
+    "mint": node("--sub= --aud= --scope= --ttl= --issuer= --nickname= --hosted"),
+    "verify": node("--aud= --iss= --jwks-file="),
+  }),
   "wm": node("--display= --eval= --no-raise --region=", {
     "stage": node(),
     "run": node(),
@@ -68,6 +83,7 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
   "role": node("--actor= --agent= --all --allow-multiple --by= --checkpoint= --intent= --kind= --limit= --mission= --note= --project= --role= --standing --status=", { "catalog": node(), "list": node(), "assign": node(), "revoke": node(), "log": node(), "log-append": node() }),
   "env": node("--context-root="),
   "home": node("--dry-run", { "status": node(), "migrate": node("--dry-run") }),
+  "storage": node("--dry-run --prune", { "status": node(), "prune": node("--dry-run") }),
   "instance": node("--force --purge", { "list": node(), "release": node(), "repair": node() }),
   "whoami": node("--context-root="),
   "here": node("--context-root= --label= --open --title -o -t"),
@@ -91,7 +107,7 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
   "reply": node("--ref= --to= --progress --failed --waiting-on= --waiting-ref= --image= --request-id= --as= --cwd="),
   "skills": node("--all --on=", { "setup": node(), "new": node(), "edit": node(), "path": node(), "fork": node(), "add": node("--as=") }),
   "run": node("--project= --harness= --on= --request-id= --dry-run"),
-  "ask": node("--skill= --operator --fyi --cancel --continue= --default-action= --window= --option= --because= --permission --image= --decision= --subject= --alias-host= --alias-project= --as= --background --body-file= --channel= --completion= --context-root= --continue-for= --effort= --foreground --harness= --host= --join-to= --label= --labels= --model= --new --no-wait --notify --on= --placement= --profile= --project= --prompt-file= --reasoning-effort= --ref= --reply-mode= --request-id= --role= --runtime= --session= --timeout= --to="),
+  "ask": node("--skill= --operator --fyi --cancel --continue= --default-action= --window= --option= --because= --permission --image= --decision= --subject= --alias-host= --alias-project= --as= --background --body-file= --channel= --completion= --context-root= --continue-for= --effort= --foreground --harness= --host= --join-to= --label= --labels= --model= --new --no-wait --notify --on= --placement= --profile= --project= --prompt-file= --reasoning-effort= --ref= --reply-mode= --request-id= --role= --runtime= --sandbox= --session= --timeout= --to="),
   "roster": node("--dry-run --reset", { "list": node(), "ls": node(), "project": node(), "import": node(), "resolve": node() }),
   "show": node("--caption="),
   "room": node("", {

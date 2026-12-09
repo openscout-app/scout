@@ -1,22 +1,21 @@
 /**
- * Isolated background Role Materializer, durable SQL role state, and viewer
- * cursor store.
+ * Isolated background Role Materializer, ephemeral in-memory view cache, and
+ * viewer cursor store.
  *
  * Key invariants:
  * - User/agent-authored `routine.ts` executes ONLY inside an isolated child
  *   `bun` subprocess via `execSystemFile` (never `import()`ed in broker).
+ * - Materialized role views are mutable, disposable in-memory cache entries
+ *   (one latest entry per workspace + role, overwritten in place) — never
+ *   persisted as append-only state on disk.
  * - Monotonic published `generation` per (workspace, role) fences publication
  *   so a slower/older run can never overwrite newer published state.
- * - Original `materializedAt` (`aggregatedAt`) is strictly preserved on reuse.
- * - Durable `role_working_state` uses monotonic `revision` CAS + 16 KB hard cap.
+ * - `role_working_state` uses monotonic `revision` CAS + 16 KB hard cap.
  * - `role_viewer_cursors` advances monotonically via explicit `markSeen` (GET is
  *   100% side-effect-free), and `leftCutIds` is gated strictly on
  *   `collected[source].coverage === "complete"`.
  */
 
-import { mkdirSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { Database } from "bun:sqlite";
 import {
   DEFAULT_SCOPE_TAXONOMY,
   type CitedRef,
@@ -36,12 +35,13 @@ import {
 } from "@openscout/protocol";
 import type { LocalEveRoleRecord } from "./eve-role-store.js";
 import { sliceLiveByScope } from "./scope-facets.js";
-import { resolveOpenScoutHomeForEnv } from "./support-paths.js";
 import { execSystemFile, ProbeCommandError } from "./system-probes/exec.js";
 
 export const MATERIALIZATIONS_DB_ENV = "OPENSCOUT_MATERIALIZATIONS_DB";
 export const MAX_WORKING_STATE_BYTES = 16 * 1024;
 export const MAX_VIEWER_CURSOR_ITEMS = 1_000;
+export const DEFAULT_ROLE_BACKGROUND_INTERVAL_MS = 5 * 60_000;
+export const DEFAULT_UNCONFIGURED_DEBOUNCE_SEC = 15 * 60;
 
 export type MaterializationStoreOptions = {
   path?: string;
@@ -66,221 +66,44 @@ export type ViewerCursorRecord = {
   truncated: boolean;
 };
 
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS role_materializations (
-  workspace_id TEXT NOT NULL DEFAULT 'default',
-  owner_id TEXT NOT NULL DEFAULT 'operator',
-  role_slug TEXT NOT NULL,
-  generation INTEGER NOT NULL DEFAULT 1,
-  scope_expr TEXT NOT NULL,
-  state_hash TEXT NOT NULL,
-  definition_digest TEXT,
-  mode TEXT NOT NULL,
-  payload_json TEXT NOT NULL,
-  cited_refs_json TEXT NOT NULL DEFAULT '[]',
-  snapshot_item_ids_json TEXT NOT NULL DEFAULT '[]',
-  snapshot_items_json TEXT NOT NULL DEFAULT '{}',
-  source_collected_json TEXT NOT NULL DEFAULT '{}',
-  artifact_path TEXT,
-  duration_ms INTEGER NOT NULL,
-  materialized_at INTEGER NOT NULL,
-  PRIMARY KEY (workspace_id, role_slug, generation)
-);
-CREATE INDEX IF NOT EXISTS role_materializations_latest_idx
-  ON role_materializations (workspace_id, role_slug, generation DESC);
-CREATE INDEX IF NOT EXISTS role_materializations_hash_idx
-  ON role_materializations (workspace_id, role_slug, state_hash, generation DESC);
-
-CREATE TABLE IF NOT EXISTS role_materialization_runs (
-  workspace_id TEXT NOT NULL DEFAULT 'default',
-  role_slug TEXT NOT NULL,
-  last_attempt_at INTEGER,
-  last_error_json TEXT,
-  throttle_reason TEXT,
-  recent_starts_json TEXT NOT NULL DEFAULT '[]',
-  PRIMARY KEY (workspace_id, role_slug)
-);
-
-CREATE TABLE IF NOT EXISTS role_working_state (
-  workspace_id TEXT NOT NULL DEFAULT 'default',
-  role_slug TEXT NOT NULL,
-  revision INTEGER NOT NULL DEFAULT 0,
-  state_json TEXT NOT NULL DEFAULT '{}',
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY (workspace_id, role_slug)
-);
-
-CREATE TABLE IF NOT EXISTS role_viewer_cursors (
-  workspace_id TEXT NOT NULL DEFAULT 'default',
-  viewer_id TEXT NOT NULL,
-  role_slug TEXT NOT NULL,
-  last_seen_at INTEGER NOT NULL,
-  last_seen_generation INTEGER NOT NULL DEFAULT 0,
-  last_seen_items_json TEXT NOT NULL DEFAULT '{}',
-  truncated INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (workspace_id, viewer_id, role_slug)
-);
-`;
-
-const SCHEMA_VERSION = 3;
-
-export function resolveMaterializationsDbPath(env: Record<string, string | undefined> = process.env): string {
-  const explicit = env[MATERIALIZATIONS_DB_ENV]?.trim();
-  if (explicit) return explicit;
-  // Durable role state lives under roles/ rather than a disposable cache/ directory.
-  return join(resolveOpenScoutHomeForEnv(env), "roles", "role-state.sqlite");
+export function resolveMaterializationsDbPath(_env: Record<string, string | undefined> = process.env): string {
+  // Materialized role views are ephemeral in-memory caches, not durable state.
+  return ":memory:";
 }
 
-function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
-  if (!raw) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
+function roleKey(workspaceId: string, roleSlug: string): string {
+  return `${workspaceId}\0${roleSlug}`;
 }
 
-type MaterializationRow = {
-  workspace_id: string;
-  owner_id: string;
-  role_slug: string;
-  generation?: number | null;
-  scope_expr: string;
-  state_hash: string;
-  definition_digest?: string | null;
-  mode: string;
-  payload_json: string;
-  cited_refs_json: string;
-  snapshot_item_ids_json: string;
-  snapshot_items_json?: string | null;
-  source_collected_json: string;
-  artifact_path: string | null;
-  duration_ms: number;
-  materialized_at: number;
-};
-
-type RunRow = {
-  last_attempt_at: number | null;
-  last_error_json: string | null;
-  throttle_reason: string | null;
-  recent_starts_json: string;
-};
-
-type WorkingStateRow = {
-  workspace_id: string;
-  role_slug: string;
-  revision: number;
-  state_json: string;
-  updated_at: number;
-};
-
-type CursorRow = {
-  workspace_id: string;
-  viewer_id: string;
-  role_slug: string;
-  last_seen_at: number;
-  last_seen_generation: number;
-  last_seen_items_json: string;
-  truncated: number;
-};
-
-function rowToRecord(row: MaterializationRow): RoleMaterializationRecord {
-  return {
-    workspaceId: row.workspace_id,
-    ownerId: row.owner_id,
-    roleSlug: row.role_slug,
-    generation: row.generation ?? 1,
-    scopeExpr: row.scope_expr,
-    stateHash: row.state_hash,
-    definitionDigest: row.definition_digest ?? null,
-    mode: (row.mode === "agent" || row.mode === "hybrid" ? row.mode : "script") as RoleMaterializerMode,
-    payload: safeJsonParse<Record<string, unknown>>(row.payload_json, {}),
-    citedRefs: safeJsonParse<CitedRef[]>(row.cited_refs_json, []),
-    snapshotItemIds: safeJsonParse<string[]>(row.snapshot_item_ids_json, []),
-    snapshotItems: safeJsonParse<Record<string, { kind: string; fingerprint: string }>>(row.snapshot_items_json, {}),
-    sourceCollected: safeJsonParse<Record<string, SourceCollectionStatus>>(row.source_collected_json, {}),
-    artifactPath: row.artifact_path,
-    durationMs: row.duration_ms,
-    materializedAt: row.materialized_at,
-  };
+function cursorKey(workspaceId: string, viewerId: string, roleSlug: string): string {
+  return `${workspaceId}\0${viewerId}\0${roleSlug}`;
 }
 
-type SqliteDatabase = Database & {
-  transaction<TArgs extends unknown[], TResult>(callback: (...args: TArgs) => TResult): (...args: TArgs) => TResult;
-};
-
-export class SqliteMaterializationStore implements MaterializationStore {
+/**
+ * Mutable in-memory cache for role view materializations, working state, run
+ * throttles, and viewer cursors. Keeps at most one latest view entry per
+ * (workspace, role) overwritten in place and writes nothing to disk.
+ */
+export class InMemoryMaterializationStore implements MaterializationStore {
   readonly path: string;
-  private readonly db: SqliteDatabase;
+  private readonly latestByRole = new Map<string, RoleMaterializationRecord>();
+  private readonly runStates = new Map<string, RoleRunState>();
+  private readonly workingStates = new Map<string, RoleWorkingStateRecord>();
+  private readonly viewerCursors = new Map<string, ViewerCursorRecord>();
 
-  constructor(options: MaterializationStoreOptions = {}) {
-    this.path = options.path ?? resolveMaterializationsDbPath(options.env ?? process.env);
-    if (this.path !== ":memory:") mkdirSync(dirname(this.path), { recursive: true });
-    this.db = new Database(this.path, { create: true }) as SqliteDatabase;
-    this.db.exec("PRAGMA busy_timeout = 5000;");
-    if (this.path !== ":memory:") this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
-    this.migrate();
+  constructor(_options: MaterializationStoreOptions = {}) {
+    this.path = ":memory:";
   }
 
   close(): void {
-    this.db.close();
-  }
-
-  private migrate(): void {
-    const version = (this.db.query("PRAGMA user_version").get() as { user_version: number }).user_version;
-    if (version >= SCHEMA_VERSION) return;
-    this.db.transaction(() => {
-      if (version === 0) {
-        this.db.exec(SCHEMA);
-      } else {
-        const cols = new Set(
-          (this.db.query("PRAGMA table_info(role_materializations)").all() as Array<{ name: string }>).map((c) => c.name),
-        );
-        if (!cols.has("definition_digest")) {
-          this.db.exec("ALTER TABLE role_materializations ADD COLUMN definition_digest TEXT");
-        }
-        if (!cols.has("generation")) {
-          this.db.exec("ALTER TABLE role_materializations ADD COLUMN generation INTEGER NOT NULL DEFAULT 1");
-        }
-        if (!cols.has("snapshot_items_json")) {
-          this.db.exec("ALTER TABLE role_materializations ADD COLUMN snapshot_items_json TEXT NOT NULL DEFAULT '{}'");
-        }
-        this.db.exec(`
-          CREATE TABLE IF NOT EXISTS role_working_state (
-            workspace_id TEXT NOT NULL DEFAULT 'default',
-            role_slug TEXT NOT NULL,
-            revision INTEGER NOT NULL DEFAULT 0,
-            state_json TEXT NOT NULL DEFAULT '{}',
-            updated_at INTEGER NOT NULL,
-            PRIMARY KEY (workspace_id, role_slug)
-          );
-          CREATE TABLE IF NOT EXISTS role_viewer_cursors (
-            workspace_id TEXT NOT NULL DEFAULT 'default',
-            viewer_id TEXT NOT NULL,
-            role_slug TEXT NOT NULL,
-            last_seen_at INTEGER NOT NULL,
-            last_seen_generation INTEGER NOT NULL DEFAULT 0,
-            last_seen_items_json TEXT NOT NULL DEFAULT '{}',
-            truncated INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (workspace_id, viewer_id, role_slug)
-          );
-          CREATE INDEX IF NOT EXISTS role_materializations_hash_idx
-            ON role_materializations (workspace_id, role_slug, state_hash, generation DESC);
-        `);
-      }
-      this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-    })();
+    this.latestByRole.clear();
+    this.runStates.clear();
+    this.workingStates.clear();
+    this.viewerCursors.clear();
   }
 
   async getLatest(roleSlug: string, workspaceId = "default"): Promise<RoleMaterializationRecord | null> {
-    const row = this.db
-      .query(
-        `SELECT * FROM role_materializations
-         WHERE workspace_id = ? AND role_slug = ?
-         ORDER BY generation DESC, materialized_at DESC LIMIT 1`,
-      )
-      .get(workspaceId, roleSlug) as MaterializationRow | null;
-    return row ? rowToRecord(row) : null;
+    return this.latestByRole.get(roleKey(workspaceId, roleSlug)) ?? null;
   }
 
   async getByStateHash(
@@ -288,60 +111,21 @@ export class SqliteMaterializationStore implements MaterializationStore {
     stateHash: string,
     workspaceId = "default",
   ): Promise<RoleMaterializationRecord | null> {
-    const row = this.db
-      .query(
-        `SELECT * FROM role_materializations
-         WHERE workspace_id = ? AND role_slug = ? AND state_hash = ?
-         ORDER BY generation DESC LIMIT 1`,
-      )
-      .get(workspaceId, roleSlug, stateHash) as MaterializationRow | null;
-    return row ? rowToRecord(row) : null;
+    const latest = this.latestByRole.get(roleKey(workspaceId, roleSlug));
+    if (!latest || latest.stateHash !== stateHash) return null;
+    return latest;
   }
 
   async put(record: RoleMaterializationRecord): Promise<void> {
-    this.db
-      .query(`
-        INSERT INTO role_materializations
-          (workspace_id, owner_id, role_slug, generation, scope_expr, state_hash, definition_digest, mode, payload_json, cited_refs_json, snapshot_item_ids_json, snapshot_items_json, source_collected_json, artifact_path, duration_ms, materialized_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(workspace_id, role_slug, generation) DO UPDATE SET
-          owner_id = excluded.owner_id,
-          scope_expr = excluded.scope_expr,
-          state_hash = excluded.state_hash,
-          definition_digest = excluded.definition_digest,
-          mode = excluded.mode,
-          payload_json = excluded.payload_json,
-          cited_refs_json = excluded.cited_refs_json,
-          snapshot_item_ids_json = excluded.snapshot_item_ids_json,
-          snapshot_items_json = excluded.snapshot_items_json,
-          source_collected_json = excluded.source_collected_json,
-          artifact_path = excluded.artifact_path,
-          duration_ms = excluded.duration_ms,
-          materialized_at = excluded.materialized_at
-      `)
-      .run(
-        record.workspaceId,
-        record.ownerId,
-        record.roleSlug,
-        record.generation,
-        record.scopeExpr,
-        record.stateHash,
-        record.definitionDigest ?? null,
-        record.mode,
-        JSON.stringify(record.payload),
-        JSON.stringify(record.citedRefs),
-        JSON.stringify(record.snapshotItemIds),
-        JSON.stringify(record.snapshotItems ?? {}),
-        JSON.stringify(record.sourceCollected),
-        record.artifactPath,
-        record.durationMs,
-        record.materializedAt,
-      );
+    this.latestByRole.set(roleKey(record.workspaceId, record.roleSlug), {
+      ...record,
+      snapshotItems: {},
+    });
   }
 
   /**
-   * Atomically publishes a new generation fenced against stale/concurrent writers,
-   * optionally committing a CAS-protected workingState update in the same transaction.
+   * Atomically replaces the mutable latest view entry fenced against stale or
+   * concurrent writers, optionally committing a CAS-protected workingState update.
    */
   publishFenced(options: {
     expectedPriorGeneration: number;
@@ -361,108 +145,47 @@ export class SqliteMaterializationStore implements MaterializationStore {
       }
     }
 
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const maxRow = this.db
-        .query("SELECT COALESCE(MAX(generation), 0) AS max_gen FROM role_materializations WHERE workspace_id = ? AND role_slug = ?")
-        .get(record.workspaceId, record.roleSlug) as { max_gen: number };
-      if (maxRow.max_gen !== expectedPriorGeneration) {
-        this.db.exec("ROLLBACK");
-        return { ok: false, code: "stale_generation" };
-      }
-
-      if (workingStateUpdate) {
-        const currentWs = this.db
-          .query("SELECT revision FROM role_working_state WHERE workspace_id = ? AND role_slug = ?")
-          .get(record.workspaceId, record.roleSlug) as { revision: number } | null;
-        const currentRev = currentWs?.revision ?? 0;
-        if (currentRev !== workingStateUpdate.expectedRevision) {
-          this.db.exec("ROLLBACK");
-          return { ok: false, code: "working_state_conflict" };
-        }
-        const nextRev = currentRev + 1;
-        const nextJson = JSON.stringify(workingStateUpdate.nextState ?? {});
-        this.db
-          .query(`
-            INSERT INTO role_working_state (workspace_id, role_slug, revision, state_json, updated_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(workspace_id, role_slug) DO UPDATE SET
-              revision = excluded.revision,
-              state_json = excluded.state_json,
-              updated_at = excluded.updated_at
-          `)
-          .run(record.workspaceId, record.roleSlug, nextRev, nextJson, workingStateUpdate.updatedAt);
-      }
-
-      const nextGen = maxRow.max_gen + 1;
-      const published: RoleMaterializationRecord = { ...record, generation: nextGen };
-      this.db
-        .query(`
-          INSERT INTO role_materializations
-            (workspace_id, owner_id, role_slug, generation, scope_expr, state_hash, definition_digest, mode, payload_json, cited_refs_json, snapshot_item_ids_json, snapshot_items_json, source_collected_json, artifact_path, duration_ms, materialized_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `)
-        .run(
-          published.workspaceId,
-          published.ownerId,
-          published.roleSlug,
-          published.generation,
-          published.scopeExpr,
-          published.stateHash,
-          published.definitionDigest ?? null,
-          published.mode,
-          JSON.stringify(published.payload),
-          JSON.stringify(published.citedRefs),
-          JSON.stringify(published.snapshotItemIds),
-          JSON.stringify(published.snapshotItems ?? {}),
-          JSON.stringify(published.sourceCollected),
-          published.artifactPath,
-          published.durationMs,
-          published.materializedAt,
-        );
-
-      this.db.exec("COMMIT");
-      return { ok: true, record: published };
-    } catch (error) {
-      try {
-        this.db.exec("ROLLBACK");
-      } catch {
-        // ignore rollback failure
-      }
-      throw error;
+    const key = roleKey(record.workspaceId, record.roleSlug);
+    const current = this.latestByRole.get(key);
+    const currentGen = current?.generation ?? 0;
+    if (currentGen !== expectedPriorGeneration) {
+      return { ok: false, code: "stale_generation" };
     }
+
+    if (workingStateUpdate) {
+      const currentWs = this.workingStates.get(key);
+      const currentRev = currentWs?.revision ?? 0;
+      if (currentRev !== workingStateUpdate.expectedRevision) {
+        return { ok: false, code: "working_state_conflict" };
+      }
+      this.workingStates.set(key, {
+        workspaceId: record.workspaceId,
+        roleSlug: record.roleSlug,
+        revision: currentRev + 1,
+        state: workingStateUpdate.nextState ? { ...workingStateUpdate.nextState } : {},
+        updatedAt: workingStateUpdate.updatedAt,
+      });
+    }
+
+    const published: RoleMaterializationRecord = {
+      ...record,
+      generation: currentGen + 1,
+      snapshotItems: {},
+    };
+    this.latestByRole.set(key, published);
+    return { ok: true, record: published };
   }
 
   getWorkingState(roleSlug: string, workspaceId = "default"): RoleWorkingStateRecord {
-    const row = this.db
-      .query("SELECT * FROM role_working_state WHERE workspace_id = ? AND role_slug = ?")
-      .get(workspaceId, roleSlug) as WorkingStateRow | null;
-    if (!row) {
+    const existing = this.workingStates.get(roleKey(workspaceId, roleSlug));
+    if (!existing) {
       return { workspaceId, roleSlug, revision: 0, state: {}, updatedAt: 0 };
     }
-    return {
-      workspaceId: row.workspace_id,
-      roleSlug: row.role_slug,
-      revision: row.revision,
-      state: safeJsonParse<Record<string, unknown>>(row.state_json, {}),
-      updatedAt: row.updated_at,
-    };
+    return existing;
   }
 
   getViewerCursor(viewerId: string, roleSlug: string, workspaceId = "default"): ViewerCursorRecord | null {
-    const row = this.db
-      .query("SELECT * FROM role_viewer_cursors WHERE workspace_id = ? AND viewer_id = ? AND role_slug = ?")
-      .get(workspaceId, viewerId, roleSlug) as CursorRow | null;
-    if (!row) return null;
-    return {
-      workspaceId: row.workspace_id,
-      viewerId: row.viewer_id,
-      roleSlug: row.role_slug,
-      lastSeenAt: row.last_seen_at,
-      lastSeenGeneration: row.last_seen_generation,
-      lastSeenItems: safeJsonParse<Record<string, { kind: string; fingerprint: string }>>(row.last_seen_items_json, {}),
-      truncated: row.truncated === 1,
-    };
+    return this.viewerCursors.get(cursorKey(workspaceId, viewerId, roleSlug)) ?? null;
   }
 
   /**
@@ -478,91 +201,50 @@ export class SqliteMaterializationStore implements MaterializationStore {
     seenAt: number;
   }): { advanced: boolean; cursor: ViewerCursorRecord } {
     const workspaceId = input.workspaceId ?? "default";
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const existing = this.getViewerCursor(input.viewerId, input.roleSlug, workspaceId);
-      if (existing && input.generation < existing.lastSeenGeneration) {
-        this.db.exec("COMMIT");
-        return { advanced: false, cursor: existing };
-      }
-      const entries = Object.entries(input.seenItems);
-      const truncated = entries.length > MAX_VIEWER_CURSOR_ITEMS;
-      const bounded = Object.fromEntries(entries.slice(0, MAX_VIEWER_CURSOR_ITEMS));
-      this.db
-        .query(`
-          INSERT INTO role_viewer_cursors
-            (workspace_id, viewer_id, role_slug, last_seen_at, last_seen_generation, last_seen_items_json, truncated)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(workspace_id, viewer_id, role_slug) DO UPDATE SET
-            last_seen_at = excluded.last_seen_at,
-            last_seen_generation = excluded.last_seen_generation,
-            last_seen_items_json = excluded.last_seen_items_json,
-            truncated = excluded.truncated
-        `)
-        .run(workspaceId, input.viewerId, input.roleSlug, input.seenAt, input.generation, JSON.stringify(bounded), truncated ? 1 : 0);
-      this.db.exec("COMMIT");
-      return {
-        advanced: true,
-        cursor: {
-          workspaceId,
-          viewerId: input.viewerId,
-          roleSlug: input.roleSlug,
-          lastSeenAt: input.seenAt,
-          lastSeenGeneration: input.generation,
-          lastSeenItems: bounded,
-          truncated,
-        },
-      };
-    } catch (error) {
-      try {
-        this.db.exec("ROLLBACK");
-      } catch {
-        // ignore
-      }
-      throw error;
+    const key = cursorKey(workspaceId, input.viewerId, input.roleSlug);
+    const existing = this.viewerCursors.get(key);
+    if (existing && input.generation < existing.lastSeenGeneration) {
+      return { advanced: false, cursor: existing };
     }
+    const entries = Object.entries(input.seenItems);
+    const truncated = entries.length > MAX_VIEWER_CURSOR_ITEMS;
+    const bounded = Object.fromEntries(entries.slice(0, MAX_VIEWER_CURSOR_ITEMS));
+    const cursor: ViewerCursorRecord = {
+      workspaceId,
+      viewerId: input.viewerId,
+      roleSlug: input.roleSlug,
+      lastSeenAt: input.seenAt,
+      lastSeenGeneration: input.generation,
+      lastSeenItems: bounded,
+      truncated,
+    };
+    this.viewerCursors.set(key, cursor);
+    return { advanced: true, cursor };
   }
 
   getRunState(roleSlug: string, workspaceId = "default"): RoleRunState {
-    const row = this.db
-      .query("SELECT * FROM role_materialization_runs WHERE workspace_id = ? AND role_slug = ?")
-      .get(workspaceId, roleSlug) as RunRow | null;
-    if (!row) {
+    const existing = this.runStates.get(roleKey(workspaceId, roleSlug));
+    if (!existing) {
       return { lastAttemptAt: null, lastError: null, throttleReason: null, recentStartTimes: [] };
     }
-    return {
-      lastAttemptAt: row.last_attempt_at,
-      lastError: safeJsonParse<RoleMaterializerError | null>(row.last_error_json, null),
-      throttleReason: (row.throttle_reason as RoleMaterializerThrottleReason | null) ?? null,
-      recentStartTimes: safeJsonParse<number[]>(row.recent_starts_json, []),
-    };
+    return existing;
   }
 
   saveRunState(roleSlug: string, state: RoleRunState, workspaceId = "default"): void {
-    this.db
-      .query(`
-        INSERT INTO role_materialization_runs
-          (workspace_id, role_slug, last_attempt_at, last_error_json, throttle_reason, recent_starts_json)
-        VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(workspace_id, role_slug) DO UPDATE SET
-          last_attempt_at = excluded.last_attempt_at,
-          last_error_json = excluded.last_error_json,
-          throttle_reason = excluded.throttle_reason,
-          recent_starts_json = excluded.recent_starts_json
-      `)
-      .run(
-        workspaceId,
-        roleSlug,
-        state.lastAttemptAt,
-        state.lastError ? JSON.stringify(state.lastError) : null,
-        state.throttleReason,
-        JSON.stringify(state.recentStartTimes),
-      );
+    this.runStates.set(roleKey(workspaceId, roleSlug), {
+      lastAttemptAt: state.lastAttemptAt,
+      lastError: state.lastError,
+      throttleReason: state.throttleReason,
+      recentStartTimes: [...state.recentStartTimes],
+    });
   }
 }
 
-export function openMaterializationStore(options: MaterializationStoreOptions = {}): SqliteMaterializationStore {
-  return new SqliteMaterializationStore(options);
+export const SqliteMaterializationStore = InMemoryMaterializationStore;
+export type SqliteMaterializationStore = InMemoryMaterializationStore;
+
+export function openMaterializationStore(options: MaterializationStoreOptions = {}): InMemoryMaterializationStore {
+  return new InMemoryMaterializationStore(options);
 }
 
 export function parseIntervalMs(raw: string | undefined): number | null {
@@ -643,14 +325,19 @@ export function shouldMaterializeRole(options: {
     return { run: true, reason: "definition_changed" };
   }
   const triggers = role.routine?.triggers;
-  if (latest.stateHash !== currentStateHash) {
-    const debounceMs = (triggers?.onScopeChange?.debounceSec ?? 90) * 1000;
+  const everyMs = parseIntervalMs(triggers?.every);
+  const scopeChangeEnabled =
+    triggers?.onScopeChange !== undefined ||
+    (everyMs === null && triggers === undefined);
+  if (scopeChangeEnabled && latest.stateHash !== currentStateHash) {
+    const debounceSec =
+      triggers?.onScopeChange?.debounceSec ?? DEFAULT_UNCONFIGURED_DEBOUNCE_SEC;
+    const debounceMs = debounceSec * 1000;
     if (runState.lastAttemptAt !== null && nowMs - runState.lastAttemptAt < debounceMs) {
       return { run: false, reason: "debouncing" };
     }
     return { run: true, reason: "scope_changed" };
   }
-  const everyMs = parseIntervalMs(triggers?.every);
   if (everyMs !== null && nowMs - latest.materializedAt >= everyMs) {
     return { run: true, reason: "interval_elapsed" };
   }
@@ -1121,38 +808,6 @@ export class RoleMaterializer {
         return latest;
       }
 
-      // Only reuse an older historical stateHash for stateless roles (workingState.revision === 0)
-      // when definitionDigest matches — and PRESERVE the original materializedAt (aggregatedAt)
-      // while advancing published generation cleanly so we never lie about when it aggregated.
-      if (decision.reason === "scope_changed" && priorWorkingState.revision === 0) {
-        const exactCached = await this.store.getByStateHash(role.slug, sliced.stateHash, role.workspaceId);
-        if (exactCached && (!role.definitionDigest || exactCached.definitionDigest === role.definitionDigest)) {
-          reason = "cache_hit";
-          const republished = this.store.publishFenced({
-            expectedPriorGeneration: latest?.generation ?? 0,
-            record: {
-              workspaceId: exactCached.workspaceId,
-              ownerId: exactCached.ownerId,
-              roleSlug: exactCached.roleSlug,
-              scopeExpr: exactCached.scopeExpr,
-              stateHash: exactCached.stateHash,
-              definitionDigest: exactCached.definitionDigest ?? null,
-              mode: exactCached.mode,
-              payload: exactCached.payload,
-              citedRefs: exactCached.citedRefs,
-              snapshotItemIds: exactCached.snapshotItemIds,
-              snapshotItems: exactCached.snapshotItems,
-              sourceCollected: exactCached.sourceCollected,
-              artifactPath: exactCached.artifactPath,
-              durationMs: exactCached.durationMs,
-              // Preserve the TRUE original aggregation timestamp!
-              materializedAt: exactCached.materializedAt,
-            },
-          });
-          return republished.ok ? republished.record : await this.store.getLatest(role.slug, role.workspaceId);
-        }
-      }
-
       ran = true;
       reason = decision.reason;
       const hourAgo = nowMs - 3_600_000;
@@ -1181,7 +836,6 @@ export class RoleMaterializer {
           timeoutMs,
         });
         const finishedAt = this.now();
-        const snapshotItems = buildSnapshotItemMap(sliced.live);
         const published = this.store.publishFenced({
           expectedPriorGeneration: latest?.generation ?? 0,
           record: {
@@ -1195,7 +849,7 @@ export class RoleMaterializer {
             payload: out.payload,
             citedRefs: out.citedRefs,
             snapshotItemIds: Array.from(sliced.itemFingerprints.keys()).sort(),
-            snapshotItems,
+            snapshotItems: {},
             sourceCollected: collected,
             artifactPath: out.artifactPath,
             durationMs: Math.max(0, finishedAt - startedAt),

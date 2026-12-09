@@ -481,3 +481,46 @@ as one compare-and-set under its writer. Two callers cannot both win.
 - A whole-record write through `POST /v1/collaboration/records` keeps the
   stored claim. A write that gives an actively claimed item to another owner
   returns the same 409. A done or cancelled item holds no claim.
+
+## Harness detection and open standards
+
+Scout sits under the coding-agent harnesses people already run, so it should
+not require every harness to add Scout-specific environment variables just to
+be recognized in `scout whoami`, `scout here`, `scout feedback`, or shared MCP
+sessions.
+
+Scout checks signals in this order:
+
+1. **Open environment convention (`AI_AGENT` / `AGENT`):** export
+   `AI_AGENT=<slug>` or `AGENT=<slug>` (such as `claude`, `codex`, `grok`,
+   `opencode`, `kimi`, `pi`, `cursor`, `devin`, `antigravity`, `flue`, or
+   `hermes`; versioned slugs such as `claude-code_2.1_agent` are normalized).
+2. **Vendor-native markers:** standard host environment variables exported by
+   the harness itself (for example `CLAUDECODE`, `CODEX_THREAD_ID`,
+   `GROK_AGENT` / `GROK_SESSION_ID`, `OPENCODE`, `CURSOR_AGENT`,
+   `ANTIGRAVITY_AGENT`, `CHISEL_SESSION_DB`).
+3. **Terminal open standards (OSC 7501 / OSC 7577):** when running inside a
+   Rex pane (`REX_BLOCK`), Scout reads OSC 7501 `program_status` records
+   (`app=<harness>`) and falls back to the pane's reported foreground/ancestor
+   process. Harnesses that also emit OSC 7577 `program_resume` (signed with
+   `OSC7577_TOKEN`) let compatible terminals restore the exact session across
+   restarts.
+4. **Scout fallback (`OPENSCOUT_HARNESS` / `OPENSCOUT_AGENT`):** Scout sets
+   `OPENSCOUT_HARNESS` automatically when it spawns a managed agent session, and
+   harnesses can also inspect `scout whoami --json` (or MCP `whoami`) to read
+   structured `harnessHints`.
+
+### Appreciation
+
+Scout's harness detection builds directly on two open community efforts we are
+grateful for:
+
+- **[Rex](https://www.superlogical.com/rex/docs)** (Superlogical) for designing
+  and openly documenting **OSC 7501** (Program Status Protocol) and **OSC 7577**
+  (Program Resume Protocol) so terminals and orchestrators can observe harness
+  identity, working/blocked states, and session resume commands without fragile
+  screen scraping.
+- **[AGENTS.md](https://agents.md)** and the open
+  [`AI_AGENT` / `AGENT` convention](https://github.com/agentsmd/agents.md/issues/136)
+  community for driving a vendor-neutral environment standard for coding agents
+  — the same way `CI=true` unified continuous integration tooling.

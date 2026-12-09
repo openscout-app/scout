@@ -1078,6 +1078,7 @@ class ClaudeStreamJsonSession {
     const env = await withClaudeCredential(buildManagedAgentEnvironment({
       agentName: this.options.agentName,
       currentDirectory: this.options.cwd,
+      harness: "claude",
       ...(this.options.crewRole ? { crewRole: this.options.crewRole } : {}),
       baseEnv: process.env,
     }));

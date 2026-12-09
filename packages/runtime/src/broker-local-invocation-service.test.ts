@@ -193,6 +193,8 @@ function createHarness(input: {
   agent?: AgentDefinition;
   conversation?: ConversationDefinition;
   message?: MessageRecord;
+  sandboxManager?: import("./sandbox/index.js").SandboxManager;
+  invokeSandboxedInvocation?: import("./broker-local-invocation-service.js").BrokerLocalInvocationServiceOptions["invokeSandboxedInvocation"];
   now?: number;
 } = {}) {
   const agents: Record<string, AgentDefinition> = {};
@@ -357,6 +359,8 @@ function createHarness(input: {
       }
       return input.invokeResult ?? { output: "agent reply" };
     },
+    sandboxManager: input.sandboxManager,
+    invokeSandboxedInvocation: input.invokeSandboxedInvocation,
     warn: (message) => warnings.push(message),
     now: () => input.now ?? 10_000,
   });
@@ -472,6 +476,517 @@ describe("BrokerLocalInvocationService", () => {
     await h.service.execute(testInvocation({ execution: { permissionProfile: "external_sandbox" } }));
     expect(resolutions).toBe(0);
     expect(h.persistedFlights.at(-1)).toMatchObject({ state: "failed", error: expect.stringContaining("external placement") });
+  });
+
+  test("sandbox requests refuse before endpoint resolution when no sandbox manager is configured", async () => {
+    let resolutions = 0;
+    let invocations = 0;
+    const h = createHarness({
+      resolveEndpoint: async () => { resolutions++; return testEndpoint(); },
+      invokeEndpoint: async () => { invocations++; return { output: "should not run" }; },
+    });
+    h.seedFlight(testFlight());
+    await h.service.execute(testInvocation({ execution: { sandbox: { profile: "linux-clean" } } }));
+    expect(resolutions).toBe(0);
+    expect(invocations).toBe(0);
+    expect(h.persistedFlights.at(-1)).toMatchObject({
+      state: "failed",
+      error: expect.stringContaining("no sandbox manager"),
+    });
+  });
+
+  test("malformed agent sandbox policy and host-provider sandboxed placement fail closed before endpoint resolution", async () => {
+    const { SandboxManager, HostSandboxProvider } = await import("./sandbox/index.js");
+    const manager = new SandboxManager({
+      ownerNodeId: "node-1",
+      providers: [new HostSandboxProvider()],
+      profiles: {
+        "host-named": { provider: "host" },
+      },
+    });
+    let resolutions = 0;
+
+    // Malformed actor.metadata.sandbox (string instead of object) fails closed.
+    const h1 = createHarness({
+      actor: testActor({ metadata: { sandbox: "linux-clean" } }),
+      sandboxManager: manager,
+      resolveEndpoint: async () => { resolutions++; return testEndpoint(); },
+    });
+    h1.seedFlight(testFlight());
+    await h1.service.execute(testInvocation());
+    expect(resolutions).toBe(0);
+    expect(h1.persistedFlights.at(-1)).toMatchObject({
+      state: "failed",
+      error: expect.stringContaining("Malformed agent sandbox policy"),
+    });
+
+    // Named host profile cannot satisfy placement="sandboxed".
+    const h2 = createHarness({
+      sandboxManager: manager,
+      resolveEndpoint: async () => { resolutions++; return testEndpoint(); },
+    });
+    h2.seedFlight(testFlight());
+    await h2.service.execute(testInvocation({
+      execution: { placement: "sandboxed", sandbox: { profile: "host-named" } },
+    }));
+    expect(resolutions).toBe(0);
+    expect(h2.persistedFlights.at(-1)).toMatchObject({
+      state: "failed",
+      error: expect.stringContaining("placement='sandboxed'"),
+    });
+  });
+
+  test("sandbox request fails closed before endpoint resolution when engine is unavailable or requirement unmet", async () => {
+    const { SandboxManager, OciSandboxProvider } = await import("./sandbox/index.js");
+    const stoppedOci = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      runCommand: async () => ({ stdout: "", stderr: "orbstack stopped", exitCode: 1 }),
+    });
+    const manager = new SandboxManager({
+      ownerNodeId: "node-1",
+      providers: [stoppedOci],
+      profiles: {
+        "linux-clean": { provider: "oci", image: "ghcr.io/openscout/sandbox@sha256:abc", network: "none" },
+      },
+    });
+    let resolutions = 0;
+    const h = createHarness({
+      resolveEndpoint: async () => { resolutions++; return testEndpoint(); },
+      sandboxManager: manager,
+    });
+    h.seedFlight(testFlight());
+    await h.service.execute(testInvocation({ execution: { sandbox: { profile: "linux-clean" } } }));
+    expect(resolutions).toBe(0);
+    expect(h.persistedFlights.at(-1)).toMatchObject({
+      state: "failed",
+      error: expect.stringContaining("unavailable"),
+    });
+  });
+
+  test("validated sandbox invocation executes via sandbox runner with placement=sandboxed and SandboxReceipt", async () => {
+    const { SandboxManager, OciSandboxProvider } = await import("./sandbox/index.js");
+    const readyOci = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      runCommand: async () => ({ stdout: "27.4.0|orbstack\n", stderr: "", exitCode: 0 }),
+    });
+    const manager = new SandboxManager({
+      ownerNodeId: "node-1",
+      providers: [readyOci],
+      profiles: {
+        "linux-clean": {
+          provider: "oci",
+          image: "ghcr.io/openscout/sandbox@sha256:abc",
+          network: "none",
+          credentialMode: "sandbox_signin",
+        },
+      },
+    });
+    let resolutions = 0;
+    let delivered = 0;
+    const h = createHarness({
+      resolveEndpoint: async () => { resolutions++; return testEndpoint(); },
+      sandboxManager: manager,
+      deliverInvocationResult: async () => { delivered += 1; },
+      invokeSandboxedInvocation: async ({ decision }) => ({
+        ok: true,
+        output: "Verified inside sandbox",
+        receipt: {
+          leaseId: "sbx-test-1",
+          provider: decision.provider.id,
+          profile: decision.profile,
+          declared: decision.capabilities,
+          workspace: {
+            mode: "copy_in",
+            baseCommit: "aaa111",
+            branch: "scout/agent-1-sbx-sbx-test-1",
+            resultCommit: "bbb222",
+          },
+          outcome: "captured",
+          exposures: [],
+        },
+      }),
+    });
+    h.seedFlight(testFlight());
+    await h.service.execute(testInvocation({
+      execution: {
+        permissionProfile: "external_sandbox",
+        sandbox: {
+          profile: "linux-clean",
+          require: { boundary: ["container"], network: "none", hostLoopbackReachable: false },
+        },
+      },
+    }));
+    expect(resolutions).toBe(0);
+    expect(delivered).toBe(1);
+    const running = h.persistedFlights.find((f) => f.state === "running");
+    expect(running?.metadata).toMatchObject({
+      dispatchAck: expect.objectContaining({
+        strategy: "sandbox_lease",
+        placement: "sandboxed",
+        sandboxProfile: "linux-clean",
+      }),
+    });
+    const completed = h.persistedFlights.at(-1);
+    expect(completed).toMatchObject({
+      state: "completed",
+      output: "Verified inside sandbox",
+      metadata: expect.objectContaining({
+        sandboxReceipt: expect.objectContaining({
+          leaseId: "sbx-test-1",
+          outcome: "captured",
+        }),
+      }),
+    });
+  });
+
+  test("late flight cancellation preserves cancelled state while durably linking a published sandbox receipt", async () => {
+    const { SandboxManager, OciSandboxProvider } = await import("./sandbox/index.js");
+    const readyOci = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      runCommand: async () => ({ stdout: "27.4.0|orbstack\n", stderr: "", exitCode: 0 }),
+    });
+    const manager = new SandboxManager({
+      ownerNodeId: "node-1",
+      providers: [readyOci],
+      profiles: {
+        "linux-clean": {
+          provider: "oci",
+          image: "ghcr.io/openscout/sandbox@sha256:abc",
+          network: "none",
+          credentialMode: "sandbox_signin",
+        },
+      },
+    });
+    let delivered = 0;
+    const h = createHarness({
+      sandboxManager: manager,
+      deliverInvocationResult: async () => { delivered += 1; },
+      invokeSandboxedInvocation: async ({ decision }) => {
+        // Simulate flight cancellation arriving after commit point and before teardown returns.
+        h.seedFlight(testFlight({
+          state: "cancelled",
+          summary: "Cancelled by operator",
+          completedAt: 12_345,
+        }));
+        return {
+          ok: true,
+          output: "Committed before cancel",
+          receipt: {
+            leaseId: "sbx-late-cancel",
+            provider: decision.provider.id,
+            profile: decision.profile,
+            declared: decision.capabilities,
+            workspace: {
+              mode: "copy_in",
+              baseCommit: "aaa111",
+              branch: "scout/agent-1-sbx-sbx-late-cancel",
+              resultCommit: "ccc333",
+            },
+            outcome: "captured",
+            exposures: [],
+          },
+        };
+      },
+    });
+    h.seedFlight(testFlight());
+    await h.service.execute(testInvocation({
+      execution: {
+        sandbox: { profile: "linux-clean" },
+      },
+    }));
+    expect(delivered).toBe(0);
+    const finalFlight = h.persistedFlights.at(-1);
+    expect(finalFlight).toMatchObject({
+      state: "cancelled",
+      metadata: expect.objectContaining({
+        sandboxReceipt: expect.objectContaining({
+          leaseId: "sbx-late-cancel",
+          outcome: "captured",
+          workspace: expect.objectContaining({
+            branch: "scout/agent-1-sbx-sbx-late-cancel",
+            resultCommit: "ccc333",
+          }),
+        }),
+      }),
+    });
+
+    // Race case: cancellation wins AFTER currentFlightIsTerminal() check and INSIDE the
+    // serialized completion write (shouldIgnoreFlightUpdate rejects completed over cancelled).
+    const { shouldIgnoreFlightUpdate } = await import("./broker-flight-lifecycle-service.js");
+    let raceDelivered = 0;
+    let currentRaceFlight = testFlight({ id: "flight-race", invocationId: "inv-race", state: "queued" });
+    const persistedRaceWrites: import("@openscout/protocol").FlightRecord[] = [];
+    const raceService = new BrokerLocalInvocationService({
+      nodeId: "node-1",
+      runtime: {
+        actor: () => testActor(),
+        agent: () => testAgent(),
+        conversation: () => undefined,
+        message: () => undefined,
+        flightForInvocation: () => currentRaceFlight,
+        snapshot: () => ({
+          nodes: {}, actors: {}, agents: {}, endpoints: {}, conversations: {},
+          bindings: {}, messages: {}, readCursors: {}, invocations: {},
+          flights: { [currentRaceFlight.id]: currentRaceFlight }, collaborationRecords: {},
+        }),
+      },
+      endpointResolver: {
+        activeLocalEndpointForAgent: () => undefined,
+        resolveLocalEndpointForInvocation: async () => undefined,
+        prepareLocalEndpointForInvocation: async (ep) => ep,
+      },
+      activeInvocationTasks: new Map(),
+      sandboxManager: manager,
+      transitionInvocation: async (_invId, patch, eligible) => {
+        // Simulate cancellation winning the durable write right when "completed" arrives!
+        if (patch.state === "completed") {
+          currentRaceFlight = {
+            ...currentRaceFlight,
+            state: "cancelled",
+            summary: "Cancelled during write",
+            completedAt: 99_999,
+          };
+        }
+        if (eligible && !eligible()) {
+          return currentRaceFlight;
+        }
+        const candidate: import("@openscout/protocol").FlightRecord = {
+          ...currentRaceFlight,
+          ...patch,
+          metadata: patch.metadata ? { ...(currentRaceFlight.metadata ?? {}), ...patch.metadata } : currentRaceFlight.metadata,
+        };
+        if (!shouldIgnoreFlightUpdate(currentRaceFlight, candidate)) {
+          currentRaceFlight = candidate;
+          persistedRaceWrites.push(candidate);
+        }
+        return currentRaceFlight;
+      },
+      recordFlight: async () => {},
+      recordEndpoint: async () => {},
+      postInvocationStatusMessage: async () => {},
+      deliverInvocationResult: async () => { raceDelivered += 1; },
+      invokePairingSessionEndpoint: async () => ({}),
+      invokeA2AHttpEndpoint: async () => ({ ok: true, status: 200 }),
+      invokeLocalAgentEndpoint: async () => ({}),
+      invokeSandboxedInvocation: async ({ decision }) => ({
+        ok: true,
+        output: "Committed before write race",
+        receipt: {
+          leaseId: "sbx-write-race",
+          provider: decision.provider.id,
+          profile: decision.profile,
+          declared: decision.capabilities,
+          workspace: {
+            mode: "copy_in",
+            baseCommit: "aaa111",
+            branch: "scout/agent-1-sbx-sbx-write-race",
+            resultCommit: "ddd444",
+          },
+          outcome: "captured",
+          exposures: [],
+        },
+      }),
+    });
+
+    await raceService.execute(testInvocation({
+      id: "inv-race",
+      execution: { sandbox: { profile: "linux-clean" } },
+    }));
+    expect(raceDelivered).toBe(0);
+    expect(persistedRaceWrites).toHaveLength(2);
+    expect(persistedRaceWrites.at(-1)).toMatchObject({
+      id: "flight-race",
+      state: "cancelled",
+      completedAt: 99_999,
+      metadata: {
+        sandboxReceipt: {
+          leaseId: "sbx-write-race",
+          outcome: "captured",
+          workspace: { resultCommit: "ddd444" },
+        },
+      },
+    });
+    expect(currentRaceFlight.state).toBe("cancelled");
+    expect(currentRaceFlight.metadata?.sandboxReceipt).toMatchObject({
+      leaseId: "sbx-write-race",
+      outcome: "captured",
+      workspace: { resultCommit: "ddd444" },
+    });
+  });
+
+  test("late sandbox result on superseded flight A attaches receipt to A without completing or delivering retry flight B", async () => {
+    const { SandboxManager, OciSandboxProvider } = await import("./sandbox/index.js");
+    const { shouldIgnoreFlightUpdate } = await import("./broker-flight-lifecycle-service.js");
+    const readyOci = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      runCommand: async () => ({ stdout: "27.4.0|orbstack\n", stderr: "", exitCode: 0 }),
+    });
+    const manager = new SandboxManager({
+      ownerNodeId: "node-1",
+      providers: [readyOci],
+      profiles: {
+        "linux-clean": {
+          provider: "oci",
+          image: "ghcr.io/openscout/sandbox@sha256:abc",
+          network: "none",
+          credentialMode: "sandbox_signin",
+        },
+      },
+    });
+
+    const runSupersededCase = async (mode: "before_return" | "during_completion_write") => {
+      const flightAId = `flight-A-${mode}`;
+      const flightBId = `flight-B-${mode}`;
+      const invId = `inv-${mode}`;
+      const flights: Record<string, import("@openscout/protocol").FlightRecord> = {
+        [flightAId]: testFlight({ id: flightAId, invocationId: invId, state: "queued" }),
+      };
+      let currentFlightId = flightAId;
+      let delivered = 0;
+      let statusMessages = 0;
+
+      const supersedeWithB = () => {
+        flights[flightAId] = {
+          ...flights[flightAId]!,
+          state: "cancelled",
+          summary: "Flight A cancelled and superseded by retry",
+          completedAt: 55_555,
+        };
+        flights[flightBId] = testFlight({
+          id: flightBId,
+          invocationId: invId,
+          state: "running",
+          summary: "Retry flight B active",
+        });
+        currentFlightId = flightBId;
+      };
+
+      const service = new BrokerLocalInvocationService({
+        nodeId: "node-1",
+        runtime: {
+          actor: () => testActor(),
+          agent: () => testAgent(),
+          conversation: () => undefined,
+          message: () => undefined,
+          flightForInvocation: () => flights[currentFlightId],
+          snapshot: () => ({
+            nodes: {}, actors: {}, agents: {}, endpoints: {}, conversations: {},
+            bindings: {}, messages: {}, readCursors: {}, invocations: {},
+            flights: { ...flights }, collaborationRecords: {},
+          }),
+        },
+        endpointResolver: {
+          activeLocalEndpointForAgent: () => undefined,
+          resolveLocalEndpointForInvocation: async () => undefined,
+          prepareLocalEndpointForInvocation: async (ep) => ep,
+        },
+        activeInvocationTasks: new Map(),
+        sandboxManager: manager,
+        attachSandboxReceiptToFlight: async (targetFlightId, receipt) => {
+          const existing = flights[targetFlightId];
+          if (!existing || existing.metadata?.sandboxReceipt !== undefined) return;
+          flights[targetFlightId] = {
+            ...existing,
+            metadata: {
+              ...(existing.metadata ?? {}),
+              sandboxReceipt: receipt,
+            },
+          };
+        },
+        transitionInvocation: async (_invId, patch, eligible) => {
+          if (mode === "during_completion_write" && patch.state === "completed") {
+            supersedeWithB();
+          }
+          const current = flights[currentFlightId]!;
+          if (eligible && !eligible()) {
+            return current;
+          }
+          const candidate: import("@openscout/protocol").FlightRecord = {
+            ...current,
+            ...patch,
+            metadata: patch.metadata ? { ...(current.metadata ?? {}), ...patch.metadata } : current.metadata,
+          };
+          if (!shouldIgnoreFlightUpdate(current, candidate)) {
+            flights[current.id] = candidate;
+          }
+          return flights[currentFlightId]!;
+        },
+        persistEndpoint: async () => {},
+        persistEndpointWithoutRecovery: async () => {},
+        postInvocationStatusMessage: async () => { statusMessages += 1; },
+        deliverInvocationResult: async () => { delivered += 1; },
+        existingBrokerReplyForInvocation: async () => null,
+        completeInvocationForBrokerReply: async () => false,
+        messageVisibilityForConversation: () => "private",
+        scoutbotReplyProvenanceMetadata: () => ({}),
+        invokePairingSessionEndpoint: async () => ({}),
+        invokeA2AHttpEndpoint: async () => ({ ok: true, status: 200 }),
+        invokeLocalAgentEndpoint: async () => ({}),
+        invokeSandboxedInvocation: async ({ decision }) => {
+          if (mode === "before_return") {
+            supersedeWithB();
+          }
+          return {
+            ok: true,
+            output: `Flight A output (${mode})`,
+            receipt: {
+              leaseId: `sbx-${mode}`,
+              provider: decision.provider.id,
+              profile: decision.profile,
+              declared: decision.capabilities,
+              workspace: {
+                mode: "copy_in",
+                baseCommit: "aaa111",
+                branch: `scout/agent-1-sbx-${mode}`,
+                resultCommit: `commit-${mode}`,
+              },
+              outcome: "captured",
+              exposures: [],
+            },
+          };
+        },
+      });
+
+      await service.execute(testInvocation({
+        id: invId,
+        execution: { sandbox: { profile: "linux-clean" } },
+      }));
+
+      expect(delivered).toBe(0);
+      expect(statusMessages).toBe(0);
+      expect(currentFlightId).toBe(flightBId);
+      // Retry flight B must remain completely untouched.
+      expect(flights[flightBId]).toMatchObject({
+        id: flightBId,
+        state: "running",
+        summary: "Retry flight B active",
+      });
+      expect(flights[flightBId]?.output).toBeUndefined();
+      expect(flights[flightBId]?.completedAt).toBeUndefined();
+      expect(flights[flightBId]?.metadata?.sandboxReceipt).toBeUndefined();
+      // Superseded flight A preserves cancelled state AND receives its published sandbox receipt.
+      expect(flights[flightAId]).toMatchObject({
+        id: flightAId,
+        state: "cancelled",
+        completedAt: 55_555,
+        metadata: {
+          sandboxReceipt: {
+            leaseId: `sbx-${mode}`,
+            outcome: "captured",
+            workspace: { resultCommit: `commit-${mode}` },
+          },
+        },
+      });
+    };
+
+    await runSupersededCase("before_return");
+    await runSupersededCase("during_completion_write");
   });
 
   test("queues when no runnable endpoint is available", async () => {

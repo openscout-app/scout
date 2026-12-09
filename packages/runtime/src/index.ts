@@ -36,6 +36,7 @@ export * from "./scout-broker.js";
 export * from "./codex-app-server.js";
 export * from "./pi-rpc.js";
 export * from "./coding-agent-host.js";
+export { detectRexBlockHarness } from "./rex-terminal.js";
 export * from "./openscout-discovery.js";
 export * from "./setup.js";
 export * from "./managed-installs.js";
@@ -77,8 +78,11 @@ export * from "./workspace-suggestions/index.js";
 export * from "./repo-diff/index.js";
 export * from "./browser-use/index.js";
 export * from "./computer-use/index.js";
+export * from "./computer-use/launcher.js";
+export { createUnixNdjsonSocket, defaultAgentSocketPath } from "./computer-use/agent-connection.js";
 export * from "./computer-use/window-manager.js";
 export * from "./computer-use/window-layout.js";
+export * from "./sandbox/index.js";
 
 // Canonical broker HTTP paths live in @openscout/protocol; re-exported here so
 // runtime-only consumers (e.g. the CLI) can reach them without a new dependency.
@@ -187,3 +191,5 @@ export * from "./scope-facets.js";
 export * from "./eve-role-store.js";
 export * from "./role-materializer.js";
 export * from "./broker-role-stage-routes.js";
+export * from "./workload-grant.js";
+export * from "./workload-grant-client.js";

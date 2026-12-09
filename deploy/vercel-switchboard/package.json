@@ -1,0 +1,23 @@
+{
+  "name": "openscout-vercel-switchboard",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Self-hosted Scout MCP switchboard deployed on Vercel Functions and backed by your team's Vercel Board.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev": "vercel dev",
+    "check": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@vercel/board": "^0.54.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.8.0"
+  }
+}

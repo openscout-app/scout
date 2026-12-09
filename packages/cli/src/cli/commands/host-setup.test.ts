@@ -20,12 +20,16 @@ describe("scout setup <host>", () => {
     expect(normalizeSetupHost("agy")).toBe("antigravity");
     expect(normalizeSetupHost("t3-code")).toBe("t3");
     expect(normalizeSetupHost("opencode")).toBe("opencode");
+    expect(normalizeSetupHost("muse")).toBe("muse");
+    expect(normalizeSetupHost("openclaw")).toBe("openclaw");
     expect(normalizeSetupHost("unknown")).toBeNull();
 
     for (const argv of [
       ["setup", "claude"],
       ["setup", "claude", "--plugin", "--json"],
       ["setup", "claude", "--help"],
+      ["setup", "muse", "--json"],
+      ["setup", "openclaw", "--json"],
       ["setup", "agents-md", "--dry-run"],
       ["setup", "permissions"],
       ["setup", "--no-mcp"],
@@ -222,5 +226,22 @@ describe("scout setup <host>", () => {
         agentGuideUrl: "https://openscout.app/codex/agents.md",
       },
     ]);
+  });
+
+  test("returns external personal-assistant pairing guidance for muse and openclaw", async () => {
+    const museReport = await runHostSetup(parseHostSetupOptions("muse", []));
+    expect(museReport.ready).toBe(true);
+    expect(museReport.mcp).toBeNull();
+    expect(museReport.skills.status).toBe("skipped");
+    expect(museReport.agentGuideUrl).toBe("https://openscout.app/muse/agents.md");
+    expect(museReport.nextSteps.some((step) => step.includes("scout-tailscale"))).toBe(true);
+    expect(museReport.nextSteps.some((step) => step.includes("scout mesh guests list"))).toBe(true);
+    expect(museReport.nextSteps.some((step) => step.includes("openscout.app/remote/install.sh"))).toBe(true);
+
+    const openclawReport = await runHostSetup(parseHostSetupOptions("openclaw", []));
+    expect(openclawReport.ready).toBe(true);
+    expect(openclawReport.mcp).toBeNull();
+    expect(openclawReport.agentGuideUrl).toBe("https://openscout.app/openclaw/agents.md");
+    expect(openclawReport.nextSteps.some((step) => step.includes("scout mesh guests list"))).toBe(true);
   });
 });

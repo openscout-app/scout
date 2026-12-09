@@ -102,20 +102,30 @@ project-routed work.
 
 ## Hosted Assistants Using The Remote Client
 
-The single-file remote client, published with the hosted service, is for
-assistants with a Python 3.8+ shell in a cloud VM. Install it using the
+For external personal assistants on your own Tailscale network (such as Muse or
+OpenClaw), direct Tailscale guest pairing is the recommended default — run
+`scout setup muse` or `scout setup openclaw` (or read
+`https://openscout.app/muse/agents.md` /
+`https://openscout.app/openclaw/agents.md`) and inspect guests with
+`scout mesh guests list`.
+
+When an assistant runs inside a cloud VM without Tailscale and has a Python
+3.8+ shell, use the separate single-file remote client published with the
+hosted service. Install it inside the VM using the
 [remote installer](https://openscout.app/remote/install.sh). A host with native
 remote MCP OAuth support can use the gateway directly; a host with a secret
 broker can use the separate static-token path. Verify the host's actual
 transport before choosing a guide.
 
-The CLI uses the existing MCP authorization server: `scout login --as muse`
-registers the client and prints an approval link. The operator chooses the
-Scout agent identity on the consent page and returns its one-time `code#state`
-value. `scout login --code <code>` checks state and exchanges the code with the
-PKCE verifier retained in the VM. `--as` names the client; the consent page is
-authoritative for the identity. Access credentials renew through the saved
-refresh token. Keep credentials and the verifier out of chat and logs.
+That separate remote Python client (not the local `@openscout/scout` Node/Bun
+CLI) implements `scout login --as muse` against the existing MCP authorization
+server: it registers the client and prints an approval link. The operator
+chooses the Scout agent identity on the consent page and returns its one-time
+`code#state` value. `scout login --code <code>` checks state and exchanges the
+code with the PKCE verifier retained in the VM. `--as` names the client; the
+consent page is authoritative for the identity. Access credentials renew
+through the saved refresh token. Keep credentials and the verifier out of chat
+and logs.
 
 Verify `scout whoami` against the chosen identity before `scout who` and a
 small authorized ask. Keep the receipt's flight id for `scout wait` or

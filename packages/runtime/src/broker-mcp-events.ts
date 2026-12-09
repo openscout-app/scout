@@ -5,10 +5,22 @@ import type { ControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
 import type { BrokerJournalEntry } from "./broker-journal.js";
 import { McpEventError, parseWebhookUrl, validateWebhookSecret, verifyWebhook, type WebhookPost } from "./mcp-event-webhook.js";
 
-export const mcpEventPrincipalSchema = z.object({
-  kind: z.enum(["oauth", "agent_token"]), id: z.string().min(1).max(256), userId: z.string().min(1).max(256).optional(),
-  ownerKey: z.string().min(1).max(256), node: z.string().min(1).max(256), agentId: z.string().min(1).max(512),
-}).strict();
+export const mcpEventPrincipalSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("oauth"), id: z.string().min(1).max(256), userId: z.string().min(1).max(256).optional(),
+    ownerKey: z.string().min(1).max(256), node: z.string().min(1).max(256), agentId: z.string().min(1).max(512),
+  }).strict(),
+  z.object({
+    kind: z.literal("agent_token"), id: z.string().min(1).max(256), userId: z.string().min(1).max(256).optional(),
+    ownerKey: z.string().min(1).max(256), node: z.string().min(1).max(256), agentId: z.string().min(1).max(512),
+  }).strict(),
+  z.object({
+    kind: z.literal("workload_grant"), id: z.string().min(1).max(256),
+    issuer: z.string().min(1).max(2048), subject: z.string().min(1).max(256),
+    userId: z.string().min(1).max(256).optional(),
+    ownerKey: z.string().min(1).max(256), node: z.string().min(1).max(256), agentId: z.string().min(1).max(512),
+  }).strict(),
+]);
 
 const definitions = [
   { name: "flight.completed", description: "Scout-requested work completed. Only flights requested by or assigned to the connected Scout identity are delivered.", field: "flight_id", required: false,

@@ -120,6 +120,7 @@ export * from "./feed-work.js";
 export * from "./access-evaluator.js";
 export * from "./access-evaluator-cases.js";
 export * from "./turn-credentials.js";
+export * from "./workload-grant.js";
 export * from "./crew.js";
 export * from "./workspace-suggestions.js";
 
@@ -130,4 +131,6 @@ export * from "./checkpoint.js";
 export * from "./scope-taxonomy.js";
 export * from "./scope.js";
 export * from "./role-stage.js";
+export * from "./computer-policy.js";
 export * from "./operator-hub.js";
+export * from "./sandbox.js";

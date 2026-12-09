@@ -477,4 +477,8 @@ export function shouldUseModernMcpRoute(protocol: string | undefined, eventsEnab
   return eventsEnabled && Boolean(protocol && !/^202[45]-/.test(protocol));
 }
 
-function principalKey(p: McpEventPrincipal): string { return JSON.stringify([p.kind,p.id,p.userId,p.ownerKey,p.node,p.agentId]); }
+function principalKey(p: McpEventPrincipal): string {
+  return p.kind === "workload_grant"
+    ? JSON.stringify([p.kind, p.id, p.issuer, p.subject, p.userId, p.ownerKey, p.node, p.agentId])
+    : JSON.stringify([p.kind, p.id, p.userId, p.ownerKey, p.node, p.agentId]);
+}
