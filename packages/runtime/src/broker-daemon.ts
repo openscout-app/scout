@@ -27,6 +27,13 @@ import {
 } from "./workspace-suggestions/index.js";
 import { RoutineRunner } from "./routine-runner.js";
 import { TrackerRunner } from "./tracker-runner.js";
+import {
+  defaultSandboxLeaseDbPath,
+  executeSandboxedTurn,
+  loadSandboxProfiles,
+  SandboxLeaseStore,
+  SandboxManager,
+} from "./sandbox/index.js";
 import type { AgentNotificationView, DurableCheckbackMetadata } from "@openscout/protocol";
 import type { PostAuthorNamer } from "./broker-posts-http.js";
 import { queryFeedWork } from "./feed-work.js";
@@ -2795,6 +2802,13 @@ function recoverInvocationResultReplies(): void {
   }
 }
 
+const sandboxLeaseStore = new SandboxLeaseStore(defaultSandboxLeaseDbPath(supportDirectory));
+const sandboxManager = new SandboxManager({
+  ownerNodeId: nodeId,
+  store: sandboxLeaseStore,
+  profiles: loadSandboxProfiles(),
+});
+
 const localInvocationService = new BrokerLocalInvocationService({
   launchAdmission: macHostLaunchAdmission,
   pendingTaskFollowups: id => journal.pendingTaskFollowups(id),
@@ -2819,6 +2833,60 @@ const localInvocationService = new BrokerLocalInvocationService({
   invokePairingSessionEndpoint,
   invokeA2AHttpEndpoint,
   invokeLocalAgentEndpoint,
+  sandboxManager,
+  invokeSandboxedInvocation: async ({ invocation, flightId, decision }) => {
+    const projectRoot =
+      typeof invocation.context?.projectRoot === "string" && invocation.context.projectRoot.trim()
+        ? invocation.context.projectRoot.trim()
+        : typeof invocation.context?.currentDirectory === "string" && invocation.context.currentDirectory.trim()
+          ? invocation.context.currentDirectory.trim()
+          : process.cwd();
+    const harness = invocation.execution?.harness ?? "claude";
+    if (harness === "antigravity" && decision.provider.id !== "tart") {
+      throw new Error("Antigravity is not supported inside Linux sandboxes in v1 (macOS Keychain OAuth required).");
+    }
+    const result = await executeSandboxedTurn({
+      ownerNodeId: nodeId,
+      provider: decision.provider,
+      profile: decision.profile,
+      config: decision.config,
+      projectRoot,
+      agentId: invocation.targetAgentId,
+      invocationId: invocation.id,
+      flightId,
+      prompt: invocation.task,
+      harness,
+      model: invocation.execution?.model,
+      harnessHomeRootDir: join(supportDirectory, "sandboxes"),
+      store: sandboxLeaseStore,
+      buildCommand: ({ prompt, harness: activeHarness, model }) => {
+        if (activeHarness === "codex") {
+          return {
+            command: [
+              "codex",
+              "exec",
+              ...(model ? ["--model", model] : []),
+              prompt,
+            ],
+          };
+        }
+        return {
+          command: [
+            "claude",
+            "-p",
+            ...(model ? ["--model", model] : []),
+            prompt,
+          ],
+        };
+      },
+    });
+    return {
+      ok: result.ok,
+      output: result.stdout.trim() || result.stderr.trim(),
+      receipt: result.receipt,
+      error: result.error,
+    };
+  },
   error: (message, detail) => console.error(message, detail),
   warn: (message) => console.warn(message),
 });

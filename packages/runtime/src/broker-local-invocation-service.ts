@@ -1,5 +1,5 @@
 import { assertLocalPlacement } from "./permission-policy.js";
-import { SandboxPolicyError } from "./sandbox/manager.js";
+import { SandboxManager, SandboxPolicyError } from "./sandbox/manager.js";
 import { admitAgentWorkspaceDispatch } from "./agent-workspace.js";
 import { hasLiveAcpWorker } from "./acp-agent-invocation.js";
 import { warmWorkerContinuation, HostLaunchDeferred, type HostLaunchAdmission } from "./host-launch-admission.js";
@@ -20,6 +20,11 @@ import {
   type FlightRecord,
   type InvocationRequest,
   type MessageRecord,
+  type SandboxCapabilities,
+  type SandboxProfileConfig,
+  type SandboxProvider,
+  type SandboxReceipt,
+  type SandboxRequest,
   type ScoutCodexAppServerIdentity,
   type ScoutExecutionResolution,
 } from "@openscout/protocol";
@@ -187,6 +192,20 @@ async function invocationWithOriginatingMessageAttachments(
   };
 }
 
+export type SandboxedInvocationDecision = {
+  profile: string;
+  config: SandboxProfileConfig;
+  provider: SandboxProvider;
+  capabilities: SandboxCapabilities;
+};
+
+export type SandboxedInvocationResult = {
+  ok: boolean;
+  output: string;
+  receipt: SandboxReceipt;
+  error?: string;
+};
+
 export type BrokerLocalInvocationServiceOptions = {
   pendingTaskFollowups?: (invocationId: string) => Promise<MessageRecord[]>;
   nodeId: string;
@@ -242,6 +261,13 @@ export type BrokerLocalInvocationServiceOptions = {
     invocation: InvocationRequest,
     hooks?: LocalAgentInvocationHooks,
   ) => Promise<LocalAgentInvocationResult>;
+  sandboxManager?: SandboxManager;
+  invokeSandboxedInvocation?: (input: {
+    invocation: InvocationRequest;
+    flightId: string;
+    decision: SandboxedInvocationDecision;
+    target: LocalInvocationTargetIdentity;
+  }) => Promise<SandboxedInvocationResult>;
   error?: (message: string, detail?: unknown) => void;
   warn?: (message: string) => void;
   now?: () => number;
@@ -363,15 +389,53 @@ export class BrokerLocalInvocationService {
       aborted = !admitted;
       return admitted;
     };
+    const askSandbox = invocation.execution?.sandbox;
+    const rawAgentSandbox = actor?.metadata?.sandbox;
+    const agentSandbox =
+      rawAgentSandbox && typeof rawAgentSandbox === "object" && !Array.isArray(rawAgentSandbox)
+        ? (rawAgentSandbox as SandboxRequest)
+        : undefined;
+    const sandboxRequested = Boolean(askSandbox || agentSandbox);
+
+    if (sandboxRequested) {
+      const attribution = brokerAttributionFromMetadata(invocation.metadata);
+      const verifiedOperator = attribution?.source === "local-admin";
+      try {
+        if (!this.options.sandboxManager) {
+          if (!(askSandbox?.profile === "none" && !agentSandbox?.profile)) {
+            throw new SandboxPolicyError(
+              "sandbox_unavailable",
+              "Sandbox requested, but no sandbox manager is configured on this host. Local execution refused.",
+            );
+          }
+        } else {
+          const decision = await this.options.sandboxManager.resolveAndValidate({
+            askSandbox,
+            agentSandbox,
+            verifiedOperator,
+          });
+          if (decision.mode === "sandboxed") {
+            if (!this.options.invokeSandboxedInvocation) {
+              throw new SandboxPolicyError(
+                "sandbox_unavailable",
+                `Sandbox profile '${decision.profile}' validated, but no sandbox executor is wired on this runtime. Local execution refused.`,
+              );
+            }
+            await this.executeInSandbox(invocation, initialFlightId, decision, target);
+            return;
+          }
+        }
+      } catch (error) {
+        await this.handlePreparationError(invocation, target, error);
+        return;
+      }
+    }
+
     try {
-      const hasSandboxRequest =
-        invocation.execution?.sandbox !== undefined
-        || invocation.execution?.placement === "sandboxed"
-        || actor?.metadata?.sandbox !== undefined;
-      if (hasSandboxRequest) {
+      if (invocation.execution?.placement === "sandboxed") {
         throw new SandboxPolicyError(
           "sandbox_unavailable",
-          "Sandbox execution is not yet wired on this runtime; local host launch and session reuse refused.",
+          "placement='sandboxed' requires a validated sandbox profile; local host fallback refused.",
         );
       }
       assertLocalPlacement(invocation.execution?.permissionProfile, actor?.metadata?.permissionProfile, previousEndpoint?.metadata?.permissionProfile);
@@ -425,6 +489,74 @@ export class BrokerLocalInvocationService {
       if (this.#activeEndpointTasks.get(ownerKey) === task) {
         this.#activeEndpointTasks.delete(ownerKey);
       }
+    }
+  }
+
+  private async executeInSandbox(
+    invocation: InvocationRequest,
+    flightId: string,
+    decision: SandboxedInvocationDecision,
+    target: LocalInvocationTargetIdentity,
+  ): Promise<void> {
+    if (this.currentFlightIsTerminal(invocation.id)) return;
+    const runningFlight = await this.options.transitionInvocation(invocation.id, {
+      state: "running",
+      summary: `${target.displayName} running in sandbox ${decision.provider.id}/${decision.profile}.`,
+      error: undefined,
+      completedAt: undefined,
+      metadata: {
+        ...clearedTransientStatusMetadata(),
+        dispatchAck: {
+          strategy: "sandbox_lease",
+          nodeId: this.options.nodeId,
+          harness: invocation.execution?.harness ?? "sandbox",
+          placement: "sandboxed",
+          sandboxProvider: decision.provider.id,
+          sandboxProfile: decision.profile,
+          acknowledgedAt: this.now(),
+        },
+      },
+    });
+    if (isTerminalFlightState(runningFlight.state) || this.currentFlightIsTerminal(invocation.id)) {
+      return;
+    }
+
+    try {
+      const result = await this.options.invokeSandboxedInvocation!({
+        invocation,
+        flightId,
+        decision,
+        target,
+      });
+      if (this.currentFlightIsTerminal(invocation.id)) return;
+
+      if (!result.ok) {
+        const failedFlight = await this.options.transitionInvocation(invocation.id, {
+          state: "failed",
+          summary: `${target.displayName} failed in sandbox ${decision.profile}.`,
+          error: result.error ?? "Sandboxed execution failed.",
+          output: result.output || undefined,
+          completedAt: this.now(),
+          metadata: {
+            sandboxReceipt: result.receipt,
+          },
+        });
+        await this.options.postInvocationStatusMessage(invocation, failedFlight);
+        return;
+      }
+
+      await this.options.transitionInvocation(invocation.id, {
+        state: "completed",
+        summary: `${target.displayName} completed in sandbox ${decision.profile}.`,
+        output: result.output,
+        completedAt: this.now(),
+        metadata: {
+          sandboxReceipt: result.receipt,
+        },
+      });
+      await this.options.deliverInvocationResult(invocation.id);
+    } catch (error) {
+      await this.handlePreparationError(invocation, target, error);
     }
   }
 

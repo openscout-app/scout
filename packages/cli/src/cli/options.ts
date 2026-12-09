@@ -17,6 +17,8 @@ import {
   parseScoutComposerRouteTarget,
   resolveRuntimeProfileFromTo,
   SCOUT_RESERVED_RUNTIME_PROFILE_IDS,
+  validateSandboxProfileName,
+  type SandboxRequest,
 } from "@openscout/protocol";
 
 import { ScoutCliError } from "./errors.ts";
@@ -86,6 +88,7 @@ export type ScoutAskCommandOptions = ContextRootOptions & {
   timeoutSeconds?: number;
   replyMode?: "inline" | "notify" | "none";
   placement?: "background" | "foreground" | "attached";
+  sandbox?: SandboxRequest;
   labels?: string[];
   message: string;
   promptFile?: string;
@@ -925,6 +928,7 @@ export function parseAskCommandOptions(
   let timeoutSeconds: number | undefined;
   let replyMode: ScoutAskCommandOptions["replyMode"];
   let placement: ScoutAskCommandOptions["placement"];
+  let sandbox: SandboxRequest | undefined;
   let promptFile: string | undefined;
   let callbackFile: string | undefined;
   let decisionFile: string | undefined;
@@ -1131,6 +1135,16 @@ export function parseAskCommandOptions(
       replyMode = "none";
       continue;
     }
+    if (current === "--sandbox" || current.startsWith("--sandbox=")) {
+      const value = parseAskFlagValue(parsed.args, index, "--sandbox");
+      const trimmed = value.value.trim();
+      if (trimmed !== "none" && !validateSandboxProfileName(trimmed)) {
+        throw new ScoutCliError(`invalid sandbox profile: ${value.value}`);
+      }
+      sandbox = { profile: trimmed };
+      index = value.nextIndex;
+      continue;
+    }
     if (current === "--placement" || current.startsWith("--placement=")) {
       const value = parseAskFlagValue(parsed.args, index, "--placement");
       if (value.value !== "background" && value.value !== "foreground" && value.value !== "attached") {
@@ -1297,6 +1311,7 @@ export function parseAskCommandOptions(
     timeoutSeconds,
     replyMode,
     placement,
+    ...(sandbox ? { sandbox } : {}),
     ...(labels.length ? { labels } : {}),
     message,
     promptFile,

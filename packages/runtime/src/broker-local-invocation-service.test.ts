@@ -193,6 +193,8 @@ function createHarness(input: {
   agent?: AgentDefinition;
   conversation?: ConversationDefinition;
   message?: MessageRecord;
+  sandboxManager?: import("./sandbox/index.js").SandboxManager;
+  invokeSandboxedInvocation?: import("./broker-local-invocation-service.js").BrokerLocalInvocationServiceOptions["invokeSandboxedInvocation"];
   now?: number;
 } = {}) {
   const agents: Record<string, AgentDefinition> = {};
@@ -357,6 +359,8 @@ function createHarness(input: {
       }
       return input.invokeResult ?? { output: "agent reply" };
     },
+    sandboxManager: input.sandboxManager,
+    invokeSandboxedInvocation: input.invokeSandboxedInvocation,
     warn: (message) => warnings.push(message),
     now: () => input.now ?? 10_000,
   });
@@ -474,7 +478,7 @@ describe("BrokerLocalInvocationService", () => {
     expect(h.persistedFlights.at(-1)).toMatchObject({ state: "failed", error: expect.stringContaining("external placement") });
   });
 
-  test("sandbox requests refuse before endpoint resolution or host session reuse", async () => {
+  test("sandbox requests refuse before endpoint resolution when no sandbox manager is configured", async () => {
     let resolutions = 0;
     let invocations = 0;
     const h = createHarness({
@@ -487,7 +491,112 @@ describe("BrokerLocalInvocationService", () => {
     expect(invocations).toBe(0);
     expect(h.persistedFlights.at(-1)).toMatchObject({
       state: "failed",
-      error: expect.stringContaining("Sandbox execution is not yet wired"),
+      error: expect.stringContaining("no sandbox manager"),
+    });
+  });
+
+  test("sandbox request fails closed before endpoint resolution when engine is unavailable or requirement unmet", async () => {
+    const { SandboxManager, OciSandboxProvider } = await import("./sandbox/index.js");
+    const stoppedOci = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      runCommand: async () => ({ stdout: "", stderr: "orbstack stopped", exitCode: 1 }),
+    });
+    const manager = new SandboxManager({
+      ownerNodeId: "node-1",
+      providers: [stoppedOci],
+      profiles: {
+        "linux-clean": { provider: "oci", image: "ghcr.io/openscout/sandbox@sha256:abc", network: "none" },
+      },
+    });
+    let resolutions = 0;
+    const h = createHarness({
+      resolveEndpoint: async () => { resolutions++; return testEndpoint(); },
+      sandboxManager: manager,
+    });
+    h.seedFlight(testFlight());
+    await h.service.execute(testInvocation({ execution: { sandbox: { profile: "linux-clean" } } }));
+    expect(resolutions).toBe(0);
+    expect(h.persistedFlights.at(-1)).toMatchObject({
+      state: "failed",
+      error: expect.stringContaining("unavailable"),
+    });
+  });
+
+  test("validated sandbox invocation executes via sandbox runner with placement=sandboxed and SandboxReceipt", async () => {
+    const { SandboxManager, OciSandboxProvider } = await import("./sandbox/index.js");
+    const readyOci = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      runCommand: async () => ({ stdout: "27.4.0|orbstack\n", stderr: "", exitCode: 0 }),
+    });
+    const manager = new SandboxManager({
+      ownerNodeId: "node-1",
+      providers: [readyOci],
+      profiles: {
+        "linux-clean": {
+          provider: "oci",
+          image: "ghcr.io/openscout/sandbox@sha256:abc",
+          network: "none",
+          credentialMode: "sandbox_signin",
+        },
+      },
+    });
+    let resolutions = 0;
+    let delivered = 0;
+    const h = createHarness({
+      resolveEndpoint: async () => { resolutions++; return testEndpoint(); },
+      sandboxManager: manager,
+      deliverInvocationResult: async () => { delivered += 1; },
+      invokeSandboxedInvocation: async ({ decision }) => ({
+        ok: true,
+        output: "Verified inside sandbox",
+        receipt: {
+          leaseId: "sbx-test-1",
+          provider: decision.provider.id,
+          profile: decision.profile,
+          declared: decision.capabilities,
+          workspace: {
+            mode: "copy_in",
+            baseCommit: "aaa111",
+            branch: "scout/agent-1-sbx-sbx-test-1",
+            resultCommit: "bbb222",
+          },
+          outcome: "captured",
+          exposures: [],
+        },
+      }),
+    });
+    h.seedFlight(testFlight());
+    await h.service.execute(testInvocation({
+      execution: {
+        permissionProfile: "external_sandbox",
+        sandbox: {
+          profile: "linux-clean",
+          require: { boundary: ["container"], network: "none", hostLoopbackReachable: false },
+        },
+      },
+    }));
+    expect(resolutions).toBe(0);
+    expect(delivered).toBe(1);
+    const running = h.persistedFlights.find((f) => f.state === "running");
+    expect(running?.metadata).toMatchObject({
+      dispatchAck: expect.objectContaining({
+        strategy: "sandbox_lease",
+        placement: "sandboxed",
+        sandboxProfile: "linux-clean",
+      }),
+    });
+    const completed = h.persistedFlights.at(-1);
+    expect(completed).toMatchObject({
+      state: "completed",
+      output: "Verified inside sandbox",
+      metadata: expect.objectContaining({
+        sandboxReceipt: expect.objectContaining({
+          leaseId: "sbx-test-1",
+          outcome: "captured",
+        }),
+      }),
     });
   });
 

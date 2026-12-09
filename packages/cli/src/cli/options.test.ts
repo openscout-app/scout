@@ -171,6 +171,12 @@ describe("parseAskCommandOptions", () => {
       .toBe("notify");
     expect(parseAskCommandOptions(["--harness", "codex", "--placement", "attached", "review"], "/tmp/workspace").placement)
       .toBe("attached");
+    expect(parseAskCommandOptions(["--to", "reviewer", "--sandbox", "linux-clean", "run tests"], "/tmp/workspace").sandbox)
+      .toEqual({ profile: "linux-clean" });
+    expect(parseAskCommandOptions(["--to", "reviewer", "--sandbox=none", "run local"], "/tmp/workspace").sandbox)
+      .toEqual({ profile: "none" });
+    expect(() => parseAskCommandOptions(["--to", "reviewer", "--sandbox", "../escape", "bad"], "/tmp/workspace"))
+      .toThrow("invalid sandbox profile");
 
     expect(parseAskCommandOptions([
       "--to", "id:reviewer", "--completion", "explicit", "--join-to", "flight-parent",

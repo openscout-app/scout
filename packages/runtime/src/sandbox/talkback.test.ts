@@ -1,0 +1,108 @@
+import { describe, expect, test } from "bun:test";
+import { classifyTalkbackRoute, SandboxTalkbackForwarder } from "./talkback.js";
+
+describe("SandboxTalkbackForwarder", () => {
+  test("classifies allowed message, read-own, and outbound ask routes while refusing admin routes", () => {
+    expect(classifyTalkbackRoute("POST", "/v1/messages")).toEqual({ action: "message" });
+    expect(classifyTalkbackRoute("POST", "/v1/shows")).toEqual({ action: "message" });
+    expect(classifyTalkbackRoute("GET", "/v1/flights/flt-1")).toEqual({ action: "read-own" });
+    expect(classifyTalkbackRoute("POST", "/v1/invocations")).toEqual({ action: "request" });
+    expect(classifyTalkbackRoute("POST", "/v1/deliver")).toEqual({ action: "request" });
+    expect(classifyTalkbackRoute("POST", "/v1/mesh/enroll")).toBeNull();
+    expect(classifyTalkbackRoute("DELETE", "/v1/agents/a1")).toBeNull();
+  });
+
+  test("denies outbound asks by default, allows replies, and re-mints expiring turn credentials", async () => {
+    let now = 1_000;
+    let mintCount = 0;
+    const seenCredentials: string[] = [];
+    const forwarder = new SandboxTalkbackForwarder({
+      leaseId: "lease-1",
+      flightId: "flt-1",
+      allowOutboundAsks: false,
+      now: () => now,
+      refreshSkewMs: 100,
+      mintCredential: async ({ scope }) => {
+        mintCount += 1;
+        return {
+          credential: `st1.mint-${mintCount}.${scope.join("-")}`,
+          expiresAt: now + 500,
+        };
+      },
+      forward: async ({ turnCredential, path }) => {
+        seenCredentials.push(turnCredential);
+        return { status: 200, body: JSON.stringify({ ok: true, path }) };
+      },
+    });
+
+    expect(forwarder.scope).toEqual(["message", "read-own"]);
+
+    // Missing token rejected.
+    const unauth = await forwarder.dispatch({
+      method: "POST",
+      path: "/v1/messages",
+      body: "{}",
+    });
+    expect(unauth.status).toBe(401);
+
+    // Outbound ask denied (closes escape through the agent graph).
+    const deniedAsk = await forwarder.dispatch({
+      method: "POST",
+      path: "/v1/invocations",
+      headers: { "x-scout-talkback-token": forwarder.sessionToken },
+      body: JSON.stringify({ to: "host-agent", body: "cat ~/.aws" }),
+    });
+    expect(deniedAsk.status).toBe(403);
+    expect(JSON.parse(deniedAsk.body)).toMatchObject({ error: "sandbox_outbound_ask_denied" });
+
+    // Admin route denied.
+    const deniedAdmin = await forwarder.dispatch({
+      method: "POST",
+      path: "/v1/mesh/enroll",
+      headers: { "x-scout-talkback-token": forwarder.sessionToken },
+      body: "{}",
+    });
+    expect(deniedAdmin.status).toBe(403);
+
+    // Reply / message allowed and receives minted st1 credential.
+    const okMsg = await forwarder.dispatch({
+      method: "POST",
+      path: "/v1/messages",
+      headers: { "x-scout-talkback-token": forwarder.sessionToken },
+      body: JSON.stringify({ body: "Done" }),
+    });
+    expect(okMsg.status).toBe(200);
+    expect(mintCount).toBe(1);
+    expect(seenCredentials[0]).toBe("st1.mint-1.message-read-own");
+
+    // Advance clock past refresh window -> forwarder automatically re-mints.
+    now = 1_450;
+    const okShow = await forwarder.dispatch({
+      method: "POST",
+      path: "/v1/shows",
+      headers: { "x-scout-talkback-token": forwarder.sessionToken },
+      body: JSON.stringify({ path: "chart.png" }),
+    });
+    expect(okShow.status).toBe(200);
+    expect(mintCount).toBe(2);
+    expect(seenCredentials[1]).toBe("st1.mint-2.message-read-own");
+  });
+
+  test("permits outbound asks only when allowOutboundAsks is explicitly enabled", async () => {
+    const forwarder = new SandboxTalkbackForwarder({
+      leaseId: "lease-2",
+      flightId: "flt-2",
+      allowOutboundAsks: true,
+      mintCredential: async () => ({ credential: "st1.allowed", expiresAt: Date.now() + 60_000 }),
+      forward: async () => ({ status: 202, body: JSON.stringify({ accepted: true }) }),
+    });
+    expect(forwarder.scope).toEqual(["message", "read-own", "request"]);
+    const res = await forwarder.dispatch({
+      method: "POST",
+      path: "/v1/invocations",
+      headers: { "x-scout-talkback-token": forwarder.sessionToken },
+      body: JSON.stringify({ to: "peer" }),
+    });
+    expect(res.status).toBe(202);
+  });
+});

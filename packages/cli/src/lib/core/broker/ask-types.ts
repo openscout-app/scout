@@ -1,4 +1,4 @@
-import type { AgentHarness, ScoutCompletionRequest, ScoutCompletionRelation, ScoutCompletionState, RouteAliasScope, ScoutExecutionResolution, SessionPlacement } from "@openscout/protocol";
+import type { AgentHarness, SandboxRequest, ScoutCompletionRequest, ScoutCompletionRelation, ScoutCompletionState, RouteAliasScope, ScoutExecutionResolution, SessionPlacement } from "@openscout/protocol";
 
 export type ScoutAskWorkspace = "same" | "new_worktree";
 export type ScoutAskSession = "reuse" | "new";
@@ -29,6 +29,7 @@ type ScoutAskCommandBase = {
   model?: string;
   reasoningEffort?: string;
   placement?: SessionPlacement;
+  sandbox?: SandboxRequest;
   runtimeLiteral?: string;
   crewRole?: string;
   executionSource?: Partial<Record<"harness" | "model" | "reasoningEffort", "flag" | "literal">>;
