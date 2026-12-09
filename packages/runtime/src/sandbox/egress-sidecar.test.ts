@@ -1157,7 +1157,8 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
     });
     await expect(ociStatus202.create(linuxSpec)).rejects.toThrow(/returned HTTP 202 \(expected 200\)/);
 
-    // 4d. `wget -S` response format (body on stdout, `HTTP/1.1 200 OK` on stderr) succeeds on 200 and rejects 202.
+    // 4d. `wget -S` response format (explicit `__SCOUT_HTTP_PROBE__:wget` suffix + anchored status line on stderr)
+    // succeeds on 200 and rejects 202 even when a subsequent header value mentions `HTTP/1.1 200`.
     const ociWget200 = new OciSandboxProvider({
       defaultContext: "orbstack",
       hostPlatform: "darwin",
@@ -1174,7 +1175,7 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
         if (args.includes("inspect") && args.includes("ctr-sc-w200")) return { stdout: "true|0|running||null\n", stderr: "", exitCode: 0 };
         if (args.includes("exec") && args.includes("ctr-sc-w200")) {
           return {
-            stdout: JSON.stringify({ ok: true, leaseId: "sbx-linux-uid" }),
+            stdout: `${JSON.stringify({ ok: true, leaseId: "sbx-linux-uid" })}\n__SCOUT_HTTP_PROBE__:wget`,
             stderr: "  HTTP/1.1 200 OK\n  Content-Type: application/json\n",
             exitCode: 0,
           };
@@ -1183,6 +1184,38 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
       },
     });
     expect((await ociWget200.create(linuxSpec)).sidecarResourceId).toBe("ctr-sc-w200");
+
+    let wget202Clock = 1_000;
+    const ociWget202Spoofed = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      sidecarReadyTimeoutMs: 200,
+      sidecarReadyPollMs: 50,
+      now: () => wget202Clock,
+      sleep: async (ms) => {
+        wget202Clock += ms;
+      },
+      egressSidecar: {
+        image: "ghcr.io/openscout/egress-sidecar@sha256:def456",
+        listenPort: 18080,
+        prepareAuthBridge: async () => ({ hostSocketPath: sockPath, cleanup: async () => {} }),
+      },
+      runCommand: async (_bin, args) => {
+        if (args.includes("network") && args.includes("create")) return { stdout: "net-w202\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-w202\n", stderr: "", exitCode: 0 };
+        if (args.includes("inspect") && args.includes("ctr-sc-w202")) return { stdout: "true|0|running||null\n", stderr: "", exitCode: 0 };
+        if (args.includes("exec") && args.includes("ctr-sc-w202")) {
+          return {
+            stdout: `${JSON.stringify({ ok: true, leaseId: "sbx-linux-uid" })}\n__SCOUT_HTTP_PROBE__:wget`,
+            stderr: "  HTTP/1.1 202 Accepted\n  X-Upstream-Note: HTTP/1.1 200 OK\n",
+            exitCode: 0,
+          };
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+    });
+    await expect(ociWget202Spoofed.create(linuxSpec)).rejects.toThrow(/returned HTTP 202 \(expected 200\)/);
 
     // 5. Distroless non-Bun sidecar with custom 45s Docker HEALTHCHECK (`Interval: 45000000000` JSON ns,
     // `StartPeriod: 0`, ignored `StartInterval: 1000000000`) and disabled logs waits past 35s until healthy at t=46s.

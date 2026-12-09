@@ -520,6 +520,7 @@ export class OciSandboxProvider implements SandboxProvider {
     // HTTP client is available; exact HTTP 200 and strict top-level JSON
     // validation run on the host below (zero temp files, read-only safe).
     const STATUS_MARKER = "__SCOUT_HTTP_STATUS__:";
+    const WGET_MARKER = "\n__SCOUT_HTTP_PROBE__:wget";
     const portableHealthProbe = [
       'url="$1"',
       "if command -v bun >/dev/null 2>&1; then",
@@ -529,7 +530,8 @@ export class OciSandboxProvider implements SandboxProvider {
       "elif command -v curl >/dev/null 2>&1; then",
       `  exec curl -sS --max-time 2 -w '\\n${STATUS_MARKER}%{http_code}' "$url"`,
       "elif command -v wget >/dev/null 2>&1; then",
-      '  exec wget -S -T 2 -O - "$url"',
+      '  wget -S -T 2 -O - "$url" || exit 1',
+      "  printf '\\n__SCOUT_HTTP_PROBE__:wget'",
       "else",
       "  exit 127",
       "fi",
@@ -537,20 +539,24 @@ export class OciSandboxProvider implements SandboxProvider {
 
     const parseHealthProbeResponse = (stdout: string, stderr: string): { ok: boolean; reason?: string } => {
       let status: number | undefined;
-      let bodyText = stdout;
-      const markerIdx = stdout.lastIndexOf(STATUS_MARKER);
-      if (markerIdx >= 0) {
-        const statusRaw = stdout.slice(markerIdx + STATUS_MARKER.length).trim();
-        if (/^\d{3}$/.test(statusRaw)) {
-          status = Number.parseInt(statusRaw, 10);
+      let bodyText: string;
+      if (stdout.endsWith(WGET_MARKER)) {
+        bodyText = stdout.slice(0, -WGET_MARKER.length);
+        // Match only line-anchored HTTP status lines from `wget -S` stderr so
+        // ordinary response header values mentioning `HTTP/1.1 200` cannot spoof status.
+        for (const line of stderr.split(/\r?\n/)) {
+          const match = /^\s*HTTP\/\d(?:\.\d)?\s+(\d{3})(?:\s+.*)?$/i.exec(line);
+          if (match) {
+            status = Number.parseInt(match[1]!, 10);
+          }
         }
-        bodyText = stdout.slice(0, markerIdx);
       } else {
-        // `wget -S` emits server response headers (`HTTP/1.1 200 OK`) on stderr.
-        const matches = [...stderr.matchAll(/HTTP\/\d(?:\.\d)?\s+(\d{3})\b/gi)];
-        if (matches.length > 0) {
-          status = Number.parseInt(matches[matches.length - 1]![1]!, 10);
+        const markerMatch = /\n__SCOUT_HTTP_STATUS__:(\d{3})$/.exec(stdout);
+        if (!markerMatch) {
+          return { ok: false, reason: "sidecar /health probe output missing status marker" };
         }
+        status = Number.parseInt(markerMatch[1]!, 10);
+        bodyText = stdout.slice(0, markerMatch.index);
       }
       if (status !== 200) {
         return {
