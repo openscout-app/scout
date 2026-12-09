@@ -253,6 +253,12 @@ export class WorkerSQLiteProjection {
     if (this.closed || this.options.disabled) return Promise.reject(new Error("Historical storage is unavailable."));
     return this.rpc("removePublishedHistory", args);
   }
+  pruneProjectionTables(...args: Parameters<RecoverableSQLiteProjection["pruneProjectionTables"]>): ReturnType<RecoverableSQLiteProjection["pruneProjectionTables"]> {
+    if (this.closed || this.options.disabled) {
+      return Promise.resolve({ threadEvents: 0, activityItems: 0 });
+    }
+    return this.rpc("pruneProjectionTables", args);
+  }
   pruneHistoryPartitions(...args: Parameters<RecoverableSQLiteProjection["pruneHistoryPartitions"]>): ReturnType<RecoverableSQLiteProjection["pruneHistoryPartitions"]> {
     if (this.closed || this.options.disabled) {
       const options = args[0];

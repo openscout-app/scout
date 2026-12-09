@@ -1285,6 +1285,8 @@ type ThreadEventInsert = {
   actorId?: string;
   ts: number;
   payload: ThreadEventEnvelope["payload"];
+  /** Compact pointer payload stored in `thread_events.payload_json` when full hydration comes from canonical tables. */
+  storagePayload?: Record<string, unknown>;
   notification?: ThreadEventNotification;
 };
 
@@ -2320,7 +2322,7 @@ export class SQLiteControlPlaneStore {
       options.limit ?? 500,
     );
 
-    return rows.map((row) => this.buildThreadEvent(row));
+    return this.buildThreadEvents(rows);
   }
 
   getThreadSnapshot(conversationId: string): ThreadSnapshot | null {
@@ -5021,7 +5023,7 @@ export class SQLiteControlPlaneStore {
       workspaceRoot: agentContext.workspaceRoot ?? undefined,
       sessionId: agentContext.sessionId ?? undefined,
       title: summarizeText(flight.summary ?? flight.state),
-      summary: flight.error ?? flight.output ?? flight.summary ?? flight.state,
+      summary: summarizeText(flight.error ?? flight.output ?? flight.summary ?? flight.state),
       payload: {
         state: flight.state,
         startedAt: flight.startedAt ?? null,
@@ -5275,24 +5277,97 @@ export class SQLiteControlPlaneStore {
     };
   }
 
+  private buildThreadEvents(rows: readonly ThreadEventRow[]): ThreadEventEnvelope[] {
+    if (rows.length === 0) return [];
+    const parsedPayloads = rows.map((row) =>
+      parseJson<Record<string, unknown>>(row.payload_json, {}),
+    );
+
+    const messageIds = new Set<string>();
+    const flightIds = new Set<string>();
+    const collaborationRecordIds = new Set<string>();
+    const collaborationEventIds = new Set<string>();
+
+    for (const raw of parsedPayloads) {
+      const ref = raw.$ref;
+      if (ref === "message" && typeof (raw.message as { id?: unknown } | undefined)?.id === "string") {
+        messageIds.add((raw.message as { id: string }).id);
+      } else if (ref === "flight" && typeof (raw.flight as { id?: unknown } | undefined)?.id === "string") {
+        flightIds.add((raw.flight as { id: string }).id);
+      } else if (ref === "collaboration_record" && typeof (raw.record as { id?: unknown } | undefined)?.id === "string") {
+        collaborationRecordIds.add((raw.record as { id: string }).id);
+      } else if (ref === "collaboration_event" && typeof (raw.event as { id?: unknown } | undefined)?.id === "string") {
+        collaborationEventIds.add((raw.event as { id: string }).id);
+      }
+    }
+
+    const messages = messageIds.size > 0 ? this.readMessages([...messageIds]) : new Map<string, MessageRecord>();
+    const flights = flightIds.size > 0 ? this.readFlights([...flightIds]) : new Map<string, FlightRecord>();
+    const collabRecords = new Map<string, CollaborationRecord>();
+    if (collaborationRecordIds.size > 0) {
+      const ids = [...collaborationRecordIds];
+      const placeholders = ids.map((_, idx) => `?${idx + 1}`).join(", ");
+      const found = queryAll<CollaborationRecordRow, string[]>(
+        this.readDb,
+        `SELECT * FROM collaboration_records WHERE id IN (${placeholders})`,
+        ...ids,
+      );
+      for (const row of found) collabRecords.set(row.id, buildCollaborationRecord(row));
+    }
+    const collabEvents = new Map<string, CollaborationEvent>();
+    if (collaborationEventIds.size > 0) {
+      const ids = [...collaborationEventIds];
+      const placeholders = ids.map((_, idx) => `?${idx + 1}`).join(", ");
+      const found = queryAll<CollaborationEventRow, string[]>(
+        this.readDb,
+        `SELECT * FROM collaboration_events WHERE id IN (${placeholders})`,
+        ...ids,
+      );
+      for (const row of found) collabEvents.set(row.id, collaborationEventFromRow(row));
+    }
+
+    return rows.map((row, index) => {
+      const raw = parsedPayloads[index]!;
+      let payload: ThreadEventEnvelope["payload"];
+      const ref = raw.$ref;
+      if (ref === "message") {
+        const id = (raw.message as { id?: string } | undefined)?.id;
+        const hydrated = id ? messages.get(id) : undefined;
+        payload = { message: hydrated ?? (raw.message as MessageRecord) } as ThreadEventEnvelope["payload"];
+      } else if (ref === "flight") {
+        const id = (raw.flight as { id?: string } | undefined)?.id;
+        const hydrated = id ? flights.get(id) : undefined;
+        payload = { flight: hydrated ?? (raw.flight as FlightRecord) } as ThreadEventEnvelope["payload"];
+      } else if (ref === "collaboration_record") {
+        const id = (raw.record as { id?: string } | undefined)?.id;
+        const hydrated = id ? collabRecords.get(id) : undefined;
+        payload = { record: hydrated ?? (raw.record as CollaborationRecord) } as ThreadEventEnvelope["payload"];
+      } else if (ref === "collaboration_event") {
+        const id = (raw.event as { id?: string } | undefined)?.id;
+        const hydrated = id ? collabEvents.get(id) : undefined;
+        payload = { event: hydrated ?? (raw.event as CollaborationEvent) } as ThreadEventEnvelope["payload"];
+      } else {
+        payload = raw as ThreadEventEnvelope["payload"];
+      }
+      return {
+        id: row.id,
+        conversationId: row.conversation_id,
+        authorityNodeId: row.authority_node_id,
+        seq: row.seq,
+        kind: row.kind,
+        actorId: row.actor_id ?? undefined,
+        ts: row.ts,
+        payload,
+        notification: parseJson<ThreadEventNotification | undefined>(
+          row.notification_json,
+          undefined,
+        ),
+      };
+    });
+  }
+
   private buildThreadEvent(row: ThreadEventRow): ThreadEventEnvelope {
-    return {
-      id: row.id,
-      conversationId: row.conversation_id,
-      authorityNodeId: row.authority_node_id,
-      seq: row.seq,
-      kind: row.kind,
-      actorId: row.actor_id ?? undefined,
-      ts: row.ts,
-      payload: parseJson<ThreadEventEnvelope["payload"]>(
-        row.payload_json,
-        {} as ThreadEventEnvelope["payload"],
-      ),
-      notification: parseJson<ThreadEventNotification | undefined>(
-        row.notification_json,
-        undefined,
-      ),
-    };
+    return this.buildThreadEvents([row])[0]!;
   }
 
   private threadModeForConversation(conversation: ConversationDefinition): "summary" | "shared" {
@@ -5328,7 +5403,7 @@ export class SQLiteControlPlaneStore {
       input.kind,
       input.actorId ?? null,
       input.ts,
-      JSON.stringify(input.payload),
+      JSON.stringify(input.storagePayload ?? input.payload),
       stringify(input.notification),
     );
 
@@ -5356,7 +5431,8 @@ export class SQLiteControlPlaneStore {
       return null;
     }
 
-    const payload = this.threadModeForConversation(conversation) === "summary"
+    const isSummary = this.threadModeForConversation(conversation) === "summary";
+    const payload = isSummary
       ? { message: this.buildThreadMessageSummary(message) }
       : { message };
 
@@ -5367,6 +5443,7 @@ export class SQLiteControlPlaneStore {
       actorId: message.actorId,
       ts: message.createdAt,
       payload,
+      storagePayload: isSummary ? undefined : { $ref: "message", message: { id: message.id } },
       notification: this.buildMessageThreadNotification(message, db),
     };
   }
@@ -5386,7 +5463,8 @@ export class SQLiteControlPlaneStore {
       return [];
     }
 
-    const payload = this.threadModeForConversation(conversation) === "summary"
+    const isSummary = this.threadModeForConversation(conversation) === "summary";
+    const payload = isSummary
       ? { flight: this.buildThreadFlightSummary(flight) }
       : { flight };
     const ts = flight.completedAt ?? flight.startedAt ?? currentTimestampMs();
@@ -5398,6 +5476,9 @@ export class SQLiteControlPlaneStore {
       actorId: flight.requesterId,
       ts,
       payload,
+      storagePayload: isSummary
+        ? undefined
+        : { $ref: "flight", flight: this.buildThreadFlightSummary(flight) },
       notification: this.buildFlightThreadNotification(flight),
     })];
   }
@@ -5412,7 +5493,8 @@ export class SQLiteControlPlaneStore {
       return [];
     }
 
-    const payload = this.threadModeForConversation(conversation) === "summary"
+    const isSummary = this.threadModeForConversation(conversation) === "summary";
+    const payload = isSummary
       ? { record: this.buildThreadCollaborationSummary(record) }
       : { record };
 
@@ -5423,6 +5505,9 @@ export class SQLiteControlPlaneStore {
       actorId: record.createdById,
       ts: record.updatedAt,
       payload,
+      storagePayload: isSummary
+        ? undefined
+        : { $ref: "collaboration_record", record: this.buildThreadCollaborationSummary(record) },
       notification: this.buildCollaborationThreadNotification(record),
     })];
   }
@@ -5442,7 +5527,8 @@ export class SQLiteControlPlaneStore {
       return [];
     }
 
-    const payload = this.threadModeForConversation(conversation) === "summary"
+    const isSummary = this.threadModeForConversation(conversation) === "summary";
+    const payload = isSummary
       ? { event: this.buildThreadCollaborationEventSummary(event) }
       : { event };
 
@@ -5453,8 +5539,54 @@ export class SQLiteControlPlaneStore {
       actorId: event.actorId,
       ts: event.at,
       payload,
+      storagePayload: isSummary
+        ? undefined
+        : { $ref: "collaboration_event", event: this.buildThreadCollaborationEventSummary(event) },
       notification: undefined,
     })];
+  }
+
+  /**
+   * Prune aged `thread_events` rows while always retaining the highest `seq`
+   * row per conversation so `latestThreadSeq` / `MAX(seq)` and read-cursor
+   * frontiers never regress.
+   */
+  pruneThreadEvents(options: { cutoff: number; maxRows?: number }): number {
+    if (!Number.isFinite(options.cutoff) || options.cutoff <= 0) return 0;
+    const maxRows = Math.max(1, Math.min(25_000, Math.floor(options.maxRows ?? 5_000)));
+    const result = this.db.query(
+      `DELETE FROM thread_events
+       WHERE id IN (
+         SELECT t.id
+         FROM thread_events t
+         WHERE t.ts < ?1
+           AND t.seq < (
+             SELECT MAX(t2.seq)
+             FROM thread_events t2
+             WHERE t2.conversation_id = t.conversation_id
+           )
+         ORDER BY t.ts ASC
+         LIMIT ?2
+       )`,
+    ).run(options.cutoff, maxRows);
+    return Number((result as { changes?: number } | undefined)?.changes ?? 0);
+  }
+
+  /** Prune aged `activity_items` rows beyond the rolling retention horizon. */
+  pruneActivityItems(options: { cutoff: number; maxRows?: number }): number {
+    if (!Number.isFinite(options.cutoff) || options.cutoff <= 0) return 0;
+    const maxRows = Math.max(1, Math.min(25_000, Math.floor(options.maxRows ?? 5_000)));
+    const result = this.db.query(
+      `DELETE FROM activity_items
+       WHERE id IN (
+         SELECT id
+         FROM activity_items
+         WHERE ts < ?1
+         ORDER BY ts ASC
+         LIMIT ?2
+       )`,
+    ).run(options.cutoff, maxRows);
+    return Number((result as { changes?: number } | undefined)?.changes ?? 0);
   }
 
   private buildThreadMessageSummary(message: MessageRecord): ThreadMessageSummary {

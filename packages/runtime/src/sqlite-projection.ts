@@ -1018,6 +1018,27 @@ export class RecoverableSQLiteProjection {
     });
   }
 
+  pruneProjectionTables(options: {
+    threadCutoff?: number;
+    activityCutoff?: number;
+    maxRows?: number;
+  }): Promise<{ threadEvents: number; activityItems: number }> {
+    if (this.closed || this.options.disabled) {
+      return Promise.resolve({ threadEvents: 0, activityItems: 0 });
+    }
+    return this.enqueueResult(async () => {
+      const store = await this.ensureStore();
+      if (!store) return { threadEvents: 0, activityItems: 0 };
+      const threadEvents = options.threadCutoff !== undefined
+        ? store.pruneThreadEvents({ cutoff: options.threadCutoff, maxRows: options.maxRows })
+        : 0;
+      const activityItems = options.activityCutoff !== undefined
+        ? store.pruneActivityItems({ cutoff: options.activityCutoff, maxRows: options.maxRows })
+        : 0;
+      return { threadEvents, activityItems };
+    });
+  }
+
   pruneHistoryPartitions(options: { maxBytes: number; dryRun?: boolean; maxPartitions?: number }): Promise<HistoricalPartitionPruneReport> {
     if (this.closed || this.options.disabled) {
       return Promise.resolve({
