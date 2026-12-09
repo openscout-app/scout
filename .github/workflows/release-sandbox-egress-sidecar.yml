@@ -1,0 +1,107 @@
+name: Release Sandbox Egress Sidecar Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Semver image tag to publish (e.g. 0.7.5)"
+        required: true
+        type: string
+      also_latest:
+        description: "Also move the :latest tag to this build"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: release-sandbox-egress-sidecar
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Build and push multi-arch GHCR image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Validate release tag and compute tags
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_ALSO_LATEST: ${{ inputs.also_latest }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG#v}"
+          semver_re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
+          if (( ${#tag} > 128 )) || [[ ! "$tag" =~ $semver_re ]]; then
+            echo "Invalid Docker-compatible semver image tag: '$INPUT_TAG'" >&2
+            exit 1
+          fi
+          if [[ "$INPUT_ALSO_LATEST" == "true" && "$tag" == *-* ]]; then
+            echo "Refusing to move :latest for prerelease tag '$tag'; pass also_latest=false." >&2
+            exit 1
+          fi
+          owner_lower="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          image="ghcr.io/${owner_lower}/sandbox-egress-sidecar"
+          {
+            echo "image=${image}"
+            echo "tag=${tag}"
+            echo "tags<<EOF"
+            echo "${image}:${tag}"
+            if [[ "$INPUT_ALSO_LATEST" == "true" ]]; then
+              echo "${image}:latest"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch image
+        id: push
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: packages/runtime/docker/egress-sidecar/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          provenance: mode=min
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.tag }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+      - name: Write digest summary
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          echo "PUBLISHED_REF=${IMAGE}@${DIGEST}"
+          {
+            echo "### Sandbox Egress Sidecar Published"
+            echo ""
+            echo "- Tag: \`${IMAGE}:${TAG}\`"
+            echo "- Digest-pinned ref: \`${IMAGE}@${DIGEST}\`"
+            echo "- Platforms: \`linux/amd64\`, \`linux/arm64\`"
+          } >> "$GITHUB_STEP_SUMMARY"
