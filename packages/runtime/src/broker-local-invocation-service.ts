@@ -663,25 +663,33 @@ export class BrokerLocalInvocationService {
         signal: controller.signal,
         timeoutMs,
       });
+      const attachCapturedReceiptToTerminal = async (terminalFlight: FlightRecord | undefined): Promise<void> => {
+        if (
+          !terminalFlight
+          || terminalFlight.id !== flightId
+          || result.receipt.outcome !== "captured"
+          || terminalFlight.metadata?.sandboxReceipt !== undefined
+        ) {
+          return;
+        }
+        await this.options.transitionInvocation(invocation.id, {
+          state: terminalFlight.state,
+          summary: terminalFlight.summary,
+          output: terminalFlight.output,
+          error: terminalFlight.error,
+          completedAt: terminalFlight.completedAt,
+          metadata: {
+            ...(terminalFlight.metadata ?? {}),
+            sandboxReceipt: result.receipt,
+          },
+        });
+      };
+
       if (this.currentFlightIsTerminal(invocation.id)) {
         // Preserve the terminal state (e.g. cancelled), but durably link any
         // already-published result branch and receipt so work committed before
         // cancellation is never hidden from the requester.
-        if (result.receipt.outcome === "captured") {
-          const terminalFlight = this.options.runtime.flightForInvocation(invocation.id);
-          if (terminalFlight) {
-            await this.options.transitionInvocation(invocation.id, {
-              state: terminalFlight.state,
-              summary: terminalFlight.summary,
-              ...(terminalFlight.error !== undefined ? { error: terminalFlight.error } : {}),
-              ...(terminalFlight.completedAt !== undefined ? { completedAt: terminalFlight.completedAt } : {}),
-              metadata: {
-                ...(terminalFlight.metadata ?? {}),
-                sandboxReceipt: result.receipt,
-              },
-            });
-          }
-        }
+        await attachCapturedReceiptToTerminal(this.options.runtime.flightForInvocation(invocation.id));
         return;
       }
 
@@ -696,11 +704,15 @@ export class BrokerLocalInvocationService {
             sandboxReceipt: result.receipt,
           },
         });
+        if (failedFlight.state !== "failed") {
+          await attachCapturedReceiptToTerminal(failedFlight);
+          return;
+        }
         await this.options.postInvocationStatusMessage(invocation, failedFlight);
         return;
       }
 
-      await this.options.transitionInvocation(invocation.id, {
+      const persistedCompleted = await this.options.transitionInvocation(invocation.id, {
         state: "completed",
         summary: `${target.displayName} completed in sandbox ${decision.profile}.`,
         output: result.output,
@@ -709,6 +721,12 @@ export class BrokerLocalInvocationService {
           sandboxReceipt: result.receipt,
         },
       });
+      if (persistedCompleted.state !== "completed") {
+        // Cancellation won the serialized write race; preserve its terminal state
+        // and enrich its metadata with the published sandbox receipt.
+        await attachCapturedReceiptToTerminal(persistedCompleted);
+        return;
+      }
       await this.options.deliverInvocationResult(invocation.id);
     } catch (error) {
       await this.handlePreparationError(invocation, target, error);

@@ -776,6 +776,17 @@ export class SandboxManager {
           reason: "stale destroying lease has no remaining backing resource; finalizing release",
         });
         if (!dryRun) {
+          // Atomically claim the stale `destroying` lease BEFORE any auxiliary deletion.
+          const claimedDestroy = this.store.claimForReclaim({
+            leaseId: lease.leaseId,
+            expectedGeneration: lease.generation,
+            provider: lease.provider,
+            resourceId: lease.resourceId,
+            now: this.now(),
+          });
+          if (!claimedDestroy) {
+            continue;
+          }
           const provider = this.providers.get(lease.provider);
           if (provider && (lease.networkId || lease.sidecarResourceId)) {
             const handle: SandboxHandle = {
@@ -798,10 +809,11 @@ export class SandboxManager {
                 resourceId: lease.resourceId,
                 reason: `stale destroying lease auxiliary cleanup failed: ${detail}`,
               };
+              // Retain `destroying` state on transient auxiliary failure so a subsequent
+              // reclaim pass retries cleanup and transitions to `released`.
               try {
-                this.store.transition(lease.leaseId, lease.generation, {
-                  expectedRevision: lease.revision,
-                  state: "failed",
+                this.store.transition(claimedDestroy.leaseId, claimedDestroy.generation, {
+                  state: "destroying",
                   bumpGeneration: true,
                   error: `Destroy finalization failed (retryable): ${detail}`,
                 });
@@ -812,8 +824,7 @@ export class SandboxManager {
             }
           }
           try {
-            this.store.transition(lease.leaseId, lease.generation, {
-              expectedRevision: lease.revision,
+            this.store.transition(claimedDestroy.leaseId, claimedDestroy.generation, {
               state: "released",
               bumpGeneration: true,
               error: null,

@@ -713,6 +713,106 @@ describe("BrokerLocalInvocationService", () => {
         }),
       }),
     });
+
+    // Race case: cancellation wins AFTER currentFlightIsTerminal() check and INSIDE the
+    // serialized completion write (shouldIgnoreFlightUpdate rejects completed over cancelled).
+    const { shouldIgnoreFlightUpdate } = await import("./broker-flight-lifecycle-service.js");
+    let raceDelivered = 0;
+    let currentRaceFlight = testFlight({ id: "flight-race", invocationId: "inv-race", state: "queued" });
+    const persistedRaceWrites: import("@openscout/protocol").FlightRecord[] = [];
+    const raceService = new BrokerLocalInvocationService({
+      nodeId: "node-1",
+      runtime: {
+        actor: () => testActor(),
+        agent: () => testAgent(),
+        conversation: () => undefined,
+        message: () => undefined,
+        flightForInvocation: () => currentRaceFlight,
+        snapshot: () => ({
+          nodes: {}, actors: {}, agents: {}, endpoints: {}, conversations: {},
+          bindings: {}, messages: {}, readCursors: {}, invocations: {},
+          flights: { [currentRaceFlight.id]: currentRaceFlight }, collaborationRecords: {},
+        }),
+      },
+      endpointResolver: {
+        activeLocalEndpointForAgent: () => undefined,
+        resolveLocalEndpointForInvocation: async () => undefined,
+        prepareLocalEndpointForInvocation: async (ep) => ep,
+      },
+      activeInvocationTasks: new Map(),
+      sandboxManager: manager,
+      transitionInvocation: async (_invId, patch) => {
+        // Simulate cancellation winning the durable write right when "completed" arrives!
+        if (patch.state === "completed") {
+          currentRaceFlight = {
+            ...currentRaceFlight,
+            state: "cancelled",
+            summary: "Cancelled during write",
+            completedAt: 99_999,
+          };
+        }
+        const candidate: import("@openscout/protocol").FlightRecord = {
+          ...currentRaceFlight,
+          ...patch,
+          metadata: patch.metadata ? { ...(currentRaceFlight.metadata ?? {}), ...patch.metadata } : currentRaceFlight.metadata,
+        };
+        if (!shouldIgnoreFlightUpdate(currentRaceFlight, candidate)) {
+          currentRaceFlight = candidate;
+          persistedRaceWrites.push(candidate);
+        }
+        return currentRaceFlight;
+      },
+      recordFlight: async () => {},
+      recordEndpoint: async () => {},
+      postInvocationStatusMessage: async () => {},
+      deliverInvocationResult: async () => { raceDelivered += 1; },
+      invokePairingSessionEndpoint: async () => ({}),
+      invokeA2AHttpEndpoint: async () => ({ ok: true, status: 200 }),
+      invokeLocalAgentEndpoint: async () => ({}),
+      invokeSandboxedInvocation: async ({ decision }) => ({
+        ok: true,
+        output: "Committed before write race",
+        receipt: {
+          leaseId: "sbx-write-race",
+          provider: decision.provider.id,
+          profile: decision.profile,
+          declared: decision.capabilities,
+          workspace: {
+            mode: "copy_in",
+            baseCommit: "aaa111",
+            branch: "scout/agent-1-sbx-sbx-write-race",
+            resultCommit: "ddd444",
+          },
+          outcome: "captured",
+          exposures: [],
+        },
+      }),
+    });
+
+    await raceService.execute(testInvocation({
+      id: "inv-race",
+      execution: { sandbox: { profile: "linux-clean" } },
+    }));
+    expect(raceDelivered).toBe(0);
+    expect(persistedRaceWrites).toHaveLength(2);
+    expect(persistedRaceWrites.at(-1)).toMatchObject({
+      id: "flight-race",
+      state: "cancelled",
+      completedAt: 99_999,
+      metadata: {
+        sandboxReceipt: {
+          leaseId: "sbx-write-race",
+          outcome: "captured",
+          workspace: { resultCommit: "ddd444" },
+        },
+      },
+    });
+    expect(currentRaceFlight.state).toBe("cancelled");
+    expect(currentRaceFlight.metadata?.sandboxReceipt).toMatchObject({
+      leaseId: "sbx-write-race",
+      outcome: "captured",
+      workspace: { resultCommit: "ddd444" },
+    });
   });
 
   test("queues when no runnable endpoint is available", async () => {

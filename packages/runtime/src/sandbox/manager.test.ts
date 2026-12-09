@@ -611,17 +611,31 @@ describe("SandboxManager", () => {
       store.close();
     }
 
-    // Crash-after-delete: stale `destroying` lease with empty successful provider inventory
-    // cleans up any remaining auxiliary network and transitions to `released`.
+    // Crash-after-delete with transient auxiliary cleanup failure: first reclaim
+    // retains `destroying` intent; second reclaim retries and reaches `released`.
     const storeCrash = new SandboxLeaseStore(":memory:");
     const commands: string[] = [];
-    const emptyOci = makeFakeOci({
-      running: true,
-      containers: [],
-      onCommand: (args) => commands.push(args.join(" ")),
+    let networkRmAttempts = 0;
+    const flakyOci = new OciSandboxProvider({
+      binary: "docker",
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      runCommand: async (_binary, args) => {
+        commands.push(args.join(" "));
+        if (args.includes("version")) return { stdout: "27.4.0|orbstack\n", stderr: "", exitCode: 0 };
+        if (args.includes("ps")) return { stdout: "", stderr: "", exitCode: 0 };
+        if (args.includes("network") && args.includes("rm")) {
+          networkRmAttempts += 1;
+          if (networkRmAttempts === 1) {
+            return { stdout: "", stderr: "transient network busy error", exitCode: 1 };
+          }
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
     });
     try {
-      const declared = await emptyOci.describe({
+      const declared = await flakyOci.describe({
         leaseId: "p",
         ownerNodeId: "node-1",
         generation: 1,
@@ -644,15 +658,25 @@ describe("SandboxManager", () => {
       crashed.networkId = "net-leftover";
       storeCrash.create(crashed);
 
+      let clock = 100_000;
       const mgr = new SandboxManager({
         ownerNodeId: "node-1",
         store: storeCrash,
-        providers: [emptyOci],
-        now: () => 100_000,
+        providers: [flakyOci],
+        now: () => clock,
       });
-      const rep = await mgr.reclaim({ dryRun: false });
-      expect(rep.candidates.map((c) => `${c.action}:${c.leaseId}`)).toEqual(["destroy_clean:lease-crash-after-delete"]);
-      expect(rep.applied).toBe(1);
+
+      // Pass 1: transient auxiliary error -> reports cleanup_failed and retains `destroying`.
+      const rep1 = await mgr.reclaim({ dryRun: false });
+      expect(rep1.candidates.map((c) => `${c.action}:${c.leaseId}`)).toEqual(["cleanup_failed:lease-crash-after-delete"]);
+      expect(storeCrash.get("lease-crash-after-delete")?.state).toBe("destroying");
+
+      // Pass 2 (after grace window): retries auxiliary network cleanup and reaches `released`.
+      clock = 200_000;
+      const rep2 = await mgr.reclaim({ dryRun: false });
+      expect(rep2.candidates.map((c) => `${c.action}:${c.leaseId}`)).toEqual(["destroy_clean:lease-crash-after-delete"]);
+      expect(rep2.applied).toBe(1);
+      expect(networkRmAttempts).toBe(2);
       expect(storeCrash.get("lease-crash-after-delete")?.state).toBe("released");
       expect(commands.some((cmd) => cmd.includes("network rm net-leftover"))).toBe(true);
     } finally {
