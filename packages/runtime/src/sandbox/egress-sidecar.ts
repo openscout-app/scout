@@ -21,7 +21,8 @@
  */
 
 import { lookup as dnsLookup } from "node:dns/promises";
-import { chmod, unlink } from "node:fs/promises";
+import { chmod, lstat, unlink } from "node:fs/promises";
+import { dirname } from "node:path";
 import {
   createServer,
   request as httpRequest,
@@ -444,6 +445,7 @@ export class SandboxEgressSidecar {
   private boundSocketPath: string | null = null;
   private startPromise: Promise<{ url: string; socketPath?: string }> | null = null;
   private stopping = false;
+  private leaseAbort = new AbortController();
   private activeConnections = 0;
   private readonly activeSockets = new Set<Socket>();
   private readonly activeAborts = new Set<AbortController>();
@@ -649,8 +651,38 @@ export class SandboxEgressSidecar {
     }
   }
 
+  private isRevoked(leaseSignal?: AbortSignal): boolean {
+    return this.stopping || this.leaseAbort.signal.aborted || Boolean(leaseSignal?.aborted);
+  }
+
+  private createLinkedAbort(leaseSignal: AbortSignal, timeoutMs: number, timeoutReason: string): {
+    controller: AbortController;
+    cleanup: () => void;
+  } {
+    const controller = new AbortController();
+    const onLeaseAbort = () => controller.abort(new Error("sidecar_revoked"));
+    if (leaseSignal.aborted) {
+      onLeaseAbort();
+    } else {
+      leaseSignal.addEventListener("abort", onLeaseAbort, { once: true });
+    }
+    this.activeAborts.add(controller);
+    const timer = setTimeout(() => controller.abort(new Error(timeoutReason)), timeoutMs);
+    return {
+      controller,
+      cleanup: () => {
+        clearTimeout(timer);
+        leaseSignal.removeEventListener("abort", onLeaseAbort);
+        this.activeAborts.delete(controller);
+      },
+    };
+  }
+
   async start(): Promise<{ url: string; socketPath?: string }> {
     this.stopping = false;
+    if (this.leaseAbort.signal.aborted) {
+      this.leaseAbort = new AbortController();
+    }
     if (this.server && this.listeningUrl) {
       return {
         url: this.listeningUrl,
@@ -679,7 +711,35 @@ export class SandboxEgressSidecar {
 
       if (this.options.bindSocketPath) {
         const socketPath = this.options.bindSocketPath;
-        await unlink(socketPath).catch(() => undefined);
+        // Validate private parent directory ownership and exact 0700 mode BEFORE binding,
+        // and refuse to unlink an already-existing path.
+        const parentDir = dirname(socketPath);
+        const parentSt = await lstat(parentDir);
+        if (parentSt.isSymbolicLink() || !parentSt.isDirectory()) {
+          throw new Error(`Sidecar socket parent must be a regular directory (no symlinks): ${parentDir}`);
+        }
+        if (process.platform !== "win32") {
+          const expectedUid = typeof process.getuid === "function" ? process.getuid() : undefined;
+          if (expectedUid !== undefined && parentSt.uid !== expectedUid) {
+            throw new Error(`Sidecar socket parent directory is not owned by current user: ${parentDir}`);
+          }
+          if ((parentSt.mode & 0o777) !== 0o700) {
+            throw new Error(`Sidecar socket parent directory must have exact 0700 permissions: ${parentDir}`);
+          }
+        }
+        let pathExists = false;
+        try {
+          await lstat(socketPath);
+          pathExists = true;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+            throw err;
+          }
+        }
+        if (pathExists) {
+          throw new Error(`Refusing to overwrite existing sidecar socket path: ${socketPath}`);
+        }
+
         await new Promise<void>((resolveStart, rejectStart) => {
           server.once("error", rejectStart);
           server.listen(socketPath, () => {
@@ -689,14 +749,27 @@ export class SandboxEgressSidecar {
         });
         try {
           await chmod(socketPath, 0o600);
+          const sockSt = await lstat(socketPath);
+          if (sockSt.isSymbolicLink() || !sockSt.isSocket()) {
+            throw new Error(`Bound path is not a Unix socket: ${socketPath}`);
+          }
+          if (process.platform !== "win32") {
+            const expectedUid = typeof process.getuid === "function" ? process.getuid() : undefined;
+            if (expectedUid !== undefined && sockSt.uid !== expectedUid) {
+              throw new Error(`Sidecar socket is not owned by current user: ${socketPath}`);
+            }
+            if ((sockSt.mode & 0o777) !== 0o600) {
+              throw new Error(`Sidecar socket does not have exact 0600 permissions: ${socketPath}`);
+            }
+          }
         } catch (error) {
           server.close();
           await unlink(socketPath).catch(() => undefined);
           throw new Error(
-            `Failed to enforce 0600 permissions on sidecar socket ${socketPath}: ${error instanceof Error ? error.message : String(error)}`,
+            `Failed to enforce private 0600 socket invariants on ${socketPath}: ${error instanceof Error ? error.message : String(error)}`,
           );
         }
-        if (this.stopping) {
+        if (this.stopping || this.leaseAbort.signal.aborted) {
           server.close();
           await unlink(socketPath).catch(() => undefined);
           throw new Error("SandboxEgressSidecar was stopped while starting.");
@@ -723,7 +796,7 @@ export class SandboxEgressSidecar {
         server.close();
         throw new Error("Failed to resolve SandboxEgressSidecar TCP address.");
       }
-      if (this.stopping) {
+      if (this.stopping || this.leaseAbort.signal.aborted) {
         server.close();
         throw new Error("SandboxEgressSidecar was stopped while starting.");
       }
@@ -739,6 +812,11 @@ export class SandboxEgressSidecar {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    // Immediately invalidate the lease-lifetime signal so no delayed DNS,
+    // secret-resolver, or WAG-minter callback can start new credentialed work.
+    if (!this.leaseAbort.signal.aborted) {
+      this.leaseAbort.abort(new Error("SandboxEgressSidecar stopping."));
+    }
     for (const abort of this.activeAborts) {
       abort.abort(new Error("SandboxEgressSidecar stopping."));
     }
@@ -773,7 +851,8 @@ export class SandboxEgressSidecar {
     }
   }
 
-  private async handleConnect(req: IncomingMessage, clientSocket: Socket, head: Buffer): Promise<void> {
+  /** Exposed for direct wire-level testing of CONNECT admission, DNS deadline, and disconnect fencing. */
+  async handleConnect(req: Pick<IncomingMessage, "url">, clientSocket: Socket, head: Buffer = Buffer.alloc(0)): Promise<void> {
     this.activeSockets.add(clientSocket);
     clientSocket.once("close", () => this.activeSockets.delete(clientSocket));
 
@@ -783,7 +862,8 @@ export class SandboxEgressSidecar {
       }
     };
 
-    if (this.stopping) {
+    const leaseSignal = this.leaseAbort.signal;
+    if (this.isRevoked(leaseSignal)) {
       writeError(503, "Service Unavailable");
       return;
     }
@@ -792,74 +872,93 @@ export class SandboxEgressSidecar {
       return;
     }
 
-    // Reserve admission slot BEFORE DNS resolution so concurrent pending CONNECTs
-    // cannot bypass maxConcurrentConnections.
+    // Reserve admission slot, start deadline, and listen for client disconnect
+    // BEFORE awaiting DNS so stalled lookups can never leak slots or open late sockets.
     this.activeConnections += 1;
     let released = false;
+    let cancelled = false;
+    let upstream: Socket | null = null;
+    let connectTimer: ReturnType<typeof setTimeout> | null = null;
     const release = () => {
       if (released) return;
       released = true;
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+      leaseSignal.removeEventListener("abort", onLeaseAbort);
       this.activeConnections = Math.max(0, this.activeConnections - 1);
     };
+    const cancelPending = (status?: number, reason?: string) => {
+      if (cancelled) return;
+      cancelled = true;
+      if (upstream && !upstream.destroyed) {
+        upstream.destroy();
+      }
+      if (status !== undefined && reason) {
+        writeError(status, reason);
+      }
+      release();
+    };
+    const onLeaseAbort = () => cancelPending(503, "Service Unavailable");
+    leaseSignal.addEventListener("abort", onLeaseAbort, { once: true });
+
+    clientSocket.once("close", () => cancelPending());
+    clientSocket.on("error", () => cancelPending());
+
+    let deadlineResolve!: () => void;
+    const deadlinePromise = new Promise<"timeout">((resolveTimeout) => {
+      deadlineResolve = () => resolveTimeout("timeout");
+    });
+    connectTimer = setTimeout(() => {
+      cancelPending(504, "Gateway Timeout");
+      deadlineResolve();
+    }, this.connectTimeoutMs);
 
     try {
-      const decision = await this.evaluateConnect(req.url ?? "", { slotAlreadyReserved: true });
+      const outcome = await Promise.race([
+        this.evaluateConnect(req.url ?? "", { slotAlreadyReserved: true }).then((decision) => ({ kind: "decision" as const, decision })),
+        deadlinePromise.then(() => ({ kind: "timeout" as const })),
+      ]);
+      if (outcome.kind === "timeout" || cancelled || this.isRevoked(leaseSignal) || clientSocket.destroyed) {
+        cancelPending(503, "Service Unavailable");
+        return;
+      }
+      const { decision } = outcome;
       if (!decision.allowed) {
-        writeError(decision.status, decision.reason);
-        release();
+        cancelPending(decision.status, decision.reason);
         return;
       }
 
-      if (this.stopping || clientSocket.destroyed) {
-        writeError(503, "Service Unavailable");
-        release();
-        return;
-      }
-
-      const upstream = netConnect({ host: decision.targetIp, port: decision.port });
+      upstream = netConnect({ host: decision.targetIp, port: decision.port });
       this.activeSockets.add(upstream);
       upstream.once("close", () => {
-        this.activeSockets.delete(upstream);
+        if (upstream) this.activeSockets.delete(upstream);
         release();
       });
-      clientSocket.once("close", () => {
-        upstream.destroy();
-        release();
-      });
-
-      const connectTimer = setTimeout(() => {
-        upstream.destroy(new Error("connect_timeout"));
-        writeError(504, "Gateway Timeout");
-      }, this.connectTimeoutMs);
-
       upstream.once("connect", () => {
-        clearTimeout(connectTimer);
-        if (this.stopping || clientSocket.destroyed) {
-          upstream.destroy();
+        if (connectTimer) {
+          clearTimeout(connectTimer);
+          connectTimer = null;
+        }
+        if (cancelled || this.isRevoked(leaseSignal) || clientSocket.destroyed) {
+          upstream?.destroy();
+          release();
           return;
         }
         clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
         if (head.byteLength > 0) {
-          upstream.write(head);
+          upstream?.write(head);
         }
-        upstream.pipe(clientSocket);
-        clientSocket.pipe(upstream);
+        upstream?.pipe(clientSocket);
+        clientSocket.pipe(upstream!);
       });
-
       upstream.on("error", () => {
-        clearTimeout(connectTimer);
-        writeError(502, "Bad Gateway");
-        release();
-      });
-      clientSocket.on("error", () => {
-        clearTimeout(connectTimer);
-        upstream.destroy();
-        release();
+        cancelPending(502, "Bad Gateway");
       });
     } catch (error) {
       this.options.onError?.("handle_connect", error);
-      writeError(502, "Bad Gateway");
-      release();
+      cancelPending(502, "Bad Gateway");
     }
   }
 
@@ -1082,7 +1181,14 @@ export class SandboxEgressSidecar {
     }
   }
 
-  private async resolveWagAccessToken(routeId: string, auth: SandboxProxiedWagAuth): Promise<string> {
+  private async resolveWagAccessToken(
+    routeId: string,
+    auth: SandboxProxiedWagAuth,
+    leaseSignal: AbortSignal,
+  ): Promise<string> {
+    if (this.isRevoked(leaseSignal)) {
+      throw new Error("sidecar_revoked");
+    }
     const now = this.now();
     const cached = this.wagTokenCache.get(routeId);
     if (cached && cached.expiresAt - this.wagRefreshSkewMs > now) {
@@ -1094,10 +1200,16 @@ export class SandboxEgressSidecar {
     }
 
     const exchangePromise = (async () => {
+      if (this.isRevoked(leaseSignal)) {
+        throw new Error("sidecar_revoked");
+      }
       if (!this.options.mintWorkloadGrant) {
         throw new Error("wag_minter_not_configured");
       }
       const { url: tokenUrl, targetIp } = await this.resolveSafeUpstream(auth.tokenEndpoint);
+      if (this.isRevoked(leaseSignal)) {
+        throw new Error("sidecar_revoked");
+      }
 
       const assertion = await this.options.mintWorkloadGrant({
         leaseId: this.leaseId,
@@ -1105,6 +1217,9 @@ export class SandboxEgressSidecar {
         audience: auth.audience,
         ...(auth.scope ? { scope: auth.scope } : {}),
       });
+      if (this.isRevoked(leaseSignal)) {
+        throw new Error("sidecar_revoked");
+      }
       if (!assertion || typeof assertion !== "string") {
         throw new Error("wag_assertion_empty");
       }
@@ -1115,10 +1230,15 @@ export class SandboxEgressSidecar {
       if (auth.resource) form.set("resource", auth.resource);
       if (auth.scope) form.set("scope", auth.scope);
 
-      const abort = new AbortController();
-      this.activeAborts.add(abort);
-      const timer = setTimeout(() => abort.abort(new Error("wag_exchange_timeout")), this.upstreamTimeoutMs);
+      const { controller, cleanup } = this.createLinkedAbort(
+        leaseSignal,
+        this.upstreamTimeoutMs,
+        "wag_exchange_timeout",
+      );
       try {
+        if (this.isRevoked(leaseSignal)) {
+          throw new Error("sidecar_revoked");
+        }
         const response = await this.pinnedHttps({
           url: tokenUrl,
           targetIp,
@@ -1130,8 +1250,11 @@ export class SandboxEgressSidecar {
           body: Buffer.from(form.toString(), "utf8"),
           maxResponseBytes: DEFAULT_MAX_TOKEN_RESPONSE_BYTES,
           timeoutMs: this.upstreamTimeoutMs,
-          signal: abort.signal,
+          signal: controller.signal,
         });
+        if (this.isRevoked(leaseSignal)) {
+          throw new Error("sidecar_revoked");
+        }
         if (response.status < 200 || response.status >= 300) {
           throw new Error(`wag_exchange_http_${response.status}`);
         }
@@ -1155,16 +1278,17 @@ export class SandboxEgressSidecar {
           if (typeof parsed.expires_in !== "number" || !Number.isFinite(parsed.expires_in) || parsed.expires_in <= 0) {
             throw new Error("wag_invalid_expires_in");
           }
-          const ttlSeconds = Math.max(1, Math.min(Math.floor(parsed.expires_in), MAX_CACHED_WAG_TOKEN_TTL_SECONDS));
-          this.wagTokenCache.set(routeId, {
-            accessToken: parsed.access_token,
-            expiresAt: this.now() + ttlSeconds * 1000,
-          });
+          if (!this.isRevoked(leaseSignal)) {
+            const ttlSeconds = Math.max(1, Math.min(Math.floor(parsed.expires_in), MAX_CACHED_WAG_TOKEN_TTL_SECONDS));
+            this.wagTokenCache.set(routeId, {
+              accessToken: parsed.access_token,
+              expiresAt: this.now() + ttlSeconds * 1000,
+            });
+          }
         }
         return parsed.access_token;
       } finally {
-        clearTimeout(timer);
-        this.activeAborts.delete(abort);
+        cleanup();
       }
     })().finally(() => {
       this.pendingWagExchanges.delete(routeId);
@@ -1180,6 +1304,10 @@ export class SandboxEgressSidecar {
     headers: Record<string, string | string[] | undefined>,
     body: Buffer,
   ): Promise<SidecarDispatchResponse> {
+    const leaseSignal = this.leaseAbort.signal;
+    if (this.isRevoked(leaseSignal)) {
+      return jsonDispatchResponse(503, { error: "sidecar_stopping" });
+    }
     const rest = rawUrl.slice("/proxy/".length);
     const slashIdx = rest.indexOf("/");
     const queryIdx = rest.indexOf("?");
@@ -1214,6 +1342,9 @@ export class SandboxEgressSidecar {
       this.options.onError?.("reverse_proxy_ssrf", error);
       return jsonDispatchResponse(403, { error: "upstream_forbidden" });
     }
+    if (this.isRevoked(leaseSignal)) {
+      return jsonDispatchResponse(503, { error: "sidecar_stopping" });
+    }
 
     const nominated = connectionNominatedHeaders(headers);
     const outboundHeaders: Record<string, string> = {};
@@ -1235,23 +1366,37 @@ export class SandboxEgressSidecar {
         this.options.onError?.("resolve_host_secret", error);
         return jsonDispatchResponse(503, { error: "proxied_credential_unavailable" });
       }
+      if (this.isRevoked(leaseSignal)) {
+        return jsonDispatchResponse(503, { error: "sidecar_stopping" });
+      }
       if (!secretValue || /[\r\n\0]/.test(secretValue)) {
         return jsonDispatchResponse(503, { error: "proxied_credential_unavailable" });
       }
       outboundHeaders[route.auth.headerName.toLowerCase()] = `${route.auth.valuePrefix ?? ""}${secretValue}`;
     } else {
       try {
-        const accessToken = await this.resolveWagAccessToken(route.id, route.auth);
+        const accessToken = await this.resolveWagAccessToken(route.id, route.auth, leaseSignal);
+        if (this.isRevoked(leaseSignal)) {
+          return jsonDispatchResponse(503, { error: "sidecar_stopping" });
+        }
         outboundHeaders.authorization = `Bearer ${accessToken}`;
       } catch (error) {
+        if (this.isRevoked(leaseSignal)) {
+          return jsonDispatchResponse(503, { error: "sidecar_stopping" });
+        }
         this.options.onError?.("wag_token_exchange", error);
         return jsonDispatchResponse(502, { error: "wag_token_exchange_failed" });
       }
     }
 
-    const abort = new AbortController();
-    this.activeAborts.add(abort);
-    const timer = setTimeout(() => abort.abort(new Error("upstream_timeout")), this.upstreamTimeoutMs);
+    if (this.isRevoked(leaseSignal)) {
+      return jsonDispatchResponse(503, { error: "sidecar_stopping" });
+    }
+    const { controller, cleanup } = this.createLinkedAbort(
+      leaseSignal,
+      this.upstreamTimeoutMs,
+      "upstream_timeout",
+    );
 
     try {
       const upstreamRes = await this.pinnedHttps({
@@ -1262,7 +1407,7 @@ export class SandboxEgressSidecar {
         ...(method !== "GET" && method !== "HEAD" && body.byteLength > 0 ? { body } : {}),
         maxResponseBytes: this.maxBodyBytes,
         timeoutMs: this.upstreamTimeoutMs,
-        signal: abort.signal,
+        signal: controller.signal,
       });
 
       if (upstreamRes.status === 401 && route.auth.mode === "wag") {
@@ -1277,11 +1422,13 @@ export class SandboxEgressSidecar {
         body: upstreamRes.body,
       };
     } catch (error) {
+      if (this.isRevoked(leaseSignal)) {
+        return jsonDispatchResponse(503, { error: "sidecar_stopping" });
+      }
       this.options.onError?.("proxied_upstream", error);
       return jsonDispatchResponse(502, { error: "proxied_upstream_failed" });
     } finally {
-      clearTimeout(timer);
-      this.activeAborts.delete(abort);
+      cleanup();
     }
   }
 }

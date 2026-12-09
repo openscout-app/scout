@@ -264,6 +264,15 @@ export type SandboxResourceRecord = {
   volumes?: string[];
 };
 
+export type SandboxNetworkResourceRecord = {
+  provider: SandboxProviderId;
+  networkId: string;
+  leaseId?: string;
+  ownerNodeId?: string;
+  generation?: number;
+  profile?: string;
+};
+
 export interface SandboxProvider {
   readonly id: SandboxProviderId;
   health(context?: string): Promise<SandboxProviderHealth>;
@@ -276,6 +285,8 @@ export interface SandboxProvider {
   stop(handle: SandboxHandle, reason: string): Promise<void>;
   destroy(handle: SandboxHandle, opts: { keepVolumes: boolean }): Promise<void>;
   list(filter: { ownerNodeId: string; context?: string }): Promise<SandboxResourceRecord[]>;
+  listNetworks?(filter: { ownerNodeId: string; context?: string }): Promise<SandboxNetworkResourceRecord[]>;
+  destroyNetwork?(networkId: string, context?: string): Promise<void>;
 }
 
 export type SandboxLeaseState =

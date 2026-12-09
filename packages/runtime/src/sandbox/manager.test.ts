@@ -466,6 +466,17 @@ describe("SandboxManager", () => {
       // Host-declared invalid profile fails closed instead of falling back to same-name project entry.
       expect(loaded["bad-image"]).toBeUndefined();
       expect(invalidHostErrors.some((entry) => entry.name === "bad-image")).toBe(true);
+
+      // Malformed host config file fails closed completely instead of falling back to project bindings.
+      writeFileSync(hostConfig, "{ malformed-json");
+      const hostFileErrors: Array<{ name: string; error: string }> = [];
+      const loadedOnCorruptHost = loadSandboxProfiles({
+        configPath: hostConfig,
+        bindingsPath: bindingsConfig,
+        onInvalidHostProfile: (name, error) => hostFileErrors.push({ name, error }),
+      });
+      expect(loadedOnCorruptHost).toEqual({});
+      expect(hostFileErrors.some((entry) => entry.name === "*")).toBe(true);
       expect(loaded["bad-image"]).toBeUndefined();
       expect(loaded["bad-volume"]).toBeUndefined();
       expect(validateSandboxProfileConfig({ provider: "oci", image: "-v" }).ok).toBe(false);
@@ -925,6 +936,77 @@ describe("SandboxManager", () => {
       // 3. Lease activated after enumeration started is NEVER marked lost.
       expect(store.get("lease-post-enum")?.state).toBe("running");
       expect(report.candidates.some((c) => c.leaseId === "lease-post-enum")).toBe(false);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("reclaim discovers and removes generation-labelled orphan networks with no container and no stored networkId", async () => {
+    const store = new SandboxLeaseStore(":memory:");
+    const removedNetworks: string[] = [];
+    const oci = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      runCommand: async (_bin, args) => {
+        if (args.includes("version")) {
+          return { stdout: "27.4.0|orbstack\n", stderr: "", exitCode: 0 };
+        }
+        if (args.includes("ps")) {
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        if (args.includes("network") && args.includes("ls")) {
+          return {
+            stdout: [
+              `net-orphan-crash\t${SANDBOX_LABEL_KEYS.node}=node-1,${SANDBOX_LABEL_KEYS.lease}=lease-never-persisted,${SANDBOX_LABEL_KEYS.generation}=1,${SANDBOX_LABEL_KEYS.profile}=linux-proxied`,
+              `net-live-keep\t${SANDBOX_LABEL_KEYS.node}=node-1,${SANDBOX_LABEL_KEYS.lease}=lease-live-net,${SANDBOX_LABEL_KEYS.generation}=2,${SANDBOX_LABEL_KEYS.profile}=linux-proxied`,
+            ].join("\n") + "\n",
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        if (args.includes("network") && args.includes("rm")) {
+          removedNetworks.push(args.at(-1)!);
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+    });
+
+    try {
+      const declared = await oci.describe({
+        leaseId: "preview",
+        ownerNodeId: "node-1",
+        generation: 1,
+        profile: "linux-proxied",
+        config: { provider: "oci", network: "none" },
+      });
+      const liveLease = createDefaultSandboxLease({
+        leaseId: "lease-live-net",
+        provider: "oci",
+        profile: "linux-proxied",
+        ownerNodeId: "node-1",
+        declared,
+        baseCommit: "abc",
+        branch: "scout/reviewer",
+        config: { provider: "oci", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
+        now: 1_000,
+      });
+      liveLease.state = "running";
+      liveLease.generation = 2;
+      store.create(liveLease);
+
+      const manager = new SandboxManager({
+        ownerNodeId: "node-1",
+        store,
+        providers: [oci],
+        now: () => 2_000,
+      });
+
+      const report = await manager.reclaim({ dryRun: false });
+      expect(removedNetworks).toEqual(["net-orphan-crash"]);
+      expect(report.candidates.some((c) => c.resourceId === "net-orphan-crash" && c.action === "destroy_clean")).toBe(true);
+      expect(report.candidates.some((c) => c.resourceId === "net-live-keep")).toBe(false);
     } finally {
       store.close();
     }

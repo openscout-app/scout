@@ -3,7 +3,7 @@
  * checking, tighten-only precedence, and safe generation-fenced orphan reclamation.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -94,36 +94,72 @@ export function loadSandboxProfiles(options: {
   const homeDir = process.env.OPENSCOUT_HOME?.trim() || join(homedir(), ".openscout");
   const configPath = options.configPath ?? join(homeDir, "config.json");
 
-  const readJson = (filePath: string): Record<string, unknown> | null => {
-    if (!existsSync(filePath)) return null;
+  const readJsonResult = (
+    filePath: string,
+  ): { status: "missing" } | { status: "ok"; data: Record<string, unknown> } | { status: "invalid"; error: string } => {
+    let raw: string;
     try {
-      const parsed = JSON.parse(readFileSync(filePath, "utf8"));
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : null;
-    } catch {
-      return null;
+      raw = readFileSync(filePath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return { status: "missing" };
+      }
+      return {
+        status: "invalid",
+        error: `Failed to read ${filePath}: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { status: "invalid", error: `Config file ${filePath} must contain a JSON object.` };
+      }
+      return { status: "ok", data: parsed as Record<string, unknown> };
+    } catch (error) {
+      return {
+        status: "invalid",
+        error: `Invalid JSON in ${filePath}: ${error instanceof Error ? error.message : String(error)}`,
+      };
     }
   };
 
-  // Read host config FIRST and reserve every host-declared profile name so an
-  // invalid host profile fails closed instead of falling back to a weaker
-  // same-name repository entry from bindings.local.json.
-  const hostConfig = readJson(configPath);
-  const rawHostProfiles =
-    hostConfig?.sandbox
-    && typeof hostConfig.sandbox === "object"
-    && !Array.isArray(hostConfig.sandbox)
-    && (hostConfig.sandbox as Record<string, unknown>).profiles
-    && typeof (hostConfig.sandbox as Record<string, unknown>).profiles === "object"
-    && !Array.isArray((hostConfig.sandbox as Record<string, unknown>).profiles)
-      ? ((hostConfig.sandbox as Record<string, unknown>).profiles as Record<string, unknown>)
-      : {};
+  // Read host config FIRST. If the host policy file exists but is unreadable,
+  // malformed JSON, or structurally invalid, FAIL CLOSED (never fall back to
+  // project bindings.local.json).
+  const hostResult = readJsonResult(configPath);
+  if (hostResult.status === "invalid") {
+    options.onInvalidHostProfile?.("*", hostResult.error);
+    return {};
+  }
+
+  let rawHostProfiles: Record<string, unknown> = {};
+  if (hostResult.status === "ok" && hostResult.data.sandbox !== undefined) {
+    if (
+      !hostResult.data.sandbox
+      || typeof hostResult.data.sandbox !== "object"
+      || Array.isArray(hostResult.data.sandbox)
+    ) {
+      options.onInvalidHostProfile?.("*", "Host config sandbox field must be an object.");
+      return {};
+    }
+    const sandboxSection = hostResult.data.sandbox as Record<string, unknown>;
+    if (sandboxSection.profiles !== undefined) {
+      if (
+        !sandboxSection.profiles
+        || typeof sandboxSection.profiles !== "object"
+        || Array.isArray(sandboxSection.profiles)
+      ) {
+        options.onInvalidHostProfile?.("*", "Host config sandbox.profiles field must be an object.");
+        return {};
+      }
+      rawHostProfiles = sandboxSection.profiles as Record<string, unknown>;
+    }
+  }
   const hostDeclaredNames = new Set<string>(Object.keys(rawHostProfiles));
 
   if (options.bindingsPath) {
-    const bindings = readJson(options.bindingsPath);
-    const rawBindings = bindings?.sandboxProfiles;
+    const bindingsResult = readJsonResult(options.bindingsPath);
+    const rawBindings = bindingsResult.status === "ok" ? bindingsResult.data.sandboxProfiles : undefined;
     if (rawBindings && typeof rawBindings === "object" && !Array.isArray(rawBindings)) {
       for (const [name, entry] of Object.entries(rawBindings as Record<string, unknown>)) {
         if (!validateSandboxProfileName(name)) continue;
@@ -861,6 +897,69 @@ export class SandboxManager {
             applied += 1;
           } catch {
             // Generation or revision changed concurrently; skip safely.
+          }
+        }
+      }
+    }
+
+    // Reconcile generation-labelled orphaned networks (for example after a crash
+    // between `network create --internal` and persisting `networkId` on the lease).
+    if (this.store) {
+      for (const provider of this.providers.values()) {
+        if (provider.id === "host" || !provider.listNetworks || !provider.destroyNetwork) continue;
+        const contexts = new Set<string | undefined>([undefined]);
+        for (const profile of Object.values(this.profiles)) {
+          if (profile.provider === provider.id && profile.context) {
+            contexts.add(profile.context);
+          }
+        }
+        for (const lease of leases) {
+          if (lease.provider === provider.id && lease.context) {
+            contexts.add(lease.context);
+          }
+        }
+        for (const context of contexts) {
+          if (!enumeratedContexts.has(`${provider.id}:${context ?? ""}`)) continue;
+          let networks;
+          try {
+            networks = await provider.listNetworks({
+              ownerNodeId: this.ownerNodeId,
+              ...(context ? { context } : {}),
+            });
+          } catch {
+            continue;
+          }
+          for (const net of networks) {
+            const liveLease = net.leaseId ? (this.store.get(net.leaseId) ?? undefined) : undefined;
+            const isStaleGeneration =
+              Boolean(liveLease)
+              && net.generation !== undefined
+              && net.generation < liveLease!.generation;
+            const isTerminalLease =
+              Boolean(liveLease)
+              && (liveLease!.state === "released" || liveLease!.state === "failed" || liveLease!.state === "lost");
+            if (liveLease && !isStaleGeneration && !isTerminalLease) {
+              continue;
+            }
+            const candidate: SandboxReclaimCandidate = {
+              action: "destroy_clean",
+              provider: provider.id,
+              leaseId: net.leaseId,
+              resourceId: net.networkId,
+              reason: liveLease
+                ? `orphaned sandbox network for ${isStaleGeneration ? "stale generation" : `terminal lease (${liveLease.state})`}`
+                : "orphaned sandbox network with no matching lease record",
+            };
+            candidates.push(candidate);
+            if (!dryRun) {
+              try {
+                await provider.destroyNetwork(net.networkId, context);
+                applied += 1;
+              } catch (error) {
+                candidate.action = "cleanup_failed";
+                candidate.reason = `orphaned sandbox network removal failed: ${error instanceof Error ? error.message : String(error)}`;
+              }
+            }
           }
         }
       }

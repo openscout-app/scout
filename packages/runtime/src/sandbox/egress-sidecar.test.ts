@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
-import { chmod, lstat, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -457,8 +459,120 @@ describe("SandboxEgressSidecar", () => {
       expect(st.mode & 0o777).toBe(0o600);
     }
 
+    // Refuses to overwrite an existing path (unrelated file or live listener).
+    const existingFile = join(dir, "existing.sock");
+    await writeFile(existingFile, "keep-me");
+    const overwriteAttempt = new SandboxEgressSidecar({
+      leaseId: "sbx-sock-2",
+      bindSocketPath: existingFile,
+    });
+    await expect(overwriteAttempt.start()).rejects.toThrow("Refusing to overwrite existing sidecar socket path");
+    expect(existsSync(existingFile)).toBe(true);
+
     await sidecar.stop();
     expect(existsSync(sockPath)).toBe(false);
+  });
+
+  test("revocation on stop() cancels in-flight delayed secret resolver and WAG minter with zero transport calls", async () => {
+    let transportCalls = 0;
+    let releaseSecret!: (val: string) => void;
+    const secretPending = new Promise<string>((resolve) => {
+      releaseSecret = resolve;
+    });
+    let releaseWag!: (val: string) => void;
+    const wagPending = new Promise<string>((resolve) => {
+      releaseWag = resolve;
+    });
+
+    const sidecar = new SandboxEgressSidecar({
+      leaseId: "sbx-revoke-1",
+      proxiedRoutes: [
+        {
+          id: "header-route",
+          upstreamOrigin: "https://api.anthropic.com",
+          auth: { mode: "header", headerName: "x-api-key", envVar: "ANTHROPIC_API_KEY" },
+        },
+        {
+          id: "wag-route",
+          upstreamOrigin: "https://mcp.example.com",
+          auth: {
+            mode: "wag",
+            audience: "https://mcp.example.com",
+            tokenEndpoint: "https://auth.example.com/oauth/token",
+          },
+        },
+      ],
+      dnsLookup: async () => [{ address: "198.51.100.10", family: 4 }],
+      resolveHostSecret: () => secretPending,
+      mintWorkloadGrant: () => wagPending,
+      pinnedHttpsTransport: async () => {
+        transportCalls += 1;
+        return { status: 200, headers: {}, body: Buffer.from("ok") };
+      },
+    });
+
+    const headerReq = sidecar.dispatchHttp({ method: "POST", url: "/proxy/header-route/v1/messages", body: "{}" });
+    const wagReq = sidecar.dispatchHttp({ method: "POST", url: "/proxy/wag-route/mcp", body: "{}" });
+
+    // Give both requests a tick to enter their async resolver/minter awaits, then revoke the lease.
+    await new Promise((r) => setTimeout(r, 15));
+    await sidecar.stop();
+
+    // Even when both host callbacks later settle with real credentials, ZERO transport calls occur.
+    releaseSecret("sk-ant-late-secret");
+    releaseWag("late.wag.jwt");
+
+    const [headerRes, wagRes] = await Promise.all([headerReq, wagReq]);
+    expect(headerRes.status).toBe(503);
+    expect(wagRes.status).toBe(503);
+    expect(transportCalls).toBe(0);
+  });
+
+  test("CONNECT wire handler enforces DNS deadline and client-disconnect cancellation without leaking admission slots", async () => {
+    let releaseDns!: (records: Array<{ address: string; family: number }>) => void;
+    const stalledDns = new Promise<Array<{ address: string; family: number }>>((resolve) => {
+      releaseDns = resolve;
+    });
+
+    const sidecar = new SandboxEgressSidecar({
+      leaseId: "sbx-connect-wire-1",
+      egressAllow: ["slow.example.com"],
+      maxConcurrentConnections: 1,
+      connectTimeoutMs: 40,
+      dnsLookup: () => stalledDns,
+    });
+
+    const written: string[] = [];
+    const fakeSock = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      end(chunk?: string) {
+        if (chunk) written.push(chunk);
+        this.destroyed = true;
+        this.emit("close");
+      },
+      write(chunk: string) {
+        written.push(chunk);
+        return true;
+      },
+      destroy() {
+        this.destroyed = true;
+        this.emit("close");
+      },
+    }) as unknown as Socket;
+
+    const connectDone = sidecar.handleConnect({ url: "slow.example.com:443" }, fakeSock);
+
+    // While stalled in DNS, the single admission slot is occupied (second call gets 429).
+    expect((await sidecar.dispatchHttp({ method: "GET", url: "/health" })).status).toBe(429);
+
+    // After the 40ms connect deadline expires during DNS, 504 is written and the slot is released!
+    await connectDone;
+    expect(written.join("")).toContain("504 Gateway Timeout");
+    expect((await sidecar.dispatchHttp({ method: "GET", url: "/health" })).status).toBe(200);
+
+    // Late DNS completion after timeout must not crash or open sockets.
+    releaseDns([{ address: "198.51.100.99", family: 4 }]);
+    await new Promise((r) => setTimeout(r, 10));
   });
 });
 
@@ -597,10 +711,49 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
     const ociBadSock = new OciSandboxProvider({
       egressSidecar: {
         image: "ghcr.io/openscout/egress-sidecar@sha256:def456",
-        prepareAuthBridge: async () => ({ hostSocketPath: badSockPath }),
+        prepareAuthBridge: async () => ({
+          hostSocketPath: badSockPath,
+          cleanup: async () => {},
+        }),
       },
       runCommand: async () => ({ stdout: "id-1\n", stderr: "", exitCode: 0 }),
     });
+
+    // Bridge factory omitting revocation cleanup callback fails closed before allocating OCI resources.
+    let allocatedOnMissingCleanup = false;
+    const ociMissingCleanup = new OciSandboxProvider({
+      egressSidecar: {
+        image: "ghcr.io/openscout/egress-sidecar@sha256:def456",
+        prepareAuthBridge: async () => ({ hostSocketPath: badSockPath } as unknown as { hostSocketPath: string; cleanup: () => Promise<void> }),
+      },
+      runCommand: async () => {
+        allocatedOnMissingCleanup = true;
+        return { stdout: "id-1\n", stderr: "", exitCode: 0 };
+      },
+    });
+    await expect(
+      ociMissingCleanup.create({
+        leaseId: "sbx-missing-cleanup",
+        ownerNodeId: "node-1",
+        generation: 1,
+        profile: "linux-proxied",
+        config: {
+          provider: "oci",
+          image: "ghcr.io/openscout/sandbox@sha256:abc123",
+          network: "egress_allowlist",
+          egress: ["api.anthropic.com"],
+          credentialMode: "proxied",
+          proxiedRoutes: [
+            {
+              id: "anthropic",
+              upstreamOrigin: "https://api.anthropic.com",
+              auth: { mode: "header", headerName: "x-api-key", envVar: "ANTHROPIC_API_KEY" },
+            },
+          ],
+        },
+      }),
+    ).rejects.toThrow("must return a revocation cleanup callback");
+    expect(allocatedOnMissingCleanup).toBe(false);
 
     await expect(
       ociBadSock.create({
