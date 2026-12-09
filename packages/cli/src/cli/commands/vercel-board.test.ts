@@ -4,7 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createScoutCommandContext } from "../context.ts";
 import { VERCEL_BOARD_VERBS } from "./integration.ts";
-import { formatPlanPreview, parseVercelBoardCommand, readVercelBoardDispatchFile, runVercelBoardCommand, VERCEL_BOARD_HELP } from "./vercel-board.ts";
+import {
+  formatPlanPreview,
+  parseVercelBoardCommand,
+  readVercelBoardDispatchFile,
+  resolveLocalBoardCredentialReference,
+  runVercelBoardCommand,
+  VERCEL_BOARD_HELP,
+} from "./vercel-board.ts";
 
 test("connect names a team board by team and board, and the credential by reference", () => {
   const parsed = parseVercelBoardCommand(["connect", "--team", "team_abc", "--board", "scout", "--credential", "secret_cli:scout-vercel"]);
@@ -304,4 +311,86 @@ test("follow parses add and --remove channel mutations", () => {
     body: { connectionId: "c1", channel: "scout/work", actorId: "operator", remove: true },
   });
   expect(() => parseVercelBoardCommand(["follow", "--connection", "c1"])).toThrow(/--channel/);
+});
+
+test("connect --local auto-discovers local vb serve token and sets standard #525 channels", () => {
+  const root = mkdtempSync(join(tmpdir(), "scout-local-board-cred-"));
+  try {
+    const configDir = join(root, "board", "local");
+    const tokenDir = join(root, "tokens");
+    const { mkdirSync, readFileSync, statSync } = require("node:fs");
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(configDir, "abc.json"), JSON.stringify({
+      url: "http://127.0.0.1:4100/api/board",
+      token: "vb_local_test_token_123456",
+      handle: "art",
+    }));
+
+    const ref = resolveLocalBoardCredentialReference("http://127.0.0.1:4100/api/board", {
+      configRoot: configDir,
+      tokenDir,
+    });
+    expect(ref.backend).toBe("file");
+    expect(readFileSync(ref.key, "utf8").trim()).toBe("vb_local_test_token_123456");
+    expect(statSync(ref.key).mode & 0o777).toBe(0o600);
+
+    const parsed = parseVercelBoardCommand(["connect", "--local"], {
+      XDG_CONFIG_HOME: root,
+      OPENSCOUT_CONTROL_HOME: tokenDir,
+    });
+    expect(parsed.body).toMatchObject({
+      url: "http://127.0.0.1:4100/api/board",
+      id: "local",
+      channels: ["general", "work"],
+      selfServe: ["work"],
+      roles: ["scout", "builder", "reviewer"],
+      credential: { backend: "file" },
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("plan supports --mode independent|dag|sequential|freeform and --assurance presets", () => {
+  const independentJson = JSON.stringify({
+    planningTaskId: "p-ind",
+    tasks: [{ text: "Task A" }, { text: "Task B" }],
+  });
+  const ind = parseVercelBoardCommand(
+    ["plan", "--connection", "local", "--channel", "work", "--file", "p.json", "--mode", "independent", "--assurance", "only-once"],
+    {},
+    () => independentJson,
+  );
+  expect((ind.body as any).tasks).toEqual([
+    { text: "Task A", labels: { "scout.mode": "independent", "scout.assurance": "only-once" } },
+    { text: "Task B", labels: { "scout.mode": "independent", "scout.assurance": "only-once" } },
+  ]);
+
+  const dagJson = JSON.stringify({
+    planningTaskId: "p-dag",
+    tasks: [{ key: "a", text: "A" }, { key: "b", text: "B", needs: [{ key: "a" }] }],
+  });
+  expect(() => parseVercelBoardCommand(
+    ["plan", "--connection", "local", "--channel", "work", "--file", "p.json", "--mode", "independent"],
+    {},
+    () => dagJson,
+  )).toThrow(/not allowed in independent mode/);
+
+  const seq = parseVercelBoardCommand(
+    ["plan", "--connection", "local", "--channel", "work", "--file", "p.json", "--mode", "sequential", "--assurance", "at-least-once"],
+    {},
+    () => independentJson,
+  );
+  expect((seq.body as any).tasks).toEqual([
+    { key: "step-1", text: "Task A", labels: { "scout.mode": "sequential", "scout.assurance": "at-least-once" } },
+    { key: "step-2", text: "Task B", needs: [{ key: "step-1" }], labels: { "scout.mode": "sequential", "scout.assurance": "at-least-once" } },
+  ]);
+});
+
+test("dispatcher --assurance maps at-least-once and at-most-once to trust.anyEpoch", () => {
+  const atLeastOnce = parseVercelBoardCommand(["dispatcher", "--connection", "local", "--channel", "work", "--assurance", "at-least-once"]);
+  expect(atLeastOnce.change!({})).toEqual({ channels: { work: { trust: { anyEpoch: true } } } });
+
+  const atMostOnce = parseVercelBoardCommand(["dispatcher", "--connection", "local", "--channel", "work", "--assurance", "at-most-once"]);
+  expect(atMostOnce.change!({ channels: { work: { trust: { anyEpoch: true } } } })).toEqual({ channels: { work: {} } });
 });

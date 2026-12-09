@@ -60,6 +60,8 @@ export type ScoutCommandName =
   | "inbox"
   | "install"
   | "integration"
+  | "board"
+  | "boards"
   | "label"
   | "latest"
   | "recent"
@@ -113,6 +115,9 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
   switch (name) {
     case "integration":
       return (await import("./integration.ts")).runIntegrationCommand;
+    case "board":
+    case "boards":
+      return (await import("./board.ts")).runBoardCommand;
     case "desktop":
     case "app":
       return (await import("./app.ts")).runAppCommand;

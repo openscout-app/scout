@@ -78,6 +78,7 @@ export const BUNDLED_PLUGIN_SKILLS: readonly BundledPluginSkill[] = [
   { id: "scout-computer", relativeSourceDir: ".agents/skills/scout-computer" },
   { id: "scout-skills", relativeSourceDir: "packages/cli/skills/scout-skills" },
   { id: "scout-listener", relativeSourceDir: "plugins/shared/skills/scout-listener" },
+  { id: "board", relativeSourceDir: "plugins/shared/skills/board" },
 ];
 
 function copyTree(src: string, dest: string): void {
@@ -398,7 +399,6 @@ OPENSCOUT_MCP_PROFILE = "${manifest.profiles.codex}"
   writeJson(join(codexDir, ".mcp.json"), buildMcpServers(manifest, manifest.profiles.codex));
   writeText(join(codexDir, "AGENTS.md"), coreRules);
   copyBundledSkills(repoRoot, join(codexDir, "skills"));
-  copyTree(join(repoRoot, BOARD_PLUGIN_SKILL.relativeSourceDir), join(codexDir, "skills", BOARD_PLUGIN_SKILL.id));
   copyTree(logoSrc, join(codexDir, "assets", "logo.svg"));
   writeJson(join(repoRoot, ".agents", "plugins", "marketplace.json"), {
     name: "openscout",

@@ -85,7 +85,7 @@ describe("build-plugins multi-ADE generator", () => {
 
     // Every target bundles the full canonical Scout skill suite
     const expectedSkills = BUNDLED_PLUGIN_SKILLS.map((skill) => skill.id);
-    expect(expectedSkills).toEqual(["scout", "scout-computer", "scout-skills", "scout-listener"]);
+    expect(expectedSkills).toEqual(["scout", "scout-computer", "scout-skills", "scout-listener", "board"]);
     const targetSkillRoots = [
       join(REPO_ROOT, "plugins/antigravity/skills"),
       join(REPO_ROOT, "plugins/claude-code/skills"),
