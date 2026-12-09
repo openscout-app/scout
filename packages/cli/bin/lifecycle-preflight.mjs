@@ -305,6 +305,8 @@ export const SETUP_SUBCOMMANDS = [
   "t3",
   "t3-code",
   "claude-desktop",
+  "muse",
+  "openclaw",
 ];
 
 export const SETUP_HELP = [
@@ -321,6 +323,10 @@ export const SETUP_HELP = [
   "Host quick setup (<host>):",
   "  claude, codex, antigravity, cursor, opencode, hermes, pi, grok, zed, t3, claude-desktop",
   "  Wires that host's skills, MCP server, hooks/statusline, and reports or installs (--plugin) its Scout plugin.",
+  "",
+  "External personal assistants (<host>):",
+  "  muse, openclaw",
+  "  Prints direct Tailscale guest-pairing steps, agent guide URLs, and optional remote-client instructions.",
   "",
   "Use scout doctor to inspect readiness without requesting setup.",
   "",

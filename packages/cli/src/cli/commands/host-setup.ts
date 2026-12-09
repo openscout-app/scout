@@ -36,7 +36,9 @@ export type SetupHostId =
   | "grok"
   | "zed"
   | "t3"
-  | "claude-desktop";
+  | "claude-desktop"
+  | "muse"
+  | "openclaw";
 
 const SETUP_HOST_ALIASES: Record<string, SetupHostId> = {
   claude: "claude",
@@ -53,6 +55,8 @@ const SETUP_HOST_ALIASES: Record<string, SetupHostId> = {
   t3: "t3",
   "t3-code": "t3",
   "claude-desktop": "claude-desktop",
+  muse: "muse",
+  openclaw: "openclaw",
 };
 
 export const ALL_AUTO_MCP_HOSTS: readonly ScoutMcpInstallHost[] = [
@@ -90,6 +94,7 @@ type SetupHostSpec = {
   hasStatusline: boolean;
   agentGuideUrl: string;
   plugin?: SetupHostPluginSpec;
+  externalSteps?: readonly string[];
 };
 
 export const SETUP_HOST_SPECS: Record<SetupHostId, SetupHostSpec> = {
@@ -261,6 +266,44 @@ export const SETUP_HOST_SPECS: Record<SetupHostId, SetupHostSpec> = {
     hasStatusline: false,
     agentGuideUrl: "https://openscout.app/mcp/agents.md",
   },
+  muse: {
+    id: "muse",
+    label: "Muse",
+    mcpHost: null,
+    skillTargetIds: [],
+    hookTarget: null,
+    hasStatusline: false,
+    agentGuideUrl: "https://openscout.app/muse/agents.md",
+    plugin: {
+      pluginName: "scout-tailscale",
+      repositoryUrl: "https://openscout.app/muse/agents.md",
+      notes: "External personal assistant: pair directly over Tailscale (recommended) or use the separate remote Python client inside a cloud VM.",
+    },
+    externalSteps: [
+      "Read the Muse agent guide: https://openscout.app/muse/agents.md",
+      "Direct Tailscale pairing (recommended): pair Muse as a mesh guest with scout-tailscale and check status via `scout mesh guests list`",
+      "Optional hosted gateway: inside Muse's cloud VM (not the local `scout` CLI), install the separate remote Python client from https://openscout.app/remote/install.sh and run its `scout login --as muse` flow",
+    ],
+  },
+  openclaw: {
+    id: "openclaw",
+    label: "OpenClaw",
+    mcpHost: null,
+    skillTargetIds: [],
+    hookTarget: null,
+    hasStatusline: false,
+    agentGuideUrl: "https://openscout.app/openclaw/agents.md",
+    plugin: {
+      pluginName: "openclaw-scout",
+      repositoryUrl: "https://openscout.app/openclaw/agents.md",
+      notes: "External personal assistant: connect OpenClaw over Tailscale or MCP using the OpenClaw agent guide.",
+    },
+    externalSteps: [
+      "Read the OpenClaw agent guide: https://openscout.app/openclaw/agents.md",
+      "Pair OpenClaw as a mesh guest over Tailscale and inspect paired guests via `scout mesh guests list`",
+      "Optional hosted gateway: in a cloud VM without Tailscale, install the separate remote Python client from https://openscout.app/remote/install.sh",
+    ],
+  },
 };
 
 export function normalizeSetupHost(value: string | undefined): SetupHostId | null {
@@ -338,6 +381,9 @@ export function renderHostSetupHelp(host: SetupHostId): string {
       ? [
           `  - Host plugin (${spec.plugin.pluginName} from ${spec.plugin.repositoryUrl}): status reported by default; pass --plugin to install`,
         ]
+      : []),
+    ...(spec.externalSteps?.length
+      ? ["  - External assistant pairing steps (Tailscale mesh guest or remote Python client)"]
       : []),
     "",
     "Options:",
@@ -756,9 +802,15 @@ export async function runHostSetup(
       };
       if (applyCommand) {
         nextSteps.push(`Install ${spec.label} plugin (slash commands / channel): ${applyCommand}`);
-      } else if (spec.plugin.repositoryUrl) {
+      } else if (spec.plugin.repositoryUrl && spec.plugin.repositoryUrl !== spec.agentGuideUrl) {
         nextSteps.push(`Host plugin repo: ${spec.plugin.repositoryUrl}`);
       }
+    }
+  }
+
+  if (spec.externalSteps?.length) {
+    for (const step of spec.externalSteps) {
+      nextSteps.push(step);
     }
   }
 

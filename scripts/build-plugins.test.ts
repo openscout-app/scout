@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { generateAllPlugins } from "./build-plugins.ts";
+import { BUNDLED_PLUGIN_SKILLS, generateAllPlugins } from "./build-plugins.ts";
 import { deployPlugins } from "./deploy-plugins.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
@@ -72,9 +72,29 @@ describe("build-plugins multi-ADE generator", () => {
     expect(hermesYaml).toContain(`OPENSCOUT_MCP_PROFILE: "${shared.profiles.cli}"`);
     expect(existsSync(join(REPO_ROOT, "plugins/hermes/skills/scout-listener/SKILL.md"))).toBe(true);
 
+    // Every target bundles the full canonical Scout skill suite
+    const expectedSkills = BUNDLED_PLUGIN_SKILLS.map((skill) => skill.id);
+    expect(expectedSkills).toEqual(["scout", "scout-computer", "scout-skills", "scout-listener"]);
+    const targetSkillRoots = [
+      join(REPO_ROOT, "plugins/antigravity/skills"),
+      join(REPO_ROOT, "plugins/claude-code/skills"),
+      join(REPO_ROOT, "plugins/claude-desktop/skills"),
+      join(REPO_ROOT, "plugins/t3-code/skills"),
+      join(REPO_ROOT, "plugins/cursor/skills"),
+      join(REPO_ROOT, "plugins/codex/skills"),
+      join(REPO_ROOT, "plugins/opencode/.opencode/skills"),
+      join(REPO_ROOT, "plugins/hermes/skills"),
+    ];
+    for (const root of targetSkillRoots) {
+      for (const skillId of expectedSkills) {
+        expect(existsSync(join(root, skillId, "SKILL.md")), `${root}/${skillId}/SKILL.md`).toBe(true);
+      }
+    }
+
     // Index
     const index = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/manifest.index.json"), "utf8"));
     expect(index.targets).toHaveLength(8);
+    expect(index.bundledSkills).toEqual(expectedSkills);
   });
 
   test("deployPlugins syncs plugins, skills, and MCP configs cleanly into an isolated HOME", () => {
@@ -111,9 +131,12 @@ describe("build-plugins multi-ADE generator", () => {
 
       expect(actions.every((a) => a.status === "installed")).toBe(true);
       expect(existsSync(join(fakeHome, ".gemini", "config", "plugins", "scout-antigravity", "plugin.json"))).toBe(true);
-      expect(existsSync(join(fakeHome, ".t3", "skills", "scout-listener", "SKILL.md"))).toBe(true);
-      expect(existsSync(join(fakeHome, ".config", "opencode", "skills", "scout-listener", "SKILL.md"))).toBe(true);
-      expect(existsSync(join(fakeHome, ".hermes", "skills", "scout-listener", "SKILL.md"))).toBe(true);
+      for (const skillId of ["scout", "scout-computer", "scout-skills", "scout-listener"]) {
+        expect(existsSync(join(fakeHome, ".gemini", "config", "plugins", "scout-antigravity", "skills", skillId, "SKILL.md"))).toBe(true);
+        expect(existsSync(join(fakeHome, ".t3", "skills", skillId, "SKILL.md"))).toBe(true);
+        expect(existsSync(join(fakeHome, ".config", "opencode", "skills", skillId, "SKILL.md"))).toBe(true);
+        expect(existsSync(join(fakeHome, ".hermes", "skills", skillId, "SKILL.md"))).toBe(true);
+      }
 
       const t3Saved = JSON.parse(readFileSync(join(fakeHome, ".t3", "userdata", "settings.json"), "utf8"));
       expect(t3Saved.providerInstances.claudeAgent.enabled).toBe(true);

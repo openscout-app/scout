@@ -57,9 +57,30 @@ function writeJson(filePath: string, value: unknown): void {
   writeText(filePath, JSON.stringify(value, null, 2) + "\n");
 }
 
+export interface BundledPluginSkill {
+  id: string;
+  relativeSourceDir: string;
+}
+
+export const BUNDLED_PLUGIN_SKILLS: readonly BundledPluginSkill[] = [
+  { id: "scout", relativeSourceDir: ".agents/skills/scout" },
+  { id: "scout-computer", relativeSourceDir: ".agents/skills/scout-computer" },
+  { id: "scout-skills", relativeSourceDir: "packages/cli/skills/scout-skills" },
+  { id: "scout-listener", relativeSourceDir: "plugins/shared/skills/scout-listener" },
+];
+
 function copyTree(src: string, dest: string): void {
   mkdirSync(dirname(dest), { recursive: true });
   cpSync(src, dest, { recursive: true, force: true });
+}
+
+export function copyBundledSkills(repoRoot: string, destSkillsDir: string): string[] {
+  const copied: string[] = [];
+  for (const skill of BUNDLED_PLUGIN_SKILLS) {
+    copyTree(join(repoRoot, skill.relativeSourceDir), join(destSkillsDir, skill.id));
+    copied.push(skill.id);
+  }
+  return copied;
 }
 
 function buildMcpServers(manifest: SharedPluginManifest, profile: string) {
@@ -113,7 +134,6 @@ export function generateAllPlugins(repoRoot: string): {
   const coreRules = readFileSync(join(sharedDir, "rules", "core.md"), "utf8");
   const lifecycleHookSrc = join(sharedDir, "hooks", "scout-lifecycle.mjs");
   const listenerAgentSrc = join(sharedDir, "agents", "scout-listener.md");
-  const listenerSkillSrc = join(sharedDir, "skills", "scout-listener");
   const logoSrc = join(sharedDir, "assets", "logo.svg");
 
   const descriptors: PluginTargetDescriptor[] = [];
@@ -139,7 +159,7 @@ export function generateAllPlugins(repoRoot: string): {
   });
   copyTree(lifecycleHookSrc, join(agyDir, "hooks", "scout-lifecycle.mjs"));
   copyTree(listenerAgentSrc, join(agyDir, "agents", "scout-listener.md"));
-  copyTree(listenerSkillSrc, join(agyDir, "skills", "scout-listener"));
+  copyBundledSkills(repoRoot, join(agyDir, "skills"));
   copyTree(logoSrc, join(agyDir, "assets", "logo.svg"));
   writeText(join(agyDir, "rules", "AGENTS.md"), coreRules);
   writeText(
@@ -180,7 +200,7 @@ export function generateAllPlugins(repoRoot: string): {
   });
   copyTree(lifecycleHookSrc, join(claudeDir, "hooks", "scout-lifecycle.mjs"));
   copyTree(listenerAgentSrc, join(claudeDir, "agents", "scout-listener.md"));
-  copyTree(listenerSkillSrc, join(claudeDir, "skills", "scout-listener"));
+  copyBundledSkills(repoRoot, join(claudeDir, "skills"));
   writeText(join(claudeDir, "CLAUDE.md"), coreRules);
   writeText(
     join(claudeDir, "README.md"),
@@ -234,7 +254,7 @@ export function generateAllPlugins(repoRoot: string): {
   });
   writeJson(join(claudeDesktopDir, "claude_desktop_config.json"), buildMcpServers(manifest, manifest.profiles.ui));
   copyTree(logoSrc, join(claudeDesktopDir, "assets", "logo.svg"));
-  copyTree(listenerSkillSrc, join(claudeDesktopDir, "skills", "scout-listener"));
+  copyBundledSkills(repoRoot, join(claudeDesktopDir, "skills"));
   writeText(
     join(claudeDesktopDir, "README.md"),
     buildReadme(
@@ -262,7 +282,7 @@ export function generateAllPlugins(repoRoot: string): {
   const t3Dir = join(repoRoot, "plugins", "t3-code");
   writeJson(join(t3Dir, "settings.json"), buildMcpServers(manifest, manifest.profiles.ui));
   writeText(join(t3Dir, "AGENTS.md"), coreRules);
-  copyTree(listenerSkillSrc, join(t3Dir, "skills", "scout-listener"));
+  copyBundledSkills(repoRoot, join(t3Dir, "skills"));
   copyTree(logoSrc, join(t3Dir, "assets", "logo.svg"));
   writeText(
     join(t3Dir, "README.md"),
@@ -307,7 +327,7 @@ export function generateAllPlugins(repoRoot: string): {
     join(cursorDir, ".cursor", "rules", "scout.mdc"),
     `---\ndescription: OpenScout coordination, MCP Apps, and designated listener rules\nalwaysApply: true\n---\n\n${coreRules}`,
   );
-  copyTree(listenerSkillSrc, join(cursorDir, "skills", "scout-listener"));
+  copyBundledSkills(repoRoot, join(cursorDir, "skills"));
   writeText(
     join(cursorDir, "README.md"),
     buildReadme("Cursor", "scout mcp install --host cursor", manifest, manifest.profiles.ui),
@@ -340,7 +360,7 @@ OPENSCOUT_MCP_PROFILE = "${manifest.profiles.cli}"
 `;
   writeText(join(codexDir, "config.toml"), codexToml);
   writeText(join(codexDir, "AGENTS.md"), coreRules);
-  copyTree(listenerSkillSrc, join(codexDir, "skills", "scout-listener"));
+  copyBundledSkills(repoRoot, join(codexDir, "skills"));
   writeText(
     join(codexDir, "README.md"),
     buildReadme("Codex", "scout mcp install --host codex", manifest, manifest.profiles.cli),
@@ -379,7 +399,7 @@ OPENSCOUT_MCP_PROFILE = "${manifest.profiles.cli}"
     },
   });
   writeText(join(opencodeDir, "AGENTS.md"), coreRules);
-  copyTree(listenerSkillSrc, join(opencodeDir, ".opencode", "skills", "scout-listener"));
+  copyBundledSkills(repoRoot, join(opencodeDir, ".opencode", "skills"));
   writeText(
     join(opencodeDir, "README.md"),
     buildReadme(
@@ -421,7 +441,7 @@ mcp_servers:
 `;
   writeText(join(hermesDir, "config.yaml"), hermesYaml);
   writeText(join(hermesDir, "AGENTS.md"), coreRules);
-  copyTree(listenerSkillSrc, join(hermesDir, "skills", "scout-listener"));
+  copyBundledSkills(repoRoot, join(hermesDir, "skills"));
   writeText(
     join(hermesDir, "README.md"),
     buildReadme(
@@ -450,6 +470,7 @@ mcp_servers:
     version: manifest.version,
     hostedChatUrl: manifest.hostedChatUrl,
     profiles: manifest.profiles,
+    bundledSkills: BUNDLED_PLUGIN_SKILLS.map((skill) => skill.id),
     targets: descriptors,
   });
 
