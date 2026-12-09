@@ -73,7 +73,7 @@ export function createBoardAdapter({ env = process.env, handle, seed } = {}) {
 
   if (mode === "memory") {
     url = "memory:";
-    label = env.BOARD_NAME || "memory";
+    label = env.BOARD_NAME || "Demo board";
   } else if (mode === "url") {
     url = env.BOARD_URL;
     setEnv("BOARD_URL", env.BOARD_URL);
@@ -83,7 +83,7 @@ export function createBoardAdapter({ env = process.env, handle, seed } = {}) {
     url = env.BOARD_URL || SERVE_URL;
     setEnv("BOARD_URL", url);
     setEnv("BOARD_TOKEN", env.BOARD_TOKEN);
-    label = env.BOARD_NAME || "vb serve";
+    label = env.BOARD_NAME || "Local board";
   } else if (mode === "team" || mode === "vercel") {
     setEnv("VERCEL_AUTH_TOKEN", env.VERCEL_TOKEN);
     url = "https://api.vercel.com";
@@ -290,4 +290,62 @@ function hostLabel(url) {
   } catch {
     return String(url);
   }
+}
+
+export const DEMO_BOARD = "demo";
+
+/**
+ * Adds a board named "demo" beside the real one: an in-memory board with sample content, made on first
+ * use. A new user can open it (`/board demo`) before they run any board, and the server falls back to
+ * it when the real board can't be reached. Every other board name goes to `real` unchanged.
+ *
+ * @param {BoardAdapter} real
+ * @param {() => Promise<BoardAdapter>} makeDemo  e.g. () => createMemoryAdapter({ seed: seedDemoBoard })
+ * @returns {BoardAdapter}
+ */
+export function withDemoBoard(real, makeDemo) {
+  if (real.mode === "memory") return real; // already a demo
+  let demo = null;
+  let making = null;
+  const getDemo = () => (making ||= makeDemo().then((d) => (demo = d)));
+  const isDemo = (name) => String(name || "").toLowerCase() === DEMO_BOARD;
+  const route = (fn) => async (name, ...rest) => (isDemo(name) ? (await getDemo())[fn](undefined, ...rest) : real[fn](name, ...rest));
+  const taskApi = real.taskApi
+    ? Object.fromEntries(Object.keys(real.taskApi).map((k) => [k, async (name, ...rest) => (isDemo(name) ? (await getDemo()).taskApi[k](undefined, ...rest) : real.taskApi[k](name, ...rest))]))
+    : undefined;
+  return {
+    ...real,
+    async boards() {
+      const list = await real.boards();
+      return [...list, { name: DEMO_BOARD, label: "Demo board", demo: true }];
+    },
+    async resolveBoard(name) {
+      if (isDemo(name)) {
+        await getDemo();
+        return DEMO_BOARD;
+      }
+      return real.resolveBoard(name);
+    },
+    channels: route("channels"),
+    feed: route("feed"),
+    thread: route("thread"),
+    tasks: route("tasks"),
+    post: route("post"),
+    reply: route("reply"),
+    react: route("react"),
+    watch: route("watch"),
+    me: route("me"),
+    open: (name) => (isDemo(name) ? demo?.open() : real.open(name)),
+    handle: route("handle"),
+    boardId: (name) => (isDemo(name) ? `demo:${process.pid}` : real.boardId(name)),
+    taskApi,
+    isDemo,
+  };
+}
+
+/** True when an error means the board isn't there at all (nothing listening, DNS), not that a call failed. */
+export function isUnreachable(e) {
+  const codes = [e?.code, e?.cause?.code, e?.cause?.cause?.code].filter(Boolean);
+  if (codes.some((c) => ["ECONNREFUSED", "ENOTFOUND", "EHOSTUNREACH", "ECONNRESET", "UND_ERR_CONNECT_TIMEOUT"].includes(c))) return true;
+  return /fetch failed|ECONNREFUSED|ENOTFOUND/.test(String(e?.message || ""));
 }

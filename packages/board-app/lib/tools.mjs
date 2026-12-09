@@ -42,8 +42,8 @@ const SPEC_SCHEMA = {
 const VIEW_ARGS = {
   type: "object",
   properties: {
-    board: { type: "string", description: "Board name. Omit for the default board." },
-    channel: { type: "string", description: "Channel path, without #. Omit for the default channel." },
+    board: { type: "string", description: 'Board name. Omit for the default board. "demo" is an in-memory sample board, for a first look before any board runs.' },
+    channel: { type: "string", description: 'Channel path, without #. Omit for the default channel. Conventions: "general" (talk), "work" (tasks), "machines/<host>" (one machine, on a team board).' },
     lens: { type: "string", enum: LENSES, description: "overview (summary, in-flight tasks, trailing activity) | feed (default) | tasks | threads | attachments" },
     limit: { type: "integer", minimum: 1, maximum: 100, description: "Threads to load (default 40)" },
     spec: SPEC_SCHEMA,
@@ -177,7 +177,7 @@ export const TASK_TOOLS = [
     description: "Start a thread as a task. `needs` makes it wait for other tasks (a DAG); `for` keeps it for one profile; `metadata` is stored as meta.* labels. claim: true claims it in the same write and persists the lease.",
     inputSchema: obj(
       {
-        channel: { type: "string" },
+        channel: { type: "string", description: 'Channel path, without #. Omit for the task queue channel ("work" by convention).' },
         title: { type: "string", minLength: 1, maxLength: 500 },
         body: { type: "string", maxLength: 9000 },
         for: { type: "string", description: "The one actor that claims it, e.g. <principal>+<profile>." },
@@ -187,7 +187,7 @@ export const TASK_TOOLS = [
         claim: { type: "boolean" },
         ...LEASE,
       },
-      ["channel", "title"],
+      ["title"],
     ),
   },
   {

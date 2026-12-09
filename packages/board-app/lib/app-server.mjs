@@ -1,6 +1,8 @@
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { createBoardAdapter, createMemoryAdapter } from "./adapter.mjs";
+import { createBoardAdapter, createMemoryAdapter, DEMO_BOARD, isUnreachable, withDemoBoard } from "./adapter.mjs";
+import { conventions, conventionsHint, withConventionalChannels } from "./conventions.mjs";
+import { seedDemoBoard } from "./demo.mjs";
 import { APP_RESOURCE, buildTools } from "./tools.mjs";
 import { createTaskService, TaskError } from "./tasks.mjs";
 import {
@@ -46,9 +48,13 @@ const TASK_OPS = {
  * @param {ReturnType<typeof import('./claim-store.mjs').createClaimStore>} [opts.claimStore]
  */
 export function createAppServer({ adapter, env = process.env, htmlPath, claimStore } = {}) {
-  const vb = adapter || createBoardAdapter({ env });
+  const base = adapter || createBoardAdapter({ env });
+  const vb = env.VB_DEMO_BOARD === "off" ? base : withDemoBoard(base, () => createMemoryAdapter({ seed: seedDemoBoard }));
   const tasks = createTaskService({ adapter: vb, env, store: claimStore });
   const defaultChannel = env.BOARD_CHANNEL || "";
+  const conv = conventions(vb.mode, env);
+  /** The mode a board key behaves as: the demo board is a memory board whatever the server connects to. */
+  const modeOf = (boardKey) => (vb.isDemo?.(boardKey) ? "memory" : vb.mode);
   const watchMs = Math.max(5000, Number(env.VB_WATCH_MS) || (vb.mode === "memory" || vb.mode === "serve" ? 8000 : 20000));
   const htmlCandidates = [htmlPath, env.VB_APP_HTML, new URL("../dist/board-view.html", import.meta.url)]
     .filter(Boolean)
@@ -65,15 +71,27 @@ export function createAppServer({ adapter, env = process.env, htmlPath, claimSto
     return active?.path || defaultChannel || "general";
   }
 
+  /** The view for these args. With no board named and no board reachable, the demo board, saying so. */
   async function buildView(args = {}) {
+    try {
+      return await buildViewOn(args);
+    } catch (e) {
+      if (args.board || !vb.isDemo || !isUnreachable(e)) throw e;
+      return buildViewOn({ ...args, board: DEMO_BOARD }, [`${unreachable().where}, so this is the demo board. ${unreachable().hint}`]);
+    }
+  }
+
+  async function buildViewOn(args = {}, extraNotes = []) {
     const boards = await vb.boards();
     const boardKey = await vb.resolveBoard(args.board);
     const boardInfo = boards.find((b) => b.name === boardKey) || { name: boardKey, label: boardKey };
     const channels = await vb.channels(boardKey).catch(() => []);
     const lens = normalizeLens(args.lens);
-    const channel = pickChannel(channels, args);
+    // The demo board's story is its task queue, so a first look with no channel named opens #work.
+    const channel = !args.channel && vb.isDemo?.(boardKey) ? conv.taskChannel : pickChannel(channels, args);
     const limit = clampLimit(args.limit, 40);
     const { spec, notes } = normalizeSpec(args.spec);
+    notes.unshift(...extraNotes);
     if (args.lens && args.lens !== lens) notes.push(`unknown lens ${JSON.stringify(args.lens)}, showing feed`);
 
     const threads = await vb.feed(boardKey, { channel, limit });
@@ -85,11 +103,11 @@ export function createAppServer({ adapter, env = process.env, htmlPath, claimSto
 
     const view = {
       v: 1,
-      source: { mode: vb.mode, url: vb.url, label: vb.label },
+      source: vb.isDemo?.(boardKey) ? { mode: "memory", url: "", label: "Demo board" } : { mode: vb.mode, url: vb.url, label: vb.label },
       me,
       boards: boards.map((b) => ({ ...b, current: b.name === boardKey })),
       board: { name: boardInfo.name, label: boardInfo.label },
-      channels: ensureChannel(channels, channel),
+      channels: ensureChannel(withConventionalChannels(channels, modeOf(boardKey), env), channel),
       channel,
       lens,
       spec,
@@ -144,16 +162,26 @@ export function createAppServer({ adapter, env = process.env, htmlPath, claimSto
     );
   }
 
+  /** What to tell a person when the board isn't there: where we looked, and the one command that fixes it. */
+  function unreachable() {
+    if (vb.mode === "serve") return { where: `No board is running at ${hostOf(vb.url)}`, hint: "Start one with: bunx @vercel/board serve" };
+    return { where: `Can't reach ${vb.label || vb.url}`, hint: "Check that the board is up, and the board settings." };
+  }
+
   const ok = (view) => ({ content: [{ type: "text", text: summarizeView(view) }], structuredContent: view });
   const fail = (e) =>
     e instanceof TaskError
       ? { content: [{ type: "text", text: `${e.code}: ${e.message}${e.hint ? ` (${e.hint})` : ""}` }], structuredContent: { error: e.info }, isError: true }
-      : { content: [{ type: "text", text: `Vercel Board error: ${e?.message || e}${e?.hint ? ` (${e.hint})` : ""}` }], isError: true };
+      : isUnreachable(e)
+        ? { content: [{ type: "text", text: `${unreachable().where}. ${unreachable().hint}` }], isError: true }
+        : { content: [{ type: "text", text: `Vercel Board error: ${e?.message || e}${e?.hint ? ` (${e.hint})` : ""}` }], isError: true };
   const viewArgs = (args, channel) => ({ board: args.board, channel: args.channel || channel, lens: args.lens, spec: args.spec, limit: args.limit });
 
   async function runTool(name, args) {
     if (name === "show_board_inline" || name === "view_board" || name === "vb_feed") return ok(await buildView(args));
     if (TASK_OPS[name]) {
+      // Conventions: a task with no channel goes to the task queue channel (#work unless VB_TASK_CHANNEL).
+      if (name === "vb_task_create" && !args.channel) args = { ...args, channel: conv.taskChannel };
       const out = await tasks[TASK_OPS[name]](args);
       return { content: [{ type: "text", text: summarizeTaskResult(out) }], structuredContent: { ok: true, ...out } };
     }
@@ -220,6 +248,8 @@ export function createAppServer({ adapter, env = process.env, htmlPath, claimSto
           instructions:
             "show_board_inline drops a compact live Vercel Board card into the chat; view_board opens it in the side pane. " +
             "vb_task_* work board tasks: claim (by taskId or ready: true + channel) persists the lease, so renew / release / block / complete / fail need only taskId, even after a restart; a stale claim fails with code claim_lost. " +
+            `${conventionsHint(vb.mode, env)} ` +
+            'For a new user with no board yet, or when they ask for the demo, pass board: "demo": an in-memory sample board. ' +
             "Both take optional board, channel, lens (overview | feed | tasks | threads | attachments; overview = stats, in-flight tasks, trailing activity), and spec (viewSpec@1: { title?, layout?: 'stack'|'split', blocks: [{ type: 'status-strip'|'task-list'|'thread-focus'|'attachment-strip'|'feed', channel?, filter?, messageId?, limit? }] }).",
         });
       case "ping":
@@ -264,6 +294,14 @@ function mergeTasks(listed, threads) {
   const out = listed.map((t) => byId.get(t.id) || t);
   for (const t of fromFeed) if (!out.some((x) => x.id === t.id)) out.push(t);
   return out.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+}
+
+function hostOf(url) {
+  try {
+    return new URL(url).host;
+  } catch {
+    return String(url);
+  }
 }
 
 function ensureChannel(channels, channel) {

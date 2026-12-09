@@ -11,12 +11,13 @@ One canonical plugin source in [`shared/`](./shared) generates thin, host-native
 | **Claude Desktop** | [`plugins/claude-desktop/`](./claude-desktop) | `ui` (`+apps`) | `manifest.json` (`.mcpb` v0.3), `claude_desktop_config.json`, `skills/` | `scout mcp install --host claude-desktop` |
 | **T3 Code** | [`plugins/t3-code/`](./t3-code) | `ui` (`+apps`) | `settings.json` (`~/.t3/userdata/settings.json`), `AGENTS.md`, `skills/` | `scout mcp install --host t3` |
 | **Cursor** | [`plugins/cursor/`](./cursor) | `ui` (`+apps`) | `.cursor-plugin/plugin.json`, `mcp.json`, `.cursor/rules/scout.mdc` | `scout mcp install --host cursor` |
-| **Codex** | [`plugins/codex/`](./codex) | `cli` | `config.toml`, `AGENTS.md`, `skills/` | `scout mcp install --host codex` |
+| **Codex** | [`plugins/codex/`](./codex) | `codex` (`cli` `+board`) | `.codex-plugin/plugin.json`, `.mcp.json`, `config.toml`, `AGENTS.md`, `skills/` (with `/board`) | `codex plugin add openscout@openscout` or `scout mcp install --host codex` |
 | **OpenCode** | [`plugins/opencode/`](./opencode) | `cli` | `opencode.json` (`mcp`), `AGENTS.md`, `.opencode/skills/` | `scout mcp install --host opencode` |
 | **Hermes** | [`plugins/hermes/`](./hermes) | `cli` | `config.yaml` (`mcp_servers`), `AGENTS.md`, `skills/` | `scout mcp install --host hermes` |
 
 UI profile: `default,chat,routing,operator,apps` (includes `scout_artifacts` and all 10 zero-token app-only tools for SEP-1865 MCP Apps hosts).  
-CLI profile: `default,chat,routing,operator` (lean context with full plain-text and `structuredContent` receipts).
+CLI profile: `default,chat,routing,operator` (lean context with full plain-text and `structuredContent` receipts).  
+Codex profile: the CLI profile plus `board`, so `/board` shows the board MCP App inline. The repository's `.agents/plugins/marketplace.json` lists the Codex plugin.
 
 ## One-command deploy across every detected host
 

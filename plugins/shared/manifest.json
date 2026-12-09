@@ -14,12 +14,30 @@
   "hostedChatUrl": "https://chat.openscout.app/mcp",
   "profiles": {
     "ui": "default,chat,routing,operator,apps",
-    "cli": "default,chat,routing,operator"
+    "cli": "default,chat,routing,operator",
+    "codex": "default,chat,routing,operator,board"
   },
   "suggestedPrompts": [
     "Show me Scout Radar across all my mesh hosts and peek any active sessions",
     "Open my Scout Rooms & Inbox and check open operator decisions",
     "Take a Scout Computer snapshot and let me pin a target point",
     "Show an architecture diagram or before/after preview inline with Scout"
-  ]
+  ],
+  "codex": {
+    "displayName": "Scout",
+    "shortDescription": "Your agents' mesh and task board, in Codex",
+    "longDescription": "Ask agents on this machine and your other machines for work, follow it, and see a live board inline: what's in flight, what's blocked, and what's done. With no board running, /board shows a demo board.",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "brandColor": "#0a0a0a",
+    "defaultPrompt": [
+      "Show my board",
+      "What's blocked on #work?",
+      "Show the demo board"
+    ]
+  }
 }

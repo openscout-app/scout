@@ -27,6 +27,9 @@ const TASK_HTTP_OPS = new Set(["list", "create", "claim", "renew", "release", "b
  * Start the dev host. `getApp()` is read per request, so a caller can swap the MCP server under a
  * live page (the dry run's "restart" step does). `extra(req, res, url)` may answer a request first.
  */
+/** The first thing a new user should see: the inline card, light, on the overview. */
+export const START_PATH = "/?theme=light&lens=overview&channel=work&w=640";
+
 export async function startDevHost({ port = Number(process.env.VB_DEV_PORT || 43247), getApp, extra, links = [], note } = {}) {
 const hostJs = (await build({ entryPoints: [here("./dev/host.js")], bundle: true, format: "esm", write: false, target: "es2022" })).outputFiles[0].text;
 
@@ -46,8 +49,14 @@ main{width:min(600px,90vw)}h1{font-size:17px;font-weight:600;letter-spacing:-.01
 ul{list-style:none;margin:0;padding:0;border:1px solid rgba(0,0,0,.08);border-radius:10px;background:#fff}li{display:flex;justify-content:space-between;gap:16px;padding:10px 14px}li+li{border-top:1px solid rgba(0,0,0,.08)}
 a{color:#0a0a0a;text-decoration:none;font-weight:500}a:hover{text-decoration:underline;text-underline-offset:3px}span{color:#737373;font-size:12.5px;font-family:ui-monospace,monospace}
 @media (prefers-color-scheme:dark){body{background:#000;color:#ededed}a{color:#ededed}span,p{color:#8a8a8a}ul{background:#0a0a0a;border-color:rgba(255,255,255,.08)}li+li{border-color:rgba(255,255,255,.08)}}
-code{font:12px ui-monospace,monospace}</style>
-<main><h1>vb-mcp-app</h1><p>${note || (getApp().adapter.mode === "memory" ? "Demo board in memory." : `Live board: <code>${getApp().adapter.label}</code> (${getApp().adapter.mode}).`)} The MCP App runs in a real AppBridge host; the component runs bare.</p><ul>
+code{font:12px ui-monospace,monospace}
+.start{display:block;margin:0 0 22px;padding:18px 20px;border:1px solid rgba(0,0,0,.1);border-radius:12px;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.04),0 8px 24px -12px rgba(0,0,0,.12)}
+.start:hover{text-decoration:none;border-color:rgba(0,0,0,.22)}.start b{display:block;font-size:15px;font-weight:600;letter-spacing:-.01em}.start em{display:block;font-style:normal;color:#737373;font-size:13px;margin-top:2px}
+.start i{float:right;font-style:normal;color:#737373}h2{font-size:11px;font-weight:500;text-transform:uppercase;letter-spacing:.06em;color:#8a8a8a;margin:0 0 8px}
+@media (prefers-color-scheme:dark){.start{background:#0a0a0a;border-color:rgba(255,255,255,.1)}.start em,.start i{color:#8a8a8a}}</style>
+<main><h1>vb-mcp-app</h1><p>${note || (getApp().adapter.mode === "memory" ? "Demo board in memory." : `Live board: <code>${getApp().adapter.label}</code> (${getApp().adapter.mode}).`)} The MCP App runs in a real AppBridge host; the component runs bare.</p>
+<a class="start" href="${START_PATH}${getApp().adapter.mode === "memory" ? "" : "&board=demo"}"><i>→</i><b>Start here: the inline card</b><em>What <code>/board</code> shows inside your ADE, on a demo board.</em></a>
+<h2>Every view</h2><ul>
 ${links.join("\n")}
 ${link("/?theme=dark&lens=overview&channel=work&w=640", "Inline · dark", "show_board_inline, overview, 640px")}
 ${link("/?theme=light&lens=overview&channel=work&w=640", "Inline · light", "show_board_inline, overview, 640px")}
@@ -133,8 +142,17 @@ const server = createServer(async (req, res) => {
   res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
   res.end(url.pathname === "/component" ? componentPage(url.searchParams) : url.pathname === "/" && !url.search ? indexPage() : hostPage);
 });
-await new Promise((r) => server.listen(port, "127.0.0.1", r));
+// A busy port isn't an error: take the next free one (up to 20 tries), and say so.
+for (let p = port, tries = 0; ; p++, tries++) {
+  const err = await new Promise((r) => {
+    server.once("error", r);
+    server.listen(p, "127.0.0.1", () => (server.off("error", r), r(null)));
+  });
+  if (!err) break;
+  if (err.code !== "EADDRINUSE" || port === 0 || tries >= 20) throw err;
+}
 const bound = server.address().port;
+if (port && bound !== port) console.log(`  Port ${port} is busy, so vb-board is using ${bound}.`);
 return { server, port: bound, url: `http://127.0.0.1:${bound}`, close: () => (server.closeAllConnections?.(), new Promise((r) => server.close(r))) };
 }
 
@@ -154,6 +172,12 @@ if (isMain) {
     const adapter = process.env.VB_DEV_LIVE === "1" ? undefined : await createMemoryAdapter({ seed: seedDemoBoard });
     const app = createAppServer({ adapter });
     const host = await startDevHost({ getApp: () => app });
-    console.log(`vb dev host: ${host.url}/  ·  component: ${host.url}/component  [${app.adapter.mode}]`);
+    const start = `${host.url}${START_PATH}${app.adapter.mode === "memory" ? "" : "&board=demo"}`;
+    console.log(`\n  vb-board is running.\n\n  Start here (the inline card):  ${start}\n  Every view:                    ${host.url}/\n\n  [${app.adapter.mode}]  Ctrl-C to stop.\n`);
+    if (process.argv.includes("--open")) {
+      const { spawn } = await import("node:child_process");
+      const cmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "start" : "xdg-open";
+      spawn(cmd, [start], { stdio: "ignore", detached: true, shell: process.platform === "win32" }).unref();
+    }
   }
 }

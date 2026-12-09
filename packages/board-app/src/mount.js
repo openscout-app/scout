@@ -22,6 +22,7 @@
  *          { type: "post", channel, text } · { type: "reply", messageId, text } · { type: "react", messageId, emoji, remove }
  *          { type: "open-link", url } · { type: "lens", lens } (local; no fetch needed)
  *          { type: "open-board", channel, lens } (inline card's "Open board": the host decides what larger view to show)
+ *          { type: "close-board" } ("Back to chat", shown after view.setExpanded(true))
  *          { type: "task", op: "claim"|"renew"|"block"|"unblock"|"complete"|"release"|"fail"|"reopen", taskId, reason?, kind?, result? }
  *          { type: "task-create", channel, title, body?, needs? }
  * Task actions render only when the view says the server has task tools (view.taskTools). Settling
@@ -528,10 +529,13 @@ export function mountBoardView(el, options = {}) {
     return (
       `<span class="vb-ctx">${MARK}${v ? boardSwitch(v) + navSep + channelSwitch(v) : `<b>${esc(opts.title)}</b>`}</span>` +
       `<span class="vb-spacer"></span>` +
-      `<span class="vb-pulse vb-dotlabel" data-tone="${tone}" title="${esc(label)}${lastAt ? ` · last activity ${esc(ago(lastAt))}` : ""}"><i class="vb-dot"></i>${lastAt && tone === "ok" ? esc(ago(lastAt)) : esc(label)}</span>` +
+      // Words, not a light: "Updated 2m ago" while live, the state itself ("Offline", "Syncing") otherwise.
+      `<span class="vb-pulse" data-tone="${tone}" title="${esc(label)}${lastAt ? ` · last activity ${esc(ago(lastAt))}` : ""}">${lastAt && tone === "ok" ? `Updated ${esc(ago(lastAt))}` : esc(label)}</span>` +
       (opts.onAction
         ? `<button class="vb-ghost vb-icon" data-act="refresh" aria-busy="${st.busy}" title="Refresh" aria-label="Refresh">${icon("refresh")}</button>` +
-          `<button class="vb-ghost vb-btn" data-act="open-board" title="Open the board in a larger view">${icon("open")}<span>Open board</span></button>`
+          (st.expanded_view
+            ? `<button class="vb-ghost vb-btn" data-act="close-board" title="Return the board to the conversation">${icon("open")}<span>Back to chat</span></button>`
+            : `<button class="vb-ghost vb-btn" data-act="open-board" title="Open the board in a larger view">${icon("open")}<span>Open board</span></button>`)
         : "")
     );
   }
@@ -546,22 +550,27 @@ export function mountBoardView(el, options = {}) {
   function stageRail(list) {
     const n = stageCounts(list);
     return STAGES.map(
-      ([id, label, , tone], i) =>
-        (i ? `<span class="vb-stage-line" aria-hidden="true"></span>` : "") +
-        `<button class="vb-stage" data-act="stage" data-stage="${id}" aria-pressed="${st.stage === id}" data-empty="${!n[id]}" title="${n[id] ? `Show ${label.toLowerCase()} tasks` : `No ${label.toLowerCase()} tasks`}">` +
-        `<span class="vb-dotlabel" data-tone="${n[id] ? tone : "muted"}"><i class="vb-dot"></i></span>${label}<i>${n[id]}</i></button>`,
+      ([id, label, , tone]) =>
+        `<button class="vb-stage" data-act="stage" data-stage="${id}" aria-pressed="${st.stage === id}" data-empty="${!n[id]}" title="${n[id] ? `Show ${label.toLowerCase()} tasks` : `No ${label.toLowerCase()} tasks`}" aria-label="${label} ${n[id]}">` +
+        `<span class="vb-dotlabel" data-tone="${tone}"><i class="vb-dot"></i></span><span class="vb-stage-label">${label}</span><i>${n[id]}</i></button>`,
     ).join("");
   }
 
-  /* One task, one line: dot · #id · title · lease or state · quiet actions. Click opens the thread under it. */
+  /* One task, one line, in columns every row shares (the list is a grid, each row a subgrid):
+     state glyph · #id · title · who · where it stands · its one move. Click opens the thread under it. */
   function lineRow(t) {
     const k = t.task;
     const tone = OPEN_TASK_STATES.has(k.state) ? TASK_TONE[k.state] : "ok";
     const open = st.open.has(t.id);
-    const actor = k.claim?.actor || k.for || k.owner || "";
-    const why = k.blocked ? esc((k.blocked.kind || "").replace(/_/g, " ") || "blocked") : k.needs?.length && k.state === "waiting" ? `needs ${k.needs.map((x) => `#${esc(shortId(x))}`).join(" ")}` : "";
-    const lease = k.state === "claimed" && k.claim ? leaseMeta(k, t.id, { compact: true }) : "";
-    const meta = lease || `<span class="vb-line-state">${[esc(TASK_LABEL[k.state] || k.state), actor ? who(actor, k.for && !k.claim ? "for " : "") : esc(t.author?.name || ""), why].filter(Boolean).join('<span class="vb-sep"> · </span>')}</span>`;
+    const l = leaseOf(k, t.id);
+    const actor = k.claim?.actor || k.for || k.owner || t.author?.name || "";
+    const whoCell = l?.mine ? `<span title="Your lease">you</span>` : who(actor, k.for && !k.claim ? "for " : "");
+    const kind = (k.blocked?.kind || "").replace(/_/g, " ");
+    const stand =
+      l ? `<span class="vb-lease"${l.mine ? ` data-mine="true"` : ""} title="${esc(`${l.mine ? "Your lease" : `Held by ${k.claim.actor}`} · epoch ${l.epoch}${l.held && !l.mine ? ` · your epoch ${l.held.epoch} lapsed` : ""}`)}"><span data-until="${esc(k.claim.until)}" data-fmt="clock">${esc(leaseLeft(k.claim.until, Date.now(), "clock"))}</span><span class="vb-faint"> left</span></span>`
+      : k.state === "blocked" ? `Blocked${kind ? ` <span class="vb-faint">on ${esc(kind)}</span>` : ""}`
+      : k.state === "waiting" && k.needs?.length ? `Needs ${k.needs.map((x) => `<span class="vb-mono">#${esc(shortId(x))}</span>`).join(" ")}`
+      : esc(TASK_LABEL[k.state] || k.state);
     // The line carries the primary move (Claim, Renew · Complete, Unblock, Reopen); opening it shows every action under the thread.
     const PRIMARY = new Set(["claim", "renew", "complete", "unblock", "reopen"]);
     const acts = canTask() && k.source !== "block" && !open ? taskActions(t).filter((b) => PRIMARY.has(b.match(/data-op="(\w+)"/)?.[1])) : [];
@@ -569,11 +578,12 @@ export function mountBoardView(el, options = {}) {
     const note = k.blocked?.reason || k.result || "";
     return (
       `<div class="vb-line" role="button" tabindex="0" data-act="select" data-thread="${esc(t.id)}" data-state="${esc(k.state)}" data-selected="${st.selected === t.id}" aria-expanded="${open}"${note ? ` title="${esc(note)}"` : ""}>` +
-      `<span class="vb-line-dot"${tone ? ` data-tone="${tone}"` : ""}><i class="vb-dot"></i></span>` +
+      `<span class="vb-line-dot"${tone ? ` data-tone="${tone}"` : ""} title="${esc(TASK_LABEL[k.state] || k.state)}"><i class="vb-dot"></i></span>` +
       idTok(t.id, "vb-line-id") +
       `<span class="vb-line-title">${esc(titleOf(t))}</span>` +
-      `<span class="vb-line-meta">${meta}</span>` +
-      (acts.length ? `<span class="vb-taskbar vb-line-acts" data-task="${esc(t.id)}">${acts.join('<span class="vb-sep">·</span>')}</span>` : "") +
+      `<span class="vb-line-who">${whoCell}</span>` +
+      `<span class="vb-line-stand">${stand}</span>` +
+      `<span class="vb-taskbar vb-line-acts" data-task="${esc(t.id)}">${acts.join('<span class="vb-sep">·</span>')}</span>` +
       (form ? `<div class="vb-line-form">${form}</div>` : "") +
       (open ? `<div class="vb-row-open">${thread(t, { full: true })}</div>` : "") +
       `</div>`
@@ -817,16 +827,21 @@ export function mountBoardView(el, options = {}) {
       `<span class="vb-brand">${MARK}<span>${esc(opts.title)}</span></span>` +
       (v && !sidebar ? navSep + boardSwitch(v) + navSep + channelSwitch(v) : "") +
       `<span class="vb-spacer"></span>` +
-      (opts.onAction ? `<button class="vb-ghost vb-btn" data-act="refresh" aria-busy="${st.busy}" title="Refresh" aria-label="Refresh">${icon("refresh")}<span class="vb-btn-label">Refresh</span></button>` : "");
+      (opts.onAction ? `<button class="vb-ghost vb-btn" data-act="refresh" aria-busy="${st.busy}" title="Refresh" aria-label="Refresh">${icon("refresh")}<span class="vb-btn-label">Refresh</span></button>` : "") +
+      (opts.onAction && st.expanded_view ? `<button class="vb-ghost vb-btn" data-act="close-board" title="Return the board to the conversation">${icon("open")}<span class="vb-btn-label">Back to chat</span></button>` : "");
+  }
+
+  /** One channel row. Conventional channels carry their purpose as a tooltip; ones the board lacks say "new". */
+  function chanButton(c, v, role = "") {
+    const n = c.threads ? `<span class="vb-chan-n">${c.threads}</span>` : c.suggested ? `<span class="vb-chan-n vb-chan-new">new</span>` : "";
+    const title = c.purpose ? ` title="${esc(`#${c.path}: ${c.purpose}`)}"` : "";
+    return `<button class="vb-chan${c.suggested ? " vb-chan-suggested" : ""}"${role ? ` role="${role}"` : ""} data-act="switch" data-channel="${esc(c.path)}" aria-current="${c.path === v.channel}"${title}><span class="vb-chan-name">${esc(c.path)}</span>${n}</button>`;
   }
 
   function renderChans() {
     const v = st.view;
     if (!v) return ($("chans").innerHTML = "");
-    const chans = (v.channels || []).map(
-      (c) =>
-        `<button class="vb-chan" data-act="switch" data-channel="${esc(c.path)}" aria-current="${c.path === v.channel}"><span class="vb-chan-name">${esc(c.path)}</span>${c.threads ? `<span class="vb-chan-n">${c.threads}</span>` : ""}</button>`,
-    );
+    const chans = (v.channels || []).map((c) => chanButton(c, v));
     $("chans").innerHTML =
       `<div class="vb-chans-board"><div class="vb-eyebrow">Board</div>${boardSwitch(v, "vb-nav-block")}</div>` +
       `<div class="vb-chans-list"><div class="vb-eyebrow">Channels${multiBoard(v) ? ` <span class="vb-faint">in ${esc(boardName(v))}</span>` : ""}</div>${chans.join("")}</div>`;
@@ -895,9 +910,13 @@ export function mountBoardView(el, options = {}) {
     if (v.truncated) html = `<div class="vb-notes">Older threads were trimmed to fit.</div>` + html;
     list.innerHTML = notes + html;
     // Feed reads bottom-up (newest last): stay pinned to the bottom unless the user scrolled up.
-    if (!v.sections && st.lens === "feed" && (atBottom || !list.dataset.seen)) list.scrollTop = list.scrollHeight;
-    else list.scrollTop = keep;
+    // Every other lens reads top-down, so a new lens (or channel) starts at the top.
+    const place = `${v.channel}|${v.sections ? "spec" : st.lens}`;
+    const moved = list.dataset.place !== place;
+    if (!v.sections && st.lens === "feed" && (atBottom || moved || !list.dataset.seen)) list.scrollTop = list.scrollHeight;
+    else list.scrollTop = moved ? 0 : keep;
     list.dataset.seen = "1";
+    list.dataset.place = place;
   }
 
   function renderInsp() {
@@ -966,7 +985,7 @@ export function mountBoardView(el, options = {}) {
         `<div class="vb-menu-note">Each board has its own channels.</div>`;
       return;
     }
-    const chans = (v.channels || []).map((c) => `<button class="vb-chan" role="menuitem" data-act="switch" data-channel="${esc(c.path)}" aria-current="${c.path === v.channel}"><span class="vb-chan-name">${esc(c.path)}</span>${c.threads ? `<span class="vb-chan-n">${c.threads}</span>` : ""}</button>`).join("");
+    const chans = (v.channels || []).map((c) => chanButton(c, v, "menuitem")).join("");
     m.innerHTML = `<div class="vb-eyebrow">Channels <span class="vb-faint">in ${esc(boardName(v))}</span></div>${chans}`;
   }
 
@@ -1063,6 +1082,8 @@ export function mountBoardView(el, options = {}) {
         return render();
       case "open-board":
         return act({ type: "open-board", channel: v?.channel, lens: st.lens }, { quiet: true }).catch(() => {});
+      case "close-board":
+        return act({ type: "close-board" }, { quiet: true }).catch(() => {});
       case "show-all":
         st.showAll = true;
         return renderList();
@@ -1274,6 +1295,11 @@ export function mountBoardView(el, options = {}) {
     setMode(mode) {
       root.dataset.vbMode = ["inline", "pane", "embed"].includes(mode) ? mode : "embed";
       measure();
+      render();
+    },
+    // The host shows the board full screen and can put it back in the conversation.
+    setExpanded(on) {
+      st.expanded_view = Boolean(on);
       render();
     },
     setLens(lens) {

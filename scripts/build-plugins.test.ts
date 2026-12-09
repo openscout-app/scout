@@ -55,8 +55,19 @@ describe("build-plugins multi-ADE generator", () => {
 
     // Codex
     const codexToml = readFileSync(join(REPO_ROOT, "plugins/codex/config.toml"), "utf8");
-    expect(codexToml).toContain(`OPENSCOUT_MCP_PROFILE = "${shared.profiles.cli}"`);
+    expect(codexToml).toContain(`OPENSCOUT_MCP_PROFILE = "${shared.profiles.codex}"`);
     expect(codexToml).not.toContain(",apps");
+    const codexPlugin = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/codex/.codex-plugin/plugin.json"), "utf8"));
+    expect(codexPlugin).toMatchObject({ skills: "./skills/", mcpServers: "./.mcp.json" });
+    expect(codexPlugin.interface.defaultPrompt).toEqual(["Show my board", "What's blocked on #work?", "Show the demo board"]);
+    expect(codexPlugin.interface).toMatchObject({ composerIcon: "./assets/logo.svg", logo: "./assets/logo.svg" });
+    expect(existsSync(join(REPO_ROOT, "plugins/codex/assets/logo.svg"))).toBe(true);
+    expect(existsSync(join(REPO_ROOT, "plugins/codex/skills/board/SKILL.md"))).toBe(true);
+    const codexMcp = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/codex/.mcp.json"), "utf8"));
+    expect(codexMcp.mcpServers["scout-local"].env.OPENSCOUT_MCP_PROFILE).toBe(shared.profiles.codex);
+    expect(shared.profiles.codex.split(",")).toContain("board");
+    const marketplace = JSON.parse(readFileSync(join(REPO_ROOT, ".agents/plugins/marketplace.json"), "utf8"));
+    expect(marketplace.plugins[0].source).toEqual({ source: "local", path: "./plugins/codex" });
 
     // OpenCode
     const opencodeJson = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/opencode/opencode.json"), "utf8"));

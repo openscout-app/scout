@@ -24,9 +24,16 @@ document.body.dataset.theme = theme;
 const frame = document.getElementById("app");
 frame.style.height = pane ? "100%" : "150px";
 const html = (await rpc("resources/read", { uri: "ui://vb/board" })).contents[0].text;
-const bridge = new AppBridge(null, { name: "vb-dev-host", version: "0" }, { serverTools: {}, openLinks: {}, message: { text: {} }, updateModelContext: { text: {} } }, {
-  hostContext: { theme, platform: "web", displayMode: "inline", ...(pane ? {} : { containerDimensions: { maxHeight: 800 } }) },
-});
+const hostContext = { theme, platform: "web", displayMode: "inline", availableDisplayModes: pane ? ["inline"] : ["inline", "fullscreen"], ...(pane ? {} : { containerDimensions: { maxHeight: 800 } }) };
+const bridge = new AppBridge(null, { name: "vb-dev-host", version: "0" }, { serverTools: {}, openLinks: {}, message: { text: {} }, updateModelContext: { text: {} } }, { hostContext });
+// Full screen, as Codex and ChatGPT show it: the frame fills the window until the app asks to go back.
+bridge.onrequestdisplaymode = async ({ mode }) => {
+  log("requestDisplayMode", mode);
+  const full = mode === "fullscreen";
+  Object.assign(frame.style, full ? { position: "fixed", inset: "0", width: "100%", height: "100%", zIndex: "10" } : { position: "", inset: "", width: "", zIndex: "", height: "150px" });
+  bridge.setHostContext({ ...hostContext, displayMode: full ? "fullscreen" : "inline", containerDimensions: full ? { height: innerHeight } : { maxHeight: 800 } });
+  return { mode: full ? "fullscreen" : "inline" };
+};
 bridge.oncalltool = async (p) => (log("tools/call", p.name, JSON.stringify(p.arguments)), rpc("tools/call", p));
 bridge.onopenlink = async ({ url }) => (log("openLink", url), {});
 bridge.onsizechange = ({ height }) => {
