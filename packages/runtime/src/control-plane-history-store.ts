@@ -98,6 +98,29 @@ export class ControlPlaneHistoryReader {
     return record as T;
   }
 
+  hasPartition(id: string): boolean {
+    if (!/^[a-f0-9]{64}$/.test(id)) return false;
+    return this.openPartitions.has(id) || existsSync(join(this.partitionsDirectory, `${id}.sqlite`));
+  }
+
+  /**
+   * Read an archived record when its partition is still present on disk.
+   * Returns `undefined` if the partition was evicted by storage pruning,
+   * while still failing closed on corruption or I/O errors for present files.
+   */
+  readLocationIfPresent<T = unknown>(found: HistoricalRecordLocation): T | undefined {
+    if (!this.hasPartition(found.partition)) return undefined;
+    try {
+      return this.readLocation<T>(found);
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code;
+      if (code === "SQLITE_CANTOPEN" && !existsSync(join(this.partitionsDirectory, `${found.partition}.sqlite`))) {
+        return undefined;
+      }
+      throw error;
+    }
+  }
+
   page(options: { kind: string; conversationId?: string; invocationId?: string; order?: "asc" | "desc"; after?: { timestamp: number; id: string }; limit?: number }): HistoricalRecordLocation[] {
     if (!Number.isFinite(options.limit ?? 100) || !Number.isFinite(options.after?.timestamp ?? 0)) throw new Error("invalid_history_page");
     const limit = Math.max(1, Math.min(1000, Math.floor(options.limit ?? 100)));

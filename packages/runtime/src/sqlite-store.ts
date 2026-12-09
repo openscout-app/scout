@@ -1608,7 +1608,7 @@ export class SQLiteControlPlaneStore {
     const anchor = this.readDb.query<{ location_json: string }>("SELECT location_json FROM broker_history_anchors WHERE kind=?1 AND id=?2").get(kind, id);
     if (!anchor) return undefined;
     if (!this.historyReader) throw new Error("historical reader not configured for archived anchor");
-    return this.historyReader.readLocation<T>(JSON.parse(anchor.location_json) as HistoricalRecordLocation);
+    return this.historyReader.readLocationIfPresent<T>(JSON.parse(anchor.location_json) as HistoricalRecordLocation);
   }
 
   private historicalFallback<T>(kind: string, ids: readonly string[], found: Map<string, T>): Map<string, T> {
@@ -4233,12 +4233,15 @@ export class SQLiteControlPlaneStore {
     let flight = latest ? this.readFlights([latest]).get(latest) ?? null : null;
     if (!flight && this.historyReader) {
       const location = this.historyReader.page({ kind: "flight", invocationId, order: "desc", limit: 1 })[0];
-      if (location) flight = this.historyReader.readLocation<FlightRecord>(location);
+      if (location) flight = this.historyReader.readLocationIfPresent<FlightRecord>(location) ?? null;
     }
     const deliveries = new Map(this.listDeliveries({ invocationId, limit: 500 }).map(delivery => [delivery.id, delivery]));
     for (const location of this.historyReader?.page({ kind: "delivery", invocationId, limit: 500 }) ?? []) {
       if (deliveries.size >= 500) break;
-      if (!deliveries.has(location.id)) deliveries.set(location.id, this.historyReader!.readLocation<DeliveryIntent>(location));
+      if (!deliveries.has(location.id)) {
+        const archived = this.historyReader!.readLocationIfPresent<DeliveryIntent>(location);
+        if (archived) deliveries.set(location.id, archived);
+      }
     }
     return { invocation, flight, deliveries: [...deliveries.values()] };
   }

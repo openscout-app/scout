@@ -59,6 +59,18 @@ test("a corrupt archived payload fails closed instead of reporting missing histo
   partition.query("UPDATE records SET payload_json='{}'").run(); partition.close?.();
   const reopened = new ControlPlaneHistoryStore(root); stores.push(reopened);
   expect(() => reopened.read("message", "m")).toThrow("history_record_missing_or_corrupt");
+  expect(() => reopened.readLocationIfPresent(receipt.records[0]!)).toThrow("history_record_missing_or_corrupt");
+});
+
+test("readLocationIfPresent returns undefined for an evicted partition without failing closed", () => {
+  const { store } = create();
+  const receipt = store.publishPage([{ kind: "message", id: "m", record: { body: "archived" }, timestamp: 1 }]);
+  expect(store.readLocationIfPresent(receipt.records[0]!)).toEqual({ body: "archived" });
+  expect(store.hasPartition(receipt.partition)).toBe(true);
+  const pruned = store.pruneToBudget({ maxBytes: 0 });
+  expect(pruned.prunedPartitions).toContain(receipt.partition);
+  expect(store.hasPartition(receipt.partition)).toBe(false);
+  expect(store.readLocationIfPresent(receipt.records[0]!)).toBeUndefined();
 });
 
 

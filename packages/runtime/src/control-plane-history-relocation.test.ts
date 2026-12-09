@@ -131,3 +131,58 @@ test("a valid large canonical record uses one bounded overflow partition and lea
   expect(store.readMessages([message.id]).get(message.id)?.body).toBe(large.body);
   expect(store.writerDb.query<{ body: string }>("SELECT body FROM messages WHERE id=?1").get(message.id)?.body).toBe("");
 });
+
+test("evicted history partitions degrade archived anchors cleanly instead of throwing SQLITE_CANTOPEN", () => {
+  const { store, history, message, invocation, flight, plan } = fixture();
+  store.upsertConversation({ id: "chat_history", kind: "channel", title: "History", visibility: "private", shareMode: "local", authorityNodeId: "node", participantIds: ["operator", "agent"] });
+  const prepared = store.publishHistoryRotation(plan, history);
+  expect(prepared.publication).not.toBeNull();
+  const removed = store.removePublishedHistory(prepared.publication!, prepared.published, history);
+  expect(removed.blocked).toEqual([]);
+
+  // Evict every history partition (simulating `scout storage prune` / storage budget pullback).
+  const pruneReport = history.pruneToBudget({ maxBytes: 0 });
+  expect(pruneReport.prunedPartitions.length).toBeGreaterThan(0);
+
+  // Anchored reads and conversation projection reconciliation must succeed without throwing.
+  expect(store.readArchivedMessage(message.id)).toBeUndefined();
+  const projection = new ConversationProjectionStore(store.writerDb as ControlPlaneSqliteTransactionalDatabase, {
+    readArchivedMessage: id => store.readArchivedMessage(id),
+  });
+  expect(() => projection.reconcileAll()).not.toThrow();
+  expect(projection.snapshot().items.find(item => item.conversationId === "chat_history")).toBeDefined();
+  expect(() => store.readMessages([message.id])).not.toThrow();
+  expect(() => store.getConversationThreadLaunchSnapshot({
+    conversationId: "chat_history",
+    projectionId: "test",
+    projectionVersion: 1,
+    sequence: 1,
+    limit: 20,
+  })).not.toThrow();
+  // Replaying removePublishedHistory after the partition was evicted skips already-anchored/removed rows cleanly.
+  const replayBeforeUpdate = store.removePublishedHistory(prepared.publication!, prepared.published, history);
+  expect(replayBeforeUpdate.blocked).toEqual([]);
+
+  expect(() => store.recordFlight({ ...flight, output: "late update", completedAt: flight.completedAt! + 10 })).not.toThrow();
+  expect(store.readInvocationSnapshot(invocation.id).flight?.output).toBe("late update");
+
+  // Once a hot flight row is re-recorded, replaying an evicted publication protects the hot row.
+  const replayAfterUpdate = store.removePublishedHistory(prepared.publication!, prepared.published, history);
+  expect(replayAfterUpdate.blocked).toEqual([
+    { kind: "flight", id: flight.id, reason: "history partition evicted" },
+  ]);
+});
+
+test("removePublishedHistory retains hot rows when a published partition was evicted before removal", () => {
+  const { store, history, message, plan } = fixture();
+  const prepared = store.publishHistoryRotation(plan, history);
+  expect(prepared.publication).not.toBeNull();
+  const pruneReport = history.pruneToBudget({ maxBytes: 0 });
+  expect(pruneReport.prunedPartitions.length).toBeGreaterThan(0);
+
+  const result = store.removePublishedHistory(prepared.publication!, prepared.published, history);
+  expect(result.blocked).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: "message", id: message.id, reason: "history partition evicted" }),
+  ]));
+  expect(store.readMessages([message.id]).get(message.id)?.body).toBe(message.body);
+});
