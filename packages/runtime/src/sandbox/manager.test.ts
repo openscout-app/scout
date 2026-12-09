@@ -1646,5 +1646,139 @@ describe("SandboxManager", () => {
     } finally {
       appleStore.close();
     }
+
+    // 4. OCI engine reporting empty context (`27.4.0|`) with no configured context MUST NOT synthesize "default"
+    // and MUST refuse creation before any mutating Docker command.
+    const emptyCtxCmds: string[][] = [];
+    const emptyCtxOci = new OciSandboxProvider({
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      runCommand: async (_bin, args) => {
+        emptyCtxCmds.push([...args]);
+        if (args.includes("version")) {
+          return { stdout: "27.4.0|\n", stderr: "", exitCode: 0 };
+        }
+        return { stdout: "should-not-run\n", stderr: "", exitCode: 0 };
+      },
+    });
+    const emptyHealth = await emptyCtxOci.health();
+    expect(emptyHealth.available).toBe(true);
+    expect(emptyHealth.engine?.context).toBeUndefined();
+    await expect(
+      emptyCtxOci.create({
+        leaseId: "lease-empty-ctx",
+        ownerNodeId: "node-1",
+        generation: 1,
+        profile: "linux-clean",
+        config: { provider: "oci", image: "ghcr.io/openscout/sandbox@sha256:abc", network: "none" },
+      }),
+    ).rejects.toThrow("resolvable engine context");
+    expect(emptyCtxCmds.some((args) => args.includes("create"))).toBe(false);
+
+    // 5. Positive recovery of a legacy contextless OCI lease persists the verified context in the
+    // atomic claim BEFORE provider ops so a crash after removal still finalizes cleanly to `released`.
+    const legacyStore = new SandboxLeaseStore(":memory:");
+    let containerStillExists = true;
+    let storedContextDuringDestroy: string | undefined;
+    let storedStateDuringDestroy: string | undefined;
+    const legacyOci = new OciSandboxProvider({
+      defaultContext: "ctx-a",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      runCommand: async (_bin, args) => {
+        if (args.includes("version")) {
+          return { stdout: "27.4.0|ctx-a\n", stderr: "", exitCode: 0 };
+        }
+        if (args.includes("ps")) {
+          if (containerStillExists) {
+            return {
+              stdout: `ctr-legacy-pos\trunning\t${SANDBOX_LABEL_KEYS.lease}=lease-legacy-pos,${SANDBOX_LABEL_KEYS.node}=node-1,${SANDBOX_LABEL_KEYS.generation}=1\n`,
+              stderr: "",
+              exitCode: 0,
+            };
+          }
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        if (args.includes("rm")) {
+          const snap = legacyStore.get("lease-legacy-pos");
+          storedContextDuringDestroy = snap?.context;
+          storedStateDuringDestroy = snap?.state;
+          containerStillExists = false;
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+    });
+    try {
+      const legacyDeclared = await legacyOci.describe({
+        leaseId: "preview",
+        ownerNodeId: "node-1",
+        generation: 1,
+        profile: "linux-clean",
+        config: { provider: "oci", network: "none" },
+      });
+      const legacyExpired = createDefaultSandboxLease({
+        leaseId: "lease-legacy-pos",
+        provider: "oci",
+        profile: "linux-clean",
+        ownerNodeId: "node-1",
+        declared: legacyDeclared,
+        baseCommit: "abc",
+        branch: "scout/legacy-pos",
+        config: { provider: "oci", idleTtlMs: 1_000, maxLifetimeMs: 2_000 },
+        now: 1_000,
+      });
+      legacyExpired.state = "running";
+      legacyExpired.resourceId = "ctr-legacy-pos";
+      legacyStore.create(legacyExpired);
+
+      const legacyMgr = new SandboxManager({
+        ownerNodeId: "node-1",
+        store: legacyStore,
+        providers: [legacyOci],
+        now: () => 5_500,
+        inspectDirty: async () => "clean",
+      });
+      const firstRep = await legacyMgr.reclaim({ dryRun: false });
+      expect(firstRep.applied).toBe(1);
+      expect(storedStateDuringDestroy).toBe("destroying");
+      expect(storedContextDuringDestroy).toBe("ctx-a");
+      expect(legacyStore.get("lease-legacy-pos")?.context).toBe("ctx-a");
+      expect(legacyStore.get("lease-legacy-pos")?.state).toBe("released");
+
+      // Simulate a crash immediately after removal while in `destroying` with persisted context:
+      // subsequent reclaim past the grace window with empty ctx-a inventory finalizes to `released`.
+      const crashStore = new SandboxLeaseStore(":memory:");
+      try {
+        const crashedDestroying = createDefaultSandboxLease({
+          leaseId: "lease-legacy-crashed",
+          provider: "oci",
+          profile: "linux-clean",
+          ownerNodeId: "node-1",
+          declared: legacyDeclared,
+          baseCommit: "abc",
+          branch: "scout/legacy-crash",
+          config: { provider: "oci", context: storedContextDuringDestroy, idleTtlMs: 1_000, maxLifetimeMs: 2_000 },
+          now: 5_500,
+        });
+        crashedDestroying.state = "destroying";
+        crashedDestroying.resourceId = "ctr-legacy-pos";
+        crashStore.create(crashedDestroying);
+
+        const crashMgr = new SandboxManager({
+          ownerNodeId: "node-1",
+          store: crashStore,
+          providers: [legacyOci],
+          now: () => 100_000,
+        });
+        const secondRep = await crashMgr.reclaim({ dryRun: false });
+        expect(secondRep.applied).toBe(1);
+        expect(crashStore.get("lease-legacy-crashed")?.state).toBe("released");
+      } finally {
+        crashStore.close();
+      }
+    } finally {
+      legacyStore.close();
+    }
   });
 });

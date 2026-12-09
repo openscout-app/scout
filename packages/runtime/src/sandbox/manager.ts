@@ -681,12 +681,14 @@ export class SandboxManager {
             continue;
           }
 
-          // Mutating pass: require an atomic DB claim BEFORE touching the provider.
+          // Mutating pass: require an atomic DB claim BEFORE touching the provider,
+          // persisting the positively observed engine context if not yet recorded.
           const claimedLease = this.store.claimForReclaim({
             leaseId: lease.leaseId,
             expectedGeneration: lease.generation,
             provider: provider.id,
             resourceId: resource.resourceId,
+            context: pinnedContext,
             now: this.now(),
           });
           if (!claimedLease) {
@@ -916,6 +918,7 @@ export class SandboxManager {
             expectedGeneration: lease.generation,
             provider: lease.provider,
             resourceId: lease.resourceId,
+            context: leaseCtx,
             now: this.now(),
           });
           if (!claimedDestroy) {

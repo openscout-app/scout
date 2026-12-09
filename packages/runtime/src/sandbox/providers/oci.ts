@@ -425,13 +425,14 @@ export class OciSandboxProvider implements SandboxProvider {
       };
     }
 
+    const resolvedContext = activeContextRaw?.trim() || context?.trim() || this.defaultContext?.trim() || undefined;
     return {
       id: "oci",
       available: true,
       engine: {
         name: this.binary,
         version: serverVersion,
-        context: activeContextRaw?.trim() || context || this.defaultContext || "default",
+        ...(resolvedContext ? { context: resolvedContext } : {}),
       },
       checkedAt,
     };

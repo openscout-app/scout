@@ -460,6 +460,7 @@ export class SandboxLeaseStore {
     expectedGeneration: number;
     provider: SandboxProviderId;
     resourceId?: string;
+    context?: string;
     now: number;
   }): SandboxLease | null {
     return this.withImmediateTransaction(() => {
@@ -468,6 +469,9 @@ export class SandboxLeaseStore {
       if (current.provider !== input.provider) return null;
       if (current.generation !== input.expectedGeneration) return null;
       if (input.resourceId && current.resourceId && current.resourceId !== input.resourceId) {
+        return null;
+      }
+      if (input.context && current.context && current.context !== input.context) {
         return null;
       }
       if (current.state === "orphaned_with_changes") {
@@ -493,12 +497,14 @@ export class SandboxLeaseStore {
         }
       }
       const nextState: SandboxLeaseState = wasDestroying ? "destroying" : "reclaiming";
+      const nextContext = current.context ?? input.context;
       const currentRevision = current.revision ?? 1;
       const nextGeneration = current.generation + 1;
       const nextRevision = currentRevision + 1;
       const result = this.db.query(`
         UPDATE sandbox_leases SET
           state = $nextState,
+          context = $nextContext,
           generation = $nextGeneration,
           revision = $nextRevision,
           last_heartbeat_at = $claimedAt
@@ -508,6 +514,7 @@ export class SandboxLeaseStore {
       `).run({
         $leaseId: input.leaseId,
         $nextState: nextState,
+        $nextContext: nextContext ?? null,
         $nextGeneration: nextGeneration,
         $nextRevision: nextRevision,
         $claimedAt: input.now,
@@ -519,6 +526,7 @@ export class SandboxLeaseStore {
       }
       return {
         ...current,
+        ...(nextContext ? { context: nextContext } : {}),
         state: nextState,
         generation: nextGeneration,
         revision: nextRevision,

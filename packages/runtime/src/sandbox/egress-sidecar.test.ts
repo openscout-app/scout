@@ -752,6 +752,7 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
     cleanups.push(() => hostSidecar.stop());
 
     const ociBadSock = new OciSandboxProvider({
+      defaultContext: "orbstack",
       egressSidecar: {
         image: "ghcr.io/openscout/egress-sidecar@sha256:def456",
         prepareAuthBridge: async () => ({
