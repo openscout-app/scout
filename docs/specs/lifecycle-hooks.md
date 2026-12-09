@@ -91,9 +91,13 @@ it. That behavior is the worked example at the end of this spec.
 | `promptSubmit` | `UserPromptSubmit` | To verify | None | Broker: ask delivered |
 | `toolBefore` | `PreToolUse` | To verify | `PreToolUse`, through the existing permission entry | Harness hook |
 | `toolAfter` | `PostToolUse` | To verify | `PostToolUse` | Harness hook |
+| `toolFailed` | `PostToolUseFailure` | None | None | Harness hook |
 | `turnEnd` | `Stop` | Turn-complete notification, to verify | `Stop` | Broker: flight completed |
+| `turnFailed` | `StopFailure` | None | None | Harness hook |
+| `subagentStart` | `SubagentStart` | None | None | Harness hook |
 | `subagentEnd` | `SubagentStop` | None | None | Harness hook |
 | `compact` | `PreCompact` | None | None | Harness hook |
+| `compactAfter` | `PostCompact` | None | None | Harness hook |
 | `sessionEnd` | `SessionEnd` | To verify | None | Broker: session ended |
 
 A point a harness does not offer stays empty for that harness. That moment's
@@ -147,14 +151,47 @@ exit 0
   live in one process and change without reinstalling anything.
 - On an ordinary point it prints nothing. On a reply point it prints only what
   the broker returns, which is empty unless a behavior added a line.
-- If the broker is down or slow, the post fails silently and the event is
-  lost. The broker cannot count drops it never saw, so `scout hooks status`
-  instead reports the last event received per harness and point.
-- `scout hooks apply` writes the broker's socket path into the wrapper. If the
-  socket path changes, `scout hooks status` reports the wrapper as stale.
+- If the broker is down, slow, or answers with an error, the event goes to the
+  spool (see "The spool") instead of being lost.
+- `scout hooks apply` writes the broker's socket path and the spool path into
+  the wrapper. If either changes, `scout hooks status` reports the wrapper as
+  stale.
 - The wrapper never changes when Scout's behavior changes. Only adapters and
   moment functions change, so `scout hooks apply` is needed again only when a
   harness adds a hook point or changes its format.
+
+Hook version 2 (the code in `lifecycle/wrapper.ts` is the reference; the sketch
+above shows the shape) adds three headers to the post and the spool:
+
+- `x-openscout-hook`: the script's version. The broker records it on each
+  event, so it can accept older scripts after the format changes.
+- `x-openscout-pid`: `$PPID`, the harness process that ran the hook. The broker
+  looks up that process's start time once, on `sessionStart`, so a reused pid
+  is never mistaken for the session. The hook does not run `ps` itself.
+- `x-openscout-agent`: only in sessions Scout launched (`OPENSCOUT_MANAGED_AGENT`
+  is set), the Scout agent that owns the session. Events then name their agent
+  without the broker inferring it.
+
+When the broker starts it rewrites an installed wrapper that differs from the
+current one. The wrapper is Scout's own file; harness settings are not touched,
+so new hook points still need `scout hooks apply`.
+
+### The spool
+
+When the post fails, the wrapper writes the raw input to
+`<runtime>/hooks/spool/<epoch seconds>.<hook pid>.<harness>.<hook point>.json`:
+
+- One file per event, written under a `.part` name and renamed, so a reader
+  never sees a partial event and concurrent hooks never interleave. All
+  metadata is in the file name; the wrapper builds no JSON.
+- The wrapper skips the spool for an input over 256 KB and when the spool
+  already holds 5,000 events, so a broker that stays down cannot fill the disk.
+- The broker replays the spool on start and every 30 seconds, in file
+  modification order. A replayed event keeps the time it happened as `at` and
+  is marked `replayed: true`. Its pid is recorded but not looked up.
+- Each file is removed before its event is dispatched, so an event that fails
+  is reported once, not replayed forever. Events older than 24 hours are
+  dropped unread.
 
 ### Install and uninstall
 

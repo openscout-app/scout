@@ -88,3 +88,19 @@ test("Antigravity points follow the permission entry", async () => {
   expect(on.length).toBeGreaterThan(0);
   expect(on.every(point => point.state === "via-permission-entry")).toBe(true);
 });
+
+test("refreshScript upgrades an installed hook script and leaves an absent one absent", async () => {
+  expect(await hooks.refreshScript()).toBe(false);
+  expect(existsSync(wrapperPath)).toBe(false);
+  await hooks.run("apply");
+  const settingsBefore = await readFile(settingsPath, "utf8");
+  const current = await readFile(wrapperPath, "utf8");
+  expect(current).toContain(hooks.spoolPath);
+  await writeFile(wrapperPath, "#!/bin/sh\n# Scout lifecycle hook 1\nexit 0\n");
+  expect(await hooks.refreshScript()).toBe(true);
+  expect(await readFile(wrapperPath, "utf8")).toBe(current);
+  expect((await stat(wrapperPath)).mode & 0o777).toBe(0o755);
+  expect(await hooks.refreshScript()).toBe(false);
+  // Harness settings are the operator's: a refresh never edits them.
+  expect(await readFile(settingsPath, "utf8")).toBe(settingsBefore);
+});

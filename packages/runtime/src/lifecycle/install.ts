@@ -70,9 +70,25 @@ export class LifecycleHooks {
 
   get wrapperPath(): string { return this.options.wrapperPath; }
 
-  private wrapperText(): string { return lifecycleWrapper(this.options.socketPath); }
+  /** Where the hook keeps events the runtime did not take, beside the hook script. */
+  get spoolPath(): string { return join(dirname(this.options.wrapperPath), "spool"); }
+
+  private wrapperText(): string { return lifecycleWrapper(this.options.socketPath, this.spoolPath); }
 
   private desiredCommand(hook: string): string { return lifecycleHookCommand(this.options.wrapperPath, "claude", hook); }
+
+  /**
+   * Bring an installed hook script up to date with this runtime. The script is
+   * Scout's own file, so this needs no consent; harness settings are left alone,
+   * and a script that is not installed stays absent. Returns true when it wrote.
+   */
+  async refreshScript(): Promise<boolean> {
+    const current = await readText(this.options.wrapperPath);
+    if (current === null || current === this.wrapperText()) return false;
+    await writeIfUnchanged(this.options.wrapperPath, current, this.wrapperText());
+    await chmod(this.options.wrapperPath, 0o755);
+    return true;
+  }
 
   /** Every lifecycle point of every harness, and how it is reached. */
   async status(options: { harness?: "claude" | "antigravity"; permissionApplied?: (harness: "antigravity") => boolean } = {}): Promise<LifecyclePointStatus[]> {
@@ -91,7 +107,7 @@ export class LifecycleHooks {
           if (found.length > 1) detail = "More than one Scout lifecycle entry.";
           else if (found[0] !== this.desiredCommand(hook)) detail = "The entry runs a different script.";
           else if (wrapper === null) detail = "The hook script is missing.";
-          else if (wrapper !== this.wrapperText()) detail = "The hook script points at a different broker socket.";
+          else if (wrapper !== this.wrapperText()) detail = "The hook script is out of date or points at a different broker socket.";
           if (detail) state = "stale";
         }
         out.push({ harness: "claude", point, hook, state, lastEventAt: lifecycleLastEvent("claude", point), ...(detail ? { detail } : {}) });

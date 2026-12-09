@@ -8,8 +8,12 @@ export const moments: Record<LifecyclePoint, Moment> = {
   promptSubmit: async () => {},
   toolBefore: async () => {},
   toolAfter: async () => {},
+  toolFailed: async () => {},
   turnEnd: async () => {},
+  turnFailed: async () => {},
+  subagentStart: async () => {},
   subagentEnd: async () => {},
   compact: async () => {},
+  compactAfter: async () => {},
   sessionEnd: async () => {},
 };

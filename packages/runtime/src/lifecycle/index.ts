@@ -1,8 +1,9 @@
 import { moments } from "./moments.js";
 import { isScoutOwnedTurn } from "./scout-flights.js";
 export { scoutTurnDrops } from "./scout-flights.js";
-import type { LifecycleAdapter, LifecycleEvent, LifecycleHarness, LifecyclePoint } from "./types.js";
-export type { LifecycleAdapter, LifecycleEvent, LifecycleHarness, LifecyclePoint } from "./types.js";
+import { execFile } from "node:child_process";
+import type { LifecycleAdapter, LifecycleEvent, LifecycleHarness, LifecycleHookMeta, LifecyclePoint } from "./types.js";
+export type { LifecycleAdapter, LifecycleEvent, LifecycleHarness, LifecycleHookMeta, LifecyclePoint } from "./types.js";
 export { lifecyclePoints } from "./types.js";
 export type LifecycleError = { layer: string; message: string; at: number };
 export type LifecycleRecord = LifecycleEvent & { errors: LifecycleError[] };
@@ -47,8 +48,53 @@ export async function runBehaviors(event: LifecycleRecord, behaviors: Behavior[]
     finally { if (timer) clearTimeout(timer); }
   }
 }
+/** When a process started, from `ps`; with the pid it names one process even after the pid is reused. */
+export function processStartedAt(pid: number): Promise<string | undefined> {
+  return new Promise(resolve => {
+    try {
+      execFile("/bin/ps", ["-p", String(pid), "-o", "lstart="], { timeout: 2_000, env: { ...process.env, LC_ALL: "C", TZ: "UTC" } }, (error, stdout) => {
+        const text = error ? "" : String(stdout).trim();
+        resolve(text || undefined);
+      });
+    } catch { resolve(undefined); }
+  });
+}
+
+let startedAt: (pid: number) => Promise<string | undefined> = processStartedAt;
+/** Tests only. */
+export function setProcessStartedAt(lookup: (pid: number) => Promise<string | undefined>): void { startedAt = lookup; }
+
+export type RawLifecycleInput = {
+  adapter: LifecycleAdapter;
+  point: LifecyclePoint;
+  input: unknown;
+  nodeId: string;
+  inputError?: unknown;
+  /** What the hook said about itself. */
+  meta?: LifecycleHookMeta;
+  /** Set for spooled events: when the hook wrote the event. */
+  replayedAt?: number;
+};
+
+/** Adds what the hook reported to the converted event. */
+async function withHookMeta(event: LifecycleEvent, raw: RawLifecycleInput): Promise<LifecycleEvent> {
+  const { meta, replayedAt } = raw;
+  if (replayedAt !== undefined) { event.at = replayedAt; event.replayed = true; }
+  if (!meta) return event;
+  if (meta.hookVersion !== undefined) event.hookVersion = meta.hookVersion;
+  if (meta.agent) event.agent = meta.agent;
+  if (meta.pid !== undefined) {
+    event.process = { pid: meta.pid };
+    // A session's process is named once, when it starts. A replayed pid may already belong to another process.
+    if (event.point === "sessionStart" && replayedAt === undefined) {
+      try { const at = await startedAt(meta.pid); if (at) event.process.startedAt = at; } catch { /* the pid alone is still useful */ }
+    }
+  }
+  return event;
+}
+
 /** All normalized and raw events enter through this dispatcher. */
-export async function onLifecycle(input: LifecycleEvent | { adapter: LifecycleAdapter; point: LifecyclePoint; input: unknown; nodeId: string; inputError?: unknown }): Promise<void> {
+export async function onLifecycle(input: LifecycleEvent | RawLifecycleInput): Promise<void> {
   try {
     let event: LifecycleEvent;
     if ("adapter" in input) {
@@ -56,15 +102,16 @@ export async function onLifecycle(input: LifecycleEvent | { adapter: LifecycleAd
         if (input.inputError !== undefined) throw input.inputError;
         const converted = input.adapter.toEvent(input.point, input.input);
         if (!converted) throw new Error("Adapter could not read lifecycle input");
-        event = converted;
+        event = await withHookMeta(converted, input);
       } catch (error) {
         const failed = retain(placeholder(input.adapter.harness, input.point, input.nodeId));
+        if (input.replayedAt !== undefined) { failed.at = input.replayedAt; failed.replayed = true; }
         report(failed, "adapter", error);
         return;
       }
     } else event = input;
     // A Scout-launched session's turn is reported once, by the broker's flight.
-    try { if (isScoutOwnedTurn(event)) return; } catch (error) { try { console.error("[lifecycle] dedup failure", error); } catch { /* ignore */ } }
+    try { if (isScoutOwnedTurn(event, event.replayed ? event.at : undefined)) return; } catch (error) { try { console.error("[lifecycle] dedup failure", error); } catch { /* ignore */ } }
     const entry = retain(event);
     try { await moments[event.point](entry); } catch (error) { report(entry, "moment", error); }
   } catch (error) {
