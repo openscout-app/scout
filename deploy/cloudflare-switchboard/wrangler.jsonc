@@ -1,0 +1,29 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "scout-switchboard",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-05-03",
+  // global_fetch_strictly_public enables OAuth 2.1 CIMD + blocks private-network fetches.
+  "compatibility_flags": ["global_fetch_strictly_public", "nodejs_compat"],
+  // Auto-provisioned by Cloudflare's 1-click Deploy button, or create with `wrangler kv namespace create OAUTH_KV`.
+  "kv_namespaces": [
+    {
+      "binding": "OAUTH_KV"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SWITCHBOARD",
+        "class_name": "SwitchboardDurableObject"
+      }
+    ]
+  },
+  // SQLite-backed Durable Objects work on Cloudflare Workers Free Plan ($0/mo).
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["SwitchboardDurableObject"]
+    }
+  ]
+}
