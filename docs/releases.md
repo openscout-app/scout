@@ -145,6 +145,33 @@ node scripts/release-notes.mjs <version>
 `scripts/release-notes.test.mjs` fails when a section from 0.5.1 on has no
 headline bullet.
 
+## 0.8.3 platform-packaged scoutd and cross-platform npm releases
+
+Scout 0.8.3 decouples the native Rust `scoutd` supervisor binary into its own
+independently-versioned platform package (`@openscout/scoutd-darwin-arm64`),
+moves `@openscout/scout` npm releases onto `ubuntu-latest`, and ships the full
+`0.8.2` board, Codex card fix, storage compaction, and `agent-sessions` `run()`
+changes. Install with `bun add -g @openscout/scout`.
+
+### What's changed
+
+* Decouple scoutd into @openscout/scoutd-darwin-arm64 optionalDependency
+* Move @openscout/scout npm publication to ubuntu-latest without Rust rebuilds
+* Resolve platform-packaged scoutd in broker-process-manager and install --all
+* Include all 0.8.2 scout board, Codex card fix, and storage compact updates
+
+### Packaging and release discipline
+
+- `packages/scoutd-darwin-arm64` publishes the Developer-ID-signed Apple Silicon
+  `scoutd` binary on its own version stream (`0.1.0`, matching
+  `crates/scoutd/Cargo.toml`) via `release-scoutd-npm.yml` (`scoutd-v*` tags).
+- `@openscout/scout` pins `@openscout/scoutd-darwin-arm64` in
+  `optionalDependencies`, removes `bin/scoutd` from the cross-platform tarball,
+  and preflights that pinned platform packages are live on npm before publishing.
+- `resolveScoutdCommand()` and `scout install --all` resolve hoisted and nested
+  `@openscout/scoutd-darwin-arm64/bin/scoutd` while preserving local checkout
+  resolution.
+
 ## 0.8.2 scout board, Codex card fix, storage compact and board MCP App
 
 Scout 0.8.2 fixes the Codex card `actor.metadata.sandbox` collision, adds a
