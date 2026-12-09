@@ -6,6 +6,12 @@
     "ui": "default,chat,routing,operator,apps",
     "cli": "default,chat,routing,operator"
   },
+  "bundledSkills": [
+    "scout",
+    "scout-computer",
+    "scout-skills",
+    "scout-listener"
+  ],
   "targets": [
     {
       "id": "antigravity",
