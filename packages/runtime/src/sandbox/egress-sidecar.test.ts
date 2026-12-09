@@ -667,6 +667,12 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
         if (failHarnessStart && args.includes("start") && args.includes("ctr-harness-789")) {
           return { stdout: "", stderr: "boom", exitCode: 1 };
         }
+        if (args.includes("inspect") && args.includes("ctr-sidecar-456")) {
+          return { stdout: "true|0|running\n", stderr: "", exitCode: 0 };
+        }
+        if (args.includes("exec") && args.includes("ctr-sidecar-456")) {
+          return { stdout: `${JSON.stringify({ ok: true, leaseId: "sbx-oci-1" })}\n__SCOUT_HTTP_STATUS__:200`, stderr: "", exitCode: 0 };
+        }
         if (args.includes("inspect")) {
           return { stdout: "ghcr.io/openscout/sandbox@sha256:abc123\n", stderr: "", exitCode: 0 };
         }
@@ -708,6 +714,8 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
     expect(existsSync(sockPath)).toBe(true);
     expect(handle.networkId).toBe("net-internal-123");
     expect(handle.sidecarResourceId).toBe("ctr-sidecar-456");
+    // Bridge-mode sidecar MUST NOT attach to the shared outbound network (Unix socket is its sole upstream).
+    expect(commands.some((c) => c.includes("network") && c.includes("connect"))).toBe(false);
     expect(handle.sidecarEnv).toMatchObject({
       HTTP_PROXY: "http://scout-egress:18080",
       HTTPS_PROXY: "http://scout-egress:18080",
@@ -868,5 +876,428 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
         },
       }),
     ).rejects.toThrow("without a configured sidecar auth bridge");
+  });
+
+  test("standalone allowlist sidecar pins OPENSCOUT_EGRESS_BIND_ALIAS and Linux bridge mode handles rootful, rootless, and userns-remap engines", async () => {
+    // 1. Standalone allowlist-only mode connects outbound network AND passes OPENSCOUT_EGRESS_BIND_ALIAS=scout-egress.
+    const standaloneCmds: string[][] = [];
+    const ociStandalone = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      egressSidecar: {
+        image: "ghcr.io/openscout/egress-sidecar@sha256:def456",
+        listenPort: 18080,
+      },
+      runCommand: async (_bin, args) => {
+        standaloneCmds.push([...args]);
+        if (args.includes("network") && args.includes("create")) return { stdout: "net-int-1\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-1\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=harness"))) return { stdout: "ctr-h-1\n", stderr: "", exitCode: 0 };
+        if (args.includes("inspect") && args.includes("ctr-sc-1")) return { stdout: "true|0|running\n", stderr: "", exitCode: 0 };
+        if (args.includes("exec") && args.includes("ctr-sc-1")) {
+          return { stdout: `${JSON.stringify({ ok: true, leaseId: "sbx-standalone-1" })}\n__SCOUT_HTTP_STATUS__:200`, stderr: "", exitCode: 0 };
+        }
+        return { stdout: "ok\n", stderr: "", exitCode: 0 };
+      },
+    });
+    await ociStandalone.create({
+      leaseId: "sbx-standalone-1",
+      ownerNodeId: "node-1",
+      generation: 1,
+      profile: "linux-allowlist",
+      config: {
+        provider: "oci",
+        image: "ghcr.io/openscout/sandbox@sha256:abc123",
+        network: "egress_allowlist",
+        egress: ["api.anthropic.com"],
+        credentialMode: "none",
+      },
+    });
+    const scCreate = standaloneCmds.find((c) => c.includes("create") && c.some((a) => a.includes("role=sidecar")));
+    expect(scCreate).toBeDefined();
+    expect(scCreate).toContain("OPENSCOUT_EGRESS_BIND_ALIAS=scout-egress");
+    expect(standaloneCmds.some((c) => c.includes("network") && c.includes("connect") && c.includes("bridge"))).toBe(true);
+
+    // 2. Linux bridge UID mapping across rootful, rootless, and userns-remap engines.
+    const dir = await mkdtemp(join(tmpdir(), "scout-oci-linux-uid-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    await chmod(dir, 0o700);
+    const sockPath = join(dir, "bridge.sock");
+    const hostSidecar = new SandboxEgressSidecar({
+      leaseId: "sbx-linux-uid",
+      bindSocketPath: sockPath,
+    });
+    await hostSidecar.start();
+    cleanups.push(() => hostSidecar.stop());
+
+    const makeLinuxOci = (securityOptions: string[], captured: string[][]) =>
+      new OciSandboxProvider({
+        defaultContext: "default",
+        hostPlatform: "linux",
+        hostArch: "x64",
+        egressSidecar: {
+          image: "ghcr.io/openscout/egress-sidecar@sha256:def456",
+          prepareAuthBridge: async () => ({
+            hostSocketPath: sockPath,
+            cleanup: async () => {},
+          }),
+        },
+        runCommand: async (_bin, args) => {
+          captured.push([...args]);
+          if (args.includes("info")) return { stdout: JSON.stringify(securityOptions), stderr: "", exitCode: 0 };
+          if (args.includes("network") && args.includes("create")) return { stdout: "net-linux-1\n", stderr: "", exitCode: 0 };
+          if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-linux\n", stderr: "", exitCode: 0 };
+          if (args.includes("create") && args.some((a) => a.includes("role=harness"))) return { stdout: "ctr-h-linux\n", stderr: "", exitCode: 0 };
+          if (args.includes("inspect") && args.includes("ctr-sc-linux")) return { stdout: "true|0|running\n", stderr: "", exitCode: 0 };
+          if (args.includes("exec") && args.includes("ctr-sc-linux")) {
+            return { stdout: `${JSON.stringify({ ok: true, leaseId: "sbx-linux-uid" })}\n__SCOUT_HTTP_STATUS__:200`, stderr: "", exitCode: 0 };
+          }
+          return { stdout: "ok\n", stderr: "", exitCode: 0 };
+        },
+      });
+
+    const linuxSpec = {
+      leaseId: "sbx-linux-uid",
+      ownerNodeId: "node-1",
+      generation: 1,
+      profile: "linux-proxied",
+      config: {
+        provider: "oci" as const,
+        image: "ghcr.io/openscout/sandbox@sha256:abc123",
+        network: "egress_allowlist" as const,
+        egress: ["api.anthropic.com"],
+        credentialMode: "proxied" as const,
+        proxiedRoutes: [
+          {
+            id: "anthropic",
+            upstreamOrigin: "https://api.anthropic.com",
+            auth: { mode: "header" as const, headerName: "x-api-key", envVar: "ANTHROPIC_API_KEY" },
+          },
+        ],
+      },
+    };
+
+    // Rootless Docker -> container UID 0:0 maps to host user owning 0600 socket.
+    const rootlessCmds: string[][] = [];
+    await makeLinuxOci(["name=seccomp,profile=builtin", "name=rootless"], rootlessCmds).create(linuxSpec);
+    const rootlessSc = rootlessCmds.find((c) => c.includes("create") && c.some((a) => a.includes("role=sidecar")))!;
+    const rootlessUserIdx = rootlessSc.indexOf("--user");
+    expect(rootlessUserIdx).toBeGreaterThan(-1);
+    expect(rootlessSc[rootlessUserIdx + 1]).toBe("0:0");
+    expect(rootlessCmds.some((c) => c.includes("network") && c.includes("connect"))).toBe(false);
+
+    // Rootful Linux Docker -> host uid:gid.
+    const rootfulCmds: string[][] = [];
+    await makeLinuxOci(["name=seccomp,profile=builtin"], rootfulCmds).create(linuxSpec);
+    const rootfulSc = rootfulCmds.find((c) => c.includes("create") && c.some((a) => a.includes("role=sidecar")))!;
+    const rootfulUserIdx = rootfulSc.indexOf("--user");
+    expect(rootfulUserIdx).toBeGreaterThan(-1);
+    expect(rootfulSc[rootfulUserIdx + 1]).toBe(`${process.getuid!()}:${process.getgid!()}`);
+
+    // Rootful userns-remap -> fails closed before creating sidecar container.
+    const usernsCmds: string[][] = [];
+    await expect(
+      makeLinuxOci(["name=seccomp,profile=builtin", "name=userns"], usernsCmds).create(linuxSpec),
+    ).rejects.toThrow(/userns-remap/);
+    expect(usernsCmds.some((c) => c.includes("create") && c.some((a) => a.includes("role=sidecar")))).toBe(false);
+
+    // 3. Detached `docker start` returns 0, but sidecar entrypoint exits before listening
+    // (e.g. Unix bridge EACCES) -> create() detects early exit, surfaces diagnostic, and rolls back.
+    const crashCmds: string[][] = [];
+    let crashBridgeCleaned = 0;
+    const ociCrash = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      sidecarReadyTimeoutMs: 500,
+      sidecarReadyPollMs: 10,
+      egressSidecar: {
+        image: "ghcr.io/openscout/egress-sidecar@sha256:def456",
+        prepareAuthBridge: async () => ({
+          hostSocketPath: sockPath,
+          cleanup: async () => {
+            crashBridgeCleaned += 1;
+          },
+        }),
+      },
+      runCommand: async (_bin, args) => {
+        crashCmds.push([...args]);
+        if (args.includes("network") && args.includes("create")) return { stdout: "net-crash-1\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-crash\n", stderr: "", exitCode: 0 };
+        if (args.includes("start") && args.includes("ctr-sc-crash")) return { stdout: "ctr-sc-crash\n", stderr: "", exitCode: 0 };
+        if (args.includes("inspect") && args.includes("ctr-sc-crash")) return { stdout: "false|1|exited\n", stderr: "", exitCode: 0 };
+        if (args.includes("logs") && args.includes("ctr-sc-crash")) {
+          return {
+            stdout: "",
+            stderr: `${JSON.stringify({ service: "scout-egress-sidecar", event: "fatal", message: "Bridge socket at /run/scout-sidecar/bridge.sock rejected connection: EACCES" })}\n`,
+            exitCode: 0,
+          };
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+    });
+    await expect(ociCrash.create(linuxSpec)).rejects.toThrow(/exited before listening.*rejected connection: EACCES/);
+    expect(crashBridgeCleaned).toBe(1);
+    expect(crashCmds.some((c) => c.includes("rm") && c.includes("ctr-sc-crash"))).toBe(true);
+    expect(crashCmds.some((c) => c.includes("network") && c.includes("rm") && c.includes("net-crash-1"))).toBe(true);
+    expect(crashCmds.some((c) => c.includes("create") && c.some((a) => a.includes("role=harness")))).toBe(false);
+
+    // 4. Healthy sidecar with Docker `none` logging driver (empty `docker logs`) succeeds via `/health` probe.
+    const noLogCmds: string[][] = [];
+    const ociNoLogs = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      sidecarReadyTimeoutMs: 500,
+      sidecarReadyPollMs: 10,
+      egressSidecar: {
+        image: "ghcr.io/openscout/egress-sidecar@sha256:def456",
+        listenPort: 18080,
+        prepareAuthBridge: async () => ({
+          hostSocketPath: sockPath,
+          cleanup: async () => {},
+        }),
+      },
+      runCommand: async (_bin, args) => {
+        noLogCmds.push([...args]);
+        if (args.includes("network") && args.includes("create")) return { stdout: "net-nolog-1\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-nolog\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=harness"))) return { stdout: "ctr-h-nolog\n", stderr: "", exitCode: 0 };
+        if (args.includes("inspect") && args.includes("ctr-sc-nolog")) return { stdout: "true|0|running\n", stderr: "", exitCode: 0 };
+        if (args.includes("logs") && args.includes("ctr-sc-nolog")) return { stdout: "", stderr: "", exitCode: 0 };
+        if (args.includes("exec") && args.includes("ctr-sc-nolog")) {
+          expect(args).toContain("http://scout-egress:18080/health");
+          return { stdout: `${JSON.stringify({ ok: true, leaseId: "sbx-linux-uid" })}\n__SCOUT_HTTP_STATUS__:200`, stderr: "", exitCode: 0 };
+        }
+        return { stdout: "ok\n", stderr: "", exitCode: 0 };
+      },
+    });
+    const noLogHandle = await ociNoLogs.create(linuxSpec);
+    expect(noLogHandle.sidecarResourceId).toBe("ctr-sc-nolog");
+    expect(noLogCmds.some((c) => c.includes("exec") && c.includes("http://scout-egress:18080/health"))).toBe(true);
+    expect(noLogCmds.some((c) => c.includes("logs"))).toBe(false);
+
+    // 4b. Mismatched top-level `leaseId` in `/health` JSON MUST be rejected even with HTTP 200.
+    const mismatchCmds: string[][] = [];
+    let mismatchBridgeCleaned = 0;
+    let mismatchClock = 1_000;
+    const ociMismatch = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      sidecarReadyTimeoutMs: 200,
+      sidecarReadyPollMs: 50,
+      now: () => mismatchClock,
+      sleep: async (ms) => {
+        mismatchClock += ms;
+      },
+      egressSidecar: {
+        image: "ghcr.io/openscout/egress-sidecar@sha256:def456",
+        listenPort: 18080,
+        prepareAuthBridge: async () => ({
+          hostSocketPath: sockPath,
+          cleanup: async () => {
+            mismatchBridgeCleaned += 1;
+          },
+        }),
+      },
+      runCommand: async (_bin, args) => {
+        mismatchCmds.push([...args]);
+        if (args.includes("network") && args.includes("create")) return { stdout: "net-mis-1\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-mis\n", stderr: "", exitCode: 0 };
+        if (args.includes("inspect") && args.includes("ctr-sc-mis")) return { stdout: "true|0|running||null\n", stderr: "", exitCode: 0 };
+        if (args.includes("exec") && args.includes("ctr-sc-mis")) {
+          return {
+            stdout: `${JSON.stringify({ ok: true, leaseId: "lease-other", previous: "sbx-linux-uid" })}\n__SCOUT_HTTP_STATUS__:200`,
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+    });
+    await expect(ociMismatch.create(linuxSpec)).rejects.toThrow(/did not match expected leaseId/);
+    expect(mismatchBridgeCleaned).toBe(1);
+    expect(mismatchCmds.some((c) => c.includes("rm") && c.includes("ctr-sc-mis"))).toBe(true);
+
+    // 4c. Same valid JSON body with HTTP 202 Accepted MUST be rejected (strict HTTP 200 across curl/wget/bun/node).
+    let status202Clock = 1_000;
+    const ociStatus202 = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      sidecarReadyTimeoutMs: 200,
+      sidecarReadyPollMs: 50,
+      now: () => status202Clock,
+      sleep: async (ms) => {
+        status202Clock += ms;
+      },
+      egressSidecar: {
+        image: "ghcr.io/openscout/egress-sidecar@sha256:def456",
+        listenPort: 18080,
+        prepareAuthBridge: async () => ({
+          hostSocketPath: sockPath,
+          cleanup: async () => {},
+        }),
+      },
+      runCommand: async (_bin, args) => {
+        if (args.includes("network") && args.includes("create")) return { stdout: "net-202-1\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-202\n", stderr: "", exitCode: 0 };
+        if (args.includes("inspect") && args.includes("ctr-sc-202")) return { stdout: "true|0|running||null\n", stderr: "", exitCode: 0 };
+        if (args.includes("exec") && args.includes("ctr-sc-202")) {
+          return {
+            stdout: `${JSON.stringify({ ok: true, leaseId: "sbx-linux-uid" })}\n__SCOUT_HTTP_STATUS__:202`,
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+    });
+    await expect(ociStatus202.create(linuxSpec)).rejects.toThrow(/returned HTTP 202 \(expected 200\)/);
+
+    // 4d. `wget -S` response format (explicit `__SCOUT_HTTP_PROBE__:wget` suffix + anchored status line on stderr)
+    // succeeds on 200 and rejects 202 even when a subsequent header value mentions `HTTP/1.1 200`.
+    const ociWget200 = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      egressSidecar: {
+        image: "ghcr.io/openscout/egress-sidecar@sha256:def456",
+        listenPort: 18080,
+        prepareAuthBridge: async () => ({ hostSocketPath: sockPath, cleanup: async () => {} }),
+      },
+      runCommand: async (_bin, args) => {
+        if (args.includes("network") && args.includes("create")) return { stdout: "net-w200\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-w200\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=harness"))) return { stdout: "ctr-h-w200\n", stderr: "", exitCode: 0 };
+        if (args.includes("inspect") && args.includes("ctr-sc-w200")) return { stdout: "true|0|running||null\n", stderr: "", exitCode: 0 };
+        if (args.includes("exec") && args.includes("ctr-sc-w200")) {
+          return {
+            stdout: `${JSON.stringify({ ok: true, leaseId: "sbx-linux-uid" })}\n__SCOUT_HTTP_PROBE__:wget`,
+            stderr: "  HTTP/1.1 200 OK\n  Content-Type: application/json\n",
+            exitCode: 0,
+          };
+        }
+        return { stdout: "ok\n", stderr: "", exitCode: 0 };
+      },
+    });
+    expect((await ociWget200.create(linuxSpec)).sidecarResourceId).toBe("ctr-sc-w200");
+
+    let wget202Clock = 1_000;
+    const ociWget202Spoofed = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      sidecarReadyTimeoutMs: 200,
+      sidecarReadyPollMs: 50,
+      now: () => wget202Clock,
+      sleep: async (ms) => {
+        wget202Clock += ms;
+      },
+      egressSidecar: {
+        image: "ghcr.io/openscout/egress-sidecar@sha256:def456",
+        listenPort: 18080,
+        prepareAuthBridge: async () => ({ hostSocketPath: sockPath, cleanup: async () => {} }),
+      },
+      runCommand: async (_bin, args) => {
+        if (args.includes("network") && args.includes("create")) return { stdout: "net-w202\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-w202\n", stderr: "", exitCode: 0 };
+        if (args.includes("inspect") && args.includes("ctr-sc-w202")) return { stdout: "true|0|running||null\n", stderr: "", exitCode: 0 };
+        if (args.includes("exec") && args.includes("ctr-sc-w202")) {
+          return {
+            stdout: `${JSON.stringify({ ok: true, leaseId: "sbx-linux-uid" })}\n__SCOUT_HTTP_PROBE__:wget`,
+            stderr: "  HTTP/1.1 202 Accepted\n  X-Upstream-Note: HTTP/1.1 200 OK\n",
+            exitCode: 0,
+          };
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+    });
+    await expect(ociWget202Spoofed.create(linuxSpec)).rejects.toThrow(/returned HTTP 202 \(expected 200\)/);
+
+    // 5. Distroless non-Bun sidecar with custom 45s Docker HEALTHCHECK (`Interval: 45000000000` JSON ns,
+    // `StartPeriod: 0`, ignored `StartInterval: 1000000000`) and disabled logs waits past 35s until healthy at t=46s.
+    const distrolessCmds: string[][] = [];
+    let simClock = 10_000;
+    const ociDistroless = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      sidecarReadyTimeoutMs: 10_000,
+      sidecarReadyPollMs: 1_000,
+      now: () => simClock,
+      sleep: async (ms) => {
+        simClock += ms;
+      },
+      egressSidecar: {
+        image: "ghcr.io/example/distroless-proxy@sha256:cafe01",
+        listenPort: 18080,
+        prepareAuthBridge: async () => ({
+          hostSocketPath: sockPath,
+          cleanup: async () => {},
+        }),
+      },
+      runCommand: async (_bin, args) => {
+        distrolessCmds.push([...args]);
+        if (args.includes("network") && args.includes("create")) return { stdout: "net-distro-1\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-distro\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=harness"))) return { stdout: "ctr-h-distro\n", stderr: "", exitCode: 0 };
+        if (args.includes("inspect") && args.includes("ctr-sc-distro")) {
+          // 45s Interval in Go JSON nanoseconds; StartPeriod is 0 so StartInterval must be ignored.
+          const hcJson = JSON.stringify({ Interval: 45_000_000_000, StartPeriod: 0, StartInterval: 1_000_000_000 });
+          const elapsed = simClock - 10_000;
+          return {
+            stdout: elapsed >= 46_000 ? `true|0|running|healthy|${hcJson}\n` : `true|0|running|starting|${hcJson}\n`,
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        return { stdout: "ok\n", stderr: "", exitCode: 0 };
+      },
+    });
+    const distrolessHandle = await ociDistroless.create(linuxSpec);
+    expect(distrolessHandle.sidecarResourceId).toBe("ctr-sc-distro");
+    expect(simClock - 10_000).toBe(46_000);
+    expect(distrolessCmds.some((c) => c.includes("exec"))).toBe(false);
+    expect(distrolessCmds.some((c) => c.includes("logs"))).toBe(false);
+
+    // 6. Custom non-Bun image supplying `readyProbeCommand` with disabled logs succeeds using its configured probe.
+    const customProbeCmds: string[][] = [];
+    const ociCustomProbe = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      sidecarReadyTimeoutMs: 500,
+      sidecarReadyPollMs: 5,
+      egressSidecar: {
+        image: "ghcr.io/example/custom-proxy@sha256:cafe02",
+        listenPort: 18080,
+        readyProbeCommand: ["/usr/local/bin/proxy-health"],
+        prepareAuthBridge: async () => ({
+          hostSocketPath: sockPath,
+          cleanup: async () => {},
+        }),
+      },
+      runCommand: async (_bin, args) => {
+        customProbeCmds.push([...args]);
+        if (args.includes("network") && args.includes("create")) return { stdout: "net-custom-1\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-custom\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=harness"))) return { stdout: "ctr-h-custom\n", stderr: "", exitCode: 0 };
+        if (args.includes("inspect") && args.includes("ctr-sc-custom")) return { stdout: "true|0|running|\n", stderr: "", exitCode: 0 };
+        if (args.includes("exec") && args.includes("ctr-sc-custom")) {
+          expect(args).toContain("/usr/local/bin/proxy-health");
+          expect(args).toContain("OPENSCOUT_EGRESS_HEALTH_URL=http://scout-egress:18080/health");
+          expect(args).toContain("OPENSCOUT_SANDBOX_LEASE_ID=sbx-linux-uid");
+          expect(args).not.toContain("bun");
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        return { stdout: "ok\n", stderr: "", exitCode: 0 };
+      },
+    });
+    const customProbeHandle = await ociCustomProbe.create(linuxSpec);
+    expect(customProbeHandle.sidecarResourceId).toBe("ctr-sc-custom");
+    expect(customProbeCmds.some((c) => c.includes("logs"))).toBe(false);
   });
 });

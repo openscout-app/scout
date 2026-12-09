@@ -60,6 +60,13 @@ export type OciEgressSidecarConfig = {
   /** Listening port on the per-lease --internal network (default: 18080). */
   listenPort?: number;
   /**
+   * Optional custom readiness command executed via `docker exec` inside the
+   * sidecar container (for minimal/distroless non-Bun images without an OCI
+   * `HEALTHCHECK`). Receives `OPENSCOUT_EGRESS_HEALTH_URL` and
+   * `OPENSCOUT_SANDBOX_LEASE_ID` in its environment.
+   */
+  readyProbeCommand?: readonly string[];
+  /**
    * Optional host-side auth/talkback bridge preparer mounted ONLY into the
    * sidecar container. Required before `proxied` credentials or container-
    * reachable `talkback` are advertised as enforced.
@@ -82,6 +89,14 @@ export type OciSandboxProviderOptions = {
   hostArch?: string;
   /** Injectable command runner for tests. */
   runCommand?: OciCommandRunner;
+  /** Maximum time to wait for sidecar readiness after `start` (default: 10000ms). */
+  sidecarReadyTimeoutMs?: number;
+  /** Poll interval while waiting for sidecar readiness (default: 100ms). */
+  sidecarReadyPollMs?: number;
+  /** Optional clock override for deterministic readiness deadline tests. */
+  now?: () => number;
+  /** Optional sleep override for deterministic readiness deadline tests. */
+  sleep?: (ms: number) => Promise<void>;
 };
 
 const defaultRunCommand: OciCommandRunner = async (binary, args, options) => {
@@ -294,6 +309,7 @@ type NormalizedOciEgressSidecarConfig = {
   image: string;
   outboundNetwork: string;
   listenPort: number;
+  readyProbeCommand?: string[];
   prepareAuthBridge?: OciEgressSidecarConfig["prepareAuthBridge"];
 };
 
@@ -325,10 +341,23 @@ function validateOciEgressSidecarConfig(raw: OciEgressSidecarConfig): Normalized
   if (!Number.isInteger(listenPort) || listenPort < 1 || listenPort > 65535) {
     throw new Error(`Invalid OCI egress sidecar listenPort: ${String(raw.listenPort)}`);
   }
+  let readyProbeCommand: string[] | undefined;
+  if (raw.readyProbeCommand !== undefined) {
+    if (
+      !Array.isArray(raw.readyProbeCommand)
+      || raw.readyProbeCommand.length === 0
+      || !raw.readyProbeCommand.every((arg) => typeof arg === "string" && arg.length > 0 && !arg.includes("\0"))
+      || raw.readyProbeCommand[0]!.startsWith("-")
+    ) {
+      throw new Error("Invalid OCI egress sidecar readyProbeCommand: expected non-empty string array.");
+    }
+    readyProbeCommand = [...raw.readyProbeCommand];
+  }
   return {
     image,
     outboundNetwork,
     listenPort,
+    ...(readyProbeCommand ? { readyProbeCommand } : {}),
     ...(raw.prepareAuthBridge ? { prepareAuthBridge: raw.prepareAuthBridge } : {}),
   };
 }
@@ -388,6 +417,10 @@ export class OciSandboxProvider implements SandboxProvider {
   private readonly hostPlatform: NodeJS.Platform;
   private readonly hostArch: string;
   private readonly run: OciCommandRunner;
+  private readonly sidecarReadyTimeoutMs: number;
+  private readonly sidecarReadyPollMs: number;
+  private readonly now: () => number;
+  private readonly sleep: (ms: number) => Promise<void>;
   private readonly authBridgeCleanups = new Map<string, () => Promise<void>>();
 
   constructor(options: OciSandboxProviderOptions = {}) {
@@ -398,11 +431,295 @@ export class OciSandboxProvider implements SandboxProvider {
     this.hostPlatform = options.hostPlatform ?? process.platform;
     this.hostArch = options.hostArch ?? process.arch;
     this.run = options.runCommand ?? defaultRunCommand;
+    this.sidecarReadyTimeoutMs = options.sidecarReadyTimeoutMs ?? 10_000;
+    this.sidecarReadyPollMs = options.sidecarReadyPollMs ?? 100;
+    this.now = options.now ?? (() => Date.now());
+    this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   }
 
   private withContext(args: string[], context?: string): string[] {
     const effective = context ?? this.defaultContext;
     return effective ? ["--context", effective, ...args] : args;
+  }
+
+  /**
+   * Determine the container `--user` UID:GID for a host-owned `0600` bridge
+   * socket on Linux engines:
+   * - Rootless Docker maps the host user UID to container UID 0 (`0:0`), while
+   *   `--cap-drop ALL` and `no-new-privileges:true` keep the container unprivileged.
+   * - Standard rootful Linux Docker preserves host UIDs directly (`uid:gid`).
+   * - Rootful `userns-remap` remaps UIDs in a daemon-specific subuid range, so
+   *   we fail closed rather than mis-mapping the `0600` bridge socket.
+   */
+  private async resolveLinuxBridgeSocketUser(context: string): Promise<string> {
+    const infoRes = await this.run(
+      this.binary,
+      this.withContext(["info", "--format", "{{json .SecurityOptions}}"], context),
+      { timeoutMs: 5_000 },
+    );
+    if (infoRes.exitCode !== 0) {
+      throw new Error(
+        `Failed to inspect Linux OCI security options for bridge socket UID mapping: ${infoRes.stderr.trim() || `exit ${infoRes.exitCode}`}`,
+      );
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(infoRes.stdout.trim() || "[]");
+    } catch (error) {
+      throw new Error(
+        `Malformed OCI SecurityOptions JSON while resolving bridge socket UID mapping: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    if (parsed !== null && !Array.isArray(parsed)) {
+      throw new Error("Unexpected non-array OCI SecurityOptions response.");
+    }
+    const entries = Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === "string").map((item) => item.toLowerCase())
+      : [];
+    const isRootless = entries.some((item) => item.includes("name=rootless") || item === "rootless");
+    if (isRootless) {
+      return "0:0";
+    }
+    const hasUsernsRemap = entries.some((item) => item.includes("name=userns") || item === "userns");
+    if (hasUsernsRemap) {
+      throw new Error(
+        "Linux OCI engine uses userns-remap; host 0600 sidecar bridge socket UID mapping is unsupported.",
+      );
+    }
+    if (typeof process.getuid !== "function" || typeof process.getgid !== "function") {
+      throw new Error("Unable to determine host UID/GID for Linux sidecar bridge socket.");
+    }
+    return `${process.getuid()}:${process.getgid()}`;
+  }
+
+  /**
+   * Wait for the detached egress sidecar container to become ready on its
+   * lease-facing alias (`http://scout-egress:<port>/health`), detecting early
+   * exit immediately via `inspect` and reading `logs` strictly as best-effort
+   * diagnostics (so readiness succeeds even with Docker's `none` log driver).
+   *
+   * Readiness signals supported (in order):
+   * 1. Native OCI `HEALTHCHECK` status (`healthy` / `unhealthy`) for distroless images.
+   * 2. Explicit `egressSidecar.readyProbeCommand` if configured.
+   * 3. Portable `sh` probe supporting `bun`, `node`, `curl`, or `wget`.
+   */
+  private async waitForSidecarReady(
+    sidecarResourceId: string,
+    leaseId: string,
+    listenPort: number,
+    context: string,
+  ): Promise<void> {
+    const startedAt = this.now();
+    let deadline = startedAt + this.sidecarReadyTimeoutMs;
+    const healthUrl = `http://${EGRESS_SIDECAR_ALIAS}:${listenPort}/health`;
+    // Default Docker HEALTHCHECK interval is 30s when unspecified (Interval == 0).
+    const DEFAULT_DOCKER_HEALTH_INTERVAL_MS = 30_000;
+    const MAX_NATIVE_HEALTH_DEADLINE_MS = 60_000;
+
+    // Fetch raw `/health` response body + HTTP status using whichever runtime or
+    // HTTP client is available; exact HTTP 200 and strict top-level JSON
+    // validation run on the host below (zero temp files, read-only safe).
+    const STATUS_MARKER = "__SCOUT_HTTP_STATUS__:";
+    const WGET_MARKER = "\n__SCOUT_HTTP_PROBE__:wget";
+    const portableHealthProbe = [
+      'url="$1"',
+      "if command -v bun >/dev/null 2>&1; then",
+      `  exec bun -e 'const r = await fetch(process.argv[1], { signal: AbortSignal.timeout(2000) }); process.stdout.write((await r.text()) + "\\n${STATUS_MARKER}" + r.status);' "$url"`,
+      "elif command -v node >/dev/null 2>&1; then",
+      `  exec node -e 'fetch(process.argv[1], { signal: AbortSignal.timeout(2000) }).then(async (r) => { process.stdout.write((await r.text()) + "\\n${STATUS_MARKER}" + r.status); }).catch(() => process.exit(1));' "$url"`,
+      "elif command -v curl >/dev/null 2>&1; then",
+      `  exec curl -sS --max-time 2 -w '\\n${STATUS_MARKER}%{http_code}' "$url"`,
+      "elif command -v wget >/dev/null 2>&1; then",
+      '  wget -S -T 2 -O - "$url" || exit 1',
+      "  printf '\\n__SCOUT_HTTP_PROBE__:wget'",
+      "else",
+      "  exit 127",
+      "fi",
+    ].join("\n");
+
+    const parseHealthProbeResponse = (stdout: string, stderr: string): { ok: boolean; reason?: string } => {
+      let status: number | undefined;
+      let bodyText: string;
+      if (stdout.endsWith(WGET_MARKER)) {
+        bodyText = stdout.slice(0, -WGET_MARKER.length);
+        // Match only line-anchored HTTP status lines from `wget -S` stderr so
+        // ordinary response header values mentioning `HTTP/1.1 200` cannot spoof status.
+        for (const line of stderr.split(/\r?\n/)) {
+          const match = /^\s*HTTP\/\d(?:\.\d)?\s+(\d{3})(?:\s+.*)?$/i.exec(line);
+          if (match) {
+            status = Number.parseInt(match[1]!, 10);
+          }
+        }
+      } else {
+        const markerMatch = /\n__SCOUT_HTTP_STATUS__:(\d{3})$/.exec(stdout);
+        if (!markerMatch) {
+          return { ok: false, reason: "sidecar /health probe output missing status marker" };
+        }
+        status = Number.parseInt(markerMatch[1]!, 10);
+        bodyText = stdout.slice(0, markerMatch.index);
+      }
+      if (status !== 200) {
+        return {
+          ok: false,
+          reason: `sidecar /health returned HTTP ${status ?? "unknown"} (expected 200)`,
+        };
+      }
+      try {
+        const parsed = JSON.parse(bodyText.trim()) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return { ok: false, reason: "sidecar /health body was not a JSON object" };
+        }
+        const rec = parsed as Record<string, unknown>;
+        if (rec.ok === true && rec.leaseId === leaseId) {
+          return { ok: true };
+        }
+        return { ok: false, reason: "sidecar /health response did not match expected leaseId and ok=true" };
+      } catch {
+        return { ok: false, reason: "sidecar /health body was malformed JSON" };
+      }
+    };
+
+    const parseHealthcheckScheduleMs = (healthcheckJson: string): number => {
+      try {
+        const parsed = JSON.parse(healthcheckJson.trim() || "null") as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return DEFAULT_DOCKER_HEALTH_INTERVAL_MS;
+        }
+        const rec = parsed as Record<string, unknown>;
+        const toMs = (ns: unknown): number | undefined =>
+          typeof ns === "number" && Number.isFinite(ns) && ns > 0 ? Math.ceil(ns / 1_000_000) : undefined;
+        const intervalMs = toMs(rec.Interval) ?? DEFAULT_DOCKER_HEALTH_INTERVAL_MS;
+        const startPeriodMs = toMs(rec.StartPeriod) ?? 0;
+        const startIntervalMs = startPeriodMs > 0 ? toMs(rec.StartInterval) : undefined;
+        return startIntervalMs ?? intervalMs;
+      } catch {
+        return DEFAULT_DOCKER_HEALTH_INTERVAL_MS;
+      }
+    };
+
+    const readBestEffortDiagnostic = async (): Promise<string> => {
+      const logsRes = await this.run(
+        this.binary,
+        this.withContext(["logs", "--tail", "20", sidecarResourceId], context),
+        { timeoutMs: 3_000 },
+      ).catch(() => ({ stdout: "", stderr: "", exitCode: 1 }));
+      const combined = `${logsRes.stdout}\n${logsRes.stderr}`;
+      const lines = combined
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        const line = lines[i]!;
+        if (line.startsWith("{") && line.endsWith("}")) {
+          try {
+            const parsed = JSON.parse(line) as Record<string, unknown>;
+            if (typeof parsed.message === "string" && parsed.message.trim()) {
+              return parsed.message.trim();
+            }
+          } catch {
+            // Fall through to raw text.
+          }
+        }
+      }
+      return lines.slice(-3).join(" | ") || "no sidecar diagnostic output";
+    };
+
+    const customProbe = this.egressSidecar?.readyProbeCommand;
+    let lastProbeError = "sidecar /health did not respond before deadline";
+    while (true) {
+      const inspectRes = await this.run(
+        this.binary,
+        this.withContext(
+          [
+            "inspect",
+            "--format",
+            "{{.State.Running}}|{{.State.ExitCode}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{json .Config.Healthcheck}}",
+            sidecarResourceId,
+          ],
+          context,
+        ),
+        { timeoutMs: 5_000 },
+      );
+      if (inspectRes.exitCode !== 0) {
+        throw new Error(
+          `Failed to inspect OCI egress sidecar ${sidecarResourceId} readiness: ${inspectRes.stderr.trim() || `exit ${inspectRes.exitCode}`}`,
+        );
+      }
+
+      const rawParts = inspectRes.stdout.trim().split("|");
+      const [runningRaw, exitCodeRaw, statusRaw, healthRaw] = rawParts;
+      const healthcheckJson = rawParts.slice(4).join("|");
+      const running = runningRaw?.trim().toLowerCase() === "true";
+      const status = statusRaw?.trim().toLowerCase() ?? "";
+      const healthStatus = healthRaw?.trim().toLowerCase() ?? "";
+
+      if (!running || status === "exited" || status === "dead") {
+        const diag = await readBestEffortDiagnostic();
+        throw new Error(
+          `OCI egress sidecar ${sidecarResourceId} exited before listening (status=${status || "stopped"}, exitCode=${exitCodeRaw?.trim() || "unknown"}): ${diag}`,
+        );
+      }
+
+      if (healthStatus === "healthy") {
+        return;
+      }
+      if (healthStatus === "unhealthy") {
+        const diag = await readBestEffortDiagnostic();
+        throw new Error(`OCI egress sidecar ${sidecarResourceId} reported unhealthy: ${diag}`);
+      }
+
+      // When an OCI image defines a HEALTHCHECK that is still `starting` and no
+      // custom probe is specified, wait for the image's own check schedule (using
+      // JSON numeric nanosecond durations; defaults to 30s when Interval is 0)
+      // rather than timing out at 10s.
+      if (healthStatus === "starting" && !customProbe) {
+        const firstCheckMs = parseHealthcheckScheduleMs(healthcheckJson);
+        const nativeBudgetMs = Math.min(
+          MAX_NATIVE_HEALTH_DEADLINE_MS,
+          Math.max(this.sidecarReadyTimeoutMs, firstCheckMs + 5_000),
+        );
+        deadline = Math.max(deadline, startedAt + nativeBudgetMs);
+        lastProbeError = "OCI image HEALTHCHECK still starting";
+      } else {
+        const probeArgs = customProbe
+          ? [
+              "exec",
+              "--env",
+              `OPENSCOUT_EGRESS_HEALTH_URL=${healthUrl}`,
+              "--env",
+              `OPENSCOUT_SANDBOX_LEASE_ID=${leaseId}`,
+              sidecarResourceId,
+              ...customProbe,
+            ]
+          : ["exec", sidecarResourceId, "sh", "-c", portableHealthProbe, "--", healthUrl];
+        const probeRes = await this.run(
+          this.binary,
+          this.withContext(probeArgs, context),
+          { timeoutMs: Math.min(3_000, Math.max(500, deadline - this.now())) },
+        );
+        if (probeRes.exitCode === 0) {
+          if (customProbe) {
+            return;
+          }
+          const check = parseHealthProbeResponse(probeRes.stdout, probeRes.stderr);
+          if (check.ok) {
+            return;
+          }
+          lastProbeError = check.reason ?? "sidecar /health validation failed";
+        } else if (probeRes.stderr.trim()) {
+          lastProbeError = probeRes.stderr.trim();
+        }
+      }
+
+      const remaining = deadline - this.now();
+      if (remaining <= 0) {
+        const diag = await readBestEffortDiagnostic();
+        throw new Error(
+          `OCI egress sidecar ${sidecarResourceId} failed health probe at ${healthUrl} within ${deadline - startedAt}ms (${lastProbeError}; logs: ${diag})`,
+        );
+      }
+      await this.sleep(Math.min(this.sidecarReadyPollMs, remaining));
+    }
   }
 
   async health(context?: string): Promise<SandboxProviderHealth> {
@@ -734,6 +1051,10 @@ export class OciSandboxProvider implements SandboxProvider {
           `OPENSCOUT_EGRESS_ALLOW=${(spec.config.egress ?? []).join(",")}`,
         ];
         if (validatedBridgeSocket) {
+          if (this.hostPlatform === "linux") {
+            const bridgeUser = await this.resolveLinuxBridgeSocketUser(context);
+            sidecarCreateArgs.push("--user", bridgeUser);
+          }
           sidecarCreateArgs.push(
             "--mount",
             `type=bind,source=${validatedBridgeSocket},target=/run/scout-sidecar/bridge.sock`,
@@ -742,6 +1063,11 @@ export class OciSandboxProvider implements SandboxProvider {
             "--env",
             `OPENSCOUT_PROXIED_ROUTE_IDS=${proxiedRoutes.map((r) => r.id).join(",")}`,
           );
+        } else {
+          // Standalone allowlist-only sidecar attaches to both the per-lease internal
+          // network and the outbound network, so pin ingress strictly to the lease
+          // network alias IP rather than listening on the shared outbound bridge.
+          sidecarCreateArgs.push("--env", `OPENSCOUT_EGRESS_BIND_ALIAS=${EGRESS_SIDECAR_ALIAS}`);
         }
         sidecarCreateArgs.push(this.egressSidecar.image);
         const sidecarCreateRes = await this.run(this.binary, this.withContext(sidecarCreateArgs, context));
@@ -752,14 +1078,18 @@ export class OciSandboxProvider implements SandboxProvider {
         }
         sidecarResourceId = sidecarCreateRes.stdout.trim();
 
-        const connectRes = await this.run(
-          this.binary,
-          this.withContext(["network", "connect", this.egressSidecar.outboundNetwork, sidecarResourceId], context),
-        );
-        if (connectRes.exitCode !== 0) {
-          throw new Error(
-            `Failed to connect OCI egress sidecar ${sidecarResourceId} to ${this.egressSidecar.outboundNetwork}: ${connectRes.stderr.trim()}`,
+        // In host-bridge mode the Unix socket is the sidecar's sole upstream; NEVER
+        // attach the credential-bearing sidecar to the shared outbound network.
+        if (!validatedBridgeSocket) {
+          const connectRes = await this.run(
+            this.binary,
+            this.withContext(["network", "connect", this.egressSidecar.outboundNetwork, sidecarResourceId], context),
           );
+          if (connectRes.exitCode !== 0) {
+            throw new Error(
+              `Failed to connect OCI egress sidecar ${sidecarResourceId} to ${this.egressSidecar.outboundNetwork}: ${connectRes.stderr.trim()}`,
+            );
+          }
         }
 
         const sidecarStartRes = await this.run(this.binary, this.withContext(["start", sidecarResourceId], context));
@@ -768,6 +1098,8 @@ export class OciSandboxProvider implements SandboxProvider {
             `Failed to start OCI egress sidecar ${sidecarResourceId}: ${sidecarStartRes.stderr.trim()}`,
           );
         }
+
+        await this.waitForSidecarReady(sidecarResourceId, spec.leaseId, this.egressSidecar.listenPort, context);
 
         egressProxyUrl = `http://${EGRESS_SIDECAR_ALIAS}:${this.egressSidecar.listenPort}`;
         sidecarEnv = {
