@@ -35,7 +35,7 @@ import { resolveLocalMcpProfile, type LocalMcpProfile } from "./local-tool-profi
 import { createSharedScoutTools, type ScoutSessionContext, type SharedToolRequest } from "./shared-tools.ts";
 
 /** Keys that name one session. The shared process's own values never leak into a connection. */
-const SESSION_KEYS = /^(CLAUDE_|CLAUDECODE$|CODEX_|GROK_|KIMI_|OPENCODE($|_)|PI_|FLUE_|DEVIN_|HERMES_|CURSOR_AGENT$|ANTIGRAVITY_|OPENSCOUT_AGENT$|OPENSCOUT_MANAGED_AGENT$|OPENSCOUT_HARNESS$|OPENSCOUT_SESSION_ID$|OPENSCOUT_REPLY_CONTEXT|OPENSCOUT_MCP_ENABLE_NOTIFICATIONS$|TMUX|TERM_PROGRAM|GHOSTTY_|HERDR_|REX_|PWD$)/;
+const SESSION_KEYS = /^(AI_AGENT$|AGENT$|CLAUDE_|CLAUDECODE$|CODEX_|GROK_|KIMI_|OPENCODE($|_)|PI_|FLUE_|DEVIN_|HERMES_|CURSOR_AGENT$|ANTIGRAVITY_|OPENSCOUT_AGENT$|OPENSCOUT_MANAGED_AGENT$|OPENSCOUT_HARNESS$|OPENSCOUT_SESSION_ID$|OPENSCOUT_REPLY_CONTEXT|OPENSCOUT_MCP_ENABLE_NOTIFICATIONS$|TMUX|TERM_PROGRAM|GHOSTTY_|HERDR_|REX_|PWD$)/;
 
 /**
  * Keys that choose the runtime. A shared server serves one runtime: its own

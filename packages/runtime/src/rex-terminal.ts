@@ -4,8 +4,13 @@ import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 
+import {
+  detectCodingAgentFromRexStatus,
+  type CodingAgentHostMatch,
+} from "./coding-agent-host.js";
 import { OPENSCOUT_USER_SPAWN_STRIPPED_ENV_KEYS, userSpawnPaneAssignments } from "./instance.js";
 import type { LiveTerminalSession } from "./live-terminal-session.js";
+import type { RuntimeEnv } from "./portable-types.js";
 import { execSystemFile, ProbeCommandError } from "./system-probes/exec.js";
 import { INHERITED_CLAUDE_SESSION_ENV_KEYS } from "./terminal-environment.js";
 import { resolveExecutableFromSearch } from "./tool-resolution.js";
@@ -134,8 +139,38 @@ export async function readRexStatus(input: RexStatusInput) {
   ]);
   const { records } = JSON.parse(reports);
   if (!Array.isArray(records)) throw new Error("Rex returned an unreadable program status.");
-  return { ...block, foreground: process.foreground ?? null, lastExit: process.last_exit,
+  return { ...block, foreground: process.foreground ?? null, child: process.child ?? null,
+    ancestors: process.ancestors ?? [], lastExit: process.last_exit,
     programStatus: records, observedAt: Date.now() };
+}
+
+/**
+ * Best-effort harness detection for a shell running inside a Rex pane.
+ * Reads OSC 7501 `program_status` (`app=<harness>`) and block process info
+ * when `REX_BLOCK` is present; returns null outside Rex or on any error.
+ */
+export async function detectRexBlockHarness(
+  env: RuntimeEnv = process.env,
+): Promise<CodingAgentHostMatch | null> {
+  const blockId = env.REX_BLOCK?.trim();
+  if (!blockId || !isId(blockId, "block")) return null;
+  try {
+    const rawSession = env.REX_SESSION?.trim();
+    const sessionId = rawSession && isId(rawSession, "session")
+      ? rawSession
+      : (await resolveRexBlockSurface(blockId))?.sessionId;
+    if (!sessionId) return null;
+    const status = await readRexStatus({ sessionId, blockId });
+    if (!("programStatus" in status) || status.lastExit) return null;
+    return detectCodingAgentFromRexStatus({
+      programStatus: status.programStatus,
+      foreground: status.foreground,
+      child: status.child,
+      ancestors: status.ancestors,
+    });
+  } catch {
+    return null;
+  }
 }
 
 export async function startRexAgent<T>(

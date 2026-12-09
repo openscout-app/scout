@@ -5,6 +5,7 @@ import {
   type DiagnosticReporter,
   findNearestProjectRoot,
 } from "@openscout/runtime/setup";
+import { detectRexBlockHarness } from "@openscout/runtime";
 import { readFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename } from "node:path";
@@ -85,13 +86,17 @@ export async function sendFeedback(context: ScoutCommandContext, input: {
   });
 }
 
-/** Environment-only: feedback must never wait on the broker to say who sent it. */
+/** Environment-only (plus fast Rex pane status when inside Rex): feedback must never wait on the broker. */
 async function cliReporter(context: ScoutCommandContext): Promise<DiagnosticReporter> {
   const cwd = process.cwd();
   const root = await findNearestProjectRoot(cwd).catch(() => null);
+  let harness = reporterHarness(context.env);
+  if ((!harness || harness === "scout") && context.env.REX_BLOCK?.trim()) {
+    harness = (await detectRexBlockHarness(context.env))?.harness ?? harness;
+  }
   return {
     agentName: context.env.OPENSCOUT_AGENT?.trim() || undefined,
-    harness: reporterHarness(context.env),
+    harness,
     project: basename(root ?? cwd),
     host: hostname(),
   };

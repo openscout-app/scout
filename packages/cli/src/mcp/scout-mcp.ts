@@ -91,9 +91,11 @@ import {
   type DiagnosticReceipt,
 } from "@openscout/runtime/setup";
 import {
+  CODING_AGENT_DETECTION_HINTS,
   createScoutComputerClient,
   createScoutWindowManager,
   detectCodingAgentHost,
+  detectRexBlockHarness,
 } from "@openscout/runtime";
 import { resolveHost, resolveOperatorName, resolveWebPort } from "@openscout/runtime/config";
 import { hostname } from "node:os";
@@ -1063,6 +1065,14 @@ const whoAmISchema = z.object({
   currentDirectory: z.string(),
   brokerUrl: z.string(),
   defaultSenderId: z.string(),
+  harness: z.string().optional(),
+  harnessSignal: z.string().optional(),
+  harnessHints: z.array(z.object({
+    standard: z.enum(["env", "osc7501", "osc7577", "scout"]),
+    signal: z.string(),
+    example: z.string(),
+    detail: z.string(),
+  })).optional(),
   crew: crewWhoAmISummarySchema.optional(),
 });
 
@@ -4418,10 +4428,18 @@ export function createScoutMcpServer(options: {
         currentDirectory: resolvedCurrentDirectory,
         env,
       });
+      const { OPENSCOUT_AGENT: _agent, OPENSCOUT_MANAGED_AGENT: _managed, ...harnessEnv } = env;
+      let detectedHost = detectCodingAgentHost(harnessEnv) ?? detectCodingAgentHost(env);
+      if ((!detectedHost || detectedHost.harness === "scout") && env.REX_BLOCK?.trim()) {
+        const rexHost = await detectRexBlockHarness(env);
+        if (rexHost) detectedHost = rexHost;
+      }
       const structuredContent = {
         currentDirectory: resolvedCurrentDirectory,
         brokerUrl: deps.resolveBrokerUrl(),
         defaultSenderId,
+        ...(detectedHost ? { harness: detectedHost.harness, harnessSignal: detectedHost.signal } : {}),
+        ...(!detectedHost || detectedHost.harness === "scout" ? { harnessHints: [...CODING_AGENT_DETECTION_HINTS] } : {}),
         ...(crewSummary ? { crew: crewSummary } : {}),
       };
       return {
@@ -4518,6 +4536,10 @@ export function createScoutMcpServer(options: {
       const agentId = await resolveMcpSenderId(deps, senderId, resolvedCurrentDirectory, env)
         .catch(() => env.OPENSCOUT_AGENT?.trim() || undefined);
       const projectRoot = await findNearestProjectRoot(resolvedCurrentDirectory).catch(() => null);
+      let harness = reporterHarness(env);
+      if ((!harness || harness === "scout") && env.REX_BLOCK?.trim()) {
+        harness = (await detectRexBlockHarness(env))?.harness ?? harness;
+      }
       const receipt = await deps.submitFeedback({
         message: note,
         diagnostics: diagnostics ?? false,
@@ -4526,7 +4548,7 @@ export function createScoutMcpServer(options: {
         client: "mcp",
         reporter: {
           agentId,
-          harness: reporterHarness(env),
+          harness,
           project: basename(projectRoot ?? resolvedCurrentDirectory),
           host: hostname(),
         },

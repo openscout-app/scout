@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { SCOUT_LAUNCHABLE_HARNESSES, SCOUT_RUNTIME_HARNESS_ALIASES } from "@openscout/protocol";
 
 import {
+  CODING_AGENT_DETECTION_HINTS,
+  detectCodingAgentFromRexStatus,
   detectCodingAgentHost,
   isCodingAgentHost,
   normalizeCodingAgentHarness,
@@ -244,6 +246,59 @@ describe("detectCodingAgentHost", () => {
     expect(detectCodingAgentHost({ OPENSCOUT_HARNESS: "unknown" } as NodeJS.ProcessEnv)).toBeNull();
   });
 
+  test("detects open-standard AI_AGENT and AGENT markers including versioned slugs", () => {
+    expect(detectCodingAgentHost({ AI_AGENT: "grok" } as NodeJS.ProcessEnv)).toEqual({
+      harness: "grok",
+      signal: "AI_AGENT",
+    });
+    expect(detectCodingAgentHost({ AI_AGENT: "claude-code_2.1_agent" } as NodeJS.ProcessEnv)).toEqual({
+      harness: "claude",
+      signal: "AI_AGENT",
+    });
+    expect(detectCodingAgentHost({ AGENT: "opencode" } as NodeJS.ProcessEnv)).toEqual({
+      harness: "opencode",
+      signal: "AGENT",
+    });
+    expect(detectCodingAgentHost({ AGENT: "grok-cli" } as NodeJS.ProcessEnv)).toEqual({
+      harness: "grok",
+      signal: "AGENT",
+    });
+    expect(detectCodingAgentHost({ AI_AGENT: "unknown-tool" } as NodeJS.ProcessEnv)).toBeNull();
+  });
+
+  test("detects harnesses from Rex OSC 7501 program_status and block processes", () => {
+    expect(detectCodingAgentFromRexStatus({
+      programStatus: [{ state: "working", app: "grok" }],
+      foreground: { pid: 42, name: "zsh", invoked_path: "/bin/zsh" },
+    })).toEqual({
+      harness: "grok",
+      signal: "REX_OSC7501_APP",
+    });
+    expect(detectCodingAgentFromRexStatus({
+      programStatus: [{ state: "working", app: "claude-code" }],
+      foreground: { pid: 42, name: "node" },
+    })).toEqual({
+      harness: "claude",
+      signal: "REX_OSC7501_APP",
+    });
+    expect(detectCodingAgentFromRexStatus({
+      programStatus: [{ state: "blocked", kind: "permission" }],
+      foreground: { pid: 42, name: "version", invoked_path: "/usr/local/bin/grok" },
+    })).toEqual({
+      harness: "grok",
+      signal: "REX_PROCESS",
+    });
+    expect(detectCodingAgentFromRexStatus({
+      programStatus: [{ state: "working", app: "terraform" }],
+      foreground: { pid: 42, name: "terraform" },
+    })).toBeNull();
+  });
+
+  test("exposes actionable open-standard detection hints for harnesses", () => {
+    const standards = CODING_AGENT_DETECTION_HINTS.map((hint) => hint.standard);
+    expect(standards).toEqual(["env", "osc7501", "osc7577", "scout"]);
+  });
+
   test("covers every launchable Scout harness and alias", () => {
     const herdrBase = {
       HERDR_ENV: "1",
@@ -253,6 +308,14 @@ describe("detectCodingAgentHost", () => {
     for (const harness of [...SCOUT_LAUNCHABLE_HARNESSES, ...Object.keys(SCOUT_RUNTIME_HARNESS_ALIASES)]) {
       const normalized = normalizeCodingAgentHarness(harness);
       expect(normalized).not.toBeNull();
+      expect(detectCodingAgentHost({ AI_AGENT: harness } as NodeJS.ProcessEnv)).toEqual({
+        harness: normalized!,
+        signal: "AI_AGENT",
+      });
+      expect(detectCodingAgentHost({ AGENT: harness } as NodeJS.ProcessEnv)).toEqual({
+        harness: normalized!,
+        signal: "AGENT",
+      });
       expect(detectCodingAgentHost({ OPENSCOUT_HARNESS: harness } as NodeJS.ProcessEnv)).toEqual({
         harness: normalized!,
         signal: "OPENSCOUT_HARNESS",
@@ -260,6 +323,12 @@ describe("detectCodingAgentHost", () => {
       expect(detectCodingAgentHost({ ...herdrBase, HERDR_AGENT: harness } as NodeJS.ProcessEnv)).toEqual({
         harness: normalized!,
         signal: "HERDR_AGENT_NAME",
+      });
+      expect(detectCodingAgentFromRexStatus({
+        programStatus: [{ state: "working", app: harness }],
+      })).toEqual({
+        harness: normalized!,
+        signal: "REX_OSC7501_APP",
       });
     }
   });
