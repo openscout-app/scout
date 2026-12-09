@@ -8,7 +8,7 @@ description: Route Scout asks into isolated containers or Linux microVMs, keep s
 Scout is not a sandbox. Scout routes work to sandbox providers you run on your
 hosts, states what each provider enforces versus declares, brings changes back
 through Git bundles, and issues short-lived per-agent workload assertions so
-upstream secrets stay outside the sandbox.
+upstream secrets can stay outside the sandbox when using proxied credentials.
 
 ## Sandbox providers
 
@@ -135,10 +135,12 @@ scout wag mint --sub "$WORKLOAD_ID" --aud https://mcp.example.com --scope tools:
 ```
 
 To enable the hosted issuer, set `wag.hostedIssuer` to
-`https://id.openscout.app/m/<meshPublicId>` in `~/.openscout/config.json` (and
-remove that field to return to local-only mode). Store the hosted delegation
-token in an environment variable (`OPENSCOUT_WAG_DELEGATION_TOKEN` by default).
-Scout refuses inline secrets in `~/.openscout/config.json`.
+`https://id.openscout.app/m/<meshPublicId>` in `~/.openscout/config.json` (or
+set `OPENSCOUT_WAG_HOSTED_ISSUER`). To return to local-only mode, remove
+`wag.hostedIssuer` and unset `OPENSCOUT_WAG_HOSTED_ISSUER` if set. Store the
+hosted delegation token in an environment variable
+(`OPENSCOUT_WAG_DELEGATION_TOKEN` by default). Scout refuses inline secrets in
+`~/.openscout/config.json`.
 
 ## Sandbox CLI commands
 
