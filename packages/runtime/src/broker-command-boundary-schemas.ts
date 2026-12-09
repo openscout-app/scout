@@ -7,6 +7,7 @@ import {
   SCOUT_TASK_CALLBACK_MAX_CODE_LENGTH,
   SHOW_ID_PATTERN,
   SHOW_ITEM_ID_PATTERN,
+  validateSandboxProfileName,
   validateScoutRuntimeTuple,
   validateInvocationExecutionPreference,
   type DecisionCardSubmission,
@@ -140,12 +141,34 @@ const invocationSessionLineageSchema = z.object({
   metadata: metadataMapSchema.optional(),
 }).passthrough();
 
+const sandboxRequirementSchema = z.object({
+  boundary: z.array(z.enum(["none", "process", "container", "vm", "remote_vm"])).optional(),
+  sharedKernelWithHost: z.literal(false).optional(),
+  filesystem: z.enum(["host_shared", "readonly_bind", "copy_in"]).optional(),
+  network: z.enum(["open", "egress_allowlist", "none"]).optional(),
+  hostLoopbackReachable: z.literal(false).optional(),
+  lanReachable: z.literal(false).optional(),
+  tailnetReachable: z.literal(false).optional(),
+  credentials: z.array(z.enum(["host_ambient", "proxied", "sandbox_signin", "injected_bearer", "none"])).optional(),
+  gui: z.enum(["none", "virtual_display", "macos_desktop"]).optional(),
+  ports: z.boolean().optional(),
+}).strict();
+
+const sandboxRequestSchema = z.object({
+  profile: z.string().refine(
+    (value) => value === "none" || validateSandboxProfileName(value),
+    { message: "Invalid sandbox profile name" },
+  ).optional(),
+  require: sandboxRequirementSchema.optional(),
+}).strict();
+
 const invocationExecutionPreferenceSchema = (runtimeCatalog?: ScoutOwnedRuntimeCatalog) => z.object({
   harness: z.enum(AGENT_HARNESSES).optional(),
   model: optionalNonEmptyString,
   reasoningEffort: z.enum(SCOUT_REASONING_EFFORTS).optional(),
   permissionProfile: z.enum(SCOUT_PERMISSION_PROFILES).optional(),
-  placement: z.enum(["background", "foreground", "attached"]).optional(),
+  placement: z.enum(["background", "foreground", "attached", "sandboxed"]).optional(),
+  sandbox: sandboxRequestSchema.optional(),
   session: z.enum(INVOCATION_SESSION_POLICIES).optional(),
   targetSessionId: optionalNonEmptyString,
   forkFromStateId: optionalNonEmptyString,
@@ -156,11 +179,21 @@ const invocationExecutionPreferenceSchema = (runtimeCatalog?: ScoutOwnedRuntimeC
   // turn should run, so this is capped independently of timeoutMs.
   turnBudgetMs: z.number().int().positive().max(6 * 60 * 60_000).optional(),
 }).passthrough().superRefine((execution, ctx) => {
-  if ("sandbox" in execution && execution.sandbox !== undefined) {
+  const requestingSandbox =
+    execution.sandbox !== undefined
+    && (execution.sandbox.profile !== "none" || execution.sandbox.require !== undefined);
+  if (requestingSandbox && execution.placement === "foreground") {
     ctx.addIssue({
       code: "custom",
-      path: ["sandbox"],
-      message: "Sandbox execution is not yet enabled on this runtime; local host fallback refused.",
+      path: ["placement"],
+      message: "Sandboxed execution cannot use placement='foreground'.",
+    });
+  }
+  if (execution.placement === "sandboxed" && execution.sandbox?.profile === "none") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["placement"],
+      message: "placement='sandboxed' cannot be combined with sandbox profile 'none'.",
     });
   }
   for (const message of validateInvocationExecutionPreference(execution)) {

@@ -177,6 +177,8 @@ describe("parseAskCommandOptions", () => {
       .toEqual({ profile: "none" });
     expect(() => parseAskCommandOptions(["--to", "reviewer", "--sandbox", "../escape", "bad"], "/tmp/workspace"))
       .toThrow("invalid sandbox profile");
+    expect(() => parseAskCommandOptions(["--to", "reviewer", "--sandbox", "linux-clean", "--placement", "foreground", "bad"], "/tmp/workspace"))
+      .toThrow("cannot be combined with --placement foreground");
 
     expect(parseAskCommandOptions([
       "--to", "id:reviewer", "--completion", "explicit", "--join-to", "flight-parent",

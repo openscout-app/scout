@@ -402,7 +402,12 @@ export class BrokerLocalInvocationService {
       const verifiedOperator = attribution?.source === "local-admin";
       try {
         if (!this.options.sandboxManager) {
-          if (!(askSandbox?.profile === "none" && !agentSandbox?.profile)) {
+          const explicitOptOutOnly =
+            askSandbox?.profile === "none"
+            && !askSandbox.require
+            && !agentSandbox?.profile
+            && !agentSandbox?.require;
+          if (!explicitOptOutOnly) {
             throw new SandboxPolicyError(
               "sandbox_unavailable",
               "Sandbox requested, but no sandbox manager is configured on this host. Local execution refused.",
@@ -415,6 +420,18 @@ export class BrokerLocalInvocationService {
             verifiedOperator,
           });
           if (decision.mode === "sandboxed") {
+            if (invocation.execution?.placement === "foreground") {
+              throw new SandboxPolicyError(
+                "sandbox_requirement_unmet",
+                "Sandboxed execution cannot use placement='foreground'.",
+              );
+            }
+            if (invocation.execution?.targetSessionId || invocation.execution?.session === "existing") {
+              throw new SandboxPolicyError(
+                "sandbox_requirement_unmet",
+                "Sandboxed execution cannot attach to or reuse an existing host session.",
+              );
+            }
             if (!this.options.invokeSandboxedInvocation) {
               throw new SandboxPolicyError(
                 "sandbox_unavailable",

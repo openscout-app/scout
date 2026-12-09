@@ -1274,6 +1274,9 @@ export function parseAskCommandOptions(
   if ((aliasProject || aliasHost) && parseScoutComposerRouteTarget(targetLabel ?? "")?.kind !== "route_alias") {
     throw new ScoutCliError("--alias-project/--alias-host require --to alias:<name>");
   }
+  if (sandbox && sandbox.profile !== "none" && placement === "foreground") {
+    throw new ScoutCliError("--sandbox cannot be combined with --placement foreground");
+  }
 
   return {
     currentDirectory: parsed.currentDirectory,

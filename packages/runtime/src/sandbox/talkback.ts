@@ -4,10 +4,12 @@
  * A sandboxed harness never reaches the host runtime's loopback port directly
  * and never holds a Scout `st1` turn credential. Instead, this forwarder binds
  * a per-lease HTTP listener (or sits inside the egress sidecar), checks an
- * ephemeral lease bearer token, enforces the lease's allowed AccessAction scope
- * (defaulting to `["message", "read-own"]` so a sandboxed agent cannot escape
- * through the agent graph by asking an unsandboxed host agent), and attaches a
- * freshly minted `st1` turn credential to every forwarded upstream request.
+ * ephemeral lease bearer token, strictly validates and scopes the route path
+ * (preventing path traversal and cross-flight reads), enforces the lease's
+ * allowed AccessAction scope (defaulting to `["message", "read-own"]` so a
+ * sandboxed agent cannot escape through the agent graph by asking an
+ * unsandboxed host agent), and attaches a freshly minted `st1` turn credential
+ * to every forwarded upstream request.
  */
 
 import { randomBytes, timingSafeEqual } from "node:crypto";
@@ -37,6 +39,10 @@ export type TalkbackUpstreamForwarder = (input: {
 export type SandboxTalkbackForwarderOptions = {
   leaseId: string;
   flightId: string;
+  /** Optional invocation ID bound to this lease; restricts invocation read/reply routes to this ID. */
+  invocationId?: string;
+  /** Optional conversation ID bound to this lease; restricts conversation message reads to this ID. */
+  conversationId?: string;
   /** When false (default), outbound asks (`request` scope) are denied with HTTP 403. */
   allowOutboundAsks?: boolean;
   /** Host address to bind (default: "127.0.0.1"). */
@@ -54,14 +60,45 @@ export type SandboxTalkbackForwarderOptions = {
 
 export type TalkbackRoutePolicy = {
   action: "message" | "read-own" | "request";
+  normalizedPath: string;
+  flightIdParam?: string;
+  invocationIdParam?: string;
+  conversationIdParam?: string;
 };
+
+const SAFE_SEGMENT = "[A-Za-z0-9._-]+";
+const INVOCATION_REPLY_RE = new RegExp(`^/v1/invocations/(${SAFE_SEGMENT})/reply$`);
+const FLIGHT_PROGRESS_RE = new RegExp(`^/v1/flights/(${SAFE_SEGMENT})/progress$`);
+const INVOCATION_GET_RE = new RegExp(`^/v1/invocations/(${SAFE_SEGMENT})$`);
+const FLIGHT_GET_RE = new RegExp(`^/v1/flights/(${SAFE_SEGMENT})$`);
+const CONVERSATION_MESSAGES_RE = new RegExp(`^/v1/conversations/(${SAFE_SEGMENT})/messages$`);
+
+/**
+ * Normalize and validate a talk-back request path, rejecting dot segments,
+ * percent-encoded slashes/dots/nulls, backslashes, double slashes, and control characters.
+ */
+function sanitizeTalkbackPath(rawPath: string): string | null {
+  if (!rawPath || !rawPath.startsWith("/") || /[\0-\x1f\x7f\\]/.test(rawPath)) {
+    return null;
+  }
+  const [pathname] = rawPath.split("?");
+  if (!pathname || pathname.includes("//") || /%(?:2e|2f|5c|00)/i.test(pathname)) {
+    return null;
+  }
+  const segments = pathname.split("/").slice(1);
+  if (segments.some((seg) => seg === "." || seg === "..")) {
+    return null;
+  }
+  return pathname;
+}
 
 /**
  * Map a talk-back HTTP route to the required AccessAction.
- * Unknown or administrative routes return null and are refused with HTTP 403.
+ * Unknown, malformed, traversal, or administrative routes return null and are refused with HTTP 403.
  */
 export function classifyTalkbackRoute(method: string, rawPath: string): TalkbackRoutePolicy | null {
-  const path = rawPath.split("?")[0] ?? rawPath;
+  const path = sanitizeTalkbackPath(rawPath);
+  if (!path) return null;
   const upper = method.toUpperCase();
 
   // Outbound asks / task dispatches require explicit `request` scope (denied by default).
@@ -69,34 +106,41 @@ export function classifyTalkbackRoute(method: string, rawPath: string): Talkback
     upper === "POST"
     && (path === "/v1/invocations" || path === "/v1/deliver" || path === "/v1/asks")
   ) {
-    return { action: "request" };
+    return { action: "request", normalizedPath: path };
   }
 
   // Replies, status updates, posts, and shows require `message` scope.
-  if (
-    upper === "POST"
-    && (
-      path === "/v1/messages"
-      || path === "/v1/posts"
-      || path === "/v1/shows"
-      || /^\/v1\/invocations\/[^/]+\/reply$/.test(path)
-      || /^\/v1\/flights\/[^/]+\/progress$/.test(path)
-    )
-  ) {
-    return { action: "message" };
+  if (upper === "POST") {
+    if (path === "/v1/messages" || path === "/v1/posts" || path === "/v1/shows") {
+      return { action: "message", normalizedPath: path };
+    }
+    const invReply = INVOCATION_REPLY_RE.exec(path);
+    if (invReply) {
+      return { action: "message", normalizedPath: path, invocationIdParam: invReply[1] };
+    }
+    const flightProgress = FLIGHT_PROGRESS_RE.exec(path);
+    if (flightProgress) {
+      return { action: "message", normalizedPath: path, flightIdParam: flightProgress[1] };
+    }
   }
 
   // Own-flight and conversation reads require `read-own` scope.
-  if (
-    upper === "GET"
-    && (
-      path === "/health"
-      || /^\/v1\/invocations\/[^/]+$/.test(path)
-      || /^\/v1\/flights\/[^/]+$/.test(path)
-      || /^\/v1\/conversations\/[^/]+\/messages$/.test(path)
-    )
-  ) {
-    return { action: "read-own" };
+  if (upper === "GET") {
+    if (path === "/health") {
+      return { action: "read-own", normalizedPath: path };
+    }
+    const invGet = INVOCATION_GET_RE.exec(path);
+    if (invGet) {
+      return { action: "read-own", normalizedPath: path, invocationIdParam: invGet[1] };
+    }
+    const flightGet = FLIGHT_GET_RE.exec(path);
+    if (flightGet) {
+      return { action: "read-own", normalizedPath: path, flightIdParam: flightGet[1] };
+    }
+    const convGet = CONVERSATION_MESSAGES_RE.exec(path);
+    if (convGet) {
+      return { action: "read-own", normalizedPath: path, conversationIdParam: convGet[1] };
+    }
   }
 
   return null;
@@ -143,6 +187,7 @@ export class SandboxTalkbackForwarder {
   private server: Server | null = null;
   private listeningUrl: string | null = null;
   private cachedCredential: { credential: string; expiresAt: number } | null = null;
+  private pendingMint: Promise<string> | null = null;
 
   constructor(options: SandboxTalkbackForwarderOptions) {
     this.options = options;
@@ -169,13 +214,22 @@ export class SandboxTalkbackForwarder {
     ) {
       return this.cachedCredential.credential;
     }
-    const minted = await this.options.mintCredential({
-      leaseId: this.leaseId,
-      flightId: this.flightId,
-      scope: [...this.scope],
-    });
-    this.cachedCredential = minted;
-    return minted.credential;
+    if (!this.pendingMint) {
+      this.pendingMint = this.options
+        .mintCredential({
+          leaseId: this.leaseId,
+          flightId: this.flightId,
+          scope: [...this.scope],
+        })
+        .then((minted) => {
+          this.cachedCredential = minted;
+          return minted.credential;
+        })
+        .finally(() => {
+          this.pendingMint = null;
+        });
+    }
+    return this.pendingMint;
   }
 
   async start(): Promise<{ url: string; sessionToken: string; scope: AccessAction[] }> {
@@ -203,7 +257,8 @@ export class SandboxTalkbackForwarder {
       throw new Error("Failed to resolve SandboxTalkbackForwarder TCP address.");
     }
     this.server = server;
-    this.listeningUrl = `http://${host}:${address.port}`;
+    const formattedHost = host.includes(":") ? `[${host}]` : host;
+    this.listeningUrl = `http://${formattedHost}:${address.port}`;
     return { url: this.listeningUrl, sessionToken: this.sessionToken, scope: [...this.scope] };
   }
 
@@ -212,6 +267,7 @@ export class SandboxTalkbackForwarder {
     this.server = null;
     this.listeningUrl = null;
     this.cachedCredential = null;
+    this.pendingMint = null;
     if (!server) return;
     await new Promise<void>((resolveStop) => {
       server.close(() => resolveStop());
@@ -239,16 +295,57 @@ export class SandboxTalkbackForwarder {
       };
     }
 
-    const method = input.method || "GET";
-    const path = input.path || "/";
-    const routePolicy = classifyTalkbackRoute(method, path);
+    const method = (input.method || "GET").toUpperCase();
+    const rawPath = input.path || "/";
+    const routePolicy = classifyTalkbackRoute(method, rawPath);
     if (!routePolicy) {
       return {
         status: 403,
         contentType: "application/json; charset=utf-8",
         body: JSON.stringify({
           error: "sandbox_talkback_route_denied",
-          detail: `Route ${method} ${path} is not permitted from a sandbox lease.`,
+          detail: `Route ${method} ${rawPath} is not permitted from a sandbox lease.`,
+        }),
+      };
+    }
+
+    // Enforce own-flight / own-invocation / own-conversation binding so a sandbox
+    // cannot read or mutate another flight's records through the talk-back channel.
+    if (routePolicy.flightIdParam && routePolicy.flightIdParam !== this.flightId) {
+      return {
+        status: 403,
+        contentType: "application/json; charset=utf-8",
+        body: JSON.stringify({
+          error: "sandbox_talkback_cross_flight_denied",
+          detail: `Sandbox lease ${this.leaseId} may only access its own flight ${this.flightId}.`,
+        }),
+      };
+    }
+    if (
+      routePolicy.invocationIdParam
+      && this.options.invocationId
+      && routePolicy.invocationIdParam !== this.options.invocationId
+    ) {
+      return {
+        status: 403,
+        contentType: "application/json; charset=utf-8",
+        body: JSON.stringify({
+          error: "sandbox_talkback_cross_invocation_denied",
+          detail: `Sandbox lease ${this.leaseId} may only access its own invocation ${this.options.invocationId}.`,
+        }),
+      };
+    }
+    if (
+      routePolicy.conversationIdParam
+      && this.options.conversationId
+      && routePolicy.conversationIdParam !== this.options.conversationId
+    ) {
+      return {
+        status: 403,
+        contentType: "application/json; charset=utf-8",
+        body: JSON.stringify({
+          error: "sandbox_talkback_cross_conversation_denied",
+          detail: `Sandbox lease ${this.leaseId} may only read its own conversation.`,
         }),
       };
     }
@@ -274,7 +371,7 @@ export class SandboxTalkbackForwarder {
       const turnCredential = await this.currentCredential();
       const upstream = await this.options.forward({
         method,
-        path,
+        path: routePolicy.normalizedPath,
         body: input.body ?? "",
         contentType,
         turnCredential,

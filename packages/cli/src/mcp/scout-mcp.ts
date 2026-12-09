@@ -5401,9 +5401,15 @@ export function createScoutMcpServer(options: {
           ),
         sandbox: z
           .union([
-            z.string().min(1),
+            z.string().min(1).refine(
+              (value) => value === "none" || /^[a-z0-9][a-z0-9._-]{0,63}$/.test(value),
+              "invalid sandbox profile name",
+            ),
             z.object({
-              profile: z.string().min(1).optional(),
+              profile: z.string().min(1).refine(
+                (value) => value === "none" || /^[a-z0-9][a-z0-9._-]{0,63}$/.test(value),
+                "invalid sandbox profile name",
+              ).optional(),
               require: z.object({
                 boundary: z.array(z.enum(["none", "process", "container", "vm", "remote_vm"])).optional(),
                 sharedKernelWithHost: z.literal(false).optional(),

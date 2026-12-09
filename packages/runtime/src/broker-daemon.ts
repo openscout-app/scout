@@ -28,9 +28,12 @@ import {
 import { RoutineRunner } from "./routine-runner.js";
 import { TrackerRunner } from "./tracker-runner.js";
 import {
+  AppleContainerSandboxProvider,
   defaultSandboxLeaseDbPath,
   executeSandboxedTurn,
+  HostSandboxProvider,
   loadSandboxProfiles,
+  OciSandboxProvider,
   SandboxLeaseStore,
   SandboxManager,
 } from "./sandbox/index.js";
@@ -2802,11 +2805,17 @@ function recoverInvocationResultReplies(): void {
   }
 }
 
+const sandboxHarnessHomeRoot = join(supportDirectory, "sandboxes");
 const sandboxLeaseStore = new SandboxLeaseStore(defaultSandboxLeaseDbPath(supportDirectory));
 const sandboxManager = new SandboxManager({
   ownerNodeId: nodeId,
   store: sandboxLeaseStore,
   profiles: loadSandboxProfiles(),
+  providers: [
+    new HostSandboxProvider(),
+    new OciSandboxProvider({ allowedHarnessHomeRoot: sandboxHarnessHomeRoot }),
+    new AppleContainerSandboxProvider({ allowedHarnessHomeRoot: sandboxHarnessHomeRoot }),
+  ],
 });
 
 const localInvocationService = new BrokerLocalInvocationService({
@@ -2840,10 +2849,19 @@ const localInvocationService = new BrokerLocalInvocationService({
         ? invocation.context.projectRoot.trim()
         : typeof invocation.context?.currentDirectory === "string" && invocation.context.currentDirectory.trim()
           ? invocation.context.currentDirectory.trim()
-          : process.cwd();
+          : "";
+    if (!projectRoot) {
+      throw new Error("Sandboxed invocation requires an explicit projectRoot or currentDirectory.");
+    }
     const harness = invocation.execution?.harness ?? "claude";
-    if (harness === "antigravity" && decision.provider.id !== "tart") {
-      throw new Error("Antigravity is not supported inside Linux sandboxes in v1 (macOS Keychain OAuth required).");
+    if (harness !== "claude" && harness !== "codex") {
+      throw new Error(
+        `Harness '${harness}' is not supported inside Linux sandboxes in v1 (only 'claude' and 'codex' are enabled).`,
+      );
+    }
+    const model = invocation.execution?.model?.trim();
+    if (model && model.startsWith("-")) {
+      throw new Error(`Invalid sandbox model flag value: ${model}`);
     }
     const result = await executeSandboxedTurn({
       ownerNodeId: nodeId,
@@ -2854,18 +2872,20 @@ const localInvocationService = new BrokerLocalInvocationService({
       agentId: invocation.targetAgentId,
       invocationId: invocation.id,
       flightId,
+      conversationId: invocation.conversationId,
       prompt: invocation.task,
       harness,
-      model: invocation.execution?.model,
-      harnessHomeRootDir: join(supportDirectory, "sandboxes"),
+      model,
+      harnessHomeRootDir: sandboxHarnessHomeRoot,
       store: sandboxLeaseStore,
-      buildCommand: ({ prompt, harness: activeHarness, model }) => {
+      buildCommand: ({ prompt, harness: activeHarness, model: activeModel }) => {
         if (activeHarness === "codex") {
           return {
             command: [
               "codex",
               "exec",
-              ...(model ? ["--model", model] : []),
+              ...(activeModel ? ["--model", activeModel] : []),
+              "--",
               prompt,
             ],
           };
@@ -2874,7 +2894,8 @@ const localInvocationService = new BrokerLocalInvocationService({
           command: [
             "claude",
             "-p",
-            ...(model ? ["--model", model] : []),
+            ...(activeModel ? ["--model", activeModel] : []),
+            "--",
             prompt,
           ],
         };

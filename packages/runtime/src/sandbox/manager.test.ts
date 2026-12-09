@@ -456,8 +456,8 @@ describe("SandboxManager", () => {
     ).rejects.toThrow(/proxied/);
   });
 
-  test("broker invocation ingress rejects execution.sandbox fail-closed until sandbox launch is wired", () => {
-    const parsed = brokerInvocationRequestSchemaFor().safeParse({
+  test("broker invocation ingress validates execution.sandbox shape and rejects foreground sandbox", () => {
+    const valid = brokerInvocationRequestSchemaFor().safeParse({
       id: "inv-1",
       requesterId: "operator",
       requesterNodeId: "node-1",
@@ -468,13 +468,43 @@ describe("SandboxManager", () => {
       stream: false,
       createdAt: Date.now(),
       execution: {
+        sandbox: { profile: "linux-clean", require: { boundary: ["container"], hostLoopbackReachable: false } },
+      },
+    });
+    expect(valid.success).toBe(true);
+
+    const badProfile = brokerInvocationRequestSchemaFor().safeParse({
+      id: "inv-2",
+      requesterId: "operator",
+      requesterNodeId: "node-1",
+      targetAgentId: "reviewer",
+      action: "consult",
+      task: "Run tests",
+      ensureAwake: true,
+      stream: false,
+      createdAt: Date.now(),
+      execution: {
+        sandbox: { profile: "../escape" },
+      },
+    });
+    expect(badProfile.success).toBe(false);
+
+    const badPlacement = brokerInvocationRequestSchemaFor().safeParse({
+      id: "inv-3",
+      requesterId: "operator",
+      requesterNodeId: "node-1",
+      targetAgentId: "reviewer",
+      action: "consult",
+      task: "Run tests",
+      ensureAwake: true,
+      stream: false,
+      createdAt: Date.now(),
+      execution: {
+        placement: "foreground",
         sandbox: { profile: "linux-clean" },
       },
     });
-    expect(parsed.success).toBe(false);
-    if (!parsed.success) {
-      expect(parsed.error.issues.some((issue) => issue.message.includes("Sandbox execution is not yet enabled"))).toBe(true);
-    }
+    expect(badPlacement.success).toBe(false);
   });
 
   test("reclaim never stops concurrent new leases, skips destroy when stop fails, and never marks post-enum leases lost", async () => {

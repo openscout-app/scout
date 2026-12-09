@@ -2,14 +2,17 @@ import { describe, expect, test } from "bun:test";
 import { classifyTalkbackRoute, SandboxTalkbackForwarder } from "./talkback.js";
 
 describe("SandboxTalkbackForwarder", () => {
-  test("classifies allowed message, read-own, and outbound ask routes while refusing admin routes", () => {
-    expect(classifyTalkbackRoute("POST", "/v1/messages")).toEqual({ action: "message" });
-    expect(classifyTalkbackRoute("POST", "/v1/shows")).toEqual({ action: "message" });
-    expect(classifyTalkbackRoute("GET", "/v1/flights/flt-1")).toEqual({ action: "read-own" });
-    expect(classifyTalkbackRoute("POST", "/v1/invocations")).toEqual({ action: "request" });
-    expect(classifyTalkbackRoute("POST", "/v1/deliver")).toEqual({ action: "request" });
+  test("classifies allowed message, read-own, and outbound ask routes while refusing admin and traversal routes", () => {
+    expect(classifyTalkbackRoute("POST", "/v1/messages")).toMatchObject({ action: "message", normalizedPath: "/v1/messages" });
+    expect(classifyTalkbackRoute("POST", "/v1/shows")).toMatchObject({ action: "message", normalizedPath: "/v1/shows" });
+    expect(classifyTalkbackRoute("GET", "/v1/flights/flt-1")).toMatchObject({ action: "read-own", flightIdParam: "flt-1" });
+    expect(classifyTalkbackRoute("POST", "/v1/invocations")).toMatchObject({ action: "request", normalizedPath: "/v1/invocations" });
+    expect(classifyTalkbackRoute("POST", "/v1/deliver")).toMatchObject({ action: "request", normalizedPath: "/v1/deliver" });
     expect(classifyTalkbackRoute("POST", "/v1/mesh/enroll")).toBeNull();
     expect(classifyTalkbackRoute("DELETE", "/v1/agents/a1")).toBeNull();
+    expect(classifyTalkbackRoute("GET", "/v1/flights/flt-1/../../mesh/enroll")).toBeNull();
+    expect(classifyTalkbackRoute("GET", "/v1/flights/flt-1%2f..%2fadmin")).toBeNull();
+    expect(classifyTalkbackRoute("POST", "/v1//messages")).toBeNull();
   });
 
   test("denies outbound asks by default, allows replies, and re-mints expiring turn credentials", async () => {
@@ -86,6 +89,25 @@ describe("SandboxTalkbackForwarder", () => {
     expect(okShow.status).toBe(200);
     expect(mintCount).toBe(2);
     expect(seenCredentials[1]).toBe("st1.mint-2.message-read-own");
+  });
+
+  test("denies cross-flight and cross-invocation access on read-own and reply routes", async () => {
+    const forwarder = new SandboxTalkbackForwarder({
+      leaseId: "lease-scope",
+      flightId: "flt-own",
+      invocationId: "inv-own",
+      conversationId: "conv-own",
+      mintCredential: async () => ({ credential: "st1.own", expiresAt: Date.now() + 60_000 }),
+      forward: async ({ path }) => ({ status: 200, body: JSON.stringify({ path }) }),
+    });
+    const headers = { "x-scout-talkback-token": forwarder.sessionToken };
+
+    expect((await forwarder.dispatch({ method: "GET", path: "/v1/flights/flt-own", headers })).status).toBe(200);
+    expect((await forwarder.dispatch({ method: "GET", path: "/v1/flights/flt-other", headers })).status).toBe(403);
+    expect((await forwarder.dispatch({ method: "GET", path: "/v1/invocations/inv-other", headers })).status).toBe(403);
+    expect((await forwarder.dispatch({ method: "POST", path: "/v1/invocations/inv-other/reply", headers, body: "{}" })).status).toBe(403);
+    expect((await forwarder.dispatch({ method: "GET", path: "/v1/conversations/conv-other/messages", headers })).status).toBe(403);
+    expect((await forwarder.dispatch({ method: "GET", path: "/v1/conversations/conv-own/messages", headers })).status).toBe(200);
   });
 
   test("permits outbound asks only when allowOutboundAsks is explicitly enabled", async () => {

@@ -25,6 +25,8 @@ import {
 } from "./talkback.js";
 import { admitSandboxBundle, prepareSandboxRepoSeed } from "./workspace.js";
 
+const DEFAULT_MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
+
 export type SandboxTurnCommandBuilder = (input: {
   leaseId: string;
   branch: string;
@@ -44,6 +46,7 @@ export type ExecuteSandboxedTurnInput = {
   agentId: string;
   invocationId: string;
   flightId: string;
+  conversationId?: string;
   prompt: string;
   baseRef?: string;
   harness?: string;
@@ -61,6 +64,7 @@ export type ExecuteSandboxedTurnInput = {
     bundleRemotePath: string;
   }) => Promise<{ hasChanges: boolean }>;
   heartbeatIntervalMs?: number;
+  maxOutputBytes?: number;
   now?: () => number;
 };
 
@@ -73,24 +77,32 @@ export type ExecuteSandboxedTurnResult = {
   error?: string;
 };
 
-async function collectStream(stream: { on(event: "data", cb: (chunk: Uint8Array | string) => void): unknown } | null): Promise<string> {
-  if (!stream) return "";
+function attachCollector(
+  stream: { on(event: "data", cb: (chunk: Uint8Array | string) => void): unknown } | null,
+  maxBytes = DEFAULT_MAX_OUTPUT_BYTES,
+): () => string {
   const chunks: Buffer[] = [];
-  stream.on("data", (chunk) => {
-    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk));
-  });
-  return new Promise<string>((resolve) => {
-    // Wait until exitCode settles before finalizing via caller; helper attaches listener immediately.
-    void resolve;
-  });
-}
-
-function attachCollector(stream: { on(event: "data", cb: (chunk: Uint8Array | string) => void): unknown } | null): () => string {
-  const chunks: Buffer[] = [];
+  let total = 0;
+  let truncated = false;
   stream?.on("data", (chunk) => {
-    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk));
+    if (truncated) return;
+    const buf = typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk);
+    const remaining = maxBytes - total;
+    if (buf.byteLength <= remaining) {
+      chunks.push(buf);
+      total += buf.byteLength;
+    } else {
+      if (remaining > 0) {
+        chunks.push(buf.subarray(0, remaining));
+        total += remaining;
+      }
+      truncated = true;
+    }
   });
-  return () => Buffer.concat(chunks).toString("utf8");
+  return () => {
+    const text = Buffer.concat(chunks).toString("utf8");
+    return truncated ? `${text}\n[output truncated at ${maxBytes} bytes]` : text;
+  };
 }
 
 function sanitizeSegment(value: string): string {
@@ -102,20 +114,23 @@ async function defaultCaptureBundleInSandbox(
   handle: SandboxHandle,
   input: { baseCommit: string; branch: string; bundleRemotePath: string },
 ): Promise<{ hasChanges: boolean }> {
+  const gitSafe = "git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c diff.external=";
   const script = [
-    'set -eu',
-    'cd /workspace',
-    'if [ -n "$(git -c core.hooksPath=/dev/null status --porcelain)" ]; then',
-    '  git -c core.hooksPath=/dev/null add -A',
-    '  git -c core.hooksPath=/dev/null -c user.name="Scout Sandbox" -c user.email="sandbox@openscout.local" commit -m "Scout sandbox checkpoint" >/dev/null',
-    'fi',
-    'HEAD_SHA="$(git rev-parse HEAD)"',
+    "set -eu",
+    "cd /workspace",
+    `if [ -n "$(${gitSafe} status --porcelain)" ]; then`,
+    `  ${gitSafe} add -A`,
+    `  ${gitSafe} -c user.name="Scout Sandbox" -c user.email="sandbox@openscout.local" commit -m "Scout sandbox checkpoint" >/dev/null`,
+    "fi",
+    `HEAD_SHA="$(${gitSafe} rev-parse HEAD)"`,
     'if [ "$HEAD_SHA" = "$1" ]; then',
     '  printf "__SCOUT_NO_CHANGES__\\n"',
-    '  exit 0',
-    'fi',
-    'mkdir -p "$(dirname "$3")"',
-    'git -c core.hooksPath=/dev/null bundle create "$3" "$1..$2" >/dev/null',
+    "  exit 0",
+    "fi",
+    // Ensure target branch ref points to HEAD if the agent detached HEAD or switched branches.
+    `${gitSafe} branch -f -- "$2" HEAD >/dev/null`,
+    'mkdir -p -- "$(dirname "$3")"',
+    `${gitSafe} bundle create "$3" "$1..refs/heads/$2" >/dev/null`,
     'printf "__SCOUT_BUNDLED__\\n"',
   ].join("\n");
 
@@ -124,8 +139,8 @@ async function defaultCaptureBundleInSandbox(
     cwd: "/workspace",
     stdin: "ignore",
   });
-  const readOut = attachCollector(proc.stdout);
-  const readErr = attachCollector(proc.stderr);
+  const readOut = attachCollector(proc.stdout, 64 * 1024);
+  const readErr = attachCollector(proc.stderr, 64 * 1024);
   const code = await proc.exitCode;
   if (code !== 0) {
     throw new Error(`Sandbox bundle capture failed (exit ${code}): ${readErr().trim()}`);
@@ -140,6 +155,7 @@ export async function executeSandboxedTurn(
   input: ExecuteSandboxedTurnInput,
 ): Promise<ExecuteSandboxedTurnResult> {
   const now = input.now ?? (() => Date.now());
+  const maxOutputBytes = input.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
   const leaseId = `sbx-${randomUUID().slice(0, 12)}`;
   const sandboxBranch = `scout/${sanitizeSegment(input.agentId)}`;
   const seed = await prepareSandboxRepoSeed({
@@ -154,7 +170,7 @@ export async function executeSandboxedTurn(
     ? join(input.harnessHomeRootDir, leaseId, "harness-home")
     : undefined;
   if (harnessHomeHostDir) {
-    await mkdir(harnessHomeHostDir, { recursive: true });
+    await mkdir(harnessHomeHostDir, { recursive: true, mode: 0o700 });
   }
 
   let forwarder: SandboxTalkbackForwarder | null = null;
@@ -162,6 +178,8 @@ export async function executeSandboxedTurn(
   let talkbackToken: string | undefined;
   let handle: SandboxHandle | null = null;
   let generation = 1;
+  let leaseCreated = false;
+  let leaseFinalized = false;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let preserveVolume = false;
   const tempBundleDir = await mkdtemp(join(tmpdir(), "scout-sbx-out-"));
@@ -171,6 +189,8 @@ export async function executeSandboxedTurn(
       forwarder = new SandboxTalkbackForwarder({
         leaseId,
         flightId: input.flightId,
+        invocationId: input.invocationId,
+        conversationId: input.conversationId,
         allowOutboundAsks: input.config.allowOutboundAsks === true,
         mintCredential: input.mintCredential,
         forward: input.forwardTalkback,
@@ -209,6 +229,7 @@ export async function executeSandboxedTurn(
       lease.flightId = input.flightId;
       lease.state = "provisioning";
       input.store.create(lease);
+      leaseCreated = true;
     }
 
     handle = await input.provider.create(spec);
@@ -216,6 +237,7 @@ export async function executeSandboxedTurn(
       const ready = input.store.transition(leaseId, generation, {
         state: "ready",
         bumpGeneration: true,
+        context: handle.context,
         resourceId: handle.resourceId,
         networkId: handle.networkId,
         sidecarResourceId: handle.sidecarResourceId,
@@ -272,8 +294,8 @@ export async function executeSandboxedTurn(
       stdin: "ignore",
     });
 
-    const readStdout = attachCollector(proc.stdout);
-    const readStderr = attachCollector(proc.stderr);
+    const readStdout = attachCollector(proc.stdout, maxOutputBytes);
+    const readStderr = attachCollector(proc.stderr, maxOutputBytes);
     const exitCode = await proc.exitCode;
     const stdout = readStdout();
     const stderr = readStderr();
@@ -365,6 +387,7 @@ export async function executeSandboxedTurn(
         error: captureError ?? (exitCode !== 0 ? `Sandboxed command exited with code ${exitCode}.` : null),
       });
       generation = finalLease.generation;
+      leaseFinalized = true;
     }
 
     const receipt: SandboxReceipt = {
@@ -388,6 +411,20 @@ export async function executeSandboxedTurn(
       receipt,
       ...(captureError ? { error: captureError } : exitCode !== 0 ? { error: `Sandboxed command exited with code ${exitCode}.` } : {}),
     };
+  } catch (error) {
+    if (input.store && leaseCreated && !leaseFinalized) {
+      try {
+        input.store.transition(leaseId, generation, {
+          state: "failed",
+          bumpGeneration: true,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        leaseFinalized = true;
+      } catch {
+        // Ignore secondary transition failure when unwinding an error.
+      }
+    }
+    throw error;
   } finally {
     if (heartbeatTimer) {
       clearInterval(heartbeatTimer);
@@ -403,5 +440,3 @@ export async function executeSandboxedTurn(
     await rm(tempBundleDir, { recursive: true, force: true }).catch(() => undefined);
   }
 }
-
-void collectStream;
