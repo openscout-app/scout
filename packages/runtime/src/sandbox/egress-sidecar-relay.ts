@@ -5,21 +5,30 @@
  * - `OPENSCOUT_SANDBOX_LEASE_ID`: lease identifier
  * - `OPENSCOUT_EGRESS_PORT`: TCP listen port inside the container (default 18080)
  * - `OPENSCOUT_EGRESS_ALLOW`: comma-separated public allowlist hosts (optional in bridge mode)
+ * - `OPENSCOUT_EGRESS_BIND_HOST`: optional explicit bind IP/host
+ * - `OPENSCOUT_EGRESS_BIND_ALIAS`: optional network alias (e.g. `scout-egress`) whose
+ *   resolved local interface IP restricts ingress strictly to the per-lease internal network
  * - `OPENSCOUT_SIDECAR_BRIDGE_SOCKET`: mounted host Unix socket (`/run/scout-sidecar/bridge.sock`)
  *
  * Operating modes:
  * 1. **Bridge mode (`OPENSCOUT_SIDECAR_BRIDGE_SOCKET` set):**
  *    Pure raw TCP <-> Unix socket relay to the host's `SandboxEgressSidecar`.
- *    Zero secrets, zero allowlist state, and zero WAG keys ever enter the
- *    sidecar container; all policy, DNS pinning, secret injection, WAG token
- *    exchange, talk-back forwarding, and instant lease revocation live on the host.
+ *    The sidecar container attaches ONLY to the per-lease `--internal` network
+ *    (no outbound network interface) and verifies real Unix socket connectivity
+ *    before listening. Zero secrets, zero allowlist state, and zero WAG keys
+ *    ever enter the sidecar container.
  * 2. **Standalone allowlist-only mode (`OPENSCOUT_SIDECAR_BRIDGE_SOCKET` unset):**
  *    Runs `SandboxEgressSidecar` with strict domain allowlisting + DNS SSRF
- *    pinning and zero secrets. Fails closed if `OPENSCOUT_EGRESS_ALLOW` is empty.
+ *    pinning and zero secrets. When `OPENSCOUT_EGRESS_BIND_ALIAS` is set, binds
+ *    ingress strictly to the lease-network interface IP so peers on the shared
+ *    outbound network cannot reach the proxy. Fails closed if `OPENSCOUT_EGRESS_ALLOW`
+ *    is empty or if the bind alias cannot be verified as a local interface IP.
  */
 
+import { lookup as dnsLookup } from "node:dns/promises";
 import { lstat } from "node:fs/promises";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
+import { networkInterfaces, type NetworkInterfaceInfo } from "node:os";
 import { normalizeSandboxEgressHost } from "@openscout/protocol";
 import { SandboxEgressSidecar, type DnsLookupFn } from "./egress-sidecar.js";
 
@@ -29,8 +38,8 @@ export const DEFAULT_EGRESS_RELAY_MAX_CONNECTIONS = 64;
 export const DEFAULT_EGRESS_RELAY_IDLE_TIMEOUT_MS = 60_000;
 export const DEFAULT_EGRESS_RELAY_CONNECT_TIMEOUT_MS = 10_000;
 
-const HALF_CLOSE_GRACE_MS = 2_000;
 const STOP_TIMEOUT_MS = 2_000;
+const BIND_ALIAS_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9.-]{0,63}$/;
 const SERVICE_UNAVAILABLE_BODY = "{\"error\":\"sidecar_overloaded\"}";
 const SERVICE_UNAVAILABLE_RESPONSE =
   `HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(SERVICE_UNAVAILABLE_BODY)}\r\nConnection: close\r\n\r\n${SERVICE_UNAVAILABLE_BODY}`;
@@ -40,6 +49,7 @@ export type EgressSidecarRelayConfig =
       mode: "bridge";
       leaseId: string;
       bindHost: string;
+      bindAlias?: string;
       listenPort: number;
       bridgeSocketPath: string;
       maxConcurrentConnections: number;
@@ -50,6 +60,7 @@ export type EgressSidecarRelayConfig =
       mode: "standalone";
       leaseId: string;
       bindHost: string;
+      bindAlias?: string;
       listenPort: number;
       egressAllow: string[];
       maxConcurrentConnections: number;
@@ -65,11 +76,20 @@ export type EgressSidecarRelayHandle = {
   stop(): Promise<void>;
 };
 
+export type NetworkInterfacesFn = () => NodeJS.Dict<NetworkInterfaceInfo[]>;
+
 export type StartEgressSidecarRelayOptions = {
-  /** Custom DNS lookup for deterministic standalone mode tests. */
+  /** Custom DNS lookup for deterministic standalone and bind-alias tests. */
   dnsLookup?: DnsLookupFn;
+  /** Custom interface inventory for deterministic bind-alias tests. */
+  networkInterfaces?: NetworkInterfacesFn;
   /** Optional diagnostic callback (never surfaced to the sandbox). */
   onError?: (context: string, error: unknown) => void;
+};
+
+const defaultAliasDnsLookup: DnsLookupFn = async (hostname) => {
+  const results = await dnsLookup(hostname, { all: true, verbatim: true });
+  return results.map((entry) => ({ address: entry.address, family: entry.family }));
 };
 
 function parseBoundedIntEnv(
@@ -127,6 +147,68 @@ function parseAllowlistEnv(raw: string | undefined): string[] {
   return entries;
 }
 
+function isWildcardBindHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase();
+  return normalized === "0.0.0.0" || normalized === "::" || normalized === "[::]";
+}
+
+/**
+ * Resolve an internal lease network alias (such as `scout-egress`) to the
+ * single local interface IP owned by this container on that lease network.
+ * Fails closed if the alias cannot resolve to a unique local interface IP so
+ * the proxy never silently falls back to listening on `0.0.0.0` / outbound bridge.
+ */
+export async function resolveLeaseBindHost(
+  config: Pick<EgressSidecarRelayConfig, "bindHost" | "bindAlias">,
+  options: {
+    dnsLookup?: DnsLookupFn;
+    networkInterfaces?: NetworkInterfacesFn;
+  } = {},
+): Promise<string> {
+  if (!config.bindAlias) {
+    return config.bindHost;
+  }
+  if (config.bindHost && !isWildcardBindHost(config.bindHost)) {
+    return config.bindHost;
+  }
+
+  const lookup = options.dnsLookup ?? defaultAliasDnsLookup;
+  const getInterfaces = options.networkInterfaces ?? networkInterfaces;
+  const resolved = await lookup(config.bindAlias).catch((error) => {
+    throw new Error(
+      `Failed to resolve OPENSCOUT_EGRESS_BIND_ALIAS '${config.bindAlias}': ${error instanceof Error ? error.message : String(error)}`,
+    );
+  });
+  if (resolved.length === 0) {
+    throw new Error(`OPENSCOUT_EGRESS_BIND_ALIAS '${config.bindAlias}' returned no addresses.`);
+  }
+
+  const localAddrs = new Set<string>();
+  const ifaces = getInterfaces();
+  for (const entries of Object.values(ifaces)) {
+    if (!entries) continue;
+    for (const info of entries) {
+      if (info && typeof info.address === "string" && info.address) {
+        localAddrs.add(info.address.toLowerCase());
+      }
+    }
+  }
+
+  const matched = Array.from(
+    new Set(
+      resolved
+        .map((entry) => entry.address.trim())
+        .filter((addr) => addr && !isWildcardBindHost(addr) && localAddrs.has(addr.toLowerCase())),
+    ),
+  );
+  if (matched.length !== 1) {
+    throw new Error(
+      `OPENSCOUT_EGRESS_BIND_ALIAS '${config.bindAlias}' must resolve to exactly one local interface address (matched ${matched.length}).`,
+    );
+  }
+  return matched[0]!;
+}
+
 /**
  * Parse and validate container environment variables for the egress sidecar.
  * Fails closed when neither a valid bridge socket path nor a non-empty valid
@@ -140,9 +222,19 @@ export function parseEgressSidecarRelayConfig(
     throw new Error("OPENSCOUT_SANDBOX_LEASE_ID is required and must be a single token.");
   }
 
-  const bindHost = env.OPENSCOUT_EGRESS_BIND_HOST?.trim() || DEFAULT_EGRESS_RELAY_BIND_HOST;
+  const rawBindHost = env.OPENSCOUT_EGRESS_BIND_HOST?.trim();
+  const bindHost = rawBindHost || DEFAULT_EGRESS_RELAY_BIND_HOST;
   if (!bindHost || bindHost.length > 128 || /[\s\0\r\n]/.test(bindHost)) {
     throw new Error(`Invalid OPENSCOUT_EGRESS_BIND_HOST: '${bindHost}'.`);
+  }
+
+  const rawBindAlias = env.OPENSCOUT_EGRESS_BIND_ALIAS?.trim();
+  let bindAlias: string | undefined;
+  if (rawBindAlias) {
+    if (!BIND_ALIAS_PATTERN.test(rawBindAlias)) {
+      throw new Error(`Invalid OPENSCOUT_EGRESS_BIND_ALIAS: '${rawBindAlias}'.`);
+    }
+    bindAlias = rawBindAlias;
   }
 
   const listenPort = parseBoundedIntEnv(
@@ -181,6 +273,7 @@ export function parseEgressSidecarRelayConfig(
       mode: "bridge",
       leaseId,
       bindHost,
+      ...(bindAlias ? { bindAlias } : {}),
       listenPort,
       bridgeSocketPath,
       maxConcurrentConnections,
@@ -200,6 +293,7 @@ export function parseEgressSidecarRelayConfig(
     mode: "standalone",
     leaseId,
     bindHost,
+    ...(bindAlias ? { bindAlias } : {}),
     listenPort,
     egressAllow,
     maxConcurrentConnections,
@@ -208,16 +302,55 @@ export function parseEgressSidecarRelayConfig(
   };
 }
 
+/**
+ * Verify that the mounted host bridge Unix socket accepts a real `connect()`
+ * under this process's UID/GID before binding the TCP listener and reporting
+ * readiness. Catches permission/UID mismatches (such as rootless userns drift)
+ * immediately at startup.
+ */
+async function probeBridgeSocketConnect(socketPath: string, timeoutMs: number): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const probe = createConnection({ path: socketPath });
+    let settled = false;
+    const finish = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      probe.removeAllListeners();
+      probe.on("error", () => {});
+      if (!probe.destroyed) probe.destroy();
+      if (error) {
+        reject(error);
+      } else {
+        resolve();
+      }
+    };
+    const timer = setTimeout(() => {
+      finish(new Error(`Timed out connecting to bridge socket at ${socketPath} after ${timeoutMs}ms.`));
+    }, timeoutMs);
+    timer.unref?.();
+
+    probe.once("connect", () => finish());
+    probe.once("error", (error) => {
+      finish(
+        new Error(
+          `Bridge socket at ${socketPath} rejected connection: ${error instanceof Error ? error.message : String(error)}`,
+        ),
+      );
+    });
+  });
+}
+
 type TrackedRelayConnection = {
   client: Socket;
   upstream?: Socket;
   connectTimer?: ReturnType<typeof setTimeout>;
-  halfCloseTimer?: ReturnType<typeof setTimeout>;
   closed: boolean;
 };
 
 async function startBridgeRelay(
   config: Extract<EgressSidecarRelayConfig, { mode: "bridge" }>,
+  effectiveBindHost: string,
   options: StartEgressSidecarRelayOptions,
 ): Promise<EgressSidecarRelayHandle> {
   const st = await lstat(config.bridgeSocketPath).catch((error) => {
@@ -228,6 +361,9 @@ async function startBridgeRelay(
   if (st.isSymbolicLink() || !st.isSocket()) {
     throw new Error(`Refusing non-socket or symlinked bridge path: ${config.bridgeSocketPath}`);
   }
+
+  // Verify actual connect() permissions/reachability before reporting listening.
+  await probeBridgeSocketConnect(config.bridgeSocketPath, config.connectTimeoutMs);
 
   const active = new Set<TrackedRelayConnection>();
   let stopping = false;
@@ -240,13 +376,23 @@ async function startBridgeRelay(
       clearTimeout(entry.connectTimer);
       entry.connectTimer = undefined;
     }
-    if (entry.halfCloseTimer) {
-      clearTimeout(entry.halfCloseTimer);
-      entry.halfCloseTimer = undefined;
-    }
     active.delete(entry);
     if (!entry.client.destroyed) entry.client.destroy();
     if (entry.upstream && !entry.upstream.destroyed) entry.upstream.destroy();
+  };
+
+  const maybeFinalizeEntry = (entry: TrackedRelayConnection) => {
+    if (entry.closed) return;
+    const clientDone =
+      entry.client.destroyed
+      || (entry.client.readableEnded && entry.client.writableFinished);
+    const upstreamDone =
+      !entry.upstream
+      || entry.upstream.destroyed
+      || (entry.upstream.readableEnded && entry.upstream.writableFinished);
+    if (clientDone && upstreamDone) {
+      destroyEntry(entry);
+    }
   };
 
   const server: Server = createServer({ allowHalfOpen: true }, (client) => {
@@ -269,35 +415,32 @@ async function startBridgeRelay(
     };
     active.add(entry);
 
-    const scheduleHalfCloseGrace = () => {
-      if (entry.closed || entry.halfCloseTimer) return;
-      entry.halfCloseTimer = setTimeout(() => {
-        destroyEntry(entry);
-      }, HALF_CLOSE_GRACE_MS);
-      entry.halfCloseTimer.unref?.();
-    };
-
-    const checkBothClosed = () => {
-      if (entry.client.destroyed && (!entry.upstream || entry.upstream.destroyed)) {
-        destroyEntry(entry);
-      } else {
-        scheduleHalfCloseGrace();
-      }
-    };
-
     client.on("error", (error) => {
       options.onError?.("bridge_client_error", error);
       destroyEntry(entry);
     });
-    client.on("close", () => {
-      if (!entry.upstream) {
+    client.on("finish", () => {
+      maybeFinalizeEntry(entry);
+    });
+    client.on("close", (hadError) => {
+      if (hadError || !entry.upstream) {
         destroyEntry(entry);
-      } else {
-        checkBothClosed();
+        return;
       }
+      // If the client closed without finishing reading upstream's data, tear down upstream.
+      if (!entry.client.readableEnded || !entry.upstream.writableFinished) {
+        destroyEntry(entry);
+        return;
+      }
+      maybeFinalizeEntry(entry);
     });
 
-    const upstream = createConnection({ path: config.bridgeSocketPath });
+    // Symmetric allowHalfOpen on both TCP client and Unix bridge socket so either
+    // peer can send FIN independently while the opposite direction finishes draining.
+    const upstream = createConnection({
+      path: config.bridgeSocketPath,
+      allowHalfOpen: true,
+    });
     entry.upstream = upstream;
 
     entry.connectTimer = setTimeout(() => {
@@ -325,8 +468,8 @@ async function startBridgeRelay(
         destroyEntry(entry);
       });
 
-      client.pipe(upstream);
-      upstream.pipe(client);
+      client.pipe(upstream, { end: true });
+      upstream.pipe(client, { end: true });
       client.resume();
     });
 
@@ -334,8 +477,15 @@ async function startBridgeRelay(
       options.onError?.("bridge_upstream_error", error);
       destroyEntry(entry);
     });
-    upstream.on("close", () => {
-      checkBothClosed();
+    upstream.on("finish", () => {
+      maybeFinalizeEntry(entry);
+    });
+    upstream.on("close", (hadError) => {
+      if (hadError) {
+        destroyEntry(entry);
+        return;
+      }
+      maybeFinalizeEntry(entry);
     });
   });
 
@@ -350,7 +500,7 @@ async function startBridgeRelay(
     };
     server.once("error", onError);
     server.once("listening", onListening);
-    server.listen(config.listenPort, config.bindHost);
+    server.listen(config.listenPort, effectiveBindHost);
   });
 
   const addr = server.address();
@@ -358,7 +508,7 @@ async function startBridgeRelay(
 
   return {
     mode: "bridge",
-    bindHost: config.bindHost,
+    bindHost: effectiveBindHost,
     port: boundPort,
     activeConnections: () => active.size,
     stop: async () => {
@@ -391,8 +541,14 @@ export async function startEgressSidecarRelay(
   if (!Number.isInteger(config.listenPort) || config.listenPort < 0 || config.listenPort > 65535) {
     throw new Error(`Invalid listenPort: ${String(config.listenPort)}`);
   }
+
+  const effectiveBindHost = await resolveLeaseBindHost(config, {
+    dnsLookup: options.dnsLookup,
+    networkInterfaces: options.networkInterfaces,
+  });
+
   if (config.mode === "bridge") {
-    return startBridgeRelay(config, options);
+    return startBridgeRelay(config, effectiveBindHost, options);
   }
 
   if (config.egressAllow.length === 0) {
@@ -402,7 +558,7 @@ export async function startEgressSidecarRelay(
   const sidecar = new SandboxEgressSidecar({
     leaseId: config.leaseId,
     egressAllow: config.egressAllow,
-    bindHost: config.bindHost,
+    bindHost: effectiveBindHost,
     bindPort: config.listenPort,
     maxConcurrentConnections: config.maxConcurrentConnections,
     connectTimeoutMs: config.connectTimeoutMs,
@@ -424,7 +580,7 @@ export async function startEgressSidecarRelay(
 
   return {
     mode: "standalone",
-    bindHost: config.bindHost,
+    bindHost: effectiveBindHost,
     port,
     activeConnections: () => 0,
     stop: () => sidecar.stop(),

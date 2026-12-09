@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
-import { connect as netConnect } from "node:net";
+import { connect as netConnect, createServer as netCreateServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { SandboxEgressSidecar } from "./egress-sidecar.js";
 import {
   parseEgressSidecarRelayConfig,
+  resolveLeaseBindHost,
   startEgressSidecarRelay,
   type EgressSidecarRelayHandle,
 } from "./egress-sidecar-relay.js";
@@ -311,5 +312,223 @@ describe("startEgressSidecarRelay", () => {
     expect(proxyRes.status).toBe(404);
     const tbRes = await fetch(`http://127.0.0.1:${relay.port}/talkback/status`);
     expect(tbRes.status).toBe(404);
+  });
+
+  test("standalone mode with bindAlias binds strictly to the lease interface IP and fails closed on unresolved/ambiguous aliases", async () => {
+    const relay = await startEgressSidecarRelay(
+      {
+        mode: "standalone",
+        leaseId: "lease-alias-1",
+        bindHost: "0.0.0.0",
+        bindAlias: "scout-egress",
+        listenPort: 0,
+        egressAllow: ["api.anthropic.com"],
+        maxConcurrentConnections: 8,
+        idleTimeoutMs: 10_000,
+        connectTimeoutMs: 5_000,
+      },
+      {
+        dnsLookup: async (host) => {
+          if (host === "scout-egress") {
+            return [{ address: "127.0.0.1", family: 4 }];
+          }
+          return [{ address: "198.51.100.20", family: 4 }];
+        },
+        networkInterfaces: () => ({
+          eth0: [{ address: "127.0.0.1", netmask: "255.0.0.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "127.0.0.1/8" }],
+          eth1: [{ address: "192.0.2.50", netmask: "255.255.255.0", family: "IPv4", mac: "00:00:00:00:00:01", internal: false, cidr: "192.0.2.50/24" }],
+        }),
+      },
+    );
+    handlesToStop.push(relay);
+
+    // Must bind strictly to the lease-facing IP, never 0.0.0.0 or the outbound NIC.
+    expect(relay.bindHost).toBe("127.0.0.1");
+    const healthRes = await fetch(`http://127.0.0.1:${relay.port}/health`);
+    expect(healthRes.status).toBe(200);
+
+    // Unrelated alias IP not owned by a local interface MUST fail closed (no 0.0.0.0 fallback).
+    await expect(
+      resolveLeaseBindHost(
+        { bindHost: "0.0.0.0", bindAlias: "scout-egress" },
+        {
+          dnsLookup: async () => [{ address: "198.51.100.99", family: 4 }],
+          networkInterfaces: () => ({
+            eth0: [{ address: "172.20.0.2", netmask: "255.255.0.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "172.20.0.2/16" }],
+          }),
+        },
+      ),
+    ).rejects.toThrow(/must resolve to exactly one local interface address/);
+
+    // Ambiguous alias matching two local interfaces MUST also fail closed.
+    await expect(
+      resolveLeaseBindHost(
+        { bindHost: "0.0.0.0", bindAlias: "scout-egress" },
+        {
+          dnsLookup: async () => [
+            { address: "172.20.0.2", family: 4 },
+            { address: "172.17.0.2", family: 4 },
+          ],
+          networkInterfaces: () => ({
+            eth0: [{ address: "172.20.0.2", netmask: "255.255.0.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "172.20.0.2/16" }],
+            eth1: [{ address: "172.17.0.2", netmask: "255.255.0.0", family: "IPv4", mac: "00:00:00:00:00:01", internal: false, cidr: "172.17.0.2/16" }],
+          }),
+        },
+      ),
+    ).rejects.toThrow(/must resolve to exactly one local interface address/);
+  });
+
+  test("bridge mode probes Unix socket connectivity before reporting ready (fails fast on EACCES/unconnectable socket)", async () => {
+    const dir = await makeTempDir("scout-relay-probe-");
+    const sockPath = join(dir, "unreadable.sock");
+    const unixServer = netCreateServer((s) => s.end());
+    await new Promise<void>((resolve) => unixServer.listen(sockPath, resolve));
+    handlesToStop.push({
+      stop: () => new Promise<void>((resolve) => unixServer.close(() => resolve())),
+    });
+
+    if (process.platform !== "win32") {
+      await chmod(sockPath, 0o000);
+      try {
+        await expect(startEgressSidecarRelay({
+          mode: "bridge",
+          leaseId: "lease-eacces",
+          bindHost: "127.0.0.1",
+          listenPort: 0,
+          bridgeSocketPath: sockPath,
+          maxConcurrentConnections: 4,
+          idleTimeoutMs: 10_000,
+          connectTimeoutMs: 2_000,
+        })).rejects.toThrow(/rejected connection/i);
+      } finally {
+        await chmod(sockPath, 0o600).catch(() => {});
+      }
+    }
+  });
+
+  test("bridge mode preserves symmetric half-close in both FIN orders and drains slow readers cleanly", async () => {
+    const dir = await makeTempDir("scout-relay-halfclose-");
+    const sockPath = join(dir, "echo.sock");
+
+    const receivedAfterUpstreamFin: string[] = [];
+    const payloadSize = 256 * 1024;
+    const largePayload = Buffer.alloc(payloadSize, 0x61); // 'a' * 256KB
+
+    const unixServer = netCreateServer({ allowHalfOpen: true }, (sock) => {
+      let modeHeader = "";
+      let mode: "upstream_fin_first" | "client_fin_first" | "slow_reader" | null = null;
+      let rest = "";
+
+      sock.on("data", (chunk) => {
+        const text = chunk.toString("utf8");
+        if (!mode) {
+          modeHeader += text;
+          const nl = modeHeader.indexOf("\n");
+          if (nl < 0) return;
+          const cmd = modeHeader.slice(0, nl).trim();
+          rest = modeHeader.slice(nl + 1);
+          if (cmd === "UPSTREAM_FIN_FIRST") {
+            mode = "upstream_fin_first";
+            // Upstream immediately writes its response and sends FIN while continuing to read client bytes.
+            sock.end("UPSTREAM_DONE\n");
+          } else if (cmd === "CLIENT_FIN_FIRST") {
+            mode = "client_fin_first";
+          } else if (cmd === "SLOW_READER") {
+            mode = "slow_reader";
+            sock.end(largePayload);
+          }
+        } else if (mode === "upstream_fin_first") {
+          rest += text;
+        } else if (mode === "client_fin_first") {
+          rest += text;
+        }
+      });
+
+      sock.on("end", () => {
+        if (mode === "upstream_fin_first") {
+          receivedAfterUpstreamFin.push(rest);
+        } else if (mode === "client_fin_first") {
+          sock.end(`ECHO:${rest}`);
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => unixServer.listen(sockPath, resolve));
+    handlesToStop.push({
+      stop: () => new Promise<void>((resolve) => unixServer.close(() => resolve())),
+    });
+
+    const relay = await startEgressSidecarRelay({
+      mode: "bridge",
+      leaseId: "lease-halfclose",
+      bindHost: "127.0.0.1",
+      listenPort: 0,
+      bridgeSocketPath: sockPath,
+      maxConcurrentConnections: 8,
+      idleTimeoutMs: 10_000,
+      connectTimeoutMs: 5_000,
+    });
+    handlesToStop.push(relay);
+
+    // 1. Upstream FIN first, client sends data AFTER receiving upstream FIN.
+    const upFirstData = await new Promise<string>((resolve, reject) => {
+      const client = netConnect({ host: "127.0.0.1", port: relay.port, allowHalfOpen: true });
+      let received = "";
+      client.once("connect", () => {
+        client.write("UPSTREAM_FIN_FIRST\n");
+      });
+      client.on("data", (chunk) => {
+        received += chunk.toString("utf8");
+      });
+      client.on("end", () => {
+        // Upstream sent FIN; client now sends trailing bytes and then closes its write side.
+        client.write("CLIENT_AFTER_UPSTREAM_FIN");
+        client.end();
+      });
+      client.on("close", () => resolve(received));
+      client.on("error", reject);
+    });
+    expect(upFirstData).toBe("UPSTREAM_DONE\n");
+    await new Promise((r) => setTimeout(r, 30));
+    expect(receivedAfterUpstreamFin).toEqual(["CLIENT_AFTER_UPSTREAM_FIN"]);
+
+    // 2. Client FIN first, upstream responds after client half-close.
+    const clientFirstData = await new Promise<string>((resolve, reject) => {
+      const client = netConnect({ host: "127.0.0.1", port: relay.port, allowHalfOpen: true });
+      let received = "";
+      client.once("connect", () => {
+        client.write("CLIENT_FIN_FIRST\nhello-half-open");
+        client.end();
+      });
+      client.on("data", (chunk) => {
+        received += chunk.toString("utf8");
+      });
+      client.on("close", () => resolve(received));
+      client.on("error", reject);
+    });
+    expect(clientFirstData).toBe("ECHO:hello-half-open");
+
+    // 3. Slow reader drains 256KB payload cleanly after upstream FIN.
+    const slowBytes = await new Promise<number>((resolve, reject) => {
+      const client = netConnect({ host: "127.0.0.1", port: relay.port, allowHalfOpen: true });
+      let total = 0;
+      client.once("connect", () => {
+        client.pause();
+        client.write("SLOW_READER\n");
+        client.end();
+        setTimeout(() => {
+          client.on("data", (chunk) => {
+            total += chunk.byteLength;
+          });
+          client.resume();
+        }, 150);
+      });
+      client.on("close", () => resolve(total));
+      client.on("error", reject);
+    });
+    expect(slowBytes).toBe(payloadSize);
+
+    await new Promise((r) => setTimeout(r, 30));
+    expect(relay.activeConnections()).toBe(0);
   });
 });

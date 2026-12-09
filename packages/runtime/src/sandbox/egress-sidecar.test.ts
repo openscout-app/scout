@@ -708,6 +708,8 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
     expect(existsSync(sockPath)).toBe(true);
     expect(handle.networkId).toBe("net-internal-123");
     expect(handle.sidecarResourceId).toBe("ctr-sidecar-456");
+    // Bridge-mode sidecar MUST NOT attach to the shared outbound network (Unix socket is its sole upstream).
+    expect(commands.some((c) => c.includes("network") && c.includes("connect"))).toBe(false);
     expect(handle.sidecarEnv).toMatchObject({
       HTTP_PROXY: "http://scout-egress:18080",
       HTTPS_PROXY: "http://scout-egress:18080",
@@ -868,5 +870,122 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
         },
       }),
     ).rejects.toThrow("without a configured sidecar auth bridge");
+  });
+
+  test("standalone allowlist sidecar pins OPENSCOUT_EGRESS_BIND_ALIAS and Linux bridge mode handles rootful, rootless, and userns-remap engines", async () => {
+    // 1. Standalone allowlist-only mode connects outbound network AND passes OPENSCOUT_EGRESS_BIND_ALIAS=scout-egress.
+    const standaloneCmds: string[][] = [];
+    const ociStandalone = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      egressSidecar: {
+        image: "ghcr.io/openscout/egress-sidecar@sha256:def456",
+        listenPort: 18080,
+      },
+      runCommand: async (_bin, args) => {
+        standaloneCmds.push([...args]);
+        if (args.includes("network") && args.includes("create")) return { stdout: "net-int-1\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-1\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=harness"))) return { stdout: "ctr-h-1\n", stderr: "", exitCode: 0 };
+        return { stdout: "ok\n", stderr: "", exitCode: 0 };
+      },
+    });
+    await ociStandalone.create({
+      leaseId: "sbx-standalone-1",
+      ownerNodeId: "node-1",
+      generation: 1,
+      profile: "linux-allowlist",
+      config: {
+        provider: "oci",
+        image: "ghcr.io/openscout/sandbox@sha256:abc123",
+        network: "egress_allowlist",
+        egress: ["api.anthropic.com"],
+        credentialMode: "none",
+      },
+    });
+    const scCreate = standaloneCmds.find((c) => c.includes("create") && c.some((a) => a.includes("role=sidecar")));
+    expect(scCreate).toBeDefined();
+    expect(scCreate).toContain("OPENSCOUT_EGRESS_BIND_ALIAS=scout-egress");
+    expect(standaloneCmds.some((c) => c.includes("network") && c.includes("connect") && c.includes("bridge"))).toBe(true);
+
+    // 2. Linux bridge UID mapping across rootful, rootless, and userns-remap engines.
+    const dir = await mkdtemp(join(tmpdir(), "scout-oci-linux-uid-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    await chmod(dir, 0o700);
+    const sockPath = join(dir, "bridge.sock");
+    const hostSidecar = new SandboxEgressSidecar({
+      leaseId: "sbx-linux-uid",
+      bindSocketPath: sockPath,
+    });
+    await hostSidecar.start();
+    cleanups.push(() => hostSidecar.stop());
+
+    const makeLinuxOci = (securityOptions: string[], captured: string[][]) =>
+      new OciSandboxProvider({
+        defaultContext: "default",
+        hostPlatform: "linux",
+        hostArch: "x64",
+        egressSidecar: {
+          image: "ghcr.io/openscout/egress-sidecar@sha256:def456",
+          prepareAuthBridge: async () => ({
+            hostSocketPath: sockPath,
+            cleanup: async () => {},
+          }),
+        },
+        runCommand: async (_bin, args) => {
+          captured.push([...args]);
+          if (args.includes("info")) return { stdout: JSON.stringify(securityOptions), stderr: "", exitCode: 0 };
+          if (args.includes("network") && args.includes("create")) return { stdout: "net-linux-1\n", stderr: "", exitCode: 0 };
+          if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-linux\n", stderr: "", exitCode: 0 };
+          if (args.includes("create") && args.some((a) => a.includes("role=harness"))) return { stdout: "ctr-h-linux\n", stderr: "", exitCode: 0 };
+          return { stdout: "ok\n", stderr: "", exitCode: 0 };
+        },
+      });
+
+    const linuxSpec = {
+      leaseId: "sbx-linux-uid",
+      ownerNodeId: "node-1",
+      generation: 1,
+      profile: "linux-proxied",
+      config: {
+        provider: "oci" as const,
+        image: "ghcr.io/openscout/sandbox@sha256:abc123",
+        network: "egress_allowlist" as const,
+        egress: ["api.anthropic.com"],
+        credentialMode: "proxied" as const,
+        proxiedRoutes: [
+          {
+            id: "anthropic",
+            upstreamOrigin: "https://api.anthropic.com",
+            auth: { mode: "header" as const, headerName: "x-api-key", envVar: "ANTHROPIC_API_KEY" },
+          },
+        ],
+      },
+    };
+
+    // Rootless Docker -> container UID 0:0 maps to host user owning 0600 socket.
+    const rootlessCmds: string[][] = [];
+    await makeLinuxOci(["name=seccomp,profile=builtin", "name=rootless"], rootlessCmds).create(linuxSpec);
+    const rootlessSc = rootlessCmds.find((c) => c.includes("create") && c.some((a) => a.includes("role=sidecar")))!;
+    const rootlessUserIdx = rootlessSc.indexOf("--user");
+    expect(rootlessUserIdx).toBeGreaterThan(-1);
+    expect(rootlessSc[rootlessUserIdx + 1]).toBe("0:0");
+    expect(rootlessCmds.some((c) => c.includes("network") && c.includes("connect"))).toBe(false);
+
+    // Rootful Linux Docker -> host uid:gid.
+    const rootfulCmds: string[][] = [];
+    await makeLinuxOci(["name=seccomp,profile=builtin"], rootfulCmds).create(linuxSpec);
+    const rootfulSc = rootfulCmds.find((c) => c.includes("create") && c.some((a) => a.includes("role=sidecar")))!;
+    const rootfulUserIdx = rootfulSc.indexOf("--user");
+    expect(rootfulUserIdx).toBeGreaterThan(-1);
+    expect(rootfulSc[rootfulUserIdx + 1]).toBe(`${process.getuid!()}:${process.getgid!()}`);
+
+    // Rootful userns-remap -> fails closed before creating sidecar container.
+    const usernsCmds: string[][] = [];
+    await expect(
+      makeLinuxOci(["name=seccomp,profile=builtin", "name=userns"], usernsCmds).create(linuxSpec),
+    ).rejects.toThrow(/userns-remap/);
+    expect(usernsCmds.some((c) => c.includes("create") && c.some((a) => a.includes("role=sidecar")))).toBe(false);
   });
 });

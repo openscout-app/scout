@@ -15,7 +15,8 @@
  *   verified.
  */
 
-import { readFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { open } from "node:fs/promises";
 import { spawnSandboxProcess } from "../spawn.js";
 import {
   SANDBOX_LABEL_KEYS,
@@ -31,6 +32,7 @@ import {
   type SandboxProviderHealth,
   type SandboxResourceRecord,
   type SandboxSpec,
+  type SandboxWritableStream,
 } from "@openscout/protocol";
 import { execSystemFile } from "../../system-probes/exec.js";
 import {
@@ -348,25 +350,91 @@ export class AppleContainerSandboxProvider implements SandboxProvider {
     if (!input.to || !input.to.startsWith("/") || input.to.includes("\0")) {
       throw new Error(`Invalid Apple container copyIn target: ${input.to}`);
     }
-    const proc = await this.exec(handle, {
-      command: ["sh", "-c", 'mkdir -p -- "$1" && tar -xf - -C "$1"', "--", input.to],
-      stdin: "pipe",
-    });
-    const stderrChunks: Buffer[] = [];
-    proc.stderr?.on("data", (chunk) => {
-      if (stderrChunks.length < 16) {
-        stderrChunks.push(typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk));
+    const fh = await open(input.tarPath, fsConstants.O_RDONLY);
+    try {
+      const st = await fh.stat();
+      if (!st.isFile()) {
+        throw new Error(`Apple container copyIn source must be a regular file: ${input.tarPath}`);
       }
-    });
-    const tarBytes = await readFile(input.tarPath);
-    proc.stdin?.write(tarBytes);
-    proc.stdin?.end();
-    const code = await proc.exitCode;
-    if (code !== 0) {
-      const detail = Buffer.concat(stderrChunks).toString("utf8").trim();
-      throw new Error(
-        `Apple container copyIn failed with exit code ${code}${detail ? `: ${detail}` : ""}.`,
-      );
+      const proc = await this.exec(handle, {
+        command: ["sh", "-c", 'mkdir -p -- "$1" && tar -xf - -C "$1"', "--", input.to],
+        stdin: "pipe",
+      });
+      const stderrChunks: Buffer[] = [];
+      proc.stderr?.on("data", (chunk) => {
+        if (stderrChunks.length < 16) {
+          stderrChunks.push(typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk));
+        }
+      });
+
+      const stdin = proc.stdin as (SandboxWritableStream & {
+        on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+        once?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+        off?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+        destroy?: () => void;
+      }) | null;
+      if (!stdin) {
+        proc.kill("SIGKILL");
+        await proc.exitCode.catch(() => 1);
+        throw new Error("Apple container copyIn failed: exec stdin pipe unavailable.");
+      }
+
+      let stdinError: Error | null = null;
+      stdin.on?.("error", (error: unknown) => {
+        stdinError = error instanceof Error ? error : new Error(String(error));
+      });
+
+      const readStream = fh.createReadStream({ autoClose: false });
+      try {
+        for await (const chunk of readStream) {
+          if (stdinError) throw stdinError;
+          const ok = stdin.write(chunk as Uint8Array);
+          if (ok === false && typeof stdin.once === "function") {
+            await new Promise<void>((resolveDrain, rejectDrain) => {
+              const onDrain = () => {
+                stdin.off?.("error", onErr);
+                stdin.off?.("close", onClose);
+                resolveDrain();
+              };
+              const onErr = (error: unknown) => {
+                stdin.off?.("drain", onDrain);
+                stdin.off?.("close", onClose);
+                rejectDrain(error instanceof Error ? error : new Error(String(error)));
+              };
+              const onClose = () => {
+                stdin.off?.("drain", onDrain);
+                stdin.off?.("error", onErr);
+                rejectDrain(stdinError ?? new Error("Apple container copyIn stdin closed early."));
+              };
+              stdin.once?.("drain", onDrain);
+              stdin.once?.("error", onErr);
+              stdin.once?.("close", onClose);
+            });
+          }
+        }
+        if (stdinError) throw stdinError;
+        stdin.end();
+      } catch (streamError) {
+        readStream.destroy();
+        if (typeof stdin.destroy === "function") {
+          stdin.destroy();
+        } else {
+          stdin.end();
+        }
+        proc.kill("SIGKILL");
+        await proc.exitCode.catch(() => 1);
+        throw streamError;
+      }
+
+      const code = await proc.exitCode;
+      if (code !== 0) {
+        const detail = Buffer.concat(stderrChunks).toString("utf8").trim();
+        throw new Error(
+          `Apple container copyIn failed with exit code ${code}${detail ? `: ${detail}` : ""}.`,
+        );
+      }
+    } finally {
+      await fh.close().catch(() => undefined);
     }
   }
 

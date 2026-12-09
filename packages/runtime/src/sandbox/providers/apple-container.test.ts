@@ -1,8 +1,23 @@
-import { describe, expect, test } from "bun:test";
-import type { SandboxSpec } from "@openscout/protocol";
+import { afterEach, describe, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { SandboxProcess, SandboxSpec } from "@openscout/protocol";
 
 import { AppleContainerSandboxProvider } from "./apple-container.js";
 import type { OciCommandResult, OciCommandRunner } from "./oci.js";
+
+const tempDirs: string[] = [];
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+});
 
 function makeSpec(overrides: Partial<SandboxSpec> = {}): SandboxSpec {
   return {
@@ -234,5 +249,104 @@ describe("AppleContainerSandboxProvider", () => {
     await expect(
       provider.exec(handle, { command: ["sh", "-c", "true"], env: { "BAD-KEY": "1" } }),
     ).rejects.toThrow("Invalid environment variable name");
+  });
+
+  test("copyIn pre-opens archive before spawning exec and kills/reaps child on transfer failure", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scout-apple-copyin-"));
+    tempDirs.push(dir);
+    const missingTar = join(dir, "does-not-exist.tar");
+    const validTar = join(dir, "seed.tar");
+    await writeFile(validTar, Buffer.alloc(128 * 1024, 0x42));
+
+    let execCount = 0;
+    const provider = new AppleContainerSandboxProvider();
+    const handle = {
+      leaseId: "lease-1",
+      provider: "apple-container" as const,
+      resourceId: "scout-sbx-1",
+      declared: await provider.describe(makeSpec()),
+    };
+
+    // Missing archive MUST reject before spawning any child process.
+    const originalExec = provider.exec.bind(provider);
+    provider.exec = async (...args) => {
+      execCount += 1;
+      return originalExec(...args);
+    };
+    await expect(provider.copyIn(handle, { tarPath: missingTar, to: "/workspace" })).rejects.toThrow();
+    expect(execCount).toBe(0);
+
+    // Directory path MUST also reject before spawning any child process.
+    await expect(provider.copyIn(handle, { tarPath: dir, to: "/workspace" })).rejects.toThrow(/regular file/);
+    expect(execCount).toBe(0);
+
+    // Mid-transfer stdin failure MUST kill the child (SIGKILL) and await exitCode (reap).
+    let killedWith: string | undefined;
+    let resolveExit!: (code: number) => void;
+    let reaped = false;
+    provider.exec = async (): Promise<SandboxProcess> => {
+      execCount += 1;
+      const stdinEmitter = new EventEmitter();
+      const fakeStdin = Object.assign(stdinEmitter, {
+        write() {
+          queueMicrotask(() => {
+            stdinEmitter.emit("error", new Error("EPIPE simulated"));
+          });
+          return false;
+        },
+        end() {},
+        destroy() {},
+      });
+      const exitCode = new Promise<number>((resolve) => {
+        resolveExit = (code) => {
+          reaped = true;
+          resolve(code);
+        };
+      });
+      return {
+        stdin: fakeStdin,
+        stdout: null,
+        stderr: null,
+        exitCode,
+        kill(signal?: string) {
+          killedWith = signal;
+          resolveExit(137);
+        },
+      };
+    };
+
+    await expect(provider.copyIn(handle, { tarPath: validTar, to: "/workspace" })).rejects.toThrow(/EPIPE simulated/);
+    expect(execCount).toBe(1);
+    expect(killedWith).toBe("SIGKILL");
+    expect(reaped).toBe(true);
+
+    // Backpressure (`write()` returns false, then emits `drain`) streams all bytes cleanly.
+    let receivedBytes = 0;
+    provider.exec = async (): Promise<SandboxProcess> => {
+      const stdinEmitter = new EventEmitter();
+      let resolveExitOk!: (code: number) => void;
+      const fakeStdin = Object.assign(stdinEmitter, {
+        write(chunk: string | Uint8Array) {
+          receivedBytes += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.byteLength;
+          queueMicrotask(() => stdinEmitter.emit("drain"));
+          return false;
+        },
+        end() {
+          resolveExitOk(0);
+        },
+      });
+      return {
+        stdin: fakeStdin,
+        stdout: null,
+        stderr: null,
+        exitCode: new Promise<number>((resolve) => {
+          resolveExitOk = resolve;
+        }),
+        kill() {},
+      };
+    };
+
+    await provider.copyIn(handle, { tarPath: validTar, to: "/workspace" });
+    expect(receivedBytes).toBe(128 * 1024);
   });
 });

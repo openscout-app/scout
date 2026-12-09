@@ -405,6 +405,56 @@ export class OciSandboxProvider implements SandboxProvider {
     return effective ? ["--context", effective, ...args] : args;
   }
 
+  /**
+   * Determine the container `--user` UID:GID for a host-owned `0600` bridge
+   * socket on Linux engines:
+   * - Rootless Docker maps the host user UID to container UID 0 (`0:0`), while
+   *   `--cap-drop ALL` and `no-new-privileges:true` keep the container unprivileged.
+   * - Standard rootful Linux Docker preserves host UIDs directly (`uid:gid`).
+   * - Rootful `userns-remap` remaps UIDs in a daemon-specific subuid range, so
+   *   we fail closed rather than mis-mapping the `0600` bridge socket.
+   */
+  private async resolveLinuxBridgeSocketUser(context: string): Promise<string> {
+    const infoRes = await this.run(
+      this.binary,
+      this.withContext(["info", "--format", "{{json .SecurityOptions}}"], context),
+      { timeoutMs: 5_000 },
+    );
+    if (infoRes.exitCode !== 0) {
+      throw new Error(
+        `Failed to inspect Linux OCI security options for bridge socket UID mapping: ${infoRes.stderr.trim() || `exit ${infoRes.exitCode}`}`,
+      );
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(infoRes.stdout.trim() || "[]");
+    } catch (error) {
+      throw new Error(
+        `Malformed OCI SecurityOptions JSON while resolving bridge socket UID mapping: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    if (parsed !== null && !Array.isArray(parsed)) {
+      throw new Error("Unexpected non-array OCI SecurityOptions response.");
+    }
+    const entries = Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === "string").map((item) => item.toLowerCase())
+      : [];
+    const isRootless = entries.some((item) => item.includes("name=rootless") || item === "rootless");
+    if (isRootless) {
+      return "0:0";
+    }
+    const hasUsernsRemap = entries.some((item) => item.includes("name=userns") || item === "userns");
+    if (hasUsernsRemap) {
+      throw new Error(
+        "Linux OCI engine uses userns-remap; host 0600 sidecar bridge socket UID mapping is unsupported.",
+      );
+    }
+    if (typeof process.getuid !== "function" || typeof process.getgid !== "function") {
+      throw new Error("Unable to determine host UID/GID for Linux sidecar bridge socket.");
+    }
+    return `${process.getuid()}:${process.getgid()}`;
+  }
+
   async health(context?: string): Promise<SandboxProviderHealth> {
     const checkedAt = Date.now();
     const versionRes = await this.run(
@@ -734,12 +784,9 @@ export class OciSandboxProvider implements SandboxProvider {
           `OPENSCOUT_EGRESS_ALLOW=${(spec.config.egress ?? []).join(",")}`,
         ];
         if (validatedBridgeSocket) {
-          if (
-            process.platform === "linux"
-            && typeof process.getuid === "function"
-            && typeof process.getgid === "function"
-          ) {
-            sidecarCreateArgs.push("--user", `${process.getuid()}:${process.getgid()}`);
+          if (this.hostPlatform === "linux") {
+            const bridgeUser = await this.resolveLinuxBridgeSocketUser(context);
+            sidecarCreateArgs.push("--user", bridgeUser);
           }
           sidecarCreateArgs.push(
             "--mount",
@@ -749,6 +796,11 @@ export class OciSandboxProvider implements SandboxProvider {
             "--env",
             `OPENSCOUT_PROXIED_ROUTE_IDS=${proxiedRoutes.map((r) => r.id).join(",")}`,
           );
+        } else {
+          // Standalone allowlist-only sidecar attaches to both the per-lease internal
+          // network and the outbound network, so pin ingress strictly to the lease
+          // network alias IP rather than listening on the shared outbound bridge.
+          sidecarCreateArgs.push("--env", `OPENSCOUT_EGRESS_BIND_ALIAS=${EGRESS_SIDECAR_ALIAS}`);
         }
         sidecarCreateArgs.push(this.egressSidecar.image);
         const sidecarCreateRes = await this.run(this.binary, this.withContext(sidecarCreateArgs, context));
@@ -759,14 +811,18 @@ export class OciSandboxProvider implements SandboxProvider {
         }
         sidecarResourceId = sidecarCreateRes.stdout.trim();
 
-        const connectRes = await this.run(
-          this.binary,
-          this.withContext(["network", "connect", this.egressSidecar.outboundNetwork, sidecarResourceId], context),
-        );
-        if (connectRes.exitCode !== 0) {
-          throw new Error(
-            `Failed to connect OCI egress sidecar ${sidecarResourceId} to ${this.egressSidecar.outboundNetwork}: ${connectRes.stderr.trim()}`,
+        // In host-bridge mode the Unix socket is the sidecar's sole upstream; NEVER
+        // attach the credential-bearing sidecar to the shared outbound network.
+        if (!validatedBridgeSocket) {
+          const connectRes = await this.run(
+            this.binary,
+            this.withContext(["network", "connect", this.egressSidecar.outboundNetwork, sidecarResourceId], context),
           );
+          if (connectRes.exitCode !== 0) {
+            throw new Error(
+              `Failed to connect OCI egress sidecar ${sidecarResourceId} to ${this.egressSidecar.outboundNetwork}: ${connectRes.stderr.trim()}`,
+            );
+          }
         }
 
         const sidecarStartRes = await this.run(this.binary, this.withContext(["start", sidecarResourceId], context));
