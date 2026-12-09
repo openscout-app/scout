@@ -2,6 +2,7 @@ import type { AgentHarness } from "./actors.js";
 import type { MetadataMap, ScoutId } from "./common.js";
 import type { ScoutPermissionProfile } from "./permission-policy.js";
 import type { ScoutExecutionResolution } from "./runtime-execution.js";
+import type { SandboxRequest } from "./sandbox.js";
 
 export type InvocationAction =
   | "consult"
@@ -32,7 +33,7 @@ export type InvocationSessionPolicy =
  * `attached` (Codex only) runs the session on an already-running Codex
  * app-server (the daemon control socket) instead of a Scout-spawned one.
  */
-export type SessionPlacement = "background" | "foreground" | "attached";
+export type SessionPlacement = "background" | "foreground" | "attached" | "sandboxed";
 
 export type InvocationForkSourceKind =
   | "native_thread_clone"
@@ -87,6 +88,8 @@ export interface InvocationExecutionPreference {
    * maximum OPENSCOUT_ACP_HARD_CEILING_MAX_MS (default 6 h).
    */
   turnBudgetMs?: number;
+  /** Optional sandbox profile and requirement request resolved by the host runtime. */
+  sandbox?: SandboxRequest;
 }
 
 /** Correlation only; neither origin nor trace creates a completion dependency. */

@@ -81,6 +81,7 @@ export * from "./computer-use/launcher.js";
 export { createUnixNdjsonSocket, defaultAgentSocketPath } from "./computer-use/agent-connection.js";
 export * from "./computer-use/window-manager.js";
 export * from "./computer-use/window-layout.js";
+export * from "./sandbox/index.js";
 
 // Canonical broker HTTP paths live in @openscout/protocol; re-exported here so
 // runtime-only consumers (e.g. the CLI) can reach them without a new dependency.
