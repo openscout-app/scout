@@ -670,12 +670,8 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
         if (args.includes("inspect") && args.includes("ctr-sidecar-456")) {
           return { stdout: "true|0|running\n", stderr: "", exitCode: 0 };
         }
-        if (args.includes("logs") && args.includes("ctr-sidecar-456")) {
-          return {
-            stdout: `${JSON.stringify({ service: "scout-egress-sidecar", event: "listening", leaseId: "sbx-oci-1", port: 18080 })}\n`,
-            stderr: "",
-            exitCode: 0,
-          };
+        if (args.includes("exec") && args.includes("ctr-sidecar-456")) {
+          return { stdout: "", stderr: "", exitCode: 0 };
         }
         if (args.includes("inspect")) {
           return { stdout: "ghcr.io/openscout/sandbox@sha256:abc123\n", stderr: "", exitCode: 0 };
@@ -899,13 +895,7 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
         if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-1\n", stderr: "", exitCode: 0 };
         if (args.includes("create") && args.some((a) => a.includes("role=harness"))) return { stdout: "ctr-h-1\n", stderr: "", exitCode: 0 };
         if (args.includes("inspect") && args.includes("ctr-sc-1")) return { stdout: "true|0|running\n", stderr: "", exitCode: 0 };
-        if (args.includes("logs") && args.includes("ctr-sc-1")) {
-          return {
-            stdout: `${JSON.stringify({ service: "scout-egress-sidecar", event: "listening", leaseId: "sbx-standalone-1", port: 18080 })}\n`,
-            stderr: "",
-            exitCode: 0,
-          };
-        }
+        if (args.includes("exec") && args.includes("ctr-sc-1")) return { stdout: "", stderr: "", exitCode: 0 };
         return { stdout: "ok\n", stderr: "", exitCode: 0 };
       },
     });
@@ -958,13 +948,7 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
           if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-linux\n", stderr: "", exitCode: 0 };
           if (args.includes("create") && args.some((a) => a.includes("role=harness"))) return { stdout: "ctr-h-linux\n", stderr: "", exitCode: 0 };
           if (args.includes("inspect") && args.includes("ctr-sc-linux")) return { stdout: "true|0|running\n", stderr: "", exitCode: 0 };
-          if (args.includes("logs") && args.includes("ctr-sc-linux")) {
-            return {
-              stdout: `${JSON.stringify({ service: "scout-egress-sidecar", event: "listening", leaseId: "sbx-linux-uid", port: 18080 })}\n`,
-              stderr: "",
-              exitCode: 0,
-            };
-          }
+          if (args.includes("exec") && args.includes("ctr-sc-linux")) return { stdout: "", stderr: "", exitCode: 0 };
           return { stdout: "ok\n", stderr: "", exitCode: 0 };
         },
       });
@@ -1054,5 +1038,41 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
     expect(crashCmds.some((c) => c.includes("rm") && c.includes("ctr-sc-crash"))).toBe(true);
     expect(crashCmds.some((c) => c.includes("network") && c.includes("rm") && c.includes("net-crash-1"))).toBe(true);
     expect(crashCmds.some((c) => c.includes("create") && c.some((a) => a.includes("role=harness")))).toBe(false);
+
+    // 4. Healthy sidecar with Docker `none` logging driver (empty `docker logs`) succeeds via `/health` probe.
+    const noLogCmds: string[][] = [];
+    const ociNoLogs = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      sidecarReadyTimeoutMs: 500,
+      sidecarReadyPollMs: 10,
+      egressSidecar: {
+        image: "ghcr.io/openscout/egress-sidecar@sha256:def456",
+        listenPort: 18080,
+        prepareAuthBridge: async () => ({
+          hostSocketPath: sockPath,
+          cleanup: async () => {},
+        }),
+      },
+      runCommand: async (_bin, args) => {
+        noLogCmds.push([...args]);
+        if (args.includes("network") && args.includes("create")) return { stdout: "net-nolog-1\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-nolog\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=harness"))) return { stdout: "ctr-h-nolog\n", stderr: "", exitCode: 0 };
+        if (args.includes("inspect") && args.includes("ctr-sc-nolog")) return { stdout: "true|0|running\n", stderr: "", exitCode: 0 };
+        if (args.includes("logs") && args.includes("ctr-sc-nolog")) return { stdout: "", stderr: "", exitCode: 0 };
+        if (args.includes("exec") && args.includes("ctr-sc-nolog")) {
+          expect(args).toContain("http://scout-egress:18080/health");
+          expect(args).toContain("sbx-linux-uid");
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        return { stdout: "ok\n", stderr: "", exitCode: 0 };
+      },
+    });
+    const noLogHandle = await ociNoLogs.create(linuxSpec);
+    expect(noLogHandle.sidecarResourceId).toBe("ctr-sc-nolog");
+    expect(noLogCmds.some((c) => c.includes("exec") && c.includes("http://scout-egress:18080/health"))).toBe(true);
+    expect(noLogCmds.some((c) => c.includes("logs"))).toBe(false);
   });
 });

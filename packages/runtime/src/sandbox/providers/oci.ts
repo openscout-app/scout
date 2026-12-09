@@ -464,20 +464,33 @@ export class OciSandboxProvider implements SandboxProvider {
   }
 
   /**
-   * Wait for the detached egress sidecar container to emit its structured
-   * `listening` event, detecting early exit (such as bridge socket `EACCES` or
-   * bind-alias failure) immediately and surfacing its diagnostic so `create()`
-   * rolls back cleanly rather than returning a harness with a dead proxy.
+   * Wait for the detached egress sidecar container to answer `/health` on its
+   * lease-facing alias (`http://scout-egress:<port>/health`), detecting early
+   * exit immediately via `inspect` and reading `logs` strictly as best-effort
+   * diagnostics (so readiness succeeds even with Docker's `none` log driver).
    */
   private async waitForSidecarReady(
     sidecarResourceId: string,
     leaseId: string,
+    listenPort: number,
     context: string,
   ): Promise<void> {
     const deadline = Date.now() + this.sidecarReadyTimeoutMs;
+    const healthUrl = `http://${EGRESS_SIDECAR_ALIAS}:${listenPort}/health`;
+    const healthProbeScript = [
+      "const res = await fetch(process.argv[1], { signal: AbortSignal.timeout(2000) });",
+      "if (res.status !== 200) process.exit(1);",
+      "const body = await res.json();",
+      "if (!body || body.ok !== true || body.leaseId !== process.argv[2]) process.exit(1);",
+    ].join(" ");
 
-    const extractLogDiagnostic = (stdout: string, stderr: string): string => {
-      const combined = `${stdout}\n${stderr}`;
+    const readBestEffortDiagnostic = async (): Promise<string> => {
+      const logsRes = await this.run(
+        this.binary,
+        this.withContext(["logs", "--tail", "20", sidecarResourceId], context),
+        { timeoutMs: 3_000 },
+      ).catch(() => ({ stdout: "", stderr: "", exitCode: 1 }));
+      const combined = `${logsRes.stdout}\n${logsRes.stderr}`;
       const lines = combined
         .split(/\r?\n/)
         .map((line) => line.trim())
@@ -498,27 +511,7 @@ export class OciSandboxProvider implements SandboxProvider {
       return lines.slice(-3).join(" | ") || "no sidecar diagnostic output";
     };
 
-    const hasListeningEvent = (stdout: string): boolean => {
-      for (const rawLine of stdout.split(/\r?\n/)) {
-        const line = rawLine.trim();
-        if (!line.startsWith("{") || !line.endsWith("}")) continue;
-        try {
-          const parsed = JSON.parse(line) as Record<string, unknown>;
-          if (
-            parsed.service === "scout-egress-sidecar"
-            && parsed.event === "listening"
-            && (parsed.leaseId === undefined || parsed.leaseId === leaseId)
-          ) {
-            return true;
-          }
-        } catch {
-          // Ignore non-JSON lines.
-        }
-      }
-      return false;
-    };
-
-    let lastDiagnostic = "sidecar did not report listening before deadline";
+    let lastProbeError = "sidecar /health did not respond before deadline";
     while (true) {
       const inspectRes = await this.run(
         this.binary,
@@ -538,32 +531,33 @@ export class OciSandboxProvider implements SandboxProvider {
       const running = runningRaw?.trim().toLowerCase() === "true";
       const status = statusRaw?.trim().toLowerCase() ?? "";
 
-      const logsRes = await this.run(
-        this.binary,
-        this.withContext(["logs", "--tail", "20", sidecarResourceId], context),
-        { timeoutMs: 5_000 },
-      );
-      const logStdout = logsRes.stdout;
-      const logStderr = logsRes.stderr;
-      const diag = extractLogDiagnostic(logStdout, logStderr);
-      if (diag !== "no sidecar diagnostic output") {
-        lastDiagnostic = diag;
-      }
-
       if (!running || status === "exited" || status === "dead") {
+        const diag = await readBestEffortDiagnostic();
         throw new Error(
           `OCI egress sidecar ${sidecarResourceId} exited before listening (status=${status || "stopped"}, exitCode=${exitCodeRaw?.trim() || "unknown"}): ${diag}`,
         );
       }
 
-      if (logsRes.exitCode === 0 && hasListeningEvent(logStdout)) {
+      const probeRes = await this.run(
+        this.binary,
+        this.withContext(
+          ["exec", sidecarResourceId, "bun", "-e", healthProbeScript, healthUrl, leaseId],
+          context,
+        ),
+        { timeoutMs: Math.min(3_000, Math.max(500, deadline - Date.now())) },
+      );
+      if (probeRes.exitCode === 0) {
         return;
+      }
+      if (probeRes.stderr.trim()) {
+        lastProbeError = probeRes.stderr.trim();
       }
 
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
+        const diag = await readBestEffortDiagnostic();
         throw new Error(
-          `OCI egress sidecar ${sidecarResourceId} failed to become ready within ${this.sidecarReadyTimeoutMs}ms: ${lastDiagnostic}`,
+          `OCI egress sidecar ${sidecarResourceId} failed health probe at ${healthUrl} within ${this.sidecarReadyTimeoutMs}ms (${lastProbeError}; logs: ${diag})`,
         );
       }
       await new Promise((resolve) => setTimeout(resolve, Math.min(this.sidecarReadyPollMs, remaining)));
@@ -947,7 +941,7 @@ export class OciSandboxProvider implements SandboxProvider {
           );
         }
 
-        await this.waitForSidecarReady(sidecarResourceId, spec.leaseId, context);
+        await this.waitForSidecarReady(sidecarResourceId, spec.leaseId, this.egressSidecar.listenPort, context);
 
         egressProxyUrl = `http://${EGRESS_SIDECAR_ALIAS}:${this.egressSidecar.listenPort}`;
         sidecarEnv = {
