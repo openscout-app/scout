@@ -63,9 +63,18 @@ function renderStatusLines(status: StateStorageBudgetStatus): string[] {
     const flag = bucket.runaway
       ? "RUNAWAY"
       : bucket.overBudget
-        ? (bucket.autoPrune ? "OVER (pullback)" : "OVER (compact)")
-        : "ok";
+        ? (bucket.autoPrune ? "OVER (zip+LRU)" : "OVER (compact)")
+        : bucket.nearBudget
+          ? `WARN (${bucket.percentUsed}%)`
+          : "ok";
     lines.push(`${label} ${tier} ${bytes} ${cap}   ${flag}`);
+  }
+  if (status.warnings.length > 0) {
+    lines.push("");
+    lines.push("Warnings:");
+    for (const warning of status.warnings) {
+      lines.push(`  - ${warning}`);
+    }
   }
   lines.push("");
   lines.push("User files (grabs, videos, Studio media) are outside Scout state budgets.");
@@ -76,17 +85,22 @@ function renderPruneLines(report: StateStoragePruneReport): string[] {
   const lines: string[] = [];
   const verb = report.dryRun ? "Would reclaim" : "Reclaimed";
   lines.push(
-    `${verb} ${formatStorageBytes(report.reclaimedBytes)} across ${report.removedItems.length} item(s) `
-    + `(${formatStorageBytes(report.beforeTotalBytes)} -> ${formatStorageBytes(report.afterTotalBytes)}).`,
+    `${verb} ${formatStorageBytes(report.reclaimedBytes)} `
+    + `(zipped ${report.compressedItems.length} file(s) saving ${formatStorageBytes(report.savedByCompressionBytes)}; `
+    + `evicted ${report.removedItems.length} item(s) reclaiming ${formatStorageBytes(report.reclaimedByEvictionBytes)}) `
+    + `[${formatStorageBytes(report.beforeTotalBytes)} -> ${formatStorageBytes(report.afterTotalBytes)}].`,
   );
   for (const [name, summary] of Object.entries(report.buckets)) {
-    if (summary.reclaimedBytes <= 0 && summary.removedCount <= 0) continue;
+    if (summary.reclaimedBytes <= 0 && summary.removedCount <= 0 && summary.compressedCount <= 0) continue;
+    const actions: string[] = [];
+    if (summary.compressedCount > 0) actions.push(`${summary.compressedCount} zipped`);
+    if (summary.removedCount > 0) actions.push(`${summary.removedCount} evicted`);
     lines.push(
       `  ${name}: ${formatStorageBytes(summary.beforeBytes)} -> ${formatStorageBytes(summary.afterBytes)} `
-      + `(${summary.removedCount} item(s), -${formatStorageBytes(summary.reclaimedBytes)})`,
+      + `(${actions.join(", ")}, -${formatStorageBytes(summary.reclaimedBytes)})`,
     );
   }
-  if (report.removedItems.length === 0) {
+  if (report.removedItems.length === 0 && report.compressedItems.length === 0) {
     lines.push("All auto-prunable state buckets are within their configured caps.");
   }
   return lines;

@@ -13,6 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { gunzipSync } from "node:zlib";
 
 import { ControlPlaneHistoryReader, ControlPlaneHistoryStore } from "./control-plane-history-store.js";
 import {
@@ -174,6 +175,7 @@ describe("StateStorageBudget measurement and pullback", () => {
     const config: StateStorageBudgetConfig = {
       enforce: true,
       maxTotalBytes: 80_000,
+      warnPercent: 80,
       runawayBytesPerHour: 100 * 1024 * 1024,
       activeGraceMs: 2 * 60 * 60 * 1_000,
       instanceGraceMs: 24 * 60 * 60 * 1_000,
@@ -199,7 +201,15 @@ describe("StateStorageBudget measurement and pullback", () => {
       },
     );
 
-    expect(report.reclaimedBytes).toBe(20_000 + 25_000 + 25_008 + 20_000);
+    // Aged codex session JSONL was gzipped in place (saving >19 KiB and avoiding eviction).
+    expect(report.compressedItems.length).toBe(1);
+    expect(report.savedByCompressionBytes).toBeGreaterThan(19_000);
+    expect(existsSync(codexOldSession)).toBe(false);
+    expect(existsSync(`${codexOldSession}.gz`)).toBe(true);
+    expect(gunzipSync(readFileSync(`${codexOldSession}.gz`)).length).toBe(20_000);
+
+    // Non-compressible cold/ephemeral buckets were LRU-evicted.
+    expect(report.reclaimedByEvictionBytes).toBe(25_000 + 25_008 + 20_000);
     // Protected files & user files remain untouched.
     expect(existsSync(userGrab)).toBe(true);
     expect(existsSync(hotDb)).toBe(true);
@@ -212,10 +222,60 @@ describe("StateStorageBudget measurement and pullback", () => {
     expect(existsSync(activeLog)).toBe(true);
 
     // Over-budget cold/ephemeral items were pulled back.
-    expect(existsSync(codexOldSession)).toBe(false);
     expect(existsSync(oldSessionFile)).toBe(false);
     expect(existsSync(deadStaleInstanceFile)).toBe(false);
     expect(existsSync(rotatedLog)).toBe(false);
+  });
+
+  test("warns at the 80% watermark and evicts oldest zipped archives if still over cap", async () => {
+    const root = makeTempDir("scout-warn-and-rotate-");
+    const supportDirectory = join(root, "state");
+    const controlHome = join(supportDirectory, "control-plane");
+    const now = Date.UTC(2026, 11, 9, 12, 0, 0);
+    const oldestMtime = now - 72 * 60 * 60 * 1_000;
+    const olderMtime = now - 48 * 60 * 60 * 1_000;
+
+    // 85% of a 10_000-byte logs cap -> triggers warning watermark before eviction.
+    writeSizedFile(join(supportDirectory, "logs", "web", "app.log.1"), 8_500, oldestMtime);
+    const config: StateStorageBudgetConfig = {
+      enforce: true,
+      maxTotalBytes: 100_000,
+      warnPercent: 80,
+      runawayBytesPerHour: 100 * 1024 * 1024,
+      activeGraceMs: 60_000,
+      instanceGraceMs: 60_000,
+      staleAgentRegistrationsWarning: 1000,
+      bucketCaps: {
+        controlPlaneLive: 50_000,
+        historyPartitions: 10_000,
+        runtimeCodexHome: 10_000,
+        runtimeAgents: 10_000,
+        devInstances: 10_000,
+        logs: 10_000,
+      },
+    };
+
+    const status = await measureStateStorageBudget({ supportDirectory, controlHome }, { config, now });
+    expect(status.state).toBe("warning");
+    expect(status.buckets.logs.nearBudget).toBe(true);
+    expect(status.warnings.some((w) => w.includes("nearing cap"))).toBe(true);
+    expect(describeStateStorageBudgetHealth(status)).toContain("nearing cap");
+
+    // Zipping alone brings logs from 8.5 KiB down to < 200 B without deleting the archive.
+    const zipReport = await pruneStateStorageBudget({ supportDirectory, controlHome }, { config, now, dryRun: false });
+    expect(zipReport.compressedItems.length).toBe(1);
+    expect(zipReport.removedItems.length).toBe(0);
+    expect(existsSync(join(supportDirectory, "logs", "web", "app.log.1.gz"))).toBe(true);
+
+    // If non-compressible binary blobs push codex home above cap even after zipping, oldest is LRU-evicted.
+    const codexOldBin = join(supportDirectory, "runtime", "codex-background-home", "generated_images", "old.png");
+    const codexNewerBin = join(supportDirectory, "runtime", "codex-background-home", "generated_images", "newer.png");
+    writeSizedFile(codexOldBin, 8_000, oldestMtime);
+    writeSizedFile(codexNewerBin, 8_000, olderMtime);
+    const evictReport = await pruneStateStorageBudget({ supportDirectory, controlHome }, { config, now, dryRun: false });
+    expect(existsSync(codexOldBin)).toBe(false);
+    expect(existsSync(codexNewerBin)).toBe(true);
+    expect(evictReport.removedItems.some((item) => item.path === codexOldBin)).toBe(true);
   });
 
   test("detects runaway bucket growth rate and surfaces health summary", async () => {
@@ -249,7 +309,7 @@ describe("StateStorageBudget measurement and pullback", () => {
     expect(status.runawayBuckets).toEqual(["logs"]);
     expect(status.staleAgentRegistrations.aboveWarning).toBe(true);
     const healthMessage = describeStateStorageBudgetHealth(status);
-    expect(healthMessage).toContain("runaway state growth");
+    expect(healthMessage).toContain("runaway growth");
     expect(healthMessage).toContain("1500 stale agent registrations");
   });
 
@@ -266,6 +326,7 @@ describe("StateStorageBudget measurement and pullback", () => {
         config: {
           enforce: true,
           maxTotalBytes: 100_000,
+          warnPercent: 80,
           runawayBytesPerHour: 100 * 1024 * 1024,
           activeGraceMs: 60_000,
           instanceGraceMs: 60_000,

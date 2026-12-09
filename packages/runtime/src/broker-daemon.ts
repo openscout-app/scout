@@ -2480,7 +2480,8 @@ const storageMaintenance = new BrokerStorageMaintenance({
       if (pullback && pullback.reclaimedBytes > 0) {
         console.log(
           `[openscout-runtime] state storage pullback reclaimed ${formatStorageBytes(pullback.reclaimedBytes)} `
-          + `(${pullback.removedItems.length} item(s); ${formatStorageBytes(pullback.afterTotalBytes)} remaining)`,
+          + `(${pullback.compressedItems.length} zipped, ${pullback.removedItems.length} evicted; `
+          + `${formatStorageBytes(pullback.afterTotalBytes)} remaining)`,
         );
       }
     } catch (error) {

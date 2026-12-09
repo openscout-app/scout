@@ -1,6 +1,8 @@
-import type { Dirent } from "node:fs";
-import { lstat, readdir, readFile, rm, rmdir } from "node:fs/promises";
+import { createReadStream, createWriteStream, type Dirent } from "node:fs";
+import { lstat, readdir, readFile, rename, rm, rmdir, unlink, utimes } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { pipeline } from "node:stream/promises";
+import { createGzip } from "node:zlib";
 
 import { ControlPlaneHistoryStore, type HistoricalPartitionPruneReport } from "./control-plane-history-store.js";
 
@@ -28,6 +30,7 @@ export type StateStorageBudgetPaths = {
 export type StateStorageBudgetConfig = {
   enforce: boolean;
   maxTotalBytes: number;
+  warnPercent: number;
   runawayBytesPerHour: number;
   activeGraceMs: number;
   instanceGraceMs: number;
@@ -46,7 +49,10 @@ export const DEFAULT_STATE_STORAGE_BUDGET_MB = Object.freeze({
   runawayPerHour: 100,
 });
 
+export const DEFAULT_STATE_STORAGE_WARN_PERCENT = 80;
 export const DEFAULT_STALE_AGENT_REGISTRATIONS_WARNING = 1000;
+const MIN_COMPRESS_BYTES = 4 * 1024;
+const DRY_RUN_GZIP_RATIO = 0.25;
 const DEFAULT_ACTIVE_GRACE_MS = 2 * HOUR_MS;
 const DEFAULT_INSTANCE_GRACE_MS = 24 * HOUR_MS;
 const MIN_RUNAWAY_WINDOW_MS = 60_000;
@@ -80,7 +86,9 @@ export type StateStorageBucketMeasurement = {
   tier: StateStorageTier;
   path: string;
   bytes: number;
+  warnBytes: number;
   maxBytes: number;
+  nearBudget: boolean;
   overBudget: boolean;
   percentUsed: number;
   autoPrune: boolean;
@@ -92,12 +100,16 @@ export type StateStorageBudgetStatus = {
   checkedAt: number | null;
   enforcedAt: number | null;
   enforce: boolean;
-  state: "unknown" | "ready" | "over_budget" | "runaway";
+  state: "unknown" | "ready" | "warning" | "over_budget" | "runaway";
   totalBytes: number;
+  warnTotalBytes: number;
   maxTotalBytes: number;
+  nearTotalBudget: boolean;
   overTotalBudget: boolean;
   buckets: Record<StateStorageBucketName, StateStorageBucketMeasurement>;
+  warningBuckets: StateStorageBucketName[];
   runawayBuckets: StateStorageBucketName[];
+  warnings: string[];
   staleAgentRegistrations: {
     count: number | null;
     warningThreshold: number;
@@ -106,11 +118,24 @@ export type StateStorageBudgetStatus = {
   lastPrune: {
     ranAt: number;
     reclaimedBytes: number;
+    savedByCompressionBytes: number;
+    reclaimedByEvictionBytes: number;
+    compressedItems: number;
     removedItems: number;
     historyPrunedPartitions: number;
     dryRun: boolean;
   } | null;
   detail?: string;
+};
+
+export type StateStorageCompressedItem = {
+  bucket: StateStorageBucketName;
+  sourcePath: string;
+  archivePath: string;
+  beforeBytes: number;
+  afterBytes: number;
+  savedBytes: number;
+  mtimeMs: number;
 };
 
 export type StateStoragePruneItem = {
@@ -126,9 +151,22 @@ export type StateStoragePruneReport = {
   beforeTotalBytes: number;
   afterTotalBytes: number;
   reclaimedBytes: number;
+  savedByCompressionBytes: number;
+  reclaimedByEvictionBytes: number;
+  compressedItems: StateStorageCompressedItem[];
   removedItems: StateStoragePruneItem[];
   historyReport: HistoricalPartitionPruneReport | null;
-  buckets: Record<StateStorageBucketName, { beforeBytes: number; afterBytes: number; reclaimedBytes: number; removedCount: number }>;
+  buckets: Record<
+    StateStorageBucketName,
+    {
+      beforeBytes: number;
+      afterBytes: number;
+      reclaimedBytes: number;
+      savedByCompressionBytes: number;
+      compressedCount: number;
+      removedCount: number;
+    }
+  >;
 };
 
 const BUCKET_META: Record<StateStorageBucketName, { label: string; tier: StateStorageTier; autoPrune: boolean }> = {
@@ -181,10 +219,13 @@ export function resolveStateStorageBudgetConfig(
   const maxTotalBytes = parseEnvMb(env.OPENSCOUT_STORAGE_MAX_STATE_MB, DEFAULT_STATE_STORAGE_BUDGET_MB.total);
   const enforceFlag = env.OPENSCOUT_STORAGE_BUDGET_ENFORCE?.trim().toLowerCase();
   const enforce = maxTotalBytes > 0 && enforceFlag !== "0" && enforceFlag !== "false";
+  const rawWarnPercent = parseEnvCount(env.OPENSCOUT_STORAGE_WARN_PERCENT, DEFAULT_STATE_STORAGE_WARN_PERCENT);
+  const warnPercent = Math.min(99, Math.max(10, rawWarnPercent));
 
   return {
     enforce,
     maxTotalBytes,
+    warnPercent,
     runawayBytesPerHour: parseEnvMb(env.OPENSCOUT_STORAGE_RUNAWAY_MB_PER_HOUR, DEFAULT_STATE_STORAGE_BUDGET_MB.runawayPerHour),
     activeGraceMs: DEFAULT_ACTIVE_GRACE_MS,
     instanceGraceMs: DEFAULT_INSTANCE_GRACE_MS,
@@ -384,6 +425,35 @@ function isRotatedLogFile(name: string): boolean {
   return false;
 }
 
+function isCompressibleColdFile(name: string, bytes: number): boolean {
+  if (bytes < MIN_COMPRESS_BYTES) return false;
+  if (name.endsWith(".gz") || name.endsWith(".zip") || name.endsWith(".zst")) return false;
+  if (/\.(jsonl|json|log|txt|md|sh)$/iu.test(name)) return true;
+  if (/\.log\.\d+$/iu.test(name) || /\.jsonl\.\d+$/iu.test(name)) return true;
+  return false;
+}
+
+async function gzipFileInPlace(sourcePath: string, mtimeMs: number): Promise<{ archivePath: string; afterBytes: number } | null> {
+  const archivePath = `${sourcePath}.gz`;
+  const tempPath = `${archivePath}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    await pipeline(
+      createReadStream(sourcePath),
+      createGzip({ level: 6 }),
+      createWriteStream(tempPath),
+    );
+    const seconds = mtimeMs / 1000;
+    await utimes(tempPath, seconds, seconds).catch(() => {});
+    await rename(tempPath, archivePath);
+    const info = await lstat(archivePath);
+    await unlink(sourcePath).catch(() => {});
+    return { archivePath, afterBytes: info.size };
+  } catch {
+    await unlink(tempPath).catch(() => {});
+    return null;
+  }
+}
+
 export async function measureStateStorageBudget(
   paths: StateStorageBudgetPaths,
   options: {
@@ -421,6 +491,7 @@ export async function measureStateStorageBudget(
   };
 
   const elapsedMs = options.previous ? now - options.previous.checkedAt : 0;
+  const warningBuckets: StateStorageBucketName[] = [];
   const runawayBuckets: StateStorageBucketName[] = [];
   const buckets = {} as Record<StateStorageBucketName, StateStorageBucketMeasurement>;
   let totalBytes = 0;
@@ -429,6 +500,9 @@ export async function measureStateStorageBudget(
     const meta = BUCKET_META[name];
     const bytes = rawBytes[name];
     const maxBytes = config.bucketCaps[name];
+    const warnBytes = maxBytes > 0 ? Math.floor((maxBytes * config.warnPercent) / 100) : 0;
+    const overBudget = maxBytes > 0 && bytes > maxBytes;
+    const nearBudget = !overBudget && warnBytes > 0 && bytes >= warnBytes;
     totalBytes += bytes;
 
     let growthBytesPerHour: number | null = null;
@@ -446,6 +520,7 @@ export async function measureStateStorageBudget(
         runawayBuckets.push(name);
       }
     }
+    if (nearBudget) warningBuckets.push(name);
 
     buckets[name] = {
       name,
@@ -453,8 +528,10 @@ export async function measureStateStorageBudget(
       tier: meta.tier,
       path: dirs[name],
       bytes,
+      warnBytes,
       maxBytes,
-      overBudget: maxBytes > 0 && bytes > maxBytes,
+      nearBudget,
+      overBudget,
       percentUsed: maxBytes > 0 ? Math.round((bytes / maxBytes) * 100) : 0,
       autoPrune: meta.autoPrune,
       growthBytesPerHour,
@@ -462,30 +539,66 @@ export async function measureStateStorageBudget(
     };
   }
 
+  const warnTotalBytes = config.maxTotalBytes > 0
+    ? Math.floor((config.maxTotalBytes * config.warnPercent) / 100)
+    : 0;
   const overTotalBudget = config.maxTotalBytes > 0 && totalBytes > config.maxTotalBytes;
+  const nearTotalBudget = !overTotalBudget && warnTotalBytes > 0 && totalBytes >= warnTotalBytes;
   const anyBucketOver = Object.values(buckets).some((bucket) => bucket.overBudget);
+  const anyBucketWarning = warningBuckets.length > 0;
   const state: StateStorageBudgetStatus["state"] = runawayBuckets.length > 0
     ? "runaway"
     : overTotalBudget || anyBucketOver
       ? "over_budget"
-      : "ready";
+      : nearTotalBudget || anyBucketWarning
+        ? "warning"
+        : "ready";
 
   const staleCount = options.staleAgentCount ?? null;
+  const staleAboveWarning = staleCount !== null && config.staleAgentRegistrationsWarning > 0
+    && staleCount >= config.staleAgentRegistrationsWarning;
+  const warnings: string[] = [];
+  if (runawayBuckets.length > 0) {
+    for (const name of runawayBuckets) {
+      const b = buckets[name];
+      const rate = b.growthBytesPerHour !== null ? ` (+${formatStorageBytes(b.growthBytesPerHour)}/hr)` : "";
+      warnings.push(`runaway growth in ${b.label}: ${formatStorageBytes(b.bytes)}${rate}`);
+    }
+  }
+  if (overTotalBudget) {
+    warnings.push(`state footprint ${formatStorageBytes(totalBytes)} exceeds ${formatStorageBytes(config.maxTotalBytes)} cap`);
+  } else if (nearTotalBudget) {
+    warnings.push(`state footprint ${formatStorageBytes(totalBytes)} approaching ${formatStorageBytes(config.maxTotalBytes)} cap (${Math.round((totalBytes / config.maxTotalBytes) * 100)}%)`);
+  }
+  for (const bucket of Object.values(buckets)) {
+    if (bucket.overBudget) {
+      warnings.push(`${bucket.label} over cap (${formatStorageBytes(bucket.bytes)} / ${formatStorageBytes(bucket.maxBytes)})`);
+    } else if (bucket.nearBudget) {
+      warnings.push(`${bucket.label} nearing cap (${formatStorageBytes(bucket.bytes)} / ${formatStorageBytes(bucket.maxBytes)}, ${bucket.percentUsed}%)`);
+    }
+  }
+  if (staleAboveWarning && staleCount !== null) {
+    warnings.push(`${staleCount} stale agent registrations (warning threshold ${config.staleAgentRegistrationsWarning})`);
+  }
+
   return {
     checkedAt: now,
     enforcedAt: null,
     enforce: config.enforce,
     state,
     totalBytes,
+    warnTotalBytes,
     maxTotalBytes: config.maxTotalBytes,
+    nearTotalBudget,
     overTotalBudget,
     buckets,
+    warningBuckets,
     runawayBuckets,
+    warnings,
     staleAgentRegistrations: {
       count: staleCount,
       warningThreshold: config.staleAgentRegistrationsWarning,
-      aboveWarning: staleCount !== null && config.staleAgentRegistrationsWarning > 0
-        && staleCount >= config.staleAgentRegistrationsWarning,
+      aboveWarning: staleAboveWarning,
     },
     lastPrune: null,
   };
@@ -509,13 +622,59 @@ export async function pruneStateStorageBudget(
   const dirs = resolveBucketDirectories(paths);
 
   const before = await measureStateStorageBudget(paths, { config, now, signal: options.signal });
+  const compressedItems: StateStorageCompressedItem[] = [];
   const removedItems: StateStoragePruneItem[] = [];
   const bucketSummaries = Object.fromEntries(
     (Object.keys(BUCKET_META) as StateStorageBucketName[]).map((name) => [
       name,
-      { beforeBytes: before.buckets[name].bytes, afterBytes: before.buckets[name].bytes, reclaimedBytes: 0, removedCount: 0 },
+      {
+        beforeBytes: before.buckets[name].bytes,
+        afterBytes: before.buckets[name].bytes,
+        reclaimedBytes: 0,
+        savedByCompressionBytes: 0,
+        compressedCount: 0,
+        removedCount: 0,
+      },
     ]),
   ) as StateStoragePruneReport["buckets"];
+
+  const recordCompression = async (
+    bucket: StateStorageBucketName,
+    candidate: PruneCandidate,
+  ): Promise<PruneCandidate | null> => {
+    if (candidate.isDirectory || !assertPathContained(candidate.root, candidate.path)) return null;
+    let archivePath = `${candidate.path}.gz`;
+    let afterBytes: number;
+    if (dryRun) {
+      afterBytes = Math.min(candidate.bytes, Math.max(64, Math.floor(candidate.bytes * DRY_RUN_GZIP_RATIO)));
+    } else {
+      const zipped = await gzipFileInPlace(candidate.path, candidate.mtimeMs);
+      if (!zipped) return null;
+      archivePath = zipped.archivePath;
+      afterBytes = zipped.afterBytes;
+    }
+    const savedBytes = Math.max(0, candidate.bytes - afterBytes);
+    compressedItems.push({
+      bucket,
+      sourcePath: candidate.path,
+      archivePath,
+      beforeBytes: candidate.bytes,
+      afterBytes,
+      savedBytes,
+      mtimeMs: candidate.mtimeMs,
+    });
+    bucketSummaries[bucket].savedByCompressionBytes += savedBytes;
+    bucketSummaries[bucket].reclaimedBytes += savedBytes;
+    bucketSummaries[bucket].afterBytes = Math.max(0, bucketSummaries[bucket].afterBytes - savedBytes);
+    bucketSummaries[bucket].compressedCount += 1;
+    return {
+      path: archivePath,
+      bytes: afterBytes,
+      mtimeMs: candidate.mtimeMs,
+      isDirectory: false,
+      root: candidate.root,
+    };
+  };
 
   const recordRemoval = async (bucket: StateStorageBucketName, candidate: PruneCandidate): Promise<void> => {
     if (!assertPathContained(candidate.root, candidate.path)) return;
@@ -569,9 +728,10 @@ export async function pruneStateStorageBudget(
     }
   }
 
-  // 2. Codex background home: prune only safe scratch/history subdirs older than activeGraceMs.
-  if (before.buckets.runtimeCodexHome.overBudget) {
+  // 2. Codex background home: two-stage LRU (zip aged text/JSONL at warn watermark, then evict oldest if still over cap).
+  if (before.buckets.runtimeCodexHome.overBudget || before.buckets.runtimeCodexHome.nearBudget) {
     const cap = config.bucketCaps.runtimeCodexHome;
+    const warnTarget = before.buckets.runtimeCodexHome.warnBytes || cap;
     const cutoffMs = now - config.activeGraceMs;
     const candidates: PruneCandidate[] = [];
     for (const subdir of CODEX_PRUNABLE_SUBDIRS) {
@@ -582,10 +742,28 @@ export async function pruneStateStorageBudget(
       }
     }
     candidates.sort((a, b) => a.mtimeMs - b.mtimeMs || a.path.localeCompare(b.path));
+
+    // Pass 1 (Zip / Rotate): gzip aged uncompressed cold files before deleting anything.
+    const postZipCandidates: PruneCandidate[] = [];
     for (const candidate of candidates) {
       options.signal?.throwIfAborted();
-      if (bucketSummaries.runtimeCodexHome.afterBytes <= cap) break;
-      await recordRemoval("runtimeCodexHome", candidate);
+      const name = candidate.path.slice(candidate.path.lastIndexOf("/") + 1);
+      if (bucketSummaries.runtimeCodexHome.afterBytes > warnTarget && isCompressibleColdFile(name, candidate.bytes)) {
+        const zipped = await recordCompression("runtimeCodexHome", candidate);
+        postZipCandidates.push(zipped ?? candidate);
+      } else {
+        postZipCandidates.push(candidate);
+      }
+    }
+
+    // Pass 2 (LRU Evict): if still above hard cap after zipping, evict oldest files until within cap.
+    if (bucketSummaries.runtimeCodexHome.afterBytes > cap) {
+      postZipCandidates.sort((a, b) => a.mtimeMs - b.mtimeMs || a.path.localeCompare(b.path));
+      for (const candidate of postZipCandidates) {
+        options.signal?.throwIfAborted();
+        if (bucketSummaries.runtimeCodexHome.afterBytes <= cap) break;
+        await recordRemoval("runtimeCodexHome", candidate);
+      }
     }
   }
 
@@ -664,19 +842,38 @@ export async function pruneStateStorageBudget(
     }
   }
 
-  // 5. Logs: prune oldest rotated/archived log files first (never active open .log files).
-  if (before.buckets.logs.overBudget) {
+  // 5. Logs: two-stage LRU (gzip uncompressed rotated logs at warn watermark, then evict oldest rotated archives if still over cap).
+  if (before.buckets.logs.overBudget || before.buckets.logs.nearBudget) {
     const cap = config.bucketCaps.logs;
+    const warnTarget = before.buckets.logs.warnBytes || cap;
     const candidates = await collectFilesUnder(dirs.logs, (name) => isRotatedLogFile(name), options.signal);
     candidates.sort((a, b) => a.mtimeMs - b.mtimeMs || a.path.localeCompare(b.path));
+
+    const postZipCandidates: PruneCandidate[] = [];
     for (const candidate of candidates) {
       options.signal?.throwIfAborted();
-      if (bucketSummaries.logs.afterBytes <= cap) break;
-      await recordRemoval("logs", candidate);
+      const name = candidate.path.slice(candidate.path.lastIndexOf("/") + 1);
+      if (bucketSummaries.logs.afterBytes > warnTarget && isCompressibleColdFile(name, candidate.bytes)) {
+        const zipped = await recordCompression("logs", candidate);
+        postZipCandidates.push(zipped ?? candidate);
+      } else {
+        postZipCandidates.push(candidate);
+      }
+    }
+
+    if (bucketSummaries.logs.afterBytes > cap) {
+      postZipCandidates.sort((a, b) => a.mtimeMs - b.mtimeMs || a.path.localeCompare(b.path));
+      for (const candidate of postZipCandidates) {
+        options.signal?.throwIfAborted();
+        if (bucketSummaries.logs.afterBytes <= cap) break;
+        await recordRemoval("logs", candidate);
+      }
     }
   }
 
+  const savedByCompressionBytes = Object.values(bucketSummaries).reduce((sum, entry) => sum + entry.savedByCompressionBytes, 0);
   const reclaimedBytes = Object.values(bucketSummaries).reduce((sum, entry) => sum + entry.reclaimedBytes, 0);
+  const reclaimedByEvictionBytes = Math.max(0, reclaimedBytes - savedByCompressionBytes);
   const afterTotalBytes = Math.max(0, before.totalBytes - reclaimedBytes);
   return {
     ranAt: now,
@@ -684,6 +881,9 @@ export async function pruneStateStorageBudget(
     beforeTotalBytes: before.totalBytes,
     afterTotalBytes,
     reclaimedBytes,
+    savedByCompressionBytes,
+    reclaimedByEvictionBytes,
+    compressedItems,
     removedItems,
     historyReport,
     buckets: bucketSummaries,
@@ -691,37 +891,10 @@ export async function pruneStateStorageBudget(
 }
 
 export function describeStateStorageBudgetHealth(status: StateStorageBudgetStatus): string | null {
-  if (status.state === "unknown" || status.state === "ready") {
-    if (status.staleAgentRegistrations.aboveWarning && status.staleAgentRegistrations.count !== null) {
-      return `${status.staleAgentRegistrations.count} stale agent registrations (warning threshold ${status.staleAgentRegistrations.warningThreshold})`;
-    }
-    return null;
+  if (status.warnings.length > 0) {
+    return status.warnings.join("; ");
   }
-
-  const parts: string[] = [];
-  if (status.runawayBuckets.length > 0) {
-    const runawayDesc = status.runawayBuckets
-      .map((name) => {
-        const b = status.buckets[name];
-        const rate = b.growthBytesPerHour !== null ? ` (+${formatStorageBytes(b.growthBytesPerHour)}/hr)` : "";
-        return `${b.label} ${formatStorageBytes(b.bytes)}${rate}`;
-      })
-      .join(", ");
-    parts.push(`runaway state growth: ${runawayDesc}`);
-  }
-  if (status.overTotalBudget) {
-    parts.push(`state footprint ${formatStorageBytes(status.totalBytes)} exceeds ${formatStorageBytes(status.maxTotalBytes)} cap`);
-  }
-  const overBuckets = Object.values(status.buckets)
-    .filter((bucket) => bucket.overBudget)
-    .map((bucket) => `${bucket.label} ${formatStorageBytes(bucket.bytes)}/${formatStorageBytes(bucket.maxBytes)}`);
-  if (overBuckets.length > 0) {
-    parts.push(overBuckets.join("; "));
-  }
-  if (status.staleAgentRegistrations.aboveWarning && status.staleAgentRegistrations.count !== null) {
-    parts.push(`${status.staleAgentRegistrations.count} stale agent registrations`);
-  }
-  return parts.length > 0 ? parts.join("; ") : null;
+  return null;
 }
 
 /**
@@ -749,22 +922,27 @@ export class StateStorageBudgetController {
     this.config = options.config ?? resolveStateStorageBudgetConfig();
     const dirs = resolveBucketDirectories(paths);
     const buckets = Object.fromEntries(
-      (Object.keys(BUCKET_META) as StateStorageBucketName[]).map((name) => [
-        name,
-        {
+      (Object.keys(BUCKET_META) as StateStorageBucketName[]).map((name) => {
+        const maxBytes = this.config.bucketCaps[name];
+        return [
           name,
-          label: BUCKET_META[name].label,
-          tier: BUCKET_META[name].tier,
-          path: dirs[name],
-          bytes: 0,
-          maxBytes: this.config.bucketCaps[name],
-          overBudget: false,
-          percentUsed: 0,
-          autoPrune: BUCKET_META[name].autoPrune,
-          growthBytesPerHour: null,
-          runaway: false,
-        },
-      ]),
+          {
+            name,
+            label: BUCKET_META[name].label,
+            tier: BUCKET_META[name].tier,
+            path: dirs[name],
+            bytes: 0,
+            warnBytes: maxBytes > 0 ? Math.floor((maxBytes * this.config.warnPercent) / 100) : 0,
+            maxBytes,
+            nearBudget: false,
+            overBudget: false,
+            percentUsed: 0,
+            autoPrune: BUCKET_META[name].autoPrune,
+            growthBytesPerHour: null,
+            runaway: false,
+          },
+        ];
+      }),
     ) as Record<StateStorageBucketName, StateStorageBucketMeasurement>;
 
     this.current = {
@@ -773,10 +951,16 @@ export class StateStorageBudgetController {
       enforce: this.config.enforce,
       state: "unknown",
       totalBytes: 0,
+      warnTotalBytes: this.config.maxTotalBytes > 0
+        ? Math.floor((this.config.maxTotalBytes * this.config.warnPercent) / 100)
+        : 0,
       maxTotalBytes: this.config.maxTotalBytes,
+      nearTotalBudget: false,
       overTotalBudget: false,
       buckets,
+      warningBuckets: [],
       runawayBuckets: [],
+      warnings: [],
       staleAgentRegistrations: {
         count: null,
         warningThreshold: this.config.staleAgentRegistrationsWarning,
@@ -850,7 +1034,9 @@ export class StateStorageBudgetController {
     pruneHistory?: (maxBytes: number, dryRun: boolean) => Promise<HistoricalPartitionPruneReport | null>;
   }): Promise<StateStoragePruneReport | null> {
     const measured = await this.refreshIfDue({ force: true, signal: options.signal });
-    const needsPrune = Object.values(measured.buckets).some((bucket) => bucket.autoPrune && bucket.overBudget);
+    const needsPrune = Object.values(measured.buckets).some(
+      (bucket) => bucket.autoPrune && (bucket.overBudget || bucket.nearBudget),
+    );
     if (!needsPrune) {
       this.current = { ...this.current, enforcedAt: Date.now() };
       return null;
@@ -875,6 +1061,9 @@ export class StateStorageBudgetController {
       lastPrune: {
         ranAt: report.ranAt,
         reclaimedBytes: report.reclaimedBytes,
+        savedByCompressionBytes: report.savedByCompressionBytes,
+        reclaimedByEvictionBytes: report.reclaimedByEvictionBytes,
+        compressedItems: report.compressedItems.length,
         removedItems: report.removedItems.length,
         historyPrunedPartitions,
         dryRun: report.dryRun,
