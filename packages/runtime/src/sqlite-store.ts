@@ -2959,7 +2959,12 @@ export class SQLiteControlPlaneStore {
     const queries = [
       "SELECT count(*) AS n FROM agent_endpoints WHERE agent_id = ?1",
       `SELECT count(*) AS n FROM flights WHERE target_agent_id = ?1 AND state NOT IN ${terminal}`,
-      `SELECT count(*) AS n FROM invocations i WHERE i.target_agent_id = ?1 AND NOT EXISTS (SELECT 1 FROM flights f WHERE f.invocation_id = i.id AND f.state IN ${terminal})`,
+      `SELECT count(*) AS n
+         FROM invocations i
+        WHERE i.target_agent_id = ?1
+          AND COALESCE(i.state, '') NOT IN ${terminal}
+          AND NOT EXISTS (SELECT 1 FROM flights f WHERE f.invocation_id = i.id AND f.state IN ${terminal})
+          AND NOT EXISTS (SELECT 1 FROM broker_history_anchors a WHERE a.kind = 'invocation' AND a.id = i.id)`,
     ];
     let total = 0;
     for (const sql of queries) {

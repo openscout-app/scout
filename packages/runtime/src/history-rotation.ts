@@ -72,8 +72,24 @@ const TERMINAL_DELIVERY_STATUSES = new Set<DeliveryStatus>([
   "acknowledged",
 ]);
 
+/**
+ * Receiver-accepted delivery states (`mcp_poll` accepted, `peer_broker`
+ * peer_acked) represent completed handoff with no remaining broker retry work.
+ * They still protect hot or in-flight referents, but once their referents are
+ * past the retention cutoff and all flights are terminal they settle and rotate
+ * out alongside their component instead of pinning old history forever.
+ */
+const HANDED_OFF_DELIVERY_STATUSES = new Set<DeliveryStatus>([
+  "accepted",
+  "peer_acked",
+]);
+
 export function isTerminalDeliveryStatus(status: DeliveryStatus): boolean {
   return TERMINAL_DELIVERY_STATUSES.has(status);
+}
+
+export function isHandedOffDeliveryStatus(status: DeliveryStatus): boolean {
+  return HANDED_OFF_DELIVERY_STATUSES.has(status);
 }
 
 /**
@@ -165,19 +181,9 @@ export function planHistoryRotation(
   const collaborationEvents = [...(context.collaborationEvents ?? [])];
   const deliveryAttempts = [...(context.deliveryAttempts ?? [])];
 
-  // Non-terminal deliveries still have retry work on their referents.
-  for (const delivery of deliveries) {
-    if (isTerminalDeliveryStatus(delivery.status)) continue;
-    if (delivery.messageId) protectedMessageIds.add(delivery.messageId);
-    if (delivery.invocationId) protectedInvocationIds.add(delivery.invocationId);
-  }
-  // A pending/running dispatch job may still need to re-read the invocation.
-  for (const job of context.dispatchJobs ?? []) {
-    if (!isTerminalInvocationDispatchJobState(job.state)) {
-      protectedInvocationIds.add(job.invocationId);
-    }
-  }
-  // Non-terminal flights keep their invocation alive.
+  // Collect flights by invocation first so handed-off deliveries (`accepted` /
+  // `peer_acked`) can tell whether their referent has already completed past
+  // the retention cutoff instead of pinning settled work forever.
   const flightsByInvocation = new Map<string, FlightRecord[]>();
   for (const flight of Object.values(snapshot.flights)) {
     const list = flightsByInvocation.get(flight.invocationId) ?? [];
@@ -193,6 +199,41 @@ export function planHistoryRotation(
     for (const { message } of pendingFlightReports(flight)) {
       if (message?.id) protectedMessageIds.add(message.id);
       if (message?.replyToMessageId) protectedMessageIds.add(message.replyToMessageId);
+    }
+  }
+
+  const isSettledHandedOffDelivery = (delivery: DeliveryIntent): boolean => {
+    if (!isHandedOffDeliveryStatus(delivery.status)) return false;
+    if (!delivery.messageId && !delivery.invocationId) return false;
+    if (delivery.invocationId) {
+      const invocation = snapshot.invocations[delivery.invocationId];
+      if (invocation) {
+        if (invocation.createdAt >= cutoff) return false;
+        const flights = flightsByInvocation.get(invocation.id);
+        if (!flights || flights.length === 0) return false;
+        if (!flights.every((flight) => isTerminalFlightState(flight.state) && flightRotationTimestamp(flight) < cutoff)) {
+          return false;
+        }
+      }
+    }
+    if (delivery.messageId && !asyncMessageRecordView(snapshot.messages)) {
+      const msg = snapshot.messages[delivery.messageId];
+      if (msg && msg.createdAt >= cutoff) return false;
+    }
+    return true;
+  };
+
+  // Non-terminal deliveries still have retry work on their referents.
+  for (const delivery of deliveries) {
+    if (isTerminalDeliveryStatus(delivery.status)) continue;
+    if (isSettledHandedOffDelivery(delivery)) continue;
+    if (delivery.messageId) protectedMessageIds.add(delivery.messageId);
+    if (delivery.invocationId) protectedInvocationIds.add(delivery.invocationId);
+  }
+  // A pending/running dispatch job may still need to re-read the invocation.
+  for (const job of context.dispatchJobs ?? []) {
+    if (!isTerminalInvocationDispatchJobState(job.state)) {
+      protectedInvocationIds.add(job.invocationId);
     }
   }
   // Read cursors survive rotation but still reference their anchor
@@ -257,7 +298,7 @@ export function planHistoryRotation(
   // the planned sets so the planner never mutates the snapshot.
   const deliveryIdsInSnapshot = new Set(deliveries.map((delivery) => delivery.id));
   for (const delivery of deliveries) {
-    if (deliveryDoomedByPlan(delivery, plan, snapshot, context)) {
+    if (deliveryDoomedByPlan(delivery, plan, snapshot, context, isSettledHandedOffDelivery(delivery))) {
       plan.deliveryIds.add(delivery.id);
     }
   }
@@ -327,8 +368,9 @@ function deliveryDoomedByPlan(
   plan: Pick<HistoryRotationPlan, "messageIds" | "invocationIds">,
   snapshot: RuntimeRegistrySnapshot,
   context: HistoryRotationContext = {},
+  settledHandedOff = false,
 ): boolean {
-  if (!isTerminalDeliveryStatus(delivery.status)) return false;
+  if (!isTerminalDeliveryStatus(delivery.status) && !settledHandedOff) return false;
   if (!delivery.messageId && !delivery.invocationId) return false;
 
   const messagePresent = delivery.messageId !== undefined
@@ -364,7 +406,7 @@ export function deliveryRotatedWithReferents(
   snapshot: RuntimeRegistrySnapshot,
   context: HistoryRotationContext = {},
 ): boolean {
-  if (!isTerminalDeliveryStatus(delivery.status)) return false;
+  if (!isTerminalDeliveryStatus(delivery.status) && !isHandedOffDeliveryStatus(delivery.status)) return false;
   if (!delivery.messageId && !delivery.invocationId) return false;
 
   const messagePresent = delivery.messageId !== undefined
