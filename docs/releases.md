@@ -145,6 +145,29 @@ node scripts/release-notes.mjs <version>
 `scripts/release-notes.test.mjs` fails when a section from 0.5.1 on has no
 headline bullet.
 
+## 0.8.1 evicted history anchor resilience and offline hook buffering
+
+Scout 0.8.1 keeps archived history anchors resilient after storage pruning
+evicts older partitions and preserves lifecycle hook events while the runtime
+is down. It also carries everything listed under 0.8.0, which was tagged but
+not published to npm. Install with `bun add -g @openscout/scout`.
+
+### What's changed
+
+* Degrade archived history anchors cleanly after partition eviction
+* Buffer lifecycle hook events while the runtime is down
+* Include sandboxes, workload identity, on-demand Computer and storage
+
+### Runtime resilience and hooks
+
+- `ControlPlaneHistoryReader.readLocationIfPresent()` returns `undefined` when
+  storage pruning has evicted a historical partition while continuing to fail
+  closed on corrupt present partitions. Anchored message/invocation reads,
+  startup conversation projection reconciliation, attachment GC, and journal
+  replay no longer degrade the SQLite projection after `scout storage prune`.
+- Lifecycle hook events are retained while the runtime is down and report
+  richer session details once delivered.
+
 ## 0.8.0 sandboxes, workload identity, bounded state and simpler routing
 
 Scout 0.8.0 routes asks into isolated sandbox providers with zero-secret egress
