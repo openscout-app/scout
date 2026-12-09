@@ -20,6 +20,16 @@ npx wrangler secret put SCOUT_OPERATOR_SECRET
 npx wrangler deploy
 ```
 
+Generate a strong secret from your terminal (or pipe it straight into Wrangler):
+
+```sh
+# Print a random secret to paste into the Cloudflare dashboard or prompt
+openssl rand -base64 32
+
+# Or pipe a dedicated AES-256-GCM encryption key straight into Wrangler
+openssl rand -base64 32 | npx wrangler secret put SCOUT_ENCRYPTION_KEY
+```
+
 Set **`SCOUT_OPERATOR_SECRET`** to a strong passphrase (16+ characters). It protects:
 1. OAuth 2.1 consent approvals when you connect Claude, ChatGPT, or Grok Bot.
 2. Sign-in to your built-in `/rooms` web UI.
