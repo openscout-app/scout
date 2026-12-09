@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
@@ -40,28 +41,52 @@ async function readText(path: string): Promise<string | null> {
   }
 }
 
+const LOCK_STALE_MS = 10_000;
+
 /**
- * Write `next` only if the file still holds `before`, in one rename, following a
- * symlink. The new file gets `mode`, or keeps the old file's mode, before it
- * takes the old one's place, so a reader never sees it half-written or with the
- * wrong mode.
+ * Hold `<path>.scout.lock` (a folder: mkdir is atomic) while `fn` runs, so Scout's
+ * own writers, the runtime's refresh and the CLI's apply or remove, take turns.
+ * A lock older than ten seconds belongs to a process that died and is taken over.
+ */
+async function withFileLock<T>(path: string, fn: () => Promise<T>): Promise<T> {
+  const lock = `${path}.scout.lock`;
+  await mkdir(dirname(path), { recursive: true });
+  for (let attempt = 0; ; attempt++) {
+    try { await mkdir(lock); break; } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      const age = await stat(lock).then(found => Date.now() - found.mtimeMs, () => 0);
+      if (age > LOCK_STALE_MS) { await rmdir(lock).catch(() => undefined); continue; }
+      if (attempt >= 250) throw new Error(`${path} is locked by another Scout process; try again.`);
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  }
+  try { return await fn(); } finally { await rmdir(lock).catch(() => undefined); }
+}
+
+/**
+ * Write `next` only if the file still holds `before`, in one rename, under
+ * Scout's lock. A write follows a symlink and replaces its target; a delete
+ * removes the entry itself, so a shared target stays for whoever else links it.
+ * The new file gets `mode`, or keeps the old file's mode, before it takes the
+ * old one's place, so a reader never sees it half-written or with the wrong mode.
  */
 async function writeIfUnchanged(path: string, before: string | null, next: string | null, fixedMode?: number): Promise<boolean> {
-  const target = before !== null ? await realpath(path) : path;
-  if ((await readText(target)) !== before) return false;
-  if (next === null) { await rm(target, { force: true }); return true; }
-  await mkdir(dirname(target), { recursive: true });
-  const mode = fixedMode ?? (before !== null ? (await stat(target)).mode & 0o777 : 0o644);
-  const temp = join(dirname(target), `.${basename(target)}.scout-${process.pid}-${Date.now()}.tmp`);
-  try {
-    await writeFile(temp, next, { encoding: "utf8", mode });
-    await chmod(temp, mode);
-    await rename(temp, target);
-  } catch (error) {
-    await rm(temp, { force: true }).catch(() => undefined);
-    throw error;
-  }
-  return true;
+  return withFileLock(path, async () => {
+    if ((await readText(path)) !== before) return false;
+    if (next === null) { await rm(path, { force: true }); return true; }
+    const target = before !== null ? await realpath(path) : path;
+    const mode = fixedMode ?? (before !== null ? (await stat(target)).mode & 0o777 : 0o644);
+    const temp = join(dirname(target), `.${basename(target)}.scout-${randomUUID()}.tmp`);
+    try {
+      await writeFile(temp, next, { encoding: "utf8", mode, flag: "wx" });
+      await chmod(temp, mode);
+      await rename(temp, target);
+    } catch (error) {
+      await rm(temp, { force: true }).catch(() => undefined);
+      throw error;
+    }
+    return true;
+  });
 }
 
 /**

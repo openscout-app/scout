@@ -115,17 +115,20 @@ export async function onLifecycle(input: LifecycleEvent | RawLifecycleInput): Pr
     let event: LifecycleEvent;
     if ("adapter" in input) {
       const hookKey = input.meta?.eventId ? `lce-hook-${input.adapter.harness}-${input.meta.eventId}` : undefined;
-      if (hookKey && !firstSighting(hookKey)) return;
+      if (hookKey && seenHookEvents.has(hookKey)) return;
       try {
         if (input.inputError !== undefined) throw input.inputError;
         const converted = input.adapter.toEvent(input.point, input.input);
         if (!converted) throw new Error("Adapter could not read lifecycle input");
+        // Claim the id only once the event is readable: a body that failed to arrive
+        // live must still be taken from the spool.
+        if (hookKey && !firstSighting(hookKey)) return;
         event = await withHookMeta(converted, input);
         if (hookKey) event.id = hookKey;
       } catch (error) {
-        const failed = retain(placeholder(input.adapter.harness, input.point, input.nodeId));
+        const failed = placeholder(input.adapter.harness, input.point, input.nodeId);
         if (input.replayedAt !== undefined) { failed.at = input.replayedAt; failed.replayed = true; }
-        report(failed, "adapter", error);
+        report(retain(failed), "adapter", error);
         return;
       }
     } else event = input;

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -103,4 +103,23 @@ test("refreshScript upgrades an installed hook script and leaves an absent one a
   expect(await hooks.refreshScript()).toBe(false);
   // Harness settings are the operator's: a refresh never edits them.
   expect(await readFile(settingsPath, "utf8")).toBe(settingsBefore);
+});
+
+test("remove takes out a symlinked hook script's link and leaves the shared file", async () => {
+  await hooks.run("apply");
+  const shared = join(home, "shared-lifecycle.sh");
+  await writeFile(shared, await readFile(wrapperPath, "utf8"));
+  await rm(wrapperPath);
+  await symlink(shared, wrapperPath);
+  await hooks.run("remove");
+  expect(existsSync(wrapperPath)).toBe(false);
+  expect(await readFile(shared, "utf8")).toContain(hooks.spoolPath);
+});
+
+test("a refresh racing remove does not put the hook script back", async () => {
+  await hooks.run("apply");
+  await writeFile(wrapperPath, "#!/bin/sh\n# Scout lifecycle hook 1\nexit 0\n");
+  await Promise.all([hooks.refreshScript(), hooks.run("remove"), hooks.refreshScript()]);
+  expect(existsSync(wrapperPath)).toBe(false);
+  expect(existsSync(`${wrapperPath}.scout.lock`)).toBe(false);
 });

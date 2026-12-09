@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmod, mkdtemp, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { lifecycleLastEvent, lifecycleTail, onLifecycle, setProcessStartedAt, processStartedAt } from "./index.js";
 import { hookMetaFromHeaders, resolveRawLifecycle } from "./raw.js";
 import { isScoutOwnedTurn, noteScoutFlight, resetScoutFlights } from "./scout-flights.js";
@@ -68,16 +68,18 @@ test("drops events past the age limit and staging files a dead hook left", async
 
 test("a file that cannot be read stays for the next sweep", async () => {
   const name = `${SECOND}.1.claude.Stop.json`;
-  const dir = await spoolWith([{ name, body: '{"session_id":"s"}', at: NOW }]);
+  const dir = await mkdtemp(join(tmpdir(), "scout-spool-"));
+  const target = join(dir, "..", `${basename(dir)}-target.json`);
   try {
-    await chmod(join(dir, name), 0o000);
+    // A link whose target is missing fails to read for any user, root included.
+    await symlink(target, join(dir, name));
     let dispatched = 0;
     expect(await replayLifecycleSpool(dir, async () => { dispatched++; }, NOW)).toEqual({ replayed: 0, dropped: 0 });
     expect(await readdir(dir)).toEqual([name]);
-    await chmod(join(dir, name), 0o600);
+    await writeFile(target, '{"session_id":"s"}');
     expect(await replayLifecycleSpool(dir, async () => { dispatched++; }, NOW)).toEqual({ replayed: 1, dropped: 0 });
     expect(dispatched).toBe(1);
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true }); await rm(target, { force: true }); }
 });
 
 test("a missing spool replays nothing", async () => {
@@ -106,14 +108,29 @@ test("a replayed event keeps when it happened, and the last observation does not
   expect(lifecycleLastEvent("claude", "turnFailed")).toBe(live);
 });
 
-test("a replayed turn from before a Scout flight is not taken for the flight's", () => {
-  const flight = { id: "f", state: "running" as const, output: null, summary: null, sessionId: "s", metadata: {} };
-  noteScoutFlight({ previous: null, flight: flight as never, nodeId: "n", now: 100_000 });
+test("a live event whose body did not arrive leaves its id for the spooled copy", async () => {
+  const session = "body-" + crypto.randomUUID();
+  const eventId = `${SECOND}.${Math.floor(Math.random() * 1e6)}`;
+  const resolved = resolveRawLifecycle("claude", "Stop", "node")!;
+  await onLifecycle({ ...resolved, input: null, inputError: new Error("body cut off"), nodeId: "node", meta: { eventId } });
+  await onLifecycle({ ...resolved, input: { session_id: session }, nodeId: "node", meta: { eventId }, replayedAt: SECOND * 1000 });
+  expect(lifecycleTail().filter(event => event.sessionId === session).map(event => event.id)).toEqual([`lce-hook-claude-${eventId}`]);
+});
+
+test("a replayed turn is Scout's only inside the recorded time of one of the session's flights", () => {
+  const flight = (id: string, state: "running" | "completed", startedAt: number, completedAt?: number) =>
+    ({ id, state, output: null, summary: null, sessionId: "s", metadata: {}, startedAt, ...(completedAt ? { completedAt } : {}) }) as never;
   const turn = { harness: "claude" as const, point: "turnEnd" as const, sessionId: "s" };
-  // The operator's own turn, ended long before Scout's flight began.
-  expect(isScoutOwnedTurn(turn, 10_000)).toBe(false);
-  // The harness's copy of the flight's turn.
-  expect(isScoutOwnedTurn(turn, 120_000)).toBe(true);
+  // Scout first hears of the flight a second after it started; the operator's turn ended two seconds before.
+  noteScoutFlight({ previous: null, flight: flight("a", "running", 100_000), nodeId: "n", now: 101_000 });
+  expect(isScoutOwnedTurn(turn, 98_000)).toBe(false);
+  expect(isScoutOwnedTurn(turn, 100_500)).toBe(true);
+  noteScoutFlight({ previous: null, flight: flight("a", "completed", 100_000, 110_000), nodeId: "n", now: 110_000 });
+  noteScoutFlight({ previous: null, flight: flight("b", "running", 500_000), nodeId: "n", now: 500_000 });
+  // A later flight does not erase the first one's time, and the gap between them is the operator's.
+  expect(isScoutOwnedTurn(turn, 112_000)).toBe(true);
+  expect(isScoutOwnedTurn(turn, 300_000)).toBe(false);
+  expect(isScoutOwnedTurn(turn, 600_000)).toBe(true);
 });
 
 test("hook metadata names the session process once, at session start, and the Scout agent", async () => {

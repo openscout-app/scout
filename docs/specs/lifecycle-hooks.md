@@ -190,23 +190,32 @@ event to `<runtime>/hooks/spool/<id>.<harness>.<hook point>.json`:
 - The spool holds raw prompts and tool output, so the wrapper runs with
   `umask 077`: files are 0600 and the folder 0700. The broker also sets 0700 on
   a folder an older hook made.
-- The wrapper skips the spool for an event over 64 KB (counted in bytes) and
-  when the folder already holds 2,000 files, staging files included. About
-  128 MB at most; concurrent hooks can pass the count by a few. The broker
-  removes staging files older than 5 minutes, left by a hook that died.
+- The wrapper measures the event before it writes anything, and skips the
+  spool for an event over 64 KB (counted in bytes) and when the folder already
+  holds 2,000 files, staging files included. About 128 MB at most; concurrent
+  hooks can pass the count by a few. A failed write removes its staging file,
+  and the broker removes staging files older than 5 minutes, left by a hook
+  that died.
 - The broker replays the spool on start and every 30 seconds, ordered by the
   id's second, then its pid. A replayed event keeps the time it happened as
   `at` and is marked `replayed: true`. Its pid and agent come back from the
   header; the pid is not looked up, because it may now be another process.
-- The broker takes each hook id once. A post that reached the broker but timed
-  out, and its spooled copy, are recorded once.
+- The broker takes each hook id once, when it has read the event: a post that
+  reached the broker but timed out, and its spooled copy, are recorded once,
+  and a post whose body was cut off leaves the id for its spooled copy.
 - A file is removed after its event is dispatched. A file that cannot be read
   stays for the next sweep. Events older than 24 hours are dropped unread.
-- The broker's own record of a Scout-launched turn has a start as well as an
-  end, so a replayed turn from before a flight is not taken for the flight's.
+- A harness turn is Scout's only inside the recorded start and end of one of
+  the session's flights. The broker keeps the last 16 flights per session for
+  24 hours, so a replayed turn is matched to the flight it happened under.
 
-Known limit: the wrapper still reads the harness input into memory before it
-backgrounds the work, as version 1 did.
+Known limits:
+
+- The broker remembers hook ids in memory (the last 10,000). If the broker
+  took a live event, its reply was lost, and the broker restarted before the
+  next sweep, the spooled copy is recorded again. Delivery is at least once.
+- The wrapper still reads the harness input into memory before it backgrounds
+  the work, as version 1 did.
 
 ### Install and uninstall
 
