@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { HarnessError, complete, oneShotCapabilities } from "./complete.ts";
+import { HarnessError, run, runCapabilities } from "./run.ts";
 
 const tempPaths = new Set<string>();
 const originalPath = process.env.PATH;
@@ -16,7 +16,7 @@ afterEach(() => {
 
 /** A fake `claude` that records how it was launched, then answers (or fails) once. */
 function fakeClaude(behaviour: "answer" | "exit"): { dir: string; record: string } {
-  const dir = mkdtempSync(join(tmpdir(), "scout-complete-test-"));
+  const dir = mkdtempSync(join(tmpdir(), "scout-run-test-"));
   tempPaths.add(dir);
   const record = join(dir, "record.json");
   const script = behaviour === "exit"
@@ -55,10 +55,10 @@ for await (const line of rl) {
   return { dir, record };
 }
 
-describe("complete", () => {
+describe("run", () => {
   test("runs Claude with no tools, no user MCP servers and no transcript, in a temporary folder it removes", async () => {
     const { dir, record } = fakeClaude("answer");
-    const result = await complete({
+    const result = await run({
       harness: "claude",
       systemPrompt: "Write a title.",
       input: "notes",
@@ -76,13 +76,13 @@ describe("complete", () => {
     expect(seen.args[seen.args.indexOf("--tools") + 1]).toBe("");
     expect(seen.args).toContain("--disable-slash-commands");
     expect(seen.apiKey).toBe("");
-    expect(seen.cwd).toContain("scout-complete-");
+    expect(seen.cwd).toContain("scout-run-");
     expect(existsSync(seen.cwd)).toBe(false);
   });
 
   test("keeps a caller's choices: read tools, inherited MCP, kept history, any billing", async () => {
     const { dir, record } = fakeClaude("answer");
-    await complete({
+    await run({
       harness: "claude",
       input: "notes",
       tools: "read",
@@ -102,7 +102,7 @@ describe("complete", () => {
 
   test("sends images with the input", async () => {
     const { dir, record } = fakeClaude("answer");
-    await complete({
+    await run({
       harness: "claude",
       input: "describe",
       images: [{ mimeType: "image/jpeg", data: "AAAA" }],
@@ -116,7 +116,7 @@ describe("complete", () => {
   test("fails at once with the harness's own error when it exits early", async () => {
     const { dir } = fakeClaude("exit");
     const started = Date.now();
-    const error = await complete({
+    const error = await run({
       harness: "claude",
       input: "notes",
       env: { PATH: `${dir}:${originalPath ?? ""}` },
@@ -130,8 +130,8 @@ describe("complete", () => {
   });
 
   test("refuses settings a harness cannot honour before starting anything", async () => {
-    const refused = async (options: Parameters<typeof complete>[0]) => {
-      const error = await complete(options).catch((caught: unknown) => caught);
+    const refused = async (options: Parameters<typeof run>[0]) => {
+      const error = await run(options).catch((caught: unknown) => caught);
       expect(error).toBeInstanceOf(HarnessError);
       expect((error as HarnessError).kind).toBe("unsupported_option");
       return (error as HarnessError).message;
@@ -145,9 +145,9 @@ describe("complete", () => {
   });
 
   test("says what each harness can do", () => {
-    expect(oneShotCapabilities("claude").tools).toEqual(["none", "read"]);
-    expect(oneShotCapabilities("codex")).toMatchObject({ tools: ["read"], mcpNone: true, historyNone: true, images: false });
-    expect(oneShotCapabilities("grok")).toMatchObject({ tools: ["ask-denied"], apiKeyEnv: ["XAI_API_KEY", "SCOUT_XAI_API_KEY"] });
-    expect(oneShotCapabilities("openclaw").tools).toEqual([]);
+    expect(runCapabilities("claude").tools).toEqual(["none", "read"]);
+    expect(runCapabilities("codex")).toMatchObject({ tools: ["read"], mcpNone: true, historyNone: true, images: false });
+    expect(runCapabilities("grok")).toMatchObject({ tools: ["ask-denied"], apiKeyEnv: ["XAI_API_KEY", "SCOUT_XAI_API_KEY"] });
+    expect(runCapabilities("openclaw").tools).toEqual([]);
   });
 });

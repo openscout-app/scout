@@ -1,4 +1,4 @@
-import { complete } from "@openscout/agent-sessions/local";
+import { run } from "@openscout/agent-sessions/local";
 
 import type { DecisionModel } from "./decision-synthesis.js";
 import { resolveClaudeExecutable } from "./tool-resolution.js";
@@ -77,24 +77,24 @@ export function describeJsonShape(schema: Record<string, unknown>): string {
 
 /**
  * One turn on the operator's signed-in Claude Code, through agent-sessions'
- * one-shot `complete()`: the harness's small model at low effort, no tools,
+ * `run()`: the harness's small model at low effort, no tools,
  * no MCP servers, no skills, nothing saved, in an empty temporary folder. Each
  * card is its own call, so no card sees another's text. No retries: a failed
  * turn leaves the plain ask.
  */
 export function createDecisionModel(
   env: NodeJS.ProcessEnv = process.env,
-  deps: { complete?: typeof complete } = {},
+  deps: { run?: typeof run } = {},
 ): DecisionModel | undefined {
   if (decisionSynthesisSwitchedOff(env)) return undefined;
-  if (!deps.complete && !decisionSynthesisConfigured(env)) return undefined;
+  if (!deps.run && !decisionSynthesisConfigured(env)) return undefined;
   const model = env.SCOUT_DECISION_SYNTHESIS_MODEL?.trim() || DECISION_SYNTHESIS_MODEL;
-  const run = deps.complete ?? complete;
+  const runTurn = deps.run ?? run;
   return {
     model,
     via: "claude-cli",
     async extract({ system, prompt, schema }) {
-      const { text } = await run({
+      const { text } = await runTurn({
         harness: "claude",
         model,
         effort: "low",

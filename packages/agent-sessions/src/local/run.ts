@@ -23,10 +23,10 @@ import {
 } from "./index.js";
 
 /** What a one-shot call may use. `least` is the tightest level the harness offers. */
-export type CompleteTools = "none" | "read" | "least";
-export type CompleteToolsApplied = "none" | "read" | "ask-denied";
+export type RunTools = "none" | "read" | "least";
+export type RunToolsApplied = "none" | "read" | "ask-denied";
 
-export type CompleteOptions = {
+export type RunOptions = {
   harness: LocalAgentHarness;
   input: string;
   systemPrompt?: string;
@@ -36,7 +36,7 @@ export type CompleteOptions = {
   /** Reasoning effort as the harness names it (`low`, `medium`, `high`, …). The harness validates it. */
   effort?: string;
   /** Default "least". */
-  tools?: CompleteTools;
+  tools?: RunTools;
   /** "none" keeps the user's MCP servers out of the call. Default "none". */
   mcp?: "none" | "inherit";
   /** "none" writes nothing to the harness's own session history. Default "none". */
@@ -51,13 +51,13 @@ export type CompleteOptions = {
   signal?: AbortSignal;
 };
 
-export type CompleteResult = {
+export type RunResult = {
   text: string;
   harness: LocalAgentHarness;
   /** The model the harness reported, or the one asked for. */
   model?: string;
   /** The tool level the call actually ran with. */
-  tools: CompleteToolsApplied;
+  tools: RunToolsApplied;
   usage?: LocalAgentUsage;
   durationMs: number;
 };
@@ -83,9 +83,9 @@ export class HarnessError extends Error {
 }
 
 /** What a harness can honour in a one-shot call. */
-export type OneShotCapabilities = {
+export type RunCapabilities = {
   /** Tool levels it can run with, tightest first. `ask-denied` only refuses tools that ask permission. */
-  tools: CompleteToolsApplied[];
+  tools: RunToolsApplied[];
   mcpNone: boolean;
   historyNone: boolean;
   images: boolean;
@@ -95,14 +95,14 @@ export type OneShotCapabilities = {
   apiKeyEnv: string[];
 };
 
-const ACP_ASK_DENIED: Pick<OneShotCapabilities, "tools" | "mcpNone" | "historyNone" | "images"> = {
+const ACP_ASK_DENIED: Pick<RunCapabilities, "tools" | "mcpNone" | "historyNone" | "images"> = {
   tools: ["ask-denied"],
   mcpNone: false,
   historyNone: false,
   images: false,
 };
 
-const CAPABILITIES: Record<string, OneShotCapabilities> = {
+const CAPABILITIES: Record<string, RunCapabilities> = {
   claude: {
     tools: ["none", "read"],
     mcpNone: true,
@@ -131,7 +131,7 @@ const CAPABILITIES: Record<string, OneShotCapabilities> = {
   cursor: { ...ACP_ASK_DENIED, model: false, effort: false, apiKeyEnv: [] },
 };
 
-const NO_CAPABILITIES: OneShotCapabilities = {
+const NO_CAPABILITIES: RunCapabilities = {
   tools: [],
   mcpNone: false,
   historyNone: false,
@@ -141,16 +141,16 @@ const NO_CAPABILITIES: OneShotCapabilities = {
   apiKeyEnv: [],
 };
 
-export function oneShotCapabilities(harness: LocalAgentHarness): OneShotCapabilities {
+export function runCapabilities(harness: LocalAgentHarness): RunCapabilities {
   return CAPABILITIES[harness] ?? NO_CAPABILITIES;
 }
 
 const DEFAULT_TIMEOUT_MS = 90_000;
 
 /** Check every setting against the harness before anything starts. */
-function plan(options: CompleteOptions): { tools: CompleteToolsApplied; caps: OneShotCapabilities } {
+function plan(options: RunOptions): { tools: RunToolsApplied; caps: RunCapabilities } {
   const { harness } = options;
-  const caps = oneShotCapabilities(harness);
+  const caps = runCapabilities(harness);
   const refuse = (what: string): never => {
     throw new HarnessError("unsupported_option", harness, `${harness} cannot ${what} in a one-shot call.`);
   };
@@ -169,10 +169,10 @@ function plan(options: CompleteOptions): { tools: CompleteToolsApplied; caps: On
   if (options.images?.length && !caps.images) refuse("take images");
   if (options.model && !caps.model) refuse("choose a model");
   if (options.effort && !caps.effort) refuse("set reasoning effort");
-  return { tools: tools as CompleteToolsApplied, caps };
+  return { tools: tools as RunToolsApplied, caps };
 }
 
-function adapterOptionsFor(harness: LocalAgentHarness, tools: CompleteToolsApplied, options: CompleteOptions): Record<string, unknown> {
+function adapterOptionsFor(harness: LocalAgentHarness, tools: RunToolsApplied, options: RunOptions): Record<string, unknown> {
   const mcpNone = (options.mcp ?? "none") === "none";
   const historyNone = (options.history ?? "none") === "none";
   if (harness === "claude") {
@@ -208,7 +208,7 @@ function classify(harness: LocalAgentHarness, error: unknown): HarnessError {
   return new HarnessError(kind, harness, message, { cause: error });
 }
 
-export async function complete(options: CompleteOptions): Promise<CompleteResult> {
+export async function run(options: RunOptions): Promise<RunResult> {
   const { harness } = options;
   const { tools, caps } = plan(options);
   const started = Date.now();
@@ -220,8 +220,8 @@ export async function complete(options: CompleteOptions): Promise<CompleteResult
     for (const name of caps.apiKeyEnv) env[name] = "";
   }
 
-  const ownCwd = options.cwd ? null : await mkdtemp(join(tmpdir(), "scout-complete-"));
-  const sessionId = `complete-${randomUUID()}`;
+  const ownCwd = options.cwd ? null : await mkdtemp(join(tmpdir(), "scout-run-"));
+  const sessionId = `run-${randomUUID()}`;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   let client: Awaited<ReturnType<typeof createLocalAgentClient>> | undefined;
   try {

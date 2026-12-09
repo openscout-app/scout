@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import type { complete } from "@openscout/agent-sessions/local";
+import type { run } from "@openscout/agent-sessions/local";
 
 import {
   normalizeOneShotModel,
@@ -37,24 +37,24 @@ describe("one-shot prompt planning", () => {
 });
 
 describe("runOneShotPrompt", () => {
-  type Call = Parameters<typeof complete>[0];
-  /** A stand-in for agent-sessions' complete(): records each call, answers per harness. */
-  function fakeComplete(answers: Partial<Record<string, string | Error>>) {
+  type Call = Parameters<typeof run>[0];
+  /** A stand-in for agent-sessions' run(): records each call, answers per harness. */
+  function fakeRun(answers: Partial<Record<string, string | Error>>) {
     const calls: Call[] = [];
-    const run = (async (options: Call) => {
+    const fake = (async (options: Call) => {
       calls.push(options);
       const answer = answers[options.harness];
       if (answer instanceof Error) throw answer;
       if (answer === undefined) throw new Error(`${options.harness} not set up`);
       return { text: answer, harness: options.harness, tools: "none", durationMs: 1,
         usage: { inputTokens: 5, outputTokens: 1, costUsd: 0.01 } };
-    }) as typeof complete;
-    return { calls, run };
+    }) as typeof run;
+    return { calls, run: fake };
   }
 
   test("no access asks for the least each harness allows, in its own scratch folder", async () => {
-    const fake = fakeComplete({ claude: "hi" });
-    const result = await runOneShotPrompt({ prompt: "hello", system: "be brief", effort: "high" }, { complete: fake.run });
+    const fake = fakeRun({ claude: "hi" });
+    const result = await runOneShotPrompt({ prompt: "hello", system: "be brief", effort: "high" }, { run: fake.run });
     expect(result).toMatchObject({ schema: "scout.prompt/v1", text: "hi", harness: "claude", model: "sonnet", access: "none",
       usage: { inputTokens: 5, outputTokens: 1, costUsd: 0.01 } });
     expect(fake.calls[0]).toMatchObject({ harness: "claude", input: "hello", systemPrompt: "be brief", model: "sonnet", effort: "high", tools: "least" });
@@ -62,21 +62,21 @@ describe("runOneShotPrompt", () => {
   });
 
   test("read access reads the given folder", async () => {
-    const fake = fakeComplete({ codex: "ok" });
-    await runOneShotPrompt({ prompt: "hello", harness: "codex", model: "astra", access: "read", cwd: "/work" }, { complete: fake.run });
+    const fake = fakeRun({ codex: "ok" });
+    await runOneShotPrompt({ prompt: "hello", harness: "codex", model: "astra", access: "read", cwd: "/work" }, { run: fake.run });
     expect(fake.calls[0]).toMatchObject({ harness: "codex", model: "gpt-6-astra", tools: "read", cwd: "/work" });
   });
 
   test("falls back to the other harness and reports why", async () => {
-    const fake = fakeComplete({ claude: new Error("quota exhausted"), codex: "codex answer" });
-    const result = await runOneShotPrompt({ prompt: "hello" }, { complete: fake.run });
+    const fake = fakeRun({ claude: new Error("quota exhausted"), codex: "codex answer" });
+    const result = await runOneShotPrompt({ prompt: "hello" }, { run: fake.run });
     expect(result).toMatchObject({ text: "codex answer", harness: "codex", model: "gpt-6-luna" });
     expect(result.fallbacks).toEqual([{ harness: "claude", error: "quota exhausted" }]);
   });
 
   test("a pinned harness does not fall back", async () => {
-    const fake = fakeComplete({ claude: new Error("quota exhausted"), codex: "unused" });
-    await expect(runOneShotPrompt({ prompt: "hello", harness: "claude" }, { complete: fake.run }))
+    const fake = fakeRun({ claude: new Error("quota exhausted"), codex: "unused" });
+    await expect(runOneShotPrompt({ prompt: "hello", harness: "claude" }, { run: fake.run }))
       .rejects.toThrow("claude: quota exhausted");
     expect(fake.calls).toHaveLength(1);
   });

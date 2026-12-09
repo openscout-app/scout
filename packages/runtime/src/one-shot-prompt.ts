@@ -1,6 +1,6 @@
 /**
  * One-shot prompts through the operator's own coding agents, Claude Code or
- * Codex, by agent-sessions' `complete()`. Nothing is stored: no Scout record,
+ * Codex, by agent-sessions' `run()`. Nothing is stored: no Scout record,
  * no harness session. The harness that runs pays from its own plan.
  *
  * Access is narrow by default. `none` gives the model no tools and an empty
@@ -10,7 +10,7 @@
 
 import { resolve } from "node:path";
 
-import { complete, normalizeCodexModelValue } from "@openscout/agent-sessions/local";
+import { normalizeCodexModelValue, run } from "@openscout/agent-sessions/local";
 
 import type { RuntimeEnv } from "./portable-types.js";
 
@@ -98,11 +98,11 @@ export function planOneShotHarnesses(input: Pick<OneShotPromptInput, "harness" |
 }
 
 type Attempt = { text: string; model: string; usage: OneShotPromptUsage | null };
-type Complete = typeof complete;
+type Run = typeof run;
 
 /** One harness, one answer, through agent-sessions' one-shot call. */
 async function runHarness(
-  run: Complete,
+  runTurn: Run,
   harness: OneShotHarness,
   input: OneShotPromptInput,
   model: string,
@@ -110,7 +110,7 @@ async function runHarness(
   env: RuntimeEnv,
   timeoutMs: number,
 ): Promise<Attempt> {
-  const result = await run({
+  const result = await runTurn({
     harness,
     input: input.prompt,
     ...(input.system ? { systemPrompt: input.system } : {}),
@@ -137,7 +137,7 @@ async function runHarness(
 /** One prompt, one answer. Tries the planned harnesses in order until one answers. */
 export async function runOneShotPrompt(
   input: OneShotPromptInput,
-  dependencies: { complete?: Complete } = {},
+  dependencies: { run?: Run } = {},
 ): Promise<OneShotPromptResult> {
   if (!input.prompt.trim()) throw new OneShotPromptError("prompt is empty", []);
   const access = input.access ?? "none";
@@ -151,7 +151,7 @@ export async function runOneShotPrompt(
     if (input.signal?.aborted) break;
     const model = normalizeOneShotModel(harness, input.model);
     try {
-      const result = await runHarness(dependencies.complete ?? complete, harness, input, model, access, env, timeoutMs);
+      const result = await runHarness(dependencies.run ?? run, harness, input, model, access, env, timeoutMs);
       return { schema: ONE_SHOT_PROMPT_SCHEMA, text: result.text, harness, model: result.model, access,
         durationMs: Date.now() - started, usage: result.usage, fallbacks };
     } catch (error) {

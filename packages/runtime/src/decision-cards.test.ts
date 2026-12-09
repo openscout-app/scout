@@ -12,7 +12,7 @@ import type {
 
 import { BrokerDecisionCardService, DecisionAnswerError } from "./broker-decision-cards.js";
 import { bindDecisionCard, decisionPictureAttachmentId, imagePixelSize } from "./decision-card-binding.js";
-import type { complete } from "@openscout/agent-sessions/local";
+import type { run } from "@openscout/agent-sessions/local";
 import { DECISION_SYNTHESIS_MODEL, createDecisionModel, decisionSynthesisConfigured, parseHarnessJson } from "./decision-synthesis-model.js";
 import {
   cardFromModelOutput,
@@ -167,21 +167,21 @@ describe("synthesis plumbing", () => {
   });
 
   test("SCOUT_DECISION_SYNTHESIS=0 or off turns synthesis off", () => {
-    const run = (async () => ({ text: "{}", harness: "claude", tools: "none", durationMs: 1 })) as unknown as typeof complete;
-    expect(createDecisionModel({ SCOUT_DECISION_SYNTHESIS: "0" }, { complete: run })).toBeUndefined();
-    expect(createDecisionModel({ SCOUT_DECISION_SYNTHESIS: "off" }, { complete: run })).toBeUndefined();
-    expect(createDecisionModel({}, { complete: run })).toBeDefined();
+    const fake = (async () => ({ text: "{}", harness: "claude", tools: "none", durationMs: 1 })) as unknown as typeof run;
+    expect(createDecisionModel({ SCOUT_DECISION_SYNTHESIS: "0" }, { run: fake })).toBeUndefined();
+    expect(createDecisionModel({ SCOUT_DECISION_SYNTHESIS: "off" }, { run: fake })).toBeUndefined();
+    expect(createDecisionModel({}, { run: fake })).toBeDefined();
     expect(decisionSynthesisConfigured({ SCOUT_DECISION_SYNTHESIS: "0" })).toBe(false);
     expect(decisionSynthesisConfigured({ SCOUT_DECISION_SYNTHESIS: "off" })).toBe(false);
   });
 
   test("one Claude one-shot per card: small model, low effort, no tools, the shape in the system prompt", async () => {
-    const calls: Array<Parameters<typeof complete>[0]> = [];
-    const run = (async (options: Parameters<typeof complete>[0]) => {
+    const calls: Array<Parameters<typeof run>[0]> = [];
+    const fake = (async (options: Parameters<typeof run>[0]) => {
       calls.push(options);
       return { text: "```json\n" + JSON.stringify(MERGE_OUTPUT) + "\n```", harness: "claude", tools: "none", durationMs: 1 };
-    }) as unknown as typeof complete;
-    const model = createDecisionModel({ SCOUT_DECISION_SYNTHESIS_MODEL: "claude-haiku-5-5" }, { complete: run })!;
+    }) as unknown as typeof run;
+    const model = createDecisionModel({ SCOUT_DECISION_SYNTHESIS_MODEL: "claude-haiku-5-5" }, { run: fake })!;
     expect(model.model).toBe("claude-haiku-5-5");
     expect(model.via).toBe("claude-cli");
     const result = await synthesizeDecisionCard(MERGE_ASK, model);
@@ -194,12 +194,12 @@ describe("synthesis plumbing", () => {
     expect(systemPrompt).toContain("\"pick\": null or {");
     expect(systemPrompt).toContain("- options[].quote: The exact words");
     expect(systemPrompt).not.toContain("additionalProperties");
-    expect(createDecisionModel({}, { complete: run })!.model).toBe(DECISION_SYNTHESIS_MODEL);
+    expect(createDecisionModel({}, { run: fake })!.model).toBe(DECISION_SYNTHESIS_MODEL);
   });
 
   test("a failed harness turn leaves the plain ask", async () => {
-    const run = (async () => { throw new Error("claude exited with code 1: not signed in"); }) as unknown as typeof complete;
-    const model = createDecisionModel({}, { complete: run })!;
+    const fake = (async () => { throw new Error("claude exited with code 1: not signed in"); }) as unknown as typeof run;
+    const model = createDecisionModel({}, { run: fake })!;
     const result = await synthesizeDecisionCard(MERGE_ASK, model);
     expect(result).toMatchObject({ outcome: "failed", error: "claude exited with code 1: not signed in" });
   });

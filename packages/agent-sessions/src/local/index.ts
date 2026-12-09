@@ -1150,13 +1150,13 @@ export async function completeLocalAgentTurn(
 }
 
 export {
-  complete,
-  oneShotCapabilities,
+  run,
+  runCapabilities,
   HarnessError,
-  type CompleteOptions,
-  type CompleteResult,
-  type CompleteTools,
-  type CompleteToolsApplied,
+  type RunOptions,
+  type RunResult,
+  type RunTools,
+  type RunToolsApplied,
   type HarnessErrorKind,
-  type OneShotCapabilities,
-} from "./complete.js";
+  type RunCapabilities,
+} from "./run.js";
