@@ -438,6 +438,10 @@ import {
   resolveStableLocalNodeId,
 } from "./node-identity.js";
 import {
+  loadOrCreateWorkloadSigningKeySet,
+  workloadSigningJwks,
+} from "./workload-grant.js";
+import {
   createMeshBindController,
   readPersistedAdvertiseScope,
   type MeshBindController,
@@ -776,6 +780,7 @@ const agentRosterService = routeAliasDatabase
 const nodeIdentity = loadOrCreateNodeIdentity();
 const nodeIdentityKeyId = nodeKeyId(nodeIdentity.publicKey);
 const nodeIdentityFingerprint = nodeFingerprint(nodeIdentity.publicKey);
+const workloadSigningKeySet = loadOrCreateWorkloadSigningKeySet();
 const brokerBootedAt = Date.now();
 // Each agent turn dispatched for an ask carries a credential signed by this
 // node key, so an action can name its turn and nothing else can claim it.
@@ -4788,6 +4793,9 @@ const routeRequest = createBrokerHttpRouter({
   shows: { store: showStore, snapshot: () => runtime.snapshot() },
   onRoleStageController: (controller) => { roleStageController = controller; },
   verifyTurnCredential: verifyTurnCredentialHere,
+  workloadGrantDiscovery: {
+    jwks: () => workloadSigningJwks(workloadSigningKeySet),
+  },
   searchSessionKnowledge: searchLocalSessionKnowledge,
   posts: { store: postStore, shows: showStore, snapshot: () => runtime.snapshot(), authorName: postAuthorName },
   routines: { runner: routineRunner },

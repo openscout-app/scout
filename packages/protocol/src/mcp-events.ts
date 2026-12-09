@@ -10,10 +10,28 @@ type GatewayPrincipal<K extends "oauth" | "agent_token"> = {
   agentId: string;
 };
 
+/**
+ * Verified Workload Authorization Grant (RFC 7523 `oauth-wag+jwt`) boundary
+ * identity. Carries the verified issuer and opaque subject; never carries
+ * raw JWT assertions or signing material.
+ */
+export type WorkloadGrantPrincipal = {
+  kind: "workload_grant";
+  id: string;
+  issuer: string;
+  subject: string;
+  nickname?: string;
+  userId?: string;
+  ownerKey: string;
+  node: string;
+  agentId: string;
+};
+
 /** Identity established at a trusted boundary. Never carries proof material. */
 export type ScoutPrincipal =
   | GatewayPrincipal<"oauth">
   | GatewayPrincipal<"agent_token">
+  | WorkloadGrantPrincipal
   | { kind: "local_process"; transport: "loopback" | "unix-socket"; pid?: number }
   | { kind: "local_operator" }
   | { kind: "mesh_peer"; keyId: string; tier: "observe" | "control" }
@@ -22,8 +40,8 @@ export type ScoutPrincipal =
   | ({ kind: "hub_runner" } & Pick<HubSessionMeta, "hostId" | "spaceId" | "ownerId" | "sessionId">)
   | ({ kind: "turn" } & Pick<TurnCredentialClaims, "id" | "issuerKeyId" | "nodeId" | "agentId" | "invocationId" | "flightId">);
 
-/** The public gateway's original wire contract; it cannot assert a local identity. */
-export type McpEventPrincipal = Extract<ScoutPrincipal, { kind: "oauth" | "agent_token" }>;
+/** The public gateway's wire contract; it cannot assert a local identity. */
+export type McpEventPrincipal = Extract<ScoutPrincipal, { kind: "oauth" | "agent_token" | "workload_grant" }>;
 
 export interface McpEventDelivery {
   id: string;
