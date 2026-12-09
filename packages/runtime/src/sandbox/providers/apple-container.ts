@@ -350,7 +350,8 @@ export class AppleContainerSandboxProvider implements SandboxProvider {
     if (!input.to || !input.to.startsWith("/") || input.to.includes("\0")) {
       throw new Error(`Invalid Apple container copyIn target: ${input.to}`);
     }
-    const fh = await open(input.tarPath, fsConstants.O_RDONLY);
+    const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0);
+    const fh = await open(input.tarPath, openFlags);
     try {
       const st = await fh.stat();
       if (!st.isFile()) {

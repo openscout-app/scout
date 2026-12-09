@@ -376,6 +376,47 @@ describe("startEgressSidecarRelay", () => {
         },
       ),
     ).rejects.toThrow(/must resolve to exactly one local interface address/);
+
+    // Explicit non-wildcard bindHost MUST NOT bypass bindAlias resolution or conflict with the resolved lease IP.
+    await expect(
+      resolveLeaseBindHost(
+        { bindHost: "192.0.2.2", bindAlias: "scout-egress" },
+        {
+          dnsLookup: async () => {
+            throw new Error("ENOTFOUND");
+          },
+          networkInterfaces: () => ({
+            eth0: [{ address: "172.20.0.2", netmask: "255.255.0.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "172.20.0.2/16" }],
+          }),
+        },
+      ),
+    ).rejects.toThrow(/Failed to resolve OPENSCOUT_EGRESS_BIND_ALIAS/);
+
+    await expect(
+      resolveLeaseBindHost(
+        { bindHost: "192.0.2.2", bindAlias: "scout-egress" },
+        {
+          dnsLookup: async () => [{ address: "172.20.0.2", family: 4 }],
+          networkInterfaces: () => ({
+            eth0: [{ address: "172.20.0.2", netmask: "255.255.0.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "172.20.0.2/16" }],
+            eth1: [{ address: "192.0.2.2", netmask: "255.255.255.0", family: "IPv4", mac: "00:00:00:00:00:01", internal: false, cidr: "192.0.2.2/24" }],
+          }),
+        },
+      ),
+    ).rejects.toThrow(/Conflicting OPENSCOUT_EGRESS_BIND_HOST/);
+
+    // Explicit bindHost matching the resolved lease IP is permitted.
+    await expect(
+      resolveLeaseBindHost(
+        { bindHost: "172.20.0.2", bindAlias: "scout-egress" },
+        {
+          dnsLookup: async () => [{ address: "172.20.0.2", family: 4 }],
+          networkInterfaces: () => ({
+            eth0: [{ address: "172.20.0.2", netmask: "255.255.0.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "172.20.0.2/16" }],
+          }),
+        },
+      ),
+    ).resolves.toBe("172.20.0.2");
   });
 
   test("bridge mode probes Unix socket connectivity before reporting ready (fails fast on EACCES/unconnectable socket)", async () => {

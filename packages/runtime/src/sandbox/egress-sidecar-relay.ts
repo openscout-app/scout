@@ -168,9 +168,6 @@ export async function resolveLeaseBindHost(
   if (!config.bindAlias) {
     return config.bindHost;
   }
-  if (config.bindHost && !isWildcardBindHost(config.bindHost)) {
-    return config.bindHost;
-  }
 
   const lookup = options.dnsLookup ?? defaultAliasDnsLookup;
   const getInterfaces = options.networkInterfaces ?? networkInterfaces;
@@ -206,7 +203,17 @@ export async function resolveLeaseBindHost(
       `OPENSCOUT_EGRESS_BIND_ALIAS '${config.bindAlias}' must resolve to exactly one local interface address (matched ${matched.length}).`,
     );
   }
-  return matched[0]!;
+  const resolvedIp = matched[0]!;
+  if (
+    config.bindHost
+    && !isWildcardBindHost(config.bindHost)
+    && config.bindHost.trim().toLowerCase() !== resolvedIp.toLowerCase()
+  ) {
+    throw new Error(
+      `Conflicting OPENSCOUT_EGRESS_BIND_HOST '${config.bindHost}' does not match resolved OPENSCOUT_EGRESS_BIND_ALIAS '${config.bindAlias}' (${resolvedIp}).`,
+    );
+  }
+  return resolvedIp;
 }
 
 /**

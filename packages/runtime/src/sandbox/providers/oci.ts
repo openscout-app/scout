@@ -82,6 +82,10 @@ export type OciSandboxProviderOptions = {
   hostArch?: string;
   /** Injectable command runner for tests. */
   runCommand?: OciCommandRunner;
+  /** Maximum time to wait for sidecar readiness after `start` (default: 10000ms). */
+  sidecarReadyTimeoutMs?: number;
+  /** Poll interval while waiting for sidecar readiness (default: 100ms). */
+  sidecarReadyPollMs?: number;
 };
 
 const defaultRunCommand: OciCommandRunner = async (binary, args, options) => {
@@ -388,6 +392,8 @@ export class OciSandboxProvider implements SandboxProvider {
   private readonly hostPlatform: NodeJS.Platform;
   private readonly hostArch: string;
   private readonly run: OciCommandRunner;
+  private readonly sidecarReadyTimeoutMs: number;
+  private readonly sidecarReadyPollMs: number;
   private readonly authBridgeCleanups = new Map<string, () => Promise<void>>();
 
   constructor(options: OciSandboxProviderOptions = {}) {
@@ -398,6 +404,8 @@ export class OciSandboxProvider implements SandboxProvider {
     this.hostPlatform = options.hostPlatform ?? process.platform;
     this.hostArch = options.hostArch ?? process.arch;
     this.run = options.runCommand ?? defaultRunCommand;
+    this.sidecarReadyTimeoutMs = options.sidecarReadyTimeoutMs ?? 10_000;
+    this.sidecarReadyPollMs = options.sidecarReadyPollMs ?? 100;
   }
 
   private withContext(args: string[], context?: string): string[] {
@@ -453,6 +461,113 @@ export class OciSandboxProvider implements SandboxProvider {
       throw new Error("Unable to determine host UID/GID for Linux sidecar bridge socket.");
     }
     return `${process.getuid()}:${process.getgid()}`;
+  }
+
+  /**
+   * Wait for the detached egress sidecar container to emit its structured
+   * `listening` event, detecting early exit (such as bridge socket `EACCES` or
+   * bind-alias failure) immediately and surfacing its diagnostic so `create()`
+   * rolls back cleanly rather than returning a harness with a dead proxy.
+   */
+  private async waitForSidecarReady(
+    sidecarResourceId: string,
+    leaseId: string,
+    context: string,
+  ): Promise<void> {
+    const deadline = Date.now() + this.sidecarReadyTimeoutMs;
+
+    const extractLogDiagnostic = (stdout: string, stderr: string): string => {
+      const combined = `${stdout}\n${stderr}`;
+      const lines = combined
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        const line = lines[i]!;
+        if (line.startsWith("{") && line.endsWith("}")) {
+          try {
+            const parsed = JSON.parse(line) as Record<string, unknown>;
+            if (typeof parsed.message === "string" && parsed.message.trim()) {
+              return parsed.message.trim();
+            }
+          } catch {
+            // Fall through to raw text.
+          }
+        }
+      }
+      return lines.slice(-3).join(" | ") || "no sidecar diagnostic output";
+    };
+
+    const hasListeningEvent = (stdout: string): boolean => {
+      for (const rawLine of stdout.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line.startsWith("{") || !line.endsWith("}")) continue;
+        try {
+          const parsed = JSON.parse(line) as Record<string, unknown>;
+          if (
+            parsed.service === "scout-egress-sidecar"
+            && parsed.event === "listening"
+            && (parsed.leaseId === undefined || parsed.leaseId === leaseId)
+          ) {
+            return true;
+          }
+        } catch {
+          // Ignore non-JSON lines.
+        }
+      }
+      return false;
+    };
+
+    let lastDiagnostic = "sidecar did not report listening before deadline";
+    while (true) {
+      const inspectRes = await this.run(
+        this.binary,
+        this.withContext(
+          ["inspect", "--format", "{{.State.Running}}|{{.State.ExitCode}}|{{.State.Status}}", sidecarResourceId],
+          context,
+        ),
+        { timeoutMs: 5_000 },
+      );
+      if (inspectRes.exitCode !== 0) {
+        throw new Error(
+          `Failed to inspect OCI egress sidecar ${sidecarResourceId} readiness: ${inspectRes.stderr.trim() || `exit ${inspectRes.exitCode}`}`,
+        );
+      }
+
+      const [runningRaw, exitCodeRaw, statusRaw] = inspectRes.stdout.trim().split("|");
+      const running = runningRaw?.trim().toLowerCase() === "true";
+      const status = statusRaw?.trim().toLowerCase() ?? "";
+
+      const logsRes = await this.run(
+        this.binary,
+        this.withContext(["logs", "--tail", "20", sidecarResourceId], context),
+        { timeoutMs: 5_000 },
+      );
+      const logStdout = logsRes.stdout;
+      const logStderr = logsRes.stderr;
+      const diag = extractLogDiagnostic(logStdout, logStderr);
+      if (diag !== "no sidecar diagnostic output") {
+        lastDiagnostic = diag;
+      }
+
+      if (!running || status === "exited" || status === "dead") {
+        throw new Error(
+          `OCI egress sidecar ${sidecarResourceId} exited before listening (status=${status || "stopped"}, exitCode=${exitCodeRaw?.trim() || "unknown"}): ${diag}`,
+        );
+      }
+
+      if (logsRes.exitCode === 0 && hasListeningEvent(logStdout)) {
+        return;
+      }
+
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error(
+          `OCI egress sidecar ${sidecarResourceId} failed to become ready within ${this.sidecarReadyTimeoutMs}ms: ${lastDiagnostic}`,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, Math.min(this.sidecarReadyPollMs, remaining)));
+    }
   }
 
   async health(context?: string): Promise<SandboxProviderHealth> {
@@ -831,6 +946,8 @@ export class OciSandboxProvider implements SandboxProvider {
             `Failed to start OCI egress sidecar ${sidecarResourceId}: ${sidecarStartRes.stderr.trim()}`,
           );
         }
+
+        await this.waitForSidecarReady(sidecarResourceId, spec.leaseId, context);
 
         egressProxyUrl = `http://${EGRESS_SIDECAR_ALIAS}:${this.egressSidecar.listenPort}`;
         sidecarEnv = {

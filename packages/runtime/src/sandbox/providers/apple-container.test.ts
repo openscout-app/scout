@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SandboxProcess, SandboxSpec } from "@openscout/protocol";
 
+import { execSystemFile } from "../../system-probes/exec.js";
 import { AppleContainerSandboxProvider } from "./apple-container.js";
 import type { OciCommandResult, OciCommandRunner } from "./oci.js";
 
@@ -279,6 +280,17 @@ describe("AppleContainerSandboxProvider", () => {
     // Directory path MUST also reject before spawning any child process.
     await expect(provider.copyIn(handle, { tarPath: dir, to: "/workspace" })).rejects.toThrow(/regular file/);
     expect(execCount).toBe(0);
+
+    // FIFO with no writer MUST reject promptly (non-blocking open) with zero children spawned.
+    if (process.platform !== "win32") {
+      const fifoPath = join(dir, "no-writer.fifo");
+      const mkfifoRes = await execSystemFile("mkfifo", [fifoPath], { timeoutMs: 5_000 });
+      expect(mkfifoRes.exitCode).toBe(0);
+      const started = Date.now();
+      await expect(provider.copyIn(handle, { tarPath: fifoPath, to: "/workspace" })).rejects.toThrow(/regular file/);
+      expect(Date.now() - started).toBeLessThan(1_000);
+      expect(execCount).toBe(0);
+    }
 
     // Mid-transfer stdin failure MUST kill the child (SIGKILL) and await exitCode (reap).
     let killedWith: string | undefined;

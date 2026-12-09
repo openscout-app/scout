@@ -667,6 +667,16 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
         if (failHarnessStart && args.includes("start") && args.includes("ctr-harness-789")) {
           return { stdout: "", stderr: "boom", exitCode: 1 };
         }
+        if (args.includes("inspect") && args.includes("ctr-sidecar-456")) {
+          return { stdout: "true|0|running\n", stderr: "", exitCode: 0 };
+        }
+        if (args.includes("logs") && args.includes("ctr-sidecar-456")) {
+          return {
+            stdout: `${JSON.stringify({ service: "scout-egress-sidecar", event: "listening", leaseId: "sbx-oci-1", port: 18080 })}\n`,
+            stderr: "",
+            exitCode: 0,
+          };
+        }
         if (args.includes("inspect")) {
           return { stdout: "ghcr.io/openscout/sandbox@sha256:abc123\n", stderr: "", exitCode: 0 };
         }
@@ -888,6 +898,14 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
         if (args.includes("network") && args.includes("create")) return { stdout: "net-int-1\n", stderr: "", exitCode: 0 };
         if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-1\n", stderr: "", exitCode: 0 };
         if (args.includes("create") && args.some((a) => a.includes("role=harness"))) return { stdout: "ctr-h-1\n", stderr: "", exitCode: 0 };
+        if (args.includes("inspect") && args.includes("ctr-sc-1")) return { stdout: "true|0|running\n", stderr: "", exitCode: 0 };
+        if (args.includes("logs") && args.includes("ctr-sc-1")) {
+          return {
+            stdout: `${JSON.stringify({ service: "scout-egress-sidecar", event: "listening", leaseId: "sbx-standalone-1", port: 18080 })}\n`,
+            stderr: "",
+            exitCode: 0,
+          };
+        }
         return { stdout: "ok\n", stderr: "", exitCode: 0 };
       },
     });
@@ -939,6 +957,14 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
           if (args.includes("network") && args.includes("create")) return { stdout: "net-linux-1\n", stderr: "", exitCode: 0 };
           if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-linux\n", stderr: "", exitCode: 0 };
           if (args.includes("create") && args.some((a) => a.includes("role=harness"))) return { stdout: "ctr-h-linux\n", stderr: "", exitCode: 0 };
+          if (args.includes("inspect") && args.includes("ctr-sc-linux")) return { stdout: "true|0|running\n", stderr: "", exitCode: 0 };
+          if (args.includes("logs") && args.includes("ctr-sc-linux")) {
+            return {
+              stdout: `${JSON.stringify({ service: "scout-egress-sidecar", event: "listening", leaseId: "sbx-linux-uid", port: 18080 })}\n`,
+              stderr: "",
+              exitCode: 0,
+            };
+          }
           return { stdout: "ok\n", stderr: "", exitCode: 0 };
         },
       });
@@ -987,5 +1013,46 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
       makeLinuxOci(["name=seccomp,profile=builtin", "name=userns"], usernsCmds).create(linuxSpec),
     ).rejects.toThrow(/userns-remap/);
     expect(usernsCmds.some((c) => c.includes("create") && c.some((a) => a.includes("role=sidecar")))).toBe(false);
+
+    // 3. Detached `docker start` returns 0, but sidecar entrypoint exits before listening
+    // (e.g. Unix bridge EACCES) -> create() detects early exit, surfaces diagnostic, and rolls back.
+    const crashCmds: string[][] = [];
+    let crashBridgeCleaned = 0;
+    const ociCrash = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      sidecarReadyTimeoutMs: 500,
+      sidecarReadyPollMs: 10,
+      egressSidecar: {
+        image: "ghcr.io/openscout/egress-sidecar@sha256:def456",
+        prepareAuthBridge: async () => ({
+          hostSocketPath: sockPath,
+          cleanup: async () => {
+            crashBridgeCleaned += 1;
+          },
+        }),
+      },
+      runCommand: async (_bin, args) => {
+        crashCmds.push([...args]);
+        if (args.includes("network") && args.includes("create")) return { stdout: "net-crash-1\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-crash\n", stderr: "", exitCode: 0 };
+        if (args.includes("start") && args.includes("ctr-sc-crash")) return { stdout: "ctr-sc-crash\n", stderr: "", exitCode: 0 };
+        if (args.includes("inspect") && args.includes("ctr-sc-crash")) return { stdout: "false|1|exited\n", stderr: "", exitCode: 0 };
+        if (args.includes("logs") && args.includes("ctr-sc-crash")) {
+          return {
+            stdout: "",
+            stderr: `${JSON.stringify({ service: "scout-egress-sidecar", event: "fatal", message: "Bridge socket at /run/scout-sidecar/bridge.sock rejected connection: EACCES" })}\n`,
+            exitCode: 0,
+          };
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+    });
+    await expect(ociCrash.create(linuxSpec)).rejects.toThrow(/exited before listening.*rejected connection: EACCES/);
+    expect(crashBridgeCleaned).toBe(1);
+    expect(crashCmds.some((c) => c.includes("rm") && c.includes("ctr-sc-crash"))).toBe(true);
+    expect(crashCmds.some((c) => c.includes("network") && c.includes("rm") && c.includes("net-crash-1"))).toBe(true);
+    expect(crashCmds.some((c) => c.includes("create") && c.some((a) => a.includes("role=harness")))).toBe(false);
   });
 });
