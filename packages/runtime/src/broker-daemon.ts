@@ -116,7 +116,7 @@ import { constrainHistoryRotationBatch, selectHistoryRotationBatch } from "./his
 import { publishHistoryRotationPages } from "./history-rotation-publication.js";
 import { revalidateHistoryRotation } from "./history-rotation-revalidation.js";
 import { createServer, type IncomingMessage } from "node:http";
-import { statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir, hostname } from "node:os";
@@ -2843,26 +2843,66 @@ const localInvocationService = new BrokerLocalInvocationService({
   invokeA2AHttpEndpoint,
   invokeLocalAgentEndpoint,
   sandboxManager,
-  invokeSandboxedInvocation: async ({ invocation, flightId, decision }) => {
-    const projectRoot =
+  invokeSandboxedInvocation: async ({ invocation, flightId, decision, agent, previousEndpoint, signal, timeoutMs }) => {
+    // Resolve the authorized target workspace strictly from destination-broker records:
+    // broker-stamped project ask metadata or the resolved target agent/endpoint root.
+    // Never trust raw caller invocation.context or fall back to daemon process.cwd().
+    const brokerAuthorizedRoot =
+      typeof invocation.metadata?.brokerAuthorizedProjectRoot === "string"
+      && invocation.metadata.brokerAuthorizedProjectRoot.trim()
+        ? invocation.metadata.brokerAuthorizedProjectRoot.trim()
+        : undefined;
+    const targetEndpointRoot =
+      typeof previousEndpoint?.projectRoot === "string" && previousEndpoint.projectRoot.trim()
+        ? previousEndpoint.projectRoot.trim()
+        : typeof previousEndpoint?.cwd === "string" && previousEndpoint.cwd.trim()
+          ? previousEndpoint.cwd.trim()
+          : undefined;
+    const targetAgentRoot =
+      typeof agent?.metadata?.projectRoot === "string" && agent.metadata.projectRoot.trim()
+        ? agent.metadata.projectRoot.trim()
+        : typeof agent?.metadata?.cwd === "string" && agent.metadata.cwd.trim()
+          ? agent.metadata.cwd.trim()
+          : undefined;
+    const authorizedRawRoot = brokerAuthorizedRoot ?? targetAgentRoot ?? targetEndpointRoot;
+    if (!authorizedRawRoot) {
+      throw new Error(
+        `Cannot determine an authorized target workspace for sandboxed invocation ${invocation.id} (target=${invocation.targetAgentId}).`,
+      );
+    }
+    const projectRoot = realpathSync(authorizedRawRoot);
+    if (!statSync(projectRoot).isDirectory() || !existsSync(join(projectRoot, ".git"))) {
+      throw new Error(`Authorized sandbox workspace is not a Git repository directory: ${projectRoot}`);
+    }
+    const callerRootRaw =
       typeof invocation.context?.projectRoot === "string" && invocation.context.projectRoot.trim()
         ? invocation.context.projectRoot.trim()
-        : typeof invocation.context?.currentDirectory === "string" && invocation.context.currentDirectory.trim()
-          ? invocation.context.currentDirectory.trim()
-          : "";
-    if (!projectRoot) {
-      throw new Error("Sandboxed invocation requires an explicit projectRoot or currentDirectory.");
+        : undefined;
+    if (callerRootRaw) {
+      const callerCanonical = realpathSync(callerRootRaw);
+      if (callerCanonical !== projectRoot) {
+        throw new Error(
+          `Caller-supplied projectRoot conflicts with authorized target workspace (${callerCanonical} !== ${projectRoot}).`,
+        );
+      }
     }
-    const harness = invocation.execution?.harness ?? "claude";
-    if (harness !== "claude" && harness !== "codex") {
+
+    const resolvedTargetHarness =
+      invocation.execution?.harness
+      ?? previousEndpoint?.harness
+      ?? (typeof agent?.metadata?.harness === "string" ? agent.metadata.harness : undefined);
+    if (resolvedTargetHarness !== "claude" && resolvedTargetHarness !== "codex") {
       throw new Error(
-        `Harness '${harness}' is not supported inside Linux sandboxes in v1 (only 'claude' and 'codex' are enabled).`,
+        `Harness '${resolvedTargetHarness ?? "(unspecified)"}' is not supported inside Linux sandboxes in v1 (specify 'claude' or 'codex').`,
       );
     }
     const model = invocation.execution?.model?.trim();
     if (model && model.startsWith("-")) {
       throw new Error(`Invalid sandbox model flag value: ${model}`);
     }
+    // Note: in-sandbox talkback forwarding requires a container-reachable egress sidecar
+    // transport (wired in the follow-up sidecar PR) and is intentionally omitted here
+    // rather than advertising unreachable host loopback.
     const result = await executeSandboxedTurn({
       ownerNodeId: nodeId,
       provider: decision.provider,
@@ -2874,10 +2914,12 @@ const localInvocationService = new BrokerLocalInvocationService({
       flightId,
       conversationId: invocation.conversationId,
       prompt: invocation.task,
-      harness,
+      harness: resolvedTargetHarness,
       model,
       harnessHomeRootDir: sandboxHarnessHomeRoot,
       store: sandboxLeaseStore,
+      signal,
+      timeoutMs,
       buildCommand: ({ prompt, harness: activeHarness, model: activeModel }) => {
         if (activeHarness === "codex") {
           return {

@@ -8,7 +8,6 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   matchSandboxRequirements,
-  SANDBOX_BOUNDARY_RANK,
   SANDBOX_DEFAULTS,
   validateSandboxProfileConfig,
   validateSandboxProfileName,
@@ -128,19 +127,6 @@ export function loadSandboxProfiles(options: {
   }
 
   return result;
-}
-
-function isCapabilityDowngrade(baseline: SandboxCapabilities, candidate: SandboxCapabilities): boolean {
-  const baselineEnforced = baseline.boundary.enforcement.trust === "enforced";
-  const candidateEnforced = candidate.boundary.enforcement.trust === "enforced";
-  if (baselineEnforced && !candidateEnforced) return true;
-  if (SANDBOX_BOUNDARY_RANK[candidate.boundary.value] < SANDBOX_BOUNDARY_RANK[baseline.boundary.value]) {
-    return true;
-  }
-  if (!baseline.sharedKernelWithHost && candidate.sharedKernelWithHost) {
-    return true;
-  }
-  return false;
 }
 
 export class SandboxManager {
@@ -335,17 +321,14 @@ export class SandboxManager {
       config,
     });
 
-    // Tighten-only profile override guard: an unverified ask cannot downgrade an
-    // agent's sandbox profile to a weaker profile (e.g. replacing an OCI profile
-    // with a named `host` profile).
+    // Tighten-only profile pinning: an unverified caller cannot substitute another
+    // profile for an agent's configured sandbox profile (even on the same provider,
+    // because network mode, credential volumes, and workspaceInclude can differ).
     if (agentProfile && input.askSandbox?.profile && input.askSandbox.profile !== agentProfile && !input.verifiedOperator) {
-      const baseline = await this.describeProfile(agentProfile);
-      if (isCapabilityDowngrade(baseline.capabilities, capabilities)) {
-        throw new SandboxPolicyError(
-          "sandbox_opt_out_refused",
-          `Cannot downgrade agent sandbox profile '${agentProfile}' to '${effectiveProfile}' without verified operator attribution.`,
-        );
-      }
+      throw new SandboxPolicyError(
+        "sandbox_opt_out_refused",
+        `Cannot override agent sandbox profile '${agentProfile}' with '${effectiveProfile}' without verified operator attribution.`,
+      );
     }
 
     const health = await provider.health(config.context);
@@ -361,6 +344,11 @@ export class SandboxManager {
       input.agentSandbox?.require,
       input.askSandbox?.require,
     );
+
+    // A non-isolating `host` profile never qualifies as `mode: "sandboxed"`.
+    if (config.provider === "host" || capabilities.boundary.value === "none") {
+      return { mode: "host" };
+    }
 
     return {
       mode: "sandboxed",

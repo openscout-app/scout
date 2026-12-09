@@ -175,6 +175,10 @@ describe("parseAskCommandOptions", () => {
       .toEqual({ profile: "linux-clean" });
     expect(parseAskCommandOptions(["--to", "reviewer", "--sandbox=none", "run local"], "/tmp/workspace").sandbox)
       .toEqual({ profile: "none" });
+    expect(parseAskCommandOptions(["--to", "reviewer", "--sandbox", "linux-clean", "--placement", "sandboxed", "run tests"], "/tmp/workspace").placement)
+      .toBe("sandboxed");
+    expect(() => parseAskCommandOptions(["--to", "reviewer", "--sandbox", "linux-clean", "--sandbox", "other", "bad"], "/tmp/workspace"))
+      .toThrow("conflicting sandbox profile");
     expect(() => parseAskCommandOptions(["--to", "reviewer", "--sandbox", "../escape", "bad"], "/tmp/workspace"))
       .toThrow("invalid sandbox profile");
     expect(() => parseAskCommandOptions(["--to", "reviewer", "--sandbox", "linux-clean", "--placement", "foreground", "bad"], "/tmp/workspace"))

@@ -141,7 +141,7 @@ const invocationSessionLineageSchema = z.object({
   metadata: metadataMapSchema.optional(),
 }).passthrough();
 
-const sandboxRequirementSchema = z.object({
+export const sandboxRequirementSchema = z.object({
   boundary: z.array(z.enum(["none", "process", "container", "vm", "remote_vm"])).optional(),
   sharedKernelWithHost: z.literal(false).optional(),
   filesystem: z.enum(["host_shared", "readonly_bind", "copy_in"]).optional(),
@@ -154,13 +154,16 @@ const sandboxRequirementSchema = z.object({
   ports: z.boolean().optional(),
 }).strict();
 
-const sandboxRequestSchema = z.object({
+export const sandboxRequestSchema = z.object({
   profile: z.string().refine(
     (value) => value === "none" || validateSandboxProfileName(value),
     { message: "Invalid sandbox profile name" },
   ).optional(),
   require: sandboxRequirementSchema.optional(),
-}).strict();
+}).strict().refine(
+  (value) => value.profile !== undefined || value.require !== undefined,
+  { message: "Sandbox request must specify a profile or require constraints" },
+);
 
 const invocationExecutionPreferenceSchema = (runtimeCatalog?: ScoutOwnedRuntimeCatalog) => z.object({
   harness: z.enum(AGENT_HARNESSES).optional(),
@@ -297,7 +300,9 @@ export function brokerInvocationRequestSchemaFor(
   targetLabel: nonEmptyString.nullish(),
   routePolicy: scoutRoutePolicySchema.nullish(),
 }).passthrough().refine(payload => payload.metadata?.completion === undefined
-  && payload.metadata?.completionRelation === undefined && payload.metadata?.completionLocalNodeId === undefined,
+  && payload.metadata?.completionRelation === undefined
+  && payload.metadata?.completionLocalNodeId === undefined
+  && payload.metadata?.brokerAuthorizedProjectRoot === undefined,
   "completion contracts must enter through ask /v1/deliver");
 }
 

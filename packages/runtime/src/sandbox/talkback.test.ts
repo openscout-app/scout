@@ -91,23 +91,60 @@ describe("SandboxTalkbackForwarder", () => {
     expect(seenCredentials[1]).toBe("st1.mint-2.message-read-own");
   });
 
-  test("denies cross-flight and cross-invocation access on read-own and reply routes", async () => {
-    const forwarder = new SandboxTalkbackForwarder({
+  test("denies cross-flight, cross-invocation, unbound routes, and body destination spoofing", async () => {
+    const bound = new SandboxTalkbackForwarder({
       leaseId: "lease-scope",
       flightId: "flt-own",
       invocationId: "inv-own",
       conversationId: "conv-own",
+      maxBodyBytes: 256,
       mintCredential: async () => ({ credential: "st1.own", expiresAt: Date.now() + 60_000 }),
       forward: async ({ path }) => ({ status: 200, body: JSON.stringify({ path }) }),
     });
-    const headers = { "x-scout-talkback-token": forwarder.sessionToken };
+    const headers = { "x-scout-talkback-token": bound.sessionToken };
 
-    expect((await forwarder.dispatch({ method: "GET", path: "/v1/flights/flt-own", headers })).status).toBe(200);
-    expect((await forwarder.dispatch({ method: "GET", path: "/v1/flights/flt-other", headers })).status).toBe(403);
-    expect((await forwarder.dispatch({ method: "GET", path: "/v1/invocations/inv-other", headers })).status).toBe(403);
-    expect((await forwarder.dispatch({ method: "POST", path: "/v1/invocations/inv-other/reply", headers, body: "{}" })).status).toBe(403);
-    expect((await forwarder.dispatch({ method: "GET", path: "/v1/conversations/conv-other/messages", headers })).status).toBe(403);
-    expect((await forwarder.dispatch({ method: "GET", path: "/v1/conversations/conv-own/messages", headers })).status).toBe(200);
+    expect((await bound.dispatch({ method: "GET", path: "/v1/flights/flt-own", headers })).status).toBe(200);
+    expect((await bound.dispatch({ method: "GET", path: "/v1/flights/flt-other", headers })).status).toBe(403);
+    expect((await bound.dispatch({ method: "GET", path: "/v1/invocations/inv-other", headers })).status).toBe(403);
+    expect((await bound.dispatch({ method: "POST", path: "/v1/invocations/inv-other/reply", headers, body: "{}" })).status).toBe(403);
+    expect((await bound.dispatch({ method: "GET", path: "/v1/conversations/conv-other/messages", headers })).status).toBe(403);
+    expect((await bound.dispatch({ method: "GET", path: "/v1/conversations/conv-own/messages", headers })).status).toBe(200);
+
+    // Body destination spoofing and oversized bodies rejected.
+    expect((await bound.dispatch({
+      method: "POST",
+      path: "/v1/messages",
+      headers,
+      body: JSON.stringify({ conversationId: "conv-other", body: "spoof" }),
+    })).status).toBe(403);
+    expect((await bound.dispatch({
+      method: "POST",
+      path: "/v1/messages",
+      headers,
+      body: JSON.stringify({ channel: "#general", body: "spoof" }),
+    })).status).toBe(403);
+    expect((await bound.dispatch({
+      method: "POST",
+      path: "/v1/messages",
+      headers,
+      body: "x".repeat(300),
+    })).status).toBe(413);
+
+    // Unbound invocationId / conversationId fail closed (403) instead of allowing any ID.
+    const unbound = new SandboxTalkbackForwarder({
+      leaseId: "lease-unbound",
+      flightId: "flt-u",
+      mintCredential: async () => ({ credential: "st1.u", expiresAt: Date.now() + 60_000 }),
+      forward: async () => ({ status: 200, body: "{}" }),
+    });
+    const uHeaders = { "x-scout-talkback-token": unbound.sessionToken };
+    expect((await unbound.dispatch({ method: "GET", path: "/v1/invocations/inv-any", headers: uHeaders })).status).toBe(403);
+    expect((await unbound.dispatch({ method: "GET", path: "/v1/conversations/conv-any/messages", headers: uHeaders })).status).toBe(403);
+
+    // Concurrent start() serializes to a single listening URL and stop() closes cleanly.
+    const [s1, s2] = await Promise.all([bound.start(), bound.start()]);
+    expect(s1.url).toBe(s2.url);
+    await bound.stop();
   });
 
   test("permits outbound asks only when allowOutboundAsks is explicitly enabled", async () => {

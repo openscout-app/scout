@@ -144,14 +144,20 @@ describe("SandboxManager", () => {
       }),
     ).rejects.toMatchObject({ code: "sandbox_opt_out_refused" });
 
-    // Unverified downgrade to a named `host` profile is also refused.
+    // Unverified override to a different profile on the SAME provider (e.g. network none -> open) is also refused.
     await expect(
       manager.resolveAndValidate({
         agentSandbox: { profile: "linux-clean" },
-        askSandbox: { profile: "host-named" },
+        askSandbox: { profile: "linux-open" },
         verifiedOperator: false,
       }),
     ).rejects.toMatchObject({ code: "sandbox_opt_out_refused" });
+
+    // Named `host` profile resolves to mode "host" (never "sandboxed").
+    const hostNamed = await manager.resolveAndValidate({
+      askSandbox: { profile: "host-named" },
+    });
+    expect(hostNamed).toEqual({ mode: "host" });
 
     // Contradictory ask requirements cannot empty-intersect away the agent's boundary policy.
     await expect(
@@ -505,6 +511,38 @@ describe("SandboxManager", () => {
       },
     });
     expect(badPlacement.success).toBe(false);
+
+    const emptySandbox = brokerInvocationRequestSchemaFor().safeParse({
+      id: "inv-4",
+      requesterId: "operator",
+      requesterNodeId: "node-1",
+      targetAgentId: "reviewer",
+      action: "consult",
+      task: "Run tests",
+      ensureAwake: true,
+      stream: false,
+      createdAt: Date.now(),
+      execution: {
+        sandbox: {},
+      },
+    });
+    expect(emptySandbox.success).toBe(false);
+
+    const spoofedRoot = brokerInvocationRequestSchemaFor().safeParse({
+      id: "inv-5",
+      requesterId: "operator",
+      requesterNodeId: "node-1",
+      targetAgentId: "reviewer",
+      action: "consult",
+      task: "Run tests",
+      ensureAwake: true,
+      stream: false,
+      createdAt: Date.now(),
+      metadata: {
+        brokerAuthorizedProjectRoot: "/etc",
+      },
+    });
+    expect(spoofedRoot.success).toBe(false);
   });
 
   test("reclaim never stops concurrent new leases, skips destroy when stop fails, and never marks post-enum leases lost", async () => {

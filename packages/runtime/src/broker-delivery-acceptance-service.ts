@@ -1129,9 +1129,14 @@ export class BrokerDeliveryAcceptanceService {
         profileId: payload.target.profile,
         reasoningEffort: payload.target.reasoningEffort,
       }));
+    const isSandboxAsk = Boolean(
+      execution?.sandbox
+      && (execution.sandbox.profile !== "none" || execution.sandbox.require !== undefined),
+    );
     const shouldCreateCardlessProjectSession =
       Boolean(projectPath)
       && validRuntimeProfileRoute
+      && !isSandboxAsk
       && payload.intent === "consult"
       && !payload.targetAgentId?.trim()
       && !requestedTargetSessionId
@@ -1504,6 +1509,7 @@ export class BrokerDeliveryAcceptanceService {
       ...(payload.task?.because ? { context: { because: payload.task.because } } : {}),
       metadata: {
         ...invocationMetadata,
+        ...(isSandboxAsk && projectPath ? { brokerAuthorizedProjectRoot: projectPath } : {}),
         ...(payload.task ? { taskVersion: 1, taskHomeNodeId: this.options.nodeId } : {}),
         // notify on a task ask: the operator wants to hear when it is done (Ready).
         ...(payload.task?.notify && !payload.task.operator && !payload.task.fyi

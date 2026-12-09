@@ -495,6 +495,47 @@ describe("BrokerLocalInvocationService", () => {
     });
   });
 
+  test("malformed agent sandbox policy and host-provider sandboxed placement fail closed before endpoint resolution", async () => {
+    const { SandboxManager, HostSandboxProvider } = await import("./sandbox/index.js");
+    const manager = new SandboxManager({
+      ownerNodeId: "node-1",
+      providers: [new HostSandboxProvider()],
+      profiles: {
+        "host-named": { provider: "host" },
+      },
+    });
+    let resolutions = 0;
+
+    // Malformed actor.metadata.sandbox (string instead of object) fails closed.
+    const h1 = createHarness({
+      actor: testActor({ metadata: { sandbox: "linux-clean" } }),
+      sandboxManager: manager,
+      resolveEndpoint: async () => { resolutions++; return testEndpoint(); },
+    });
+    h1.seedFlight(testFlight());
+    await h1.service.execute(testInvocation());
+    expect(resolutions).toBe(0);
+    expect(h1.persistedFlights.at(-1)).toMatchObject({
+      state: "failed",
+      error: expect.stringContaining("Malformed agent sandbox policy"),
+    });
+
+    // Named host profile cannot satisfy placement="sandboxed".
+    const h2 = createHarness({
+      sandboxManager: manager,
+      resolveEndpoint: async () => { resolutions++; return testEndpoint(); },
+    });
+    h2.seedFlight(testFlight());
+    await h2.service.execute(testInvocation({
+      execution: { placement: "sandboxed", sandbox: { profile: "host-named" } },
+    }));
+    expect(resolutions).toBe(0);
+    expect(h2.persistedFlights.at(-1)).toMatchObject({
+      state: "failed",
+      error: expect.stringContaining("placement='sandboxed'"),
+    });
+  });
+
   test("sandbox request fails closed before endpoint resolution when engine is unavailable or requirement unmet", async () => {
     const { SandboxManager, OciSandboxProvider } = await import("./sandbox/index.js");
     const stoppedOci = new OciSandboxProvider({

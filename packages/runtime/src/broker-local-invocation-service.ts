@@ -1,4 +1,5 @@
 import { assertLocalPlacement } from "./permission-policy.js";
+import { sandboxRequestSchema } from "./broker-command-boundary-schemas.js";
 import { SandboxManager, SandboxPolicyError } from "./sandbox/manager.js";
 import { admitAgentWorkspaceDispatch } from "./agent-workspace.js";
 import { hasLiveAcpWorker } from "./acp-agent-invocation.js";
@@ -267,6 +268,10 @@ export type BrokerLocalInvocationServiceOptions = {
     flightId: string;
     decision: SandboxedInvocationDecision;
     target: LocalInvocationTargetIdentity;
+    agent?: AgentDefinition;
+    previousEndpoint?: AgentEndpoint;
+    signal: AbortSignal;
+    timeoutMs?: number;
   }) => Promise<SandboxedInvocationResult>;
   error?: (message: string, detail?: unknown) => void;
   warn?: (message: string) => void;
@@ -276,8 +281,16 @@ export type BrokerLocalInvocationServiceOptions = {
 export class BrokerLocalInvocationService {
   readonly #waitingToLaunch = new Set<string>();
   readonly #activeEndpointTasks = new Map<string, Promise<void>>();
+  readonly #activeSandboxAborts = new Map<string, AbortController>();
 
   constructor(private readonly options: BrokerLocalInvocationServiceOptions) {}
+
+  abortSandboxedInvocation(invocationId: string, reason = "Invocation cancelled."): void {
+    const controller = this.#activeSandboxAborts.get(invocationId);
+    if (controller && !controller.signal.aborted) {
+      controller.abort(new Error(reason));
+    }
+  }
 
   /**
    * Direct local adapters execute on this service's canonical endpoint lane.
@@ -389,21 +402,44 @@ export class BrokerLocalInvocationService {
       aborted = !admitted;
       return admitted;
     };
-    const askSandbox = invocation.execution?.sandbox;
+    const rawAskSandbox = invocation.execution?.sandbox;
     const rawAgentSandbox = actor?.metadata?.sandbox;
-    const agentSandbox =
-      rawAgentSandbox && typeof rawAgentSandbox === "object" && !Array.isArray(rawAgentSandbox)
-        ? (rawAgentSandbox as SandboxRequest)
-        : undefined;
-    const sandboxRequested = Boolean(askSandbox || agentSandbox);
+    const sandboxRequested =
+      rawAskSandbox !== undefined
+      || rawAgentSandbox !== undefined
+      || invocation.execution?.placement === "sandboxed";
 
     if (sandboxRequested) {
       const attribution = brokerAttributionFromMetadata(invocation.metadata);
       const verifiedOperator = attribution?.source === "local-admin";
       try {
+        let askSandbox: SandboxRequest | undefined;
+        if (rawAskSandbox !== undefined) {
+          const parsedAsk = sandboxRequestSchema.safeParse(rawAskSandbox);
+          if (!parsedAsk.success) {
+            throw new SandboxPolicyError(
+              "sandbox_requirement_unmet",
+              `Malformed invocation sandbox request: ${parsedAsk.error.issues.map((i) => i.message).join("; ")}`,
+            );
+          }
+          askSandbox = parsedAsk.data;
+        }
+        let agentSandbox: SandboxRequest | undefined;
+        if (rawAgentSandbox !== undefined) {
+          const parsedAgent = sandboxRequestSchema.safeParse(rawAgentSandbox);
+          if (!parsedAgent.success) {
+            throw new SandboxPolicyError(
+              "sandbox_requirement_unmet",
+              `Malformed agent sandbox policy: ${parsedAgent.error.issues.map((i) => i.message).join("; ")}`,
+            );
+          }
+          agentSandbox = parsedAgent.data;
+        }
+
         if (!this.options.sandboxManager) {
           const explicitOptOutOnly =
-            askSandbox?.profile === "none"
+            invocation.execution?.placement !== "sandboxed"
+            && askSandbox?.profile === "none"
             && !askSandbox.require
             && !agentSandbox?.profile
             && !agentSandbox?.require;
@@ -420,17 +456,58 @@ export class BrokerLocalInvocationService {
             verifiedOperator,
           });
           if (decision.mode === "sandboxed") {
-            if (invocation.execution?.placement === "foreground") {
+            if (
+              decision.provider.id === "host"
+              || decision.capabilities.boundary.value === "none"
+              || decision.capabilities.boundary.enforcement.trust !== "enforced"
+            ) {
               throw new SandboxPolicyError(
                 "sandbox_requirement_unmet",
-                "Sandboxed execution cannot use placement='foreground'.",
+                `Sandbox profile '${decision.profile}' does not enforce an isolated non-host boundary.`,
               );
             }
-            if (invocation.execution?.targetSessionId || invocation.execution?.session === "existing") {
+            const effectivePermProfile =
+              invocation.execution?.permissionProfile
+              ?? (typeof actor?.metadata?.permissionProfile === "string" ? actor.metadata.permissionProfile : undefined)
+              ?? (typeof previousEndpoint?.metadata?.permissionProfile === "string" ? previousEndpoint.metadata.permissionProfile : undefined);
+            if (effectivePermProfile === "external_sandbox") {
+              const isolated =
+                decision.capabilities.boundary.value === "container"
+                || decision.capabilities.boundary.value === "vm"
+                || decision.capabilities.boundary.value === "remote_vm";
+              if (!isolated) {
+                throw new SandboxPolicyError(
+                  "sandbox_requirement_unmet",
+                  "permissionProfile='external_sandbox' requires an enforced container or VM boundary.",
+                );
+              }
+            }
+            if (invocation.execution?.placement === "foreground" || invocation.execution?.placement === "attached") {
               throw new SandboxPolicyError(
                 "sandbox_requirement_unmet",
-                "Sandboxed execution cannot attach to or reuse an existing host session.",
+                `Sandboxed execution cannot use placement='${invocation.execution.placement}'.`,
               );
+            }
+            if (
+              invocation.execution?.targetSessionId
+              || invocation.execution?.session === "existing"
+              || invocation.execution?.session === "fork"
+              || invocation.execution?.forkFromSessionId
+              || invocation.execution?.forkFromStateId
+            ) {
+              throw new SandboxPolicyError(
+                "sandbox_requirement_unmet",
+                "Sandboxed execution cannot attach to, reuse, or fork an existing host session.",
+              );
+            }
+            if (invocation.messageId) {
+              const msg = await readRuntimeMessage(this.options.runtime, invocation.messageId);
+              if (msg?.attachments?.length) {
+                throw new SandboxPolicyError(
+                  "sandbox_requirement_unmet",
+                  "Message attachments are not yet supported on sandboxed invocations.",
+                );
+              }
             }
             if (!this.options.invokeSandboxedInvocation) {
               throw new SandboxPolicyError(
@@ -438,7 +515,10 @@ export class BrokerLocalInvocationService {
                 `Sandbox profile '${decision.profile}' validated, but no sandbox executor is wired on this runtime. Local execution refused.`,
               );
             }
-            await this.executeInSandbox(invocation, initialFlightId, decision, target);
+            if (!await admit()) {
+              return;
+            }
+            await this.executeInSandbox(invocation, initialFlightId, decision, target, agent, previousEndpoint);
             return;
           }
         }
@@ -514,6 +594,8 @@ export class BrokerLocalInvocationService {
     flightId: string,
     decision: SandboxedInvocationDecision,
     target: LocalInvocationTargetIdentity,
+    agent?: AgentDefinition,
+    previousEndpoint?: AgentEndpoint,
   ): Promise<void> {
     if (this.currentFlightIsTerminal(invocation.id)) return;
     const runningFlight = await this.options.transitionInvocation(invocation.id, {
@@ -526,7 +608,7 @@ export class BrokerLocalInvocationService {
         dispatchAck: {
           strategy: "sandbox_lease",
           nodeId: this.options.nodeId,
-          harness: invocation.execution?.harness ?? "sandbox",
+          harness: invocation.execution?.harness ?? previousEndpoint?.harness ?? "sandbox",
           placement: "sandboxed",
           sandboxProvider: decision.provider.id,
           sandboxProfile: decision.profile,
@@ -538,12 +620,25 @@ export class BrokerLocalInvocationService {
       return;
     }
 
+    const controller = new AbortController();
+    this.#activeSandboxAborts.set(invocation.id, controller);
+    const timeoutMs = invocation.execution?.turnBudgetMs ?? invocation.timeoutMs;
+    const cancelWatch = setInterval(() => {
+      if (this.currentFlightIsTerminal(invocation.id) && !controller.signal.aborted) {
+        controller.abort(new Error("Invocation flight was cancelled or terminated."));
+      }
+    }, 250);
+
     try {
       const result = await this.options.invokeSandboxedInvocation!({
         invocation,
         flightId,
         decision,
         target,
+        agent,
+        previousEndpoint,
+        signal: controller.signal,
+        timeoutMs,
       });
       if (this.currentFlightIsTerminal(invocation.id)) return;
 
@@ -574,6 +669,9 @@ export class BrokerLocalInvocationService {
       await this.options.deliverInvocationResult(invocation.id);
     } catch (error) {
       await this.handlePreparationError(invocation, target, error);
+    } finally {
+      clearInterval(cancelWatch);
+      this.#activeSandboxAborts.delete(invocation.id);
     }
   }
 

@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -41,6 +42,8 @@ class LocalDirFakeSandboxProvider implements SandboxProvider {
   readonly id = "oci" as const;
   readonly workspaces = new Map<string, string>();
   readonly destroyed: Array<{ resourceId: string; keepVolumes: boolean }> = [];
+  readonly stopped: string[] = [];
+  failDestroy = false;
 
   async health(): Promise<SandboxProviderHealth> {
     return { id: "oci", available: true, engine: { name: "fake-oci", version: "1.0.0" }, checkedAt: Date.now() };
@@ -105,15 +108,21 @@ class LocalDirFakeSandboxProvider implements SandboxProvider {
 
   async copyOut(handle: SandboxHandle, input: { from: string; toHostPath: string; maxBytes: number }): Promise<SandboxCopyReceipt> {
     const root = this.workspaces.get(handle.resourceId)!;
-    const source = input.from.startsWith("/") ? join(root, input.from.slice(1)) : join(root, input.from);
+    const mapped = input.from.startsWith("/") ? join(root, input.from.slice(1)) : join(root, input.from);
+    const source = existsSync(mapped) ? mapped : input.from;
     await copyFile(source, input.toHostPath);
     const info = await stat(input.toHostPath);
     return { ok: true, bytes: info.size, path: input.toHostPath };
   }
 
-  async stop(): Promise<void> {}
+  async stop(handle: SandboxHandle): Promise<void> {
+    this.stopped.push(handle.resourceId);
+  }
 
   async destroy(handle: SandboxHandle, opts: { keepVolumes: boolean }): Promise<void> {
+    if (this.failDestroy) {
+      throw new Error("engine rm failed");
+    }
     this.destroyed.push({ resourceId: handle.resourceId, keepVolumes: opts.keepVolumes });
   }
 
@@ -251,6 +260,160 @@ describe("executeSandboxedTurn", () => {
       expect(result.receipt.outcome).toBe("failed");
       expect(result.error).toContain("corrupt bundle on capture");
       // Volume preserved: destroy must NOT be called when capture fails!
+      expect(provider.destroyed).toEqual([]);
+      expect(store.get(result.receipt.leaseId)?.state).toBe("orphaned_with_changes");
+    } finally {
+      store.close();
+    }
+  });
+
+  test("default capture script handles both attached HEAD and detached HEAD edits without stubs", async () => {
+    for (const detachHead of [false, true]) {
+      const repoDir = await makeTempDir(`scout-sbx-default-cap-${detachHead ? "det" : "att"}-`);
+      await git(repoDir, ["init", "-b", "main"]);
+      await git(repoDir, ["config", "user.name", "Operator"]);
+      await git(repoDir, ["config", "user.email", "op@openscout.local"]);
+      await writeFile(join(repoDir, "README.md"), "# Host repo\n");
+      await git(repoDir, ["add", "README.md"]);
+      await git(repoDir, ["commit", "-m", "Initial"]);
+      const baseCommit = await git(repoDir, ["rev-parse", "HEAD"]);
+
+      const provider = new LocalDirFakeSandboxProvider();
+      const store = new SandboxLeaseStore(":memory:");
+      try {
+        const result = await executeSandboxedTurn({
+          ownerNodeId: "node-1",
+          provider,
+          profile: "linux-clean",
+          config: { provider: "oci", image: "fake:latest", network: "none" },
+          projectRoot: repoDir,
+          agentId: "reviewer",
+          invocationId: `inv-cap-${detachHead}`,
+          flightId: `flt-cap-${detachHead}`,
+          prompt: "Edit file",
+          store,
+          buildCommand: () => ({
+            command: [
+              "sh",
+              "-c",
+              detachHead
+                ? 'git checkout --detach HEAD >/dev/null 2>&1 && echo "detached edit" > edit.txt'
+                : 'echo "attached edit" > edit.txt',
+            ],
+          }),
+        });
+        expect(result.ok).toBe(true);
+        expect(result.receipt.outcome).toBe("captured");
+        expect(result.receipt.workspace.resultCommit).toBeTruthy();
+        await git(repoDir, ["merge-base", "--is-ancestor", baseCommit, result.receipt.workspace.resultCommit!]);
+        expect(store.get(result.receipt.leaseId)?.state).toBe("released");
+      } finally {
+        store.close();
+      }
+    }
+  });
+
+  test("generation-fenced cleanup skips destroy when reclaim claims ownership, and records failed when destroy throws", async () => {
+    const repoDir = await makeTempDir("scout-sbx-fence-repo-");
+    await git(repoDir, ["init", "-b", "main"]);
+    await git(repoDir, ["config", "user.name", "Operator"]);
+    await git(repoDir, ["config", "user.email", "op@openscout.local"]);
+    await writeFile(join(repoDir, "README.md"), "# Host repo\n");
+    await git(repoDir, ["add", "README.md"]);
+    await git(repoDir, ["commit", "-m", "Initial"]);
+
+    // Case 1: reclaim claims ownership mid-turn -> stale executor must NOT stop or destroy.
+    const provider1 = new LocalDirFakeSandboxProvider();
+    const store1 = new SandboxLeaseStore(":memory:");
+    try {
+      const result = await executeSandboxedTurn({
+        ownerNodeId: "node-1",
+        provider: provider1,
+        profile: "linux-clean",
+        config: { provider: "oci", image: "fake:latest", network: "none" },
+        projectRoot: repoDir,
+        agentId: "reviewer",
+        invocationId: "inv-fenced",
+        flightId: "flt-fenced",
+        prompt: "Steal ownership",
+        store: store1,
+        buildCommand: ({ leaseId }) => {
+          // Simulate reclaimer bumping generation while executor is running.
+          const current = store1.get(leaseId)!;
+          store1.transition(leaseId, current.generation, {
+            state: "orphaned_with_changes",
+            bumpGeneration: true,
+          });
+          return { command: ["bun", "-e", "console.log('stale')"] };
+        },
+      });
+      expect(result.ok).toBe(false);
+      expect(result.error).toContain("Lost ownership");
+      expect(provider1.stopped).toEqual([]);
+      expect(provider1.destroyed).toEqual([]);
+      expect(store1.get(result.receipt.leaseId)?.state).toBe("orphaned_with_changes");
+    } finally {
+      store1.close();
+    }
+
+    // Case 2: provider.destroy throws -> lease is recorded `failed`, NEVER `released`.
+    const provider2 = new LocalDirFakeSandboxProvider();
+    provider2.failDestroy = true;
+    const store2 = new SandboxLeaseStore(":memory:");
+    try {
+      const result = await executeSandboxedTurn({
+        ownerNodeId: "node-1",
+        provider: provider2,
+        profile: "linux-clean",
+        config: { provider: "oci", image: "fake:latest", network: "none" },
+        projectRoot: repoDir,
+        agentId: "reviewer",
+        invocationId: "inv-destroy-fail",
+        flightId: "flt-destroy-fail",
+        prompt: "Destroy fails",
+        store: store2,
+        buildCommand: () => ({ command: ["bun", "-e", "console.log('ok')"] }),
+      });
+      expect(store2.get(result.receipt.leaseId)?.state).toBe("failed");
+      expect(store2.get(result.receipt.leaseId)?.error).toContain("teardown failed");
+    } finally {
+      store2.close();
+    }
+  });
+
+  test("abort signal kills running sandbox process, preserves volume, and skips bundle admission", async () => {
+    const repoDir = await makeTempDir("scout-sbx-abort-repo-");
+    await git(repoDir, ["init", "-b", "main"]);
+    await git(repoDir, ["config", "user.name", "Operator"]);
+    await git(repoDir, ["config", "user.email", "op@openscout.local"]);
+    await writeFile(join(repoDir, "README.md"), "# Host repo\n");
+    await git(repoDir, ["add", "README.md"]);
+    await git(repoDir, ["commit", "-m", "Initial"]);
+
+    const provider = new LocalDirFakeSandboxProvider();
+    const store = new SandboxLeaseStore(":memory:");
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new Error("operator cancelled")), 150);
+
+    try {
+      const result = await executeSandboxedTurn({
+        ownerNodeId: "node-1",
+        provider,
+        profile: "linux-clean",
+        config: { provider: "oci", image: "fake:latest", network: "none" },
+        projectRoot: repoDir,
+        agentId: "reviewer",
+        invocationId: "inv-abort",
+        flightId: "flt-abort",
+        prompt: "Sleep forever",
+        store,
+        signal: controller.signal,
+        buildCommand: () => ({ command: ["sleep", "30"] }),
+      });
+      expect(result.ok).toBe(false);
+      expect(result.error).toContain("operator cancelled");
+      expect(result.receipt.outcome).toBe("failed");
+      expect(result.receipt.workspace.resultCommit).toBeUndefined();
       expect(provider.destroyed).toEqual([]);
       expect(store.get(result.receipt.leaseId)?.state).toBe("orphaned_with_changes");
     } finally {

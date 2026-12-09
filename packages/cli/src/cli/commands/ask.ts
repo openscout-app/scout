@@ -73,7 +73,7 @@ export function renderAskCommandHelp(): string {
     "  --completion explicit require an explicit final reply on an exact local recipient",
     "  --join-to <task>      child of an active explicit-completion task",
     "  --continue-for <task> continuation obligation on an active parent, NOT --continue",
-    "  --placement <background|foreground|attached>  new-session placement",
+    "  --placement <background|foreground|attached|sandboxed>  new-session placement",
     "  --sandbox <profile|none>  run inside a configured sandbox profile (or none to opt out)",
     "  --runtime <harness[/model[/effort]]> or --profile <name>  runtime selection",
     "  --role <role>         crew role slot from crew.json (walks fallback; explicit --runtime or --to wins)",

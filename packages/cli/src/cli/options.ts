@@ -87,7 +87,7 @@ export type ScoutAskCommandOptions = ContextRootOptions & {
   session?: "new";
   timeoutSeconds?: number;
   replyMode?: "inline" | "notify" | "none";
-  placement?: "background" | "foreground" | "attached";
+  placement?: "background" | "foreground" | "attached" | "sandboxed";
   sandbox?: SandboxRequest;
   labels?: string[];
   message: string;
@@ -1141,13 +1141,21 @@ export function parseAskCommandOptions(
       if (trimmed !== "none" && !validateSandboxProfileName(trimmed)) {
         throw new ScoutCliError(`invalid sandbox profile: ${value.value}`);
       }
+      if (sandbox && sandbox.profile !== trimmed) {
+        throw new ScoutCliError(`conflicting sandbox profile: ${sandbox.profile} and ${trimmed}`);
+      }
       sandbox = { profile: trimmed };
       index = value.nextIndex;
       continue;
     }
     if (current === "--placement" || current.startsWith("--placement=")) {
       const value = parseAskFlagValue(parsed.args, index, "--placement");
-      if (value.value !== "background" && value.value !== "foreground" && value.value !== "attached") {
+      if (
+        value.value !== "background"
+        && value.value !== "foreground"
+        && value.value !== "attached"
+        && value.value !== "sandboxed"
+      ) {
         throw new ScoutCliError(`invalid placement: ${value.value}`);
       }
       if (placement && placement !== value.value) {
