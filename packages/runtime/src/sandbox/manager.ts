@@ -388,6 +388,7 @@ export class SandboxManager {
     let applied = 0;
 
     const leases = this.store ? this.store.list({ ownerNodeId: this.ownerNodeId }) : [];
+    const activeLeasesBeforeEnum = this.store ? this.store.listActive(this.ownerNodeId) : [];
     const leaseById = new Map<string, SandboxLease>(leases.map((lease) => [lease.leaseId, lease]));
     const liveResourceIds = new Set<string>();
     const enumeratedContexts = new Set<string>();
@@ -459,7 +460,11 @@ export class SandboxManager {
             continue;
           }
 
-          const lease = resource.leaseId ? leaseById.get(resource.leaseId) : undefined;
+          // Re-read live lease state if absent from the pre-enumeration snapshot so a
+          // sandbox created concurrently during `provider.list()` is never mistaken for an orphan.
+          const lease = resource.leaseId
+            ? (leaseById.get(resource.leaseId) ?? this.store.get(resource.leaseId) ?? undefined)
+            : undefined;
           if (lease && (lease.state === "orphaned_with_changes" || lease.state === "reclaiming")) {
             continue;
           }
@@ -484,20 +489,27 @@ export class SandboxManager {
             continue;
           }
 
-          const isExpired =
-            lease !== undefined
-            && (now >= lease.expiresAt || now >= lease.lastHeartbeatAt + lease.idleTtlMs);
-          const isTerminal =
-            lease !== undefined
-            && (lease.state === "released" || lease.state === "failed" || lease.state === "lost");
-          const isOrphan = !lease || isExpired || isTerminal;
-          if (!isOrphan) continue;
+          // Without a matching lease record, custody cannot be claimed atomically; preserve safely.
+          if (!lease) {
+            candidates.push({
+              action: "preserve_unknown",
+              provider: provider.id,
+              leaseId: resource.leaseId,
+              resourceId: resource.resourceId,
+              reason: "labelled resource has no matching lease record; preserving without stopping",
+            });
+            continue;
+          }
 
-          const reason = !lease
-            ? "labelled resource has no matching lease"
-            : isExpired
-              ? "lease exceeded idle TTL or max lifetime"
-              : `lease is in terminal state '${lease.state}'`;
+          const isExpired =
+            now >= lease.expiresAt || now >= lease.lastHeartbeatAt + lease.idleTtlMs;
+          const isTerminal =
+            lease.state === "released" || lease.state === "failed" || lease.state === "lost";
+          if (!isExpired && !isTerminal) continue;
+
+          const reason = isExpired
+            ? "lease exceeded idle TTL or max lifetime"
+            : `lease is in terminal state '${lease.state}'`;
 
           // In dry-run mode, inspect without fencing or mutating provider state.
           if (dryRun) {
@@ -530,27 +542,41 @@ export class SandboxManager {
             continue;
           }
 
-          // Mutating pass: fence in DB FIRST before touching the provider.
-          let claimedLease: SandboxLease | null = null;
-          if (lease) {
-            claimedLease = this.store.claimForReclaim({
-              leaseId: lease.leaseId,
-              expectedGeneration: lease.generation,
-              provider: provider.id,
-              resourceId: resource.resourceId,
-              now: this.now(),
-            });
-            if (!claimedLease) {
-              // Lease was rescued by a heartbeat or mutated concurrently; abort safely.
-              continue;
-            }
+          // Mutating pass: require an atomic DB claim BEFORE touching the provider.
+          const claimedLease = this.store.claimForReclaim({
+            leaseId: lease.leaseId,
+            expectedGeneration: lease.generation,
+            provider: provider.id,
+            resourceId: resource.resourceId,
+            now: this.now(),
+          });
+          if (!claimedLease) {
+            // Lease was rescued by a heartbeat or mutated concurrently; abort safely.
+            continue;
           }
 
-          const handle = await buildHandle(provider, resource, claimedLease ?? lease, context);
-          // Quiesce the resource before inspecting cleanliness so no concurrent writer races us.
-          await provider.stop(handle, "reclaim_quiesce").catch(() => undefined);
+          const handle = await buildHandle(provider, resource, claimedLease, context);
+          // Quiesce the resource before inspecting cleanliness; a failed stop must NEVER proceed to destroy.
+          try {
+            await provider.stop(handle, "reclaim_quiesce");
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+            candidates.push({
+              action: "cleanup_failed",
+              provider: provider.id,
+              leaseId: resource.leaseId,
+              resourceId: resource.resourceId,
+              reason: `${reason}; quiesce stop failed, skipping destruction: ${detail}`,
+            });
+            this.store.transition(claimedLease.leaseId, claimedLease.generation, {
+              state: "failed",
+              bumpGeneration: true,
+              error: `Reclaim stop/quiesce failed (retryable): ${detail}`,
+            });
+            continue;
+          }
 
-          const cleanliness = await this.inspectDirty(provider, resource, claimedLease ?? lease).catch(
+          const cleanliness = await this.inspectDirty(provider, resource, claimedLease).catch(
             () => "unknown" as const,
           );
 
@@ -565,15 +591,13 @@ export class SandboxManager {
                 ? `${reason}; uncaptured commits detected, keeping volume`
                 : `${reason}; workspace cleanliness unknown, preserving resource`,
             });
-            if (claimedLease) {
-              this.store.transition(claimedLease.leaseId, claimedLease.generation, {
-                state: "orphaned_with_changes",
-                bumpGeneration: true,
-                error: isDirty
-                  ? "Orphaned sandbox has uncaptured commits; volume preserved for operator review."
-                  : "Orphaned sandbox cleanliness could not be verified; resource preserved.",
-              });
-            }
+            this.store.transition(claimedLease.leaseId, claimedLease.generation, {
+              state: "orphaned_with_changes",
+              bumpGeneration: true,
+              error: isDirty
+                ? "Orphaned sandbox has uncaptured commits; volume preserved for operator review."
+                : "Orphaned sandbox cleanliness could not be verified; resource preserved.",
+            });
             applied += 1;
             continue;
           }
@@ -587,13 +611,11 @@ export class SandboxManager {
               resourceId: resource.resourceId,
               reason: `${reason}; verified clean workspace`,
             });
-            if (claimedLease) {
-              this.store.transition(claimedLease.leaseId, claimedLease.generation, {
-                state: "released",
-                bumpGeneration: true,
-                error: null,
-              });
-            }
+            this.store.transition(claimedLease.leaseId, claimedLease.generation, {
+              state: "released",
+              bumpGeneration: true,
+              error: null,
+            });
             applied += 1;
           } catch (error) {
             const detail = error instanceof Error ? error.message : String(error);
@@ -604,22 +626,21 @@ export class SandboxManager {
               resourceId: resource.resourceId,
               reason: `${reason}; destroy failed: ${detail}`,
             });
-            if (claimedLease) {
-              this.store.transition(claimedLease.leaseId, claimedLease.generation, {
-                state: "failed",
-                bumpGeneration: true,
-                error: `Reclaim destroy failed (retryable): ${detail}`,
-              });
-            }
+            this.store.transition(claimedLease.leaseId, claimedLease.generation, {
+              state: "failed",
+              bumpGeneration: true,
+              error: `Reclaim destroy failed (retryable): ${detail}`,
+            });
           }
         }
       }
     }
 
-    // Mark active DB leases `lost` ONLY for provider/context pairs that were
-    // successfully enumerated in this pass.
+    // Mark active DB leases `lost` ONLY from the pre-enumeration snapshot, only for
+    // provider/context pairs that were successfully enumerated, and only when the
+    // lease's revision and generation are unchanged since before enumeration.
     if (this.store) {
-      for (const lease of this.store.listActive(this.ownerNodeId)) {
+      for (const lease of activeLeasesBeforeEnum) {
         if (lease.provider === "host") continue;
         if (!lease.resourceId) continue;
         const ctxKey = `${lease.provider}:${lease.context ?? ""}`;
@@ -637,13 +658,14 @@ export class SandboxManager {
         if (!dryRun) {
           try {
             this.store.transition(lease.leaseId, lease.generation, {
+              expectedRevision: lease.revision,
               state: "lost",
               bumpGeneration: true,
               error: "Backing sandbox resource disappeared before release.",
             });
             applied += 1;
           } catch {
-            // Generation changed concurrently; skip safely.
+            // Generation or revision changed concurrently; skip safely.
           }
         }
       }

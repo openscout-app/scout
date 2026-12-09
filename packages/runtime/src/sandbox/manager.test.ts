@@ -476,4 +476,137 @@ describe("SandboxManager", () => {
       expect(parsed.error.issues.some((issue) => issue.message.includes("Sandbox execution is not yet enabled"))).toBe(true);
     }
   });
+
+  test("reclaim never stops concurrent new leases, skips destroy when stop fails, and never marks post-enum leases lost", async () => {
+    const store = new SandboxLeaseStore(":memory:");
+    const commands: string[] = [];
+    let stopShouldFail = false;
+
+    const runner: OciCommandRunner = async (_binary, args) => {
+      commands.push(args.join(" "));
+      if (args.includes("version")) {
+        return { stdout: "27.4.0|orbstack\n", stderr: "", exitCode: 0 };
+      }
+      if (args.includes("ps")) {
+        // Simulate two concurrent creations during provider.list():
+        // (1) lease-concurrent-listed: created with its container already visible in ps output
+        const declared = await oci.describe({
+          leaseId: "p",
+          ownerNodeId: "node-1",
+          generation: 1,
+          profile: "linux-clean",
+          config: { provider: "oci", network: "none" },
+        });
+        if (!store.get("lease-concurrent-listed")) {
+          const l1 = createDefaultSandboxLease({
+            leaseId: "lease-concurrent-listed",
+            provider: "oci",
+            profile: "linux-clean",
+            ownerNodeId: "node-1",
+            declared,
+            baseCommit: "abc",
+            branch: "scout/reviewer",
+            config: { provider: "oci", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
+            now: 5_000,
+          });
+          l1.state = "running";
+          l1.resourceId = "ctr-new-visible";
+          store.create(l1);
+        }
+        // (2) lease-post-enum: activated right as ps finishes, NOT present in ps output
+        if (!store.get("lease-post-enum")) {
+          const l2 = createDefaultSandboxLease({
+            leaseId: "lease-post-enum",
+            provider: "oci",
+            profile: "linux-clean",
+            ownerNodeId: "node-1",
+            declared,
+            baseCommit: "abc",
+            branch: "scout/reviewer",
+            config: { provider: "oci", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
+            now: 5_000,
+          });
+          l2.state = "running";
+          l2.resourceId = "ctr-post-enum";
+          store.create(l2);
+        }
+
+        const lines = [
+          `ctr-new-visible\trunning\t${SANDBOX_LABEL_KEYS.lease}=lease-concurrent-listed,${SANDBOX_LABEL_KEYS.node}=node-1,${SANDBOX_LABEL_KEYS.generation}=1`,
+          `ctr-unowned\trunning\t${SANDBOX_LABEL_KEYS.lease}=lease-unowned,${SANDBOX_LABEL_KEYS.node}=node-1,${SANDBOX_LABEL_KEYS.generation}=1`,
+          `ctr-stop-fail\trunning\t${SANDBOX_LABEL_KEYS.lease}=lease-stop-fail,${SANDBOX_LABEL_KEYS.node}=node-1,${SANDBOX_LABEL_KEYS.generation}=1`,
+        ];
+        return { stdout: lines.join("\n"), stderr: "", exitCode: 0 };
+      }
+      if (args.includes("stop") && stopShouldFail && args.includes("ctr-stop-fail")) {
+        return { stdout: "", stderr: "cannot stop container: permission denied", exitCode: 1 };
+      }
+      return { stdout: "", stderr: "", exitCode: 0 };
+    };
+
+    const oci = new OciSandboxProvider({
+      binary: "docker",
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      runCommand: runner,
+    });
+
+    try {
+      const declared = await oci.describe({
+        leaseId: "p",
+        ownerNodeId: "node-1",
+        generation: 1,
+        profile: "linux-clean",
+        config: { provider: "oci", network: "none" },
+      });
+      const expiring = createDefaultSandboxLease({
+        leaseId: "lease-stop-fail",
+        provider: "oci",
+        profile: "linux-clean",
+        ownerNodeId: "node-1",
+        declared,
+        baseCommit: "abc",
+        branch: "scout/reviewer",
+        config: { provider: "oci", idleTtlMs: 1_000, maxLifetimeMs: 2_000 },
+        now: 1_000,
+      });
+      expiring.state = "running";
+      expiring.resourceId = "ctr-stop-fail";
+      store.create(expiring);
+
+      stopShouldFail = true;
+      let inspectedStopFail = false;
+      const manager = new SandboxManager({
+        ownerNodeId: "node-1",
+        store,
+        providers: [oci],
+        now: () => 5_500,
+        inspectDirty: async (_provider, resource) => {
+          if (resource.resourceId === "ctr-stop-fail") inspectedStopFail = true;
+          return "clean";
+        },
+      });
+
+      const report = await manager.reclaim({ dryRun: false });
+
+      // 1. Concurrent new lease + unowned labelled container are NEVER stopped or removed.
+      expect(commands.some((cmd) => cmd.includes("ctr-new-visible"))).toBe(false);
+      expect(commands.some((cmd) => cmd.includes("ctr-unowned"))).toBe(false);
+      expect(store.get("lease-concurrent-listed")?.state).toBe("running");
+      expect(report.candidates.some((c) => c.resourceId === "ctr-unowned" && c.action === "preserve_unknown")).toBe(true);
+
+      // 2. Failed stop skips inspectDirty and destroy, recording cleanup_failed.
+      expect(inspectedStopFail).toBe(false);
+      expect(commands.some((cmd) => cmd.includes("rm") && cmd.includes("ctr-stop-fail"))).toBe(false);
+      expect(report.candidates.some((c) => c.leaseId === "lease-stop-fail" && c.action === "cleanup_failed")).toBe(true);
+      expect(store.get("lease-stop-fail")?.state).toBe("failed");
+
+      // 3. Lease activated after enumeration started is NEVER marked lost.
+      expect(store.get("lease-post-enum")?.state).toBe("running");
+      expect(report.candidates.some((c) => c.leaseId === "lease-post-enum")).toBe(false);
+    } finally {
+      store.close();
+    }
+  });
 });
