@@ -609,4 +609,65 @@ await new Promise(() => {});
 
     await adapter.shutdown();
   });
+  async function launchRecorded(options: Record<string, unknown>, prompt: { text: string; images?: Array<{ mimeType: string; data: string }> }) {
+    const tempRoot = mkdtempSync(join(tmpdir(), "openscout-claude-args-"));
+    tempPaths.add(tempRoot);
+    const record = join(tempRoot, "record.json");
+    writeFakeClaudeExecutable(tempRoot, `#!/usr/bin/env bun
+import readline from "node:readline";
+import { writeFileSync } from "node:fs";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  writeFileSync(${JSON.stringify(record)}, JSON.stringify({ args: process.argv.slice(2), message: JSON.parse(line) }));
+  console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "ok" }));
+  rl.close();
+}
+`);
+    process.env.PATH = `${tempRoot}:${originalPath ?? ""}`;
+    const adapter = createAdapter({
+      sessionId: `claude-test-${crypto.randomUUID()}`,
+      name: "Claude Args Test",
+      cwd: tempRoot,
+      env: { PATH: process.env.PATH },
+      options,
+    });
+    const collector = createEventCollector();
+    adapter.on("event", (event) => collector.push(event));
+    await adapter.start();
+    adapter.send({ sessionId: adapter.session.id, ...prompt });
+    await collector.waitFor((events) => events.some((event) => event.event === "turn:end"));
+    await adapter.shutdown();
+    return JSON.parse(readFileSync(record, "utf8")) as { args: string[]; message: { message: { content: unknown } } };
+  }
+
+  test("launches a one-shot call with no tools, no MCP config of the user's, and no transcript", async () => {
+    const { args } = await launchRecorded({ tools: "", strictMcpConfig: true, persistSession: false }, { text: "hi" });
+    expect(args).toContain("--strict-mcp-config");
+    expect(args).toContain("--no-session-persistence");
+    expect(args[args.indexOf("--tools") + 1]).toBe("");
+    expect(args).not.toContain("--session-id");
+  });
+
+  test("forks a resumed session, and names a new transcript only when asked", async () => {
+    const resumeId = crypto.randomUUID();
+    const forked = await launchRecorded({ resume: resumeId, forkSession: true }, { text: "hi" });
+    expect(forked.args.slice(forked.args.indexOf("--resume"), forked.args.indexOf("--resume") + 3))
+      .toEqual(["--resume", resumeId, "--fork-session"]);
+    expect(forked.args).not.toContain("--no-session-persistence");
+
+    const seedId = crypto.randomUUID();
+    const seeded = await launchRecorded({ claudeSessionId: seedId }, { text: "hi" });
+    expect(seeded.args.slice(seeded.args.indexOf("--session-id"), seeded.args.indexOf("--session-id") + 2))
+      .toEqual(["--session-id", seedId]);
+    expect(seeded.args).not.toContain("--fork-session");
+  });
+
+  test("sends images with the prompt text", async () => {
+    const { message } = await launchRecorded({}, { text: "describe", images: [{ mimeType: "image/jpeg", data: "AAAA" }] });
+    expect(message.message.content).toEqual([
+      { type: "text", text: "describe" },
+      { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "AAAA" } },
+    ]);
+  });
 });

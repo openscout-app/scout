@@ -43,4 +43,9 @@ describe("codexAdapterOptions", () => {
       .toEqual({ launchArgs: ["-c"] });
     expect(codexAdapterOptions(undefined)).toEqual({});
   });
+
+  test("passes ephemeral only when it is exactly true", () => {
+    expect(codexAdapterOptions({ ephemeral: true })).toEqual({ ephemeral: true });
+    expect(codexAdapterOptions({ ephemeral: "yes" })).toEqual({});
+  });
 });

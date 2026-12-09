@@ -115,6 +115,8 @@ export type CodexAppServerSessionOptions = {
   profiledScoutMcp?: ProfiledScoutMcp;
   approvalPolicy?: CodexAppServerApprovalPolicy;
   sandbox?: CodexAppServerSandboxMode;
+  /** Start the thread without writing it to Codex's session history. */
+  ephemeral?: boolean;
   threadId?: string;
   requireExistingThread?: boolean;
   clientInfo?: CodexAppServerClientInfo;
@@ -245,9 +247,19 @@ export type CodexAppServerShutdownOptions = {
   reason?: string;
 };
 
+export type CodexAppServerTurnUsage = {
+  inputTokens?: number;
+  cachedInputTokens?: number;
+  outputTokens?: number;
+  reasoningOutputTokens?: number;
+  totalTokens?: number;
+};
+
 export type CodexAppServerTurnResult = {
   output: string;
   threadId: string;
+  /** The turn's own tokens, from `thread/tokenUsage/updated`, when Codex sent them. */
+  usage?: CodexAppServerTurnUsage;
   /** Which Codex answered: attached vs Scout-spawned, socket, version, home. */
   codexAppServer?: CodexAppServerIdentity | null;
 };
@@ -1507,7 +1519,7 @@ export class CodexAppServerTransport {
       approvalPolicy: this.options.approvalPolicy ?? "never",
       sandbox: this.options.sandbox ?? "danger-full-access",
       baseInstructions: this.options.systemPrompt,
-      ephemeral: false,
+      ephemeral: this.options.ephemeral === true,
       experimentalRawEvents: false,
       persistExtendedHistory: true,
       ...this.attachedRuntimeParams(),
@@ -1932,6 +1944,22 @@ export class CodexAppServerTransport {
   }
 }
 
+function turnTokenUsage(record: Record<string, unknown> | undefined): CodexAppServerTurnUsage | undefined {
+  if (!record) return undefined;
+  const pick = (key: string): number | undefined => {
+    const value = record[key];
+    return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+  };
+  const usage: CodexAppServerTurnUsage = {
+    inputTokens: pick("inputTokens"),
+    cachedInputTokens: pick("cachedInputTokens"),
+    outputTokens: pick("outputTokens"),
+    reasoningOutputTokens: pick("reasoningOutputTokens"),
+    totalTokens: pick("totalTokens"),
+  };
+  return Object.values(usage).some((value) => value !== undefined) ? usage : undefined;
+}
+
 type ActiveTurn = {
   threadId: string | null;
   beforeAcknowledgement: CodexAppServerNotification[] | null;
@@ -1940,6 +1968,7 @@ type ActiveTurn = {
   startedAt: number;
   messageOrder: string[];
   messageByItemId: Map<string, string>;
+  usage?: CodexAppServerTurnUsage;
   resolve: (output: string) => void;
   reject: (error: Error) => void;
   watchers: Array<{
@@ -2104,6 +2133,7 @@ export class CodexAppServerClient {
       return {
         output,
         threadId: this.transport.currentThreadId,
+        ...(turn.usage ? { usage: turn.usage } : {}),
         codexAppServer: this.transport.identity,
       };
     });
@@ -2468,6 +2498,16 @@ export class CodexAppServerClient {
         this.activeTurn.messageOrder.push(item.id);
       }
       this.activeTurn.messageByItemId.set(item.id, item.text ?? this.activeTurn.messageByItemId.get(item.id) ?? "");
+      return;
+    }
+
+    if (method === "thread/tokenUsage/updated") {
+      const turn = this.activeTurn;
+      const turnId = metadataString(params, "turnId");
+      if (turn && (!turnId || turnId === turn.turnId)) {
+        const usage = turnTokenUsage(metadataRecord(metadataRecord(params, "tokenUsage"), "last"));
+        if (usage) turn.usage = usage;
+      }
       return;
     }
 
