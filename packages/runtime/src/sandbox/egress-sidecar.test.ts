@@ -765,6 +765,7 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
     // Bridge factory omitting revocation cleanup callback fails closed before allocating OCI resources.
     let allocatedOnMissingCleanup = false;
     const ociMissingCleanup = new OciSandboxProvider({
+      defaultContext: "orbstack",
       egressSidecar: {
         image: "ghcr.io/openscout/egress-sidecar@sha256:def456",
         prepareAuthBridge: async () => ({ hostSocketPath: badSockPath } as unknown as { hostSocketPath: string; cleanup: () => Promise<void> }),

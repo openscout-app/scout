@@ -469,12 +469,25 @@ export async function executeSandboxedTurn(
       talkbackToken = started.sessionToken;
     }
 
+    let effectiveConfig = input.config;
+    if (!effectiveConfig.context) {
+      const health = await input.provider.health();
+      const resolvedContext = health.engine?.context?.trim();
+      if (resolvedContext) {
+        effectiveConfig = { ...effectiveConfig, context: resolvedContext };
+      } else if (input.provider.id === "oci") {
+        throw new Error(
+          `OCI sandbox provisioning requires a resolvable engine context (${health.reason ?? "engine unavailable"}).`,
+        );
+      }
+    }
+
     const spec = {
       leaseId,
       ownerNodeId: input.ownerNodeId,
       generation,
       profile: input.profile,
-      config: input.config,
+      config: effectiveConfig,
       harnessHomeHostDir,
       talkbackUrl,
       exposures,
@@ -490,7 +503,7 @@ export async function executeSandboxedTurn(
         declared: previewCaps,
         baseCommit: seed.baseCommit,
         branch: sandboxBranch,
-        config: input.config,
+        config: effectiveConfig,
         now: now(),
       });
       lease.invocationId = input.invocationId;

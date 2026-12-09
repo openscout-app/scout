@@ -582,7 +582,16 @@ export class OciSandboxProvider implements SandboxProvider {
       );
     }
 
-    const context = spec.config.context ?? this.defaultContext;
+    let context = spec.config.context?.trim() || this.defaultContext?.trim();
+    if (!context) {
+      const health = await this.health();
+      if (!health.available || !health.engine?.context?.trim()) {
+        throw new Error(
+          `OCI sandbox creation requires a resolvable engine context (${health.reason ?? "engine unavailable"}).`,
+        );
+      }
+      context = health.engine.context.trim();
+    }
     const declared = await this.describe(spec);
     const leaseToken = sanitizeContainerToken(spec.leaseId);
     const containerName = `scout-sbx-${leaseToken}-g${spec.generation}`;
@@ -854,7 +863,7 @@ export class OciSandboxProvider implements SandboxProvider {
         leaseId: spec.leaseId,
         provider: "oci",
         resourceId,
-        ...(context ? { context } : {}),
+        context,
         ...(networkId ? { networkId } : {}),
         ...(sidecarResourceId ? { sidecarResourceId } : {}),
         ...(egressProxyUrl ? { egressProxyUrl } : {}),

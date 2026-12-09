@@ -355,7 +355,7 @@ describe("SandboxManager", () => {
           declared,
           baseCommit: "abc",
           branch: "scout/reviewer",
-          config: { provider: "oci", idleTtlMs: 1_000, maxLifetimeMs: 2_000 },
+          config: { provider: "oci", context: "orbstack", idleTtlMs: 1_000, maxLifetimeMs: 2_000 },
           now: createdAt,
         });
         lease.state = "running";
@@ -632,7 +632,7 @@ describe("SandboxManager", () => {
           declared,
           baseCommit: "abc",
           branch: "scout/reviewer",
-          config: { provider: "oci", idleTtlMs: 1_000, maxLifetimeMs: 2_000 },
+          config: { provider: "oci", context: "orbstack", idleTtlMs: 1_000, maxLifetimeMs: 2_000 },
           now: claimedAt,
         });
         lease.state = "reclaiming";
@@ -696,7 +696,7 @@ describe("SandboxManager", () => {
         declared,
         baseCommit: "abc",
         branch: "scout/reviewer",
-        config: { provider: "oci", idleTtlMs: 1_000, maxLifetimeMs: 2_000 },
+        config: { provider: "oci", context: "orbstack", idleTtlMs: 1_000, maxLifetimeMs: 2_000 },
         now: 1_000,
       });
       crashed.state = "destroying";
@@ -1014,7 +1014,7 @@ describe("SandboxManager", () => {
         declared,
         baseCommit: "abc",
         branch: "scout/reviewer",
-        config: { provider: "oci", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
+        config: { provider: "oci", context: "orbstack", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
         now: 100_000,
       });
       liveLease.state = "running";
@@ -1030,7 +1030,7 @@ describe("SandboxManager", () => {
         declared,
         baseCommit: "abc",
         branch: "scout/prov-active",
-        config: { provider: "oci", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
+        config: { provider: "oci", context: "orbstack", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
         now: 190_000,
       });
       activeProv.state = "provisioning";
@@ -1044,7 +1044,7 @@ describe("SandboxManager", () => {
         declared,
         baseCommit: "abc",
         branch: "scout/prov-expired",
-        config: { provider: "oci", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
+        config: { provider: "oci", context: "orbstack", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
         now: 1_000,
       });
       expiredProv.state = "provisioning";
@@ -1058,7 +1058,7 @@ describe("SandboxManager", () => {
         declared,
         baseCommit: "abc",
         branch: "scout/term-busy",
-        config: { provider: "oci", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
+        config: { provider: "oci", context: "orbstack", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
         now: 1_000,
       });
       terminalBusy.state = "released";
@@ -1072,7 +1072,7 @@ describe("SandboxManager", () => {
         declared,
         baseCommit: "abc",
         branch: "scout/term-clean",
-        config: { provider: "oci", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
+        config: { provider: "oci", context: "orbstack", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
         now: 1_000,
       });
       terminalClean.state = "released";
@@ -1454,6 +1454,197 @@ describe("SandboxManager", () => {
       }
     } finally {
       store.close();
+    }
+  });
+
+  test("reclaim preserves contextless OCI leases across default changes, OCI create pins context, and Apple Container recovers normally", async () => {
+    // 1. Existing contextless running OCI lease must NOT be marked lost when today's default changed to ctx-b
+    // while its container is actually visible in ctx-a.
+    const store = new SandboxLeaseStore(":memory:");
+    const oci = new OciSandboxProvider({
+      defaultContext: "ctx-b",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      runCommand: async (_bin, args) => {
+        const ctxIdx = args.indexOf("--context");
+        const ctx = ctxIdx >= 0 ? args[ctxIdx + 1]! : "ctx-b";
+        if (args.includes("version")) {
+          return { stdout: `27.4.0|${ctx}\n`, stderr: "", exitCode: 0 };
+        }
+        if (args.includes("ps")) {
+          if (ctx === "ctx-a") {
+            return {
+              stdout: `ctr-in-a\trunning\t${SANDBOX_LABEL_KEYS.lease}=lease-contextless,${SANDBOX_LABEL_KEYS.node}=node-1,${SANDBOX_LABEL_KEYS.generation}=1\n`,
+              stderr: "",
+              exitCode: 0,
+            };
+          }
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        if (args.includes("network") && args.includes("ls")) {
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+    });
+    try {
+      const declared = await oci.describe({
+        leaseId: "preview",
+        ownerNodeId: "node-1",
+        generation: 1,
+        profile: "linux-clean",
+        config: { provider: "oci", network: "none" },
+      });
+      const contextlessLease = createDefaultSandboxLease({
+        leaseId: "lease-contextless",
+        provider: "oci",
+        profile: "linux-clean",
+        ownerNodeId: "node-1",
+        declared,
+        baseCommit: "abc",
+        branch: "scout/legacy",
+        config: { provider: "oci", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
+        now: 190_000,
+      });
+      contextlessLease.state = "running";
+      contextlessLease.resourceId = "ctr-in-a";
+      store.create(contextlessLease);
+
+      const manager = new SandboxManager({
+        ownerNodeId: "node-1",
+        store,
+        providers: [oci],
+        profiles: {
+          "prof-a": { provider: "oci", context: "ctx-a", image: "ghcr.io/openscout/sandbox@sha256:abc", network: "none" },
+        },
+        now: () => 200_000,
+      });
+      const rep = await manager.reclaim({ dryRun: false });
+      expect(rep.candidates).toEqual([]);
+      expect(store.get("lease-contextless")?.state).toBe("running");
+    } finally {
+      store.close();
+    }
+
+    // 2. OciSandboxProvider.create() resolves and pins the active engine context when none was configured.
+    const createCmds: string[][] = [];
+    const implicitOci = new OciSandboxProvider({
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      runCommand: async (_bin, args) => {
+        createCmds.push([...args]);
+        if (args.includes("version")) {
+          return { stdout: "27.4.0|resolved-ctx\n", stderr: "", exitCode: 0 };
+        }
+        if (args.includes("create")) {
+          return { stdout: "ctr-pinned-123\n", stderr: "", exitCode: 0 };
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+    });
+    const createdHandle = await implicitOci.create({
+      leaseId: "lease-pin-create",
+      ownerNodeId: "node-1",
+      generation: 1,
+      profile: "linux-clean",
+      config: { provider: "oci", image: "ghcr.io/openscout/sandbox@sha256:abc", network: "none" },
+    });
+    expect(createdHandle.context).toBe("resolved-ctx");
+    const createCall = createCmds.find((args) => args.includes("create"));
+    expect(createCall?.slice(0, 2)).toEqual(["--context", "resolved-ctx"]);
+
+    // 3. Real AppleContainerSandboxProvider (single-engine local inventory) participates normally in reclaim().
+    const appleCmds: string[][] = [];
+    const apple = new AppleContainerSandboxProvider({
+      runCommand: async (_bin, args) => {
+        appleCmds.push([...args]);
+        if (args[0] === "--version") {
+          return { stdout: "container 0.3.0\n", stderr: "", exitCode: 0 };
+        }
+        if (args[0] === "system" && args[1] === "status") {
+          return { stdout: "running\n", stderr: "", exitCode: 0 };
+        }
+        if (args[0] === "list") {
+          return {
+            stdout: JSON.stringify([
+              {
+                status: "running",
+                configuration: {
+                  id: "apple-ctr-expired",
+                  labels: {
+                    [SANDBOX_LABEL_KEYS.node]: "node-1",
+                    [SANDBOX_LABEL_KEYS.lease]: "lease-apple-expired",
+                    [SANDBOX_LABEL_KEYS.generation]: "1",
+                    [SANDBOX_LABEL_KEYS.profile]: "apple-vm",
+                  },
+                },
+              },
+            ]),
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+    });
+    const appleStore = new SandboxLeaseStore(":memory:");
+    try {
+      const appleDeclared = await apple.describe({
+        leaseId: "preview",
+        ownerNodeId: "node-1",
+        generation: 1,
+        profile: "apple-vm",
+        config: { provider: "apple-container", network: "none" },
+      });
+      const expiredApple = createDefaultSandboxLease({
+        leaseId: "lease-apple-expired",
+        provider: "apple-container",
+        profile: "apple-vm",
+        ownerNodeId: "node-1",
+        declared: appleDeclared,
+        baseCommit: "abc",
+        branch: "scout/apple-exp",
+        config: { provider: "apple-container", idleTtlMs: 1_000, maxLifetimeMs: 2_000 },
+        now: 1_000,
+      });
+      expiredApple.state = "running";
+      expiredApple.resourceId = "apple-ctr-expired";
+      appleStore.create(expiredApple);
+
+      const missingApple = createDefaultSandboxLease({
+        leaseId: "lease-apple-missing",
+        provider: "apple-container",
+        profile: "apple-vm",
+        ownerNodeId: "node-1",
+        declared: appleDeclared,
+        baseCommit: "abc",
+        branch: "scout/apple-missing",
+        config: { provider: "apple-container", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
+        now: 5_000,
+      });
+      missingApple.state = "running";
+      missingApple.resourceId = "apple-ctr-gone";
+      appleStore.create(missingApple);
+
+      const appleManager = new SandboxManager({
+        ownerNodeId: "node-1",
+        store: appleStore,
+        providers: [apple],
+        now: () => 5_500,
+        inspectDirty: async () => "clean",
+      });
+      const appleReport = await appleManager.reclaim({ dryRun: false });
+      expect(appleCmds.some((args) => args[0] === "list")).toBe(true);
+      expect(appleCmds.some((args) => args[0] === "stop" && args.includes("apple-ctr-expired"))).toBe(true);
+      expect(appleCmds.some((args) => args[0] === "rm" && args.includes("apple-ctr-expired"))).toBe(true);
+      expect(appleReport.candidates.map((c) => `${c.action}:${c.leaseId}`).sort()).toEqual([
+        "destroy_clean:lease-apple-expired",
+        "mark_lost:lease-apple-missing",
+      ]);
+      expect(appleStore.get("lease-apple-expired")?.state).toBe("released");
+      expect(appleStore.get("lease-apple-missing")?.state).toBe("lost");
+    } finally {
+      appleStore.close();
     }
   });
 });

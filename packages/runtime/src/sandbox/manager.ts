@@ -455,8 +455,12 @@ export class SandboxManager {
     const enumeratedContextEntries: Array<{ provider: SandboxProvider; pinnedContext: string; ctxKey: string }> = [];
     const defaultPinnedContextByProvider = new Map<SandboxProviderId, string>();
 
-    const leaseEffectiveContext = (lease: SandboxLease): string | undefined =>
-      lease.context ?? this.profiles[lease.profile]?.context ?? defaultPinnedContextByProvider.get(lease.provider);
+    const leaseEffectiveContext = (lease: SandboxLease): string | undefined => {
+      if (lease.context) return lease.context;
+      // Never infer an OCI lease's creation context from today's mutable default or profile.
+      if (lease.provider === "oci") return undefined;
+      return defaultPinnedContextByProvider.get(lease.provider);
+    };
 
     const leaseMatchesContext = (
       lease: SandboxLease,
@@ -468,6 +472,24 @@ export class SandboxManager {
       }
       const effective = leaseEffectiveContext(lease);
       return effective !== undefined && effective === pinnedContext;
+    };
+
+    const containerMatchesLeaseContext = (
+      lease: SandboxLease,
+      providerId: SandboxProviderId,
+      pinnedContext: string,
+      resourceId: string,
+    ): boolean => {
+      if (lease.provider !== providerId || lease.ownerNodeId !== this.ownerNodeId) {
+        return false;
+      }
+      const effective = leaseEffectiveContext(lease);
+      if (effective !== undefined) {
+        return effective === pinnedContext;
+      }
+      // For legacy contextless OCI leases, only allow positive recovery when the
+      // exact recorded container ID is directly observed in this inventory.
+      return providerId === "oci" && Boolean(lease.resourceId) && lease.resourceId === resourceId;
     };
 
     const buildHandle = async (
@@ -561,7 +583,7 @@ export class SandboxManager {
             ? (leaseById.get(resource.leaseId) ?? this.store.get(resource.leaseId) ?? undefined)
             : undefined;
           // Require matching provider, owner, and pinned context before inspecting or claiming.
-          if (lease && !leaseMatchesContext(lease, provider.id, pinnedContext)) {
+          if (lease && !containerMatchesLeaseContext(lease, provider.id, pinnedContext, resource.resourceId)) {
             continue;
           }
           if (lease && lease.state === "orphaned_with_changes") {
