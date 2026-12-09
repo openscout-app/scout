@@ -1,0 +1,36 @@
+{
+  "name": "@openscout/scoutd-darwin-arm64",
+  "version": "0.1.0",
+  "description": "Prebuilt macOS arm64 scoutd supervisor binary for @openscout/scout.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/openscout-app/scout.git",
+    "directory": "packages/scoutd-darwin-arm64"
+  },
+  "bugs": {
+    "url": "https://github.com/openscout-app/scout/issues"
+  },
+  "homepage": "https://openscout.app",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "bin/scoutd",
+    "LICENSE",
+    "NOTICE",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "node ./scripts/build.mjs",
+    "prepack": "node ../../scripts/prepare-publish-manifest.mjs .",
+    "postpack": "node ../../scripts/restore-publish-manifest.mjs .",
+    "postpublish": "node ../../scripts/restore-publish-manifest.mjs ."
+  }
+}

@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { createScoutCommandContext } from "../context.ts";
 import {
@@ -389,6 +392,26 @@ describe("install --all helpers", () => {
     expect(env.OPENSCOUT_SCOUTD_BIN).toBe(`${PKG}/bin/scoutd`);
     expect(env.PATH).toBe("/usr/bin");
     expect(env.OPENSCOUT_ALLOW_SHARED_SERVICE_REPOINT).toBeUndefined();
+  });
+
+  test("serviceEnvironment resolves hoisted @openscout/scoutd-darwin-arm64 when present", () => {
+    const root = mkdtempSync(join(tmpdir(), "scout-install-all-scoutd-"));
+    try {
+      const scoutPkg = join(root, "node_modules", "@openscout", "scout");
+      const platformBin = join(root, "node_modules", "@openscout", "scoutd-darwin-arm64", "bin", "scoutd");
+      mkdirSync(scoutPkg, { recursive: true });
+      mkdirSync(join(root, "node_modules", "@openscout", "scoutd-darwin-arm64", "bin"), { recursive: true });
+      writeFileSync(platformBin, "#!/bin/sh\n");
+      const env = serviceEnvironment({
+        env: { PATH: "/usr/bin" },
+        service: {},
+        packageDirectory: scoutPkg,
+        repoint: false,
+      });
+      expect(env.OPENSCOUT_SCOUTD_BIN).toBe(platformBin);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("the last JSON object wins over progress lines", () => {

@@ -7,7 +7,18 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 const workflow = name => readFileSync(new URL(`../.github/workflows/${name}.yml`, import.meta.url), 'utf8');
 test('only stable npm publication records a Production deployment while dev retains signing access', () => {
-  assert.match(workflow('release-package-npm'), /environment:\s+name: Production\s+#.*\n\s+deployment: \$\{\{ inputs.npm_tag == 'latest' \}\}/);
+  const source = workflow('release-package-npm');
+  assert.match(source, /runs-on: ubuntu-latest/);
+  assert.doesNotMatch(source, /MACOS_DEVELOPER_ID_APPLICATION|dtolnay\/rust-toolchain/);
+  assert.match(source, /environment:\s+name: Production\s+#.*\n\s+deployment: \$\{\{ inputs.npm_tag == 'latest' \}\}/);
+});
+test('scoutd native npm publication is isolated on macOS with explicit scoutd-v tags', () => {
+  const source = workflow('release-scoutd-npm');
+  assert.match(source, /runs-on: macos-15/);
+  assert.match(source, /scoutd-v\*/);
+  assert.match(source, /OPENSCOUT_REQUIRE_SCOUTD_SIGN: "1"/);
+  assert.match(source, /NPM_CONFIG_PROVENANCE: "true"/);
+  assert.match(source, /bash scripts\/ship-scoutd-npm\.sh --publish/);
 });
 test('production reconciliation is manual, read-only and verifies before reporting success', () => {
   const source = workflow('verify-production-release');

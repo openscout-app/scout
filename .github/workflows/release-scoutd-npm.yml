@@ -1,0 +1,124 @@
+name: Release scoutd npm
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Reviewed public scoutd tag: scoutd-vX.Y.Z"
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: release-scoutd-npm
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: macos-15
+    timeout-minutes: 45
+    environment:
+      name: Production
+      deployment: true
+    steps:
+      - name: Resolve scoutd release target
+        id: release
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag || '' }}
+        run: |
+          set -euo pipefail
+          tag="$INPUT_TAG"
+          case "$tag" in
+            scoutd-v*) version="${tag#scoutd-v}" ;;
+            *)
+              echo "scoutd release tag must start with scoutd-v, got: $tag" >&2
+              exit 1
+              ;;
+          esac
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid scoutd release version: $version" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: refs/tags/${{ steps.release.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Verify canonical public source
+        shell: bash
+        env:
+          DISPATCH_REF: ${{ github.ref }}
+          DISPATCH_SHA: ${{ github.sha }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == "openscout-app/scout" ]] || {
+            echo "Workflow must run in openscout-app/scout, got: $GITHUB_REPOSITORY" >&2
+            exit 1
+          }
+          [[ "$DISPATCH_REF" == "refs/heads/main" ]] || {
+            echo "Workflow must be dispatched from public main, got: $DISPATCH_REF" >&2
+            exit 1
+          }
+          release_sha="$(git rev-parse HEAD^{commit})"
+          [[ "$release_sha" == "$DISPATCH_SHA" ]] || {
+            echo "Tag resolves to $release_sha, but the main dispatch attests $DISPATCH_SHA" >&2
+            exit 1
+          }
+          git fetch --no-tags origin refs/heads/main
+          git merge-base --is-ancestor HEAD FETCH_HEAD || {
+            echo "Tag is not reachable from public main." >&2
+            exit 1
+          }
+          pkg_version="$(node -p "require('./packages/scoutd-darwin-arm64/package.json').version")"
+          [[ "$pkg_version" == "$RELEASE_VERSION" ]] || {
+            echo "packages/scoutd-darwin-arm64/package.json version ($pkg_version) does not match $RELEASE_VERSION" >&2
+            exit 1
+          }
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24.x"
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+
+      - name: Import Developer ID certificate
+        shell: bash
+        env:
+          P12_BASE64: ${{ secrets.MACOS_DEVELOPER_ID_APPLICATION_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_APPLICATION_P12_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.MACOS_RELEASE_KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$P12_BASE64" || -z "$P12_PASSWORD" || -z "$KEYCHAIN_PASSWORD" ]]; then
+            echo "::error::Missing macOS signing secrets."
+            exit 1
+          fi
+
+          keychain="$RUNNER_TEMP/openscout-release.keychain-db"
+          cert="$RUNNER_TEMP/developer-id-application.p12"
+
+          printf '%s' "$P12_BASE64" | base64 -d > "$cert"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security import "$cert" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$keychain"
+
+      - name: Build, sign, verify, and publish @openscout/scoutd-darwin-arm64
+        env:
+          NPM_CONFIG_PROVENANCE: "true"
+          OPENSCOUT_REQUIRE_SCOUTD_SIGN: "1"
+          OPENSCOUT_SIGN_IDENTITY: ${{ vars.OPENSCOUT_SIGN_IDENTITY || '' }}
+        run: bash scripts/ship-scoutd-npm.sh --publish

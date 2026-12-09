@@ -14,7 +14,12 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { findFootprintFailures, findCorePackedFilesFailures, SCOUT_INSTALL_DEPENDENCIES } from "./check-packed-manifests.mjs";
+import {
+  findFootprintFailures,
+  findCorePackedFilesFailures,
+  SCOUT_INSTALL_DEPENDENCIES,
+  SCOUT_OPTIONAL_DEPENDENCIES,
+} from "./check-packed-manifests.mjs";
 
 const repoRoot = new URL("..", import.meta.url);
 const currentVersion = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
@@ -1296,14 +1301,14 @@ test("the isolated retained Scout candidate is normalized and passes the exact a
       JSON.stringify({
         name: "@openscout/scout",
         version: "0.2.99",
-        files: ["bin", "dist", "README.md"],
+        files: ["bin", "!bin/scoutd", "dist", "README.md"],
         bin: { scout: "./bin/scout" },
         dependencies: { ...SCOUT_INSTALL_DEPENDENCIES },
+        optionalDependencies: { ...SCOUT_OPTIONAL_DEPENDENCIES },
         devDependencies: { "@openscout/runtime": "workspace:*" },
       }),
     );
     writeFileSync(join(fixture, "candidate/bin/scout"), "#!/bin/sh\n");
-    writeFileSync(join(fixture, "candidate/bin/scoutd"), "fixture broker\n");
     writeFileSync(join(fixture, "candidate/dist/main.mjs"), "export {};\n");
     writeFileSync(join(fixture, "candidate/dist/pairing-runtime-controller.mjs"), "export {};\n");
     const knowledgeIndexChildPath = join(fixture, "candidate/dist/knowledge-index-child.mjs");

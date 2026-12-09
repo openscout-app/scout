@@ -81,7 +81,10 @@ if [[ "$FINAL_NPM_TAG" == "dev" ]]; then
 fi
 
 export npm_config_cache="${npm_config_cache:-${TMPDIR:-/tmp}/openscout-npm-cache}"
-export OPENSCOUT_REQUIRE_SCOUTD_SIGN=1
+# Native scoutd binaries ship in their own versioned platform packages
+# (@openscout/scoutd-darwin-arm64), so JS/TS publication does not compile or
+# codesign Rust artifacts.
+export OPENSCOUT_SKIP_SCOUTD=1
 # npm can accept an upload and keep it in processing for more than a minute.
 # Keep this bounded, but long enough for the accepted artifact to become
 # observable before the fail-closed partial-set rule ends the authority session.
@@ -679,11 +682,40 @@ build_and_check() {
   (cd packages/pairing && npm run build)
 
   echo "  cli…"
-  (cd packages/cli && OPENSCOUT_REQUIRE_SCOUTD=1 node ./scripts/build.mjs)
+  (cd packages/cli && OPENSCOUT_SKIP_SCOUTD=1 node ./scripts/build.mjs)
 
 
   echo "Checking packed manifests…"
   node scripts/check-packed-manifests.mjs
+}
+
+assert_optional_platform_packages_published() {
+  [[ "${SCOUT_SKIP_OPTIONAL_DEP_REGISTRY_CHECK:-0}" != "1" ]] || return 0
+  local pairs dep_name dep_version observed error_file
+  pairs=$(node -e '
+    const { readFileSync } = require("node:fs");
+    const pkg = JSON.parse(readFileSync("packages/cli/package.json", "utf8"));
+    for (const [name, version] of Object.entries(pkg.optionalDependencies ?? {})) {
+      if (name.startsWith("@openscout/scoutd-")) {
+        console.log(`${name}\t${version}`);
+      }
+    }
+  ')
+  [[ -n "$pairs" ]] || return 0
+  error_file="$STATE_DIR/npm-optional-dep-error"
+  while IFS=$'\t' read -r dep_name dep_version; do
+    [[ -n "$dep_name" ]] || continue
+    if ! observed=$(npm view "${dep_name}@${dep_version}" version "${NPM_READ_ARGS[@]}" 2>"$error_file"); then
+      echo "ERROR: pinned platform optionalDependency ${dep_name}@${dep_version} is not published on npm yet." >&2
+      echo "ERROR: publish ${dep_name}@${dep_version} first (release-scoutd-npm.yml or scripts/ship-scoutd-npm.sh), then retry." >&2
+      exit 1
+    fi
+    if [[ "$observed" != "$dep_version" ]]; then
+      echo "ERROR: npm returned '${observed}' for ${dep_name}@${dep_version}" >&2
+      exit 1
+    fi
+    echo "  ✓ verified ${dep_name}@${dep_version} on npm"
+  done <<< "$pairs"
 }
 
 prepare_release_tarballs() {
@@ -707,6 +739,9 @@ prepare_release_tarballs() {
     pack_root="$STATE_DIR/pack-$pkg"
     mkdir -p "$pack_root"
     cp -R "packages/$pkg/." "$pack_root/"
+    if [[ "$pkg" == "cli" ]]; then
+      rm -f "$pack_root/bin/scoutd"
+    fi
     # Apply the same workspace-range normalization as the package prepack hook,
     # but inside the isolated candidate copy. The exact tarball is then packed
     # with lifecycle scripts disabled so no later hook can change its bytes.
@@ -938,6 +973,7 @@ if [[ "$MODE" == "prepare" ]]; then
     exit 0
   fi
 
+  assert_optional_platform_packages_published
   build_and_check
   prepare_release_tarballs
   # Generation and pack hooks must not have rewritten reviewed source. The
@@ -1055,6 +1091,7 @@ else
   if ! all_artifacts_exist; then
     assert_clean_publish_source
     assert_canonical_publish_ref
+    assert_optional_platform_packages_published
     publish_missing_artifacts
     inspect_registry_state
     assert_registry_preflight

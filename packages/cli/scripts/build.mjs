@@ -214,16 +214,13 @@ if (!existsSync(resolve(drizzleOutputDirectory, "meta", "_journal.json"))) {
 }
 console.log(`  copied managed migrations -> ${drizzleOutputDirectory}`);
 
-// Whether the broker service binary MUST be present when this build finishes.
-// Publishing without it silently recreates the "Unable to locate scoutd"
-// regression for npm-installed users, so any publish path must fail loudly.
-// Ordinary dev builds (`npm run build` without Rust installed) only warn.
+// Published npm installs receive scoutd via the platform optionalDependency
+// (@openscout/scoutd-darwin-arm64), so npm pack / publish builds do not require
+// compiling Rust or macOS codesigning. Local checkout builds still compile
+// packages/cli/bin/scoutd when Rust is present unless OPENSCOUT_SKIP_SCOUTD=1.
 function scoutdIsRequired() {
   if (process.env.OPENSCOUT_REQUIRE_SCOUTD === "1") return true;
   if (process.env.OPENSCOUT_SKIP_SCOUTD === "1") return false;
-  // npm sets these during `npm publish` / the prepack lifecycle.
-  if (process.env.npm_command === "publish") return true;
-  if (process.env.npm_lifecycle_event === "prepack") return true;
   return false;
 }
 
@@ -241,6 +238,10 @@ function scoutdIsExpectedPackageBinary(file) {
 }
 
 function buildAndPackageScoutd() {
+  if (process.env.OPENSCOUT_SKIP_SCOUTD === "1" && process.env.OPENSCOUT_REQUIRE_SCOUTD !== "1") {
+    console.log("  skipping scoutd build (OPENSCOUT_SKIP_SCOUTD=1; shipped via @openscout/scoutd-darwin-arm64)");
+    return true;
+  }
   const required = scoutdIsRequired();
   const cargoScript = resolve(repoRoot, "scripts", "cargo.sh");
 
