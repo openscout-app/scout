@@ -5749,7 +5749,7 @@ function startBrokerCoordination(): void {
   peerDelivery.start();
   routineRunner.start();
   trackerRunner.start();
-  roleStageController?.startBackgroundLoop(30_000);
+  roleStageController?.startBackgroundLoop(300_000);
   worktreeRetirement.start();
   setTimeout(recoverStartupWork, 0).unref();
 
