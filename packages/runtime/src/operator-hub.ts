@@ -2,7 +2,25 @@ import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } 
 import { dirname } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { canonicalRequest } from "./broker-request-receipts.js";
-import { evaluatePrincipalAccess, parsePrincipalPolicy, parsePrincipalSelector, principalMatches, type PrincipalAccessTarget, type PrincipalPolicy, type ScoutPrincipal } from "@openscout/protocol";
+import {
+  applyComputerPolicyChange,
+  cloneDefaultComputerPolicy,
+  evaluateComputerPolicy,
+  evaluatePrincipalAccess,
+  parseComputerPolicy,
+  parseComputerPolicyChange,
+  parsePrincipalPolicy,
+  parsePrincipalSelector,
+  principalMatches,
+  type ComputerPolicy,
+  type ComputerPolicyCapability,
+  type ComputerPolicyChange,
+  type ComputerPolicyEvaluation,
+  type ComputerPolicySubject,
+  type PrincipalAccessTarget,
+  type PrincipalPolicy,
+  type ScoutPrincipal,
+} from "@openscout/protocol";
 import type { HubChange, HubNotificationPrefs, HubProposal } from "@openscout/protocol";
 
 export function hubObject(value: unknown): Record<string, unknown> {
@@ -43,6 +61,10 @@ export function hubChange(value: unknown): HubChange {
     const { kind: _, ...policy } = hubObject(value);
     return principalPolicyChange(policy);
   }
+  if (kind === "computer-policy") {
+    const { kind: _, ...change } = hubObject(value);
+    return { kind: "computer-policy", ...parseComputerPolicyChange(change) };
+  }
   if (kind === "notifications") return { kind, patch: notificationPatch(patch) };
   if (kind === "hook-repair" && (harness === "claude" || harness === "antigravity")) return { kind, harness };
   if (kind === "access-rule" && (list === "allow" || list === "ask" || list === "deny")
@@ -55,8 +77,16 @@ export function hubChange(value: unknown): HubChange {
   throw new Error("Invalid Hub change");
 }
 
-type State = { prefs: HubNotificationPrefs; proposals: HubProposal[]; principalPolicies: PrincipalPolicy[] };
+type State = {
+  prefs: HubNotificationPrefs;
+  proposals: HubProposal[];
+  principalPolicies: PrincipalPolicy[];
+  computerPolicy: ComputerPolicy;
+};
 type PolicyChange = Extract<HubChange, { kind: "principal-policy" }>;
+export function computerPolicyPreview(current: ComputerPolicy, change: ComputerPolicyChange) {
+  return { before: current, after: applyComputerPolicyChange(current, change) };
+}
 export function principalPolicyChange(input: unknown): PolicyChange {
   const policy = hubObject(input);
   if (policy.rules === null) {
@@ -86,12 +116,24 @@ export class OperatorHubStore {
 
   // The runtime is the only writer and atomically renames on change. Never
   // turn a read/parse error into an empty policy. Observe replacements on disk.
-  private cache?: { stamp: string; policies: PrincipalPolicy[] };
-  policies(): PrincipalPolicy[] {
+  private cache?: { stamp: string; policies: PrincipalPolicy[]; computerPolicy: ComputerPolicy };
+  private cachedState() {
     const stat = statSync(this.path, { throwIfNoEntry: false, bigint: true });
     const stamp = stat ? [stat.ino, stat.ctimeNs, stat.size].join(":") : "absent";
-    if (this.cache?.stamp !== stamp) this.cache = { stamp, policies: this.read().principalPolicies };
-    return this.cache.policies;
+    if (this.cache?.stamp !== stamp) {
+      const state = this.read();
+      this.cache = { stamp, policies: state.principalPolicies, computerPolicy: state.computerPolicy };
+    }
+    return this.cache;
+  }
+  policies(): PrincipalPolicy[] {
+    return this.cachedState().policies;
+  }
+  computerPolicy(): ComputerPolicy {
+    return this.cachedState().computerPolicy;
+  }
+  evaluateComputer(subject: ComputerPolicySubject, capability: ComputerPolicyCapability): ComputerPolicyEvaluation {
+    return evaluateComputerPolicy(this.computerPolicy(), subject, capability);
   }
   managed(principal: ScoutPrincipal): boolean {
     return this.policies().some(policy => principalMatches(policy.selector, principal));
@@ -105,10 +147,18 @@ export class OperatorHubStore {
       if (!state?.prefs || !Array.isArray(state.proposals)) throw new Error("Invalid Hub state");
       const raw = Object.hasOwn(state, "principalPolicies") ? state.principalPolicies : [];
       if (!Array.isArray(raw) || raw.length > 256) throw new Error("Invalid principal policies");
-      return { ...state, principalPolicies: raw.map(parsePrincipalPolicy) };
+      const computerPolicy = Object.hasOwn(state, "computerPolicy") && state.computerPolicy !== undefined
+        ? parseComputerPolicy(state.computerPolicy)
+        : cloneDefaultComputerPolicy();
+      return { ...state, principalPolicies: raw.map(parsePrincipalPolicy), computerPolicy };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      return { prefs: { quietHours: null, pushLevel: "mentions", mutedChannels: [], mutedDevices: [], desktopBanners: true }, proposals: [], principalPolicies: [] };
+      return {
+        prefs: { quietHours: null, pushLevel: "mentions", mutedChannels: [], mutedDevices: [], desktopBanners: true },
+        proposals: [],
+        principalPolicies: [],
+        computerPolicy: cloneDefaultComputerPolicy(),
+      };
     }
   }
 
@@ -124,6 +174,10 @@ export class OperatorHubStore {
   }
 
   proposalId(change: HubChange, rationale: string, requestId: string, proposedBy?: ScoutPrincipal): string {
-    return createHash("sha256").update(canonicalRequest(change.kind === "principal-policy" ? [change, rationale, requestId, proposedBy ?? null] : [change, rationale, requestId])).digest("hex");
+    return createHash("sha256").update(canonicalRequest(
+      change.kind === "principal-policy" || change.kind === "computer-policy"
+        ? [change, rationale, requestId, proposedBy ?? null]
+        : [change, rationale, requestId],
+    )).digest("hex");
   }
 }

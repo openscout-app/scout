@@ -1,0 +1,7 @@
+{
+  "path": "packages/runtime/src/computer-use/launcher.ts",
+  "symbol": "node:child_process",
+  "category": "process-lifecycle",
+  "reason": "on-demand launchd kickstart and background open launcher for signed ScoutComputer.app",
+  "owner": "runtime"
+}

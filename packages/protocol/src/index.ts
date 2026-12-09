@@ -130,4 +130,5 @@ export * from "./checkpoint.js";
 export * from "./scope-taxonomy.js";
 export * from "./scope.js";
 export * from "./role-stage.js";
+export * from "./computer-policy.js";
 export * from "./operator-hub.js";

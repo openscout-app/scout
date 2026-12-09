@@ -129,7 +129,7 @@ export async function resolveScoutComputerBundle(
 export async function runComputerStartCommand(
   context: ScoutCommandContext,
   args: string[],
-  client: Pick<ScoutComputerClient, "status">,
+  client: Pick<ScoutComputerClient, "status" | "start">,
   overrides: Partial<ComputerStartDependencies> = {},
 ): Promise<void> {
   let wait = true;
@@ -182,6 +182,43 @@ export async function runComputerStartCommand(
     };
     context.output.writeValue(payload, () => "Scout Computer is already running and connected.");
     return;
+  }
+
+  // Prefer the runtime's policy-enforced `/v1/host-agent/computer/start` route when available.
+  if (typeof client.start === "function" && Object.keys(overrides).length === 0) {
+    const runtimeStart = await client.start({
+      wait,
+      timeoutMs,
+      agent: context.env.OPENSCOUT_AGENT?.trim() || undefined,
+    }).catch(() => null);
+    if (runtimeStart) {
+      const code = (runtimeStart.data as { code?: unknown } | undefined)?.code;
+      if (runtimeStart.ok) {
+        const data = (runtimeStart.data ?? {}) as Record<string, unknown>;
+        const payload = {
+          ok: true,
+          started: data.started !== false,
+          alreadyRunning: data.alreadyRunning === true,
+          agentConnected: data.reachable !== false && data.state !== "starting",
+          ...(typeof data.bundlePath === "string" ? { bundlePath: data.bundlePath } : {}),
+          ...(typeof data.method === "string" ? { method: data.method } : {}),
+        };
+        context.output.writeValue(payload, () =>
+          payload.alreadyRunning
+            ? "Scout Computer is already running and connected."
+            : payload.agentConnected
+              ? `Scout Computer started and connected${payload.bundlePath ? ` (${payload.bundlePath})` : ""}.`
+              : `Launched Scout Computer${payload.bundlePath ? ` (${payload.bundlePath})` : ""}. Run \`scout computer status\` to confirm connection.`,
+        );
+        return;
+      }
+      if (code === "computer_policy_denied") {
+        throw new ScoutCliError(runtimeStart.error ?? "Starting Scout Computer is denied by policy (computer_policy_denied).");
+      }
+      if (code === "host_agent_not_installed" || code === "host_agent_starting") {
+        throw new ScoutCliError(runtimeStart.error ?? "Scout Computer could not be started.");
+      }
+    }
   }
 
   const resolved = await resolveScoutComputerBundle(context.env, deps);

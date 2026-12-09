@@ -1,4 +1,5 @@
 import type { PrincipalPolicy, ScoutPrincipalSelector } from "./access-evaluator.js";
+import type { ComputerPolicyChange } from "./computer-policy.js";
 export type HubNotificationPrefs = {
   quietHours: { start: string; end: string } | null;
   pushLevel: "off" | "mentions" | "all";
@@ -9,6 +10,7 @@ export type HubNotificationPrefs = {
 
 export type HubChange =
   | { kind: "principal-policy"; selector: ScoutPrincipalSelector; rules: PrincipalPolicy["rules"] | null }
+  | ({ kind: "computer-policy" } & ComputerPolicyChange)
   | { kind: "notifications"; patch: Partial<HubNotificationPrefs> }
   | { kind: "hook-repair"; harness: "claude" | "antigravity" }
   | { kind: "access-rule"; list: "allow" | "ask" | "deny"; rule: string; replace?: string | null }

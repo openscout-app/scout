@@ -9,8 +9,9 @@ export type ComputerRuntimeAnswer = { status: number; body: unknown };
 
 /**
  * `path` is the part after /v1/host-agent/computer, such as "/click". Resolves
- * to null when the runtime gave no HTTP answer (not running, not reachable,
- * timed out). Never throws.
+ * to null when the runtime gave no HTTP answer (not running, not reachable).
+ * Timeouts resolve to a synthetic 504 `runtime_timeout` answer so callers can
+ * distinguish a slow runtime from a missing Scout Computer helper. Never throws.
  */
 export type ComputerRuntimeRequest = (
   method: "GET" | "POST",
@@ -20,35 +21,90 @@ export type ComputerRuntimeRequest = (
 
 export const COMPUTER_RUNTIME_ROUTE_PREFIX = "/v1/host-agent/computer";
 
+function isTimeoutError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const name = (error as { name?: unknown }).name;
+  const code = (error as { code?: unknown }).code;
+  if (name === "TimeoutError" || name === "AbortError") return true;
+  if (code === "ETIMEDOUT" || code === "ABORT_ERR") return true;
+  const message = (error as { message?: unknown }).message;
+  return typeof message === "string" && /timed?\s*out|aborted/i.test(message);
+}
+
 export const requestComputerRuntime: ComputerRuntimeRequest = async (method, path, body) => {
   const route = `${COMPUTER_RUNTIME_ROUTE_PREFIX}${path}`;
+  const agentHeader = process.env.OPENSCOUT_AGENT?.trim();
   try {
     const baseUrl = process.env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl();
     const value = await requestScoutBrokerJson<unknown>(baseUrl, route, {
       method,
       ...(method === "POST" ? { body: body ?? {} } : {}),
+      ...(agentHeader ? { headers: { "x-openscout-agent": agentHeader } } : {}),
       socketPath: process.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || undefined,
       signal: AbortSignal.timeout(method === "GET" ? 5_000 : 40_000),
     });
     return { status: 200, body: value };
   } catch (error) {
-    if (!(error instanceof ScoutBrokerHttpError)) return null;
-    let parsed: unknown = null;
-    try { parsed = JSON.parse(error.body); } catch { parsed = null; }
-    return { status: error.status, body: parsed };
+    if (error instanceof ScoutBrokerHttpError) {
+      let parsed: unknown = null;
+      try { parsed = JSON.parse(error.body); } catch { parsed = null; }
+      return { status: error.status, body: parsed };
+    }
+    if (isTimeoutError(error)) {
+      return {
+        status: 504,
+        body: {
+          error: "runtime_timeout",
+          detail: "The Scout runtime did not answer in time — Scout Computer may still be running. Retry shortly.",
+        },
+      };
+    }
+    return null;
   }
 };
 
 export type ComputerRuntimeCapabilities = { leased: boolean; methods: ReadonlySet<string> };
+
+export type ComputerRuntimeCapabilitiesResult =
+  | { ok: true; capabilities: ComputerRuntimeCapabilities }
+  | { ok: false; code: string; detail: string; runtimeReached: boolean };
+
+const DEFAULT_NO_HOST_DETAIL = "The Scout runtime did not report a reachable Scout Computer on this host.";
+
+export async function readComputerRuntimeCapabilitiesDetailed(
+  request: ComputerRuntimeRequest,
+): Promise<ComputerRuntimeCapabilitiesResult> {
+  const answer = await request("GET", "/capabilities").catch(() => null);
+  if (!answer) {
+    return { ok: false, code: "host_agent_unavailable", detail: DEFAULT_NO_HOST_DETAIL, runtimeReached: false };
+  }
+  const body = answer.body && typeof answer.body === "object" && !Array.isArray(answer.body)
+    ? answer.body as Record<string, unknown>
+    : {};
+  if (answer.status !== 200) {
+    const code = typeof body.error === "string" && body.error ? body.error : `http_${answer.status}`;
+    const detail = typeof body.detail === "string" && body.detail ? body.detail : DEFAULT_NO_HOST_DETAIL;
+    return { ok: false, code, detail, runtimeReached: false };
+  }
+  if (body.reachable !== true || !Array.isArray(body.methods)) {
+    const code = typeof body.reason === "string" && body.reason ? body.reason : "host_agent_unavailable";
+    const detail = typeof body.detail === "string" && body.detail ? body.detail : DEFAULT_NO_HOST_DETAIL;
+    return { ok: false, code, detail, runtimeReached: true };
+  }
+  return {
+    ok: true,
+    capabilities: {
+      leased: body.leased === true,
+      methods: new Set(body.methods.filter((name): name is string => typeof name === "string")),
+    },
+  };
+}
 
 /**
  * What the runtime says the agent can do, or null when this path cannot be
  * used: no runtime, a runtime that predates these routes, or no agent.
  */
 export async function readComputerRuntimeCapabilities(request: ComputerRuntimeRequest): Promise<ComputerRuntimeCapabilities | null> {
-  const answer = await request("GET", "/capabilities").catch(() => null);
-  if (!answer || answer.status !== 200 || !answer.body || typeof answer.body !== "object") return null;
-  const body = answer.body as { reachable?: unknown; leased?: unknown; methods?: unknown };
-  if (body.reachable !== true || !Array.isArray(body.methods)) return null;
-  return { leased: body.leased === true, methods: new Set(body.methods.filter((name): name is string => typeof name === "string")) };
+  const detailed = await readComputerRuntimeCapabilitiesDetailed(request);
+  return detailed.ok ? detailed.capabilities : null;
 }

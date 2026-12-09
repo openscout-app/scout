@@ -89,6 +89,37 @@ export function registerComputerTools(
   );
 
   server.registerTool(
+    "scua_start",
+    {
+      title: "Scout Computer · Start",
+      description: "Start Scout Computer on demand through the local Scout runtime (subject to Scout Computer agent policy). Launches in the background without stealing focus and waits for the host agent to connect. Needs no lease.",
+      inputSchema: inputs({
+        wait: z.boolean().optional(),
+        timeoutSeconds: z.number().positive().max(30).optional(),
+        agent: z.string().min(1).max(128).optional(),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    },
+    async (args) => {
+      if (!client.start) {
+        return formatReceipt({
+          source: "scout-computer",
+          ok: false,
+          action: "start",
+          error: "This client does not support on-demand start (host_agent_unsupported).",
+          data: { code: "host_agent_unsupported", via: "runtime" },
+          at: Date.now(),
+        });
+      }
+      return formatReceipt(await client.start({
+        wait: args.wait,
+        timeoutMs: args.timeoutSeconds !== undefined ? Math.round(args.timeoutSeconds * 1_000) : undefined,
+        agent: args.agent,
+      }));
+    },
+  );
+
+  server.registerTool(
     "scua_drive_begin",
     {
       title: "Scout Computer · Begin Drive Lease",

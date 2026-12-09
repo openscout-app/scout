@@ -2,9 +2,17 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import {
+  evaluateComputerPolicy,
+  type ComputerPolicy,
+  type ComputerPolicyCapability,
+} from "@openscout/protocol";
+
 import { json, readRequestBody, badRequest } from "./broker-http-helpers.js";
 import { HeldComputerAgentConnection, type HeldAgentCall, type HeldAgentReply } from "./computer-use/agent-connection.js";
 import { normalizeDriveNoteLine } from "./computer-use/index.js";
+import { createScoutComputerLauncher, type ScoutComputerLauncher } from "./computer-use/launcher.js";
+import type { OperatorHubStore } from "./operator-hub.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
 
 // Computer use through the runtime: /v1/host-agent/computer/...
@@ -54,6 +62,13 @@ import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable
 export type HostAgentComputerError = { error: string; detail?: string };
 export type HostAgentComputerAnswer = { status: number; body: Record<string, unknown> | HostAgentComputerError };
 
+export type HostAgentComputerCaller = {
+  agent?: string;
+  local?: boolean;
+  identityVerified?: boolean;
+  policy?: ComputerPolicy;
+};
+
 export type HostAgentComputerDeps = {
   /** One call to the agent on the held connection. */
   call?: HeldAgentCall;
@@ -61,11 +76,15 @@ export type HostAgentComputerDeps = {
   onAgentClose?: (listener: () => void) => void;
   /** Where the agent writes a screenshot. The caller never chooses this path. */
   newOutputPath?: () => string;
+  /** On-demand launcher for ScoutComputer.app. Wired automatically when using the live held connection. */
+  launcher?: ScoutComputerLauncher | null;
+  /** Optional policy provider (e.g. `() => operatorHub.computerPolicy()`). */
+  policy?: () => ComputerPolicy;
 };
 
 export type HostAgentComputer = {
   /** `route` is "METHOD /v1/host-agent/computer/..."; `input` is the parsed body. */
-  handle(route: string, input: unknown): Promise<HostAgentComputerAnswer>;
+  handle(route: string, input: unknown, caller?: HostAgentComputerCaller): Promise<HostAgentComputerAnswer>;
   /** Largest request body `route` reads, or undefined when it is not a route. */
   bodyLimit(route: string): number | undefined;
   /** Lease ids the runtime holds a secret for. Never the secrets or the tokens. */
@@ -768,7 +787,7 @@ const WM_OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
 
 const ALL_OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({ ...OPERATIONS, ...ALLOWANCE_OPERATIONS, ...WM_OPERATIONS });
 
-const DRIVE_ROUTES = ["GET /capabilities", "GET /drive/status", "POST /drive/begin", "POST /drive/touch", "POST /drive/release"] as const;
+const DRIVE_ROUTES = ["GET /capabilities", "POST /start", "GET /drive/status", "POST /drive/begin", "POST /drive/touch", "POST /drive/release"] as const;
 
 /** Every route of the family, as "METHOD /v1/host-agent/computer/...". */
 export const HOST_AGENT_COMPUTER_ROUTES: readonly string[] = Object.freeze(
@@ -813,15 +832,21 @@ const csv = (value: string | undefined): string[] =>
 export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostAgentComputer {
   let call = deps.call;
   let onAgentClose = deps.onAgentClose;
+  let launcher: ScoutComputerLauncher | null = deps.launcher === undefined ? null : deps.launcher;
   if (!call) {
     const connection = new HeldComputerAgentConnection();
     call = connection.call;
     onAgentClose = (listener) => { connection.onClose(listener); };
+    if (deps.launcher === undefined) {
+      launcher = createScoutComputerLauncher({
+        probeReady: async () => (await call!("ping", {}, { timeoutMs: 1_500 })).ok,
+      });
+    }
   }
   const context: Context = { newOutputPath: deps.newOutputPath ?? (() => join(tmpdir(), `scout-computer-${randomUUID()}.png`)) };
 
-  /** Lease id to the agent's secret and the hash of the caller's drive token. Memory only; see the note at the top of this file. */
-  const held = new Map<string, { secret: string; tokenHash: Buffer }>();
+  /** Lease id to the agent's secret, the hash of the caller's drive token, and its bound screen. Memory only; see the note at the top of this file. */
+  const held = new Map<string, { secret: string; tokenHash: Buffer; screen: "agent" | "live"; agent: string }>();
   const secrets = {
     get size() { return held.size; },
     values: () => [...held.values()].map((entry) => entry.secret),
@@ -909,9 +934,138 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     return answer;
   }
 
-  async function agentMethods(): Promise<ReadonlySet<string> | HostAgentComputerAnswer> {
+  function activePolicy(caller?: HostAgentComputerCaller): ComputerPolicy | null {
+    return caller?.policy ?? deps.policy?.() ?? null;
+  }
+
+  function callerAgent(input: Fields | undefined, caller?: HostAgentComputerCaller): { agent: string; identityVerified: boolean } {
+    if (caller?.identityVerified && caller.agent?.trim()) {
+      return { agent: caller.agent.trim().toLowerCase(), identityVerified: true };
+    }
+    const fromBody = typeof input?.agent === "string" && input.agent.trim() ? input.agent.trim() : undefined;
+    const raw = fromBody ?? caller?.agent?.trim() ?? "scout";
+    return { agent: raw.toLowerCase(), identityVerified: caller?.identityVerified === true };
+  }
+
+  function checkPolicy(
+    capability: ComputerPolicyCapability,
+    input: Fields | undefined,
+    caller?: HostAgentComputerCaller,
+  ): HostAgentComputerAnswer | null {
+    const policy = activePolicy(caller);
+    if (!policy) return null;
+    const { agent, identityVerified } = callerAgent(input, caller);
+    const local = caller?.local ?? true;
+    const verdict = evaluateComputerPolicy(policy, { agent, local, identityVerified }, capability);
+    if (verdict.effect === "allow") return null;
+    const detail = capability === "live_desktop"
+      ? `Agent "${verdict.agent}" is not allowed to use Scout Computer on the live desktop by policy (${verdict.reason}). Use screen: "agent" for the off-screen Virtual Agent Space, or ask the operator to allow live_desktop.`
+      : `Agent "${verdict.agent}" is not allowed to use Scout Computer capability "${capability}" by policy (${verdict.reason}).`;
+    return {
+      status: 403,
+      body: {
+        error: "computer_policy_denied",
+        detail,
+        agent: verdict.agent,
+        capability,
+        reason: verdict.reason,
+        next: `Inspect with \`scout computer policy check --agent ${verdict.agent} --capability ${capability}\` or propose access via \`scout computer policy allow --agent ${verdict.agent} --capability ${capability} --propose --rationale "..."\`.`,
+      },
+    };
+  }
+
+  function capabilityForRoute(key: string, input: Fields | undefined): ComputerPolicyCapability {
+    if (key === "POST /start") return "start";
+    if (
+      key === "GET /capabilities"
+      || key === "GET /drive/status"
+      || key === "GET /allowances"
+      || key === "GET /wm/windows"
+      || key === "POST /windows/order"
+      || key === "POST /windows/list"
+      || key === "POST /inspect"
+      || key === "POST /ocr"
+      || key === "POST /screenshot"
+    ) {
+      return "observe";
+    }
+    if (key === "POST /drive/begin") {
+      return input?.screen === "live" ? "live_desktop" : "agent_screen";
+    }
+    if (key.startsWith("POST /screen/") || key === "POST /record/stop") {
+      return "agent_screen";
+    }
+    if (typeof input?.leaseId === "string") {
+      const lease = held.get(input.leaseId);
+      if (lease?.screen === "live") return "live_desktop";
+    }
+    return "agent_screen";
+  }
+
+  async function ensureAgentStarted(
+    options: { wait?: boolean; timeoutMs?: number },
+    input: Fields | undefined,
+    caller?: HostAgentComputerCaller,
+  ): Promise<HostAgentComputerAnswer> {
+    const denied = checkPolicy("start", input, caller);
+    if (denied) return denied;
+    const ping = await call!("ping", {}, { timeoutMs: 2_000 });
+    if (ping.ok) {
+      const have = new Set((ping.result?.methods ?? "").split(",").map((name) => name.trim()).filter(Boolean));
+      methods = have;
+      return {
+        status: 200,
+        body: { ok: true, started: false, alreadyRunning: true, reachable: true, state: "ready", method: "already_running" },
+      };
+    }
+    if (!launcher) {
+      return {
+        status: 503,
+        body: { error: "host_agent_unavailable", detail: "Scout Computer is not running and automatic launch is unavailable on this runtime." },
+      };
+    }
+    const result = await launcher.ensureStarted({
+      wait: options.wait ?? true,
+      timeoutMs: options.timeoutMs ?? 8_000,
+    });
+    if (!result.ok) {
+      return {
+        status: 503,
+        body: {
+          error: result.code,
+          detail: result.detail,
+          ...(result.bundlePath ? { bundlePath: result.bundlePath } : {}),
+        },
+      };
+    }
+    methods = null;
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        started: result.started,
+        alreadyRunning: result.alreadyRunning,
+        reachable: result.state === "ready",
+        state: result.state,
+        method: result.method,
+        ...(result.bundlePath ? { bundlePath: result.bundlePath } : {}),
+      },
+    };
+  }
+
+  async function agentMethods(options: { autoStart?: boolean; input?: Fields; caller?: HostAgentComputerCaller } = {}): Promise<ReadonlySet<string> | HostAgentComputerAnswer> {
     if (methods) return methods;
-    const reply = await call!("ping", {}, { timeoutMs: 3_000 });
+    let reply = await call!("ping", {}, { timeoutMs: 3_000 });
+    if (!reply.ok && reply.failure === "unreachable" && options.autoStart && launcher) {
+      // Only auto-start when policy permits "start".
+      if (!checkPolicy("start", options.input, options.caller)) {
+        const started = await launcher.ensureStarted({ wait: true, timeoutMs: 5_000 });
+        if (!started.ok) {
+          return { status: 503, body: { error: started.code, detail: started.detail } };
+        }
+        reply = await call!("ping", {}, { timeoutMs: 3_000 });
+      }
+    }
     if (!reply.ok) return reply.failure ? noAnswer(reply) : { status: 503, body: { error: "host_agent_unavailable", detail: "Scout Computer did not answer ping." } };
     const have = new Set((reply.result?.methods ?? "").split(",").map((name) => name.trim()).filter(Boolean));
     methods = have;
@@ -924,25 +1078,38 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
   const leased = (have: ReadonlySet<string>) => LEASED_COMPUTER_METHODS.some((method) => have.has(method));
 
   async function capabilities(): Promise<HostAgentComputerAnswer> {
-    const have = await agentMethods();
-    if (!(have instanceof Set)) return { status: 200, body: { reachable: false, leased: false, methods: [] } };
+    const have = await agentMethods({ autoStart: false });
+    if (!(have instanceof Set)) {
+      const errBody = (have as HostAgentComputerAnswer).body as HostAgentComputerError;
+      const reason = launcher?.state === "starting"
+        ? "host_agent_starting"
+        : launcher?.state === "not_installed"
+          ? "host_agent_not_installed"
+          : (typeof errBody.error === "string" ? errBody.error : "host_agent_unavailable");
+      const detail = launcher?.state === "not_installed" && launcher.lastError
+        ? launcher.lastError
+        : (typeof errBody.detail === "string" ? errBody.detail : "Scout Computer is not reachable.");
+      return { status: 200, body: { reachable: false, leased: false, methods: [], reason, detail } };
+    }
     const known = new Set<string>(["drive.begin", "drive.status", "drive.touch", "drive.release"]);
     for (const operation of Object.values(ALL_OPERATIONS)) for (const method of operation.methods) known.add(method);
     return { status: 200, body: { reachable: true, leased: leased(have), methods: [...known].filter((method) => have.has(method)).sort() } };
   }
 
   /** The drive routes need the leased form of `drive.*`, which only a leased agent has. */
-  async function leasedAgent(method: string): Promise<HostAgentComputerAnswer | null> {
-    const have = await agentMethods();
+  async function leasedAgent(method: string, options: { autoStart?: boolean; input?: Fields; caller?: HostAgentComputerCaller } = {}): Promise<HostAgentComputerAnswer | null> {
+    const have = await agentMethods(options);
     if (!(have instanceof Set)) return have as HostAgentComputerAnswer;
     return have.has(method) && leased(have) ? null : unsupported(`leased ${method}`);
   }
 
-  async function driveBegin(input: Fields): Promise<HostAgentComputerAnswer> {
+  async function driveBegin(input: Fields, caller?: HostAgentComputerCaller): Promise<HostAgentComputerAnswer> {
     const params: Record<string, string> = {};
     put(params, "task", text(input, "task", { max: HOST_AGENT_COMPUTER_LIMITS.taskCharacters, required: true })?.trim());
     if (!params.task) throw new InvalidInput("task is required.");
-    params.agent = text(input, "agent", { max: 128 })?.trim() || "scout";
+    params.agent = (caller?.identityVerified && caller.agent?.trim())
+      ? caller.agent.trim()
+      : (text(input, "agent", { max: 128 })?.trim() || caller?.agent?.trim() || "scout");
     put(params, "mode", choice(input, "mode", ["background", "attention"]));
     put(params, "sessionId", text(input, "sessionId"));
     put(params, "project", text(input, "project", { max: 512 }));
@@ -977,7 +1144,7 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
       params.joinRole = joinRole;
     }
 
-    const missing = await leasedAgent("drive.begin");
+    const missing = await leasedAgent("drive.begin", { autoStart: true, input, caller });
     if (missing) return missing;
     if (joinScreen) {
       // An agent without shared screens would begin an ordinary lease and ignore the join.
@@ -1000,7 +1167,8 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     }
     // Issued once, here. Only its hash is kept.
     const driveToken = randomBytes(32).toString("base64url");
-    held.set(leaseId, { secret, tokenHash: hashToken(driveToken) });
+    const boundScreen = params.screen === "live" ? "live" : "agent";
+    held.set(leaseId, { secret, tokenHash: hashToken(driveToken), screen: boundScreen, agent: params.agent });
     return {
       status: 200,
       body: scrubbed({
@@ -1100,13 +1268,13 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     return { status: 200, body };
   }
 
-  async function operate(operation: Operation, input: Fields): Promise<HostAgentComputerAnswer> {
+  async function operate(operation: Operation, input: Fields, caller?: HostAgentComputerCaller): Promise<HostAgentComputerAnswer> {
     const leaseId = operation.lease === "required" ? text(input, "leaseId", { pattern: LEASE_ID, required: true })! : undefined;
     // The token is checked before anything else is read and before the agent is asked anything.
     const unlocked = leaseId ? unlock(leaseId, input) : undefined;
     if (unlocked && !("secret" in unlocked)) return unlocked;
     const params = operation.params(input, context);
-    const have = await agentMethods();
+    const have = await agentMethods({ autoStart: operation.lease !== "required", input, caller });
     if (!(have instanceof Set)) return have as HostAgentComputerAnswer;
     const method = operation.methods.find((name) => have.has(name));
     if (!method || !(operation.standalone || leased(have))) return unsupported(operation.methods[0]!);
@@ -1133,24 +1301,36 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     heldLeaseIds: () => [...secrets.keys()],
     bodyLimit(route) {
       const key = local(route);
+      if (key === "POST /start") return HOST_AGENT_COMPUTER_LIMITS.bodyBytes;
       if ((DRIVE_ROUTES as readonly string[]).includes(key)) return HOST_AGENT_COMPUTER_LIMITS.bodyBytes;
       const operation = ALL_OPERATIONS[key];
       return operation ? operation.bodyBytes ?? HOST_AGENT_COMPUTER_LIMITS.bodyBytes : undefined;
     },
-    async handle(route, input) {
+    async handle(route, input, caller) {
       const key = local(route);
       try {
+        const inputFields = input && typeof input === "object" && !Array.isArray(input) ? input as Fields : undefined;
+        if (key === "POST /start") {
+          const wait = inputFields?.wait === undefined ? true : Boolean(inputFields.wait);
+          const rawTimeout = inputFields?.timeoutMs;
+          const timeoutMs = typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout > 0
+            ? Math.min(Math.round(rawTimeout), 30_000)
+            : undefined;
+          return await ensureAgentStarted({ wait, timeoutMs }, inputFields, caller);
+        }
+        const denied = checkPolicy(capabilityForRoute(key, inputFields), inputFields, caller);
+        if (denied) return denied;
         if (key === "GET /capabilities") return await capabilities();
         if (key === "GET /drive/status") return await driveStatus();
         const operation = ALL_OPERATIONS[key];
         if (!operation && !(DRIVE_ROUTES as readonly string[]).includes(key)) return { status: 404, body: { error: "not_found" } };
-        if (key.startsWith("GET ")) return await operate(operation!, {});
-        if (!input || typeof input !== "object" || Array.isArray(input)) throw new InvalidInput("The request body must be a JSON object.");
-        const fields = input as Fields;
-        if (key === "POST /drive/begin") return await driveBegin(fields);
+        if (key.startsWith("GET ")) return await operate(operation!, {}, caller);
+        if (!inputFields) throw new InvalidInput("The request body must be a JSON object.");
+        const fields = inputFields;
+        if (key === "POST /drive/begin") return await driveBegin(fields, caller);
         const answer = key === "POST /drive/touch" ? await driveTouch(fields)
           : key === "POST /drive/release" ? await driveRelease(fields)
-          : await operate(operation!, fields);
+          : await operate(operation!, fields, caller);
         // The token the caller presented goes back in no response, whatever echoed it.
         const presented = fields.driveToken;
         if (typeof presented === "string" && presented.length >= 16) {
@@ -1179,8 +1359,10 @@ export async function handleHostAgentComputerRoute(
   response: RuntimeHttpResponseLike,
   url: URL,
   service?: HostAgentComputer,
+  routeContext?: { operatorHub?: OperatorHubStore; verifiedAgentId?: string },
 ): Promise<boolean> {
   if (!url.pathname.startsWith(`${HOST_AGENT_COMPUTER_PREFIX}/`)) return false;
+  const starts = request.method === "POST" && url.pathname === "/v1/host-agent/computer/start";
   const reads = request.method === "GET" && (url.pathname === "/v1/host-agent/computer/capabilities" || url.pathname === "/v1/host-agent/computer/drive/status" || url.pathname === "/v1/host-agent/computer/allowances" || url.pathname === "/v1/host-agent/computer/wm/windows");
   const allowances = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/allowances/remove" || url.pathname === "/v1/host-agent/computer/allowances/remove-all" || url.pathname === "/v1/host-agent/computer/allowances/show");
   const drives = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/drive/begin" || url.pathname === "/v1/host-agent/computer/drive/touch" || url.pathname === "/v1/host-agent/computer/drive/release");
@@ -1189,7 +1371,7 @@ export async function handleHostAgentComputerRoute(
   const acts = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/click" || url.pathname === "/v1/host-agent/computer/scroll" || url.pathname === "/v1/host-agent/computer/drag" || url.pathname === "/v1/host-agent/computer/key" || url.pathname === "/v1/host-agent/computer/text" || url.pathname === "/v1/host-agent/computer/press" || url.pathname === "/v1/host-agent/computer/set-value" || url.pathname === "/v1/host-agent/computer/launch");
   const screens = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/screen/open" || url.pathname === "/v1/host-agent/computer/screen/close" || url.pathname === "/v1/host-agent/computer/screen/status" || url.pathname === "/v1/host-agent/computer/screen/snapshot" || url.pathname === "/v1/host-agent/computer/screen/pip" || url.pathname === "/v1/host-agent/computer/screen/record/start" || url.pathname === "/v1/host-agent/computer/screen/record/stop" || url.pathname === "/v1/host-agent/computer/screen/place" || url.pathname === "/v1/host-agent/computer/screen/share" || url.pathname === "/v1/host-agent/computer/record/stop");
   const arranges = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/wm/arrange" || url.pathname === "/v1/host-agent/computer/wm/stage" || url.pathname === "/v1/host-agent/computer/wm/undo");
-  if (!(reads || allowances || drives || observes || windows || acts || screens || arranges)) return false;
+  if (!(starts || reads || allowances || drives || observes || windows || acts || screens || arranges)) return false;
 
   const context = request.transportContext;
   if (!context || (!["unix-socket", "loopback"].includes(context.transport) || context.guest || context.scoped || context.peer)
@@ -1203,7 +1385,16 @@ export async function handleHostAgentComputerRoute(
     try { input = await readRequestBody<unknown>(request, { maxBytes: computer.bodyLimit(route) ?? HOST_AGENT_COMPUTER_LIMITS.bodyBytes }); }
     catch (error) { badRequest(response, error); return true; }
   }
-  const answer = await computer.handle(route, input);
+  const headerAgent = typeof request.headers["x-openscout-agent"] === "string"
+    ? request.headers["x-openscout-agent"].trim()
+    : undefined;
+  const caller: HostAgentComputerCaller = {
+    local: true,
+    agent: routeContext?.verifiedAgentId ?? headerAgent,
+    identityVerified: Boolean(routeContext?.verifiedAgentId),
+    ...(routeContext?.operatorHub ? { policy: routeContext.operatorHub.computerPolicy() } : {}),
+  };
+  const answer = await computer.handle(route, input, caller);
   json(response, answer.status, answer.body);
   return true;
 }
