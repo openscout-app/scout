@@ -111,6 +111,11 @@ import { randomUUID } from "node:crypto";
 import { BrokerCommandAdmission, BrokerStorageMonitor } from "./broker-storage-pressure.js";
 import { BrokerHealthResponder, brokerHealthSocketPath } from "./broker-health-responder.js";
 import { BrokerStorageMaintenance } from "./broker-storage-maintenance.js";
+import {
+  StateStorageBudgetController,
+  describeStateStorageBudgetHealth,
+  formatStorageBytes,
+} from "./state-storage-budget.js";
 import { rotateLogsInDirectory } from "./log-rotation.js";
 import { applyScoutStorageHygiene } from "./macos-storage-hygiene.js";
 import { ControlPlaneHistoryReader, historicalRecordKey } from "./control-plane-history-store.js";
@@ -523,6 +528,30 @@ const port = Number.parseInt(
   10,
 );
 const supportDirectory = resolveOpenScoutSupportPaths().supportDirectory;
+const stateStorageBudget = new StateStorageBudgetController(
+  {
+    supportDirectory,
+    controlHome,
+    logsDirectory: resolveOpenScoutSupportPaths().logsDirectory,
+    runtimeDirectory: resolveOpenScoutSupportPaths().runtimeDirectory,
+  },
+  {
+    activeInstanceName: openScoutInstanceBootstrap.layout.name,
+    readStaleAgentCount: () => {
+      try {
+        let stale = 0;
+        for (const agent of Object.values(runtime.peek().agents)) {
+          if (agent.metadata && (agent.metadata as Record<string, unknown>).staleLocalRegistration === true) {
+            stale += 1;
+          }
+        }
+        return stale;
+      } catch {
+        return null;
+      }
+    },
+  },
+);
 // §11.5: persisted bind posture wins over env so reboot restores announce.
 const bootAdvertiseScope = resolveAdvertiseScope(
   process.env,
@@ -2430,6 +2459,34 @@ const storageMaintenance = new BrokerStorageMaintenance({
       rotateLogsInDirectory(join(supportPaths.logsDirectory, "scoutbot"), { copyTruncate: true });
     } catch (error) {
       console.warn("[openscout-runtime] log rotation skipped:", error);
+    }
+    signal.throwIfAborted();
+    try {
+      const activeAgentIds = new Set<string>();
+      for (const endpoint of Object.values(runtime.peek().endpoints)) {
+        if (endpoint.state === "offline" || endpoint.metadata?.staleLocalRegistration === true) continue;
+        activeAgentIds.add(endpoint.agentId);
+        if (endpoint.sessionId) activeAgentIds.add(endpoint.sessionId);
+      }
+      const pullback = await stateStorageBudget.enforce({
+        signal,
+        activeAgentIds,
+        pruneHistory: (maxBytes, dryRun) => projection.pruneHistoryPartitions({ maxBytes, dryRun, maxPartitions: 256 }),
+      });
+      if (pullback?.historyReport) {
+        const evicted = [...pullback.historyReport.orphanPartitions, ...pullback.historyReport.prunedPartitions];
+        if (evicted.length > 0) historicalReader.evictOpenPartitions(evicted);
+      }
+      if (pullback && pullback.reclaimedBytes > 0) {
+        console.log(
+          `[openscout-runtime] state storage pullback reclaimed ${formatStorageBytes(pullback.reclaimedBytes)} `
+          + `(${pullback.removedItems.length} item(s); ${formatStorageBytes(pullback.afterTotalBytes)} remaining)`,
+        );
+      }
+    } catch (error) {
+      if (!signal.aborted) {
+        console.warn("[openscout-runtime] state storage budget pullback skipped:", error);
+      }
     }
   },
   onError: error => console.error("[openscout-runtime] storage maintenance deferred; working records retained:", error),
@@ -4435,7 +4492,7 @@ const brokerService = createBrokerCoreService({
     ...(jetStreamService ? { jetstream: jetStreamService.status() } : {}),
   }),
   readProjectionStatus: () => projection.statusSnapshot(),
-  readMemoryStatus: () => ({ storage: storageMonitor.status(), admission: commandAdmission.status(), requestReceipts: requestReceipts.status(), quarantine: projection.statusSnapshot().quarantine ?? null, journalCompaction: journal.liveCompactionStatus(), historyRotation: historyRotationPressure, storageMaintenance: storageMaintenance.status(), maintenance: memoryMaintenance?.status() ?? { enabled: false }, messageBodies: journal.messageBodyCacheStatus(), messageHistory: messageHistory?.status() ?? {enabled:false} }),
+  readMemoryStatus: () => ({ storage: storageMonitor.status(), stateBudget: stateStorageBudget.status(), admission: commandAdmission.status(), requestReceipts: requestReceipts.status(), quarantine: projection.statusSnapshot().quarantine ?? null, journalCompaction: journal.liveCompactionStatus(), historyRotation: historyRotationPressure, storageMaintenance: storageMaintenance.status(), maintenance: memoryMaintenance?.status() ?? { enabled: false }, messageBodies: journal.messageBodyCacheStatus(), messageHistory: messageHistory?.status() ?? {enabled:false} }),
   readStartupStatus: () => ({ ...startupTrafficGate.snapshot(), journal: journal.startupStatus() }),
   readStorageStatus: () => ({ journal: journal.writeStatus() }),
   readHome: () => homeService.read(),
@@ -5628,6 +5685,7 @@ function reportStorageHealthFlags(): void {
     : null);
   const maintenance = storageMaintenance.status();
   healthResponder.report("storage_maintenance", maintenance.phase === "error" ? describeRuntimeFault(maintenance.lastError ?? "failed") : null);
+  healthResponder.report("storage_budget", describeStateStorageBudgetHealth(stateStorageBudget.status()));
   reportDependencyLinks();
 }
 let dependencyLinksCheckedAt = 0;
@@ -5649,7 +5707,10 @@ function reportDependencyLinks(): void {
   const report = lastDependencyLinkReport();
   healthResponder.report("dependencies", report ? describeDependencyLinkReport(report) : null);
 }
-const refreshStorageStatus = () => storageMonitor.refresh().then(reportStorageHealthFlags, (error) => {
+const refreshStorageStatus = () => Promise.all([
+  storageMonitor.refresh(),
+  stateStorageBudget.refreshIfDue(),
+]).then(reportStorageHealthFlags, (error) => {
   console.warn("[openscout-runtime] storage status refresh failed:", error);
 });
 void refreshStorageStatus();

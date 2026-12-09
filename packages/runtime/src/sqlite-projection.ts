@@ -18,6 +18,7 @@ import type {
   ThreadSnapshot,
 } from "@openscout/protocol";
 
+import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { dirname, join } from "node:path";
@@ -49,7 +50,14 @@ import type { ControlPlaneSqliteTransactionalDatabase } from "./sqlite-adapter.j
 import type { BrokerPersistenceVerification, BrokerProjectionHealth } from "./broker-durable-store.js";
 import { emptyHistoryRotationPlan, type HistoryRotationPlan } from "./history-rotation.js";
 import { archiveEvents, type ArchiveEventsResult } from "./control-plane-archive.js";
-import { ControlPlaneHistoryReader, ControlPlaneHistoryStore, type HistoricalRecord, type HistoricalPublication, type HistoricalRecordLocation } from "./control-plane-history-store.js";
+import {
+  ControlPlaneHistoryReader,
+  ControlPlaneHistoryStore,
+  type HistoricalPartitionPruneReport,
+  type HistoricalPublication,
+  type HistoricalRecord,
+  type HistoricalRecordLocation,
+} from "./control-plane-history-store.js";
 import { projectionVerificationDigest, verificationPlanKeys, type ProjectionVerificationDigest } from "./sqlite-projection-verification.js";
 
 type ActivityQuery = Parameters<SQLiteControlPlaneStore["listActivityItems"]>[0];
@@ -1007,6 +1015,56 @@ export class RecoverableSQLiteProjection {
       if (!store || !this.options.historyDirectory) throw new Error("Historical storage is unavailable.");
       this.historicalStore ??= new ControlPlaneHistoryStore(this.options.historyDirectory);
       return store.removePublishedHistory(publication, allowed, this.historicalStore);
+    });
+  }
+
+  pruneHistoryPartitions(options: { maxBytes: number; dryRun?: boolean; maxPartitions?: number }): Promise<HistoricalPartitionPruneReport> {
+    if (this.closed || this.options.disabled) {
+      return Promise.resolve({
+        beforeBytes: 0,
+        afterBytes: 0,
+        maxBytes: Math.max(0, Math.floor(options.maxBytes)),
+        prunedPartitions: [],
+        orphanPartitions: [],
+        prunedRecords: 0,
+        reclaimedBytes: 0,
+        dryRun: options.dryRun === true,
+      });
+    }
+    return this.enqueueResult(async () => {
+      const historyDirectory = this.options.historyDirectory;
+      if (!historyDirectory) {
+        return {
+          beforeBytes: 0,
+          afterBytes: 0,
+          maxBytes: Math.max(0, Math.floor(options.maxBytes)),
+          prunedPartitions: [],
+          orphanPartitions: [],
+          prunedRecords: 0,
+          reclaimedBytes: 0,
+          dryRun: options.dryRun === true,
+        };
+      }
+      const hasHistory = existsSync(join(historyDirectory, "catalog.sqlite"))
+        || existsSync(join(historyDirectory, "partitions"));
+      if (!hasHistory) {
+        return {
+          beforeBytes: 0,
+          afterBytes: 0,
+          maxBytes: Math.max(0, Math.floor(options.maxBytes)),
+          prunedPartitions: [],
+          orphanPartitions: [],
+          prunedRecords: 0,
+          reclaimedBytes: 0,
+          dryRun: options.dryRun === true,
+        };
+      }
+      this.historicalStore ??= new ControlPlaneHistoryStore(historyDirectory);
+      const report = this.historicalStore.pruneToBudget(options);
+      if (report.prunedPartitions.length > 0 || report.orphanPartitions.length > 0) {
+        this.historicalReader?.evictOpenPartitions([...report.orphanPartitions, ...report.prunedPartitions]);
+      }
+      return report;
     });
   }
 

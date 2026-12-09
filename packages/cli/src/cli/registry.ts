@@ -43,6 +43,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "role", summary: "Assign roles (orchestrator) and read/write mission logs" },
   { name: "env", summary: "Show executable and agent identity context" },
   { name: "home", summary: "Inspect or migrate the unified ~/.openscout home layout" },
+  { name: "storage", summary: "Inspect or pull back Scout's bounded operational state footprint" },
   { name: "instance", summary: "List or release non-prod OpenScout instances (OPENSCOUT_INSTANCE)" },
   { name: "whoami", summary: "Resolve your current Scout sender identity" },
   { name: "here", summary: "Match the current terminal to its Scout session and sync tab title" },

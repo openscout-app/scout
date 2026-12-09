@@ -1,0 +1,885 @@
+import type { Dirent } from "node:fs";
+import { lstat, readdir, readFile, rm, rmdir } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+
+import { ControlPlaneHistoryStore, type HistoricalPartitionPruneReport } from "./control-plane-history-store.js";
+
+const MIB = 1024 * 1024;
+const HOUR_MS = 60 * 60 * 1_000;
+
+export type StateStorageTier = "hot" | "cold" | "ephemeral";
+
+export type StateStorageBucketName =
+  | "controlPlaneLive"
+  | "historyPartitions"
+  | "runtimeCodexHome"
+  | "runtimeAgents"
+  | "devInstances"
+  | "logs";
+
+export type StateStorageBudgetPaths = {
+  supportDirectory: string;
+  controlHome: string;
+  logsDirectory?: string;
+  runtimeDirectory?: string;
+  instancesDirectory?: string;
+};
+
+export type StateStorageBudgetConfig = {
+  enforce: boolean;
+  maxTotalBytes: number;
+  runawayBytesPerHour: number;
+  activeGraceMs: number;
+  instanceGraceMs: number;
+  staleAgentRegistrationsWarning: number;
+  bucketCaps: Record<StateStorageBucketName, number>;
+};
+
+export const DEFAULT_STATE_STORAGE_BUDGET_MB = Object.freeze({
+  total: 1536,
+  controlPlaneLive: 512,
+  historyPartitions: 256,
+  runtimeCodexHome: 384,
+  runtimeAgents: 192,
+  devInstances: 128,
+  logs: 64,
+  runawayPerHour: 100,
+});
+
+export const DEFAULT_STALE_AGENT_REGISTRATIONS_WARNING = 1000;
+const DEFAULT_ACTIVE_GRACE_MS = 2 * HOUR_MS;
+const DEFAULT_INSTANCE_GRACE_MS = 24 * HOUR_MS;
+const MIN_RUNAWAY_WINDOW_MS = 60_000;
+const MIN_RUNAWAY_DELTA_BYTES = 25 * MIB;
+
+/**
+ * Authoritative registry of every SQLite database file allowed in
+ * `@openscout/runtime`. Guarded by a unit test so no new persistent SQLite
+ * store can be introduced without declaring its storage tier and budget owner.
+ */
+export const REGISTERED_RUNTIME_SQLITE_STORES = Object.freeze({
+  "control-plane.sqlite": { tier: "hot", owner: "controlPlaneLive" },
+  "catalog.sqlite": { tier: "hot", owner: "controlPlaneLive" },
+  "quarantine.sqlite": { tier: "hot", owner: "controlPlaneLive" },
+  "feed.sqlite": { tier: "hot", owner: "controlPlaneLive" },
+  "web-state.sqlite": { tier: "hot", owner: "controlPlaneLive" },
+  "knowledge.sqlite": { tier: "cold", owner: "knowledgeStorageBudget" },
+  "memory.sqlite": { tier: "cold", owner: "memoryStore" },
+  "otel-observations.sqlite": { tier: "ephemeral", owner: "otlpObservations" },
+  "github-mirror.sqlite": { tier: "ephemeral", owner: "githubMirrorCache" },
+  "routing.sqlite": { tier: "hot", owner: "routingStore" },
+  "launch-admission.sqlite": { tier: "ephemeral", owner: "launchAdmissionLease" },
+  "owner-lock.sqlite": { tier: "ephemeral", owner: "roomListenerLock" },
+  "sandbox-leases.sqlite": { tier: "ephemeral", owner: "sandboxLeases" },
+  "index.sqlite": { tier: "cold", owner: "messageHistoryGenerations" },
+} as const);
+
+export type StateStorageBucketMeasurement = {
+  name: StateStorageBucketName;
+  label: string;
+  tier: StateStorageTier;
+  path: string;
+  bytes: number;
+  maxBytes: number;
+  overBudget: boolean;
+  percentUsed: number;
+  autoPrune: boolean;
+  growthBytesPerHour: number | null;
+  runaway: boolean;
+};
+
+export type StateStorageBudgetStatus = {
+  checkedAt: number | null;
+  enforcedAt: number | null;
+  enforce: boolean;
+  state: "unknown" | "ready" | "over_budget" | "runaway";
+  totalBytes: number;
+  maxTotalBytes: number;
+  overTotalBudget: boolean;
+  buckets: Record<StateStorageBucketName, StateStorageBucketMeasurement>;
+  runawayBuckets: StateStorageBucketName[];
+  staleAgentRegistrations: {
+    count: number | null;
+    warningThreshold: number;
+    aboveWarning: boolean;
+  };
+  lastPrune: {
+    ranAt: number;
+    reclaimedBytes: number;
+    removedItems: number;
+    historyPrunedPartitions: number;
+    dryRun: boolean;
+  } | null;
+  detail?: string;
+};
+
+export type StateStoragePruneItem = {
+  bucket: StateStorageBucketName;
+  path: string;
+  bytes: number;
+  mtimeMs: number;
+};
+
+export type StateStoragePruneReport = {
+  ranAt: number;
+  dryRun: boolean;
+  beforeTotalBytes: number;
+  afterTotalBytes: number;
+  reclaimedBytes: number;
+  removedItems: StateStoragePruneItem[];
+  historyReport: HistoricalPartitionPruneReport | null;
+  buckets: Record<StateStorageBucketName, { beforeBytes: number; afterBytes: number; reclaimedBytes: number; removedCount: number }>;
+};
+
+const BUCKET_META: Record<StateStorageBucketName, { label: string; tier: StateStorageTier; autoPrune: boolean }> = {
+  controlPlaneLive: { label: "control-plane live", tier: "hot", autoPrune: false },
+  historyPartitions: { label: "history partitions", tier: "cold", autoPrune: true },
+  runtimeCodexHome: { label: "codex background home", tier: "cold", autoPrune: true },
+  runtimeAgents: { label: "runtime agents", tier: "cold", autoPrune: true },
+  devInstances: { label: "dev instances", tier: "cold", autoPrune: true },
+  logs: { label: "service logs", tier: "ephemeral", autoPrune: true },
+};
+
+const CODEX_PRUNABLE_SUBDIRS = [
+  "sessions",
+  "generated_images",
+  "cache",
+  "tmp",
+  "shell_snapshots",
+] as const;
+
+const CONTROL_PLANE_LIVE_FILES = [
+  "control-plane.sqlite",
+  "control-plane.sqlite-wal",
+  "broker-journal.jsonl",
+  "broker-journal.jsonl.quarantine.sqlite",
+  "broker-journal.jsonl.quarantine.sqlite-wal",
+  "feed.sqlite",
+  "feed.sqlite-wal",
+  "web-state.sqlite",
+  "web-state.sqlite-wal",
+  join("history", "catalog.sqlite"),
+] as const;
+
+function parseEnvMb(raw: string | undefined, fallbackMb: number): number {
+  if (raw === undefined || raw.trim() === "") return fallbackMb * MIB;
+  const parsed = Number(raw.trim());
+  if (!Number.isFinite(parsed) || parsed < 0) return fallbackMb * MIB;
+  return Math.floor(parsed * MIB);
+}
+
+function parseEnvCount(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isFinite(parsed) || parsed < 0) return fallback;
+  return parsed;
+}
+
+export function resolveStateStorageBudgetConfig(
+  env: Record<string, string | undefined> = process.env,
+): StateStorageBudgetConfig {
+  const maxTotalBytes = parseEnvMb(env.OPENSCOUT_STORAGE_MAX_STATE_MB, DEFAULT_STATE_STORAGE_BUDGET_MB.total);
+  const enforceFlag = env.OPENSCOUT_STORAGE_BUDGET_ENFORCE?.trim().toLowerCase();
+  const enforce = maxTotalBytes > 0 && enforceFlag !== "0" && enforceFlag !== "false";
+
+  return {
+    enforce,
+    maxTotalBytes,
+    runawayBytesPerHour: parseEnvMb(env.OPENSCOUT_STORAGE_RUNAWAY_MB_PER_HOUR, DEFAULT_STATE_STORAGE_BUDGET_MB.runawayPerHour),
+    activeGraceMs: DEFAULT_ACTIVE_GRACE_MS,
+    instanceGraceMs: DEFAULT_INSTANCE_GRACE_MS,
+    staleAgentRegistrationsWarning: parseEnvCount(
+      env.OPENSCOUT_STORAGE_STALE_AGENTS_WARNING,
+      DEFAULT_STALE_AGENT_REGISTRATIONS_WARNING,
+    ),
+    bucketCaps: {
+      controlPlaneLive: parseEnvMb(env.OPENSCOUT_STORAGE_HOT_MAX_MB, DEFAULT_STATE_STORAGE_BUDGET_MB.controlPlaneLive),
+      historyPartitions: parseEnvMb(env.OPENSCOUT_STORAGE_HISTORY_MAX_MB, DEFAULT_STATE_STORAGE_BUDGET_MB.historyPartitions),
+      runtimeCodexHome: parseEnvMb(env.OPENSCOUT_STORAGE_RUNTIME_CODEX_MAX_MB, DEFAULT_STATE_STORAGE_BUDGET_MB.runtimeCodexHome),
+      runtimeAgents: parseEnvMb(env.OPENSCOUT_STORAGE_RUNTIME_AGENTS_MAX_MB, DEFAULT_STATE_STORAGE_BUDGET_MB.runtimeAgents),
+      devInstances: parseEnvMb(env.OPENSCOUT_STORAGE_INSTANCES_MAX_MB, DEFAULT_STATE_STORAGE_BUDGET_MB.devInstances),
+      logs: parseEnvMb(env.OPENSCOUT_STORAGE_LOGS_MAX_MB, DEFAULT_STATE_STORAGE_BUDGET_MB.logs),
+    },
+  };
+}
+
+export function formatStorageBytes(bytes: number): string {
+  const abs = Math.abs(bytes);
+  const sign = bytes < 0 ? "-" : "";
+  if (abs >= 1024 * 1024 * 1024) return `${sign}${(abs / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+  if (abs >= MIB) return `${sign}${(abs / MIB).toFixed(1)} MiB`;
+  if (abs >= 1024) return `${sign}${(abs / 1024).toFixed(1)} KiB`;
+  return `${sign}${Math.round(abs)} B`;
+}
+
+function resolveBucketDirectories(paths: StateStorageBudgetPaths): Record<StateStorageBucketName, string> {
+  const runtimeDirectory = paths.runtimeDirectory ?? join(paths.supportDirectory, "runtime");
+  const logsDirectory = paths.logsDirectory ?? join(paths.supportDirectory, "logs");
+  const instancesDirectory = paths.instancesDirectory ?? join(paths.supportDirectory, "instances");
+  return {
+    controlPlaneLive: paths.controlHome,
+    historyPartitions: join(paths.controlHome, "history", "partitions"),
+    runtimeCodexHome: join(runtimeDirectory, "codex-background-home"),
+    runtimeAgents: join(runtimeDirectory, "agents"),
+    devInstances: instancesDirectory,
+    logs: logsDirectory,
+  };
+}
+
+function assertPathContained(root: string, candidate: string): boolean {
+  const resolvedRoot = resolve(root);
+  const resolvedCandidate = resolve(candidate);
+  const rel = relative(resolvedRoot, resolvedCandidate);
+  return Boolean(rel) && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+async function safeFileBytes(path: string): Promise<number> {
+  try {
+    const info = await lstat(path);
+    if (info.isSymbolicLink() || !info.isFile()) return 0;
+    return info.size;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return 0;
+    return 0;
+  }
+}
+
+async function measureDirectoryStats(
+  root: string,
+  signal?: AbortSignal,
+): Promise<{ bytes: number; newestMtimeMs: number }> {
+  let bytes = 0;
+  let newestFileMtimeMs = 0;
+  let newestDirMtimeMs = 0;
+
+  async function walk(current: string): Promise<void> {
+    signal?.throwIfAborted();
+    let info;
+    try {
+      info = await lstat(current);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return;
+      return;
+    }
+    if (info.isSymbolicLink()) return;
+    if (info.isFile()) {
+      bytes += info.size;
+      if (info.mtimeMs > newestFileMtimeMs) newestFileMtimeMs = info.mtimeMs;
+      return;
+    }
+    if (!info.isDirectory()) return;
+    if (info.mtimeMs > newestDirMtimeMs) newestDirMtimeMs = info.mtimeMs;
+
+    let entries;
+    try {
+      entries = await readdir(current, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      signal?.throwIfAborted();
+      if (entry.isSymbolicLink()) continue;
+      await walk(join(current, entry.name));
+    }
+  }
+
+  await walk(root);
+  return { bytes, newestMtimeMs: newestFileMtimeMs > 0 ? newestFileMtimeMs : newestDirMtimeMs };
+}
+
+type PruneCandidate = {
+  path: string;
+  bytes: number;
+  mtimeMs: number;
+  isDirectory: boolean;
+  root: string;
+};
+
+async function collectFilesUnder(
+  root: string,
+  predicate: (name: string, fullPath: string) => boolean,
+  signal?: AbortSignal,
+): Promise<PruneCandidate[]> {
+  const results: PruneCandidate[] = [];
+
+  async function walk(current: string): Promise<void> {
+    signal?.throwIfAborted();
+    let info;
+    try {
+      info = await lstat(current);
+    } catch {
+      return;
+    }
+    if (info.isSymbolicLink()) return;
+    if (info.isFile()) {
+      const name = current.slice(current.lastIndexOf("/") + 1);
+      if (predicate(name, current)) {
+        results.push({ path: current, bytes: info.size, mtimeMs: info.mtimeMs, isDirectory: false, root });
+      }
+      return;
+    }
+    if (!info.isDirectory()) return;
+    let entries;
+    try {
+      entries = await readdir(current, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      signal?.throwIfAborted();
+      if (entry.isSymbolicLink()) continue;
+      await walk(join(current, entry.name));
+    }
+  }
+
+  await walk(root);
+  return results;
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+async function isInstanceDirectoryLive(instanceDir: string): Promise<boolean> {
+  const pidCandidates = [
+    join(instanceDir, "control-plane", "broker.pid"),
+    join(instanceDir, "support", "broker.pid"),
+    join(instanceDir, "broker.pid"),
+  ];
+  for (const pidPath of pidCandidates) {
+    try {
+      const raw = (await readFile(pidPath, "utf8")).trim();
+      const pid = Number.parseInt(raw, 10);
+      if (isProcessAlive(pid)) return true;
+    } catch {
+      // Missing or unreadable pid file means not live via this path.
+    }
+  }
+  return false;
+}
+
+async function removeEmptyParentDirs(filePath: string, stopAt: string): Promise<void> {
+  const resolvedStop = resolve(stopAt);
+  let current = resolve(dirname(filePath));
+  while (current !== resolvedStop && assertPathContained(resolvedStop, current)) {
+    try {
+      await rmdir(current);
+    } catch {
+      break;
+    }
+    current = resolve(dirname(current));
+  }
+}
+
+function isRotatedLogFile(name: string): boolean {
+  if (name.endsWith(".gz")) return true;
+  if (/\.log\.\d+$/u.test(name)) return true;
+  if (/\.jsonl\.\d+$/u.test(name)) return true;
+  return false;
+}
+
+export async function measureStateStorageBudget(
+  paths: StateStorageBudgetPaths,
+  options: {
+    config?: StateStorageBudgetConfig;
+    previous?: { checkedAt: number; buckets: Record<StateStorageBucketName, number> } | null;
+    staleAgentCount?: number | null;
+    now?: number;
+    signal?: AbortSignal;
+  } = {},
+): Promise<StateStorageBudgetStatus> {
+  const config = options.config ?? resolveStateStorageBudgetConfig();
+  const now = options.now ?? Date.now();
+  const dirs = resolveBucketDirectories(paths);
+
+  const liveSizes = await Promise.all(
+    CONTROL_PLANE_LIVE_FILES.map((rel) => safeFileBytes(join(paths.controlHome, rel))),
+  );
+  const controlPlaneLiveBytes = liveSizes.reduce((sum, value) => sum + value, 0);
+
+  const [historyStats, codexStats, agentsStats, instancesStats, logsStats] = await Promise.all([
+    measureDirectoryStats(dirs.historyPartitions, options.signal),
+    measureDirectoryStats(dirs.runtimeCodexHome, options.signal),
+    measureDirectoryStats(dirs.runtimeAgents, options.signal),
+    measureDirectoryStats(dirs.devInstances, options.signal),
+    measureDirectoryStats(dirs.logs, options.signal),
+  ]);
+
+  const rawBytes: Record<StateStorageBucketName, number> = {
+    controlPlaneLive: controlPlaneLiveBytes,
+    historyPartitions: historyStats.bytes,
+    runtimeCodexHome: codexStats.bytes,
+    runtimeAgents: agentsStats.bytes,
+    devInstances: instancesStats.bytes,
+    logs: logsStats.bytes,
+  };
+
+  const elapsedMs = options.previous ? now - options.previous.checkedAt : 0;
+  const runawayBuckets: StateStorageBucketName[] = [];
+  const buckets = {} as Record<StateStorageBucketName, StateStorageBucketMeasurement>;
+  let totalBytes = 0;
+
+  for (const name of Object.keys(BUCKET_META) as StateStorageBucketName[]) {
+    const meta = BUCKET_META[name];
+    const bytes = rawBytes[name];
+    const maxBytes = config.bucketCaps[name];
+    totalBytes += bytes;
+
+    let growthBytesPerHour: number | null = null;
+    let runaway = false;
+    if (options.previous && elapsedMs >= MIN_RUNAWAY_WINDOW_MS) {
+      const prevBytes = options.previous.buckets[name] ?? 0;
+      const deltaBytes = bytes - prevBytes;
+      growthBytesPerHour = Math.round((deltaBytes / elapsedMs) * HOUR_MS);
+      if (
+        config.runawayBytesPerHour > 0
+        && deltaBytes >= MIN_RUNAWAY_DELTA_BYTES
+        && growthBytesPerHour >= config.runawayBytesPerHour
+      ) {
+        runaway = true;
+        runawayBuckets.push(name);
+      }
+    }
+
+    buckets[name] = {
+      name,
+      label: meta.label,
+      tier: meta.tier,
+      path: dirs[name],
+      bytes,
+      maxBytes,
+      overBudget: maxBytes > 0 && bytes > maxBytes,
+      percentUsed: maxBytes > 0 ? Math.round((bytes / maxBytes) * 100) : 0,
+      autoPrune: meta.autoPrune,
+      growthBytesPerHour,
+      runaway,
+    };
+  }
+
+  const overTotalBudget = config.maxTotalBytes > 0 && totalBytes > config.maxTotalBytes;
+  const anyBucketOver = Object.values(buckets).some((bucket) => bucket.overBudget);
+  const state: StateStorageBudgetStatus["state"] = runawayBuckets.length > 0
+    ? "runaway"
+    : overTotalBudget || anyBucketOver
+      ? "over_budget"
+      : "ready";
+
+  const staleCount = options.staleAgentCount ?? null;
+  return {
+    checkedAt: now,
+    enforcedAt: null,
+    enforce: config.enforce,
+    state,
+    totalBytes,
+    maxTotalBytes: config.maxTotalBytes,
+    overTotalBudget,
+    buckets,
+    runawayBuckets,
+    staleAgentRegistrations: {
+      count: staleCount,
+      warningThreshold: config.staleAgentRegistrationsWarning,
+      aboveWarning: staleCount !== null && config.staleAgentRegistrationsWarning > 0
+        && staleCount >= config.staleAgentRegistrationsWarning,
+    },
+    lastPrune: null,
+  };
+}
+
+export async function pruneStateStorageBudget(
+  paths: StateStorageBudgetPaths,
+  options: {
+    config?: StateStorageBudgetConfig;
+    dryRun?: boolean;
+    now?: number;
+    activeAgentIds?: ReadonlySet<string>;
+    activeInstanceName?: string;
+    pruneHistory?: (maxBytes: number, dryRun: boolean) => Promise<HistoricalPartitionPruneReport | null>;
+    signal?: AbortSignal;
+  } = {},
+): Promise<StateStoragePruneReport> {
+  const config = options.config ?? resolveStateStorageBudgetConfig();
+  const dryRun = options.dryRun === true;
+  const now = options.now ?? Date.now();
+  const dirs = resolveBucketDirectories(paths);
+
+  const before = await measureStateStorageBudget(paths, { config, now, signal: options.signal });
+  const removedItems: StateStoragePruneItem[] = [];
+  const bucketSummaries = Object.fromEntries(
+    (Object.keys(BUCKET_META) as StateStorageBucketName[]).map((name) => [
+      name,
+      { beforeBytes: before.buckets[name].bytes, afterBytes: before.buckets[name].bytes, reclaimedBytes: 0, removedCount: 0 },
+    ]),
+  ) as StateStoragePruneReport["buckets"];
+
+  const recordRemoval = async (bucket: StateStorageBucketName, candidate: PruneCandidate): Promise<void> => {
+    if (!assertPathContained(candidate.root, candidate.path)) return;
+    if (!dryRun) {
+      try {
+        await rm(candidate.path, { recursive: candidate.isDirectory, force: true });
+        if (!candidate.isDirectory) {
+          await removeEmptyParentDirs(candidate.path, candidate.root);
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") return;
+      }
+    }
+    removedItems.push({ bucket, path: candidate.path, bytes: candidate.bytes, mtimeMs: candidate.mtimeMs });
+    bucketSummaries[bucket].reclaimedBytes += candidate.bytes;
+    bucketSummaries[bucket].afterBytes = Math.max(0, bucketSummaries[bucket].afterBytes - candidate.bytes);
+    bucketSummaries[bucket].removedCount += 1;
+  };
+
+  // 1. History partitions: prune oldest immutable SQLite partitions via the catalog owner.
+  let historyReport: HistoricalPartitionPruneReport | null = null;
+  if (before.buckets.historyPartitions.overBudget) {
+    const cap = config.bucketCaps.historyPartitions;
+    if (options.pruneHistory) {
+      historyReport = await options.pruneHistory(cap, dryRun);
+    } else {
+      const historyDir = join(paths.controlHome, "history");
+      const catalogExists = (await safeFileBytes(join(historyDir, "catalog.sqlite"))) > 0;
+      if (catalogExists) {
+        const store = new ControlPlaneHistoryStore(historyDir);
+        try {
+          historyReport = store.pruneToBudget({ maxBytes: cap, dryRun });
+        } finally {
+          store.close();
+        }
+      }
+    }
+    if (historyReport && historyReport.reclaimedBytes > 0) {
+      bucketSummaries.historyPartitions.reclaimedBytes = historyReport.reclaimedBytes;
+      bucketSummaries.historyPartitions.afterBytes = historyReport.afterBytes;
+      bucketSummaries.historyPartitions.removedCount =
+        historyReport.orphanPartitions.length + historyReport.prunedPartitions.length;
+      for (const id of [...historyReport.orphanPartitions, ...historyReport.prunedPartitions]) {
+        removedItems.push({
+          bucket: "historyPartitions",
+          path: join(dirs.historyPartitions, `${id}.sqlite`),
+          bytes: 0,
+          mtimeMs: 0,
+        });
+      }
+    }
+  }
+
+  // 2. Codex background home: prune only safe scratch/history subdirs older than activeGraceMs.
+  if (before.buckets.runtimeCodexHome.overBudget) {
+    const cap = config.bucketCaps.runtimeCodexHome;
+    const cutoffMs = now - config.activeGraceMs;
+    const candidates: PruneCandidate[] = [];
+    for (const subdir of CODEX_PRUNABLE_SUBDIRS) {
+      const targetDir = join(dirs.runtimeCodexHome, subdir);
+      const files = await collectFilesUnder(targetDir, () => true, options.signal);
+      for (const file of files) {
+        if (file.mtimeMs <= cutoffMs) candidates.push(file);
+      }
+    }
+    candidates.sort((a, b) => a.mtimeMs - b.mtimeMs || a.path.localeCompare(b.path));
+    for (const candidate of candidates) {
+      options.signal?.throwIfAborted();
+      if (bucketSummaries.runtimeCodexHome.afterBytes <= cap) break;
+      await recordRemoval("runtimeCodexHome", candidate);
+    }
+  }
+
+  // 3. Runtime agents: prune oldest inactive `session-*` dirs older than activeGraceMs.
+  if (before.buckets.runtimeAgents.overBudget) {
+    const cap = config.bucketCaps.runtimeAgents;
+    const cutoffMs = now - config.activeGraceMs;
+    const activeIds = options.activeAgentIds ?? new Set<string>();
+    const candidates: PruneCandidate[] = [];
+    let entries: Dirent[];
+    try {
+      entries = await readdir(dirs.runtimeAgents, { withFileTypes: true });
+    } catch {
+      entries = [];
+    }
+    for (const entry of entries) {
+      options.signal?.throwIfAborted();
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      // Never delete persistent named agent directories (e.g. scoutbot); only ephemeral `session-*` dirs.
+      if (!entry.name.startsWith("session-")) continue;
+      if (activeIds.has(entry.name)) continue;
+      const fullPath = join(dirs.runtimeAgents, entry.name);
+      const stats = await measureDirectoryStats(fullPath, options.signal);
+      if (stats.newestMtimeMs <= cutoffMs) {
+        candidates.push({
+          path: fullPath,
+          bytes: stats.bytes,
+          mtimeMs: stats.newestMtimeMs,
+          isDirectory: true,
+          root: dirs.runtimeAgents,
+        });
+      }
+    }
+    candidates.sort((a, b) => a.mtimeMs - b.mtimeMs || a.path.localeCompare(b.path));
+    for (const candidate of candidates) {
+      options.signal?.throwIfAborted();
+      if (bucketSummaries.runtimeAgents.afterBytes <= cap) break;
+      await recordRemoval("runtimeAgents", candidate);
+    }
+  }
+
+  // 4. Dev instances: prune dead `dev-*` instance directories older than instanceGraceMs.
+  if (before.buckets.devInstances.overBudget) {
+    const cap = config.bucketCaps.devInstances;
+    const cutoffMs = now - config.instanceGraceMs;
+    const candidates: PruneCandidate[] = [];
+    let entries: Dirent[];
+    try {
+      entries = await readdir(dirs.devInstances, { withFileTypes: true });
+    } catch {
+      entries = [];
+    }
+    for (const entry of entries) {
+      options.signal?.throwIfAborted();
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      if (!entry.name.startsWith("dev-")) continue;
+      if (options.activeInstanceName && entry.name === options.activeInstanceName) continue;
+      const fullPath = join(dirs.devInstances, entry.name);
+      if (await isInstanceDirectoryLive(fullPath)) continue;
+      const stats = await measureDirectoryStats(fullPath, options.signal);
+      if (stats.newestMtimeMs <= cutoffMs) {
+        candidates.push({
+          path: fullPath,
+          bytes: stats.bytes,
+          mtimeMs: stats.newestMtimeMs,
+          isDirectory: true,
+          root: dirs.devInstances,
+        });
+      }
+    }
+    candidates.sort((a, b) => a.mtimeMs - b.mtimeMs || a.path.localeCompare(b.path));
+    for (const candidate of candidates) {
+      options.signal?.throwIfAborted();
+      if (bucketSummaries.devInstances.afterBytes <= cap) break;
+      await recordRemoval("devInstances", candidate);
+    }
+  }
+
+  // 5. Logs: prune oldest rotated/archived log files first (never active open .log files).
+  if (before.buckets.logs.overBudget) {
+    const cap = config.bucketCaps.logs;
+    const candidates = await collectFilesUnder(dirs.logs, (name) => isRotatedLogFile(name), options.signal);
+    candidates.sort((a, b) => a.mtimeMs - b.mtimeMs || a.path.localeCompare(b.path));
+    for (const candidate of candidates) {
+      options.signal?.throwIfAborted();
+      if (bucketSummaries.logs.afterBytes <= cap) break;
+      await recordRemoval("logs", candidate);
+    }
+  }
+
+  const reclaimedBytes = Object.values(bucketSummaries).reduce((sum, entry) => sum + entry.reclaimedBytes, 0);
+  const afterTotalBytes = Math.max(0, before.totalBytes - reclaimedBytes);
+  return {
+    ranAt: now,
+    dryRun,
+    beforeTotalBytes: before.totalBytes,
+    afterTotalBytes,
+    reclaimedBytes,
+    removedItems,
+    historyReport,
+    buckets: bucketSummaries,
+  };
+}
+
+export function describeStateStorageBudgetHealth(status: StateStorageBudgetStatus): string | null {
+  if (status.state === "unknown" || status.state === "ready") {
+    if (status.staleAgentRegistrations.aboveWarning && status.staleAgentRegistrations.count !== null) {
+      return `${status.staleAgentRegistrations.count} stale agent registrations (warning threshold ${status.staleAgentRegistrations.warningThreshold})`;
+    }
+    return null;
+  }
+
+  const parts: string[] = [];
+  if (status.runawayBuckets.length > 0) {
+    const runawayDesc = status.runawayBuckets
+      .map((name) => {
+        const b = status.buckets[name];
+        const rate = b.growthBytesPerHour !== null ? ` (+${formatStorageBytes(b.growthBytesPerHour)}/hr)` : "";
+        return `${b.label} ${formatStorageBytes(b.bytes)}${rate}`;
+      })
+      .join(", ");
+    parts.push(`runaway state growth: ${runawayDesc}`);
+  }
+  if (status.overTotalBudget) {
+    parts.push(`state footprint ${formatStorageBytes(status.totalBytes)} exceeds ${formatStorageBytes(status.maxTotalBytes)} cap`);
+  }
+  const overBuckets = Object.values(status.buckets)
+    .filter((bucket) => bucket.overBudget)
+    .map((bucket) => `${bucket.label} ${formatStorageBytes(bucket.bytes)}/${formatStorageBytes(bucket.maxBytes)}`);
+  if (overBuckets.length > 0) {
+    parts.push(overBuckets.join("; "));
+  }
+  if (status.staleAgentRegistrations.aboveWarning && status.staleAgentRegistrations.count !== null) {
+    parts.push(`${status.staleAgentRegistrations.count} stale agent registrations`);
+  }
+  return parts.length > 0 ? parts.join("; ") : null;
+}
+
+/**
+ * Broker-owned controller that measures Scout state footprint on a bounded
+ * cadence, detects runaway growth, and enforces automatic LRU pullback during
+ * storage maintenance turns without blocking request paths.
+ */
+export class StateStorageBudgetController {
+  private readonly config: StateStorageBudgetConfig;
+  private current: StateStorageBudgetStatus;
+  private previousSample: { checkedAt: number; buckets: Record<StateStorageBucketName, number> } | null = null;
+  private inFlightMeasure: Promise<StateStorageBudgetStatus> | null = null;
+  private inFlightEnforce: Promise<StateStoragePruneReport | null> | null = null;
+  private lastMeasuredAt = 0;
+
+  constructor(
+    private readonly paths: StateStorageBudgetPaths,
+    private readonly options: {
+      config?: StateStorageBudgetConfig;
+      minMeasureIntervalMs?: number;
+      activeInstanceName?: string;
+      readStaleAgentCount?: () => number | null;
+    } = {},
+  ) {
+    this.config = options.config ?? resolveStateStorageBudgetConfig();
+    const dirs = resolveBucketDirectories(paths);
+    const buckets = Object.fromEntries(
+      (Object.keys(BUCKET_META) as StateStorageBucketName[]).map((name) => [
+        name,
+        {
+          name,
+          label: BUCKET_META[name].label,
+          tier: BUCKET_META[name].tier,
+          path: dirs[name],
+          bytes: 0,
+          maxBytes: this.config.bucketCaps[name],
+          overBudget: false,
+          percentUsed: 0,
+          autoPrune: BUCKET_META[name].autoPrune,
+          growthBytesPerHour: null,
+          runaway: false,
+        },
+      ]),
+    ) as Record<StateStorageBucketName, StateStorageBucketMeasurement>;
+
+    this.current = {
+      checkedAt: null,
+      enforcedAt: null,
+      enforce: this.config.enforce,
+      state: "unknown",
+      totalBytes: 0,
+      maxTotalBytes: this.config.maxTotalBytes,
+      overTotalBudget: false,
+      buckets,
+      runawayBuckets: [],
+      staleAgentRegistrations: {
+        count: null,
+        warningThreshold: this.config.staleAgentRegistrationsWarning,
+        aboveWarning: false,
+      },
+      lastPrune: null,
+    };
+  }
+
+  status(): StateStorageBudgetStatus {
+    return this.current;
+  }
+
+  async refreshIfDue(options: { force?: boolean; signal?: AbortSignal } = {}): Promise<StateStorageBudgetStatus> {
+    const minIntervalMs = this.options.minMeasureIntervalMs ?? 5 * 60_000;
+    const now = Date.now();
+    if (!options.force && this.lastMeasuredAt > 0 && now - this.lastMeasuredAt < minIntervalMs) {
+      return this.current;
+    }
+    return this.inFlightMeasure ??= this.measureNow(options.signal).finally(() => {
+      this.inFlightMeasure = null;
+    });
+  }
+
+  private async measureNow(signal?: AbortSignal): Promise<StateStorageBudgetStatus> {
+    try {
+      const measured = await measureStateStorageBudget(this.paths, {
+        config: this.config,
+        previous: this.previousSample,
+        staleAgentCount: this.options.readStaleAgentCount?.() ?? null,
+        signal,
+      });
+      this.lastMeasuredAt = measured.checkedAt ?? Date.now();
+      this.previousSample = {
+        checkedAt: this.lastMeasuredAt,
+        buckets: Object.fromEntries(
+          (Object.keys(BUCKET_META) as StateStorageBucketName[]).map((name) => [name, measured.buckets[name].bytes]),
+        ) as Record<StateStorageBucketName, number>,
+      };
+      this.current = {
+        ...measured,
+        enforcedAt: this.current.enforcedAt,
+        lastPrune: this.current.lastPrune,
+      };
+    } catch (error) {
+      this.current = {
+        ...this.current,
+        detail: error instanceof Error ? error.message : String(error),
+      };
+    }
+    return this.current;
+  }
+
+  async enforce(options: {
+    signal?: AbortSignal;
+    activeAgentIds?: ReadonlySet<string>;
+    pruneHistory?: (maxBytes: number, dryRun: boolean) => Promise<HistoricalPartitionPruneReport | null>;
+  } = {}): Promise<StateStoragePruneReport | null> {
+    if (!this.config.enforce) {
+      await this.refreshIfDue({ signal: options.signal });
+      return null;
+    }
+    return this.inFlightEnforce ??= this.runEnforce(options).finally(() => {
+      this.inFlightEnforce = null;
+    });
+  }
+
+  private async runEnforce(options: {
+    signal?: AbortSignal;
+    activeAgentIds?: ReadonlySet<string>;
+    pruneHistory?: (maxBytes: number, dryRun: boolean) => Promise<HistoricalPartitionPruneReport | null>;
+  }): Promise<StateStoragePruneReport | null> {
+    const measured = await this.refreshIfDue({ force: true, signal: options.signal });
+    const needsPrune = Object.values(measured.buckets).some((bucket) => bucket.autoPrune && bucket.overBudget);
+    if (!needsPrune) {
+      this.current = { ...this.current, enforcedAt: Date.now() };
+      return null;
+    }
+
+    const report = await pruneStateStorageBudget(this.paths, {
+      config: this.config,
+      dryRun: false,
+      activeAgentIds: options.activeAgentIds,
+      activeInstanceName: this.options.activeInstanceName,
+      pruneHistory: options.pruneHistory,
+      signal: options.signal,
+    });
+
+    const post = await this.measureNow(options.signal);
+    const historyPrunedPartitions = report.historyReport
+      ? report.historyReport.orphanPartitions.length + report.historyReport.prunedPartitions.length
+      : 0;
+    this.current = {
+      ...post,
+      enforcedAt: report.ranAt,
+      lastPrune: {
+        ranAt: report.ranAt,
+        reclaimedBytes: report.reclaimedBytes,
+        removedItems: report.removedItems.length,
+        historyPrunedPartitions,
+        dryRun: report.dryRun,
+      },
+    };
+    return report;
+  }
+}
