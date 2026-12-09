@@ -62,10 +62,14 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 // Adapter
 // ---------------------------------------------------------------------------
 
+const STDERR_TAIL_LINES = 20;
+
 export class ClaudeCodeAdapter extends BaseAdapter {
   readonly type = "claude-code";
 
   private process: HarnessProcess | null = null;
+  /** The last lines claude wrote to stderr, for an actionable exit error. */
+  private stderrTail: string[] = [];
   private currentTurn: Turn | null = null;
   private claudeSessionId: string | null = null;
 
@@ -139,10 +143,34 @@ export class ClaudeCodeAdapter extends BaseAdapter {
       args.push("--tools", tools);
     }
 
-    // Resume an existing Claude Code session if specified.
+    // Only the MCP servers this session names, never the user's own config.
+    if (this.config.options?.["strictMcpConfig"] === true) {
+      args.push("--strict-mcp-config");
+    }
+    // No skills or slash commands load into the session.
+    if (this.config.options?.["slashCommands"] === false) {
+      args.push("--disable-slash-commands");
+    }
+
+    // Resume an existing Claude Code session if specified. `forkSession`
+    // branches off it so the resumed session itself is left unchanged.
     const resumeId = this.config.options?.["resume"] as string | undefined;
     if (resumeId) {
       args.push("--resume", resumeId);
+      if (this.config.options?.["forkSession"] === true) {
+        args.push("--fork-session");
+      }
+    }
+
+    // `persistSession: false` writes no transcript, so single-prompt calls never
+    // appear as sessions. `sessionId` instead names the transcript to write.
+    if (this.config.options?.["persistSession"] === false) {
+      args.push("--no-session-persistence");
+    } else {
+      const claudeSessionId = this.config.options?.["claudeSessionId"];
+      if (!resumeId && typeof claudeSessionId === "string" && claudeSessionId.trim()) {
+        args.push("--session-id", claudeSessionId.trim());
+      }
     }
 
     const env = await withClaudeCredential({
@@ -151,16 +179,23 @@ export class ClaudeCodeAdapter extends BaseAdapter {
     });
     // The session may have been closed while the credential was read.
     if (this.session.status === "closed") return;
-    const claudeExecutable = resolveExecutableFromPath("claude", env);
+    const claudeExecutable = resolveClaudeExecutable(env);
 
+    // Its own process group, so MCP servers and tools it starts end with it.
     const child = await spawnHarnessProcess(claudeExecutable, args, {
       cwd: this.config.cwd,
       env,
+      ownedGroup: true,
     });
     this.process = child;
+    this.stderrTail = [];
 
     this.readStdout();
-    child.drainStderr();
+    child.readStderrLines((line) => {
+      if (!line.trim()) return;
+      this.stderrTail.push(line);
+      if (this.stderrTail.length > STDERR_TAIL_LINES) this.stderrTail.shift();
+    });
 
     child.onError((error) => {
       if (this.process === child && this.session.status !== "closed") {
@@ -172,10 +207,12 @@ export class ClaudeCodeAdapter extends BaseAdapter {
         return;
       }
       if (code !== 0) {
+        const tail = this.stderrTail.join("\n").trim();
         this.failSession(new Error(
           `claude exited`
           + (code !== null ? ` with code ${code}` : "")
-          + (signal ? ` (${signal})` : ""),
+          + (signal ? ` (${signal})` : "")
+          + (tail ? `: ${tail}` : ""),
         ));
       } else {
         this.emitNormalized(this.normalizer.ingest({
@@ -260,6 +297,7 @@ export class ClaudeCodeAdapter extends BaseAdapter {
         child.kill("SIGKILL");
         await waitForSubprocessExit(child, 250);
       }
+      await child.stopOwnedGroup?.().catch(() => undefined);
     }
     this.setStatus("closed");
   }
@@ -514,6 +552,15 @@ function decodeClaudeProjectsSlug(slug: string): string | null {
   }
 
   return `/${tail.replace(/-/g, "/")}`;
+}
+
+/** An explicit override first, as the runtime resolves it, then `claude` on PATH. */
+function resolveClaudeExecutable(env: Record<string, string | undefined>): string {
+  for (const key of ["OPENSCOUT_CLAUDE_BIN", "SCOUT_CLAUDE_BIN", "CLAUDE_BIN"]) {
+    const explicit = env[key]?.trim();
+    if (explicit) return resolveExecutableFromPath(explicit, env);
+  }
+  return resolveExecutableFromPath("claude", env);
 }
 
 function resolveExecutableFromPath(command: string, env: Record<string, string | undefined>): string {

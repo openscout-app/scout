@@ -639,6 +639,22 @@
           "reason": "Add scout -p: one bounded async claude -p / codex exec child per prompt, in its own process group with a deadline and cancellation."
         }
       ]
+    },
+    {
+      "id": "agent-sessions-run",
+      "sourceHead": "d6921f3591b732628cf324b348da591f1ccb8b5d",
+      "reason": "scout -p runs through agent-sessions run(); the runtime no longer spawns claude -p or codex exec itself.",
+      "fromCount": 149,
+      "toCount": 148,
+      "retired": [
+        {
+          "path": "packages/runtime/src/one-shot-prompt.ts",
+          "symbol": "node:child_process",
+          "policySha256": "cdbfb0a7bf05e85f138dbd46d5ebdc92c4802a0fd84d50712713b58dea8c25ea",
+          "reason": "scout -p runs through agent-sessions run(); the runtime no longer spawns claude -p or codex exec itself."
+        }
+      ],
+      "added": []
     }
   ]
 }

@@ -14,7 +14,7 @@
 
 import { requestScoutBrokerJson } from "@openscout/runtime/client";
 import { resolveBrokerControlUrl } from "@openscout/runtime/config";
-import { ONE_SHOT_DEFAULT_MODELS, type OneShotHarness } from "@openscout/runtime/harnesses";
+import { PROMPT_DEFAULT_MODELS, type PromptHarness } from "@openscout/runtime/harnesses";
 import type { ProviderQuotaRead } from "@openscout/protocol";
 
 import type { ScoutCommandContext } from "./context.ts";
@@ -79,7 +79,7 @@ export type GuideCommand = {
 export type GuideCommandDependencies = GuideActionDependencies & {
   harnesses?: () => Promise<GuideHarness[]>;
   quota?: () => Promise<ProviderUsageReport>;
-  harnessOrder?: () => Promise<OneShotHarness[]>;
+  harnessOrder?: () => Promise<PromptHarness[]>;
   saveChoice?: (choice: GuideAgentChoice) => void;
 };
 
@@ -88,7 +88,7 @@ export type GuideCommandDependencies = GuideActionDependencies & {
 export type GuideHarness = { id: string; state: string; models: string[]; efforts: string[] };
 
 /** One line a harness: is it ready, and which models Scout can pick for it. */
-export function guideModelsLines(harnesses: GuideHarness[], guideOrder: OneShotHarness[], current?: GuideAgentChoice): Line[] {
+export function guideModelsLines(harnesses: GuideHarness[], guideOrder: PromptHarness[], current?: GuideAgentChoice): Line[] {
   if (!harnesses.length) return lines("Scout found no harnesses here. Install Claude Code or Codex, then run scout again.", "signal");
   const width = Math.max(...harnesses.map(h => h.id.length)) + 2;
   const out: Line[] = [line("Harnesses Scout can start, and the models it can pick for each:", "ash"), []];
@@ -113,14 +113,14 @@ export function guideModelsLines(harnesses: GuideHarness[], guideOrder: OneShotH
       line("Change it with /model <name> and /effort <level>.", "ash"));
     return out;
   }
-  const order = guideOrder.length ? guideOrder : (["claude", "codex"] as OneShotHarness[]);
+  const order = guideOrder.length ? guideOrder : (["claude", "codex"] as PromptHarness[]);
   const answer: Line = [t("The guide answers with ")];
-  order.forEach((h, i) => answer.push(...(i ? [t(", then ")] : []), t(`${h} · ${ONE_SHOT_DEFAULT_MODELS[h]}`, "ember")));
+  order.forEach((h, i) => answer.push(...(i ? [t(", then ")] : []), t(`${h} · ${PROMPT_DEFAULT_MODELS[h]}`, "ember")));
   out.push([], [...answer, t(".")]);
   return out;
 }
 
-export const renderGuideModels = (harnesses: GuideHarness[], order: OneShotHarness[]): string => plain(guideModelsLines(harnesses, order));
+export const renderGuideModels = (harnesses: GuideHarness[], order: PromptHarness[]): string => plain(guideModelsLines(harnesses, order));
 
 export async function loadGuideHarnesses(context: ScoutCommandContext): Promise<GuideHarness[]> {
   const { loadScoutRuntimesReport } = await import("../lib/core/setup/runtimes.ts");
@@ -167,7 +167,7 @@ export async function guideModel(io: GuideIO): Promise<Line[]> {
   const harness = named ?? current.harness;
   const found = name
     ? resolveGuideModel(name, harness, named ? { [harness]: catalog[harness] } : catalog)
-    : { harness, model: ONE_SHOT_DEFAULT_MODELS[harness] };
+    : { harness, model: PROMPT_DEFAULT_MODELS[harness] };
   if (!found) {
     return [line(`No ${named ?? "Claude or Codex"} model Scout knows matches "${name}".`, "signal"), [],
       line("Use /model to see the models for each harness.", "ash")];
@@ -190,10 +190,10 @@ function effortRows(choice: GuideAgentChoice, levels: string[], current: GuideAg
 /** `/model` with no name in the full-screen guide: pick a model, then its effort. Esc at either step changes nothing. */
 async function chooseModel(io: GuideIO, harnesses: GuideHarness[], catalog: GuideCatalog, current: GuideAgentChoice): Promise<Line[]> {
   const kept = (): Line[] => [[t("Still answering with "), t(guideChoiceLabel(current), "ember"), t(".")]];
-  const options: Array<{ harness: OneShotHarness; model: string }> = [];
+  const options: Array<{ harness: PromptHarness; model: string }> = [];
   for (const h of harnesses) {
     if (!isGuideHarness(h.id) || h.state !== "ready") continue;
-    const models = h.models.length ? h.models : [ONE_SHOT_DEFAULT_MODELS[h.id]];
+    const models = h.models.length ? h.models : [PROMPT_DEFAULT_MODELS[h.id]];
     // A model picked by alias (sonnet) is not in the list; keep it where it can be seen.
     if (h.id === current.harness && !models.includes(current.model)) options.push({ harness: h.id, model: current.model });
     for (const model of models) options.push({ harness: h.id, model });

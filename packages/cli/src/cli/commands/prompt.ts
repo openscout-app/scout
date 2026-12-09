@@ -2,13 +2,13 @@ import { fstatSync } from "node:fs";
 
 import type { ProviderQuotaRead } from "@openscout/protocol";
 import {
-  ONE_SHOT_DEFAULT_MODELS,
-  ONE_SHOT_HARNESSES,
-  OneShotPromptError,
-  runOneShotPrompt,
-  type OneShotHarness,
-  type OneShotPromptInput,
-  type OneShotPromptResult,
+  PROMPT_DEFAULT_MODELS,
+  PROMPT_HARNESSES,
+  PromptError,
+  runPrompt,
+  type PromptHarness,
+  type PromptInput,
+  type PromptResult,
 } from "@openscout/runtime/harnesses";
 
 import type { ScoutCommandContext } from "../context.ts";
@@ -18,7 +18,7 @@ import { ScoutCliError } from "../errors.ts";
 export type PromptCommandOptions = {
   help: boolean;
   prompt: string;
-  harness: OneShotHarness | null;
+  harness: PromptHarness | null;
   model: string | null;
   effort: string | null;
   read: boolean;
@@ -28,9 +28,9 @@ export type PromptCommandOptions = {
 };
 
 export type PromptCommandDependencies = {
-  run?: (input: OneShotPromptInput) => Promise<OneShotPromptResult>;
+  run?: (input: PromptInput) => Promise<PromptResult>;
   /** Harness order from the quota gauges, most room first; [] when unknown. */
-  harnessOrder?: (context: ScoutCommandContext) => Promise<OneShotHarness[]>;
+  harnessOrder?: (context: ScoutCommandContext) => Promise<PromptHarness[]>;
   readStdin?: () => Promise<string>;
 };
 
@@ -59,7 +59,7 @@ export function renderPromptCommandHelp(): string {
     "  --harness <claude|codex>  Use this harness only. Default: the one with more quota left,",
     "                            then the other if it fails.",
     `  -m, --model <model>       Model or shorthand (sonnet, opus, astra, 5.5). Implies its harness.`,
-    `                            Default: ${ONE_SHOT_DEFAULT_MODELS.claude} (Claude), ${ONE_SHOT_DEFAULT_MODELS.codex} (Codex).`,
+    `                            Default: ${PROMPT_DEFAULT_MODELS.claude} (Claude), ${PROMPT_DEFAULT_MODELS.codex} (Codex).`,
     "  --effort <level>          Reasoning effort: low, medium, high, xhigh or max (Codex also ultra).",
     "                            Default: the harness's own.",
     "  --read                    Let the model read the current folder, read-only.",
@@ -106,8 +106,8 @@ export function parsePromptArgs(args: string[]): PromptCommandOptions {
       if (value === undefined || value === "") throw new ScoutCliError(`${name} needs a value (try: scout prompt --help)`);
       if (key === "harness") {
         const harness = value.toLowerCase() === "claude-code" ? "claude" : value.toLowerCase();
-        if (!ONE_SHOT_HARNESSES.includes(harness as OneShotHarness)) throw new ScoutCliError(`--harness must be claude or codex, not ${value}`);
-        options.harness = harness as OneShotHarness;
+        if (!PROMPT_HARNESSES.includes(harness as PromptHarness)) throw new ScoutCliError(`--harness must be claude or codex, not ${value}`);
+        options.harness = harness as PromptHarness;
       } else if (key === "effort") {
         const effort = value.toLowerCase();
         if (!PROMPT_EFFORTS.includes(effort)) throw new ScoutCliError(`--effort must be one of ${PROMPT_EFFORTS.join(", ")}, not ${value}`);
@@ -159,21 +159,21 @@ export async function readPipedStdin(firstByteMs = 1_000): Promise<string> {
 }
 
 /** Claude and Codex ordered by their fullest quota window, emptiest first. */
-export function harnessOrderFromQuotas(read: ProviderQuotaRead): OneShotHarness[] {
-  const fill = new Map<OneShotHarness, number>();
+export function harnessOrderFromQuotas(read: ProviderQuotaRead): PromptHarness[] {
+  const fill = new Map<PromptHarness, number>();
   for (const window of read.windows ?? []) {
     const provider = String(window.provider ?? "").toLowerCase();
-    const harness: OneShotHarness | null = provider === "claude" || provider === "anthropic" ? "claude"
+    const harness: PromptHarness | null = provider === "claude" || provider === "anthropic" ? "claude"
       : provider === "codex" || provider === "openai" ? "codex" : null;
     if (!harness) continue;
     const used = window.usedPercent ?? (window.percentRemaining !== undefined ? 100 - window.percentRemaining : undefined);
     if (used === undefined || !Number.isFinite(used)) continue;
     fill.set(harness, Math.max(fill.get(harness) ?? 0, used));
   }
-  return [...ONE_SHOT_HARNESSES].sort((a, b) => (fill.get(a) ?? 50) - (fill.get(b) ?? 50));
+  return [...PROMPT_HARNESSES].sort((a, b) => (fill.get(a) ?? 50) - (fill.get(b) ?? 50));
 }
 
-export async function readHarnessOrder(context: ScoutCommandContext): Promise<OneShotHarness[]> {
+export async function readHarnessOrder(context: ScoutCommandContext): Promise<PromptHarness[]> {
   // The same quota the Scout app shows; the runtime's read when the app is not answering.
   const read = readProviderUsage(context).then(report => harnessOrderFromQuotas({
     schema: "scout.provider-quotas/v1", generatedAt: report.generatedAt, availability: report.availability === "unknown" ? "unknown" : "available",
@@ -181,7 +181,7 @@ export async function readHarnessOrder(context: ScoutCommandContext): Promise<On
     windows: report.providers.flatMap(pool => pool.windows.filter(window => !window.freshness.stale).map(window => window.facts)),
   }));
   // Startup does not wait on a slow read: Claude first, then Codex.
-  const late = new Promise<OneShotHarness[]>(resolve => setTimeout(() => resolve([]), 2_000).unref?.());
+  const late = new Promise<PromptHarness[]>(resolve => setTimeout(() => resolve([]), 2_000).unref?.());
   return Promise.race([read, late]).catch(() => []);
 }
 
@@ -204,9 +204,9 @@ export async function runPromptCommand(
   const controller = new AbortController();
   const cancel = () => controller.abort();
   process.once("SIGINT", cancel);
-  let result: OneShotPromptResult;
+  let result: PromptResult;
   try {
-    result = await (dependencies.run ?? runOneShotPrompt)({
+    result = await (dependencies.run ?? runPrompt)({
       prompt,
       system: options.system,
       harness: options.harness,
@@ -220,7 +220,7 @@ export async function runPromptCommand(
       env: context.env,
     });
   } catch (error) {
-    if (error instanceof OneShotPromptError) throw new ScoutCliError(`prompt failed: ${error.message}`);
+    if (error instanceof PromptError) throw new ScoutCliError(`prompt failed: ${error.message}`);
     throw error;
   } finally {
     process.off("SIGINT", cancel);

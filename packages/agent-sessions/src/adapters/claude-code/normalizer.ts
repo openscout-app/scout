@@ -614,6 +614,7 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
       if (event.is_error === true && typeof event.result === "string" && event.result.trim()) {
         events.push(...this.emitError(this.currentTurn, event.result.trim()));
       }
+      this.recordTurnUsage(event);
       // Topology refresh is shell-owned; fixtures emit topology_observed separately.
       events.push(this.sessionUpdateEvent());
       events.push(...this.endTurn(this.currentTurn, failed ? "failed" : "completed"));
@@ -717,6 +718,30 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
     }
     this.activeStreamBlocks.clear();
     return events;
+  }
+
+  /**
+   * The tokens and plan-equivalent price Claude Code reports for the turn, on
+   * providerMeta.usage. Input counts cache reads and writes, since they are
+   * input the model read.
+   */
+  private recordTurnUsage(event: Record<string, unknown>): void {
+    const usage = asRecord(event.usage);
+    if (!usage) return;
+    const count = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
+    const cacheRead = count(usage.cache_read_input_tokens);
+    const cacheWrite = count(usage.cache_creation_input_tokens);
+    const cost = event.total_cost_usd;
+    this.session.providerMeta = {
+      ...(this.session.providerMeta ?? {}),
+      usage: {
+        inputTokens: count(usage.input_tokens) + cacheRead + cacheWrite,
+        outputTokens: count(usage.output_tokens),
+        cachedInputTokens: cacheRead,
+        cacheWriteTokens: cacheWrite,
+        ...(typeof cost === "number" && Number.isFinite(cost) ? { costUsd: cost } : {}),
+      },
+    };
   }
 
   private sessionUpdateEvent(): AgentSessionStreamEvent {

@@ -4,6 +4,7 @@ import { AcpAdapter } from "../adapters/acp/adapter.js";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { rm } from "node:fs/promises";
 
 import { createAdapter as createGrokAcpAdapter } from "../adapters/grok-acp/index.js";
 import { createAdapter as createKimiAcpAdapter } from "../adapters/kimi-acp/index.js";
@@ -25,6 +26,7 @@ import {
   shutdownCodexAppServerLocalAgent,
   type CodexAppServerClient,
   type CodexAppServerSessionOptions,
+  type CodexAppServerTurnResult,
 } from "./transports/codex-app-server.js";
 import { buildLocalCodexLaunchArgs, codexAdapterOptions } from "./codex-launch-args.js";
 
@@ -102,7 +104,10 @@ export type LocalAgentUsage = {
   inputTokens?: number;
   outputTokens?: number;
   cachedInputTokens?: number;
+  cacheWriteTokens?: number;
   totalTokens?: number;
+  /** What the harness reported the turn cost, when it reports one (Claude Code does). */
+  costUsd?: number;
 };
 
 export type LocalAgentSessionResult = {
@@ -168,6 +173,8 @@ export type LocalAgentPermissionRequest = {
 
 export type LocalAgentClientTurnOptions = {
   input: string;
+  /** Images sent with the input, base64. Claude Code takes them; Codex and ACP harnesses refuse the turn. */
+  images?: Array<{ mimeType: string; data: string }>;
   systemPrompt?: string;
   model?: string;
   timeoutMs?: number;
@@ -493,14 +500,23 @@ function abortError(): Error {
   return new Error("Local agent turn aborted.");
 }
 
-function timeoutError(timeoutMs: number): Error {
-  return new Error(`Timed out waiting for local agent turn after ${timeoutMs}ms.`);
+/** How long a session may sit in error before the turn waiting on it fails. */
+const SESSION_ERROR_GRACE_MS = 1_500;
+
+function timeoutError(timeoutMs: number, unansweredPermission?: string): Error {
+  return new Error(
+    `Timed out waiting for local agent turn after ${timeoutMs}ms`
+    + (unansweredPermission
+      ? ` while a permission request went unanswered (${unansweredPermission}). Pass onPermission, or a permission mode that answers on its own.`
+      : "."),
+  );
 }
 
 export async function waitForTurnEnd(options: {
   registry: SessionRegistry;
   sessionId: string;
   text: string;
+  images?: LocalAgentClientTurnOptions["images"];
   timeoutMs: number;
   signal?: AbortSignal;
   onPermission?: LocalAgentClientTurnOptions["onPermission"];
@@ -519,11 +535,15 @@ export async function waitForTurnEnd(options: {
   try {
     const completed = new Promise<string | undefined>((resolve, reject) => {
       let settled = false;
+      let unansweredPermission: string | undefined;
+      let sessionErrorTimer: ReturnType<typeof setTimeout> | undefined;
+      let lastErrorMessage: string | undefined;
       const settle = (callback: () => void): void => {
         if (settled) {
           return;
         }
         settled = true;
+        if (sessionErrorTimer) clearTimeout(sessionErrorTimer);
         callback();
       };
 
@@ -532,7 +552,7 @@ export async function waitForTurnEnd(options: {
       // overwrite the specific error with the generic interrupted message.
       // The settled latch keeps whichever reason lands first.
       timeout = setTimeout(() => {
-        settle(() => reject(timeoutError(options.timeoutMs)));
+        settle(() => reject(timeoutError(options.timeoutMs, unansweredPermission)));
         registry.interrupt(sessionId);
       }, options.timeoutMs);
 
@@ -553,6 +573,25 @@ export async function waitForTurnEnd(options: {
           } catch {
             // Live observers must never disrupt the turn.
           }
+        }
+        if (event.event === "session:update" && event.session.id === sessionId) {
+          // An adapter error ends the turn now, not at the timeout. Some
+          // adapters report a transient error and then reconnect, so the turn
+          // fails only if the session is still in error after a short grace.
+          if (event.session.status === "error") {
+            const message = stringValue(event.session.providerMeta?.["lastError"]);
+            if (sessionErrorTimer) clearTimeout(sessionErrorTimer);
+            sessionErrorTimer = setTimeout(() => {
+              settle(() => reject(new Error(message ?? "Local agent session failed.")));
+            }, SESSION_ERROR_GRACE_MS);
+          } else if (sessionErrorTimer) {
+            clearTimeout(sessionErrorTimer);
+            sessionErrorTimer = undefined;
+          }
+          return;
+        }
+        if (event.event === "block:action:approval" && event.sessionId === sessionId && !options.onPermission) {
+          unansweredPermission = event.approval.description?.trim() || "a tool call";
         }
         if (event.event === "block:action:approval" && event.sessionId === sessionId && options.onPermission) {
           const request = {
@@ -578,6 +617,9 @@ export async function waitForTurnEnd(options: {
           return;
         }
 
+        if (event.event === "block:start" && event.sessionId === sessionId && event.block.type === "error") {
+          lastErrorMessage = stringValue(event.block.message) ?? lastErrorMessage;
+        }
         const terminal = terminalTurnEvent(event, sessionId);
         if (!terminal) {
           return;
@@ -594,6 +636,9 @@ export async function waitForTurnEnd(options: {
               );
               if (stopReason) {
                 message = `Local agent turn failed (${stopReason}).`;
+              } else if (lastErrorMessage) {
+                // The harness said why in an error block; that is the reason.
+                message = lastErrorMessage;
               }
             }
             reject(new Error(message));
@@ -605,7 +650,7 @@ export async function waitForTurnEnd(options: {
       });
     });
 
-    registry.send({ sessionId, text });
+    registry.send({ sessionId, text, ...(options.images?.length ? { images: options.images } : {}) });
     return await completed;
   } finally {
     if (timeout) {
@@ -675,8 +720,10 @@ function readUsageRecord(record: Record<string, unknown> | undefined): LocalAgen
       ?? numberValue(record.completion_tokens),
     cachedInputTokens: numberValue(record.cachedInputTokens)
       ?? numberValue(record.cached_input_tokens),
+    cacheWriteTokens: numberValue(record.cacheWriteTokens),
     totalTokens: numberValue(record.totalTokens)
       ?? numberValue(record.total_tokens),
+    costUsd: numberValue(record.costUsd),
   };
 
   return Object.values(usage).some((value) => typeof value === "number") ? usage : undefined;
@@ -726,6 +773,12 @@ function safeCodexSessionSegment(value: string): string {
   return value.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 120) || "codex";
 }
 
+/** Remove the runtime and log folders a local Codex session kept, after it is closed. */
+export async function removeLocalCodexSessionFiles(sessionId: string): Promise<void> {
+  const root = join(scoutStateHome(), "local", "codex", safeCodexSessionSegment(sessionId));
+  await rm(root, { recursive: true, force: true });
+}
+
 function codexLocalSessionPaths(sessionId: string): {
   runtimeDirectory: string;
   logsDirectory: string;
@@ -744,10 +797,12 @@ function buildCodexSessionOptions(options: {
   model?: string;
   reasoningEffort?: string;
   adapterOptions?: Record<string, unknown>;
+  env?: Record<string, string | undefined>;
 }): CodexAppServerSessionOptions {
   const paths = codexLocalSessionPaths(options.sessionId);
   const extra = codexAdapterOptions(options.adapterOptions);
   return {
+    ...(options.env ? { env: options.env } : {}),
     agentName: "Local Codex",
     sessionId: options.sessionId,
     cwd: options.cwd,
@@ -763,6 +818,7 @@ function buildCodexSessionOptions(options: {
     ],
     ...(extra.sandbox ? { sandbox: extra.sandbox } : {}),
     ...(extra.approvalPolicy ? { approvalPolicy: extra.approvalPolicy } : {}),
+    ...(extra.ephemeral ? { ephemeral: true } : {}),
     clientInfo: {
       name: "openscout-agent-sessions",
       title: "OpenScout Agent Sessions",
@@ -778,7 +834,7 @@ async function runCodexTurnWithAbort(
     timeoutMs?: number;
     signal?: AbortSignal;
   },
-): Promise<{ output: string; threadId: string }> {
+): Promise<CodexAppServerTurnResult> {
   if (options.signal?.aborted) {
     await client.interrupt().catch(() => undefined);
     throw abortError();
@@ -815,6 +871,7 @@ async function createCodexLocalAgentClient(
     model: options.model,
     reasoningEffort: options.reasoningEffort,
     adapterOptions: options.adapterOptions,
+    env: options.env,
   });
   let client = getOrCreateCodexAppServerClient(currentSessionOptions);
   let closed = false;
@@ -833,6 +890,9 @@ async function createCodexLocalAgentClient(
     }
 
     const turnOptions = normalizeTurnInput(rawInput);
+    if (turnOptions.images?.length) {
+      throw new Error("Local Codex turns do not take images.");
+    }
     const model = turnOptions.model ?? options.model;
     const nextSessionOptions = buildCodexSessionOptions({
       sessionId,
@@ -841,6 +901,7 @@ async function createCodexLocalAgentClient(
       model,
       reasoningEffort: options.reasoningEffort,
       adapterOptions: options.adapterOptions,
+      env: options.env,
     });
     currentSessionOptions = nextSessionOptions;
     client = getOrCreateCodexAppServerClient(nextSessionOptions);
@@ -870,6 +931,14 @@ async function createCodexLocalAgentClient(
         reused,
         warm,
       },
+      ...(result.usage ? {
+        usage: {
+          inputTokens: result.usage.inputTokens,
+          outputTokens: result.usage.outputTokens,
+          cachedInputTokens: result.usage.cachedInputTokens,
+          totalTokens: result.usage.totalTokens,
+        },
+      } : {}),
       metadata: {
         providerMeta: {
           threadId: result.threadId,
@@ -966,6 +1035,9 @@ export async function createLocalAgentClient(
 
   const runTurn = async (rawInput: string | LocalAgentClientTurnOptions): Promise<LocalAgentTurnResult> => {
     const turnOptions = normalizeTurnInput(rawInput);
+    if (turnOptions.images?.length && transport !== "claude_code") {
+      throw new Error(`${harness} turns do not take images; only Claude Code does.`);
+    }
     if (harness === "openclaw" && turnOptions.model) {
       throw new Error("OpenClaw ACP model is configured on the Gateway agent.");
     }
@@ -992,6 +1064,7 @@ export async function createLocalAgentClient(
       registry,
       sessionId: localSession.session.id,
       text,
+      ...(turnOptions.images?.length ? { images: turnOptions.images } : {}),
       timeoutMs: Math.max(1, turnOptions.timeoutMs ?? options.timeoutMs ?? DEFAULT_LOCAL_AGENT_TIMEOUT_MS),
       signal: turnOptions.signal ?? options.signal,
       onPermission: turnOptions.onPermission,
@@ -1075,3 +1148,15 @@ export async function completeLocalAgentTurn(
     await client.close();
   }
 }
+
+export {
+  run,
+  runCapabilities,
+  HarnessError,
+  type RunOptions,
+  type RunResult,
+  type RunTools,
+  type ToolLevel,
+  type HarnessErrorKind,
+  type RunCapabilities,
+} from "./run.js";

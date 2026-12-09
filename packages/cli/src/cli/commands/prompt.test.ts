@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import type { OneShotPromptInput, OneShotPromptResult } from "@openscout/runtime/harnesses";
+import type { PromptInput, PromptResult } from "@openscout/runtime/harnesses";
 
 import { createScoutCommandContext } from "../context.ts";
 import { harnessOrderFromQuotas, parsePromptArgs, runPromptCommand } from "./prompt.ts";
@@ -12,7 +12,7 @@ function capture(outputMode: "plain" | "json" = "plain") {
   return { context, out, err };
 }
 
-function answer(input: OneShotPromptInput, extra: Partial<OneShotPromptResult> = {}): OneShotPromptResult {
+function answer(input: PromptInput, extra: Partial<PromptResult> = {}): PromptResult {
   return { schema: "scout.prompt/v1", text: `answer to ${input.prompt}`, harness: input.harness ?? "claude", model: "sonnet",
     access: input.access ?? "none", durationMs: 1, usage: null, fallbacks: [], ...extra };
 }
@@ -55,7 +55,7 @@ describe("harnessOrderFromQuotas", () => {
 describe("runPromptCommand", () => {
   test("prints only the answer, with piped input after the prompt", async () => {
     const { context, out } = capture();
-    let seen: OneShotPromptInput | null = null;
+    let seen: PromptInput | null = null;
     await runPromptCommand(context, ["review", "this"], {
       readStdin: async () => "diff --git a b\n",
       harnessOrder: async () => ["codex", "claude"],
@@ -67,7 +67,7 @@ describe("runPromptCommand", () => {
 
   test("a pinned model skips the quota read and keeps read access", async () => {
     const { context } = capture();
-    let seen: OneShotPromptInput | null = null;
+    let seen: PromptInput | null = null;
     await runPromptCommand(context, ["hi", "-m", "astra", "--read"], {
       readStdin: async () => "",
       harnessOrder: async () => { throw new Error("should not read quotas"); },

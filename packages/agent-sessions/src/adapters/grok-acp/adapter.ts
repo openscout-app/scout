@@ -51,18 +51,16 @@ function resolveGrokEnvironment(configEnv: Record<string, string> | undefined): 
   env: Record<string, string> | undefined;
   hasXaiApiKey: boolean;
 } {
-  const xaiApiKey = firstNonEmptyString(
-    configEnv?.XAI_API_KEY,
-    configEnv?.SCOUT_XAI_API_KEY,
-    process.env.XAI_API_KEY,
-    process.env.SCOUT_XAI_API_KEY,
-  );
+  // A key the caller sets, even to empty, is final: blanking XAI_API_KEY keeps
+  // the call on the signed-in subscription instead of the host's key.
+  const callerDecides = configEnv !== undefined && ("XAI_API_KEY" in configEnv || "SCOUT_XAI_API_KEY" in configEnv);
+  const xaiApiKey = callerDecides
+    ? firstNonEmptyString(configEnv?.XAI_API_KEY, configEnv?.SCOUT_XAI_API_KEY)
+    : firstNonEmptyString(process.env.XAI_API_KEY, process.env.SCOUT_XAI_API_KEY);
 
   if (!xaiApiKey) {
     return { env: configEnv, hasXaiApiKey: false };
   }
-  registerSecretValue(xaiApiKey, "grok-acp:env");
-
   registerSecretValue(xaiApiKey, "grok-acp:env");
 
   return {

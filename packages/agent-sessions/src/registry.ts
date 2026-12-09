@@ -98,7 +98,13 @@ export class SessionRegistry {
     adapter.on("error", (error) => {
       const errorEvent: AgentSessionStreamEvent = {
         event: "session:update",
-        session: { ...adapter.session, status: "error" },
+        // The message rides on the update so a waiting turn can fail with it
+        // at once, rather than time out.
+        session: {
+          ...adapter.session,
+          status: "error",
+          providerMeta: { ...adapter.session.providerMeta, lastError: error.message },
+        },
       };
       this.stateTracker.trackEvent(sessionId, errorEvent);
       this.broadcast(sessionId, errorEvent);

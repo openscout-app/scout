@@ -8,16 +8,16 @@
  */
 
 import { createLocalAgentClient, type LocalAgentClient } from "@openscout/agent-sessions/local";
-import { ONE_SHOT_DEFAULT_MODELS, ONE_SHOT_HARNESSES, type OneShotHarness } from "@openscout/runtime/harnesses";
+import { PROMPT_DEFAULT_MODELS, PROMPT_HARNESSES, type PromptHarness } from "@openscout/runtime/harnesses";
 import { loadUserConfig, saveUserConfig } from "@openscout/runtime/user-config";
 
-export type GuideAgentChoice = { harness: OneShotHarness; model: string; effort?: string };
+export type GuideAgentChoice = { harness: PromptHarness; model: string; effort?: string };
 
 /** Models and effort levels Scout knows for each harness, as `/models` reads them. */
-export type GuideCatalog = Partial<Record<OneShotHarness, { models: string[]; efforts: string[] }>>;
+export type GuideCatalog = Partial<Record<PromptHarness, { models: string[]; efforts: string[] }>>;
 
-export function isGuideHarness(value: string | undefined): value is OneShotHarness {
-  return ONE_SHOT_HARNESSES.includes(value as OneShotHarness);
+export function isGuideHarness(value: string | undefined): value is PromptHarness {
+  return PROMPT_HARNESSES.includes(value as PromptHarness);
 }
 
 export function guideChoiceLabel(choice: GuideAgentChoice): string {
@@ -31,12 +31,12 @@ export function guideChoiceLabel(choice: GuideAgentChoice): string {
  */
 export function resolveGuideModel(
   name: string,
-  current: OneShotHarness,
+  current: PromptHarness,
   catalog: GuideCatalog,
-): { harness: OneShotHarness; model: string } | null {
+): { harness: PromptHarness; model: string } | null {
   const wanted = name.trim().toLowerCase();
   if (!wanted) return null;
-  const order = [current, ...ONE_SHOT_HARNESSES.filter(h => h !== current)];
+  const order = [current, ...PROMPT_HARNESSES.filter(h => h !== current)];
   for (const harness of order) {
     const model = catalog[harness]?.models.find(id => id.toLowerCase() === wanted);
     if (model) return { harness, model };
@@ -52,14 +52,14 @@ export function resolveGuideModel(
 export function initialGuideChoice(
   flags: Partial<GuideAgentChoice>,
   saved: { harness?: string; model?: string; effort?: string } | undefined,
-  order: OneShotHarness[],
+  order: PromptHarness[],
 ): GuideAgentChoice {
   const savedHarness = isGuideHarness(saved?.harness) ? saved.harness : undefined;
   const harness = flags.harness ?? savedHarness ?? order[0] ?? "claude";
   const sameAsSaved = harness === savedHarness;
   return {
     harness,
-    model: flags.model ?? (sameAsSaved ? saved?.model : undefined) ?? ONE_SHOT_DEFAULT_MODELS[harness],
+    model: flags.model ?? (sameAsSaved ? saved?.model : undefined) ?? PROMPT_DEFAULT_MODELS[harness],
     ...((flags.effort ?? (sameAsSaved ? saved?.effort : undefined)) ? { effort: flags.effort ?? saved?.effort } : {}),
   };
 }
