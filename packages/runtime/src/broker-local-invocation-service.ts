@@ -268,6 +268,7 @@ export type BrokerLocalInvocationServiceOptions = {
     flightId: string;
     decision: SandboxedInvocationDecision;
     target: LocalInvocationTargetIdentity;
+    actor?: ActorIdentity;
     agent?: AgentDefinition;
     previousEndpoint?: AgentEndpoint;
     signal: AbortSignal;
@@ -482,6 +483,19 @@ export class BrokerLocalInvocationService {
                 );
               }
             }
+            const requiresReadOnly =
+              invocation.execution?.permissionProfile === "observe"
+              || invocation.execution?.permissionProfile === "review"
+              || actor?.metadata?.permissionProfile === "observe"
+              || actor?.metadata?.permissionProfile === "review"
+              || previousEndpoint?.metadata?.permissionProfile === "observe"
+              || previousEndpoint?.metadata?.permissionProfile === "review";
+            if (requiresReadOnly) {
+              throw new SandboxPolicyError(
+                "sandbox_requirement_unmet",
+                "Read-only permission profiles (observe/review) are not yet enforced inside sandboxed CLI execution.",
+              );
+            }
             if (invocation.execution?.reasoningEffort) {
               throw new SandboxPolicyError(
                 "sandbox_requirement_unmet",
@@ -524,7 +538,7 @@ export class BrokerLocalInvocationService {
             if (!await admit()) {
               return;
             }
-            await this.executeInSandbox(invocation, initialFlightId, decision, target, agent, previousEndpoint);
+            await this.executeInSandbox(invocation, initialFlightId, decision, target, actor, agent, previousEndpoint);
             return;
           }
         }
@@ -600,6 +614,7 @@ export class BrokerLocalInvocationService {
     flightId: string,
     decision: SandboxedInvocationDecision,
     target: LocalInvocationTargetIdentity,
+    actor?: ActorIdentity,
     agent?: AgentDefinition,
     previousEndpoint?: AgentEndpoint,
   ): Promise<void> {
@@ -642,6 +657,7 @@ export class BrokerLocalInvocationService {
         flightId,
         decision,
         target,
+        actor,
         agent,
         previousEndpoint,
         signal: controller.signal,

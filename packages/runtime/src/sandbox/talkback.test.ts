@@ -142,6 +142,8 @@ describe("SandboxTalkbackForwarder", () => {
     expect((await unbound.dispatch({ method: "GET", path: "/v1/invocations/inv-any", headers: uHeaders })).status).toBe(403);
     expect((await unbound.dispatch({ method: "GET", path: "/v1/conversations/conv-any/messages", headers: uHeaders })).status).toBe(403);
     expect((await unbound.dispatch({ method: "POST", path: "/v1/messages", headers: uHeaders, body: JSON.stringify({ body: "hi" }) })).status).toBe(403);
+    expect((await unbound.dispatch({ method: "POST", path: "/v1/messages", headers: uHeaders, body: "   " })).status).toBe(403);
+    expect((await bound.dispatch({ method: "POST", path: "/v1/messages", headers, body: "   " })).status).toBe(400);
 
     // Concurrent start() serializes to a single listening URL and stop() closes cleanly.
     const [s1, s2] = await Promise.all([bound.start(), bound.start()]);

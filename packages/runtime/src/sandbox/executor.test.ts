@@ -425,4 +425,97 @@ describe("executeSandboxedTurn", () => {
       store.close();
     }
   });
+
+  test("abort during copyOut cancels transfer and skips admission; overlapping reclaimer fences slow owner before destroy", async () => {
+    const repoDir = await makeTempDir("scout-sbx-overlap-repo-");
+    await git(repoDir, ["init", "-b", "main"]);
+    await git(repoDir, ["config", "user.name", "Operator"]);
+    await git(repoDir, ["config", "user.email", "op@openscout.local"]);
+    await writeFile(join(repoDir, "README.md"), "# Host repo\n");
+    await git(repoDir, ["add", "README.md"]);
+    await git(repoDir, ["commit", "-m", "Initial"]);
+
+    // Case 1: abort fires during copyOut -> signal propagates, copyOut fails, volume preserved, no branch published.
+    const abortCtrl = new AbortController();
+    let copyOutSawSignal = false;
+    const providerCopyAbort = new LocalDirFakeSandboxProvider();
+    const origCopyOut = providerCopyAbort.copyOut.bind(providerCopyAbort);
+    providerCopyAbort.copyOut = async (handle, input) => {
+      copyOutSawSignal = Boolean(input.signal);
+      abortCtrl.abort(new Error("cancelled during copyOut"));
+      if (input.signal?.aborted) {
+        return { ok: false, bytes: 0, path: input.toHostPath, error: "copyOut aborted" };
+      }
+      return origCopyOut(handle, input);
+    };
+    const store1 = new SandboxLeaseStore(":memory:");
+    try {
+      const res = await executeSandboxedTurn({
+        ownerNodeId: "node-1",
+        provider: providerCopyAbort,
+        profile: "linux-clean",
+        config: { provider: "oci", image: "fake:latest", network: "none" },
+        projectRoot: repoDir,
+        agentId: "reviewer",
+        invocationId: "inv-copy-abort",
+        flightId: "flt-copy-abort",
+        prompt: "Edit then abort during copyOut",
+        store: store1,
+        signal: abortCtrl.signal,
+        buildCommand: () => ({ command: ["sh", "-c", 'echo "x" > a.txt'] }),
+      });
+      expect(copyOutSawSignal).toBe(true);
+      expect(res.ok).toBe(false);
+      expect(res.receipt.workspace.resultCommit).toBeUndefined();
+      expect(providerCopyAbort.destroyed).toEqual([]);
+      expect(store1.get(res.receipt.leaseId)?.state).toBe("orphaned_with_changes");
+    } finally {
+      store1.close();
+    }
+
+    // Case 2: slow cleanup owner loses ownership during stop() to a second reclaimer that preserves dirty work ->
+    // pre-destroy ownership fence prevents the slow owner from calling destroy() and returns ok: false!
+    const store2 = new SandboxLeaseStore(":memory:");
+    const providerSlowStop = new LocalDirFakeSandboxProvider();
+    providerSlowStop.stop = async (handle) => {
+      providerSlowStop.stopped.push(handle.resourceId);
+      // Simulate clock advancing past stale grace window and another owner taking over & preserving the resource.
+      const live = store2.get(handle.leaseId)!;
+      const takeover = store2.claimForReclaim({
+        leaseId: handle.leaseId,
+        expectedGeneration: live.generation,
+        provider: "oci",
+        resourceId: handle.resourceId,
+        now: live.lastHeartbeatAt + 120_000,
+      });
+      expect(takeover).not.toBeNull();
+      store2.transition(handle.leaseId, takeover!.generation, {
+        state: "orphaned_with_changes",
+        bumpGeneration: true,
+        error: "Preserved by second owner",
+      });
+    };
+    try {
+      const res2 = await executeSandboxedTurn({
+        ownerNodeId: "node-1",
+        provider: providerSlowStop,
+        profile: "linux-clean",
+        config: { provider: "oci", image: "fake:latest", network: "none" },
+        projectRoot: repoDir,
+        agentId: "reviewer",
+        invocationId: "inv-slow-stop",
+        flightId: "flt-slow-stop",
+        prompt: "No-op with slow stop",
+        store: store2,
+        buildCommand: () => ({ command: ["bun", "-e", "console.log('done')"] }),
+      });
+      expect(res2.ok).toBe(false);
+      expect(res2.receipt.outcome).toBe("failed");
+      expect(res2.error).toContain("Lost ownership");
+      expect(providerSlowStop.destroyed).toEqual([]);
+      expect(store2.get(res2.receipt.leaseId)?.state).toBe("orphaned_with_changes");
+    } finally {
+      store2.close();
+    }
+  });
 });

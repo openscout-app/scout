@@ -1172,6 +1172,9 @@ export class BrokerDeliveryAcceptanceService {
     let authorizedSandboxProjectRoot: string | undefined;
     let resolved: Awaited<ReturnType<BrokerDeliveryAcceptanceServiceOptions["resolveBrokerDeliveryTargetWithImplicitProjectAgent"]>>;
     if (isFreshSandboxProjectAsk) {
+      if (!this.options.upsertSessionInputActor) {
+        throw new Error("sandbox_project_target_unsupported: broker cannot persist a fresh sandbox project target.");
+      }
       const canonicalRoot = existsSync(projectPath!) ? realpathSync(projectPath!) : "";
       if (!canonicalRoot || !statSync(canonicalRoot).isDirectory()) {
         throw new Error(`Sandbox project directory does not exist: ${projectPath}`);
@@ -1180,6 +1183,23 @@ export class BrokerDeliveryAcceptanceService {
       const rootHash = createHash("sha256").update(canonicalRoot).digest("hex").slice(0, 12);
       const sandboxActorId = `sbx.project.${rootHash}`;
       const projectLabel = basename(canonicalRoot) || "sandbox";
+      const durableSandboxPolicy =
+        execution?.sandbox ?? { require: { boundary: ["container", "vm", "remote_vm"] as const } };
+      // Persist a durable, local, sandbox-only actor before accepting the invocation so
+      // BrokerInvocationDispatchService resolves the target cleanly even across restarts.
+      await this.options.upsertSessionInputActor({
+        id: sandboxActorId,
+        kind: "agent",
+        displayName: `${projectLabel} (sandbox)`,
+        labels: ["sandbox"],
+        metadata: {
+          source: "broker-sandbox-project",
+          sandboxTarget: true,
+          projectRoot: canonicalRoot,
+          nodeId: this.options.nodeId,
+          sandbox: durableSandboxPolicy,
+        },
+      });
       const syntheticAgent: AgentDefinition = {
         id: sandboxActorId,
         kind: "agent",
@@ -1194,6 +1214,7 @@ export class BrokerDeliveryAcceptanceService {
         metadata: {
           sandboxTarget: true,
           projectRoot: canonicalRoot,
+          sandbox: durableSandboxPolicy,
         },
       };
       resolved = {

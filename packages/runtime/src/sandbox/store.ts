@@ -524,6 +524,28 @@ export class SandboxLeaseStore {
     });
   }
 
+  /**
+   * Renew an active `reclaiming` claim's timestamp so a slow, still-live cleanup
+   * owner is not mistaken for a crashed daemon by a concurrent reclaimer.
+   */
+  renewReclaimClaim(leaseId: string, expectedGeneration: number, now = Date.now()): boolean {
+    return this.withImmediateTransaction(() => {
+      const result = this.db.query(`
+        UPDATE sandbox_leases SET
+          last_heartbeat_at = $now,
+          revision = revision + 1
+        WHERE lease_id = $leaseId
+          AND generation = $expectedGeneration
+          AND state = 'reclaiming'
+      `).run({
+        $leaseId: leaseId,
+        $expectedGeneration: expectedGeneration,
+        $now: now,
+      });
+      return ((result as { changes?: number } | null)?.changes ?? 0) > 0;
+    });
+  }
+
   close(): void {
     if (this.ownsDb) {
       this.db.close();

@@ -283,11 +283,11 @@ export async function executeSandboxedTurn(
     if (input.store && leaseCreated) {
       if (!ownedByExecutor) {
         // Reclaim already took ownership of this lease; do not touch provider resources.
+        teardownError = `Lost ownership of sandbox lease ${leaseId} before teardown.`;
         return;
       }
 
-      // Claim `reclaiming` BEFORE stopping/destroying so a concurrent reclaimer cannot race us
-      // (and a crash here is recoverable after the stale grace window).
+      // Claim `reclaiming` BEFORE stopping/destroying so a concurrent reclaimer cannot race us.
       const claimedCleanup = claimLeaseTransition({
         state: "reclaiming",
         bumpGeneration: true,
@@ -295,8 +295,19 @@ export async function executeSandboxedTurn(
         workspace: finalWorkspace,
       });
       if (!claimedCleanup) {
+        teardownError = `Lost ownership of sandbox lease ${leaseId} before teardown.`;
         return;
       }
+
+      // Renew our reclaiming claim while provider.stop() runs so a slow live owner
+      // is never mistaken for a crashed daemon by a concurrent reclaimer.
+      const renewTimer = setInterval(() => {
+        if (!ownedByExecutor) return;
+        const okRenew = input.store?.renewReclaimClaim(leaseId, generation, now());
+        if (okRenew === false) {
+          ownedByExecutor = false;
+        }
+      }, 10_000);
 
       if (preserveVolume) {
         try {
@@ -311,18 +322,50 @@ export async function executeSandboxedTurn(
             error: teardownError,
           });
           return;
+        } finally {
+          clearInterval(renewTimer);
         }
-        claimLeaseTransition({
+        if (!claimLeaseTransition({
           state: "orphaned_with_changes",
           bumpGeneration: true,
           workspace: finalWorkspace,
           error: finalCaptureError ?? "Sandbox stopped and preserved for operator review.",
-        });
+        })) {
+          teardownError = `Lost ownership of sandbox lease ${leaseId} after preserve-stop.`;
+        }
         return;
       }
 
       try {
         await input.provider.stop(handle, reason);
+      } catch (stopErr) {
+        const msg = stopErr instanceof Error ? stopErr.message : String(stopErr);
+        teardownError = `Sandbox teardown stop failed (retryable): ${msg}`;
+        claimLeaseTransition({
+          state: "failed",
+          bumpGeneration: true,
+          workspace: finalWorkspace,
+          error: teardownError,
+        });
+        return;
+      } finally {
+        clearInterval(renewTimer);
+      }
+
+      // Re-verify exclusive ownership in SQLite IMMEDIATELY BEFORE provider.destroy()
+      // so a delayed owner can never destroy a resource claimed by a newer owner.
+      const fencedBeforeDestroy = claimLeaseTransition({
+        state: "reclaiming",
+        bumpGeneration: true,
+        lastHeartbeatAt: now(),
+        workspace: finalWorkspace,
+      });
+      if (!fencedBeforeDestroy) {
+        teardownError = `Lost ownership of sandbox lease ${leaseId} before destroy; skipping destruction.`;
+        return;
+      }
+
+      try {
         await input.provider.destroy(handle, { keepVolumes: Boolean(input.config.profileVolume) });
       } catch (cleanupErr) {
         const msg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
@@ -339,7 +382,7 @@ export async function executeSandboxedTurn(
       const terminalState = finalExitCode === 0 && !finalCaptureError && !turnAbort.signal.aborted
         ? "released"
         : "failed";
-      claimLeaseTransition({
+      if (!claimLeaseTransition({
         state: terminalState,
         bumpGeneration: true,
         workspace: finalWorkspace,
@@ -350,7 +393,9 @@ export async function executeSandboxedTurn(
             : finalExitCode !== 0
               ? `Sandboxed command exited with code ${finalExitCode}.`
               : null),
-      });
+      })) {
+        teardownError = `Lost ownership of sandbox lease ${leaseId} finalizing teardown.`;
+      }
       return;
     }
 
@@ -627,6 +672,7 @@ export async function executeSandboxedTurn(
           from: bundleRemotePath,
           toHostPath: localBundlePath,
           maxBytes: SANDBOX_DEFAULTS.maxBundleBytes,
+          signal: turnAbort.signal,
         });
         if (!copyReceipt.ok) {
           throw new Error(copyReceipt.error ?? "Failed to copy bundle out of sandbox.");

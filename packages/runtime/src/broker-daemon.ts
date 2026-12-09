@@ -2843,9 +2843,9 @@ const localInvocationService = new BrokerLocalInvocationService({
   invokeA2AHttpEndpoint,
   invokeLocalAgentEndpoint,
   sandboxManager,
-  invokeSandboxedInvocation: async ({ invocation, flightId, decision, agent, previousEndpoint, signal, timeoutMs }) => {
+  invokeSandboxedInvocation: async ({ invocation, flightId, decision, actor, agent, previousEndpoint, signal, timeoutMs }) => {
     // Resolve the authorized target workspace strictly from destination-broker records:
-    // broker-stamped project ask metadata or the resolved target agent/endpoint root.
+    // durable target actor/agent/endpoint root or broker-stamped fresh project root.
     // Never trust raw caller invocation.context or fall back to daemon process.cwd().
     const brokerAuthorizedRoot =
       typeof invocation.metadata?.brokerAuthorizedProjectRoot === "string"
@@ -2863,7 +2863,11 @@ const localInvocationService = new BrokerLocalInvocationService({
         ? agent.metadata.projectRoot.trim()
         : typeof agent?.metadata?.cwd === "string" && agent.metadata.cwd.trim()
           ? agent.metadata.cwd.trim()
-          : undefined;
+          : typeof actor?.metadata?.projectRoot === "string" && actor.metadata.projectRoot.trim()
+            ? actor.metadata.projectRoot.trim()
+            : typeof actor?.metadata?.cwd === "string" && actor.metadata.cwd.trim()
+              ? actor.metadata.cwd.trim()
+              : undefined;
     // Named agent/endpoint roots take precedence over brokerAuthorizedProjectRoot;
     // fresh sandbox project targets carry brokerAuthorizedProjectRoot with no named endpoint.
     const recordedTargetRoot = targetAgentRoot ?? targetEndpointRoot;

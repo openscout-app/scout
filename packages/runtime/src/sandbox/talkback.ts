@@ -402,6 +402,15 @@ export class SandboxTalkbackForwarder {
         };
       }
     }
+    if (routePolicy.requiresBoundConversationInBody && !this.options.conversationId) {
+      return {
+        ok: false,
+        response: jsonResponse(403, {
+          error: "sandbox_talkback_cross_conversation_denied",
+          detail: "Message posting requires a bound conversation on this sandbox lease.",
+        }),
+      };
+    }
 
     if (!this.scope.includes(routePolicy.action)) {
       return {
@@ -428,7 +437,18 @@ export class SandboxTalkbackForwarder {
     body: string,
   ): { ok: true } | { ok: false; response: { status: number; body: string; contentType: string } } {
     if (policy.action !== "message") return { ok: true };
-    if (!body.trim()) return { ok: true };
+    if (!body.trim()) {
+      if (policy.requiresBoundConversationInBody) {
+        return {
+          ok: false,
+          response: jsonResponse(400, {
+            error: "sandbox_talkback_invalid_json",
+            detail: "POST /v1/messages requires a non-empty JSON object body.",
+          }),
+        };
+      }
+      return { ok: true };
+    }
 
     let parsed: unknown;
     try {

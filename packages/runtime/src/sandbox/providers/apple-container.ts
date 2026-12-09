@@ -284,8 +284,11 @@ export class AppleContainerSandboxProvider implements SandboxProvider {
 
   async copyOut(
     handle: SandboxHandle,
-    input: { from: string; toHostPath: string; maxBytes: number },
+    input: { from: string; toHostPath: string; maxBytes: number; signal?: AbortSignal },
   ): Promise<SandboxCopyReceipt> {
+    if (input.signal?.aborted) {
+      return { ok: false, bytes: 0, path: input.toHostPath, error: "copyOut aborted" };
+    }
     const proc = await this.exec(handle, {
       command: [
         "sh",
@@ -296,7 +299,7 @@ export class AppleContainerSandboxProvider implements SandboxProvider {
       ],
       stdin: "ignore",
     });
-    return streamCopyOutProcess(proc, input.toHostPath, input.maxBytes);
+    return streamCopyOutProcess(proc, input.toHostPath, input.maxBytes, 60_000, input.signal);
   }
 
   async stop(handle: SandboxHandle, _reason: string): Promise<void> {

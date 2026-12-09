@@ -691,6 +691,19 @@ export async function admitSandboxBundle(input: {
       );
     });
 
+    // Post-publication commit-point check: if abort or ownership loss raced while
+    // `git update-ref` was executing, compare-and-delete ONLY our exact commit OID.
+    try {
+      checkNotAborted();
+    } catch (raceError) {
+      await execSystemFile(
+        "git",
+        [...SAFE_GIT_CONFIG_ARGS, "update-ref", "-d", finalRef, resultCommit],
+        { cwd: projectRoot, timeoutMs: 10_000 },
+      ).catch(() => undefined);
+      throw raceError;
+    }
+
     await cleanupStagingRef();
 
     return {

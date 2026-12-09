@@ -551,10 +551,15 @@ export class SandboxManager {
           }
 
           const handle = await buildHandle(provider, resource, claimedLease, context);
+          // Renew reclaiming claim while quiescing/inspecting so a slow live reclaimer is never mistaken as crashed.
+          const reclaimRenewTimer = setInterval(() => {
+            this.store?.renewReclaimClaim(claimedLease.leaseId, claimedLease.generation, this.now());
+          }, 10_000);
           // Quiesce the resource before inspecting cleanliness; a failed stop must NEVER proceed to destroy.
           try {
             await provider.stop(handle, "reclaim_quiesce");
           } catch (error) {
+            clearInterval(reclaimRenewTimer);
             const detail = error instanceof Error ? error.message : String(error);
             candidates.push({
               action: "cleanup_failed",
@@ -563,17 +568,21 @@ export class SandboxManager {
               resourceId: resource.resourceId,
               reason: `${reason}; quiesce stop failed, skipping destruction: ${detail}`,
             });
-            this.store.transition(claimedLease.leaseId, claimedLease.generation, {
-              state: "failed",
-              bumpGeneration: true,
-              error: `Reclaim stop/quiesce failed (retryable): ${detail}`,
-            });
+            try {
+              this.store.transition(claimedLease.leaseId, claimedLease.generation, {
+                state: "failed",
+                bumpGeneration: true,
+                error: `Reclaim stop/quiesce failed (retryable): ${detail}`,
+              });
+            } catch {
+              // Claim was superseded concurrently; abort safely.
+            }
             continue;
           }
 
-          const cleanliness = await this.inspectDirty(provider, resource, claimedLease).catch(
-            () => "unknown" as const,
-          );
+          const cleanliness = await this.inspectDirty(provider, resource, claimedLease)
+            .catch(() => "unknown" as const)
+            .finally(() => clearInterval(reclaimRenewTimer));
 
           if (cleanliness === "dirty" || cleanliness === "unknown") {
             const isDirty = cleanliness === "dirty";
@@ -586,14 +595,31 @@ export class SandboxManager {
                 ? `${reason}; uncaptured commits detected, keeping volume`
                 : `${reason}; workspace cleanliness unknown, preserving resource`,
             });
-            this.store.transition(claimedLease.leaseId, claimedLease.generation, {
-              state: "orphaned_with_changes",
+            try {
+              this.store.transition(claimedLease.leaseId, claimedLease.generation, {
+                state: "orphaned_with_changes",
+                bumpGeneration: true,
+                error: isDirty
+                  ? "Orphaned sandbox has uncaptured commits; volume preserved for operator review."
+                  : "Orphaned sandbox cleanliness could not be verified; resource preserved.",
+              });
+              applied += 1;
+            } catch {
+              // Claim was superseded concurrently.
+            }
+            continue;
+          }
+
+          // Re-fence exclusive ownership immediately before provider.destroy() so a delayed
+          // reclaimer can never destroy a resource taken over by a newer generation.
+          let fencedForDestroy: SandboxLease;
+          try {
+            fencedForDestroy = this.store.transition(claimedLease.leaseId, claimedLease.generation, {
+              state: "reclaiming",
               bumpGeneration: true,
-              error: isDirty
-                ? "Orphaned sandbox has uncaptured commits; volume preserved for operator review."
-                : "Orphaned sandbox cleanliness could not be verified; resource preserved.",
+              lastHeartbeatAt: this.now(),
             });
-            applied += 1;
+          } catch {
             continue;
           }
 
@@ -606,7 +632,7 @@ export class SandboxManager {
               resourceId: resource.resourceId,
               reason: `${reason}; verified clean workspace`,
             });
-            this.store.transition(claimedLease.leaseId, claimedLease.generation, {
+            this.store.transition(fencedForDestroy.leaseId, fencedForDestroy.generation, {
               state: "released",
               bumpGeneration: true,
               error: null,
@@ -621,11 +647,15 @@ export class SandboxManager {
               resourceId: resource.resourceId,
               reason: `${reason}; destroy failed: ${detail}`,
             });
-            this.store.transition(claimedLease.leaseId, claimedLease.generation, {
-              state: "failed",
-              bumpGeneration: true,
-              error: `Reclaim destroy failed (retryable): ${detail}`,
-            });
+            try {
+              this.store.transition(fencedForDestroy.leaseId, fencedForDestroy.generation, {
+                state: "failed",
+                bumpGeneration: true,
+                error: `Reclaim destroy failed (retryable): ${detail}`,
+              });
+            } catch {
+              // Claim was superseded concurrently.
+            }
           }
         }
       }

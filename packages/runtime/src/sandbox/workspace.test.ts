@@ -235,4 +235,52 @@ describe("sandbox copy_in + bundle_out workspace handoff", () => {
     expect(safeContent.toString("utf8")).toBe("{\"ok\":true}\n");
     await expect(readSafeHarnessHomeFile(homeDir, "escape.jsonl")).rejects.toThrow(SandboxWorkspaceError);
   });
+
+  test("rolls back published host branch ref if ownership is lost right after update-ref commit point", async () => {
+    const { repoDir, baseCommit } = await createHostRepo();
+    const seed = await prepareSandboxRepoSeed({
+      projectRoot: repoDir,
+      sandboxBranch: "scout/reviewer",
+    });
+    try {
+      await git(seed.stagingDir, ["config", "user.name", "Sandbox Agent"]);
+      await git(seed.stagingDir, ["config", "user.email", "agent@openscout.local"]);
+      await writeFile(join(seed.stagingDir, "race.txt"), "raced commit\n");
+      await git(seed.stagingDir, ["add", "race.txt"]);
+      await git(seed.stagingDir, ["commit", "-m", "Race commit"]);
+
+      const bundleOut = join(await makeTempDir("scout-sbx-race-"), "result.bundle");
+      await createSandboxBundle({
+        sandboxRepoDir: seed.stagingDir,
+        baseCommit,
+        branch: "scout/reviewer",
+        outputBundlePath: bundleOut,
+      });
+
+      // Allow pre-checks (1=start, 2=pre-fetch, 3=pre-update-ref), then fail on post-update-ref check (4).
+      let checks = 0;
+      await expect(
+        admitSandboxBundle({
+          projectRoot: repoDir,
+          bundlePath: bundleOut,
+          leaseId: "lease-race",
+          agentId: "reviewer",
+          baseCommit,
+          expectedSourceBranch: "scout/reviewer",
+          assertStillOwned: () => {
+            checks += 1;
+            if (checks >= 4) {
+              throw new Error("concurrent cancellation raced update-ref");
+            }
+          },
+        }),
+      ).rejects.toThrow("concurrent cancellation raced update-ref");
+
+      // Exact published branch ref must have been rolled back!
+      const branches = await git(repoDir, ["branch", "--list", "scout/reviewer-sbx-lease-race"]);
+      expect(branches).toBe("");
+    } finally {
+      await seed.cleanup();
+    }
+  });
 });
