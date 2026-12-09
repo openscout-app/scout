@@ -34,6 +34,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "browser", summary: "Drive and introspect real browsers via Scout Computer" },
   { name: "computer", summary: "Inspect and drive native macOS windows and apps via Scout Computer" },
   { name: "sandbox", summary: "Inspect sandbox providers, leases, capabilities, and orphan reclamation" },
+  { name: "wag", summary: "Inspect, mint, rotate, and verify Workload Authorization Grant (WAG) keys and assertions" },
   { name: "wm", summary: "Place, tile, map and undo windows on this host" },
   { name: "runtimes", summary: "Show harness catalog and readiness" },
   { name: "prompt", summary: "Ask Claude or Codex one question and print the answer (also scout -p)" },

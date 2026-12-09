@@ -191,3 +191,4 @@ export * from "./eve-role-store.js";
 export * from "./role-materializer.js";
 export * from "./broker-role-stage-routes.js";
 export * from "./workload-grant.js";
+export * from "./workload-grant-client.js";
