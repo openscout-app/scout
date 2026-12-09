@@ -31,8 +31,19 @@ export interface SharedPluginManifest {
   repository: string;
   keywords: string[];
   hostedChatUrl: string;
-  profiles: { ui: string; cli: string };
+  /** `codex` is the CLI profile plus `board`: Codex renders the board MCP App inline. */
+  profiles: { ui: string; cli: string; codex: string };
   suggestedPrompts: string[];
+  /** The `interface` block of Codex's `.codex-plugin/plugin.json`: `/board` and its suggested prompts. */
+  codex: {
+    displayName: string;
+    shortDescription: string;
+    longDescription: string;
+    category: string;
+    capabilities: string[];
+    brandColor: string;
+    defaultPrompt: string[];
+  };
 }
 
 export interface PluginTargetDescriptor {
@@ -73,6 +84,9 @@ function copyTree(src: string, dest: string): void {
   mkdirSync(dirname(dest), { recursive: true });
   cpSync(src, dest, { recursive: true, force: true });
 }
+
+/** Skills that need a tool group only some targets serve: `board` needs the board profile. */
+export const BOARD_PLUGIN_SKILL: BundledPluginSkill = { id: "board", relativeSourceDir: "plugins/shared/skills/board" };
 
 export function copyBundledSkills(repoRoot: string, destSkillsDir: string): string[] {
   const copied: string[] = [];
@@ -345,7 +359,9 @@ export function generateAllPlugins(repoRoot: string): {
     mcpInstallHost: "cursor",
   });
 
-  // 6. Codex (`plugins/codex`) — CLI profile without app-only UI tool overhead
+  // 6. Codex (`plugins/codex`) — CLI profile plus the board MCP App, which Codex renders inline.
+  // `.codex-plugin/plugin.json` gives Codex the skills (so `/board` autocompletes) and the
+  // suggested prompts; `.agents/plugins/marketplace.json` at the repository root lists it.
   const codexDir = join(repoRoot, "plugins", "codex");
   const codexToml = `# Generated from plugins/shared/ via \`bun run build:plugins\`
 [mcp_servers.scout-chat-hosted]
@@ -356,23 +372,64 @@ command = "scout"
 args = ["mcp"]
 
 [mcp_servers.scout-local.env]
-OPENSCOUT_MCP_PROFILE = "${manifest.profiles.cli}"
+OPENSCOUT_MCP_PROFILE = "${manifest.profiles.codex}"
 `;
   writeText(join(codexDir, "config.toml"), codexToml);
+  writeJson(join(codexDir, ".codex-plugin", "plugin.json"), {
+    name: "openscout",
+    version: manifest.version,
+    description: manifest.description,
+    author: { name: manifest.author.name, url: manifest.author.url },
+    homepage: manifest.homepage,
+    repository: manifest.repository,
+    license: manifest.license,
+    keywords: manifest.keywords,
+    skills: "./skills/",
+    mcpServers: "./.mcp.json",
+    interface: {
+      ...manifest.codex,
+      developerName: manifest.author.name,
+      websiteURL: manifest.homepage,
+      composerIcon: "./assets/logo.svg",
+      logo: "./assets/logo.svg",
+      screenshots: [],
+    },
+  });
+  writeJson(join(codexDir, ".mcp.json"), buildMcpServers(manifest, manifest.profiles.codex));
   writeText(join(codexDir, "AGENTS.md"), coreRules);
   copyBundledSkills(repoRoot, join(codexDir, "skills"));
+  copyTree(join(repoRoot, BOARD_PLUGIN_SKILL.relativeSourceDir), join(codexDir, "skills", BOARD_PLUGIN_SKILL.id));
+  copyTree(logoSrc, join(codexDir, "assets", "logo.svg"));
+  writeJson(join(repoRoot, ".agents", "plugins", "marketplace.json"), {
+    name: "openscout",
+    interface: { displayName: manifest.displayName },
+    plugins: [
+      {
+        name: "openscout",
+        source: { source: "local", path: "./plugins/codex" },
+        policy: { installation: "AVAILABLE", authentication: "ON_INSTALL" },
+        category: manifest.codex.category,
+      },
+    ],
+  });
   writeText(
     join(codexDir, "README.md"),
-    buildReadme("Codex", "scout mcp install --host codex", manifest, manifest.profiles.cli),
+    buildReadme(
+      "Codex",
+      "scout mcp install --host codex --profile " + manifest.profiles.codex + " --force",
+      manifest,
+      manifest.profiles.codex,
+      "As a Codex plugin, with `/board` and suggested prompts:\n\n```bash\ncodex plugin marketplace add <path to this repository>\ncodex plugin add openscout@openscout\n```",
+    ),
   );
   descriptors.push({
     id: "codex",
     displayName: "Codex",
     path: "plugins/codex",
     profileKind: "cli",
-    profile: manifest.profiles.cli,
-    mcpApps: "tools-only",
-    configFormat: "config.toml + AGENTS.md + skills/",
+    profile: manifest.profiles.codex,
+    mcpApps: "native",
+    configFormat: ".codex-plugin/plugin.json + .mcp.json + config.toml + AGENTS.md + skills/",
     defaultUserConfig: "~/.codex/config.toml",
     installCommand: "scout mcp install --host codex",
     mcpInstallHost: "codex",

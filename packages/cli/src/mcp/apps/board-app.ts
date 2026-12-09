@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { APP_RESOURCE, buildTools } from "@openscout/board-app/tools";
+import { conventionsHint } from "@openscout/board-app/conventions";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
@@ -15,6 +16,22 @@ async function readBoardHtml(): Promise<string> {
     }
   }
   throw new Error("Board MCP App HTML is missing. In a source checkout, run bun run --cwd packages/board-app build.");
+}
+
+/**
+ * The board's line in the Scout MCP instructions: the channel conventions an
+ * agent should follow, and the demo board for a first look. Mirrors the mode
+ * choice in board-app's resolveMode without loading the Board SDK.
+ */
+export function boardInstructions(env: NodeJS.ProcessEnv): string {
+  const mode = String(env.VB_MODE || "").toLowerCase()
+    || (env.VB_MEMORY === "1" ? "memory" : env.BOARD_URL ? "url" : env.VERCEL_TEAM || env.VERCEL_TOKEN ? "team" : "serve");
+  const hint = conventionsHint(mode, env);
+  return [
+    "- Board: `show_board_inline` shows the board in the chat, `view_board` in the side pane, `vb_task_*` work its tasks.",
+    hint,
+    env.VB_DEMO_BOARD === "off" ? "" : "With no board running, or when asked for the demo, pass board: \"demo\" for an in-memory sample board.",
+  ].filter(Boolean).join(" ");
 }
 
 export function registerBoardApp(

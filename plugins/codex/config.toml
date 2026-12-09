@@ -7,4 +7,4 @@ command = "scout"
 args = ["mcp"]
 
 [mcp_servers.scout-local.env]
-OPENSCOUT_MCP_PROFILE = "default,chat,routing,operator"
+OPENSCOUT_MCP_PROFILE = "default,chat,routing,operator,board"

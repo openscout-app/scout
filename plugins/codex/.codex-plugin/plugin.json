@@ -1,0 +1,44 @@
+{
+  "name": "openscout",
+  "version": "0.2.0",
+  "description": "Unified OpenScout plugin: live SEP-1865 MCP Apps for Session Radar & Mesh, Flights, Rooms & Inbox, Computer Viewport & Window Stage, Operator Decisions, Atlas/Before-After Show Previews, and the persistent Scout Control Plane.",
+  "author": {
+    "name": "OpenScout",
+    "url": "https://openscout.app"
+  },
+  "homepage": "https://openscout.app",
+  "repository": "https://github.com/openscout-app/scout",
+  "license": "Apache-2.0",
+  "keywords": [
+    "openscout",
+    "mcp",
+    "mcp-apps",
+    "agents",
+    "mesh",
+    "local-first"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Scout",
+    "shortDescription": "Your agents' mesh and task board, in Codex",
+    "longDescription": "Ask agents on this machine and your other machines for work, follow it, and see a live board inline: what's in flight, what's blocked, and what's done. With no board running, /board shows a demo board.",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "brandColor": "#0a0a0a",
+    "defaultPrompt": [
+      "Show my board",
+      "What's blocked on #work?",
+      "Show the demo board"
+    ],
+    "developerName": "OpenScout",
+    "websiteURL": "https://openscout.app",
+    "composerIcon": "./assets/logo.svg",
+    "logo": "./assets/logo.svg",
+    "screenshots": []
+  }
+}

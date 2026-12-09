@@ -1,5 +1,5 @@
 import { registerOperatorHubTools } from "./operator-hub.ts";
-import { registerBoardApp } from "./apps/board-app.ts";
+import { boardInstructions, registerBoardApp } from "./apps/board-app.ts";
 import { resolveLocalMcpProfile, type LocalMcpProfile } from "./local-tool-profile.ts";
 import { claimedSessionHarness, claimedSessionId } from "../lib/core/broker/sender.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -3671,7 +3671,11 @@ export function createScoutMcpServer(options: {
     name: "openscout",
     version: SCOUT_APP_VERSION,
   }, {
-    instructions: computerOnly ? SCOUT_COMPUTER_MCP_INSTRUCTIONS : SCOUT_MCP_INSTRUCTIONS,
+    instructions: computerOnly
+      ? SCOUT_COMPUTER_MCP_INSTRUCTIONS
+      : !options.sessionScope && toolFilter("show_board_inline")
+        ? `${SCOUT_MCP_INSTRUCTIONS}\n${boardInstructions(env)}`
+        : SCOUT_MCP_INSTRUCTIONS,
   });
 
   if (options.sessionScope) sessionScopeResolvers.set(server, options.sessionScope);

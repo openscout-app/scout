@@ -86,7 +86,8 @@ async function onAction(a) {
       // Fullscreen where the host offers it; otherwise ask the conversation for the side pane (view_board).
       const modes = app.getHostContext()?.availableDisplayModes || [];
       if (modes.includes("fullscreen")) {
-        await app.requestDisplayMode({ mode: "fullscreen" });
+        const r = await app.requestDisplayMode({ mode: "fullscreen" });
+        if ((r?.mode ?? "fullscreen") === "fullscreen") view.setExpanded(modes.includes("inline"));
         return;
       }
       if (app.getHostCapabilities()?.message) {
@@ -97,6 +98,10 @@ async function onAction(a) {
       view.toast("Ask for view_board to open the side pane");
       return;
     }
+    case "close-board":
+      const r = await app.requestDisplayMode({ mode: "inline" });
+      if ((r?.mode ?? "inline") === "inline") view.setExpanded(false);
+      return;
     case "open-link":
       if (app.getHostCapabilities()?.openLinks) await app.openLink({ url: a.url });
       return;
@@ -161,6 +166,8 @@ function applyContext(ctx) {
     const inline = all.displayMode !== "fullscreen" && Boolean(all.containerDimensions && "maxHeight" in all.containerDimensions);
     document.body.dataset.surface = inline ? "inline" : "pane";
     view.setMode(inline ? "inline" : "pane");
+    // Full screen in a host that can return to the conversation: offer "Back to chat".
+    view.setExpanded(all.displayMode === "fullscreen" && (all.availableDisplayModes || []).includes("inline"));
   }
 }
 

@@ -10,7 +10,8 @@
     ".": "./lib/index.mjs",
     "./server": "./server.mjs",
     "./app-server": "./lib/app-server.mjs",
-    "./tools": "./lib/tools.mjs"
+    "./tools": "./lib/tools.mjs",
+    "./conventions": "./lib/conventions.mjs"
   },
   "scripts": {
     "build": "node build.mjs",

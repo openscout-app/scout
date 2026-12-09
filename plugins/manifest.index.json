@@ -4,7 +4,8 @@
   "hostedChatUrl": "https://chat.openscout.app/mcp",
   "profiles": {
     "ui": "default,chat,routing,operator,apps",
-    "cli": "default,chat,routing,operator"
+    "cli": "default,chat,routing,operator",
+    "codex": "default,chat,routing,operator,board"
   },
   "bundledSkills": [
     "scout",
@@ -78,9 +79,9 @@
       "displayName": "Codex",
       "path": "plugins/codex",
       "profileKind": "cli",
-      "profile": "default,chat,routing,operator",
-      "mcpApps": "tools-only",
-      "configFormat": "config.toml + AGENTS.md + skills/",
+      "profile": "default,chat,routing,operator,board",
+      "mcpApps": "native",
+      "configFormat": ".codex-plugin/plugin.json + .mcp.json + config.toml + AGENTS.md + skills/",
       "defaultUserConfig": "~/.codex/config.toml",
       "installCommand": "scout mcp install --host codex",
       "mcpInstallHost": "codex"

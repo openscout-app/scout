@@ -23,7 +23,7 @@ test("the local board profile serves the view and executes tasks on the same boa
     expect(find("show_board_inline")?._meta?.ui).toMatchObject({ resourceUri: uri });
     expect(find("view_board")?._meta?.ui).toMatchObject({ resourceUri: uri });
     expect(find("vb_feed")?._meta?.ui).toMatchObject({ visibility: ["app"] });
-    expect(find("vb_task_create")?.inputSchema).toMatchObject({ type: "object", required: ["channel", "title"] });
+    expect(find("vb_task_create")?.inputSchema).toMatchObject({ type: "object", required: ["title"] });
 
     const page = await client.readResource({ uri });
     const resource = page.contents[0];
@@ -42,6 +42,40 @@ test("the local board profile serves the view and executes tasks on the same boa
     expect(create.isError).not.toBe(true);
     const view = await client.callTool({ name: "view_board", arguments: { channel: "general", lens: "tasks" } });
     expect(view.structuredContent).toMatchObject({ tasks: { counts: { open: 1 } } });
+
+    // Conventions: a task with no channel goes to #work, and agents read the same names.
+    const queued = await client.callTool({ name: "vb_task_create", arguments: { title: "Lands in the task queue" } });
+    expect(queued.isError).not.toBe(true);
+    const work = await client.callTool({ name: "view_board", arguments: { channel: "work", lens: "tasks" } });
+    expect(work.structuredContent).toMatchObject({ channel: "work", tasks: { counts: { open: 1 } } });
+    const instructions = client.getInstructions() ?? "";
+    expect(instructions).toContain("#work (the task queue)");
+    expect(instructions).toContain('board: "demo"');
+  } finally {
+    await client.close();
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("with no board answering, the inline card falls back to the demo board", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scout-board-app-"));
+  const server = createScoutMcpServer({
+    defaultCurrentDirectory: dir,
+    // Nothing listens on port 9: the board is unreachable.
+    env: { OPENSCOUT_MCP_PROFILE: "board", BOARD_URL: "http://127.0.0.1:9/api/board", VB_CLAIMS_FILE: join(dir, "claims.json") },
+  });
+  const client = new Client({ name: "board-app-test", version: "1" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const shown = await client.callTool({ name: "show_board_inline", arguments: {} });
+    expect(shown.isError).not.toBe(true);
+    expect(shown.structuredContent).toMatchObject({ source: { label: "Demo board" }, board: { name: "demo" } });
+
+    const named = await client.callTool({ name: "show_board_inline", arguments: { board: "demo", channel: "general" } });
+    expect(named.structuredContent).toMatchObject({ board: { name: "demo" }, channel: "general" });
   } finally {
     await client.close();
     await server.close();
