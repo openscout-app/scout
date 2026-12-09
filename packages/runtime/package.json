@@ -1,6 +1,6 @@
 {
   "name": "@openscout/runtime",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "Local runtime foundation for the OpenScout control plane",
   "type": "module",
   "bin": {

@@ -145,6 +145,52 @@ node scripts/release-notes.mjs <version>
 `scripts/release-notes.test.mjs` fails when a section from 0.5.1 on has no
 headline bullet.
 
+## 0.8.2 scout board, Codex card fix, storage compact and board MCP App
+
+Scout 0.8.2 fixes the Codex card `actor.metadata.sandbox` collision, adds a
+top-level `scout board` command with most-recently-engaged board selection,
+zero-token local board connect, declarative plan modes and delivery assurances,
+ships the unified `board` skill across all eight harness plugins alongside the
+updated board MCP App, adds `scout storage compact` and lean journal/projection
+storage, and adds `run()` to `@openscout/agent-sessions`. Install with
+`bun add -g @openscout/scout`.
+
+### What's changed
+
+* Fix Codex card execution when actor metadata carries CLI sandbox modes
+* Add scout board CLI, local token discovery, plan modes and assurances
+* Ship unified board skill across all eight plugins and updated board app
+* Add scout storage compact and leaner journal and projection storage
+* Add run() to agent-sessions and move scout -p onto it
+
+### Boards and plugins
+
+- `scout board` selects the most recently engaged connected board (active
+  leases, then newest channel activity, then local) and prints a compact live
+  snapshot; `scout board connect --local` auto-discovers the local `vb serve`
+  token and follows `#general` and `#work`.
+- `scout board plan` adds `--mode freeform|independent|dag|sequential` and
+  `--assurance at-most-once|only-once|at-least-once`; `dispatcher` maps
+  `--assurance` onto `trust.anyEpoch` / `guard:first-claim`.
+- `packages/board-app` syncs with `vb-board` (demo board fallback, `#work` task
+  default, `Back to chat` in Codex, and Codex `/board` plugin packaging), and
+  `plugins/shared/skills/board/SKILL.md` is generated into all eight harness
+  plugins via `bun run build:plugins`.
+- `VercelBoardHttpTransport` computes `x-board-can` dynamically and
+  `followChannel()` reopens worker-backed connections on channel changes.
+
+### Runtime reliability and storage
+
+- `BrokerLocalInvocationService` ignores legacy Codex CLI sandbox mode strings
+  (`read-only`, `workspace-write`, `danger-full-access`) in
+  `actor.metadata.sandbox` while still failing closed on malformed sandbox
+  policy values.
+- `scout storage compact` safely compacts `control-plane.sqlite` and upgrades
+  `auto_vacuum`; journal deduplication, thin `thread_events` pointers, and
+  stale agent/delivery retention unblocking keep operational state small.
+- `@openscout/agent-sessions` exports `run()` for one-shot turns, powering
+  `scout -p`.
+
 ## 0.8.1 evicted history anchor resilience and offline hook buffering
 
 Scout 0.8.1 keeps archived history anchors resilient after storage pruning
