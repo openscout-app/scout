@@ -36,6 +36,8 @@ const expectedRouteInventory = [
   "DELETE /v1/machines/:id",
   "GET /.host-info",
   "GET /.well-known/agent-card.json",
+  "GET /.well-known/jwks.json",
+  "GET /.well-known/oauth-authorization-server",
   "GET /health",
   "GET /v1/a2a/agent-card.json",
   "GET /v1/a2a/agents/:id/agent-card.json",

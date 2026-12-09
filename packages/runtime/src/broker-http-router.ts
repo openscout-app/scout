@@ -74,7 +74,8 @@ import { deckLanes } from "./deck-lanes.js";
 import { parseSessionKnowledgeSearchParams, type SessionKnowledgeSearchInput, type SessionKnowledgeSearchResult } from "./knowledge/session-search.js";
 import { isAllowedHostWebRequest, type HostWebRequest, type HostWebResponse } from "./host-web-request.js";
 import { ChatQuestionError } from "./chat-question-transition.js";
-import { ChatMessageCorrectionError, TurnCredentialError, isManualReviewBoardScope, type TurnCredentialClaims } from "@openscout/protocol";
+import { ChatMessageCorrectionError, TurnCredentialError, isManualReviewBoardScope, type TurnCredentialClaims, type WorkloadGrantJwks } from "@openscout/protocol";
+import { workloadIssuerMetadata } from "./workload-grant.js";
 import type { BrokerExternalSessionService } from "./broker-external-session-service.js";
 import type { BrokerT3Service } from "./t3/broker-service.js";
 import { T3RpcError } from "./t3/rpc-client.js";
@@ -324,6 +325,12 @@ export type BrokerHttpRouterDeps = {
   posts?: PostHttpDeps;
   /** Checks a turn credential this runtime issued, including that its flight is still live. */
   verifyTurnCredential?: (credential: unknown) => TurnCredentialClaims;
+  /** Public JWKS and configured-issuer discovery for local Workload Authorization Grants. */
+  workloadGrantDiscovery?: {
+    issuer: string;
+    jwks: () => WorkloadGrantJwks;
+    allowLoopbackHttp?: boolean;
+  };
   /** Scheduled routines that post to the Feed (/v1/routines). */
   routines?: RoutineHttpDeps;
   /** Deterministic trackers that watch external jobs and fire callbacks (/v1/trackers). */
@@ -727,6 +734,7 @@ export function createBrokerHttpRouter(
     meshTrust,
     meshBind,
     guest,
+    workloadGrantDiscovery,
   } = deps;
 
   const requestReceipts = deps.requestReceipts ?? new BrokerRequestReceipts();
@@ -2276,6 +2284,36 @@ export function createBrokerHttpRouter(
       brokerUrl: `http://${host}:${port}`,
       ports: { broker: port },
     });
+    return;
+  }
+
+  if (method === "GET" && url.pathname === "/.well-known/jwks.json") {
+    if (!workloadGrantDiscovery) {
+      json(response, 503, { error: "workload_grant_unavailable", detail: "workload signing keys are not configured" });
+      return;
+    }
+    try {
+      json(response, 200, workloadGrantDiscovery.jwks());
+    } catch {
+      json(response, 503, { error: "workload_grant_unavailable", detail: "workload signing keys are unavailable or failed validation" });
+    }
+    return;
+  }
+
+  if (method === "GET" && url.pathname === "/.well-known/oauth-authorization-server") {
+    if (!workloadGrantDiscovery) {
+      json(response, 503, { error: "workload_grant_unavailable", detail: "workload signing keys are not configured" });
+      return;
+    }
+    try {
+      // Confirm current signing keys are still valid before advertising discovery metadata.
+      workloadGrantDiscovery.jwks();
+      json(response, 200, workloadIssuerMetadata(workloadGrantDiscovery.issuer, {
+        allowLoopbackHttp: workloadGrantDiscovery.allowLoopbackHttp ?? true,
+      }));
+    } catch {
+      json(response, 503, { error: "workload_grant_unavailable", detail: "workload signing keys are unavailable or failed validation" });
+    }
     return;
   }
 

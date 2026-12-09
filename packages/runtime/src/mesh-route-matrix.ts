@@ -162,6 +162,8 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "DELETE /v1/machines/:id": "local",
   "GET /.host-info": "local",
   "GET /.well-known/agent-card.json": "local",
+  "GET /.well-known/jwks.json": "local",
+  "GET /.well-known/oauth-authorization-server": "local",
   "GET /health": "local",
   "GET /v1/a2a/agent-card.json": "local",
   "GET /v1/a2a/agents/:id/agent-card.json": "local",

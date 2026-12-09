@@ -308,6 +308,7 @@ const selectorFields = {
   local_process: ["transport", "pid"], local_operator: [], mesh_peer: ["keyId", "tier"],
   scoped_device: ["networkId", "deviceId", "principalId"], guest: ["keyId", "grantId"],
   oauth: ["id", "userId", "ownerKey", "node", "agentId"], agent_token: ["id", "userId", "ownerKey", "node", "agentId"],
+  workload_grant: ["id", "issuer", "subject", "userId", "ownerKey", "node", "agentId"],
   hub_runner: ["hostId", "spaceId", "ownerId", "sessionId"], turn: ["id", "issuerKeyId", "nodeId", "agentId", "invocationId", "flightId"],
 } satisfies { [K in ScoutPrincipal["kind"]]: (keyof Extract<ScoutPrincipal, { kind: K }>)[] };
 const dimensions = [["hosts", "host"], ["domains", "domain"], ["repos", "repo"], ["resourceIds", "resourceId"]] as const;
@@ -343,6 +344,9 @@ export function parsePrincipalSelector(input: unknown): ScoutPrincipalSelector {
       : field === "transport" ? v !== "loopback" && v !== "unix-socket"
       : field === "tier" ? v !== "observe" && v !== "control" : !exactId(v)) throw new Error("Invalid principal selector");
     selector[field] = v;
+  }
+  if (selector.kind === "workload_grant" && Object.hasOwn(selector, "subject") && !Object.hasOwn(selector, "issuer") && !Object.hasOwn(selector, "id")) {
+    throw new Error("workload_grant subject selector requires issuer or id");
   }
   return selector as ScoutPrincipalSelector;
 }

@@ -438,6 +438,9 @@ import {
   resolveStableLocalNodeId,
 } from "./node-identity.js";
 import {
+  createWorkloadSigningJwksReader,
+} from "./workload-grant.js";
+import {
   createMeshBindController,
   readPersistedAdvertiseScope,
   type MeshBindController,
@@ -776,6 +779,7 @@ const agentRosterService = routeAliasDatabase
 const nodeIdentity = loadOrCreateNodeIdentity();
 const nodeIdentityKeyId = nodeKeyId(nodeIdentity.publicKey);
 const nodeIdentityFingerprint = nodeFingerprint(nodeIdentity.publicKey);
+const readWorkloadSigningJwks = createWorkloadSigningJwksReader();
 const brokerBootedAt = Date.now();
 // Each agent turn dispatched for an ask carries a credential signed by this
 // node key, so an action can name its turn and nothing else can claim it.
@@ -4779,6 +4783,8 @@ function scheduleOwnedWorktreeRetirement(sessionId: string): void {
 
 let roleStageController: { startBackgroundLoop: (intervalMs?: number, workspaceId?: string) => void; close: () => void } | null = null;
 
+const tcpBindHost = isLoopbackHost(host) || host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
+const defaultWorkloadIssuer = `http://${tcpBindHost.includes(":") ? `[${tcpBindHost}]` : tcpBindHost}:${port}`;
 const routeRequest = createBrokerHttpRouter({
   workLifecycles,
   boards,
@@ -4788,6 +4794,11 @@ const routeRequest = createBrokerHttpRouter({
   shows: { store: showStore, snapshot: () => runtime.snapshot() },
   onRoleStageController: (controller) => { roleStageController = controller; },
   verifyTurnCredential: verifyTurnCredentialHere,
+  workloadGrantDiscovery: {
+    issuer: process.env.OPENSCOUT_WORKLOAD_ISSUER?.trim() || defaultWorkloadIssuer,
+    jwks: readWorkloadSigningJwks,
+    allowLoopbackHttp: true,
+  },
   searchSessionKnowledge: searchLocalSessionKnowledge,
   posts: { store: postStore, shows: showStore, snapshot: () => runtime.snapshot(), authorName: postAuthorName },
   routines: { runner: routineRunner },
@@ -5276,7 +5287,7 @@ const brokerSocketRebindGuard = createUnixSocketRebindGuard({
 try {
   // §11.3: plaintext always on loopback; mesh TLS listeners are added by the
   // bind controller (never a 0.0.0.0 plaintext default).
-  await listenTcp(server, { host: isLoopbackHost(host) || host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host, port });
+  await listenTcp(server, { host: tcpBindHost, port });
   await listenUnixSocket(socketServer, brokerSocketPath);
   if (eventsAuthority) publishLoopbackKey(eventsKeyFile(supportDirectory), eventsAuthority.key);
   brokerSocketRebindGuard.start();
