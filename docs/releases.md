@@ -145,6 +145,61 @@ node scripts/release-notes.mjs <version>
 `scripts/release-notes.test.mjs` fails when a section from 0.5.1 on has no
 headline bullet.
 
+## 0.8.0 sandboxes, workload identity, bounded state and simpler routing
+
+Scout 0.8.0 routes asks into isolated sandbox providers with zero-secret egress
+sidecars and Workload Authorization Grants (`scout sandbox`, `scout wag`),
+moves Scout Computer onto an on-demand Unix socket under a two-switch operator
+policy, routes reserved launch profiles directly in `--to`, adds standalone
+Vercel and Cloudflare Switchboard deployments, detects every launchable
+harness, and bounds runtime state disk usage (`scout storage`). Install with
+`bun add -g @openscout/scout`.
+
+### What's changed
+
+* Route asks into Apple container and OCI sandboxes with scout sandbox
+* Add Workload Authorization Grants (scout wag) and zero-secret sidecars
+* Move Scout Computer to an on-demand Unix socket with a two-switch policy
+* Route bare launch profiles in --to and auto-wire MCP in scout setup
+* Detect Grok and all launchable harnesses across spawns and scout whoami
+* Add standalone Vercel Board and Cloudflare Worker Switchboard deploys
+* Bound runtime state disk usage with scout storage and in-memory roles
+
+### Sandboxes and workload identity
+
+- `scout sandbox` and `ask --sandbox` run tasks inside Apple `container`
+  microVMs or OCI containers with `copy_in` / Git bundle handoff, lease
+  tracking, and talk-back forwarding.
+- `scout wag` mints short-lived ES256 Workload Authorization Grants with local
+  `/.well-known/jwks.json` discovery, opt-in hosted issuer support, and a
+  multi-arch OCI egress sidecar (`ghcr.io/openscout-app/sandbox-egress-sidecar`)
+  that exchanges grants without putting credentials inside the sandbox.
+
+### Scout Computer and agent setup
+
+- Scout Computer speaks framed NDJSON over a user-scoped Unix socket with
+  on-demand startup, split error codes (`retryable` + `next`), and a two-switch
+  operator policy (`agent_screen` allowed by default for local agents;
+  `live_desktop` denied unless explicitly allowed; remote callers denied).
+- `scout setup` auto-wires Scout MCP and bundled skills (`scout`,
+  `scout-computer`, `scout-skills`) for detected hosts, and `scout setup <host>`
+  configures a single harness on demand.
+- Bare reserved launch profiles (`fable`, `opus`, `kimi`, `grok`, `antigravity`,
+  `opencode`) resolve directly in `--to` / MCP `to`, defaulting the project path
+  to the current working directory.
+
+### Harnesses, switchboards and runtime footprint
+
+- Host detection and managed spawners now recognize Grok and all launchable
+  harnesses, export `OPENSCOUT_HARNESS`, support Rex OSC 7501 and `AI_AGENT` /
+  `AGENT` standards, and report `harnessHints` in `scout whoami`.
+- Standalone Bring-Your-Own Cloudflare Worker and 1-click Vercel Board
+  Switchboard deployments are included under `deploy/`.
+- Materialized role views stay in memory (pre-existing
+  `~/.openscout/roles/role-state.sqlite*` files are now orphaned and safe to
+  remove), and `scout storage` enforces a bounded operational state footprint
+  with zip-before-evict rotation while leaving operator files untouched.
+
 ## 0.7.5 principals, channel addresses and Desktop tabs
 
 Scout 0.7.5 unifies Scout principals under enforced access policies, gives each
