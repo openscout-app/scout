@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
+import { readAgentWorkloadIds } from "../workload-grant-client.js";
 import {
   createDaemonOciEgressSidecar,
   isAllowedProxiedHostEnvVar,
@@ -45,8 +46,10 @@ describe("daemon sandbox egress sidecar wiring", () => {
       listenPort: 19090,
     });
 
-    // Rejects leading-dash flag injection in image ref.
+    // Rejects leading-dash flag injection and comma-delimited refs that OciSandboxProvider rejects.
     writeFileSync(cfgPath, JSON.stringify({ sandbox: { egressSidecarImage: "--privileged" } }));
+    expect(loadDaemonSandboxSidecarSettings({ configPath: cfgPath, env: {} })).toBeUndefined();
+    writeFileSync(cfgPath, JSON.stringify({ sandbox: { egressSidecarImage: "bad,image" } }));
     expect(loadDaemonSandboxSidecarSettings({ configPath: cfgPath, env: {} })).toBeUndefined();
 
     // Malformed JSON fails closed.
@@ -54,9 +57,10 @@ describe("daemon sandbox egress sidecar wiring", () => {
     expect(loadDaemonSandboxSidecarSettings({ configPath: cfgPath, env: {} })).toBeUndefined();
   });
 
-  test("isAllowedProxiedHostEnvVar blocks Scout-internal and host credential env vars while allowing explicit API key vars", () => {
+  test("isAllowedProxiedHostEnvVar blocks Scout-internal, renamed delegation env vars, and host credentials", () => {
     expect(isAllowedProxiedHostEnvVar("ANTHROPIC_API_KEY")).toBe(true);
     expect(isAllowedProxiedHostEnvVar("OPENAI_API_KEY")).toBe(true);
+    expect(isAllowedProxiedHostEnvVar("TEAM_WAG_TOKEN", { extraDenied: ["TEAM_WAG_TOKEN"] })).toBe(false);
     for (const blocked of [
       "OPENSCOUT_WAG_DELEGATION_TOKEN",
       "OPENSCOUT_SESSION_SECRET",
@@ -100,6 +104,7 @@ describe("daemon sandbox egress sidecar wiring", () => {
       ownerNodeId: "node-1",
       generation: 1,
       profile: "linux-proxied",
+      agentId: "agent-alpha",
       config: {
         provider: "oci" as const,
         image: "ghcr.io/openscout/sandbox@sha256:abc",
@@ -138,6 +143,45 @@ describe("daemon sandbox egress sidecar wiring", () => {
       expect(statSync(bridge.hostSocketPath).mode & 0o777).toBe(0o600);
     }
 
+    // Duplicate preparation for the same lease/generation MUST fail without removing the live bridge directory.
+    await expect(egressSidecar.prepareAuthBridge!(spec)).rejects.toThrow();
+    expect(existsSync(bridge.hostSocketPath)).toBe(true);
+
+    // Distinct agent on the exact same profile receives a distinct immutable wl_... subject.
+    const bridgeBeta = await egressSidecar.prepareAuthBridge!({
+      ...spec,
+      leaseId: "lease-sidecar-wire-2",
+      agentId: "agent-beta",
+    });
+    const wlMap = readAgentWorkloadIds({ directory: identityHome });
+    expect(wlMap["agent-alpha"]).toMatch(/^wl_[a-f0-9]{32}$/);
+    expect(wlMap["agent-beta"]).toMatch(/^wl_[a-f0-9]{32}$/);
+    expect(wlMap["agent-alpha"]).not.toBe(wlMap["agent-beta"]);
+
+    // Missing trusted agentId on a WAG route fails closed.
+    const { agentId: _omitted, ...specWithoutAgent } = spec;
+    await expect(
+      egressSidecar.prepareAuthBridge!({ ...specWithoutAgent, leaseId: "lease-no-agent" }),
+    ).rejects.toThrow("trusted agentId is required");
+
+    // Symlinked bridgeRoot fails closed without mutating the target.
+    const realTarget = join(dir, "real-target");
+    mkdirSync(realTarget, { mode: 0o755 });
+    const symlinkRoot = join(dir, "symlink-root");
+    symlinkSync(realTarget, symlinkRoot);
+    const symSidecar = createDaemonOciEgressSidecar({
+      image: "ghcr.io/openscout/egress-sidecar@sha256:deadbeef",
+      bridgeRootDir: symlinkRoot,
+      configPath: join(dir, "missing-config.json"),
+      identityLocation: { directory: identityHome },
+      env: {},
+    });
+    await expect(symSidecar.prepareAuthBridge!({ ...spec, leaseId: "lease-sym" })).rejects.toThrow("symlinked sandbox bridge root");
+    if (process.platform !== "win32") {
+      expect(statSync(realTarget).mode & 0o777).toBe(0o755);
+    }
+
+    await bridgeBeta.cleanup();
     await bridge.cleanup();
     expect(existsSync(bridge.hostSocketPath)).toBe(false);
     expect(existsSync(leaseDir)).toBe(false);

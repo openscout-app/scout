@@ -297,8 +297,9 @@ type NormalizedOciEgressSidecarConfig = {
   prepareAuthBridge?: OciEgressSidecarConfig["prepareAuthBridge"];
 };
 
-function validateOciEgressSidecarConfig(raw: OciEgressSidecarConfig): NormalizedOciEgressSidecarConfig {
-  const image = raw.image?.trim();
+export function validateOciEgressSidecarImageRef(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const image = raw.trim();
   if (
     !image
     || image.length > 256
@@ -306,6 +307,14 @@ function validateOciEgressSidecarConfig(raw: OciEgressSidecarConfig): Normalized
     || /[\s\0\r\n,]/.test(image)
     || !/^[a-zA-Z0-9][a-zA-Z0-9._/@:+-]*$/.test(image)
   ) {
+    return undefined;
+  }
+  return image;
+}
+
+function validateOciEgressSidecarConfig(raw: OciEgressSidecarConfig): NormalizedOciEgressSidecarConfig {
+  const image = validateOciEgressSidecarImageRef(raw.image);
+  if (!image) {
     throw new Error(`Invalid OCI egress sidecar image ref: ${String(raw.image)}`);
   }
   const outboundNetwork = (raw.outboundNetwork ?? "bridge").trim();

@@ -192,6 +192,8 @@ export type SandboxSpec = {
   ownerNodeId: ScoutId;
   generation: number;
   profile: string;
+  /** Trusted agent identifier executing inside this sandbox (required for per-agent WAG subject derivation). */
+  agentId?: string;
   config: SandboxProfileConfig;
   /** Optional host path where sandboxed harness transcripts are observed (untrusted output). */
   harnessHomeHostDir?: string;

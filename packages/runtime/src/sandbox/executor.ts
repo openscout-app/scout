@@ -487,6 +487,7 @@ export async function executeSandboxedTurn(
       ownerNodeId: input.ownerNodeId,
       generation,
       profile: input.profile,
+      agentId: input.agentId,
       config: effectiveConfig,
       harnessHomeHostDir,
       talkbackUrl,

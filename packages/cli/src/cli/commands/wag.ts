@@ -186,7 +186,7 @@ export async function runWagCommand(
       return;
     }
     const existing = readAgentWorkloadIds(location);
-    const workloadId = existing[agentId];
+    const workloadId = Object.prototype.hasOwnProperty.call(existing, agentId) ? existing[agentId] : undefined;
     if (!workloadId) {
       throw new ScoutCliError(`No workload ID recorded for '${agentId}'. Pass --create to assign an immutable wl_... ID.`);
     }

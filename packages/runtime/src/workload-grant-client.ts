@@ -38,6 +38,7 @@ import {
   WORKLOAD_GRANT_MAX_BYTES,
   WORKLOAD_GRANT_MAX_TTL_SECONDS,
   WorkloadGrantError,
+  isPrivateOrLocalHostname,
   isValidJwksUri,
   isValidWorkloadId,
   isValidWorkloadIssuerUrl,
@@ -64,6 +65,32 @@ const MAX_HOSTED_RESPONSE_BYTES = 32 * 1024;
 const DEFAULT_HOSTED_TIMEOUT_MS = 10_000;
 const LOCK_STALE_MS = 10_000;
 const LOCK_MAX_ATTEMPTS = 50;
+
+const SAFE_HOSTED_ERROR_CODES = new Set([
+  "unauthorized",
+  "forbidden",
+  "forbidden_origin",
+  "invalid_json",
+  "invalid_sub",
+  "invalid_aud",
+  "invalid_ttl",
+  "invalid_scope",
+  "invalid_nickname",
+  "invalid_roles",
+  "invalid_claims",
+  "subject_not_delegated",
+  "audience_not_delegated",
+  "scope_not_delegated",
+  "signing_key_unavailable",
+  "signing_key_decrypt_failed",
+  "assertion_too_large",
+  "hosted_mesh_disabled",
+  "mesh_disabled",
+  "method_not_allowed",
+  "not_found",
+  "database_unavailable",
+  "key_encryption_unconfigured",
+]);
 
 export type HostedWagConfig = {
   /** Canonical hosted issuer URL: `https://id.openscout.app/m/m_<24-hex>`. */
@@ -169,10 +196,16 @@ export function isValidHostedWagAudienceUrl(raw: unknown): raw is string {
     || host.endsWith(".")
     || host.includes(":")
     || IPV4_LITERAL_PATTERN.test(host)
+    || isPrivateOrLocalHostname(host)
   ) {
     return false;
   }
-  if (host === "oscout.net" || host.endsWith(".oscout.net")) {
+  if (
+    host === "oscout.net"
+    || host.endsWith(".oscout.net")
+    || host === "ts.net"
+    || host.endsWith(".ts.net")
+  ) {
     return false;
   }
   const canonical = `${url.origin}${url.pathname === "/" ? "" : url.pathname}`;
@@ -361,7 +394,11 @@ export async function requestHostedWorkloadGrant(
       input.signal.addEventListener("abort", onParentAbort, { once: true });
     }
   }
-  const timer = setTimeout(() => controller.abort(new Error("hosted WAG mint timed out")), timeoutMs);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error("hosted WAG mint timed out"));
+  }, timeoutMs);
 
   let response: Response;
   let bodyText: string;
@@ -387,10 +424,12 @@ export async function requestHostedWorkloadGrant(
     bodyText = await readBoundedResponseText(response, MAX_HOSTED_RESPONSE_BYTES);
   } catch (error) {
     if (error instanceof WorkloadGrantError) throw error;
-    throw new WorkloadGrantError(
-      "malformed_workload_grant",
-      `hosted WAG assertion request failed: ${error instanceof Error ? error.message : String(error)}`,
-    );
+    const reason = timedOut
+      ? "hosted WAG assertion request timed out"
+      : input.signal?.aborted || controller.signal.aborted
+        ? "hosted WAG assertion request aborted"
+        : "hosted WAG assertion transport error";
+    throw new WorkloadGrantError("malformed_workload_grant", reason);
   } finally {
     clearTimeout(timer);
     if (input.signal) {
@@ -409,13 +448,14 @@ export async function requestHostedWorkloadGrant(
   }
 
   if (!response.ok) {
-    const errCode =
+    const rawCode =
       parsed && typeof parsed === "object" && typeof (parsed as Record<string, unknown>).error === "string"
         ? (parsed as Record<string, unknown>).error as string
-        : `http_${response.status}`;
+        : "";
+    const safeCode = SAFE_HOSTED_ERROR_CODES.has(rawCode) ? rawCode : "refused";
     throw new WorkloadGrantError(
       "malformed_workload_grant",
-      `hosted WAG issuer refused assertion (HTTP ${response.status}: ${errCode})`,
+      `hosted WAG issuer refused assertion (HTTP ${response.status}: ${safeCode})`,
     );
   }
 
@@ -584,7 +624,8 @@ function withWorkloadIdsLock<T>(filePath: string, fn: () => T): T {
 }
 
 function readWorkloadIdsUnlocked(filePath: string): Record<string, string> {
-  if (!existsSync(filePath)) return {};
+  const result = Object.create(null) as Record<string, string>;
+  if (!existsSync(filePath)) return result;
   const lst = lstatSync(filePath);
   if (lst.isSymbolicLink() || !lst.isFile()) {
     throw new Error(`Refusing non-regular workload IDs file ${filePath}.`);
@@ -610,12 +651,16 @@ function readWorkloadIdsUnlocked(filePath: string): Record<string, string> {
   if (!agents || typeof agents !== "object" || Array.isArray(agents)) {
     throw new Error(`Invalid workload IDs map in ${filePath}.`);
   }
-  const result: Record<string, string> = {};
   for (const [agentKey, wlId] of Object.entries(agents as Record<string, unknown>)) {
     if (!AGENT_ID_PATTERN.test(agentKey) || !isValidWorkloadId(wlId)) {
       throw new Error(`Corrupt workload ID entry for '${agentKey}' in ${filePath}.`);
     }
-    result[agentKey] = wlId;
+    Object.defineProperty(result, agentKey, {
+      value: wlId,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return result;
 }
@@ -664,11 +709,16 @@ export function resolveOrCreateAgentWorkloadId(
   }
   return withWorkloadIdsLock(filePath, () => {
     const existing = readWorkloadIdsUnlocked(filePath);
-    if (existing[trimmed]) {
+    if (Object.prototype.hasOwnProperty.call(existing, trimmed) && typeof existing[trimmed] === "string") {
       return { agentId: trimmed, workloadId: existing[trimmed]!, created: false };
     }
     const workloadId = generateWorkloadId();
-    existing[trimmed] = workloadId;
+    Object.defineProperty(existing, trimmed, {
+      value: workloadId,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
     writeWorkloadIdsUnlocked(filePath, existing);
     return { agentId: trimmed, workloadId, created: true };
   });

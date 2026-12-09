@@ -86,6 +86,13 @@ describe("scout wag CLI command", () => {
     const wl2 = JSON.parse(w2.stdout[0]!);
     expect(wl2.workloadId).toBe(wl1.workloadId);
 
+    // Inherited Object.prototype property names like "constructor" must not spoof persisted workload IDs.
+    const wCtorMissing = makeCtx(env, "json");
+    await expect(runWagCommand(wCtorMissing.ctx, ["workload-id", "constructor"], deps)).rejects.toThrow("No workload ID recorded");
+    const wCtorCreate = makeCtx(env, "json");
+    await runWagCommand(wCtorCreate.ctx, ["workload-id", "constructor", "--create"], deps);
+    expect(JSON.parse(wCtorCreate.stdout[0]!).workloadId).toMatch(/^wl_[a-f0-9]{32}$/);
+
     // 3. mint locally and verify offline against local JWKS.
     const m1 = makeCtx(env, "json");
     await runWagCommand(

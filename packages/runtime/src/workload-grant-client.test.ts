@@ -46,6 +46,8 @@ describe("workload-grant-client", () => {
     expect(isValidHostedWagAudienceUrl("https://mcp.example.com/org-1")).toBe(true);
     for (const bad of [
       "https://mcp.oscout.net",
+      "https://mcp.tail1234.ts.net",
+      "https://mcp.local",
       "https://mcp.openscout.app:443",
       "https://mcp.openscout.app:8443",
       "https://intranet",
@@ -100,6 +102,12 @@ describe("workload-grant-client", () => {
     expect(second.created).toBe(false);
     expect(second.workloadId).toBe(first.workloadId);
 
+    // Inherited Object.prototype property names like "constructor" or "toString" get real wl_... IDs.
+    const ctor = resolveOrCreateAgentWorkloadId("constructor", location);
+    expect(ctor.created).toBe(true);
+    expect(ctor.workloadId).toMatch(/^wl_[a-f0-9]{32}$/);
+    expect(resolveOrCreateAgentWorkloadId("constructor", location).workloadId).toBe(ctor.workloadId);
+
     const idsPath = resolveWorkloadIdsPath(location);
     expect(existsSync(idsPath)).toBe(true);
     if (process.platform !== "win32") {
@@ -153,16 +161,31 @@ describe("workload-grant-client", () => {
     expect(res.assertion).toBe(fakeAssertion);
     expect(res.kid).toBe("hk-0123456789abcdef");
 
-    // Refuses HTTP 401 without echoing delegation token.
-    await expect(
-      requestHostedWorkloadGrant({
-        issuerUrl: HOSTED_ISSUER,
-        delegationToken: VALID_TOKEN,
-        sub: VALID_SUB,
-        aud: CANONICAL_MCP_AUDIENCE,
-        fetchImpl: (async () => Response.json({ error: "unauthorized" }, { status: 401 })) as typeof fetch,
-      }),
-    ).rejects.toThrow("HTTP 401: unauthorized");
+    // Refuses HTTP 401 without echoing delegation token or arbitrary remote error strings.
+    const err401 = await requestHostedWorkloadGrant({
+      issuerUrl: HOSTED_ISSUER,
+      delegationToken: VALID_TOKEN,
+      sub: VALID_SUB,
+      aud: CANONICAL_MCP_AUDIENCE,
+      fetchImpl: (async () => Response.json({ error: "oswid_review_canary" }, { status: 401 })) as typeof fetch,
+    }).catch((e: Error) => e);
+    expect(err401).toBeInstanceOf(Error);
+    expect((err401 as Error).message).toContain("HTTP 401: refused");
+    expect((err401 as Error).message).not.toContain("oswid_review_canary");
+
+    // Refuses transport errors without echoing arbitrary transport messages.
+    const errTransport = await requestHostedWorkloadGrant({
+      issuerUrl: HOSTED_ISSUER,
+      delegationToken: VALID_TOKEN,
+      sub: VALID_SUB,
+      aud: CANONICAL_MCP_AUDIENCE,
+      fetchImpl: (async () => {
+        throw new Error("socket failed with Bearer oswid_transport_canary");
+      }) as typeof fetch,
+    }).catch((e: Error) => e);
+    expect(errTransport).toBeInstanceOf(Error);
+    expect((errTransport as Error).message).toBe("hosted WAG assertion transport error");
+    expect((errTransport as Error).message).not.toContain("oswid_transport_canary");
 
     // Refuses mismatched issuer in response.
     await expect(
@@ -225,8 +248,10 @@ describe("workload-grant-client", () => {
     expect(hostedCalls).toBe(1);
     expect(hostedJwt).toBe("eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ3bF8xIn0.aG9zdGVk");
 
-    // Local loopback audience uses local ES256 signing key and verifies offline via local JWKS.
+    // Local loopback AND private tailnet MagicDNS audiences stay local (never sent off-host).
     const localJwt = await minter({ audience: "http://127.0.0.1:43199", scope: "mcp:core" });
+    expect(hostedCalls).toBe(1);
+    const tailnetJwt = await minter({ audience: "https://mcp.tail1234.ts.net", scope: "mcp:core" });
     expect(hostedCalls).toBe(1);
     const keySet = loadOrCreateWorkloadSigningKeySet(location);
     const verified = await verifyWorkloadGrantWithJwks(localJwt, workloadSigningJwks(keySet), {
@@ -236,5 +261,11 @@ describe("workload-grant-client", () => {
     });
     expect(verified.claims.sub).toBe(VALID_SUB);
     expect(verified.claims.scope).toBe("mcp:core");
+    const verifiedTailnet = await verifyWorkloadGrantWithJwks(tailnetJwt, workloadSigningJwks(keySet), {
+      expectedIssuer: "http://127.0.0.1:43110",
+      expectedAudience: "https://mcp.tail1234.ts.net",
+      allowLoopbackHttp: true,
+    });
+    expect(verifiedTailnet.claims.sub).toBe(VALID_SUB);
   });
 });

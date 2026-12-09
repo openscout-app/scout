@@ -21,7 +21,11 @@ import {
   resolveOrCreateAgentWorkloadId,
 } from "../workload-grant-client.js";
 import { SandboxEgressSidecar, type SandboxEgressSidecarOptions } from "./egress-sidecar.js";
-import type { OciEgressAuthBridge, OciEgressSidecarConfig } from "./providers/oci.js";
+import {
+  validateOciEgressSidecarImageRef,
+  type OciEgressAuthBridge,
+  type OciEgressSidecarConfig,
+} from "./providers/oci.js";
 
 const DEFAULT_SIDECAR_LISTEN_PORT = 18080;
 
@@ -81,17 +85,21 @@ export type CreateDaemonOciEgressSidecarOptions = {
 };
 
 export function validateSandboxSidecarImageRef(raw: unknown): string | undefined {
-  if (typeof raw !== "string") return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 512) return undefined;
-  if (trimmed.startsWith("-") || /[\s\x00-\x1f\x7f]/.test(trimmed)) return undefined;
-  return trimmed;
+  return validateOciEgressSidecarImageRef(raw);
 }
 
-export function isAllowedProxiedHostEnvVar(envVar: string): boolean {
+export function isAllowedProxiedHostEnvVar(
+  envVar: string,
+  options: { extraDenied?: Iterable<string> } = {},
+): boolean {
   const trimmed = envVar.trim();
   if (!/^[A-Z_][A-Z0-9_]{0,127}$/.test(trimmed)) return false;
   if (DENIED_PROXIED_ENV_EXACT.has(trimmed)) return false;
+  if (options.extraDenied) {
+    for (const denied of options.extraDenied) {
+      if (trimmed === denied.trim()) return false;
+    }
+  }
   for (const prefix of DENIED_PROXIED_ENV_PREFIXES) {
     if (trimmed.startsWith(prefix)) return false;
   }
@@ -177,32 +185,42 @@ export function createDaemonOciEgressSidecar(
     image,
     listenPort,
     prepareAuthBridge: async (spec: SandboxSpec): Promise<OciEgressAuthBridge> => {
-      await mkdir(bridgeRoot, { recursive: true, mode: 0o700 });
+      // Validate bridge root BEFORE mutating permissions; refuse symlinks, non-directories, or foreign UIDs.
+      const currentUid = typeof process.getuid === "function" ? process.getuid() : undefined;
+      if (existsSync(bridgeRoot)) {
+        const rootStat = await lstat(bridgeRoot);
+        if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+          throw new Error(`Refusing non-directory or symlinked sandbox bridge root: ${bridgeRoot}`);
+        }
+        if (currentUid !== undefined && rootStat.uid !== currentUid) {
+          throw new Error(`Refusing sandbox bridge root owned by another UID: ${bridgeRoot}`);
+        }
+      } else {
+        await mkdir(bridgeRoot, { recursive: true, mode: 0o700 });
+        const rootStat = await lstat(bridgeRoot);
+        if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+          throw new Error(`Refusing non-directory or symlinked sandbox bridge root: ${bridgeRoot}`);
+        }
+      }
       if (process.platform !== "win32") {
         await chmod(bridgeRoot, 0o700);
       }
 
-      const leaseDir = join(bridgeRoot, `${sanitizeLeaseDirToken(spec.leaseId)}-g${spec.generation}`);
-      await mkdir(leaseDir, { recursive: true, mode: 0o700 });
-      if (process.platform !== "win32") {
-        await chmod(leaseDir, 0o700);
-        const st = await lstat(leaseDir);
-        if (st.isSymbolicLink() || !st.isDirectory() || (st.mode & 0o777) !== 0o700) {
-          throw new Error(`Unsafe sandbox bridge socket directory: ${leaseDir}`);
-        }
-      }
-
-      const hostSocketPath = join(leaseDir, "auth.sock");
       const hostedWag = loadHostedWagConfig({ configPath: options.configPath, env });
-      const agentId = options.resolveAgentId?.(spec) ?? `sandbox:${spec.profile}`;
+      const extraDeniedEnvVars = new Set<string>([hostedWag.delegationTokenEnv]);
       const hasWagRoute = (spec.config.proxiedRoutes ?? []).some((route) => route.auth.mode === "wag");
       let mintWorkloadGrant: SandboxEgressSidecarOptions["mintWorkloadGrant"];
       if (hasWagRoute) {
         if (hostedWag.error) {
-          await rm(leaseDir, { recursive: true, force: true }).catch(() => {});
           throw new Error(`Invalid host WAG configuration: ${hostedWag.error}`);
         }
-        const { workloadId } = resolveOrCreateAgentWorkloadId(agentId, options.identityLocation);
+        const trustedAgentId = (options.resolveAgentId?.(spec) ?? spec.agentId ?? "").trim();
+        if (!trustedAgentId) {
+          throw new Error(
+            `Refusing WAG proxied sandbox route for lease ${spec.leaseId}: trusted agentId is required to derive a per-agent wl_... subject.`,
+          );
+        }
+        const { workloadId } = resolveOrCreateAgentWorkloadId(trustedAgentId, options.identityLocation);
         mintWorkloadGrant = createWorkloadGrantMinter({
           subject: workloadId,
           mode: "auto",
@@ -210,45 +228,74 @@ export function createDaemonOciEgressSidecar(
           hostedIssuerUrl: hostedWag.hostedIssuer,
           hostedDelegationToken: hostedWag.delegationToken,
           identityLocation: options.identityLocation,
-          nickname: agentId,
+          nickname: trustedAgentId,
           fetchImpl: options.fetchImpl,
         });
       }
 
-      const sidecar = new SandboxEgressSidecar({
-        leaseId: spec.leaseId,
-        egressAllow: spec.config.egress ?? [],
-        proxiedRoutes: spec.config.proxiedRoutes ?? [],
-        bindSocketPath: hostSocketPath,
-        resolveHostSecret: (envVar) => {
-          if (!isAllowedProxiedHostEnvVar(envVar)) {
-            return undefined;
-          }
-          const value = env[envVar];
-          return typeof value === "string" && value.length > 0 ? value : undefined;
-        },
-        mintWorkloadGrant,
-        dnsLookup: options.dnsLookup,
-      });
+      // Create the per-lease bridge directory EXCLUSIVELY so a duplicate/racing preparation
+      // or planted symlink fails closed without modifying or deleting an existing live bridge.
+      const leaseDir = join(bridgeRoot, `${sanitizeLeaseDirToken(spec.leaseId)}-g${spec.generation}`);
+      let createdLeaseDir = false;
+      await mkdir(leaseDir, { recursive: false, mode: 0o700 });
+      createdLeaseDir = true;
 
       try {
-        await sidecar.start();
+        if (process.platform !== "win32") {
+          await chmod(leaseDir, 0o700);
+          const st = await lstat(leaseDir);
+          if (
+            st.isSymbolicLink()
+            || !st.isDirectory()
+            || (st.mode & 0o777) !== 0o700
+            || (currentUid !== undefined && st.uid !== currentUid)
+          ) {
+            throw new Error(`Unsafe sandbox bridge socket directory: ${leaseDir}`);
+          }
+        }
+
+        const hostSocketPath = join(leaseDir, "auth.sock");
+        const sidecar = new SandboxEgressSidecar({
+          leaseId: spec.leaseId,
+          egressAllow: spec.config.egress ?? [],
+          proxiedRoutes: spec.config.proxiedRoutes ?? [],
+          bindSocketPath: hostSocketPath,
+          resolveHostSecret: (envVar) => {
+            if (!isAllowedProxiedHostEnvVar(envVar, { extraDenied: extraDeniedEnvVars })) {
+              return undefined;
+            }
+            const value = env[envVar];
+            return typeof value === "string" && value.length > 0 ? value : undefined;
+          },
+          mintWorkloadGrant,
+          dnsLookup: options.dnsLookup,
+        });
+
+        try {
+          await sidecar.start();
+        } catch (error) {
+          await sidecar.stop().catch(() => {});
+          throw error;
+        }
+
+        return {
+          hostSocketPath,
+          cleanup: async () => {
+            try {
+              await sidecar.stop();
+            } finally {
+              if (createdLeaseDir) {
+                await rm(leaseDir, { recursive: true, force: true }).catch(() => {});
+              }
+            }
+          },
+        };
       } catch (error) {
-        await sidecar.stop().catch(() => {});
-        await rm(leaseDir, { recursive: true, force: true }).catch(() => {});
+        if (createdLeaseDir) {
+          await rm(leaseDir, { recursive: true, force: true }).catch(() => {});
+        }
         throw error;
       }
-
-      return {
-        hostSocketPath,
-        cleanup: async () => {
-          try {
-            await sidecar.stop();
-          } finally {
-            await rm(leaseDir, { recursive: true, force: true }).catch(() => {});
-          }
-        },
-      };
     },
   };
 }
