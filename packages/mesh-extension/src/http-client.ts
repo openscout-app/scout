@@ -1,8 +1,17 @@
 import { TaskClosedError, taskClosedRefusal } from '@openscout/protocol';
 
-/** Status only: callers can distinguish exact-read absence from unavailability. */
+const SAFE_RUNTIME_ERROR_CODES = new Set([
+  'target_unroutable',
+  'agent_not_found',
+  'ambiguous_target',
+  'channel_not_found',
+]);
+
+/** Status + optional allowlisted error code; raw transport details stay redacted. */
 export class RuntimeHttpError extends Error {
-  constructor(readonly status: number) { super(`runtime request refused (${status})`); }
+  constructor(readonly status: number, readonly code?: string) {
+    super(code ? `runtime request refused (${status}: ${code})` : `runtime request refused (${status})`);
+  }
 }
 
 /** A bounded HTTP client. No stores, runtime paths, sockets or key discovery. */
@@ -40,13 +49,26 @@ export class RuntimeHttpClient {
         bytes += part.value.byteLength;if (bytes > 8 * 1024 * 1024) throw new Error('runtime response exceeds size bound');chunks.push(part.value); }
     } finally { abort.removeEventListener('abort', cancel);void reader.cancel().catch(() => {}); }
     if (!response.ok) {
-      if (response.status === 409) {
-        let refusal;
-        try { refusal = taskClosedRefusal(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { /* Other failures stay redacted. */ }
+      const rawText = Buffer.concat(chunks).toString('utf8');
+      let parsedBody: Record<string, unknown> | undefined;
+      try {
+        const candidate = JSON.parse(rawText);
+        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) parsedBody = candidate as Record<string, unknown>;
+      } catch { /* Non-JSON failures stay redacted. */ }
+      if (response.status === 409 && parsedBody) {
+        const refusal = taskClosedRefusal(parsedBody);
         if (refusal) throw new TaskClosedError(refusal, refusal.reason === 'already_answered'
           ? 'task already has a final reply' : `task is already ${refusal.reason}`);
       }
-      throw new RuntimeHttpError(response.status);
+      const rawCode = typeof parsedBody?.code === 'string'
+        ? parsedBody.code
+        : typeof (parsedBody?.error as Record<string, unknown> | undefined)?.code === 'string'
+          ? String((parsedBody?.error as Record<string, unknown>).code)
+          : typeof parsedBody?.error === 'string'
+            ? parsedBody.error
+            : undefined;
+      const safeCode = rawCode && SAFE_RUNTIME_ERROR_CODES.has(rawCode) ? rawCode : undefined;
+      throw new RuntimeHttpError(response.status, safeCode);
     }
     return JSON.parse(Buffer.concat(chunks).toString('utf8'));
   }

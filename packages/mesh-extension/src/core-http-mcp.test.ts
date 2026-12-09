@@ -188,3 +188,70 @@ test('HTTP ask refuses a callback file path, which is host-local', async () => {
     .rejects.toThrow('callback paths are host-local');
   expect(f.calls).toHaveLength(before);
 });
+
+test('messages_channel treats #general and general as the same conversation', async () => {
+  const f = fixture();
+  await f.adapter.call('messages_channel', { channel: 'general' });
+  await f.adapter.call('messages_channel', { channel: '#general' });
+  expect(f.calls[0]!.url.searchParams.get('conversationId')).toBe(f.calls[1]!.url.searchParams.get('conversationId'));
+});
+
+test('agents_search strips prompt fields and surfaces endpoint reachability', async () => {
+  const f = fixture();
+  f.snap.agents.scoutbot = {
+    id: 'scoutbot',
+    definitionId: 'scoutbot',
+    displayName: 'Scoutbot',
+    systemPrompt: 'SECRET SYSTEM PROMPT DO NOT DUMP',
+    metadata: { systemPrompt: 'NESTED PROMPT', role: 'assistant' },
+  };
+  f.snap.endpoints = {
+    ep1: { id: 'ep1', agentId: 'scoutbot', state: 'offline' },
+    ep2: { id: 'ep2', agentId: 'target', state: 'active' },
+  };
+  const res = await f.adapter.call('agents_search', { query: '' });
+  const text = JSON.stringify(res);
+  expect(text).not.toContain('SECRET SYSTEM PROMPT');
+  expect(text).not.toContain('NESTED PROMPT');
+  const scoutbot = res.candidates.find((c: any) => c.agentId === 'scoutbot');
+  const target = res.candidates.find((c: any) => c.agentId === 'target');
+  expect(scoutbot.reachable).toBe(false);
+  expect(scoutbot.endpointState).toBe('offline');
+  expect(target.reachable).toBe(true);
+});
+
+test('MCP server surfaces safe caller-facing diagnostics while keeping untyped 500s redacted', async () => {
+  const http = new RuntimeHttpClient({
+    brokerUrl: 'http://runtime.test',
+    fetch: (async (input: any) => {
+      const path = new URL(input).pathname;
+      if (path === '/v1/node') return Response.json({ capabilities: ['ask-reply/1'] });
+      if (path === '/v1/deliver') {
+        return Response.json({ error: { code: 'target_unroutable', message: 'private-internal-stack' } }, { status: 404 });
+      }
+      return new Response('private-500-detail', { status: 500 });
+    }) as typeof fetch,
+  });
+  const server = new CoreHttpAdapter({ client: http, principal }).server();
+  const client = new Client({ name: 'diag-test', version: '1' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  try {
+    await Promise.all([server.connect(b), client.connect(a)]);
+    const pinned = await client.callTool({ name: 'whoami', arguments: { senderId: 'someone-else' } });
+    expect(pinned.isError).toBe(true);
+    expect(JSON.stringify(pinned.content)).toContain('pinned to the relay principal');
+
+    const unroutable = await client.callTool({ name: 'ask', arguments: { to: '@ghost', body: 'hi' } });
+    expect(unroutable.isError).toBe(true);
+    expect(JSON.stringify(unroutable.content)).toContain('target_unroutable: no agent matches @ghost');
+    expect(JSON.stringify(unroutable.content)).not.toContain('private-internal-stack');
+
+    const opaque500 = await client.callTool({ name: 'messages_inbox', arguments: {} });
+    expect(opaque500.isError).toBe(true);
+    expect(JSON.stringify(opaque500.content)).not.toContain('private-500-detail');
+    expect(JSON.stringify(opaque500.content)).toContain('check arguments, consent and runtime availability');
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
