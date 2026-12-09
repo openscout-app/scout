@@ -4,6 +4,7 @@ import { basename, resolve } from "node:path";
 import {
   parseScoutComposerRouteTarget,
   flightCompletion,
+  resolveRuntimeProfileFromTo,
   type ScoutRouteTarget,
 } from "@openscout/protocol";
 import { ScoutBrokerHttpError } from "@openscout/runtime/client";
@@ -378,6 +379,15 @@ export function buildScoutAskRoute(input: {
   if (!input.to) {
     return null;
   }
+  const profileFromTo = resolveRuntimeProfileFromTo(input.to);
+  if (profileFromTo) {
+    return {
+      kind: "runtime_profile" as const,
+      profile: profileFromTo,
+      projectPath: resolve(input.currentDirectory, input.projectPath?.trim() || "."),
+      ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
+    };
+  }
   const parsedTarget = askTargetFor(input.to);
   const target = parsedTarget?.kind === "route_alias" && input.aliasScope
     ? { ...parsedTarget, scope: input.aliasScope }
@@ -451,8 +461,18 @@ const submitAsk: ScoutAskHandler = async (command) => {
       command.projectPath,
       currentDirectory,
     );
-  const requestedTo = command.to?.trim() || "";
-  const requestedRuntimeProfile = command.runtimeProfile?.trim() || "";
+  const rawTo = command.to?.trim() || "";
+  const rawRuntimeProfile = command.runtimeProfile?.trim() || "";
+  const promotedProfile =
+    !rawRuntimeProfile
+    && !host
+    && !command.completion
+    && !command.relation
+    && !command.aliasScope
+      ? resolveRuntimeProfileFromTo(rawTo)
+      : null;
+  const requestedTo = promotedProfile ? "" : rawTo;
+  const requestedRuntimeProfile = rawRuntimeProfile || promotedProfile || "";
   const requestedExistingHandle = command.existingHandle?.trim() || "";
   const inferredProjectPath =
     !command.task?.operator && !command.task?.ref && !command.task?.continue && !command.channel

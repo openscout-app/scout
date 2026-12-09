@@ -5,13 +5,43 @@ import { describe, expect, test } from "bun:test";
 import { buildScoutAskReceipt, buildScoutAskRoute } from "./ask.ts";
 
 describe("buildScoutAskRoute", () => {
-  test("keeps direct --to values as existing agent-label routes", () => {
+  test("resolves bare launch profile names in --to directly to runtime_profile routes", () => {
     expect(buildScoutAskRoute({
       to: "Fable",
       currentDirectory: "/tmp/openscout",
     })).toEqual({
+      kind: "runtime_profile",
+      profile: "fable",
+      projectPath: "/tmp/openscout",
+    });
+
+    expect(buildScoutAskRoute({
+      to: "@opus",
+      currentDirectory: "/tmp/openscout",
+      reasoningEffort: "high",
+    })).toEqual({
+      kind: "runtime_profile",
+      profile: "opus",
+      projectPath: "/tmp/openscout",
+      reasoningEffort: "high",
+    });
+  });
+
+  test("keeps non-profile and qualified --to values as agent-label routes", () => {
+    expect(buildScoutAskRoute({
+      to: "reviewer",
+      currentDirectory: "/tmp/openscout",
+    })).toEqual({
       kind: "agent_label",
-      label: "Fable",
+      label: "reviewer",
+    });
+
+    expect(buildScoutAskRoute({
+      to: "fable.copy",
+      currentDirectory: "/tmp/openscout",
+    })).toEqual({
+      kind: "agent_label",
+      label: "fable.copy",
     });
   });
 

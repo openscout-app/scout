@@ -32,7 +32,6 @@ export type ComputerLauncherDeps = {
   uid?: number | null;
   isDirectory?: (path: string) => Promise<boolean>;
   isExecutable?: (path: string) => Promise<boolean>;
-  findBundlesByIdentifier?: () => Promise<string[]>;
   tryLaunchdKickstart?: (label: string, uid: number) => Promise<boolean>;
   launchBundle?: (bundlePath: string) => Promise<void>;
   probeReady: () => Promise<boolean>;
@@ -60,22 +59,6 @@ async function defaultIsExecutable(path: string): Promise<boolean> {
   }
 }
 
-async function defaultFindBundlesByIdentifier(): Promise<string[]> {
-  try {
-    const { stdout } = await execFileAsync(
-      "/usr/bin/mdfind",
-      [`kMDItemCFBundleIdentifier == '${SCOUT_COMPUTER_BUNDLE_ID}'`],
-      { timeout: 3_000 },
-    );
-    return stdout
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line.endsWith(".app"));
-  } catch {
-    return [];
-  }
-}
-
 async function defaultTryLaunchdKickstart(label: string, uid: number): Promise<boolean> {
   const target = `gui/${uid}/${label}`;
   try {
@@ -100,11 +83,10 @@ async function defaultLaunchBundle(bundlePath: string): Promise<void> {
 
 export async function resolveScoutComputerBundlePath(
   env: Record<string, string | undefined> = process.env,
-  deps: Pick<ComputerLauncherDeps, "isDirectory" | "isExecutable" | "findBundlesByIdentifier"> = {},
+  deps: Pick<ComputerLauncherDeps, "isDirectory" | "isExecutable"> = {},
 ): Promise<ComputerBundleResolution> {
   const isDirectory = deps.isDirectory ?? defaultIsDirectory;
   const isExecutable = deps.isExecutable ?? defaultIsExecutable;
-  const findBundles = deps.findBundlesByIdentifier ?? defaultFindBundlesByIdentifier;
 
   const override = env.SCOUT_COMPUTER_APP_PATH?.trim();
   const candidates: string[] = [];
@@ -119,8 +101,8 @@ export async function resolveScoutComputerBundlePath(
   if (override) {
     add(override);
   } else {
+    // Only check standard /Applications installs (never Spotlight/mdfind) so dev builds are not launched accidentally.
     for (const bundle of SCOUT_COMPUTER_STANDARD_BUNDLES) add(bundle);
-    for (const discovered of await findBundles()) add(discovered);
   }
 
   const skippedBroken: string[] = [];
@@ -137,7 +119,7 @@ export async function resolveScoutComputerBundlePath(
     return {
       ok: false,
       skippedBroken,
-      error: `ScoutComputer.app at ${skippedBroken[0]} has no executable (it may be mid-rebuild or damaged). Wait for any active build to finish or reinstall Scout Desktop.`,
+      error: `ScoutComputer.app at ${skippedBroken[0]} has no executable (it may be mid-rebuild or damaged). Wait for any active build to finish or run \`scout desktop install\`.`,
     };
   }
 
@@ -146,7 +128,7 @@ export async function resolveScoutComputerBundlePath(
     skippedBroken,
     error: override
       ? `ScoutComputer.app not found at SCOUT_COMPUTER_APP_PATH (${override}). Correct the path or unset SCOUT_COMPUTER_APP_PATH.`
-      : "ScoutComputer.app is not installed on this machine. Install Scout Desktop or set SCOUT_COMPUTER_APP_PATH.",
+      : "ScoutComputer.app is not installed in /Applications. Run `scout desktop install` or set SCOUT_COMPUTER_APP_PATH.",
   };
 }
 

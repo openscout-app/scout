@@ -901,13 +901,13 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
   function noAnswer(reply: HeldAgentReply): HostAgentComputerAnswer {
     switch (reply.failure) {
       case "busy":
-        return { status: 503, body: { error: "host_agent_busy", detail: "The runtime has too many Scout Computer calls waiting. Retry shortly." } };
+        return { status: 503, body: { error: "host_agent_busy", retryable: true, detail: "The runtime has too many Scout Computer calls waiting. Retry shortly.", next: "Retry the call shortly." } };
       case "timeout":
-        return { status: 502, body: { error: "host_agent_timeout", detail: "Scout Computer did not answer in time. Whether the call took effect is unknown; check before retrying." } };
+        return { status: 502, body: { error: "host_agent_timeout", retryable: true, detail: "Scout Computer did not answer in time. Whether the call took effect is unknown; check before retrying.", next: "Check state with scua_status before retrying." } };
       case "closed":
-        return { status: 503, body: { error: "host_agent_unavailable", detail: "The connection to Scout Computer closed. Its leases have ended; begin again." } };
+        return { status: 503, body: { error: "host_agent_unavailable", retryable: true, detail: "The connection to Scout Computer closed. Its leases have ended; begin again.", next: "Begin a new lease with scua_drive_begin and retry." } };
       default:
-        return { status: 503, body: { error: "host_agent_unavailable", detail: "Scout Computer is not running or not reachable on this machine." } };
+        return { status: 503, body: { error: "host_agent_unavailable", retryable: true, detail: "Scout Computer is not running or not reachable on this machine.", next: "Retry once or run `scout computer start` if it stays unreachable." } };
     }
   }
 
@@ -959,35 +959,54 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     const verdict = evaluateComputerPolicy(policy, { agent, local, identityVerified }, capability);
     if (verdict.effect === "allow") return null;
     const detail = capability === "live_desktop"
-      ? `Agent "${verdict.agent}" is not allowed to use Scout Computer on the live desktop by policy (${verdict.reason}). Use screen: "agent" for the off-screen Virtual Agent Space, or ask the operator to allow live_desktop.`
+      ? (verdict.identityVerified
+          ? `Agent "${verdict.agent}" is not allowed to use Scout Computer on the live desktop by policy (${verdict.reason}). Use screen: "agent" for the off-screen Agent Screen, or ask the operator to allow live_desktop.`
+          : `Unverified local session "${verdict.agent}" cannot use Scout Computer on the live desktop by policy (${verdict.reason}). Use screen: "agent" for the off-screen Agent Screen, or run as a Scout-verified session.`)
       : `Agent "${verdict.agent}" is not allowed to use Scout Computer capability "${capability}" by policy (${verdict.reason}).`;
+    const next = verdict.identityVerified
+      ? (capability === "live_desktop"
+          ? `Use screen: "agent" for the off-screen Agent Screen, or propose live desktop access via \`scout computer policy allow --agent ${verdict.agent} --capability live_desktop --propose --rationale "..."\`.`
+          : `Inspect with \`scout computer policy show\` or propose access via \`scout computer policy allow --agent ${verdict.agent} --capability ${capability} --propose --rationale "..."\`.`)
+      : (capability === "live_desktop"
+          ? `Use screen: "agent" for the off-screen Agent Screen, or inspect policy with \`scout computer policy show\`.`
+          : `Inspect policy with \`scout computer policy show\`.`);
     return {
       status: 403,
       body: {
         error: "computer_policy_denied",
+        retryable: false,
         detail,
         agent: verdict.agent,
+        identityVerified: verdict.identityVerified,
         capability,
         reason: verdict.reason,
-        next: `Inspect with \`scout computer policy check --agent ${verdict.agent} --capability ${capability}\` or propose access via \`scout computer policy allow --agent ${verdict.agent} --capability ${capability} --propose --rationale "..."\`.`,
+        next,
       },
     };
   }
 
-  function capabilityForRoute(key: string, input: Fields | undefined): ComputerPolicyCapability {
-    if (key === "POST /start") return "start";
+  /** Status, window-order, and auto-start are allowed whenever either agent_screen or live_desktop is permitted. */
+  function checkAnyComputerAccess(
+    input: Fields | undefined,
+    caller?: HostAgentComputerCaller,
+  ): HostAgentComputerAnswer | null {
+    const agentScreenDenied = checkPolicy("agent_screen", input, caller);
+    if (!agentScreenDenied) return null;
+    const liveDesktopDenied = checkPolicy("live_desktop", input, caller);
+    if (!liveDesktopDenied) return null;
+    return agentScreenDenied;
+  }
+
+  function capabilityForRoute(key: string, input: Fields | undefined): ComputerPolicyCapability | "any" {
     if (
-      key === "GET /capabilities"
+      key === "POST /start"
+      || key === "GET /capabilities"
       || key === "GET /drive/status"
       || key === "GET /allowances"
       || key === "GET /wm/windows"
       || key === "POST /windows/order"
-      || key === "POST /windows/list"
-      || key === "POST /inspect"
-      || key === "POST /ocr"
-      || key === "POST /screenshot"
     ) {
-      return "observe";
+      return "any";
     }
     if (key === "POST /drive/begin") {
       return input?.screen === "live" ? "live_desktop" : "agent_screen";
@@ -1007,7 +1026,7 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     input: Fields | undefined,
     caller?: HostAgentComputerCaller,
   ): Promise<HostAgentComputerAnswer> {
-    const denied = checkPolicy("start", input, caller);
+    const denied = checkAnyComputerAccess(input, caller);
     if (denied) return denied;
     const ping = await call!("ping", {}, { timeoutMs: 2_000 });
     if (ping.ok) {
@@ -1021,7 +1040,7 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     if (!launcher) {
       return {
         status: 503,
-        body: { error: "host_agent_unavailable", detail: "Scout Computer is not running and automatic launch is unavailable on this runtime." },
+        body: { error: "host_agent_unavailable", retryable: false, detail: "Scout Computer is not running and automatic launch is unavailable on this runtime." },
       };
     }
     const result = await launcher.ensureStarted({
@@ -1029,11 +1048,19 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
       timeoutMs: options.timeoutMs ?? 8_000,
     });
     if (!result.ok) {
+      const retryable = result.code === "host_agent_starting" || result.code === "host_agent_unavailable";
+      const next = result.code === "host_agent_starting"
+        ? "Retry the call in a moment; Scout Computer is warming up."
+        : result.code === "host_agent_not_installed"
+          ? "Install Scout Desktop (`scout desktop install`) or set SCOUT_COMPUTER_APP_PATH."
+          : undefined;
       return {
         status: 503,
         body: {
           error: result.code,
+          retryable,
           detail: result.detail,
+          ...(next ? { next } : {}),
           ...(result.bundlePath ? { bundlePath: result.bundlePath } : {}),
         },
       };
@@ -1057,23 +1084,29 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     if (methods) return methods;
     let reply = await call!("ping", {}, { timeoutMs: 3_000 });
     if (!reply.ok && reply.failure === "unreachable" && options.autoStart && launcher) {
-      // Only auto-start when policy permits "start".
-      if (!checkPolicy("start", options.input, options.caller)) {
+      // Auto-start whenever policy permits Scout Computer access.
+      if (!checkAnyComputerAccess(options.input, options.caller)) {
         const started = await launcher.ensureStarted({ wait: true, timeoutMs: 5_000 });
         if (!started.ok) {
-          return { status: 503, body: { error: started.code, detail: started.detail } };
+          const retryable = started.code === "host_agent_starting" || started.code === "host_agent_unavailable";
+          const next = started.code === "host_agent_starting"
+            ? "Retry the call in a moment; Scout Computer is warming up."
+            : started.code === "host_agent_not_installed"
+              ? "Install Scout Desktop (`scout desktop install`) or set SCOUT_COMPUTER_APP_PATH."
+              : undefined;
+          return { status: 503, body: { error: started.code, retryable, detail: started.detail, ...(next ? { next } : {}) } };
         }
         reply = await call!("ping", {}, { timeoutMs: 3_000 });
       }
     }
-    if (!reply.ok) return reply.failure ? noAnswer(reply) : { status: 503, body: { error: "host_agent_unavailable", detail: "Scout Computer did not answer ping." } };
+    if (!reply.ok) return reply.failure ? noAnswer(reply) : { status: 503, body: { error: "host_agent_unavailable", retryable: true, detail: "Scout Computer did not answer ping." } };
     const have = new Set((reply.result?.methods ?? "").split(",").map((name) => name.trim()).filter(Boolean));
     methods = have;
     return have;
   }
 
   const unsupported = (method: string): HostAgentComputerAnswer =>
-    ({ status: 503, body: { error: "host_agent_unsupported", detail: `This Scout Computer predates ${method}; update it.` } });
+    ({ status: 503, body: { error: "host_agent_unsupported", retryable: false, detail: `This Scout Computer predates ${method}; update it.` } });
 
   const leased = (have: ReadonlySet<string>) => LEASED_COMPUTER_METHODS.some((method) => have.has(method));
 
@@ -1318,7 +1351,10 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
             : undefined;
           return await ensureAgentStarted({ wait, timeoutMs }, inputFields, caller);
         }
-        const denied = checkPolicy(capabilityForRoute(key, inputFields), inputFields, caller);
+        const required = capabilityForRoute(key, inputFields);
+        const denied = required === "any"
+          ? checkAnyComputerAccess(inputFields, caller)
+          : checkPolicy(required, inputFields, caller);
         if (denied) return denied;
         if (key === "GET /capabilities") return await capabilities();
         if (key === "GET /drive/status") return await driveStatus();

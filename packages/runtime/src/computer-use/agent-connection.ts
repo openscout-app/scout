@@ -132,6 +132,7 @@ export class HeldComputerAgentConnection {
   private readonly connectTimeoutMs: number;
   private readonly defaultTimeoutMs: number;
   private readonly maxPending: number;
+  private lastEndpointDescription: string;
 
   constructor(options: HeldComputerAgentConnectionOptions = {}) {
     this.url = options.url ?? `ws://127.0.0.1:${Number(process.env.SCOUT_COMPUTER_PORT ?? 4319)}`;
@@ -144,6 +145,7 @@ export class HeldComputerAgentConnection {
     this.connectTimeoutMs = options.connectTimeoutMs ?? 1_500;
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? 10_000;
     this.maxPending = options.maxPending ?? 32;
+    this.lastEndpointDescription = this.preferUnixOnly && this.socketPath ? this.socketPath : this.url;
   }
 
   /** True while a socket is open. A lease begun earlier lives only as long as this stays true. */
@@ -165,7 +167,7 @@ export class HeldComputerAgentConnection {
     this.outstanding += 1;
     try {
       const socket = await this.ensureConnected();
-      if (!socket) return { ok: false, failure: "unreachable", error: `Scout Computer agent is not reachable at ${this.url}.` };
+      if (!socket) return { ok: false, failure: "unreachable", error: `Scout Computer agent is not reachable at ${this.lastEndpointDescription}.` };
       const token = await this.readToken().catch(() => undefined);
       if (this.socket !== socket) return { ok: false, failure: "closed", error: "Scout Computer agent connection closed." };
       const id = `scout-runtime-${randomUUID()}`;
@@ -205,13 +207,18 @@ export class HeldComputerAgentConnection {
 
   private async open(): Promise<AgentSocketLike | null> {
     if (this.socketPath && (this.preferUnixOnly || existsSync(this.socketPath))) {
-      const unixSocket = await this.openWith(() => this.connectUnix(this.socketPath!));
+      const unixTimeoutMs = this.preferUnixOnly ? this.connectTimeoutMs : Math.min(this.connectTimeoutMs, 400);
+      this.lastEndpointDescription = this.socketPath;
+      const unixSocket = await this.openWith(() => this.connectUnix(this.socketPath!), unixTimeoutMs);
       if (unixSocket || this.preferUnixOnly) return unixSocket;
+      this.lastEndpointDescription = `${this.socketPath} or ${this.url}`;
+      return this.openWith(() => this.connect(this.url), this.connectTimeoutMs);
     }
-    return this.openWith(() => this.connect(this.url));
+    this.lastEndpointDescription = this.url;
+    return this.openWith(() => this.connect(this.url), this.connectTimeoutMs);
   }
 
-  private openWith(factory: () => AgentSocketLike): Promise<AgentSocketLike | null> {
+  private openWith(factory: () => AgentSocketLike, timeoutMs = this.connectTimeoutMs): Promise<AgentSocketLike | null> {
     return new Promise((resolve) => {
       let settled = false;
       let socket: AgentSocketLike | undefined;
@@ -222,7 +229,7 @@ export class HeldComputerAgentConnection {
         try { socket?.close(); } catch { /* never opened */ }
         resolve(null);
       };
-      const timer = setTimeout(fail, this.connectTimeoutMs);
+      const timer = setTimeout(fail, timeoutMs);
       try {
         socket = factory();
       } catch {

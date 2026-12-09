@@ -71,7 +71,7 @@ describe("Scout Computer Unix NDJSON transport, on-demand launcher, and policy",
 
     let currentPolicy: ComputerPolicy = cloneDefaultComputerPolicy();
     currentPolicy = applyComputerPolicyChange(currentPolicy, {
-      upsertRule: { agent: "blocked-agent", effect: "deny", capabilities: ["start", "observe", "agent_screen"] },
+      upsertRule: { agent: "blocked-agent", effect: "deny", capabilities: ["agent_screen"] },
     });
     currentPolicy = applyComputerPolicyChange(currentPolicy, {
       upsertRule: { agent: "live-operator-agent", effect: "allow", capabilities: ["live_desktop"] },
@@ -83,7 +83,6 @@ describe("Scout Computer Unix NDJSON transport, on-demand launcher, and policy",
       tryLaunchdKickstart: async () => false,
       isDirectory: async (p) => p.includes("ScoutComputer.app"),
       isExecutable: async (p) => p.includes("ScoutComputer"),
-      findBundlesByIdentifier: async () => [],
       launchBundle: async () => {
         launchCalls += 1;
         agentRunning = true;
@@ -122,18 +121,22 @@ describe("Scout Computer Unix NDJSON transport, on-demand launcher, and policy",
 
     // 1. Blocked agent is refused BEFORE Scout Computer is ever launched.
     const deniedStart = await service.handle("POST /v1/host-agent/computer/start", {}, { agent: "blocked-agent", local: true });
-    expect(deniedStart).toMatchObject({ status: 403, body: { error: "computer_policy_denied", capability: "start", agent: "blocked-agent" } });
+    expect(deniedStart).toMatchObject({ status: 403, body: { error: "computer_policy_denied", retryable: false, capability: "agent_screen", agent: "blocked-agent" } });
     expect(launchCalls).toBe(0);
 
-    // 2. Default local agent is denied live_desktop without explicit allow (and still doesn't launch).
-    const deniedLive = await service.handle("POST /v1/host-agent/computer/drive/begin", {
+    // 2. Unverified local agent claiming "live-operator-agent" CANNOT borrow its exact-agent live_desktop allow.
+    const spoofedLive = await service.handle("POST /v1/host-agent/computer/drive/begin", {
       task: "click desktop",
-      agent: "claude",
+      agent: "live-operator-agent",
       targets: ["com.apple.Safari"],
       tiers: ["read"],
       screen: "live",
-    }, { agent: "claude", local: true });
-    expect(deniedLive).toMatchObject({ status: 403, body: { error: "computer_policy_denied", capability: "live_desktop", agent: "claude" } });
+    }, { agent: "live-operator-agent", local: true, identityVerified: false });
+    expect(spoofedLive).toMatchObject({
+      status: 403,
+      body: { error: "computer_policy_denied", retryable: false, capability: "live_desktop", identityVerified: false },
+    });
+    expect(String((spoofedLive.body as { next?: string }).next)).not.toContain("--propose");
     expect(launchCalls).toBe(0);
 
     // 3. Default local agent calling drive/begin on agent-screen auto-starts Scout Computer and succeeds!
@@ -148,16 +151,28 @@ describe("Scout Computer Unix NDJSON transport, on-demand launcher, and policy",
     expect(launchCalls).toBe(1);
     expect(agentRunning).toBe(true);
 
-    // 4. Agent explicitly allowed live_desktop succeeds on screen: "live".
+    // 4. Broker-verified agent explicitly allowed live_desktop succeeds on screen: "live".
     const allowedLive = await service.handle("POST /v1/host-agent/computer/drive/begin", {
       task: "assist operator",
       agent: "live-operator-agent",
       targets: ["com.apple.Safari"],
       tiers: ["read"],
       screen: "live",
-    }, { agent: "live-operator-agent", local: true });
+    }, { agent: "live-operator-agent", local: true, identityVerified: true });
     expect(allowedLive.status).toBe(200);
     expect(launchCalls).toBe(1);
+  });
+
+  test("HeldComputerAgentConnection reports the Unix socket path when Unix-only connection fails", async () => {
+    const conn = new HeldComputerAgentConnection({
+      socketPath: "/tmp/nonexistent-scout-computer-test.sock",
+      connectTimeoutMs: 100,
+    });
+    const reply = await conn.call("ping");
+    expect(reply.ok).toBe(false);
+    expect(reply.failure).toBe("unreachable");
+    expect(reply.error).toContain("/tmp/nonexistent-scout-computer-test.sock");
+    expect(reply.error).not.toContain("4319");
   });
 
   test("splits runtime_timeout, host_agent_starting, and computer_policy_denied instead of collapsing to host_agent_unavailable", async () => {
@@ -172,7 +187,7 @@ describe("Scout Computer Unix NDJSON transport, on-demand launcher, and policy",
     expect(slowStatus.reason).toContain("runtime_timeout");
 
     const slowWindows = await slowClient.listWindows();
-    expect(slowWindows).toMatchObject({ ok: false, data: { code: "runtime_timeout" } });
+    expect(slowWindows).toMatchObject({ ok: false, data: { code: "runtime_timeout", retryable: true } });
 
     const startingDetail = await readComputerRuntimeCapabilitiesDetailed(async () => ({
       status: 200,
@@ -218,8 +233,9 @@ describe("Scout Computer Unix NDJSON transport, on-demand launcher, and policy",
       store.write(state);
 
       const reloaded = new OperatorHubStore(hubPath);
-      expect(reloaded.evaluateComputer({ agent: "claude", local: true }, "live_desktop").effect).toBe("allow");
-      expect(reloaded.evaluateComputer({ agent: "other", local: true }, "live_desktop").effect).toBe("deny");
+      expect(reloaded.evaluateComputer({ agent: "claude", local: true, identityVerified: true }, "live_desktop").effect).toBe("allow");
+      expect(reloaded.evaluateComputer({ agent: "claude", local: true, identityVerified: false }, "live_desktop").effect).toBe("deny");
+      expect(reloaded.evaluateComputer({ agent: "other", local: true, identityVerified: true }, "live_desktop").effect).toBe("deny");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -3817,6 +3817,41 @@ describe("MCP crew role resolution and whoami summary", () => {
     expect(conflictingResult.isError).toBe(true);
   });
 
+  test("promotes bare launch profile names in MCP ask to into runtimeProfile", async () => {
+    const seen: Array<{ to?: string; runtimeProfile?: string; projectPath?: string }> = [];
+    const { client } = await connectTestServer({
+      scoutAskHandler: async (command) => {
+        seen.push({
+          to: command.to,
+          runtimeProfile: command.runtimeProfile,
+          projectPath: command.projectPath,
+        });
+        return {
+          ok: true,
+          state: "queued",
+          ids: { flightId: "flt-profile-to", taskId: "work-profile-to" },
+        };
+      },
+    });
+
+    const direct = await client.callTool({
+      name: "ask",
+      arguments: { to: "Fable", body: "Quick second opinion" },
+    });
+    expect(direct.isError).not.toBe(true);
+
+    const withProject = await client.callTool({
+      name: "ask",
+      arguments: { to: "@Opus", projectPath: "/tmp/other-repo", body: "Audit auth" },
+    });
+    expect(withProject.isError).not.toBe(true);
+
+    expect(seen).toEqual([
+      { to: undefined, runtimeProfile: "fable", projectPath: undefined },
+      { to: undefined, runtimeProfile: "opus", projectPath: "/tmp/other-repo" },
+    ]);
+  });
+
   test("never defaults MCP sender identity to operator outside a project", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "scout-mcp-sender-"));
     try {
