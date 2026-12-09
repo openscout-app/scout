@@ -2651,8 +2651,8 @@ if (process.env.OPENSCOUT_ATTACHMENTS_DISABLED !== "1" && !sqliteDisabled) {
           if (!page.length) break;
           for (const location of page) {
             signal?.throwIfAborted();
-            const archived = historicalReader.readLocation<MessageRecord>(location);
-            if (!runtime.conversation(archived.conversationId)) continue;
+            const archived = historicalReader.readLocationIfPresent<MessageRecord>(location);
+            if (!archived || !runtime.conversation(archived.conversationId)) continue;
             const current = await runtime.readMessage(archived.id) ?? (sqliteDisabled ? archived : (await projection.readMessages([archived.id])).get(archived.id));
             for (const attachment of current?.attachments ?? []) if (attachment.blob && candidates.has(attachment.blob.sha256)) found.add(attachment.blob.sha256);
           }

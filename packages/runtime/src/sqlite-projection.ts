@@ -708,10 +708,10 @@ export class RecoverableSQLiteProjection {
     const deleteEvent = store.writerDb.query("DELETE FROM events WHERE id=?1");
     let changed = 0;
     for (const id of entry.evicted.controlEventIds ?? []) {
-      const historical = this.historicalStore.read("control_event", id);
-      if (!historical) throw new Error("Indexed event cleanup receipt is missing.");
       const row = readEvent.get(id);
       if (!row) continue;
+      const historical = this.historicalStore.read("control_event", id);
+      if (!historical) throw new Error("Indexed event cleanup receipt is missing.");
       const current = { id: row.id, kind: row.kind, actorId: row.actor_id, ...(row.node_id === null ? {} : { nodeId: row.node_id }), ts: row.ts, payload: JSON.parse(row.payload_json) };
       if (!isDeepStrictEqual(historical, current)) { changed++; continue; }
       deleteEvent.run(id);

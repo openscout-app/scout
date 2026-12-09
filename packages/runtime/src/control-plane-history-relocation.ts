@@ -112,11 +112,19 @@ export class ControlPlaneHistoryRelocation {
         const recordLocation = locations.get(historicalRecordKey(target.kind, id));
         const rawLocation = locations.get(historicalRecordKey("sqlite_record", rawId(target.table, id)));
         if (!recordLocation || !rawLocation) continue;
-        // Reading both payloads proves the catalog receipt still identifies durable bytes.
-        history.readLocation(recordLocation);
-        const expected = history.readLocation<RawRecord>(rawLocation);
         const current = this.capture(target.table, id);
         if (!current) continue;
+        if ((target.kind === "message" || target.kind === "invocation")
+          && this.db.query("SELECT 1 FROM broker_history_anchors WHERE kind=?1 AND id=?2").get(target.kind, id)) {
+          continue;
+        }
+        // Reading both payloads proves the catalog receipt still identifies durable bytes.
+        // If storage pruning already evicted the historical partition, keep the hot row.
+        const publishedRecord = history.readLocationIfPresent(recordLocation);
+        const expected = history.readLocationIfPresent<RawRecord>(rawLocation);
+        if (!publishedRecord || !expected) {
+          blocked.push({ kind: target.kind, id, reason: "history partition evicted" }); continue;
+        }
         if (historicalRecordDigest(current) !== historicalRecordDigest(expected)) {
           blocked.push({ kind: target.kind, id, reason: "record or related rows changed after publication" }); continue;
         }
