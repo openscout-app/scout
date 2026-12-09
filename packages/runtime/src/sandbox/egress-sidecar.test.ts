@@ -671,7 +671,7 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
           return { stdout: "true|0|running\n", stderr: "", exitCode: 0 };
         }
         if (args.includes("exec") && args.includes("ctr-sidecar-456")) {
-          return { stdout: "", stderr: "", exitCode: 0 };
+          return { stdout: JSON.stringify({ ok: true, leaseId: "sbx-oci-1" }), stderr: "", exitCode: 0 };
         }
         if (args.includes("inspect")) {
           return { stdout: "ghcr.io/openscout/sandbox@sha256:abc123\n", stderr: "", exitCode: 0 };
@@ -895,7 +895,9 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
         if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-1\n", stderr: "", exitCode: 0 };
         if (args.includes("create") && args.some((a) => a.includes("role=harness"))) return { stdout: "ctr-h-1\n", stderr: "", exitCode: 0 };
         if (args.includes("inspect") && args.includes("ctr-sc-1")) return { stdout: "true|0|running\n", stderr: "", exitCode: 0 };
-        if (args.includes("exec") && args.includes("ctr-sc-1")) return { stdout: "", stderr: "", exitCode: 0 };
+        if (args.includes("exec") && args.includes("ctr-sc-1")) {
+          return { stdout: JSON.stringify({ ok: true, leaseId: "sbx-standalone-1" }), stderr: "", exitCode: 0 };
+        }
         return { stdout: "ok\n", stderr: "", exitCode: 0 };
       },
     });
@@ -948,7 +950,9 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
           if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-linux\n", stderr: "", exitCode: 0 };
           if (args.includes("create") && args.some((a) => a.includes("role=harness"))) return { stdout: "ctr-h-linux\n", stderr: "", exitCode: 0 };
           if (args.includes("inspect") && args.includes("ctr-sc-linux")) return { stdout: "true|0|running\n", stderr: "", exitCode: 0 };
-          if (args.includes("exec") && args.includes("ctr-sc-linux")) return { stdout: "", stderr: "", exitCode: 0 };
+          if (args.includes("exec") && args.includes("ctr-sc-linux")) {
+            return { stdout: JSON.stringify({ ok: true, leaseId: "sbx-linux-uid" }), stderr: "", exitCode: 0 };
+          }
           return { stdout: "ok\n", stderr: "", exitCode: 0 };
         },
       });
@@ -1064,8 +1068,7 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
         if (args.includes("logs") && args.includes("ctr-sc-nolog")) return { stdout: "", stderr: "", exitCode: 0 };
         if (args.includes("exec") && args.includes("ctr-sc-nolog")) {
           expect(args).toContain("http://scout-egress:18080/health");
-          expect(args).toContain("sbx-linux-uid");
-          return { stdout: "", stderr: "", exitCode: 0 };
+          return { stdout: JSON.stringify({ ok: true, leaseId: "sbx-linux-uid" }), stderr: "", exitCode: 0 };
         }
         return { stdout: "ok\n", stderr: "", exitCode: 0 };
       },
@@ -1075,16 +1078,64 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
     expect(noLogCmds.some((c) => c.includes("exec") && c.includes("http://scout-egress:18080/health"))).toBe(true);
     expect(noLogCmds.some((c) => c.includes("logs"))).toBe(false);
 
-    // 5. Distroless non-Bun sidecar with native OCI HEALTHCHECK (`starting` -> `healthy`) and disabled logs
-    // succeeds WITHOUT ever calling `docker exec` or `docker logs`.
+    // 4b. Mismatched top-level `leaseId` in `/health` JSON MUST be rejected even if the expected
+    // lease string appears in another field (e.g. `previous`).
+    const mismatchCmds: string[][] = [];
+    let mismatchBridgeCleaned = 0;
+    let mismatchClock = 1_000;
+    const ociMismatch = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      sidecarReadyTimeoutMs: 200,
+      sidecarReadyPollMs: 50,
+      now: () => mismatchClock,
+      sleep: async (ms) => {
+        mismatchClock += ms;
+      },
+      egressSidecar: {
+        image: "ghcr.io/openscout/egress-sidecar@sha256:def456",
+        listenPort: 18080,
+        prepareAuthBridge: async () => ({
+          hostSocketPath: sockPath,
+          cleanup: async () => {
+            mismatchBridgeCleaned += 1;
+          },
+        }),
+      },
+      runCommand: async (_bin, args) => {
+        mismatchCmds.push([...args]);
+        if (args.includes("network") && args.includes("create")) return { stdout: "net-mis-1\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-mis\n", stderr: "", exitCode: 0 };
+        if (args.includes("inspect") && args.includes("ctr-sc-mis")) return { stdout: "true|0|running||\n", stderr: "", exitCode: 0 };
+        if (args.includes("exec") && args.includes("ctr-sc-mis")) {
+          return {
+            stdout: JSON.stringify({ ok: true, leaseId: "lease-other", previous: "sbx-linux-uid" }),
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+    });
+    await expect(ociMismatch.create(linuxSpec)).rejects.toThrow(/did not match expected leaseId/);
+    expect(mismatchBridgeCleaned).toBe(1);
+    expect(mismatchCmds.some((c) => c.includes("rm") && c.includes("ctr-sc-mis"))).toBe(true);
+
+    // 5. Distroless non-Bun sidecar with default Docker HEALTHCHECK schedule (Interval=0 => 30s)
+    // and disabled logs waits past the 10s default timeout until healthy at t=31s without `exec`/`logs`.
     const distrolessCmds: string[][] = [];
-    let healthPolls = 0;
+    let simClock = 10_000;
     const ociDistroless = new OciSandboxProvider({
       defaultContext: "orbstack",
       hostPlatform: "darwin",
       hostArch: "arm64",
-      sidecarReadyTimeoutMs: 500,
-      sidecarReadyPollMs: 5,
+      sidecarReadyTimeoutMs: 10_000,
+      sidecarReadyPollMs: 1_000,
+      now: () => simClock,
+      sleep: async (ms) => {
+        simClock += ms;
+      },
       egressSidecar: {
         image: "ghcr.io/example/distroless-proxy@sha256:cafe01",
         listenPort: 18080,
@@ -1099,9 +1150,10 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
         if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-distro\n", stderr: "", exitCode: 0 };
         if (args.includes("create") && args.some((a) => a.includes("role=harness"))) return { stdout: "ctr-h-distro\n", stderr: "", exitCode: 0 };
         if (args.includes("inspect") && args.includes("ctr-sc-distro")) {
-          healthPolls += 1;
+          // Docker default HEALTHCHECK (Interval=0, StartInterval=0) becomes healthy at t=31s.
+          const elapsed = simClock - 10_000;
           return {
-            stdout: healthPolls === 1 ? "true|0|running|starting\n" : "true|0|running|healthy\n",
+            stdout: elapsed >= 31_000 ? "true|0|running|healthy|0|0\n" : "true|0|running|starting|0|0\n",
             stderr: "",
             exitCode: 0,
           };
@@ -1111,7 +1163,7 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
     });
     const distrolessHandle = await ociDistroless.create(linuxSpec);
     expect(distrolessHandle.sidecarResourceId).toBe("ctr-sc-distro");
-    expect(healthPolls).toBe(2);
+    expect(simClock - 10_000).toBe(31_000);
     expect(distrolessCmds.some((c) => c.includes("exec"))).toBe(false);
     expect(distrolessCmds.some((c) => c.includes("logs"))).toBe(false);
 

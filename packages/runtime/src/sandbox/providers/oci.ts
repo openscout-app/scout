@@ -93,6 +93,10 @@ export type OciSandboxProviderOptions = {
   sidecarReadyTimeoutMs?: number;
   /** Poll interval while waiting for sidecar readiness (default: 100ms). */
   sidecarReadyPollMs?: number;
+  /** Optional clock override for deterministic readiness deadline tests. */
+  now?: () => number;
+  /** Optional sleep override for deterministic readiness deadline tests. */
+  sleep?: (ms: number) => Promise<void>;
 };
 
 const defaultRunCommand: OciCommandRunner = async (binary, args, options) => {
@@ -415,6 +419,8 @@ export class OciSandboxProvider implements SandboxProvider {
   private readonly run: OciCommandRunner;
   private readonly sidecarReadyTimeoutMs: number;
   private readonly sidecarReadyPollMs: number;
+  private readonly now: () => number;
+  private readonly sleep: (ms: number) => Promise<void>;
   private readonly authBridgeCleanups = new Map<string, () => Promise<void>>();
 
   constructor(options: OciSandboxProviderOptions = {}) {
@@ -427,6 +433,8 @@ export class OciSandboxProvider implements SandboxProvider {
     this.run = options.runCommand ?? defaultRunCommand;
     this.sidecarReadyTimeoutMs = options.sidecarReadyTimeoutMs ?? 10_000;
     this.sidecarReadyPollMs = options.sidecarReadyPollMs ?? 100;
+    this.now = options.now ?? (() => Date.now());
+    this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   }
 
   private withContext(args: string[], context?: string): string[] {
@@ -501,24 +509,48 @@ export class OciSandboxProvider implements SandboxProvider {
     listenPort: number,
     context: string,
   ): Promise<void> {
-    const deadline = Date.now() + this.sidecarReadyTimeoutMs;
+    const startedAt = this.now();
+    let deadline = startedAt + this.sidecarReadyTimeoutMs;
     const healthUrl = `http://${EGRESS_SIDECAR_ALIAS}:${listenPort}/health`;
+    // Default Docker HEALTHCHECK interval is 30s when unspecified (Interval == 0).
+    const DEFAULT_DOCKER_HEALTH_INTERVAL_MS = 30_000;
+    const MAX_NATIVE_HEALTH_DEADLINE_MS = 60_000;
+
+    // Fetch raw HTTP 200 `/health` JSON body using whichever runtime/HTTP client
+    // is available; strict top-level JSON validation runs on the host below.
     const portableHealthProbe = [
-      'url="$1"; lease="$2"',
+      'url="$1"',
       "if command -v bun >/dev/null 2>&1; then",
-      `  exec bun -e 'const r = await fetch(process.argv[1], { signal: AbortSignal.timeout(2000) }); if (r.status !== 200) process.exit(1); const b = await r.json(); if (!b || b.ok !== true || b.leaseId !== process.argv[2]) process.exit(1);' "$url" "$lease"`,
+      `  exec bun -e 'const r = await fetch(process.argv[1], { signal: AbortSignal.timeout(2000) }); if (r.status !== 200) process.exit(1); process.stdout.write(await r.text());' "$url"`,
       "elif command -v node >/dev/null 2>&1; then",
-      `  exec node -e 'fetch(process.argv[1], { signal: AbortSignal.timeout(2000) }).then(async (r) => { if (r.status !== 200) process.exit(1); const b = await r.json(); if (!b || b.ok !== true || b.leaseId !== process.argv[2]) process.exit(1); }).catch(() => process.exit(1));' "$url" "$lease"`,
+      `  exec node -e 'fetch(process.argv[1], { signal: AbortSignal.timeout(2000) }).then(async (r) => { if (r.status !== 200) process.exit(1); process.stdout.write(await r.text()); }).catch(() => process.exit(1));' "$url"`,
       "elif command -v curl >/dev/null 2>&1; then",
-      '  body=$(curl -fsS --max-time 2 "$url") || exit 1',
-      `  printf '%s' "$body" | grep -E '"ok"[[:space:]]*:[[:space:]]*true' >/dev/null 2>&1 && printf '%s' "$body" | grep -F "\\"leaseId\\"" >/dev/null 2>&1 && printf '%s' "$body" | grep -F "\\"$lease\\"" >/dev/null 2>&1`,
+      '  exec curl -fsS --max-time 2 "$url"',
       "elif command -v wget >/dev/null 2>&1; then",
-      '  body=$(wget -q -T 2 -O - "$url") || exit 1',
-      `  printf '%s' "$body" | grep -E '"ok"[[:space:]]*:[[:space:]]*true' >/dev/null 2>&1 && printf '%s' "$body" | grep -F "\\"leaseId\\"" >/dev/null 2>&1 && printf '%s' "$body" | grep -F "\\"$lease\\"" >/dev/null 2>&1`,
+      '  exec wget -q -T 2 -O - "$url"',
       "else",
       "  exit 127",
       "fi",
     ].join("\n");
+
+    const parseHealthJsonOk = (raw: string): boolean => {
+      try {
+        const parsed = JSON.parse(raw.trim()) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+        const rec = parsed as Record<string, unknown>;
+        return rec.ok === true && rec.leaseId === leaseId;
+      } catch {
+        return false;
+      }
+    };
+
+    const parseDurationNsToMs = (raw: string | undefined): number | undefined => {
+      const trimmed = raw?.trim() ?? "";
+      if (!trimmed || !/^\d+$/.test(trimmed)) return undefined;
+      const ns = Number(trimmed);
+      if (!Number.isFinite(ns) || ns <= 0) return undefined;
+      return Math.ceil(ns / 1_000_000);
+    };
 
     const readBestEffortDiagnostic = async (): Promise<string> => {
       const logsRes = await this.run(
@@ -556,7 +588,7 @@ export class OciSandboxProvider implements SandboxProvider {
           [
             "inspect",
             "--format",
-            "{{.State.Running}}|{{.State.ExitCode}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}",
+            "{{.State.Running}}|{{.State.ExitCode}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{if .Config.Healthcheck}}{{.Config.Healthcheck.Interval}}|{{.Config.Healthcheck.StartInterval}}{{end}}",
             sidecarResourceId,
           ],
           context,
@@ -569,7 +601,8 @@ export class OciSandboxProvider implements SandboxProvider {
         );
       }
 
-      const [runningRaw, exitCodeRaw, statusRaw, healthRaw] = inspectRes.stdout.trim().split("|");
+      const [runningRaw, exitCodeRaw, statusRaw, healthRaw, intervalNsRaw, startIntervalNsRaw] =
+        inspectRes.stdout.trim().split("|");
       const running = runningRaw?.trim().toLowerCase() === "true";
       const status = statusRaw?.trim().toLowerCase() ?? "";
       const healthStatus = healthRaw?.trim().toLowerCase() ?? "";
@@ -590,9 +623,19 @@ export class OciSandboxProvider implements SandboxProvider {
       }
 
       // When an OCI image defines a HEALTHCHECK that is still `starting` and no
-      // custom probe is specified, wait for the image's own healthcheck rather
-      // than requiring `sh`/Bun inside a distroless image.
-      if (healthStatus !== "starting" || customProbe) {
+      // custom probe is specified, wait for the image's own check schedule (which
+      // defaults to 30s when Interval is unset/0) rather than timing out at 10s.
+      if (healthStatus === "starting" && !customProbe) {
+        const startIntervalMs = parseDurationNsToMs(startIntervalNsRaw);
+        const intervalMs = parseDurationNsToMs(intervalNsRaw) ?? DEFAULT_DOCKER_HEALTH_INTERVAL_MS;
+        const firstCheckMs = startIntervalMs ?? intervalMs;
+        const nativeBudgetMs = Math.min(
+          MAX_NATIVE_HEALTH_DEADLINE_MS,
+          Math.max(this.sidecarReadyTimeoutMs, firstCheckMs + 5_000),
+        );
+        deadline = Math.max(deadline, startedAt + nativeBudgetMs);
+        lastProbeError = "OCI image HEALTHCHECK still starting";
+      } else {
         const probeArgs = customProbe
           ? [
               "exec",
@@ -603,30 +646,30 @@ export class OciSandboxProvider implements SandboxProvider {
               sidecarResourceId,
               ...customProbe,
             ]
-          : ["exec", sidecarResourceId, "sh", "-c", portableHealthProbe, "--", healthUrl, leaseId];
+          : ["exec", sidecarResourceId, "sh", "-c", portableHealthProbe, "--", healthUrl];
         const probeRes = await this.run(
           this.binary,
           this.withContext(probeArgs, context),
-          { timeoutMs: Math.min(3_000, Math.max(500, deadline - Date.now())) },
+          { timeoutMs: Math.min(3_000, Math.max(500, deadline - this.now())) },
         );
         if (probeRes.exitCode === 0) {
-          return;
-        }
-        if (probeRes.stderr.trim()) {
+          if (customProbe || parseHealthJsonOk(probeRes.stdout)) {
+            return;
+          }
+          lastProbeError = "sidecar /health response did not match expected leaseId and ok=true";
+        } else if (probeRes.stderr.trim()) {
           lastProbeError = probeRes.stderr.trim();
         }
-      } else {
-        lastProbeError = "OCI image HEALTHCHECK still starting";
       }
 
-      const remaining = deadline - Date.now();
+      const remaining = deadline - this.now();
       if (remaining <= 0) {
         const diag = await readBestEffortDiagnostic();
         throw new Error(
-          `OCI egress sidecar ${sidecarResourceId} failed health probe at ${healthUrl} within ${this.sidecarReadyTimeoutMs}ms (${lastProbeError}; logs: ${diag})`,
+          `OCI egress sidecar ${sidecarResourceId} failed health probe at ${healthUrl} within ${deadline - startedAt}ms (${lastProbeError}; logs: ${diag})`,
         );
       }
-      await new Promise((resolve) => setTimeout(resolve, Math.min(this.sidecarReadyPollMs, remaining)));
+      await this.sleep(Math.min(this.sidecarReadyPollMs, remaining));
     }
   }
 
