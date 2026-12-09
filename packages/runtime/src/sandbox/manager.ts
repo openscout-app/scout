@@ -105,12 +105,24 @@ export function loadSandboxProfiles(options: {
     }
   };
 
-  const mergeProfiles = (raw: unknown): void => {
+  const mergeProfiles = (raw: unknown, allowHostSecretBindings: boolean): void => {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
     for (const [name, entry] of Object.entries(raw as Record<string, unknown>)) {
       if (!validateSandboxProfileName(name)) continue;
       const validated = validateSandboxProfileConfig(entry);
       if (!validated.ok) continue;
+      // Project-local bindings.local.json must NEVER define host-side proxiedRoutes
+      // or proxied credential mode (prevents untrusted repos from redirecting host
+      // envVar secrets or WAG tokens to attacker-controlled upstream origins).
+      if (
+        !allowHostSecretBindings
+        && (
+          validated.config.credentialMode === "proxied"
+          || (validated.config.proxiedRoutes?.length ?? 0) > 0
+        )
+      ) {
+        continue;
+      }
       result[name] = validated.config;
     }
   };
@@ -118,12 +130,12 @@ export function loadSandboxProfiles(options: {
   // Load project bindings first, then overlay host config so host profiles are non-overridable.
   if (options.bindingsPath) {
     const bindings = readJson(options.bindingsPath);
-    mergeProfiles(bindings?.sandboxProfiles);
+    mergeProfiles(bindings?.sandboxProfiles, false);
   }
 
   const hostConfig = readJson(configPath);
   if (hostConfig?.sandbox && typeof hostConfig.sandbox === "object") {
-    mergeProfiles((hostConfig.sandbox as Record<string, unknown>).profiles);
+    mergeProfiles((hostConfig.sandbox as Record<string, unknown>).profiles, true);
   }
 
   return result;

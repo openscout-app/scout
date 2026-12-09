@@ -40,6 +40,28 @@ export type OciCommandRunner = (
   options?: { timeoutMs?: number },
 ) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
 
+export type OciEgressAuthBridge = {
+  /** Host Unix domain socket path mounted ONLY into the sidecar container (never the harness). */
+  hostSocketPath: string;
+  /** Cleanup callback invoked on create rollback or destroy. */
+  cleanup?: () => Promise<void>;
+};
+
+export type OciEgressSidecarConfig = {
+  /** Pinned sidecar OCI image ref (digest preferred) running the Scout egress/auth/talkback proxy. */
+  image: string;
+  /** External Docker network attached to the sidecar's outbound interface (default: "bridge"). */
+  outboundNetwork?: string;
+  /** Listening port on the per-lease --internal network (default: 18080). */
+  listenPort?: number;
+  /**
+   * Optional host-side auth/talkback bridge preparer mounted ONLY into the
+   * sidecar container. Required before `proxied` credentials or container-
+   * reachable `talkback` are advertised as enforced.
+   */
+  prepareAuthBridge?: (spec: SandboxSpec) => Promise<OciEgressAuthBridge>;
+};
+
 export type OciSandboxProviderOptions = {
   /** Container engine CLI binary (default: "docker"). */
   binary?: string;
@@ -47,6 +69,8 @@ export type OciSandboxProviderOptions = {
   defaultContext?: string;
   /** Optional canonical root directory that `harnessHomeHostDir` must stay inside. */
   allowedHarnessHomeRoot?: string;
+  /** Optional egress/auth sidecar configuration enabling enforced `egress_allowlist` and `proxied` modes. */
+  egressSidecar?: OciEgressSidecarConfig;
   /** Host platform override for deterministic tests. */
   hostPlatform?: NodeJS.Platform;
   /** Host arch override for deterministic tests. */
@@ -258,19 +282,71 @@ export async function streamCopyOutProcess(
   return { ok: true, bytes: total, path: toHostPath };
 }
 
+const DEFAULT_EGRESS_SIDECAR_PORT = 18080;
+const EGRESS_SIDECAR_ALIAS = "scout-egress";
+
+type NormalizedOciEgressSidecarConfig = {
+  image: string;
+  outboundNetwork: string;
+  listenPort: number;
+  prepareAuthBridge?: OciEgressSidecarConfig["prepareAuthBridge"];
+};
+
+function validateOciEgressSidecarConfig(raw: OciEgressSidecarConfig): NormalizedOciEgressSidecarConfig {
+  const image = raw.image?.trim();
+  if (
+    !image
+    || image.length > 256
+    || image.startsWith("-")
+    || /[\s\0\r\n,]/.test(image)
+    || !/^[a-zA-Z0-9][a-zA-Z0-9._/@:+-]*$/.test(image)
+  ) {
+    throw new Error(`Invalid OCI egress sidecar image ref: ${String(raw.image)}`);
+  }
+  const outboundNetwork = (raw.outboundNetwork ?? "bridge").trim();
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(outboundNetwork)) {
+    throw new Error(`Invalid OCI egress sidecar outboundNetwork: ${outboundNetwork}`);
+  }
+  const listenPort = raw.listenPort ?? DEFAULT_EGRESS_SIDECAR_PORT;
+  if (!Number.isInteger(listenPort) || listenPort < 1 || listenPort > 65535) {
+    throw new Error(`Invalid OCI egress sidecar listenPort: ${String(raw.listenPort)}`);
+  }
+  return {
+    image,
+    outboundNetwork,
+    listenPort,
+    ...(raw.prepareAuthBridge ? { prepareAuthBridge: raw.prepareAuthBridge } : {}),
+  };
+}
+
+async function validateSidecarBridgeSocketPath(socketPath: string): Promise<string> {
+  if (!socketPath || !isAbsolute(socketPath) || /[,:\0\r\n]/.test(socketPath)) {
+    throw new Error(`Invalid sidecar bridge socket path: ${socketPath}`);
+  }
+  const resolved = resolve(socketPath);
+  const st = await lstat(resolved);
+  if (st.isSymbolicLink() || !st.isSocket()) {
+    throw new Error(`Sidecar bridge path must be an existing Unix socket (no symlinks): ${socketPath}`);
+  }
+  return resolved;
+}
+
 export class OciSandboxProvider implements SandboxProvider {
   readonly id = "oci" as const;
   private readonly binary: string;
   private readonly defaultContext?: string;
   private readonly allowedHarnessHomeRoot?: string;
+  private readonly egressSidecar?: NormalizedOciEgressSidecarConfig;
   private readonly hostPlatform: NodeJS.Platform;
   private readonly hostArch: string;
   private readonly run: OciCommandRunner;
+  private readonly authBridgeCleanups = new Map<string, () => Promise<void>>();
 
   constructor(options: OciSandboxProviderOptions = {}) {
     this.binary = options.binary ?? "docker";
     this.defaultContext = options.defaultContext;
     this.allowedHarnessHomeRoot = options.allowedHarnessHomeRoot;
+    this.egressSidecar = options.egressSidecar ? validateOciEgressSidecarConfig(options.egressSidecar) : undefined;
     this.hostPlatform = options.hostPlatform ?? process.platform;
     this.hostArch = options.hostArch ?? process.arch;
     this.run = options.runCommand ?? defaultRunCommand;
@@ -333,9 +409,11 @@ export class OciSandboxProvider implements SandboxProvider {
       hostPathsVisible.push(spec.harnessHomeHostDir);
     }
 
-    // Until the per-lease egress/auth sidecar is provisioned, only `network: "none"`
-    // carries `trust: "enforced"` for network restriction, and `proxied` credentials
-    // remain declared/advisory.
+    const hasSidecar = Boolean(this.egressSidecar);
+    const hasAuthBridge = Boolean(this.egressSidecar?.prepareAuthBridge);
+    const hasProxiedRoutes = (spec.config.proxiedRoutes?.length ?? 0) > 0;
+    const isNetworkIsolated = isNetworkNone || (networkMode === "egress_allowlist" && hasSidecar);
+
     const networkEnforcement = isNetworkNone
       ? {
           level: "container" as const,
@@ -343,11 +421,17 @@ export class OciSandboxProvider implements SandboxProvider {
           reason: "Container runs with --network none.",
         }
       : networkMode === "egress_allowlist"
-        ? {
-            level: "advisory" as const,
-            trust: "declared" as const,
-            reason: "Egress allowlisting requires a provisioned egress sidecar.",
-          }
+        ? hasSidecar
+          ? {
+              level: "container" as const,
+              trust: "enforced" as const,
+              reason: "Container runs on a per-lease --internal network behind a Scout egress sidecar enforcing the domain allowlist.",
+            }
+          : {
+              level: "advisory" as const,
+              trust: "declared" as const,
+              reason: "Egress allowlisting requires a provisioned egress sidecar.",
+            }
         : {
             level: "container" as const,
             trust: "enforced" as const,
@@ -355,11 +439,17 @@ export class OciSandboxProvider implements SandboxProvider {
           };
 
     const credentialEnforcement = credentialMode === "proxied"
-      ? {
-          level: "advisory" as const,
-          trust: "declared" as const,
-          reason: "Proxied credentials require a provisioned egress sidecar.",
-        }
+      ? hasSidecar && hasAuthBridge && hasProxiedRoutes && networkMode === "egress_allowlist"
+        ? {
+            level: "container" as const,
+            trust: "enforced" as const,
+            reason: "Host/sidecar auth proxy injects credentials outside the harness container on an isolated --internal network.",
+          }
+        : {
+            level: "advisory" as const,
+            trust: "declared" as const,
+            reason: "Proxied credentials require a provisioned egress sidecar with an auth bridge, proxiedRoutes, and network='egress_allowlist'.",
+          }
       : {
           level: "container" as const,
           trust: "enforced" as const,
@@ -394,9 +484,9 @@ export class OciSandboxProvider implements SandboxProvider {
       },
       network: {
         value: networkMode,
-        hostLoopbackReachable: !isNetworkNone,
-        lanReachable: !isNetworkNone,
-        tailnetReachable: !isNetworkNone,
+        hostLoopbackReachable: !isNetworkIsolated,
+        lanReachable: !isNetworkIsolated,
+        tailnetReachable: !isNetworkIsolated,
         ...(networkMode === "egress_allowlist" ? { egressAllow: [...(spec.config.egress ?? [])] } : {}),
         enforcement: networkEnforcement,
       },
@@ -424,15 +514,22 @@ export class OciSandboxProvider implements SandboxProvider {
       throw new Error(`Sandbox profile '${spec.profile}' requires an OCI image ref.`);
     }
     const networkMode: SandboxNetwork = spec.config.network ?? "none";
-    if (networkMode === "egress_allowlist") {
+    const credentialMode: SandboxCredentialMode = spec.config.credentialMode ?? "sandbox_signin";
+    const needsSidecar = networkMode === "egress_allowlist";
+    const proxiedRoutes = spec.config.proxiedRoutes ?? [];
+    if (credentialMode === "proxied" && networkMode !== "egress_allowlist") {
       throw new Error(
-        `Sandbox profile '${spec.profile}' requests network 'egress_allowlist', which is not provisioned until the egress sidecar is wired.`,
+        `Sandbox profile '${spec.profile}' requests credentialMode 'proxied', which requires network='egress_allowlist' and a provisioned egress sidecar.`,
       );
     }
-    const credentialMode: SandboxCredentialMode = spec.config.credentialMode ?? "sandbox_signin";
-    if (credentialMode === "proxied") {
+    if ((needsSidecar || credentialMode === "proxied") && !this.egressSidecar) {
       throw new Error(
-        `Sandbox profile '${spec.profile}' requests credentialMode 'proxied', which is not provisioned until the egress sidecar is wired.`,
+        `Sandbox profile '${spec.profile}' requests ${needsSidecar ? "network 'egress_allowlist'" : "credentialMode 'proxied'"}, which is not provisioned until the egress sidecar is wired.`,
+      );
+    }
+    if (credentialMode === "proxied" && (!this.egressSidecar?.prepareAuthBridge || proxiedRoutes.length === 0)) {
+      throw new Error(
+        `Sandbox profile '${spec.profile}' requests credentialMode 'proxied', which requires a configured sidecar auth bridge and at least one proxiedRoutes entry.`,
       );
     }
 
@@ -449,82 +546,245 @@ export class OciSandboxProvider implements SandboxProvider {
       );
     }
 
-    const createArgs: string[] = [
-      "create",
-      "--name",
-      containerName,
-      "--init",
-      "--cap-drop",
-      "ALL",
-      "--security-opt",
-      "no-new-privileges:true",
-      "--label",
-      `${SANDBOX_LABEL_KEYS.lease}=${spec.leaseId}`,
-      "--label",
-      `${SANDBOX_LABEL_KEYS.node}=${spec.ownerNodeId}`,
-      "--label",
-      `${SANDBOX_LABEL_KEYS.generation}=${spec.generation}`,
-      "--label",
-      `${SANDBOX_LABEL_KEYS.profile}=${spec.profile}`,
-      "--label",
-      `${SANDBOX_LABEL_KEYS.role}=harness`,
-      "--workdir",
-      "/workspace",
-    ];
+    let networkId: string | undefined;
+    let sidecarResourceId: string | undefined;
+    let egressProxyUrl: string | undefined;
+    let sidecarEnv: Record<string, string> | undefined;
+    let harnessResourceId: string | undefined;
+    let authBridge: OciEgressAuthBridge | undefined;
 
-    if (spec.config.cpus) {
-      createArgs.push("--cpus", String(spec.config.cpus));
-    }
-    if (spec.config.memoryMb) {
-      createArgs.push("--memory", `${spec.config.memoryMb}m`);
-    }
-    if (networkMode === "none") {
-      createArgs.push("--network", "none");
-    }
-    if (spec.config.profileVolume) {
-      createArgs.push("--mount", `type=volume,source=${spec.config.profileVolume},target=/scout-profile`);
-    }
-    if (canonicalHarnessHome) {
-      createArgs.push("--mount", `type=bind,source=${canonicalHarnessHome},target=/scout-harness-home`);
-    }
-    if (spec.talkbackUrl) {
-      createArgs.push("--env", `OPENSCOUT_TALKBACK_URL=${spec.talkbackUrl}`);
-    }
-
-    createArgs.push(imageRef, "sleep", "infinity");
-
-    const createRes = await this.run(this.binary, this.withContext(createArgs, context));
-    if (createRes.exitCode !== 0) {
-      throw new Error(`Failed to create OCI sandbox container ${containerName}: ${createRes.stderr.trim()}`);
-    }
-
-    const resourceId = createRes.stdout.trim();
-    if (!resourceId) {
-      throw new Error(`OCI sandbox container create returned empty container ID for ${containerName}.`);
-    }
-    const startRes = await this.run(this.binary, this.withContext(["start", resourceId], context));
-    if (startRes.exitCode !== 0) {
-      await this.run(this.binary, this.withContext(["rm", "-f", resourceId], context)).catch(() => undefined);
-      throw new Error(`Failed to start OCI sandbox container ${resourceId}: ${startRes.stderr.trim()}`);
-    }
-
-    const digestRes = await this.run(
-      this.binary,
-      this.withContext(["image", "inspect", "--format", "{{index .RepoDigests 0}}", imageRef], context),
-    );
-    const rawDigest = digestRes.exitCode === 0 ? digestRes.stdout.trim() : "";
-    const digest = rawDigest.includes("@sha256:") || rawDigest.startsWith("sha256:")
-      ? rawDigest
-      : undefined;
-
-    return {
-      leaseId: spec.leaseId,
-      provider: "oci",
-      resourceId,
-      ...(context ? { context } : {}),
-      image: { ref: imageRef, ...(digest ? { digest } : {}) },
-      declared,
+    const rollbackCreated = async () => {
+      if (harnessResourceId) {
+        await this.run(this.binary, this.withContext(["rm", "-f", harnessResourceId], context)).catch(() => undefined);
+      }
+      if (sidecarResourceId) {
+        await this.run(this.binary, this.withContext(["rm", "-f", sidecarResourceId], context)).catch(() => undefined);
+      }
+      if (networkId) {
+        await this.run(this.binary, this.withContext(["network", "rm", networkId], context)).catch(() => undefined);
+      }
+      if (authBridge?.cleanup) {
+        await authBridge.cleanup().catch(() => undefined);
+      }
     };
+
+    try {
+      if (needsSidecar && this.egressSidecar) {
+        const wantsBridge = credentialMode === "proxied" || proxiedRoutes.length > 0 || Boolean(spec.talkbackUrl);
+        let validatedBridgeSocket: string | undefined;
+        if (wantsBridge && this.egressSidecar.prepareAuthBridge) {
+          authBridge = await this.egressSidecar.prepareAuthBridge(spec);
+          validatedBridgeSocket = await validateSidecarBridgeSocketPath(authBridge.hostSocketPath);
+        }
+
+        const networkName = `scout-net-${leaseToken}-g${spec.generation}`;
+        const netRes = await this.run(
+          this.binary,
+          this.withContext([
+            "network",
+            "create",
+            "--internal",
+            "--label",
+            `${SANDBOX_LABEL_KEYS.lease}=${spec.leaseId}`,
+            "--label",
+            `${SANDBOX_LABEL_KEYS.node}=${spec.ownerNodeId}`,
+            "--label",
+            `${SANDBOX_LABEL_KEYS.generation}=${spec.generation}`,
+            "--label",
+            `${SANDBOX_LABEL_KEYS.profile}=${spec.profile}`,
+            networkName,
+          ], context),
+        );
+        if (netRes.exitCode !== 0 || !netRes.stdout.trim()) {
+          throw new Error(
+            `Failed to create internal OCI network ${networkName}: ${netRes.stderr.trim() || `exit ${netRes.exitCode}`}`,
+          );
+        }
+        networkId = netRes.stdout.trim();
+
+        const sidecarName = `scout-sbx-${leaseToken}-g${spec.generation}-sidecar`;
+        const sidecarCreateArgs: string[] = [
+          "create",
+          "--name",
+          sidecarName,
+          "--init",
+          "--cap-drop",
+          "ALL",
+          "--security-opt",
+          "no-new-privileges:true",
+          "--label",
+          `${SANDBOX_LABEL_KEYS.lease}=${spec.leaseId}`,
+          "--label",
+          `${SANDBOX_LABEL_KEYS.node}=${spec.ownerNodeId}`,
+          "--label",
+          `${SANDBOX_LABEL_KEYS.generation}=${spec.generation}`,
+          "--label",
+          `${SANDBOX_LABEL_KEYS.profile}=${spec.profile}`,
+          "--label",
+          `${SANDBOX_LABEL_KEYS.role}=sidecar`,
+          "--network",
+          networkId,
+          "--network-alias",
+          EGRESS_SIDECAR_ALIAS,
+          "--env",
+          `OPENSCOUT_SANDBOX_LEASE_ID=${spec.leaseId}`,
+          "--env",
+          `OPENSCOUT_EGRESS_PORT=${this.egressSidecar.listenPort}`,
+          "--env",
+          `OPENSCOUT_EGRESS_ALLOW=${(spec.config.egress ?? []).join(",")}`,
+        ];
+        if (validatedBridgeSocket) {
+          sidecarCreateArgs.push(
+            "--mount",
+            `type=bind,source=${validatedBridgeSocket},target=/run/scout-sidecar/bridge.sock`,
+            "--env",
+            "OPENSCOUT_SIDECAR_BRIDGE_SOCKET=/run/scout-sidecar/bridge.sock",
+            "--env",
+            `OPENSCOUT_PROXIED_ROUTE_IDS=${proxiedRoutes.map((r) => r.id).join(",")}`,
+          );
+        }
+        sidecarCreateArgs.push(this.egressSidecar.image);
+        const sidecarCreateRes = await this.run(this.binary, this.withContext(sidecarCreateArgs, context));
+        if (sidecarCreateRes.exitCode !== 0 || !sidecarCreateRes.stdout.trim()) {
+          throw new Error(
+            `Failed to create OCI egress sidecar ${sidecarName}: ${sidecarCreateRes.stderr.trim() || `exit ${sidecarCreateRes.exitCode}`}`,
+          );
+        }
+        sidecarResourceId = sidecarCreateRes.stdout.trim();
+
+        const connectRes = await this.run(
+          this.binary,
+          this.withContext(["network", "connect", this.egressSidecar.outboundNetwork, sidecarResourceId], context),
+        );
+        if (connectRes.exitCode !== 0) {
+          throw new Error(
+            `Failed to connect OCI egress sidecar ${sidecarResourceId} to ${this.egressSidecar.outboundNetwork}: ${connectRes.stderr.trim()}`,
+          );
+        }
+
+        const sidecarStartRes = await this.run(this.binary, this.withContext(["start", sidecarResourceId], context));
+        if (sidecarStartRes.exitCode !== 0) {
+          throw new Error(
+            `Failed to start OCI egress sidecar ${sidecarResourceId}: ${sidecarStartRes.stderr.trim()}`,
+          );
+        }
+
+        egressProxyUrl = `http://${EGRESS_SIDECAR_ALIAS}:${this.egressSidecar.listenPort}`;
+        sidecarEnv = {
+          HTTP_PROXY: egressProxyUrl,
+          HTTPS_PROXY: egressProxyUrl,
+          http_proxy: egressProxyUrl,
+          https_proxy: egressProxyUrl,
+          NO_PROXY: `${EGRESS_SIDECAR_ALIAS},localhost,127.0.0.1`,
+          no_proxy: `${EGRESS_SIDECAR_ALIAS},localhost,127.0.0.1`,
+        };
+        if (validatedBridgeSocket) {
+          for (const route of proxiedRoutes) {
+            if (route.baseUrlEnvVar) {
+              sidecarEnv[route.baseUrlEnvVar] = `${egressProxyUrl}/proxy/${route.id}`;
+            }
+          }
+          if (spec.talkbackUrl) {
+            sidecarEnv.OPENSCOUT_TALKBACK_URL = `${egressProxyUrl}/talkback`;
+          }
+        }
+      }
+
+      const createArgs: string[] = [
+        "create",
+        "--name",
+        containerName,
+        "--init",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges:true",
+        "--label",
+        `${SANDBOX_LABEL_KEYS.lease}=${spec.leaseId}`,
+        "--label",
+        `${SANDBOX_LABEL_KEYS.node}=${spec.ownerNodeId}`,
+        "--label",
+        `${SANDBOX_LABEL_KEYS.generation}=${spec.generation}`,
+        "--label",
+        `${SANDBOX_LABEL_KEYS.profile}=${spec.profile}`,
+        "--label",
+        `${SANDBOX_LABEL_KEYS.role}=harness`,
+        "--workdir",
+        "/workspace",
+      ];
+
+      if (spec.config.cpus) {
+        createArgs.push("--cpus", String(spec.config.cpus));
+      }
+      if (spec.config.memoryMb) {
+        createArgs.push("--memory", `${spec.config.memoryMb}m`);
+      }
+      if (networkMode === "none") {
+        createArgs.push("--network", "none");
+      } else if (networkId) {
+        createArgs.push("--network", networkId);
+      }
+      if (spec.config.profileVolume) {
+        createArgs.push("--mount", `type=volume,source=${spec.config.profileVolume},target=/scout-profile`);
+      }
+      if (canonicalHarnessHome) {
+        createArgs.push("--mount", `type=bind,source=${canonicalHarnessHome},target=/scout-harness-home`);
+      }
+      if (sidecarEnv) {
+        for (const [k, v] of Object.entries(sidecarEnv)) {
+          createArgs.push("--env", `${k}=${v}`);
+        }
+      } else if (spec.talkbackUrl) {
+        createArgs.push("--env", `OPENSCOUT_TALKBACK_URL=${spec.talkbackUrl}`);
+      }
+
+      createArgs.push(imageRef, "sleep", "infinity");
+
+      const createRes = await this.run(this.binary, this.withContext(createArgs, context));
+      if (createRes.exitCode !== 0) {
+        throw new Error(`Failed to create OCI sandbox container ${containerName}: ${createRes.stderr.trim()}`);
+      }
+
+      const resourceId = createRes.stdout.trim();
+      if (!resourceId) {
+        throw new Error(`OCI sandbox container create returned empty container ID for ${containerName}.`);
+      }
+      harnessResourceId = resourceId;
+
+      const startRes = await this.run(this.binary, this.withContext(["start", resourceId], context));
+      if (startRes.exitCode !== 0) {
+        throw new Error(`Failed to start OCI sandbox container ${resourceId}: ${startRes.stderr.trim()}`);
+      }
+
+      const digestRes = await this.run(
+        this.binary,
+        this.withContext(["image", "inspect", "--format", "{{index .RepoDigests 0}}", imageRef], context),
+      );
+      const rawDigest = digestRes.exitCode === 0 ? digestRes.stdout.trim() : "";
+      const digest = rawDigest.includes("@sha256:") || rawDigest.startsWith("sha256:")
+        ? rawDigest
+        : undefined;
+
+      if (authBridge?.cleanup) {
+        this.authBridgeCleanups.set(spec.leaseId, authBridge.cleanup);
+      }
+
+      return {
+        leaseId: spec.leaseId,
+        provider: "oci",
+        resourceId,
+        ...(context ? { context } : {}),
+        ...(networkId ? { networkId } : {}),
+        ...(sidecarResourceId ? { sidecarResourceId } : {}),
+        ...(egressProxyUrl ? { egressProxyUrl } : {}),
+        ...(sidecarEnv ? { sidecarEnv } : {}),
+        image: { ref: imageRef, ...(digest ? { digest } : {}) },
+        declared,
+      };
+    } catch (error) {
+      await rollbackCreated();
+      throw error;
+    }
   }
 
   async exec(handle: SandboxHandle, input: SandboxExecInput): Promise<SandboxProcess> {
@@ -627,6 +887,15 @@ export class OciSandboxProvider implements SandboxProvider {
       );
       if (netRes.exitCode !== 0 && !isEngineNotFoundError(netRes.stderr)) {
         errors.push(`network rm ${handle.networkId}: ${netRes.stderr.trim()}`);
+      }
+    }
+    const bridgeCleanup = this.authBridgeCleanups.get(handle.leaseId);
+    if (bridgeCleanup) {
+      try {
+        await bridgeCleanup();
+        this.authBridgeCleanups.delete(handle.leaseId);
+      } catch (err) {
+        errors.push(`auth bridge cleanup: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
     if (errors.length > 0) {

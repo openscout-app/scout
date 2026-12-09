@@ -35,6 +35,7 @@ export type SandboxTurnCommandBuilder = (input: {
   model?: string;
   talkbackUrl?: string;
   talkbackToken?: string;
+  egressProxyUrl?: string;
 }) => { command: string[]; env?: Record<string, string>; cwd?: string };
 
 export type ExecuteSandboxedTurnInput = {
@@ -547,20 +548,30 @@ export async function executeSandboxedTurn(
       }, intervalMs);
     }
 
+    const effectiveTalkbackUrl = handle.sidecarEnv?.OPENSCOUT_TALKBACK_URL ?? talkbackUrl;
     const built = input.buildCommand({
       leaseId,
       branch: sandboxBranch,
       prompt: input.prompt,
       harness: input.harness,
       model: input.model,
-      talkbackUrl,
+      talkbackUrl: effectiveTalkbackUrl,
       talkbackToken,
+      egressProxyUrl: handle.egressProxyUrl,
     });
 
-    const talkbackHost = talkbackUrl ? new URL(talkbackUrl).hostname : undefined;
-    const existingNoProxy = built.env?.NO_PROXY ?? built.env?.no_proxy;
+    const talkbackHost = effectiveTalkbackUrl ? new URL(effectiveTalkbackUrl).hostname : undefined;
+    const existingNoProxy = handle.sidecarEnv?.NO_PROXY ?? built.env?.NO_PROXY ?? built.env?.no_proxy;
     const mergedNoProxy = talkbackHost
-      ? [existingNoProxy, talkbackHost, "127.0.0.1", "localhost"].filter(Boolean).join(",")
+      ? Array.from(
+          new Set(
+            [existingNoProxy, talkbackHost, "127.0.0.1", "localhost"]
+              .filter(Boolean)
+              .flatMap((v) => String(v).split(","))
+              .map((v) => v.trim())
+              .filter(Boolean),
+          ),
+        ).join(",")
       : existingNoProxy;
 
     throwIfAborted(turnAbort.signal);
@@ -570,7 +581,8 @@ export async function executeSandboxedTurn(
       cwd: built.cwd ?? "/workspace",
       env: {
         ...(built.env ?? {}),
-        ...(talkbackUrl ? { OPENSCOUT_TALKBACK_URL: talkbackUrl } : {}),
+        ...(handle.sidecarEnv ?? {}),
+        ...(effectiveTalkbackUrl ? { OPENSCOUT_TALKBACK_URL: effectiveTalkbackUrl } : {}),
         ...(talkbackToken ? { OPENSCOUT_TALKBACK_TOKEN: talkbackToken } : {}),
         ...(mergedNoProxy ? { NO_PROXY: mergedNoProxy, no_proxy: mergedNoProxy } : {}),
       },

@@ -8,6 +8,12 @@
 
 import type { ScoutCapabilityEnforcement } from "./capability-matrix.js";
 import type { ScoutId } from "./common.js";
+import {
+  isPrivateOrLocalHostname,
+  isValidJwksUri,
+  isValidWorkloadIssuerUrl,
+  parseScopeList,
+} from "./workload-grant.js";
 
 export const SANDBOX_PROVIDER_IDS = [
   "host",
@@ -122,6 +128,41 @@ export type SandboxRequest = {
   require?: SandboxRequirement;
 };
 
+export type SandboxProxiedHeaderAuth = {
+  mode: "header";
+  /** HTTP header injected by the host/sidecar proxy (e.g. "x-api-key", "authorization"). */
+  headerName: string;
+  /** Optional prefix prepended to the host env value (e.g. "Bearer "). */
+  valuePrefix?: string;
+  /** Host environment variable name read only on the host/sidecar, never exposed to the sandbox. */
+  envVar: string;
+};
+
+export type SandboxProxiedWagAuth = {
+  mode: "wag";
+  /** Target Authorization Server issuer (`aud` claim on the minted `oauth-wag+jwt`). */
+  audience: string;
+  /** OAuth 2.0 RFC 7523 token endpoint where the sidecar exchanges the WAG assertion. */
+  tokenEndpoint: string;
+  /** Optional RFC 8707 `resource` indicator. */
+  resource?: string;
+  /** Optional space-delimited scopes requested during WAG token exchange. */
+  scope?: string;
+};
+
+export type SandboxProxiedAuth = SandboxProxiedHeaderAuth | SandboxProxiedWagAuth;
+
+export type SandboxProxiedRoute = {
+  /** Safe slug mounted at `/proxy/<id>/*` on the per-lease egress sidecar. */
+  id: string;
+  /** Target HTTPS origin (scheme + host + optional port, no path/query/userinfo). */
+  upstreamOrigin: string;
+  /** Optional harness env var pointed at the sidecar reverse-proxy route (e.g. "ANTHROPIC_BASE_URL"). */
+  baseUrlEnvVar?: string;
+  /** Authentication injected strictly outside the harness container. */
+  auth: SandboxProxiedAuth;
+};
+
 export type SandboxProfileConfig = {
   provider: SandboxProviderId;
   /** Engine-specific context (e.g. "orbstack", "default", "colima"). */
@@ -133,6 +174,8 @@ export type SandboxProfileConfig = {
   network?: SandboxNetwork;
   /** Outbound hostnames allowed when network === "egress_allowlist". */
   egress?: string[];
+  /** Reverse-proxied upstream routes whose credentials stay outside the sandbox. */
+  proxiedRoutes?: SandboxProxiedRoute[];
   credentialMode?: SandboxCredentialMode;
   /** Explicit allowlist of ignored workspace paths to copy into the sandbox (recorded as exposures). */
   workspaceInclude?: string[];
@@ -165,6 +208,10 @@ export type SandboxHandle = {
   context?: string;
   networkId?: string;
   sidecarResourceId?: string;
+  /** Container-reachable HTTP/CONNECT egress proxy URL when an egress sidecar is provisioned. */
+  egressProxyUrl?: string;
+  /** Environment variables injected by the provisioned sidecar (proxy URLs, base URL overrides, talkback URL). */
+  sidecarEnv?: Record<string, string>;
   image?: { ref: string; digest?: string };
   declared: SandboxCapabilities;
 };
@@ -437,6 +484,160 @@ const VALID_SANDBOX_CREDENTIAL_MODES = new Set<SandboxCredentialMode>([
   "none",
 ]);
 
+const SANDBOX_ROUTE_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const SANDBOX_ENV_VAR_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
+const SANDBOX_HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,64}$/;
+const SANDBOX_EGRESS_HOST_PATTERN = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?::(\d{1,5}))?$/i;
+const RESERVED_SANDBOX_BASE_URL_ENV_VARS = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "SHELL",
+  "TERM",
+  "PWD",
+  "TMPDIR",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "NODE_OPTIONS",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+  "OPENSCOUT_TALKBACK_URL",
+  "OPENSCOUT_TALKBACK_TOKEN",
+]);
+const FORBIDDEN_HEADER_AUTH_NAMES = new Set([
+  "host",
+  "content-length",
+  "transfer-encoding",
+  "connection",
+  "proxy-connection",
+  "upgrade",
+]);
+
+/**
+ * Validate a single egress allowlist entry (`hostname` or `hostname:port`).
+ * Rejects schemes, paths, wildcards, IP literals, loopback, link-local,
+ * RFC1918/4193, CGNAT/tailnet, `.local`, and `.internal` names.
+ */
+export function normalizeSandboxEgressHost(raw: unknown): { host: string; port?: number } | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed.length > 260 || /[\s\0/@?#*]/.test(trimmed)) return null;
+  const match = SANDBOX_EGRESS_HOST_PATTERN.exec(trimmed);
+  if (!match) return null;
+  const portRaw = match[1];
+  const host = portRaw ? trimmed.slice(0, -(portRaw.length + 1)) : trimmed;
+  if (isPrivateOrLocalHostname(host)) return null;
+  if (portRaw !== undefined) {
+    const port = Number.parseInt(portRaw, 10);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    return { host, port };
+  }
+  return { host };
+}
+
+function isValidHttpsOrigin(raw: unknown): raw is string {
+  if (typeof raw !== "string" || !isValidJwksUri(raw)) return false;
+  try {
+    const url = new URL(raw);
+    return url.protocol === "https:" && url.pathname === "/" && !url.search && !url.hash && !raw.endsWith("/");
+  } catch {
+    return false;
+  }
+}
+
+function validateSandboxProxiedRoutes(raw: unknown): string | null {
+  if (!Array.isArray(raw)) return "proxiedRoutes must be an array.";
+  if (raw.length > 32) return "proxiedRoutes cannot exceed 32 routes.";
+  const seenIds = new Set<string>();
+  const seenEnvVars = new Set<string>();
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      return "Each proxiedRoutes entry must be an object.";
+    }
+    const route = entry as Record<string, unknown>;
+    if (typeof route.id !== "string" || !SANDBOX_ROUTE_ID_PATTERN.test(route.id)) {
+      return `Invalid proxied route id: ${String(route.id)}`;
+    }
+    if (seenIds.has(route.id)) {
+      return `Duplicate proxied route id: ${route.id}`;
+    }
+    seenIds.add(route.id);
+
+    if (!isValidHttpsOrigin(route.upstreamOrigin)) {
+      return `Invalid proxied route upstreamOrigin (must be public HTTPS origin with no path): ${String(route.upstreamOrigin)}`;
+    }
+
+    if (route.baseUrlEnvVar !== undefined) {
+      if (
+        typeof route.baseUrlEnvVar !== "string"
+        || !SANDBOX_ENV_VAR_PATTERN.test(route.baseUrlEnvVar)
+        || RESERVED_SANDBOX_BASE_URL_ENV_VARS.has(route.baseUrlEnvVar)
+        || route.baseUrlEnvVar.startsWith("DYLD_")
+        || route.baseUrlEnvVar.startsWith("GIT_")
+      ) {
+        return `Invalid or reserved proxied route baseUrlEnvVar: ${String(route.baseUrlEnvVar)}`;
+      }
+      if (seenEnvVars.has(route.baseUrlEnvVar)) {
+        return `Duplicate proxied route baseUrlEnvVar: ${route.baseUrlEnvVar}`;
+      }
+      seenEnvVars.add(route.baseUrlEnvVar);
+    }
+
+    if (!route.auth || typeof route.auth !== "object" || Array.isArray(route.auth)) {
+      return `Proxied route '${route.id}' requires an auth configuration object.`;
+    }
+    const auth = route.auth as Record<string, unknown>;
+    if (auth.mode === "header") {
+      // Refuse inline secrets; credentials must be referenced by host envVar name only.
+      for (const key of Object.keys(auth)) {
+        if (!["mode", "headerName", "valuePrefix", "envVar"].includes(key)) {
+          return `Proxied route '${route.id}' header auth has unsupported field '${key}'.`;
+        }
+      }
+      if (
+        typeof auth.headerName !== "string"
+        || !SANDBOX_HEADER_NAME_PATTERN.test(auth.headerName)
+        || FORBIDDEN_HEADER_AUTH_NAMES.has(auth.headerName.toLowerCase())
+      ) {
+        return `Invalid proxied route '${route.id}' headerName: ${String(auth.headerName)}`;
+      }
+      if (typeof auth.envVar !== "string" || !SANDBOX_ENV_VAR_PATTERN.test(auth.envVar)) {
+        return `Invalid proxied route '${route.id}' envVar: ${String(auth.envVar)}`;
+      }
+      if (auth.valuePrefix !== undefined) {
+        if (typeof auth.valuePrefix !== "string" || auth.valuePrefix.length > 64 || /[\r\n\0]/.test(auth.valuePrefix)) {
+          return `Invalid proxied route '${route.id}' valuePrefix.`;
+        }
+      }
+    } else if (auth.mode === "wag") {
+      for (const key of Object.keys(auth)) {
+        if (!["mode", "audience", "tokenEndpoint", "resource", "scope"].includes(key)) {
+          return `Proxied route '${route.id}' WAG auth has unsupported field '${key}'.`;
+        }
+      }
+      if (!isValidWorkloadIssuerUrl(auth.audience)) {
+        return `Invalid proxied route '${route.id}' WAG audience: ${String(auth.audience)}`;
+      }
+      if (!isValidJwksUri(auth.tokenEndpoint)) {
+        return `Invalid proxied route '${route.id}' WAG tokenEndpoint: ${String(auth.tokenEndpoint)}`;
+      }
+      if (auth.resource !== undefined && !isValidWorkloadIssuerUrl(auth.resource)) {
+        return `Invalid proxied route '${route.id}' WAG resource: ${String(auth.resource)}`;
+      }
+      if (auth.scope !== undefined) {
+        if (typeof auth.scope !== "string" || parseScopeList(auth.scope) === null) {
+          return `Invalid proxied route '${route.id}' WAG scope.`;
+        }
+      }
+    } else {
+      return `Invalid proxied route '${route.id}' auth mode: ${String(auth.mode)}`;
+    }
+  }
+  return null;
+}
+
 /**
  * Validate a sandbox profile configuration before persisting or passing any
  * fields across a container/VM engine boundary. Rejects leading-dash values,
@@ -494,8 +695,15 @@ export function validateSandboxProfileConfig(raw: unknown): { ok: true; config: 
   }
 
   if (obj.egress !== undefined) {
-    if (!Array.isArray(obj.egress) || !obj.egress.every((entry) => typeof entry === "string" && entry.trim().length > 0 && !/[\s\0]/.test(entry))) {
-      return { ok: false, error: "Invalid sandbox egress allowlist." };
+    if (!Array.isArray(obj.egress) || !obj.egress.every((entry) => normalizeSandboxEgressHost(entry) !== null)) {
+      return { ok: false, error: "Invalid sandbox egress allowlist (entries must be public hostnames or host:port)." };
+    }
+  }
+
+  if (obj.proxiedRoutes !== undefined) {
+    const routeErr = validateSandboxProxiedRoutes(obj.proxiedRoutes);
+    if (routeErr) {
+      return { ok: false, error: routeErr };
     }
   }
 
