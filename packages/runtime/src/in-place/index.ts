@@ -1,6 +1,7 @@
 export {
   IN_PLACE_HOSTS,
   codexActivityFromRollout, codexActivityFromTranscript, codexThreadHeldByChatGPTApp, codexThreadHolderPids,
+  codexThreadLockHolders, parseCodexLockCandidates,
   deliverInPlace, findClaudeSessionOutsideScout, findCodexTranscript, findHerdrPaneForSession,
   isScoutBackgroundCopy, probeInPlace, probeInPlaceConfirmed, resolveInPlaceOrder,
   type BeforeKeystroke, type DeliverInPlaceDeps, type HerdrPaneMatch, type InPlaceActivity, type InPlaceDelivery,

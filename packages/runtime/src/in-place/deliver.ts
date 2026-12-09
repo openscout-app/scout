@@ -1028,6 +1028,7 @@ async function ttyForPid(pid: number): Promise<string | null> {
 }
 
 const CODEX_DESKTOP_PROCESS = /(?:^|\/)(?:Codex|ChatGPT)\.app\//u;
+const CODEX_LOCK_CANDIDATE_PROCESS = /(?:codex|chatgpt)/iu;
 const CODEX_APP_OPEN_SETTLE_MS = 1_200;
 const CODEX_APP_OPEN_TIMEOUT_MS = 8_000;
 
@@ -1035,11 +1036,26 @@ function codexHome(): string {
   return process.env.CODEX_HOME?.trim() || join(homedir(), ".codex");
 }
 
+/** Filters `ps -Ao pid=,command=` output to processes that can hold a Codex thread writer lock. */
+export function parseCodexLockCandidates(psOutput: string): Map<number, string> {
+  const candidates = new Map<number, string>();
+  for (const line of psOutput.split(/\r?\n/u)) {
+    const match = /^\s*(\d+)\s+(.+)$/u.exec(line);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const command = match[2]!.trim();
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    if (!CODEX_LOCK_CANDIDATE_PROCESS.test(command)) continue;
+    candidates.set(pid, command);
+  }
+  return candidates;
+}
+
 /**
  * Codex takes a per-thread writer lock under ~/.codex/thread-writer-locks.
  * Each holder is a process with the thread open, with its command line.
  */
-async function codexThreadLockHolders(sessionId: string): Promise<Array<{ pid: number; command: string }>> {
+export async function codexThreadLockHolders(sessionId: string): Promise<Array<{ pid: number; command: string }>> {
   if (!/^[0-9a-f-]{16,}$/iu.test(sessionId)) return [];
   const lock = join(codexHome(), "thread-writer-locks", `${sessionId}.lock`);
   try { await stat(lock); }
@@ -1047,9 +1063,23 @@ async function codexThreadLockHolders(sessionId: string): Promise<Array<{ pid: n
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw error;
   }
+
+  // Scope lsof to Codex/ChatGPT processes: scanning every open descriptor on macOS takes ~2s per call.
+  let candidates: Map<number, string> | null = null;
+  try {
+    const { stdout } = await execSystemFile("ps", ["-Ao", "pid=,command="], { timeoutMs: 2_000, maxStdoutBytes: 512 * 1024 });
+    candidates = parseCodexLockCandidates(stdout);
+    if (candidates.size === 0) return [];
+  } catch {
+    candidates = null;
+  }
+
+  const lsofArgs = candidates
+    ? ["-nP", "-a", "-p", [...candidates.keys()].join(","), "-t", lock]
+    : ["-nP", "-t", lock];
   let pids: string[] = [];
   try {
-    const { stdout } = await execSystemFile("lsof", ["-t", lock], { timeoutMs: 3_000, maxStdoutBytes: 4 * 1024 });
+    const { stdout } = await execSystemFile("lsof", lsofArgs, { timeoutMs: 3_000, maxStdoutBytes: 4 * 1024 });
     pids = stdout.split(/\s+/u).filter(Boolean);
   } catch (error) {
     const failure = error as { exitCode?: number; stderr?: string };
@@ -1057,10 +1087,16 @@ async function codexThreadLockHolders(sessionId: string): Promise<Array<{ pid: n
     throw error;
   }
   const holders: Array<{ pid: number; command: string }> = [];
-  for (const pid of pids) {
-    const { stdout } = await execSystemFile("ps", ["-p", pid, "-o", "command="], { timeoutMs: 2_000, maxStdoutBytes: 8 * 1024 })
+  for (const pidStr of pids) {
+    const pid = Number(pidStr);
+    const knownCommand = candidates?.get(pid);
+    if (knownCommand !== undefined) {
+      holders.push({ pid, command: knownCommand });
+      continue;
+    }
+    const { stdout } = await execSystemFile("ps", ["-p", pidStr, "-o", "command="], { timeoutMs: 2_000, maxStdoutBytes: 8 * 1024 })
       .catch(() => ({ stdout: "" }));
-    holders.push({ pid: Number(pid), command: stdout });
+    holders.push({ pid, command: stdout });
   }
   return holders;
 }

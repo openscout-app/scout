@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { ClaudeSessionRecord } from "../claude-session-records.js";
 import type { ComputerAgentCall } from "../computer-use/index.js";
 
-import { codexActivityFromRollout, codexActivityFromTranscript, deliverInPlace, probeInPlace, resolveInPlaceOrder, type DeliverInPlaceDeps } from "./deliver.js";
+import { codexActivityFromRollout, codexActivityFromTranscript, deliverInPlace, parseCodexLockCandidates, probeInPlace, resolveInPlaceOrder, type DeliverInPlaceDeps } from "./deliver.js";
 import { parseOrcaWorktreeAgents } from "./orca.js";
 import { innermostProcessHost, parseProcessHostEnv, processHostLocations } from "./process-host.js";
 
@@ -774,4 +774,19 @@ describe("the Scout channel", () => {
       askClaudeChannel: scout.askClaudeChannel, findClaudeRecord: async () => claudeRecord({ kind: "bg", status: "idle" }), ttyForPid: async () => "ttys014",
     }))).toEqual({ live: false, code: "not_live", held: true });
   });
+});
+
+test("parseCodexLockCandidates keeps Codex CLI and desktop app processes while skipping unrelated ones", () => {
+  const candidates = parseCodexLockCandidates([
+    "  101 /sbin/launchd",
+    " 50547 /opt/homebrew/bin/codex --full-auto",
+    " 50600 /Applications/Codex.app/Contents/MacOS/Codex",
+    " 50601 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT",
+    " 50700 /usr/bin/ssh mini",
+  ].join("\n"));
+  expect([...candidates.entries()]).toEqual([
+    [50547, "/opt/homebrew/bin/codex --full-auto"],
+    [50600, "/Applications/Codex.app/Contents/MacOS/Codex"],
+    [50601, "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"],
+  ]);
 });
