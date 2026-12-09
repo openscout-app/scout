@@ -671,7 +671,7 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
           return { stdout: "true|0|running\n", stderr: "", exitCode: 0 };
         }
         if (args.includes("exec") && args.includes("ctr-sidecar-456")) {
-          return { stdout: JSON.stringify({ ok: true, leaseId: "sbx-oci-1" }), stderr: "", exitCode: 0 };
+          return { stdout: `${JSON.stringify({ ok: true, leaseId: "sbx-oci-1" })}\n__SCOUT_HTTP_STATUS__:200`, stderr: "", exitCode: 0 };
         }
         if (args.includes("inspect")) {
           return { stdout: "ghcr.io/openscout/sandbox@sha256:abc123\n", stderr: "", exitCode: 0 };
@@ -896,7 +896,7 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
         if (args.includes("create") && args.some((a) => a.includes("role=harness"))) return { stdout: "ctr-h-1\n", stderr: "", exitCode: 0 };
         if (args.includes("inspect") && args.includes("ctr-sc-1")) return { stdout: "true|0|running\n", stderr: "", exitCode: 0 };
         if (args.includes("exec") && args.includes("ctr-sc-1")) {
-          return { stdout: JSON.stringify({ ok: true, leaseId: "sbx-standalone-1" }), stderr: "", exitCode: 0 };
+          return { stdout: `${JSON.stringify({ ok: true, leaseId: "sbx-standalone-1" })}\n__SCOUT_HTTP_STATUS__:200`, stderr: "", exitCode: 0 };
         }
         return { stdout: "ok\n", stderr: "", exitCode: 0 };
       },
@@ -951,7 +951,7 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
           if (args.includes("create") && args.some((a) => a.includes("role=harness"))) return { stdout: "ctr-h-linux\n", stderr: "", exitCode: 0 };
           if (args.includes("inspect") && args.includes("ctr-sc-linux")) return { stdout: "true|0|running\n", stderr: "", exitCode: 0 };
           if (args.includes("exec") && args.includes("ctr-sc-linux")) {
-            return { stdout: JSON.stringify({ ok: true, leaseId: "sbx-linux-uid" }), stderr: "", exitCode: 0 };
+            return { stdout: `${JSON.stringify({ ok: true, leaseId: "sbx-linux-uid" })}\n__SCOUT_HTTP_STATUS__:200`, stderr: "", exitCode: 0 };
           }
           return { stdout: "ok\n", stderr: "", exitCode: 0 };
         },
@@ -1068,7 +1068,7 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
         if (args.includes("logs") && args.includes("ctr-sc-nolog")) return { stdout: "", stderr: "", exitCode: 0 };
         if (args.includes("exec") && args.includes("ctr-sc-nolog")) {
           expect(args).toContain("http://scout-egress:18080/health");
-          return { stdout: JSON.stringify({ ok: true, leaseId: "sbx-linux-uid" }), stderr: "", exitCode: 0 };
+          return { stdout: `${JSON.stringify({ ok: true, leaseId: "sbx-linux-uid" })}\n__SCOUT_HTTP_STATUS__:200`, stderr: "", exitCode: 0 };
         }
         return { stdout: "ok\n", stderr: "", exitCode: 0 };
       },
@@ -1078,8 +1078,7 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
     expect(noLogCmds.some((c) => c.includes("exec") && c.includes("http://scout-egress:18080/health"))).toBe(true);
     expect(noLogCmds.some((c) => c.includes("logs"))).toBe(false);
 
-    // 4b. Mismatched top-level `leaseId` in `/health` JSON MUST be rejected even if the expected
-    // lease string appears in another field (e.g. `previous`).
+    // 4b. Mismatched top-level `leaseId` in `/health` JSON MUST be rejected even with HTTP 200.
     const mismatchCmds: string[][] = [];
     let mismatchBridgeCleaned = 0;
     let mismatchClock = 1_000;
@@ -1107,10 +1106,10 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
         mismatchCmds.push([...args]);
         if (args.includes("network") && args.includes("create")) return { stdout: "net-mis-1\n", stderr: "", exitCode: 0 };
         if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-mis\n", stderr: "", exitCode: 0 };
-        if (args.includes("inspect") && args.includes("ctr-sc-mis")) return { stdout: "true|0|running||\n", stderr: "", exitCode: 0 };
+        if (args.includes("inspect") && args.includes("ctr-sc-mis")) return { stdout: "true|0|running||null\n", stderr: "", exitCode: 0 };
         if (args.includes("exec") && args.includes("ctr-sc-mis")) {
           return {
-            stdout: JSON.stringify({ ok: true, leaseId: "lease-other", previous: "sbx-linux-uid" }),
+            stdout: `${JSON.stringify({ ok: true, leaseId: "lease-other", previous: "sbx-linux-uid" })}\n__SCOUT_HTTP_STATUS__:200`,
             stderr: "",
             exitCode: 0,
           };
@@ -1122,8 +1121,71 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
     expect(mismatchBridgeCleaned).toBe(1);
     expect(mismatchCmds.some((c) => c.includes("rm") && c.includes("ctr-sc-mis"))).toBe(true);
 
-    // 5. Distroless non-Bun sidecar with default Docker HEALTHCHECK schedule (Interval=0 => 30s)
-    // and disabled logs waits past the 10s default timeout until healthy at t=31s without `exec`/`logs`.
+    // 4c. Same valid JSON body with HTTP 202 Accepted MUST be rejected (strict HTTP 200 across curl/wget/bun/node).
+    let status202Clock = 1_000;
+    const ociStatus202 = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      sidecarReadyTimeoutMs: 200,
+      sidecarReadyPollMs: 50,
+      now: () => status202Clock,
+      sleep: async (ms) => {
+        status202Clock += ms;
+      },
+      egressSidecar: {
+        image: "ghcr.io/openscout/egress-sidecar@sha256:def456",
+        listenPort: 18080,
+        prepareAuthBridge: async () => ({
+          hostSocketPath: sockPath,
+          cleanup: async () => {},
+        }),
+      },
+      runCommand: async (_bin, args) => {
+        if (args.includes("network") && args.includes("create")) return { stdout: "net-202-1\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-202\n", stderr: "", exitCode: 0 };
+        if (args.includes("inspect") && args.includes("ctr-sc-202")) return { stdout: "true|0|running||null\n", stderr: "", exitCode: 0 };
+        if (args.includes("exec") && args.includes("ctr-sc-202")) {
+          return {
+            stdout: `${JSON.stringify({ ok: true, leaseId: "sbx-linux-uid" })}\n__SCOUT_HTTP_STATUS__:202`,
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+    });
+    await expect(ociStatus202.create(linuxSpec)).rejects.toThrow(/returned HTTP 202 \(expected 200\)/);
+
+    // 4d. `wget -S` response format (body on stdout, `HTTP/1.1 200 OK` on stderr) succeeds on 200 and rejects 202.
+    const ociWget200 = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      egressSidecar: {
+        image: "ghcr.io/openscout/egress-sidecar@sha256:def456",
+        listenPort: 18080,
+        prepareAuthBridge: async () => ({ hostSocketPath: sockPath, cleanup: async () => {} }),
+      },
+      runCommand: async (_bin, args) => {
+        if (args.includes("network") && args.includes("create")) return { stdout: "net-w200\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-w200\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=harness"))) return { stdout: "ctr-h-w200\n", stderr: "", exitCode: 0 };
+        if (args.includes("inspect") && args.includes("ctr-sc-w200")) return { stdout: "true|0|running||null\n", stderr: "", exitCode: 0 };
+        if (args.includes("exec") && args.includes("ctr-sc-w200")) {
+          return {
+            stdout: JSON.stringify({ ok: true, leaseId: "sbx-linux-uid" }),
+            stderr: "  HTTP/1.1 200 OK\n  Content-Type: application/json\n",
+            exitCode: 0,
+          };
+        }
+        return { stdout: "ok\n", stderr: "", exitCode: 0 };
+      },
+    });
+    expect((await ociWget200.create(linuxSpec)).sidecarResourceId).toBe("ctr-sc-w200");
+
+    // 5. Distroless non-Bun sidecar with custom 45s Docker HEALTHCHECK (`Interval: 45000000000` JSON ns,
+    // `StartPeriod: 0`, ignored `StartInterval: 1000000000`) and disabled logs waits past 35s until healthy at t=46s.
     const distrolessCmds: string[][] = [];
     let simClock = 10_000;
     const ociDistroless = new OciSandboxProvider({
@@ -1150,10 +1212,11 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
         if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-distro\n", stderr: "", exitCode: 0 };
         if (args.includes("create") && args.some((a) => a.includes("role=harness"))) return { stdout: "ctr-h-distro\n", stderr: "", exitCode: 0 };
         if (args.includes("inspect") && args.includes("ctr-sc-distro")) {
-          // Docker default HEALTHCHECK (Interval=0, StartInterval=0) becomes healthy at t=31s.
+          // 45s Interval in Go JSON nanoseconds; StartPeriod is 0 so StartInterval must be ignored.
+          const hcJson = JSON.stringify({ Interval: 45_000_000_000, StartPeriod: 0, StartInterval: 1_000_000_000 });
           const elapsed = simClock - 10_000;
           return {
-            stdout: elapsed >= 31_000 ? "true|0|running|healthy|0|0\n" : "true|0|running|starting|0|0\n",
+            stdout: elapsed >= 46_000 ? `true|0|running|healthy|${hcJson}\n` : `true|0|running|starting|${hcJson}\n`,
             stderr: "",
             exitCode: 0,
           };
@@ -1163,7 +1226,7 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
     });
     const distrolessHandle = await ociDistroless.create(linuxSpec);
     expect(distrolessHandle.sidecarResourceId).toBe("ctr-sc-distro");
-    expect(simClock - 10_000).toBe(31_000);
+    expect(simClock - 10_000).toBe(46_000);
     expect(distrolessCmds.some((c) => c.includes("exec"))).toBe(false);
     expect(distrolessCmds.some((c) => c.includes("logs"))).toBe(false);
 

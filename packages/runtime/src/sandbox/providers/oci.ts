@@ -516,40 +516,79 @@ export class OciSandboxProvider implements SandboxProvider {
     const DEFAULT_DOCKER_HEALTH_INTERVAL_MS = 30_000;
     const MAX_NATIVE_HEALTH_DEADLINE_MS = 60_000;
 
-    // Fetch raw HTTP 200 `/health` JSON body using whichever runtime/HTTP client
-    // is available; strict top-level JSON validation runs on the host below.
+    // Fetch raw `/health` response body + HTTP status using whichever runtime or
+    // HTTP client is available; exact HTTP 200 and strict top-level JSON
+    // validation run on the host below (zero temp files, read-only safe).
+    const STATUS_MARKER = "__SCOUT_HTTP_STATUS__:";
     const portableHealthProbe = [
       'url="$1"',
       "if command -v bun >/dev/null 2>&1; then",
-      `  exec bun -e 'const r = await fetch(process.argv[1], { signal: AbortSignal.timeout(2000) }); if (r.status !== 200) process.exit(1); process.stdout.write(await r.text());' "$url"`,
+      `  exec bun -e 'const r = await fetch(process.argv[1], { signal: AbortSignal.timeout(2000) }); process.stdout.write((await r.text()) + "\\n${STATUS_MARKER}" + r.status);' "$url"`,
       "elif command -v node >/dev/null 2>&1; then",
-      `  exec node -e 'fetch(process.argv[1], { signal: AbortSignal.timeout(2000) }).then(async (r) => { if (r.status !== 200) process.exit(1); process.stdout.write(await r.text()); }).catch(() => process.exit(1));' "$url"`,
+      `  exec node -e 'fetch(process.argv[1], { signal: AbortSignal.timeout(2000) }).then(async (r) => { process.stdout.write((await r.text()) + "\\n${STATUS_MARKER}" + r.status); }).catch(() => process.exit(1));' "$url"`,
       "elif command -v curl >/dev/null 2>&1; then",
-      '  exec curl -fsS --max-time 2 "$url"',
+      `  exec curl -sS --max-time 2 -w '\\n${STATUS_MARKER}%{http_code}' "$url"`,
       "elif command -v wget >/dev/null 2>&1; then",
-      '  exec wget -q -T 2 -O - "$url"',
+      '  exec wget -S -T 2 -O - "$url"',
       "else",
       "  exit 127",
       "fi",
     ].join("\n");
 
-    const parseHealthJsonOk = (raw: string): boolean => {
+    const parseHealthProbeResponse = (stdout: string, stderr: string): { ok: boolean; reason?: string } => {
+      let status: number | undefined;
+      let bodyText = stdout;
+      const markerIdx = stdout.lastIndexOf(STATUS_MARKER);
+      if (markerIdx >= 0) {
+        const statusRaw = stdout.slice(markerIdx + STATUS_MARKER.length).trim();
+        if (/^\d{3}$/.test(statusRaw)) {
+          status = Number.parseInt(statusRaw, 10);
+        }
+        bodyText = stdout.slice(0, markerIdx);
+      } else {
+        // `wget -S` emits server response headers (`HTTP/1.1 200 OK`) on stderr.
+        const matches = [...stderr.matchAll(/HTTP\/\d(?:\.\d)?\s+(\d{3})\b/gi)];
+        if (matches.length > 0) {
+          status = Number.parseInt(matches[matches.length - 1]![1]!, 10);
+        }
+      }
+      if (status !== 200) {
+        return {
+          ok: false,
+          reason: `sidecar /health returned HTTP ${status ?? "unknown"} (expected 200)`,
+        };
+      }
       try {
-        const parsed = JSON.parse(raw.trim()) as unknown;
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+        const parsed = JSON.parse(bodyText.trim()) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return { ok: false, reason: "sidecar /health body was not a JSON object" };
+        }
         const rec = parsed as Record<string, unknown>;
-        return rec.ok === true && rec.leaseId === leaseId;
+        if (rec.ok === true && rec.leaseId === leaseId) {
+          return { ok: true };
+        }
+        return { ok: false, reason: "sidecar /health response did not match expected leaseId and ok=true" };
       } catch {
-        return false;
+        return { ok: false, reason: "sidecar /health body was malformed JSON" };
       }
     };
 
-    const parseDurationNsToMs = (raw: string | undefined): number | undefined => {
-      const trimmed = raw?.trim() ?? "";
-      if (!trimmed || !/^\d+$/.test(trimmed)) return undefined;
-      const ns = Number(trimmed);
-      if (!Number.isFinite(ns) || ns <= 0) return undefined;
-      return Math.ceil(ns / 1_000_000);
+    const parseHealthcheckScheduleMs = (healthcheckJson: string): number => {
+      try {
+        const parsed = JSON.parse(healthcheckJson.trim() || "null") as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return DEFAULT_DOCKER_HEALTH_INTERVAL_MS;
+        }
+        const rec = parsed as Record<string, unknown>;
+        const toMs = (ns: unknown): number | undefined =>
+          typeof ns === "number" && Number.isFinite(ns) && ns > 0 ? Math.ceil(ns / 1_000_000) : undefined;
+        const intervalMs = toMs(rec.Interval) ?? DEFAULT_DOCKER_HEALTH_INTERVAL_MS;
+        const startPeriodMs = toMs(rec.StartPeriod) ?? 0;
+        const startIntervalMs = startPeriodMs > 0 ? toMs(rec.StartInterval) : undefined;
+        return startIntervalMs ?? intervalMs;
+      } catch {
+        return DEFAULT_DOCKER_HEALTH_INTERVAL_MS;
+      }
     };
 
     const readBestEffortDiagnostic = async (): Promise<string> => {
@@ -588,7 +627,7 @@ export class OciSandboxProvider implements SandboxProvider {
           [
             "inspect",
             "--format",
-            "{{.State.Running}}|{{.State.ExitCode}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{if .Config.Healthcheck}}{{.Config.Healthcheck.Interval}}|{{.Config.Healthcheck.StartInterval}}{{end}}",
+            "{{.State.Running}}|{{.State.ExitCode}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{json .Config.Healthcheck}}",
             sidecarResourceId,
           ],
           context,
@@ -601,8 +640,9 @@ export class OciSandboxProvider implements SandboxProvider {
         );
       }
 
-      const [runningRaw, exitCodeRaw, statusRaw, healthRaw, intervalNsRaw, startIntervalNsRaw] =
-        inspectRes.stdout.trim().split("|");
+      const rawParts = inspectRes.stdout.trim().split("|");
+      const [runningRaw, exitCodeRaw, statusRaw, healthRaw] = rawParts;
+      const healthcheckJson = rawParts.slice(4).join("|");
       const running = runningRaw?.trim().toLowerCase() === "true";
       const status = statusRaw?.trim().toLowerCase() ?? "";
       const healthStatus = healthRaw?.trim().toLowerCase() ?? "";
@@ -623,12 +663,11 @@ export class OciSandboxProvider implements SandboxProvider {
       }
 
       // When an OCI image defines a HEALTHCHECK that is still `starting` and no
-      // custom probe is specified, wait for the image's own check schedule (which
-      // defaults to 30s when Interval is unset/0) rather than timing out at 10s.
+      // custom probe is specified, wait for the image's own check schedule (using
+      // JSON numeric nanosecond durations; defaults to 30s when Interval is 0)
+      // rather than timing out at 10s.
       if (healthStatus === "starting" && !customProbe) {
-        const startIntervalMs = parseDurationNsToMs(startIntervalNsRaw);
-        const intervalMs = parseDurationNsToMs(intervalNsRaw) ?? DEFAULT_DOCKER_HEALTH_INTERVAL_MS;
-        const firstCheckMs = startIntervalMs ?? intervalMs;
+        const firstCheckMs = parseHealthcheckScheduleMs(healthcheckJson);
         const nativeBudgetMs = Math.min(
           MAX_NATIVE_HEALTH_DEADLINE_MS,
           Math.max(this.sidecarReadyTimeoutMs, firstCheckMs + 5_000),
@@ -653,10 +692,14 @@ export class OciSandboxProvider implements SandboxProvider {
           { timeoutMs: Math.min(3_000, Math.max(500, deadline - this.now())) },
         );
         if (probeRes.exitCode === 0) {
-          if (customProbe || parseHealthJsonOk(probeRes.stdout)) {
+          if (customProbe) {
             return;
           }
-          lastProbeError = "sidecar /health response did not match expected leaseId and ok=true";
+          const check = parseHealthProbeResponse(probeRes.stdout, probeRes.stderr);
+          if (check.ok) {
+            return;
+          }
+          lastProbeError = check.reason ?? "sidecar /health validation failed";
         } else if (probeRes.stderr.trim()) {
           lastProbeError = probeRes.stderr.trim();
         }
