@@ -128,6 +128,18 @@ describe("workload-grant protocol contract", () => {
       nowSeconds: now + 10,
     });
     expect(verified.claims.sub).toBe(baseClaims.sub);
+
+    // A JWK whose key_ops excludes "verify" must not be used for verification.
+    const noVerifyJwks: WorkloadGrantJwks = {
+      keys: [{ ...jwks.keys[0]!, key_ops: ["sign"] }],
+    };
+    await expect(
+      verifyWorkloadGrantWithJwks(token, noVerifyJwks, {
+        expectedIssuer: baseClaims.iss,
+        expectedAudience: CANONICAL_MCP_AUDIENCE,
+        nowSeconds: now + 10,
+      }),
+    ).rejects.toMatchObject({ code: "unknown_key" });
   });
 
   test("rejects signed unsupported JOSE crit extensions and enforces optional nbf claim", async () => {
@@ -239,12 +251,17 @@ describe("workload-grant protocol contract", () => {
 
     expect(isValidWorkloadIssuerUrl("https://id.openscout.app/m/abc")).toBe(true);
     expect(isValidWorkloadIssuerUrl("https://id.openscout.app/m/abc/")).toBe(false);
+    expect(isValidWorkloadIssuerUrl("https://id.openscout.app/m/abc?")).toBe(false);
+    expect(isValidWorkloadIssuerUrl("https://id.openscout.app/m/abc#")).toBe(false);
     expect(isValidWorkloadIssuerUrl("http://127.0.0.1:43110")).toBe(false);
     expect(isValidWorkloadIssuerUrl("http://127.0.0.1:43110", { allowLoopbackHttp: true })).toBe(true);
     expect(isValidWorkloadIssuerUrl("https://id.openscout.app/m/abc?x=1")).toBe(false);
 
     expect(isValidJwksUri("https://id.openscout.app/.well-known/jwks.json")).toBe(true);
     expect(isValidJwksUri("https://127.0.0.1/.well-known/jwks.json")).toBe(false);
+    expect(isValidJwksUri("https://localhost./.well-known/jwks.json")).toBe(false);
+    expect(isValidJwksUri("https://service.local./jwks.json")).toBe(false);
+    expect(isValidJwksUri("https://service.internal./jwks.json")).toBe(false);
     expect(isValidJwksUri("https://169.254.169.254/latest/meta-data")).toBe(false);
     expect(isValidJwksUri("https://10.0.0.5/jwks.json")).toBe(false);
     expect(isValidJwksUri("https://192.168.1.10/jwks.json")).toBe(false);

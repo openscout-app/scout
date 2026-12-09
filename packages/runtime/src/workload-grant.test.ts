@@ -182,6 +182,15 @@ describe("runtime workload-grant issuer and verifier", () => {
     });
     expect(verifiedOld.header.kid).toBe(initial.active.kid);
     expect(verifiedNew.header.kid).toBe(rotated.active.kid);
+
+    // Loosening file permissions or removing the key file must fail discovery closed (not keep serving cached keys).
+    const filePath = resolveWorkloadSigningKeyPath({ directory: dir });
+    chmodSync(filePath, 0o644);
+    expect(() => readJwks()).toThrow(/unsafe permissions/);
+    chmodSync(filePath, 0o600);
+    expect(readJwks().keys).toHaveLength(2);
+    rmSync(filePath);
+    expect(() => readJwks()).toThrow();
   });
 
   test("enforces single-use jti replay protection, refuses eviction on capacity exhaustion, and checks revocation", async () => {

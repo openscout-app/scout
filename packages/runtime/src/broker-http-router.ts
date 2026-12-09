@@ -2250,7 +2250,11 @@ export function createBrokerHttpRouter(
       json(response, 503, { error: "workload_grant_unavailable", detail: "workload signing keys are not configured" });
       return;
     }
-    json(response, 200, workloadGrantDiscovery.jwks());
+    try {
+      json(response, 200, workloadGrantDiscovery.jwks());
+    } catch {
+      json(response, 503, { error: "workload_grant_unavailable", detail: "workload signing keys are unavailable or failed validation" });
+    }
     return;
   }
 
@@ -2259,9 +2263,15 @@ export function createBrokerHttpRouter(
       json(response, 503, { error: "workload_grant_unavailable", detail: "workload signing keys are not configured" });
       return;
     }
-    json(response, 200, workloadIssuerMetadata(workloadGrantDiscovery.issuer, {
-      allowLoopbackHttp: workloadGrantDiscovery.allowLoopbackHttp ?? true,
-    }));
+    try {
+      // Confirm current signing keys are still valid before advertising discovery metadata.
+      workloadGrantDiscovery.jwks();
+      json(response, 200, workloadIssuerMetadata(workloadGrantDiscovery.issuer, {
+        allowLoopbackHttp: workloadGrantDiscovery.allowLoopbackHttp ?? true,
+      }));
+    } catch {
+      json(response, 503, { error: "workload_grant_unavailable", detail: "workload signing keys are unavailable or failed validation" });
+    }
     return;
   }
 

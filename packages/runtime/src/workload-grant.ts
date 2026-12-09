@@ -16,12 +16,14 @@ import {
   randomBytes,
   randomUUID,
   sign,
+  verify,
   type JsonWebKey,
 } from "node:crypto";
 import {
   chmodSync,
   closeSync,
   existsSync,
+  fstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -29,6 +31,8 @@ import {
   statSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
+  type Stats,
 } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -40,6 +44,7 @@ import {
   WORKLOAD_ID_PREFIX,
   WorkloadGrantError,
   bytesToBase64Url,
+  checkWorkloadGrantTime,
   encodeWorkloadGrantSigningInput,
   isValidWorkloadIssuerUrl,
   verifyWorkloadGrantWithJwks,
@@ -133,17 +138,23 @@ export function generateWorkloadSigningKeyRecord(now = Date.now()): WorkloadSign
   };
 }
 
+const KEY_CORRESPONDENCE_PROBE = Buffer.from("openscout-wag-key-correspondence-probe-v1", "utf8");
+
 function verifyKeyRecordCorrespondence(record: WorkloadSigningKeyRecord): boolean {
   try {
-    const derived = createPublicKey(
-      createPrivateKey({ key: record.privateJwk, format: "jwk" }),
-    ).export({ format: "jwk" }) as JsonWebKey;
-    return (
-      derived.kty === "EC"
-      && derived.crv === "P-256"
-      && derived.x === record.publicJwk.x
-      && derived.y === record.publicJwk.y
-    );
+    // Perform an actual sign/verify round trip rather than exporting the JWK
+    // public coordinates, because Node's JWK exporter can echo supplied x/y
+    // even when private scalar `d` does not correspond.
+    const privateKey = createPrivateKey({ key: record.privateJwk, format: "jwk" });
+    const publicKey = createPublicKey({ key: sanitizePublicJwk(record.publicJwk), format: "jwk" });
+    const sig = sign("sha256", KEY_CORRESPONDENCE_PROBE, {
+      key: privateKey,
+      dsaEncoding: "ieee-p1363",
+    });
+    return verify("sha256", KEY_CORRESPONDENCE_PROBE, {
+      key: publicKey,
+      dsaEncoding: "ieee-p1363",
+    }, sig);
   } catch {
     return false;
   }
@@ -195,9 +206,8 @@ function parseKeySet(raw: unknown): WorkloadSigningKeySet | null {
   };
 }
 
-function assertSafeKeyFilePermissions(filePath: string): void {
+function assertSafeKeyStat(st: Stats, filePath: string): void {
   if (process.platform === "win32") return;
-  const st = statSync(filePath);
   if ((st.mode & 0o077) !== 0) {
     throw new Error(
       `Refusing to load workload signing key set with unsafe permissions (${(st.mode & 0o777).toString(8)}): ${filePath}`,
@@ -205,27 +215,49 @@ function assertSafeKeyFilePermissions(filePath: string): void {
   }
 }
 
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 function withKeyFileLock<T>(filePath: string, fn: () => T): T {
   mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
   const lockPath = `${filePath}.lock`;
+  const ownerToken = `${process.pid}:${randomBytes(12).toString("hex")}`;
+  const ownerPayload = JSON.stringify({ pid: process.pid, token: ownerToken });
   let fd: number | null = null;
   for (let attempt = 0; attempt < LOCK_MAX_ATTEMPTS; attempt += 1) {
     try {
       fd = openSync(lockPath, "wx", 0o600);
+      writeSync(fd, ownerPayload);
       break;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== "EEXIST") throw error;
       try {
-        const st = statSync(lockPath);
-        if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+        const raw = readFileSync(lockPath, "utf8");
+        const parsed = JSON.parse(raw) as { pid?: unknown };
+        const ownerDead = typeof parsed.pid === "number" && !isProcessAlive(parsed.pid);
+        if (ownerDead) {
           unlinkSync(lockPath);
           continue;
         }
       } catch {
-        continue;
+        try {
+          const st = statSync(lockPath);
+          if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+            unlinkSync(lockPath);
+            continue;
+          }
+        } catch {
+          continue;
+        }
       }
-      // Brief synchronous wait before retrying lock acquisition.
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
     }
   }
@@ -238,8 +270,12 @@ function withKeyFileLock<T>(filePath: string, fn: () => T): T {
     try {
       closeSync(fd);
     } catch { /* ignore */ }
+    // Only unlink the lock if it still carries our own ownership token.
     try {
-      unlinkSync(lockPath);
+      const current = readFileSync(lockPath, "utf8");
+      if (current === ownerPayload) {
+        unlinkSync(lockPath);
+      }
     } catch { /* ignore */ }
   }
 }
@@ -264,13 +300,30 @@ export function resolveWorkloadSigningKeyPath(options: WorkloadSigningKeyStoreOp
   return join(directory, WORKLOAD_SIGNING_IDENTITY_FILE);
 }
 
-function readExistingKeySet(filePath: string): WorkloadSigningKeySet {
-  assertSafeKeyFilePermissions(filePath);
-  const parsed = parseKeySet(JSON.parse(readFileSync(filePath, "utf8")));
-  if (!parsed) {
-    throw new Error(`Corrupt or mismatched workload signing key set at ${filePath}`);
+function keyFileFingerprint(st: Stats): string {
+  return `${st.ino}:${st.mtimeMs}:${st.size}:${st.mode & 0o777}`;
+}
+
+function readExistingKeySetWithFingerprint(filePath: string): { keySet: WorkloadSigningKeySet; fingerprint: string } {
+  const fd = openSync(filePath, "r");
+  try {
+    const st = fstatSync(fd);
+    assertSafeKeyStat(st, filePath);
+    const content = readFileSync(fd, "utf8");
+    const parsed = parseKeySet(JSON.parse(content));
+    if (!parsed) {
+      throw new Error(`Corrupt or mismatched workload signing key set at ${filePath}`);
+    }
+    return { keySet: parsed, fingerprint: keyFileFingerprint(st) };
+  } finally {
+    try {
+      closeSync(fd);
+    } catch { /* ignore */ }
   }
-  return parsed;
+}
+
+function readExistingKeySet(filePath: string): WorkloadSigningKeySet {
+  return readExistingKeySetWithFingerprint(filePath).keySet;
 }
 
 export function loadOrCreateWorkloadSigningKeySet(
@@ -336,32 +389,31 @@ export function workloadSigningJwks(keySet: WorkloadSigningKeySet): WorkloadGran
 
 /**
  * Live JWKS reader backed by `workload-signing.json`: initializes the key set
- * on startup and reloads automatically when the file's mtime/ino changes after
- * rotation, so `/.well-known/jwks.json` never goes stale.
+ * on startup, fingerprints and reads from the same file descriptor, reloads
+ * automatically when rotated, and fails closed (dropping its cache and
+ * throwing) if the file is removed, becomes world/group-readable, or fails
+ * validation.
  */
 export function createWorkloadSigningJwksReader(
   options: WorkloadSigningKeyStoreOptions = {},
 ): () => WorkloadGrantJwks {
   const filePath = resolveWorkloadSigningKeyPath(options);
-  let cached = loadOrCreateWorkloadSigningKeySet(options);
-  let cachedSig = "";
-  try {
-    const st = statSync(filePath);
-    cachedSig = `${st.ino}:${st.mtimeMs}:${st.size}`;
-  } catch { /* ignore */ }
+  loadOrCreateWorkloadSigningKeySet(options);
+  let cached: { keySet: WorkloadSigningKeySet; fingerprint: string } | null =
+    readExistingKeySetWithFingerprint(filePath);
 
   return () => {
     try {
       const st = statSync(filePath);
-      const sig = `${st.ino}:${st.mtimeMs}:${st.size}`;
-      if (sig !== cachedSig) {
-        cached = readExistingKeySet(filePath);
-        cachedSig = sig;
+      const fingerprint = keyFileFingerprint(st);
+      if (!cached || fingerprint !== cached.fingerprint) {
+        cached = readExistingKeySetWithFingerprint(filePath);
       }
-    } catch {
-      // Keep last validated snapshot if stat transiently races with atomic rename.
+      return workloadSigningJwks(cached.keySet);
+    } catch (error) {
+      cached = null;
+      throw error;
     }
-    return workloadSigningJwks(cached);
   };
 }
 
@@ -495,6 +547,9 @@ export class WorkloadGrantReplayCache implements WorkloadGrantReplayGuard {
   constructor(private readonly maxEntries = DEFAULT_REPLAY_CACHE_MAX_ENTRIES) {}
 
   consume(issuer: string, jti: string, expiresAtSeconds: number, nowSeconds = Math.floor(Date.now() / 1000)): void {
+    if (!(nowSeconds < expiresAtSeconds)) {
+      throw new WorkloadGrantError("workload_grant_expired", "workload grant has expired");
+    }
     const key = `${issuer}\0${jti}`;
     const existing = this.seen.get(key);
     if (existing !== undefined && existing > nowSeconds) {
@@ -541,16 +596,20 @@ export async function verifyWorkloadAuthorizationGrant(
   token: string,
   input: VerifyRuntimeWorkloadGrantInput,
 ): Promise<{ header: WorkloadGrantHeader; claims: WorkloadGrantClaims }> {
-  const nowSeconds = input.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const initialNowSeconds = input.nowSeconds ?? Math.floor(Date.now() / 1000);
   const verified = await verifyWorkloadGrantWithJwks(token, input.jwks, {
     expectedIssuer: input.expectedIssuer,
     expectedAudience: input.expectedAudience,
-    nowSeconds,
+    nowSeconds: initialNowSeconds,
     allowLoopbackHttp: input.allowLoopbackHttp,
   });
   if (input.isRevoked && await input.isRevoked(verified.claims.iss, verified.claims.sub)) {
     throw new WorkloadGrantError("workload_grant_revoked", "workload subject has been revoked");
   }
-  await input.replayGuard.consume(verified.claims.iss, verified.claims.jti, verified.claims.exp, nowSeconds);
+  // Re-evaluate time at atomic redemption so a slow async revocation or
+  // verification check crossing `exp` cannot redeem an expired or pruned jti.
+  const redeemNowSeconds = input.nowSeconds ?? Math.floor(Date.now() / 1000);
+  checkWorkloadGrantTime(verified.claims, redeemNowSeconds);
+  await input.replayGuard.consume(verified.claims.iss, verified.claims.jti, verified.claims.exp, redeemNowSeconds);
   return verified;
 }

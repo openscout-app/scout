@@ -66,6 +66,7 @@ export type WorkloadGrantEcPublicJwk = {
   kid: string;
   use?: "sig";
   alg?: "ES256";
+  key_ops?: readonly string[];
 };
 
 export type WorkloadGrantOkpPublicJwk = {
@@ -75,6 +76,7 @@ export type WorkloadGrantOkpPublicJwk = {
   kid: string;
   use?: "sig";
   alg?: "EdDSA";
+  key_ops?: readonly string[];
 };
 
 export type WorkloadGrantPublicJwk = WorkloadGrantEcPublicJwk | WorkloadGrantOkpPublicJwk;
@@ -148,7 +150,7 @@ export function isWorkloadGrantAlgorithm(value: unknown): value is WorkloadGrant
 }
 
 function isLoopbackHostname(hostname: string): boolean {
-  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   return lower === "localhost" || lower === "127.0.0.1" || lower === "::1" || lower === "0:0:0:0:0:0:0:1";
 }
 
@@ -189,7 +191,7 @@ function parseIpv6Groups(raw: string): number[] | null {
 }
 
 function isPrivateOrLocalHostname(hostname: string): boolean {
-  const raw = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const raw = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   if (raw === "localhost" || raw.endsWith(".localhost") || raw.endsWith(".local") || raw.endsWith(".internal")) {
     return true;
   }
@@ -234,6 +236,8 @@ export function isValidWorkloadIssuerUrl(
     || value.length > 2048
     || value.trim() !== value
     || value.endsWith("/")
+    || value.includes("?")
+    || value.includes("#")
     || !isWellFormedUnicode(value)
   ) {
     return false;
@@ -504,7 +508,12 @@ export async function verifyWorkloadGrantWithJwks(
     throw new WorkloadGrantError("invalid_audience", "workload grant audience does not match expected audience");
   }
 
-  const keyEntry = jwks.keys.find((key) => key.kid === decoded.header.kid && (key.use === undefined || key.use === "sig"));
+  const keyEntry = jwks.keys.find(
+    (key) =>
+      key.kid === decoded.header.kid
+      && (key.use === undefined || key.use === "sig")
+      && (key.key_ops === undefined || (Array.isArray(key.key_ops) && key.key_ops.includes("verify"))),
+  );
   if (!keyEntry) {
     throw new WorkloadGrantError("unknown_key", `no signing key found for kid "${decoded.header.kid}"`);
   }

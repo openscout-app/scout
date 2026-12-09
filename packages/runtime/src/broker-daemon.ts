@@ -4793,7 +4793,7 @@ const routeRequest = createBrokerHttpRouter({
   onRoleStageController: (controller) => { roleStageController = controller; },
   verifyTurnCredential: verifyTurnCredentialHere,
   workloadGrantDiscovery: {
-    issuer: `http://${host}:${port}`,
+    issuer: process.env.OPENSCOUT_WORKLOAD_ISSUER?.trim() || `http://127.0.0.1:${port}`,
     jwks: readWorkloadSigningJwks,
     allowLoopbackHttp: true,
   },
