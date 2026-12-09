@@ -327,14 +327,14 @@ async function listJsonlFilesAsync(dir: string, pattern: RegExp = /\.jsonl$/u): 
 async function listRecentClaudeProjectTranscripts(
   root: string,
   scope: TailDiscoveryScope,
-): Promise<ClaudeTranscriptFile[]> {
+): Promise<ClaudeTranscriptFile[] | null> {
   const cutoff = Date.now() - discoveryWindowMs(scope);
   const found: ClaudeTranscriptFile[] = [];
   let projectDirs: string[] = [];
   try {
     projectDirs = await readdir(root);
   } catch {
-    return [];
+    return null;
   }
 
   for (const entry of projectDirs) {
@@ -642,10 +642,12 @@ export const ClaudeSource: TranscriptSource = {
   discoverProcesses(): Promise<DiscoveredProcess[]> {
     return discoverClaudeProcesses();
   },
+  // A readable projects directory can have no files inside the activity window.
+  discoveryAvailability: () => "available",
   async discoverTranscripts(_processes: DiscoveredProcess[], scope: TailDiscoveryScope = "shallow"): Promise<DiscoveredTranscript[]> {
-    // Async so a scan of many project folders never blocks the broker.
-    const files = (await Promise.all(claudeProjectRoots().map(({ root }) => listRecentClaudeProjectTranscripts(root, scope))))
-      .flat()
+    const scans = await Promise.all(claudeProjectRoots().map(({ root }) => listRecentClaudeProjectTranscripts(root, scope)));
+    if (scans.every(files => files === null)) throw new Error("No Claude projects directory could be read");
+    const files = scans.flatMap(files => files ?? [])
       .sort((a, b) => b.mtimeMs - a.mtimeMs)
       .slice(0, discoveryLimit(scope));
     const out: DiscoveredTranscript[] = [];
