@@ -190,6 +190,7 @@ export type BrokerJournalLiveCompactionOptions = {
   signal?: AbortSignal;
   historicalCleanupApplied?: boolean;
   historicalCleanupBoundary?: BrokerJournalReplayBoundary;
+  retainBarrierIds?: ReadonlySet<string>;
   minimumBytes?: number;
   minimumIntervalMs?: number;
   maxEntries?: number;
@@ -245,7 +246,39 @@ type DedupableJournalEntry =
   | BrokerJournalEntry & { kind: "agent.endpoint.delete" }
   | BrokerJournalEntry & { kind: "conversation.upsert" }
   | BrokerJournalEntry & { kind: "binding.upsert" }
+  | BrokerJournalEntry & { kind: "invocation.dispatch_job.record" }
+  | BrokerJournalEntry & { kind: "conversation.read_cursor.upsert" }
   | BrokerJournalEntry & { kind: "history.rotate" };
+
+const RETAINED_BARRIERS_PER_PROJECTION = 2;
+
+function recordRetainedBarrier(
+  streams: Map<string, Array<{ index: number; bytes: number }>>,
+  entry: Extract<BrokerJournalEntry, { kind: "journal.replay_barrier" }>,
+  index: number,
+  bytes: number,
+  retainBarrierIds?: ReadonlySet<string>,
+): number {
+  if (retainBarrierIds?.has(entry.barrier.id)) return 0;
+  const key = `${entry.barrier.projectionId}:${entry.barrier.projectionVersion}`;
+  const list = streams.get(key) ?? [];
+  list.push({ index, bytes });
+  streams.set(key, list);
+  if (list.length > RETAINED_BARRIERS_PER_PROJECTION) {
+    return list.shift()!.bytes;
+  }
+  return 0;
+}
+
+function collectRetainedBarrierIndices(
+  streams: Map<string, Array<{ index: number; bytes: number }>>,
+): Set<number> {
+  const retained = new Set<number>();
+  for (const list of streams.values()) {
+    for (const item of list) retained.add(item.index);
+  }
+  return retained;
+}
 
 type JournalVisitReport = {
   rawLines: number;
@@ -302,6 +335,8 @@ function historyRotationDropsEntry(
       if (kept.length === 0) return "all";
       return kept.length === entry.deliveries.length ? "none" : "partial";
     }
+    case "delivery.status.update":
+      return rotations.some((r) => r.deliveryIds.has(entry.deliveryId)) ? "all" : "none";
     case "delivery.attempt.record":
       return rotations.some((r) => r.deliveryAttemptIds.has(entry.attempt.id)) ? "all" : "none";
     case "collaboration.event.record":
@@ -431,6 +466,10 @@ function dedupeKey(entry: BrokerJournalEntry): string | null {
       return `${entry.kind}:${entry.conversation.id}`;
     case "binding.upsert":
       return `${entry.kind}:${entry.binding.id}`;
+    case "invocation.dispatch_job.record":
+      return `${entry.kind}:${entry.job.id}`;
+    case "conversation.read_cursor.upsert":
+      return `${entry.kind}:${entry.cursor.conversationId}:${entry.cursor.actorId}`;
     case "history.rotate":
       // One logical rotation stream — compaction keeps only the newest marker.
       return "history.rotate";
@@ -646,6 +685,7 @@ export class FileBackedBrokerJournal {
     const scanDeadline = start + maximumMs / 3;
     const scanStop = new Error("journal_compaction_scan_stop");
     const latest = new Map<string, number>(), encodedBytes = new Map<string, number>();
+    const barrierStreams = new Map<string, Array<{ index: number; bytes: number }>>();
     const rotations: AppliedHistoryRotation[] = [];
     let estimatedReclaimBytes = 0, trackedRotationIds = 0, scannedEndByte = 0, stoppedEarly = false;
     let cleanupThroughIndex = -1;
@@ -674,6 +714,8 @@ export class FileBackedBrokerJournal {
           if (key) {
             estimatedReclaimBytes += encodedBytes.get(key) ?? 0;
             latest.set(key, index); encodedBytes.set(key, bytes);
+          } else if (entry.kind === "journal.replay_barrier") {
+            estimatedReclaimBytes += recordRetainedBarrier(barrierStreams, entry, index, bytes, options.retainBarrierIds);
           }
           if (rotation) { rotations.push(rotation); trackedRotationIds += rotationIds; }
           scannedEndByte = physicalEndByte;
@@ -700,7 +742,16 @@ export class FileBackedBrokerJournal {
         if (stoppedEarly) return report("budget", "scan_budget", boundary.endByteExclusive, boundary.endByteExclusive, estimatedReclaimBytes);
         return report("skipped", "insufficient_reclaim", boundary.endByteExclusive, boundary.endByteExclusive, estimatedReclaimBytes);
       }
-      await this.rewriteCompactedEntries(latest, scanned.endByteExclusive, { boundary: scanned, rotations, dedupeFlights: false, checkBudget, cleanupThroughIndex });
+      const retainedBarrierIndices = collectRetainedBarrierIndices(barrierStreams);
+      await this.rewriteCompactedEntries(latest, scanned.endByteExclusive, {
+        boundary: scanned,
+        rotations,
+        dedupeFlights: false,
+        checkBudget,
+        cleanupThroughIndex,
+        retainedBarrierIndices,
+        retainBarrierIds: options.retainBarrierIds,
+      });
       // Generation refresh notices the inode change. Existing captures keep
       // their prior generation alive until their readers release it.
       await this.messageHistory?.refresh();
@@ -851,6 +902,7 @@ export class FileBackedBrokerJournal {
     this.startupSourceBytes = sourceBytes;
     const latestIndexByKey = new Map<string, number>();
     const latestEncodedBytesByKey = new Map<string, number>();
+    const barrierStreams = new Map<string, Array<{ index: number; bytes: number }>>();
     const lastFlightById = new Map<string, FlightRecord>();
     const scannedCurrentFlightIds = new Map<string, string>();
     const countsByKind: BrokerJournalLoadReport["countsByKind"] = {};
@@ -870,6 +922,8 @@ export class FileBackedBrokerJournal {
         }
         latestIndexByKey.set(key, index);
         latestEncodedBytesByKey.set(key, encodedLineBytes);
+      } else if (entry.kind === "journal.replay_barrier") {
+        estimatedReclaimBytes += recordRetainedBarrier(barrierStreams, entry, index, encodedLineBytes);
       }
       if (entry.kind === "flight.record") {
         const previous = lastFlightById.get(entry.flight.id);
@@ -910,10 +964,11 @@ export class FileBackedBrokerJournal {
     );
     const compactionRequired = compactionReason !== null;
 
+    const retainedBarrierIndices = collectRetainedBarrierIndices(barrierStreams);
     let compactionMs = 0;
     if (compactionRequired && !this.progressiveStartup) {
       const compactionStartedAt = Date.now();
-      await this.compactStartupJournal(latestIndexByKey);
+      await this.compactStartupJournal(latestIndexByKey, undefined, retainedBarrierIndices);
       compactionMs = Date.now() - compactionStartedAt;
       this.startupCompactionMs = compactionMs;
     }
@@ -924,7 +979,7 @@ export class FileBackedBrokerJournal {
     this.finishStartupWork = !this.progressiveStartup ? undefined : async () => {
       if (compactionRequired && this.progressiveStartup) {
         const start = Date.now();
-        await this.compactStartupJournal(latestIndexByKey, sourceBytes);
+        await this.compactStartupJournal(latestIndexByKey, sourceBytes, retainedBarrierIndices);
         this.startupCompactionMs = Date.now() - start;
         // The load report was published before this deferred compaction ran —
         // fold the real numbers back in so consumers do not read `compaction
@@ -1266,7 +1321,10 @@ export class FileBackedBrokerJournal {
         preparationError = error;
         return;
       }
-      const encoded = this.eventThinner.encode(retained);
+      const normalizedForEncoding = retained.map((entry) => (
+        entry.kind === "flight.record" ? { ...entry, flight: projectFlightRecord(entry.flight) } : entry
+      ));
+      const encoded = this.eventThinner.encode(normalizedForEncoding);
       const payload = encodeJournalEntries(encoded.entries);
       if (this.memoryMaintenance) acceptedEncodedBytes = Buffer.byteLength(payload, "utf8");
       await this.appendLines(payload);
@@ -1893,9 +1951,13 @@ export class FileBackedBrokerJournal {
     return report;
   }
 
-  private async compactStartupJournal(latestIndexByKey: Map<string, number>, prefixBytes?: number): Promise<void> {
+  private async compactStartupJournal(
+    latestIndexByKey: Map<string, number>,
+    prefixBytes?: number,
+    retainedBarrierIndices?: ReadonlySet<number>,
+  ): Promise<void> {
     try {
-      await this.rewriteCompactedEntries(latestIndexByKey, prefixBytes);
+      await this.rewriteCompactedEntries(latestIndexByKey, prefixBytes, undefined, retainedBarrierIndices);
     } catch (error) {
       // Capacity failure while writing the disposable replacement cannot
       // invalidate the original journal we already replayed. Preserve it and
@@ -1908,8 +1970,14 @@ export class FileBackedBrokerJournal {
   }
 
   private async rewriteCompactedEntries(latestIndexByKey: Map<string, number>, prefixBytes?: number, live?: {
-    boundary: BrokerJournalReplayBoundary; rotations: AppliedHistoryRotation[]; dedupeFlights: boolean; checkBudget: () => void; cleanupThroughIndex: number;
-  }): Promise<void> {
+    boundary: BrokerJournalReplayBoundary;
+    rotations: AppliedHistoryRotation[];
+    dedupeFlights: boolean;
+    checkBudget: () => void;
+    cleanupThroughIndex: number;
+    retainedBarrierIndices?: ReadonlySet<number>;
+    retainBarrierIds?: ReadonlySet<string>;
+  }, startupRetainedBarrierIndices?: ReadonlySet<number>): Promise<void> {
     await mkdir(dirname(this.filePath), { recursive: true });
     const temporaryPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
     // Observe open/write failures through awaited operations. A WriteStream can
@@ -1966,7 +2034,13 @@ export class FileBackedBrokerJournal {
           }
         }
 
-        if (entry.kind === "flight.record" && live?.dedupeFlights !== false) {
+        if (entry.kind === "journal.replay_barrier") {
+          const retainedIndices = live?.retainedBarrierIndices ?? startupRetainedBarrierIndices;
+          const keepById = live?.retainBarrierIds?.has(entry.barrier.id) === true;
+          if (retainedIndices && !retainedIndices.has(index) && !keepById) {
+            return;
+          }
+        } else if (entry.kind === "flight.record" && live?.dedupeFlights !== false) {
           const previous = lastFlightById.get(entry.flight.id);
           lastFlightById.set(entry.flight.id, entry.flight);
           const changesCurrent = !entry.preserveCurrent && compactedCurrentFlightIds.get(entry.flight.invocationId) !== entry.flight.id;

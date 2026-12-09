@@ -3,6 +3,7 @@ import { appendFile, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import * as fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { projectFlightRecord } from "@openscout/protocol";
 import { FileBackedBrokerJournal, type BrokerJournalEntry } from "./broker-journal.js";
 import { BrokerMessageHistory } from "./broker-message-history.js";
 import { readMessageRecord } from "./broker-message-records.js";
@@ -220,4 +221,138 @@ test("a scan budget that lands inside a batch keeps every entry of that batch", 
   const restored = new FileBackedBrokerJournal(path); await restored.load();
   expect(Object.keys(restored.snapshot().actors).sort()).toEqual(["a", "b", "c", "d"]);
   expect(restored.snapshot().actors.a?.displayName).toBe("2");
+});
+
+test("compaction collapses superseded replay barriers per projection stream while preserving explicit retained barriers", async () => {
+  const { journal } = await setup();
+  for (let i = 1; i <= 5; i++) {
+    await journal.captureReplayBoundary({
+      barrier: { id: `cp-${i}`, projectionId: "control-plane", projectionVersion: 1, createdAt: i },
+    });
+  }
+  for (let i = 1; i <= 3; i++) {
+    await journal.captureReplayBoundary({
+      barrier: { id: `js-${i}`, projectionId: "jetstream-publisher", projectionVersion: 1, createdAt: i },
+    });
+  }
+
+  const report = await journal.compactIfNeeded({ ...compact, retainBarrierIds: new Set(["cp-1"]) });
+  expect(report.state).toBe("compacted");
+  const barriers = (await journal.readEntries())
+    .filter((entry): entry is Extract<BrokerJournalEntry, { kind: "journal.replay_barrier" }> => entry.kind === "journal.replay_barrier")
+    .map((entry) => entry.barrier.id);
+  expect(barriers).toEqual(["cp-1", "cp-4", "cp-5", "js-2", "js-3"]);
+});
+
+test("compaction drops delivery.status.update entries for rotated deliveries and dedupes dispatch jobs and read cursors", async () => {
+  const { journal } = await setup();
+  await journal.appendEntries([
+    {
+      kind: "deliveries.record",
+      deliveries: [{
+        id: "del-1",
+        transport: "local_socket",
+        reason: "direct_message",
+        policy: "must_ack",
+        status: "pending",
+        bindingId: "b-1",
+        targetId: "agent-1",
+        targetKind: "agent",
+        targetNodeId: "node-1",
+        messageId: "old",
+        createdAt: 1,
+      }],
+    },
+    { kind: "delivery.status.update", deliveryId: "del-1", status: "sent", updatedAt: 2 },
+    { kind: "delivery.status.update", deliveryId: "del-1", status: "acknowledged", updatedAt: 3 },
+    {
+      kind: "invocation.dispatch_job.record",
+      job: {
+        id: "job-1",
+        invocationId: "inv-1",
+        flightId: "flt-1",
+        state: "queued",
+        attempts: 0,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    },
+    {
+      kind: "invocation.dispatch_job.record",
+      job: {
+        id: "job-1",
+        invocationId: "inv-1",
+        flightId: "flt-1",
+        state: "completed",
+        attempts: 1,
+        createdAt: 1,
+        updatedAt: 2,
+      },
+    },
+    {
+      kind: "conversation.read_cursor.upsert",
+      cursor: { conversationId: "c-1", actorId: "a-1", lastReadMessageId: "m-1", lastReadAt: 1, updatedAt: 1 },
+    },
+    {
+      kind: "conversation.read_cursor.upsert",
+      cursor: { conversationId: "c-1", actorId: "a-1", lastReadMessageId: "m-2", lastReadAt: 2, updatedAt: 2 },
+    },
+    {
+      kind: "history.rotate",
+      cutoff: 10,
+      rotatedAt: 10,
+      evicted: {
+        messageIds: [],
+        invocationIds: [],
+        flightIds: [],
+        deliveryIds: ["del-1"],
+        deliveryAttemptIds: [],
+        collaborationEventIds: [],
+      },
+    },
+  ]);
+
+  const report = await journal.compactIfNeeded(compact);
+  expect(report.state).toBe("compacted");
+  const remaining = await journal.readEntries();
+  expect(remaining.filter((e) => e.kind === "delivery.status.update")).toHaveLength(0);
+  const jobs = remaining.filter((e): e is Extract<BrokerJournalEntry, { kind: "invocation.dispatch_job.record" }> => e.kind === "invocation.dispatch_job.record");
+  expect(jobs).toHaveLength(1);
+  expect(jobs[0]?.job.state).toBe("completed");
+  const cursors = remaining.filter((e): e is Extract<BrokerJournalEntry, { kind: "conversation.read_cursor.upsert" }> => e.kind === "conversation.read_cursor.upsert");
+  expect(cursors).toHaveLength(1);
+  expect(cursors[0]?.cursor.lastReadMessageId).toBe("m-2");
+});
+
+test("flight.record projects metadata fields before event thinning so matching flight.updated events thin by reference", async () => {
+  const { journal, path } = await setup();
+  const rawFlight = {
+    id: "flt-proj-1",
+    invocationId: "inv-proj-1",
+    requesterId: "operator",
+    targetAgentId: "agent-1",
+    state: "running" as const,
+    summary: "working",
+    startedAt: 10,
+    metadata: { sessionId: "sess-123", detail: "x".repeat(512) },
+  };
+  await journal.appendEntries({ kind: "flight.record", flight: rawFlight });
+  await journal.appendEntries({
+    kind: "control.event.record",
+    event: {
+      id: "evt-flt-proj-1",
+      kind: "flight.updated",
+      ts: 11,
+      actorId: "agent-1",
+      nodeId: "node-1",
+      payload: {
+        flight: projectFlightRecord(rawFlight),
+      },
+    },
+  });
+
+  const rawLines = (await readFile(path, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  const eventLine = rawLines.find((entry) => entry.kind === "control.event.record");
+  expect(eventLine?.payloadRecord).toBeDefined();
+  expect(eventLine?.event?.payload?.flight).toBeUndefined();
 });

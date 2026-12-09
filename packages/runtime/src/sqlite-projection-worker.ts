@@ -51,6 +51,11 @@ export class WorkerSQLiteProjection {
   private watchdog: ReturnType<typeof setInterval> | null = null;
   private workerProgress = 0;
   private consecutiveFailures = 0;
+  private lastBarrierAt = 0;
+  private lastBarrierEndByte = 0;
+  private lastBarrierFileIdentity: string | undefined;
+  private static readonly BARRIER_INTERVAL_MS = 5 * 60_000;
+  private static readonly BARRIER_INTERVAL_BYTES = 512 * 1024;
 
   constructor(private readonly dbPath: string, private readonly journalPath: string,
     private readonly journal: FileBackedBrokerJournal, private readonly options: WorkerSQLiteProjectionOptions = {}) {
@@ -101,8 +106,20 @@ export class WorkerSQLiteProjection {
       await this.warm();
       if (!this.closed && this.projectedRevision < this.requestedRevision) {
         const revision = this.requestedRevision;
-        const boundary = await this.captureStartupCatchUpBoundary();
+        const probe = await this.journal.captureReplayBoundary();
+        const now = Date.now();
+        const needsBarrier = this.lastBarrierAt === 0
+          || !probe.fileIdentity
+          || probe.fileIdentity !== this.lastBarrierFileIdentity
+          || now - this.lastBarrierAt >= WorkerSQLiteProjection.BARRIER_INTERVAL_MS
+          || probe.endByteExclusive - this.lastBarrierEndByte >= WorkerSQLiteProjection.BARRIER_INTERVAL_BYTES;
+        const boundary = needsBarrier ? await this.captureStartupCatchUpBoundary() : probe;
         await this.catchUpStartup(boundary);
+        if (boundary.barrier) {
+          this.lastBarrierAt = Date.now();
+          this.lastBarrierEndByte = boundary.endByteExclusive;
+          this.lastBarrierFileIdentity = boundary.fileIdentity;
+        }
         this.projectedRevision = revision;
       }
     })();

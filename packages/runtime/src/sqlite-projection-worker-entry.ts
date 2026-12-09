@@ -9,6 +9,7 @@ const port = parentPort;
 const data = workerData as { dbPath: string; journalPath: string; historyDirectory?: string; heartbeatMs?: number };
 const reader = new FileBackedBrokerJournal(data.journalPath);
 const cursors = new Map<string, { fileIdentity: string; endByte: number }>();
+let tailCursor: { fileIdentity: string; endByte: number } | null = null;
 const replay = { fullReplays: 0, tailReplays: 0, bytes: 0 };
 let nextSourceId = 0;
 const sourceRequests = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>();
@@ -26,12 +27,16 @@ function source(operation: "boundary" | "threadEvents", value: unknown): Promise
 const journal: SQLiteProjectionJournal = {
   captureReplayBoundary: options => source("boundary", options ?? {}),
   replay: async (visit, boundary, options) => {
-    const previous = options?.afterBarrier && cursors.get(options.afterBarrier.id);
-    const tail = previous && boundary?.fileIdentity === previous.fileIdentity
-      && previous.endByte <= boundary.endByteExclusive;
-    const report = await reader.replay(visit, boundary, tail ? { startByteInclusive: previous.endByte } : options);
+    const previous = options?.afterBarrier
+      ? ((tailCursor && boundary?.fileIdentity === tailCursor.fileIdentity && tailCursor.endByte <= boundary.endByteExclusive)
+          ? tailCursor
+          : cursors.get(options.afterBarrier.id))
+      : undefined;
+    const tail = Boolean(previous && boundary?.fileIdentity === previous.fileIdentity
+      && previous.endByte <= boundary.endByteExclusive);
+    const report = await reader.replay(visit, boundary, tail ? { startByteInclusive: previous!.endByte } : options);
     if (tail) replay.tailReplays++; else replay.fullReplays++;
-    replay.bytes += (boundary?.endByteExclusive ?? 0) - (tail ? previous.endByte : 0);
+    replay.bytes += (boundary?.endByteExclusive ?? 0) - (tail ? previous!.endByte : 0);
     if (report.afterBarrierFound && boundary?.barrier && boundary.fileIdentity) {
       cursors.set(boundary.barrier.id, { fileIdentity: boundary.fileIdentity, endByte: boundary.endByteExclusive });
       while (cursors.size > 8) cursors.delete(cursors.keys().next().value!);
@@ -85,7 +90,20 @@ async function onMessage(packet: { kind: string; id: number; method?: string; ar
   try {
     let value: unknown;
     if (packet.method === "catchUpStartup") {
-      value = await projection.catchUpStartup(packet.args?.[0] as BrokerJournalReplayBoundary, publish);
+      const boundary = packet.args?.[0] as BrokerJournalReplayBoundary;
+      try {
+        value = await projection.catchUpStartup(boundary, publish);
+        if (boundary?.fileIdentity) {
+          tailCursor = { fileIdentity: boundary.fileIdentity, endByte: boundary.endByteExclusive };
+          if (boundary.barrier) {
+            cursors.set(boundary.barrier.id, { fileIdentity: boundary.fileIdentity, endByte: boundary.endByteExclusive });
+            while (cursors.size > 8) cursors.delete(cursors.keys().next().value!);
+          }
+        }
+      } catch (error) {
+        tailCursor = null;
+        throw error;
+      }
     } else {
       const method = (projection as unknown as Record<string, unknown>)[packet.method];
       if (typeof method !== "function" || packet.method.startsWith("_") || packet.method === "constructor") throw new Error("Unknown projection operation");
