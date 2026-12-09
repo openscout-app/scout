@@ -198,6 +198,16 @@ function preferredEndpoint(endpoints: readonly AgentEndpoint[]): AgentEndpoint |
   return preferred;
 }
 
+function stripInvocationOnlyFlightMetadata(
+  metadata: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!metadata || !Object.hasOwn(metadata, "acceptedDeliveryReceipt")) {
+    return metadata;
+  }
+  const { acceptedDeliveryReceipt: _receipt, ...rest } = metadata;
+  return Object.keys(rest).length > 0 ? rest : undefined;
+}
+
 export class InMemoryControlRuntime implements ControlRuntime {
   private readonly registry: RuntimeRegistrySnapshot;
 
@@ -891,7 +901,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
       startedAt,
       completedAt,
       labels: invocation.labels,
-      metadata: invocation.metadata,
+      metadata: stripInvocationOnlyFlightMetadata(invocation.metadata),
     };
 
     return flight;

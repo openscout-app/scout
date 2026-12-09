@@ -2455,6 +2455,24 @@ const storageMaintenance = new BrokerStorageMaintenance({
     const report = await journal.compactIfNeeded({ signal, historicalCleanupApplied: true, historicalCleanupBoundary });
     if (report.state === "budget") console.warn(`[openscout-runtime] journal compaction retained source: ${report.reason}`);
     signal.throwIfAborted();
+    if (retentionDays > 0) {
+      try {
+        const now = Date.now();
+        const pruned = await projection.pruneProjectionTables({
+          threadCutoff: retentionCutoff(now, retentionDays),
+          activityCutoff: retentionCutoff(now, Math.max(retentionDays, 14)),
+          maxRows: 5_000,
+        });
+        if (pruned.threadEvents > 0 || pruned.activityItems > 0) {
+          console.log(`[openscout-runtime] pruned projection tables: ${pruned.threadEvents} thread_events, ${pruned.activityItems} activity_items`);
+        }
+      } catch (error) {
+        if (!signal.aborted) {
+          console.warn("[openscout-runtime] projection table pruning skipped:", error);
+        }
+      }
+    }
+    signal.throwIfAborted();
     sharedControlPlaneStore?.reclaimFreelistIfOpen({ maxPages: 512 });
     signal.throwIfAborted();
     try {
@@ -2868,8 +2886,10 @@ const invocationResultDeliveryService = new BrokerInvocationResultDeliveryServic
   markDelivered: (invocationId, expected) => durableStore.runWrite(async () => {
     const current = runtime.flightForInvocation(invocationId);
     if (!current || !matchesPendingInvocationResultReply(current, expected)) return false;
+    const { message: _deliveredMessage, ...compactExpected } = expected;
     const flight: FlightRecord = { ...current, metadata: {
-      ...current.metadata, resultReply: { ...expected, status: "delivered", deliveredAt: Date.now() },
+      ...current.metadata,
+      resultReply: { ...compactExpected, messageId: expected.message.id, status: "delivered", deliveredAt: Date.now() },
     } };
     await durableStore.commitEntries({ kind: "flight.record", flight }, async () => { await runtime.upsertFlight(flight); });
     return true;
@@ -2877,8 +2897,9 @@ const invocationResultDeliveryService = new BrokerInvocationResultDeliveryServic
   markSuperseded: (invocationId, expected, refusal) => durableStore.runWrite(async () => {
     const current = runtime.flightForInvocation(invocationId);
     if (!current || !matchesPendingInvocationResultReply(current, expected)) return false;
+    const { message: _supersededMessage, ...compactExpected } = expected;
     const flight: FlightRecord = { ...current, metadata: { ...current.metadata,
-      resultReply: { ...expected, status: "superseded", supersededAt: Date.now(), refusal } } };
+      resultReply: { ...compactExpected, messageId: expected.message.id, status: "superseded", supersededAt: Date.now(), refusal } } };
     await durableStore.commitEntries({ kind: "flight.record", flight }, async () => { await runtime.upsertFlight(flight); });
     return true;
   }),
