@@ -1,23 +1,18 @@
 /**
- * One-shot prompts through the operator's own coding-agent CLIs: Claude Code
- * (`claude -p`) or Codex (`codex exec`). Nothing is stored: no Scout record,
- * no harness session. The CLI that runs pays from its own plan.
+ * One-shot prompts through the operator's own coding agents, Claude Code or
+ * Codex, by agent-sessions' `complete()`. Nothing is stored: no Scout record,
+ * no harness session. The harness that runs pays from its own plan.
  *
  * Access is narrow by default. `none` gives the model no tools and an empty
  * scratch folder. `read` lets it read one folder, read-only. Nothing here
  * can write; work that edits files goes through `scout ask`.
  */
 
-import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 
-import { normalizeCodexModelValue } from "@openscout/agent-sessions/local";
+import { complete, normalizeCodexModelValue } from "@openscout/agent-sessions/local";
 
 import type { RuntimeEnv } from "./portable-types.js";
-import { resolveClaudeExecutable, resolveExecutableFromSearch } from "./tool-resolution.js";
 
 export const ONE_SHOT_PROMPT_SCHEMA = "scout.prompt/v1";
 export const ONE_SHOT_HARNESSES = ["claude", "codex"] as const;
@@ -31,9 +26,6 @@ export const ONE_SHOT_DEFAULT_MODELS: Record<OneShotHarness, string> = {
   codex: "gpt-6-luna",
 };
 export const ONE_SHOT_DEFAULT_TIMEOUT_MS = 180_000;
-const KILL_GRACE_MS = 3_000;
-const OUTPUT_CAP_BYTES = 8 * 1024 * 1024;
-const READ_TOOLS = "Read,Grep,Glob";
 
 export type OneShotPromptInput = {
   prompt: string;
@@ -105,164 +97,53 @@ export function planOneShotHarnesses(input: Pick<OneShotPromptInput, "harness" |
   return [...new Set([...order, ...ONE_SHOT_HARNESSES])];
 }
 
-export function buildClaudeOneShotArgs(input: { model: string; access: OneShotAccess; system?: string | null; effort?: string | null }): string[] {
-  return [
-    "-p",
-    "--model", input.model,
-    "--output-format", "json",
-    "--no-session-persistence",
-    "--strict-mcp-config",
-    "--tools", input.access === "read" ? READ_TOOLS : "",
-    ...(input.access === "read" ? ["--allowedTools", READ_TOOLS] : []),
-    ...(input.system ? ["--system-prompt", input.system] : []),
-    ...(input.effort ? ["--effort", input.effort] : []),
-  ];
-}
+type Attempt = { text: string; model: string; usage: OneShotPromptUsage | null };
+type Complete = typeof complete;
 
-export function buildCodexOneShotArgs(input: { model: string; cwd: string; outFile: string; effort?: string | null }): string[] {
-  return [
-    "exec",
-    "--skip-git-repo-check",
-    "--sandbox", "read-only",
-    "--ephemeral",
-    "--model", input.model,
-    ...(input.effort ? ["-c", `model_reasoning_effort=${JSON.stringify(input.effort)}`] : []),
-    "--cd", input.cwd,
-    "--output-last-message", input.outFile,
-    "-",
-  ];
-}
-
-type RunOutput = { code: number | null; stdout: string; stderr: string };
-
-function runBounded(command: string, args: string[], options: {
-  stdin: string; cwd: string; env: RuntimeEnv; timeoutMs: number; signal?: AbortSignal;
-}): Promise<RunOutput> {
-  return new Promise((resolvePromise, reject) => {
-    if (options.signal?.aborted) return reject(new Error("cancelled"));
-    // Its own process group, so a timeout also stops what the launcher started.
-    const ownGroup = process.platform !== "win32";
-    const child = spawn(command, args, { cwd: options.cwd, env: options.env, stdio: ["pipe", "pipe", "pipe"], detached: ownGroup });
-    let stdout = "";
-    let stderr = "";
-    let failure: Error | null = null;
-    let killTimer: ReturnType<typeof setTimeout> | undefined;
-    const stop = (reason: Error) => {
-      if (failure) return;
-      failure = reason;
-      const signal = (name: NodeJS.Signals) => {
-        try {
-          if (ownGroup && child.pid) process.kill(-child.pid, name);
-          else child.kill(name);
-        } catch { /* already gone */ }
-      };
-      signal("SIGTERM");
-      killTimer = setTimeout(() => signal("SIGKILL"), KILL_GRACE_MS);
-    };
-    const timer = setTimeout(() => stop(new Error(`timed out after ${Math.round(options.timeoutMs / 1000)}s`)), options.timeoutMs);
-    const onAbort = () => stop(new Error("cancelled"));
-    options.signal?.addEventListener("abort", onAbort, { once: true });
-    const append = (current: string, chunk: Buffer) => {
-      if (current.length + chunk.length > OUTPUT_CAP_BYTES) {
-        stop(new Error("output exceeded 8 MiB"));
-        return current;
-      }
-      return current + chunk.toString("utf8");
-    };
-    child.stdout.on("data", (chunk: Buffer) => { stdout = append(stdout, chunk); });
-    child.stderr.on("data", (chunk: Buffer) => { stderr = append(stderr, chunk); });
-    child.on("error", (error) => { failure ??= error; });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      if (killTimer) clearTimeout(killTimer);
-      options.signal?.removeEventListener("abort", onAbort);
-      if (failure) reject(failure);
-      else resolvePromise({ code, stdout, stderr });
-    });
-    child.stdin.on("error", () => { /* the child may exit before reading */ });
-    child.stdin.end(options.stdin);
+/** One harness, one answer, through agent-sessions' one-shot call. */
+async function runHarness(
+  run: Complete,
+  harness: OneShotHarness,
+  input: OneShotPromptInput,
+  model: string,
+  access: OneShotAccess,
+  env: RuntimeEnv,
+  timeoutMs: number,
+): Promise<Attempt> {
+  const result = await run({
+    harness,
+    input: input.prompt,
+    ...(input.system ? { systemPrompt: input.system } : {}),
+    model,
+    ...(input.effort ? { effort: input.effort } : {}),
+    // `none` is the least a harness allows, in a scratch folder: no tools for
+    // Claude, a read-only sandbox over that empty folder for Codex.
+    tools: access === "read" ? "read" : "least",
+    ...(access === "read" ? { cwd: resolve(input.cwd ?? process.cwd()) } : {}),
+    env,
+    timeoutMs,
+    ...(input.signal ? { signal: input.signal } : {}),
   });
-}
-
-/** An empty folder, so no project CLAUDE.md or AGENTS.md reaches a no-access prompt. */
-async function scratchFolder(): Promise<string> {
-  const dir = join(tmpdir(), "openscout-one-shot");
-  await mkdir(dir, { recursive: true });
-  return dir;
-}
-
-function tail(text: string): string {
-  const line = text.trim().split("\n").filter(Boolean).slice(-3).join(" ");
-  return line.length > 300 ? `${line.slice(0, 300)}…` : line;
-}
-
-const count = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
-
-export function parseClaudeOneShotOutput(stdout: string): { text: string; usage: OneShotPromptUsage | null } | { error: string } {
-  let parsed: Record<string, unknown>;
-  try {
-    parsed = JSON.parse(stdout) as Record<string, unknown>;
-  } catch {
-    return { error: tail(stdout) || "no result" };
-  }
-  if (parsed.is_error || typeof parsed.result !== "string") {
-    return { error: typeof parsed.result === "string" && parsed.result ? tail(parsed.result) : String(parsed.subtype ?? "no result") };
-  }
-  const u = parsed.usage as Record<string, unknown> | undefined;
-  const cost = parsed.total_cost_usd;
+  const usage = result.usage;
   return {
-    text: parsed.result,
-    usage: u ? {
-      inputTokens: count(u.input_tokens) + count(u.cache_read_input_tokens) + count(u.cache_creation_input_tokens),
-      outputTokens: count(u.output_tokens),
-      costUsd: typeof cost === "number" && Number.isFinite(cost) ? cost : null,
-    } : null,
+    text: result.text,
+    model,
+    usage: usage && (usage.inputTokens !== undefined || usage.outputTokens !== undefined)
+      ? { inputTokens: usage.inputTokens ?? 0, outputTokens: usage.outputTokens ?? 0, costUsd: usage.costUsd ?? null }
+      : null,
   };
 }
 
-type Attempt = { text: string; model: string; usage: OneShotPromptUsage | null };
-
-async function runClaude(input: OneShotPromptInput, model: string, cwd: string, env: RuntimeEnv, timeoutMs: number): Promise<Attempt> {
-  const bin = resolveClaudeExecutable(env);
-  if (!bin) throw new Error("Claude Code is not installed");
-  const access = input.access ?? "none";
-  const { code, stdout, stderr } = await runBounded(bin.path, buildClaudeOneShotArgs({ model, access, system: input.system, effort: input.effort }), {
-    stdin: input.prompt, cwd, env, timeoutMs, signal: input.signal,
-  });
-  const parsed = parseClaudeOneShotOutput(stdout);
-  if ("error" in parsed) throw new Error(tail(stderr) || parsed.error);
-  if (code !== 0) throw new Error(tail(stderr) || `exited with code ${code}`);
-  return { text: parsed.text, model, usage: parsed.usage };
-}
-
-async function runCodex(input: OneShotPromptInput, model: string, cwd: string, env: RuntimeEnv, timeoutMs: number): Promise<Attempt> {
-  const bin = resolveExecutableFromSearch({ env, envKeys: ["OPENSCOUT_CODEX_BIN", "SCOUT_CODEX_BIN", "CODEX_BIN"], names: ["codex"] });
-  if (!bin) throw new Error("Codex is not installed");
-  const outDir = await mkdtemp(join(tmpdir(), "openscout-one-shot-codex-"));
-  const outFile = join(outDir, "last.txt");
-  try {
-    const stdin = input.system ? `${input.system}\n\n${input.prompt}` : input.prompt;
-    const { code, stderr } = await runBounded(bin.path, buildCodexOneShotArgs({ model, cwd, outFile, effort: input.effort }), {
-      stdin, cwd, env, timeoutMs, signal: input.signal,
-    });
-    const text = existsSync(outFile) ? (await readFile(outFile, "utf8")).trim() : "";
-    if (code !== 0 || !text) throw new Error(tail(stderr) || `exited with code ${code}`);
-    return { text, model, usage: null };
-  } finally {
-    await rm(outDir, { recursive: true, force: true }).catch(() => {});
-  }
-}
-
-const RUNNERS: Record<OneShotHarness, typeof runClaude> = { claude: runClaude, codex: runCodex };
-
 /** One prompt, one answer. Tries the planned harnesses in order until one answers. */
-export async function runOneShotPrompt(input: OneShotPromptInput): Promise<OneShotPromptResult> {
+export async function runOneShotPrompt(
+  input: OneShotPromptInput,
+  dependencies: { complete?: Complete } = {},
+): Promise<OneShotPromptResult> {
   if (!input.prompt.trim()) throw new OneShotPromptError("prompt is empty", []);
   const access = input.access ?? "none";
   if (!ONE_SHOT_ACCESS.includes(access)) throw new OneShotPromptError(`unknown access: ${access} (none or read)`, []);
   const env = input.env ?? process.env;
   const timeoutMs = input.timeoutMs ?? ONE_SHOT_DEFAULT_TIMEOUT_MS;
-  const cwd = access === "read" ? resolve(input.cwd ?? process.cwd()) : await scratchFolder();
   const plan = planOneShotHarnesses(input);
   const fallbacks: OneShotPromptAttempt[] = [];
   const started = Date.now();
@@ -270,7 +151,7 @@ export async function runOneShotPrompt(input: OneShotPromptInput): Promise<OneSh
     if (input.signal?.aborted) break;
     const model = normalizeOneShotModel(harness, input.model);
     try {
-      const result = await RUNNERS[harness](input, model, cwd, env, timeoutMs);
+      const result = await runHarness(dependencies.complete ?? complete, harness, input, model, access, env, timeoutMs);
       return { schema: ONE_SHOT_PROMPT_SCHEMA, text: result.text, harness, model: result.model, access,
         durationMs: Date.now() - started, usage: result.usage, fallbacks };
     } catch (error) {
