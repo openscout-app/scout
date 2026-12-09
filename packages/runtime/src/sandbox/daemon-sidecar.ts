@@ -19,6 +19,7 @@ import {
   defaultOpenScoutConfigPath,
   loadHostedWagConfig,
   resolveOrCreateAgentWorkloadId,
+  type HostedWagConfig,
 } from "../workload-grant-client.js";
 import { SandboxEgressSidecar, type SandboxEgressSidecarOptions } from "./egress-sidecar.js";
 import {
@@ -104,6 +105,26 @@ export function isAllowedProxiedHostEnvVar(
     if (trimmed.startsWith(prefix)) return false;
   }
   return true;
+}
+
+/**
+ * Resolve a host env var for a `mode: "header"` proxied route. Fails closed
+ * whenever host WAG config failed validation or the variable matches the
+ * configured delegation token env name or static denylist.
+ */
+export function resolveDaemonProxiedHostSecret(
+  envVar: string,
+  env: NodeJS.ProcessEnv,
+  hostedWag: HostedWagConfig,
+): string | undefined {
+  if (hostedWag.error) {
+    return undefined;
+  }
+  if (!isAllowedProxiedHostEnvVar(envVar, { extraDenied: [hostedWag.delegationTokenEnv] })) {
+    return undefined;
+  }
+  const value = env[envVar];
+  return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
 /**
@@ -207,7 +228,6 @@ export function createDaemonOciEgressSidecar(
       }
 
       const hostedWag = loadHostedWagConfig({ configPath: options.configPath, env });
-      const extraDeniedEnvVars = new Set<string>([hostedWag.delegationTokenEnv]);
       const hasWagRoute = (spec.config.proxiedRoutes ?? []).some((route) => route.auth.mode === "wag");
       let mintWorkloadGrant: SandboxEgressSidecarOptions["mintWorkloadGrant"];
       if (hasWagRoute) {
@@ -260,13 +280,7 @@ export function createDaemonOciEgressSidecar(
           egressAllow: spec.config.egress ?? [],
           proxiedRoutes: spec.config.proxiedRoutes ?? [],
           bindSocketPath: hostSocketPath,
-          resolveHostSecret: (envVar) => {
-            if (!isAllowedProxiedHostEnvVar(envVar, { extraDenied: extraDeniedEnvVars })) {
-              return undefined;
-            }
-            const value = env[envVar];
-            return typeof value === "string" && value.length > 0 ? value : undefined;
-          },
+          resolveHostSecret: (envVar) => resolveDaemonProxiedHostSecret(envVar, env, hostedWag),
           mintWorkloadGrant,
           dnsLookup: options.dnsLookup,
         });
@@ -278,17 +292,28 @@ export function createDaemonOciEgressSidecar(
           throw error;
         }
 
-        return {
-          hostSocketPath,
-          cleanup: async () => {
+        // One-shot cleanup: calling an old bridge's cleanup a second time MUST NOT
+        // remove a replacement bridge created later for the same lease/generation.
+        let cleanupPromise: Promise<void> | undefined;
+        const cleanup = (): Promise<void> => {
+          if (cleanupPromise) return cleanupPromise;
+          const shouldRemoveDir = createdLeaseDir;
+          createdLeaseDir = false;
+          cleanupPromise = (async () => {
             try {
               await sidecar.stop();
             } finally {
-              if (createdLeaseDir) {
+              if (shouldRemoveDir) {
                 await rm(leaseDir, { recursive: true, force: true }).catch(() => {});
               }
             }
-          },
+          })();
+          return cleanupPromise;
+        };
+
+        return {
+          hostSocketPath,
+          cleanup,
         };
       } catch (error) {
         if (createdLeaseDir) {

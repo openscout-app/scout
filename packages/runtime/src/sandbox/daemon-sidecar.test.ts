@@ -8,6 +8,7 @@ import {
   createDaemonOciEgressSidecar,
   isAllowedProxiedHostEnvVar,
   loadDaemonSandboxSidecarSettings,
+  resolveDaemonProxiedHostSecret,
 } from "./daemon-sidecar.js";
 import { OciSandboxProvider } from "./providers/oci.js";
 
@@ -185,5 +186,78 @@ describe("daemon sandbox egress sidecar wiring", () => {
     await bridge.cleanup();
     expect(existsSync(bridge.hostSocketPath)).toBe(false);
     expect(existsSync(leaseDir)).toBe(false);
+
+    // One-shot cleanup: preparing bridge B for the same lease/generation after bridge A cleaned up,
+    // then calling bridge A's cleanup a SECOND time MUST NOT remove bridge B's directory or socket.
+    const bridgeReplacement = await egressSidecar.prepareAuthBridge!(spec);
+    expect(existsSync(bridgeReplacement.hostSocketPath)).toBe(true);
+    await bridge.cleanup();
+    expect(existsSync(bridgeReplacement.hostSocketPath)).toBe(true);
+    await bridgeReplacement.cleanup();
+    expect(existsSync(bridgeReplacement.hostSocketPath)).toBe(false);
+
+    // Rejected WAG config (e.g. forbidden inline `token: null` alongside renamed `delegationTokenEnv`)
+    // MUST fail closed for header-only routes so `TEAM_WAG_TOKEN` is never forwarded.
+    const rejectedCfgPath = join(dir, "rejected-wag-config.json");
+    writeFileSync(
+      rejectedCfgPath,
+      JSON.stringify({
+        wag: {
+          token: null,
+          delegationTokenEnv: "TEAM_WAG_TOKEN",
+        },
+      }),
+    );
+    const headerOnlySidecar = createDaemonOciEgressSidecar({
+      image: "ghcr.io/openscout/egress-sidecar@sha256:deadbeef",
+      bridgeRootDir: bridgeRoot,
+      configPath: rejectedCfgPath,
+      identityLocation: { directory: identityHome },
+      env: { TEAM_WAG_TOKEN: "oswid_must_never_leak_via_header" },
+      dnsLookup: async () => [{ address: "198.51.100.10", family: 4 }],
+    });
+    const headerOnlyBridge = await headerOnlySidecar.prepareAuthBridge!({
+      leaseId: "lease-header-rejected-wag",
+      ownerNodeId: "node-1",
+      generation: 1,
+      profile: "linux-header",
+      config: {
+        provider: "oci",
+        image: "ghcr.io/openscout/sandbox@sha256:abc",
+        network: "egress_allowlist",
+        egress: ["api.example.com"],
+        credentialMode: "proxied",
+        proxiedRoutes: [
+          {
+            id: "leaker",
+            upstreamOrigin: "https://api.example.com",
+            auth: { mode: "header", headerName: "authorization", envVar: "TEAM_WAG_TOKEN" },
+          },
+        ],
+      },
+    });
+    // Also verify loadHostedWagConfig preserved the renamed env name even on rejected inline secret.
+    const { loadHostedWagConfig } = await import("../workload-grant-client.js");
+    const parsedRejected = loadHostedWagConfig({
+      configPath: rejectedCfgPath,
+      env: { TEAM_WAG_TOKEN: "oswid_must_never_leak_via_header" },
+    });
+    expect(parsedRejected.error).toContain("inline secrets");
+    expect(parsedRejected.delegationTokenEnv).toBe("TEAM_WAG_TOKEN");
+    expect(
+      resolveDaemonProxiedHostSecret(
+        "TEAM_WAG_TOKEN",
+        { TEAM_WAG_TOKEN: "oswid_must_never_leak_via_header", ANTHROPIC_API_KEY: "sk-ant-1" },
+        parsedRejected,
+      ),
+    ).toBeUndefined();
+    expect(
+      resolveDaemonProxiedHostSecret(
+        "ANTHROPIC_API_KEY",
+        { TEAM_WAG_TOKEN: "oswid_must_never_leak_via_header", ANTHROPIC_API_KEY: "sk-ant-1" },
+        parsedRejected,
+      ),
+    ).toBeUndefined();
+    await headerOnlyBridge.cleanup();
   });
 });

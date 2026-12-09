@@ -248,20 +248,25 @@ export function loadHostedWagConfig(options: {
           return { delegationTokenEnv, error: "Host config 'wag' section must be an object." };
         }
         const wagRecord = wagSection as Record<string, unknown>;
+        let tokenEnvError: string | undefined;
+        if (wagRecord.delegationTokenEnv !== undefined) {
+          if (typeof wagRecord.delegationTokenEnv !== "string" || !ENV_VAR_NAME_PATTERN.test(wagRecord.delegationTokenEnv.trim())) {
+            tokenEnvError = "Host config 'wag.delegationTokenEnv' must be a valid env var name.";
+          } else {
+            delegationTokenEnv = wagRecord.delegationTokenEnv.trim();
+          }
+        }
         if ("delegationToken" in wagRecord || "token" in wagRecord || "secret" in wagRecord) {
           return {
             delegationTokenEnv,
             error: "Host config 'wag' must not contain inline secrets; use 'delegationTokenEnv' to name an env var.",
           };
         }
+        if (tokenEnvError) {
+          return { delegationTokenEnv, error: tokenEnvError };
+        }
         if (!rawIssuer && typeof wagRecord.hostedIssuer === "string" && wagRecord.hostedIssuer.trim()) {
           rawIssuer = wagRecord.hostedIssuer.trim();
-        }
-        if (wagRecord.delegationTokenEnv !== undefined) {
-          if (typeof wagRecord.delegationTokenEnv !== "string" || !ENV_VAR_NAME_PATTERN.test(wagRecord.delegationTokenEnv.trim())) {
-            return { delegationTokenEnv, error: "Host config 'wag.delegationTokenEnv' must be a valid env var name." };
-          }
-          delegationTokenEnv = wagRecord.delegationTokenEnv.trim();
         }
       }
     }
