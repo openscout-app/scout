@@ -14,8 +14,41 @@ const tools = definitions as unknown as Tool[];
 const validators = new AjvJsonSchemaValidator();
 const values = (input: any): any[] => Array.isArray(input) ? input : Object.values(input ?? {});
 const pick = (input: Record<string, any>, names: string[]) => Object.fromEntries(names.filter(k => input[k] !== undefined).map(k => [k, input[k]]));
+/** Safe caller-facing diagnostic error surfaced directly through MCP tool responses. */
+export class CoreToolUserError extends Error {
+  constructor(message: string) { super(message); this.name = 'CoreToolUserError'; }
+}
+
+const PROMPT_FIELDS = new Set(['systemPrompt', 'system_prompt', 'prompt', 'instructions', 'persona', 'system']);
+
+function sanitizeAgentRecord(agent: Record<string, any>, endpointsByAgent: Map<string, any[]>): Record<string, any> {
+  const clean: Record<string, any> = { agentId: agent.id };
+  for (const [key, value] of Object.entries(agent)) {
+    if (PROMPT_FIELDS.has(key)) continue;
+    if (key === 'metadata' && value && typeof value === 'object' && !Array.isArray(value)) {
+      const cleanMeta: Record<string, unknown> = {};
+      for (const [mk, mv] of Object.entries(value as Record<string, unknown>)) {
+        if (!PROMPT_FIELDS.has(mk)) cleanMeta[mk] = mv;
+      }
+      clean.metadata = cleanMeta;
+      continue;
+    }
+    clean[key] = value;
+  }
+  const endpoints = endpointsByAgent.get(String(agent.id ?? ''));
+  if (endpoints && endpoints.length > 0) {
+    const states = endpoints.map(ep => String(ep?.state ?? '').toLowerCase()).filter(Boolean);
+    const hasHealthy = states.some(st => ['active', 'idle', 'ready', 'waiting', 'online', 'running'].includes(st));
+    const allUnreachable = states.length > 0 && states.every(st => ['offline', 'stopped', 'unreachable', 'error', 'failed', 'disconnected'].includes(st));
+    if (hasHealthy) clean.reachable = true;
+    else if (allUnreachable) clean.reachable = false;
+    if (states.length > 0) clean.endpointState = states[0];
+  }
+  return clean;
+}
+
 function channelIdentity(name: string) {
-  const normalized = name.trim().toLowerCase().replace(/^channel\./, '').replace(/[^a-z0-9_.-]+/g, '-');
+  const normalized = name.trim().replace(/^#+/, '').toLowerCase().replace(/^channel\./, '').replace(/[^a-z0-9_.-]+/g, '-');
   const channel = normalized === 'shared' ? 'broadcast' : normalized;
   const naturalKey = channel === 'system' ? systemChannelNaturalKey(channel) : namedChannelNaturalKey(channel);
   return { channel, naturalKey, id: stableChannelId(naturalKey) };
@@ -39,11 +72,11 @@ export class CoreHttpAdapter {
     principalSchema.parse(options.principal);
   }
   async call(name: string, input: unknown = {}, signal?: AbortSignal): Promise<any> {
-    const tool = this.tools.find(t => t.name === name); if (!tool) throw new Error(`unsupported bridge tool: ${name}`);
+    const tool = this.tools.find(t => t.name === name); if (!tool) throw new CoreToolUserError(`unsupported bridge tool: ${name}`);
     const checked = validators.getValidator<Record<string, any>>(tool.inputSchema as never)(input);
-    if (!checked.valid) throw new Error(`invalid arguments for ${name}`);
+    if (!checked.valid) throw new CoreToolUserError(`invalid arguments for ${name}${checked.errorMessage ? `: ${checked.errorMessage}` : ''}`);
     const a = { ...checked.data };const p = this.options.principal; const senderId = p.agentId;
-    if (a.senderId !== undefined && a.senderId !== senderId) throw new Error('sender identity is pinned to the relay principal');
+    if (a.senderId !== undefined && a.senderId !== senderId) throw new CoreToolUserError(`sender identity is pinned to the relay principal (@${senderId}); use identity_rename to change your Scout handle`);
     const currentDirectory = a.currentDirectory ?? this.options.currentDirectory ?? '/';
     const request = (path: string, body?: unknown) => this.options.client.request(path, body, signal);
     const snapshot = () => request('/v1/snapshot');
@@ -71,7 +104,15 @@ export class CoreHttpAdapter {
         request('/v1/snapshot?scope=agents'),
         name === 'agents_search' ? request('/v1/mesh/nodes') : Promise.resolve({}),
       ]);
-      const agents = values(s.agents).map(agent => ({ ...agent, agentId: agent.id }));
+      const endpointsByAgent = new Map<string, any[]>();
+      for (const ep of values(s.endpoints)) {
+        const owner = typeof ep?.agentId === 'string' ? ep.agentId : undefined;
+        if (!owner) continue;
+        const list = endpointsByAgent.get(owner) ?? [];
+        list.push(ep);
+        endpointsByAgent.set(owner, list);
+      }
+      const agents = values(s.agents).map(agent => sanitizeAgentRecord(agent, endpointsByAgent));
       const term = String(a.query ?? a.label ?? '').trim().replace(/^@/, '').toLowerCase();
       let candidates = agents.filter(v => [v.id,v.name,v.label,v.displayName,v.handle,v.selector].some(s => typeof s === 'string' && (name === 'agents_resolve' ? s.replace(/^@/,'').toLowerCase() === term : s.toLowerCase().includes(term))));
       let kind = candidates.length === 1 ? 'resolved' : candidates.length ? 'ambiguous' : 'unresolved';
@@ -217,12 +258,21 @@ export class CoreHttpAdapter {
         ...(workRecordId ? { collaborationRecordId: workRecordId, workId: workRecordId } : {}),
         ...(a.labels ? { labels: a.labels } : {}), ...(a.replyToSessionId ? { replyToSessionId: a.replyToSessionId } : {}),
         replyMode: a.wait ? 'inline' : a.replyMode ?? 'notify', senderContext: { agentId: senderId, cwd: currentDirectory } };
-      const result = await request('/v1/deliver', { caller: { actorId: senderId, currentDirectory, metadata: { source: 'scout-mesh-http' } }, target, body, intent, task,
-        ...pick(a,['requestId','completion','relation','targetSessionId','replyToSessionId','traceparent','labels','channel']),
-        ...(isAsk && !a.ref && !operator ? { execution: { ...execution, session: a.targetSessionId ? 'existing' : 'new' } } : {}), ...(operator ? {} : { ensureAwake: isAsk || a.wake === true }), ...(a.shouldSpeak ? { speechText: body } : {}),
-        ...(a.workItem ? { collaborationRecordId: workRecordId, workItem: { id: workRecordId, ...a.workItem } } : {}),
-        messageMetadata: isAsk ? metadata : { source: 'scout-mesh-http' }, ...(isAsk ? { invocationMetadata: metadata } : {}),
-      });
+      let result: any;
+      try {
+        result = await request('/v1/deliver', { caller: { actorId: senderId, currentDirectory, metadata: { source: 'scout-mesh-http' } }, target, body, intent, task,
+          ...pick(a,['requestId','completion','relation','targetSessionId','replyToSessionId','traceparent','labels','channel']),
+          ...(isAsk && !a.ref && !operator ? { execution: { ...execution, session: a.targetSessionId ? 'existing' : 'new' } } : {}), ...(operator ? {} : { ensureAwake: isAsk || a.wake === true }), ...(a.shouldSpeak ? { speechText: body } : {}),
+          ...(a.workItem ? { collaborationRecordId: workRecordId, workItem: { id: workRecordId, ...a.workItem } } : {}),
+          messageMetadata: isAsk ? metadata : { source: 'scout-mesh-http' }, ...(isAsk ? { invocationMetadata: metadata } : {}),
+        });
+      } catch (error) {
+        if (error instanceof RuntimeHttpError && (error.code === 'target_unroutable' || error.code === 'agent_not_found')) {
+          const targetLabel = a.to ?? a.targetLabel ?? a.targetAgentId ?? a.ref ?? 'target';
+          throw new CoreToolUserError(`${error.code}: no agent matches ${targetLabel}`);
+        }
+        throw error;
+      }
       const flightId = result.flight?.id ?? result.flightId;
       const inline = isAsk && (a.wait || a.replyMode === 'inline') && flightId ? await this.call('invocations_wait', { flightId, timeoutSeconds: a.timeoutSeconds ?? 30 }, signal) : undefined;
       return { ...context, ...result, ...(inline ? { flight: inline.flight, waitStatus: inline.waitStatus } : {}), flightId,
@@ -236,7 +286,7 @@ export class CoreHttpAdapter {
     server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       try { const result = await this.call(request.params.name, request.params.arguments, extra.signal);
         return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result && typeof result === 'object' && !Array.isArray(result) ? result : { result } }; }
-      catch (error) { return { isError: true, content: [{ type: 'text', text: error instanceof TaskClosedError
+      catch (error) { return { isError: true, content: [{ type: 'text', text: error instanceof TaskClosedError || error instanceof CoreToolUserError
         ? error.message : `Scout tool ${request.params.name} failed; check arguments, consent and runtime availability.` }] }; }
     });
     return server;
