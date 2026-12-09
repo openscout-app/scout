@@ -42,6 +42,13 @@ afterEach(async () => {
   tempPaths.clear();
 });
 
+const HOST_HARNESS_SIGNALS_CLEARED: NodeJS.ProcessEnv = Object.fromEntries([
+  "HERDR_ENV", "AI_AGENT", "AGENT",
+  "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "CURSOR_AGENT",
+  "CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_REMOTE",
+  "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CLAUDE_CODE_REMOTE_SESSION_ID",
+].map(key => [key, ""]));
+
 async function connectTestServer(
   dependencies: Parameters<typeof createScoutMcpServer>[0]["dependencies"],
   envOverrides: NodeJS.ProcessEnv = {},
@@ -50,6 +57,10 @@ async function connectTestServer(
     defaultCurrentDirectory: "/tmp/openscout-test",
     env: {
       ...process.env,
+      // The suite runs as the Codex thread below. Clear the host signals that
+      // outrank CODEX_THREAD_ID in detectCodingAgentHost, so running the tests
+      // inside Claude Code, Cursor, Antigravity or Herdr gives the same result.
+      ...HOST_HARNESS_SIGNALS_CLEARED,
       OPENSCOUT_BROKER_URL: "http://broker.test",
       CODEX_THREAD_ID: "019ddb1b-test-thread",
       OPENSCOUT_MCP_PROFILE: "full",

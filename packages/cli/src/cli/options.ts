@@ -22,7 +22,7 @@ import {
 } from "@openscout/protocol";
 
 import { ScoutCliError } from "./errors.ts";
-import { MAX_INLINE_ASK_TIMEOUT_SECONDS } from "../lib/core/broker/ask-inline.ts";
+import { MAX_INLINE_ASK_TIMEOUT_SECONDS } from "../lib/core/broker/ask-types.ts";
 
 type ContextRootOptions = {
   currentDirectory: string;

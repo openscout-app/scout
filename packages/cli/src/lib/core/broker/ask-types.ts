@@ -89,6 +89,11 @@ export const ASK_ERROR_CODES = [
   "flight_failed", "wait_transport_failed",
 ] as const;
 
+// Kept here, in a leaf module, so option parsing can bound --timeout without
+// pulling the broker service (and its runtime facades) into every command.
+export const DEFAULT_INLINE_ASK_TIMEOUT_SECONDS = 30;
+export const MAX_INLINE_ASK_TIMEOUT_SECONDS = 90;
+
 export const INLINE_ASK_WAIT_STATUSES = [
   "completed",
   "acknowledged",

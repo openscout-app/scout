@@ -64,6 +64,15 @@ describe("scout sandbox CLI", () => {
           network: "egress_allowlist",
           egress: ["api.anthropic.com"],
           credentialMode: "proxied",
+          // Since #515 a proxied profile must name at least one route, or the
+          // manager drops it as invalid.
+          proxiedRoutes: [
+            {
+              id: "anthropic",
+              upstreamOrigin: "https://api.anthropic.com",
+              auth: { mode: "header", headerName: "x-api-key", envVar: "ANTHROPIC_API_KEY" },
+            },
+          ],
         },
       },
     });

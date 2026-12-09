@@ -1,6 +1,7 @@
 import { ScoutBrokerHttpError } from "@openscout/runtime/client";
 
 import type { ScoutAskReceipt, ScoutAskWaitSummary } from "./ask-types.ts";
+import { DEFAULT_INLINE_ASK_TIMEOUT_SECONDS, MAX_INLINE_ASK_TIMEOUT_SECONDS } from "./ask-types.ts";
 import {
   isScoutFlightWaitTimeoutError,
   ScoutFlightWaitError,
@@ -8,8 +9,7 @@ import {
   type ScoutFlightRecord,
 } from "./service.ts";
 
-export const DEFAULT_INLINE_ASK_TIMEOUT_SECONDS = 30;
-export const MAX_INLINE_ASK_TIMEOUT_SECONDS = 90;
+export { DEFAULT_INLINE_ASK_TIMEOUT_SECONDS, MAX_INLINE_ASK_TIMEOUT_SECONDS };
 
 export function resolveInlineAskTimeoutSeconds(timeoutSeconds?: number): number {
   if (typeof timeoutSeconds === "number" && Number.isFinite(timeoutSeconds) && timeoutSeconds > 0) {

@@ -67,7 +67,10 @@ describe("v2 real process publication and recovery",()=>{
     const {data,coordination}=completedCapsule(false,0),output=await result(launch("capsule-paths",data,coordination));
     expect(output.code,output.stderr).toBe(0);expect(output.value).toEqual({ok:true,removed:true,revision:4,peers:1,reconnectGenerations:0});
     const events=readFileSync(join(coordination,"trace.jsonl"),"utf8").trim().split("\n").map(JSON.parse);
-    const publications=events.filter(e=>(e.event==="link" || e.event==="rename") && !e.target.endsWith("trusted-peers.last-seen.json"));
+    // last-seen and push-secrets.json (one secret per post-quantum handshake)
+    // are advisory: they hold no peer authority.
+    const advisory=(e:{target:string})=>e.target.endsWith("trusted-peers.last-seen.json") || e.target.endsWith("push-secrets.json");
+    const publications=events.filter(e=>(e.event==="link" || e.event==="rename") && !advisory(e));
     expect(publications.filter(e=>!/\.pairing-v2-slot-[0-7]$/.test(e.target))).toHaveLength(13);
     expect(publications.filter(e=>/\.pairing-v2-slot-[0-7]$/.test(e.target))).toHaveLength(4);
     expect(publications.every(e=>e.held===true)).toBe(true);
@@ -298,7 +301,10 @@ describe("pairing owner real cross-process and I/O paths", () => {
     const events=readFileSync(join(coordination,"trace.jsonl"),"utf8").trim().split("\n").map(line=>JSON.parse(line));
     const advisory=events.filter(e=>e.event === "rename" && e.target.endsWith("trusted-peers.last-seen.json"));
     expect(advisory.length).toBe(200); expect(advisory.every(e=>e.held === false)).toBe(true);
-    const publications=events.filter(e=>(e.event === "link" || e.event === "rename") && !e.target.endsWith("trusted-peers.last-seen.json"));
+    // push-secrets.json is rewritten after each post-quantum handshake. It holds
+    // no peer authority (pairing-security/push-secrets.ts), so it is not counted.
+    expect(events.some(e=>e.event === "rename" && e.target.endsWith("push-secrets.json"))).toBe(true);
+    const publications=events.filter(e=>(e.event === "link" || e.event === "rename") && !e.target.endsWith("trusted-peers.last-seen.json") && !e.target.endsWith("push-secrets.json"));
     expect(publications.length).toBe(9); expect(publications.every(e=>e.held === true)).toBe(true);
   }, 30000);
   test("real runtime and desktop handshakes survive advisory sync and rename failures", async () => {

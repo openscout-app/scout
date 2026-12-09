@@ -14,7 +14,7 @@ import {createScoutCommandContext} from "../context.ts";
 import {runNotifyCommand} from "./notify.ts";
 import {runOperatorCommand} from "./operator.ts";
 const roots:string[]=[],servers:Server[]=[],journals:FileBackedBrokerJournal[]=[];
-const keys=["HOME","OPENSCOUT_ADVERTISE_SCOPE","OPENSCOUT_HOME","OPENSCOUT_SUPPORT_DIRECTORY","OPENSCOUT_CONTROL_HOME","OPENSCOUT_RELAY_HUB","OPENSCOUT_BROKER_URL","OPENSCOUT_BROKER_SOCKET_PATH"];
+const keys=["HOME","OPENSCOUT_SKIP_USER_PROJECT_HINTS","OPENSCOUT_ADVERTISE_SCOPE","OPENSCOUT_HOME","OPENSCOUT_SUPPORT_DIRECTORY","OPENSCOUT_CONTROL_HOME","OPENSCOUT_RELAY_HUB","OPENSCOUT_BROKER_URL","OPENSCOUT_BROKER_SOCKET_PATH"];
 const original=Object.fromEntries(keys.map(k=>[k,process.env[k]]));
 afterEach(async()=>{
   for(const s of servers.splice(0)){s.closeAllConnections();await new Promise<void>(r=>s.close(()=>r()));}
@@ -24,7 +24,7 @@ afterEach(async()=>{
 });
 async function fixture() {
   const root=mkdtempSync(join(tmpdir(),"notify-command-"));roots.push(root);
-  Object.assign(process.env,{HOME:root,OPENSCOUT_ADVERTISE_SCOPE:"local",OPENSCOUT_HOME:join(root,"scout"),OPENSCOUT_SUPPORT_DIRECTORY:join(root,"support"),OPENSCOUT_CONTROL_HOME:join(root,"control"),OPENSCOUT_RELAY_HUB:join(root,"relay"),OPENSCOUT_BROKER_URL:"http://127.0.0.1:1",OPENSCOUT_BROKER_SOCKET_PATH:join(root,"broker.sock")});
+  Object.assign(process.env,{HOME:root,OPENSCOUT_SKIP_USER_PROJECT_HINTS:"1",OPENSCOUT_ADVERTISE_SCOPE:"local",OPENSCOUT_HOME:join(root,"scout"),OPENSCOUT_SUPPORT_DIRECTORY:join(root,"support"),OPENSCOUT_CONTROL_HOME:join(root,"control"),OPENSCOUT_RELAY_HUB:join(root,"relay"),OPENSCOUT_BROKER_URL:"http://127.0.0.1:1",OPENSCOUT_BROKER_SOCKET_PATH:join(root,"broker.sock")});
   const bytes=Buffer.from([137,80,78,71,13,10,26,10]);writeFileSync(join(root,"screen.png"),bytes);
   const messages=new Map<string,MessageRecord>(),conversations=new Map<string,ConversationDefinition>(),signals:unknown[]=[],requests:string[]=[];
   const journal=new FileBackedBrokerJournal(join(root,"journal.jsonl"));journals.push(journal);await journal.load();
