@@ -741,7 +741,7 @@ describe("BrokerLocalInvocationService", () => {
       },
       activeInvocationTasks: new Map(),
       sandboxManager: manager,
-      transitionInvocation: async (_invId, patch) => {
+      transitionInvocation: async (_invId, patch, eligible) => {
         // Simulate cancellation winning the durable write right when "completed" arrives!
         if (patch.state === "completed") {
           currentRaceFlight = {
@@ -750,6 +750,9 @@ describe("BrokerLocalInvocationService", () => {
             summary: "Cancelled during write",
             completedAt: 99_999,
           };
+        }
+        if (eligible && !eligible()) {
+          return currentRaceFlight;
         }
         const candidate: import("@openscout/protocol").FlightRecord = {
           ...currentRaceFlight,
@@ -813,6 +816,177 @@ describe("BrokerLocalInvocationService", () => {
       outcome: "captured",
       workspace: { resultCommit: "ddd444" },
     });
+  });
+
+  test("late sandbox result on superseded flight A attaches receipt to A without completing or delivering retry flight B", async () => {
+    const { SandboxManager, OciSandboxProvider } = await import("./sandbox/index.js");
+    const { shouldIgnoreFlightUpdate } = await import("./broker-flight-lifecycle-service.js");
+    const readyOci = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      runCommand: async () => ({ stdout: "27.4.0|orbstack\n", stderr: "", exitCode: 0 }),
+    });
+    const manager = new SandboxManager({
+      ownerNodeId: "node-1",
+      providers: [readyOci],
+      profiles: {
+        "linux-clean": {
+          provider: "oci",
+          image: "ghcr.io/openscout/sandbox@sha256:abc",
+          network: "none",
+          credentialMode: "sandbox_signin",
+        },
+      },
+    });
+
+    const runSupersededCase = async (mode: "before_return" | "during_completion_write") => {
+      const flightAId = `flight-A-${mode}`;
+      const flightBId = `flight-B-${mode}`;
+      const invId = `inv-${mode}`;
+      const flights: Record<string, import("@openscout/protocol").FlightRecord> = {
+        [flightAId]: testFlight({ id: flightAId, invocationId: invId, state: "queued" }),
+      };
+      let currentFlightId = flightAId;
+      let delivered = 0;
+      let statusMessages = 0;
+
+      const supersedeWithB = () => {
+        flights[flightAId] = {
+          ...flights[flightAId]!,
+          state: "cancelled",
+          summary: "Flight A cancelled and superseded by retry",
+          completedAt: 55_555,
+        };
+        flights[flightBId] = testFlight({
+          id: flightBId,
+          invocationId: invId,
+          state: "running",
+          summary: "Retry flight B active",
+        });
+        currentFlightId = flightBId;
+      };
+
+      const service = new BrokerLocalInvocationService({
+        nodeId: "node-1",
+        runtime: {
+          actor: () => testActor(),
+          agent: () => testAgent(),
+          conversation: () => undefined,
+          message: () => undefined,
+          flightForInvocation: () => flights[currentFlightId],
+          snapshot: () => ({
+            nodes: {}, actors: {}, agents: {}, endpoints: {}, conversations: {},
+            bindings: {}, messages: {}, readCursors: {}, invocations: {},
+            flights: { ...flights }, collaborationRecords: {},
+          }),
+        },
+        endpointResolver: {
+          activeLocalEndpointForAgent: () => undefined,
+          resolveLocalEndpointForInvocation: async () => undefined,
+          prepareLocalEndpointForInvocation: async (ep) => ep,
+        },
+        activeInvocationTasks: new Map(),
+        sandboxManager: manager,
+        attachSandboxReceiptToFlight: async (targetFlightId, receipt) => {
+          const existing = flights[targetFlightId];
+          if (!existing || existing.metadata?.sandboxReceipt !== undefined) return;
+          flights[targetFlightId] = {
+            ...existing,
+            metadata: {
+              ...(existing.metadata ?? {}),
+              sandboxReceipt: receipt,
+            },
+          };
+        },
+        transitionInvocation: async (_invId, patch, eligible) => {
+          if (mode === "during_completion_write" && patch.state === "completed") {
+            supersedeWithB();
+          }
+          const current = flights[currentFlightId]!;
+          if (eligible && !eligible()) {
+            return current;
+          }
+          const candidate: import("@openscout/protocol").FlightRecord = {
+            ...current,
+            ...patch,
+            metadata: patch.metadata ? { ...(current.metadata ?? {}), ...patch.metadata } : current.metadata,
+          };
+          if (!shouldIgnoreFlightUpdate(current, candidate)) {
+            flights[current.id] = candidate;
+          }
+          return flights[currentFlightId]!;
+        },
+        persistEndpoint: async () => {},
+        persistEndpointWithoutRecovery: async () => {},
+        postInvocationStatusMessage: async () => { statusMessages += 1; },
+        deliverInvocationResult: async () => { delivered += 1; },
+        existingBrokerReplyForInvocation: async () => null,
+        completeInvocationForBrokerReply: async () => false,
+        messageVisibilityForConversation: () => "private",
+        scoutbotReplyProvenanceMetadata: () => ({}),
+        invokePairingSessionEndpoint: async () => ({}),
+        invokeA2AHttpEndpoint: async () => ({ ok: true, status: 200 }),
+        invokeLocalAgentEndpoint: async () => ({}),
+        invokeSandboxedInvocation: async ({ decision }) => {
+          if (mode === "before_return") {
+            supersedeWithB();
+          }
+          return {
+            ok: true,
+            output: `Flight A output (${mode})`,
+            receipt: {
+              leaseId: `sbx-${mode}`,
+              provider: decision.provider.id,
+              profile: decision.profile,
+              declared: decision.capabilities,
+              workspace: {
+                mode: "copy_in",
+                baseCommit: "aaa111",
+                branch: `scout/agent-1-sbx-${mode}`,
+                resultCommit: `commit-${mode}`,
+              },
+              outcome: "captured",
+              exposures: [],
+            },
+          };
+        },
+      });
+
+      await service.execute(testInvocation({
+        id: invId,
+        execution: { sandbox: { profile: "linux-clean" } },
+      }));
+
+      expect(delivered).toBe(0);
+      expect(statusMessages).toBe(0);
+      expect(currentFlightId).toBe(flightBId);
+      // Retry flight B must remain completely untouched.
+      expect(flights[flightBId]).toMatchObject({
+        id: flightBId,
+        state: "running",
+        summary: "Retry flight B active",
+      });
+      expect(flights[flightBId]?.output).toBeUndefined();
+      expect(flights[flightBId]?.completedAt).toBeUndefined();
+      expect(flights[flightBId]?.metadata?.sandboxReceipt).toBeUndefined();
+      // Superseded flight A preserves cancelled state AND receives its published sandbox receipt.
+      expect(flights[flightAId]).toMatchObject({
+        id: flightAId,
+        state: "cancelled",
+        completedAt: 55_555,
+        metadata: {
+          sandboxReceipt: {
+            leaseId: `sbx-${mode}`,
+            outcome: "captured",
+            workspace: { resultCommit: `commit-${mode}` },
+          },
+        },
+      });
+    };
+
+    await runSupersededCase("before_return");
+    await runSupersededCase("during_completion_write");
   });
 
   test("queues when no runnable endpoint is available", async () => {

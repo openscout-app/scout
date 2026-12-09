@@ -263,6 +263,12 @@ export type BrokerLocalInvocationServiceOptions = {
     hooks?: LocalAgentInvocationHooks,
   ) => Promise<LocalAgentInvocationResult>;
   sandboxManager?: SandboxManager;
+  /**
+   * Durably attach a captured SandboxReceipt to a specific flight by ID
+   * inside the serialized flight writer without altering which flight is
+   * currently active for the invocation (preserveCurrent).
+   */
+  attachSandboxReceiptToFlight?: (flightId: string, receipt: SandboxReceipt) => Promise<void>;
   invokeSandboxedInvocation?: (input: {
     invocation: InvocationRequest;
     flightId: string;
@@ -543,7 +549,7 @@ export class BrokerLocalInvocationService {
           }
         }
       } catch (error) {
-        await this.handlePreparationError(invocation, target, error);
+        await this.handlePreparationError(invocation, target, error, initialFlightId);
         return;
       }
     }
@@ -618,26 +624,42 @@ export class BrokerLocalInvocationService {
     agent?: AgentDefinition,
     previousEndpoint?: AgentEndpoint,
   ): Promise<void> {
-    if (this.currentFlightIsTerminal(invocation.id)) return;
-    const runningFlight = await this.options.transitionInvocation(invocation.id, {
-      state: "running",
-      summary: `${target.displayName} running in sandbox ${decision.provider.id}/${decision.profile}.`,
-      error: undefined,
-      completedAt: undefined,
-      metadata: {
-        ...clearedTransientStatusMetadata(),
-        dispatchAck: {
-          strategy: "sandbox_lease",
-          nodeId: this.options.nodeId,
-          harness: invocation.execution?.harness ?? previousEndpoint?.harness ?? "sandbox",
-          placement: "sandboxed",
-          sandboxProvider: decision.provider.id,
-          sandboxProfile: decision.profile,
-          acknowledgedAt: this.now(),
+    const isExecutingFlightCurrent = (): boolean =>
+      this.options.runtime.flightForInvocation(invocation.id)?.id === flightId;
+    const executingFlightIsTerminalOrSuperseded = (): boolean => {
+      const current = this.options.runtime.flightForInvocation(invocation.id);
+      if (!current || current.id !== flightId) return true;
+      return isTerminalFlightState(current.state);
+    };
+
+    if (executingFlightIsTerminalOrSuperseded()) return;
+    const runningFlight = await this.options.transitionInvocation(
+      invocation.id,
+      {
+        state: "running",
+        summary: `${target.displayName} running in sandbox ${decision.provider.id}/${decision.profile}.`,
+        error: undefined,
+        completedAt: undefined,
+        metadata: {
+          ...clearedTransientStatusMetadata(),
+          dispatchAck: {
+            strategy: "sandbox_lease",
+            nodeId: this.options.nodeId,
+            harness: invocation.execution?.harness ?? previousEndpoint?.harness ?? "sandbox",
+            placement: "sandboxed",
+            sandboxProvider: decision.provider.id,
+            sandboxProfile: decision.profile,
+            acknowledgedAt: this.now(),
+          },
         },
       },
-    });
-    if (isTerminalFlightState(runningFlight.state) || this.currentFlightIsTerminal(invocation.id)) {
+      isExecutingFlightCurrent,
+    );
+    if (
+      runningFlight.id !== flightId
+      || isTerminalFlightState(runningFlight.state)
+      || executingFlightIsTerminalOrSuperseded()
+    ) {
       return;
     }
 
@@ -646,8 +668,8 @@ export class BrokerLocalInvocationService {
     // Keep execution budget strictly separate from caller wait timeoutMs.
     const timeoutMs = invocation.execution?.turnBudgetMs ?? 30 * 60_000;
     const cancelWatch = setInterval(() => {
-      if (this.currentFlightIsTerminal(invocation.id) && !controller.signal.aborted) {
-        controller.abort(new Error("Invocation flight was cancelled or terminated."));
+      if (executingFlightIsTerminalOrSuperseded() && !controller.signal.aborted) {
+        controller.abort(new Error("Invocation flight was cancelled or superseded."));
       }
     }, 250);
 
@@ -663,76 +685,98 @@ export class BrokerLocalInvocationService {
         signal: controller.signal,
         timeoutMs,
       });
-      const attachCapturedReceiptToTerminal = async (terminalFlight: FlightRecord | undefined): Promise<void> => {
+      const attachCapturedReceiptToFlight = async (): Promise<void> => {
+        if (result.receipt.outcome !== "captured") {
+          return;
+        }
+        if (this.options.attachSandboxReceiptToFlight) {
+          await this.options.attachSandboxReceiptToFlight(flightId, result.receipt);
+          return;
+        }
+        const current = this.options.runtime.flightForInvocation(invocation.id);
         if (
-          !terminalFlight
-          || terminalFlight.id !== flightId
-          || result.receipt.outcome !== "captured"
-          || terminalFlight.metadata?.sandboxReceipt !== undefined
+          !current
+          || current.id !== flightId
+          || current.metadata?.sandboxReceipt !== undefined
         ) {
           return;
         }
-        await this.options.transitionInvocation(invocation.id, {
-          state: terminalFlight.state,
-          summary: terminalFlight.summary,
-          output: terminalFlight.output,
-          error: terminalFlight.error,
-          completedAt: terminalFlight.completedAt,
-          metadata: {
-            ...(terminalFlight.metadata ?? {}),
-            sandboxReceipt: result.receipt,
+        await this.options.transitionInvocation(
+          invocation.id,
+          {
+            state: current.state,
+            summary: current.summary,
+            output: current.output,
+            error: current.error,
+            completedAt: current.completedAt,
+            metadata: {
+              ...(current.metadata ?? {}),
+              sandboxReceipt: result.receipt,
+            },
           },
-        });
+          isExecutingFlightCurrent,
+        );
       };
 
-      if (this.currentFlightIsTerminal(invocation.id)) {
-        // Preserve the terminal state (e.g. cancelled), but durably link any
-        // already-published result branch and receipt so work committed before
-        // cancellation is never hidden from the requester.
-        await attachCapturedReceiptToTerminal(this.options.runtime.flightForInvocation(invocation.id));
+      if (executingFlightIsTerminalOrSuperseded()) {
+        // Preserve any terminal state or superseding retry flight untouched,
+        // while durably linking an already-published result branch and receipt
+        // onto this executing flight by ID.
+        await attachCapturedReceiptToFlight();
         return;
       }
 
       if (!result.ok) {
-        const failedFlight = await this.options.transitionInvocation(invocation.id, {
-          state: "failed",
-          summary: `${target.displayName} failed in sandbox ${decision.profile}.`,
-          error: result.error ?? "Sandboxed execution failed.",
-          output: result.output || undefined,
-          completedAt: this.now(),
-          metadata: {
-            sandboxReceipt: result.receipt,
+        const failedFlight = await this.options.transitionInvocation(
+          invocation.id,
+          {
+            state: "failed",
+            summary: `${target.displayName} failed in sandbox ${decision.profile}.`,
+            error: result.error ?? "Sandboxed execution failed.",
+            output: result.output || undefined,
+            completedAt: this.now(),
+            metadata: {
+              sandboxReceipt: result.receipt,
+            },
           },
-        });
-        if (failedFlight.state !== "failed") {
-          await attachCapturedReceiptToTerminal(failedFlight);
+          isExecutingFlightCurrent,
+        );
+        if (failedFlight.id !== flightId || failedFlight.state !== "failed") {
+          await attachCapturedReceiptToFlight();
           return;
         }
         await this.options.postInvocationStatusMessage(invocation, failedFlight);
         return;
       }
 
-      const persistedCompleted = await this.options.transitionInvocation(invocation.id, {
-        state: "completed",
-        summary: `${target.displayName} completed in sandbox ${decision.profile}.`,
-        output: result.output,
-        completedAt: this.now(),
-        metadata: {
-          sandboxReceipt: result.receipt,
+      const persistedCompleted = await this.options.transitionInvocation(
+        invocation.id,
+        {
+          state: "completed",
+          summary: `${target.displayName} completed in sandbox ${decision.profile}.`,
+          output: result.output,
+          completedAt: this.now(),
+          metadata: {
+            sandboxReceipt: result.receipt,
+          },
         },
-      });
-      if (persistedCompleted.state !== "completed") {
-        // Cancellation won the serialized write race; preserve its terminal state
-        // and enrich its metadata with the published sandbox receipt.
-        await attachCapturedReceiptToTerminal(persistedCompleted);
+        isExecutingFlightCurrent,
+      );
+      if (persistedCompleted.id !== flightId || persistedCompleted.state !== "completed") {
+        // Cancellation or a superseding retry flight won the serialized write
+        // race; leave the current flight untouched and enrich this executing
+        // flight with its published sandbox receipt.
+        await attachCapturedReceiptToFlight();
         return;
       }
       await this.options.deliverInvocationResult(invocation.id);
     } catch (error) {
-      await this.handlePreparationError(invocation, target, error);
+      await this.handlePreparationError(invocation, target, error, flightId);
     } finally {
       clearInterval(cancelWatch);
-      this.#activeSandboxAborts.delete(invocation.id);
+      if (this.#activeSandboxAborts.get(invocation.id) === controller) {
+        this.#activeSandboxAborts.delete(invocation.id);
+      }
     }
   }
 
@@ -740,40 +784,51 @@ export class BrokerLocalInvocationService {
     invocation: InvocationRequest,
     target: LocalInvocationTargetIdentity,
     error: unknown,
+    expectedFlightId?: string,
   ): Promise<void> {
-    if (this.currentFlightIsTerminal(invocation.id)) return;
+    const isExpectedFlight = (): boolean =>
+      !expectedFlightId || this.options.runtime.flightForInvocation(invocation.id)?.id === expectedFlightId;
+    if (!isExpectedFlight() || this.currentFlightIsTerminal(invocation.id)) return;
     if (isCodexThreadHeldExternallyError(error)) {
       // Wake found the session's thread open in another app (single-writer
       // rule). Park the delivery instead of failing it — the retry sweep
       // redispatches once the deferral elapses.
       const checkedAt = this.now();
-      await this.options.transitionInvocation(invocation.id, {
-        state: "queued",
-        summary: `${target.displayName}'s Codex thread is open in another app. Message stored; will deliver when the thread is released.`,
-        metadata: {
-          dispatchOutcome: {
-            status: "queued_until_online",
-            reason: "thread_held_externally",
-            checkedAt,
+      await this.options.transitionInvocation(
+        invocation.id,
+        {
+          state: "queued",
+          summary: `${target.displayName}'s Codex thread is open in another app. Message stored; will deliver when the thread is released.`,
+          metadata: {
+            dispatchOutcome: {
+              status: "queued_until_online",
+              reason: "thread_held_externally",
+              checkedAt,
+            },
+            heldThreadId: error.threadId,
           },
-          heldThreadId: error.threadId,
         },
-      });
+        expectedFlightId ? isExpectedFlight : undefined,
+      );
       this.options.deferInvocationRetry?.(invocation.id, checkedAt + HELD_THREAD_RETRY_DELAY_MS);
       return;
     }
     const message = error instanceof Error ? error.message : String(error);
-    const failedFlight = await this.options.transitionInvocation(invocation.id, {
-      state: "failed",
-      summary: `${target.displayName} could not be prepared.`,
-      error: `Endpoint resolution failed before execution: ${message}`,
-      completedAt: this.now(),
-      metadata: {
-        failureStage: "endpoint_resolution",
-        failureCause: failureCauseForError(error, "harness_start"),
+    const failedFlight = await this.options.transitionInvocation(
+      invocation.id,
+      {
+        state: "failed",
+        summary: `${target.displayName} could not be prepared.`,
+        error: `Endpoint resolution failed before execution: ${message}`,
+        completedAt: this.now(),
+        metadata: {
+          failureStage: "endpoint_resolution",
+          failureCause: failureCauseForError(error, "harness_start"),
+        },
       },
-    });
-    if (failedFlight.state === "failed") {
+      expectedFlightId ? isExpectedFlight : undefined,
+    );
+    if ((!expectedFlightId || failedFlight.id === expectedFlightId) && failedFlight.state === "failed") {
       await this.options.postInvocationStatusMessage(invocation, failedFlight);
     }
   }

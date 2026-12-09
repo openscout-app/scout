@@ -37,7 +37,7 @@ import {
   SandboxLeaseStore,
   SandboxManager,
 } from "./sandbox/index.js";
-import type { AgentNotificationView, DurableCheckbackMetadata } from "@openscout/protocol";
+import type { AgentNotificationView, DurableCheckbackMetadata, SandboxReceipt } from "@openscout/protocol";
 import type { PostAuthorNamer } from "./broker-posts-http.js";
 import { queryFeedWork } from "./feed-work.js";
 import { configuredOperatorActorIds } from "./conversations/legacy-ids.js";
@@ -2015,6 +2015,33 @@ async function cancelSupersededFlight(flightId: string, summary: string): Promis
   });
 }
 
+/**
+ * Durably attach a captured SandboxReceipt to a specific executing flight by
+ * ID inside the serialized writer without changing which flight is current.
+ */
+async function attachSandboxReceiptToFlight(
+  flightId: string,
+  receipt: SandboxReceipt,
+): Promise<void> {
+  await durableStore.runWrite(async () => {
+    const flight = journal.getFlight(flightId) ?? runtime.peek().flights[flightId];
+    if (!flight || flight.metadata?.sandboxReceipt !== undefined) return;
+    const enriched: FlightRecord = {
+      ...flight,
+      metadata: {
+        ...(flight.metadata ?? {}),
+        sandboxReceipt: receipt,
+      },
+    };
+    await durableStore.commitEntries(
+      { kind: "flight.record", flight: enriched, preserveCurrent: true },
+      async () => {
+        await runtime.upsertFlight(enriched, { preserveCurrent: true });
+      },
+    );
+  });
+}
+
 /** Fail a delivery that stayed parked before submission too long, if it is still that park. */
 async function expireDeferredDispatch(invocation: InvocationRequest, flight: FlightRecord, detail: string): Promise<boolean> {
   const parkedAt = deferredDispatchCheckedAt(flight);
@@ -2843,6 +2870,7 @@ const localInvocationService = new BrokerLocalInvocationService({
   invokeA2AHttpEndpoint,
   invokeLocalAgentEndpoint,
   sandboxManager,
+  attachSandboxReceiptToFlight,
   invokeSandboxedInvocation: async ({ invocation, flightId, decision, actor, agent, previousEndpoint, signal, timeoutMs }) => {
     // Resolve the authorized target workspace strictly from destination-broker records:
     // durable target actor/agent/endpoint root or broker-stamped fresh project root.
