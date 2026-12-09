@@ -158,6 +158,8 @@ describe("sandbox protocol helpers", () => {
     // Inline secret field refused
     const inlineSecret = validateSandboxProfileConfig({
       provider: "oci",
+      network: "egress_allowlist",
+      credentialMode: "proxied",
       proxiedRoutes: [
         {
           id: "anthropic",
@@ -168,9 +170,54 @@ describe("sandbox protocol helpers", () => {
     });
     expect(inlineSecret.ok).toBe(false);
 
+    // Mismatched network / credentialMode with proxiedRoutes refused
+    expect(
+      validateSandboxProfileConfig({
+        provider: "oci",
+        network: "open",
+        credentialMode: "none",
+        proxiedRoutes: [
+          {
+            id: "anthropic",
+            upstreamOrigin: "https://api.anthropic.com",
+            auth: { mode: "header", headerName: "x-api-key", envVar: "ANTHROPIC_API_KEY" },
+          },
+        ],
+      }).ok,
+    ).toBe(false);
+    expect(
+      validateSandboxProfileConfig({
+        provider: "oci",
+        network: "egress_allowlist",
+        credentialMode: "proxied",
+      }).ok,
+    ).toBe(false);
+
+    // Malformed WAG scope returns { ok: false } cleanly without throwing
+    const badWagScope = validateSandboxProfileConfig({
+      provider: "oci",
+      network: "egress_allowlist",
+      credentialMode: "proxied",
+      proxiedRoutes: [
+        {
+          id: "mcp",
+          upstreamOrigin: "https://mcp.datadoghq.com",
+          auth: {
+            mode: "wag",
+            audience: "https://mcp.datadoghq.com",
+            tokenEndpoint: "https://mcp.datadoghq.com/oauth/token",
+            scope: 'bad"scope',
+          },
+        },
+      ],
+    });
+    expect(badWagScope.ok).toBe(false);
+
     // Private/loopback upstreamOrigin refused
     const privateOrigin = validateSandboxProfileConfig({
       provider: "oci",
+      network: "egress_allowlist",
+      credentialMode: "proxied",
       proxiedRoutes: [
         {
           id: "local",
@@ -184,6 +231,8 @@ describe("sandbox protocol helpers", () => {
     // Reserved baseUrlEnvVar refused
     const reservedEnv = validateSandboxProfileConfig({
       provider: "oci",
+      network: "egress_allowlist",
+      credentialMode: "proxied",
       proxiedRoutes: [
         {
           id: "bad-env",

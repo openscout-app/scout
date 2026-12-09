@@ -6,12 +6,14 @@
  * - Forward HTTP / CONNECT proxy enforces an exact domain allowlist and blocks
  *   all private, loopback, link-local, RFC1918/4193, CGNAT/tailnet (`100.64/10`),
  *   `.local`, and `.internal` addresses both at hostname validation AND after
- *   DNS resolution (connecting directly to the validated IP to prevent DNS
- *   rebinding).
- * - Reverse auth proxy (`/proxy/<routeId>/*`) strips all caller auth headers,
- *   injects host-resolved header secrets or short-lived WAG-exchanged OAuth
- *   access tokens strictly outside the harness container, and forwards with
- *   `redirect: "manual"` so upstream redirects can never leak injected auth.
+ *   DNS resolution, connecting directly to the validated IP.
+ * - Reverse auth proxy (`/proxy/<routeId>/*`) and WAG token exchange ALSO pin
+ *   their HTTPS transport directly to the DNS-validated public IP while
+ *   preserving the original hostname for `Host`, TLS SNI, and certificate
+ *   validation, never follow 3xx redirects, and strip both static and
+ *   `Connection`-nominated hop-by-hop headers plus all sandbox auth headers.
+ * - Admission slots are reserved BEFORE request body reads or DNS lookups and
+ *   released on every exit path, with explicit upload deadlines.
  * - Talk-back bridge (`/talkback/*`) relays container requests from an
  *   `--internal` network to the host lease's `SandboxTalkbackForwarder` without
  *   exposing host loopback (`127.0.0.1:43110`) to the harness container.
@@ -27,6 +29,7 @@ import {
   type Server,
   type ServerResponse,
 } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { connect as netConnect, type Socket } from "node:net";
 import {
   WORKLOAD_GRANT_TYPE,
@@ -38,6 +41,7 @@ import {
 
 const DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024;
 const DEFAULT_MAX_TOKEN_RESPONSE_BYTES = 64 * 1024;
+const DEFAULT_BODY_READ_TIMEOUT_MS = 15_000;
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 60_000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 const DEFAULT_WAG_REFRESH_SKEW_MS = 30_000;
@@ -80,6 +84,26 @@ export type SidecarConnectDecision =
   | { allowed: true; host: string; port: number; targetIp: string }
   | { allowed: false; status: number; reason: string };
 
+export type PinnedHttpsRequestInput = {
+  url: URL;
+  /** DNS-validated public IP address that the TCP/TLS socket MUST connect to. */
+  targetIp: string;
+  method: string;
+  headers: Record<string, string>;
+  body?: Buffer;
+  maxResponseBytes: number;
+  timeoutMs: number;
+  signal: AbortSignal;
+};
+
+export type PinnedHttpsResponse = {
+  status: number;
+  headers: Record<string, string>;
+  body: Buffer;
+};
+
+export type PinnedHttpsTransport = (input: PinnedHttpsRequestInput) => Promise<PinnedHttpsResponse>;
+
 export type SandboxEgressSidecarOptions = {
   leaseId: string;
   /** Public hostnames (or `hostname:port`) allowed through forward HTTP/CONNECT proxy. */
@@ -102,9 +126,14 @@ export type SandboxEgressSidecarOptions = {
   bindSocketPath?: string;
   /** Custom DNS resolver for deterministic testing. */
   dnsLookup?: DnsLookupFn;
-  /** Custom fetch implementation for upstream HTTP/WAG requests. */
-  fetchImpl?: typeof fetch;
+  /** Custom pinned HTTPS transport for deterministic testing of IP pinning. */
+  pinnedHttpsTransport?: PinnedHttpsTransport;
+  /** Custom fetch implementation for host loopback `/talkback/*` forwarding. */
+  talkbackFetch?: typeof fetch;
+  /** Host-side diagnostic error callback (never surfaced to the sandbox). */
+  onError?: (context: string, error: unknown) => void;
   maxBodyBytes?: number;
+  bodyReadTimeoutMs?: number;
   upstreamTimeoutMs?: number;
   connectTimeoutMs?: number;
   wagRefreshSkewMs?: number;
@@ -122,18 +151,23 @@ type CachedWagToken = {
   expiresAt: number;
 };
 
-const STRIPPED_REQUEST_HEADERS = new Set([
-  "authorization",
-  "x-api-key",
-  "api-key",
-  "proxy-authorization",
-  "proxy-connection",
+const HOP_BY_HOP_HEADERS = new Set([
   "connection",
   "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "proxy-connection",
   "te",
   "trailer",
   "transfer-encoding",
   "upgrade",
+]);
+
+const STRIPPED_AUTH_AND_FRAMING_HEADERS = new Set([
+  ...HOP_BY_HOP_HEADERS,
+  "authorization",
+  "x-api-key",
+  "api-key",
   "cookie",
   "host",
   "content-length",
@@ -143,22 +177,120 @@ const STRIPPED_REQUEST_HEADERS = new Set([
   "x-forwarded-proto",
 ]);
 
-const STRIPPED_RESPONSE_HEADERS = new Set([
-  "connection",
-  "keep-alive",
-  "proxy-authenticate",
-  "proxy-authorization",
-  "te",
-  "trailer",
-  "transfer-encoding",
-  "upgrade",
-  "content-length",
-]);
-
 const defaultDnsLookup: DnsLookupFn = async (hostname) => {
   const results = await dnsLookup(hostname, { all: true, verbatim: true });
   return results.map((entry) => ({ address: entry.address, family: entry.family }));
 };
+
+function connectionNominatedHeaders(headers: Record<string, string | string[] | undefined>): Set<string> {
+  const nominated = new Set<string>();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() !== "connection" || !value) continue;
+    const raw = Array.isArray(value) ? value.join(",") : value;
+    for (const token of raw.split(",")) {
+      const cleaned = token.trim().toLowerCase();
+      if (cleaned) nominated.add(cleaned);
+    }
+  }
+  return nominated;
+}
+
+function sanitizeResponseHeaders(rawHeaders: Record<string, string | string[] | undefined>): Record<string, string> {
+  const nominated = connectionNominatedHeaders(rawHeaders);
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(rawHeaders)) {
+    if (value === undefined) continue;
+    const lower = key.toLowerCase();
+    if (lower === "content-length" || HOP_BY_HOP_HEADERS.has(lower) || nominated.has(lower)) continue;
+    out[lower] = Array.isArray(value) ? value.join(", ") : value;
+  }
+  return out;
+}
+
+/**
+ * Connect directly to the DNS-validated `targetIp` over TLS while preserving
+ * `url.hostname` for SNI, certificate hostname verification, and HTTP `Host`.
+ * Never follows 3xx redirects.
+ */
+export const defaultPinnedHttpsTransport: PinnedHttpsTransport = (input) =>
+  new Promise<PinnedHttpsResponse>((resolveReq, rejectReq) => {
+    if (input.signal.aborted) {
+      rejectReq(new Error("pinned_https_aborted"));
+      return;
+    }
+    const port = input.url.port ? Number.parseInt(input.url.port, 10) : 443;
+    const body = input.body ?? Buffer.alloc(0);
+    const outHeaders: Record<string, string> = {
+      ...input.headers,
+      host: input.url.host,
+    };
+    if (body.byteLength > 0) {
+      outHeaders["content-length"] = String(body.byteLength);
+    } else if (input.method !== "GET" && input.method !== "HEAD") {
+      outHeaders["content-length"] = "0";
+    }
+
+    let settled = false;
+    const finish = (err: Error | null, result?: PinnedHttpsResponse) => {
+      if (settled) return;
+      settled = true;
+      input.signal.removeEventListener("abort", onAbort);
+      if (err) rejectReq(err);
+      else resolveReq(result!);
+    };
+
+    const req = httpsRequest(
+      {
+        host: input.targetIp,
+        port,
+        servername: input.url.hostname,
+        rejectUnauthorized: true,
+        method: input.method,
+        path: `${input.url.pathname}${input.url.search}`,
+        headers: outHeaders,
+        timeout: input.timeoutMs,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on("data", (chunk: Buffer) => {
+          total += chunk.byteLength;
+          if (total > input.maxResponseBytes) {
+            res.destroy();
+            finish(new Error("sidecar_response_too_large"));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("end", () => {
+          const buf = Buffer.concat(chunks);
+          finish(null, {
+            status: res.statusCode ?? 502,
+            headers: sanitizeResponseHeaders(res.headers),
+            body: buf,
+          });
+        });
+        res.on("error", (err) => finish(err instanceof Error ? err : new Error(String(err))));
+      },
+    );
+
+    const onAbort = () => {
+      req.destroy(new Error("pinned_https_aborted"));
+      finish(new Error("pinned_https_aborted"));
+    };
+    input.signal.addEventListener("abort", onAbort, { once: true });
+
+    req.on("timeout", () => {
+      req.destroy(new Error("pinned_https_timeout"));
+      finish(new Error("pinned_https_timeout"));
+    });
+    req.on("error", (err) => finish(err instanceof Error ? err : new Error(String(err))));
+
+    if (body.byteLength > 0) {
+      req.write(body);
+    }
+    req.end();
+  });
 
 function sanitizeProxySuffix(rawSuffix: string): string | null {
   if (!rawSuffix.startsWith("/") || /[\0-\x1f\x7f\\]/.test(rawSuffix)) {
@@ -175,18 +307,55 @@ function sanitizeProxySuffix(rawSuffix: string): string | null {
   return rawSuffix;
 }
 
-async function readIncomingBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-    total += buf.byteLength;
-    if (total > maxBytes) {
-      throw new Error("sidecar_body_too_large");
-    }
-    chunks.push(buf);
-  }
-  return Buffer.concat(chunks);
+async function readIncomingBody(
+  req: IncomingMessage,
+  maxBytes: number,
+  timeoutMs: number,
+): Promise<Buffer> {
+  return new Promise<Buffer>((resolveBody, rejectBody) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+      req.off("aborted", onAborted);
+    };
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectBody(err);
+    };
+    const timer = setTimeout(() => {
+      req.destroy();
+      fail(new Error("sidecar_body_read_timeout"));
+    }, timeoutMs);
+    const onData = (chunk: Buffer | string) => {
+      const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      total += buf.byteLength;
+      if (total > maxBytes) {
+        req.pause();
+        fail(new Error("sidecar_body_too_large"));
+        return;
+      }
+      chunks.push(buf);
+    };
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolveBody(Buffer.concat(chunks));
+    };
+    const onError = (err: Error) => fail(err);
+    const onAborted = () => fail(new Error("sidecar_body_aborted"));
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
+    req.on("aborted", onAborted);
+  });
 }
 
 async function readBoundedResponseBuffer(response: Response, maxBytes: number): Promise<Buffer> {
@@ -260,8 +429,10 @@ export class SandboxEgressSidecar {
   private readonly allowEntries: ParsedAllowEntry[];
   private readonly routes = new Map<string, SandboxProxiedRoute>();
   private readonly lookup: DnsLookupFn;
-  private readonly fetchImpl: typeof fetch;
+  private readonly pinnedHttps: PinnedHttpsTransport;
+  private readonly talkbackFetch: typeof fetch;
   private readonly maxBodyBytes: number;
+  private readonly bodyReadTimeoutMs: number;
   private readonly upstreamTimeoutMs: number;
   private readonly connectTimeoutMs: number;
   private readonly wagRefreshSkewMs: number;
@@ -283,8 +454,10 @@ export class SandboxEgressSidecar {
     this.options = options;
     this.leaseId = options.leaseId;
     this.lookup = options.dnsLookup ?? defaultDnsLookup;
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.pinnedHttps = options.pinnedHttpsTransport ?? defaultPinnedHttpsTransport;
+    this.talkbackFetch = options.talkbackFetch ?? fetch;
     this.maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+    this.bodyReadTimeoutMs = options.bodyReadTimeoutMs ?? DEFAULT_BODY_READ_TIMEOUT_MS;
     this.upstreamTimeoutMs = options.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS;
     this.connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
     this.wagRefreshSkewMs = options.wagRefreshSkewMs ?? DEFAULT_WAG_REFRESH_SKEW_MS;
@@ -382,29 +555,29 @@ export class SandboxEgressSidecar {
     return records[0]!.address;
   }
 
-  private async assertSafeUpstreamUrl(rawUrl: string): Promise<URL> {
+  private async resolveSafeUpstream(rawUrl: string): Promise<{ url: URL; targetIp: string }> {
     let parsed: URL;
     try {
       parsed = new URL(rawUrl);
     } catch {
-      throw new Error(`invalid_upstream_url:${rawUrl}`);
+      throw new Error("invalid_upstream_url");
     }
     if (parsed.username || parsed.password) {
       throw new Error("upstream_url_userinfo_forbidden");
     }
     if (parsed.protocol !== "https:") {
-      throw new Error(`upstream_https_required:${parsed.protocol}`);
+      throw new Error("upstream_https_required");
     }
-    await this.resolvePublicIp(parsed.hostname);
-    return parsed;
+    const targetIp = await this.resolvePublicIp(parsed.hostname);
+    return { url: parsed, targetIp };
   }
 
   /** Evaluate whether a `CONNECT host:port` request is permitted by allowlist and DNS/SSRF policy. */
-  async evaluateConnect(rawAuthority: string): Promise<SidecarConnectDecision> {
+  async evaluateConnect(rawAuthority: string, options: { slotAlreadyReserved?: boolean } = {}): Promise<SidecarConnectDecision> {
     if (this.stopping) {
       return { allowed: false, status: 503, reason: "Service Unavailable" };
     }
-    if (this.activeConnections >= this.maxConcurrentConnections) {
+    if (!options.slotAlreadyReserved && this.activeConnections >= this.maxConcurrentConnections) {
       return { allowed: false, status: 429, reason: "Too Many Requests" };
     }
     const authority = parseAuthority(rawAuthority, 443);
@@ -420,37 +593,42 @@ export class SandboxEgressSidecar {
   }
 
   /** Dispatch one HTTP sidecar request (health, `/talkback/*`, `/proxy/<id>/*`, or forward HTTP proxy). */
-  async dispatchHttp(input: SidecarDispatchRequest): Promise<SidecarDispatchResponse> {
+  async dispatchHttp(
+    input: SidecarDispatchRequest,
+    options: { slotAlreadyReserved?: boolean } = {},
+  ): Promise<SidecarDispatchResponse> {
     if (this.stopping) {
       return jsonDispatchResponse(503, { error: "sidecar_stopping" });
     }
-    if (this.activeConnections >= this.maxConcurrentConnections) {
-      return jsonDispatchResponse(429, { error: "too_many_requests" });
+    if (!options.slotAlreadyReserved) {
+      if (this.activeConnections >= this.maxConcurrentConnections) {
+        return jsonDispatchResponse(429, { error: "too_many_requests" });
+      }
+      this.activeConnections += 1;
     }
 
-    const rawUrl = input.url || "/";
-    const method = (input.method || "GET").toUpperCase();
-    if (rawUrl === "/health" && method === "GET") {
-      return jsonDispatchResponse(200, { ok: true, leaseId: this.leaseId });
-    }
-
-    const bodyBuf =
-      input.body === undefined
-        ? Buffer.alloc(0)
-        : typeof input.body === "string"
-          ? Buffer.from(input.body, "utf8")
-          : Buffer.from(input.body.buffer, input.body.byteOffset, input.body.byteLength);
-    if (bodyBuf.byteLength > this.maxBodyBytes) {
-      return jsonDispatchResponse(413, { error: "request_body_too_large" });
-    }
-
-    const normalizedHeaders: Record<string, string | string[] | undefined> = {};
-    for (const [key, value] of Object.entries(input.headers ?? {})) {
-      normalizedHeaders[key.toLowerCase()] = value;
-    }
-
-    this.activeConnections += 1;
     try {
+      const rawUrl = input.url || "/";
+      const method = (input.method || "GET").toUpperCase();
+      if (rawUrl === "/health" && method === "GET") {
+        return jsonDispatchResponse(200, { ok: true, leaseId: this.leaseId });
+      }
+
+      const bodyBuf =
+        input.body === undefined
+          ? Buffer.alloc(0)
+          : typeof input.body === "string"
+            ? Buffer.from(input.body, "utf8")
+            : Buffer.from(input.body.buffer, input.body.byteOffset, input.body.byteLength);
+      if (bodyBuf.byteLength > this.maxBodyBytes) {
+        return jsonDispatchResponse(413, { error: "request_body_too_large" });
+      }
+
+      const normalizedHeaders: Record<string, string | string[] | undefined> = {};
+      for (const [key, value] of Object.entries(input.headers ?? {})) {
+        normalizedHeaders[key.toLowerCase()] = value;
+      }
+
       if (/^https?:\/\//i.test(rawUrl)) {
         return await this.dispatchForwardHttpProxy(method, rawUrl, normalizedHeaders, bodyBuf);
       }
@@ -461,8 +639,13 @@ export class SandboxEgressSidecar {
         return await this.dispatchReverseAuthProxy(method, rawUrl, normalizedHeaders, bodyBuf);
       }
       return jsonDispatchResponse(404, { error: "sidecar_route_not_found" });
+    } catch (error) {
+      this.options.onError?.("dispatch_http", error);
+      return jsonDispatchResponse(502, { error: "sidecar_internal_error" });
     } finally {
-      this.activeConnections = Math.max(0, this.activeConnections - 1);
+      if (!options.slotAlreadyReserved) {
+        this.activeConnections = Math.max(0, this.activeConnections - 1);
+      }
     }
   }
 
@@ -479,10 +662,19 @@ export class SandboxEgressSidecar {
     }
     this.startPromise = (async () => {
       const server = createServer((req, res) => {
-        void this.handleHttpRequest(req, res);
+        void this.handleHttpRequest(req, res).catch((err) => {
+          this.options.onError?.("http_server_boundary", err);
+          writeDispatchResponse(res, jsonDispatchResponse(502, { error: "sidecar_internal_error" }));
+        });
       });
       server.on("connect", (req, clientSocket, head) => {
-        void this.handleConnect(req, clientSocket as Socket, head);
+        void this.handleConnect(req, clientSocket as Socket, head).catch((err) => {
+          this.options.onError?.("connect_server_boundary", err);
+          const sock = clientSocket as Socket;
+          if (!sock.destroyed) {
+            sock.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+          }
+        });
       });
 
       if (this.options.bindSocketPath) {
@@ -495,7 +687,15 @@ export class SandboxEgressSidecar {
             resolveStart();
           });
         });
-        await chmod(socketPath, 0o600).catch(() => undefined);
+        try {
+          await chmod(socketPath, 0o600);
+        } catch (error) {
+          server.close();
+          await unlink(socketPath).catch(() => undefined);
+          throw new Error(
+            `Failed to enforce 0600 permissions on sidecar socket ${socketPath}: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
         if (this.stopping) {
           server.close();
           await unlink(socketPath).catch(() => undefined);
@@ -583,12 +783,17 @@ export class SandboxEgressSidecar {
       }
     };
 
-    const decision = await this.evaluateConnect(req.url ?? "");
-    if (!decision.allowed) {
-      writeError(decision.status, decision.reason);
+    if (this.stopping) {
+      writeError(503, "Service Unavailable");
+      return;
+    }
+    if (this.activeConnections >= this.maxConcurrentConnections) {
+      writeError(429, "Too Many Requests");
       return;
     }
 
+    // Reserve admission slot BEFORE DNS resolution so concurrent pending CONNECTs
+    // cannot bypass maxConcurrentConnections.
     this.activeConnections += 1;
     let released = false;
     const release = () => {
@@ -597,61 +802,106 @@ export class SandboxEgressSidecar {
       this.activeConnections = Math.max(0, this.activeConnections - 1);
     };
 
-    const upstream = netConnect({ host: decision.targetIp, port: decision.port });
-    this.activeSockets.add(upstream);
-    upstream.once("close", () => {
-      this.activeSockets.delete(upstream);
-      release();
-    });
-    clientSocket.once("close", () => {
-      upstream.destroy();
-      release();
-    });
-
-    const connectTimer = setTimeout(() => {
-      upstream.destroy(new Error("connect_timeout"));
-      writeError(504, "Gateway Timeout");
-    }, this.connectTimeoutMs);
-
-    upstream.once("connect", () => {
-      clearTimeout(connectTimer);
-      if (this.stopping || clientSocket.destroyed) {
-        upstream.destroy();
+    try {
+      const decision = await this.evaluateConnect(req.url ?? "", { slotAlreadyReserved: true });
+      if (!decision.allowed) {
+        writeError(decision.status, decision.reason);
+        release();
         return;
       }
-      clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-      if (head.byteLength > 0) {
-        upstream.write(head);
-      }
-      upstream.pipe(clientSocket);
-      clientSocket.pipe(upstream);
-    });
 
-    upstream.on("error", () => {
-      clearTimeout(connectTimer);
+      if (this.stopping || clientSocket.destroyed) {
+        writeError(503, "Service Unavailable");
+        release();
+        return;
+      }
+
+      const upstream = netConnect({ host: decision.targetIp, port: decision.port });
+      this.activeSockets.add(upstream);
+      upstream.once("close", () => {
+        this.activeSockets.delete(upstream);
+        release();
+      });
+      clientSocket.once("close", () => {
+        upstream.destroy();
+        release();
+      });
+
+      const connectTimer = setTimeout(() => {
+        upstream.destroy(new Error("connect_timeout"));
+        writeError(504, "Gateway Timeout");
+      }, this.connectTimeoutMs);
+
+      upstream.once("connect", () => {
+        clearTimeout(connectTimer);
+        if (this.stopping || clientSocket.destroyed) {
+          upstream.destroy();
+          return;
+        }
+        clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (head.byteLength > 0) {
+          upstream.write(head);
+        }
+        upstream.pipe(clientSocket);
+        clientSocket.pipe(upstream);
+      });
+
+      upstream.on("error", () => {
+        clearTimeout(connectTimer);
+        writeError(502, "Bad Gateway");
+        release();
+      });
+      clientSocket.on("error", () => {
+        clearTimeout(connectTimer);
+        upstream.destroy();
+        release();
+      });
+    } catch (error) {
+      this.options.onError?.("handle_connect", error);
       writeError(502, "Bad Gateway");
-    });
-    clientSocket.on("error", () => {
-      clearTimeout(connectTimer);
-      upstream.destroy();
-    });
+      release();
+    }
   }
 
   private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    let body: Buffer;
-    try {
-      body = await readIncomingBody(req, this.maxBodyBytes);
-    } catch {
-      writeDispatchResponse(res, jsonDispatchResponse(413, { error: "request_body_too_large" }));
+    if (this.stopping) {
+      writeDispatchResponse(res, jsonDispatchResponse(503, { error: "sidecar_stopping" }));
       return;
     }
-    const out = await this.dispatchHttp({
-      method: req.method ?? "GET",
-      url: req.url ?? "/",
-      headers: req.headers,
-      body,
-    });
-    writeDispatchResponse(res, out);
+    if (this.activeConnections >= this.maxConcurrentConnections) {
+      writeDispatchResponse(res, jsonDispatchResponse(429, { error: "too_many_requests" }));
+      return;
+    }
+
+    // Reserve admission slot BEFORE reading request body.
+    this.activeConnections += 1;
+    try {
+      let body: Buffer;
+      try {
+        body = await readIncomingBody(req, this.maxBodyBytes, this.bodyReadTimeoutMs);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : "";
+        if (msg === "sidecar_body_read_timeout") {
+          writeDispatchResponse(res, jsonDispatchResponse(408, { error: "request_body_timeout" }));
+          return;
+        }
+        writeDispatchResponse(res, jsonDispatchResponse(413, { error: "request_body_too_large" }));
+        return;
+      }
+
+      const out = await this.dispatchHttp(
+        {
+          method: req.method ?? "GET",
+          url: req.url ?? "/",
+          headers: req.headers,
+          body,
+        },
+        { slotAlreadyReserved: true },
+      );
+      writeDispatchResponse(res, out);
+    } finally {
+      this.activeConnections = Math.max(0, this.activeConnections - 1);
+    }
   }
 
   private async dispatchForwardHttpProxy(
@@ -671,24 +921,34 @@ export class SandboxEgressSidecar {
     }
     const port = target.port ? Number.parseInt(target.port, 10) : 80;
     if (!this.isEgressAllowed(target.hostname, port)) {
-      return jsonDispatchResponse(403, { error: "egress_host_denied", host: target.hostname });
+      return jsonDispatchResponse(403, { error: "egress_host_denied" });
     }
 
     let targetIp: string;
     try {
       targetIp = await this.resolvePublicIp(target.hostname);
-    } catch (error) {
-      return jsonDispatchResponse(403, { error: error instanceof Error ? error.message : "egress_private_ip_blocked" });
+    } catch {
+      return jsonDispatchResponse(403, { error: "egress_private_ip_blocked" });
     }
 
+    // Rebuild request framing strictly from the buffered body and strip both static
+    // and Connection-nominated hop-by-hop headers.
+    const nominated = connectionNominatedHeaders(headers);
     const forwardHeaders: Record<string, string> = {};
     for (const [key, value] of Object.entries(headers)) {
+      if (value === undefined) continue;
       const lower = key.toLowerCase();
-      if (lower === "proxy-connection" || lower === "proxy-authorization" || lower === "connection") continue;
-      if (typeof value === "string") forwardHeaders[key] = value;
-      else if (Array.isArray(value)) forwardHeaders[key] = value.join(", ");
+      if (lower === "host" || lower === "content-length" || HOP_BY_HOP_HEADERS.has(lower) || nominated.has(lower)) {
+        continue;
+      }
+      forwardHeaders[lower] = Array.isArray(value) ? value.join(", ") : value;
     }
     forwardHeaders.host = target.host;
+    if (body.byteLength > 0) {
+      forwardHeaders["content-length"] = String(body.byteLength);
+    } else if (method !== "GET" && method !== "HEAD") {
+      forwardHeaders["content-length"] = "0";
+    }
 
     return new Promise<SidecarDispatchResponse>((resolveReq) => {
       const upstreamReq = httpRequest(
@@ -701,11 +961,7 @@ export class SandboxEgressSidecar {
           timeout: this.upstreamTimeoutMs,
         },
         (upstreamRes) => {
-          const outHeaders: Record<string, string> = {};
-          for (const [k, v] of Object.entries(upstreamRes.headers)) {
-            if (!v || STRIPPED_RESPONSE_HEADERS.has(k.toLowerCase())) continue;
-            outHeaders[k] = Array.isArray(v) ? v.join(", ") : v;
-          }
+          const outHeaders = sanitizeResponseHeaders(upstreamRes.headers);
           const chunks: Buffer[] = [];
           let total = 0;
           let overflow = false;
@@ -766,21 +1022,26 @@ export class SandboxEgressSidecar {
     }
 
     if (this.options.dispatchTalkback) {
-      const result = await this.options.dispatchTalkback({
-        method,
-        path: safeSuffix,
-        headers,
-        body: body.toString("utf8"),
-      });
-      const outBuf = Buffer.from(result.body, "utf8");
-      return {
-        status: result.status,
-        headers: {
-          "content-type": result.contentType,
-          "content-length": String(outBuf.byteLength),
-        },
-        body: outBuf,
-      };
+      try {
+        const result = await this.options.dispatchTalkback({
+          method,
+          path: safeSuffix,
+          headers,
+          body: body.toString("utf8"),
+        });
+        const outBuf = Buffer.from(result.body, "utf8");
+        return {
+          status: result.status,
+          headers: {
+            "content-type": result.contentType,
+            "content-length": String(outBuf.byteLength),
+          },
+          body: outBuf,
+        };
+      } catch (error) {
+        this.options.onError?.("talkback_dispatch", error);
+        return jsonDispatchResponse(502, { error: "talkback_bridge_failed" });
+      }
     }
 
     const abort = new AbortController();
@@ -796,7 +1057,7 @@ export class SandboxEgressSidecar {
       const ct = headers["content-type"];
       if (typeof ct === "string") outHeaders.set("content-type", ct);
 
-      const upstreamRes = await this.fetchImpl(targetUrl, {
+      const upstreamRes = await this.talkbackFetch(targetUrl, {
         method,
         headers: outHeaders,
         ...(method !== "GET" && method !== "HEAD" && body.byteLength > 0 ? { body: new Uint8Array(body) } : {}),
@@ -812,7 +1073,8 @@ export class SandboxEgressSidecar {
         },
         body: respBuf,
       };
-    } catch {
+    } catch (error) {
+      this.options.onError?.("talkback_fetch", error);
       return jsonDispatchResponse(502, { error: "talkback_bridge_failed" });
     } finally {
       clearTimeout(timer);
@@ -835,7 +1097,7 @@ export class SandboxEgressSidecar {
       if (!this.options.mintWorkloadGrant) {
         throw new Error("wag_minter_not_configured");
       }
-      await this.assertSafeUpstreamUrl(auth.tokenEndpoint);
+      const { url: tokenUrl, targetIp } = await this.resolveSafeUpstream(auth.tokenEndpoint);
 
       const assertion = await this.options.mintWorkloadGrant({
         leaseId: this.leaseId,
@@ -857,21 +1119,23 @@ export class SandboxEgressSidecar {
       this.activeAborts.add(abort);
       const timer = setTimeout(() => abort.abort(new Error("wag_exchange_timeout")), this.upstreamTimeoutMs);
       try {
-        const response = await this.fetchImpl(auth.tokenEndpoint, {
+        const response = await this.pinnedHttps({
+          url: tokenUrl,
+          targetIp,
           method: "POST",
           headers: {
             "content-type": "application/x-www-form-urlencoded",
             accept: "application/json",
           },
-          body: form.toString(),
-          redirect: "error",
+          body: Buffer.from(form.toString(), "utf8"),
+          maxResponseBytes: DEFAULT_MAX_TOKEN_RESPONSE_BYTES,
+          timeoutMs: this.upstreamTimeoutMs,
           signal: abort.signal,
         });
-        const buf = await readBoundedResponseBuffer(response, DEFAULT_MAX_TOKEN_RESPONSE_BYTES);
-        if (!response.ok) {
+        if (response.status < 200 || response.status >= 300) {
           throw new Error(`wag_exchange_http_${response.status}`);
         }
-        const parsed = JSON.parse(buf.toString("utf8")) as {
+        const parsed = JSON.parse(response.body.toString("utf8")) as {
           access_token?: unknown;
           token_type?: unknown;
           expires_in?: unknown;
@@ -886,14 +1150,17 @@ export class SandboxEgressSidecar {
         if (typeof parsed.token_type !== "string" || parsed.token_type.toLowerCase() !== "bearer") {
           throw new Error("wag_unsupported_token_type");
         }
-        const rawTtl = typeof parsed.expires_in === "number" && Number.isFinite(parsed.expires_in) && parsed.expires_in > 0
-          ? parsed.expires_in
-          : 300;
-        const ttlSeconds = Math.max(1, Math.min(Math.floor(rawTtl), MAX_CACHED_WAG_TOKEN_TTL_SECONDS));
-        this.wagTokenCache.set(routeId, {
-          accessToken: parsed.access_token,
-          expiresAt: this.now() + ttlSeconds * 1000,
-        });
+        // Distinguish absent expires_in (do not cache) from invalid <= 0 expires_in (reject).
+        if (parsed.expires_in !== undefined) {
+          if (typeof parsed.expires_in !== "number" || !Number.isFinite(parsed.expires_in) || parsed.expires_in <= 0) {
+            throw new Error("wag_invalid_expires_in");
+          }
+          const ttlSeconds = Math.max(1, Math.min(Math.floor(parsed.expires_in), MAX_CACHED_WAG_TOKEN_TTL_SECONDS));
+          this.wagTokenCache.set(routeId, {
+            accessToken: parsed.access_token,
+            expiresAt: this.now() + ttlSeconds * 1000,
+          });
+        }
         return parsed.access_token;
       } finally {
         clearTimeout(timer);
@@ -939,56 +1206,62 @@ export class SandboxEgressSidecar {
       return jsonDispatchResponse(400, { error: "invalid_proxied_path" });
     }
 
-    // Resolve upstream target and validate DNS/IP before injecting any credentials.
-    let upstreamOriginUrl: URL;
+    // Resolve upstream target and pin its validated public IP BEFORE injecting any credentials.
+    let upstreamTarget: { url: URL; targetIp: string };
     try {
-      upstreamOriginUrl = await this.assertSafeUpstreamUrl(route.upstreamOrigin);
+      upstreamTarget = await this.resolveSafeUpstream(`${route.upstreamOrigin}${safeSuffix}`);
     } catch (error) {
-      return jsonDispatchResponse(403, { error: error instanceof Error ? error.message : "upstream_forbidden" });
+      this.options.onError?.("reverse_proxy_ssrf", error);
+      return jsonDispatchResponse(403, { error: "upstream_forbidden" });
     }
 
-    const outboundHeaders = new Headers();
+    const nominated = connectionNominatedHeaders(headers);
+    const outboundHeaders: Record<string, string> = {};
     for (const [key, value] of Object.entries(headers)) {
+      if (value === undefined) continue;
       const lower = key.toLowerCase();
-      if (STRIPPED_REQUEST_HEADERS.has(lower)) continue;
-      if (typeof value === "string") outboundHeaders.set(key, value);
-      else if (Array.isArray(value)) outboundHeaders.set(key, value.join(", "));
+      if (STRIPPED_AUTH_AND_FRAMING_HEADERS.has(lower) || nominated.has(lower)) continue;
+      outboundHeaders[lower] = Array.isArray(value) ? value.join(", ") : value;
     }
 
     if (route.auth.mode === "header") {
       if (!this.options.resolveHostSecret) {
         return jsonDispatchResponse(503, { error: "proxied_secret_resolver_not_configured" });
       }
-      const secretValue = await this.options.resolveHostSecret(route.auth.envVar);
+      let secretValue: string | undefined;
+      try {
+        secretValue = await this.options.resolveHostSecret(route.auth.envVar);
+      } catch (error) {
+        this.options.onError?.("resolve_host_secret", error);
+        return jsonDispatchResponse(503, { error: "proxied_credential_unavailable" });
+      }
       if (!secretValue || /[\r\n\0]/.test(secretValue)) {
         return jsonDispatchResponse(503, { error: "proxied_credential_unavailable" });
       }
-      outboundHeaders.set(route.auth.headerName, `${route.auth.valuePrefix ?? ""}${secretValue}`);
+      outboundHeaders[route.auth.headerName.toLowerCase()] = `${route.auth.valuePrefix ?? ""}${secretValue}`;
     } else {
       try {
         const accessToken = await this.resolveWagAccessToken(route.id, route.auth);
-        outboundHeaders.set("authorization", `Bearer ${accessToken}`);
+        outboundHeaders.authorization = `Bearer ${accessToken}`;
       } catch (error) {
-        return jsonDispatchResponse(502, {
-          error: "wag_token_exchange_failed",
-          detail: error instanceof Error ? error.message : String(error),
-        });
+        this.options.onError?.("wag_token_exchange", error);
+        return jsonDispatchResponse(502, { error: "wag_token_exchange_failed" });
       }
     }
 
-    const targetUrl = `${upstreamOriginUrl.origin}${safeSuffix}`;
     const abort = new AbortController();
     this.activeAborts.add(abort);
     const timer = setTimeout(() => abort.abort(new Error("upstream_timeout")), this.upstreamTimeoutMs);
 
     try {
-      // `redirect: "manual"` guarantees upstream 3xx redirects can NEVER forward
-      // injected Authorization / API key headers to an attacker-chosen host.
-      const upstreamRes = await this.fetchImpl(targetUrl, {
+      const upstreamRes = await this.pinnedHttps({
+        url: upstreamTarget.url,
+        targetIp: upstreamTarget.targetIp,
         method,
         headers: outboundHeaders,
-        ...(method !== "GET" && method !== "HEAD" && body.byteLength > 0 ? { body: new Uint8Array(body) } : {}),
-        redirect: "manual",
+        ...(method !== "GET" && method !== "HEAD" && body.byteLength > 0 ? { body } : {}),
+        maxResponseBytes: this.maxBodyBytes,
+        timeoutMs: this.upstreamTimeoutMs,
         signal: abort.signal,
       });
 
@@ -996,23 +1269,16 @@ export class SandboxEgressSidecar {
         this.wagTokenCache.delete(route.id);
       }
 
-      const respBuf = await readBoundedResponseBuffer(upstreamRes, this.maxBodyBytes);
-      const responseHeaders: Record<string, string> = {};
-      upstreamRes.headers.forEach((value, key) => {
-        if (STRIPPED_RESPONSE_HEADERS.has(key.toLowerCase())) return;
-        responseHeaders[key] = value;
-      });
-      responseHeaders["content-length"] = String(respBuf.byteLength);
+      const responseHeaders = sanitizeResponseHeaders(upstreamRes.headers);
+      responseHeaders["content-length"] = String(upstreamRes.body.byteLength);
       return {
         status: upstreamRes.status,
         headers: responseHeaders,
-        body: respBuf,
+        body: upstreamRes.body,
       };
     } catch (error) {
-      return jsonDispatchResponse(502, {
-        error: "proxied_upstream_failed",
-        detail: error instanceof Error ? error.message : String(error),
-      });
+      this.options.onError?.("proxied_upstream", error);
+      return jsonDispatchResponse(502, { error: "proxied_upstream_failed" });
     } finally {
       clearTimeout(timer);
       this.activeAborts.delete(abort);

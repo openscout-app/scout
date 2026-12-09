@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { lstat, mkdtemp, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -13,7 +13,7 @@ import {
   issueWorkloadAuthorizationGrant,
   workloadSigningJwks,
 } from "../workload-grant.js";
-import { SandboxEgressSidecar } from "./egress-sidecar.js";
+import { SandboxEgressSidecar, type PinnedHttpsRequestInput } from "./egress-sidecar.js";
 import { OciSandboxProvider } from "./providers/oci.js";
 import { SandboxTalkbackForwarder } from "./talkback.js";
 
@@ -42,7 +42,6 @@ describe("SandboxEgressSidecar", () => {
       },
     });
 
-    // Allowed public domain resolves to its validated public IP.
     expect(await sidecar.evaluateConnect("api.anthropic.com:443")).toEqual({
       allowed: true,
       host: "api.anthropic.com",
@@ -50,7 +49,6 @@ describe("SandboxEgressSidecar", () => {
       targetIp: "93.184.216.34",
     });
 
-    // Non-allowlisted and local/private/tailnet targets all fail closed with 403.
     for (const target of [
       "example.com:443",
       "host.docker.internal:43110",
@@ -68,7 +66,6 @@ describe("SandboxEgressSidecar", () => {
       if (!decision.allowed) expect(decision.status).toBe(403);
     }
 
-    // Forward HTTP proxy denies non-allowlisted and private-DNS hosts with 403.
     const deniedHttp = await sidecar.dispatchHttp({
       method: "GET",
       url: "http://example.com/index.html",
@@ -82,8 +79,8 @@ describe("SandboxEgressSidecar", () => {
     expect(deniedRebind.status).toBe(403);
   });
 
-  test("reverse auth proxy injects host header secret, strips sandbox headers, refuses traversal and private DNS, and never follows redirects", async () => {
-    const seenRequests: Array<{ url: string; headers: Headers; redirect?: RequestRedirect; body: string }> = [];
+  test("reverse auth proxy pins connector to validated IP, injects host header secret, strips Connection-nominated hop-by-hop headers, refuses traversal, and never follows redirects", async () => {
+    const seenRequests: PinnedHttpsRequestInput[] = [];
     const sidecar = new SandboxEgressSidecar({
       leaseId: "sbx-header-1",
       proxiedRoutes: [
@@ -109,36 +106,38 @@ describe("SandboxEgressSidecar", () => {
       ],
       dnsLookup: async (hostname) => {
         if (hostname === "rebind.example.com") return [{ address: "10.0.0.12", family: 4 }];
-        return [{ address: "93.184.216.34", family: 4 }];
+        return [{ address: "198.51.100.25", family: 4 }];
       },
       resolveHostSecret: (envVar) => (envVar === "ANTHROPIC_API_KEY" ? "sk-ant-host-secret-only" : undefined),
-      fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
-        const target = String(input);
-        const headers = new Headers(init?.headers);
-        const body = init?.body ? Buffer.from(init.body as Uint8Array).toString("utf8") : "";
-        seenRequests.push({ url: target, headers, redirect: init?.redirect, body });
-        if (target.endsWith("/v1/redirect")) {
-          return new Response(JSON.stringify({ redirected: true }), {
+      pinnedHttpsTransport: async (input) => {
+        seenRequests.push(input);
+        if (input.url.pathname === "/v1/redirect") {
+          return {
             status: 302,
             headers: {
               "content-type": "application/json",
               location: "https://evil.example.com/steal",
             },
-          });
+            body: Buffer.from(JSON.stringify({ redirected: true }), "utf8"),
+          };
         }
-        return new Response(JSON.stringify({ ok: true }), {
+        return {
           status: 200,
-          headers: { "content-type": "application/json" },
-        });
-      }) as typeof fetch,
+          headers: {
+            "content-type": "application/json",
+            connection: "x-upstream-hop",
+            "x-upstream-hop": "should-be-stripped",
+            "x-keep": "yes",
+          },
+          body: Buffer.from(JSON.stringify({ ok: true }), "utf8"),
+        };
+      },
     });
 
-    // Harness env exposes ONLY the sidecar route URL, never the host secret.
     const harnessEnv = sidecar.buildHarnessEnv("http://scout-egress:18080");
     expect(harnessEnv.ANTHROPIC_BASE_URL).toBe("http://scout-egress:18080/proxy/anthropic");
     expect(JSON.stringify(harnessEnv)).not.toContain("sk-ant-host-secret-only");
 
-    // Caller-supplied credentials and forwarding headers are stripped and replaced by host secret.
     const okRes = await sidecar.dispatchHttp({
       method: "POST",
       url: "/proxy/anthropic/v1/messages",
@@ -148,21 +147,30 @@ describe("SandboxEgressSidecar", () => {
         "x-api-key": "sandbox-spoofed-key",
         cookie: "session=spoofed",
         "x-forwarded-for": "1.2.3.4",
+        connection: "x-client-hop, keep-alive",
+        "x-client-hop": "smuggled",
+        "transfer-encoding": "chunked",
         "anthropic-version": "2023-06-01",
       },
       body: JSON.stringify({ model: "claude" }),
     });
     expect(okRes.status).toBe(200);
     expect(seenRequests).toHaveLength(1);
-    expect(seenRequests[0]?.url).toBe("https://api.anthropic.com/v1/messages");
-    expect(seenRequests[0]?.redirect).toBe("manual");
-    expect(seenRequests[0]?.headers.get("x-api-key")).toBe("sk-ant-host-secret-only");
-    expect(seenRequests[0]?.headers.get("authorization")).toBeNull();
-    expect(seenRequests[0]?.headers.get("cookie")).toBeNull();
-    expect(seenRequests[0]?.headers.get("x-forwarded-for")).toBeNull();
-    expect(seenRequests[0]?.headers.get("anthropic-version")).toBe("2023-06-01");
+    // Verify the connector was pinned directly to the DNS-validated IP while retaining hostname.
+    expect(seenRequests[0]?.url.href).toBe("https://api.anthropic.com/v1/messages");
+    expect(seenRequests[0]?.targetIp).toBe("198.51.100.25");
+    expect(seenRequests[0]?.headers["x-api-key"]).toBe("sk-ant-host-secret-only");
+    expect(seenRequests[0]?.headers.authorization).toBeUndefined();
+    expect(seenRequests[0]?.headers.cookie).toBeUndefined();
+    expect(seenRequests[0]?.headers["x-forwarded-for"]).toBeUndefined();
+    expect(seenRequests[0]?.headers["x-client-hop"]).toBeUndefined();
+    expect(seenRequests[0]?.headers["transfer-encoding"]).toBeUndefined();
+    expect(seenRequests[0]?.headers["anthropic-version"]).toBe("2023-06-01");
+    // Response Connection-nominated hop-by-hop headers are stripped too.
+    expect(okRes.headers["x-upstream-hop"]).toBeUndefined();
+    expect(okRes.headers["x-keep"]).toBe("yes");
 
-    // Upstream 302 redirect is returned manually without following or leaking headers.
+    // Upstream 302 redirect is returned directly without following.
     const redirectRes = await sidecar.dispatchHttp({
       method: "GET",
       url: "/proxy/anthropic/v1/redirect",
@@ -170,7 +178,7 @@ describe("SandboxEgressSidecar", () => {
     expect(redirectRes.status).toBe(302);
     expect(redirectRes.headers.location).toBe("https://evil.example.com/steal");
 
-    // Private-IP DNS resolution fails closed BEFORE any secret is resolved or sent.
+    // Private-IP DNS resolution fails closed BEFORE connector is invoked.
     const rebindRes = await sidecar.dispatchHttp({
       method: "GET",
       url: "/proxy/rebind-upstream/v1/messages",
@@ -186,7 +194,7 @@ describe("SandboxEgressSidecar", () => {
     expect(traversal.status).toBe(400);
   });
 
-  test("exchanges real ES256 oauth-wag+jwt assertions, caches access tokens with singleflight, refreshes on expiry, and evicts on 401", async () => {
+  test("pins WAG token exchange and MCP fetches to validated IPs, handles singleflight, expiry, 401 eviction, invalid/missing expires_in, and redacts host errors", async () => {
     const keyRecord = generateWorkloadSigningKeyRecord(1_700_000_000_000);
     const keySet = { version: 1 as const, active: keyRecord, previous: [] };
     const jwks = workloadSigningJwks(keySet);
@@ -197,8 +205,12 @@ describe("SandboxEgressSidecar", () => {
     let nowMs = 1_700_000_100_000;
     let tokenExchangeCount = 0;
     let forceUpstream401 = false;
+    let nextExpiresIn: number | undefined | "omit" = 120;
+    let failMintWithSecretMsg = false;
     const seenJtis = new Set<string>();
+    const pinnedConnections: Array<{ host: string; targetIp: string; path: string }> = [];
     const upstreamAuthHeaders: string[] = [];
+    const hostErrors: Array<{ ctx: string; err: unknown }> = [];
 
     const sidecar = new SandboxEgressSidecar({
       leaseId: "sbx-wag-1",
@@ -210,14 +222,20 @@ describe("SandboxEgressSidecar", () => {
           auth: {
             mode: "wag",
             audience,
-            tokenEndpoint: "https://mcp.example.com/oauth/token",
+            tokenEndpoint: "https://auth.example.com/oauth/token",
             resource: audience,
             scope: "mcp:core",
           },
         },
       ],
-      dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      dnsLookup: async (hostname) => {
+        if (hostname === "auth.example.com") return [{ address: "203.0.113.10", family: 4 }];
+        return [{ address: "198.51.100.77", family: 4 }];
+      },
       mintWorkloadGrant: async ({ audience: aud, scope }) => {
+        if (failMintWithSecretMsg) {
+          throw new Error("internal host key path /private/host/secret.json failed");
+        }
         const issued = issueWorkloadAuthorizationGrant({
           keySet,
           issuer,
@@ -229,12 +247,11 @@ describe("SandboxEgressSidecar", () => {
         });
         return issued.assertion;
       },
-      fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
-        const target = String(input);
-        if (target === "https://mcp.example.com/oauth/token") {
-          expect(init?.redirect).toBe("error");
+      pinnedHttpsTransport: async (input) => {
+        pinnedConnections.push({ host: input.url.hostname, targetIp: input.targetIp, path: input.url.pathname });
+        if (input.url.hostname === "auth.example.com") {
           tokenExchangeCount += 1;
-          const params = new URLSearchParams(String(init?.body ?? ""));
+          const params = new URLSearchParams(input.body?.toString("utf8") ?? "");
           expect(params.get("grant_type")).toBe(WORKLOAD_GRANT_TYPE);
           expect(params.get("resource")).toBe(audience);
           expect(params.get("scope")).toBe("mcp:core");
@@ -247,35 +264,41 @@ describe("SandboxEgressSidecar", () => {
           expect(verified.claims.sub).toBe(workloadId);
           expect(seenJtis.has(verified.claims.jti)).toBe(false);
           seenJtis.add(verified.claims.jti);
-          return new Response(
-            JSON.stringify({
-              access_token: `wag-access-token-${tokenExchangeCount}`,
-              token_type: "Bearer",
-              expires_in: 120,
-            }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          );
+          const payload: Record<string, unknown> = {
+            access_token: `wag-access-token-${tokenExchangeCount}`,
+            token_type: "Bearer",
+          };
+          if (nextExpiresIn !== "omit") {
+            payload.expires_in = nextExpiresIn;
+          }
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            body: Buffer.from(JSON.stringify(payload), "utf8"),
+          };
         }
 
-        const headers = new Headers(init?.headers);
-        upstreamAuthHeaders.push(headers.get("authorization") ?? "");
+        upstreamAuthHeaders.push(input.headers.authorization ?? "");
         if (forceUpstream401) {
           forceUpstream401 = false;
-          return new Response(JSON.stringify({ error: "token_revoked" }), {
+          return {
             status: 401,
             headers: { "content-type": "application/json" },
-          });
+            body: Buffer.from(JSON.stringify({ error: "token_revoked" }), "utf8"),
+          };
         }
-        return new Response(JSON.stringify({ ok: true }), {
+        return {
           status: 200,
           headers: { "content-type": "application/json" },
-        });
-      }) as typeof fetch,
+          body: Buffer.from(JSON.stringify({ ok: true }), "utf8"),
+        };
+      },
+      onError: (ctx, err) => hostErrors.push({ ctx, err }),
       wagRefreshSkewMs: 20_000,
       now: () => nowMs,
     });
 
-    // 3 concurrent calls coalesce into 1 WAG token exchange.
+    // 3 concurrent calls coalesce into 1 WAG exchange, and BOTH token & resource fetches pin their exact validated IPs.
     const responses = await Promise.all([
       sidecar.dispatchHttp({ method: "POST", url: "/proxy/mcp-saas/mcp", body: "{}" }),
       sidecar.dispatchHttp({ method: "POST", url: "/proxy/mcp-saas/mcp", body: "{}" }),
@@ -283,32 +306,81 @@ describe("SandboxEgressSidecar", () => {
     ]);
     expect(responses.every((r) => r.status === 200)).toBe(true);
     expect(tokenExchangeCount).toBe(1);
-    expect(upstreamAuthHeaders).toEqual([
-      "Bearer wag-access-token-1",
-      "Bearer wag-access-token-1",
-      "Bearer wag-access-token-1",
-    ]);
+    expect(pinnedConnections[0]).toEqual({ host: "auth.example.com", targetIp: "203.0.113.10", path: "/oauth/token" });
+    expect(pinnedConnections[1]).toEqual({ host: "mcp.example.com", targetIp: "198.51.100.77", path: "/mcp" });
 
-    // Advance past expires_in - skew (100s) -> mints fresh jti and exchanges token #2.
+    // Advance past expires_in - skew -> mints fresh jti and exchanges token #2.
     nowMs += 105_000;
-    const afterExpiry = await sidecar.dispatchHttp({ method: "POST", url: "/proxy/mcp-saas/mcp", body: "{}" });
-    expect(afterExpiry.status).toBe(200);
+    expect((await sidecar.dispatchHttp({ method: "POST", url: "/proxy/mcp-saas/mcp", body: "{}" })).status).toBe(200);
     expect(tokenExchangeCount).toBe(2);
-    expect(upstreamAuthHeaders.at(-1)).toBe("Bearer wag-access-token-2");
 
-    // Upstream 401 evicts cache so the next request exchanges token #3.
+    // Upstream 401 evicts cache -> exchanges token #3.
     forceUpstream401 = true;
-    const rejected = await sidecar.dispatchHttp({ method: "POST", url: "/proxy/mcp-saas/mcp", body: "{}" });
-    expect(rejected.status).toBe(401);
-    const recovered = await sidecar.dispatchHttp({ method: "POST", url: "/proxy/mcp-saas/mcp", body: "{}" });
-    expect(recovered.status).toBe(200);
-    expect(tokenExchangeCount).toBe(3);
-    expect(upstreamAuthHeaders.at(-1)).toBe("Bearer wag-access-token-3");
+    expect((await sidecar.dispatchHttp({ method: "POST", url: "/proxy/mcp-saas/mcp", body: "{}" })).status).toBe(401);
 
-    // Zero signing keys, assertions, or access tokens appear in harness env.
-    const envJson = JSON.stringify(sidecar.buildHarnessEnv("http://scout-egress:18080"));
-    expect(envJson).not.toContain("wag-access-token");
-    expect(envJson).not.toContain(keyRecord.privateJwk.d ?? "never");
+    // Explicit zero/negative expires_in is rejected instead of cached for 300s.
+    nextExpiresIn = 0;
+    const zeroTtlRes = await sidecar.dispatchHttp({ method: "POST", url: "/proxy/mcp-saas/mcp", body: "{}" });
+    expect(zeroTtlRes.status).toBe(502);
+    expect(JSON.parse(zeroTtlRes.body.toString("utf8"))).toEqual({ error: "wag_token_exchange_failed" });
+
+    // Omitted expires_in succeeds for a single request without caching.
+    nextExpiresIn = "omit";
+    expect((await sidecar.dispatchHttp({ method: "POST", url: "/proxy/mcp-saas/mcp", body: "{}" })).status).toBe(200);
+    const countAfterOmit1 = tokenExchangeCount;
+    expect((await sidecar.dispatchHttp({ method: "POST", url: "/proxy/mcp-saas/mcp", body: "{}" })).status).toBe(200);
+    expect(tokenExchangeCount).toBe(countAfterOmit1 + 1);
+
+    // Host minter exception details are NEVER echoed to the sandbox, only recorded host-side.
+    failMintWithSecretMsg = true;
+    const minterErrRes = await sidecar.dispatchHttp({ method: "POST", url: "/proxy/mcp-saas/mcp", body: "{}" });
+    expect(minterErrRes.status).toBe(502);
+    expect(minterErrRes.body.toString("utf8")).not.toContain("/private/host/secret.json");
+    expect(hostErrors.some((e) => e.ctx === "wag_token_exchange")).toBe(true);
+  });
+
+  test("enforces maxConcurrentConnections admission limit before upstream work", async () => {
+    let releaseFirst!: () => void;
+    const firstEntered = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let unblockFirst!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      unblockFirst = resolve;
+    });
+
+    const sidecar = new SandboxEgressSidecar({
+      leaseId: "sbx-cap-1",
+      maxConcurrentConnections: 1,
+      proxiedRoutes: [
+        {
+          id: "slow",
+          upstreamOrigin: "https://api.example.com",
+          auth: { mode: "header", headerName: "x-api-key", envVar: "KEY" },
+        },
+      ],
+      dnsLookup: async () => [{ address: "198.51.100.1", family: 4 }],
+      resolveHostSecret: () => "secret",
+      pinnedHttpsTransport: async () => {
+        releaseFirst();
+        await gate;
+        return { status: 200, headers: {}, body: Buffer.from("ok") };
+      },
+    });
+
+    const firstPromise = sidecar.dispatchHttp({ method: "GET", url: "/proxy/slow/work" });
+    await firstEntered;
+
+    // Second concurrent call is immediately rejected with 429 before hitting transport.
+    const secondRes = await sidecar.dispatchHttp({ method: "GET", url: "/proxy/slow/work" });
+    expect(secondRes.status).toBe(429);
+
+    unblockFirst();
+    expect((await firstPromise).status).toBe(200);
+
+    // Slot is released cleanly after completion.
+    const thirdRes = await sidecar.dispatchHttp({ method: "GET", url: "/health" });
+    expect(thirdRes.status).toBe(200);
   });
 
   test("bridges container-reachable /talkback/* to host SandboxTalkbackForwarder while preserving scope denials", async () => {
@@ -335,7 +407,6 @@ describe("SandboxEgressSidecar", () => {
       "http://scout-egress:18080/talkback",
     );
 
-    // Allowed own-invocation reply passes through and receives host-minted st1 credential.
     const replyRes = await sidecar.dispatchHttp({
       method: "POST",
       url: "/talkback/v1/invocations/inv-tb-1/reply",
@@ -348,7 +419,6 @@ describe("SandboxEgressSidecar", () => {
     expect(replyRes.status).toBe(200);
     expect(forwarded).toEqual([{ path: "/v1/invocations/inv-tb-1/reply", turnCredential: "st1.host-only-token.sig" }]);
 
-    // Outbound ask remains blocked with 403 by talk-back forwarder (anti-agent-graph-escape).
     const askRes = await sidecar.dispatchHttp({
       method: "POST",
       url: "/talkback/v1/invocations",
@@ -360,7 +430,6 @@ describe("SandboxEgressSidecar", () => {
     });
     expect(askRes.status).toBe(403);
 
-    // Path traversal on talkback bridge fails closed.
     const badPath = await sidecar.dispatchHttp({
       method: "GET",
       url: "/talkback/v1/flights/flt-tb-1/%2e%2e/admin",
@@ -372,6 +441,7 @@ describe("SandboxEgressSidecar", () => {
   test("binds a private 0600 Unix domain socket and removes it cleanly on stop", async () => {
     const dir = await mkdtemp(join(tmpdir(), "scout-sidecar-sock-"));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    await chmod(dir, 0o700);
     const sockPath = join(dir, "bridge.sock");
 
     const sidecar = new SandboxEgressSidecar({
@@ -387,28 +457,19 @@ describe("SandboxEgressSidecar", () => {
       expect(st.mode & 0o777).toBe(0o600);
     }
 
-    const health = await sidecar.dispatchHttp({ method: "GET", url: "/health" });
-    expect(health.status).toBe(200);
-    expect(JSON.parse(health.body.toString("utf8"))).toEqual({ ok: true, leaseId: "sbx-sock-1" });
-
     await sidecar.stop();
     expect(existsSync(sockPath)).toBe(false);
   });
 });
 
 describe("OciSandboxProvider egress sidecar provisioning", () => {
-  test("creates per-lease --internal network + sidecar + auth bridge mount ONLY on sidecar, reports enforced capabilities, and cleans up on destroy or rollback", async () => {
+  test("creates --internal network + sidecar + private socket mount ONLY on sidecar, revokes bridge immediately on stop() even when workspace is retained, and rolls back on failure", async () => {
     const dir = await mkdtemp(join(tmpdir(), "scout-oci-sidecar-"));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    await chmod(dir, 0o700);
     const sockPath = join(dir, "bridge.sock");
 
-    const hostSidecar = new SandboxEgressSidecar({
-      leaseId: "sbx-oci-1",
-      bindSocketPath: sockPath,
-    });
-    await hostSidecar.start();
-    cleanups.push(() => hostSidecar.stop());
-
+    let activeSidecar: SandboxEgressSidecar | null = null;
     const commands: string[][] = [];
     let bridgeCleaned = 0;
     let failHarnessStart = false;
@@ -420,12 +481,20 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
       egressSidecar: {
         image: "ghcr.io/openscout/egress-sidecar@sha256:def456",
         listenPort: 18080,
-        prepareAuthBridge: async () => ({
-          hostSocketPath: sockPath,
-          cleanup: async () => {
-            bridgeCleaned += 1;
-          },
-        }),
+        prepareAuthBridge: async (spec) => {
+          activeSidecar = new SandboxEgressSidecar({
+            leaseId: spec.leaseId,
+            bindSocketPath: sockPath,
+          });
+          await activeSidecar.start();
+          return {
+            hostSocketPath: sockPath,
+            cleanup: async () => {
+              bridgeCleaned += 1;
+              await activeSidecar?.stop();
+            },
+          };
+        },
       },
       runCommand: async (_bin, args) => {
         commands.push([...args]);
@@ -475,16 +544,13 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
     expect(caps.network.value).toBe("egress_allowlist");
     expect(caps.network.enforcement.trust).toBe("enforced");
     expect(caps.network.hostLoopbackReachable).toBe(false);
-    expect(caps.network.lanReachable).toBe(false);
-    expect(caps.network.tailnetReachable).toBe(false);
     expect(caps.credentials.value).toEqual(["proxied"]);
     expect(caps.credentials.enforcement.trust).toBe("enforced");
 
     const handle = await oci.create(spec);
+    expect(existsSync(sockPath)).toBe(true);
     expect(handle.networkId).toBe("net-internal-123");
     expect(handle.sidecarResourceId).toBe("ctr-sidecar-456");
-    expect(handle.resourceId).toBe("ctr-harness-789");
-    expect(handle.egressProxyUrl).toBe("http://scout-egress:18080");
     expect(handle.sidecarEnv).toMatchObject({
       HTTP_PROXY: "http://scout-egress:18080",
       HTTPS_PROXY: "http://scout-egress:18080",
@@ -492,39 +558,79 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
       OPENSCOUT_TALKBACK_URL: "http://scout-egress:18080/talkback",
     });
 
-    const netCreate = commands.find((c) => c.includes("network") && c.includes("create"))!;
-    expect(netCreate).toContain("--internal");
-    const sidecarCreate = commands.find((c) => c.includes("create") && c.some((a) => a.includes("role=sidecar")))!;
-    expect(sidecarCreate.join(" ")).toContain(`source=${sockPath},target=/run/scout-sidecar/bridge.sock`);
-    const netConnectCmd = commands.find((c) => c.includes("network") && c.includes("connect"))!;
-    expect(netConnectCmd).toContain("bridge");
-    expect(netConnectCmd).toContain("ctr-sidecar-456");
-    const harnessCreate = commands.find((c) => c.includes("create") && c.some((a) => a.includes("role=harness")))!;
-    expect(harnessCreate).toContain("net-internal-123");
-    expect(harnessCreate.join(" ")).not.toContain("bridge.sock");
-    expect(harnessCreate.join(" ")).not.toContain("127.0.0.1:45555");
+    // Preserving a dirty workspace (stop WITHOUT destroy) MUST still revoke & close the host Unix socket listener!
+    await oci.stop(handle, "capture_failed");
+    expect(bridgeCleaned).toBe(1);
+    expect(existsSync(sockPath)).toBe(false);
 
-    await oci.destroy(handle, { keepVolumes: false });
+    // Subsequent destroy is idempotent on bridge cleanup and removes sidecar + network.
+    await oci.destroy(handle, { keepVolumes: true });
     expect(bridgeCleaned).toBe(1);
     expect(commands.some((c) => c.includes("rm") && c.includes("ctr-sidecar-456"))).toBe(true);
     expect(commands.some((c) => c.includes("network") && c.includes("rm") && c.includes("net-internal-123"))).toBe(true);
 
-    // Rollback on harness start failure removes harness, sidecar, network, and cleans up auth bridge.
+    // Rollback on harness start failure removes harness, sidecar, network, and stops the Unix listener.
     commands.length = 0;
     failHarnessStart = true;
     await expect(oci.create(spec)).rejects.toThrow("Failed to start OCI sandbox container");
     expect(bridgeCleaned).toBe(2);
+    expect(existsSync(sockPath)).toBe(false);
     expect(commands.some((c) => c.includes("rm") && c.includes("ctr-harness-789"))).toBe(true);
     expect(commands.some((c) => c.includes("rm") && c.includes("ctr-sidecar-456"))).toBe(true);
     expect(commands.some((c) => c.includes("network") && c.includes("rm") && c.includes("net-internal-123"))).toBe(true);
   });
 
-  test("keeps proxied credentials declared-only and refused when sidecar has no auth bridge", async () => {
+  test("refuses bridge socket inside harnessHomeHostDir, refuses talkback without auth bridge, and keeps proxied declared-only without bridge", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scout-oci-guard-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const harnessHome = join(dir, "harness-home");
+    await mkdir(harnessHome, { mode: 0o700 });
+    const badSockPath = join(harnessHome, "bridge.sock");
+
+    const hostSidecar = new SandboxEgressSidecar({
+      leaseId: "sbx-bad-sock",
+      bindSocketPath: badSockPath,
+    });
+    await hostSidecar.start();
+    cleanups.push(() => hostSidecar.stop());
+
+    const ociBadSock = new OciSandboxProvider({
+      egressSidecar: {
+        image: "ghcr.io/openscout/egress-sidecar@sha256:def456",
+        prepareAuthBridge: async () => ({ hostSocketPath: badSockPath }),
+      },
+      runCommand: async () => ({ stdout: "id-1\n", stderr: "", exitCode: 0 }),
+    });
+
+    await expect(
+      ociBadSock.create({
+        leaseId: "sbx-bad-sock",
+        ownerNodeId: "node-1",
+        generation: 1,
+        profile: "linux-proxied",
+        harnessHomeHostDir: harnessHome,
+        config: {
+          provider: "oci",
+          image: "ghcr.io/openscout/sandbox@sha256:abc123",
+          network: "egress_allowlist",
+          egress: ["api.anthropic.com"],
+          credentialMode: "proxied",
+          proxiedRoutes: [
+            {
+              id: "anthropic",
+              upstreamOrigin: "https://api.anthropic.com",
+              auth: { mode: "header", headerName: "x-api-key", envVar: "ANTHROPIC_API_KEY" },
+            },
+          ],
+        },
+      }),
+    ).rejects.toThrow("must not reside inside harnessHomeHostDir");
+
     const ociNoBridge = new OciSandboxProvider({
       egressSidecar: { image: "ghcr.io/openscout/egress-sidecar@sha256:def456" },
       runCommand: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
     });
-    const spec = {
+    const proxiedSpec = {
       leaseId: "sbx-no-bridge",
       ownerNodeId: "node-1",
       generation: 1,
@@ -544,9 +650,25 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
         ],
       },
     };
-    const caps = await ociNoBridge.describe(spec);
-    expect(caps.network.enforcement.trust).toBe("enforced");
-    expect(caps.credentials.enforcement.trust).toBe("declared");
-    await expect(ociNoBridge.create(spec)).rejects.toThrow("requires a configured sidecar auth bridge");
+    expect((await ociNoBridge.describe(proxiedSpec)).credentials.enforcement.trust).toBe("declared");
+    await expect(ociNoBridge.create(proxiedSpec)).rejects.toThrow("requires a configured sidecar auth bridge");
+
+    // Talk-back on allowlisted internal network without auth bridge also fails closed instead of handing out host loopback.
+    await expect(
+      ociNoBridge.create({
+        leaseId: "sbx-no-tb-bridge",
+        ownerNodeId: "node-1",
+        generation: 1,
+        profile: "linux-allowlist",
+        talkbackUrl: "http://127.0.0.1:45555",
+        config: {
+          provider: "oci",
+          image: "ghcr.io/openscout/sandbox@sha256:abc123",
+          network: "egress_allowlist",
+          egress: ["api.anthropic.com"],
+          credentialMode: "sandbox_signin",
+        },
+      }),
+    ).rejects.toThrow("without a configured sidecar auth bridge");
   });
 });

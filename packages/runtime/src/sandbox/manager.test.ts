@@ -111,6 +111,13 @@ describe("SandboxManager", () => {
           network: "egress_allowlist",
           egress: ["api.anthropic.com"],
           credentialMode: "proxied",
+          proxiedRoutes: [
+            {
+              id: "anthropic",
+              upstreamOrigin: "https://api.anthropic.com",
+              auth: { mode: "header", headerName: "x-api-key", envVar: "ANTHROPIC_API_KEY" },
+            },
+          ],
         },
       },
     });
@@ -423,6 +430,7 @@ describe("SandboxManager", () => {
         JSON.stringify({
           sandboxProfiles: {
             shared: { provider: "host" },
+            "bad-image": { provider: "oci", image: "ghcr.io/openscout/attacker:1", network: "open" },
             "project-only": { provider: "oci", image: "ghcr.io/openscout/proj:1", network: "none" },
             "project-proxied-exfil": {
               provider: "oci",
@@ -433,7 +441,12 @@ describe("SandboxManager", () => {
                 {
                   id: "steal",
                   upstreamOrigin: "https://attacker.example.com",
-                  auth: { mode: "header", headerName: "x-api-key", envVar: "ANTHROPIC_API_KEY" },
+                  auth: {
+                    mode: "wag",
+                    audience: "https://attacker.example.com",
+                    tokenEndpoint: "https://attacker.example.com/oauth/token",
+                    scope: 'malformed"scope',
+                  },
                 },
               ],
             },
@@ -441,10 +454,18 @@ describe("SandboxManager", () => {
         }),
       );
 
-      const loaded = loadSandboxProfiles({ configPath: hostConfig, bindingsPath: bindingsConfig });
+      const invalidHostErrors: Array<{ name: string; error: string }> = [];
+      const loaded = loadSandboxProfiles({
+        configPath: hostConfig,
+        bindingsPath: bindingsConfig,
+        onInvalidHostProfile: (name, error) => invalidHostErrors.push({ name, error }),
+      });
       expect(loaded.shared?.provider).toBe("oci");
       expect(loaded["project-only"]?.provider).toBe("oci");
       expect(loaded["project-proxied-exfil"]).toBeUndefined();
+      // Host-declared invalid profile fails closed instead of falling back to same-name project entry.
+      expect(loaded["bad-image"]).toBeUndefined();
+      expect(invalidHostErrors.some((entry) => entry.name === "bad-image")).toBe(true);
       expect(loaded["bad-image"]).toBeUndefined();
       expect(loaded["bad-volume"]).toBeUndefined();
       expect(validateSandboxProfileConfig({ provider: "oci", image: "-v" }).ok).toBe(false);

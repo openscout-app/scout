@@ -627,7 +627,15 @@ function validateSandboxProxiedRoutes(raw: unknown): string | null {
         return `Invalid proxied route '${route.id}' WAG resource: ${String(auth.resource)}`;
       }
       if (auth.scope !== undefined) {
-        if (typeof auth.scope !== "string" || parseScopeList(auth.scope) === null) {
+        if (typeof auth.scope !== "string") {
+          return `Invalid proxied route '${route.id}' WAG scope.`;
+        }
+        try {
+          const parsedScope = parseScopeList(auth.scope);
+          if (!parsedScope || parsedScope.length === 0) {
+            return `Invalid proxied route '${route.id}' WAG scope.`;
+          }
+        } catch {
           return `Invalid proxied route '${route.id}' WAG scope.`;
         }
       }
@@ -704,6 +712,36 @@ export function validateSandboxProfileConfig(raw: unknown): { ok: true; config: 
     const routeErr = validateSandboxProxiedRoutes(obj.proxiedRoutes);
     if (routeErr) {
       return { ok: false, error: routeErr };
+    }
+  }
+
+  const hasProxiedRoutes = Array.isArray(obj.proxiedRoutes) && obj.proxiedRoutes.length > 0;
+  if (hasProxiedRoutes) {
+    if (obj.credentialMode !== "proxied") {
+      return {
+        ok: false,
+        error: "Sandbox profile with proxiedRoutes must set credentialMode='proxied'.",
+      };
+    }
+    if (obj.network !== "egress_allowlist") {
+      return {
+        ok: false,
+        error: "Sandbox profile with proxiedRoutes must set network='egress_allowlist'.",
+      };
+    }
+  }
+  if (obj.credentialMode === "proxied") {
+    if (obj.network !== "egress_allowlist") {
+      return {
+        ok: false,
+        error: "Sandbox profile with credentialMode='proxied' must set network='egress_allowlist'.",
+      };
+    }
+    if (!hasProxiedRoutes) {
+      return {
+        ok: false,
+        error: "Sandbox profile with credentialMode='proxied' requires at least one proxiedRoutes entry.",
+      };
     }
   }
 

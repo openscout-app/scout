@@ -88,6 +88,7 @@ export type SandboxManagerOptions = {
 export function loadSandboxProfiles(options: {
   configPath?: string;
   bindingsPath?: string;
+  onInvalidHostProfile?: (name: string, error: string) => void;
 } = {}): Record<string, SandboxProfileConfig> {
   const result: Record<string, SandboxProfileConfig> = {};
   const homeDir = process.env.OPENSCOUT_HOME?.trim() || join(homedir(), ".openscout");
@@ -105,37 +106,53 @@ export function loadSandboxProfiles(options: {
     }
   };
 
-  const mergeProfiles = (raw: unknown, allowHostSecretBindings: boolean): void => {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
-    for (const [name, entry] of Object.entries(raw as Record<string, unknown>)) {
-      if (!validateSandboxProfileName(name)) continue;
-      const validated = validateSandboxProfileConfig(entry);
-      if (!validated.ok) continue;
-      // Project-local bindings.local.json must NEVER define host-side proxiedRoutes
-      // or proxied credential mode (prevents untrusted repos from redirecting host
-      // envVar secrets or WAG tokens to attacker-controlled upstream origins).
-      if (
-        !allowHostSecretBindings
-        && (
-          validated.config.credentialMode === "proxied"
-          || (validated.config.proxiedRoutes?.length ?? 0) > 0
-        )
-      ) {
-        continue;
-      }
-      result[name] = validated.config;
-    }
-  };
+  // Read host config FIRST and reserve every host-declared profile name so an
+  // invalid host profile fails closed instead of falling back to a weaker
+  // same-name repository entry from bindings.local.json.
+  const hostConfig = readJson(configPath);
+  const rawHostProfiles =
+    hostConfig?.sandbox
+    && typeof hostConfig.sandbox === "object"
+    && !Array.isArray(hostConfig.sandbox)
+    && (hostConfig.sandbox as Record<string, unknown>).profiles
+    && typeof (hostConfig.sandbox as Record<string, unknown>).profiles === "object"
+    && !Array.isArray((hostConfig.sandbox as Record<string, unknown>).profiles)
+      ? ((hostConfig.sandbox as Record<string, unknown>).profiles as Record<string, unknown>)
+      : {};
+  const hostDeclaredNames = new Set<string>(Object.keys(rawHostProfiles));
 
-  // Load project bindings first, then overlay host config so host profiles are non-overridable.
   if (options.bindingsPath) {
     const bindings = readJson(options.bindingsPath);
-    mergeProfiles(bindings?.sandboxProfiles, false);
+    const rawBindings = bindings?.sandboxProfiles;
+    if (rawBindings && typeof rawBindings === "object" && !Array.isArray(rawBindings)) {
+      for (const [name, entry] of Object.entries(rawBindings as Record<string, unknown>)) {
+        if (!validateSandboxProfileName(name)) continue;
+        if (hostDeclaredNames.has(name)) continue;
+        // Reject host-only credential fields on repository bindings BEFORE parsing.
+        if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+          const obj = entry as Record<string, unknown>;
+          if (obj.credentialMode === "proxied" || obj.proxiedRoutes !== undefined) {
+            continue;
+          }
+        }
+        const validated = validateSandboxProfileConfig(entry);
+        if (!validated.ok) continue;
+        result[name] = validated.config;
+      }
+    }
   }
 
-  const hostConfig = readJson(configPath);
-  if (hostConfig?.sandbox && typeof hostConfig.sandbox === "object") {
-    mergeProfiles((hostConfig.sandbox as Record<string, unknown>).profiles, true);
+  for (const [name, entry] of Object.entries(rawHostProfiles)) {
+    if (!validateSandboxProfileName(name)) {
+      options.onInvalidHostProfile?.(name, `Invalid sandbox profile name: ${name}`);
+      continue;
+    }
+    const validated = validateSandboxProfileConfig(entry);
+    if (!validated.ok) {
+      options.onInvalidHostProfile?.(name, validated.error);
+      continue;
+    }
+    result[name] = validated.config;
   }
 
   return result;
