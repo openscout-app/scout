@@ -66,6 +66,7 @@
   },
   "files": [
     "bin",
+    "!bin/scoutd",
     "skills",
     "dist",
     "README.md",
@@ -77,6 +78,9 @@
     "picomatch": "^4.0.4",
     "reflect-metadata": "0.2.2",
     "ws": "^8.18.3"
+  },
+  "optionalDependencies": {
+    "@openscout/scoutd-darwin-arm64": "0.1.0"
   },
   "scripts": {
     "build": "bun run --cwd ../protocol build && bun run --cwd ../runtime build && node ./scripts/build.mjs",

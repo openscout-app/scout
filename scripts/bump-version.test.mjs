@@ -42,7 +42,11 @@ test("dev bumps lockstep versions and workspace pack ranges, orders dev numerica
       for (const section of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]) {
         for (const [name, range] of Object.entries(pkg[section] ?? {})) {
           assert.ok(!range.startsWith("workspace:"), `${name}: ${range}`);
-          if (name.startsWith("@openscout/")) assert.ok(range.includes(`${base}-dev.10`), `${name}: ${range}`);
+          if (name.startsWith("@openscout/scoutd-")) {
+            assert.equal(range, "0.1.0", `${name} stays independently pinned: ${range}`);
+          } else if (name.startsWith("@openscout/")) {
+            assert.ok(range.includes(`${base}-dev.10`), `${name}: ${range}`);
+          }
         }
       }
       assert.equal(run("restore-publish-manifest", dirname(file)).status, 0);

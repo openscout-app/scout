@@ -388,11 +388,34 @@ function serviceOwner(service: ServiceFile): string | null {
   return service.environment.OPENSCOUT_RUNTIME_PACKAGE_DIR ?? service.workingDirectory ?? service.daemon;
 }
 
+const SCOUTD_PLATFORM_PACKAGE = "scoutd-darwin-arm64";
+
+export function resolveInstalledScoutdBinary(packageDirectory: string): string {
+  const candidates = [
+    join(packageDirectory, "bin", "scoutd"),
+    join(packageDirectory, "node_modules", "@openscout", SCOUTD_PLATFORM_PACKAGE, "bin", "scoutd"),
+    join(dirname(packageDirectory), SCOUTD_PLATFORM_PACKAGE, "bin", "scoutd"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return join(packageDirectory, "bin", "scoutd");
+}
+
 function serviceRunsPackage(deps: Resolved, service: ServiceFile, packageDirectory: string): boolean {
   const owner = serviceOwner(service);
   const daemon = service.daemon;
+  const platformPackageDirectory = join(dirname(packageDirectory), SCOUTD_PLATFORM_PACKAGE);
+  const daemonInsidePackage = Boolean(
+    daemon && (
+      isInsideDirectory(daemon, packageDirectory, deps.realPath)
+      || isInsideDirectory(daemon, platformPackageDirectory, deps.realPath)
+    ),
+  );
   return Boolean(owner && isInsideDirectory(owner, packageDirectory, deps.realPath))
-    && Boolean(daemon && isInsideDirectory(daemon, packageDirectory, deps.realPath));
+    && daemonInsidePackage;
 }
 
 /** The environment that starts the service from the package and keeps every other setting it had. */
@@ -407,7 +430,7 @@ export function serviceEnvironment(input: {
     ...input.env,
     ...kept,
     OPENSCOUT_RUNTIME_PACKAGE_DIR: input.packageDirectory,
-    OPENSCOUT_SCOUTD_BIN: join(input.packageDirectory, "bin", "scoutd"),
+    OPENSCOUT_SCOUTD_BIN: resolveInstalledScoutdBinary(input.packageDirectory),
   };
   if (input.repoint) {
     env.OPENSCOUT_ALLOW_SHARED_SERVICE_REPOINT = "1";

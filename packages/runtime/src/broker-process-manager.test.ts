@@ -302,6 +302,50 @@ describe("broker service scoutd adapter", () => {
     expect(resolved).toEqual({ path: scoutd, source: "package" });
   });
 
+  test("resolves packaged scoutd from a hoisted @openscout/scoutd-darwin-arm64 optionalDependency", async () => {
+    const root = mkdtempSync(join(tmpdir(), "openscout-scoutd-optdep-"));
+    const packageRoot = join(root, "node_modules", "@openscout", "scout");
+    mkdirSync(packageRoot, { recursive: true });
+    const platformScoutd = writeExecutable(join(root, "node_modules", "@openscout", "scoutd-darwin-arm64", "bin", "scoutd"));
+    writeExecutable(join(root, "path", "scoutd"));
+
+    const packagedConfig: BrokerServiceConfig = {
+      ...config,
+      runtimePackageDir: packageRoot,
+    };
+
+    const resolved = await withPlatform("darwin", () => withEnv({
+      OPENSCOUT_SCOUTD_BIN: undefined,
+      PATH: join(root, "path"),
+    }, () => resolveScoutdCommand(packagedConfig)));
+
+    if (process.arch === "arm64") {
+      expect(resolved).toEqual({ path: platformScoutd, source: "package" });
+    }
+  });
+
+  test("resolves packaged scoutd from a nested @openscout/scoutd-darwin-arm64 optionalDependency", async () => {
+    const root = mkdtempSync(join(tmpdir(), "openscout-nested-scoutd-"));
+    const packageRoot = join(root, "node_modules", "@openscout", "scout");
+    const nestedScoutd = writeExecutable(
+      join(packageRoot, "node_modules", "@openscout", "scoutd-darwin-arm64", "bin", "scoutd"),
+    );
+
+    const packagedConfig: BrokerServiceConfig = {
+      ...config,
+      runtimePackageDir: packageRoot,
+    };
+
+    const resolved = await withPlatform("darwin", () => withEnv({
+      OPENSCOUT_SCOUTD_BIN: undefined,
+      PATH: "",
+    }, () => resolveScoutdCommand(packagedConfig)));
+
+    if (process.arch === "arm64") {
+      expect(resolved).toEqual({ path: nestedScoutd, source: "package" });
+    }
+  });
+
   test("resolves packaged scoutd from the monorepo CLI package before workspace builds", async () => {
     const root = mkdtempSync(join(tmpdir(), "openscout-monorepo-scoutd-"));
     mkdirSync(join(root, "crates", "scoutd"), { recursive: true });

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
-  findPublishDependencyFailures, PUBLISHED_WORKSPACE_PACKAGES,
+  findPublishDependencyFailures, PUBLISHED_WORKSPACE_PACKAGES, SCOUT_OPTIONAL_DEPENDENCIES,
 } from "./check-packed-manifests.mjs";
 
 // Independent reviewed fixture: do not derive expected install bytes from the
@@ -17,9 +17,19 @@ const dependencies = {
   "reflect-metadata": "0.2.2",
   "ws": "^8.18.3",
 };
-const scout = (extra = {}) => ({ name: "@openscout/scout", version: "0.3.9", dependencies: { ...dependencies }, ...extra });
+const optionalDependencies = {
+  "@openscout/scoutd-darwin-arm64": "0.1.0",
+};
+const scout = (extra = {}) => ({
+  name: "@openscout/scout",
+  version: "0.3.9",
+  dependencies: { ...dependencies },
+  optionalDependencies: { ...optionalDependencies },
+  ...extra,
+});
 
-test("the reviewed five Scout install dependencies pass exactly", () => {
+test("the reviewed Scout install dependencies and platform optionalDependencies pass exactly", () => {
+  assert.deepEqual(SCOUT_OPTIONAL_DEPENDENCIES, optionalDependencies);
   assert.deepEqual(findPublishDependencyFailures(scout()), []);
 });
 
@@ -50,6 +60,8 @@ test("missing install dependencies and invalid dependency maps fail closed", () 
 test("optional, peer and bundled dependency paths cannot bypass the review list", () => {
   for (const [section, value] of [
     ["optionalDependencies", { "@openscout/runtime": "0.3.9" }],
+    ["optionalDependencies", {}],
+    ["optionalDependencies", { "@openscout/scoutd-darwin-arm64": "^0.1.0" }],
     ["peerDependencies", { "@openscout/runtime": "0.3.9" }],
     ["bundleDependencies", ["@openscout/runtime"]],
     ["bundledDependencies", true],

@@ -48,6 +48,9 @@ export const SCOUT_INSTALL_DEPENDENCIES = Object.freeze({
   "reflect-metadata": "0.2.2",
   "ws": "^8.18.3",
 });
+export const SCOUT_OPTIONAL_DEPENDENCIES = Object.freeze({
+  "@openscout/scoutd-darwin-arm64": "0.1.0",
+});
 export const PUBLISHED_WORKSPACE_PACKAGES = Object.freeze([
   "@openscout/protocol", "@openscout/agent-sessions", "@openscout/runtime", "@openscout/pairing", "@openscout/scout",
 ]);
@@ -72,11 +75,26 @@ export function findPublishDependencyFailures(pkg) {
   for (const name of Object.keys(SCOUT_INSTALL_DEPENDENCIES)) {
     if (!Object.hasOwn(deps, name)) failures.push(`missing reviewed dependencies.${name}`);
   }
-  // A peer, optional or bundled edge must not bypass the reviewed install list.
-  for (const section of ["peerDependencies", "optionalDependencies"]) {
-    if (pkg[section] && Object.keys(pkg[section]).length > 0) {
-      failures.push(`unreviewed ${section}; Scout install policy has no ${section}`);
+  const optionalDeps = pkg.optionalDependencies;
+  if (!optionalDeps || typeof optionalDeps !== "object" || Array.isArray(optionalDeps)) {
+    failures.push("optionalDependencies must match the reviewed Scout platform package policy");
+  } else {
+    for (const [name, range] of Object.entries(optionalDeps)) {
+      if (!Object.hasOwn(SCOUT_OPTIONAL_DEPENDENCIES, name)) {
+        failures.push(`unreviewed optionalDependencies.${name}=${range}`);
+      } else if (range !== SCOUT_OPTIONAL_DEPENDENCIES[name]) {
+        failures.push(`optionalDependencies.${name}=${range}; reviewed pin is ${SCOUT_OPTIONAL_DEPENDENCIES[name]}`);
+      }
     }
+    for (const name of Object.keys(SCOUT_OPTIONAL_DEPENDENCIES)) {
+      if (!Object.hasOwn(optionalDeps, name)) {
+        failures.push(`missing reviewed optionalDependencies.${name}`);
+      }
+    }
+  }
+  // A peer or bundled edge must not bypass the reviewed install list.
+  if (pkg.peerDependencies && Object.keys(pkg.peerDependencies).length > 0) {
+    failures.push("unreviewed peerDependencies; Scout install policy has no peerDependencies");
   }
   for (const section of ["bundleDependencies", "bundledDependencies"]) {
     if (pkg[section] === true || (Array.isArray(pkg[section]) && pkg[section].length > 0)) {
@@ -106,21 +124,23 @@ function findWorkspaceLeaks(pkg) {
 }
 
 // Files that MUST be present in a package's tarball. Keyed by package name.
-// @openscout/scout ships the prebuilt scoutd broker service binary; if it is
-// missing, npm-installed users hit "Unable to locate scoutd" for every broker
-// operation (resolveScoutdCommand in broker-process-manager.ts).
+// Native scoutd binaries ship via platform optionalDependencies
+// (@openscout/scoutd-darwin-arm64), never inside the cross-platform @openscout/scout tarball.
 
 const REQUIRED_PACKED_FILES = {
   "@openscout/scout": [
-    "package/bin/scoutd",
     "package/dist/main.mjs",
     "package/dist/pairing-runtime-controller.mjs",
     "package/dist/knowledge-index-child.mjs",
+  ],
+  "@openscout/scoutd-darwin-arm64": [
+    "package/bin/scoutd",
   ],
 };
 
 const FORBIDDEN_PACKED_PREFIXES = {
   "@openscout/scout": [
+    "package/bin/scoutd",
     "package/apps/", "package/packages/web/", "package/dist/client/",
     "package/dist/scout-control-plane-web.mjs", "package/dist/scout-web-server.mjs",
     "package/dist/openscout-terminal-relay.mjs",

@@ -70,6 +70,9 @@
         "typescript": "^5",
         "zod": "4.4.3",
       },
+      "optionalDependencies": {
+        "@openscout/scoutd-darwin-arm64": "0.1.0",
+      },
     },
     "packages/mesh-extension": {
       "name": "@openscout/mesh-extension",
@@ -157,6 +160,10 @@
         "drizzle-kit": "0.31.10",
         "typescript": "^5",
       },
+    },
+    "packages/scoutd-darwin-arm64": {
+      "name": "@openscout/scoutd-darwin-arm64",
+      "version": "0.1.0",
     },
     "packages/session-trace": {
       "name": "@openscout/session-trace",
@@ -427,6 +434,8 @@
     "@openscout/runtime": ["@openscout/runtime@workspace:packages/runtime"],
 
     "@openscout/scout": ["@openscout/scout@workspace:packages/cli"],
+
+    "@openscout/scoutd-darwin-arm64": ["@openscout/scoutd-darwin-arm64@workspace:packages/scoutd-darwin-arm64"],
 
     "@openscout/session-trace": ["@openscout/session-trace@workspace:packages/session-trace"],
 

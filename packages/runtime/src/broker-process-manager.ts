@@ -770,6 +770,44 @@ export function nativeSupervisorNotApplicableDetail(platform: NodeJS.Platform = 
     : `native supervisor: not applicable on ${platform}`;
 }
 
+const SCOUTD_PLATFORM_PACKAGE_SHORT_NAMES: Partial<Record<string, string>> = {
+  "darwin-arm64": "scoutd-darwin-arm64",
+};
+
+export function scoutdPlatformPackageShortName(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): string | null {
+  return SCOUTD_PLATFORM_PACKAGE_SHORT_NAMES[`${platform}-${arch}`] ?? null;
+}
+
+function platformScoutdCandidates(runtimePackageDir: string): string[] {
+  const shortName = scoutdPlatformPackageShortName();
+  if (!shortName) return [];
+
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const add = (candidate: string | null) => {
+    if (!candidate) return;
+    const normalized = resolve(candidate);
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      candidates.push(normalized);
+    }
+  };
+
+  add(join(runtimePackageDir, "node_modules", "@openscout", shortName, "bin", "scoutd"));
+  add(join(dirname(runtimePackageDir), shortName, "bin", "scoutd"));
+  let current = resolve(runtimePackageDir);
+  while (true) {
+    add(join(current, "node_modules", "@openscout", shortName, "bin", "scoutd"));
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return candidates;
+}
+
 export function resolveScoutdCommand(config: BrokerServiceConfig = resolveBrokerServiceConfig()): ScoutdCommand | null {
   if (process.platform !== "darwin") return null;
 
@@ -779,11 +817,16 @@ export function resolveScoutdCommand(config: BrokerServiceConfig = resolveBroker
   }
 
   const workspaceRoot = findWorkspaceRootFromRuntimeDir(config.runtimePackageDir);
+  const platformShortName = scoutdPlatformPackageShortName();
   const packageCandidates = [
     join(config.runtimePackageDir, "bin", "scoutd"),
     join(config.runtimePackageDir, "native", "scoutd"),
     join(config.runtimePackageDir, "scoutd"),
+    ...platformScoutdCandidates(config.runtimePackageDir),
     workspaceRoot ? join(workspaceRoot, "packages", "cli", "bin", "scoutd") : null,
+    workspaceRoot && platformShortName
+      ? join(workspaceRoot, "packages", platformShortName, "bin", "scoutd")
+      : null,
     workspaceRoot ? join(workspaceRoot, "packages", "runtime", "bin", "scoutd") : null,
     join(config.runtimeDirectory, "scoutd"),
     join(dirname(config.runtimePackageDir), "scout", "bin", "scoutd"),
