@@ -1412,6 +1412,42 @@ describe("web db query heartrate", () => {
   });
 });
 
+describe("fleet activity model", () => {
+  test("carries the author's model as actorModel", () => {
+    const store = createSeededStore();
+    try {
+      store.upsertEndpoint({
+        id: "endpoint-agent-1-model",
+        agentId: "agent-1",
+        nodeId: "node-1",
+        harness: "opencode" as never,
+        transport: "opencode_acp" as never,
+        state: "active",
+        sessionId: "session-model",
+        projectRoot: "/repo",
+        metadata: { model: "gemini-4-pro" },
+      });
+      store.recordMessage({
+        id: "msg-model",
+        conversationId: "c.conv-1",
+        actorId: "agent-1",
+        originNodeId: "node-1",
+        class: "agent",
+        body: "Reply with a model.",
+        visibility: "private",
+        policy: "durable",
+        createdAt: Date.now(),
+      });
+
+      const item = queryFleet({ limit: 10, activityLimit: 20 }).activity
+        .find((entry) => entry.id === "activity:message:msg-model");
+      expect(item?.actorModel).toBe("gemini-4-pro");
+    } finally {
+      store.close();
+    }
+  });
+});
+
 describe("web db timestamp normalization", () => {
   test("returns epoch milliseconds for message, session, activity, and mobile agent projections", () => {
     const store = createSeededStore();

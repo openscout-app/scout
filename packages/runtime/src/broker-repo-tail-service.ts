@@ -1,4 +1,5 @@
 import { compareRecentEvents, tailEventMatches, tailLineKey, type TailRecentFilter } from "./tail/recent-filter.js";
+import { latestTailSessionModel } from "./tail/session-model.js";
 import { performance } from "node:perf_hooks";
 
 import type {
@@ -177,7 +178,13 @@ function latestAssistantReplies(events: Iterable<TailEvent>): TailEvent[] {
       latestBySession.set(key, event);
     }
   }
-  return [...latestBySession.values()];
+  // A reply line seldom names its model (Codex records it per turn), so take
+  // the latest one seen for the session.
+  return [...latestBySession.values()].map((event) => {
+    if (event.model) return event;
+    const model = latestTailSessionModel(event.source, event.sessionId);
+    return model ? { ...event, model } : event;
+  });
 }
 
 function booleanQuery(url: URL, key: string): boolean {

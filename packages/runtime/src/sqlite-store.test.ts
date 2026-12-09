@@ -618,6 +618,51 @@ describe("SQLiteControlPlaneStore", () => {
     }
   });
 
+  test("stamps the model from the agent's endpoint on the activity it records", () => {
+    const store = createStore();
+    try {
+      seedAgent(store);
+      store.upsertActor({ id: "operator", kind: "person", displayName: "Operator" });
+      store.upsertEndpoint({
+        id: "endpoint-model",
+        agentId: "agent-1",
+        nodeId: "node-1",
+        harness: "opencode" as never,
+        transport: "opencode_acp" as never,
+        state: "active",
+        sessionId: "session-model",
+        projectRoot: "/repo",
+        metadata: { model: "kimi-k3" },
+      });
+      store.upsertConversation({
+        id: "conv-m",
+        kind: "direct",
+        title: "Direct",
+        visibility: "private",
+        shareMode: "local",
+        authorityNodeId: "node-1",
+        participantIds: ["agent-1", "operator"],
+      });
+      store.recordMessage({
+        id: "msg-m",
+        conversationId: "conv-m",
+        actorId: "agent-1",
+        originNodeId: "node-1",
+        class: "agent",
+        body: "Done.",
+        visibility: "private",
+        policy: "durable",
+        createdAt: Date.now(),
+      });
+      const row = getWritableDb(store).query(
+        "SELECT json_extract(payload_json, '$.agentHarness') AS harness, json_extract(payload_json, '$.agentModel') AS model FROM activity_items WHERE message_id = ?1",
+      ).get("msg-m") as { harness: string | null; model: string | null } | null;
+      expect(row).toEqual({ harness: "opencode", model: "kimi-k3" });
+    } finally {
+      store.close();
+    }
+  });
+
   test("advances endpoint recency from lifecycle evidence without refreshing projection replay", () => {
     const { store, dbPath } = createStoreWithPath();
     const db = new Database(dbPath, { readonly: true });

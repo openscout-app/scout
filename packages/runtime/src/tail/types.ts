@@ -44,6 +44,10 @@ export type TailEvent = {
    *  the harness's own markup. Present when the source's adapter classifies
    *  prompts; render from this rather than parsing `summary`. */
   prompt?: ClassifiedPrompt;
+  /** The model the session runs, from what its transcript records (e.g.
+   *  "claude-opus-5-5", "gpt-6.1-sol"). The latest one seen for the session
+   *  when this line names none. Absent when the harness never records one. */
+  model?: string;
   raw?: unknown;
 };
 
@@ -141,6 +145,8 @@ export type DiscoveredTranscript = {
   harness: TailHarness;
   /** Timestamp of the latest parseable event in the transcript, when available. */
   lastEventAt?: number | null;
+  /** The latest model the session's transcript has named, once Scout has read one. */
+  model?: string;
   mtimeMs: number;
   size: number;
 };

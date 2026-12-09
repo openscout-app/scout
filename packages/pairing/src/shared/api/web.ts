@@ -442,6 +442,10 @@ export type WebFleetActivity = WebActivityItem & {
   actorId: string | null;
   /** Harness of the actor's latest endpoint, when the broker knows one. */
   actorHarness?: string | null;
+  /** Model the actor runs (e.g. "claude-opus-5-5"), from the activity or its
+   *  latest endpoint. Lets a client mark a model-agnostic harness (OpenCode,
+   *  Amp) by its model. */
+  actorModel?: string | null;
   agentId: string | null;
   flightId: string | null;
   invocationId: string | null;
