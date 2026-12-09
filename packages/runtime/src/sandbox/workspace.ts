@@ -692,15 +692,30 @@ export async function admitSandboxBundle(input: {
     });
 
     // Post-publication commit-point check: if abort or ownership loss raced while
-    // `git update-ref` was executing, compare-and-delete ONLY our exact commit OID.
+    // `git update-ref` was executing, compare-and-delete ONLY our exact commit OID
+    // and report explicitly if rollback fails to remove the surviving ref.
     try {
       checkNotAborted();
     } catch (raceError) {
-      await execSystemFile(
-        "git",
-        [...SAFE_GIT_CONFIG_ARGS, "update-ref", "-d", finalRef, resultCommit],
-        { cwd: projectRoot, timeoutMs: 10_000 },
-      ).catch(() => undefined);
+      let rollbackFailed = false;
+      try {
+        await execSystemFile(
+          "git",
+          [...SAFE_GIT_CONFIG_ARGS, "update-ref", "-d", finalRef, resultCommit],
+          { cwd: projectRoot, timeoutMs: 10_000 },
+        );
+      } catch {
+        rollbackFailed = true;
+      }
+      if (rollbackFailed) {
+        const surviving = await runGit(projectRoot, ["rev-parse", "--verify", finalRef]).catch(() => "");
+        if (surviving.toLowerCase() === resultCommit.toLowerCase()) {
+          throw new SandboxWorkspaceError(
+            "bundle_invalid",
+            `Sandbox bundle admission aborted after publishing ${resultBranch} (${resultCommit}) and rollback failed; ref still exists.`,
+          );
+        }
+      }
       throw raceError;
     }
 

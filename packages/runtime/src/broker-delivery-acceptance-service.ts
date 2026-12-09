@@ -1183,8 +1183,12 @@ export class BrokerDeliveryAcceptanceService {
       const rootHash = createHash("sha256").update(canonicalRoot).digest("hex").slice(0, 12);
       const sandboxActorId = `sbx.project.${rootHash}`;
       const projectLabel = basename(canonicalRoot) || "sandbox";
-      const durableSandboxPolicy =
-        execution?.sandbox ?? { require: { boundary: ["container", "vm", "remote_vm"] as const } };
+      // Keep the shared project actor's sandbox policy immutable and profile-agnostic
+      // so concurrent asks for the same checkout never overwrite each other's chosen
+      // profile; each ask binds its selected profile strictly on its own invocation.
+      const immutableProjectSandboxPolicy = {
+        require: { boundary: ["container", "vm", "remote_vm"] as const },
+      };
       // Persist a durable, local, sandbox-only actor before accepting the invocation so
       // BrokerInvocationDispatchService resolves the target cleanly even across restarts.
       await this.options.upsertSessionInputActor({
@@ -1197,7 +1201,7 @@ export class BrokerDeliveryAcceptanceService {
           sandboxTarget: true,
           projectRoot: canonicalRoot,
           nodeId: this.options.nodeId,
-          sandbox: durableSandboxPolicy,
+          sandbox: immutableProjectSandboxPolicy,
         },
       });
       const syntheticAgent: AgentDefinition = {
@@ -1214,7 +1218,7 @@ export class BrokerDeliveryAcceptanceService {
         metadata: {
           sandboxTarget: true,
           projectRoot: canonicalRoot,
-          sandbox: durableSandboxPolicy,
+          sandbox: immutableProjectSandboxPolicy,
         },
       };
       resolved = {

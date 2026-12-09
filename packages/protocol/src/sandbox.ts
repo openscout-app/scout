@@ -238,6 +238,7 @@ export type SandboxLeaseState =
   | "running"
   | "capturing"
   | "reclaiming"
+  | "destroying"
   | "released"
   | "failed"
   | "lost"

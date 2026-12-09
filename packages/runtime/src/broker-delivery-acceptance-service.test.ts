@@ -2050,6 +2050,42 @@ test("fresh sandbox project ask persists a durable sandbox-only actor and dispat
     await dispatcher.dispatchAcceptedInvocation(inv);
     expect(failedDetail).toBeUndefined();
     expect(launchedLocal?.id).toBe(inv.id);
+
+    // Second queued ask for the SAME project with a DIFFERENT profile must not overwrite
+    // the shared actor's policy or break the first ask's validation.
+    const delivered2 = await h.service.accept({
+      requestId: "sandbox-fresh-proj-2",
+      body: "Run alternate profile",
+      intent: "consult",
+      target: { kind: "project_path", projectPath: projectDir },
+      caller: { actorId: "operator", nodeId: "node-1" },
+      execution: { harness: "codex", sandbox: { profile: "linux-alt" } },
+    });
+    expect(delivered2).toMatchObject({ kind: "delivery", accepted: true });
+    expect(h.acceptedInvocations).toHaveLength(2);
+    const inv2 = h.acceptedInvocations[1]!;
+    expect(inv2.targetAgentId).toBe(inv.targetAgentId);
+    expect(snapshot.actors[inv.targetAgentId]?.metadata?.sandbox).toEqual({
+      require: { boundary: ["container", "vm", "remote_vm"] },
+    });
+
+    const { SandboxManager, OciSandboxProvider } = await import("./sandbox/index.js");
+    const readyOci = new OciSandboxProvider({
+      runCommand: async () => ({ stdout: "27.4.0|orbstack\n", stderr: "", exitCode: 0 }),
+    });
+    const manager = new SandboxManager({
+      ownerNodeId: "node-1",
+      providers: [readyOci],
+      profiles: {
+        "linux-clean": { provider: "oci", image: "ghcr.io/openscout/a:1", network: "none" },
+        "linux-alt": { provider: "oci", image: "ghcr.io/openscout/b:1", network: "none" },
+      },
+    });
+    const actorPolicy = snapshot.actors[inv.targetAgentId]?.metadata?.sandbox as import("@openscout/protocol").SandboxRequest;
+    const dec1 = await manager.resolveAndValidate({ agentSandbox: actorPolicy, askSandbox: inv.execution?.sandbox });
+    const dec2 = await manager.resolveAndValidate({ agentSandbox: actorPolicy, askSandbox: inv2.execution?.sandbox });
+    expect(dec1).toMatchObject({ mode: "sandboxed", profile: "linux-clean" });
+    expect(dec2).toMatchObject({ mode: "sandboxed", profile: "linux-alt" });
   } finally {
     rmSync(projectDir, { recursive: true, force: true });
   }

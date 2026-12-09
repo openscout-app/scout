@@ -221,6 +221,7 @@ export async function executeSandboxedTurn(
   let launchedExec = false;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let preserveVolume = false;
+  let resultCommitted = false;
   let finalExitCode = 1;
   let finalCaptureError: string | undefined;
   let teardownError: string | undefined;
@@ -299,8 +300,9 @@ export async function executeSandboxedTurn(
         return;
       }
 
-      // Renew our reclaiming claim while provider.stop() runs so a slow live owner
-      // is never mistaken for a crashed daemon by a concurrent reclaimer.
+      // Renew our reclaiming/destroying claim across BOTH provider.stop() AND
+      // provider.destroy() until final state persistence finishes, so a slow live
+      // owner is never mistaken for a crashed daemon by a concurrent reclaimer.
       const renewTimer = setInterval(() => {
         if (!ownedByExecutor) return;
         const okRenew = input.store?.renewReclaimClaim(leaseId, generation, now());
@@ -309,12 +311,37 @@ export async function executeSandboxedTurn(
         }
       }, 10_000);
 
-      if (preserveVolume) {
+      try {
+        if (preserveVolume) {
+          try {
+            await input.provider.stop(handle, "preserve_dirty");
+          } catch (stopErr) {
+            const msg = stopErr instanceof Error ? stopErr.message : String(stopErr);
+            teardownError = `Sandbox preserve-stop failed (retryable): ${msg}`;
+            claimLeaseTransition({
+              state: "failed",
+              bumpGeneration: true,
+              workspace: finalWorkspace,
+              error: teardownError,
+            });
+            return;
+          }
+          if (!claimLeaseTransition({
+            state: "orphaned_with_changes",
+            bumpGeneration: true,
+            workspace: finalWorkspace,
+            error: finalCaptureError ?? "Sandbox stopped and preserved for operator review.",
+          })) {
+            teardownError = `Lost ownership of sandbox lease ${leaseId} after preserve-stop.`;
+          }
+          return;
+        }
+
         try {
-          await input.provider.stop(handle, "preserve_dirty");
+          await input.provider.stop(handle, reason);
         } catch (stopErr) {
           const msg = stopErr instanceof Error ? stopErr.message : String(stopErr);
-          teardownError = `Sandbox preserve-stop failed (retryable): ${msg}`;
+          teardownError = `Sandbox teardown stop failed (retryable): ${msg}`;
           claimLeaseTransition({
             state: "failed",
             bumpGeneration: true,
@@ -322,81 +349,57 @@ export async function executeSandboxedTurn(
             error: teardownError,
           });
           return;
-        } finally {
-          clearInterval(renewTimer);
         }
-        if (!claimLeaseTransition({
-          state: "orphaned_with_changes",
-          bumpGeneration: true,
-          workspace: finalWorkspace,
-          error: finalCaptureError ?? "Sandbox stopped and preserved for operator review.",
-        })) {
-          teardownError = `Lost ownership of sandbox lease ${leaseId} after preserve-stop.`;
-        }
-        return;
-      }
 
-      try {
-        await input.provider.stop(handle, reason);
-      } catch (stopErr) {
-        const msg = stopErr instanceof Error ? stopErr.message : String(stopErr);
-        teardownError = `Sandbox teardown stop failed (retryable): ${msg}`;
-        claimLeaseTransition({
-          state: "failed",
+        // Re-verify exclusive ownership and mark `destroying` IMMEDIATELY BEFORE
+        // provider.destroy() so a delayed owner cannot destroy a preserved resource,
+        // and any crash during destroy reconciles destruction rather than preserving.
+        const fencedBeforeDestroy = claimLeaseTransition({
+          state: "destroying",
+          bumpGeneration: true,
+          lastHeartbeatAt: now(),
+          workspace: finalWorkspace,
+        });
+        if (!fencedBeforeDestroy) {
+          teardownError = `Lost ownership of sandbox lease ${leaseId} before destroy; skipping destruction.`;
+          return;
+        }
+
+        try {
+          await input.provider.destroy(handle, { keepVolumes: Boolean(input.config.profileVolume) });
+        } catch (cleanupErr) {
+          const msg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+          teardownError = `Sandbox teardown failed (retryable): ${msg}`;
+          claimLeaseTransition({
+            state: "failed",
+            bumpGeneration: true,
+            workspace: finalWorkspace,
+            error: teardownError,
+          });
+          return;
+        }
+
+        const terminalState = finalExitCode === 0 && !finalCaptureError && (!turnAbort.signal.aborted || resultCommitted)
+          ? "released"
+          : "failed";
+        if (!claimLeaseTransition({
+          state: terminalState,
           bumpGeneration: true,
           workspace: finalWorkspace,
-          error: teardownError,
-        });
+          error:
+            finalCaptureError
+            ?? (turnAbort.signal.aborted && !resultCommitted
+              ? abortReasonString(turnAbort.signal)
+              : finalExitCode !== 0
+                ? `Sandboxed command exited with code ${finalExitCode}.`
+                : null),
+        })) {
+          teardownError = `Lost ownership of sandbox lease ${leaseId} finalizing teardown.`;
+        }
         return;
       } finally {
         clearInterval(renewTimer);
       }
-
-      // Re-verify exclusive ownership in SQLite IMMEDIATELY BEFORE provider.destroy()
-      // so a delayed owner can never destroy a resource claimed by a newer owner.
-      const fencedBeforeDestroy = claimLeaseTransition({
-        state: "reclaiming",
-        bumpGeneration: true,
-        lastHeartbeatAt: now(),
-        workspace: finalWorkspace,
-      });
-      if (!fencedBeforeDestroy) {
-        teardownError = `Lost ownership of sandbox lease ${leaseId} before destroy; skipping destruction.`;
-        return;
-      }
-
-      try {
-        await input.provider.destroy(handle, { keepVolumes: Boolean(input.config.profileVolume) });
-      } catch (cleanupErr) {
-        const msg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
-        teardownError = `Sandbox teardown failed (retryable): ${msg}`;
-        claimLeaseTransition({
-          state: "failed",
-          bumpGeneration: true,
-          workspace: finalWorkspace,
-          error: teardownError,
-        });
-        return;
-      }
-
-      const terminalState = finalExitCode === 0 && !finalCaptureError && !turnAbort.signal.aborted
-        ? "released"
-        : "failed";
-      if (!claimLeaseTransition({
-        state: terminalState,
-        bumpGeneration: true,
-        workspace: finalWorkspace,
-        error:
-          finalCaptureError
-          ?? (turnAbort.signal.aborted
-            ? abortReasonString(turnAbort.signal)
-            : finalExitCode !== 0
-              ? `Sandboxed command exited with code ${finalExitCode}.`
-              : null),
-      })) {
-        teardownError = `Lost ownership of sandbox lease ${leaseId} finalizing teardown.`;
-      }
-      return;
     }
 
     // Store-less execution path.
@@ -709,6 +712,9 @@ export async function executeSandboxedTurn(
           flaggedPaths = admitted.flaggedPaths;
         }
         outcome = "captured";
+        // Commit point crossed: result branch is durably published; late cancellation
+        // during cleanup must not misreport a published result as uncaptured/cancelled.
+        resultCommitted = true;
       }
     } catch (error) {
       preserveVolume = true;
@@ -716,7 +722,7 @@ export async function executeSandboxedTurn(
       finalCaptureError = error instanceof Error ? error.message : String(error);
     }
 
-    if (turnAbort.signal.aborted && !finalCaptureError) {
+    if (turnAbort.signal.aborted && !resultCommitted && !finalCaptureError) {
       preserveVolume = true;
       outcome = "failed";
       finalCaptureError = abortReasonString(turnAbort.signal);
@@ -747,7 +753,7 @@ export async function executeSandboxedTurn(
       ...(flaggedPaths ? { flaggedPaths } : {}),
     };
 
-    const ok = exitCode === 0 && !finalCaptureError && !teardownError && !turnAbort.signal.aborted;
+    const ok = exitCode === 0 && !finalCaptureError && !teardownError && (!turnAbort.signal.aborted || resultCommitted);
     return {
       ok,
       exitCode,

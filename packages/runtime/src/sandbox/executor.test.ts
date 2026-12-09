@@ -517,5 +517,93 @@ describe("executeSandboxedTurn", () => {
     } finally {
       store2.close();
     }
+
+    // Case 3: cancellation arriving AFTER the commit point (during teardown) still reports the published result.
+    const lateAbort = new AbortController();
+    const providerLateAbort = new LocalDirFakeSandboxProvider();
+    providerLateAbort.stop = async (handle) => {
+      providerLateAbort.stopped.push(handle.resourceId);
+      lateAbort.abort(new Error("cancelled during teardown"));
+    };
+    const store3 = new SandboxLeaseStore(":memory:");
+    try {
+      const res3 = await executeSandboxedTurn({
+        ownerNodeId: "node-1",
+        provider: providerLateAbort,
+        profile: "linux-clean",
+        config: { provider: "oci", image: "fake:latest", network: "none" },
+        projectRoot: repoDir,
+        agentId: "reviewer",
+        invocationId: "inv-late-abort",
+        flightId: "flt-late-abort",
+        prompt: "Commit then abort during teardown",
+        store: store3,
+        signal: lateAbort.signal,
+        buildCommand: () => ({ command: ["sh", "-c", 'echo "published" > committed.txt'] }),
+      });
+      expect(res3.ok).toBe(true);
+      expect(res3.receipt.outcome).toBe("captured");
+      expect(res3.receipt.workspace.resultCommit).toBeTruthy();
+      expect(store3.get(res3.receipt.leaseId)?.state).toBe("released");
+    } finally {
+      store3.close();
+    }
+
+    // Case 4: takeover while `destroy()` is pending reconciles destruction (never marks orphaned_with_changes)
+    // and causes the superseded owner to report claim-loss failure on finalization.
+    const store4 = new SandboxLeaseStore(":memory:");
+    const providerSlowDestroy = new LocalDirFakeSandboxProvider();
+    let reclaimerSawDestroying = false;
+    let reclaimerAction: string | undefined;
+    providerSlowDestroy.destroy = async (handle, opts) => {
+      const live = store4.get(handle.leaseId)!;
+      reclaimerSawDestroying = live.state === "destroying";
+      // While destroy is pending, a second reclaimer arriving past the stale grace window
+      // must reconcile destruction (destroy_clean -> released), NEVER declare preserve_dirty.
+      const { SandboxManager } = await import("./manager.js");
+      const reclaimerProvider = new LocalDirFakeSandboxProvider();
+      reclaimerProvider.list = async () => [
+        {
+          provider: "oci",
+          resourceId: handle.resourceId,
+          leaseId: handle.leaseId,
+          ownerNodeId: "node-1",
+          generation: live.generation,
+          running: false,
+        },
+      ];
+      const mgr = new SandboxManager({
+        ownerNodeId: "node-1",
+        store: store4,
+        providers: [reclaimerProvider],
+        now: () => live.lastHeartbeatAt + 120_000,
+        inspectDirty: async () => "dirty",
+      });
+      const rep = await mgr.reclaim({ dryRun: false });
+      reclaimerAction = rep.candidates[0]?.action;
+      providerSlowDestroy.destroyed.push({ resourceId: handle.resourceId, keepVolumes: opts.keepVolumes });
+    };
+    try {
+      const res4 = await executeSandboxedTurn({
+        ownerNodeId: "node-1",
+        provider: providerSlowDestroy,
+        profile: "linux-clean",
+        config: { provider: "oci", image: "fake:latest", network: "none" },
+        projectRoot: repoDir,
+        agentId: "reviewer",
+        invocationId: "inv-slow-destroy",
+        flightId: "flt-slow-destroy",
+        prompt: "Slow destroy takeover",
+        store: store4,
+        buildCommand: () => ({ command: ["bun", "-e", "console.log('ok')"] }),
+      });
+      expect(reclaimerSawDestroying).toBe(true);
+      expect(reclaimerAction).toBe("destroy_clean");
+      expect(store4.get(res4.receipt.leaseId)?.state).toBe("released");
+      expect(res4.ok).toBe(false);
+      expect(res4.error).toContain("Lost ownership");
+    } finally {
+      store4.close();
+    }
   });
 });
