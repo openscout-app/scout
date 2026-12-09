@@ -1,6 +1,6 @@
 import { brokerPrincipalAccess, PrincipalAccessError } from "./broker-principal-access.js";
-import { applyPrincipalPolicy, principalPolicyChange, principalPolicyPreview, hubChange, hubObject, notificationPatch, OperatorHubStore } from "./operator-hub.js";
-import { evaluatePrincipalAccess, parsePrincipalAccessTarget, parsePolicyPrincipal, type HubChange, type HubProposal } from "@openscout/protocol";
+import { applyPrincipalPolicy, computerPolicyPreview, principalPolicyChange, principalPolicyPreview, hubChange, hubObject, notificationPatch, OperatorHubStore } from "./operator-hub.js";
+import { applyComputerPolicyChange, evaluateComputerPolicy, evaluatePrincipalAccess, normalizeComputerPolicyAgent, parseComputerPolicyCapability, parseComputerPolicyChange, parsePrincipalAccessTarget, parsePolicyPrincipal, type HubChange, type HubProposal } from "@openscout/protocol";
 import { TRUSTED_PEER_PQ_KEY_METADATA, trustedPeerPqSigningKey } from "./mesh-peer-auth.js";
 import { postQuantumStatusWithPairing } from "./post-quantum-refusal-log.js";
 import { onLifecycle, lifecycleTail, lifecycleErrors } from "./lifecycle/index.js";
@@ -1062,7 +1062,8 @@ export function createBrokerHttpRouter(
     const decline = method === "POST" ? url.pathname.match(/^\/v1\/hub\/proposals\/([^/]+)\/decline$/) : null;
     const decision = approve ?? decline;
     const prefsWrite = method === "PATCH" && url.pathname === "/v1/hub/notifications/prefs";
-    if ((prefsWrite || decision) && !isLocalReviewOperator(request)) {
+    const computerPolicyWrite = method === "PATCH" && url.pathname === "/v1/hub/computer-policy";
+    if ((prefsWrite || computerPolicyWrite || decision) && !isLocalReviewOperator(request)) {
       json(response, 403, { error: "operator_attribution_required" }); return;
     }
     const policyPath = deps.permissionFiles?.policyPath ?? continuationPolicyPath();
@@ -1070,6 +1071,10 @@ export function createBrokerHttpRouter(
     const preview = (change: HubChange): unknown => {
       switch (change.kind) {
         case "principal-policy": return principalPolicyPreview(store.policies(), change);
+        case "computer-policy": {
+          const { kind: _, ...patch } = change;
+          return computerPolicyPreview(store.computerPolicy(), patch);
+        }
         case "notifications": {
           const before = store.read().prefs;
           return { before, after: { ...before, ...change.patch } };
@@ -1109,7 +1114,29 @@ export function createBrokerHttpRouter(
           },
           accessRules: permissionRulesView(loadContinuationPolicy(policyPath), policyPath),
           principalPolicies: store.policies(),
+          computerPolicy: store.computerPolicy(),
           pendingProposals: proposals.filter(proposal => proposal.state === "pending"),
+        });
+      } else if (method === "GET" && url.pathname === "/v1/hub/computer-policy") {
+        json(response, 200, store.computerPolicy());
+      } else if (computerPolicyWrite) {
+        const patch = parseComputerPolicyChange(await readRequestBody(request, { maxBytes: 32 * 1024 }));
+        const state = store.read();
+        state.computerPolicy = applyComputerPolicyChange(state.computerPolicy, patch);
+        store.write(state);
+        json(response, 200, state.computerPolicy);
+      } else if (method === "POST" && url.pathname === "/v1/hub/computer-policy/evaluate") {
+        const body = hubObject(await readRequestBody(request, { maxBytes: 32 * 1024 }));
+        const agent = body.agent === undefined ? "scout" : normalizeComputerPolicyAgent(body.agent);
+        const capability = parseComputerPolicyCapability(body.capability);
+        const local = body.local === undefined ? true : Boolean(body.local);
+        const current = store.computerPolicy();
+        const effective = body.change === undefined
+          ? current
+          : applyComputerPolicyChange(current, parseComputerPolicyChange(body.change));
+        json(response, 200, {
+          ...evaluateComputerPolicy(effective, { agent, local }, capability),
+          dryRun: true,
         });
       } else if (method === "GET" && url.pathname === "/v1/hub/notifications/prefs") {
         json(response, 200, store.read().prefs);
@@ -1132,7 +1159,7 @@ export function createBrokerHttpRouter(
         const body = hubObject(await readRequestBody(request, { maxBytes: 32 * 1024 }));
         const change = hubChange(body.change);
         const proposalAllowed = () => isLocalReviewOperator(request) || (
-          (!access.restricted() || change.kind === "principal-policy")
+          (!access.restricted() || change.kind === "principal-policy" || change.kind === "computer-policy")
           && access.permits({ action: "write", host: nodeId, resourceId: "hub/proposals" })
         );
         if (!proposalAllowed()) {
@@ -1175,6 +1202,18 @@ export function createBrokerHttpRouter(
             json(response, 409, { error: "proposal_changed" }); return;
           }
           if (approve) state.principalPolicies = applyPrincipalPolicy(state.principalPolicies, change);
+          proposal.state = target;
+          proposal.decidedBy = { kind: "local_operator" };
+          store.write(state);
+          json(response, 200, proposal); return;
+        }
+        if (change.kind === "computer-policy") {
+          const { kind: _, ...patch } = change;
+          const current = computerPolicyPreview(state.computerPolicy, patch);
+          if (approve && JSON.stringify(current) !== JSON.stringify(proposal.preview)) {
+            json(response, 409, { error: "proposal_changed" }); return;
+          }
+          if (approve) state.computerPolicy = applyComputerPolicyChange(state.computerPolicy, patch);
           proposal.state = target;
           proposal.decidedBy = { kind: "local_operator" };
           store.write(state);
@@ -1316,7 +1355,10 @@ export function createBrokerHttpRouter(
     const result = await focusHostAgentTerminal(deps.hostAgentTerminals ?? {}, input);
     json(response, result.status, result.body); return;
   }
-  if (await handleHostAgentComputerRoute(request, response, url, deps.hostAgentComputer)) return;
+  if (await handleHostAgentComputerRoute(request, response, url, deps.hostAgentComputer, {
+    operatorHub: deps.operatorHub,
+    verifiedAgentId: access.claims?.agentId,
+  })) return;
   if (url.pathname === "/v1/assistant-claims" || url.pathname.startsWith("/v1/assistant-claims/")) {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest || request.headers.origin || request.headers["x-openscout-forwarded-node-id"]) { json(response, 403, { error: "local_only" }); return; }
     const claims = brokerService.assistantClaims;

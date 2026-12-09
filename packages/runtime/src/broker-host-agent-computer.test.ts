@@ -104,7 +104,7 @@ test("the route list, the mesh matrix and the router agree, and every route is l
   const matrix = meshRouteMatrixEntries();
   const inMatrix = Object.keys(matrix).filter((route) => route.includes(`${P}/`)).sort();
   expect(inMatrix).toEqual([...HOST_AGENT_COMPUTER_ROUTES].sort());
-  expect(HOST_AGENT_COMPUTER_ROUTES).toHaveLength(39);
+  expect(HOST_AGENT_COMPUTER_ROUTES).toHaveLength(40);
   for (const route of HOST_AGENT_COMPUTER_ROUTES) expect(matrix[route]).toBe("local");
 });
 
@@ -142,7 +142,10 @@ test("capabilities says what the agent has, and nothing is leased on an agent th
   expect(leased.body.methods).toEqual(expect.arrayContaining(["drive.begin", "pointer.click", "screen.open", "capture.screenshotAppWindow"]));
   expect(leased.body.methods).not.toContain("ping");
   expect((await harness({ methods: OLD_METHODS }).send("GET", "/capabilities")).body).toMatchObject({ reachable: true, leased: false });
-  expect(await harness({ methods: null }).send("GET", "/capabilities")).toEqual({ status: 200, body: { reachable: false, leased: false, methods: [] } });
+  expect(await harness({ methods: null }).send("GET", "/capabilities")).toMatchObject({
+    status: 200,
+    body: { reachable: false, leased: false, methods: [], reason: "host_agent_unavailable" },
+  });
 });
 
 test("an agent that predates leased computer use is unsupported on every route, and no agent is unavailable", async () => {
@@ -166,7 +169,7 @@ test("an agent that predates leased computer use is unsupported on every route, 
   for (const route of HOST_AGENT_COMPUTER_ROUTES) {
     const [method, full] = route.split(" ") as [string, string];
     const path = full.slice(P.length);
-    if (path === "/capabilities") continue;
+    if (path === "/capabilities" || path === "/start") continue;
     const body = method === "POST" ? bodies[path] : undefined;
     if (method === "POST") expect(body, path).toBeDefined();
     if (body && (body as { leaseId?: unknown }).leaseId) {

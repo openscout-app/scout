@@ -231,7 +231,7 @@ test("default, additive groups and full partition the actual local registrations
     "scua_drive_begin", "scua_drive_note", "scua_drive_release", "scua_drive_status", "scua_focus",
     "scua_inspect", "scua_layer_close", "scua_layer_open",
     "scua_layer_pip", "scua_layer_place", "scua_layer_share", "scua_layer_snapshot", "scua_layer_status",
-    "scua_screenshot", "scua_status", "scua_windows",
+    "scua_screenshot", "scua_start", "scua_status", "scua_windows",
     "scua_wm_distribute", "scua_wm_place", "scua_wm_stage", "scua_wm_undo", "scua_wm_windows",
     "session_attach_current", "session_peek", "sessions_radar", "show", "whoami",
   ]);

@@ -1,4 +1,8 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { createConnection } from "node:net";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
   defaultAgentCapabilityTokenPath,
@@ -6,6 +10,68 @@ import {
   withAgentCapabilityToken,
   type ComputerAgentReply,
 } from "./index.js";
+
+/**
+ * Default Unix domain socket path for Scout Computer (`~/.openscout/run/computer.sock`).
+ * macOS `sun_path` is capped at 104 bytes; fall back to a short hashed path in `tmpdir()`
+ * when the home path would exceed 100 bytes.
+ */
+export function defaultAgentSocketPath(env: NodeJS.ProcessEnv = process.env): string {
+  const explicit = env.SCOUT_COMPUTER_SOCKET_PATH?.trim();
+  if (explicit) return explicit;
+  const home = env.OPENSCOUT_HOME?.trim() || env.SCOUT_HOME?.trim() || join(env.HOME?.trim() || homedir(), ".openscout");
+  const preferred = join(home, "run", "computer.sock");
+  if (Buffer.byteLength(preferred, "utf8") <= 100) return preferred;
+  const tag = createHash("sha256").update(home).digest("hex").slice(0, 12);
+  return join(tmpdir(), `scout-computer-${tag}.sock`);
+}
+
+/**
+ * Wraps a Unix stream socket speaking newline-delimited JSON (`\n`-framed) as
+ * an `AgentSocketLike`. Works identically in Bun and Node (unlike Bun's
+ * `WebSocket`, which does not connect to Unix sockets).
+ */
+export function createUnixNdjsonSocket(socketPath: string): AgentSocketLike {
+  const listeners: Record<"open" | "message" | "close" | "error", Set<(event: { data?: unknown }) => void>> = {
+    open: new Set(),
+    message: new Set(),
+    close: new Set(),
+    error: new Set(),
+  };
+  const emit = (type: keyof typeof listeners, event: { data?: unknown } = {}) => {
+    for (const listener of [...listeners[type]]) listener(event);
+  };
+
+  let buffer = "";
+  const raw = createConnection({ path: socketPath });
+  raw.setEncoding("utf8");
+  raw.on("connect", () => emit("open"));
+  raw.on("data", (chunk: string) => {
+    buffer += chunk;
+    let newlineIndex = buffer.indexOf("\n");
+    while (newlineIndex >= 0) {
+      const line = buffer.slice(0, newlineIndex).replace(/\r$/, "");
+      buffer = buffer.slice(newlineIndex + 1);
+      if (line.length > 0) emit("message", { data: line });
+      newlineIndex = buffer.indexOf("\n");
+    }
+  });
+  raw.on("error", (error) => emit("error", { data: error }));
+  raw.on("close", () => emit("close"));
+
+  return {
+    send(data: string) {
+      if (raw.destroyed || !raw.writable) throw new Error("Unix socket is closed");
+      raw.write(data.endsWith("\n") ? data : `${data}\n`, "utf8");
+    },
+    close() {
+      if (!raw.destroyed) raw.destroy();
+    },
+    addEventListener(type, listener) {
+      listeners[type].add(listener);
+    },
+  };
+}
 
 // The runtime's one held connection to the Scout Computer agent.
 //
@@ -35,8 +101,12 @@ export type AgentSocketLike = {
 };
 
 export type HeldComputerAgentConnectionOptions = {
+  /** Explicit WebSocket URL (default `ws://127.0.0.1:4319`). */
   url?: string;
+  /** Optional Unix NDJSON socket path. Preferred over TCP when explicitly set or present on disk. */
+  socketPath?: string;
   connect?: (url: string) => AgentSocketLike;
+  connectUnix?: (socketPath: string) => AgentSocketLike;
   /** Read per request: the agent rewrites its token each time it starts. */
   readToken?: () => Promise<string | undefined>;
   connectTimeoutMs?: number;
@@ -54,7 +124,10 @@ export class HeldComputerAgentConnection {
   private readonly closeListeners = new Set<() => void>();
   private outstanding = 0;
   private readonly url: string;
+  private readonly socketPath: string | null;
+  private readonly preferUnixOnly: boolean;
   private readonly connect: (url: string) => AgentSocketLike;
+  private readonly connectUnix: (socketPath: string) => AgentSocketLike;
   private readonly readToken: () => Promise<string | undefined>;
   private readonly connectTimeoutMs: number;
   private readonly defaultTimeoutMs: number;
@@ -62,7 +135,11 @@ export class HeldComputerAgentConnection {
 
   constructor(options: HeldComputerAgentConnectionOptions = {}) {
     this.url = options.url ?? `ws://127.0.0.1:${Number(process.env.SCOUT_COMPUTER_PORT ?? 4319)}`;
+    const explicitSocket = options.socketPath?.trim() || process.env.SCOUT_COMPUTER_SOCKET_PATH?.trim() || null;
+    this.preferUnixOnly = Boolean(explicitSocket && !options.url);
+    this.socketPath = explicitSocket ?? (options.url || options.connect ? null : defaultAgentSocketPath());
     this.connect = options.connect ?? ((url) => new WebSocket(url) as unknown as AgentSocketLike);
+    this.connectUnix = options.connectUnix ?? createUnixNdjsonSocket;
     this.readToken = options.readToken ?? (() => readAgentCapabilityToken(defaultAgentCapabilityTokenPath()));
     this.connectTimeoutMs = options.connectTimeoutMs ?? 1_500;
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? 10_000;
@@ -126,7 +203,15 @@ export class HeldComputerAgentConnection {
     return this.connecting;
   }
 
-  private open(): Promise<AgentSocketLike | null> {
+  private async open(): Promise<AgentSocketLike | null> {
+    if (this.socketPath && (this.preferUnixOnly || existsSync(this.socketPath))) {
+      const unixSocket = await this.openWith(() => this.connectUnix(this.socketPath!));
+      if (unixSocket || this.preferUnixOnly) return unixSocket;
+    }
+    return this.openWith(() => this.connect(this.url));
+  }
+
+  private openWith(factory: () => AgentSocketLike): Promise<AgentSocketLike | null> {
     return new Promise((resolve) => {
       let settled = false;
       let socket: AgentSocketLike | undefined;
@@ -139,7 +224,7 @@ export class HeldComputerAgentConnection {
       };
       const timer = setTimeout(fail, this.connectTimeoutMs);
       try {
-        socket = this.connect(this.url);
+        socket = factory();
       } catch {
         fail();
         return;
