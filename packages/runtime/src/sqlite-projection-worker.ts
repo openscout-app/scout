@@ -236,6 +236,22 @@ export class WorkerSQLiteProjection {
     if (this.closed || this.options.disabled) return Promise.reject(new Error("Historical storage is unavailable."));
     return this.rpc("removePublishedHistory", args);
   }
+  pruneHistoryPartitions(...args: Parameters<RecoverableSQLiteProjection["pruneHistoryPartitions"]>): ReturnType<RecoverableSQLiteProjection["pruneHistoryPartitions"]> {
+    if (this.closed || this.options.disabled) {
+      const options = args[0];
+      return Promise.resolve({
+        beforeBytes: 0,
+        afterBytes: 0,
+        maxBytes: Math.max(0, Math.floor(options.maxBytes)),
+        prunedPartitions: [],
+        orphanPartitions: [],
+        prunedRecords: 0,
+        reclaimedBytes: 0,
+        dryRun: options.dryRun === true,
+      });
+    }
+    return this.rpc("pruneHistoryPartitions", args);
+  }
   readHistoricalRecords(...args: Parameters<RecoverableSQLiteProjection["readHistoricalRecords"]>): ReturnType<RecoverableSQLiteProjection["readHistoricalRecords"]> {
     if (this.closed || this.options.disabled) return Promise.reject(new Error("Historical storage is unavailable."));
     return this.read("readHistoricalRecords", args, new Map(), false);

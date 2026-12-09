@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, openSync, renameSync, unlinkSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readdirSync, renameSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { openControlPlaneSqliteDatabase, type ControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
 import { ensureDurableDirectory } from "./control-plane-archive.js";
@@ -23,6 +23,16 @@ export type HistoricalRecordLocation = {
   timestamp: number;
 };
 export type HistoricalPublication = { partition: string; records: HistoricalRecordLocation[]; payloadBytes: number };
+export type HistoricalPartitionPruneReport = {
+  beforeBytes: number;
+  afterBytes: number;
+  maxBytes: number;
+  prunedPartitions: string[];
+  orphanPartitions: string[];
+  prunedRecords: number;
+  reclaimedBytes: number;
+  dryRun: boolean;
+};
 export const HISTORY_PARTITION_LIMITS = { records: 1000, payloadBytes: 8 * 1024 * 1024, openPartitions: 4, overflowPayloadBytes: 64 * 1024 * 1024 } as const;
 
 type StoredRow = { kind: string; id: string; payload_json: string; digest: string; conversation_id: string | null; invocation_id: string | null; record_ts: number };
@@ -119,6 +129,15 @@ export class ControlPlaneHistoryReader {
     return db;
   }
 
+  evictOpenPartitions(partitionIds: readonly string[]): void {
+    for (const id of partitionIds) {
+      const db = this.openPartitions.get(id);
+      if (!db) continue;
+      try { db.close?.(); } catch { /* Best-effort FD release after partition eviction. */ }
+      this.openPartitions.delete(id);
+    }
+  }
+
   close(): void {
     for (const db of this.openPartitions.values()) db.close?.();
     this.openPartitions.clear(); this.catalogConnection?.close?.(); this.catalogConnection = null;
@@ -146,7 +165,8 @@ export class ControlPlaneHistoryStore extends ControlPlaneHistoryReader {
         kind TEXT NOT NULL, id TEXT NOT NULL, partition_id TEXT NOT NULL, digest TEXT NOT NULL,
         conversation_id TEXT, invocation_id TEXT, record_ts REAL NOT NULL, PRIMARY KEY(kind, id));
       CREATE INDEX IF NOT EXISTS history_conversation_page ON records(kind, conversation_id, record_ts, id);
-      CREATE INDEX IF NOT EXISTS history_kind_page ON records(kind, record_ts, id);`);
+      CREATE INDEX IF NOT EXISTS history_kind_page ON records(kind, record_ts, id);
+      CREATE INDEX IF NOT EXISTS history_partition_ts ON records(partition_id, record_ts);`);
     if (!this.catalog.query<{ name: string }>("PRAGMA table_info(records)").all().some(column => column.name === "invocation_id")) {
       this.catalog.exec("ALTER TABLE records ADD COLUMN invocation_id TEXT");
     }
@@ -218,7 +238,121 @@ export class ControlPlaneHistoryStore extends ControlPlaneHistoryReader {
     return { partition, payloadBytes, records: rows.map((row) => location({ ...row, partition_id: partition })) };
   }
 
+  /**
+   * Enforce a byte ceiling across immutable partition files by removing orphan
+   * partition files first and then evicting the oldest referenced partitions
+   * (lowest MAX(record_ts)) until total partition bytes fit within maxBytes.
+   */
+  pruneToBudget(options: { maxBytes: number; dryRun?: boolean; maxPartitions?: number }): HistoricalPartitionPruneReport {
+    const maxBytes = Number.isFinite(options.maxBytes) ? Math.max(0, Math.floor(options.maxBytes)) : 0;
+    const dryRun = options.dryRun === true;
+    const maxPartitions = options.maxPartitions !== undefined && Number.isFinite(options.maxPartitions) && options.maxPartitions > 0
+      ? Math.floor(options.maxPartitions)
+      : Number.POSITIVE_INFINITY;
+    const partitionFiles = new Map<string, number>();
+    let beforeBytes = 0;
 
+    if (existsSync(this.partitionsDirectory)) {
+      for (const name of readdirSync(this.partitionsDirectory)) {
+        if (!name.endsWith(".sqlite")) continue;
+        const partitionId = name.slice(0, -".sqlite".length);
+        if (!/^[a-f0-9]{64}$/.test(partitionId)) continue;
+        const fullPath = join(this.partitionsDirectory, name);
+        let size = 0;
+        try {
+          const info = lstatSync(fullPath);
+          if (info.isSymbolicLink() || !info.isFile()) continue;
+          size = info.size;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code === "ENOENT") continue;
+          throw error;
+        }
+        partitionFiles.set(partitionId, size);
+        beforeBytes += size;
+      }
+    }
+
+    if (beforeBytes <= maxBytes) {
+      return {
+        beforeBytes,
+        afterBytes: beforeBytes,
+        maxBytes,
+        prunedPartitions: [],
+        orphanPartitions: [],
+        prunedRecords: 0,
+        reclaimedBytes: 0,
+        dryRun,
+      };
+    }
+
+    const catalogRows = this.catalog
+      .query<{ partition_id: string; newest_ts: number; row_count: number }>(
+        "SELECT partition_id, MAX(record_ts) AS newest_ts, COUNT(*) AS row_count FROM records GROUP BY partition_id ORDER BY newest_ts ASC, partition_id ASC",
+      )
+      .all();
+    const referencedIds = new Set(catalogRows.map((row) => row.partition_id));
+
+    let remainingBytes = beforeBytes;
+    const orphanPartitions: string[] = [];
+    const prunedPartitions: string[] = [];
+    let prunedRecords = 0;
+
+    // Step 1: Drop unreferenced orphan partition files first.
+    const sortedFileIds = [...partitionFiles.keys()].sort();
+    for (const partitionId of sortedFileIds) {
+      if (remainingBytes <= maxBytes || orphanPartitions.length >= maxPartitions) break;
+      if (referencedIds.has(partitionId)) continue;
+      const bytes = partitionFiles.get(partitionId) ?? 0;
+      orphanPartitions.push(partitionId);
+      remainingBytes = Math.max(0, remainingBytes - bytes);
+    }
+
+    // Step 2: Evict oldest referenced partitions until within budget.
+    for (const row of catalogRows) {
+      if (remainingBytes <= maxBytes || orphanPartitions.length + prunedPartitions.length >= maxPartitions) break;
+      const bytes = partitionFiles.get(row.partition_id) ?? 0;
+      prunedPartitions.push(row.partition_id);
+      prunedRecords += Number(row.row_count ?? 0);
+      remainingBytes = Math.max(0, remainingBytes - bytes);
+    }
+
+    if (!dryRun && (orphanPartitions.length > 0 || prunedPartitions.length > 0)) {
+      if (prunedPartitions.length > 0) {
+        transaction(this.catalog, () => {
+          const chunkSize = 200;
+          for (let offset = 0; offset < prunedPartitions.length; offset += chunkSize) {
+            const chunk = prunedPartitions.slice(offset, offset + chunkSize);
+            const placeholders = chunk.map(() => "?").join(",");
+            this.catalog.query(`DELETE FROM records WHERE partition_id IN (${placeholders})`).run(...chunk);
+          }
+        });
+        syncFile(this.catalogPath);
+      }
+
+      const toDelete = [...orphanPartitions, ...prunedPartitions];
+      this.evictOpenPartitions(toDelete);
+      for (const partitionId of toDelete) {
+        const fullPath = join(this.partitionsDirectory, `${partitionId}.sqlite`);
+        try {
+          unlinkSync(fullPath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+        }
+      }
+      syncFile(this.partitionsDirectory);
+    }
+
+    return {
+      beforeBytes,
+      afterBytes: remainingBytes,
+      maxBytes,
+      prunedPartitions,
+      orphanPartitions,
+      prunedRecords,
+      reclaimedBytes: Math.max(0, beforeBytes - remainingBytes),
+      dryRun,
+    };
+  }
 }
 
 /** Digest of JSON-persisted content, independent of object property order. */
