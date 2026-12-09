@@ -435,11 +435,18 @@ class PiRpcAgentSession {
     const launch = parsePiRpcLaunchArgs(this.options.launchArgs, {
       runtimeDirectory: this.options.runtimeDirectory,
     });
+    const credentialEnv = buildPiRpcCredentialEnv(launch);
     const adapter = createPiAdapter({
       sessionId: this.options.sessionId,
       name: `${this.options.agentName} Pi RPC`,
       cwd: this.options.cwd,
-      env: buildPiRpcCredentialEnv(launch),
+      env: {
+        ...(credentialEnv ?? {}),
+        OPENSCOUT_AGENT: this.options.agentName,
+        OPENSCOUT_SETUP_CWD: this.options.cwd,
+        OPENSCOUT_MANAGED_AGENT: "1",
+        OPENSCOUT_HARNESS: "pi",
+      },
       options: {
         ...launch,
         appendSystemPrompt: this.options.systemPrompt,

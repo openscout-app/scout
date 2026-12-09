@@ -5,6 +5,7 @@ import { basename, resolve } from "node:path";
 import type { ObservedSessionRadar, ObservedSessionRadarRow } from "@openscout/protocol";
 import {
   detectCodingAgentHost,
+  detectRexBlockHarness,
   endpointMatchesTargetSessionAddress,
   runtimeSessionAddressEntries,
   type RuntimeSessionAddressEntry,
@@ -551,6 +552,10 @@ export async function loadScoutHereReport(
   let matchedBy: HereMatchSource = "unmatched";
   let sessionId: string | null = null;
   let harness: string | null = ancestor?.harness ?? detectCodingAgentHost(env)?.harness ?? null;
+  if ((!harness || harness === "scout") && env.REX_BLOCK?.trim()) {
+    const rexHost = await detectRexBlockHarness(env);
+    if (rexHost) harness = rexHost.harness;
+  }
 
   const directReturn = currentSessionReturnAddress(env);
   if (directReturn) {

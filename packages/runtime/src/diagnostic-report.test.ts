@@ -144,6 +144,9 @@ test("unlabelled callers keep the v1 source string", async () => {
 
 test("reporterHarness names the harness under a Scout-managed agent", () => {
   expect(reporterHarness({ OPENSCOUT_AGENT: "hudson.main", CLAUDECODE: "1" })).toBe("claude");
+  expect(reporterHarness({ OPENSCOUT_AGENT: "session-grok", OPENSCOUT_MANAGED_AGENT: "1", GROK_AGENT: "1", GROK_SESSION_ID: "g1" })).toBe("grok");
+  expect(reporterHarness({ OPENSCOUT_AGENT: "session-kimi", OPENSCOUT_MANAGED_AGENT: "1", OPENSCOUT_HARNESS: "kimi" })).toBe("kimi");
+  expect(reporterHarness({ OPENSCOUT_AGENT: "session-opencode", OPENSCOUT_MANAGED_AGENT: "1", OPENCODE: "1" })).toBe("opencode");
   expect(reporterHarness({ OPENSCOUT_AGENT: "hudson.main" })).toBe("scout");
   expect(reporterHarness({})).toBeUndefined();
 });

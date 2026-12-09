@@ -98,4 +98,56 @@ describe("whoami report", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test("falls back to Rex block harness detection and surfaces harness hints when undetected", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "openscout-whoami-rex-"));
+    try {
+      const rexLines: string[] = [];
+      await runWhoAmICommand(
+        createScoutCommandContext({
+          cwd,
+          env: { REX_BLOCK: "block:61d4a135-ee83-46b0-b598-9ec8ee75c913" },
+          stdout: (line) => rexLines.push(line),
+          stderr: () => undefined,
+          isTty: false,
+        }),
+        [],
+        {
+          detectRexHarness: async () => ({ harness: "grok", signal: "REX_OSC7501_APP" }),
+        },
+      );
+      expect(rexLines.join("\n")).toContain("Host Harness: grok (REX_OSC7501_APP)");
+      expect(rexLines.join("\n")).not.toContain("Harness Hint:");
+
+      const plainLines: string[] = [];
+      await runWhoAmICommand(
+        createScoutCommandContext({
+          cwd,
+          env: {},
+          stdout: (line) => plainLines.push(line),
+          stderr: () => undefined,
+          isTty: false,
+        }),
+        [],
+      );
+      expect(plainLines.join("\n")).toContain("Harness Hint:");
+
+      const jsonLines: string[] = [];
+      await runWhoAmICommand(
+        createScoutCommandContext({
+          cwd,
+          env: {},
+          outputMode: "json",
+          stdout: (line) => jsonLines.push(line),
+          stderr: () => undefined,
+          isTty: false,
+        }),
+        [],
+      );
+      const parsed = JSON.parse(jsonLines.join("\n")) as { harnessHints?: Array<{ standard: string }> };
+      expect(parsed.harnessHints?.map((h) => h.standard)).toEqual(["env", "osc7501", "osc7577", "scout"]);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
 });

@@ -1114,6 +1114,7 @@ function withManagedCodexEnvironment<T extends SessionRequestOptions>(options: T
     processEnv: buildManagedAgentEnvironment({
       agentName: options.agentName,
       currentDirectory: options.cwd,
+      harness: "codex",
       ...(options.crewRole ? { crewRole: options.crewRole } : {}),
       baseEnv,
     }),

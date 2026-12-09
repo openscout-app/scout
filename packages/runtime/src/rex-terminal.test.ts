@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentEndpoint } from "@openscout/protocol";
 import { attachedLiveTerminalExitedError } from "./live-terminal-session.js";
-import { isRexSurface, readRexStatus, resolveRexBlockSurface, sendRexPrompt, startRexAgent, type RexSurface } from "./rex-terminal.js";
+import { detectRexBlockHarness, isRexSurface, readRexStatus, resolveRexBlockSurface, sendRexPrompt, startRexAgent, type RexSurface } from "./rex-terminal.js";
 
 const uuid = "61d4a135-ee83-46b0-b598-9ec8ee75c913";
 const surface: RexSurface = { backend: "rex", sessionId: "session:" + uuid, windowId: "window:" + uuid, blockId: "block:" + uuid };
@@ -33,7 +33,7 @@ if (args.includes("new")) {
   reply({ foreground: { pid: 12345, name: "version", invoked_path: "/bin/claude" },
     last_exit: mode === "exited" ? { exit_code: 0 } : null });
 } else if (args.includes("program_status")) {
-  reply({ records: [{ state: "blocked", kind: "permission", progress: 42, ...(mode === "blocked" ? { owner: { pid: 12345 } } : {}) }] });
+  reply({ records: [{ state: "blocked", kind: "permission", progress: 42, ...(mode === "osc7501-grok" ? { app: "grok" } : {}), ...(mode === "blocked" ? { owner: { pid: 12345 } } : {}) }] });
 } else if (args.includes("modes")) {
   reply({ modes: [{ name: "bracketed_paste", set: true }] });
 } else if (args.includes("send")) {
@@ -180,4 +180,19 @@ test("resolves a Rex block ID to its live surface and scrubs OSC7577_TOKEN", asy
     if (prevBin === undefined) delete process.env.OPENSCOUT_REX_BIN;
     else process.env.OPENSCOUT_REX_BIN = prevBin;
   }
+});
+
+test("detects harness from Rex OSC 7501 program_status and block process", async () => {
+  expect(await detectRexBlockHarness({})).toBeNull();
+  expect(await detectRexBlockHarness({ REX_BLOCK: surface.blockId, REX_SESSION: surface.sessionId })).toEqual({
+    harness: "claude",
+    signal: "REX_PROCESS",
+  });
+  await writeFile(join(dir, "mode"), "osc7501-grok");
+  expect(await detectRexBlockHarness({ REX_BLOCK: surface.blockId, REX_SESSION: surface.sessionId })).toEqual({
+    harness: "grok",
+    signal: "REX_OSC7501_APP",
+  });
+  await writeFile(join(dir, "mode"), "exited");
+  expect(await detectRexBlockHarness({ REX_BLOCK: surface.blockId, REX_SESSION: surface.sessionId })).toBeNull();
 });

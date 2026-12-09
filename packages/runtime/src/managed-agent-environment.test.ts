@@ -25,6 +25,23 @@ describe("buildManagedAgentEnvironment", () => {
     expect(env.OPENSCOUT_CREW_ROLE).toBeUndefined();
   });
 
+  test("exports normalized OPENSCOUT_HARNESS and clears inherited harness when omitted", () => {
+    const env = buildManagedAgentEnvironment({
+      agentName: "dewey.node.workspace",
+      currentDirectory: "/tmp/worktrees/feature-x",
+      harness: "grok-acp",
+      baseEnv: { OPENSCOUT_HARNESS: "claude" },
+    });
+    expect(env.OPENSCOUT_HARNESS).toBe("grok");
+
+    const cleared = buildManagedAgentEnvironment({
+      agentName: "dewey.node.workspace",
+      currentDirectory: "/tmp/worktrees/feature-x",
+      baseEnv: { OPENSCOUT_HARNESS: "claude" },
+    });
+    expect(cleared.OPENSCOUT_HARNESS).toBeUndefined();
+  });
+
   test("exports OPENSCOUT_CREW_ROLE when a crew role is provided", () => {
     const env = buildManagedAgentEnvironment({
       agentName: "dewey.node.workspace",
@@ -54,10 +71,12 @@ describe("buildManagedAgentShellExports", () => {
     expect(buildManagedAgentShellExports({
       agentName: "dewey.node.workspace",
       currentDirectory: "/tmp/worktrees/feature x",
+      harness: "grok-acp",
     })).toEqual([
       'export OPENSCOUT_AGENT="dewey.node.workspace"',
       'export OPENSCOUT_SETUP_CWD="/tmp/worktrees/feature x"',
       'export OPENSCOUT_MANAGED_AGENT="1"',
+      'export OPENSCOUT_HARNESS="grok"',
     ]);
   });
 });
