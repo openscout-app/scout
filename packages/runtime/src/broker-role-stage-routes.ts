@@ -18,7 +18,12 @@ import {
 import { openLocalEveRoleStore, type LocalEveRoleStore } from "./eve-role-store.js";
 import { openGitHubMirrorStore, type GitHubMirrorStore } from "./github-mirror.js";
 import { openMemoryStore, type MemoryStore } from "./memory/store.js";
-import { RoleMaterializer, openMaterializationStore, type SqliteMaterializationStore } from "./role-materializer.js";
+import {
+  DEFAULT_ROLE_BACKGROUND_INTERVAL_MS,
+  RoleMaterializer,
+  openMaterializationStore,
+  type SqliteMaterializationStore,
+} from "./role-materializer.js";
 import {
   sliceLiveByScope,
   toFacetedApproval,
@@ -461,7 +466,7 @@ export function createBrokerRoleStageRoutes(deps: RoleStageRoutesDeps = {}) {
       }
     },
 
-    startBackgroundLoop(intervalMs = 30_000, workspaceId = "default"): void {
+    startBackgroundLoop(intervalMs = DEFAULT_ROLE_BACKGROUND_INTERVAL_MS, workspaceId = "default"): void {
       if (refreshTimer) return;
       refreshTimer = setInterval(() => {
         void this.tickBackgroundRefresh(workspaceId).catch(() => {
@@ -722,10 +727,6 @@ export function createBrokerRoleStageRoutes(deps: RoleStageRoutesDeps = {}) {
       }
 
       const ts = now();
-      const snapshotItems: Record<string, { kind: string; fingerprint: string }> = {};
-      for (const [id, fp] of sliced.itemFingerprints.entries()) {
-        snapshotItems[id] = { kind: id.split(":")[0] || "item", fingerprint: fp };
-      }
 
       const nextWorking: Record<string, unknown> = {
         ...priorWorking.state,
@@ -747,7 +748,7 @@ export function createBrokerRoleStageRoutes(deps: RoleStageRoutesDeps = {}) {
           payload: nextPayload,
           citedRefs: Array.isArray(body.citedRefs) ? body.citedRefs : [],
           snapshotItemIds: Array.from(sliced.itemFingerprints.keys()),
-          snapshotItems,
+          snapshotItems: {},
           sourceCollected: collected,
           artifactPath: null,
           durationMs: 0,
