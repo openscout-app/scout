@@ -325,10 +325,11 @@ export type BrokerHttpRouterDeps = {
   posts?: PostHttpDeps;
   /** Checks a turn credential this runtime issued, including that its flight is still live. */
   verifyTurnCredential?: (credential: unknown) => TurnCredentialClaims;
-  /** Public JWKS and issuer discovery for local Workload Authorization Grants. */
+  /** Public JWKS and configured-issuer discovery for local Workload Authorization Grants. */
   workloadGrantDiscovery?: {
+    issuer: string;
     jwks: () => WorkloadGrantJwks;
-    issuerForOrigin?: (origin: string) => string;
+    allowLoopbackHttp?: boolean;
   };
   /** Scheduled routines that post to the Feed (/v1/routines). */
   routines?: RoutineHttpDeps;
@@ -2258,8 +2259,9 @@ export function createBrokerHttpRouter(
       json(response, 503, { error: "workload_grant_unavailable", detail: "workload signing keys are not configured" });
       return;
     }
-    const issuer = workloadGrantDiscovery.issuerForOrigin?.(url.origin) ?? url.origin;
-    json(response, 200, workloadIssuerMetadata(issuer));
+    json(response, 200, workloadIssuerMetadata(workloadGrantDiscovery.issuer, {
+      allowLoopbackHttp: workloadGrantDiscovery.allowLoopbackHttp ?? true,
+    }));
     return;
   }
 

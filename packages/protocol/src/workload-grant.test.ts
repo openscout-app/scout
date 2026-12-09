@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { can, evaluatePrincipalAccess, parsePolicyPrincipal, parsePrincipalPolicy } from "./access-evaluator.js";
+import { can, evaluatePrincipalAccess, parsePolicyPrincipal, parsePrincipalPolicy, parsePrincipalSelector } from "./access-evaluator.js";
 import { bytesToBase64Url } from "./turn-credentials.js";
 import {
   CANONICAL_MCP_AUDIENCE,
@@ -21,10 +21,10 @@ import {
   type WorkloadGrantJwks,
 } from "./workload-grant.js";
 
-async function signEs256Grant(
-  header: WorkloadGrantHeader,
-  claims: WorkloadGrantClaims,
-  options?: { allowLoopbackHttp?: boolean },
+async function signEs256Raw(
+  headerObj: Record<string, unknown>,
+  claimsObj: Record<string, unknown>,
+  kid = "key-2026-12",
 ): Promise<{ token: string; jwks: WorkloadGrantJwks }> {
   const keyPair = await crypto.subtle.generateKey(
     { name: "ECDSA", namedCurve: "P-256" },
@@ -32,12 +32,13 @@ async function signEs256Grant(
     ["sign", "verify"],
   );
   const pubJwk = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
-  const signingInput = encodeWorkloadGrantSigningInput(header, claims, options);
+  const enc = new TextEncoder();
+  const signingInput = `${bytesToBase64Url(enc.encode(JSON.stringify(headerObj)))}.${bytesToBase64Url(enc.encode(JSON.stringify(claimsObj)))}`;
   const signature = new Uint8Array(
     await crypto.subtle.sign(
       { name: "ECDSA", hash: "SHA-256" },
       keyPair.privateKey,
-      new TextEncoder().encode(signingInput),
+      enc.encode(signingInput),
     ),
   );
   return {
@@ -48,12 +49,21 @@ async function signEs256Grant(
         crv: "P-256",
         x: pubJwk.x!,
         y: pubJwk.y!,
-        kid: header.kid,
+        kid,
         use: "sig",
         alg: "ES256",
       }],
     },
   };
+}
+
+async function signEs256Grant(
+  header: WorkloadGrantHeader,
+  claims: WorkloadGrantClaims,
+  options?: { allowLoopbackHttp?: boolean },
+): Promise<{ token: string; jwks: WorkloadGrantJwks }> {
+  encodeWorkloadGrantSigningInput(header, claims, options);
+  return signEs256Raw(header, claims, header.kid);
 }
 
 async function signEdDsaGrant(
@@ -120,6 +130,42 @@ describe("workload-grant protocol contract", () => {
     expect(verified.claims.sub).toBe(baseClaims.sub);
   });
 
+  test("rejects signed unsupported JOSE crit extensions and enforces optional nbf claim", async () => {
+    const critSigned = await signEs256Raw(
+      { typ: WORKLOAD_GRANT_JWT_TYPE, alg: "ES256", kid: "key-2026-12", crit: ["exp"] },
+      baseClaims,
+    );
+    await expect(
+      verifyWorkloadGrantWithJwks(critSigned.token, critSigned.jwks, {
+        expectedIssuer: baseClaims.iss,
+        expectedAudience: CANONICAL_MCP_AUDIENCE,
+        nowSeconds: now + 10,
+      }),
+    ).rejects.toMatchObject({ code: "malformed_workload_grant" });
+
+    const futureNbfClaims: WorkloadGrantClaims = { ...baseClaims, nbf: now + 60 };
+    const nbfSigned = await signEs256Grant(
+      { typ: WORKLOAD_GRANT_JWT_TYPE, alg: "ES256", kid: "key-2026-12" },
+      futureNbfClaims,
+    );
+    // At now + 10 (more than 30s before nbf), verification must fail.
+    await expect(
+      verifyWorkloadGrantWithJwks(nbfSigned.token, nbfSigned.jwks, {
+        expectedIssuer: baseClaims.iss,
+        expectedAudience: CANONICAL_MCP_AUDIENCE,
+        nowSeconds: now + 10,
+      }),
+    ).rejects.toMatchObject({ code: "workload_grant_expired" });
+
+    // Once time reaches nbf, verification succeeds.
+    const verified = await verifyWorkloadGrantWithJwks(nbfSigned.token, nbfSigned.jwks, {
+      expectedIssuer: baseClaims.iss,
+      expectedAudience: CANONICAL_MCP_AUDIENCE,
+      nowSeconds: now + 65,
+    });
+    expect(verified.claims.nbf).toBe(now + 60);
+  });
+
   test("fails closed on wrong audience, wrong issuer, tampered payload, expiry, and lifetime > 300s", async () => {
     const header: WorkloadGrantHeader = { typ: WORKLOAD_GRANT_JWT_TYPE, alg: "ES256", kid: "key-1" };
     const { token, jwks } = await signEs256Grant(header, baseClaims);
@@ -148,7 +194,6 @@ describe("workload-grant protocol contract", () => {
       }),
     ).rejects.toMatchObject({ code: "workload_grant_expired" });
 
-    // Tamper with a single claim byte in the payload
     const parts = token.split(".");
     const tamperedClaims = { ...baseClaims, sub: "wl_99999999999999999999999999" };
     const tampered = `${parts[0]}.${bytesToBase64Url(new TextEncoder().encode(JSON.stringify(tamperedClaims)))}.${parts[2]}`;
@@ -160,7 +205,6 @@ describe("workload-grant protocol contract", () => {
       }),
     ).rejects.toMatchObject({ code: "workload_grant_signature" });
 
-    // Lifetime > 300s is refused during decode
     const longClaims = { ...baseClaims, exp: now + 301 };
     const rawLong = `${bytesToBase64Url(new TextEncoder().encode(JSON.stringify(header)))}.${bytesToBase64Url(new TextEncoder().encode(JSON.stringify(longClaims)))}.${parts[2]}`;
     expect(() => decodeWorkloadGrant(rawLong)).toThrow(WorkloadGrantError);
@@ -171,7 +215,7 @@ describe("workload-grant protocol contract", () => {
     }
   });
 
-  test("rejects wrong typ and unsupported algorithms", () => {
+  test("rejects wrong typ, unsupported algorithms, and unpaired Unicode surrogates", async () => {
     const badTyp = `${bytesToBase64Url(new TextEncoder().encode(JSON.stringify({ typ: "JWT", alg: "ES256", kid: "k1" })))}.${bytesToBase64Url(new TextEncoder().encode(JSON.stringify(baseClaims)))}.${bytesToBase64Url(new Uint8Array(64))}`;
     expect(() => decodeWorkloadGrant(badTyp)).toThrow(/oauth-wag\+jwt/);
 
@@ -182,14 +226,19 @@ describe("workload-grant protocol contract", () => {
     } catch (error) {
       expect((error as WorkloadGrantError).code).toBe("unsupported_algorithm");
     }
+
+    await expect(workloadGrantActorId("https://issuer.example", "bad-\uD800-sub")).rejects.toMatchObject({
+      code: "malformed_workload_grant",
+    });
   });
 
-  test("validates workload IDs, issuer URLs, JWKS SSRF boundaries, and scope intersection", () => {
+  test("validates workload IDs, canonical issuer URLs, JWKS SSRF boundaries including IPv4-mapped IPv6, and scope intersection", () => {
     expect(isValidWorkloadId("wl_01jfd9k2m7n8q3r4s5t6v7w8x9")).toBe(true);
     expect(isValidWorkloadId("builder")).toBe(false);
     expect(isValidWorkloadId("wl_short")).toBe(false);
 
     expect(isValidWorkloadIssuerUrl("https://id.openscout.app/m/abc")).toBe(true);
+    expect(isValidWorkloadIssuerUrl("https://id.openscout.app/m/abc/")).toBe(false);
     expect(isValidWorkloadIssuerUrl("http://127.0.0.1:43110")).toBe(false);
     expect(isValidWorkloadIssuerUrl("http://127.0.0.1:43110", { allowLoopbackHttp: true })).toBe(true);
     expect(isValidWorkloadIssuerUrl("https://id.openscout.app/m/abc?x=1")).toBe(false);
@@ -200,7 +249,15 @@ describe("workload-grant protocol contract", () => {
     expect(isValidJwksUri("https://10.0.0.5/jwks.json")).toBe(false);
     expect(isValidJwksUri("https://192.168.1.10/jwks.json")).toBe(false);
     expect(isValidJwksUri("https://service.internal/jwks.json")).toBe(false);
+    // Canonical IPv4-mapped IPv6 forms must be rejected.
+    expect(isValidJwksUri("https://[::ffff:7f00:1]/jwks.json")).toBe(false);
+    expect(isValidJwksUri("https://[::ffff:127.0.0.1]/jwks.json")).toBe(false);
+    expect(isValidJwksUri("https://[::ffff:a9fe:a9fe]/latest/meta-data")).toBe(false);
+    expect(isValidJwksUri("https://[0:0:0:0:0:ffff:a00:5]/jwks.json")).toBe(false);
+    // allowLoopbackHttp exempts loopback ONLY, never RFC 1918 / link-local HTTPS.
     expect(isValidJwksUri("http://127.0.0.1:43110/.well-known/jwks.json", { allowLoopbackHttp: true })).toBe(true);
+    expect(isValidJwksUri("https://10.0.0.5/jwks.json", { allowLoopbackHttp: true })).toBe(false);
+    expect(isValidJwksUri("https://169.254.169.254/latest/meta-data", { allowLoopbackHttp: true })).toBe(false);
 
     expect(parseScopeList("mcp:core read:messages mcp:core")).toEqual(["mcp:core", "read:messages"]);
     expect(intersectScopes(["mcp:core", "admin"], ["mcp:core"])).toEqual(["mcp:core"]);
@@ -208,10 +265,10 @@ describe("workload-grant protocol contract", () => {
     expect(intersectScopes([], ["mcp:core"])).toEqual([]);
   });
 
-  test("derives collision-free actor IDs and caps workload_grant principals by owner", async () => {
+  test("derives 128-bit actor IDs, preserves grant autonomy, rejects nickname selectors, and requires issuer/id with subject", async () => {
     const idA = await workloadGrantActorId("https://issuer-a.example", "agent/1");
     const idB = await workloadGrantActorId("https://issuer-b.example", "agent/1");
-    expect(idA).toMatch(/^wag\.[0-9a-f]{16}$/);
+    expect(idA).toMatch(/^wag\.[0-9a-f]{32}$/);
     expect(idA).not.toBe(idB);
 
     const principal = parsePolicyPrincipal({
@@ -226,23 +283,35 @@ describe("workload-grant protocol contract", () => {
     expect(principal.kind).toBe("workload_grant");
     if (principal.kind !== "workload_grant") throw new Error("expected workload_grant");
 
+    // Nickname is display-only and must never enter authorization selectors.
+    expect(() => parsePrincipalSelector({ kind: "workload_grant", nickname: "builder" })).toThrow();
+    // Subject alone is ambiguous across issuers; require issuer or id.
+    expect(() => parsePrincipalSelector({ kind: "workload_grant", subject: "agent/1" })).toThrow();
+
     const owner = { kind: "person" as const, id: "operator", hostRole: "member" as const };
     const doc = { kind: "content" as const, id: "doc-1", roles: { operator: "viewer" as const } };
-    const agent = workloadGrantPrincipalAgent(principal, owner, { actions: ["read", "write"] });
 
-    // Owner is viewer: workload can read autonomously, cannot write despite broader grant, and cannot manage.
-    expect(can(agent, "read", doc, null)).toEqual({ effect: "allow" });
-    expect(can(agent, "write", doc, null)).toEqual({ effect: "never", reason: "owner_lacks_permission" });
-    expect(can(agent, "manage", doc, null)).toEqual({ effect: "never", reason: "not_granted" });
+    // Turn-only grants (autonomous absent or false) must fail closed without a turn.
+    const turnOnlyAbsent = workloadGrantPrincipalAgent(principal, owner, { actions: ["read"] });
+    expect(can(turnOnlyAbsent, "read", doc, null)).toEqual({ effect: "never", reason: "turn_required" });
 
-    // Principal policy selector can scope down a single (issuer, subject) without touching sibling subjects.
+    const turnOnlyFalse = workloadGrantPrincipalAgent(principal, owner, { actions: ["read"], autonomous: false });
+    expect(can(turnOnlyFalse, "read", doc, null)).toEqual({ effect: "never", reason: "turn_required" });
+
+    // Explicit autonomous grant works and remains capped by owner.
+    const autonomousAgent = workloadGrantPrincipalAgent(principal, owner, { actions: ["read", "write"], autonomous: true });
+    expect(can(autonomousAgent, "read", doc, null)).toEqual({ effect: "allow" });
+    expect(can(autonomousAgent, "write", doc, null)).toEqual({ effect: "never", reason: "owner_lacks_permission" });
+    expect(can(autonomousAgent, "manage", doc, null)).toEqual({ effect: "never", reason: "not_granted" });
+
+    // Principal policy selector can scope down a single (issuer, subject).
     const denySubjectPolicy = parsePrincipalPolicy({
       selector: { kind: "workload_grant", issuer: "https://issuer-a.example", subject: "agent/1" },
       rules: [{ effect: "deny", actions: ["read"] }],
     });
     expect(evaluatePrincipalAccess([denySubjectPolicy], principal, { action: "read" })).toBe("deny");
     expect(
-      can(agent, "read", doc, null, { principalPolicy: { principal, policies: [denySubjectPolicy] } }),
+      can(autonomousAgent, "read", doc, null, { principalPolicy: { principal, policies: [denySubjectPolicy] } }),
     ).toEqual({ effect: "never", reason: "principal_policy_denied" });
   });
 });

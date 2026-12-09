@@ -308,7 +308,7 @@ const selectorFields = {
   local_process: ["transport", "pid"], local_operator: [], mesh_peer: ["keyId", "tier"],
   scoped_device: ["networkId", "deviceId", "principalId"], guest: ["keyId", "grantId"],
   oauth: ["id", "userId", "ownerKey", "node", "agentId"], agent_token: ["id", "userId", "ownerKey", "node", "agentId"],
-  workload_grant: ["id", "issuer", "subject", "nickname", "userId", "ownerKey", "node", "agentId"],
+  workload_grant: ["id", "issuer", "subject", "userId", "ownerKey", "node", "agentId"],
   hub_runner: ["hostId", "spaceId", "ownerId", "sessionId"], turn: ["id", "issuerKeyId", "nodeId", "agentId", "invocationId", "flightId"],
 } satisfies { [K in ScoutPrincipal["kind"]]: (keyof Extract<ScoutPrincipal, { kind: K }>)[] };
 const dimensions = [["hosts", "host"], ["domains", "domain"], ["repos", "repo"], ["resourceIds", "resourceId"]] as const;
@@ -345,17 +345,16 @@ export function parsePrincipalSelector(input: unknown): ScoutPrincipalSelector {
       : field === "tier" ? v !== "observe" && v !== "control" : !exactId(v)) throw new Error("Invalid principal selector");
     selector[field] = v;
   }
+  if (selector.kind === "workload_grant" && Object.hasOwn(selector, "subject") && !Object.hasOwn(selector, "issuer") && !Object.hasOwn(selector, "id")) {
+    throw new Error("workload_grant subject selector requires issuer or id");
+  }
   return selector as ScoutPrincipalSelector;
 }
 /** Unlike a selector, a hypothetical identity in a dry run must carry all required evidence fields. */
 export function parsePolicyPrincipal(input: unknown): ScoutPrincipal {
   const principal = parsePrincipalSelector(input);
-  const optional = principal.kind === "local_process"
-    ? ["pid"]
-    : principal.kind === "workload_grant"
-      ? ["nickname", "userId"]
-      : ["userId"];
-  if (selectorFields[principal.kind].some(key => !optional.includes(key) && !Object.hasOwn(principal, key))) throw new Error("Incomplete principal identity");
+  const optional = principal.kind === "local_process" ? "pid" : "userId";
+  if (selectorFields[principal.kind].some(key => key !== optional && !Object.hasOwn(principal, key))) throw new Error("Incomplete principal identity");
   return principal as ScoutPrincipal;
 }
 export function parsePrincipalPolicy(input: unknown): PrincipalPolicy {

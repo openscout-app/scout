@@ -1,18 +1,11 @@
 import { z } from 'zod';
-/** Wire principal, pinned from the relay envelope, not from tool arguments. */
-export const principalSchema = z.discriminatedUnion('kind', [
-  z.object({
-    kind: z.literal('oauth'), id: z.string().min(1).max(256), userId: z.string().min(1).max(256).optional(),
-    ownerKey: z.string().min(1).max(256), node: z.string().min(1).max(256), agentId: z.string().min(1).max(512),
-  }).strict(),
-  z.object({
-    kind: z.literal('agent_token'), id: z.string().min(1).max(256), userId: z.string().min(1).max(256).optional(),
-    ownerKey: z.string().min(1).max(256), node: z.string().min(1).max(256), agentId: z.string().min(1).max(512),
-  }).strict(),
-  z.object({
-    kind: z.literal('workload_grant'), id: z.string().min(1).max(256),
-    issuer: z.string().min(1).max(2048), subject: z.string().min(1).max(256),
-    nickname: z.string().min(1).max(256).optional(), userId: z.string().min(1).max(256).optional(),
-    ownerKey: z.string().min(1).max(256), node: z.string().min(1).max(256), agentId: z.string().min(1).max(512),
-  }).strict(),
-]);
+/**
+ * Wire principal for legacy bridge core tools, pinned from the relay envelope.
+ * `workload_grant` is intentionally excluded until local broker tool routes
+ * authenticate and enforce delegated workload principals rather than running
+ * under the bridge's local transport authority.
+ */
+export const principalSchema = z.object({
+  kind: z.enum(['oauth', 'agent_token']), id: z.string().min(1).max(256), userId: z.string().min(1).max(256).optional(),
+  ownerKey: z.string().min(1).max(256), node: z.string().min(1).max(256), agentId: z.string().min(1).max(512),
+}).strict();

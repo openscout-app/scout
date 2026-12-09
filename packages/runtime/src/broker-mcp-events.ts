@@ -17,7 +17,7 @@ export const mcpEventPrincipalSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("workload_grant"), id: z.string().min(1).max(256),
     issuer: z.string().min(1).max(2048), subject: z.string().min(1).max(256),
-    nickname: z.string().min(1).max(256).optional(), userId: z.string().min(1).max(256).optional(),
+    userId: z.string().min(1).max(256).optional(),
     ownerKey: z.string().min(1).max(256), node: z.string().min(1).max(256), agentId: z.string().min(1).max(512),
   }).strict(),
 ]);

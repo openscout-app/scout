@@ -36,14 +36,16 @@ export type WorkloadGrantHeader = {
 };
 
 export type WorkloadGrantClaims = {
-  /** Workload Identity Provider issuer URL. */
+  /** Workload Identity Provider issuer URL (no trailing slash). */
   iss: string;
   /** Opaque, immutable, never-reassigned workload identifier. */
   sub: string;
-  /** Target Authorization Server issuer identifier. */
+  /** Target Authorization Server issuer identifier (no trailing slash). */
   aud: string;
   /** Issued-at timestamp in Unix seconds. */
   iat: number;
+  /** Optional not-before timestamp in Unix seconds (RFC 7519 §4.1.5). */
+  nbf?: number;
   /** Expiry timestamp in Unix seconds (exp - iat <= 300). */
   exp: number;
   /** Unique assertion ID for single-use replay protection. */
@@ -122,6 +124,21 @@ const SUB_PATTERN = /^[^\x00-\x1f\x7f\s]{1,255}$/;
 const JTI_PATTERN = /^[^\x00-\x1f\x7f\s]{8,255}$/;
 const SCOPE_TOKEN_PATTERN = /^[\x21\x23-\x5b\x5d-\x7e]{1,128}$/;
 
+/** Reject lone UTF-16 surrogates so strings hash unambiguously under UTF-8. */
+export function isWellFormedUnicode(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next < 0xdc00 || next > 0xdfff) return false;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function isValidWorkloadId(value: unknown): value is string {
   return typeof value === "string" && WORKLOAD_ID_PATTERN.test(value);
 }
@@ -131,8 +148,44 @@ export function isWorkloadGrantAlgorithm(value: unknown): value is WorkloadGrant
 }
 
 function isLoopbackHostname(hostname: string): boolean {
-  const lower = hostname.toLowerCase();
-  return lower === "localhost" || lower === "127.0.0.1" || lower === "[::1]" || lower === "::1";
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return lower === "localhost" || lower === "127.0.0.1" || lower === "::1" || lower === "0:0:0:0:0:0:0:1";
+}
+
+function isBlockedIpv4Octets(a: number, b: number): boolean {
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+/** Expand a normalized IPv6 address (with optional dotted-quad IPv4 suffix) to eight 16-bit groups. */
+function parseIpv6Groups(raw: string): number[] | null {
+  let addr = raw.toLowerCase();
+  const ipv4Suffix = addr.match(/:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Suffix) {
+    const octets = ipv4Suffix.slice(1).map(Number);
+    if (octets.some((n) => n < 0 || n > 255)) return null;
+    const hi = ((octets[0]! << 8) | octets[1]!).toString(16);
+    const lo = ((octets[2]! << 8) | octets[3]!).toString(16);
+    addr = `${addr.slice(0, ipv4Suffix.index!)}:${hi}:${lo}`;
+  }
+  const halves = addr.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":").filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":").filter(Boolean) : [];
+  const missing = 8 - (left.length + right.length);
+  if ((halves.length === 1 && missing !== 0) || (halves.length === 2 && missing < 1)) return null;
+  const hexGroups = [...left, ...Array.from({ length: missing }, () => "0"), ...right];
+  if (hexGroups.length !== 8) return null;
+  const groups: number[] = [];
+  for (const hex of hexGroups) {
+    if (!/^[0-9a-f]{1,4}$/.test(hex)) return null;
+    groups.push(parseInt(hex, 16));
+  }
+  return groups;
 }
 
 function isPrivateOrLocalHostname(hostname: string): boolean {
@@ -142,30 +195,47 @@ function isPrivateOrLocalHostname(hostname: string): boolean {
   }
   const ipv4 = raw.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (ipv4) {
-    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    return false;
+    return isBlockedIpv4Octets(Number(ipv4[1]), Number(ipv4[2]));
   }
   if (raw.includes(":")) {
-    if (raw === "::1" || raw === "::") return true;
-    if (/^(fc|fd|fe[89ab]|::ffff:127\.|::ffff:10\.|::ffff:192\.168\.|::ffff:169\.254\.)/i.test(raw)) return true;
+    const groups = parseIpv6Groups(raw);
+    if (!groups) return true; // Fail closed on unparseable IPv6 literal.
+    const allZeroPrefix = groups.slice(0, 6).every((g) => g === 0);
+    // :: (unspecified) and ::1 (loopback)
+    if (allZeroPrefix && groups[6] === 0 && (groups[7] === 0 || groups[7] === 1)) return true;
+    // IPv4-mapped IPv6 (::ffff:0:0/96) and IPv4-compatible (::/96)
+    const isIpv4Mapped = groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff;
+    const isIpv4Translated = groups[0] === 0x0064 && groups[1] === 0xff9b && groups.slice(2, 6).every((g) => g === 0);
+    if (isIpv4Mapped || isIpv4Translated || allZeroPrefix) {
+      const a = (groups[6]! >> 8) & 0xff;
+      const b = groups[6]! & 0xff;
+      if (isBlockedIpv4Octets(a, b)) return true;
+    }
+    // Unique local fc00::/7, link-local fe80::/10, multicast ff00::/8
+    if ((groups[0]! & 0xfe00) === 0xfc00) return true;
+    if ((groups[0]! & 0xffc0) === 0xfe80) return true;
+    if ((groups[0]! & 0xff00) === 0xff00) return true;
   }
   return false;
 }
 
 /**
  * Validate an issuer URL per RFC 8414: HTTPS (or loopback HTTP when explicitly
- * allowed for local development), no userinfo, no query, no fragment.
+ * allowed for local development), no userinfo, no query, no fragment, and no
+ * trailing slash so signed `iss` and discovery metadata match verbatim.
  */
 export function isValidWorkloadIssuerUrl(
   value: unknown,
   options: { allowLoopbackHttp?: boolean } = {},
 ): value is string {
-  if (typeof value !== "string" || value.length === 0 || value.length > 2048 || value.trim() !== value) {
+  if (
+    typeof value !== "string"
+    || value.length === 0
+    || value.length > 2048
+    || value.trim() !== value
+    || value.endsWith("/")
+    || !isWellFormedUnicode(value)
+  ) {
     return false;
   }
   let url: URL;
@@ -181,14 +251,28 @@ export function isValidWorkloadIssuerUrl(
 }
 
 /**
- * Validate a JWKS endpoint URL with SSRF protection against loopback,
- * link-local, and private RFC 1918 / RFC 4193 / CGNAT addresses.
+ * Preflight syntax and literal-address SSRF guard for a JWKS URL.
+ *
+ * Blocks non-HTTPS, loopback, link-local, RFC 1918, CGNAT, RFC 4193,
+ * IPv4-mapped IPv6, and `.local`/`.internal` hostnames. When
+ * `allowLoopbackHttp` is set, only explicit loopback hosts (`127.0.0.1`,
+ * `localhost`, `[::1]`) are exempted; private RFC 1918 and link-local hosts
+ * remain blocked for both HTTP and HTTPS.
+ *
+ * Fetchers must still validate resolved DNS addresses and disable/revalidate
+ * redirects at connection time.
  */
 export function isValidJwksUri(
   value: unknown,
   options: { allowLoopbackHttp?: boolean } = {},
 ): value is string {
-  if (typeof value !== "string" || value.length === 0 || value.length > 2048 || value.trim() !== value) {
+  if (
+    typeof value !== "string"
+    || value.length === 0
+    || value.length > 2048
+    || value.trim() !== value
+    || !isWellFormedUnicode(value)
+  ) {
     return false;
   }
   let url: URL;
@@ -202,7 +286,8 @@ export function isValidJwksUri(
     return Boolean(options.allowLoopbackHttp && isLoopbackHostname(url.hostname));
   }
   if (url.protocol !== "https:") return false;
-  if (!options.allowLoopbackHttp && isPrivateOrLocalHostname(url.hostname)) return false;
+  if (options.allowLoopbackHttp && isLoopbackHostname(url.hostname)) return true;
+  if (isPrivateOrLocalHostname(url.hostname)) return false;
   return true;
 }
 
@@ -238,6 +323,10 @@ export function validateWorkloadGrantHeader(value: unknown): asserts value is Wo
     throw new WorkloadGrantError("malformed_workload_grant", "JOSE header must be an object");
   }
   const header = value as Record<string, unknown>;
+  // RFC 7515 §4.1.11: reject any unrecognized critical header extensions.
+  if (Object.hasOwn(header, "crit") && header.crit !== undefined) {
+    throw new WorkloadGrantError("malformed_workload_grant", "unsupported critical JOSE header extension (crit)");
+  }
   if (header.typ !== WORKLOAD_GRANT_JWT_TYPE) {
     throw new WorkloadGrantError(
       "malformed_workload_grant",
@@ -266,13 +355,13 @@ export function validateWorkloadGrantClaims(
   if (!isValidWorkloadIssuerUrl(claims.iss, options)) {
     throw new WorkloadGrantError("invalid_issuer", "invalid or non-HTTPS iss claim");
   }
-  if (typeof claims.sub !== "string" || !SUB_PATTERN.test(claims.sub)) {
+  if (typeof claims.sub !== "string" || !SUB_PATTERN.test(claims.sub) || !isWellFormedUnicode(claims.sub)) {
     throw new WorkloadGrantError("malformed_workload_grant", "invalid sub claim");
   }
   if (typeof claims.aud !== "string" || !isValidWorkloadIssuerUrl(claims.aud, options)) {
     throw new WorkloadGrantError("invalid_audience", "invalid aud claim");
   }
-  if (typeof claims.jti !== "string" || !JTI_PATTERN.test(claims.jti)) {
+  if (typeof claims.jti !== "string" || !JTI_PATTERN.test(claims.jti) || !isWellFormedUnicode(claims.jti)) {
     throw new WorkloadGrantError("malformed_workload_grant", "invalid jti claim");
   }
   if (!Number.isSafeInteger(claims.iat) || !Number.isSafeInteger(claims.exp)) {
@@ -286,14 +375,25 @@ export function validateWorkloadGrantClaims(
       `assertion lifetime must be between 1 and ${WORKLOAD_GRANT_MAX_TTL_SECONDS} seconds`,
     );
   }
+  if (claims.nbf !== undefined) {
+    if (!Number.isSafeInteger(claims.nbf) || (claims.nbf as number) >= exp) {
+      throw new WorkloadGrantError("malformed_workload_grant", "invalid nbf claim");
+    }
+  }
   if (claims.scope !== undefined) {
-    if (typeof claims.scope !== "string" || claims.scope.length > 2048) {
+    if (typeof claims.scope !== "string" || claims.scope.length > 2048 || claims.scope.trim().length === 0) {
       throw new WorkloadGrantError("malformed_workload_grant", "invalid scope claim");
     }
     parseScopeList(claims.scope);
   }
   if (claims.nickname !== undefined) {
-    if (typeof claims.nickname !== "string" || claims.nickname.length === 0 || claims.nickname.length > 256 || /[\x00-\x1f\x7f]/.test(claims.nickname)) {
+    if (
+      typeof claims.nickname !== "string"
+      || claims.nickname.length === 0
+      || claims.nickname.length > 256
+      || /[\x00-\x1f\x7f]/.test(claims.nickname)
+      || !isWellFormedUnicode(claims.nickname)
+    ) {
       throw new WorkloadGrantError("malformed_workload_grant", "invalid nickname claim");
     }
   }
@@ -301,7 +401,14 @@ export function validateWorkloadGrantClaims(
     if (
       !Array.isArray(claims.roles)
       || claims.roles.length > 32
-      || !claims.roles.every((role) => typeof role === "string" && role.length > 0 && role.length <= 128 && !/[\x00-\x1f\x7f]/.test(role))
+      || !claims.roles.every(
+        (role) =>
+          typeof role === "string"
+          && role.length > 0
+          && role.length <= 128
+          && !/[\x00-\x1f\x7f]/.test(role)
+          && isWellFormedUnicode(role),
+      )
     ) {
       throw new WorkloadGrantError("malformed_workload_grant", "invalid roles claim");
     }
@@ -361,6 +468,9 @@ export function decodeWorkloadGrant(
 export function checkWorkloadGrantTime(claims: WorkloadGrantClaims, nowSeconds: number): void {
   if (claims.iat > nowSeconds + WORKLOAD_GRANT_CLOCK_SKEW_SECONDS) {
     throw new WorkloadGrantError("workload_grant_expired", "workload grant is future-dated");
+  }
+  if (claims.nbf !== undefined && nowSeconds + WORKLOAD_GRANT_CLOCK_SKEW_SECONDS < claims.nbf) {
+    throw new WorkloadGrantError("workload_grant_expired", "workload grant is not yet valid (nbf)");
   }
   if (!(nowSeconds < claims.exp)) {
     throw new WorkloadGrantError("workload_grant_expired", "workload grant has expired");
@@ -460,41 +570,49 @@ export async function verifyWorkloadGrantWithJwks(
 }
 
 /**
- * Deterministic, collision-free Scout actor ID for a verified external WAG
- * workload: `wag.<16 lowercase hex chars of SHA-256(issuer + "\0" + subject)>`.
+ * Deterministic Scout actor ID for a verified external WAG workload:
+ * `wag.<32 lowercase hex chars (128-bit SHA-256 prefix) of issuer + "\0" + subject>`.
+ *
+ * Rejects ill-formed Unicode so distinct subjects never collapse onto the same
+ * UTF-8 bytes. Authorization boundaries must still retain the exact `(issuer, subject)`
+ * tuple as authoritative.
  */
 export async function workloadGrantActorId(
   issuer: string,
   subject: string,
   subtle: SubtleCrypto | undefined = globalThis.crypto?.subtle,
 ): Promise<string> {
+  if (!isWellFormedUnicode(issuer) || !isWellFormedUnicode(subject)) {
+    throw new WorkloadGrantError("malformed_workload_grant", "issuer and subject must be well-formed Unicode");
+  }
   if (!subtle) {
     throw new WorkloadGrantError("workload_grant_signature", "WebCrypto is unavailable");
   }
   const digest = await subtle.digest("SHA-256", new TextEncoder().encode(`${issuer}\0${subject}`));
   const hex = Array.from(new Uint8Array(digest))
-    .slice(0, 8)
+    .slice(0, 16)
     .map((byte) => byte.toString(16).padStart(2, "0"))
     .join("");
   return `wag.${hex}`;
 }
 
 /**
- * Convert a verified `WorkloadGrantPrincipal` into an autonomous
- * `PrincipalAgent` for `can(principal, action, resource, null)`.
+ * Convert a verified `WorkloadGrantPrincipal` into a `PrincipalAgent` for
+ * `can(principal, action, resource, null)`.
  *
- * A WAG assertion proves a workload acting on its own behalf, never a human
- * initiator or `local_operator`, and is always capped by `owner`.
+ * Preserves `grant.autonomous` verbatim: a turn-only grant (`autonomous` absent
+ * or `false`) fails closed with `turn_required` unless the owner explicitly
+ * authorized standing autonomy.
  */
 export function workloadGrantPrincipalAgent(
   principal: WorkloadGrantPrincipal,
   owner: PrincipalPerson | null,
-  grant: Omit<AgentGrant, "autonomous"> | null,
+  grant: AgentGrant | null,
 ): PrincipalAgent {
   return {
     kind: "agent",
     id: principal.agentId,
     owner,
-    grant: grant ? { ...grant, autonomous: true } : null,
+    grant: grant ? { ...grant } : null,
   };
 }

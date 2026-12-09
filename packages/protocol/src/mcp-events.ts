@@ -12,15 +12,16 @@ type GatewayPrincipal<K extends "oauth" | "agent_token"> = {
 
 /**
  * Verified Workload Authorization Grant (RFC 7523 `oauth-wag+jwt`) boundary
- * identity. Carries the verified issuer and opaque subject; never carries
- * raw JWT assertions or signing material.
+ * identity. Carries only stable authorization identifiers (registration id,
+ * verified issuer, opaque subject, owner/node/actor); mutable display labels
+ * such as `nickname` are intentionally excluded so renames never alter policy
+ * matching, subscription identity, or quota accounting.
  */
 export type WorkloadGrantPrincipal = {
   kind: "workload_grant";
   id: string;
   issuer: string;
   subject: string;
-  nickname?: string;
   userId?: string;
   ownerKey: string;
   node: string;
