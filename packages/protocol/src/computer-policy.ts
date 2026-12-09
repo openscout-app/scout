@@ -6,15 +6,16 @@
  * previews evaluate the exact same rules.
  *
  * Default posture:
- * - Local agents: allow `start`, `observe`, and `agent_screen` (still gated by
+ * - Local agents: allow `agent_screen` (off-screen Agent Screen, still gated by
  *   Scout Computer's per-lease operator consent prompt); deny `live_desktop`
  *   unless explicitly allowed.
+ * - Exact-agent `allow` rules match only when caller identity is broker-verified
+ *   (`st1.*` claims); unverified local sessions evaluate against `*` and
+ *   `localDefaults` only.
  * - Remote, guest, mesh peer, scoped device, or forwarded callers: always deny.
  */
 
 export const COMPUTER_POLICY_CAPABILITIES = [
-  "start",
-  "observe",
   "agent_screen",
   "live_desktop",
 ] as const;
@@ -75,14 +76,15 @@ export type ComputerPolicyEvaluation = {
 };
 
 export const DEFAULT_COMPUTER_POLICY: ComputerPolicy = Object.freeze({
-  localDefaults: ["start", "observe", "agent_screen"],
+  localDefaults: ["agent_screen"],
   rules: [],
 });
 
 const CAPABILITY_ALIASES: Readonly<Record<string, ComputerPolicyCapability>> = {
-  start: "start",
-  observe: "observe",
-  read: "observe",
+  // Legacy names kept as silent aliases so saved policies and scripts keep working.
+  start: "agent_screen",
+  observe: "agent_screen",
+  read: "agent_screen",
   agent_screen: "agent_screen",
   "agent-screen": "agent_screen",
   agent: "agent_screen",
@@ -279,18 +281,20 @@ export function evaluateComputerPolicy(
     };
   }
 
-  // 1. Exact agent rules (deny wins over allow for the same agent + capability).
+  // 1. Exact agent rules (deny wins over allow; exact-agent allow requires broker-verified identity).
   const exactDeny = policy.rules.find(
     (rule) => rule.agent === agent && rule.effect === "deny" && rule.capabilities.includes(capability),
   );
   if (exactDeny) {
     return { effect: "deny", capability, agent, local: true, identityVerified, reason: "agent_rule_deny", matchedRule: exactDeny };
   }
-  const exactAllow = policy.rules.find(
-    (rule) => rule.agent === agent && rule.effect === "allow" && rule.capabilities.includes(capability),
-  );
-  if (exactAllow) {
-    return { effect: "allow", capability, agent, local: true, identityVerified, reason: "agent_rule_allow", matchedRule: exactAllow };
+  if (identityVerified) {
+    const exactAllow = policy.rules.find(
+      (rule) => rule.agent === agent && rule.effect === "allow" && rule.capabilities.includes(capability),
+    );
+    if (exactAllow) {
+      return { effect: "allow", capability, agent, local: true, identityVerified, reason: "agent_rule_allow", matchedRule: exactAllow };
+    }
   }
 
   // 2. Wildcard "*" rules (deny wins over allow).

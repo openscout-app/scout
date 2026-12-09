@@ -21,8 +21,8 @@ describe("scout computer policy CLI", () => {
 
     const client: ComputerPolicyHttpClient = {
       async getPolicy() { return policy; },
-      async evaluate({ agent, capability, local }) {
-        return { ...evaluateComputerPolicy(policy, { agent, local: local ?? true }, capability), dryRun: true };
+      async evaluate({ agent, capability, local, identityVerified }) {
+        return { ...evaluateComputerPolicy(policy, { agent, local: local ?? true, identityVerified: identityVerified ?? true }, capability), dryRun: true };
       },
       async patchPolicy(change) {
         policy = applyComputerPolicyChange(policy, change);
@@ -46,7 +46,7 @@ describe("scout computer policy CLI", () => {
 
     const show = makeContext("plain");
     await runComputerPolicyCommand(show.context, ["show"], client);
-    expect(show.lines.join("\n")).toContain("Local defaults: start, observe, agent_screen");
+    expect(show.lines.join("\n")).toContain("Local defaults: agent_screen");
 
     // Check live_desktop default deny
     const prevExit = process.exitCode;

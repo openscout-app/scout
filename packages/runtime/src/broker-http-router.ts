@@ -1138,12 +1138,13 @@ export function createBrokerHttpRouter(
         const agent = body.agent === undefined ? "scout" : normalizeComputerPolicyAgent(body.agent);
         const capability = parseComputerPolicyCapability(body.capability);
         const local = body.local === undefined ? true : Boolean(body.local);
+        const identityVerified = body.identityVerified === undefined ? true : Boolean(body.identityVerified);
         const current = store.computerPolicy();
         const effective = body.change === undefined
           ? current
           : applyComputerPolicyChange(current, parseComputerPolicyChange(body.change));
         json(response, 200, {
-          ...evaluateComputerPolicy(effective, { agent, local }, capability),
+          ...evaluateComputerPolicy(effective, { agent, local, identityVerified }, capability),
           dryRun: true,
         });
       } else if (method === "GET" && url.pathname === "/v1/hub/notifications/prefs") {

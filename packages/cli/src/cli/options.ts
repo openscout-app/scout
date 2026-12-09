@@ -15,6 +15,7 @@ import {
   parseScoutRuntimeSpec,
   parseScoutComposerRoute,
   parseScoutComposerRouteTarget,
+  resolveRuntimeProfileFromTo,
   SCOUT_RESERVED_RUNTIME_PROFILE_IDS,
 } from "@openscout/protocol";
 
@@ -1176,6 +1177,24 @@ export function parseAskCommandOptions(
   harness = mergeRuntimeDimension("harness", harness, runtimeLiteralHarness);
   model = mergeRuntimeDimension("model", model, runtimeLiteralModel);
   reasoningEffort = mergeRuntimeDimension("reasoning effort", reasoningEffort, runtimeLiteralEffort);
+  // Make `--to fable` / `--to @Fable` just work as a launch profile when no explicit --profile is set.
+  if (
+    !runtimeProfile
+    && targetLabel
+    && targets.length === 1
+    && !onHost
+    && !completion
+    && !relation
+    && !aliasProject
+    && !aliasHost
+  ) {
+    const profileFromTo = resolveRuntimeProfileFromTo(targetLabel);
+    if (profileFromTo) {
+      runtimeProfile = profileFromTo;
+      targetLabel = null;
+      targets.length = 0;
+    }
+  }
   if (onHost) {
     if (!rawProjectPath?.trim()) {
       throw new ScoutCliError(`--on ${onHost} needs --project <path on ${onHost}>: the folder the new session starts in, as it exists on ${onHost}`);

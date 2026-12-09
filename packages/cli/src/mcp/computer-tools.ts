@@ -72,7 +72,7 @@ export function registerComputerTools(
     "scua_status",
     {
       title: "Scout Computer · Status",
-      description: "Check whether the Scout runtime reaches a Scout Computer that serves leases on this host, the drive state and active lease, and the agent's macOS Accessibility and Screen Recording permissions. If agentConnected is false, run `scout computer start` to launch Scout Computer in the background. Needs no lease.",
+      description: "Check whether Scout Computer is reachable on this host, the drive state and active lease, and macOS Accessibility / Screen Recording permissions. Scout Computer starts automatically on demand on your first authorized call (or run `scout computer start` in the CLI). Needs no lease.",
       inputSchema: inputs({}),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
       _meta: SCOUT_VIEWPORT_TOOL_META,
@@ -85,37 +85,6 @@ export function registerComputerTools(
         structuredContent: { kind: "computer_status", status: payload },
         isError: !status.available,
       };
-    },
-  );
-
-  server.registerTool(
-    "scua_start",
-    {
-      title: "Scout Computer · Start",
-      description: "Start Scout Computer on demand through the local Scout runtime (subject to Scout Computer agent policy). Launches in the background without stealing focus and waits for the host agent to connect. Needs no lease.",
-      inputSchema: inputs({
-        wait: z.boolean().optional(),
-        timeoutSeconds: z.number().positive().max(30).optional(),
-        agent: z.string().min(1).max(128).optional(),
-      }),
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
-    },
-    async (args) => {
-      if (!client.start) {
-        return formatReceipt({
-          source: "scout-computer",
-          ok: false,
-          action: "start",
-          error: "This client does not support on-demand start (host_agent_unsupported).",
-          data: { code: "host_agent_unsupported", via: "runtime" },
-          at: Date.now(),
-        });
-      }
-      return formatReceipt(await client.start({
-        wait: args.wait,
-        timeoutMs: args.timeoutSeconds !== undefined ? Math.round(args.timeoutSeconds * 1_000) : undefined,
-        agent: args.agent,
-      }));
     },
   );
 

@@ -55,7 +55,9 @@ export const requestComputerRuntime: ComputerRuntimeRequest = async (method, pat
         status: 504,
         body: {
           error: "runtime_timeout",
+          retryable: true,
           detail: "The Scout runtime did not answer in time — Scout Computer may still be running. Retry shortly.",
+          next: "Retry the call shortly; do not relaunch Scout Computer.",
         },
       };
     }
@@ -67,7 +69,7 @@ export type ComputerRuntimeCapabilities = { leased: boolean; methods: ReadonlySe
 
 export type ComputerRuntimeCapabilitiesResult =
   | { ok: true; capabilities: ComputerRuntimeCapabilities }
-  | { ok: false; code: string; detail: string; runtimeReached: boolean };
+  | { ok: false; code: string; detail: string; runtimeReached: boolean; retryable?: boolean; next?: string };
 
 const DEFAULT_NO_HOST_DETAIL = "The Scout runtime did not report a reachable Scout Computer on this host.";
 
@@ -76,20 +78,22 @@ export async function readComputerRuntimeCapabilitiesDetailed(
 ): Promise<ComputerRuntimeCapabilitiesResult> {
   const answer = await request("GET", "/capabilities").catch(() => null);
   if (!answer) {
-    return { ok: false, code: "host_agent_unavailable", detail: DEFAULT_NO_HOST_DETAIL, runtimeReached: false };
+    return { ok: false, code: "host_agent_unavailable", detail: DEFAULT_NO_HOST_DETAIL, runtimeReached: false, retryable: true };
   }
   const body = answer.body && typeof answer.body === "object" && !Array.isArray(answer.body)
     ? answer.body as Record<string, unknown>
     : {};
+  const retryable = typeof body.retryable === "boolean" ? body.retryable : undefined;
+  const next = typeof body.next === "string" && body.next ? body.next : undefined;
   if (answer.status !== 200) {
     const code = typeof body.error === "string" && body.error ? body.error : `http_${answer.status}`;
     const detail = typeof body.detail === "string" && body.detail ? body.detail : DEFAULT_NO_HOST_DETAIL;
-    return { ok: false, code, detail, runtimeReached: false };
+    return { ok: false, code, detail, runtimeReached: false, ...(retryable !== undefined ? { retryable } : {}), ...(next ? { next } : {}) };
   }
   if (body.reachable !== true || !Array.isArray(body.methods)) {
     const code = typeof body.reason === "string" && body.reason ? body.reason : "host_agent_unavailable";
     const detail = typeof body.detail === "string" && body.detail ? body.detail : DEFAULT_NO_HOST_DETAIL;
-    return { ok: false, code, detail, runtimeReached: true };
+    return { ok: false, code, detail, runtimeReached: true, ...(retryable !== undefined ? { retryable } : {}), ...(next ? { next } : {}) };
   }
   return {
     ok: true,

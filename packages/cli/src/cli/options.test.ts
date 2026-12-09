@@ -115,7 +115,9 @@ describe("parseAskCommandOptions", () => {
 
   test("parses profiles, --to targets, refs, project/harness launches, runtime specs, labels, and prompt files", () => {
     const validCases: Array<[string[], string, Record<string, unknown>]> = [
-      [["--to", "Fable", "review", "this"], "/tmp/workspace", { targetLabel: "Fable", runtimeProfile: undefined, message: "review this" }],
+      [["--to", "Fable", "review", "this"], "/tmp/workspace", { targetLabel: undefined, runtimeProfile: "fable", message: "review this" }],
+      [["--to", "@Opus", "--project", "../talkie", "review"], "/tmp/workspace", { targetLabel: undefined, runtimeProfile: "opus", projectPath: "/tmp/talkie", message: "review" }],
+      [["--to", "fable.copy", "review", "this"], "/tmp/workspace", { targetLabel: "fable.copy", runtimeProfile: undefined, message: "review this" }],
       [["--to", "composer-review", "fix", "the", "tests"], "/tmp/workspace", { targetLabel: "composer-review", message: "fix the tests" }],
       [["--to", "session:codex:native-thread-123", "continue", "there"], "/tmp/workspace", { targetLabel: "session:codex:native-thread-123", message: "continue there" }],
       [["--profile", "Fable", "review", "this"], "/tmp/workspace", { runtimeProfile: "fable", projectPath: undefined, session: undefined, message: "review this" }],

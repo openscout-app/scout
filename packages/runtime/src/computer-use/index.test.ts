@@ -122,7 +122,7 @@ describe("scout computer without a lease", () => {
       for (const [name, run] of appCalls(h.client)) {
         const receipt = await run();
         expect(receipt.ok, name).toBe(false);
-        expect(receipt.data, name).toEqual({ code: "scoped_lease_required", via: "runtime" });
+        expect(receipt.data, name).toEqual({ code: "scoped_lease_required", via: "runtime", retryable: false });
         expect(receipt.error, name).toBe(
           "Scout Computer reads and acts on an app only under a scoped lease: begin one with drive begin, naming targets (app bundle ids, or agent-screen), and pass its leaseId. Nothing was run. (scoped_lease_required)",
         );
@@ -140,7 +140,7 @@ describe("scout computer without a lease", () => {
       for (const [name, run] of appCalls(h.client, lease)) {
         const receipt = await run();
         expect(receipt.ok, name).toBe(false);
-        expect(receipt.data, name).toEqual({ code: "host_agent_unsupported", via: "runtime" });
+        expect(receipt.data, name).toEqual({ code: "host_agent_unsupported", via: "runtime", retryable: false });
         expect(receipt.error, name).toBe("This host's Scout Computer does not serve leases, so it cannot be used from here. Nothing was run. (host_agent_unsupported)");
       }
       expect(await h.client.layerStatus(lease)).toMatchObject({ active: false, handoff: { code: "host_agent_unsupported" } });
@@ -256,7 +256,7 @@ describe("scout computer window order and targets", () => {
         await h.client.act({ kind: "ax_press", title: "Send", target }), await h.client.act({ kind: "ax_set", title: "To", value: "x", target }), await h.client.act({ kind: "ocr", target }),
       ]) {
         expect(receipt.ok).toBe(false);
-        expect(receipt.data).toEqual({ code: "invalid_params", via: "runtime" });
+        expect(receipt.data).toEqual({ code: "invalid_params", via: "runtime", retryable: false });
         expect(receipt.error).toBe(
           "app is not taken: an app is named by its bundle id, not its display name. Pass bundleId; scout computer windows with no target lists the bundle ids. Nothing was run. (invalid_params)",
         );

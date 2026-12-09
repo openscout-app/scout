@@ -16,21 +16,20 @@ const POLICY_HELP = `scout computer policy — inspect, test, propose, or update
 
 Usage:
   scout computer policy [show] [--json]
-  scout computer policy check --agent <id> --capability <cap> [--remote] [--json]
+  scout computer policy check --agent <id> --capability <cap> [--unverified] [--remote] [--json]
   scout computer policy allow --agent <id|*> --capability <cap[,cap...]> [--propose --rationale <text>] [--dry-run] [--json]
   scout computer policy deny  --agent <id|*> --capability <cap[,cap...]> [--propose --rationale <text>] [--dry-run] [--json]
   scout computer policy remove --agent <id|*> [--propose --rationale <text>] [--dry-run] [--json]
   scout computer policy reset [--propose --rationale <text>] [--dry-run] [--json]
 
 Capabilities:
-  start         Start or wake Scout Computer on demand
-  observe       Read-only observation (window order, screenshot, inspect, OCR)
-  agent_screen  Off-screen Virtual Agent Space (drive leases with screen=agent)
+  agent_screen  Off-screen Agent Screen (drive leases with screen=agent; includes on-demand start & status)
   live_desktop  Operator's live desktop (drive leases with screen=live)
 
 Default posture:
-  Local agents allow start, observe, and agent_screen (still gated by Scout Computer's
-  per-lease operator consent prompt) and deny live_desktop unless explicitly allowed.
+  Local agents allow agent_screen (still gated by Scout Computer's per-lease consent prompt)
+  and deny live_desktop unless explicitly allowed. Exact-agent allow rules require a
+  broker-verified session; unverified local terminals use "*" and localDefaults only.
   Remote, guest, mesh-peer, and forwarded callers are always denied.
 
 Agents can read and dry-run freely (\`show\`, \`check\`, \`--dry-run\`) and submit structured
@@ -39,7 +38,7 @@ local operator attribution.`;
 
 export type ComputerPolicyHttpClient = {
   getPolicy(): Promise<ComputerPolicy>;
-  evaluate(body: { agent: string; capability: ComputerPolicyCapability; local?: boolean }): Promise<ComputerPolicyEvaluation & { dryRun: true }>;
+  evaluate(body: { agent: string; capability: ComputerPolicyCapability; local?: boolean; identityVerified?: boolean }): Promise<ComputerPolicyEvaluation & { dryRun: true }>;
   patchPolicy(change: ComputerPolicyChange): Promise<ComputerPolicy>;
   proposeChange(body: { change: { kind: "computer-policy" } & ComputerPolicyChange; rationale: string; dryRun?: boolean }): Promise<HubProposal | { change: unknown; preview: unknown }>;
 };
@@ -118,7 +117,7 @@ function parsePolicyFlags(args: string[]) {
     const arg = args[i] ?? "";
     if (arg === "--help" || arg === "-h") { help = true; continue; }
     if (arg === "--json") continue;
-    if (arg === "--propose" || arg === "--dry-run" || arg === "--remote") {
+    if (arg === "--propose" || arg === "--dry-run" || arg === "--remote" || arg === "--unverified") {
       flags[arg.slice(2)] = true;
       continue;
     }
@@ -172,7 +171,12 @@ export async function runComputerPolicyCommand(
       catch (error) { throw new ScoutCliError(error instanceof Error ? error.message : String(error)); }
       const caps = parseCapabilitiesFlag(str("capability"));
       const capability = caps[0]!;
-      const result = await client.evaluate({ agent, capability, local: flags.remote !== true });
+      const result = await client.evaluate({
+        agent,
+        capability,
+        local: flags.remote !== true,
+        identityVerified: flags.unverified !== true,
+      });
       context.output.writeValue(result, () =>
         `${result.effect.toUpperCase()}  agent=${result.agent}  capability=${result.capability}  reason=${result.reason}`,
       );
