@@ -246,6 +246,8 @@ type DedupableJournalEntry =
   | BrokerJournalEntry & { kind: "agent.endpoint.delete" }
   | BrokerJournalEntry & { kind: "conversation.upsert" }
   | BrokerJournalEntry & { kind: "binding.upsert" }
+  | BrokerJournalEntry & { kind: "flight.record" }
+  | BrokerJournalEntry & { kind: "collaboration.record" }
   | BrokerJournalEntry & { kind: "invocation.dispatch_job.record" }
   | BrokerJournalEntry & { kind: "conversation.read_cursor.upsert" }
   | BrokerJournalEntry & { kind: "history.rotate" };
@@ -466,6 +468,12 @@ function dedupeKey(entry: BrokerJournalEntry): string | null {
       return `${entry.kind}:${entry.conversation.id}`;
     case "binding.upsert":
       return `${entry.kind}:${entry.binding.id}`;
+    case "flight.record":
+      // Preserve distinct state transitions and current-flight vs preserveCurrent
+      // streams while collapsing repeated same-state metadata updates.
+      return `${entry.kind}:${entry.flight.id}:${entry.flight.state}:${entry.preserveCurrent ? "p" : "c"}`;
+    case "collaboration.record":
+      return `${entry.kind}:${entry.record.id}`;
     case "invocation.dispatch_job.record":
       return `${entry.kind}:${entry.job.id}`;
     case "conversation.read_cursor.upsert":
@@ -929,7 +937,7 @@ export class FileBackedBrokerJournal {
         const previous = lastFlightById.get(entry.flight.id);
         const changesCurrent = !entry.preserveCurrent && scannedCurrentFlightIds.get(entry.flight.invocationId) !== entry.flight.id;
         if (!entry.preserveCurrent) scannedCurrentFlightIds.set(entry.flight.invocationId, entry.flight.id);
-        if (previous && !changesCurrent && sameValue(previous, entry.flight)) {
+        if (entry.preserveCurrent && previous && !changesCurrent && sameValue(previous, entry.flight)) {
           estimatedReclaimBytes += encodedLineBytes;
         }
         lastFlightById.set(entry.flight.id, entry.flight);
@@ -2040,20 +2048,23 @@ export class FileBackedBrokerJournal {
           if (retainedIndices && !retainedIndices.has(index) && !keepById) {
             return;
           }
-        } else if (entry.kind === "flight.record" && live?.dedupeFlights !== false) {
-          const previous = lastFlightById.get(entry.flight.id);
-          lastFlightById.set(entry.flight.id, entry.flight);
-          const changesCurrent = !entry.preserveCurrent && compactedCurrentFlightIds.get(entry.flight.invocationId) !== entry.flight.id;
-          if (!entry.preserveCurrent) compactedCurrentFlightIds.set(entry.flight.invocationId, entry.flight.id);
-          if (previous && !changesCurrent && sameValue(previous, entry.flight)) {
-            return;
-          }
         } else {
+          if (entry.kind === "flight.record") {
+            const previous = lastFlightById.get(entry.flight.id);
+            const changesCurrent = !entry.preserveCurrent && compactedCurrentFlightIds.get(entry.flight.invocationId) !== entry.flight.id;
+            if (entry.preserveCurrent && previous && !changesCurrent && sameValue(previous, entry.flight)) {
+              return;
+            }
+          }
           const key = dedupeKey(entry);
           const protectedReceipt = entry.kind === "history.rotate" && ((entry.publications?.length ?? 0) > 0 || (entry.evicted?.controlEventIds?.length ?? 0) > 0)
             && index > (live?.cleanupThroughIndex ?? -1);
           if (key && latestIndexByKey.get(key) !== index && !protectedReceipt) {
             return;
+          }
+          if (entry.kind === "flight.record") {
+            lastFlightById.set(entry.flight.id, entry.flight);
+            if (!entry.preserveCurrent) compactedCurrentFlightIds.set(entry.flight.invocationId, entry.flight.id);
           }
           // A latest-entry delete is KEPT as a tombstone. SQLite recovery
           // replays a checkpoint suffix onto an existing database — it cannot
@@ -2189,6 +2200,8 @@ export class FileBackedBrokerJournal {
         return !sameValue(snapshot.conversations[entry.conversation.id], entry.conversation);
       case "binding.upsert":
         return !sameValue(snapshot.bindings[entry.binding.id], entry.binding);
+      case "collaboration.record":
+        return !sameValue(snapshot.collaborationRecords[entry.record.id], entry.record);
       case "history.rotate":
         // A newly completed dependency component may become eligible within
         // the same week. Explicit verified id sets are separate relocations.
