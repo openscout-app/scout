@@ -7,10 +7,10 @@
  * requirement.
  */
 
-import { stat } from "node:fs/promises";
 import { spawnSandboxProcess } from "../spawn.js";
 import {
   SANDBOX_LABEL_KEYS,
+  validateSandboxProfileConfig,
   type SandboxCapabilities,
   type SandboxCopyReceipt,
   type SandboxCredentialMode,
@@ -24,10 +24,17 @@ import {
   type SandboxSpec,
 } from "@openscout/protocol";
 import { execSystemFile } from "../../system-probes/exec.js";
-import type { OciCommandRunner } from "./oci.js";
+import {
+  isEngineNotFoundError,
+  streamCopyOutProcess,
+  validateHarnessHomeHostDir,
+  type OciCommandRunner,
+} from "./oci.js";
 
 export type AppleContainerProviderOptions = {
   binary?: string;
+  /** Optional canonical root directory that `harnessHomeHostDir` must stay inside. */
+  allowedHarnessHomeRoot?: string;
   runCommand?: OciCommandRunner;
 };
 
@@ -54,10 +61,12 @@ function sanitizeName(value: string): string {
 export class AppleContainerSandboxProvider implements SandboxProvider {
   readonly id = "apple-container" as const;
   private readonly binary: string;
+  private readonly allowedHarnessHomeRoot?: string;
   private readonly run: OciCommandRunner;
 
   constructor(options: AppleContainerProviderOptions = {}) {
     this.binary = options.binary ?? "container";
+    this.allowedHarnessHomeRoot = options.allowedHarnessHomeRoot;
     this.run = options.runCommand ?? defaultRunCommand;
   }
 
@@ -101,8 +110,9 @@ export class AppleContainerSandboxProvider implements SandboxProvider {
       hostPathsVisible.push(spec.harnessHomeHostDir);
     }
 
-    // Until Apple `container` network loopback isolation is verified on target macOS
-    // builds, keep egress_allowlist enforcement declared unless network === "none".
+    // Until Apple `container` network loopback isolation and an egress/auth sidecar
+    // are provisioned, only `network === "none"` carries `trust: "enforced"` for
+    // network restriction, and `proxied` credentials remain declared/advisory.
     const networkEnforced = networkMode === "none";
     return {
       boundary: {
@@ -140,10 +150,16 @@ export class AppleContainerSandboxProvider implements SandboxProvider {
       credentials: {
         value: [credentialMode],
         exposures: [...(spec.exposures ?? [])],
-        enforcement: {
-          level: credentialMode === "proxied" ? "broker_native" : "sandbox_native",
-          trust: "enforced",
-        },
+        enforcement: credentialMode === "proxied"
+          ? {
+              level: "advisory",
+              trust: "declared",
+              reason: "Proxied credentials require a provisioned egress sidecar.",
+            }
+          : {
+              level: "sandbox_native",
+              trust: "enforced",
+            },
       },
       gui: "none",
       persistence: spec.config.profileVolume ? "profile_volume" : "ephemeral",
@@ -155,12 +171,35 @@ export class AppleContainerSandboxProvider implements SandboxProvider {
   }
 
   async create(spec: SandboxSpec): Promise<SandboxHandle> {
+    const validated = validateSandboxProfileConfig(spec.config);
+    if (!validated.ok) {
+      throw new Error(`Invalid Apple container sandbox profile '${spec.profile}': ${validated.error}`);
+    }
     const imageRef = spec.config.image?.trim();
     if (!imageRef) {
       throw new Error(`Sandbox profile '${spec.profile}' requires an OCI image ref.`);
     }
+    if (spec.config.network === "egress_allowlist") {
+      throw new Error(
+        `Sandbox profile '${spec.profile}' requests network 'egress_allowlist', which is not provisioned on apple-container.`,
+      );
+    }
+    if (spec.config.credentialMode === "proxied") {
+      throw new Error(
+        `Sandbox profile '${spec.profile}' requests credentialMode 'proxied', which is not provisioned on apple-container.`,
+      );
+    }
+
+    let canonicalHarnessHome: string | undefined;
+    if (spec.harnessHomeHostDir) {
+      canonicalHarnessHome = await validateHarnessHomeHostDir(
+        spec.harnessHomeHostDir,
+        this.allowedHarnessHomeRoot,
+      );
+    }
+
     const declared = await this.describe(spec);
-    const name = `scout-sbx-${sanitizeName(spec.leaseId)}`;
+    const name = `scout-sbx-${sanitizeName(spec.leaseId)}-g${spec.generation}`;
     const args: string[] = [
       "create",
       "--name",
@@ -180,10 +219,10 @@ export class AppleContainerSandboxProvider implements SandboxProvider {
     if (spec.config.memoryMb) args.push("--memory", `${spec.config.memoryMb}M`);
     if (spec.config.network === "none") args.push("--network", "none");
     if (spec.config.profileVolume) {
-      args.push("--volume", `${spec.config.profileVolume}:/scout-profile`);
+      args.push("--mount", `type=volume,source=${spec.config.profileVolume},target=/scout-profile`);
     }
-    if (spec.harnessHomeHostDir) {
-      args.push("--volume", `${spec.harnessHomeHostDir}:/scout-harness-home`);
+    if (canonicalHarnessHome) {
+      args.push("--volume", `${canonicalHarnessHome}:/scout-harness-home`);
     }
     args.push(imageRef, "sleep", "infinity");
 
@@ -201,7 +240,7 @@ export class AppleContainerSandboxProvider implements SandboxProvider {
       leaseId: spec.leaseId,
       provider: "apple-container",
       resourceId: name,
-      image: { ref: imageRef, digest: imageRef },
+      image: { ref: imageRef },
       declared,
     };
   }
@@ -210,10 +249,16 @@ export class AppleContainerSandboxProvider implements SandboxProvider {
     if (input.command.length === 0) {
       throw new Error("Apple container exec requires a non-empty command.");
     }
+    if (!handle.resourceId || handle.resourceId.startsWith("-")) {
+      throw new Error(`Invalid Apple container resourceId: ${handle.resourceId}`);
+    }
     const args = ["exec", "-i"];
     if (input.tty) args.push("-t");
     if (input.cwd) args.push("--workdir", input.cwd);
     for (const [key, value] of Object.entries(input.env ?? {})) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+        throw new Error(`Invalid environment variable name: ${key}`);
+      }
       args.push("--env", `${key}=${value}`);
     }
     args.push(handle.resourceId, ...input.command);
@@ -225,7 +270,7 @@ export class AppleContainerSandboxProvider implements SandboxProvider {
 
   async copyIn(handle: SandboxHandle, input: { tarPath: string; to: string }): Promise<void> {
     const proc = await this.exec(handle, {
-      command: ["sh", "-c", `mkdir -p "$1" && tar -xf - -C "$1"`, "--", input.to],
+      command: ["sh", "-c", 'mkdir -p -- "$1" && tar -xf - -C "$1"', "--", input.to],
       stdin: "pipe",
     });
     const tarBytes = await Bun.file(input.tarPath).bytes();
@@ -242,56 +287,47 @@ export class AppleContainerSandboxProvider implements SandboxProvider {
     input: { from: string; toHostPath: string; maxBytes: number },
   ): Promise<SandboxCopyReceipt> {
     const proc = await this.exec(handle, {
-      command: ["cat", input.from],
+      command: [
+        "sh",
+        "-c",
+        'test -f "$1" && test ! -L "$1" && exec cat -- "$1"',
+        "--",
+        input.from,
+      ],
       stdin: "ignore",
     });
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    let overflow = false;
-    proc.stdout?.on("data", (chunk) => {
-      const bytes = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-      total += bytes.byteLength;
-      if (total <= input.maxBytes) {
-        chunks.push(bytes);
-      } else {
-        overflow = true;
-      }
-    });
-    const code = await proc.exitCode;
-    if (code !== 0) {
-      return { ok: false, bytes: 0, path: input.toHostPath, error: `copyOut exited with code ${code}` };
-    }
-    if (overflow) {
-      return {
-        ok: false,
-        bytes: total,
-        path: input.toHostPath,
-        error: `Copied artifact exceeds maxBytes (${total} > ${input.maxBytes})`,
-      };
-    }
-    await Bun.write(input.toHostPath, Buffer.concat(chunks));
-    const fileStat = await stat(input.toHostPath);
-    return { ok: true, bytes: fileStat.size, path: input.toHostPath };
+    return streamCopyOutProcess(proc, input.toHostPath, input.maxBytes);
   }
 
   async stop(handle: SandboxHandle, _reason: string): Promise<void> {
-    await this.run(this.binary, ["stop", handle.resourceId]);
+    const res = await this.run(this.binary, ["stop", handle.resourceId]);
+    if (res.exitCode !== 0 && !isEngineNotFoundError(res.stderr)) {
+      throw new Error(`Failed to stop Apple container ${handle.resourceId}: ${res.stderr.trim()}`);
+    }
   }
 
   async destroy(handle: SandboxHandle, _opts: { keepVolumes: boolean }): Promise<void> {
-    await this.run(this.binary, ["rm", "-f", handle.resourceId]);
+    const res = await this.run(this.binary, ["rm", "-f", handle.resourceId]);
+    if (res.exitCode !== 0 && !isEngineNotFoundError(res.stderr)) {
+      throw new Error(`Failed to destroy Apple container ${handle.resourceId}: ${res.stderr.trim()}`);
+    }
   }
 
   async list(filter: { ownerNodeId: string }): Promise<SandboxResourceRecord[]> {
     const res = await this.run(this.binary, ["list", "--all", "--format", "json"]);
-    if (res.exitCode !== 0 || !res.stdout.trim()) return [];
+    if (res.exitCode !== 0) {
+      throw new Error(`Failed to list Apple containers: ${res.stderr.trim() || `exit ${res.exitCode}`}`);
+    }
+    if (!res.stdout.trim()) return [];
     let parsed: unknown;
     try {
       parsed = JSON.parse(res.stdout);
-    } catch {
-      return [];
+    } catch (error) {
+      throw new Error(`Malformed JSON from Apple container list: ${error instanceof Error ? error.message : String(error)}`);
     }
-    if (!Array.isArray(parsed)) return [];
+    if (!Array.isArray(parsed)) {
+      throw new Error("Unexpected non-array response from Apple container list.");
+    }
     const records: SandboxResourceRecord[] = [];
     for (const item of parsed) {
       if (!item || typeof item !== "object") continue;

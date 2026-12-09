@@ -42,7 +42,7 @@ describe("scout sandbox CLI", () => {
     expect(Array.isArray(getLastValue())).toBe(true);
   });
 
-  test("describe renders enforced OCI capability claims", async () => {
+  test("describe renders enforced and declared OCI capability claims honestly", async () => {
     const fakeOci = new OciSandboxProvider({
       hostPlatform: "darwin",
       hostArch: "arm64",
@@ -52,7 +52,13 @@ describe("scout sandbox CLI", () => {
       ownerNodeId: "node-test",
       providers: [fakeOci],
       profiles: {
-        "linux-clean": {
+        "linux-none": {
+          provider: "oci",
+          image: "ghcr.io/openscout/sandbox@sha256:abc",
+          network: "none",
+          credentialMode: "sandbox_signin",
+        },
+        "linux-egress": {
           provider: "oci",
           image: "ghcr.io/openscout/sandbox@sha256:abc",
           network: "egress_allowlist",
@@ -62,11 +68,17 @@ describe("scout sandbox CLI", () => {
       },
     });
     const { ctx, lines } = makeTestContext(false);
-    await runSandboxCommand(ctx, ["describe", "linux-clean"], manager);
+    await runSandboxCommand(ctx, ["describe", "linux-none"], manager);
     const out = lines.join("\n");
     expect(out).toContain("Boundary: container [container/enforced]");
-    expect(out).toContain("Network: egress_allowlist [enforced] (hostLoopback=false");
-    expect(out).toContain("Credentials: proxied [enforced]");
+    expect(out).toContain("Network: none [enforced] (hostLoopback=false");
+    expect(out).toContain("Credentials: sandbox_signin [enforced]");
+
+    const second = makeTestContext(false);
+    await runSandboxCommand(second.ctx, ["describe", "linux-egress"], manager);
+    const out2 = second.lines.join("\n");
+    expect(out2).toContain("Network: egress_allowlist [declared]");
+    expect(out2).toContain("Credentials: proxied [declared]");
   });
 
   test("reclaim --dry-run succeeds cleanly with zero orphans", async () => {

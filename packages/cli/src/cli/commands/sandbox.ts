@@ -5,6 +5,7 @@ import { parseArgs } from "node:util";
 import {
   defaultSandboxLeaseDbPath,
   loadSandboxProfiles,
+  resolveStableLocalNodeId,
   SandboxLeaseStore,
   SandboxManager,
   type SandboxReclaimReport,
@@ -24,8 +25,17 @@ const SANDBOX_USAGE = [
   "Configure profiles in ~/.openscout/config.json (under sandbox.profiles) or ./bindings.local.json (under sandboxProfiles).",
 ].join("\n");
 
+function resolveSupportDir(ctx: ScoutCommandContext): string | undefined {
+  return ctx.env.OPENSCOUT_SUPPORT_DIRECTORY?.trim() || undefined;
+}
+
 function resolveOwnerNodeId(ctx: ScoutCommandContext): string {
-  return ctx.env.OPENSCOUT_NODE_ID?.trim() || hostname();
+  return resolveStableLocalNodeId({
+    configuredNodeId: ctx.env.OPENSCOUT_NODE_ID?.trim() || undefined,
+    nodeName: ctx.env.OPENSCOUT_NODE_NAME?.trim() || hostname(),
+    meshId: ctx.env.OPENSCOUT_MESH_ID?.trim() || "openscout",
+    supportDirectory: resolveSupportDir(ctx),
+  });
 }
 
 function buildManager(
@@ -37,8 +47,9 @@ function buildManager(
   const profiles = loadSandboxProfiles({
     bindingsPath: existsSync(bindingsPath) ? bindingsPath : undefined,
   });
-  const dbPath = ctx.env.OPENSCOUT_SANDBOX_DB_PATH?.trim() || defaultSandboxLeaseDbPath();
-  const store = options.openStore ? new SandboxLeaseStore(dbPath) : undefined;
+  const dbPath = ctx.env.OPENSCOUT_SANDBOX_DB_PATH?.trim() || defaultSandboxLeaseDbPath(resolveSupportDir(ctx));
+  // Never auto-create an empty lease DB on reclaim; missing DB must refuse destructive reclamation.
+  const store = options.openStore && existsSync(dbPath) ? new SandboxLeaseStore(dbPath) : undefined;
   const manager = new SandboxManager({
     ownerNodeId: resolveOwnerNodeId(ctx),
     store,
@@ -125,7 +136,7 @@ export async function runSandboxCommand(
       ctx.output.writeText("Usage: scout sandbox ls [--all] [--json]");
       return;
     }
-    const dbPath = ctx.env.OPENSCOUT_SANDBOX_DB_PATH?.trim() || defaultSandboxLeaseDbPath();
+    const dbPath = ctx.env.OPENSCOUT_SANDBOX_DB_PATH?.trim() || defaultSandboxLeaseDbPath(resolveSupportDir(ctx));
     if (!existsSync(dbPath)) {
       ctx.output.writeValue([] as SandboxLease[], renderLeases);
       return;

@@ -156,6 +156,13 @@ const invocationExecutionPreferenceSchema = (runtimeCatalog?: ScoutOwnedRuntimeC
   // turn should run, so this is capped independently of timeoutMs.
   turnBudgetMs: z.number().int().positive().max(6 * 60 * 60_000).optional(),
 }).passthrough().superRefine((execution, ctx) => {
+  if ("sandbox" in execution && execution.sandbox !== undefined) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["sandbox"],
+      message: "Sandbox execution is not yet enabled on this runtime; local host fallback refused.",
+    });
+  }
   for (const message of validateInvocationExecutionPreference(execution)) {
     ctx.addIssue({ code: "custom", message });
   }

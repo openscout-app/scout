@@ -32,8 +32,17 @@ export const SANDBOX_DEFAULTS = Object.freeze({
   idleTtlMs: 30 * 60_000,
   maxLifetimeMs: 6 * 60 * 60_000,
   maxBundleBytes: 64 * 1024 * 1024,
+  maxBundleUnpackedBytes: 256 * 1024 * 1024,
   maxBundleObjects: 50_000,
   maxHarnessHomeFileBytes: 16 * 1024 * 1024,
+});
+
+export const SANDBOX_BOUNDARY_RANK: Readonly<Record<SandboxBoundary, number>> = Object.freeze({
+  none: 0,
+  process: 1,
+  container: 2,
+  vm: 3,
+  remote_vm: 3,
 });
 
 export type SandboxClaim<T> = {
@@ -153,9 +162,10 @@ export type SandboxHandle = {
   leaseId: string;
   provider: SandboxProviderId;
   resourceId: string;
+  context?: string;
   networkId?: string;
   sidecarResourceId?: string;
-  image?: { ref: string; digest: string };
+  image?: { ref: string; digest?: string };
   declared: SandboxCapabilities;
 };
 
@@ -209,7 +219,7 @@ export type SandboxResourceRecord = {
 
 export interface SandboxProvider {
   readonly id: SandboxProviderId;
-  health(): Promise<SandboxProviderHealth>;
+  health(context?: string): Promise<SandboxProviderHealth>;
   describe(spec: SandboxSpec): Promise<SandboxCapabilities>;
   create(spec: SandboxSpec): Promise<SandboxHandle>;
   exec(handle: SandboxHandle, input: SandboxExecInput): Promise<SandboxProcess>;
@@ -218,7 +228,7 @@ export interface SandboxProvider {
   publishPort?(handle: SandboxHandle, port: number): Promise<{ hostUrl: string }>;
   stop(handle: SandboxHandle, reason: string): Promise<void>;
   destroy(handle: SandboxHandle, opts: { keepVolumes: boolean }): Promise<void>;
-  list(filter: { ownerNodeId: string }): Promise<SandboxResourceRecord[]>;
+  list(filter: { ownerNodeId: string; context?: string }): Promise<SandboxResourceRecord[]>;
 }
 
 export type SandboxLeaseState =
@@ -227,6 +237,7 @@ export type SandboxLeaseState =
   | "ready"
   | "running"
   | "capturing"
+  | "reclaiming"
   | "released"
   | "failed"
   | "lost"
@@ -237,6 +248,7 @@ export type SandboxLease = {
   provider: SandboxProviderId;
   profile: string;
   ownerNodeId: ScoutId;
+  context?: string;
   resourceId?: string;
   networkId?: string;
   sidecarResourceId?: string;
@@ -245,13 +257,14 @@ export type SandboxLease = {
   sessionId?: ScoutId;
   state: SandboxLeaseState;
   generation: number;
+  revision?: number;
   createdAt: number;
   lastHeartbeatAt: number;
   idleTtlMs: number;
   maxLifetimeMs: number;
   expiresAt: number;
   declared: SandboxCapabilities;
-  image?: { ref: string; digest: string };
+  image?: { ref: string; digest?: string };
   workspace: {
     mode: "copy_in";
     baseCommit: string;
@@ -296,9 +309,10 @@ export function matchSandboxRequirements(
   if (!require) return { ok: true, unmet: [] };
   const unmet: string[] = [];
 
-  if (require.boundary && require.boundary.length > 0) {
+  if (require.boundary !== undefined) {
     if (
-      capabilities.boundary.enforcement.trust !== "enforced"
+      require.boundary.length === 0
+      || capabilities.boundary.enforcement.trust !== "enforced"
       || !require.boundary.includes(capabilities.boundary.value)
     ) {
       unmet.push("boundary");
@@ -354,11 +368,12 @@ export function matchSandboxRequirements(
     }
   }
 
-  if (require.credentials && require.credentials.length > 0) {
+  if (require.credentials !== undefined) {
     const allowed = new Set(require.credentials);
     const modes = capabilities.credentials.value;
     if (
-      capabilities.credentials.enforcement.trust !== "enforced"
+      require.credentials.length === 0
+      || capabilities.credentials.enforcement.trust !== "enforced"
       || modes.length === 0
       || !modes.every((mode) => allowed.has(mode))
     ) {
@@ -410,6 +425,113 @@ export function flagSensitiveSandboxPaths(paths: readonly string[]): string[] {
 
 export function validateSandboxProfileName(name: string): boolean {
   return /^[a-z0-9][a-z0-9._-]{0,63}$/.test(name);
+}
+
+const VALID_SANDBOX_NETWORKS = new Set<SandboxNetwork>(["open", "egress_allowlist", "none"]);
+const VALID_SANDBOX_CREDENTIAL_MODES = new Set<SandboxCredentialMode>([
+  "host_ambient",
+  "proxied",
+  "sandbox_signin",
+  "injected_bearer",
+  "none",
+]);
+
+/**
+ * Validate a sandbox profile configuration before persisting or passing any
+ * fields across a container/VM engine boundary. Rejects leading-dash values,
+ * mount-spec delimiters, control characters, and malformed numeric limits.
+ */
+export function validateSandboxProfileConfig(raw: unknown): { ok: true; config: SandboxProfileConfig } | { ok: false; error: string } {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, error: "Sandbox profile config must be an object." };
+  }
+  const obj = raw as Record<string, unknown>;
+  if (!isSandboxProviderId(obj.provider)) {
+    return { ok: false, error: `Invalid sandbox provider: ${String(obj.provider)}` };
+  }
+
+  if (obj.context !== undefined) {
+    if (typeof obj.context !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(obj.context)) {
+      return { ok: false, error: `Invalid sandbox engine context: ${String(obj.context)}` };
+    }
+  }
+
+  if (obj.image !== undefined) {
+    if (
+      typeof obj.image !== "string"
+      || obj.image.length === 0
+      || obj.image.length > 256
+      || obj.image.startsWith("-")
+      || /[\s\0\r\n,]/.test(obj.image)
+      || !/^[a-zA-Z0-9][a-zA-Z0-9._/@:+-]*$/.test(obj.image)
+    ) {
+      return { ok: false, error: `Invalid sandbox image ref: ${String(obj.image)}` };
+    }
+  }
+
+  if (obj.cpus !== undefined) {
+    if (typeof obj.cpus !== "number" || !Number.isFinite(obj.cpus) || obj.cpus <= 0 || obj.cpus > 256) {
+      return { ok: false, error: `Invalid sandbox cpus limit: ${String(obj.cpus)}` };
+    }
+  }
+
+  if (obj.memoryMb !== undefined) {
+    if (
+      typeof obj.memoryMb !== "number"
+      || !Number.isInteger(obj.memoryMb)
+      || obj.memoryMb < 64
+      || obj.memoryMb > 1_048_576
+    ) {
+      return { ok: false, error: `Invalid sandbox memoryMb limit: ${String(obj.memoryMb)}` };
+    }
+  }
+
+  if (obj.network !== undefined) {
+    if (typeof obj.network !== "string" || !VALID_SANDBOX_NETWORKS.has(obj.network as SandboxNetwork)) {
+      return { ok: false, error: `Invalid sandbox network mode: ${String(obj.network)}` };
+    }
+  }
+
+  if (obj.egress !== undefined) {
+    if (!Array.isArray(obj.egress) || !obj.egress.every((entry) => typeof entry === "string" && entry.trim().length > 0 && !/[\s\0]/.test(entry))) {
+      return { ok: false, error: "Invalid sandbox egress allowlist." };
+    }
+  }
+
+  if (obj.credentialMode !== undefined) {
+    if (typeof obj.credentialMode !== "string" || !VALID_SANDBOX_CREDENTIAL_MODES.has(obj.credentialMode as SandboxCredentialMode)) {
+      return { ok: false, error: `Invalid sandbox credentialMode: ${String(obj.credentialMode)}` };
+    }
+  }
+
+  if (obj.profileVolume !== undefined) {
+    if (
+      typeof obj.profileVolume !== "string"
+      || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(obj.profileVolume)
+    ) {
+      return { ok: false, error: `Invalid sandbox profileVolume name (must be a named volume token): ${String(obj.profileVolume)}` };
+    }
+  }
+
+  if (obj.workspaceInclude !== undefined) {
+    if (!Array.isArray(obj.workspaceInclude) || !obj.workspaceInclude.every((entry) => typeof entry === "string" && entry.trim().length > 0 && !entry.includes("\0"))) {
+      return { ok: false, error: "Invalid sandbox workspaceInclude list." };
+    }
+  }
+
+  if (obj.allowOutboundAsks !== undefined && typeof obj.allowOutboundAsks !== "boolean") {
+    return { ok: false, error: "allowOutboundAsks must be a boolean." };
+  }
+
+  if (obj.idleTtlMs !== undefined && (typeof obj.idleTtlMs !== "number" || !Number.isFinite(obj.idleTtlMs) || obj.idleTtlMs <= 0)) {
+    return { ok: false, error: "idleTtlMs must be a positive number." };
+  }
+
+  if (obj.maxLifetimeMs !== undefined && (typeof obj.maxLifetimeMs !== "number" || !Number.isFinite(obj.maxLifetimeMs) || obj.maxLifetimeMs <= 0)) {
+    return { ok: false, error: "maxLifetimeMs must be a positive number." };
+  }
+
+  return { ok: true, config: obj as unknown as SandboxProfileConfig };
 }
 
 /**

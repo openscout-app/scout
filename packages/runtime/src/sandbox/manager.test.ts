@@ -1,12 +1,23 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
-import { SANDBOX_LABEL_KEYS } from "@openscout/protocol";
-import { createDefaultSandboxLease, SandboxManager, SandboxPolicyError } from "./manager.js";
+import { SANDBOX_LABEL_KEYS, validateSandboxProfileConfig } from "@openscout/protocol";
+import { brokerInvocationRequestSchemaFor } from "../broker-command-boundary-schemas.js";
+import {
+  createDefaultSandboxLease,
+  loadSandboxProfiles,
+  SandboxManager,
+  SandboxPolicyError,
+} from "./manager.js";
+import { AppleContainerSandboxProvider } from "./providers/apple-container.js";
 import { HostSandboxProvider } from "./providers/host.js";
 import { OciSandboxProvider, type OciCommandRunner } from "./providers/oci.js";
 import { SandboxLeaseStore } from "./store.js";
 
 function makeFakeOci(options: {
   running: boolean;
+  listFails?: boolean;
   containers?: Array<{ id: string; state: string; leaseId: string; nodeId: string; gen?: number }>;
   onCommand?: (args: readonly string[]) => void;
 }): OciSandboxProvider {
@@ -19,6 +30,10 @@ function makeFakeOci(options: {
       return { stdout: "27.4.0|orbstack\n", stderr: "", exitCode: 0 };
     }
     if (args.includes("ps")) {
+      if (options.listFails) {
+        return { stdout: "", stderr: "daemon error", exitCode: 1 };
+      }
+      expect(args.includes("--no-trunc")).toBe(true);
       const lines = (options.containers ?? []).map(
         (c) =>
           `${c.id}\t${c.state}\t${SANDBOX_LABEL_KEYS.lease}=${c.leaseId},${SANDBOX_LABEL_KEYS.node}=${c.nodeId},${SANDBOX_LABEL_KEYS.generation}=${c.gen ?? 1},${SANDBOX_LABEL_KEYS.profile}=linux-clean`,
@@ -56,8 +71,8 @@ describe("SandboxManager", () => {
         "linux-clean": {
           provider: "oci",
           image: "ghcr.io/openscout/sandbox@sha256:abc",
-          network: "egress_allowlist",
-          egress: ["api.anthropic.com"],
+          network: "none",
+          credentialMode: "sandbox_signin",
         },
       },
     });
@@ -66,17 +81,26 @@ describe("SandboxManager", () => {
     ).rejects.toMatchObject({ code: "sandbox_unavailable" });
   });
 
-  test("refuses unmet requirements and enforces tighten-only opt-out", async () => {
+  test("refuses unmet requirements, contradictory overrides, and named-host downgrades", async () => {
     const manager = new SandboxManager({
       ownerNodeId: "node-1",
       providers: [new HostSandboxProvider(), makeFakeOci({ running: true })],
       profiles: {
+        "host-named": {
+          provider: "host",
+        },
         "linux-open": {
           provider: "oci",
           image: "ghcr.io/openscout/sandbox@sha256:abc",
           network: "open",
         },
         "linux-clean": {
+          provider: "oci",
+          image: "ghcr.io/openscout/sandbox@sha256:abc",
+          network: "none",
+          credentialMode: "sandbox_signin",
+        },
+        "linux-egress-unprovisioned": {
           provider: "oci",
           image: "ghcr.io/openscout/sandbox@sha256:abc",
           network: "egress_allowlist",
@@ -90,12 +114,25 @@ describe("SandboxManager", () => {
       manager.resolveAndValidate({
         askSandbox: {
           profile: "linux-open",
-          require: { network: "egress_allowlist", hostLoopbackReachable: false },
+          require: { network: "none", hostLoopbackReachable: false },
         },
       }),
     ).rejects.toMatchObject({
       code: "sandbox_requirement_unmet",
       unmetFields: ["network", "hostLoopbackReachable"],
+    });
+
+    // Unprovisioned egress_allowlist and proxied credentials are declared-only, so hard requirements fail closed.
+    await expect(
+      manager.resolveAndValidate({
+        askSandbox: {
+          profile: "linux-egress-unprovisioned",
+          require: { network: "egress_allowlist", credentials: ["proxied"] },
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "sandbox_requirement_unmet",
+      unmetFields: ["network", "credentials"],
     });
 
     // Unverified opt-out refused when agent requires sandbox.
@@ -105,7 +142,48 @@ describe("SandboxManager", () => {
         askSandbox: { profile: "none" },
         verifiedOperator: false,
       }),
-    ).rejects.toThrow(SandboxPolicyError);
+    ).rejects.toMatchObject({ code: "sandbox_opt_out_refused" });
+
+    // Unverified downgrade to a named `host` profile is also refused.
+    await expect(
+      manager.resolveAndValidate({
+        agentSandbox: { profile: "linux-clean" },
+        askSandbox: { profile: "host-named" },
+        verifiedOperator: false,
+      }),
+    ).rejects.toMatchObject({ code: "sandbox_opt_out_refused" });
+
+    // Contradictory ask requirements cannot empty-intersect away the agent's boundary policy.
+    await expect(
+      manager.resolveAndValidate({
+        agentSandbox: { profile: "linux-clean", require: { boundary: ["vm"] } },
+        askSandbox: { require: { boundary: ["container"] } },
+      }),
+    ).rejects.toMatchObject({
+      code: "sandbox_requirement_unmet",
+      unmetFields: ["boundary"],
+    });
+
+    // Ask scalar requirement cannot weaken agent's scalar network requirement.
+    await expect(
+      manager.resolveAndValidate({
+        agentSandbox: { profile: "linux-open", require: { network: "none" } },
+        askSandbox: { require: { network: "open" } },
+      }),
+    ).rejects.toMatchObject({
+      code: "sandbox_requirement_unmet",
+      unmetFields: ["network"],
+    });
+
+    // Requirement with no profile is evaluated against host and fails closed.
+    await expect(
+      manager.resolveAndValidate({
+        askSandbox: { require: { boundary: ["container", "vm"] } },
+      }),
+    ).rejects.toMatchObject({
+      code: "sandbox_requirement_unmet",
+      unmetFields: ["boundary"],
+    });
 
     // Verified operator may opt out explicitly.
     const allowed = await manager.resolveAndValidate({
@@ -115,22 +193,121 @@ describe("SandboxManager", () => {
     });
     expect(allowed).toEqual({ mode: "host" });
 
-    // Clean profile satisfies strict requirements.
+    // Clean profile satisfies strict enforced requirements.
     const valid = await manager.resolveAndValidate({
       askSandbox: {
         profile: "linux-clean",
         require: {
           boundary: ["container", "vm"],
-          network: "egress_allowlist",
+          network: "none",
           hostLoopbackReachable: false,
-          credentials: ["proxied", "sandbox_signin"],
+          credentials: ["sandbox_signin"],
         },
       },
     });
     expect(valid.mode).toBe("sandboxed");
   });
 
-  test("reclaim destroys clean expired containers, preserves dirty ones, and marks missing leases lost", async () => {
+  test("reclaim fails closed on unknown cleanliness, missing DB, and failed inventory", async () => {
+    const store = new SandboxLeaseStore(":memory:");
+    const commands: string[] = [];
+    const oci = makeFakeOci({
+      running: true,
+      containers: [{ id: "ctr-unknown", state: "running", leaseId: "lease-unknown", nodeId: "node-1" }],
+      onCommand: (args) => commands.push(args.join(" ")),
+    });
+
+    try {
+      const declared = await oci.describe({
+        leaseId: "preview",
+        ownerNodeId: "node-1",
+        generation: 1,
+        profile: "linux-clean",
+        config: { provider: "oci", network: "none" },
+      });
+
+      const lease = createDefaultSandboxLease({
+        leaseId: "lease-unknown",
+        provider: "oci",
+        profile: "linux-clean",
+        ownerNodeId: "node-1",
+        declared,
+        baseCommit: "abc",
+        branch: "scout/reviewer",
+        config: { provider: "oci", idleTtlMs: 1_000, maxLifetimeMs: 2_000 },
+        now: 1_000,
+      });
+      lease.state = "running";
+      lease.resourceId = "ctr-unknown";
+      store.create(lease);
+
+      // Default inspectDirty returns "unknown" -> must preserve, never destroy!
+      const defaultManager = new SandboxManager({
+        ownerNodeId: "node-1",
+        store,
+        providers: [oci],
+        now: () => 5_500,
+      });
+      const res = await defaultManager.reclaim({ dryRun: false });
+      expect(res.candidates.map((c) => c.action)).toEqual(["preserve_unknown"]);
+      expect(store.get("lease-unknown")?.state).toBe("orphaned_with_changes");
+      expect(commands.some((cmd) => cmd.includes("rm "))).toBe(false);
+
+      // Missing lease store refuses all destructive reclamation.
+      const storelessManager = new SandboxManager({
+        ownerNodeId: "node-1",
+        providers: [oci],
+        now: () => 5_500,
+        inspectDirty: async () => "clean",
+      });
+      const storelessRes = await storelessManager.reclaim({ dryRun: false });
+      expect(storelessRes.applied).toBe(0);
+      expect(storelessRes.candidates.map((c) => c.action)).toEqual(["preserve_unknown"]);
+      expect(commands.some((cmd) => cmd.includes("rm "))).toBe(false);
+    } finally {
+      store.close();
+    }
+
+    // Stopped provider or failing list() must NEVER mark active leases `lost`.
+    const store2 = new SandboxLeaseStore(":memory:");
+    try {
+      const stoppedOci = makeFakeOci({ running: false });
+      const failingOci = makeFakeOci({ running: true, listFails: true });
+      const declared = await stoppedOci.describe({
+        leaseId: "p",
+        ownerNodeId: "node-1",
+        generation: 1,
+        profile: "linux-clean",
+        config: { provider: "oci", network: "none" },
+      });
+      const liveLease = createDefaultSandboxLease({
+        leaseId: "lease-live",
+        provider: "oci",
+        profile: "linux-clean",
+        ownerNodeId: "node-1",
+        declared,
+        baseCommit: "abc",
+        branch: "scout/reviewer",
+        config: { provider: "oci", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
+        now: 1_000,
+      });
+      liveLease.state = "running";
+      liveLease.resourceId = "ctr-live";
+      store2.create(liveLease);
+
+      const mStopped = new SandboxManager({ ownerNodeId: "node-1", store: store2, providers: [stoppedOci], now: () => 2_000 });
+      expect((await mStopped.reclaim({ dryRun: false })).candidates).toEqual([]);
+      expect(store2.get("lease-live")?.state).toBe("running");
+
+      const mFailedList = new SandboxManager({ ownerNodeId: "node-1", store: store2, providers: [failingOci], now: () => 2_000 });
+      expect((await mFailedList.reclaim({ dryRun: false })).candidates).toEqual([]);
+      expect(store2.get("lease-live")?.state).toBe("running");
+    } finally {
+      store2.close();
+    }
+  });
+
+  test("reclaim fences DB before provider ops, destroys verified clean, preserves dirty, marks missing lost", async () => {
     const store = new SandboxLeaseStore(":memory:");
     const commands: string[] = [];
     const oci = makeFakeOci({
@@ -148,10 +325,10 @@ describe("SandboxManager", () => {
         ownerNodeId: "node-1",
         generation: 1,
         profile: "linux-clean",
-        config: { provider: "oci", network: "egress_allowlist" },
+        config: { provider: "oci", network: "none" },
       });
 
-      const mk = (leaseId: string, resourceId: string, createdAt: number) => {
+      const mk = (leaseId: string, resourceId: string, createdAt: number, networkId?: string) => {
         const lease = createDefaultSandboxLease({
           leaseId,
           provider: "oci",
@@ -165,19 +342,27 @@ describe("SandboxManager", () => {
         });
         lease.state = "running";
         lease.resourceId = resourceId;
+        if (networkId) lease.networkId = networkId;
         store.create(lease);
       };
 
-      mk("lease-clean", "ctr-clean", 1_000);
+      mk("lease-clean", "ctr-clean", 1_000, "net-clean-1");
       mk("lease-dirty", "ctr-dirty", 1_000);
       mk("lease-missing", "ctr-gone", 5_000);
 
+      let stateDuringInspect: string | undefined;
       const manager = new SandboxManager({
         ownerNodeId: "node-1",
         store,
         providers: [oci],
         now: () => 5_500,
-        inspectDirty: async (_provider, resource) => resource.resourceId === "ctr-dirty",
+        inspectDirty: async (_provider, resource) => {
+          if (resource.resourceId === "ctr-clean") {
+            stateDuringInspect = store.get("lease-clean")?.state;
+            return "clean";
+          }
+          return "dirty";
+        },
       });
 
       // Dry run previews all three actions without mutating DB or destroying containers.
@@ -190,16 +375,105 @@ describe("SandboxManager", () => {
       ]);
       expect(store.get("lease-clean")?.state).toBe("running");
 
-      // Actual reclaim destroys clean, preserves dirty, marks missing lost.
+      // Actual reclaim fences DB (`reclaiming`) BEFORE inspecting/destroying, cleans up networkId too.
       const applied = await manager.reclaim({ dryRun: false });
+      expect(stateDuringInspect).toBe("reclaiming");
       expect(applied.applied).toBe(3);
       expect(store.get("lease-clean")?.state).toBe("released");
       expect(store.get("lease-dirty")?.state).toBe("orphaned_with_changes");
       expect(store.get("lease-missing")?.state).toBe("lost");
       expect(commands.some((cmd) => cmd.includes("rm -f -v ctr-clean"))).toBe(true);
+      expect(commands.some((cmd) => cmd.includes("network rm net-clean-1"))).toBe(true);
       expect(commands.some((cmd) => cmd.includes("rm") && cmd.includes("ctr-dirty"))).toBe(false);
     } finally {
       store.close();
+    }
+  });
+
+  test("loadSandboxProfiles keeps host policy non-overridable and rejects unsafe profile fields", () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-sbx-profiles-"));
+    try {
+      const hostConfig = join(dir, "config.json");
+      const bindingsConfig = join(dir, "bindings.local.json");
+      writeFileSync(
+        hostConfig,
+        JSON.stringify({
+          sandbox: {
+            profiles: {
+              shared: { provider: "oci", image: "ghcr.io/openscout/host:1", network: "none" },
+              "bad-image": { provider: "oci", image: "--privileged", network: "none" },
+              "bad-volume": { provider: "oci", image: "ghcr.io/openscout/host:1", profileVolume: "/etc/passwd" },
+            },
+          },
+        }),
+      );
+      writeFileSync(
+        bindingsConfig,
+        JSON.stringify({
+          sandboxProfiles: {
+            shared: { provider: "host" },
+            "project-only": { provider: "oci", image: "ghcr.io/openscout/proj:1", network: "none" },
+          },
+        }),
+      );
+
+      const loaded = loadSandboxProfiles({ configPath: hostConfig, bindingsPath: bindingsConfig });
+      expect(loaded.shared?.provider).toBe("oci");
+      expect(loaded["project-only"]?.provider).toBe("oci");
+      expect(loaded["bad-image"]).toBeUndefined();
+      expect(loaded["bad-volume"]).toBeUndefined();
+      expect(validateSandboxProfileConfig({ provider: "oci", image: "-v" }).ok).toBe(false);
+      expect(validateSandboxProfileConfig({ provider: "apple-container", profileVolume: "/host:/mnt" }).ok).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("providers refuse unprovisioned egress_allowlist and proxied modes at create time", async () => {
+    const oci = makeFakeOci({ running: true });
+    const apple = new AppleContainerSandboxProvider({
+      runCommand: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+    });
+
+    await expect(
+      oci.create({
+        leaseId: "lease-1",
+        ownerNodeId: "node-1",
+        generation: 1,
+        profile: "p",
+        config: { provider: "oci", image: "ghcr.io/openscout/sandbox:1", network: "egress_allowlist" },
+      }),
+    ).rejects.toThrow(/egress_allowlist/);
+
+    await expect(
+      apple.create({
+        leaseId: "lease-2",
+        ownerNodeId: "node-1",
+        generation: 1,
+        profile: "p",
+        config: { provider: "apple-container", image: "ghcr.io/openscout/sandbox:1", credentialMode: "proxied" },
+      }),
+    ).rejects.toThrow(/proxied/);
+  });
+
+  test("broker invocation ingress rejects execution.sandbox fail-closed until sandbox launch is wired", () => {
+    const parsed = brokerInvocationRequestSchemaFor().safeParse({
+      id: "inv-1",
+      requesterId: "operator",
+      requesterNodeId: "node-1",
+      targetAgentId: "reviewer",
+      action: "consult",
+      task: "Run tests",
+      ensureAwake: true,
+      stream: false,
+      createdAt: Date.now(),
+      execution: {
+        sandbox: { profile: "linux-clean" },
+      },
+    });
+    expect(parsed.success).toBe(false);
+    if (!parsed.success) {
+      expect(parsed.error.issues.some((issue) => issue.message.includes("Sandbox execution is not yet enabled"))).toBe(true);
     }
   });
 });

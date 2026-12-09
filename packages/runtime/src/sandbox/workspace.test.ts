@@ -10,6 +10,7 @@ import {
   createSandboxBundle,
   listSafeHarnessHomeFiles,
   prepareSandboxRepoSeed,
+  readSafeHarnessHomeFile,
   SandboxWorkspaceError,
 } from "./workspace.js";
 
@@ -48,7 +49,7 @@ afterEach(async () => {
 });
 
 describe("sandbox copy_in + bundle_out workspace handoff", () => {
-  test("seeds a standalone git repo without host remotes or .env, and admits bundle safely", async () => {
+  test("seeds a standalone git repo without host remotes, reflogs, or .env, and admits bundle create-only", async () => {
     const { repoDir, baseCommit } = await createHostRepo();
     const hostConfigHashBefore = createHash("sha256")
       .update(await readFile(join(repoDir, ".git", "config")))
@@ -60,9 +61,12 @@ describe("sandbox copy_in + bundle_out workspace handoff", () => {
     });
 
     try {
-      // Standalone .git directory (never a worktree pointer file), no host remotes, no .env.
+      // Standalone .git directory, no host remotes, no reflogs, no host path in config, no .env.
       expect((await lstat(join(seed.stagingDir, ".git"))).isDirectory()).toBe(true);
       expect(await git(seed.stagingDir, ["remote"])).toBe("");
+      expect(existsSync(join(seed.stagingDir, ".git", "logs"))).toBe(false);
+      expect(existsSync(join(seed.stagingDir, ".git", "FETCH_HEAD"))).toBe(false);
+      expect(await readFile(join(seed.stagingDir, ".git", "config"), "utf8")).not.toContain(repoDir);
       expect(existsSync(join(seed.stagingDir, ".env"))).toBe(false);
       expect(seed.exposures).toEqual([]);
 
@@ -105,6 +109,18 @@ describe("sandbox copy_in + bundle_out workspace handoff", () => {
       expect(admitted.changedPaths).toEqual([".husky/pre-commit", "src.txt"]);
       expect(admitted.flaggedPaths).toEqual([".husky/pre-commit"]);
 
+      // Re-admitting the same lease refuses to overwrite the existing branch (create-only).
+      await expect(
+        admitSandboxBundle({
+          projectRoot: repoDir,
+          bundlePath: bundleOut,
+          leaseId: "lease-42",
+          agentId: "reviewer",
+          baseCommit,
+          expectedSourceBranch: "scout/reviewer",
+        }),
+      ).rejects.toMatchObject({ code: "bundle_branch_exists" });
+
       // Host repo state and .git/config remain untouched; malicious sandbox config never fired.
       const hostConfigHashAfter = createHash("sha256")
         .update(await readFile(join(repoDir, ".git", "config")))
@@ -121,8 +137,13 @@ describe("sandbox copy_in + bundle_out workspace handoff", () => {
     }
   });
 
-  test("records explicitly allowlisted workspaceInclude files as exposures", async () => {
+  test("records explicitly allowlisted workspaceInclude files and rejects symlinked parents or .GIT aliases", async () => {
     const { repoDir } = await createHostRepo();
+    const outsideDir = await makeTempDir("scout-sbx-outside-");
+    await writeFile(join(outsideDir, "secret.txt"), "HOST_SECRET");
+    await symlink(outsideDir, join(repoDir, "linked-dir"));
+
+    // Valid regular file succeeds and is recorded as exposure.
     const seed = await prepareSandboxRepoSeed({
       projectRoot: repoDir,
       workspaceInclude: [".env"],
@@ -133,9 +154,25 @@ describe("sandbox copy_in + bundle_out workspace handoff", () => {
     } finally {
       await seed.cleanup();
     }
+
+    // Regular file reached through a symlinked parent directory is rejected.
+    await expect(
+      prepareSandboxRepoSeed({
+        projectRoot: repoDir,
+        workspaceInclude: ["linked-dir/secret.txt"],
+      }),
+    ).rejects.toMatchObject({ code: "invalid_workspace_include" });
+
+    // Case-insensitive .GIT targeting is rejected.
+    await expect(
+      prepareSandboxRepoSeed({
+        projectRoot: repoDir,
+        workspaceInclude: [".GIT/config"],
+      }),
+    ).rejects.toMatchObject({ code: "invalid_workspace_include" });
   });
 
-  test("rejects bundles that introduce gitlinks (nested repositories)", async () => {
+  test("rejects bundles that introduce gitlinks in any commit without polluting host objects", async () => {
     const { repoDir, baseCommit } = await createHostRepo();
     const seed = await prepareSandboxRepoSeed({
       projectRoot: repoDir,
@@ -144,7 +181,7 @@ describe("sandbox copy_in + bundle_out workspace handoff", () => {
     try {
       await git(seed.stagingDir, ["config", "user.name", "Sandbox Agent"]);
       await git(seed.stagingDir, ["config", "user.email", "agent@openscout.local"]);
-      // Directly insert a 160000 gitlink entry into the index.
+      // Commit 1 adds a gitlink; commit 2 removes it so tip looks clean!
       await git(seed.stagingDir, [
         "update-index",
         "--add",
@@ -152,6 +189,11 @@ describe("sandbox copy_in + bundle_out workspace handoff", () => {
         `160000,${baseCommit},nested-subrepo`,
       ]);
       await git(seed.stagingDir, ["commit", "-m", "Add gitlink"]);
+      const gitlinkCommit = await git(seed.stagingDir, ["rev-parse", "HEAD"]);
+      await git(seed.stagingDir, ["rm", "--cached", "nested-subrepo"]);
+      await writeFile(join(seed.stagingDir, "clean.txt"), "clean tip\n");
+      await git(seed.stagingDir, ["add", "clean.txt"]);
+      await git(seed.stagingDir, ["commit", "-m", "Remove gitlink at tip"]);
 
       const bundleOut = join(await makeTempDir("scout-sbx-gitlink-"), "result.bundle");
       await createSandboxBundle({
@@ -169,13 +211,16 @@ describe("sandbox copy_in + bundle_out workspace handoff", () => {
           agentId: "reviewer",
           baseCommit,
         }),
-      ).rejects.toThrow(SandboxWorkspaceError);
+      ).rejects.toMatchObject({ code: "bundle_gitlink_rejected" });
+
+      // Quarantine verification means the rejected commit object was NEVER imported into host .git/objects.
+      await expect(git(repoDir, ["cat-file", "-e", gitlinkCommit])).rejects.toThrow();
     } finally {
       await seed.cleanup();
     }
   });
 
-  test("refuses symlinks planted inside observed harness-home directories", async () => {
+  test("refuses symlinks planted inside observed harness-home directories on list and descriptor read", async () => {
     const homeDir = await makeTempDir("scout-sbx-harness-home-");
     const secretFile = join(await makeTempDir("scout-sbx-host-secret-"), "id_ed25519");
     await writeFile(secretFile, "PRIVATE KEY");
@@ -185,5 +230,9 @@ describe("sandbox copy_in + bundle_out workspace handoff", () => {
     const result = await listSafeHarnessHomeFiles(homeDir);
     expect(result.files).toEqual([join(homeDir, "session.jsonl")]);
     expect(result.rejectedSymlinks).toEqual(["escape.jsonl"]);
+
+    const safeContent = await readSafeHarnessHomeFile(homeDir, "session.jsonl");
+    expect(safeContent.toString("utf8")).toBe("{\"ok\":true}\n");
+    await expect(readSafeHarnessHomeFile(homeDir, "escape.jsonl")).rejects.toThrow(SandboxWorkspaceError);
   });
 });

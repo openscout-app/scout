@@ -1,4 +1,5 @@
 import { assertLocalPlacement } from "./permission-policy.js";
+import { SandboxPolicyError } from "./sandbox/manager.js";
 import { admitAgentWorkspaceDispatch } from "./agent-workspace.js";
 import { hasLiveAcpWorker } from "./acp-agent-invocation.js";
 import { warmWorkerContinuation, HostLaunchDeferred, type HostLaunchAdmission } from "./host-launch-admission.js";
@@ -363,6 +364,16 @@ export class BrokerLocalInvocationService {
       return admitted;
     };
     try {
+      const hasSandboxRequest =
+        invocation.execution?.sandbox !== undefined
+        || invocation.execution?.placement === "sandboxed"
+        || actor?.metadata?.sandbox !== undefined;
+      if (hasSandboxRequest) {
+        throw new SandboxPolicyError(
+          "sandbox_unavailable",
+          "Sandbox execution is not yet wired on this runtime; local host launch and session reuse refused.",
+        );
+      }
       assertLocalPlacement(invocation.execution?.permissionProfile, actor?.metadata?.permissionProfile, previousEndpoint?.metadata?.permissionProfile);
       endpoint = await this.options.endpointResolver.resolveLocalEndpointForInvocation(invocation, admit);
     } catch (error) {
