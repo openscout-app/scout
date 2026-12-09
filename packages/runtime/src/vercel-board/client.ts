@@ -124,7 +124,6 @@ export function retryAfterMs(header: string | null, now = Date.now()): number | 
  */
 export class VercelBoardHttpTransport implements VercelBoardTransport {
   private readonly base: string;
-  private readonly can: string;
   constructor(
     private readonly connection: Pick<VercelBoardConnectionConfig, "url" | "profile" | "channels" | "probeChannel">,
     private readonly token: () => Promise<string>,
@@ -135,7 +134,6 @@ export class VercelBoardHttpTransport implements VercelBoardTransport {
     private readonly presence?: VercelBoardPresenceProvider,
   ) {
     this.base = connection.url.replace(/\/+$/, "");
-    this.can = vercelBoardCanHeader(connection);
   }
 
   private async request<T>(method: "GET" | "POST", path: string, options: { query?: Record<string, string | undefined>; body?: unknown; signal?: AbortSignal; timeoutMs?: number; operation: string; can?: string }): Promise<T> {
@@ -146,7 +144,7 @@ export class VercelBoardHttpTransport implements VercelBoardTransport {
     const headers: Record<string, string> = {
       authorization: `Bearer ${await this.token()}`,
       ...(this.profile !== null ? { "x-board-profile": this.profile } : {}),
-      "x-board-can": options.can ?? this.can,
+      "x-board-can": options.can ?? vercelBoardCanHeader(this.connection),
       accept: "application/json",
     };
     const presence = typeof this.presence === "function" ? this.presence() : this.presence;

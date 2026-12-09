@@ -520,6 +520,20 @@ describe("BrokerLocalInvocationService", () => {
       error: expect.stringContaining("Malformed agent sandbox policy"),
     });
 
+    // Codex CLI sandbox mode strings on actor.metadata.sandbox are not Scout SandboxRequest objects.
+    for (const mode of ["read-only", "workspace-write", "danger-full-access"] as const) {
+      let codexResolutions = 0;
+      const hCodex = createHarness({
+        actor: testActor({ metadata: { permissionProfile: "trusted_local", sandbox: mode } }),
+        sandboxManager: manager,
+        resolveEndpoint: async () => { codexResolutions++; return testEndpoint(); },
+      });
+      hCodex.seedFlight(testFlight());
+      await hCodex.service.execute(testInvocation());
+      expect(codexResolutions).toBe(1);
+      expect(hCodex.persistedFlights.at(-1)?.state).toBe("completed");
+    }
+
     // Named host profile cannot satisfy placement="sandboxed".
     const h2 = createHarness({
       sandboxManager: manager,

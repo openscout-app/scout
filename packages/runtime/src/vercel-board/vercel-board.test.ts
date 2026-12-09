@@ -1801,3 +1801,27 @@ test("setLead attaches, migrates, or clears a plan's lead and merges factual lin
   });
   expect(cleared.plan.lead).toBeNull();
 });
+
+test("followChannel updates x-board-can dynamically so newly followed channels accept posts immediately", async () => {
+  const h = await swarmHarness();
+  const followed = await h.service.followChannel({
+    connectionId: "c1",
+    channel: "machines/host-a",
+    actorId: "operator",
+  });
+  expect(followed.followed).toBe(true);
+  expect(followed.changed).toBe(true);
+
+  const posted = await h.service.postRoomMessage({
+    connectionId: "c1",
+    channel: "machines/host-a",
+    text: "Host A online.",
+    actorId: "operator",
+    idempotencyKey: "req-follow-post-1",
+  });
+  expect(posted.message.id).toBeTruthy();
+  const canHeaders = h.board.requests
+    .filter(req => req.method === "POST")
+    .map(req => req.headers["x-board-can"]);
+  expect(canHeaders.some(header => header?.includes("machines/host-a="))).toBe(true);
+});
