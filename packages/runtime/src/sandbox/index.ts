@@ -2,6 +2,7 @@ export * from "./store.js";
 export * from "./workspace.js";
 export * from "./manager.js";
 export * from "./talkback.js";
+export * from "./egress-sidecar.js";
 export * from "./executor.js";
 export * from "./providers/host.js";
 export * from "./providers/oci.js";

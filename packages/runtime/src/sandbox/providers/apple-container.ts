@@ -97,7 +97,7 @@ export class AppleContainerSandboxProvider implements SandboxProvider {
     return {
       id: "apple-container",
       available: true,
-      engine: { name: "apple-container", version: versionLine },
+      engine: { name: "apple-container", version: versionLine, context: "local" },
       checkedAt,
     };
   }

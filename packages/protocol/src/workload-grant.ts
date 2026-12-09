@@ -190,7 +190,7 @@ function parseIpv6Groups(raw: string): number[] | null {
   return groups;
 }
 
-function isPrivateOrLocalHostname(hostname: string): boolean {
+export function isPrivateOrLocalHostname(hostname: string): boolean {
   const raw = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   if (raw === "localhost" || raw.endsWith(".localhost") || raw.endsWith(".local") || raw.endsWith(".internal")) {
     return true;
