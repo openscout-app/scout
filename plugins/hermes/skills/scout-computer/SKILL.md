@@ -17,11 +17,20 @@ Choose the lightest surface that fits the job:
 
 | Goal | Tools (MCP / CLI) | Lease / Permissions | Disturbs user? |
 | --- | --- | --- | --- |
+| **Start or check Scout Computer** | `scua_start` / `scua_status` / `scout computer start` / `scout computer doctor` | **No lease**; starts automatically on first authorized call | No (launches hidden in background) |
 | **Web pages, DOM, forms, responsive viewports, web screenshots** | `scua_browser_*` / `scout browser` | Own browser router lease (**no `scua_drive_begin`**); zero macOS TCC perms for managed Chrome | No (managed Chrome can launch in background; Companion uses open tab) |
 | **Arrange, tile, or stage windows** | `scua_wm_*` / `scout wm` | **No lease**, asks nothing | Never steals focus (only `stage` raises) |
 | **Drive a native app or browser off-screen (Virtual Agent Space)** | `scua_drive_begin { targets: ["agent-screen", "<bundleId>"], tiers: ["read", "act"] }` + `scua_layer_*` + `scua_act` | Scoped Scout Computer lease + Accessibility / Screen Recording | **No** — runs on a private virtual display with an operator PiP viewer |
-| **Observe or act on the user's live desktop** | `scua_drive_begin { screen: "live", targets: ["<bundleId>"], tiers }` + `scua_windows` / `scua_screenshot` / `scua_inspect` / `scua_act` | Scoped Scout Computer lease | Yes — only use when the user points at something on their screen |
+| **Observe or act on the user's live desktop** | `scua_drive_begin { screen: "live", targets: ["<bundleId>"], tiers }` + `scua_windows` / `scua_screenshot` / `scua_inspect` / `scua_act` | Scoped Scout Computer lease + explicit `live_desktop` policy allow | Yes — only use when the user points at something on their screen |
 | **Autonomous off-screen visual QA** | `scout computer verify` (CLI) | Managed automatically (opens lease + private Agent Space, writes `VERIFY.md`, tears down, optional `--show`) | No (PiP off by default) |
+
+### Starting Scout Computer & Agent Policy
+
+- **Starts on demand automatically:** When Scout Computer is not running yet, the Scout runtime launches `ScoutComputer.app` in the background on the first authorized call (`scua_windows`, `scua_drive_begin`, or explicitly `scua_start` / `scout computer start`). **Never launch the raw `ScoutComputerAgent` binary directly** — the Scout runtime owns the single connection (`~/.openscout/run/computer.sock`, with loopback fallback).
+- **Normal agent policy (`scout computer policy`):** Local agents allow `start`, `observe`, and `agent_screen` by default (still gated by Scout Computer's per-lease consent prompt) and deny `live_desktop` unless the operator explicitly allows it. Remote, guest, and mesh-peer callers are always denied.
+  - Inspect or dry-run: `scout computer policy show` / `scout computer policy check --agent <id> --capability <start|observe|agent_screen|live_desktop>`
+  - Request elevated access (operator approves in Scout Hub): `scout computer policy allow --agent <id> --capability live_desktop --propose --rationale "..."` (or MCP `hub_propose_change`)
+- **Read error codes literally:** `runtime_timeout` means the local runtime was slow (retry; do not relaunch); `host_agent_starting` means Scout Computer is warming up; `computer_policy_denied` means blocked by policy; `host_agent_not_installed` means `ScoutComputer.app` is not installed (`scout desktop install`).
 
 ---
 
@@ -129,12 +138,12 @@ scua_drive_begin { task, targets: ["agent-screen", "com.apple.Safari"], tiers: [
 
 ## 4. Leases & Native Desktop Tools (`scua_drive_*`, `scua_*`)
 
-Every native desktop read/act/layer tool (except `scua_status`, `scua_drive_status`, `scua_windows {}`, and all `scua_wm_*`) requires a scoped lease from `scua_drive_begin` — calling without one returns `scoped_lease_required`.
+Every native desktop read/act/layer tool (except `scua_status`, `scua_start`, `scua_drive_status`, `scua_windows {}`, and all `scua_wm_*`) requires a scoped lease from `scua_drive_begin` — calling without one returns `scoped_lease_required`.
 
 ### Drive loop
 
 1. Check health once: `scua_status` (verifies `available`, `agentConnected`, and macOS Accessibility / Screen Recording permissions).
-   - **Never launch `ScoutComputerAgent` directly** — the Scout runtime holds the single connection on port 4319.
+   - If `agentConnected` is `false`, call `scua_start` (CLI: `scout computer start`), or proceed directly to `scua_windows {}` / `scua_drive_begin` which auto-starts Scout Computer on demand when permitted by policy. **Never launch `ScoutComputerAgent` directly** — the Scout runtime holds the single connection.
 2. Discover app bundle IDs (no lease needed): `scua_windows {}`.
 3. Open a scoped lease: `scua_drive_begin { task, targets: ["com.example.App"], tiers: ["read", "act"], screen: "agent" | "live" }`.
    - If the receipt has `data.consent: "pending"`, the operator is being prompted at the host — wait/retry until accepted.
