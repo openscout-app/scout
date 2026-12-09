@@ -180,6 +180,7 @@ async function createPoolEntry(options: AcpAgentInvocationOptions): Promise<AcpP
     env: buildManagedAgentEnvironment({
       agentName: options.sessionId,
       currentDirectory: options.cwd,
+      harness: harnessForAdapter(options.adapterType),
       ...(options.crewRole ? { crewRole: options.crewRole } : {}),
       baseEnv: process.env,
     }),

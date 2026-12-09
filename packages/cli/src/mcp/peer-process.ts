@@ -11,6 +11,10 @@
 import { open, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import {
+  detectCodingAgentHost,
+  type CodingAgentHarness,
+} from "@openscout/runtime";
 
 const CTL_KERN = 1;
 const KERN_PROCARGS2 = 49;
@@ -78,8 +82,12 @@ export function parseProcArgs2(buffer: Uint8Array): { argv: string[]; env: Recor
 }
 
 const LINUX_PEER_ENV = new Set([
-  "HOME", "PWD", "CODEX_HOME", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID",
-  "ANTIGRAVITY_CONVERSATION_ID", "OPENSCOUT_AGENT", "OPENSCOUT_SESSION_ID", "OPENSCOUT_BROKER_URL",
+  "HOME", "PWD", "CODEX_HOME", "CODEX_THREAD_ID", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID",
+  "GROK_AGENT", "GROK_SESSION_ID", "KIMI_AGENT", "KIMI_SESSION_ID", "KIMI_CODE_SESSION_ID",
+  "OPENCODE", "OPENCODE_CLIENT", "OPENCODE_SESSION_ID", "PI_AGENT", "PI_CODING_AGENT", "PI_SESSION_ID",
+  "FLUE_AGENT", "FLUE_SESSION_ID", "DEVIN_AGENT", "DEVIN_SESSION_ID", "CHISEL_SESSION_DB",
+  "HERMES_AGENT", "HERMES_SESSION_ID", "CURSOR_AGENT", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID",
+  "OPENSCOUT_AGENT", "OPENSCOUT_MANAGED_AGENT", "OPENSCOUT_HARNESS", "OPENSCOUT_SESSION_ID", "OPENSCOUT_BROKER_URL",
   "OPENSCOUT_INSTANCE", "OPENSCOUT_REPLY_CONTEXT", "OPENSCOUT_REPLY_CONTEXT_FILE", "TMUX", "TMUX_PANE", "TERM_PROGRAM", "REX_SESSION", "REX_BLOCK",
 ]);
 
@@ -183,7 +191,7 @@ export type PeerIdentity = {
   pid: number;
   /** The harness process the identity came from (the peer or an ancestor). */
   harnessPid: number;
-  harness: "claude" | "codex" | "antigravity" | "unknown";
+  harness: CodingAgentHarness | "unknown";
   processName: string;
   sessionId: string | null;
   cwd: string | null;
@@ -264,7 +272,19 @@ export async function resolvePeerIdentity(pid: number): Promise<PeerIdentity> {
   // Not a harness: a helper or script. Its own session id (set for it by
   // the harness, as for a stdio child) wins; otherwise the nearest Claude
   // ancestor.
-  const ownSessionId = ownEnv.OPENSCOUT_SESSION_ID || ownEnv.CODEX_THREAD_ID || ownEnv.CLAUDE_CODE_SESSION_ID || ownEnv.ANTIGRAVITY_CONVERSATION_ID || null;
+  const ownSessionId = ownEnv.OPENSCOUT_SESSION_ID
+    || ownEnv.CODEX_THREAD_ID
+    || ownEnv.CLAUDE_CODE_SESSION_ID
+    || ownEnv.GROK_SESSION_ID
+    || ownEnv.KIMI_SESSION_ID
+    || ownEnv.KIMI_CODE_SESSION_ID
+    || ownEnv.OPENCODE_SESSION_ID
+    || ownEnv.PI_SESSION_ID
+    || ownEnv.FLUE_SESSION_ID
+    || ownEnv.DEVIN_SESSION_ID
+    || ownEnv.HERMES_SESSION_ID
+    || ownEnv.ANTIGRAVITY_CONVERSATION_ID
+    || null;
   if (!ownSessionId) {
     let current = await parentPid(pid);
     for (let depth = 0; current && depth < 4; depth += 1) {
@@ -273,10 +293,12 @@ export async function resolvePeerIdentity(pid: number): Promise<PeerIdentity> {
       current = await parentPid(current);
     }
   }
+  const { OPENSCOUT_AGENT: _agent, OPENSCOUT_MANAGED_AGENT: _managed, ...harnessEnv } = ownEnv;
+  const detectedHarness = (detectCodingAgentHost(harnessEnv) ?? detectCodingAgentHost(ownEnv))?.harness;
   return {
     pid,
     harnessPid: pid,
-    harness: ownEnv.CODEX_THREAD_ID ? "codex" : ownEnv.CLAUDE_CODE_SESSION_ID ? "claude" : ownEnv.ANTIGRAVITY_CONVERSATION_ID ? "antigravity" : "unknown",
+    harness: detectedHarness ?? "unknown",
     processName: name,
     sessionId: ownSessionId,
     cwd: (await readProcessCwd(pid)) ?? ownEnv.PWD ?? null,

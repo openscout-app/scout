@@ -4199,7 +4199,7 @@ export function createScoutMcpServer(options: {
     const caller = await aliasToolCaller(undefined, currentDirectory);
     const result = await aliasBrokerRequest("/v1/posts", { method: "POST", body: JSON.stringify({
       ...input, caller: { ...caller, metadata: { ...caller.metadata,
-        harness: env.CODEX_THREAD_ID ? "codex" : env.CLAUDE_CODE_SESSION_ID ? "claude" : env.ANTIGRAVITY_CONVERSATION_ID ? "antigravity" : undefined,
+        harness: reporterHarness(env),
       } },
     }) });
     return { content: createTextContent(result) };

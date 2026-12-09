@@ -1,4 +1,5 @@
 import type { RuntimeEnv } from "./portable-types.js";
+import { normalizeCodingAgentHarness } from "./coding-agent-host.js";
 import { buildUserSpawnEnvironment } from "./instance.js";
 import {
   W3C_TRACEPARENT_ENV,
@@ -11,6 +12,7 @@ import {
 type ManagedAgentEnvironmentOptions = {
   agentName: string;
   currentDirectory: string;
+  harness?: string;
   crewRole?: string;
   traceparent?: string;
   tracestate?: string;
@@ -21,6 +23,7 @@ function managedAgentEnvironmentEntries(
 ): Array<[key: string, value: string]> {
   const agentName = options.agentName.trim();
   const currentDirectory = options.currentDirectory.trim();
+  const harness = normalizeCodingAgentHarness(options.harness) ?? "";
   const crewRole = options.crewRole?.trim() ?? "";
   const rawTraceparent = options.traceparent?.trim() || currentTraceparent();
   const validTraceparent = rawTraceparent && parseTraceparent(rawTraceparent) ? rawTraceparent : "";
@@ -31,6 +34,7 @@ function managedAgentEnvironmentEntries(
     ["OPENSCOUT_AGENT", agentName],
     ["OPENSCOUT_SETUP_CWD", currentDirectory],
     ["OPENSCOUT_MANAGED_AGENT", "1"],
+    ...(harness ? [["OPENSCOUT_HARNESS", harness] as [string, string]] : []),
     ...(crewRole ? [["OPENSCOUT_CREW_ROLE", crewRole] as [string, string]] : []),
     ...(validTraceparent ? [[W3C_TRACEPARENT_ENV, validTraceparent] as [string, string]] : []),
     ...(traceState ? [[W3C_TRACESTATE_ENV, traceState] as [string, string]] : []),
@@ -47,6 +51,7 @@ export function buildManagedAgentEnvironment(
   // Agents are user-facing spawns: no instance-derived env, only the client
   // pointer to the broker that launched them (OPENSCOUT_CLIENT_INSTANCE).
   const env: RuntimeEnv = buildUserSpawnEnvironment(options.baseEnv ?? process.env);
+  delete env.OPENSCOUT_HARNESS;
 
   for (const [key, value] of managedAgentEnvironmentEntries(options)) {
     env[key] = value;

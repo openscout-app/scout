@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { SCOUT_LAUNCHABLE_HARNESSES, SCOUT_RUNTIME_HARNESS_ALIASES } from "@openscout/protocol";
 
-import { detectCodingAgentHost, isCodingAgentHost } from "./coding-agent-host.js";
+import {
+  detectCodingAgentHost,
+  isCodingAgentHost,
+  normalizeCodingAgentHarness,
+} from "./coding-agent-host.js";
 
 describe("detectCodingAgentHost", () => {
   test("returns null for a plain operator shell", () => {
@@ -138,6 +143,125 @@ describe("detectCodingAgentHost", () => {
       signal: "CHISEL_SESSION_DB",
     });
     expect(detectCodingAgentHost({ CHISEL_SESSION_DB: "/tmp/unrelated.db" } as NodeJS.ProcessEnv)).toBeNull();
+  });
+
+  test("detects Grok CLI and ACP session markers", () => {
+    expect(detectCodingAgentHost({ GROK_AGENT: "1" } as NodeJS.ProcessEnv)).toEqual({
+      harness: "grok",
+      signal: "GROK_AGENT",
+    });
+    expect(detectCodingAgentHost({ GROK_AGENT: "grok" } as NodeJS.ProcessEnv)).toEqual({
+      harness: "grok",
+      signal: "GROK_AGENT",
+    });
+    expect(detectCodingAgentHost({ GROK_AGENT: "0" } as NodeJS.ProcessEnv)).toBeNull();
+    expect(detectCodingAgentHost({ GROK_SESSION_ID: "grok-sess-1" } as NodeJS.ProcessEnv)).toEqual({
+      harness: "grok",
+      signal: "GROK_SESSION_ID",
+    });
+  });
+
+  test("detects OpenCode, Kimi, Pi, Flue, Devin, and Hermes native markers", () => {
+    expect(detectCodingAgentHost({ OPENCODE: "1" } as NodeJS.ProcessEnv)).toEqual({
+      harness: "opencode",
+      signal: "OPENCODE",
+    });
+    expect(detectCodingAgentHost({ OPENCODE_CLIENT: "cli" } as NodeJS.ProcessEnv)).toEqual({
+      harness: "opencode",
+      signal: "OPENCODE_CLIENT",
+    });
+    expect(detectCodingAgentHost({ OPENCODE_SESSION_ID: "oc-1" } as NodeJS.ProcessEnv)).toEqual({
+      harness: "opencode",
+      signal: "OPENCODE_SESSION_ID",
+    });
+    expect(detectCodingAgentHost({ KIMI_AGENT: "1" } as NodeJS.ProcessEnv)).toEqual({
+      harness: "kimi",
+      signal: "KIMI_AGENT",
+    });
+    expect(detectCodingAgentHost({ KIMI_SESSION_ID: "kimi-1" } as NodeJS.ProcessEnv)).toEqual({
+      harness: "kimi",
+      signal: "KIMI_SESSION_ID",
+    });
+    expect(detectCodingAgentHost({ KIMI_CODE_SESSION_ID: "kimi-code-1" } as NodeJS.ProcessEnv)).toEqual({
+      harness: "kimi",
+      signal: "KIMI_CODE_SESSION_ID",
+    });
+    expect(detectCodingAgentHost({ PI_AGENT: "1" } as NodeJS.ProcessEnv)).toEqual({
+      harness: "pi",
+      signal: "PI_AGENT",
+    });
+    expect(detectCodingAgentHost({ PI_CODING_AGENT: "1" } as NodeJS.ProcessEnv)).toEqual({
+      harness: "pi",
+      signal: "PI_CODING_AGENT",
+    });
+    expect(detectCodingAgentHost({ PI_SESSION_ID: "pi-1" } as NodeJS.ProcessEnv)).toEqual({
+      harness: "pi",
+      signal: "PI_SESSION_ID",
+    });
+    expect(detectCodingAgentHost({ FLUE_AGENT: "1" } as NodeJS.ProcessEnv)).toEqual({
+      harness: "flue",
+      signal: "FLUE_AGENT",
+    });
+    expect(detectCodingAgentHost({ FLUE_SESSION_ID: "flue-1" } as NodeJS.ProcessEnv)).toEqual({
+      harness: "flue",
+      signal: "FLUE_SESSION_ID",
+    });
+    expect(detectCodingAgentHost({ DEVIN_AGENT: "1" } as NodeJS.ProcessEnv)).toEqual({
+      harness: "devin",
+      signal: "DEVIN_AGENT",
+    });
+    expect(detectCodingAgentHost({ DEVIN_SESSION_ID: "devin-1" } as NodeJS.ProcessEnv)).toEqual({
+      harness: "devin",
+      signal: "DEVIN_SESSION_ID",
+    });
+    expect(detectCodingAgentHost({ HERMES_AGENT: "1" } as NodeJS.ProcessEnv)).toEqual({
+      harness: "hermes",
+      signal: "HERMES_AGENT",
+    });
+    expect(detectCodingAgentHost({ HERMES_SESSION_ID: "hermes-1" } as NodeJS.ProcessEnv)).toEqual({
+      harness: "hermes",
+      signal: "HERMES_SESSION_ID",
+    });
+  });
+
+  test("detects OPENSCOUT_HARNESS after vendor flags and rejects unknown values", () => {
+    expect(detectCodingAgentHost({ OPENSCOUT_HARNESS: "grok-acp" } as NodeJS.ProcessEnv)).toEqual({
+      harness: "grok",
+      signal: "OPENSCOUT_HARNESS",
+    });
+    expect(detectCodingAgentHost({ OPENSCOUT_HARNESS: "oc" } as NodeJS.ProcessEnv)).toEqual({
+      harness: "opencode",
+      signal: "OPENSCOUT_HARNESS",
+    });
+    expect(detectCodingAgentHost({
+      OPENSCOUT_HARNESS: "claude",
+      GROK_AGENT: "1",
+    } as NodeJS.ProcessEnv)).toEqual({
+      harness: "grok",
+      signal: "GROK_AGENT",
+    });
+    expect(detectCodingAgentHost({ OPENSCOUT_HARNESS: "scout" } as NodeJS.ProcessEnv)).toBeNull();
+    expect(detectCodingAgentHost({ OPENSCOUT_HARNESS: "unknown" } as NodeJS.ProcessEnv)).toBeNull();
+  });
+
+  test("covers every launchable Scout harness and alias", () => {
+    const herdrBase = {
+      HERDR_ENV: "1",
+      HERDR_PANE_ID: "w1:p2",
+      HERDR_AGENT_NAME: "worker",
+    };
+    for (const harness of [...SCOUT_LAUNCHABLE_HARNESSES, ...Object.keys(SCOUT_RUNTIME_HARNESS_ALIASES)]) {
+      const normalized = normalizeCodingAgentHarness(harness);
+      expect(normalized).not.toBeNull();
+      expect(detectCodingAgentHost({ OPENSCOUT_HARNESS: harness } as NodeJS.ProcessEnv)).toEqual({
+        harness: normalized!,
+        signal: "OPENSCOUT_HARNESS",
+      });
+      expect(detectCodingAgentHost({ ...herdrBase, HERDR_AGENT: harness } as NodeJS.ProcessEnv)).toEqual({
+        harness: normalized!,
+        signal: "HERDR_AGENT_NAME",
+      });
+    }
   });
 
   test("prefers Scout binding over vendor flags", () => {

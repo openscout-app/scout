@@ -154,12 +154,12 @@ export async function startRexAgent<T>(
   }
   const executable = resolveExecutableFromSearch({ names: [input.harness], extraDirectories: [join(homedir(), ".local/bin")] });
   if (!executable) throw new Error(`${input.harness} is unavailable on the runtime host.`);
-  const unsets = [...OPENSCOUT_USER_SPAWN_STRIPPED_ENV_KEYS, ...INHERITED_CLAUDE_SESSION_ENV_KEYS, "CODEX_THREAD_ID", "OPENSCOUT_SESSION_ID"];
+  const unsets = [...OPENSCOUT_USER_SPAWN_STRIPPED_ENV_KEYS, ...INHERITED_CLAUDE_SESSION_ENV_KEYS, "CODEX_THREAD_ID", "OPENSCOUT_SESSION_ID", "OPENSCOUT_HARNESS"];
   const nativeSessionId = input.harness === "claude" ? randomUUID() : undefined;
   const harnessArgs = nativeSessionId ? ["--session-id", nativeSessionId, "--name", name] : ["-c", "check_for_update_on_startup=false"];
   const command = ["/usr/bin/env", ...unsets.flatMap(key => ["-u", key]),
     ...userSpawnPaneAssignments().map(([key, value]) => `${key}=${value}`),
-    `OPENSCOUT_AGENT=${agentId}`, `OPENSCOUT_SETUP_CWD=${input.projectPath}`, executable.path, ...harnessArgs];
+    `OPENSCOUT_AGENT=${agentId}`, `OPENSCOUT_SETUP_CWD=${input.projectPath}`, `OPENSCOUT_HARNESS=${input.harness}`, executable.path, ...harnessArgs];
   // Rex creates one window and returns its exact block. Never retry creation on a timeout.
   let created;
   try {
