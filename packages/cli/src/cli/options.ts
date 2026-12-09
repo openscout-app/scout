@@ -54,6 +54,7 @@ export type ScoutSetupCommandOptions = {
   currentDirectory: string;
   sourceRoots: string[];
   defaultHarness: string | null;
+  installMcp: boolean;
 };
 
 export type ScoutAskCommandOptions = ContextRootOptions & {

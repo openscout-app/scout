@@ -288,7 +288,44 @@ export const DOCTOR_HELP = [
     "--help    Show this help without checking or maintaining services.",
   ].join("\n") + "\n\n" + NODE_DOCTOR_HELP;
 
-export const SETUP_HELP = "Usage: scout setup [--source-root <path>] [--default-harness <name>] [--context-root <path>] [--json]\n\nConfigure project discovery and install/start the local broker. Private app readiness is not required.\nRepeat --source-root to add workspace roots. Prompts for a root in an interactive terminal.\nUse scout doctor to inspect readiness without requesting setup." + "\n\n" + QUICK_LINKS;
+export const SETUP_SUBCOMMANDS = [
+  "agents-md",
+  "permissions",
+  "claude",
+  "claude-code",
+  "codex",
+  "antigravity",
+  "agy",
+  "cursor",
+  "opencode",
+  "hermes",
+  "pi",
+  "grok",
+  "zed",
+  "t3",
+  "t3-code",
+  "claude-desktop",
+];
+
+export const SETUP_HELP = [
+  "Usage:",
+  "  scout setup [--source-root <path>] [--default-harness <name>] [--context-root <path>] [--no-mcp] [--json]",
+  "  scout setup <host> [--plugin] [--shared] [--no-hooks] [--force] [--dry-run] [--json]",
+  "  scout setup agents-md [--dry-run | --remove]",
+  "  scout setup permissions [--server <name>]",
+  "",
+  "Configure project discovery, install bundled skills (scout, scout-computer, scout-skills),",
+  "register Scout MCP for detected hosts (skip with --no-mcp), and start the local broker.",
+  "Private app readiness is not required. Repeat --source-root to add workspace roots.",
+  "",
+  "Host quick setup (<host>):",
+  "  claude, codex, antigravity, cursor, opencode, hermes, pi, grok, zed, t3, claude-desktop",
+  "  Wires that host's skills, MCP server, hooks/statusline, and reports or installs (--plugin) its Scout plugin.",
+  "",
+  "Use scout doctor to inspect readiness without requesting setup.",
+  "",
+  QUICK_LINKS,
+].join("\n");
 
 function flagValue(args, index, flag) {
   const inline = args[index].startsWith(flag + "=");
@@ -322,9 +359,14 @@ export function parseSetupCommandOptions(args, defaultCurrentDirectory) {
   let currentDirectory = defaultCurrentDirectory;
   const sourceRoots = [];
   let defaultHarness = null;
+  let installMcp = true;
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
     if (arg === "--json") continue;
+    if (arg === "--no-mcp") {
+      installMcp = false;
+      continue;
+    }
     const flag = arg.split("=")[0];
     if (!["--context-root", "--source-root", "--default-harness"].includes(flag)) {
       throw new Error(`unexpected arguments for setup: ${args.join(" ")}`);
@@ -340,7 +382,7 @@ export function parseSetupCommandOptions(args, defaultCurrentDirectory) {
       defaultHarness = parsed.value;
     }
   }
-  return { currentDirectory, sourceRoots, defaultHarness };
+  return { currentDirectory, sourceRoots, defaultHarness, installMcp };
 }
 
 export const INSTALL_HELP = [
@@ -410,6 +452,8 @@ export function preflightLifecycle(argv, currentDirectory = process.cwd(), { run
   if (!["setup", "up", "desktop", "app"].includes(command)) return null;
   const isDesktop = command === "desktop" || command === "app";
   const appInstallVerb = isDesktop && APP_INSTALL_ACTIONS.includes(args.find((arg) => !arg.startsWith("-")));
+  const setupSubcommand = command === "setup" && typeof args[0] === "string" && SETUP_SUBCOMMANDS.includes(args[0].toLowerCase());
+  if (setupSubcommand) return null;
   if (appInstallVerb && (input.helpRequested || args.some(arg => ["help", "--help", "-h"].includes(arg)))) return INSTALL_HELP;
   if (input.helpRequested || args.includes("--help") || args.includes("-h") || (isDesktop && args.includes("help"))) {
     return isDesktop ? renderAppCommandHelp() : command === "up" ? UP_HELP : SETUP_HELP;

@@ -14,6 +14,14 @@ import { readOpenScoutSettings } from "@openscout/runtime/setup";
 import { resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
 import { ensureOperatorAttributionKey } from "@openscout/runtime/mesh";
 import { scoutTuiNeedsDownload, SCOUT_TUI_INSTALL_OFFER } from "./tui.ts";
+import { installScoutMcpForHosts } from "./mcp-install.ts";
+import {
+  ALL_AUTO_MCP_HOSTS,
+  buildSetupHostHints,
+  normalizeSetupHost,
+  runHostSetupCommand,
+  type HostMcpSetupOutcome,
+} from "./host-setup.ts";
 
 type SourceRootPrompt = (suggestedRoot: string, additionalRootCount: number) => Promise<string>;
 
@@ -125,6 +133,11 @@ are not on it and keep the harness's normal approval.`;
 
 async function runSetupSubcommand(context: ScoutCommandContext, args: string[]): Promise<boolean> {
   const sub = args[0];
+  const hostTarget = normalizeSetupHost(sub);
+  if (hostTarget) {
+    await runHostSetupCommand(context, hostTarget, args.slice(1));
+    return true;
+  }
   if (sub !== "agents-md" && sub !== "permissions") return false;
   const rest = args.slice(1);
   if (rest.includes("--help") || rest.includes("-h")) {
@@ -193,15 +206,35 @@ export async function runSetupCommand(context: ScoutCommandContext, args: string
   // Created once, owner-only; agents never receive it.
   const operatorKey = ensureOperatorAttributionKey(resolveOpenScoutSupportPaths().supportDirectory);
   const report = await runScoutSetup(options);
-  const completion = assessScoutSetupCompletion({ ...report,
+  let mcpOutcomes: HostMcpSetupOutcome[] = [];
+  if (options.installMcp) {
+    try {
+      mcpOutcomes = installScoutMcpForHosts({
+        env: context.env,
+        hosts: [...ALL_AUTO_MCP_HOSTS],
+        force: false,
+        dryRun: false,
+        context,
+      });
+    } catch {
+      mcpOutcomes = [];
+    }
+  }
+  const hostGuides = buildSetupHostHints(mcpOutcomes);
+  const fullReport = {
+    ...report,
+    ...(mcpOutcomes.length > 0 ? { mcp: mcpOutcomes } : {}),
+    ...(hostGuides.length > 0 ? { hostGuides } : {}),
+  };
+  const completion = assessScoutSetupCompletion({ ...fullReport,
     failures: [
-      ...report.scoutSkill.entries.filter((entry) => entry.status === "error")
+      ...fullReport.scoutSkill.entries.filter((entry) => entry.status === "error")
         .map((entry) => entry.error ?? `Skill install failed: ${entry.id}`),
-      ...(report.claudeStatusline.status === "error"
-        ? [report.claudeStatusline.error ?? "Claude statusline install failed"] : []),
+      ...(fullReport.claudeStatusline.status === "error"
+        ? [fullReport.claudeStatusline.error ?? "Claude statusline install failed"] : []),
     ],
   });
-  context.output.writeValue({ schema: "scout.setup.v2", ...report, ...completion }, (value) => renderScoutSetupReport(value, completion));
+  context.output.writeValue({ schema: "scout.setup.v2", ...fullReport, ...completion }, (value) => renderScoutSetupReport(value, completion));
   if (completion.outcome === "failed") process.exitCode = 1;
   // The runtime reads the key at start, so a running one needs a restart.
   if (context.output.mode !== "json" && operatorKey.created) {

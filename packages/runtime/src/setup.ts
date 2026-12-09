@@ -2124,6 +2124,7 @@ const SCOUT_SKILL_FILE_NAME = "SKILL.md";
 const BUNDLED_SCOUT_SKILLS = [
   { id: "scout", name: "scout-skill", title: "Scout harness skill" },
   { id: "scout-computer", name: "scout-computer-skill", title: "Scout Computer skill" },
+  { id: "scout-skills", name: "scout-skills-skill", title: "Scout Skills entry skill" },
 ] as const;
 
 const SETUP_MODULE_DIRECTORY = dirname(fileURLToPath(import.meta.url));
@@ -2215,9 +2216,19 @@ export type ScoutSkillInstallReport = {
   entries: ScoutSkillInstallEntry[];
 };
 
-export async function installScoutSkillToHarnesses(): Promise<ScoutSkillInstallReport> {
+export type InstallScoutSkillOptions = {
+  /** Restrict installation to specific skill target ids (e.g. `["claude"]`, `["codex"]`). */
+  targetIds?: readonly string[];
+  /** Preview which skill files would be installed without writing files or updating the ledger. */
+  dryRun?: boolean;
+};
+
+export async function installScoutSkillToHarnesses(
+  options: InstallScoutSkillOptions = {},
+): Promise<ScoutSkillInstallReport> {
   const primarySource = resolveScoutSkillSourcePath("scout");
   const entries: ScoutSkillInstallEntry[] = [];
+  const allowedTargets = options.targetIds ? new Set(options.targetIds) : null;
 
   for (const skill of BUNDLED_SCOUT_SKILLS) {
     const source = resolveScoutSkillSourcePath(skill.id);
@@ -2226,6 +2237,11 @@ export async function installScoutSkillToHarnesses(): Promise<ScoutSkillInstallR
 
     for (const installTarget of scoutSkillInstallTargets(skill.id)) {
       const { id, harness, target } = installTarget;
+      if (allowedTargets && !allowedTargets.has(id)) continue;
+      if (options.dryRun) {
+        entries.push({ id, skillId: skill.id, harness, target, status: "installed" });
+        continue;
+      }
       try {
         await mkdir(dirname(target), { recursive: true });
         await writeFile(target, content, "utf8");

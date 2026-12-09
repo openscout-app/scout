@@ -287,6 +287,8 @@ describe("setup inventory", () => {
 
     const installs = await readManagedInstalls();
     const skillInstalls = installs.filter((entry) => entry.name === "scout-skill");
+    const scoutSkillsInstalls = installs.filter((entry) => entry.name === "scout-skills-skill");
+    expect(scoutSkillsInstalls.some((entry) => entry.harness === "claude" && entry.targetPath?.endsWith("/.claude/skills/scout-skills/SKILL.md"))).toBe(true);
     expect(skillInstalls.map((entry) => entry.harness).filter(Boolean).sort()).toEqual([
       "claude",
       "codex",

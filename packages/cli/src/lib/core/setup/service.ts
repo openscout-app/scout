@@ -49,6 +49,18 @@ export type ScoutSetupReport = {
   catalog: Awaited<ReturnType<typeof loadHarnessCatalogSnapshot>>;
   scoutSkill: ScoutSkillInstallReport;
   claudeStatusline: ClaudeStatuslineInstallReport;
+  mcp?: Array<{
+    host: string;
+    status: "installed" | "already_installed" | "skipped" | "failed";
+    detail: string;
+  }>;
+  hostGuides?: Array<{
+    host: string;
+    label: string;
+    setupCommand: string;
+    pluginCommand: string | null;
+    agentGuideUrl: string;
+  }>;
 };
 
 export { loadScoutRuntimesReport, type ScoutRuntimesReport } from "./runtimes.ts";

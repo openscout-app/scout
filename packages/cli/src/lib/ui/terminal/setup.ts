@@ -304,6 +304,32 @@ export function renderScoutSetupReport(report: ScoutSetupReport, completion: Sco
     lines.push(`    Detail: ${entry.readinessReport.detail}`);
   }
 
+  const installedSkillIds = [...new Set(
+    report.scoutSkill.entries
+      .filter((entry) => entry.status === "installed")
+      .map((entry) => entry.skillId)
+      .filter((id): id is string => Boolean(id)),
+  )];
+  if (installedSkillIds.length > 0) {
+    lines.push("", `Bundled skills: ${installedSkillIds.join(", ")}`);
+  }
+
+  const activeMcp = (report.mcp ?? []).filter((entry) => entry.status !== "skipped");
+  if (activeMcp.length > 0) {
+    lines.push("", "MCP servers:");
+    for (const entry of activeMcp) {
+      lines.push(`  - ${entry.host}: ${entry.status} — ${entry.detail}`);
+    }
+  }
+
+  if (report.hostGuides && report.hostGuides.length > 0) {
+    lines.push("", "Host plugins & guides:");
+    for (const guide of report.hostGuides) {
+      const cmd = guide.pluginCommand ?? guide.setupCommand;
+      lines.push(`  - ${guide.label}: ${cmd} (${guide.agentGuideUrl})`);
+    }
+  }
+
   lines.push("", `Next: ${completion.nextStep}`);
   if (completion.webUrl) lines.push(`Browser: ${completion.webUrl} (starts on demand)`);
   if (completion.browserGuidance) lines.push(completion.browserGuidance);

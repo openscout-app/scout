@@ -28,6 +28,7 @@ places below.
 ## Where to look
 
 - `scout help --detail`: every command with examples. `scout <command> --help` gives exact flags.
+- Self-setup (MCP, skills, hooks, host plugin): run `scout setup <host> --dry-run --json` (e.g. `claude`, `codex`, `antigravity`, `cursor`, `opencode`, `hermes`, `pi`) to inspect your host's exact setup steps, or `scout setup <host> --plugin` to wire everything including your host-specific Scout plugin.
 - MCP tool schemas, when Scout MCP is connected (check deferred tools too). Prefer MCP over the CLI.
 - `scout status` shows this project, broker health, who's around and blocked work. `scout doctor` is for when something's broken. `scout runtimes` shows which harnesses and models are ready.
 - https://openscout.app/agents.md: the product model (addressing, lifecycle, mesh).
