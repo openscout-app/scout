@@ -41,6 +41,7 @@ export type ScoutCommandName =
   | "checkpoint"
   | "browser"
   | "computer"
+  | "sandbox"
   | "wm"
   | "down"
   | "doctor"
@@ -175,6 +176,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./browser.ts")).runBrowserCommand;
     case "computer":
       return (await import("./computer.ts")).runComputerCommand;
+    case "sandbox":
+      return (await import("./sandbox.ts")).runSandboxCommand;
     case "wm":
       return (await import("./wm.ts")).runWmCommand;
     case "down":

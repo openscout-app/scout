@@ -51,6 +51,13 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
     "drag": node(),
     "ocr": node(),
   }),
+  "sandbox": node("--all --dry-run", {
+    "doctor": node(),
+    "ls": node("--all"),
+    "list": node("--all"),
+    "describe": node(),
+    "reclaim": node("--dry-run"),
+  }),
   "wm": node("--display= --eval= --no-raise --region=", {
     "stage": node(),
     "run": node(),

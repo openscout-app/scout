@@ -1,0 +1,7 @@
+{
+  "path": "packages/runtime/src/sandbox/spawn.ts",
+  "symbol": "node:child_process",
+  "category": "process-lifecycle",
+  "reason": "single audited async stdio launcher for SandboxProvider.exec streaming processes (docker exec, container exec, host exec)",
+  "owner": "runtime"
+}

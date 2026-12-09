@@ -474,6 +474,23 @@ describe("BrokerLocalInvocationService", () => {
     expect(h.persistedFlights.at(-1)).toMatchObject({ state: "failed", error: expect.stringContaining("external placement") });
   });
 
+  test("sandbox requests refuse before endpoint resolution or host session reuse", async () => {
+    let resolutions = 0;
+    let invocations = 0;
+    const h = createHarness({
+      resolveEndpoint: async () => { resolutions++; return testEndpoint(); },
+      invokeEndpoint: async () => { invocations++; return { output: "should not run" }; },
+    });
+    h.seedFlight(testFlight());
+    await h.service.execute(testInvocation({ execution: { sandbox: { profile: "linux-clean" } } }));
+    expect(resolutions).toBe(0);
+    expect(invocations).toBe(0);
+    expect(h.persistedFlights.at(-1)).toMatchObject({
+      state: "failed",
+      error: expect.stringContaining("Sandbox execution is not yet wired"),
+    });
+  });
+
   test("queues when no runnable endpoint is available", async () => {
     const harness = createHarness({ endpoint: undefined, now: 11_000 });
 

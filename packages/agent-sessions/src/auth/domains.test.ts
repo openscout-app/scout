@@ -99,4 +99,23 @@ describe("harness auth models", () => {
     expect(claude?.provisionCommand).toBe("claude setup-token");
     expect(claude?.unportable).toContain("~/.claude/.credentials.json");
   });
+
+  test("codex marks rotating auth.json unportable and advertises device-auth login", () => {
+    const codex = harnessAuthModel("codex");
+    expect(codex?.domains).toEqual(["openai"]);
+    expect(codex?.login?.command).toBe("codex login --device-auth");
+    const authFile = codex?.credentials.find(
+      (credential) => credential.kind === "file" && credential.path === "~/.codex/auth.json",
+    );
+    expect(authFile?.kind === "file" && authFile.portable).toBe(false);
+    expect(secretEnvKeys()).toContain("CODEX_ACCESS_TOKEN");
+  });
+
+  test("antigravity marks local sign-in unportable for Linux sandboxes", () => {
+    const agy = harnessAuthModel("antigravity");
+    expect(agy?.mode).toBe("delegated");
+    expect(agy?.login?.command).toBe("agy acp --login");
+    const manifest = portableCredentialManifest().find((entry) => entry.harness === "antigravity");
+    expect(manifest?.portableEnvKeys).toEqual([]);
+  });
 });
