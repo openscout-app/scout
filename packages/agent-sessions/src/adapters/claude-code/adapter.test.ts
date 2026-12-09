@@ -641,7 +641,7 @@ for await (const line of rl) {
     return JSON.parse(readFileSync(record, "utf8")) as { args: string[]; message: { message: { content: unknown } } };
   }
 
-  test("launches a one-shot call with no tools, no MCP config of the user's, and no transcript", async () => {
+  test("launches a single-prompt call with no tools, no MCP config of the user's, and no transcript", async () => {
     const { args } = await launchRecorded({ tools: "", strictMcpConfig: true, persistSession: false }, { text: "hi" });
     expect(args).toContain("--strict-mcp-config");
     expect(args).toContain("--no-session-persistence");

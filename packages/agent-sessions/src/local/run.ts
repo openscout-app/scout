@@ -1,5 +1,5 @@
 /**
- * One-shot completions on a local harness: a title, a summary, a caption, a
+ * One prompt, one answer, on a local harness: a title, a summary, a caption, a
  * classification. One call, safe by default, and honest about what each
  * harness can do.
  *
@@ -22,9 +22,9 @@ import {
   type LocalAgentUsage,
 } from "./index.js";
 
-/** What a one-shot call may use. `least` is the tightest level the harness offers. */
+/** What `run()` may use. `least` is the tightest level the harness offers. */
 export type RunTools = "none" | "read" | "least";
-export type RunToolsApplied = "none" | "read" | "ask-denied";
+export type ToolLevel = "none" | "read" | "ask-denied";
 
 export type RunOptions = {
   harness: LocalAgentHarness;
@@ -57,7 +57,7 @@ export type RunResult = {
   /** The model the harness reported, or the one asked for. */
   model?: string;
   /** The tool level the call actually ran with. */
-  tools: RunToolsApplied;
+  tools: ToolLevel;
   usage?: LocalAgentUsage;
   durationMs: number;
 };
@@ -82,10 +82,10 @@ export class HarnessError extends Error {
   }
 }
 
-/** What a harness can honour in a one-shot call. */
+/** What a harness can honour in `run()`. */
 export type RunCapabilities = {
   /** Tool levels it can run with, tightest first. `ask-denied` only refuses tools that ask permission. */
-  tools: RunToolsApplied[];
+  tools: ToolLevel[];
   mcpNone: boolean;
   historyNone: boolean;
   images: boolean;
@@ -148,17 +148,17 @@ export function runCapabilities(harness: LocalAgentHarness): RunCapabilities {
 const DEFAULT_TIMEOUT_MS = 90_000;
 
 /** Check every setting against the harness before anything starts. */
-function plan(options: RunOptions): { tools: RunToolsApplied; caps: RunCapabilities } {
+function plan(options: RunOptions): { tools: ToolLevel; caps: RunCapabilities } {
   const { harness } = options;
   const caps = runCapabilities(harness);
   const refuse = (what: string): never => {
-    throw new HarnessError("unsupported_option", harness, `${harness} cannot ${what} in a one-shot call.`);
+    throw new HarnessError("unsupported_option", harness, `${harness} cannot ${what} in run().`);
   };
 
   const wanted = options.tools ?? "least";
   const tools = wanted === "least" ? caps.tools[0] : caps.tools.find((level) => level === wanted);
   if (!tools) {
-    refuse(wanted === "least" ? "run one-shot calls" : `run with tools "${wanted}"${caps.tools.length ? ` (it offers ${caps.tools.join(", ")})` : ""}`);
+    refuse(wanted === "least" ? "answer a single prompt" : `run with tools "${wanted}"${caps.tools.length ? ` (it offers ${caps.tools.join(", ")})` : ""}`);
   }
   if ((options.mcp ?? "none") === "none" && !caps.mcpNone) {
     refuse('keep the user\'s MCP servers out; pass mcp: "inherit" to accept them');
@@ -169,10 +169,10 @@ function plan(options: RunOptions): { tools: RunToolsApplied; caps: RunCapabilit
   if (options.images?.length && !caps.images) refuse("take images");
   if (options.model && !caps.model) refuse("choose a model");
   if (options.effort && !caps.effort) refuse("set reasoning effort");
-  return { tools: tools as RunToolsApplied, caps };
+  return { tools: tools as ToolLevel, caps };
 }
 
-function adapterOptionsFor(harness: LocalAgentHarness, tools: RunToolsApplied, options: RunOptions): Record<string, unknown> {
+function adapterOptionsFor(harness: LocalAgentHarness, tools: ToolLevel, options: RunOptions): Record<string, unknown> {
   const mcpNone = (options.mcp ?? "none") === "none";
   const historyNone = (options.history ?? "none") === "none";
   if (harness === "claude") {

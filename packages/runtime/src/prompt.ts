@@ -1,5 +1,5 @@
 /**
- * One-shot prompts through the operator's own coding agents, Claude Code or
+ * `scout -p`: one prompt, one answer, through the operator's own coding agents, Claude Code or
  * Codex, by agent-sessions' `run()`. Nothing is stored: no Scout record,
  * no harness session. The harness that runs pays from its own plan.
  *
@@ -14,62 +14,62 @@ import { normalizeCodexModelValue, run } from "@openscout/agent-sessions/local";
 
 import type { RuntimeEnv } from "./portable-types.js";
 
-export const ONE_SHOT_PROMPT_SCHEMA = "scout.prompt/v1";
-export const ONE_SHOT_HARNESSES = ["claude", "codex"] as const;
-export type OneShotHarness = typeof ONE_SHOT_HARNESSES[number];
-export const ONE_SHOT_ACCESS = ["none", "read"] as const;
-export type OneShotAccess = typeof ONE_SHOT_ACCESS[number];
+export const PROMPT_SCHEMA = "scout.prompt/v1";
+export const PROMPT_HARNESSES = ["claude", "codex"] as const;
+export type PromptHarness = typeof PROMPT_HARNESSES[number];
+export const PROMPT_ACCESS = ["none", "read"] as const;
+export type PromptAccess = typeof PROMPT_ACCESS[number];
 
-/** Mid-tier models: quick enough for a one-shot, able enough for most asks. */
-export const ONE_SHOT_DEFAULT_MODELS: Record<OneShotHarness, string> = {
+/** Mid-tier models: quick enough for a single prompt, able enough for most asks. */
+export const PROMPT_DEFAULT_MODELS: Record<PromptHarness, string> = {
   claude: "sonnet",
   codex: "gpt-6-luna",
 };
-export const ONE_SHOT_DEFAULT_TIMEOUT_MS = 180_000;
+export const PROMPT_TIMEOUT_MS = 180_000;
 
-export type OneShotPromptInput = {
+export type PromptInput = {
   prompt: string;
   /** Replaces the harness system prompt (Claude) or leads the prompt (Codex). */
   system?: string | null;
   /** Pin one harness; no fallback then. Omitted: `order`, then the other. */
-  harness?: OneShotHarness | null;
+  harness?: PromptHarness | null;
   /** Model id or shorthand (`sonnet`, `astra`, `5.5`). A model implies its harness. */
   model?: string | null;
   /** Reasoning effort (`low` … `max`; Codex also `ultra`). Omitted: the harness default. */
   effort?: string | null;
-  access?: OneShotAccess;
+  access?: PromptAccess;
   /** The folder `read` access may read. Defaults to the process cwd. */
   cwd?: string;
   /** Harness order to try when none is pinned, most room first. */
-  order?: readonly OneShotHarness[];
+  order?: readonly PromptHarness[];
   timeoutMs?: number;
   signal?: AbortSignal;
   env?: RuntimeEnv;
 };
 
-export type OneShotPromptUsage = { inputTokens: number; outputTokens: number; costUsd: number | null };
-export type OneShotPromptAttempt = { harness: OneShotHarness; error: string };
-export type OneShotPromptResult = {
-  schema: typeof ONE_SHOT_PROMPT_SCHEMA;
+export type PromptUsage = { inputTokens: number; outputTokens: number; costUsd: number | null };
+export type PromptAttempt = { harness: PromptHarness; error: string };
+export type PromptResult = {
+  schema: typeof PROMPT_SCHEMA;
   text: string;
-  harness: OneShotHarness;
+  harness: PromptHarness;
   model: string;
-  access: OneShotAccess;
+  access: PromptAccess;
   durationMs: number;
-  usage: OneShotPromptUsage | null;
+  usage: PromptUsage | null;
   /** Harnesses tried before this one, and why each failed. */
-  fallbacks: OneShotPromptAttempt[];
+  fallbacks: PromptAttempt[];
 };
 
-export class OneShotPromptError extends Error {
-  constructor(message: string, readonly attempts: OneShotPromptAttempt[]) {
+export class PromptError extends Error {
+  constructor(message: string, readonly attempts: PromptAttempt[]) {
     super(message);
-    this.name = "OneShotPromptError";
+    this.name = "PromptError";
   }
 }
 
 /** The harness a model name belongs to, or null when the name does not say. */
-export function oneShotHarnessForModel(model: string | null | undefined): OneShotHarness | null {
+export function harnessForModel(model: string | null | undefined): PromptHarness | null {
   const value = model?.trim().toLowerCase();
   if (!value) return null;
   if (/^(claude|opus|sonnet|haiku|fable)\b/u.test(value)) return "claude";
@@ -77,36 +77,36 @@ export function oneShotHarnessForModel(model: string | null | undefined): OneSho
   return null;
 }
 
-export function normalizeOneShotModel(harness: OneShotHarness, model: string | null | undefined): string {
+export function resolvePromptModel(harness: PromptHarness, model: string | null | undefined): string {
   const trimmed = model?.trim();
-  if (!trimmed) return ONE_SHOT_DEFAULT_MODELS[harness];
+  if (!trimmed) return PROMPT_DEFAULT_MODELS[harness];
   return harness === "codex" ? normalizeCodexModelValue(trimmed) ?? trimmed : trimmed;
 }
 
 /** Which harnesses to try, in order. A pinned harness or a model's harness is tried alone. */
-export function planOneShotHarnesses(input: Pick<OneShotPromptInput, "harness" | "model" | "order">): OneShotHarness[] {
-  const pinned = input.harness ?? oneShotHarnessForModel(input.model);
+export function planPromptHarnesses(input: Pick<PromptInput, "harness" | "model" | "order">): PromptHarness[] {
+  const pinned = input.harness ?? harnessForModel(input.model);
   if (input.harness && input.model) {
-    const implied = oneShotHarnessForModel(input.model);
+    const implied = harnessForModel(input.model);
     if (implied && implied !== input.harness) {
-      throw new OneShotPromptError(`model ${input.model} is a ${implied} model, not ${input.harness}`, []);
+      throw new PromptError(`model ${input.model} is a ${implied} model, not ${input.harness}`, []);
     }
   }
   if (pinned) return [pinned];
-  const order = (input.order ?? []).filter((harness): harness is OneShotHarness => ONE_SHOT_HARNESSES.includes(harness));
-  return [...new Set([...order, ...ONE_SHOT_HARNESSES])];
+  const order = (input.order ?? []).filter((harness): harness is PromptHarness => PROMPT_HARNESSES.includes(harness));
+  return [...new Set([...order, ...PROMPT_HARNESSES])];
 }
 
-type Attempt = { text: string; model: string; usage: OneShotPromptUsage | null };
+type Attempt = { text: string; model: string; usage: PromptUsage | null };
 type Run = typeof run;
 
-/** One harness, one answer, through agent-sessions' one-shot call. */
+/** One harness, one answer, through agent-sessions' `run()`. */
 async function runHarness(
   runTurn: Run,
-  harness: OneShotHarness,
-  input: OneShotPromptInput,
+  harness: PromptHarness,
+  input: PromptInput,
   model: string,
-  access: OneShotAccess,
+  access: PromptAccess,
   env: RuntimeEnv,
   timeoutMs: number,
 ): Promise<Attempt> {
@@ -135,29 +135,29 @@ async function runHarness(
 }
 
 /** One prompt, one answer. Tries the planned harnesses in order until one answers. */
-export async function runOneShotPrompt(
-  input: OneShotPromptInput,
+export async function runPrompt(
+  input: PromptInput,
   dependencies: { run?: Run } = {},
-): Promise<OneShotPromptResult> {
-  if (!input.prompt.trim()) throw new OneShotPromptError("prompt is empty", []);
+): Promise<PromptResult> {
+  if (!input.prompt.trim()) throw new PromptError("prompt is empty", []);
   const access = input.access ?? "none";
-  if (!ONE_SHOT_ACCESS.includes(access)) throw new OneShotPromptError(`unknown access: ${access} (none or read)`, []);
+  if (!PROMPT_ACCESS.includes(access)) throw new PromptError(`unknown access: ${access} (none or read)`, []);
   const env = input.env ?? process.env;
-  const timeoutMs = input.timeoutMs ?? ONE_SHOT_DEFAULT_TIMEOUT_MS;
-  const plan = planOneShotHarnesses(input);
-  const fallbacks: OneShotPromptAttempt[] = [];
+  const timeoutMs = input.timeoutMs ?? PROMPT_TIMEOUT_MS;
+  const plan = planPromptHarnesses(input);
+  const fallbacks: PromptAttempt[] = [];
   const started = Date.now();
   for (const harness of plan) {
     if (input.signal?.aborted) break;
-    const model = normalizeOneShotModel(harness, input.model);
+    const model = resolvePromptModel(harness, input.model);
     try {
       const result = await runHarness(dependencies.run ?? run, harness, input, model, access, env, timeoutMs);
-      return { schema: ONE_SHOT_PROMPT_SCHEMA, text: result.text, harness, model: result.model, access,
+      return { schema: PROMPT_SCHEMA, text: result.text, harness, model: result.model, access,
         durationMs: Date.now() - started, usage: result.usage, fallbacks };
     } catch (error) {
       fallbacks.push({ harness, error: error instanceof Error ? error.message : String(error) });
     }
   }
   const detail = fallbacks.map(attempt => `${attempt.harness}: ${attempt.error}`).join("; ");
-  throw new OneShotPromptError(detail || "cancelled", fallbacks);
+  throw new PromptError(detail || "cancelled", fallbacks);
 }

@@ -162,7 +162,7 @@ export class ClaudeCodeAdapter extends BaseAdapter {
       }
     }
 
-    // `persistSession: false` writes no transcript, so one-shot calls never
+    // `persistSession: false` writes no transcript, so single-prompt calls never
     // appear as sessions. `sessionId` instead names the transcript to write.
     if (this.config.options?.["persistSession"] === false) {
       args.push("--no-session-persistence");

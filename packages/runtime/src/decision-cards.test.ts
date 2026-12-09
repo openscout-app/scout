@@ -175,7 +175,7 @@ describe("synthesis plumbing", () => {
     expect(decisionSynthesisConfigured({ SCOUT_DECISION_SYNTHESIS: "off" })).toBe(false);
   });
 
-  test("one Claude one-shot per card: small model, low effort, no tools, the shape in the system prompt", async () => {
+  test("one Claude run() per card: small model, low effort, no tools, the shape in the system prompt", async () => {
     const calls: Array<Parameters<typeof run>[0]> = [];
     const fake = (async (options: Parameters<typeof run>[0]) => {
       calls.push(options);

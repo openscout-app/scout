@@ -1156,7 +1156,7 @@ export {
   type RunOptions,
   type RunResult,
   type RunTools,
-  type RunToolsApplied,
+  type ToolLevel,
   type HarnessErrorKind,
   type RunCapabilities,
 } from "./run.js";

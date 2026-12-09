@@ -15,7 +15,7 @@ export * from "../tail/index.js";
 export * from "../pi-rpc.js";
 export * from "../claude-stream-json.js";
 export * from "../claude-statusline.js";
-export * from "../one-shot-prompt.js";
+export * from "../prompt.js";
 export * from "../tool-resolution.js";
 export * from "../broker-runtime-profiles.js";
 export * from "../runtime-list-preferences.js";
