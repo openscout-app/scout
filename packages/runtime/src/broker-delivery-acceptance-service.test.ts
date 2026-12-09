@@ -1972,3 +1972,121 @@ test("a legacy project ask to managed tmux Claude requires a task reply, not its
   });
   expect(h.dispatchedInvocations[0]?.metadata?.completionFlightId).toBe("flight-1");
 });
+
+test("fresh sandbox project ask persists a durable sandbox-only actor and dispatches on an empty project roster", async () => {
+  const { mkdtempSync, rmSync, realpathSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { BrokerInvocationDispatchService } = await import("./broker-invocation-dispatch-service.js");
+
+  const projectDir = mkdtempSync(join(tmpdir(), "scout-sbx-unregistered-proj-"));
+  try {
+    const canonicalProject = realpathSync(projectDir);
+    const snapshot = testSnapshot({ agents: {}, endpoints: {} });
+    let cardlessCalls = 0;
+    const h = createHarness({
+      snapshot,
+      createCardlessProjectSession: async () => {
+        cardlessCalls += 1;
+        throw new Error("should not allocate a host cardless session for a sandbox project ask");
+      },
+    });
+
+    const delivered = await h.service.accept({
+      requestId: "sandbox-fresh-proj-1",
+      body: "Audit tests",
+      intent: "consult",
+      target: { kind: "project_path", projectPath: projectDir },
+      caller: { actorId: "operator", nodeId: "node-1" },
+      execution: { harness: "codex", sandbox: { profile: "linux-clean" } },
+    });
+
+    expect(cardlessCalls).toBe(0);
+    expect(delivered).toMatchObject({ kind: "delivery", accepted: true });
+    expect(h.acceptedInvocations).toHaveLength(1);
+    const inv = h.acceptedInvocations[0]!;
+    expect(inv.targetAgentId).toStartWith("sbx.project.");
+    expect(inv.metadata?.brokerAuthorizedProjectRoot).toBe(canonicalProject);
+    expect(snapshot.actors[inv.targetAgentId]).toMatchObject({
+      id: inv.targetAgentId,
+      kind: "agent",
+      metadata: expect.objectContaining({
+        sandboxTarget: true,
+        projectRoot: canonicalProject,
+      }),
+    });
+
+    // Simulate dispatch after acceptance (even after restart where only durable actors remain):
+    let launchedLocal: import("@openscout/protocol").InvocationRequest | undefined;
+    let failedDetail: string | undefined;
+    const flight: import("@openscout/protocol").FlightRecord = {
+      id: "flt-sbx-1",
+      invocationId: inv.id,
+      requesterId: inv.requesterId,
+      targetAgentId: inv.targetAgentId,
+      state: "queued",
+      summary: "queued",
+      startedAt: Date.now(),
+    };
+    const dispatcher = new BrokerInvocationDispatchService({
+      nodeId: "node-1",
+      runtime: {
+        actor: (id) => snapshot.actors[id],
+        agent: () => undefined,
+        node: () => undefined,
+        flightForInvocation: (id) => (id === inv.id ? flight : undefined),
+        snapshot: () => testSnapshot({ actors: snapshot.actors, agents: {}, endpoints: {} }),
+      },
+      launchLocalInvocation: (req) => { launchedLocal = req; },
+      enqueuePeerInvocation: async () => {},
+      describeRemoteAuthorityIssue: () => null,
+      recordFlight: async (next) => {
+        if (next.state === "failed") failedDetail = next.error;
+      },
+      postInvocationStatusMessage: async () => {},
+      deliverInvocationResult: async () => {},
+    } as never);
+
+    await dispatcher.dispatchAcceptedInvocation(inv);
+    expect(failedDetail).toBeUndefined();
+    expect(launchedLocal?.id).toBe(inv.id);
+
+    // Second queued ask for the SAME project with a DIFFERENT profile must not overwrite
+    // the shared actor's policy or break the first ask's validation.
+    const delivered2 = await h.service.accept({
+      requestId: "sandbox-fresh-proj-2",
+      body: "Run alternate profile",
+      intent: "consult",
+      target: { kind: "project_path", projectPath: projectDir },
+      caller: { actorId: "operator", nodeId: "node-1" },
+      execution: { harness: "codex", sandbox: { profile: "linux-alt" } },
+    });
+    expect(delivered2).toMatchObject({ kind: "delivery", accepted: true });
+    expect(h.acceptedInvocations).toHaveLength(2);
+    const inv2 = h.acceptedInvocations[1]!;
+    expect(inv2.targetAgentId).toBe(inv.targetAgentId);
+    expect(snapshot.actors[inv.targetAgentId]?.metadata?.sandbox).toEqual({
+      require: { boundary: ["container", "vm", "remote_vm"] },
+    });
+
+    const { SandboxManager, OciSandboxProvider } = await import("./sandbox/index.js");
+    const readyOci = new OciSandboxProvider({
+      runCommand: async () => ({ stdout: "27.4.0|orbstack\n", stderr: "", exitCode: 0 }),
+    });
+    const manager = new SandboxManager({
+      ownerNodeId: "node-1",
+      providers: [readyOci],
+      profiles: {
+        "linux-clean": { provider: "oci", image: "ghcr.io/openscout/a:1", network: "none" },
+        "linux-alt": { provider: "oci", image: "ghcr.io/openscout/b:1", network: "none" },
+      },
+    });
+    const actorPolicy = snapshot.actors[inv.targetAgentId]?.metadata?.sandbox as import("@openscout/protocol").SandboxRequest;
+    const dec1 = await manager.resolveAndValidate({ agentSandbox: actorPolicy, askSandbox: inv.execution?.sandbox });
+    const dec2 = await manager.resolveAndValidate({ agentSandbox: actorPolicy, askSandbox: inv2.execution?.sandbox });
+    expect(dec1).toMatchObject({ mode: "sandboxed", profile: "linux-clean" });
+    expect(dec2).toMatchObject({ mode: "sandboxed", profile: "linux-alt" });
+  } finally {
+    rmSync(projectDir, { recursive: true, force: true });
+  }
+});

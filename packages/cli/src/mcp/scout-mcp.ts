@@ -5394,11 +5394,38 @@ export function createScoutMcpServer(options: {
         model: z.string().min(1).optional(),
         reasoningEffort: z.enum(SCOUT_REASONING_EFFORTS).optional(),
         placement: z
-          .enum(["background", "foreground", "attached"])
+          .enum(["background", "foreground", "attached", "sandboxed"])
           .optional()
           .describe(
-            "Where a newly created harness session lives. Background is Scout-managed (default); foreground is openable in the operator's native harness UI. Codex supports foreground. Attached means a terminal-backed session; an existing session must already match the requested placement.",
+            "Where a newly created harness session lives. Background is Scout-managed (default); foreground is openable in the operator's native harness UI. Codex supports foreground. Attached means a terminal-backed session; sandboxed runs inside a leased sandbox provider.",
           ),
+        sandbox: z
+          .union([
+            z.string().min(1).refine(
+              (value) => value === "none" || /^[a-z0-9][a-z0-9._-]{0,63}$/.test(value),
+              "invalid sandbox profile name",
+            ),
+            z.object({
+              profile: z.string().min(1).refine(
+                (value) => value === "none" || /^[a-z0-9][a-z0-9._-]{0,63}$/.test(value),
+                "invalid sandbox profile name",
+              ).optional(),
+              require: z.object({
+                boundary: z.array(z.enum(["none", "process", "container", "vm", "remote_vm"])).optional(),
+                sharedKernelWithHost: z.literal(false).optional(),
+                filesystem: z.enum(["host_shared", "readonly_bind", "copy_in"]).optional(),
+                network: z.enum(["open", "egress_allowlist", "none"]).optional(),
+                hostLoopbackReachable: z.literal(false).optional(),
+                lanReachable: z.literal(false).optional(),
+                tailnetReachable: z.literal(false).optional(),
+                credentials: z.array(z.enum(["host_ambient", "proxied", "sandbox_signin", "injected_bearer", "none"])).optional(),
+                gui: z.enum(["none", "virtual_display", "macos_desktop"]).optional(),
+                ports: z.boolean().optional(),
+              }).strict().optional(),
+            }).strict(),
+          ])
+          .optional()
+          .describe("Optional sandbox profile name (or { profile, require } requirements) resolved fail-closed on the target host."),
         workspace: z.enum(["same", "new_worktree"]).optional(),
         session: z
           .enum(["reuse", "new"])
@@ -5455,6 +5482,7 @@ export function createScoutMcpServer(options: {
       model,
       reasoningEffort,
       placement,
+      sandbox: inputSandbox,
       workspace,
       session,
       wait,
@@ -5552,8 +5580,11 @@ export function createScoutMcpServer(options: {
         : await prepareDecision(decision, resolvedCurrentDirectory);
       const task = { version: 1 as const, operator, ref, continue: predecessor, cancel, fyi, notify, defaultAction, options: answerOptions, permission, because, skill, window,
         ...(taskCallback ? { callback: taskCallback } : {}), ...(taskDecision ? { decision: taskDecision.decision } : {}), ...(subject ? { subject } : {}) };
+      const resolvedSandbox = typeof inputSandbox === "string"
+        ? { profile: inputSandbox }
+        : inputSandbox;
       validateTaskAsk(task, { to: targetTo, channel, capability: !predecessor && Boolean(targetProjectPath || effectiveProfile),
-        execution: Boolean(effectiveRuntime || harness || model || reasoningEffort || placement || effectiveOnHost || projectPath || effectiveProfile || shouldResolveRole || workspace === "new_worktree" || session === "new"), relation: Boolean(relation),
+        execution: Boolean(effectiveRuntime || harness || model || reasoningEffort || placement || resolvedSandbox || effectiveOnHost || projectPath || effectiveProfile || shouldResolveRole || workspace === "new_worktree" || session === "new"), relation: Boolean(relation),
         decisionImages: taskDecision?.images.length ?? 0 });
       const taskImage = image ? await readTaskImage(resolve(resolvedCurrentDirectory, image)) : undefined;
       let structuredContent: ScoutAskReceipt = crewResolution && !crewResolution.ok
@@ -5621,6 +5652,7 @@ export function createScoutMcpServer(options: {
             ...(resolvedModel ? { model: resolvedModel } : {}),
             ...(resolvedReasoningEffort ? { reasoningEffort: resolvedReasoningEffort } : {}),
             ...(placement ? { placement } : {}),
+            ...(resolvedSandbox ? { sandbox: resolvedSandbox } : {}),
             ...(effectiveRuntime ? { runtimeLiteral: effectiveRuntime } : {}),
             ...(crewResolution?.ok ? { crewRole: crewResolution.role } : {}),
             ...((effectiveRuntime || harness || model || reasoningEffort) ? {

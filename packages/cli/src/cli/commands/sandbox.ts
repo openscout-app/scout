@@ -1,17 +1,17 @@
 import { existsSync } from "node:fs";
 import { hostname } from "node:os";
-import { join } from "node:path";
 import { parseArgs } from "node:util";
 import {
   defaultSandboxLeaseDbPath,
   loadSandboxProfiles,
+  resolveOpenScoutStateDirectory,
   resolveStableLocalNodeId,
   SandboxLeaseStore,
   SandboxManager,
   type SandboxReclaimReport,
 } from "@openscout/runtime";
 import type { SandboxLease, SandboxProviderHealth } from "@openscout/protocol";
-import { defaultScoutContextDirectory, type ScoutCommandContext } from "../context.ts";
+import type { ScoutCommandContext } from "../context.ts";
 
 const SANDBOX_USAGE = [
   "Usage: scout sandbox <subcommand> [options]",
@@ -22,11 +22,11 @@ const SANDBOX_USAGE = [
   "  describe <profile> [--json]          Show effective capability & enforcement claims for a profile",
   "  reclaim [--dry-run] [--json]         Reconcile orphaned sandbox resources without deleting dirty work",
   "",
-  "Configure profiles in ~/.openscout/config.json (under sandbox.profiles) or ./bindings.local.json (under sandboxProfiles).",
+  "Configure profiles in ~/.openscout/config.json (under sandbox.profiles).",
 ].join("\n");
 
-function resolveSupportDir(ctx: ScoutCommandContext): string | undefined {
-  return ctx.env.OPENSCOUT_SUPPORT_DIRECTORY?.trim() || undefined;
+function resolveSupportDir(ctx: ScoutCommandContext): string {
+  return resolveOpenScoutStateDirectory(ctx.env);
 }
 
 function resolveOwnerNodeId(ctx: ScoutCommandContext): string {
@@ -40,14 +40,12 @@ function resolveOwnerNodeId(ctx: ScoutCommandContext): string {
 
 function buildManager(
   ctx: ScoutCommandContext,
-  options: { openStore?: boolean; bindingsPath?: string } = {},
+  options: { openStore?: boolean } = {},
 ): { manager: SandboxManager; store?: SandboxLeaseStore } {
-  const cwd = defaultScoutContextDirectory(ctx);
-  const bindingsPath = options.bindingsPath ?? join(cwd, "bindings.local.json");
-  const profiles = loadSandboxProfiles({
-    bindingsPath: existsSync(bindingsPath) ? bindingsPath : undefined,
-  });
-  const dbPath = ctx.env.OPENSCOUT_SANDBOX_DB_PATH?.trim() || defaultSandboxLeaseDbPath(resolveSupportDir(ctx));
+  // Match broker-daemon: load profiles only from trusted host config (~/.openscout/config.json),
+  // never from an untrusted caller-selected repository directory.
+  const profiles = loadSandboxProfiles();
+  const dbPath = defaultSandboxLeaseDbPath(resolveSupportDir(ctx));
   // Never auto-create an empty lease DB on reclaim; missing DB must refuse destructive reclamation.
   const store = options.openStore && existsSync(dbPath) ? new SandboxLeaseStore(dbPath) : undefined;
   const manager = new SandboxManager({
@@ -136,7 +134,7 @@ export async function runSandboxCommand(
       ctx.output.writeText("Usage: scout sandbox ls [--all] [--json]");
       return;
     }
-    const dbPath = ctx.env.OPENSCOUT_SANDBOX_DB_PATH?.trim() || defaultSandboxLeaseDbPath(resolveSupportDir(ctx));
+    const dbPath = defaultSandboxLeaseDbPath(resolveSupportDir(ctx));
     if (!existsSync(dbPath)) {
       ctx.output.writeValue([] as SandboxLease[], renderLeases);
       return;

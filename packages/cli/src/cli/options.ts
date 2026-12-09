@@ -17,6 +17,8 @@ import {
   parseScoutComposerRouteTarget,
   resolveRuntimeProfileFromTo,
   SCOUT_RESERVED_RUNTIME_PROFILE_IDS,
+  validateSandboxProfileName,
+  type SandboxRequest,
 } from "@openscout/protocol";
 
 import { ScoutCliError } from "./errors.ts";
@@ -85,7 +87,8 @@ export type ScoutAskCommandOptions = ContextRootOptions & {
   session?: "new";
   timeoutSeconds?: number;
   replyMode?: "inline" | "notify" | "none";
-  placement?: "background" | "foreground" | "attached";
+  placement?: "background" | "foreground" | "attached" | "sandboxed";
+  sandbox?: SandboxRequest;
   labels?: string[];
   message: string;
   promptFile?: string;
@@ -925,6 +928,7 @@ export function parseAskCommandOptions(
   let timeoutSeconds: number | undefined;
   let replyMode: ScoutAskCommandOptions["replyMode"];
   let placement: ScoutAskCommandOptions["placement"];
+  let sandbox: SandboxRequest | undefined;
   let promptFile: string | undefined;
   let callbackFile: string | undefined;
   let decisionFile: string | undefined;
@@ -1131,9 +1135,27 @@ export function parseAskCommandOptions(
       replyMode = "none";
       continue;
     }
+    if (current === "--sandbox" || current.startsWith("--sandbox=")) {
+      const value = parseAskFlagValue(parsed.args, index, "--sandbox");
+      const trimmed = value.value.trim();
+      if (trimmed !== "none" && !validateSandboxProfileName(trimmed)) {
+        throw new ScoutCliError(`invalid sandbox profile: ${value.value}`);
+      }
+      if (sandbox && sandbox.profile !== trimmed) {
+        throw new ScoutCliError(`conflicting sandbox profile: ${sandbox.profile} and ${trimmed}`);
+      }
+      sandbox = { profile: trimmed };
+      index = value.nextIndex;
+      continue;
+    }
     if (current === "--placement" || current.startsWith("--placement=")) {
       const value = parseAskFlagValue(parsed.args, index, "--placement");
-      if (value.value !== "background" && value.value !== "foreground" && value.value !== "attached") {
+      if (
+        value.value !== "background"
+        && value.value !== "foreground"
+        && value.value !== "attached"
+        && value.value !== "sandboxed"
+      ) {
         throw new ScoutCliError(`invalid placement: ${value.value}`);
       }
       if (placement && placement !== value.value) {
@@ -1260,6 +1282,9 @@ export function parseAskCommandOptions(
   if ((aliasProject || aliasHost) && parseScoutComposerRouteTarget(targetLabel ?? "")?.kind !== "route_alias") {
     throw new ScoutCliError("--alias-project/--alias-host require --to alias:<name>");
   }
+  if (sandbox && sandbox.profile !== "none" && placement === "foreground") {
+    throw new ScoutCliError("--sandbox cannot be combined with --placement foreground");
+  }
 
   return {
     currentDirectory: parsed.currentDirectory,
@@ -1297,6 +1322,7 @@ export function parseAskCommandOptions(
     timeoutSeconds,
     replyMode,
     placement,
+    ...(sandbox ? { sandbox } : {}),
     ...(labels.length ? { labels } : {}),
     message,
     promptFile,

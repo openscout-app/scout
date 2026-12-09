@@ -470,34 +470,47 @@ export class SandboxLeaseStore {
       if (input.resourceId && current.resourceId && current.resourceId !== input.resourceId) {
         return null;
       }
-      if (current.state === "orphaned_with_changes" || current.state === "reclaiming") {
+      if (current.state === "orphaned_with_changes") {
         return null;
       }
-      const isExpired =
-        input.now >= current.expiresAt
-        || input.now >= current.lastHeartbeatAt + current.idleTtlMs;
-      const isTerminal =
-        current.state === "released"
-        || current.state === "failed"
-        || current.state === "lost";
-      if (!isExpired && !isTerminal) {
-        return null;
+      const reclaimStaleGraceMs = 60_000;
+      const wasDestroying = current.state === "destroying";
+      if (current.state === "reclaiming" || wasDestroying) {
+        // Only recover a stale cleanup/destroy claim left behind by a crashed daemon/executor.
+        if (input.now < current.lastHeartbeatAt + reclaimStaleGraceMs) {
+          return null;
+        }
+      } else {
+        const isExpired =
+          input.now >= current.expiresAt
+          || input.now >= current.lastHeartbeatAt + current.idleTtlMs;
+        const isTerminal =
+          current.state === "released"
+          || current.state === "failed"
+          || current.state === "lost";
+        if (!isExpired && !isTerminal) {
+          return null;
+        }
       }
+      const nextState: SandboxLeaseState = wasDestroying ? "destroying" : "reclaiming";
       const currentRevision = current.revision ?? 1;
       const nextGeneration = current.generation + 1;
       const nextRevision = currentRevision + 1;
       const result = this.db.query(`
         UPDATE sandbox_leases SET
-          state = 'reclaiming',
+          state = $nextState,
           generation = $nextGeneration,
-          revision = $nextRevision
+          revision = $nextRevision,
+          last_heartbeat_at = $claimedAt
         WHERE lease_id = $leaseId
           AND generation = $expectedGeneration
           AND revision = $expectedRevision
       `).run({
         $leaseId: input.leaseId,
+        $nextState: nextState,
         $nextGeneration: nextGeneration,
         $nextRevision: nextRevision,
+        $claimedAt: input.now,
         $expectedGeneration: input.expectedGeneration,
         $expectedRevision: currentRevision,
       });
@@ -506,10 +519,33 @@ export class SandboxLeaseStore {
       }
       return {
         ...current,
-        state: "reclaiming" as const,
+        state: nextState,
         generation: nextGeneration,
         revision: nextRevision,
+        lastHeartbeatAt: input.now,
       };
+    });
+  }
+
+  /**
+   * Renew an active `reclaiming` or `destroying` claim's timestamp so a slow,
+   * still-live cleanup owner is not mistaken for a crashed daemon by a concurrent reclaimer.
+   */
+  renewReclaimClaim(leaseId: string, expectedGeneration: number, now = Date.now()): boolean {
+    return this.withImmediateTransaction(() => {
+      const result = this.db.query(`
+        UPDATE sandbox_leases SET
+          last_heartbeat_at = $now,
+          revision = revision + 1
+        WHERE lease_id = $leaseId
+          AND generation = $expectedGeneration
+          AND state IN ('reclaiming', 'destroying')
+      `).run({
+        $leaseId: leaseId,
+        $expectedGeneration: expectedGeneration,
+        $now: now,
+      });
+      return ((result as { changes?: number } | null)?.changes ?? 0) > 0;
     });
   }
 

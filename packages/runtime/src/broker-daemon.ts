@@ -27,7 +27,17 @@ import {
 } from "./workspace-suggestions/index.js";
 import { RoutineRunner } from "./routine-runner.js";
 import { TrackerRunner } from "./tracker-runner.js";
-import type { AgentNotificationView, DurableCheckbackMetadata } from "@openscout/protocol";
+import {
+  AppleContainerSandboxProvider,
+  defaultSandboxLeaseDbPath,
+  executeSandboxedTurn,
+  HostSandboxProvider,
+  loadSandboxProfiles,
+  OciSandboxProvider,
+  SandboxLeaseStore,
+  SandboxManager,
+} from "./sandbox/index.js";
+import type { AgentNotificationView, DurableCheckbackMetadata, SandboxReceipt } from "@openscout/protocol";
 import type { PostAuthorNamer } from "./broker-posts-http.js";
 import { queryFeedWork } from "./feed-work.js";
 import { configuredOperatorActorIds } from "./conversations/legacy-ids.js";
@@ -106,7 +116,7 @@ import { constrainHistoryRotationBatch, selectHistoryRotationBatch } from "./his
 import { publishHistoryRotationPages } from "./history-rotation-publication.js";
 import { revalidateHistoryRotation } from "./history-rotation-revalidation.js";
 import { createServer, type IncomingMessage } from "node:http";
-import { statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir, hostname } from "node:os";
@@ -2005,6 +2015,33 @@ async function cancelSupersededFlight(flightId: string, summary: string): Promis
   });
 }
 
+/**
+ * Durably attach a captured SandboxReceipt to a specific executing flight by
+ * ID inside the serialized writer without changing which flight is current.
+ */
+async function attachSandboxReceiptToFlight(
+  flightId: string,
+  receipt: SandboxReceipt,
+): Promise<void> {
+  await durableStore.runWrite(async () => {
+    const flight = journal.getFlight(flightId) ?? runtime.peek().flights[flightId];
+    if (!flight || flight.metadata?.sandboxReceipt !== undefined) return;
+    const enriched: FlightRecord = {
+      ...flight,
+      metadata: {
+        ...(flight.metadata ?? {}),
+        sandboxReceipt: receipt,
+      },
+    };
+    await durableStore.commitEntries(
+      { kind: "flight.record", flight: enriched, preserveCurrent: true },
+      async () => {
+        await runtime.upsertFlight(enriched, { preserveCurrent: true });
+      },
+    );
+  });
+}
+
 /** Fail a delivery that stayed parked before submission too long, if it is still that park. */
 async function expireDeferredDispatch(invocation: InvocationRequest, flight: FlightRecord, detail: string): Promise<boolean> {
   const parkedAt = deferredDispatchCheckedAt(flight);
@@ -2795,6 +2832,19 @@ function recoverInvocationResultReplies(): void {
   }
 }
 
+const sandboxHarnessHomeRoot = join(supportDirectory, "sandboxes");
+const sandboxLeaseStore = new SandboxLeaseStore(defaultSandboxLeaseDbPath(supportDirectory));
+const sandboxManager = new SandboxManager({
+  ownerNodeId: nodeId,
+  store: sandboxLeaseStore,
+  profiles: loadSandboxProfiles(),
+  providers: [
+    new HostSandboxProvider(),
+    new OciSandboxProvider({ allowedHarnessHomeRoot: sandboxHarnessHomeRoot }),
+    new AppleContainerSandboxProvider({ allowedHarnessHomeRoot: sandboxHarnessHomeRoot }),
+  ],
+});
+
 const localInvocationService = new BrokerLocalInvocationService({
   launchAdmission: macHostLaunchAdmission,
   pendingTaskFollowups: id => journal.pendingTaskFollowups(id),
@@ -2819,6 +2869,127 @@ const localInvocationService = new BrokerLocalInvocationService({
   invokePairingSessionEndpoint,
   invokeA2AHttpEndpoint,
   invokeLocalAgentEndpoint,
+  sandboxManager,
+  attachSandboxReceiptToFlight,
+  invokeSandboxedInvocation: async ({ invocation, flightId, decision, actor, agent, previousEndpoint, signal, timeoutMs }) => {
+    // Resolve the authorized target workspace strictly from destination-broker records:
+    // durable target actor/agent/endpoint root or broker-stamped fresh project root.
+    // Never trust raw caller invocation.context or fall back to daemon process.cwd().
+    const brokerAuthorizedRoot =
+      typeof invocation.metadata?.brokerAuthorizedProjectRoot === "string"
+      && invocation.metadata.brokerAuthorizedProjectRoot.trim()
+        ? invocation.metadata.brokerAuthorizedProjectRoot.trim()
+        : undefined;
+    const targetEndpointRoot =
+      typeof previousEndpoint?.projectRoot === "string" && previousEndpoint.projectRoot.trim()
+        ? previousEndpoint.projectRoot.trim()
+        : typeof previousEndpoint?.cwd === "string" && previousEndpoint.cwd.trim()
+          ? previousEndpoint.cwd.trim()
+          : undefined;
+    const targetAgentRoot =
+      typeof agent?.metadata?.projectRoot === "string" && agent.metadata.projectRoot.trim()
+        ? agent.metadata.projectRoot.trim()
+        : typeof agent?.metadata?.cwd === "string" && agent.metadata.cwd.trim()
+          ? agent.metadata.cwd.trim()
+          : typeof actor?.metadata?.projectRoot === "string" && actor.metadata.projectRoot.trim()
+            ? actor.metadata.projectRoot.trim()
+            : typeof actor?.metadata?.cwd === "string" && actor.metadata.cwd.trim()
+              ? actor.metadata.cwd.trim()
+              : undefined;
+    // Named agent/endpoint roots take precedence over brokerAuthorizedProjectRoot;
+    // fresh sandbox project targets carry brokerAuthorizedProjectRoot with no named endpoint.
+    const recordedTargetRoot = targetAgentRoot ?? targetEndpointRoot;
+    const authorizedRawRoot = recordedTargetRoot ?? brokerAuthorizedRoot;
+    if (!authorizedRawRoot) {
+      throw new Error(
+        `Cannot determine an authorized target workspace for sandboxed invocation ${invocation.id} (target=${invocation.targetAgentId}).`,
+      );
+    }
+    const projectRoot = realpathSync(authorizedRawRoot);
+    if (recordedTargetRoot && brokerAuthorizedRoot && realpathSync(brokerAuthorizedRoot) !== projectRoot) {
+      throw new Error(
+        `Broker project root conflicts with target agent workspace (${brokerAuthorizedRoot} !== ${projectRoot}).`,
+      );
+    }
+    if (!statSync(projectRoot).isDirectory() || !existsSync(join(projectRoot, ".git"))) {
+      throw new Error(`Authorized sandbox workspace is not a Git repository directory: ${projectRoot}`);
+    }
+    const callerRootRaw =
+      typeof invocation.context?.projectRoot === "string" && invocation.context.projectRoot.trim()
+        ? invocation.context.projectRoot.trim()
+        : undefined;
+    if (callerRootRaw) {
+      const callerCanonical = realpathSync(callerRootRaw);
+      if (callerCanonical !== projectRoot) {
+        throw new Error(
+          `Caller-supplied projectRoot conflicts with authorized target workspace (${callerCanonical} !== ${projectRoot}).`,
+        );
+      }
+    }
+
+    const resolvedTargetHarness =
+      invocation.execution?.harness
+      ?? previousEndpoint?.harness
+      ?? (typeof agent?.metadata?.harness === "string" ? agent.metadata.harness : undefined);
+    if (resolvedTargetHarness !== "claude" && resolvedTargetHarness !== "codex") {
+      throw new Error(
+        `Harness '${resolvedTargetHarness ?? "(unspecified)"}' is not supported inside Linux sandboxes in v1 (specify 'claude' or 'codex').`,
+      );
+    }
+    const model = invocation.execution?.model?.trim();
+    if (model && model.startsWith("-")) {
+      throw new Error(`Invalid sandbox model flag value: ${model}`);
+    }
+    // Note: in-sandbox talkback forwarding requires a container-reachable egress sidecar
+    // transport (wired in the follow-up sidecar PR) and is intentionally omitted here
+    // rather than advertising unreachable host loopback.
+    const result = await executeSandboxedTurn({
+      ownerNodeId: nodeId,
+      provider: decision.provider,
+      profile: decision.profile,
+      config: decision.config,
+      projectRoot,
+      agentId: invocation.targetAgentId,
+      invocationId: invocation.id,
+      flightId,
+      conversationId: invocation.conversationId,
+      prompt: invocation.task,
+      harness: resolvedTargetHarness,
+      model,
+      harnessHomeRootDir: sandboxHarnessHomeRoot,
+      store: sandboxLeaseStore,
+      signal,
+      timeoutMs,
+      buildCommand: ({ prompt, harness: activeHarness, model: activeModel }) => {
+        if (activeHarness === "codex") {
+          return {
+            command: [
+              "codex",
+              "exec",
+              ...(activeModel ? ["--model", activeModel] : []),
+              "--",
+              prompt,
+            ],
+          };
+        }
+        return {
+          command: [
+            "claude",
+            "-p",
+            ...(activeModel ? ["--model", activeModel] : []),
+            "--",
+            prompt,
+          ],
+        };
+      },
+    });
+    return {
+      ok: result.ok,
+      output: result.stdout.trim() || result.stderr.trim(),
+      receipt: result.receipt,
+      error: result.error,
+    };
+  },
   error: (message, detail) => console.error(message, detail),
   warn: (message) => console.warn(message),
 });

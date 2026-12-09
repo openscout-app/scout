@@ -224,7 +224,7 @@ export interface SandboxProvider {
   create(spec: SandboxSpec): Promise<SandboxHandle>;
   exec(handle: SandboxHandle, input: SandboxExecInput): Promise<SandboxProcess>;
   copyIn(handle: SandboxHandle, input: { tarPath: string; to: string }): Promise<void>;
-  copyOut(handle: SandboxHandle, input: { from: string; toHostPath: string; maxBytes: number }): Promise<SandboxCopyReceipt>;
+  copyOut(handle: SandboxHandle, input: { from: string; toHostPath: string; maxBytes: number; signal?: AbortSignal }): Promise<SandboxCopyReceipt>;
   publishPort?(handle: SandboxHandle, port: number): Promise<{ hostUrl: string }>;
   stop(handle: SandboxHandle, reason: string): Promise<void>;
   destroy(handle: SandboxHandle, opts: { keepVolumes: boolean }): Promise<void>;
@@ -238,6 +238,7 @@ export type SandboxLeaseState =
   | "running"
   | "capturing"
   | "reclaiming"
+  | "destroying"
   | "released"
   | "failed"
   | "lost"

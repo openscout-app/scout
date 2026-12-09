@@ -136,7 +136,12 @@ export async function streamCopyOutProcess(
   toHostPath: string,
   maxBytes: number,
   timeoutMs = 60_000,
+  signal?: AbortSignal,
 ): Promise<SandboxCopyReceipt> {
+  if (signal?.aborted) {
+    proc.kill("SIGKILL");
+    return { ok: false, bytes: 0, path: toHostPath, error: "copyOut aborted" };
+  }
   if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
     proc.kill("SIGKILL");
     return { ok: false, bytes: 0, path: toHostPath, error: `Invalid maxBytes: ${maxBytes}` };
@@ -146,6 +151,7 @@ export async function streamCopyOutProcess(
   let total = 0;
   let overflow = false;
   let timedOut = false;
+  let aborted = false;
   let writeError: Error | null = null;
   let writeChain = Promise.resolve();
   const stderrChunks: Buffer[] = [];
@@ -171,6 +177,18 @@ export async function streamCopyOutProcess(
     proc.kill("SIGKILL");
   }, timeoutMs);
 
+  const onAbort = () => {
+    aborted = true;
+    proc.kill("SIGKILL");
+  };
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
+
   proc.stderr?.on("data", (chunk) => {
     if (stderrChunks.length < 16) {
       stderrChunks.push(typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk));
@@ -178,7 +196,7 @@ export async function streamCopyOutProcess(
   });
 
   proc.stdout?.on("data", (chunk) => {
-    if (overflow || timedOut || writeError) return;
+    if (overflow || timedOut || aborted || writeError) return;
     const buf = typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk);
     total += buf.byteLength;
     if (total > maxBytes) {
@@ -188,7 +206,7 @@ export async function streamCopyOutProcess(
     }
     const handle = fh;
     writeChain = writeChain.then(async () => {
-      if (!handle || overflow || timedOut || writeError) return;
+      if (!handle || overflow || timedOut || aborted || writeError) return;
       try {
         await handle.write(buf);
       } catch (err) {
@@ -200,8 +218,14 @@ export async function streamCopyOutProcess(
 
   const code = await proc.exitCode.catch(() => 1);
   clearTimeout(timer);
+  signal?.removeEventListener("abort", onAbort);
   await writeChain;
   await fh.close().catch(() => undefined);
+
+  if (aborted) {
+    await unlink(toHostPath).catch(() => undefined);
+    return { ok: false, bytes: total, path: toHostPath, error: "copyOut aborted" };
+  }
 
   if (timedOut) {
     await unlink(toHostPath).catch(() => undefined);
@@ -542,8 +566,11 @@ export class OciSandboxProvider implements SandboxProvider {
 
   async copyOut(
     handle: SandboxHandle,
-    input: { from: string; toHostPath: string; maxBytes: number },
+    input: { from: string; toHostPath: string; maxBytes: number; signal?: AbortSignal },
   ): Promise<SandboxCopyReceipt> {
+    if (input.signal?.aborted) {
+      return { ok: false, bytes: 0, path: input.toHostPath, error: "copyOut aborted" };
+    }
     const proc = await this.exec(handle, {
       command: [
         "sh",
@@ -554,7 +581,7 @@ export class OciSandboxProvider implements SandboxProvider {
       ],
       stdin: "ignore",
     });
-    return streamCopyOutProcess(proc, input.toHostPath, input.maxBytes);
+    return streamCopyOutProcess(proc, input.toHostPath, input.maxBytes, 60_000, input.signal);
   }
 
   async stop(handle: SandboxHandle, _reason: string): Promise<void> {

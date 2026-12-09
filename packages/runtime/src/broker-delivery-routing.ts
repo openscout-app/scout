@@ -435,6 +435,36 @@ export class BrokerDeliveryRouter {
         localNodeId: this.options.nodeId,
       });
     if (exactSession && (native.kind === "unknown" || channelOnly)) {
+      // Enforce sandbox policy BEFORE waking or forking any host session.
+      const requestsSandbox = Boolean(
+        (input.execution?.sandbox && (input.execution.sandbox.profile !== "none" || input.execution.sandbox.require !== undefined))
+        || input.execution?.placement === "sandboxed",
+      );
+      if (requestsSandbox) {
+        return {
+          kind: "unknown",
+          label: exactSession.label,
+          detail: "Sandboxed execution cannot wake, attach to, or fork an existing host session.",
+          sessionWakeReason: "sandbox_reuse_refused",
+        };
+      }
+      const snapshot = this.options.runtimeSnapshot();
+      const ownsSandboxedActor = Object.values(snapshot.endpoints).some((ep) => {
+        if (ep.nodeId !== this.options.nodeId) return false;
+        const matchesId = [ep.sessionId, ep.metadata?.externalSessionId, ep.metadata?.threadId, ep.metadata?.nativeSessionId]
+          .includes(exactSession.nativeSessionId);
+        if (!matchesId) return false;
+        const owner = snapshot.actors[ep.agentId] ?? snapshot.agents[ep.agentId];
+        return owner?.metadata?.sandbox !== undefined;
+      });
+      if (ownsSandboxedActor) {
+        return {
+          kind: "unknown",
+          label: exactSession.label,
+          detail: "Cannot wake or fork a host session belonging to an agent governed by a sandbox policy.",
+          sessionWakeReason: "sandbox_reuse_refused",
+        };
+      }
       // A session address whose host is not this broker (or names no node)
       // is reported as-is: the local harness store is the wrong authority to
       // wake from, and waking a local look-alike would substitute a session.

@@ -436,7 +436,16 @@ export async function admitSandboxBundle(input: {
   maxBytes?: number;
   maxObjects?: number;
   maxUnpackedBytes?: number;
+  signal?: AbortSignal;
+  assertStillOwned?: () => void;
 }): Promise<AdmittedSandboxBundle> {
+  const checkNotAborted = () => {
+    if (input.signal?.aborted) {
+      throw new SandboxWorkspaceError("bundle_invalid", "Sandbox bundle admission aborted.");
+    }
+    input.assertStillOwned?.();
+  };
+  checkNotAborted();
   const projectRoot = resolve(input.projectRoot);
   const bundlePath = resolve(input.bundlePath);
   const maxBytes = input.maxBytes ?? SANDBOX_DEFAULTS.maxBundleBytes;
@@ -646,6 +655,7 @@ export async function admitSandboxBundle(input: {
 
     // 8. Import verified commit from quarantine into host under a unique staging ref,
     //    then promote create-only (`oldOid === ZERO_OID`) so existing branches are never clobbered.
+    checkNotAborted();
     await execSystemFile(
       "git",
       [
@@ -668,6 +678,8 @@ export async function admitSandboxBundle(input: {
       );
     }
 
+    // Final abort & lease-ownership gate immediately before publishing the host branch ref.
+    checkNotAborted();
     await execSystemFile(
       "git",
       [...SAFE_GIT_CONFIG_ARGS, "update-ref", finalRef, resultCommit, ZERO_OID],
@@ -678,6 +690,34 @@ export async function admitSandboxBundle(input: {
         `Refused to overwrite existing branch ${resultBranch}: ${error instanceof Error ? error.message : String(error)}`,
       );
     });
+
+    // Post-publication commit-point check: if abort or ownership loss raced while
+    // `git update-ref` was executing, compare-and-delete ONLY our exact commit OID
+    // and report explicitly if rollback fails to remove the surviving ref.
+    try {
+      checkNotAborted();
+    } catch (raceError) {
+      let rollbackFailed = false;
+      try {
+        await execSystemFile(
+          "git",
+          [...SAFE_GIT_CONFIG_ARGS, "update-ref", "-d", finalRef, resultCommit],
+          { cwd: projectRoot, timeoutMs: 10_000 },
+        );
+      } catch {
+        rollbackFailed = true;
+      }
+      if (rollbackFailed) {
+        const surviving = await runGit(projectRoot, ["rev-parse", "--verify", finalRef]).catch(() => "");
+        if (surviving.toLowerCase() === resultCommit.toLowerCase()) {
+          throw new SandboxWorkspaceError(
+            "bundle_invalid",
+            `Sandbox bundle admission aborted after publishing ${resultBranch} (${resultCommit}) and rollback failed; ref still exists.`,
+          );
+        }
+      }
+      throw raceError;
+    }
 
     await cleanupStagingRef();
 

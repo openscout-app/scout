@@ -3,7 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { SANDBOX_LABEL_KEYS, validateSandboxProfileConfig } from "@openscout/protocol";
-import { brokerInvocationRequestSchemaFor } from "../broker-command-boundary-schemas.js";
+import {
+  brokerDeliverRequestSchema,
+  brokerInvocationRequestSchemaFor,
+} from "../broker-command-boundary-schemas.js";
+import { acceptSessionInput } from "../broker-session-input-delivery.js";
+import { BrokerDeliveryRouter } from "../broker-delivery-routing.js";
 import {
   createDefaultSandboxLease,
   loadSandboxProfiles,
@@ -144,14 +149,20 @@ describe("SandboxManager", () => {
       }),
     ).rejects.toMatchObject({ code: "sandbox_opt_out_refused" });
 
-    // Unverified downgrade to a named `host` profile is also refused.
+    // Unverified override to a different profile on the SAME provider (e.g. network none -> open) is also refused.
     await expect(
       manager.resolveAndValidate({
         agentSandbox: { profile: "linux-clean" },
-        askSandbox: { profile: "host-named" },
+        askSandbox: { profile: "linux-open" },
         verifiedOperator: false,
       }),
     ).rejects.toMatchObject({ code: "sandbox_opt_out_refused" });
+
+    // Named `host` profile resolves to mode "host" (never "sandboxed").
+    const hostNamed = await manager.resolveAndValidate({
+      askSandbox: { profile: "host-named" },
+    });
+    expect(hostNamed).toEqual({ mode: "host" });
 
     // Contradictory ask requirements cannot empty-intersect away the agent's boundary policy.
     await expect(
@@ -456,8 +467,8 @@ describe("SandboxManager", () => {
     ).rejects.toThrow(/proxied/);
   });
 
-  test("broker invocation ingress rejects execution.sandbox fail-closed until sandbox launch is wired", () => {
-    const parsed = brokerInvocationRequestSchemaFor().safeParse({
+  test("broker invocation ingress validates execution.sandbox shape and rejects foreground sandbox", () => {
+    const valid = brokerInvocationRequestSchemaFor().safeParse({
       id: "inv-1",
       requesterId: "operator",
       requesterNodeId: "node-1",
@@ -468,13 +479,287 @@ describe("SandboxManager", () => {
       stream: false,
       createdAt: Date.now(),
       execution: {
+        sandbox: { profile: "linux-clean", require: { boundary: ["container"], hostLoopbackReachable: false } },
+      },
+    });
+    expect(valid.success).toBe(true);
+
+    const badProfile = brokerInvocationRequestSchemaFor().safeParse({
+      id: "inv-2",
+      requesterId: "operator",
+      requesterNodeId: "node-1",
+      targetAgentId: "reviewer",
+      action: "consult",
+      task: "Run tests",
+      ensureAwake: true,
+      stream: false,
+      createdAt: Date.now(),
+      execution: {
+        sandbox: { profile: "../escape" },
+      },
+    });
+    expect(badProfile.success).toBe(false);
+
+    const badPlacement = brokerInvocationRequestSchemaFor().safeParse({
+      id: "inv-3",
+      requesterId: "operator",
+      requesterNodeId: "node-1",
+      targetAgentId: "reviewer",
+      action: "consult",
+      task: "Run tests",
+      ensureAwake: true,
+      stream: false,
+      createdAt: Date.now(),
+      execution: {
+        placement: "foreground",
         sandbox: { profile: "linux-clean" },
       },
     });
-    expect(parsed.success).toBe(false);
-    if (!parsed.success) {
-      expect(parsed.error.issues.some((issue) => issue.message.includes("Sandbox execution is not yet enabled"))).toBe(true);
+    expect(badPlacement.success).toBe(false);
+
+    const emptySandbox = brokerInvocationRequestSchemaFor().safeParse({
+      id: "inv-4",
+      requesterId: "operator",
+      requesterNodeId: "node-1",
+      targetAgentId: "reviewer",
+      action: "consult",
+      task: "Run tests",
+      ensureAwake: true,
+      stream: false,
+      createdAt: Date.now(),
+      execution: {
+        sandbox: {},
+      },
+    });
+    expect(emptySandbox.success).toBe(false);
+
+    const emptyNestedRequire = brokerInvocationRequestSchemaFor().safeParse({
+      id: "inv-6",
+      requesterId: "operator",
+      requesterNodeId: "node-1",
+      targetAgentId: "reviewer",
+      action: "consult",
+      task: "Run tests",
+      ensureAwake: true,
+      stream: false,
+      createdAt: Date.now(),
+      execution: {
+        sandbox: { require: {} },
+      },
+    });
+    expect(emptyNestedRequire.success).toBe(false);
+
+    const deliverSpoof = brokerDeliverRequestSchema.safeParse({
+      body: "Run tests",
+      intent: "consult",
+      targetAgentId: "reviewer",
+      invocationMetadata: {
+        brokerAuthorizedProjectRoot: "/etc",
+      },
+    });
+    expect(deliverSpoof.success).toBe(false);
+  });
+
+  test("stale reclaiming leases are recovered after grace window while fresh ones are skipped", async () => {
+    const store = new SandboxLeaseStore(":memory:");
+    const oci = makeFakeOci({
+      running: true,
+      containers: [
+        { id: "ctr-stale", state: "running", leaseId: "lease-stale", nodeId: "node-1" },
+        { id: "ctr-fresh", state: "running", leaseId: "lease-fresh", nodeId: "node-1" },
+      ],
+    });
+    try {
+      const declared = await oci.describe({
+        leaseId: "p",
+        ownerNodeId: "node-1",
+        generation: 1,
+        profile: "linux-clean",
+        config: { provider: "oci", network: "none" },
+      });
+      const mkReclaiming = (leaseId: string, resourceId: string, claimedAt: number) => {
+        const lease = createDefaultSandboxLease({
+          leaseId,
+          provider: "oci",
+          profile: "linux-clean",
+          ownerNodeId: "node-1",
+          declared,
+          baseCommit: "abc",
+          branch: "scout/reviewer",
+          config: { provider: "oci", idleTtlMs: 1_000, maxLifetimeMs: 2_000 },
+          now: claimedAt,
+        });
+        lease.state = "reclaiming";
+        lease.resourceId = resourceId;
+        store.create(lease);
+      };
+      mkReclaiming("lease-stale", "ctr-stale", 1_000);
+      mkReclaiming("lease-fresh", "ctr-fresh", 90_000);
+
+      const manager = new SandboxManager({
+        ownerNodeId: "node-1",
+        store,
+        providers: [oci],
+        now: () => 100_000,
+        inspectDirty: async () => "clean",
+      });
+      const report = await manager.reclaim({ dryRun: false });
+      expect(report.candidates.map((c) => `${c.action}:${c.leaseId}`)).toEqual(["destroy_clean:lease-stale"]);
+      expect(store.get("lease-stale")?.state).toBe("released");
+      expect(store.get("lease-fresh")?.state).toBe("reclaiming");
+    } finally {
+      store.close();
     }
+
+    // Crash-after-delete with transient auxiliary cleanup failure: first reclaim
+    // retains `destroying` intent; second reclaim retries and reaches `released`.
+    const storeCrash = new SandboxLeaseStore(":memory:");
+    const commands: string[] = [];
+    let networkRmAttempts = 0;
+    const flakyOci = new OciSandboxProvider({
+      binary: "docker",
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      runCommand: async (_binary, args) => {
+        commands.push(args.join(" "));
+        if (args.includes("version")) return { stdout: "27.4.0|orbstack\n", stderr: "", exitCode: 0 };
+        if (args.includes("ps")) return { stdout: "", stderr: "", exitCode: 0 };
+        if (args.includes("network") && args.includes("rm")) {
+          networkRmAttempts += 1;
+          if (networkRmAttempts === 1) {
+            return { stdout: "", stderr: "transient network busy error", exitCode: 1 };
+          }
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+    });
+    try {
+      const declared = await flakyOci.describe({
+        leaseId: "p",
+        ownerNodeId: "node-1",
+        generation: 1,
+        profile: "linux-clean",
+        config: { provider: "oci", network: "none" },
+      });
+      const crashed = createDefaultSandboxLease({
+        leaseId: "lease-crash-after-delete",
+        provider: "oci",
+        profile: "linux-clean",
+        ownerNodeId: "node-1",
+        declared,
+        baseCommit: "abc",
+        branch: "scout/reviewer",
+        config: { provider: "oci", idleTtlMs: 1_000, maxLifetimeMs: 2_000 },
+        now: 1_000,
+      });
+      crashed.state = "destroying";
+      crashed.resourceId = "ctr-already-gone";
+      crashed.networkId = "net-leftover";
+      storeCrash.create(crashed);
+
+      let clock = 100_000;
+      const mgr = new SandboxManager({
+        ownerNodeId: "node-1",
+        store: storeCrash,
+        providers: [flakyOci],
+        now: () => clock,
+      });
+
+      // Pass 1: transient auxiliary error -> reports cleanup_failed and retains `destroying`.
+      const rep1 = await mgr.reclaim({ dryRun: false });
+      expect(rep1.candidates.map((c) => `${c.action}:${c.leaseId}`)).toEqual(["cleanup_failed:lease-crash-after-delete"]);
+      expect(storeCrash.get("lease-crash-after-delete")?.state).toBe("destroying");
+
+      // Pass 2 (after grace window): retries auxiliary network cleanup and reaches `released`.
+      clock = 200_000;
+      const rep2 = await mgr.reclaim({ dryRun: false });
+      expect(rep2.candidates.map((c) => `${c.action}:${c.leaseId}`)).toEqual(["destroy_clean:lease-crash-after-delete"]);
+      expect(rep2.applied).toBe(1);
+      expect(networkRmAttempts).toBe(2);
+      expect(storeCrash.get("lease-crash-after-delete")?.state).toBe("released");
+      expect(commands.some((cmd) => cmd.includes("network rm net-leftover"))).toBe(true);
+    } finally {
+      storeCrash.close();
+    }
+  });
+
+  test("session input and exact-session wake refuse sandbox-governed actors before any host side effects", async () => {
+    let submitted = 0;
+    const sessionInputRes = await acceptSessionInput(
+      {
+        body: "hi",
+        intent: "consult",
+        target: { kind: "session_id", harness: "codex", sessionId: "sess-1" },
+      } as never,
+      { requesterId: "operator", requesterNodeId: "node-1", createdAt: 1_000 },
+      {
+        nodeId: "node-1",
+        runtimeSnapshot: () => ({
+          nodes: {},
+          actors: {
+            "agent-sbx": { id: "agent-sbx", kind: "agent", displayName: "SBX", metadata: { sandbox: { profile: "linux-clean" } } },
+          },
+          agents: {},
+          endpoints: {
+            "ep-1": { id: "ep-1", agentId: "agent-sbx", nodeId: "node-1", harness: "codex", sessionId: "sess-1", transport: "codex_app_server", state: "idle" },
+          },
+          conversations: {},
+          bindings: {},
+          messages: {},
+          readCursors: {},
+          invocations: {},
+          flights: {},
+          collaborationRecords: {},
+        }),
+        homeEndpointForAgent: () => undefined,
+        recordScoutDispatch: async () => ({ record: { id: "d1", detail: "denied" } }),
+        submitSessionInput: async () => {
+          submitted += 1;
+          return { ok: true, via: "codex", location: "live" };
+        },
+        upsertSessionInputActor: async () => {},
+      } as never,
+    );
+    expect(submitted).toBe(0);
+    expect(sessionInputRes).toMatchObject({ kind: "rejected", accepted: false });
+
+    let woke = 0;
+    const router = new BrokerDeliveryRouter({
+      nodeId: "node-1",
+      runtimeSnapshot: () => ({
+        nodes: {},
+        actors: {},
+        agents: {},
+        endpoints: {},
+        conversations: {},
+        bindings: {},
+        messages: {},
+        readCursors: {},
+        invocations: {},
+        flights: {},
+        collaborationRecords: {},
+      }),
+      wakeExactHarnessSession: async () => {
+        woke += 1;
+        return { ok: true };
+      },
+      recordLocalAgentEndpoint: async () => {},
+      resolveImplicitProjectAgent: async () => ({ kind: "unknown", label: "", detail: "" }),
+      homeEndpointForAgent: () => undefined,
+    } as never);
+
+    const routeRes = await router.resolveWithImplicitProjectAgent(
+      {
+        body: "run",
+        intent: "consult",
+        target: { kind: "session_id", harness: "codex", sessionId: "sess-missing" },
+        execution: { sandbox: { profile: "linux-clean" } },
+      } as never,
+      { requesterId: "operator", reason: "test" },
+    );
+    expect(woke).toBe(0);
+    expect(routeRes).toMatchObject({ kind: "unknown", sessionWakeReason: "sandbox_reuse_refused" });
   });
 
   test("reclaim never stops concurrent new leases, skips destroy when stop fails, and never marks post-enum leases lost", async () => {

@@ -1,5 +1,6 @@
 import { assertLocalPlacement } from "./permission-policy.js";
-import { SandboxPolicyError } from "./sandbox/manager.js";
+import { sandboxRequestSchema } from "./broker-command-boundary-schemas.js";
+import { SandboxManager, SandboxPolicyError } from "./sandbox/manager.js";
 import { admitAgentWorkspaceDispatch } from "./agent-workspace.js";
 import { hasLiveAcpWorker } from "./acp-agent-invocation.js";
 import { warmWorkerContinuation, HostLaunchDeferred, type HostLaunchAdmission } from "./host-launch-admission.js";
@@ -20,6 +21,11 @@ import {
   type FlightRecord,
   type InvocationRequest,
   type MessageRecord,
+  type SandboxCapabilities,
+  type SandboxProfileConfig,
+  type SandboxProvider,
+  type SandboxReceipt,
+  type SandboxRequest,
   type ScoutCodexAppServerIdentity,
   type ScoutExecutionResolution,
 } from "@openscout/protocol";
@@ -187,6 +193,20 @@ async function invocationWithOriginatingMessageAttachments(
   };
 }
 
+export type SandboxedInvocationDecision = {
+  profile: string;
+  config: SandboxProfileConfig;
+  provider: SandboxProvider;
+  capabilities: SandboxCapabilities;
+};
+
+export type SandboxedInvocationResult = {
+  ok: boolean;
+  output: string;
+  receipt: SandboxReceipt;
+  error?: string;
+};
+
 export type BrokerLocalInvocationServiceOptions = {
   pendingTaskFollowups?: (invocationId: string) => Promise<MessageRecord[]>;
   nodeId: string;
@@ -242,6 +262,24 @@ export type BrokerLocalInvocationServiceOptions = {
     invocation: InvocationRequest,
     hooks?: LocalAgentInvocationHooks,
   ) => Promise<LocalAgentInvocationResult>;
+  sandboxManager?: SandboxManager;
+  /**
+   * Durably attach a captured SandboxReceipt to a specific flight by ID
+   * inside the serialized flight writer without altering which flight is
+   * currently active for the invocation (preserveCurrent).
+   */
+  attachSandboxReceiptToFlight?: (flightId: string, receipt: SandboxReceipt) => Promise<void>;
+  invokeSandboxedInvocation?: (input: {
+    invocation: InvocationRequest;
+    flightId: string;
+    decision: SandboxedInvocationDecision;
+    target: LocalInvocationTargetIdentity;
+    actor?: ActorIdentity;
+    agent?: AgentDefinition;
+    previousEndpoint?: AgentEndpoint;
+    signal: AbortSignal;
+    timeoutMs?: number;
+  }) => Promise<SandboxedInvocationResult>;
   error?: (message: string, detail?: unknown) => void;
   warn?: (message: string) => void;
   now?: () => number;
@@ -250,8 +288,16 @@ export type BrokerLocalInvocationServiceOptions = {
 export class BrokerLocalInvocationService {
   readonly #waitingToLaunch = new Set<string>();
   readonly #activeEndpointTasks = new Map<string, Promise<void>>();
+  readonly #activeSandboxAborts = new Map<string, AbortController>();
 
   constructor(private readonly options: BrokerLocalInvocationServiceOptions) {}
+
+  abortSandboxedInvocation(invocationId: string, reason = "Invocation cancelled."): void {
+    const controller = this.#activeSandboxAborts.get(invocationId);
+    if (controller && !controller.signal.aborted) {
+      controller.abort(new Error(reason));
+    }
+  }
 
   /**
    * Direct local adapters execute on this service's canonical endpoint lane.
@@ -363,15 +409,156 @@ export class BrokerLocalInvocationService {
       aborted = !admitted;
       return admitted;
     };
+    const rawAskSandbox = invocation.execution?.sandbox;
+    const rawAgentSandbox = actor?.metadata?.sandbox;
+    const sandboxRequested =
+      rawAskSandbox !== undefined
+      || rawAgentSandbox !== undefined
+      || invocation.execution?.placement === "sandboxed";
+
+    if (sandboxRequested) {
+      const attribution = brokerAttributionFromMetadata(invocation.metadata);
+      const verifiedOperator = attribution?.source === "local-admin";
+      try {
+        let askSandbox: SandboxRequest | undefined;
+        if (rawAskSandbox !== undefined) {
+          const parsedAsk = sandboxRequestSchema.safeParse(rawAskSandbox);
+          if (!parsedAsk.success) {
+            throw new SandboxPolicyError(
+              "sandbox_requirement_unmet",
+              `Malformed invocation sandbox request: ${parsedAsk.error.issues.map((i) => i.message).join("; ")}`,
+            );
+          }
+          askSandbox = parsedAsk.data;
+        }
+        let agentSandbox: SandboxRequest | undefined;
+        if (rawAgentSandbox !== undefined) {
+          const parsedAgent = sandboxRequestSchema.safeParse(rawAgentSandbox);
+          if (!parsedAgent.success) {
+            throw new SandboxPolicyError(
+              "sandbox_requirement_unmet",
+              `Malformed agent sandbox policy: ${parsedAgent.error.issues.map((i) => i.message).join("; ")}`,
+            );
+          }
+          agentSandbox = parsedAgent.data;
+        }
+
+        if (!this.options.sandboxManager) {
+          const explicitOptOutOnly =
+            invocation.execution?.placement !== "sandboxed"
+            && askSandbox?.profile === "none"
+            && !askSandbox.require
+            && !agentSandbox?.profile
+            && !agentSandbox?.require;
+          if (!explicitOptOutOnly) {
+            throw new SandboxPolicyError(
+              "sandbox_unavailable",
+              "Sandbox requested, but no sandbox manager is configured on this host. Local execution refused.",
+            );
+          }
+        } else {
+          const decision = await this.options.sandboxManager.resolveAndValidate({
+            askSandbox,
+            agentSandbox,
+            verifiedOperator,
+          });
+          if (decision.mode === "sandboxed") {
+            if (
+              decision.provider.id === "host"
+              || decision.capabilities.boundary.value === "none"
+              || decision.capabilities.boundary.enforcement.trust !== "enforced"
+            ) {
+              throw new SandboxPolicyError(
+                "sandbox_requirement_unmet",
+                `Sandbox profile '${decision.profile}' does not enforce an isolated non-host boundary.`,
+              );
+            }
+            const requiresExternalSandbox =
+              invocation.execution?.permissionProfile === "external_sandbox"
+              || actor?.metadata?.permissionProfile === "external_sandbox"
+              || previousEndpoint?.metadata?.permissionProfile === "external_sandbox";
+            if (requiresExternalSandbox) {
+              const isolated =
+                decision.capabilities.boundary.value === "container"
+                || decision.capabilities.boundary.value === "vm"
+                || decision.capabilities.boundary.value === "remote_vm";
+              if (!isolated) {
+                throw new SandboxPolicyError(
+                  "sandbox_requirement_unmet",
+                  "permissionProfile='external_sandbox' requires an enforced container or VM boundary.",
+                );
+              }
+            }
+            const requiresReadOnly =
+              invocation.execution?.permissionProfile === "observe"
+              || invocation.execution?.permissionProfile === "review"
+              || actor?.metadata?.permissionProfile === "observe"
+              || actor?.metadata?.permissionProfile === "review"
+              || previousEndpoint?.metadata?.permissionProfile === "observe"
+              || previousEndpoint?.metadata?.permissionProfile === "review";
+            if (requiresReadOnly) {
+              throw new SandboxPolicyError(
+                "sandbox_requirement_unmet",
+                "Read-only permission profiles (observe/review) are not yet enforced inside sandboxed CLI execution.",
+              );
+            }
+            if (invocation.execution?.reasoningEffort) {
+              throw new SandboxPolicyError(
+                "sandbox_requirement_unmet",
+                "reasoningEffort is not yet supported on sandboxed invocations.",
+              );
+            }
+            if (invocation.execution?.placement === "foreground" || invocation.execution?.placement === "attached") {
+              throw new SandboxPolicyError(
+                "sandbox_requirement_unmet",
+                `Sandboxed execution cannot use placement='${invocation.execution.placement}'.`,
+              );
+            }
+            if (
+              invocation.execution?.targetSessionId
+              || invocation.execution?.session === "existing"
+              || invocation.execution?.session === "fork"
+              || invocation.execution?.forkFromSessionId
+              || invocation.execution?.forkFromStateId
+            ) {
+              throw new SandboxPolicyError(
+                "sandbox_requirement_unmet",
+                "Sandboxed execution cannot attach to, reuse, or fork an existing host session.",
+              );
+            }
+            if (invocation.messageId) {
+              const msg = await readRuntimeMessage(this.options.runtime, invocation.messageId);
+              if (msg?.attachments?.length) {
+                throw new SandboxPolicyError(
+                  "sandbox_requirement_unmet",
+                  "Message attachments are not yet supported on sandboxed invocations.",
+                );
+              }
+            }
+            if (!this.options.invokeSandboxedInvocation) {
+              throw new SandboxPolicyError(
+                "sandbox_unavailable",
+                `Sandbox profile '${decision.profile}' validated, but no sandbox executor is wired on this runtime. Local execution refused.`,
+              );
+            }
+            if (!await admit()) {
+              return;
+            }
+            await this.executeInSandbox(invocation, initialFlightId, decision, target, actor, agent, previousEndpoint);
+            return;
+          }
+        }
+      } catch (error) {
+        await this.handlePreparationError(invocation, target, error, initialFlightId);
+        return;
+      }
+    }
+
     try {
-      const hasSandboxRequest =
-        invocation.execution?.sandbox !== undefined
-        || invocation.execution?.placement === "sandboxed"
-        || actor?.metadata?.sandbox !== undefined;
-      if (hasSandboxRequest) {
+      if (invocation.execution?.placement === "sandboxed") {
         throw new SandboxPolicyError(
           "sandbox_unavailable",
-          "Sandbox execution is not yet wired on this runtime; local host launch and session reuse refused.",
+          "placement='sandboxed' requires a validated sandbox profile; local host fallback refused.",
         );
       }
       assertLocalPlacement(invocation.execution?.permissionProfile, actor?.metadata?.permissionProfile, previousEndpoint?.metadata?.permissionProfile);
@@ -428,44 +615,220 @@ export class BrokerLocalInvocationService {
     }
   }
 
+  private async executeInSandbox(
+    invocation: InvocationRequest,
+    flightId: string,
+    decision: SandboxedInvocationDecision,
+    target: LocalInvocationTargetIdentity,
+    actor?: ActorIdentity,
+    agent?: AgentDefinition,
+    previousEndpoint?: AgentEndpoint,
+  ): Promise<void> {
+    const isExecutingFlightCurrent = (): boolean =>
+      this.options.runtime.flightForInvocation(invocation.id)?.id === flightId;
+    const executingFlightIsTerminalOrSuperseded = (): boolean => {
+      const current = this.options.runtime.flightForInvocation(invocation.id);
+      if (!current || current.id !== flightId) return true;
+      return isTerminalFlightState(current.state);
+    };
+
+    if (executingFlightIsTerminalOrSuperseded()) return;
+    const runningFlight = await this.options.transitionInvocation(
+      invocation.id,
+      {
+        state: "running",
+        summary: `${target.displayName} running in sandbox ${decision.provider.id}/${decision.profile}.`,
+        error: undefined,
+        completedAt: undefined,
+        metadata: {
+          ...clearedTransientStatusMetadata(),
+          dispatchAck: {
+            strategy: "sandbox_lease",
+            nodeId: this.options.nodeId,
+            harness: invocation.execution?.harness ?? previousEndpoint?.harness ?? "sandbox",
+            placement: "sandboxed",
+            sandboxProvider: decision.provider.id,
+            sandboxProfile: decision.profile,
+            acknowledgedAt: this.now(),
+          },
+        },
+      },
+      isExecutingFlightCurrent,
+    );
+    if (
+      runningFlight.id !== flightId
+      || isTerminalFlightState(runningFlight.state)
+      || executingFlightIsTerminalOrSuperseded()
+    ) {
+      return;
+    }
+
+    const controller = new AbortController();
+    this.#activeSandboxAborts.set(invocation.id, controller);
+    // Keep execution budget strictly separate from caller wait timeoutMs.
+    const timeoutMs = invocation.execution?.turnBudgetMs ?? 30 * 60_000;
+    const cancelWatch = setInterval(() => {
+      if (executingFlightIsTerminalOrSuperseded() && !controller.signal.aborted) {
+        controller.abort(new Error("Invocation flight was cancelled or superseded."));
+      }
+    }, 250);
+
+    try {
+      const result = await this.options.invokeSandboxedInvocation!({
+        invocation,
+        flightId,
+        decision,
+        target,
+        actor,
+        agent,
+        previousEndpoint,
+        signal: controller.signal,
+        timeoutMs,
+      });
+      const attachCapturedReceiptToFlight = async (): Promise<void> => {
+        if (result.receipt.outcome !== "captured") {
+          return;
+        }
+        if (this.options.attachSandboxReceiptToFlight) {
+          await this.options.attachSandboxReceiptToFlight(flightId, result.receipt);
+          return;
+        }
+        const current = this.options.runtime.flightForInvocation(invocation.id);
+        if (
+          !current
+          || current.id !== flightId
+          || current.metadata?.sandboxReceipt !== undefined
+        ) {
+          return;
+        }
+        await this.options.transitionInvocation(
+          invocation.id,
+          {
+            state: current.state,
+            summary: current.summary,
+            output: current.output,
+            error: current.error,
+            completedAt: current.completedAt,
+            metadata: {
+              ...(current.metadata ?? {}),
+              sandboxReceipt: result.receipt,
+            },
+          },
+          isExecutingFlightCurrent,
+        );
+      };
+
+      if (executingFlightIsTerminalOrSuperseded()) {
+        // Preserve any terminal state or superseding retry flight untouched,
+        // while durably linking an already-published result branch and receipt
+        // onto this executing flight by ID.
+        await attachCapturedReceiptToFlight();
+        return;
+      }
+
+      if (!result.ok) {
+        const failedFlight = await this.options.transitionInvocation(
+          invocation.id,
+          {
+            state: "failed",
+            summary: `${target.displayName} failed in sandbox ${decision.profile}.`,
+            error: result.error ?? "Sandboxed execution failed.",
+            output: result.output || undefined,
+            completedAt: this.now(),
+            metadata: {
+              sandboxReceipt: result.receipt,
+            },
+          },
+          isExecutingFlightCurrent,
+        );
+        if (failedFlight.id !== flightId || failedFlight.state !== "failed") {
+          await attachCapturedReceiptToFlight();
+          return;
+        }
+        await this.options.postInvocationStatusMessage(invocation, failedFlight);
+        return;
+      }
+
+      const persistedCompleted = await this.options.transitionInvocation(
+        invocation.id,
+        {
+          state: "completed",
+          summary: `${target.displayName} completed in sandbox ${decision.profile}.`,
+          output: result.output,
+          completedAt: this.now(),
+          metadata: {
+            sandboxReceipt: result.receipt,
+          },
+        },
+        isExecutingFlightCurrent,
+      );
+      if (persistedCompleted.id !== flightId || persistedCompleted.state !== "completed") {
+        // Cancellation or a superseding retry flight won the serialized write
+        // race; leave the current flight untouched and enrich this executing
+        // flight with its published sandbox receipt.
+        await attachCapturedReceiptToFlight();
+        return;
+      }
+      await this.options.deliverInvocationResult(invocation.id);
+    } catch (error) {
+      await this.handlePreparationError(invocation, target, error, flightId);
+    } finally {
+      clearInterval(cancelWatch);
+      if (this.#activeSandboxAborts.get(invocation.id) === controller) {
+        this.#activeSandboxAborts.delete(invocation.id);
+      }
+    }
+  }
+
   private async handlePreparationError(
     invocation: InvocationRequest,
     target: LocalInvocationTargetIdentity,
     error: unknown,
+    expectedFlightId?: string,
   ): Promise<void> {
-    if (this.currentFlightIsTerminal(invocation.id)) return;
+    const isExpectedFlight = (): boolean =>
+      !expectedFlightId || this.options.runtime.flightForInvocation(invocation.id)?.id === expectedFlightId;
+    if (!isExpectedFlight() || this.currentFlightIsTerminal(invocation.id)) return;
     if (isCodexThreadHeldExternallyError(error)) {
       // Wake found the session's thread open in another app (single-writer
       // rule). Park the delivery instead of failing it — the retry sweep
       // redispatches once the deferral elapses.
       const checkedAt = this.now();
-      await this.options.transitionInvocation(invocation.id, {
-        state: "queued",
-        summary: `${target.displayName}'s Codex thread is open in another app. Message stored; will deliver when the thread is released.`,
-        metadata: {
-          dispatchOutcome: {
-            status: "queued_until_online",
-            reason: "thread_held_externally",
-            checkedAt,
+      await this.options.transitionInvocation(
+        invocation.id,
+        {
+          state: "queued",
+          summary: `${target.displayName}'s Codex thread is open in another app. Message stored; will deliver when the thread is released.`,
+          metadata: {
+            dispatchOutcome: {
+              status: "queued_until_online",
+              reason: "thread_held_externally",
+              checkedAt,
+            },
+            heldThreadId: error.threadId,
           },
-          heldThreadId: error.threadId,
         },
-      });
+        expectedFlightId ? isExpectedFlight : undefined,
+      );
       this.options.deferInvocationRetry?.(invocation.id, checkedAt + HELD_THREAD_RETRY_DELAY_MS);
       return;
     }
     const message = error instanceof Error ? error.message : String(error);
-    const failedFlight = await this.options.transitionInvocation(invocation.id, {
-      state: "failed",
-      summary: `${target.displayName} could not be prepared.`,
-      error: `Endpoint resolution failed before execution: ${message}`,
-      completedAt: this.now(),
-      metadata: {
-        failureStage: "endpoint_resolution",
-        failureCause: failureCauseForError(error, "harness_start"),
+    const failedFlight = await this.options.transitionInvocation(
+      invocation.id,
+      {
+        state: "failed",
+        summary: `${target.displayName} could not be prepared.`,
+        error: `Endpoint resolution failed before execution: ${message}`,
+        completedAt: this.now(),
+        metadata: {
+          failureStage: "endpoint_resolution",
+          failureCause: failureCauseForError(error, "harness_start"),
+        },
       },
-    });
-    if (failedFlight.state === "failed") {
+      expectedFlightId ? isExpectedFlight : undefined,
+    );
+    if ((!expectedFlightId || failedFlight.id === expectedFlightId) && failedFlight.state === "failed") {
       await this.options.postInvocationStatusMessage(invocation, failedFlight);
     }
   }

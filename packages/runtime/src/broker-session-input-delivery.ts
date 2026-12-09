@@ -94,6 +94,14 @@ export async function acceptSessionInput(
   };
   if (matchingActors.size > 1) return reject("session_ambiguous", "More than one local actor owns this native session.");
   const targetAgentId = [...matchingActors][0] ?? flatDispatchSessionId(harness, sessionId);
+  // Enforce actor-level sandbox policy BEFORE submitting input to any live host session.
+  const targetActor = snapshot.actors[targetAgentId] ?? snapshot.agents[targetAgentId];
+  if (targetActor?.metadata?.sandbox !== undefined) {
+    return reject(
+      "sandbox_session_input_denied",
+      "Direct host session input is refused for an agent governed by a sandbox policy.",
+    );
+  }
   // Receipt reservation already exists. Any throw or uncertain external result remains unknown.
   let result: InPlaceDelivery;
   try { result = await deps.submitSessionInput({ sessionId, harness, body: payload.body.trim() }); }

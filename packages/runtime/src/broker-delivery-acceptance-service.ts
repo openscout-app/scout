@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { basename } from "node:path";
 import { skillBrief } from "./skills.js";
 import { manualReviewDeliveryGuard } from "./manual-review-dispatch.js";
 import { workRetryFreshCardlessCompletion } from "./broker-work-retry.js";
@@ -1129,9 +1132,25 @@ export class BrokerDeliveryAcceptanceService {
         profileId: payload.target.profile,
         reasoningEffort: payload.target.reasoningEffort,
       }));
+    const isSandboxAsk = Boolean(
+      (execution?.sandbox
+        && (execution.sandbox.profile !== "none" || execution.sandbox.require !== undefined))
+      || execution?.placement === "sandboxed",
+    );
+    const isFreshSandboxProjectAsk =
+      isSandboxAsk
+      && Boolean(projectPath)
+      && validRuntimeProfileRoute
+      && payload.intent === "consult"
+      && !payload.targetAgentId?.trim()
+      && !requestedTargetSessionId;
+    if (isFreshSandboxProjectAsk && projectHost) {
+      throw new Error("--on <host> cannot be combined with fresh local sandbox project asks yet.");
+    }
     const shouldCreateCardlessProjectSession =
       Boolean(projectPath)
       && validRuntimeProfileRoute
+      && !isSandboxAsk
       && payload.intent === "consult"
       && !payload.targetAgentId?.trim()
       && !requestedTargetSessionId
@@ -1150,28 +1169,88 @@ export class BrokerDeliveryAcceptanceService {
       );
     }
     reviewGuard?.();
-    const resolved = shouldCreateCardlessProjectSession
-      ? await this.options.createCardlessProjectSession!({
-          projectPath: projectPath!,
-          // Explicitly name this node to prevent the project resolver from
-          // falling back to a mesh peer if the local directory disappears.
-          ...(reviewGuard || deferFreshCardlessCompletion || (skillSelector && !projectHost) ? { host: this.options.nodeId } : projectHost ? { host: projectHost } : {}),
-          execution,
-          projectAgent: payload.projectAgent,
-          ...(askWorkspaceFromPayload(payload) === "new_worktree" ? { workspace: "new_worktree" as const } : {}),
-          ...(crewRoleFromPayload(payload) ? { crewRole: crewRoleFromPayload(payload) } : {}),
-          requesterId,
-          createdAt,
-        })
-      : await this.options.resolveBrokerDeliveryTargetWithImplicitProjectAgent({
-          ...payload,
-          execution,
-        }, {
-          requesterId,
-          currentDirectory: payload.caller?.currentDirectory?.trim() || projectPath,
-          projectPath,
-          reason: "project delivery target",
-        });
+    let authorizedSandboxProjectRoot: string | undefined;
+    let resolved: Awaited<ReturnType<BrokerDeliveryAcceptanceServiceOptions["resolveBrokerDeliveryTargetWithImplicitProjectAgent"]>>;
+    if (isFreshSandboxProjectAsk) {
+      if (!this.options.upsertSessionInputActor) {
+        throw new Error("sandbox_project_target_unsupported: broker cannot persist a fresh sandbox project target.");
+      }
+      const canonicalRoot = existsSync(projectPath!) ? realpathSync(projectPath!) : "";
+      if (!canonicalRoot || !statSync(canonicalRoot).isDirectory()) {
+        throw new Error(`Sandbox project directory does not exist: ${projectPath}`);
+      }
+      authorizedSandboxProjectRoot = canonicalRoot;
+      const rootHash = createHash("sha256").update(canonicalRoot).digest("hex").slice(0, 12);
+      const sandboxActorId = `sbx.project.${rootHash}`;
+      const projectLabel = basename(canonicalRoot) || "sandbox";
+      // Keep the shared project actor's sandbox policy immutable and profile-agnostic
+      // so concurrent asks for the same checkout never overwrite each other's chosen
+      // profile; each ask binds its selected profile strictly on its own invocation.
+      const immutableProjectSandboxPolicy = {
+        require: { boundary: ["container", "vm", "remote_vm"] as const },
+      };
+      // Persist a durable, local, sandbox-only actor before accepting the invocation so
+      // BrokerInvocationDispatchService resolves the target cleanly even across restarts.
+      await this.options.upsertSessionInputActor({
+        id: sandboxActorId,
+        kind: "agent",
+        displayName: `${projectLabel} (sandbox)`,
+        labels: ["sandbox"],
+        metadata: {
+          source: "broker-sandbox-project",
+          sandboxTarget: true,
+          projectRoot: canonicalRoot,
+          nodeId: this.options.nodeId,
+          sandbox: immutableProjectSandboxPolicy,
+        },
+      });
+      const syntheticAgent: AgentDefinition = {
+        id: sandboxActorId,
+        kind: "agent",
+        definitionId: sandboxActorId,
+        displayName: `${projectLabel} (sandbox)`,
+        authorityNodeId: this.options.nodeId,
+        agentClass: "general",
+        capabilities: ["invoke", "execute"],
+        wakePolicy: "on_demand",
+        homeNodeId: this.options.nodeId,
+        advertiseScope: "local",
+        metadata: {
+          sandboxTarget: true,
+          projectRoot: canonicalRoot,
+          sandbox: immutableProjectSandboxPolicy,
+        },
+      };
+      resolved = {
+        kind: "resolved",
+        agent: syntheticAgent,
+        label: syntheticAgent.displayName,
+        source: "project_sandbox",
+      } as unknown as typeof resolved;
+    } else {
+      resolved = shouldCreateCardlessProjectSession
+        ? await this.options.createCardlessProjectSession!({
+            projectPath: projectPath!,
+            // Explicitly name this node to prevent the project resolver from
+            // falling back to a mesh peer if the local directory disappears.
+            ...(reviewGuard || deferFreshCardlessCompletion || (skillSelector && !projectHost) ? { host: this.options.nodeId } : projectHost ? { host: projectHost } : {}),
+            execution,
+            projectAgent: payload.projectAgent,
+            ...(askWorkspaceFromPayload(payload) === "new_worktree" ? { workspace: "new_worktree" as const } : {}),
+            ...(crewRoleFromPayload(payload) ? { crewRole: crewRoleFromPayload(payload) } : {}),
+            requesterId,
+            createdAt,
+          })
+        : await this.options.resolveBrokerDeliveryTargetWithImplicitProjectAgent({
+            ...payload,
+            execution,
+          }, {
+            requesterId,
+            currentDirectory: payload.caller?.currentDirectory?.trim() || projectPath,
+            projectPath,
+            reason: "project delivery target",
+          });
+    }
     throwIfAborted(options.signal);
 
     if (resolved.kind !== "resolved" && resolved.kind !== "resolved_session") {
@@ -1264,7 +1343,7 @@ export class BrokerDeliveryAcceptanceService {
     // store-and-forward case: record the message, dispatch, and let the
     // invocation path wake the session or park the flight as
     // queued_until_online until an attach/retry trigger delivers it.
-    const unavailable = resolved.kind === "resolved"
+    const unavailable = resolved.kind === "resolved" && !isFreshSandboxProjectAsk
       ? this.options.describeUnavailableDeliveryTarget(
           this.options.runtimeSnapshot(),
           resolved.agent,
@@ -1451,15 +1530,19 @@ export class BrokerDeliveryAcceptanceService {
     const completion = payload.completion ?? (needsTaskReply ? { mode: "explicit" as const } : undefined);
     if (needsTaskReply && !completionEndpointId) completionEndpointId = managedClaudeEndpoint.id;
 
+    const {
+      brokerAuthorizedProjectRoot: _strippedAuthorizedRoot,
+      ...safePayloadInvocationMetadata
+    } = (payload.invocationMetadata ?? {}) as Record<string, unknown>;
     const invocationMetadata = {
-      ...(typeof payload.messageMetadata?.source === "string" && payload.invocationMetadata?.source === undefined
+      ...(typeof payload.messageMetadata?.source === "string" && safePayloadInvocationMetadata.source === undefined
         ? { source: payload.messageMetadata.source }
         : {}),
-      ...(payload.invocationMetadata ?? {}),
+      ...safePayloadInvocationMetadata,
       ...(payload.requestId ? { requestId: payload.requestId } : {}),
       ...(receiptSessionId ? { targetSessionId: receiptSessionId } : {}),
       ...(aliasResolution ? { aliasResolution } : {}),
-      ...(payload.intent === "tell" && payload.invocationMetadata?.sourceIntent === undefined
+      ...(payload.intent === "tell" && safePayloadInvocationMetadata.sourceIntent === undefined
         ? { sourceIntent: "direct_message" }
         : {}),
     };
@@ -1504,6 +1587,7 @@ export class BrokerDeliveryAcceptanceService {
       ...(payload.task?.because ? { context: { because: payload.task.because } } : {}),
       metadata: {
         ...invocationMetadata,
+        ...(authorizedSandboxProjectRoot ? { brokerAuthorizedProjectRoot: authorizedSandboxProjectRoot } : {}),
         ...(payload.task ? { taskVersion: 1, taskHomeNodeId: this.options.nodeId } : {}),
         // notify on a task ask: the operator wants to hear when it is done (Ready).
         ...(payload.task?.notify && !payload.task.operator && !payload.task.fyi
