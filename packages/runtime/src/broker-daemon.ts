@@ -4783,6 +4783,8 @@ function scheduleOwnedWorktreeRetirement(sessionId: string): void {
 
 let roleStageController: { startBackgroundLoop: (intervalMs?: number, workspaceId?: string) => void; close: () => void } | null = null;
 
+const tcpBindHost = isLoopbackHost(host) || host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
+const defaultWorkloadIssuer = `http://${tcpBindHost.includes(":") ? `[${tcpBindHost}]` : tcpBindHost}:${port}`;
 const routeRequest = createBrokerHttpRouter({
   workLifecycles,
   boards,
@@ -4793,7 +4795,7 @@ const routeRequest = createBrokerHttpRouter({
   onRoleStageController: (controller) => { roleStageController = controller; },
   verifyTurnCredential: verifyTurnCredentialHere,
   workloadGrantDiscovery: {
-    issuer: process.env.OPENSCOUT_WORKLOAD_ISSUER?.trim() || `http://127.0.0.1:${port}`,
+    issuer: process.env.OPENSCOUT_WORKLOAD_ISSUER?.trim() || defaultWorkloadIssuer,
     jwks: readWorkloadSigningJwks,
     allowLoopbackHttp: true,
   },
@@ -5285,7 +5287,7 @@ const brokerSocketRebindGuard = createUnixSocketRebindGuard({
 try {
   // §11.3: plaintext always on loopback; mesh TLS listeners are added by the
   // bind controller (never a 0.0.0.0 plaintext default).
-  await listenTcp(server, { host: isLoopbackHost(host) || host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host, port });
+  await listenTcp(server, { host: tcpBindHost, port });
   await listenUnixSocket(socketServer, brokerSocketPath);
   if (eventsAuthority) publishLoopbackKey(eventsKeyFile(supportDirectory), eventsAuthority.key);
   brokerSocketRebindGuard.start();

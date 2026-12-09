@@ -225,6 +225,53 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
+function tryReapDeadLock(lockPath: string): boolean {
+  const reapPath = `${lockPath}.reap`;
+  let reapFd: number | null = null;
+  try {
+    reapFd = openSync(reapPath, "wx", 0o600);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      try {
+        const st = statSync(reapPath);
+        if (Date.now() - st.mtimeMs > LOCK_STALE_MS) unlinkSync(reapPath);
+      } catch { /* ignore */ }
+    }
+    return false;
+  }
+  try {
+    let raw: string;
+    try {
+      raw = readFileSync(lockPath, "utf8");
+    } catch {
+      return false;
+    }
+    try {
+      const parsed = JSON.parse(raw) as { pid?: unknown };
+      if (typeof parsed.pid === "number" && !isProcessAlive(parsed.pid)) {
+        unlinkSync(lockPath);
+        return true;
+      }
+    } catch {
+      const st = statSync(lockPath);
+      if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+        unlinkSync(lockPath);
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    try {
+      closeSync(reapFd);
+    } catch { /* ignore */ }
+    try {
+      unlinkSync(reapPath);
+    } catch { /* ignore */ }
+  }
+}
+
 function withKeyFileLock<T>(filePath: string, fn: () => T): T {
   mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
   const lockPath = `${filePath}.lock`;
@@ -239,24 +286,8 @@ function withKeyFileLock<T>(filePath: string, fn: () => T): T {
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== "EEXIST") throw error;
-      try {
-        const raw = readFileSync(lockPath, "utf8");
-        const parsed = JSON.parse(raw) as { pid?: unknown };
-        const ownerDead = typeof parsed.pid === "number" && !isProcessAlive(parsed.pid);
-        if (ownerDead) {
-          unlinkSync(lockPath);
-          continue;
-        }
-      } catch {
-        try {
-          const st = statSync(lockPath);
-          if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
-            unlinkSync(lockPath);
-            continue;
-          }
-        } catch {
-          continue;
-        }
+      if (tryReapDeadLock(lockPath)) {
+        continue;
       }
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
     }
@@ -529,8 +560,13 @@ export function issueWorkloadAuthorizationGrant(input: IssueWorkloadGrantInput):
 }
 
 /**
- * Atomic single-use `(issuer, jti)` consumer. Multi-process verifiers must
- * back this interface with shared durable storage (such as SQLite or D1).
+ * Atomic single-use `(issuer, jti)` consumer.
+ *
+ * Implementations MUST enforce `now < expiresAtSeconds` against their own
+ * authoritative clock in the same atomic transaction/operation that records
+ * `(issuer, jti)` (ignoring any pre-captured caller timestamp unless `nowSeconds`
+ * is explicitly supplied for deterministic testing). Multi-process verifiers
+ * must back this interface with shared durable storage (such as SQLite or D1).
  */
 export interface WorkloadGrantReplayGuard {
   consume(issuer: string, jti: string, expiresAtSeconds: number, nowSeconds?: number): void | Promise<void>;
@@ -606,10 +642,12 @@ export async function verifyWorkloadAuthorizationGrant(
   if (input.isRevoked && await input.isRevoked(verified.claims.iss, verified.claims.sub)) {
     throw new WorkloadGrantError("workload_grant_revoked", "workload subject has been revoked");
   }
-  // Re-evaluate time at atomic redemption so a slow async revocation or
-  // verification check crossing `exp` cannot redeem an expired or pruned jti.
-  const redeemNowSeconds = input.nowSeconds ?? Math.floor(Date.now() / 1000);
-  checkWorkloadGrantTime(verified.claims, redeemNowSeconds);
-  await input.replayGuard.consume(verified.claims.iss, verified.claims.jti, verified.claims.exp, redeemNowSeconds);
+  // Let the replay guard check expiry against its own authoritative clock
+  // atomically when consuming `(issuer, jti)`. Only forward an explicit
+  // caller-supplied `nowSeconds` (for deterministic tests).
+  if (input.nowSeconds !== undefined) {
+    checkWorkloadGrantTime(verified.claims, input.nowSeconds);
+  }
+  await input.replayGuard.consume(verified.claims.iss, verified.claims.jti, verified.claims.exp, input.nowSeconds);
   return verified;
 }
