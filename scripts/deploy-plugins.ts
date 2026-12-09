@@ -12,7 +12,7 @@
  *   bun run deploy:plugins [--dry-run] [--force] [--no-build] [--profile <sel>] [--host <name>...]
  */
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -40,6 +40,7 @@ export function syncDirectoryIfParentExists(input: {
   detectDir: string;
   dryRun: boolean;
   explicit: boolean;
+  force?: boolean;
 }): DeployAction {
   if (!input.explicit && !existsSync(input.detectDir)) {
     return {
@@ -49,15 +50,34 @@ export function syncDirectoryIfParentExists(input: {
       detail: `Skipped ${input.target} ${input.kind}: ${input.detectDir} not found.`,
     };
   }
+  let destIsSymlink = false;
+  try {
+    destIsSymlink = lstatSync(input.dest).isSymbolicLink();
+  } catch {
+    destIsSymlink = false;
+  }
+  if (destIsSymlink && existsSync(input.dest) && !input.force) {
+    return {
+      target: input.target,
+      kind: input.kind,
+      status: "already_installed",
+      detail: `Preserved existing symlinked ${input.kind} at ${input.dest}`,
+    };
+  }
   if (input.dryRun) {
     return {
       target: input.target,
       kind: input.kind,
       status: "installed",
-      detail: `Would sync ${input.src} -> ${input.dest}`,
+      detail: destIsSymlink
+        ? `Would replace symlink ${input.dest} with ${input.src}`
+        : `Would sync ${input.src} -> ${input.dest}`,
     };
   }
   mkdirSync(dirname(input.dest), { recursive: true });
+  if (destIsSymlink) {
+    unlinkSync(input.dest);
+  }
   cpSync(input.src, input.dest, { recursive: true, force: true });
   return {
     target: input.target,
@@ -102,6 +122,7 @@ export function deployPlugins(options: {
       detectDir: join(home, ".gemini", "config"),
       dryRun,
       explicit,
+      force,
     });
     if (explicit || agyAction.status !== "skipped") {
       actions.push(agyAction);
@@ -126,6 +147,7 @@ export function deployPlugins(options: {
         detectDir: st.detectDir,
         dryRun,
         explicit,
+        force,
       });
       if (explicit || skillAction.status !== "skipped") {
         actions.push(skillAction);

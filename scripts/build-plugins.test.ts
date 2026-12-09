@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { BUNDLED_PLUGIN_SKILLS, generateAllPlugins } from "./build-plugins.ts";
-import { deployPlugins } from "./deploy-plugins.ts";
+import { deployPlugins, syncDirectoryIfParentExists } from "./deploy-plugins.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 
@@ -154,6 +154,50 @@ describe("build-plugins multi-ADE generator", () => {
       expect(hermesSaved).toContain(`command: "${fakeBin}"`);
     } finally {
       rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
+
+  test("syncDirectoryIfParentExists preserves valid skill symlinks unless forced", () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "scout-symlink-skill-"));
+    const srcDir = join(tempRoot, "src-skill");
+    const targetDir = join(tempRoot, "linked-target");
+    const skillsRoot = join(tempRoot, "cursor", "skills");
+    const destLink = join(skillsRoot, "scout");
+    mkdirSync(srcDir, { recursive: true });
+    mkdirSync(targetDir, { recursive: true });
+    mkdirSync(skillsRoot, { recursive: true });
+    writeFileSync(join(srcDir, "SKILL.md"), "# fresh\n", "utf8");
+    writeFileSync(join(targetDir, "SKILL.md"), "# linked\n", "utf8");
+    symlinkSync(targetDir, destLink);
+
+    try {
+      const preserved = syncDirectoryIfParentExists({
+        target: "cursor",
+        kind: "skill-dir",
+        src: srcDir,
+        dest: destLink,
+        detectDir: join(tempRoot, "cursor"),
+        dryRun: false,
+        explicit: true,
+      });
+      expect(preserved.status).toBe("already_installed");
+      expect(lstatSync(destLink).isSymbolicLink()).toBe(true);
+
+      const replaced = syncDirectoryIfParentExists({
+        target: "cursor",
+        kind: "skill-dir",
+        src: srcDir,
+        dest: destLink,
+        detectDir: join(tempRoot, "cursor"),
+        dryRun: false,
+        explicit: true,
+        force: true,
+      });
+      expect(replaced.status).toBe("installed");
+      expect(lstatSync(destLink).isSymbolicLink()).toBe(false);
+      expect(readFileSync(join(destLink, "SKILL.md"), "utf8")).toBe("# fresh\n");
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
     }
   });
 
