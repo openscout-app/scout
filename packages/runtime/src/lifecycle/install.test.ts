@@ -121,5 +121,9 @@ test("a refresh racing remove does not put the hook script back", async () => {
   await writeFile(wrapperPath, "#!/bin/sh\n# Scout lifecycle hook 1\nexit 0\n");
   await Promise.all([hooks.refreshScript(), hooks.run("remove"), hooks.refreshScript()]);
   expect(existsSync(wrapperPath)).toBe(false);
-  expect(existsSync(`${wrapperPath}.scout.lock`)).toBe(false);
+  expect(existsSync(join(home, "runtime", ".lifecycle-hooks.lock"))).toBe(false);
+  // Apply and remove take turns too: settings never point at a script that is gone.
+  await Promise.all([hooks.run("apply"), hooks.run("remove")]);
+  const settings = await readFile(settingsPath, "utf8").catch(() => "");
+  expect(settings.includes("openscout-lifecycle.sh")).toBe(existsSync(wrapperPath));
 });

@@ -205,8 +205,10 @@ event to `<runtime>/hooks/spool/<id>.<harness>.<hook point>.json`:
   and a post whose body was cut off leaves the id for its spooled copy.
 - A file is removed after its event is dispatched. A file that cannot be read
   stays for the next sweep. Events older than 24 hours are dropped unread.
-- A harness turn is Scout's only inside the recorded start and end of one of
-  the session's flights. The broker keeps the last 16 flights per session for
+- A harness turn is Scout's only from the recorded start of one of the
+  session's flights until 10 seconds after its recorded end. The harness
+  reports the same turn moments after the broker does, and a session runs one
+  turn at a time, so a turn that ends that soon after a flight is the flight's. The broker keeps the last 16 flights per session for
   24 hours, so a replayed turn is matched to the flight it happened under.
 
 Known limits:

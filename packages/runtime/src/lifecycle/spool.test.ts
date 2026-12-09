@@ -127,8 +127,10 @@ test("a replayed turn is Scout's only inside the recorded time of one of the ses
   expect(isScoutOwnedTurn(turn, 100_500)).toBe(true);
   noteScoutFlight({ previous: null, flight: flight("a", "completed", 100_000, 110_000), nodeId: "n", now: 110_000 });
   noteScoutFlight({ previous: null, flight: flight("b", "running", 500_000), nodeId: "n", now: 500_000 });
-  // A later flight does not erase the first one's time, and the gap between them is the operator's.
+  // The harness's copy of the flight's turn lands just after the broker's record of it.
   expect(isScoutOwnedTurn(turn, 112_000)).toBe(true);
+  // A later flight does not erase the first one's time, and the gap between them is the operator's.
+  expect(isScoutOwnedTurn(turn, 121_000)).toBe(false);
   expect(isScoutOwnedTurn(turn, 300_000)).toBe(false);
   expect(isScoutOwnedTurn(turn, 600_000)).toBe(true);
 });
