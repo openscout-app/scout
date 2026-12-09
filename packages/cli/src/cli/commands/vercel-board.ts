@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { formatVercelBoardPlanLineage, normalizeVercelBoardPlanLineage, scoutBrokerPaths, type VercelBoardChannelDispatchConfig, type VercelBoardClaimStatus, type VercelBoardDispatchConfig, type VercelBoardDispatchDecision, type VercelBoardDispatcherStatus, type VercelBoardDispatchRunResponse, type VercelBoardClaimResponse, type VercelBoardConnectResponse, type VercelBoardConnectionStatus, type VercelBoardCredentialReference, type VercelBoardFollowResponse, type VercelBoardHandoff, type VercelBoardHandoffsResponse, type VercelBoardLeadSetRequest, type VercelBoardLeadSetResponse, type VercelBoardMessagesResponse, type VercelBoardPlanLineage, type VercelBoardPlanRequest, type VercelBoardPlanResponse, type VercelBoardPlanTask, type VercelBoardPromoteResponse, type VercelBoardRoleResponse } from "@openscout/protocol";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
@@ -8,23 +9,25 @@ import { claimedSessionId } from "../../lib/core/broker/sender.ts";
 import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/broker-api";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/broker-process-manager";
 import { resolveBrokerControlUrl } from "@openscout/runtime/local-config";
+import { resolveOpenScoutSupportPaths } from "@openscout/runtime/support-paths";
 
 export const VERCEL_BOARD_HELP = [
   "scout integration connect vercel-board --team <team ID or slug> [--board scout|General] --credential secret_cli:<entry>|env:<NAME>|file:<absolute path>",
-  "scout integration connect vercel-board --url <board url> --credential ...",
-  "    [--id <connection>] [--channels scout/work,scout/decisions] [--mirror <channel>,...] [--follow-mode channels|board] [--probe-channel scout/probe] [--allow <principal>,...] [--no-probe]",
+  "scout integration connect vercel-board --local [--url http://127.0.0.1:4100/api/board] [--id local]",
+  "scout integration connect vercel-board --url <board url> [--credential ...]",
+  "    [--id <connection>] [--channels general,work] [--mirror <channel>,...] [--follow-mode channels|board] [--probe-channel scout/probe] [--allow <principal>,...] [--no-probe]",
   "    [--roles scout,builder,reviewer] [--self-serve <channel>,...] [--sync-channels <channel>,...]",
   "scout integration status vercel-board [--connection <id>]",
   "scout integration follow vercel-board --connection <id> --channel <channel> [--remove]",
   "scout integration claim vercel-board --connection <id> --task <board task id> --agent <scout agent id> [--confirm-owner]",
   "scout integration promote vercel-board --connection <id> --task <board task id>",
-  "scout integration plan vercel-board --connection <id> --channel <channel> --file <plan.json> [--planning-task <id>] [--request-id <key>] [--lead <agent-or-session>] [--origin-session <sess>] [--post]",
+  "scout integration plan vercel-board --connection <id> --channel <channel> --file <plan.json> [--mode freeform|independent|dag|sequential] [--assurance at-most-once|only-once|at-least-once] [--planning-task <id>] [--request-id <key>] [--lead <agent-or-session>] [--origin-session <sess>] [--post]",
   "scout integration lead vercel-board --connection <id> --plan <planId> [--channel <channel>] [--lead <agent-or-session> | --clear] [--origin-session <sess>] [--parent-plan <id>]",
   "scout integration role vercel-board --connection <id> --role builder|reviewer [--agent <scout agent id>] [--remove]",
   "scout integration messages vercel-board --connection <id> --channel <channel> [--limit 100]",
   "scout integration handoffs vercel-board --connection <id> [--task <board task id>] [--limit 200]",
   "scout integration dispatcher vercel-board --connection <id> [--explain <board task id>] [--run]",
-  "    [--policy manual|role-only|label-matched|trusted-channel|<defined>] [--channel <channel> [--labels <label>,...] [--trust-authors operator|allowlist|any]",
+  "    [--policy manual|role-only|label-matched|trusted-channel|<defined>] [--channel <channel> [--labels <label>,...] [--assurance at-most-once|only-once|at-least-once] [--trust-authors operator|allowlist|any]",
   "    [--trust-any-epoch] [--trust-synced <sync key>,...] [--default]] [--swarm on|off] [--pause|--resume] [--file <rules.json>]",
   "",
   "Connects this host to one Vercel Board, as the operator's principal with the `scout` profile. Each host connects on its own; the board's claims decide which host does a task.",
@@ -92,15 +95,15 @@ const VALUE_FLAGS: Record<string, string[]> = {
   status: ["--connection"],
   claim: ["--connection", "--task", "--agent"],
   promote: ["--connection", "--task"],
-  plan: ["--connection", "--channel", "--file", "--planning-task", "--request-id", "--lead", "--origin-session"],
+  plan: ["--connection", "--channel", "--file", "--mode", "--assurance", "--planning-task", "--request-id", "--lead", "--origin-session"],
   lead: ["--connection", "--plan", "--channel", "--lead", "--origin-session", "--parent-plan"],
   role: ["--connection", "--role", "--agent"],
   messages: ["--connection", "--channel", "--limit"],
   handoffs: ["--connection", "--task", "--limit"],
-  dispatcher: ["--connection", "--explain", "--policy", "--channel", "--labels", "--trust-authors", "--trust-synced", "--file", "--swarm"],
+  dispatcher: ["--connection", "--explain", "--policy", "--channel", "--labels", "--assurance", "--trust-authors", "--trust-synced", "--file", "--swarm"],
 };
 const BOOLEAN_FLAGS: Record<string, string[]> = {
-  connect: ["--no-probe"],
+  connect: ["--no-probe", "--local"],
   follow: ["--remove"],
   status: [],
   claim: ["--confirm-owner"],
@@ -112,6 +115,64 @@ const BOOLEAN_FLAGS: Record<string, string[]> = {
   handoffs: [],
   dispatcher: ["--run", "--pause", "--resume", "--trust-any-epoch", "--default"],
 };
+
+export type VercelBoardPlanMode = "freeform" | "independent" | "dag" | "sequential";
+export type VercelBoardDeliveryAssurance = "at-most-once" | "only-once" | "at-least-once";
+
+const PLAN_MODES: readonly VercelBoardPlanMode[] = ["freeform", "independent", "dag", "sequential"];
+const DELIVERY_ASSURANCES: readonly VercelBoardDeliveryAssurance[] = ["at-most-once", "only-once", "at-least-once"];
+
+export const DEFAULT_LOCAL_BOARD_URL = "http://127.0.0.1:4100/api/board";
+
+export function isLoopbackBoardUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1" || parsed.hostname === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Discovers the local `vb serve` bearer token from `~/.config/board/local/*.json`
+ * for a matching loopback board URL and writes a mode-0600 file reference under
+ * Scout's control-plane directory. Never prints or returns the raw token value.
+ */
+export function resolveLocalBoardCredentialReference(
+  boardUrl: string,
+  options: { env?: NodeJS.ProcessEnv; configRoot?: string; tokenDir?: string } = {},
+): VercelBoardCredentialReference {
+  const env = options.env ?? process.env;
+  const normalizedTarget = boardUrl.replace(/\/+$/, "");
+  const configBase = options.configRoot
+    ?? (env.XDG_CONFIG_HOME?.trim() ? join(env.XDG_CONFIG_HOME.trim(), "board", "local") : join(env.HOME?.trim() || homedir(), ".config", "board", "local"));
+  if (existsSync(configBase)) {
+    const files = readdirSync(configBase).filter(name => name.endsWith(".json")).sort();
+    for (const name of files) {
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(readFileSync(join(configBase, name), "utf8")) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const url = typeof parsed.url === "string" ? parsed.url.replace(/\/+$/, "") : "";
+      const token = typeof parsed.token === "string" ? parsed.token.trim() : "";
+      if (url === normalizedTarget && token.length >= 8) {
+        const dir = options.tokenDir
+          ?? (env.OPENSCOUT_CONTROL_HOME?.trim() ? join(env.OPENSCOUT_CONTROL_HOME.trim(), "vercel-board") : join(resolveOpenScoutSupportPaths().controlHome, "vercel-board"));
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        const digest = createHash("sha256").update(normalizedTarget).digest("hex").slice(0, 16);
+        const tokenPath = join(dir, `local-${digest}.token`);
+        writeFileSync(tokenPath, `${token}\n`, { mode: 0o600 });
+        chmodSync(tokenPath, 0o600);
+        return { backend: "file", key: tokenPath };
+      }
+    }
+  }
+  throw new ScoutCliError(
+    `No local board token found for ${normalizedTarget} in ${configBase}. Start a local board first with \`bunx @vercel/board serve --port 4100 --dir ~/.board --no-open\`, or pass --credential file:<path>.`,
+  );
+}
 
 export function parseCredentialReference(value: string): VercelBoardCredentialReference {
   const index = value.indexOf(":");
@@ -132,13 +193,34 @@ function reportedCaller(env: NodeJS.ProcessEnv): string | undefined {
 }
 
 /** Reads a plan file into tasks, checking locally what the runtime would refuse. Roles and channels are checked at --post. */
-export function parseVercelBoardPlanFile(text: string): { tasks: VercelBoardPlanTask[]; planningTaskId?: string; requestId?: string; lead?: string; lineage?: VercelBoardPlanLineage } {
+export function parseVercelBoardPlanFile(
+  text: string,
+  options: { mode?: VercelBoardPlanMode; assurance?: VercelBoardDeliveryAssurance } = {},
+): {
+  tasks: VercelBoardPlanTask[];
+  planningTaskId?: string;
+  requestId?: string;
+  lead?: string;
+  lineage?: VercelBoardPlanLineage;
+  mode?: VercelBoardPlanMode;
+  assurance?: VercelBoardDeliveryAssurance;
+} {
   let raw: unknown;
   try { raw = JSON.parse(text); } catch (error) { throw new ScoutCliError(`The plan file is not JSON: ${error instanceof Error ? error.message : String(error)}`); }
   const file = (Array.isArray(raw) ? { tasks: raw } : raw) as Record<string, unknown> | null;
   if (!file || typeof file !== "object" || !Array.isArray(file.tasks)) throw new ScoutCliError("The plan file holds { tasks: [...] } or a tasks array.");
   const tasks = file.tasks as unknown[];
   if (!tasks.length || tasks.length > MAX_PLAN_TASKS) throw new ScoutCliError(`A plan holds 1 to ${MAX_PLAN_TASKS} tasks; this file has ${tasks.length}.`);
+  const fileMode = file.mode;
+  if (fileMode !== undefined && (typeof fileMode !== "string" || !PLAN_MODES.includes(fileMode as VercelBoardPlanMode))) {
+    throw new ScoutCliError(`mode in the plan file must be one of ${PLAN_MODES.join(", ")}.`);
+  }
+  const fileAssurance = file.assurance;
+  if (fileAssurance !== undefined && (typeof fileAssurance !== "string" || !DELIVERY_ASSURANCES.includes(fileAssurance as VercelBoardDeliveryAssurance))) {
+    throw new ScoutCliError(`assurance in the plan file must be one of ${DELIVERY_ASSURANCES.join(", ")}.`);
+  }
+  const mode = options.mode ?? (fileMode as VercelBoardPlanMode | undefined);
+  const assurance = options.assurance ?? (fileAssurance as VercelBoardDeliveryAssurance | undefined);
   const keys = new Set<string>();
   const parsed = tasks.map((entry, index): VercelBoardPlanTask => {
     const task = entry as Record<string, unknown> | null;
@@ -149,20 +231,50 @@ export function parseVercelBoardPlanFile(text: string): { tasks: VercelBoardPlan
       throw new ScoutCliError(`tasks[${index}].labels maps names to strings.`);
     }
     if (task.needs !== undefined && !Array.isArray(task.needs)) throw new ScoutCliError(`tasks[${index}].needs is a list.`);
+    if (mode === "independent" && (task.needs as unknown[] | undefined)?.length) {
+      throw new ScoutCliError(`tasks[${index}].needs is not allowed in independent mode; use --mode dag or --mode freeform for dependencies.`);
+    }
     for (const need of (task.needs ?? []) as unknown[]) {
       if (typeof need === "string" && need) continue;
       const key = need && typeof need === "object" ? (need as { key?: unknown }).key : undefined;
       if (typeof key !== "string" || !keys.has(key)) throw new ScoutCliError(`tasks[${index}].needs holds Board task IDs or { key } of an earlier task in this plan; ${JSON.stringify(need)} is neither.`);
     }
-    if (typeof task.key === "string") keys.add(task.key);
+    const assignedKey = typeof task.key === "string"
+      ? task.key
+      : mode === "sequential"
+        ? `step-${index + 1}`
+        : undefined;
+    if (assignedKey) {
+      if (keys.has(assignedKey)) throw new ScoutCliError(`tasks[${index}].key "${assignedKey}" collides with an earlier task key.`);
+      keys.add(assignedKey);
+    }
+    const baseLabels = task.labels ? { ...(task.labels as Record<string, string>) } : undefined;
+    const extraLabels: Record<string, string> = {
+      ...(mode && mode !== "freeform" ? { "scout.mode": mode } : {}),
+      ...(assurance ? { "scout.assurance": assurance } : {}),
+    };
+    const mergedLabels = baseLabels || Object.keys(extraLabels).length
+      ? { ...extraLabels, ...(baseLabels ?? {}) }
+      : undefined;
     return {
-      ...(task.key !== undefined ? { key: task.key as string } : {}),
+      ...(assignedKey !== undefined ? { key: assignedKey } : {}),
       text: task.text,
-      ...(task.labels !== undefined ? { labels: task.labels as Record<string, string> } : {}),
+      ...(mergedLabels !== undefined ? { labels: mergedLabels } : {}),
       ...((task.needs as unknown[] | undefined)?.length ? { needs: task.needs as VercelBoardPlanTask["needs"] } : {}),
       ...(task.for !== undefined ? { for: task.for as string } : {}),
     };
   });
+  if (mode === "sequential") {
+    for (let i = 1; i < parsed.length; i++) {
+      const prevKey = parsed[i - 1]!.key!;
+      const current = parsed[i]!;
+      const existing = current.needs ?? [];
+      const alreadyDepends = existing.some(need => typeof need === "object" && need !== null && need.key === prevKey);
+      if (!alreadyDepends) {
+        current.needs = [...existing, { key: prevKey }];
+      }
+    }
+  }
   const id = (name: "planningTaskId" | "requestId") => {
     const value = file[name];
     if (value === undefined) return undefined;
@@ -177,7 +289,15 @@ export function parseVercelBoardPlanFile(text: string): { tasks: VercelBoardPlan
   if (lineageError) {
     throw new ScoutCliError(lineageError);
   }
-  return { tasks: parsed, planningTaskId: id("planningTaskId"), requestId: id("requestId"), lead, ...(lineage ? { lineage } : {}) };
+  return {
+    tasks: parsed,
+    planningTaskId: id("planningTaskId"),
+    requestId: id("requestId"),
+    lead,
+    ...(lineage ? { lineage } : {}),
+    ...(mode ? { mode } : {}),
+    ...(assurance ? { assurance } : {}),
+  };
 }
 
 export function parseVercelBoardCommand(args: string[], env: NodeJS.ProcessEnv = process.env, readFile: (path: string) => string = path => readFileSync(path, "utf8")): Parsed {
@@ -226,9 +346,18 @@ export function parseVercelBoardCommand(args: string[], env: NodeJS.ProcessEnv =
   }
   if (command === "plan") {
     for (const flag of ["--connection", "--channel", "--file"]) if (!flags[flag]) throw new ScoutCliError(`scout integration plan vercel-board requires ${flag}.`);
+    if (flags["--mode"] && !PLAN_MODES.includes(flags["--mode"] as VercelBoardPlanMode)) {
+      throw new ScoutCliError(`--mode takes one of ${PLAN_MODES.join(", ")}.`);
+    }
+    if (flags["--assurance"] && !DELIVERY_ASSURANCES.includes(flags["--assurance"] as VercelBoardDeliveryAssurance)) {
+      throw new ScoutCliError(`--assurance takes one of ${DELIVERY_ASSURANCES.join(", ")}.`);
+    }
     let text: string;
     try { text = readFile(flags["--file"]!); } catch (error) { throw new ScoutCliError(`Cannot read plan file ${flags["--file"]}: ${error instanceof Error ? error.message : String(error)}`); }
-    const file = parseVercelBoardPlanFile(text);
+    const file = parseVercelBoardPlanFile(text, {
+      mode: flags["--mode"] as VercelBoardPlanMode | undefined,
+      assurance: flags["--assurance"] as VercelBoardDeliveryAssurance | undefined,
+    });
     const planningTaskId = flags["--planning-task"] ?? file.planningTaskId;
     if (!planningTaskId) throw new ScoutCliError("Name the Scout task this plan serves: planningTaskId in the file, or --planning-task.");
     const connectionId = flags["--connection"]!;
@@ -308,23 +437,35 @@ export function parseVercelBoardCommand(args: string[], env: NodeJS.ProcessEnv =
     const query = new URLSearchParams({ connection: flags["--connection"], ...(flags["--task"] ? { task: flags["--task"] } : {}), ...(limit() ? { limit: limit()! } : {}) });
     return { kind: "handoffs", method: "GET", path: `${scoutBrokerPaths.v1.vercelBoardHandoffs}?${query}` };
   }
-  if (flags["--url"] && (flags["--team"] || flags["--board"])) throw new ScoutCliError("Name the board with --team and --board, or with --url, not both.");
+  const isLocalPreset = switches.has("--local");
+  const effectiveUrl = flags["--url"] ?? (isLocalPreset ? DEFAULT_LOCAL_BOARD_URL : undefined);
+  if (effectiveUrl && (flags["--team"] || flags["--board"])) throw new ScoutCliError("Name the board with --team and --board, or with --url/--local, not both.");
   if (flags["--board"] && !flags["--team"]) throw new ScoutCliError("--board needs --team.");
-  if ((!flags["--url"] && !flags["--team"]) || !flags["--credential"]) throw new ScoutCliError("scout integration connect vercel-board requires --team (or --url) and --credential.");
+  if (!effectiveUrl && !flags["--team"]) throw new ScoutCliError("scout integration connect vercel-board requires --team (or --url / --local) and --credential.");
+  const credential = flags["--credential"]
+    ? parseCredentialReference(flags["--credential"])
+    : effectiveUrl && isLoopbackBoardUrl(effectiveUrl)
+      ? resolveLocalBoardCredentialReference(effectiveUrl, { env })
+      : null;
+  if (!credential) throw new ScoutCliError("scout integration connect vercel-board requires --team (or --url) and --credential.");
   if (flags["--follow-mode"] && flags["--follow-mode"] !== "channels" && flags["--follow-mode"] !== "board") {
     throw new ScoutCliError("--follow-mode takes channels or board.");
   }
+  const effectiveId = flags["--id"] ?? (isLocalPreset ? "local" : undefined);
+  const effectiveChannels = flags["--channels"] ? list(flags["--channels"]) : isLocalPreset ? ["general", "work"] : undefined;
+  const effectiveSelfServe = flags["--self-serve"] ? list(flags["--self-serve"]) : isLocalPreset ? ["work"] : undefined;
+  const effectiveRoles = flags["--roles"] ? list(flags["--roles"]) : isLocalPreset ? ["scout", "builder", "reviewer"] : undefined;
   return { kind: "connect", method: "POST", path: scoutBrokerPaths.v1.vercelBoardConnect, body: {
-    ...(flags["--url"] ? { url: flags["--url"] } : { team: flags["--team"], ...(flags["--board"] ? { board: flags["--board"] } : {}) }),
-    credential: parseCredentialReference(flags["--credential"]),
-    ...(flags["--id"] ? { id: flags["--id"] } : {}),
-    ...(flags["--channels"] ? { channels: list(flags["--channels"]) } : {}),
+    ...(effectiveUrl ? { url: effectiveUrl } : { team: flags["--team"], ...(flags["--board"] ? { board: flags["--board"] } : {}) }),
+    credential,
+    ...(effectiveId ? { id: effectiveId } : {}),
+    ...(effectiveChannels ? { channels: effectiveChannels } : {}),
     ...(flags["--mirror"] ? { mirror: list(flags["--mirror"]) } : {}),
     ...(flags["--follow-mode"] ? { followMode: flags["--follow-mode"] } : {}),
     ...(flags["--probe-channel"] ? { probeChannel: flags["--probe-channel"] } : {}),
     ...(flags["--allow"] ? { ownerAllowlist: list(flags["--allow"]) } : {}),
-    ...(flags["--roles"] ? { roles: list(flags["--roles"]) } : {}),
-    ...(flags["--self-serve"] ? { selfServe: list(flags["--self-serve"]) } : {}),
+    ...(effectiveRoles ? { roles: effectiveRoles } : {}),
+    ...(effectiveSelfServe ? { selfServe: effectiveSelfServe } : {}),
     ...(flags["--sync-channels"] ? { syncChannels: list(flags["--sync-channels"]) } : {}),
     ...(switches.has("--no-probe") ? { probe: false } : {}),
   } };
@@ -337,10 +478,13 @@ function parseDispatcher(flags: Record<string, string>, switches: Set<string>): 
   if (!connectionId) throw new ScoutCliError("scout integration dispatcher vercel-board requires --connection.");
   const list = (value: string | undefined) => value?.split(",").map(item => item.trim()).filter(Boolean);
   const channel = flags["--channel"];
-  const channelOnly = ["--labels", "--trust-authors", "--trust-synced"].filter(flag => flags[flag] !== undefined)
+  const channelOnly = ["--labels", "--assurance", "--trust-authors", "--trust-synced"].filter(flag => flags[flag] !== undefined)
     .concat(["--trust-any-epoch", "--default"].filter(flag => switches.has(flag)));
   if (channelOnly.length && !channel) throw new ScoutCliError(`${channelOnly[0]} sets one channel's dispatch: add --channel.`);
   if (switches.has("--pause") && switches.has("--resume")) throw new ScoutCliError("Use --pause or --resume, not both.");
+  if (flags["--assurance"] && !DELIVERY_ASSURANCES.includes(flags["--assurance"] as VercelBoardDeliveryAssurance)) {
+    throw new ScoutCliError(`--assurance takes ${DELIVERY_ASSURANCES.join(", ")}.`);
+  }
   if (flags["--trust-authors"] && !TRUST_AUTHORS.includes(flags["--trust-authors"])) throw new ScoutCliError("--trust-authors takes operator, allowlist or any.");
   if (flags["--swarm"] !== undefined && !["on", "off"].includes(flags["--swarm"])) throw new ScoutCliError("--swarm takes on or off.");
   if (switches.has("--default") && (flags["--policy"] || channelOnly.length > 1)) throw new ScoutCliError("--default drops the channel's own settings; give it alone with --channel.");
@@ -387,6 +531,8 @@ function parseDispatcher(flags: Record<string, string>, switches: Set<string>): 
       const trust = { ...own.trust };
       if (flags["--trust-authors"]) trust.authors = flags["--trust-authors"] as NonNullable<typeof trust.authors>;
       if (flags["--trust-authors"] === "operator") delete trust.authors;
+      if (flags["--assurance"] === "at-least-once") trust.anyEpoch = true;
+      if (flags["--assurance"] === "at-most-once" || flags["--assurance"] === "only-once") delete trust.anyEpoch;
       if (switches.has("--trust-any-epoch")) trust.anyEpoch = true;
       if (flags["--trust-synced"] !== undefined) trust.synced = list(flags["--trust-synced"]);
       if (!trust.synced?.length) delete trust.synced;

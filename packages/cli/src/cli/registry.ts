@@ -18,6 +18,8 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "version", summary: "Print the Scout CLI version" },
   { name: "integration", summary: "Prepare and resume local project-agent integrations" },
   { name: "integrations", summary: "Alias for integration", canonicalName: "integration", hidden: true },
+  { name: "board", summary: "Show your most recently engaged board or manage Vercel Board connections" },
+  { name: "boards", summary: "Alias for board", canonicalName: "board", hidden: true },
   { name: "setup", summary: "Set up local settings and the runtime" },
   { name: "report", summary: "Upload diagnostics with a private local fallback" },
   { name: "feedback", summary: "Send a note, optionally with diagnostics" },

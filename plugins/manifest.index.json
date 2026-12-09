@@ -11,7 +11,8 @@
     "scout",
     "scout-computer",
     "scout-skills",
-    "scout-listener"
+    "scout-listener",
+    "board"
   ],
   "targets": [
     {
