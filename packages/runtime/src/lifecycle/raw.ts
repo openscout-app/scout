@@ -29,6 +29,13 @@ export function hookMetaFromHeaders(headers: Headers): LifecycleHookMeta | undef
   const hookVersion = positiveInt(header(headers, "x-openscout-hook"));
   const pid = positiveInt(header(headers, "x-openscout-pid"));
   const agent = header(headers, "x-openscout-agent")?.slice(0, 200);
-  if (hookVersion === undefined && pid === undefined && !agent) return undefined;
-  return { ...(hookVersion !== undefined ? { hookVersion } : {}), ...(pid !== undefined ? { pid } : {}), ...(agent ? { agent } : {}) };
+  const eventId = header(headers, "x-openscout-event");
+  const id = eventId && /^\d{1,12}\.\d{1,10}$/.test(eventId) ? eventId : undefined;
+  if (hookVersion === undefined && pid === undefined && !agent && !id) return undefined;
+  return {
+    ...(hookVersion !== undefined ? { hookVersion } : {}),
+    ...(id ? { eventId: id } : {}),
+    ...(pid !== undefined ? { pid } : {}),
+    ...(agent ? { agent } : {}),
+  };
 }

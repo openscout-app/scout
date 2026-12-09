@@ -40,13 +40,18 @@ async function readText(path: string): Promise<string | null> {
   }
 }
 
-/** Write `next` only if the file still holds `before`, in one rename, keeping its mode and following a symlink. */
-async function writeIfUnchanged(path: string, before: string | null, next: string | null): Promise<boolean> {
+/**
+ * Write `next` only if the file still holds `before`, in one rename, following a
+ * symlink. The new file gets `mode`, or keeps the old file's mode, before it
+ * takes the old one's place, so a reader never sees it half-written or with the
+ * wrong mode.
+ */
+async function writeIfUnchanged(path: string, before: string | null, next: string | null, fixedMode?: number): Promise<boolean> {
   const target = before !== null ? await realpath(path) : path;
   if ((await readText(target)) !== before) return false;
   if (next === null) { await rm(target, { force: true }); return true; }
   await mkdir(dirname(target), { recursive: true });
-  const mode = before !== null ? (await stat(target)).mode & 0o777 : 0o644;
+  const mode = fixedMode ?? (before !== null ? (await stat(target)).mode & 0o777 : 0o644);
   const temp = join(dirname(target), `.${basename(target)}.scout-${process.pid}-${Date.now()}.tmp`);
   try {
     await writeFile(temp, next, { encoding: "utf8", mode });
@@ -85,9 +90,8 @@ export class LifecycleHooks {
   async refreshScript(): Promise<boolean> {
     const current = await readText(this.options.wrapperPath);
     if (current === null || current === this.wrapperText()) return false;
-    await writeIfUnchanged(this.options.wrapperPath, current, this.wrapperText());
-    await chmod(this.options.wrapperPath, 0o755);
-    return true;
+    // False when `scout hooks apply` or remove changed it first: theirs stands.
+    return writeIfUnchanged(this.options.wrapperPath, current, this.wrapperText(), 0o755);
   }
 
   /** Every lifecycle point of every harness, and how it is reached. */
@@ -157,18 +161,11 @@ export class LifecycleHooks {
       const changes = await this.plan(action);
       let raced = false;
       for (const change of changes) {
-        if (change.path === this.options.wrapperPath) {
-          if (change.after === null) {
-            await rm(change.path, { force: true });
-            await rmdir(dirname(change.path)).catch(() => undefined);
-          } else {
-            await mkdir(dirname(change.path), { recursive: true });
-            await writeFile(change.path, change.after, "utf8");
-            await chmod(change.path, 0o755);
-          }
-          continue;
-        }
-        if (!(await writeIfUnchanged(change.path, change.before, change.after))) { raced = true; break; }
+        const script = change.path === this.options.wrapperPath;
+        // Hooks may be running the script: replace it whole, already executable.
+        if (!(await writeIfUnchanged(change.path, change.before, change.after, script ? 0o755 : undefined))) { raced = true; break; }
+        // The hooks folder goes too, unless it still holds spooled events.
+        if (script && change.after === null) await rmdir(dirname(change.path)).catch(() => undefined);
       }
       if (!raced) return changes;
     }

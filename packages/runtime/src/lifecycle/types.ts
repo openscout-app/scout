@@ -10,6 +10,8 @@ export type LifecycleHarness = "claude" | "codex" | "antigravity" | "scout";
 export type LifecycleHookMeta = {
   /** Version of the hook script that sent the event. */
   hookVersion?: number;
+  /** The hook's id for the event, `<epoch seconds>.<hook pid>`; the same on the post and the spooled copy. */
+  eventId?: string;
   /** The process that ran the hook: the harness session. */
   pid?: number;
   /** Set only in sessions Scout launched: the Scout agent that owns the session. */

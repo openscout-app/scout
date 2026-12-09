@@ -5472,7 +5472,7 @@ const replaySpooledLifecycle = async () => {
     const { replayed, dropped } = await replayLifecycleSpool(lifecycleHooks.spoolPath, async (spooled) => {
       const resolved = resolveRawLifecycle(spooled.harness, spooled.point, nodeId);
       if (!resolved) return;
-      await onLifecycle({ ...resolved, input: spooled.input, nodeId, replayedAt: spooled.at,
+      await onLifecycle({ ...resolved, input: spooled.input, nodeId, meta: spooled.meta, replayedAt: spooled.at,
         ...(spooled.inputError !== undefined ? { inputError: spooled.inputError } : {}) });
     });
     if (replayed || dropped) console.log(`[lifecycle] spool: replayed ${replayed}, dropped ${dropped} past the age limit`);

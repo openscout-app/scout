@@ -178,20 +178,35 @@ so new hook points still need `scout hooks apply`.
 
 ### The spool
 
-When the post fails, the wrapper writes the raw input to
-`<runtime>/hooks/spool/<epoch seconds>.<hook pid>.<harness>.<hook point>.json`:
+Before it posts, the wrapper names the event `<epoch seconds>.<hook pid>` and
+sends that id as `x-openscout-event`. When the post fails (the broker is down,
+answers with an error, or takes more than 5 seconds), the wrapper writes the
+event to `<runtime>/hooks/spool/<id>.<harness>.<hook point>.json`:
 
-- One file per event, written under a `.part` name and renamed, so a reader
-  never sees a partial event and concurrent hooks never interleave. All
-  metadata is in the file name; the wrapper builds no JSON.
-- The wrapper skips the spool for an input over 256 KB and when the spool
-  already holds 5,000 events, so a broker that stays down cannot fill the disk.
-- The broker replays the spool on start and every 30 seconds, in file
-  modification order. A replayed event keeps the time it happened as `at` and
-  is marked `replayed: true`. Its pid is recorded but not looked up.
-- Each file is removed before its event is dispatched, so an event that fails
-  is reported once, not replayed forever. Events older than 24 hours are
-  dropped unread.
+- The file holds one header line, `v=<version> pid=<harness pid> agent=<Scout
+  agent>`, then the raw input. The wrapper builds no JSON.
+- One file per event, staged under `.part` and renamed, so a reader never sees
+  a partial event and concurrent hooks never interleave.
+- The spool holds raw prompts and tool output, so the wrapper runs with
+  `umask 077`: files are 0600 and the folder 0700. The broker also sets 0700 on
+  a folder an older hook made.
+- The wrapper skips the spool for an event over 64 KB (counted in bytes) and
+  when the folder already holds 2,000 files, staging files included. About
+  128 MB at most; concurrent hooks can pass the count by a few. The broker
+  removes staging files older than 5 minutes, left by a hook that died.
+- The broker replays the spool on start and every 30 seconds, ordered by the
+  id's second, then its pid. A replayed event keeps the time it happened as
+  `at` and is marked `replayed: true`. Its pid and agent come back from the
+  header; the pid is not looked up, because it may now be another process.
+- The broker takes each hook id once. A post that reached the broker but timed
+  out, and its spooled copy, are recorded once.
+- A file is removed after its event is dispatched. A file that cannot be read
+  stays for the next sweep. Events older than 24 hours are dropped unread.
+- The broker's own record of a Scout-launched turn has a start as well as an
+  end, so a replayed turn from before a flight is not taken for the flight's.
+
+Known limit: the wrapper still reads the harness input into memory before it
+backgrounds the work, as version 1 did.
 
 ### Install and uninstall
 
