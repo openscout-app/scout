@@ -285,6 +285,24 @@ export type BrokerLocalInvocationServiceOptions = {
   now?: () => number;
 };
 
+const CODEX_CLI_SANDBOX_MODES = new Set([
+  "read-only",
+  "workspace-write",
+  "danger-full-access",
+]);
+
+function extractAgentSandboxPolicy(metadata: Record<string, unknown> | undefined): unknown {
+  const value = metadata?.sandbox;
+  // Codex agent cards persist the Codex CLI `--sandbox` mode string
+  // ("read-only" | "workspace-write" | "danger-full-access") in
+  // `actor.metadata.sandbox`; that is a Codex CLI permission mode, not a
+  // Scout SandboxRequest policy object.
+  if (typeof value === "string" && CODEX_CLI_SANDBOX_MODES.has(value)) {
+    return undefined;
+  }
+  return value;
+}
+
 export class BrokerLocalInvocationService {
   readonly #waitingToLaunch = new Set<string>();
   readonly #activeEndpointTasks = new Map<string, Promise<void>>();
@@ -410,7 +428,7 @@ export class BrokerLocalInvocationService {
       return admitted;
     };
     const rawAskSandbox = invocation.execution?.sandbox;
-    const rawAgentSandbox = actor?.metadata?.sandbox;
+    const rawAgentSandbox = extractAgentSandboxPolicy(actor?.metadata);
     const sandboxRequested =
       rawAskSandbox !== undefined
       || rawAgentSandbox !== undefined

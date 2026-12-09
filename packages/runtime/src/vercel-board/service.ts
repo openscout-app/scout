@@ -1596,6 +1596,10 @@ export class BrokerVercelBoardService {
         ...(nextSyncChannels !== undefined ? { syncChannels: nextSyncChannels } : {}),
       };
       await this.file.put(nextConfig);
+      if (live.worker) {
+        const refreshed = await this.open(nextConfig);
+        return { connectionId: refreshed.config.id, channel, followed: false, conversationId: null, changed: true, status: this.statusOf(refreshed) };
+      }
       live.config.channels = nextChannels;
       if (nextMirror !== undefined) live.config.mirror = nextMirror;
       if (nextSelfServe !== undefined) live.config.selfServe = nextSelfServe;
@@ -1618,6 +1622,11 @@ export class BrokerVercelBoardService {
       ...(nextMirror !== undefined ? { mirror: nextMirror } : {}),
     };
     await this.file.put(nextConfig);
+    if (live.worker) {
+      const refreshed = await this.open(nextConfig);
+      const conversationId = await this.room(refreshed, channel);
+      return { connectionId: refreshed.config.id, channel, followed: true, conversationId, changed: true, status: this.statusOf(refreshed) };
+    }
     live.config.channels = nextChannels;
     if (nextMirror !== undefined) live.config.mirror = nextMirror;
     live.boardList = undefined;
