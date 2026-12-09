@@ -271,6 +271,8 @@ export type SandboxNetworkResourceRecord = {
   ownerNodeId?: string;
   generation?: number;
   profile?: string;
+  /** Number of live container endpoints currently attached to the network, if verified by the provider. */
+  attachedEndpoints?: number;
 };
 
 export interface SandboxProvider {

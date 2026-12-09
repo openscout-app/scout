@@ -447,6 +447,7 @@ export class SandboxManager {
       : [];
     const leaseById = new Map<string, SandboxLease>(leases.map((lease) => [lease.leaseId, lease]));
     const liveResourceIds = new Set<string>();
+    const liveResourceLeaseIds = new Set<string>();
     const enumeratedContexts = new Set<string>();
 
     const buildHandle = async (
@@ -503,6 +504,9 @@ export class SandboxManager {
 
         for (const resource of resources) {
           liveResourceIds.add(`${provider.id}:${context ?? ""}:${resource.resourceId}`);
+          if (resource.leaseId) {
+            liveResourceLeaseIds.add(`${provider.id}:${context ?? ""}:${resource.leaseId}`);
+          }
 
           // Without an authoritative lease store, refuse all destructive reclamation.
           if (!this.store) {
@@ -930,30 +934,108 @@ export class SandboxManager {
             continue;
           }
           for (const net of networks) {
-            const liveLease = net.leaseId ? (this.store.get(net.leaseId) ?? undefined) : undefined;
-            const isStaleGeneration =
-              Boolean(liveLease)
-              && net.generation !== undefined
-              && net.generation < liveLease!.generation;
+            // Require complete matching ownership labels before considering any network.
+            if (
+              net.ownerNodeId !== this.ownerNodeId
+              || !net.leaseId
+              || typeof net.generation !== "number"
+              || !Number.isInteger(net.generation)
+              || net.generation < 1
+            ) {
+              continue;
+            }
+            // Refuse removal unless the provider verified zero attached endpoints and
+            // container enumeration found no live container for this lease.
+            if (net.attachedEndpoints !== 0) {
+              continue;
+            }
+            if (liveResourceLeaseIds.has(`${provider.id}:${context ?? ""}:${net.leaseId}`)) {
+              continue;
+            }
+
+            const liveLease = this.store.get(net.leaseId) ?? undefined;
+            const preEnumLease = leaseById.get(net.leaseId);
             const isTerminalLease =
               Boolean(liveLease)
               && (liveLease!.state === "released" || liveLease!.state === "failed" || liveLease!.state === "lost");
-            if (liveLease && !isStaleGeneration && !isTerminalLease) {
+
+            // Always preserve a network explicitly recorded on any nonterminal lease.
+            if (liveLease && !isTerminalLease && liveLease.networkId === net.networkId) {
               continue;
             }
+
+            // Recover an expired `provisioning` (or stale `reclaiming`) lease that crashed
+            // after `network create` and before persisting `resourceId` / `networkId`.
+            const isRecoverableProvisioningCrash =
+              Boolean(liveLease)
+              && Boolean(preEnumLease)
+              && !liveLease!.resourceId
+              && !liveLease!.networkId
+              && !preEnumLease!.resourceId
+              && !preEnumLease!.networkId
+              && liveLease!.generation === preEnumLease!.generation
+              && liveLease!.revision === preEnumLease!.revision
+              && (
+                (
+                  liveLease!.state === "provisioning"
+                  && preEnumLease!.state === "provisioning"
+                  && net.generation === liveLease!.generation
+                  && now >= Math.max(liveLease!.expiresAt, liveLease!.lastHeartbeatAt + 60_000)
+                )
+                || (
+                  liveLease!.state === "reclaiming"
+                  && preEnumLease!.state === "reclaiming"
+                  && net.generation <= liveLease!.generation
+                  && now >= liveLease!.lastHeartbeatAt + 60_000
+                )
+              );
+
+            if (liveLease && !isTerminalLease && !isRecoverableProvisioningCrash) {
+              continue;
+            }
+
             const candidate: SandboxReclaimCandidate = {
               action: "destroy_clean",
               provider: provider.id,
               leaseId: net.leaseId,
               resourceId: net.networkId,
-              reason: liveLease
-                ? `orphaned sandbox network for ${isStaleGeneration ? "stale generation" : `terminal lease (${liveLease.state})`}`
-                : "orphaned sandbox network with no matching lease record",
+              reason: isRecoverableProvisioningCrash
+                ? `expired ${liveLease!.state} lease has orphaned sandbox network and no live containers`
+                : liveLease
+                  ? `orphaned sandbox network for terminal lease (${liveLease.state})`
+                  : "orphaned sandbox network with no matching lease record",
             };
             candidates.push(candidate);
             if (!dryRun) {
+              let claimedLease: SandboxLease | undefined;
+              if (isRecoverableProvisioningCrash && liveLease) {
+                try {
+                  claimedLease = this.store.transition(liveLease.leaseId, liveLease.generation, {
+                    expectedRevision: liveLease.revision,
+                    state: "reclaiming",
+                    bumpGeneration: true,
+                    lastHeartbeatAt: this.now(),
+                    error: "Reclaiming orphaned network from expired provisioning lease.",
+                  });
+                } catch {
+                  // Provisioner concurrently advanced or updated the lease; skip safely.
+                  candidates.pop();
+                  continue;
+                }
+              }
               try {
                 await provider.destroyNetwork(net.networkId, context);
+                if (claimedLease) {
+                  try {
+                    this.store.transition(claimedLease.leaseId, claimedLease.generation, {
+                      state: "failed",
+                      bumpGeneration: true,
+                      error: "Provisioning expired before sandbox creation completed; orphaned network removed.",
+                    });
+                  } catch {
+                    // Generation changed concurrently; network is already gone.
+                  }
+                }
                 applied += 1;
               } catch (error) {
                 candidate.action = "cleanup_failed";

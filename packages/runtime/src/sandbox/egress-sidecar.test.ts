@@ -573,6 +573,49 @@ describe("SandboxEgressSidecar", () => {
     // Late DNS completion after timeout must not crash or open sockets.
     releaseDns([{ address: "198.51.100.99", family: 4 }]);
     await new Promise((r) => setTimeout(r, 10));
+
+    // Early client disconnect BEFORE the timeout must settle handleConnect immediately
+    // while DNS is still blocked, releasing the admission slot with zero leaked waits.
+    let releaseDns2!: (records: Array<{ address: string; family: number }>) => void;
+    const stalledDns2 = new Promise<Array<{ address: string; family: number }>>((resolve) => {
+      releaseDns2 = resolve;
+    });
+    const sidecar2 = new SandboxEgressSidecar({
+      leaseId: "sbx-connect-wire-2",
+      egressAllow: ["slow.example.com"],
+      maxConcurrentConnections: 1,
+      connectTimeoutMs: 5_000,
+      dnsLookup: () => stalledDns2,
+    });
+    const earlySock = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      end() {
+        this.destroyed = true;
+        this.emit("close");
+      },
+      write() {
+        return true;
+      },
+      destroy() {
+        this.destroyed = true;
+        this.emit("close");
+      },
+    }) as unknown as Socket;
+
+    const earlyConnectDone = sidecar2.handleConnect({ url: "slow.example.com:443" }, earlySock);
+    expect((await sidecar2.dispatchHttp({ method: "GET", url: "/health" })).status).toBe(429);
+
+    // Client disconnects while DNS is still pending; handler MUST resolve immediately without waiting for timeout or DNS.
+    earlySock.destroy();
+    const settled = await Promise.race([
+      earlyConnectDone.then(() => "settled" as const),
+      new Promise<"hung">((resolve) => setTimeout(() => resolve("hung"), 100)),
+    ]);
+    expect(settled).toBe("settled");
+    expect((await sidecar2.dispatchHttp({ method: "GET", url: "/health" })).status).toBe(200);
+
+    releaseDns2([{ address: "198.51.100.100", family: 4 }]);
+    await new Promise((r) => setTimeout(r, 10));
   });
 });
 

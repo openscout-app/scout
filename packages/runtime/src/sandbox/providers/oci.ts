@@ -1030,6 +1030,29 @@ export class OciSandboxProvider implements SandboxProvider {
         profile: labels[SANDBOX_LABEL_KEYS.profile],
       });
     }
+    if (networks.length > 0) {
+      const inspectRes = await this.run(
+        this.binary,
+        this.withContext(
+          ["network", "inspect", "--format", "{{.Id}}\t{{len .Containers}}", ...networks.map((n) => n.networkId)],
+          filter.context,
+        ),
+      );
+      if (inspectRes.exitCode === 0 && inspectRes.stdout.trim()) {
+        const endpointCountById = new Map<string, number>();
+        for (const line of inspectRes.stdout.trim().split(/\r?\n/)) {
+          const [id, countRaw] = line.split("\t");
+          if (!id || countRaw === undefined || !/^\d+$/.test(countRaw.trim())) continue;
+          endpointCountById.set(id.trim(), Number.parseInt(countRaw.trim(), 10));
+        }
+        for (const net of networks) {
+          const count = endpointCountById.get(net.networkId);
+          if (count !== undefined) {
+            net.attachedEndpoints = count;
+          }
+        }
+      }
+    }
     return networks;
   }
 

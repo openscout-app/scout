@@ -889,6 +889,10 @@ export class SandboxEgressSidecar {
       leaseSignal.removeEventListener("abort", onLeaseAbort);
       this.activeConnections = Math.max(0, this.activeConnections - 1);
     };
+    let settleCancel!: () => void;
+    const cancelPromise = new Promise<"cancelled">((resolveCancel) => {
+      settleCancel = () => resolveCancel("cancelled");
+    });
     const cancelPending = (status?: number, reason?: string) => {
       if (cancelled) return;
       cancelled = true;
@@ -899,6 +903,7 @@ export class SandboxEgressSidecar {
         writeError(status, reason);
       }
       release();
+      settleCancel();
     };
     const onLeaseAbort = () => cancelPending(503, "Service Unavailable");
     leaseSignal.addEventListener("abort", onLeaseAbort, { once: true });
@@ -906,21 +911,16 @@ export class SandboxEgressSidecar {
     clientSocket.once("close", () => cancelPending());
     clientSocket.on("error", () => cancelPending());
 
-    let deadlineResolve!: () => void;
-    const deadlinePromise = new Promise<"timeout">((resolveTimeout) => {
-      deadlineResolve = () => resolveTimeout("timeout");
-    });
     connectTimer = setTimeout(() => {
       cancelPending(504, "Gateway Timeout");
-      deadlineResolve();
     }, this.connectTimeoutMs);
 
     try {
       const outcome = await Promise.race([
         this.evaluateConnect(req.url ?? "", { slotAlreadyReserved: true }).then((decision) => ({ kind: "decision" as const, decision })),
-        deadlinePromise.then(() => ({ kind: "timeout" as const })),
+        cancelPromise.then(() => ({ kind: "cancelled" as const })),
       ]);
-      if (outcome.kind === "timeout" || cancelled || this.isRevoked(leaseSignal) || clientSocket.destroyed) {
+      if (outcome.kind === "cancelled" || cancelled || this.isRevoked(leaseSignal) || clientSocket.destroyed) {
         cancelPending(503, "Service Unavailable");
         return;
       }

@@ -941,7 +941,7 @@ describe("SandboxManager", () => {
     }
   });
 
-  test("reclaim discovers and removes generation-labelled orphan networks with no container and no stored networkId", async () => {
+  test("reclaim preserves live-lease/node-only/active-provisioning networks and recovers expired provisioning crashes safely", async () => {
     const store = new SandboxLeaseStore(":memory:");
     const removedNetworks: string[] = [];
     const oci = new OciSandboxProvider({
@@ -958,8 +958,32 @@ describe("SandboxManager", () => {
         if (args.includes("network") && args.includes("ls")) {
           return {
             stdout: [
-              `net-orphan-crash\t${SANDBOX_LABEL_KEYS.node}=node-1,${SANDBOX_LABEL_KEYS.lease}=lease-never-persisted,${SANDBOX_LABEL_KEYS.generation}=1,${SANDBOX_LABEL_KEYS.profile}=linux-proxied`,
-              `net-live-keep\t${SANDBOX_LABEL_KEYS.node}=node-1,${SANDBOX_LABEL_KEYS.lease}=lease-live-net,${SANDBOX_LABEL_KEYS.generation}=2,${SANDBOX_LABEL_KEYS.profile}=linux-proxied`,
+              // Running lease at generation 3 whose network still bears creation generation 1: MUST preserve.
+              `net-live-keep\t${SANDBOX_LABEL_KEYS.node}=node-1,${SANDBOX_LABEL_KEYS.lease}=lease-live-net,${SANDBOX_LABEL_KEYS.generation}=1,${SANDBOX_LABEL_KEYS.profile}=linux-proxied`,
+              // Node-label-only network (missing lease + generation): MUST preserve.
+              `net-node-only\t${SANDBOX_LABEL_KEYS.node}=node-1`,
+              // Active (unexpired) provisioning lease: MUST preserve.
+              `net-prov-active\t${SANDBOX_LABEL_KEYS.node}=node-1,${SANDBOX_LABEL_KEYS.lease}=lease-prov-active,${SANDBOX_LABEL_KEYS.generation}=1,${SANDBOX_LABEL_KEYS.profile}=linux-proxied`,
+              // Expired provisioning lease crash (persisted before network create, no resourceId/networkId): MUST reclaim.
+              `net-prov-expired\t${SANDBOX_LABEL_KEYS.node}=node-1,${SANDBOX_LABEL_KEYS.lease}=lease-prov-expired,${SANDBOX_LABEL_KEYS.generation}=1,${SANDBOX_LABEL_KEYS.profile}=linux-proxied`,
+              // Terminal lease with attached endpoint still present: MUST preserve.
+              `net-busy-endpoint\t${SANDBOX_LABEL_KEYS.node}=node-1,${SANDBOX_LABEL_KEYS.lease}=lease-terminal-busy,${SANDBOX_LABEL_KEYS.generation}=1,${SANDBOX_LABEL_KEYS.profile}=linux-proxied`,
+              // Terminal lease with 0 endpoints: MUST reclaim.
+              `net-terminal-orphan\t${SANDBOX_LABEL_KEYS.node}=node-1,${SANDBOX_LABEL_KEYS.lease}=lease-terminal-clean,${SANDBOX_LABEL_KEYS.generation}=1,${SANDBOX_LABEL_KEYS.profile}=linux-proxied`,
+            ].join("\n") + "\n",
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        if (args.includes("network") && args.includes("inspect")) {
+          return {
+            stdout: [
+              "net-live-keep\t0",
+              "net-node-only\t0",
+              "net-prov-active\t0",
+              "net-prov-expired\t0",
+              "net-busy-endpoint\t1",
+              "net-terminal-orphan\t0",
             ].join("\n") + "\n",
             stderr: "",
             exitCode: 0,
@@ -981,6 +1005,7 @@ describe("SandboxManager", () => {
         profile: "linux-proxied",
         config: { provider: "oci", network: "none" },
       });
+
       const liveLease = createDefaultSandboxLease({
         leaseId: "lease-live-net",
         provider: "oci",
@@ -990,23 +1015,89 @@ describe("SandboxManager", () => {
         baseCommit: "abc",
         branch: "scout/reviewer",
         config: { provider: "oci", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
-        now: 1_000,
+        now: 100_000,
       });
       liveLease.state = "running";
-      liveLease.generation = 2;
+      liveLease.generation = 3;
+      liveLease.networkId = "net-live-keep";
       store.create(liveLease);
+
+      const activeProv = createDefaultSandboxLease({
+        leaseId: "lease-prov-active",
+        provider: "oci",
+        profile: "linux-proxied",
+        ownerNodeId: "node-1",
+        declared,
+        baseCommit: "abc",
+        branch: "scout/prov-active",
+        config: { provider: "oci", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
+        now: 190_000,
+      });
+      activeProv.state = "provisioning";
+      store.create(activeProv);
+
+      const expiredProv = createDefaultSandboxLease({
+        leaseId: "lease-prov-expired",
+        provider: "oci",
+        profile: "linux-proxied",
+        ownerNodeId: "node-1",
+        declared,
+        baseCommit: "abc",
+        branch: "scout/prov-expired",
+        config: { provider: "oci", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
+        now: 1_000,
+      });
+      expiredProv.state = "provisioning";
+      store.create(expiredProv);
+
+      const terminalBusy = createDefaultSandboxLease({
+        leaseId: "lease-terminal-busy",
+        provider: "oci",
+        profile: "linux-proxied",
+        ownerNodeId: "node-1",
+        declared,
+        baseCommit: "abc",
+        branch: "scout/term-busy",
+        config: { provider: "oci", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
+        now: 1_000,
+      });
+      terminalBusy.state = "released";
+      store.create(terminalBusy);
+
+      const terminalClean = createDefaultSandboxLease({
+        leaseId: "lease-terminal-clean",
+        provider: "oci",
+        profile: "linux-proxied",
+        ownerNodeId: "node-1",
+        declared,
+        baseCommit: "abc",
+        branch: "scout/term-clean",
+        config: { provider: "oci", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
+        now: 1_000,
+      });
+      terminalClean.state = "released";
+      store.create(terminalClean);
 
       const manager = new SandboxManager({
         ownerNodeId: "node-1",
         store,
         providers: [oci],
-        now: () => 2_000,
+        now: () => 200_000,
       });
 
+      const dryReport = await manager.reclaim({ dryRun: true });
+      expect(dryReport.candidates.map((c) => c.resourceId).sort()).toEqual([
+        "net-prov-expired",
+        "net-terminal-orphan",
+      ]);
+      expect(removedNetworks).toEqual([]);
+
       const report = await manager.reclaim({ dryRun: false });
-      expect(removedNetworks).toEqual(["net-orphan-crash"]);
-      expect(report.candidates.some((c) => c.resourceId === "net-orphan-crash" && c.action === "destroy_clean")).toBe(true);
-      expect(report.candidates.some((c) => c.resourceId === "net-live-keep")).toBe(false);
+      expect(removedNetworks.sort()).toEqual(["net-prov-expired", "net-terminal-orphan"]);
+      expect(report.applied).toBe(2);
+      expect(store.get("lease-prov-expired")?.state).toBe("failed");
+      expect(store.get("lease-prov-active")?.state).toBe("provisioning");
+      expect(store.get("lease-live-net")?.state).toBe("running");
     } finally {
       store.close();
     }
