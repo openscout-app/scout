@@ -60,6 +60,13 @@ export type OciEgressSidecarConfig = {
   /** Listening port on the per-lease --internal network (default: 18080). */
   listenPort?: number;
   /**
+   * Optional custom readiness command executed via `docker exec` inside the
+   * sidecar container (for minimal/distroless non-Bun images without an OCI
+   * `HEALTHCHECK`). Receives `OPENSCOUT_EGRESS_HEALTH_URL` and
+   * `OPENSCOUT_SANDBOX_LEASE_ID` in its environment.
+   */
+  readyProbeCommand?: readonly string[];
+  /**
    * Optional host-side auth/talkback bridge preparer mounted ONLY into the
    * sidecar container. Required before `proxied` credentials or container-
    * reachable `talkback` are advertised as enforced.
@@ -298,6 +305,7 @@ type NormalizedOciEgressSidecarConfig = {
   image: string;
   outboundNetwork: string;
   listenPort: number;
+  readyProbeCommand?: string[];
   prepareAuthBridge?: OciEgressSidecarConfig["prepareAuthBridge"];
 };
 
@@ -329,10 +337,23 @@ function validateOciEgressSidecarConfig(raw: OciEgressSidecarConfig): Normalized
   if (!Number.isInteger(listenPort) || listenPort < 1 || listenPort > 65535) {
     throw new Error(`Invalid OCI egress sidecar listenPort: ${String(raw.listenPort)}`);
   }
+  let readyProbeCommand: string[] | undefined;
+  if (raw.readyProbeCommand !== undefined) {
+    if (
+      !Array.isArray(raw.readyProbeCommand)
+      || raw.readyProbeCommand.length === 0
+      || !raw.readyProbeCommand.every((arg) => typeof arg === "string" && arg.length > 0 && !arg.includes("\0"))
+      || raw.readyProbeCommand[0]!.startsWith("-")
+    ) {
+      throw new Error("Invalid OCI egress sidecar readyProbeCommand: expected non-empty string array.");
+    }
+    readyProbeCommand = [...raw.readyProbeCommand];
+  }
   return {
     image,
     outboundNetwork,
     listenPort,
+    ...(readyProbeCommand ? { readyProbeCommand } : {}),
     ...(raw.prepareAuthBridge ? { prepareAuthBridge: raw.prepareAuthBridge } : {}),
   };
 }
@@ -464,10 +485,15 @@ export class OciSandboxProvider implements SandboxProvider {
   }
 
   /**
-   * Wait for the detached egress sidecar container to answer `/health` on its
+   * Wait for the detached egress sidecar container to become ready on its
    * lease-facing alias (`http://scout-egress:<port>/health`), detecting early
    * exit immediately via `inspect` and reading `logs` strictly as best-effort
    * diagnostics (so readiness succeeds even with Docker's `none` log driver).
+   *
+   * Readiness signals supported (in order):
+   * 1. Native OCI `HEALTHCHECK` status (`healthy` / `unhealthy`) for distroless images.
+   * 2. Explicit `egressSidecar.readyProbeCommand` if configured.
+   * 3. Portable `sh` probe supporting `bun`, `node`, `curl`, or `wget`.
    */
   private async waitForSidecarReady(
     sidecarResourceId: string,
@@ -477,12 +503,22 @@ export class OciSandboxProvider implements SandboxProvider {
   ): Promise<void> {
     const deadline = Date.now() + this.sidecarReadyTimeoutMs;
     const healthUrl = `http://${EGRESS_SIDECAR_ALIAS}:${listenPort}/health`;
-    const healthProbeScript = [
-      "const res = await fetch(process.argv[1], { signal: AbortSignal.timeout(2000) });",
-      "if (res.status !== 200) process.exit(1);",
-      "const body = await res.json();",
-      "if (!body || body.ok !== true || body.leaseId !== process.argv[2]) process.exit(1);",
-    ].join(" ");
+    const portableHealthProbe = [
+      'url="$1"; lease="$2"',
+      "if command -v bun >/dev/null 2>&1; then",
+      `  exec bun -e 'const r = await fetch(process.argv[1], { signal: AbortSignal.timeout(2000) }); if (r.status !== 200) process.exit(1); const b = await r.json(); if (!b || b.ok !== true || b.leaseId !== process.argv[2]) process.exit(1);' "$url" "$lease"`,
+      "elif command -v node >/dev/null 2>&1; then",
+      `  exec node -e 'fetch(process.argv[1], { signal: AbortSignal.timeout(2000) }).then(async (r) => { if (r.status !== 200) process.exit(1); const b = await r.json(); if (!b || b.ok !== true || b.leaseId !== process.argv[2]) process.exit(1); }).catch(() => process.exit(1));' "$url" "$lease"`,
+      "elif command -v curl >/dev/null 2>&1; then",
+      '  body=$(curl -fsS --max-time 2 "$url") || exit 1',
+      `  printf '%s' "$body" | grep -E '"ok"[[:space:]]*:[[:space:]]*true' >/dev/null 2>&1 && printf '%s' "$body" | grep -F "\\"leaseId\\"" >/dev/null 2>&1 && printf '%s' "$body" | grep -F "\\"$lease\\"" >/dev/null 2>&1`,
+      "elif command -v wget >/dev/null 2>&1; then",
+      '  body=$(wget -q -T 2 -O - "$url") || exit 1',
+      `  printf '%s' "$body" | grep -E '"ok"[[:space:]]*:[[:space:]]*true' >/dev/null 2>&1 && printf '%s' "$body" | grep -F "\\"leaseId\\"" >/dev/null 2>&1 && printf '%s' "$body" | grep -F "\\"$lease\\"" >/dev/null 2>&1`,
+      "else",
+      "  exit 127",
+      "fi",
+    ].join("\n");
 
     const readBestEffortDiagnostic = async (): Promise<string> => {
       const logsRes = await this.run(
@@ -511,12 +547,18 @@ export class OciSandboxProvider implements SandboxProvider {
       return lines.slice(-3).join(" | ") || "no sidecar diagnostic output";
     };
 
+    const customProbe = this.egressSidecar?.readyProbeCommand;
     let lastProbeError = "sidecar /health did not respond before deadline";
     while (true) {
       const inspectRes = await this.run(
         this.binary,
         this.withContext(
-          ["inspect", "--format", "{{.State.Running}}|{{.State.ExitCode}}|{{.State.Status}}", sidecarResourceId],
+          [
+            "inspect",
+            "--format",
+            "{{.State.Running}}|{{.State.ExitCode}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}",
+            sidecarResourceId,
+          ],
           context,
         ),
         { timeoutMs: 5_000 },
@@ -527,9 +569,10 @@ export class OciSandboxProvider implements SandboxProvider {
         );
       }
 
-      const [runningRaw, exitCodeRaw, statusRaw] = inspectRes.stdout.trim().split("|");
+      const [runningRaw, exitCodeRaw, statusRaw, healthRaw] = inspectRes.stdout.trim().split("|");
       const running = runningRaw?.trim().toLowerCase() === "true";
       const status = statusRaw?.trim().toLowerCase() ?? "";
+      const healthStatus = healthRaw?.trim().toLowerCase() ?? "";
 
       if (!running || status === "exited" || status === "dead") {
         const diag = await readBestEffortDiagnostic();
@@ -538,19 +581,42 @@ export class OciSandboxProvider implements SandboxProvider {
         );
       }
 
-      const probeRes = await this.run(
-        this.binary,
-        this.withContext(
-          ["exec", sidecarResourceId, "bun", "-e", healthProbeScript, healthUrl, leaseId],
-          context,
-        ),
-        { timeoutMs: Math.min(3_000, Math.max(500, deadline - Date.now())) },
-      );
-      if (probeRes.exitCode === 0) {
+      if (healthStatus === "healthy") {
         return;
       }
-      if (probeRes.stderr.trim()) {
-        lastProbeError = probeRes.stderr.trim();
+      if (healthStatus === "unhealthy") {
+        const diag = await readBestEffortDiagnostic();
+        throw new Error(`OCI egress sidecar ${sidecarResourceId} reported unhealthy: ${diag}`);
+      }
+
+      // When an OCI image defines a HEALTHCHECK that is still `starting` and no
+      // custom probe is specified, wait for the image's own healthcheck rather
+      // than requiring `sh`/Bun inside a distroless image.
+      if (healthStatus !== "starting" || customProbe) {
+        const probeArgs = customProbe
+          ? [
+              "exec",
+              "--env",
+              `OPENSCOUT_EGRESS_HEALTH_URL=${healthUrl}`,
+              "--env",
+              `OPENSCOUT_SANDBOX_LEASE_ID=${leaseId}`,
+              sidecarResourceId,
+              ...customProbe,
+            ]
+          : ["exec", sidecarResourceId, "sh", "-c", portableHealthProbe, "--", healthUrl, leaseId];
+        const probeRes = await this.run(
+          this.binary,
+          this.withContext(probeArgs, context),
+          { timeoutMs: Math.min(3_000, Math.max(500, deadline - Date.now())) },
+        );
+        if (probeRes.exitCode === 0) {
+          return;
+        }
+        if (probeRes.stderr.trim()) {
+          lastProbeError = probeRes.stderr.trim();
+        }
+      } else {
+        lastProbeError = "OCI image HEALTHCHECK still starting";
       }
 
       const remaining = deadline - Date.now();

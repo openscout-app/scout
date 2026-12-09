@@ -1074,5 +1074,82 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
     expect(noLogHandle.sidecarResourceId).toBe("ctr-sc-nolog");
     expect(noLogCmds.some((c) => c.includes("exec") && c.includes("http://scout-egress:18080/health"))).toBe(true);
     expect(noLogCmds.some((c) => c.includes("logs"))).toBe(false);
+
+    // 5. Distroless non-Bun sidecar with native OCI HEALTHCHECK (`starting` -> `healthy`) and disabled logs
+    // succeeds WITHOUT ever calling `docker exec` or `docker logs`.
+    const distrolessCmds: string[][] = [];
+    let healthPolls = 0;
+    const ociDistroless = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      sidecarReadyTimeoutMs: 500,
+      sidecarReadyPollMs: 5,
+      egressSidecar: {
+        image: "ghcr.io/example/distroless-proxy@sha256:cafe01",
+        listenPort: 18080,
+        prepareAuthBridge: async () => ({
+          hostSocketPath: sockPath,
+          cleanup: async () => {},
+        }),
+      },
+      runCommand: async (_bin, args) => {
+        distrolessCmds.push([...args]);
+        if (args.includes("network") && args.includes("create")) return { stdout: "net-distro-1\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-distro\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=harness"))) return { stdout: "ctr-h-distro\n", stderr: "", exitCode: 0 };
+        if (args.includes("inspect") && args.includes("ctr-sc-distro")) {
+          healthPolls += 1;
+          return {
+            stdout: healthPolls === 1 ? "true|0|running|starting\n" : "true|0|running|healthy\n",
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        return { stdout: "ok\n", stderr: "", exitCode: 0 };
+      },
+    });
+    const distrolessHandle = await ociDistroless.create(linuxSpec);
+    expect(distrolessHandle.sidecarResourceId).toBe("ctr-sc-distro");
+    expect(healthPolls).toBe(2);
+    expect(distrolessCmds.some((c) => c.includes("exec"))).toBe(false);
+    expect(distrolessCmds.some((c) => c.includes("logs"))).toBe(false);
+
+    // 6. Custom non-Bun image supplying `readyProbeCommand` with disabled logs succeeds using its configured probe.
+    const customProbeCmds: string[][] = [];
+    const ociCustomProbe = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      sidecarReadyTimeoutMs: 500,
+      sidecarReadyPollMs: 5,
+      egressSidecar: {
+        image: "ghcr.io/example/custom-proxy@sha256:cafe02",
+        listenPort: 18080,
+        readyProbeCommand: ["/usr/local/bin/proxy-health"],
+        prepareAuthBridge: async () => ({
+          hostSocketPath: sockPath,
+          cleanup: async () => {},
+        }),
+      },
+      runCommand: async (_bin, args) => {
+        customProbeCmds.push([...args]);
+        if (args.includes("network") && args.includes("create")) return { stdout: "net-custom-1\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=sidecar"))) return { stdout: "ctr-sc-custom\n", stderr: "", exitCode: 0 };
+        if (args.includes("create") && args.some((a) => a.includes("role=harness"))) return { stdout: "ctr-h-custom\n", stderr: "", exitCode: 0 };
+        if (args.includes("inspect") && args.includes("ctr-sc-custom")) return { stdout: "true|0|running|\n", stderr: "", exitCode: 0 };
+        if (args.includes("exec") && args.includes("ctr-sc-custom")) {
+          expect(args).toContain("/usr/local/bin/proxy-health");
+          expect(args).toContain("OPENSCOUT_EGRESS_HEALTH_URL=http://scout-egress:18080/health");
+          expect(args).toContain("OPENSCOUT_SANDBOX_LEASE_ID=sbx-linux-uid");
+          expect(args).not.toContain("bun");
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        return { stdout: "ok\n", stderr: "", exitCode: 0 };
+      },
+    });
+    const customProbeHandle = await ociCustomProbe.create(linuxSpec);
+    expect(customProbeHandle.sidecarResourceId).toBe("ctr-sc-custom");
+    expect(customProbeCmds.some((c) => c.includes("logs"))).toBe(false);
   });
 });
