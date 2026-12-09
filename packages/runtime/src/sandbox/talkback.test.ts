@@ -22,6 +22,7 @@ describe("SandboxTalkbackForwarder", () => {
     const forwarder = new SandboxTalkbackForwarder({
       leaseId: "lease-1",
       flightId: "flt-1",
+      conversationId: "conv-1",
       allowOutboundAsks: false,
       now: () => now,
       refreshSkewMs: 100,
@@ -121,7 +122,7 @@ describe("SandboxTalkbackForwarder", () => {
       method: "POST",
       path: "/v1/messages",
       headers,
-      body: JSON.stringify({ channel: "#general", body: "spoof" }),
+      body: JSON.stringify({ conversationId: "conv-own", channel: "#general", body: "spoof" }),
     })).status).toBe(403);
     expect((await bound.dispatch({
       method: "POST",
@@ -130,7 +131,7 @@ describe("SandboxTalkbackForwarder", () => {
       body: "x".repeat(300),
     })).status).toBe(413);
 
-    // Unbound invocationId / conversationId fail closed (403) instead of allowing any ID.
+    // Unbound invocationId / conversationId fail closed (403) on both GET and POST /v1/messages.
     const unbound = new SandboxTalkbackForwarder({
       leaseId: "lease-unbound",
       flightId: "flt-u",
@@ -140,6 +141,7 @@ describe("SandboxTalkbackForwarder", () => {
     const uHeaders = { "x-scout-talkback-token": unbound.sessionToken };
     expect((await unbound.dispatch({ method: "GET", path: "/v1/invocations/inv-any", headers: uHeaders })).status).toBe(403);
     expect((await unbound.dispatch({ method: "GET", path: "/v1/conversations/conv-any/messages", headers: uHeaders })).status).toBe(403);
+    expect((await unbound.dispatch({ method: "POST", path: "/v1/messages", headers: uHeaders, body: JSON.stringify({ body: "hi" }) })).status).toBe(403);
 
     // Concurrent start() serializes to a single listening URL and stop() closes cleanly.
     const [s1, s2] = await Promise.all([bound.start(), bound.start()]);

@@ -470,18 +470,26 @@ export class SandboxLeaseStore {
       if (input.resourceId && current.resourceId && current.resourceId !== input.resourceId) {
         return null;
       }
-      if (current.state === "orphaned_with_changes" || current.state === "reclaiming") {
+      if (current.state === "orphaned_with_changes") {
         return null;
       }
-      const isExpired =
-        input.now >= current.expiresAt
-        || input.now >= current.lastHeartbeatAt + current.idleTtlMs;
-      const isTerminal =
-        current.state === "released"
-        || current.state === "failed"
-        || current.state === "lost";
-      if (!isExpired && !isTerminal) {
-        return null;
+      const reclaimStaleGraceMs = 60_000;
+      if (current.state === "reclaiming") {
+        // Only recover a stale `reclaiming` claim left behind by a crashed daemon/executor.
+        if (input.now < current.lastHeartbeatAt + reclaimStaleGraceMs) {
+          return null;
+        }
+      } else {
+        const isExpired =
+          input.now >= current.expiresAt
+          || input.now >= current.lastHeartbeatAt + current.idleTtlMs;
+        const isTerminal =
+          current.state === "released"
+          || current.state === "failed"
+          || current.state === "lost";
+        if (!isExpired && !isTerminal) {
+          return null;
+        }
       }
       const currentRevision = current.revision ?? 1;
       const nextGeneration = current.generation + 1;
@@ -490,7 +498,8 @@ export class SandboxLeaseStore {
         UPDATE sandbox_leases SET
           state = 'reclaiming',
           generation = $nextGeneration,
-          revision = $nextRevision
+          revision = $nextRevision,
+          last_heartbeat_at = $claimedAt
         WHERE lease_id = $leaseId
           AND generation = $expectedGeneration
           AND revision = $expectedRevision
@@ -498,6 +507,7 @@ export class SandboxLeaseStore {
         $leaseId: input.leaseId,
         $nextGeneration: nextGeneration,
         $nextRevision: nextRevision,
+        $claimedAt: input.now,
         $expectedGeneration: input.expectedGeneration,
         $expectedRevision: currentRevision,
       });
@@ -509,6 +519,7 @@ export class SandboxLeaseStore {
         state: "reclaiming" as const,
         generation: nextGeneration,
         revision: nextRevision,
+        lastHeartbeatAt: input.now,
       };
     });
   }

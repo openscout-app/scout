@@ -2864,13 +2864,21 @@ const localInvocationService = new BrokerLocalInvocationService({
         : typeof agent?.metadata?.cwd === "string" && agent.metadata.cwd.trim()
           ? agent.metadata.cwd.trim()
           : undefined;
-    const authorizedRawRoot = brokerAuthorizedRoot ?? targetAgentRoot ?? targetEndpointRoot;
+    // Named agent/endpoint roots take precedence over brokerAuthorizedProjectRoot;
+    // fresh sandbox project targets carry brokerAuthorizedProjectRoot with no named endpoint.
+    const recordedTargetRoot = targetAgentRoot ?? targetEndpointRoot;
+    const authorizedRawRoot = recordedTargetRoot ?? brokerAuthorizedRoot;
     if (!authorizedRawRoot) {
       throw new Error(
         `Cannot determine an authorized target workspace for sandboxed invocation ${invocation.id} (target=${invocation.targetAgentId}).`,
       );
     }
     const projectRoot = realpathSync(authorizedRawRoot);
+    if (recordedTargetRoot && brokerAuthorizedRoot && realpathSync(brokerAuthorizedRoot) !== projectRoot) {
+      throw new Error(
+        `Broker project root conflicts with target agent workspace (${brokerAuthorizedRoot} !== ${projectRoot}).`,
+      );
+    }
     if (!statSync(projectRoot).isDirectory() || !existsSync(join(projectRoot, ".git"))) {
       throw new Error(`Authorized sandbox workspace is not a Git repository directory: ${projectRoot}`);
     }

@@ -152,7 +152,10 @@ export const sandboxRequirementSchema = z.object({
   credentials: z.array(z.enum(["host_ambient", "proxied", "sandbox_signin", "injected_bearer", "none"])).optional(),
   gui: z.enum(["none", "virtual_display", "macos_desktop"]).optional(),
   ports: z.boolean().optional(),
-}).strict();
+}).strict().refine(
+  (value) => Object.keys(value).length > 0,
+  { message: "Sandbox require object must specify at least one constraint" },
+);
 
 export const sandboxRequestSchema = z.object({
   profile: z.string().refine(
@@ -262,6 +265,15 @@ export const brokerDeliverRequestSchema: z.ZodType<ScoutDeliverRequest> = z.obje
   operatorSignal: brokerOperatorSignalSchema.optional(),
   sessionDelivery: z.literal("in_place_or_resume").optional(),
 }).passthrough().refine(
+  (payload) => {
+    const invMeta = (payload as Record<string, unknown>).invocationMetadata;
+    const msgMeta = (payload as Record<string, unknown>).messageMetadata;
+    const hasReserved = (meta: unknown) =>
+      Boolean(meta && typeof meta === "object" && "brokerAuthorizedProjectRoot" in (meta as Record<string, unknown>));
+    return !hasReserved(invMeta) && !hasReserved(msgMeta);
+  },
+  "reserved broker sandbox workspace metadata cannot be supplied by caller",
+).refine(
   payload => (payload.intent === "session_input") === (payload.sessionDelivery === "in_place_or_resume"),
   "session input requires its versioned wire intent and delivery option",
 ).refine(

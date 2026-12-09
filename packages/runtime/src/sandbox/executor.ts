@@ -127,8 +127,11 @@ function throwIfAborted(signal: AbortSignal): void {
 export async function defaultCaptureBundleInSandbox(
   provider: SandboxProvider,
   handle: SandboxHandle,
-  input: { baseCommit: string; branch: string; bundleRemotePath: string },
+  input: { baseCommit: string; branch: string; bundleRemotePath: string; signal?: AbortSignal },
 ): Promise<{ hasChanges: boolean }> {
+  if (input.signal?.aborted) {
+    throw new Error(abortReasonString(input.signal));
+  }
   const gitSafe = "git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c diff.external=";
   const script = [
     "set -eu",
@@ -159,9 +162,21 @@ export async function defaultCaptureBundleInSandbox(
     cwd: "/workspace",
     stdin: "ignore",
   });
+  const onCaptureAbort = () => proc.kill("SIGKILL");
+  if (input.signal) {
+    if (input.signal.aborted) {
+      onCaptureAbort();
+    } else {
+      input.signal.addEventListener("abort", onCaptureAbort, { once: true });
+    }
+  }
   const readOut = attachCollector(proc.stdout, 64 * 1024);
   const readErr = attachCollector(proc.stderr, 64 * 1024);
   const code = await proc.exitCode;
+  input.signal?.removeEventListener("abort", onCaptureAbort);
+  if (input.signal?.aborted) {
+    throw new Error(abortReasonString(input.signal));
+  }
   if (code !== 0) {
     throw new Error(`Sandbox bundle capture failed (exit ${code}): ${readErr().trim()}`);
   }
@@ -193,29 +208,8 @@ export async function executeSandboxedTurn(
   const onParentAbort = () => {
     turnAbort.abort(input.signal?.reason ?? new Error("Sandboxed turn cancelled."));
   };
-  if (input.signal) {
-    if (input.signal.aborted) {
-      onParentAbort();
-    } else {
-      input.signal.addEventListener("abort", onParentAbort, { once: true });
-    }
-  }
-  if (input.timeoutMs !== undefined && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0) {
-    timeoutHandle = setTimeout(() => {
-      turnAbort.abort(new Error(`Sandboxed turn exceeded deadline (${input.timeoutMs}ms).`));
-    }, input.timeoutMs);
-  }
 
-  throwIfAborted(turnAbort.signal);
-
-  const seed = await prepareSandboxRepoSeed({
-    projectRoot: input.projectRoot,
-    baseRef: input.baseRef,
-    sandboxBranch,
-    workspaceInclude: input.config.workspaceInclude,
-  });
-
-  // Protect seed and tempBundleDir immediately upon acquisition.
+  let seed: Awaited<ReturnType<typeof prepareSandboxRepoSeed>> | null = null;
   let tempBundleDir: string | null = null;
   let forwarder: SandboxTalkbackForwarder | null = null;
   let talkbackUrl: string | undefined;
@@ -229,9 +223,10 @@ export async function executeSandboxedTurn(
   let preserveVolume = false;
   let finalExitCode = 1;
   let finalCaptureError: string | undefined;
+  let teardownError: string | undefined;
   let finalWorkspace = {
     mode: "copy_in" as const,
-    baseCommit: seed.baseCommit,
+    baseCommit: "",
     branch: sandboxBranch,
     resultCommit: undefined as string | undefined,
   };
@@ -258,9 +253,10 @@ export async function executeSandboxedTurn(
   };
 
   /**
-   * Perform generation-fenced teardown: claim cleanup ownership in SQLite BEFORE
-   * touching the provider, never destroy if reclaim took ownership, and record
-   * `released` ONLY after confirmed provider destruction.
+   * Perform generation-fenced teardown: claim `reclaiming` in SQLite BEFORE
+   * touching the provider, never destroy if reclaim took ownership, distinguish
+   * "needs stop" (`reclaiming`/`failed`) from "stopped and preserved"
+   * (`orphaned_with_changes`), and propagate teardown failures into the receipt.
    */
   const teardownSandbox = async (reason: string): Promise<void> => {
     if (cleanupCompleted) return;
@@ -289,25 +285,39 @@ export async function executeSandboxedTurn(
         // Reclaim already took ownership of this lease; do not touch provider resources.
         return;
       }
-      if (preserveVolume) {
-        const claimed = claimLeaseTransition({
-          state: "orphaned_with_changes",
-          bumpGeneration: true,
-          workspace: finalWorkspace,
-          error: finalCaptureError ?? "Sandbox preserved for operator review.",
-        });
-        if (!claimed) return;
-        await input.provider.stop(handle, "preserve_dirty").catch(() => undefined);
-        return;
-      }
 
-      // Claim `reclaiming` BEFORE stopping/destroying so a concurrent reclaimer cannot race us.
+      // Claim `reclaiming` BEFORE stopping/destroying so a concurrent reclaimer cannot race us
+      // (and a crash here is recoverable after the stale grace window).
       const claimedCleanup = claimLeaseTransition({
         state: "reclaiming",
         bumpGeneration: true,
+        lastHeartbeatAt: now(),
         workspace: finalWorkspace,
       });
       if (!claimedCleanup) {
+        return;
+      }
+
+      if (preserveVolume) {
+        try {
+          await input.provider.stop(handle, "preserve_dirty");
+        } catch (stopErr) {
+          const msg = stopErr instanceof Error ? stopErr.message : String(stopErr);
+          teardownError = `Sandbox preserve-stop failed (retryable): ${msg}`;
+          claimLeaseTransition({
+            state: "failed",
+            bumpGeneration: true,
+            workspace: finalWorkspace,
+            error: teardownError,
+          });
+          return;
+        }
+        claimLeaseTransition({
+          state: "orphaned_with_changes",
+          bumpGeneration: true,
+          workspace: finalWorkspace,
+          error: finalCaptureError ?? "Sandbox stopped and preserved for operator review.",
+        });
         return;
       }
 
@@ -316,11 +326,12 @@ export async function executeSandboxedTurn(
         await input.provider.destroy(handle, { keepVolumes: Boolean(input.config.profileVolume) });
       } catch (cleanupErr) {
         const msg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+        teardownError = `Sandbox teardown failed (retryable): ${msg}`;
         claimLeaseTransition({
           state: "failed",
           bumpGeneration: true,
           workspace: finalWorkspace,
-          error: `Sandbox teardown failed (retryable): ${msg}`,
+          error: teardownError,
         });
         return;
       }
@@ -344,13 +355,45 @@ export async function executeSandboxedTurn(
     }
 
     // Store-less execution path.
-    await input.provider.stop(handle, preserveVolume ? "preserve_dirty" : reason).catch(() => undefined);
-    if (!preserveVolume) {
-      await input.provider.destroy(handle, { keepVolumes: Boolean(input.config.profileVolume) }).catch(() => undefined);
+    try {
+      await input.provider.stop(handle, preserveVolume ? "preserve_dirty" : reason);
+      if (!preserveVolume) {
+        await input.provider.destroy(handle, { keepVolumes: Boolean(input.config.profileVolume) });
+      }
+    } catch (cleanupErr) {
+      teardownError = `Sandbox teardown failed: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`;
     }
   };
 
   try {
+    if (input.signal) {
+      if (input.signal.aborted) {
+        onParentAbort();
+      } else {
+        input.signal.addEventListener("abort", onParentAbort, { once: true });
+      }
+    }
+    if (input.timeoutMs !== undefined && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0) {
+      timeoutHandle = setTimeout(() => {
+        turnAbort.abort(new Error(`Sandboxed turn exceeded deadline (${input.timeoutMs}ms).`));
+      }, input.timeoutMs);
+    }
+
+    throwIfAborted(turnAbort.signal);
+
+    seed = await prepareSandboxRepoSeed({
+      projectRoot: input.projectRoot,
+      baseRef: input.baseRef,
+      sandboxBranch,
+      workspaceInclude: input.config.workspaceInclude,
+    });
+    finalWorkspace = {
+      mode: "copy_in",
+      baseCommit: seed.baseCommit,
+      branch: sandboxBranch,
+      resultCommit: undefined,
+    };
+
     throwIfAborted(turnAbort.signal);
     const exposures = [...new Set([...(input.exposures ?? []), ...seed.exposures])];
     const harnessHomeHostDir = input.harnessHomeRootDir
@@ -486,11 +529,10 @@ export async function executeSandboxedTurn(
       stdin: "ignore",
     });
 
+    // On abort, kill only the local exec process handle immediately; fenced DB
+    // teardown handles provider stop/destroy so stale executors never bypass reclaim.
     const onExecAbort = () => {
       proc.kill("SIGKILL");
-      if (handle && ownedByExecutor) {
-        void input.provider.stop(handle, "aborted").catch(() => undefined);
-      }
     };
     if (turnAbort.signal.aborted) {
       onExecAbort();
@@ -570,7 +612,7 @@ export async function executeSandboxedTurn(
         ? (h: SandboxHandle, arg: { baseCommit: string; branch: string; bundleRemotePath: string }) =>
             input.captureBundleInSandbox!(h, arg)
         : (h: SandboxHandle, arg: { baseCommit: string; branch: string; bundleRemotePath: string }) =>
-            defaultCaptureBundleInSandbox(input.provider, h, arg);
+            defaultCaptureBundleInSandbox(input.provider, h, { ...arg, signal: turnAbort.signal });
 
       const captured = await captureFn(handle, {
         baseCommit: seed.baseCommit,
@@ -578,8 +620,9 @@ export async function executeSandboxedTurn(
         bundleRemotePath,
       });
 
+      throwIfAborted(turnAbort.signal);
+
       if (captured.hasChanges) {
-        throwIfAborted(turnAbort.signal);
         const copyReceipt = await input.provider.copyOut(handle, {
           from: bundleRemotePath,
           toHostPath: localBundlePath,
@@ -596,6 +639,19 @@ export async function executeSandboxedTurn(
           agentId: input.agentId,
           baseCommit: seed.baseCommit,
           expectedSourceBranch: sandboxBranch,
+          signal: turnAbort.signal,
+          assertStillOwned: () => {
+            if (!ownedByExecutor) {
+              throw new Error(`Lost ownership of sandbox lease ${leaseId} during admission.`);
+            }
+            if (input.store && leaseCreated) {
+              const live = input.store.get(leaseId);
+              if (!live || live.generation !== generation) {
+                ownedByExecutor = false;
+                throw new Error(`Lost ownership of sandbox lease ${leaseId} before publishing result branch.`);
+              }
+            }
+          },
         });
         finalWorkspace = {
           mode: "copy_in",
@@ -614,7 +670,24 @@ export async function executeSandboxedTurn(
       finalCaptureError = error instanceof Error ? error.message : String(error);
     }
 
+    if (turnAbort.signal.aborted && !finalCaptureError) {
+      preserveVolume = true;
+      outcome = "failed";
+      finalCaptureError = abortReasonString(turnAbort.signal);
+    }
+
     await teardownSandbox(preserveVolume ? "capture_failed" : "turn_complete");
+
+    const effectiveError =
+      finalCaptureError
+      ?? teardownError
+      ?? (exitCode !== 0 ? `Sandboxed command exited with code ${exitCode}.` : undefined);
+    const receiptOutcome: SandboxReceipt["outcome"] =
+      teardownError
+        ? "failed"
+        : exitCode !== 0 && outcome === "no_changes"
+          ? "failed"
+          : outcome;
 
     const receipt: SandboxReceipt = {
       leaseId,
@@ -623,23 +696,19 @@ export async function executeSandboxedTurn(
       declared: handle.declared,
       ...(handle.image ? { image: handle.image } : {}),
       workspace: finalWorkspace,
-      outcome: exitCode !== 0 && outcome === "no_changes" ? "failed" : outcome,
+      outcome: receiptOutcome,
       exposures,
       ...(flaggedPaths ? { flaggedPaths } : {}),
     };
 
-    const ok = exitCode === 0 && !finalCaptureError;
+    const ok = exitCode === 0 && !finalCaptureError && !teardownError && !turnAbort.signal.aborted;
     return {
       ok,
       exitCode,
       stdout,
       stderr,
       receipt,
-      ...(finalCaptureError
-        ? { error: finalCaptureError }
-        : exitCode !== 0
-          ? { error: `Sandboxed command exited with code ${exitCode}.` }
-          : {}),
+      ...(effectiveError ? { error: effectiveError } : {}),
     };
   } catch (error) {
     // Preserve unknown/possibly dirty work after exec has launched.
@@ -657,7 +726,7 @@ export async function executeSandboxedTurn(
       input.signal.removeEventListener("abort", onParentAbort);
     }
     await teardownSandbox("finally_cleanup").catch(() => undefined);
-    await seed.cleanup();
+    await seed?.cleanup();
     if (tempBundleDir) {
       await rm(tempBundleDir, { recursive: true, force: true }).catch(() => undefined);
     }

@@ -453,7 +453,12 @@ export class SandboxManager {
           const lease = resource.leaseId
             ? (leaseById.get(resource.leaseId) ?? this.store.get(resource.leaseId) ?? undefined)
             : undefined;
-          if (lease && (lease.state === "orphaned_with_changes" || lease.state === "reclaiming")) {
+          if (lease && lease.state === "orphaned_with_changes") {
+            continue;
+          }
+          const isStaleReclaimClaim =
+            lease?.state === "reclaiming" && now >= lease.lastHeartbeatAt + 60_000;
+          if (lease && lease.state === "reclaiming" && !isStaleReclaimClaim) {
             continue;
           }
           if (lease && lease.resourceId && lease.resourceId !== resource.resourceId) {
@@ -493,11 +498,13 @@ export class SandboxManager {
             now >= lease.expiresAt || now >= lease.lastHeartbeatAt + lease.idleTtlMs;
           const isTerminal =
             lease.state === "released" || lease.state === "failed" || lease.state === "lost";
-          if (!isExpired && !isTerminal) continue;
+          if (!isExpired && !isTerminal && !isStaleReclaimClaim) continue;
 
-          const reason = isExpired
-            ? "lease exceeded idle TTL or max lifetime"
-            : `lease is in terminal state '${lease.state}'`;
+          const reason = isStaleReclaimClaim
+            ? "stale reclaiming lease recovered after crash"
+            : isExpired
+              ? "lease exceeded idle TTL or max lifetime"
+              : `lease is in terminal state '${lease.state}'`;
 
           // In dry-run mode, inspect without fencing or mutating provider state.
           if (dryRun) {

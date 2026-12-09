@@ -436,7 +436,16 @@ export async function admitSandboxBundle(input: {
   maxBytes?: number;
   maxObjects?: number;
   maxUnpackedBytes?: number;
+  signal?: AbortSignal;
+  assertStillOwned?: () => void;
 }): Promise<AdmittedSandboxBundle> {
+  const checkNotAborted = () => {
+    if (input.signal?.aborted) {
+      throw new SandboxWorkspaceError("bundle_invalid", "Sandbox bundle admission aborted.");
+    }
+    input.assertStillOwned?.();
+  };
+  checkNotAborted();
   const projectRoot = resolve(input.projectRoot);
   const bundlePath = resolve(input.bundlePath);
   const maxBytes = input.maxBytes ?? SANDBOX_DEFAULTS.maxBundleBytes;
@@ -646,6 +655,7 @@ export async function admitSandboxBundle(input: {
 
     // 8. Import verified commit from quarantine into host under a unique staging ref,
     //    then promote create-only (`oldOid === ZERO_OID`) so existing branches are never clobbered.
+    checkNotAborted();
     await execSystemFile(
       "git",
       [
@@ -668,6 +678,8 @@ export async function admitSandboxBundle(input: {
       );
     }
 
+    // Final abort & lease-ownership gate immediately before publishing the host branch ref.
+    checkNotAborted();
     await execSystemFile(
       "git",
       [...SAFE_GIT_CONFIG_ARGS, "update-ref", finalRef, resultCommit, ZERO_OID],

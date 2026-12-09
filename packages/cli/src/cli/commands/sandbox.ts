@@ -4,6 +4,7 @@ import { parseArgs } from "node:util";
 import {
   defaultSandboxLeaseDbPath,
   loadSandboxProfiles,
+  resolveOpenScoutStateDirectory,
   resolveStableLocalNodeId,
   SandboxLeaseStore,
   SandboxManager,
@@ -24,8 +25,8 @@ const SANDBOX_USAGE = [
   "Configure profiles in ~/.openscout/config.json (under sandbox.profiles).",
 ].join("\n");
 
-function resolveSupportDir(ctx: ScoutCommandContext): string | undefined {
-  return ctx.env.OPENSCOUT_SUPPORT_DIRECTORY?.trim() || undefined;
+function resolveSupportDir(ctx: ScoutCommandContext): string {
+  return resolveOpenScoutStateDirectory(ctx.env);
 }
 
 function resolveOwnerNodeId(ctx: ScoutCommandContext): string {

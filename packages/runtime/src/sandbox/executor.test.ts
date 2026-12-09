@@ -374,6 +374,9 @@ describe("executeSandboxedTurn", () => {
         store: store2,
         buildCommand: () => ({ command: ["bun", "-e", "console.log('ok')"] }),
       });
+      expect(result.ok).toBe(false);
+      expect(result.receipt.outcome).toBe("failed");
+      expect(result.error).toContain("teardown failed");
       expect(store2.get(result.receipt.leaseId)?.state).toBe("failed");
       expect(store2.get(result.receipt.leaseId)?.error).toContain("teardown failed");
     } finally {
@@ -393,7 +396,6 @@ describe("executeSandboxedTurn", () => {
     const provider = new LocalDirFakeSandboxProvider();
     const store = new SandboxLeaseStore(":memory:");
     const controller = new AbortController();
-    setTimeout(() => controller.abort(new Error("operator cancelled")), 150);
 
     try {
       const result = await executeSandboxedTurn({
@@ -408,7 +410,10 @@ describe("executeSandboxedTurn", () => {
         prompt: "Sleep forever",
         store,
         signal: controller.signal,
-        buildCommand: () => ({ command: ["sleep", "30"] }),
+        buildCommand: () => {
+          setTimeout(() => controller.abort(new Error("operator cancelled")), 60);
+          return { command: ["sleep", "30"] };
+        },
       });
       expect(result.ok).toBe(false);
       expect(result.error).toContain("operator cancelled");

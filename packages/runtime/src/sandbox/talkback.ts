@@ -213,6 +213,7 @@ export class SandboxTalkbackForwarder {
   private server: Server | null = null;
   private listeningUrl: string | null = null;
   private startPromise: Promise<{ url: string; sessionToken: string; scope: AccessAction[] }> | null = null;
+  private stopping = false;
   private cachedCredential: { credential: string; expiresAt: number } | null = null;
   private pendingMint: Promise<string> | null = null;
   private inFlight = 0;
@@ -265,6 +266,7 @@ export class SandboxTalkbackForwarder {
   }
 
   async start(): Promise<{ url: string; sessionToken: string; scope: AccessAction[] }> {
+    this.stopping = false;
     if (this.server && this.listeningUrl) {
       return { url: this.listeningUrl, sessionToken: this.sessionToken, scope: [...this.scope] };
     }
@@ -292,6 +294,10 @@ export class SandboxTalkbackForwarder {
         server.close();
         throw new Error("Failed to resolve SandboxTalkbackForwarder TCP address.");
       }
+      if (this.stopping) {
+        server.close();
+        throw new Error("SandboxTalkbackForwarder was stopped while starting.");
+      }
       this.server = server;
       const formattedHost = host.includes(":") ? `[${host}]` : host;
       this.listeningUrl = `http://${formattedHost}:${address.port}`;
@@ -306,6 +312,10 @@ export class SandboxTalkbackForwarder {
   }
 
   async stop(): Promise<void> {
+    this.stopping = true;
+    if (this.startPromise) {
+      await this.startPromise.catch(() => undefined);
+    }
     for (const controller of this.activeAborts) {
       controller.abort(new Error("Talkback forwarder stopping."));
     }
@@ -463,6 +473,30 @@ export class SandboxTalkbackForwarder {
         };
       }
     }
+    // Categorically deny alternate destination fields on message/post/show routes.
+    if (
+      obj.channel !== undefined
+      || obj.to !== undefined
+      || obj.targetAgentId !== undefined
+      || obj.recipient !== undefined
+    ) {
+      return {
+        ok: false,
+        response: jsonResponse(403, {
+          error: "sandbox_talkback_cross_conversation_denied",
+          detail: "Cannot specify arbitrary channel/recipient destination from a sandbox lease.",
+        }),
+      };
+    }
+    if (policy.requiresBoundConversationInBody && !this.options.conversationId) {
+      return {
+        ok: false,
+        response: jsonResponse(403, {
+          error: "sandbox_talkback_cross_conversation_denied",
+          detail: "Message posting requires a bound conversation on this sandbox lease.",
+        }),
+      };
+    }
     if (obj.conversationId !== undefined) {
       if (!this.options.conversationId || obj.conversationId !== this.options.conversationId) {
         return {
@@ -473,20 +507,71 @@ export class SandboxTalkbackForwarder {
           }),
         };
       }
-    } else if (policy.requiresBoundConversationInBody && this.options.conversationId) {
-      // Allow callers that omit conversationId when upstream defaults to bound conversation,
-      // while rejecting explicit destination fields like channel/to/targetAgentId on /v1/messages.
-      if (obj.channel !== undefined || obj.to !== undefined || obj.targetAgentId !== undefined) {
-        return {
-          ok: false,
-          response: jsonResponse(403, {
-            error: "sandbox_talkback_cross_conversation_denied",
-            detail: "Cannot target arbitrary channel/recipient via /v1/messages from a sandbox lease.",
-          }),
-        };
-      }
     }
     return { ok: true };
+  }
+
+  private async executeAuthorizedDispatch(input: {
+    method: string;
+    policy: TalkbackRoutePolicy;
+    headers?: Record<string, string | string[] | undefined>;
+    body: string;
+  }): Promise<{ status: number; body: string; contentType: string }> {
+    const contentTypeHeader = input.headers?.["content-type"] ?? input.headers?.["Content-Type"];
+    const contentType = Array.isArray(contentTypeHeader) ? contentTypeHeader[0] : contentTypeHeader;
+
+    const reqAbort = new AbortController();
+    this.activeAborts.add(reqAbort);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const deadlinePromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const err = new Error(`Talk-back request exceeded timeout (${this.forwardTimeoutMs}ms).`);
+        reqAbort.abort(err);
+        reject(err);
+      }, this.forwardTimeoutMs);
+    });
+
+    try {
+      const upstream = await Promise.race([
+        (async () => {
+          const turnCredential = await this.currentCredential();
+          if (reqAbort.signal.aborted) {
+            throw reqAbort.signal.reason ?? new Error("Talk-back request aborted.");
+          }
+          return this.options.forward({
+            method: input.method,
+            path: input.policy.normalizedPath,
+            body: input.body,
+            contentType,
+            turnCredential,
+            scope: [...this.scope],
+            leaseId: this.leaseId,
+            flightId: this.flightId,
+            signal: reqAbort.signal,
+          });
+        })(),
+        deadlinePromise,
+      ]);
+      if (Buffer.byteLength(upstream.body, "utf8") > this.maxBodyBytes) {
+        return jsonResponse(502, {
+          error: "sandbox_talkback_response_too_large",
+          detail: "Upstream talk-back response exceeded maximum size.",
+        });
+      }
+      return {
+        status: upstream.status,
+        contentType: upstream.contentType ?? "application/json; charset=utf-8",
+        body: upstream.body,
+      };
+    } catch (error) {
+      return jsonResponse(502, {
+        error: "sandbox_talkback_upstream_error",
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      if (timer) clearTimeout(timer);
+      this.activeAborts.delete(reqAbort);
+    }
   }
 
   async dispatch(input: {
@@ -516,48 +601,15 @@ export class SandboxTalkbackForwarder {
       });
     }
 
-    const contentTypeHeader = input.headers?.["content-type"] ?? input.headers?.["Content-Type"];
-    const contentType = Array.isArray(contentTypeHeader) ? contentTypeHeader[0] : contentTypeHeader;
-
     this.inFlight += 1;
-    const reqAbort = new AbortController();
-    this.activeAborts.add(reqAbort);
-    const timer = setTimeout(() => {
-      reqAbort.abort(new Error(`Talk-back upstream exceeded timeout (${this.forwardTimeoutMs}ms).`));
-    }, this.forwardTimeoutMs);
-
     try {
-      const turnCredential = await this.currentCredential();
-      const upstream = await this.options.forward({
+      return await this.executeAuthorizedDispatch({
         method: auth.method,
-        path: auth.policy.normalizedPath,
+        policy: auth.policy,
+        headers: input.headers,
         body,
-        contentType,
-        turnCredential,
-        scope: [...this.scope],
-        leaseId: this.leaseId,
-        flightId: this.flightId,
-        signal: reqAbort.signal,
-      });
-      if (Buffer.byteLength(upstream.body, "utf8") > this.maxBodyBytes) {
-        return jsonResponse(502, {
-          error: "sandbox_talkback_response_too_large",
-          detail: "Upstream talk-back response exceeded maximum size.",
-        });
-      }
-      return {
-        status: upstream.status,
-        contentType: upstream.contentType ?? "application/json; charset=utf-8",
-        body: upstream.body,
-      };
-    } catch (error) {
-      return jsonResponse(502, {
-        error: "sandbox_talkback_upstream_error",
-        detail: error instanceof Error ? error.message : String(error),
       });
     } finally {
-      clearTimeout(timer);
-      this.activeAborts.delete(reqAbort);
       this.inFlight = Math.max(0, this.inFlight - 1);
     }
   }
@@ -575,26 +627,50 @@ export class SandboxTalkbackForwarder {
       return;
     }
 
-    let body = "";
-    try {
-      body = await readBody(req, this.maxBodyBytes);
-    } catch (error) {
+    // Reserve an in-flight slot BEFORE buffering request body so concurrent uploads cannot exceed maxInFlight.
+    if (this.inFlight >= this.maxInFlight) {
+      req.resume();
       sendResult(
         res,
-        jsonResponse(413, {
-          error: "sandbox_talkback_body_too_large",
-          detail: error instanceof Error ? error.message : String(error),
+        jsonResponse(429, {
+          error: "sandbox_talkback_too_many_requests",
+          detail: `Sandbox lease ${this.leaseId} exceeded max concurrent talk-back requests (${this.maxInFlight}).`,
         }),
       );
       return;
     }
 
-    const result = await this.dispatch({
-      method: req.method ?? "GET",
-      path: req.url ?? "/",
-      headers: req.headers,
-      body,
-    });
-    sendResult(res, result);
+    this.inFlight += 1;
+    try {
+      let body = "";
+      try {
+        body = await readBody(req, this.maxBodyBytes);
+      } catch (error) {
+        sendResult(
+          res,
+          jsonResponse(413, {
+            error: "sandbox_talkback_body_too_large",
+            detail: error instanceof Error ? error.message : String(error),
+          }),
+        );
+        return;
+      }
+
+      const bodyCheck = this.validatePostBodyOwnership(headAuth.policy, body);
+      if (!bodyCheck.ok) {
+        sendResult(res, bodyCheck.response);
+        return;
+      }
+
+      const result = await this.executeAuthorizedDispatch({
+        method: headAuth.method,
+        policy: headAuth.policy,
+        headers: req.headers,
+        body,
+      });
+      sendResult(res, result);
+    } finally {
+      this.inFlight = Math.max(0, this.inFlight - 1);
+    }
   }
 }

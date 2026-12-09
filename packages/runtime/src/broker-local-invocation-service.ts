@@ -466,11 +466,11 @@ export class BrokerLocalInvocationService {
                 `Sandbox profile '${decision.profile}' does not enforce an isolated non-host boundary.`,
               );
             }
-            const effectivePermProfile =
-              invocation.execution?.permissionProfile
-              ?? (typeof actor?.metadata?.permissionProfile === "string" ? actor.metadata.permissionProfile : undefined)
-              ?? (typeof previousEndpoint?.metadata?.permissionProfile === "string" ? previousEndpoint.metadata.permissionProfile : undefined);
-            if (effectivePermProfile === "external_sandbox") {
+            const requiresExternalSandbox =
+              invocation.execution?.permissionProfile === "external_sandbox"
+              || actor?.metadata?.permissionProfile === "external_sandbox"
+              || previousEndpoint?.metadata?.permissionProfile === "external_sandbox";
+            if (requiresExternalSandbox) {
               const isolated =
                 decision.capabilities.boundary.value === "container"
                 || decision.capabilities.boundary.value === "vm"
@@ -481,6 +481,12 @@ export class BrokerLocalInvocationService {
                   "permissionProfile='external_sandbox' requires an enforced container or VM boundary.",
                 );
               }
+            }
+            if (invocation.execution?.reasoningEffort) {
+              throw new SandboxPolicyError(
+                "sandbox_requirement_unmet",
+                "reasoningEffort is not yet supported on sandboxed invocations.",
+              );
             }
             if (invocation.execution?.placement === "foreground" || invocation.execution?.placement === "attached") {
               throw new SandboxPolicyError(
@@ -622,7 +628,8 @@ export class BrokerLocalInvocationService {
 
     const controller = new AbortController();
     this.#activeSandboxAborts.set(invocation.id, controller);
-    const timeoutMs = invocation.execution?.turnBudgetMs ?? invocation.timeoutMs;
+    // Keep execution budget strictly separate from caller wait timeoutMs.
+    const timeoutMs = invocation.execution?.turnBudgetMs ?? 30 * 60_000;
     const cancelWatch = setInterval(() => {
       if (this.currentFlightIsTerminal(invocation.id) && !controller.signal.aborted) {
         controller.abort(new Error("Invocation flight was cancelled or terminated."));
