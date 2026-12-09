@@ -24,14 +24,22 @@ Both build and runtime stages pin `oven/bun:1.4.5-alpine` by multi-platform OCI 
 
 ## Configure Scout
 
-Set `sandbox.egressSidecarImage` in `~/.openscout/config.json` (a digest-pinned ref is recommended for production):
+Set `sandbox.egressSidecarImage` in `~/.openscout/config.json` (a digest-pinned ref from `ghcr.io/openscout-app/sandbox-egress-sidecar@sha256:...` is recommended for production):
 
 ```json
 {
   "sandbox": {
-    "egressSidecarImage": "openscout/sandbox-egress-sidecar:local"
+    "egressSidecarImage": "ghcr.io/openscout-app/sandbox-egress-sidecar@sha256:<digest>"
   }
 }
+```
+
+## Publish (Maintainers)
+
+Trigger the manual multi-arch (`linux/amd64`, `linux/arm64`) workflow:
+
+```sh
+gh workflow run release-sandbox-egress-sidecar.yml --repo openscout-app/scout -f tag=0.7.5 -f also_latest=true
 ```
 
 ## Modes
