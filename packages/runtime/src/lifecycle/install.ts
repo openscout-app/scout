@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
@@ -40,23 +41,64 @@ async function readText(path: string): Promise<string | null> {
   }
 }
 
-/** Write `next` only if the file still holds `before`, in one rename, keeping its mode and following a symlink. */
-async function writeIfUnchanged(path: string, before: string | null, next: string | null): Promise<boolean> {
-  const target = before !== null ? await realpath(path) : path;
-  if ((await readText(target)) !== before) return false;
-  if (next === null) { await rm(target, { force: true }); return true; }
-  await mkdir(dirname(target), { recursive: true });
-  const mode = before !== null ? (await stat(target)).mode & 0o777 : 0o644;
-  const temp = join(dirname(target), `.${basename(target)}.scout-${process.pid}-${Date.now()}.tmp`);
-  try {
-    await writeFile(temp, next, { encoding: "utf8", mode });
-    await chmod(temp, mode);
-    await rename(temp, target);
-  } catch (error) {
-    await rm(temp, { force: true }).catch(() => undefined);
-    throw error;
+const LOCK_STALE_MS = 10_000;
+const LOCK_WAIT_MS = 5_000;
+
+/**
+ * Hold `lock` (a folder: mkdir is atomic) while `fn` runs, so Scout's own
+ * writers, the runtime's refresh and the CLI's apply or remove, take turns.
+ * The holder writes its token inside and releases only a lock that still holds
+ * it. A lock older than ten seconds belongs to a process that died: it is moved
+ * aside in one rename, so only one waiter takes it over. Waiting has one deadline.
+ */
+async function withLock<T>(lock: string, fn: () => Promise<T>): Promise<T> {
+  const token = randomUUID();
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  await mkdir(dirname(lock), { recursive: true });
+  for (;;) {
+    try { await mkdir(lock); await writeFile(join(lock, "owner"), token); break; } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (Date.now() > deadline) throw new Error(`Another Scout process is changing lifecycle hooks (${lock}); try again.`);
+      const age = await stat(lock).then(found => Date.now() - found.mtimeMs, () => 0);
+      if (age > LOCK_STALE_MS) {
+        const aside = `${lock}.stale-${token}`;
+        if (await rename(lock, aside).then(() => true, () => false)) await rm(aside, { recursive: true, force: true });
+        continue;
+      }
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
   }
-  return true;
+  try { return await fn(); } finally {
+    if ((await readText(join(lock, "owner")).catch(() => null)) === token) await rm(lock, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Write `next` only if the file still holds `before`, in one rename. A write
+ * follows a symlink and replaces its target; a delete removes the entry
+ * itself, so a shared target stays for whoever else links it. The new file
+ * gets `mode`, or keeps the old file's mode, before it takes the old one's
+ * place, so a reader never sees it half-written or with the wrong mode.
+ * Callers hold the hooks lock.
+ */
+async function writeIfUnchanged(path: string, before: string | null, next: string | null, fixedMode?: number): Promise<boolean> {
+  {
+    if ((await readText(path)) !== before) return false;
+    if (next === null) { await rm(path, { force: true }); return true; }
+    const target = before !== null ? await realpath(path) : path;
+    const mode = fixedMode ?? (before !== null ? (await stat(target)).mode & 0o777 : 0o644);
+    await mkdir(dirname(target), { recursive: true });
+    const temp = join(dirname(target), `.${basename(target)}.scout-${randomUUID()}.tmp`);
+    try {
+      await writeFile(temp, next, { encoding: "utf8", mode, flag: "wx" });
+      await chmod(temp, mode);
+      await rename(temp, target);
+    } catch (error) {
+      await rm(temp, { force: true }).catch(() => undefined);
+      throw error;
+    }
+    return true;
+  }
 }
 
 /**
@@ -70,9 +112,32 @@ export class LifecycleHooks {
 
   get wrapperPath(): string { return this.options.wrapperPath; }
 
-  private wrapperText(): string { return lifecycleWrapper(this.options.socketPath); }
+  /** Where the hook keeps events the runtime did not take, beside the hook script. */
+  get spoolPath(): string { return join(dirname(this.options.wrapperPath), "spool"); }
+
+  private wrapperText(): string { return lifecycleWrapper(this.options.socketPath, this.spoolPath); }
 
   private desiredCommand(hook: string): string { return lifecycleHookCommand(this.options.wrapperPath, "claude", hook); }
+
+  /**
+   * One lock for every change Scout makes to its hooks, in the runtime folder
+   * above the hooks folder, which remove never deletes. Apply, remove and
+   * refresh each hold it from first read to last write.
+   */
+  private get lockPath(): string { return join(dirname(dirname(this.options.wrapperPath)), ".lifecycle-hooks.lock"); }
+
+  /**
+   * Bring an installed hook script up to date with this runtime. The script is
+   * Scout's own file, so this needs no consent; harness settings are left alone,
+   * and a script that is not installed stays absent. Returns true when it wrote.
+   */
+  async refreshScript(): Promise<boolean> {
+    return withLock(this.lockPath, async () => {
+      const current = await readText(this.options.wrapperPath);
+      if (current === null || current === this.wrapperText()) return false;
+      return writeIfUnchanged(this.options.wrapperPath, current, this.wrapperText(), 0o755);
+    });
+  }
 
   /** Every lifecycle point of every harness, and how it is reached. */
   async status(options: { harness?: "claude" | "antigravity"; permissionApplied?: (harness: "antigravity") => boolean } = {}): Promise<LifecyclePointStatus[]> {
@@ -91,7 +156,7 @@ export class LifecycleHooks {
           if (found.length > 1) detail = "More than one Scout lifecycle entry.";
           else if (found[0] !== this.desiredCommand(hook)) detail = "The entry runs a different script.";
           else if (wrapper === null) detail = "The hook script is missing.";
-          else if (wrapper !== this.wrapperText()) detail = "The hook script points at a different broker socket.";
+          else if (wrapper !== this.wrapperText()) detail = "The hook script is out of date or points at a different broker socket.";
           if (detail) state = "stale";
         }
         out.push({ harness: "claude", point, hook, state, lastEventAt: lifecycleLastEvent("claude", point), ...(detail ? { detail } : {}) });
@@ -137,22 +202,20 @@ export class LifecycleHooks {
 
   /** Apply or remove, retrying when a settings file changes under Scout. Returns what changed. */
   async run(action: "apply" | "remove"): Promise<LifecycleChange[]> {
+    return withLock(this.lockPath, () => this.runLocked(action));
+  }
+
+  private async runLocked(action: "apply" | "remove"): Promise<LifecycleChange[]> {
+    // The harness may still edit its settings meanwhile; each write checks and retries.
     for (let attempt = 0; attempt < 3; attempt++) {
       const changes = await this.plan(action);
       let raced = false;
       for (const change of changes) {
-        if (change.path === this.options.wrapperPath) {
-          if (change.after === null) {
-            await rm(change.path, { force: true });
-            await rmdir(dirname(change.path)).catch(() => undefined);
-          } else {
-            await mkdir(dirname(change.path), { recursive: true });
-            await writeFile(change.path, change.after, "utf8");
-            await chmod(change.path, 0o755);
-          }
-          continue;
-        }
-        if (!(await writeIfUnchanged(change.path, change.before, change.after))) { raced = true; break; }
+        const script = change.path === this.options.wrapperPath;
+        // Hooks may be running the script: replace it whole, already executable.
+        if (!(await writeIfUnchanged(change.path, change.before, change.after, script ? 0o755 : undefined))) { raced = true; break; }
+        // The hooks folder goes too, unless it still holds spooled events.
+        if (script && change.after === null) await rmdir(dirname(change.path)).catch(() => undefined);
       }
       if (!raced) return changes;
     }

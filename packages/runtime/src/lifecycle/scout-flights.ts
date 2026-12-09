@@ -14,13 +14,24 @@ export const SCOUT_TURN_WINDOW_MS = 10_000;
 const MAX_SESSIONS = 1_000;
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 
-/** Until when a session's harness `turnEnd` is Scout's. Infinity while a flight runs. */
-const owned = new Map<string, number>();
+/** How long a finished flight's ownership is kept for replayed events: the spool's age limit. */
+const HISTORY_MS = 24 * 60 * 60 * 1000;
+const MAX_FLIGHTS_PER_SESSION = 16;
+
+/**
+ * When a session's harness `turnEnd` is a flight's: from the flight's recorded
+ * start until the window after its recorded end; `until` is Infinity while it
+ * runs. Each flight keeps its own interval, so a replayed turn is matched to
+ * the flight it happened under: a turn the operator ran before a flight, or
+ * between two, is not Scout's. The window stands in only for a missing time.
+ */
+type Ownership = { since: number; until: number };
+const owned = new Map<string, Map<string, Ownership>>();
 let dropped = 0;
 
 export type ScoutFlightInput = {
   previous: Pick<FlightRecord, "state"> | undefined | null;
-  flight: Pick<FlightRecord, "id" | "state" | "output" | "summary" | "sessionId" | "metadata">;
+  flight: Pick<FlightRecord, "id" | "state" | "output" | "summary" | "sessionId" | "metadata"> & Partial<Pick<FlightRecord, "startedAt" | "completedAt">>;
   invocation?: Pick<InvocationRequest, "id"> | null;
   nodeId: string;
   now?: number;
@@ -34,8 +45,11 @@ function sessionOf(flight: ScoutFlightInput["flight"]): string | null {
 }
 
 function prune(now: number): void {
-  if (owned.size <= MAX_SESSIONS) return;
-  for (const [session, until] of owned) if (until < now) owned.delete(session);
+  for (const [session, flights] of owned) {
+    for (const [id, { until }] of flights) if (until < now - HISTORY_MS) flights.delete(id);
+    while (flights.size > MAX_FLIGHTS_PER_SESSION) flights.delete(flights.keys().next().value as string);
+    if (flights.size === 0) owned.delete(session);
+  }
   while (owned.size > MAX_SESSIONS) owned.delete(owned.keys().next().value as string);
 }
 
@@ -49,8 +63,14 @@ export function noteScoutFlight(input: ScoutFlightInput): Record<string, unknown
     if (!session) return null;
     const now = input.now ?? Date.now();
     const terminal = TERMINAL.has(input.flight.state);
+    const flights = owned.get(session) ?? new Map<string, Ownership>();
+    const known = flights.get(input.flight.id);
+    const since = input.flight.startedAt ?? known?.since ?? now - SCOUT_TURN_WINDOW_MS;
+    const until = terminal ? (input.flight.completedAt ?? now) + SCOUT_TURN_WINDOW_MS : Number.POSITIVE_INFINITY;
+    flights.delete(input.flight.id);
+    flights.set(input.flight.id, { since, until });
     owned.delete(session);
-    owned.set(session, terminal ? now + SCOUT_TURN_WINDOW_MS : Number.POSITIVE_INFINITY);
+    owned.set(session, flights);
     prune(now);
     if (input.flight.state !== "completed" || input.previous?.state === "completed") return null;
     return {
@@ -64,14 +84,19 @@ export function noteScoutFlight(input: ScoutFlightInput): Record<string, unknown
   }
 }
 
-/** True when this event is a harness's copy of a turn Scout already reports. */
-export function isScoutOwnedTurn(event: Pick<LifecycleEvent, "harness" | "point" | "sessionId">, now = Date.now()): boolean {
+/**
+ * True when this event is a harness's copy of a turn Scout already reports:
+ * its time `at` (now for a live event, when it happened for a replayed one)
+ * falls inside the session's ownership.
+ */
+export function isScoutOwnedTurn(event: Pick<LifecycleEvent, "harness" | "point" | "sessionId">, at = Date.now()): boolean {
   if (event.harness === "scout" || event.point !== "turnEnd") return false;
-  const until = owned.get(event.sessionId);
-  if (until === undefined) return false;
-  if (until < now) { owned.delete(event.sessionId); return false; }
-  dropped++;
-  return true;
+  const flights = owned.get(event.sessionId);
+  if (!flights) return false;
+  for (const { since, until } of flights.values()) {
+    if (since <= at && at <= until) { dropped++; return true; }
+  }
+  return false;
 }
 
 export function scoutTurnDrops(): number { return dropped; }

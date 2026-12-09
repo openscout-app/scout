@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { lifecycleLastEvent, lifecyclePoints, lifecycleTail, onLifecycle, type LifecycleEvent } from "./index.js";
+import { lifecycleLastEvent, lifecyclePoints, lifecycleTail, onLifecycle, resetLifecycleForTests, type LifecycleEvent } from "./index.js";
 
 function event(id: number, point: LifecycleEvent["point"]): LifecycleEvent {
   return { id: `lce-${id}`, point, at: id, harness: "claude", nodeId: "node", sessionId: "session", payload: {} };
@@ -7,6 +7,7 @@ function event(id: number, point: LifecycleEvent["point"]): LifecycleEvent {
 
 describe("lifecycle dispatch", () => {
   test("dispatches every empty moment and bounds the in-memory tail", async () => {
+    resetLifecycleForTests();
     for (let i = 0; i < 1_010; i++) await onLifecycle(event(i, lifecyclePoints[i % lifecyclePoints.length]!));
     const tail = lifecycleTail();
     expect(tail).toHaveLength(1_000);

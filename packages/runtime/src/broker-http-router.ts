@@ -4,9 +4,7 @@ import { applyComputerPolicyChange, evaluateComputerPolicy, evaluatePrincipalAcc
 import { TRUSTED_PEER_PQ_KEY_METADATA, trustedPeerPqSigningKey } from "./mesh-peer-auth.js";
 import { postQuantumStatusWithPairing } from "./post-quantum-refusal-log.js";
 import { onLifecycle, lifecycleTail, lifecycleErrors } from "./lifecycle/index.js";
-import { claudeAdapter } from "./lifecycle/adapters/claude.js";
-import { antigravityAdapter } from "./lifecycle/adapters/antigravity.js";
-import type { LifecyclePoint } from "./lifecycle/types.js";
+import { hookMetaFromHeaders, resolveRawLifecycle } from "./lifecycle/raw.js";
 import { homedir } from "node:os";
 import { basename } from "node:path";
 import { SkillLookupError } from "./skills.js";
@@ -1581,16 +1579,15 @@ export function createBrokerHttpRouter(
       json(response, 403, { error: "local_only" }); return;
     }
     if (method === "GET") { json(response, 200, { events: lifecycleTail() }); return; }
-    const harness = url.searchParams.get("harness"), rawPoint = url.searchParams.get("point");
-    const adapter = harness === "claude" ? claudeAdapter(nodeId) : harness === "antigravity" ? antigravityAdapter(nodeId) : null;
-    const point = adapter && (Object.entries(adapter.points).find(([key, value]) => key === rawPoint || value === rawPoint)?.[0] as LifecyclePoint | undefined);
+    const resolved = resolveRawLifecycle(url.searchParams.get("harness"), url.searchParams.get("point"), nodeId);
+    const meta = hookMetaFromHeaders(request.headers);
     // Read the whole body before answering: a response that ends first can discard it.
     // Whatever happens, the hook gets 204 and the dispatch runs after the reply.
     let input: unknown = null, inputError: unknown;
     try { input = await readRequestBody<unknown>(request, { maxBytes: 1024 * 1024 }); } catch (error) { inputError = error; }
     try { response.writeHead(204); response.end(); } catch { /* the hook already left */ }
-    if (adapter && point) {
-      void onLifecycle({ adapter, point, input, nodeId, ...(inputError !== undefined ? { inputError } : {}) })
+    if (resolved) {
+      void onLifecycle({ ...resolved, input, nodeId, ...(meta ? { meta } : {}), ...(inputError !== undefined ? { inputError } : {}) })
         .catch(error => { try { console.error("[lifecycle] ingress failure", error); } catch { /* ignore */ } });
     }
     return;

@@ -313,6 +313,8 @@ import { clearGitBranchCache, readRelayAgentOverrides, resolveRuntimeScoutCliInv
 import { HarnessHooks, resolveClaudeSettingsPath } from "./harness-hooks.js";
 import { LIFECYCLE_HOOK_WRAPPER, LifecycleHooks } from "./lifecycle/install.js";
 import { onLifecycle } from "./lifecycle/index.js";
+import { resolveRawLifecycle } from "./lifecycle/raw.js";
+import { replayLifecycleSpool } from "./lifecycle/spool.js";
 import { recordScoutFlight } from "./lifecycle/scout-flights.js";
 import { broadcastApnsAlertToActiveMobileDevices } from "./mobile-push.js";
 import { describeTaskCallbackRun, runTaskCallback } from "./task-callback.js";
@@ -5027,6 +5029,12 @@ function scheduleOwnedWorktreeRetirement(sessionId: string): void {
 
 let roleStageController: { startBackgroundLoop: (intervalMs?: number, workspaceId?: string) => void; close: () => void } | null = null;
 
+const lifecycleHooks = new LifecycleHooks({
+  settingsPath: resolveClaudeSettingsPath(),
+  wrapperPath: join(resolveOpenScoutSupportPaths().runtimeDirectory, "hooks", LIFECYCLE_HOOK_WRAPPER),
+  socketPath: brokerSocketPath,
+});
+
 const tcpBindHost = isLoopbackHost(host) || host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
 const defaultWorkloadIssuer = `http://${tcpBindHost.includes(":") ? `[${tcpBindHost}]` : tcpBindHost}:${port}`;
 const routeRequest = createBrokerHttpRouter({
@@ -5113,11 +5121,7 @@ const routeRequest = createBrokerHttpRouter({
 
   harnessHooks: new HarnessHooks({
     scoutInvocation: resolveRuntimeScoutCliInvocation,
-    lifecycle: new LifecycleHooks({
-      settingsPath: resolveClaudeSettingsPath(),
-      wrapperPath: join(resolveOpenScoutSupportPaths().runtimeDirectory, "hooks", LIFECYCLE_HOOK_WRAPPER),
-      socketPath: brokerSocketPath,
-    }),
+    lifecycle: lifecycleHooks,
   }),
   meshBridge: new MeshBridgeManagement({
     supportDirectory,
@@ -5716,6 +5720,32 @@ const refreshStorageStatus = () => Promise.all([
 });
 void refreshStorageStatus();
 setInterval(() => { void refreshStorageStatus(); }, 30_000).unref();
+
+// Lifecycle hook: keep an installed script current, and replay the events it
+// spooled while the runtime was down. Never touches the flight path.
+let lifecycleSpoolBusy = false;
+const replaySpooledLifecycle = async () => {
+  if (lifecycleSpoolBusy) return;
+  lifecycleSpoolBusy = true;
+  try {
+    const { replayed, dropped } = await replayLifecycleSpool(lifecycleHooks.spoolPath, async (spooled) => {
+      const resolved = resolveRawLifecycle(spooled.harness, spooled.point, nodeId);
+      if (!resolved) return;
+      await onLifecycle({ ...resolved, input: spooled.input, nodeId, meta: spooled.meta, replayedAt: spooled.at,
+        ...(spooled.inputError !== undefined ? { inputError: spooled.inputError } : {}) });
+    });
+    if (replayed || dropped) console.log(`[lifecycle] spool: replayed ${replayed}, dropped ${dropped} past the age limit`);
+  } catch (error) {
+    console.warn("[lifecycle] spool replay failed:", error);
+  } finally {
+    lifecycleSpoolBusy = false;
+  }
+};
+void lifecycleHooks.refreshScript()
+  .then(wrote => { if (wrote) console.log("[lifecycle] updated the hook script"); })
+  .catch(error => console.warn("[lifecycle] hook script refresh failed:", error))
+  .finally(() => { void replaySpooledLifecycle(); });
+setInterval(() => { void replaySpooledLifecycle(); }, 30_000).unref();
 
 const otlpReceiver = localAdminKey ? undefined : await startBrokerOtlpReceiver(controlHome);
 const otlpTracing = configureOtlpTracingFromEnv(process.env, { serviceName: "openscout-runtime", nodeId });

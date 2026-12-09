@@ -1,0 +1,7 @@
+{
+  "path": "packages/runtime/src/lifecycle/index.ts",
+  "symbol": "node:child_process",
+  "category": "probe-exec",
+  "reason": "async execFile of /bin/ps -o lstart= (2s timeout, no shell) once per live sessionStart to name the harness process start time; no sync exec",
+  "owner": "runtime"
+}
