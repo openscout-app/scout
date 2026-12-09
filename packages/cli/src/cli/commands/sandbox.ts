@@ -1,9 +1,15 @@
 import { existsSync } from "node:fs";
 import { hostname } from "node:os";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 import {
+  AppleContainerSandboxProvider,
+  createDaemonOciEgressSidecar,
   defaultSandboxLeaseDbPath,
+  HostSandboxProvider,
+  loadDaemonSandboxSidecarSettings,
   loadSandboxProfiles,
+  OciSandboxProvider,
   resolveOpenScoutStateDirectory,
   resolveStableLocalNodeId,
   SandboxLeaseStore,
@@ -44,14 +50,34 @@ function buildManager(
 ): { manager: SandboxManager; store?: SandboxLeaseStore } {
   // Match broker-daemon: load profiles only from trusted host config (~/.openscout/config.json),
   // never from an untrusted caller-selected repository directory.
+  const supportDir = resolveSupportDir(ctx);
   const profiles = loadSandboxProfiles();
-  const dbPath = defaultSandboxLeaseDbPath(resolveSupportDir(ctx));
+  const dbPath = defaultSandboxLeaseDbPath(supportDir);
   // Never auto-create an empty lease DB on reclaim; missing DB must refuse destructive reclamation.
   const store = options.openStore && existsSync(dbPath) ? new SandboxLeaseStore(dbPath) : undefined;
+  const sidecarSettings = loadDaemonSandboxSidecarSettings({ env: ctx.env });
+  const egressSidecar = sidecarSettings
+    ? createDaemonOciEgressSidecar({
+        image: sidecarSettings.image,
+        listenPort: sidecarSettings.listenPort,
+        bridgeRootDir: join(supportDir, "sandbox-bridges"),
+        env: ctx.env,
+      })
+    : undefined;
   const manager = new SandboxManager({
     ownerNodeId: resolveOwnerNodeId(ctx),
     store,
     profiles,
+    providers: [
+      new HostSandboxProvider(),
+      new OciSandboxProvider({
+        allowedHarnessHomeRoot: join(supportDir, "sandboxes"),
+        ...(egressSidecar ? { egressSidecar } : {}),
+      }),
+      new AppleContainerSandboxProvider({
+        allowedHarnessHomeRoot: join(supportDir, "sandboxes"),
+      }),
+    ],
   });
   return { manager, store };
 }

@@ -29,9 +29,11 @@ import { RoutineRunner } from "./routine-runner.js";
 import { TrackerRunner } from "./tracker-runner.js";
 import {
   AppleContainerSandboxProvider,
+  createDaemonOciEgressSidecar,
   defaultSandboxLeaseDbPath,
   executeSandboxedTurn,
   HostSandboxProvider,
+  loadDaemonSandboxSidecarSettings,
   loadSandboxProfiles,
   OciSandboxProvider,
   SandboxLeaseStore,
@@ -2833,14 +2835,27 @@ function recoverInvocationResultReplies(): void {
 }
 
 const sandboxHarnessHomeRoot = join(supportDirectory, "sandboxes");
+const sandboxBridgeRoot = join(supportDirectory, "sandbox-bridges");
 const sandboxLeaseStore = new SandboxLeaseStore(defaultSandboxLeaseDbPath(supportDirectory));
+const daemonSidecarSettings = loadDaemonSandboxSidecarSettings();
+const daemonOciEgressSidecar = daemonSidecarSettings
+  ? createDaemonOciEgressSidecar({
+      image: daemonSidecarSettings.image,
+      listenPort: daemonSidecarSettings.listenPort,
+      bridgeRootDir: sandboxBridgeRoot,
+      localWagIssuerUrl: brokerControlUrl,
+    })
+  : undefined;
 const sandboxManager = new SandboxManager({
   ownerNodeId: nodeId,
   store: sandboxLeaseStore,
   profiles: loadSandboxProfiles(),
   providers: [
     new HostSandboxProvider(),
-    new OciSandboxProvider({ allowedHarnessHomeRoot: sandboxHarnessHomeRoot }),
+    new OciSandboxProvider({
+      allowedHarnessHomeRoot: sandboxHarnessHomeRoot,
+      ...(daemonOciEgressSidecar ? { egressSidecar: daemonOciEgressSidecar } : {}),
+    }),
     new AppleContainerSandboxProvider({ allowedHarnessHomeRoot: sandboxHarnessHomeRoot }),
   ],
 });

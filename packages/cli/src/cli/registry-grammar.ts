@@ -58,6 +58,14 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
     "describe": node(),
     "reclaim": node("--dry-run"),
   }),
+  "wag": node("--aud= --create --hosted --init --iss= --issuer= --jwks-file= --nickname= --scope= --sub= --ttl=", {
+    "status": node(),
+    "jwks": node("--init"),
+    "rotate": node(),
+    "workload-id": node("--create"),
+    "mint": node("--sub= --aud= --scope= --ttl= --issuer= --nickname= --hosted"),
+    "verify": node("--aud= --iss= --jwks-file="),
+  }),
   "wm": node("--display= --eval= --no-raise --region=", {
     "stage": node(),
     "run": node(),
