@@ -45,8 +45,13 @@ class LocalDirFakeSandboxProvider implements SandboxProvider {
   readonly stopped: string[] = [];
   failDestroy = false;
 
-  async health(): Promise<SandboxProviderHealth> {
-    return { id: "oci", available: true, engine: { name: "fake-oci", version: "1.0.0" }, checkedAt: Date.now() };
+  async health(context?: string): Promise<SandboxProviderHealth> {
+    return {
+      id: "oci",
+      available: true,
+      engine: { name: "fake-oci", version: "1.0.0", context: context ?? "default" },
+      checkedAt: Date.now(),
+    };
   }
 
   async describe(spec: SandboxSpec): Promise<SandboxCapabilities> {

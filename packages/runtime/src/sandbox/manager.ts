@@ -452,42 +452,34 @@ export class SandboxManager {
     const liveResourceIds = new Set<string>();
     const liveResourceLeaseIds = new Set<string>();
     const enumeratedContexts = new Set<string>();
-    const canonicalContextByQueryKey = new Map<string, string | undefined>();
-    const queriedContextByKey = new Map<string, string | undefined>();
+    const enumeratedContextEntries: Array<{ provider: SandboxProvider; pinnedContext: string; ctxKey: string }> = [];
+    const defaultPinnedContextByProvider = new Map<SandboxProviderId, string>();
+
+    const leaseEffectiveContext = (lease: SandboxLease): string | undefined =>
+      lease.context ?? this.profiles[lease.profile]?.context ?? defaultPinnedContextByProvider.get(lease.provider);
 
     const leaseMatchesContext = (
       lease: SandboxLease,
       providerId: SandboxProviderId,
-      queriedContext: string | undefined,
+      pinnedContext: string,
     ): boolean => {
       if (lease.provider !== providerId || lease.ownerNodeId !== this.ownerNodeId) {
         return false;
       }
-      const leaseContext = lease.context ?? this.profiles[lease.profile]?.context;
-      const queriedCanonical = canonicalContextByQueryKey.get(`${providerId}:${queriedContext ?? ""}`);
-      const defaultCanonical = canonicalContextByQueryKey.get(`${providerId}:`);
-      if (leaseContext) {
-        if (queriedContext !== undefined && leaseContext === queriedContext) {
-          return true;
-        }
-        return queriedCanonical !== undefined && leaseContext === queriedCanonical;
-      }
-      if (queriedContext === undefined) {
-        return true;
-      }
-      return defaultCanonical !== undefined && queriedCanonical === defaultCanonical;
+      const effective = leaseEffectiveContext(lease);
+      return effective !== undefined && effective === pinnedContext;
     };
 
     const buildHandle = async (
       provider: SandboxProvider,
       resource: SandboxResourceRecord,
       lease: SandboxLease | undefined,
-      context: string | undefined,
+      pinnedContext: string,
     ): Promise<SandboxHandle> => ({
       leaseId: lease?.leaseId ?? resource.leaseId ?? resource.resourceId,
       provider: provider.id,
       resourceId: resource.resourceId,
-      ...(lease?.context ?? context ? { context: lease?.context ?? context } : {}),
+      context: pinnedContext,
       ...(lease?.networkId ? { networkId: lease.networkId } : {}),
       ...(lease?.sidecarResourceId ? { sidecarResourceId: lease.sidecarResourceId } : {}),
       declared: lease?.declared ?? (await provider.describe({
@@ -495,7 +487,7 @@ export class SandboxManager {
         ownerNodeId: this.ownerNodeId,
         generation: resource.generation ?? 1,
         profile: resource.profile ?? "unknown",
-        config: { provider: provider.id, ...(context ? { context } : {}) },
+        config: { provider: provider.id, context: pinnedContext },
       })),
     });
 
@@ -515,34 +507,40 @@ export class SandboxManager {
         }
       }
 
-      for (const context of contexts) {
-        const health = await provider.health(context).catch(() => ({
+      for (const queryContext of contexts) {
+        const health = await provider.health(queryContext).catch(() => ({
           id: provider.id,
           available: false,
           checkedAt: now,
         }));
         if (!health.available) continue;
-        const ctxKey = `${provider.id}:${context ?? ""}`;
-        const canonicalContext = ("engine" in health ? health.engine?.context : undefined) ?? context;
-        canonicalContextByQueryKey.set(ctxKey, canonicalContext);
-        queriedContextByKey.set(ctxKey, context);
+        // Resolve and pin the explicit engine context ONCE per query. If the provider
+        // cannot pin an implicit default context, skip destructive recovery for that query.
+        const pinnedContext = queryContext ?? ("engine" in health ? health.engine?.context?.trim() : undefined);
+        if (!pinnedContext) continue;
+        if (queryContext === undefined) {
+          defaultPinnedContextByProvider.set(provider.id, pinnedContext);
+        }
+        const ctxKey = `${provider.id}:${pinnedContext}`;
+        if (enumeratedContexts.has(ctxKey)) continue;
 
         let resources: SandboxResourceRecord[];
         try {
           resources = await provider.list({
             ownerNodeId: this.ownerNodeId,
-            ...(context ? { context } : {}),
+            context: pinnedContext,
           });
         } catch {
           // Inventory failed — do NOT mark leases lost for this provider/context.
           continue;
         }
         enumeratedContexts.add(ctxKey);
+        enumeratedContextEntries.push({ provider, pinnedContext, ctxKey });
 
         for (const resource of resources) {
-          liveResourceIds.add(`${provider.id}:${context ?? ""}:${resource.resourceId}`);
+          liveResourceIds.add(`${ctxKey}:${resource.resourceId}`);
           if (resource.leaseId) {
-            liveResourceLeaseIds.add(`${provider.id}:${context ?? ""}:${resource.leaseId}`);
+            liveResourceLeaseIds.add(`${ctxKey}:${resource.leaseId}`);
           }
 
           // Without an authoritative lease store, refuse all destructive reclamation.
@@ -562,6 +560,10 @@ export class SandboxManager {
           const lease = resource.leaseId
             ? (leaseById.get(resource.leaseId) ?? this.store.get(resource.leaseId) ?? undefined)
             : undefined;
+          // Require matching provider, owner, and pinned context before inspecting or claiming.
+          if (lease && !leaseMatchesContext(lease, provider.id, pinnedContext)) {
+            continue;
+          }
           if (lease && lease.state === "orphaned_with_changes") {
             continue;
           }
@@ -628,7 +630,7 @@ export class SandboxManager {
               });
               continue;
             }
-            const cleanliness = await this.inspectDirty(provider, resource, lease).catch(() => "unknown" as const);
+            const cleanliness = await this.inspectDirty(provider, resource, { ...lease, context: pinnedContext }).catch(() => "unknown" as const);
             if (cleanliness === "dirty") {
               candidates.push({
                 action: "preserve_dirty",
@@ -670,7 +672,7 @@ export class SandboxManager {
             continue;
           }
 
-          const handle = await buildHandle(provider, resource, claimedLease, context);
+          const handle = await buildHandle(provider, resource, claimedLease, pinnedContext);
           let activeGeneration = claimedLease.generation;
           // Renew reclaiming/destroying claim across BOTH stop, inspect, destroy, AND final persistence
           // so a slow live reclaimer is never mistaken for a crashed daemon.
@@ -744,7 +746,7 @@ export class SandboxManager {
               continue;
             }
 
-            const cleanliness = await this.inspectDirty(provider, resource, claimedLease)
+            const cleanliness = await this.inspectDirty(provider, resource, { ...claimedLease, context: pinnedContext })
               .catch(() => "unknown" as const);
 
             if (cleanliness === "dirty" || cleanliness === "unknown") {
@@ -836,7 +838,9 @@ export class SandboxManager {
       for (const lease of activeLeasesBeforeEnum) {
         if (lease.provider === "host") continue;
         if (!lease.resourceId) continue;
-        const ctxKey = `${lease.provider}:${lease.context ?? ""}`;
+        const leaseCtx = leaseEffectiveContext(lease);
+        if (!leaseCtx) continue;
+        const ctxKey = `${lease.provider}:${leaseCtx}`;
         if (!enumeratedContexts.has(ctxKey)) continue;
         const resKey = `${ctxKey}:${lease.resourceId}`;
         if (liveResourceIds.has(resKey)) continue;
@@ -868,7 +872,9 @@ export class SandboxManager {
       for (const lease of destroyingLeasesBeforeEnum) {
         if (lease.provider === "host") continue;
         if (!lease.resourceId) continue;
-        const ctxKey = `${lease.provider}:${lease.context ?? ""}`;
+        const leaseCtx = leaseEffectiveContext(lease);
+        if (!leaseCtx) continue;
+        const ctxKey = `${lease.provider}:${leaseCtx}`;
         if (!enumeratedContexts.has(ctxKey)) continue;
         const resKey = `${ctxKey}:${lease.resourceId}`;
         if (liveResourceIds.has(resKey)) continue;
@@ -899,7 +905,7 @@ export class SandboxManager {
               leaseId: lease.leaseId,
               provider: lease.provider,
               resourceId: lease.resourceId,
-              ...(lease.context ? { context: lease.context } : {}),
+              context: leaseCtx,
               ...(lease.networkId ? { networkId: lease.networkId } : {}),
               ...(lease.sidecarResourceId ? { sidecarResourceId: lease.sidecarResourceId } : {}),
               declared: lease.declared,
@@ -944,185 +950,164 @@ export class SandboxManager {
     }
 
     // Reconcile generation-labelled orphaned networks (for example after a crash
-    // between `network create --internal` and persisting `networkId` on the lease).
+    // between `network create --internal` and persisting `networkId` on the lease),
+    // strictly reusing the pinned `(provider, pinnedContext)` pairs enumerated above.
     const enumeratedNetworkContexts = new Set<string>();
     const liveNetworkIds = new Set<string>();
     const liveNetworkLeaseIds = new Set<string>();
     if (this.store) {
-      for (const provider of this.providers.values()) {
-        if (provider.id === "host" || !provider.listNetworks || !provider.destroyNetwork) continue;
-        const contexts = new Set<string | undefined>([undefined]);
-        for (const profile of Object.values(this.profiles)) {
-          if (profile.provider === provider.id && profile.context) {
-            contexts.add(profile.context);
-          }
+      for (const { provider, pinnedContext, ctxKey } of enumeratedContextEntries) {
+        if (!provider.listNetworks || !provider.destroyNetwork) continue;
+        let networks;
+        try {
+          networks = await provider.listNetworks({
+            ownerNodeId: this.ownerNodeId,
+            context: pinnedContext,
+          });
+        } catch {
+          continue;
         }
-        for (const lease of leases) {
-          if (lease.provider === provider.id && lease.context) {
-            contexts.add(lease.context);
+        enumeratedNetworkContexts.add(ctxKey);
+        for (const net of networks) {
+          liveNetworkIds.add(`${ctxKey}:${net.networkId}`);
+          if (net.leaseId) {
+            liveNetworkLeaseIds.add(`${ctxKey}:${net.leaseId}`);
           }
-        }
-        for (const context of contexts) {
-          const ctxKey = `${provider.id}:${context ?? ""}`;
-          if (!enumeratedContexts.has(ctxKey)) continue;
-          let networks;
-          try {
-            networks = await provider.listNetworks({
-              ownerNodeId: this.ownerNodeId,
-              ...(context ? { context } : {}),
-            });
-          } catch {
+          // Require complete matching ownership labels before considering any network.
+          if (
+            net.ownerNodeId !== this.ownerNodeId
+            || !net.leaseId
+            || typeof net.generation !== "number"
+            || !Number.isInteger(net.generation)
+            || net.generation < 1
+          ) {
             continue;
           }
-          enumeratedNetworkContexts.add(ctxKey);
-          for (const net of networks) {
-            liveNetworkIds.add(`${ctxKey}:${net.networkId}`);
-            if (net.leaseId) {
-              liveNetworkLeaseIds.add(`${ctxKey}:${net.leaseId}`);
-            }
-            // Require complete matching ownership labels before considering any network.
-            if (
-              net.ownerNodeId !== this.ownerNodeId
-              || !net.leaseId
-              || typeof net.generation !== "number"
-              || !Number.isInteger(net.generation)
-              || net.generation < 1
-            ) {
-              continue;
-            }
-            // Refuse removal unless the provider verified zero attached endpoints and
-            // container enumeration found no live container for this lease in this context.
-            if (net.attachedEndpoints !== 0) {
-              continue;
-            }
-            if (liveResourceLeaseIds.has(`${ctxKey}:${net.leaseId}`)) {
-              continue;
-            }
+          // Refuse removal unless the provider verified zero attached endpoints and
+          // container enumeration found no live container for this lease in this context.
+          if (net.attachedEndpoints !== 0) {
+            continue;
+          }
+          if (liveResourceLeaseIds.has(`${ctxKey}:${net.leaseId}`)) {
+            continue;
+          }
 
-            const liveLease = this.store.get(net.leaseId) ?? undefined;
-            const preEnumLease = leaseById.get(net.leaseId);
+          const liveLease = this.store.get(net.leaseId) ?? undefined;
+          const preEnumLease = leaseById.get(net.leaseId);
 
-            // If a lease record exists, require matching provider, owner, and canonical context.
-            // Ambiguous cross-context matches are preserved untouched.
-            if (liveLease && !leaseMatchesContext(liveLease, provider.id, context)) {
-              continue;
+          // If a lease record exists, require matching provider, owner, and pinned context.
+          // Ambiguous cross-context matches are preserved untouched.
+          if (liveLease && !leaseMatchesContext(liveLease, provider.id, pinnedContext)) {
+            continue;
+          }
+
+          const isTerminalLease =
+            Boolean(liveLease)
+            && (liveLease!.state === "released" || liveLease!.state === "failed" || liveLease!.state === "lost");
+
+          // Recover an expired `provisioning` (or stale network-only `reclaiming`) lease that
+          // crashed after `network create` and before completing creation or finalization.
+          const isRecoverableProvisioningCrash =
+            Boolean(liveLease)
+            && Boolean(preEnumLease)
+            && !liveLease!.resourceId
+            && !preEnumLease!.resourceId
+            && liveLease!.generation === preEnumLease!.generation
+            && liveLease!.revision === preEnumLease!.revision
+            && (
+              (
+                liveLease!.state === "provisioning"
+                && preEnumLease!.state === "provisioning"
+                && !liveLease!.networkId
+                && !preEnumLease!.networkId
+                && net.generation === liveLease!.generation
+                && now >= Math.max(liveLease!.expiresAt, liveLease!.lastHeartbeatAt + 60_000)
+              )
+              || (
+                liveLease!.state === "reclaiming"
+                && preEnumLease!.state === "reclaiming"
+                && (!liveLease!.networkId || liveLease!.networkId === net.networkId)
+                && net.generation <= liveLease!.generation
+                && now >= liveLease!.lastHeartbeatAt + 60_000
+              )
+            );
+
+          // Always preserve a network explicitly recorded on any other nonterminal lease.
+          if (liveLease && !isTerminalLease && !isRecoverableProvisioningCrash && liveLease.networkId === net.networkId) {
+            continue;
+          }
+
+          if (liveLease && !isTerminalLease && !isRecoverableProvisioningCrash) {
+            continue;
+          }
+
+          const candidate: SandboxReclaimCandidate = {
+            action: "destroy_clean",
+            provider: provider.id,
+            leaseId: net.leaseId,
+            resourceId: net.networkId,
+            reason: isRecoverableProvisioningCrash
+              ? `expired ${liveLease!.state} lease has orphaned sandbox network and no live containers`
+              : liveLease
+                ? `orphaned sandbox network for terminal lease (${liveLease.state})`
+                : "orphaned sandbox network with no matching lease record",
+          };
+          candidates.push(candidate);
+          if (!dryRun) {
+            let claimedLease: SandboxLease | undefined;
+            if (isRecoverableProvisioningCrash && liveLease) {
+              try {
+                claimedLease = this.store.transition(liveLease.leaseId, liveLease.generation, {
+                  expectedRevision: liveLease.revision,
+                  state: "reclaiming",
+                  bumpGeneration: true,
+                  lastHeartbeatAt: this.now(),
+                  networkId: net.networkId,
+                  context: pinnedContext,
+                  error: "Reclaiming orphaned network from expired provisioning lease.",
+                });
+              } catch {
+                // Provisioner concurrently advanced or updated the lease; skip safely.
+                candidates.pop();
+                continue;
+              }
             }
-
-            const isTerminalLease =
-              Boolean(liveLease)
-              && (liveLease!.state === "released" || liveLease!.state === "failed" || liveLease!.state === "lost");
-
-            // Recover an expired `provisioning` (or stale network-only `reclaiming`) lease that
-            // crashed after `network create` and before completing creation or finalization.
-            const isRecoverableProvisioningCrash =
-              Boolean(liveLease)
-              && Boolean(preEnumLease)
-              && !liveLease!.resourceId
-              && !preEnumLease!.resourceId
-              && liveLease!.generation === preEnumLease!.generation
-              && liveLease!.revision === preEnumLease!.revision
-              && (
-                (
-                  liveLease!.state === "provisioning"
-                  && preEnumLease!.state === "provisioning"
-                  && !liveLease!.networkId
-                  && !preEnumLease!.networkId
-                  && net.generation === liveLease!.generation
-                  && now >= Math.max(liveLease!.expiresAt, liveLease!.lastHeartbeatAt + 60_000)
-                )
-                || (
-                  liveLease!.state === "reclaiming"
-                  && preEnumLease!.state === "reclaiming"
-                  && (!liveLease!.networkId || liveLease!.networkId === net.networkId)
-                  && net.generation <= liveLease!.generation
-                  && now >= liveLease!.lastHeartbeatAt + 60_000
-                )
-              );
-
-            // Always preserve a network explicitly recorded on any other nonterminal lease.
-            if (liveLease && !isTerminalLease && !isRecoverableProvisioningCrash && liveLease.networkId === net.networkId) {
-              continue;
-            }
-
-            if (liveLease && !isTerminalLease && !isRecoverableProvisioningCrash) {
-              continue;
-            }
-
-            const candidate: SandboxReclaimCandidate = {
-              action: "destroy_clean",
-              provider: provider.id,
-              leaseId: net.leaseId,
-              resourceId: net.networkId,
-              reason: isRecoverableProvisioningCrash
-                ? `expired ${liveLease!.state} lease has orphaned sandbox network and no live containers`
-                : liveLease
-                  ? `orphaned sandbox network for terminal lease (${liveLease.state})`
-                  : "orphaned sandbox network with no matching lease record",
-            };
-            candidates.push(candidate);
-            if (!dryRun) {
-              let claimedLease: SandboxLease | undefined;
-              if (isRecoverableProvisioningCrash && liveLease) {
-                const effectiveContext = context ?? canonicalContextByQueryKey.get(`${provider.id}:`);
+            try {
+              await provider.destroyNetwork(net.networkId, pinnedContext);
+              if (claimedLease) {
                 try {
-                  claimedLease = this.store.transition(liveLease.leaseId, liveLease.generation, {
-                    expectedRevision: liveLease.revision,
-                    state: "reclaiming",
+                  this.store.transition(claimedLease.leaseId, claimedLease.generation, {
+                    state: "failed",
                     bumpGeneration: true,
-                    lastHeartbeatAt: this.now(),
-                    networkId: net.networkId,
-                    ...(effectiveContext ? { context: effectiveContext } : {}),
-                    error: "Reclaiming orphaned network from expired provisioning lease.",
+                    error: "Provisioning expired before sandbox creation completed; orphaned network removed.",
                   });
                 } catch {
-                  // Provisioner concurrently advanced or updated the lease; skip safely.
-                  candidates.pop();
-                  continue;
+                  // Generation changed concurrently; network is already gone.
                 }
               }
-              try {
-                await provider.destroyNetwork(net.networkId, context);
-                if (claimedLease) {
-                  try {
-                    this.store.transition(claimedLease.leaseId, claimedLease.generation, {
-                      state: "failed",
-                      bumpGeneration: true,
-                      error: "Provisioning expired before sandbox creation completed; orphaned network removed.",
-                    });
-                  } catch {
-                    // Generation changed concurrently; network is already gone.
-                  }
-                }
-                applied += 1;
-              } catch (error) {
-                candidate.action = "cleanup_failed";
-                candidate.reason = `orphaned sandbox network removal failed: ${error instanceof Error ? error.message : String(error)}`;
-              }
+              applied += 1;
+            } catch (error) {
+              candidate.action = "cleanup_failed";
+              candidate.reason = `orphaned sandbox network removal failed: ${error instanceof Error ? error.message : String(error)}`;
             }
           }
         }
       }
 
       // Finalize stale network-only `reclaiming` leases whose backing network is already
-      // verified absent in the matching provider/context (for example after a crash
+      // verified absent in the matching pinned provider/context (for example after a crash
       // immediately after `destroyNetwork` and before persisting `failed`).
       for (const lease of reclaimingLeasesBeforeEnum) {
         if (lease.provider === "host" || lease.resourceId) continue;
         if (now < lease.lastHeartbeatAt + 60_000) continue;
 
-        let matchedCtxKey: string | undefined;
-        for (const ctxKey of enumeratedNetworkContexts) {
-          if (!ctxKey.startsWith(`${lease.provider}:`)) continue;
-          const queriedContext = queriedContextByKey.get(ctxKey);
-          if (leaseMatchesContext(lease, lease.provider, queriedContext)) {
-            matchedCtxKey = ctxKey;
-            break;
-          }
-        }
-        if (!matchedCtxKey || !enumeratedContexts.has(matchedCtxKey)) continue;
-        if (liveResourceLeaseIds.has(`${matchedCtxKey}:${lease.leaseId}`)) continue;
-        if (lease.networkId && liveNetworkIds.has(`${matchedCtxKey}:${lease.networkId}`)) continue;
-        if (!lease.networkId && liveNetworkLeaseIds.has(`${matchedCtxKey}:${lease.leaseId}`)) continue;
+        const leaseCtx = leaseEffectiveContext(lease);
+        if (!leaseCtx) continue;
+        const ctxKey = `${lease.provider}:${leaseCtx}`;
+        if (!enumeratedContexts.has(ctxKey) || !enumeratedNetworkContexts.has(ctxKey)) continue;
+        if (liveResourceLeaseIds.has(`${ctxKey}:${lease.leaseId}`)) continue;
+        if (lease.networkId && liveNetworkIds.has(`${ctxKey}:${lease.networkId}`)) continue;
+        if (!lease.networkId && liveNetworkLeaseIds.has(`${ctxKey}:${lease.leaseId}`)) continue;
 
         const current = this.store.get(lease.leaseId);
         if (

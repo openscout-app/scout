@@ -1266,4 +1266,194 @@ describe("SandboxManager", () => {
       store.close();
     }
   });
+
+  test("reclaim blocks cross-context container claims, pins implicit default context once, and skips unpinnable providers", async () => {
+    const store = new SandboxLeaseStore(":memory:");
+    const providerOps: string[] = [];
+    let inspectCalls = 0;
+
+    // 1. Cross-context container scan: lease belongs to ctx-a, container appears ONLY in ctx-b.
+    const oci = new OciSandboxProvider({
+      defaultContext: "ctx-a",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      runCommand: async (_bin, args) => {
+        const ctxIdx = args.indexOf("--context");
+        const ctx = ctxIdx >= 0 ? args[ctxIdx + 1]! : "ctx-a";
+        if (args.includes("version")) {
+          return { stdout: `27.4.0|${ctx}\n`, stderr: "", exitCode: 0 };
+        }
+        if (args.includes("ps")) {
+          if (ctx === "ctx-b") {
+            return {
+              stdout: `ctr-in-b\trunning\t${SANDBOX_LABEL_KEYS.lease}=lease-ctx-a,${SANDBOX_LABEL_KEYS.node}=node-1,${SANDBOX_LABEL_KEYS.generation}=1\n`,
+              stderr: "",
+              exitCode: 0,
+            };
+          }
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        if (args.includes("network") && args.includes("ls")) {
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        providerOps.push(`${ctx}:${args.join(" ")}`);
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+    });
+
+    try {
+      const declared = await oci.describe({
+        leaseId: "preview",
+        ownerNodeId: "node-1",
+        generation: 1,
+        profile: "linux-clean",
+        config: { provider: "oci", network: "none" },
+      });
+
+      const leaseCtxA = createDefaultSandboxLease({
+        leaseId: "lease-ctx-a",
+        provider: "oci",
+        profile: "linux-clean",
+        ownerNodeId: "node-1",
+        declared,
+        baseCommit: "abc",
+        branch: "scout/ctx-a",
+        config: { provider: "oci", context: "ctx-a", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
+        now: 1_000,
+      });
+      leaseCtxA.state = "provisioning";
+      store.create(leaseCtxA);
+
+      const manager = new SandboxManager({
+        ownerNodeId: "node-1",
+        store,
+        providers: [oci],
+        profiles: {
+          "prof-b": { provider: "oci", context: "ctx-b", image: "ghcr.io/openscout/sandbox@sha256:abc", network: "none" },
+        },
+        now: () => 200_000,
+        inspectDirty: async () => {
+          inspectCalls += 1;
+          return "clean";
+        },
+      });
+
+      const report = await manager.reclaim({ dryRun: false });
+      expect(report.candidates).toEqual([]);
+      expect(inspectCalls).toBe(0);
+      expect(providerOps).toEqual([]);
+      expect(store.get("lease-ctx-a")?.state).toBe("provisioning");
+
+      // 2. Implicit default context drifts from ctx-a to ctx-b right after health(undefined) reports ctx-a:
+      // every subsequent list/listNetworks/destroyNetwork call MUST pass explicit "ctx-a", never undefined.
+      let activeDefault = "ctx-a";
+      const observedListContexts: Array<string | undefined> = [];
+      const observedNetListContexts: Array<string | undefined> = [];
+      const destroyedInContexts: Array<{ ctx: string | undefined; netId: string }> = [];
+
+      const driftingProvider = {
+        id: "oci" as const,
+        health: async (ctx?: string) => {
+          const reported = ctx ?? activeDefault;
+          if (ctx === undefined) {
+            // Flip global default immediately after health resolves ctx-a!
+            activeDefault = "ctx-b";
+          }
+          return { id: "oci" as const, available: true, engine: { name: "docker", context: reported }, checkedAt: 200_000 };
+        },
+        describe: oci.describe.bind(oci),
+        create: oci.create.bind(oci),
+        exec: oci.exec.bind(oci),
+        copyIn: oci.copyIn.bind(oci),
+        copyOut: oci.copyOut.bind(oci),
+        stop: async () => {},
+        destroy: async () => {},
+        list: async (filter: { ownerNodeId: string; context?: string }) => {
+          observedListContexts.push(filter.context);
+          return [];
+        },
+        listNetworks: async (filter: { ownerNodeId: string; context?: string }) => {
+          observedNetListContexts.push(filter.context);
+          const resolved = filter.context ?? activeDefault;
+          if (resolved === "ctx-b") {
+            return [
+              {
+                provider: "oci" as const,
+                networkId: "net-only-in-b",
+                leaseId: "lease-ctx-a",
+                ownerNodeId: "node-1",
+                generation: 1,
+                attachedEndpoints: 0,
+              },
+            ];
+          }
+          return [];
+        },
+        destroyNetwork: async (netId: string, ctx?: string) => {
+          destroyedInContexts.push({ ctx, netId });
+        },
+      };
+
+      const driftManager = new SandboxManager({
+        ownerNodeId: "node-1",
+        store,
+        providers: [driftingProvider],
+        now: () => 200_000,
+      });
+      const driftReport = await driftManager.reclaim({ dryRun: false });
+      expect(observedListContexts).toEqual(["ctx-a"]);
+      expect(observedNetListContexts).toEqual(["ctx-a"]);
+      expect(destroyedInContexts).toEqual([]);
+      expect(driftReport.candidates).toEqual([]);
+      expect(store.get("lease-ctx-a")?.state).toBe("provisioning");
+
+      // 3. Unpinnable provider (health(undefined) omits engine.context) skips implicit default recovery.
+      let unpinnableLists = 0;
+      const unpinnableProvider = {
+        ...driftingProvider,
+        health: async (ctx?: string) => ({
+          id: "oci" as const,
+          available: true,
+          ...(ctx ? { engine: { name: "docker", context: ctx } } : {}),
+          checkedAt: 200_000,
+        }),
+        list: async (filter: { ownerNodeId: string; context?: string }) => {
+          if (!filter.context) unpinnableLists += 1;
+          return [];
+        },
+      };
+      const storeUnpinned = new SandboxLeaseStore(":memory:");
+      try {
+        const implicitLease = createDefaultSandboxLease({
+          leaseId: "lease-implicit",
+          provider: "oci",
+          profile: "linux-clean",
+          ownerNodeId: "node-1",
+          declared,
+          baseCommit: "abc",
+          branch: "scout/implicit",
+          config: { provider: "oci", idleTtlMs: 60_000, maxLifetimeMs: 120_000 },
+          now: 1_000,
+        });
+        implicitLease.state = "running";
+        implicitLease.resourceId = "ctr-implicit";
+        storeUnpinned.create(implicitLease);
+
+        const unpinnedManager = new SandboxManager({
+          ownerNodeId: "node-1",
+          store: storeUnpinned,
+          providers: [unpinnableProvider],
+          now: () => 200_000,
+        });
+        const unpinnedReport = await unpinnedManager.reclaim({ dryRun: false });
+        expect(unpinnableLists).toBe(0);
+        expect(unpinnedReport.candidates).toEqual([]);
+        expect(storeUnpinned.get("lease-implicit")?.state).toBe("running");
+      } finally {
+        storeUnpinned.close();
+      }
+    } finally {
+      store.close();
+    }
+  });
 });
