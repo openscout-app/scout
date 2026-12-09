@@ -641,6 +641,80 @@ describe("BrokerLocalInvocationService", () => {
     });
   });
 
+  test("late flight cancellation preserves cancelled state while durably linking a published sandbox receipt", async () => {
+    const { SandboxManager, OciSandboxProvider } = await import("./sandbox/index.js");
+    const readyOci = new OciSandboxProvider({
+      defaultContext: "orbstack",
+      hostPlatform: "darwin",
+      hostArch: "arm64",
+      runCommand: async () => ({ stdout: "27.4.0|orbstack\n", stderr: "", exitCode: 0 }),
+    });
+    const manager = new SandboxManager({
+      ownerNodeId: "node-1",
+      providers: [readyOci],
+      profiles: {
+        "linux-clean": {
+          provider: "oci",
+          image: "ghcr.io/openscout/sandbox@sha256:abc",
+          network: "none",
+          credentialMode: "sandbox_signin",
+        },
+      },
+    });
+    let delivered = 0;
+    const h = createHarness({
+      sandboxManager: manager,
+      deliverInvocationResult: async () => { delivered += 1; },
+      invokeSandboxedInvocation: async ({ decision }) => {
+        // Simulate flight cancellation arriving after commit point and before teardown returns.
+        h.seedFlight(testFlight({
+          state: "cancelled",
+          summary: "Cancelled by operator",
+          completedAt: 12_345,
+        }));
+        return {
+          ok: true,
+          output: "Committed before cancel",
+          receipt: {
+            leaseId: "sbx-late-cancel",
+            provider: decision.provider.id,
+            profile: decision.profile,
+            declared: decision.capabilities,
+            workspace: {
+              mode: "copy_in",
+              baseCommit: "aaa111",
+              branch: "scout/agent-1-sbx-sbx-late-cancel",
+              resultCommit: "ccc333",
+            },
+            outcome: "captured",
+            exposures: [],
+          },
+        };
+      },
+    });
+    h.seedFlight(testFlight());
+    await h.service.execute(testInvocation({
+      execution: {
+        sandbox: { profile: "linux-clean" },
+      },
+    }));
+    expect(delivered).toBe(0);
+    const finalFlight = h.persistedFlights.at(-1);
+    expect(finalFlight).toMatchObject({
+      state: "cancelled",
+      metadata: expect.objectContaining({
+        sandboxReceipt: expect.objectContaining({
+          leaseId: "sbx-late-cancel",
+          outcome: "captured",
+          workspace: expect.objectContaining({
+            branch: "scout/agent-1-sbx-sbx-late-cancel",
+            resultCommit: "ccc333",
+          }),
+        }),
+      }),
+    });
+  });
+
   test("queues when no runnable endpoint is available", async () => {
     const harness = createHarness({ endpoint: undefined, now: 11_000 });
 

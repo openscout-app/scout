@@ -610,6 +610,54 @@ describe("SandboxManager", () => {
     } finally {
       store.close();
     }
+
+    // Crash-after-delete: stale `destroying` lease with empty successful provider inventory
+    // cleans up any remaining auxiliary network and transitions to `released`.
+    const storeCrash = new SandboxLeaseStore(":memory:");
+    const commands: string[] = [];
+    const emptyOci = makeFakeOci({
+      running: true,
+      containers: [],
+      onCommand: (args) => commands.push(args.join(" ")),
+    });
+    try {
+      const declared = await emptyOci.describe({
+        leaseId: "p",
+        ownerNodeId: "node-1",
+        generation: 1,
+        profile: "linux-clean",
+        config: { provider: "oci", network: "none" },
+      });
+      const crashed = createDefaultSandboxLease({
+        leaseId: "lease-crash-after-delete",
+        provider: "oci",
+        profile: "linux-clean",
+        ownerNodeId: "node-1",
+        declared,
+        baseCommit: "abc",
+        branch: "scout/reviewer",
+        config: { provider: "oci", idleTtlMs: 1_000, maxLifetimeMs: 2_000 },
+        now: 1_000,
+      });
+      crashed.state = "destroying";
+      crashed.resourceId = "ctr-already-gone";
+      crashed.networkId = "net-leftover";
+      storeCrash.create(crashed);
+
+      const mgr = new SandboxManager({
+        ownerNodeId: "node-1",
+        store: storeCrash,
+        providers: [emptyOci],
+        now: () => 100_000,
+      });
+      const rep = await mgr.reclaim({ dryRun: false });
+      expect(rep.candidates.map((c) => `${c.action}:${c.leaseId}`)).toEqual(["destroy_clean:lease-crash-after-delete"]);
+      expect(rep.applied).toBe(1);
+      expect(storeCrash.get("lease-crash-after-delete")?.state).toBe("released");
+      expect(commands.some((cmd) => cmd.includes("network rm net-leftover"))).toBe(true);
+    } finally {
+      storeCrash.close();
+    }
   });
 
   test("session input and exact-session wake refuse sandbox-governed actors before any host side effects", async () => {

@@ -663,7 +663,27 @@ export class BrokerLocalInvocationService {
         signal: controller.signal,
         timeoutMs,
       });
-      if (this.currentFlightIsTerminal(invocation.id)) return;
+      if (this.currentFlightIsTerminal(invocation.id)) {
+        // Preserve the terminal state (e.g. cancelled), but durably link any
+        // already-published result branch and receipt so work committed before
+        // cancellation is never hidden from the requester.
+        if (result.receipt.outcome === "captured") {
+          const terminalFlight = this.options.runtime.flightForInvocation(invocation.id);
+          if (terminalFlight) {
+            await this.options.transitionInvocation(invocation.id, {
+              state: terminalFlight.state,
+              summary: terminalFlight.summary,
+              ...(terminalFlight.error !== undefined ? { error: terminalFlight.error } : {}),
+              ...(terminalFlight.completedAt !== undefined ? { completedAt: terminalFlight.completedAt } : {}),
+              metadata: {
+                ...(terminalFlight.metadata ?? {}),
+                sandboxReceipt: result.receipt,
+              },
+            });
+          }
+        }
+        return;
+      }
 
       if (!result.ok) {
         const failedFlight = await this.options.transitionInvocation(invocation.id, {

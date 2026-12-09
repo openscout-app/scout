@@ -377,6 +377,9 @@ export class SandboxManager {
 
     const leases = this.store ? this.store.list({ ownerNodeId: this.ownerNodeId }) : [];
     const activeLeasesBeforeEnum = this.store ? this.store.listActive(this.ownerNodeId) : [];
+    const destroyingLeasesBeforeEnum = this.store
+      ? this.store.list({ ownerNodeId: this.ownerNodeId, states: ["destroying"] })
+      : [];
     const leaseById = new Map<string, SandboxLease>(leases.map((lease) => [lease.leaseId, lease]));
     const liveResourceIds = new Set<string>();
     const enumeratedContexts = new Set<string>();
@@ -746,6 +749,74 @@ export class SandboxManager {
               state: "lost",
               bumpGeneration: true,
               error: "Backing sandbox resource disappeared before release.",
+            });
+            applied += 1;
+          } catch {
+            // Generation or revision changed concurrently; skip safely.
+          }
+        }
+      }
+
+      // Reconcile stale `destroying` leases whose backing resource is already gone
+      // (e.g. daemon crashed after provider deletion and before persisting `released`).
+      for (const lease of destroyingLeasesBeforeEnum) {
+        if (lease.provider === "host") continue;
+        if (!lease.resourceId) continue;
+        const ctxKey = `${lease.provider}:${lease.context ?? ""}`;
+        if (!enumeratedContexts.has(ctxKey)) continue;
+        const resKey = `${ctxKey}:${lease.resourceId}`;
+        if (liveResourceIds.has(resKey)) continue;
+        if (now < lease.lastHeartbeatAt + 60_000) continue;
+
+        candidates.push({
+          action: "destroy_clean",
+          provider: lease.provider,
+          leaseId: lease.leaseId,
+          resourceId: lease.resourceId,
+          reason: "stale destroying lease has no remaining backing resource; finalizing release",
+        });
+        if (!dryRun) {
+          const provider = this.providers.get(lease.provider);
+          if (provider && (lease.networkId || lease.sidecarResourceId)) {
+            const handle: SandboxHandle = {
+              leaseId: lease.leaseId,
+              provider: lease.provider,
+              resourceId: lease.resourceId,
+              ...(lease.context ? { context: lease.context } : {}),
+              ...(lease.networkId ? { networkId: lease.networkId } : {}),
+              ...(lease.sidecarResourceId ? { sidecarResourceId: lease.sidecarResourceId } : {}),
+              declared: lease.declared,
+            };
+            try {
+              await provider.destroy(handle, { keepVolumes: false });
+            } catch (error) {
+              const detail = error instanceof Error ? error.message : String(error);
+              candidates[candidates.length - 1] = {
+                action: "cleanup_failed",
+                provider: lease.provider,
+                leaseId: lease.leaseId,
+                resourceId: lease.resourceId,
+                reason: `stale destroying lease auxiliary cleanup failed: ${detail}`,
+              };
+              try {
+                this.store.transition(lease.leaseId, lease.generation, {
+                  expectedRevision: lease.revision,
+                  state: "failed",
+                  bumpGeneration: true,
+                  error: `Destroy finalization failed (retryable): ${detail}`,
+                });
+              } catch {
+                // Concurrent update; skip safely.
+              }
+              continue;
+            }
+          }
+          try {
+            this.store.transition(lease.leaseId, lease.generation, {
+              expectedRevision: lease.revision,
+              state: "released",
+              bumpGeneration: true,
+              error: null,
             });
             applied += 1;
           } catch {
