@@ -1724,8 +1724,88 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
     }
   });
 
-  test("unavailable endpoint during pending session interruption stays pending and reconcileRun joins in-flight startup", async () => {
-    // 1. Pending session interruption + unavailable endpoint must NOT mark workPlanSessionInterrupted=true.
+  test("unavailable endpoint on first or retried cancel stays pending and reconcileRun joins in-flight startup", async () => {
+    // 1a. Unavailable endpoint on the FIRST cancel must persist workPlanSessionInterrupted=false
+    //     and still interrupt once the endpoint becomes reachable on retry.
+    {
+      const db = createTestDb();
+      const runs = new WorkRunStore(db);
+      const flights = new Map<string, FlightRecord>();
+      const invocations = new Map<string, InvocationRequest>();
+      let endpointAvailable = false;
+      let interruptCalls = 0;
+
+      const canceller = createDaemonWorkFlightCanceller({
+        getFlight: (id) => flights.get(id),
+        getCurrentFlightForInvocation: (invId) =>
+          Array.from(flights.values()).find((f) => f.invocationId === invId),
+        getInvocation: (invId) => invocations.get(invId),
+        persistFlight: async (next, guard) => {
+          if (guard()) flights.set(next.id, next);
+        },
+        classifySessionInterrupt: () => (endpointAvailable ? "interrupt" : "unavailable"),
+        interruptFlightSession: async () => {
+          interruptCalls += 1;
+          return true;
+        },
+      });
+
+      const orchestrator = new BrokerWorkOrchestrator({
+        nodeId: "node-local",
+        operatorActorId: "operator",
+        runs,
+        defaultProjectPath: () => "/tmp/project",
+        getFlight: (id) => flights.get(id),
+        cancelFlight: canceller,
+        acceptDelivery: async (req) => {
+          const invocation: InvocationRequest = {
+            id: "inv-first-unavail-1",
+            requesterId: "operator",
+            requesterNodeId: "node-local",
+            targetAgentId: "agent-1",
+            action: "consult",
+            task: req.body,
+            metadata: req.invocationMetadata,
+            createdAt: 1000,
+          };
+          const flight: FlightRecord = {
+            id: "flt-first-unavail-1",
+            invocationId: invocation.id,
+            requesterId: "operator",
+            targetAgentId: "agent-1",
+            state: "running",
+            startedAt: 1000,
+          };
+          invocations.set(invocation.id, invocation);
+          flights.set(flight.id, flight);
+          return { accepted: true, invocation, flight } as ScoutDeliverResponse;
+        },
+      });
+
+      const started = await orchestrator.start({
+        brief: "Unavailable endpoint on first cancel",
+        mode: "panel",
+        workers: ["codex"],
+        synthesize: false,
+      });
+
+      // First cancel while endpoint is unavailable -> stays pending, 0 interrupts attempted.
+      const firstCancel = await orchestrator.cancel(started.runId, "Stop while unavailable");
+      expect(interruptCalls).toBe(0);
+      expect(firstCancel.cancelledFlightIds).toEqual([]);
+      expect(flights.get("flt-first-unavail-1")?.metadata?.workPlanSessionInterrupted).toBe(false);
+      expect(orchestrator.detail(started.runId)?.workers[0]?.state).toBe("running");
+
+      // Endpoint becomes available -> retry interrupts and confirms cleanup.
+      endpointAvailable = true;
+      const retryCancel = await orchestrator.cancel(started.runId, "Stop once available");
+      expect(interruptCalls).toBe(1);
+      expect(retryCancel.cancelledFlightIds).toEqual(["flt-first-unavail-1"]);
+      expect(flights.get("flt-first-unavail-1")?.metadata?.workPlanSessionInterrupted).toBe(true);
+      expect(orchestrator.detail(started.runId)?.workers[0]?.state).toBe("cancelled");
+    }
+
+    // 1b. Pending session interruption + unavailable endpoint on retry must NOT mark workPlanSessionInterrupted=true.
     {
       const db = createTestDb();
       const runs = new WorkRunStore(db);
@@ -1742,7 +1822,7 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
         persistFlight: async (next, guard) => {
           if (guard()) flights.set(next.id, next);
         },
-        hasInterruptibleSession: () => endpointAvailable,
+        classifySessionInterrupt: () => (endpointAvailable ? "interrupt" : "unavailable"),
         interruptFlightSession: async () => {
           interruptCalls += 1;
           return interruptCalls >= 2;

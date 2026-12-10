@@ -5086,12 +5086,16 @@ const workSweeps = routeAliasDatabase
   )
   : undefined;
 
-function hasInterruptibleFlightSession(invocation: InvocationRequest, flight: FlightRecord): boolean {
+function classifyFlightSessionInterrupt(
+  invocation: InvocationRequest,
+  flight: FlightRecord,
+): "not_needed" | "interrupt" | "unavailable" {
   const sessionId = flightSessionTrace(flight).at(-1)?.sessionId ?? invocation.execution?.targetSessionId;
-  if (!sessionId || flight.state === "queued" || flight.state === "waking") return false;
+  if (!sessionId || flight.state === "queued" || flight.state === "waking") return "not_needed";
   const endpoint = Object.values(runtime.snapshot().endpoints).find(item => item.agentId === invocation.targetAgentId
     && item.nodeId === nodeId && item.sessionId === sessionId);
-  return Boolean(endpoint && endpoint.transport === "tmux");
+  if (!endpoint) return "unavailable";
+  return endpoint.transport === "tmux" ? "interrupt" : "not_needed";
 }
 
 const cancelWorkPlanFlight = createDaemonWorkFlightCanceller({
@@ -5100,7 +5104,7 @@ const cancelWorkPlanFlight = createDaemonWorkFlightCanceller({
   getInvocation: (invocationId) => knownInvocations.get(invocationId) ?? journal.getInvocation(invocationId),
   persistFlight,
   interruptFlightSession,
-  hasInterruptibleSession: hasInterruptibleFlightSession,
+  classifySessionInterrupt: classifyFlightSessionInterrupt,
 });
 
 workOrchestrator = routeAliasDatabase

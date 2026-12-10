@@ -86,13 +86,24 @@ export interface BrokerWorkOrchestratorDeps {
   now?: () => number;
 }
 
+export type DaemonFlightSessionInterruptDisposition = "not_needed" | "interrupt" | "unavailable";
+
 export interface DaemonWorkFlightCancellerDeps {
   getFlight: (flightId: string) => FlightRecord | undefined;
   getCurrentFlightForInvocation: (invocationId: string) => FlightRecord | undefined;
   getInvocation: (invocationId: string) => InvocationRequest | undefined;
   persistFlight: (flight: FlightRecord, guard: () => boolean) => Promise<unknown>;
   interruptFlightSession: (invocation: InvocationRequest, flight: FlightRecord) => Promise<boolean>;
-  hasInterruptibleSession?: (invocation: InvocationRequest, flight: FlightRecord) => boolean;
+  /**
+   * Classifies whether a flight's underlying session needs interruption:
+   * - `"not_needed"`: queued/waking, no session ID, or confirmed non-interruptible transport
+   * - `"interrupt"`: live interruptible session is reachable now
+   * - `"unavailable"`: running flight has a session ID whose endpoint is currently unreachable (keep pending)
+   */
+  classifySessionInterrupt?: (
+    invocation: InvocationRequest,
+    flight: FlightRecord,
+  ) => DaemonFlightSessionInterruptDisposition;
   now?: () => number;
 }
 
@@ -103,8 +114,9 @@ function isTerminalFlightStateName(state: string): boolean {
 /**
  * Daemon-side flight canceller for `BrokerWorkOrchestrator`.
  * Tracks session interruption separately from journal cancellation
- * (`metadata.workPlanSessionInterrupted`) so a throwing or false session
- * interruption stays pending and is actually retried on the next `cancel()`.
+ * (`metadata.workPlanSessionInterrupted`) so an unavailable endpoint or a
+ * throwing/false session interruption stays pending from the first cancel
+ * and is retried on the next `cancel()`.
  */
 export function createDaemonWorkFlightCanceller(
   deps: DaemonWorkFlightCancellerDeps,
@@ -117,10 +129,13 @@ export function createDaemonWorkFlightCanceller(
     if (flight.state === "completed" || flight.state === "failed") return false;
 
     const invocation = deps.getInvocation(flight.invocationId);
+    const classify = (inv: InvocationRequest | undefined, flt: FlightRecord): DaemonFlightSessionInterruptDisposition => {
+      if (!inv) return "unavailable";
+      return deps.classifySessionInterrupt ? deps.classifySessionInterrupt(inv, flt) : "interrupt";
+    };
 
     // Retry path: journal already marked cancelled, but session interruption never confirmed.
-    // Never flip `workPlanSessionInterrupted` to true when the endpoint is merely unavailable;
-    // keep cleanup pending until interruption succeeds.
+    // Keep cleanup pending while the endpoint is unavailable or interruption fails.
     if (flight.state === "cancelled") {
       if (flight.metadata?.workPlanSessionInterrupted === true) {
         return false;
@@ -128,12 +143,15 @@ export function createDaemonWorkFlightCanceller(
       if (!invocation) {
         return false;
       }
-      if (deps.hasInterruptibleSession && !deps.hasInterruptibleSession(invocation, flight)) {
+      const disposition = classify(invocation, flight);
+      if (disposition === "unavailable") {
         return false;
       }
-      const interrupted = await deps.interruptFlightSession(invocation, flight);
-      if (!interrupted) {
-        return false;
+      if (disposition === "interrupt") {
+        const interrupted = await deps.interruptFlightSession(invocation, flight);
+        if (!interrupted) {
+          return false;
+        }
       }
       const stillCancelled = () => {
         const cur = deps.getCurrentFlightForInvocation(flight.invocationId);
@@ -149,9 +167,9 @@ export function createDaemonWorkFlightCanceller(
       return true;
     }
 
-    const needsInterrupt = Boolean(
-      invocation && (!deps.hasInterruptibleSession || deps.hasInterruptibleSession(invocation, flight)),
-    );
+    const disposition = invocation
+      ? classify(invocation, flight)
+      : (flight.state === "queued" || flight.state === "waking" ? "not_needed" : "unavailable");
     const stillThisFlight = () => {
       const current = deps.getCurrentFlightForInvocation(flight.invocationId);
       return Boolean(current?.id === flight.id && !isTerminalFlightStateName(current.state));
@@ -165,7 +183,7 @@ export function createDaemonWorkFlightCanceller(
       summary: reason,
       metadata: {
         ...flight.metadata,
-        workPlanSessionInterrupted: !needsInterrupt,
+        workPlanSessionInterrupted: disposition === "not_needed",
       },
     }, stillThisFlight);
 
@@ -173,8 +191,11 @@ export function createDaemonWorkFlightCanceller(
     if (current?.id !== flight.id || current.state !== "cancelled") {
       return false;
     }
-    if (!needsInterrupt || !invocation) {
+    if (disposition === "not_needed") {
       return true;
+    }
+    if (disposition === "unavailable" || !invocation) {
+      return false;
     }
 
     const interrupted = await deps.interruptFlightSession(invocation, flight);
