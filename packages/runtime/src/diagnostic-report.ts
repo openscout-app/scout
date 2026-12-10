@@ -6,6 +6,14 @@ import { createRequire } from "node:module";
 import { constants } from "node:fs";
 import { loadOpenScoutRuntimeBuildIdentity } from "./build-info.js";
 import { detectCodingAgentHost } from "./coding-agent-host.js";
+import {
+  fileDistKeyStore,
+  keychainDistKeyStore,
+  resolveDistKey,
+  secretServiceDistKeyStore,
+  storeCommandRunner,
+  type DistKeyStore,
+} from "./dist-access.js";
 import { loadOrCreateNodeIdentity, nodeKeyId, signNodePayload, type NodeIdentity } from "./node-identity.js";
 import { resolveOpenScoutSupportPaths } from "./support-paths.js";
 
@@ -58,6 +66,8 @@ export type DiagnosticOptions = {
   supportDirectory?: string; controlHome?: string; endpoint?: string;
   /** Explicit Ed25519 host identity for request signing (pass null to disable signing). */
   nodeIdentity?: NodeIdentity | null;
+  /** Explicit Scout auth bearer token from `scout auth login` (pass null to disable). */
+  authToken?: string | null;
   fetch?: typeof fetch;
 };
 
@@ -179,7 +189,7 @@ export function redactDiagnosticText(text: string): string {
   return text
     .replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/g, "[REDACTED PRIVATE KEY]")
     .replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "[REDACTED AUTH]")
-    .replace(/\b(?:sk-(?:proj-)?|gh[pousr]_|github_pat_|xox[baprs]-|osn_session_)[A-Za-z0-9_-]+/g, "[REDACTED TOKEN]")
+    .replace(/\b(?:sk-(?:proj-)?|gh[pousr]_|github_pat_|xox[baprs]-|osn_session_|osdist_|osmcp_|osbr_|hm_|hi_)[A-Za-z0-9_-]+/g, "[REDACTED TOKEN]")
     // Start only at a whole credential key, not every suffix of a long word.
     .replace(/(["']?)(?<![\w.-])(?=[\w.-]*(?:token|secret|password|credential|api[_-]?key|authorization|cookie))([\w.-]+)\1(\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;}]+)/gi, "$1$2$1$3[REDACTED]")
     .replace(/https?:\/\/[^\s<>"']+/g, (raw) => {
@@ -355,12 +365,43 @@ export async function submitDiagnosticReport(options: DiagnosticOptions = {}): P
   return submitPreparedDiagnosticReport(report, options);
 }
 
+function isTrustedFeedbackAuthEndpoint(endpoint: URL): boolean {
+  const host = endpoint.hostname.toLowerCase();
+  if (endpoint.protocol === "https:" && host === "api.openscout.app") return true;
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+}
+
+async function resolveFeedbackAuthToken(
+  options: Pick<DiagnosticOptions, "supportDirectory" | "authToken">,
+): Promise<string | null> {
+  if (options.authToken === null) return null;
+  if (typeof options.authToken === "string") return options.authToken.trim() || null;
+  try {
+    const stores: DistKeyStore[] = [];
+    if (options.supportDirectory) {
+      stores.push(fileDistKeyStore(options.supportDirectory));
+    } else {
+      const runner = storeCommandRunner({ timeoutMs: 3_000 });
+      if (process.platform === "darwin") {
+        stores.push(keychainDistKeyStore(runner));
+      } else if (process.env.DBUS_SESSION_BUS_ADDRESS && (await runner("secret-tool", ["--version"])).status !== null) {
+        stores.push(secretServiceDistKeyStore(runner));
+      }
+      stores.push(fileDistKeyStore(resolveOpenScoutSupportPaths().supportDirectory));
+    }
+    const resolved = await resolveDistKey(process.env, stores);
+    return resolved?.key ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /** Send an already collected, redacted report without collecting more data.
  * A UI can minimize and preview a collector result, obtain consent, then send
  * those exact bytes. Never pass an untrusted request body as the report. */
 export async function submitPreparedDiagnosticReport(
   report: DiagnosticReport,
-  options: Pick<DiagnosticOptions, "supportDirectory" | "localOnly" | "endpoint" | "fetch" | "nodeIdentity"> = {},
+  options: Pick<DiagnosticOptions, "supportDirectory" | "localOnly" | "endpoint" | "fetch" | "nodeIdentity" | "authToken"> = {},
 ): Promise<DiagnosticReceipt> {
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(report.id)) throw new Error("Invalid diagnostic report ID");
   const screenshotCount = report.screenshots?.length ?? 0;
@@ -408,6 +449,12 @@ export async function submitPreparedDiagnosticReport(
       } catch {
         // Signing is best-effort for text-only reports; screenshot reports
         // will be rejected cleanly by the server if unsigned.
+      }
+    }
+    if (isTrustedFeedbackAuthEndpoint(endpoint)) {
+      const authToken = await resolveFeedbackAuthToken(options);
+      if (authToken) {
+        headers.authorization = `Bearer ${authToken}`;
       }
     }
     const response = await (options.fetch ?? fetch)(endpoint, {

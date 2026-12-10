@@ -244,3 +244,38 @@ test("rejects >4 screenshots, non-image files, and oversized screenshots fail-cl
   await expect(collectDiagnosticReport({ ...opts, diagnostics: false, images: [huge] }))
     .rejects.toThrow(/exceeds/);
 });
+
+test("attaches saved Scout auth token only to trusted OpenScout/loopback feedback endpoints and redacts osdist tokens", async () => {
+  const opts = await fixture();
+  expect(redactDiagnosticText("token osdist_secret1234567890")).toBe("token [REDACTED TOKEN]");
+
+  let trustedAuth: string | null = null;
+  await submitDiagnosticReport({
+    ...opts,
+    diagnostics: false,
+    message: "signed in report",
+    authToken: "osdist_test_token_123",
+    endpoint: "https://api.openscout.app/api/feedback",
+    fetch: (async (_url, init) => {
+      trustedAuth = new Headers(init?.headers).get("authorization");
+      const parsed = JSON.parse(String(init?.body ?? "{}"));
+      return Response.json({ success: true, id: parsed.id });
+    }) as typeof fetch,
+  });
+  expect(trustedAuth).toBe("Bearer osdist_test_token_123");
+
+  let untrustedAuth: string | null = "unexpected";
+  await submitDiagnosticReport({
+    ...opts,
+    diagnostics: false,
+    message: "custom endpoint must not receive Scout auth token",
+    authToken: "osdist_test_token_123",
+    endpoint: "https://feedback.third-party.example/api/feedback",
+    fetch: (async (_url, init) => {
+      untrustedAuth = new Headers(init?.headers).get("authorization");
+      const parsed = JSON.parse(String(init?.body ?? "{}"));
+      return Response.json({ success: true, id: parsed.id });
+    }) as typeof fetch,
+  });
+  expect(untrustedAuth).toBeNull();
+});
