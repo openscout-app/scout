@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS work_steps (
   lease_generation INTEGER NOT NULL DEFAULT 0 CHECK (lease_generation >= 0),
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
-  UNIQUE (work_id, step_id, round, input_digest)
+  UNIQUE (run_id, work_id, step_id, round, input_digest)
 );
 CREATE INDEX IF NOT EXISTS idx_work_steps_run_state
   ON work_steps (run_id, state);
@@ -118,6 +118,8 @@ export interface CompleteWorkStepInput {
   branchRef?: string | null;
   flightId?: string | null;
   result?: Record<string, unknown> | null;
+  /** Optional fencing attempt number returned by `claimRunning`. */
+  expectedAttempt?: number;
   evidence?: Array<Omit<RecordWorkEvidenceInput, "runId" | "producedByStepId">>;
 }
 
@@ -358,10 +360,10 @@ export class WorkStepRunner {
     return row ? toWorkStep(row) : null;
   }
 
-  findStepByDigest(workId: string, stepId: string, round: number, inputDigest: string): WorkStepRecord | null {
+  findStepByDigest(runId: string, workId: string, stepId: string, round: number, inputDigest: string): WorkStepRecord | null {
     const row = this.database.query<WorkStepRow>(
-      "SELECT * FROM work_steps WHERE work_id = ?1 AND step_id = ?2 AND round = ?3 AND input_digest = ?4",
-    ).get(workId, stepId, round, inputDigest);
+      "SELECT * FROM work_steps WHERE run_id = ?1 AND work_id = ?2 AND step_id = ?3 AND round = ?4 AND input_digest = ?5",
+    ).get(runId, workId, stepId, round, inputDigest);
     return row ? toWorkStep(row) : null;
   }
 
@@ -423,7 +425,7 @@ export class WorkStepRunner {
       const run = this.runs.getRun(input.runId);
       if (!run) throw new Error(`Work run not found: ${input.runId}`);
 
-      const existing = this.findStepByDigest(input.workId, input.stepId, round, inputDigest);
+      const existing = this.findStepByDigest(input.runId, input.workId, input.stepId, round, inputDigest);
       if (existing) {
         if (existing.state === "completed") {
           return { step: existing, memoized: true };
@@ -465,7 +467,7 @@ export class WorkStepRunner {
       const stepRowId = input.id?.trim() || `step-${randomUUID()}`;
       const actionId = `act-${stepRowId}`;
       const authorityCellId = input.authorityCellId?.trim() || "local";
-      const idempotencyKey = `${input.workId}:${input.stepId}:r${round}:${inputDigest}`;
+      const idempotencyKey = `${input.runId}:${input.workId}:${input.stepId}:r${round}:${inputDigest}`;
 
       this.database.query(`
         INSERT INTO durable_actions (
@@ -514,44 +516,69 @@ export class WorkStepRunner {
     })();
   }
 
-  markRunning(
+  /**
+   * Atomically claims a step transition from `intent -> running`.
+   * Only one concurrent worker wins (`claimed: true`); any concurrent loser
+   * sees `claimed: false` and must not execute the side effect a second time.
+   */
+  claimRunning(
     stepRowId: string,
     update: { flightId?: string | null; branchRef?: string | null; leaseGeneration?: number } = {},
-  ): WorkStepRecord {
+  ): { claimed: boolean; step: WorkStepRecord } {
     return this.database.transaction(() => {
       const existing = this.getStep(stepRowId);
       if (!existing) throw new Error(`Work step not found: ${stepRowId}`);
+      if (existing.state !== "intent") {
+        return { claimed: false, step: existing };
+      }
       const now = this.now();
-      this.database.query(`
+      const result = this.database.query(`
         UPDATE work_steps
         SET state = 'running',
             flight_id = COALESCE(?1, flight_id),
             branch_ref = COALESCE(?2, branch_ref),
             lease_generation = COALESCE(?3, lease_generation),
             updated_at = ?4
-        WHERE id = ?5
+        WHERE id = ?5 AND state = 'intent'
       `).run(
         update.flightId?.trim() || null,
         update.branchRef?.trim() || null,
         update.leaseGeneration ?? null,
         now,
         stepRowId,
-      );
+      ) as { changes?: number } | undefined;
+      if ((result?.changes ?? 0) !== 1) {
+        return { claimed: false, step: this.getStep(stepRowId)! };
+      }
       if (existing.actionId) {
         this.database.query(
           "UPDATE durable_actions SET state = 'running', lease_generation = COALESCE(?1, lease_generation), updated_at = ?2 WHERE id = ?3",
         ).run(update.leaseGeneration ?? null, now, existing.actionId);
       }
-      return this.getStep(stepRowId)!;
+      return { claimed: true, step: this.getStep(stepRowId)! };
     })();
+  }
+
+  markRunning(
+    stepRowId: string,
+    update: { flightId?: string | null; branchRef?: string | null; leaseGeneration?: number } = {},
+  ): WorkStepRecord {
+    const result = this.claimRunning(stepRowId, update);
+    if (!result.claimed) {
+      throw new Error(`Work step ${stepRowId} is already ${result.step.state} and cannot be claimed for running.`);
+    }
+    return result.step;
   }
 
   markCompleted(stepRowId: string, input: CompleteWorkStepInput = {}): { step: WorkStepRecord; evidence: WorkEvidenceRecord[] } {
     return this.database.transaction(() => {
       const existing = this.getStep(stepRowId);
       if (!existing) throw new Error(`Work step not found: ${stepRowId}`);
+      if (input.expectedAttempt !== undefined && existing.attempts !== input.expectedAttempt) {
+        throw new Error(`Work step ${stepRowId} attempt ${input.expectedAttempt} was superseded by attempt ${existing.attempts}.`);
+      }
       const now = this.now();
-      this.database.query(`
+      const updateResult = this.database.query(`
         UPDATE work_steps
         SET state = 'completed',
             head_sha = COALESCE(?1, head_sha),
@@ -560,7 +587,7 @@ export class WorkStepRunner {
             result_json = COALESCE(?4, result_json),
             error = NULL,
             updated_at = ?5
-        WHERE id = ?6
+        WHERE id = ?6 AND state IN ('running', 'intent') AND (?7 IS NULL OR attempts = ?7)
       `).run(
         input.headSha?.trim() || null,
         input.branchRef?.trim() || null,
@@ -568,7 +595,11 @@ export class WorkStepRunner {
         input.result ? JSON.stringify(input.result) : null,
         now,
         stepRowId,
-      );
+        input.expectedAttempt ?? null,
+      ) as { changes?: number } | undefined;
+      if ((updateResult?.changes ?? 0) !== 1) {
+        throw new Error(`Work step ${stepRowId} is not active and cannot be marked completed.`);
+      }
       if (existing.actionId) {
         this.database.query(
           "UPDATE durable_actions SET state = 'completed', updated_at = ?1 WHERE id = ?2",
@@ -593,15 +624,25 @@ export class WorkStepRunner {
     })();
   }
 
-  markFailed(stepRowId: string, error: string): { step: WorkStepRecord; runPaused: boolean } {
+  markFailed(
+    stepRowId: string,
+    error: string,
+    options: { expectedAttempt?: number } = {},
+  ): { step: WorkStepRecord; runPaused: boolean } {
     return this.database.transaction(() => {
       const existing = this.getStep(stepRowId);
       if (!existing) throw new Error(`Work step not found: ${stepRowId}`);
+      if (options.expectedAttempt !== undefined && existing.attempts !== options.expectedAttempt) {
+        return { step: existing, runPaused: false };
+      }
       const now = this.now();
       const message = error.trim().slice(0, 1_000) || "Step failed.";
-      this.database.query(
-        "UPDATE work_steps SET state = 'failed', error = ?1, updated_at = ?2 WHERE id = ?3",
-      ).run(message, now, stepRowId);
+      const updateResult = this.database.query(
+        "UPDATE work_steps SET state = 'failed', error = ?1, updated_at = ?2 WHERE id = ?3 AND state IN ('running', 'intent') AND (?4 IS NULL OR attempts = ?4)",
+      ).run(message, now, stepRowId, options.expectedAttempt ?? null) as { changes?: number } | undefined;
+      if ((updateResult?.changes ?? 0) !== 1) {
+        return { step: this.getStep(stepRowId)!, runPaused: false };
+      }
       if (existing.actionId) {
         this.database.query(
           "UPDATE durable_actions SET state = 'failed', updated_at = ?1 WHERE id = ?2",
@@ -716,6 +757,20 @@ export class WorkStepRunner {
         };
       }
 
+      // Terminal decision guard: once approved, neither a duplicate approval nor a late revision may reverse it.
+      const priorApproval = this.runs.listEvidence({
+        runId: input.runId,
+        workId: input.workId,
+        round: input.round,
+        kind: "approval",
+      })[0];
+      if (priorApproval) {
+        return {
+          status: "stale",
+          reason: `Work ${input.workId} round ${input.round} was already approved (${priorApproval.id}).`,
+        };
+      }
+
       if (input.verdict === "request_revision") {
         const nextRound = input.round + 1;
         const critique = this.runs.recordEvidence({
@@ -744,20 +799,6 @@ export class WorkStepRunner {
           nextRound,
           supersededCount,
           critique,
-        };
-      }
-
-      // Prevent duplicate approval for the same round if already approved.
-      const priorApproval = this.runs.listEvidence({
-        runId: input.runId,
-        workId: input.workId,
-        round: input.round,
-        kind: "approval",
-      })[0];
-      if (priorApproval) {
-        return {
-          status: "stale",
-          reason: `Work ${input.workId} round ${input.round} was already approved (${priorApproval.id}).`,
         };
       }
 

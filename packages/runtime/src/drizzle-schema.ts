@@ -1492,7 +1492,7 @@ export const workStepsTable = sqliteTable("work_steps", {
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
 }, (table) => [
-  unique().on(table.workId, table.stepId, table.round, table.inputDigest),
+  unique().on(table.runId, table.workId, table.stepId, table.round, table.inputDigest),
   check("work_steps_kind_check", sql`${table.kind} IN ('agent_turn', 'capture', 'check', 'integrate', 'operator_gate')`),
   check("work_steps_round_check", sql`${table.round} >= 1`),
   check("work_steps_replay_policy_check", sql`${table.replayPolicy} IN ('safe', 'reconcile_only')`),

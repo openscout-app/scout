@@ -32,6 +32,6 @@ CREATE TABLE IF NOT EXISTS `work_steps` (
 	CONSTRAINT "work_steps_lease_generation_check" CHECK("work_steps"."lease_generation" >= 0)
 );
 --> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS `work_steps_work_id_step_id_round_input_digest_unique` ON `work_steps` (`work_id`,`step_id`,`round`,`input_digest`);--> statement-breakpoint
+CREATE UNIQUE INDEX IF NOT EXISTS `work_steps_run_id_work_id_step_id_round_input_digest_unique` ON `work_steps` (`run_id`,`work_id`,`step_id`,`round`,`input_digest`);--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS `idx_work_steps_run_state` ON `work_steps` (`run_id`,`state`);--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS `idx_work_steps_work_round_step` ON `work_steps` (`work_id`,`round`,`step_id`);

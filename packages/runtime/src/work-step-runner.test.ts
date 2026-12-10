@@ -263,4 +263,69 @@ test("CAS round approvals reject stale round-1 approvals after revision and publ
     decidedBy: "operator",
   });
   expect(dup.status).toBe("stale");
+
+  // Requesting revision on an already-approved round MUST fail closed as stale (never reversing approval)
+  const lateRevision = runner.decideRoundApproval({
+    runId: run.id,
+    workId: "work-page-1",
+    round: 2,
+    proofKind: "screenshot.after",
+    expectedProofSha256: r2ShotDigest,
+    verdict: "request_revision",
+    decidedBy: "operator",
+    note: "Late click after approval",
+  });
+  expect(lateRevision.status).toBe("stale");
+  // Round-2 screenshot and approval remain unsuperseded
+  expect(runner.runs.listEvidence({ runId: run.id, workId: "work-page-1", round: 2, kind: "approval" })).toHaveLength(1);
+  expect(runner.runs.listEvidence({ runId: run.id, workId: "work-page-1", round: 2, kind: "screenshot.after" })).toHaveLength(1);
+});
+
+test("isolates step memoization per run_id and allows only one concurrent worker to claim intent -> running", () => {
+  const { runner } = createFixture();
+  const run1 = runner.runs.createRun({
+    id: "run-a",
+    lifecycleId: "scout.design-sweep",
+    lifecycleVersion: 1,
+    lifecycleHash: "hash-a",
+    rootWorkId: "work-root-a",
+  });
+  const run2 = runner.runs.createRun({
+    id: "run-b",
+    lifecycleId: "scout.design-sweep",
+    lifecycleVersion: 1,
+    lifecycleHash: "hash-a",
+    rootWorkId: "work-root-b",
+  });
+  const digest = computeWorkStepInputDigest({ page: "/chats", brief: "v1" });
+
+  // Run 1 completes author step for work-page-1
+  const r1Intent = runner.recordIntent({
+    runId: run1.id,
+    workId: "work-page-1",
+    station: "authoring",
+    stepId: "author",
+    kind: "agent_turn",
+    round: 1,
+    inputDigest: digest,
+  });
+  const claim1 = runner.claimRunning(r1Intent.step.id);
+  const claim2 = runner.claimRunning(r1Intent.step.id);
+  expect(claim1.claimed).toBe(true);
+  expect(claim2.claimed).toBe(false);
+  runner.markCompleted(r1Intent.step.id, { headSha: "sha-run1", expectedAttempt: claim1.step.attempts });
+
+  // Run 2 with the SAME workId and inputDigest MUST NOT reuse run 1's memoized step!
+  const r2Intent = runner.recordIntent({
+    runId: run2.id,
+    workId: "work-page-1",
+    station: "authoring",
+    stepId: "author",
+    kind: "agent_turn",
+    round: 1,
+    inputDigest: digest,
+  });
+  expect(r2Intent.memoized).toBe(false);
+  expect(r2Intent.step.runId).toBe(run2.id);
+  expect(r2Intent.step.id).not.toBe(r1Intent.step.id);
 });
