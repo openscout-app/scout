@@ -54,3 +54,36 @@ test("feedback reads its note from stdin", async () => {
     expect(report.context.userDescription).toBe("piped note");
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test("feedback attaches multiple screenshots via repeatable --image / --screenshot flags", async () => {
+  const root = await mkdtemp(join(tmpdir(), "scout-feedback-images-"));
+  try {
+    const shotA = join(root, "before.png");
+    const shotB = join(root, "after.jpg");
+    await Bun.write(shotA, new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]));
+    await Bun.write(shotB, new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]));
+    const child = Bun.spawn([
+      process.execPath,
+      resolve(import.meta.dir, "../main.ts"),
+      "feedback",
+      "Header alignment off",
+      "--image", shotA,
+      "--screenshot", shotB,
+      "--local-only",
+      "--json",
+    ], {
+      env: { ...process.env, OPENSCOUT_SUPPORT_DIRECTORY: join(root, "support"), OPENSCOUT_CONTROL_HOME: join(root, "control"), OPENSCOUT_BROKER_URL: "http://127.0.0.1:1" },
+      stdout: "pipe", stderr: "pipe",
+    });
+    const [stdout, , code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect(code).toBe(0);
+    const receipt = JSON.parse(stdout);
+    expect(receipt.screenshotCount).toBe(2);
+    const report = JSON.parse(await readFile(receipt.localPath, "utf8"));
+    expect(report.screenshots).toHaveLength(2);
+    expect(report.screenshots[0].filename).toBe("before.png");
+    expect(report.screenshots[0].mimeType).toBe("image/png");
+    expect(report.screenshots[1].filename).toBe("after.jpg");
+    expect(report.screenshots[1].mimeType).toBe("image/jpeg");
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

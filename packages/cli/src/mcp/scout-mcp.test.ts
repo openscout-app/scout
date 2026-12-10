@@ -772,6 +772,36 @@ describe("createScoutMcpServer", () => {
     expect(received?.reporter?.agentId).toBeUndefined();
   });
 
+  test("feedback_send resolves image and images paths relative to currentDirectory", async () => {
+    let received: Record<string, any> | undefined;
+    const { client } = await connectTestServer({
+      resolveSenderId: async () => "hudson.main",
+      submitFeedback: async (feedback) => {
+        received = feedback as Record<string, any>;
+        return { id: "report-3", status: "uploaded", localPath: "/tmp/report-3.json", screenshotCount: 2 };
+      },
+    });
+
+    const result = await client.callTool({
+      name: "feedback_send",
+      arguments: {
+        note: "channel picker misaligned",
+        image: "shots/before.png",
+        images: ["/abs/after.png"],
+        currentDirectory: "/worktree/app",
+      },
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toEqual({
+      id: "report-3",
+      status: "uploaded",
+      localPath: "/tmp/report-3.json",
+      screenshotCount: 2,
+    });
+    expect(received?.images).toEqual(["/worktree/app/shots/before.png", "/abs/after.png"]);
+  });
+
   // The output schema must accept every code the ask handler can return, or
   // MCP turns the refusal into an output-validation error.
   for (const code of ASK_ERROR_CODES) {

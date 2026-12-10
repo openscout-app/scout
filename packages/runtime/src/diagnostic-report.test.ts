@@ -3,7 +3,9 @@ import { mkdtemp, mkdir, writeFile, readFile, stat, rm } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
-import { collectDiagnosticReport, submitDiagnosticReport, submitPreparedDiagnosticReport, diagnosticLogLines, redactDiagnosticText, reporterHarness } from "./diagnostic-report";
+import { collectDiagnosticReport, submitDiagnosticReport, submitPreparedDiagnosticReport, diagnosticLogLines, redactDiagnosticText, reporterHarness, detectFeedbackImageMime, FEEDBACK_SIGNATURE_DOMAIN, MAX_REPORT_SCREENSHOTS, MAX_REPORT_SCREENSHOT_BYTES } from "./diagnostic-report";
+import { createHash } from "node:crypto";
+import { verifyNodeSignature, nodeKeyId } from "./node-identity";
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))); });
 async function fixture() {
@@ -149,4 +151,96 @@ test("reporterHarness names the harness under a Scout-managed agent", () => {
   expect(reporterHarness({ OPENSCOUT_AGENT: "session-opencode", OPENSCOUT_MANAGED_AGENT: "1", OPENCODE: "1" })).toBe("opencode");
   expect(reporterHarness({ OPENSCOUT_AGENT: "hudson.main" })).toBe("scout");
   expect(reporterHarness({})).toBeUndefined();
+});
+
+const TINY_PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+const TINY_JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+const TINY_WEBP = Buffer.from([0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50]);
+
+test("detectFeedbackImageMime checks magic bytes for PNG, JPEG, and WebP only", () => {
+  expect(detectFeedbackImageMime(TINY_PNG)).toBe("image/png");
+  expect(detectFeedbackImageMime(TINY_JPEG)).toBe("image/jpeg");
+  expect(detectFeedbackImageMime(TINY_WEBP)).toBe("image/webp");
+  expect(detectFeedbackImageMime(Buffer.from("<svg></svg>"))).toBeNull();
+  expect(detectFeedbackImageMime(Buffer.from("plain text"))).toBeNull();
+});
+
+test("attaches up to 4 validated screenshots, signs upload with Ed25519 host identity, and preserves server 429 detail", async () => {
+  const opts = await fixture();
+  const shotA = join(opts.supportDirectory, "before shot.png");
+  const shotB = join(opts.supportDirectory, "after.jpg");
+  await writeFile(shotA, TINY_PNG);
+  await writeFile(shotB, TINY_JPEG);
+
+  let capturedHeaders: Record<string, string> = {};
+  let capturedBody = "";
+  const receipt = await submitDiagnosticReport({
+    ...opts,
+    diagnostics: false,
+    message: "Two screenshots attached",
+    images: [shotA, shotB],
+    fetch: (async (_url, init) => {
+      capturedHeaders = Object.fromEntries(new Headers(init?.headers).entries());
+      capturedBody = String(init?.body ?? "");
+      const parsed = JSON.parse(capturedBody);
+      return Response.json({ success: true, id: parsed.id });
+    }) as typeof fetch,
+  });
+
+  expect(receipt.status).toBe("uploaded");
+  expect(receipt.screenshotCount).toBe(2);
+  const parsed = JSON.parse(capturedBody);
+  expect(parsed.screenshots).toHaveLength(2);
+  expect(parsed.screenshots[0]).toMatchObject({
+    filename: "before-shot.png",
+    mimeType: "image/png",
+    sizeBytes: TINY_PNG.byteLength,
+    dataBase64: TINY_PNG.toString("base64"),
+  });
+  expect(parsed.screenshots[1]).toMatchObject({
+    filename: "after.jpg",
+    mimeType: "image/jpeg",
+    sizeBytes: TINY_JPEG.byteLength,
+  });
+
+  const publicKey = capturedHeaders["x-scout-node-public-key"]!;
+  const keyId = capturedHeaders["x-scout-node-key"]!;
+  const timestamp = capturedHeaders["x-scout-timestamp"]!;
+  const signature = capturedHeaders["x-scout-signature"]!;
+  expect(keyId).toBe(nodeKeyId(publicKey));
+  const bodyHash = createHash("sha256").update(capturedBody, "utf8").digest("hex");
+  expect(verifyNodeSignature(publicKey, `${FEEDBACK_SIGNATURE_DOMAIN}\n${timestamp}\n${bodyHash}`, signature)).toBe(true);
+
+  const limited = await submitDiagnosticReport({
+    ...opts,
+    diagnostics: false,
+    message: "over daily cap",
+    fetch: (async () => Response.json(
+      { success: false, error: "Daily feedback limit reached (10 reports / 24h)." },
+      { status: 429 },
+    )) as typeof fetch,
+  });
+  expect(limited.status).toBe("saved");
+  expect(limited.error).toContain("429");
+  expect(limited.error).toContain("Daily feedback limit reached");
+});
+
+test("rejects >4 screenshots, non-image files, and oversized screenshots fail-closed", async () => {
+  const opts = await fixture();
+  const valid = join(opts.supportDirectory, "ok.png");
+  const bogus = join(opts.supportDirectory, "fake.png");
+  const huge = join(opts.supportDirectory, "huge.png");
+  await writeFile(valid, TINY_PNG);
+  await writeFile(bogus, "not actually a png");
+  const bigBuf = Buffer.alloc(MAX_REPORT_SCREENSHOT_BYTES + 16);
+  TINY_PNG.copy(bigBuf);
+  await writeFile(huge, bigBuf);
+
+  await expect(collectDiagnosticReport({
+    ...opts, diagnostics: false, images: Array.from({ length: MAX_REPORT_SCREENSHOTS + 1 }, () => valid),
+  })).rejects.toThrow(/At most 4 screenshots/);
+  await expect(collectDiagnosticReport({ ...opts, diagnostics: false, images: [bogus] }))
+    .rejects.toThrow(/Unsupported screenshot format/);
+  await expect(collectDiagnosticReport({ ...opts, diagnostics: false, images: [huge] }))
+    .rejects.toThrow(/exceeds/);
 });

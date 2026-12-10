@@ -4914,9 +4914,11 @@ export function createScoutMcpServer(options: {
     {
       title: "Send Scout Feedback",
       description:
-        "File feedback about Scout itself with the OpenScout team: a bug, a rough edge, a missing capability. The note is redacted, saved locally, then uploaded; the report names the sender (agent, harness, project, host). Set diagnostics only when the note is about Scout misbehaving on this machine — it attaches bounded, redacted service logs. This is not a message to another agent; use ask for that.",
+        "File feedback about Scout itself with the OpenScout team: a bug, a rough edge, a missing capability. The note is redacted, saved locally, signed with this host's identity key, then uploaded; the report names the sender (agent, harness, project, host). Optionally attach up to 4 PNG, JPEG, or WebP screenshots via `image` or `images` (max 1.5 MB each). Set diagnostics only when the note is about Scout misbehaving on this machine — it attaches bounded, redacted service logs. This is not a message to another agent; use ask for that.",
       inputSchema: z.object({
         note: z.string().trim().min(1).max(8000),
+        image: z.string().trim().min(1).optional().describe("Local PNG, JPEG, or WebP screenshot path to attach."),
+        images: z.array(z.string().trim().min(1)).max(4).optional().describe("Up to 4 local PNG, JPEG, or WebP screenshot paths to attach."),
         diagnostics: z.boolean().optional(),
         localOnly: z.boolean().optional(),
         currentDirectory: z.string().optional(),
@@ -4926,6 +4928,7 @@ export function createScoutMcpServer(options: {
         id: z.string(),
         status: z.enum(["uploaded", "saved"]),
         localPath: z.string(),
+        screenshotCount: z.number().int().min(0).optional(),
         error: z.string().optional(),
       }),
       annotations: {
@@ -4935,11 +4938,15 @@ export function createScoutMcpServer(options: {
         openWorldHint: true,
       },
     },
-    async ({ note, diagnostics, localOnly, currentDirectory, senderId }) => {
+    async ({ note, image, images, diagnostics, localOnly, currentDirectory, senderId }) => {
       const resolvedCurrentDirectory = resolveToolCurrentDirectory(
         currentDirectory,
         options.defaultCurrentDirectory,
       );
+      const imagePaths = [
+        ...(image ? [image] : []),
+        ...(images ?? []),
+      ].map((entry) => resolve(resolvedCurrentDirectory, entry));
       // Naming the sender is best effort: feedback must still file when the
       // broker is down, which is often exactly what the note is about.
       const agentId = await resolveMcpSenderId(deps, senderId, resolvedCurrentDirectory, env)
@@ -4951,6 +4958,7 @@ export function createScoutMcpServer(options: {
       }
       const receipt = await deps.submitFeedback({
         message: note,
+        ...(imagePaths.length > 0 ? { images: imagePaths } : {}),
         diagnostics: diagnostics ?? false,
         localOnly: localOnly ?? false,
         version: SCOUT_APP_VERSION,
