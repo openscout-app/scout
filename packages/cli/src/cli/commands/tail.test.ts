@@ -219,3 +219,11 @@ describe("tail plain rendering", () => {
     expect(output).toContain("\"tool_name\": \"Read\"");
   });
 });
+
+describe("tail conversation flags", () => {
+  test("points --conversation at room read instead of a bare unknown-option error", () => {
+    for (const flag of ["--conversation", "--conversation=chn-1", "--channel"]) {
+      expect(() => parseTailCommandOptions([flag, "chn-1"])).toThrow(/scout room read <channel-id>/);
+    }
+  });
+});

@@ -18,6 +18,7 @@ test("a host refusal remains retryable with the same request content across rest
     const refused = await send(first.baseUrl);
     expect(refused.ok).toBe(false);
     expect(JSON.stringify(refused.body)).toContain("no mesh machine by that name");
+    expect(JSON.stringify(refused.body)).toContain("scout mesh enroll unknown-example-host");
     expect(JSON.stringify(refused.body)).not.toContain("request_outcome_unknown");
   }
   const after = await broker.getJson<any>(first.baseUrl, "/v1/snapshot");

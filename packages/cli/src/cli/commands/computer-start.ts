@@ -279,3 +279,85 @@ export async function runComputerStartCommand(
   }
   throw new ScoutCliError(`${payload.error}\n${payload.next}`);
 }
+
+export type ComputerStopDependencies = {
+  /** PIDs of running Scout Computer processes. */
+  listPids: () => Promise<number[]>;
+  signal: (pid: number, signal: NodeJS.Signals) => void;
+  sleep: (ms: number) => Promise<void>;
+  now: () => number;
+};
+
+async function defaultListComputerPids(): Promise<number[]> {
+  try {
+    const { stdout } = await execFileAsync("/usr/bin/pgrep", ["-x", "ScoutComputer"], { timeout: 3_000 });
+    return stdout.split("\n").map((line) => Number(line.trim())).filter((pid) => Number.isInteger(pid) && pid > 0);
+  } catch {
+    return []; // pgrep exits 1 when nothing matches.
+  }
+}
+
+/**
+ * Stop every Scout Computer process and wait for it to exit: SIGTERM first,
+ * SIGKILL for whatever is left after the grace period. Returns the PIDs stopped.
+ */
+export async function stopScoutComputer(
+  overrides: Partial<ComputerStopDependencies> = {},
+  graceMs = 5_000,
+): Promise<number[]> {
+  const deps: ComputerStopDependencies = {
+    listPids: defaultListComputerPids,
+    signal: (pid, signal) => { try { process.kill(pid, signal); } catch { /* already gone */ } },
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    now: () => Date.now(),
+    ...overrides,
+  };
+  const pids = await deps.listPids();
+  if (pids.length === 0) return [];
+  for (const pid of pids) deps.signal(pid, "SIGTERM");
+  const deadline = deps.now() + graceMs;
+  let remaining = pids;
+  while (deps.now() < deadline) {
+    const running = new Set(await deps.listPids());
+    remaining = pids.filter((pid) => running.has(pid));
+    if (remaining.length === 0) return pids;
+    await deps.sleep(POLL_INTERVAL_MS);
+  }
+  for (const pid of remaining) deps.signal(pid, "SIGKILL");
+  return pids;
+}
+
+const RESTART_USAGE = "Usage: scout computer restart [--timeout <seconds>] [--json]";
+
+/**
+ * Quit Scout Computer and start it again. macOS reads privacy grants such as
+ * Accessibility when a process starts, so a permission granted while Scout
+ * Computer runs is seen only after a restart.
+ */
+export async function runComputerRestartCommand(
+  context: ScoutCommandContext,
+  args: string[],
+  client: Pick<ScoutComputerClient, "status" | "start">,
+  overrides: Partial<ComputerStartDependencies & ComputerStopDependencies> = {},
+): Promise<void> {
+  if (args.includes("--help") || args.includes("-h")) {
+    context.output.writeText(RESTART_USAGE);
+    return;
+  }
+  if ((overrides.platform ?? process.platform) !== "darwin") {
+    throw new ScoutCliError("Scout Computer requires macOS.");
+  }
+  const { listPids, signal, ...startOverrides } = overrides;
+  const stopped = await stopScoutComputer({
+    ...(listPids ? { listPids } : {}),
+    ...(signal ? { signal } : {}),
+    ...(overrides.sleep ? { sleep: overrides.sleep } : {}),
+    ...(overrides.now ? { now: overrides.now } : {}),
+  });
+  if (context.output.mode !== "json") {
+    context.output.writeText(stopped.length > 0
+      ? `Stopped Scout Computer (pid ${stopped.join(", ")}).`
+      : "Scout Computer was not running.");
+  }
+  await runComputerStartCommand(context, args, client, startOverrides);
+}
