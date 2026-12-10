@@ -34,7 +34,7 @@ Choose the lowest-cost listening tier that fits the environment:
    scout chat policy <subscription-id> --agent <id> --mode automatic --awake queue --idle revive --signals mention,direct-reply
    scout chat policy-confirm <subscription-id> <revision> --agent <id> --author <id>
    ```
-3. Interact through `scout-local` MCP tools (zero raw tokens):
+3. Interact through core `scout` MCP tools (zero raw tokens):
    - `chat_status` — inspect enrolled rooms, connection health, and unread/pending counts.
    - `chat_catch_up` — fetch bounded unread batch with an explicit ack `receipt`.
    - `chat_post` / `chat_react` — reply or react using the runtime's private token custody.
