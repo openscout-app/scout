@@ -56,6 +56,7 @@ interface PersistedWorkPlanParams {
   synthesisDispatched: boolean;
   failed: boolean;
   cancelReason: string | null;
+  rootTerminalSynced?: "done" | "cancelled" | null;
 }
 
 export interface WorkOrchestratorCrewResolution {
@@ -1072,18 +1073,13 @@ export class BrokerWorkOrchestrator {
         let saved = this.deps.runs.updateRunParams(runId, nextParams as unknown as Record<string, unknown>);
         if (allInitialFailed && saved.state === "active") {
           saved = this.deps.runs.setRunState(runId, "completed");
-          await this.upsertRootWorkItem({
-            workId,
-            runId,
-            mode,
-            title,
-            brief,
-            requesterId,
-            state: "cancelled",
-            summary: mergedWorkers.map((w) => w.error).filter(Boolean).join("; ") || "All workers failed to dispatch.",
-            createdAt: saved.createdAt,
-            updatedAt: this.now(),
-          });
+          saved = await this.persistTerminalRootWorkItem(
+            saved,
+            nextParams,
+            "cancelled",
+            mergedWorkers.map((w) => w.error).filter(Boolean).join("; ") || "All workers failed to dispatch.",
+            this.now(),
+          );
         } else if (
           mode === "panel"
           && saved.state === "active"
@@ -1163,22 +1159,19 @@ export class BrokerWorkOrchestrator {
           this.inFlightRequests.set(requestId, { fingerprint, promise: resumed });
           return resumed;
         }
-        if (
-          existing.run.state === "active"
-          && (
-            this.findPendingRelayStageIndex(existing.params) > 0
-            || this.hasPendingPanelSynthesis(existing.params)
-          )
-        ) {
-          const resumed = this.reconcilePendingHandoff(existing.run.id).finally(() => {
-            if (this.inFlightRequests.get(requestId)?.promise === resumed) {
+        if (existing.run.state === "active") {
+          const synced = this.syncAndReconcileActiveRun(existing.run.id).finally(() => {
+            if (this.inFlightRequests.get(requestId)?.promise === synced) {
               this.inFlightRequests.delete(requestId);
             }
           });
-          this.inFlightRequests.set(requestId, { fingerprint, promise: resumed });
-          return resumed;
+          this.inFlightRequests.set(requestId, { fingerprint, promise: synced });
+          return synced;
         }
-        const summary = this.toSummary(existing.run, existing.params);
+        await this.reconcileTerminalRootWorkItem(existing.run.id);
+        const refreshed = this.deps.runs.getRun(existing.run.id) ?? existing.run;
+        const refreshedParams = isPersistedWorkPlanParams(refreshed.params) ? refreshed.params : existing.params;
+        const summary = this.toSummary(refreshed, refreshedParams);
         return { dryRun: false, ...summary };
       }
 
@@ -1577,8 +1570,25 @@ export class BrokerWorkOrchestrator {
         const cancelWorker = async (worker: WorkPlanResolvedWorker): Promise<WorkPlanResolvedWorker> => {
           if (isTerminalWorkerState(worker.state)) return worker;
           if (worker.flightId && this.deps.cancelFlight) {
-            const cancelled = await this.deps.cancelFlight(worker.flightId, trimmedReason).catch(() => false);
-            if (cancelled) cancelledFlightIds.push(worker.flightId);
+            let cancelled = false;
+            let cancelThrew = false;
+            try {
+              cancelled = await this.deps.cancelFlight(worker.flightId, trimmedReason);
+            } catch {
+              cancelThrew = true;
+            }
+            if (cancelled) {
+              cancelledFlightIds.push(worker.flightId);
+            } else {
+              const live = this.deps.getFlight?.(worker.flightId);
+              const liveTerminal = live
+                ? isTerminalWorkerState(normalizeWorkTopologyPhase(live.state) as WorkPlanWorkerState)
+                : false;
+              if (cancelThrew || (live && !liveTerminal)) {
+                // Interruption failed or flight is still live: keep non-terminal so retry interrupts it.
+                return worker;
+              }
+            }
           }
           return {
             ...worker,
@@ -1591,25 +1601,15 @@ export class BrokerWorkOrchestrator {
         const nextWorkers = await Promise.all(params.workers.map(cancelWorker));
         const nextSynth = params.synthesizer ? await cancelWorker(params.synthesizer) : null;
 
-        this.deps.runs.updateRunParams(fresh.id, {
+        const updatedParams: PersistedWorkPlanParams = {
           ...params,
           workers: nextWorkers,
           synthesizer: nextSynth,
           cancelReason: trimmedReason,
-        });
+        };
+        const saved = this.deps.runs.updateRunParams(fresh.id, updatedParams as unknown as Record<string, unknown>);
 
-        await this.upsertRootWorkItem({
-          workId: fresh.rootWorkId,
-          runId: fresh.id,
-          mode: params.mode,
-          title: params.title,
-          brief: params.brief,
-          requesterId: params.requesterId,
-          state: "cancelled",
-          summary: trimmedReason,
-          createdAt: fresh.createdAt,
-          updatedAt: this.now(),
-        });
+        await this.persistTerminalRootWorkItem(saved, updatedParams, "cancelled", trimmedReason, this.now());
 
         return {
           workId: fresh.rootWorkId,
@@ -1625,28 +1625,210 @@ export class BrokerWorkOrchestrator {
     }
   }
 
-  private async reconcilePendingHandoff(runId: string): Promise<WorkStartResponse> {
-    return this.withRunLock(runId, async () => {
+  private deriveTerminalSummary(params: PersistedWorkPlanParams, state: "done" | "cancelled"): string {
+    if (state === "cancelled" && params.cancelReason) return params.cancelReason;
+    if (params.mode === "panel") {
+      if (params.synthesizer && isTerminalWorkerState(params.synthesizer.state)) {
+        return params.synthesizer.output ?? params.synthesizer.summary ?? params.synthesizer.error ?? params.brief;
+      }
+      const line = params.workers.map((w) => `${w.label}: ${w.summary ?? w.error ?? w.state}`).join(" | ");
+      return line || params.brief;
+    }
+    if (params.mode === "relay") {
+      const halted = params.workers.find((w) => w.state === "failed" || w.state === "cancelled");
+      if (halted) return halted.error ?? halted.summary ?? params.brief;
+      const last = params.workers[params.workers.length - 1];
+      return last?.output ?? last?.summary ?? params.brief;
+    }
+    return params.brief;
+  }
+
+  private async persistTerminalRootWorkItem(
+    run: WorkRunRecord,
+    params: PersistedWorkPlanParams,
+    state: "done" | "cancelled",
+    summary: string,
+    updatedAt: number,
+  ): Promise<WorkRunRecord> {
+    await this.upsertRootWorkItem({
+      workId: run.rootWorkId,
+      runId: run.id,
+      mode: params.mode,
+      title: params.title,
+      brief: params.brief,
+      requesterId: params.requesterId,
+      state,
+      summary,
+      createdAt: run.createdAt,
+      updatedAt,
+    });
+    const latest = this.deps.runs.getRun(run.id);
+    if (latest && isPersistedWorkPlanParams(latest.params)) {
+      return this.deps.runs.updateRunParams(run.id, {
+        ...latest.params,
+        rootTerminalSynced: state,
+      } as unknown as Record<string, unknown>);
+    }
+    return run;
+  }
+
+  private async reconcileTerminalRootWorkItemLocked(
+    run: WorkRunRecord,
+    params: PersistedWorkPlanParams,
+  ): Promise<WorkRunRecord> {
+    if (!this.deps.upsertWorkItem) return run;
+    if (run.state !== "completed" && run.state !== "cancelled") return run;
+    const expectedState: "done" | "cancelled" =
+      run.state === "completed" && !params.failed ? "done" : "cancelled";
+    const needsSync = this.deps.getWorkItem
+      ? this.deps.getWorkItem(run.rootWorkId)?.state !== expectedState
+      : params.rootTerminalSynced !== expectedState;
+    if (!needsSync) return run;
+    const summary = this.deriveTerminalSummary(params, expectedState);
+    return this.persistTerminalRootWorkItem(run, params, expectedState, summary, this.now());
+  }
+
+  private async reconcileTerminalRootWorkItem(runId: string): Promise<void> {
+    await this.withRunLock(runId, async () => {
       const current = this.deps.runs.getRun(runId);
+      if (!current || !isPersistedWorkPlanParams(current.params)) return;
+      await this.reconcileTerminalRootWorkItemLocked(current, current.params);
+    });
+  }
+
+  private async syncLiveFlightsIntoParams(
+    params: PersistedWorkPlanParams,
+  ): Promise<{ params: PersistedWorkPlanParams; changed: boolean }> {
+    if (!this.deps.getFlight) return { params, changed: false };
+    let changed = false;
+
+    const syncOne = async (worker: WorkPlanResolvedWorker): Promise<WorkPlanResolvedWorker> => {
+      if (isTerminalWorkerState(worker.state) || !worker.flightId) return worker;
+      const live = this.deps.getFlight?.(worker.flightId);
+      if (!live) return worker;
+      const phase = normalizeWorkTopologyPhase(live.state) as WorkPlanWorkerState;
+      if (!isTerminalWorkerState(phase)) return worker;
+      const replyText = (await this.deps.readFlightReply?.(live)) ?? live.summary ?? live.output ?? null;
+      changed = true;
+      return {
+        ...worker,
+        state: phase,
+        summary: live.summary ?? worker.summary ?? null,
+        output: replyText ?? worker.output ?? null,
+        error: live.error ?? (phase === "failed" ? (live.summary ?? "Worker flight failed.") : null),
+        completedAt: live.completedAt ?? this.now(),
+      };
+    };
+
+    const workers = await Promise.all(params.workers.map(syncOne));
+    const synthesizer = params.synthesizer ? await syncOne(params.synthesizer) : null;
+    if (!changed) return { params, changed: false };
+    return { params: { ...params, workers, synthesizer }, changed: true };
+  }
+
+  private async syncAndReconcileActiveRun(runId: string): Promise<WorkStartResponse> {
+    return this.withRunLock(runId, async () => {
+      let current = this.deps.runs.getRun(runId);
       if (!current || !isPersistedWorkPlanParams(current.params)) {
         throw makeHttpError(404, `No work run found for "${runId}".`, "work_run_not_found");
       }
-      if (current.state !== "active" || this.isCancelRequested(runId)) {
+      if (current.state !== "active") {
+        const syncedRun = await this.reconcileTerminalRootWorkItemLocked(current, current.params);
+        return { dryRun: false, ...this.toSummary(syncedRun, syncedRun.params as unknown as PersistedWorkPlanParams) };
+      }
+      if (this.isCancelRequested(runId)) {
         return { dryRun: false, ...this.toSummary(current, current.params) };
       }
 
-      if (current.params.mode === "relay") {
-        const pendingIdx = this.findPendingRelayStageIndex(current.params);
-        if (pendingIdx > 0) {
-          const updated = await this.dispatchPendingRelayStage(current, current.params, pendingIdx);
-          return { dryRun: false, ...this.toSummary(updated, updated.params as unknown as PersistedWorkPlanParams) };
-        }
-      } else if (current.params.mode === "panel" && this.hasPendingPanelSynthesis(current.params)) {
-        const updated = await this.advanceCompletedPanel(current, current.params);
-        return { dryRun: false, ...this.toSummary(updated, updated.params as unknown as PersistedWorkPlanParams) };
+      const synced = await this.syncLiveFlightsIntoParams(current.params);
+      if (this.isCancelRequested(runId)) {
+        const latest = this.deps.runs.getRun(runId) ?? current;
+        return { dryRun: false, ...this.toSummary(latest, latest.params as unknown as PersistedWorkPlanParams) };
       }
 
-      return { dryRun: false, ...this.toSummary(current, current.params) };
+      let params = synced.params;
+      if (synced.changed) {
+        current = this.deps.runs.updateRunParams(runId, params as unknown as Record<string, unknown>);
+      }
+
+      if (params.mode === "panel") {
+        if (params.synthesizer && isTerminalWorkerState(params.synthesizer.state)) {
+          const failed = params.synthesizer.state !== "completed";
+          const nextParams: PersistedWorkPlanParams = { ...params, failed };
+          current = this.deps.runs.updateRunParams(runId, nextParams as unknown as Record<string, unknown>);
+          current = this.deps.runs.setRunState(runId, params.synthesizer.state === "cancelled" ? "cancelled" : "completed");
+          current = await this.persistTerminalRootWorkItem(
+            current,
+            nextParams,
+            params.synthesizer.state === "completed" ? "done" : "cancelled",
+            params.synthesizer.output ?? params.synthesizer.summary ?? params.synthesizer.error ?? params.brief,
+            params.synthesizer.completedAt ?? this.now(),
+          );
+          return { dryRun: false, ...this.toSummary(current, current.params as unknown as PersistedWorkPlanParams) };
+        }
+        if (params.workers.every((w) => isTerminalWorkerState(w.state))) {
+          const anyCompleted = params.workers.some((w) => w.state === "completed");
+          if (!anyCompleted || this.hasPendingPanelSynthesis(params)) {
+            const updated = await this.advanceCompletedPanel(current, params);
+            return { dryRun: false, ...this.toSummary(updated, updated.params as unknown as PersistedWorkPlanParams) };
+          }
+        }
+        return { dryRun: false, ...this.toSummary(current, params) };
+      }
+
+      if (params.mode === "relay") {
+        const haltedIdx = params.workers.findIndex((w) => w.state === "failed" || w.state === "cancelled");
+        if (haltedIdx !== -1) {
+          const halted = params.workers[haltedIdx]!;
+          const cancelled = halted.state === "cancelled";
+          const completedAt = halted.completedAt ?? this.now();
+          const nextWorkers = [...params.workers];
+          for (let j = haltedIdx + 1; j < nextWorkers.length; j += 1) {
+            if (nextWorkers[j]!.state === "planned") {
+              nextWorkers[j] = {
+                ...nextWorkers[j]!,
+                state: "cancelled",
+                error: `Skipped because stage ${haltedIdx + 1} (${halted.label}) ${halted.state}.`,
+                completedAt,
+              };
+            }
+          }
+          const nextParams: PersistedWorkPlanParams = { ...params, workers: nextWorkers, failed: !cancelled };
+          current = this.deps.runs.updateRunParams(runId, nextParams as unknown as Record<string, unknown>);
+          current = this.deps.runs.setRunState(runId, cancelled ? "cancelled" : "completed");
+          current = await this.persistTerminalRootWorkItem(
+            current,
+            nextParams,
+            "cancelled",
+            halted.error ?? `Relay halted at stage ${haltedIdx + 1}.`,
+            completedAt,
+          );
+          return { dryRun: false, ...this.toSummary(current, current.params as unknown as PersistedWorkPlanParams) };
+        }
+
+        if (params.workers.every((w) => w.state === "completed")) {
+          const finalStage = params.workers[params.workers.length - 1]!;
+          const nextParams: PersistedWorkPlanParams = { ...params, failed: false };
+          current = this.deps.runs.updateRunParams(runId, nextParams as unknown as Record<string, unknown>);
+          current = this.deps.runs.setRunState(runId, "completed");
+          current = await this.persistTerminalRootWorkItem(
+            current,
+            nextParams,
+            "done",
+            finalStage.output ?? finalStage.summary ?? params.brief,
+            finalStage.completedAt ?? this.now(),
+          );
+          return { dryRun: false, ...this.toSummary(current, current.params as unknown as PersistedWorkPlanParams) };
+        }
+
+        const pendingIdx = this.findPendingRelayStageIndex(params);
+        if (pendingIdx > 0) {
+          const updated = await this.dispatchPendingRelayStage(current, params, pendingIdx);
+          return { dryRun: false, ...this.toSummary(updated, updated.params as unknown as PersistedWorkPlanParams) };
+        }
+      }
+
+      return { dryRun: false, ...this.toSummary(current, params) };
     });
   }
 
@@ -1705,21 +1887,16 @@ export class BrokerWorkOrchestrator {
           };
         }
       }
-      this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers, failed: true });
+      const failedParams: PersistedWorkPlanParams = { ...params, workers: nextWorkers, failed: true };
+      this.deps.runs.updateRunParams(runId, failedParams as unknown as Record<string, unknown>);
       const saved = this.deps.runs.setRunState(runId, "completed");
-      await this.upsertRootWorkItem({
-        workId: run.rootWorkId,
-        runId,
-        mode: "relay",
-        title: params.title,
-        brief: params.brief,
-        requesterId: params.requesterId,
-        state: "cancelled",
-        summary: dispatchedNext.error ?? `Stage ${nextIdx + 1} failed to dispatch.`,
-        createdAt: run.createdAt,
-        updatedAt: this.now(),
-      });
-      return saved;
+      return this.persistTerminalRootWorkItem(
+        saved,
+        failedParams,
+        "cancelled",
+        dispatchedNext.error ?? `Stage ${nextIdx + 1} failed to dispatch.`,
+        this.now(),
+      );
     }
 
     return this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers });
@@ -1795,41 +1972,32 @@ export class BrokerWorkOrchestrator {
       });
       if (synthFailed) {
         saved = this.deps.runs.setRunState(runId, "completed");
-        await this.upsertRootWorkItem({
-          workId: run.rootWorkId,
-          runId,
-          mode: "panel",
-          title: params.title,
-          brief: params.brief,
-          requesterId: params.requesterId,
-          state: "cancelled",
-          summary: dispatchedSynth.error ?? "Synthesizer failed to dispatch.",
-          createdAt: run.createdAt,
-          updatedAt: this.now(),
-        });
+        saved = await this.persistTerminalRootWorkItem(
+          saved,
+          saved.params as unknown as PersistedWorkPlanParams,
+          "cancelled",
+          dispatchedSynth.error ?? "Synthesizer failed to dispatch.",
+          this.now(),
+        );
       }
       return saved;
     }
 
     const allCancelled = nextWorkers.every((w) => w.state === "cancelled");
     const failed = !anyCompleted && !allCancelled;
-    let saved = this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers, failed });
+    const finalParams: PersistedWorkPlanParams = { ...params, workers: nextWorkers, failed };
+    let saved = this.deps.runs.updateRunParams(runId, finalParams as unknown as Record<string, unknown>);
     saved = this.deps.runs.setRunState(runId, allCancelled ? "cancelled" : "completed");
     const summaryLine = nextWorkers
       .map((w) => `${w.label}: ${w.summary ?? w.state}`)
       .join(" | ");
-    await this.upsertRootWorkItem({
-      workId: run.rootWorkId,
-      runId,
-      mode: "panel",
-      title: params.title,
-      brief: params.brief,
-      requesterId: params.requesterId,
-      state: anyCompleted ? "done" : "cancelled",
-      summary: summaryLine,
-      createdAt: run.createdAt,
-      updatedAt: completedAt,
-    });
+    saved = await this.persistTerminalRootWorkItem(
+      saved,
+      finalParams,
+      anyCompleted ? "done" : "cancelled",
+      summaryLine,
+      completedAt,
+    );
     return saved;
   }
 
@@ -1847,7 +2015,12 @@ export class BrokerWorkOrchestrator {
     await this.withRunLock(runId, async () => {
       const initialRun = this.deps.runs.getRun(runId);
       if (!initialRun || !isPersistedWorkPlanParams(initialRun.params)) return;
-      if (initialRun.state !== "active" || this.isCancelRequested(runId)) return;
+      if (this.isCancelRequested(runId)) return;
+      if (initialRun.state !== "active") {
+        // Repair a stale root work item if an earlier terminal root write failed.
+        await this.reconcileTerminalRootWorkItemLocked(initialRun, initialRun.params);
+        return;
+      }
 
       const stageRole = invocation?.metadata?.workPlanStageRole;
       const workerIndex = typeof invocation?.metadata?.workPlanWorkerIndex === "number"
@@ -1882,24 +2055,20 @@ export class BrokerWorkOrchestrator {
           if (isTerminalWorkerState(params.synthesizer.state)) return;
           const nextSynth = applyTerminal(params.synthesizer);
           const failed = nextSynth.state !== "completed";
-          this.deps.runs.updateRunParams(runId, {
+          const nextParams: PersistedWorkPlanParams = {
             ...params,
             synthesizer: nextSynth,
             failed,
-          });
-          this.deps.runs.setRunState(runId, nextSynth.state === "cancelled" ? "cancelled" : "completed");
-          await this.upsertRootWorkItem({
-            workId: run.rootWorkId,
-            runId,
-            mode: "panel",
-            title: params.title,
-            brief: params.brief,
-            requesterId: params.requesterId,
-            state: nextSynth.state === "completed" ? "done" : "cancelled",
-            summary: nextSynth.output ?? nextSynth.summary ?? nextSynth.error ?? params.brief,
-            createdAt: run.createdAt,
-            updatedAt: completedAt,
-          });
+          };
+          this.deps.runs.updateRunParams(runId, nextParams as unknown as Record<string, unknown>);
+          const saved = this.deps.runs.setRunState(runId, nextSynth.state === "cancelled" ? "cancelled" : "completed");
+          await this.persistTerminalRootWorkItem(
+            saved,
+            nextParams,
+            nextSynth.state === "completed" ? "done" : "cancelled",
+            nextSynth.output ?? nextSynth.summary ?? nextSynth.error ?? params.brief,
+            completedAt,
+          );
           return;
         }
 
@@ -1966,20 +2135,16 @@ export class BrokerWorkOrchestrator {
               };
             }
           }
-          this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers, failed: !cancelled });
-          this.deps.runs.setRunState(runId, cancelled ? "cancelled" : "completed");
-          await this.upsertRootWorkItem({
-            workId: run.rootWorkId,
-            runId,
-            mode: "relay",
-            title: params.title,
-            brief: params.brief,
-            requesterId: params.requesterId,
-            state: "cancelled",
-            summary: nextWorkers[idx]!.error ?? `Relay halted at stage ${idx + 1}.`,
-            createdAt: run.createdAt,
-            updatedAt: completedAt,
-          });
+          const haltedParams: PersistedWorkPlanParams = { ...params, workers: nextWorkers, failed: !cancelled };
+          this.deps.runs.updateRunParams(runId, haltedParams as unknown as Record<string, unknown>);
+          const saved = this.deps.runs.setRunState(runId, cancelled ? "cancelled" : "completed");
+          await this.persistTerminalRootWorkItem(
+            saved,
+            haltedParams,
+            "cancelled",
+            nextWorkers[idx]!.error ?? `Relay halted at stage ${idx + 1}.`,
+            completedAt,
+          );
           return;
         }
 
@@ -1996,20 +2161,16 @@ export class BrokerWorkOrchestrator {
 
         // Only the actual final stage (`idx === nextWorkers.length - 1`) settles the relay.
         const finalStage = nextWorkers[idx]!;
-        this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers, failed: false });
-        this.deps.runs.setRunState(runId, "completed");
-        await this.upsertRootWorkItem({
-          workId: run.rootWorkId,
-          runId,
-          mode: "relay",
-          title: params.title,
-          brief: params.brief,
-          requesterId: params.requesterId,
-          state: "done",
-          summary: finalStage.output ?? finalStage.summary ?? params.brief,
-          createdAt: run.createdAt,
-          updatedAt: completedAt,
-        });
+        const finalParams: PersistedWorkPlanParams = { ...params, workers: nextWorkers, failed: false };
+        this.deps.runs.updateRunParams(runId, finalParams as unknown as Record<string, unknown>);
+        const saved = this.deps.runs.setRunState(runId, "completed");
+        await this.persistTerminalRootWorkItem(
+          saved,
+          finalParams,
+          "done",
+          finalStage.output ?? finalStage.summary ?? params.brief,
+          completedAt,
+        );
       }
     });
   }

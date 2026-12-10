@@ -1322,4 +1322,234 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
     expect(same.body.runId).toBe(first.body.runId);
     expect(runs.getRun(first.body.runId)?.baseSha).toBe("1111111");
   });
+
+  test("failed cancelFlight keeps worker pending so a retry on a fresh orchestrator interrupts it", async () => {
+    const db = createTestDb();
+    const runs = new WorkRunStore(db);
+    const liveFlights = new Map<string, FlightRecord>();
+    let cancelAttempts = 0;
+
+    const makeOrchestrator = (throwOnCancel: boolean) =>
+      new BrokerWorkOrchestrator({
+        nodeId: "node-local",
+        operatorActorId: "operator",
+        runs,
+        defaultProjectPath: () => "/tmp/project",
+        getFlight: (id) => liveFlights.get(id),
+        acceptDelivery: async () => {
+          const flight: FlightRecord = {
+            id: "flt-throw-cancel-1",
+            invocationId: "inv-throw-cancel-1",
+            requesterId: "operator",
+            targetAgentId: "agent-1",
+            state: "running",
+            startedAt: 1000,
+          };
+          liveFlights.set(flight.id, flight);
+          return { accepted: true, flight } as ScoutDeliverResponse;
+        },
+        cancelFlight: async (flightId) => {
+          cancelAttempts += 1;
+          if (throwOnCancel) {
+            throw new Error("Transient interruption failure");
+          }
+          const existing = liveFlights.get(flightId);
+          if (existing) {
+            liveFlights.set(flightId, { ...existing, state: "cancelled", completedAt: 2000 });
+          }
+          return true;
+        },
+      });
+
+    const orch1 = makeOrchestrator(true);
+    const started = await orch1.start({
+      brief: "Cancel failure retry",
+      mode: "panel",
+      workers: ["codex"],
+      synthesize: false,
+    });
+
+    // First cancel throws inside cancelFlight -> flight is still running and cleanup remains pending.
+    await orch1.cancel(started.runId, "Stop");
+    expect(cancelAttempts).toBe(1);
+    expect(orch1.detail(started.runId)?.workers[0]?.state).toBe("running");
+
+    // Second cancel on a fresh orchestrator MUST retry interruption instead of returning alreadyTerminal: true.
+    const orch2 = makeOrchestrator(false);
+    const retried = await orch2.cancel(started.runId, "Stop retry");
+    expect(cancelAttempts).toBe(2);
+    expect(retried.alreadyTerminal).toBe(false);
+    expect(retried.cancelledFlightIds).toEqual(["flt-throw-cancel-1"]);
+    expect(orch2.detail(started.runId)?.workers[0]?.state).toBe("cancelled");
+
+    // Third cancel is now an idempotent no-op.
+    const settled = await orch2.cancel(started.runId, "Stop again");
+    expect(cancelAttempts).toBe(2);
+    expect(settled.alreadyTerminal).toBe(true);
+  });
+
+  test("fresh orchestrator advances relay stage 2 when stage 1 completed in journal without callback delivery", async () => {
+    const db = createTestDb();
+    const runs = new WorkRunStore(db);
+    const liveFlights = new Map<string, FlightRecord>();
+    const deliveries: ScoutDeliverRequest[] = [];
+
+    const makeOrchestrator = () =>
+      new BrokerWorkOrchestrator({
+        nodeId: "node-local",
+        operatorActorId: "operator",
+        runs,
+        defaultProjectPath: () => "/tmp/project",
+        getFlight: (id) => liveFlights.get(id),
+        readFlightReply: (flight) => flight.output ?? flight.summary ?? null,
+        acceptDelivery: async (req) => {
+          deliveries.push(req);
+          const idx = deliveries.length;
+          const flight: FlightRecord = {
+            id: `flt-missed-cb-${idx}`,
+            invocationId: `inv-missed-cb-${idx}`,
+            requesterId: "operator",
+            targetAgentId: `agent-${idx}`,
+            state: "running",
+            startedAt: 1000 + idx,
+          };
+          liveFlights.set(flight.id, flight);
+          return { accepted: true, flight } as ScoutDeliverResponse;
+        },
+      });
+
+    const spec = {
+      brief: "Missed callback relay recovery",
+      mode: "relay" as const,
+      workers: ["codex", "claude"],
+      requestId: "req-missed-cb-relay",
+    };
+
+    const started = await makeOrchestrator().start(spec);
+    expect(deliveries.length).toBe(1);
+    expect(started.workers[0]?.flightId).toBe("flt-missed-cb-1");
+    expect(started.workers[1]?.state).toBe("planned");
+
+    // Journal marks stage 1 flight completed WITHOUT calling onTerminalFlight (simulating crash before async callback).
+    liveFlights.set("flt-missed-cb-1", {
+      ...liveFlights.get("flt-missed-cb-1")!,
+      state: "completed",
+      output: "Stage 1 journaled artifact",
+      completedAt: 2000,
+    });
+
+    // Fresh orchestrator retrying start(requestId) syncs stage 1 from journal and dispatches stage 2!
+    const recovered = await makeOrchestrator().start(spec);
+    expect(recovered.runId).toBe(started.runId);
+    expect(deliveries.length).toBe(2);
+    expect(deliveries[1]!.body).toContain("Stage 1 journaled artifact");
+    expect(recovered.workers[0]?.state).toBe("completed");
+    expect(recovered.workers[1]?.flightId).toBe("flt-missed-cb-2");
+    expect(recovered.workers[1]?.state).toBe("running");
+  });
+
+  test("failed terminal root work item write is repaired on both replayed completion and retried start", async () => {
+    const setupStaleRoot = async (requestId: string) => {
+      const db = createTestDb();
+      const runs = new WorkRunStore(db);
+      const workItems = new Map<string, WorkItemRecord>();
+      const invocations = new Map<string, InvocationRequest>();
+      let failDoneWrite = true;
+      let deliveryCount = 0;
+
+      const makeOrchestrator = () =>
+        new BrokerWorkOrchestrator({
+          nodeId: "node-local",
+          operatorActorId: "operator",
+          runs,
+          defaultProjectPath: () => "/tmp/project",
+          getWorkItem: (id) => workItems.get(id),
+          upsertWorkItem: async (record) => {
+            if (record.state === "done" && failDoneWrite) {
+              failDoneWrite = false;
+              throw new Error("Transient root work write failure");
+            }
+            workItems.set(record.id, record);
+          },
+          acceptDelivery: async (req) => {
+            deliveryCount += 1;
+            const invocation: InvocationRequest = {
+              id: "inv-stale-root-1",
+              requesterId: "operator",
+              requesterNodeId: "node-local",
+              targetAgentId: "agent-1",
+              action: "consult",
+              task: req.body,
+              metadata: req.invocationMetadata,
+              createdAt: 1000,
+            };
+            invocations.set(invocation.id, invocation);
+            return {
+              accepted: true,
+              invocation,
+              flight: {
+                id: "flt-stale-root-1",
+                invocationId: invocation.id,
+                requesterId: "operator",
+                targetAgentId: "agent-1",
+                state: "running",
+                startedAt: 1000,
+              },
+            } as ScoutDeliverResponse;
+          },
+        });
+
+      const spec = {
+        brief: "Repair stale terminal root",
+        mode: "panel" as const,
+        workers: ["codex"],
+        synthesize: false as const,
+        requestId,
+      };
+      const orch1 = makeOrchestrator();
+      const started = await orch1.start(spec);
+      const doneFlight: FlightRecord = {
+        id: "flt-stale-root-1",
+        invocationId: "inv-stale-root-1",
+        requesterId: "operator",
+        targetAgentId: "agent-1",
+        state: "completed",
+        summary: "Worker completed",
+        completedAt: 2000,
+      };
+
+      await expect(orch1.onTerminalFlight(doneFlight, invocations.get("inv-stale-root-1"))).rejects.toThrow(
+        "Transient root work write failure",
+      );
+      expect(runs.getRun(started.runId)?.state).toBe("completed");
+      expect(workItems.get(started.workId)?.state).toBe("working");
+
+      return {
+        makeOrchestrator,
+        spec,
+        started,
+        doneFlight,
+        invocation: invocations.get("inv-stale-root-1")!,
+        workItems,
+        getDeliveryCount: () => deliveryCount,
+      };
+    };
+
+    // Repair path A: replaying onTerminalFlight repairs root work item to done without re-dispatching.
+    {
+      const ctx = await setupStaleRoot("req-stale-root-replay");
+      await ctx.makeOrchestrator().onTerminalFlight(ctx.doneFlight, ctx.invocation);
+      expect(ctx.workItems.get(ctx.started.workId)?.state).toBe("done");
+      expect(ctx.getDeliveryCount()).toBe(1);
+    }
+
+    // Repair path B: retrying start(requestId) repairs root work item to done without re-dispatching.
+    {
+      const ctx = await setupStaleRoot("req-stale-root-retry");
+      const retried = await ctx.makeOrchestrator().start(ctx.spec);
+      expect(retried.state).toBe("completed");
+      expect(ctx.workItems.get(ctx.started.workId)?.state).toBe("done");
+      expect(ctx.getDeliveryCount()).toBe(1);
+    }
+  });
 });
