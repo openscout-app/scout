@@ -59,6 +59,19 @@ describe("renderScoutAgentList", () => {
     expect(rendered).toContain("project /work/alpha");
     expect(rendered).toContain("Aliases: review → agent-reviewer (r2), patch → session:session-exact (r1)");
   });
+
+  test("an agent last seen on another day shows the date, so it does not read as seen today", () => {
+    const entry = {
+      nodeId: "node-1", nodeName: "mini", projectRoot: "/work", messages: 0, registrationKind: "broker" as const,
+    };
+    const now = Math.floor(Date.now() / 1000);
+    const rendered = renderScoutAgentList([
+      { ...entry, agentId: "agent-now", state: "active", lastSeen: now },
+      { ...entry, agentId: "agent-old", state: "offline", lastSeen: now - 30 * 24 * 60 * 60 },
+    ]).split("\n");
+    expect(rendered[0]).toMatch(/last seen \d{2}:\d{2}:\d{2}$/);
+    expect(rendered[1]).toMatch(/last seen \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+  });
 });
 
 describe("renderScoutMessagePostResult", () => {

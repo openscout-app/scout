@@ -4,6 +4,7 @@ import type {
   ScoutWhoEntry,
 } from "../../core/broker/service.ts";
 import {
+  formatScoutLastSeen,
   formatScoutTimestamp,
   normalizeUnixTimestamp,
 } from "../../core/broker/view.ts";
@@ -51,7 +52,7 @@ export function renderScoutAgentList(entries: ScoutWhoEntry[], options: { groupB
       const messageLabel =
         entry.messages === 1 ? "1 message" : `${entry.messages} messages`;
       const lastSeenLabel = entry.lastSeen
-        ? `last seen ${formatScoutTimestamp(entry.lastSeen)}`
+        ? `last seen ${formatScoutLastSeen(entry.lastSeen)}`
         : "not seen yet";
       const registrationLabel =
         entry.registrationKind === "discovered" ? "auto-discovered" : null;
