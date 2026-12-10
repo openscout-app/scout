@@ -944,6 +944,7 @@ export class BrokerWorkOrchestrator {
     if (!this.deps.upsertWorkItem) return;
     const existing = this.deps.getWorkItem?.(input.workId);
     const baseMeta = existing?.metadata ?? {};
+    const createdAt = existing?.createdAt ?? input.createdAt;
     const record: WorkItemRecord = {
       id: input.workId,
       kind: "work_item",
@@ -951,12 +952,14 @@ export class BrokerWorkOrchestrator {
       summary: input.summary ?? input.brief,
       createdById: existing?.createdById ?? input.requesterId,
       ownerId: existing?.ownerId ?? input.requesterId,
+      nextMoveOwnerId: existing?.nextMoveOwnerId ?? input.requesterId,
       state: input.state,
       acceptanceState: "none",
       priority: existing?.priority ?? "normal",
       labels: Array.from(new Set([...(existing?.labels ?? []), "swarm", input.mode])),
-      createdAt: existing?.createdAt ?? input.createdAt,
-      updatedAt: input.updatedAt,
+      createdAt,
+      // A flight can report a finish time older than the record it settles.
+      updatedAt: Math.max(input.updatedAt, createdAt),
       metadata: {
         ...baseMeta,
         workPlanRunId: input.runId,
