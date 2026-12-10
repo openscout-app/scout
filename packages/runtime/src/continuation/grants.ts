@@ -309,6 +309,14 @@ function deepestProjectGrant(
   return best;
 }
 
+export type ContinuationAuditClassifier = {
+  provider: string;
+  model: string;
+  bucket: "routine" | "reviewable" | "hold";
+  confidence: number;
+  latencyMs: number;
+};
+
 export type ContinuationAuditEntry = {
   at: number;
   /**
@@ -341,6 +349,10 @@ export type ContinuationAuditEntry = {
   held?: boolean;
   /** True when this auto-approval was the first time this shape was allowed in the project. */
   firstSeen?: boolean;
+  /** Compact telemetry when a BYOK decision classifier evaluated this call. */
+  classifier?: ContinuationAuditClassifier;
+  /** Short non-secret code when the classifier was enabled and fell back (e.g. `http_402`, `timeout`, `cooldown`). */
+  classifierFallback?: string;
   agentId?: string;
   agentName?: string;
   /** Where the answer went: a tmux/Herdr pane, a native harness hook, or a Scout-managed session. */

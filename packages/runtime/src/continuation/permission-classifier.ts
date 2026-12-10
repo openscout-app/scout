@@ -114,16 +114,30 @@ export type PermissionClassifierOptions = {
   env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
   now?: () => number;
+  random?: () => number;
   timeoutMs?: number;
   warn?: (message: string) => void;
   cooldownMs?: number;
+  cacheTtlMs?: number;
+};
+
+export type PermissionClassifierOutcome = {
+  classification: PermissionClassification | null;
+  /** Short machine-readable fallback code when classification did not return a verdict. */
+  fallback?: string;
 };
 
 export const DEFAULT_JEV_TIMEOUT_MS = 800;
 export const DEFAULT_LLM_TIMEOUT_MS = 1_200;
 export const DEFAULT_CLASSIFIER_COOLDOWN_MS = 60_000;
+export const DEFAULT_CLASSIFIER_CACHE_TTL_MS = 30_000;
+const MAX_CACHE_ENTRIES = 128;
 const CONSECUTIVE_TRANSIENT_ERRORS_FOR_COOLDOWN = 3;
-const IMMEDIATE_COOLDOWN_STATUSES = new Set([401, 402, 403, 429]);
+const AUTH_BILLING_STATUSES = new Set([401, 402, 403]);
+const AUTH_BILLING_BACKOFF_MS = [5 * 60_000, 15 * 60_000, 60 * 60_000] as const;
+const TRANSIENT_BACKOFF_MS = [30_000, 60_000, 5 * 60_000] as const;
+const MIN_RETRY_AFTER_MS = 1_000;
+const MAX_RETRY_AFTER_MS = 15 * 60_000;
 const TEST_TIMEOUT_MS = 5_000;
 const MIN_ROUTINE_CONFIDENCE = 0.75;
 const MIN_REVIEWABLE_CONFIDENCE = 0.65;
@@ -340,15 +354,62 @@ type ResolvedActiveProvider = {
 };
 
 class ClassifierHttpError extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(message: string, readonly status: number, readonly retryAfterMs: number | null = null) {
     super(message);
     this.name = "ClassifierHttpError";
   }
 }
 
+export function parseRetryAfterMs(header: string | null | undefined, now = Date.now()): number | null {
+  if (!header) return null;
+  const trimmed = header.trim();
+  if (!trimmed) return null;
+  if (/^\d+$/u.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (!Number.isFinite(seconds)) return null;
+    return Math.max(MIN_RETRY_AFTER_MS, Math.min(MAX_RETRY_AFTER_MS, seconds * 1_000));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isFinite(dateMs)) return null;
+  const delta = dateMs - now;
+  if (delta <= 0) return MIN_RETRY_AFTER_MS;
+  return Math.max(MIN_RETRY_AFTER_MS, Math.min(MAX_RETRY_AFTER_MS, delta));
+}
+
+function classifyFallbackCode(error: unknown): string {
+  if (error instanceof ClassifierHttpError) return `http_${error.status}`;
+  if (error instanceof Error) {
+    if (error.name === "TimeoutError" || error.name === "AbortError" || /timeout|aborted/iu.test(error.message)) return "timeout";
+    if (/malformed|empty/iu.test(error.message)) return "malformed";
+  }
+  return "network";
+}
+
+function exactCacheKey(resolved: ResolvedActiveProvider, input: PermissionClassifierInput): string {
+  return JSON.stringify([
+    resolved.provider,
+    resolved.model,
+    input.harness,
+    input.toolName,
+    input.projectRoot,
+    input.risk,
+    input.firstSeen,
+    input.rule ?? "",
+    input.command ?? "",
+    input.summary,
+  ]);
+}
+
 type ProviderHealth = {
   consecutiveErrors: number;
+  backoffStep: number;
   cooldownUntil: number;
+  probing: boolean;
+};
+
+type CachedDecision = {
+  value: PermissionClassification;
+  expiresAt: number;
 };
 
 export class PermissionClassifier {
@@ -357,10 +418,14 @@ export class PermissionClassifier {
   private readonly env: Record<string, string | undefined>;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
+  private readonly random: () => number;
   private readonly defaultTimeoutMs?: number;
   private readonly warn?: (message: string) => void;
-  private readonly cooldownMs: number;
+  private readonly explicitCooldownMs?: number;
+  private readonly cacheTtlMs: number;
   private readonly health = new Map<ClassifierProviderId, ProviderHealth>();
+  private readonly cache = new Map<string, CachedDecision>();
+  private readonly inflight = new Map<string, Promise<PermissionClassifierOutcome>>();
   private lastError: PermissionClassifierLastError | undefined;
 
   constructor(options: PermissionClassifierOptions = {}) {
@@ -369,13 +434,16 @@ export class PermissionClassifier {
     this.env = options.env ?? process.env;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.now = options.now ?? Date.now;
+    this.random = options.random ?? Math.random;
     this.defaultTimeoutMs = options.timeoutMs;
     this.warn = options.warn;
-    this.cooldownMs = Math.max(1_000, Math.floor(options.cooldownMs ?? DEFAULT_CLASSIFIER_COOLDOWN_MS));
+    this.explicitCooldownMs = options.cooldownMs !== undefined ? Math.max(1_000, Math.floor(options.cooldownMs)) : undefined;
+    this.cacheTtlMs = Math.max(0, Math.floor(options.cacheTtlMs ?? DEFAULT_CLASSIFIER_CACHE_TTL_MS));
   }
 
-  /** Clears backoff/cooldown state (e.g. after updating a key or provider). */
+  /** Clears backoff/cooldown state and cached decisions (e.g. after updating a key or provider). */
   resetHealth(provider?: ClassifierProviderId): void {
+    this.cache.clear();
     if (provider) {
       this.health.delete(provider);
       if (this.lastError?.provider === provider) this.lastError = undefined;
@@ -385,13 +453,22 @@ export class PermissionClassifier {
     }
   }
 
-  private isInCooldown(provider: ClassifierProviderId): boolean {
+  private canAttemptProvider(provider: ClassifierProviderId): boolean {
     const state = this.health.get(provider);
-    if (!state) return false;
-    if (state.cooldownUntil <= this.now()) {
-      state.cooldownUntil = 0;
-      state.consecutiveErrors = 0;
-      return false;
+    if (!state) return true;
+    if (state.probing) return false;
+    if (state.cooldownUntil > this.now()) return false;
+    return true;
+  }
+
+  /** Claims the single half-open probe slot if this provider is emerging from cooldown. */
+  private beginAttempt(provider: ClassifierProviderId): boolean {
+    const state = this.health.get(provider);
+    if (!state) return true;
+    if (state.probing) return false;
+    if (state.cooldownUntil > this.now()) return false;
+    if (state.cooldownUntil > 0) {
+      state.probing = true;
     }
     return true;
   }
@@ -401,25 +478,67 @@ export class PermissionClassifier {
     if (this.lastError?.provider === provider) this.lastError = undefined;
   }
 
-  private recordFailure(provider: ClassifierProviderId, model: string, error: unknown, latencyMs: number): void {
+  private computeCooldownMs(status: number | null, retryAfterMs: number | null, backoffStep: number): number {
+    if (retryAfterMs !== null) return retryAfterMs;
+    if (this.explicitCooldownMs !== undefined) return this.explicitCooldownMs;
+    const schedule = status !== null && AUTH_BILLING_STATUSES.has(status)
+      ? AUTH_BILLING_BACKOFF_MS
+      : TRANSIENT_BACKOFF_MS;
+    const base = schedule[Math.min(backoffStep, schedule.length - 1)]!;
+    const jitter = Math.round(base * 0.1 * Math.max(0, Math.min(1, this.random())));
+    return base + jitter;
+  }
+
+  private recordFailure(provider: ClassifierProviderId, model: string, error: unknown, latencyMs: number): string {
     const rawMsg = error instanceof Error ? error.message : String(error);
     const message = rawMsg.replace(/Bearer\s+\S+/giu, "Bearer [redacted]").slice(0, 160);
     const status = error instanceof ClassifierHttpError ? error.status : null;
-    const prev = this.health.get(provider) ?? { consecutiveErrors: 0, cooldownUntil: 0 };
+    const retryAfterMs = error instanceof ClassifierHttpError ? error.retryAfterMs : null;
+    const fallback = classifyFallbackCode(error);
+    const prev = this.health.get(provider) ?? { consecutiveErrors: 0, backoffStep: 0, cooldownUntil: 0, probing: false };
+    const wasProbing = prev.probing;
     const consecutiveErrors = prev.consecutiveErrors + 1;
-    const shouldCooldown = (status !== null && IMMEDIATE_COOLDOWN_STATUSES.has(status))
-      || consecutiveErrors >= CONSECUTIVE_TRANSIENT_ERRORS_FOR_COOLDOWN;
+    const immediateCooldown = status !== null && (AUTH_BILLING_STATUSES.has(status) || status === 429);
+    const shouldCooldown = immediateCooldown || wasProbing || consecutiveErrors >= CONSECUTIVE_TRANSIENT_ERRORS_FOR_COOLDOWN;
     const now = this.now();
-    const cooldownUntil = shouldCooldown ? now + this.cooldownMs : prev.cooldownUntil;
-    this.health.set(provider, { consecutiveErrors, cooldownUntil });
+    let cooldownUntil = prev.cooldownUntil;
+    let backoffStep = prev.backoffStep;
+    let appliedDelayMs = 0;
+    if (shouldCooldown) {
+      appliedDelayMs = this.computeCooldownMs(status, retryAfterMs, backoffStep);
+      cooldownUntil = now + appliedDelayMs;
+      backoffStep = Math.min(backoffStep + 1, 3);
+    }
+    this.health.set(provider, { consecutiveErrors, backoffStep, cooldownUntil, probing: false });
     this.lastError = {
       at: now,
       provider,
       message,
       ...(cooldownUntil > now ? { cooldownUntil } : {}),
     };
-    const cooldownNote = cooldownUntil > now ? ` (bypassing for ${Math.round(this.cooldownMs / 1000)}s)` : "";
+    const cooldownNote = appliedDelayMs > 0 ? ` (bypassing for ${Math.round(appliedDelayMs / 1000)}s)` : "";
     this.warn?.(`[permission-classifier] ${provider} (${model}) failed in ${Math.max(0, Math.round(latencyMs))}ms: ${message}${cooldownNote}; continuing without blocking`);
+    return fallback;
+  }
+
+  private readCache(key: string): PermissionClassification | null {
+    if (this.cacheTtlMs <= 0) return null;
+    const entry = this.cache.get(key);
+    if (!entry) return null;
+    if (entry.expiresAt <= this.now()) {
+      this.cache.delete(key);
+      return null;
+    }
+    return entry.value;
+  }
+
+  private writeCache(key: string, value: PermissionClassification): void {
+    if (this.cacheTtlMs <= 0) return;
+    if (this.cache.size >= MAX_CACHE_ENTRIES) {
+      const oldestKey = this.cache.keys().next().value;
+      if (oldestKey !== undefined) this.cache.delete(oldestKey);
+    }
+    this.cache.set(key, { value, expiresAt: this.now() + this.cacheTtlMs });
   }
 
   private readPolicyConfig(): ClassifierPolicyConfig {
@@ -464,7 +583,7 @@ export class PermissionClassifier {
     const respectCooldown = options.respectCooldown === true;
 
     const tryProvider = (id: ClassifierProviderId): ResolvedActiveProvider | null => {
-      if (respectCooldown && this.isInCooldown(id)) return null;
+      if (respectCooldown && !this.canAttemptProvider(id)) return null;
       const spec = CLASSIFIER_PROVIDERS[id];
       const rawEndpoint = override.endpoint ?? (cfg.provider === id ? cfg.endpoint : undefined);
       const endpoint = resolveClassifierEndpoint(id, rawEndpoint, this.env);
@@ -522,29 +641,60 @@ export class PermissionClassifier {
     input: PermissionClassifierInput,
     override: PermissionClassifierCallOverride = {},
   ): Promise<PermissionClassification | null> {
+    return (await this.classifyDetailed(input, override)).classification;
+  }
+
+  async classifyDetailed(
+    input: PermissionClassifierInput,
+    override: PermissionClassifierCallOverride = {},
+  ): Promise<PermissionClassifierOutcome> {
     const resolved = this.resolveActive(override, { respectCooldown: true });
-    if (!resolved) return null;
+    if (!resolved) {
+      const configuredAny = this.resolveActive(override, { respectCooldown: false });
+      return { classification: null, fallback: configuredAny ? "cooldown" : "unconfigured" };
+    }
+    const key = exactCacheKey(resolved, input);
+    const cached = this.readCache(key);
+    if (cached) {
+      return { classification: { ...cached, latencyMs: 0 } };
+    }
+    const existing = this.inflight.get(key);
+    if (existing) {
+      return existing;
+    }
+    if (!this.beginAttempt(resolved.provider)) {
+      return { classification: null, fallback: "cooldown" };
+    }
+
     const spec = CLASSIFIER_PROVIDERS[resolved.provider];
     const fallbackTimeout = spec.wireFormat === "jev-systemone" ? DEFAULT_JEV_TIMEOUT_MS : DEFAULT_LLM_TIMEOUT_MS;
     const timeoutMs = Math.max(100, Math.min(10_000, Math.floor(override.timeoutMs ?? this.defaultTimeoutMs ?? fallbackTimeout)));
     const startedAt = this.now();
 
-    try {
-      const result = spec.wireFormat === "jev-systemone"
-        ? await this.callJevSystemOne(resolved, input, timeoutMs, startedAt)
-        : spec.wireFormat === "anthropic-messages"
-          ? await this.callAnthropic(resolved, input, timeoutMs, startedAt)
-          : await this.callOpenAiChat(resolved, input, timeoutMs, startedAt);
-      if (!result) {
-        this.recordFailure(resolved.provider, resolved.model, new Error("empty or malformed classifier response"), this.now() - startedAt);
-        return null;
+    const promise: Promise<PermissionClassifierOutcome> = (async () => {
+      try {
+        const result = spec.wireFormat === "jev-systemone"
+          ? await this.callJevSystemOne(resolved, input, timeoutMs, startedAt)
+          : spec.wireFormat === "anthropic-messages"
+            ? await this.callAnthropic(resolved, input, timeoutMs, startedAt)
+            : await this.callOpenAiChat(resolved, input, timeoutMs, startedAt);
+        if (!result) {
+          const fallback = this.recordFailure(resolved.provider, resolved.model, new Error("empty or malformed classifier response"), this.now() - startedAt);
+          return { classification: null, fallback };
+        }
+        this.recordSuccess(resolved.provider);
+        this.writeCache(key, result);
+        return { classification: result };
+      } catch (error) {
+        const fallback = this.recordFailure(resolved.provider, resolved.model, error, this.now() - startedAt);
+        return { classification: null, fallback };
+      } finally {
+        this.inflight.delete(key);
       }
-      this.recordSuccess(resolved.provider);
-      return result;
-    } catch (error) {
-      this.recordFailure(resolved.provider, resolved.model, error, this.now() - startedAt);
-      return null;
-    }
+    })();
+
+    this.inflight.set(key, promise);
+    return promise;
   }
 
   async test(override: PermissionClassifierCallOverride = {}): Promise<PermissionClassifierTestResult> {
@@ -592,6 +742,7 @@ export class PermissionClassifier {
           error: `${spec.label} returned an empty or malformed classification.`,
         };
       }
+      this.recordSuccess(resolved.provider);
       return {
         ok: true,
         provider: resolved.provider,
@@ -629,7 +780,11 @@ export class PermissionClassifier {
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!response.ok) {
-      throw new ClassifierHttpError(`TypeSafe Jev HTTP ${response.status}`, response.status);
+      throw new ClassifierHttpError(
+        `TypeSafe Jev HTTP ${response.status}`,
+        response.status,
+        parseRetryAfterMs(response.headers?.get?.("retry-after"), this.now()),
+      );
     }
     const payload = await response.json();
     return parseJevSystemOneResponse(payload, {
@@ -662,7 +817,11 @@ export class PermissionClassifier {
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!response.ok) {
-      throw new ClassifierHttpError(`${CLASSIFIER_PROVIDERS[resolved.provider].label} HTTP ${response.status}`, response.status);
+      throw new ClassifierHttpError(
+        `${CLASSIFIER_PROVIDERS[resolved.provider].label} HTTP ${response.status}`,
+        response.status,
+        parseRetryAfterMs(response.headers?.get?.("retry-after"), this.now()),
+      );
     }
     const payload = await response.json() as {
       choices?: Array<{ message?: { content?: unknown } }>;
@@ -701,7 +860,11 @@ export class PermissionClassifier {
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!response.ok) {
-      throw new ClassifierHttpError(`Anthropic HTTP ${response.status}`, response.status);
+      throw new ClassifierHttpError(
+        `Anthropic HTTP ${response.status}`,
+        response.status,
+        parseRetryAfterMs(response.headers?.get?.("retry-after"), this.now()),
+      );
     }
     const payload = await response.json() as {
       content?: Array<{ type?: unknown; text?: unknown }>;

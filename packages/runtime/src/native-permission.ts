@@ -162,9 +162,14 @@ export type NativePermissionDeps = {
     mode: "allow_now" | "delay" | "hold";
     delayMs?: number;
     classifier?: JevPermissionClassification;
+    classifierFallback?: string;
   }>;
   /** Called only when Scout actually returns an immediate allow or deny to the hook. */
-  onSupervisorDecision?: (ask: NativePermissionAsk, verdict: PermissionSupervisorVerdict) => void;
+  onSupervisorDecision?: (
+    ask: NativePermissionAsk,
+    verdict: PermissionSupervisorVerdict,
+    telemetry?: { classifier?: JevPermissionClassification; classifierFallback?: string },
+  ) => void;
   /** Optional fast-path allow-cache TTL (seconds) returned when no escalation and no policy applies. */
   allowCacheSeconds?: (ask: NativePermissionAsk) => number | undefined;
   notify?: (input: { requestId: string; prompt: ManagedPermissionPrompt; actorId: string; view: AgentNotificationView }) => void;
@@ -325,14 +330,26 @@ export class NativePermissionRequests {
       let autoApplyVerdict: PermissionSupervisorVerdict | undefined;
       let classifier: JevPermissionClassification | undefined;
       if (claudeVerdict?.act === "continue") {
-        const review = this.deps.reviewAutoContinue
+        type AutoContinueReview = {
+          mode: "allow_now" | "delay" | "hold";
+          delayMs?: number;
+          classifier?: JevPermissionClassification;
+          classifierFallback?: string;
+        };
+        const review: AutoContinueReview = this.deps.reviewAutoContinue
           ? await this.deps.reviewAutoContinue(ask, claudeVerdict).catch((error) => {
             console.warn(`[openscout-runtime] permission auto-continue review failed; proceeding normally: ${error instanceof Error ? error.message : String(error)}`);
-            return { mode: "allow_now" as const };
+            return { mode: "allow_now" as const, classifierFallback: "review_error" };
           })
           : { mode: "allow_now" as const };
         if (review.mode === "allow_now") {
-          this.deps.onSupervisorDecision?.(ask, claudeVerdict);
+          const telemetry = review.classifier || review.classifierFallback
+            ? {
+              ...(review.classifier ? { classifier: review.classifier } : {}),
+              ...(review.classifierFallback ? { classifierFallback: review.classifierFallback } : {}),
+            }
+            : undefined;
+          this.deps.onSupervisorDecision?.(ask, claudeVerdict, telemetry);
           return { decision: "allow", reason: claudeVerdict.reason, grant: claudeVerdict.grant };
         }
         classifier = review.classifier;

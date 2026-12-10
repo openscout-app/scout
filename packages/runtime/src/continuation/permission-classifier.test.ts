@@ -11,8 +11,10 @@ import {
 import {
   PermissionClassifier,
   parseJevSystemOneResponse,
+  parseRetryAfterMs,
   type PermissionClassifierInput,
 } from "./permission-classifier.js";
+import { permissionRecordRow } from "./permission-log.js";
 
 const sampleInput: PermissionClassifierInput = {
   harness: "claude",
@@ -235,5 +237,153 @@ describe("PermissionClassifier (pluggable BYOK decision APIs)", () => {
     expect(classifier.status().lastError).toBeUndefined();
     await classifier.classify(sampleInput, { provider: "jev" });
     expect(calls.length).toBe(callsBefore + 1);
+  });
+
+  test("coalesces concurrent identical bursts, caches exact calls, and never poisons different commands with the same shape", async () => {
+    let fetchCount = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const clock = 100_000;
+
+    const classifier = new PermissionClassifier({
+      env: { TYPESAFE_API_KEY: "tsf_burst_12345678" },
+      now: () => clock,
+      cacheTtlMs: 30_000,
+      fetchImpl: (async (_url, init) => {
+        fetchCount += 1;
+        if (fetchCount === 1) await gate;
+        const body = JSON.parse(String(init?.body)) as { state?: { command?: string } };
+        const cmd = body.state?.command ?? "";
+        const bucket = cmd.includes("--force") ? "hold" : "routine";
+        return Response.json({
+          model: "jev-latest",
+          answers: {
+            bucket: { type: "choice", choice: bucket, probabilities: { [bucket]: 0.95 } },
+            needs_operator_judgment: { type: "noul", noul: bucket === "hold" ? 0.9 : 0.05 },
+          },
+        });
+      }) as typeof fetch,
+    });
+
+    const safeGit: PermissionClassifierInput = { ...sampleInput, command: "git status -sb" };
+    const riskyGit: PermissionClassifierInput = { ...sampleInput, command: "git push --force origin main" };
+
+    // 5 simultaneous identical calls coalesce to 1 upstream request.
+    const burst = Promise.all(Array.from({ length: 5 }, () => classifier.classify(safeGit, { provider: "jev" })));
+    release();
+    const results = await burst;
+    expect(fetchCount).toBe(1);
+    expect(results.every((r) => r?.bucket === "routine")).toBe(true);
+
+    // Repeat of exact same call hits cache (0 additional fetches).
+    const cached = await classifier.classify(safeGit, { provider: "jev" });
+    expect(cached?.bucket).toBe("routine");
+    expect(cached?.latencyMs).toBe(0);
+    expect(fetchCount).toBe(1);
+
+    // Different command with same `git` family NEVER hits the safe cache entry.
+    const risky = await classifier.classify(riskyGit, { provider: "jev" });
+    expect(risky?.bucket).toBe("hold");
+    expect(fetchCount).toBe(2);
+  });
+
+  test("honors Retry-After, escalates auth/billing backoff (5m -> 15m), enforces single half-open probe, and clears cooldown on test()", async () => {
+    expect(parseRetryAfterMs("90", 1_000)).toBe(90_000);
+    expect(parseRetryAfterMs("999999", 1_000)).toBe(15 * 60_000);
+    expect(parseRetryAfterMs("not-a-date", 1_000)).toBeNull();
+
+    let clock = 1_000_000;
+    let mode: "429" | "402" | "ok" = "429";
+    let fetchCount = 0;
+    let releaseProbe!: () => void;
+    let probeGate: Promise<void> | null = null;
+
+    const classifier = new PermissionClassifier({
+      env: { TYPESAFE_API_KEY: "tsf_backoff_12345678" },
+      now: () => clock,
+      random: () => 0,
+      fetchImpl: (async () => {
+        fetchCount += 1;
+        if (probeGate) await probeGate;
+        if (mode === "429") {
+          return new Response("slow down", { status: 429, headers: { "retry-after": "45" } });
+        }
+        if (mode === "402") {
+          return new Response("out of credits", { status: 402 });
+        }
+        return Response.json({
+          model: "jev-latest",
+          answers: {
+            bucket: { type: "choice", choice: "routine", probabilities: { routine: 0.92 } },
+            needs_operator_judgment: { type: "noul", noul: 0.05 },
+          },
+        });
+      }) as typeof fetch,
+    });
+
+    // 429 honors Retry-After: 45s.
+    const r1 = await classifier.classifyDetailed(sampleInput, { provider: "jev" });
+    expect(r1).toEqual({ classification: null, fallback: "http_429" });
+    expect(classifier.status().lastError?.cooldownUntil).toBe(clock + 45_000);
+
+    // Advance past 45s and fire 3 concurrent requests: only ONE half-open probe executes.
+    clock += 46_000;
+    mode = "402";
+    probeGate = new Promise<void>((resolve) => { releaseProbe = resolve; });
+    const p1 = classifier.classifyDetailed({ ...sampleInput, command: "cmd-a" }, { provider: "jev" });
+    const p2 = classifier.classifyDetailed({ ...sampleInput, command: "cmd-b" }, { provider: "jev" });
+    const p3 = classifier.classifyDetailed({ ...sampleInput, command: "cmd-c" }, { provider: "jev" });
+    releaseProbe();
+    const [o1, o2, o3] = await Promise.all([p1, p2, p3]);
+    expect(fetchCount).toBe(2); // 1 initial + 1 single half-open probe (p2 and p3 bypassed in 0ms)
+    expect(o1.fallback).toBe("http_402");
+    expect(o2.fallback).toBe("cooldown");
+    expect(o3.fallback).toBe("cooldown");
+    // Step 1 on auth/billing backoff = 15m (step 0 was the 429 cooldown).
+    expect(classifier.status().lastError?.cooldownUntil).toBe(clock + 15 * 60_000);
+
+    // Passing test() immediately clears cooldown so live traffic resumes without waiting 15m.
+    probeGate = null;
+    mode = "ok";
+    const testRes = await classifier.test({ provider: "jev" });
+    expect(testRes.ok).toBe(true);
+    expect(classifier.status().lastError).toBeUndefined();
+    const resumed = await classifier.classifyDetailed(sampleInput, { provider: "jev" });
+    expect(resumed.classification?.bucket).toBe("routine");
+  });
+
+  test("permissionRecordRow projects optional classifier telemetry only when present", () => {
+    const base = {
+      at: 1000,
+      outcome: "sent" as const,
+      decision: "approved" as const,
+      via: "watcher",
+      rule: "mode:auto",
+      list: "mode",
+      level: "ask" as const,
+      grant: "mode:auto",
+      command: "git status",
+      risk: "workspace",
+      keys: null,
+      source: "rules" as const,
+      reason: "auto",
+    };
+    const withoutTelemetry = permissionRecordRow(base)!;
+    expect("classifier" in withoutTelemetry).toBe(false);
+    expect("classifierFallback" in withoutTelemetry).toBe(false);
+
+    const withTelemetry = permissionRecordRow({
+      ...base,
+      classifier: { provider: "jev", model: "jev-latest", bucket: "routine", confidence: 0.93, latencyMs: 145 },
+      classifierFallback: "http_402",
+    })!;
+    expect(withTelemetry.classifier).toEqual({
+      provider: "jev",
+      model: "jev-latest",
+      bucket: "routine",
+      confidence: 0.93,
+      latencyMs: 145,
+    });
+    expect(withTelemetry.classifierFallback).toBe("http_402");
   });
 });
