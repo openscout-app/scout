@@ -108,6 +108,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "roster", summary: "Roster codes (OS-003): list, set project codes, import, resolve" },
   { name: "wait", summary: "Wait for a task by invocation, flight, message, or ref" },
   { name: "flight", summary: "Follow an existing task" },
+  { name: "work", summary: "Inspect and manage declarative work lifecycles (list, put)" },
   { name: "work-retry", summary: "Retry a failed run in a fresh session with an idempotent attempt" },
   { name: "worktree", summary: "Inspect or remove clean, merged Scout worktrees in one project" },
   { name: "worktrees", summary: "Show or run the retirement of idle, clean, merged agent worktrees" },

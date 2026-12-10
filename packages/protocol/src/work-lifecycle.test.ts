@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
+  BUILTIN_WORK_LIFECYCLES,
   DEFAULT_WORK_LIFECYCLE,
+  DESIGN_SWEEP_WORK_LIFECYCLE,
+  DEV_REVIEW_WORK_LIFECYCLE,
   WORK_LIFECYCLE_SCHEMA,
   compileWorkLifecycle,
   decideWorkMove,
@@ -239,5 +242,47 @@ describe("work lifecycle", () => {
       transitions: [...capped.transitions, { from: "authoring", to: "authoring" }],
     };
     expect(validateWorkLifecycle(selfLoop).some((err) => err.includes("self-loop"))).toBe(true);
+  });
+
+  test("built-in presets validate, compile, and enforce calibration and approval checks", () => {
+    expect(BUILTIN_WORK_LIFECYCLES.map((entry) => entry.id)).toEqual([
+      "scout.default",
+      "scout.design-sweep",
+      "scout.dev-review",
+    ]);
+    for (const preset of BUILTIN_WORK_LIFECYCLES) {
+      expect(validateWorkLifecycle(preset)).toEqual([]);
+      const compiled = compileWorkLifecycle(preset);
+      expect(workLifecycleToXState(compiled)).toMatchObject({ id: preset.id });
+    }
+
+    const sweep = compileWorkLifecycle(DESIGN_SWEEP_WORK_LIFECYCLE);
+    // Representative page starts directly from inventory without waiting for calibration.
+    const representative = item({ state: "open", ownerId: "opus-1" });
+    expect(decideWorkMove(sweep, { item: representative, to: "authoring", moverId: "opus-1" }).verdict).toBe("allow");
+
+    // Sibling page in ready is held until calibration_approved opens.
+    const sibling = item({
+      state: "open",
+      ownerId: "opus-2",
+      placement: { lifecycleId: sweep.id, lifecycleVersion: sweep.version, station: "ready", revision: 1, movedAt: 10 },
+    });
+    expect(decideWorkMove(sweep, { item: sibling, to: "authoring", moverId: "opus-2", openGates: [] }).verdict).toBe("hold");
+    expect(decideWorkMove(sweep, {
+      item: sibling,
+      to: "authoring",
+      moverId: "opus-2",
+      openGates: ["calibration_approved"],
+    }).verdict).toBe("allow");
+
+    // Dev review holds review until current-round check_result exists.
+    const dev = compileWorkLifecycle(DEV_REVIEW_WORK_LIFECYCLE);
+    const verifying = item({
+      state: "working",
+      ownerId: "codex-1",
+      placement: { lifecycleId: dev.id, lifecycleVersion: dev.version, station: "verifying", revision: 2, movedAt: 20 },
+    });
+    expect(decideWorkMove(dev, { item: verifying, to: "review", moverId: "codex-1", currentRoundEvidence: [] }).verdict).toBe("hold");
+    expect(decideWorkMove(dev, { item: verifying, to: "review", moverId: "codex-1", currentRoundEvidence: ["check_result"] }).verdict).toBe("allow");
   });
 });

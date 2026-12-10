@@ -52,6 +52,7 @@ export type ScoutCommandName =
   | "home"
   | "storage"
   | "flight"
+  | "work"
   | "work-retry"
   | "worktree"
   | "worktrees"
@@ -207,6 +208,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./instance.ts")).runInstanceCommand;
     case "flight":
       return (await import("./flight.ts")).runFlightCommand;
+    case "work":
+      return (await import("./work.ts")).runWorkCommand;
     case "work-retry":
       return (await import("./work-retry.ts")).runWorkRetryCommand;
     case "worktree":
