@@ -101,6 +101,57 @@ describe("parseContinuationDialog", () => {
       [3, "deny", false],
     ]);
   });
+
+  test("extracts multi-line Bash commands taller than 12 lines without picking up Claude's variable warning", () => {
+    const longBashPrompt = [
+      " Bash command",
+      "",
+      "   cd /repo &&",
+      "   for f in a.ts",
+      "     b.ts",
+      "     c.ts",
+      "     d.ts",
+      "     e.ts",
+      "     f.ts",
+      "     g.ts",
+      "     h.ts",
+      "     i.ts",
+      "     j.ts",
+      "   do git show HEAD:$f > /tmp/$(basename $f);",
+      "   done;",
+      "   grep -n foo /tmp/*.ts",
+      "",
+      " A variable in this command can't be checked before it runs",
+      "",
+      " Do you want to proceed?",
+      " ❯ 1. Yes",
+      "   2. No",
+      "",
+      " Esc to cancel · Tab to amend",
+    ].join("\n");
+    const dialog = parseContinuationDialog(longBashPrompt);
+    expect(dialog).toMatchObject({
+      kind: "permission",
+      live: true,
+      action: "bash",
+      commandExact: false,
+    });
+    expect(dialog.command).toContain("cd /repo &&");
+    expect(dialog.command).not.toContain("A variable in this command can't be checked before it runs");
+  });
+
+  test("never surfaces Claude's variable safety warning as the command when the header scrolled off", () => {
+    const scrolledHeader = [
+      "   grep -n foo /tmp/*.ts",
+      " A variable in this command can't be checked before it runs",
+      " Do you want to proceed?",
+      " ❯ 1. Yes",
+      "   2. No",
+      " Esc to cancel",
+    ].join("\n");
+    const dialog = parseContinuationDialog(scrolledHeader);
+    expect(dialog.command).toBe("grep -n foo /tmp/*.ts");
+  });
 });
 
 describe("classifyContinuationRisk", () => {
