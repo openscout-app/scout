@@ -13,7 +13,7 @@ export type HistoricalPermission = {
   choices: Choice[]; answer: string | null; outcome: string; rules: string[]; savedRules: string[];
 };
 type Lookup = (id: string) => CollaborationRecord | undefined;
-const labels = new Map([["once", "Allow once"], ["project", "Always allow"], ["deny", "Deny"]]);
+const labels = new Map([["once", "Allow once"], ["project", "Save project rule"], ["user", "Save to user settings"], ["deny", "Deny"]]);
 const object = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 

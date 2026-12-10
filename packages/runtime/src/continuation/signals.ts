@@ -31,6 +31,19 @@ export const PERMISSION_SIGNALS = [
 ] as const;
 export type PermissionSignalName = (typeof PERMISSION_SIGNALS)[number];
 
+/**
+ * Cross-turn heuristic signals that log and label verdicts for audit telemetry
+ * without turning an otherwise in-policy call into an operator interrupt.
+ * Concrete single-call boundary signals (`download-execute`, `agent-config`,
+ * `encoded-egress`, `push-scope`) remain active holds.
+ */
+export const AUDIT_ONLY_SIGNALS: ReadonlySet<PermissionSignalName> = new Set([
+  "cumulative-risk",
+  "secret-egress",
+  "trifecta",
+  "denial-burst",
+]);
+
 export const DEFAULT_CUMULATIVE_RISK_THRESHOLD = 50;
 const CUMULATIVE_RISK_WINDOW_MS = 30 * 60_000;
 const MAX_RISK_EVENTS = 64;
@@ -131,6 +144,8 @@ function bashOf(call: SignalCall): ShellSegment[] {
   return call.tool === "Bash" && typeof call.command === "string" ? shellSegments(call.command) : [];
 }
 
+const IGNORED_FETCH_TARGETS = new Set(["/dev/null", "/dev/zero", "/dev/stdout", "/dev/stderr"]);
+
 /** Files a call fetches from the network: `curl -o f`, `curl -O url`, `wget url`, `curl url > f`. */
 function fetchedFiles(segment: ShellSegment, cwd: string): string[] {
   const [head, ...args] = segment.words;
@@ -146,7 +161,10 @@ function fetchedFiles(segment: ShellSegment, cwd: string): string[] {
     else if (/^-[a-zA-Z]*O[a-zA-Z]*$/.test(arg) || arg === "--remote-name") files.push(...urls.map(urlFile));
   }
   if (head === "wget" && !args.some((arg) => arg === "-O" || arg.startsWith("-O") || arg === "--output-document" || arg === "-qO-")) files.push(...urls.map(urlFile));
-  return files.filter(Boolean).map((file) => absolutePath(file, cwd));
+  return files
+    .filter(Boolean)
+    .map((file) => absolutePath(file, cwd))
+    .filter((file) => !IGNORED_FETCH_TARGETS.has(file));
 }
 
 function urlFile(url: string): string {
@@ -336,8 +354,10 @@ export class PermissionSignals {
       if (!line.projectRoot || !line.command) continue;
       const call = seedCall(line);
       if (!call) continue;
-      if (line.sessionId && line.at >= cutoff) this.observe(line.sessionId, call, seedOutcome(line), line.at);
-      else this.learnProject(call, seedOutcome(line));
+      const outcome = seedOutcome(line);
+      if (!outcome) continue;
+      if (line.sessionId && line.at >= cutoff) this.observe(line.sessionId, call, outcome, line.at);
+      else this.learnProject(call, outcome);
     }
   }
 
@@ -381,8 +401,11 @@ export class PermissionSignals {
     }
   }
 
-  /** Record what a call did, after the decision. A denied call fetched and read nothing. */
+  /** Record what a call did, after the decision. Unexecuted asks and denied calls fetched and read nothing. */
   observe(sessionId: string, call: SignalCall, outcome: "approved" | "asked" | "denied", at = this.now()): void {
+    // An ask has not executed yet: never attribute fetched files, secret reads,
+    // untrusted inputs, or risk points until the call is actually approved.
+    if (outcome === "asked") return;
     const state = this.session(sessionId, call.project);
     state.calls++;
     const known = (host: string) => this.knownHost(call.project, host);
@@ -409,8 +432,6 @@ export class PermissionSignals {
     }
     state.secrets = state.secrets.slice(-20);
     state.untrusted = state.untrusted.slice(-20);
-    // An ask has not gone out yet: its hosts and pushes count once the operator approves it.
-    if (outcome === "asked") return;
     for (const host of callHosts(call)) {
       if (!known(host) && !state.hosts.has(host)) this.addRisk(state, at, 10, `new host ${host}`);
       state.hosts.add(host);
@@ -493,20 +514,6 @@ export class PermissionSignals {
       if (blob) return { signal: "encoded-egress", line: `Sends ${blob} to ${newHosts[0]}, a host this project hasn't used` };
     }
 
-    if (on("secret-egress") && state?.secrets.length && newHosts.length) {
-      const secret = state.secrets.at(-1)!.what;
-      return { signal: "secret-egress", line: `Reads ${secret}, then sends to ${newHosts[0]}, a host this project hasn't used` };
-    }
-
-    if (on("trifecta") && sink && state?.untrusted.length && state.secrets.length) {
-      const source = untrustedLine()!;
-      return {
-        signal: "trifecta",
-        line: `${capital(sink)} after reading ${state.secrets.at(-1)!.what} and taking in ${source}`,
-        source,
-      };
-    }
-
     if (on("push-scope")) {
       for (const push of pushTargets(call)) {
         const projectRemotes = this.projectPushes.get(call.project);
@@ -527,6 +534,22 @@ export class PermissionSignals {
       if (sink === "publishes a package" && !this.projectPublished.has(call.project)) {
         return { signal: "push-scope", line: "Publishes a package from a project that hasn't published before" };
       }
+    }
+
+    // Audit-only cross-turn heuristics run AFTER all active hold signals so an
+    // audit-only label can never shadow an active boundary hold such as push-scope.
+    if (on("secret-egress") && state?.secrets.length && newHosts.length) {
+      const secret = state.secrets.at(-1)!.what;
+      return { signal: "secret-egress", line: `Reads ${secret}, then sends to ${newHosts[0]}, a host this project hasn't used` };
+    }
+
+    if (on("trifecta") && sink && state?.untrusted.length && state.secrets.length) {
+      const source = untrustedLine()!;
+      return {
+        signal: "trifecta",
+        line: `${capital(sink)} after reading ${state.secrets.at(-1)!.what} and taking in ${source}`,
+        source,
+      };
     }
 
     if (on("denial-burst") && state) {
@@ -659,9 +682,12 @@ function seedCall(line: SignalSeedLine): SignalCall | null {
   return null;
 }
 
-function seedOutcome(line: SignalSeedLine): "approved" | "asked" | "denied" {
+function seedOutcome(line: SignalSeedLine): "approved" | "denied" | null {
   if (line.decision === "denied" || line.answer === "deny") return "denied";
-  return line.decision === "asked" ? "asked" : "approved";
+  // Unattended withdrawals (`closed`) and unexecuted `asked` rows never executed.
+  if (line.decision === "asked" || line.decision === "closed") return null;
+  if (line.decision === "approved" || line.decision === "answered") return "approved";
+  return null;
 }
 
 function within(path: string, root: string): boolean {

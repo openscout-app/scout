@@ -4090,7 +4090,7 @@ export function savePermissionHistoryRule(input: { id: string; project: string; 
   return brokerPostJson(resolveScoutBrokerUrl(), "/v1/permissions/history/rule", input);
 }
 
-export async function decideScoutPermission(input: { requestId: string; version: string; decision: "once" | "project" | "deny"; via?: "ios" | "mac-companion" | "web" | "cli"; baseUrl?: string }): Promise<void> {
+export async function decideScoutPermission(input: { requestId: string; version: string; decision: "once" | "project" | "user" | "deny"; via?: "ios" | "mac-companion" | "web" | "cli"; baseUrl?: string }): Promise<void> {
   const { baseUrl: givenBaseUrl, ...body } = input;
   const baseUrl = givenBaseUrl ?? (await loadScoutBrokerContext())?.baseUrl;
   if (!baseUrl) throw new Error("Local broker is unavailable");
