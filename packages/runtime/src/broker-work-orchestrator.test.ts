@@ -12,6 +12,7 @@ import type {
   WorkRunSummary,
   WorkStartResponse,
 } from "@openscout/protocol";
+import { validateCollaborationRecord } from "@openscout/protocol";
 
 import { createBrokerHttpRouter } from "./broker-http-router.js";
 import { BrokerWorkOrchestrator, createDaemonWorkFlightCanceller } from "./broker-work-orchestrator.js";
@@ -178,7 +179,7 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       runs,
       defaultProjectPath: () => "/tmp/project",
       followUrlBase: () => "http://127.0.0.1:43120",
-      upsertWorkItem: async (record) => { workItems.set(record.id, record); },
+      upsertWorkItem: async (record) => { expect(validateCollaborationRecord(record)).toEqual([]); workItems.set(record.id, record); },
       getWorkItem: (id) => workItems.get(id),
       acceptDelivery: async (req) => {
         seq += 1;
@@ -716,7 +717,7 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       operatorActorId: "operator",
       runs,
       defaultProjectPath: () => "/tmp/project",
-      upsertWorkItem: async (record) => { workItems.set(record.id, record); },
+      upsertWorkItem: async (record) => { expect(validateCollaborationRecord(record)).toEqual([]); workItems.set(record.id, record); },
       getWorkItem: (id) => workItems.get(id),
       acceptDelivery: async (req) => {
         seq += 1;
@@ -827,7 +828,7 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       operatorActorId: "operator",
       runs,
       defaultProjectPath: () => "/tmp/project",
-      upsertWorkItem: async (record) => { workItems.set(record.id, record); },
+      upsertWorkItem: async (record) => { expect(validateCollaborationRecord(record)).toEqual([]); workItems.set(record.id, record); },
       getWorkItem: (id) => workItems.get(id),
       acceptDelivery: async (req) => {
         seq += 1;
@@ -994,7 +995,7 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       operatorActorId: "operator",
       runs,
       defaultProjectPath: () => "/tmp/project",
-      upsertWorkItem: async (record) => { workItems.set(record.id, record); },
+      upsertWorkItem: async (record) => { expect(validateCollaborationRecord(record)).toEqual([]); workItems.set(record.id, record); },
       getWorkItem: (id) => workItems.get(id),
       acceptDelivery: async (req) => {
         const invocation: InvocationRequest = {
@@ -1069,7 +1070,7 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       operatorActorId: "operator",
       runs,
       defaultProjectPath: () => "/tmp/project",
-      upsertWorkItem: async (record) => { workItems.set(record.id, record); },
+      upsertWorkItem: async (record) => { expect(validateCollaborationRecord(record)).toEqual([]); workItems.set(record.id, record); },
       getWorkItem: (id) => workItems.get(id),
       acceptDelivery: async () => ({
         accepted: true,
@@ -1106,7 +1107,7 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       operatorActorId: "operator",
       runs,
       defaultProjectPath: () => "/tmp/project",
-      upsertWorkItem: async (record) => { workItems.set(record.id, record); },
+      upsertWorkItem: async (record) => { expect(validateCollaborationRecord(record)).toEqual([]); workItems.set(record.id, record); },
       getWorkItem: (id) => workItems.get(id),
       acceptDelivery: async () => ({ accepted: true } as ScoutDeliverResponse),
       cancelFlight: async (flightId) => {
