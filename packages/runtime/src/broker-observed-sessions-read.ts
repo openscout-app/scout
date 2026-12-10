@@ -66,7 +66,7 @@ export function buildObservedSessionInventory(deps: ObservedSessionReadDeps, lim
 }
 
 /** A complete bounded lookup never silently picks between unlike identity kinds. */
-export function selectObservedSession(inventory: ObservedSessionInventory, url: URL): ObservedSessionRead {
+export function selectObservedSession(inventory: ObservedSessionInventory, url: URL, options: { allowStaleSource?: boolean } = {}): ObservedSessionRead {
   const ref = url.searchParams.get("ref"), nodeId = url.searchParams.get("nodeId"), harness = url.searchParams.get("harness"), nativeSessionId = url.searchParams.get("nativeSessionId");
   if (ref !== null && (nodeId !== null || harness !== null || nativeSessionId !== null)) throw new ObservedSessionReadError(400, "mixed_session_selector");
   let matches: ObservedSessionRead[];
@@ -91,7 +91,10 @@ export function selectObservedSession(inventory: ObservedSessionInventory, url: 
     inventory.availability === "available" && !inventory.coverage.truncated ? "session_not_observed" : "session_inventory_unavailable");
   const row = matches[0];
   if (row.identityConflict) throw new ObservedSessionReadError(409, "ambiguous_session_identity", matches.map(row => ({ kind: "observed_session", identity: row.identity })));
-  if (row.availability !== "available") throw new ObservedSessionReadError(503, "session_source_unavailable");
+  // Readers that open the transcript file themselves (brief, materials) can
+  // serve a remembered session when the last scan was indeterminate
+  // ("unknown"); a failed scan ("unavailable") never falls back to the file.
+  if (row.availability !== "available" && !(options.allowStaleSource && row.availability === "unknown")) throw new ObservedSessionReadError(503, "session_source_unavailable");
   return row;
 }
 

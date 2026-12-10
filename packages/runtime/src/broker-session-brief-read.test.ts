@@ -336,6 +336,27 @@ describe("createSessionBriefRead", () => {
     });
   });
 
+  test("reads a remembered session from its transcript when the harness scan is indeterminate, never when it failed", async () => {
+    const path = writeJsonl([
+      { type: "system", subtype: "init", session_id: "idle-1", cwd: root, timestamp: "2026-06-15T12:00:00Z" },
+    ]);
+    const entry = transcriptEntry({ source: "claude", sessionId: "idle-1", transcriptPath: path });
+    const readWith = (availability: "unknown" | "unavailable") => createSessionBriefRead({
+      nodeId: "node-1",
+      now: () => BASE_NOW_MS,
+      readCache: () => makeCache([entry], [{ harness: "claude", availability }]),
+      readWorkspaceFootprint: async () => STUB_WORKSPACE,
+    });
+    const exact = new URL("http://local/v1/observed-sessions/brief?nodeId=node-1&harness=claude&nativeSessionId=idle-1");
+
+    const stale = await readWith("unknown")(exact);
+    expect(stale.status).toBe(200);
+    expect((stale.body as ObservedSessionBrief).coverage.sourceStale).toBe(true);
+    expect((await readWith("unknown")(new URL("http://local/v1/observed-sessions/brief?ref=idle-1"))).status).toBe(200);
+
+    expect(await readWith("unavailable")(exact)).toMatchObject({ status: 503, body: { error: "session_source_unavailable" } });
+  });
+
   test("distinguishes waiting_for_approval, working (<30s open turn), idle (>=30s quiet), errored, and unknown", async () => {
     const secret = "ghp_secretApprovalToken1234567890";
     registerSecretValue(secret, "test:gh");

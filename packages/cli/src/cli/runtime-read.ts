@@ -56,9 +56,16 @@ export async function readScoutRuntimeJson<T>(context: Pick<ScoutCommandContext,
     try { code = JSON.parse(/returned \d+: (.*)$/s.exec(error.message)?.[1] ?? "").error; } catch {}
     // Status is part of the materials contract: identity_unverified at 409 and
     // 503 are not interchangeable. Never turn unavailable into empty data.
-    throw new ScoutCliError(`Scout runtime API request failed: HTTP ${error.status}${typeof code === "string" ? ` ${code}` : ""}`);
+    const hint = typeof code === "string" ? RUNTIME_ERROR_HINTS[code] : undefined;
+    throw new ScoutCliError(`Scout runtime API request failed: HTTP ${error.status}${typeof code === "string" ? ` ${code}` : ""}${hint ? ` (${hint})` : ""}`);
   }
 }
+
+const RUNTIME_ERROR_HINTS: Record<string, string> = {
+  session_source_unavailable: "the harness scan can't see this session right now; it may have ended or gone idle. Try `scout status <handle>`",
+  session_lookup_incomplete: "a harness scan is incomplete, so this ref can't be proven unique; pass --node and --harness with the session id",
+  session_inventory_unavailable: "Scout hasn't finished scanning harness sessions yet; retry in a few seconds",
+};
 
 /** Only explicit tuples can establish identity while link domains are incomplete. */
 export function parseObservedSessionSelector(args: string[]): ObservedSessionIdentity {

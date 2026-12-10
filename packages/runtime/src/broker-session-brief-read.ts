@@ -1424,7 +1424,7 @@ function resolveBriefSession(inventory: ObservedSessionInventory, url: URL): Obs
   const nativeSessionId = url.searchParams.get("nativeSessionId");
 
   if (ref === null) {
-    return selectObservedSession(inventory, url);
+    return selectObservedSession(inventory, url, { allowStaleSource: true });
   }
   if (nativeSessionId !== null) {
     throw new ObservedSessionReadError(400, "mixed_session_selector");
@@ -1472,7 +1472,7 @@ function resolveBriefSession(inventory: ObservedSessionInventory, url: URL): Obs
   exactUrl.searchParams.set("nodeId", target.identity.nodeId);
   exactUrl.searchParams.set("harness", target.identity.harness);
   exactUrl.searchParams.set("nativeSessionId", target.identity.nativeSessionId);
-  return selectObservedSession(inventory, exactUrl);
+  return selectObservedSession(inventory, exactUrl, { allowStaleSource: true });
 }
 
 function findUniqueTranscriptForRow(
@@ -1550,6 +1550,7 @@ export function createSessionBriefRead(deps: SessionBriefReadDeps) {
           gitAvailable: workspace.available,
           redacted: true,
           scannedAt: nowMs,
+          ...(row.availability === "unknown" ? { sourceStale: true as const } : {}),
         },
       };
       return { status: 200, body };

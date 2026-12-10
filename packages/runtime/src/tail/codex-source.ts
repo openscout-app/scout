@@ -643,6 +643,9 @@ export const CodexSource: TranscriptSource = {
   discoverProcesses(): Promise<DiscoveredProcess[]> {
     return discoverCodexProcesses();
   },
+  // A readable sessions root can have no files inside the activity window;
+  // that is "nothing recent", not "can't tell".
+  discoveryAvailability: () => (codexSessionRoots().length ? "available" : "unknown"),
   discoverTranscripts(_processes: DiscoveredProcess[], scope: TailDiscoveryScope = "shallow"): DiscoveredTranscript[] {
     return discoverCodexTranscripts(scope);
   },
