@@ -38,6 +38,22 @@ export function resolveHerdrAgentName(env: NodeJS.ProcessEnv): string | null {
   return normalizeAgentSelectorSegment(env.HERDR_AGENT_NAME ?? "") || null;
 }
 
+/** Whether a sender id names the operator: `operator` or the configured operator name. */
+export function isOperatorSenderId(senderId: string): boolean {
+  const operatorName = resolveOperatorName().trim();
+  return senderId === "operator" || Boolean(operatorName && senderId === operatorName);
+}
+
+/**
+ * The named sender for a directory when no key proves the operator: the
+ * directory's agent, else the host harness, else "mcp". Never a person.
+ */
+export function directoryAgentSenderId(currentDirectory: string, env: NodeJS.ProcessEnv = process.env): string {
+  const directorySlug = normalizeAgentSelectorSegment(basename(currentDirectory));
+  const hostHarness = detectCodingAgentHost(env)?.harness;
+  return buildRelayAgentInstance(directorySlug || hostHarness || "mcp", currentDirectory).id;
+}
+
 export function resolveHumanAskSenderName(
   agentName: string | null | undefined,
   env: NodeJS.ProcessEnv = process.env,

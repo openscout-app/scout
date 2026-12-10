@@ -204,10 +204,12 @@ async function main() {
 /**
  * A person's own terminal signs with the instance's setup key, in memory only
  * (see operator-terminal-attribution.ts for who counts and which commands never do).
+ * Every command claims the operator only on a request that key signs.
  */
 async function adoptOperatorTerminalKeyFor(command: string, args: string[], env: NodeJS.ProcessEnv): Promise<void> {
   if (args.includes("--help") || args.includes("-h")) return;
-  const { adoptOperatorTerminalKey } = await import("./operator-terminal-attribution.ts");
+  const { adoptOperatorTerminalKey, installUnsignedOperatorClaimPolicy } = await import("./operator-terminal-attribution.ts");
+  installUnsignedOperatorClaimPolicy(env);
   await adoptOperatorTerminalKey(command, {
     env,
     stdinIsTty: Boolean(process.stdin.isTTY),

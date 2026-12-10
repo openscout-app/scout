@@ -1,7 +1,7 @@
 import { registerOperatorHubTools } from "./operator-hub.ts";
 import { boardInstructions, registerBoardApp } from "./apps/board-app.ts";
 import { resolveLocalMcpProfile, type LocalMcpProfile } from "./local-tool-profile.ts";
-import { claimedSessionHarness, claimedSessionId } from "../lib/core/broker/sender.js";
+import { claimedSessionHarness, claimedSessionId, directoryAgentSenderId, isOperatorSenderId } from "../lib/core/broker/sender.js";
 import { createHash, randomUUID } from "node:crypto";
 import { parseRosterAddress, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS, REPLY_POINT_STANCES, resolveRuntimeProfileFromTo, validateTaskAsk, validateTaskReply, WORK_PLAN_MODES, type AgentRosterTag, type ScoutTaskReply, type WorkPlanSpec, type WorkRunSummary, type WorkStartResponse } from "@openscout/protocol";
 import { requestScoutBrokerJson } from "@openscout/runtime/client";
@@ -427,17 +427,8 @@ function defaultMcpSenderId(env: NodeJS.ProcessEnv): string | undefined {
   return undefined;
 }
 
-function isMcpOperatorSender(senderId: string): boolean {
-  const operatorName = resolveOperatorName().trim();
-  return senderId === "operator" || Boolean(operatorName && senderId === operatorName);
-}
-
-/** The agent id an MCP session falls back to: its directory, else its harness. Never a person. */
-function mcpSessionAgentId(currentDirectory: string, env: NodeJS.ProcessEnv): string {
-  const directorySlug = normalizeAgentSelectorSegment(basename(currentDirectory));
-  const hostHarness = detectCodingAgentHost(env)?.harness;
-  return buildRelayAgentInstance(directorySlug || hostHarness || "mcp", currentDirectory).id;
-}
+const isMcpOperatorSender = isOperatorSenderId;
+const mcpSessionAgentId = directoryAgentSenderId;
 
 async function resolveMcpSenderId(
   deps: Pick<ScoutMcpDependencies, "resolveSenderId">,

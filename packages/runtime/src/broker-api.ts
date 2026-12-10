@@ -418,15 +418,62 @@ function adoptedKeySigns(baseUrl: string, method: string, path: string, body: st
   return adoptedBrokerAttributionRoutes.has(`${method.toUpperCase()} ${path.split("?")[0]}`);
 }
 
+/** Body fields the runtime reads as the sender's own claim (plus `caller.actorId`). */
+const SENDER_CLAIM_FIELDS = ["actorId", "requesterId", "senderId", "createdById", "askedById", "answeredById",
+  "assignedById", "revokedById", "requestedById"] as const;
+
+export type UnsignedOperatorClaimPolicy = {
+  /** Whether this claimed id names the operator. */
+  isOperatorClaim: (actorId: string) => boolean;
+  /** The named sender to claim instead on a request no key signs. */
+  replacement: () => string;
+};
+
+let unsignedOperatorClaimPolicy: UnsignedOperatorClaimPolicy | undefined;
+
+/**
+ * A client claims the operator only on a request a key signs. With a policy
+ * set, an unsigned request that claims the operator in a sender field claims
+ * the policy's named sender instead. Pass undefined to clear it.
+ */
+export function setUnsignedOperatorClaimPolicy(policy: UnsignedOperatorClaimPolicy | undefined): void {
+  unsignedOperatorClaimPolicy = policy;
+}
+
+/** Rewrite operator claims in sender fields: to the named sender when unsigned, to `operator` when signed. */
+function withOperatorClaimFor(body: unknown, policy: UnsignedOperatorClaimPolicy, signed: boolean): unknown {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return body;
+  let replacement: string | undefined;
+  const named = () => (replacement ??= signed ? "operator" : policy.replacement());
+  const record = body as Record<string, unknown>;
+  let next: Record<string, unknown> | undefined;
+  for (const field of SENDER_CLAIM_FIELDS) {
+    const value = record[field];
+    if (typeof value === "string" && policy.isOperatorClaim(value.trim()) && value !== named()) (next ??= { ...record })[field] = named();
+  }
+  const caller = record.caller;
+  if (caller && typeof caller === "object" && !Array.isArray(caller)) {
+    const actorId = (caller as Record<string, unknown>).actorId;
+    if (typeof actorId === "string" && policy.isOperatorClaim(actorId.trim()) && actorId !== named()) {
+      (next ??= { ...record }).caller = { ...(caller as Record<string, unknown>), actorId: named() };
+    }
+  }
+  return next ?? body;
+}
+
 async function withBrokerAttribution<T>(baseUrl: string, path: string, options: ScoutBrokerJsonRequestOptions<T>): Promise<ScoutBrokerJsonRequestOptions<T>> {
   if (options.headers?.["x-openscout-local-admin"]) return options;
   const method = options.method ?? (options.body === undefined ? "GET" : "POST");
-  const body = requestBody(options);
-  const adopted = adoptedBrokerAttributionKey && adoptedKeySigns(baseUrl, method, path, body)
+  const adopted = adoptedBrokerAttributionKey && adoptedKeySigns(baseUrl, method, path, requestBody(options))
     ? adoptedBrokerAttributionKey : undefined;
   const keyFile = adoptedBrokerAttributionKey ? undefined : process.env.OPENSCOUT_ATTRIBUTION_KEY_FILE;
   const key = adopted ?? (keyFile ? readLocalAdminKey(keyFile) : undefined);
+  if (unsignedOperatorClaimPolicy && options.body !== undefined) {
+    const rewritten = withOperatorClaimFor(options.body, unsignedOperatorClaimPolicy, Boolean(key));
+    if (rewritten !== options.body) options = { ...options, body: rewritten as typeof options.body };
+  }
   if (!key) return options;
+  const body = requestBody(options);
   let destinationKeyId = brokerAttributionAudiences.get(baseUrl);
   if (!destinationKeyId) {
     const { response } = await requestBrokerWire(baseUrl, "/v1/node", { method: "GET", signal: options.signal, socketPath: options.socketPath });
