@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -114,6 +114,11 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         expect(readSafeArtifactPreview(outsideFile, 24_000, { allowedRoots: [dir] }).ok).toBe(false);
         expect(readSafeArtifactPreview(escapeLink, 24_000, { allowedRoots: [dir] }).ok).toBe(false);
         expect(readSafeArtifactPreview(mdPath, 24_000, { allowedRoots: [dir] }).ok).toBe(true);
+
+        // A symlinked root that resolves to $HOME or / must be excluded after canonicalization.
+        const homeAlias = join(dir, "home-alias");
+        symlinkSync(homedir(), homeAlias);
+        expect(readSafeArtifactPreview(outsideFile, 24_000, { allowedRoots: [homeAlias, "/"] }).ok).toBe(false);
 
         // Bounded prefix read truncates large text files without returning the full body.
         const bigLog = join(dir, "big.log");
@@ -462,6 +467,19 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(queued.events.length).toBeGreaterThanOrEqual(2);
       expect(queued.events.some((e: any) => e.kind === "lifecycle" && String(e.summary).includes("Queued for designer.local"))).toBe(true);
       expect(queued.events.some((e: any) => e.kind === "waiting" && e.summary === "Waiting for designer to finish current turn")).toBe(true);
+
+      // 3. Both scout_artifact_preview and scout_viewport_snapshot enforce the same allowed preview roots
+      const outsidePath = "/etc/hosts";
+      const artBlocked = await client.callTool({
+        name: "scout_artifact_preview",
+        arguments: { path: outsidePath },
+      });
+      expect((artBlocked as any).structuredContent.ok).toBe(false);
+      const vpBlocked = await client.callTool({
+        name: "scout_viewport_snapshot",
+        arguments: { path: outsidePath },
+      });
+      expect((vpBlocked as any).structuredContent.preview).toBeUndefined();
     } finally {
       await client.close();
       await server.close();

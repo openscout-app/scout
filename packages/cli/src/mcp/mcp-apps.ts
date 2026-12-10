@@ -1,4 +1,5 @@
-import { closeSync, fstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, extname, relative, sep } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
@@ -567,6 +568,12 @@ export function detectBeforeAfterPairs(paths: readonly string[]): ScoutBeforeAft
 
 function resolveCanonicalRoots(roots?: readonly string[]): string[] {
   if (!roots?.length) return [];
+  let canonicalHome: string | null = null;
+  try {
+    canonicalHome = realpathSync(homedir());
+  } catch {
+    canonicalHome = null;
+  }
   const out: string[] = [];
   const seen = new Set<string>();
   for (const root of roots) {
@@ -574,6 +581,7 @@ function resolveCanonicalRoots(roots?: readonly string[]): string[] {
     if (!trimmed) continue;
     try {
       const canonical = realpathSync(trimmed);
+      if (canonical === "/" || (canonicalHome && canonical === canonicalHome)) continue;
       if (!seen.has(canonical)) {
         seen.add(canonical);
         out.push(canonical);
@@ -597,7 +605,8 @@ function isWithinAllowedRoots(realPath: string, canonicalRoots: readonly string[
 }
 
 function readBoundedPrefix(path: string, maxBytes: number): { buf: Buffer; size: number; isFile: boolean } {
-  const fd = openSync(path, "r");
+  const flags = constants.O_RDONLY | (typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0);
+  const fd = openSync(path, flags);
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) {
@@ -1149,6 +1158,16 @@ export function registerScoutMcpApps(
     },
   );
 
+  const readAuthorizedPreview = (filePath: string, maxBytes?: number): ScoutArtifactPreviewResult => {
+    const resolvedRoots =
+      typeof deps.allowedPreviewRoots === "function"
+        ? deps.allowedPreviewRoots()
+        : deps.allowedPreviewRoots;
+    return readSafeArtifactPreview(filePath, maxBytes, {
+      ...(resolvedRoots ? { allowedRoots: resolvedRoots } : {}),
+    });
+  };
+
   // 4. App-only safe artifact preview tool (images, code, markdown, metadata across all views)
   server.registerTool(
     "scout_artifact_preview",
@@ -1168,13 +1187,7 @@ export function registerScoutMcpApps(
       _meta: SCOUT_APP_ONLY_TOOL_META,
     },
     async ({ path, maxBytes }) => {
-      const resolvedRoots =
-        typeof deps.allowedPreviewRoots === "function"
-          ? deps.allowedPreviewRoots()
-          : deps.allowedPreviewRoots;
-      const preview = readSafeArtifactPreview(path, maxBytes, {
-        ...(resolvedRoots ? { allowedRoots: resolvedRoots } : {}),
-      });
+      const preview = readAuthorizedPreview(path, maxBytes);
       return {
         content: [
           {
@@ -1310,7 +1323,7 @@ export function registerScoutMcpApps(
       _meta: SCOUT_APP_ONLY_TOOL_META,
     },
     async ({ path, includeWindows }) => {
-      const preview = path ? readSafeArtifactPreview(path) : null;
+      const preview = path ? readAuthorizedPreview(path) : null;
       if (!deps.readViewport) {
         const sc = { ok: true, preview: preview?.ok ? preview : undefined, windows: [], displays: [] };
         return { content: [{ type: "text" as const, text: "Viewport snapshot ready." }], structuredContent: sc };
