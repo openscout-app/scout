@@ -19,6 +19,59 @@ export function renderScoutExtensionLines(installed: ScoutExtension[]): string {
   return [...known, ...others].join("\n");
 }
 
+const DETAIL_COMMAND_GROUPS: ReadonlyArray<{ title: string; commands: readonly string[] }> = [
+  {
+    title: "Coordinate & Swarms",
+    commands: ["ask", "work", "reply", "wait", "flight", "work-retry", "prompt", "run", "decision", "track"],
+  },
+  {
+    title: "Observe & Inspect",
+    commands: ["status", "radar", "peek", "latest", "check", "who", "hosts", "machines", "search", "tail", "watch", "label", "diff", "traces", "lifecycle", "quarantine"],
+  },
+  {
+    title: "Communication & Artifacts",
+    commands: ["show", "post", "chat", "room", "channel", "inbox", "match", "desk", "memory", "checkpoint", "voice"],
+  },
+  {
+    title: "Crew, Sessions & Worktrees",
+    commands: ["crew", "role", "card", "session", "here", "where", "locate", "whoami", "alias", "roster", "worktree", "worktrees", "up", "down", "ps", "restart"],
+  },
+  {
+    title: "Automation, Boards & Desktop",
+    commands: ["board", "observer", "workspace", "scope", "skills", "computer", "browser", "wm", "sandbox", "desktop", "app", "menu", "tui"],
+  },
+  {
+    title: "Setup, Mesh & Runtime",
+    commands: ["setup", "init", "doctor", "runtimes", "providers", "permissions", "hooks", "hub", "mcp", "mesh", "pair", "wag", "auth", "server", "web", "integration", "settings", "config", "env", "home", "storage", "instance", "statusline", "extensions", "install", "update", "uninstall", "report", "feedback", "completion", "help", "version"],
+  },
+];
+
+function renderGroupedDetailCommands(): string {
+  const primaries = listScoutPrimaryCommands();
+  const byName = new Map(primaries.map((command) => [command.name, command]));
+  const sections: string[] = [];
+
+  for (const group of DETAIL_COMMAND_GROUPS) {
+    const lines: string[] = [];
+    for (const name of group.commands) {
+      const command = byName.get(name);
+      if (!command) continue;
+      byName.delete(name);
+      lines.push(`    ${command.name.padEnd(13, " ")} ${command.summary}`);
+    }
+    if (lines.length > 0) {
+      sections.push(`  ${group.title}:\n${lines.join("\n")}`);
+    }
+  }
+
+  if (byName.size > 0) {
+    const rest = [...byName.values()].map((command) => `    ${command.name.padEnd(13, " ")} ${command.summary}`);
+    sections.push(`  Other:\n${rest.join("\n")}`);
+  }
+
+  return sections.join("\n\n");
+}
+
 export function renderScoutHelp(version = "0.2.19", detail = false, extensions: ScoutExtension[] = listScoutExtensions()): string {
   if (!detail) return [
     `scout ${version} — coordinate local AI agents`,
@@ -29,8 +82,9 @@ export function renderScoutHelp(version = "0.2.19", detail = false, extensions: 
     "",
     "Core:",
     "  ask          Send a task to an agent (--to, --harness, --operator, --fyi)",
+    "  work         Run multi-agent swarms (--swarm, --mode panel|relay|bakeoff|pool|sweep)",
     "  reply        Answer a task (--progress keeps it open)",
-    "  wait         Wait for a task to finish",
+    "  wait         Wait for a task or swarm to finish",
     "  latest       Recent activity across agents (live: radar, peek)",
     "",
     "Inspect:",
@@ -46,16 +100,13 @@ export function renderScoutHelp(version = "0.2.19", detail = false, extensions: 
     "",
     "Examples:",
     '  scout ask --harness codex "review this project"',
-    '  git diff | scout -p "review this"',
+    '  scout work --swarm "review auth middleware for race conditions"',
     "  scout status --all --blocked",
-    '  scout ask --operator "Ship to staging or prod?" --option staging --option prod',
     "",
     "Help: scout <command> --help | scout help --detail (all) | scout feedback",
     QUICK_LINKS,
   ].join("\n");
-  const commandLines = listScoutPrimaryCommands()
-    .map((command) => `  ${command.name.padEnd(12, " ")} ${command.summary}`)
-    .join("\n");
+  const commandLines = renderGroupedDetailCommands();
   const extensionLines = renderScoutExtensionLines(extensions);
   const deprecatedLines = listScoutDeprecatedCommands()
     .map((command) => `  ${command.name.padEnd(12, " ")} ${command.summary}`)

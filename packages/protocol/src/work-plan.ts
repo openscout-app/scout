@@ -99,7 +99,7 @@ export interface WorkPlanResolvedWorker {
   index: number;
   label: string;
   raw: string;
-  stageRole: "worker" | "synthesizer" | "stage" | "page";
+  stageRole: "worker" | "synthesizer" | "stage" | "page" | "item";
   stageIndex: number;
   resolutionSource: "crew" | "profile" | "runtime" | "agent" | "auto";
   role?: string | null;
@@ -110,6 +110,9 @@ export interface WorkPlanResolvedWorker {
   host?: string | null;
   agentTarget?: string | null;
   projectPath: string;
+  worktreePath?: string | null;
+  branchName?: string | null;
+  item?: string | null;
   workId?: string | null;
   invocationId?: string | null;
   flightId?: string | null;
@@ -142,6 +145,8 @@ export interface WorkStartResponse {
   topology: WorkTopology;
   workers: WorkPlanResolvedWorker[];
   synthesizer: WorkPlanResolvedWorker | null;
+  concurrency?: number | null;
+  worktrees?: boolean;
   warnings?: string[];
   sweep?: Record<string, unknown> | null;
 }
@@ -158,6 +163,8 @@ export interface WorkRunSummary {
   topology: WorkTopology;
   workers: WorkPlanResolvedWorker[];
   synthesizer: WorkPlanResolvedWorker | null;
+  concurrency?: number | null;
+  worktrees?: boolean;
   createdAt: number;
   updatedAt: number;
 }

@@ -289,7 +289,11 @@ import { ThreadEventPlane } from "./thread-events.js";
 import { invokeA2AHttpEndpoint } from "./a2a-http-endpoint.js";
 import { BrokerWorkLifecycleService, WorkLifecycleRegistry, placeRuntimeChange, workLifecycleDirectory } from "./broker-work-lifecycles.js";
 import { BrokerWorkSweepService } from "./broker-work-sweeps.js";
-import { BrokerWorkOrchestrator, createDaemonWorkFlightCanceller } from "./broker-work-orchestrator.js";
+import {
+  BrokerWorkOrchestrator,
+  createDaemonWorkFlightCanceller,
+  createGitBakeoffWorktreePreparer,
+} from "./broker-work-orchestrator.js";
 import { DesignSweepCoordinator } from "./vercel-board/design-sweep.js";
 import { WorkRunStore } from "./work-evidence.js";
 import { loadCrewState, resolveCrewRoleForAsk } from "./crew.js";
@@ -5236,6 +5240,7 @@ workOrchestrator = routeAliasDatabase
       workSweeps,
       acceptDelivery: (request) => deliveryAcceptanceService.accept(request),
       cancelFlight: cancelWorkPlanFlight,
+      prepareWorkerWorktree: createGitBakeoffWorktreePreparer(),
       upsertWorkItem: async (record) => { await recordCollaborationDurably(record); },
       getWorkItem: (workId) => runtime.collaborationRecord(workId),
       getFlight: (flightId) => journal.getFlight(flightId) ?? runtime.flight(flightId),

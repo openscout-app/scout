@@ -30,6 +30,7 @@ import { resolveBrokerControlUrl, resolveOpenScoutSupportPaths } from "@openscou
 
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { runWorkRetryCommand } from "./work-retry.ts";
 
 export const WORK_COMMAND_HELP = [
   "Usage:",
@@ -40,19 +41,23 @@ export const WORK_COMMAND_HELP = [
   "  scout work status <workId|runId> [--json]",
   "  scout work wait <workId|runId> [--timeout <sec>] [--json]",
   "  scout work cancel <workId|runId> [--reason <text>] [--json]",
+  "  scout work retry <workId> [--attempt <number>]",
   "  scout work approve|revision <runId> --page <route> --round <n> --proof <sha256> [options]",
   "  scout work lifecycle <list|put> [options]",
   "  scout work sweep <list|status|start|approve|revision> [options]",
   "",
-  "Run and manage multi-agent work (panels, relays, sweeps) and declarative lifecycles.",
+  "Run and manage multi-agent work (panel, relay, bakeoff, pool, sweep) and declarative lifecycles.",
   "",
   "Start options (`scout work --swarm ...` or `scout work start ...`):",
   "  --swarm                         Run as a multi-agent swarm (auto-picks crew/ready runtimes if --workers omitted)",
-  "  --mode <panel|relay|sweep>      Execution shape (default: panel; inferred from --rep/--pages for sweep)",
+  "  --mode <mode>                   Execution shape: panel (default), relay, bakeoff, pool, or sweep",
   "  --workers <w1,w2,...>           Comma-separated worker specs (roles, harnesses, profiles, RuntimeSpecs, @host)",
   "  --worker <spec>                 Add one worker spec (repeatable)",
-  "  --synthesize <spec>             Fan-in synthesizer target for panel mode (e.g. opus, codex/gpt-6.2-astra)",
+  "  --synthesize <spec>             Fan-in synthesizer / bake-off judge target (e.g. opus, codex/gpt-6.2-astra)",
   "  --no-synthesize                 Disable automatic fan-in synthesis",
+  "  --worktrees / --no-worktrees    Isolate each bake-off contender in its own git worktree (default on for bakeoff)",
+  "  --items <a,b,c>                 Comma-separated items for --mode pool (also --item <text> repeatable, --items-file <path>)",
+  "  --concurrency <n>               Max concurrent items in flight for --mode pool",
   "  --project <path>                Project root path (defaults to current directory; alias --repo)",
   "  --title <text>                  Optional concise title",
   "  --prompt-file <path>            Read brief from UTF-8 file (aliases --body-file, --brief <text>)",
@@ -68,10 +73,13 @@ export const WORK_COMMAND_HELP = [
   "  scout work --swarm \"Review auth middleware for race conditions\"",
   "  scout work --swarm --workers codex,claude,kimi --synthesize opus \"Review auth middleware\"",
   "  scout work --swarm --mode relay --workers architect,worker,reviewer \"Add byte-limit parser\"",
+  "  scout work --swarm --mode bakeoff --workers codex,claude --synthesize opus \"Implement fast LRU cache\"",
+  "  scout work --swarm --mode pool --workers codex --items a.ts,b.ts,c.ts --concurrency 2 \"Add unit tests\"",
   "  scout work --swarm --mode sweep --rep /home --pages /home,/work \"Tighten card spacing\"",
   "  scout work --spec ./plan.json --dry-run --json",
   "  scout work list --swarm",
   "  scout work wait work-run-1234abcd --timeout 300",
+  "  scout work retry work-1234abcd",
   "  scout work cancel work-run-1234abcd --reason \"Superseded\"",
 ].join("\n");
 
@@ -135,6 +143,10 @@ export interface ParsedWorkStartCommand {
   mode?: WorkPlanMode;
   workers: string[];
   synthesize?: string | false;
+  items: string[];
+  itemsFile?: string;
+  concurrency?: number;
+  worktrees?: boolean;
   projectPath?: string;
   lifecycle?: string;
   representativePage?: string;
@@ -147,6 +159,11 @@ export interface ParsedWorkStartCommand {
   runId?: string;
   requestId?: string;
   dryRun: boolean;
+}
+
+export interface ParsedWorkRetryCommand {
+  action: "work_retry";
+  args: string[];
 }
 
 export interface ParsedWorkRunsListCommand {
@@ -184,7 +201,8 @@ export type ParsedWorkCommand =
   | ParsedWorkRunsListCommand
   | ParsedWorkRunStatusCommand
   | ParsedWorkRunWaitCommand
-  | ParsedWorkRunCancelCommand;
+  | ParsedWorkRunCancelCommand
+  | ParsedWorkRetryCommand;
 
 const VALID_RUN_STATES = new Set<WorkRunState>(["active", "paused", "completed", "cancelled"]);
 const VALID_PROOF_KINDS = new Set<WorkEvidenceKind>([
@@ -451,6 +469,10 @@ function parseWorkStartArgs(args: string[]): ParsedWorkStartCommand {
   let mode: WorkPlanMode | undefined;
   const workers: string[] = [];
   let synthesize: string | false | undefined;
+  const items: string[] = [];
+  let itemsFile: string | undefined;
+  let concurrency: number | undefined;
+  let worktrees: boolean | undefined;
   let projectPath: string | undefined;
   let lifecycle: string | undefined;
   let representativePage: string | undefined;
@@ -474,6 +496,33 @@ function parseWorkStartArgs(args: string[]): ParsedWorkStartCommand {
       dryRun = true;
     } else if (arg === "--no-synthesize") {
       synthesize = false;
+    } else if (arg === "--worktrees") {
+      worktrees = true;
+    } else if (arg === "--no-worktrees") {
+      worktrees = false;
+    } else if (arg === "--items" || arg.startsWith("--items=")) {
+      const read = readFlagValue(args, i, "--items");
+      for (const entry of read.value.split(",")) {
+        const trimmed = entry.trim();
+        if (trimmed) items.push(trimmed);
+      }
+      i = read.nextIndex;
+    } else if (arg === "--item" || arg.startsWith("--item=")) {
+      const read = readFlagValue(args, i, "--item");
+      if (read.value.trim()) items.push(read.value.trim());
+      i = read.nextIndex;
+    } else if (arg === "--items-file" || arg.startsWith("--items-file=")) {
+      const read = readFlagValue(args, i, "--items-file");
+      itemsFile = read.value.trim();
+      i = read.nextIndex;
+    } else if (arg === "--concurrency" || arg.startsWith("--concurrency=")) {
+      const read = readFlagValue(args, i, "--concurrency");
+      const parsedConcurrency = Number(read.value.trim());
+      if (!Number.isSafeInteger(parsedConcurrency) || parsedConcurrency < 1) {
+        throw new ScoutCliError("--concurrency must be a positive integer.");
+      }
+      concurrency = parsedConcurrency;
+      i = read.nextIndex;
     } else if (arg === "--mode" || arg.startsWith("--mode=")) {
       const read = readFlagValue(args, i, "--mode");
       const candidate = read.value.trim().toLowerCase() as WorkPlanMode;
@@ -590,6 +639,10 @@ function parseWorkStartArgs(args: string[]): ParsedWorkStartCommand {
     mode,
     workers,
     synthesize,
+    items,
+    itemsFile,
+    concurrency,
+    worktrees,
     projectPath,
     lifecycle,
     representativePage,
@@ -618,6 +671,9 @@ export function parseWorkCommandArgs(args: string[]): ParsedWorkCommand | null {
   }
   if (group === "start") {
     return parseWorkStartArgs(args.slice(1));
+  }
+  if (group === "retry") {
+    return { action: "work_retry", args: args.slice(1) };
   }
   if (group === "list" || group === "ls") {
     let swarmOnly = false;
@@ -877,9 +933,22 @@ function readLifecycleDocument(cwd: string, filePath: string): WorkLifecycle {
 }
 
 function formatWorkStartReceipt(result: WorkStartResponse): string {
-  const modeLabel = result.mode === "panel" && result.synthesizer
-    ? `${result.mode} · ${result.workers.length} workers + synthesizer`
-    : `${result.mode} · ${result.workers.length} ${result.mode === "relay" ? "stages" : result.mode === "sweep" ? "pages" : "workers"}`;
+  const unit =
+    result.mode === "relay"
+      ? "stages"
+      : result.mode === "sweep"
+        ? "pages"
+        : result.mode === "pool"
+          ? "items"
+          : result.mode === "bakeoff"
+            ? "contenders"
+            : "workers";
+  const synthLabel = result.mode === "bakeoff" ? "judge" : "synthesizer";
+  const poolSuffix = result.mode === "pool" && result.concurrency ? ` · cap ${result.concurrency}` : "";
+  const wtSuffix = result.mode === "bakeoff" && result.worktrees ? " · isolated worktrees" : "";
+  const modeLabel = result.synthesizer
+    ? `${result.mode} · ${result.workers.length} ${unit} + ${synthLabel}${poolSuffix}${wtSuffix}`
+    : `${result.mode} · ${result.workers.length} ${unit}${poolSuffix}${wtSuffix}`;
   const kindLabel = result.topology.isSwarm ? "swarm" : result.topology.kind;
   const lines: string[] = [
     `${result.dryRun ? "dry-run   " : "work      "}${result.workId}  (${kindLabel} · ${modeLabel})`,
@@ -887,12 +956,13 @@ function formatWorkStartReceipt(result: WorkStartResponse): string {
     `project   ${result.projectPath}`,
   ];
   if (result.workers.length > 0) {
-    lines.push("", result.mode === "relay" ? "stages" : result.mode === "sweep" ? "pages" : "workers");
+    lines.push("", unit);
     for (const worker of result.workers) {
       const target = [worker.harness, worker.model, worker.host ? `@${worker.host}` : null].filter(Boolean).join("/");
       const flight = worker.flightId ? `  ${worker.flightId}` : "";
+      const branch = worker.branchName ? `  branch:${worker.branchName}` : "";
       const err = worker.error ? `  (${worker.error})` : "";
-      lines.push(`  ${worker.index + 1}. ${worker.label}${target && target !== worker.label ? ` [${target}]` : ""}${flight}  ${worker.state}${err}`);
+      lines.push(`  ${worker.index + 1}. ${worker.label}${target && target !== worker.label ? ` [${target}]` : ""}${branch}${flight}  ${worker.state}${err}`);
     }
   }
   if (result.synthesizer) {
@@ -929,11 +999,20 @@ function formatWorkRunDetail(run: WorkRunSummary): string {
     `title     ${run.title}`,
   ];
   if (run.workers.length > 0) {
-    lines.push("", run.mode === "relay" ? "stages" : "workers");
+    const unit =
+      run.mode === "relay"
+        ? "stages"
+        : run.mode === "pool"
+          ? "items"
+          : run.mode === "bakeoff"
+            ? "contenders"
+            : "workers";
+    lines.push("", unit);
     for (const worker of run.workers) {
       const flight = worker.flightId ? `  ${worker.flightId}` : "";
+      const branch = worker.branchName ? `  branch:${worker.branchName}` : "";
       const note = worker.error ? ` — ${worker.error}` : worker.summary ? ` — ${worker.summary}` : "";
-      lines.push(`  ${worker.index + 1}. ${worker.label}${flight}  ${worker.state}${note}`);
+      lines.push(`  ${worker.index + 1}. ${worker.label}${branch}${flight}  ${worker.state}${note}`);
     }
   }
   if (run.synthesizer) {
@@ -1009,6 +1088,11 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
   const brokerUrl = context.env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl();
   const socketPath = context.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || undefined;
 
+  if (parsed.action === "work_retry") {
+    await runWorkRetryCommand(context, parsed.args);
+    return;
+  }
+
   if (parsed.action === "work_start") {
     const baseSpec: Partial<WorkPlanSpec> = parsed.specFile
       ? readWorkPlanSpecFile(context.cwd, parsed.specFile)
@@ -1026,6 +1110,20 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
       throw new ScoutCliError(`Work plan requires a non-empty brief.\n\n${WORK_COMMAND_HELP}`);
     }
 
+    const fileItems: string[] = [];
+    if (parsed.itemsFile) {
+      const resolvedItemsPath = resolve(context.cwd, parsed.itemsFile);
+      try {
+        for (const line of readFileSync(resolvedItemsPath, "utf8").split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (trimmed && !trimmed.startsWith("#")) fileItems.push(trimmed);
+        }
+      } catch (error) {
+        throw new ScoutCliError(`Could not read ${parsed.itemsFile}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    const mergedItems = [...fileItems, ...parsed.items];
+
     const spec: WorkPlanSpec = {
       ...baseSpec,
       brief: brief.trim(),
@@ -1034,6 +1132,9 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
       ...(parsed.mode ? { mode: parsed.mode } : {}),
       ...(parsed.workers.length > 0 ? { workers: parsed.workers } : {}),
       ...(parsed.synthesize !== undefined ? { synthesize: parsed.synthesize } : {}),
+      ...(mergedItems.length > 0 ? { items: mergedItems } : {}),
+      ...(parsed.concurrency !== undefined ? { concurrency: parsed.concurrency } : {}),
+      ...(parsed.worktrees !== undefined ? { worktrees: parsed.worktrees } : {}),
       ...(parsed.lifecycle ? { lifecycle: parsed.lifecycle } : {}),
       ...(parsed.representativePage ? { representativePage: parsed.representativePage } : {}),
       ...(parsed.pages.length > 0 ? { pages: parsed.pages } : {}),
