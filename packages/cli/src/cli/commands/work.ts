@@ -597,11 +597,25 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
       socketPath,
       signal: AbortSignal.timeout(10_000),
     });
+    const webOrigin = (
+      context.env.OPENSCOUT_WEB_URL
+      ?? context.env.SCOUT_WEB_URL
+      ?? `http://127.0.0.1:${context.env.OPENSCOUT_WEB_PORT?.trim() || context.env.SCOUT_WEB_PORT?.trim() || "43120"}`
+    ).replace(/\/$/, "");
+    const followUrl = `${webOrigin}/work/${encodeURIComponent(started.run.rootWorkId)}`;
+    const enriched = {
+      ...started,
+      workId: started.run.rootWorkId,
+      isSwarm: true,
+      followUrl,
+      links: { follow: followUrl, work: followUrl },
+    };
     context.output.writeValue(
-      started,
+      enriched,
       () =>
         `Started sweep ${started.run.id} (rep=${started.params.representativePage}, `
-        + `${started.params.pages.length} pages${started.representativeOutboxRow?.clientId ? `, queued ${started.representativeOutboxRow.clientId}` : ""}).`,
+        + `${started.params.pages.length} pages${started.representativeOutboxRow?.clientId ? `, queued ${started.representativeOutboxRow.clientId}` : ""}).\n`
+        + `Follow: ${followUrl}`,
     );
     return;
   }

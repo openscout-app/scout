@@ -23,16 +23,6 @@ export const LOCAL_MCP_TOOL_GROUPS = {
   board: buildBoardTools().map(tool => tool.name),
   apps: [
     "scout_artifacts",
-    "scout_flight_tail",
-    "scout_artifact_preview",
-    "scout_flight_cancel",
-    "scout_radar_snapshot",
-    "scout_session_peek",
-    "scout_rooms_snapshot",
-    "scout_rooms_reply",
-    "scout_viewport_snapshot",
-    "scout_viewport_control",
-    "scout_decisions_snapshot",
   ],
 } as const;
 

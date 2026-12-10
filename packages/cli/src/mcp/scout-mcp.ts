@@ -20,7 +20,10 @@ import { registerComputerTools } from "./computer-tools.ts";
 import { registerMemoryTools } from "./memory-tools.ts";
 import { registerWindowTools } from "./window-tools.ts";
 import {
+  deriveFlightLifecycle,
   detectBeforeAfterPairs,
+  extractSafeFilePaths,
+  mergeFlightTailEvents,
   readSafeArtifactPreview,
   registerScoutMcpApps,
   SCOUT_DECISION_TOOL_META,
@@ -28,6 +31,11 @@ import {
   SCOUT_RADAR_TOOL_META,
   SCOUT_ROOMS_TOOL_META,
   SCOUT_SHOW_PREVIEW_TOOL_META,
+  synthesizeFlightLifecycleEvents,
+  truncatePrompt,
+  type ScoutMcpAppFlightSummary,
+  type ScoutMcpAppWorkArtifact,
+  type ScoutMcpAppWorkSnapshot,
 } from "./mcp-apps.ts";
 import { loadScoutMeshOverview, renderScoutMeshOverviewLines, type ScoutMeshMachine, type ScoutMeshOverview } from "../lib/core/mesh/overview.ts";
 import { loadCliCrewWhoAmISummary, resolveCliCrewRoleForAsk } from "../lib/core/crew/service.ts";
@@ -49,10 +57,14 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
   BUILT_IN_AGENT_DEFINITION_IDS,
+  deriveWorkTopology,
   diagnoseAgentIdentity,
   flightCompletion,
+  flightSessionTrace,
   FLIGHT_WAITING_ON_KINDS,
+  normalizeWorkTopologyPhase,
   type ScoutCompletionReply,
+  type WorkTopologyMember,
   formatMinimalAgentIdentity,
   normalizeAgentSelectorSegment,
   parseScoutRuntimeSpec,
@@ -3766,56 +3778,135 @@ export function createScoutMcpServer(options: {
     return appLocalNode;
   };
 
+  const asOptionalNumber = (value: unknown): number | null =>
+    typeof value === "number" && Number.isFinite(value) ? value : null;
+
+  const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+    Boolean(value) && typeof value === "object" && !Array.isArray(value);
+
+  const extractFlightRuntimeMetadata = (flight: ScoutFlightRecord) => {
+    const meta = isPlainObject(flight.metadata) ? flight.metadata : {};
+    const trace = flightSessionTrace(meta as Parameters<typeof flightSessionTrace>[0]);
+    const lastTrace = trace.at(-1);
+    const dispatchAck = isPlainObject(meta.dispatchAck) ? meta.dispatchAck : null;
+    const dispatchOutcome = isPlainObject(meta.dispatchOutcome) ? meta.dispatchOutcome : null;
+    const waitingOn = isPlainObject(meta.waitingOn) ? meta.waitingOn : null;
+    const returnAddress = isPlainObject(meta.returnAddress) ? meta.returnAddress : null;
+
+    const rawTargetSession = metadataStringValue(meta, "targetSessionId");
+    const nonPlaceholderTargetSession =
+      rawTargetSession && !rawTargetSession.startsWith("session-") ? rawTargetSession : null;
+    const sessionId =
+      lastTrace?.sessionId
+      ?? metadataStringValue(dispatchAck ?? undefined, "sessionId")
+      ?? metadataStringValue(meta, "sessionId")
+      ?? nonPlaceholderTargetSession;
+
+    const harness =
+      lastTrace?.harness
+      ?? metadataStringValue(dispatchAck ?? undefined, "harness")
+      ?? metadataStringValue(meta, "harness");
+
+    const lastActivityAt =
+      asOptionalNumber(meta.lastEvidenceAt)
+      ?? asOptionalNumber(meta.lastActivityAt)
+      ?? asOptionalNumber(lastTrace?.lastAcknowledgedAt)
+      ?? asOptionalNumber(dispatchAck?.acknowledgedAt);
+
+    const acknowledgedAt =
+      asOptionalNumber(dispatchAck?.acknowledgedAt)
+      ?? asOptionalNumber(lastTrace?.startedAt);
+
+    const workId =
+      metadataStringValue(meta, "workId")
+      ?? metadataStringValue(meta, "collaborationRecordId");
+
+    const conversationId =
+      metadataStringValue(meta, "conversationId")
+      ?? metadataStringValue(returnAddress ?? undefined, "conversationId");
+
+    const waitingOnLabel =
+      metadataStringValue(waitingOn ?? undefined, "label")
+      ?? metadataStringValue(waitingOn ?? undefined, "reason");
+
+    const dispatchReason =
+      metadataStringValue(dispatchOutcome ?? undefined, "reason")
+      ?? metadataStringValue(dispatchOutcome ?? undefined, "status");
+
+    return {
+      sessionId,
+      harness,
+      lastActivityAt,
+      acknowledgedAt,
+      workId,
+      conversationId,
+      waitingOnLabel,
+      dispatchReason,
+    };
+  };
+
+  const toAppFlightSummary = async (
+    brokerUrl: string,
+    flight: ScoutFlightRecord,
+  ): Promise<ScoutMcpAppFlightSummary> => {
+    const runtimeMeta = extractFlightRuntimeMetadata(flight);
+    const [invocationContext, localNode] = await Promise.all([
+      flight.invocationId
+        ? readAppInvocationContext(brokerUrl, flight.invocationId)
+        : Promise.resolve({ prompt: null, targetNodeId: null }),
+      readAppLocalNode(brokerUrl),
+    ]);
+    const targetNodeId = invocationContext.targetNodeId
+      ?? metadataStringValue(flight.metadata, "targetNodeId");
+    const agentHost = flight.targetAgentId?.includes(".")
+      ? flight.targetAgentId.slice(flight.targetAgentId.indexOf(".") + 1)
+      : null;
+    const hostIsLocal = targetNodeId
+      ? Boolean(localNode.id && targetNodeId === localNode.id)
+      : localNode.id !== null
+        && (!agentHost || [localNode.name, localNode.hostName].some((name) => name && name.toLowerCase().startsWith(agentHost.toLowerCase())));
+    const follow = buildScoutFollowArtifacts({
+      flight,
+      flightId: flight.id,
+      invocationId: flight.invocationId,
+      targetAgentId: flight.targetAgentId,
+      conversationId: runtimeMeta.conversationId,
+      workId: runtimeMeta.workId,
+      workItem: null,
+    }, env);
+    return {
+      id: flight.id,
+      invocationId: flight.invocationId,
+      workId: runtimeMeta.workId,
+      requesterId: flight.requesterId ?? null,
+      targetAgentId: flight.targetAgentId,
+      sessionId: runtimeMeta.sessionId,
+      harness: runtimeMeta.harness,
+      state: flight.state,
+      summary: flight.summary ?? null,
+      output: flight.output ?? null,
+      error: flight.error ?? null,
+      startedAt: flight.startedAt ?? null,
+      completedAt: flight.completedAt ?? null,
+      lastActivityAt: runtimeMeta.lastActivityAt,
+      acknowledgedAt: runtimeMeta.acknowledgedAt,
+      waitingOnLabel: runtimeMeta.waitingOnLabel,
+      dispatchReason: runtimeMeta.dispatchReason,
+      followUrl: follow.followUrl ?? follow.links.follow ?? null,
+      workUrl: follow.links.work ?? null,
+      prompt: invocationContext.prompt,
+      hostIsLocal,
+      hostName: hostIsLocal ? (localNode.name ?? localNode.hostName ?? agentHost) : agentHost,
+    };
+  };
+
   registerScoutMcpApps(server, {
     frameDomains: extraFrameDomains,
     getFlight: async (flightId) => {
       const brokerUrl = deps.resolveBrokerUrl();
       const flight = await deps.getFlight(brokerUrl, flightId);
       if (!flight) return null;
-      const [invocationContext, localNode] = await Promise.all([
-        flight.invocationId
-          ? readAppInvocationContext(brokerUrl, flight.invocationId)
-          : Promise.resolve({ prompt: null, targetNodeId: null }),
-        readAppLocalNode(brokerUrl),
-      ]);
-      const targetNodeId = invocationContext.targetNodeId
-        ?? metadataStringValue(flight.metadata, "targetNodeId");
-      const agentHost = flight.targetAgentId?.includes(".")
-        ? flight.targetAgentId.slice(flight.targetAgentId.indexOf(".") + 1)
-        : null;
-      const hostIsLocal = targetNodeId
-        ? Boolean(localNode.id && targetNodeId === localNode.id)
-        : localNode.id !== null
-          && (!agentHost || [localNode.name, localNode.hostName].some((name) => name && name.toLowerCase().startsWith(agentHost.toLowerCase())));
-      const follow = buildScoutFollowArtifacts({
-        flight,
-        flightId: flight.id,
-        invocationId: flight.invocationId,
-        targetAgentId: flight.targetAgentId,
-        conversationId: null,
-        workItem: null,
-      }, env);
-      return {
-        id: flight.id,
-        invocationId: flight.invocationId,
-        workId: flight.metadata?.workId ? String(flight.metadata.workId) : null,
-        requesterId: flight.requesterId ?? null,
-        targetAgentId: flight.targetAgentId,
-        sessionId: flight.metadata?.sessionId ? String(flight.metadata.sessionId) : null,
-        harness: flight.metadata?.harness ? String(flight.metadata.harness) : null,
-        state: flight.state,
-        summary: flight.summary ?? null,
-        output: flight.output ?? null,
-        error: flight.error ?? null,
-        startedAt: flight.startedAt ?? null,
-        completedAt: flight.completedAt ?? null,
-        lastActivityAt: flight.metadata?.lastActivityAt ? Number(flight.metadata.lastActivityAt) : null,
-        followUrl: follow.followUrl ?? follow.links.follow ?? null,
-        workUrl: follow.links.work ?? null,
-        prompt: invocationContext.prompt,
-        hostIsLocal,
-        hostName: hostIsLocal ? (localNode.name ?? localNode.hostName ?? agentHost) : agentHost,
-      };
+      return toAppFlightSummary(brokerUrl, flight);
     },
     cancelFlight: (flightId) => cancelScoutFlight(deps.resolveBrokerUrl(), flightId),
     readFlightTail: async ({ sessionId, flightId, limit }) => {
@@ -3838,6 +3929,295 @@ export function createScoutMcpServer(options: {
         return [];
       }
     },
+    readWorkSnapshot: async ({ workId: requestedWorkId, flightId: requestedFlightId, selectedFlightId, limit }) => {
+      const brokerUrl = deps.resolveBrokerUrl();
+      const primaryFlightRecord = requestedFlightId
+        ? await deps.getFlight(brokerUrl, requestedFlightId).catch(() => null)
+        : null;
+      const primarySummary = primaryFlightRecord
+        ? await toAppFlightSummary(brokerUrl, primaryFlightRecord)
+        : null;
+
+      const broker = await loadScoutBrokerContext(brokerUrl).catch(() => null);
+      const flightsMap = broker?.snapshot?.flights ?? {};
+      const allFlights = Object.values(flightsMap) as ScoutFlightRecord[];
+      const snapAny = (broker?.snapshot ?? {}) as Record<string, unknown>;
+      const collabRaw = snapAny.collaborationRecords ?? snapAny.workItems ?? {};
+      const collabRecords = Object.values(collabRaw as Record<string, Record<string, unknown>>);
+      const workItemsById = new Map<string, Record<string, unknown>>();
+      for (const rec of collabRecords) {
+        if (typeof rec?.id === "string") workItemsById.set(rec.id, rec);
+      }
+
+      const initialWorkId = requestedWorkId ?? primarySummary?.workId ?? null;
+      // Follow parent pointers up one hop so clicking a child flight still discovers its swarm root.
+      let rootWorkId = initialWorkId;
+      if (rootWorkId) {
+        const currentRec = workItemsById.get(rootWorkId);
+        const currentMeta = isPlainObject(currentRec?.metadata) ? currentRec.metadata : {};
+        const parentRef =
+          metadataStringValue(currentMeta, "rootWorkId")
+          ?? metadataStringValue(currentMeta, "parentWorkId")
+          ?? metadataStringValue(currentMeta, "planningTaskId");
+        if (parentRef) rootWorkId = parentRef;
+      }
+
+      // Collect related work IDs (root + spawned/child items + same sweep/plan).
+      const relatedWorkIds = new Set<string>();
+      if (initialWorkId) relatedWorkIds.add(initialWorkId);
+      if (rootWorkId) relatedWorkIds.add(rootWorkId);
+      const rootRecord = rootWorkId ? workItemsById.get(rootWorkId) : undefined;
+      const rootRelations = Array.isArray(rootRecord?.relations) ? rootRecord.relations : [];
+      for (const rel of rootRelations) {
+        if (isPlainObject(rel) && (rel.kind === "spawns" || rel.kind === "blocks") && typeof rel.targetId === "string") {
+          relatedWorkIds.add(rel.targetId);
+        }
+      }
+      if (rootWorkId) {
+        for (const rec of workItemsById.values()) {
+          const recId = typeof rec.id === "string" ? rec.id : null;
+          if (!recId) continue;
+          const recMeta = isPlainObject(rec.metadata) ? rec.metadata : {};
+          const parent =
+            metadataStringValue(recMeta, "rootWorkId")
+            ?? metadataStringValue(recMeta, "parentWorkId")
+            ?? metadataStringValue(recMeta, "planningTaskId");
+          if (parent === rootWorkId) relatedWorkIds.add(recId);
+        }
+      }
+
+      // Optional: discover a matching design sweep run + work_evidence artifacts (fail-open).
+      type SweepListPayload = {
+        sweeps?: Array<{
+          run: { id: string; rootWorkId: string; state: string; connectionId?: string | null };
+          params: {
+            channel?: string;
+            representativePage?: string;
+            pages?: Array<{ pageKey: string; workId: string; route?: string; title?: string; round?: number; state?: string }>;
+          };
+        }>;
+      };
+      type SweepDetailPayload = {
+        run: { id: string; rootWorkId: string; state: string };
+        params: {
+          channel?: string;
+          brief?: string;
+          representativePage?: string;
+          pages?: Array<{ pageKey: string; workId: string; route?: string; title?: string; round?: number; state?: string }>;
+        };
+        evidence?: Array<{
+          id: string;
+          workId?: string | null;
+          round?: number;
+          kind: string;
+          ref: string;
+          sha256?: string;
+          supersededBy?: string | null;
+          createdAt?: number;
+        }>;
+      };
+
+      let matchedSweep: SweepDetailPayload | null = null;
+      if (relatedWorkIds.size > 0 && broker) {
+        const sweepsList = await aliasBrokerRequest<SweepListPayload>("/v1/work/sweeps").catch((): SweepListPayload => ({}));
+        const hit = (sweepsList.sweeps ?? []).find((item) =>
+          relatedWorkIds.has(item.run.rootWorkId)
+          || (item.params.pages ?? []).some((p) => relatedWorkIds.has(p.workId)),
+        );
+        if (hit) {
+          rootWorkId = hit.run.rootWorkId;
+          relatedWorkIds.add(hit.run.rootWorkId);
+          for (const p of hit.params.pages ?? []) relatedWorkIds.add(p.workId);
+          matchedSweep = await aliasBrokerRequest<SweepDetailPayload>(
+            `/v1/work/sweeps/${encodeURIComponent(hit.run.id)}`,
+          ).catch(() => null);
+        }
+      }
+
+      // Collect all broker flights tied to any related work item (plus the requested primary flight).
+      const matchedFlightsMap = new Map<string, ScoutFlightRecord>();
+      if (primaryFlightRecord) matchedFlightsMap.set(primaryFlightRecord.id, primaryFlightRecord);
+      if (relatedWorkIds.size > 0) {
+        for (const f of allFlights) {
+          const fm = extractFlightRuntimeMetadata(f);
+          if (fm.workId && relatedWorkIds.has(fm.workId)) {
+            matchedFlightsMap.set(f.id, f);
+          }
+        }
+      }
+
+      const members: WorkTopologyMember[] = [];
+      const seenMemberWorkIds = new Set<string>();
+      const allTextForFiles: string[] = [];
+
+      for (const f of [...matchedFlightsMap.values()].sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0))) {
+        const fm = extractFlightRuntimeMetadata(f);
+        const rec = fm.workId ? workItemsById.get(fm.workId) : undefined;
+        const label =
+          (typeof rec?.title === "string" && rec.title.trim())
+          || f.targetAgentId?.trim()
+          || f.id;
+        const phase = normalizeWorkTopologyPhase(f.state);
+        if (fm.workId) seenMemberWorkIds.add(fm.workId);
+        if (f.summary) allTextForFiles.push(f.summary);
+        if (f.output) allTextForFiles.push(f.output);
+        members.push({
+          flightId: f.id,
+          workId: fm.workId,
+          label,
+          agentId: f.targetAgentId ?? null,
+          harness: fm.harness,
+          state: f.state,
+          phase,
+          terminal: phase === "completed" || phase === "failed" || phase === "cancelled",
+          summary: f.summary ?? null,
+          error: f.error ?? null,
+          startedAt: f.startedAt ?? null,
+          completedAt: f.completedAt ?? null,
+          durationMs: f.startedAt ? Math.max(0, (f.completedAt ?? Date.now()) - f.startedAt) : null,
+        });
+      }
+
+      // Include sweep pages that don't yet have a broker flight (e.g. gated siblings waiting on calibration).
+      for (const page of matchedSweep?.params.pages ?? []) {
+        if (seenMemberWorkIds.has(page.workId)) continue;
+        seenMemberWorkIds.add(page.workId);
+        const pagePhase = normalizeWorkTopologyPhase(page.state ?? "queued");
+        members.push({
+          flightId: null,
+          workId: page.workId,
+          label: page.title?.trim() || page.route?.trim() || page.pageKey,
+          role: page.pageKey === matchedSweep?.params.representativePage ? "representative" : "sibling",
+          state: page.state ?? "queued",
+          phase: pagePhase,
+          terminal: pagePhase === "completed" || pagePhase === "failed" || pagePhase === "cancelled",
+          round: page.round ?? 1,
+        });
+      }
+
+      const topology = deriveWorkTopology({
+        rootWorkId,
+        sweepRunId: matchedSweep?.run.id ?? null,
+        boardChannel: matchedSweep?.params.channel ?? null,
+        hasChildWorkItems: relatedWorkIds.size >= 2,
+        members,
+      });
+
+      // Collect artifacts from work_evidence + safe file paths across all member outputs.
+      const artifacts: ScoutMcpAppWorkArtifact[] = [];
+      const seenPaths = new Set<string>();
+      const filePaths: string[] = [];
+
+      for (const ev of matchedSweep?.evidence ?? []) {
+        if (ev.supersededBy) continue;
+        const looksLikePath = ev.ref.startsWith("/");
+        if (looksLikePath && !seenPaths.has(ev.ref)) {
+          seenPaths.add(ev.ref);
+          filePaths.push(ev.ref);
+        }
+        artifacts.push({
+          id: ev.id,
+          kind: ev.kind,
+          label: looksLikePath ? basename(ev.ref) : ev.kind,
+          path: looksLikePath ? ev.ref : null,
+          ref: ev.ref,
+          round: ev.round ?? null,
+          sha256: ev.sha256 ?? null,
+          workId: ev.workId ?? null,
+          createdAt: ev.createdAt ?? null,
+        });
+      }
+
+      for (const filePath of extractSafeFilePaths(allTextForFiles.join("\n"))) {
+        if (seenPaths.has(filePath)) continue;
+        seenPaths.add(filePath);
+        filePaths.push(filePath);
+        artifacts.push({
+          id: `file-${filePaths.length}-${basename(filePath)}`,
+          kind: /\.(png|jpe?g|webp|gif|svg)$/i.test(filePath) ? "image" : "file",
+          label: basename(filePath),
+          path: filePath,
+          workId: rootWorkId,
+        });
+      }
+
+      // Resolve live tail for the selected member flight (or primary flight).
+      const tailFlightId =
+        selectedFlightId
+        ?? primarySummary?.id
+        ?? members.find((m) => m.flightId && !m.terminal)?.flightId
+        ?? members.find((m) => m.flightId)?.flightId
+        ?? null;
+      const tailFlightRecord =
+        tailFlightId && matchedFlightsMap.has(tailFlightId)
+          ? matchedFlightsMap.get(tailFlightId)!
+          : tailFlightId
+            ? await deps.getFlight(brokerUrl, tailFlightId).catch(() => null)
+            : null;
+      const tailFlightSummary = tailFlightRecord
+        ? (tailFlightRecord.id === primarySummary?.id ? primarySummary : await toAppFlightSummary(brokerUrl, tailFlightRecord))
+        : primarySummary;
+
+      const nativeEvents = tailFlightId
+        ? await deps.readTailEvents({
+            baseUrl: brokerUrl,
+            limit: limit ?? 24,
+            sessionId: tailFlightSummary?.sessionId || undefined,
+            query: tailFlightSummary?.sessionId ? undefined : tailFlightId,
+            transcripts: true,
+          }).then((res) => res.events.map((ev) => ({
+            ts: typeof ev.ts === "number" ? ev.ts : undefined,
+            kind: typeof ev.kind === "string" ? ev.kind : undefined,
+            source: typeof ev.source === "string" ? ev.source : undefined,
+            summary: typeof ev.summary === "string" ? ev.summary : undefined,
+          }))).catch(() => [])
+        : [];
+
+      const activeLifecycle = deriveFlightLifecycle(tailFlightSummary, nativeEvents);
+      const events = mergeFlightTailEvents(
+        synthesizeFlightLifecycleEvents(tailFlightSummary, activeLifecycle),
+        nativeEvents,
+        limit ?? 24,
+      );
+
+      const followUrl =
+        primarySummary?.followUrl
+        ?? (rootWorkId ? buildScoutPath(resolveScoutWebOrigin(env), `/work/${encodeURIComponent(rootWorkId)}`) : null);
+
+      const title =
+        (typeof rootRecord?.title === "string" && rootRecord.title.trim())
+        || matchedSweep?.params.brief?.trim()
+        || primarySummary?.title
+        || null;
+
+      const workState =
+        matchedSweep?.run.state
+        ?? primarySummary?.state
+        ?? (typeof rootRecord?.state === "string" ? rootRecord.state : "unknown");
+      const workPhase = normalizeWorkTopologyPhase(workState);
+
+      return {
+        workId: rootWorkId,
+        flightId: primarySummary?.id ?? tailFlightId,
+        title,
+        state: workState,
+        phase: workPhase,
+        terminal: workPhase === "completed" || workPhase === "failed" || workPhase === "cancelled",
+        prompt: truncatePrompt(primarySummary?.prompt ?? matchedSweep?.params.brief ?? null),
+        summary: primarySummary?.summary ?? tailFlightSummary?.summary ?? null,
+        output: primarySummary?.output ?? tailFlightSummary?.output ?? null,
+        error: primarySummary?.error ?? tailFlightSummary?.error ?? null,
+        waitingOn: primarySummary?.waitingOnLabel ?? tailFlightSummary?.waitingOnLabel ?? null,
+        followUrl,
+        topology,
+        artifacts,
+        files: filePaths,
+        beforeAfterPairs: detectBeforeAfterPairs(filePaths),
+        events,
+        selectedFlightId: tailFlightId,
+        updatedAt: Date.now(),
+      } satisfies ScoutMcpAppWorkSnapshot;
+    },
     listRecentFlights: async (limit) => {
       const brokerUrl = deps.resolveBrokerUrl();
       const broker = await loadScoutBrokerContext(brokerUrl).catch(() => null);
@@ -3855,7 +4235,8 @@ export function createScoutMcpServer(options: {
       return Promise.all(
         sorted.map(async (flight) => {
           const meta = (flight.metadata ?? {}) as Record<string, unknown>;
-          const workId = typeof meta.workId === "string" ? meta.workId : null;
+          const runtimeMeta = extractFlightRuntimeMetadata(flight);
+          const workId = runtimeMeta.workId;
           const inv = flight.invocationId ? invocationsMap[flight.invocationId] : undefined;
           const workItem = workId ? workItemsMap[workId] : undefined;
           let prompt: string | null =
@@ -3869,7 +4250,7 @@ export function createScoutMcpServer(options: {
           const agent = flight.targetAgentId ? agentsMap[flight.targetAgentId] : undefined;
           const endpoint = endpointsList.find((e) => e.agentId === flight.targetAgentId);
           const harness =
-            (typeof meta.harness === "string" && meta.harness) ||
+            runtimeMeta.harness ||
             (typeof endpoint?.harness === "string" && endpoint.harness) ||
             (typeof agent?.harness === "string" && agent.harness) ||
             (typeof (inv?.metadata as Record<string, unknown> | undefined)?.harness === "string"
@@ -3888,7 +4269,7 @@ export function createScoutMcpServer(options: {
             flightId: flight.id,
             invocationId: flight.invocationId,
             targetAgentId: flight.targetAgentId,
-            conversationId: null,
+            conversationId: runtimeMeta.conversationId,
             workItem: workId ? { id: workId } as any : null,
           }, env);
           return {
@@ -3896,7 +4277,7 @@ export function createScoutMcpServer(options: {
             invocationId: flight.invocationId,
             workId,
             targetAgentId: flight.targetAgentId,
-            sessionId: meta.sessionId ? String(meta.sessionId) : null,
+            sessionId: runtimeMeta.sessionId,
             harness,
             project,
             title: workTitle,
@@ -3907,6 +4288,10 @@ export function createScoutMcpServer(options: {
             error: flight.error ?? null,
             startedAt: flight.startedAt ?? null,
             completedAt: flight.completedAt ?? null,
+            lastActivityAt: runtimeMeta.lastActivityAt,
+            acknowledgedAt: runtimeMeta.acknowledgedAt,
+            waitingOnLabel: runtimeMeta.waitingOnLabel,
+            dispatchReason: runtimeMeta.dispatchReason,
             followUrl: follow.followUrl ?? follow.links.follow ?? null,
             workUrl: follow.links.work ?? null,
           };
