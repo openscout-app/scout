@@ -192,6 +192,7 @@ export interface WorkMoveFacts {
   currentRoundEvidence?: string[];
   openGates?: string[];
   approvalMatchesRound?: boolean;
+  round?: number;
 }
 
 export interface WorkMoveDecision {
@@ -346,6 +347,16 @@ export function validateWorkLifecycle(doc: WorkLifecycle): string[] {
     for (const rule of t.rules ?? []) checkRule(rule, where);
   }
   if (errors.length) return errors;
+
+  // Reject explicit self-loop transitions on stepped stations so they are never silently dropped.
+  for (const transition of doc.transitions ?? []) {
+    if (transition.from !== "*" && transition.from === transition.to) {
+      const targetStation = doc.stations.find((s) => s.id === transition.to);
+      if ((targetStation?.steps?.length ?? 0) > 0) {
+        errors.push(`transition ${transition.from} -> ${transition.to}: self-loop on stepped station is not allowed`);
+      }
+    }
+  }
 
   // Every station must be able to reach a terminal station: no item gets stuck.
   const machine = buildMachine(doc);
@@ -596,6 +607,8 @@ export interface WorkMoveInput {
   openGates?: string[];
   /** True when an active approval exists matching the item's current round and proof digest. */
   approvalMatchesRound?: boolean;
+  /** Current revision round (checked against `lifecycle.maxRounds` when moving into a stepped station). */
+  round?: number;
 }
 
 export function workMoveFacts(input: WorkMoveInput): WorkMoveFacts {
@@ -623,6 +636,9 @@ export function workMoveFacts(input: WorkMoveInput): WorkMoveFacts {
   }
   if (input.approvalMatchesRound !== undefined) {
     base.approvalMatchesRound = input.approvalMatchesRound;
+  }
+  if (input.round !== undefined) {
+    base.round = input.round;
   }
   return base;
 }
@@ -755,6 +771,28 @@ export function decideWorkMove(machine: CompiledWorkLifecycle, input: WorkMoveIn
     const fromName = machine.stations.get(from)?.name ?? from;
     return { ...base, verdict: "deny", toState: target.state, judges: [], review: "not_needed",
       reasons: [{ ruleId: "graph", scope: "graph", check: "transition", outcome: "fail", effect: "deny", message: `${fromName} cannot move to ${target.name}.` }] };
+  }
+  if (
+    machine.doc.maxRounds !== undefined
+    && input.round !== undefined
+    && input.round > machine.doc.maxRounds
+    && (target.steps?.length ?? 0) > 0
+  ) {
+    return {
+      ...base,
+      verdict: "deny",
+      toState: target.state,
+      judges: [],
+      review: "not_needed",
+      reasons: [{
+        ruleId: "max_rounds",
+        scope: "graph",
+        check: "transition",
+        outcome: "fail",
+        effect: "deny",
+        message: `Round ${input.round} exceeds lifecycle maxRounds (${machine.doc.maxRounds}).`,
+      }],
+    };
   }
   const reasons: WorkMoveReason[] = [];
   let verdict: WorkMoveVerdict = "allow";

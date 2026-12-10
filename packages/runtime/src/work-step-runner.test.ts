@@ -328,4 +328,36 @@ test("isolates step memoization per run_id and allows only one concurrent worker
   expect(r2Intent.memoized).toBe(false);
   expect(r2Intent.step.runId).toBe(run2.id);
   expect(r2Intent.step.id).not.toBe(r1Intent.step.id);
+
+  // Same stepId in a different station MUST NOT collide with authoring's memoized step.
+  const otherStation = runner.recordIntent({
+    runId: run1.id,
+    workId: "work-page-1",
+    station: "integrating",
+    stepId: "author",
+    kind: "integrate",
+    round: 1,
+    inputDigest: digest,
+  });
+  expect(otherStation.memoized).toBe(false);
+  expect(otherStation.step.station).toBe("integrating");
+
+  // Interrupted reconcile_only step can be adopted later via adoptInterrupted or includeInterrupted boot sweep.
+  runner.claimRunning(otherStation.step.id);
+  runner.markInterrupted(otherStation.step.id, "Lost lease right after commit landed.");
+  const adopted = runner.adoptInterrupted(otherStation.step.id, { headSha: "sha-landed" });
+  expect(adopted.step.state).toBe("completed");
+  expect(adopted.step.headSha).toBe("sha-landed");
+
+  // Paused or cancelled runs refuse new step intents.
+  runner.runs.setRunState(run2.id, "cancelled");
+  expect(() => runner.recordIntent({
+    runId: run2.id,
+    workId: "work-page-2",
+    station: "authoring",
+    stepId: "author",
+    kind: "agent_turn",
+    round: 1,
+    inputDigest: digest,
+  })).toThrow(/cancelled/);
 });

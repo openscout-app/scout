@@ -223,5 +223,21 @@ describe("work lifecycle", () => {
       currentRoundEvidence: ["screenshot.after"],
       approvalMatchesRound: true,
     }).verdict).toBe("allow");
+
+    // Enforces maxRounds in decideWorkMove and rejects explicit stepped self-loops.
+    const capped: WorkLifecycle = { ...doc, maxRounds: 2 };
+    const cappedCompiled = compileWorkLifecycle(capped);
+    expect(decideWorkMove(cappedCompiled, {
+      item: { state: "open" as const, ownerId: "a", labels: [], waitingOn: null },
+      to: "authoring",
+      moverId: "a",
+      round: 3,
+    })).toMatchObject({ verdict: "deny" });
+
+    const selfLoop: WorkLifecycle = {
+      ...capped,
+      transitions: [...capped.transitions, { from: "authoring", to: "authoring" }],
+    };
+    expect(validateWorkLifecycle(selfLoop).some((err) => err.includes("self-loop"))).toBe(true);
   });
 });

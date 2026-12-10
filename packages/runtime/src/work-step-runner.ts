@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS work_steps (
   lease_generation INTEGER NOT NULL DEFAULT 0 CHECK (lease_generation >= 0),
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
-  UNIQUE (run_id, work_id, step_id, round, input_digest)
+  UNIQUE (run_id, work_id, station, step_id, round, input_digest)
 );
 CREATE INDEX IF NOT EXISTS idx_work_steps_run_state
   ON work_steps (run_id, state);
@@ -120,6 +120,8 @@ export interface CompleteWorkStepInput {
   result?: Record<string, unknown> | null;
   /** Optional fencing attempt number returned by `claimRunning`. */
   expectedAttempt?: number;
+  /** Set true when adopting a previously `interrupted` `reconcile_only` step whose effect landed. */
+  allowInterrupted?: boolean;
   evidence?: Array<Omit<RecordWorkEvidenceInput, "runId" | "producedByStepId">>;
 }
 
@@ -360,10 +362,10 @@ export class WorkStepRunner {
     return row ? toWorkStep(row) : null;
   }
 
-  findStepByDigest(runId: string, workId: string, stepId: string, round: number, inputDigest: string): WorkStepRecord | null {
+  findStepByDigest(runId: string, workId: string, station: string, stepId: string, round: number, inputDigest: string): WorkStepRecord | null {
     const row = this.database.query<WorkStepRow>(
-      "SELECT * FROM work_steps WHERE run_id = ?1 AND work_id = ?2 AND step_id = ?3 AND round = ?4 AND input_digest = ?5",
-    ).get(runId, workId, stepId, round, inputDigest);
+      "SELECT * FROM work_steps WHERE run_id = ?1 AND work_id = ?2 AND station = ?3 AND step_id = ?4 AND round = ?5 AND input_digest = ?6",
+    ).get(runId, workId, station, stepId, round, inputDigest);
     return row ? toWorkStep(row) : null;
   }
 
@@ -425,10 +427,13 @@ export class WorkStepRunner {
       const run = this.runs.getRun(input.runId);
       if (!run) throw new Error(`Work run not found: ${input.runId}`);
 
-      const existing = this.findStepByDigest(input.runId, input.workId, input.stepId, round, inputDigest);
+      const existing = this.findStepByDigest(input.runId, input.workId, input.station, input.stepId, round, inputDigest);
       if (existing) {
         if (existing.state === "completed") {
           return { step: existing, memoized: true };
+        }
+        if (run.state !== "active") {
+          throw new Error(`Work run ${run.id} is ${run.state}; refusing step execution.`);
         }
         if (existing.state === "running" || existing.state === "intent") {
           return { step: existing, memoized: false };
@@ -463,11 +468,15 @@ export class WorkStepRunner {
         return { step: this.getStep(existing.id)!, memoized: false };
       }
 
+      if (run.state !== "active") {
+        throw new Error(`Work run ${run.id} is ${run.state}; refusing new step intent.`);
+      }
+
       const now = this.now();
       const stepRowId = input.id?.trim() || `step-${randomUUID()}`;
       const actionId = `act-${stepRowId}`;
       const authorityCellId = input.authorityCellId?.trim() || "local";
-      const idempotencyKey = `${input.runId}:${input.workId}:${input.stepId}:r${round}:${inputDigest}`;
+      const idempotencyKey = `${input.runId}:${input.workId}:${input.station}:${input.stepId}:r${round}:${inputDigest}`;
 
       this.database.query(`
         INSERT INTO durable_actions (
@@ -578,6 +587,7 @@ export class WorkStepRunner {
         throw new Error(`Work step ${stepRowId} attempt ${input.expectedAttempt} was superseded by attempt ${existing.attempts}.`);
       }
       const now = this.now();
+      const allowedStates = input.allowInterrupted ? "('running', 'intent', 'interrupted')" : "('running', 'intent')";
       const updateResult = this.database.query(`
         UPDATE work_steps
         SET state = 'completed',
@@ -587,7 +597,7 @@ export class WorkStepRunner {
             result_json = COALESCE(?4, result_json),
             error = NULL,
             updated_at = ?5
-        WHERE id = ?6 AND state IN ('running', 'intent') AND (?7 IS NULL OR attempts = ?7)
+        WHERE id = ?6 AND state IN ${allowedStates} AND (?7 IS NULL OR attempts = ?7)
       `).run(
         input.headSha?.trim() || null,
         input.branchRef?.trim() || null,
@@ -657,6 +667,14 @@ export class WorkStepRunner {
     })();
   }
 
+  /** Adopts a landed effect for a previously `interrupted` `reconcile_only` step. */
+  adoptInterrupted(
+    stepRowId: string,
+    input: Omit<CompleteWorkStepInput, "allowInterrupted"> = {},
+  ): { step: WorkStepRecord; evidence: WorkEvidenceRecord[] } {
+    return this.markCompleted(stepRowId, { ...input, allowInterrupted: true });
+  }
+
   /**
    * Restart/wake recovery for all non-terminal steps in a run:
    * - `safe` steps left in `intent`/`running` transition to `interrupted` so the
@@ -667,6 +685,7 @@ export class WorkStepRunner {
   reconcileOnBoot(
     runId: string,
     reconcile?: (step: WorkStepRecord) => StepReconciliationOutcome,
+    options: { includeInterrupted?: boolean } = {},
   ): ReconcileOnBootResult {
     const safeMarkedForRetry: WorkStepRecord[] = [];
     const adopted: WorkStepRecord[] = [];
@@ -676,6 +695,7 @@ export class WorkStepRunner {
     const inflight = [
       ...this.listSteps({ runId, state: "intent" }),
       ...this.listSteps({ runId, state: "running" }),
+      ...(options.includeInterrupted ? this.listSteps({ runId, state: "interrupted" }) : []),
     ];
 
     for (const step of inflight) {
@@ -697,6 +717,7 @@ export class WorkStepRunner {
           branchRef: outcome.branchRef,
           result: outcome.result,
           evidence: outcome.evidence,
+          allowInterrupted: true,
         });
         adopted.push(completed);
       } else {
@@ -708,7 +729,7 @@ export class WorkStepRunner {
     return { safeMarkedForRetry, adopted, interrupted, stillRunning };
   }
 
-  private markInterrupted(stepRowId: string, reason: string): WorkStepRecord {
+  markInterrupted(stepRowId: string, reason: string): WorkStepRecord {
     return this.database.transaction(() => {
       const existing = this.getStep(stepRowId);
       if (!existing) throw new Error(`Work step not found: ${stepRowId}`);
