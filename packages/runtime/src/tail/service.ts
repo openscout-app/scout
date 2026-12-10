@@ -40,6 +40,7 @@ import { PiSource } from "./pi-source.js";
 import { compareTailTimes, normalizedFilterSet, tailEventMatchesSessionRef, tailLineKey } from "./recent-filter.js";
 import { sessionRegistryKey } from "./registry.js";
 import { parsedEventsToArray } from "./types.js";
+import { joinSessionModels, withSessionModels } from "./session-model.js";
 import type {
   DiscoveredProcess,
   DiscoveredTranscript,
@@ -237,7 +238,9 @@ type Watcher = {
   fsDebounceTimer: ReturnType<typeof setTimeout> | null;
 };
 
-const sources: TranscriptSource[] = [AntigravitySource, GrokSource, KimiSource, ClaudeSource, CodexSource, CursorSource, OpenCodeSource, PiSource, DevinSource, ManagedAgentsSource];
+// Each source's events carry the model its session runs (see session-model.ts).
+const sources: TranscriptSource[] = [AntigravitySource, GrokSource, KimiSource, ClaudeSource, CodexSource, CursorSource, OpenCodeSource, PiSource, DevinSource, ManagedAgentsSource]
+  .map((source) => withSessionModels(source));
 
 const watchers = new Map<string, Watcher>(); // key = `${source}:${transcriptPath}` (one watcher per file, regardless of how many processes share it)
 const aggregateBuffer = new TailReplayBuffer(AGGREGATE_BUFFER_LIMIT);
@@ -1373,7 +1376,7 @@ async function refreshDiscoveryPass(
   }
   reconcileFsWatchers();
 
-  const allTranscripts = await withPendingToolCalls(
+  const allTranscripts = joinSessionModels(await withPendingToolCalls(
     joinAntigravitySessionStatus(
       joinClaudeRegistryStatus(
         [...knownTranscripts.values()].sort((a, b) => b.mtimeMs - a.mtimeMs),
@@ -1381,7 +1384,7 @@ async function refreshDiscoveryPass(
       ),
       await readAntigravitySessionRecords().catch(() => []),
     ),
-  );
+  ));
 
   let scoutManaged = 0;
   let hudsonManaged = 0;

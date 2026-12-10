@@ -4983,6 +4983,7 @@ export class SQLiteControlPlaneStore {
         visibility: message.visibility,
         policy: message.policy,
         agentHarness: agentContext.harness,
+        ...(agentContext.model ? { agentModel: agentContext.model } : {}),
       },
     };
   }
@@ -5010,6 +5011,7 @@ export class SQLiteControlPlaneStore {
         stream: invocation.stream,
         timeoutMs: invocation.timeoutMs ?? null,
         agentHarness: agentContext.harness,
+        ...(agentContext.model ? { agentModel: agentContext.model } : {}),
       },
     };
   }
@@ -5034,6 +5036,7 @@ export class SQLiteControlPlaneStore {
         startedAt: flight.startedAt ?? null,
         completedAt: flight.completedAt ?? null,
         agentHarness: agentContext.harness,
+        ...(agentContext.model ? { agentModel: agentContext.model } : {}),
       },
     };
   }
@@ -5178,14 +5181,16 @@ export class SQLiteControlPlaneStore {
     workspaceRoot: string | null;
     sessionId: string | null;
     harness: string | null;
+    model: string | null;
   } {
     if (!agentId) {
-      return { workspaceRoot: null, sessionId: null, harness: null };
+      return { workspaceRoot: null, sessionId: null, harness: null, model: null };
     }
 
-    const row = queryGet<Pick<EndpointRow, "project_root" | "cwd" | "session_id" | "harness">, [string]>(
+    const row = queryGet<Pick<EndpointRow, "project_root" | "cwd" | "session_id" | "harness"> & { model: unknown }, [string]>(
       this.readDb,
-      `SELECT project_root, cwd, session_id, harness
+      `SELECT project_root, cwd, session_id, harness,
+        json_extract(metadata_json, '$.model') AS model
       FROM agent_endpoints
       WHERE agent_id = ?1
       ORDER BY updated_at DESC
@@ -5197,6 +5202,7 @@ export class SQLiteControlPlaneStore {
       workspaceRoot: row?.project_root ?? row?.cwd ?? null,
       sessionId: row?.session_id ?? null,
       harness: row?.harness || null,
+      model: typeof row?.model === "string" && row.model.trim() ? row.model.trim() : null,
     };
   }
 

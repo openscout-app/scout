@@ -944,6 +944,9 @@ export type TailEvent = {
   harness: TailHarness;
   kind: TailEventKind;
   summary: string;
+  /** The model the session runs, from its transcript; the latest one seen
+   *  when this line names none. */
+  model?: string;
   raw?: unknown;
 };
 
@@ -976,6 +979,8 @@ export type TailDiscoveredTranscript = {
   harness: TailHarness;
   /** Timestamp of the latest parseable transcript event, when available. */
   lastEventAt?: number | null;
+  /** The latest model the session's transcript has named, once read. */
+  model?: string;
   mtimeMs: number;
   size: number;
 };

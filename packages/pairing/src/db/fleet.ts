@@ -42,6 +42,9 @@ type FleetActivityRow = {
    *  author's most recent endpoint. Session agents aren't in the roster, so
    *  the feed learns it here rather than by joining back to /api/agents. */
   actor_harness?: string | null;
+  /** The model the author runs: stamped on the activity at write time, else
+   *  the `model` in the author's most recent endpoint metadata. */
+  actor_model?: string | null;
   kind: string;
   ts: number;
   actor_name: string | null;
@@ -130,6 +133,7 @@ function projectFleetActivity(row: FleetActivityRow): WebFleetActivity {
     recordId: row.record_id,
     sessionId: row.session_id,
     actorHarness: row.actor_harness ?? null,
+    actorModel: row.actor_model ?? null,
   };
 }
 
@@ -215,6 +219,19 @@ export function queryFleetActivity(opts?: {
         LIMIT 1
       )
     ) AS actor_harness,
+    -- The same for the model: stamped when recorded, else the author's
+    -- latest endpoint that names one.
+    COALESCE(
+      CASE WHEN ai.agent_id = ai.actor_id THEN json_extract(ai.payload_json, '$.agentModel') END,
+      (
+        SELECT json_extract(ep.metadata_json, '$.model')
+        FROM agent_endpoints ep
+        WHERE ep.agent_id = ai.actor_id
+          AND json_extract(ep.metadata_json, '$.model') IS NOT NULL
+        ORDER BY ep.updated_at DESC
+        LIMIT 1
+      )
+    ) AS actor_model,
     c.kind AS conversation_kind
   FROM activity_items ai
   LEFT JOIN actors ac ON ac.id = ai.actor_id
