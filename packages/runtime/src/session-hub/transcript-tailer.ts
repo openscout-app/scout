@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { open, stat } from "node:fs/promises";
 
+import { classifyHarnessPrompt } from "@openscout/agent-sessions";
 import type { HubEventInput, HubHookHarness } from "@openscout/protocol";
 
 import { extractCandidatePathsFromToolData, redactHookText } from "./hook-normalizer.js";
@@ -20,11 +21,19 @@ export interface TranscriptTailResult {
   nextOffset: number;
 }
 
+interface CodexUserPairEntry {
+  source: "response_item" | "event_msg";
+  text: string;
+  nativeId: string | null;
+}
+
 interface TailFileState {
   offset: number;
   inode?: number;
   partialLine: string;
   seenEventIds: Set<string>;
+  codexSeenNativeUserIds: Set<string>;
+  codexPendingUserPairs: CodexUserPairEntry[];
 }
 
 const DEFAULT_MAX_READ_BYTES = 4 * 1024 * 1024;
@@ -201,11 +210,55 @@ function parseClaudeLine(
   return { events, candidatePaths };
 }
 
+function consumeCodexUserMessage(
+  state: TailFileState,
+  source: "response_item" | "event_msg",
+  rawText: string,
+  nativeId: string | null,
+): string | null {
+  const classified = classifyHarnessPrompt("codex", rawText);
+  if (classified?.harnessOnly) return null;
+  const text = (classified?.words ?? rawText).trim();
+  if (!text) return null;
+
+  if (nativeId && state.codexSeenNativeUserIds.has(nativeId)) {
+    const idx = state.codexPendingUserPairs.findIndex(
+      (entry) => entry.source !== source && entry.nativeId === nativeId,
+    );
+    if (idx >= 0) state.codexPendingUserPairs.splice(idx, 1);
+    return null;
+  }
+
+  let pairIndex = nativeId
+    ? state.codexPendingUserPairs.findIndex(
+        (entry) => entry.source !== source && entry.nativeId === nativeId,
+      )
+    : -1;
+  if (pairIndex < 0) {
+    pairIndex = state.codexPendingUserPairs.findIndex(
+      (entry) => entry.source !== source && entry.text === text && (!nativeId || !entry.nativeId),
+    );
+  }
+  if (pairIndex >= 0) {
+    const matched = state.codexPendingUserPairs[pairIndex]!;
+    state.codexPendingUserPairs.splice(pairIndex, 1);
+    if (nativeId && !matched.nativeId) {
+      state.codexSeenNativeUserIds.add(nativeId);
+    }
+    return null;
+  }
+
+  if (nativeId) state.codexSeenNativeUserIds.add(nativeId);
+  state.codexPendingUserPairs.push({ source, text, nativeId });
+  return text;
+}
+
 function parseCodexLine(
   record: Record<string, unknown>,
   lineKey: string,
   options: TranscriptTailOptions,
   now: number,
+  state: TailFileState,
 ): { events: HubEventInput[]; candidatePaths: string[] } {
   const events: HubEventInput[] = [];
   const candidatePaths: string[] = [];
@@ -221,15 +274,27 @@ function parseCodexLine(
     if (payloadType === "message") {
       const role = typeof payload.role === "string" ? payload.role : "";
       const text = extractTextFromContent(payload.content);
-      if (text && (role === "assistant" || role === "user")) {
-        const kind = role === "assistant" ? "turn.assistant" : "turn.user";
+      if (text && role === "assistant") {
+        state.codexPendingUserPairs = [];
         events.push({
-          eventId: deterministicEventId([options.sessionId, "codex", lineKey, kind]),
-          kind,
+          eventId: deterministicEventId([options.sessionId, "codex", lineKey, "turn.assistant"]),
+          kind: "turn.assistant",
           turnId,
           payload: { text: truncateText(text, MAX_TEXT_CHARS) },
           at,
         });
+      } else if (text && role === "user") {
+        const nativeId = typeof payload.id === "string" && payload.id.trim() ? payload.id.trim() : null;
+        const operatorText = consumeCodexUserMessage(state, "response_item", text, nativeId);
+        if (operatorText) {
+          events.push({
+            eventId: deterministicEventId([options.sessionId, "codex", lineKey, "turn.user"]),
+            kind: "turn.user",
+            turnId,
+            payload: { text: truncateText(operatorText, MAX_TEXT_CHARS) },
+            at,
+          });
+        }
       }
     } else if (payloadType === "function_call" || payloadType === "custom_tool_call") {
       const toolName = typeof payload.name === "string" ? payload.name : "unknown";
@@ -273,7 +338,11 @@ function parseCodexLine(
   }
 
   if (topType === "event_msg") {
-    if (payloadType === "agent_message" && typeof payload.message === "string" && payload.message.trim()) {
+    if (payloadType === "task_started") {
+      state.codexSeenNativeUserIds.clear();
+      state.codexPendingUserPairs = [];
+    } else if (payloadType === "agent_message" && typeof payload.message === "string" && payload.message.trim()) {
+      state.codexPendingUserPairs = [];
       events.push({
         eventId: deterministicEventId([options.sessionId, "codex", lineKey, "turn.assistant"]),
         kind: "turn.assistant",
@@ -282,14 +351,24 @@ function parseCodexLine(
         at,
       });
     } else if (payloadType === "user_message" && typeof payload.message === "string" && payload.message.trim()) {
-      events.push({
-        eventId: deterministicEventId([options.sessionId, "codex", lineKey, "turn.user"]),
-        kind: "turn.user",
-        turnId,
-        payload: { text: truncateText(payload.message.trim(), MAX_TEXT_CHARS) },
-        at,
-      });
+      const nativeId = typeof payload.id === "string" && payload.id.trim()
+        ? payload.id.trim()
+        : typeof record.id === "string" && record.id.trim()
+          ? record.id.trim()
+          : null;
+      const operatorText = consumeCodexUserMessage(state, "event_msg", payload.message, nativeId);
+      if (operatorText) {
+        events.push({
+          eventId: deterministicEventId([options.sessionId, "codex", lineKey, "turn.user"]),
+          kind: "turn.user",
+          turnId,
+          payload: { text: truncateText(operatorText, MAX_TEXT_CHARS) },
+          at,
+        });
+      }
     } else if (payloadType === "task_complete" || payloadType === "turn_aborted") {
+      state.codexSeenNativeUserIds.clear();
+      state.codexPendingUserPairs = [];
       events.push({
         eventId: deterministicEventId([options.sessionId, "codex", lineKey, "turn.done"]),
         kind: "turn.done",
@@ -340,6 +419,8 @@ export class TranscriptTailer {
         inode: fileStats.ino,
         partialLine: "",
         seenEventIds: new Set<string>(),
+        codexSeenNativeUserIds: new Set<string>(),
+        codexPendingUserPairs: [],
       };
       this.states.set(filePath, state);
     } else if (fileStats.size < state.offset || (state.inode !== undefined && fileStats.ino !== state.inode)) {
@@ -347,6 +428,8 @@ export class TranscriptTailer {
       state.offset = 0;
       state.inode = fileStats.ino;
       state.partialLine = "";
+      state.codexSeenNativeUserIds.clear();
+      state.codexPendingUserPairs = [];
     }
 
     if (fileStats.size === state.offset) {
@@ -396,7 +479,7 @@ export class TranscriptTailer {
       if (!isRecord(parsed)) continue;
 
       const extracted = options.harness === "codex"
-        ? parseCodexLine(parsed, lineKey, options, now)
+        ? parseCodexLine(parsed, lineKey, options, now, state)
         : parseClaudeLine(parsed, lineKey, options, now);
 
       for (const path of extracted.candidatePaths) {

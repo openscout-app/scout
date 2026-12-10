@@ -1,4 +1,5 @@
 import { COMPOSER_METHODS, TERMINAL_METHODS, computerAgentCan, submitComputerAgentComposer, typeIntoTtyWithComputerAgent } from "./computer-agent-composer.js";
+import { waitForBlindUserMessage } from "./session-input-port.js";
 import type { ComputerAgentCall } from "../computer-use/index.js";
 // A reply to a session that is open somewhere goes INTO that session, where it
 // runs — never to a background copy or a fork. The operator started it in a
@@ -1163,7 +1164,13 @@ async function typeIntoCodexAppWithComputerAgent(
   await submitComputerAgentComposer(body, beforeSubmit, deps.computerAgentCall);
 
   // 3. Delivered means the thread recorded it, not that a key was pressed.
-  if (!(await waitForCodexUserMessage(transcript, offset, body))) {
+  if (!(await waitForBlindUserMessage({
+    transcriptPath: transcript,
+    afterByteOffset: offset,
+    expectedBody: body,
+    adapterType: "codex",
+    timeoutMs: TRANSCRIPT_CONFIRM_MS,
+  }))) {
     throw new Error("Return was pressed, but the thread didn't record the reply; inspect the transcript before retrying to avoid duplicates, or use draft mode");
   }
 }
@@ -1241,33 +1248,6 @@ export async function findCodexTranscript(sessionId: string): Promise<string | n
     maxStdoutBytes: 4 * 1024,
   }).catch(() => ({ stdout: "" }));
   return stdout.trim() || null;
-}
-
-/** Reads what the thread appended after `offset`, looking for a user turn with these words. */
-async function waitForCodexUserMessage(transcript: string, offset: number, body: string): Promise<boolean> {
-  const expected = collapseWhitespace(body);
-  const deadline = Date.now() + TRANSCRIPT_CONFIRM_MS;
-  while (Date.now() < deadline) {
-    const text = await readFile(transcript, "utf8").catch(() => "");
-    for (const line of Buffer.from(text, "utf8").subarray(offset).toString("utf8").split("\n")) {
-      if (!line.includes('"user"') && !line.includes('"user_message"')) continue;
-      try {
-        const payload = (JSON.parse(line) as { payload?: { role?: string; type?: string; message?: string; content?: Array<{ text?: string }> } }).payload;
-        const said = payload?.type === "user_message"
-          ? payload.message ?? ""
-          : payload?.role === "user" ? (payload.content ?? []).map((part) => part.text ?? "").join(" ") : "";
-        if (said && collapseWhitespace(said) === expected) return true;
-      } catch {
-        // A line still being written; read again.
-      }
-    }
-    await new Promise((resolve) => setTimeout(resolve, 250));
-  }
-  return false;
-}
-
-function collapseWhitespace(text: string): string {
-  return text.split(/\s+/u).filter(Boolean).join(" ");
 }
 
 function errorText(error: unknown): string {

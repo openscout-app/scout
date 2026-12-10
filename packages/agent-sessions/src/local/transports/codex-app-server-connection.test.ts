@@ -13,7 +13,7 @@ import {
   resolveCodexAppServerConnectionConfig,
   defaultCodexAppServerControlSocketPath,
 } from "./codex-app-server-connection.ts";
-import { inspectLoadedCodexThread, sendToLoadedCodexThread } from "./codex-loaded-thread.ts";
+import { inspectLoadedCodexThread, sendToLoadedCodexThread, sendToLoadedCodexThreadDetailed } from "./codex-loaded-thread.ts";
 import { CodexAppServerClient, CodexAppServerTransport, type CodexAppServerSessionOptions } from "./codex-app-server.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -123,6 +123,46 @@ test("another client continues the loaded Codex thread and steers only its obser
     ["turn/start", { threadId: "thread", input: [{ type: "text", text: "continue", text_elements: [] }] }],
     ["turn/steer", { threadId: "thread", expectedTurnId: "first", input: [{ type: "text", text: "steer", text_elements: [] }] }],
   ]);
+});
+
+test("loaded Codex thread promotes turn/steer to turn/start only after proven turn-end refusal + idle recheck", async () => {
+  const socket = join(await tempDir(), "promote.sock");
+  let status: { type: string; activeFlags?: string[] } = { type: "active", activeFlags: [] };
+  let steerError: { code: number; message: string } | null = null;
+  const fake = await startFakeAppServer(socket, ({ id, method }, reply) => {
+    if (!id) return;
+    if (method === "initialize") return reply({ id, result: {} });
+    if (method === "thread/read") {
+      return reply({ id, result: { thread: { id: "thread", status, historyMode: "paginated", turns: [] } } });
+    }
+    if (method === "thread/turns/list") {
+      return reply({ id, result: { data: [{ id: "t-1", status: "inProgress" }] } });
+    }
+    if (method === "turn/steer") {
+      // Simulate turn ending right as turn/steer arrives.
+      status = { type: "idle" };
+      return reply({ id, error: steerError ?? { code: -32602, message: "no active turn" } });
+    }
+    if (method === "turn/start") {
+      return reply({ id, result: { turn: { id: "t-2" } } });
+    }
+  });
+
+  // 1. Proven turn-end refusal + confirmed idle -> promotes to turn/start with outcome "started".
+  steerError = { code: -32602, message: "no active turn matching expectedTurnId" };
+  expect(await sendToLoadedCodexThreadDetailed("thread", { state: "active", turnId: "t-1" }, "follow up", socket)).toEqual({
+    status: "accepted",
+    outcome: "started",
+  });
+
+  // 2. Unrelated RPC refusal (e.g. policy/permission error) MUST NOT promote even if thread becomes idle.
+  status = { type: "active", activeFlags: [] };
+  steerError = { code: -32000, message: "approval policy blocked request" };
+  expect(await sendToLoadedCodexThreadDetailed("thread", { state: "active", turnId: "t-1" }, "blocked", socket)).toEqual({
+    status: "refused",
+  });
+
+  expect(fake.received.filter((r) => r.method === "turn/start")).toHaveLength(1);
 });
 
 test("in-flight control abort removes the RPC and its abort listener", async () => {

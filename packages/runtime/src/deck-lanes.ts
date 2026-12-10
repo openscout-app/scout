@@ -8,14 +8,36 @@ import {
 } from './claude-stream-json.js';
 import { relayAgentLogsDirectory, relayAgentRuntimeDirectory } from './support-paths.js';
 import type { SessionState } from '@openscout/agent-sessions';
-type DeckLaneCapabilities = { send: boolean; steer: boolean; steerMode: 'native' | 'follow_up' | 'unsupported'; queue: boolean; interrupt: boolean; attachments: boolean; approvals: boolean; history: boolean };
+import {
+  narrowSessionSteering,
+  sessionSteeringCeilingFor,
+  type SessionSteeringCapability,
+} from '@openscout/protocol';
+type DeckLaneCapabilities = { send: boolean; steer: boolean; steerMode: 'native' | 'follow_up' | 'unsupported'; steering: SessionSteeringCapability; queue: boolean; interrupt: boolean; attachments: boolean; approvals: boolean; history: boolean };
 type CodexDeckThreadSnapshot = { adapter: string; agentId: string; threadId: string | null; turnId: string | null; state: 'running' | 'idle' | 'disconnected'; phase: 'idle' | 'working' | 'awaiting_approval' | 'offline'; pendingApproval: { id: string; title: string; detail: string } | null; completion: { turnId: string; status: string; endedAt: number | null; text: string } | null; capabilities: { connect: boolean; start: boolean; steer: boolean; interrupt: boolean; queue: false; approvals: false }; capabilityNotes: { queue: string; approvals: string }; snapshot: SessionState | null };
 
+const DECK_TRANSPORT_SPECS: Record<string, { harness: string; portSteering: SessionSteeringCapability }> = {
+  codex_app_server: { harness: 'codex', portSteering: 'inject' },
+  claude_stream_json: { harness: 'claude', portSteering: 'none' },
+};
+
 export function deckLaneCapabilities(transport: string | null | undefined): DeckLaneCapabilities {
-  const codex = transport === 'codex_app_server';
-  const claude = transport === 'claude_stream_json';
-  return { send: codex || claude, steer: codex, steerMode: codex ? 'native' : 'unsupported',
-    queue: false, interrupt: codex || claude, attachments: false, approvals: false, history: codex || claude };
+  const spec = transport ? DECK_TRANSPORT_SPECS[transport] : undefined;
+  if (!spec) {
+    return { send: false, steer: false, steerMode: 'unsupported', steering: 'none', queue: false, interrupt: false, attachments: false, approvals: false, history: false };
+  }
+  const steering = narrowSessionSteering(spec.portSteering, sessionSteeringCeilingFor(spec.harness));
+  return {
+    send: true,
+    steer: steering === 'inject',
+    steerMode: steering === 'inject' ? 'native' : steering === 'queue' ? 'follow_up' : 'unsupported',
+    steering,
+    queue: steering === 'queue',
+    interrupt: true,
+    attachments: false,
+    approvals: false,
+    history: true,
+  };
 }
 
 const defaultDependencies = {

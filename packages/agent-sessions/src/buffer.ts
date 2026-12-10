@@ -12,12 +12,21 @@ import type { AgentSessionStreamEvent } from "./protocol/index.js";
 // ---------------------------------------------------------------------------
 
 export interface SequencedEvent {
-  /** Monotonic sequence number (starts at 1, never resets). */
+  /** Monotonic sequence number (starts at 1, never resets within an epoch). */
   seq: number;
+  /** Buffer epoch identifying this monotonic sequence timeline. */
+  epoch?: string;
   /** The original session event. */
   event: AgentSessionStreamEvent;
   /** Unix epoch milliseconds when the event was buffered. */
   timestamp: number;
+}
+
+function defaultBufferEpoch(): string {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return globalThis.crypto.randomUUID();
+  }
+  return `epoch-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -27,6 +36,8 @@ export interface SequencedEvent {
 const DEFAULT_CAPACITY = 500;
 
 export class OutboundBuffer {
+  /** Unique epoch identifying this buffer's monotonic sequence timeline. */
+  readonly epoch: string;
   /** Fixed-size storage array. Slots are reused in a circular fashion. */
   private ring: (SequencedEvent | undefined)[];
   /** Maximum number of events the buffer can hold. */
@@ -38,10 +49,11 @@ export class OutboundBuffer {
   /** Next sequence number to assign. */
   private nextSeq = 1;
 
-  constructor(capacity: number = DEFAULT_CAPACITY) {
+  constructor(capacity: number = DEFAULT_CAPACITY, epoch: string = defaultBufferEpoch()) {
     if (capacity < 1) {
       throw new Error("Buffer capacity must be at least 1");
     }
+    this.epoch = epoch;
     this.capacity = capacity;
     this.ring = new Array(capacity);
   }
@@ -56,6 +68,7 @@ export class OutboundBuffer {
     const seq = this.nextSeq++;
     const entry: SequencedEvent = {
       seq,
+      epoch: this.epoch,
       event,
       timestamp: Date.now(),
     };
@@ -108,6 +121,21 @@ export class OutboundBuffer {
     }
 
     return result;
+  }
+
+  /**
+   * Cursor-aware replay that returns `"resync"` when the epoch changed, `seq`
+   * is ahead of `currentSeq()`, or required events were evicted from the ring.
+   */
+  replayFrom(cursor: { epoch: string; seq: number }): SequencedEvent[] | "resync" {
+    if (cursor.epoch !== this.epoch) return "resync";
+    if (!Number.isSafeInteger(cursor.seq) || cursor.seq < 0) return "resync";
+    const current = this.currentSeq();
+    if (cursor.seq > current) return "resync";
+    if (cursor.seq === current) return [];
+    const oldest = this.oldestSeq();
+    if (oldest > 1 && cursor.seq < oldest - 1) return "resync";
+    return this.replay(cursor.seq);
   }
 
   /** The highest sequence number that has been assigned (0 if empty). */

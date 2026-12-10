@@ -18,3 +18,4 @@ export * from "./scout-app-socket.js";
 export * from "./claude-channel-socket.js";
 export * from "./native-threads.js";
 export * from "./session-input-route.js";
+export * from "./session-input-port.js";

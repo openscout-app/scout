@@ -5,6 +5,7 @@ export * from "./protocol/cost.js";
 export * from "./protocol/budget-observations.js";
 export * from "./protocol/prompt-parts.js";
 export * from "./protocol/journal.js";
+export { classifyHarnessPrompt, type PromptClassifyOptions } from "./adapters/prompt-classifiers.js";
 export {
   readAdapterBudgetObservations,
 } from "./adapters/budget-observations.js";
