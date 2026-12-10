@@ -55,7 +55,7 @@ import { DecisionAnswerError, type BrokerDecisionCardService } from "./broker-de
 import { NativePermissionAskError, type NativePermissionAsk, type NativePermissionRequests } from "./native-permission.js";
 import { HarnessHooksError, type HarnessHooks } from "./harness-hooks.js";
 import { BrokerBusyError } from "./broker-storage-pressure.js";
-import { brokerAttributionFor, brokerAttributionFromMetadata, brokerAttributionParentForRef, brokerAttributionRequiresOperator, brokerPersonActorIds } from "./broker-attribution.js";
+import { brokerAttributionFor, brokerAttributionFromMetadata, brokerAttributionParentForRef, brokerAttributionRequiresOperator, brokerPersonActorIds, SenderUnverifiedError } from "./broker-attribution.js";
 import { handleBrokerHistoryRoute, type BrokerHistoryQueries } from "./broker-history-http-service.js";
 import { handleBrokerQuarantineRoute, type BrokerQuarantineQueries } from "./broker-quarantine-http-service.js";
 import { createHash } from "node:crypto";
@@ -166,6 +166,7 @@ import {
   readValidatedRequestBody,
   readRequestBody,
   requestAbortSignal,
+  senderUnverified,
   serverTimingHeader,
   threadWatchError,
   throwIfAborted,
@@ -1585,6 +1586,7 @@ export function createBrokerHttpRouter(
       const held = await deps.permissionService.hold(body.requestId, typeof body.version === "string" ? body.version : undefined);
       json(response, 200, held);
     } catch (error) {
+      if (senderUnverified(response, error)) return;
       const message = error instanceof Error ? error.message : String(error);
       if (error instanceof PermissionRequestEndedError) json(response, 410, { error: message, outcome: "ended", sessionOpen: error.sessionOpen });
       else json(response, 409, { error: message, outcome: "refused" });
@@ -1605,6 +1607,7 @@ export function createBrokerHttpRouter(
         permissionAnswerVia(body.via));
       json(response, 200, { ok: true });
     } catch (error) {
+      if (senderUnverified(response, error)) return;
       const message = error instanceof Error ? error.message : String(error);
       if (error instanceof PermissionRequestEndedError) json(response, 410, { error: message, outcome: "ended", sessionOpen: error.sessionOpen });
       else json(response, error instanceof PermissionDeliveryUnconfirmedError ? 502 : 409, { error: message, outcome: error instanceof PermissionDeliveryUnconfirmedError ? "unconfirmed" : "refused" });
@@ -1715,6 +1718,7 @@ export function createBrokerHttpRouter(
       const actorId = attributedActorId(typeof body.actorId === "string" ? body.actorId : undefined);
       json(response, 200, await deps.taskReady.setNotify({ ref: body.ref.trim(), notify: body.notify, actorId }));
     } catch (error) {
+      if (senderUnverified(response, error)) return;
       json(response, error instanceof TaskReadyError ? error.status : 404, { error: error instanceof Error ? error.message : String(error) });
     }
     return;
@@ -1743,6 +1747,7 @@ export function createBrokerHttpRouter(
       await deps.permissionService.dismiss(body.requestId);
       json(response, 200, { ok: true });
     } catch (error) {
+      if (senderUnverified(response, error)) return;
       const message = error instanceof Error ? error.message : String(error);
       if (error instanceof PermissionRequestEndedError) json(response, 410, { error: message, outcome: "ended" });
       else json(response, 409, { error: message, outcome: "refused" });
@@ -2428,6 +2433,7 @@ export function createBrokerHttpRouter(
       const result = await a2aService.handleJsonRpc(body, url.origin, pathAgentId);
       a2aJson(response, result.error ? 200 : 200, result);
     } catch (error) {
+      if (senderUnverified(response, error)) return;
       a2aJson(response, 200, a2aJsonRpcError(
         null,
         -32700,
@@ -3475,7 +3481,7 @@ export function createBrokerHttpRouter(
         const body = await readRequestBody<WorkMoveRequest>(request, { maxBytes: 64 * 1024 });
         const snapshot = currentAttributionSnapshot();
         const parent = brokerAttributionFromMetadata(snapshot.collaborationRecords?.[body.workId]?.metadata);
-        const attribution = brokerAttributionFor({ claimedActorId: body.actorId ?? "operator", context: request.transportContext,
+        const attribution = brokerAttributionFor({ claimedActorId: body.actorId, context: request.transportContext,
           personActorIds: brokerPersonActorIds(snapshot), parent });
         json(response, 200, await work.move({ ...body, actorId: attribution.actorId, attribution }));
         return;
@@ -3484,14 +3490,14 @@ export function createBrokerHttpRouter(
         const body = await readRequestBody<WorkReviewRequest>(request, { maxBytes: 64 * 1024 });
         const snapshot = currentAttributionSnapshot();
         const parent = brokerAttributionFromMetadata(snapshot.collaborationRecords?.[body.workId]?.metadata);
-        const attribution = brokerAttributionFor({ claimedActorId: body.actorId ?? "operator", context: request.transportContext,
+        const attribution = brokerAttributionFor({ claimedActorId: body.actorId, context: request.transportContext,
           personActorIds: brokerPersonActorIds(snapshot), parent });
         json(response, 200, await work.review({ ...body, actorId: attribution.actorId, attribution }));
         return;
       }
       if (method === "POST" && url.pathname === "/v1/work/claim") {
         const body = await readRequestBody<WorkClaimRequest>(request, { maxBytes: 16 * 1024 });
-        const attribution = brokerAttributionFor({ claimedActorId: body.actorId ?? "operator", context: request.transportContext,
+        const attribution = brokerAttributionFor({ claimedActorId: body.actorId, context: request.transportContext,
           personActorIds: brokerPersonActorIds(currentAttributionSnapshot()), unverifiedPeer: url.pathname.startsWith("/v1/mesh/") });
         json(response, 200, await work.claim({ ...body, actorId: attribution.actorId }));
         return;
@@ -3500,7 +3506,7 @@ export function createBrokerHttpRouter(
         const body = await readRequestBody<WorkUpdateRequest>(request, { maxBytes: 64 * 1024 });
         const snapshot = currentAttributionSnapshot();
         const parent = brokerAttributionFromMetadata(snapshot.collaborationRecords?.[body.workId]?.metadata);
-        const attribution = brokerAttributionFor({ claimedActorId: body.actorId ?? "operator", context: request.transportContext,
+        const attribution = brokerAttributionFor({ claimedActorId: body.actorId, context: request.transportContext,
           personActorIds: brokerPersonActorIds(snapshot), parent });
         json(response, 200, await work.update({ ...body, actorId: attribution.actorId, attribution }, { requestReceipts }));
         return;
@@ -5326,6 +5332,10 @@ export function createBrokerHttpRouter(
       }
       try {
         await run();
+      } catch (error) {
+        // A sender refused outside a route's own try block still gets a clear 403.
+        if (!(error instanceof SenderUnverifiedError) || recordedStatus !== undefined || response.writableEnded) throw error;
+        senderUnverified(response, error);
       } finally {
         if (originalWriteHead) response.writeHead = originalWriteHead as typeof response.writeHead;
         const fallbackStatus = (response as unknown as { statusCode?: unknown }).statusCode;

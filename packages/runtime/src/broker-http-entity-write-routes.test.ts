@@ -59,13 +59,16 @@ async function requestRoute(
   method: string,
   path: string,
   body?: unknown,
+  transportContext?: unknown,
 ): Promise<{ handled: boolean; body: unknown; response: FakeResponse }> {
   const request = new PassThrough() as PassThrough & {
     headers: Record<string, string>;
     method: string;
     url: string;
+    transportContext?: unknown;
   };
   request.headers = { host: "broker.test" };
+  if (transportContext) request.transportContext = transportContext;
   request.method = method;
   request.url = path;
   const response = new FakeResponse();
@@ -122,13 +125,18 @@ describe("handleBrokerHttpEntityWriteRoute", () => {
       updatedAt: 100,
     };
 
-    const result = await requestRoute(harness.deps, "POST", "/v1/flights", flight);
+    const unnamed = await requestRoute(harness.deps, "POST", "/v1/flights", flight, { transport: "loopback" });
+    expect(unnamed.response.status).toBe(403);
+    expect(unnamed.body).toMatchObject({ error: "sender_unverified", detail: expect.stringContaining("named agent sender") });
+    expect(harness.flights).toEqual([]);
+
+    const result = await requestRoute(harness.deps, "POST", "/v1/flights", { ...flight, requesterId: "builder" }, { transport: "loopback" });
 
     expect(result.handled).toBe(true);
     expect(result.response.status).toBe(200);
     expect(result.body).toEqual({ ok: true, flightId: "flight-1" });
-    expect(harness.flights).toEqual([{ ...flight, requesterId: "local-unverified", metadata: {
-      attribution: { actorId: "local-unverified", rootActorId: "local-unverified", source: "unverified" },
+    expect(harness.flights).toEqual([{ ...flight, requesterId: "builder", metadata: {
+      attribution: { actorId: "builder", rootActorId: "builder", source: "unverified" },
     } }]);
   });
 
@@ -143,13 +151,18 @@ describe("handleBrokerHttpEntityWriteRoute", () => {
       updatedAt: 200,
     };
 
-    const result = await requestRoute(harness.deps, "POST", "/v1/mesh/flights", flight);
+    const unnamed = await requestRoute(harness.deps, "POST", "/v1/mesh/flights", flight);
+    expect(unnamed.response.status).toBe(403);
+    expect(unnamed.body).toMatchObject({ error: "sender_unverified" });
+
+    const result = await requestRoute(harness.deps, "POST", "/v1/mesh/flights", flight,
+      { transport: "remote", peer: { keyId: "peer-key", tier: "control" } });
 
     expect(result.handled).toBe(true);
     expect(result.response.status).toBe(200);
     expect(result.body).toEqual({ ok: true, flightId: "flight-mesh-1" });
-    expect(harness.flights).toEqual([{ ...flight, requesterId: "local-unverified", metadata: {
-      attribution: { actorId: "local-unverified", rootActorId: "local-unverified", source: "unverified" },
+    expect(harness.flights).toEqual([{ ...flight, requesterId: "peer-key", metadata: {
+      attribution: { actorId: "peer-key", rootActorId: "peer-key", source: "unverified", peerKeyId: "peer-key", rootPeerKeyId: "peer-key" },
     } }]);
   });
 

@@ -6,7 +6,7 @@ import type { BrokerAttachmentService } from "./broker-attachment-service.js";
 import { badRequest, json, readRequestBody } from "./broker-http-helpers.js";
 import type { HostWebRequest, HostWebResponse } from "./host-web-request.js";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
-import { brokerAttributionFor, brokerAttributionFromMetadata, brokerPersonActorIds } from "./broker-attribution.js";
+import { brokerAttributionFor, brokerAttributionFromMetadata, brokerPersonActorIds, SenderUnverifiedError } from "./broker-attribution.js";
 export const ATTACHMENT_READ_PATH = "/v1/attachments/read";
 const actorId = z.string().min(1).max(256);
 export const attachmentPostHttpSchema = postWithAttachmentsSchema.extend({ actorId }).strict();
@@ -107,6 +107,7 @@ export async function executeHostAttachmentRead(raw: unknown, request: RuntimeHt
     const { actorId, ...read } = input.body;
     return { status: 200, body: await deps.service.read(read, principalFor(request, actorId, nodeId, deps.snapshot?.())) };
   } catch (error) {
+    if (error instanceof SenderUnverifiedError) return { status: error.status, body: { error: error.code, detail: error.detail } };
     return { status: error instanceof AttachmentError ? error.status : 503, body: { error: error instanceof AttachmentError ? error.code : "attachment_unavailable" } };
   }
 }

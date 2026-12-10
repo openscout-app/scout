@@ -375,14 +375,14 @@ describe("createBrokerHttpRouter", () => {
       expect((await requestRouter(h, "POST", "/v1/deliver", { body: native, transportContext: { transport: "remote", guest: true } })).response.status).toBe(403);
       expect((await requestRouter(h, "POST", "/v1/deliver", { body: native, transportContext: local, headers: { origin: "https://other.test" } })).response.status).toBe(403);
       expect(calls).toHaveLength(0);
-      const task = { ...body, name: remote.name, requestId: "desk-1", target: { host: "worker", harness: "claude", project: "/reports" } };
+      const task = { ...body, name: remote.name, requestId: "desk-1", senderId: "desk-agent", target: { host: "worker", harness: "claude", project: "/reports" } };
       const first = await run(task);
       expect(first.response.status).toBe(202);
       expect(first.body).toMatchObject({ receipt: { requestId: "desk-1", flightId: "flt-test", invocationId: "inv-test", workId: "work-test" },
         followUrl: expect.stringMatching(/\/work\/work-test$/) });
       expect((await run(task)).body).toEqual(first.body);
       expect(calls).toHaveLength(1);
-      expect(calls[0]).toMatchObject({ task: { version: 1, skill: remote.name }, intent: "consult", caller: { actorId: "local-unverified" },
+      expect(calls[0]).toMatchObject({ task: { version: 1, skill: remote.name }, intent: "consult", caller: { actorId: "desk-agent" },
         target: { kind: "project_path", projectPath: "/reports", host: "worker" }, body: "Review this release.",
         invocationMetadata: { attribution: { source: "unverified" } } });
     } finally {
@@ -899,6 +899,7 @@ describe("createBrokerHttpRouter", () => {
 
     const result = await requestRouter(harness, "POST", "/v1/deliver", {
       body: {
+        requesterId: "agent-0",
         body: "continue exactly there",
         intent: "consult",
         target: { kind: "route_alias", alias: "patch", scope: { projectRoot: "/work/alpha", nodeId: "node-remote" } },
@@ -954,13 +955,13 @@ describe("createBrokerHttpRouter", () => {
     } as Partial<BrokerHttpRouterDeps>);
 
     const delivery = await requestRouter(harness, "POST", "/v1/deliver", {
-      body: { target: "agent-1", body: "hello", intent: "tell" },
+      body: { target: "agent-1", body: "hello", intent: "tell", requesterId: "agent-0" },
     });
     const question = await requestRouter(harness, "POST", "/v1/deliver", {
-      body: { target: "agent-2", body: "need input", intent: "tell" },
+      body: { target: "agent-2", body: "need input", intent: "tell", requesterId: "agent-0" },
     });
     const unavailable = await requestRouter(harness, "POST", "/v1/deliver", {
-      body: { target: "agent-3", body: "wake", intent: "tell" },
+      body: { target: "agent-3", body: "wake", intent: "tell", requesterId: "agent-0" },
     });
 
     expect(delivery.response.status).toBe(202);
@@ -971,10 +972,10 @@ describe("createBrokerHttpRouter", () => {
       target: "agent-1",
       body: "hello",
       intent: "tell",
-      caller: { actorId: "local-unverified" },
-      requesterId: "local-unverified",
-      messageMetadata: { attribution: { actorId: "local-unverified", rootActorId: "local-unverified", source: "unverified" } },
-      invocationMetadata: { attribution: { actorId: "local-unverified", rootActorId: "local-unverified", source: "unverified" } },
+      caller: { actorId: "agent-0" },
+      requesterId: "agent-0",
+      messageMetadata: { attribution: { actorId: "agent-0", rootActorId: "agent-0", source: "unverified" } },
+      invocationMetadata: { attribution: { actorId: "agent-0", rootActorId: "agent-0", source: "unverified" } },
     });
     expect(harness.deliverCalls[0]?.signal).toBeInstanceOf(AbortSignal);
 
@@ -1104,7 +1105,7 @@ describe("createBrokerHttpRouter", () => {
     const accepted = await requestRouter(harness, "POST", "/v1/invocations", {
       body: {
         id: "inv-1",
-        requesterId: "operator",
+        requesterId: "agent-0",
         requesterNodeId: "node-1",
         targetAgentId: "agent-1",
         action: "consult",
@@ -1241,7 +1242,7 @@ describe("createBrokerHttpRouter", () => {
       const harness = createHarness({ openRolesDb: () => db, publishEphemeralEvent: (event) => published.push(event) });
 
       const assigned = await requestRouter(harness, "POST", "/v1/roles/assignments", {
-        body: { roleId: "pm", agentId: "agent-pm", scope: { kind: "agent" } },
+        body: { roleId: "pm", agentId: "agent-pm", scope: { kind: "agent" }, assignedById: "agent-lead" },
       });
       expect(assigned.response.status).toBe(201);
       const assignmentId = (assigned.body as { assignment: { id: string } }).assignment.id;
@@ -1317,6 +1318,7 @@ describe("createBrokerHttpRouter", () => {
           roleId: "orchestrator",
           agentId: "agent-1",
           scope: { kind: "mission", missionId: "work-1" },
+          assignedById: "agent-lead",
         },
       });
       expect(assigned.response.status).toBe(201);
@@ -1367,6 +1369,7 @@ describe("createBrokerHttpRouter", () => {
         harness,
         "POST",
         `/v1/roles/assignments/${encodeURIComponent(assignmentId)}/revoke`,
+        { body: { revokedById: "agent-lead" } },
       );
       expect(revoked.response.status).toBe(200);
       expect(revoked.body).toMatchObject({ assignment: { active: false } });
@@ -2262,7 +2265,7 @@ test("tool output for hijack text: local hooks only, and it only reports suspici
 test("explicit asks cannot forward an alias payload after wire normalization", async () => {
   let forwarded = 0;
   const h = createHarness({ forwardRouteAliasRequest: async () => { forwarded++; return { status: 202, body: {} }; } });
-  const result = await requestRouter(h, "POST", "/v1/deliver", { body: { requestId: "stable", intent: "explicit_consult", body: "inspect", completion: { mode: "explicit" },
+  const result = await requestRouter(h, "POST", "/v1/deliver", { body: { requestId: "stable", requesterId: "agent-0", intent: "explicit_consult", body: "inspect", completion: { mode: "explicit" },
     target: { kind: "route_alias", alias: "worker", scope: { nodeId: "remote" } } } });
   expect(result.response.status).toBe(400); expect(forwarded).toBe(0); expect(h.deliverCalls).toEqual([]);
 });
@@ -2417,7 +2420,7 @@ describe("exclusive assistant HTTP contract", () => {
     const receipts = new BrokerRequestReceipts(directory); h.deps.requestReceipts = receipts;
     h.deps.forwardRouteAliasRequest = async () => { forwards++; return { status: 202, body: { kind: "delivery", accepted: true } }; };
     h.routed = createBrokerHttpRouter(h.deps);
-    const body = { ...(keyed ? { requestId: "assistant-dispatch" } : {}), body: "assistant dispatch", intent: "consult", requesterId: "operator", messageMetadata: { source: "scoutbot" },
+    const body = { ...(keyed ? { requestId: "assistant-dispatch" } : {}), body: "assistant dispatch", intent: "consult", requesterId: "agent-0", messageMetadata: { source: "scoutbot" },
       target: { kind: "route_alias", alias: "review", scope: { projectRoot: "/fixture", nodeId: "peer" } } };
     try {
       expect((await requestRouter(h, "POST", "/v1/deliver", { body })).response.status).toBe(409); expect(forwards).toBe(0);
@@ -2702,6 +2705,7 @@ test("manual review occurrences record, replay, refuse a conflict and read back 
     requestId: "run-1",
     input: { source: "board:connection-1", id: "message-42", version: "3" },
     artifact: { kind: "pull_request", ref: "example/repo#12", revision: "1f2e3d4c" },
+    requestedById: "review-bot",
   };
 
   const local = { transport: "loopback" as const };
@@ -2712,7 +2716,7 @@ test("manual review occurrences record, replay, refuse a conflict and read back 
   expect(created.response.status).toBe(200);
   expect(created.body).toMatchObject({
     created: true,
-    occurrence: { scope: "review", requestId: "run-1", input: body.input, artifact: body.artifact, requestedById: "local-unverified", state: "recorded" },
+    occurrence: { scope: "review", requestId: "run-1", input: body.input, artifact: body.artifact, requestedById: "review-bot", state: "recorded" },
   });
   const { occurrence } = created.body as { occurrence: unknown };
 
@@ -2783,7 +2787,7 @@ test("a manual review dispatch is local only, starts one ask as the attributed c
   const path = "/v1/manual-review/dispatches";
   const local = { transport: "loopback" as const };
   const run = { scope: "review", requestId: "run-1" };
-  const body = { ...run, target: { kind: "agent_id", agentId: "reviewer" } };
+  const body = { ...run, target: { kind: "agent_id", agentId: "reviewer" }, requestedById: "review-bot" };
 
   // Nothing is dispatched for a run that was never recorded, and dispatch does not record one.
   expect((await requestRouter(harness, "POST", path, { transportContext: local, body })).response.status).toBe(404);
@@ -2791,6 +2795,7 @@ test("a manual review dispatch is local only, starts one ask as the attributed c
 
   await requestRouter(harness, "POST", "/v1/manual-review/occurrences", { transportContext: local, body: {
     ...run,
+    requestedById: "review-bot",
     input: { source: "board:connection-1", id: "message-42", version: "3" },
     artifact: { kind: "pull_request", ref: "example/repo#12", revision: "1f2e3d4c" },
   } });
@@ -2812,7 +2817,7 @@ test("a manual review dispatch is local only, starts one ask as the attributed c
   expect(asks).toEqual([]);
   expect([...actions.values()][0]?.metadata?.manualReview).toMatchObject({ state: "recorded" });
 
-  const invalid = await requestRouter(harness, "POST", path, { transportContext: local, body: { ...run, target: { kind: "channel", channel: "reviews" } } });
+  const invalid = await requestRouter(harness, "POST", path, { transportContext: local, body: { ...body, target: { kind: "channel", channel: "reviews" } } });
   expect(invalid.response.status).toBe(400);
   expect(invalid.body).toMatchObject({ error: "invalid_manual_review_request" });
 
@@ -2824,24 +2829,28 @@ test("a manual review dispatch is local only, starts one ask as the attributed c
   expect(asks).toEqual([]);
   guarded.length = 0;
 
-  // An unverified loopback caller cannot dispatch as the operator: the claim is kept, the principal is not.
-  const attribution = { actorId: "local-unverified", rootActorId: "local-unverified", source: "unverified", claimedActorId: "operator" };
-  const started = await requestRouter(harness, "POST", path, { transportContext: local, body: { ...body, requestedById: "operator" } });
+  // An unverified loopback caller cannot dispatch as the operator, and nothing is recorded for it.
+  const asOperator = await requestRouter(harness, "POST", path, { transportContext: local, body: { ...body, requestedById: "operator" } });
+  expect(asOperator.response.status).toBe(403);
+  expect(asOperator.body).toMatchObject({ error: "sender_unverified" });
+  expect(asks).toEqual([]);
+  const attribution = { actorId: "review-bot", rootActorId: "review-bot", source: "unverified" };
+  const started = await requestRouter(harness, "POST", path, { transportContext: local, body });
   expect(started.response.status).toBe(200);
   expect(started.body).toMatchObject({
     replayed: false,
     ticket: { workId: asks[0]?.workItem?.id, flightId: "flight-1", invocationId: "inv-1", messageId: "msg-1", conversationId: "dm-1", targetAgentId: "reviewer" },
-    occurrence: { state: "dispatched", dispatch: { target: body.target, requestedById: "local-unverified", attribution } },
+    occurrence: { state: "dispatched", dispatch: { target: body.target, requestedById: "review-bot", attribution } },
   });
   expect(asks).toHaveLength(1);
-  expect(asks[0]).toMatchObject({ task: { version: 1 }, caller: { actorId: "local-unverified" }, target: body.target, messageMetadata: { attribution } });
+  expect(asks[0]).toMatchObject({ task: { version: 1 }, caller: { actorId: "review-bot" }, target: body.target, messageMetadata: { attribution } });
   // Guarded once for the caller, and once for the pinned principal at delivery.
-  expect(guarded).toEqual(["local-unverified", "local-unverified"]);
+  expect(guarded).toEqual(["review-bot", "review-bot"]);
 
   const { ticket } = started.body as { ticket: unknown };
   const replay = await requestRouter(harness, "POST", path, { transportContext: local, body });
   expect(replay.body).toMatchObject({ replayed: true, ticket });
-  const retarget = await requestRouter(harness, "POST", path, { transportContext: local, body: { ...run, target: { kind: "agent_id", agentId: "other" } } });
+  const retarget = await requestRouter(harness, "POST", path, { transportContext: local, body: { ...body, target: { kind: "agent_id", agentId: "other" } } });
   expect(retarget.response.status).toBe(409);
   expect(retarget.body).toMatchObject({ error: "manual_review_dispatch_conflict", differs: ["target.agentId"] });
   expect(asks).toHaveLength(1);
