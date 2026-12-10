@@ -11,7 +11,7 @@ import { resolveLocalMcpProfile } from "./local-tool-profile.ts";
 import { createSharedScoutTools } from "./shared-tools.ts";
 import { codexThreadIdFromMeta, codexTurnIdFromMeta, findCodexRollout, readCodexRolloutCwd, uuidV7Time } from "./codex-threads.ts";
 import { parseLinuxPeerEnvironment, parseLsofPeer, parseProcArgs2, readProcessEnvironment, resolvePeerIdentity, type PeerIdentity } from "./peer-process.ts";
-import { runtimeMismatch, sessionEnvironment, startSharedScoutMcpServer, type SharedMcpServerHandle } from "./shared-http.ts";
+import { openEventStream, runtimeMismatch, sessionEnvironment, startSharedScoutMcpServer, type SharedMcpServerHandle } from "./shared-http.ts";
 
 const THREAD = "01a1de30-0d85-7523-91ab-a55828c0e4ac";
 const OTHER_THREAD = "01a1de30-2422-7520-8aaa-30d696b4c9ea";
@@ -276,6 +276,52 @@ describe.if(process.platform === "darwin")("shared server", () => {
     await Promise.all(clients.map((c) => c.close()));
   });
 
+  test("a tool call's stream opens while the tool is still running", async () => {
+    // The runtime holds every request, so the tool cannot return until released.
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const runtime = Bun.serve({
+      port: 0, hostname: "127.0.0.1", idleTimeout: 0,
+      fetch: async () => { await held; return Response.json({ ok: true }); },
+    });
+    try {
+      handle = start({
+        env: { HOME: "/h", PATH: process.env.PATH, OPENSCOUT_BROKER_URL: `http://127.0.0.1:${runtime.port}` },
+        log: () => {},
+        resolveIdentity: stubIdentity({ harness: "claude", processName: "claude", env: { HOME: "/h", PATH: process.env.PATH ?? "" } }),
+      });
+      const initialized = await rpc(handle.url, {
+        jsonrpc: "2.0", id: 1, method: "initialize",
+        params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } },
+      });
+      const session = { "mcp-session-id": initialized.headers.get("mcp-session-id")!, "mcp-protocol-version": "2025-06-18" };
+      expect(await initialized.text()).toStartWith(": open\n\n");
+      await rpc(handle.url, { jsonrpc: "2.0", method: "notifications/initialized" }, session);
+
+      // fetch resolves when the headers arrive. A client that limits that wait
+      // (Claude Code: 60 seconds) fails the call if they come with the result.
+      const call = rpc(handle.url, {
+        jsonrpc: "2.0", id: 2, method: "tools/call",
+        params: { name: "show", arguments: { path: "/work/shot.png", caption: "a" } },
+      }, session);
+      const response = await Promise.race([call, Bun.sleep(3_000).then(() => null)]);
+      expect(response).not.toBeNull();
+      expect(response!.headers.get("content-type")).toStartWith("text/event-stream");
+      const reader = response!.body!.getReader();
+      const decoder = new TextDecoder();
+      expect(decoder.decode((await reader.read()).value)).toBe(": open\n\n");
+
+      release();
+      let rest = "";
+      for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) rest += decoder.decode(chunk.value);
+      const message = JSON.parse(rest.split("\n").find((line) => line.startsWith("data: "))!.slice("data: ".length));
+      expect(message).toMatchObject({ jsonrpc: "2.0", id: 2 });
+    } finally {
+      release();
+      runtime.stop(true);
+    }
+  });
+
   test("an unknown session id gets 404 so the client starts over", async () => {
     handle = start({ log: () => {} });
     const response = await fetch(handle.url, {
@@ -504,6 +550,43 @@ describe("Codex threads", () => {
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
+  });
+});
+
+describe("event stream opening", () => {
+  const encoder = new TextEncoder();
+  const eventStream = { "content-type": "text/event-stream", "mcp-session-id": "s1" };
+
+  test("puts a comment before the stream's own events and keeps status and headers", async () => {
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode("event: message\ndata: {\"id\":1}\n\n"));
+        controller.enqueue(encoder.encode("event: message\ndata: {\"id\":2}\n\n"));
+        controller.close();
+      },
+    });
+    const opened = openEventStream(new Response(source, { status: 200, headers: eventStream }));
+    expect(opened.status).toBe(200);
+    expect(opened.headers.get("mcp-session-id")).toBe("s1");
+    expect(await opened.text()).toBe(": open\n\nevent: message\ndata: {\"id\":1}\n\nevent: message\ndata: {\"id\":2}\n\n");
+  });
+
+  test("leaves every other response as it is", () => {
+    const json = Response.json({ jsonrpc: "2.0", id: 1, result: {} });
+    const accepted = new Response(null, { status: 202 });
+    const emptyStream = new Response(null, { status: 200, headers: eventStream });
+    expect(openEventStream(json)).toBe(json);
+    expect(openEventStream(accepted)).toBe(accepted);
+    expect(openEventStream(emptyStream)).toBe(emptyStream);
+  });
+
+  test("a client that leaves cancels the transport's stream", async () => {
+    let cancelled: unknown;
+    const source = new ReadableStream<Uint8Array>({ cancel(reason) { cancelled = reason; } });
+    const reader = openEventStream(new Response(source, { headers: eventStream })).body!.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe(": open\n\n");
+    await reader.cancel("client left");
+    expect(cancelled).toBe("client left");
   });
 });
 
