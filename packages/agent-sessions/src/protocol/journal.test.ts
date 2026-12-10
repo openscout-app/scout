@@ -341,28 +341,53 @@ describe("session journal reducer and derived views", () => {
       expect.objectContaining({ clientMessageId: "c-held", text: "then push PR" }),
     ]);
 
-    // Subsequent entry seq 4 lands c-pending cleanly on device 2.
-    const landed = reduceJournal(device2, {
-      sessionId: "sess-1",
-      cursor: { epoch: "e1", seq: 4 },
-      at: 1030,
-      payload: {
-        kind: "submission",
-        submission: {
-          clientMessageId: "c-pending",
-          sessionId: "sess-1",
-          intent: "steer",
-          state: "landed",
-          text: null,
-          messageId: "m-99",
-          outcome: "steered",
-          proof: "text",
-          at: 1010,
+    // Subsequent observed message + landed entry on device 2 replaces the pending bubble cleanly.
+    const landed = applyAll(device2, [
+      {
+        sessionId: "sess-1",
+        cursor: { epoch: "e1", seq: 4 },
+        at: 1028,
+        payload: {
+          kind: "message",
+          message: {
+            id: "m-99",
+            sessionId: "sess-1",
+            turnId: "t1",
+            index: 0,
+            at: 1028,
+            placement: "mid_turn",
+            text: "focus on tests",
+          },
         },
       },
-    }) as JournalState;
+      {
+        sessionId: "sess-1",
+        cursor: { epoch: "e1", seq: 5 },
+        at: 1030,
+        payload: {
+          kind: "submission",
+          submission: {
+            clientMessageId: "c-pending",
+            sessionId: "sess-1",
+            intent: "steer",
+            state: "landed",
+            text: null,
+            messageId: "m-99",
+            outcome: "steered",
+            proof: "text",
+            at: 1010,
+          },
+        },
+      },
+    ]);
     expect(landed.submissions["c-pending"]?.state).toBe("landed");
     expect(landed.submissions["c-pending"]?.text).toBeNull();
+    expect(deriveTimeline(landed)).toEqual([
+      expect.objectContaining({
+        kind: "message",
+        message: expect.objectContaining({ id: "m-99", text: "focus on tests" }),
+      }),
+    ]);
   });
 
   test("enforces monotonic submission transitions and preserves drafts on pre-commit refusal", () => {
@@ -800,5 +825,137 @@ describe("session journal reducer and derived views", () => {
     expect(huge.truncation!.omittedBytes).toBeGreaterThan(0);
     const hugeEvent = { event: "user:message" as const, sessionId: "sess-1", message: huge };
     expect(utf8ByteLength(JSON.stringify(hugeEvent))).toBeLessThanOrEqual(MAX_SESSION_EVENT_UTF8_BYTES);
+
+    // Impossible envelope (oversized id) throws explicitly instead of returning an oversized event.
+    expect(() =>
+      boundUserMessage({
+        id: "x".repeat(MAX_SESSION_EVENT_UTF8_BYTES),
+        sessionId: "sess-1",
+        turnId: "t1",
+        index: 0,
+        at: 1000,
+        placement: "opens_turn",
+        text: "hi",
+      }),
+    ).toThrow(RangeError);
+  });
+
+  test("coalesces echo + transcript + enriched rows, enforces snapshot session isolation, guards refusal/refinement, and rejects fractional seq", () => {
+    // 1. dispatched(c) -> echo(E, c) -> transcript(T, no c) -> enriched(T, c) coalesces to one row T:c and repoints receipt.
+    const coalesced = applyAll(createJournalState(makeSession()), [
+      {
+        sessionId: "sess-1",
+        cursor: { epoch: "e1", seq: 1 },
+        at: 1000,
+        payload: {
+          kind: "submission",
+          submission: { clientMessageId: "c1", sessionId: "sess-1", intent: "steer", state: "dispatched", text: "go", at: 1000 },
+        },
+      },
+      {
+        sessionId: "sess-1",
+        cursor: { epoch: "e1", seq: 2 },
+        at: 1001,
+        payload: {
+          kind: "message",
+          message: { id: "E", sessionId: "sess-1", turnId: "t1", index: 0, at: 1001, placement: "opens_turn", text: "go", clientMessageId: "c1" },
+        },
+      },
+      {
+        sessionId: "sess-1",
+        cursor: { epoch: "e1", seq: 3 },
+        at: 1002,
+        payload: {
+          kind: "message",
+          message: { id: "T", sessionId: "sess-1", turnId: "t1", index: 1, at: 1002, placement: "mid_turn", text: "go" },
+        },
+      },
+      {
+        sessionId: "sess-1",
+        cursor: { epoch: "e1", seq: 4 },
+        at: 1003,
+        payload: {
+          kind: "message",
+          message: { id: "T", sessionId: "sess-1", turnId: "t1", index: 1, at: 1003, placement: "mid_turn", text: "go", clientMessageId: "c1" },
+        },
+      },
+    ]);
+    expect(coalesced.session.messages).toHaveLength(1);
+    expect(coalesced.session.messages?.[0]).toMatchObject({ id: "T", clientMessageId: "c1", placement: "mid_turn" });
+    expect(coalesced.submissions.c1).toMatchObject({ state: "landed", messageId: "T", outcome: "steered", proof: "id" });
+
+    // Authoritative owner landed receipt refines outcome/messageId without reopening terminal state.
+    const refined = reduceJournal(coalesced, {
+      sessionId: "sess-1",
+      cursor: { epoch: "e1", seq: 5 },
+      at: 1004,
+      payload: {
+        kind: "submission",
+        submission: {
+          clientMessageId: "c1",
+          sessionId: "sess-1",
+          intent: "steer",
+          state: "landed",
+          text: null,
+          messageId: "T",
+          outcome: "duplicate",
+          proof: "id",
+          at: 1000,
+        },
+      },
+    }) as JournalState;
+    expect(refined.submissions.c1).toMatchObject({ state: "landed", outcome: "duplicate", text: null });
+
+    // 2. Snapshot restore strips foreign session messages so later dispatch cannot land against session B.
+    const restored = restoreJournalState({
+      cursor: { epoch: "e1", seq: 2 },
+      session: {
+        session: makeSession("sess-a"),
+        turns: [],
+        messages: [
+          { id: "m-foreign", sessionId: "sess-b", turnId: null, index: 0, at: 500, placement: "opens_turn", text: "leak", clientMessageId: "c-x" },
+        ],
+      },
+      submissions: [],
+    });
+    expect(restored.session.messages).toEqual([]);
+    const afterDispatch = reduceJournal(restored, {
+      sessionId: "sess-a",
+      cursor: { epoch: "e1", seq: 3 },
+      at: 600,
+      payload: {
+        kind: "submission",
+        submission: { clientMessageId: "c-x", sessionId: "sess-a", intent: "steer", state: "dispatched", text: "real", at: 600 },
+      },
+    }) as JournalState;
+    expect(afterDispatch.submissions["c-x"]?.state).toBe("dispatched");
+
+    // 3. dispatched -> held without refusal is ignored; exact echo reconciles held if it somehow arrives.
+    const noRefusalHeld = reduceJournal(afterDispatch, {
+      sessionId: "sess-a",
+      cursor: { epoch: "e1", seq: 4 },
+      at: 605,
+      payload: {
+        kind: "submission",
+        submission: { clientMessageId: "c-x", sessionId: "sess-a", intent: "steer", state: "held", text: "edited", at: 600 },
+      },
+    }) as JournalState;
+    expect(noRefusalHeld.submissions["c-x"]?.state).toBe("dispatched");
+    expect(deriveHeld(noRefusalHeld)).toEqual([]);
+
+    // 4. Fractional seq is rejected with resync (and restoreJournalState rejects invalid seq).
+    expect(reduceJournal(noRefusalHeld, {
+      sessionId: "sess-a",
+      cursor: { epoch: "e1", seq: 4.5 },
+      at: 610,
+      payload: { kind: "turn", turnId: "t1", status: "streaming" },
+    })).toBe("resync");
+    expect(() =>
+      restoreJournalState({
+        cursor: { epoch: "e1", seq: 1.5 },
+        session: { session: makeSession("sess-a"), turns: [], messages: [] },
+        submissions: [],
+      }),
+    ).toThrow(RangeError);
   });
 });

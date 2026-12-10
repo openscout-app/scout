@@ -94,11 +94,12 @@ function normalizeTrackedTimestamp(value: number | string | Date | undefined | n
 export interface UpsertUserMessageResult {
   messages: UserMessage[];
   merged: UserMessage;
-  previousId?: string;
+  replacedIds: string[];
 }
 
 /**
- * Upsert one observed `UserMessage` by `id` or matching `clientMessageId`,
+ * Upsert one observed `UserMessage` by `id` and/or matching `clientMessageId`,
+ * coalescing provisional echo and canonical rows when both match, and
  * preserving previously observed correlation fields (`clientMessageId`,
  * `turnId`, `prompt`) when a later observation omits them.
  */
@@ -107,18 +108,49 @@ export function upsertUserMessage(
   incoming: UserMessage,
 ): UpsertUserMessageResult {
   const cloned = snapshotNormalizedValue(incoming);
-  let index = messages.findIndex((existing) => existing.id === cloned.id);
-  if (index < 0 && cloned.clientMessageId) {
-    index = messages.findIndex((existing) => existing.clientMessageId === cloned.clientMessageId);
-  }
-  if (index < 0) {
+  const idIndex = messages.findIndex((existing) => existing.id === cloned.id);
+  const clientIndex = cloned.clientMessageId
+    ? messages.findIndex((existing) => existing.clientMessageId === cloned.clientMessageId)
+    : -1;
+
+  if (idIndex < 0 && clientIndex < 0) {
     return {
       messages: [...messages, cloned],
       merged: cloned,
+      replacedIds: [],
     };
   }
 
-  const existing = messages[index]!;
+  // Coalesce both rows when an echo row (matched by clientMessageId) and a
+  // canonical transcript row (matched by id) already coexist.
+  if (idIndex >= 0 && clientIndex >= 0 && idIndex !== clientIndex) {
+    const idRow = messages[idIndex]!;
+    const clientRow = messages[clientIndex]!;
+    const clientMessageId = cloned.clientMessageId ?? idRow.clientMessageId ?? clientRow.clientMessageId;
+    const prompt = cloned.prompt ?? idRow.prompt ?? clientRow.prompt;
+    const merged: UserMessage = {
+      ...clientRow,
+      ...idRow,
+      ...cloned,
+      id: idRow.id,
+      turnId: cloned.turnId ?? idRow.turnId ?? clientRow.turnId,
+      ...(clientMessageId !== undefined ? { clientMessageId } : {}),
+      ...(prompt !== undefined ? { prompt } : {}),
+    };
+    const next: UserMessage[] = [];
+    for (let i = 0; i < messages.length; i += 1) {
+      if (i === clientIndex) continue;
+      next.push(i === idIndex ? merged : messages[i]!);
+    }
+    return {
+      messages: next,
+      merged,
+      replacedIds: [clientRow.id],
+    };
+  }
+
+  const targetIndex = idIndex >= 0 ? idIndex : clientIndex;
+  const existing = messages[targetIndex]!;
   const clientMessageId = cloned.clientMessageId ?? existing.clientMessageId;
   const prompt = cloned.prompt ?? existing.prompt;
   const merged: UserMessage = {
@@ -129,11 +161,11 @@ export function upsertUserMessage(
     ...(prompt !== undefined ? { prompt } : {}),
   };
   const next = [...messages];
-  next[index] = merged;
+  next[targetIndex] = merged;
   return {
     messages: next,
     merged,
-    ...(existing.id !== merged.id ? { previousId: existing.id } : {}),
+    replacedIds: existing.id !== merged.id ? [existing.id] : [],
   };
 }
 
@@ -188,6 +220,9 @@ export function applySessionStreamEvent(
       break;
 
     case "user:message": {
+      if (event.sessionId !== state.session.id || event.message.sessionId !== state.session.id) {
+        return;
+      }
       const { messages } = upsertUserMessage(state.messages ?? [], event.message);
       state.messages = messages;
       break;

@@ -136,6 +136,20 @@ export function boundUserMessage(
   }
 
   const originalBytes = utf8ByteLength(candidate.text);
+  const emptyProbe: UserMessage = {
+    ...candidate,
+    text: "",
+    truncation: {
+      omittedBytes: originalBytes,
+      maxRetainedBytes: 0,
+    },
+  };
+  if (serializedUserMessageEventBytes(emptyProbe) > maxSerializedBytes) {
+    throw new RangeError(
+      `UserMessage envelope alone exceeds ${maxSerializedBytes} bytes (id length ${candidate.id.length}).`,
+    );
+  }
+
   let low = 0;
   let high = originalBytes;
   let bestText = "";
@@ -288,27 +302,41 @@ export type TimelineItem =
 // State creation, atomic restore, and pure reducer
 // ---------------------------------------------------------------------------
 
-function isTerminalSubmission(submission: Submission): boolean {
-  return submission.state === "landed" || submission.state === "cancelled";
-}
-
 function isPendingSubmission(
   submission: Submission,
 ): submission is DispatchedSubmission | UnconfirmedSubmission {
   return submission.state === "dispatched" || submission.state === "unconfirmed";
 }
 
+function isActiveSubmission(
+  submission: Submission,
+): submission is HeldSubmission | DispatchedSubmission | UnconfirmedSubmission {
+  return submission.state === "held" || submission.state === "dispatched" || submission.state === "unconfirmed";
+}
+
+function isValidSeq(seq: number, min: number): boolean {
+  return Number.isSafeInteger(seq) && seq >= min;
+}
+
 function canTransitionSubmission(existing: Submission | undefined, incoming: Submission): boolean {
   if (!existing) return true;
-  if (isTerminalSubmission(existing)) return false;
+  if (existing.state === "cancelled") return false;
+  if (existing.state === "landed") {
+    // State stays strictly terminal; authoritative landed receipts may refine messageId/outcome/proof.
+    return incoming.state === "landed";
+  }
   if (existing.state === "unconfirmed") {
     return incoming.state === "landed" || incoming.state === "cancelled";
+  }
+  if (existing.state === "dispatched" && incoming.state === "held") {
+    // Only an explicit pre-commit refusal may return a dispatched send to held.
+    return incoming.refusal !== undefined;
   }
   return true;
 }
 
 function toLandedFromMessage(
-  submission: DispatchedSubmission | UnconfirmedSubmission,
+  submission: HeldSubmission | DispatchedSubmission | UnconfirmedSubmission,
   message: UserMessage,
 ): LandedSubmission {
   return {
@@ -352,20 +380,31 @@ export function createJournalState(session: Session): JournalState {
 }
 
 export function restoreJournalState(snapshot: JournalSnapshot): JournalState {
+  if (!isValidSeq(snapshot.cursor.seq, 0)) {
+    throw new RangeError(`Invalid journal snapshot cursor seq: ${String(snapshot.cursor.seq)}`);
+  }
   const session = cloneSessionState(snapshot.session);
-  const messages = session.messages ?? (session.messages = []);
+  const sessionId = session.session.id;
+  const rawMessages = session.messages ?? [];
+  let filteredMessages: UserMessage[] = [];
+  for (const message of rawMessages) {
+    if (message.sessionId !== sessionId) continue;
+    filteredMessages = upsertUserMessage(filteredMessages, message).messages;
+  }
+  session.messages = filteredMessages;
+
   const messageByClientId = new Map<string, UserMessage>();
-  for (const message of messages) {
-    if (message.clientMessageId && message.sessionId === session.session.id) {
+  for (const message of filteredMessages) {
+    if (message.clientMessageId) {
       messageByClientId.set(message.clientMessageId, message);
     }
   }
 
   const submissions: Record<string, Submission> = {};
   for (const raw of snapshot.submissions) {
-    if (raw.sessionId !== session.session.id) continue;
+    if (raw.sessionId !== sessionId) continue;
     const sub = snapshotNormalizedValue(raw);
-    if (isPendingSubmission(sub)) {
+    if (isActiveSubmission(sub)) {
       const matched = messageByClientId.get(sub.clientMessageId);
       if (matched) {
         submissions[sub.clientMessageId] = toLandedFromMessage(sub, matched);
@@ -400,6 +439,10 @@ export function reduceJournal(
     return state;
   }
 
+  if (!isValidSeq(entry.cursor.seq, 1)) {
+    return "resync";
+  }
+
   if (state.cursor === null) {
     if (entry.cursor.seq !== 1) {
       return "resync";
@@ -408,11 +451,11 @@ export function reduceJournal(
     if (entry.cursor.epoch !== state.cursor.epoch) {
       return "resync";
     }
-    if (entry.cursor.seq > state.cursor.seq + 1) {
-      return "resync";
-    }
     if (entry.cursor.seq <= state.cursor.seq) {
       return state;
+    }
+    if (entry.cursor.seq !== state.cursor.seq + 1) {
+      return "resync";
     }
   }
 
@@ -511,7 +554,7 @@ export function reduceJournal(
     }
 
     case "message": {
-      const { messages, merged, previousId } = upsertUserMessage(
+      const { messages, merged, replacedIds } = upsertUserMessage(
         state.session.messages ?? [],
         entry.payload.message,
       );
@@ -519,24 +562,27 @@ export function reduceJournal(
       const clientMessageId = merged.clientMessageId;
       if (clientMessageId) {
         const existingSub = state.submissions[clientMessageId];
-        if (existingSub && isPendingSubmission(existingSub)) {
+        if (existingSub && isActiveSubmission(existingSub)) {
           nextSubmissions = {
             ...state.submissions,
             [clientMessageId]: toLandedFromMessage(existingSub, merged),
           };
-        } else if (
-          existingSub
-          && existingSub.state === "landed"
-          && previousId
-          && existingSub.messageId === previousId
-        ) {
-          nextSubmissions = {
-            ...state.submissions,
-            [clientMessageId]: {
-              ...existingSub,
-              messageId: merged.id,
-            },
-          };
+        } else if (existingSub && existingSub.state === "landed") {
+          const idUpdated = replacedIds.includes(existingSub.messageId);
+          const inferredOutcome = merged.placement === "mid_turn" ? "steered" : "started";
+          const outcomeRefined = existingSub.proof === "id"
+            && existingSub.outcome !== "duplicate"
+            && existingSub.outcome !== inferredOutcome;
+          if (idUpdated || outcomeRefined) {
+            nextSubmissions = {
+              ...state.submissions,
+              [clientMessageId]: {
+                ...existingSub,
+                messageId: idUpdated ? merged.id : existingSub.messageId,
+                outcome: outcomeRefined ? inferredOutcome : existingSub.outcome,
+              },
+            };
+          }
         }
       }
 
@@ -562,9 +608,12 @@ export function reduceJournal(
       }
 
       let resolved: Submission = incoming;
-      if (isPendingSubmission(incoming)) {
+      if (isActiveSubmission(incoming)) {
+        const sessionId = state.session.session.id;
         const matched = (state.session.messages ?? []).find(
-          (message) => message.clientMessageId === incoming.clientMessageId,
+          (message) =>
+            message.sessionId === sessionId
+            && message.clientMessageId === incoming.clientMessageId,
         );
         if (matched) {
           resolved = toLandedFromMessage(incoming, matched);

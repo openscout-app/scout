@@ -825,6 +825,9 @@ class ClaudeCodeHistoryParser {
     const classified = rawText
       ? classifyHarnessPrompt("claude", rawText, { meta: false })
       : null;
+    if (classified?.harnessOnly) {
+      return;
+    }
     const text = rawText ? extractOperatorText(classified, rawText) : "";
     const turn = this.startTurn(capturedAt);
     if (!text) {
@@ -1457,7 +1460,7 @@ class PiHistoryParser {
       const rawText = extractUserContentText(message.content, ["text"]);
       const text = rawText?.trim() ?? "";
       if (text) {
-        const isMidTurn = this.currentTurn !== null && !this.userOpenedTurn;
+        const isMidTurn = this.currentTurn !== null;
         const turn = isMidTurn ? this.currentTurn! : this.startTurn(capturedAt);
         if (!isMidTurn) {
           this.userOpenedTurn = true;
@@ -1798,7 +1801,12 @@ class CodexHistoryParser {
   private quotaWindows: CodexQuotaWindowObservation[] = [];
   private codexHostMetadataRaw = new Set<string>();
   private turnHasOpener = false;
-  private pendingCodexUserPair: { source: "response_item" | "event_msg"; text: string } | null = null;
+  private pendingCodexUserPairs: Array<{
+    source: "response_item" | "event_msg";
+    text: string;
+    hasNativeId: boolean;
+    eventIndex: number;
+  }> = [];
 
   constructor(
     private readonly session: Session,
@@ -1972,11 +1980,13 @@ class CodexHistoryParser {
         const turn = this.ensureTurn(capturedAt);
         const rawText = maybeString(payload.message);
         if (rawText) {
+          const nativeId = maybeString(payload.id) ?? maybeString(record.id);
           this.emitCodexUserMessage(
             turn,
             rawText,
             capturedAt,
-            maybeString(payload.id) ?? maybeString(record.id) ?? `user:${lineOffset}`,
+            nativeId ?? `user:${lineOffset}`,
+            Boolean(nativeId),
             "event_msg",
           );
         }
@@ -2059,11 +2069,13 @@ class CodexHistoryParser {
         return;
       }
       const turn = this.ensureTurn(capturedAt);
+      const nativeId = maybeString(payload.id);
       this.emitCodexUserMessage(
         turn,
         rawText,
         capturedAt,
-        maybeString(payload.id) ?? `user:${lineOffset}`,
+        nativeId ?? `user:${lineOffset}`,
+        Boolean(nativeId),
         "response_item",
       );
       return;
@@ -2085,6 +2097,7 @@ class CodexHistoryParser {
     rawText: string,
     capturedAt: number,
     id: string,
+    hasNativeId: boolean,
     source: "response_item" | "event_msg",
   ): void {
     const classified = classifyHarnessPrompt("codex", rawText);
@@ -2092,15 +2105,20 @@ class CodexHistoryParser {
     if (!text) {
       return;
     }
-    if (
-      this.pendingCodexUserPair
-      && this.pendingCodexUserPair.source !== source
-      && this.pendingCodexUserPair.text === text
-    ) {
-      this.pendingCodexUserPair = null;
+    const pairIndex = this.pendingCodexUserPairs.findIndex(
+      (entry) => entry.source !== source && entry.text === text,
+    );
+    if (pairIndex >= 0) {
+      const matched = this.pendingCodexUserPairs[pairIndex]!;
+      this.pendingCodexUserPairs.splice(pairIndex, 1);
+      if (hasNativeId && !matched.hasNativeId) {
+        const stored = this.events[matched.eventIndex]?.event;
+        if (stored?.event === "user:message") {
+          stored.message = boundUserMessage({ ...stored.message, id });
+        }
+      }
       return;
     }
-    this.pendingCodexUserPair = { source, text };
     const placement = !this.turnHasOpener && this.blockIndex === 0
       ? "opens_turn"
       : "mid_turn";
@@ -2115,11 +2133,13 @@ class CodexHistoryParser {
       text,
       ...(classified ? { prompt: classified } : {}),
     });
+    const eventIndex = this.events.length;
     this.emitEvent(capturedAt, {
       event: "user:message",
       sessionId: this.session.id,
       message: userMessage,
     });
+    this.pendingCodexUserPairs.push({ source, text, hasNativeId, eventIndex });
   }
 
   private handleReasoning(payload: Record<string, unknown>, capturedAt: number): void {
@@ -2366,7 +2386,7 @@ class CodexHistoryParser {
     this.turnCounter += 1;
     this.blockIndex = 0;
     this.turnHasOpener = false;
-    this.pendingCodexUserPair = null;
+    this.pendingCodexUserPairs = [];
     this.blockById.clear();
     this.toolBlockMap.clear();
     this.assistantMessageTextThisTurn.clear();
@@ -2413,7 +2433,7 @@ class CodexHistoryParser {
 
     this.currentTurn = null;
     this.turnHasOpener = false;
-    this.pendingCodexUserPair = null;
+    this.pendingCodexUserPairs = [];
     this.blockById.clear();
     this.toolBlockMap.clear();
     this.assistantMessageTextThisTurn.clear();
@@ -2516,7 +2536,7 @@ class CodexHistoryParser {
       index: this.blockIndex,
     } as T;
     this.blockIndex += 1;
-    this.pendingCodexUserPair = null;
+    this.pendingCodexUserPairs = [];
     turn.blocks.push(block);
     this.blockById.set(block.id, block);
 
