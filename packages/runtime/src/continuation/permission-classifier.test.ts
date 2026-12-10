@@ -14,7 +14,9 @@ import {
   parseRetryAfterMs,
   type PermissionClassifierInput,
 } from "./permission-classifier.js";
-import { permissionRecordRow } from "./permission-log.js";
+import { permissionRecordRow, setPermissionClassifierConfig } from "./permission-log.js";
+import { secretTarget } from "./shell.js";
+import { guardedCall } from "../permission-supervisor.js";
 
 const sampleInput: PermissionClassifierInput = {
   harness: "claude",
@@ -385,5 +387,73 @@ describe("PermissionClassifier (pluggable BYOK decision APIs)", () => {
       latencyMs: 145,
     });
     expect(withTelemetry.classifierFallback).toBe("http_402");
+  });
+
+  test("parseJevSystemOneResponse fails closed when probabilities and confidence are omitted", () => {
+    const missingConfidence = parseJevSystemOneResponse({
+      model: "jev-latest",
+      answers: {
+        bucket: { type: "choice", choice: "routine" },
+        needs_operator_judgment: { type: "noul", noul: 0.1 },
+      },
+    }, { model: "jev-latest", latencyMs: 80 });
+    expect(missingConfidence?.bucket).toBe("hold");
+    expect(missingConfidence?.verdict).toBe("hold");
+  });
+
+  test("status separates configured overrides from resolved defaults and clears stale overrides on provider switch", () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-classifier-cfg-"));
+    try {
+      const credentialsPath = join(dir, "classifier-credentials.json");
+      const policyPath = join(dir, "continuation-policy.json");
+      const auditPath = join(dir, "audit.jsonl");
+
+      setPermissionClassifierConfig(
+        { enabled: true, provider: "jev", apiKey: "tsf_secret_12345678", model: "jev-custom-1", endpoint: "https://jev.example/v1/systemone" },
+        { policyPath, auditPath, credentialsPath },
+      );
+      const classifier = new PermissionClassifier({ policyPath, credentialsPath, env: {} });
+      const jevStatus = classifier.status();
+      expect(jevStatus.model).toBe("jev-custom-1");
+      expect(jevStatus.configuredModel).toBe("jev-custom-1");
+      expect(jevStatus.endpoint).toBe("https://jev.example/v1/systemone");
+      expect(jevStatus.configuredEndpoint).toBe("https://jev.example/v1/systemone");
+
+      // Switching providers without passing model/endpoint drops the old provider's overrides.
+      setPermissionClassifierConfig(
+        { provider: "openai", apiKey: "sk-openai-12345678" },
+        { policyPath, auditPath, credentialsPath },
+      );
+      const openaiStatus = classifier.status();
+      expect(openaiStatus.provider).toBe("openai");
+      expect(openaiStatus.resolvedProvider).toBe("openai");
+      expect(openaiStatus.model).toBe("gpt-4o-mini");
+      expect(openaiStatus.endpoint).toBe("https://api.openai.com/v1/chat/completions");
+      expect(openaiStatus.configuredModel).toBeNull();
+      expect(openaiStatus.configuredEndpoint).toBeNull();
+
+      // In auto mode with no cloud keys and a configured custom endpoint, resolveActive honors that endpoint and model.
+      setPermissionClassifierConfig({ clearKey: true, keyProvider: "jev" }, { policyPath, auditPath, credentialsPath });
+      setPermissionClassifierConfig({ clearKey: true, keyProvider: "openai" }, { policyPath, auditPath, credentialsPath });
+      setPermissionClassifierConfig(
+        { provider: "auto", endpoint: "http://127.0.0.1:1234/v1/chat/completions", model: "qwen2.5:7b" },
+        { policyPath, auditPath, credentialsPath },
+      );
+      const autoCustom = classifier.resolveActive();
+      expect(autoCustom).toMatchObject({
+        provider: "custom",
+        endpoint: "http://127.0.0.1:1234/v1/chat/completions",
+        model: "qwen2.5:7b",
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("classifier-credentials.json is protected by secretTarget and guardedCall", () => {
+    expect(secretTarget("~/.openscout/classifier-credentials.json", "/work/app")).toBe("Scout classifier credentials");
+    expect(secretTarget("/tmp/custom-home/classifier-credentials.json", "/work/app")).toBe("Scout classifier credentials");
+    expect(guardedCall({ tool: "Read", path: "~/.openscout/classifier-credentials.json" }, "/work/app")?.kind).toBe("secret");
+    expect(guardedCall({ tool: "Write", path: "~/.openscout/classifier-credentials.json" }, "/work/app")?.kind).toBe("secret");
   });
 });

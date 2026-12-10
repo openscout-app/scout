@@ -348,7 +348,11 @@ export class BrokerPermissionService {
     if (!opened || opened.state !== "open") throw new PermissionRequestEndedError("Permission request is already settled.", false);
     const pending = this.pending.get(id);
     if (!pending || pending.done) throw new PermissionRequestEndedError("Permission request is already settled.", false);
+    if (pending.busy) throw new Error("Permission request is already being answered.");
     if (version && pending.prompt.version !== version) throw new Error("Permission request changed. Refresh.");
+    if (actuationAttempted(opened)) {
+      throw new Error("A decision may already have been sent. Open the session.");
+    }
     const wasArmed = Boolean(pending.autoApplyTimer || pending.autoApplyAt);
     clearAutoApplyTimer(pending);
     pending.held = true;

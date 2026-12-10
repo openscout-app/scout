@@ -769,4 +769,37 @@ describe("the decision record", () => {
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(answers).toEqual(["deny"]);
   });
+
+  test("hold rejects when a decision is already in flight and does not overwrite actuation metadata", async () => {
+    const h = harness();
+    const answers: string[] = [];
+    let releaseAnswer!: () => void;
+    const answerGate = new Promise<void>((resolve) => { releaseAnswer = resolve; });
+    const approve: PermissionSupervisorVerdict = { act: "continue", reason: "turbo auto", risk: "workspace", grant: "mode:auto", rule: "mode:auto", list: "mode" };
+    const basePrompt = prompt(answers);
+    const id = await h.service.raise({
+      actorId: "native:claude:s",
+      native: { harness: "claude", tool: "Bash" },
+      verdict: approve,
+      autoApplyDelayMs: 60_000,
+      autoApplyVerdict: approve,
+      prompt: {
+        ...basePrompt,
+        answer: async (decision) => {
+          answers.push(decision);
+          await answerGate;
+        },
+      },
+    });
+    const version = (h.records.get(id)!.metadata!.permissionRequest as { version: string }).version;
+    const deciding = h.service.decide(id, version, "once", approve);
+    await until(() => Boolean(h.records.get(id)?.metadata?.permissionActuation));
+    await expect(h.service.hold(id, version)).rejects.toThrow("already being answered");
+    expect((h.records.get(id)?.metadata?.permissionRequest as Record<string, unknown> | undefined)?.heldByOperator).toBeUndefined();
+    expect(h.records.get(id)?.metadata?.permissionActuation).toBeDefined();
+    releaseAnswer();
+    await deciding;
+    expect(answers).toEqual(["once"]);
+    expect(h.records.get(id)?.state).toBe("closed");
+  });
 });

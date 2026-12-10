@@ -320,9 +320,11 @@ export function secretTarget(path: string, cwd: string): string | null {
     [`${home}/.netrc`, "~/.netrc"], [`${home}/.npmrc`, "~/.npmrc"], [`${home}/.pypirc`, "~/.pypirc"],
     [`${home}/.config/gh/hosts.yml`, "gh credentials"], [`${home}/Library/Keychains`, "the keychain"],
     [`${home}/.gnupg`, "~/.gnupg"], [`${home}/.openscout/keys`, "Scout's keys"],
+    [`${home}/.openscout/classifier-credentials.json`, "Scout classifier credentials"],
   ] as const) {
     if (absolute === prefix || absolute.startsWith(`${prefix}/`)) return label;
   }
+  if (name === "classifier-credentials.json" || /^classifier-credentials\.json\.tmp-/.test(name)) return "Scout classifier credentials";
   if (/\.(?:pem|key|p12|pfx)$/.test(name) && !name.endsWith(".pub")) return name;
   if (/^id_(?:rsa|ed25519|ecdsa|dsa)$/.test(name) || name === "credentials" || name === ".npmrc") return name;
   return null;

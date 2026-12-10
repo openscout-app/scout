@@ -86,6 +86,9 @@ export type PermissionClassifierStatus = {
   configured: boolean;
   model: string | null;
   endpoint: string | null;
+  /** Explicitly configured overrides in continuation-policy.json (null when using provider defaults). */
+  configuredModel: string | null;
+  configuredEndpoint: string | null;
   lastError?: PermissionClassifierLastError;
   providers: ClassifierProviderStatus[];
 };
@@ -257,7 +260,9 @@ function readChoiceAnswer(answer: unknown): { choice: PermissionClassifierBucket
       }
     }
   }
-  if (confidence === null) confidence = 0.8;
+  // Fail closed when the provider omits probabilities/confidence so an
+  // uncalibrated response never crosses MIN_ROUTINE_CONFIDENCE or MIN_REVIEWABLE_CONFIDENCE.
+  if (confidence === null) confidence = 0.5;
   return { choice: rawChoice, confidence: Math.max(0, Math.min(1, confidence)) };
 }
 
@@ -585,7 +590,8 @@ export class PermissionClassifier {
     const tryProvider = (id: ClassifierProviderId): ResolvedActiveProvider | null => {
       if (respectCooldown && !this.canAttemptProvider(id)) return null;
       const spec = CLASSIFIER_PROVIDERS[id];
-      const rawEndpoint = override.endpoint ?? (cfg.provider === id ? cfg.endpoint : undefined);
+      const useCfgOverrides = cfg.provider === id || (selection === "auto" && id === "custom" && Boolean(cfg.endpoint));
+      const rawEndpoint = override.endpoint ?? (useCfgOverrides ? cfg.endpoint : undefined);
       const endpoint = resolveClassifierEndpoint(id, rawEndpoint, this.env);
       if (!endpoint) return null;
       const cred = resolveProviderApiKey(id, {
@@ -596,7 +602,7 @@ export class PermissionClassifier {
       if (spec.requiresKey && !cred.apiKey) return null;
       if (!spec.requiresKey && !cred.apiKey && !isLoopbackEndpoint(endpoint)) return null;
       const envModel = id === "jev" ? this.env.OPENSCOUT_JEV_MODEL?.trim() : undefined;
-      const model = (override.model ?? (cfg.provider === id ? cfg.model : undefined) ?? envModel ?? spec.defaultModel).trim()
+      const model = (override.model ?? (useCfgOverrides ? cfg.model : undefined) ?? envModel ?? spec.defaultModel).trim()
         || spec.defaultModel;
       return { provider: id, endpoint, model, apiKey: cred.apiKey };
     };
@@ -616,7 +622,7 @@ export class PermissionClassifier {
 
   status(): PermissionClassifierStatus {
     const cfg = this.readPolicyConfig();
-    const providers = this.providerStatuses(cfg.provider === "custom" ? cfg.endpoint : undefined);
+    const providers = this.providerStatuses(cfg.provider === "custom" || (cfg.provider ?? "auto") === "auto" ? cfg.endpoint : undefined);
     const active = this.resolveActive();
     const liveLastError = this.lastError && (!this.lastError.cooldownUntil || this.lastError.cooldownUntil > this.now() || this.now() - this.lastError.at < 5 * 60_000)
       ? this.lastError
@@ -628,6 +634,8 @@ export class PermissionClassifier {
       configured: active !== null,
       model: active?.model ?? null,
       endpoint: active?.endpoint ?? null,
+      configuredModel: cfg.model ?? null,
+      configuredEndpoint: cfg.endpoint ?? null,
       ...(liveLastError ? { lastError: liveLastError } : {}),
       providers,
     };
