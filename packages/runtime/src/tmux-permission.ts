@@ -64,6 +64,31 @@ function parseAntigravityTmuxPermission(clean: string, projectRoot?: string): Pa
     { project: "Yes, I trust this folder", deny: "No, exit" });
 }
 
+/**
+ * Detects a visible approval menu — including `parseContinuationDialog` live
+ * permission menus (such as `Proceed?`) and partial/footerless dialogs — so
+ * tmux dispatch never sends Enter into an active approval prompt.
+ */
+export function hasUnboundedTmuxPermissionDialog(text: string): boolean {
+  const clean = stripTerminalControls(text).replaceAll("\r", "").trim();
+  if (!clean) return false;
+  const dialog = parseContinuationDialog(text);
+  if (dialog.live && dialog.kind === "permission") return true;
+  const recent = clean.split("\n").map((line) => line.trimEnd()).filter((line) => line.trim()).slice(-20);
+  const questionRe = /(?:Do you want to proceed\?|\bProceed\?|Requesting permission for:|Antigravity CLI requires permission|Accessing workspace:)/i;
+  let questionIdx = -1;
+  for (let i = recent.length - 1; i >= 0; i--) {
+    if (questionRe.test(recent[i]!)) { questionIdx = i; break; }
+  }
+  if (questionIdx < 0) return false;
+  const afterQuestion = recent.slice(questionIdx);
+  // If a ready composer prompt appears below the question, it's historical scrollback.
+  if (afterQuestion.some((line) => /^[❯>]\s*$/.test(line.trim()))) return false;
+  return afterQuestion.some((line) =>
+    /^\s*(?:[❯>]\s*)?(?:1\.\s*Yes\b|Yes,\s*I\s*trust\s*this\s*folder\b|No,\s*exit\b)/i.test(line),
+  );
+}
+
 export function parseTmuxPermission(text: string, projectRoot?: string): ParsedTmuxPermission | null {
   const antigravity = parseAntigravityTmuxPermission(stripTerminalControls(text).replaceAll("\r", "").trimEnd(), projectRoot);
   if (antigravity) return antigravity;
@@ -72,11 +97,12 @@ export function parseTmuxPermission(text: string, projectRoot?: string): ParsedT
   const latestTool = clean.lastIndexOf("Do you want to proceed?");
   if (latestTrust > latestTool && /Yes,\s*I\s*trust\s*this\s*folder/i.test(clean.slice(latestTrust))) {
     const start = clean.lastIndexOf("Accessing workspace:");
-    const end = clean.indexOf("Esc to cancel", start);
-    if (start < 0 || end < 0 || /[❯⏺●]/.test(clean.slice(end + "Esc to cancel".length))) return null;
-    clean = clean.slice(start, end + "Esc to cancel".length).trim();
+    const cancel = matchEscCancel(clean, start);
+    if (start < 0 || !cancel || /[❯⏺●]/.test(clean.slice(cancel.end))) return null;
+    clean = clean.slice(start, cancel.end).trim();
   } else {
     const question = clean.lastIndexOf("Do you want to proceed?");
+    if (question < 0) return null;
     const prefix = clean.slice(0, question);
     // Generic tool confirmations (for example EnterWorktree) have a Tool use
     // header. Bind only the live dialog, never capture-dependent scrollback.
@@ -89,8 +115,12 @@ export function parseTmuxPermission(text: string, projectRoot?: string): ParsedT
     const rule = lastRuleLine(prefix);
     const start = rule >= 0 && header >= rule && !/^(?:Bash command|Edit file|Write file)[ \t]*$/im.test(prefix.slice(header))
       ? rule : Math.max(header, rule);
-    const end = clean.indexOf("Esc to cancel", question);
-    if (start >= 0 && end >= 0) clean = clean.slice(start, end + "Esc to cancel".length).trim();
+    const cancel = matchEscCancel(clean, question);
+    // Fail closed if we cannot bound the live dialog cleanly: never fall back
+    // to hashing the entire pane scrollback, where a blinking spinner above the
+    // box would invalidate `version` on every poll and trigger an approval storm.
+    if (start < 0 || !cancel) return null;
+    clean = clean.slice(start, cancel.end).trim();
   }
   let keys: Partial<Record<PermissionDecision, string[]>> = {};
   if (/Yes,\s*I\s*trust\s*this\s*folder/i.test(clean)) {
@@ -116,6 +146,15 @@ export function parseTmuxPermission(text: string, projectRoot?: string): ParsedT
   }
   return { text: clean, version: createHash("sha256").update(clean).digest("hex"),
     identity: createHash("sha256").update(clean.replace(/^\s*❯?\s*(?=\d+\.|No, exit|Yes, I trust this folder)/gm, "")).digest("hex"), keys };
+}
+
+/** Case-insensitive match for Claude's "Esc to cancel" / "esc to cancel" footer starting at `fromIndex`. */
+function matchEscCancel(text: string, fromIndex: number): { index: number; end: number } | null {
+  if (fromIndex < 0) return null;
+  const match = /\besc to cancel\b/i.exec(text.slice(fromIndex));
+  if (!match) return null;
+  const index = fromIndex + match.index;
+  return { index, end: index + match[0].length };
 }
 
 /** Where the last line made only of a horizontal rule (a dialog's top border) starts in `text`; -1 when there is none. */

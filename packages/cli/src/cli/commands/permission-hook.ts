@@ -54,9 +54,20 @@ type HookInput = {
   cwd?: unknown;
   tool_name?: unknown;
   tool_input?: unknown;
+  tool_use_id?: unknown;
   transcript_path?: unknown;
   permission_suggestions?: unknown;
 };
+
+function claudeRequestKey(input: HookInput & { session_id: string }): string | undefined {
+  // Only coalesce on a real harness call identity (`tool_use_id`). Hashing the
+  // payload would make two distinct identical calls share one key and let an
+  // earlier "Allow once" authorize a second call.
+  if (typeof input.tool_use_id === "string" && input.tool_use_id.trim()) {
+    return `claude:${input.session_id}:${input.tool_use_id.trim()}`;
+  }
+  return undefined;
+}
 
 /**
  * Antigravity requires a `decision` on every PreToolUse reply and treats a missing one as "deny".
@@ -152,11 +163,13 @@ export async function handleClaudePermissionHook(raw: string, deps: PermissionHo
   if (input?.hook_event_name !== "PermissionRequest") return;
   if (typeof input.session_id !== "string" || typeof input.cwd !== "string" || typeof input.tool_name !== "string") return;
 
+  const requestKey = claudeRequestKey(input as HookInput & { session_id: string });
   let opened: Opened;
   try {
     opened = await post<Opened>(scoutBrokerPaths.v1.permissionsNative, {
       harness: "claude", sessionId: input.session_id, cwd: input.cwd,
       toolName: input.tool_name, toolInput: input.tool_input ?? null,
+      ...(requestKey ? { requestKey } : {}),
       ...(typeof input.transcript_path === "string" ? { transcriptPath: input.transcript_path } : {}),
       // The runtime keeps only the persistent allow rules among them, for "Allow always".
       ...(Array.isArray(input.permission_suggestions) ? { suggestions: input.permission_suggestions } : {}),

@@ -164,7 +164,8 @@ describe("managed permission lifecycle", () => {
       send: async () => { throw new Error("must not answer the request"); },
     })!;
     await h.service.wait(invocation, prompt);
-    expect(polls).toBe(8);
+    // 7 blinking polls stay open; 2 consecutive non-dialog polls (8 and 9) confirm dismissal.
+    expect(polls).toBe(9);
     expect(h.notifications).toHaveLength(1);
     expect(h.states).toEqual(["waiting", "running"]);
   });

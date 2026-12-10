@@ -286,8 +286,9 @@ export function agentConfigTarget(path: string, cwd: string, policyPath?: string
   const parts = absolute.split(sep);
   const name = parts[parts.length - 1] ?? "";
   const home = homedir();
-  // Antigravity keeps its plans and walkthroughs under ~/.gemini/antigravity/brain: notes, not config.
-  if (absolute.startsWith(`${home}/.gemini/antigravity/brain/`)) return null;
+  // Antigravity keeps its plans and walkthroughs under ~/.gemini/antigravity/brain
+  // (or ~/.gemini/antigravity-cli/brain for CLI sessions): notes, not config.
+  if (absolute.startsWith(`${home}/.gemini/antigravity/brain/`) || absolute.startsWith(`${home}/.gemini/antigravity-cli/brain/`)) return null;
   for (const dir of [".claude", ".codex", ".cursor", ".gemini", ".agents", ".vscode", ".windsurf", ".continue"]) {
     if (parts.includes(dir)) return dir === ".vscode" ? ".vscode settings" : `${dir}/`;
   }
@@ -338,6 +339,19 @@ export function autoProjectRoot(path: string, cwd = "/"): boolean {
   const home = resolve(homedir());
   if (!absolute.startsWith(`${home}${sep}`)) return false;
   const parts = absolute.slice(home.length + 1).split(sep).filter(Boolean);
+  // Scout's own managed agent workspaces live under ~/.openscout/state/runtime/agents/<id>/workspace.
+  // Allow them as project roots without exposing ~/.openscout/keys or continuation-policy.json.
+  if (
+    parts.length >= 6
+    && parts[0] === ".openscout"
+    && parts[1] === "state"
+    && parts[2] === "runtime"
+    && parts[3] === "agents"
+    && parts[5] === "workspace"
+    && !parts.slice(6).some((part) => part.startsWith("."))
+  ) {
+    return true;
+  }
   return parts.length > 0 && parts[0] !== "Library" && !parts.some((part) => part.startsWith("."));
 }
 

@@ -378,12 +378,7 @@ export function decideNativeToolSupervisor(
   signals?: PermissionSignals,
 ): PermissionSupervisorVerdict {
   const context = signals ? { signals, ...(input.sessionId ? { sessionId: input.sessionId } : {}) } : undefined;
-  const resolved = resolveContinuationGrant(policy, {
-    herdrSession: "",
-    paneId: "",
-    cwd: input.projectRoot,
-    foregroundCwd: input.cwd ?? input.projectRoot,
-  });
+  const effectiveCwd = input.cwd ?? input.projectRoot;
   const tool = input.toolName.trim().toLowerCase();
   const ruleTool = permissionToolName(input.toolName);
   const call: Omit<PermissionCall, "root"> = ruleTool === "Bash"
@@ -393,7 +388,38 @@ export function decideNativeToolSupervisor(
       : ruleTool === "WebFetch"
         ? { tool: ruleTool, url: stringField(input.toolInput, ["url", "Url"]) }
         : { tool: ruleTool };
-  return withRules(policy, resolved, call, input.cwd ?? input.projectRoot, { once: true, deny: true }, (grant, turbo) => {
+  let resolved = resolveContinuationGrant(policy, {
+    herdrSession: "",
+    paneId: "",
+    cwd: input.projectRoot,
+    foregroundCwd: effectiveCwd,
+  });
+  let ruleProjectRoot = input.projectRoot;
+  // If a file call targets a path covered by a different project grant (for
+  // example a narrower child `ask` project), switch both the resolved grant and
+  // the rule lookup root before `withRules()` runs so neither parent grant
+  // `permissions.allow` nor `policy.projectAllows[parent]` can bypass it.
+  if ((ruleTool === "Read" || ruleTool === "Edit" || ruleTool === "Write") && call.path) {
+    const resolvedTarget = isAbsolute(call.path) ? resolve(call.path) : resolve(effectiveCwd, call.path);
+    const targetGrant = resolveContinuationGrant(policy, {
+      herdrSession: "",
+      paneId: "",
+      cwd: resolvedTarget,
+      foregroundCwd: resolvedTarget,
+    });
+    if (targetGrant.source !== "default" && targetGrant.source !== resolved.source) {
+      const rank = (level: ContinuationLevel): number =>
+        level === "silent" ? 3 : level === "unattended" ? 2 : level === "workspace" ? 1 : 0;
+      if (withinProject(input.projectRoot, resolvedTarget) && rank(targetGrant.level) <= rank(resolved.level)) {
+        resolved = targetGrant;
+        ruleProjectRoot = targetGrant.source.startsWith("project:") ? targetGrant.source.slice("project:".length) : "";
+      } else {
+        resolved = { level: "ask", source: "conflict" };
+        ruleProjectRoot = "";
+      }
+    }
+  }
+  return withRules(policy, resolved, call, effectiveCwd, { once: true, deny: true }, (grant, turbo) => {
     const notify = (reason: string, risk: ContinuationRisk = "unknown"): PermissionSupervisorVerdict => ({
       act: "notify",
       reason,
@@ -408,7 +434,7 @@ export function decideNativeToolSupervisor(
     }
     if (grant.level === "ask") return notify("no project continuation grant");
 
-    if (tool === "run_command" || tool === "bash" || tool === "shell_exec") {
+    if (ruleTool === "Bash") {
       const command = call.command;
       if (!command) return notify("command is missing");
       const risk = classifyPermissionCommandRisk(command, projectPathScope(input.projectRoot, policy, grant.source), input.cwd ?? input.projectRoot);
@@ -419,21 +445,18 @@ export function decideNativeToolSupervisor(
       return passes(risk);
     }
 
-    if (
-      tool === "read_file"
-      || tool === "view_file"
-      || tool === "edit_file"
-      || tool === "write_file"
-      || tool === "edit"
-      || tool === "write"
-      || tool === "multiedit"
-    ) {
-      const rawPath = stringField(input.toolInput, ["Path", "file_path", "TargetFile"]);
+    if (ruleTool === "Read" || ruleTool === "Edit" || ruleTool === "Write") {
+      const rawPath = call.path;
       if (!rawPath) return notify("file path is missing");
       if (SECRET_PATH.test(rawPath)) return notify("path matches secret pattern", "secrets");
-      const resolvedTarget = isAbsolute(rawPath) ? resolve(rawPath) : resolve(input.projectRoot, rawPath);
-      if (!withinProject(input.projectRoot, resolvedTarget)) {
-        return turbo ? passes("unknown") : notify("file path leaves the granted project", "unknown");
+      const effectiveCwd = input.cwd ?? input.projectRoot;
+      const resolvedTarget = isAbsolute(rawPath) ? resolve(rawPath) : resolve(effectiveCwd, rawPath);
+      const inSameGrant = projectPathScope(input.projectRoot, policy, grant.source)(resolvedTarget) !== null;
+      if (!inSameGrant) {
+        if (!withinProject(input.projectRoot, resolvedTarget)) {
+          return turbo ? passes("unknown") : notify("file path leaves the granted project", "unknown");
+        }
+        return notify("file path is governed by a narrower project grant", "unknown");
       }
       if (!continuationAllowsRisk(grant.level, "workspace")) {
         return notify(`${grant.level} does not auto-continue workspace`, "workspace");
@@ -444,7 +467,7 @@ export function decideNativeToolSupervisor(
     // Turbo passes any other tool, but never answers a question or a plan meant for the operator.
     if (turbo && !OPERATOR_TOOLS.has(tool)) return passes("unknown");
     return notify(`${input.toolName} requires operator approval`);
-  }, context, input.projectRoot);
+  }, context, ruleProjectRoot);
 }
 
 /** Answers whether an absolute path lies inside the project under the same grant that covers the request. */

@@ -69,7 +69,7 @@ import { createMeshPing } from "./mesh-ping.js";
 import { DEFAULT_SUPERVISOR_DEADLINES, flightCompletion, nativeActorName, SCOUT_COMPLETION_CAPABILITY } from "@openscout/protocol";
 import { SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY } from "@openscout/protocol";
 import type { WorkItemRecord } from "@openscout/protocol";
-import { deliverInPlace, isScoutBackgroundCopy, probeInPlaceConfirmed } from "./in-place/deliver.js";
+import { deliverInPlace, probeInPlaceConfirmed } from "./in-place/deliver.js";
 import { NativePermissionRequests } from "./native-permission.js";
 import { isolatedCodexPermissionMetadata } from "./permission-policy.js";
 import {
@@ -87,7 +87,7 @@ import { PermissionSignals, signalCallFor } from "./continuation/signals.js";
 import { configureAcpPermissionSignals } from "./acp-agent-invocation.js";
 import { permissionWaitPatch } from "./broker-blocked-reply.js";
 import { BrokerPermissionService, type PermissionDecisionLog } from "./broker-permission-service.js";
-import { configureManagedPermissionHandler } from "./managed-permission.js";
+import { configureManagedPermissionHandler, configureNativePermissionWaitChecker } from "./managed-permission.js";
 import { requireProtectedAccessState, protectAccessDirectories, removeLocalAdminEnvironment } from "./mesh-access-startup.js";
 import { inspectMeshAccessIngressPosture } from "./mesh-access-ingress-posture.js";
 import { BrokerMcpEvents } from "./broker-mcp-events.js";
@@ -3974,27 +3974,23 @@ const nativePermissions = new NativePermissionRequests({
     if (tool !== "read_file" && tool !== "view_file") return undefined;
     return isFastPathEligiblePolicy(loadContinuationPolicy()) ? HOOK_ALLOW_CACHE_DEFAULT_TTL_SECONDS : undefined;
   },
-  supervisor: (ask) => {
-    const verdict = decideNativeToolSupervisor({
-      projectRoot: ask.cwd,
-      cwd: ask.cwd,
-      toolName: ask.toolName,
-      toolInput: ask.toolInput,
-      sessionId: `native:${ask.harness}:${ask.sessionId}`,
-    }, undefined, permissionSignals);
-    // The hook takes an allow or a deny straight back; this line is the only trace of it.
-    // Antigravity PreToolUse never pre-emptively denies (it defers to Antigravity), so only audit
-    // decisions Scout actually applies.
-    if (verdict.act === "continue" || (verdict.act === "deny" && ask.harness !== "antigravity")) {
-      auditSupervisorAnswer({
-        backend: `native:${ask.harness}`, outcome: verdict.act === "deny" ? "denied" : "sent", sessionId: ask.sessionId, projectRoot: ask.cwd,
-        tool: ask.toolName, command: describeNativeToolInput(ask.toolInput), verdict, agentId: `native:${ask.harness}:${ask.sessionId}`,
-      });
-    }
-    return verdict;
+  supervisor: (ask) => decideNativeToolSupervisor({
+    projectRoot: ask.cwd,
+    cwd: ask.cwd,
+    toolName: ask.toolName,
+    toolInput: ask.toolInput,
+    sessionId: `native:${ask.harness}:${ask.sessionId}`,
+  }, undefined, permissionSignals),
+  onSupervisorDecision: (ask, verdict) => {
+    // Audited only when Scout actually returns an immediate allow or deny to the hook
+    // (never when a continue verdict is deferred during flap-breaker cooldown).
+    auditSupervisorAnswer({
+      backend: `native:${ask.harness}`, outcome: verdict.act === "deny" ? "denied" : "sent", sessionId: ask.sessionId, projectRoot: ask.cwd,
+      tool: ask.toolName, command: describeNativeToolInput(ask.toolInput), verdict, agentId: `native:${ask.harness}:${ask.sessionId}`,
+    });
   },
-  launchedByScout: async (record) => isScoutBackgroundCopy(record)
-    || Boolean(record.tmux?.session && (await listScoutLaunchedTmuxSessions()).has(record.tmux.session)),
+  // Structured Claude PermissionRequest hooks own Scout-launched Claude sessions too
+  // (superseding tmux pane scraping); never skip them as `scout_managed`.
   notify: ({ requestId, prompt, actorId, view }) => {
     const verdict = runtime.collaborationRecord(requestId)?.metadata?.permissionVerdict as Record<string, unknown> | undefined;
     operatorAttentionService.queuePermissionRequest({
@@ -4005,6 +4001,7 @@ const nativePermissions = new NativePermissionRequests({
     });
   },
 });
+configureNativePermissionWaitChecker((sessionId) => nativePermissions.hasPendingForSession(sessionId));
 
 let supervisorAnswers = 0;
 
