@@ -86,6 +86,114 @@ export interface BrokerWorkOrchestratorDeps {
   now?: () => number;
 }
 
+export interface DaemonWorkFlightCancellerDeps {
+  getFlight: (flightId: string) => FlightRecord | undefined;
+  getCurrentFlightForInvocation: (invocationId: string) => FlightRecord | undefined;
+  getInvocation: (invocationId: string) => InvocationRequest | undefined;
+  persistFlight: (flight: FlightRecord, guard: () => boolean) => Promise<unknown>;
+  interruptFlightSession: (invocation: InvocationRequest, flight: FlightRecord) => Promise<boolean>;
+  hasInterruptibleSession?: (invocation: InvocationRequest, flight: FlightRecord) => boolean;
+  now?: () => number;
+}
+
+function isTerminalFlightStateName(state: string): boolean {
+  return state === "completed" || state === "failed" || state === "cancelled";
+}
+
+/**
+ * Daemon-side flight canceller for `BrokerWorkOrchestrator`.
+ * Tracks session interruption separately from journal cancellation
+ * (`metadata.workPlanSessionInterrupted`) so a throwing or false session
+ * interruption stays pending and is actually retried on the next `cancel()`.
+ */
+export function createDaemonWorkFlightCanceller(
+  deps: DaemonWorkFlightCancellerDeps,
+): (flightId: string, reason: string) => Promise<boolean> {
+  const now = deps.now ?? (() => Date.now());
+
+  return async (flightId: string, reason: string): Promise<boolean> => {
+    const flight = deps.getFlight(flightId);
+    if (!flight) return false;
+    if (flight.state === "completed" || flight.state === "failed") return false;
+
+    const invocation = deps.getInvocation(flight.invocationId);
+
+    // Retry path: journal already marked cancelled, but session interruption never confirmed.
+    if (flight.state === "cancelled") {
+      if (flight.metadata?.workPlanSessionInterrupted === true) {
+        return false;
+      }
+      const needsInterrupt = Boolean(
+        invocation && (!deps.hasInterruptibleSession || deps.hasInterruptibleSession(invocation, flight)),
+      );
+      if (needsInterrupt && invocation) {
+        const interrupted = await deps.interruptFlightSession(invocation, flight);
+        if (!interrupted) {
+          return false;
+        }
+      }
+      const stillCancelled = () => {
+        const cur = deps.getCurrentFlightForInvocation(flight.invocationId);
+        return Boolean(cur?.id === flight.id && cur.state === "cancelled");
+      };
+      await deps.persistFlight({
+        ...flight,
+        metadata: {
+          ...flight.metadata,
+          workPlanSessionInterrupted: true,
+        },
+      }, stillCancelled);
+      return true;
+    }
+
+    const needsInterrupt = Boolean(
+      invocation && (!deps.hasInterruptibleSession || deps.hasInterruptibleSession(invocation, flight)),
+    );
+    const stillThisFlight = () => {
+      const current = deps.getCurrentFlightForInvocation(flight.invocationId);
+      return Boolean(current?.id === flight.id && !isTerminalFlightStateName(current.state));
+    };
+
+    await deps.persistFlight({
+      ...flight,
+      state: "cancelled",
+      completedAt: now(),
+      error: reason,
+      summary: reason,
+      metadata: {
+        ...flight.metadata,
+        workPlanSessionInterrupted: !needsInterrupt,
+      },
+    }, stillThisFlight);
+
+    const current = deps.getCurrentFlightForInvocation(flight.invocationId);
+    if (current?.id !== flight.id || current.state !== "cancelled") {
+      return false;
+    }
+    if (!needsInterrupt || !invocation) {
+      return true;
+    }
+
+    const interrupted = await deps.interruptFlightSession(invocation, flight);
+    if (!interrupted) {
+      return false;
+    }
+
+    const stillCancelled = () => {
+      const cur = deps.getCurrentFlightForInvocation(flight.invocationId);
+      return Boolean(cur?.id === flight.id && cur.state === "cancelled");
+    };
+    await deps.persistFlight({
+      ...current,
+      metadata: {
+        ...current.metadata,
+        workPlanSessionInterrupted: true,
+      },
+    }, stillCancelled);
+    return true;
+  };
+}
+
 function sha256Hex(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
@@ -763,6 +871,9 @@ export class BrokerWorkOrchestrator {
       if (!worker.flightId || !this.deps.getFlight) return worker;
       const live = this.deps.getFlight(worker.flightId);
       if (!live) return worker;
+      if (live.state === "cancelled" && live.metadata?.workPlanSessionInterrupted === false) {
+        return worker;
+      }
       const phase = normalizeWorkTopologyPhase(live.state);
       return {
         ...worker,
@@ -1450,6 +1561,44 @@ export class BrokerWorkOrchestrator {
     return null;
   }
 
+  /**
+   * Reconciles a persisted run by `runId` or `workId` (even when started without
+   * a `requestId`): resumes unstarted workers, syncs terminal flights from the
+   * journal to advance relays/synthesis after missed callbacks, and repairs
+   * stale terminal root work items.
+   */
+  async reconcileRun(id: string): Promise<WorkRunSummary | null> {
+    const hit = this.findRunByIdOrWorkId(id);
+    if (!hit) {
+      return this.detail(id);
+    }
+    if (hit.run.state === "active") {
+      if (this.hasUnstartedInitialWork(hit.run, hit.params)) {
+        await this.completeInitialStartup(hit.run.id, []);
+      } else {
+        await this.syncAndReconcileActiveRun(hit.run.id);
+      }
+      return this.detail(hit.run.id);
+    }
+    await this.reconcileTerminalRootWorkItem(hit.run.id);
+    return this.detail(hit.run.id);
+  }
+
+  /**
+   * Startup recovery pass invoked by the runtime daemon on boot to advance any
+   * persisted active runs whose callbacks or handoffs were interrupted by restart.
+   */
+  async reconcileActiveRuns(): Promise<WorkRunSummary[]> {
+    const activeRuns = this.deps.runs.listRuns({ state: "active" });
+    const reconciled: WorkRunSummary[] = [];
+    for (const run of activeRuns) {
+      if (!isPersistedWorkPlanParams(run.params)) continue;
+      const summary = await this.reconcileRun(run.id);
+      if (summary) reconciled.push(summary);
+    }
+    return reconciled;
+  }
+
   async cancel(id: string, reason?: string): Promise<WorkCancelResponse> {
     const trimmedReason = reason?.trim() || "Cancelled by operator.";
     const hit = this.findRunByIdOrWorkId(id);
@@ -1584,8 +1733,9 @@ export class BrokerWorkOrchestrator {
               const liveTerminal = live
                 ? isTerminalWorkerState(normalizeWorkTopologyPhase(live.state) as WorkPlanWorkerState)
                 : false;
-              if (cancelThrew || (live && !liveTerminal)) {
-                // Interruption failed or flight is still live: keep non-terminal so retry interrupts it.
+              const sessionInterruptPending = live?.metadata?.workPlanSessionInterrupted === false;
+              if (cancelThrew || sessionInterruptPending || (live && !liveTerminal)) {
+                // Interruption failed or session interrupt is still pending: keep non-terminal so retry interrupts it.
                 return worker;
               }
             }

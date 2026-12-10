@@ -287,7 +287,7 @@ import { ThreadEventPlane } from "./thread-events.js";
 import { invokeA2AHttpEndpoint } from "./a2a-http-endpoint.js";
 import { BrokerWorkLifecycleService, WorkLifecycleRegistry, placeRuntimeChange, workLifecycleDirectory } from "./broker-work-lifecycles.js";
 import { BrokerWorkSweepService } from "./broker-work-sweeps.js";
-import { BrokerWorkOrchestrator } from "./broker-work-orchestrator.js";
+import { BrokerWorkOrchestrator, createDaemonWorkFlightCanceller } from "./broker-work-orchestrator.js";
 import { DesignSweepCoordinator } from "./vercel-board/design-sweep.js";
 import { WorkRunStore } from "./work-evidence.js";
 import { loadCrewState, resolveCrewRoleForAsk } from "./crew.js";
@@ -5086,27 +5086,22 @@ const workSweeps = routeAliasDatabase
   )
   : undefined;
 
-async function cancelWorkPlanFlight(flightId: string, reason: string): Promise<boolean> {
-  const flight = journal.getFlight(flightId);
-  if (!flight || isTerminalFlightState(flight.state)) return false;
-  const invocation = knownInvocations.get(flight.invocationId) ?? journal.getInvocation(flight.invocationId);
-  const stillThisFlight = () => {
-    const current = journal.getCurrentFlightForInvocation(flight.invocationId);
-    return Boolean(current?.id === flight.id && !isTerminalFlightState(current.state));
-  };
-  await persistFlight({
-    ...flight,
-    state: "cancelled",
-    completedAt: Date.now(),
-    error: reason,
-    summary: reason,
-  }, stillThisFlight);
-  const current = journal.getCurrentFlightForInvocation(flight.invocationId);
-  if (invocation && current?.id === flight.id && current.state === "cancelled") {
-    await interruptFlightSession(invocation, flight).catch(() => {});
-  }
-  return current?.id === flight.id && current.state === "cancelled";
+function hasInterruptibleFlightSession(invocation: InvocationRequest, flight: FlightRecord): boolean {
+  const sessionId = flightSessionTrace(flight).at(-1)?.sessionId ?? invocation.execution?.targetSessionId;
+  if (!sessionId || flight.state === "queued" || flight.state === "waking") return false;
+  const endpoint = Object.values(runtime.snapshot().endpoints).find(item => item.agentId === invocation.targetAgentId
+    && item.nodeId === nodeId && item.sessionId === sessionId);
+  return Boolean(endpoint && endpoint.transport === "tmux");
 }
+
+const cancelWorkPlanFlight = createDaemonWorkFlightCanceller({
+  getFlight: (flightId) => journal.getFlight(flightId),
+  getCurrentFlightForInvocation: (invocationId) => journal.getCurrentFlightForInvocation(invocationId),
+  getInvocation: (invocationId) => knownInvocations.get(invocationId) ?? journal.getInvocation(invocationId),
+  persistFlight,
+  interruptFlightSession,
+  hasInterruptibleSession: hasInterruptibleFlightSession,
+});
 
 workOrchestrator = routeAliasDatabase
   ? new BrokerWorkOrchestrator({
@@ -5886,6 +5881,7 @@ function recoverStartupWork(): void {
   recoverInvocationResultReplies();
   recoverTerminalReports();
   recoverTerminalWorkPromotions();
+  void workOrchestrator?.reconcileActiveRuns().catch(error => console.warn("[openscout-runtime] work orchestrator reconciliation incomplete:", error));
   void reconcileExistingFailedWork().catch(error => console.warn("[openscout-runtime] failed-work reconciliation incomplete:", error));
   // Pending derivations are computed from records, so one pass finds what a restart left.
   derivedRecords.kick();

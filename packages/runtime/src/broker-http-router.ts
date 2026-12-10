@@ -3256,7 +3256,7 @@ export function createBrokerHttpRouter(
     if (method === "GET" && runDetailMatch) {
       try {
         const runId = decodeURIComponent(runDetailMatch[1]!);
-        const detail = orchestrator.detail(runId);
+        const detail = await orchestrator.reconcileRun(runId);
         if (!detail) {
           json(response, 404, { error: `No work run found for "${runId}".` });
           return;

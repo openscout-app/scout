@@ -14,7 +14,7 @@ import type {
 } from "@openscout/protocol";
 
 import { createBrokerHttpRouter } from "./broker-http-router.js";
-import { BrokerWorkOrchestrator } from "./broker-work-orchestrator.js";
+import { BrokerWorkOrchestrator, createDaemonWorkFlightCanceller } from "./broker-work-orchestrator.js";
 import { BrokerWorkSweepService } from "./broker-work-sweeps.js";
 import { migrateControlPlaneDatabaseSchema } from "./control-plane-migrations.js";
 import { meshRouteTierFor } from "./mesh-route-matrix.js";
@@ -1550,6 +1550,177 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       expect(retried.state).toBe("completed");
       expect(ctx.workItems.get(ctx.started.workId)?.state).toBe("done");
       expect(ctx.getDeliveryCount()).toBe(1);
+    }
+  });
+
+  test("createDaemonWorkFlightCanceller retries throwing and false session interruptions until confirmed", async () => {
+    for (const mode of ["throw", "false"] as const) {
+      const db = createTestDb();
+      const runs = new WorkRunStore(db);
+      const flights = new Map<string, FlightRecord>();
+      const invocations = new Map<string, InvocationRequest>();
+      let interruptAttempts = 0;
+
+      const makeCanceller = () =>
+        createDaemonWorkFlightCanceller({
+          getFlight: (id) => flights.get(id),
+          getCurrentFlightForInvocation: (invId) =>
+            Array.from(flights.values()).find((f) => f.invocationId === invId),
+          getInvocation: (invId) => invocations.get(invId),
+          persistFlight: async (next, guard) => {
+            if (guard()) {
+              flights.set(next.id, next);
+            }
+          },
+          interruptFlightSession: async () => {
+            interruptAttempts += 1;
+            if (interruptAttempts === 1) {
+              if (mode === "throw") throw new Error("tmux interrupt failed");
+              return false;
+            }
+            return true;
+          },
+        });
+
+      const makeOrchestrator = () =>
+        new BrokerWorkOrchestrator({
+          nodeId: "node-local",
+          operatorActorId: "operator",
+          runs,
+          defaultProjectPath: () => "/tmp/project",
+          getFlight: (id) => flights.get(id),
+          cancelFlight: makeCanceller(),
+          acceptDelivery: async (req) => {
+            const invocation: InvocationRequest = {
+              id: `inv-dc-${mode}`,
+              requesterId: "operator",
+              requesterNodeId: "node-local",
+              targetAgentId: "agent-1",
+              action: "consult",
+              task: req.body,
+              metadata: req.invocationMetadata,
+              createdAt: 1000,
+            };
+            const flight: FlightRecord = {
+              id: `flt-dc-${mode}`,
+              invocationId: invocation.id,
+              requesterId: "operator",
+              targetAgentId: "agent-1",
+              state: "running",
+              startedAt: 1000,
+            };
+            invocations.set(invocation.id, invocation);
+            flights.set(flight.id, flight);
+            return { accepted: true, invocation, flight } as ScoutDeliverResponse;
+          },
+        });
+
+      const orch1 = makeOrchestrator();
+      const started = await orch1.start({
+        brief: `Daemon canceller ${mode}`,
+        mode: "panel",
+        workers: ["codex"],
+        synthesize: false,
+      });
+
+      // First cancel marks journal cancelled with workPlanSessionInterrupted=false,
+      // and leaves the worker non-terminal because session interruption failed.
+      const firstCancel = await orch1.cancel(started.runId, "Stop");
+      expect(interruptAttempts).toBe(1);
+      expect(firstCancel.cancelledFlightIds).toEqual([]);
+      expect(flights.get(`flt-dc-${mode}`)?.state).toBe("cancelled");
+      expect(flights.get(`flt-dc-${mode}`)?.metadata?.workPlanSessionInterrupted).toBe(false);
+      expect(orch1.detail(started.runId)?.workers[0]?.state).toBe("running");
+
+      // Retry on a fresh orchestrator interrupts the session and finishes cleanup.
+      const orch2 = makeOrchestrator();
+      const secondCancel = await orch2.cancel(started.runId, "Retry stop");
+      expect(interruptAttempts).toBe(2);
+      expect(secondCancel.alreadyTerminal).toBe(false);
+      expect(secondCancel.cancelledFlightIds).toEqual([`flt-dc-${mode}`]);
+      expect(flights.get(`flt-dc-${mode}`)?.metadata?.workPlanSessionInterrupted).toBe(true);
+      expect(orch2.detail(started.runId)?.workers[0]?.state).toBe("cancelled");
+
+      // Third cancel is an idempotent no-op with 0 additional interrupt attempts.
+      const thirdCancel = await orch2.cancel(started.runId, "Done");
+      expect(interruptAttempts).toBe(2);
+      expect(thirdCancel.alreadyTerminal).toBe(true);
+    }
+  });
+
+  test("unkeyed relay recovers a missed callback via GET /v1/work/runs/:workId and reconcileActiveRuns", async () => {
+    const setupUnkeyedRelay = async () => {
+      const db = createTestDb();
+      const runs = new WorkRunStore(db);
+      const liveFlights = new Map<string, FlightRecord>();
+      const deliveries: ScoutDeliverRequest[] = [];
+
+      const makeOrchestrator = () =>
+        new BrokerWorkOrchestrator({
+          nodeId: "node-local",
+          operatorActorId: "operator",
+          runs,
+          defaultProjectPath: () => "/tmp/project",
+          getFlight: (id) => liveFlights.get(id),
+          readFlightReply: (flight) => flight.output ?? flight.summary ?? null,
+          acceptDelivery: async (req) => {
+            deliveries.push(req);
+            const idx = deliveries.length;
+            const flight: FlightRecord = {
+              id: `flt-unkeyed-${idx}`,
+              invocationId: `inv-unkeyed-${idx}`,
+              requesterId: "operator",
+              targetAgentId: `agent-${idx}`,
+              state: "running",
+              startedAt: 1000 + idx,
+            };
+            liveFlights.set(flight.id, flight);
+            return { accepted: true, flight } as ScoutDeliverResponse;
+          },
+        });
+
+      // Start WITHOUT requestId (default CLI path).
+      const started = await makeOrchestrator().start({
+        brief: "Unkeyed relay",
+        mode: "relay",
+        workers: ["codex", "claude"],
+      });
+      expect(deliveries.length).toBe(1);
+
+      // Stage 1 completes in journal without callback delivery.
+      liveFlights.set("flt-unkeyed-1", {
+        ...liveFlights.get("flt-unkeyed-1")!,
+        state: "completed",
+        output: "Unkeyed stage 1 result",
+        completedAt: 2000,
+      });
+
+      return { makeOrchestrator, started, deliveries };
+    };
+
+    // Path A: polling GET /v1/work/runs/:workId (scout wait <workId>) on a fresh orchestrator recovers stage 2.
+    {
+      const { makeOrchestrator, started, deliveries } = await setupUnkeyedRelay();
+      const freshRouter = createTestRouter(makeOrchestrator());
+      const res = await callRouter<WorkRunSummary>(freshRouter, "GET", `/v1/work/runs/${started.workId}`);
+      expect(res.status).toBe(200);
+      expect(deliveries.length).toBe(2);
+      expect(deliveries[1]!.body).toContain("Unkeyed stage 1 result");
+      expect(res.body.workers[0]?.state).toBe("completed");
+      expect(res.body.workers[1]?.flightId).toBe("flt-unkeyed-2");
+      expect(res.body.workers[1]?.state).toBe("running");
+    }
+
+    // Path B: daemon startup reconcileActiveRuns() on a fresh orchestrator recovers stage 2 automatically.
+    {
+      const { makeOrchestrator, started, deliveries } = await setupUnkeyedRelay();
+      const freshOrch = makeOrchestrator();
+      const reconciled = await freshOrch.reconcileActiveRuns();
+      expect(reconciled.length).toBe(1);
+      expect(reconciled[0]?.runId).toBe(started.runId);
+      expect(deliveries.length).toBe(2);
+      expect(deliveries[1]!.body).toContain("Unkeyed stage 1 result");
+      expect(freshOrch.detail(started.workId)?.workers[1]?.flightId).toBe("flt-unkeyed-2");
     }
   });
 });
