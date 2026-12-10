@@ -60,6 +60,48 @@ type SessionBrief = {
   recentActions?: Array<string | { summary?: string; kind?: string; tool?: string; ts?: number }>;
 };
 
+const BRIEF_SCHEMA = "scout.session-brief/v1";
+
+function isBriefPayload(sc: Record<string, any>): boolean {
+  if (sc.schema === BRIEF_SCHEMA) return true;
+  // Older producers: a single session with a goal field (string or null) and no list.
+  return "goal" in sc && !Array.isArray(sc.sessions) && !Array.isArray(sc.machines) && !Array.isArray(sc.workingNow);
+}
+
+/** Flattens a `scout.session-brief/v1` payload into the fields the brief block renders. */
+function normalizeBrief(sc: Record<string, any>): SessionBrief {
+  const identity = sc.identity && typeof sc.identity === "object" ? sc.identity : {};
+  const workspace = sc.workspace && typeof sc.workspace === "object" ? sc.workspace : {};
+  const activity = sc.activity && typeof sc.activity === "object" ? sc.activity : {};
+  const ref = sc.ref
+    ?? (identity.nodeId && identity.harness && identity.nativeSessionId
+      ? `${identity.nodeId}/${identity.harness}/${identity.nativeSessionId}`
+      : identity.nativeSessionId);
+  return {
+    ref,
+    harness: sc.harness ?? identity.harness,
+    nodeId: sc.nodeId ?? identity.nodeId,
+    state: typeof sc.state === "string" ? sc.state : activity.state,
+    repo: sc.repo ?? workspace.repoName ?? workspace.repoRoot ?? sc.cwd ?? undefined,
+    branch: sc.branch ?? workspace.branch ?? undefined,
+    goal: sc.goal ?? undefined,
+    latestIntent: sc.latestIntent ?? undefined,
+    blockers: Array.isArray(sc.blockers) ? sc.blockers : [],
+    touchedFiles: Array.isArray(sc.touchedFiles)
+      ? sc.touchedFiles.map((f: any) => (typeof f === "string" ? f : f?.path)).filter((f: unknown): f is string => typeof f === "string")
+      : [],
+    recentActions: Array.isArray(sc.recentActions)
+      ? sc.recentActions.map((a: any) => (typeof a === "string" ? a : { kind: a?.kind, tool: a?.tool, summary: a?.target ? `${a.tool ?? ""} ${a.target}`.trim() : a?.tool, ts: a?.at ?? undefined }))
+      : [],
+  };
+}
+
+function resultError(result: any): string | null {
+  if (!result?.isError) return null;
+  const text = Array.isArray(result.content) ? result.content.find((c: any) => c?.type === "text")?.text : null;
+  return typeof text === "string" && text.trim() ? text.trim().slice(0, 300) : "Scout could not read this session.";
+}
+
 const ToggleAuxPaneResult = z.object({ isError: z.boolean().optional() }).passthrough();
 const app = new App({ name: "Scout Radar & Mesh", version: "0.4.0" }, {});
 
@@ -202,10 +244,12 @@ async function togglePeek(ref: string, host?: string) {
       name: "scout_session_peek",
       arguments: { ref, ...(host ? { on: host } : {}) },
     });
-    const sc = (res as any)?.structuredContent as SessionBrief | undefined;
-    if (sc) peekCache.set(ref, sc);
+    const err = resultError(res);
+    if (err) notice = err;
+    const sc = (res as any)?.structuredContent;
+    if (!err && sc && typeof sc === "object") peekCache.set(ref, normalizeBrief(sc));
   } catch {
-    // Keep inline summary
+    notice = "Unable to read that session's brief.";
   } finally {
     peekLoadingRef = null;
     render();
@@ -380,7 +424,7 @@ function render() {
   const canContext = Boolean(caps?.updateModelContext);
   const canMessage = Boolean(caps?.message);
 
-  const isSingleBrief = mode === "brief" || (typeof rawData.goal === "string" && !Array.isArray(rawData.sessions) && !Array.isArray(rawData.machines));
+  const isSingleBrief = mode === "brief";
   const { waiting, working, recent } = extractSessions(rawData);
   const machines = extractMachines(rawData);
   const totalSessions = waiting.length + working.length + recent.length;
@@ -408,7 +452,7 @@ function render() {
       <div class="flight-body">
         ${
           isSingleBrief
-            ? renderBriefBlock(rawData as SessionBrief, canContext, canMessage)
+            ? renderBriefBlock(normalizeBrief(rawData), canContext, canMessage)
             : mode === "hosts"
               ? renderMachines(machines, canContext, canMessage)
               : `
@@ -518,6 +562,14 @@ function render() {
 }
 
 function hydrate(result: any) {
+  const err = resultError(result);
+  if (err) {
+    // A failed tool call is not an empty radar: show why and keep prior data.
+    notice = err;
+    render();
+    return;
+  }
+  notice = null;
   let sc = result?.structuredContent;
   if (!sc && Array.isArray(result?.content)) {
     const first = result.content.find((c: any) => c?.type === "text")?.text;
@@ -531,7 +583,7 @@ function hydrate(result: any) {
     mode = "hosts";
   } else if (Array.isArray(sc.waitingOnOperator) || Array.isArray(sc.workingNow)) {
     mode = "fleet";
-  } else if (typeof sc.goal === "string" && !Array.isArray(sc.sessions)) {
+  } else if (isBriefPayload(sc)) {
     mode = "brief";
   } else {
     mode = "local";

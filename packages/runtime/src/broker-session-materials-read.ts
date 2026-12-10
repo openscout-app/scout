@@ -112,7 +112,7 @@ export function createSessionMaterialsRead(deps: ObservedSessionReadDeps) {
       for (const key of url.searchParams.keys()) if (!["nodeId", "harness", "nativeSessionId", "ref"].includes(key) || url.searchParams.getAll(key).length !== 1) throw new ObservedSessionReadError(400, "invalid_session_query");
       const cached = (deps.readCache ?? getCachedTailDiscovery)();
       const inventory = buildObservedSessionInventory({ ...deps, readCache: () => cached }, 2_000);
-      const row = selectObservedSession(inventory, url);
+      const row = selectObservedSession(inventory, url, { allowStaleSource: true });
       const adapterType = row.identity.harness === "claude" ? "claude-code" : row.identity.harness;
       if (!["claude-code", "codex", "pi"].includes(adapterType)) throw new MaterialReadError("session_materials_unsupported_harness", 501);
       const transcripts = cached.transcripts.slice(0, 2_000).filter(transcript => observedHarness(transcript.source) === row.identity.harness && transcript.sessionId === row.identity.nativeSessionId);

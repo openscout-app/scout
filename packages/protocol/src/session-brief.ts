@@ -78,6 +78,12 @@ export type ObservedSessionBriefCoverage = {
   /** Always true: every free-text field passed secret redaction. */
   redacted: true;
   scannedAt: number;
+  /**
+   * Set when the harness scan no longer lists this session as current (for
+   * example, a Codex session idle past the scan window). The brief was still
+   * read from the transcript file.
+   */
+  sourceStale?: true;
 };
 
 export type ObservedSessionBrief = {
