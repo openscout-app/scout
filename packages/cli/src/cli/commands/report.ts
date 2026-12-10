@@ -24,10 +24,11 @@ export async function runFeedbackCommand(context: ScoutCommandContext, args: str
 
 export function renderReportCommandHelp(): string {
   return [
-    "Usage: scout report [note] [--local-only]",
-    "       scout feedback <note> [--diagnostics] [--local-only]",
+    "Usage: scout report [note] [--image <path> ...] [--local-only]",
+    "       scout feedback <note> [--image <path> ...] [--diagnostics] [--local-only]",
     "       scout feedback --file <path>     (the note is the file's contents)",
     "       scout feedback -                  (the note is read from stdin)",
+    "       --image <path>                    Attach a PNG/JPEG/WebP screenshot (repeatable, up to 4)",
     "       --note-only                       Omit host, collector and sender details",
     "",
     "Reports include redacted, bounded service traces and data health; feedback sends only your note unless --diagnostics is set.",
@@ -42,6 +43,7 @@ async function run(context: ScoutCommandContext, args: string[], diagnostics: bo
     return;
   }
   const words: string[] = [];
+  const images: string[] = [];
   let file: string | null = null;
   let fromStdin = false;
   for (let i = 0; i < args.length; i += 1) {
@@ -49,6 +51,11 @@ async function run(context: ScoutCommandContext, args: string[], diagnostics: bo
     if (arg === "--file" || arg === "--message-file") {
       file = args[i + 1] ?? null;
       if (!file) throw new ScoutCliError(`${arg} needs a path.`);
+      i += 1;
+    } else if (arg === "--image" || arg === "--screenshot") {
+      const imagePath = args[i + 1] ?? null;
+      if (!imagePath) throw new ScoutCliError(`${arg} needs a path.`);
+      images.push(imagePath);
       i += 1;
     } else if (arg === "-") {
       fromStdin = true;
@@ -65,6 +72,7 @@ async function run(context: ScoutCommandContext, args: string[], diagnostics: bo
   if (!diagnostics && !message) throw new ScoutCliError("Feedback requires a note.");
   const result = await sendFeedback(context, {
     message,
+    images,
     diagnostics: diagnostics || args.includes("--diagnostics"),
     localOnly: args.includes("--local-only"),
     noteOnly: args.includes("--note-only"),
@@ -73,10 +81,11 @@ async function run(context: ScoutCommandContext, args: string[], diagnostics: bo
 }
 
 export async function sendFeedback(context: ScoutCommandContext, input: {
-  message: string; diagnostics: boolean; localOnly?: boolean; noteOnly?: boolean;
+  message: string; diagnostics: boolean; localOnly?: boolean; noteOnly?: boolean; images?: string[];
 }) {
   return submitDiagnosticReport({
     message: input.message,
+    images: input.images,
     diagnostics: input.diagnostics,
     localOnly: input.localOnly,
     version: SCOUT_APP_VERSION,
