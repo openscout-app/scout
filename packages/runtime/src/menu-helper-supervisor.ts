@@ -72,31 +72,13 @@ export function resolveMenuHelperDesiredState(input: {
 
 export type ProcessCommand = { pid: number; command: string };
 
-const COMPANION_CHILD_WORKER_FLAGS = ["--fab-mic-worker", "--fab-hyper-guard"] as const;
-
-function isCompanionChildWorkerCommand(command: string): boolean {
-  return COMPANION_CHILD_WORKER_FLAGS.some((flag) => command.includes(flag));
-}
-
 /** The helper processes started from this bundle, matched on the executable path. */
 export function findMenuHelperProcesses(processes: ProcessCommand[], bundlePaths: string[]): ProcessCommand[] {
   const prefixes = bundlePaths.map((bundlePath) => `${join(bundlePath, "Contents", "MacOS")}/`);
-  return processes.filter((entry) => (
-    prefixes.some((prefix) => entry.command.startsWith(prefix))
-    && !isCompanionChildWorkerCommand(entry.command)
-  ));
+  return processes.filter((entry) => prefixes.some((prefix) => entry.command.startsWith(prefix)));
 }
 
 const CRASH_REPORT_READ_BYTES = 256 * 1024;
-
-function crashReportProcessPrefixes(bundlePath: string): string[] {
-  const bundleName = basename(bundlePath, ".app");
-  const prefixes = [`${bundleName}-`];
-  if (bundleName === "ScoutCompanion" || bundleName === "Scout Desk") {
-    prefixes.push("scout-desk-");
-  }
-  return prefixes;
-}
 
 /**
  * Whether macOS wrote a crash report for this helper process after `sinceMs`.
@@ -111,7 +93,7 @@ export function hasMenuHelperCrashReport(input: {
   directory?: string;
 }): boolean {
   const directory = input.directory ?? join(homedir(), "Library", "Logs", "DiagnosticReports");
-  const prefixes = crashReportProcessPrefixes(input.bundlePath);
+  const processName = basename(input.bundlePath, ".app");
   const pidField = new RegExp(`"pid"\\s*:\\s*${input.pid}(?!\\d)`, "u");
   let names: string[];
   try {
@@ -120,7 +102,7 @@ export function hasMenuHelperCrashReport(input: {
     return false;
   }
   for (const name of names) {
-    if (!prefixes.some((prefix) => name.startsWith(prefix)) || !(name.endsWith(".ips") || name.endsWith(".crash"))) continue;
+    if (!name.startsWith(`${processName}-`) || !(name.endsWith(".ips") || name.endsWith(".crash"))) continue;
     const path = join(directory, name);
     try {
       if (statSync(path).mtimeMs < input.sinceMs) continue;

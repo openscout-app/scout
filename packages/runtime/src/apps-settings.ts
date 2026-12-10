@@ -1,4 +1,5 @@
 import { readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { isAbsolute, join, normalize } from "node:path";
 
 /**
@@ -23,7 +24,7 @@ export type OpenScoutAppsSettings = {
 };
 
 export const DEFAULT_SCOUT_APP_PATH = "/Applications/Scout.app";
-export const EMBEDDED_COMPANION_HELPER_RELATIVE_PATH = join("Contents", "Library", "LoginItems", "ScoutCompanion.app");
+export const DEFAULT_STANDALONE_MENU_APP_PATH = "/Applications/ScoutMenu.app";
 export const EMBEDDED_MENU_HELPER_RELATIVE_PATH = join("Contents", "Library", "LoginItems", "ScoutMenu.app");
 
 export function defaultAppsSettings(): OpenScoutAppsSettings {
@@ -68,16 +69,24 @@ export function resolveMenuHelperBundlePath(settings: OpenScoutAppsSettings): st
 }
 
 /**
- * Candidate embedded helper paths in priority order: explicit `menu.bundlePath`
- * first; otherwise `ScoutCompanion.app` (current Electron `Scout.app`) followed
- * by legacy `ScoutMenu.app` (Swift `Scout.app`).
+ * Candidate native Swift `ScoutMenu.app` paths in priority order:
+ * - Explicit `menu.bundlePath` wins when declared.
+ * - Explicit `scoutAppPath` resolves its embedded `Contents/Library/LoginItems/ScoutMenu.app`.
+ * - Default installed host checks standalone `/Applications/ScoutMenu.app` and
+ *   `~/Applications/ScoutMenu.app` before embedded `/Applications/Scout.app/Contents/Library/LoginItems/ScoutMenu.app`.
  */
-export function resolveMenuHelperCandidatePaths(settings: OpenScoutAppsSettings): string[] {
+export function resolveMenuHelperCandidatePaths(
+  settings: OpenScoutAppsSettings,
+  home: string = homedir(),
+): string[] {
   if (settings.menu.bundlePath) return [settings.menu.bundlePath];
-  const appPath = resolveScoutAppPath(settings);
+  if (settings.scoutAppPath) {
+    return [join(settings.scoutAppPath, EMBEDDED_MENU_HELPER_RELATIVE_PATH)];
+  }
   return [
-    join(appPath, EMBEDDED_COMPANION_HELPER_RELATIVE_PATH),
-    join(appPath, EMBEDDED_MENU_HELPER_RELATIVE_PATH),
+    DEFAULT_STANDALONE_MENU_APP_PATH,
+    join(home, "Applications", "ScoutMenu.app"),
+    join(DEFAULT_SCOUT_APP_PATH, EMBEDDED_MENU_HELPER_RELATIVE_PATH),
   ];
 }
 

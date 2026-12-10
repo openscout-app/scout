@@ -38,9 +38,15 @@ describe("normalizeAppsSettings", () => {
       scoutAppPath: "/work/dist/Scout.app",
       menu: { bundlePath: "/other/ScoutMenu.app" },
     }))).toBe("/other/ScoutMenu.app");
-    expect(resolveMenuHelperCandidatePaths(defaultAppsSettings())).toEqual([
-      "/Applications/Scout.app/Contents/Library/LoginItems/ScoutCompanion.app",
+    expect(resolveMenuHelperCandidatePaths(defaultAppsSettings(), "/Users/example")).toEqual([
+      "/Applications/ScoutMenu.app",
+      "/Users/example/Applications/ScoutMenu.app",
       "/Applications/Scout.app/Contents/Library/LoginItems/ScoutMenu.app",
+    ]);
+    expect(resolveMenuHelperCandidatePaths(normalizeAppsSettings({
+      scoutAppPath: "/work/dist/Scout.app",
+    }), "/Users/example")).toEqual([
+      "/work/dist/Scout.app/Contents/Library/LoginItems/ScoutMenu.app",
     ]);
     expect(resolveMenuHelperCandidatePaths(normalizeAppsSettings({
       menu: { bundlePath: "/other/ScoutMenu.app" },
