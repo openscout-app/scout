@@ -231,7 +231,7 @@ test("default, additive groups and full partition the actual local registrations
     "scua_act",
     "scua_browser_click", "scua_browser_close", "scua_browser_fill", "scua_browser_open", "scua_browser_profiles",
     "scua_browser_resize", "scua_browser_screenshot", "scua_browser_snapshot", "scua_browser_status", "scua_browser_tabs",
-    "scua_drive_begin", "scua_drive_note", "scua_drive_release", "scua_drive_status", "scua_focus",
+    "scua_drive_begin", "scua_drive_note", "scua_drive_release", "scua_drive_status", "scua_drive_wait", "scua_focus",
     "scua_inspect", "scua_layer_close", "scua_layer_open",
     "scua_layer_pip", "scua_layer_place", "scua_layer_record", "scua_layer_share", "scua_layer_snapshot", "scua_layer_status",
     "scua_screenshot", "scua_status", "scua_windows",

@@ -104,7 +104,7 @@ test("the route list, the mesh matrix and the router agree, and every route is l
   const matrix = meshRouteMatrixEntries();
   const inMatrix = Object.keys(matrix).filter((route) => route.includes(`${P}/`)).sort();
   expect(inMatrix).toEqual([...HOST_AGENT_COMPUTER_ROUTES].sort());
-  expect(HOST_AGENT_COMPUTER_ROUTES).toHaveLength(40);
+  expect(HOST_AGENT_COMPUTER_ROUTES).toHaveLength(41);
   for (const route of HOST_AGENT_COMPUTER_ROUTES) expect(matrix[route]).toBe("local");
 });
 
@@ -163,6 +163,7 @@ test("an agent that predates leased computer use is unsupported on every route, 
   };
   for (const name of ["close", "status", "snapshot", "pip", "record/start", "record/stop"]) bodies[`/screen/${name}`] = { leaseId: LEASE, screenId: "screen-1" };
   bodies["/screen/place"] = { leaseId: LEASE, apps: ["com.apple.Safari"] };
+  bodies["/screen/focus"] = { leaseId: LEASE, bundleId: "com.apple.Safari", windowId: 7 };
   bodies["/screen/share"] = { leaseId: LEASE, sharing: "watch" };
   bodies["/record/stop"] = { leaseId: LEASE, recordingId: "rec-1" };
   const old = harness({ methods: OLD_METHODS }), none = harness({ methods: null });
@@ -908,4 +909,96 @@ test("a lease the agent no longer knows is answered with what the runtime saw of
   expect(typeof unknown.body.begunSecondsAgo).toBe("number");
   expect(unknown.body.hint).toContain("forgets an ended lease");
   expect(h2.computer.heldLeaseIds()).toEqual([]);
+});
+
+test("capabilities reports ping build provenance, coalesces concurrent pings, and drops stale pings after close", async () => {
+  let resolvePing!: (reply: { ok: boolean; result?: Record<string, string> }) => void;
+  let closeListener: (() => void) | undefined;
+  let pingCount = 0;
+  const computer = createHostAgentComputer({
+    call: async (method) => {
+      if (method === "ping") {
+        pingCount += 1;
+        if (pingCount === 1) {
+          return new Promise((resolve) => { resolvePing = resolve; });
+        }
+        return {
+          ok: true,
+          result: {
+            methods: "drive.begin,drive.status,screen.open,screen.focus,pointer.click",
+            bundlePath: "/Applications/Scout.app/Contents/Library/LoginItems/ScoutComputer.app",
+            binaryMtimeMs: "1796000000000",
+            pid: "4321",
+            version: "0.8.4",
+          },
+        };
+      }
+      return { ok: true, result: {} };
+    },
+    onAgentClose: (listener) => { closeListener = listener; },
+  });
+
+  // Two concurrent cold /capabilities calls coalesce onto one ping.
+  const first = computer.handle("GET /v1/host-agent/computer/capabilities", undefined);
+  const second = computer.handle("GET /v1/host-agent/computer/capabilities", undefined);
+  expect(pingCount).toBe(1);
+  // Socket closes while the first ping is still in flight; its result must NOT poison the cache.
+  closeListener?.();
+  resolvePing({ ok: true, result: { methods: "drive.begin" } });
+  await Promise.all([first, second]);
+
+  // Next call must re-ping fresh (not use the stale pre-close method list) and expose agentBuild.
+  const fresh = await computer.handle("GET /v1/host-agent/computer/capabilities", undefined);
+  expect(pingCount).toBe(2);
+  expect(fresh.status).toBe(200);
+  expect(fresh.body).toMatchObject({
+    reachable: true,
+    leased: true,
+    agentBuild: {
+      bundlePath: "/Applications/Scout.app/Contents/Library/LoginItems/ScoutComputer.app",
+      binaryMtimeMs: 1796000000000,
+      pid: 4321,
+      version: "0.8.4",
+    },
+  });
+});
+
+test("/screen/focus, windowLocal /click, and structured frame/crop on screenResult validate and forward cleanly", async () => {
+  const h = harness({
+    answers: {
+      "screen.focus": () => ({ ok: true, result: { status: "focused", screenId: "screen-1", windowId: "7" } }),
+      "screen.snapshot": () => ({
+        ok: true,
+        result: {
+          status: "captured",
+          path: "/agent/out/snap.png",
+          frame: JSON.stringify({ x: 7304, y: 2443, width: 1392, height: 828 }),
+          crop: JSON.stringify({ x: 24, y: 48, width: 1392, height: 828 }),
+          scale: "2",
+        },
+      }),
+      "pointer.click": () => ({ ok: true, result: { status: "clicked", delivery: "blink" } }),
+    },
+  });
+  await h.begin();
+
+  const focused = await h.send("POST", "/screen/focus", { leaseId: LEASE, screenId: "screen-1", bundleId: "com.apple.Safari", windowId: 7 });
+  expect(focused.status).toBe(200);
+  expect(h.agentCalls().at(-1)).toMatchObject({ method: "screen.focus", params: { screenId: "screen-1", bundleId: "com.apple.Safari", windowId: "7" } });
+
+  const snap = await h.send("POST", "/screen/snapshot", { leaseId: LEASE, screenId: "screen-1", windowId: 7 });
+  expect(snap.status).toBe(200);
+  expect(snap.body).toMatchObject({
+    frame: { x: 7304, y: 2443, width: 1392, height: 828 },
+    crop: { x: 24, y: 48, width: 1392, height: 828 },
+    scale: "2",
+  });
+
+  const missingWindow = await h.send("POST", "/click", { leaseId: LEASE, x: 10, y: 20, coordinateSpace: "windowLocal" });
+  expect(missingWindow.status).toBe(400);
+  expect(missingWindow.body.error).toBe("invalid_params");
+
+  const localClick = await h.send("POST", "/click", { leaseId: LEASE, x: 10, y: 20, coordinateSpace: "windowLocal", windowId: 7 });
+  expect(localClick.status).toBe(200);
+  expect(h.agentCalls().at(-1)).toMatchObject({ method: "pointer.click", params: { x: "10", y: "20", coordinateSpace: "windowLocal", windowId: "7" } });
 });

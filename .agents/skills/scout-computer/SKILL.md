@@ -59,7 +59,8 @@ Default fallback when `adapter` and `mode` are omitted: `scout-companion` → `s
 
 - **App identity:** Always pass `bundleId` or `pid` (discoverable via `scua_windows {}`). Display names (`app`) and window titles are rejected.
 - **Lease reuse:** In MCP, omit `leaseId` on follow-up calls to reuse the session's active lease. In CLI, pass `--lease-id` + `--drive-token` (or `SCOUT_DRIVE_TOKEN`).
-- **Supervision HUD:** Call `scua_drive_note { note }` before notable steps. Prefer Accessibility (`ax_press`, `ax_set`, `scua_inspect`) over raw coordinates.
+- **Supervision HUD:** Call `scua_drive_note { line }` before notable steps. If `scua_drive_begin` returns `consent: "pending"`, call `scua_drive_wait` to wait for operator approval. Prefer Accessibility (`ax_press`, `ax_set`, `scua_inspect`) over raw coordinates.
+- **Recording:** Pass `record: true` to `scua_layer_open`, or use `scua_layer_record { action: "start" | "stop", out? }` to capture an Agent Screen movie.
 - **Live desktop (`screen: "live"`):** Only use when the user explicitly points at something on their live screen. Denied by default; requires operator policy allow.
 - **Sharing an Agent Screen:** Pass `sharing: "watch"` or `"act"` on `scua_layer_open` (or update with `scua_layer_share`). A second agent joins via `scua_drive_begin { targets: ["agent-screen", ...], tiers, joinScreen: "<screenId>", joinRole: "watch"|"act" }` (`any-app` is forbidden on joins).
 - **Clean up:** Always call `scua_layer_close` and `scua_drive_release` when done so windows return cleanly.

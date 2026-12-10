@@ -105,10 +105,19 @@ async function hostChecks(client: Pick<ScoutComputerClient, "status" | "layerSta
   const statusProblem = "problem" in result ? result.problem : "unavailable";
   const connected = !!status?.agentConnected;
   const available = !!status?.available;
-  const agent = check("host_agent", available && connected ? "pass" : "fail", status
-    ? `available=${available}, agentConnected=${connected}, driveState=${status.driveState ?? "unknown"}.${!connected ? " Run `scout computer start` to launch the host agent, or open Scout Computer setup." : !available ? " Update Scout Desktop to a host that supports leases." : ""}`
-    : `Host status ${statusProblem}; confirm Scout Desktop is running.`,
-  !connected ? (status ? `scout computer start\n${SETUP}` : SETUP) : !available ? INSTALL : undefined);
+  const buildMismatch = status?.build?.mismatch === true;
+  const agent = check(
+    "host_agent",
+    available && connected && !buildMismatch ? "pass" : "fail",
+    status
+      ? buildMismatch
+        ? `available=${available}, agentConnected=${connected}, buildMismatch=true. ${status.build?.detail ?? "Running Scout Computer predates the installed app bundle on disk; restart Scout Computer."}`
+        : `available=${available}, agentConnected=${connected}, driveState=${status.driveState ?? "unknown"}.${!connected ? " Run `scout computer start` to launch the host agent, or open Scout Computer setup." : !available ? " Update Scout Desktop to a host that supports leases." : ""}`
+      : `Host status ${statusProblem}; confirm Scout Desktop is running.`,
+    buildMismatch
+      ? `pkill -x ScoutComputer ScoutComputerAgent; scout computer start`
+      : !connected ? (status ? `scout computer start\n${SETUP}` : SETUP) : !available ? INSTALL : undefined,
+  );
 
   const ax = status?.permissions?.accessibility;
   const screen = status?.permissions?.screenRecording;

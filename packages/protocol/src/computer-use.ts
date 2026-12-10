@@ -20,6 +20,16 @@ export type ComputerLayerStatus = {
   handoff?: Record<string, unknown>;
 };
 
+export type ComputerBuildInfo = {
+  bundlePath?: string;
+  binaryMtimeMs?: number;
+  installedMtimeMs?: number;
+  pid?: number;
+  version?: string;
+  mismatch?: boolean;
+  detail?: string;
+};
+
 export type ComputerStatus = {
   source?: "scout-computer";
   /** True when the runtime reaches a Scout Computer that serves leases. */
@@ -32,6 +42,7 @@ export type ComputerStatus = {
     screenRecording?: string;
     notes?: string[];
   };
+  build?: ComputerBuildInfo;
   reason?: string;
 };
 

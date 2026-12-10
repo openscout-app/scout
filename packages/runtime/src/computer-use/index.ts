@@ -7,9 +7,9 @@
  */
 import { randomUUID } from "node:crypto";
 import { resolveBrowserProfileProcess, type BrowserProfileProcess } from "../browser-use/scout-native.js";
-import { copyFile, readFile } from "node:fs/promises";
+import { copyFile, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { resolve as resolvePath } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 import {
   readComputerRuntimeCapabilitiesDetailed,
   requestComputerRuntime,
@@ -20,6 +20,7 @@ import {
 } from "./runtime-route.js";
 import type {
   ComputerActKind,
+  ComputerBuildInfo,
   ComputerLayerStatus,
   ComputerReceipt,
   ComputerStatus,
@@ -46,6 +47,10 @@ export type ScoutComputerOptions = {
   browserProfileImpl?: (profile: string) => Promise<BrowserProfileProcess | null>;
   /** Clock, for tests. */
   now?: () => number;
+  /** Sleep hook, for tests. */
+  sleep?: (ms: number) => Promise<void>;
+  /** Stat helper returning file mtime in ms, for build-drift checks and tests. */
+  statMtimeMs?: (path: string) => Promise<number | null>;
   /**
    * How often the client looks at the leases it began to keep them alive
    * (see `renewLeases`). 0 turns the timer off. Default one minute; the timer
@@ -255,6 +260,11 @@ export interface ScoutComputerClient {
     joinRole?: ComputerScreenJoinRole;
   } & ComputerDriveScope): Promise<ComputerReceipt>;
   driveRelease(options: { leaseId: string; outcome?: "done" | "failed" | "cancelled" | string; summary?: string; driveToken?: string }): Promise<ComputerReceipt>;
+  /**
+   * Waits (bounded) for a pending drive lease to be accepted or refused by the
+   * operator at the host. Never approves or renews a lease.
+   */
+  driveWait?(options?: { timeoutMs?: number; pollIntervalMs?: number } & ComputerLeaseRef): Promise<ComputerReceipt>;
   driveNote(options: { line: string } & ComputerLeaseRef): Promise<ComputerReceipt>;
   layerStatus(options?: ComputerLayerRef): Promise<ComputerLayerStatus>;
   /**
@@ -307,6 +317,7 @@ export interface ScoutComputerClient {
     driveToken?: string;
     x?: number;
     y?: number;
+    coordinateSpace?: "global" | "windowLocal";
     toX?: number;
     toY?: number;
     deltaX?: number;
@@ -387,7 +398,8 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
   const runtimeRequest: ComputerRuntimeRequest = options.runtimeRequestImpl ?? requestComputerRuntime;
   const agentCall: ComputerAgentCall = options.agentCallImpl ?? callComputerAgent;
   const RUNTIME_CAPABILITY_TTL_MS = 5_000;
-  let runtimeCapability: { at: number; result: ComputerRuntimeCapabilitiesResult } | undefined;
+  let runtimeCapability: { at: number; result: Extract<ComputerRuntimeCapabilitiesResult, { ok: true }> } | undefined;
+  let inFlightCapabilityProbe: Promise<ComputerRuntimeCapabilitiesResult> | null = null;
   // The runtime gives a drive token with each lease it begins, and asks for it
   // with every later call under that lease. It is kept here, in this process's
   // memory, and is never put in a receipt unless the caller asked for it
@@ -396,11 +408,20 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
   let lastRuntimeLeaseId: string | undefined;
   const browserProfile = options.browserProfileImpl ?? ((profile: string) => resolveBrowserProfileProcess(profile));
   const now = options.now ?? (() => Date.now());
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const statMtimeMs = options.statMtimeMs ?? (async (path: string) => {
+    try {
+      const info = await stat(path);
+      return info.mtimeMs;
+    } catch {
+      return null;
+    }
+  });
 
   // Per lease begun here: what it names, when it was begun, the last call
   // that renewed its idle limit, the last call this process made under it,
   // and a recording running under it. See renewLeases.
-  type LeaseClock = ComputerLeaseInfo & { begunAt: number; lastAuthorizedAt: number; lastUsedAt: number };
+  type LeaseClock = ComputerLeaseInfo & { screen: "agent" | "live"; begunAt: number; lastAuthorizedAt: number; lastUsedAt: number };
   const leaseClocks = new Map<string, LeaseClock>();
   const IDLE_MS = LEASE_LIMITS_SECONDS.idle * 1000;
   const MAXIMUM_MS = LEASE_LIMITS_SECONDS.maximum * 1000;
@@ -553,13 +574,27 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
   const incomplete = (action: string, leaseId: string | undefined, what: string): ComputerReceipt =>
     refused(action, leaseId, "invalid_params", `Every ${action} goes through the Scout runtime under a lease, and this one cannot: ${what}`);
 
-  async function runtimeCapabilitiesDetailed(options: { autoStart?: boolean; agent?: string } = {}): Promise<ComputerRuntimeCapabilitiesResult> {
+  async function runtimeCapabilitiesDetailed(
+    options: { autoStart?: boolean; agent?: string; forceRefresh?: boolean } = {},
+  ): Promise<ComputerRuntimeCapabilitiesResult & { fromCache?: boolean }> {
     let result: ComputerRuntimeCapabilitiesResult;
-    if (runtimeCapability && Date.now() - runtimeCapability.at < RUNTIME_CAPABILITY_TTL_MS) {
+    let fromCache = false;
+    if (!options.forceRefresh && runtimeCapability && now() - runtimeCapability.at < RUNTIME_CAPABILITY_TTL_MS) {
       result = runtimeCapability.result;
+      fromCache = true;
     } else {
-      result = await readComputerRuntimeCapabilitiesDetailed(runtimeRequest);
-      runtimeCapability = { at: Date.now(), result };
+      if (!inFlightCapabilityProbe || options.forceRefresh) {
+        const probe = readComputerRuntimeCapabilitiesDetailed(runtimeRequest).then((probed) => {
+          if (probed.ok) runtimeCapability = { at: now(), result: probed };
+          else runtimeCapability = undefined;
+          return probed;
+        });
+        inFlightCapabilityProbe = probe;
+        probe.finally(() => {
+          if (inFlightCapabilityProbe === probe) inFlightCapabilityProbe = null;
+        });
+      }
+      result = await inFlightCapabilityProbe;
     }
     if (!result.ok && options.autoStart && result.runtimeReached && result.code === "host_agent_unavailable") {
       const startAnswer = await runtimeRequest("POST", "/start", {
@@ -570,7 +605,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       if (startAnswer && startAnswer.status === 200) {
         runtimeCapability = undefined;
         result = await readComputerRuntimeCapabilitiesDetailed(runtimeRequest);
-        runtimeCapability = { at: Date.now(), result };
+        if (result.ok) runtimeCapability = { at: now(), result };
       } else if (startAnswer && startAnswer.status !== 404) {
         const body = startAnswer.body && typeof startAnswer.body === "object" && !Array.isArray(startAnswer.body)
           ? startAnswer.body as Record<string, unknown>
@@ -580,10 +615,9 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         const retryable = typeof body.retryable === "boolean" ? body.retryable : undefined;
         const next = typeof body.next === "string" && body.next ? body.next : undefined;
         result = { ok: false, code, detail, runtimeReached: true, ...(retryable !== undefined ? { retryable } : {}), ...(next ? { next } : {}) };
-        runtimeCapability = { at: Date.now(), result };
       }
     }
-    return result;
+    return fromCache ? { ...result, fromCache: true } : result;
   }
 
   async function runtimeCapabilities(): Promise<ComputerRuntimeCapabilities | null> {
@@ -685,9 +719,34 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     };
   }
 
-  /** One leased call through the runtime; refused when the agent lacks the method. The gate has already found this process's token for the lease. */
+  function withAgentScreenGuidance(receipt: ComputerReceipt, leaseId: string): ComputerReceipt {
+    if (receipt.ok || !receipt.data || typeof receipt.data !== "object") return receipt;
+    const data = receipt.data as Record<string, unknown>;
+    if (data.code !== "target_not_covered") return receipt;
+    const clock = leaseClocks.get(leaseId);
+    if (!clock || clock.screen !== "agent" || runtimeScreens.has(leaseId) || pendingJoins.has(leaseId)) return receipt;
+    const next = "No agent screen is open for this lease yet. Call scua_layer_open (with apps) first to move target apps onto the Agent Screen, then retry.";
+    return {
+      ...receipt,
+      data: {
+        ...data,
+        agentScreenReady: false,
+        next,
+      },
+    };
+  }
+
+  /** One leased call through the runtime; distinguishes transient outages from genuinely unsupported methods. */
   async function underLease(action: string, method: string, path: string, leaseId: string, body: Record<string, unknown>): Promise<ComputerReceipt> {
-    if (!(await runtimeCan(method))) {
+    let detailed = await runtimeCapabilitiesDetailed();
+    if (detailed.ok && (!detailed.capabilities.leased || !detailed.capabilities.methods.has(method)) && detailed.fromCache) {
+      runtimeCapability = undefined;
+      detailed = await runtimeCapabilitiesDetailed({ forceRefresh: true });
+    }
+    if (!detailed.ok) {
+      return refused(action, leaseId, detailed.code, detailed.detail, { retryable: detailed.retryable, next: detailed.next });
+    }
+    if (!detailed.capabilities.leased || !detailed.capabilities.methods.has(method)) {
       return refused(action, leaseId, "host_agent_unsupported", `This host's Scout Computer does not serve ${method} under a lease.`);
     }
     const driveToken = runtimeDriveTokens.get(leaseId);
@@ -775,7 +834,14 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     switch (opts.kind) {
       case "click":
         if (!pointed) return incomplete("click", leaseId, "pass x and y.");
-        return underLease("click", "pointer.click", "/click", leaseId, { x, y });
+        if (opts.coordinateSpace === "windowLocal" && opts.windowId === undefined) {
+          return incomplete("click", leaseId, "pass windowId when coordinateSpace is windowLocal.");
+        }
+        return withAgentScreenGuidance(await underLease("click", "pointer.click", "/click", leaseId, {
+          x, y,
+          ...(opts.coordinateSpace ? { coordinateSpace: opts.coordinateSpace } : {}),
+          ...(opts.windowId !== undefined ? { windowId: opts.windowId } : {}),
+        }), leaseId);
       case "scroll":
         if (!pointed) return incomplete("scroll", leaseId, "pass x and y, the point to scroll at.");
         return underLease("scroll", "pointer.scroll", "/scroll", leaseId, {
@@ -896,6 +962,31 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
           }
         : undefined;
       const driving = drive?.leases.find((lease) => lease?.status === "driving" && typeof lease.leaseId === "string");
+      let build: ComputerBuildInfo | undefined;
+      if (capabilities.agentBuild) {
+        const reportedBundle = capabilities.agentBuild.bundlePath
+          ?? (typeof snapshot.result?.bundlePath === "string" && snapshot.result.bundlePath.trim() ? snapshot.result.bundlePath.trim() : undefined);
+        const runningMtimeMs = capabilities.agentBuild.binaryMtimeMs;
+        build = {
+          ...(reportedBundle ? { bundlePath: reportedBundle } : {}),
+          ...(runningMtimeMs ? { binaryMtimeMs: runningMtimeMs } : {}),
+          ...(capabilities.agentBuild.pid ? { pid: capabilities.agentBuild.pid } : {}),
+          ...(capabilities.agentBuild.version ? { version: capabilities.agentBuild.version } : {}),
+        };
+        if (reportedBundle && runningMtimeMs) {
+          const execName = reportedBundle.endsWith("ScoutComputerAgent.app") ? "ScoutComputerAgent" : "ScoutComputer";
+          const installedMtimeMs = await statMtimeMs(join(reportedBundle, "Contents", "MacOS", execName));
+          if (installedMtimeMs !== null) {
+            build.installedMtimeMs = installedMtimeMs;
+            if (installedMtimeMs > runningMtimeMs + 1_000) {
+              build.mismatch = true;
+              build.detail = "Running Scout Computer agent predates the installed app bundle on disk; restart Scout Computer to apply the updated build and permissions.";
+            } else {
+              build.mismatch = false;
+            }
+          }
+        }
+      }
       return {
         source: "scout-computer",
         available: capabilities.leased,
@@ -903,6 +994,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         ...(drive ? { driveState: drive.state } : {}),
         activeLeaseId: driving?.leaseId ?? null,
         ...(permissions ? { permissions } : {}),
+        ...(build ? { build } : {}),
         ...(capabilities.leased ? {} : { reason: `${NO_LEASED_HOST} (host_agent_unsupported)` }),
       };
     },
@@ -981,9 +1073,12 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         const pending = body?.consent === "pending";
         const begunAt = now();
         const listed = (value: unknown, fallback: string[]) => Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : fallback;
+        const boundScreen = (opts.screen ?? "agent") === "live" ? "live" : "agent";
+        const resolvedTargets = listed((shown as { targets?: unknown }).targets, opts.targets ?? []);
         leaseClocks.set(leaseId, {
           leaseId,
-          targets: listed((shown as { targets?: unknown }).targets, opts.targets ?? []),
+          screen: boundScreen,
+          targets: resolvedTargets,
           tiers: listed((shown as { tiers?: unknown }).tiers, opts.tiers?.length ? opts.tiers : ["read"]),
           pending,
           begunAt,
@@ -995,15 +1090,97 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
           if (pending) pendingJoins.add(leaseId);
           else rememberJoinedScreen(leaseId, shown as { screenId?: unknown; joinRole?: unknown });
         }
+        const activeNext = !joinScreen && boundScreen === "agent" && resolvedTargets.includes("agent-screen")
+          ? "The lease is active. Call scua_layer_open (with apps) to move target apps onto the Agent Screen before inspecting or acting on them, and pass leaseId with each call."
+          : "The lease is active. Pass leaseId with each call.";
         receipt.data = {
           ...shown,
           // Only for a caller that must hand the token to another process.
           ...(opts.revealDriveToken && typeof driveToken === "string" ? { driveToken } : {}),
-          next: pending ? DRIVE_CONSENT_PENDING_NEXT : "The lease is active. Pass leaseId with each call.",
+          next: pending ? DRIVE_CONSENT_PENDING_NEXT : activeNext,
         };
         if (!pending) withLeaseTime(receipt, leaseId);
       }
       return receipt;
+    },
+
+    async driveWait(opts = {}): Promise<ComputerReceipt> {
+      rememberDriveToken(opts);
+      const gate = await leaseGate("drive_wait", opts.leaseId);
+      if (gate.use === "refuse") return gate.receipt;
+      const leaseId = gate.leaseId;
+      const timeoutMs = Math.max(250, Math.min(opts.timeoutMs ?? 30_000, 90_000));
+      const pollIntervalMs = Math.max(100, Math.min(opts.pollIntervalMs ?? 500, 2_000));
+      const deadline = now() + timeoutMs;
+      while (true) {
+        const status = await runtimeDriveStatus();
+        if (!status) {
+          return refused("drive_wait", leaseId, "host_agent_unavailable", NO_HOST, { retryable: true });
+        }
+        const lease = status.leases.find((entry) => entry?.leaseId === leaseId);
+        if (!lease) {
+          endRuntimeLease(leaseId, "lease_unknown", "the lease is no longer present on the host.");
+          return refused("drive_wait", leaseId, "lease_unknown", `Lease ${leaseId} is no longer present on the host (it may have timed out waiting for consent or ended).`, {
+            retryable: false,
+            next: "Begin a new lease with scua_drive_begin.",
+          });
+        }
+        const consent = lease.consent;
+        const leaseState = lease.status;
+        if (consent === "active" || leaseState === "driving" || leaseState === "granted") {
+          const clock = leaseClocks.get(leaseId);
+          if (clock) clock.pending = false;
+          const screenId = runtimeScreens.get(leaseId);
+          const next = clock?.screen === "agent" && !screenId && clock.targets.includes("agent-screen")
+            ? "The lease is active. Call scua_layer_open (with apps) to move target apps onto the Agent Screen."
+            : "The lease is active. Pass leaseId with each call.";
+          return withLeaseTime({
+            source: "scout-computer",
+            ok: true,
+            action: "drive_wait",
+            leaseId,
+            at: now(),
+            data: {
+              leaseId,
+              consent: "active",
+              status: leaseState ?? "driving",
+              ...(screenId ? { screenId } : {}),
+              lease,
+              via: "runtime",
+              next,
+            },
+          }, leaseId);
+        }
+        if (consent === "refused" || leaseState === "refused" || leaseState === "stopped" || leaseState === "ended" || leaseState === "released") {
+          const code = consent === "refused" || leaseState === "refused" ? "lease_refused"
+            : leaseState === "stopped" ? "lease_stopped"
+              : "lease_ended";
+          endRuntimeLease(leaseId, code, `the lease is ${leaseState ?? consent}.`);
+          return refused("drive_wait", leaseId, code, `Lease ${leaseId} was ${leaseState ?? consent} by the host.`, {
+            retryable: false,
+            next: "Begin a new lease with scua_drive_begin if you want to try again.",
+          });
+        }
+        if (now() >= deadline) {
+          return {
+            source: "scout-computer",
+            ok: false,
+            action: "drive_wait",
+            leaseId,
+            at: now(),
+            error: `${DRIVE_CONSENT_PENDING_NEXT} (lease_pending)`,
+            data: {
+              code: "lease_pending",
+              consent: "pending",
+              status: leaseState ?? "pending",
+              retryable: true,
+              via: "runtime",
+              next: "Call scua_drive_wait again or ask the operator to click Allow on the Scout Computer consent prompt.",
+            },
+          };
+        }
+        await sleep(Math.min(pollIntervalMs, Math.max(10, deadline - now())));
+      }
     },
 
     async driveRelease(opts): Promise<ComputerReceipt> {
@@ -1318,11 +1495,20 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       if (opts.launch && opts.bundleId) return underLease("focus", "app.launch", "/launch", gate.leaseId, { bundleId: opts.bundleId });
       const target = leasedTarget("focus", gate.leaseId, opts);
       if ("receipt" in target) return target.receipt;
-      // Bringing an app (or one existing window by windowId) forward is an act on the live screen.
-      return underLease("focus", "app.activate", "/activate", gate.leaseId, {
+      const openScreenId = runtimeScreens.get(gate.leaseId);
+      if (openScreenId && await runtimeCan("screen.focus")) {
+        return underLease("focus", "screen.focus", "/screen/focus", gate.leaseId, {
+          screenId: openScreenId,
+          ...target.body,
+          ...(opts.windowId !== undefined ? { windowId: opts.windowId } : {}),
+        });
+      }
+      // Bringing an app (or one existing window by windowId) forward on the live screen (or Agent Screen when screenId is accepted).
+      return withAgentScreenGuidance(await underLease("focus", "app.activate", "/activate", gate.leaseId, {
         ...target.body,
         ...(opts.windowId !== undefined ? { windowId: opts.windowId } : {}),
-      });
+        ...(openScreenId ? { screenId: openScreenId } : {}),
+      }), gate.leaseId);
     },
 
     async inspect(opts): Promise<ComputerReceipt> {
@@ -1333,10 +1519,10 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       if (gate.use === "refuse") return gate.receipt;
       const target = leasedTarget("inspect", gate.leaseId, opts);
       if ("receipt" in target) return target.receipt;
-      return underLease("inspect", "ui.inspect", "/inspect", gate.leaseId, {
+      return withAgentScreenGuidance(await underLease("inspect", "ui.inspect", "/inspect", gate.leaseId, {
         ...target.body,
         ...(opts.windowId !== undefined ? { windowId: opts.windowId } : {}),
-      });
+      }), gate.leaseId);
     },
 
     async act(opts): Promise<ComputerReceipt> {

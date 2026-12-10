@@ -130,6 +130,26 @@ export function registerComputerTools(
   );
 
   server.registerTool(
+    "scua_drive_wait",
+    {
+      title: "Scout Computer · Wait For Lease Consent",
+      description:
+        "Wait (bounded, up to 90s) for the operator to accept or refuse a pending drive lease started with scua_drive_begin. " +
+        "Returns active as soon as the operator approves, lease_pending (retryable) if still waiting when timeoutMs elapses, or a terminal refusal if denied or expired. Never approves or renews a lease.",
+      inputSchema: inputs({
+        leaseId: z.string().min(1).optional(),
+        timeoutMs: z.number().int().min(250).max(90_000).optional(),
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    async (args) => formatReceipt(
+      client.driveWait
+        ? await client.driveWait(args)
+        : { source: "scout-computer", ok: false, action: "drive_wait", error: "driveWait is not implemented by this client.", data: { code: "host_agent_unsupported" }, at: Date.now() },
+    ),
+  );
+
+  server.registerTool(
     "scua_drive_release",
     {
       title: "Scout Computer · Release Drive Lease",
@@ -425,6 +445,7 @@ export function registerComputerTools(
         "Act on an app under a scoped lease: click, type, key, scroll, drag, ax_press, ax_set, or ocr (read the text in the app's window). " +
         "Pass the leaseId from scua_drive_begin, or leave it out to use the last one this session began. The host checks each act against the lease, " +
         "and it answers lease_pending until the operator decides. type, key, ax_press, ax_set and ocr need a target app (bundleId or pid, plus optional windowId from scua_windows to target one exact window), and click, scroll and drag need a point. " +
+        "For click, x and y default to global CG display coordinates (frame.x + relX, frame.y + relY); pass coordinateSpace: \"windowLocal\" with windowId to use window-local coordinates. " +
         "Without a lease the act is refused (scoped_lease_required), an act the lease cannot carry is refused, and once the operator stops or refuses the lease every act is refused until a new drive begin.",
       inputSchema: inputs({
         kind: z.enum(["click", "type", "key", "scroll", "drag", "ax_press", "ax_set", "ocr"]),
@@ -434,6 +455,7 @@ export function registerComputerTools(
         windowId: z.number().int().positive().optional(),
         x: z.number().optional(),
         y: z.number().optional(),
+        coordinateSpace: z.enum(["global", "windowLocal"]).optional(),
         toX: z.number().optional(),
         toY: z.number().optional(),
         deltaX: z.number().optional(),
@@ -461,6 +483,7 @@ export function registerComputerTools(
         windowId: args.windowId,
         x: args.x,
         y: args.y,
+        coordinateSpace: args.coordinateSpace,
         toX: args.toX,
         toY: args.toY,
         deltaX: args.deltaX,

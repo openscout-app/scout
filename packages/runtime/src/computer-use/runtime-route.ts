@@ -65,13 +65,35 @@ export const requestComputerRuntime: ComputerRuntimeRequest = async (method, pat
   }
 };
 
-export type ComputerRuntimeCapabilities = { leased: boolean; methods: ReadonlySet<string> };
+export type ComputerRuntimeAgentBuild = {
+  bundlePath?: string;
+  binaryMtimeMs?: number;
+  pid?: number;
+  version?: string;
+};
+
+export type ComputerRuntimeCapabilities = {
+  leased: boolean;
+  methods: ReadonlySet<string>;
+  agentBuild?: ComputerRuntimeAgentBuild;
+};
 
 export type ComputerRuntimeCapabilitiesResult =
   | { ok: true; capabilities: ComputerRuntimeCapabilities }
   | { ok: false; code: string; detail: string; runtimeReached: boolean; retryable?: boolean; next?: string };
 
 const DEFAULT_NO_HOST_DETAIL = "The Scout runtime did not report a reachable Scout Computer on this host.";
+
+function parseAgentBuild(raw: unknown): ComputerRuntimeAgentBuild | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const build: ComputerRuntimeAgentBuild = {};
+  if (typeof obj.bundlePath === "string" && obj.bundlePath.trim()) build.bundlePath = obj.bundlePath.trim();
+  if (typeof obj.binaryMtimeMs === "number" && Number.isFinite(obj.binaryMtimeMs) && obj.binaryMtimeMs > 0) build.binaryMtimeMs = obj.binaryMtimeMs;
+  if (typeof obj.pid === "number" && Number.isInteger(obj.pid) && obj.pid > 0) build.pid = obj.pid;
+  if (typeof obj.version === "string" && obj.version.trim()) build.version = obj.version.trim();
+  return Object.keys(build).length > 0 ? build : undefined;
+}
 
 export async function readComputerRuntimeCapabilitiesDetailed(
   request: ComputerRuntimeRequest,
@@ -95,11 +117,13 @@ export async function readComputerRuntimeCapabilitiesDetailed(
     const detail = typeof body.detail === "string" && body.detail ? body.detail : DEFAULT_NO_HOST_DETAIL;
     return { ok: false, code, detail, runtimeReached: true, ...(retryable !== undefined ? { retryable } : {}), ...(next ? { next } : {}) };
   }
+  const agentBuild = parseAgentBuild(body.agentBuild);
   return {
     ok: true,
     capabilities: {
       leased: body.leased === true,
       methods: new Set(body.methods.filter((name): name is string => typeof name === "string")),
+      ...(agentBuild ? { agentBuild } : {}),
     },
   };
 }

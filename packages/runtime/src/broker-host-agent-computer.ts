@@ -123,7 +123,7 @@ export const LEASED_COMPUTER_METHODS = Object.freeze([
   "windows.order", "windows.list", "ui.inspect", "capture.ocr", "allowances.show",
   "pointer.click", "pointer.scroll", "pointer.drag", "input.key", "input.text", "ui.press", "ui.setValue",
   "screen.open", "screen.close", "screen.status", "screen.snapshot", "screen.pip", "screen.record.start", "screen.record.stop",
-  "screen.place", "capture.recordStop", "screen.share",
+  "screen.place", "screen.focus", "capture.recordStop", "screen.share",
 ] as const);
 
 /**
@@ -154,6 +154,8 @@ const AGENT_CODE_STATUS: Readonly<Record<string, number>> = Object.freeze({
   screen_exists: 409,
   screen_not_open: 409,
   screen_busy: 409,
+  agent_screen_not_ready: 409,
+  window_occluded: 409,
   not_opener: 403,
   role_not_allowed: 403,
   member_limit: 409,
@@ -399,9 +401,31 @@ function screenMembers(raw: string): Array<{ name: string; role: string }> | und
  * `sharing` is copied only when it is one of the three levels, and `members`
  * only as `screenMembers` reads it.
  */
+function parseRectField(raw: unknown): { x: number; y: number; width: number; height: number } | undefined {
+  if (typeof raw !== "string" || !raw.trim() || raw.length > 512) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const x = typeof parsed.x === "number" ? parsed.x : Number(parsed.x);
+    const y = typeof parsed.y === "number" ? parsed.y : Number(parsed.y);
+    const width = typeof parsed.width === "number" ? parsed.width : Number(parsed.width);
+    const height = typeof parsed.height === "number" ? parsed.height : Number(parsed.height);
+    if ([x, y, width, height].every(Number.isFinite) && width > 0 && height > 0) {
+      return { x, y, width, height };
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 function screenResult(result: Record<string, string>): Record<string, unknown> {
-  const body = plain(result, ["apps", "sharing", "members"]);
+  const body = plain(result, ["apps", "sharing", "members", "frame", "crop"]);
   if ((SCREEN_SHARING as readonly string[]).includes(result.sharing as string)) body.sharing = result.sharing;
+  const frame = parseRectField(result.frame);
+  if (frame) body.frame = frame;
+  const crop = parseRectField(result.crop);
+  if (crop) body.crop = crop;
   if (typeof result.members === "string") {
     const members = screenMembers(result.members);
     if (members) body.members = members; else body.membersUnreadable = "true";
@@ -495,6 +519,13 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
       const params: Record<string, string> = {};
       put(params, "x", point(input, "x"));
       put(params, "y", point(input, "y"));
+      const coordinateSpace = choice(input, "coordinateSpace", ["global", "windowLocal"]);
+      const windowId = number(input, "windowId", { min: 1, max: 4_294_967_295, integer: true });
+      if (coordinateSpace === "windowLocal" && windowId === undefined) {
+        throw new InvalidInput("windowId is required when coordinateSpace is windowLocal.");
+      }
+      put(params, "coordinateSpace", coordinateSpace);
+      put(params, "windowId", windowId);
       // The agent clicks the left button once. Delivery follows the lease's
       // screen (blink on the agent's own, direct on the live one); leave it out.
       put(params, "button", choice(input, "button", ["left"]));
@@ -592,6 +623,7 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
       const params: Record<string, string> = {};
       appTarget(input, params);
       put(params, "windowId", number(input, "windowId", { min: 1, max: 4_294_967_295, integer: true }));
+      screenId(input, params, false);
       return params;
     },
     result: fields,
@@ -660,6 +692,17 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
       const params: Record<string, string> = {};
       screenId(input, params, false);
       screenApps(input, params, true);
+      return params;
+    },
+    result: screenResult,
+  },
+  "POST /screen/focus": {
+    methods: ["screen.focus"], lease: "required", timeoutMs: 15_000,
+    params(input) {
+      const params: Record<string, string> = {};
+      screenId(input, params, false);
+      appTarget(input, params);
+      put(params, "windowId", number(input, "windowId", { min: 1, max: 4_294_967_295, integer: true }));
       return params;
     },
     result: screenResult,
@@ -904,12 +947,38 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     return entry && matches ? { secret: entry.secret } : TOKEN_MISMATCH;
   }
   let methods: ReadonlySet<string> | null = null;
+  let agentBuild: { bundlePath?: string; binaryMtimeMs?: number; pid?: number; version?: string } | undefined;
+  let methodsGeneration = 0;
+  let pendingMethodsProbe: Promise<ReadonlySet<string> | HostAgentComputerAnswer> | null = null;
+
+  function parsePingBuild(result: Record<string, string> | undefined): { bundlePath?: string; binaryMtimeMs?: number; pid?: number; version?: string } | undefined {
+    if (!result) return undefined;
+    const next: { bundlePath?: string; binaryMtimeMs?: number; pid?: number; version?: string } = {};
+    const bundlePath = capped(result.bundlePath ?? result.agentBundlePath, 512);
+    if (bundlePath) next.bundlePath = bundlePath;
+    const rawMtime = result.binaryMtimeMs ?? result.agentBinaryMtimeMs;
+    if (typeof rawMtime === "string" && rawMtime.trim()) {
+      const mtime = Number(rawMtime);
+      if (Number.isFinite(mtime) && mtime > 0) next.binaryMtimeMs = mtime;
+    }
+    const rawPid = result.pid ?? result.agentPid;
+    if (typeof rawPid === "string" && rawPid.trim()) {
+      const pid = Number(rawPid);
+      if (Number.isInteger(pid) && pid > 0) next.pid = pid;
+    }
+    const version = capped(result.version ?? result.agentVersion, 64);
+    if (version) next.version = version;
+    return Object.keys(next).length > 0 ? next : undefined;
+  }
 
   onAgentClose?.(() => {
     // The agent cancels a connection's leases when the connection closes, and
     // a restarted agent may have different methods.
+    methodsGeneration += 1;
     secrets.clear();
     methods = null;
+    agentBuild = undefined;
+    pendingMethodsProbe = null;
   });
 
   /** No held secret may leave in a response, whatever field the agent put it in. */
@@ -1081,10 +1150,14 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
   ): Promise<HostAgentComputerAnswer> {
     const denied = checkAnyComputerAccess(input, caller);
     if (denied) return denied;
+    const pingGen = methodsGeneration;
     const ping = await call!("ping", {}, { timeoutMs: 2_000 });
     if (ping.ok) {
       const have = new Set((ping.result?.methods ?? "").split(",").map((name) => name.trim()).filter(Boolean));
-      methods = have;
+      if (methodsGeneration === pingGen) {
+        methods = have;
+        agentBuild = parsePingBuild(ping.result);
+      }
       return {
         status: 200,
         body: { ok: true, started: false, alreadyRunning: true, reachable: true, state: "ready", method: "already_running" },
@@ -1118,7 +1191,10 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
         },
       };
     }
+    methodsGeneration += 1;
     methods = null;
+    agentBuild = undefined;
+    pendingMethodsProbe = null;
     return {
       status: 200,
       body: {
@@ -1133,29 +1209,44 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     };
   }
 
-  async function agentMethods(options: { autoStart?: boolean; input?: Fields; caller?: HostAgentComputerCaller } = {}): Promise<ReadonlySet<string> | HostAgentComputerAnswer> {
-    if (methods) return methods;
-    let reply = await call!("ping", {}, { timeoutMs: 3_000 });
-    if (!reply.ok && reply.failure === "unreachable" && options.autoStart && launcher) {
-      // Auto-start whenever policy permits Scout Computer access.
-      if (!checkAnyComputerAccess(options.input, options.caller)) {
-        const started = await launcher.ensureStarted({ wait: true, timeoutMs: 5_000 });
-        if (!started.ok) {
-          const retryable = started.code === "host_agent_starting" || started.code === "host_agent_unavailable";
-          const next = started.code === "host_agent_starting"
-            ? "Retry the call in a moment; Scout Computer is warming up."
-            : started.code === "host_agent_not_installed"
-              ? "Install Scout Desktop (`scout desktop install`) or set SCOUT_COMPUTER_APP_PATH."
-              : undefined;
-          return { status: 503, body: { error: started.code, retryable, detail: started.detail, ...(next ? { next } : {}) } };
+  async function agentMethods(options: { autoStart?: boolean; input?: Fields; caller?: HostAgentComputerCaller; forceRefresh?: boolean } = {}): Promise<ReadonlySet<string> | HostAgentComputerAnswer> {
+    if (methods && !options.forceRefresh) return methods;
+    if (pendingMethodsProbe && !options.autoStart && !options.forceRefresh) return pendingMethodsProbe;
+    const probeGen = methodsGeneration;
+    const runProbe = async (): Promise<ReadonlySet<string> | HostAgentComputerAnswer> => {
+      let reply = await call!("ping", {}, { timeoutMs: 3_000 });
+      if (!reply.ok && reply.failure === "unreachable" && options.autoStart && launcher) {
+        // Auto-start whenever policy permits Scout Computer access.
+        if (!checkAnyComputerAccess(options.input, options.caller)) {
+          const started = await launcher.ensureStarted({ wait: true, timeoutMs: 5_000 });
+          if (!started.ok) {
+            const retryable = started.code === "host_agent_starting" || started.code === "host_agent_unavailable";
+            const next = started.code === "host_agent_starting"
+              ? "Retry the call in a moment; Scout Computer is warming up."
+              : started.code === "host_agent_not_installed"
+                ? "Install Scout Desktop (`scout desktop install`) or set SCOUT_COMPUTER_APP_PATH."
+                : undefined;
+            return { status: 503, body: { error: started.code, retryable, detail: started.detail, ...(next ? { next } : {}) } };
+          }
+          reply = await call!("ping", {}, { timeoutMs: 3_000 });
         }
-        reply = await call!("ping", {}, { timeoutMs: 3_000 });
       }
+      if (!reply.ok) return reply.failure ? noAnswer(reply) : { status: 503, body: { error: "host_agent_unavailable", retryable: true, detail: "Scout Computer did not answer ping." } };
+      const have = new Set((reply.result?.methods ?? "").split(",").map((name) => name.trim()).filter(Boolean));
+      if (methodsGeneration === probeGen) {
+        methods = have;
+        agentBuild = parsePingBuild(reply.result);
+      }
+      return have;
+    };
+    const promise = runProbe();
+    if (!options.autoStart) {
+      pendingMethodsProbe = promise;
+      promise.finally(() => {
+        if (pendingMethodsProbe === promise) pendingMethodsProbe = null;
+      });
     }
-    if (!reply.ok) return reply.failure ? noAnswer(reply) : { status: 503, body: { error: "host_agent_unavailable", retryable: true, detail: "Scout Computer did not answer ping." } };
-    const have = new Set((reply.result?.methods ?? "").split(",").map((name) => name.trim()).filter(Boolean));
-    methods = have;
-    return have;
+    return promise;
   }
 
   const unsupported = (method: string): HostAgentComputerAnswer =>
@@ -1179,7 +1270,15 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     }
     const known = new Set<string>(["drive.begin", "drive.status", "drive.touch", "drive.release"]);
     for (const operation of Object.values(ALL_OPERATIONS)) for (const method of operation.methods) known.add(method);
-    return { status: 200, body: { reachable: true, leased: leased(have), methods: [...known].filter((method) => have.has(method)).sort() } };
+    return {
+      status: 200,
+      body: {
+        reachable: true,
+        leased: leased(have),
+        methods: [...known].filter((method) => have.has(method)).sort(),
+        ...(agentBuild ? { agentBuild } : {}),
+      },
+    };
   }
 
   /** The drive routes need the leased form of `drive.*`, which only a leased agent has. */
@@ -1463,7 +1562,7 @@ export async function handleHostAgentComputerRoute(
   const observes = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/windows/order" || url.pathname === "/v1/host-agent/computer/windows/list" || url.pathname === "/v1/host-agent/computer/inspect" || url.pathname === "/v1/host-agent/computer/ocr" || url.pathname === "/v1/host-agent/computer/screenshot");
   const windows = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/activate" || url.pathname === "/v1/host-agent/computer/window/frame" || url.pathname === "/v1/host-agent/computer/window/set-frame");
   const acts = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/click" || url.pathname === "/v1/host-agent/computer/scroll" || url.pathname === "/v1/host-agent/computer/drag" || url.pathname === "/v1/host-agent/computer/key" || url.pathname === "/v1/host-agent/computer/text" || url.pathname === "/v1/host-agent/computer/press" || url.pathname === "/v1/host-agent/computer/set-value" || url.pathname === "/v1/host-agent/computer/launch");
-  const screens = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/screen/open" || url.pathname === "/v1/host-agent/computer/screen/close" || url.pathname === "/v1/host-agent/computer/screen/status" || url.pathname === "/v1/host-agent/computer/screen/snapshot" || url.pathname === "/v1/host-agent/computer/screen/pip" || url.pathname === "/v1/host-agent/computer/screen/record/start" || url.pathname === "/v1/host-agent/computer/screen/record/stop" || url.pathname === "/v1/host-agent/computer/screen/place" || url.pathname === "/v1/host-agent/computer/screen/share" || url.pathname === "/v1/host-agent/computer/record/stop");
+  const screens = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/screen/open" || url.pathname === "/v1/host-agent/computer/screen/close" || url.pathname === "/v1/host-agent/computer/screen/status" || url.pathname === "/v1/host-agent/computer/screen/snapshot" || url.pathname === "/v1/host-agent/computer/screen/pip" || url.pathname === "/v1/host-agent/computer/screen/record/start" || url.pathname === "/v1/host-agent/computer/screen/record/stop" || url.pathname === "/v1/host-agent/computer/screen/place" || url.pathname === "/v1/host-agent/computer/screen/focus" || url.pathname === "/v1/host-agent/computer/screen/share" || url.pathname === "/v1/host-agent/computer/record/stop");
   const arranges = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/wm/arrange" || url.pathname === "/v1/host-agent/computer/wm/stage" || url.pathname === "/v1/host-agent/computer/wm/undo");
   if (!(starts || reads || allowances || drives || observes || windows || acts || screens || arranges)) return false;
 
