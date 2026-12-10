@@ -7,11 +7,16 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
+  inferAgentRunSource,
+  inferExecutionMode,
+  isExecutionMode,
   matchSandboxRequirements,
   SANDBOX_DEFAULTS,
   validateSandboxProfileConfig,
   validateSandboxProfileName,
+  validateWorkloadSlug,
   type ExecutionMode,
+  type InvocationRequest,
   type SandboxCapabilities,
   type SandboxHandle,
   type SandboxLease,
@@ -111,6 +116,84 @@ export function loadHostWorkloadPolicy(options: {
       error: `Invalid JSON in ${configPath}: ${error instanceof Error ? error.message : String(error)}`,
     };
   }
+}
+
+export type NonSandboxWorkloadDispatchDecision =
+  | {
+      allow: true;
+      executionMode: ExecutionMode;
+      workload?: string;
+      warning?: string;
+    }
+  | {
+      allow: false;
+      executionMode: ExecutionMode;
+      workload?: string;
+      error: SandboxPolicyError;
+    };
+
+/**
+ * Evaluate work vs. workload admission for non-sandboxed dispatchers (host,
+ * external sessions, T3) whose endpoint credential provenance is not verified
+ * as an isolated API/WAG workload bridge.
+ */
+export function evaluateNonSandboxWorkloadDispatch(
+  invocation: InvocationRequest,
+  policy?: HostWorkloadPolicy,
+  surfaceLabel = "non-sandboxed endpoint",
+): NonSandboxWorkloadDispatchDecision {
+  const runSource = inferAgentRunSource(invocation);
+  const rawExplicit = invocation.execution?.executionMode
+    ?? (isExecutionMode(invocation.metadata?.executionMode) ? invocation.metadata.executionMode : undefined);
+  const rawWorkload =
+    typeof invocation.execution?.workload === "string" && invocation.execution.workload.trim()
+      ? invocation.execution.workload.trim()
+      : typeof invocation.metadata?.workload === "string" && invocation.metadata.workload.trim()
+        ? invocation.metadata.workload.trim()
+        : undefined;
+  const executionMode = inferExecutionMode({
+    explicit: rawExplicit,
+    workload: rawWorkload,
+    source: runSource,
+  });
+
+  if (rawWorkload !== undefined && !validateWorkloadSlug(rawWorkload)) {
+    return {
+      allow: false,
+      executionMode,
+      workload: rawWorkload,
+      error: new SandboxPolicyError("sandbox_execution_mode_violation", `Invalid workload slug '${rawWorkload}'.`),
+    };
+  }
+  if (rawExplicit === "work" && rawWorkload) {
+    return {
+      allow: false,
+      executionMode: "work",
+      workload: rawWorkload,
+      error: new SandboxPolicyError("sandbox_execution_mode_violation", "executionMode='work' cannot specify a workload slug."),
+    };
+  }
+  if (executionMode === "workload") {
+    if (policy?.requireApiCredentials) {
+      const detail = policy.error ? ` (${policy.error})` : "";
+      return {
+        allow: false,
+        executionMode,
+        ...(rawWorkload ? { workload: rawWorkload } : {}),
+        error: new SandboxPolicyError(
+          "workload_credentials_required",
+          `executionMode='workload' cannot dispatch to ${surfaceLabel} without verified API/WAG workload credentials when workloads.requireApiCredentials is enabled${detail}.`,
+        ),
+      };
+    }
+    return {
+      allow: true,
+      executionMode,
+      ...(rawWorkload ? { workload: rawWorkload } : {}),
+      warning: `Systematic workload${rawWorkload ? ` '${rawWorkload}'` : ""} is dispatching to ${surfaceLabel} without verified isolated API/WAG credentials.`,
+    };
+  }
+  return { allow: true, executionMode };
 }
 
 export type DirtyResourceStatus = "clean" | "dirty" | "unknown";
@@ -474,8 +557,22 @@ export class SandboxManager {
         `Sandbox profile '${effectiveProfile}' is restricted to executionMode='${profileMode}', not '${input.executionMode}'.`,
       );
     }
+    // Host-pinned profile workload slug is authoritative; callers cannot override it.
+    if (config.workload && input.workload && input.workload !== config.workload) {
+      throw new SandboxPolicyError(
+        "sandbox_execution_mode_violation",
+        `Sandbox profile '${effectiveProfile}' is pinned to workload '${config.workload}' and cannot be overridden with '${input.workload}'.`,
+      );
+    }
+    // On an unpinned WAG profile, unverified callers cannot select an arbitrary WAG workload slug.
+    if (profileHasWag && !config.workload && input.workload && !input.verifiedOperator) {
+      throw new SandboxPolicyError(
+        "sandbox_execution_mode_violation",
+        `Unverified caller cannot select arbitrary WAG workload '${input.workload}' on unpinned profile '${effectiveProfile}'; pin 'workload' in host config or invoke as a verified operator.`,
+      );
+    }
     const effectiveExecutionMode: ExecutionMode = input.executionMode ?? profileMode ?? (input.workload ? "workload" : "work");
-    const effectiveWorkload = input.workload ?? config.workload;
+    const effectiveWorkload = config.workload ?? input.workload;
 
     const provider = this.providers.get(config.provider);
     if (!provider) {

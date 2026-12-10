@@ -300,6 +300,36 @@ describe("broker T3 source reconciliation", () => {
     expect(f.deliveries.get(f.receiptId)).toMatchObject({ status: "sent", metadata: { phase: "submitting" } });
     expect(f.transitions.some(flight => flight.state === "failed")).toBe(false);
   });
+
+  test("enforces hostWorkloadPolicy for systematic workloads before starting a T3 turn", async () => {
+    const f = fixture();
+    const workloadInv = {
+      ...f.invocation,
+      execution: { ...f.invocation.execution, executionMode: "workload" as const, workload: "hook:pr-review" },
+      metadata: { ...f.invocation.metadata, source: "hook" },
+    };
+    const strictService = new BrokerT3Service({
+      ...f.options,
+      hostWorkloadPolicy: { requireApiCredentials: true },
+    });
+    await expect(strictService.dispatch(workloadInv, f.endpoint)).rejects.toThrow("t3_workload_credentials_required");
+    expect(f.starts).toHaveLength(0);
+
+    const warnings: string[] = [];
+    const warnService = new BrokerT3Service({
+      ...f.options,
+      hostWorkloadPolicy: { requireApiCredentials: false },
+      warn: (message) => warnings.push(message),
+    });
+    f.onStart(input => { f.thread = f.snapshotFor(input); });
+    await warnService.dispatch(workloadInv, f.endpoint);
+    expect(warnings.some((w) => w.includes("hook:pr-review"))).toBe(true);
+    expect(f.flights.get(workloadInv.id)?.metadata).toMatchObject({
+      executionMode: "workload",
+      workload: "hook:pr-review",
+    });
+    expect(typeof f.flights.get(workloadInv.id)?.metadata?.workloadCredentialWarning).toBe("string");
+  });
 });
 
 function cancelledFixture() {

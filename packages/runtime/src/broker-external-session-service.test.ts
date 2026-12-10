@@ -381,3 +381,33 @@ test("a failed task image write releases its external reservation for a correcte
   expect(written).toBe(1);
   expect([...f.deliveries.values()][0]?.status).toBe("completed");
 });
+
+test("external session dispatch enforces hostWorkloadPolicy for systematic workloads", async () => {
+  const f = fixture();
+  const { invocation, endpoint } = await f.setup();
+  const workloadInv = {
+    ...invocation,
+    execution: { ...invocation.execution, executionMode: "workload" as const, workload: "hook:pr-review" },
+    metadata: { ...invocation.metadata, source: "hook" },
+  };
+  const strictService = new BrokerExternalSessionService({
+    ...f.options,
+    hostWorkloadPolicy: { requireApiCredentials: true },
+  });
+  await expect(strictService.dispatch(workloadInv, endpoint)).rejects.toThrow(/workloads\.requireApiCredentials/);
+  expect(f.deliveries.size).toBe(0);
+
+  const warnings: string[] = [];
+  const warnService = new BrokerExternalSessionService({
+    ...f.options,
+    hostWorkloadPolicy: { requireApiCredentials: false },
+    warn: (message) => warnings.push(message),
+  });
+  await warnService.dispatch(workloadInv, endpoint);
+  expect(warnings.some((w) => w.includes("hook:pr-review"))).toBe(true);
+  expect(f.flights.get(workloadInv.id)?.metadata).toMatchObject({
+    executionMode: "workload",
+    workload: "hook:pr-review",
+  });
+  expect(typeof f.flights.get(workloadInv.id)?.metadata?.workloadCredentialWarning).toBe("string");
+});

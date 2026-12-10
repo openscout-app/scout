@@ -2721,9 +2721,13 @@ const replyCompletionRecovery = new BrokerReplyCompletionRecovery({
   warn: (id, error) => console.warn(`[openscout-runtime] accepted reply recovery held ${id}:`, error),
 });
 
+const hostWorkloadPolicy = loadHostWorkloadPolicy();
+
 const externalSessionService = new BrokerExternalSessionService({
   nodeId,
   replyTask: input => taskService.reply(input),
+  hostWorkloadPolicy,
+  warn: (message) => console.warn(message),
   connections: () => externalSessionConnections(process.env),
   transport: (connection) => devinSessionTransport(connection),
   endpoints: () => Object.values(runtime.snapshot().endpoints),
@@ -2766,6 +2770,8 @@ const t3Service = new BrokerT3Service({
   recordFlight: recordFlightDurably,
   postMessage: postConversationMessage,
   deliver: request => deliveryAcceptanceService.accept(request),
+  hostWorkloadPolicy,
+  warn: (message) => console.warn(message),
 });
 
 async function interruptFlightSession(invocation: InvocationRequest, flight: FlightRecord): Promise<boolean> {
@@ -2932,7 +2938,6 @@ const daemonOciEgressSidecar = daemonSidecarSettings
       localWagIssuerUrl: brokerControlUrl,
     })
   : undefined;
-const hostWorkloadPolicy = loadHostWorkloadPolicy();
 const sandboxManager = new SandboxManager({
   ownerNodeId: nodeId,
   store: sandboxLeaseStore,

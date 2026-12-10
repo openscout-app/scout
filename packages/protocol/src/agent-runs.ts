@@ -551,6 +551,8 @@ export function inferAgentRunSource(invocation: InvocationRequest): AgentRunSour
   }
 
   switch (rawSource) {
+    case "role-pass":
+      return "schedule";
     case "collaboration-record":
       return "ask";
     case "broker-deliver":

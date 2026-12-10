@@ -562,7 +562,7 @@ export class BrokerDeliveryAcceptanceService {
         if (payload.intent !== "consult" || !payload.requestId?.trim() || requesterNodeId !== this.options.nodeId
           || payload.channel || payload.sessionDelivery || payload.execution?.session === "fork"
           || payload.execution?.harness || payload.execution?.model || payload.execution?.reasoningEffort
-          || payload.execution?.placement || payload.projectAgent
+          || payload.execution?.placement || payload.execution?.executionMode || payload.execution?.workload || payload.execution?.sandbox || payload.projectAgent
           || payload.execution?.forkFromSessionId || payload.execution?.forkFromStateId
           || (payload.completion && payload.completion.mode !== "explicit") || (target && target.kind !== "agent_id" && target.kind !== "session_id")
           || (target?.kind === "session_id" && target.forkIfLive)
@@ -1725,6 +1725,7 @@ export function validateTaskDelivery(payload: ScoutDeliverRequest, operatorActor
     channel: target?.kind === "channel" ? target.channel : payload.channel,
     capability: target?.kind === "project_path" || target?.kind === "runtime_profile",
     execution: Boolean(payload.execution?.harness || payload.execution?.model || payload.execution?.reasoningEffort || payload.execution?.placement
+      || payload.execution?.executionMode || payload.execution?.workload || payload.execution?.sandbox
       || payload.projectAgent || payload.execution?.targetSessionId || payload.execution?.session),
     relation: Boolean(payload.relation),
     decisionImages: payload.decisionImages?.length ?? 0,

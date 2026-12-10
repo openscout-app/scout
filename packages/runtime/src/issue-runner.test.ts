@@ -291,4 +291,21 @@ describe("planIssueRunnerDispatches", () => {
       workspacePath: plan.dispatches[0]?.workspace.path,
     }));
   });
+
+  test("deriveIssueRunnerWorkloadSlug produces valid, collision-resistant slugs for spaces and long IDs", async () => {
+    const { deriveIssueRunnerWorkloadSlug } = await import("./issue-runner.js");
+    const { validateWorkloadSlug } = await import("@openscout/protocol");
+
+    const simple = deriveIssueRunnerWorkloadSlug("profile.scout");
+    const spaces = deriveIssueRunnerWorkloadSlug("Release QA");
+    const underscore = deriveIssueRunnerWorkloadSlug("Release_QA");
+    const traversal = deriveIssueRunnerWorkloadSlug("../weird..id");
+    const veryLong = deriveIssueRunnerWorkloadSlug("a".repeat(150));
+
+    expect(simple).toBe("issue-runner:profile.scout");
+    for (const slug of [simple, spaces, underscore, traversal, veryLong]) {
+      expect(validateWorkloadSlug(slug)).toBe(true);
+    }
+    expect(spaces).not.toBe(underscore);
+  });
 });

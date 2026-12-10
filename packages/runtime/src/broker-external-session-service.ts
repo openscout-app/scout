@@ -6,6 +6,7 @@ import { endpointMatchesTargetSession } from "./broker-endpoint-selection.js";
 import { runtimeSessionHandleForEndpoint } from "./runtime-session-handle.js";
 import { invocationTargetSessionId } from "./broker-local-invocation-helpers.js";
 import { isExternalSessionEndpoint, type ExternalSessionConnection, type ExternalSessionTransport, ExternalSessionTransportError } from "./external-session-transport.js";
+import { evaluateNonSandboxWorkloadDispatch, type HostWorkloadPolicy } from "./sandbox/manager.js";
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 export interface ExternalSessionServiceOptions {
@@ -27,6 +28,8 @@ export interface ExternalSessionServiceOptions {
   recordFlight: (flight: FlightRecord) => Promise<void>;
   postMessage: (message: MessageRecord) => Promise<unknown>;
   replyTask?: (input: ScoutTaskReply) => Promise<unknown>;
+  hostWorkloadPolicy?: HostWorkloadPolicy;
+  warn?: (message: string) => void;
   now?: () => number;
 }
 
@@ -128,6 +131,17 @@ export class BrokerExternalSessionService {
     await this.serial(`invoke:${invocation.id}`, async () => {
       const currentFlight = this.deps.flight(invocation.id);
       if (!currentFlight || ["completed", "failed", "cancelled"].includes(currentFlight.state)) return;
+      const workloadDecision = evaluateNonSandboxWorkloadDispatch(
+        invocation,
+        this.deps.hostWorkloadPolicy,
+        `external session endpoint (${endpoint.transport})`,
+      );
+      if (!workloadDecision.allow) {
+        throw workloadDecision.error;
+      }
+      if (workloadDecision.warning) {
+        this.deps.warn?.(`[workload] ${workloadDecision.warning}`);
+      }
       if (invocation.execution?.harness && invocation.execution.harness !== endpoint.harness) throw new Error("external_session_harness_mismatch");
       const id = `external-invocation-${digest(invocation.id).slice(0, 24)}`;
       const existing = this.deps.delivery(id);
@@ -158,7 +172,15 @@ export class BrokerExternalSessionService {
             : delivery.status === "acknowledged" ? "Provider accepted the message; waiting for the attached session's reply."
             : "External delivery is unconfirmed; do not resend automatically.",
           ...(delivery.status === "failed" ? { error: String(delivery.metadata?.error), completedAt: this.now() } : {}),
-          metadata: { ...flight.metadata, externalSession: true, externalDeliveryId: id, externalSessionId: runtimeSessionHandleForEndpoint(endpoint) } });
+          metadata: {
+            ...flight.metadata,
+            executionMode: workloadDecision.executionMode,
+            ...(workloadDecision.workload ? { workload: workloadDecision.workload } : {}),
+            ...(workloadDecision.warning ? { workloadCredentialWarning: workloadDecision.warning } : {}),
+            externalSession: true,
+            externalDeliveryId: id,
+            externalSessionId: runtimeSessionHandleForEndpoint(endpoint),
+          }, });
       }
     });
   }

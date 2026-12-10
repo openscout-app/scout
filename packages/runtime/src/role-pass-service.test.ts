@@ -184,4 +184,66 @@ describe("role pass service", () => {
     expect(await restarted.ensure(first.pm.id)).toMatchObject({ flightId: "flight-1", started: false });
     restarted.stop();
   });
+
+  test("scheduled role-pass deliveries classify as systematic workloads even with messageId set", async () => {
+    const { rolePassDeliverRequest } = await import("./role-pass-runner.js");
+    const {
+      inferAgentRunSource,
+      projectAgentRunFromInvocationFlight,
+      validateWorkloadSlug,
+    } = await import("@openscout/protocol");
+    const h = setup();
+    const deliverReq = rolePassDeliverRequest({
+      assignment: h.pm,
+      bundle: {
+        version: 1,
+        stamp: {},
+        lastSlot: null,
+        open: [],
+        changed: [],
+        truncated: { open: 0, changed: 0 },
+      },
+      nodeId: "node-1",
+      now: 12_345,
+      reason: "scheduled",
+    });
+
+    expect(deliverReq.execution?.executionMode).toBe("workload");
+    expect(validateWorkloadSlug(deliverReq.execution?.workload)).toBe(true);
+
+    const projected = projectAgentRunFromInvocationFlight({
+      invocation: {
+        origin: { source: "unknown" },
+        id: "inv-role-pass",
+        requesterId: deliverReq.requesterId ?? "system",
+        requesterNodeId: "node-1",
+        targetAgentId: h.pm.agentId,
+        action: "consult",
+        task: deliverReq.body,
+        messageId: "msg-role-pass-1",
+        execution: deliverReq.execution,
+        ensureAwake: true,
+        stream: false,
+        createdAt: 12_345,
+        metadata: deliverReq.invocationMetadata,
+      },
+    });
+    expect(inferAgentRunSource({
+      origin: { source: "unknown" },
+      id: "inv-role-pass",
+      requesterId: "system",
+      requesterNodeId: "node-1",
+      targetAgentId: h.pm.agentId,
+      action: "consult",
+      task: deliverReq.body,
+      messageId: "msg-role-pass-1",
+      ensureAwake: true,
+      stream: false,
+      createdAt: 12_345,
+      metadata: deliverReq.invocationMetadata,
+    })).toBe("schedule");
+    expect(projected.source).toBe("schedule");
+    expect(projected.executionMode).toBe("workload");
+    expect(projected.workload).toBe(deliverReq.execution?.workload);
+  });
 });

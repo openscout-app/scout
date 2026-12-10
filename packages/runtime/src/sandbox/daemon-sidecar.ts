@@ -19,6 +19,7 @@ import {
   defaultOpenScoutConfigPath,
   loadHostedWagConfig,
   resolveOrCreateAgentWorkloadId,
+  resolveOrCreateWorkloadSubjectId,
   type HostedWagConfig,
 } from "../workload-grant-client.js";
 import { SandboxEgressSidecar, type SandboxEgressSidecarOptions } from "./egress-sidecar.js";
@@ -231,27 +232,37 @@ export function createDaemonOciEgressSidecar(
       const hasWagRoute = (spec.config.proxiedRoutes ?? []).some((route) => route.auth.mode === "wag");
       let mintWorkloadGrant: SandboxEgressSidecarOptions["mintWorkloadGrant"];
       if (hasWagRoute) {
-        if (spec.executionMode === "work") {
+        if (spec.executionMode !== "workload") {
           throw new Error(
-            `Refusing WAG proxied sandbox route for lease ${spec.leaseId}: executionMode='work' cannot use WAG (reserved for systematic workloads).`,
+            `Refusing WAG proxied sandbox route for lease ${spec.leaseId}: executionMode must be 'workload' (got '${spec.executionMode ?? "undefined"}').`,
           );
         }
         if (hostedWag.error) {
           throw new Error(`Invalid host WAG configuration: ${hostedWag.error}`);
         }
-        const workloadSubjectKey = (
-          spec.workload
-          ?? spec.config.workload
-          ?? options.resolveAgentId?.(spec)
-          ?? spec.agentId
-          ?? ""
-        ).trim();
-        if (!workloadSubjectKey) {
+        const pinnedWorkload = spec.config.workload?.trim() || undefined;
+        const requestedWorkload = spec.workload?.trim() || undefined;
+        if (pinnedWorkload && requestedWorkload && pinnedWorkload !== requestedWorkload) {
           throw new Error(
-            `Refusing WAG proxied sandbox route for lease ${spec.leaseId}: workload slug or trusted agentId is required to derive a wl_... subject.`,
+            `Refusing WAG proxied sandbox route for lease ${spec.leaseId}: spec workload '${requestedWorkload}' conflicts with profile workload '${pinnedWorkload}'.`,
           );
         }
-        const { workloadId } = resolveOrCreateAgentWorkloadId(workloadSubjectKey, options.identityLocation);
+        const effectiveWorkload = pinnedWorkload ?? requestedWorkload;
+        let workloadId: string;
+        let subjectNickname: string;
+        if (effectiveWorkload) {
+          workloadId = resolveOrCreateWorkloadSubjectId(effectiveWorkload, options.identityLocation).workloadId;
+          subjectNickname = effectiveWorkload;
+        } else {
+          const trustedAgentId = (options.resolveAgentId?.(spec) ?? spec.agentId ?? "").trim();
+          if (!trustedAgentId) {
+            throw new Error(
+              `Refusing WAG proxied sandbox route for lease ${spec.leaseId}: workload slug or trusted agentId is required to derive a wl_... subject.`,
+            );
+          }
+          workloadId = resolveOrCreateAgentWorkloadId(trustedAgentId, options.identityLocation).workloadId;
+          subjectNickname = trustedAgentId;
+        }
         mintWorkloadGrant = createWorkloadGrantMinter({
           subject: workloadId,
           mode: "auto",
@@ -259,7 +270,7 @@ export function createDaemonOciEgressSidecar(
           hostedIssuerUrl: hostedWag.hostedIssuer,
           hostedDelegationToken: hostedWag.delegationToken,
           identityLocation: options.identityLocation,
-          nickname: workloadSubjectKey,
+          nickname: subjectNickname,
           fetchImpl: options.fetchImpl,
         });
       }

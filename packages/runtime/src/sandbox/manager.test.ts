@@ -1815,6 +1815,15 @@ describe("SandboxManager", () => {
       executionMode: "work",
     };
 
+    const wagUnpinnedProfile: SandboxProfileConfig = {
+      provider: "oci",
+      image: "ghcr.io/openscout/sandbox@sha256:abc",
+      network: "egress_allowlist",
+      egress: ["mcp.openscout.app"],
+      credentialMode: "proxied",
+      proxiedRoutes: wagProfile.proxiedRoutes,
+    };
+
     const oci = new OciSandboxProvider({
       runCommand: async (_bin, args) => {
         if (args.includes("version")) return { stdout: "27.4.0|orbstack\n", stderr: "", exitCode: 0 };
@@ -1828,7 +1837,11 @@ describe("SandboxManager", () => {
     const manager = new SandboxManager({
       ownerNodeId: "node-1",
       providers: [oci],
-      profiles: { "wag-review": wagProfile, "work-only": workOnlyProfile },
+      profiles: {
+        "wag-review": wagProfile,
+        "wag-unpinned": wagUnpinnedProfile,
+        "work-only": workOnlyProfile,
+      },
     });
 
     // executionMode='work' MUST be refused on a WAG sandbox profile
@@ -1838,6 +1851,38 @@ describe("SandboxManager", () => {
         executionMode: "work",
       }),
     ).rejects.toThrow(/executionMode='work'/);
+
+    // Caller CANNOT override a profile's pinned workload slug (even as verifiedOperator)
+    await expect(
+      manager.resolveAndValidate({
+        askSandbox: { profile: "wag-review" },
+        executionMode: "workload",
+        workload: "hook:other-workload",
+        verifiedOperator: true,
+      }),
+    ).rejects.toThrow(/pinned to workload 'hook:pr-review'/);
+
+    // Unverified caller CANNOT pick an arbitrary WAG workload slug on an unpinned WAG profile
+    await expect(
+      manager.resolveAndValidate({
+        askSandbox: { profile: "wag-unpinned" },
+        executionMode: "workload",
+        workload: "hook:impersonated",
+        verifiedOperator: false,
+      }),
+    ).rejects.toThrow(/Unverified caller cannot select arbitrary WAG workload/);
+
+    // Verified operator CAN select a workload slug on an unpinned WAG profile
+    const opDecision = await manager.resolveAndValidate({
+      askSandbox: { profile: "wag-unpinned" },
+      executionMode: "workload",
+      workload: "hook:operator-run",
+      verifiedOperator: true,
+    });
+    expect(opDecision.mode).toBe("sandboxed");
+    if (opDecision.mode === "sandboxed") {
+      expect(opDecision.workload).toBe("hook:operator-run");
+    }
 
     // executionMode='workload' succeeds and inherits the profile's default workload slug
     const okDecision = await manager.resolveAndValidate({

@@ -43,6 +43,7 @@ import {
   isValidWorkloadId,
   isValidWorkloadIssuerUrl,
   parseScopeList,
+  validateWorkloadSlug,
 } from "@openscout/protocol";
 
 import { resolveNodeIdentityHome } from "./node-identity.js";
@@ -56,6 +57,7 @@ import {
 
 export const WORKLOAD_DELEGATION_TOKEN_PREFIX = "oswid_";
 export const WORKLOAD_IDS_FILE = "workload-ids.json";
+export const WORKLOAD_SUBJECT_KEY_PREFIX = "workload:";
 
 const HOSTED_WAG_ISSUER_PATTERN = /^https:\/\/id\.openscout\.app\/m\/m_[a-f0-9]{24}$/;
 const IPV4_LITERAL_PATTERN = /^\d{1,3}(?:\.\d{1,3}){3}$/;
@@ -726,5 +728,40 @@ export function resolveOrCreateAgentWorkloadId(
     });
     writeWorkloadIdsUnlocked(filePath, existing);
     return { agentId: trimmed, workloadId, created: true };
+  });
+}
+
+/**
+ * Return the immutable opaque `wl_...` workload ID for a logical workload slug,
+ * stored under the dedicated `workload:<slug>` namespace so logical workloads
+ * never collide with or impersonate legacy bare `agentId` entries.
+ */
+export function resolveOrCreateWorkloadSubjectId(
+  workloadSlug: string,
+  options: WorkloadSigningKeyStoreOptions = {},
+): { workload: string; storageKey: string; workloadId: string; created: boolean } {
+  const trimmed = workloadSlug.trim();
+  if (!validateWorkloadSlug(trimmed)) {
+    throw new WorkloadGrantError("malformed_workload_grant", `Invalid workload slug '${workloadSlug}' for workload ID.`);
+  }
+  const storageKey = `${WORKLOAD_SUBJECT_KEY_PREFIX}${trimmed}`;
+  const filePath = resolveWorkloadIdsPath(options);
+  if (!options.directory && !options.supportDirectory) {
+    assertTestIsolatedUserData("create workload IDs store", "OPENSCOUT_SUPPORT_DIRECTORY");
+  }
+  return withWorkloadIdsLock(filePath, () => {
+    const existing = readWorkloadIdsUnlocked(filePath);
+    if (Object.prototype.hasOwnProperty.call(existing, storageKey) && typeof existing[storageKey] === "string") {
+      return { workload: trimmed, storageKey, workloadId: existing[storageKey]!, created: false };
+    }
+    const workloadId = generateWorkloadId();
+    Object.defineProperty(existing, storageKey, {
+      value: workloadId,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    writeWorkloadIdsUnlocked(filePath, existing);
+    return { workload: trimmed, storageKey, workloadId, created: true };
   });
 }

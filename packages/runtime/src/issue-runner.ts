@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { isAbsolute, relative, resolve } from "node:path";
 import {
   isWorkItemTerminalState,
+  validateWorkloadSlug,
   type CollaborationPriority,
   type ExecutionMode,
   type FlightState,
@@ -376,6 +377,27 @@ const MAX_WORKSPACE_KEY_PREFIX_LENGTH = 72;
 
 function shortHash(value: string, length = 10): string {
   return createHash("sha256").update(value).digest("hex").slice(0, length);
+}
+
+/**
+ * Derive a valid, collision-resistant workload slug for an issue-runner profile.
+ * Keeps readable `issue-runner:<id>` when already valid under `validateWorkloadSlug`,
+ * and otherwise sanitizes + hashes the raw profile ID so arbitrary IDs (spaces,
+ * non-ASCII, traversal dots, or >115 chars) remain dispatchable without collisions.
+ */
+export function deriveIssueRunnerWorkloadSlug(profileId: string): string {
+  const trimmed = profileId.trim();
+  const direct = `issue-runner:${trimmed}`;
+  if (validateWorkloadSlug(direct)) {
+    return direct;
+  }
+  const sanitized = trimmed
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/\.{2,}/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64) || "profile";
+  return `issue-runner:${sanitized}-${shortHash(trimmed, 12)}`;
 }
 
 export function deriveIssueRunnerStableId(prefix: string, value: string, length = 16): ScoutId {
@@ -824,6 +846,8 @@ export function buildIssueDispatchPlan(input: {
     },
   };
 
+  const workloadSlug = deriveIssueRunnerWorkloadSlug(profile.id);
+
   return {
     id: `issue-dispatch-${shortHash(`${eligibility.bindingKey}:${claimGeneration}`, 16)}`,
     profileId: profile.id,
@@ -857,12 +881,12 @@ export function buildIssueDispatchPlan(input: {
           ? { permissionProfile: profile.permissions.permissionProfile }
           : {}),
         executionMode: "workload",
-        workload: `issue-runner:${profile.id}`,
+        workload: workloadSlug,
       },
       metadata: {
         source: "external_issue",
         executionMode: "workload",
-        workload: `issue-runner:${profile.id}`,
+        workload: workloadSlug,
         profileId: profile.id,
         bindingKey: eligibility.bindingKey,
         claimId,

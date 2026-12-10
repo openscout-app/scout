@@ -414,14 +414,14 @@ const submitAsk: ScoutAskHandler = async (command) => {
   const currentDirectory = command.currentDirectory ?? process.cwd();
   if (command.task) validateTaskAsk(command.task, { to: command.to, channel: command.channel,
     capability: !command.task?.continue && Boolean(command.projectPath || command.runtimeProfile || command.existingHandle),
-    execution: Boolean(command.harness || command.model || command.reasoningEffort || command.placement || command.sandbox || command.host || command.projectPath || command.runtimeProfile),
+    execution: Boolean(command.harness || command.model || command.reasoningEffort || command.placement || command.executionMode || command.workload || command.sandbox || command.host || command.projectPath || command.runtimeProfile),
     relation: Boolean(command.relation), decisionImages: command.decisionImages?.length ?? 0 });
   if (command.completion || command.relation) {
     const target = command.to?.trim();
     const exactTarget = target && /^(id|session):[^\s]+$/.test(target);
     if (!exactTarget || command.projectPath || command.runtimeProfile || command.existingHandle
       || command.host || command.aliasScope || command.harness || command.model || command.reasoningEffort
-      || command.placement || command.sandbox || command.workspace === "new_worktree" || command.session === "new") {
+      || command.placement || command.executionMode || command.workload || command.sandbox || command.workspace === "new_worktree" || command.session === "new") {
       return { ok: false, state: "failed", ids: {}, error: { code: "invalid_request",
         message: "Explicit completion requires an exact local id:<agent> or session:<id> target without launch options." } };
     }

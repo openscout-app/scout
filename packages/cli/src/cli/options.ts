@@ -1322,6 +1322,9 @@ export function parseAskCommandOptions(
     throw new ScoutCliError("--execution-mode work cannot be combined with --workload");
   }
   const effectiveExecutionMode = executionMode ?? (workload ? "workload" : undefined);
+  if ((task.ref || task.fyi) && (effectiveExecutionMode || workload || sandbox)) {
+    throw new ScoutCliError("--ref/--fyi cannot be combined with --execution-mode, --workload, or --sandbox");
+  }
 
   return {
     currentDirectory: parsed.currentDirectory,

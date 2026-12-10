@@ -193,6 +193,10 @@ describe("parseAskCommandOptions", () => {
       .toThrow("invalid workload slug");
     expect(() => parseAskCommandOptions(["--to", "reviewer", "--execution-mode", "assisted", "bad"], "/tmp/workspace"))
       .toThrow("invalid execution mode");
+    expect(() => parseAskCommandOptions(["--ref=7f3a9c21", "--workload", "hook:review", "next"], "/tmp/workspace"))
+      .toThrow("--ref/--fyi cannot be combined with --execution-mode, --workload, or --sandbox");
+    expect(() => parseAskCommandOptions(["--channel", "shared", "--fyi", "--execution-mode", "workload", "note"], "/tmp/workspace"))
+      .toThrow("--ref/--fyi cannot be combined with --execution-mode, --workload, or --sandbox");
 
     expect(parseAskCommandOptions([
       "--to", "id:reviewer", "--completion", "explicit", "--join-to", "flight-parent",
