@@ -1,6 +1,6 @@
 import { assertLocalPlacement } from "./permission-policy.js";
 import { sandboxRequestSchema } from "./broker-command-boundary-schemas.js";
-import { SandboxManager, SandboxPolicyError } from "./sandbox/manager.js";
+import { SandboxManager, SandboxPolicyError, type HostWorkloadPolicy } from "./sandbox/manager.js";
 import { admitAgentWorkspaceDispatch } from "./agent-workspace.js";
 import { hasLiveAcpWorker } from "./acp-agent-invocation.js";
 import { warmWorkerContinuation, HostLaunchDeferred, type HostLaunchAdmission } from "./host-launch-admission.js";
@@ -13,11 +13,16 @@ import { isCodexAppServerControlError } from "@openscout/agent-sessions/local";
 import { readRuntimeMessage } from "./broker-message-records.js";
 import {
   buildScoutReturnAddress,
+  inferAgentRunSource,
+  inferExecutionMode,
+  isExecutionMode,
   runtimeDimensionResolution,
+  validateWorkloadSlug,
   type ActorIdentity,
   type AgentDefinition,
   type AgentEndpoint,
   type ConversationDefinition,
+  type ExecutionMode,
   type FlightRecord,
   type InvocationRequest,
   type MessageRecord,
@@ -198,6 +203,8 @@ export type SandboxedInvocationDecision = {
   config: SandboxProfileConfig;
   provider: SandboxProvider;
   capabilities: SandboxCapabilities;
+  executionMode?: ExecutionMode;
+  workload?: string;
 };
 
 export type SandboxedInvocationResult = {
@@ -263,6 +270,7 @@ export type BrokerLocalInvocationServiceOptions = {
     hooks?: LocalAgentInvocationHooks,
   ) => Promise<LocalAgentInvocationResult>;
   sandboxManager?: SandboxManager;
+  hostWorkloadPolicy?: HostWorkloadPolicy;
   /**
    * Durably attach a captured SandboxReceipt to a specific flight by ID
    * inside the serialized flight writer without altering which flight is
@@ -427,6 +435,41 @@ export class BrokerLocalInvocationService {
       aborted = !admitted;
       return admitted;
     };
+    const runSource = inferAgentRunSource(invocation);
+    const rawExplicitExecutionMode = invocation.execution?.executionMode
+      ?? (isExecutionMode(invocation.metadata?.executionMode) ? invocation.metadata.executionMode : undefined);
+    const rawWorkload =
+      typeof invocation.execution?.workload === "string" && invocation.execution.workload.trim()
+        ? invocation.execution.workload.trim()
+        : typeof invocation.metadata?.workload === "string" && invocation.metadata.workload.trim()
+          ? invocation.metadata.workload.trim()
+          : undefined;
+    const effectiveExecutionMode = inferExecutionMode({
+      explicit: rawExplicitExecutionMode,
+      workload: rawWorkload,
+      source: runSource,
+    });
+    const effectiveWorkload = rawWorkload;
+
+    if (rawWorkload !== undefined && !validateWorkloadSlug(rawWorkload)) {
+      await this.handlePreparationError(
+        invocation,
+        target,
+        new SandboxPolicyError("sandbox_execution_mode_violation", `Invalid workload slug '${rawWorkload}'.`),
+        initialFlightId,
+      );
+      return;
+    }
+    if (rawExplicitExecutionMode === "work" && effectiveWorkload) {
+      await this.handlePreparationError(
+        invocation,
+        target,
+        new SandboxPolicyError("sandbox_execution_mode_violation", "executionMode='work' cannot specify a workload slug."),
+        initialFlightId,
+      );
+      return;
+    }
+
     const rawAskSandbox = invocation.execution?.sandbox;
     const rawAgentSandbox = extractAgentSandboxPolicy(actor?.metadata);
     const sandboxRequested =
@@ -479,6 +522,8 @@ export class BrokerLocalInvocationService {
             askSandbox,
             agentSandbox,
             verifiedOperator,
+            executionMode: effectiveExecutionMode,
+            workload: effectiveWorkload,
           });
           if (decision.mode === "sandboxed") {
             if (
@@ -489,6 +534,16 @@ export class BrokerLocalInvocationService {
               throw new SandboxPolicyError(
                 "sandbox_requirement_unmet",
                 `Sandbox profile '${decision.profile}' does not enforce an isolated non-host boundary.`,
+              );
+            }
+            if (
+              decision.executionMode === "workload"
+              && this.options.hostWorkloadPolicy?.requireApiCredentials
+              && decision.capabilities.credentials.value.includes("host_ambient")
+            ) {
+              throw new SandboxPolicyError(
+                "workload_credentials_required",
+                `Sandbox profile '${decision.profile}' exposes host_ambient credentials, which is refused for executionMode='workload' when workloads.requireApiCredentials is enabled.`,
               );
             }
             const requiresExternalSandbox =
@@ -579,6 +634,15 @@ export class BrokerLocalInvocationService {
           "placement='sandboxed' requires a validated sandbox profile; local host fallback refused.",
         );
       }
+      if (effectiveExecutionMode === "workload" && this.options.hostWorkloadPolicy?.requireApiCredentials) {
+        const detail = this.options.hostWorkloadPolicy.error
+          ? ` (${this.options.hostWorkloadPolicy.error})`
+          : "";
+        throw new SandboxPolicyError(
+          "workload_credentials_required",
+          `executionMode='workload' cannot run on host_ambient personal credentials when workloads.requireApiCredentials is enabled${detail}. Configure a proxied API/WAG sandbox profile.`,
+        );
+      }
       assertLocalPlacement(invocation.execution?.permissionProfile, actor?.metadata?.permissionProfile, previousEndpoint?.metadata?.permissionProfile);
       endpoint = await this.options.endpointResolver.resolveLocalEndpointForInvocation(invocation, admit);
     } catch (error) {
@@ -660,6 +724,8 @@ export class BrokerLocalInvocationService {
         completedAt: undefined,
         metadata: {
           ...clearedTransientStatusMetadata(),
+          ...(decision.executionMode ? { executionMode: decision.executionMode } : {}),
+          ...(decision.workload ? { workload: decision.workload } : {}),
           dispatchAck: {
             strategy: "sandbox_lease",
             nodeId: this.options.nodeId,
@@ -667,6 +733,8 @@ export class BrokerLocalInvocationService {
             placement: "sandboxed",
             sandboxProvider: decision.provider.id,
             sandboxProfile: decision.profile,
+            ...(decision.executionMode ? { executionMode: decision.executionMode } : {}),
+            ...(decision.workload ? { workload: decision.workload } : {}),
             acknowledgedAt: this.now(),
           },
         },
@@ -985,6 +1053,27 @@ export class BrokerLocalInvocationService {
       return;
     }
 
+    const hostRunSource = inferAgentRunSource(invocation);
+    const hostWorkload =
+      typeof invocation.execution?.workload === "string" && invocation.execution.workload.trim()
+        ? invocation.execution.workload.trim()
+        : typeof invocation.metadata?.workload === "string" && invocation.metadata.workload.trim()
+          ? invocation.metadata.workload.trim()
+          : undefined;
+    const hostExecutionMode = inferExecutionMode({
+      explicit: invocation.execution?.executionMode
+        ?? (isExecutionMode(invocation.metadata?.executionMode) ? invocation.metadata.executionMode : undefined),
+      workload: hostWorkload,
+      source: hostRunSource,
+    });
+    const hostWorkloadCredentialWarning =
+      hostExecutionMode === "workload"
+        ? `Systematic workload${hostWorkload ? ` '${hostWorkload}'` : ""} is running on host_ambient personal credentials without an isolated API/WAG sandbox profile.`
+        : undefined;
+    if (hostWorkloadCredentialWarning) {
+      this.options.warn?.(`[workload] ${hostWorkloadCredentialWarning}`);
+    }
+
     let codexDispatch: { sessionId: string; refinesSessionId?: string; nativeTurnId?: string } | undefined;
     const dispatchAck = {
       strategy: dispatchAckStrategyForEndpoint({
@@ -998,6 +1087,8 @@ export class BrokerLocalInvocationService {
       harness: runningEndpoint.harness,
       sessionId: localEndpointTraceSessionId(runningEndpoint),
       nodeId: runningEndpoint.nodeId,
+      executionMode: hostExecutionMode,
+      ...(hostWorkload ? { workload: hostWorkload } : {}),
       placement: runningEndpoint.metadata?.placement === "attached"
         ? "attached"
         : runningEndpoint.metadata?.placement === "foreground"
@@ -1025,6 +1116,9 @@ export class BrokerLocalInvocationService {
       completedAt: undefined,
       metadata: {
         ...clearedTransientStatusMetadata(),
+        executionMode: hostExecutionMode,
+        ...(hostWorkload ? { workload: hostWorkload } : {}),
+        ...(hostWorkloadCredentialWarning ? { workloadCredentialWarning: hostWorkloadCredentialWarning } : {}),
         ...(runningEndpoint.transport === "codex_app_server" ? {
           dispatchOutcome: { status: "not_submitted", reason: "before_codex_send", checkedAt: this.now() },
         } : {}),

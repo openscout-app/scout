@@ -579,6 +579,8 @@ const submitAsk: ScoutAskHandler = async (command) => {
     executionModel: command.model,
     executionReasoningEffort: command.reasoningEffort,
     executionPlacement: command.placement,
+    ...(command.executionMode ? { executionMode: command.executionMode } : {}),
+    ...(command.workload ? { executionWorkload: command.workload } : {}),
     ...(command.sandbox ? { executionSandbox: command.sandbox } : {}),
     executionSource: command.executionSource,
     crewRole: command.crewRole,

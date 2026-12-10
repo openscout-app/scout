@@ -17,7 +17,10 @@ import {
   parseScoutComposerRouteTarget,
   resolveRuntimeProfileFromTo,
   SCOUT_RESERVED_RUNTIME_PROFILE_IDS,
+  isExecutionMode,
   validateSandboxProfileName,
+  validateWorkloadSlug,
+  type ExecutionMode,
   type SandboxRequest,
 } from "@openscout/protocol";
 
@@ -88,6 +91,8 @@ export type ScoutAskCommandOptions = ContextRootOptions & {
   timeoutSeconds?: number;
   replyMode?: "inline" | "notify" | "none";
   placement?: "background" | "foreground" | "attached" | "sandboxed";
+  executionMode?: ExecutionMode;
+  workload?: string;
   sandbox?: SandboxRequest;
   labels?: string[];
   message: string;
@@ -928,6 +933,8 @@ export function parseAskCommandOptions(
   let timeoutSeconds: number | undefined;
   let replyMode: ScoutAskCommandOptions["replyMode"];
   let placement: ScoutAskCommandOptions["placement"];
+  let executionMode: ExecutionMode | undefined;
+  let workload: string | undefined;
   let sandbox: SandboxRequest | undefined;
   let promptFile: string | undefined;
   let callbackFile: string | undefined;
@@ -1148,6 +1155,32 @@ export function parseAskCommandOptions(
       index = value.nextIndex;
       continue;
     }
+    if (current === "--execution-mode" || current.startsWith("--execution-mode=")) {
+      const value = parseAskFlagValue(parsed.args, index, "--execution-mode");
+      const trimmed = value.value.trim();
+      if (!isExecutionMode(trimmed)) {
+        throw new ScoutCliError(`invalid execution mode: ${value.value} (expected work or workload)`);
+      }
+      if (executionMode && executionMode !== trimmed) {
+        throw new ScoutCliError(`conflicting execution mode: ${executionMode} and ${trimmed}`);
+      }
+      executionMode = trimmed;
+      index = value.nextIndex;
+      continue;
+    }
+    if (current === "--workload" || current.startsWith("--workload=")) {
+      const value = parseAskFlagValue(parsed.args, index, "--workload");
+      const trimmed = value.value.trim();
+      if (!validateWorkloadSlug(trimmed)) {
+        throw new ScoutCliError(`invalid workload slug: ${value.value}`);
+      }
+      if (workload && workload !== trimmed) {
+        throw new ScoutCliError(`conflicting workload slug: ${workload} and ${trimmed}`);
+      }
+      workload = trimmed;
+      index = value.nextIndex;
+      continue;
+    }
     if (current === "--placement" || current.startsWith("--placement=")) {
       const value = parseAskFlagValue(parsed.args, index, "--placement");
       if (
@@ -1285,6 +1318,10 @@ export function parseAskCommandOptions(
   if (sandbox && sandbox.profile !== "none" && placement === "foreground") {
     throw new ScoutCliError("--sandbox cannot be combined with --placement foreground");
   }
+  if (executionMode === "work" && workload) {
+    throw new ScoutCliError("--execution-mode work cannot be combined with --workload");
+  }
+  const effectiveExecutionMode = executionMode ?? (workload ? "workload" : undefined);
 
   return {
     currentDirectory: parsed.currentDirectory,
@@ -1322,6 +1359,8 @@ export function parseAskCommandOptions(
     timeoutSeconds,
     replyMode,
     placement,
+    ...(effectiveExecutionMode ? { executionMode: effectiveExecutionMode } : {}),
+    ...(workload ? { workload } : {}),
     ...(sandbox ? { sandbox } : {}),
     ...(labels.length ? { labels } : {}),
     message,

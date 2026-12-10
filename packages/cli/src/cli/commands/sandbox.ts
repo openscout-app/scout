@@ -192,16 +192,22 @@ export async function runSandboxCommand(
     }
     const { manager } = injectedManager ? { manager: injectedManager } : buildManager(ctx);
     const result = await manager.describeProfile(profileName.trim());
-    ctx.output.writeValue(result, ({ profile, config, capabilities }) => [
-      `Profile: ${profile} (provider=${config.provider})`,
-      `Boundary: ${capabilities.boundary.value} [${capabilities.boundary.enforcement.level}/${capabilities.boundary.enforcement.trust}]`,
-      `Shared kernel: ${capabilities.sharedKernelWithHost ? "yes" : "no"}`,
-      `Filesystem: ${capabilities.filesystem.value} [${capabilities.filesystem.enforcement.trust}]`,
-      `Network: ${capabilities.network.value} [${capabilities.network.enforcement.trust}] (hostLoopback=${capabilities.network.hostLoopbackReachable}, lan=${capabilities.network.lanReachable}, tailnet=${capabilities.network.tailnetReachable})`,
-      `Credentials: ${capabilities.credentials.value.join(", ")} [${capabilities.credentials.enforcement.trust}]`,
-      `Exposures: ${capabilities.credentials.exposures.length > 0 ? capabilities.credentials.exposures.join(", ") : "none"}`,
-      `Persistence: ${capabilities.persistence}`,
-    ].join("\n"));
+    ctx.output.writeValue(result, ({ profile, config, capabilities }) => {
+      const hasWag = (config.proxiedRoutes ?? []).some((route) => route.auth.mode === "wag");
+      const modeLabel = config.executionMode
+        ?? (hasWag || config.workload ? "workload (implicit)" : "any (work or workload)");
+      return [
+        `Profile: ${profile} (provider=${config.provider})`,
+        `Execution mode: ${modeLabel}${config.workload ? ` (workload=${config.workload})` : ""}`,
+        `Boundary: ${capabilities.boundary.value} [${capabilities.boundary.enforcement.level}/${capabilities.boundary.enforcement.trust}]`,
+        `Shared kernel: ${capabilities.sharedKernelWithHost ? "yes" : "no"}`,
+        `Filesystem: ${capabilities.filesystem.value} [${capabilities.filesystem.enforcement.trust}]`,
+        `Network: ${capabilities.network.value} [${capabilities.network.enforcement.trust}] (hostLoopback=${capabilities.network.hostLoopbackReachable}, lan=${capabilities.network.lanReachable}, tailnet=${capabilities.network.tailnetReachable})`,
+        `Credentials: ${capabilities.credentials.value.join(", ")} [${capabilities.credentials.enforcement.trust}]`,
+        `Exposures: ${capabilities.credentials.exposures.length > 0 ? capabilities.credentials.exposures.join(", ") : "none"}`,
+        `Persistence: ${capabilities.persistence}`,
+      ].join("\n");
+    });
     return;
   }
 

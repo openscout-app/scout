@@ -269,5 +269,36 @@ describe("daemon sandbox egress sidecar wiring", () => {
     expect(existsSync(tbBridge.hostSocketPath)).toBe(true);
     await tbBridge.cleanup();
     expect(existsSync(tbBridge.hostSocketPath)).toBe(false);
+
+    // Refuses WAG proxied route when executionMode='work'.
+    await expect(
+      egressSidecar.prepareAuthBridge!({
+        ...spec,
+        leaseId: "lease-wag-on-work",
+        executionMode: "work",
+      }),
+    ).rejects.toThrow(/executionMode='work'/);
+
+    // Derives distinct wl_... subjects per workload slug even for the same agentId.
+    const wlBridgeA = await egressSidecar.prepareAuthBridge!({
+      ...spec,
+      leaseId: "lease-wl-a",
+      agentId: "shared-reviewer",
+      executionMode: "workload",
+      workload: "hook:pr-review",
+    });
+    const wlBridgeB = await egressSidecar.prepareAuthBridge!({
+      ...spec,
+      leaseId: "lease-wl-b",
+      agentId: "shared-reviewer",
+      executionMode: "workload",
+      workload: "issue-runner:default",
+    });
+    const workloadScopedMap = readAgentWorkloadIds({ directory: identityHome });
+    expect(workloadScopedMap["hook:pr-review"]).toMatch(/^wl_[a-f0-9]{32}$/);
+    expect(workloadScopedMap["issue-runner:default"]).toMatch(/^wl_[a-f0-9]{32}$/);
+    expect(workloadScopedMap["hook:pr-review"]).not.toBe(workloadScopedMap["issue-runner:default"]);
+    await wlBridgeA.cleanup();
+    await wlBridgeB.cleanup();
   });
 });

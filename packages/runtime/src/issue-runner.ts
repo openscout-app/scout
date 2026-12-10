@@ -3,6 +3,7 @@ import { isAbsolute, relative, resolve } from "node:path";
 import {
   isWorkItemTerminalState,
   type CollaborationPriority,
+  type ExecutionMode,
   type FlightState,
   type MetadataMap,
   type ScoutId,
@@ -342,6 +343,8 @@ export interface IssueDispatchPlan {
     context: MetadataMap;
     execution?: {
       permissionProfile?: ScoutPermissionProfile;
+      executionMode?: ExecutionMode;
+      workload?: string;
     };
     metadata: MetadataMap;
   };
@@ -849,11 +852,17 @@ export function buildIssueDispatchPlan(input: {
           workItemId: candidate.workItem.id,
         },
       },
-      execution: profile.permissions?.permissionProfile
-        ? { permissionProfile: profile.permissions.permissionProfile }
-        : undefined,
+      execution: {
+        ...(profile.permissions?.permissionProfile
+          ? { permissionProfile: profile.permissions.permissionProfile }
+          : {}),
+        executionMode: "workload",
+        workload: `issue-runner:${profile.id}`,
+      },
       metadata: {
         source: "external_issue",
+        executionMode: "workload",
+        workload: `issue-runner:${profile.id}`,
         profileId: profile.id,
         bindingKey: eligibility.bindingKey,
         claimId,

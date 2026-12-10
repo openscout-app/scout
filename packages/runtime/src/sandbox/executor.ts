@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   SANDBOX_DEFAULTS,
+  type ExecutionMode,
   type SandboxHandle,
   type SandboxProfileConfig,
   type SandboxProvider,
@@ -45,6 +46,8 @@ export type ExecuteSandboxedTurnInput = {
   config: SandboxProfileConfig;
   projectRoot: string;
   agentId: string;
+  executionMode?: ExecutionMode;
+  workload?: string;
   invocationId: string;
   flightId: string;
   conversationId?: string;
@@ -487,6 +490,8 @@ export async function executeSandboxedTurn(
       ownerNodeId: input.ownerNodeId,
       generation,
       profile: input.profile,
+      ...(input.executionMode ? { executionMode: input.executionMode } : {}),
+      ...(input.workload ? { workload: input.workload } : {}),
       agentId: input.agentId,
       config: effectiveConfig,
       harnessHomeHostDir,
@@ -767,16 +772,29 @@ export async function executeSandboxedTurn(
           ? "failed"
           : outcome;
 
+    const warnings: string[] = [];
+    if (
+      input.executionMode === "workload"
+      && handle.declared.credentials.value.includes("host_ambient")
+    ) {
+      warnings.push(
+        "Systematic workload ran with host_ambient credentials; configure proxied API/WAG routes for workload isolation.",
+      );
+    }
+
     const receipt: SandboxReceipt = {
       leaseId,
       provider: input.provider.id,
       profile: input.profile,
+      ...(input.executionMode ? { executionMode: input.executionMode } : {}),
+      ...(input.workload ? { workload: input.workload } : {}),
       declared: handle.declared,
       ...(handle.image ? { image: handle.image } : {}),
       workspace: finalWorkspace,
       outcome: receiptOutcome,
       exposures,
       ...(flaggedPaths ? { flaggedPaths } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
     };
 
     const ok = exitCode === 0 && !finalCaptureError && !teardownError && (!turnAbort.signal.aborted || resultCommitted);

@@ -1781,4 +1781,103 @@ describe("SandboxManager", () => {
       legacyStore.close();
     }
   });
+
+  test("enforces work vs workload executionMode in SandboxManager and loadHostWorkloadPolicy", async () => {
+    const { loadHostWorkloadPolicy } = await import("./manager.js");
+    const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+
+    const wagProfile: SandboxProfileConfig = {
+      provider: "oci",
+      image: "ghcr.io/openscout/sandbox@sha256:abc",
+      network: "egress_allowlist",
+      egress: ["mcp.openscout.app"],
+      credentialMode: "proxied",
+      workload: "hook:pr-review",
+      proxiedRoutes: [
+        {
+          id: "mcp",
+          upstreamOrigin: "https://mcp.openscout.app",
+          auth: {
+            mode: "wag",
+            audience: "https://mcp.openscout.app",
+            tokenEndpoint: "https://mcp.openscout.app/oauth/token",
+            scope: "mcp:core",
+          },
+        },
+      ],
+    };
+    const workOnlyProfile: SandboxProfileConfig = {
+      provider: "oci",
+      image: "ghcr.io/openscout/sandbox@sha256:abc",
+      network: "none",
+      executionMode: "work",
+    };
+
+    const oci = new OciSandboxProvider({
+      runCommand: async (_bin, args) => {
+        if (args.includes("version")) return { stdout: "27.4.0|orbstack\n", stderr: "", exitCode: 0 };
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+      egressSidecar: {
+        image: "ghcr.io/openscout/egress-sidecar@sha256:deadbeef",
+        prepareAuthBridge: async () => ({ hostSocketPath: "/tmp/mock.sock", cleanup: async () => {} }),
+      },
+    });
+    const manager = new SandboxManager({
+      ownerNodeId: "node-1",
+      providers: [oci],
+      profiles: { "wag-review": wagProfile, "work-only": workOnlyProfile },
+    });
+
+    // executionMode='work' MUST be refused on a WAG sandbox profile
+    await expect(
+      manager.resolveAndValidate({
+        askSandbox: { profile: "wag-review" },
+        executionMode: "work",
+      }),
+    ).rejects.toThrow(/executionMode='work'/);
+
+    // executionMode='workload' succeeds and inherits the profile's default workload slug
+    const okDecision = await manager.resolveAndValidate({
+      askSandbox: { profile: "wag-review" },
+      executionMode: "workload",
+    });
+    expect(okDecision.mode).toBe("sandboxed");
+    if (okDecision.mode === "sandboxed") {
+      expect(okDecision.executionMode).toBe("workload");
+      expect(okDecision.workload).toBe("hook:pr-review");
+    }
+
+    // executionMode='workload' refused on a work-only profile
+    await expect(
+      manager.resolveAndValidate({
+        askSandbox: { profile: "work-only" },
+        executionMode: "workload",
+      }),
+    ).rejects.toThrow(/restricted to executionMode='work'/);
+
+    // loadHostWorkloadPolicy: default false, honors JSON & env, fails closed on malformed JSON
+    const dir = mkdtempSync(join(tmpdir(), "scout-workload-policy-"));
+    try {
+      const missingPath = join(dir, "missing.json");
+      expect(loadHostWorkloadPolicy({ configPath: missingPath, env: {} })).toEqual({ requireApiCredentials: false });
+      expect(
+        loadHostWorkloadPolicy({ configPath: missingPath, env: { OPENSCOUT_WORKLOADS_REQUIRE_API_CREDENTIALS: "1" } }),
+      ).toEqual({ requireApiCredentials: true });
+
+      const strictPath = join(dir, "strict.json");
+      writeFileSync(strictPath, JSON.stringify({ workloads: { requireApiCredentials: true } }));
+      expect(loadHostWorkloadPolicy({ configPath: strictPath, env: {} })).toEqual({ requireApiCredentials: true });
+
+      const brokenPath = join(dir, "broken.json");
+      writeFileSync(brokenPath, "{not-valid-json");
+      const broken = loadHostWorkloadPolicy({ configPath: brokenPath, env: {} });
+      expect(broken.requireApiCredentials).toBe(true);
+      expect(broken.error).toContain("Invalid JSON");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

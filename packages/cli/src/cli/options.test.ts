@@ -183,6 +183,16 @@ describe("parseAskCommandOptions", () => {
       .toThrow("invalid sandbox profile");
     expect(() => parseAskCommandOptions(["--to", "reviewer", "--sandbox", "linux-clean", "--placement", "foreground", "bad"], "/tmp/workspace"))
       .toThrow("cannot be combined with --placement foreground");
+    expect(parseAskCommandOptions(["--to", "reviewer", "--execution-mode", "workload", "review PR"], "/tmp/workspace"))
+      .toMatchObject({ executionMode: "workload" });
+    expect(parseAskCommandOptions(["--to", "reviewer", "--workload", "hook:pr-review", "review PR"], "/tmp/workspace"))
+      .toMatchObject({ executionMode: "workload", workload: "hook:pr-review" });
+    expect(() => parseAskCommandOptions(["--to", "reviewer", "--execution-mode", "work", "--workload", "hook:pr-review", "bad"], "/tmp/workspace"))
+      .toThrow("cannot be combined with --workload");
+    expect(() => parseAskCommandOptions(["--to", "reviewer", "--workload", "../escape", "bad"], "/tmp/workspace"))
+      .toThrow("invalid workload slug");
+    expect(() => parseAskCommandOptions(["--to", "reviewer", "--execution-mode", "assisted", "bad"], "/tmp/workspace"))
+      .toThrow("invalid execution mode");
 
     expect(parseAskCommandOptions([
       "--to", "id:reviewer", "--completion", "explicit", "--join-to", "flight-parent",

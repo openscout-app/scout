@@ -231,16 +231,27 @@ export function createDaemonOciEgressSidecar(
       const hasWagRoute = (spec.config.proxiedRoutes ?? []).some((route) => route.auth.mode === "wag");
       let mintWorkloadGrant: SandboxEgressSidecarOptions["mintWorkloadGrant"];
       if (hasWagRoute) {
+        if (spec.executionMode === "work") {
+          throw new Error(
+            `Refusing WAG proxied sandbox route for lease ${spec.leaseId}: executionMode='work' cannot use WAG (reserved for systematic workloads).`,
+          );
+        }
         if (hostedWag.error) {
           throw new Error(`Invalid host WAG configuration: ${hostedWag.error}`);
         }
-        const trustedAgentId = (options.resolveAgentId?.(spec) ?? spec.agentId ?? "").trim();
-        if (!trustedAgentId) {
+        const workloadSubjectKey = (
+          spec.workload
+          ?? spec.config.workload
+          ?? options.resolveAgentId?.(spec)
+          ?? spec.agentId
+          ?? ""
+        ).trim();
+        if (!workloadSubjectKey) {
           throw new Error(
-            `Refusing WAG proxied sandbox route for lease ${spec.leaseId}: trusted agentId is required to derive a per-agent wl_... subject.`,
+            `Refusing WAG proxied sandbox route for lease ${spec.leaseId}: workload slug or trusted agentId is required to derive a wl_... subject.`,
           );
         }
-        const { workloadId } = resolveOrCreateAgentWorkloadId(trustedAgentId, options.identityLocation);
+        const { workloadId } = resolveOrCreateAgentWorkloadId(workloadSubjectKey, options.identityLocation);
         mintWorkloadGrant = createWorkloadGrantMinter({
           subject: workloadId,
           mode: "auto",
@@ -248,7 +259,7 @@ export function createDaemonOciEgressSidecar(
           hostedIssuerUrl: hostedWag.hostedIssuer,
           hostedDelegationToken: hostedWag.delegationToken,
           identityLocation: options.identityLocation,
-          nickname: trustedAgentId,
+          nickname: workloadSubjectKey,
           fetchImpl: options.fetchImpl,
         });
       }

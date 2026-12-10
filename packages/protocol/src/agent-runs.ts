@@ -29,14 +29,64 @@ export const AGENT_RUN_SOURCES = [
   "ask",
   "message",
   "schedule",
+  "hook",
   "recipe",
   "external_issue",
-  "manual",
   "eval",
+  "manual",
   "unknown",
 ] as const;
 
 export type AgentRunSource = typeof AGENT_RUN_SOURCES[number];
+
+export const EXECUTION_MODES = ["work", "workload"] as const;
+
+export type ExecutionMode = typeof EXECUTION_MODES[number];
+
+export const WORKLOAD_SLUG_PATTERN = /^[a-z0-9][a-z0-9._:/-]{0,127}$/i;
+
+export function isExecutionMode(value: unknown): value is ExecutionMode {
+  return typeof value === "string" && (EXECUTION_MODES as readonly string[]).includes(value);
+}
+
+export function validateWorkloadSlug(value: unknown): value is string {
+  return (
+    typeof value === "string"
+    && WORKLOAD_SLUG_PATTERN.test(value)
+    && !value.includes("..")
+  );
+}
+
+const SYSTEMATIC_AGENT_RUN_SOURCES = new Set<AgentRunSource>([
+  "schedule",
+  "hook",
+  "recipe",
+  "external_issue",
+  "eval",
+]);
+
+/**
+ * Resolve whether an execution is ad-hoc operator work (`"work"`) or a
+ * systematic/automated workload (`"workload"`). Explicit `executionMode` always
+ * wins; an explicit `workload` slug implies `"workload"`; otherwise systematic
+ * run sources classify as `"workload"` and interactive sources as `"work"`.
+ */
+export function inferExecutionMode(input: {
+  explicit?: ExecutionMode;
+  workload?: string;
+  source?: AgentRunSource;
+}): ExecutionMode {
+  if (input.explicit && isExecutionMode(input.explicit)) {
+    return input.explicit;
+  }
+  if (typeof input.workload === "string" && input.workload.trim().length > 0) {
+    return "workload";
+  }
+  if (input.source && SYSTEMATIC_AGENT_RUN_SOURCES.has(input.source)) {
+    return "workload";
+  }
+  return "work";
+}
 
 export const AGENT_RUN_REVIEW_STATES = [
   "none",
@@ -97,6 +147,8 @@ export interface AgentRunMetrics {
 export interface AgentRun {
   id: ScoutId;
   source: AgentRunSource;
+  executionMode?: ExecutionMode;
+  workload?: string;
   requesterId: ScoutId;
   agentId: ScoutId;
   agentRevisionId?: ScoutId;
@@ -224,6 +276,8 @@ export interface ProjectAgentRunFromInvocationFlightInput {
   flight?: FlightRecord;
   now?: number;
   source?: AgentRunSource;
+  executionMode?: ExecutionMode;
+  workload?: string;
   reviewState?: AgentRunReviewState;
   agentRevisionSnapshot?: AgentRevisionSnapshot;
   reviewTaskIds?: ScoutId[];
@@ -236,6 +290,8 @@ export interface ProjectAgentRunFromInvocationInput {
   invocation: Invocation;
   now?: number;
   source?: AgentRunSource;
+  executionMode?: ExecutionMode;
+  workload?: string;
   reviewState?: AgentRunReviewState;
   agentRevisionSnapshot?: AgentRevisionSnapshot;
   reviewTaskIds?: ScoutId[];
@@ -285,12 +341,29 @@ export function projectAgentRunFromInvocationFlight(
   const workId = inferWorkId(invocation);
   const collaborationRecordId = inferCollaborationRecordId(invocation);
 
+  const source = input.source ?? inferAgentRunSource(invocation);
+  const rawMetadataExecutionMode = stringMetadata(invocation.metadata, "executionMode")
+    ?? stringMetadata(flight?.metadata, "executionMode");
+  const explicitExecutionMode = input.executionMode
+    ?? invocation.execution?.executionMode
+    ?? (isExecutionMode(rawMetadataExecutionMode) ? rawMetadataExecutionMode : undefined);
+  const workload = trimString(input.workload)
+    ?? trimString(invocation.execution?.workload)
+    ?? stringMetadata(invocation.metadata, "workload")
+    ?? stringMetadata(flight?.metadata, "workload");
+  const executionMode = inferExecutionMode({
+    explicit: explicitExecutionMode,
+    workload,
+    source,
+  });
+
   const run: AgentRun = {
     id: deriveProjectedAgentRunId({
       invocationId: invocation.id,
       flightId: flight?.id,
     }),
-    source: input.source ?? inferAgentRunSource(invocation),
+    source,
+    executionMode,
     requesterId: invocation.requesterId,
     agentId: invocation.targetAgentId,
     state,
@@ -298,6 +371,8 @@ export function projectAgentRunFromInvocationFlight(
     createdAt: invocation.createdAt,
     updatedAt: projectUpdatedAt(invocation, flight, input.now),
   };
+
+  addOptional(run, "workload", workload);
 
   addOptional(run, "agentRevisionId", agentRevisionSnapshot?.id ?? stringMetadata(invocation.metadata, "agentRevisionId"));
   addOptional(run, "agentRevisionSnapshot", agentRevisionSnapshot);
@@ -367,6 +442,8 @@ export function projectAgentRunFromInvocation(
     flight,
     now: input.now,
     source: input.source,
+    executionMode: input.executionMode,
+    workload: input.workload,
     reviewState: input.reviewState,
     agentRevisionSnapshot: input.agentRevisionSnapshot,
     reviewTaskIds: input.reviewTaskIds,
@@ -461,7 +538,7 @@ function projectUpdatedAt(
   return invocation.createdAt;
 }
 
-function inferAgentRunSource(invocation: InvocationRequest): AgentRunSource {
+export function inferAgentRunSource(invocation: InvocationRequest): AgentRunSource {
   const explicit = stringMetadata(invocation.metadata, "agentRunSource")
     ?? stringMetadata(invocation.metadata, "runSource");
   if (isAgentRunSource(explicit)) {

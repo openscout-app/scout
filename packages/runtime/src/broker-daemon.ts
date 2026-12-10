@@ -34,6 +34,7 @@ import {
   executeSandboxedTurn,
   HostSandboxProvider,
   loadDaemonSandboxSidecarSettings,
+  loadHostWorkloadPolicy,
   loadSandboxProfiles,
   OciSandboxProvider,
   SandboxLeaseStore,
@@ -2931,6 +2932,7 @@ const daemonOciEgressSidecar = daemonSidecarSettings
       localWagIssuerUrl: brokerControlUrl,
     })
   : undefined;
+const hostWorkloadPolicy = loadHostWorkloadPolicy();
 const sandboxManager = new SandboxManager({
   ownerNodeId: nodeId,
   store: sandboxLeaseStore,
@@ -2970,6 +2972,7 @@ const localInvocationService = new BrokerLocalInvocationService({
   invokeA2AHttpEndpoint,
   invokeLocalAgentEndpoint,
   sandboxManager,
+  hostWorkloadPolicy,
   attachSandboxReceiptToFlight,
   invokeSandboxedInvocation: async ({ invocation, flightId, decision, actor, agent, previousEndpoint, signal, timeoutMs }) => {
     // Resolve the authorized target workspace strictly from destination-broker records:
@@ -3050,6 +3053,8 @@ const localInvocationService = new BrokerLocalInvocationService({
       config: decision.config,
       projectRoot,
       agentId: invocation.targetAgentId,
+      ...(decision.executionMode ? { executionMode: decision.executionMode } : {}),
+      ...(decision.workload ? { workload: decision.workload } : {}),
       invocationId: invocation.id,
       flightId,
       conversationId: invocation.conversationId,

@@ -244,6 +244,11 @@ function parseRoutineConfig(raw: Record<string, unknown> | undefined): RoleRouti
   const cron = asString(triggersRaw.cron);
   const modeRaw = asString(raw.mode);
   const mode = modeRaw === "script" || modeRaw === "agent" || modeRaw === "hybrid" ? modeRaw : undefined;
+  const executionModeRaw = asString(raw.executionMode);
+  const executionMode =
+    executionModeRaw === "work" || executionModeRaw === "workload" ? executionModeRaw : undefined;
+  const workload = asString(raw.workload);
+  const sandbox = asString(raw.sandbox);
   const sources = Array.isArray(raw.sources)
     ? raw.sources.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
     : undefined;
@@ -253,6 +258,9 @@ function parseRoutineConfig(raw: Record<string, unknown> | undefined): RoleRouti
     mode,
     harness: asString(raw.harness),
     model: asString(raw.model),
+    ...(executionMode ? { executionMode } : {}),
+    ...(workload ? { workload } : {}),
+    ...(sandbox ? { sandbox } : {}),
   };
 }
 

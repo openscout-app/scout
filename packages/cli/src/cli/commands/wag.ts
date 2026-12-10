@@ -30,10 +30,11 @@ const WAG_USAGE = [
   "  status [--json]                               Show local WAG issuer & hosted id.openscout.app status",
   "  jwks [--json]                                 Print local public ES256 JWKS (/.well-known/jwks.json)",
   "  rotate [--json]                               Rotate the local ES256 signing key (keeps <= 2 grace keys)",
-  "  workload-id <agent> [--create] [--json]       Show or create an immutable opaque wl_... workload ID",
+  "  workload-id <workload> [--create] [--json]    Show or create an immutable opaque wl_... workload ID",
   "  mint --sub <wl_...> --aud <url> [options]     Mint a short-lived oauth-wag+jwt (local or --hosted)",
   "  verify <jwt> --aud <url> [options]            Verify an oauth-wag+jwt offline against local or file JWKS",
   "",
+  "WAG is for systematic workloads (executionMode='workload'), not ad-hoc operator work.",
   "Hosted issuer config lives in ~/.openscout/config.json under `wag` (never store raw tokens in config).",
 ].join("\n");
 
@@ -170,7 +171,7 @@ export async function runWagCommand(
       },
     });
     if (values.help || positionals.length !== 1) {
-      ctx.output.writeText("Usage: scout wag workload-id <agent> [--create] [--json]");
+      ctx.output.writeText("Usage: scout wag workload-id <workload> [--create] [--json]");
       if (!values.help) {
         throw new ScoutCliError("Expected exactly one <agent> argument.");
       }

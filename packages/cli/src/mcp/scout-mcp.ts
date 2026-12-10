@@ -5838,6 +5838,23 @@ export function createScoutMcpServer(options: {
           .describe(
             "Where a newly created harness session lives. Background is Scout-managed (default); foreground is openable in the operator's native harness UI. Codex supports foreground. Attached means a terminal-backed session; sandboxed runs inside a leased sandbox provider.",
           ),
+        executionMode: z
+          .enum(["work", "workload"])
+          .optional()
+          .describe(
+            "Ad-hoc operator work ('work', default; personal accounts, never uses WAG) vs. systematic/automated workload ('workload'; API credentials + WAG).",
+          ),
+        workload: z
+          .string()
+          .min(1)
+          .refine(
+            (value) => /^[a-z0-9][a-z0-9._:/-]{0,127}$/i.test(value) && !value.includes(".."),
+            "invalid workload slug",
+          )
+          .optional()
+          .describe(
+            "Stable logical workload slug (e.g. 'hook:pr-review', 'issue-runner:default'). Implies executionMode='workload' and scopes WAG wl_... subjects.",
+          ),
         sandbox: z
           .union([
             z.string().min(1).refine(
@@ -5921,11 +5938,17 @@ export function createScoutMcpServer(options: {
       model,
       reasoningEffort,
       placement,
+      executionMode: inputExecutionMode,
+      workload: inputWorkload,
       sandbox: inputSandbox,
       workspace,
       session,
       wait,
     }: z.infer<typeof askConfig.inputSchema>) => {
+      if (inputExecutionMode === "work" && inputWorkload) {
+        throw new Error("executionMode='work' cannot be combined with a workload slug.");
+      }
+      const resolvedExecutionMode = inputExecutionMode ?? (inputWorkload ? "workload" : undefined);
       if ((completion || relation) && !requestId?.trim()) {
         throw new Error("Explicit completion asks require a stable requestId; reuse it when retrying.");
       }
@@ -6091,6 +6114,8 @@ export function createScoutMcpServer(options: {
             ...(resolvedModel ? { model: resolvedModel } : {}),
             ...(resolvedReasoningEffort ? { reasoningEffort: resolvedReasoningEffort } : {}),
             ...(placement ? { placement } : {}),
+            ...(resolvedExecutionMode ? { executionMode: resolvedExecutionMode } : {}),
+            ...(inputWorkload ? { workload: inputWorkload } : {}),
             ...(resolvedSandbox ? { sandbox: resolvedSandbox } : {}),
             ...(effectiveRuntime ? { runtimeLiteral: effectiveRuntime } : {}),
             ...(crewResolution?.ok ? { crewRole: crewResolution.role } : {}),
