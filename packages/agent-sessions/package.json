@@ -194,6 +194,12 @@
       "import": "./dist/protocol/primitives.js",
       "default": "./dist/protocol/primitives.js"
     },
+    "./protocol/journal": {
+      "bun": "./src/protocol/journal.ts",
+      "types": "./dist/protocol/journal.d.ts",
+      "import": "./dist/protocol/journal.js",
+      "default": "./dist/protocol/journal.js"
+    },
     "./package.json": "./package.json",
     "./state": {
       "bun": "./src/state.ts",

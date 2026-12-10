@@ -73,4 +73,47 @@ describe("StateTracker", () => {
       answer: ["Yes"],
     });
   });
+
+  test("preserves first clientMessageId binding on conflicting user:message events", () => {
+    const tracker = new StateTracker();
+    tracker.createSession("sess-1", {
+      id: "sess-1",
+      name: "Test",
+      adapterType: "codex",
+      status: "active",
+    });
+
+    tracker.trackEvent("sess-1", {
+      event: "user:message",
+      sessionId: "sess-1",
+      message: {
+        id: "T",
+        sessionId: "sess-1",
+        turnId: "t1",
+        index: 0,
+        at: 1000,
+        placement: "opens_turn",
+        text: "first",
+        clientMessageId: "c1",
+      },
+    });
+    tracker.trackEvent("sess-1", {
+      event: "user:message",
+      sessionId: "sess-1",
+      message: {
+        id: "T",
+        sessionId: "sess-1",
+        turnId: "t1",
+        index: 0,
+        at: 1001,
+        placement: "opens_turn",
+        text: "first",
+        clientMessageId: "c2",
+      },
+    });
+
+    const state = tracker.getSessionState("sess-1");
+    expect(state?.messages).toHaveLength(1);
+    expect(state?.messages?.[0]?.clientMessageId).toBe("c1");
+  });
 });

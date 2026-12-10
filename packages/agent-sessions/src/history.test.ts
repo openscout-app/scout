@@ -1041,4 +1041,311 @@ describe("history snapshot replay", () => {
       }),
     ).toThrow('History snapshot is not supported for adapter type "unknown".');
   });
+
+  test("emits user:message events in Claude Code, Codex, and Pi history snapshots", () => {
+    const claudeContent = [
+      JSON.stringify({
+        type: "user",
+        uuid: "cl-u-1",
+        timestamp: "2026-06-02T15:00:00.000Z",
+        message: { role: "user", content: "<system-reminder>ignore</system-reminder>\nFix the login timeout" },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        timestamp: "2026-06-02T15:00:01.000Z",
+        message: { role: "assistant", content: [{ type: "text", text: "Looking at auth.ts" }] },
+      }),
+      JSON.stringify({
+        type: "attachment",
+        uuid: "cl-u-2",
+        timestamp: "2026-06-02T15:00:02.000Z",
+        attachment: {
+          type: "queued_command",
+          origin: { kind: "human" },
+          prompt: "Also add a retry test",
+        },
+      }),
+      JSON.stringify({
+        type: "user",
+        isMeta: true,
+        timestamp: "2026-06-02T15:00:03.000Z",
+        message: { role: "user", content: "meta only" },
+      }),
+    ].join("\n");
+
+    const claude = createHistorySessionSnapshot({
+      path: "/Users/guest/.claude/projects/-Users-guest-app/session-1.jsonl",
+      content: claudeContent,
+    });
+    expect(claude.snapshot.messages).toHaveLength(2);
+    expect(claude.snapshot.messages?.[0]).toMatchObject({
+      id: "cl-u-1",
+      placement: "opens_turn",
+      text: "Fix the login timeout",
+      index: 0,
+    });
+    expect(claude.snapshot.messages?.[1]).toMatchObject({
+      id: "cl-u-2",
+      placement: "mid_turn",
+      text: "Also add a retry test",
+      index: 1,
+    });
+
+    const codexContent = [
+      JSON.stringify({
+        timestamp: "2026-06-02T15:10:00.000Z",
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: "codex-turn-1" },
+      }),
+      JSON.stringify({
+        timestamp: "2026-06-02T15:10:00.100Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "<environment_context><cwd>/tmp</cwd></environment_context>" }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-06-02T15:10:01.000Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "Ship the lock fix" }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-06-02T15:10:01.050Z",
+        type: "event_msg",
+        payload: { type: "user_message", message: "Ship the lock fix" },
+      }),
+      JSON.stringify({
+        timestamp: "2026-06-02T15:10:02.000Z",
+        type: "event_msg",
+        payload: { type: "agent_message", message: "Checking deliver.ts" },
+      }),
+      JSON.stringify({
+        timestamp: "2026-06-02T15:10:03.000Z",
+        type: "event_msg",
+        payload: { type: "user_message", message: "Keep tests green" },
+      }),
+    ].join("\n");
+
+    const codex = createHistorySessionSnapshot({
+      path: "/Users/guest/.codex/sessions/2026/06/02/rollout-2026-06-02-abc.jsonl",
+      content: codexContent,
+    });
+    expect(codex.snapshot.messages).toHaveLength(2);
+    expect(codex.snapshot.messages?.[0]).toMatchObject({
+      turnId: "codex-turn-1",
+      placement: "opens_turn",
+      text: "Ship the lock fix",
+      index: 0,
+    });
+    expect(codex.snapshot.messages?.[1]).toMatchObject({
+      turnId: "codex-turn-1",
+      placement: "mid_turn",
+      text: "Keep tests green",
+      index: 1,
+    });
+
+    const piContent = [
+      JSON.stringify({ type: "session", id: "pi-1", timestamp: "2026-06-02T15:20:00.000Z", cwd: "/tmp/app" }),
+      JSON.stringify({
+        type: "message",
+        id: "pi-u-1",
+        timestamp: "2026-06-02T15:20:01.000Z",
+        message: { role: "user", content: [{ type: "text", text: "Review PR 1" }] },
+      }),
+      JSON.stringify({
+        type: "message",
+        timestamp: "2026-06-02T15:20:02.000Z",
+        message: { role: "assistant", content: [{ type: "text", text: "Looks solid." }] },
+      }),
+    ].join("\n");
+
+    const pi = createHistorySessionSnapshot({
+      path: "/Users/guest/pi-sessions/pi-1.jsonl",
+      adapterType: "pi",
+      content: piContent,
+    });
+    expect(pi.snapshot.messages).toHaveLength(1);
+    expect(pi.snapshot.messages?.[0]).toMatchObject({
+      id: "pi-u-1",
+      turnId: pi.snapshot.turns[0]?.id,
+      placement: "opens_turn",
+      text: "Review PR 1",
+    });
+  });
+
+  test("handles Astra parser regressions: Codex repeated prompts, Claude meta/paste, Pi same-ms turns, and 24k wire budget", () => {
+    // 1. Codex: two successive response_item+event_msg pairs for "continue" stay TWO messages,
+    //    two same-source response_item records stay TWO messages, and a 24k prompt fits under 64 KiB.
+    const prompt24k = "x".repeat(24_000);
+    const codexContent = [
+      JSON.stringify({ timestamp: "2026-06-02T16:00:00.000Z", type: "event_msg", payload: { type: "task_started", turn_id: "cx-1" } }),
+      JSON.stringify({ timestamp: "2026-06-02T16:00:01.000Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "continue" }] } }),
+      JSON.stringify({ timestamp: "2026-06-02T16:00:01.010Z", type: "event_msg", payload: { type: "user_message", message: "continue" } }),
+      JSON.stringify({ timestamp: "2026-06-02T16:00:02.000Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "continue" }] } }),
+      JSON.stringify({ timestamp: "2026-06-02T16:00:02.010Z", type: "event_msg", payload: { type: "user_message", message: "continue" } }),
+      JSON.stringify({ timestamp: "2026-06-02T16:00:03.000Z", type: "response_item", payload: { type: "message", role: "user", id: "same-src-1", content: [{ type: "input_text", text: "ping" }] } }),
+      JSON.stringify({ timestamp: "2026-06-02T16:00:04.000Z", type: "response_item", payload: { type: "message", role: "user", id: "same-src-2", content: [{ type: "input_text", text: "ping" }] } }),
+      JSON.stringify({ timestamp: "2026-06-02T16:00:05.000Z", type: "event_msg", payload: { type: "user_message", message: prompt24k } }),
+    ].join("\n");
+
+    const codex = createHistorySessionSnapshot({
+      path: "/Users/guest/.codex/sessions/2026/06/02/rollout-2026-06-02-repeat.jsonl",
+      content: codexContent,
+    });
+    expect(codex.snapshot.messages?.map((m) => [m.text.length > 20 ? `len:${m.text.length}` : m.text, m.placement])).toEqual([
+      ["continue", "opens_turn"],
+      ["continue", "mid_turn"],
+      ["ping", "mid_turn"],
+      ["ping", "mid_turn"],
+      ["len:24000", "mid_turn"],
+    ]);
+    const bigEvent = codex.events.find(
+      (entry) => entry.event.event === "user:message" && entry.event.message.text.length === 24_000,
+    );
+    expect(bigEvent).toBeDefined();
+    expect(Buffer.byteLength(JSON.stringify(bigEvent!.event), "utf8")).toBeLessThanOrEqual(64 * 1024);
+
+    // 2. Claude: isMeta record between opener and queued_command does not interrupt the active turn,
+    //    and a paste-only prompt is preserved.
+    const claudeContent = [
+      JSON.stringify({
+        type: "user",
+        uuid: "c-open",
+        timestamp: "2026-06-02T16:10:00.000Z",
+        message: { role: "user", content: "[Pasted text #1 +3 lines]\nconst a = 1;\nconst b = 2;" },
+      }),
+      JSON.stringify({
+        type: "user",
+        isMeta: true,
+        timestamp: "2026-06-02T16:10:01.000Z",
+        message: { role: "user", content: "meta noise" },
+      }),
+      JSON.stringify({
+        type: "attachment",
+        uuid: "c-steer",
+        timestamp: "2026-06-02T16:10:02.000Z",
+        attachment: {
+          type: "queued_command",
+          origin: { kind: "human" },
+          prompt: "and export a + b",
+        },
+      }),
+    ].join("\n");
+
+    const claude = createHistorySessionSnapshot({
+      path: "/Users/guest/.claude/projects/-Users-guest-app/session-meta.jsonl",
+      content: claudeContent,
+    });
+    expect(claude.snapshot.turns).toHaveLength(1);
+    expect(claude.snapshot.messages).toHaveLength(2);
+    expect(claude.snapshot.messages?.[0]?.turnId).toBe(claude.snapshot.turns[0]?.id);
+    expect(claude.snapshot.messages?.[0]?.text).toContain("const a = 1;");
+    expect(claude.snapshot.messages?.[1]?.turnId).toBe(claude.snapshot.turns[0]?.id);
+    expect(claude.snapshot.messages?.[1]?.placement).toBe("mid_turn");
+
+    // 3. Pi: same-millisecond multi-turn conversation attaches each prompt to its own turn in order.
+    const piContent = [
+      JSON.stringify({ type: "session", id: "pi-2", timestamp: "2026-06-02T16:20:00.000Z", cwd: "/tmp/app" }),
+      JSON.stringify({ type: "message", id: "z-first", timestamp: "2026-06-02T16:20:01.000Z", message: { role: "user", content: [{ type: "text", text: "one" }] } }),
+      JSON.stringify({ type: "message", timestamp: "2026-06-02T16:20:01.000Z", message: { role: "assistant", content: [{ type: "text", text: "answer1" }] } }),
+      JSON.stringify({ type: "message", id: "a-second", timestamp: "2026-06-02T16:20:01.000Z", message: { role: "user", content: [{ type: "text", text: "two" }] } }),
+      JSON.stringify({ type: "message", timestamp: "2026-06-02T16:20:01.000Z", message: { role: "assistant", content: [{ type: "text", text: "answer2" }] } }),
+    ].join("\n");
+
+    const pi = createHistorySessionSnapshot({
+      path: "/Users/guest/pi-sessions/pi-2.jsonl",
+      adapterType: "pi",
+      content: piContent,
+    });
+    expect(pi.snapshot.turns).toHaveLength(2);
+    expect(pi.snapshot.messages?.map((m) => [m.text, m.turnId])).toEqual([
+      ["one", pi.snapshot.turns[0]?.id],
+      ["two", pi.snapshot.turns[1]?.id],
+    ]);
+
+    // 4. Pi: consecutive user messages before assistant reuse the open turn (1 start, 1 end, zero stuck streaming turns).
+    const piConsecutive = createHistorySessionSnapshot({
+      path: "/Users/guest/pi-sessions/pi-consecutive.jsonl",
+      adapterType: "pi",
+      content: [
+        JSON.stringify({ type: "session", id: "pi-3", timestamp: "2026-06-02T16:25:00.000Z", cwd: "/tmp/app" }),
+        JSON.stringify({ type: "message", id: "p-1", timestamp: "2026-06-02T16:25:01.000Z", message: { role: "user", content: [{ type: "text", text: "one" }] } }),
+        JSON.stringify({ type: "message", id: "p-2", timestamp: "2026-06-02T16:25:02.000Z", message: { role: "user", content: [{ type: "text", text: "two" }] } }),
+        JSON.stringify({ type: "message", timestamp: "2026-06-02T16:25:03.000Z", message: { role: "assistant", content: [{ type: "text", text: "answer" }] } }),
+      ].join("\n"),
+    });
+    expect(piConsecutive.snapshot.turns).toHaveLength(1);
+    expect(piConsecutive.snapshot.turns[0]?.status).toBe("completed");
+    expect(piConsecutive.snapshot.currentTurnId).toBeUndefined();
+    expect(piConsecutive.events.filter((e) => e.event.event === "turn:start")).toHaveLength(1);
+    expect(piConsecutive.events.filter((e) => e.event.event === "turn:end")).toHaveLength(1);
+    expect(piConsecutive.snapshot.messages?.map((m) => [m.text, m.placement, m.turnId])).toEqual([
+      ["one", "opens_turn", piConsecutive.snapshot.turns[0]?.id],
+      ["two", "mid_turn", piConsecutive.snapshot.turns[0]?.id],
+    ]);
+
+    // 5. Claude: unflagged <system-reminder>-only user record between opener and queued_command does not interrupt the turn.
+    const claudeReminder = createHistorySessionSnapshot({
+      path: "/Users/guest/.claude/projects/-Users-guest-app/session-reminder.jsonl",
+      content: [
+        JSON.stringify({ type: "user", uuid: "r-1", timestamp: "2026-06-02T16:30:00.000Z", message: { role: "user", content: "start work" } }),
+        JSON.stringify({ type: "user", uuid: "r-meta", timestamp: "2026-06-02T16:30:01.000Z", message: { role: "user", content: "<system-reminder>internal</system-reminder>" } }),
+        JSON.stringify({
+          type: "attachment",
+          uuid: "r-2",
+          timestamp: "2026-06-02T16:30:02.000Z",
+          attachment: { type: "queued_command", origin: { kind: "human" }, prompt: "steer it" },
+        }),
+      ].join("\n"),
+    });
+    expect(claudeReminder.snapshot.turns).toHaveLength(1);
+    expect(claudeReminder.snapshot.messages?.map((m) => [m.id, m.turnId, m.placement])).toEqual([
+      ["r-1", claudeReminder.snapshot.turns[0]?.id, "opens_turn"],
+      ["r-2", claudeReminder.snapshot.turns[0]?.id, "mid_turn"],
+    ]);
+
+    // 6. Codex: event_msg(no id) -> response_item(native id) upgrades id, and interleaved A, B, A, B emits [A, B].
+    const codexMirrors = createHistorySessionSnapshot({
+      path: "/Users/guest/.codex/sessions/2026/06/02/rollout-2026-06-02-mirrors.jsonl",
+      content: [
+        JSON.stringify({ timestamp: "2026-06-02T16:40:00.000Z", type: "event_msg", payload: { type: "task_started", turn_id: "cx-m1" } }),
+        JSON.stringify({ timestamp: "2026-06-02T16:40:01.000Z", type: "event_msg", payload: { type: "user_message", message: "go" } }),
+        JSON.stringify({ timestamp: "2026-06-02T16:40:01.010Z", type: "response_item", payload: { type: "message", role: "user", id: "native-go-1", content: [{ type: "input_text", text: "go" }] } }),
+        JSON.stringify({ timestamp: "2026-06-02T16:40:02.000Z", type: "response_item", payload: { type: "message", role: "user", id: "native-a", content: [{ type: "input_text", text: "A" }] } }),
+        JSON.stringify({ timestamp: "2026-06-02T16:40:02.010Z", type: "response_item", payload: { type: "message", role: "user", id: "native-b", content: [{ type: "input_text", text: "B" }] } }),
+        JSON.stringify({ timestamp: "2026-06-02T16:40:02.020Z", type: "event_msg", payload: { type: "user_message", message: "A" } }),
+        JSON.stringify({ timestamp: "2026-06-02T16:40:02.030Z", type: "event_msg", payload: { type: "user_message", message: "B" } }),
+      ].join("\n"),
+    });
+    expect(codexMirrors.snapshot.messages?.map((m) => [m.id, m.text])).toEqual([
+      ["native-go-1", "go"],
+      ["native-a", "A"],
+      ["native-b", "B"],
+    ]);
+
+    // 7. Codex: exact native-ID matching takes precedence over text, conflicting known IDs never collapse,
+    //    and a mirror carrying the same native ID across an assistant block keeps the opener at index 0.
+    const codexNativePriority = createHistorySessionSnapshot({
+      path: "/Users/guest/.codex/sessions/2026/06/02/rollout-2026-06-02-native-priority.jsonl",
+      content: [
+        JSON.stringify({ timestamp: "2026-06-02T16:50:00.000Z", type: "event_msg", payload: { type: "task_started", turn_id: "cx-np1" } }),
+        JSON.stringify({ timestamp: "2026-06-02T16:50:01.000Z", type: "event_msg", payload: { type: "user_message", message: "go" } }),
+        JSON.stringify({ timestamp: "2026-06-02T16:50:02.000Z", type: "event_msg", payload: { type: "user_message", id: "N2", message: "go" } }),
+        JSON.stringify({ timestamp: "2026-06-02T16:50:03.000Z", type: "response_item", payload: { type: "message", role: "user", id: "N2", content: [{ type: "input_text", text: "go" }] } }),
+        JSON.stringify({ timestamp: "2026-06-02T16:50:04.000Z", type: "response_item", payload: { type: "message", role: "user", id: "N1", content: [{ type: "input_text", text: "go" }] } }),
+        JSON.stringify({ timestamp: "2026-06-02T16:50:05.000Z", type: "event_msg", payload: { type: "agent_message", message: "working" } }),
+        JSON.stringify({ timestamp: "2026-06-02T16:50:06.000Z", type: "event_msg", payload: { type: "user_message", id: "N1", message: "go" } }),
+      ].join("\n"),
+    });
+    expect(codexNativePriority.snapshot.messages?.map((m) => [m.id, m.placement, m.index])).toEqual([
+      ["N1", "opens_turn", 0],
+      ["N2", "mid_turn", 0],
+    ]);
+  });
 });

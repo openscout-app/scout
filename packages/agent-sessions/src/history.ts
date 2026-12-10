@@ -14,6 +14,9 @@ import {
   observedContextWindowTokens,
   recordObservedContextWindow,
 } from "./model-window-registry.js";
+import { classifyHarnessPrompt } from "./adapters/prompt-classifiers.js";
+import { boundUserMessage } from "./protocol/journal.js";
+import type { ClassifiedPrompt, PromptPart } from "./protocol/prompt-parts.js";
 import type {
   Action,
   Block,
@@ -22,6 +25,7 @@ import type {
   Session,
   Turn,
   TurnStatus,
+  UserMessage,
 } from "./protocol/index.js";
 
 type TextualBlock = Extract<Block, { type: "text" | "reasoning" }>;
@@ -65,6 +69,62 @@ export interface HistorySessionSnapshotResult {
   skippedLineCount: number;
   events: HistorySessionEvent[];
   snapshot: SessionState;
+}
+
+function splitLinesWithByteOffsets(content: string): Array<{ line: string; byteOffset: number }> {
+  const result: Array<{ line: string; byteOffset: number }> = [];
+  let start = 0;
+  let byteOffset = 0;
+  for (let i = 0; i <= content.length; i += 1) {
+    if (i === content.length || content.charCodeAt(i) === 10) {
+      const end = i > start && content.charCodeAt(i - 1) === 13 ? i - 1 : i;
+      result.push({ line: content.slice(start, end), byteOffset });
+      if (i < content.length) {
+        byteOffset += Buffer.byteLength(content.slice(start, i + 1), "utf8");
+        start = i + 1;
+      }
+    }
+  }
+  return result;
+}
+
+function extractUserContentText(content: unknown, blockTypes: readonly string[]): string | null {
+  if (typeof content === "string") {
+    return content;
+  }
+  if (!Array.isArray(content)) {
+    return null;
+  }
+  const parts: string[] = [];
+  for (const item of content) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const block = item as Record<string, unknown>;
+    if (block.type === "tool_result") {
+      return null;
+    }
+    if (typeof block.type === "string" && blockTypes.includes(block.type) && typeof block.text === "string") {
+      parts.push(block.text);
+    }
+  }
+  return parts.length > 0 ? parts.join("\n") : null;
+}
+
+function extractOperatorText(classified: ClassifiedPrompt | null, rawText: string): string {
+  if (!classified) {
+    return rawText.trim();
+  }
+  if (classified.harnessOnly) {
+    return "";
+  }
+  const words = classified.words.trim();
+  if (words) {
+    return words;
+  }
+  return classified.parts
+    .filter((part): part is Extract<PromptPart, { kind: "paste" }> => part.kind === "paste")
+    .map((part) => part.text.trim())
+    .filter(Boolean)
+    .join("\n\n");
 }
 
 function decodeClaudeProjectsSlug(name: string): string | null {
@@ -407,14 +467,14 @@ class ClaudeCodeHistoryParser {
     parsedLineCount: number;
     skippedLineCount: number;
   } {
-    const lines = content.split(/\r?\n/u);
+    const lines = splitLinesWithByteOffsets(content);
     let parsedLineCount = 0;
     let skippedLineCount = 0;
     let lineCount = 0;
     let lastCapturedAt = this.baseTimestampMs;
 
     for (let index = 0; index < lines.length; index += 1) {
-      const rawLine = lines[index];
+      const { line: rawLine, byteOffset } = lines[index]!;
       const trimmed = rawLine.trim();
       if (!trimmed) {
         continue;
@@ -437,7 +497,7 @@ class ClaudeCodeHistoryParser {
 
       const capturedAt = extractRecordTimestamp(record) ?? (this.baseTimestampMs + index);
       lastCapturedAt = capturedAt;
-      if (this.handleRecord(record, capturedAt)) {
+      if (this.handleRecord(record, capturedAt, byteOffset)) {
         parsedLineCount += 1;
       } else {
         skippedLineCount += 1;
@@ -459,7 +519,7 @@ class ClaudeCodeHistoryParser {
     };
   }
 
-  private handleRecord(record: Record<string, unknown>, capturedAt: number): boolean {
+  private handleRecord(record: Record<string, unknown>, capturedAt: number, lineOffset: number): boolean {
     this.captureRecordMetadata(record);
 
     const type = typeof record.type === "string" ? record.type : null;
@@ -472,8 +532,10 @@ class ClaudeCodeHistoryParser {
         this.handleSystem(record, capturedAt);
         return true;
       case "user":
-        this.handleUser(record, capturedAt);
+        this.handleUser(record, capturedAt, lineOffset);
         return true;
+      case "attachment":
+        return this.handleAttachment(record, capturedAt, lineOffset);
       case "assistant":
         this.handleAssistant(record, capturedAt);
         return true;
@@ -728,7 +790,7 @@ class ClaudeCodeHistoryParser {
     }
   }
 
-  private handleUser(record: Record<string, unknown>, capturedAt: number): void {
+  private handleUser(record: Record<string, unknown>, capturedAt: number, lineOffset: number): void {
     const message = record.message && typeof record.message === "object"
       ? record.message as Record<string, unknown>
       : null;
@@ -756,7 +818,70 @@ class ClaudeCodeHistoryParser {
       }
     }
 
-    this.startTurn(capturedAt);
+    if (record.isMeta || record.isSidechain) {
+      return;
+    }
+    const rawText = extractUserContentText(content, ["text"]);
+    const classified = rawText
+      ? classifyHarnessPrompt("claude", rawText, { meta: false })
+      : null;
+    if (classified?.harnessOnly) {
+      return;
+    }
+    const text = rawText ? extractOperatorText(classified, rawText) : "";
+    const turn = this.startTurn(capturedAt);
+    if (!text) {
+      return;
+    }
+    const userMessage = boundUserMessage({
+      id: maybeString(record.uuid) ?? `user:${lineOffset}`,
+      sessionId: this.session.id,
+      turnId: turn.id,
+      index: this.blockIndex,
+      at: capturedAt,
+      placement: "opens_turn",
+      text,
+      ...(classified ? { prompt: classified } : {}),
+    });
+    this.emitEvent(capturedAt, {
+      event: "user:message",
+      sessionId: this.session.id,
+      message: userMessage,
+    });
+  }
+
+  private handleAttachment(record: Record<string, unknown>, capturedAt: number, lineOffset: number): boolean {
+    const attachment = isRecord(record.attachment) ? record.attachment : null;
+    const origin = isRecord(attachment?.origin) ? attachment.origin : null;
+    if (
+      attachment?.type !== "queued_command"
+      || origin?.kind !== "human"
+      || typeof attachment.prompt !== "string"
+    ) {
+      return false;
+    }
+    const classified = classifyHarnessPrompt("claude", attachment.prompt, { meta: false });
+    const text = extractOperatorText(classified, attachment.prompt);
+    if (!text) {
+      return false;
+    }
+    const at = extractRecordTimestamp(attachment) ?? capturedAt;
+    const userMessage = boundUserMessage({
+      id: maybeString(record.uuid) ?? maybeString(attachment.id) ?? `user:${lineOffset}`,
+      sessionId: this.session.id,
+      turnId: this.currentTurn?.id ?? null,
+      index: this.currentTurn ? this.blockIndex : 0,
+      at,
+      placement: this.currentTurn ? "mid_turn" : "opens_turn",
+      text,
+      ...(classified ? { prompt: classified } : {}),
+    });
+    this.emitEvent(at, {
+      event: "user:message",
+      sessionId: this.session.id,
+      message: userMessage,
+    });
+    return true;
   }
 
   private handleAssistant(record: Record<string, unknown>, capturedAt: number): void {
@@ -1243,6 +1368,7 @@ class ClaudeCodeHistoryParser {
 class PiHistoryParser {
   private readonly events: HistorySessionEvent[] = [];
   private currentTurn: Turn | null = null;
+  private userOpenedTurn = false;
   private turnCounter = 0;
   private blockIndex = 0;
   private lineCount = 0;
@@ -1261,8 +1387,8 @@ class PiHistoryParser {
     parsedLineCount: number;
     skippedLineCount: number;
   } {
-    const lines = content.split(/\r?\n/u);
-    lines.forEach((line, index) => {
+    const lines = splitLinesWithByteOffsets(content);
+    lines.forEach(({ line, byteOffset }, index) => {
       const trimmed = line.trim();
       if (!trimmed) return;
       this.lineCount += 1;
@@ -1280,7 +1406,7 @@ class PiHistoryParser {
       }
 
       const capturedAt = extractRecordTimestamp(record) ?? this.baseTimestampMs + index;
-      if (this.handleRecord(record, capturedAt)) {
+      if (this.handleRecord(record, capturedAt, byteOffset)) {
         this.parsedLineCount += 1;
       } else {
         this.skippedLineCount += 1;
@@ -1299,7 +1425,7 @@ class PiHistoryParser {
     };
   }
 
-  private handleRecord(record: Record<string, unknown>, capturedAt: number): boolean {
+  private handleRecord(record: Record<string, unknown>, capturedAt: number, lineOffset: number): boolean {
     const type = maybeString(record.type);
     if (type === "session") {
       this.applySessionRecord(record, capturedAt);
@@ -1331,6 +1457,29 @@ class PiHistoryParser {
       return true;
     }
     if (role === "user") {
+      const rawText = extractUserContentText(message.content, ["text"]);
+      const text = rawText?.trim() ?? "";
+      if (text) {
+        const isMidTurn = this.currentTurn !== null;
+        const turn = isMidTurn ? this.currentTurn! : this.startTurn(capturedAt);
+        if (!isMidTurn) {
+          this.userOpenedTurn = true;
+        }
+        const userMessage = boundUserMessage({
+          id: maybeString(record.id) ?? `user:${lineOffset}`,
+          sessionId: this.session.id,
+          turnId: turn.id,
+          index: this.blockIndex,
+          at: capturedAt,
+          placement: isMidTurn ? "mid_turn" : "opens_turn",
+          text,
+        });
+        this.emitEvent(capturedAt, {
+          event: "user:message",
+          sessionId: this.session.id,
+          message: userMessage,
+        });
+      }
       return true;
     }
     return false;
@@ -1373,11 +1522,16 @@ class PiHistoryParser {
     capturedAt: number,
   ): void {
     this.applyAssistantMetadata(record, message, capturedAt);
-    if (this.currentTurn) {
-      this.endTurn(this.currentTurn, capturedAt);
+    let turn: Turn;
+    if (this.currentTurn && this.userOpenedTurn) {
+      turn = this.currentTurn;
+      this.userOpenedTurn = false;
+    } else {
+      if (this.currentTurn) {
+        this.endTurn(this.currentTurn, capturedAt);
+      }
+      turn = this.startTurn(capturedAt);
     }
-
-    const turn = this.startTurn(capturedAt);
     const content = Array.isArray(message.content) ? message.content : [];
     let hasOpenToolCall = false;
 
@@ -1498,6 +1652,7 @@ class PiHistoryParser {
   private endTurn(turn: Turn, capturedAt: number): void {
     if (this.currentTurn?.id !== turn.id) return;
     this.currentTurn = null;
+    this.userOpenedTurn = false;
     turn.status = "completed";
     turn.endedAt = new Date(capturedAt).toISOString();
     this.emitEvent(capturedAt, {
@@ -1645,6 +1800,14 @@ class CodexHistoryParser {
   private planType: string | undefined;
   private quotaWindows: CodexQuotaWindowObservation[] = [];
   private codexHostMetadataRaw = new Set<string>();
+  private turnHasOpener = false;
+  private seenCodexNativeUserIds = new Set<string>();
+  private pendingCodexUserPairs: Array<{
+    source: "response_item" | "event_msg";
+    text: string;
+    nativeId: string | null;
+    eventIndex: number;
+  }> = [];
 
   constructor(
     private readonly session: Session,
@@ -1657,14 +1820,14 @@ class CodexHistoryParser {
     parsedLineCount: number;
     skippedLineCount: number;
   } {
-    const lines = content.split(/\r?\n/u);
+    const lines = splitLinesWithByteOffsets(content);
     let parsedLineCount = 0;
     let skippedLineCount = 0;
     let lineCount = 0;
     let lastCapturedAt = this.baseTimestampMs;
 
     for (let index = 0; index < lines.length; index += 1) {
-      const rawLine = lines[index];
+      const { line: rawLine, byteOffset } = lines[index]!;
       const trimmed = rawLine.trim();
       if (!trimmed) {
         continue;
@@ -1687,7 +1850,7 @@ class CodexHistoryParser {
 
       const capturedAt = extractRecordTimestamp(record) ?? (this.baseTimestampMs + index);
       lastCapturedAt = capturedAt;
-      if (this.handleRecord(record, capturedAt)) {
+      if (this.handleRecord(record, capturedAt, byteOffset)) {
         parsedLineCount += 1;
       } else {
         skippedLineCount += 1;
@@ -1706,7 +1869,7 @@ class CodexHistoryParser {
     };
   }
 
-  private handleRecord(record: Record<string, unknown>, capturedAt: number): boolean {
+  private handleRecord(record: Record<string, unknown>, capturedAt: number, lineOffset: number): boolean {
     const type = maybeString(record.type);
     if (!type) {
       return false;
@@ -1720,10 +1883,10 @@ class CodexHistoryParser {
         this.handleTurnContext(record, capturedAt);
         return true;
       case "event_msg":
-        this.handleEventMessage(record, capturedAt);
+        this.handleEventMessage(record, capturedAt, lineOffset);
         return true;
       case "response_item":
-        this.handleResponseItem(record, capturedAt);
+        this.handleResponseItem(record, capturedAt, lineOffset);
         return true;
       case "compacted":
         return true;
@@ -1801,7 +1964,7 @@ class CodexHistoryParser {
     }
   }
 
-  private handleEventMessage(record: Record<string, unknown>, capturedAt: number): void {
+  private handleEventMessage(record: Record<string, unknown>, capturedAt: number, lineOffset: number): void {
     const payload = isRecord(record.payload) ? record.payload : {};
     const eventType = maybeString(payload.type);
     if (!eventType) {
@@ -1814,9 +1977,22 @@ class CodexHistoryParser {
         this.startTurn(startedAt, maybeString(payload.turn_id));
         break;
       }
-      case "user_message":
-        this.ensureTurn(capturedAt);
+      case "user_message": {
+        const turn = this.ensureTurn(capturedAt);
+        const rawText = maybeString(payload.message);
+        if (rawText) {
+          const nativeId = maybeString(payload.id) ?? maybeString(record.id) ?? null;
+          this.emitCodexUserMessage(
+            turn,
+            rawText,
+            capturedAt,
+            nativeId ?? `user:${lineOffset}`,
+            nativeId,
+            "event_msg",
+          );
+        }
         break;
+      }
       case "agent_message": {
         const message = maybeString(payload.message);
         if (message) {
@@ -1846,7 +2022,7 @@ class CodexHistoryParser {
     }
   }
 
-  private handleResponseItem(record: Record<string, unknown>, capturedAt: number): void {
+  private handleResponseItem(record: Record<string, unknown>, capturedAt: number, lineOffset: number): void {
     const payload = isRecord(record.payload) ? record.payload : {};
     const itemType = maybeString(payload.type);
     if (!itemType) {
@@ -1855,7 +2031,7 @@ class CodexHistoryParser {
 
     switch (itemType) {
       case "message":
-        this.handleResponseMessage(payload, capturedAt);
+        this.handleResponseMessage(payload, capturedAt, lineOffset);
         break;
       case "reasoning":
         this.handleReasoning(payload, capturedAt);
@@ -1881,8 +2057,30 @@ class CodexHistoryParser {
     }
   }
 
-  private handleResponseMessage(payload: Record<string, unknown>, capturedAt: number): void {
+  private handleResponseMessage(payload: Record<string, unknown>, capturedAt: number, lineOffset: number): void {
     const role = maybeString(payload.role);
+    if (role === "user") {
+      const rawText = extractUserContentText(payload.content, ["input_text", "text"]);
+      if (!rawText) {
+        return;
+      }
+      const classified = classifyHarnessPrompt("codex", rawText);
+      const text = (classified?.words ?? rawText).trim();
+      if (!text) {
+        return;
+      }
+      const turn = this.ensureTurn(capturedAt);
+      const nativeId = maybeString(payload.id) ?? null;
+      this.emitCodexUserMessage(
+        turn,
+        rawText,
+        capturedAt,
+        nativeId ?? `user:${lineOffset}`,
+        nativeId,
+        "response_item",
+      );
+      return;
+    }
     if (role !== "assistant") {
       return;
     }
@@ -1893,6 +2091,87 @@ class CodexHistoryParser {
     }
 
     this.appendCodexAssistantText(capturedAt, text);
+  }
+
+  private emitCodexUserMessage(
+    turn: Turn,
+    rawText: string,
+    capturedAt: number,
+    id: string,
+    nativeId: string | null,
+    source: "response_item" | "event_msg",
+  ): void {
+    const classified = classifyHarnessPrompt("codex", rawText);
+    const text = extractOperatorText(classified, rawText);
+    if (!text) {
+      return;
+    }
+
+    // 1. Exact native ID already seen in this turn (even across assistant blocks):
+    //    consume any pending counterpart and keep the original observation in place.
+    if (nativeId && this.seenCodexNativeUserIds.has(nativeId)) {
+      const exactIdx = this.pendingCodexUserPairs.findIndex(
+        (entry) => entry.source !== source && entry.nativeId === nativeId,
+      );
+      if (exactIdx >= 0) {
+        this.pendingCodexUserPairs.splice(exactIdx, 1);
+      }
+      return;
+    }
+
+    // 2. Pair by exact native ID first, then by text ONLY when at least one side
+    //    lacks a native ID (never collapse two conflicting known native IDs).
+    let pairIndex = nativeId
+      ? this.pendingCodexUserPairs.findIndex(
+          (entry) => entry.source !== source && entry.nativeId === nativeId,
+        )
+      : -1;
+    if (pairIndex < 0) {
+      pairIndex = this.pendingCodexUserPairs.findIndex(
+        (entry) =>
+          entry.source !== source
+          && entry.text === text
+          && (!nativeId || !entry.nativeId),
+      );
+    }
+
+    if (pairIndex >= 0) {
+      const matched = this.pendingCodexUserPairs[pairIndex]!;
+      this.pendingCodexUserPairs.splice(pairIndex, 1);
+      if (nativeId && !matched.nativeId) {
+        const stored = this.events[matched.eventIndex]?.event;
+        if (stored?.event === "user:message") {
+          stored.message = boundUserMessage({ ...stored.message, id: nativeId });
+        }
+        this.seenCodexNativeUserIds.add(nativeId);
+      }
+      return;
+    }
+
+    const placement = !this.turnHasOpener && this.blockIndex === 0
+      ? "opens_turn"
+      : "mid_turn";
+    this.turnHasOpener = true;
+    const userMessage = boundUserMessage({
+      id,
+      sessionId: this.session.id,
+      turnId: turn.id,
+      index: this.blockIndex,
+      at: capturedAt,
+      placement,
+      text,
+      ...(classified ? { prompt: classified } : {}),
+    });
+    const eventIndex = this.events.length;
+    this.emitEvent(capturedAt, {
+      event: "user:message",
+      sessionId: this.session.id,
+      message: userMessage,
+    });
+    if (nativeId) {
+      this.seenCodexNativeUserIds.add(nativeId);
+    }
+    this.pendingCodexUserPairs.push({ source, text, nativeId, eventIndex });
   }
 
   private handleReasoning(payload: Record<string, unknown>, capturedAt: number): void {
@@ -2138,6 +2417,9 @@ class CodexHistoryParser {
 
     this.turnCounter += 1;
     this.blockIndex = 0;
+    this.turnHasOpener = false;
+    this.seenCodexNativeUserIds.clear();
+    this.pendingCodexUserPairs = [];
     this.blockById.clear();
     this.toolBlockMap.clear();
     this.assistantMessageTextThisTurn.clear();
@@ -2183,6 +2465,9 @@ class CodexHistoryParser {
     });
 
     this.currentTurn = null;
+    this.turnHasOpener = false;
+    this.seenCodexNativeUserIds.clear();
+    this.pendingCodexUserPairs = [];
     this.blockById.clear();
     this.toolBlockMap.clear();
     this.assistantMessageTextThisTurn.clear();
@@ -2285,6 +2570,7 @@ class CodexHistoryParser {
       index: this.blockIndex,
     } as T;
     this.blockIndex += 1;
+    this.pendingCodexUserPairs = [];
     turn.blocks.push(block);
     this.blockById.set(block.id, block);
 

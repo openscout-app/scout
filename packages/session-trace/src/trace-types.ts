@@ -13,6 +13,7 @@ import type {
   ReasoningBlock,
   Turn,
   TurnState,
+  UserMessage,
   FileBlock,
   ErrorBlock,
   FileChangeAction,
@@ -49,6 +50,7 @@ export type {
   ToolCallAction,
   Turn,
   TurnState,
+  UserMessage,
 };
 
 export interface SequencedSessionEvent {
@@ -60,6 +62,7 @@ export interface SequencedSessionEvent {
 export type SessionTraceEvent =
   | { event: "session:update"; session: Session }
   | { event: "session:closed"; sessionId: string }
+  | { event: "user:message"; sessionId: string; message: UserMessage }
   | { event: "turn:start"; sessionId: string; turn: Turn }
   | { event: "turn:end"; sessionId: string; turnId: string; status: Turn["status"] }
   | { event: "turn:error"; sessionId: string; turnId: string; message: string }
