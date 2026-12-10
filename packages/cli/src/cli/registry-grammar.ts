@@ -190,7 +190,7 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
   "card": node("--all --as= --clear-model --clear-permission-profile --clear-reasoning-effort --context-root= --display-name= --effort= --harness= --model= --name= --no-input --one-time --path= --permission-profile= --provider= --reasoning-effort= --restart", { "create": node(), "update": node(), "cleanup": node(), "retire": node() }),
   "watch": node("--as= --channel= --context-root= --conversation= --limit= --once --since="),
   "tail": node("--cwd= --debug --follow --kind= --limit= --no-transcripts --once --project= --query= --raw --session-id= --session= --since= --source= --transcripts --verbose"),
-  "who": node("--context-root= --machine="),
+  "who": node("--all --context-root= --limit= --machine="),
   "check": node("--machine= --since="),
   "recent": node("--machine= --since="),
   "hosts": node("--all"),
