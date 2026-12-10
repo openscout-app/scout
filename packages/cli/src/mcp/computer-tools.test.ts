@@ -74,7 +74,7 @@ function fakeComputerClient(): ScoutComputerClient {
 const OPENER_SEES = "The screen's opener will see what an acting joiner puts there, in its snapshots and recordings; it still cannot act in or read an app its own lease does not name.";
 
 describe("MCP scua_* tools", () => {
-  test("registers and executes all 18 scua_* tools", async () => {
+  test("registers and executes all 19 scua_* tools", async () => {
     const server = new McpServer({ name: "scout-computer-test", version: "0.0.1" });
     registerComputerTools(server, fakeComputerClient());
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -89,6 +89,7 @@ describe("MCP scua_* tools", () => {
         "scua_drive_note",
         "scua_drive_release",
         "scua_drive_status",
+        "scua_drive_wait",
         "scua_focus",
         "scua_inspect",
         "scua_layer_close",
@@ -388,6 +389,31 @@ describe("MCP scua_* tools", () => {
       expect(payload.agentConnected).toBe(false);
       expect(payload.startHint).toContain("scout computer start");
       expect(payload.startHint).toContain("direct=true");
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
+
+  test("scua_drive_wait forwards bounded wait options and SKILL.md documents scua_drive_note { line }", async () => {
+    const calls: Array<{ leaseId?: string; timeoutMs?: number }> = [];
+    const server = new McpServer({ name: "scout-computer-wait-test", version: "0.0.1" });
+    registerComputerTools(server, {
+      ...fakeComputerClient(),
+      async driveWait(opts = {}) {
+        calls.push({ leaseId: opts.leaseId, timeoutMs: opts.timeoutMs });
+        return { source: "scout-computer", ok: true, action: "drive_wait", leaseId: opts.leaseId ?? "drive-1", data: { consent: "active" }, at: 1 };
+      },
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test-client", version: "0.0.1" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const res = await client.callTool({ name: "scua_drive_wait", arguments: { leaseId: "drive-1", timeoutMs: 15_000 } });
+      expect(res.isError).toBe(false);
+      expect(calls).toEqual([{ leaseId: "drive-1", timeoutMs: 15_000 }]);
+      const skillText = await Bun.file(new URL("../../../../docs/skills/scout-computer/SKILL.md", import.meta.url)).text();
+      expect(skillText).toContain("scua_drive_note { line }");
+      expect(skillText).not.toContain("scua_drive_note { note }");
     } finally {
       await Promise.all([client.close(), server.close()]);
     }

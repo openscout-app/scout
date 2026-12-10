@@ -134,3 +134,26 @@ test("Agent Space distinguishes an old OS from an unexpected layer refusal", asy
   await refused.run();
   expect(JSON.parse(refused.lines[0]!).checks[4]).toMatchObject({ id: "agent_space", status: "warn" });
 });
+
+test("doctor fails host_agent with restart guidance when a stale ScoutComputer build is running", async () => {
+  const { run, lines } = fixture({
+    client: {
+      async status() {
+        return {
+          available: true,
+          agentConnected: true,
+          driveState: "idle",
+          permissions: { accessibility: "granted", screenRecording: "denied" },
+          build: { mismatch: true, detail: "Running Scout Computer agent predates the installed app bundle on disk." },
+        };
+      },
+    },
+  });
+  await run();
+  expect(JSON.parse(lines[0]!).checks[2]).toMatchObject({
+    id: "host_agent",
+    status: "fail",
+    detail: expect.stringContaining("buildMismatch=true"),
+    fix: expect.stringContaining("scout computer start"),
+  });
+});

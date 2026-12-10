@@ -30,7 +30,7 @@ export const SCOUT_MCP_LOCAL_DEFAULT_TOOLS = [
   "scua_browser_click", "scua_browser_fill", "scua_browser_resize", "scua_browser_screenshot",
   "scua_browser_tabs", "scua_browser_close",
   "scua_status",
-  "scua_drive_begin", "scua_drive_release",
+  "scua_drive_begin", "scua_drive_wait", "scua_drive_release",
   "scua_drive_status", "scua_drive_note",
   "scua_layer_open", "scua_layer_close",
   "scua_layer_status", "scua_layer_snapshot",

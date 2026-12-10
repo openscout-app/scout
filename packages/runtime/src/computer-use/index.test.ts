@@ -406,4 +406,165 @@ describe("scout computer status", () => {
     expect(status.driveState).toBeUndefined();
     expect(h.runtime.map((entry) => entry.path)).toEqual(["/capabilities"]);
   });
+
+  test("transient capability failures are not cached as host_agent_unsupported and recover without a ritual status call", async () => {
+    let capCalls = 0;
+    const runtimeCalls: string[] = [];
+    const client = createScoutComputerClient({
+      keepAliveIntervalMs: 0,
+      runtimeRequestImpl: async (method, path) => {
+        runtimeCalls.push(`${method} ${path}`);
+        if (path === "/capabilities") {
+          capCalls += 1;
+          if (capCalls === 2) {
+            return { status: 503, body: { error: "host_agent_busy", retryable: true, detail: "Busy right now." } };
+          }
+          return {
+            status: 200,
+            body: { reachable: true, leased: true, methods: ["drive.begin", "drive.status", "screen.open", "screen.snapshot", "screen.focus", "pointer.click", "ui.inspect"] },
+          };
+        }
+        if (path === "/drive/begin") {
+          return { status: 200, body: { leaseId: LEASE, driveToken: TOKEN, consent: "active", screen: "agent", targets: ["agent-screen", "com.apple.Safari"], tiers: ["read", "act"] } };
+        }
+        if (path === "/screen/open") {
+          return { status: 200, body: { screenId: "screen-1", status: "open" } };
+        }
+        if (path === "/screen/snapshot") {
+          return { status: 200, body: { status: "captured", path: "/tmp/snap.png" } };
+        }
+        return { status: 200, body: {} };
+      },
+    });
+
+    let clock = 1_000;
+    const timedClient = createScoutComputerClient({
+      keepAliveIntervalMs: 0,
+      now: () => clock,
+      runtimeRequestImpl: async (method, path) => {
+        runtimeCalls.push(`${method} ${path}`);
+        if (path === "/capabilities") {
+          capCalls += 1;
+          if (capCalls === 2) {
+            return { status: 503, body: { error: "host_agent_busy", retryable: true, detail: "Busy right now." } };
+          }
+          return {
+            status: 200,
+            body: { reachable: true, leased: true, methods: ["drive.begin", "drive.status", "screen.open", "screen.snapshot", "screen.focus", "pointer.click", "ui.inspect"] },
+          };
+        }
+        if (path === "/drive/begin") {
+          return { status: 200, body: { leaseId: LEASE, driveToken: TOKEN, consent: "active", screen: "agent", targets: ["agent-screen", "com.apple.Safari"], tiers: ["read", "act"] } };
+        }
+        if (path === "/screen/open") return { status: 200, body: { screenId: "screen-1", status: "open" } };
+        if (path === "/screen/snapshot") return { status: 200, body: { status: "captured", path: "/tmp/snap.png" } };
+        return { status: 200, body: {} };
+      },
+    });
+    void client;
+    const begun = await timedClient.driveBegin({ task: "QA", targets: ["agent-screen", "com.apple.Safari"], tiers: ["read", "act"] });
+    expect(begun.ok).toBe(true);
+    expect((begun.data as { next?: string }).next).toContain("scua_layer_open");
+    await timedClient.layerOpen({ apps: ["com.apple.Safari"] });
+
+    // Advance past 5s TTL so the next call re-probes /capabilities and hits a transient 503 busy error.
+    clock += 10_000;
+    const failed = await timedClient.layerSnapshot();
+    expect(failed.ok).toBe(false);
+    expect((failed.data as { code?: string; retryable?: boolean })).toMatchObject({ code: "host_agent_busy", retryable: true });
+
+    // Immediate retry (same timestamp!) MUST NOT hit a cached failure and MUST succeed without calling status().
+    const recovered = await timedClient.layerSnapshot();
+    expect(recovered.ok).toBe(true);
+    expect(capCalls).toBe(3);
+  });
+
+  test("driveWait polls pending consent until active, handles refusal, and returns retryable lease_pending on timeout", async () => {
+    let clock = 10_000;
+    let poll = 0;
+    const client = createScoutComputerClient({
+      keepAliveIntervalMs: 0,
+      now: () => clock,
+      sleep: async (ms) => { clock += ms; },
+      runtimeRequestImpl: async (_method, path) => {
+        if (path === "/capabilities") {
+          return { status: 200, body: { reachable: true, leased: true, methods: ["drive.begin", "drive.status", "ui.inspect", "screen.open", "screen.focus"] } };
+        }
+        if (path === "/drive/begin") {
+          return { status: 200, body: { leaseId: LEASE, driveToken: TOKEN, consent: "pending", screen: "agent", targets: ["agent-screen", "com.apple.Safari"], tiers: ["read", "act"] } };
+        }
+        if (path === "/drive/status") {
+          poll += 1;
+          return {
+            status: 200,
+            body: {
+              state: poll >= 3 ? "driving" : "idle",
+              leases: [{ leaseId: LEASE, status: poll >= 3 ? "driving" : "pending", consent: poll >= 3 ? "active" : "pending", held: true }],
+            },
+          };
+        }
+        if (path === "/inspect") {
+          return { status: 403, body: { error: "target_not_covered", detail: "This lease does not cover the live screen." } };
+        }
+        if (path === "/screen/open") return { status: 200, body: { screenId: "screen-1", status: "open" } };
+        if (path === "/screen/focus") return { status: 200, body: { status: "focused", screenId: "screen-1", windowId: "7" } };
+        return { status: 200, body: {} };
+      },
+    });
+    const begun = await client.driveBegin({ task: "QA", targets: ["agent-screen", "com.apple.Safari"], tiers: ["read", "act"] });
+    expect(begun.ok).toBe(true);
+    const waited = await client.driveWait!({ timeoutMs: 5_000, pollIntervalMs: 200 });
+    expect(waited.ok).toBe(true);
+    expect((waited.data as { consent?: string; next?: string })).toMatchObject({ consent: "active" });
+    expect((waited.data as { next?: string }).next).toContain("scua_layer_open");
+
+    // Pre-open inspect enriches target_not_covered with explicit Agent Screen guidance.
+    const preOpen = await client.inspect({ bundleId: "com.apple.Safari" });
+    expect(preOpen.ok).toBe(false);
+    expect((preOpen.data as { code?: string; agentScreenReady?: boolean; next?: string })).toMatchObject({
+      code: "target_not_covered",
+      agentScreenReady: false,
+    });
+    expect((preOpen.data as { next?: string }).next).toContain("scua_layer_open");
+
+    // Once Agent Screen is open, focus routes to /screen/focus instead of live /activate.
+    await client.layerOpen({ apps: ["com.apple.Safari"] });
+    const focused = await client.focus({ bundleId: "com.apple.Safari", windowId: 7 });
+    expect(focused.ok).toBe(true);
+    expect((focused.data as { status?: string })).toMatchObject({ status: "focused" });
+  });
+
+  test("status detects running-vs-installed ScoutComputer build mismatch", async () => {
+    const client = createScoutComputerClient({
+      keepAliveIntervalMs: 0,
+      statMtimeMs: async () => 1_800_000_010_000,
+      agentCallImpl: async () => ({ ok: true, result: { accessibility: "granted", screenRecording: "denied" } }),
+      runtimeRequestImpl: async (_method, path) => {
+        if (path === "/capabilities") {
+          return {
+            status: 200,
+            body: {
+              reachable: true,
+              leased: true,
+              methods: ["drive.begin", "drive.status"],
+              agentBuild: {
+                bundlePath: "/Applications/Scout.app/Contents/Library/LoginItems/ScoutComputer.app/Contents/Helpers/ScoutComputerAgent.app",
+                binaryMtimeMs: 1_800_000_000_000,
+                pid: 58903,
+              },
+            },
+          };
+        }
+        return { status: 200, body: { state: "idle", leases: [] } };
+      },
+    });
+    const status = await client.status();
+    expect(status.build).toMatchObject({
+      mismatch: true,
+      binaryMtimeMs: 1_800_000_000_000,
+      installedMtimeMs: 1_800_000_010_000,
+      pid: 58903,
+    });
+    expect(status.build?.detail).toContain("predates the installed app bundle");
+  });
 });
