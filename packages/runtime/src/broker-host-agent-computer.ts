@@ -69,6 +69,22 @@ export type HostAgentComputerCaller = {
   policy?: ComputerPolicy;
 };
 
+export const BROWSER_LEASE_DEFAULTS = Object.freeze({
+  /** Auto-release a browser supervision lease if no browser action touches it for 90 seconds. */
+  idleMs: 90_000,
+  /** Hard maximum lifetime for a browser supervision lease (10 minutes). */
+  maxMs: 10 * 60_000,
+  /** Default cap on simultaneous runtime-owned browser supervision leases on this host. */
+  maxConcurrent: 4,
+});
+
+export type BrowserLeaseLifecycleConfig = {
+  idleMs?: number;
+  maxMs?: number;
+  maxConcurrent?: number;
+  now?: () => number;
+};
+
 export type HostAgentComputerDeps = {
   /** One call to the agent on the held connection. */
   call?: HeldAgentCall;
@@ -80,6 +96,8 @@ export type HostAgentComputerDeps = {
   launcher?: ScoutComputerLauncher | null;
   /** Optional policy provider (e.g. `() => operatorHub.computerPolicy()`). */
   policy?: () => ComputerPolicy;
+  /** Optional browser supervision lease lifecycle limits and clock (for tests). */
+  browserLease?: BrowserLeaseLifecycleConfig;
 };
 
 export type HostAgentComputer = {
@@ -837,7 +855,18 @@ const WM_OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
 
 const ALL_OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({ ...OPERATIONS, ...ALLOWANCE_OPERATIONS, ...WM_OPERATIONS });
 
-const DRIVE_ROUTES = ["GET /capabilities", "POST /start", "GET /drive/status", "POST /drive/begin", "POST /drive/touch", "POST /drive/release"] as const;
+const DRIVE_ROUTES = [
+  "GET /capabilities",
+  "POST /start",
+  "GET /drive/status",
+  "POST /drive/begin",
+  "POST /drive/touch",
+  "POST /drive/release",
+  "GET /browser-lease/status",
+  "POST /browser-lease/acquire",
+  "POST /browser-lease/note",
+  "POST /browser-lease/release",
+] as const;
 
 /** Every route of the family, as "METHOD /v1/host-agent/computer/...". */
 export const HOST_AGENT_COMPUTER_ROUTES: readonly string[] = Object.freeze(
@@ -975,6 +1004,7 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     // The agent cancels a connection's leases when the connection closes, and
     // a restarted agent may have different methods.
     methodsGeneration += 1;
+    clearBrowserLeasesLocal();
     secrets.clear();
     methods = null;
     agentBuild = undefined;
@@ -1124,6 +1154,7 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
       key === "POST /start"
       || key === "GET /capabilities"
       || key === "GET /drive/status"
+      || key === "GET /browser-lease/status"
       || key === "GET /allowances"
       || key === "GET /wm/windows"
       || key === "POST /windows/order"
@@ -1132,6 +1163,9 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     }
     if (key === "POST /drive/begin") {
       return input?.screen === "live" ? "live_desktop" : "agent_screen";
+    }
+    if (key.startsWith("POST /browser-lease/")) {
+      return "agent_screen";
     }
     if (key.startsWith("POST /screen/") || key === "POST /record/stop") {
       return "agent_screen";
@@ -1482,6 +1516,490 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     }
   }
 
+  function parseEnvBoundInt(name: string, fallback: number, min: number, max: number): number {
+    const raw = process.env[name];
+    if (!raw || !raw.trim()) return fallback;
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, Math.round(n)));
+  }
+
+  const browserLeaseIdleMs = deps.browserLease?.idleMs
+    ?? parseEnvBoundInt("SCOUT_BROWSER_SUPERVISION_IDLE_MS", BROWSER_LEASE_DEFAULTS.idleMs, 5_000, 600_000);
+  const browserLeaseMaxMs = deps.browserLease?.maxMs
+    ?? parseEnvBoundInt("SCOUT_BROWSER_SUPERVISION_MAX_MS", BROWSER_LEASE_DEFAULTS.maxMs, 30_000, 3_600_000);
+  const browserLeaseMaxConcurrent = deps.browserLease?.maxConcurrent
+    ?? parseEnvBoundInt("SCOUT_BROWSER_SUPERVISION_MAX_CONCURRENT", BROWSER_LEASE_DEFAULTS.maxConcurrent, 1, 16);
+  const browserLeaseNow = deps.browserLease?.now ?? (() => Date.now());
+
+  type BrowserLeaseBounds = { x: number; y: number; width: number; height: number };
+  type HeldBrowserLease = {
+    key: string;
+    driverId: string;
+    profile: string;
+    leaseId: string;
+    screenId?: string;
+    pip: boolean;
+    windowBounds?: BrowserLeaseBounds;
+    acquiredAt: number;
+    lastActivityAt: number;
+    maxExpiresAt: number;
+    timer?: ReturnType<typeof setTimeout>;
+  };
+
+  const browserLeases = new Map<string, HeldBrowserLease>();
+  const browserLeaseAcquires = new Map<string, Promise<HostAgentComputerAnswer>>();
+
+  function clearBrowserLeasesLocal(): void {
+    for (const entry of browserLeases.values()) {
+      if (entry.timer) clearTimeout(entry.timer);
+    }
+    browserLeases.clear();
+  }
+
+  function browserLeaseKey(input: Fields): { key: string; driverId: string; profile: string } {
+    const rawDriver = text(input, "driverId", { max: 128 }) ?? "scout-cli";
+    const rawProfile = text(input, "profile", { max: 128 }) ?? "default";
+    const driverId = rawDriver.trim() || "scout-cli";
+    const profile = rawProfile.trim() || "default";
+    return { key: `${driverId}::${profile}`, driverId, profile };
+  }
+
+  function parseScreenBounds(raw: Record<string, string> | undefined): BrowserLeaseBounds | undefined {
+    if (!raw) return undefined;
+    const x = Number(raw.originX);
+    const y = Number(raw.originY);
+    const width = Number(raw.width);
+    const height = Number(raw.height);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+      return undefined;
+    }
+    return { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) };
+  }
+
+  function browserLeasePayload(entry: HeldBrowserLease, reused: boolean): Record<string, unknown> {
+    return {
+      ok: true,
+      reused,
+      key: entry.key,
+      driverId: entry.driverId,
+      profile: entry.profile,
+      leaseId: entry.leaseId,
+      ...(entry.screenId ? { screenId: entry.screenId } : {}),
+      pip: entry.pip,
+      ...(entry.windowBounds ? { windowBounds: entry.windowBounds } : {}),
+      acquiredAt: entry.acquiredAt,
+      lastActivityAt: entry.lastActivityAt,
+      expiresAt: entry.maxExpiresAt,
+      idleExpiresAt: Math.min(entry.maxExpiresAt, entry.lastActivityAt + browserLeaseIdleMs),
+      limits: {
+        idleMs: browserLeaseIdleMs,
+        maxMs: browserLeaseMaxMs,
+        maxConcurrent: browserLeaseMaxConcurrent,
+      },
+    };
+  }
+
+  async function teardownBrowserLease(
+    entry: HeldBrowserLease,
+    outcome: "done" | "failed" | "cancelled",
+    summary: string,
+  ): Promise<void> {
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = undefined;
+    }
+    if (browserLeases.get(entry.key) === entry) {
+      browserLeases.delete(entry.key);
+    }
+    const heldEntry = held.get(entry.leaseId);
+    if (!heldEntry) return;
+    if (entry.screenId) {
+      await call!("screen.close", {
+        leaseId: entry.leaseId,
+        leaseSecret: heldEntry.secret,
+        screenId: entry.screenId,
+      }, { timeoutMs: 5_000 }).catch(() => {});
+    }
+    await call!("drive.release", {
+      leaseId: entry.leaseId,
+      leaseSecret: heldEntry.secret,
+      outcome,
+      summary,
+    }, { timeoutMs: 5_000 }).catch(() => {});
+    secrets.delete(entry.leaseId);
+  }
+
+  function scheduleBrowserLeaseTimer(entry: HeldBrowserLease): void {
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = undefined;
+    }
+    const at = browserLeaseNow();
+    const idleAt = entry.lastActivityAt + browserLeaseIdleMs;
+    const deadline = Math.min(entry.maxExpiresAt, idleAt);
+    const delay = Math.max(10, deadline - at);
+    const summary = entry.maxExpiresAt <= idleAt ? "max_ttl_reached" : "idle_timeout";
+    const timer = setTimeout(() => {
+      if (browserLeases.get(entry.key) !== entry) return;
+      void teardownBrowserLease(entry, "done", summary);
+    }, delay);
+    timer.unref?.();
+    entry.timer = timer;
+  }
+
+  async function sweepBrowserLeases(): Promise<void> {
+    const at = browserLeaseNow();
+    const expired: Array<{ entry: HeldBrowserLease; summary: string }> = [];
+    for (const entry of browserLeases.values()) {
+      if (!held.has(entry.leaseId)) {
+        if (entry.timer) clearTimeout(entry.timer);
+        browserLeases.delete(entry.key);
+        continue;
+      }
+      if (at >= entry.maxExpiresAt) {
+        expired.push({ entry, summary: "max_ttl_reached" });
+      } else if (at - entry.lastActivityAt >= browserLeaseIdleMs) {
+        expired.push({ entry, summary: "idle_timeout" });
+      }
+    }
+    for (const { entry, summary } of expired) {
+      await teardownBrowserLease(entry, "done", summary);
+    }
+  }
+
+  async function reconcileBrowserLeasesWithAgent(): Promise<void> {
+    if (browserLeases.size === 0) return;
+    const reply = await call!("drive.status", {}, { timeoutMs: 3_000 }).catch(() => null);
+    if (!reply?.ok) return;
+    const field = parsed(reply.result ?? {}, "snapshot");
+    const snapshot = field.value && typeof field.value === "object" && !Array.isArray(field.value)
+      ? field.value as Fields
+      : null;
+    if (!snapshot || !Array.isArray(snapshot.leases)) return;
+    const liveIds = new Set<string>();
+    for (const raw of snapshot.leases) {
+      const lease = leaseSummary(raw);
+      if (lease && typeof lease.leaseId === "string" && (lease.status === "driving" || lease.status === "pending")) {
+        liveIds.add(lease.leaseId);
+      }
+    }
+    for (const entry of [...browserLeases.values()]) {
+      if (!liveIds.has(entry.leaseId)) {
+        if (entry.timer) clearTimeout(entry.timer);
+        browserLeases.delete(entry.key);
+        secrets.delete(entry.leaseId);
+      }
+    }
+  }
+
+  async function browserLeaseStatus(): Promise<HostAgentComputerAnswer> {
+    await sweepBrowserLeases();
+    const leases = [...browserLeases.values()].map((entry) => ({
+      key: entry.key,
+      driverId: entry.driverId,
+      profile: entry.profile,
+      leaseId: entry.leaseId,
+      ...(entry.screenId ? { screenId: entry.screenId } : {}),
+      pip: entry.pip,
+      ...(entry.windowBounds ? { windowBounds: entry.windowBounds } : {}),
+      acquiredAt: entry.acquiredAt,
+      lastActivityAt: entry.lastActivityAt,
+      expiresAt: entry.maxExpiresAt,
+      idleExpiresAt: Math.min(entry.maxExpiresAt, entry.lastActivityAt + browserLeaseIdleMs),
+    }));
+    return {
+      status: 200,
+      body: scrubbed({
+        leases,
+        activeCount: leases.length,
+        limits: {
+          idleMs: browserLeaseIdleMs,
+          maxMs: browserLeaseMaxMs,
+          maxConcurrent: browserLeaseMaxConcurrent,
+        },
+      }),
+    };
+  }
+
+  async function browserLeaseAcquire(
+    input: Fields,
+    caller?: HostAgentComputerCaller,
+  ): Promise<HostAgentComputerAnswer> {
+    const { key, driverId, profile } = browserLeaseKey(input);
+    const rawNote = typeof input.note === "string" && input.note.trim() ? input.note : "Browser session";
+    const note = normalizeDriveNoteLine(rawNote);
+    const noteLine = note.line || "Browser session";
+    const pip = input.pip === false ? false : true;
+    const targetBundleId = text(input, "targetBundleId", { max: 255 });
+    const rawConsentWait = input.consentWaitMs;
+    const consentWaitMs = typeof rawConsentWait === "number" && Number.isFinite(rawConsentWait) && rawConsentWait >= 0
+      ? Math.min(Math.round(rawConsentWait), 30_000)
+      : 30_000;
+
+    const existingFlight = browserLeaseAcquires.get(key);
+    if (existingFlight) {
+      const prior = await existingFlight;
+      if (prior.status === 200) {
+        const entry = browserLeases.get(key);
+        const heldEntry = entry ? held.get(entry.leaseId) : undefined;
+        if (entry && heldEntry) {
+          entry.lastActivityAt = browserLeaseNow();
+          scheduleBrowserLeaseTimer(entry);
+          await call!("drive.touch", { leaseId: entry.leaseId, leaseSecret: heldEntry.secret, watchActivity: noteLine }, { timeoutMs: 5_000 }).catch(() => {});
+          return { status: 200, body: scrubbed(browserLeasePayload(entry, true)) };
+        }
+      }
+      return prior;
+    }
+
+    const work = (async (): Promise<HostAgentComputerAnswer> => {
+      await sweepBrowserLeases();
+
+      const existing = browserLeases.get(key);
+      if (existing) {
+        const heldEntry = held.get(existing.leaseId);
+        if (heldEntry && browserLeaseNow() < existing.maxExpiresAt) {
+          const touchReply = await call!("drive.touch", {
+            leaseId: existing.leaseId,
+            leaseSecret: heldEntry.secret,
+            watchActivity: noteLine,
+          }, { timeoutMs: 5_000 });
+          if (touchReply.ok && (touchReply.result?.status ?? "driving") === "driving") {
+            existing.lastActivityAt = browserLeaseNow();
+            scheduleBrowserLeaseTimer(existing);
+            return { status: 200, body: scrubbed(browserLeasePayload(existing, true)) };
+          }
+          // Existing lease is no longer active on Scout Computer; drop and re-acquire cleanly.
+          if (existing.timer) clearTimeout(existing.timer);
+          browserLeases.delete(key);
+          secrets.delete(existing.leaseId);
+        } else {
+          await teardownBrowserLease(existing, "done", "max_ttl_reached");
+        }
+      }
+
+      if (browserLeases.size >= browserLeaseMaxConcurrent) {
+        await reconcileBrowserLeasesWithAgent();
+      }
+      if (browserLeases.size >= browserLeaseMaxConcurrent) {
+        const active = [...browserLeases.values()].map((entry) => ({
+          key: entry.key,
+          driverId: entry.driverId,
+          profile: entry.profile,
+          leaseId: entry.leaseId,
+          acquiredAt: entry.acquiredAt,
+          expiresAt: entry.maxExpiresAt,
+        }));
+        return {
+          status: 429,
+          body: scrubbed({
+            error: "browser_lease_limit",
+            retryable: true,
+            limit: browserLeaseMaxConcurrent,
+            active,
+            detail: `At parallel browser supervision lease limit (${active.length}/${browserLeaseMaxConcurrent}). Close an active browser session or raise SCOUT_BROWSER_SUPERVISION_MAX_CONCURRENT.`,
+            next: "Close an open browser session with scua_browser_close(scope='browser') or `scout browser close --scope browser`.",
+          }),
+        };
+      }
+
+      const missing = await leasedAgent("drive.begin", { autoStart: true, input, caller });
+      if (missing) return missing;
+
+      const targets = targetBundleId ? [targetBundleId, "agent-screen"] : ["agent-screen"];
+      const beginReply = await call!("drive.begin", {
+        task: noteLine,
+        agent: driverId,
+        mode: "background",
+        targets: targets.join(","),
+        tiers: "read,act",
+        screen: "agent",
+      }, { timeoutMs: 10_000 });
+      if (!beginReply.ok) return refused(beginReply);
+
+      const beginResult = beginReply.result ?? {};
+      let lease: Record<string, unknown> | null = null;
+      try { lease = leaseSummary(JSON.parse(beginResult.lease ?? "null")); } catch { lease = null; }
+      const leaseId = typeof lease?.leaseId === "string" ? lease.leaseId : undefined;
+      const secret = beginResult.leaseSecret;
+      let consent: string | undefined = beginResult.consent === "pending" || beginResult.consent === "active"
+        ? beginResult.consent
+        : undefined;
+      if (!leaseId || !secret || !consent) {
+        if (leaseId) {
+          await call!("drive.release", { leaseId, outcome: "cancelled", ...(secret ? { leaseSecret: secret } : {}) }, { timeoutMs: 5_000 }).catch(() => {});
+        }
+        return {
+          status: 502,
+          body: { error: "host_agent_error", detail: "Scout Computer began a browser lease without a lease id, secret, or consent state." },
+        };
+      }
+
+      const driveToken = randomBytes(32).toString("base64url");
+      const acquiredAt = browserLeaseNow();
+      held.set(leaseId, {
+        secret,
+        tokenHash: hashToken(driveToken),
+        screen: "agent",
+        agent: driverId,
+        begunAt: acquiredAt,
+        pendingAtBegin: consent === "pending",
+      });
+
+      if (consent === "pending" && consentWaitMs > 0) {
+        const deadline = Date.now() + consentWaitMs;
+        while (Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          const statusReply = await call!("drive.status", {}, { timeoutMs: 5_000 }).catch(() => null);
+          if (!statusReply?.ok) continue;
+          const field = parsed(statusReply.result ?? {}, "snapshot");
+          const snapshot = field.value && typeof field.value === "object" && !Array.isArray(field.value)
+            ? field.value as Fields
+            : null;
+          const list = Array.isArray(snapshot?.leases) ? snapshot.leases.map(leaseSummary).filter(Boolean) : [];
+          const match = list.find((item) => item?.leaseId === leaseId);
+          if (!match) {
+            consent = "denied";
+            break;
+          }
+          if (match.status === "driving") {
+            consent = "active";
+            break;
+          }
+          if (match.status !== "pending") {
+            consent = String(match.status ?? "ended");
+            break;
+          }
+        }
+      }
+
+      if (consent !== "active") {
+        // Release unapproved/timed-out browser lease so it never sits orphaned on the host.
+        await call!("drive.release", {
+          leaseId,
+          leaseSecret: secret,
+          outcome: "cancelled",
+          summary: consent === "denied" ? "consent_denied" : "consent_timeout",
+        }, { timeoutMs: 5_000 }).catch(() => {});
+        secrets.delete(leaseId);
+        return {
+          status: 403,
+          body: scrubbed({
+            error: consent === "denied" ? "consent_denied" : "consent_pending",
+            leaseId,
+            consent,
+            detail: consent === "denied"
+              ? "Operator declined the virtual agent screen request."
+              : "Operator did not approve the virtual agent screen request in time.",
+          }),
+        };
+      }
+
+      const openReply = await call!("screen.open", {
+        leaseId,
+        leaseSecret: secret,
+        pip: pip ? "on" : "off",
+      }, { timeoutMs: 15_000 });
+      if (!openReply.ok) {
+        // Roll back the begun lease immediately so a failed screen.open never leaks a zombie lease.
+        await call!("drive.release", {
+          leaseId,
+          leaseSecret: secret,
+          outcome: "failed",
+          summary: "screen_open_failed",
+        }, { timeoutMs: 5_000 }).catch(() => {});
+        secrets.delete(leaseId);
+        return refused(openReply, leaseId);
+      }
+
+      const openResult = openReply.result ?? {};
+      const screenId = typeof openResult.screenId === "string" && SCREEN_ID.test(openResult.screenId)
+        ? openResult.screenId
+        : undefined;
+      const windowBounds = parseScreenBounds(openResult);
+      const nowAt = browserLeaseNow();
+      const entry: HeldBrowserLease = {
+        key,
+        driverId,
+        profile,
+        leaseId,
+        screenId,
+        pip,
+        windowBounds,
+        acquiredAt: nowAt,
+        lastActivityAt: nowAt,
+        maxExpiresAt: nowAt + browserLeaseMaxMs,
+      };
+      browserLeases.set(key, entry);
+      scheduleBrowserLeaseTimer(entry);
+      return { status: 200, body: scrubbed(browserLeasePayload(entry, false)) };
+    })();
+
+    browserLeaseAcquires.set(key, work);
+    try {
+      return await work;
+    } finally {
+      if (browserLeaseAcquires.get(key) === work) browserLeaseAcquires.delete(key);
+    }
+  }
+
+  async function browserLeaseNote(input: Fields): Promise<HostAgentComputerAnswer> {
+    await sweepBrowserLeases();
+    const { key } = browserLeaseKey(input);
+    const rawNote = input.note;
+    if (typeof rawNote !== "string" || rawNote.length > 4_000) {
+      throw new InvalidInput("note must be a string of at most 4000 characters.");
+    }
+    const note = normalizeDriveNoteLine(rawNote);
+    if (!note.line) throw new InvalidInput("note must not be empty.");
+    const entry = browserLeases.get(key);
+    if (!entry) return { status: 200, body: { ok: true, active: false, key } };
+    const heldEntry = held.get(entry.leaseId);
+    if (!heldEntry) {
+      if (entry.timer) clearTimeout(entry.timer);
+      browserLeases.delete(key);
+      return { status: 200, body: { ok: true, active: false, key } };
+    }
+    const reply = await call!("drive.touch", {
+      leaseId: entry.leaseId,
+      leaseSecret: heldEntry.secret,
+      watchActivity: note.line,
+    }, { timeoutMs: 5_000 });
+    if (!reply.ok) {
+      if (entry.timer) clearTimeout(entry.timer);
+      browserLeases.delete(key);
+      return refused(reply, entry.leaseId);
+    }
+    entry.lastActivityAt = browserLeaseNow();
+    scheduleBrowserLeaseTimer(entry);
+    return {
+      status: 200,
+      body: scrubbed({
+        ok: true,
+        active: true,
+        key,
+        leaseId: entry.leaseId,
+        line: note.line,
+        truncated: note.truncated,
+        expiresAt: entry.maxExpiresAt,
+        idleExpiresAt: Math.min(entry.maxExpiresAt, entry.lastActivityAt + browserLeaseIdleMs),
+      }),
+    };
+  }
+
+  async function browserLeaseRelease(input: Fields): Promise<HostAgentComputerAnswer> {
+    await sweepBrowserLeases();
+    const { key } = browserLeaseKey(input);
+    const outcome = choice(input, "outcome", ["done", "failed", "cancelled"]) ?? "done";
+    const summary = text(input, "summary", { max: HOST_AGENT_COMPUTER_LIMITS.taskCharacters }) ?? "browser_closed";
+    const entry = browserLeases.get(key);
+    if (!entry) return { status: 200, body: { ok: true, released: false, key } };
+    const leaseId = entry.leaseId;
+    await teardownBrowserLease(entry, outcome, summary);
+    return { status: 200, body: scrubbed({ ok: true, released: true, key, leaseId, status: "released" }) };
+  }
+
   /** "POST /v1/host-agent/computer/click" to "POST /click". */
   const local = (route: string) => route.replace(` ${HOST_AGENT_COMPUTER_PREFIX}/`, " /");
 
@@ -1513,12 +2031,16 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
         if (denied) return denied;
         if (key === "GET /capabilities") return await capabilities();
         if (key === "GET /drive/status") return await driveStatus();
+        if (key === "GET /browser-lease/status") return await browserLeaseStatus();
         const operation = ALL_OPERATIONS[key];
         if (!operation && !(DRIVE_ROUTES as readonly string[]).includes(key)) return { status: 404, body: { error: "not_found" } };
         if (key.startsWith("GET ")) return await operate(operation!, {}, caller);
         if (!inputFields) throw new InvalidInput("The request body must be a JSON object.");
         const fields = inputFields;
         if (key === "POST /drive/begin") return await driveBegin(fields, caller);
+        if (key === "POST /browser-lease/acquire") return await browserLeaseAcquire(fields, caller);
+        if (key === "POST /browser-lease/note") return await browserLeaseNote(fields);
+        if (key === "POST /browser-lease/release") return await browserLeaseRelease(fields);
         const stopsScreenRecording = key === "POST /record/stop" && (fields.recordingId === undefined || fields.recordingId === null || fields.recordingId === "");
         const answer = key === "POST /drive/touch" ? await driveTouch(fields)
           : key === "POST /drive/release" ? await driveRelease(fields)
@@ -1556,9 +2078,9 @@ export async function handleHostAgentComputerRoute(
 ): Promise<boolean> {
   if (!url.pathname.startsWith(`${HOST_AGENT_COMPUTER_PREFIX}/`)) return false;
   const starts = request.method === "POST" && url.pathname === "/v1/host-agent/computer/start";
-  const reads = request.method === "GET" && (url.pathname === "/v1/host-agent/computer/capabilities" || url.pathname === "/v1/host-agent/computer/drive/status" || url.pathname === "/v1/host-agent/computer/allowances" || url.pathname === "/v1/host-agent/computer/wm/windows");
+  const reads = request.method === "GET" && (url.pathname === "/v1/host-agent/computer/capabilities" || url.pathname === "/v1/host-agent/computer/drive/status" || url.pathname === "/v1/host-agent/computer/browser-lease/status" || url.pathname === "/v1/host-agent/computer/allowances" || url.pathname === "/v1/host-agent/computer/wm/windows");
   const allowances = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/allowances/remove" || url.pathname === "/v1/host-agent/computer/allowances/remove-all" || url.pathname === "/v1/host-agent/computer/allowances/show");
-  const drives = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/drive/begin" || url.pathname === "/v1/host-agent/computer/drive/touch" || url.pathname === "/v1/host-agent/computer/drive/release");
+  const drives = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/drive/begin" || url.pathname === "/v1/host-agent/computer/drive/touch" || url.pathname === "/v1/host-agent/computer/drive/release" || url.pathname === "/v1/host-agent/computer/browser-lease/acquire" || url.pathname === "/v1/host-agent/computer/browser-lease/note" || url.pathname === "/v1/host-agent/computer/browser-lease/release");
   const observes = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/windows/order" || url.pathname === "/v1/host-agent/computer/windows/list" || url.pathname === "/v1/host-agent/computer/inspect" || url.pathname === "/v1/host-agent/computer/ocr" || url.pathname === "/v1/host-agent/computer/screenshot");
   const windows = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/activate" || url.pathname === "/v1/host-agent/computer/window/frame" || url.pathname === "/v1/host-agent/computer/window/set-frame");
   const acts = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/click" || url.pathname === "/v1/host-agent/computer/scroll" || url.pathname === "/v1/host-agent/computer/drag" || url.pathname === "/v1/host-agent/computer/key" || url.pathname === "/v1/host-agent/computer/text" || url.pathname === "/v1/host-agent/computer/press" || url.pathname === "/v1/host-agent/computer/set-value" || url.pathname === "/v1/host-agent/computer/launch");

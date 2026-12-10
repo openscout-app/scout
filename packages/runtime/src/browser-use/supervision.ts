@@ -37,7 +37,7 @@ export interface BrowserSupervisionController {
     receipt: BrowserReceipt,
     prepared: BrowserSupervisionPreparation,
   ): Promise<BrowserReceipt>;
-  release(driverId: string, outcome?: string): Promise<void>;
+  release(driverId: string, outcome?: string, profile?: string): Promise<void>;
 }
 
 const READ_ONLY_NO_HUD_ACTIONS = new Set(["profiles", "companion_status"]);
@@ -136,12 +136,22 @@ export function extractAgentScreenBounds(data: unknown): BrowserWindowBounds | u
 }
 
 type HeldBrowserSupervision = {
+  key: string;
+  driverId: string;
+  profile: string;
   leaseId: string;
   screen: BrowserScreenSpace;
   screenId?: string;
   pip: boolean;
   windowBounds?: BrowserWindowBounds;
+  acquiredAt: number;
+  lastActivityAt: number;
+  maxExpiresAt: number;
 };
+
+const FALLBACK_IDLE_MS = 90_000;
+const FALLBACK_MAX_MS = 10 * 60_000;
+const FALLBACK_MAX_CONCURRENT = 4;
 
 export function targetBundleIdForBrowser(adapterId: BrowserAdapterId): string | undefined {
   switch (adapterId) {
@@ -164,19 +174,33 @@ export function createComputerBrowserSupervision(
     consentPollMs?: number;
     /** Cooldown after Scout Computer reports unreachable before retrying driveBegin. */
     unavailableBackoffMs?: number;
+    /** Idle auto-release limit for in-process fallback leases (ms). */
+    idleMs?: number;
+    /** Hard max lifetime for in-process fallback leases (ms). Default 10 minutes. */
+    maxMs?: number;
+    /** Parallel cap for in-process fallback leases. Default 4. */
+    maxConcurrent?: number;
     /** Clock injection for deterministic unit tests. */
     now?: () => number;
   } = {},
 ): BrowserSupervisionController {
   let sharedClient: ScoutComputerClient | null = options.client ?? null;
-  const heldByDriver = new Map<string, HeldBrowserSupervision>();
+  const heldByKey = new Map<string, HeldBrowserSupervision>();
+  const runtimeManagedKeys = new Set<string>();
+  let runtimeBrowserLeaseSupported: boolean | null = null;
   const consentWaitMs = options.consentWaitMs ?? 30_000;
   const consentPollMs = options.consentPollMs ?? 500;
   const unavailableBackoffMs = options.unavailableBackoffMs ?? 20_000;
+  const idleMs = options.idleMs ?? FALLBACK_IDLE_MS;
+  const maxMs = options.maxMs ?? FALLBACK_MAX_MS;
+  const maxConcurrent = options.maxConcurrent ?? FALLBACK_MAX_CONCURRENT;
   const now = options.now ?? (() => Date.now());
   let unavailableUntilMs = 0;
   let lastUnavailableReason =
     "Scout Computer is not running; browser ran directly over CDP. Run 'scout computer start' for Virtual Agent Space, or pass screen='live' (direct=true) to skip this check.";
+
+  const leaseKey = (driverId: string, profile?: string): string =>
+    `${driverId.trim() || "scout-cli"}::${profile?.trim() || "default"}`;
 
   const getClient = (): ScoutComputerClient => {
     if (!sharedClient) {
@@ -185,15 +209,62 @@ export function createComputerBrowserSupervision(
     return sharedClient;
   };
 
-  async function releaseDriver(driverId: string, outcome = "done"): Promise<void> {
-    const held = heldByDriver.get(driverId);
-    if (!held) return;
-    heldByDriver.delete(driverId);
+  async function releaseLocalEntry(held: HeldBrowserSupervision, outcome = "done", summary?: string): Promise<void> {
+    heldByKey.delete(held.key);
     const client = getClient();
     if (held.screenId) {
       await client.layerClose({ leaseId: held.leaseId, screenId: held.screenId }).catch(() => {});
     }
-    await client.driveRelease({ leaseId: held.leaseId, outcome }).catch(() => {});
+    await client.driveRelease({
+      leaseId: held.leaseId,
+      outcome,
+      ...(summary ? { summary } : {}),
+    }).catch(() => {});
+  }
+
+  async function sweepLocalLeases(): Promise<void> {
+    const at = now();
+    for (const held of [...heldByKey.values()]) {
+      if (at >= held.maxExpiresAt) {
+        await releaseLocalEntry(held, "done", "max_ttl_reached");
+      } else if (at - held.lastActivityAt >= idleMs) {
+        await releaseLocalEntry(held, "done", "idle_timeout");
+      }
+    }
+  }
+
+  async function releaseDriver(driverId: string, outcome = "done", profile?: string): Promise<void> {
+    const client = getClient();
+    const normalizedOutcome = outcome === "failed" || outcome === "cancelled" ? outcome : "done";
+    const keyPrefix = `${driverId.trim() || "scout-cli"}::`;
+    const exactKey = profile ? leaseKey(driverId, profile) : undefined;
+
+    if (client.browserLeaseRelease && runtimeBrowserLeaseSupported !== false) {
+      const targets = exactKey
+        ? [profile]
+        : [...runtimeManagedKeys]
+            .filter((k) => k.startsWith(keyPrefix))
+            .map((k) => k.slice(keyPrefix.length));
+      const profilesToRelease = targets.length > 0 ? targets : [profile];
+      for (const p of profilesToRelease) {
+        const res = await client.browserLeaseRelease({
+          driverId,
+          ...(p && p !== "default" ? { profile: p } : {}),
+          outcome: normalizedOutcome,
+        }).catch(() => null);
+        if (res?.unsupported) {
+          runtimeBrowserLeaseSupported = false;
+          break;
+        }
+        runtimeManagedKeys.delete(leaseKey(driverId, p));
+      }
+    }
+
+    for (const held of [...heldByKey.values()]) {
+      if (exactKey ? held.key === exactKey : held.key.startsWith(keyPrefix)) {
+        await releaseLocalEntry(held, normalizedOutcome);
+      }
+    }
   }
 
   return {
@@ -204,6 +275,7 @@ export function createComputerBrowserSupervision(
       const screen = resolveBrowserScreenSpace(request, adapterId);
       const pip = request.pip ?? (screen === "agent");
       const note = formatBrowserSupervisionNote(request);
+      const key = leaseKey(request.driverId, request.profile);
 
       if (READ_ONLY_NO_HUD_ACTIONS.has(request.action)) {
         return {
@@ -212,13 +284,32 @@ export function createComputerBrowserSupervision(
         };
       }
 
+      const client = getClient();
+
       if (screen !== "agent") {
         // Explicit user-space exception: if this driver previously held a virtual
         // agent screen, update the HUD note if active, but never pull Chrome back
         // onto the virtual display.
-        const existing = heldByDriver.get(request.driverId);
+        if (runtimeManagedKeys.has(key) && client.browserLeaseNote && runtimeBrowserLeaseSupported !== false) {
+          await client.browserLeaseNote({
+            driverId: request.driverId,
+            ...(request.profile ? { profile: request.profile } : {}),
+            note: `${note} (live)`,
+          }).catch(() => {});
+          return {
+            screen,
+            supervision: {
+              screen,
+              active: true,
+              pip: false,
+              note: `${note} (live)`,
+            },
+          };
+        }
+        const existing = heldByKey.get(key);
         if (existing) {
-          await getClient().driveNote({ leaseId: existing.leaseId, line: `${note} (live)` }).catch(() => {});
+          existing.lastActivityAt = now();
+          await client.driveNote({ leaseId: existing.leaseId, line: `${note} (live)` }).catch(() => {});
           return {
             screen,
             supervision: {
@@ -236,11 +327,87 @@ export function createComputerBrowserSupervision(
         };
       }
 
-      const client = getClient();
-      let held = heldByDriver.get(request.driverId);
+      if (unavailableBackoffMs > 0 && now() < unavailableUntilMs) {
+        return {
+          screen,
+          supervision: {
+            screen,
+            active: false,
+            pip,
+            note,
+            reason: lastUnavailableReason,
+          },
+        };
+      }
+
+      const browserBundleId = targetBundleIdForBrowser(adapterId);
+
+      // Prefer the runtime-owned browser supervision lease so short-lived CLI calls
+      // and multiple MCP sessions reuse one lease + Agent Screen with idle/max TTLs.
+      if (client.browserLeaseAcquire && runtimeBrowserLeaseSupported !== false) {
+        const acquired = await client.browserLeaseAcquire({
+          driverId: request.driverId,
+          ...(request.profile ? { profile: request.profile } : {}),
+          ...(browserBundleId ? { targetBundleId: browserBundleId } : {}),
+          note,
+          pip,
+          consentWaitMs,
+        }).catch(() => null);
+
+        if (acquired?.unsupported) {
+          runtimeBrowserLeaseSupported = false;
+        } else if (acquired?.ok && acquired.leaseId) {
+          runtimeBrowserLeaseSupported = true;
+          unavailableUntilMs = 0;
+          runtimeManagedKeys.add(key);
+          return {
+            screen: "agent",
+            windowBounds: acquired.windowBounds,
+            supervision: {
+              screen: "agent",
+              active: true,
+              leaseId: acquired.leaseId,
+              screenId: acquired.screenId,
+              pip: acquired.pip ?? pip,
+              note,
+              ...(acquired.windowBounds ? { windowBounds: acquired.windowBounds } : {}),
+            },
+          };
+        } else {
+          const rawReason = acquired?.error ?? "";
+          const errorCode = acquired?.code;
+          const unreachable = !acquired
+            || errorCode === "host_agent_unavailable"
+            || errorCode === "host_agent_unsupported"
+            || /host_agent_unavailable|not reachable|not running|offline|ECONNREFUSED/i.test(rawReason);
+          const reason = unreachable
+            ? "Scout Computer is not running; browser ran directly over CDP. Run 'scout computer start' for Virtual Agent Space, or pass screen='live' (direct=true) to skip this check."
+            : (rawReason || lastUnavailableReason);
+          if (unreachable && unavailableBackoffMs > 0) {
+            unavailableUntilMs = now() + unavailableBackoffMs;
+            lastUnavailableReason = reason;
+          }
+          return {
+            screen,
+            supervision: {
+              screen,
+              active: false,
+              ...(acquired?.leaseId ? { leaseId: acquired.leaseId } : {}),
+              ...(acquired?.consent ? { consent: acquired.consent } : {}),
+              pip,
+              note,
+              reason,
+            },
+          };
+        }
+      }
+
+      // Fallback in-process supervision (older daemon or injected test client).
+      await sweepLocalLeases();
+      let held = heldByKey.get(key);
 
       if (!held) {
-        if (unavailableBackoffMs > 0 && now() < unavailableUntilMs) {
+        if (heldByKey.size >= maxConcurrent) {
           return {
             screen,
             supervision: {
@@ -248,11 +415,10 @@ export function createComputerBrowserSupervision(
               active: false,
               pip,
               note,
-              reason: lastUnavailableReason,
+              reason: `At parallel browser supervision lease limit (${heldByKey.size}/${maxConcurrent}). Close an open browser session before starting another.`,
             },
           };
         }
-        const browserBundleId = targetBundleIdForBrowser(adapterId);
         const targets = browserBundleId ? [browserBundleId, "agent-screen"] : ["agent-screen"];
         const begin = await client.driveBegin({
           task: note,
@@ -335,21 +501,48 @@ export function createComputerBrowserSupervision(
           pip,
         }).catch(() => null);
 
-        const openData = opened?.ok && opened.data && typeof opened.data === "object"
+        if (!opened?.ok) {
+          // Roll back the begun lease so a failed layerOpen never leaves an orphaned lease.
+          await client.driveRelease({
+            leaseId: begin.leaseId,
+            outcome: "failed",
+            summary: "layer_open_failed",
+          }).catch(() => {});
+          return {
+            screen,
+            supervision: {
+              screen,
+              active: false,
+              pip,
+              note,
+              reason: opened?.error ?? "Could not open the virtual agent screen; released the browser lease.",
+            },
+          };
+        }
+
+        const openData = opened.data && typeof opened.data === "object"
           ? (opened.data as Record<string, unknown>)
           : undefined;
         const screenId = typeof openData?.screenId === "string" ? openData.screenId : undefined;
         const windowBounds = extractAgentScreenBounds(openData);
+        const at = now();
 
         held = {
+          key,
+          driverId: request.driverId,
+          profile: request.profile?.trim() || "default",
           leaseId: begin.leaseId,
           screen: "agent",
           screenId,
           pip,
           windowBounds,
+          acquiredAt: at,
+          lastActivityAt: at,
+          maxExpiresAt: at + maxMs,
         };
-        heldByDriver.set(request.driverId, held);
+        heldByKey.set(key, held);
       } else {
+        held.lastActivityAt = now();
         await client.driveNote({ leaseId: held.leaseId, line: note }).catch(() => {});
       }
 
@@ -373,13 +566,26 @@ export function createComputerBrowserSupervision(
       receipt: BrowserReceipt,
       prepared: BrowserSupervisionPreparation,
     ): Promise<BrowserReceipt> {
-      const held = heldByDriver.get(request.driverId);
+      const key = leaseKey(request.driverId, request.profile);
       const note = formatBrowserSupervisionNote(request, receipt);
-      if (held && receipt.ok) {
-        await getClient().driveNote({ leaseId: held.leaseId, line: note }).catch(() => {});
+      const client = getClient();
+      if (receipt.ok) {
+        if (runtimeManagedKeys.has(key) && client.browserLeaseNote && runtimeBrowserLeaseSupported !== false) {
+          await client.browserLeaseNote({
+            driverId: request.driverId,
+            ...(request.profile ? { profile: request.profile } : {}),
+            note,
+          }).catch(() => {});
+        } else {
+          const held = heldByKey.get(key);
+          if (held) {
+            held.lastActivityAt = now();
+            await client.driveNote({ leaseId: held.leaseId, line: note }).catch(() => {});
+          }
+        }
       }
       if (request.action === "close" && request.scope === "browser") {
-        await releaseDriver(request.driverId, receipt.ok ? "done" : "failed");
+        await releaseDriver(request.driverId, receipt.ok ? "done" : "failed", request.profile);
       }
       return {
         ...receipt,

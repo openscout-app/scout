@@ -283,4 +283,94 @@ describe("Browser Use virtual agent space & supervision", () => {
     await router.execute({ action: "screenshot", driverId: "agent-1" });
     expect(calls.filter((c) => c.method === "driveBegin")).toHaveLength(2);
   });
+
+  test("shares one runtime-owned browser lease across separate CLI supervision instances", async () => {
+    const acquiredKeys = new Map<string, string>();
+    const notes: string[] = [];
+    const released: string[] = [];
+    let nextLease = 0;
+
+    const makeRuntimeBackedClient = (): ScoutComputerClient => {
+      const { client } = makeFakeComputerClient();
+      return {
+        ...client,
+        async browserLeaseAcquire(opts) {
+          const key = `${opts.driverId}::${opts.profile ?? "default"}`;
+          const existing = acquiredKeys.get(key);
+          if (existing) {
+            notes.push(opts.note);
+            return {
+              ok: true,
+              reused: true,
+              leaseId: existing,
+              screenId: "screen-shared-1",
+              pip: opts.pip ?? true,
+              windowBounds: { x: 2560, y: 0, width: 1440, height: 900 },
+            };
+          }
+          nextLease += 1;
+          const leaseId = `lease-runtime-${nextLease}`;
+          acquiredKeys.set(key, leaseId);
+          return {
+            ok: true,
+            reused: false,
+            leaseId,
+            screenId: "screen-shared-1",
+            pip: opts.pip ?? true,
+            windowBounds: { x: 2560, y: 0, width: 1440, height: 900 },
+          };
+        },
+        async browserLeaseNote(opts) {
+          notes.push(opts.note);
+          return { ok: true };
+        },
+        async browserLeaseRelease(opts) {
+          const key = `${opts.driverId}::${opts.profile ?? "default"}`;
+          acquiredKeys.delete(key);
+          released.push(key);
+          return { ok: true };
+        },
+      };
+    };
+
+    // Simulate three separate short-lived `scout browser` CLI processes.
+    const { adapter } = makeRecordingAdapter("scout-native");
+    const cli1 = new BrowserRouter([adapter], {
+      supervision: createComputerBrowserSupervision({ client: makeRuntimeBackedClient() }),
+    });
+    const cli2 = new BrowserRouter([adapter], {
+      supervision: createComputerBrowserSupervision({ client: makeRuntimeBackedClient() }),
+    });
+    const cli3 = new BrowserRouter([adapter], {
+      supervision: createComputerBrowserSupervision({ client: makeRuntimeBackedClient() }),
+    });
+
+    const r1 = await cli1.execute({ action: "open", driverId: "scout-cli", profile: "agent-browser", url: "https://openscout.app" });
+    const r2 = await cli2.execute({ action: "screenshot", driverId: "scout-cli", profile: "agent-browser" });
+    const r3 = await cli3.execute({ action: "close", driverId: "scout-cli", profile: "agent-browser", scope: "browser" });
+
+    expect(nextLease).toBe(1);
+    expect(r1.supervision?.leaseId).toBe("lease-runtime-1");
+    expect(r2.supervision?.leaseId).toBe("lease-runtime-1");
+    expect(r3.ok).toBe(true);
+    expect(released).toEqual(["scout-cli::agent-browser"]);
+    expect(notes.length).toBeGreaterThanOrEqual(2);
+  });
+
+  test("rolls back fallback driveBegin when layerOpen fails instead of leaking a lease", async () => {
+    const { client, calls } = makeFakeComputerClient();
+    client.layerOpen = async (args) => {
+      calls.push({ method: "layerOpen", args });
+      return { source: "scout-computer", ok: false, action: "layer.open", error: "No display slots left", at: 1 };
+    };
+    const { adapter } = makeRecordingAdapter("scout-native");
+    const router = new BrowserRouter([adapter], {
+      supervision: createComputerBrowserSupervision({ client }),
+    });
+
+    const receipt = await router.execute({ action: "open", driverId: "agent-1", url: "https://openscout.app" });
+    expect(receipt.ok).toBe(true);
+    expect(receipt.supervision?.active).toBe(false);
+    expect(calls.map((c) => c.method)).toEqual(["driveBegin", "layerOpen", "driveRelease"]);
+  });
 });
