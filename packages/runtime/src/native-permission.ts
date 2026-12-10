@@ -326,7 +326,10 @@ export class NativePermissionRequests {
       let classifier: JevPermissionClassification | undefined;
       if (claudeVerdict?.act === "continue") {
         const review = this.deps.reviewAutoContinue
-          ? await this.deps.reviewAutoContinue(ask, claudeVerdict).catch(() => ({ mode: "allow_now" as const }))
+          ? await this.deps.reviewAutoContinue(ask, claudeVerdict).catch((error) => {
+            console.warn(`[openscout-runtime] permission auto-continue review failed; proceeding normally: ${error instanceof Error ? error.message : String(error)}`);
+            return { mode: "allow_now" as const };
+          })
           : { mode: "allow_now" as const };
         if (review.mode === "allow_now") {
           this.deps.onSupervisorDecision?.(ask, claudeVerdict);

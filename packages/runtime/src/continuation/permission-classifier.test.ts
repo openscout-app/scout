@@ -191,4 +191,49 @@ describe("PermissionClassifier (pluggable BYOK decision APIs)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("out-of-budget (HTTP 402) logs warning, cools down without blocking, and fails over in auto mode", async () => {
+    const warnings: string[] = [];
+    const calls: string[] = [];
+    let clock = 10_000;
+    const classifier = new PermissionClassifier({
+      env: { TYPESAFE_API_KEY: "tsf_empty_budget_1234", OPENAI_API_KEY: "sk-backup-12345678" },
+      now: () => clock,
+      cooldownMs: 30_000,
+      warn: (msg) => warnings.push(msg),
+      fetchImpl: (async (url) => {
+        const href = String(url);
+        calls.push(href);
+        if (href.includes("typesafe.ai")) {
+          return new Response("insufficient credits", { status: 402 });
+        }
+        return Response.json({
+          model: "gpt-4o-mini",
+          choices: [{ message: { content: '{"bucket":"routine","confidence":0.95,"reason":"safe fallback"}' } }],
+        });
+      }) as typeof fetch,
+    });
+
+    // Call 1: hits Jev -> 402, logs warning, returns null without throwing, puts Jev in 30s cooldown.
+    expect(await classifier.classify(sampleInput)).toBeNull();
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("HTTP 402");
+    expect(warnings[0]).not.toContain("tsf_empty_budget_1234");
+    expect(classifier.status().lastError).toMatchObject({ provider: "jev", message: "TypeSafe Jev HTTP 402" });
+
+    // Call 2 (in auto mode): skips cooled-down Jev immediately and fails over to OpenAI.
+    const fallback = await classifier.classify(sampleInput);
+    expect(fallback).toMatchObject({ provider: "openai", bucket: "routine" });
+
+    // Direct Jev call while cooled down returns null in 0ms without making another HTTP call.
+    const callsBefore = calls.length;
+    expect(await classifier.classify(sampleInput, { provider: "jev" })).toBeNull();
+    expect(calls.length).toBe(callsBefore);
+
+    // After resetHealth (e.g. user topped up or replaced key), Jev is retried again.
+    classifier.resetHealth("jev");
+    expect(classifier.status().lastError).toBeUndefined();
+    await classifier.classify(sampleInput, { provider: "jev" });
+    expect(calls.length).toBe(callsBefore + 1);
+  });
 });

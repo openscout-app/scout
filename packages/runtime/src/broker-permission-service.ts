@@ -332,6 +332,7 @@ export class BrokerPermissionService {
           this.deps.warn?.(`[openscout-runtime] delayed permission auto-apply skipped for ${id}: ${error instanceof Error ? error.message : String(error)}`);
         });
       }, delayMs);
+      pending.autoApplyTimer.unref?.();
     }
     this.log({ decision: "asked", requestId: id, record, prompt, ...(input.verdict ? { verdict: input.verdict } : {}),
       reason: input.verdict?.reason ?? "no supervisor" });
@@ -357,14 +358,18 @@ export class BrokerPermissionService {
       : {};
     delete prevReq.autoApplyAt;
     prevReq.heldByOperator = true;
-    await this.deps.record({
-      ...opened,
-      updatedAt: Date.now(),
-      metadata: {
-        ...opened.metadata,
-        permissionRequest: prevReq,
-      },
-    });
+    try {
+      await this.deps.record({
+        ...opened,
+        updatedAt: Date.now(),
+        metadata: {
+          ...opened.metadata,
+          permissionRequest: prevReq,
+        },
+      });
+    } catch (error) {
+      this.deps.warn?.(`[openscout-runtime] failed to persist hold state for ${id} (timer cancelled): ${error instanceof Error ? error.message : String(error)}`);
+    }
     return { ok: true, held: true, wasArmed };
   }
 

@@ -3947,6 +3947,7 @@ const permissionService = new BrokerPermissionService({
   createId: () => createRuntimeId("permission"),
   supervisor: (prompt) => decidePermissionSupervisor(prompt, undefined, permissionSignals),
   log: (entry) => auditPermissionDecision(entry),
+  warn: (message) => console.warn(message),
   record: recordCollaborationDurably,
   read: id => { const record = runtime.collaborationRecord(id); return record?.kind === "question" ? record : undefined; },
   requests: () => Object.values(runtime.snapshot().collaborationRecords)
@@ -3986,7 +3987,9 @@ const permissionService = new BrokerPermissionService({
 configureManagedPermissionHandler((invocation, prompt) => permissionService.wait(invocation, prompt));
 
 /** Permission dialogs of Claude Code and Antigravity sessions, raised by their hooks. */
-const permissionClassifier = new PermissionClassifier();
+const permissionClassifier = new PermissionClassifier({
+  warn: (message) => console.warn(message),
+});
 const nativePermissions = new NativePermissionRequests({
   permissions: permissionService,
   allowCacheSeconds: (ask) => {
@@ -5291,6 +5294,7 @@ const routeRequest = createBrokerHttpRouter({
     },
   }),
   permissionService,
+  permissionClassifier,
   decisionCards: decisionCardService,
   taskReady: taskReadyService,
   nativePermissions,
