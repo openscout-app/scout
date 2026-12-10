@@ -7365,8 +7365,11 @@ export async function invokeLocalAgentEndpoint(
       : undefined,
     // Single responder per transport:
     // - Antigravity opt-in tmux keeps its tmux responder (its PreToolUse hook defers).
-    // - Claude tmux uses its structured PermissionRequest hook; pause the flight
-    //   reply deadline read-only while a native approval card is open, sending zero keys.
+    // - Claude tmux uses its structured PermissionRequest hook first, pausing the
+    //   flight reply deadline while a native approval card is open. If no hook
+    //   permission is pending after a brief beat, fall back to tmux so hookless
+    //   terminal safety prompts (e.g. "This command can't be checked before it runs"
+    //   after PermissionRequest already allowed, or workspace trust) still surface.
     permissionWait: onlineRecord.transport === "tmux" && onlineRecord.harness === "antigravity"
       ? () => handleManagedTmuxPermission(onlineRecord.tmuxSession, onlineRecord.cwd)
       : onlineRecord.transport === "tmux" && onlineRecord.harness === "claude"
@@ -7379,11 +7382,24 @@ export async function invokeLocalAgentEndpoint(
             }).catch(() => null);
             if (obs?.sessionId) observedClaudeSessionId = obs.sessionId;
           }
-          if (!isNativePermissionPendingForSession(observedClaudeSessionId)) return false;
-          while (isNativePermissionPendingForSession(observedClaudeSessionId)) {
-            await sleep(500);
+          if (isNativePermissionPendingForSession(observedClaudeSessionId)) {
+            while (isNativePermissionPendingForSession(observedClaudeSessionId)) {
+              await sleep(500);
+            }
+            return true;
           }
-          return true;
+          const observed = await captureTmuxPaneTail(onlineRecord.tmuxSession, 80).catch(() => "");
+          if (!parseTmuxPermission(observed, onlineRecord.cwd)) return false;
+          // Give a newly-opened hook-driven prompt a brief beat to reach the broker
+          // so the structured PermissionRequest hook remains the primary responder.
+          await sleep(250);
+          if (isNativePermissionPendingForSession(observedClaudeSessionId)) {
+            while (isNativePermissionPendingForSession(observedClaudeSessionId)) {
+              await sleep(500);
+            }
+            return true;
+          }
+          return await handleManagedTmuxPermission(onlineRecord.tmuxSession, onlineRecord.cwd);
         }
         : undefined,
     exitedError: onlineRecord.transport === "tmux" && onlineRecord.tmuxSession

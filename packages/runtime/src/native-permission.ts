@@ -149,6 +149,8 @@ export type NativePermissionDeps = {
   launchedByScout?: (record: ClaudeSessionRecord) => Promise<boolean>;
   /** Optional policy supervisor: evaluates calls without applying side effects. */
   supervisor?: (ask: NativePermissionAsk) => PermissionSupervisorVerdict;
+  /** Pure side-effect-free re-check used before a delayed countdown auto-applies. */
+  recheckAutoAllow?: (ask: NativePermissionAsk) => boolean;
   /**
    * Optional grace-window & System-1 classifier gate for calls the supervisor
    * would auto-continue. Explicit allow rules and already-seen safe shapes stay
@@ -412,7 +414,13 @@ export class NativePermissionRequests {
       const actorId = `native:${ask.harness}:${ask.sessionId}`;
       live.id = await this.deps.permissions.raise({
         prompt, actorId, ...(claudeVerdict ? { verdict: claudeVerdict } : {}),
-        ...(delayedAutoApplyMs ? { autoApplyDelayMs: delayedAutoApplyMs, autoApplyVerdict } : {}),
+        ...(delayedAutoApplyMs ? {
+          autoApplyDelayMs: delayedAutoApplyMs,
+          autoApplyVerdict,
+          canAutoApply: () => this.deps.recheckAutoAllow
+            ? this.deps.recheckAutoAllow(ask)
+            : (this.deps.supervisor ? this.deps.supervisor(ask).act === "continue" : true),
+        } : {}),
         ...(classifier ? { classifier } : {}),
         native: { context, harness: ask.harness, pid: record.pid, tool: ask.toolName, display: nativePermissionDisplay(ask),
           ...(projectAlways.length ? { alwaysRules: nativeAllowRuleLabels(projectAlways), rulePreview: nativeRulePreview(projectAlways) } : {}),

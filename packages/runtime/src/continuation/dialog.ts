@@ -44,7 +44,7 @@ const ANSI_OSC = /\x1B\][^\x07]*(?:\x07|\x1B\\)/gu;
 const FOOTER = /\b(?:Esc to cancel|to cancel)\b/i;
 const PROCEED = /\b(?:Do you want to proceed\?|Proceed\?(?:\s*\([^)]*\))?)/i;
 const PERMISSION_RULE = /\bPermission rule\s+(.+?)\s+requires confirmation/i;
-const REQUIRES_APPROVAL = /\b(?:This command requires approval|Confirm the command is safe to run outside of the sandbox|flagged as potentially unsafe|A variable in this command can['’]t be checked before it runs|Command contains .+ that can['’]t be checked)\b/i;
+const REQUIRES_APPROVAL = /^\s*(?:This command requires approval|Confirm the command is safe to run outside of the sandbox|(?:This command (?:is |was )?)?flagged as potentially unsafe|(?:A variable in )?this command can['’]t be checked before it runs|Command contains .+ that can['’]t be checked)[.!]?\s*$/i;
 const HOLD = /\bauto mode held this action\b/i;
 const PLAN_PROMPT = /\bYes, and use auto mode\b|\bNo, keep planning\b/i;
 const POST_PROMPT_ACTIVITY = /(?:^|\n)\s*(?:⏺|●)\s+(?:Bash|Edit|Glob|Grep|Read|Search|Task|Update|WebFetch|WebSearch|Write)\b/imu;
@@ -130,13 +130,23 @@ export function parseContinuationDialog(paneBody: string): ContinuationDialog {
     (line, index) => index < proceedIndex && index > previousDialogEnd && COMMAND_HEADER.test(line),
   );
   const floor = Math.max(previousDialogEnd, liveHeader);
+  // If a Bash command is framed between two dashed fences, notices live below
+  // the closing fence; text matching notice prose inside the command is content.
+  const fenceStart = liveHeader >= 0 ? findClosingFence(lines, liveHeader + 1, proceedIndex) : -1;
+  const noticeFloor = fenceStart >= 0 ? fenceStart : floor;
   const permissionIndex = findLastIndex(
     lines,
-    (line, index) => index > floor && index < proceedIndex && PERMISSION_RULE.test(line),
+    (line, index) => index > noticeFloor && index < proceedIndex && PERMISSION_RULE.test(line),
   );
   const approvalIndex = findLastIndex(
     lines,
-    (line, index) => index > floor && index < proceedIndex && REQUIRES_APPROVAL.test(line),
+    (line, index) => index > noticeFloor
+      && index < proceedIndex
+      && REQUIRES_APPROVAL.test(line)
+      && lines.slice(index + 1, proceedIndex).every((after) => {
+        const trimmed = after.trim();
+        return !trimmed || isDialogNoticeLine(trimmed);
+      }),
   );
   const rule = permissionIndex >= 0
     ? lines[permissionIndex]?.match(PERMISSION_RULE)?.[1]?.trim() ?? null
@@ -221,40 +231,51 @@ function commandNear(
     // Every line between the header and the rule/question. A second line may
     // be a description or a second command; the text alone cannot tell, so
     // anything but exactly one line is inexact and never auto-continued.
-    const block = lines
+    const rawBlock = lines
       .slice(headerIndex + 1, around)
       .map((line) => line.trim())
-      .filter(Boolean)
-      .filter((line) => !/^\/permissions\b/i.test(line))
-      .filter((line) => !REQUIRES_APPROVAL.test(line));
-    if (block.length > 0) {
+      .filter(Boolean);
+    if (rawBlock.length > 0) {
       // Claude Code v2.1.341+ frames Bash commands inside dashed rules (`╌╌╌╌`)
-      // with an optional short description above the top fence and nothing after
-      // the closing fence. Restrict to `bash` only so an Edit/Write file preview
-      // fence never discards the file path above it.
+      // with an optional short description above the top fence and optional
+      // notice lines below the closing fence. Restrict to `bash` only so an
+      // Edit/Write file preview fence never discards the file path above it.
       if (action === "bash") {
         const fenceIndexes: number[] = [];
-        for (let idx = 0; idx < block.length; idx++) {
-          if (COMMAND_FENCE_RULE.test(block[idx]!)) fenceIndexes.push(idx);
+        for (let idx = 0; idx < rawBlock.length; idx++) {
+          if (COMMAND_FENCE_RULE.test(rawBlock[idx]!)) fenceIndexes.push(idx);
         }
-        if (fenceIndexes.length === 2 && fenceIndexes[1] === block.length - 1) {
-          const inner = block.slice(fenceIndexes[0]! + 1, fenceIndexes[1]!);
-          if (inner.length > 0) {
-            const full = inner.join("\n");
-            return {
-              command: clamp(full, MAX_COMMAND_CHARS),
-              action,
-              commandExact: inner.length === 1 && full.length <= MAX_COMMAND_CHARS,
-            };
+        if (fenceIndexes.length === 2) {
+          const afterClose = rawBlock.slice(fenceIndexes[1]! + 1);
+          const trailingOnlyNotices = afterClose.every((line) => isDialogNoticeLine(line));
+          if (trailingOnlyNotices) {
+            const rawInner = rawBlock.slice(fenceIndexes[0]! + 1, fenceIndexes[1]!);
+            const inner = stripUniformBoxGutter(rawInner);
+            if (inner.length > 0) {
+              const full = inner.join("\n");
+              return {
+                command: clamp(full, MAX_COMMAND_CHARS),
+                action,
+                commandExact: inner.length === 1 && full.length <= MAX_COMMAND_CHARS,
+              };
+            }
           }
         }
       }
-      const full = block.join("\n");
-      return {
-        command: clamp(full, MAX_COMMAND_CHARS),
-        action,
-        commandExact: block.length === 1 && full.length <= MAX_COMMAND_CHARS,
-      };
+      // Outside a fence, strip dialog notices only from the trailing edge so
+      // literal notice prose embedded inside a multiline command is preserved.
+      const block = [...rawBlock];
+      while (block.length > 0 && isDialogNoticeLine(block[block.length - 1]!)) {
+        block.pop();
+      }
+      if (block.length > 0) {
+        const full = block.join("\n");
+        return {
+          command: clamp(full, MAX_COMMAND_CHARS),
+          action,
+          commandExact: block.length === 1 && full.length <= MAX_COMMAND_CHARS,
+        };
+      }
     }
   }
   const previous = lines
@@ -307,6 +328,23 @@ function findLastIndex(
     if (predicate(values[index] ?? "", index)) return index;
   }
   return -1;
+}
+
+function isDialogNoticeLine(line: string): boolean {
+  return /^\/permissions\b/i.test(line) || REQUIRES_APPROVAL.test(line);
+}
+
+function findClosingFence(lines: readonly string[], start: number, end: number): number {
+  const fences: number[] = [];
+  for (let idx = start; idx < end; idx++) {
+    if (COMMAND_FENCE_RULE.test(lines[idx]?.trim() ?? "")) fences.push(idx);
+  }
+  return fences.length === 2 ? fences[1]! : -1;
+}
+
+function stripUniformBoxGutter(lines: readonly string[]): string[] {
+  if (lines.length === 0 || !lines.every((line) => /^[│┃]\s*/u.test(line))) return [...lines];
+  return lines.map((line) => line.replace(/^[│┃]\s*/u, "").trim()).filter(Boolean);
 }
 
 function clamp(value: string, maxLength: number): string {

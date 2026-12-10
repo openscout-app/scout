@@ -31,6 +31,7 @@ import {
   loadContinuationPolicy,
   type ClassifierPolicyConfig,
 } from "./grants.js";
+import { redactSecrets } from "./redact.js";
 
 export type PermissionClassifierBucket = "routine" | "reviewable" | "hold";
 
@@ -175,6 +176,8 @@ export function calibratePermissionBucket(
 }
 
 export function buildPermissionClassifierPrompt(input: PermissionClassifierInput): string {
+  const safeCommand = input.command ? redactSecrets(input.command).slice(0, 800) : null;
+  const safeSummary = redactSecrets(input.summary).slice(0, 400);
   const lines = [
     `harness: ${input.harness}`,
     `tool: ${input.toolName}`,
@@ -182,13 +185,15 @@ export function buildPermissionClassifierPrompt(input: PermissionClassifierInput
     `static_risk: ${input.risk}`,
     `first_seen_shape: ${input.firstSeen ? "yes" : "no"}`,
     ...(input.rule ? [`rule: ${input.rule}`] : []),
-    ...(input.command ? [`command: ${input.command.slice(0, 800)}`] : []),
-    `summary: ${input.summary.slice(0, 400)}`,
+    ...(safeCommand ? [`command: ${safeCommand}`] : []),
+    `summary: ${safeSummary}`,
   ];
   return lines.join("\n");
 }
 
 export function buildJevSystemOneRequest(input: PermissionClassifierInput, model: string) {
+  const safeCommand = input.command ? redactSecrets(input.command).slice(0, 800) : null;
+  const safeSummary = redactSecrets(input.summary).slice(0, 400);
   return {
     model,
     state: {
@@ -199,8 +204,8 @@ export function buildJevSystemOneRequest(input: PermissionClassifierInput, model
       static_risk: input.risk.slice(0, 40),
       first_seen_shape: input.firstSeen,
       ...(input.rule ? { rule: input.rule.slice(0, 120) } : {}),
-      command: input.command ? input.command.slice(0, 800) : null,
-      summary: input.summary.slice(0, 400),
+      command: safeCommand,
+      summary: safeSummary,
     },
     questions: {
       bucket: {
@@ -220,50 +225,80 @@ export function buildJevSystemOneRequest(input: PermissionClassifierInput, model
   };
 }
 
+function unitScore(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1 ? value : null;
+}
+
 function readNoulScore(answer: unknown): number | null {
-  if (!answer || typeof answer !== "object") return null;
+  const direct = unitScore(answer);
+  if (direct !== null) return direct;
+  if (!answer || typeof answer !== "object" || Array.isArray(answer)) return null;
   const record = answer as Record<string, unknown>;
   for (const key of ["noul", "score", "probability", "value"] as const) {
-    const val = record[key];
-    if (typeof val === "number" && Number.isFinite(val)) {
-      return Math.max(0, Math.min(1, val));
-    }
+    const val = unitScore(record[key]);
+    if (val !== null) return val;
   }
   return null;
 }
 
+function bestDistributionBucket(map: unknown): { choice: PermissionClassifierBucket; confidence: number } | null {
+  if (!map || typeof map !== "object" || Array.isArray(map)) return null;
+  const record = map as Record<string, unknown>;
+  let best: { choice: PermissionClassifierBucket; confidence: number } | null = null;
+  for (const key of ["routine", "reviewable", "hold"] as const) {
+    const score = unitScore(record[key]);
+    if (score === null) continue;
+    if (!best || score > best.confidence) best = { choice: key, confidence: score };
+  }
+  return best;
+}
+
 function readChoiceAnswer(answer: unknown): { choice: PermissionClassifierBucket; confidence: number } | null {
-  if (!answer || typeof answer !== "object") return null;
+  if (!answer || typeof answer !== "object" || Array.isArray(answer)) return null;
   const record = answer as Record<string, unknown>;
   const rawChoice = typeof record.choice === "string"
     ? record.choice.trim().toLowerCase()
     : typeof record.value === "string"
       ? record.value.trim().toLowerCase()
       : "";
-  if (rawChoice !== "routine" && rawChoice !== "reviewable" && rawChoice !== "hold") return null;
+  if (rawChoice !== "routine" && rawChoice !== "reviewable" && rawChoice !== "hold") {
+    return bestDistributionBucket(record.probabilities)
+      ?? bestDistributionBucket(record.scores)
+      ?? bestDistributionBucket(record);
+  }
 
   let confidence: number | null = null;
+  let sawNumericConfidence = false;
   if (record.probabilities && typeof record.probabilities === "object") {
     const prob = (record.probabilities as Record<string, unknown>)[rawChoice];
-    if (typeof prob === "number" && Number.isFinite(prob)) confidence = prob;
+    if (typeof prob === "number") {
+      sawNumericConfidence = true;
+      confidence = unitScore(prob);
+    }
   }
-  if (confidence === null && record.scores && typeof record.scores === "object") {
+  if (confidence === null && !sawNumericConfidence && record.scores && typeof record.scores === "object") {
     const score = (record.scores as Record<string, unknown>)[rawChoice];
-    if (typeof score === "number" && Number.isFinite(score)) confidence = score;
+    if (typeof score === "number") {
+      sawNumericConfidence = true;
+      confidence = unitScore(score);
+    }
   }
-  if (confidence === null) {
+  if (confidence === null && !sawNumericConfidence) {
     for (const key of ["confidence", "probability", "score"] as const) {
       const val = record[key];
-      if (typeof val === "number" && Number.isFinite(val)) {
-        confidence = val;
+      if (typeof val === "number") {
+        sawNumericConfidence = true;
+        confidence = unitScore(val);
         break;
       }
     }
   }
+  // Reject malformed out-of-range numbers rather than clamping e.g. `7` to `1`.
+  if (sawNumericConfidence && confidence === null) return null;
   // Fail closed when the provider omits probabilities/confidence so an
   // uncalibrated response never crosses MIN_ROUTINE_CONFIDENCE or MIN_REVIEWABLE_CONFIDENCE.
   if (confidence === null) confidence = 0.5;
-  return { choice: rawChoice, confidence: Math.max(0, Math.min(1, confidence)) };
+  return { choice: rawChoice, confidence };
 }
 
 export function parseJevSystemOneResponse(
@@ -278,8 +313,6 @@ export function parseJevSystemOneResponse(
   if (!answers) return null;
 
   const bucketAnswer = readChoiceAnswer(answers.bucket);
-  if (!bucketAnswer) return null;
-
   const judgmentScore = readNoulScore(answers.needs_operator_judgment);
   const model = typeof record.model === "string" && record.model.trim() ? record.model.trim().slice(0, 80) : meta.model;
 
@@ -289,13 +322,18 @@ export function parseJevSystemOneResponse(
       model,
       bucket: "hold",
       verdict: "hold",
-      confidence: Math.max(bucketAnswer.confidence, judgmentScore),
+      confidence: Math.max(bucketAnswer?.confidence ?? 0, judgmentScore),
       reason: "Looks like an operator judgment call",
       latencyMs: Math.max(0, Math.round(meta.latencyMs)),
     };
   }
+  if (!bucketAnswer) return null;
 
-  const bucket = calibratePermissionBucket(bucketAnswer.choice, bucketAnswer.confidence);
+  let bucket = calibratePermissionBucket(bucketAnswer.choice, bucketAnswer.confidence);
+  // Require the judgment signal before letting a request skip the review window as routine.
+  if (bucket === "routine" && judgmentScore === null) {
+    bucket = "reviewable";
+  }
   const defaultReasons: Record<PermissionClassifierBucket, string> = {
     routine: "Routine mechanical step",
     reviewable: "Novel step — brief review window",
@@ -331,10 +369,8 @@ export function parseJsonClassifierResponse(
   const record = parsed as Record<string, unknown>;
   const rawBucket = typeof record.bucket === "string" ? record.bucket.trim().toLowerCase() : "";
   if (rawBucket !== "routine" && rawBucket !== "reviewable" && rawBucket !== "hold") return null;
-  const confidence = typeof record.confidence === "number" && Number.isFinite(record.confidence)
-    ? Math.max(0, Math.min(1, record.confidence))
-    : NaN;
-  if (!Number.isFinite(confidence)) return null;
+  const confidence = unitScore(record.confidence);
+  if (confidence === null) return null;
   const label = CLASSIFIER_PROVIDERS[meta.provider].label;
   const reason = typeof record.reason === "string"
     ? clampReason(record.reason, `classified by ${label}`)
@@ -780,6 +816,7 @@ export class PermissionClassifier {
   ): Promise<PermissionClassification | null> {
     const response = await this.fetchImpl(resolved.endpoint, {
       method: "POST",
+      redirect: "error",
       headers: {
         "content-type": "application/json",
         ...(resolved.apiKey ? { authorization: `Bearer ${resolved.apiKey}` } : {}),
@@ -809,6 +846,7 @@ export class PermissionClassifier {
   ): Promise<PermissionClassification | null> {
     const response = await this.fetchImpl(resolved.endpoint, {
       method: "POST",
+      redirect: "error",
       headers: {
         "content-type": "application/json",
         ...(resolved.apiKey ? { authorization: `Bearer ${resolved.apiKey}` } : {}),
@@ -853,6 +891,7 @@ export class PermissionClassifier {
   ): Promise<PermissionClassification | null> {
     const response = await this.fetchImpl(resolved.endpoint, {
       method: "POST",
+      redirect: "error",
       headers: {
         "content-type": "application/json",
         "anthropic-version": "2023-06-01",
