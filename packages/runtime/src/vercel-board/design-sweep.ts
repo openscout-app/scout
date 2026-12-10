@@ -194,6 +194,8 @@ export interface IntegrateApprovedPagesInput {
     approval: WorkEvidenceRecord;
     commitEvidence: WorkEvidenceRecord | null;
     lease: HostResourceGrant;
+    /** Renews the `repo:<root>:integrate` lease during long-running merges. */
+    renewLease: (ttlMs?: number) => HostResourceGrant;
   }) => Promise<IntegrateApprovedPageDecision | IntegrateConflictDecision>;
 }
 
@@ -505,8 +507,15 @@ export class DesignSweepCoordinator {
     input: ExecuteLeasedDesignStepInput<TResult>,
   ): Promise<ExecuteLeasedDesignStepResult> {
     const sweep = this.requireSweep(input.runId);
+    if (sweep.run.state !== "active") {
+      throw new Error(`Design sweep run ${sweep.run.id} is ${sweep.run.state}; refusing step execution.`);
+    }
     const page = this.requirePage(sweep.params, input.pageKey);
-    const round = input.round ?? sweep.params.pageRounds[page.pageKey] ?? 1;
+    const activeRound = sweep.params.pageRounds[page.pageKey] ?? 1;
+    if (input.round !== undefined && input.round !== activeRound) {
+      throw new Error(`Page ${page.pageKey} is on round ${activeRound}, not round ${input.round}.`);
+    }
+    const round = activeRound;
     const compiled = compileWorkLifecycle(DESIGN_SWEEP_WORK_LIFECYCLE);
     const station = compiled.stations.get(input.station);
     const stepDef = station?.steps?.find((candidate) => candidate.id === input.stepId);
@@ -514,7 +523,7 @@ export class DesignSweepCoordinator {
       throw new Error(`Step ${input.stepId} is not defined on station ${input.station}.`);
     }
 
-    const existing = this.stepRunner.findStepByDigest(sweep.run.id, page.workId, input.stepId, round, input.inputDigest);
+    const existing = this.stepRunner.findStepByDigest(sweep.run.id, page.workId, input.station, input.stepId, round, input.inputDigest);
     if (existing?.state === "completed") {
       return { status: "memoized", step: existing, evidence: [] };
     }
@@ -537,6 +546,7 @@ export class DesignSweepCoordinator {
     const maxLeaseGeneration = grants.reduce((max, grant) => Math.max(max, grant.generation), 0);
     let claimedStepId: string | null = null;
     let claimedAttempt: number | undefined;
+    let executeSettled = false;
 
     try {
       const intent = this.stepRunner.recordIntent({
@@ -575,6 +585,7 @@ export class DesignSweepCoordinator {
         round,
         grants,
       });
+      executeSettled = true;
 
       // Verify all leases are still valid before committing side-effect evidence.
       for (const grant of grants) {
@@ -598,11 +609,13 @@ export class DesignSweepCoordinator {
       };
     } catch (error) {
       if (claimedStepId !== null) {
-        this.stepRunner.markFailed(
-          claimedStepId,
-          error instanceof Error ? error.message : String(error),
-          { expectedAttempt: claimedAttempt },
-        );
+        const message = error instanceof Error ? error.message : String(error);
+        if (executeSettled && stepDef.replayPolicy === "reconcile_only") {
+          // Effect may have landed before lease authorization failed: preserve as interrupted for adoption.
+          this.stepRunner.markInterrupted(claimedStepId, message);
+        } else {
+          this.stepRunner.markFailed(claimedStepId, message, { expectedAttempt: claimedAttempt });
+        }
       }
       throw error;
     } finally {
@@ -628,6 +641,13 @@ export class DesignSweepCoordinator {
       }
       if (input.round >= sweep.params.maxRounds) {
         return { status: "max_rounds_exceeded", maxRounds: sweep.params.maxRounds };
+      }
+      const activeRound = sweep.params.pageRounds[page.pageKey] ?? 1;
+      if (input.round !== activeRound) {
+        return {
+          status: "stale",
+          reason: `Page ${page.pageKey} is on round ${activeRound}, not round ${input.round}.`,
+        };
       }
 
       const decision = this.stepRunner.decideRoundApproval({
@@ -713,6 +733,14 @@ export class DesignSweepCoordinator {
       const page = this.requirePage(sweep.params, input.pageKey);
       if (!sweep.run.connectionId) {
         throw new Error(`Work run ${sweep.run.id} has no connectionId.`);
+      }
+
+      const activeRound = sweep.params.pageRounds[page.pageKey] ?? 1;
+      if (input.round !== activeRound) {
+        return {
+          status: "stale",
+          reason: `Page ${page.pageKey} is on round ${activeRound}, not round ${input.round}.`,
+        };
       }
 
       const opensCalibrationGate =
@@ -804,6 +832,9 @@ export class DesignSweepCoordinator {
    */
   async integrateApproved(input: IntegrateApprovedPagesInput): Promise<IntegrateApprovedPagesResult> {
     const sweep = this.requireSweep(input.runId);
+    if (sweep.run.state !== "active") {
+      throw new Error(`Design sweep run ${sweep.run.id} is ${sweep.run.state}; refusing integration.`);
+    }
     const targetKeys = input.pageKeys ?? sweep.params.pages.map((page) => page.pageKey);
     const targets = targetKeys.map((key) => this.requirePage(sweep.params, key));
 
@@ -828,7 +859,7 @@ export class DesignSweepCoordinator {
       return { page, round, approval, commitEvidence };
     });
 
-    const lease = this.leases.acquire(
+    let lease = this.leases.acquire(
       { resource: `repo:${sweep.params.repoRoot}:integrate`, slot: "main" },
       {
         ownerRunId: sweep.run.id,
@@ -836,6 +867,10 @@ export class DesignSweepCoordinator {
         ttlMs: input.leaseTtlMs,
       },
     );
+    const renewLease = (ttlMs?: number): HostResourceGrant => {
+      lease = this.leases.renew(lease, ttlMs ?? input.leaseTtlMs);
+      return lease;
+    };
 
     const merged: IntegrateApprovedPagesResult["merged"] = [];
     let conflict: IntegrateApprovedPagesResult["conflict"] = null;
@@ -849,6 +884,7 @@ export class DesignSweepCoordinator {
           approval: target.approval,
           commitEvidence: target.commitEvidence,
           lease,
+          renewLease,
         });
 
         this.leases.authorize(lease);

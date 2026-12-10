@@ -657,5 +657,55 @@ describe("DesignSweepCoordinator (end-to-end ship test)", () => {
     });
     expect(lateRev.status).toBe("stale");
     expect(listOutboxRows(db, "vb-local")).toHaveLength(outboxBefore);
+
+    // 5. Caller round must match active pageRounds[pageKey] (fencing out-of-band round numbers).
+    await expect(
+      coordinator.executeLeasedStep({
+        runId: "sweep-hard-1",
+        pageKey: "/rep",
+        station: "verifying",
+        stepId: "capture",
+        round: 2,
+        inputDigest: digest("out-of-band-round-2"),
+        execute: async () => ({}),
+      }),
+    ).rejects.toThrow(/is on round 1, not round 2/);
+
+    // 6. Cancelled or paused runs refuse new step execution and integration.
+    coordinator.runs.setRunState("sweep-hard-2", "cancelled");
+    await expect(
+      coordinator.executeLeasedStep({
+        runId: "sweep-hard-2",
+        pageKey: "/rep",
+        station: "verifying",
+        stepId: "capture",
+        round: 1,
+        inputDigest: digest("cap-cancelled"),
+        execute: async () => ({}),
+      }),
+    ).rejects.toThrow(/cancelled/);
+
+    // 7. Reconcile-only step whose lease expires after execute finishes is marked interrupted (adoptable), not failed.
+    const leaseLossDigest = digest("author-lease-loss");
+    await expect(
+      coordinator.executeLeasedStep({
+        runId: "sweep-hard-1",
+        pageKey: "/a/b",
+        station: "authoring",
+        stepId: "author",
+        round: 1,
+        inputDigest: leaseLossDigest,
+        resources: [{ resource: "harness:opus", slot: "slot-1" }],
+        leaseTtlMs: 1_000,
+        execute: async () => {
+          clock += 5_000;
+          return { headSha: "sha-landed-before-expiry" };
+        },
+      }),
+    ).rejects.toThrow(/expired/);
+    const stranded = coordinator.stepRunner.findStepByDigest("sweep-hard-1", "work-ab-slash", "authoring", "author", 1, leaseLossDigest)!;
+    expect(stranded.state).toBe("interrupted");
+    const adopted = coordinator.stepRunner.adoptInterrupted(stranded.id, { headSha: "sha-landed-before-expiry" });
+    expect(adopted.step.state).toBe("completed");
   });
 });

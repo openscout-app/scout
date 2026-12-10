@@ -9,6 +9,7 @@
  * `metadata.workReview`, so the ledger is append-only and replays with the
  * journal.
  */
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -175,7 +176,11 @@ export class WorkLifecycleRegistry {
     }
     if (!this.directory) throw new WorkLifecycleError(503, "This runtime has no lifecycle directory.");
     mkdirSync(this.directory, { recursive: true });
-    const file = join(this.directory, `${doc.id.replace(/[^A-Za-z0-9._-]/g, "_")}.json`);
+    const safeId = doc.id.replace(/[^A-Za-z0-9._-]/g, "_");
+    const fileStem = safeId === doc.id
+      ? safeId
+      : `${safeId}-${createHash("sha256").update(doc.id).digest("hex").slice(0, 8)}`;
+    const file = join(this.directory, `${fileStem}.json`);
     writeFileSync(`${file}.tmp`, `${JSON.stringify(doc, null, 2)}\n`);
     renameSync(`${file}.tmp`, file);
     const entry = this.put(doc, false);
