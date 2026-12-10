@@ -171,6 +171,11 @@ import {
   throwIfAborted,
 } from "./broker-http-helpers.js";
 import { WorkLifecycleError, type BrokerWorkLifecycleService } from "./broker-work-lifecycles.js";
+import type {
+  BrokerWorkSweepService,
+  RecordBrokerSweepEvidenceRequest,
+  StartBrokerSweepRequest,
+} from "./broker-work-sweeps.js";
 import type { BrokerBoardService } from "./broker-boards.js";
 import { WorkClaimConflictError } from "./broker-work-claims.js";
 import { WorkUpdateConflictError } from "./broker-work-update.js";
@@ -311,6 +316,8 @@ const CHANNEL_INVITE_COMMAND_KINDS = new Set<string>([
 export type BrokerHttpRouterDeps = {
   /** Work lifecycles: stations, moves and reviews. */
   workLifecycles?: BrokerWorkLifecycleService;
+  /** Design sweeps: pinned runs, calibration gates, evidence, and atomic outbox handoffs. */
+  workSweeps?: BrokerWorkSweepService;
   /** Boards: a lifecycle's columns and its cards with their content. */
   boards?: BrokerBoardService;
   workRetry?: import("./broker-work-retry.js").BrokerWorkRetryService;
@@ -3207,6 +3214,84 @@ export function createBrokerHttpRouter(
       else badRequest(response, error);
     }
     return;
+  }
+
+  if (deps.workSweeps && (url.pathname === "/v1/work/sweeps" || url.pathname.startsWith("/v1/work/sweeps/"))) {
+    const sweeps = deps.workSweeps;
+    try {
+      if (method === "GET" && url.pathname === "/v1/work/sweeps") {
+        const connectionId = url.searchParams.get("connectionId")?.trim() || undefined;
+        const state = url.searchParams.get("state")?.trim() as "active" | "paused" | "completed" | "cancelled" | undefined;
+        json(response, 200, { sweeps: sweeps.list({ connectionId, state }) });
+        return;
+      }
+      if (method === "POST" && url.pathname === "/v1/work/sweeps") {
+        const body = await readRequestBody<StartBrokerSweepRequest>(request, { maxBytes: 128 * 1024 });
+        json(response, 200, sweeps.start(body));
+        return;
+      }
+      const match = /^\/v1\/work\/sweeps\/([^/]+?)(?:\/(approve|revision|evidence))?$/.exec(url.pathname);
+      if (match) {
+        const runId = decodeURIComponent(match[1]!);
+        const action = match[2];
+        if (method === "GET" && !action) {
+          const detail = sweeps.detail(runId);
+          if (!detail) {
+            json(response, 404, { error: `No sweep run ${runId}.` });
+            return;
+          }
+          json(response, 200, detail);
+          return;
+        }
+        if (method === "POST" && action === "evidence") {
+          const body = await readRequestBody<RecordBrokerSweepEvidenceRequest>(request, { maxBytes: 64 * 1024 });
+          json(response, 200, { evidence: sweeps.recordEvidence(runId, body) });
+          return;
+        }
+        if (method === "POST" && action === "approve") {
+          const body = await readRequestBody<{
+            pageKey: string;
+            round: number;
+            proofKind?: string;
+            expectedProofSha256: string;
+            decidedBy?: string;
+            note?: string;
+            directionSummary?: string;
+            direction?: { ref: string; sha256: string; summary?: string; metadata?: Record<string, unknown> };
+          }>(request, { maxBytes: 64 * 1024 });
+          const result = sweeps.approve(runId, {
+            ...body,
+            decidedBy: body.decidedBy?.trim() || "operator",
+          });
+          json(response, result.status === "stale" ? 409 : 200, result);
+          return;
+        }
+        if (method === "POST" && action === "revision") {
+          const body = await readRequestBody<{
+            pageKey: string;
+            round: number;
+            proofKind?: string;
+            expectedProofSha256: string;
+            decidedBy?: string;
+            note: string;
+          }>(request, { maxBytes: 64 * 1024 });
+          const result = sweeps.requestRevision(runId, {
+            ...body,
+            decidedBy: body.decidedBy?.trim() || "operator",
+          });
+          json(response, result.status === "revision_requested" ? 200 : 409, result);
+          return;
+        }
+      }
+    } catch (error) {
+      const status = (error as { status?: number } | null)?.status;
+      if (typeof status === "number" && status >= 400 && status < 600) {
+        json(response, status, { error: error instanceof Error ? error.message : String(error) });
+      } else {
+        badRequest(response, error);
+      }
+      return;
+    }
   }
 
   if (deps.workLifecycles && url.pathname.startsWith("/v1/work/")) {

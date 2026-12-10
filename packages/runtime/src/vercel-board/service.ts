@@ -522,6 +522,13 @@ export class BrokerVercelBoardService {
     }
   }
 
+  /** Trigger an immediate non-blocking outbox drain for a live connection (best-effort). */
+  pokeOutbox(connectionId: string): void {
+    const live = this.live.get(connectionId);
+    if (!live || !live.grant || live.state !== "following") return;
+    void live.outbox.drainAll().catch(() => {});
+  }
+
   /** Inspect live room-router stats for a connected board. */
   roomRouterStatus(connectionId: string): VercelBoardRoomRouterStatus {
     return this.requireLive(connectionId).roomRouter.status();

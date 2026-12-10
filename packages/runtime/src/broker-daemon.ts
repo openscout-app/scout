@@ -285,6 +285,8 @@ import { installMemorySnapshot } from "./memory-snapshot.js";
 import { ThreadEventPlane } from "./thread-events.js";
 import { invokeA2AHttpEndpoint } from "./a2a-http-endpoint.js";
 import { BrokerWorkLifecycleService, WorkLifecycleRegistry, placeRuntimeChange, workLifecycleDirectory } from "./broker-work-lifecycles.js";
+import { BrokerWorkSweepService } from "./broker-work-sweeps.js";
+import { DesignSweepCoordinator } from "./vercel-board/design-sweep.js";
 import { BrokerDerivedRecordService } from "./broker-derived-records.js";
 import { BrokerBoardService } from "./broker-boards.js";
 import { ensureOpenScoutCleanSlateSync, resolveOpenScoutSupportPaths, controlPlaneArchiveDirectory } from "./support-paths.js";
@@ -5060,8 +5062,17 @@ const lifecycleHooks = new LifecycleHooks({
 
 const tcpBindHost = isLoopbackHost(host) || host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
 const defaultWorkloadIssuer = `http://${tcpBindHost.includes(":") ? `[${tcpBindHost}]` : tcpBindHost}:${port}`;
+const workSweeps = routeAliasDatabase
+  ? new BrokerWorkSweepService(
+    new DesignSweepCoordinator({ database: routeAliasDatabase }),
+    workLifecycles,
+    (connectionId) => vercelBoardService?.pokeOutbox(connectionId),
+  )
+  : undefined;
+
 const routeRequest = createBrokerHttpRouter({
   workLifecycles,
+  workSweeps,
   boards,
   workRetry,
   derivedRecords,
