@@ -2201,6 +2201,66 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       expect(reconciled?.workers[0]?.state).toBe("failed");
       expect(reconciled?.workers[0]?.error).toMatch(/not a (valid|registered) git worktree/);
       expect(reconciled?.workers[1]?.state).toBe("running");
+
+      // Removing a persisted worktree + branch and advancing HEAD MUST fail recovery rather than recreating at the new HEAD.
+      const removedDb = createTestDb();
+      const removedRuns = new WorkRunStore(removedDb);
+      let removedDeliveries = 0;
+      const removedOrch1 = new BrokerWorkOrchestrator({
+        nodeId: "node-local",
+        operatorActorId: "operator",
+        runs: removedRuns,
+        defaultProjectPath: () => repoDir,
+        prepareWorkerWorktree: createGitBakeoffWorktreePreparer(),
+        acceptDelivery: () => new Promise<ScoutDeliverResponse>(() => {}),
+      });
+      void removedOrch1.start({
+        brief: "Removed worktree recovery check",
+        mode: "bakeoff",
+        workers: ["codex", "claude"],
+        runId: "removed-wt-1",
+      });
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        const snap = removedOrch1.detail("removed-wt-1");
+        if (snap?.workers[0]?.worktreePath && snap?.workers[1]?.worktreePath) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const removedWt = removedOrch1.detail("removed-wt-1")!.workers[0]!.worktreePath!;
+      const removedBranch = removedOrch1.detail("removed-wt-1")!.workers[0]!.branchName!;
+      execFileSync("git", ["-C", repoDir, "worktree", "remove", "--force", removedWt], { stdio: "ignore" });
+      execFileSync("git", ["-C", repoDir, "branch", "-D", removedBranch], { stdio: "ignore" });
+      writeFileSync(join(repoDir, "ADVANCED.txt"), "new head\n");
+      execFileSync("git", ["-C", repoDir, "add", "ADVANCED.txt"], { stdio: "ignore" });
+      execFileSync("git", ["-C", repoDir, "commit", "-m", "Advance HEAD"], { stdio: "ignore" });
+
+      const removedOrch2 = new BrokerWorkOrchestrator({
+        nodeId: "node-local",
+        operatorActorId: "operator",
+        runs: removedRuns,
+        defaultProjectPath: () => repoDir,
+        prepareWorkerWorktree: createGitBakeoffWorktreePreparer(),
+        acceptDelivery: async (req) => {
+          removedDeliveries += 1;
+          expect(req.invocationMetadata?.workPlanWorkerIndex).toBe(1);
+          return {
+            accepted: true,
+            flight: {
+              id: `flt-rem-${removedDeliveries}`,
+              invocationId: `inv-rem-${removedDeliveries}`,
+              requesterId: "operator",
+              targetAgentId: "agent-2",
+              state: "running",
+              startedAt: 1000,
+            },
+          } as ScoutDeliverResponse;
+        },
+      });
+      const afterRemoval = await removedOrch2.reconcileRun("removed-wt-1");
+      expect(removedDeliveries).toBe(1);
+      expect(existsSync(removedWt)).toBe(false);
+      expect(afterRemoval?.workers[0]?.state).toBe("failed");
+      expect(afterRemoval?.workers[0]?.error).toMatch(/missing; refusing to recreate/);
+      expect(afterRemoval?.workers[1]?.state).toBe("running");
     } finally {
       rmSync(sandboxRoot, { recursive: true, force: true });
     }

@@ -82,6 +82,8 @@ export interface PrepareWorkPlanWorktreeInput {
   label: string;
   projectPath: string;
   baseSha?: string | null;
+  /** When true, verify an already-persisted worktree without recreating it if missing. */
+  verifyOnly?: boolean;
 }
 
 export interface PreparedWorkPlanWorktree {
@@ -473,6 +475,10 @@ export function createGitBakeoffWorktreePreparer(): (
         throw new Error(`Existing path "${worktreePath}" is not a registered git worktree for branch "${branchName}".`);
       }
       return { worktreePath, branchName };
+    }
+
+    if (input.verifyOnly) {
+      throw new Error(`Persisted git worktree "${worktreePath}" for branch "${branchName}" is missing; refusing to recreate.`);
     }
 
     let branchExists = false;
@@ -1362,6 +1368,7 @@ export class BrokerWorkOrchestrator {
                   label: targetWorker.label,
                   projectPath: afterUpsertParams.projectPath,
                   baseSha: afterUpsertParams.baseSha,
+                  verifyOnly: Boolean(targetWorker.worktreePath),
                 });
                 if (
                   (targetWorker.worktreePath && targetWorker.worktreePath !== prepared.worktreePath)
