@@ -3,7 +3,12 @@ import { EventEmitter } from "node:events";
 
 import { createBrokerHttpRouter, type BrokerHttpRouterDeps } from "./broker-http-router.js";
 import {
-  createHostAgentComputer, HOST_AGENT_COMPUTER_LIMITS, HOST_AGENT_COMPUTER_ROUTES, LEASED_COMPUTER_METHODS,
+  BROWSER_LEASE_DEFAULTS,
+  createHostAgentComputer,
+  HOST_AGENT_COMPUTER_LIMITS,
+  HOST_AGENT_COMPUTER_ROUTES,
+  LEASED_COMPUTER_METHODS,
+  type BrowserLeaseLifecycleConfig,
 } from "./broker-host-agent-computer.js";
 import type { HeldAgentReply } from "./computer-use/agent-connection.js";
 import { meshRouteMatrixEntries } from "./mesh-route-matrix.js";
@@ -39,7 +44,7 @@ afterEach(() => {
   process.stdout.write = originals.out as typeof process.stdout.write; process.stderr.write = originals.err as typeof process.stderr.write;
 });
 
-function harness(options: { methods?: string[] | null; answers?: Record<string, Answer> } = {}) {
+function harness(options: { methods?: string[] | null; answers?: Record<string, Answer>; browserLease?: BrowserLeaseLifecycleConfig } = {}) {
   const calls: Array<{ method: string; params: Record<string, string> }> = [];
   const responses: string[] = [];
   const beginResponses: string[] = [];
@@ -55,6 +60,7 @@ function harness(options: { methods?: string[] | null; answers?: Record<string, 
   const computer = createHostAgentComputer({
     onAgentClose: (listener) => { closed = listener; },
     newOutputPath: () => "/runtime-chosen/shot.png",
+    browserLease: options.browserLease,
     call: async (method, params = {}) => {
       calls.push({ method, params });
       if (method === "ping") {
@@ -104,7 +110,7 @@ test("the route list, the mesh matrix and the router agree, and every route is l
   const matrix = meshRouteMatrixEntries();
   const inMatrix = Object.keys(matrix).filter((route) => route.includes(`${P}/`)).sort();
   expect(inMatrix).toEqual([...HOST_AGENT_COMPUTER_ROUTES].sort());
-  expect(HOST_AGENT_COMPUTER_ROUTES).toHaveLength(41);
+  expect(HOST_AGENT_COMPUTER_ROUTES).toHaveLength(45);
   for (const route of HOST_AGENT_COMPUTER_ROUTES) expect(matrix[route]).toBe("local");
 });
 
@@ -166,11 +172,18 @@ test("an agent that predates leased computer use is unsupported on every route, 
   bodies["/screen/focus"] = { leaseId: LEASE, bundleId: "com.apple.Safari", windowId: 7 };
   bodies["/screen/share"] = { leaseId: LEASE, sharing: "watch" };
   bodies["/record/stop"] = { leaseId: LEASE, recordingId: "rec-1" };
+  bodies["/browser-lease/acquire"] = { driverId: "scout-cli", note: "Browsing example.com" };
   const old = harness({ methods: OLD_METHODS }), none = harness({ methods: null });
   for (const route of HOST_AGENT_COMPUTER_ROUTES) {
     const [method, full] = route.split(" ") as [string, string];
     const path = full.slice(P.length);
-    if (path === "/capabilities" || path === "/start") continue;
+    if (
+      path === "/capabilities"
+      || path === "/start"
+      || path === "/browser-lease/status"
+      || path === "/browser-lease/note"
+      || path === "/browser-lease/release"
+    ) continue;
     const body = method === "POST" ? bodies[path] : undefined;
     if (method === "POST") expect(body, path).toBeDefined();
     if (body && (body as { leaseId?: unknown }).leaseId) {
@@ -1001,4 +1014,122 @@ test("/screen/focus, windowLocal /click, and structured frame/crop on screenResu
   const localClick = await h.send("POST", "/click", { leaseId: LEASE, x: 10, y: 20, coordinateSpace: "windowLocal", windowId: 7 });
   expect(localClick.status).toBe(200);
   expect(h.agentCalls().at(-1)).toMatchObject({ method: "pointer.click", params: { x: "10", y: "20", coordinateSpace: "windowLocal", windowId: "7" } });
+});
+
+test("runtime browser supervision leases reuse one lease per (driverId, profile), enforce 10m max + idle TTL + parallel cap, and roll back on screen.open failure", async () => {
+  expect(BROWSER_LEASE_DEFAULTS).toEqual({ idleMs: 90_000, maxMs: 600_000, maxConcurrent: 4 });
+
+  let clock = 1_000_000;
+  let seq = 0;
+  const h = harness({
+    browserLease: { idleMs: 60_000, maxMs: 600_000, maxConcurrent: 2, now: () => clock },
+    answers: {
+      "drive.begin": (params) => {
+        seq += 1;
+        const leaseId = `drive_20261210_0000000${seq}`;
+        return {
+          ok: true,
+          result: {
+            status: "driving",
+            consent: "active",
+            leaseSecret: `${SECRET}-${seq}`,
+            targets: params.targets ?? "",
+            tiers: params.tiers ?? "",
+            screen: "agent",
+            lease: JSON.stringify({ leaseId, status: "driving" }),
+          },
+        };
+      },
+      "drive.touch": () => ({ ok: true, result: { status: "driving" } }),
+      "screen.open": (params) => ({
+        ok: true,
+        result: { status: "open", screenId: `screen-${params.leaseId?.slice(-1)}`, originX: "2560", originY: "0", width: "1440", height: "900", pip: "on" },
+      }),
+      "screen.close": () => ({ ok: true, result: { status: "closed" } }),
+      "drive.release": () => ({ ok: true, result: { status: "released" } }),
+    },
+  });
+
+  // First acquire starts one lease + one screen.
+  const first = await h.send("POST", "/browser-lease/acquire", {
+    driverId: "scout-cli",
+    profile: "agent-browser",
+    targetBundleId: "com.google.Chrome",
+    note: "Browsing 127.0.0.1:43122",
+    pip: true,
+  });
+  expect(first.status).toBe(200);
+  expect(first.body).toMatchObject({
+    ok: true,
+    reused: false,
+    leaseId: "drive_20261210_00000001",
+    screenId: "screen-1",
+    windowBounds: { x: 2560, y: 0, width: 1440, height: 900 },
+  });
+
+  // Subsequent CLI calls for the same (driverId, profile) reuse the exact same lease & screen via drive.touch.
+  clock += 10_000;
+  const second = await h.send("POST", "/browser-lease/acquire", {
+    driverId: "scout-cli",
+    profile: "agent-browser",
+    targetBundleId: "com.google.Chrome",
+    note: "Capturing page screenshot",
+  });
+  expect(second.status).toBe(200);
+  expect(second.body).toMatchObject({
+    ok: true,
+    reused: true,
+    leaseId: "drive_20261210_00000001",
+    screenId: "screen-1",
+  });
+  expect(h.agentCalls().filter((c) => c.method === "drive.begin")).toHaveLength(1);
+  expect(h.agentCalls().filter((c) => c.method === "screen.open")).toHaveLength(1);
+  expect(h.agentCalls().filter((c) => c.method === "drive.touch")).toHaveLength(1);
+
+  // Distinct driverId gets slot 2/2; 3rd concurrent driver hits 429 browser_lease_limit.
+  const other = await h.send("POST", "/browser-lease/acquire", {
+    driverId: "scout-mcp",
+    note: "Browsing docs",
+  });
+  expect(other.status).toBe(200);
+  expect(other.body.leaseId).toBe("drive_20261210_00000002");
+
+  const third = await h.send("POST", "/browser-lease/acquire", {
+    driverId: "agent-three",
+    note: "Blocked by cap",
+  });
+  expect(third.status).toBe(429);
+  expect(third.body).toMatchObject({ error: "browser_lease_limit", limit: 2 });
+
+  // Idle timeout sweeps scout-mcp (untouched for >= 60s), while keeping scout-cli alive if refreshed.
+  clock += 30_000;
+  await h.send("POST", "/browser-lease/note", { driverId: "scout-cli", profile: "agent-browser", note: "Still active" });
+  clock += 35_000; // scout-mcp idle for 65s >= 60s; scout-cli idle for 35s < 60s
+  const status = await h.send("GET", "/browser-lease/status");
+  expect(status.status).toBe(200);
+  expect(status.body.activeCount).toBe(1);
+  expect((status.body.leases as Array<{ leaseId: string }>)[0]?.leaseId).toBe("drive_20261210_00000001");
+
+  // Hard 10-minute max TTL expires scout-cli even if it was kept busy along the way.
+  clock = 1_000_000 + 600_001;
+  const afterMax = await h.send("GET", "/browser-lease/status");
+  expect(afterMax.status).toBe(200);
+  expect(afterMax.body.activeCount).toBe(0);
+  expect(h.computer.heldLeaseIds()).toEqual([]);
+
+  // Rollback when screen.open fails: drive.release is called immediately and no zombie lease remains.
+  const failing = harness({
+    browserLease: { idleMs: 60_000, maxMs: 600_000, maxConcurrent: 2 },
+    answers: {
+      "screen.open": () => ({ ok: false, error: "[helper_failed] No display slot available." }),
+      "drive.release": () => ({ ok: true, result: { status: "released" } }),
+    },
+  });
+  const failed = await failing.send("POST", "/browser-lease/acquire", {
+    driverId: "scout-cli",
+    note: "Browsing example.com",
+  });
+  expect(failed.status).toBe(502);
+  expect(failing.agentCalls().some((c) => c.method === "drive.release" && c.params.summary === "screen_open_failed")).toBe(true);
+  expect(failing.computer.heldLeaseIds()).toEqual([]);
 });

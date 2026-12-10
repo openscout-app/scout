@@ -266,6 +266,30 @@ export interface ScoutComputerClient {
    */
   driveWait?(options?: { timeoutMs?: number; pollIntervalMs?: number } & ComputerLeaseRef): Promise<ComputerReceipt>;
   driveNote(options: { line: string } & ComputerLeaseRef): Promise<ComputerReceipt>;
+  /** Runtime-owned browser supervision lease keyed by (driverId, profile) with idle/max TTL and parallel cap. */
+  browserLeaseAcquire?(options: {
+    driverId: string;
+    profile?: string;
+    targetBundleId?: string;
+    note: string;
+    pip?: boolean;
+    consentWaitMs?: number;
+  }): Promise<{
+    ok: boolean;
+    unsupported?: boolean;
+    reused?: boolean;
+    leaseId?: string;
+    screenId?: string;
+    pip?: boolean;
+    windowBounds?: { x: number; y: number; width: number; height: number };
+    consent?: string;
+    code?: string;
+    error?: string;
+    expiresAt?: number;
+    idleExpiresAt?: number;
+  }>;
+  browserLeaseNote?(options: { driverId: string; profile?: string; note: string }): Promise<{ ok: boolean; unsupported?: boolean }>;
+  browserLeaseRelease?(options: { driverId: string; profile?: string; outcome?: "done" | "failed" | "cancelled"; summary?: string }): Promise<{ ok: boolean; unsupported?: boolean }>;
   layerStatus(options?: ComputerLayerRef): Promise<ComputerLayerStatus>;
   /**
    * Opens the lease's own agent screen. `apps` (or `bundleId`) names up to four apps whose open windows
@@ -1532,6 +1556,76 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       const gate = await leaseGate(opts.kind, opts.leaseId);
       if (gate.use === "refuse") return gate.receipt;
       return actUnderLease(opts, gate.leaseId);
+    },
+
+    async browserLeaseAcquire(opts) {
+      const answer = await runtimeRequest("POST", "/browser-lease/acquire", {
+        driverId: opts.driverId,
+        ...(opts.profile ? { profile: opts.profile } : {}),
+        ...(opts.targetBundleId ? { targetBundleId: opts.targetBundleId } : {}),
+        note: opts.note,
+        ...(opts.pip !== undefined ? { pip: opts.pip } : {}),
+        ...(opts.consentWaitMs !== undefined ? { consentWaitMs: opts.consentWaitMs } : {}),
+      }).catch(() => null);
+      if (!answer) {
+        return { ok: false, code: "host_agent_unavailable", error: "Scout runtime is not reachable." };
+      }
+      if (answer.status === 404) {
+        return { ok: false, unsupported: true, code: "not_found" };
+      }
+      const body = answer.body as Record<string, unknown>;
+      if (answer.status >= 200 && answer.status < 300 && body.ok === true) {
+        const rawBounds = body.windowBounds && typeof body.windowBounds === "object"
+          ? body.windowBounds as Record<string, unknown>
+          : undefined;
+        const windowBounds = rawBounds
+          && typeof rawBounds.x === "number"
+          && typeof rawBounds.y === "number"
+          && typeof rawBounds.width === "number"
+          && typeof rawBounds.height === "number"
+          ? { x: rawBounds.x, y: rawBounds.y, width: rawBounds.width, height: rawBounds.height }
+          : undefined;
+        return {
+          ok: true,
+          reused: body.reused === true,
+          leaseId: typeof body.leaseId === "string" ? body.leaseId : undefined,
+          screenId: typeof body.screenId === "string" ? body.screenId : undefined,
+          pip: typeof body.pip === "boolean" ? body.pip : undefined,
+          windowBounds,
+          expiresAt: typeof body.expiresAt === "number" ? body.expiresAt : undefined,
+          idleExpiresAt: typeof body.idleExpiresAt === "number" ? body.idleExpiresAt : undefined,
+        };
+      }
+      return {
+        ok: false,
+        code: typeof body.error === "string" ? body.error : undefined,
+        consent: typeof body.consent === "string" ? body.consent : undefined,
+        leaseId: typeof body.leaseId === "string" ? body.leaseId : undefined,
+        error: typeof body.detail === "string" ? body.detail : (typeof body.error === "string" ? body.error : "Browser lease request failed."),
+      };
+    },
+
+    async browserLeaseNote(opts) {
+      const answer = await runtimeRequest("POST", "/browser-lease/note", {
+        driverId: opts.driverId,
+        ...(opts.profile ? { profile: opts.profile } : {}),
+        note: opts.note,
+      }).catch(() => null);
+      if (!answer) return { ok: false };
+      if (answer.status === 404) return { ok: false, unsupported: true };
+      return { ok: answer.status >= 200 && answer.status < 300 };
+    },
+
+    async browserLeaseRelease(opts) {
+      const answer = await runtimeRequest("POST", "/browser-lease/release", {
+        driverId: opts.driverId,
+        ...(opts.profile ? { profile: opts.profile } : {}),
+        ...(opts.outcome ? { outcome: opts.outcome } : {}),
+        ...(opts.summary ? { summary: opts.summary } : {}),
+      }).catch(() => null);
+      if (!answer) return { ok: false };
+      if (answer.status === 404) return { ok: false, unsupported: true };
+      return { ok: answer.status >= 200 && answer.status < 300 };
     },
   };
 }
