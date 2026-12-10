@@ -976,6 +976,7 @@ export class BrokerWorkOrchestrator {
     requesterId: string,
     worker: WorkPlanResolvedWorker,
     body: string,
+    title: string,
   ): Promise<WorkPlanResolvedWorker> {
     const { target, execution } = buildDeliveryTargetAndExecution(worker);
     const reqId = `workplan-${runId}-${worker.stageRole}-${worker.index}`;
@@ -1009,6 +1010,8 @@ export class BrokerWorkOrchestrator {
           workPlanStageRole: worker.stageRole,
           workPlanWorkerIndex: worker.index,
           workPlanStageIndex: worker.stageIndex,
+          // Clients name the swarm from this, not from a stage's prompt.
+          ...(title.trim() ? { workPlanTitle: title.trim() } : {}),
         },
       });
 
@@ -1130,6 +1133,7 @@ export class BrokerWorkOrchestrator {
               requesterId,
               worker,
               buildPanelWorkerPrompt(brief, worker, currentWorkers.length),
+              title,
             );
           }),
         );
@@ -1152,6 +1156,7 @@ export class BrokerWorkOrchestrator {
             requesterId,
             first,
             buildRelayStagePrompt(brief, first, [], currentWorkers.length),
+            title,
           );
         }
       }
@@ -2050,6 +2055,7 @@ export class BrokerWorkOrchestrator {
       params.requesterId,
       nextStage,
       buildRelayStagePrompt(params.brief, nextStage, nextWorkers.slice(0, nextIdx), nextWorkers.length),
+      params.title,
     );
     nextWorkers[nextIdx] = dispatchedNext;
 
@@ -2132,6 +2138,7 @@ export class BrokerWorkOrchestrator {
         params.requesterId,
         plannedSynth,
         buildSynthesisPrompt(params.brief, nextWorkers),
+        params.title,
       );
 
       const postDispatch = this.deps.runs.getRun(runId);
