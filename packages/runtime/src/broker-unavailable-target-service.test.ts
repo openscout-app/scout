@@ -399,3 +399,22 @@ test("retired endpoints never reach a liveness probe or recover via a launcher",
     }
   }
 });
+
+test("a connected Claude channel plugin does not make an idle tmux agent read as busy", () => {
+  // The Scout channel plugin heartbeats `active` while it is connected. That is
+  // not a turn: the agent's own tmux endpoint is idle and takes the ask.
+  const target = agent({ id: "claude-1", wakePolicy: "on_demand" });
+  const tmux = endpoint({ id: "tmux", agentId: "claude-1", harness: "claude", transport: "tmux", state: "idle", sessionId: "tmux-1" });
+  const channel = endpoint({ id: "channel", agentId: "claude-1", harness: "claude", transport: "claude_channel", state: "active", sessionId: "native-1",
+    metadata: { source: "scout-channel", lastSeenAt: 9_990 } });
+  const snapshot = createRuntimeRegistrySnapshot({ agents: { "claude-1": target }, endpoints: { tmux, channel } });
+  const service = new BrokerUnavailableTargetService({ nodeId: "node-local", describeRemoteAuthorityIssue: () => null,
+    now: () => 10_000, isEndpointAlive: () => true, supportsQueue: candidate => localEndpointSupportsQueue(candidate) });
+  expect(service.evaluate(snapshot, target)).toMatchObject({ state: "ready", reason: "receive_supported", selectedRoute: { endpointId: "tmux" } });
+  expect(service.describe(snapshot, target)).toBeNull();
+
+  // An offline tmux endpoint does not displace the channel registration: admission is unchanged there.
+  const offline = createRuntimeRegistrySnapshot({ agents: { "claude-1": target }, endpoints: { tmux: { ...tmux, state: "offline" }, channel } });
+  const alone = createRuntimeRegistrySnapshot({ agents: { "claude-1": target }, endpoints: { channel } });
+  expect(service.evaluate(offline, target)).toEqual(service.evaluate(alone, target));
+});

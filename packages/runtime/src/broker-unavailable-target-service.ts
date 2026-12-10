@@ -16,7 +16,7 @@ import {
   type BrokerAvailability,
   type VerifiedLaunchRoute,
   endpointCandidateState,
-  homeEndpointForAgent,
+  admissionEndpointForAgent,
   hasRetiredEndpointRegistration,
   latestEndpointForAgent,
 } from "./broker-endpoint-selection.js";
@@ -104,7 +104,7 @@ export class BrokerUnavailableTargetService {
     const endpoint = targetSessionId
       ? Object.values(snapshot.endpoints).find((candidate) =>
           candidate.agentId === agent.id && endpointMatchesTargetSession(candidate, targetSessionId)) ?? null
-      : homeEndpointForAgent(snapshot, agent.id) ?? latestEndpointForAgent(snapshot, agent.id);
+      : admissionEndpointForAgent(snapshot, agent.id) ?? latestEndpointForAgent(snapshot, agent.id);
     const remote = agent.authorityNodeId !== this.#deps.nodeId;
     const authorityAvailable = !remote || !this.#deps.describeRemoteAuthorityIssue(
       agent, snapshot.nodes[agent.authorityNodeId],

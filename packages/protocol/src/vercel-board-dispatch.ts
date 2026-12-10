@@ -10,7 +10,7 @@
  * name like any other.
  */
 
-import type { VercelBoardPlanLineage } from "./vercel-board.js";
+import type { VercelBoardAgentRoute, VercelBoardPlanLineage } from "./vercel-board.js";
 
 /** The policies the runtime ships. A connection can define more in `policies`. */
 export const VERCEL_BOARD_DISPATCH_POLICIES = ["manual", "role-only", "label-matched", "trusted-channel", "swarm"] as const;
@@ -143,7 +143,20 @@ export interface VercelBoardDispatchDecision {
   /** Set by a dispatcher pass: whether the claim landed, or why it did not. */
   claimed?: boolean;
   error?: string;
+  /** When the runtime refused the delivery: its response kind and reason, as the runtime gave them. */
+  refusal?: VercelBoardDeliveryRefusal;
   at: number;
+}
+
+/** Why the runtime did not take a dispatch, as its delivery response says. */
+export interface VercelBoardDeliveryRefusal {
+  /** The delivery response kind: `question` (clarify or re-route) or `rejected`. */
+  kind: string;
+  /** The dispatch kind or rejection reason, such as `unavailable` or `unknown_target`. */
+  reason?: string;
+  /** The remediation the runtime suggests, such as `wake_target` or `retry_later`. */
+  remediation?: string;
+  detail: string;
 }
 
 /** One channel's dispatch settings, resolved, as status shows them. */
@@ -223,6 +236,8 @@ export interface VercelBoardDispatcherStatus {
   swarm: boolean;
   /** The plans the lead loop follows, newest first. */
   leads: VercelBoardLeadStatus[];
+  /** Each declared agent's roles and whether the runtime can route to it now. */
+  agents?: { agentId: string; roles: string[]; route?: VercelBoardAgentRoute }[];
 }
 
 /** Replace a connection's dispatch settings. Only the operator does this. */

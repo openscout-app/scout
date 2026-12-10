@@ -186,6 +186,29 @@ export class VercelBoardStore {
     return row ? custody(row) : null;
   }
 
+  /**
+   * Forget everything Scout copied from the board behind a connection: the
+   * copy, its cursors, hand-offs, promotions, claims, plans, thread
+   * subscriptions and pending writes. Declared roles stay: they are Scout's.
+   * For a board that is no longer the one the connection first read.
+   */
+  resetBoardCopy(connectionId: string): void {
+    this.database.transaction(() => {
+      for (const table of ["vercel_board_cursors", "vercel_board_messages", "vercel_board_task_events", "vercel_board_promotions", "vercel_board_custody",
+        "vercel_board_leads", "vercel_board_thread_subscriptions", "vercel_board_handled_messages", "vercel_board_outbox"]) {
+        this.database.query(`DELETE FROM ${table} WHERE connection_id = ?1`).run(connectionId);
+      }
+    })();
+  }
+
+  /** How many of Scout's claims on a task in a row ended because Scout's own dispatch failed, newest first. */
+  dispatchFailures(connectionId: string, taskId: string, marker: string): number {
+    const rows = this.database.query<{ detail: string | null }>("SELECT detail FROM vercel_board_custody WHERE connection_id = ?1 AND task_id = ?2 ORDER BY created_at DESC, rowid DESC LIMIT 20").all(connectionId, taskId);
+    let count = 0;
+    for (const row of rows) { if (!row.detail?.startsWith(marker)) break; count++; }
+    return count;
+  }
+
   /** The custody row for exactly this epoch: how a replayed `task.completed` is matched to Scout's claim. */
   custodyForEpoch(connectionId: string, taskId: string, epoch: number): VercelBoardCustodyRow | null {
     const row = this.database.query<CustodySql>("SELECT * FROM vercel_board_custody WHERE connection_id = ?1 AND task_id = ?2 AND epoch = ?3").get(connectionId, taskId, epoch);

@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import type { CollaborationEvent, CollaborationRecord, ConversationDefinition, FlightRecord, ScoutDeliverRequest, ScoutDeliverResponse, VercelBoardHandoffEvent, WorkItemRecord } from "@openscout/protocol";
+import type { CollaborationEvent, CollaborationRecord, ConversationDefinition, FlightRecord, ScoutDeliverRequest, ScoutDeliverResponse, VercelBoardAgentRoute, VercelBoardHandoffEvent, WorkItemRecord } from "@openscout/protocol";
 import { agentOwnerId, vercelBoardAgentProfile, vercelBoardCanHeader, validateVercelBoardConnectionConfig } from "@openscout/protocol";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -797,8 +797,15 @@ test("the planning tool writes Board tasks only, labeled with the planning task;
   expect(view.messages.filter(message => message.task).map(message => [message.text, message.origin])).toEqual([["Design", "scout"], ["Build", "scout"]]);
   expect(view.messages.find(message => message.text === "Build")?.task?.needs).toEqual([plan.tasks[0]!.taskId]);
   expect(h.live.map(event => event.payload.handoff.kind)).toEqual(["planned", "planned"]);
-  await expect(h.service.plan({ connectionId: "c1", channel: "elsewhere", planningTaskId: "p", requestId: "r", actorId: "operator", tasks: [{ text: "x" }] }))
-    .rejects.toBeInstanceOf(VercelBoardServiceError);
+  // Posting to a channel the connection does not follow follows it, and says so.
+  const elsewhere = await h.service.plan({ connectionId: "c1", channel: "elsewhere", planningTaskId: "p", requestId: "r", actorId: "operator", tasks: [{ text: "x" }] });
+  expect(elsewhere).toMatchObject({ channel: "elsewhere", followedChannel: true, tasks: [{ state: "ready" }] });
+  expect((await h.service.status("c1"))[0]!.channels).toEqual(["work", "elsewhere"]);
+  const repeat = await h.service.plan({ connectionId: "c1", channel: "elsewhere", planningTaskId: "p", requestId: "r2", actorId: "operator", tasks: [{ text: "y" }] });
+  expect(repeat.followedChannel).toBeUndefined();
+  // The setup probe channel is never followed: the refusal names the exact command for another channel.
+  await expect(h.service.plan({ connectionId: "c1", channel: "scout/probe", planningTaskId: "p", requestId: "r3", actorId: "operator", tasks: [{ text: "z" }] }))
+    .rejects.toMatchObject({ code: "channel_not_followed", fix: "Plan to a followed channel, or run: scout integration follow vercel-board --connection c1 --channel scout/probe" });
 });
 
 test("a mirrored channel's view is one query on the copy; an unmirrored one is one board call and keeps nothing", async () => {
@@ -1824,4 +1831,150 @@ test("followChannel updates x-board-can dynamically so newly followed channels a
     .filter(req => req.method === "POST")
     .map(req => req.headers["x-board-can"]);
   expect(canHeaders.some(header => header?.includes("machines/host-a="))).toBe(true);
+});
+
+// ---- dispatch out of the box -------------------------------------------------
+
+/** What the runtime answers for an agent it knows but cannot take work now. */
+function unavailableResponse(agentId: string, detail: string): ScoutDeliverResponse {
+  return {
+    kind: "question", accepted: false,
+    question: { id: "dispatch-1", kind: "unavailable", askedLabel: agentId, detail, candidates: [], dispatchedAt: 1, dispatcherNodeId: "node-a",
+      target: { agentId, displayName: agentId, reason: "unknown", detail, endpointState: "online" } },
+    remediation: { kind: "retry_later", detail, targetAgentId: agentId },
+  } as ScoutDeliverResponse;
+}
+
+function refusingHarness(extra: Partial<ConstructorParameters<typeof BrokerVercelBoardService>[0]> = {}) {
+  const state = { refuse: true, accepted: [] as ScoutDeliverRequest[] };
+  const h = serviceHarness(undefined, {
+    deliver: async request => {
+      if (state.refuse) return unavailableResponse((request.target as { agentId: string }).agentId, "Agent Review is Gone: busy_without_queue.");
+      state.accepted.push(request);
+      const flight = { id: `flight-ok-${state.accepted.length}`, state: "running" } as FlightRecord;
+      h.flights.set(flight.id, flight);
+      return { kind: "delivery", accepted: true, flight, receipt: { flightId: flight.id } } as unknown as ScoutDeliverResponse;
+    },
+    ...extra,
+  });
+  return { ...h, state, reviewer: `${h.board.principal}+reviewer` };
+}
+
+test("a refused dispatch names the runtime's own reason and kind, in the decision and in the claim error", async () => {
+  const h = refusingHarness();
+  await h.connect({ selfServe: ["work"] });
+  await h.service.declareRole({ connectionId: "c1", agentId: "agent-review", role: "reviewer", actorId: "operator" });
+  const task = h.board.createTask({ channel: "work", text: "Review", for: h.reviewer, as: null });
+  await h.service.pump("c1");
+  const decision = (await h.service.dispatcherStatus("c1")).recent.find(entry => entry.taskId === task)!;
+  expect(decision).toMatchObject({ claimed: false, refusal: { kind: "question", reason: "unavailable", remediation: "retry_later", detail: "Agent Review is Gone: busy_without_queue." } });
+  expect(decision.error).toContain("busy_without_queue");
+  expect(decision.error).not.toContain("needs clarification");
+  const open = h.board.createTask({ channel: "work", text: "Anyone", as: null });
+  await h.service.pump("c1", { dispatch: false });
+  await expect(h.service.claim({ connectionId: "c1", taskId: open, agentId: "agent-review", actorId: "operator" }))
+    .rejects.toMatchObject({ code: "dispatch_failed", message: expect.stringContaining("the runtime did not deliver to agent-review (unavailable, retry_later): Agent Review is Gone: busy_without_queue.") });
+});
+
+test("a claim Scout released because its own dispatch failed does not count as a foreign claim: the dispatcher claims again once it can deliver", async () => {
+  const h = refusingHarness();
+  await h.connect({ selfServe: ["work"] });
+  await h.service.declareRole({ connectionId: "c1", agentId: "agent-review", role: "reviewer", actorId: "operator" });
+  const task = h.board.createTask({ channel: "work", text: "Review", for: h.reviewer, as: null });
+  await h.service.pump("c1");
+  expect(h.board.task(task)).toMatchObject({ state: "ready", epoch: 1 });
+  // Right away it waits, and says why.
+  await h.service.pump("c1");
+  expect((await h.service.runDispatcher({ connectionId: "c1", actorId: "", explain: task })).decisions[0]).toMatchObject({ outcome: "skip", step: "retry" });
+  h.state.refuse = false;
+  h.time.advance(31_000);
+  await h.service.pump("c1");
+  expect(h.board.task(task)).toMatchObject({ state: "claimed", epoch: 2 });
+  expect(h.state.accepted.map(request => (request.target as { agentId: string }).agentId)).toEqual(["agent-review"]);
+});
+
+test("after three failed dispatches in a row, the operator decides", async () => {
+  const h = refusingHarness();
+  await h.connect({ selfServe: ["work"] });
+  await h.service.declareRole({ connectionId: "c1", agentId: "agent-review", role: "reviewer", actorId: "operator" });
+  const task = h.board.createTask({ channel: "work", text: "Review", for: h.reviewer, as: null });
+  for (let attempt = 0; attempt < 4; attempt++) { await h.service.pump("c1"); h.time.advance(31_000); }
+  expect(h.board.task(task)).toMatchObject({ state: "ready", epoch: 3 });
+  expect((await h.service.runDispatcher({ connectionId: "c1", actorId: "", explain: task })).decisions[0]).toMatchObject({
+    outcome: "skip", step: "retry", reason: expect.stringContaining("failed 3 times in a row; the operator decides now") });
+});
+
+test("a role names the agent card a dispatch routes to; an unknown name is refused, and an agent the runtime cannot reach is skipped out loud", async () => {
+  const card = "session-abc.main.laptop";
+  // The runtime resolves the bare session name to its card, and answers for the card.
+  const routes = new Map<string, VercelBoardAgentRoute>([[card, { agentId: card, state: "routable" }]]);
+  const h = refusingHarness({ agentRoute: agentId => routes.get(agentId === "session-abc" ? card : agentId) ?? { agentId, state: "unknown", detail: `no Scout agent card is named ${agentId}` } });
+  h.state.refuse = false;
+  await h.connect({ selfServe: ["work"] });
+  const declared = await h.service.declareRole({ connectionId: "c1", agentId: "session-abc", role: "reviewer", actorId: "operator" });
+  expect(declared.declared).toEqual([{ agentId: card, role: "reviewer", declaredAt: expect.any(Number), route: { agentId: card, state: "routable" } }]);
+  expect(declared.notes).toEqual([`session-abc is agent ${card}; the role names ${card}, the ID a dispatch routes to.`]);
+  await expect(h.service.declareRole({ connectionId: "c1", agentId: "recipes-heisenberg", role: "reviewer", actorId: "operator" }))
+    .rejects.toMatchObject({ status: 404, code: "unknown_agent" });
+
+  // Gone for now: no claim on the board, and the dispatcher says which agent and why.
+  routes.set(card, { agentId: card, state: "unroutable", detail: "Session Abc is Gone: not_alive." });
+  const task = h.board.createTask({ channel: "work", text: "Review", for: h.reviewer, as: null });
+  await h.service.pump("c1");
+  expect(h.board.count("POST", `/tasks/${task}/claim`)).toBe(0);
+  const status = await h.service.dispatcherStatus("c1");
+  expect(status.recent.find(entry => entry.taskId === task)).toMatchObject({ outcome: "skip", step: "route", agentId: card,
+    reason: `${card} would take it, but the runtime cannot route to it now (unroutable): Session Abc is Gone: not_alive.` });
+  expect(status.agents).toEqual([{ agentId: card, roles: ["reviewer"], route: { agentId: card, state: "unroutable", detail: "Session Abc is Gone: not_alive." } }]);
+  expect((await h.service.status("c1"))[0]!.declared).toEqual([{ agentId: card, role: "reviewer", route: { agentId: card, state: "unroutable", detail: "Session Abc is Gone: not_alive." } }]);
+  await expect(h.service.claim({ connectionId: "c1", taskId: task, agentId: "session-abc", actorId: "operator" }))
+    .rejects.toMatchObject({ code: "agent_unroutable" });
+  expect(h.board.count("POST", `/tasks/${task}/claim`)).toBe(0);
+
+  // Back: the next pass claims it for the card.
+  routes.set(card, { agentId: card, state: "routable" });
+  await h.service.pump("c1");
+  expect(h.board.task(task)!.state).toBe("claimed");
+  expect((h.state.accepted.at(-1)!.target as { agentId: string }).agentId).toBe(card);
+});
+
+function swappableBoardHarness() {
+  const boards: { current?: FakeVercelBoard } = {};
+  const h = serviceHarness(undefined, { fetch: (url, init) => (boards.current ?? h.board).fetch(url, init) });
+  const replace = () => { boards.current = new FakeVercelBoard({ now: h.time.now }); return boards.current; };
+  const texts = async () => (await h.service.messages({ connectionId: "c1", channel: "work" })).messages.map(message => message.text);
+  return { ...h, replace, texts };
+}
+
+test("a fresh board served on the same URL replaces Scout's copy instead of merging into it: the feed went back", async () => {
+  const h = swappableBoardHarness();
+  await h.connect();
+  h.board.createTask({ channel: "work", text: "old one" });
+  h.board.createTask({ channel: "work", text: "old two" });
+  await h.service.pump("c1");
+  expect(await h.texts()).toEqual(["old one", "old two"]);
+  const fresh = h.replace();
+  h.time.advance(60_000);
+  fresh.createTask({ channel: "work", text: "new one" });
+  await h.service.pump("c1");
+  expect(await h.texts()).toEqual(["new one"]);
+  expect((await h.service.status("c1"))[0]!.boardReset).toMatchObject({ reason: expect.stringContaining("the board's feed went back") });
+});
+
+test("reconnecting the same connection ID to another board with the same message IDs drops the old copy", async () => {
+  const h = swappableBoardHarness();
+  await h.connect();
+  const old = h.board.createTask({ channel: "work", text: "old task" });
+  await h.service.pump("c1");
+  const fresh = h.replace();
+  h.time.advance(60_000);
+  // More events than the old cursor, so the feed does not go back; the same ID is another message.
+  for (let index = 0; index < 6; index++) fresh.createTask({ channel: "work", text: `new ${index}` });
+  expect(fresh.message(old)?.text).not.toBe("old task");
+  await h.connect();
+  await h.service.pump("c1");
+  const texts = await h.texts();
+  expect(texts).not.toContain("old task");
+  expect(texts).toEqual(["new 0", "new 1", "new 2", "new 3", "new 4", "new 5"]);
+  expect((await h.service.status("c1"))[0]!.boardReset).toMatchObject({ reason: expect.stringContaining(`message ${old} on the board was created at`) });
 });

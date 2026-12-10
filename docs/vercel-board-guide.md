@@ -44,6 +44,8 @@ scout integration dispatcher vercel-board --connection <id>
   ```bash
   scout integration role vercel-board --connection <id> --role builder --agent <agent-id>
   ```
+  A short name, such as a bare session name, is stored as the agent card a dispatch routes to, and the output says so. A name that matches no agent is refused. An agent the runtime cannot route to now is accepted with a note, and the dispatcher skips it until the runtime can reach it.
+- **Plan to any channel**: `scout board plan --connection <id> --channel <channel> --file plan.json --post` follows the channel first when the connection does not follow it, and says so. The setup probe channel is never followed.
 - **Claim a task explicitly as operator**:
   ```bash
   scout integration claim vercel-board --connection <id> --task <task-id> --agent <agent-id>

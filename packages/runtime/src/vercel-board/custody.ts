@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import type { VercelBoardConnectionConfig, FlightRecord } from "@openscout/protocol";
+import type { VercelBoardConnectionConfig, VercelBoardDeliveryRefusal, FlightRecord } from "@openscout/protocol";
 import { flightWaitingOn } from "@openscout/protocol";
 import { VercelBoardHttpError, VercelBoardUnknownOutcomeError, type VercelBoardBlockKind, type VercelBoardTransport } from "./client.js";
+import { VercelBoardDeliveryRefusedError } from "./delivery-refusal.js";
 import { vercelBoardPrincipalOf } from "./projection.js";
 import type { VercelBoardCustodyRow, VercelBoardSettleOutcome, VercelBoardStore } from "./store.js";
 import type { VercelBoardWireMessage } from "./wire.js";
@@ -16,11 +17,18 @@ export const VERCEL_BOARD_LEASE_SECONDS = 300;
 export const VERCEL_BOARD_FIRST_LEASE_SECONDS = 60;
 
 export class VercelBoardClaimError extends Error {
-  constructor(readonly code: "claim_in_progress" | "claim_unknown" | "claim_refused" | "dispatch_failed" | "not_claimable", message: string, readonly status = 409) {
+  constructor(readonly code: "claim_in_progress" | "claim_unknown" | "claim_refused" | "dispatch_failed" | "not_claimable", message: string, readonly status = 409, readonly refusal?: VercelBoardDeliveryRefusal) {
     super(message);
     this.name = "VercelBoardClaimError";
   }
 }
+
+/**
+ * The detail on a claim Scout made and released because its own dispatch
+ * failed. Nobody else held the task: the dispatcher may claim it again at the
+ * same epoch, once the runtime can route to an agent of its role.
+ */
+export const VERCEL_BOARD_DISPATCH_FAILED_DETAIL = "dispatch failed";
 
 export type VercelBoardCustodyNotice =
   | { kind: "lost"; row: VercelBoardCustodyRow; cause: string }
@@ -160,8 +168,11 @@ export class VercelBoardCustody {
       const { flightId } = await this.deps.dispatch({ ...input, task: grant.task, attemptId });
       store.updateCustody(connection.id, attemptId, { flightId });
     } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      store.updateCustody(connection.id, attemptId, { detail: `${VERCEL_BOARD_DISPATCH_FAILED_DETAIL}: ${reason}`.slice(0, 1000) });
       await this.settle(store.custody(connection.id, attemptId)!, "released").catch(() => undefined);
-      throw new VercelBoardClaimError("dispatch_failed", `Board claim landed, but the dispatch to ${input.agentId} failed; the claim was released. ${error instanceof Error ? error.message : ""}`.trim(), 502);
+      throw new VercelBoardClaimError("dispatch_failed", `Board claim landed, but the dispatch to ${input.agentId} failed; the claim was released. ${reason}`.trim(), 502,
+        error instanceof VercelBoardDeliveryRefusedError ? error.refusal : undefined);
     }
     return store.custody(connection.id, attemptId)!;
   }
@@ -386,7 +397,7 @@ export class VercelBoardCustody {
       return;
     }
     if (outcome === "released") {
-      store.updateCustody(connection.id, row.attemptId, { state: "settled", detail: "released or lapsed" });
+      store.updateCustody(connection.id, row.attemptId, { state: "settled", detail: row.detail?.startsWith(VERCEL_BOARD_DISPATCH_FAILED_DETAIL) ? row.detail : "released or lapsed" });
       return;
     }
     // Nobody claimed it since: claim again and settle with the stored result.

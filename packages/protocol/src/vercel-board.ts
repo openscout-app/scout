@@ -345,8 +345,10 @@ export interface VercelBoardConnectionStatus {
   selfServe?: string[];
   /** Board channels whose Scout writes may be mirrored by Board's sync providers. */
   syncChannels?: string[];
-  /** The agents that declared a role, oldest first. */
-  declared?: { agentId: string; role: string }[];
+  /** The agents that declared a role, oldest first, each with whether the runtime can route to it now. */
+  declared?: { agentId: string; role: string; route?: VercelBoardAgentRoute }[];
+  /** The last time Scout found a different board behind this connection and cleared its copy. */
+  boardReset?: { at: number; reason: string };
   /**
    * The dispatcher, in short: whether it runs, and each channel's policy.
    * `scout integration dispatcher vercel-board` shows the full view.
@@ -412,7 +414,23 @@ export interface VercelBoardRoleRequest {
 
 export interface VercelBoardRoleResponse {
   connectionId: string;
-  declared: { agentId: string; role: string; declaredAt: number }[];
+  declared: { agentId: string; role: string; declaredAt: number; route?: VercelBoardAgentRoute }[];
+  /** What the runtime changed or found: the canonical ID it stored, or an agent it cannot route to now. */
+  notes?: string[];
+}
+
+/**
+ * Whether the runtime can route a dispatch to an agent now. `routable` covers
+ * an agent that can receive and one the runtime can start; `unroutable` is a
+ * known agent that cannot take work now; `unknown` names no agent at all.
+ */
+export interface VercelBoardAgentRoute {
+  /** The canonical agent ID the runtime routes to. */
+  agentId: string;
+  state: "routable" | "unroutable" | "unknown" | "ambiguous";
+  detail?: string;
+  /** For an ambiguous name: the agent IDs it could mean. */
+  candidates?: string[];
 }
 
 /** One planned task. `needs` takes Board task IDs or `{ key }` for one of the same plan. */
@@ -558,6 +576,8 @@ export interface VercelBoardPlanResponse {
   swarm: boolean;
   lead?: string;
   lineage?: VercelBoardPlanLineage;
+  /** Set when the channel was not followed and posting the plan followed it. */
+  followedChannel?: boolean;
 }
 
 /**

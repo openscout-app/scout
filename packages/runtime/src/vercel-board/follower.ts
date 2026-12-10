@@ -28,6 +28,24 @@ export interface VercelBoardFollowerDeps {
   now?: () => number;
 }
 
+/**
+ * The board behind a connection is not the one Scout copied: its feed went
+ * back, or a message Scout holds is a different message there. The copy is
+ * of another board and must be dropped, not merged.
+ */
+export class VercelBoardBoardChangedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "VercelBoardBoardChangedError";
+  }
+}
+
+/** A numeric feed cursor that went back: a board's feed only moves forward, so this is another board. */
+export function vercelBoardCursorWentBack(stored: string, answered: string): boolean {
+  if (!/^\d{1,30}$/.test(stored) || !/^\d{1,30}$/.test(answered)) return false;
+  return BigInt(answered) < BigInt(stored);
+}
+
 /** Cursor channel key for board-wide polling (`followMode: "board"`). */
 export const VERCEL_BOARD_BOARD_CURSOR_CHANNEL = "*";
 
@@ -55,6 +73,26 @@ export class VercelBoardFollower {
     this.now = deps.now ?? Date.now;
   }
 
+  /**
+   * Check that the board still holds the messages Scout copied. A board
+   * served again from an empty directory, on the same URL, numbers its
+   * messages from the start: the same ID names another message. Reads the
+   * newest few copied messages; a message created at another time throws.
+   */
+  async verifyBoard(channels: readonly string[]): Promise<void> {
+    const { connection, transport, mirror } = this.deps;
+    const sample = channels.flatMap(channel => mirror.window(connection.id, channel, 2))
+      .filter(message => !message.deleted && typeof message.createdAt === "number")
+      .slice(-3);
+    for (const known of sample) {
+      const current = await transport.message(known.id);
+      const createdAt = current?.createdAt ? Date.parse(current.createdAt) : NaN;
+      if (current && Number.isFinite(createdAt) && createdAt !== known.createdAt) {
+        throw new VercelBoardBoardChangedError(`message ${known.id} on the board was created at ${current.createdAt}, but the one Scout copied was created at ${new Date(known.createdAt!).toISOString()}`);
+      }
+    }
+  }
+
   /** One read of the feed. Returns the number of messages it changed. */
   async step(channel: string, options: { wait?: number; signal?: AbortSignal } = {}): Promise<number> {
     const { connection, store, transport } = this.deps;
@@ -66,8 +104,14 @@ export class VercelBoardFollower {
       answer = await transport.events({ channel, after: stored.cursor, wait: options.wait, signal: options.signal });
     } catch (error) {
       // The feed no longer has our cursor. Read the channel again; do not replay.
-      if (error instanceof VercelBoardHttpError && error.code === "invalid_cursor") return this.backfill(channel, "re_reading");
+      if (error instanceof VercelBoardHttpError && error.code === "invalid_cursor") {
+        await this.verifyBoard([channel]);
+        return this.backfill(channel, "re_reading");
+      }
       throw error;
+    }
+    if (vercelBoardCursorWentBack(stored.cursor, answer.cursor)) {
+      throw new VercelBoardBoardChangedError(`the board's feed went back from cursor ${stored.cursor} to ${answer.cursor}`);
     }
     const read: Read = { messages: new Map(), deleted: new Map(), events: [] };
     const fetch = new Set<string>();
@@ -105,9 +149,13 @@ export class VercelBoardFollower {
       answer = await transport.events({ after: stored.cursor, wait: options.wait, signal: options.signal });
     } catch (error) {
       if (error instanceof VercelBoardHttpError && error.code === "invalid_cursor") {
+        await this.verifyBoard(channels);
         return this.backfillBoard(channels, "re_reading");
       }
       throw error;
+    }
+    if (vercelBoardCursorWentBack(stored.cursor, answer.cursor)) {
+      throw new VercelBoardBoardChangedError(`the board's feed went back from cursor ${stored.cursor} to ${answer.cursor}`);
     }
     const read: Read = { messages: new Map(), deleted: new Map(), events: [] };
     const fetch = new Set<string>();

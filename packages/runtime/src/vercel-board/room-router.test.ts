@@ -365,6 +365,19 @@ describe("VercelBoardRoomRouter", () => {
     expect(router.status().pendingBursts).toBe(0);
     expect(router.status().recentWakes).toHaveLength(2);
   });
+
+  test("a refused wake records the runtime's own reason", async () => {
+    const { router } = setupRouter({
+      deliver: async () => ({
+        kind: "rejected", accepted: false, reason: "unknown_target",
+        rejection: { id: "d1", kind: "unknown", askedLabel: "astra", detail: "no agent matches astra", candidates: [], dispatchedAt: 1, dispatcherNodeId: "node-a" },
+        remediation: { kind: "register_target", detail: "no agent matches astra" },
+      }) as ScoutDeliverResponse,
+    });
+    router.observe("general", [makeWireMessage({ id: "60", text: "@astra hello" })]);
+    await router.idle();
+    expect(router.status().recentWakes.at(-1)?.error).toContain("(unknown_target, register_target): no agent matches astra");
+  });
 });
 
 // ---- Real HTTP long-poll integration test ---------------------------------

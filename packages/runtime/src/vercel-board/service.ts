@@ -12,7 +12,7 @@ import {
   type VercelBoardBoardsResponse, type VercelBoardListing,
   type VercelBoardMessagesResponse, type VercelBoardMirrorState, type VercelBoardMirroredMessage, type VercelBoardPromoteRequest, type VercelBoardPromoteResponse, type VercelBoardFollowRequest, type VercelBoardFollowResponse, type VercelBoardRoleRequest, type VercelBoardRoleResponse,
   type VercelBoardClaimStatus, type VercelBoardDispatchConfig, type VercelBoardDispatcherStatus, type VercelBoardDispatchRunRequest, type VercelBoardDispatchRunResponse, type VercelBoardDispatchSetRequest,
-  type VercelBoardRoomRouterStatus,
+  type VercelBoardRoomRouterStatus, type VercelBoardAgentRoute, type VercelBoardDeliveryRefusal,
   stableChannelId,
 } from "@openscout/protocol";
 import type { ControlPlaneSqliteTransactionalDatabase } from "../sqlite-adapter.js";
@@ -20,7 +20,7 @@ import { agentLabel, VercelBoardHttpError, VercelBoardHttpTransport, VercelBoard
 import { VERCEL_BOARD_DEFAULT_CHANNELS, VERCEL_BOARD_DEFAULT_PROBE_CHANNEL, VERCEL_BOARD_PROFILE, VercelBoardConnectionError, VercelBoardConnectionFile, vercelBoardTransportFor } from "./connection.js";
 import { VercelBoardCredential, VercelBoardCredentialError } from "./credential.js";
 import { VercelBoardClaimError, VercelBoardCustody, type VercelBoardCustodyNotice } from "./custody.js";
-import { VERCEL_BOARD_BOARD_CURSOR_CHANNEL, VercelBoardFollower } from "./follower.js";
+import { VERCEL_BOARD_BOARD_CURSOR_CHANNEL, VercelBoardBoardChangedError, VercelBoardFollower } from "./follower.js";
 import { VercelBoardLockError, VercelBoardRuntimeLock, type VercelBoardLockGrant } from "./runtime-lock.js";
 import { VercelBoardMirror, vercelBoardHandoffRecord, vercelBoardOriginOf, type VercelBoardTaskEventRow } from "./mirror.js";
 import { VercelBoardOutbox, VercelBoardOutboxError } from "./outbox.js";
@@ -28,6 +28,7 @@ import { vercelBoardActorId, vercelBoardPrincipalOf, vercelBoardScopedId, vercel
 import { VercelBoardRoomRouter, selectVercelBoardPresenceAgents, type VercelBoardLocalAgent } from "./room-router.js";
 import { VercelBoardCursorConflictError, VercelBoardStore, type VercelBoardCustodyRow } from "./store.js";
 import { VercelBoardDispatcher } from "./dispatcher.js";
+import { requireVercelBoardDelivery } from "./delivery-refusal.js";
 import { VERCEL_BOARD_LEAD_KINDS, VercelBoardLead, type VercelBoardLeadNotice } from "./lead.js";
 import { VercelBoardDispatchOverlay, vercelBoardChannelSwarm, vercelBoardDispatchSettings, vercelBoardSwarmEnabled, vercelBoardChannelDispatchStatus, vercelBoardChannelRelaxed, vercelBoardDispatchProblems, vercelBoardDispatchRegistry, vercelBoardRoleOf, type VercelBoardDispatchRegistry } from "./policy.js";
 import { vercelBoardExternalProblems, vercelBoardExternalSteps } from "./external-policy.js";
@@ -35,6 +36,8 @@ import type { VercelBoardWireMessage } from "./wire.js";
 import { VercelBoardWorkerError, VercelBoardWorkerSupervisor, VercelBoardWorkerTransport, type VercelBoardWorkerOptions } from "./worker.js";
 
 export class VercelBoardServiceError extends Error {
+  /** When the runtime refused a dispatch: its own reason. */
+  refusal?: VercelBoardDeliveryRefusal;
   constructor(readonly status: number, readonly code: string, message: string, readonly fix?: string) {
     super(message);
     this.name = "VercelBoardServiceError";
@@ -85,6 +88,11 @@ export interface BrokerVercelBoardServiceOptions {
   extensionEnv?: NodeJS.ProcessEnv;
   /** Registered local Scout agents eligible for room mention wakes and presence headers. */
   localAgents?(): readonly VercelBoardLocalAgent[];
+  /**
+   * Whether the runtime can route a dispatch to an agent now, and the
+   * canonical agent ID it routes to. Absent: every agent ID is taken as given.
+   */
+  agentRoute?(agentId: string): VercelBoardAgentRoute | undefined;
   /** Optional operator/owner handle for `@<handle>/<profile>` mentions in Board rooms. */
   operatorHandle?: string;
   /** Burst debounce window for room-router wakes (ms). Default: 800. */
@@ -124,6 +132,10 @@ interface LiveConnection {
   boardList?: { at: number; value: Promise<VercelBoardBoardsResponse> };
   /** The connected board's ID, once a board list has named it. */
   boardId?: string;
+  /** Whether the board still holds what Scout copied: checked once per start. */
+  boardChecked?: Promise<void>;
+  /** The last time Scout found another board behind the connection and dropped its copy. */
+  boardReset?: { at: number; reason: string };
 }
 
 /** How long a board list is reused. */
@@ -287,6 +299,7 @@ export class BrokerVercelBoardService {
       canRun: () => !!live.grant && (live.state === "following" || live.state === "connecting"),
       claim: async (root, input) => { await this.startClaim(live, root, { agentId: input.agentId, startedBy: VERCEL_BOARD_MATCHER_ID, profile: input.profile, policy: input.policy }); },
       registry: this.registryFor(() => live.config.dispatch),
+      ...(this.options.agentRoute ? { route: (agentId: string) => this.routeOf(agentId) } : {}),
     });
     live.lead = new VercelBoardLead({
       connectionId: config.id, store, mirror, now: this.now,
@@ -354,11 +367,13 @@ export class BrokerVercelBoardService {
         if (blocked > 0) { await this.sleep(live, blocked); continue; }
         try {
           this.renewLease(live);
+          await this.checkBoard(live);
           await live.follower.stepBoard(vercelBoardMirroredChannels(live.config), { wait: FOLLOW_WAIT_SECONDS, signal: live.abort.signal });
           this.markGood(live);
           backoff = 1_000;
         } catch (error) {
           if (live.abort.signal.aborted) return;
+          if (error instanceof VercelBoardBoardChangedError) { this.resetBoardCopy(live, error.message); continue; }
           const wait = this.classify(live, error);
           await this.sleep(live, Math.max(wait ?? backoff, 250));
           backoff = Math.min(backoff * 2, 60_000);
@@ -376,11 +391,13 @@ export class BrokerVercelBoardService {
         if (blocked > 0) { await this.sleep(live, blocked); continue; }
         try {
           this.renewLease(live);
+          await this.checkBoard(live);
           await live.follower.step(channel, { wait: FOLLOW_WAIT_SECONDS, signal: live.abort.signal });
           this.markGood(live);
           backoff = 1_000;
         } catch (error) {
           if (live.abort.signal.aborted) return;
+          if (error instanceof VercelBoardBoardChangedError) { this.resetBoardCopy(live, error.message); continue; }
           const wait = this.classify(live, error);
           await this.sleep(live, Math.max(wait ?? backoff, 250));
           backoff = Math.min(backoff * 2, 60_000);
@@ -388,6 +405,30 @@ export class BrokerVercelBoardService {
       }
     };
     void loop();
+  }
+
+  /**
+   * Once per start, before the first read: check that the board behind the
+   * connection still holds what Scout copied. A board served again from an
+   * empty directory on the same URL reuses message IDs for other messages.
+   */
+  private checkBoard(live: LiveConnection): Promise<void> {
+    live.boardChecked ??= live.follower.verifyBoard(vercelBoardMirroredChannels(live.config)).catch(error => {
+      if (error instanceof VercelBoardBoardChangedError) { this.resetBoardCopy(live, error.message); return; }
+      live.boardChecked = undefined;
+      throw error;
+    });
+    return live.boardChecked;
+  }
+
+  /** Another board is behind the connection: drop the copy of the old one and read the new one from the start. */
+  private resetBoardCopy(live: LiveConnection, reason: string): void {
+    live.store.resetBoardCopy(live.config.id);
+    live.phases.clear();
+    live.boardList = undefined;
+    live.boardChecked = Promise.resolve();
+    live.boardReset = { at: this.now(), reason: `Another board answers at ${live.config.url}: ${reason}. Scout dropped its copy of the old board, its claims and plans there, and reads this board from the start. Declared roles are kept.` };
+    this.options.warn?.(`[vercel-board] ${live.config.id}: ${live.boardReset.reason}`);
   }
 
   private sleep(live: LiveConnection, ms: number): Promise<void> {
@@ -504,10 +545,19 @@ export class BrokerVercelBoardService {
     const live = this.requireLive(connectionId);
     try {
       this.renewLease(live);
-      if (live.config.followMode === "board") {
-        await live.follower.stepBoard(vercelBoardMirroredChannels(live.config), { wait: 0 });
-      } else {
-        for (const channel of vercelBoardMirroredChannels(live.config)) await live.follower.step(channel, { wait: 0 });
+      await this.checkBoard(live);
+      const read = async () => {
+        if (live.config.followMode === "board") {
+          await live.follower.stepBoard(vercelBoardMirroredChannels(live.config), { wait: 0 });
+        } else {
+          for (const channel of vercelBoardMirroredChannels(live.config)) await live.follower.step(channel, { wait: 0 });
+        }
+      };
+      try { await read(); }
+      catch (error) {
+        if (!(error instanceof VercelBoardBoardChangedError)) throw error;
+        this.resetBoardCopy(live, error.message);
+        await read();
       }
       this.markGood(live);
       await live.custody.tick();
@@ -772,7 +822,7 @@ export class BrokerVercelBoardService {
       invocationMetadata: { source: VERCEL_BOARD_ADAPTER_ID, vercelBoardConnectionId: live.config.id, vercelBoardTaskId: input.taskId, vercelBoardAttemptId: input.attemptId,
         vercelBoardAgentId: input.agentId, vercelBoardOwnerId: ownerId },
     });
-    if (response.kind !== "delivery" || !response.accepted) throw new Error(`the route to ${input.agentId} needs clarification`);
+    requireVercelBoardDelivery(response, input.agentId);
     const flightId = response.flight?.id ?? response.receipt.flightId;
     if (!flightId) throw new Error(`no flight was started for ${input.agentId}`);
     return { flightId };
@@ -820,9 +870,17 @@ export class BrokerVercelBoardService {
     if (typeof request.taskId !== "string" || !request.taskId || typeof request.agentId !== "string" || !request.agentId) {
       throw new VercelBoardServiceError(400, "invalid_request", "taskId and agentId are required.");
     }
+    // Ask the runtime before the board: a claim Scout cannot hand on is released, and the board keeps its epoch.
+    const route = this.routeOf(request.agentId);
+    if (route && route.state !== "routable") {
+      throw new VercelBoardServiceError(route.state === "unroutable" ? 409 : route.state === "ambiguous" ? 409 : 404, route.state === "unroutable" ? "agent_unroutable" : route.state === "ambiguous" ? "ambiguous_agent" : "unknown_agent",
+        `Nothing was claimed: the runtime cannot route to ${request.agentId} now (${route.state}): ${route.detail ?? "no detail"}.`,
+        route.candidates?.length ? `Name one agent: ${route.candidates.join(", ")}` : "Run: scout who");
+    }
+    const agentId = route?.agentId ?? request.agentId;
     const root = await live.transport.message(request.taskId);
     if (!root?.task || root.re !== null) throw new VercelBoardServiceError(404, "not_a_task", `Board message ${request.taskId} is not a task root.`);
-    if (!live.config.channels.includes(root.channel)) throw new VercelBoardServiceError(409, "channel_not_followed", `Task ${request.taskId} is in ${root.channel}, which this connection does not follow.`);
+    if (!live.config.channels.includes(root.channel)) throw new VercelBoardServiceError(409, "channel_not_followed", `Task ${request.taskId} is in ${root.channel}, which this connection does not follow.`, `Run: scout integration follow vercel-board --connection ${live.config.id} --channel ${root.channel}`);
     // The task's owner and the root's author: either may have put the text there.
     const owner = vercelBoardPrincipalOf(root.task.owner);
     const author = root.by?.principal ?? owner;
@@ -835,7 +893,7 @@ export class BrokerVercelBoardService {
     const role = vercelBoardRoleOf(live.config, root.task.for);
     if (role === undefined) throw new VercelBoardServiceError(409, "task_assigned", `Task ${request.taskId} is kept for ${root.task.for}, which Scout does not write as. Roles: ${vercelBoardRoles(live.config).join(", ")}.`);
     // A task kept for a role is claimed as that role, as Board requires. Any other goes as the agent's own profile.
-    const { row, workId } = await this.startClaim(live, root, { agentId: request.agentId, startedBy: reportedCallerId ?? this.options.operatorId, profile: role ?? this.agentProfile(live, request.agentId) });
+    const { row, workId } = await this.startClaim(live, root, { agentId, startedBy: reportedCallerId ?? this.options.operatorId, profile: role ?? this.agentProfile(live, agentId) });
     return { connectionId: live.config.id, taskId: root.id, conversationId: vercelBoardRoomId(live.config.id, root.channel), ...(workId ? { workId } : {}), epoch: row.epoch!, until: row.until!, agentId: row.agentId };
   }
 
@@ -853,7 +911,11 @@ export class BrokerVercelBoardService {
     try {
       row = await live.custody.claim({ taskId: root.id, workId, agentId: input.agentId, startedBy: input.startedBy, profile: input.profile, requestedBy, ...(input.policy ? { policy: input.policy } : {}), dependencyContext });
     } catch (error) {
-      if (error instanceof VercelBoardClaimError) throw new VercelBoardServiceError(error.status, error.code, error.message);
+      if (error instanceof VercelBoardClaimError) {
+        const failure = new VercelBoardServiceError(error.status, error.code, error.message);
+        if (error.refusal) failure.refusal = error.refusal;
+        throw failure;
+      }
       throw error;
     }
     // Name the Scout agent on the task, as the agent: a role is shared, so the claim alone cannot say which agent holds it.
@@ -881,9 +943,46 @@ export class BrokerVercelBoardService {
     if (!roles.includes(request.role)) {
       throw new VercelBoardServiceError(400, "invalid_role", `role must be one of: ${roles.join(", ")}. ${live.config.profile} plans and is not declared.`);
     }
-    if (request.remove) live.store.removeRole(live.config.id, request.agentId, request.role);
-    else live.store.declareRole(live.config.id, request.agentId, request.role, request.actorId);
-    return { connectionId: live.config.id, declared: live.store.declaredRoles(live.config.id).map(({ agentId, role, declaredAt }) => ({ agentId, role, declaredAt })) };
+    const notes: string[] = [];
+    if (request.remove) {
+      // Drop the name as given, and the card it stands for.
+      const canonical = this.routeOf(request.agentId)?.agentId;
+      for (const agentId of new Set([request.agentId, ...(canonical ? [canonical] : [])])) live.store.removeRole(live.config.id, agentId, request.role);
+    } else {
+      // A dispatch targets an agent card by its exact ID: store that ID, or refuse a name the runtime cannot route.
+      const route = this.routeOf(request.agentId);
+      if (route?.state === "unknown") {
+        throw new VercelBoardServiceError(404, "unknown_agent", `${request.agentId} is not a Scout agent the runtime can route to: ${route.detail ?? "no agent matches it"}.`, "Run: scout who, and declare the role with the agent's full ID.");
+      }
+      if (route?.state === "ambiguous") {
+        throw new VercelBoardServiceError(409, "ambiguous_agent", route.detail ?? `${request.agentId} names more than one agent.`,
+          route.candidates?.length ? `Declare it with one full ID: scout integration role vercel-board --connection ${live.config.id} --role ${request.role} --agent ${route.candidates[0]}` : undefined);
+      }
+      const agentId = route?.agentId ?? request.agentId;
+      if (agentId !== request.agentId) {
+        if (request.actorId !== this.options.operatorId && request.actorId !== agentId) {
+          throw new VercelBoardServiceError(403, "not_your_role", `${request.agentId} is agent ${agentId}; an agent declares only its own role.`);
+        }
+        notes.push(`${request.agentId} is agent ${agentId}; the role names ${agentId}, the ID a dispatch routes to.`);
+      }
+      if (route?.state === "unroutable") notes.push(`${agentId} cannot take work now; the dispatcher skips it until the runtime can reach it: ${route.detail}`);
+      live.store.declareRole(live.config.id, agentId, request.role, request.actorId);
+    }
+    return {
+      connectionId: live.config.id,
+      declared: live.store.declaredRoles(live.config.id).map(({ agentId, role, declaredAt }) => {
+        const route = this.routeOf(agentId);
+        return { agentId, role, declaredAt, ...(route ? { route } : {}) };
+      }),
+      ...(notes.length ? { notes } : {}),
+    };
+  }
+
+  /** How the runtime routes to an agent now. Undefined when this runtime cannot say. */
+  private routeOf(agentId: string): VercelBoardAgentRoute | undefined {
+    if (!this.options.agentRoute) return undefined;
+    try { return this.options.agentRoute(agentId); }
+    catch (error) { this.options.warn?.(`[vercel-board] route for ${agentId} unavailable`, error); return undefined; }
   }
 
   /**
@@ -936,7 +1035,7 @@ export class BrokerVercelBoardService {
         ...(notice.lineage ? { planLineage: notice.lineage } : {}),
       },
     });
-    if (response.kind !== "delivery" || !response.accepted) throw new Error(`the route to lead ${notice.lead} needs clarification`);
+    requireVercelBoardDelivery(response, `lead ${notice.lead}`);
   }
 
   private wake(live: LiveConnection): void {
@@ -970,7 +1069,18 @@ export class BrokerVercelBoardService {
       steps: registry.stepNames(), wakes: { events: true, sweepMs: TICK_MS },
       ...(live.dispatcher.lastPassAt ? { lastPassAt: live.dispatcher.lastPassAt } : {}),
       recent: live.dispatcher.recent(), claims: this.claimsOf(live), config: config.dispatch ?? {},
+      agents: this.declaredAgents(live),
     };
+  }
+
+  /** Each agent that declared a role, with whether the runtime can route to it now. */
+  private declaredAgents(live: LiveConnection): NonNullable<VercelBoardDispatcherStatus["agents"]> {
+    const byId = new Map<string, string[]>();
+    for (const { agentId, role } of live.store.declaredRoles(live.config.id)) byId.set(agentId, [...(byId.get(agentId) ?? []), role]);
+    return [...byId].map(([agentId, roles]) => {
+      const route = this.routeOf(agentId);
+      return { agentId, roles, ...(route ? { route } : {}) };
+    });
   }
 
   /** The dispatcher's settings, its decisions and the claims it holds. */
@@ -1043,7 +1153,7 @@ export class BrokerVercelBoardService {
     if (existing) return { connectionId: live.config.id, taskId: request.taskId, workId: existing, created: false };
     const root = await live.transport.message(request.taskId);
     if (!root?.task || root.re !== null) throw new VercelBoardServiceError(404, "not_a_task", `Board message ${request.taskId} is not a task root.`);
-    if (!live.config.channels.includes(root.channel)) throw new VercelBoardServiceError(409, "channel_not_followed", `Task ${request.taskId} is in ${root.channel}, which this connection does not follow.`);
+    if (!live.config.channels.includes(root.channel)) throw new VercelBoardServiceError(409, "channel_not_followed", `Task ${request.taskId} is in ${root.channel}, which this connection does not follow.`, `Run: scout integration follow vercel-board --connection ${live.config.id} --channel ${root.channel}`);
     this.take(live, root);
     const workId = vercelBoardWorkId(live.config.id, root.id);
     await this.projectRoot(live, root);
@@ -1332,9 +1442,12 @@ export class BrokerVercelBoardService {
       throw new VercelBoardServiceError(403, "operator_required", "Only the operator submits a plan to Board.");
     }
     const reportedCallerId = checkReportedCallerId(request.reportedCallerId);
-    const live = this.requireLive(request.connectionId);
-    if (!live.config.channels.includes(request.channel)) {
-      throw new VercelBoardServiceError(400, "channel_not_followed", `Channel ${request.channel} is not followed by connection ${request.connectionId}. Followed: ${live.config.channels.join(", ")}.`);
+    let live = this.requireLive(request.connectionId);
+    const followCommand = `scout integration follow vercel-board --connection ${live.config.id} --channel ${String(request.channel)}`;
+    // Posting a plan follows its channel: Scout keeps a copy of what it plans, and the dispatcher reads the copy.
+    // The probe channel is Scout's scratch space and is never followed.
+    if (!live.config.channels.includes(request.channel) && (typeof request.channel !== "string" || !isVercelBoardChannelPath(request.channel) || request.channel === live.config.probeChannel)) {
+      throw new VercelBoardServiceError(400, "channel_not_followed", `Channel ${String(request.channel)} cannot be followed by connection ${request.connectionId}${request.channel === live.config.probeChannel ? ": it is the setup probe channel" : ""}. Followed: ${live.config.channels.join(", ")}.`, `Plan to a followed channel, or run: ${followCommand}`);
     }
     if (!Array.isArray(request.tasks) || !request.tasks.length || request.tasks.length > MAX_PLAN_TASKS) {
       throw new VercelBoardServiceError(400, "invalid_request", `A plan holds 1 to ${MAX_PLAN_TASKS} tasks.`);
@@ -1373,6 +1486,19 @@ export class BrokerVercelBoardService {
       };
     });
     const planId = request.planningTaskId.slice(0, 256);
+    let followedChannel = false;
+    if (!live.config.channels.includes(request.channel)) {
+      try {
+        const followed = await this.followChannel({ connectionId: live.config.id, channel: request.channel, actorId: request.actorId });
+        followedChannel = followed.changed;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new VercelBoardServiceError(error instanceof VercelBoardServiceError ? error.status : 502, "channel_not_followed",
+          `Channel ${request.channel} is not followed by connection ${request.connectionId}, and following it failed: ${message}`, `Run: ${followCommand}`);
+      }
+      // A team board's connection reopens to widen its worker's narrowing.
+      live = this.requireLive(request.connectionId);
+    }
     let roots: VercelBoardWireMessage[];
     try {
       roots = await live.outbox.plan({ scoutId: `plan:${request.requestId}`, lane: `plan:${request.channel}`,
@@ -1392,6 +1518,7 @@ export class BrokerVercelBoardService {
       swarm,
       ...(request.lead?.trim() ? { lead: request.lead.trim() } : {}),
       ...(lineage ? { lineage } : {}),
+      ...(followedChannel ? { followedChannel } : {}),
     };
   }
 
@@ -1789,7 +1916,11 @@ export class BrokerVercelBoardService {
       mirror: this.mirrorStatus(live),
       custody: store.custodyCounts(config.id), outbox: store.outboxCounts(config.id), syncChannels: config.syncChannels ?? [],
       roles: vercelBoardRoles(config), selfServe: config.selfServe ?? [],
-      declared: store.declaredRoles(config.id).map(({ agentId, role }) => ({ agentId, role })),
+      declared: store.declaredRoles(config.id).map(({ agentId, role }) => {
+        const route = this.routeOf(agentId);
+        return { agentId, role, ...(route ? { route } : {}) };
+      }),
+      ...(live.boardReset ? { boardReset: live.boardReset } : {}),
       dispatcher: this.dispatcherSummary(config),
       claims: this.claimsOf(live),
       roomRouter: live.roomRouter.status(),

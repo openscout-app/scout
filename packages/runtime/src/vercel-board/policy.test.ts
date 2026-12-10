@@ -95,3 +95,13 @@ test("a step that throws, answers nonsense, or claims for an agent that is not f
   expect(await vercelBoardDecide(candidate(), settings(["no:such-step"]), registry)).toMatchObject({ outcome: "skip", reason: "no step named no:such-step" });
   expect(await vercelBoardDecide(candidate(), settings(["guard:not-synced"]), registry)).toMatchObject({ outcome: "skip", reason: "no step claimed it" });
 });
+
+test("first-claim lets Scout claim again a task it released after its own dispatch failed, and only at the same epoch", async () => {
+  const chain = settings(["guard:first-claim", "pick:first"]);
+  const failed = { attempts: 1, lastEpoch: 1, lastGotClaim: true, active: false, dispatchFailed: true };
+  expect(await vercelBoardDecide(candidate({ epoch: 1 }, { history: failed }), chain)).toMatchObject({ outcome: "claim" });
+  // Someone else claimed it since: the operator decides.
+  expect(await vercelBoardDecide(candidate({ epoch: 2 }, { history: failed }), chain)).toMatchObject({ outcome: "skip", step: "guard:first-claim" });
+  // A release Scout's dispatch did not cause still leaves it to the operator.
+  expect(await vercelBoardDecide(candidate({ epoch: 1 }, { history: { ...failed, dispatchFailed: false } }), chain)).toMatchObject({ outcome: "skip", step: "guard:first-claim" });
+});
