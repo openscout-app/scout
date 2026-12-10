@@ -86,4 +86,158 @@ describe("work lifecycle", () => {
     expect(Object.keys(x.states)).toEqual(machine.order);
     expect(x.states.doing!.on["MOVE.review"]).toEqual({ target: "review" });
   });
+
+  test("validates station steps, rejects intra-station cycles and unbounded stepped cycles, and allows gated cycles", () => {
+    const unbounded: WorkLifecycle = {
+      schema: WORK_LIFECYCLE_SCHEMA,
+      id: "unbounded-sweep",
+      name: "Unbounded",
+      version: 1,
+      stations: [
+        { id: "authoring", name: "Authoring", state: "working", steps: [{ id: "author", kind: "agent_turn", produces: ["commit"] }] },
+        { id: "verifying", name: "Verifying", state: "review", steps: [{ id: "capture", kind: "capture", produces: ["screenshot.after"], resources: ["port:devserver", "capture:screen"] }] },
+        { id: "done", name: "Done", state: "done" },
+      ],
+      transitions: [
+        { from: "authoring", to: "verifying" },
+        { from: "verifying", to: "authoring" },
+        { from: "verifying", to: "done" },
+      ],
+    };
+    expect(validateWorkLifecycle(unbounded).join(" ")).toContain("unbounded cycle");
+
+    // Adding an operator_gate step in the cycle makes it bounded and valid
+    const gated: WorkLifecycle = {
+      ...unbounded,
+      id: "gated-sweep",
+      stations: [
+        unbounded.stations[0]!,
+        unbounded.stations[1]!,
+        { id: "review", name: "Review", state: "review", steps: [{ id: "approve", kind: "operator_gate", produces: ["approval"] }] },
+        unbounded.stations[2]!,
+      ],
+      transitions: [
+        { from: "authoring", to: "verifying" },
+        { from: "verifying", to: "review" },
+        { from: "review", to: "authoring" },
+        { from: "review", to: "done" },
+      ],
+    };
+    expect(validateWorkLifecycle(gated)).toEqual([]);
+
+    // Adding maxRounds also bounds the cycle
+    expect(validateWorkLifecycle({ ...unbounded, maxRounds: 3 })).toEqual([]);
+
+    // Intra-station step cycle is rejected
+    const badSteps: WorkLifecycle = {
+      ...gated,
+      stations: [
+        {
+          id: "authoring",
+          name: "Authoring",
+          state: "working",
+          steps: [
+            { id: "a", kind: "check", needs: ["b"] },
+            { id: "b", kind: "check", needs: ["a"] },
+          ],
+        },
+        ...gated.stations.slice(1),
+      ],
+    };
+    expect(validateWorkLifecycle(badSteps).join(" ")).toContain("dependency cycle");
+  });
+
+  test("evaluates v2 deterministic checks: dependencies_settled, evidence_current, gate_open, approval_matches_round", () => {
+    const doc: WorkLifecycle = {
+      schema: WORK_LIFECYCLE_SCHEMA,
+      id: "sweep-checks",
+      name: "Sweep Checks",
+      version: 1,
+      stations: [
+        { id: "ready", name: "Ready", state: "open", primary: true },
+        {
+          id: "authoring",
+          name: "Authoring",
+          state: "working",
+          steps: [{ id: "author", kind: "agent_turn", produces: ["commit"] }],
+          rules: [
+            { id: "gate-calibrated", check: { kind: "gate_open", gate: "calibration_approved" }, effect: "hold", message: "Waiting on representative approval." },
+            { id: "deps-done", check: { kind: "dependencies_settled" }, effect: "hold", message: "Upstream dependencies not settled." },
+          ],
+        },
+        {
+          id: "approved",
+          name: "Approved",
+          state: "done",
+          rules: [
+            { id: "after-shot", check: { kind: "evidence_current", evidence: "screenshot.after" }, effect: "deny", message: "Need current round after screenshot." },
+            { id: "round-approved", check: { kind: "approval_matches_round" }, effect: "hold", message: "Approval must match current round." },
+          ],
+        },
+      ],
+      transitions: [
+        { from: "ready", to: "authoring" },
+        { from: "authoring", to: "approved" },
+      ],
+    };
+    const compiled = compileWorkLifecycle(doc);
+
+    expect(decideWorkMove(compiled, {
+      item: item(),
+      to: "authoring",
+      moverId: "opus",
+      dependencies: [{ state: "working" }],
+      openGates: [],
+    }).verdict).toBe("hold");
+
+    expect(decideWorkMove(compiled, {
+      item: item(),
+      to: "authoring",
+      moverId: "opus",
+      dependencies: [{ state: "done" }],
+      openGates: ["calibration_approved"],
+    }).verdict).toBe("allow");
+
+    // Missing current-round evidence denies; present evidence + stale approval holds; both pass -> allow
+    const authoringItem = item({ state: "working" });
+    expect(decideWorkMove(compiled, {
+      item: authoringItem,
+      to: "approved",
+      moverId: "operator",
+      currentRoundEvidence: [],
+      approvalMatchesRound: false,
+    }).verdict).toBe("deny");
+
+    expect(decideWorkMove(compiled, {
+      item: authoringItem,
+      to: "approved",
+      moverId: "operator",
+      currentRoundEvidence: ["screenshot.after"],
+      approvalMatchesRound: false,
+    }).verdict).toBe("hold");
+
+    expect(decideWorkMove(compiled, {
+      item: authoringItem,
+      to: "approved",
+      moverId: "operator",
+      currentRoundEvidence: ["screenshot.after"],
+      approvalMatchesRound: true,
+    }).verdict).toBe("allow");
+
+    // Enforces maxRounds in decideWorkMove and rejects explicit stepped self-loops.
+    const capped: WorkLifecycle = { ...doc, maxRounds: 2 };
+    const cappedCompiled = compileWorkLifecycle(capped);
+    expect(decideWorkMove(cappedCompiled, {
+      item: { state: "open" as const, ownerId: "a", labels: [], waitingOn: null },
+      to: "authoring",
+      moverId: "a",
+      round: 3,
+    })).toMatchObject({ verdict: "deny" });
+
+    const selfLoop: WorkLifecycle = {
+      ...capped,
+      transitions: [...capped.transitions, { from: "authoring", to: "authoring" }],
+    };
+    expect(validateWorkLifecycle(selfLoop).some((err) => err.includes("self-loop"))).toBe(true);
+  });
 });

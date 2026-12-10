@@ -5,6 +5,7 @@ import { VERCEL_BOARD_SQLITE_SCHEMA } from "./vercel-board/schema.js";
 import { INTEGRATION_SETUP_SQLITE_SCHEMA } from "./integration-setup-schema.js";
 import { WORK_RUNS_AND_EVIDENCE_SQLITE_SCHEMA } from "./work-evidence.js";
 import { HOST_RESOURCE_LEASES_SQLITE_SCHEMA } from "./host-resource-leases.js";
+import { WORK_STEPS_SQLITE_SCHEMA } from "./work-step-runner.js";
 export * from "./drizzle-schema.js";
 export { CONTROL_PLANE_SCHEMA_VERSION } from "./schema-version.js";
 
@@ -308,6 +309,7 @@ ${INTEGRATION_SLACK_DELIVERY_SCHEMA}
 ${INTEGRATION_SLACK_EVENTS_SCHEMA}
 ${WORK_RUNS_AND_EVIDENCE_SQLITE_SCHEMA}
 ${HOST_RESOURCE_LEASES_SQLITE_SCHEMA}
+${WORK_STEPS_SQLITE_SCHEMA}
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
