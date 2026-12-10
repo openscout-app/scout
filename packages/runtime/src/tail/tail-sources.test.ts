@@ -4,6 +4,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { createSessionBriefRead } from "../broker-session-brief-read.js";
 import { resetTailThinkingModeCache } from "../user-config.js";
 import { ClaudeSource } from "./claude-source.js";
 import { CodexSource } from "./codex-source.js";
@@ -14,6 +15,7 @@ import { GrokSource } from "./grok-source.js";
 import { KimiSource } from "./kimi-source.js";
 import { OpenCodeSource } from "./opencode-source.js";
 import { PiSource } from "./pi-source.js";
+import { __testing as tail } from "./service.js";
 import type { DiscoveredProcess, DiscoveredTranscript, TailContext } from "./types.js";
 
 const originalClaudeRoot = process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT;
@@ -102,6 +104,35 @@ afterEach(() => {
 });
 
 describe("tail transcript sources", () => {
+  test("a saved Claude session stays readable after it ages out of hot discovery", async () => {
+    const root = process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT!;
+    const previousMirror = process.env.OPENSCOUT_HUB_CLAUDE_MIRROR_ROOT;
+    process.env.OPENSCOUT_HUB_CLAUDE_MIRROR_ROOT = join(tempRoot, "absent-mirror");
+    const folder = join(root, "-example");
+    const path = join(folder, "saved-review.jsonl");
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(path, JSON.stringify({ type: "user", sessionId: "saved-review", message: { content: "Review the frame" } }) + "\n");
+    const refresh = () => tail.refreshDiscovery([{ ...ClaudeSource, discoverProcesses: () => [] }]);
+    const peek = createSessionBriefRead({ nodeId: "local" });
+    const url = new URL("http://local/v1/observed-sessions/brief?nodeId=local&harness=claude&nativeSessionId=saved-review");
+    try {
+      await refresh();
+      expect((await peek(url)).status).toBe(200);
+      utimesSync(path, new Date(0), new Date(0));
+      await refresh();
+      expect(await peek(url)).toMatchObject({ status: 200, body: { goal: "Review the frame" } });
+
+      rmSync(root, { recursive: true });
+      await refresh();
+      expect((await peek(url)).status).toBe(503);
+    } finally {
+      tail.resetDiscovery();
+      tail.clearWatchers();
+      if (previousMirror === undefined) delete process.env.OPENSCOUT_HUB_CLAUDE_MIRROR_ROOT;
+      else process.env.OPENSCOUT_HUB_CLAUDE_MIRROR_ROOT = previousMirror;
+    }
+  });
+
   test.each([0, 300_000])("refreshes a header-only Claude transcript with a later cwd (header bytes %i)", async (padding) => {
     const cwd = "/example/worktrees/my-project";
     const projectDir = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT!, cwd.replace(/\//g, "-"));
