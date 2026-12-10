@@ -1553,6 +1553,7 @@ export function createBrokerHttpRouter(
           auditPath: files.auditPath,
           credentialsPath: files.credentialsPath ?? classifierCredentialsPath(),
         });
+        classifier.resetHealth();
         json(response, 200, classifier.status());
         return;
       }
