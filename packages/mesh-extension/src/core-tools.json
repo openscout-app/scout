@@ -160,7 +160,7 @@
   {
     "name": "feedback_send",
     "title": "Send Scout Feedback",
-    "description": "File feedback about Scout itself with the OpenScout team: a bug, a rough edge, a missing capability. The note is redacted, saved locally, then uploaded; the report names the sender (agent, harness, project, host). Set diagnostics only when the note is about Scout misbehaving on this machine — it attaches bounded, redacted service logs. This is not a message to another agent; use ask for that.",
+    "description": "File feedback about Scout itself with the OpenScout team: a bug, a rough edge, a missing capability. The note is redacted, saved locally, signed with this host's identity key, then uploaded; the report names the sender (agent, harness, project, host). Optionally attach up to 4 PNG, JPEG, or WebP screenshots via `image` or `images` (max 1.5 MB each). Set diagnostics only when the note is about Scout misbehaving on this machine — it attaches bounded, redacted service logs. This is not a message to another agent; use ask for that.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -168,6 +168,20 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 8000
+        },
+        "image": {
+          "description": "Local PNG, JPEG, or WebP screenshot path to attach.",
+          "type": "string",
+          "minLength": 1
+        },
+        "images": {
+          "description": "Up to 4 local PNG, JPEG, or WebP screenshot paths to attach.",
+          "maxItems": 4,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         },
         "diagnostics": {
           "type": "boolean"
