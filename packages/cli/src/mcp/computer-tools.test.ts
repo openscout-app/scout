@@ -44,6 +44,9 @@ function fakeComputerClient(): ScoutComputerClient {
     async layerPip() {
       return { source: "scout-computer", ok: true, action: "layer_pip", data: { active: true }, at: 1000 };
     },
+    async layerRecord(opts) {
+      return { source: "scout-computer", ok: true, action: `layer_record_${opts.action}`, outputPath: opts.out ?? "/tmp/screen.mov", data: { recordingPath: opts.out ?? "/tmp/screen.mov" }, at: 1000 };
+    },
     async layerPlace(opts) {
       return { source: "scout-computer", ok: true, action: "layer_place", data: opts, at: 1000 };
     },
@@ -71,7 +74,7 @@ function fakeComputerClient(): ScoutComputerClient {
 const OPENER_SEES = "The screen's opener will see what an acting joiner puts there, in its snapshots and recordings; it still cannot act in or read an app its own lease does not name.";
 
 describe("MCP scua_* tools", () => {
-  test("registers and executes all 17 scua_* tools", async () => {
+  test("registers and executes all 18 scua_* tools", async () => {
     const server = new McpServer({ name: "scout-computer-test", version: "0.0.1" });
     registerComputerTools(server, fakeComputerClient());
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -92,6 +95,7 @@ describe("MCP scua_* tools", () => {
         "scua_layer_open",
         "scua_layer_pip",
         "scua_layer_place",
+        "scua_layer_record",
         "scua_layer_share",
         "scua_layer_snapshot",
         "scua_layer_status",
@@ -294,7 +298,7 @@ describe("MCP scua_* tools", () => {
       expect(keys("scua_focus")).toEqual(["bundleId", "launch", "leaseId", "pid", "windowId"]);
       expect(keys("scua_inspect")).toEqual(["bundleId", "leaseId", "pid", "windowId"]);
       expect(keys("scua_act")).toContain("windowId");
-      expect(keys("scua_layer_open")).toEqual(["apps", "bundleId", "height", "leaseId", "pip", "profile", "sharing", "width"]);
+      expect(keys("scua_layer_open")).toEqual(["apps", "bundleId", "height", "leaseId", "pip", "profile", "record", "sharing", "width"]);
       expect(keys("scua_layer_place")).toEqual(["apps", "leaseId", "profile", "screenId"]);
       for (const gone of ["imagePath", "app"]) expect(keys("scua_act")).not.toContain(gone);
       for (const gone of ["pointerControl", "showSupervisionLabel", "attentionApproval"]) expect(keys("scua_drive_begin")).not.toContain(gone);

@@ -34,7 +34,7 @@ export const SCOUT_MCP_LOCAL_DEFAULT_TOOLS = [
   "scua_drive_status", "scua_drive_note",
   "scua_layer_open", "scua_layer_close",
   "scua_layer_status", "scua_layer_snapshot",
-  "scua_layer_pip", "scua_layer_place", "scua_layer_share",
+  "scua_layer_pip", "scua_layer_place", "scua_layer_share", "scua_layer_record",
   "scua_windows", "scua_screenshot",
   "scua_focus", "scua_inspect", "scua_act",
   "scua_wm_windows", "scua_wm_place", "scua_wm_stage", "scua_wm_distribute", "scua_wm_undo",

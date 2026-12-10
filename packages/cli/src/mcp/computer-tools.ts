@@ -5,7 +5,9 @@ import { createScoutComputerClient, type ScoutComputerClient } from "@openscout/
 import { readSafeArtifactPreview, SCOUT_VIEWPORT_TOOL_META } from "./mcp-apps.ts";
 import { COMPUTER_START_HINT } from "../cli/commands/computer-start.ts";
 
-const LEASED = " Needs a scoped lease: pass its leaseId, or leave it out to use the last one this session began. Without a lease the call is refused (scoped_lease_required).";
+const LEASED = " Needs a scoped lease: pass its leaseId, or leave it out to use the last one this session began. Without a lease the call is refused (scoped_lease_required). " +
+  "Receipts under a lease have data.leaseTime: idleSecondsLeft, maximumSecondsLeft, and keptAlive (recording, in_use or false). " +
+  "This session keeps its own leases alive while a recording runs or while it keeps using them; a lease still ends at its maximum duration, when released, or when the operator stops it.";
 
 /**
  * A tool's inputs, closed: a key the tool does not take fails the call before
@@ -186,12 +188,14 @@ export function registerComputerTools(
         " apps (or bundleId) names up to 4 apps by bundle id, each of which the lease must name: all the open windows of those apps move to the agent's own screen, " +
         "and they go back when the run ends. Without apps the screen opens empty. " +
         "profile names a Scout browser profile (such as agent-browser) whose browser is already running: only that browser process moves, never the operator's own instance of the same app; the lease must name its app (data.apps shows which). " +
-        "sharing says who else may use the screen: private (the default), watch (other agents may watch) or act (other agents may watch or act). It works only on a host that serves shared agent screens; anywhere else it is refused.",
+        "sharing says who else may use the screen: private (the default), watch (other agents may watch) or act (other agents may watch or act). It works only on a host that serves shared agent screens; anywhere else it is refused. " +
+        "record: true starts recording the screen as soon as it opens (the lease needs the act tier); data.recordingPath is where the .mov is written. Stop it with scua_layer_record action stop, which returns the finished file.",
       inputSchema: inputs({
         leaseId: z.string().optional(),
         apps: z.array(z.string().min(1)).max(4).optional(),
         profile: z.string().min(1).optional(),
         sharing: z.enum(["private", "watch", "act"]).optional(),
+        record: z.boolean().optional(),
         bundleId: z.string().optional(),
         width: z.number().int().positive().optional(),
         height: z.number().int().positive().optional(),
@@ -296,6 +300,30 @@ export function registerComputerTools(
       screenId: args.screenId,
       windowId: args.windowId,
     }),
+  );
+
+  server.registerTool(
+    "scua_layer_record",
+    {
+      title: "Scout Computer · Record Agent Layer",
+      description:
+        "Record the lease's agent screen to a .mov. action start begins recording the open screen (or open one with scua_layer_open record: true); " +
+        "action stop ends it, waits for the movie to be finished, and returns its path in data.recordingPath (and outputPath). " +
+        "No recording id is needed: a lease has one agent screen and one screen recording. " +
+        "out (on stop) copies the finished movie to a path you choose; without it, the path returned is a file on this host that this session can read. " +
+        "While a recording runs this session keeps the lease alive, so a long recording does not end at the idle limit; it still ends at the lease's maximum duration, on scua_layer_close, or when the operator stops the lease, " +
+        "and the next call then says so and gives the movie's path. The lease needs agent-screen in targets and the act tier." + LEASED,
+      inputSchema: inputs({
+        action: z.enum(["start", "stop"]),
+        out: z.string().min(1).optional(),
+        leaseId: z.string().optional(),
+        screenId: z.string().optional(),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    },
+    async (args) => args.out && args.action !== "stop"
+      ? formatReceipt({ source: "scout-computer", ok: false, action: "layer_record_start", error: "out is taken on stop, where the finished movie is copied to it. Nothing was run. (invalid_params)", data: { code: "invalid_params" }, at: Date.now() })
+      : formatReceipt(await client.layerRecord(args)),
   );
 
   server.registerTool(
