@@ -890,6 +890,159 @@ code, pre, .mono {
   height: 520px;
 }
 
+/* Native Work-centric tabs inside flight-tail (Overview · Swarm · Tail · Artifacts) */
+.work-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 10px;
+  border-bottom: 1px solid var(--s-line);
+  background: var(--s-sheet);
+}
+.work-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--s-ink-3);
+  font-family: var(--s-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 120ms var(--s-ease);
+}
+.work-tab:hover { color: var(--s-ink-1); }
+.work-tab-active { color: var(--s-ink-1); }
+.work-tab-active::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: -1px;
+  height: 1.5px;
+  background: var(--s-accent);
+  border-radius: 1px;
+}
+.work-tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--s-surface);
+  border: 1px solid var(--s-line);
+  font-family: var(--s-mono);
+  font-size: 10px;
+  color: var(--s-ink-2);
+}
+.work-tab-badge-active {
+  background: var(--s-accent-wash);
+  border-color: var(--s-accent-line);
+  color: var(--s-accent);
+}
+.swarm-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 0 6px;
+  font-size: 11px;
+  color: var(--s-ink-2);
+}
+.swarm-list,
+.artifact-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.swarm-row,
+.artifact-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid var(--s-line);
+  border-radius: var(--s-radius);
+  background: var(--s-surface);
+  color: var(--s-ink-1);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms var(--s-ease), background 120ms var(--s-ease);
+}
+.swarm-row:hover,
+.artifact-row:hover {
+  border-color: var(--s-line-hover);
+  background: var(--s-hover);
+}
+.swarm-row-selected,
+.artifact-row-selected {
+  border-color: var(--s-accent-line);
+  background: var(--s-selected);
+}
+.swarm-row-main,
+.artifact-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.swarm-row-title,
+.artifact-row-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.swarm-row-sub,
+.artifact-row-sub {
+  font-size: 11px;
+  color: var(--s-ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.swarm-row-meta,
+.artifact-row-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  font-family: var(--s-mono);
+  font-size: 10.5px;
+  color: var(--s-ink-3);
+}
+.tail-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+.waiting-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 9px;
+  border-radius: var(--s-radius);
+  border: 1px solid var(--s-accent-line);
+  background: var(--s-accent-wash);
+  color: var(--s-ink-1);
+  font-size: 11.5px;
+}
+
 /* 4-stage lifecycle progress rail (flight-tail) — flush hairline band */
 .stepper {
   display: flex;

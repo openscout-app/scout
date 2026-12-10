@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -103,6 +103,36 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(secretPreview.ok).toBe(false);
       expect(secretPreview.kind).toBe("error");
 
+      // Symlink escape and out-of-root reads are blocked when allowedRoots is enforced.
+      const outsideDir = mkdtempSync(join(tmpdir(), "scout-preview-outside-"));
+      try {
+        const outsideFile = join(outsideDir, "notes.txt");
+        writeFileSync(outsideFile, "outside secret payload", "utf8");
+        const escapeLink = join(dir, "escape.txt");
+        symlinkSync(outsideFile, escapeLink);
+
+        expect(readSafeArtifactPreview(outsideFile, 24_000, { allowedRoots: [dir] }).ok).toBe(false);
+        expect(readSafeArtifactPreview(escapeLink, 24_000, { allowedRoots: [dir] }).ok).toBe(false);
+        expect(readSafeArtifactPreview(mdPath, 24_000, { allowedRoots: [dir] }).ok).toBe(true);
+
+        // A symlinked root that resolves to $HOME or / must be excluded after canonicalization.
+        const homeAlias = join(dir, "home-alias");
+        symlinkSync(homedir(), homeAlias);
+        expect(readSafeArtifactPreview(outsideFile, 24_000, { allowedRoots: [homeAlias, "/"] }).ok).toBe(false);
+
+        // Bounded prefix read truncates large text files without returning the full body.
+        const bigLog = join(dir, "big.log");
+        writeFileSync(bigLog, "x".repeat(8_192), "utf8");
+        const bounded = readSafeArtifactPreview(bigLog, 1_024, { allowedRoots: [dir] });
+        expect(bounded.ok).toBe(true);
+        expect(bounded.kind).toBe("text");
+        expect(bounded.truncated).toBe(true);
+        expect(bounded.size).toBe(8_192);
+        expect(bounded.content?.length).toBe(1_024);
+      } finally {
+        rmSync(outsideDir, { recursive: true, force: true });
+      }
+
       expect(
         detectBeforeAfterPairs([
           "/tmp/hero-before.png",
@@ -185,11 +215,13 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
 
       const tailDoc = await client.readResource({ uri: SCOUT_FLIGHT_TAIL_APP_URI });
       const tailHtml = String((tailDoc.contents[0] as any)?.text ?? "");
-      expect(tailHtml).toContain("Follow task");
-      expect(tailHtml).toContain("In-app browser");
-      expect(tailHtml).toContain("follow-drawer");
-      expect(tailHtml).toContain('data-slot="follow"');
+      expect(tailHtml).toContain("Open in Scout");
+      expect(tailHtml).toContain("work-tabs");
+      expect(tailHtml).toContain('data-slot="tabs"');
+      expect(tailHtml).toContain('data-slot="swarm"');
+      expect(tailHtml).toContain('data-slot="artifacts"');
       expect(tailHtml).toContain('data-slot="tail"');
+      expect(tailHtml).toContain("scout_work_snapshot");
       expect(tailHtml).toContain("data-head-state");
       expect(tailHtml).toContain("btn-refresh-busy");
       expect(tailHtml).toContain("[hidden]");
@@ -197,6 +229,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(tailHtml).toContain("prompt-toggle");
       expect(tailHtml).toContain("btn-show");
       expect(tailHtml).toContain("data-copy");
+      expect(tailHtml).not.toContain("<iframe");
 
       const artifactsDoc = await client.readResource({ uri: SCOUT_ARTIFACTS_APP_URI });
       const artifactsHtml = String((artifactsDoc.contents[0] as any)?.text ?? "");
@@ -256,6 +289,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
 
       for (const appTool of [
         "scout_flight_tail",
+        "scout_work_snapshot",
         "scout_artifact_preview",
         "scout_flight_cancel",
         "scout_radar_snapshot",
@@ -269,7 +303,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         expect((byName.get(appTool)?._meta as any)?.ui?.visibility).toEqual(["app"]);
       }
 
-      // App-only live tail snapshot call with lifecycle metadata
+      // App-only live tail snapshot call with lifecycle metadata + synthesized opening milestones
       const tailRes = await client.callTool({
         name: "scout_flight_tail",
         arguments: { flightId: "flt-123", limit: 10 },
@@ -279,12 +313,26 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(tailSc.phase).toBe("running");
       expect(tailSc.host).toBe("air-local");
       expect(tailSc.harness).toBe("claude");
-      expect(tailSc.events).toHaveLength(1);
+      expect(tailSc.events.some((e: any) => e.summary === "edit_file scene1.html")).toBe(true);
+      expect(tailSc.topology?.kind).toBe("solo");
+      expect(tailSc.topology?.isSwarm).toBe(false);
       expect(tailSc.files).toEqual([sampleFile]);
       expect(tailSc.prompt).toBe("Polish the tracker card.\nKeep it quiet.");
       expect(tailSc.hostIsLocal).toBe(true);
       expect(tailSc.hostName).toBe("air-local-openscout");
       expect(tailSc.links.work).toContain("/work/work-abc123");
+
+      // App-only Work snapshot call
+      const workRes = await client.callTool({
+        name: "scout_work_snapshot",
+        arguments: { flightId: "flt-123", workId: "work-abc123", limit: 10 },
+      });
+      const workSc = (workRes as any).structuredContent;
+      expect(workSc.workId).toBe("work-abc123");
+      expect(workSc.topology?.kind).toBe("solo");
+      expect(workSc.topology?.isSwarm).toBe(false);
+      expect(workSc.files).toEqual([sampleFile]);
+      expect(workSc.events.some((e: any) => e.summary === "edit_file scene1.html")).toBe(true);
 
       // App-only artifact preview call
       const previewRes = await client.callTool({
@@ -304,6 +352,134 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       const artSc = (artRes as any).structuredContent;
       expect(Array.isArray(artSc.shows)).toBe(true);
       expect(Array.isArray(artSc.flights)).toBe(true);
+    } finally {
+      await client.close();
+      await server.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("default local profile exposes app-only tail/work tools, resolves sessionTrace, and synthesizes queued lifecycle events", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "scout-mcp-default-apps-"));
+    const observedTailCalls: Array<{ sessionId?: string; query?: string }> = [];
+
+    const server = createScoutMcpServer({
+      defaultCurrentDirectory: tempDir,
+      env: {},
+      dependencies: {
+        getFlight: async (_brokerUrl, flightId) => {
+          if (flightId === "flt-traced") {
+            return {
+              id: "flt-traced",
+              invocationId: "inv-traced",
+              requesterId: "operator",
+              targetAgentId: "session-abc.local",
+              state: "running",
+              startedAt: 1700000000000,
+              metadata: {
+                targetSessionId: "session-abc",
+                collaborationRecordId: "work-traced-1",
+                lastEvidenceAt: 1700000005000,
+                dispatchAck: {
+                  harness: "codex",
+                  sessionId: "01a25e95-e9df-7a11-b184-aa003a4cedf1",
+                  acknowledgedAt: 1700000001000,
+                },
+                sessionTrace: [
+                  {
+                    sessionId: "01a25e95-e9df-7a11-b184-aa003a4cedf1",
+                    harness: "codex",
+                    startedAt: 1700000001000,
+                    lastAcknowledgedAt: 1700000002000,
+                  },
+                ],
+              },
+            } as any;
+          }
+          return {
+            id: "flt-queued",
+            invocationId: "inv-queued",
+            requesterId: "operator",
+            targetAgentId: "designer.local",
+            state: "queued",
+            startedAt: 1700000010000,
+            metadata: {
+              workId: "work-queued-1",
+              waitingOn: { kind: "actor", label: "Waiting for designer to finish current turn" },
+              dispatchOutcome: { status: "deferred", reason: "target_busy" },
+            },
+          } as any;
+        },
+        readTailEvents: async (input) => {
+          observedTailCalls.push({ sessionId: input.sessionId, query: input.query });
+          if (input.sessionId === "01a25e95-e9df-7a11-b184-aa003a4cedf1") {
+            return {
+              generatedAt: 1700000006000,
+              limit: 20,
+              cursor: null,
+              events: [
+                { ts: 1700000003000, kind: "tool", source: "codex", summary: "rg work-topology" } as any,
+              ],
+            };
+          }
+          return { generatedAt: 1700000011000, limit: 20, cursor: null, events: [] };
+        },
+      },
+    });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "default-host", version: "1.0.0" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const { tools } = await client.listTools();
+      const byName = new Map(tools.map((t) => [t.name, t]));
+      for (const name of ["scout_flight_tail", "scout_work_snapshot", "scout_flight_cancel", "scout_artifact_preview"]) {
+        expect(byName.has(name)).toBe(true);
+        expect((byName.get(name)?._meta as any)?.ui?.visibility).toEqual(["app"]);
+      }
+
+      // 1. Flight using real broker sessionTrace metadata (no top-level metadata.sessionId)
+      const tracedRes = await client.callTool({
+        name: "scout_flight_tail",
+        arguments: { flightId: "flt-traced", limit: 15 },
+      });
+      const traced = (tracedRes as any).structuredContent;
+      expect(traced.sessionId).toBe("01a25e95-e9df-7a11-b184-aa003a4cedf1");
+      expect(traced.harness).toBe("codex");
+      expect(traced.workId).toBe("work-traced-1");
+      expect(traced.lastActivityAt).toBe(1700000005000);
+      expect(observedTailCalls[0]).toEqual({
+        sessionId: "01a25e95-e9df-7a11-b184-aa003a4cedf1",
+        query: undefined,
+      });
+      expect(traced.events.some((e: any) => e.summary === "rg work-topology")).toBe(true);
+      expect(traced.events.some((e: any) => e.kind === "session")).toBe(true);
+
+      // 2. Queued flight with zero native transcript events still renders broker lifecycle milestones + waitingOn
+      const queuedRes = await client.callTool({
+        name: "scout_flight_tail",
+        arguments: { flightId: "flt-queued", limit: 15 },
+      });
+      const queued = (queuedRes as any).structuredContent;
+      expect(queued.phase).toBe("queued");
+      expect(queued.waitingOn).toBe("Waiting for designer to finish current turn");
+      expect(queued.events.length).toBeGreaterThanOrEqual(2);
+      expect(queued.events.some((e: any) => e.kind === "lifecycle" && String(e.summary).includes("Queued for designer.local"))).toBe(true);
+      expect(queued.events.some((e: any) => e.kind === "waiting" && e.summary === "Waiting for designer to finish current turn")).toBe(true);
+
+      // 3. Both scout_artifact_preview and scout_viewport_snapshot enforce the same allowed preview roots
+      const outsidePath = "/etc/hosts";
+      const artBlocked = await client.callTool({
+        name: "scout_artifact_preview",
+        arguments: { path: outsidePath },
+      });
+      expect((artBlocked as any).structuredContent.ok).toBe(false);
+      const vpBlocked = await client.callTool({
+        name: "scout_viewport_snapshot",
+        arguments: { path: outsidePath },
+      });
+      expect((vpBlocked as any).structuredContent.preview).toBeUndefined();
     } finally {
       await client.close();
       await server.close();

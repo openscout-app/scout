@@ -1,6 +1,13 @@
-import { readFileSync, statSync } from "node:fs";
-import { basename, extname } from "node:path";
+import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, extname, relative, sep } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import {
+  deriveWorkTopology,
+  normalizeWorkTopologyPhase,
+  type WorkTopology,
+  type WorkTopologyMember,
+} from "@openscout/protocol";
 import * as z from "zod/v4";
 import {
   SCOUT_ARTIFACTS_APP_HTML,
@@ -136,6 +143,48 @@ export interface ScoutMcpAppFlightSummary {
   hostIsLocal?: boolean | null;
   /** Full node name of the host that runs the target agent. */
   hostName?: string | null;
+  /** Human-readable reason the flight is waiting or queued (e.g. target busy, approval). */
+  waitingOnLabel?: string | null;
+  /** Broker dispatch outcome status/reason before or during harness attachment. */
+  dispatchReason?: string | null;
+  /** Timestamp when the target harness acknowledged or attached a session. */
+  acknowledgedAt?: number | null;
+  /** Broker-computed work topology (`solo`, `relay`, or `swarm`) when resolved. */
+  topology?: WorkTopology | null;
+}
+
+export interface ScoutMcpAppWorkArtifact {
+  id: string;
+  kind: string;
+  label: string;
+  path?: string | null;
+  ref?: string | null;
+  round?: number | null;
+  sha256?: string | null;
+  workId?: string | null;
+  createdAt?: number | null;
+}
+
+export interface ScoutMcpAppWorkSnapshot {
+  workId: string | null;
+  flightId: string | null;
+  title: string | null;
+  state: string;
+  phase: ScoutLifecyclePhase;
+  terminal: boolean;
+  prompt: string | null;
+  summary: string | null;
+  output: string | null;
+  error: string | null;
+  waitingOn: string | null;
+  followUrl: string | null;
+  topology: WorkTopology;
+  artifacts: ScoutMcpAppWorkArtifact[];
+  files: string[];
+  beforeAfterPairs: ScoutBeforeAfterPair[];
+  events: ScoutMcpAppTailEvent[];
+  selectedFlightId: string | null;
+  updatedAt: number;
 }
 
 export interface ScoutMcpAppTailEvent {
@@ -190,6 +239,12 @@ export interface ScoutBeforeAfterPair {
 export interface ScoutMcpAppsDependencies {
   getFlight: (flightId: string) => Promise<ScoutMcpAppFlightSummary | null>;
   readFlightTail: (input: { sessionId?: string | null; flightId: string; limit: number }) => Promise<ScoutMcpAppTailEvent[]>;
+  readWorkSnapshot?: (input: {
+    workId?: string | null;
+    flightId?: string | null;
+    selectedFlightId?: string | null;
+    limit?: number;
+  }) => Promise<ScoutMcpAppWorkSnapshot | null>;
   listRecentFlights: (limit: number) => Promise<ScoutMcpAppFlightSummary[]>;
   listShows: (limit: number) => Promise<ScoutMcpAppShowSummary[]>;
   cancelFlight?: (flightId: string) => Promise<ScoutMcpAppCancelResult>;
@@ -201,6 +256,8 @@ export interface ScoutMcpAppsDependencies {
   controlViewport?: (input: { action: "pip" | "release" | "undo_wm"; leaseId?: string; screenId?: string; summary?: string }) => Promise<Record<string, unknown>>;
   readDecisions?: (input: { all?: boolean }) => Promise<Record<string, unknown>>;
   frameDomains?: readonly string[];
+  /** Directories authorized for `scout_artifact_preview` reads after symlink resolution. */
+  allowedPreviewRoots?: readonly string[] | (() => readonly string[]);
 }
 
 const ABS_FILE_PATH_RE = /(?:^|[\s(`"'])((?:\/Users\/|\/home\/|\/workspace\/|\/tmp\/|\/private\/tmp\/|\/var\/folders\/)[^\s)`"',;:<>]*\/[^/\s.`"',;:<>]+\.[a-zA-Z0-9]{1,10})(?=$|[\s)`"',;:<>])/g;
@@ -332,6 +389,156 @@ export function deriveFlightLifecycle(
   return { phase, terminal, canCancel, host, harness, durationMs };
 }
 
+function shortSessionTag(sessionId: string): string {
+  const trimmed = sessionId.trim();
+  if (trimmed.length <= 12) return trimmed;
+  return `${trimmed.slice(0, 8)}…`;
+}
+
+/**
+ * Synthesize structured broker lifecycle milestones for a flight so queued,
+ * waking, and waiting flights always surface real progress even before a
+ * native harness session emits transcript events.
+ */
+export function synthesizeFlightLifecycleEvents(
+  flight: ScoutMcpAppFlightSummary | null,
+  lifecycle: ReturnType<typeof deriveFlightLifecycle>,
+): ScoutMcpAppTailEvent[] {
+  if (!flight) return [];
+  const out: ScoutMcpAppTailEvent[] = [];
+  const target = flight.targetAgentId?.trim() || "agent";
+  const baseTs = flight.startedAt ?? flight.acknowledgedAt ?? flight.lastActivityAt ?? Date.now();
+
+  if (flight.startedAt) {
+    const startLabel =
+      lifecycle.phase === "queued"
+        ? `Queued for ${target}`
+        : lifecycle.phase === "waking"
+          ? `Waking ${target}`
+          : `Dispatched to ${target}`;
+    out.push({
+      ts: flight.startedAt,
+      kind: "lifecycle",
+      source: "scout",
+      summary: startLabel,
+    });
+  }
+
+  if (flight.sessionId && (flight.acknowledgedAt || lifecycle.phase !== "queued")) {
+    const harnessPart = lifecycle.harness ? ` · ${lifecycle.harness}` : "";
+    out.push({
+      ts: flight.acknowledgedAt ?? baseTs,
+      kind: "session",
+      source: lifecycle.harness ?? "scout",
+      summary: `Session attached (${shortSessionTag(flight.sessionId)}${harnessPart})`,
+    });
+  }
+
+  if (!lifecycle.terminal) {
+    const waitLabel = flight.waitingOnLabel?.trim();
+    if (waitLabel) {
+      out.push({
+        ts: flight.lastActivityAt ?? baseTs,
+        kind: "waiting",
+        source: "scout",
+        summary: waitLabel,
+      });
+    } else if (flight.summary?.trim() && !/^[\w .-]+ replied\.?$/i.test(flight.summary.trim())) {
+      out.push({
+        ts: flight.lastActivityAt ?? baseTs,
+        kind: lifecycle.phase,
+        source: "scout",
+        summary: flight.summary.trim().slice(0, 240),
+      });
+    } else if (flight.dispatchReason?.trim()) {
+      out.push({
+        ts: flight.lastActivityAt ?? baseTs,
+        kind: "dispatch",
+        source: "scout",
+        summary: flight.dispatchReason.trim().replaceAll("_", " "),
+      });
+    }
+  } else {
+    const endLabel =
+      lifecycle.phase === "failed"
+        ? (flight.error ?? flight.summary ?? "Flight failed").trim().slice(0, 240)
+        : lifecycle.phase === "cancelled"
+          ? (flight.error ?? flight.summary ?? "Flight cancelled").trim().slice(0, 240)
+          : (flight.summary ?? "Completed").trim().slice(0, 240);
+    out.push({
+      ts: flight.completedAt ?? flight.lastActivityAt ?? baseTs,
+      kind: lifecycle.phase,
+      source: lifecycle.harness ?? "scout",
+      summary: endLabel,
+    });
+  }
+
+  return out;
+}
+
+/** Merge broker lifecycle milestones with native harness tail events without noise or duplicates. */
+export function mergeFlightTailEvents(
+  lifecycleEvents: readonly ScoutMcpAppTailEvent[],
+  nativeEvents: readonly ScoutMcpAppTailEvent[],
+  limit = 24,
+): ScoutMcpAppTailEvent[] {
+  const combined: ScoutMcpAppTailEvent[] = [];
+  const seen = new Set<string>();
+  const push = (ev: ScoutMcpAppTailEvent) => {
+    const key = `${ev.kind ?? ""}|${(ev.summary ?? ev.title ?? "").trim()}`;
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    combined.push(ev);
+  };
+
+  if (nativeEvents.length === 0) {
+    for (const ev of lifecycleEvents) push(ev);
+  } else {
+    // Keep opening lifecycle event(s) before native harness stream, and terminal event after.
+    for (const ev of lifecycleEvents) {
+      if (ev.kind === "lifecycle" || ev.kind === "session") push(ev);
+    }
+    for (const ev of nativeEvents) push(ev);
+    for (const ev of lifecycleEvents) {
+      if (ev.kind === "waiting" || ev.kind === "completed" || ev.kind === "failed" || ev.kind === "cancelled") {
+        push(ev);
+      }
+    }
+  }
+
+  combined.sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0));
+  return combined.slice(-Math.max(1, limit));
+}
+
+function buildSoloTopologyFromFlight(
+  flight: ScoutMcpAppFlightSummary | null,
+  lifecycle: ReturnType<typeof deriveFlightLifecycle>,
+): WorkTopology {
+  const members: WorkTopologyMember[] = flight
+    ? [
+        {
+          flightId: flight.id,
+          workId: flight.workId ?? null,
+          label: flight.title?.trim() || flight.targetAgentId?.trim() || flight.id,
+          agentId: flight.targetAgentId ?? null,
+          harness: lifecycle.harness,
+          state: flight.state,
+          phase: normalizeWorkTopologyPhase(lifecycle.phase),
+          terminal: lifecycle.terminal,
+          summary: flight.summary ?? null,
+          error: flight.error ?? null,
+          startedAt: flight.startedAt ?? null,
+          completedAt: flight.completedAt ?? null,
+          durationMs: lifecycle.durationMs,
+        },
+      ]
+    : [];
+  return deriveWorkTopology({
+    rootWorkId: flight?.workId ?? null,
+    members,
+  });
+}
+
 /** Detect paired `<stem>-before.<ext>` and `<stem>-after.<ext>` image paths for slider comparison. */
 export function detectBeforeAfterPairs(paths: readonly string[]): ScoutBeforeAfterPair[] {
   const beforeByStem = new Map<string, string>();
@@ -359,8 +566,72 @@ export function detectBeforeAfterPairs(paths: readonly string[]): ScoutBeforeAft
   return pairs;
 }
 
+function resolveCanonicalRoots(roots?: readonly string[]): string[] {
+  if (!roots?.length) return [];
+  let canonicalHome: string | null = null;
+  try {
+    canonicalHome = realpathSync(homedir());
+  } catch {
+    canonicalHome = null;
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const root of roots) {
+    const trimmed = root?.trim();
+    if (!trimmed) continue;
+    try {
+      const canonical = realpathSync(trimmed);
+      if (canonical === "/" || (canonicalHome && canonical === canonicalHome)) continue;
+      if (!seen.has(canonical)) {
+        seen.add(canonical);
+        out.push(canonical);
+      }
+    } catch {
+      // Ignore roots that do not exist yet on disk.
+    }
+  }
+  return out;
+}
+
+function isWithinAllowedRoots(realPath: string, canonicalRoots: readonly string[]): boolean {
+  for (const root of canonicalRoots) {
+    if (realPath === root) return true;
+    const rel = relative(root, realPath);
+    if (rel && !rel.startsWith("..") && !rel.startsWith(sep) && rel !== "..") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function readBoundedPrefix(path: string, maxBytes: number): { buf: Buffer; size: number; isFile: boolean } {
+  const flags = constants.O_RDONLY | (typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0);
+  const fd = openSync(path, flags);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      return { buf: Buffer.alloc(0), size: 0, isFile: false };
+    }
+    const toRead = Math.min(st.size, Math.max(0, maxBytes));
+    const buf = Buffer.allocUnsafe(toRead);
+    let offset = 0;
+    while (offset < toRead) {
+      const n = readSync(fd, buf, offset, toRead - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    return { buf: offset === toRead ? buf : buf.subarray(0, offset), size: st.size, isFile: true };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** Read a safe in-panel preview of a local workspace/show file for MCP Apps. */
-export function readSafeArtifactPreview(filePath: string, maxBytes = 24_000): ScoutArtifactPreviewResult {
+export function readSafeArtifactPreview(
+  filePath: string,
+  maxBytes = 24_000,
+  options: { allowedRoots?: readonly string[] } = {},
+): ScoutArtifactPreviewResult {
   const trimmed = filePath.trim();
   const name = basename(trimmed) || trimmed;
   const ext = extname(trimmed).toLowerCase();
@@ -377,9 +648,9 @@ export function readSafeArtifactPreview(filePath: string, maxBytes = 24_000): Sc
     };
   }
 
-  let st;
+  let realPath: string;
   try {
-    st = statSync(trimmed);
+    realPath = realpathSync(trimmed);
   } catch {
     return {
       ok: false,
@@ -392,7 +663,9 @@ export function readSafeArtifactPreview(filePath: string, maxBytes = 24_000): Sc
       error: "File not found on this machine.",
     };
   }
-  if (!st.isFile()) {
+
+  // Re-validate the symlink-resolved target path and enforce authorized roots.
+  if (!isSafePreviewPath(realPath)) {
     return {
       ok: false,
       path: trimmed,
@@ -401,32 +674,81 @@ export function readSafeArtifactPreview(filePath: string, maxBytes = 24_000): Sc
       kind: "error",
       mime: "text/plain",
       size: 0,
+      error: "Blocked path (resolved target points outside safe preview boundaries).",
+    };
+  }
+
+  if (options.allowedRoots !== undefined) {
+    const canonicalRoots = resolveCanonicalRoots(options.allowedRoots);
+    if (canonicalRoots.length === 0 || !isWithinAllowedRoots(realPath, canonicalRoots)) {
+      return {
+        ok: false,
+        path: trimmed,
+        name,
+        ext,
+        kind: "error",
+        mime: "text/plain",
+        size: 0,
+        error: "Blocked path (file is outside authorized workspace and Scout artifact roots).",
+      };
+    }
+  }
+
+  const realExt = extname(realPath).toLowerCase() || ext;
+  const imageCap = 512 * 1024;
+  const isArcDiagram = name.toLowerCase().endsWith(".arc.json");
+  const textCap = Math.max(512, Math.min(maxBytes, isArcDiagram ? 160_000 : 48_000));
+  const readCap = IMAGE_MIMES[realExt] ? imageCap : textCap;
+
+  let readResult: { buf: Buffer; size: number; isFile: boolean };
+  try {
+    readResult = readBoundedPrefix(realPath, readCap);
+  } catch {
+    return {
+      ok: false,
+      path: trimmed,
+      name,
+      ext: realExt,
+      kind: "error",
+      mime: "text/plain",
+      size: 0,
+      error: "File not found on this machine.",
+    };
+  }
+
+  if (!readResult.isFile) {
+    return {
+      ok: false,
+      path: trimmed,
+      name,
+      ext: realExt,
+      kind: "error",
+      mime: "text/plain",
+      size: 0,
       error: "Path is not a regular file.",
     };
   }
 
-  const size = st.size;
-  if (IMAGE_MIMES[ext]) {
-    const mime = IMAGE_MIMES[ext];
-    const imageCap = 512 * 1024;
+  const { buf, size } = readResult;
+  if (IMAGE_MIMES[realExt]) {
+    const mime = IMAGE_MIMES[realExt];
     if (size > imageCap) {
       return {
         ok: true,
         path: trimmed,
         name,
-        ext,
+        ext: realExt,
         kind: "binary",
         mime,
         size,
         truncated: true,
       };
     }
-    const buf = readFileSync(trimmed);
     return {
       ok: true,
       path: trimmed,
       name,
-      ext,
+      ext: realExt,
       kind: "image",
       mime,
       size,
@@ -434,33 +756,29 @@ export function readSafeArtifactPreview(filePath: string, maxBytes = 24_000): Sc
     };
   }
 
-  if (TEXT_MIMES[ext] || (size > 0 && size <= 8192 && !BINARY_MIMES[ext])) {
-    const isArcDiagram = name.toLowerCase().endsWith(".arc.json");
-    const cap = Math.max(512, Math.min(maxBytes, isArcDiagram ? 160_000 : 48_000));
-    const buf = readFileSync(trimmed);
-    const slice = buf.length > cap ? buf.subarray(0, cap) : buf;
+  if (TEXT_MIMES[realExt] || (size > 0 && size <= 8192 && !BINARY_MIMES[realExt])) {
     // Detect binary NUL bytes before returning as text
-    if (slice.includes(0)) {
+    if (buf.includes(0)) {
       return {
         ok: true,
         path: trimmed,
         name,
-        ext,
+        ext: realExt,
         kind: "binary",
-        mime: BINARY_MIMES[ext] ?? "application/octet-stream",
+        mime: BINARY_MIMES[realExt] ?? "application/octet-stream",
         size,
       };
     }
-    const content = slice.toString("utf8");
+    const content = buf.toString("utf8");
     return {
       ok: true,
       path: trimmed,
       name,
-      ext,
+      ext: realExt,
       kind: "text",
-      mime: TEXT_MIMES[ext] ?? "text/plain",
+      mime: TEXT_MIMES[realExt] ?? "text/plain",
       size,
-      truncated: buf.length > cap,
+      truncated: size > buf.length,
       lineCount: content.split("\n").length,
       content,
     };
@@ -470,9 +788,9 @@ export function readSafeArtifactPreview(filePath: string, maxBytes = 24_000): Sc
     ok: true,
     path: trimmed,
     name,
-    ext,
+    ext: realExt,
     kind: "binary",
-    mime: BINARY_MIMES[ext] ?? "application/octet-stream",
+    mime: BINARY_MIMES[realExt] ?? "application/octet-stream",
     size,
   };
 }
@@ -651,14 +969,18 @@ export function registerScoutMcpApps(
     async ({ flightId, limit }) => {
       const trimmed = flightId.trim();
       const flight = await deps.getFlight(trimmed);
-      const events = await deps.readFlightTail({
+      const nativeEvents = await deps.readFlightTail({
         flightId: trimmed,
         sessionId: flight?.sessionId ?? null,
         limit: limit ?? 20,
       });
       const combinedText = [flight?.summary, flight?.output].filter(Boolean).join("\n");
       const files = extractSafeFilePaths(combinedText);
-      const lifecycle = deriveFlightLifecycle(flight, events);
+      const beforeAfterPairs = detectBeforeAfterPairs(files);
+      const lifecycle = deriveFlightLifecycle(flight, nativeEvents);
+      const lifecycleEvents = synthesizeFlightLifecycleEvents(flight, lifecycle);
+      const events = mergeFlightTailEvents(lifecycleEvents, nativeEvents, Math.max(limit ?? 20, 20));
+      const topology = flight?.topology ?? buildSoloTopologyFromFlight(flight, lifecycle);
       const structuredContent = {
         flightId: flight?.id ?? trimmed,
         invocationId: flight?.invocationId ?? null,
@@ -676,6 +998,7 @@ export function registerScoutMcpApps(
         summary: flight?.summary ?? null,
         output: flight?.output ?? null,
         error: flight?.error ?? null,
+        waitingOn: flight?.waitingOnLabel ?? null,
         startedAt: flight?.startedAt ?? null,
         completedAt: flight?.completedAt ?? null,
         lastActivityAt: flight?.lastActivityAt ?? null,
@@ -685,6 +1008,8 @@ export function registerScoutMcpApps(
         hostIsLocal: flight?.hostIsLocal ?? null,
         hostName: flight?.hostName ?? lifecycle.host,
         files,
+        beforeAfterPairs,
+        topology,
         events,
       };
       return {
@@ -695,6 +1020,107 @@ export function registerScoutMcpApps(
           },
         ],
         structuredContent,
+      };
+    },
+  );
+
+  // 2b. App-only Work snapshot (topology, swarm members, artifacts, selectable tail)
+  server.registerTool(
+    "scout_work_snapshot",
+    {
+      title: "Scout Work Snapshot (App)",
+      description:
+        "App-only Work-centric snapshot with broker-computed swarm topology, member runs, artifacts/evidence, and live tail for Scout MCP Apps.",
+      inputSchema: z.object({
+        workId: z.string().trim().min(1).max(200).optional(),
+        flightId: z.string().trim().min(1).max(200).optional(),
+        selectedFlightId: z.string().trim().min(1).max(200).optional(),
+        limit: z.number().int().min(1).max(60).optional(),
+      }),
+      annotations: {
+        readOnlyHint: true,
+        idempotentHint: true,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+      _meta: SCOUT_APP_ONLY_TOOL_META,
+    },
+    async ({ workId, flightId, selectedFlightId, limit }) => {
+      if (deps.readWorkSnapshot) {
+        const snapshot = await deps.readWorkSnapshot({
+          workId: workId ?? null,
+          flightId: flightId ?? null,
+          selectedFlightId: selectedFlightId ?? null,
+          limit: limit ?? 24,
+        });
+        if (snapshot) {
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: `Work ${snapshot.workId ?? snapshot.flightId ?? "unknown"} (${snapshot.topology.kind}, ${snapshot.topology.memberCount} member${snapshot.topology.memberCount === 1 ? "" : "s"}, ${snapshot.artifacts.length} artifacts)`,
+              },
+            ],
+            structuredContent: snapshot as unknown as Record<string, unknown>,
+          };
+        }
+      }
+
+      const targetFlightId = selectedFlightId ?? flightId ?? null;
+      const flight = targetFlightId ? await deps.getFlight(targetFlightId) : null;
+      const nativeEvents = targetFlightId
+        ? await deps.readFlightTail({
+            flightId: targetFlightId,
+            sessionId: flight?.sessionId ?? null,
+            limit: limit ?? 24,
+          })
+        : [];
+      const lifecycle = deriveFlightLifecycle(flight, nativeEvents);
+      const events = mergeFlightTailEvents(
+        synthesizeFlightLifecycleEvents(flight, lifecycle),
+        nativeEvents,
+        limit ?? 24,
+      );
+      const combinedText = [flight?.summary, flight?.output].filter(Boolean).join("\n");
+      const files = extractSafeFilePaths(combinedText);
+      const beforeAfterPairs = detectBeforeAfterPairs(files);
+      const topology = flight?.topology ?? buildSoloTopologyFromFlight(flight, lifecycle);
+      const artifacts: ScoutMcpAppWorkArtifact[] = files.map((filePath, idx) => ({
+        id: `file-${idx}-${basename(filePath)}`,
+        kind: IMAGE_MIMES[extname(filePath).toLowerCase()] ? "image" : "file",
+        label: basename(filePath),
+        path: filePath,
+        workId: flight?.workId ?? workId ?? null,
+      }));
+      const fallbackSnapshot: ScoutMcpAppWorkSnapshot = {
+        workId: flight?.workId ?? workId ?? null,
+        flightId: flight?.id ?? flightId ?? null,
+        title: flight?.title ?? null,
+        state: flight?.state ?? "unknown",
+        phase: lifecycle.phase,
+        terminal: lifecycle.terminal,
+        prompt: truncatePrompt(flight?.prompt),
+        summary: flight?.summary ?? null,
+        output: flight?.output ?? null,
+        error: flight?.error ?? null,
+        waitingOn: flight?.waitingOnLabel ?? null,
+        followUrl: flight?.followUrl ?? null,
+        topology,
+        artifacts,
+        files,
+        beforeAfterPairs,
+        events,
+        selectedFlightId: flight?.id ?? targetFlightId,
+        updatedAt: Date.now(),
+      };
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: `Work ${fallbackSnapshot.workId ?? fallbackSnapshot.flightId ?? "unknown"} (${topology.kind}, ${topology.memberCount} member${topology.memberCount === 1 ? "" : "s"})`,
+          },
+        ],
+        structuredContent: fallbackSnapshot as unknown as Record<string, unknown>,
       };
     },
   );
@@ -732,6 +1158,16 @@ export function registerScoutMcpApps(
     },
   );
 
+  const readAuthorizedPreview = (filePath: string, maxBytes?: number): ScoutArtifactPreviewResult => {
+    const resolvedRoots =
+      typeof deps.allowedPreviewRoots === "function"
+        ? deps.allowedPreviewRoots()
+        : deps.allowedPreviewRoots;
+    return readSafeArtifactPreview(filePath, maxBytes, {
+      ...(resolvedRoots ? { allowedRoots: resolvedRoots } : {}),
+    });
+  };
+
   // 4. App-only safe artifact preview tool (images, code, markdown, metadata across all views)
   server.registerTool(
     "scout_artifact_preview",
@@ -751,7 +1187,7 @@ export function registerScoutMcpApps(
       _meta: SCOUT_APP_ONLY_TOOL_META,
     },
     async ({ path, maxBytes }) => {
-      const preview = readSafeArtifactPreview(path, maxBytes);
+      const preview = readAuthorizedPreview(path, maxBytes);
       return {
         content: [
           {
@@ -887,7 +1323,7 @@ export function registerScoutMcpApps(
       _meta: SCOUT_APP_ONLY_TOOL_META,
     },
     async ({ path, includeWindows }) => {
-      const preview = path ? readSafeArtifactPreview(path) : null;
+      const preview = path ? readAuthorizedPreview(path) : null;
       if (!deps.readViewport) {
         const sc = { ok: true, preview: preview?.ok ? preview : undefined, windows: [], displays: [] };
         return { content: [{ type: "text" as const, text: "Viewport snapshot ready." }], structuredContent: sc };

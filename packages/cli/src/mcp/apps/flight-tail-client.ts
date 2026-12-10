@@ -25,10 +25,58 @@ type PreviewPayload = {
   error?: string;
 };
 
+type WorkTopologyMember = {
+  flightId?: string | null;
+  workId?: string | null;
+  label: string;
+  agentId?: string | null;
+  harness?: string | null;
+  role?: string | null;
+  state: string;
+  phase: string;
+  terminal: boolean;
+  round?: number | null;
+  summary?: string | null;
+  error?: string | null;
+  startedAt?: number | null;
+  completedAt?: number | null;
+  durationMs?: number | null;
+};
+
+type WorkTopology = {
+  kind: "solo" | "relay" | "swarm";
+  isSwarm: boolean;
+  rootWorkId?: string | null;
+  sweepRunId?: string | null;
+  boardChannel?: string | null;
+  roomId?: string | null;
+  memberCount: number;
+  activeCount: number;
+  completedCount: number;
+  failedCount: number;
+  waitingCount: number;
+  members: WorkTopologyMember[];
+};
+
+type WorkArtifact = {
+  id: string;
+  kind: string;
+  label: string;
+  path?: string | null;
+  ref?: string | null;
+  round?: number | null;
+  sha256?: string | null;
+  workId?: string | null;
+  createdAt?: number | null;
+};
+
+type WorkTabId = "overview" | "swarm" | "tail" | "artifacts";
+
 type FlightTailPayload = {
   flightId?: string;
   invocationId?: string | null;
   workId?: string | null;
+  title?: string | null;
   targetAgentId?: string | null;
   sessionId?: string | null;
   host?: string | null;
@@ -40,6 +88,7 @@ type FlightTailPayload = {
   summary?: string | null;
   output?: string | null;
   error?: string | null;
+  waitingOn?: string | null;
   startedAt?: number | null;
   completedAt?: number | null;
   followUrl?: string | null;
@@ -48,6 +97,9 @@ type FlightTailPayload = {
   hostIsLocal?: boolean | null;
   hostName?: string | null;
   files?: string[];
+  artifacts?: WorkArtifact[];
+  topology?: WorkTopology | null;
+  selectedFlightId?: string | null;
   events?: TailEvent[];
 };
 
@@ -58,14 +110,17 @@ const ToggleAuxPaneResult = z.object({ isError: z.boolean().optional() }).passth
 // which can transiently report a smaller height mid-refresh and slice the host iframe.
 const app = new App({ name: "Scout Flight Tail", version: "0.3.2" }, {}, { autoResize: false });
 
-const POLL_ACTIVE_MS = 10_000;
-const POLL_IDLE_STEPS_MS = [15_000, 25_000, 45_000] as const;
-const POLL_ERROR_STEPS_MS = [15_000, 30_000, 60_000] as const;
-const POLL_MIN_RESUME_GAP_MS = 8_000;
+const POLL_ACTIVE_MS = 2_500;
+const POLL_IDLE_STEPS_MS = [4_000, 7_000, 12_000] as const;
+const POLL_ERROR_STEPS_MS = [5_000, 10_000, 20_000] as const;
+const POLL_MIN_RESUME_GAP_MS = 2_500;
 const POLL_MAX_DURATION_MS = 60 * 60 * 1_000;
 
 let currentFlightId: string | null = null;
 let currentData: FlightTailPayload = {};
+let activeTab: WorkTabId = "overview";
+let selectedMemberFlightId: string | null = null;
+let pollError: string | null = null;
 let pollTimer: number | null = null;
 let elapsedTimer: number | null = null;
 let polling = false;
@@ -78,8 +133,6 @@ let followUpText = "";
 let activePreview: PreviewPayload | null = null;
 let previewLoadingPath: string | null = null;
 let cancelledExpanded = false;
-let followExpanded = false;
-let followFrameNonce = 0;
 let promptExpanded = false;
 let hydrated = false;
 const COPY_FEEDBACK_MS = 1_100;
@@ -187,27 +240,32 @@ function extractFromToolResult(raw: unknown): FlightTailPayload {
   const phase = normalizePhase(state, sc.phase);
   return {
     flightId,
-    invocationId: sc.invocationId ?? ids.invocationId ?? flight.invocationId ?? null,
-    workId: sc.workId ?? flight.metadata?.workId ?? null,
-    targetAgentId,
-    sessionId: sc.sessionId ?? ids.targetSessionId ?? flight.sessionId ?? null,
-    host,
+    invocationId: sc.invocationId ?? ids.invocationId ?? flight.invocationId ?? currentData.invocationId ?? null,
+    workId: sc.workId ?? ids.workId ?? flight.metadata?.workId ?? currentData.workId ?? null,
+    title: sc.title ?? currentData.title ?? null,
+    targetAgentId: targetAgentId ?? currentData.targetAgentId ?? null,
+    sessionId: sc.sessionId ?? ids.targetSessionId ?? flight.sessionId ?? currentData.sessionId ?? null,
+    host: host ?? currentData.host ?? null,
     harness: sc.harness ?? flight.metadata?.harness ?? currentData.harness ?? null,
     state,
     phase,
     terminal: typeof sc.terminal === "boolean" ? sc.terminal : isTerminal(state, phase),
     canCancel: typeof sc.canCancel === "boolean" ? sc.canCancel : phase === "queued" || phase === "waking",
-    summary: sc.summary ?? flight.summary ?? null,
-    output: sc.output ?? flight.output ?? null,
-    error: sc.error ?? flight.error ?? null,
+    summary: sc.summary ?? flight.summary ?? currentData.summary ?? null,
+    output: sc.output ?? flight.output ?? currentData.output ?? null,
+    error: sc.error ?? flight.error ?? currentData.error ?? null,
+    waitingOn: typeof sc.waitingOn === "string" ? sc.waitingOn : (sc.waitingOn === null ? null : currentData.waitingOn ?? null),
     startedAt: sc.startedAt ?? flight.startedAt ?? currentData.startedAt ?? Date.now(),
-    completedAt: sc.completedAt ?? flight.completedAt ?? null,
+    completedAt: sc.completedAt ?? flight.completedAt ?? currentData.completedAt ?? null,
     followUrl: sc.followUrl ?? links.follow ?? links.work ?? currentData.followUrl ?? null,
     workUrl: links.work ?? sc.workUrl ?? currentData.workUrl ?? null,
     prompt: pickPrompt(sc.prompt, sc.invocation?.task, flight.task, currentData.prompt),
     hostIsLocal: typeof sc.hostIsLocal === "boolean" ? sc.hostIsLocal : currentData.hostIsLocal ?? null,
     hostName: sc.hostName ?? currentData.hostName ?? host ?? null,
     files: Array.isArray(sc.files) ? sc.files : currentData.files ?? [],
+    artifacts: Array.isArray(sc.artifacts) ? sc.artifacts : currentData.artifacts ?? [],
+    topology: sc.topology && typeof sc.topology === "object" ? (sc.topology as WorkTopology) : currentData.topology ?? null,
+    selectedFlightId: typeof sc.selectedFlightId === "string" ? sc.selectedFlightId : currentData.selectedFlightId ?? null,
     events: Array.isArray(sc.events) ? sc.events : currentData.events ?? [],
   };
 }
@@ -402,14 +460,6 @@ function iconRefresh(spinning = false): string {
   return `<svg class="btn-icon${spinning ? " btn-spin" : ""}" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13.25 8a5.25 5.25 0 1 1-1.35-3.52M13.25 2.75v2.75H10.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 }
 
-function iconDetails(): string {
-  return `<svg class="btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="2.75" width="12" height="10.5" rx="1.75" stroke="currentColor" stroke-width="1.35"/><path d="M2 6h12" stroke="currentColor" stroke-width="1.2"/></svg>`;
-}
-
-function iconBrowser(): string {
-  return `<svg class="btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.3"/><path d="M2.75 8h10.5M8 2.5c1.5 1.55 2.25 3.38 2.25 5.5S9.5 11.95 8 13.5C6.5 11.95 5.75 10.12 5.75 8S6.5 4.05 8 2.5Z" stroke="currentColor" stroke-width="1.15"/></svg>`;
-}
-
 function iconExternal(): string {
   return `<svg class="btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M9.5 3h3.5v3.5M13 3l-5.75 5.75M6.75 4H4.5A1.5 1.5 0 0 0 3 5.5v6A1.5 1.5 0 0 0 4.5 13h6a1.5 1.5 0 0 0 1.5-1.5V9.25" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 }
@@ -444,71 +494,203 @@ function isSafeHttpUrl(raw?: string | null): boolean {
   }
 }
 
-function formatFollowUrlLabel(raw: string): string {
-  try {
-    const parsed = new URL(raw);
-    const shortPath = parsed.pathname.length > 34 ? `${parsed.pathname.slice(0, 34)}…` : parsed.pathname;
-    return `${parsed.host}${shortPath}`;
-  } catch {
-    return raw;
+function openFollowUrl(url: string) {
+  const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
+  if (caps?.openLinks) {
+    void app.openLink({ url }).catch(() => {});
+    return;
+  }
+  if (caps?.message) {
+    actionNotice = "Opening task details in browser…";
+    render({ force: true });
+    void app
+      .sendMessage({
+        role: "user",
+        content: [{ type: "text", text: `Open ${url} in the browser.` }],
+      })
+      .catch(() => {});
   }
 }
 
-function withNonce(raw: string, nonce: number): string {
-  if (nonce <= 0) return raw;
-  try {
-    const parsed = new URL(raw);
-    parsed.searchParams.set("_reload", String(nonce));
-    return parsed.toString();
-  } catch {
-    return raw;
-  }
+function getEffectiveArtifacts(): WorkArtifact[] {
+  const explicit = currentData.artifacts ?? [];
+  if (explicit.length > 0) return explicit;
+  return (currentData.files ?? []).map((filePath, idx) => ({
+    id: `file-${idx}-${basename(filePath)}`,
+    kind: /\.(png|jpe?g|webp|gif|svg)$/i.test(filePath) ? "image" : "file",
+    label: basename(filePath),
+    path: filePath,
+  }));
 }
 
-function renderFollowDrawer(url: string, options: { canMessage: boolean; canOpenLinks: boolean }): string {
-  const frameSrc = withNonce(url, followFrameNonce);
+function getAvailableTabs(): Array<{ id: WorkTabId; label: string; badge?: string; activeBadge?: boolean }> {
+  const topology = currentData.topology;
+  const artifacts = getEffectiveArtifacts();
+  const events = currentData.events ?? [];
+  const tabs: Array<{ id: WorkTabId; label: string; badge?: string; activeBadge?: boolean }> = [
+    { id: "overview", label: "Overview" },
+  ];
+  if (topology?.isSwarm) {
+    const badge =
+      topology.activeCount > 0
+        ? `${topology.activeCount}/${topology.memberCount}`
+        : String(topology.memberCount);
+    tabs.push({
+      id: "swarm",
+      label: "Swarm",
+      badge,
+      activeBadge: topology.activeCount > 0,
+    });
+  }
+  tabs.push({
+    id: "tail",
+    label: "Tail",
+    ...(events.length > 0 ? { badge: String(events.length) } : {}),
+  });
+  if (artifacts.length > 0) {
+    tabs.push({
+      id: "artifacts",
+      label: "Artifacts",
+      badge: String(artifacts.length),
+    });
+  }
+  return tabs;
+}
+
+function renderWorkTabs(): string {
+  const tabs = getAvailableTabs();
+  if (!tabs.some((t) => t.id === activeTab)) {
+    activeTab = "overview";
+  }
+  return `<div class="work-tabs" role="tablist" aria-label="Work views">
+    ${tabs
+      .map(
+        (tab) => `<button
+          type="button"
+          role="tab"
+          class="work-tab${activeTab === tab.id ? " work-tab-active" : ""}"
+          aria-selected="${activeTab === tab.id ? "true" : "false"}"
+          data-work-tab="${tab.id}"
+        ><span>${escapeHtml(tab.label)}</span>${
+          tab.badge
+            ? `<span class="work-tab-badge${tab.activeBadge ? " work-tab-badge-active" : ""}">${escapeHtml(tab.badge)}</span>`
+            : ""
+        }</button>`,
+      )
+      .join("")}
+  </div>`;
+}
+
+function renderSwarmPane(): string {
+  const topology = currentData.topology;
+  if (!topology || topology.members.length === 0) {
+    return `<div class="inspector-copy">No swarm workers attached yet.</div>`;
+  }
+  const summaryParts = [
+    `${topology.memberCount} worker${topology.memberCount === 1 ? "" : "s"}`,
+    topology.activeCount > 0 ? `${topology.activeCount} active` : null,
+    topology.waitingCount > 0 ? `${topology.waitingCount} waiting` : null,
+    topology.completedCount > 0 ? `${topology.completedCount} done` : null,
+    topology.failedCount > 0 ? `${topology.failedCount} failed` : null,
+  ].filter(Boolean);
+  const selectedId = selectedMemberFlightId ?? currentData.selectedFlightId ?? currentFlightId;
   return `
-    <div class="follow-drawer" id="follow-drawer">
-      <div class="follow-bar">
-        <span class="follow-url" title="${escapeHtml(url)}">
-          ${iconDetails()}
-          <span>${escapeHtml(formatFollowUrlLabel(url))}</span>
-        </span>
-        <div class="follow-bar-actions">
-          ${
-            options.canMessage
-              ? `<button class="btn btn-ghost" id="btn-follow-in-app-browser" type="button" title="Open in Antigravity's built-in browser pane">${iconBrowser()}<span class="label-wide">In-app browser</span></button>`
-              : ""
-          }
-          ${
-            options.canOpenLinks
-              ? `<button class="btn btn-ghost" id="btn-follow-external" type="button" title="Open in system browser">${iconExternal()}<span class="label-wide">External</span></button>`
-              : ""
-          }
-          <button class="btn btn-ghost btn-icon-only" id="btn-follow-reload" type="button" title="Reload Scout view" aria-label="Reload Scout view">${iconRefresh()}</button>
-          <button class="btn btn-ghost btn-icon-only" id="btn-follow-close" type="button" title="Close details" aria-label="Close details">${iconClose()}</button>
-        </div>
-      </div>
-      <iframe
-        class="follow-frame"
-        id="follow-frame"
-        src="${escapeHtml(frameSrc)}"
-        title="Scout task details"
-        sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
-      ></iframe>
+    <div class="swarm-summary">
+      <span>${escapeHtml(summaryParts.join(" · "))}</span>
+      ${topology.boardChannel ? `<span class="mono">#${escapeHtml(topology.boardChannel)}</span>` : ""}
+    </div>
+    <div class="swarm-list">
+      ${topology.members
+        .map((m, idx) => {
+          const memberPhase = normalizePhase(m.state, m.phase);
+          const memberTone = stateTone(memberPhase);
+          const isSelected = Boolean(m.flightId && m.flightId === selectedId);
+          const subText = (m.error || m.summary || m.agentId || m.workId || "").slice(0, 120);
+          const durText = m.startedAt ? formatDuration(m.startedAt, m.completedAt) : (m.round ? `r${m.round}` : "");
+          return `<button
+            type="button"
+            class="swarm-row${isSelected ? " swarm-row-selected" : ""}"
+            data-swarm-flight="${escapeHtml(m.flightId ?? "")}"
+            data-swarm-idx="${idx}"
+            ${m.flightId ? "" : "disabled"}
+            title="${escapeHtml(m.flightId ? `Inspect live tail for ${m.label}` : `${m.label} (${phaseLabel(memberPhase)})`)}"
+          >
+            <span class="swarm-row-main">
+              <span class="swarm-row-title">
+                <span class="dot dot-${memberTone}"></span>
+                <span>${escapeHtml(m.label)}</span>
+                ${m.role ? `<span class="meta-tag">${escapeHtml(m.role)}</span>` : ""}
+                ${m.harness ? `<span class="meta-tag">${escapeHtml(m.harness)}</span>` : ""}
+              </span>
+              ${subText ? `<span class="swarm-row-sub">${escapeHtml(subText)}</span>` : ""}
+            </span>
+            <span class="swarm-row-meta">
+              <span>${escapeHtml(phaseLabel(memberPhase))}</span>
+              ${durText ? `<span>${escapeHtml(durText)}</span>` : ""}
+            </span>
+          </button>`;
+        })
+        .join("")}
     </div>
   `;
 }
 
-function openFollowInAppBrowser(url: string) {
-  actionNotice = "Opening task details in Antigravity's in-app browser…";
-  render({ force: true });
-  void app
-    .sendMessage({
-      role: "user",
-      content: [{ type: "text", text: `Open ${url} in the in-app browser.` }],
-    })
-    .catch(() => {});
+function renderArtifactsPane(): string {
+  const artifacts = getEffectiveArtifacts();
+  if (artifacts.length === 0) {
+    return `<div class="inspector-copy">No files or evidence captured yet.</div>`;
+  }
+  return `<div class="artifact-list">
+    ${artifacts
+      .map((art, idx) => {
+        const previewable = Boolean(art.path);
+        const isSelected = Boolean(art.path && activePreview?.path === art.path);
+        const subtitle = art.path || art.ref || "";
+        return `<button
+          type="button"
+          class="artifact-row${isSelected ? " artifact-row-selected" : ""}"
+          data-artifact-idx="${idx}"
+          ${previewable ? "" : "disabled"}
+          title="${escapeHtml(subtitle)}"
+        >
+          <span class="artifact-row-main">
+            <span class="artifact-row-title">
+              ${iconFile()}
+              <span>${escapeHtml(art.label)}</span>
+              <span class="meta-tag">${escapeHtml(art.kind)}</span>
+              ${art.round ? `<span class="meta-tag">r${art.round}</span>` : ""}
+            </span>
+            ${subtitle ? `<span class="artifact-row-sub mono">${escapeHtml(subtitle)}</span>` : ""}
+          </span>
+          <span class="artifact-row-meta">
+            ${art.sha256 ? `<span>${escapeHtml(art.sha256.slice(0, 8))}</span>` : ""}
+            ${previewable ? `<span>${isSelected ? "Close" : "Preview"}</span>` : ""}
+          </span>
+        </button>`;
+      })
+      .join("")}
+  </div>`;
+}
+
+function renderTailFilterBar(): string {
+  const topology = currentData.topology;
+  if (!topology?.isSwarm) return "";
+  const withFlights = topology.members.filter((m) => Boolean(m.flightId));
+  if (withFlights.length < 2) return "";
+  const activeId = selectedMemberFlightId ?? currentData.selectedFlightId ?? currentFlightId;
+  return `<div class="tail-filter-bar">
+    ${withFlights
+      .map((m) => {
+        const id = m.flightId!;
+        const active = id === activeId;
+        const memberTone = stateTone(normalizePhase(m.state, m.phase));
+        return `<button type="button" class="pill${active ? " pill-active" : ""}" data-tail-member="${escapeHtml(id)}">
+          <span class="dot dot-${memberTone}"></span>
+          <span>${escapeHtml(m.label.slice(0, 26))}</span>
+        </button>`;
+      })
+      .join("")}
+  </div>`;
 }
 
 function splitAgentLabel(raw: string): { name: string; host: string } {
@@ -667,6 +849,7 @@ function stateSignature(): string {
     currentData.summary ?? "",
     currentData.output ?? "",
     currentData.error ?? "",
+    currentData.waitingOn ?? "",
     currentData.followUrl ?? "",
     currentData.workUrl ?? "",
     currentData.sessionId ?? "",
@@ -676,6 +859,22 @@ function stateSignature(): string {
     currentData.hostName ?? "",
     currentData.prompt ?? "",
     promptExpanded,
+    activeTab,
+    selectedMemberFlightId ?? currentData.selectedFlightId ?? "",
+    pollError ?? "",
+    currentData.topology
+      ? [
+          currentData.topology.kind,
+          currentData.topology.isSwarm,
+          currentData.topology.memberCount,
+          currentData.topology.activeCount,
+          currentData.topology.completedCount,
+          currentData.topology.failedCount,
+          currentData.topology.waitingCount,
+          currentData.topology.members.map((m) => `${m.flightId ?? m.workId ?? m.label}:${m.phase}:${m.summary ?? ""}`),
+        ]
+      : null,
+    (currentData.artifacts ?? []).map((a) => `${a.id}:${a.kind}:${a.path ?? a.ref ?? ""}`),
     events.map(tailRowKey),
     files,
     cancelling,
@@ -683,8 +882,6 @@ function stateSignature(): string {
     previewLoadingPath ?? "",
     activePreview ? `${activePreview.path}:${activePreview.ok}:${activePreview.kind}:${activePreview.size}` : "",
     cancelledExpanded,
-    followExpanded,
-    followFrameNonce,
   ]);
 }
 
@@ -788,9 +985,18 @@ function createTailRowEl(ev: TailEvent, key: string): HTMLDivElement {
 
 function patchTailSlot(slot: HTMLElement, events: TailEvent[], terminal: boolean) {
   if (events.length === 0) {
+    const phase = normalizePhase(currentData.state, currentData.phase);
+    const liveHint =
+      currentData.waitingOn
+      || (currentData.summary && !/^[\w .-]+ replied\.?$/i.test(currentData.summary.trim()) ? currentData.summary : null)
+      || (phase === "queued"
+        ? "Queued — waiting for agent to accept task…"
+        : phase === "waking"
+          ? "Waking agent session…"
+          : "Waiting for activity…");
     const copyText = terminal
       ? (currentData.summary ?? currentData.output ?? "Flight finished.").slice(0, 600)
-      : "Waiting for activity…";
+      : liveHint.slice(0, 300);
     const existingCopy =
       slot.childElementCount === 1 && slot.firstElementChild?.classList.contains("inspector-copy")
         ? (slot.firstElementChild as HTMLElement)
@@ -947,12 +1153,6 @@ function updateHeadInPlace(
   const followBtn = headEl.querySelector<HTMLButtonElement>("#btn-follow");
   if (followBtn) {
     followBtn.hidden = !opts.canFollow;
-    followBtn.classList.toggle("btn-follow-active", followExpanded);
-    followBtn.setAttribute("aria-expanded", followExpanded ? "true" : "false");
-    const followLabel = followBtn.querySelector<HTMLElement>("[data-follow-label]");
-    const nextFollowText = followExpanded ? "Hide details" : "Follow task";
-    if (followLabel && followLabel.textContent !== nextFollowText) followLabel.textContent = nextFollowText;
-    if (followBtn.title !== nextFollowText) followBtn.title = nextFollowText;
   }
 
   updateRefreshButtonInPlace();
@@ -972,15 +1172,12 @@ function wirePersistentHeadButtons(cardEl: HTMLElement) {
   cardEl.querySelector("#btn-refresh")?.addEventListener("click", () => void pollOnce({ manual: true }));
   cardEl.querySelector("#btn-collapse-cancelled")?.addEventListener("click", () => {
     cancelledExpanded = false;
-    followExpanded = false;
     render({ force: true, allowShrink: true });
   });
   cardEl.querySelector("#btn-cancel")?.addEventListener("click", () => void cancelCurrentFlight());
   cardEl.querySelector("#btn-follow")?.addEventListener("click", () => {
     const url = isSafeHttpUrl(currentData.followUrl) ? currentData.followUrl! : null;
-    if (!url) return;
-    followExpanded = !followExpanded;
-    render({ force: true, allowShrink: true });
+    if (url) openFollowUrl(url);
   });
 }
 
@@ -1026,15 +1223,13 @@ function render(options: { force?: boolean; allowShrink?: boolean } = {}) {
           <span class="muted-dim" id="flight-elapsed">${escapeHtml(elapsed)}</span>
         </div>
         <div class="head-right">
-          ${canFollow ? `<button class="btn btn-follow" id="btn-follow" type="button" title="Follow task">${iconDetails()}<span class="label-wide">Follow task</span></button>` : ""}
+          ${canFollow ? `<button class="btn btn-follow" id="btn-follow" type="button" title="Open in Scout">${iconExternal()}<span class="label-wide">Open in Scout</span></button>` : ""}
           <button class="btn btn-ghost" id="btn-expand-cancelled" type="button">Details</button>
         </div>
       </div>
     `;
     document.getElementById("btn-follow")?.addEventListener("click", () => {
-      cancelledExpanded = true;
-      followExpanded = true;
-      render({ force: true, allowShrink: true });
+      if (followUrl) openFollowUrl(followUrl);
     });
     document.getElementById("btn-expand-cancelled")?.addEventListener("click", () => {
       cancelledExpanded = true;
@@ -1071,19 +1266,23 @@ function render(options: { force?: boolean; allowShrink?: boolean } = {}) {
             <button class="btn btn-ghost btn-cancel" id="btn-cancel" type="button"${currentData.canCancel && !terminal ? "" : " hidden"}>${cancelling ? "Cancelling…" : "Cancel"}</button>
             <button class="btn btn-ghost btn-icon-only btn-refresh${manualRefreshing ? " btn-refresh-busy" : ""}" id="btn-refresh" type="button" title="Refresh" aria-label="Refresh"${manualRefreshing ? ' aria-busy="true"' : ""}>${iconRefresh(refreshSpinning)}</button>
             <button class="btn btn-ghost btn-icon-only btn-show" id="btn-show" type="button" title="${escapeHtml(showUrl() ? `Open ${showUrl()}` : "")}" aria-label="Open in Scout"${showUrl() ? "" : " hidden"}>${iconExternal()}</button>
-            <button class="btn btn-follow${followExpanded ? " btn-follow-active" : ""}" id="btn-follow" type="button" title="${followExpanded ? "Hide details" : "Follow task"}" aria-expanded="${followExpanded ? "true" : "false"}"${canFollow ? "" : " hidden"}>${iconDetails()}<span class="label-wide" data-follow-label>${followExpanded ? "Hide details" : "Follow task"}</span></button>
+            <button class="btn btn-follow" id="btn-follow" type="button" title="Open full Work page in Scout"${canFollow ? "" : " hidden"}>${iconExternal()}<span class="label-wide" data-follow-label>Open in Scout</span></button>
           </div>
         </div>
         <div data-slot="ids" hidden></div>
         <div data-stepper-slot data-phase="${escapeHtml(phase)}">${renderStepper(phase)}</div>
+        <div data-slot="tabs"></div>
         <div class="flight-body">
           <div data-slot="prompt" hidden></div>
+          <div data-slot="waiting" hidden></div>
           <div data-slot="error" hidden></div>
           <div data-slot="notice" hidden></div>
+          <div data-slot="swarm" hidden></div>
+          <div data-slot="tail-filter" hidden></div>
           <div data-slot="tail"></div>
           <div data-slot="summary" hidden></div>
+          <div data-slot="artifacts" hidden></div>
           <div data-slot="meta" hidden></div>
-          <div data-slot="follow" hidden></div>
           <div data-slot="preview" hidden></div>
         </div>
         ${
@@ -1181,6 +1380,35 @@ function render(options: { force?: boolean; allowShrink?: boolean } = {}) {
     }
   }
 
+  const tabsSlot = cardEl.querySelector<HTMLElement>('[data-slot="tabs"]');
+  if (tabsSlot) {
+    const tabsHtml = renderWorkTabs();
+    if (tabsSlot.dataset.slotKey !== tabsHtml) {
+      tabsSlot.dataset.slotKey = tabsHtml;
+      tabsSlot.innerHTML = tabsHtml;
+      for (const btn of Array.from(tabsSlot.querySelectorAll<HTMLButtonElement>("[data-work-tab]"))) {
+        btn.addEventListener("click", () => {
+          const nextTab = btn.dataset.workTab as WorkTabId | undefined;
+          if (!nextTab || nextTab === activeTab) return;
+          activeTab = nextTab;
+          render({ force: true, allowShrink: true });
+        });
+      }
+    }
+  }
+
+  const waitingSlot = cardEl.querySelector<HTMLElement>('[data-slot="waiting"]');
+  if (waitingSlot) {
+    const waitText = !terminal && currentData.waitingOn ? currentData.waitingOn : "";
+    if (waitingSlot.dataset.slotKey !== waitText) {
+      waitingSlot.dataset.slotKey = waitText;
+      waitingSlot.hidden = !waitText;
+      waitingSlot.innerHTML = waitText
+        ? `<div class="waiting-strip"><span class="dot dot-warn"></span><span>${escapeHtml(waitText)}</span></div>`
+        : "";
+    }
+  }
+
   const errorSlot = cardEl.querySelector<HTMLElement>('[data-slot="error"]');
   if (errorSlot) {
     const errorKey = errText ? `${phase === "cancelled" ? "c" : "e"}:${errText}` : "";
@@ -1197,7 +1425,7 @@ function render(options: { force?: boolean; allowShrink?: boolean } = {}) {
 
   const noticeSlot = cardEl.querySelector<HTMLElement>('[data-slot="notice"]');
   if (noticeSlot) {
-    const noticeKey = actionNotice ?? "";
+    const noticeKey = actionNotice ?? pollError ?? "";
     if (noticeSlot.dataset.slotKey !== noticeKey) {
       noticeSlot.dataset.slotKey = noticeKey;
       noticeSlot.hidden = !noticeKey;
@@ -1205,15 +1433,60 @@ function render(options: { force?: boolean; allowShrink?: boolean } = {}) {
     }
   }
 
+  const swarmSlot = cardEl.querySelector<HTMLElement>('[data-slot="swarm"]');
+  if (swarmSlot) {
+    const showSwarm = activeTab === "swarm";
+    const swarmHtml = showSwarm ? renderSwarmPane() : "";
+    if (swarmSlot.dataset.slotKey !== swarmHtml) {
+      swarmSlot.dataset.slotKey = swarmHtml;
+      swarmSlot.hidden = !showSwarm;
+      swarmSlot.innerHTML = swarmHtml;
+      for (const btn of Array.from(swarmSlot.querySelectorAll<HTMLButtonElement>("[data-swarm-flight]"))) {
+        btn.addEventListener("click", () => {
+          const targetFlight = btn.dataset.swarmFlight?.trim();
+          if (!targetFlight) return;
+          selectedMemberFlightId = targetFlight;
+          activeTab = "tail";
+          render({ force: true, allowShrink: true });
+          void pollOnce({ manual: true });
+        });
+      }
+    }
+  }
+
+  const tailFilterSlot = cardEl.querySelector<HTMLElement>('[data-slot="tail-filter"]');
+  if (tailFilterSlot) {
+    const filterHtml = activeTab === "tail" ? renderTailFilterBar() : "";
+    if (tailFilterSlot.dataset.slotKey !== filterHtml) {
+      tailFilterSlot.dataset.slotKey = filterHtml;
+      tailFilterSlot.hidden = !filterHtml;
+      tailFilterSlot.innerHTML = filterHtml;
+      for (const btn of Array.from(tailFilterSlot.querySelectorAll<HTMLButtonElement>("[data-tail-member]"))) {
+        btn.addEventListener("click", () => {
+          const targetFlight = btn.dataset.tailMember?.trim();
+          if (!targetFlight || targetFlight === selectedMemberFlightId) return;
+          selectedMemberFlightId = targetFlight;
+          render({ force: true, allowShrink: true });
+          void pollOnce({ manual: true });
+        });
+      }
+    }
+  }
+
   const tailSlot = cardEl.querySelector<HTMLElement>('[data-slot="tail"]');
   if (tailSlot) {
-    patchTailSlot(tailSlot, events, terminal);
+    const showTail = activeTab === "overview" || activeTab === "tail";
+    tailSlot.hidden = !showTail;
+    if (showTail) {
+      const visibleEvents = activeTab === "overview" ? events.slice(-6) : events;
+      patchTailSlot(tailSlot, visibleEvents, terminal);
+    }
   }
 
   const summarySlot = cardEl.querySelector<HTMLElement>('[data-slot="summary"]');
   if (summarySlot) {
     const summaryText =
-      terminal && (currentData.summary || currentData.output) && events.length > 0
+      activeTab === "overview" && terminal && (currentData.summary || currentData.output) && events.length > 0
         ? (currentData.summary || currentData.output || "").slice(0, 600)
         : "";
     if (summarySlot.dataset.slotKey !== summaryText) {
@@ -1223,9 +1496,28 @@ function render(options: { force?: boolean; allowShrink?: boolean } = {}) {
     }
   }
 
+  const artifactsSlot = cardEl.querySelector<HTMLElement>('[data-slot="artifacts"]');
+  if (artifactsSlot) {
+    const showArtifacts = activeTab === "artifacts";
+    const artifactsHtml = showArtifacts ? renderArtifactsPane() : "";
+    if (artifactsSlot.dataset.slotKey !== artifactsHtml) {
+      artifactsSlot.dataset.slotKey = artifactsHtml;
+      artifactsSlot.hidden = !showArtifacts;
+      artifactsSlot.innerHTML = artifactsHtml;
+      const eff = getEffectiveArtifacts();
+      for (const btn of Array.from(artifactsSlot.querySelectorAll<HTMLButtonElement>("[data-artifact-idx]"))) {
+        btn.addEventListener("click", () => {
+          const idx = Number(btn.dataset.artifactIdx);
+          const item = eff[idx];
+          if (item?.path) void loadFilePreview(item.path);
+        });
+      }
+    }
+  }
+
   const metaSlot = cardEl.querySelector<HTMLElement>('[data-slot="meta"]');
   if (metaSlot) {
-    const showMeta = files.length > 0 || (canContext && terminal);
+    const showMeta = activeTab === "overview" && (files.length > 0 || (canContext && terminal));
     const metaKey = showMeta ? JSON.stringify([files, activePreview?.path ?? "", canContext]) : "";
     if (metaSlot.dataset.slotKey !== metaKey) {
       metaSlot.dataset.slotKey = metaKey;
@@ -1257,31 +1549,6 @@ function render(options: { force?: boolean; allowShrink?: boolean } = {}) {
           if (filePath) void loadFilePreview(filePath);
         });
       }
-    }
-  }
-
-  const followSlot = cardEl.querySelector<HTMLElement>('[data-slot="follow"]');
-  if (followSlot) {
-    const showFollow = Boolean(followExpanded && followUrl);
-    const followKey = showFollow ? JSON.stringify([followUrl, followFrameNonce, canMessage, canOpenLinks]) : "";
-    if (followSlot.dataset.slotKey !== followKey) {
-      followSlot.dataset.slotKey = followKey;
-      followSlot.hidden = !showFollow;
-      followSlot.innerHTML = showFollow && followUrl ? renderFollowDrawer(followUrl, { canMessage, canOpenLinks }) : "";
-      followSlot.querySelector("#btn-follow-in-app-browser")?.addEventListener("click", () => {
-        if (followUrl) openFollowInAppBrowser(followUrl);
-      });
-      followSlot.querySelector("#btn-follow-external")?.addEventListener("click", () => {
-        if (followUrl) void app.openLink({ url: followUrl });
-      });
-      followSlot.querySelector("#btn-follow-reload")?.addEventListener("click", () => {
-        followFrameNonce += 1;
-        render({ force: true, allowShrink: false });
-      });
-      followSlot.querySelector("#btn-follow-close")?.addEventListener("click", () => {
-        followExpanded = false;
-        render({ force: true, allowShrink: true });
-      });
     }
   }
 
@@ -1351,6 +1618,42 @@ function nextPollDelayMs(): number {
   return POLL_ACTIVE_MS;
 }
 
+async function fetchLiveSnapshot(): Promise<unknown> {
+  const wantWorkSnapshot = Boolean(
+    currentData.workId
+    || currentData.topology?.isSwarm
+    || activeTab === "swarm"
+    || activeTab === "artifacts"
+    || selectedMemberFlightId,
+  );
+  if (wantWorkSnapshot) {
+    try {
+      const workRes = await app.callServerTool({
+        name: "scout_work_snapshot",
+        arguments: {
+          ...(currentData.workId ? { workId: currentData.workId } : {}),
+          ...(currentFlightId ? { flightId: currentFlightId } : {}),
+          ...(selectedMemberFlightId ? { selectedFlightId: selectedMemberFlightId } : {}),
+          limit: 24,
+        },
+      });
+      if (!(workRes as { isError?: boolean })?.isError) {
+        return workRes;
+      }
+    } catch {
+      // Fall back to scout_flight_tail when connected to an older server.
+    }
+  }
+  const res = await app.callServerTool({
+    name: "scout_flight_tail",
+    arguments: { flightId: selectedMemberFlightId ?? currentFlightId!, limit: 24 },
+  });
+  if ((res as { isError?: boolean })?.isError) {
+    throw new Error("scout_flight_tail returned an error");
+  }
+  return res;
+}
+
 async function pollOnce(options: { manual?: boolean } = {}) {
   if (!currentFlightId || polling) return;
   polling = true;
@@ -1359,33 +1662,36 @@ async function pollOnce(options: { manual?: boolean } = {}) {
     manualRefreshing = true;
     unchangedPolls = 0;
     consecutiveErrors = 0;
+    pollError = null;
     updateRefreshButtonInPlace();
   }
   const beforeSig = stateSignature();
   try {
-    const res = await app.callServerTool({
-      name: "scout_flight_tail",
-      arguments: { flightId: currentFlightId, limit: 20 },
-    });
+    const res = await fetchLiveSnapshot();
     currentData = { ...currentData, ...extractFromToolResult(res) };
     consecutiveErrors = 0;
-    const terminal = isTerminal(currentData.state, currentData.phase);
-    if (terminal) {
+    pollError = null;
+    const done = isPollingDone();
+    if (done) {
       stopPolling();
     }
     const afterSig = stateSignature();
     if (afterSig === beforeSig) {
       unchangedPolls += 1;
       updateElapsedInPlace();
-      if (terminal) {
+      if (done) {
         scheduleSizeSync(true);
       }
     } else {
       unchangedPolls = 0;
-      render({ allowShrink: terminal });
+      render({ allowShrink: done });
     }
   } catch {
     consecutiveErrors += 1;
+    if (consecutiveErrors >= 2) {
+      pollError = "Live updates temporarily unavailable — retrying…";
+      render({ allowShrink: false });
+    }
   } finally {
     polling = false;
     if (manualRefreshing) {
@@ -1395,12 +1701,24 @@ async function pollOnce(options: { manual?: boolean } = {}) {
   }
 }
 
+function hasNonTerminalSwarmMember(): boolean {
+  const topology = currentData.topology;
+  if (!topology) return false;
+  if (topology.activeCount > 0 || topology.waitingCount > 0) return true;
+  return topology.members.some((member) => !member.terminal);
+}
+
+function isPollingDone(): boolean {
+  const terminal = isTerminal(currentData.state, currentData.phase);
+  return terminal && !hasNonTerminalSwarmMember();
+}
+
 function scheduleNextPoll() {
   if (pollTimer !== null) {
     window.clearTimeout(pollTimer);
     pollTimer = null;
   }
-  if (!currentFlightId || isTerminal(currentData.state, currentData.phase)) {
+  if (!currentFlightId || isPollingDone()) {
     stopPolling();
     return;
   }
@@ -1412,9 +1730,9 @@ function scheduleNextPoll() {
   const delay = nextPollDelayMs();
   pollTimer = window.setTimeout(async () => {
     pollTimer = null;
-    if (document.hidden || !currentFlightId || isTerminal(currentData.state, currentData.phase)) return;
+    if (document.hidden || !currentFlightId || isPollingDone()) return;
     await pollOnce();
-    if (currentFlightId && !isTerminal(currentData.state, currentData.phase) && !document.hidden) {
+    if (currentFlightId && !isPollingDone() && !document.hidden) {
       scheduleNextPoll();
     }
   }, delay);
@@ -1422,17 +1740,16 @@ function scheduleNextPoll() {
 
 function startPolling() {
   stopPolling();
-  if (!currentFlightId || isTerminal(currentData.state, currentData.phase)) return;
+  if (!currentFlightId || isPollingDone()) return;
   pollingStartedAt = Date.now();
   unchangedPolls = 0;
   consecutiveErrors = 0;
-  // Wait one interval instead of firing an immediate redundant poll right after ontoolresult.
   scheduleNextPoll();
   elapsedTimer = window.setInterval(() => {
     if (!document.hidden && !isTerminal(currentData.state, currentData.phase)) {
       updateElapsedInPlace();
     }
-  }, 10_000);
+  }, 1_000);
 }
 
 function stopPolling() {
@@ -1458,11 +1775,11 @@ document.addEventListener("visibilitychange", () => {
     }
     return;
   }
-  if (!currentFlightId || isTerminal(currentData.state, currentData.phase)) return;
+  if (!currentFlightId || isPollingDone()) return;
   const elapsedSinceLast = Date.now() - lastPollAt;
   if (elapsedSinceLast >= POLL_MIN_RESUME_GAP_MS) {
     void pollOnce().then(() => {
-      if (currentFlightId && !isTerminal(currentData.state, currentData.phase) && !document.hidden) {
+      if (currentFlightId && !isPollingDone() && !document.hidden) {
         scheduleNextPoll();
       }
     });
@@ -1492,15 +1809,21 @@ app.ontoolresult = (result) => {
   currentData = { ...currentData, ...next };
   if (next.flightId) currentFlightId = next.flightId;
   render();
-  if (currentFlightId && !isTerminal(currentData.state, currentData.phase)) {
+  const terminal = isTerminal(currentData.state, currentData.phase);
+  if (currentFlightId && !terminal) {
     startPolling();
   } else {
     stopPolling();
   }
-  // One app-only read fills what the ask receipt lacks (prompt, local host), even for finished flights.
-  if (currentFlightId && !hydrated && (currentData.prompt == null || currentData.hostIsLocal == null)) {
+  // Hydrate immediately so queued/active flights surface broker lifecycle milestones
+  // and swarm topology right away, and start polling if hydration discovers active/waiting siblings.
+  if (currentFlightId && !hydrated) {
     hydrated = true;
-    void pollOnce();
+    void pollOnce().then(() => {
+      if (currentFlightId && !isPollingDone() && pollTimer === null && !document.hidden) {
+        startPolling();
+      }
+    });
   }
 };
 

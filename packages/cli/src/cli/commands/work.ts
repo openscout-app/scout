@@ -597,11 +597,29 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
       socketPath,
       signal: AbortSignal.timeout(10_000),
     });
+    const rawHost = context.env.OPENSCOUT_WEB_HOST?.trim() || "127.0.0.1";
+    const host = rawHost === "0.0.0.0" || rawHost === "::" ? "127.0.0.1" : rawHost;
+    const port = context.env.OPENSCOUT_WEB_PORT?.trim() || context.env.SCOUT_WEB_PORT?.trim() || "43120";
+    const webOrigin = (
+      context.env.OPENSCOUT_WEB_PUBLIC_ORIGIN?.trim()
+      || context.env.OPENSCOUT_WEB_URL?.trim()
+      || context.env.SCOUT_WEB_URL?.trim()
+      || `http://${host}:${port}`
+    ).replace(/\/$/, "");
+    const followUrl = `${webOrigin}/work/${encodeURIComponent(started.run.rootWorkId)}`;
+    const enriched = {
+      ...started,
+      workId: started.run.rootWorkId,
+      isSwarm: true,
+      followUrl,
+      links: { follow: followUrl, work: followUrl },
+    };
     context.output.writeValue(
-      started,
+      enriched,
       () =>
         `Started sweep ${started.run.id} (rep=${started.params.representativePage}, `
-        + `${started.params.pages.length} pages${started.representativeOutboxRow?.clientId ? `, queued ${started.representativeOutboxRow.clientId}` : ""}).`,
+        + `${started.params.pages.length} pages${started.representativeOutboxRow?.clientId ? `, queued ${started.representativeOutboxRow.clientId}` : ""}).\n`
+        + `Follow: ${followUrl}`,
     );
     return;
   }
