@@ -27,6 +27,7 @@ export * from "./mesh-rendezvous.js";
 export * from "./node-identity.js";
 export * from "./post-quantum-policy.js";
 export * from "./node-tls-identity.js";
+export * from "./local-tls/index.js";
 export * from "./mesh-bind-controller.js";
 export * from "./mesh-sas.js";
 export * from "./mesh-trust-enrollment.js";

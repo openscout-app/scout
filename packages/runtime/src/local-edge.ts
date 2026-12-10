@@ -47,6 +47,9 @@ export type OpenScoutLocalEdgeConfig = {
   viteUpstream?: string;
   /** Dev-only: browser-visible HMR path, e.g. /ws/hmr */
   viteHmrPath?: string;
+  /** Optional provisioned PEM certificate and key (e.g. from `scout server tls provision`) instead of Caddy `tls internal`. */
+  tlsCertPath?: string;
+  tlsKeyPath?: string;
 };
 
 function normalizeViteHmrPath(value: string | undefined): string {
@@ -603,6 +606,13 @@ function renderCaddyWebStartProxy(upstream: string): string {
     + `    }\n`;
 }
 
+function renderCaddyTlsDirective(config: OpenScoutLocalEdgeConfig): string {
+  if (config.tlsCertPath && config.tlsKeyPath) {
+    return `  tls ${JSON.stringify(config.tlsCertPath)} ${JSON.stringify(config.tlsKeyPath)}\n`;
+  }
+  return `  tls internal\n`;
+}
+
 function renderCaddyDefaultRouteBlock(
   config: OpenScoutLocalEdgeConfig,
   route: OpenScoutLocalEdgeRoute,
@@ -612,7 +622,7 @@ function renderCaddyDefaultRouteBlock(
   const routeHost = formatCaddyHost(route.host);
   const host = scheme === "http" ? `http://${routeHost}` : routeHost;
   return `${host} {\n`
-    + (scheme === "https" ? `  tls internal\n` : "")
+    + (scheme === "https" ? renderCaddyTlsDirective(config) : "")
     + `  @openscout_web_start_local {\n`
     + `    path /__openscout/web/start\n`
     + `    remote_ip 127.0.0.1 ::1\n`
@@ -661,13 +671,14 @@ function renderCaddyDefaultRouteBlock(
 }
 
 function renderCaddyViteDevRouteBlock(
+  config: OpenScoutLocalEdgeConfig,
   route: OpenScoutLocalEdgeRoute,
   scheme: "http" | "https",
 ): string {
   const routeHost = formatCaddyHost(route.host);
   const host = scheme === "http" ? `http://${routeHost}` : routeHost;
   return `${host} {\n`
-    + (scheme === "https" ? `  tls internal\n` : "")
+    + (scheme === "https" ? renderCaddyTlsDirective(config) : "")
     + `  handle {\n`
     + `    reverse_proxy ${route.upstream} {\n`
     + `      lb_try_duration 15s\n`
@@ -686,7 +697,7 @@ export function renderOpenScoutCaddyfile(config: OpenScoutLocalEdgeConfig, siteI
         config.lanOnly && scheme === "http" && route.host === config.nodeHost
           ? `http://${formatCaddyHost(route.host)} {\n  redir https://${formatCaddyHost(route.host)}{uri} 308\n}`
           : route.mode === "vite-dev"
-          ? renderCaddyViteDevRouteBlock(route, scheme)
+          ? renderCaddyViteDevRouteBlock(config, route, scheme)
           : renderCaddyDefaultRouteBlock(config, route, scheme, startPage)
       )),
     )

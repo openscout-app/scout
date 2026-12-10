@@ -32,6 +32,7 @@ import { resolveOpenScoutSetupContextRoot } from "@openscout/runtime/setup";
 import { loadScoutBrokerContext, resolveScoutBrokerUrl } from "../../lib/core/broker/service.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { runServerTlsCommand } from "./server-tls.ts";
 
 type ScoutServerMode = "openscout-web";
 type ScoutServerAction = "start" | "restart" | "open" | "caddyfile" | "edge" | "trust";
@@ -82,6 +83,7 @@ export function renderServerCommandHelp(): string {
     "  scout server caddyfile [options]",
     "  scout server edge [options]",
     "  scout server trust [options]",
+    "  scout server tls [status|provision|renew|revoke] [options]",
     "  scout server control-plane open [options]  # deprecated alias for `scout server open`",
     "",
     "Subcommands:",
@@ -91,6 +93,7 @@ export function renderServerCommandHelp(): string {
     "  caddyfile          Print the local edge Caddyfile for scout.local.",
     "  edge               Publish local names and run the Caddy edge.",
     "  trust              Trust Caddy's local CA root for Scout HTTPS.",
+    "  tls                Provision or inspect per-node Let's Encrypt HTTPS (<slug>.local.oscout.net).",
     "",
     "Options:",
     "  --host <h>        Bind host (default 127.0.0.1; explicit non-loopback opts into LAN)",
@@ -936,6 +939,11 @@ function renderServerControlResult(action: "start" | "restart", status: ScoutWeb
 export async function runServerCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
   if (args.length === 0 || args[0] === "help" || args[0] === "--help" || args[0] === "-h") {
     context.output.writeText(renderServerCommandHelp());
+    return;
+  }
+
+  if (args[0] === "tls") {
+    await runServerTlsCommand(context, args.slice(1));
     return;
   }
 
