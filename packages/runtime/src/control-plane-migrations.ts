@@ -7,6 +7,7 @@ import { INTEGRATION_SETUP_SQLITE_SCHEMA } from "./integration-setup-schema.js";
 import { GUEST_GRANTS_SQLITE_SCHEMA } from "./guest-access.js";
 import { WORK_RUNS_AND_EVIDENCE_SQLITE_SCHEMA } from "./work-evidence.js";
 import { HOST_RESOURCE_LEASES_SQLITE_SCHEMA } from "./host-resource-leases.js";
+import { WORK_STEPS_SQLITE_SCHEMA } from "./work-step-runner.js";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -602,6 +603,14 @@ WHERE latest.invocation_id = inv.id
     apply(database) {
       database.exec(WORK_RUNS_AND_EVIDENCE_SQLITE_SCHEMA);
       database.exec(HOST_RESOURCE_LEASES_SQLITE_SCHEMA);
+    },
+  },
+  {
+    // Additive table, so no CONTROL_PLANE_SCHEMA_VERSION bump.
+    id: "work-steps-runner",
+    description: "Adds memoized work_steps rows linked to durable_actions.",
+    apply(database) {
+      database.exec(WORK_STEPS_SQLITE_SCHEMA);
     },
   },
 ];

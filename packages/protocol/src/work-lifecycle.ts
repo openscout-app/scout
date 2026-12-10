@@ -19,6 +19,43 @@ export const WORK_LIFECYCLE_SCHEMA = "openscout.work-lifecycle.v1" as const;
 
 export type WorkStationId = string;
 
+export const WORK_STATION_STEP_KINDS = [
+  "agent_turn",
+  "capture",
+  "check",
+  "integrate",
+  "operator_gate",
+] as const;
+
+export type WorkStationStepKind = (typeof WORK_STATION_STEP_KINDS)[number];
+
+export const WORK_STATION_STEP_REPLAY_POLICIES = ["safe", "reconcile_only"] as const;
+export type WorkStationStepReplayPolicy = (typeof WORK_STATION_STEP_REPLAY_POLICIES)[number];
+
+export function defaultWorkStepReplayPolicy(kind: WorkStationStepKind): WorkStationStepReplayPolicy {
+  return kind === "capture" || kind === "check" ? "safe" : "reconcile_only";
+}
+
+/**
+ * One deterministic runtime-registered step attached to a station.
+ * Steps are memoized by `(workId, stepId, round, inputDigest)` so flaky
+ * verification retries never re-run already-committed upstream agent turns.
+ */
+export interface WorkStationStep {
+  id: string;
+  kind: WorkStationStepKind;
+  /** Earlier step IDs in the same station that must settle before this step runs. */
+  needs?: string[];
+  /** Content-addressed evidence kinds produced when this step settles. */
+  produces?: string[];
+  /** Physical host resource namespaces required only while this step runs. */
+  resources?: string[];
+  /** `safe` steps retry with backoff; `reconcile_only` steps adopt or surface `interrupted`. */
+  replayPolicy?: WorkStationStepReplayPolicy;
+  maxAttempts?: number;
+  instructions?: string;
+}
+
 /** Deterministic predicates over the facts of a move. */
 export type WorkLifecycleCheck =
   | { kind: "has_owner" }
@@ -27,9 +64,13 @@ export type WorkLifecycleCheck =
   | { kind: "has_label"; label: string }
   | { kind: "lacks_label"; label: string }
   | { kind: "has_evidence"; evidence: string }
+  | { kind: "evidence_current"; evidence: string }
+  | { kind: "gate_open"; gate: string }
+  | { kind: "approval_matches_round" }
   | { kind: "mover_is_owner" }
   | { kind: "mover_is_not_owner" }
-  | { kind: "children_settled" };
+  | { kind: "children_settled" }
+  | { kind: "dependencies_settled" };
 
 export type WorkLifecycleCheckKind = WorkLifecycleCheck["kind"];
 
@@ -83,6 +124,8 @@ export interface WorkStation {
   judges?: WorkLifecycleJudge[];
   /** Derived records made for items while they sit in this station. */
   derive?: WorkStationDeriver[];
+  /** Runtime-registered steps executed while an item sits in this station. */
+  steps?: WorkStationStep[];
 }
 
 export interface WorkTransition {
@@ -99,6 +142,8 @@ export interface WorkLifecycle {
   name: string;
   version: number;
   description?: string;
+  /** Optional upper bound on revision rounds for cyclic stepped lifecycles. */
+  maxRounds?: number;
   /** Column order. */
   stations: WorkStation[];
   transitions: WorkTransition[];
@@ -143,6 +188,10 @@ export interface WorkMoveFacts {
   note: boolean;
   evidence: string[];
   children: { total: number; settled: number };
+  dependencies?: { total: number; settled: number };
+  currentRoundEvidence?: string[];
+  openGates?: string[];
+  approvalMatchesRound?: boolean;
 }
 
 export interface WorkMoveDecision {
@@ -192,9 +241,11 @@ export type WorkReviewVerdict = "confirm" | "reopen" | "consult";
 const WORK_ITEM_STATES: readonly WorkItemState[] = ["open", "working", "waiting", "review", "done", "cancelled"];
 const CHECK_KINDS: readonly WorkLifecycleCheckKind[] = [
   "has_owner", "has_waiting_on", "has_note", "has_label", "lacks_label", "has_evidence",
-  "mover_is_owner", "mover_is_not_owner", "children_settled",
+  "evidence_current", "gate_open", "approval_matches_round",
+  "mover_is_owner", "mover_is_not_owner", "children_settled", "dependencies_settled",
 ];
 const EFFECTS: readonly WorkRuleEffect[] = ["deny", "hold", "consult", "advise"];
+const STEP_EVIDENCE_KIND_PATTERN = /^[a-z][a-z0-9._-]{0,63}$/;
 
 function isTerminalState(state: WorkItemState): boolean {
   return state === "done" || state === "cancelled";
@@ -206,6 +257,9 @@ export function validateWorkLifecycle(doc: WorkLifecycle): string[] {
   if (!doc.id?.trim()) errors.push("id is required");
   if (!doc.name?.trim()) errors.push("name is required");
   if (!Number.isInteger(doc.version) || doc.version < 1) errors.push("version must be a positive integer");
+  if (doc.maxRounds !== undefined && (!Number.isInteger(doc.maxRounds) || doc.maxRounds < 1)) {
+    errors.push("maxRounds must be a positive integer");
+  }
   if (!Array.isArray(doc.stations) || doc.stations.length === 0) {
     errors.push("at least one station is required");
     return errors;
@@ -218,7 +272,8 @@ export function validateWorkLifecycle(doc: WorkLifecycle): string[] {
     else ruleIds.add(rule.id);
     if (!CHECK_KINDS.includes(rule.check?.kind)) errors.push(`${where}: unknown check ${String(rule.check?.kind)}`);
     if ((rule.check?.kind === "has_label" || rule.check?.kind === "lacks_label") && !rule.check.label?.trim()) errors.push(`${where}: ${rule.check.kind} needs a label`);
-    if (rule.check?.kind === "has_evidence" && !rule.check.evidence?.trim()) errors.push(`${where}: has_evidence needs an evidence kind`);
+    if ((rule.check?.kind === "has_evidence" || rule.check?.kind === "evidence_current") && !rule.check.evidence?.trim()) errors.push(`${where}: ${rule.check.kind} needs an evidence kind`);
+    if (rule.check?.kind === "gate_open" && !rule.check.gate?.trim()) errors.push(`${where}: gate_open needs a gate name`);
     if (!EFFECTS.includes(rule.effect)) errors.push(`${where}: unknown effect ${String(rule.effect)}`);
     if (!rule.message?.trim()) errors.push(`${where}: rule ${rule.id} needs a message`);
   };
@@ -245,6 +300,44 @@ export function validateWorkLifecycle(doc: WorkLifecycle): string[] {
       if (!deriver.instructions?.trim()) errors.push(`station ${station.id}: derive ${String(deriver.kind)} needs instructions`);
       if (deriver.projectPath !== undefined && !deriver.projectPath.trim()) errors.push(`station ${station.id}: derive ${String(deriver.kind)} has an empty projectPath`);
     }
+    const stepIds = new Set<string>();
+    for (const step of station.steps ?? []) {
+      if (!step.id?.trim()) {
+        errors.push(`station ${station.id}: step id is required`);
+        continue;
+      }
+      if (stepIds.has(step.id)) errors.push(`station ${station.id}: duplicate step ${step.id}`);
+      stepIds.add(step.id);
+      if (!WORK_STATION_STEP_KINDS.includes(step.kind)) {
+        errors.push(`station ${station.id}: step ${step.id} has unknown kind ${String(step.kind)}`);
+      }
+      if (step.replayPolicy !== undefined && !WORK_STATION_STEP_REPLAY_POLICIES.includes(step.replayPolicy)) {
+        errors.push(`station ${station.id}: step ${step.id} has unknown replayPolicy ${String(step.replayPolicy)}`);
+      }
+      if (step.maxAttempts !== undefined && (!Number.isInteger(step.maxAttempts) || step.maxAttempts < 1)) {
+        errors.push(`station ${station.id}: step ${step.id} maxAttempts must be a positive integer`);
+      }
+      for (const evidenceKind of step.produces ?? []) {
+        if (!STEP_EVIDENCE_KIND_PATTERN.test(evidenceKind)) {
+          errors.push(`station ${station.id}: step ${step.id} produces invalid evidence kind ${String(evidenceKind)}`);
+        }
+      }
+      for (const resource of step.resources ?? []) {
+        if (!resource?.trim()) {
+          errors.push(`station ${station.id}: step ${step.id} has an empty resource name`);
+        }
+      }
+    }
+    for (const step of station.steps ?? []) {
+      for (const dep of step.needs ?? []) {
+        if (!stepIds.has(dep)) {
+          errors.push(`station ${station.id}: step ${step.id} needs unknown step ${dep}`);
+        }
+      }
+    }
+    if ((station.steps?.length ?? 0) > 0 && hasStepCycle(station.steps!)) {
+      errors.push(`station ${station.id}: steps contain a dependency cycle`);
+    }
   }
   for (const t of doc.transitions ?? []) {
     const where = `transition ${t.from}->${t.to}`;
@@ -259,7 +352,94 @@ export function validateWorkLifecycle(doc: WorkLifecycle): string[] {
   for (const station of doc.stations) {
     if (!canReachTerminal(machine, station.id)) errors.push(`station ${station.id} cannot reach a done or cancelled station`);
   }
+
+  // Stepped lifecycles cannot have unbounded automatic cycles: every cycle
+  // touching a stepped station needs maxRounds, an operator_gate step, or judges.
+  const hasAnySteps = doc.stations.some((s) => (s.steps?.length ?? 0) > 0);
+  if (hasAnySteps && doc.maxRounds === undefined) {
+    const unbounded = findUnboundedSteppedCycles(machine);
+    for (const cycle of unbounded) {
+      errors.push(`unbounded cycle across stepped stations (${cycle.join(" -> ")}): add an operator_gate step, judges, or maxRounds`);
+    }
+  }
   return errors;
+}
+
+function hasStepCycle(steps: readonly WorkStationStep[]): boolean {
+  const byId = new Map(steps.map((s) => [s.id, s]));
+  const state = new Map<string, "visiting" | "done">();
+  const visit = (id: string): boolean => {
+    const current = state.get(id);
+    if (current === "visiting") return true;
+    if (current === "done") return false;
+    state.set(id, "visiting");
+    const step = byId.get(id);
+    for (const dep of step?.needs ?? []) {
+      if (visit(dep)) return true;
+    }
+    state.set(id, "done");
+    return false;
+  };
+  for (const step of steps) {
+    if (visit(step.id)) return true;
+  }
+  return false;
+}
+
+function stationHasHumanBrake(station: CompiledWorkStation): boolean {
+  if ((station.judges?.length ?? 0) > 0) return true;
+  return (station.steps ?? []).some((step) => step.kind === "operator_gate");
+}
+
+function findUnboundedSteppedCycles(stations: Map<WorkStationId, CompiledWorkStation>): WorkStationId[][] {
+  const results: WorkStationId[][] = [];
+  const seenKeys = new Set<string>();
+  for (const start of stations.values()) {
+    if ((start.steps?.length ?? 0) === 0 || stationHasHumanBrake(start)) continue;
+    // BFS over non-brake stations to see if start can return to start without hitting a brake.
+    const parent = new Map<WorkStationId, WorkStationId | null>();
+    const queue: WorkStationId[] = [];
+    for (const nextId of start.next.keys()) {
+      const next = stations.get(nextId);
+      if (!next || stationHasHumanBrake(next)) continue;
+      if (nextId === start.id) {
+        const key = `${start.id}->${start.id}`;
+        if (!seenKeys.has(key)) { seenKeys.add(key); results.push([start.id, start.id]); }
+        continue;
+      }
+      parent.set(nextId, start.id);
+      queue.push(nextId);
+    }
+    while (queue.length) {
+      const id = queue.shift()!;
+      const node = stations.get(id);
+      if (!node) continue;
+      for (const nextId of node.next.keys()) {
+        if (nextId === start.id) {
+          const path: WorkStationId[] = [start.id];
+          let cursor: WorkStationId | null = id;
+          const tail: WorkStationId[] = [];
+          while (cursor && cursor !== start.id) {
+            tail.push(cursor);
+            cursor = parent.get(cursor) ?? null;
+          }
+          path.push(...tail.reverse(), start.id);
+          const canonicalKey = [...new Set(path)].sort().join(",");
+          if (!seenKeys.has(canonicalKey)) {
+            seenKeys.add(canonicalKey);
+            results.push(path);
+          }
+          queue.length = 0;
+          break;
+        }
+        const next = stations.get(nextId);
+        if (!next || stationHasHumanBrake(next) || parent.has(nextId)) continue;
+        parent.set(nextId, id);
+        queue.push(nextId);
+      }
+    }
+  }
+  return results;
 }
 
 export interface CompiledWorkStation extends WorkStation {
@@ -384,7 +564,11 @@ export function workLifecycleToXState(machine: CompiledWorkLifecycle, initial?: 
     states[id] = {
       description: s.purpose ?? s.name,
       tags: [s.state, ...(s.judges ?? []).map((j) => `judge:${j.id}`)],
-      meta: { name: s.name, state: s.state },
+      meta: {
+        name: s.name,
+        state: s.state,
+        ...(s.steps?.length ? { steps: s.steps.map((step) => ({ id: step.id, kind: step.kind })) } : {}),
+      },
       on,
       ...(s.terminal && s.next.size === 0 ? { type: "final" } : {}),
     };
@@ -404,11 +588,19 @@ export interface WorkMoveInput {
   /** Waiting reason supplied with the move, counted as waitingOn. */
   waitingOn?: unknown;
   children?: Array<{ state: WorkItemState }>;
+  /** Upstream sibling/dependency work items checked by `dependencies_settled`. */
+  dependencies?: Array<{ state: WorkItemState }>;
+  /** Active (non-superseded) evidence kinds recorded for the item's current round. */
+  currentRoundEvidence?: string[];
+  /** Run-level open gate names (e.g. `calibration_approved`) checked by `gate_open`. */
+  openGates?: string[];
+  /** True when an active approval exists matching the item's current round and proof digest. */
+  approvalMatchesRound?: boolean;
 }
 
 export function workMoveFacts(input: WorkMoveInput): WorkMoveFacts {
   const children = input.children ?? [];
-  return {
+  const base: WorkMoveFacts = {
     state: input.item.state,
     ownerId: input.item.ownerId ?? null,
     labels: [...(input.item.labels ?? [])],
@@ -417,6 +609,22 @@ export function workMoveFacts(input: WorkMoveInput): WorkMoveFacts {
     evidence: [...new Set((input.evidence ?? []).map((e) => e.kind))],
     children: { total: children.length, settled: children.filter((c) => isTerminalState(c.state)).length },
   };
+  if (input.dependencies !== undefined) {
+    base.dependencies = {
+      total: input.dependencies.length,
+      settled: input.dependencies.filter((d) => isTerminalState(d.state)).length,
+    };
+  }
+  if (input.currentRoundEvidence !== undefined) {
+    base.currentRoundEvidence = [...new Set(input.currentRoundEvidence)];
+  }
+  if (input.openGates !== undefined) {
+    base.openGates = [...new Set(input.openGates)];
+  }
+  if (input.approvalMatchesRound !== undefined) {
+    base.approvalMatchesRound = input.approvalMatchesRound;
+  }
+  return base;
 }
 
 function runCheck(check: WorkLifecycleCheck, facts: WorkMoveFacts, moverId: string): boolean {
@@ -427,9 +635,14 @@ function runCheck(check: WorkLifecycleCheck, facts: WorkMoveFacts, moverId: stri
     case "has_label": return facts.labels.includes(check.label);
     case "lacks_label": return !facts.labels.includes(check.label);
     case "has_evidence": return facts.evidence.includes(check.evidence);
+    case "evidence_current": return (facts.currentRoundEvidence ?? []).includes(check.evidence);
+    case "gate_open": return (facts.openGates ?? []).includes(check.gate);
+    case "approval_matches_round": return facts.approvalMatchesRound === true;
     case "mover_is_owner": return Boolean(facts.ownerId) && facts.ownerId === moverId;
     case "mover_is_not_owner": return !facts.ownerId || facts.ownerId !== moverId;
     case "children_settled": return facts.children.settled === facts.children.total;
+    case "dependencies_settled":
+      return facts.dependencies ? facts.dependencies.settled === facts.dependencies.total : true;
   }
 }
 
