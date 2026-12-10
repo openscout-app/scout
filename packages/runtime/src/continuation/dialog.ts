@@ -44,7 +44,7 @@ const ANSI_OSC = /\x1B\][^\x07]*(?:\x07|\x1B\\)/gu;
 const FOOTER = /\b(?:Esc to cancel|to cancel)\b/i;
 const PROCEED = /\b(?:Do you want to proceed\?|Proceed\?(?:\s*\([^)]*\))?)/i;
 const PERMISSION_RULE = /\bPermission rule\s+(.+?)\s+requires confirmation/i;
-const REQUIRES_APPROVAL = /\b(?:This command requires approval|Confirm the command is safe to run outside of the sandbox|flagged as potentially unsafe)\b/i;
+const REQUIRES_APPROVAL = /\b(?:This command requires approval|Confirm the command is safe to run outside of the sandbox|flagged as potentially unsafe|A variable in this command can['’]t be checked before it runs|Command contains .+ that can['’]t be checked)\b/i;
 const HOLD = /\bauto mode held this action\b/i;
 const PLAN_PROMPT = /\bYes, and use auto mode\b|\bNo, keep planning\b/i;
 const POST_PROMPT_ACTIVITY = /(?:^|\n)\s*(?:⏺|●)\s+(?:Bash|Edit|Glob|Grep|Read|Search|Task|Update|WebFetch|WebSearch|Write)\b/imu;
@@ -142,8 +142,8 @@ export function parseContinuationDialog(paneBody: string): ContinuationDialog {
     ? lines[permissionIndex]?.match(PERMISSION_RULE)?.[1]?.trim() ?? null
     : null;
   const command = liveHeader >= 0
-    ? commandNear(lines, permissionIndex >= 0 ? permissionIndex : approvalIndex >= 0 ? approvalIndex : proceedIndex)
-    : { ...commandNear(lines, proceedIndex), action: null, commandExact: false };
+    ? commandNear(lines, permissionIndex >= 0 ? permissionIndex : approvalIndex >= 0 ? approvalIndex : proceedIndex, previousDialogEnd)
+    : { ...commandNear(lines, approvalIndex >= 0 ? approvalIndex : proceedIndex, previousDialogEnd), action: null, commandExact: false };
 
   if (options.length === 0) {
     return {
@@ -202,15 +202,18 @@ function staleAfter(lines: readonly string[], afterIndex: number, lastContent: n
   return POST_PROMPT_ACTIVITY.test(rest) || READY_COMPOSER.test(rest);
 }
 
+const MAX_HEADER_LOOKBACK = 48;
+
 function commandNear(
   lines: readonly string[],
   around: number,
+  minIndex = -1,
 ): Pick<ContinuationDialog, "command" | "action" | "commandExact"> {
   const headerIndex = findLastIndex(
     lines,
-    (line, index) => index < around && COMMAND_HEADER.test(line),
+    (line, index) => index > minIndex && index < around && COMMAND_HEADER.test(line),
   );
-  if (headerIndex >= 0 && around - headerIndex <= 12) {
+  if (headerIndex >= 0 && around - headerIndex <= MAX_HEADER_LOOKBACK) {
     const header = lines[headerIndex]?.match(COMMAND_HEADER)?.[1]?.toLowerCase() ?? "";
     const action: ContinuationDialogAction = header.startsWith("bash")
       ? "bash"
@@ -222,7 +225,8 @@ function commandNear(
       .slice(headerIndex + 1, around)
       .map((line) => line.trim())
       .filter(Boolean)
-      .filter((line) => !/^\/permissions\b/i.test(line));
+      .filter((line) => !/^\/permissions\b/i.test(line))
+      .filter((line) => !REQUIRES_APPROVAL.test(line));
     if (block.length > 0) {
       // Claude Code v2.1.341+ frames Bash commands inside dashed rules (`╌╌╌╌`)
       // with an optional short description above the top fence and nothing after
@@ -254,9 +258,10 @@ function commandNear(
     }
   }
   const previous = lines
-    .slice(Math.max(0, around - 6), around)
+    .slice(Math.max(minIndex + 1, around - 6), around)
     .map((line) => line.trim())
     .filter(Boolean)
+    .filter((line) => !REQUIRES_APPROVAL.test(line) && !/^\/permissions\b/i.test(line))
     .at(-1);
   return { command: previous ? clamp(previous, MAX_COMMAND_CHARS) : null, action: null, commandExact: false };
 }
