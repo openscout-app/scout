@@ -3,6 +3,8 @@ export * from "./actor-identity-catalog.js";
 export * from "./harness-catalog.js";
 export * from "./planner.js";
 export * from "./schema.js";
+export * from "./work-evidence.js";
+export * from "./host-resource-leases.js";
 export * from "./assigned-roles-store.js";
 export * from "./role-lifecycle.js";
 export * from "./service.js";

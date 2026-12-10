@@ -1401,7 +1401,77 @@ export const integrationSlackEventsTable = sqliteTable("integration_slack_events
   nextAttemptAt: integer("next_attempt_at").notNull(), receivedAt: integer("received_at").notNull(), updatedAt: integer("updated_at").notNull(),
 }, table => [primaryKey({ columns: [table.operationId, table.eventId] }), check("integration_slack_event_state_check", sql`${table.state} IN ('pending', 'processed')`), index("idx_integration_slack_pending_events").on(table.operationId, table.state, table.receivedAt)]);
 
+// -- work_runs / work_evidence / host_resource_leases -------------------------
+export const workRunsTable = sqliteTable("work_runs", {
+  id: text("id").primaryKey(),
+  connectionId: text("connection_id"),
+  lifecycleId: text("lifecycle_id").notNull(),
+  lifecycleVersion: integer("lifecycle_version").notNull(),
+  lifecycleHash: text("lifecycle_hash").notNull(),
+  rootWorkId: text("root_work_id").notNull(),
+  baseSha: text("base_sha"),
+  briefRev: text("brief_rev"),
+  captureSettingsHash: text("capture_settings_hash"),
+  paramsJson: text("params_json").notNull().default("{}"),
+  state: text("state").notNull(),
+  failureCount: integer("failure_count").notNull().default(0),
+  maxFailures: integer("max_failures").notNull().default(2),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+}, (table) => [
+  check("work_runs_lifecycle_version_check", sql`${table.lifecycleVersion} >= 1`),
+  check("work_runs_state_check", sql`${table.state} IN ('active', 'paused', 'completed', 'cancelled')`),
+  check("work_runs_failure_count_check", sql`${table.failureCount} >= 0`),
+  check("work_runs_max_failures_check", sql`${table.maxFailures} >= 1`),
+  index("idx_work_runs_root_work").on(table.rootWorkId),
+  index("idx_work_runs_connection_state").on(table.connectionId, table.state),
+]);
+
+export const workEvidenceTable = sqliteTable("work_evidence", {
+  id: text("id").primaryKey(),
+  runId: text("run_id").notNull().references(() => workRunsTable.id, { onDelete: "cascade" }),
+  workId: text("work_id"),
+  round: integer("round").notNull().default(1),
+  kind: text("kind").notNull(),
+  ref: text("ref").notNull(),
+  sha256: text("sha256").notNull(),
+  producedByStepId: text("produced_by_step_id"),
+  supersededBy: text("superseded_by"),
+  metadataJson: text("metadata_json"),
+  createdAt: integer("created_at").notNull(),
+}, (table) => [
+  check("work_evidence_round_check", sql`${table.round} >= 1`),
+  index("idx_work_evidence_work_round").on(table.workId, table.round, table.kind),
+  index("idx_work_evidence_run_kind").on(table.runId, table.kind),
+]);
+
+export const hostResourceLeasesTable = sqliteTable("host_resource_leases", {
+  resource: text("resource").notNull(),
+  slot: text("slot").notNull(),
+  ownerRunId: text("owner_run_id").notNull(),
+  ownerStepId: text("owner_step_id").notNull(),
+  generation: integer("generation").notNull(),
+  tokenHash: text("token_hash").notNull(),
+  ownerPgid: integer("owner_pgid"),
+  pidStartToken: text("pid_start_token"),
+  bootId: text("boot_id").notNull(),
+  state: text("state").notNull(),
+  acquiredAt: integer("acquired_at").notNull(),
+  leaseExpiresAt: integer("lease_expires_at").notNull(),
+  releasedAt: integer("released_at"),
+  updatedAt: integer("updated_at").notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.resource, table.slot] }),
+  check("host_resource_leases_generation_check", sql`${table.generation} >= 1`),
+  check("host_resource_leases_state_check", sql`${table.state} IN ('active', 'released')`),
+  index("idx_host_resource_leases_state_expiry").on(table.state, table.leaseExpiresAt),
+  index("idx_host_resource_leases_run").on(table.ownerRunId, table.state),
+]);
+
 export const controlPlaneDrizzleSchema = {
+  workRunsTable,
+  workEvidenceTable,
+  hostResourceLeasesTable,
   integrationSlackEventsTable,
   integrationSlackThreadsTable,
   integrationSlackDeliveriesTable,

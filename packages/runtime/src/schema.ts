@@ -3,6 +3,8 @@ import { INTEGRATION_SLACK_DELIVERY_SCHEMA } from "./integration-slack-delivery.
 import { INTEGRATION_WORKER_SQLITE_SCHEMA } from "./integration-worker-leases.js";
 import { VERCEL_BOARD_SQLITE_SCHEMA } from "./vercel-board/schema.js";
 import { INTEGRATION_SETUP_SQLITE_SCHEMA } from "./integration-setup-schema.js";
+import { WORK_RUNS_AND_EVIDENCE_SQLITE_SCHEMA } from "./work-evidence.js";
+import { HOST_RESOURCE_LEASES_SQLITE_SCHEMA } from "./host-resource-leases.js";
 export * from "./drizzle-schema.js";
 export { CONTROL_PLANE_SCHEMA_VERSION } from "./schema-version.js";
 
@@ -304,6 +306,8 @@ ${INTEGRATION_WORKER_SQLITE_SCHEMA}
 ${VERCEL_BOARD_SQLITE_SCHEMA}
 ${INTEGRATION_SLACK_DELIVERY_SCHEMA}
 ${INTEGRATION_SLACK_EVENTS_SCHEMA}
+${WORK_RUNS_AND_EVIDENCE_SQLITE_SCHEMA}
+${HOST_RESOURCE_LEASES_SQLITE_SCHEMA}
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 

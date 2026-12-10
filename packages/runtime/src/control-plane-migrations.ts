@@ -5,6 +5,8 @@ import { INTEGRATION_WORKER_SQLITE_SCHEMA } from "./integration-worker-leases.js
 import { VERCEL_BOARD_CUSTODY_ROLES_SQL, VERCEL_BOARD_LEADS_SQL, VERCEL_BOARD_ROLES_SQL, VERCEL_BOARD_ROOM_ROUTER_SQL, VERCEL_BOARD_SQLITE_SCHEMA } from "./vercel-board/schema.js";
 import { INTEGRATION_SETUP_SQLITE_SCHEMA } from "./integration-setup-schema.js";
 import { GUEST_GRANTS_SQLITE_SCHEMA } from "./guest-access.js";
+import { WORK_RUNS_AND_EVIDENCE_SQLITE_SCHEMA } from "./work-evidence.js";
+import { HOST_RESOURCE_LEASES_SQLITE_SCHEMA } from "./host-resource-leases.js";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -590,6 +592,16 @@ WHERE latest.invocation_id = inv.id
       if (hasTable(database, "vercel_board_leads") && !hasColumn(database, "vercel_board_leads", "lineage_json")) {
         database.exec("ALTER TABLE vercel_board_leads ADD COLUMN lineage_json TEXT");
       }
+    },
+  },
+  {
+    // Additive tables, so no CONTROL_PLANE_SCHEMA_VERSION bump: older builds
+    // simply ignore them and downgrade safety stays intact.
+    id: "work-runs-evidence-leases",
+    description: "Adds pinned workflow runs, content-addressed work evidence, and fenced host resource leases.",
+    apply(database) {
+      database.exec(WORK_RUNS_AND_EVIDENCE_SQLITE_SCHEMA);
+      database.exec(HOST_RESOURCE_LEASES_SQLITE_SCHEMA);
     },
   },
 ];
