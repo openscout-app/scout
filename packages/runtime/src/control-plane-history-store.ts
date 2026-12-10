@@ -183,7 +183,7 @@ export class ControlPlaneHistoryStore extends ControlPlaneHistoryReader {
     ensureDurableDirectory(this.partitionsDirectory);
     syncFile(this.partitionsDirectory); syncFile(directory);
     this.catalogConnection = openControlPlaneSqliteDatabase(this.catalogPath, { create: true });
-    this.catalog.exec(`PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
+    this.catalog.exec(`PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
       CREATE TABLE IF NOT EXISTS records (
         kind TEXT NOT NULL, id TEXT NOT NULL, partition_id TEXT NOT NULL, digest TEXT NOT NULL,
         conversation_id TEXT, invocation_id TEXT, record_ts REAL NOT NULL, PRIMARY KEY(kind, id));
@@ -349,6 +349,7 @@ export class ControlPlaneHistoryStore extends ControlPlaneHistoryReader {
             this.catalog.query(`DELETE FROM records WHERE partition_id IN (${placeholders})`).run(...chunk);
           }
         });
+        this.catalog.exec("PRAGMA incremental_vacuum(2000);");
         syncFile(this.catalogPath);
       }
 
