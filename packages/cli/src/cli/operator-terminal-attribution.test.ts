@@ -2,7 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { adoptBrokerAttributionKey, forgetAdoptedBrokerAttributionKey, requestScoutBrokerJson } from "@openscout/runtime/client";
 import {
+  OPERATOR_TERMINAL_SIGNED_ROUTES,
   adoptOperatorTerminalKey,
   isOperatorTerminal,
   shouldAdoptOperatorTerminalKey,
@@ -51,6 +53,16 @@ describe("shouldAdoptOperatorTerminalKey", () => {
   });
 });
 
+describe("OPERATOR_TERMINAL_SIGNED_ROUTES", () => {
+  test("never lists an operator-only route", () => {
+    for (const route of OPERATOR_TERMINAL_SIGNED_ROUTES) {
+      expect(route).not.toMatch(/ \/v1\/(permissions|decisions|tasks\/ready|operator-requests|hub|actors|workspace|conversations|commands|mesh)\b/);
+    }
+    expect(OPERATOR_TERMINAL_SIGNED_ROUTES).toContain("GET /v1/node");
+    expect(OPERATOR_TERMINAL_SIGNED_ROUTES).toContain("POST /v1/deliver");
+  });
+});
+
 describe("adoptOperatorTerminalKey", () => {
   const dirs: string[] = [];
   afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
@@ -63,15 +75,15 @@ describe("adoptOperatorTerminalKey", () => {
     return file;
   }
   function fakes(file: string, probe: () => Promise<unknown> = async () => ({})) {
-    const calls: { adopted: Array<{ env: Record<string, string | undefined>; onlyFor?: string }>; forgot: number } = { adopted: [], forgot: 0 };
+    const calls: { adopted: Array<{ env: Record<string, string | undefined>; onlyFor?: string; onlyRoutes?: readonly string[] }>; forgot: number } = { adopted: [], forgot: 0 };
     return {
       calls,
       deps: {
         keyFile: () => file,
         brokerUrl: () => "http://127.0.0.1:24400",
         socketPath: () => null,
-        adopt: (env: Record<string, string | undefined> = {}, options: { onlyFor?: string } = {}) => {
-          calls.adopted.push({ env: { ...env }, onlyFor: options.onlyFor });
+        adopt: (env: Record<string, string | undefined> = {}, options: { onlyFor?: string; onlyRoutes?: readonly string[] } = {}) => {
+          calls.adopted.push({ env: { ...env }, onlyFor: options.onlyFor, onlyRoutes: options.onlyRoutes });
           return true;
         },
         forget: () => { calls.forgot++; },
@@ -80,12 +92,13 @@ describe("adoptOperatorTerminalKey", () => {
     };
   }
 
-  test("adopts the setup key for the selected broker only, without touching the environment", async () => {
+  test("adopts the setup key for the selected broker and the fenced routes only, without touching the environment", async () => {
     const file = keyFile();
     const env: NodeJS.ProcessEnv = {};
     const { calls, deps } = fakes(file);
     expect(await adoptOperatorTerminalKey("ask", { env, ...tty }, deps)).toBe("adopted");
-    expect(calls.adopted).toEqual([{ env: { OPENSCOUT_ATTRIBUTION_KEY_FILE: file }, onlyFor: "http://127.0.0.1:24400" }]);
+    expect(calls.adopted).toEqual([{ env: { OPENSCOUT_ATTRIBUTION_KEY_FILE: file }, onlyFor: "http://127.0.0.1:24400",
+      onlyRoutes: OPERATOR_TERMINAL_SIGNED_ROUTES }]);
     expect(env).toEqual({});
   });
 
@@ -117,5 +130,94 @@ describe("adoptOperatorTerminalKey", () => {
     const { calls, deps } = fakes(keyFile(), async () => { throw new Error("invalid_local_admin_proof"); });
     expect(await adoptOperatorTerminalKey("ask", { env: {}, ...tty }, deps)).toBe("refused");
     expect(calls.forgot).toBe(1);
+  });
+});
+
+describe("the terminal route fence", () => {
+  type Seen = { method: string; path: string; signed: boolean };
+  const servers: Array<{ stop: (force?: boolean) => void }> = [];
+  const dirs: string[] = [];
+  afterEach(() => {
+    forgetAdoptedBrokerAttributionKey();
+    for (const server of servers.splice(0)) server.stop(true);
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+  function setup() {
+    const dir = mkdtempSync(join(tmpdir(), "scout-operator-fence-"));
+    dirs.push(dir);
+    const file = join(dir, "operator-attribution.key");
+    writeFileSync(file, `${"cd".repeat(32)}\n`, { mode: 0o600 });
+    chmodSync(file, 0o600);
+    const seen: Seen[] = [];
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(request) {
+        const url = new URL(request.url);
+        seen.push({ method: request.method, path: url.pathname, signed: request.headers.has("x-openscout-local-admin") });
+        return Response.json(url.pathname === "/v1/node" ? { card: { keyId: "broker-key" } } : { ok: true });
+      },
+    });
+    servers.push(server);
+    return { file, seen, baseUrl: `http://127.0.0.1:${server.port}` };
+  }
+  async function send(baseUrl: string, route: string, body: unknown = { ok: true }) {
+    const [method, path] = route.split(" ") as ["POST" | "GET" | "PATCH", string];
+    await requestScoutBrokerJson(baseUrl, path, { method, ...(method === "GET" ? {} : { body }) });
+  }
+  const signedFor = (seen: Seen[], route: string) => {
+    const [method, path] = route.split(" ") as [string, string];
+    return seen.filter(entry => entry.method === method && entry.path === path.split("?")[0]).map(entry => entry.signed);
+  };
+
+  const neverSigned = [
+    "POST /v1/permissions/decide",
+    "POST /v1/permissions/hold",
+    "POST /v1/permissions/rules",
+    "POST /v1/permissions/mode",
+    "POST /v1/permissions/classifier",
+    "POST /v1/decisions/answer",
+    "POST /v1/tasks/ready/decide",
+    "POST /v1/operator-requests/dismiss",
+    "PATCH /v1/hub/computer-policy",
+    "POST /v1/actors",
+    "POST /v1/workspace/suggestions/wsug_1/dismiss",
+    "POST /v1/conversations/c1/questions/q1/respond",
+    "POST /v1/conversations/c1/corrections",
+    "POST /v1/commands",
+  ];
+
+  test("operator-only routes go out without the proof under the terminal scope", async () => {
+    const { file, seen, baseUrl } = setup();
+    expect(adoptBrokerAttributionKey({ OPENSCOUT_ATTRIBUTION_KEY_FILE: file }, { onlyFor: baseUrl, onlyRoutes: OPERATOR_TERMINAL_SIGNED_ROUTES })).toBe(true);
+    for (const route of neverSigned) {
+      await send(baseUrl, route);
+      expect({ route, signed: signedFor(seen, route) }).toEqual({ route, signed: [false] });
+    }
+  });
+
+  test("allowlisted routes carry the proof under the terminal scope, but not a body over 1 MiB", async () => {
+    const { file, seen, baseUrl } = setup();
+    expect(adoptBrokerAttributionKey({ OPENSCOUT_ATTRIBUTION_KEY_FILE: file }, { onlyFor: baseUrl, onlyRoutes: OPERATOR_TERMINAL_SIGNED_ROUTES })).toBe(true);
+    for (const route of OPERATOR_TERMINAL_SIGNED_ROUTES) {
+      seen.length = 0;
+      await send(baseUrl, route);
+      expect({ route, signed: signedFor(seen, route).at(-1) }).toEqual({ route, signed: true });
+    }
+    seen.length = 0;
+    await send(baseUrl, "POST /v1/deliver?wait=1");
+    expect(signedFor(seen, "POST /v1/deliver")).toEqual([true]);
+    seen.length = 0;
+    await send(baseUrl, "POST /v1/messages", { body: "x".repeat(1024 * 1024 + 1) });
+    expect(signedFor(seen, "POST /v1/messages")).toEqual([false]);
+  });
+
+  test("adoption without a route scope (web, pairing) still signs everything", async () => {
+    const { file, seen, baseUrl } = setup();
+    expect(adoptBrokerAttributionKey({ OPENSCOUT_ATTRIBUTION_KEY_FILE: file })).toBe(true);
+    for (const route of neverSigned) {
+      await send(baseUrl, route);
+      expect({ route, signed: signedFor(seen, route) }).toEqual({ route, signed: [true] });
+    }
   });
 });

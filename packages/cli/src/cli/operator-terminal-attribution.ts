@@ -8,9 +8,38 @@ import { resolveScoutBrokerUrl } from "../lib/core/broker/service.ts";
 import { resolveHerdrAgentName } from "../lib/core/broker/sender.ts";
 
 /**
+ * The routes a terminal-adopted key signs. This list is the fence: any other
+ * route goes out unsigned, exactly as it would without the key, and so does a
+ * body over the broker's 1 MiB proof limit. A route belongs here only if the
+ * broker attributes it through `brokerAttributionFor` with the caller's own
+ * claim and gates nothing on the operator proof (`operator_attribution_required`,
+ * `person_attribution_unverified`, `isOperator`, local review operator). That
+ * keeps permissions, decisions, Ready decisions, operator requests, hub policy,
+ * actors and workspace suggestions out: a terminal key never decides those.
+ * `GET /v1/node` stays so the adoption probe tests the key.
+ */
+export const OPERATOR_TERMINAL_SIGNED_ROUTES: readonly string[] = [
+  "GET /v1/node",
+  "POST /v1/deliver",
+  "POST /v1/skills/run",
+  "POST /v1/messages",
+  "POST /v1/messages/reply",
+  "POST /v1/invocations",
+  "POST /v1/flights",
+  "POST /v1/work/move",
+  "POST /v1/work/review",
+  "POST /v1/work/update",
+  "POST /v1/work/claim",
+  "POST /v1/collaboration/records",
+  "POST /v1/collaboration/events",
+  "POST /v1/tasks/notify",
+];
+
+/**
  * Commands that serve, relay for, start or supervise other processes. They
  * never adopt the operator key, even when run by hand in a terminal: what
- * they send to the broker is not only the operator's own word.
+ * they send to the broker is not only the operator's own word. This is the
+ * second layer; the route list above is the fence.
  */
 const NON_SIGNING_COMMANDS = new Set([
   "mcp", "server", "web", "pair", "up", "down", "restart", "tui", "app", "desktop", "menu",
@@ -60,7 +89,7 @@ export type OperatorTerminalAdoption = "skipped" | "no-key" | "unreadable" | "re
 
 /**
  * Read the setup key of the selected instance into memory for this command's
- * requests to its broker. Nothing is exported to child processes. A missing or
+ * requests to its broker, signing only OPERATOR_TERMINAL_SIGNED_ROUTES. Nothing is exported to child processes. A missing or
  * unreadable key, or a broker that does not accept the proof (for example one
  * verifying with a different key), leaves the command unsigned, as before.
  */
@@ -76,7 +105,7 @@ export async function adoptOperatorTerminalKey(
   const adopt = deps.adopt ?? adoptBrokerAttributionKey;
   const forget = deps.forget ?? forgetAdoptedBrokerAttributionKey;
   try {
-    if (!adopt({ OPENSCOUT_ATTRIBUTION_KEY_FILE: file }, { onlyFor: baseUrl })) return "unreadable";
+    if (!adopt({ OPENSCOUT_ATTRIBUTION_KEY_FILE: file }, { onlyFor: baseUrl, onlyRoutes: OPERATOR_TERMINAL_SIGNED_ROUTES })) return "unreadable";
   } catch {
     forget();
     return "unreadable";

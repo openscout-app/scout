@@ -98,3 +98,20 @@ test("a key adopted only for one broker URL signs requests to that URL and no ot
   const forgotten = await requestScoutBrokerJson(h.baseUrl, "/v1/tasks/ready/decide", { method: "POST", body, acceptErrorJson: acceptAny });
   expect(forgotten.error).toBe("operator_attribution_required");
 }, 20_000);
+
+test("a key adopted for some routes signs only those routes", async () => {
+  const controlHome = tempDirectory();
+  const { file } = ensureOperatorAttributionKey(join(controlHome, "support"));
+  const h = await broker.startBroker({ controlHome, env: { OPENSCOUT_ATTRIBUTION_KEY_FILE: undefined } });
+  const body = { ref: "missing", decision: "hold" };
+  const acceptAny = (_value: unknown): _value is { error?: string } => true;
+
+  expect(adoptBrokerAttributionKey({ OPENSCOUT_ATTRIBUTION_KEY_FILE: file }, { onlyFor: h.baseUrl, onlyRoutes: ["GET /v1/node", "POST /v1/deliver"] })).toBe(true);
+  const fenced = await requestScoutBrokerJson(h.baseUrl, "/v1/tasks/ready/decide", { method: "POST", body, acceptErrorJson: acceptAny });
+  expect(fenced.error).toBe("operator_attribution_required");
+
+  forgetAdoptedBrokerAttributionKey();
+  expect(adoptBrokerAttributionKey({ OPENSCOUT_ATTRIBUTION_KEY_FILE: file }, { onlyFor: h.baseUrl, onlyRoutes: ["POST /v1/tasks/ready/decide"] })).toBe(true);
+  const listed = await requestScoutBrokerJson(h.baseUrl, "/v1/tasks/ready/decide", { method: "POST", body, acceptErrorJson: acceptAny });
+  expect(listed.error).toMatch(/^unknown task missing/);
+}, 20_000);

@@ -348,6 +348,9 @@ function requestBody(options: ScoutBrokerJsonRequestOptions<any>): string | unde
 const brokerAttributionAudiences = new Map<string, string>();
 let adoptedBrokerAttributionKey: string | undefined;
 let adoptedBrokerAttributionBaseUrl: string | undefined;
+let adoptedBrokerAttributionRoutes: ReadonlySet<string> | undefined;
+/** The broker refuses a proof-bearing body over 1 MiB; a fenced key leaves larger bodies unsigned. */
+const MAX_SIGNED_BODY_BYTES = 1024 * 1024;
 
 /**
  * For the operator's own long-lived surfaces (scout-web, pairing): read the
@@ -356,11 +359,14 @@ let adoptedBrokerAttributionBaseUrl: string | undefined;
  * cannot sign as the operator. Call once at startup, before spawning anything.
  * `onlyFor` limits signing to requests to that one broker base URL; requests
  * to any other URL go out as they would without an adopted key.
+ * `onlyRoutes` limits signing to the listed `"METHOD /path"` routes (exact
+ * path, query ignored); any other route, and any body over 1 MiB, goes out
+ * unsigned. Without it the adopted key signs every request.
  * Returns whether a key was adopted.
  */
 export function adoptBrokerAttributionKey(
   env: Record<string, string | undefined> = process.env,
-  options: { onlyFor?: string } = {},
+  options: { onlyFor?: string; onlyRoutes?: readonly string[] } = {},
 ): boolean {
   const keyFile = env[OPERATOR_ATTRIBUTION_HANDOFF_ENV]?.trim() || env.OPENSCOUT_ATTRIBUTION_KEY_FILE?.trim();
   delete env[OPERATOR_ATTRIBUTION_HANDOFF_ENV];
@@ -368,6 +374,7 @@ export function adoptBrokerAttributionKey(
   if (!keyFile) return false;
   adoptedBrokerAttributionKey = readLocalAdminKey(keyFile);
   adoptedBrokerAttributionBaseUrl = adoptedBrokerAttributionKey ? options.onlyFor : undefined;
+  adoptedBrokerAttributionRoutes = adoptedBrokerAttributionKey && options.onlyRoutes ? new Set(options.onlyRoutes) : undefined;
   return Boolean(adoptedBrokerAttributionKey);
 }
 
@@ -375,12 +382,21 @@ export function adoptBrokerAttributionKey(
 export function forgetAdoptedBrokerAttributionKey(): void {
   adoptedBrokerAttributionKey = undefined;
   adoptedBrokerAttributionBaseUrl = undefined;
+  adoptedBrokerAttributionRoutes = undefined;
+}
+
+function adoptedKeySigns(baseUrl: string, method: string, path: string, body: string | undefined): boolean {
+  if (adoptedBrokerAttributionBaseUrl !== undefined && adoptedBrokerAttributionBaseUrl !== baseUrl) return false;
+  if (!adoptedBrokerAttributionRoutes) return true;
+  if (body !== undefined && Buffer.byteLength(body) > MAX_SIGNED_BODY_BYTES) return false;
+  return adoptedBrokerAttributionRoutes.has(`${method.toUpperCase()} ${path.split("?")[0]}`);
 }
 
 async function withBrokerAttribution<T>(baseUrl: string, path: string, options: ScoutBrokerJsonRequestOptions<T>): Promise<ScoutBrokerJsonRequestOptions<T>> {
   if (options.headers?.["x-openscout-local-admin"]) return options;
-  const adopted = adoptedBrokerAttributionKey
-    && (adoptedBrokerAttributionBaseUrl === undefined || adoptedBrokerAttributionBaseUrl === baseUrl)
+  const method = options.method ?? (options.body === undefined ? "GET" : "POST");
+  const body = requestBody(options);
+  const adopted = adoptedBrokerAttributionKey && adoptedKeySigns(baseUrl, method, path, body)
     ? adoptedBrokerAttributionKey : undefined;
   const keyFile = adoptedBrokerAttributionKey ? undefined : process.env.OPENSCOUT_ATTRIBUTION_KEY_FILE;
   const key = adopted ?? (keyFile ? readLocalAdminKey(keyFile) : undefined);
@@ -393,8 +409,7 @@ async function withBrokerAttribution<T>(baseUrl: string, path: string, options: 
     destinationKeyId = node.card.keyId;
     brokerAttributionAudiences.set(baseUrl, destinationKeyId);
   }
-  const method = options.method ?? (options.body === undefined ? "GET" : "POST");
-  return { ...options, headers: { ...options.headers, ...signLocalAdminRequest(key, { method, path, body: requestBody(options), destinationKeyId }) } };
+  return { ...options, headers: { ...options.headers, ...signLocalAdminRequest(key, { method, path, body, destinationKeyId }) } };
 }
 
 async function requestBrokerOverHttp<T>(
