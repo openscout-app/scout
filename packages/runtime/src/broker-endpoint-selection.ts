@@ -269,6 +269,26 @@ export function homeEndpointForAgent(
   return [...candidates].sort(compareHomeEndpointPreference)[0] ?? null;
 }
 
+/**
+ * The endpoint that runs an agent's session, for admission. A Claude channel
+ * registration records which card a session's Scout plugin reports as, and
+ * its `active` state is a connection heartbeat, not a turn in progress. It
+ * must not stand in for an online endpoint that runs the session: a connected
+ * plugin would make an idle agent read as busy, and a tmux agent cannot queue.
+ */
+export function admissionEndpointForAgent(
+  snapshot: RuntimeRegistrySnapshot,
+  agentId: string,
+): AgentEndpoint | null {
+  const home = homeEndpointForAgent(snapshot, agentId);
+  if (!home || home.transport !== "claude_channel") return home;
+  const own = endpointsForAgent(snapshot, agentId)
+    .filter((endpoint) => endpoint.transport !== "claude_channel"
+      && isEndpointOnlineState(endpoint.state)
+      && !isStaleLocalEndpoint(snapshot, endpoint));
+  return [...own].sort(compareHomeEndpointPreference)[0] ?? home;
+}
+
 type RoutingEndpointIndex = {
   byAgentId: Map<string, AgentEndpoint[]>;
   bySessionAlias: Map<string, AgentEndpoint[]>;
