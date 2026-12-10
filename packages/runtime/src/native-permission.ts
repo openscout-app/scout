@@ -107,8 +107,10 @@ type Live = {
   file: string;
   sawWaiting: boolean;
   decision: Deferred<PermissionDecision>;
-  /** The allow rules Claude Code offered to keep; sent back only on an "always" decision. */
-  always: NativeAllowRuleUpdate[];
+  /** Project-scoped persistent allow rules (`localSettings` / `projectSettings`); sent back only on `"project"`. */
+  projectAlways: NativeAllowRuleUpdate[];
+  /** User-wide persistent allow rules (`userSettings`); sent back only on explicit `"user"`. */
+  userAlways: NativeAllowRuleUpdate[];
   delivered: Deferred<void>;
   ended: Deferred<string>;
   lease: ReturnType<typeof setTimeout> | null;
@@ -219,11 +221,13 @@ export class NativePermissionRequests {
 
   private formatDecision(live: Live, decision: PermissionDecision): DecidedOutcome {
     if (decision === "deny") return { state: "decided", decision: "deny" };
-    return {
-      state: "decided",
-      decision: "allow",
-      ...(decision === "project" && live.always.length ? { updatedPermissions: live.always } : {}),
-    };
+    if (decision === "project" && live.projectAlways.length) {
+      return { state: "decided", decision: "allow", updatedPermissions: live.projectAlways };
+    }
+    if (decision === "user" && live.userAlways.length) {
+      return { state: "decided", decision: "allow", updatedPermissions: live.userAlways };
+    }
+    return { state: "decided", decision: "allow" };
   }
 
   private normalizeRequestKey(ask: NativePermissionAsk): string | null {
@@ -307,20 +311,33 @@ export class NativePermissionRequests {
         return { decision: "allow", reason: claudeVerdict.reason, grant: claudeVerdict.grant };
       }
 
-      const always = nativeAllowRuleUpdates(ask.suggestions);
+      const allAlways = nativeAllowRuleUpdates(ask.suggestions);
+      const projectAlways = allAlways.filter((entry) => entry.destination === "localSettings" || entry.destination === "projectSettings");
+      const userAlways = allAlways.filter((entry) => entry.destination === "userSettings");
       const live: Live = {
         id: "", requestKey, pid: record.pid, procStart: record.procStart, sessionId: ask.sessionId,
         file: basename(record.recordPath), sawWaiting: record.status === "waiting",
-        decision: deferred(), always, delivered: deferred(), ended: deferred(), lease: null,
+        decision: deferred(), projectAlways, userAlways, delivered: deferred(), ended: deferred(), lease: null,
+      };
+      // Separate scopes explicitly: "project" writes only project/local settings,
+      // while "user" is a distinct explicit decision for ~/.claude/settings.json.
+      const decisions: PermissionDecision[] = [
+        "once",
+        ...(projectAlways.length ? ["project" as const] : []),
+        ...(userAlways.length ? ["user" as const] : []),
+        "deny",
+      ];
+      const decisionLabels: Partial<Record<PermissionDecision, string>> = {
+        ...(projectAlways.length ? { project: "Save project rule" } : {}),
+        ...(userAlways.length ? { user: "Save to user settings" } : {}),
       };
       const prompt: ManagedPermissionPrompt = {
         sessionId: ask.sessionId,
         projectRoot: ask.cwd,
         text: describeNativePermission(ask),
         version: createHash("sha256").update(JSON.stringify([ask.sessionId, record.pid, ask.toolName, ask.toolInput ?? null, requestKey ?? randomUUID()])).digest("hex"),
-        // "project" is Claude Code's own "don't ask again" rule, offered only when it suggested one that persists.
-        decisions: always.length ? ["once", "project", "deny"] : ["once", "deny"],
-        ...(always.length ? { decisionLabels: { project: "Allow always" } } : {}),
+        decisions,
+        ...(Object.keys(decisionLabels).length ? { decisionLabels } : {}),
         isCurrent: async () => !live.ended.settled,
         answer: async (decision) => {
           if (live.ended.settled) throw new Error("The session no longer waits on this request.");
@@ -348,7 +365,9 @@ export class NativePermissionRequests {
       live.id = await this.deps.permissions.raise({
         prompt, actorId, ...(claudeVerdict ? { verdict: claudeVerdict } : {}),
         native: { context, harness: ask.harness, pid: record.pid, tool: ask.toolName, display: nativePermissionDisplay(ask),
-          ...(always.length ? { alwaysRules: nativeAllowRuleLabels(always), rulePreview: nativeRulePreview(always) } : {}), ...(record.jobId ? { jobId: record.jobId } : {}) },
+          ...(projectAlways.length ? { alwaysRules: nativeAllowRuleLabels(projectAlways), rulePreview: nativeRulePreview(projectAlways) } : {}),
+          ...(userAlways.length ? { userSettingsRules: nativeAllowRuleLabels(userAlways), userRulePreview: nativeRulePreview(userAlways) } : {}),
+          ...(record.jobId ? { jobId: record.jobId } : {}) },
       });
       this.live.set(live.id, live);
       if (requestKey) this.liveByKey.set(requestKey, live);

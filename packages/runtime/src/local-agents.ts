@@ -173,6 +173,7 @@ import {
   resolveRelayAgentOrphanGraceMs,
 } from "./relay-agent-watchdog.js";
 import {
+  DEFAULT_CODEX_PERMISSION_PROFILE,
   type CodexApprovalPolicy,
   type CodexSandboxMode,
   isolatedCodexPermissionMetadata,
@@ -6251,7 +6252,7 @@ function buildLocalAgentBinding(
   // A stored card is still inspectable when its required placement is unavailable.
   const permissionMetadata = normalizedRecord.permissionProfile === "external_sandbox"
     ? { permissionProfile: "external_sandbox", permissionEnforcement: "unsupported" }
-    : isolatedCodexPermissionMetadata(normalizeLocalAgentHarness(normalizedRecord.harness), null, normalizedRecord.permissionProfile ?? "trusted_local");
+    : isolatedCodexPermissionMetadata(normalizeLocalAgentHarness(normalizedRecord.harness), null, normalizedRecord.permissionProfile ?? DEFAULT_CODEX_PERMISSION_PROFILE);
   const cardLifecycle = normalizeLocalAgentCardLifecycle(normalizedRecord.card);
   const definitionId = normalizedRecord.definitionId ?? agentId;
   const displayName = titleCaseLocalAgentName(definitionId);

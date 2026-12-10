@@ -35,12 +35,19 @@ export function assertLocalPlacement(...profiles: unknown[]): void {
   }
 }
 
+/**
+ * Default permission posture for managed Codex sessions when no profile is
+ * explicitly requested. Matches least-privilege workspace-write + on-request;
+ * `trusted_local` (danger-full-access + never) remains an explicit opt-in.
+ */
+export const DEFAULT_CODEX_PERMISSION_PROFILE: ScoutPermissionProfile = "workspace_write";
+
 export function compileCodexPermissionProfile(
   profileInput: ScoutPermissionProfile | string | null | undefined,
 ): CodexPermissionPosture {
   const profile = profileInput
-    ? parseScoutPermissionProfile(profileInput) ?? "trusted_local"
-    : "trusted_local";
+    ? parseScoutPermissionProfile(profileInput) ?? DEFAULT_CODEX_PERMISSION_PROFILE
+    : DEFAULT_CODEX_PERMISSION_PROFILE;
 
   switch (profile) {
     case "observe":

@@ -152,7 +152,7 @@ export class FirstSeenPermissionTracker {
   seed(entries: readonly ContinuationAuditEntry[]): void {
     for (const entry of entries) {
       const allowed = entry.decision === "approved"
-        || (entry.decision === "answered" && (entry.answer === "once" || entry.answer === "project"))
+        || (entry.decision === "answered" && (entry.answer === "once" || entry.answer === "project" || entry.answer === "user"))
         || (!entry.decision && entry.outcome === "sent");
       if (!allowed) continue;
       const { shapeKey } = permissionShape({

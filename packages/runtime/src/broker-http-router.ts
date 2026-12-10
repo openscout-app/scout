@@ -1528,11 +1528,11 @@ export function createBrokerHttpRouter(
     try {
       const body = await readRequestBody<{ requestId?: unknown; version?: unknown; decision?: unknown; via?: unknown }>(request);
       if (typeof body.requestId !== "string" || typeof body.version !== "string"
-        || !["once", "project", "deny"].includes(String(body.decision))) throw new Error("requestId, version, and decision (once/project/deny) are required");
+        || !["once", "project", "user", "deny"].includes(String(body.decision))) throw new Error("requestId, version, and decision (once/project/user/deny) are required");
       if (!deps.permissionService) throw new Error("Permission decisions are unavailable");
       const attribution = brokerAttributionFor({ claimedActorId: "operator", context: request.transportContext,
         personActorIds: brokerPersonActorIds(currentAttributionSnapshot()), unverifiedPeer: url.pathname.startsWith("/v1/mesh/") });
-      await deps.permissionService.decide(body.requestId, body.version, body.decision as "once" | "project" | "deny", undefined, attribution,
+      await deps.permissionService.decide(body.requestId, body.version, body.decision as "once" | "project" | "user" | "deny", undefined, attribution,
         permissionAnswerVia(body.via));
       json(response, 200, { ok: true });
     } catch (error) {
