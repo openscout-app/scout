@@ -186,6 +186,7 @@ describe("StateStorageBudget measurement and pullback", () => {
         controlPlaneLive: 10_000,
         historyPartitions: 10_000,
         runtimeCodexHome: 12_000,
+        stateArtifacts: 10_000,
         runtimeAgents: 25_000,
         devInstances: 32_000,
         logs: 15_000,
@@ -251,6 +252,7 @@ describe("StateStorageBudget measurement and pullback", () => {
         controlPlaneLive: 50_000,
         historyPartitions: 10_000,
         runtimeCodexHome: 10_000,
+        stateArtifacts: 10_000,
         runtimeAgents: 10_000,
         devInstances: 10_000,
         logs: 10_000,
@@ -298,6 +300,7 @@ describe("StateStorageBudget measurement and pullback", () => {
             controlPlaneLive: 0,
             historyPartitions: 0,
             runtimeCodexHome: 0,
+            stateArtifacts: 0,
             runtimeAgents: 0,
             devInstances: 0,
             logs: 0,
@@ -337,6 +340,7 @@ describe("StateStorageBudget measurement and pullback", () => {
             controlPlaneLive: 50_000,
             historyPartitions: 10_000,
             runtimeCodexHome: 10_000,
+            stateArtifacts: 10_000,
             runtimeAgents: 10_000,
             devInstances: 10_000,
             logs: 1_000,
@@ -350,6 +354,100 @@ describe("StateStorageBudget measurement and pullback", () => {
     expect(report?.reclaimedBytes).toBe(20_000);
     expect(controller.status().lastPrune?.reclaimedBytes).toBe(20_000);
     expect(controller.status().state).toBe("ready");
+  });
+
+  test("enforces two-stage zip+LRU on operational stateArtifacts while preserving user shows, pairing, and recent artifacts", async () => {
+    const root = makeTempDir("scout-state-artifacts-");
+    const supportDirectory = join(root, "state");
+    const controlHome = join(supportDirectory, "control-plane");
+    const now = Date.UTC(2026, 11, 10, 12, 0, 0);
+    const oldestMtime = now - 72 * 60 * 60 * 1_000;
+    const olderMtime = now - 48 * 60 * 60 * 1_000;
+    const recentMtime = now - 10 * 60 * 1_000;
+
+    // Protected user-owned media & pairing state must never be measured or pruned as stateArtifacts.
+    const userShow = join(supportDirectory, "shows", "show-1", "frame.png");
+    const pairingFile = join(supportDirectory, "pairing", "keys.json");
+    writeSizedFile(userShow, 30_000, oldestMtime);
+    writeSizedFile(pairingFile, 30_000, oldestMtime);
+
+    // Operational artifacts across supportDirectory and controlHome.
+    const oldBackup = join(controlHome, "broker-journal.jsonl.bak-enospace");
+    const oldReleaseArtifact = join(controlHome, "release-train", "run-1.bin");
+    const oldDeploymentLog = join(supportDirectory, "deployments", "dep-1.json");
+    const recentWorkArchive = join(supportDirectory, "work-archives", "active.json");
+    writeSizedFile(oldBackup, 20_000, oldestMtime);
+    writeSizedFile(oldReleaseArtifact, 15_000, olderMtime);
+    writeSizedFile(oldDeploymentLog, 12_000, olderMtime);
+    writeSizedFile(recentWorkArchive, 5_000, recentMtime);
+
+    const config: StateStorageBudgetConfig = {
+      enforce: true,
+      maxTotalBytes: 200_000,
+      warnPercent: 80,
+      runawayBytesPerHour: 100 * 1024 * 1024,
+      activeGraceMs: 2 * 60 * 60 * 1_000,
+      instanceGraceMs: 24 * 60 * 60 * 1_000,
+      staleAgentRegistrationsWarning: 1000,
+      bucketCaps: {
+        controlPlaneLive: 50_000,
+        historyPartitions: 20_000,
+        runtimeCodexHome: 20_000,
+        stateArtifacts: 18_000,
+        runtimeAgents: 20_000,
+        devInstances: 20_000,
+        logs: 20_000,
+      },
+    };
+
+    const statusBefore = await measureStateStorageBudget({ supportDirectory, controlHome }, { config, now });
+    expect(statusBefore.buckets.stateArtifacts.bytes).toBe(20_000 + 15_000 + 12_000 + 5_000);
+    expect(statusBefore.buckets.stateArtifacts.overBudget).toBe(true);
+
+    const report = await pruneStateStorageBudget({ supportDirectory, controlHome }, { config, now, dryRun: false });
+    expect(report.buckets.stateArtifacts.compressedCount).toBe(2);
+    expect(report.buckets.stateArtifacts.removedCount).toBeGreaterThanOrEqual(1);
+    expect(report.buckets.stateArtifacts.afterBytes).toBeLessThanOrEqual(18_000);
+
+    // Recent file + user shows + pairing stayed untouched.
+    expect(existsSync(recentWorkArchive)).toBe(true);
+    expect(existsSync(userShow)).toBe(true);
+    expect(existsSync(pairingFile)).toBe(true);
+    // Aged non-compressible release binary was LRU-evicted after zipping alone couldn't fit under cap.
+    expect(existsSync(oldReleaseArtifact)).toBe(false);
+  });
+
+  test("surfaces the largest non-prunable file in warnings when codex-background-home exceeds cap", async () => {
+    const root = makeTempDir("scout-codex-diag-");
+    const supportDirectory = join(root, "state");
+    const controlHome = join(supportDirectory, "control-plane");
+    const now = Date.UTC(2026, 11, 10, 12, 0, 0);
+
+    const threadHistory = join(supportDirectory, "runtime", "codex-background-home", "thread_history_1.sqlite");
+    writeSizedFile(threadHistory, 2 * 1024 * 1024, now);
+
+    const config: StateStorageBudgetConfig = {
+      enforce: true,
+      maxTotalBytes: 10 * 1024 * 1024,
+      warnPercent: 80,
+      runawayBytesPerHour: 100 * 1024 * 1024,
+      activeGraceMs: 60_000,
+      instanceGraceMs: 60_000,
+      staleAgentRegistrationsWarning: 1000,
+      bucketCaps: {
+        controlPlaneLive: 2 * 1024 * 1024,
+        historyPartitions: 2 * 1024 * 1024,
+        runtimeCodexHome: 1 * 1024 * 1024,
+        stateArtifacts: 1 * 1024 * 1024,
+        runtimeAgents: 2 * 1024 * 1024,
+        devInstances: 1 * 1024 * 1024,
+        logs: 1 * 1024 * 1024,
+      },
+    };
+
+    const status = await measureStateStorageBudget({ supportDirectory, controlHome }, { config, now });
+    expect(status.buckets.runtimeCodexHome.overBudget).toBe(true);
+    expect(status.warnings.some((w) => w.includes("thread_history_1.sqlite"))).toBe(true);
   });
 });
 
@@ -452,5 +550,61 @@ describe("compactControlPlaneSqlite", () => {
     } finally {
       check.close?.();
     }
+  });
+
+  test("enables auto_vacuum=INCREMENTAL on new history/catalog.sqlite and compacts legacy auto_vacuum=0 catalog databases", async () => {
+    const dir = makeTempDir("scout-catalog-compact-");
+    const dbPath = join(dir, "control-plane.sqlite");
+    const historyDir = join(dir, "history");
+    const catalogPath = join(historyDir, "catalog.sqlite");
+
+    // 1. Fresh ControlPlaneHistoryStore starts with auto_vacuum = 2 (INCREMENTAL).
+    const freshDir = join(dir, "fresh-history");
+    const freshStore = new ControlPlaneHistoryStore(freshDir);
+    try {
+      const freshDb = openControlPlaneSqliteDatabase(join(freshDir, "catalog.sqlite"), { readonly: true, create: false });
+      try {
+        const av = freshDb.query<Record<string, unknown>>("PRAGMA auto_vacuum").get();
+        expect(Number(av ? Object.values(av)[0] : 0)).toBe(2);
+      } finally {
+        freshDb.close?.();
+      }
+    } finally {
+      freshStore.close();
+    }
+
+    // 2. Create an already-compact control-plane.sqlite (auto_vacuum=2) alongside a legacy auto_vacuum=0 catalog.sqlite with dead freelist.
+    const cpDb = openControlPlaneSqliteDatabase(dbPath, { create: true });
+    try {
+      cpDb.exec("PRAGMA auto_vacuum = INCREMENTAL; CREATE TABLE meta (k TEXT PRIMARY KEY);");
+    } finally {
+      cpDb.close?.();
+    }
+
+    mkdirSync(historyDir, { recursive: true });
+    const catDb = openControlPlaneSqliteDatabase(catalogPath, { create: true });
+    try {
+      catDb.exec("PRAGMA auto_vacuum = NONE; CREATE TABLE records (kind TEXT, id TEXT, payload TEXT);");
+      for (let i = 0; i < 60; i++) {
+        catDb.query("INSERT INTO records (kind, id, payload) VALUES ('message', ?1, ?2)").run(`m-${i}`, "x".repeat(4000));
+      }
+      catDb.exec("DELETE FROM records WHERE id != 'm-0';");
+    } finally {
+      catDb.close?.();
+    }
+
+    const dry = await compactControlPlaneSqlite({ dbPath, catalogDbPath: catalogPath, dryRun: true, freeDiskBytes: 100 * 1024 * 1024 });
+    expect(dry.vacuumNeeded).toBe(false);
+    expect(dry.catalog?.exists).toBe(true);
+    expect(dry.catalog?.autoVacuumBefore).toBe(0);
+    expect(dry.catalog?.freelistBytesBefore).toBeGreaterThan(0);
+    expect(dry.catalog?.vacuumNeeded).toBe(true);
+
+    const live = await compactControlPlaneSqlite({ dbPath, catalogDbPath: catalogPath, dryRun: false, freeDiskBytes: 100 * 1024 * 1024 });
+    expect(live.vacuumed).toBe(false);
+    expect(live.catalog?.vacuumed).toBe(true);
+    expect(live.catalog?.autoVacuumAfter).toBe(2);
+    expect(live.catalog?.freelistBytesAfter).toBe(0);
+    expect(live.catalog?.afterBytes).toBeLessThan(live.catalog?.beforeBytes ?? 0);
   });
 });

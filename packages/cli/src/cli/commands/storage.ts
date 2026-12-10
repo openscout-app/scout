@@ -47,9 +47,10 @@ const USAGE = [
   "  OPENSCOUT_STORAGE_MAX_STATE_MB           Total state budget (default 1536)",
   "  OPENSCOUT_STORAGE_HOT_MAX_MB             Hot control-plane soft cap (default 512)",
   "  OPENSCOUT_STORAGE_HISTORY_MAX_MB         Cold history partitions cap (default 256)",
-  "  OPENSCOUT_STORAGE_RUNTIME_CODEX_MAX_MB   Codex background home cap (default 384)",
+  "  OPENSCOUT_STORAGE_RUNTIME_CODEX_MAX_MB   Codex background home cap (default 256)",
+  "  OPENSCOUT_STORAGE_ARTIFACTS_MAX_MB       Operational artifacts cap (default 192)",
   "  OPENSCOUT_STORAGE_RUNTIME_AGENTS_MAX_MB  Ephemeral session agents cap (default 192)",
-  "  OPENSCOUT_STORAGE_INSTANCES_MAX_MB       Dead dev instances cap (default 128)",
+  "  OPENSCOUT_STORAGE_INSTANCES_MAX_MB       Dead dev instances cap (default 64)",
   "  OPENSCOUT_STORAGE_LOGS_MAX_MB            Rotated service logs cap (default 64)",
   "  OPENSCOUT_STORAGE_BUDGET_ENFORCE=0       Disable automatic broker pullback",
 ].join("\n");
@@ -146,9 +147,19 @@ function renderCompactLines(report: ControlPlaneCompactReport): string[] {
     lines.push(`  Legacy events rows: ${report.legacyEventsCount}`);
     lines.push(`  Migrated briefings: ${report.migratedBriefingsConfirmed ? `${report.migratedBriefingsCount} (confirmed in web-state.sqlite)` : "not confirmed (kept)"}`);
     lines.push(`  Free disk check:    ${formatStorageBytes(report.freeDiskBytes)} available / ${formatStorageBytes(report.requiredFreeDiskBytes)} required`);
+    if (report.catalog?.exists) {
+      lines.push(`History catalog preview (${report.catalog.dbPath}):`);
+      lines.push(`  Current size:       ${formatStorageBytes(report.catalog.beforeBytes)}`);
+      lines.push(`  auto_vacuum mode:   ${avLabel(report.catalog.autoVacuumBefore)}${report.catalog.autoVacuumBefore !== 2 ? " -> would upgrade to 2 (INCREMENTAL)" : ""}`);
+      lines.push(`  Dead freelist:      ${formatStorageBytes(report.catalog.freelistBytesBefore)}`);
+      if (report.catalog.blockedReason) {
+        lines.push(`  Blocked:            ${report.catalog.blockedReason}`);
+      }
+    }
+    const anyNeeded = report.vacuumNeeded || Boolean(report.catalog?.vacuumNeeded);
     if (report.blockedReason) {
       lines.push(`  Blocked:            ${report.blockedReason}`);
-    } else if (!report.vacuumNeeded) {
+    } else if (!anyNeeded) {
       lines.push("  Status:             Already compact and on auto_vacuum=INCREMENTAL.");
     } else {
       lines.push("  Next:               Stop the Scout broker, then run `scout storage compact`.");
@@ -162,16 +173,30 @@ function renderCompactLines(report: ControlPlaneCompactReport): string[] {
   }
   if (!report.vacuumed) {
     lines.push(`Control-plane SQLite is already compact (${formatStorageBytes(report.beforeBytes)}, auto_vacuum=${avLabel(report.autoVacuumBefore)}).`);
-    return lines;
-  }
-  lines.push(
-    `Compacted control-plane.sqlite: ${formatStorageBytes(report.beforeBytes)} -> ${formatStorageBytes(report.afterBytes)} `
-    + `(-${formatStorageBytes(report.reclaimedBytes)}, auto_vacuum ${avLabel(report.autoVacuumBefore)} -> ${avLabel(report.autoVacuumAfter)}).`,
-  );
-  if (report.deletedLegacyEvents > 0 || report.deletedMigratedBriefings > 0) {
+  } else {
     lines.push(
-      `  Cleared ${report.deletedLegacyEvents} legacy event row(s) and ${report.deletedMigratedBriefings} migrated briefing row(s).`,
+      `Compacted control-plane.sqlite: ${formatStorageBytes(report.beforeBytes)} -> ${formatStorageBytes(report.afterBytes)} `
+      + `(-${formatStorageBytes(report.reclaimedBytes)}, auto_vacuum ${avLabel(report.autoVacuumBefore)} -> ${avLabel(report.autoVacuumAfter)}).`,
     );
+    if (report.deletedLegacyEvents > 0 || report.deletedMigratedBriefings > 0) {
+      lines.push(
+        `  Cleared ${report.deletedLegacyEvents} legacy event row(s) and ${report.deletedMigratedBriefings} migrated briefing row(s).`,
+      );
+    }
+  }
+  if (report.catalog?.exists) {
+    if (report.catalog.blockedReason) {
+      lines.push(`History catalog compact skipped: ${report.catalog.blockedReason}`);
+    } else if (report.catalog.vacuumed) {
+      lines.push(
+        `Compacted history/catalog.sqlite: ${formatStorageBytes(report.catalog.beforeBytes)} -> ${formatStorageBytes(report.catalog.afterBytes)} `
+        + `(-${formatStorageBytes(report.catalog.reclaimedBytes)}, auto_vacuum ${avLabel(report.catalog.autoVacuumBefore)} -> ${avLabel(report.catalog.autoVacuumAfter)}).`,
+      );
+    } else {
+      lines.push(
+        `History catalog is already compact (${formatStorageBytes(report.catalog.beforeBytes)}, auto_vacuum=${avLabel(report.catalog.autoVacuumBefore)}).`,
+      );
+    }
   }
   return lines;
 }

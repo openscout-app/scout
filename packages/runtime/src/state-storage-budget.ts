@@ -16,6 +16,7 @@ export type StateStorageBucketName =
   | "controlPlaneLive"
   | "historyPartitions"
   | "runtimeCodexHome"
+  | "stateArtifacts"
   | "runtimeAgents"
   | "devInstances"
   | "logs";
@@ -43,9 +44,10 @@ export const DEFAULT_STATE_STORAGE_BUDGET_MB = Object.freeze({
   total: 1536,
   controlPlaneLive: 512,
   historyPartitions: 256,
-  runtimeCodexHome: 384,
+  runtimeCodexHome: 256,
+  stateArtifacts: 192,
   runtimeAgents: 192,
-  devInstances: 128,
+  devInstances: 64,
   logs: 64,
   runawayPerHour: 100,
 });
@@ -174,6 +176,7 @@ const BUCKET_META: Record<StateStorageBucketName, { label: string; tier: StateSt
   controlPlaneLive: { label: "control-plane live", tier: "hot", autoPrune: false },
   historyPartitions: { label: "history partitions", tier: "cold", autoPrune: true },
   runtimeCodexHome: { label: "codex background home", tier: "cold", autoPrune: true },
+  stateArtifacts: { label: "operational artifacts", tier: "cold", autoPrune: true },
   runtimeAgents: { label: "runtime agents", tier: "cold", autoPrune: true },
   devInstances: { label: "dev instances", tier: "cold", autoPrune: true },
   logs: { label: "service logs", tier: "ephemeral", autoPrune: true },
@@ -186,6 +189,23 @@ const CODEX_PRUNABLE_SUBDIRS = [
   "tmp",
   "shell_snapshots",
 ] as const;
+
+const STATE_ARTIFACT_SUPPORT_SUBDIRS = [
+  "deployments",
+  "work-archives",
+  "world-team-history",
+  "backups",
+] as const;
+
+const STATE_ARTIFACT_CONTROL_SUBDIRS = [
+  "release-train",
+  "release-evidence",
+  "validation",
+  "request-receipts",
+  "backlog",
+] as const;
+
+const JOURNAL_BACKUP_FILENAME_RE = /^broker-journal\.jsonl\.bak-/u;
 
 const CONTROL_PLANE_LIVE_FILES = [
   "control-plane.sqlite",
@@ -238,6 +258,7 @@ export function resolveStateStorageBudgetConfig(
       controlPlaneLive: parseEnvMb(env.OPENSCOUT_STORAGE_HOT_MAX_MB, DEFAULT_STATE_STORAGE_BUDGET_MB.controlPlaneLive),
       historyPartitions: parseEnvMb(env.OPENSCOUT_STORAGE_HISTORY_MAX_MB, DEFAULT_STATE_STORAGE_BUDGET_MB.historyPartitions),
       runtimeCodexHome: parseEnvMb(env.OPENSCOUT_STORAGE_RUNTIME_CODEX_MAX_MB, DEFAULT_STATE_STORAGE_BUDGET_MB.runtimeCodexHome),
+      stateArtifacts: parseEnvMb(env.OPENSCOUT_STORAGE_ARTIFACTS_MAX_MB, DEFAULT_STATE_STORAGE_BUDGET_MB.stateArtifacts),
       runtimeAgents: parseEnvMb(env.OPENSCOUT_STORAGE_RUNTIME_AGENTS_MAX_MB, DEFAULT_STATE_STORAGE_BUDGET_MB.runtimeAgents),
       devInstances: parseEnvMb(env.OPENSCOUT_STORAGE_INSTANCES_MAX_MB, DEFAULT_STATE_STORAGE_BUDGET_MB.devInstances),
       logs: parseEnvMb(env.OPENSCOUT_STORAGE_LOGS_MAX_MB, DEFAULT_STATE_STORAGE_BUDGET_MB.logs),
@@ -262,10 +283,66 @@ function resolveBucketDirectories(paths: StateStorageBudgetPaths): Record<StateS
     controlPlaneLive: paths.controlHome,
     historyPartitions: join(paths.controlHome, "history", "partitions"),
     runtimeCodexHome: join(runtimeDirectory, "codex-background-home"),
+    stateArtifacts: paths.supportDirectory,
     runtimeAgents: join(runtimeDirectory, "agents"),
     devInstances: instancesDirectory,
     logs: logsDirectory,
   };
+}
+
+function resolveStateArtifactRoots(paths: StateStorageBudgetPaths): string[] {
+  const runtimeDirectory = paths.runtimeDirectory ?? join(paths.supportDirectory, "runtime");
+  return [
+    ...STATE_ARTIFACT_SUPPORT_SUBDIRS.map((name) => join(paths.supportDirectory, name)),
+    join(runtimeDirectory, "statusline"),
+    ...STATE_ARTIFACT_CONTROL_SUBDIRS.map((name) => join(paths.controlHome, name)),
+  ];
+}
+
+async function collectControlJournalBackups(controlHome: string): Promise<PruneCandidate[]> {
+  let entries: Dirent[];
+  try {
+    entries = await readdir(controlHome, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const results: PruneCandidate[] = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || entry.isSymbolicLink()) continue;
+    if (!JOURNAL_BACKUP_FILENAME_RE.test(entry.name)) continue;
+    const fullPath = join(controlHome, entry.name);
+    try {
+      const info = await lstat(fullPath);
+      if (info.isSymbolicLink() || !info.isFile()) continue;
+      results.push({ path: fullPath, bytes: info.size, mtimeMs: info.mtimeMs, isDirectory: false, root: controlHome });
+    } catch {
+      // Skip vanished files.
+    }
+  }
+  return results;
+}
+
+async function findLargestTopLevelFile(dir: string): Promise<{ name: string; bytes: number } | null> {
+  let entries: Dirent[];
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  let largest: { name: string; bytes: number } | null = null;
+  for (const entry of entries) {
+    if (!entry.isFile() || entry.isSymbolicLink()) continue;
+    try {
+      const info = await lstat(join(dir, entry.name));
+      if (info.isSymbolicLink() || !info.isFile()) continue;
+      if (!largest || info.size > largest.bytes) {
+        largest = { name: entry.name, bytes: info.size };
+      }
+    } catch {
+      // Ignore vanished files.
+    }
+  }
+  return largest;
 }
 
 function assertPathContained(root: string, candidate: string): boolean {
@@ -429,8 +506,9 @@ function isRotatedLogFile(name: string): boolean {
 function isCompressibleColdFile(name: string, bytes: number): boolean {
   if (bytes < MIN_COMPRESS_BYTES) return false;
   if (name.endsWith(".gz") || name.endsWith(".zip") || name.endsWith(".zst")) return false;
-  if (/\.(jsonl|json|log|txt|md|sh)$/iu.test(name)) return true;
+  if (/\.(jsonl|ndjson|json|log|txt|md|sh)$/iu.test(name)) return true;
   if (/\.log\.\d+$/iu.test(name) || /\.jsonl\.\d+$/iu.test(name)) return true;
+  if (JOURNAL_BACKUP_FILENAME_RE.test(name)) return true;
   return false;
 }
 
@@ -474,18 +552,24 @@ export async function measureStateStorageBudget(
   );
   const controlPlaneLiveBytes = liveSizes.reduce((sum, value) => sum + value, 0);
 
-  const [historyStats, codexStats, agentsStats, instancesStats, logsStats] = await Promise.all([
+  const artifactRoots = resolveStateArtifactRoots(paths);
+  const [historyStats, codexStats, agentsStats, instancesStats, logsStats, artifactDirStats, journalBackups] = await Promise.all([
     measureDirectoryStats(dirs.historyPartitions, options.signal),
     measureDirectoryStats(dirs.runtimeCodexHome, options.signal),
     measureDirectoryStats(dirs.runtimeAgents, options.signal),
     measureDirectoryStats(dirs.devInstances, options.signal),
     measureDirectoryStats(dirs.logs, options.signal),
+    Promise.all(artifactRoots.map((root) => measureDirectoryStats(root, options.signal))),
+    collectControlJournalBackups(paths.controlHome),
   ]);
+  const stateArtifactsBytes = artifactDirStats.reduce((sum, entry) => sum + entry.bytes, 0)
+    + journalBackups.reduce((sum, entry) => sum + entry.bytes, 0);
 
   const rawBytes: Record<StateStorageBucketName, number> = {
     controlPlaneLive: controlPlaneLiveBytes,
     historyPartitions: historyStats.bytes,
     runtimeCodexHome: codexStats.bytes,
+    stateArtifacts: stateArtifactsBytes,
     runtimeAgents: agentsStats.bytes,
     devInstances: instancesStats.bytes,
     logs: logsStats.bytes,
@@ -571,9 +655,19 @@ export async function measureStateStorageBudget(
   } else if (nearTotalBudget) {
     warnings.push(`state footprint ${formatStorageBytes(totalBytes)} approaching ${formatStorageBytes(config.maxTotalBytes)} cap (${Math.round((totalBytes / config.maxTotalBytes) * 100)}%)`);
   }
+  const largestCodexFile = buckets.runtimeCodexHome.overBudget
+    ? await findLargestTopLevelFile(dirs.runtimeCodexHome)
+    : null;
   for (const bucket of Object.values(buckets)) {
     if (bucket.overBudget) {
-      warnings.push(`${bucket.label} over cap (${formatStorageBytes(bucket.bytes)} / ${formatStorageBytes(bucket.maxBytes)})`);
+      if (bucket.name === "runtimeCodexHome" && largestCodexFile && largestCodexFile.bytes >= MIB) {
+        warnings.push(
+          `${bucket.label} over cap (${formatStorageBytes(bucket.bytes)} / ${formatStorageBytes(bucket.maxBytes)}; `
+          + `largest non-prunable file: ${largestCodexFile.name} ${formatStorageBytes(largestCodexFile.bytes)})`,
+        );
+      } else {
+        warnings.push(`${bucket.label} over cap (${formatStorageBytes(bucket.bytes)} / ${formatStorageBytes(bucket.maxBytes)})`);
+      }
     } else if (bucket.nearBudget) {
       warnings.push(`${bucket.label} nearing cap (${formatStorageBytes(bucket.bytes)} / ${formatStorageBytes(bucket.maxBytes)}, ${bucket.percentUsed}%)`);
     }
@@ -764,6 +858,46 @@ export async function pruneStateStorageBudget(
         options.signal?.throwIfAborted();
         if (bucketSummaries.runtimeCodexHome.afterBytes <= cap) break;
         await recordRemoval("runtimeCodexHome", candidate);
+      }
+    }
+  }
+
+  // 2b. Operational artifacts: two-stage LRU (zip aged cold artifacts at warn watermark, then evict oldest if still over cap).
+  if (before.buckets.stateArtifacts.overBudget || before.buckets.stateArtifacts.nearBudget) {
+    const cap = config.bucketCaps.stateArtifacts;
+    const warnTarget = before.buckets.stateArtifacts.warnBytes || cap;
+    const cutoffMs = now - config.activeGraceMs;
+    const candidates: PruneCandidate[] = [];
+    for (const root of resolveStateArtifactRoots(paths)) {
+      const files = await collectFilesUnder(root, () => true, options.signal);
+      for (const file of files) {
+        if (file.mtimeMs <= cutoffMs) candidates.push(file);
+      }
+    }
+    const backups = await collectControlJournalBackups(paths.controlHome);
+    for (const backup of backups) {
+      if (backup.mtimeMs <= cutoffMs) candidates.push(backup);
+    }
+    candidates.sort((a, b) => a.mtimeMs - b.mtimeMs || a.path.localeCompare(b.path));
+
+    const postZipCandidates: PruneCandidate[] = [];
+    for (const candidate of candidates) {
+      options.signal?.throwIfAborted();
+      const name = candidate.path.slice(candidate.path.lastIndexOf("/") + 1);
+      if (bucketSummaries.stateArtifacts.afterBytes > warnTarget && isCompressibleColdFile(name, candidate.bytes)) {
+        const zipped = await recordCompression("stateArtifacts", candidate);
+        postZipCandidates.push(zipped ?? candidate);
+      } else {
+        postZipCandidates.push(candidate);
+      }
+    }
+
+    if (bucketSummaries.stateArtifacts.afterBytes > cap) {
+      postZipCandidates.sort((a, b) => a.mtimeMs - b.mtimeMs || a.path.localeCompare(b.path));
+      for (const candidate of postZipCandidates) {
+        options.signal?.throwIfAborted();
+        if (bucketSummaries.stateArtifacts.afterBytes <= cap) break;
+        await recordRemoval("stateArtifacts", candidate);
       }
     }
   }
@@ -1074,6 +1208,22 @@ export class StateStorageBudgetController {
   }
 }
 
+export type CatalogSqliteCompactReport = {
+  dbPath: string;
+  exists: boolean;
+  beforeBytes: number;
+  afterBytes: number;
+  reclaimedBytes: number;
+  autoVacuumBefore: number;
+  autoVacuumAfter: number;
+  freelistBytesBefore: number;
+  freelistBytesAfter: number;
+  vacuumNeeded: boolean;
+  vacuumed: boolean;
+  requiredFreeDiskBytes: number;
+  blockedReason: string | null;
+};
+
 export type ControlPlaneCompactReport = {
   ranAt: number;
   dryRun: boolean;
@@ -1096,6 +1246,7 @@ export type ControlPlaneCompactReport = {
   freeDiskBytes: number;
   requiredFreeDiskBytes: number;
   blockedReason: string | null;
+  catalog?: CatalogSqliteCompactReport;
 };
 
 function hasSqliteTable(db: ReturnType<typeof openControlPlaneSqliteDatabase>, tableName: string): boolean {
@@ -1122,19 +1273,109 @@ function isWebStateBriefingsImportComplete(webStateDbPath: string): boolean {
   }
 }
 
+async function compactHistoryCatalogSqlite(options: {
+  catalogDbPath: string;
+  dryRun: boolean;
+  freeDiskBytes: number;
+}): Promise<CatalogSqliteCompactReport> {
+  const { catalogDbPath, dryRun, freeDiskBytes } = options;
+  if (!existsSync(catalogDbPath)) {
+    return {
+      dbPath: catalogDbPath,
+      exists: false,
+      beforeBytes: 0,
+      afterBytes: 0,
+      reclaimedBytes: 0,
+      autoVacuumBefore: 0,
+      autoVacuumAfter: 0,
+      freelistBytesBefore: 0,
+      freelistBytesAfter: 0,
+      vacuumNeeded: false,
+      vacuumed: false,
+      requiredFreeDiskBytes: 0,
+      blockedReason: null,
+    };
+  }
+
+  const beforeDbBytes = await safeFileBytes(catalogDbPath);
+  const beforeWalBytes = await safeFileBytes(`${catalogDbPath}-wal`);
+  const beforeBytes = beforeDbBytes + beforeWalBytes;
+  const requiredFreeDiskBytes = beforeBytes * 2;
+
+  const db = openControlPlaneSqliteDatabase(catalogDbPath, dryRun ? { readonly: true, create: false } : { create: false });
+  try {
+    const pragmaNumber = (name: string): number => {
+      const row = db.query<Record<string, unknown>>(`PRAGMA ${name}`).get();
+      const first = row ? Object.values(row)[0] : 0;
+      return Number(first ?? 0);
+    };
+
+    const autoVacuumBefore = pragmaNumber("auto_vacuum");
+    const pageSize = pragmaNumber("page_size") || 4096;
+    const freelistBytesBefore = pragmaNumber("freelist_count") * pageSize;
+    const vacuumNeeded = autoVacuumBefore !== 2 || freelistBytesBefore > 0;
+    const blockedReason = vacuumNeeded && freeDiskBytes < requiredFreeDiskBytes
+      ? `VACUUM needs at least ${formatStorageBytes(requiredFreeDiskBytes)} free disk (only ${formatStorageBytes(freeDiskBytes)} available)`
+      : null;
+
+    if (dryRun || !vacuumNeeded || blockedReason) {
+      return {
+        dbPath: catalogDbPath,
+        exists: true,
+        beforeBytes,
+        afterBytes: beforeBytes,
+        reclaimedBytes: 0,
+        autoVacuumBefore,
+        autoVacuumAfter: autoVacuumBefore,
+        freelistBytesBefore,
+        freelistBytesAfter: freelistBytesBefore,
+        vacuumNeeded,
+        vacuumed: false,
+        requiredFreeDiskBytes,
+        blockedReason,
+      };
+    }
+
+    db.exec("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;");
+    const autoVacuumAfter = pragmaNumber("auto_vacuum");
+    const freelistBytesAfter = pragmaNumber("freelist_count") * pageSize;
+    const afterBytes = (await safeFileBytes(catalogDbPath)) + (await safeFileBytes(`${catalogDbPath}-wal`));
+
+    return {
+      dbPath: catalogDbPath,
+      exists: true,
+      beforeBytes,
+      afterBytes,
+      reclaimedBytes: Math.max(0, beforeBytes - afterBytes),
+      autoVacuumBefore,
+      autoVacuumAfter,
+      freelistBytesBefore,
+      freelistBytesAfter,
+      vacuumNeeded,
+      vacuumed: true,
+      requiredFreeDiskBytes,
+      blockedReason: null,
+    };
+  } finally {
+    db.close?.();
+  }
+}
+
 /**
- * Safely inspect or compact `control-plane.sqlite`:
+ * Safely inspect or compact `control-plane.sqlite` and `history/catalog.sqlite`:
  * - Clears legacy zero-reader entity-echo rows from `events` (keeping
  *   event-only `mesh.bridge.lifecycle` records).
  * - Clears orphaned `briefings` rows ONLY when `web-state.sqlite` proves
  *   `control-plane-import-v1` already migrated them.
  * - Upgrades `PRAGMA auto_vacuum` from `0 (NONE)` to `2 (INCREMENTAL)` via a
- *   disk-checked `VACUUM` (requiring free disk >= 2x database size) so ongoing
- *   broker `reclaimFreelistIfOpen()` calls return freed pages to the OS.
+ *   disk-checked `VACUUM` (requiring free disk >= 2x database size) on both
+ *   `control-plane.sqlite` and `history/catalog.sqlite` so ongoing incremental
+ *   vacuum returns freed pages to the OS.
  */
 export async function compactControlPlaneSqlite(options: {
   dbPath: string;
   webStateDbPath?: string;
+  catalogDbPath?: string;
   dryRun?: boolean;
   dropLegacyEvents?: boolean;
   dropMigratedBriefings?: boolean;
@@ -1147,6 +1388,7 @@ export async function compactControlPlaneSqlite(options: {
   const dropMigratedBriefings = options.dropMigratedBriefings !== false;
   const dbPath = options.dbPath;
   const webStateDbPath = options.webStateDbPath ?? join(dirname(dbPath), "web-state.sqlite");
+  const catalogDbPath = options.catalogDbPath ?? join(dirname(dbPath), "history", "catalog.sqlite");
 
   if (!existsSync(dbPath)) {
     return {
@@ -1216,6 +1458,11 @@ export async function compactControlPlaneSqlite(options: {
       : null;
 
     if (dryRun || !vacuumNeeded || blockedReason) {
+      const catalog = await compactHistoryCatalogSqlite({
+        catalogDbPath,
+        dryRun: dryRun || Boolean(blockedReason),
+        freeDiskBytes,
+      });
       return {
         ranAt,
         dryRun,
@@ -1238,6 +1485,7 @@ export async function compactControlPlaneSqlite(options: {
         freeDiskBytes,
         requiredFreeDiskBytes,
         blockedReason,
+        ...(catalog.exists ? { catalog } : {}),
       };
     }
 
@@ -1264,6 +1512,12 @@ export async function compactControlPlaneSqlite(options: {
     const afterDbBytes = await safeFileBytes(dbPath);
     const afterWalBytes = await safeFileBytes(`${dbPath}-wal`);
     const afterBytes = afterDbBytes + afterWalBytes;
+    const reclaimedMain = Math.max(0, beforeBytes - afterBytes);
+    const catalog = await compactHistoryCatalogSqlite({
+      catalogDbPath,
+      dryRun: false,
+      freeDiskBytes: freeDiskBytes + reclaimedMain,
+    });
 
     return {
       ranAt,
@@ -1272,7 +1526,7 @@ export async function compactControlPlaneSqlite(options: {
       exists: true,
       beforeBytes,
       afterBytes,
-      reclaimedBytes: Math.max(0, beforeBytes - afterBytes),
+      reclaimedBytes: reclaimedMain,
       autoVacuumBefore,
       autoVacuumAfter,
       freelistBytesBefore,
@@ -1287,6 +1541,7 @@ export async function compactControlPlaneSqlite(options: {
       freeDiskBytes,
       requiredFreeDiskBytes,
       blockedReason: null,
+      ...(catalog.exists ? { catalog } : {}),
     };
   } finally {
     db.close?.();
