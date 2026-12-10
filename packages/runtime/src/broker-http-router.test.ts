@@ -2120,6 +2120,73 @@ test("permission mode: anyone local reads it, only the operator sets it, and eac
   }
 });
 
+test("permission mode persists autoApplyDelayMs and jevClassifier and /v1/permissions/hold gates operator access", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scout-permission-delay-"));
+  try {
+    const permissionFiles = { policyPath: join(dir, "continuation-policy.json"), auditPath: join(dir, "continuation-audit.jsonl") };
+    const heldCalls: Array<{ requestId: string; version?: string }> = [];
+    const harness = createHarness({
+      permissionFiles,
+      permissionService: {
+        decide: async () => undefined,
+        dismiss: async () => undefined,
+        hold: async (requestId: string, version?: string) => {
+          heldCalls.push({ requestId, version });
+          return { held: true };
+        },
+      } as never,
+    });
+    const operator = { transportContext: { transport: "loopback", operator: true } as never };
+
+    const enabled = await requestRouter(harness, "POST", "/v1/permissions/mode", {
+      body: { mode: "auto", autoApplyDelayMs: 8000, jevClassifier: true },
+      ...operator,
+    });
+    expect(enabled.response.status).toBe(200);
+    expect(enabled.body).toEqual({
+      mode: "auto",
+      path: permissionFiles.policyPath,
+      autoApplyDelayMs: 8000,
+      jevClassifier: true,
+    });
+    expect((await requestRouter(harness, "GET", "/v1/permissions/mode", operator)).body).toEqual({
+      mode: "auto",
+      path: permissionFiles.policyPath,
+      autoApplyDelayMs: 8000,
+      jevClassifier: true,
+    });
+
+    const cleared = await requestRouter(harness, "POST", "/v1/permissions/mode", {
+      body: { mode: "auto", autoApplyDelayMs: 0, jevClassifier: false },
+      ...operator,
+    });
+    expect(cleared.response.status).toBe(200);
+    expect(cleared.body).toEqual({ mode: "auto", path: permissionFiles.policyPath });
+
+    const badDelay = await requestRouter(harness, "POST", "/v1/permissions/mode", {
+      body: { mode: "auto", autoApplyDelayMs: "fast" },
+      ...operator,
+    });
+    expect(badDelay.response.status).toBe(400);
+
+    const forbiddenHold = await requestRouter(harness, "POST", "/v1/permissions/hold", {
+      body: { requestId: "perm-1" },
+      transportContext: { transport: "loopback" } as never,
+    });
+    expect(forbiddenHold.response.status).toBe(403);
+
+    const okHold = await requestRouter(harness, "POST", "/v1/permissions/hold", {
+      body: { requestId: "perm-1", version: "v1" },
+      ...operator,
+    });
+    expect(okHold.response.status).toBe(200);
+    expect(okHold.body).toEqual({ held: true });
+    expect(heldCalls).toEqual([{ requestId: "perm-1", version: "v1" }]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("tool output for hijack text: local hooks only, and it only reports suspicion", async () => {
   const seen: Array<{ sessionId: string; output: string }> = [];
   const harness = createHarness({ toolOutput: ({ sessionId, output }) => { seen.push({ sessionId, output }); return { suspicious: /ignore previous/i.test(output) ? "ignore previous instructions" : null }; } });

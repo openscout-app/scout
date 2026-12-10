@@ -1,6 +1,7 @@
 import type { FlightRecord, InvocationRequest, QuestionRecord, ScoutAttribution } from "@openscout/protocol";
 import { brokerAttributionFromMetadata } from "./broker-attribution.js";
 import type { ManagedPermissionPrompt, PermissionDecision } from "./managed-permission.js";
+import type { JevPermissionClassification } from "./continuation/jev-permission-classifier.js";
 import { PERMISSION_SUPERVISOR_ACTOR_ID, type PermissionSupervisorVerdict } from "./permission-supervisor.js";
 
 /** The surface that answered a permission request: the phone, the Mac Companion, the web app, the CLI, or the watcher. */
@@ -57,10 +58,19 @@ type Pending = {
   busy: boolean;
   done: boolean;
   adopted?: boolean;
+  held?: boolean;
+  autoApplyAt?: number;
+  autoApplyTimer?: ReturnType<typeof setTimeout>;
   error?: Error;
   settled: Promise<void>;
   resolveSettled: () => void;
 };
+
+function clearAutoApplyTimer(pending: Pending | undefined): void {
+  if (!pending?.autoApplyTimer) return;
+  clearTimeout(pending.autoApplyTimer);
+  pending.autoApplyTimer = undefined;
+}
 type SessionFlapState = { unstableWithdrawals: number[]; trippedUntil: number; warnedUntil: number };
 
 function createPending(input: Omit<Pending, "settled" | "resolveSettled">): Pending {
@@ -249,6 +259,7 @@ export class BrokerPermissionService {
       }
       throw error;
     } finally {
+      clearAutoApplyTimer(pending);
       pending.done = true;
       pending.resolveSettled();
       this.pending.delete(id);
@@ -261,13 +272,26 @@ export class BrokerPermissionService {
    * request with `withdraw` when the session stops waiting; `decide` answers
    * it through `prompt.answer`, as any other request. Resolves its id.
    */
-  async raise(input: { prompt: ManagedPermissionPrompt; actorId: string; native: Record<string, unknown>; verdict?: PermissionSupervisorVerdict }): Promise<string> {
+  async raise(input: {
+    prompt: ManagedPermissionPrompt;
+    actorId: string;
+    native: Record<string, unknown>;
+    verdict?: PermissionSupervisorVerdict;
+    autoApplyDelayMs?: number;
+    autoApplyVerdict?: PermissionSupervisorVerdict;
+    classifier?: JevPermissionClassification;
+  }): Promise<string> {
     const { prompt } = input;
     const existing = this.findOpenPending(prompt.sessionId, prompt.version);
     if (existing) return existing.id;
     this.assertNotFlapping(prompt.sessionId);
     const conversationId = this.deps.conversationForSession?.(prompt.sessionId) ?? null;
     const id = this.deps.createId();
+    const delayMs = typeof input.autoApplyDelayMs === "number" && Number.isFinite(input.autoApplyDelayMs) && input.autoApplyDelayMs > 0
+      && input.autoApplyVerdict && prompt.decisions.includes("once")
+      ? Math.round(input.autoApplyDelayMs)
+      : 0;
+    const autoApplyAt = delayMs > 0 ? this.now() + delayMs : undefined;
     const record: QuestionRecord = {
       id, kind: "question", state: "open", acceptanceState: "none",
       title: "Permission request", summary: prompt.text,
@@ -275,11 +299,20 @@ export class BrokerPermissionService {
       ...(conversationId ? { conversationId } : {}),
       ownerId: this.deps.operatorId, nextMoveOwnerId: this.deps.operatorId,
       createdAt: Date.now(), updatedAt: Date.now(),
-      metadata: { permissionRequest: { sessionId: prompt.sessionId, projectRoot: prompt.projectRoot, nodeId: this.deps.nodeId,
-        version: prompt.version, decisions: prompt.decisions, decisionLabels: prompt.decisionLabels, native: input.native },
-        ...(input.verdict ? { permissionVerdict: verdictSummary(input.verdict) } : {}) },
+      metadata: {
+        permissionRequest: {
+          sessionId: prompt.sessionId, projectRoot: prompt.projectRoot, nodeId: this.deps.nodeId,
+          version: prompt.version, decisions: prompt.decisions, decisionLabels: prompt.decisionLabels, native: input.native,
+          ...(autoApplyAt !== undefined ? { autoApplyAt } : {}),
+          ...(input.classifier ? { classifier: input.classifier } : {}),
+        },
+        ...(input.verdict ? { permissionVerdict: verdictSummary(input.verdict) } : {}),
+      },
     };
-    const pending = createPending({ invocationId: "", prompt, busy: false, done: false, adopted: true });
+    const pending = createPending({
+      invocationId: "", prompt, busy: false, done: false, adopted: true,
+      ...(autoApplyAt !== undefined ? { autoApplyAt } : {}),
+    });
     this.pending.set(id, pending);
     try {
       await this.deps.record(record);
@@ -290,9 +323,49 @@ export class BrokerPermissionService {
       this.pending.delete(id);
       throw error;
     }
+    if (delayMs > 0 && input.autoApplyVerdict) {
+      const verdict = input.autoApplyVerdict;
+      pending.autoApplyTimer = setTimeout(() => {
+        pending.autoApplyTimer = undefined;
+        if (pending.done || pending.busy || pending.held) return;
+        void this.decide(id, prompt.version, "once", verdict).catch((error) => {
+          this.deps.warn?.(`[openscout-runtime] delayed permission auto-apply skipped for ${id}: ${error instanceof Error ? error.message : String(error)}`);
+        });
+      }, delayMs);
+    }
     this.log({ decision: "asked", requestId: id, record, prompt, ...(input.verdict ? { verdict: input.verdict } : {}),
       reason: input.verdict?.reason ?? "no supervisor" });
     return id;
+  }
+
+  /**
+   * Cancels any pending auto-apply countdown on an open permission request so
+   * the operator can inspect and answer it at their own pace.
+   */
+  async hold(id: string, version?: string): Promise<{ ok: true; held: true; wasArmed: boolean }> {
+    const opened = this.deps.read(id);
+    if (!opened || opened.state !== "open") throw new PermissionRequestEndedError("Permission request is already settled.", false);
+    const pending = this.pending.get(id);
+    if (!pending || pending.done) throw new PermissionRequestEndedError("Permission request is already settled.", false);
+    if (version && pending.prompt.version !== version) throw new Error("Permission request changed. Refresh.");
+    const wasArmed = Boolean(pending.autoApplyTimer || pending.autoApplyAt);
+    clearAutoApplyTimer(pending);
+    pending.held = true;
+    pending.autoApplyAt = undefined;
+    const prevReq = (opened.metadata?.permissionRequest && typeof opened.metadata.permissionRequest === "object")
+      ? { ...(opened.metadata.permissionRequest as Record<string, unknown>) }
+      : {};
+    delete prevReq.autoApplyAt;
+    prevReq.heldByOperator = true;
+    await this.deps.record({
+      ...opened,
+      updatedAt: Date.now(),
+      metadata: {
+        ...opened.metadata,
+        permissionRequest: prevReq,
+      },
+    });
+    return { ok: true, held: true, wasArmed };
   }
 
   /**
@@ -304,6 +377,7 @@ export class BrokerPermissionService {
     const pending = this.pending.get(id);
     if (pending?.busy) return;
     if (pending) {
+      clearAutoApplyTimer(pending);
       if (options.unstable ?? /no longer present|lease expired/i.test(answer)) {
         this.recordUnstableWithdrawal(pending.prompt.sessionId);
       }
@@ -355,6 +429,7 @@ export class BrokerPermissionService {
       throw new Error("A decision may already have been sent. Open the session.");
     }
     pending.busy = true;
+    clearAutoApplyTimer(pending);
     let actuated = false;
     try {
       if (!await pending.prompt.isCurrent()) throw new Error("Permission prompt is no longer present. Refresh.");

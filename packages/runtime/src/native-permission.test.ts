@@ -30,6 +30,7 @@ function harness(options: {
   supervisor?: Parameters<typeof NativePermissionRequests.prototype.open>[0] extends never
     ? never
     : ConstructorParameters<typeof NativePermissionRequests>[0]["supervisor"];
+  reviewAutoContinue?: ConstructorParameters<typeof NativePermissionRequests>[0]["reviewAutoContinue"];
 } = {}) {
   const records = new Map<string, QuestionRecord>();
   let ids = 0;
@@ -51,6 +52,7 @@ function harness(options: {
     watch: (directory) => { watched.push(directory); return () => { unwatched++; }; },
     launchedByScout: async () => options.launchedByScout ?? false,
     ...(options.supervisor ? { supervisor: options.supervisor } : {}),
+    ...(options.reviewAutoContinue ? { reviewAutoContinue: options.reviewAutoContinue } : {}),
     notify: ({ requestId }) => { notified.push(requestId); },
     leaseMs: options.leaseMs ?? 60_000, deliveryTimeoutMs: options.deliveryTimeoutMs ?? 1_000,
   });
@@ -582,6 +584,44 @@ describe("native permission reattach & pre-resolved replay buffer", () => {
       expect(await h.native.wait(id, 500)).toEqual({ state: "decided", decision: "allow" });
       await deciding;
       expect(h.records.get(id)).toMatchObject({ state: "closed", answer: "once" });
+    } finally {
+      await h.native.close();
+    }
+  });
+
+  test("reviewAutoContinue can delay an auto-allow and deliver it to the waiting hook", async () => {
+    const classifier = { verdict: "reviewable" as const, confidence: 0.88, reason: "novel command shape", model: "jev-latest", latencyMs: 90 };
+    const h = harness({
+      supervisor: () => ({ act: "continue", reason: "turbo auto", risk: "workspace", grant: "mode:auto", rule: "mode:auto", list: "mode" }),
+      reviewAutoContinue: async () => ({ mode: "delay", delayMs: 40, classifier }),
+    });
+    try {
+      const result = await h.native.open(ask);
+      expect("requestId" in result).toBe(true);
+      if (!("requestId" in result)) return;
+      const req = h.records.get(result.requestId)!.metadata!.permissionRequest as Record<string, unknown>;
+      expect(typeof req.autoApplyAt).toBe("number");
+      expect(req.classifier).toEqual(classifier);
+      expect(await h.native.wait(result.requestId, 1_000)).toEqual({ state: "decided", decision: "allow" });
+    } finally {
+      await h.native.close();
+    }
+  });
+
+  test("reviewAutoContinue can hold an auto-allow for operator review without autoApplyAt", async () => {
+    const classifier = { verdict: "hold" as const, confidence: 0.94, reason: "opinionated judgment call", model: "jev-latest", latencyMs: 110 };
+    const h = harness({
+      supervisor: () => ({ act: "continue", reason: "turbo auto", risk: "unknown", grant: "mode:auto", rule: "mode:auto", list: "mode" }),
+      reviewAutoContinue: async () => ({ mode: "hold", classifier }),
+    });
+    try {
+      const result = await h.native.open(ask);
+      expect("requestId" in result).toBe(true);
+      if (!("requestId" in result)) return;
+      const req = h.records.get(result.requestId)!.metadata!.permissionRequest as Record<string, unknown>;
+      expect(req.autoApplyAt).toBeUndefined();
+      expect(req.classifier).toEqual(classifier);
+      expect(h.records.get(result.requestId)?.state).toBe("open");
     } finally {
       await h.native.close();
     }
