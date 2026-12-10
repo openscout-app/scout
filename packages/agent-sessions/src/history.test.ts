@@ -1328,5 +1328,24 @@ describe("history snapshot replay", () => {
       ["native-a", "A"],
       ["native-b", "B"],
     ]);
+
+    // 7. Codex: exact native-ID matching takes precedence over text, conflicting known IDs never collapse,
+    //    and a mirror carrying the same native ID across an assistant block keeps the opener at index 0.
+    const codexNativePriority = createHistorySessionSnapshot({
+      path: "/Users/guest/.codex/sessions/2026/06/02/rollout-2026-06-02-native-priority.jsonl",
+      content: [
+        JSON.stringify({ timestamp: "2026-06-02T16:50:00.000Z", type: "event_msg", payload: { type: "task_started", turn_id: "cx-np1" } }),
+        JSON.stringify({ timestamp: "2026-06-02T16:50:01.000Z", type: "event_msg", payload: { type: "user_message", message: "go" } }),
+        JSON.stringify({ timestamp: "2026-06-02T16:50:02.000Z", type: "event_msg", payload: { type: "user_message", id: "N2", message: "go" } }),
+        JSON.stringify({ timestamp: "2026-06-02T16:50:03.000Z", type: "response_item", payload: { type: "message", role: "user", id: "N2", content: [{ type: "input_text", text: "go" }] } }),
+        JSON.stringify({ timestamp: "2026-06-02T16:50:04.000Z", type: "response_item", payload: { type: "message", role: "user", id: "N1", content: [{ type: "input_text", text: "go" }] } }),
+        JSON.stringify({ timestamp: "2026-06-02T16:50:05.000Z", type: "event_msg", payload: { type: "agent_message", message: "working" } }),
+        JSON.stringify({ timestamp: "2026-06-02T16:50:06.000Z", type: "event_msg", payload: { type: "user_message", id: "N1", message: "go" } }),
+      ].join("\n"),
+    });
+    expect(codexNativePriority.snapshot.messages?.map((m) => [m.id, m.placement, m.index])).toEqual([
+      ["N1", "opens_turn", 0],
+      ["N2", "mid_turn", 0],
+    ]);
   });
 });

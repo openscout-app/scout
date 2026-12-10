@@ -1801,10 +1801,11 @@ class CodexHistoryParser {
   private quotaWindows: CodexQuotaWindowObservation[] = [];
   private codexHostMetadataRaw = new Set<string>();
   private turnHasOpener = false;
+  private seenCodexNativeUserIds = new Set<string>();
   private pendingCodexUserPairs: Array<{
     source: "response_item" | "event_msg";
     text: string;
-    hasNativeId: boolean;
+    nativeId: string | null;
     eventIndex: number;
   }> = [];
 
@@ -1980,13 +1981,13 @@ class CodexHistoryParser {
         const turn = this.ensureTurn(capturedAt);
         const rawText = maybeString(payload.message);
         if (rawText) {
-          const nativeId = maybeString(payload.id) ?? maybeString(record.id);
+          const nativeId = maybeString(payload.id) ?? maybeString(record.id) ?? null;
           this.emitCodexUserMessage(
             turn,
             rawText,
             capturedAt,
             nativeId ?? `user:${lineOffset}`,
-            Boolean(nativeId),
+            nativeId,
             "event_msg",
           );
         }
@@ -2069,13 +2070,13 @@ class CodexHistoryParser {
         return;
       }
       const turn = this.ensureTurn(capturedAt);
-      const nativeId = maybeString(payload.id);
+      const nativeId = maybeString(payload.id) ?? null;
       this.emitCodexUserMessage(
         turn,
         rawText,
         capturedAt,
         nativeId ?? `user:${lineOffset}`,
-        Boolean(nativeId),
+        nativeId,
         "response_item",
       );
       return;
@@ -2097,7 +2098,7 @@ class CodexHistoryParser {
     rawText: string,
     capturedAt: number,
     id: string,
-    hasNativeId: boolean,
+    nativeId: string | null,
     source: "response_item" | "event_msg",
   ): void {
     const classified = classifyHarnessPrompt("codex", rawText);
@@ -2105,20 +2106,48 @@ class CodexHistoryParser {
     if (!text) {
       return;
     }
-    const pairIndex = this.pendingCodexUserPairs.findIndex(
-      (entry) => entry.source !== source && entry.text === text,
-    );
-    if (pairIndex >= 0) {
-      const matched = this.pendingCodexUserPairs[pairIndex]!;
-      this.pendingCodexUserPairs.splice(pairIndex, 1);
-      if (hasNativeId && !matched.hasNativeId) {
-        const stored = this.events[matched.eventIndex]?.event;
-        if (stored?.event === "user:message") {
-          stored.message = boundUserMessage({ ...stored.message, id });
-        }
+
+    // 1. Exact native ID already seen in this turn (even across assistant blocks):
+    //    consume any pending counterpart and keep the original observation in place.
+    if (nativeId && this.seenCodexNativeUserIds.has(nativeId)) {
+      const exactIdx = this.pendingCodexUserPairs.findIndex(
+        (entry) => entry.source !== source && entry.nativeId === nativeId,
+      );
+      if (exactIdx >= 0) {
+        this.pendingCodexUserPairs.splice(exactIdx, 1);
       }
       return;
     }
+
+    // 2. Pair by exact native ID first, then by text ONLY when at least one side
+    //    lacks a native ID (never collapse two conflicting known native IDs).
+    let pairIndex = nativeId
+      ? this.pendingCodexUserPairs.findIndex(
+          (entry) => entry.source !== source && entry.nativeId === nativeId,
+        )
+      : -1;
+    if (pairIndex < 0) {
+      pairIndex = this.pendingCodexUserPairs.findIndex(
+        (entry) =>
+          entry.source !== source
+          && entry.text === text
+          && (!nativeId || !entry.nativeId),
+      );
+    }
+
+    if (pairIndex >= 0) {
+      const matched = this.pendingCodexUserPairs[pairIndex]!;
+      this.pendingCodexUserPairs.splice(pairIndex, 1);
+      if (nativeId && !matched.nativeId) {
+        const stored = this.events[matched.eventIndex]?.event;
+        if (stored?.event === "user:message") {
+          stored.message = boundUserMessage({ ...stored.message, id: nativeId });
+        }
+        this.seenCodexNativeUserIds.add(nativeId);
+      }
+      return;
+    }
+
     const placement = !this.turnHasOpener && this.blockIndex === 0
       ? "opens_turn"
       : "mid_turn";
@@ -2139,7 +2168,10 @@ class CodexHistoryParser {
       sessionId: this.session.id,
       message: userMessage,
     });
-    this.pendingCodexUserPairs.push({ source, text, hasNativeId, eventIndex });
+    if (nativeId) {
+      this.seenCodexNativeUserIds.add(nativeId);
+    }
+    this.pendingCodexUserPairs.push({ source, text, nativeId, eventIndex });
   }
 
   private handleReasoning(payload: Record<string, unknown>, capturedAt: number): void {
@@ -2386,6 +2418,7 @@ class CodexHistoryParser {
     this.turnCounter += 1;
     this.blockIndex = 0;
     this.turnHasOpener = false;
+    this.seenCodexNativeUserIds.clear();
     this.pendingCodexUserPairs = [];
     this.blockById.clear();
     this.toolBlockMap.clear();
@@ -2433,6 +2466,7 @@ class CodexHistoryParser {
 
     this.currentTurn = null;
     this.turnHasOpener = false;
+    this.seenCodexNativeUserIds.clear();
     this.pendingCodexUserPairs = [];
     this.blockById.clear();
     this.toolBlockMap.clear();

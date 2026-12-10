@@ -449,6 +449,15 @@ describe("session journal reducer and derived views", () => {
         at: 1020,
         payload: {
           kind: "submission",
+          message: {
+            id: "m1",
+            sessionId: "sess-1",
+            turnId: "t1",
+            index: 0,
+            at: 1020,
+            placement: "mid_turn",
+            text: "keep going",
+          },
           submission: {
             clientMessageId: "c1",
             sessionId: "sess-1",
@@ -858,7 +867,7 @@ describe("session journal reducer and derived views", () => {
         at: 1001,
         payload: {
           kind: "message",
-          message: { id: "E", sessionId: "sess-1", turnId: "t1", index: 0, at: 1001, placement: "opens_turn", text: "go", clientMessageId: "c1" },
+          message: { id: "E", sessionId: "sess-1", turnId: "t1", index: 0, at: 1001, placement: "opens_turn", text: "go", clientMessageId: "c1", provisional: true },
         },
       },
       {
@@ -882,9 +891,10 @@ describe("session journal reducer and derived views", () => {
     ]);
     expect(coalesced.session.messages).toHaveLength(1);
     expect(coalesced.session.messages?.[0]).toMatchObject({ id: "T", clientMessageId: "c1", placement: "mid_turn" });
-    expect(coalesced.submissions.c1).toMatchObject({ state: "landed", messageId: "T", outcome: "steered", proof: "id" });
+    expect(coalesced.submissions.c1).toMatchObject({ state: "landed", messageId: "T", proof: "id" });
 
-    // Authoritative owner landed receipt refines outcome/messageId without reopening terminal state.
+    // Authoritative owner landed receipt refines outcome/messageId without reopening terminal state,
+    // and a late provisional echo after snapshot restore MUST NOT downgrade T back to E or overwrite outcome.
     const refined = reduceJournal(coalesced, {
       sessionId: "sess-1",
       cursor: { epoch: "e1", seq: 5 },
@@ -898,13 +908,104 @@ describe("session journal reducer and derived views", () => {
           state: "landed",
           text: null,
           messageId: "T",
-          outcome: "duplicate",
+          outcome: "steered",
           proof: "id",
           at: 1000,
         },
       },
     }) as JournalState;
-    expect(refined.submissions.c1).toMatchObject({ state: "landed", outcome: "duplicate", text: null });
+    expect(refined.submissions.c1).toMatchObject({ state: "landed", outcome: "steered", text: null });
+
+    const afterRestoreLateEcho = applyAll(
+      restoreJournalState({
+        cursor: refined.cursor!,
+        session: refined.session,
+        submissions: Object.values(refined.submissions),
+      }),
+      [
+        {
+          sessionId: "sess-1",
+          cursor: { epoch: "e1", seq: 6 },
+          at: 1005,
+          payload: {
+            kind: "message",
+            message: { id: "E", sessionId: "sess-1", turnId: "t1", index: 0, at: 1001, placement: "opens_turn", text: "go", clientMessageId: "c1", provisional: true },
+          },
+        },
+        {
+          sessionId: "sess-1",
+          cursor: { epoch: "e1", seq: 7 },
+          at: 1006,
+          payload: {
+            kind: "message",
+            message: { id: "T", sessionId: "sess-1", turnId: "t1", index: 1, at: 1002, placement: "mid_turn", text: "go" },
+          },
+        },
+      ],
+    );
+    expect(afterRestoreLateEcho.session.messages).toHaveLength(1);
+    expect(afterRestoreLateEcho.session.messages?.[0]).toMatchObject({ id: "T", clientMessageId: "c1" });
+    expect(afterRestoreLateEcho.submissions.c1).toMatchObject({ state: "landed", messageId: "T", outcome: "steered" });
+
+    // Unresolved landed.messageId (without prior or inline message) triggers resync instead of vanishing bubble.
+    const pendingState = applyAll(createJournalState(makeSession()), [
+      {
+        sessionId: "sess-1",
+        cursor: { epoch: "e1", seq: 1 },
+        at: 1000,
+        payload: {
+          kind: "submission",
+          submission: { clientMessageId: "c-miss", sessionId: "sess-1", intent: "steer", state: "dispatched", text: "must not vanish", at: 1000 },
+        },
+      },
+    ]);
+    expect(reduceJournal(pendingState, {
+      sessionId: "sess-1",
+      cursor: { epoch: "e1", seq: 2 },
+      at: 1001,
+      payload: {
+        kind: "submission",
+        submission: {
+          clientMessageId: "c-miss",
+          sessionId: "sess-1",
+          intent: "steer",
+          state: "landed",
+          text: null,
+          messageId: "missing-msg",
+          outcome: "steered",
+          proof: "text",
+          at: 1000,
+        },
+      },
+    })).toBe("resync");
+
+    // Snapshot restore remaps coalesced message IDs on landed submissions and rejects unresolved references.
+    const remappedRestore = restoreJournalState({
+      cursor: { epoch: "e1", seq: 4 },
+      session: {
+        session: makeSession("sess-1"),
+        turns: [],
+        messages: [
+          { id: "E", sessionId: "sess-1", turnId: null, index: 0, at: 100, placement: "opens_turn", text: "go", clientMessageId: "c1", provisional: true },
+          { id: "T", sessionId: "sess-1", turnId: null, index: 0, at: 101, placement: "opens_turn", text: "go", clientMessageId: "c1" },
+        ],
+      },
+      submissions: [
+        { clientMessageId: "c1", sessionId: "sess-1", intent: "steer", state: "landed", text: null, messageId: "E", outcome: "started", proof: "id", at: 100 },
+      ],
+    });
+    expect(remappedRestore.session.messages).toHaveLength(1);
+    expect(remappedRestore.submissions.c1).toMatchObject({ state: "landed", messageId: "T" });
+
+    expect(() =>
+      restoreJournalState({
+        cursor: { epoch: "e1", seq: 4 },
+        session: { session: makeSession("sess-1"), turns: [], messages: [] },
+        submissions: [
+          { clientMessageId: "c1", sessionId: "sess-1", intent: "steer", state: "landed", text: null, messageId: "missing", outcome: "started", proof: "text", at: 100 },
+        ],
+      }),
+    ).toThrow(RangeError);
 
     // 2. Snapshot restore strips foreign session messages so later dispatch cannot land against session B.
     const restored = restoreJournalState({

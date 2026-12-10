@@ -18,7 +18,7 @@ import {
   utf8ByteLength,
 } from "./normalizer.js";
 import type { BlockState, SessionState, TurnState } from "../state.js";
-import { cloneSessionState, upsertUserMessage } from "../state.js";
+import { cloneSessionState, coalesceUserMessages, upsertUserMessage } from "../state.js";
 
 // ---------------------------------------------------------------------------
 // Cursor
@@ -60,6 +60,8 @@ export interface UserMessage {
   prompt?: ClassifiedPrompt;
   /** Set whenever the writer/transport knew Scout's clientMessageId. */
   clientMessageId?: string;
+  /** True for temporary pre-transcript echoes; canonical observations omit or set false. */
+  provisional?: boolean;
 }
 
 const MAX_PROMPT_PART_CHARS = 1200;
@@ -270,7 +272,7 @@ export type JournalPayload =
   | { kind: "turn"; turnId: string; status: TurnState["status"] }
   | { kind: "block"; block: Block }
   | { kind: "message"; message: UserMessage }
-  | { kind: "submission"; submission: Submission };
+  | { kind: "submission"; submission: Submission; message?: UserMessage };
 
 export interface JournalEntry {
   sessionId: string;
@@ -360,7 +362,10 @@ function entryMatchesSession(sessionId: string, entry: JournalEntry): boolean {
     case "message":
       return entry.payload.message.sessionId === sessionId;
     case "submission":
-      return entry.payload.submission.sessionId === sessionId;
+      return (
+        entry.payload.submission.sessionId === sessionId
+        && (entry.payload.message === undefined || entry.payload.message.sessionId === sessionId)
+      );
     case "turn":
     case "block":
       return true;
@@ -385,16 +390,16 @@ export function restoreJournalState(snapshot: JournalSnapshot): JournalState {
   }
   const session = cloneSessionState(snapshot.session);
   const sessionId = session.session.id;
-  const rawMessages = session.messages ?? [];
-  let filteredMessages: UserMessage[] = [];
-  for (const message of rawMessages) {
-    if (message.sessionId !== sessionId) continue;
-    filteredMessages = upsertUserMessage(filteredMessages, message).messages;
-  }
+  const { messages: filteredMessages, idRemap } = coalesceUserMessages(
+    session.messages ?? [],
+    sessionId,
+  );
   session.messages = filteredMessages;
 
+  const messageById = new Map<string, UserMessage>();
   const messageByClientId = new Map<string, UserMessage>();
   for (const message of filteredMessages) {
+    messageById.set(message.id, message);
     if (message.clientMessageId) {
       messageByClientId.set(message.clientMessageId, message);
     }
@@ -410,6 +415,20 @@ export function restoreJournalState(snapshot: JournalSnapshot): JournalState {
         submissions[sub.clientMessageId] = toLandedFromMessage(sub, matched);
         continue;
       }
+      submissions[sub.clientMessageId] = sub;
+      continue;
+    }
+    if (sub.state === "landed") {
+      const remappedId = idRemap.get(sub.messageId) ?? sub.messageId;
+      if (!messageById.has(remappedId)) {
+        throw new RangeError(
+          `Landed submission ${sub.clientMessageId} references missing message ${remappedId}.`,
+        );
+      }
+      submissions[sub.clientMessageId] = remappedId !== sub.messageId
+        ? { ...sub, messageId: remappedId }
+        : sub;
+      continue;
     }
     submissions[sub.clientMessageId] = sub;
   }
@@ -567,22 +586,16 @@ export function reduceJournal(
             ...state.submissions,
             [clientMessageId]: toLandedFromMessage(existingSub, merged),
           };
-        } else if (existingSub && existingSub.state === "landed") {
-          const idUpdated = replacedIds.includes(existingSub.messageId);
-          const inferredOutcome = merged.placement === "mid_turn" ? "steered" : "started";
-          const outcomeRefined = existingSub.proof === "id"
-            && existingSub.outcome !== "duplicate"
-            && existingSub.outcome !== inferredOutcome;
-          if (idUpdated || outcomeRefined) {
-            nextSubmissions = {
-              ...state.submissions,
-              [clientMessageId]: {
-                ...existingSub,
-                messageId: idUpdated ? merged.id : existingSub.messageId,
-                outcome: outcomeRefined ? inferredOutcome : existingSub.outcome,
-              },
-            };
-          }
+        } else if (existingSub && existingSub.state === "landed" && replacedIds.includes(existingSub.messageId)) {
+          // Only repoint messageId when an echo row coalesced into a canonical row;
+          // never let passive message observations overwrite an authoritative owner outcome.
+          nextSubmissions = {
+            ...state.submissions,
+            [clientMessageId]: {
+              ...existingSub,
+              messageId: merged.id,
+            },
+          };
         }
       }
 
@@ -598,19 +611,47 @@ export function reduceJournal(
 
     case "submission": {
       const incoming = snapshotNormalizedValue(entry.payload.submission);
-      const existing = state.submissions[incoming.clientMessageId];
+      let nextMessages = state.session.messages ?? [];
+      let messagesChanged = false;
+      let nextSubmissions = state.submissions;
+
+      if (entry.payload.message) {
+        const upserted = upsertUserMessage(nextMessages, entry.payload.message);
+        nextMessages = upserted.messages;
+        messagesChanged = true;
+        if (upserted.replacedIds.length > 0 && upserted.merged.clientMessageId) {
+          const linked = nextSubmissions[upserted.merged.clientMessageId];
+          if (linked && linked.state === "landed" && upserted.replacedIds.includes(linked.messageId)) {
+            nextSubmissions = {
+              ...nextSubmissions,
+              [linked.clientMessageId]: { ...linked, messageId: upserted.merged.id },
+            };
+          }
+        }
+      }
+
+      const existing = nextSubmissions[incoming.clientMessageId];
       if (!canTransitionSubmission(existing, incoming)) {
         return {
           cursor: nextCursor,
-          session: state.session,
-          submissions: state.submissions,
+          session: messagesChanged ? { ...state.session, messages: nextMessages } : state.session,
+          submissions: nextSubmissions,
         };
+      }
+
+      // Require the referenced message to exist (already observed or delivered
+      // atomically with this entry) before accepting a landed transition.
+      if (incoming.state === "landed") {
+        const hasTarget = nextMessages.some((message) => message.id === incoming.messageId);
+        if (!hasTarget) {
+          return "resync";
+        }
       }
 
       let resolved: Submission = incoming;
       if (isActiveSubmission(incoming)) {
         const sessionId = state.session.session.id;
-        const matched = (state.session.messages ?? []).find(
+        const matched = nextMessages.find(
           (message) =>
             message.sessionId === sessionId
             && message.clientMessageId === incoming.clientMessageId,
@@ -622,9 +663,9 @@ export function reduceJournal(
 
       return {
         cursor: nextCursor,
-        session: state.session,
+        session: messagesChanged ? { ...state.session, messages: nextMessages } : state.session,
         submissions: {
-          ...state.submissions,
+          ...nextSubmissions,
           [resolved.clientMessageId]: resolved,
         },
       };
