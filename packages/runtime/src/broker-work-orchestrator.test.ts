@@ -225,6 +225,9 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
     expect(started.status).toBe(200);
     expect(started.body.workers.length).toBe(2);
     expect(started.body.workers.map((w) => w.flightId)).toEqual(["flt-1", "flt-2"]);
+    // Each stage carries the swarm's title, so clients need not name it from a prompt.
+    expect(started.body.title).toBeTruthy();
+    expect(deliveries.map((d) => d.invocationMetadata?.workPlanTitle)).toEqual([started.body.title, started.body.title]);
     expect(started.body.synthesizer?.state).toBe("planned");
     expect(workItems.get(started.body.workId)?.state).toBe("working");
 
