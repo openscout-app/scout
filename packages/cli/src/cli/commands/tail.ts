@@ -195,6 +195,12 @@ export function parseTailCommandOptions(args: string[]): ScoutTailCommandOptions
       limit = parseLimit(arg.slice("--limit=".length));
       continue;
     }
+    if (/^--(conversation|channel|room|flight)(=|$)/.test(arg)) {
+      throw new ScoutCliError(
+        `scout tail follows harness sessions, not conversations, so it has no ${arg.split("=")[0]} option. `
+        + "Read a conversation with `scout room read <channel-id>`, or follow one session with `scout tail --session <id>`.",
+      );
+    }
     if (arg.startsWith("-")) {
       throw new ScoutCliError(`unknown tail option: ${arg}`);
     }

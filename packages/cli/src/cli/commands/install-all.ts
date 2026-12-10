@@ -407,11 +407,15 @@ export function resolveInstalledScoutdBinary(packageDirectory: string): string {
 function serviceRunsPackage(deps: Resolved, service: ServiceFile, packageDirectory: string): boolean {
   const owner = serviceOwner(service);
   const daemon = service.daemon;
-  const platformPackageDirectory = join(dirname(packageDirectory), SCOUTD_PLATFORM_PACKAGE);
+  // scoutd ships in a per-platform sibling package (@openscout/scoutd-<os>-<arch>).
+  // Accept any of them rather than one hard-coded name: an updater that knows
+  // only today's layout must not call tomorrow's a failed move.
+  const scopeDirectory = dirname(packageDirectory);
   const daemonInsidePackage = Boolean(
     daemon && (
       isInsideDirectory(daemon, packageDirectory, deps.realPath)
-      || isInsideDirectory(daemon, platformPackageDirectory, deps.realPath)
+      || (basename(dirname(dirname(daemon))).startsWith("scoutd-")
+        && isInsideDirectory(daemon, scopeDirectory, deps.realPath))
     ),
   );
   return Boolean(owner && isInsideDirectory(owner, packageDirectory, deps.realPath))

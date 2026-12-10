@@ -4,7 +4,7 @@ import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { runComputerDoctorCommand } from "./computer-doctor.ts";
 import { runComputerPolicyCommand } from "./computer-policy.ts";
-import { COMPUTER_START_HINT, runComputerStartCommand } from "./computer-start.ts";
+import { COMPUTER_START_HINT, runComputerRestartCommand, runComputerStartCommand } from "./computer-start.ts";
 import { runComputerVerifyCommand } from "./computer-verify.ts";
 
 const COMPUTER_HELP = `scout computer — Scout Computer: computer use on this host, under a lease
@@ -12,6 +12,7 @@ const COMPUTER_HELP = `scout computer — Scout Computer: computer use on this h
 Usage:
   scout computer status [--json]
   scout computer start [--no-wait] [--timeout <seconds>] [--json]
+  scout computer restart [--timeout <seconds>] [--json]   Quit and start again, e.g. after granting Accessibility
   scout computer policy [show|check|allow|deny|remove|reset] [--json]
   scout computer doctor [--strict] [--json]
   scout computer drive status [--json]
@@ -182,6 +183,7 @@ async function runComputerCommandWith(
   }
 
   if (subcommand === "start") return runComputerStartCommand(context, args.slice(1), client);
+  if (subcommand === "restart") return runComputerRestartCommand(context, args.slice(1), client);
   if (subcommand === "policy") return runComputerPolicyCommand(context, args.slice(1));
   if (subcommand === "doctor") return runComputerDoctorCommand(context, args.slice(1), client);
   if (subcommand === "verify") return runComputerVerifyCommand(context, args.slice(1), client);

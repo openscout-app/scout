@@ -60,6 +60,13 @@ export function diagnoseRefusal(http: ScoutMeshRefusal): ScoutMeshFix | null {
  * has not yet read this machine's hybrid card.
  */
 export function diagnosePostQuantumRefusal(text: string): ScoutMeshFix | null {
+  if (/peer_not_post_quantum: .* has not published a post-quantum key/.test(text)) {
+    return {
+      cause: "it runs a post-quantum Scout but has not published its post-quantum key yet",
+      next: "scout restart",
+      fixOn: "that machine",
+    };
+  }
   if (/peer_not_post_quantum/.test(text)) {
     const version = /Scout (\S+) on /.exec(text)?.[1];
     return {

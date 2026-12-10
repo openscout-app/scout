@@ -4,8 +4,11 @@ import { createScoutCommandContext, type ScoutCommandContext } from "../context.
 import { ScoutCliError } from "../errors.ts";
 import {
   resolveScoutComputerBundle,
+  runComputerRestartCommand,
   runComputerStartCommand,
+  stopScoutComputer,
   type ComputerStartDependencies,
+  type ComputerStopDependencies,
 } from "./computer-start.ts";
 import { runComputerCommand } from "./computer.ts";
 
@@ -204,5 +207,42 @@ describe("scout computer start", () => {
         makeDeps({ platform: "linux" }),
       ),
     ).rejects.toBeInstanceOf(ScoutCliError);
+  });
+});
+
+describe("scout computer restart", () => {
+  test("stops the running process, escalating to SIGKILL past the grace period", async () => {
+    let clock = 0;
+    const signals: string[] = [];
+    const stopped = await stopScoutComputer({
+      listPids: async () => [42],
+      signal: (pid, signal) => { signals.push(`${pid}:${signal}`); },
+      sleep: async (ms) => { clock += ms; },
+      now: () => clock,
+    }, 1_000);
+    expect(stopped).toEqual([42]);
+    expect(signals).toEqual(["42:SIGTERM", "42:SIGKILL"]);
+  });
+
+  test("starts Scout Computer again once the old process has exited", async () => {
+    const { context, lines } = makeContext();
+    let running = [7];
+    const launched: string[] = [];
+    const client = {
+      status: async () => ({ available: false, agentConnected: false }),
+      start: undefined,
+    } as unknown as Pick<ScoutComputerClient, "status" | "start">;
+    const bundle = "/Applications/Scout.app/Contents/Library/LoginItems/ScoutComputer.app";
+    const stop: Partial<ComputerStopDependencies> = {
+      listPids: async () => running,
+      signal: (pid, signal) => { if (signal === "SIGTERM") running = running.filter((p) => p !== pid); },
+    };
+    await runComputerRestartCommand(context, ["--no-wait"], client, { ...stop, ...makeDeps({
+      isDirectory: async (path) => path === bundle,
+      isExecutable: async (path) => path.startsWith(bundle),
+      launchBundle: async (path) => { launched.push(path); },
+    }) });
+    expect(lines[0]).toBe("Stopped Scout Computer (pid 7).");
+    expect(launched).toEqual([bundle]);
   });
 });

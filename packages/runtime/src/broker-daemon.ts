@@ -459,7 +459,7 @@ import { LazyControlPlaneStore } from "./lazy-control-plane-store.js";
 import {
   buildSignedNodeCard,
   type SignedNodeCard,
-  loadOrCreateNodeIdentity,
+  ensureNodeIdentityPqSigning,
   nodeFingerprint,
   nodeKeyId,
   resolveStableLocalNodeId,
@@ -826,8 +826,10 @@ const agentRosterService = routeAliasDatabase
 // ─── Mesh trust cone: node identity, ingress gate, enrollment ─────────────
 // (docs/proposals/mesh-trust-cone.md). The long-term Ed25519 identity anchors
 // everything: the gate verifies peer signatures against it, and enrollment
-// publishes cards signed by it.
-const nodeIdentity = loadOrCreateNodeIdentity();
+// publishes cards signed by it. An identity minted before 0.7.2 has no ML-DSA-65
+// key, and every post-quantum peer refuses its card; the broker owns the
+// identity, so it attaches one here (the Ed25519 key and keyId are unchanged).
+const nodeIdentity = ensureNodeIdentityPqSigning();
 const nodeIdentityKeyId = nodeKeyId(nodeIdentity.publicKey);
 const nodeIdentityFingerprint = nodeFingerprint(nodeIdentity.publicKey);
 const readWorkloadSigningJwks = createWorkloadSigningJwksReader();
@@ -3316,7 +3318,8 @@ async function createProjectSessionForDelivery(
       throw new RetryablePreEffectFailure(
         `--on ${host}: no mesh machine by that name.`
         + (resolution.knownHosts.length ? ` Known machines: ${resolution.knownHosts.join(", ")}.` : " This broker knows no mesh peers yet.")
-        + " See them with `scout machines`.",
+        + " --on starts work only on machines in this mesh; signing in to the same account does not add a machine."
+        + ` If ${host} runs Scout, join it with \`scout mesh enroll ${host}\`, then see it in \`scout machines\`.`,
       );
     }
     if (resolution.kind === "not_trusted") {

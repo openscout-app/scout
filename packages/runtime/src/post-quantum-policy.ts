@@ -116,9 +116,24 @@ export type PeerNotPostQuantumDetail = {
   requirement?: string;
 };
 
+function versionAtLeast(version: string, minimum: string): boolean {
+  const parse = (value: string) => value.replace(/^v/, "").split(/[.-]/).slice(0, 3).map((part) => Number.parseInt(part, 10) || 0);
+  const [a, b] = [parse(version), parse(minimum)];
+  for (let index = 0; index < 3; index += 1) {
+    if (a[index]! !== b[index]!) return a[index]! > b[index]!;
+  }
+  return true;
+}
+
 /** One sentence the operator can act on. Always starts with the code. */
 export function peerNotPostQuantumMessage(detail: PeerNotPostQuantumDetail): string {
   const who = detail.peerVersion ? `Scout ${detail.peerVersion} on ${detail.peer}` : detail.peer;
+  // A peer already on a post-quantum release that still has no key is running
+  // an identity minted before 0.7.2; restarting its runtime attaches one.
+  if (!detail.upgrade && detail.peerVersion && versionAtLeast(detail.peerVersion, POST_QUANTUM_MIN_SCOUT_VERSION)) {
+    return `${PEER_NOT_POST_QUANTUM}: ${who} has not published a post-quantum key yet (${detail.reason}); `
+      + "run `scout restart` on that machine so its runtime attaches one, then retry.";
+  }
   const upgrade = detail.upgrade
     ?? `run \`${POST_QUANTUM_UPGRADE_COMMAND}\` on that machine`;
   const requirement = detail.requirement ?? `Scout ${POST_QUANTUM_MIN_SCOUT_VERSION} or newer`;
