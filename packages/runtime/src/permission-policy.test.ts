@@ -3,8 +3,14 @@ import { describe, expect, test } from "bun:test";
 import { compileCodexPermissionProfile, isolatedCodexPermissionMetadata } from "./permission-policy.js";
 
 describe("permission policy", () => {
-  test("keeps legacy Codex posture unless a profile is requested", () => {
+  test("defaults unspecified Codex posture to workspace-write + on-request, keeping trusted_local opt-in", () => {
     expect(compileCodexPermissionProfile(undefined)).toMatchObject({
+      profile: "workspace_write",
+      approvalPolicy: "on-request",
+      sandbox: "workspace-write",
+      enforcement: "native",
+    });
+    expect(compileCodexPermissionProfile("trusted_local")).toMatchObject({
       profile: "trusted_local",
       approvalPolicy: "never",
       sandbox: "danger-full-access",

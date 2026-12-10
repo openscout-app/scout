@@ -29,7 +29,7 @@ import {
   turboPermissionScopes,
 } from "./continuation/rules.js";
 import { absolutePath, agentConfigTarget, autoProjectRoot, readFiles, scoutPolicyTarget, secretTarget, shellSegments, writtenFiles } from "./continuation/shell.js";
-import type { PermissionSignalName, PermissionSignals } from "./continuation/signals.js";
+import { AUDIT_ONLY_SIGNALS, type PermissionSignalName, type PermissionSignals } from "./continuation/signals.js";
 
 export const PERMISSION_SUPERVISOR_ACTOR_ID = "permission-supervisor";
 
@@ -131,8 +131,11 @@ function withRules(
       && (hit.signal !== "download-execute" || hit.inCall === true);
     if (hit && !settled) {
       const named = { signal: hit.signal, signalLine: hit.line, ...(hit.source ? { signalSource: hit.source } : {}) };
-      // Turbo names a call signal on the record but does not hold the call for it.
-      const passed = turbo && TURBO_PASSED_SIGNALS.has(hit.signal);
+      // Audit-only signals (cumulative-risk, secret-egress, trifecta, denial-burst)
+      // and Turbo-passed call signals label the verdict for telemetry without
+      // interrupting an otherwise in-policy call.
+      const auditOnly = AUDIT_ONLY_SIGNALS.has(hit.signal);
+      const passed = auditOnly || (turbo && TURBO_PASSED_SIGNALS.has(hit.signal));
       verdict = decided.act === "continue" && !passed
         ? { ...decided, act: "notify", level: undefined, reason: `signal ${hit.signal}: ${hit.line}`, held: true, ...named }
         : { ...decided, ...named };
@@ -549,6 +552,10 @@ function classifyPermissionCommandRisk(rawCommand: string | null, inProject?: Pr
   const command = rawCommand && inProject ? localizeProjectCommand(rawCommand, inProject, cwd) : rawCommand;
   const risk = classifyContinuationRisk(command);
   if (!command) return risk;
+  // Never downgrade an already-classified destructive or secrets command to
+  // `unknown` when single-command tokenization or path checks fail (for example
+  // `rm -rf /tmp/x`, `cat ~/.ssh/id_ed25519`, or chained destructive commands).
+  if (risk === "destructive" || risk === "secrets") return risk;
   const words = safeSingleCommandWords(command);
   if (!words) return "unknown";
   const pathWords = words.filter((word, index) => !HTTP_URL.test(word) || !remoteHttpOperand(words, index));

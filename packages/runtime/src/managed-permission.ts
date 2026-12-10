@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { InvocationRequest } from "@openscout/protocol";
 import type { PermissionSupervisorVerdict } from "./permission-supervisor.js";
 
-export type PermissionDecision = "once" | "project" | "deny";
+export type PermissionDecision = "once" | "project" | "user" | "deny";
 export type ManagedPermissionPrompt = {
   sessionId: string;
   projectRoot: string;

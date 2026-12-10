@@ -109,7 +109,7 @@ describe("native session permission requests", () => {
     const id = result.requestId;
     const request = h.records.get(id)!.metadata!.permissionRequest as { version: string; decisions: string[]; decisionLabels: unknown; native: { alwaysRules?: string[]; rulePreview?: string[] } };
     expect(request.decisions).toEqual(["once", "project", "deny"]);
-    expect(request.decisionLabels).toEqual({ project: "Allow always" });
+    expect(request.decisionLabels).toEqual({ project: "Save project rule" });
     expect(request.native.alwaysRules).toEqual(["Bash(rm -rf dist)"]);
     expect(request.native.rulePreview).toEqual(["Local project settings · Bash(rm -rf dist)"]);
     const poll = h.native.wait(id, 5_000);

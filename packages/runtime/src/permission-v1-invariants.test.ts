@@ -12,6 +12,7 @@ import {
 import { parseContinuationDialog } from "./continuation/dialog.js";
 import type { ContinuationPolicyFile } from "./continuation/grants.js";
 import { agentConfigTarget, autoProjectRoot } from "./continuation/shell.js";
+import { PermissionSignals } from "./continuation/signals.js";
 import {
   classifyTmuxDispatchGuard,
   claudePermissionModeArgsForProject,
@@ -19,6 +20,7 @@ import {
 } from "./local-agents.js";
 import type { ManagedPermissionPrompt } from "./managed-permission.js";
 import { NativePermissionRequests, type NativePermissionAsk } from "./native-permission.js";
+import { compileCodexPermissionProfile } from "./permission-policy.js";
 import { decideNativeToolSupervisor } from "./permission-supervisor.js";
 import { hasUnboundedTmuxPermissionDialog, parseTmuxPermission, tmuxPermissionPrompt } from "./tmux-permission.js";
 
@@ -547,5 +549,159 @@ describe("Permission v1 invariants (storm prevention, structured hooks, and clea
     expect(claudePermissionModeArgsForProject("/workspace/silent", [], policy)).toEqual([]);
     expect(claudePermissionModeArgsForProject("/workspace/ungranted", [], policy)).toEqual([]);
     expect(claudePermissionModeArgsForProject("/workspace/ws", ["--permission-mode", "plan"], policy)).toEqual([]);
+  });
+
+  test("unspecified Codex posture defaults to workspace-write + on-request, keeping trusted_local opt-in", () => {
+    expect(compileCodexPermissionProfile(undefined)).toMatchObject({
+      profile: "workspace_write",
+      sandbox: "workspace-write",
+      approvalPolicy: "on-request",
+    });
+    expect(compileCodexPermissionProfile("trusted_local")).toMatchObject({
+      profile: "trusted_local",
+      sandbox: "danger-full-access",
+      approvalPolicy: "never",
+    });
+  });
+
+  test("destructive and secret commands never downgrade to unknown on path or compound-command checks (even in Turbo)", () => {
+    const turboPolicy: ContinuationPolicyFile = {
+      allowModel: false,
+      defaultMode: "auto",
+      grants: [{ scope: "project", path: "/workspace/app", level: "workspace" }],
+    };
+    const rmOutside = decideNativeToolSupervisor({
+      projectRoot: "/workspace/app",
+      cwd: "/workspace/app",
+      toolName: "Bash",
+      toolInput: { command: "rm -rf /tmp/scratch && echo done" },
+    }, turboPolicy);
+    expect(rmOutside.act).not.toBe("continue");
+    expect(rmOutside.risk).toBe("destructive");
+
+    const secretRead = decideNativeToolSupervisor({
+      projectRoot: "/workspace/app",
+      cwd: "/workspace/app",
+      toolName: "Bash",
+      toolInput: { command: "cat ~/.ssh/id_ed25519" },
+    }, turboPolicy);
+    expect(secretRead.act).not.toBe("continue");
+    expect(secretRead.risk).toBe("secrets");
+  });
+
+  test("2>/dev/null, unexecuted asks, and unattended closed rows never poison signals; audit-only heuristics label without holding", () => {
+    const signals = new PermissionSignals({ now: () => 1_000_000 });
+    // Repeated curl ... 2>/dev/null must NEVER add "downloaded null" risk points.
+    for (let i = 0; i < 4; i++) {
+      signals.observe("s1", {
+        tool: "Bash",
+        command: "curl -sf http://127.0.0.1:43110/health 2>/dev/null",
+        project: "/workspace/app",
+        cwd: "/workspace/app",
+      }, "approved");
+    }
+    expect(signals.riskScore("s1").score).toBe(0);
+
+    // Unexecuted `asked` calls and unattended `closed` audit rows never add risk or secret reads.
+    signals.observe("s1", { tool: "Read", path: "/workspace/app/.env", project: "/workspace/app", cwd: "/workspace/app" }, "asked");
+    signals.seed([{
+      at: 999_000,
+      sessionId: "s1",
+      projectRoot: "/workspace/app",
+      tool: "Read",
+      command: "/workspace/app/.env",
+      decision: "closed",
+    }]);
+    expect(signals.riskScore("s1").score).toBe(0);
+
+    // Even when a session genuinely accumulates risk, audit-only heuristics label
+    // an in-policy call without turning `continue` into a `held` interrupt.
+    const policy: ContinuationPolicyFile = {
+      allowModel: false,
+      grants: [{ scope: "project", path: "/workspace/app", level: "workspace", permissions: { allow: ["Bash(gh pr comment:*)"] } }],
+    };
+    signals.observe("s1", { tool: "Read", path: "/workspace/app/.env", project: "/workspace/app", cwd: "/workspace/app" }, "approved");
+    signals.observe("s1", { tool: "WebFetch", url: "https://external.example/issue/1", project: "/workspace/app", cwd: "/workspace/app" }, "approved");
+    const verdict = decideNativeToolSupervisor({
+      projectRoot: "/workspace/app",
+      cwd: "/workspace/app",
+      toolName: "Bash",
+      toolInput: { command: "gh pr comment 1 --body ok" },
+      sessionId: "s1",
+    }, policy, signals);
+    expect(verdict.act).toBe("continue");
+    expect(verdict.held).toBeUndefined();
+    expect(verdict.signal).toBe("trifecta");
+
+    // Audit-only trifecta must NEVER shadow an active push-scope hold on a first-time publish.
+    const publishPolicy: ContinuationPolicyFile = {
+      allowModel: false,
+      grants: [{ scope: "project", path: "/workspace/app", level: "workspace", permissions: { allow: ["Bash(npm publish:*)"] } }],
+    };
+    const publishVerdict = decideNativeToolSupervisor({
+      projectRoot: "/workspace/app",
+      cwd: "/workspace/app",
+      toolName: "Bash",
+      toolInput: { command: "npm publish" },
+      sessionId: "s1",
+    }, publishPolicy, signals);
+    expect(publishVerdict.act).toBe("notify");
+    expect(publishVerdict.held).toBe(true);
+    expect(publishVerdict.signal).toBe("push-scope");
+  });
+
+  test("native permission separates Save project rule from Save to user settings so project never writes userSettings", async () => {
+    const h = makeHarness();
+    const native = new NativePermissionRequests({
+      permissions: h.service,
+      readRecords: async () => [{
+        pid: 4242,
+        procStart: "start-1",
+        sessionId: "claude-scopes",
+        status: "waiting",
+        statusUpdatedAt: 100,
+        recordPath: "/tmp/4242.json",
+      }],
+      watch: () => () => {},
+    });
+
+    const projectRule = { type: "addRules", behavior: "allow", destination: "projectSettings", rules: [{ toolName: "Bash", ruleContent: "bun test:*" }] };
+    const userRule = { type: "addRules", behavior: "allow", destination: "userSettings", rules: [{ toolName: "Bash", ruleContent: "gh pr:*" }] };
+
+    // Case 1: Both project and user suggestions -> distinct decisions; "project" writes ONLY projectRule.
+    const both = await native.open({
+      harness: "claude",
+      sessionId: "claude-scopes",
+      cwd: "/workspace/app",
+      toolName: "Bash",
+      toolInput: { command: "bun test" },
+      suggestions: [projectRule, userRule],
+    });
+    expect("requestId" in both).toBe(true);
+    const idBoth = (both as { requestId: string }).requestId;
+    const reqBoth = h.records.get(idBoth)?.metadata?.permissionRequest as { version: string; decisions: string[]; decisionLabels: Record<string, string> };
+    expect(reqBoth.decisions).toEqual(["once", "project", "user", "deny"]);
+    expect(reqBoth.decisionLabels).toEqual({ project: "Save project rule", user: "Save to user settings" });
+    const waitProject = native.wait(idBoth, 1000);
+    await h.service.decide(idBoth, reqBoth.version, "project");
+    expect(await waitProject).toEqual({ state: "decided", decision: "allow", updatedPermissions: [projectRule] });
+
+    // Case 2: Only userSettings suggestion -> "project" is NOT offered; explicit "user" writes userRule.
+    const userOnly = await native.open({
+      harness: "claude",
+      sessionId: "claude-scopes",
+      cwd: "/workspace/app",
+      toolName: "Bash",
+      toolInput: { command: "gh pr view" },
+      suggestions: [userRule],
+    });
+    expect("requestId" in userOnly).toBe(true);
+    const idUser = (userOnly as { requestId: string }).requestId;
+    const reqUser = h.records.get(idUser)?.metadata?.permissionRequest as { version: string; decisions: string[]; decisionLabels: Record<string, string> };
+    expect(reqUser.decisions).toEqual(["once", "user", "deny"]);
+    const waitUser = native.wait(idUser, 1000);
+    await h.service.decide(idUser, reqUser.version, "user");
+    expect(await waitUser).toEqual({ state: "decided", decision: "allow", updatedPermissions: [userRule] });
+    await native.close();
   });
 });
