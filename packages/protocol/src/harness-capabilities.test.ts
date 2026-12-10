@@ -5,8 +5,11 @@ import {
   HARNESS_CAPABILITIES,
   canonicalizeHarnessId,
   harnessCapabilitiesFor,
+  harnessSteerModeToSessionSteering,
   harnessSupports,
   listHarnessesByCapability,
+  narrowSessionSteering,
+  sessionSteeringCeilingFor,
 } from "./harness-capabilities.js";
 import { SCOUT_LAUNCHABLE_HARNESSES, SCOUT_RUNTIME_HARNESS_ALIASES } from "./runtime-catalog-contract.js";
 
@@ -64,5 +67,24 @@ describe("protocol harness capability matrix", () => {
 
     const hookHarnesses = listHarnessesByCapability((entry) => entry.supportsHooks).map((entry) => entry.id);
     expect(hookHarnesses).toEqual(["claude", "antigravity"]);
+  });
+
+  test("maps static steer modes to session steering ceilings and strictly narrows", () => {
+    expect(harnessSteerModeToSessionSteering("live_turn")).toBe("inject");
+    expect(harnessSteerModeToSessionSteering("queued")).toBe("queue");
+    expect(harnessSteerModeToSessionSteering("none")).toBe("none");
+
+    expect(sessionSteeringCeilingFor("codex")).toBe("inject");
+    expect(sessionSteeringCeilingFor("agy")).toBe("inject");
+    expect(sessionSteeringCeilingFor("claude")).toBe("queue");
+    expect(sessionSteeringCeilingFor("http")).toBe("none");
+    expect(sessionSteeringCeilingFor("unknown")).toBe("none");
+
+    // Never widens past ceiling; preserves lower port capability.
+    expect(narrowSessionSteering("inject", "inject")).toBe("inject");
+    expect(narrowSessionSteering("inject", "queue")).toBe("queue");
+    expect(narrowSessionSteering("inject", "none")).toBe("none");
+    expect(narrowSessionSteering("queue", "inject")).toBe("queue");
+    expect(narrowSessionSteering("none", "inject")).toBe("none");
   });
 });

@@ -30,7 +30,15 @@ import {
 } from "./transports/codex-app-server.js";
 import { buildLocalCodexLaunchArgs, codexAdapterOptions } from "./codex-launch-args.js";
 
-export { inspectLoadedCodexThread, sendToLoadedCodexThread, type LoadedCodexThread } from "./transports/codex-loaded-thread.js";
+export {
+  inspectLoadedCodexThread,
+  sendToLoadedCodexThread,
+  sendToLoadedCodexThreadDetailed,
+  type LoadedCodexSendDetail,
+  type LoadedCodexSendOutcome,
+  type LoadedCodexSendStatus,
+  type LoadedCodexThread,
+} from "./transports/codex-loaded-thread.js";
 
 export {
   existingCodexNativeSession,

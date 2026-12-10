@@ -2309,6 +2309,7 @@ const promptRouter = t.router({
       z.object({
         sessionId: z.string(),
         text: z.string(),
+        clientMessageId: z.string().min(1).max(256).optional(),
         files: z.array(z.string()).optional(),
         images: z
           .array(z.object({ mimeType: z.string(), data: z.string() }))

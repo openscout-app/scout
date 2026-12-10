@@ -332,3 +332,75 @@ export function listHarnessesByCapability(
     .map((id) => HARNESS_CAPABILITIES[id])
     .filter(predicate);
 }
+
+// ---------------------------------------------------------------------------
+// Uniform session input & steering capability contract
+// ---------------------------------------------------------------------------
+
+/** What a live session input port supports while a turn is active. */
+export type SessionSteeringCapability = "inject" | "queue" | "none";
+
+/** How a live port correlates submitted prompts to observed user messages. */
+export type SessionInputCorrelation = "id" | "text";
+
+/** Observed turn availability for an input port. */
+export type SessionInputTurnState = "idle" | "busy" | "blocked" | "stopped" | "unknown";
+
+/**
+ * Harness-neutral live input capability snapshot exposed by a `SessionInputPort`.
+ * UI and orchestration layers branch ONLY on these fields, never on harness or
+ * transport names (`via` is strictly display-only).
+ */
+export interface SessionInputCapabilities {
+  accept: boolean;
+  steering: SessionSteeringCapability;
+  correlation: SessionInputCorrelation;
+  turn: SessionInputTurnState;
+  /** Human-readable explanation when `accept` is false or steering is limited. */
+  reason?: string;
+  /** Display-only label for the underlying transport (never branch behavior on this). */
+  via?: string;
+}
+
+const SESSION_STEERING_RANK: Record<SessionSteeringCapability, number> = {
+  none: 0,
+  queue: 1,
+  inject: 2,
+};
+
+/** Map a static `HarnessSteerMode` to its maximum session steering ceiling. */
+export function harnessSteerModeToSessionSteering(
+  mode: HarnessSteerMode,
+): SessionSteeringCapability {
+  switch (mode) {
+    case "live_turn":
+      return "inject";
+    case "queued":
+      return "queue";
+    case "none":
+      return "none";
+  }
+}
+
+/** Static steering ceiling for a harness id or alias (never widens past `"none"` if unknown). */
+export function sessionSteeringCeilingFor(
+  harness: string | null | undefined,
+): SessionSteeringCapability {
+  const entry = harnessCapabilitiesFor(harness);
+  return entry ? harnessSteerModeToSessionSteering(entry.steer) : "none";
+}
+
+/**
+ * Narrow a port's observed steering capability against a static harness policy
+ * ceiling (`inject` > `queue` > `none`). This computes the permitted policy
+ * ceiling only — a port must only pass `"queue"` if the port or owner actually
+ * holds queued input, never inferring queue support from an inject-only route.
+ */
+export function narrowSessionSteering(
+  portCapability: SessionSteeringCapability,
+  ceiling: SessionSteeringCapability,
+): SessionSteeringCapability {
+  return SESSION_STEERING_RANK[portCapability] <= SESSION_STEERING_RANK[ceiling]
+    ? portCapability
+    : ceiling;
+}

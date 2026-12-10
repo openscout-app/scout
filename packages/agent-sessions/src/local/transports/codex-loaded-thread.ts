@@ -10,13 +10,30 @@ export type LoadedCodexThread =
   | { state: "blocked"; reason: "approval" | "input" | "unavailable" };
 
 type Request = <T>(method: string, params: unknown) => Promise<T>;
-type SendResult = "accepted" | "changed" | "refused" | "unconfirmed";
+export type LoadedCodexSendStatus = "accepted" | "changed" | "refused" | "unconfirmed";
+export type LoadedCodexSendOutcome = "steered" | "started";
+export interface LoadedCodexSendDetail {
+  status: LoadedCodexSendStatus;
+  outcome?: LoadedCodexSendOutcome;
+}
 
 function localSocket(): string {
   return process.env.CODEX_HOME ? join(process.env.CODEX_HOME, "app-server-control", "app-server-control.sock") : defaultCodexAppServerControlSocketPath();
 }
 
-class RpcRefusal extends Error {}
+class RpcRefusal extends Error {
+  readonly code?: number;
+  constructor(message: string, code?: number) {
+    super(message);
+    this.code = code;
+  }
+}
+
+const TURN_ENDED_REFUSAL_RE = /no active turn|expected.*turn|turn.*not.*active|turn.*not.*in.*progress|turn.*completed|turn.*ended|turn.*mismatch|no turn in progress/iu;
+
+function isProvenTurnEndedRefusal(error: unknown): error is RpcRefusal {
+  return error instanceof RpcRefusal && TURN_ENDED_REFUSAL_RE.test(error.message);
+}
 
 async function withDaemon<T>(socketPath: string, use: (request: Request) => Promise<T>): Promise<T> {
   // Calls on this connection run sequentially. Ignore notifications and
@@ -28,8 +45,13 @@ async function withDaemon<T>(socketPath: string, use: (request: Request) => Prom
       let message;
       try { message = JSON.parse(text); } catch { return; }
       if (!pending || !message || message.method || message.id !== pending.id) return;
-      if (message.error) pending.reject(new RpcRefusal("Codex refused the request."));
-      else if ("result" in message) pending.resolve(message.result);
+      if (message.error) {
+        const errMessage = typeof message.error?.message === "string" && message.error.message.trim()
+          ? message.error.message.trim()
+          : "Codex refused the request.";
+        const errCode = typeof message.error?.code === "number" ? message.error.code : undefined;
+        pending.reject(new RpcRefusal(errMessage, errCode));
+      } else if ("result" in message) pending.resolve(message.result);
     },
     onClose() { pending?.reject(new Error("Codex disconnected.")); },
   } });
@@ -87,24 +109,58 @@ export async function inspectLoadedCodexThread(threadId: string, socketPath = lo
   catch { return null; }
 }
 
-export async function sendToLoadedCodexThread(threadId: string, expected: Exclude<LoadedCodexThread, { state: "blocked" }>, text: string, socketPath = localSocket()): Promise<SendResult> {
+export async function sendToLoadedCodexThreadDetailed(
+  threadId: string,
+  expected: Exclude<LoadedCodexThread, { state: "blocked" }>,
+  text: string,
+  socketPath = localSocket(),
+): Promise<LoadedCodexSendDetail> {
   let submitting = false;
   try {
     return await withDaemon(socketPath, async request => {
       const current = await readThread(request, threadId);
-      if (current?.state !== expected.state) return "changed";
-      if (current.state === "active" && expected.state === "active" && current.turnId !== expected.turnId) return "changed";
+      if (current?.state !== expected.state) return { status: "changed" };
+      if (current.state === "active" && expected.state === "active" && current.turnId !== expected.turnId) return { status: "changed" };
       const input = [{ type: "text", text, text_elements: [] }];
       submitting = true;
       if (expected.state === "active") {
-        const result = await request<{ turnId: string }>("turn/steer", { threadId, expectedTurnId: expected.turnId, input });
-        return result?.turnId === expected.turnId ? "accepted" : "unconfirmed";
+        try {
+          const result = await request<{ turnId: string }>("turn/steer", { threadId, expectedTurnId: expected.turnId, input });
+          return result?.turnId === expected.turnId
+            ? { status: "accepted", outcome: "steered" }
+            : { status: "unconfirmed" };
+        } catch (error) {
+          // Promote turn/steer -> turn/start ONLY after a proven no-write turn-end
+          // JSON-RPC refusal AND a fresh read confirming the exact thread is now idle.
+          if (isProvenTurnEndedRefusal(error)) {
+            const after = await readThread(request, threadId).catch(() => null);
+            if (after?.state === "idle") {
+              const started = await request<{ turn?: { id?: string } }>("turn/start", { threadId, input });
+              return started?.turn?.id
+                ? { status: "accepted", outcome: "started" }
+                : { status: "unconfirmed" };
+            }
+          }
+          throw error;
+        }
       }
       const result = await request<{ turn?: { id?: string } }>("turn/start", { threadId, input });
-      return result?.turn?.id ? "accepted" : "unconfirmed";
+      return result?.turn?.id
+        ? { status: "accepted", outcome: "started" }
+        : { status: "unconfirmed" };
     });
   } catch (error) {
-    if (!submitting) return "changed";
-    return error instanceof RpcRefusal ? "refused" : "unconfirmed";
+    if (!submitting) return { status: "changed" };
+    return { status: error instanceof RpcRefusal ? "refused" : "unconfirmed" };
   }
+}
+
+export async function sendToLoadedCodexThread(
+  threadId: string,
+  expected: Exclude<LoadedCodexThread, { state: "blocked" }>,
+  text: string,
+  socketPath = localSocket(),
+): Promise<LoadedCodexSendStatus> {
+  const detail = await sendToLoadedCodexThreadDetailed(threadId, expected, text, socketPath);
+  return detail.status;
 }

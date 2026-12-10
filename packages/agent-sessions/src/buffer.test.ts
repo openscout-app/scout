@@ -336,3 +336,32 @@ describe("OutboundBuffer — table: replay edge-cases", () => {
     });
   }
 });
+
+describe("OutboundBuffer — epoch and cursor-aware replayFrom", () => {
+  test("stamps buffer epoch on sequenced events and validates epoch/gaps in replayFrom", () => {
+    const buf = new OutboundBuffer(3, "epoch-test-1");
+    expect(buf.epoch).toBe("epoch-test-1");
+
+    pushN(buf, 3);
+    const all = buf.replayFrom({ epoch: "epoch-test-1", seq: 0 });
+    expect(all).not.toBe("resync");
+    expect((all as Array<{ seq: number; epoch?: string }>).map((e) => [e.seq, e.epoch])).toEqual([
+      [1, "epoch-test-1"],
+      [2, "epoch-test-1"],
+      [3, "epoch-test-1"],
+    ]);
+
+    expect(buf.replayFrom({ epoch: "epoch-test-1", seq: 3 })).toEqual([]);
+    expect(buf.replayFrom({ epoch: "other-epoch", seq: 2 })).toBe("resync");
+    expect(buf.replayFrom({ epoch: "epoch-test-1", seq: 4 })).toBe("resync");
+    expect(buf.replayFrom({ epoch: "epoch-test-1", seq: 1.5 })).toBe("resync");
+
+    // Evict seq 1 and seq 2 (buffer now holds 3, 4, 5).
+    pushN(buf, 2, 4);
+    expect(buf.replayFrom({ epoch: "epoch-test-1", seq: 1 })).toBe("resync");
+    // seq 2 is immediately before oldest (3), so no gap — returns [3, 4, 5].
+    const contiguous = buf.replayFrom({ epoch: "epoch-test-1", seq: 2 });
+    expect(contiguous).not.toBe("resync");
+    expect((contiguous as Array<{ seq: number }>).map((e) => e.seq)).toEqual([3, 4, 5]);
+  });
+});

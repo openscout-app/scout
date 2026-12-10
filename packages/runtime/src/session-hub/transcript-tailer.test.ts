@@ -161,4 +161,31 @@ describe("TranscriptTailer", () => {
     });
     expect(afterTruncate.events).toHaveLength(0);
   });
+
+  test("deduplicates Codex response_item/event_msg user pairs and skips harness-only environment_context", async () => {
+    const dir = makeTempDir("codex-dedupe-");
+    const transcript = join(dir, "codex-users.jsonl");
+    const lines = [
+      JSON.stringify({ timestamp: "2026-06-02T15:00:00.000Z", type: "event_msg", payload: { type: "task_started", turn_id: "t1" } }),
+      JSON.stringify({ timestamp: "2026-06-02T15:00:00.100Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "<environment_context><cwd>/tmp</cwd></environment_context>" }] } }),
+      JSON.stringify({ timestamp: "2026-06-02T15:00:01.000Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Ship the lock fix" }] } }),
+      JSON.stringify({ timestamp: "2026-06-02T15:00:01.050Z", type: "event_msg", payload: { type: "user_message", message: "Ship the lock fix" } }),
+      JSON.stringify({ timestamp: "2026-06-02T15:00:02.000Z", type: "event_msg", payload: { type: "agent_message", message: "Checking deliver.ts" } }),
+      JSON.stringify({ timestamp: "2026-06-02T15:00:03.000Z", type: "event_msg", payload: { type: "user_message", message: "Keep tests green" } }),
+    ];
+    writeFileSync(transcript, `${lines.join("\n")}\n`, "utf8");
+
+    const tailer = new TranscriptTailer();
+    const result = await tailer.tail(transcript, {
+      sessionId: "sess_codex_dedupe",
+      harness: "codex",
+      projectRoot: dir,
+    });
+
+    const userEvents = result.events.filter((e) => e.kind === "turn.user");
+    expect(userEvents.map((e) => e.payload.text)).toEqual([
+      "Ship the lock fix",
+      "Keep tests green",
+    ]);
+  });
 });
