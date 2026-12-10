@@ -2187,6 +2187,64 @@ test("permission mode persists autoApplyDelayMs and jevClassifier and /v1/permis
   }
 });
 
+test("permission classifier routes manage BYOK keys locally without exposing secrets", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scout-permission-classifier-"));
+  try {
+    const permissionFiles = {
+      policyPath: join(dir, "continuation-policy.json"),
+      auditPath: join(dir, "continuation-audit.jsonl"),
+      credentialsPath: join(dir, "classifier-credentials.json"),
+    };
+    const { PermissionClassifier } = await import("./continuation/permission-classifier.js");
+    const classifier = new PermissionClassifier({
+      policyPath: permissionFiles.policyPath,
+      credentialsPath: permissionFiles.credentialsPath,
+      env: {},
+      fetchImpl: (async () => Response.json({
+        model: "jev-1.13.0",
+        answers: {
+          bucket: { type: "choice", choice: "reviewable", probabilities: { reviewable: 0.91 } },
+          needs_operator_judgment: { type: "noul", noul: 0.1 },
+        },
+      })) as typeof fetch,
+    });
+    const harness = createHarness({ permissionFiles, permissionClassifier: classifier });
+    const operator = { transportContext: { transport: "loopback", operator: true } as never };
+
+    const initial = await requestRouter(harness, "GET", "/v1/permissions/classifier", { transportContext: { transport: "loopback" } as never });
+    expect(initial.response.status).toBe(200);
+    expect((initial.body as { enabled: boolean; configured: boolean }).enabled).toBe(false);
+    expect((initial.body as { enabled: boolean; configured: boolean }).configured).toBe(false);
+
+    // Non-operator local caller cannot write BYOK credentials or run test.
+    const forbiddenWrite = await requestRouter(harness, "POST", "/v1/permissions/classifier", {
+      body: { enabled: true, provider: "jev", apiKey: "tsf_secret_1234567890" },
+      transportContext: { transport: "loopback" } as never,
+    });
+    expect(forbiddenWrite.response.status).toBe(403);
+
+    const saved = await requestRouter(harness, "POST", "/v1/permissions/classifier", {
+      body: { enabled: true, provider: "jev", apiKey: "tsf_secret_1234567890" },
+      ...operator,
+    });
+    expect(saved.response.status).toBe(200);
+    expect(saved.body).toMatchObject({ enabled: true, provider: "jev", resolvedProvider: "jev", configured: true });
+    // Raw secret never appears in response, policy file, or audit log.
+    expect(JSON.stringify(saved.body)).not.toContain("tsf_secret_1234567890");
+    expect(readFileSync(permissionFiles.policyPath, "utf8")).not.toContain("tsf_secret_1234567890");
+    expect(readFileSync(permissionFiles.auditPath, "utf8")).not.toContain("tsf_secret_1234567890");
+
+    const tested = await requestRouter(harness, "POST", "/v1/permissions/classifier/test", {
+      body: {},
+      ...operator,
+    });
+    expect(tested.response.status).toBe(200);
+    expect(tested.body).toMatchObject({ ok: true, provider: "jev", model: "jev-1.13.0" });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("tool output for hijack text: local hooks only, and it only reports suspicion", async () => {
   const seen: Array<{ sessionId: string; output: string }> = [];
   const harness = createHarness({ toolOutput: ({ sessionId, output }) => { seen.push({ sessionId, output }); return { suspicious: /ignore previous/i.test(output) ? "ignore previous instructions" : null }; } });

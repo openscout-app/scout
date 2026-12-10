@@ -236,6 +236,8 @@ import {
 import { normalizeConversationTitle } from "./conversation-title.js";
 import { permissionHistory, saveHistoricalRule } from "./continuation/permission-history.js";
 import { continuationAuditPath, continuationPolicyPath, loadContinuationPolicy } from "./continuation/grants.js";
+import { classifierCredentialsPath, isClassifierProviderSelection } from "./continuation/classifier-credentials.js";
+import { PermissionClassifier } from "./continuation/permission-classifier.js";
 import {
   PERMISSION_DECISIONS,
   PermissionRuleError,
@@ -246,6 +248,7 @@ import {
   changeGlobalPermissionRule,
   readPermissionLog,
   readPermissionMode,
+  setPermissionClassifierConfig,
   setPermissionMode,
   type PermissionLogQuery,
 } from "./continuation/permission-log.js";
@@ -382,7 +385,8 @@ export type BrokerHttpRouterDeps = {
   meshApprovals?: MeshApprovalsHttpDeps;
   permissionService?: BrokerPermissionService;
   /** Where the permission rules and their record live; defaults to the operator's own files. */
-  permissionFiles?: { policyPath: string; auditPath: string };
+  permissionFiles?: { policyPath: string; auditPath: string; credentialsPath?: string };
+  permissionClassifier?: PermissionClassifier;
   /** Decision cards on operator asks: reads and answers. */
   decisionCards?: BrokerDecisionCardService;
   /** Ready: set notify on a running task, and the operator's Continue or Hold. */
@@ -1436,16 +1440,22 @@ export function createBrokerHttpRouter(
   }
   if (url.pathname === "/v1/permissions/history" || url.pathname === "/v1/permissions/history/rule" || url.pathname === "/v1/permissions/log" || url.pathname === "/v1/permissions/stats"
     || url.pathname === "/v1/permissions/advise"
-    || url.pathname === "/v1/permissions/rules" || url.pathname === "/v1/permissions/rules/dry-run" || url.pathname === "/v1/permissions/mode") {
+    || url.pathname === "/v1/permissions/rules" || url.pathname === "/v1/permissions/rules/dry-run" || url.pathname === "/v1/permissions/mode"
+    || url.pathname === "/v1/permissions/classifier" || url.pathname === "/v1/permissions/classifier/test") {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest) {
       json(response, 403, { error: "forbidden", detail: "route is machine-local" }); return;
     }
     // The record holds every session's commands: only the operator reads it, as only the operator writes rules.
-    // The rule view and the mode hold no commands; they stay readable locally.
-    if (url.pathname !== "/v1/permissions/rules" && url.pathname !== "/v1/permissions/mode" && !brokerAttributionRequiresOperator(request.transportContext)) {
+    // The rule view, mode, and classifier status hold no commands or raw secrets; they stay readable locally.
+    if (url.pathname !== "/v1/permissions/rules" && url.pathname !== "/v1/permissions/mode" && url.pathname !== "/v1/permissions/classifier"
+      && !brokerAttributionRequiresOperator(request.transportContext)) {
       json(response, 403, { error: "operator_attribution_required" }); return;
     }
-    const files = deps.permissionFiles ?? { policyPath: continuationPolicyPath(), auditPath: continuationAuditPath() };
+    const files = deps.permissionFiles ?? { policyPath: continuationPolicyPath(), auditPath: continuationAuditPath(), credentialsPath: classifierCredentialsPath() };
+    const classifier = deps.permissionClassifier ?? new PermissionClassifier({
+      policyPath: files.policyPath,
+      credentialsPath: files.credentialsPath ?? classifierCredentialsPath(),
+    });
     const number = (name: string) => {
       const value = Number(url.searchParams.get(name) ?? "");
       return url.searchParams.has(name) && Number.isFinite(value) ? value : undefined;
@@ -1521,6 +1531,41 @@ export function createBrokerHttpRouter(
           ...(body?.autoApplyDelayMs !== undefined ? { autoApplyDelayMs: body.autoApplyDelayMs } : {}),
           ...(body?.jevClassifier !== undefined ? { jevClassifier: body.jevClassifier } : {}),
         }, files.policyPath, files.auditPath));
+        return;
+      }
+      if (method === "GET" && url.pathname === "/v1/permissions/classifier") {
+        json(response, 200, classifier.status());
+        return;
+      }
+      if (method === "POST" && url.pathname === "/v1/permissions/classifier") {
+        if (!brokerAttributionRequiresOperator(request.transportContext)) { json(response, 403, { error: "operator_attribution_required" }); return; }
+        const body = await readRequestBody<{
+          enabled?: unknown;
+          provider?: unknown;
+          model?: unknown;
+          endpoint?: unknown;
+          apiKey?: unknown;
+          clearKey?: unknown;
+          keyProvider?: unknown;
+        }>(request, { maxBytes: 4 * 1024 });
+        setPermissionClassifierConfig(body ?? {}, {
+          policyPath: files.policyPath,
+          auditPath: files.auditPath,
+          credentialsPath: files.credentialsPath ?? classifierCredentialsPath(),
+        });
+        json(response, 200, classifier.status());
+        return;
+      }
+      if (method === "POST" && url.pathname === "/v1/permissions/classifier/test") {
+        if (!brokerAttributionRequiresOperator(request.transportContext)) { json(response, 403, { error: "operator_attribution_required" }); return; }
+        const body = await readRequestBody<{ provider?: unknown; model?: unknown; endpoint?: unknown; apiKey?: unknown }>(request, { maxBytes: 4 * 1024 });
+        const result = await classifier.test({
+          ...(isClassifierProviderSelection(body?.provider) ? { provider: body.provider } : {}),
+          ...(typeof body?.model === "string" && body.model.trim() ? { model: body.model.trim() } : {}),
+          ...(typeof body?.endpoint === "string" && body.endpoint.trim() ? { endpoint: body.endpoint.trim() } : {}),
+          ...(typeof body?.apiKey === "string" && body.apiKey.trim() ? { apiKey: body.apiKey.trim() } : {}),
+        });
+        json(response, 200, result);
         return;
       }
       json(response, 405, { error: "method_not_allowed" });
