@@ -11,6 +11,7 @@ import argparse
 import email.utils
 import json
 import platform
+import ssl
 import sys
 import time
 
@@ -19,7 +20,7 @@ from .core import (GuestClient, ScoutError, Store, client_for_ask, import_bootst
                    pair, resolve_machine, state_dir)
 from .machines import choose_machine, match_peer, probe_all, sync_directory, tailnet_peers
 from .signing import key_id, pq_public_key_b64, public_key_b64
-from .transport import PinMismatch, TransportError, proxy_for, redact_url
+from .transport import PinMismatch, TransportError, pq_tls_supported, proxy_for, redact_url
 
 
 def _emit(args, payload: dict, text: str) -> None:
@@ -121,6 +122,14 @@ def cmd_doctor(args, store: Store) -> int:
 
     check("python", sys.version_info >= (3, 11), platform.python_version())
     check("cryptography", True, cryptography.__version__)
+    pq_ok = pq_tls_supported()
+    check(
+        "post-quantum TLS",
+        pq_ok,
+        f"{ssl.OPENSSL_VERSION} (X25519MLKEM768 supported)"
+        if pq_ok
+        else f"{ssl.OPENSSL_VERSION} lacks OpenSSL 3.5+ X25519MLKEM768 required by Scout 0.7.2+ mesh TLS",
+    )
     problems = store.permission_problems()
     check("state permissions", not problems, "; ".join(problems) or f"{store.root} is owner-only")
     state = store.state()

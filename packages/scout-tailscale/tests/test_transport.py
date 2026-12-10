@@ -1,11 +1,20 @@
 import base64
+import ssl
 import time
 import unittest
 import unittest.mock
 
 from fixtures import ConnectProxy, TLSServer
 
-from scout_tailscale.transport import PinMismatch, PinnedEndpoint, TransportError, proxy_for, redact_url
+from scout_tailscale.transport import (
+    PinMismatch,
+    PinnedEndpoint,
+    TransportError,
+    _format_tls_handshake_error,
+    pq_tls_supported,
+    proxy_for,
+    redact_url,
+)
 
 
 def settle(predicate, timeout=2.0):
@@ -43,6 +52,20 @@ class PinnedTransport(unittest.TestCase):
     def test_unpinned_or_plain_http_endpoints_are_refused(self):
         with self.assertRaises(TransportError):
             PinnedEndpoint(f"http://localhost:{self.server.port}", self.server.pin)
+
+    def test_pq_tls_handshake_failure_explains_openssl_requirement(self):
+        err = ssl.SSLError(1, "[SSL: SSLV3_ALERT_HANDSHAKE_FAILURE] sslv3 alert handshake failure")
+        err.reason = "SSLV3_ALERT_HANDSHAKE_FAILURE"
+        with unittest.mock.patch.object(ssl, "OPENSSL_VERSION_INFO", (3, 0, 11, 0, 0)), \
+             unittest.mock.patch.object(ssl, "OPENSSL_VERSION", "OpenSSL 3.0.11"):
+            self.assertFalse(pq_tls_supported())
+            msg = _format_tls_handshake_error(err)
+            self.assertIn("X25519MLKEM768", msg)
+            self.assertIn("OpenSSL 3.5+", msg)
+            self.assertIn("OpenSSL 3.0.11", msg)
+        with unittest.mock.patch.object(ssl, "OPENSSL_VERSION_INFO", (3, 5, 0, 0, 0)), \
+             unittest.mock.patch.object(ssl, "OPENSSL_VERSION", "OpenSSL 3.5.0"):
+            self.assertTrue(pq_tls_supported())
 
 
 class ProxiedTransport(unittest.TestCase):

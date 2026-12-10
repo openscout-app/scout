@@ -111,13 +111,47 @@ def open_tunnel(host: str, port: int, proxy: str | None, timeout: float) -> sock
         raise
 
 
+def pq_tls_supported() -> bool:
+    """True when Python's linked OpenSSL can negotiate TLS 1.3 X25519MLKEM768 (OpenSSL 3.5+)."""
+    version = getattr(ssl, "OPENSSL_VERSION", "")
+    if "libressl" in version.lower():
+        return False
+    info = getattr(ssl, "OPENSSL_VERSION_INFO", (0, 0, 0))
+    return tuple(info[:3]) >= (3, 5, 0)
+
+
 def pinned_context() -> ssl.SSLContext:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     # The pin below replaces CA validation; it is checked before any byte of HTTP.
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
     context.minimum_version = ssl.TLSVersion.TLSv1_2
+    # Prefer hybrid ML-KEM-768 + X25519 when the linked OpenSSL supports setting groups.
+    set_groups = getattr(context, "set_groups", None)
+    if callable(set_groups) and pq_tls_supported():
+        try:
+            set_groups("X25519MLKEM768:X25519:P-256:P-384")
+        except (ssl.SSLError, ValueError):
+            pass
     return context
+
+
+def _format_tls_handshake_error(error: ssl.SSLError) -> str:
+    reason = str(error.reason or error)
+    upper = reason.upper()
+    if (
+        "HANDSHAKE_FAILURE" in upper
+        or "ALERT_HANDSHAKE_FAILURE" in upper
+        or "NO_SHARED_GROUP" in upper
+    ) and not pq_tls_supported():
+        openssl = getattr(ssl, "OPENSSL_VERSION", "unknown OpenSSL")
+        return (
+            f"TLS handshake with the node failed ({reason}): Scout 0.7.2+ mesh TLS requires "
+            f"TLS 1.3 with hybrid post-quantum X25519MLKEM768 (OpenSSL 3.5+), but this Python "
+            f"runtime is linked against {openssl}. Upgrade Python/OpenSSL to 3.5+, use the hosted "
+            "Scout connector, or set a time-bounded OPENSCOUT_ALLOW_CLASSICAL_CRYPTO_UNTIL override on the host."
+        )
+    return f"TLS handshake with the node failed: {reason}"
 
 
 def open_pinned(host: str, port: int, pin: str, proxy: str | None = None, timeout: float = 30.0) -> ssl.SSLSocket:
@@ -131,7 +165,7 @@ def open_pinned(host: str, port: int, pin: str, proxy: str | None = None, timeou
         tls = pinned_context().wrap_socket(raw, server_hostname=server_name)
     except ssl.SSLError as error:
         raw.close()
-        raise TransportError(f"TLS handshake with the node failed: {error.reason or error}") from error
+        raise TransportError(_format_tls_handshake_error(error)) from error
     except BaseException:
         raw.close()
         raise

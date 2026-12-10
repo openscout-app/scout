@@ -311,6 +311,12 @@ describe("ask receipt follow-up clarity", () => {
       expect(text).toContain("scout wait inv-1 --timeout 600");
     }
     expect(renderScoutAskReceipt({ replyMode: "none", receipt: { ...receipt, ids: { flightId: "flt-1" } } })).toContain("scout wait flt-1 --timeout 600");
+    const queued = renderScoutAskReceipt({
+      replyMode: "notify",
+      receipt,
+      flight: { id: "flt-1", invocationId: "inv-1", requesterId: "operator", targetAgentId: "project-hudson-3", state: "queued" },
+    });
+    expect(queued).toContain("harness pending");
   });
 
   test("already prefixed references are preserved and shell-sensitive references are quoted", () => {

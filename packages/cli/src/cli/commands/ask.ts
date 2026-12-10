@@ -143,9 +143,15 @@ function renderScoutAskHarness(receipt: ScoutAskReceipt, flight?: ScoutFlightRec
     ? trace.executionResolution ?? (receiptResolution?.sessionId === trace.sessionId ? receiptResolution : undefined)
     : receiptResolution;
   const harness = resolution?.harness;
-  const name = harness?.observed ?? trace?.harness ?? harness?.resolved ?? harness?.requested;
-  if (!name) return "harness unconfirmed";
-  const evidence = harness?.observed ? "observed" : trace?.harness ? "dispatched" : harness?.resolved ? "selected" : "requested; unconfirmed";
+  const metadataHarness = typeof flight?.metadata?.harness === "string" && flight.metadata.harness.trim()
+    ? flight.metadata.harness.trim()
+    : undefined;
+  const name = harness?.observed ?? trace?.harness ?? metadataHarness ?? harness?.resolved ?? harness?.requested;
+  if (!name) {
+    if (flight?.state === "queued" || flight?.state === "waking") return "harness pending";
+    return "harness unconfirmed";
+  }
+  const evidence = harness?.observed ? "observed" : (trace?.harness || metadataHarness) ? "dispatched" : harness?.resolved ? "selected" : "requested; unconfirmed";
   const differences = [
     harness?.requested && harness.requested !== name ? `requested ${harness.requested}` : null,
     harness?.resolved && harness.resolved !== name && harness.resolved !== harness.requested ? `selected ${harness.resolved}` : null,

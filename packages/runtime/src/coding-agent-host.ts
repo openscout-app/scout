@@ -220,6 +220,23 @@ const VENDOR_HARNESS_SIGNALS: HarnessSignal[] = [
     signal: "ANTIGRAVITY_CONVERSATION_ID",
     matches: (env) => hasNonEmpty(env.ANTIGRAVITY_CONVERSATION_ID),
   },
+  // Grok Bot (com.anysphere.sand) runs on an Anysphere/Cursor shell that sets
+  // CURSOR_AGENT=1, so detect Grok signals before Cursor to avoid misattribution.
+  {
+    harness: "grok",
+    signal: "GROK_AGENT",
+    matches: (env) => isActiveAgentFlag(env.GROK_AGENT),
+  },
+  {
+    harness: "grok",
+    signal: "GROK_SESSION_ID",
+    matches: (env) => hasNonEmpty(env.GROK_SESSION_ID),
+  },
+  {
+    harness: "grok",
+    signal: "__CFBundleIdentifier",
+    matches: (env) => env.__CFBundleIdentifier?.trim().toLowerCase() === "com.anysphere.sand",
+  },
   {
     harness: "cursor",
     signal: "CURSOR_AGENT",
@@ -274,16 +291,6 @@ const VENDOR_HARNESS_SIGNALS: HarnessSignal[] = [
     harness: "codex",
     signal: "CODEX_SANDBOX",
     matches: (env) => hasNonEmpty(env.CODEX_SANDBOX),
-  },
-  {
-    harness: "grok",
-    signal: "GROK_AGENT",
-    matches: (env) => isActiveAgentFlag(env.GROK_AGENT),
-  },
-  {
-    harness: "grok",
-    signal: "GROK_SESSION_ID",
-    matches: (env) => hasNonEmpty(env.GROK_SESSION_ID),
   },
   {
     harness: "opencode",

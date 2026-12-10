@@ -628,9 +628,14 @@ export function parseContextRootCommandOptions(
   return parsed;
 }
 
-export function parseWhoCommandOptions(args: string[], defaultCurrentDirectory: string): ContextRootOptions & { machine?: string } {
+export function parseWhoCommandOptions(
+  args: string[],
+  defaultCurrentDirectory: string,
+): ContextRootOptions & { machine?: string; all?: boolean; limit?: number } {
   const parsed = parseContextRootPrefix(args, defaultCurrentDirectory);
   let machine: string | undefined;
+  let all = false;
+  let limit: number | undefined;
   for (let index = 0; index < parsed.args.length; index += 1) {
     const current = parsed.args[index]!;
     if (current === "--machine" || current.startsWith("--machine=")) {
@@ -638,11 +643,22 @@ export function parseWhoCommandOptions(args: string[], defaultCurrentDirectory: 
       if (!flag.value.trim() || flag.value.startsWith("--")) missingFlagValue("--machine");
       machine = flag.value.trim();
       index = flag.nextIndex;
+    } else if (current === "--all") {
+      all = true;
+    } else if (current === "--limit" || current.startsWith("--limit=")) {
+      const flag = parseFlagValue(parsed.args, index, "--limit");
+      if (!flag.value.trim() || flag.value.startsWith("--")) missingFlagValue("--limit");
+      const parsedLimit = Number(flag.value.trim());
+      if (!Number.isInteger(parsedLimit) || parsedLimit <= 0) {
+        throw new ScoutCliError("--limit must be a positive integer");
+      }
+      limit = parsedLimit;
+      index = flag.nextIndex;
     } else {
       unexpectedArgs("who", args);
     }
   }
-  return { ...parsed, machine };
+  return { ...parsed, machine, ...(all ? { all } : {}), ...(limit !== undefined ? { limit } : {}) };
 }
 
 export function parseDoctorCommandOptions(

@@ -157,6 +157,20 @@ describe("detectCodingAgentHost", () => {
       signal: "GROK_AGENT",
     });
     expect(detectCodingAgentHost({ GROK_AGENT: "0" } as NodeJS.ProcessEnv)).toBeNull();
+    expect(detectCodingAgentHost({
+      CURSOR_AGENT: "1",
+      __CFBundleIdentifier: "com.anysphere.sand",
+    } as NodeJS.ProcessEnv)).toEqual({
+      harness: "grok",
+      signal: "__CFBundleIdentifier",
+    });
+    expect(detectCodingAgentHost({
+      CURSOR_AGENT: "1",
+      GROK_AGENT: "1",
+    } as NodeJS.ProcessEnv)).toEqual({
+      harness: "grok",
+      signal: "GROK_AGENT",
+    });
     expect(detectCodingAgentHost({ GROK_SESSION_ID: "grok-sess-1" } as NodeJS.ProcessEnv)).toEqual({
       harness: "grok",
       signal: "GROK_SESSION_ID",
