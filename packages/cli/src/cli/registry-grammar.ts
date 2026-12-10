@@ -114,10 +114,17 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
   "hub": node("--accept --api-key-env= --base-url= --dry-run --harness= --inbox= --label= --project= --read-token= --shadow-refs --since-days= --space= --write-token=", { "status": node(), "join": node("--space= --label= --shadow-refs --accept"), "leave": node(), "runner": node("--once --json"), "hooks": node("", { "install": node("--harness= --project= --dry-run") }), "init": node(), "connect": node("", { "claude-code": node(), "managed-agents": node() }), "disconnect": node("", { "claude-code": node(), "managed-agents": node() }), "collect": node() }),
   "hook": node("--harness= --session=", { "ingest": node("--harness= --session=") }),
   "lifecycle": node("--json", { "tail": node() }),
-  "work": node("--dry-run --local", {
+  "work": node("--base-sha= --brief= --by= --channel= --connection= --direction= --dry-run --lead= --local --note= --page= --pages= --proof-kind= --proof= --rep= --repo= --role= --round= --run-id= --state=", {
     "lifecycle": node("--dry-run --local", {
       "list": node("--local"),
       "put": node("--dry-run --local"),
+    }),
+    "sweep": node("--base-sha= --brief= --by= --channel= --connection= --direction= --dry-run --lead= --note= --page= --pages= --proof-kind= --proof= --rep= --repo= --role= --round= --run-id= --state=", {
+      "list": node("--connection= --state="),
+      "status": node(),
+      "start": node("--base-sha= --brief= --channel= --connection= --dry-run --lead= --pages= --rep= --repo= --role= --run-id="),
+      "approve": node("--by= --direction= --note= --page= --proof-kind= --proof= --round="),
+      "revision": node("--by= --note= --page= --proof-kind= --proof= --round="),
     }),
   }),
   "hooks": node("--json", { "status": node(), "apply": node(), "remove": node() }),

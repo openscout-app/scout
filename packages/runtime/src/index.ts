@@ -7,6 +7,7 @@ export * from "./work-evidence.js";
 export * from "./host-resource-leases.js";
 export * from "./work-step-runner.js";
 export * from "./vercel-board/design-sweep.js";
+export * from "./broker-work-sweeps.js";
 export {
   WorkLifecycleError,
   WorkLifecycleRegistry,

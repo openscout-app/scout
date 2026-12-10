@@ -173,3 +173,192 @@ describe("scout work lifecycle CLI", () => {
     }
   });
 });
+
+describe("scout work sweep CLI", () => {
+  test("parses sweep list, status, start, approve, and revision subcommands", () => {
+    expect(parseWorkCommandArgs(["sweep", "--help"])).toBeNull();
+    expect(parseWorkCommandArgs(["sweep", "list", "--connection", "local", "--state=active"])).toEqual({
+      action: "sweep_list",
+      connectionId: "local",
+      state: "active",
+    });
+    expect(parseWorkCommandArgs(["sweep", "status", "sweep-1"])).toEqual({
+      action: "sweep_status",
+      runId: "sweep-1",
+    });
+    expect(
+      parseWorkCommandArgs([
+        "sweep",
+        "start",
+        "--rep",
+        "/overview",
+        "--pages",
+        "/settings, /inbox",
+        "--brief",
+        "Tighten spacing",
+        "--channel",
+        "design",
+        "--dry-run",
+      ]),
+    ).toEqual({
+      action: "sweep_start",
+      runId: undefined,
+      connectionId: undefined,
+      channel: "design",
+      repoRoot: undefined,
+      baseSha: undefined,
+      brief: "Tighten spacing",
+      representativePage: "/overview",
+      pages: ["/overview", "/settings", "/inbox"],
+      role: undefined,
+      lead: undefined,
+      dryRun: true,
+    });
+    expect(
+      parseWorkCommandArgs([
+        "sweep",
+        "approve",
+        "sweep-1",
+        "--page",
+        "/overview",
+        "--round",
+        "2",
+        "--proof",
+        "ABCDEF",
+        "--direction",
+        "Use crisp borders",
+      ]),
+    ).toEqual({
+      action: "sweep_approve",
+      runId: "sweep-1",
+      pageKey: "/overview",
+      round: 2,
+      proofKind: "after_screenshot",
+      expectedProofSha256: "abcdef",
+      directionSummary: "Use crisp borders",
+      note: undefined,
+      decidedBy: undefined,
+    });
+    expect(
+      parseWorkCommandArgs([
+        "sweep",
+        "revision",
+        "sweep-1",
+        "--page=/overview",
+        "--round=1",
+        "--proof=deadbeef",
+        "--note",
+        "Needs contrast",
+      ]),
+    ).toEqual({
+      action: "sweep_revision",
+      runId: "sweep-1",
+      pageKey: "/overview",
+      round: 1,
+      proofKind: "after_screenshot",
+      expectedProofSha256: "deadbeef",
+      directionSummary: undefined,
+      note: "Needs contrast",
+      decidedBy: undefined,
+    });
+    expect(() => parseWorkCommandArgs(["sweep", "start", "--rep", "/overview"])).toThrow(ScoutCliError);
+    expect(() => parseWorkCommandArgs(["sweep", "approve", "sweep-1", "--page", "/overview"])).toThrow(ScoutCliError);
+  });
+
+  test("dry-run sweep start previews request payload without calling runtime", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-work-sweep-cli-"));
+    const supportDir = join(dir, "support");
+    try {
+      const run = captureContext(dir, supportDir, "json");
+      await runWorkCommand(run.context, [
+        "sweep",
+        "start",
+        "--rep",
+        "/overview",
+        "--pages",
+        "/overview,/settings",
+        "--brief",
+        "Polish typography",
+        "--dry-run",
+      ]);
+      const payload = JSON.parse(run.stdout.join("")) as {
+        dryRun: boolean;
+        request: { representativePage: string; pages: Array<{ pageKey: string }>; brief: string };
+      };
+      expect(payload.dryRun).toBe(true);
+      expect(payload.request.representativePage).toBe("/overview");
+      expect(payload.request.pages.map((p) => p.pageKey)).toEqual(["/overview", "/settings"]);
+      expect(payload.request.brief).toBe("Polish typography");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("dispatches sweep list, start, approve, and surfaces 409 stale refusal cleanly", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-work-sweep-http-"));
+    const supportDir = join(dir, "support");
+    const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      calls.push({ url, method, body });
+      if (url.endsWith("/v1/work/sweeps") && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            run: { id: "sweep-live-1", state: "active", connectionId: "local", briefRev: "v1" },
+            params: { representativePage: "/overview", pages: [{ pageKey: "/overview" }] },
+            representativeOutboxRow: { clientId: "design:rep:/overview:r1" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/v1/work/sweeps/sweep-live-1/approve")) {
+        return new Response(
+          JSON.stringify({ status: "stale", reason: "Proof digest does not match latest round 2." }),
+          { status: 409, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ sweeps: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    try {
+      const startRun = captureContext(dir, supportDir, "plain");
+      startRun.context.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:43199";
+      await runWorkCommand(startRun.context, [
+        "sweep",
+        "start",
+        "--rep",
+        "/overview",
+        "--brief",
+        "Polish layout",
+      ]);
+      expect(startRun.stdout.join("")).toContain("Started sweep sweep-live-1");
+      expect(calls[0]?.method).toBe("POST");
+      expect(calls[0]?.url).toContain("/v1/work/sweeps");
+
+      const approveRun = captureContext(dir, supportDir, "plain");
+      approveRun.context.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:43199";
+      await expect(
+        runWorkCommand(approveRun.context, [
+          "sweep",
+          "approve",
+          "sweep-live-1",
+          "--page",
+          "/overview",
+          "--round",
+          "1",
+          "--proof",
+          "a".repeat(64),
+        ]),
+      ).rejects.toThrow(/Stale sweep decision rejected/);
+    } finally {
+      globalThis.fetch = originalFetch;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
