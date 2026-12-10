@@ -641,7 +641,7 @@ test("an invalid body is refused with 400 before the agent is asked anything", a
     ["/screen/place", { leaseId: LEASE, apps: ["com.google.Chrome"], pids: [0] }], ["/screen/place", { leaseId: LEASE, apps: ["com.google.Chrome"], pids: [1.5] }],
     ["/screen/place", { leaseId: LEASE, apps: ["com.google.Chrome"], pids: [1, 2, 3, 4, 5] }],
     ["/screen/place", { leaseId: LEASE, apps: "a.b,c.d,e.f,g.h,i.j" }], ["/screen/place", { leaseId: LEASE, apps: ["com.apple.Safari"], screenId: "../x" }],
-    ["/record/stop", { leaseId: LEASE }], ["/record/stop", { leaseId: LEASE, recordingId: "../../etc/passwd" }], ["/record/stop", { leaseId: LEASE, recordingId: "a b" }], ["/screen/open", { leaseId: LEASE, width: 639, height: 400 }], ["/screen/open", { leaseId: LEASE, width: 640, height: 399 }],
+    ["/record/stop", { leaseId: LEASE, recordingId: "../../etc/passwd" }], ["/record/stop", { leaseId: LEASE, recordingId: "a b" }], ["/screen/open", { leaseId: LEASE, width: 639, height: 400 }], ["/screen/open", { leaseId: LEASE, width: 640, height: 399 }],
     ["/screen/open", { leaseId: LEASE, width: 3841, height: 2160 }], ["/screen/open", { leaseId: LEASE, width: 3840, height: 2161 }], ["/screen/snapshot", { leaseId: LEASE, screenId: "screen-1", windowId: 0 }], ["/screen/snapshot", { leaseId: LEASE, screenId: "screen-1", full: "yes" }], ["/screen/open", { leaseId: LEASE, record: "yes" }],
     ["/screen/close", { leaseId: LEASE }], ["/screen/snapshot", { leaseId: LEASE, screenId: "../../etc" }], ["/screen/status", { screenId: "screen-1" }],
     ["/click", []], ["/click", "x"], ["/click", null], ["/click", 4],
@@ -864,4 +864,48 @@ test("an agent that does not list screen.share: a join, a share and a shared ope
   expect((await h.send("POST", "/screen/open", { leaseId: LEASE })).status).toBe(200);
   expect((await h.send("GET", "/capabilities")).body.methods).not.toContain("screen.share");
   expect((await harness().send("GET", "/capabilities")).body.methods).toContain("screen.share");
+});
+
+test("a screen recording starts and stops without a screen id or a recording id", async () => {
+  const h = harness({ answers: {
+    "screen.record.start": { ok: true, result: { status: "recording", screenId: "screen-1", path: "/agent/out/screen.mov" } },
+    "screen.record.stop": { ok: true, result: { status: "recorded", screenId: "screen-1", path: "/agent/out/screen.mov" } },
+  } });
+  await h.begin();
+  const started = await h.send("POST", "/screen/record/start", { leaseId: LEASE });
+  expect(started.status).toBe(200);
+  expect(started.body).toMatchObject({ status: "recording", path: "/agent/out/screen.mov", leaseId: LEASE });
+  expect(h.agentCalls().at(-1)?.method).toBe("screen.record.start");
+  expect(h.agentCalls().at(-1)?.params.screenId).toBeUndefined();
+  // POST /record/stop with no recordingId stops the screen's recording: the caller was never given an id.
+  const stopped = await h.send("POST", "/record/stop", { leaseId: LEASE });
+  expect(stopped.status).toBe(200);
+  expect(stopped.body).toMatchObject({ status: "recorded", path: "/agent/out/screen.mov", leaseId: LEASE });
+  expect(h.agentCalls().at(-1)?.method).toBe("screen.record.stop");
+  // With a recordingId it is still the window or region recording's stop.
+  await h.send("POST", "/record/stop", { leaseId: LEASE, recordingId: "helper-1a2b" });
+  expect(h.agentCalls().at(-1)?.method).toBe("capture.recordStop");
+  expect(h.leaked()).toBe(false);
+});
+
+test("a lease the agent no longer knows is answered with what the runtime saw of it", async () => {
+  let ended = false;
+  const h = harness({ answers: {
+    "screen.status": () => ({ ok: false, error: "[lease_unknown] No drive lease exists; it may have ended." }),
+    "drive.status": () => ({ ok: true, result: { snapshot: JSON.stringify({ state: "idle", leases: ended ? [{ leaseId: LEASE, status: "expired", outcome: "expired", summary: "Lease expired after idle silence", releasedAt: "2026-12-10T16:42:53Z" }] : [] }) } }),
+  } });
+  await h.begin();
+  ended = true;
+  await h.send("GET", "/drive/status");
+  // drive status dropped the secret, so this is the runtime's own answer.
+  expect((await h.send("POST", "/screen/status", { leaseId: LEASE, screenId: "screen-1" })).body.error).toBe("drive_token_mismatch");
+
+  const h2 = harness({ answers: { "screen.status": () => ({ ok: false, error: "[lease_unknown] No drive lease exists; it may have ended." }) } });
+  await h2.begin();
+  const unknown = await h2.send("POST", "/screen/status", { leaseId: LEASE, screenId: "screen-1" });
+  expect(unknown.status).toBe(410);
+  expect(unknown.body.error).toBe("lease_unknown");
+  expect(typeof unknown.body.begunSecondsAgo).toBe("number");
+  expect(unknown.body.hint).toContain("forgets an ended lease");
+  expect(h2.computer.heldLeaseIds()).toEqual([]);
 });

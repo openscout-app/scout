@@ -10,7 +10,7 @@ import {
 
 import { json, readRequestBody, badRequest } from "./broker-http-helpers.js";
 import { HeldComputerAgentConnection, type HeldAgentCall, type HeldAgentReply } from "./computer-use/agent-connection.js";
-import { normalizeDriveNoteLine } from "./computer-use/index.js";
+import { LEASE_LIMITS_SECONDS, normalizeDriveNoteLine } from "./computer-use/index.js";
 import { createScoutComputerLauncher, type ScoutComputerLauncher } from "./computer-use/launcher.js";
 import type { OperatorHubStore } from "./operator-hub.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
@@ -158,6 +158,7 @@ const AGENT_CODE_STATUS: Readonly<Record<string, number>> = Object.freeze({
   role_not_allowed: 403,
   member_limit: 409,
 });
+
 
 /** After one of these the lease can never act again, so its secret is dropped. */
 const LEASE_OVER_CODES = new Set(["lease_unknown", "lease_refused", "lease_ended", "lease_stopped", "secret_mismatch"]);
@@ -426,6 +427,7 @@ function screenResult(result: Record<string, string>): Record<string, unknown> {
   return body;
 }
 const screenOnly = (input: Fields) => { const params: Record<string, string> = {}; screenId(input, params); return params; };
+const screenOptional = (input: Fields) => { const params: Record<string, string> = {}; screenId(input, params, false); return params; };
 
 /** The leased operations: one route each, mirroring the wire contract's methods. */
 const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
@@ -663,7 +665,11 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
     result: screenResult,
   },
   "POST /record/stop": {
-    // Ends one recording begun under this lease. The agent waits for its helper to finish the movie.
+    // Ends one window or region recording begun under this lease, named by the
+    // recordingId its start returned. The agent waits for its helper to finish
+    // the movie. Without a recordingId the route stops the lease's agent-screen
+    // recording instead (see handle): the caller of screen.open with record, or
+    // of screen.record.start, was never given a recordingId.
     methods: ["capture.recordStop"], lease: "required", timeoutMs: 15_000,
     params(input) {
       const params: Record<string, string> = {};
@@ -688,8 +694,9 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
     result: screenResult,
   },
   "POST /screen/pip": { methods: ["screen.pip"], lease: "required", params: screenOnly, result: screenResult },
-  "POST /screen/record/start": { methods: ["screen.record.start"], lease: "required", timeoutMs: 15_000, params: screenOnly, result: screenResult },
-  "POST /screen/record/stop": { methods: ["screen.record.stop"], lease: "required", timeoutMs: 30_000, params: screenOnly, result: screenResult },
+  // A lease has one agent screen, so the id may be left out; the agent finds the lease's own screen.
+  "POST /screen/record/start": { methods: ["screen.record.start"], lease: "required", timeoutMs: 15_000, params: screenOptional, result: screenResult },
+  "POST /screen/record/stop": { methods: ["screen.record.stop"], lease: "required", timeoutMs: 30_000, params: screenOptional, result: screenResult },
 });
 
 const ALLOWANCE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -846,7 +853,26 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
   const context: Context = { newOutputPath: deps.newOutputPath ?? (() => join(tmpdir(), `scout-computer-${randomUUID()}.png`)) };
 
   /** Lease id to the agent's secret, the hash of the caller's drive token, and its bound screen. Memory only; see the note at the top of this file. */
-  const held = new Map<string, { secret: string; tokenHash: Buffer; screen: "agent" | "live"; agent: string }>();
+  const held = new Map<string, { secret: string; tokenHash: Buffer; screen: "agent" | "live"; agent: string; begunAt: number; pendingAtBegin: boolean }>();
+  /**
+   * How leases this runtime held ended, as drive status last showed them.
+   * Scout Computer forgets an ended lease a few seconds after it ends, and
+   * then answers lease_unknown for it; this keeps the reason so that answer
+   * can say why. No secrets: the lease id and what drive status lists.
+   */
+  const endings = new Map<string, { status?: string; outcome?: string; summary?: string; releasedAt?: string }>();
+  const ENDINGS_KEPT = 64;
+  function rememberEnding(lease: Record<string, unknown>): void {
+    const leaseId = lease.leaseId as string;
+    endings.delete(leaseId);
+    endings.set(leaseId, {
+      ...(typeof lease.status === "string" ? { status: lease.status } : {}),
+      ...(typeof lease.outcome === "string" ? { outcome: lease.outcome } : {}),
+      ...(typeof lease.summary === "string" ? { summary: lease.summary } : {}),
+      ...(typeof lease.releasedAt === "string" ? { releasedAt: lease.releasedAt } : {}),
+    });
+    if (endings.size > ENDINGS_KEPT) endings.delete(endings.keys().next().value!);
+  }
   const secrets = {
     get size() { return held.size; },
     values: () => [...held.values()].map((entry) => entry.secret),
@@ -929,9 +955,36 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
       // A code newer than this list: still a 502, but the code is passed on so it can be read.
       return { status: 502, body: scrubbed({ error: code, ...(detail ? { detail } : {}) }) };
     }
-    const answer = { status, body: scrubbed({ error: code, ...(detail ? { detail } : {}) }) };
+    const over = leaseId && LEASE_OVER_CODES.has(code) ? leaseEndNote(leaseId, code) : {};
+    const answer = { status, body: scrubbed({ error: code, ...(detail ? { detail } : {}), ...over }) };
     if (leaseId && LEASE_OVER_CODES.has(code)) secrets.delete(leaseId);
     return answer;
+  }
+
+  /**
+   * What the runtime knows about a lease the agent says is over: how drive
+   * status last showed it ending, how long ago it was begun, and whether the
+   * operator was still to answer at begin. Scout Computer keeps an ended lease
+   * for only a few seconds and then answers lease_unknown, so without this a
+   * lease that ended (a pending lease the operator did not answer within two
+   * minutes, an idle limit, a dropped connection) would just vanish.
+   */
+  function leaseEndNote(leaseId: string, code: string): Record<string, unknown> {
+    const entry = held.get(leaseId);
+    const ending = endings.get(leaseId);
+    const note: Record<string, unknown> = {};
+    if (ending) note.ended = ending;
+    if (entry) {
+      const seconds = Math.max(0, Math.round((Date.now() - entry.begunAt) / 1000));
+      note.begunSecondsAgo = seconds;
+      if (entry.pendingAtBegin) note.consentPendingAtBegin = true;
+      if (code === "lease_unknown" && !ending) {
+        note.hint = entry.pendingAtBegin && seconds >= LEASE_LIMITS_SECONDS.pendingConsent
+          ? `The lease was waiting for the operator when it was begun ${seconds} s ago. Scout Computer ends a lease the operator has not accepted within ${LEASE_LIMITS_SECONDS.pendingConsent} s, and an approval after that finds no lease. Begin again and ask the operator to accept within ${LEASE_LIMITS_SECONDS.pendingConsent / 60} minutes.`
+          : `Scout Computer has no record of the lease: it ended more than a few seconds ago (Scout Computer forgets an ended lease ${LEASE_LIMITS_SECONDS.endedKept} s after it ends), or it was begun on a connection that has since closed. Check scua_drive_status and begin again.`;
+      }
+    }
+    return note;
   }
 
   function activePolicy(caller?: HostAgentComputerCaller): ComputerPolicy | null {
@@ -1201,7 +1254,7 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     // Issued once, here. Only its hash is kept.
     const driveToken = randomBytes(32).toString("base64url");
     const boundScreen = params.screen === "live" ? "live" : "agent";
-    held.set(leaseId, { secret, tokenHash: hashToken(driveToken), screen: boundScreen, agent: params.agent });
+    held.set(leaseId, { secret, tokenHash: hashToken(driveToken), screen: boundScreen, agent: params.agent, begunAt: Date.now(), pendingAtBegin: consent === "pending" });
     return {
       status: 200,
       body: scrubbed({
@@ -1233,7 +1286,10 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
       if (!lease) continue;
       const leaseId = lease.leaseId as string;
       // A released lease can never act again.
-      if (typeof lease.releasedAt === "string" && lease.releasedAt) secrets.delete(leaseId);
+      if (typeof lease.releasedAt === "string" && lease.releasedAt) {
+        if (secrets.has(leaseId)) rememberEnding(lease);
+        secrets.delete(leaseId);
+      }
       leases.push({ ...lease, held: secrets.has(leaseId) });
     }
     const liveScreenField = parsed(reply.result ?? {}, "liveScreen");
@@ -1364,8 +1420,10 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
         if (!inputFields) throw new InvalidInput("The request body must be a JSON object.");
         const fields = inputFields;
         if (key === "POST /drive/begin") return await driveBegin(fields, caller);
+        const stopsScreenRecording = key === "POST /record/stop" && (fields.recordingId === undefined || fields.recordingId === null || fields.recordingId === "");
         const answer = key === "POST /drive/touch" ? await driveTouch(fields)
           : key === "POST /drive/release" ? await driveRelease(fields)
+          : stopsScreenRecording ? await operate(OPERATIONS["POST /screen/record/stop"]!, fields, caller)
           : await operate(operation!, fields, caller);
         // The token the caller presented goes back in no response, whatever echoed it.
         const presented = fields.driveToken;

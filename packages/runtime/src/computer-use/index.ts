@@ -44,6 +44,41 @@ export type ScoutComputerOptions = {
    * Chrome adapter's own lookup (the profile's SingletonLock).
    */
   browserProfileImpl?: (profile: string) => Promise<BrowserProfileProcess | null>;
+  /** Clock, for tests. */
+  now?: () => number;
+  /**
+   * How often the client looks at the leases it began to keep them alive
+   * (see `renewLeases`). 0 turns the timer off. Default one minute; the timer
+   * never keeps the process running.
+   */
+  keepAliveIntervalMs?: number;
+};
+
+/** What this process knows of a lease it began: what it names and how much time it has left. */
+export type ComputerLeaseInfo = {
+  leaseId: string;
+  targets: string[];
+  tiers: string[];
+  /** The operator had not accepted the lease the last time this process heard. */
+  pending: boolean;
+  /** The agent screen this process opened or joined under the lease, if any. */
+  screenId?: string;
+  /** The agent-screen recording this process started under the lease and has not stopped. */
+  recording?: { path?: string; screenId?: string; startedAt: number };
+};
+
+/**
+ * Time left on a lease, as reported in each leased receipt (`data.leaseTime`).
+ * Estimated here from Scout Computer's own limits (LEASE_LIMITS_SECONDS) and
+ * the calls this process made: the host does not report them.
+ */
+export type ComputerLeaseTime = {
+  /** Seconds until the idle limit ends the lease, without another read or act. */
+  idleSecondsLeft: number;
+  /** Seconds until the lease's maximum duration ends it, whatever is done. */
+  maximumSecondsLeft: number;
+  /** Whether this process keeps the lease alive by itself, and why: a recording runs, or the session is using it. */
+  keptAlive: "recording" | "in_use" | false;
 };
 
 /** What a drive lease may touch. Bundle ids, or "agent-screen" for the agent's own screen. */
@@ -164,6 +199,18 @@ export function withAgentCapabilityToken(
   };
 }
 
+/**
+ * Scout Computer's own lease limits (ComputerDriveLeaseStore), in seconds. The
+ * runtime does not enforce them; it uses them to explain an ended lease, and
+ * clients use them to report time left and to keep a recording lease alive.
+ *  - idle: a lease with no authorized read or act for this long ends. A
+ *    drive touch (note) does not count.
+ *  - maximum: a lease ends this long after it began, however much it is used.
+ *  - pendingConsent: a lease the operator has not accepted in this time ends.
+ *  - endedKept: an ended lease is forgotten this long after it ends.
+ */
+export const LEASE_LIMITS_SECONDS = Object.freeze({ idle: 600, maximum: 4 * 60 * 60, pendingConsent: 120, endedKept: 8 });
+
 /** The host agent keeps at most this many characters of a lease's activity line. */
 export const DRIVE_NOTE_MAX_CHARACTERS = 200;
 
@@ -214,7 +261,24 @@ export interface ScoutComputerClient {
    * Opens the lease's own agent screen. `apps` (or `bundleId`) names up to four apps whose open windows
    * move there; they go back when the run ends. Each must be named on the lease.
    */
-  layerOpen(options?: ComputerLayerOpenOptions & ComputerLayerRef & { apps?: string[]; profile?: string; sharing?: ComputerScreenSharing }): Promise<ComputerReceipt>;
+  layerOpen(options?: ComputerLayerOpenOptions & ComputerLayerRef & { apps?: string[]; profile?: string; sharing?: ComputerScreenSharing; record?: boolean }): Promise<ComputerReceipt>;
+  /**
+   * Starts or stops recording the lease's agent screen. Start answers with the
+   * path the movie is written to; stop waits for the movie to be finished and
+   * answers with its path, copied to `out` when given. The lease is kept alive
+   * while the recording runs.
+   */
+  layerRecord(options: { action: "start" | "stop"; out?: string } & ComputerLayerRef): Promise<ComputerReceipt>;
+  /** The lease this process would use for a call without a leaseId, or null. */
+  currentLease?(): ComputerLeaseInfo | null;
+  /**
+   * Keeps alive the leases this process began that are in use: a recording
+   * runs under them, or this process used them within the idle limit. A lease
+   * is renewed by one authorized read (the agent screen's status, or the
+   * window list of an app the lease names) once half its idle limit has gone
+   * by. The maximum duration is never extended. Runs on a timer; tests call it.
+   */
+  renewLeases?(): Promise<Array<{ leaseId: string; renewed: boolean; code?: string }>>;
   /** Changes who else may use the agent screen this lease opened. Only for the opener. */
   layerShare(options: { sharing: ComputerScreenSharing } & ComputerLayerRef): Promise<ComputerReceipt>;
   /** Moves the named apps' open windows onto the lease's agent screen. */
@@ -331,6 +395,49 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
   const runtimeDriveTokens = new Map<string, string>();
   let lastRuntimeLeaseId: string | undefined;
   const browserProfile = options.browserProfileImpl ?? ((profile: string) => resolveBrowserProfileProcess(profile));
+  const now = options.now ?? (() => Date.now());
+
+  // Per lease begun here: what it names, when it was begun, the last call
+  // that renewed its idle limit, the last call this process made under it,
+  // and a recording running under it. See renewLeases.
+  type LeaseClock = ComputerLeaseInfo & { begunAt: number; lastAuthorizedAt: number; lastUsedAt: number };
+  const leaseClocks = new Map<string, LeaseClock>();
+  const IDLE_MS = LEASE_LIMITS_SECONDS.idle * 1000;
+  const MAXIMUM_MS = LEASE_LIMITS_SECONDS.maximum * 1000;
+  /** Renew once half the idle limit has gone by, so one missed tick still leaves time. */
+  const RENEW_AFTER_MS = IDLE_MS / 2;
+  // Methods that do not renew a lease's idle limit at Scout Computer: a touch
+  // (drive note) moves only its activity line, and a release ends it.
+  const NOT_RENEWING = new Set(["drive.touch", "drive.release"]);
+
+  function keptAlive(clock: LeaseClock, at: number): ComputerLeaseTime["keptAlive"] {
+    if (at - clock.begunAt >= MAXIMUM_MS) return false;
+    if (clock.recording) return "recording";
+    return at - clock.lastUsedAt < IDLE_MS ? "in_use" : false;
+  }
+
+  function leaseTime(leaseId: string): ComputerLeaseTime | undefined {
+    const clock = leaseClocks.get(leaseId);
+    if (!clock || clock.pending) return undefined;
+    const at = now();
+    const maximumSecondsLeft = Math.max(0, Math.round((clock.begunAt + MAXIMUM_MS - at) / 1000));
+    const idleSecondsLeft = Math.min(maximumSecondsLeft, Math.max(0, Math.round((clock.lastAuthorizedAt + IDLE_MS - at) / 1000)));
+    return { idleSecondsLeft, maximumSecondsLeft, keptAlive: keptAlive(clock, at) };
+  }
+
+  function withLeaseTime(receipt: ComputerReceipt, leaseId: string): ComputerReceipt {
+    const time = leaseTime(leaseId);
+    if (!time || !receipt.data || typeof receipt.data !== "object") return receipt;
+    receipt.data = { ...(receipt.data as Record<string, unknown>), leaseTime: time };
+    return receipt;
+  }
+
+  /** The movie path in a screen answer: `path` from record start or stop, `recording` from open. */
+  function recordingPath(data: unknown, ...keys: string[]): string | undefined {
+    const fields = data && typeof data === "object" ? data as Record<string, unknown> : {};
+    for (const key of keys) if (typeof fields[key] === "string" && (fields[key] as string).trim()) return (fields[key] as string).trim();
+    return undefined;
+  }
 
   /**
    * Scout's own browser, named by profile: its app's bundle id and the one pid
@@ -353,7 +460,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
   // operator pressed Stop or No, and a plain retry must get that answer again.
   // The reason is given for the lease id, and for any call without a lease id
   // until a new drive begin.
-  const endedRuntimeLeases = new Map<string, { code: string; detail: string }>();
+  const endedRuntimeLeases = new Map<string, { code: string; detail: string; recording?: string; ended?: unknown; hint?: string }>();
   let endedWithoutSuccessor: string | undefined;
   const ENDED_LEASES_KEPT = 256;
 
@@ -378,12 +485,19 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     }
   }
 
-  function endRuntimeLease(leaseId: string, code: string, detail: string, released = false): void {
+  function endRuntimeLease(leaseId: string, code: string, detail: string, released = false, extra: { ended?: unknown; hint?: string } = {}): void {
+    const recording = leaseClocks.get(leaseId)?.recording;
+    leaseClocks.delete(leaseId);
     runtimeDriveTokens.delete(leaseId);
     runtimeScreens.delete(leaseId);
     pendingJoins.delete(leaseId);
     endedRuntimeLeases.delete(leaseId);
-    endedRuntimeLeases.set(leaseId, { code, detail });
+    endedRuntimeLeases.set(leaseId, {
+      code, detail,
+      ...(recording ? { recording: recording.path ?? "" } : {}),
+      ...(extra.ended !== undefined ? { ended: extra.ended } : {}),
+      ...(extra.hint ? { hint: extra.hint } : {}),
+    });
     if (endedRuntimeLeases.size > ENDED_LEASES_KEPT) endedRuntimeLeases.delete(endedRuntimeLeases.keys().next().value!);
     if (lastRuntimeLeaseId === leaseId) {
       lastRuntimeLeaseId = undefined;
@@ -394,11 +508,18 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
 
   function endedReceipt(action: string, leaseId: string): ComputerReceipt {
     const ended = endedRuntimeLeases.get(leaseId)!;
+    const recording = ended.recording !== undefined
+      ? ` A recording of the agent screen was running under it and stopped with it${ended.recording ? `; the movie is at ${ended.recording}` : ""}.`
+      : "";
     return {
       source: "scout-computer", ok: false, action, leaseId, at: Date.now(),
-      error: `Lease ${leaseId} is over: ${ended.detail} (${ended.code}) Nothing was run, and nothing runs in its place. `
+      error: `Lease ${leaseId} is over: ${ended.detail} (${ended.code})${ended.hint ? ` ${ended.hint}` : ""}${recording} Nothing was run, and nothing runs in its place. `
         + "If the work should continue, begin a new lease with drive begin.",
-      data: { code: ended.code, via: "runtime", ended: true },
+      data: {
+        code: ended.code, via: "runtime", ended: true,
+        ...(ended.ended !== undefined ? { endedAs: ended.ended } : {}),
+        ...(ended.recording !== undefined ? { recording: { path: ended.recording || undefined, stoppedWithLease: true } } : {}),
+      },
     };
   }
 
@@ -537,7 +658,14 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     const next = code === "lease_pending"
       ? DRIVE_CONSENT_PENDING_NEXT
       : (typeof body.next === "string" && body.next ? body.next : undefined);
-    if (["lease_unknown", "lease_refused", "lease_ended", "lease_stopped", "drive_token_mismatch"].includes(code) && leaseId) endRuntimeLease(leaseId, code, detail);
+    const leaseOver = ["lease_unknown", "lease_refused", "lease_ended", "lease_stopped", "drive_token_mismatch", "secret_mismatch"].includes(code);
+    const recordingStopped = leaseOver && leaseId ? leaseClocks.get(leaseId)?.recording : undefined;
+    if (leaseOver && leaseId) {
+      endRuntimeLease(leaseId, code, detail, false, {
+        ...(body.ended !== undefined ? { ended: body.ended } : {}),
+        ...(typeof body.hint === "string" ? { hint: body.hint } : {}),
+      });
+    }
     return {
       ...base,
       ok: false,
@@ -549,6 +677,10 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         retryable,
         ...(code === "lease_pending" ? { consent: "pending" } : {}),
         ...(next ? { next } : {}),
+        ...(body.ended !== undefined ? { endedAs: body.ended } : {}),
+        ...(typeof body.hint === "string" ? { hint: body.hint } : {}),
+        ...(typeof body.begunSecondsAgo === "number" ? { begunSecondsAgo: body.begunSecondsAgo } : {}),
+        ...(recordingStopped ? { recording: { path: recordingStopped.path, stoppedWithLease: true } } : {}),
       },
     };
   }
@@ -561,7 +693,14 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     const driveToken = runtimeDriveTokens.get(leaseId);
     if (!driveToken) return refused(action, leaseId, "drive_token_required", `This process has no drive token for lease ${leaseId}.`);
     const answer = await runtimeRequest("POST", path, { ...body, leaseId, driveToken }).catch(() => null);
-    return runtimeReceipt(action, answer, leaseId);
+    const clock = leaseClocks.get(leaseId);
+    if (clock && action !== "lease_keepalive") clock.lastUsedAt = now();
+    const receipt = runtimeReceipt(action, answer, leaseId);
+    if (receipt.ok && clock && leaseClocks.get(leaseId) === clock) {
+      clock.pending = false;
+      if (!NOT_RENEWING.has(method)) clock.lastAuthorizedAt = now();
+    }
+    return withLeaseTime(receipt, leaseId);
   }
 
   /** The host's window order. It needs no lease: the agent asks for the token only, which the runtime holds. */
@@ -696,6 +835,39 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     }
   }
 
+  /** See ScoutComputerClient.renewLeases. */
+  async function renewLeases(): Promise<Array<{ leaseId: string; renewed: boolean; code?: string }>> {
+    const results: Array<{ leaseId: string; renewed: boolean; code?: string }> = [];
+    for (const clock of [...leaseClocks.values()]) {
+      const at = now();
+      if (!runtimeDriveTokens.has(clock.leaseId) || !keptAlive(clock, at)) continue;
+      if (at - clock.lastAuthorizedAt < RENEW_AFTER_MS) continue;
+      // One authorized read the lease covers: its agent screen's status, or the window list of an app it names.
+      const screenId = runtimeScreens.get(clock.leaseId) ?? clock.recording?.screenId;
+      const app = clock.targets.find((target) => target !== "agent-screen" && target !== "any-app");
+      const receipt = screenId && clock.targets.includes("agent-screen")
+        ? await underLease("lease_keepalive", "screen.status", "/screen/status", clock.leaseId, { screenId })
+        : app
+          ? await underLease("lease_keepalive", "windows.list", "/windows/list", clock.leaseId, { bundleId: app })
+          : null;
+      if (!receipt) { results.push({ leaseId: clock.leaseId, renewed: false, code: "no_renewing_read" }); continue; }
+      const code = (receipt.data as { code?: unknown } | undefined)?.code;
+      results.push({ leaseId: clock.leaseId, renewed: receipt.ok, ...(typeof code === "string" ? { code } : {}) });
+    }
+    return results;
+  }
+
+  const keepAliveIntervalMs = options.keepAliveIntervalMs ?? 60_000;
+  if (keepAliveIntervalMs > 0) {
+    let renewing = false;
+    const timer = setInterval(() => {
+      if (renewing || leaseClocks.size === 0) return;
+      renewing = true;
+      renewLeases().catch(() => []).finally(() => { renewing = false; });
+    }, keepAliveIntervalMs);
+    (timer as { unref?: () => void }).unref?.();
+  }
+
   return {
     async status(): Promise<ComputerStatus> {
       const detailed = await runtimeCapabilitiesDetailed();
@@ -807,6 +979,17 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         lastRuntimeLeaseId = leaseId;
         endedWithoutSuccessor = undefined;
         const pending = body?.consent === "pending";
+        const begunAt = now();
+        const listed = (value: unknown, fallback: string[]) => Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : fallback;
+        leaseClocks.set(leaseId, {
+          leaseId,
+          targets: listed((shown as { targets?: unknown }).targets, opts.targets ?? []),
+          tiers: listed((shown as { tiers?: unknown }).tiers, opts.tiers?.length ? opts.tiers : ["read"]),
+          pending,
+          begunAt,
+          lastAuthorizedAt: begunAt,
+          lastUsedAt: begunAt,
+        });
         if (joinScreen) {
           // Remembered for the lease only when the host says the join is active.
           if (pending) pendingJoins.add(leaseId);
@@ -818,6 +1001,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
           ...(opts.revealDriveToken && typeof driveToken === "string" ? { driveToken } : {}),
           next: pending ? DRIVE_CONSENT_PENDING_NEXT : "The lease is active. Pass leaseId with each call.",
         };
+        if (!pending) withLeaseTime(receipt, leaseId);
       }
       return receipt;
     },
@@ -831,7 +1015,11 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         ...(outcome ? { outcome } : {}),
         ...(opts.summary ? { summary: opts.summary.slice(0, 500) } : {}),
       });
-      if (receipt.ok) endRuntimeLease(gate.leaseId, "lease_released", "it was released.", true);
+      if (receipt.ok) {
+        endRuntimeLease(gate.leaseId, "lease_released", "it was released.", true);
+        // The lease is over: time left on it no longer means anything.
+        if (receipt.data && typeof receipt.data === "object") delete (receipt.data as Record<string, unknown>).leaseTime;
+      }
       return receipt;
     },
 
@@ -902,7 +1090,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       return underLease("layer_share", SHARED_SCREEN_METHOD, "/screen/share", gate.leaseId, { sharing: opts.sharing, ...(screenId ? { screenId } : {}) });
     },
 
-    async layerOpen(opts: ComputerLayerOpenOptions & ComputerLayerRef & { apps?: string[]; profile?: string; sharing?: ComputerScreenSharing } = {}): Promise<ComputerReceipt> {
+    async layerOpen(opts: ComputerLayerOpenOptions & ComputerLayerRef & { apps?: string[]; profile?: string; sharing?: ComputerScreenSharing; record?: boolean } = {}): Promise<ComputerReceipt> {
       rememberDriveToken(opts);
       const gate = await leaseGate("layer_open", opts.leaseId);
       if (gate.use === "refuse") return gate.receipt;
@@ -933,9 +1121,17 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         // Scout's own browser moves alone: the agent takes only this process of its app.
         ...(browser.target ? { pids: [browser.target.pid] } : {}),
         ...(opts.sharing !== undefined ? { sharing: opts.sharing } : {}),
+        ...(opts.record ? { record: true } : {}),
       });
       const screenId = receipt.ok ? (receipt.data as { screenId?: unknown }).screenId : undefined;
       if (typeof screenId === "string" && screenId) runtimeScreens.set(gate.leaseId, screenId);
+      if (receipt.ok && opts.record) {
+        const path = recordingPath(receipt.data, "recording", "path");
+        const clock = leaseClocks.get(gate.leaseId);
+        if (clock) clock.recording = { ...(path ? { path } : {}), ...(typeof screenId === "string" ? { screenId } : {}), startedAt: now() };
+        if (path) receipt.data = { ...(receipt.data as Record<string, unknown>), recording: path, recordingPath: path };
+        withLeaseTime(receipt, gate.leaseId);
+      }
       return receipt;
     },
 
@@ -946,8 +1142,16 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       await settleJoin(gate.leaseId, opts.screenId);
       const screen = leasedScreen("layer_close", gate.leaseId, opts.screenId);
       if ("receipt" in screen) return screen.receipt;
+      const recording = leaseClocks.get(gate.leaseId)?.recording;
       const receipt = await underLease("layer_close", "screen.close", "/screen/close", gate.leaseId, { screenId: screen.screenId });
       if (receipt.ok && runtimeScreens.get(gate.leaseId) === screen.screenId) runtimeScreens.delete(gate.leaseId);
+      if (receipt.ok && recording) {
+        // Closing the screen ends its recording; the movie stays where it was written.
+        const clock = leaseClocks.get(gate.leaseId);
+        if (clock) delete clock.recording;
+        const path = recordingPath(receipt.data, "path", "recording") ?? recording.path;
+        receipt.data = { ...(receipt.data as Record<string, unknown>), recording: { ...(path ? { path } : {}), stoppedWithScreen: true } };
+      }
       return receipt;
     },
 
@@ -979,6 +1183,71 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       }
       return receipt;
     },
+
+    async layerRecord(opts): Promise<ComputerReceipt> {
+      rememberDriveToken(opts);
+      const action = opts.action === "stop" ? "layer_record_stop" : "layer_record_start";
+      const gate = await leaseGate(action, opts.leaseId);
+      if (gate.use === "refuse") return gate.receipt;
+      if (opts.action !== "start" && opts.action !== "stop") return incomplete(action, gate.leaseId, "pass action: start or stop.");
+      await settleJoin(gate.leaseId, opts.screenId);
+      // A lease has one agent screen, so the id may be left out: the host records the lease's own.
+      const screenId = opts.screenId?.trim() || runtimeScreens.get(gate.leaseId);
+      const clock = leaseClocks.get(gate.leaseId);
+      if (opts.action === "start") {
+        const receipt = await underLease(action, "screen.record.start", "/screen/record/start", gate.leaseId, screenId ? { screenId } : {});
+        if (receipt.ok) {
+          const path = recordingPath(receipt.data, "path", "recording", "outputPath");
+          if (clock) clock.recording = { ...(path ? { path } : {}), ...(screenId ? { screenId } : {}), startedAt: now() };
+          receipt.data = {
+            ...(receipt.data as Record<string, unknown>),
+            ...(path ? { recordingPath: path } : {}),
+            next: "The recording runs until layer record stop, layer close, or the end of the lease. This process keeps the lease alive while it runs.",
+          };
+          withLeaseTime(receipt, gate.leaseId);
+        }
+        return receipt;
+      }
+      const started = clock?.recording;
+      const receipt = await underLease(action, "screen.record.stop", "/screen/record/stop", gate.leaseId, screenId ? { screenId } : {});
+      if (receipt.ok) {
+        if (clock) delete clock.recording;
+        const written = recordingPath(receipt.data, "path", "recording", "outputPath") ?? started?.path;
+        if (written) {
+          receipt.outputPath = written;
+          receipt.data = { ...(receipt.data as Record<string, unknown>), recordingPath: written };
+        }
+        const wanted = opts.out?.trim();
+        if (wanted && written && resolvePath(wanted) !== written) {
+          try {
+            await copyFile(written, resolvePath(wanted));
+            receipt.outputPath = resolvePath(wanted);
+            receipt.data = { ...(receipt.data as Record<string, unknown>), recordingPath: resolvePath(wanted), writtenAt: written };
+          } catch (error) {
+            receipt.data = { ...(receipt.data as Record<string, unknown>), copyError: (error as Error).message };
+          }
+        }
+        withLeaseTime(receipt, gate.leaseId);
+      }
+      return receipt;
+    },
+
+    currentLease(): ComputerLeaseInfo | null {
+      if (!lastRuntimeLeaseId || !runtimeDriveTokens.has(lastRuntimeLeaseId)) return null;
+      const clock = leaseClocks.get(lastRuntimeLeaseId);
+      if (!clock) return null;
+      const screenId = runtimeScreens.get(lastRuntimeLeaseId);
+      return {
+        leaseId: clock.leaseId,
+        targets: [...clock.targets],
+        tiers: [...clock.tiers],
+        pending: clock.pending,
+        ...(screenId ? { screenId } : {}),
+        ...(clock.recording ? { recording: { ...clock.recording } } : {}),
+      };
+    },
+
+    renewLeases,
 
     async layerPip(opts: ComputerLayerRef = {}): Promise<ComputerReceipt> {
       rememberDriveToken(opts);

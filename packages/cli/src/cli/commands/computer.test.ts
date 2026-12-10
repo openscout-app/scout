@@ -70,6 +70,10 @@ function stubClient(): { client: ScoutComputerClient; calls: Array<{ method: str
       calls.push({ method: "layerShare", args });
       return { source: "scout-computer", ok: true, action: "layer_share", data: { status: "shared", sharing: args.sharing }, at: 1000 };
     },
+    async layerRecord(args) {
+      calls.push({ method: "layerRecord", args });
+      return { source: "scout-computer", ok: true, action: `layer_record_${args.action}`, at: 1000 };
+    },
     async layerPip(args) {
       calls.push({ method: "layerPip", args });
       return { source: "scout-computer", ok: true, action: "layer_pip", data: { active: true }, at: 1000 };
