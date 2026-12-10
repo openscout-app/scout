@@ -1354,7 +1354,7 @@ export class BrokerWorkOrchestrator {
             if (this.isCancelRequested(runId) || this.deps.runs.getRun(runId)?.state !== "active") return worker;
 
             let targetWorker = worker;
-            if (mode === "bakeoff" && afterUpsertParams.useWorktrees && this.deps.prepareWorkerWorktree && !targetWorker.worktreePath) {
+            if (mode === "bakeoff" && afterUpsertParams.useWorktrees && this.deps.prepareWorkerWorktree) {
               try {
                 const prepared = await this.deps.prepareWorkerWorktree({
                   runId,
@@ -1363,27 +1363,41 @@ export class BrokerWorkOrchestrator {
                   projectPath: afterUpsertParams.projectPath,
                   baseSha: afterUpsertParams.baseSha,
                 });
+                if (
+                  (targetWorker.worktreePath && targetWorker.worktreePath !== prepared.worktreePath)
+                  || (targetWorker.branchName && targetWorker.branchName !== prepared.branchName)
+                ) {
+                  throw new Error(
+                    `Prepared worktree (${prepared.worktreePath} on ${prepared.branchName}) does not match persisted bake-off checkout (${targetWorker.worktreePath} on ${targetWorker.branchName}).`,
+                  );
+                }
+                const needsPersist =
+                  targetWorker.worktreePath !== prepared.worktreePath
+                  || targetWorker.branchName !== prepared.branchName
+                  || targetWorker.projectPath !== prepared.worktreePath;
                 targetWorker = {
                   ...targetWorker,
                   projectPath: prepared.worktreePath,
                   worktreePath: prepared.worktreePath,
                   branchName: prepared.branchName,
                 };
-                // Persist prepared worktree metadata before dispatching so retries reuse the same worktree.
-                await this.withRunLock(runId, async () => {
-                  const snap = this.deps.runs.getRun(runId);
-                  if (!snap || !isPersistedWorkPlanParams(snap.params)) return;
-                  const next = [...snap.params.workers];
-                  if (next[idx] && !isTerminalWorkerState(next[idx]!.state)) {
-                    next[idx] = {
-                      ...next[idx]!,
-                      projectPath: prepared.worktreePath,
-                      worktreePath: prepared.worktreePath,
-                      branchName: prepared.branchName,
-                    };
-                    this.deps.runs.updateRunParams(runId, { ...snap.params, workers: next } as unknown as Record<string, unknown>);
-                  }
-                });
+                if (needsPersist) {
+                  // Persist prepared worktree metadata before dispatching so retries verify and reuse the same worktree.
+                  await this.withRunLock(runId, async () => {
+                    const snap = this.deps.runs.getRun(runId);
+                    if (!snap || !isPersistedWorkPlanParams(snap.params)) return;
+                    const next = [...snap.params.workers];
+                    if (next[idx] && !isTerminalWorkerState(next[idx]!.state)) {
+                      next[idx] = {
+                        ...next[idx]!,
+                        projectPath: prepared.worktreePath,
+                        worktreePath: prepared.worktreePath,
+                        branchName: prepared.branchName,
+                      };
+                      this.deps.runs.updateRunParams(runId, { ...snap.params, workers: next } as unknown as Record<string, unknown>);
+                    }
+                  });
+                }
               } catch (error) {
                 dispatchedIndices.add(idx);
                 return {
@@ -1790,11 +1804,12 @@ export class BrokerWorkOrchestrator {
         throw makeHttpError(400, "Bake-off mode requires at least 2 contenders (e.g. --mode bakeoff --workers codex,claude).", "bakeoff_requires_multiple_workers");
       }
       if (mode === "bakeoff" && useWorktrees) {
-        const incompatible = workers.find((w) => Boolean(w.agentTarget));
+        const incompatible = workers.find((w) => Boolean(w.agentTarget || w.host));
         if (incompatible) {
+          const kindLabel = incompatible.agentTarget ? "named agent target" : "remote host target";
           throw makeHttpError(
             400,
-            `Bake-off worktree isolation cannot bind named agent target "${incompatible.raw}" to an isolated checkout. Use a runtime/profile/crew role (e.g. codex, claude, opus) or pass --no-worktrees.`,
+            `Bake-off worktree isolation cannot bind ${kindLabel} "${incompatible.raw}" to a local worktree checkout. Use a local runtime/profile/crew role (e.g. codex, claude, opus) or pass --no-worktrees.`,
             "bakeoff_worktrees_incompatible_target",
           );
         }

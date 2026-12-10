@@ -2043,12 +2043,20 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       expect(dry.workers[1]?.branchName).toMatch(/^scout\/bakeoff\/bo-dry-1-[0-9a-f]{8}\/2-claude$/);
       expect(deliveries.length).toBe(0);
 
-      // Named-agent targets cannot bind to isolated bakeoff worktrees (fail closed unless worktrees: false).
+      // Named-agent and host-qualified remote targets cannot bind to local bakeoff worktrees (fail closed unless worktrees: false).
       await expect(
         orchestrator.start({
           brief: "Named agent isolation check",
           mode: "bakeoff",
           workers: ["codex", "@reviewer"],
+          worktrees: true,
+        }),
+      ).rejects.toMatchObject({ status: 400, code: "bakeoff_worktrees_incompatible_target" });
+      await expect(
+        orchestrator.start({
+          brief: "Remote host isolation check",
+          mode: "bakeoff",
+          workers: ["codex", "codex@remote-test"],
           worktrees: true,
         }),
       ).rejects.toMatchObject({ status: 400, code: "bakeoff_worktrees_incompatible_target" });
@@ -2135,6 +2143,64 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       await expect(
         preparer({ runId: "stray-dir-test", workerIndex: 0, label: "codex", projectPath: repoDir }),
       ).rejects.toThrow(/not a (valid|registered) git worktree/);
+
+      // Recovery MUST verify the persisted worktree branch before dispatching (fail instead of dispatching on wrong branch).
+      const recoveryDb = createTestDb();
+      const recoveryRuns = new WorkRunStore(recoveryDb);
+      let recoveryDeliveries = 0;
+      const recoveryOrch1 = new BrokerWorkOrchestrator({
+        nodeId: "node-local",
+        operatorActorId: "operator",
+        runs: recoveryRuns,
+        defaultProjectPath: () => repoDir,
+        prepareWorkerWorktree: createGitBakeoffWorktreePreparer(),
+        // Simulate crash right after worktrees are prepared and persisted, before delivery returns.
+        acceptDelivery: () => new Promise<ScoutDeliverResponse>(() => {}),
+      });
+      void recoveryOrch1.start({
+        brief: "Branch mismatch recovery check",
+        mode: "bakeoff",
+        workers: ["codex", "claude"],
+        runId: "branch-drift-1",
+      });
+      // Wait for worktree preparation to persist onto the run.
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        const snap = recoveryOrch1.detail("branch-drift-1");
+        if (snap?.workers[0]?.worktreePath && snap?.workers[1]?.worktreePath) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const driftedWorktree = recoveryOrch1.detail("branch-drift-1")!.workers[0]!.worktreePath!;
+      expect(driftedWorktree).toBeTruthy();
+      execFileSync("git", ["-C", driftedWorktree, "checkout", "-b", "different-branch"], { stdio: "ignore" });
+
+      const recoveryOrch2 = new BrokerWorkOrchestrator({
+        nodeId: "node-local",
+        operatorActorId: "operator",
+        runs: recoveryRuns,
+        defaultProjectPath: () => repoDir,
+        prepareWorkerWorktree: createGitBakeoffWorktreePreparer(),
+        acceptDelivery: async (req) => {
+          recoveryDeliveries += 1;
+          const idx = req.invocationMetadata?.workPlanWorkerIndex as number;
+          expect(idx).toBe(1); // Contender 0 MUST fail verification instead of dispatching on different-branch!
+          return {
+            accepted: true,
+            flight: {
+              id: `flt-rec-${recoveryDeliveries}`,
+              invocationId: `inv-rec-${recoveryDeliveries}`,
+              requesterId: "operator",
+              targetAgentId: "agent-2",
+              state: "running",
+              startedAt: 1000,
+            },
+          } as ScoutDeliverResponse;
+        },
+      });
+      const reconciled = await recoveryOrch2.reconcileRun("branch-drift-1");
+      expect(recoveryDeliveries).toBe(1);
+      expect(reconciled?.workers[0]?.state).toBe("failed");
+      expect(reconciled?.workers[0]?.error).toMatch(/not a (valid|registered) git worktree/);
+      expect(reconciled?.workers[1]?.state).toBe("running");
     } finally {
       rmSync(sandboxRoot, { recursive: true, force: true });
     }
