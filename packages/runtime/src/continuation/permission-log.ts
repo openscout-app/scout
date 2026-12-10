@@ -721,11 +721,12 @@ export function setPermissionClassifierConfig(
     const permissions: Record<string, unknown> = raw.permissions && typeof raw.permissions === "object" && !Array.isArray(raw.permissions)
       ? { ...(raw.permissions as Record<string, unknown>) }
       : {};
+    const providerChanged = hasProvider && nextProvider !== (currentCfg.provider ?? "auto");
     const nextClassifier: Record<string, unknown> = {
       enabled: hasEnabled ? (input.enabled as boolean) : currentCfg.enabled,
       provider: nextProvider,
-      ...(currentCfg.model ? { model: currentCfg.model } : {}),
-      ...(currentCfg.endpoint ? { endpoint: currentCfg.endpoint } : {}),
+      ...(!providerChanged && currentCfg.model ? { model: currentCfg.model } : {}),
+      ...(!providerChanged && currentCfg.endpoint ? { endpoint: currentCfg.endpoint } : {}),
     };
     if (hasModel) {
       const m = typeof input.model === "string" ? input.model.trim().slice(0, 120) : "";
