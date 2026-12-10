@@ -15,6 +15,7 @@ import type {
   Session,
   TextBlock,
   ReasoningBlock,
+  UserMessage,
 } from "./protocol/index.js";
 import {
   MAX_RETAINED_ACTION_OUTPUT_UTF8_BYTES,
@@ -30,6 +31,8 @@ export interface SessionState {
   session: Session;
   turns: TurnState[];
   currentTurnId?: string;
+  /** Observed human messages (from transcript replay or owned adapters). */
+  messages?: UserMessage[];
 }
 
 export interface TurnState {
@@ -88,6 +91,217 @@ function normalizeTrackedTimestamp(value: number | string | Date | undefined | n
   return null;
 }
 
+/** Shallow-safe deep copy of a `SessionState` suitable for pure reducers. */
+export function cloneSessionState(state: SessionState): SessionState {
+  return {
+    session: snapshotNormalizedValue(state.session),
+    turns: state.turns.map((turn) => ({
+      ...turn,
+      blocks: turn.blocks.map((blockState) => ({
+        status: blockState.status,
+        block: snapshotNormalizedValue(blockState.block),
+      })),
+    })),
+    ...(state.currentTurnId !== undefined ? { currentTurnId: state.currentTurnId } : {}),
+    messages: (state.messages ?? []).map((message) => snapshotNormalizedValue(message)),
+  };
+}
+
+function findTurnInState(state: SessionState, turnId: string): TurnState | undefined {
+  return state.turns.find((t) => t.id === turnId);
+}
+
+function findBlockInState(
+  state: SessionState,
+  turnId: string,
+  blockId: string,
+): BlockState | undefined {
+  const turn = findTurnInState(state, turnId);
+  if (!turn) return undefined;
+  return turn.blocks.find((b) => b.block.id === blockId);
+}
+
+/**
+ * Apply one `AgentSessionStreamEvent` to `state` in place.
+ *
+ * Upserts turns, blocks, and user messages by id so replaying an overlapping
+ * journal range after a reconnect is idempotent.
+ */
+export function applySessionStreamEvent(
+  state: SessionState,
+  event: AgentSessionStreamEvent,
+  capturedAt?: number | string | Date,
+): void {
+  switch (event.event) {
+    case "session:update":
+      state.session = snapshotNormalizedValue(event.session);
+      break;
+
+    case "session:closed":
+      state.session = { ...state.session, status: "closed" };
+      break;
+
+    case "user:message": {
+      const next = snapshotNormalizedValue(event.message);
+      const messages = state.messages ?? (state.messages = []);
+      const existingIndex = messages.findIndex((item) => item.id === next.id);
+      if (existingIndex >= 0) {
+        messages[existingIndex] = next;
+      } else {
+        messages.push(next);
+      }
+      break;
+    }
+
+    case "turn:start": {
+      const startedAt = normalizeTrackedTimestamp(event.turn.startedAt)
+        ?? normalizeTrackedTimestamp(capturedAt)
+        ?? Date.now();
+      const existing = findTurnInState(state, event.turn.id);
+      if (existing) {
+        existing.startedAt = startedAt;
+      } else {
+        state.turns.push({
+          id: event.turn.id,
+          status: "streaming",
+          blocks: [],
+          startedAt,
+        });
+      }
+      state.currentTurnId = event.turn.id;
+      break;
+    }
+
+    case "turn:end": {
+      const turn = findTurnInState(state, event.turnId);
+      if (!turn) return;
+      switch (event.status) {
+        case "completed":
+          turn.status = "completed";
+          break;
+        case "stopped":
+          turn.status = "interrupted";
+          break;
+        case "failed":
+          turn.status = "error";
+          break;
+        default:
+          turn.status = "completed";
+          break;
+      }
+      turn.endedAt = normalizeTrackedTimestamp(capturedAt) ?? Date.now();
+      if (state.currentTurnId === event.turnId) {
+        state.currentTurnId = undefined;
+      }
+      break;
+    }
+
+    case "turn:error": {
+      const turn = findTurnInState(state, event.turnId);
+      if (!turn) return;
+      turn.status = "error";
+      turn.endedAt = normalizeTrackedTimestamp(capturedAt) ?? Date.now();
+      if (state.currentTurnId === event.turnId) {
+        state.currentTurnId = undefined;
+      }
+      break;
+    }
+
+    case "block:start": {
+      const turn = findTurnInState(state, event.turnId);
+      if (!turn) return;
+      const blockState: BlockState = {
+        block: snapshotNormalizedValue(event.block),
+        status: event.block.status === "completed" ? "completed" : "streaming",
+      };
+      const existingIndex = turn.blocks.findIndex((b) => b.block.id === event.block.id);
+      if (existingIndex >= 0) {
+        turn.blocks[existingIndex] = blockState;
+      } else {
+        turn.blocks.push(blockState);
+      }
+      break;
+    }
+
+    case "block:delta": {
+      const blockState = findBlockInState(state, event.turnId, event.blockId);
+      if (!blockState) return;
+      const block = blockState.block;
+      if (block.type === "text") {
+        (block as TextBlock).text += event.text;
+      } else if (block.type === "reasoning") {
+        (block as ReasoningBlock).text += event.text;
+      }
+      break;
+    }
+
+    case "block:action:output": {
+      const blockState = findBlockInState(state, event.turnId, event.blockId);
+      if (!blockState) return;
+      const block = blockState.block;
+      if (block.type === "action") {
+        const actionBlock = block as ActionBlock;
+        const combined = actionBlock.action.output + event.output;
+        const truncated = truncateUtf8(combined, MAX_RETAINED_ACTION_OUTPUT_UTF8_BYTES);
+        actionBlock.action.output = truncated.text;
+        if (event.truncation || truncated.omittedBytes > 0) {
+          actionBlock.action.truncation = {
+            omittedBytes: (actionBlock.action.truncation?.omittedBytes ?? 0)
+              + (event.truncation?.omittedBytes ?? 0)
+              + truncated.omittedBytes,
+            maxRetainedBytes: MAX_RETAINED_ACTION_OUTPUT_UTF8_BYTES,
+            sourceRef: event.truncation?.sourceRef
+              ?? actionBlock.action.truncation?.sourceRef
+              ?? `block:${event.blockId}`,
+          };
+        }
+      }
+      break;
+    }
+
+    case "block:action:status": {
+      const blockState = findBlockInState(state, event.turnId, event.blockId);
+      if (!blockState) return;
+      const block = blockState.block;
+      if (block.type === "action") {
+        (block as ActionBlock).action.status = event.status;
+      }
+      break;
+    }
+
+    case "block:action:approval": {
+      const blockState = findBlockInState(state, event.turnId, event.blockId);
+      if (!blockState) return;
+      const block = blockState.block;
+      if (block.type === "action") {
+        (block as ActionBlock).action.status = "awaiting_approval";
+        (block as ActionBlock).action.approval = { ...event.approval };
+      }
+      break;
+    }
+
+    case "block:question:answer": {
+      const blockState = findBlockInState(state, event.turnId, event.blockId);
+      if (!blockState) return;
+      const block = blockState.block;
+      if (block.type === "question") {
+        const questionBlock = block as QuestionBlock;
+        questionBlock.questionStatus = event.questionStatus;
+        questionBlock.answer = event.answer ? [...event.answer] : undefined;
+      }
+      break;
+    }
+
+    case "block:end": {
+      const blockState = findBlockInState(state, event.turnId, event.blockId);
+      if (!blockState) return;
+      blockState.status = "completed";
+      blockState.block.status = event.status;
+      break;
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // StateTracker
 // ---------------------------------------------------------------------------
@@ -100,6 +314,7 @@ export class StateTracker {
     this.states.set(sessionId, {
       session: snapshotNormalizedValue(session),
       turns: [],
+      messages: [],
     });
   }
 
@@ -149,262 +364,6 @@ export class StateTracker {
   ): void {
     const state = this.states.get(sessionId);
     if (!state) return;
-
-    switch (event.event) {
-      // -- Session lifecycle --------------------------------------------------
-      case "session:update":
-        state.session = snapshotNormalizedValue(event.session);
-        break;
-
-      case "session:closed":
-        state.session = { ...state.session, status: "closed" };
-        break;
-
-      // -- Turn lifecycle -----------------------------------------------------
-      case "turn:start":
-        this.handleTurnStart(state, event, capturedAt);
-        break;
-
-      case "turn:end":
-        this.handleTurnEnd(state, event, capturedAt);
-        break;
-
-      case "turn:error":
-        this.handleTurnError(state, event, capturedAt);
-        break;
-
-      // -- Block lifecycle ----------------------------------------------------
-      case "block:start":
-        this.handleBlockStart(state, event);
-        break;
-
-      case "block:delta":
-        this.handleBlockTextDelta(state, event);
-        break;
-
-      case "block:action:output":
-        this.handleBlockActionOutput(state, event);
-        break;
-
-      case "block:action:status":
-        this.handleBlockActionStatus(state, event);
-        break;
-
-      case "block:action:approval":
-        this.handleBlockActionApproval(state, event);
-        break;
-
-      case "block:question:answer":
-        this.handleBlockQuestionAnswer(state, event);
-        break;
-
-      case "block:end":
-        this.handleBlockEnd(state, event);
-        break;
-    }
-  }
-
-  // ---------------------------------------------------------------------------
-  // Turn handlers
-  // ---------------------------------------------------------------------------
-
-  private handleTurnStart(
-    state: SessionState,
-    event: Extract<AgentSessionStreamEvent, { event: "turn:start" }>,
-    capturedAt?: number | string | Date,
-  ): void {
-    const turn: TurnState = {
-      id: event.turn.id,
-      status: "streaming",
-      blocks: [],
-      startedAt: normalizeTrackedTimestamp(event.turn.startedAt)
-        ?? normalizeTrackedTimestamp(capturedAt)
-        ?? Date.now(),
-    };
-    state.turns.push(turn);
-    state.currentTurnId = turn.id;
-  }
-
-  private handleTurnEnd(
-    state: SessionState,
-    event: Extract<AgentSessionStreamEvent, { event: "turn:end" }>,
-    capturedAt?: number | string | Date,
-  ): void {
-    const turn = this.findTurn(state, event.turnId);
-    if (!turn) return;
-
-    // Map protocol TurnStatus to our simplified TurnState status.
-    switch (event.status) {
-      case "completed":
-        turn.status = "completed";
-        break;
-      case "stopped":
-        turn.status = "interrupted";
-        break;
-      case "failed":
-        turn.status = "error";
-        break;
-      default:
-        // "started" and "streaming" don't represent terminal states,
-        // but handle gracefully.
-        turn.status = "completed";
-        break;
-    }
-
-    turn.endedAt = normalizeTrackedTimestamp(capturedAt) ?? Date.now();
-
-    if (state.currentTurnId === event.turnId) {
-      state.currentTurnId = undefined;
-    }
-  }
-
-  private handleTurnError(
-    state: SessionState,
-    event: Extract<AgentSessionStreamEvent, { event: "turn:error" }>,
-    capturedAt?: number | string | Date,
-  ): void {
-    const turn = this.findTurn(state, event.turnId);
-    if (!turn) return;
-
-    turn.status = "error";
-    turn.endedAt = normalizeTrackedTimestamp(capturedAt) ?? Date.now();
-
-    if (state.currentTurnId === event.turnId) {
-      state.currentTurnId = undefined;
-    }
-  }
-
-  // ---------------------------------------------------------------------------
-  // Block handlers
-  // ---------------------------------------------------------------------------
-
-  private handleBlockStart(
-    state: SessionState,
-    event: Extract<AgentSessionStreamEvent, { event: "block:start" }>,
-  ): void {
-    const turn = this.findTurn(state, event.turnId);
-    if (!turn) return;
-
-    const blockState: BlockState = {
-      block: snapshotNormalizedValue(event.block),
-      status: event.block.status === "completed" ? "completed" : "streaming",
-    };
-
-    turn.blocks.push(blockState);
-  }
-
-  private handleBlockTextDelta(
-    state: SessionState,
-    event: Extract<AgentSessionStreamEvent, { event: "block:delta" }>,
-  ): void {
-    const blockState = this.findBlock(state, event.turnId, event.blockId);
-    if (!blockState) return;
-
-    const block = blockState.block;
-
-    // Append text delta to text or reasoning blocks.
-    if (block.type === "text") {
-      (block as TextBlock).text += event.text;
-    } else if (block.type === "reasoning") {
-      (block as ReasoningBlock).text += event.text;
-    }
-  }
-
-  private handleBlockActionOutput(
-    state: SessionState,
-    event: Extract<AgentSessionStreamEvent, { event: "block:action:output" }>,
-  ): void {
-    const blockState = this.findBlock(state, event.turnId, event.blockId);
-    if (!blockState) return;
-
-    const block = blockState.block;
-    if (block.type === "action") {
-      const actionBlock = block as ActionBlock;
-      const combined = actionBlock.action.output + event.output;
-      const truncated = truncateUtf8(combined, MAX_RETAINED_ACTION_OUTPUT_UTF8_BYTES);
-      actionBlock.action.output = truncated.text;
-      if (event.truncation || truncated.omittedBytes > 0) {
-        actionBlock.action.truncation = {
-          omittedBytes: (actionBlock.action.truncation?.omittedBytes ?? 0)
-            + (event.truncation?.omittedBytes ?? 0)
-            + truncated.omittedBytes,
-          maxRetainedBytes: MAX_RETAINED_ACTION_OUTPUT_UTF8_BYTES,
-          sourceRef: event.truncation?.sourceRef
-            ?? actionBlock.action.truncation?.sourceRef
-            ?? `block:${event.blockId}`,
-        };
-      }
-    }
-  }
-
-  private handleBlockActionStatus(
-    state: SessionState,
-    event: Extract<AgentSessionStreamEvent, { event: "block:action:status" }>,
-  ): void {
-    const blockState = this.findBlock(state, event.turnId, event.blockId);
-    if (!blockState) return;
-
-    const block = blockState.block;
-    if (block.type === "action") {
-      (block as ActionBlock).action.status = event.status;
-    }
-  }
-
-  private handleBlockActionApproval(
-    state: SessionState,
-    event: Extract<AgentSessionStreamEvent, { event: "block:action:approval" }>,
-  ): void {
-    const blockState = this.findBlock(state, event.turnId, event.blockId);
-    if (!blockState) return;
-
-    const block = blockState.block;
-    if (block.type === "action") {
-      (block as ActionBlock).action.status = "awaiting_approval";
-      (block as ActionBlock).action.approval = { ...event.approval };
-    }
-  }
-
-  private handleBlockQuestionAnswer(
-    state: SessionState,
-    event: Extract<AgentSessionStreamEvent, { event: "block:question:answer" }>,
-  ): void {
-    const blockState = this.findBlock(state, event.turnId, event.blockId);
-    if (!blockState) return;
-
-    const block = blockState.block;
-    if (block.type === "question") {
-      const questionBlock = block as QuestionBlock;
-      questionBlock.questionStatus = event.questionStatus;
-      questionBlock.answer = event.answer ? [...event.answer] : undefined;
-    }
-  }
-
-  private handleBlockEnd(
-    state: SessionState,
-    event: Extract<AgentSessionStreamEvent, { event: "block:end" }>,
-  ): void {
-    const blockState = this.findBlock(state, event.turnId, event.blockId);
-    if (!blockState) return;
-
-    blockState.status = "completed";
-    blockState.block.status = event.status;
-  }
-
-  // ---------------------------------------------------------------------------
-  // Lookup helpers
-  // ---------------------------------------------------------------------------
-
-  private findTurn(state: SessionState, turnId: string): TurnState | undefined {
-    return state.turns.find((t) => t.id === turnId);
-  }
-
-  private findBlock(
-    state: SessionState,
-    turnId: string,
-    blockId: string,
-  ): BlockState | undefined {
-    const turn = this.findTurn(state, turnId);
-    if (!turn) return undefined;
-    return turn.blocks.find((b) => b.block.id === blockId);
+    applySessionStreamEvent(state, event, capturedAt);
   }
 }

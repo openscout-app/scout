@@ -8,6 +8,8 @@
 // Aligned with Vercel AI SDK LanguageModelV3 content types where possible,
 // but transport-agnostic.
 
+import type { UserMessage } from "./journal.js";
+
 // ---------------------------------------------------------------------------
 // Session — a long-lived connection to one agent
 // ---------------------------------------------------------------------------
@@ -424,10 +426,20 @@ export type SessionEvent =
   | { event: "session:closed"; sessionId: string };
 
 // ---------------------------------------------------------------------------
+// User message events
+// ---------------------------------------------------------------------------
+
+export interface UserMessageEvent {
+  event: "user:message";
+  sessionId: string;
+  message: UserMessage;
+}
+
+// ---------------------------------------------------------------------------
 // AgentSessionStreamEvent — the wire union of all session messages
 // ---------------------------------------------------------------------------
 
-export type AgentSessionStreamEvent = Delta | TurnEvent | SessionEvent;
+export type AgentSessionStreamEvent = Delta | TurnEvent | SessionEvent | UserMessageEvent;
 
 // ---------------------------------------------------------------------------
 // Prompt — user input going into a session
@@ -436,6 +448,8 @@ export type AgentSessionStreamEvent = Delta | TurnEvent | SessionEvent;
 export interface Prompt {
   /** Target session. */
   sessionId: string;
+  /** Client-assigned idempotency and journal correlation key. */
+  clientMessageId?: string;
   /** Text content. */
   text: string;
   /** File paths mentioned / attached. */

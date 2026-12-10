@@ -332,3 +332,63 @@ export function listHarnessesByCapability(
     .map((id) => HARNESS_CAPABILITIES[id])
     .filter(predicate);
 }
+
+// ---------------------------------------------------------------------------
+// Narrowable per-session input capabilities
+// ---------------------------------------------------------------------------
+
+/** What happens to words sent while a turn is running. Sessions may narrow this ceiling, never widen it. */
+export type SessionSteeringCapability = "inject" | "queue" | "none";
+
+export type SessionInputCorrelation = "id" | "text";
+
+export type SessionInputTurnState = "active" | "idle" | "blocked" | "unknown";
+
+export interface SessionInputCapabilities {
+  /** What happens to words sent during an active turn (`inject` = mid-turn steer, `queue` = next turn, `none` = cannot send). */
+  steering: SessionSteeringCapability;
+  /** Whether this input route can open a new turn when idle. */
+  start: boolean;
+  /** Whether the transport echoes `clientMessageId` (`id`) or requires text-hash reconciliation (`text`). */
+  correlation: SessionInputCorrelation;
+  /** Observed turn state at probe time. */
+  turn: SessionInputTurnState;
+  /** Present when `turn === "blocked"` (e.g. awaiting approval or interactive question). */
+  blocked?: { code: string; reason: string };
+  /** Human/display label of the chosen input route (never used for control flow). */
+  via: string;
+  /** Opaque binding token that `submit` must present to guard against stale probes. */
+  token: string;
+}
+
+const STEERING_RANK: Record<SessionSteeringCapability, number> = {
+  none: 0,
+  queue: 1,
+  inject: 2,
+};
+
+/** Map a static `HarnessSteerMode` ceiling to its `SessionSteeringCapability`. */
+export function harnessSteerModeToSessionSteering(mode: HarnessSteerMode): SessionSteeringCapability {
+  switch (mode) {
+    case "live_turn":
+      return "inject";
+    case "queued":
+      return "queue";
+    case "none":
+      return "none";
+  }
+}
+
+/** Static upper bound on mid-turn steering for a harness id or alias. */
+export function sessionSteeringCeilingFor(value: string | null | undefined): SessionSteeringCapability {
+  const entry = harnessCapabilitiesFor(value);
+  return entry ? harnessSteerModeToSessionSteering(entry.steer) : "none";
+}
+
+/** Narrow a session's steering capability against its harness ceiling (never widens). */
+export function narrowSessionSteering(
+  ceiling: SessionSteeringCapability,
+  actual: SessionSteeringCapability,
+): SessionSteeringCapability {
+  return STEERING_RANK[actual] <= STEERING_RANK[ceiling] ? actual : ceiling;
+}

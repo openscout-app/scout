@@ -1041,4 +1041,140 @@ describe("history snapshot replay", () => {
       }),
     ).toThrow('History snapshot is not supported for adapter type "unknown".');
   });
+
+  test("emits user:message events in Claude Code, Codex, and Pi history snapshots", () => {
+    const claudeContent = [
+      JSON.stringify({
+        type: "user",
+        uuid: "cl-u-1",
+        timestamp: "2026-06-02T15:00:00.000Z",
+        message: { role: "user", content: "<system-reminder>ignore</system-reminder>\nFix the login timeout" },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        timestamp: "2026-06-02T15:00:01.000Z",
+        message: { role: "assistant", content: [{ type: "text", text: "Looking at auth.ts" }] },
+      }),
+      JSON.stringify({
+        type: "attachment",
+        uuid: "cl-u-2",
+        timestamp: "2026-06-02T15:00:02.000Z",
+        attachment: {
+          type: "queued_command",
+          origin: { kind: "human" },
+          prompt: "Also add a retry test",
+        },
+      }),
+      JSON.stringify({
+        type: "user",
+        isMeta: true,
+        timestamp: "2026-06-02T15:00:03.000Z",
+        message: { role: "user", content: "meta only" },
+      }),
+    ].join("\n");
+
+    const claude = createHistorySessionSnapshot({
+      path: "/Users/guest/.claude/projects/-Users-guest-app/session-1.jsonl",
+      content: claudeContent,
+    });
+    expect(claude.snapshot.messages).toHaveLength(2);
+    expect(claude.snapshot.messages?.[0]).toMatchObject({
+      id: "cl-u-1",
+      placement: "opens_turn",
+      text: "Fix the login timeout",
+      index: 0,
+    });
+    expect(claude.snapshot.messages?.[1]).toMatchObject({
+      id: "cl-u-2",
+      placement: "mid_turn",
+      text: "Also add a retry test",
+      index: 1,
+    });
+
+    const codexContent = [
+      JSON.stringify({
+        timestamp: "2026-06-02T15:10:00.000Z",
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: "codex-turn-1" },
+      }),
+      JSON.stringify({
+        timestamp: "2026-06-02T15:10:00.100Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "<environment_context><cwd>/tmp</cwd></environment_context>" }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-06-02T15:10:01.000Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "Ship the lock fix" }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-06-02T15:10:01.050Z",
+        type: "event_msg",
+        payload: { type: "user_message", message: "Ship the lock fix" },
+      }),
+      JSON.stringify({
+        timestamp: "2026-06-02T15:10:02.000Z",
+        type: "event_msg",
+        payload: { type: "agent_message", message: "Checking deliver.ts" },
+      }),
+      JSON.stringify({
+        timestamp: "2026-06-02T15:10:03.000Z",
+        type: "event_msg",
+        payload: { type: "user_message", message: "Keep tests green" },
+      }),
+    ].join("\n");
+
+    const codex = createHistorySessionSnapshot({
+      path: "/Users/guest/.codex/sessions/2026/06/02/rollout-2026-06-02-abc.jsonl",
+      content: codexContent,
+    });
+    expect(codex.snapshot.messages).toHaveLength(2);
+    expect(codex.snapshot.messages?.[0]).toMatchObject({
+      turnId: "codex-turn-1",
+      placement: "opens_turn",
+      text: "Ship the lock fix",
+      index: 0,
+    });
+    expect(codex.snapshot.messages?.[1]).toMatchObject({
+      turnId: "codex-turn-1",
+      placement: "mid_turn",
+      text: "Keep tests green",
+      index: 1,
+    });
+
+    const piContent = [
+      JSON.stringify({ type: "session", id: "pi-1", timestamp: "2026-06-02T15:20:00.000Z", cwd: "/tmp/app" }),
+      JSON.stringify({
+        type: "message",
+        id: "pi-u-1",
+        timestamp: "2026-06-02T15:20:01.000Z",
+        message: { role: "user", content: [{ type: "text", text: "Review PR 1" }] },
+      }),
+      JSON.stringify({
+        type: "message",
+        timestamp: "2026-06-02T15:20:02.000Z",
+        message: { role: "assistant", content: [{ type: "text", text: "Looks solid." }] },
+      }),
+    ].join("\n");
+
+    const pi = createHistorySessionSnapshot({
+      path: "/Users/guest/pi-sessions/pi-1.jsonl",
+      adapterType: "pi",
+      content: piContent,
+    });
+    expect(pi.snapshot.messages).toHaveLength(1);
+    expect(pi.snapshot.messages?.[0]).toMatchObject({
+      id: "pi-u-1",
+      placement: "opens_turn",
+      text: "Review PR 1",
+    });
+  });
 });

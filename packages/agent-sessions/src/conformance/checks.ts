@@ -32,6 +32,7 @@ export type ScenarioReplayArtifacts = {
 const EVENT_NAMES = new Set<string>([
   "session:update",
   "session:closed",
+  "user:message",
   "turn:start",
   "turn:end",
   "turn:error",

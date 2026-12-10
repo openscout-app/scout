@@ -4,10 +4,11 @@ export * from "./protocol/approval-normalization.js";
 export * from "./protocol/cost.js";
 export * from "./protocol/budget-observations.js";
 export * from "./protocol/prompt-parts.js";
+export * from "./protocol/journal.js";
 export {
   readAdapterBudgetObservations,
 } from "./adapters/budget-observations.js";
-export { StateTracker } from "./state.js";
+export { StateTracker, applySessionStreamEvent, cloneSessionState } from "./state.js";
 export type { SessionState, SessionSummary, TurnState, BlockState } from "./state.js";
 export { OutboundBuffer } from "./buffer.js";
 export type { SequencedEvent } from "./buffer.js";
