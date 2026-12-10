@@ -27,7 +27,9 @@ checksums through a trusted channel until maintainers publish a release.
 This client uses its own version, not the main Scout version. Do not
 install a similarly named PyPI/npm package or replace the full `scout` CLI.
 
-Requires macOS or Linux and Python 3.11+. The only runtime dependency is
+Requires macOS or Linux and Python 3.11+ (for Scout 0.7.2+ mesh TLS with
+hybrid post-quantum `X25519MLKEM768`, use Python linked against OpenSSL 3.5+
+such as `uv tool install --python 3.14`). The only runtime dependency is
 `cryptography>=48,<51`. Never use sudo pip or `--break-system-packages`.
 Check the release's exact requirements and artifact identity before installing.
 Checksums verify bytes, not the identity of an untrusted checksum publisher.
@@ -39,7 +41,7 @@ access. For a fresh installation from reviewed local files:
 
 ```sh
 shasum -a 256 -c SHA256SUMS &&
-uv tool install ./scout_tailscale-0.4.0-py3-none-any.whl &&
+uv tool install --python 3.14 ./scout_tailscale-0.4.0-py3-none-any.whl &&
 scout-tailscale --version
 ```
 
