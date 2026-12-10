@@ -110,29 +110,37 @@ export class BrokerT3Service {
   }
   async dispatch(invocation: InvocationRequest, endpoint: AgentEndpoint): Promise<void> {
     if (this.active.has(invocation.id) || terminal(this.deps.flight(invocation.id))) return;
-    const workloadDecision = evaluateNonSandboxWorkloadDispatch(
-      invocation,
-      this.deps.hostWorkloadPolicy,
-      "T3 session endpoint",
-    );
-    if (!workloadDecision.allow) {
-      throw new Error(
-        workloadDecision.error.code === "workload_credentials_required"
-          ? "t3_workload_credentials_required"
-          : "t3_workload_execution_mode_violation",
+    // Register in-flight reservation synchronously BEFORE the first await so concurrent
+    // dispatches for the same invocation cannot race past active.has().
+    const task = (async () => {
+      const workloadDecision = evaluateNonSandboxWorkloadDispatch(
+        invocation,
+        this.deps.hostWorkloadPolicy,
+        "T3 session endpoint",
       );
-    }
-    if (workloadDecision.warning) {
-      this.deps.warn?.(`[workload] ${workloadDecision.warning}`);
-    }
-    await this.update(invocation.id, {
-      metadata: {
-        executionMode: workloadDecision.executionMode,
-        ...(workloadDecision.workload ? { workload: workloadDecision.workload } : {}),
-        ...(workloadDecision.warning ? { workloadCredentialWarning: workloadDecision.warning } : {}),
-      },
-    });
-    const task = endpoint.metadata?.t3CardId ? this.runBoard(invocation, endpoint) : this.run(invocation, endpoint);
+      if (!workloadDecision.allow) {
+        throw new Error(
+          workloadDecision.error.code === "workload_credentials_required"
+            ? "t3_workload_credentials_required"
+            : "t3_workload_execution_mode_violation",
+        );
+      }
+      if (workloadDecision.warning) {
+        this.deps.warn?.(`[workload] ${workloadDecision.warning}`);
+      }
+      await this.update(invocation.id, {
+        metadata: {
+          executionMode: workloadDecision.executionMode,
+          ...(workloadDecision.workload ? { workload: workloadDecision.workload } : {}),
+          ...(workloadDecision.warning ? { workloadCredentialWarning: workloadDecision.warning } : {}),
+        },
+      });
+      if (endpoint.metadata?.t3CardId) {
+        await this.runBoard(invocation, endpoint);
+      } else {
+        await this.run(invocation, endpoint);
+      }
+    })();
     this.active.set(invocation.id, task);
     try { await task; } finally { if (this.active.get(invocation.id) === task) this.active.delete(invocation.id); }
   }

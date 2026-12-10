@@ -3,7 +3,11 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writ
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { readAgentWorkloadIds } from "../workload-grant-client.js";
+import {
+  readAgentWorkloadIds,
+  readWorkloadSubjectIds,
+  resolveOrCreateAgentWorkloadId,
+} from "../workload-grant-client.js";
 import {
   createDaemonOciEgressSidecar,
   isAllowedProxiedHostEnvVar,
@@ -300,8 +304,11 @@ describe("daemon sandbox egress sidecar wiring", () => {
       }),
     ).rejects.toThrow(/conflicts with profile workload/);
 
-    // Derives distinct wl_... subjects per workload slug under the dedicated `workload:` namespace,
-    // never colliding with legacy bare agentId keys (even when the slug has the same spelling).
+    // Derives distinct wl_... subjects per workload slug in a separate `workloads` map,
+    // never colliding with legacy `agents` keys (even for `agentId="workload:build"` vs `workload="build"`),
+    // and maximum-length (128-char) slugs round-trip cleanly when reopening the store.
+    const legacyColonAgent = resolveOrCreateAgentWorkloadId("workload:build", { directory: identityHome });
+    const maxLenSlug = `hook:${"a".repeat(123)}`; // 128 chars total (max valid workload slug)
     const wlBridgeA = await egressSidecar.prepareAuthBridge!({
       ...spec,
       leaseId: "lease-wl-a",
@@ -316,21 +323,33 @@ describe("daemon sandbox egress sidecar wiring", () => {
       executionMode: "workload",
       workload: "issue-runner:default",
     });
-    const wlBridgeSameSpell = await egressSidecar.prepareAuthBridge!({
+    const wlBridgeBuild = await egressSidecar.prepareAuthBridge!({
       ...spec,
-      leaseId: "lease-wl-same-spell",
-      agentId: "agent-alpha",
+      leaseId: "lease-wl-build",
+      agentId: "workload:build",
       executionMode: "workload",
-      workload: "agent-alpha",
+      workload: "build",
     });
-    const workloadScopedMap = readAgentWorkloadIds({ directory: identityHome });
-    expect(workloadScopedMap["workload:hook:pr-review"]).toMatch(/^wl_[a-f0-9]{32}$/);
-    expect(workloadScopedMap["workload:issue-runner:default"]).toMatch(/^wl_[a-f0-9]{32}$/);
-    expect(workloadScopedMap["workload:agent-alpha"]).toMatch(/^wl_[a-f0-9]{32}$/);
-    expect(workloadScopedMap["workload:hook:pr-review"]).not.toBe(workloadScopedMap["workload:issue-runner:default"]);
-    expect(workloadScopedMap["workload:agent-alpha"]).not.toBe(workloadScopedMap["agent-alpha"]);
+    const wlBridgeMax = await egressSidecar.prepareAuthBridge!({
+      ...spec,
+      leaseId: "lease-wl-max",
+      agentId: "shared-reviewer",
+      executionMode: "workload",
+      workload: maxLenSlug,
+    });
+    const reopenedAgents = readAgentWorkloadIds({ directory: identityHome });
+    const reopenedWorkloads = readWorkloadSubjectIds({ directory: identityHome });
+    expect(reopenedWorkloads["hook:pr-review"]).toMatch(/^wl_[a-f0-9]{32}$/);
+    expect(reopenedWorkloads["issue-runner:default"]).toMatch(/^wl_[a-f0-9]{32}$/);
+    expect(reopenedWorkloads["build"]).toMatch(/^wl_[a-f0-9]{32}$/);
+    expect(reopenedWorkloads[maxLenSlug]).toMatch(/^wl_[a-f0-9]{32}$/);
+    expect(reopenedWorkloads["hook:pr-review"]).not.toBe(reopenedWorkloads["issue-runner:default"]);
+    expect(reopenedWorkloads["build"]).not.toBe(legacyColonAgent.workloadId);
+    expect(reopenedAgents["workload:build"]).toBe(legacyColonAgent.workloadId);
+    expect(reopenedAgents["hook:pr-review"]).toBeUndefined();
     await wlBridgeA.cleanup();
     await wlBridgeB.cleanup();
-    await wlBridgeSameSpell.cleanup();
+    await wlBridgeBuild.cleanup();
+    await wlBridgeMax.cleanup();
   });
 });

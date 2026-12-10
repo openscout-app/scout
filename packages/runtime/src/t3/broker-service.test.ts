@@ -330,6 +330,31 @@ describe("broker T3 source reconciliation", () => {
     });
     expect(typeof f.flights.get(workloadInv.id)?.metadata?.workloadCredentialWarning).toBe("string");
   });
+
+  test("concurrent dispatches for the same invocation coalesce even while initial flight persistence is pending", async () => {
+    const f = fixture();
+    const firstWriteHeld = deferred<void>();
+    let firstWriteStarted = false;
+    const baseRecordFlight = f.options.recordFlight;
+    const racingService = new BrokerT3Service({
+      ...f.options,
+      recordFlight: async (flight) => {
+        if (!firstWriteStarted) {
+          firstWriteStarted = true;
+          await firstWriteHeld.promise;
+        }
+        await baseRecordFlight(flight);
+      },
+    });
+    f.onStart(input => { f.thread = f.snapshotFor(input); });
+
+    const first = racingService.dispatch(f.invocation, f.endpoint);
+    const second = racingService.dispatch(f.invocation, f.endpoint);
+    firstWriteHeld.resolve();
+    await Promise.all([first, second]);
+    expect(f.starts).toHaveLength(1);
+    expect(f.flights.get(f.invocation.id)?.state).toBe("completed");
+  });
 });
 
 function cancelledFixture() {

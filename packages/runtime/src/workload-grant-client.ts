@@ -57,7 +57,6 @@ import {
 
 export const WORKLOAD_DELEGATION_TOKEN_PREFIX = "oswid_";
 export const WORKLOAD_IDS_FILE = "workload-ids.json";
-export const WORKLOAD_SUBJECT_KEY_PREFIX = "workload:";
 
 const HOSTED_WAG_ISSUER_PATTERN = /^https:\/\/id\.openscout\.app\/m\/m_[a-f0-9]{24}$/;
 const IPV4_LITERAL_PATTERN = /^\d{1,3}(?:\.\d{1,3}){3}$/;
@@ -630,9 +629,15 @@ function withWorkloadIdsLock<T>(filePath: string, fn: () => T): T {
   }
 }
 
-function readWorkloadIdsUnlocked(filePath: string): Record<string, string> {
-  const result = Object.create(null) as Record<string, string>;
-  if (!existsSync(filePath)) return result;
+type WorkloadIdsStoreMaps = {
+  agents: Record<string, string>;
+  workloads: Record<string, string>;
+};
+
+function readWorkloadIdStoreUnlocked(filePath: string): WorkloadIdsStoreMaps {
+  const agentsResult = Object.create(null) as Record<string, string>;
+  const workloadsResult = Object.create(null) as Record<string, string>;
+  if (!existsSync(filePath)) return { agents: agentsResult, workloads: workloadsResult };
   const lst = lstatSync(filePath);
   if (lst.isSymbolicLink() || !lst.isFile()) {
     throw new Error(`Refusing non-regular workload IDs file ${filePath}.`);
@@ -660,20 +665,45 @@ function readWorkloadIdsUnlocked(filePath: string): Record<string, string> {
   }
   for (const [agentKey, wlId] of Object.entries(agents as Record<string, unknown>)) {
     if (!AGENT_ID_PATTERN.test(agentKey) || !isValidWorkloadId(wlId)) {
-      throw new Error(`Corrupt workload ID entry for '${agentKey}' in ${filePath}.`);
+      throw new Error(`Corrupt agent workload ID entry for '${agentKey}' in ${filePath}.`);
     }
-    Object.defineProperty(result, agentKey, {
+    Object.defineProperty(agentsResult, agentKey, {
       value: wlId,
       enumerable: true,
       writable: true,
       configurable: true,
     });
   }
-  return result;
+  const workloads = record.workloads;
+  if (workloads !== undefined) {
+    if (!workloads || typeof workloads !== "object" || Array.isArray(workloads)) {
+      throw new Error(`Invalid logical workloads ID map in ${filePath}.`);
+    }
+    for (const [workloadSlug, wlId] of Object.entries(workloads as Record<string, unknown>)) {
+      if (!validateWorkloadSlug(workloadSlug) || !isValidWorkloadId(wlId)) {
+        throw new Error(`Corrupt logical workload ID entry for '${workloadSlug}' in ${filePath}.`);
+      }
+      Object.defineProperty(workloadsResult, workloadSlug, {
+        value: wlId,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+  }
+  return { agents: agentsResult, workloads: workloadsResult };
 }
 
-function writeWorkloadIdsUnlocked(filePath: string, agents: Record<string, string>): void {
-  const payload = JSON.stringify({ version: 1, agents }, null, 2) + "\n";
+function writeWorkloadIdStoreUnlocked(filePath: string, store: WorkloadIdsStoreMaps): void {
+  const payload = JSON.stringify(
+    {
+      version: 1,
+      agents: store.agents,
+      ...(Object.keys(store.workloads).length > 0 ? { workloads: store.workloads } : {}),
+    },
+    null,
+    2,
+  ) + "\n";
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
   const fd = openSync(tmpPath, "wx", 0o600);
   try {
@@ -691,10 +721,16 @@ function writeWorkloadIdsUnlocked(filePath: string, agents: Record<string, strin
   renameSync(tmpPath, filePath);
 }
 
-/** Read the persisted agent -> opaque `wl_...` workload ID map without mutating disk. */
+/** Read the persisted legacy agent -> opaque `wl_...` workload ID map without mutating disk. */
 export function readAgentWorkloadIds(options: WorkloadSigningKeyStoreOptions = {}): Record<string, string> {
   const filePath = resolveWorkloadIdsPath(options);
-  return readWorkloadIdsUnlocked(filePath);
+  return readWorkloadIdStoreUnlocked(filePath).agents;
+}
+
+/** Read the persisted logical workload slug -> opaque `wl_...` workload ID map without mutating disk. */
+export function readWorkloadSubjectIds(options: WorkloadSigningKeyStoreOptions = {}): Record<string, string> {
+  const filePath = resolveWorkloadIdsPath(options);
+  return readWorkloadIdStoreUnlocked(filePath).workloads;
 }
 
 /**
@@ -715,53 +751,53 @@ export function resolveOrCreateAgentWorkloadId(
     assertTestIsolatedUserData("create workload IDs store", "OPENSCOUT_SUPPORT_DIRECTORY");
   }
   return withWorkloadIdsLock(filePath, () => {
-    const existing = readWorkloadIdsUnlocked(filePath);
-    if (Object.prototype.hasOwnProperty.call(existing, trimmed) && typeof existing[trimmed] === "string") {
-      return { agentId: trimmed, workloadId: existing[trimmed]!, created: false };
+    const store = readWorkloadIdStoreUnlocked(filePath);
+    if (Object.prototype.hasOwnProperty.call(store.agents, trimmed) && typeof store.agents[trimmed] === "string") {
+      return { agentId: trimmed, workloadId: store.agents[trimmed]!, created: false };
     }
     const workloadId = generateWorkloadId();
-    Object.defineProperty(existing, trimmed, {
+    Object.defineProperty(store.agents, trimmed, {
       value: workloadId,
       enumerable: true,
       writable: true,
       configurable: true,
     });
-    writeWorkloadIdsUnlocked(filePath, existing);
+    writeWorkloadIdStoreUnlocked(filePath, store);
     return { agentId: trimmed, workloadId, created: true };
   });
 }
 
 /**
  * Return the immutable opaque `wl_...` workload ID for a logical workload slug,
- * stored under the dedicated `workload:<slug>` namespace so logical workloads
- * never collide with or impersonate legacy bare `agentId` entries.
+ * stored in its own `workloads` map (separate from legacy `agents`) so logical
+ * workloads can never collide with or impersonate legacy agent entries, and
+ * full 128-character slugs round-trip cleanly.
  */
 export function resolveOrCreateWorkloadSubjectId(
   workloadSlug: string,
   options: WorkloadSigningKeyStoreOptions = {},
-): { workload: string; storageKey: string; workloadId: string; created: boolean } {
+): { workload: string; workloadId: string; created: boolean } {
   const trimmed = workloadSlug.trim();
   if (!validateWorkloadSlug(trimmed)) {
     throw new WorkloadGrantError("malformed_workload_grant", `Invalid workload slug '${workloadSlug}' for workload ID.`);
   }
-  const storageKey = `${WORKLOAD_SUBJECT_KEY_PREFIX}${trimmed}`;
   const filePath = resolveWorkloadIdsPath(options);
   if (!options.directory && !options.supportDirectory) {
     assertTestIsolatedUserData("create workload IDs store", "OPENSCOUT_SUPPORT_DIRECTORY");
   }
   return withWorkloadIdsLock(filePath, () => {
-    const existing = readWorkloadIdsUnlocked(filePath);
-    if (Object.prototype.hasOwnProperty.call(existing, storageKey) && typeof existing[storageKey] === "string") {
-      return { workload: trimmed, storageKey, workloadId: existing[storageKey]!, created: false };
+    const store = readWorkloadIdStoreUnlocked(filePath);
+    if (Object.prototype.hasOwnProperty.call(store.workloads, trimmed) && typeof store.workloads[trimmed] === "string") {
+      return { workload: trimmed, workloadId: store.workloads[trimmed]!, created: false };
     }
     const workloadId = generateWorkloadId();
-    Object.defineProperty(existing, storageKey, {
+    Object.defineProperty(store.workloads, trimmed, {
       value: workloadId,
       enumerable: true,
       writable: true,
       configurable: true,
     });
-    writeWorkloadIdsUnlocked(filePath, existing);
-    return { workload: trimmed, storageKey, workloadId, created: true };
+    writeWorkloadIdStoreUnlocked(filePath, store);
+    return { workload: trimmed, workloadId, created: true };
   });
 }
