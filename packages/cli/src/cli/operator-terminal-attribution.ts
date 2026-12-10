@@ -16,6 +16,10 @@ import { resolveHerdrAgentName } from "../lib/core/broker/sender.ts";
  * `person_attribution_unverified`, `isOperator`, local review operator). That
  * keeps permissions, decisions, Ready decisions, operator requests, hub policy,
  * actors and workspace suggestions out: a terminal key never decides those.
+ * The sandbox manager is the one gate below the router: a `local-admin` ask may
+ * opt out of a required sandbox, replace an agent's pinned profile, or pick any
+ * workload on an unpinned WAG profile. OPERATOR_TERMINAL_UNSIGNED_BODY_KEYS
+ * keeps those asks unsigned, so a terminal never gains that right.
  * `GET /v1/node` stays so the adoption probe tests the key.
  */
 export const OPERATOR_TERMINAL_SIGNED_ROUTES: readonly string[] = [
@@ -34,6 +38,15 @@ export const OPERATOR_TERMINAL_SIGNED_ROUTES: readonly string[] = [
   "POST /v1/collaboration/events",
   "POST /v1/tasks/notify",
 ];
+
+/**
+ * A body with an object key, at any depth, whose name contains one of these
+ * parts (case-insensitive) goes out unsigned, and so does a body that is not
+ * JSON. Only key names count: `executionMode: "workload"` or message text that
+ * mentions a sandbox stays signed. Without a `sandbox` or `workload` key the
+ * sandbox manager treats a verified operator like anyone else.
+ */
+export const OPERATOR_TERMINAL_UNSIGNED_BODY_KEYS: readonly string[] = ["sandbox", "workload"];
 
 /**
  * Commands that serve, relay for, start or supervise other processes. They
@@ -105,7 +118,11 @@ export async function adoptOperatorTerminalKey(
   const adopt = deps.adopt ?? adoptBrokerAttributionKey;
   const forget = deps.forget ?? forgetAdoptedBrokerAttributionKey;
   try {
-    if (!adopt({ OPENSCOUT_ATTRIBUTION_KEY_FILE: file }, { onlyFor: baseUrl, onlyRoutes: OPERATOR_TERMINAL_SIGNED_ROUTES })) return "unreadable";
+    if (!adopt({ OPENSCOUT_ATTRIBUTION_KEY_FILE: file }, {
+      onlyFor: baseUrl,
+      onlyRoutes: OPERATOR_TERMINAL_SIGNED_ROUTES,
+      unsignedBodyKeys: OPERATOR_TERMINAL_UNSIGNED_BODY_KEYS,
+    })) return "unreadable";
   } catch {
     forget();
     return "unreadable";

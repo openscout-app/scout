@@ -349,6 +349,7 @@ const brokerAttributionAudiences = new Map<string, string>();
 let adoptedBrokerAttributionKey: string | undefined;
 let adoptedBrokerAttributionBaseUrl: string | undefined;
 let adoptedBrokerAttributionRoutes: ReadonlySet<string> | undefined;
+let adoptedBrokerAttributionUnsignedKeyParts: readonly string[] | undefined;
 /** The broker refuses a proof-bearing body over 1 MiB; a fenced key leaves larger bodies unsigned. */
 const MAX_SIGNED_BODY_BYTES = 1024 * 1024;
 
@@ -361,12 +362,15 @@ const MAX_SIGNED_BODY_BYTES = 1024 * 1024;
  * to any other URL go out as they would without an adopted key.
  * `onlyRoutes` limits signing to the listed `"METHOD /path"` routes (exact
  * path, query ignored); any other route, and any body over 1 MiB, goes out
- * unsigned. Without it the adopted key signs every request.
+ * unsigned. `unsignedBodyKeys` also leaves unsigned any body with an object
+ * key, at any depth, whose name contains one of these parts (case-insensitive),
+ * and any body that is not JSON. Without these options the adopted key signs
+ * every request.
  * Returns whether a key was adopted.
  */
 export function adoptBrokerAttributionKey(
   env: Record<string, string | undefined> = process.env,
-  options: { onlyFor?: string; onlyRoutes?: readonly string[] } = {},
+  options: { onlyFor?: string; onlyRoutes?: readonly string[]; unsignedBodyKeys?: readonly string[] } = {},
 ): boolean {
   const keyFile = env[OPERATOR_ATTRIBUTION_HANDOFF_ENV]?.trim() || env.OPENSCOUT_ATTRIBUTION_KEY_FILE?.trim();
   delete env[OPERATOR_ATTRIBUTION_HANDOFF_ENV];
@@ -375,6 +379,8 @@ export function adoptBrokerAttributionKey(
   adoptedBrokerAttributionKey = readLocalAdminKey(keyFile);
   adoptedBrokerAttributionBaseUrl = adoptedBrokerAttributionKey ? options.onlyFor : undefined;
   adoptedBrokerAttributionRoutes = adoptedBrokerAttributionKey && options.onlyRoutes ? new Set(options.onlyRoutes) : undefined;
+  adoptedBrokerAttributionUnsignedKeyParts = adoptedBrokerAttributionKey && options.unsignedBodyKeys
+    ? options.unsignedBodyKeys.map(part => part.toLowerCase()) : undefined;
   return Boolean(adoptedBrokerAttributionKey);
 }
 
@@ -383,12 +389,32 @@ export function forgetAdoptedBrokerAttributionKey(): void {
   adoptedBrokerAttributionKey = undefined;
   adoptedBrokerAttributionBaseUrl = undefined;
   adoptedBrokerAttributionRoutes = undefined;
+  adoptedBrokerAttributionUnsignedKeyParts = undefined;
+}
+
+function hasKeyContaining(value: unknown, parts: readonly string[]): boolean {
+  if (Array.isArray(value)) return value.some(item => hasKeyContaining(item, parts));
+  if (!value || typeof value !== "object") return false;
+  return Object.entries(value).some(([key, item]) => {
+    const name = key.toLowerCase();
+    return parts.some(part => name.includes(part)) || hasKeyContaining(item, parts);
+  });
+}
+
+function bodyHasUnsignedKey(body: string, parts: readonly string[]): boolean {
+  try {
+    return hasKeyContaining(JSON.parse(body), parts);
+  } catch {
+    return true;
+  }
 }
 
 function adoptedKeySigns(baseUrl: string, method: string, path: string, body: string | undefined): boolean {
   if (adoptedBrokerAttributionBaseUrl !== undefined && adoptedBrokerAttributionBaseUrl !== baseUrl) return false;
   if (!adoptedBrokerAttributionRoutes) return true;
   if (body !== undefined && Buffer.byteLength(body) > MAX_SIGNED_BODY_BYTES) return false;
+  if (body !== undefined && adoptedBrokerAttributionUnsignedKeyParts?.length
+    && bodyHasUnsignedKey(body, adoptedBrokerAttributionUnsignedKeyParts)) return false;
   return adoptedBrokerAttributionRoutes.has(`${method.toUpperCase()} ${path.split("?")[0]}`);
 }
 
