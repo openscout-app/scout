@@ -8,8 +8,8 @@ export * from "./protocol/journal.js";
 export {
   readAdapterBudgetObservations,
 } from "./adapters/budget-observations.js";
-export { StateTracker, applySessionStreamEvent, cloneSessionState } from "./state.js";
-export type { SessionState, SessionSummary, TurnState, BlockState } from "./state.js";
+export { StateTracker, applySessionStreamEvent, cloneSessionState, upsertUserMessage } from "./state.js";
+export type { SessionState, SessionSummary, TurnState, BlockState, UpsertUserMessageResult } from "./state.js";
 export { OutboundBuffer } from "./buffer.js";
 export type { SequencedEvent } from "./buffer.js";
 export {

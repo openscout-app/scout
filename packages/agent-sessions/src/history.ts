@@ -15,7 +15,8 @@ import {
   recordObservedContextWindow,
 } from "./model-window-registry.js";
 import { classifyHarnessPrompt } from "./adapters/prompt-classifiers.js";
-import { compactClassifiedPrompt } from "./protocol/prompt-parts.js";
+import { boundUserMessage } from "./protocol/journal.js";
+import type { ClassifiedPrompt, PromptPart } from "./protocol/prompt-parts.js";
 import type {
   Action,
   Block,
@@ -106,6 +107,24 @@ function extractUserContentText(content: unknown, blockTypes: readonly string[])
     }
   }
   return parts.length > 0 ? parts.join("\n") : null;
+}
+
+function extractOperatorText(classified: ClassifiedPrompt | null, rawText: string): string {
+  if (!classified) {
+    return rawText.trim();
+  }
+  if (classified.harnessOnly) {
+    return "";
+  }
+  const words = classified.words.trim();
+  if (words) {
+    return words;
+  }
+  return classified.parts
+    .filter((part): part is Extract<PromptPart, { kind: "paste" }> => part.kind === "paste")
+    .map((part) => part.text.trim())
+    .filter(Boolean)
+    .join("\n\n");
 }
 
 function decodeClaudeProjectsSlug(name: string): string | null {
@@ -799,20 +818,19 @@ class ClaudeCodeHistoryParser {
       }
     }
 
-    const turn = this.startTurn(capturedAt);
     if (record.isMeta || record.isSidechain) {
       return;
     }
     const rawText = extractUserContentText(content, ["text"]);
-    if (!rawText) {
-      return;
-    }
-    const classified = classifyHarnessPrompt("claude", rawText, { meta: false });
-    const text = (classified?.words ?? rawText).trim();
+    const classified = rawText
+      ? classifyHarnessPrompt("claude", rawText, { meta: false })
+      : null;
+    const text = rawText ? extractOperatorText(classified, rawText) : "";
+    const turn = this.startTurn(capturedAt);
     if (!text) {
       return;
     }
-    const userMessage: UserMessage = {
+    const userMessage = boundUserMessage({
       id: maybeString(record.uuid) ?? `user:${lineOffset}`,
       sessionId: this.session.id,
       turnId: turn.id,
@@ -820,8 +838,8 @@ class ClaudeCodeHistoryParser {
       at: capturedAt,
       placement: "opens_turn",
       text,
-      ...(classified ? { prompt: compactClassifiedPrompt(classified) } : {}),
-    };
+      ...(classified ? { prompt: classified } : {}),
+    });
     this.emitEvent(capturedAt, {
       event: "user:message",
       sessionId: this.session.id,
@@ -840,12 +858,12 @@ class ClaudeCodeHistoryParser {
       return false;
     }
     const classified = classifyHarnessPrompt("claude", attachment.prompt, { meta: false });
-    const text = (classified?.words ?? attachment.prompt).trim();
+    const text = extractOperatorText(classified, attachment.prompt);
     if (!text) {
       return false;
     }
     const at = extractRecordTimestamp(attachment) ?? capturedAt;
-    const userMessage: UserMessage = {
+    const userMessage = boundUserMessage({
       id: maybeString(record.uuid) ?? maybeString(attachment.id) ?? `user:${lineOffset}`,
       sessionId: this.session.id,
       turnId: this.currentTurn?.id ?? null,
@@ -853,8 +871,8 @@ class ClaudeCodeHistoryParser {
       at,
       placement: this.currentTurn ? "mid_turn" : "opens_turn",
       text,
-      ...(classified ? { prompt: compactClassifiedPrompt(classified) } : {}),
-    };
+      ...(classified ? { prompt: classified } : {}),
+    });
     this.emitEvent(at, {
       event: "user:message",
       sessionId: this.session.id,
@@ -1347,6 +1365,7 @@ class ClaudeCodeHistoryParser {
 class PiHistoryParser {
   private readonly events: HistorySessionEvent[] = [];
   private currentTurn: Turn | null = null;
+  private userOpenedTurn = false;
   private turnCounter = 0;
   private blockIndex = 0;
   private lineCount = 0;
@@ -1438,15 +1457,20 @@ class PiHistoryParser {
       const rawText = extractUserContentText(message.content, ["text"]);
       const text = rawText?.trim() ?? "";
       if (text) {
-        const userMessage: UserMessage = {
+        const isMidTurn = this.currentTurn !== null && !this.userOpenedTurn;
+        const turn = isMidTurn ? this.currentTurn! : this.startTurn(capturedAt);
+        if (!isMidTurn) {
+          this.userOpenedTurn = true;
+        }
+        const userMessage = boundUserMessage({
           id: maybeString(record.id) ?? `user:${lineOffset}`,
           sessionId: this.session.id,
-          turnId: null,
-          index: 0,
+          turnId: turn.id,
+          index: this.blockIndex,
           at: capturedAt,
-          placement: "opens_turn",
+          placement: isMidTurn ? "mid_turn" : "opens_turn",
           text,
-        };
+        });
         this.emitEvent(capturedAt, {
           event: "user:message",
           sessionId: this.session.id,
@@ -1495,11 +1519,16 @@ class PiHistoryParser {
     capturedAt: number,
   ): void {
     this.applyAssistantMetadata(record, message, capturedAt);
-    if (this.currentTurn) {
-      this.endTurn(this.currentTurn, capturedAt);
+    let turn: Turn;
+    if (this.currentTurn && this.userOpenedTurn) {
+      turn = this.currentTurn;
+      this.userOpenedTurn = false;
+    } else {
+      if (this.currentTurn) {
+        this.endTurn(this.currentTurn, capturedAt);
+      }
+      turn = this.startTurn(capturedAt);
     }
-
-    const turn = this.startTurn(capturedAt);
     const content = Array.isArray(message.content) ? message.content : [];
     let hasOpenToolCall = false;
 
@@ -1620,6 +1649,7 @@ class PiHistoryParser {
   private endTurn(turn: Turn, capturedAt: number): void {
     if (this.currentTurn?.id !== turn.id) return;
     this.currentTurn = null;
+    this.userOpenedTurn = false;
     turn.status = "completed";
     turn.endedAt = new Date(capturedAt).toISOString();
     this.emitEvent(capturedAt, {
@@ -1767,7 +1797,8 @@ class CodexHistoryParser {
   private planType: string | undefined;
   private quotaWindows: CodexQuotaWindowObservation[] = [];
   private codexHostMetadataRaw = new Set<string>();
-  private lastUserMessageKey: { turnId: string | null; text: string } | null = null;
+  private turnHasOpener = false;
+  private pendingCodexUserPair: { source: "response_item" | "event_msg"; text: string } | null = null;
 
   constructor(
     private readonly session: Session,
@@ -1946,6 +1977,7 @@ class CodexHistoryParser {
             rawText,
             capturedAt,
             maybeString(payload.id) ?? maybeString(record.id) ?? `user:${lineOffset}`,
+            "event_msg",
           );
         }
         break;
@@ -2032,6 +2064,7 @@ class CodexHistoryParser {
         rawText,
         capturedAt,
         maybeString(payload.id) ?? `user:${lineOffset}`,
+        "response_item",
       );
       return;
     }
@@ -2052,30 +2085,36 @@ class CodexHistoryParser {
     rawText: string,
     capturedAt: number,
     id: string,
+    source: "response_item" | "event_msg",
   ): void {
     const classified = classifyHarnessPrompt("codex", rawText);
-    const text = (classified?.words ?? rawText).trim();
+    const text = extractOperatorText(classified, rawText);
     if (!text) {
       return;
     }
     if (
-      this.lastUserMessageKey
-      && this.lastUserMessageKey.turnId === turn.id
-      && this.lastUserMessageKey.text === text
+      this.pendingCodexUserPair
+      && this.pendingCodexUserPair.source !== source
+      && this.pendingCodexUserPair.text === text
     ) {
+      this.pendingCodexUserPair = null;
       return;
     }
-    this.lastUserMessageKey = { turnId: turn.id, text };
-    const userMessage: UserMessage = {
+    this.pendingCodexUserPair = { source, text };
+    const placement = !this.turnHasOpener && this.blockIndex === 0
+      ? "opens_turn"
+      : "mid_turn";
+    this.turnHasOpener = true;
+    const userMessage = boundUserMessage({
       id,
       sessionId: this.session.id,
       turnId: turn.id,
       index: this.blockIndex,
       at: capturedAt,
-      placement: this.blockIndex > 0 ? "mid_turn" : "opens_turn",
+      placement,
       text,
-      ...(classified ? { prompt: compactClassifiedPrompt(classified) } : {}),
-    };
+      ...(classified ? { prompt: classified } : {}),
+    });
     this.emitEvent(capturedAt, {
       event: "user:message",
       sessionId: this.session.id,
@@ -2326,6 +2365,8 @@ class CodexHistoryParser {
 
     this.turnCounter += 1;
     this.blockIndex = 0;
+    this.turnHasOpener = false;
+    this.pendingCodexUserPair = null;
     this.blockById.clear();
     this.toolBlockMap.clear();
     this.assistantMessageTextThisTurn.clear();
@@ -2371,6 +2412,8 @@ class CodexHistoryParser {
     });
 
     this.currentTurn = null;
+    this.turnHasOpener = false;
+    this.pendingCodexUserPair = null;
     this.blockById.clear();
     this.toolBlockMap.clear();
     this.assistantMessageTextThisTurn.clear();
@@ -2473,7 +2516,7 @@ class CodexHistoryParser {
       index: this.blockIndex,
     } as T;
     this.blockIndex += 1;
-    this.lastUserMessageKey = null;
+    this.pendingCodexUserPair = null;
     turn.blocks.push(block);
     this.blockById.set(block.id, block);
 

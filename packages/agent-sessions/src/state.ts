@@ -91,6 +91,52 @@ function normalizeTrackedTimestamp(value: number | string | Date | undefined | n
   return null;
 }
 
+export interface UpsertUserMessageResult {
+  messages: UserMessage[];
+  merged: UserMessage;
+  previousId?: string;
+}
+
+/**
+ * Upsert one observed `UserMessage` by `id` or matching `clientMessageId`,
+ * preserving previously observed correlation fields (`clientMessageId`,
+ * `turnId`, `prompt`) when a later observation omits them.
+ */
+export function upsertUserMessage(
+  messages: readonly UserMessage[],
+  incoming: UserMessage,
+): UpsertUserMessageResult {
+  const cloned = snapshotNormalizedValue(incoming);
+  let index = messages.findIndex((existing) => existing.id === cloned.id);
+  if (index < 0 && cloned.clientMessageId) {
+    index = messages.findIndex((existing) => existing.clientMessageId === cloned.clientMessageId);
+  }
+  if (index < 0) {
+    return {
+      messages: [...messages, cloned],
+      merged: cloned,
+    };
+  }
+
+  const existing = messages[index]!;
+  const clientMessageId = cloned.clientMessageId ?? existing.clientMessageId;
+  const prompt = cloned.prompt ?? existing.prompt;
+  const merged: UserMessage = {
+    ...existing,
+    ...cloned,
+    turnId: cloned.turnId ?? existing.turnId,
+    ...(clientMessageId !== undefined ? { clientMessageId } : {}),
+    ...(prompt !== undefined ? { prompt } : {}),
+  };
+  const next = [...messages];
+  next[index] = merged;
+  return {
+    messages: next,
+    merged,
+    ...(existing.id !== merged.id ? { previousId: existing.id } : {}),
+  };
+}
+
 /** Shallow-safe deep copy of a `SessionState` suitable for pure reducers. */
 export function cloneSessionState(state: SessionState): SessionState {
   return {
@@ -142,14 +188,8 @@ export function applySessionStreamEvent(
       break;
 
     case "user:message": {
-      const next = snapshotNormalizedValue(event.message);
-      const messages = state.messages ?? (state.messages = []);
-      const existingIndex = messages.findIndex((item) => item.id === next.id);
-      if (existingIndex >= 0) {
-        messages[existingIndex] = next;
-      } else {
-        messages.push(next);
-      }
+      const { messages } = upsertUserMessage(state.messages ?? [], event.message);
+      state.messages = messages;
       break;
     }
 

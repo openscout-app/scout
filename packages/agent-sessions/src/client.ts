@@ -10,6 +10,8 @@ export {
 export {
   applySessionStreamEvent,
   cloneSessionState,
+  upsertUserMessage,
+  type UpsertUserMessageResult,
   type SessionState,
   type SessionSummary,
   type TurnState,
