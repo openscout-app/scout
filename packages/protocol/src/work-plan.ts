@@ -170,7 +170,7 @@ export interface WorkRunSummary {
 export interface WorkCancelResponse {
   workId: string;
   runId: string | null;
-  state: "cancelled";
+  state: WorkPlanRunState;
   cancelledFlightIds: string[];
   alreadyTerminal: boolean;
   reason?: string | null;
@@ -288,7 +288,12 @@ export function parseWorkWorkerSpec(rawToken: string): ParsedWorkWorkerSpec {
 
 /** Infer the canonical execution mode when the caller omits `mode`. */
 export function inferWorkPlanMode(spec: WorkPlanSpec): WorkPlanMode {
-  if (spec.mode) return spec.mode;
+  if (spec.mode !== undefined) {
+    if (!WORK_PLAN_MODES.includes(spec.mode)) {
+      throw new Error(`Invalid work mode "${String(spec.mode)}". Expected one of: ${WORK_PLAN_MODES.join(", ")}.`);
+    }
+    return spec.mode;
+  }
   if (
     spec.lifecycle?.trim().toLowerCase().includes("sweep")
     || Boolean(spec.representativePage?.trim())

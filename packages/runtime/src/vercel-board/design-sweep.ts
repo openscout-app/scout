@@ -51,6 +51,9 @@ export interface DesignSweepParams {
   role: string | null;
   repoRoot: string;
   brief: string;
+  title?: string | null;
+  requestId?: string | null;
+  requestFingerprint?: string | null;
   maxRounds: number;
   representativePage: string;
   pages: DesignSweepPageSpec[];
@@ -70,6 +73,9 @@ export interface StartDesignSweepInput {
   repoRoot: string;
   baseSha: string;
   brief: string;
+  title?: string | null;
+  requestId?: string | null;
+  requestFingerprint?: string | null;
   briefRev: string;
   captureSettingsHash: string;
   representativePage: string;
@@ -241,6 +247,9 @@ function parseDesignSweepParams(run: WorkRunRecord): DesignSweepParams {
     role: raw.role ?? null,
     repoRoot: raw.repoRoot ?? ".",
     brief: raw.brief ?? "",
+    ...(typeof raw.title === "string" ? { title: raw.title } : {}),
+    ...(typeof raw.requestId === "string" ? { requestId: raw.requestId } : {}),
+    ...(typeof raw.requestFingerprint === "string" ? { requestFingerprint: raw.requestFingerprint } : {}),
     maxRounds: typeof raw.maxRounds === "number" && raw.maxRounds >= 1
       ? raw.maxRounds
       : (DESIGN_SWEEP_WORK_LIFECYCLE.maxRounds ?? 5),
@@ -384,6 +393,9 @@ export class DesignSweepCoordinator {
       role: input.role?.trim() || null,
       repoRoot: input.repoRoot.trim(),
       brief: input.brief.trim(),
+      ...(input.title?.trim() ? { title: input.title.trim() } : {}),
+      ...(input.requestId?.trim() ? { requestId: input.requestId.trim() } : {}),
+      ...(input.requestFingerprint?.trim() ? { requestFingerprint: input.requestFingerprint.trim() } : {}),
       maxRounds: lifecycleDoc.maxRounds ?? DESIGN_SWEEP_WORK_LIFECYCLE.maxRounds ?? 5,
       representativePage: representative.pageKey,
       pages: input.pages.map((page) => ({ ...page })),

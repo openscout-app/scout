@@ -3272,15 +3272,28 @@ export function createBrokerHttpRouter(
     if (method === "POST" && cancelMatch) {
       try {
         const id = decodeURIComponent(cancelMatch[1]!);
-        const body = await readRequestBody<{ reason?: string }>(request, { maxBytes: 16 * 1024 }).catch(
-          (): { reason?: string } => ({}),
-        );
-        const result = await orchestrator.cancel(id, body?.reason);
+        const body = await readRequestBody<{ reason?: unknown }>(request, {
+          maxBytes: 16 * 1024,
+        });
+        if (typeof body !== "object" || body === null || Array.isArray(body)) {
+          json(response, 400, { error: "Cancel body must be a JSON object." });
+          return;
+        }
+        if (body.reason !== undefined && typeof body.reason !== "string") {
+          json(response, 400, { error: "Cancel reason must be a string." });
+          return;
+        }
+        const reason = typeof body.reason === "string" ? body.reason : undefined;
+        const result = await orchestrator.cancel(id, reason);
         json(response, 200, result);
       } catch (error) {
         const status = (error as { status?: number } | null)?.status;
         if (typeof status === "number" && status >= 400 && status < 600) {
-          json(response, status, { error: error instanceof Error ? error.message : String(error) });
+          const code = (error as { code?: string } | null)?.code;
+          json(response, status, {
+            error: error instanceof Error ? error.message : String(error),
+            ...(code ? { code } : {}),
+          });
         } else {
           badRequest(response, error);
         }
