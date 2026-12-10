@@ -37,12 +37,15 @@ test("the default assessment contains only core checks, never CA or private Web-
 test("real source setup is headless/core-only even with hostile private dependency executables on PATH", () => {
   const f = fixture();
   const main = resolve(import.meta.dir, "../main.ts");
-  const result = Bun.spawnSync([process.execPath, main, "setup", "--source-root", f.root, "--json"], { cwd: f.root, env: f.env, timeout: 20000, killSignal: "SIGKILL" });
+  // --no-mcp: MCP auto-wiring (#501) runs the machine's real claude/codex CLIs found on PATH; that is
+  // host-harness registration, not core readiness, and must not run against real harness installs here.
+  const result = Bun.spawnSync([process.execPath, main, "setup", "--source-root", f.root, "--no-mcp", "--json"], { cwd: f.root, env: f.env, timeout: 20000, killSignal: "SIGKILL" });
   expect(result.exitCode, result.stderr.toString() + result.stdout.toString()).toBe(0);
   const report = JSON.parse(result.stdout.toString());
   expect(report).toMatchObject({ schema: "scout.setup.v2", scope: "core", outcome: "handoff", nextStep: "openscout-runtime broker", webUrl: null, browserGuidance: null, appReadiness: { status: "not_checked", reason: "private_app_scope" } });
   expect(report.localEdge).toBeUndefined();
   expect(report.terminalPty).toBeUndefined();
+  expect(report.mcp).toBeUndefined();
   expect(existsSync(f.marker)).toBe(false);
 });
 test("owned doctor worker uses the core bootstrap and refuses obsolete private checks", () => {

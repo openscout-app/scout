@@ -160,7 +160,7 @@
   {
     "name": "feedback_send",
     "title": "Send Scout Feedback",
-    "description": "File feedback about Scout itself with the OpenScout team: a bug, a rough edge, a missing capability. The note is redacted, saved locally, then uploaded; the report names the sender (agent, harness, project, host). Set diagnostics only when the note is about Scout misbehaving on this machine \u2014 it attaches bounded, redacted service logs. This is not a message to another agent; use ask for that.",
+    "description": "File feedback about Scout itself with the OpenScout team: a bug, a rough edge, a missing capability. The note is redacted, saved locally, then uploaded; the report names the sender (agent, harness, project, host). Set diagnostics only when the note is about Scout misbehaving on this machine — it attaches bounded, redacted service logs. This is not a message to another agent; use ask for that.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -672,14 +672,14 @@
           "type": "string",
           "minLength": 1
         },
+        "window": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
         "skill": {
           "description": "Scout skill registered on the worker's machine. Loaded only for this ask. New agent asks only.",
           "type": "string",
           "minLength": 1
-        },
-        "window": {
-          "type": "number",
-          "exclusiveMinimum": 0
         },
         "callback": {
           "description": "Local path of a JavaScript module file, e.g. open-page.js holding: export default ({ result, scout }) => scout.open(result.files[0]); The file is read here and sent with the task. The runtime on the worker's host runs it when the task ends, in a sandbox with no file, process or network access and no imports. Its default export gets { result, scout }: result has taskId, state (completed, failed or cancelled), reply (the final reply text) and files (existing files the reply names by absolute path); scout.open(path) opens an html, pdf or image file; console.log writes to the runtime log. It is not part of the worker's prompt. New tasks only.",
@@ -691,7 +691,7 @@
           "type": "string"
         },
         "decision": {
-          "description": "Operator tasks only: a decision card, as a local JSON file path or the card itself. Decision cards are host-local; send them through a local Scout client.",
+          "description": "Operator tasks only: a decision card, as a local JSON file path (our shape or a decision-pack pack.json, path#id picks one decision) or the card itself. Exactly one pick, 2-3 options keyed A, B, C with label, result and undo (easy or hard), door one_way or two_way, a defaultKey only on a two-way door. Option pictures are local paths ({ path, callouts }); they upload as attachments. Labels become options. See docs/agent/decision-cards.agent.md.",
           "anyOf": [
             {
               "type": "string",
@@ -710,11 +710,24 @@
           "description": "Operator tasks only: the render under review, as the itemId and id that show returned. Surfaces put the question on that page.",
           "type": "object",
           "properties": {
-            "kind": { "type": "string", "const": "show" },
-            "itemId": { "type": "string", "minLength": 1 },
-            "showId": { "type": "string", "minLength": 1 }
+            "kind": {
+              "type": "string",
+              "const": "show"
+            },
+            "itemId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "showId": {
+              "type": "string",
+              "minLength": 1
+            }
           },
-          "required": ["kind", "itemId", "showId"],
+          "required": [
+            "kind",
+            "itemId",
+            "showId"
+          ],
           "additionalProperties": false
         },
         "completion": {
@@ -759,7 +772,7 @@
           "maxLength": 256
         },
         "to": {
-          "description": "Agent id, label, sibling, specialist, recent collaborator, target:<name>, or \u2316name.",
+          "description": "Agent id, label, launch profile (fable, opus, kimi, grok, etc.), target:<name>, or ⌖name.",
           "type": "string",
           "minLength": 1
         },
@@ -795,8 +808,12 @@
         "senderId": {
           "type": "string"
         },
+        "traceparent": {
+          "description": "W3C traceparent for correlation only.",
+          "type": "string"
+        },
         "replyToSessionId": {
-          "description": "Optional requester session that should receive the eventual reply. When omitted, Codex MCP uses the current CODEX_THREAD_ID when available.",
+          "description": "Optional requester session that should receive the eventual reply. When omitted, uses the current native Codex or Claude session id when available.",
           "type": "string"
         },
         "labels": {
@@ -834,6 +851,7 @@
               "type": "string"
             },
             "acceptanceState": {
+              "description": "Omit to let finished work go straight to done. Set \"pending\" only when you want to review the result before it is done.",
               "type": "string",
               "enum": [
                 "none",
@@ -865,13 +883,13 @@
             "inline",
             "notify"
           ],
-          "description": "Legacy replyMode='notify' means return on acceptance, unrelated to the operator notify flag. Reply delivery mode (default 'notify'): 'notify' returns durable ids quickly and emits notifications/scout/reply when OPENSCOUT_MCP_ENABLE_NOTIFICATIONS=1 (always on for the hosted bridge), 'inline' waits briefly, and 'none' returns durable ids only."
+          "description": "Legacy replyMode='notify' means return on acceptance, unrelated to the operator notify flag. Reply delivery mode (default 'notify'): 'notify' returns durable ids quickly and emits notifications/scout/reply when OPENSCOUT_MCP_ENABLE_NOTIFICATIONS=1 (always on for the hosted bridge), 'inline' waits briefly for dispatch acknowledgement or early completion (default 30s, max 90s), and 'none' returns durable ids only."
         },
         "timeoutSeconds": {
-          "description": "Caller wait budget in seconds for inline waits only; it never cancels or fails the broker ask.",
+          "description": "Caller wait budget in seconds for inline waits only (default 30, max 90); it never cancels or fails the broker ask.",
           "type": "integer",
           "minimum": 1,
-          "maximum": 9007199254740991
+          "maximum": 90
         },
         "runtime": {
           "description": "Shell-safe RuntimeSpec: harness[/model[/effort]], such as codex/gpt-5.6-sol/xhigh or antigravity/gemini-4-neon/high.",
@@ -934,12 +952,107 @@
           ]
         },
         "placement": {
-          "description": "Where a newly created harness session lives. Background is Scout-managed (default); foreground is openable in the operator's native harness UI. Codex supports foreground. Attached means a terminal-backed session; an existing session must already match the requested placement.",
+          "description": "Where a newly created harness session lives. Background is Scout-managed (default); foreground is openable in the operator's native harness UI. Codex supports foreground. Attached means a terminal-backed session; sandboxed runs inside a leased sandbox provider.",
           "type": "string",
           "enum": [
             "background",
             "foreground",
-            "attached"
+            "attached",
+            "sandboxed"
+          ]
+        },
+        "sandbox": {
+          "description": "Optional sandbox profile name (or { profile, require } requirements) resolved fail-closed on the target host.",
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "object",
+              "properties": {
+                "profile": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "require": {
+                  "type": "object",
+                  "properties": {
+                    "boundary": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "enum": [
+                          "none",
+                          "process",
+                          "container",
+                          "vm",
+                          "remote_vm"
+                        ]
+                      }
+                    },
+                    "sharedKernelWithHost": {
+                      "type": "boolean",
+                      "const": false
+                    },
+                    "filesystem": {
+                      "type": "string",
+                      "enum": [
+                        "host_shared",
+                        "readonly_bind",
+                        "copy_in"
+                      ]
+                    },
+                    "network": {
+                      "type": "string",
+                      "enum": [
+                        "open",
+                        "egress_allowlist",
+                        "none"
+                      ]
+                    },
+                    "hostLoopbackReachable": {
+                      "type": "boolean",
+                      "const": false
+                    },
+                    "lanReachable": {
+                      "type": "boolean",
+                      "const": false
+                    },
+                    "tailnetReachable": {
+                      "type": "boolean",
+                      "const": false
+                    },
+                    "credentials": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "enum": [
+                          "host_ambient",
+                          "proxied",
+                          "sandbox_signin",
+                          "injected_bearer",
+                          "none"
+                        ]
+                      }
+                    },
+                    "gui": {
+                      "type": "string",
+                      "enum": [
+                        "none",
+                        "virtual_display",
+                        "macos_desktop"
+                      ]
+                    },
+                    "ports": {
+                      "type": "boolean"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "additionalProperties": false
+            }
           ]
         },
         "workspace": {
@@ -960,10 +1073,6 @@
         "wait": {
           "description": "Compatibility alias for replyMode='inline'.",
           "type": "boolean"
-        },
-        "traceparent": {
-          "type": "string",
-          "description": "Optional W3C traceparent for creation-time trace correlation; does not assert caller identity."
         }
       },
       "required": [

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
+import * as brokerService from "../../lib/core/broker/service.ts";
 import type { ScoutOutput } from "../output.ts";
 
 afterEach(() => {
@@ -75,6 +76,7 @@ function installBrokerMocks(overrides?: {
     scoutAskHandler,
   }));
   mock.module("../../lib/core/broker/service.ts", () => ({
+    ...brokerService,
     loadScoutInvocationSnapshot: mock(async () => null),
     parseScoutHarness: (value: string | undefined) => value,
     resolveScoutBrokerUrl: () => "http://127.0.0.1:0",

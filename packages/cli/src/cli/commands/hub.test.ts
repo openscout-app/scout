@@ -175,7 +175,10 @@ describe("scout hub & hook CLI commands", () => {
     expect(existsSync(join(stateDir, "hub.json"))).toBe(false);
 
     // With --accept: writes hub.json and never prints the token.
-    await expect(runHubCommand(c1.context, ["join", "https://hub.example.test", "--accept"])).rejects.toThrow("No Scout node identity");
+    // The first accepted join creates this instance's node identity in its own store.
+    expect(existsSync(join(stateDir, "node-identity.json"))).toBe(false);
+    await runHubCommand(c1.context, ["join", "https://hub.example.test", "--accept"]);
+    expect(existsSync(join(stateDir, "node-identity.json"))).toBe(true);
     const identity = loadOrCreateNodeIdentity(stateDir, { env });
     const c2 = captureContext({ cwd: stateDir, env });
     await runHubCommand(c2.context, [

@@ -46,6 +46,6 @@ describe("Scout host integration catalog", () => {
     expect(zed && scoutHostIntegrationHasRole(zed, "agent_host")).toBe(true);
     expect(zed && scoutHostIntegrationHasRole(zed, "mcp_host")).toBe(true);
     expect(zed && scoutHostIntegrationHasRole(zed, "execution_harness")).toBe(false);
-    expect(zed?.installHint).toBe("scout mcp install --host zed");
+    expect(zed?.installHint).toBe("scout setup zed");
   });
 });
