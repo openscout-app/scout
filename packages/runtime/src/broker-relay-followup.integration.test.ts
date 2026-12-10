@@ -71,7 +71,7 @@ test("a tmux turn can finish without reading its inbox; the sender gets a refusa
   });
   expect(continuation.status).toBe(400);
   const continuationDetail = JSON.stringify(continuation.body);
-  expect(continuationDetail).toContain(`--to session:claude:${relay.session}`);
+  expect(continuationDetail).toContain(`--to ${relay.session}`);
   expect(continuationDetail).toContain("not context for the active turn");
   expect(continuationDetail).not.toContain("--ref");
   const response = await send();
@@ -79,7 +79,7 @@ test("a tmux turn can finish without reading its inbox; the sender gets a refusa
   await relay.answerTask();
   expect(relay.pasteCount()).toBe(1);
   expect(response).toMatchObject({ status: 409, body: {
-    error: "task_followup_not_sent", detail: expect.stringContaining(`--to session:claude:${relay.session}`),
+    error: "task_followup_not_sent", detail: expect.stringContaining(`--to ${relay.session}`),
   } });
   const receipt = await broker.getJson(relay.baseUrl, "/v1/request-receipts/followup?requesterId=project-agent");
   expect(receipt).toMatchObject({ receipt: { state: "failed", failure: { code: "task_followup_not_sent", evidence: relay.ask.flight!.id } } });

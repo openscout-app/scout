@@ -124,9 +124,14 @@ describe("ask follow-up handles", () => {
         body: `Follow up through the ${name}`,
         task: { version: 1, ref },
       });
+      // Read the detail before toMatchObject: Bun writes matched asymmetric matchers back into the received object.
+      const detail = (followup.body as { detail?: unknown } | null)?.detail as string;
       expect(followup, name).toMatchObject({ status: 409, body: {
         error: "task_followup_not_sent", detail: expect.stringContaining(invocationId), evidence: asked.flight!.id,
       } });
+      // The hint names the routable agent, never the harness-native session id.
+      expect(detail, name).toContain(`--to ${scoutSessionId},`);
+      expect(detail, name).not.toContain(storedNative!);
     }
 
     const afterRefs = await broker.getJson<{ invocations: Record<string, { id: string }> }>(harness.baseUrl, "/v1/snapshot");

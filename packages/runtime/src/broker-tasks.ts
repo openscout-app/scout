@@ -310,11 +310,11 @@ export function followupAudience(invocation: InvocationRequest, flight: FlightRe
   // wait is answered through its permission request.
   const waiting = flight.state === "waiting" ? flightWaitingOn(flight) : undefined;
   if (waiting && waiting.kind !== "permission") return { notify: [invocation.targetAgentId], reason: "thread_reply" };
-  const session = flightSessionTrace(flight).at(-1);
-  const sessionId = session?.sessionId ?? invocation.execution?.targetSessionId;
-  const harness = session?.harness ?? invocation.execution?.harness;
-  const next = sessionId
-    ? `Queue a separate task (not context for the active turn) with --to session:${harness ? harness + ":" : ""}${sessionId}, or use --continue ${invocation.id} after it finishes.`
+  // Name the agent the task was routed to. A harness-native session id (for example a Codex
+  // app-server thread) is not in the harness session store, so `--to session:<harness>:<id>`
+  // fails as not routable.
+  const next = invocation.targetAgentId
+    ? `Queue a separate task (not context for the active turn) with --to ${invocation.targetAgentId}, or use --continue ${invocation.id} after it finishes.`
     : `Use --continue ${invocation.id} after it finishes.`;
   // The flight is durable evidence and no follow-up message has been committed.
   throw new ProvenRequestFailure(

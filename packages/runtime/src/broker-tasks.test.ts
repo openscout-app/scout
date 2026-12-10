@@ -127,7 +127,7 @@ test.each(["completed", "failed", "cancelled"] as const)("%s rejects ref and per
 });
 test("unfinished tasks reject continue; unauthorized follow-ups and cancellation fail", async () => {
   const { ask } = await taskFixture();
-  await expect(ask({ task: { version: 1, continue: "parent" } })).rejects.toThrow("Use --continue parent after it finishes.");
+  await expect(ask({ task: { version: 1, continue: "parent" } })).rejects.toThrow("with --to worker, or use --continue parent after it finishes.");
   await expect(ask({ requesterId: "stranger" })).rejects.toThrow("not authorized");
   await expect(ask({ requesterId: "worker", task: { version: 1, ref: "parent", cancel: true } })).rejects.toThrow("not authorized");
 });
