@@ -173,7 +173,7 @@ export async function runWagCommand(
     if (values.help || positionals.length !== 1) {
       ctx.output.writeText("Usage: scout wag workload-id <workload> [--create] [--json]");
       if (!values.help) {
-        throw new ScoutCliError("Expected exactly one <agent> argument.");
+        throw new ScoutCliError("Expected exactly one <workload> argument.");
       }
       return;
     }
