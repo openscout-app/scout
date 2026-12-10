@@ -2,12 +2,18 @@ import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import {
+  WORK_PLAN_MODES,
   compileWorkLifecycle,
   hashWorkLifecycle,
   validateWorkLifecycle,
   workLifecycleToXState,
+  type WorkCancelResponse,
   type WorkLifecycle,
   type WorkLifecycleSummary,
+  type WorkPlanMode,
+  type WorkPlanSpec,
+  type WorkRunSummary,
+  type WorkStartResponse,
 } from "@openscout/protocol";
 import {
   WorkLifecycleError,
@@ -27,32 +33,46 @@ import { ScoutCliError } from "../errors.ts";
 
 export const WORK_COMMAND_HELP = [
   "Usage:",
+  "  scout work --swarm [options] \"<brief>\"",
+  "  scout work start [options] \"<brief>\"",
+  "  scout work --spec <plan.json> [--dry-run] [--json]",
+  "  scout work list [--swarm] [--mode <mode>] [--state <state>] [--json]",
+  "  scout work status <workId|runId> [--json]",
+  "  scout work wait <workId|runId> [--timeout <sec>] [--json]",
+  "  scout work cancel <workId|runId> [--reason <text>] [--json]",
+  "  scout work approve|revision <runId> --page <route> --round <n> --proof <sha256> [options]",
   "  scout work lifecycle <list|put> [options]",
   "  scout work sweep <list|status|start|approve|revision> [options]",
   "",
-  "Manage declarative work lifecycles and design sweeps.",
+  "Run and manage multi-agent work (panels, relays, sweeps) and declarative lifecycles.",
   "",
-  "Lifecycle subcommands:",
-  "  lifecycle list [--local] [--json]",
-  "      List built-in and saved work lifecycles with versions and hashes.",
-  "  lifecycle put <file.json> [--dry-run] [--local] [--json]",
-  "      Validate, hash, and install a versioned work lifecycle document.",
+  "Start options (`scout work --swarm ...` or `scout work start ...`):",
+  "  --swarm                         Run as a multi-agent swarm (auto-picks crew/ready runtimes if --workers omitted)",
+  "  --mode <panel|relay|sweep>      Execution shape (default: panel; inferred from --rep/--pages for sweep)",
+  "  --workers <w1,w2,...>           Comma-separated worker specs (roles, harnesses, profiles, RuntimeSpecs, @host)",
+  "  --worker <spec>                 Add one worker spec (repeatable)",
+  "  --synthesize <spec>             Fan-in synthesizer target for panel mode (e.g. opus, codex/gpt-6.2-astra)",
+  "  --no-synthesize                 Disable automatic fan-in synthesis",
+  "  --project <path>                Project root path (defaults to current directory; alias --repo)",
+  "  --title <text>                  Optional concise title",
+  "  --prompt-file <path>            Read brief from UTF-8 file (aliases --body-file, --brief <text>)",
+  "  --spec <file.json>              Load declarative WorkPlanSpec JSON (CLI flags override file fields)",
+  "  --rep <route>                   Representative route for --mode sweep",
+  "  --pages <r1,r2,...>             Comma-separated routes for --mode sweep",
+  "  --lifecycle <id>                Lifecycle preset id (e.g. design-sweep)",
+  "  --request-id <id>               Idempotency key for safe retries",
+  "  --dry-run                       Resolve workers and preview plan without dispatching",
+  "  --json                          Output structured JSON",
   "",
-  "Sweep subcommands:",
-  "  sweep list [--connection <id>] [--state <state>] [--json]",
-  "      List pinned design sweeps tracked by the local runtime.",
-  "  sweep status <runId> [--json]",
-  "      Inspect one sweep's pages, rounds, evidence, steps, and active leases.",
-  "  sweep start --rep <route> [--pages <r1,r2,...>] --brief <text> [options]",
-  "      Start a calibration-gated design sweep on the runtime.",
-  "      Options: --run-id <id> --connection <id> --channel <name> --repo <path>",
-  "               --base-sha <sha> --role <role> --lead <id> --dry-run --json",
-  "  sweep approve <runId> --page <route> --round <n> --proof <sha256> [options]",
-  "      Approve a page round (CAS-checked against the proof digest).",
-  "      Options: --proof-kind <kind> --direction <summary> --note <text> --by <actor>",
-  "  sweep revision <runId> --page <route> --round <n> --proof <sha256> [options]",
-  "      Request a revision on a page round (CAS-checked against the proof digest).",
-  "      Options: --proof-kind <kind> --note <text> --by <actor>",
+  "Examples:",
+  "  scout work --swarm \"Review auth middleware for race conditions\"",
+  "  scout work --swarm --workers codex,claude,kimi --synthesize opus \"Review auth middleware\"",
+  "  scout work --swarm --mode relay --workers architect,worker,reviewer \"Add byte-limit parser\"",
+  "  scout work --swarm --mode sweep --rep /home --pages /home,/work \"Tighten card spacing\"",
+  "  scout work --spec ./plan.json --dry-run --json",
+  "  scout work list --swarm",
+  "  scout work wait work-run-1234abcd --timeout 300",
+  "  scout work cancel work-run-1234abcd --reason \"Superseded\"",
 ].join("\n");
 
 export interface ParsedWorkLifecycleListCommand {
@@ -105,13 +125,66 @@ export interface ParsedWorkSweepDecisionCommand {
   decidedBy?: string;
 }
 
+export interface ParsedWorkStartCommand {
+  action: "work_start";
+  specFile?: string;
+  brief?: string;
+  briefFile?: string;
+  title?: string;
+  swarm: boolean;
+  mode?: WorkPlanMode;
+  workers: string[];
+  synthesize?: string | false;
+  projectPath?: string;
+  lifecycle?: string;
+  representativePage?: string;
+  pages: string[];
+  channel?: string;
+  connectionId?: string;
+  baseSha?: string;
+  role?: string;
+  lead?: string;
+  runId?: string;
+  requestId?: string;
+  dryRun: boolean;
+}
+
+export interface ParsedWorkRunsListCommand {
+  action: "work_list";
+  swarmOnly: boolean;
+  mode?: WorkPlanMode;
+  state?: WorkRunState;
+}
+
+export interface ParsedWorkRunStatusCommand {
+  action: "work_status";
+  id: string;
+}
+
+export interface ParsedWorkRunWaitCommand {
+  action: "work_wait";
+  id: string;
+  timeoutSeconds: number;
+}
+
+export interface ParsedWorkRunCancelCommand {
+  action: "work_cancel";
+  id: string;
+  reason?: string;
+}
+
 export type ParsedWorkCommand =
   | ParsedWorkLifecycleListCommand
   | ParsedWorkLifecyclePutCommand
   | ParsedWorkSweepListCommand
   | ParsedWorkSweepStatusCommand
   | ParsedWorkSweepStartCommand
-  | ParsedWorkSweepDecisionCommand;
+  | ParsedWorkSweepDecisionCommand
+  | ParsedWorkStartCommand
+  | ParsedWorkRunsListCommand
+  | ParsedWorkRunStatusCommand
+  | ParsedWorkRunWaitCommand
+  | ParsedWorkRunCancelCommand;
 
 const VALID_RUN_STATES = new Set<WorkRunState>(["active", "paused", "completed", "cancelled"]);
 const VALID_PROOF_KINDS = new Set<WorkEvidenceKind>([
@@ -367,6 +440,171 @@ function parseSweepCommandArgs(subcommand: string | undefined, rest: string[]): 
   throw new ScoutCliError(`Unknown work sweep subcommand: ${subcommand}\n\n${WORK_COMMAND_HELP}`);
 }
 
+const VALID_WORK_MODES = new Set<WorkPlanMode>(WORK_PLAN_MODES);
+
+function parseWorkStartArgs(args: string[]): ParsedWorkStartCommand {
+  let specFile: string | undefined;
+  let brief: string | undefined;
+  let briefFile: string | undefined;
+  let title: string | undefined;
+  let swarm = false;
+  let mode: WorkPlanMode | undefined;
+  const workers: string[] = [];
+  let synthesize: string | false | undefined;
+  let projectPath: string | undefined;
+  let lifecycle: string | undefined;
+  let representativePage: string | undefined;
+  const pages: string[] = [];
+  let channel: string | undefined;
+  let connectionId: string | undefined;
+  let baseSha: string | undefined;
+  let role: string | undefined;
+  let lead: string | undefined;
+  let runId: string | undefined;
+  let requestId: string | undefined;
+  let dryRun = false;
+  const positional: string[] = [];
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "--json") continue;
+    if (arg === "--swarm") {
+      swarm = true;
+    } else if (arg === "--dry-run") {
+      dryRun = true;
+    } else if (arg === "--no-synthesize") {
+      synthesize = false;
+    } else if (arg === "--mode" || arg.startsWith("--mode=")) {
+      const read = readFlagValue(args, i, "--mode");
+      const candidate = read.value.trim().toLowerCase() as WorkPlanMode;
+      if (!VALID_WORK_MODES.has(candidate)) {
+        throw new ScoutCliError(`Invalid --mode "${candidate}". Expected one of: ${WORK_PLAN_MODES.join(", ")}.`);
+      }
+      mode = candidate;
+      i = read.nextIndex;
+    } else if (arg === "--workers" || arg.startsWith("--workers=")) {
+      const read = readFlagValue(args, i, "--workers");
+      for (const entry of read.value.split(",")) {
+        const trimmed = entry.trim();
+        if (trimmed) workers.push(trimmed);
+      }
+      i = read.nextIndex;
+    } else if (arg === "--worker" || arg.startsWith("--worker=")) {
+      const read = readFlagValue(args, i, "--worker");
+      if (read.value.trim()) workers.push(read.value.trim());
+      i = read.nextIndex;
+    } else if (arg === "--synthesize" || arg.startsWith("--synthesize=")) {
+      const read = readFlagValue(args, i, "--synthesize");
+      synthesize = read.value.trim();
+      i = read.nextIndex;
+    } else if (arg === "--project" || arg.startsWith("--project=") || arg === "--repo" || arg.startsWith("--repo=")) {
+      const read = readFlagValue(args, i, arg.startsWith("--repo") ? "--repo" : "--project");
+      projectPath = read.value.trim();
+      i = read.nextIndex;
+    } else if (arg === "--title" || arg.startsWith("--title=")) {
+      const read = readFlagValue(args, i, "--title");
+      title = read.value.trim();
+      i = read.nextIndex;
+    } else if (arg === "--brief" || arg.startsWith("--brief=")) {
+      const read = readFlagValue(args, i, "--brief");
+      brief = read.value.trim();
+      i = read.nextIndex;
+    } else if (
+      arg === "--prompt-file" || arg.startsWith("--prompt-file=")
+      || arg === "--body-file" || arg.startsWith("--body-file=")
+    ) {
+      const read = readFlagValue(args, i, arg.startsWith("--body-file") ? "--body-file" : "--prompt-file");
+      briefFile = read.value.trim();
+      i = read.nextIndex;
+    } else if (arg === "--spec" || arg.startsWith("--spec=")) {
+      const read = readFlagValue(args, i, "--spec");
+      specFile = read.value.trim();
+      i = read.nextIndex;
+    } else if (arg === "--lifecycle" || arg.startsWith("--lifecycle=")) {
+      const read = readFlagValue(args, i, "--lifecycle");
+      lifecycle = read.value.trim();
+      i = read.nextIndex;
+    } else if (arg === "--rep" || arg.startsWith("--rep=")) {
+      const read = readFlagValue(args, i, "--rep");
+      representativePage = read.value.trim();
+      i = read.nextIndex;
+    } else if (arg === "--pages" || arg.startsWith("--pages=")) {
+      const read = readFlagValue(args, i, "--pages");
+      for (const entry of read.value.split(",")) {
+        const trimmed = entry.trim();
+        if (trimmed) pages.push(trimmed);
+      }
+      i = read.nextIndex;
+    } else if (arg === "--channel" || arg.startsWith("--channel=")) {
+      const read = readFlagValue(args, i, "--channel");
+      channel = read.value.trim();
+      i = read.nextIndex;
+    } else if (arg === "--connection" || arg.startsWith("--connection=")) {
+      const read = readFlagValue(args, i, "--connection");
+      connectionId = read.value.trim();
+      i = read.nextIndex;
+    } else if (arg === "--base-sha" || arg.startsWith("--base-sha=")) {
+      const read = readFlagValue(args, i, "--base-sha");
+      baseSha = read.value.trim();
+      i = read.nextIndex;
+    } else if (arg === "--role" || arg.startsWith("--role=")) {
+      const read = readFlagValue(args, i, "--role");
+      role = read.value.trim();
+      i = read.nextIndex;
+    } else if (arg === "--lead" || arg.startsWith("--lead=")) {
+      const read = readFlagValue(args, i, "--lead");
+      lead = read.value.trim();
+      i = read.nextIndex;
+    } else if (arg === "--run-id" || arg.startsWith("--run-id=")) {
+      const read = readFlagValue(args, i, "--run-id");
+      runId = read.value.trim();
+      i = read.nextIndex;
+    } else if (arg === "--request-id" || arg.startsWith("--request-id=")) {
+      const read = readFlagValue(args, i, "--request-id");
+      requestId = read.value.trim();
+      i = read.nextIndex;
+    } else if (arg.startsWith("-")) {
+      throw new ScoutCliError(`Unknown flag for scout work start: ${arg}\n\n${WORK_COMMAND_HELP}`);
+    } else {
+      positional.push(arg);
+    }
+  }
+
+  if (!brief && positional.length > 0) {
+    brief = positional.join(" ").trim();
+  } else if (brief && positional.length > 0) {
+    throw new ScoutCliError(`Unexpected positional argument "${positional[0]}" alongside --brief.\n\n${WORK_COMMAND_HELP}`);
+  }
+
+  if (!brief && !briefFile && !specFile) {
+    throw new ScoutCliError(`scout work start requires a brief ("..."), --prompt-file <path>, or --spec <plan.json>.\n\n${WORK_COMMAND_HELP}`);
+  }
+
+  return {
+    action: "work_start",
+    specFile,
+    brief,
+    briefFile,
+    title,
+    swarm,
+    mode,
+    workers,
+    synthesize,
+    projectPath,
+    lifecycle,
+    representativePage,
+    pages,
+    channel,
+    connectionId,
+    baseSha,
+    role,
+    lead,
+    runId,
+    requestId,
+    dryRun,
+  };
+}
+
 export function parseWorkCommandArgs(args: string[]): ParsedWorkCommand | null {
   if (!args.length || args.includes("--help") || args.includes("-h") || args[0] === "help") {
     return null;
@@ -374,6 +612,114 @@ export function parseWorkCommandArgs(args: string[]): ParsedWorkCommand | null {
   const [group, subcommand, ...rest] = args;
   if (group === "sweep") {
     return parseSweepCommandArgs(subcommand, rest);
+  }
+  if (group === "approve" || group === "revision") {
+    return parseSweepCommandArgs(group, args.slice(1));
+  }
+  if (group === "start") {
+    return parseWorkStartArgs(args.slice(1));
+  }
+  if (group === "list" || group === "ls") {
+    let swarmOnly = false;
+    let mode: WorkPlanMode | undefined;
+    let state: WorkRunState | undefined;
+    const listArgs = args.slice(1);
+    for (let i = 0; i < listArgs.length; i += 1) {
+      const arg = listArgs[i]!;
+      if (arg === "--json") continue;
+      if (arg === "--swarm") {
+        swarmOnly = true;
+      } else if (arg === "--mode" || arg.startsWith("--mode=")) {
+        const read = readFlagValue(listArgs, i, "--mode");
+        const candidate = read.value.trim().toLowerCase() as WorkPlanMode;
+        if (!VALID_WORK_MODES.has(candidate)) {
+          throw new ScoutCliError(`Invalid --mode "${candidate}". Expected one of: ${WORK_PLAN_MODES.join(", ")}.`);
+        }
+        mode = candidate;
+        i = read.nextIndex;
+      } else if (arg === "--state" || arg.startsWith("--state=")) {
+        const read = readFlagValue(listArgs, i, "--state");
+        const candidate = read.value.trim() as WorkRunState;
+        if (!VALID_RUN_STATES.has(candidate)) {
+          throw new ScoutCliError(`Invalid --state "${candidate}". Expected active, paused, completed, or cancelled.`);
+        }
+        state = candidate;
+        i = read.nextIndex;
+      } else {
+        throw new ScoutCliError(`Unknown argument for scout work list: ${arg}\n\n${WORK_COMMAND_HELP}`);
+      }
+    }
+    return { action: "work_list", swarmOnly, mode, state };
+  }
+  if (group === "status" || group === "show" || group === "get") {
+    const positional: string[] = [];
+    for (const arg of args.slice(1)) {
+      if (arg === "--json") continue;
+      if (arg.startsWith("-")) {
+        throw new ScoutCliError(`Unknown flag for scout work ${group}: ${arg}\n\n${WORK_COMMAND_HELP}`);
+      }
+      positional.push(arg);
+    }
+    if (positional.length !== 1 || !positional[0]?.trim()) {
+      throw new ScoutCliError(`scout work ${group} requires one <workId|runId>.\n\n${WORK_COMMAND_HELP}`);
+    }
+    return { action: "work_status", id: positional[0].trim() };
+  }
+  if (group === "wait") {
+    let id: string | undefined;
+    let timeoutSeconds = 600;
+    const waitArgs = args.slice(1);
+    for (let i = 0; i < waitArgs.length; i += 1) {
+      const arg = waitArgs[i]!;
+      if (arg === "--json") continue;
+      if (arg === "--timeout" || arg.startsWith("--timeout=")) {
+        const read = readFlagValue(waitArgs, i, "--timeout");
+        const parsedSec = Number(read.value.trim());
+        if (!Number.isFinite(parsedSec) || parsedSec <= 0) {
+          throw new ScoutCliError("--timeout must be a positive number of seconds.");
+        }
+        timeoutSeconds = parsedSec;
+        i = read.nextIndex;
+      } else if (arg.startsWith("-")) {
+        throw new ScoutCliError(`Unknown flag for scout work wait: ${arg}\n\n${WORK_COMMAND_HELP}`);
+      } else if (!id) {
+        id = arg.trim();
+      } else {
+        throw new ScoutCliError(`Unexpected argument for scout work wait: ${arg}\n\n${WORK_COMMAND_HELP}`);
+      }
+    }
+    if (!id) {
+      throw new ScoutCliError(`scout work wait requires <workId|runId>.\n\n${WORK_COMMAND_HELP}`);
+    }
+    return { action: "work_wait", id, timeoutSeconds };
+  }
+  if (group === "cancel") {
+    let id: string | undefined;
+    let reason: string | undefined;
+    const cancelArgs = args.slice(1);
+    for (let i = 0; i < cancelArgs.length; i += 1) {
+      const arg = cancelArgs[i]!;
+      if (arg === "--json") continue;
+      if (arg === "--reason" || arg.startsWith("--reason=")) {
+        const read = readFlagValue(cancelArgs, i, "--reason");
+        reason = read.value.trim();
+        i = read.nextIndex;
+      } else if (arg.startsWith("-")) {
+        throw new ScoutCliError(`Unknown flag for scout work cancel: ${arg}\n\n${WORK_COMMAND_HELP}`);
+      } else if (!id) {
+        id = arg.trim();
+      } else {
+        throw new ScoutCliError(`Unexpected argument for scout work cancel: ${arg}\n\n${WORK_COMMAND_HELP}`);
+      }
+    }
+    if (!id) {
+      throw new ScoutCliError(`scout work cancel requires <workId|runId>.\n\n${WORK_COMMAND_HELP}`);
+    }
+    return { action: "work_cancel", id, reason };
+  }
+  // Implicit start when invoking `scout work --swarm "..."` or `scout work --spec ...`
+  if (group!.startsWith("-")) {
+    return parseWorkStartArgs(args);
   }
   if (group !== "lifecycle") {
     throw new ScoutCliError(`Unknown work subcommand: ${group}\n\n${WORK_COMMAND_HELP}`);
@@ -530,6 +876,129 @@ function readLifecycleDocument(cwd: string, filePath: string): WorkLifecycle {
   return parsed as WorkLifecycle;
 }
 
+function formatWorkStartReceipt(result: WorkStartResponse): string {
+  const modeLabel = result.mode === "panel" && result.synthesizer
+    ? `${result.mode} · ${result.workers.length} workers + synthesizer`
+    : `${result.mode} · ${result.workers.length} ${result.mode === "relay" ? "stages" : result.mode === "sweep" ? "pages" : "workers"}`;
+  const kindLabel = result.topology.isSwarm ? "swarm" : result.topology.kind;
+  const lines: string[] = [
+    `${result.dryRun ? "dry-run   " : "work      "}${result.workId}  (${kindLabel} · ${modeLabel})`,
+    `follow    ${result.followUrl}`,
+    `project   ${result.projectPath}`,
+  ];
+  if (result.workers.length > 0) {
+    lines.push("", result.mode === "relay" ? "stages" : result.mode === "sweep" ? "pages" : "workers");
+    for (const worker of result.workers) {
+      const target = [worker.harness, worker.model, worker.host ? `@${worker.host}` : null].filter(Boolean).join("/");
+      const flight = worker.flightId ? `  ${worker.flightId}` : "";
+      const err = worker.error ? `  (${worker.error})` : "";
+      lines.push(`  ${worker.index + 1}. ${worker.label}${target && target !== worker.label ? ` [${target}]` : ""}${flight}  ${worker.state}${err}`);
+    }
+  }
+  if (result.synthesizer) {
+    const s = result.synthesizer;
+    const target = [s.harness, s.model, s.host ? `@${s.host}` : null].filter(Boolean).join("/");
+    const flight = s.flightId ? `  ${s.flightId}` : "";
+    lines.push(`  -> ${s.label}${target && target !== s.label ? ` [${target}]` : ""}${flight}  ${s.state}`);
+  }
+  if (result.warnings?.length) {
+    lines.push("", ...result.warnings.map((warning) => `warning: ${warning}`));
+  }
+  if (!result.dryRun) {
+    lines.push("", `next: scout work status ${result.workId} | scout wait ${result.workId}`);
+  }
+  return lines.join("\n");
+}
+
+function formatWorkRunsTable(runs: WorkRunSummary[]): string {
+  if (runs.length === 0) return "No work runs recorded on this host.";
+  const lines = ["WORK ID\tMODE\tSTATE\tMEMBERS\tTITLE"];
+  for (const run of runs) {
+    const memberSummary = `${run.topology.completedCount}/${run.topology.memberCount}`;
+    lines.push(`${run.workId}\t${run.mode}\t${run.state}\t${memberSummary}\t${run.title}`);
+  }
+  return lines.join("\n");
+}
+
+function formatWorkRunDetail(run: WorkRunSummary): string {
+  const lines: string[] = [
+    `work      ${run.workId}  (${run.mode} · ${run.state})`,
+    `run       ${run.runId}`,
+    `follow    ${run.followUrl}`,
+    `project   ${run.projectPath}`,
+    `title     ${run.title}`,
+  ];
+  if (run.workers.length > 0) {
+    lines.push("", run.mode === "relay" ? "stages" : "workers");
+    for (const worker of run.workers) {
+      const flight = worker.flightId ? `  ${worker.flightId}` : "";
+      const note = worker.error ? ` — ${worker.error}` : worker.summary ? ` — ${worker.summary}` : "";
+      lines.push(`  ${worker.index + 1}. ${worker.label}${flight}  ${worker.state}${note}`);
+    }
+  }
+  if (run.synthesizer) {
+    const s = run.synthesizer;
+    const flight = s.flightId ? `  ${s.flightId}` : "";
+    const note = s.error ? ` — ${s.error}` : s.summary ? ` — ${s.summary}` : "";
+    lines.push(`  -> ${s.label}${flight}  ${s.state}${note}`);
+    if (s.output?.trim()) {
+      lines.push("", "synthesis", s.output.trim());
+    }
+  }
+  return lines.join("\n");
+}
+
+export async function waitForWorkRun(
+  brokerUrl: string,
+  id: string,
+  options: { timeoutSeconds?: number; pollMs?: number; socketPath?: string; onUpdate?: (summary: WorkRunSummary) => void } = {},
+): Promise<{ run: WorkRunSummary; timedOut: boolean }> {
+  const timeoutMs = Math.max(1_000, Math.round((options.timeoutSeconds ?? 600) * 1_000));
+  const pollMs = Math.max(100, options.pollMs ?? 1_000);
+  const deadline = Date.now() + timeoutMs;
+  let lastKey = "";
+
+  while (true) {
+    const run = await requestScoutBrokerJson<WorkRunSummary>(
+      brokerUrl,
+      `/v1/work/runs/${encodeURIComponent(id)}`,
+      { socketPath: options.socketPath, signal: AbortSignal.timeout(5_000) },
+    );
+    const key = `${run.state}:${run.topology.completedCount}/${run.topology.memberCount}:${run.synthesizer?.state ?? ""}`;
+    if (key !== lastKey) {
+      lastKey = key;
+      options.onUpdate?.(run);
+    }
+    if (run.state === "completed" || run.state === "failed" || run.state === "cancelled") {
+      return { run, timedOut: false };
+    }
+    if (Date.now() >= deadline) {
+      return { run, timedOut: true };
+    }
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, Math.min(pollMs, Math.max(50, deadline - Date.now()))));
+  }
+}
+
+function readWorkPlanSpecFile(cwd: string, filePath: string): WorkPlanSpec {
+  const resolved = resolve(cwd, filePath);
+  let raw: string;
+  try {
+    raw = readFileSync(resolved, "utf8");
+  } catch (error) {
+    throw new ScoutCliError(`Could not read ${filePath}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new ScoutCliError(`Invalid JSON in ${filePath}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new ScoutCliError(`Spec file ${filePath} must contain a JSON object.`);
+  }
+  return parsed as WorkPlanSpec;
+}
+
 export async function runWorkCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
   const parsed = parseWorkCommandArgs(args);
   if (!parsed) {
@@ -539,6 +1008,131 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
 
   const brokerUrl = context.env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl();
   const socketPath = context.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || undefined;
+
+  if (parsed.action === "work_start") {
+    const baseSpec: Partial<WorkPlanSpec> = parsed.specFile
+      ? readWorkPlanSpecFile(context.cwd, parsed.specFile)
+      : {};
+    let brief = parsed.brief ?? baseSpec.brief;
+    if (parsed.briefFile) {
+      const resolvedBriefPath = resolve(context.cwd, parsed.briefFile);
+      try {
+        brief = readFileSync(resolvedBriefPath, "utf8").trim();
+      } catch (error) {
+        throw new ScoutCliError(`Could not read ${parsed.briefFile}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (!brief?.trim()) {
+      throw new ScoutCliError(`Work plan requires a non-empty brief.\n\n${WORK_COMMAND_HELP}`);
+    }
+
+    const spec: WorkPlanSpec = {
+      ...baseSpec,
+      brief: brief.trim(),
+      projectPath: parsed.projectPath ? resolve(context.cwd, parsed.projectPath) : (baseSpec.projectPath ?? context.cwd),
+      ...(parsed.title ? { title: parsed.title } : {}),
+      ...(parsed.mode ? { mode: parsed.mode } : {}),
+      ...(parsed.workers.length > 0 ? { workers: parsed.workers } : {}),
+      ...(parsed.synthesize !== undefined ? { synthesize: parsed.synthesize } : {}),
+      ...(parsed.lifecycle ? { lifecycle: parsed.lifecycle } : {}),
+      ...(parsed.representativePage ? { representativePage: parsed.representativePage } : {}),
+      ...(parsed.pages.length > 0 ? { pages: parsed.pages } : {}),
+      ...(parsed.channel ? { channel: parsed.channel } : {}),
+      ...(parsed.connectionId ? { connectionId: parsed.connectionId } : {}),
+      ...(parsed.baseSha ? { baseSha: parsed.baseSha } : {}),
+      ...(parsed.role ? { role: parsed.role } : {}),
+      ...(parsed.lead ? { lead: parsed.lead } : {}),
+      ...(parsed.runId ? { runId: parsed.runId } : {}),
+      ...(parsed.requestId ? { requestId: parsed.requestId } : {}),
+      ...(parsed.dryRun ? { dryRun: true } : {}),
+    };
+
+    const result = await requestScoutBrokerJson<WorkStartResponse>(brokerUrl, "/v1/work/start", {
+      method: "POST",
+      body: spec,
+      socketPath,
+      signal: AbortSignal.timeout(30_000),
+    });
+    context.output.writeValue(result, () => formatWorkStartReceipt(result));
+    return;
+  }
+
+  if (parsed.action === "work_list") {
+    const query = new URLSearchParams();
+    if (parsed.state) query.set("state", parsed.state);
+    if (parsed.mode) query.set("mode", parsed.mode);
+    const path = query.size > 0 ? `/v1/work/runs?${query.toString()}` : "/v1/work/runs";
+    const result = await requestScoutBrokerJson<{ runs: WorkRunSummary[] }>(brokerUrl, path, {
+      socketPath,
+      signal: AbortSignal.timeout(5_000),
+    });
+    const runs = parsed.swarmOnly
+      ? result.runs.filter((run) => run.topology.isSwarm)
+      : result.runs;
+    context.output.writeValue({ runs }, () => formatWorkRunsTable(runs));
+    return;
+  }
+
+  if (parsed.action === "work_status") {
+    try {
+      const detail = await requestScoutBrokerJson<WorkRunSummary>(
+        brokerUrl,
+        `/v1/work/runs/${encodeURIComponent(parsed.id)}`,
+        { socketPath, signal: AbortSignal.timeout(5_000) },
+      );
+      context.output.writeValue(detail, () => formatWorkRunDetail(detail));
+      return;
+    } catch (error) {
+      // Fall back to sweep status when the user passed a sweep runId directly.
+      const sweepDetail = await requestScoutBrokerJson<BrokerWorkSweepDetail>(
+        brokerUrl,
+        `/v1/work/sweeps/${encodeURIComponent(parsed.id)}`,
+        { socketPath, signal: AbortSignal.timeout(5_000) },
+      ).catch(() => null);
+      if (sweepDetail) {
+        context.output.writeValue(sweepDetail, () => formatSweepDetail(sweepDetail));
+        return;
+      }
+      throw error;
+    }
+  }
+
+  if (parsed.action === "work_wait") {
+    const { run, timedOut } = await waitForWorkRun(brokerUrl, parsed.id, {
+      timeoutSeconds: parsed.timeoutSeconds,
+      socketPath,
+      onUpdate: (snap) => {
+        context.stderr(`[work ${snap.workId}] ${snap.state} (${snap.topology.completedCount}/${snap.topology.memberCount} done)`);
+      },
+    });
+    context.output.writeValue({ ...run, timedOut }, () => {
+      const header = timedOut
+        ? `Timed out waiting for ${run.workId} (still ${run.state}; work continues running).\n`
+        : "";
+      return `${header}${formatWorkRunDetail(run)}`;
+    });
+    return;
+  }
+
+  if (parsed.action === "work_cancel") {
+    const result = await requestScoutBrokerJson<WorkCancelResponse>(
+      brokerUrl,
+      `/v1/work/${encodeURIComponent(parsed.id)}/cancel`,
+      {
+        method: "POST",
+        body: parsed.reason ? { reason: parsed.reason } : {},
+        socketPath,
+        signal: AbortSignal.timeout(10_000),
+      },
+    );
+    context.output.writeValue(result, () => {
+      const flightsNote = result.cancelledFlightIds.length > 0
+        ? ` (${result.cancelledFlightIds.length} active flight${result.cancelledFlightIds.length === 1 ? "" : "s"} cancelled)`
+        : "";
+      return `Cancelled ${result.workId}${flightsNote}.`;
+    });
+    return;
+  }
 
   if (parsed.action === "sweep_list") {
     const query = new URLSearchParams();

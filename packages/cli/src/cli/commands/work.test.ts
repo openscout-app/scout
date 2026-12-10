@@ -23,6 +23,9 @@ function captureContext(cwd: string, supportDir: string, outputMode: "plain" | "
       ...process.env,
       OPENSCOUT_SUPPORT_DIRECTORY: supportDir,
       OPENSCOUT_CONTROL_HOME: join(supportDir, "control-plane"),
+      OPENSCOUT_BROKER_URL: "http://127.0.0.1:1",
+      OPENSCOUT_BROKER_SOCKET_PATH: "",
+      OPENSCOUT_BROKER_SOCKET_ONLY: "",
     },
     stdout: (text) => stdout.push(text),
     stderr: (text) => stderr.push(text),
@@ -356,6 +359,216 @@ describe("scout work sweep CLI", () => {
           "a".repeat(64),
         ]),
       ).rejects.toThrow(/Stale sweep decision rejected/);
+    } finally {
+      globalThis.fetch = originalFetch;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("scout work --swarm / start / list / status / wait / cancel CLI", () => {
+  test("parses pure-boolean --swarm without swallowing the brief, plus relay, spec, list, wait, cancel, and approve", () => {
+    expect(parseWorkCommandArgs(["--swarm", "Review auth middleware"])).toMatchObject({
+      action: "work_start",
+      swarm: true,
+      brief: "Review auth middleware",
+      workers: [],
+    });
+
+    expect(
+      parseWorkCommandArgs([
+        "--swarm",
+        "--workers",
+        "codex/gpt-6.2-astra,opus",
+        "--synthesize",
+        "claude",
+        "--dry-run",
+        "Audit session tokens",
+      ]),
+    ).toMatchObject({
+      action: "work_start",
+      swarm: true,
+      workers: ["codex/gpt-6.2-astra", "opus"],
+      synthesize: "claude",
+      dryRun: true,
+      brief: "Audit session tokens",
+    });
+
+    expect(
+      parseWorkCommandArgs([
+        "start",
+        "--mode",
+        "relay",
+        "--worker",
+        "architect",
+        "--worker",
+        "worker",
+        "--no-synthesize",
+        "Build parser",
+      ]),
+    ).toMatchObject({
+      action: "work_start",
+      mode: "relay",
+      workers: ["architect", "worker"],
+      synthesize: false,
+      brief: "Build parser",
+    });
+
+    expect(parseWorkCommandArgs(["list", "--swarm", "--state", "active"])).toEqual({
+      action: "work_list",
+      swarmOnly: true,
+      mode: undefined,
+      state: "active",
+    });
+
+    expect(parseWorkCommandArgs(["status", "work-run-123"])).toEqual({
+      action: "work_status",
+      id: "work-run-123",
+    });
+
+    expect(parseWorkCommandArgs(["wait", "work-run-123", "--timeout", "45"])).toEqual({
+      action: "work_wait",
+      id: "work-run-123",
+      timeoutSeconds: 45,
+    });
+
+    expect(parseWorkCommandArgs(["cancel", "work-run-123", "--reason", "Superseded"])).toEqual({
+      action: "work_cancel",
+      id: "work-run-123",
+      reason: "Superseded",
+    });
+
+    expect(
+      parseWorkCommandArgs(["approve", "sweep-1", "--page", "/home", "--round", "1", "--proof", "a".repeat(64)]),
+    ).toMatchObject({
+      action: "sweep_approve",
+      runId: "sweep-1",
+      pageKey: "/home",
+      round: 1,
+    });
+  });
+
+  test("dispatches --swarm start, list, status, wait, and cancel over /v1/work/*", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-work-swarm-cli-"));
+    const supportDir = join(dir, "support");
+    const specPath = join(dir, "plan.json");
+    writeFileSync(
+      specPath,
+      JSON.stringify({ brief: "From spec file", mode: "panel", workers: ["codex", "claude"] }),
+      "utf8",
+    );
+
+    const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+    let waitPolls = 0;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      calls.push({ url, method, body });
+
+      if (url.endsWith("/v1/work/start") && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            dryRun: Boolean(body?.dryRun),
+            workId: "work-run-abc123",
+            runId: "run-abc123",
+            mode: "panel",
+            title: "From spec file",
+            brief: body?.brief ?? "From spec file",
+            projectPath: dir,
+            state: body?.dryRun ? "planned" : "active",
+            followUrl: "http://127.0.0.1:43120/work/work-run-abc123",
+            topology: {
+              kind: "swarm",
+              isSwarm: true,
+              rootWorkId: "work-run-abc123",
+              memberCount: 3,
+              activeCount: 2,
+              completedCount: 0,
+              failedCount: 0,
+              waitingCount: 1,
+              members: [],
+            },
+            workers: [
+              { index: 0, label: "codex", raw: "codex", stageRole: "worker", stageIndex: 0, resolutionSource: "runtime", harness: "codex", projectPath: dir, flightId: "flt-1", state: "queued" },
+              { index: 1, label: "claude", raw: "claude", stageRole: "worker", stageIndex: 0, resolutionSource: "runtime", harness: "claude", projectPath: dir, flightId: "flt-2", state: "queued" },
+            ],
+            synthesizer: { index: 2, label: "opus", raw: "opus", stageRole: "synthesizer", stageIndex: 1, resolutionSource: "profile", profile: "opus", harness: "claude", projectPath: dir, state: "planned" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      if (url.includes("/v1/work/runs/work-run-abc123") && method === "GET") {
+        waitPolls += 1;
+        return new Response(
+          JSON.stringify({
+            runId: "run-abc123",
+            workId: "work-run-abc123",
+            mode: "panel",
+            title: "From spec file",
+            brief: "From spec file",
+            projectPath: dir,
+            state: waitPolls >= 2 ? "completed" : "active",
+            followUrl: "http://127.0.0.1:43120/work/work-run-abc123",
+            topology: {
+              kind: "swarm",
+              isSwarm: true,
+              rootWorkId: "work-run-abc123",
+              memberCount: 2,
+              activeCount: waitPolls >= 2 ? 0 : 2,
+              completedCount: waitPolls >= 2 ? 2 : 0,
+              failedCount: 0,
+              waitingCount: 0,
+              members: [],
+            },
+            workers: [
+              { index: 0, label: "codex", raw: "codex", stageRole: "worker", stageIndex: 0, resolutionSource: "runtime", projectPath: dir, flightId: "flt-1", state: waitPolls >= 2 ? "completed" : "running" },
+            ],
+            synthesizer: { index: 1, label: "opus", raw: "opus", stageRole: "synthesizer", stageIndex: 1, resolutionSource: "profile", projectPath: dir, state: waitPolls >= 2 ? "completed" : "planned", output: waitPolls >= 2 ? "Final synthesis." : null },
+            createdAt: 1000,
+            updatedAt: 2000,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      if (url.endsWith("/v1/work/work-run-abc123/cancel") && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            workId: "work-run-abc123",
+            runId: "run-abc123",
+            state: "cancelled",
+            cancelledFlightIds: ["flt-1", "flt-2"],
+            alreadyTerminal: false,
+            reason: "Stop",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      return new Response(JSON.stringify({ runs: [] }), { status: 200, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+
+    try {
+      const startRun = captureContext(dir, supportDir, "plain");
+      startRun.context.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:43199";
+      await runWorkCommand(startRun.context, ["--spec", specPath, "--synthesize", "opus"]);
+      const out = startRun.stdout.join("");
+      expect(out).toContain("work-run-abc123");
+      expect(out).toContain("http://127.0.0.1:43120/work/work-run-abc123");
+      expect(calls[0]?.body).toMatchObject({ brief: "From spec file", synthesize: "opus" });
+
+      const waitRun = captureContext(dir, supportDir, "plain");
+      waitRun.context.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:43199";
+      await runWorkCommand(waitRun.context, ["wait", "work-run-abc123", "--timeout", "10"]);
+      expect(waitRun.stdout.join("")).toContain("Final synthesis.");
+
+      const cancelRun = captureContext(dir, supportDir, "plain");
+      cancelRun.context.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:43199";
+      await runWorkCommand(cancelRun.context, ["cancel", "work-run-abc123", "--reason", "Stop"]);
+      expect(cancelRun.stdout.join("")).toContain("Cancelled work-run-abc123 (2 active flights cancelled)");
     } finally {
       globalThis.fetch = originalFetch;
       rmSync(dir, { recursive: true, force: true });

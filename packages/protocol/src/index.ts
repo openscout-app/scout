@@ -18,6 +18,7 @@ export * from "./channel-membership.js";
 export * from "./channel-reception.js";
 export * from "./collaboration.js";
 export * from "./work-lifecycle.js";
+export * from "./work-plan.js";
 export * from "./work-topology.js";
 export * from "./derived-records.js";
 export * from "./boards.js";

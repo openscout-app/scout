@@ -1,0 +1,2366 @@
+import { createHash, randomUUID } from "node:crypto";
+import {
+  deriveWorkPlanTitle,
+  deriveWorkTopology,
+  inferWorkPlanMode,
+  normalizeWorkTopologyPhase,
+  parseWorkWorkerSpec,
+  type CollaborationRecord,
+  type FlightRecord,
+  type InvocationRequest,
+  type ScoutDeliverRequest,
+  type ScoutDeliverResponse,
+  type ScoutRouteTarget,
+  type WorkCancelResponse,
+  type WorkItemRecord,
+  type WorkPlanMode,
+  type WorkPlanResolvedWorker,
+  type WorkPlanRunState,
+  type WorkPlanSpec,
+  type WorkPlanWorkerState,
+  type WorkRunSummary,
+  type WorkStartResponse,
+  type WorkTopology,
+  type WorkTopologyMember,
+} from "@openscout/protocol";
+
+import type { BrokerWorkSweepService } from "./broker-work-sweeps.js";
+import type { DesignSweepParams } from "./vercel-board/design-sweep.js";
+import type { WorkRunStore, WorkRunRecord, WorkRunState } from "./work-evidence.js";
+
+const WORK_PLAN_LIFECYCLE_PREFIX = "scout.work.";
+const PROFILE_DEFAULT_HARNESS: Record<string, string> = {
+  opus: "claude",
+  fable: "claude",
+  kimi: "kimi",
+  grok: "grok",
+  carbon: "antigravity",
+  neon: "antigravity",
+  antigravity: "antigravity",
+  opencode: "opencode",
+  oc: "opencode",
+};
+
+interface PersistedWorkPlanParams {
+  version: 1;
+  kind: "work_plan";
+  mode: WorkPlanMode;
+  title: string;
+  brief: string;
+  projectPath: string;
+  requesterId: string;
+  requestId: string | null;
+  requestFingerprint: string;
+  workers: WorkPlanResolvedWorker[];
+  synthesizer: WorkPlanResolvedWorker | null;
+  synthesisDispatched: boolean;
+  failed: boolean;
+  cancelReason: string | null;
+  rootTerminalSynced?: "done" | "cancelled" | null;
+}
+
+export interface WorkOrchestratorCrewResolution {
+  role: string;
+  harness: string;
+  model?: string | null;
+  reasoningEffort?: string | null;
+  host?: string | null;
+}
+
+export interface BrokerWorkOrchestratorDeps {
+  nodeId: string;
+  operatorActorId: string;
+  runs: WorkRunStore;
+  workSweeps?: BrokerWorkSweepService;
+  defaultProjectPath?: () => string;
+  followUrlBase?: () => string;
+  acceptDelivery: (request: ScoutDeliverRequest) => Promise<ScoutDeliverResponse>;
+  cancelFlight?: (flightId: string, reason: string) => Promise<boolean>;
+  upsertWorkItem?: (record: WorkItemRecord) => Promise<void>;
+  getWorkItem?: (workId: string) => CollaborationRecord | undefined;
+  getFlight?: (flightId: string) => FlightRecord | undefined;
+  readFlightReply?: (flight: FlightRecord, invocation?: InvocationRequest) => Promise<string | null> | string | null;
+  resolveCrewRole?: (role: string, projectPath: string) => Promise<WorkOrchestratorCrewResolution | null>;
+  listConfiguredCrewRoles?: (projectPath: string) => Promise<WorkOrchestratorCrewResolution[]>;
+  listReadyHarnesses?: (projectPath: string) => Promise<string[]>;
+  now?: () => number;
+}
+
+export type DaemonFlightSessionInterruptDisposition = "not_needed" | "interrupt" | "unavailable";
+
+export interface DaemonWorkFlightCancellerDeps {
+  getFlight: (flightId: string) => FlightRecord | undefined;
+  getCurrentFlightForInvocation: (invocationId: string) => FlightRecord | undefined;
+  getInvocation: (invocationId: string) => InvocationRequest | undefined;
+  persistFlight: (flight: FlightRecord, guard: () => boolean) => Promise<unknown>;
+  interruptFlightSession: (invocation: InvocationRequest, flight: FlightRecord) => Promise<boolean>;
+  /**
+   * Classifies whether a flight's underlying session needs interruption:
+   * - `"not_needed"`: queued/waking, no session ID, or confirmed non-interruptible transport
+   * - `"interrupt"`: live interruptible session is reachable now
+   * - `"unavailable"`: running flight has a session ID whose endpoint is currently unreachable (keep pending)
+   */
+  classifySessionInterrupt?: (
+    invocation: InvocationRequest,
+    flight: FlightRecord,
+  ) => DaemonFlightSessionInterruptDisposition;
+  now?: () => number;
+}
+
+function isTerminalFlightStateName(state: string): boolean {
+  return state === "completed" || state === "failed" || state === "cancelled";
+}
+
+/**
+ * Daemon-side flight canceller for `BrokerWorkOrchestrator`.
+ * Tracks session interruption separately from journal cancellation
+ * (`metadata.workPlanSessionInterrupted`) so an unavailable endpoint or a
+ * throwing/false session interruption stays pending from the first cancel
+ * and is retried on the next `cancel()`.
+ */
+export function createDaemonWorkFlightCanceller(
+  deps: DaemonWorkFlightCancellerDeps,
+): (flightId: string, reason: string) => Promise<boolean> {
+  const now = deps.now ?? (() => Date.now());
+
+  return async (flightId: string, reason: string): Promise<boolean> => {
+    const flight = deps.getFlight(flightId);
+    if (!flight) return false;
+    if (flight.state === "completed" || flight.state === "failed") return false;
+
+    const invocation = deps.getInvocation(flight.invocationId);
+    const classify = (inv: InvocationRequest | undefined, flt: FlightRecord): DaemonFlightSessionInterruptDisposition => {
+      if (!inv) return "unavailable";
+      return deps.classifySessionInterrupt ? deps.classifySessionInterrupt(inv, flt) : "interrupt";
+    };
+
+    // Retry path: journal already marked cancelled, but session interruption never confirmed.
+    // Keep cleanup pending while the endpoint is unavailable or interruption fails.
+    if (flight.state === "cancelled") {
+      if (flight.metadata?.workPlanSessionInterrupted === true) {
+        return false;
+      }
+      if (!invocation) {
+        return false;
+      }
+      const disposition = classify(invocation, flight);
+      if (disposition === "unavailable") {
+        return false;
+      }
+      if (disposition === "interrupt") {
+        const interrupted = await deps.interruptFlightSession(invocation, flight);
+        if (!interrupted) {
+          return false;
+        }
+      }
+      const stillCancelled = () => {
+        const cur = deps.getCurrentFlightForInvocation(flight.invocationId);
+        return Boolean(cur?.id === flight.id && cur.state === "cancelled");
+      };
+      await deps.persistFlight({
+        ...flight,
+        metadata: {
+          ...flight.metadata,
+          workPlanSessionInterrupted: true,
+        },
+      }, stillCancelled);
+      return true;
+    }
+
+    const disposition = invocation
+      ? classify(invocation, flight)
+      : (flight.state === "queued" || flight.state === "waking" ? "not_needed" : "unavailable");
+    const stillThisFlight = () => {
+      const current = deps.getCurrentFlightForInvocation(flight.invocationId);
+      return Boolean(current?.id === flight.id && !isTerminalFlightStateName(current.state));
+    };
+
+    await deps.persistFlight({
+      ...flight,
+      state: "cancelled",
+      completedAt: now(),
+      error: reason,
+      summary: reason,
+      metadata: {
+        ...flight.metadata,
+        workPlanSessionInterrupted: disposition === "not_needed",
+      },
+    }, stillThisFlight);
+
+    const current = deps.getCurrentFlightForInvocation(flight.invocationId);
+    if (current?.id !== flight.id || current.state !== "cancelled") {
+      return false;
+    }
+    if (disposition === "not_needed") {
+      return true;
+    }
+    if (disposition === "unavailable" || !invocation) {
+      return false;
+    }
+
+    const interrupted = await deps.interruptFlightSession(invocation, flight);
+    if (!interrupted) {
+      return false;
+    }
+
+    const stillCancelled = () => {
+      const cur = deps.getCurrentFlightForInvocation(flight.invocationId);
+      return Boolean(cur?.id === flight.id && cur.state === "cancelled");
+    };
+    await deps.persistFlight({
+      ...current,
+      metadata: {
+        ...current.metadata,
+        workPlanSessionInterrupted: true,
+      },
+    }, stillCancelled);
+    return true;
+  };
+}
+
+function sha256Hex(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function makeHttpError(status: number, message: string, code?: string): Error {
+  return Object.assign(new Error(message), { status, ...(code ? { code } : {}) });
+}
+
+function isPersistedWorkPlanParams(raw: Record<string, unknown>): raw is Record<string, unknown> & PersistedWorkPlanParams {
+  return raw.kind === "work_plan" && raw.version === 1 && Array.isArray(raw.workers);
+}
+
+function defaultFollowUrlBase(): string {
+  const configured =
+    process.env.OPENSCOUT_WEB_PUBLIC_ORIGIN?.trim()
+    || process.env.OPENSCOUT_WEB_URL?.trim()
+    || "http://127.0.0.1:43120";
+  return configured.replace(/\/+$/, "");
+}
+
+function buildWorkFollowUrl(base: string, workId: string): string {
+  return `${base.replace(/\/+$/, "")}/work/${encodeURIComponent(workId)}`;
+}
+
+function fingerprintSpec(
+  spec: WorkPlanSpec,
+  mode: WorkPlanMode,
+  projectPath: string,
+  requesterId: string,
+): string {
+  return sha256Hex(JSON.stringify({
+    brief: spec.brief.trim(),
+    title: spec.title?.trim() ?? null,
+    mode,
+    projectPath,
+    requesterId,
+    runId: spec.runId?.trim() || null,
+    workers: spec.workers ?? null,
+    synthesize: spec.synthesize ?? null,
+    items: spec.items ?? null,
+    concurrency: spec.concurrency ?? null,
+    worktrees: spec.worktrees ?? null,
+    lifecycle: spec.lifecycle?.trim() || null,
+    representativePage: spec.representativePage?.trim() || null,
+    pages: spec.pages ?? null,
+    channel: spec.channel?.trim() || null,
+    connectionId: spec.connectionId?.trim() || null,
+    baseSha: spec.baseSha?.trim() || null,
+    role: spec.role?.trim() || null,
+    lead: spec.lead?.trim() || null,
+  }));
+}
+
+function memberToTopologyMember(member: WorkPlanResolvedWorker): WorkTopologyMember {
+  const phase = normalizeWorkTopologyPhase(member.state === "planned" ? "queued" : member.state);
+  const terminal = phase === "completed" || phase === "failed" || phase === "cancelled";
+  return {
+    flightId: member.flightId ?? null,
+    workId: member.workId ?? null,
+    label: member.label,
+    agentId: member.agentTarget ?? null,
+    harness: member.harness ?? member.profile ?? null,
+    role: member.stageRole === "synthesizer" ? "synthesizer" : (member.role ?? member.stageRole),
+    state: member.state,
+    phase,
+    terminal,
+    summary: member.summary ?? null,
+    error: member.error ?? null,
+    startedAt: member.startedAt ?? null,
+    completedAt: member.completedAt ?? null,
+  };
+}
+
+function deriveRunTopology(
+  rootWorkId: string,
+  mode: WorkPlanMode,
+  workers: readonly WorkPlanResolvedWorker[],
+  synthesizer: WorkPlanResolvedWorker | null,
+): WorkTopology {
+  const all = synthesizer ? [...workers, synthesizer] : [...workers];
+  return deriveWorkTopology({
+    rootWorkId,
+    hasChildWorkItems: mode !== "relay" || all.length > 1,
+    members: all.map(memberToTopologyMember),
+  });
+}
+
+function workerLabelFor(
+  parsed: ReturnType<typeof parseWorkWorkerSpec>,
+  resolved: { harness?: string | null; model?: string | null; profile?: string | null; role?: string | null; agentTarget?: string | null },
+): string {
+  if (parsed.label) return parsed.label;
+  if (resolved.role) return resolved.role;
+  if (resolved.profile) return resolved.profile;
+  if (resolved.agentTarget) return resolved.agentTarget;
+  if (resolved.harness && resolved.model) return `${resolved.harness}/${resolved.model}`;
+  return resolved.harness ?? parsed.raw;
+}
+
+function buildDeliveryTargetAndExecution(
+  worker: WorkPlanResolvedWorker,
+): { target: ScoutRouteTarget; execution?: ScoutDeliverRequest["execution"] } {
+  if (worker.agentTarget) {
+    return {
+      target: { kind: "agent_label", label: worker.agentTarget },
+      ...(worker.harness || worker.model || worker.reasoningEffort
+        ? {
+            execution: {
+              ...(worker.harness ? { harness: worker.harness as never } : {}),
+              ...(worker.model ? { model: worker.model } : {}),
+              ...(worker.reasoningEffort ? { reasoningEffort: worker.reasoningEffort } : {}),
+              session: "new",
+            },
+          }
+        : {}),
+    };
+  }
+
+  if (worker.profile && !worker.host) {
+    return {
+      target: {
+        kind: "runtime_profile",
+        profile: worker.profile,
+        projectPath: worker.projectPath,
+        ...(worker.reasoningEffort ? { reasoningEffort: worker.reasoningEffort } : {}),
+      },
+      execution: {
+        ...(worker.reasoningEffort ? { reasoningEffort: worker.reasoningEffort } : {}),
+        session: "new",
+      },
+    };
+  }
+
+  const effectiveHarness =
+    worker.harness
+    || (worker.profile ? PROFILE_DEFAULT_HARNESS[worker.profile.toLowerCase()] : undefined);
+
+  return {
+    target: {
+      kind: "project_path",
+      projectPath: worker.projectPath,
+      ...(worker.host ? { host: worker.host } : {}),
+    },
+    execution: {
+      ...(effectiveHarness ? { harness: effectiveHarness as never } : {}),
+      ...(worker.model ? { model: worker.model } : {}),
+      ...(worker.reasoningEffort ? { reasoningEffort: worker.reasoningEffort } : {}),
+      session: "new",
+    },
+  };
+}
+
+function buildPanelWorkerPrompt(brief: string, worker: WorkPlanResolvedWorker, totalWorkers: number): string {
+  return [
+    brief.trim(),
+    "",
+    `[Scout Swarm Panel · Worker ${worker.index + 1}/${totalWorkers} (${worker.label})]`,
+    "Work independently without assuming what other reviewers or workers say. Return your candid findings and concrete recommendation.",
+  ].join("\n");
+}
+
+function buildSynthesisPrompt(brief: string, workers: readonly WorkPlanResolvedWorker[]): string {
+  const sections = workers.map((worker, idx) => {
+    const statusLine = `status=${worker.state}` + (worker.harness ? ` harness=${worker.harness}` : "");
+    const body =
+      worker.output?.trim()
+      || worker.summary?.trim()
+      || (worker.error ? `ERROR: ${worker.error}` : "(no output recorded)");
+    return [
+      `### Worker ${idx + 1}: ${worker.label} (${statusLine})`,
+      body,
+    ].join("\n");
+  });
+
+  return [
+    "You are synthesizing independent responses from a Scout panel.",
+    "Preserve real disagreements explicitly instead of flattening them, call out consensus points, and close with a concrete recommended next step.",
+    "",
+    "## Original Brief",
+    brief.trim(),
+    "",
+    "## Verbatim Worker Responses",
+    sections.join("\n\n"),
+  ].join("\n");
+}
+
+function buildRelayStagePrompt(
+  brief: string,
+  stage: WorkPlanResolvedWorker,
+  priorStages: readonly WorkPlanResolvedWorker[],
+  totalStages: number,
+): string {
+  if (priorStages.length === 0) {
+    return [
+      brief.trim(),
+      "",
+      `[Scout Relay · Stage 1/${totalStages} (${stage.label})]`,
+      "Complete your stage clearly so the next specialist stage can build directly on your output.",
+    ].join("\n");
+  }
+
+  const history = priorStages.map((prev, idx) => {
+    const body = prev.output?.trim() || prev.summary?.trim() || "(no output recorded)";
+    return `### Stage ${idx + 1}: ${prev.label}\n${body}`;
+  });
+
+  return [
+    brief.trim(),
+    "",
+    `[Scout Relay · Stage ${stage.stageIndex + 1}/${totalStages} (${stage.label})]`,
+    "Build on the prior stage outputs below and return your stage's concrete deliverables.",
+    "",
+    "## Prior Stage Outputs",
+    history.join("\n\n"),
+  ].join("\n");
+}
+
+function runStateOf(run: WorkRunRecord, params: PersistedWorkPlanParams): WorkPlanRunState {
+  if (run.state === "cancelled") return "cancelled";
+  if (run.state === "paused") return "paused";
+  if (run.state === "completed") return params.failed ? "failed" : "completed";
+  return "active";
+}
+
+function isTerminalWorkerState(state: WorkPlanWorkerState): boolean {
+  return state === "completed" || state === "failed" || state === "cancelled";
+}
+
+/**
+ * Runtime orchestrator backing `POST /v1/work/start`, `GET /v1/work/runs*`,
+ * and `POST /v1/work/:id/cancel`. Persists multi-agent runs in `work_runs`,
+ * dispatches child asks via `deliveryAcceptanceService`, and advances fan-in
+ * synthesis and sequential relay stages atomically on flight completion.
+ */
+export class BrokerWorkOrchestrator {
+  private readonly now: () => number;
+  private readonly runLocks = new Map<string, Promise<unknown>>();
+  private readonly inFlightRequests = new Map<string, { fingerprint: string; promise: Promise<WorkStartResponse> }>();
+  private readonly startingRuns = new Map<string, Promise<unknown>>();
+  private readonly cancelRequestedCounts = new Map<string, number>();
+
+  constructor(private readonly deps: BrokerWorkOrchestratorDeps) {
+    this.now = deps.now ?? (() => Date.now());
+  }
+
+  private markCancelRequested(runId: string): void {
+    this.cancelRequestedCounts.set(runId, (this.cancelRequestedCounts.get(runId) ?? 0) + 1);
+  }
+
+  private unmarkCancelRequested(runId: string): void {
+    const next = (this.cancelRequestedCounts.get(runId) ?? 1) - 1;
+    if (next <= 0) {
+      this.cancelRequestedCounts.delete(runId);
+    } else {
+      this.cancelRequestedCounts.set(runId, next);
+    }
+  }
+
+  private isCancelRequested(runId: string): boolean {
+    return (this.cancelRequestedCounts.get(runId) ?? 0) > 0;
+  }
+
+  private followUrl(workId: string): string {
+    const base = this.deps.followUrlBase?.() ?? defaultFollowUrlBase();
+    return buildWorkFollowUrl(base, workId);
+  }
+
+  private async withRunLock<T>(runId: string, fn: () => Promise<T>): Promise<T> {
+    const prior = this.runLocks.get(runId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const chain = prior.catch(() => undefined).then(() => gate);
+    this.runLocks.set(runId, chain);
+    await prior.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.runLocks.get(runId) === chain) {
+        this.runLocks.delete(runId);
+      }
+    }
+  }
+
+  private async resolveSingleWorker(
+    rawToken: string,
+    options: {
+      index: number;
+      stageRole: "worker" | "synthesizer" | "stage";
+      stageIndex: number;
+      projectPath: string;
+    },
+  ): Promise<WorkPlanResolvedWorker> {
+    let parsed: ReturnType<typeof parseWorkWorkerSpec>;
+    try {
+      parsed = parseWorkWorkerSpec(rawToken);
+    } catch (error) {
+      throw makeHttpError(400, error instanceof Error ? error.message : String(error), "invalid_worker_spec");
+    }
+
+    if (parsed.kind === "role" && parsed.role) {
+      const crew = await this.deps.resolveCrewRole?.(parsed.role, options.projectPath);
+      if (!crew) {
+        throw makeHttpError(
+          400,
+          `Crew role "${parsed.role}" is not configured. Bind it with "scout crew set ${parsed.role} <runtime>" or pass a harness/profile (e.g. codex, claude, opus).`,
+          "unknown_crew_role",
+        );
+      }
+      return {
+        index: options.index,
+        label: workerLabelFor(parsed, { role: crew.role, harness: crew.harness, model: crew.model }),
+        raw: parsed.raw,
+        stageRole: options.stageRole,
+        stageIndex: options.stageIndex,
+        resolutionSource: "crew",
+        role: crew.role,
+        profile: null,
+        harness: crew.harness,
+        model: crew.model ?? null,
+        reasoningEffort: crew.reasoningEffort ?? null,
+        host: parsed.host ?? crew.host ?? null,
+        agentTarget: null,
+        projectPath: options.projectPath,
+        workId: null,
+        invocationId: null,
+        flightId: null,
+        state: "planned",
+      };
+    }
+
+    if (parsed.kind === "profile") {
+      return {
+        index: options.index,
+        label: workerLabelFor(parsed, { profile: parsed.profile }),
+        raw: parsed.raw,
+        stageRole: options.stageRole,
+        stageIndex: options.stageIndex,
+        resolutionSource: "profile",
+        role: null,
+        profile: parsed.profile ?? null,
+        harness: parsed.profile ? (PROFILE_DEFAULT_HARNESS[parsed.profile] ?? null) : null,
+        model: null,
+        reasoningEffort: null,
+        host: parsed.host ?? null,
+        agentTarget: null,
+        projectPath: options.projectPath,
+        workId: null,
+        invocationId: null,
+        flightId: null,
+        state: "planned",
+      };
+    }
+
+    if (parsed.kind === "agent") {
+      return {
+        index: options.index,
+        label: workerLabelFor(parsed, { agentTarget: parsed.agentTarget }),
+        raw: parsed.raw,
+        stageRole: options.stageRole,
+        stageIndex: options.stageIndex,
+        resolutionSource: "agent",
+        role: null,
+        profile: null,
+        harness: null,
+        model: null,
+        reasoningEffort: null,
+        host: null,
+        agentTarget: parsed.agentTarget ?? null,
+        projectPath: options.projectPath,
+        workId: null,
+        invocationId: null,
+        flightId: null,
+        state: "planned",
+      };
+    }
+
+    return {
+      index: options.index,
+      label: workerLabelFor(parsed, { harness: parsed.harness, model: parsed.model }),
+      raw: parsed.raw,
+      stageRole: options.stageRole,
+      stageIndex: options.stageIndex,
+      resolutionSource: "runtime",
+      role: null,
+      profile: null,
+      harness: parsed.harness ?? null,
+      model: parsed.model ?? null,
+      reasoningEffort: parsed.reasoningEffort ?? null,
+      host: parsed.host ?? null,
+      agentTarget: null,
+      projectPath: options.projectPath,
+      workId: null,
+      invocationId: null,
+      flightId: null,
+      state: "planned",
+    };
+  }
+
+  private async autoResolveWorkers(
+    mode: "panel" | "relay",
+    projectPath: string,
+    warnings: string[],
+  ): Promise<{ workers: WorkPlanResolvedWorker[]; defaultSynthesizer: WorkPlanResolvedWorker | null }> {
+    const crewRoles = (await this.deps.listConfiguredCrewRoles?.(projectPath).catch(() => [])) ?? [];
+    const workers: WorkPlanResolvedWorker[] = [];
+    const stageRole = mode === "relay" ? "stage" : "worker";
+
+    if (crewRoles.length >= 2) {
+      const selected = crewRoles.slice(0, 3);
+      for (let i = 0; i < selected.length; i += 1) {
+        const entry = selected[i]!;
+        workers.push({
+          index: i,
+          label: entry.role,
+          raw: entry.role,
+          stageRole,
+          stageIndex: mode === "relay" ? i : 0,
+          resolutionSource: "auto",
+          role: entry.role,
+          profile: null,
+          harness: entry.harness,
+          model: entry.model ?? null,
+          reasoningEffort: entry.reasoningEffort ?? null,
+          host: entry.host ?? null,
+          agentTarget: null,
+          projectPath,
+          workId: null,
+          invocationId: null,
+          flightId: null,
+          state: "planned",
+        });
+      }
+    } else {
+      const readyHarnesses = (await this.deps.listReadyHarnesses?.(projectPath).catch(() => [])) ?? [];
+      const distinct = Array.from(new Set(readyHarnesses.map((h) => h.trim().toLowerCase()).filter(Boolean)));
+      if (distinct.length === 0) {
+        throw makeHttpError(
+          400,
+          "No configured crew roles or ready harnesses found. Pass --workers <codex,claude,...> or configure roles with \"scout crew set\".",
+          "no_workers_available",
+        );
+      }
+      const selected = distinct.slice(0, 3);
+      if (selected.length === 1) {
+        warnings.push(`Only one ready harness (${selected[0]}) was detected; pass --workers to target additional runtimes or hosts.`);
+      }
+      for (let i = 0; i < selected.length; i += 1) {
+        const harness = selected[i]!;
+        workers.push({
+          index: i,
+          label: harness,
+          raw: harness,
+          stageRole,
+          stageIndex: mode === "relay" ? i : 0,
+          resolutionSource: "auto",
+          role: null,
+          profile: null,
+          harness,
+          model: null,
+          reasoningEffort: null,
+          host: null,
+          agentTarget: null,
+          projectPath,
+          workId: null,
+          invocationId: null,
+          flightId: null,
+          state: "planned",
+        });
+      }
+    }
+
+    let defaultSynthesizer: WorkPlanResolvedWorker | null = null;
+    if (mode === "panel" && workers.length >= 2) {
+      const synthCrew = crewRoles.find((r) => r.role === "architect" || r.role === "advisor") ?? crewRoles[0];
+      if (synthCrew) {
+        defaultSynthesizer = {
+          index: workers.length,
+          label: `synthesizer (${synthCrew.role})`,
+          raw: synthCrew.role,
+          stageRole: "synthesizer",
+          stageIndex: 1,
+          resolutionSource: "auto",
+          role: synthCrew.role,
+          profile: null,
+          harness: synthCrew.harness,
+          model: synthCrew.model ?? null,
+          reasoningEffort: synthCrew.reasoningEffort ?? null,
+          host: synthCrew.host ?? null,
+          agentTarget: null,
+          projectPath,
+          workId: null,
+          invocationId: null,
+          flightId: null,
+          state: "planned",
+        };
+      } else {
+        const first = workers[0]!;
+        defaultSynthesizer = {
+          index: workers.length,
+          label: `synthesizer (${first.label})`,
+          raw: first.raw,
+          stageRole: "synthesizer",
+          stageIndex: 1,
+          resolutionSource: "auto",
+          role: null,
+          profile: first.profile ?? null,
+          harness: first.harness ?? null,
+          model: first.model ?? null,
+          reasoningEffort: first.reasoningEffort ?? null,
+          host: first.host ?? null,
+          agentTarget: first.agentTarget ?? null,
+          projectPath,
+          workId: null,
+          invocationId: null,
+          flightId: null,
+          state: "planned",
+        };
+      }
+    }
+
+    return { workers, defaultSynthesizer };
+  }
+
+  private findRunByRequestId(requestId: string): { run: WorkRunRecord; params: PersistedWorkPlanParams } | null {
+    for (const run of this.deps.runs.listRuns()) {
+      if (!isPersistedWorkPlanParams(run.params)) continue;
+      if (run.params.requestId === requestId) {
+        return { run, params: run.params };
+      }
+    }
+    return null;
+  }
+
+  private findSweepByRequestId(requestId: string): { run: WorkRunRecord; params: DesignSweepParams } | null {
+    if (!this.deps.workSweeps) return null;
+    for (const item of this.deps.workSweeps.list()) {
+      if (item.params.requestId === requestId) {
+        return { run: item.run, params: item.params };
+      }
+    }
+    return null;
+  }
+
+  private needsWorkerDispatch(worker: WorkPlanResolvedWorker | undefined): boolean {
+    if (!worker) return false;
+    return worker.state === "planned" || (worker.state === "queued" && !worker.flightId);
+  }
+
+  private hasUnstartedInitialWork(run: WorkRunRecord, params: PersistedWorkPlanParams): boolean {
+    if (run.state !== "active") return false;
+    if (params.mode === "panel") {
+      return params.workers.some((worker) => this.needsWorkerDispatch(worker));
+    }
+    if (params.mode === "relay") {
+      return this.needsWorkerDispatch(params.workers[0]);
+    }
+    return false;
+  }
+
+  private findPendingRelayStageIndex(params: PersistedWorkPlanParams): number {
+    if (params.mode !== "relay") return -1;
+    for (let i = 0; i < params.workers.length; i += 1) {
+      const worker = params.workers[i]!;
+      if (worker.state === "completed") continue;
+      if (this.needsWorkerDispatch(worker)) return i;
+      return -1;
+    }
+    return -1;
+  }
+
+  private hasPendingPanelSynthesis(params: PersistedWorkPlanParams): boolean {
+    if (params.mode !== "panel") return false;
+    if (!params.workers.every((worker) => isTerminalWorkerState(worker.state))) return false;
+    if (!params.workers.some((worker) => worker.state === "completed")) return false;
+    if (!params.synthesizer) return true;
+    return !params.synthesisDispatched || this.needsWorkerDispatch(params.synthesizer);
+  }
+
+  private hasPendingCancelWork(run: WorkRunRecord, params: PersistedWorkPlanParams): boolean {
+    if (params.workers.some((worker) => !isTerminalWorkerState(worker.state))) return true;
+    if (params.synthesizer && !isTerminalWorkerState(params.synthesizer.state)) return true;
+    if (this.deps.getWorkItem && this.deps.getWorkItem(run.rootWorkId)?.state === "working") return true;
+    return false;
+  }
+
+  private toSweepSummary(run: WorkRunRecord, params: DesignSweepParams): WorkRunSummary {
+    const title = params.title?.trim() || deriveWorkPlanTitle(params.brief || run.id);
+    const calibrationOpen = params.calibrationOpenedAt !== null;
+    const workers: WorkPlanResolvedWorker[] = params.pages.map((page, index) => {
+      const isRep = page.pageKey === params.representativePage;
+      let state: WorkPlanWorkerState;
+      if (run.state === "cancelled") {
+        state = "cancelled";
+      } else if (run.state === "completed") {
+        state = "completed";
+      } else if (isRep) {
+        state = calibrationOpen ? "completed" : "running";
+      } else {
+        state = calibrationOpen ? "running" : "queued";
+      }
+      return {
+        index,
+        label: page.title || page.route || page.pageKey,
+        raw: page.pageKey,
+        stageRole: "page",
+        stageIndex: isRep ? 0 : 1,
+        resolutionSource: "auto",
+        role: isRep ? "representative" : "sibling",
+        profile: null,
+        harness: null,
+        model: null,
+        reasoningEffort: null,
+        host: null,
+        agentTarget: null,
+        projectPath: params.repoRoot,
+        workId: page.workId,
+        invocationId: null,
+        flightId: null,
+        state,
+      };
+    });
+
+    const topology = deriveWorkTopology({
+      rootWorkId: run.rootWorkId,
+      sweepRunId: run.id,
+      boardChannel: params.channel,
+      hasChildWorkItems: true,
+      members: workers.map(memberToTopologyMember),
+    });
+
+    const runState: WorkPlanRunState =
+      run.state === "cancelled"
+        ? "cancelled"
+        : run.state === "paused"
+          ? "paused"
+          : run.state === "completed"
+            ? "completed"
+            : "active";
+
+    return {
+      runId: run.id,
+      workId: run.rootWorkId,
+      mode: "sweep",
+      title,
+      brief: params.brief,
+      projectPath: params.repoRoot,
+      state: runState,
+      followUrl: this.followUrl(run.rootWorkId),
+      topology,
+      workers,
+      synthesizer: null,
+      createdAt: run.createdAt,
+      updatedAt: run.updatedAt,
+    };
+  }
+
+  private findRunByIdOrWorkId(id: string): { run: WorkRunRecord; params: PersistedWorkPlanParams } | null {
+    const direct = this.deps.runs.getRun(id);
+    if (direct && isPersistedWorkPlanParams(direct.params)) {
+      return { run: direct, params: direct.params };
+    }
+    const byWork = this.deps.runs.listRuns({ rootWorkId: id });
+    for (const run of byWork) {
+      if (isPersistedWorkPlanParams(run.params)) {
+        return { run, params: run.params };
+      }
+    }
+    return null;
+  }
+
+  private toSummary(run: WorkRunRecord, params: PersistedWorkPlanParams): WorkRunSummary {
+    // Refresh live flight states from the runtime registry when available.
+    const refreshWorker = (worker: WorkPlanResolvedWorker): WorkPlanResolvedWorker => {
+      if (!worker.flightId || !this.deps.getFlight) return worker;
+      const live = this.deps.getFlight(worker.flightId);
+      if (!live) return worker;
+      if (live.state === "cancelled" && live.metadata?.workPlanSessionInterrupted === false) {
+        return worker;
+      }
+      const phase = normalizeWorkTopologyPhase(live.state);
+      return {
+        ...worker,
+        state: phase as WorkPlanWorkerState,
+        summary: live.summary ?? worker.summary ?? null,
+        error: live.error ?? worker.error ?? null,
+        startedAt: live.startedAt ?? worker.startedAt ?? null,
+        completedAt: live.completedAt ?? worker.completedAt ?? null,
+      };
+    };
+
+    const workers = params.workers.map(refreshWorker);
+    const synthesizer = params.synthesizer ? refreshWorker(params.synthesizer) : null;
+    const topology = deriveRunTopology(run.rootWorkId, params.mode, workers, synthesizer);
+    return {
+      runId: run.id,
+      workId: run.rootWorkId,
+      mode: params.mode,
+      title: params.title,
+      brief: params.brief,
+      projectPath: params.projectPath,
+      state: runStateOf(run, params),
+      followUrl: this.followUrl(run.rootWorkId),
+      topology,
+      workers,
+      synthesizer,
+      createdAt: run.createdAt,
+      updatedAt: run.updatedAt,
+    };
+  }
+
+  private async upsertRootWorkItem(input: {
+    workId: string;
+    runId: string;
+    mode: WorkPlanMode;
+    title: string;
+    brief: string;
+    requesterId: string;
+    state: WorkItemRecord["state"];
+    summary?: string | null;
+    createdAt: number;
+    updatedAt: number;
+  }): Promise<void> {
+    if (!this.deps.upsertWorkItem) return;
+    const existing = this.deps.getWorkItem?.(input.workId);
+    const baseMeta = existing?.metadata ?? {};
+    const record: WorkItemRecord = {
+      id: input.workId,
+      kind: "work_item",
+      title: input.title,
+      summary: input.summary ?? input.brief,
+      createdById: existing?.createdById ?? input.requesterId,
+      ownerId: existing?.ownerId ?? input.requesterId,
+      state: input.state,
+      acceptanceState: "none",
+      priority: existing?.priority ?? "normal",
+      labels: Array.from(new Set([...(existing?.labels ?? []), "swarm", input.mode])),
+      createdAt: existing?.createdAt ?? input.createdAt,
+      updatedAt: input.updatedAt,
+      metadata: {
+        ...baseMeta,
+        workPlanRunId: input.runId,
+        workPlanMode: input.mode,
+      },
+    };
+    await this.deps.upsertWorkItem(record);
+  }
+
+  private async dispatchWorker(
+    runId: string,
+    rootWorkId: string,
+    mode: WorkPlanMode,
+    requesterId: string,
+    worker: WorkPlanResolvedWorker,
+    body: string,
+  ): Promise<WorkPlanResolvedWorker> {
+    const { target, execution } = buildDeliveryTargetAndExecution(worker);
+    const reqId = `workplan-${runId}-${worker.stageRole}-${worker.index}`;
+    const childTitle =
+      worker.stageRole === "synthesizer"
+        ? `Synthesize: ${worker.label}`
+        : mode === "relay"
+          ? `Stage ${worker.stageIndex + 1}: ${worker.label}`
+          : `${worker.label}`;
+
+    try {
+      const response = await this.deps.acceptDelivery({
+        requestId: reqId,
+        requesterId,
+        requesterNodeId: this.deps.nodeId,
+        intent: "consult",
+        body,
+        target,
+        ensureAwake: true,
+        ...(execution ? { execution } : {}),
+        labels: ["swarm", mode, worker.stageRole],
+        workItem: {
+          title: childTitle,
+          parentId: rootWorkId,
+          labels: ["swarm", mode, worker.stageRole],
+        },
+        invocationMetadata: {
+          workPlanRunId: runId,
+          workPlanRootWorkId: rootWorkId,
+          workPlanMode: mode,
+          workPlanStageRole: worker.stageRole,
+          workPlanWorkerIndex: worker.index,
+          workPlanStageIndex: worker.stageIndex,
+        },
+      });
+
+      if (!response.accepted) {
+        const rejectReason =
+          response.kind === "rejected"
+            ? (response.remediation?.detail || response.reason)
+            : (response.remediation?.detail || "Target requires routing clarification.");
+        return {
+          ...worker,
+          state: "failed",
+          error: rejectReason || "Runtime did not accept dispatch for this worker.",
+          completedAt: this.now(),
+        };
+      }
+
+      const flight = response.flight;
+      const flightId = flight?.id ?? response.receipt?.flightId ?? null;
+      const invocationId = flight?.invocationId ?? null;
+      const flightWorkId = typeof flight?.metadata?.collaborationRecordId === "string"
+        ? flight.metadata.collaborationRecordId
+        : null;
+      const childWorkId = response.workItem?.id ?? flightWorkId ?? worker.workId ?? null;
+
+      return {
+        ...worker,
+        workId: childWorkId,
+        invocationId,
+        flightId,
+        state: (flight ? normalizeWorkTopologyPhase(flight.state) : "queued") as WorkPlanWorkerState,
+        startedAt: flight?.startedAt ?? this.now(),
+        summary: flight?.summary ?? null,
+        error: flight?.error ?? null,
+      };
+    } catch (error) {
+      return {
+        ...worker,
+        state: "failed",
+        error: error instanceof Error ? error.message : String(error),
+        completedAt: this.now(),
+      };
+    }
+  }
+
+  private completeInitialStartup(runId: string, warnings: string[]): Promise<WorkStartResponse> {
+    const existingStartup = this.startingRuns.get(runId);
+    if (existingStartup) {
+      return existingStartup as Promise<WorkStartResponse>;
+    }
+
+    const startupPromise = (async (): Promise<WorkStartResponse> => {
+      const initial = this.deps.runs.getRun(runId);
+      if (!initial || !isPersistedWorkPlanParams(initial.params)) {
+        throw makeHttpError(500, `Work run ${runId} disappeared during startup.`);
+      }
+      if (initial.state !== "active") {
+        const summary = this.toSummary(initial, initial.params);
+        return {
+          dryRun: false,
+          ...summary,
+          ...(warnings.length > 0 ? { warnings } : {}),
+        };
+      }
+
+      const initialParams = initial.params;
+      const { mode, title, brief, requesterId } = initialParams;
+      const workId = initial.rootWorkId;
+
+      await this.upsertRootWorkItem({
+        workId,
+        runId,
+        mode,
+        title,
+        brief,
+        requesterId,
+        state: "working",
+        createdAt: initial.createdAt,
+        updatedAt: this.now(),
+      });
+
+      // Re-check run state after awaiting root work item upsert: if cancel() arrived,
+      // abort before dispatching a single worker flight.
+      const afterUpsert = this.deps.runs.getRun(runId);
+      if (!afterUpsert || !isPersistedWorkPlanParams(afterUpsert.params)) {
+        throw makeHttpError(500, `Work run ${runId} disappeared during startup.`);
+      }
+      if (this.isCancelRequested(runId) || afterUpsert.state !== "active") {
+        return this.withRunLock(runId, async () => {
+          let current = this.deps.runs.getRun(runId);
+          if (!current || !isPersistedWorkPlanParams(current.params)) {
+            throw makeHttpError(500, `Work run ${runId} disappeared during startup.`);
+          }
+          if (this.isCancelRequested(runId) && current.state === "active") {
+            current = this.deps.runs.setRunState(runId, "cancelled");
+          }
+          const summary = this.toSummary(current, current.params as unknown as PersistedWorkPlanParams);
+          return {
+            dryRun: false,
+            ...summary,
+            ...(warnings.length > 0 ? { warnings } : {}),
+          };
+        });
+      }
+
+      const currentWorkers = afterUpsert.params.workers;
+      const updatedWorkers = [...currentWorkers];
+      const dispatchedIndices = new Set<number>();
+
+      if (mode === "panel") {
+        const dispatched = await Promise.all(
+          currentWorkers.map(async (worker, idx) => {
+            if (!this.needsWorkerDispatch(worker)) return worker;
+            if (this.isCancelRequested(runId) || this.deps.runs.getRun(runId)?.state !== "active") return worker;
+            dispatchedIndices.add(idx);
+            return this.dispatchWorker(
+              runId,
+              workId,
+              mode,
+              requesterId,
+              worker,
+              buildPanelWorkerPrompt(brief, worker, currentWorkers.length),
+            );
+          }),
+        );
+        for (let i = 0; i < dispatched.length; i += 1) {
+          updatedWorkers[i] = dispatched[i]!;
+        }
+      } else {
+        // Relay: dispatch only stage 0 now; subsequent stages advance in onTerminalFlight.
+        const first = currentWorkers[0]!;
+        if (
+          this.needsWorkerDispatch(first)
+          && !this.isCancelRequested(runId)
+          && this.deps.runs.getRun(runId)?.state === "active"
+        ) {
+          dispatchedIndices.add(0);
+          updatedWorkers[0] = await this.dispatchWorker(
+            runId,
+            workId,
+            mode,
+            requesterId,
+            first,
+            buildRelayStagePrompt(brief, first, [], currentWorkers.length),
+          );
+        }
+      }
+
+      return this.withRunLock(runId, async () => {
+        const current = this.deps.runs.getRun(runId);
+        if (!current || !isPersistedWorkPlanParams(current.params)) {
+          throw makeHttpError(500, `Work run ${runId} disappeared during startup.`);
+        }
+
+        // Merge only the dispatched indices without clobbering any flight that already settled
+        // (or any relay stage > 0 that already advanced synchronously).
+        const mergedWorkers = current.params.workers.map((existingWorker, idx) => {
+          if (!dispatchedIndices.has(idx)) return existingWorker;
+          if (isTerminalWorkerState(existingWorker.state)) return existingWorker;
+          return updatedWorkers[idx]!;
+        });
+
+        // If cancel() landed while dispatches were in flight, persist newly returned flight IDs
+        // and mark cancelled inside the lock so cancel() reconciles and reports every flight.
+        if (this.isCancelRequested(runId) || current.state === "cancelled") {
+          const reason = current.params.cancelReason || "Cancelled by operator.";
+          let finalWorkers = mergedWorkers;
+          if (!this.isCancelRequested(runId)) {
+            finalWorkers = await Promise.all(mergedWorkers.map(async (worker) => {
+              if (isTerminalWorkerState(worker.state)) return worker;
+              if (worker.flightId && this.deps.cancelFlight) {
+                await this.deps.cancelFlight(worker.flightId, reason).catch(() => false);
+              }
+              return {
+                ...worker,
+                state: "cancelled" as WorkPlanWorkerState,
+                error: reason,
+                completedAt: this.now(),
+              };
+            }));
+          }
+          let saved = this.deps.runs.updateRunParams(runId, {
+            ...current.params,
+            workers: finalWorkers,
+          } as unknown as Record<string, unknown>);
+          if (saved.state === "active") {
+            saved = this.deps.runs.setRunState(runId, "cancelled");
+          }
+          const summary = this.toSummary(saved, saved.params as unknown as PersistedWorkPlanParams);
+          return {
+            dryRun: false,
+            ...summary,
+            ...(warnings.length > 0 ? { warnings } : {}),
+          };
+        }
+
+        const allInitialFailed = mode === "panel"
+          ? mergedWorkers.every((w) => w.state === "failed")
+          : mergedWorkers[0]?.state === "failed";
+
+        const nextParams: PersistedWorkPlanParams = {
+          ...current.params,
+          workers: mergedWorkers,
+          failed: allInitialFailed || current.params.failed,
+        };
+        let saved = this.deps.runs.updateRunParams(runId, nextParams as unknown as Record<string, unknown>);
+        if (allInitialFailed && saved.state === "active") {
+          saved = this.deps.runs.setRunState(runId, "completed");
+          saved = await this.persistTerminalRootWorkItem(
+            saved,
+            nextParams,
+            "cancelled",
+            mergedWorkers.map((w) => w.error).filter(Boolean).join("; ") || "All workers failed to dispatch.",
+            this.now(),
+          );
+        } else if (
+          mode === "panel"
+          && saved.state === "active"
+          && mergedWorkers.every((w) => isTerminalWorkerState(w.state))
+        ) {
+          saved = await this.advanceCompletedPanel(saved, nextParams);
+        }
+
+        const summary = this.toSummary(saved, saved.params as unknown as PersistedWorkPlanParams);
+        return {
+          dryRun: false,
+          ...summary,
+          ...(warnings.length > 0 ? { warnings } : {}),
+        };
+      });
+    })();
+
+    const tracked = startupPromise.finally(() => {
+      if (this.startingRuns.get(runId) === tracked) {
+        this.startingRuns.delete(runId);
+      }
+    });
+    this.startingRuns.set(runId, tracked);
+    return tracked;
+  }
+
+  async start(spec: WorkPlanSpec): Promise<WorkStartResponse> {
+    if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+      throw makeHttpError(400, "Work plan payload must be a JSON object.", "invalid_work_plan");
+    }
+    const brief = typeof spec.brief === "string" ? spec.brief.trim() : "";
+    if (!brief) {
+      throw makeHttpError(400, "brief is required.", "missing_brief");
+    }
+
+    let mode: WorkPlanMode;
+    try {
+      mode = inferWorkPlanMode(spec);
+    } catch (error) {
+      throw makeHttpError(400, error instanceof Error ? error.message : String(error), "invalid_work_mode");
+    }
+
+    const projectPath = spec.projectPath?.trim() || this.deps.defaultProjectPath?.() || process.cwd();
+    const title = deriveWorkPlanTitle(brief, spec.title);
+    const requesterId = spec.requesterId?.trim() || this.deps.operatorActorId;
+    const requestId = spec.requestId?.trim() || null;
+    const fingerprint = fingerprintSpec(spec, mode, projectPath, requesterId);
+
+    if (mode === "bakeoff" || mode === "pool") {
+      throw makeHttpError(
+        400,
+        `Work mode "${mode}" is not enabled yet (PR 2). Use --mode panel, relay, or sweep.`,
+        "unsupported_work_mode",
+      );
+    }
+
+    if (requestId && !spec.dryRun) {
+      const active = this.inFlightRequests.get(requestId);
+      if (active) {
+        if (active.fingerprint !== fingerprint) {
+          throw makeHttpError(409, `requestId "${requestId}" was already used with a different work plan.`, "request_id_conflict");
+        }
+        return active.promise;
+      }
+
+      const existing = this.findRunByRequestId(requestId);
+      if (existing) {
+        if (existing.params.requestFingerprint !== fingerprint) {
+          throw makeHttpError(409, `requestId "${requestId}" was already used with a different work plan.`, "request_id_conflict");
+        }
+        if (this.hasUnstartedInitialWork(existing.run, existing.params)) {
+          const resumed = this.completeInitialStartup(existing.run.id, []).finally(() => {
+            if (this.inFlightRequests.get(requestId)?.promise === resumed) {
+              this.inFlightRequests.delete(requestId);
+            }
+          });
+          this.inFlightRequests.set(requestId, { fingerprint, promise: resumed });
+          return resumed;
+        }
+        if (existing.run.state === "active") {
+          const synced = this.syncAndReconcileActiveRun(existing.run.id).finally(() => {
+            if (this.inFlightRequests.get(requestId)?.promise === synced) {
+              this.inFlightRequests.delete(requestId);
+            }
+          });
+          this.inFlightRequests.set(requestId, { fingerprint, promise: synced });
+          return synced;
+        }
+        await this.reconcileTerminalRootWorkItem(existing.run.id);
+        const refreshed = this.deps.runs.getRun(existing.run.id) ?? existing.run;
+        const refreshedParams = isPersistedWorkPlanParams(refreshed.params) ? refreshed.params : existing.params;
+        const summary = this.toSummary(refreshed, refreshedParams);
+        return { dryRun: false, ...summary };
+      }
+
+      const existingSweep = this.findSweepByRequestId(requestId);
+      if (existingSweep) {
+        if (existingSweep.params.requestFingerprint !== fingerprint) {
+          throw makeHttpError(409, `requestId "${requestId}" was already used with a different work plan.`, "request_id_conflict");
+        }
+        if (
+          existingSweep.run.state === "active"
+          && this.deps.upsertWorkItem
+          && this.deps.getWorkItem
+          && !this.deps.getWorkItem(existingSweep.run.rootWorkId)
+        ) {
+          await this.upsertRootWorkItem({
+            workId: existingSweep.run.rootWorkId,
+            runId: existingSweep.run.id,
+            mode: "sweep",
+            title: existingSweep.params.title?.trim() || title,
+            brief: existingSweep.params.brief || brief,
+            requesterId,
+            state: "working",
+            createdAt: existingSweep.run.createdAt,
+            updatedAt: this.now(),
+          });
+        }
+        const summary = this.toSweepSummary(existingSweep.run, existingSweep.params);
+        return { dryRun: false, ...summary };
+      }
+    }
+
+    const execute = async (): Promise<WorkStartResponse> => {
+      if (mode === "sweep") {
+        return this.startSweep(spec, { brief, title, projectPath, requesterId, requestId, fingerprint });
+      }
+
+      const warnings: string[] = [];
+      const explicitTokens = (spec.workers ?? []).map((w) => w.trim()).filter(Boolean);
+      let workers: WorkPlanResolvedWorker[] = [];
+      let synthesizer: WorkPlanResolvedWorker | null = null;
+
+      if (explicitTokens.length > 0) {
+        const stageRole = mode === "relay" ? "stage" : "worker";
+        for (let i = 0; i < explicitTokens.length; i += 1) {
+          workers.push(await this.resolveSingleWorker(explicitTokens[i]!, {
+            index: i,
+            stageRole,
+            stageIndex: mode === "relay" ? i : 0,
+            projectPath,
+          }));
+        }
+        if (mode === "panel" && typeof spec.synthesize === "string" && spec.synthesize.trim()) {
+          synthesizer = await this.resolveSingleWorker(spec.synthesize.trim(), {
+            index: workers.length,
+            stageRole: "synthesizer",
+            stageIndex: 1,
+            projectPath,
+          });
+        }
+      } else {
+        const auto = await this.autoResolveWorkers(mode, projectPath, warnings);
+        workers = auto.workers;
+        if (mode === "panel") {
+          if (spec.synthesize === false) {
+            synthesizer = null;
+          } else if (typeof spec.synthesize === "string" && spec.synthesize.trim()) {
+            synthesizer = await this.resolveSingleWorker(spec.synthesize.trim(), {
+              index: workers.length,
+              stageRole: "synthesizer",
+              stageIndex: 1,
+              projectPath,
+            });
+          } else {
+            synthesizer = auto.defaultSynthesizer;
+          }
+        }
+      }
+
+      if (mode === "relay" && workers.length < 2) {
+        throw makeHttpError(400, "Relay mode requires at least 2 stages (e.g. --mode relay --workers architect,worker,reviewer).", "relay_requires_multiple_stages");
+      }
+
+      const runId = spec.runId?.trim() || `run-${randomUUID().slice(0, 8)}`;
+      const workId = `work-${runId}`;
+
+      if (spec.dryRun) {
+        const topology = deriveRunTopology(workId, mode, workers, synthesizer);
+        return {
+          dryRun: true,
+          workId,
+          runId,
+          mode,
+          title,
+          brief,
+          projectPath,
+          state: "planned",
+          followUrl: this.followUrl(workId),
+          topology,
+          workers,
+          synthesizer,
+          ...(warnings.length > 0 ? { warnings } : {}),
+        };
+      }
+
+      const lifecycleId = `${WORK_PLAN_LIFECYCLE_PREFIX}${mode}`;
+      const initialParams: PersistedWorkPlanParams = {
+        version: 1,
+        kind: "work_plan",
+        mode,
+        title,
+        brief,
+        projectPath,
+        requesterId,
+        requestId,
+        requestFingerprint: fingerprint,
+        workers,
+        synthesizer,
+        synthesisDispatched: false,
+        failed: false,
+        cancelReason: null,
+      };
+
+      // Persist run BEFORE dispatching child flights (intent-before-effect).
+      this.deps.runs.createRun({
+        id: runId,
+        connectionId: spec.connectionId?.trim() || "local",
+        lifecycleId,
+        lifecycleVersion: 1,
+        lifecycleHash: sha256Hex(lifecycleId),
+        rootWorkId: workId,
+        briefRev: sha256Hex(brief).slice(0, 12),
+        params: initialParams as unknown as Record<string, unknown>,
+      });
+
+      return this.completeInitialStartup(runId, warnings);
+    };
+
+    if (requestId && !spec.dryRun) {
+      const pending = execute().finally(() => {
+        if (this.inFlightRequests.get(requestId)?.promise === pending) {
+          this.inFlightRequests.delete(requestId);
+        }
+      });
+      this.inFlightRequests.set(requestId, { fingerprint, promise: pending });
+      return pending;
+    }
+
+    return execute();
+  }
+
+  private async startSweep(
+    spec: WorkPlanSpec,
+    ctx: { brief: string; title: string; projectPath: string; requesterId: string; requestId: string | null; fingerprint: string },
+  ): Promise<WorkStartResponse> {
+    if (!this.deps.workSweeps) {
+      throw makeHttpError(503, "Design sweep coordinator is unavailable on this runtime.", "sweeps_unavailable");
+    }
+    const rep = spec.representativePage?.trim() || spec.pages?.[0]?.trim();
+    if (!rep) {
+      throw makeHttpError(400, "Sweep mode requires --rep <route> (or --pages).", "missing_representative_page");
+    }
+    const pageList = Array.from(new Set([rep, ...(spec.pages ?? []).map((p) => p.trim()).filter(Boolean)]));
+    const runId = spec.runId?.trim() || `sweep-${randomUUID().slice(0, 8)}`;
+    const workId = `work-${runId}`;
+
+    if (spec.dryRun) {
+      const workers: WorkPlanResolvedWorker[] = pageList.map((pageKey, index) => ({
+        index,
+        label: pageKey,
+        raw: pageKey,
+        stageRole: "page",
+        stageIndex: pageKey === rep ? 0 : 1,
+        resolutionSource: "auto",
+        role: pageKey === rep ? "representative" : "sibling",
+        profile: null,
+        harness: null,
+        model: null,
+        reasoningEffort: null,
+        host: null,
+        agentTarget: null,
+        projectPath: ctx.projectPath,
+        workId: null,
+        invocationId: null,
+        flightId: null,
+        state: "planned",
+      }));
+      return {
+        dryRun: true,
+        workId,
+        runId,
+        mode: "sweep",
+        title: ctx.title,
+        brief: ctx.brief,
+        projectPath: ctx.projectPath,
+        state: "planned",
+        followUrl: this.followUrl(workId),
+        topology: deriveWorkTopology({
+          rootWorkId: workId,
+          sweepRunId: runId,
+          boardChannel: spec.channel?.trim() || "design",
+          hasChildWorkItems: true,
+          members: workers.map(memberToTopologyMember),
+        }),
+        workers,
+        synthesizer: null,
+      };
+    }
+
+    const started = this.deps.workSweeps.start({
+      runId,
+      rootWorkId: workId,
+      connectionId: spec.connectionId?.trim() || "local",
+      channel: spec.channel?.trim() || "design",
+      repoRoot: ctx.projectPath,
+      ...(spec.baseSha?.trim() ? { baseSha: spec.baseSha.trim() } : {}),
+      brief: ctx.brief,
+      title: ctx.title,
+      ...(ctx.requestId ? { requestId: ctx.requestId } : {}),
+      requestFingerprint: ctx.fingerprint,
+      representativePage: rep,
+      pages: pageList.map((pageKey) => ({ pageKey, route: pageKey })),
+      ...(spec.role?.trim() ? { role: spec.role.trim() } : {}),
+      ...(spec.lead?.trim() ? { lead: spec.lead.trim() } : {}),
+    });
+
+    await this.upsertRootWorkItem({
+      workId: started.run.rootWorkId,
+      runId: started.run.id,
+      mode: "sweep",
+      title: ctx.title,
+      brief: ctx.brief,
+      requesterId: ctx.requesterId,
+      state: "working",
+      createdAt: started.run.createdAt,
+      updatedAt: started.run.updatedAt,
+    });
+
+    const summary = this.toSweepSummary(started.run, started.params);
+    return {
+      dryRun: false,
+      ...summary,
+      sweep: started as unknown as Record<string, unknown>,
+    };
+  }
+
+  list(filter: { state?: WorkRunState; mode?: WorkPlanMode } = {}): WorkRunSummary[] {
+    const runs = this.deps.runs.listRuns(filter.state ? { state: filter.state } : {});
+    const out: WorkRunSummary[] = [];
+    for (const run of runs) {
+      if (!isPersistedWorkPlanParams(run.params)) continue;
+      if (filter.mode && run.params.mode !== filter.mode) continue;
+      out.push(this.toSummary(run, run.params));
+    }
+    if (this.deps.workSweeps && (!filter.mode || filter.mode === "sweep")) {
+      const sweeps = this.deps.workSweeps.list(filter.state ? { state: filter.state } : {});
+      for (const item of sweeps) {
+        out.push(this.toSweepSummary(item.run, item.params));
+      }
+    }
+    out.sort((a, b) => b.createdAt - a.createdAt);
+    return out;
+  }
+
+  detail(id: string): WorkRunSummary | null {
+    const hit = this.findRunByIdOrWorkId(id);
+    if (hit) {
+      return this.toSummary(hit.run, hit.params);
+    }
+    if (this.deps.workSweeps) {
+      const directSweep = this.deps.workSweeps.detail(id)
+        ?? this.deps.workSweeps.list().find((item) => item.run.rootWorkId === id);
+      if (directSweep) {
+        return this.toSweepSummary(directSweep.run, directSweep.params);
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Reconciles a persisted run by `runId` or `workId` (even when started without
+   * a `requestId`): resumes unstarted workers, syncs terminal flights from the
+   * journal to advance relays/synthesis after missed callbacks, and repairs
+   * stale terminal root work items.
+   */
+  async reconcileRun(id: string): Promise<WorkRunSummary | null> {
+    const hit = this.findRunByIdOrWorkId(id);
+    if (!hit) {
+      return this.detail(id);
+    }
+    const runId = hit.run.id;
+    const pendingStartup = this.startingRuns.get(runId);
+    if (pendingStartup) {
+      await pendingStartup.catch(() => undefined);
+      return this.detail(runId);
+    }
+    const fresh = this.deps.runs.getRun(runId);
+    if (!fresh || !isPersistedWorkPlanParams(fresh.params)) {
+      return null;
+    }
+    if (fresh.state === "active") {
+      if (this.hasUnstartedInitialWork(fresh, fresh.params)) {
+        await this.completeInitialStartup(runId, []);
+      } else {
+        await this.syncAndReconcileActiveRun(runId);
+      }
+      return this.detail(runId);
+    }
+    await this.reconcileTerminalRootWorkItem(runId);
+    return this.detail(runId);
+  }
+
+  /**
+   * Startup recovery pass invoked by the runtime daemon on boot to advance any
+   * persisted active runs whose callbacks or handoffs were interrupted by restart.
+   */
+  async reconcileActiveRuns(): Promise<WorkRunSummary[]> {
+    const activeRuns = this.deps.runs.listRuns({ state: "active" });
+    const reconciled: WorkRunSummary[] = [];
+    for (const run of activeRuns) {
+      if (!isPersistedWorkPlanParams(run.params)) continue;
+      const summary = await this.reconcileRun(run.id);
+      if (summary) reconciled.push(summary);
+    }
+    return reconciled;
+  }
+
+  async cancel(id: string, reason?: string): Promise<WorkCancelResponse> {
+    const trimmedReason = reason?.trim() || "Cancelled by operator.";
+    const hit = this.findRunByIdOrWorkId(id);
+
+    // Also allow cancelling a design sweep run by runId or rootWorkId.
+    if (!hit && this.deps.workSweeps) {
+      const directSweep = this.deps.workSweeps.detail(id)
+        ?? this.deps.workSweeps.list().find((item) => item.run.rootWorkId === id);
+      if (directSweep) {
+        const alreadyTerminal = directSweep.run.state === "cancelled" || directSweep.run.state === "completed";
+        if (alreadyTerminal) {
+          return {
+            workId: directSweep.run.rootWorkId,
+            runId: directSweep.run.id,
+            state: directSweep.run.state === "completed" ? "completed" : "cancelled",
+            cancelledFlightIds: [],
+            alreadyTerminal: true,
+            reason: trimmedReason,
+          };
+        }
+        this.deps.runs.setRunState(directSweep.run.id, "cancelled");
+        await this.upsertRootWorkItem({
+          workId: directSweep.run.rootWorkId,
+          runId: directSweep.run.id,
+          mode: "sweep",
+          title: directSweep.params.title?.trim() || directSweep.params.brief || directSweep.run.id,
+          brief: directSweep.params.brief || "",
+          requesterId: this.deps.operatorActorId,
+          state: "cancelled",
+          summary: trimmedReason,
+          createdAt: directSweep.run.createdAt,
+          updatedAt: this.now(),
+        });
+        return {
+          workId: directSweep.run.rootWorkId,
+          runId: directSweep.run.id,
+          state: "cancelled",
+          cancelledFlightIds: [],
+          alreadyTerminal: false,
+          reason: trimmedReason,
+        };
+      }
+    }
+
+    if (!hit) {
+      throw makeHttpError(404, `No work run found for "${id}".`, "work_run_not_found");
+    }
+
+    const runId = hit.run.id;
+    const pre = this.deps.runs.getRun(runId);
+    if (!pre || !isPersistedWorkPlanParams(pre.params)) {
+      throw makeHttpError(404, `No work run found for "${id}".`, "work_run_not_found");
+    }
+
+    // Never mutate an already-completed run or rewrite its root work item.
+    if (pre.state === "completed") {
+      return {
+        workId: pre.rootWorkId,
+        runId: pre.id,
+        state: runStateOf(pre, pre.params),
+        cancelledFlightIds: [],
+        alreadyTerminal: true,
+        reason: pre.params.cancelReason ?? trimmedReason,
+      };
+    }
+
+    // Signal cancellation in-memory (without mutating SQLite outside withRunLock)
+    // so any concurrent startup or paused callback yields to the locked cancellation transition.
+    this.markCancelRequested(runId);
+    try {
+      const pendingStartup = this.startingRuns.get(runId);
+      if (pendingStartup) {
+        await pendingStartup.catch(() => undefined);
+      }
+
+      return await this.withRunLock(runId, async () => {
+        const fresh = this.deps.runs.getRun(runId);
+        if (!fresh || !isPersistedWorkPlanParams(fresh.params)) {
+          throw makeHttpError(404, `No work run found for "${id}".`, "work_run_not_found");
+        }
+        const params = fresh.params;
+
+        // If the run completed cleanly before cancel acquired the lock, preserve completion.
+        if (fresh.state === "completed") {
+          return {
+            workId: fresh.rootWorkId,
+            runId: fresh.id,
+            state: runStateOf(fresh, params),
+            cancelledFlightIds: [],
+            alreadyTerminal: true,
+            reason: params.cancelReason ?? trimmedReason,
+          };
+        }
+
+        // If already cancelled AND every worker/synthesizer + root work item is already cleaned up,
+        // treat as an idempotent terminal no-op. Otherwise reconcile remaining non-terminal flights
+        // (e.g. after a crash or restart mid-cancellation).
+        if (fresh.state === "cancelled" && !this.hasPendingCancelWork(fresh, params)) {
+          return {
+            workId: fresh.rootWorkId,
+            runId: fresh.id,
+            state: "cancelled",
+            cancelledFlightIds: [],
+            alreadyTerminal: true,
+            reason: params.cancelReason ?? trimmedReason,
+          };
+        }
+
+        if (fresh.state !== "cancelled") {
+          this.deps.runs.setRunState(fresh.id, "cancelled");
+        }
+        this.deps.runs.updateRunParams(fresh.id, {
+          ...params,
+          cancelReason: trimmedReason,
+        });
+
+        const cancelledFlightIds: string[] = [];
+        const cancelWorker = async (worker: WorkPlanResolvedWorker): Promise<WorkPlanResolvedWorker> => {
+          if (isTerminalWorkerState(worker.state)) return worker;
+          if (worker.flightId && this.deps.cancelFlight) {
+            let cancelled = false;
+            let cancelThrew = false;
+            try {
+              cancelled = await this.deps.cancelFlight(worker.flightId, trimmedReason);
+            } catch {
+              cancelThrew = true;
+            }
+            if (cancelled) {
+              cancelledFlightIds.push(worker.flightId);
+            } else {
+              const live = this.deps.getFlight?.(worker.flightId);
+              const liveTerminal = live
+                ? isTerminalWorkerState(normalizeWorkTopologyPhase(live.state) as WorkPlanWorkerState)
+                : false;
+              const sessionInterruptPending = live?.metadata?.workPlanSessionInterrupted === false;
+              if (cancelThrew || sessionInterruptPending || (live && !liveTerminal)) {
+                // Interruption failed or session interrupt is still pending: keep non-terminal so retry interrupts it.
+                return worker;
+              }
+            }
+          }
+          return {
+            ...worker,
+            state: "cancelled",
+            error: trimmedReason,
+            completedAt: this.now(),
+          };
+        };
+
+        const nextWorkers = await Promise.all(params.workers.map(cancelWorker));
+        const nextSynth = params.synthesizer ? await cancelWorker(params.synthesizer) : null;
+
+        const updatedParams: PersistedWorkPlanParams = {
+          ...params,
+          workers: nextWorkers,
+          synthesizer: nextSynth,
+          cancelReason: trimmedReason,
+        };
+        const saved = this.deps.runs.updateRunParams(fresh.id, updatedParams as unknown as Record<string, unknown>);
+
+        await this.persistTerminalRootWorkItem(saved, updatedParams, "cancelled", trimmedReason, this.now());
+
+        return {
+          workId: fresh.rootWorkId,
+          runId: fresh.id,
+          state: "cancelled",
+          cancelledFlightIds,
+          alreadyTerminal: false,
+          reason: trimmedReason,
+        };
+      });
+    } finally {
+      this.unmarkCancelRequested(runId);
+    }
+  }
+
+  private deriveTerminalSummary(params: PersistedWorkPlanParams, state: "done" | "cancelled"): string {
+    if (state === "cancelled" && params.cancelReason) return params.cancelReason;
+    if (params.mode === "panel") {
+      if (params.synthesizer && isTerminalWorkerState(params.synthesizer.state)) {
+        return params.synthesizer.output ?? params.synthesizer.summary ?? params.synthesizer.error ?? params.brief;
+      }
+      const line = params.workers.map((w) => `${w.label}: ${w.summary ?? w.error ?? w.state}`).join(" | ");
+      return line || params.brief;
+    }
+    if (params.mode === "relay") {
+      const halted = params.workers.find((w) => w.state === "failed" || w.state === "cancelled");
+      if (halted) return halted.error ?? halted.summary ?? params.brief;
+      const last = params.workers[params.workers.length - 1];
+      return last?.output ?? last?.summary ?? params.brief;
+    }
+    return params.brief;
+  }
+
+  private async persistTerminalRootWorkItem(
+    run: WorkRunRecord,
+    params: PersistedWorkPlanParams,
+    state: "done" | "cancelled",
+    summary: string,
+    updatedAt: number,
+  ): Promise<WorkRunRecord> {
+    await this.upsertRootWorkItem({
+      workId: run.rootWorkId,
+      runId: run.id,
+      mode: params.mode,
+      title: params.title,
+      brief: params.brief,
+      requesterId: params.requesterId,
+      state,
+      summary,
+      createdAt: run.createdAt,
+      updatedAt,
+    });
+    const latest = this.deps.runs.getRun(run.id);
+    if (latest && isPersistedWorkPlanParams(latest.params)) {
+      return this.deps.runs.updateRunParams(run.id, {
+        ...latest.params,
+        rootTerminalSynced: state,
+      } as unknown as Record<string, unknown>);
+    }
+    return run;
+  }
+
+  private async reconcileTerminalRootWorkItemLocked(
+    run: WorkRunRecord,
+    params: PersistedWorkPlanParams,
+  ): Promise<WorkRunRecord> {
+    if (!this.deps.upsertWorkItem) return run;
+    if (run.state !== "completed" && run.state !== "cancelled") return run;
+    const expectedState: "done" | "cancelled" =
+      run.state === "completed" && !params.failed ? "done" : "cancelled";
+    const needsSync = this.deps.getWorkItem
+      ? this.deps.getWorkItem(run.rootWorkId)?.state !== expectedState
+      : params.rootTerminalSynced !== expectedState;
+    if (!needsSync) return run;
+    const summary = this.deriveTerminalSummary(params, expectedState);
+    return this.persistTerminalRootWorkItem(run, params, expectedState, summary, this.now());
+  }
+
+  private async reconcileTerminalRootWorkItem(runId: string): Promise<void> {
+    await this.withRunLock(runId, async () => {
+      const current = this.deps.runs.getRun(runId);
+      if (!current || !isPersistedWorkPlanParams(current.params)) return;
+      await this.reconcileTerminalRootWorkItemLocked(current, current.params);
+    });
+  }
+
+  private async syncLiveFlightsIntoParams(
+    params: PersistedWorkPlanParams,
+  ): Promise<{ params: PersistedWorkPlanParams; changed: boolean }> {
+    if (!this.deps.getFlight) return { params, changed: false };
+    let changed = false;
+
+    const syncOne = async (worker: WorkPlanResolvedWorker): Promise<WorkPlanResolvedWorker> => {
+      if (isTerminalWorkerState(worker.state) || !worker.flightId) return worker;
+      const live = this.deps.getFlight?.(worker.flightId);
+      if (!live) return worker;
+      const phase = normalizeWorkTopologyPhase(live.state) as WorkPlanWorkerState;
+      if (!isTerminalWorkerState(phase)) return worker;
+      const replyText = (await this.deps.readFlightReply?.(live)) ?? live.summary ?? live.output ?? null;
+      changed = true;
+      return {
+        ...worker,
+        state: phase,
+        summary: live.summary ?? worker.summary ?? null,
+        output: replyText ?? worker.output ?? null,
+        error: live.error ?? (phase === "failed" ? (live.summary ?? "Worker flight failed.") : null),
+        completedAt: live.completedAt ?? this.now(),
+      };
+    };
+
+    const workers = await Promise.all(params.workers.map(syncOne));
+    const synthesizer = params.synthesizer ? await syncOne(params.synthesizer) : null;
+    if (!changed) return { params, changed: false };
+    return { params: { ...params, workers, synthesizer }, changed: true };
+  }
+
+  private async syncAndReconcileActiveRun(runId: string): Promise<WorkStartResponse> {
+    return this.withRunLock(runId, async () => {
+      let current = this.deps.runs.getRun(runId);
+      if (!current || !isPersistedWorkPlanParams(current.params)) {
+        throw makeHttpError(404, `No work run found for "${runId}".`, "work_run_not_found");
+      }
+      if (current.state !== "active") {
+        const syncedRun = await this.reconcileTerminalRootWorkItemLocked(current, current.params);
+        return { dryRun: false, ...this.toSummary(syncedRun, syncedRun.params as unknown as PersistedWorkPlanParams) };
+      }
+      if (this.isCancelRequested(runId)) {
+        return { dryRun: false, ...this.toSummary(current, current.params) };
+      }
+
+      const synced = await this.syncLiveFlightsIntoParams(current.params);
+      if (this.isCancelRequested(runId)) {
+        const latest = this.deps.runs.getRun(runId) ?? current;
+        return { dryRun: false, ...this.toSummary(latest, latest.params as unknown as PersistedWorkPlanParams) };
+      }
+
+      let params = synced.params;
+      if (synced.changed) {
+        current = this.deps.runs.updateRunParams(runId, params as unknown as Record<string, unknown>);
+      }
+
+      if (params.mode === "panel") {
+        if (params.synthesizer && isTerminalWorkerState(params.synthesizer.state)) {
+          const failed = params.synthesizer.state !== "completed";
+          const nextParams: PersistedWorkPlanParams = { ...params, failed };
+          current = this.deps.runs.updateRunParams(runId, nextParams as unknown as Record<string, unknown>);
+          current = this.deps.runs.setRunState(runId, params.synthesizer.state === "cancelled" ? "cancelled" : "completed");
+          current = await this.persistTerminalRootWorkItem(
+            current,
+            nextParams,
+            params.synthesizer.state === "completed" ? "done" : "cancelled",
+            params.synthesizer.output ?? params.synthesizer.summary ?? params.synthesizer.error ?? params.brief,
+            params.synthesizer.completedAt ?? this.now(),
+          );
+          return { dryRun: false, ...this.toSummary(current, current.params as unknown as PersistedWorkPlanParams) };
+        }
+        if (params.workers.every((w) => isTerminalWorkerState(w.state))) {
+          const anyCompleted = params.workers.some((w) => w.state === "completed");
+          if (!anyCompleted || this.hasPendingPanelSynthesis(params)) {
+            const updated = await this.advanceCompletedPanel(current, params);
+            return { dryRun: false, ...this.toSummary(updated, updated.params as unknown as PersistedWorkPlanParams) };
+          }
+        }
+        return { dryRun: false, ...this.toSummary(current, params) };
+      }
+
+      if (params.mode === "relay") {
+        const haltedIdx = params.workers.findIndex((w) => w.state === "failed" || w.state === "cancelled");
+        if (haltedIdx !== -1) {
+          const halted = params.workers[haltedIdx]!;
+          const cancelled = halted.state === "cancelled";
+          const completedAt = halted.completedAt ?? this.now();
+          const nextWorkers = [...params.workers];
+          for (let j = haltedIdx + 1; j < nextWorkers.length; j += 1) {
+            if (nextWorkers[j]!.state === "planned") {
+              nextWorkers[j] = {
+                ...nextWorkers[j]!,
+                state: "cancelled",
+                error: `Skipped because stage ${haltedIdx + 1} (${halted.label}) ${halted.state}.`,
+                completedAt,
+              };
+            }
+          }
+          const nextParams: PersistedWorkPlanParams = { ...params, workers: nextWorkers, failed: !cancelled };
+          current = this.deps.runs.updateRunParams(runId, nextParams as unknown as Record<string, unknown>);
+          current = this.deps.runs.setRunState(runId, cancelled ? "cancelled" : "completed");
+          current = await this.persistTerminalRootWorkItem(
+            current,
+            nextParams,
+            "cancelled",
+            halted.error ?? `Relay halted at stage ${haltedIdx + 1}.`,
+            completedAt,
+          );
+          return { dryRun: false, ...this.toSummary(current, current.params as unknown as PersistedWorkPlanParams) };
+        }
+
+        if (params.workers.every((w) => w.state === "completed")) {
+          const finalStage = params.workers[params.workers.length - 1]!;
+          const nextParams: PersistedWorkPlanParams = { ...params, failed: false };
+          current = this.deps.runs.updateRunParams(runId, nextParams as unknown as Record<string, unknown>);
+          current = this.deps.runs.setRunState(runId, "completed");
+          current = await this.persistTerminalRootWorkItem(
+            current,
+            nextParams,
+            "done",
+            finalStage.output ?? finalStage.summary ?? params.brief,
+            finalStage.completedAt ?? this.now(),
+          );
+          return { dryRun: false, ...this.toSummary(current, current.params as unknown as PersistedWorkPlanParams) };
+        }
+
+        const pendingIdx = this.findPendingRelayStageIndex(params);
+        if (pendingIdx > 0) {
+          const updated = await this.dispatchPendingRelayStage(current, params, pendingIdx);
+          return { dryRun: false, ...this.toSummary(updated, updated.params as unknown as PersistedWorkPlanParams) };
+        }
+      }
+
+      return { dryRun: false, ...this.toSummary(current, params) };
+    });
+  }
+
+  private async dispatchPendingRelayStage(
+    run: WorkRunRecord,
+    params: PersistedWorkPlanParams,
+    nextIdx: number,
+  ): Promise<WorkRunRecord> {
+    const runId = run.id;
+    const nextWorkers = [...params.workers];
+    const candidate = nextWorkers[nextIdx];
+    if (!candidate || !this.needsWorkerDispatch(candidate)) {
+      return this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers });
+    }
+    if (this.isCancelRequested(runId)) {
+      return this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers });
+    }
+
+    const nextStage: WorkPlanResolvedWorker = { ...candidate, state: "queued" };
+    nextWorkers[nextIdx] = nextStage;
+    this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers });
+
+    const dispatchedNext = await this.dispatchWorker(
+      runId,
+      run.rootWorkId,
+      "relay",
+      params.requesterId,
+      nextStage,
+      buildRelayStagePrompt(params.brief, nextStage, nextWorkers.slice(0, nextIdx), nextWorkers.length),
+    );
+    nextWorkers[nextIdx] = dispatchedNext;
+
+    const postDispatch = this.deps.runs.getRun(runId);
+    if (this.isCancelRequested(runId) || postDispatch?.state === "cancelled") {
+      // Persist newly returned flightId so waiting cancel() cancels and reports it.
+      if (!this.isCancelRequested(runId) && dispatchedNext.flightId && !isTerminalWorkerState(dispatchedNext.state) && this.deps.cancelFlight) {
+        await this.deps.cancelFlight(dispatchedNext.flightId, "Cancelled by operator.").catch(() => false);
+        nextWorkers[nextIdx] = {
+          ...dispatchedNext,
+          state: "cancelled",
+          error: "Cancelled by operator.",
+          completedAt: this.now(),
+        };
+      }
+      return this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers });
+    }
+
+    if (dispatchedNext.state === "failed") {
+      for (let j = nextIdx + 1; j < nextWorkers.length; j += 1) {
+        if (nextWorkers[j]!.state === "planned") {
+          nextWorkers[j] = {
+            ...nextWorkers[j]!,
+            state: "cancelled",
+            error: `Skipped because stage ${nextIdx + 1} failed to dispatch.`,
+            completedAt: this.now(),
+          };
+        }
+      }
+      const failedParams: PersistedWorkPlanParams = { ...params, workers: nextWorkers, failed: true };
+      this.deps.runs.updateRunParams(runId, failedParams as unknown as Record<string, unknown>);
+      const saved = this.deps.runs.setRunState(runId, "completed");
+      return this.persistTerminalRootWorkItem(
+        saved,
+        failedParams,
+        "cancelled",
+        dispatchedNext.error ?? `Stage ${nextIdx + 1} failed to dispatch.`,
+        this.now(),
+      );
+    }
+
+    return this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers });
+  }
+
+  private async advanceCompletedPanel(
+    run: WorkRunRecord,
+    params: PersistedWorkPlanParams,
+    completedAt = this.now(),
+  ): Promise<WorkRunRecord> {
+    const runId = run.id;
+    const synthNeedsDispatch = Boolean(
+      params.synthesizer
+      && (!params.synthesisDispatched || this.needsWorkerDispatch(params.synthesizer)),
+    );
+    // Never settle a panel run while a synthesizer has already been dispatched with a live flight.
+    if (params.synthesizer && !synthNeedsDispatch) {
+      return run;
+    }
+
+    const nextWorkers = params.workers;
+    const anyCompleted = nextWorkers.some((w) => w.state === "completed");
+
+    if (params.synthesizer && synthNeedsDispatch && anyCompleted) {
+      if (this.isCancelRequested(runId)) {
+        return this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers });
+      }
+      // Intent-before-effect: persist synthesisDispatched=true before calling acceptDelivery.
+      const plannedSynth: WorkPlanResolvedWorker = { ...params.synthesizer, state: "queued" };
+      this.deps.runs.updateRunParams(runId, {
+        ...params,
+        workers: nextWorkers,
+        synthesizer: plannedSynth,
+        synthesisDispatched: true,
+      });
+
+      const dispatchedSynth = await this.dispatchWorker(
+        runId,
+        run.rootWorkId,
+        "panel",
+        params.requesterId,
+        plannedSynth,
+        buildSynthesisPrompt(params.brief, nextWorkers),
+      );
+
+      const postDispatch = this.deps.runs.getRun(runId);
+      if (this.isCancelRequested(runId) || postDispatch?.state === "cancelled") {
+        let finalSynth = dispatchedSynth;
+        if (!this.isCancelRequested(runId) && dispatchedSynth.flightId && !isTerminalWorkerState(dispatchedSynth.state) && this.deps.cancelFlight) {
+          await this.deps.cancelFlight(dispatchedSynth.flightId, "Cancelled by operator.").catch(() => false);
+          finalSynth = {
+            ...dispatchedSynth,
+            state: "cancelled",
+            error: "Cancelled by operator.",
+            completedAt: this.now(),
+          };
+        }
+        return this.deps.runs.updateRunParams(runId, {
+          ...params,
+          workers: nextWorkers,
+          synthesizer: finalSynth,
+          synthesisDispatched: true,
+        });
+      }
+
+      const synthFailed = dispatchedSynth.state === "failed";
+      let saved = this.deps.runs.updateRunParams(runId, {
+        ...params,
+        workers: nextWorkers,
+        synthesizer: dispatchedSynth,
+        synthesisDispatched: true,
+        failed: synthFailed,
+      });
+      if (synthFailed) {
+        saved = this.deps.runs.setRunState(runId, "completed");
+        saved = await this.persistTerminalRootWorkItem(
+          saved,
+          saved.params as unknown as PersistedWorkPlanParams,
+          "cancelled",
+          dispatchedSynth.error ?? "Synthesizer failed to dispatch.",
+          this.now(),
+        );
+      }
+      return saved;
+    }
+
+    const allCancelled = nextWorkers.every((w) => w.state === "cancelled");
+    const failed = !anyCompleted && !allCancelled;
+    const finalParams: PersistedWorkPlanParams = { ...params, workers: nextWorkers, failed };
+    let saved = this.deps.runs.updateRunParams(runId, finalParams as unknown as Record<string, unknown>);
+    saved = this.deps.runs.setRunState(runId, allCancelled ? "cancelled" : "completed");
+    const summaryLine = nextWorkers
+      .map((w) => `${w.label}: ${w.summary ?? w.state}`)
+      .join(" | ");
+    saved = await this.persistTerminalRootWorkItem(
+      saved,
+      finalParams,
+      anyCompleted ? "done" : "cancelled",
+      summaryLine,
+      completedAt,
+    );
+    return saved;
+  }
+
+  /**
+   * Hook called from `broker-daemon.ts` whenever any flight reaches a terminal
+   * state (`completed`, `failed`, or `cancelled`). Advances panel fan-in
+   * synthesis and relay stage handoffs atomically.
+   */
+  async onTerminalFlight(flight: FlightRecord, invocation?: InvocationRequest): Promise<void> {
+    const runId = typeof invocation?.metadata?.workPlanRunId === "string"
+      ? invocation.metadata.workPlanRunId.trim()
+      : null;
+    if (!runId) return;
+
+    await this.withRunLock(runId, async () => {
+      const initialRun = this.deps.runs.getRun(runId);
+      if (!initialRun || !isPersistedWorkPlanParams(initialRun.params)) return;
+      if (this.isCancelRequested(runId)) return;
+      if (initialRun.state !== "active") {
+        // Repair a stale root work item if an earlier terminal root write failed.
+        await this.reconcileTerminalRootWorkItemLocked(initialRun, initialRun.params);
+        return;
+      }
+
+      const stageRole = invocation?.metadata?.workPlanStageRole;
+      const workerIndex = typeof invocation?.metadata?.workPlanWorkerIndex === "number"
+        ? invocation.metadata.workPlanWorkerIndex
+        : -1;
+
+      const replyText = (await this.deps.readFlightReply?.(flight, invocation)) ?? flight.summary ?? null;
+      const phase = normalizeWorkTopologyPhase(flight.state) as WorkPlanWorkerState;
+      const completedAt = flight.completedAt ?? this.now();
+
+      // Re-check run state and pending cancel signal AFTER awaiting readFlightReply so
+      // cancellation and completion always agree on a single serialized terminal transition.
+      const run = this.deps.runs.getRun(runId);
+      if (!run || !isPersistedWorkPlanParams(run.params)) return;
+      if (run.state !== "active" || this.isCancelRequested(runId)) return;
+
+      const params = run.params;
+
+      const applyTerminal = (worker: WorkPlanResolvedWorker): WorkPlanResolvedWorker => ({
+        ...worker,
+        flightId: worker.flightId ?? flight.id,
+        invocationId: worker.invocationId ?? flight.invocationId,
+        state: phase,
+        summary: flight.summary ?? worker.summary ?? null,
+        output: replyText ?? worker.output ?? null,
+        error: flight.error ?? (phase === "failed" ? (flight.summary ?? "Worker flight failed.") : null),
+        completedAt,
+      });
+
+      if (params.mode === "panel") {
+        if (stageRole === "synthesizer" && params.synthesizer) {
+          if (isTerminalWorkerState(params.synthesizer.state)) return;
+          const nextSynth = applyTerminal(params.synthesizer);
+          const failed = nextSynth.state !== "completed";
+          const nextParams: PersistedWorkPlanParams = {
+            ...params,
+            synthesizer: nextSynth,
+            failed,
+          };
+          this.deps.runs.updateRunParams(runId, nextParams as unknown as Record<string, unknown>);
+          const saved = this.deps.runs.setRunState(runId, nextSynth.state === "cancelled" ? "cancelled" : "completed");
+          await this.persistTerminalRootWorkItem(
+            saved,
+            nextParams,
+            nextSynth.state === "completed" ? "done" : "cancelled",
+            nextSynth.output ?? nextSynth.summary ?? nextSynth.error ?? params.brief,
+            completedAt,
+          );
+          return;
+        }
+
+        const idx = workerIndex >= 0 && workerIndex < params.workers.length
+          ? workerIndex
+          : params.workers.findIndex((w) => w.flightId === flight.id || w.invocationId === flight.invocationId);
+        if (idx === -1) return;
+
+        // If this worker is already terminal, recover a stranded synthesis handoff if needed,
+        // otherwise treat the replay as a strict no-op.
+        if (isTerminalWorkerState(params.workers[idx]!.state)) {
+          if (this.hasPendingPanelSynthesis(params)) {
+            await this.advanceCompletedPanel(run, params, completedAt);
+          }
+          return;
+        }
+
+        // Ignore late worker terminal callbacks once synthesis has a live flight.
+        if (params.synthesisDispatched && params.synthesizer && !this.needsWorkerDispatch(params.synthesizer)) {
+          return;
+        }
+
+        const nextWorkers = [...params.workers];
+        nextWorkers[idx] = applyTerminal(nextWorkers[idx]!);
+
+        const allTerminal = nextWorkers.every((w) => isTerminalWorkerState(w.state));
+        if (!allTerminal) {
+          this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers });
+          return;
+        }
+
+        await this.advanceCompletedPanel(run, { ...params, workers: nextWorkers }, completedAt);
+        return;
+      }
+
+      if (params.mode === "relay") {
+        const idx = workerIndex >= 0 && workerIndex < params.workers.length
+          ? workerIndex
+          : params.workers.findIndex((w) => w.flightId === flight.id || w.invocationId === flight.invocationId);
+        if (idx === -1) return;
+
+        // If this stage is already terminal, recover any stranded next-stage handoff
+        // (queued without a flightId after a crash); otherwise treat the replay as a no-op.
+        if (isTerminalWorkerState(params.workers[idx]!.state)) {
+          const pendingIdx = this.findPendingRelayStageIndex(params);
+          if (pendingIdx > 0) {
+            await this.dispatchPendingRelayStage(run, params, pendingIdx);
+          }
+          return;
+        }
+
+        const nextWorkers = [...params.workers];
+        nextWorkers[idx] = applyTerminal(nextWorkers[idx]!);
+
+        if (nextWorkers[idx]!.state !== "completed") {
+          const cancelled = nextWorkers[idx]!.state === "cancelled";
+          for (let j = idx + 1; j < nextWorkers.length; j += 1) {
+            if (nextWorkers[j]!.state === "planned") {
+              nextWorkers[j] = {
+                ...nextWorkers[j]!,
+                state: "cancelled",
+                error: `Skipped because stage ${idx + 1} (${nextWorkers[idx]!.label}) ${nextWorkers[idx]!.state}.`,
+                completedAt,
+              };
+            }
+          }
+          const haltedParams: PersistedWorkPlanParams = { ...params, workers: nextWorkers, failed: !cancelled };
+          this.deps.runs.updateRunParams(runId, haltedParams as unknown as Record<string, unknown>);
+          const saved = this.deps.runs.setRunState(runId, cancelled ? "cancelled" : "completed");
+          await this.persistTerminalRootWorkItem(
+            saved,
+            haltedParams,
+            "cancelled",
+            nextWorkers[idx]!.error ?? `Relay halted at stage ${idx + 1}.`,
+            completedAt,
+          );
+          return;
+        }
+
+        const nextIdx = idx + 1;
+        if (nextIdx < nextWorkers.length) {
+          if (!this.needsWorkerDispatch(nextWorkers[nextIdx])) {
+            // Next stage was already dispatched with a flightId; do not settle the relay early.
+            this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers });
+            return;
+          }
+          await this.dispatchPendingRelayStage(run, { ...params, workers: nextWorkers }, nextIdx);
+          return;
+        }
+
+        // Only the actual final stage (`idx === nextWorkers.length - 1`) settles the relay.
+        const finalStage = nextWorkers[idx]!;
+        const finalParams: PersistedWorkPlanParams = { ...params, workers: nextWorkers, failed: false };
+        this.deps.runs.updateRunParams(runId, finalParams as unknown as Record<string, unknown>);
+        const saved = this.deps.runs.setRunState(runId, "completed");
+        await this.persistTerminalRootWorkItem(
+          saved,
+          finalParams,
+          "done",
+          finalStage.output ?? finalStage.summary ?? params.brief,
+          completedAt,
+        );
+      }
+    });
+  }
+}

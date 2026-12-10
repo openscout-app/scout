@@ -1,0 +1,321 @@
+import type { WorkTopology } from "./work-topology.js";
+
+export type WorkPlanMode = "panel" | "relay" | "bakeoff" | "pool" | "sweep";
+
+export const WORK_PLAN_MODES: readonly WorkPlanMode[] = [
+  "panel",
+  "relay",
+  "bakeoff",
+  "pool",
+  "sweep",
+] as const;
+
+export const WORK_PLAN_LAUNCH_PROFILES = new Set([
+  "antigravity",
+  "carbon",
+  "neon",
+  "fable",
+  "kimi",
+  "grok",
+  "opus",
+  "oc",
+  "opencode",
+]);
+
+export const WORK_PLAN_KNOWN_HARNESSES = new Set([
+  "claude",
+  "codex",
+  "grok",
+  "grok-acp",
+  "kimi",
+  "flue",
+  "cursor",
+  "opencode",
+  "pi",
+  "devin",
+  "antigravity",
+  "oc",
+  "agy",
+  "antigravity-acp",
+]);
+
+export const WORK_PLAN_EFFORTS = new Set([
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+]);
+
+export interface ParsedWorkWorkerSpec {
+  raw: string;
+  label: string | null;
+  kind: "role" | "profile" | "runtime" | "agent";
+  role?: string;
+  profile?: string;
+  harness?: string;
+  model?: string;
+  reasoningEffort?: string;
+  host?: string;
+  agentTarget?: string;
+}
+
+export interface WorkPlanSpec {
+  brief: string;
+  title?: string;
+  mode?: WorkPlanMode;
+  projectPath?: string;
+  workers?: string[];
+  /** Target spec for fan-in synthesis (`false` explicitly skips synthesis). */
+  synthesize?: string | false;
+  /** Explicit items for pool mode. */
+  items?: string[];
+  concurrency?: number;
+  worktrees?: boolean;
+  /** Declarative lifecycle / sweep options. */
+  lifecycle?: string;
+  representativePage?: string;
+  pages?: string[];
+  channel?: string;
+  connectionId?: string;
+  baseSha?: string;
+  role?: string;
+  lead?: string;
+  runId?: string;
+  requestId?: string;
+  requesterId?: string;
+  dryRun?: boolean;
+}
+
+export type WorkPlanWorkerState =
+  | "planned"
+  | "queued"
+  | "waking"
+  | "running"
+  | "waiting"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface WorkPlanResolvedWorker {
+  index: number;
+  label: string;
+  raw: string;
+  stageRole: "worker" | "synthesizer" | "stage" | "page";
+  stageIndex: number;
+  resolutionSource: "crew" | "profile" | "runtime" | "agent" | "auto";
+  role?: string | null;
+  profile?: string | null;
+  harness?: string | null;
+  model?: string | null;
+  reasoningEffort?: string | null;
+  host?: string | null;
+  agentTarget?: string | null;
+  projectPath: string;
+  workId?: string | null;
+  invocationId?: string | null;
+  flightId?: string | null;
+  state: WorkPlanWorkerState;
+  summary?: string | null;
+  output?: string | null;
+  error?: string | null;
+  startedAt?: number | null;
+  completedAt?: number | null;
+}
+
+export type WorkPlanRunState =
+  | "planned"
+  | "active"
+  | "paused"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface WorkStartResponse {
+  dryRun: boolean;
+  workId: string;
+  runId: string;
+  mode: WorkPlanMode;
+  title: string;
+  brief: string;
+  projectPath: string;
+  state: WorkPlanRunState;
+  followUrl: string;
+  topology: WorkTopology;
+  workers: WorkPlanResolvedWorker[];
+  synthesizer: WorkPlanResolvedWorker | null;
+  warnings?: string[];
+  sweep?: Record<string, unknown> | null;
+}
+
+export interface WorkRunSummary {
+  runId: string;
+  workId: string;
+  mode: WorkPlanMode;
+  title: string;
+  brief: string;
+  projectPath: string;
+  state: WorkPlanRunState;
+  followUrl: string;
+  topology: WorkTopology;
+  workers: WorkPlanResolvedWorker[];
+  synthesizer: WorkPlanResolvedWorker | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface WorkCancelResponse {
+  workId: string;
+  runId: string | null;
+  state: WorkPlanRunState;
+  cancelledFlightIds: string[];
+  alreadyTerminal: boolean;
+  reason?: string | null;
+}
+
+/**
+ * Parse a single worker selector token using Scout's existing addressing grammar:
+ * - `@hudson` or `to:hudson` -> explicit agent target
+ * - `[label:]<harness>[/<model>[/<effort>]][@<host>]` -> runtime spec
+ * - `[label:]<profile>[@<host>]` -> launch profile (`opus`, `kimi`, `grok`, ...)
+ * - `[label:]<role>[@<host>]` -> crew role slot (`worker`, `architect`, ...)
+ */
+export function parseWorkWorkerSpec(rawToken: string): ParsedWorkWorkerSpec {
+  const raw = rawToken.trim();
+  if (!raw) {
+    throw new Error("Worker spec cannot be empty.");
+  }
+
+  let label: string | null = null;
+  let body = raw;
+
+  if (body.startsWith("@")) {
+    const target = body.slice(1).trim();
+    if (!target) throw new Error(`Invalid agent worker spec "${raw}".`);
+    return { raw, label: null, kind: "agent", agentTarget: target };
+  }
+
+  if (body.toLowerCase().startsWith("to:")) {
+    const target = body.slice(3).trim();
+    if (!target) throw new Error(`Invalid agent worker spec "${raw}".`);
+    return { raw, label: null, kind: "agent", agentTarget: target };
+  }
+
+  // Optional `label:target` prefix (e.g. `architect:codex/gpt-6.2-astra` or `reviewer:opus`).
+  const colonIdx = body.indexOf(":");
+  if (colonIdx > 0) {
+    const candidateLabel = body.slice(0, colonIdx).trim();
+    const rest = body.slice(colonIdx + 1).trim();
+    if (candidateLabel && rest && /^[a-zA-Z0-9._-]+$/.test(candidateLabel)) {
+      label = candidateLabel;
+      body = rest;
+    }
+  }
+
+  if (body.startsWith("@")) {
+    const target = body.slice(1).trim();
+    if (!target) throw new Error(`Invalid agent worker spec "${raw}".`);
+    return { raw, label, kind: "agent", agentTarget: target };
+  }
+
+  let host: string | undefined;
+  const atIdx = body.lastIndexOf("@");
+  if (atIdx > 0) {
+    const hostPart = body.slice(atIdx + 1).trim();
+    const specPart = body.slice(0, atIdx).trim();
+    if (hostPart && specPart) {
+      host = hostPart;
+      body = specPart;
+    }
+  }
+
+  if (body.includes("/")) {
+    const parts = body.split("/").map((part) => part.trim()).filter(Boolean);
+    const harness = parts[0]?.toLowerCase();
+    if (!harness || !WORK_PLAN_KNOWN_HARNESSES.has(harness)) {
+      throw new Error(`Unknown harness "${parts[0] ?? ""}" in worker spec "${raw}".`);
+    }
+    const model = parts[1] || undefined;
+    const effort = parts[2]?.toLowerCase() || undefined;
+    if (effort && !WORK_PLAN_EFFORTS.has(effort)) {
+      throw new Error(`Invalid reasoning effort "${effort}" in worker spec "${raw}".`);
+    }
+    return {
+      raw,
+      label,
+      kind: "runtime",
+      harness,
+      ...(model ? { model } : {}),
+      ...(effort ? { reasoningEffort: effort } : {}),
+      ...(host ? { host } : {}),
+    };
+  }
+
+  const lower = body.toLowerCase();
+  // Pure launch profiles that are not also direct harness names (e.g. opus, fable, carbon, neon)
+  // vs dual names like kimi/grok/antigravity/opencode/oc where profile resolves model+harness cleanly.
+  if (WORK_PLAN_LAUNCH_PROFILES.has(lower)) {
+    return {
+      raw,
+      label,
+      kind: "profile",
+      profile: lower,
+      ...(host ? { host } : {}),
+    };
+  }
+
+  if (WORK_PLAN_KNOWN_HARNESSES.has(lower)) {
+    return {
+      raw,
+      label,
+      kind: "runtime",
+      harness: lower,
+      ...(host ? { host } : {}),
+    };
+  }
+
+  return {
+    raw,
+    label,
+    kind: "role",
+    role: body,
+    ...(host ? { host } : {}),
+  };
+}
+
+/** Infer the canonical execution mode when the caller omits `mode`. */
+export function inferWorkPlanMode(spec: WorkPlanSpec): WorkPlanMode {
+  if (spec.mode !== undefined) {
+    if (!WORK_PLAN_MODES.includes(spec.mode)) {
+      throw new Error(`Invalid work mode "${String(spec.mode)}". Expected one of: ${WORK_PLAN_MODES.join(", ")}.`);
+    }
+    return spec.mode;
+  }
+  if (
+    spec.lifecycle?.trim().toLowerCase().includes("sweep")
+    || Boolean(spec.representativePage?.trim())
+    || (Array.isArray(spec.pages) && spec.pages.length > 0)
+  ) {
+    return "sweep";
+  }
+  if (Array.isArray(spec.items) && spec.items.length > 0) {
+    return "pool";
+  }
+  if (spec.worktrees) {
+    return "bakeoff";
+  }
+  return "panel";
+}
+
+export function deriveWorkPlanTitle(brief: string, explicitTitle?: string): string {
+  const explicit = explicitTitle?.trim();
+  if (explicit) return explicit;
+  const firstLine = brief
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean) ?? "Swarm work";
+  return firstLine.length > 96 ? `${firstLine.slice(0, 93).trimEnd()}...` : firstLine;
+}

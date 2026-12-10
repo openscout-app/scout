@@ -1,5 +1,7 @@
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import type { WorkRunSummary } from "@openscout/protocol";
+import { requestScoutBrokerJson } from "@openscout/runtime/client";
 import {
   resolveScoutBrokerUrl,
   loadScoutInvocationSnapshot,
@@ -9,6 +11,7 @@ import {
   type ScoutInvocationSnapshot,
   type ScoutWaitResolution,
 } from "../../lib/core/broker/service.ts";
+import { waitForWorkRun } from "./work.ts";
 
 const HELP_FLAGS = new Set(["--help", "-h"]);
 const DEFAULT_WAIT_TIMEOUT_SECONDS = 600;
@@ -97,6 +100,42 @@ export async function runWaitCommand(
   const brokerUrl = resolveScoutBrokerUrl();
   const resolution = await resolveScoutWaitReference(brokerUrl, options.ref);
   if (!resolution.found) {
+    // Check if the ref is an orchestrated multi-agent work run (workId or runId).
+    const existingRun = await requestScoutBrokerJson<WorkRunSummary>(
+      brokerUrl,
+      `/v1/work/runs/${encodeURIComponent(options.ref)}`,
+      { signal: AbortSignal.timeout(5_000) },
+    ).catch(() => null);
+    if (existingRun) {
+      const { run, timedOut: runTimedOut } = await waitForWorkRun(brokerUrl, options.ref, {
+        timeoutSeconds: options.timeoutSeconds ?? DEFAULT_WAIT_TIMEOUT_SECONDS,
+        onUpdate: (snap) => {
+          context.stderr(`[work ${snap.workId}] ${snap.state} (${snap.topology.completedCount}/${snap.topology.memberCount} done)`);
+        },
+      });
+      context.output.writeValue(
+        { input: options.ref, found: true, timedOut: runTimedOut, ...run },
+        () => {
+          const lines = [
+            `Work: ${run.workId} (${run.mode} · ${run.state})`,
+            `Follow: ${run.followUrl}`,
+            ...run.workers.map((w, i) => `  ${i + 1}. ${w.label}: ${w.state}${w.summary ? ` — ${w.summary}` : ""}`),
+          ];
+          if (run.synthesizer) {
+            lines.push(`  -> ${run.synthesizer.label}: ${run.synthesizer.state}${run.synthesizer.summary ? ` — ${run.synthesizer.summary}` : ""}`);
+            if (run.synthesizer.output?.trim()) {
+              lines.push("", run.synthesizer.output.trim());
+            }
+          }
+          if (runTimedOut) {
+            lines.push("", `Wait timed out; work continues running. Re-run: scout wait ${run.workId}`);
+          }
+          return lines.join("\n");
+        },
+      );
+      return;
+    }
+
     const candidates = resolution.candidates.length > 0
       ? ` Candidates: ${resolution.candidates.join(", ")}`
       : "";

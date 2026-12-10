@@ -40,6 +40,9 @@ export interface StartBrokerSweepRequest {
   repoRoot?: string;
   baseSha?: string;
   brief: string;
+  title?: string | null;
+  requestId?: string | null;
+  requestFingerprint?: string | null;
   briefRev?: string;
   captureSettingsHash?: string;
   representativePage: string;
@@ -184,6 +187,9 @@ export class BrokerWorkSweepService {
       repoRoot: input.repoRoot?.trim() || ".",
       baseSha: input.baseSha?.trim() || "HEAD",
       brief,
+      ...(input.title?.trim() ? { title: input.title.trim() } : {}),
+      ...(input.requestId?.trim() ? { requestId: input.requestId.trim() } : {}),
+      ...(input.requestFingerprint?.trim() ? { requestFingerprint: input.requestFingerprint.trim() } : {}),
       briefRev: input.briefRev?.trim() || "v1",
       captureSettingsHash,
       representativePage: input.representativePage.trim(),

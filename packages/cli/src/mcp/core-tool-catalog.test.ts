@@ -236,7 +236,7 @@ test("default, additive groups and full partition the actual local registrations
     "scua_layer_pip", "scua_layer_place", "scua_layer_share", "scua_layer_snapshot", "scua_layer_status",
     "scua_screenshot", "scua_status", "scua_windows",
     "scua_wm_distribute", "scua_wm_place", "scua_wm_stage", "scua_wm_undo", "scua_wm_windows",
-    "session_attach_current", "session_peek", "sessions_radar", "show", "whoami",
+    "session_attach_current", "session_peek", "sessions_radar", "show", "whoami", "work_start",
   ]);
   const legacyFlag = { OPENSCOUT_EXPOSE_DEPRECATED_INVOCATIONS_ASK: "1" };
   expect(await names(legacyFlag)).toEqual(defaults);
