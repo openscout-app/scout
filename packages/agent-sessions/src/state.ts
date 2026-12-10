@@ -264,15 +264,26 @@ export function coalesceUserMessages(
     }
   }
 
-  // Collapse transitive remaps (e.g. A -> B -> C becomes A -> C).
+  // Collapse transitive remaps with path compression (true O(n) even on long alias chains).
+  const resolved = new Set<string>();
   for (const [fromId] of idRemap) {
-    let target = idRemap.get(fromId)!;
+    if (resolved.has(fromId)) continue;
+    const path: string[] = [fromId];
     const seen = new Set<string>([fromId]);
+    let target = idRemap.get(fromId)!;
     while (idRemap.has(target) && !seen.has(target)) {
       seen.add(target);
+      if (resolved.has(target)) {
+        target = idRemap.get(target)!;
+        break;
+      }
+      path.push(target);
       target = idRemap.get(target)!;
     }
-    idRemap.set(fromId, target);
+    for (const node of path) {
+      idRemap.set(node, target);
+      resolved.add(node);
+    }
   }
 
   const compact = removed.size === 0

@@ -244,6 +244,8 @@ export type LandedSubmission = SubmissionBase & {
   messageId: string;
   outcome: SubmissionOutcome;
   proof: SubmissionProof;
+  /** True only when `outcome` was provisionally inferred from a pre-transcript echo. */
+  outcomeProvisional?: boolean;
 };
 
 export type CancelledSubmission = SubmissionBase & {
@@ -351,6 +353,7 @@ function toLandedFromMessage(
     messageId: message.id,
     outcome: message.placement === "mid_turn" ? "steered" : "started",
     proof: "id",
+    ...(message.provisional ? { outcomeProvisional: true } : {}),
   };
 }
 
@@ -390,8 +393,36 @@ export function restoreJournalState(snapshot: JournalSnapshot): JournalState {
   }
   const session = cloneSessionState(snapshot.session);
   const sessionId = session.session.id;
+
+  // Pre-attach clientMessageId links declared by landed submissions so restore
+  // coalesces provisional echoes and canonical transcript rows in one pass.
+  const rawMessages: UserMessage[] = [];
+  for (const message of session.messages ?? []) {
+    if (message.sessionId === sessionId) {
+      rawMessages.push(message);
+    }
+  }
+  const rawById = new Map<string, UserMessage>();
+  for (const message of rawMessages) {
+    rawById.set(message.id, message);
+  }
+  const linkedMessages = [...rawMessages];
+  for (const rawSub of snapshot.submissions) {
+    if (rawSub.sessionId !== sessionId || rawSub.state !== "landed") continue;
+    const target = rawById.get(rawSub.messageId);
+    if (!target) continue;
+    if (target.clientMessageId && target.clientMessageId !== rawSub.clientMessageId) {
+      throw new RangeError(
+        `Landed submission ${rawSub.clientMessageId} conflicts with message ${target.id} clientMessageId ${target.clientMessageId}.`,
+      );
+    }
+    if (!target.clientMessageId) {
+      linkedMessages.push({ ...target, clientMessageId: rawSub.clientMessageId });
+    }
+  }
+
   const { messages: filteredMessages, idRemap } = coalesceUserMessages(
-    session.messages ?? [],
+    linkedMessages,
     sessionId,
   );
   session.messages = filteredMessages;
@@ -420,14 +451,26 @@ export function restoreJournalState(snapshot: JournalSnapshot): JournalState {
     }
     if (sub.state === "landed") {
       const remappedId = idRemap.get(sub.messageId) ?? sub.messageId;
-      if (!messageById.has(remappedId)) {
+      const target = messageById.get(remappedId) ?? messageByClientId.get(sub.clientMessageId);
+      if (!target) {
         throw new RangeError(
           `Landed submission ${sub.clientMessageId} references missing message ${remappedId}.`,
         );
       }
-      submissions[sub.clientMessageId] = remappedId !== sub.messageId
-        ? { ...sub, messageId: remappedId }
-        : sub;
+      if (target.clientMessageId && target.clientMessageId !== sub.clientMessageId) {
+        throw new RangeError(
+          `Landed submission ${sub.clientMessageId} conflicts with message ${target.id} clientMessageId ${target.clientMessageId}.`,
+        );
+      }
+      const nextSub: LandedSubmission = {
+        ...sub,
+        messageId: target.id,
+      };
+      if (nextSub.outcomeProvisional && !target.provisional) {
+        nextSub.outcome = target.placement === "mid_turn" ? "steered" : "started";
+        delete nextSub.outcomeProvisional;
+      }
+      submissions[sub.clientMessageId] = nextSub;
       continue;
     }
     submissions[sub.clientMessageId] = sub;
@@ -586,16 +629,28 @@ export function reduceJournal(
             ...state.submissions,
             [clientMessageId]: toLandedFromMessage(existingSub, merged),
           };
-        } else if (existingSub && existingSub.state === "landed" && replacedIds.includes(existingSub.messageId)) {
-          // Only repoint messageId when an echo row coalesced into a canonical row;
-          // never let passive message observations overwrite an authoritative owner outcome.
-          nextSubmissions = {
-            ...state.submissions,
-            [clientMessageId]: {
+        } else if (existingSub && existingSub.state === "landed") {
+          const idUpdated = replacedIds.includes(existingSub.messageId);
+          // Refine outcome ONLY when it was provisionally guessed from an echo
+          // and canonical observation has now arrived; never overwrite an
+          // authoritative owner outcome.
+          const finalizeProvisionalOutcome = Boolean(existingSub.outcomeProvisional) && !merged.provisional;
+          if (idUpdated || finalizeProvisionalOutcome) {
+            const updated: LandedSubmission = {
               ...existingSub,
-              messageId: merged.id,
-            },
-          };
+              messageId: idUpdated ? merged.id : existingSub.messageId,
+              outcome: finalizeProvisionalOutcome
+                ? (merged.placement === "mid_turn" ? "steered" : "started")
+                : existingSub.outcome,
+            };
+            if (finalizeProvisionalOutcome) {
+              delete updated.outcomeProvisional;
+            }
+            nextSubmissions = {
+              ...state.submissions,
+              [clientMessageId]: updated,
+            };
+          }
         }
       }
 
@@ -614,10 +669,24 @@ export function reduceJournal(
       let nextMessages = state.session.messages ?? [];
       let messagesChanged = false;
       let nextSubmissions = state.submissions;
+      let inlineMerged: UserMessage | undefined;
 
       if (entry.payload.message) {
-        const upserted = upsertUserMessage(nextMessages, entry.payload.message);
+        const inlineMsg = snapshotNormalizedValue(entry.payload.message);
+        if (incoming.state === "landed") {
+          if (inlineMsg.id !== incoming.messageId) {
+            return "resync";
+          }
+          if (inlineMsg.clientMessageId && inlineMsg.clientMessageId !== incoming.clientMessageId) {
+            return "resync";
+          }
+        }
+        const linkedInline: UserMessage = incoming.state === "landed" && !inlineMsg.clientMessageId
+          ? { ...inlineMsg, clientMessageId: incoming.clientMessageId }
+          : inlineMsg;
+        const upserted = upsertUserMessage(nextMessages, linkedInline);
         nextMessages = upserted.messages;
+        inlineMerged = upserted.merged;
         messagesChanged = true;
         if (upserted.replacedIds.length > 0 && upserted.merged.clientMessageId) {
           const linked = nextSubmissions[upserted.merged.clientMessageId];
@@ -639,17 +708,40 @@ export function reduceJournal(
         };
       }
 
-      // Require the referenced message to exist (already observed or delivered
-      // atomically with this entry) before accepting a landed transition.
+      let resolved: Submission = incoming;
       if (incoming.state === "landed") {
-        const hasTarget = nextMessages.some((message) => message.id === incoming.messageId);
-        if (!hasTarget) {
+        // Resolve receipt and observed message together: coalesce echo and
+        // transcript rows using (clientMessageId, messageId), reject conflicting
+        // clientMessageIds, and store the surviving canonical messageId.
+        let target: UserMessage | undefined;
+        if (inlineMerged && (inlineMerged.id === incoming.messageId || inlineMerged.clientMessageId === incoming.clientMessageId)) {
+          target = inlineMerged;
+        } else {
+          target = nextMessages.find((message) => message.id === incoming.messageId)
+            ?? nextMessages.find((message) => message.clientMessageId === incoming.clientMessageId);
+        }
+        if (!target) {
           return "resync";
         }
-      }
-
-      let resolved: Submission = incoming;
-      if (isActiveSubmission(incoming)) {
+        if (target.clientMessageId && target.clientMessageId !== incoming.clientMessageId) {
+          return "resync";
+        }
+        if (!target.clientMessageId) {
+          const upserted = upsertUserMessage(nextMessages, {
+            ...target,
+            clientMessageId: incoming.clientMessageId,
+          });
+          nextMessages = upserted.messages;
+          target = upserted.merged;
+          messagesChanged = true;
+        }
+        const landed: LandedSubmission = {
+          ...incoming,
+          messageId: target.id,
+        };
+        delete landed.outcomeProvisional;
+        resolved = landed;
+      } else if (isActiveSubmission(incoming)) {
         const sessionId = state.session.session.id;
         const matched = nextMessages.find(
           (message) =>

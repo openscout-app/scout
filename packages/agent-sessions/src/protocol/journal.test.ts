@@ -1059,4 +1059,147 @@ describe("session journal reducer and derived views", () => {
       }),
     ).toThrow(RangeError);
   });
+
+  test("coalesces landing receipts with echoes in both arrival orders and refines only provisional outcomes", () => {
+    // 1. dispatch(c) -> provisional E(c) -> atomic landed(c, messageId=T, inline T without clientId) => single [T] row.
+    const atomicJoin = applyAll(createJournalState(makeSession()), [
+      {
+        sessionId: "sess-1",
+        cursor: { epoch: "e1", seq: 1 },
+        at: 1000,
+        payload: { kind: "submission", submission: { clientMessageId: "c1", sessionId: "sess-1", intent: "steer", state: "dispatched", text: "go", at: 1000 } },
+      },
+      {
+        sessionId: "sess-1",
+        cursor: { epoch: "e1", seq: 2 },
+        at: 1001,
+        payload: { kind: "message", message: { id: "E", sessionId: "sess-1", turnId: "t1", index: 0, at: 1001, placement: "opens_turn", text: "go", clientMessageId: "c1", provisional: true } },
+      },
+      {
+        sessionId: "sess-1",
+        cursor: { epoch: "e1", seq: 3 },
+        at: 1002,
+        payload: {
+          kind: "submission",
+          message: { id: "T", sessionId: "sess-1", turnId: "t1", index: 1, at: 1002, placement: "mid_turn", text: "go" },
+          submission: { clientMessageId: "c1", sessionId: "sess-1", intent: "steer", state: "landed", text: null, messageId: "T", outcome: "steered", proof: "text", at: 1000 },
+        },
+      },
+    ]);
+    expect(atomicJoin.session.messages).toHaveLength(1);
+    expect(atomicJoin.session.messages?.[0]).toMatchObject({ id: "T", clientMessageId: "c1" });
+    expect(atomicJoin.submissions.c1).toMatchObject({ state: "landed", messageId: "T", outcome: "steered" });
+
+    // Same rule when T arrived in an earlier entry without clientMessageId, and when restoring a pre-coalesced snapshot.
+    const separateJoin = applyAll(createJournalState(makeSession()), [
+      {
+        sessionId: "sess-1",
+        cursor: { epoch: "e1", seq: 1 },
+        at: 1000,
+        payload: { kind: "submission", submission: { clientMessageId: "c1", sessionId: "sess-1", intent: "steer", state: "dispatched", text: "go", at: 1000 } },
+      },
+      {
+        sessionId: "sess-1",
+        cursor: { epoch: "e1", seq: 2 },
+        at: 1001,
+        payload: { kind: "message", message: { id: "E", sessionId: "sess-1", turnId: "t1", index: 0, at: 1001, placement: "opens_turn", text: "go", clientMessageId: "c1", provisional: true } },
+      },
+      {
+        sessionId: "sess-1",
+        cursor: { epoch: "e1", seq: 3 },
+        at: 1002,
+        payload: { kind: "message", message: { id: "T", sessionId: "sess-1", turnId: "t1", index: 1, at: 1002, placement: "mid_turn", text: "go" } },
+      },
+      {
+        sessionId: "sess-1",
+        cursor: { epoch: "e1", seq: 4 },
+        at: 1003,
+        payload: {
+          kind: "submission",
+          submission: { clientMessageId: "c1", sessionId: "sess-1", intent: "steer", state: "landed", text: null, messageId: "T", outcome: "steered", proof: "text", at: 1000 },
+        },
+      },
+    ]);
+    expect(separateJoin.session.messages).toHaveLength(1);
+    expect(separateJoin.session.messages?.[0]).toMatchObject({ id: "T", clientMessageId: "c1" });
+    expect(separateJoin.submissions.c1).toMatchObject({ state: "landed", messageId: "T", outcome: "steered" });
+
+    const restoredJoin = restoreJournalState({
+      cursor: { epoch: "e1", seq: 4 },
+      session: {
+        session: makeSession(),
+        turns: [],
+        messages: [
+          { id: "E", sessionId: "sess-1", turnId: "t1", index: 0, at: 1001, placement: "opens_turn", text: "go", clientMessageId: "c1", provisional: true },
+          { id: "T", sessionId: "sess-1", turnId: "t1", index: 1, at: 1002, placement: "mid_turn", text: "go" },
+        ],
+      },
+      submissions: [
+        { clientMessageId: "c1", sessionId: "sess-1", intent: "steer", state: "landed", text: null, messageId: "T", outcome: "steered", proof: "text", at: 1000 },
+      ],
+    });
+    expect(restoredJoin.session.messages).toHaveLength(1);
+    expect(restoredJoin.session.messages?.[0]).toMatchObject({ id: "T", clientMessageId: "c1" });
+
+    // 2. Reverse atomic case: canonical T(c) already present -> late atomic receipt naming provisional E(c) keeps T (no resync).
+    const preCanonical = applyAll(createJournalState(makeSession()), [
+      {
+        sessionId: "sess-1",
+        cursor: { epoch: "e1", seq: 1 },
+        at: 1000,
+        payload: { kind: "message", message: { id: "T", sessionId: "sess-1", turnId: "t1", index: 1, at: 1002, placement: "mid_turn", text: "go", clientMessageId: "c1" } },
+      },
+    ]);
+    const reverseAtomic = reduceJournal(
+      restoreJournalState({ cursor: preCanonical.cursor!, session: preCanonical.session, submissions: [] }),
+      {
+        sessionId: "sess-1",
+        cursor: { epoch: "e1", seq: 2 },
+        at: 1003,
+        payload: {
+          kind: "submission",
+          message: { id: "E", sessionId: "sess-1", turnId: "t1", index: 0, at: 1001, placement: "opens_turn", text: "go", clientMessageId: "c1", provisional: true },
+          submission: { clientMessageId: "c1", sessionId: "sess-1", intent: "steer", state: "landed", text: null, messageId: "E", outcome: "steered", proof: "id", at: 1000 },
+        },
+      },
+    ) as JournalState;
+    expect(reverseAtomic).not.toBe("resync");
+    expect(reverseAtomic.session.messages).toHaveLength(1);
+    expect(reverseAtomic.session.messages?.[0]?.id).toBe("T");
+    expect(reverseAtomic.submissions.c1).toMatchObject({ state: "landed", messageId: "T", outcome: "steered" });
+
+    // Contradictory clientMessageId on target message is rejected with resync.
+    expect(reduceJournal(preCanonical, {
+      sessionId: "sess-1",
+      cursor: { epoch: "e1", seq: 2 },
+      at: 1003,
+      payload: {
+        kind: "submission",
+        submission: { clientMessageId: "c-other", sessionId: "sess-1", intent: "steer", state: "landed", text: null, messageId: "T", outcome: "steered", proof: "text", at: 1000 },
+      },
+    })).toBe("resync");
+
+    // 3. Both observation orders WITHOUT explicit owner receipt converge on canonical T / steered.
+    const orderProvFirst = applyAll(createJournalState(makeSession()), [
+      { sessionId: "sess-1", cursor: { epoch: "e1", seq: 1 }, at: 1000, payload: { kind: "submission", submission: { clientMessageId: "c1", sessionId: "sess-1", intent: "steer", state: "dispatched", text: "go", at: 1000 } } },
+      { sessionId: "sess-1", cursor: { epoch: "e1", seq: 2 }, at: 1001, payload: { kind: "message", message: { id: "E", sessionId: "sess-1", turnId: "t1", index: 0, at: 1001, placement: "opens_turn", text: "go", clientMessageId: "c1", provisional: true } } },
+      { sessionId: "sess-1", cursor: { epoch: "e1", seq: 3 }, at: 1002, payload: { kind: "message", message: { id: "T", sessionId: "sess-1", turnId: "t1", index: 1, at: 1002, placement: "mid_turn", text: "go", clientMessageId: "c1" } } },
+    ]);
+    const orderCanonFirst = applyAll(createJournalState(makeSession()), [
+      { sessionId: "sess-1", cursor: { epoch: "e1", seq: 1 }, at: 1000, payload: { kind: "submission", submission: { clientMessageId: "c1", sessionId: "sess-1", intent: "steer", state: "dispatched", text: "go", at: 1000 } } },
+      { sessionId: "sess-1", cursor: { epoch: "e1", seq: 2 }, at: 1002, payload: { kind: "message", message: { id: "T", sessionId: "sess-1", turnId: "t1", index: 1, at: 1002, placement: "mid_turn", text: "go", clientMessageId: "c1" } } },
+      { sessionId: "sess-1", cursor: { epoch: "e1", seq: 3 }, at: 1001, payload: { kind: "message", message: { id: "E", sessionId: "sess-1", turnId: "t1", index: 0, at: 1001, placement: "opens_turn", text: "go", clientMessageId: "c1", provisional: true } } },
+    ]);
+    expect(orderProvFirst.submissions.c1).toMatchObject({ state: "landed", messageId: "T", outcome: "steered" });
+    expect(orderCanonFirst.submissions.c1).toMatchObject({ state: "landed", messageId: "T", outcome: "steered" });
+
+    // Control: explicit owner outcome is NEVER overwritten by later canonical message observation.
+    const explicitOwner = applyAll(createJournalState(makeSession()), [
+      { sessionId: "sess-1", cursor: { epoch: "e1", seq: 1 }, at: 1000, payload: { kind: "submission", submission: { clientMessageId: "c1", sessionId: "sess-1", intent: "steer", state: "dispatched", text: "go", at: 1000 } } },
+      { sessionId: "sess-1", cursor: { epoch: "e1", seq: 2 }, at: 1001, payload: { kind: "message", message: { id: "E", sessionId: "sess-1", turnId: "t1", index: 0, at: 1001, placement: "opens_turn", text: "go", clientMessageId: "c1", provisional: true } } },
+      { sessionId: "sess-1", cursor: { epoch: "e1", seq: 3 }, at: 1002, payload: { kind: "submission", submission: { clientMessageId: "c1", sessionId: "sess-1", intent: "steer", state: "landed", text: null, messageId: "E", outcome: "started", proof: "id", at: 1000 } } },
+      { sessionId: "sess-1", cursor: { epoch: "e1", seq: 4 }, at: 1003, payload: { kind: "message", message: { id: "T", sessionId: "sess-1", turnId: "t1", index: 1, at: 1003, placement: "mid_turn", text: "go", clientMessageId: "c1" } } },
+    ]);
+    expect(explicitOwner.submissions.c1).toMatchObject({ state: "landed", messageId: "T", outcome: "started" });
+  });
 });
