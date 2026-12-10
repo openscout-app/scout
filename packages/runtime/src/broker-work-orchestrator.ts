@@ -109,21 +109,32 @@ function buildWorkFollowUrl(base: string, workId: string): string {
   return `${base.replace(/\/+$/, "")}/work/${encodeURIComponent(workId)}`;
 }
 
-function fingerprintSpec(spec: WorkPlanSpec, mode: WorkPlanMode, projectPath: string): string {
+function fingerprintSpec(
+  spec: WorkPlanSpec,
+  mode: WorkPlanMode,
+  projectPath: string,
+  requesterId: string,
+): string {
   return sha256Hex(JSON.stringify({
     brief: spec.brief.trim(),
     title: spec.title?.trim() ?? null,
     mode,
     projectPath,
+    requesterId,
+    runId: spec.runId?.trim() || null,
     workers: spec.workers ?? null,
     synthesize: spec.synthesize ?? null,
     items: spec.items ?? null,
     concurrency: spec.concurrency ?? null,
     worktrees: spec.worktrees ?? null,
-    lifecycle: spec.lifecycle ?? null,
-    representativePage: spec.representativePage ?? null,
+    lifecycle: spec.lifecycle?.trim() || null,
+    representativePage: spec.representativePage?.trim() || null,
     pages: spec.pages ?? null,
-    channel: spec.channel ?? null,
+    channel: spec.channel?.trim() || null,
+    connectionId: spec.connectionId?.trim() || null,
+    baseSha: spec.baseSha?.trim() || null,
+    role: spec.role?.trim() || null,
+    lead: spec.lead?.trim() || null,
   }));
 }
 
@@ -313,10 +324,27 @@ export class BrokerWorkOrchestrator {
   private readonly runLocks = new Map<string, Promise<unknown>>();
   private readonly inFlightRequests = new Map<string, { fingerprint: string; promise: Promise<WorkStartResponse> }>();
   private readonly startingRuns = new Map<string, Promise<unknown>>();
-  private readonly cancellingRuns = new Set<string>();
+  private readonly cancelRequestedCounts = new Map<string, number>();
 
   constructor(private readonly deps: BrokerWorkOrchestratorDeps) {
     this.now = deps.now ?? (() => Date.now());
+  }
+
+  private markCancelRequested(runId: string): void {
+    this.cancelRequestedCounts.set(runId, (this.cancelRequestedCounts.get(runId) ?? 0) + 1);
+  }
+
+  private unmarkCancelRequested(runId: string): void {
+    const next = (this.cancelRequestedCounts.get(runId) ?? 1) - 1;
+    if (next <= 0) {
+      this.cancelRequestedCounts.delete(runId);
+    } else {
+      this.cancelRequestedCounts.set(runId, next);
+    }
+  }
+
+  private isCancelRequested(runId: string): boolean {
+    return (this.cancelRequestedCounts.get(runId) ?? 0) > 0;
   }
 
   private followUrl(workId: string): string {
@@ -601,14 +629,45 @@ export class BrokerWorkOrchestrator {
     return null;
   }
 
+  private needsWorkerDispatch(worker: WorkPlanResolvedWorker | undefined): boolean {
+    if (!worker) return false;
+    return worker.state === "planned" || (worker.state === "queued" && !worker.flightId);
+  }
+
   private hasUnstartedInitialWork(run: WorkRunRecord, params: PersistedWorkPlanParams): boolean {
     if (run.state !== "active") return false;
     if (params.mode === "panel") {
-      return params.workers.some((worker) => worker.state === "planned");
+      return params.workers.some((worker) => this.needsWorkerDispatch(worker));
     }
     if (params.mode === "relay") {
-      return params.workers[0]?.state === "planned";
+      return this.needsWorkerDispatch(params.workers[0]);
     }
+    return false;
+  }
+
+  private findPendingRelayStageIndex(params: PersistedWorkPlanParams): number {
+    if (params.mode !== "relay") return -1;
+    for (let i = 0; i < params.workers.length; i += 1) {
+      const worker = params.workers[i]!;
+      if (worker.state === "completed") continue;
+      if (this.needsWorkerDispatch(worker)) return i;
+      return -1;
+    }
+    return -1;
+  }
+
+  private hasPendingPanelSynthesis(params: PersistedWorkPlanParams): boolean {
+    if (params.mode !== "panel") return false;
+    if (!params.workers.every((worker) => isTerminalWorkerState(worker.state))) return false;
+    if (!params.workers.some((worker) => worker.state === "completed")) return false;
+    if (!params.synthesizer) return true;
+    return !params.synthesisDispatched || this.needsWorkerDispatch(params.synthesizer);
+  }
+
+  private hasPendingCancelWork(run: WorkRunRecord, params: PersistedWorkPlanParams): boolean {
+    if (params.workers.some((worker) => !isTerminalWorkerState(worker.state))) return true;
+    if (params.synthesizer && !isTerminalWorkerState(params.synthesizer.state)) return true;
+    if (this.deps.getWorkItem && this.deps.getWorkItem(run.rootWorkId)?.state === "working") return true;
     return false;
   }
 
@@ -892,13 +951,22 @@ export class BrokerWorkOrchestrator {
       if (!afterUpsert || !isPersistedWorkPlanParams(afterUpsert.params)) {
         throw makeHttpError(500, `Work run ${runId} disappeared during startup.`);
       }
-      if (afterUpsert.state !== "active") {
-        const summary = this.toSummary(afterUpsert, afterUpsert.params);
-        return {
-          dryRun: false,
-          ...summary,
-          ...(warnings.length > 0 ? { warnings } : {}),
-        };
+      if (this.isCancelRequested(runId) || afterUpsert.state !== "active") {
+        return this.withRunLock(runId, async () => {
+          let current = this.deps.runs.getRun(runId);
+          if (!current || !isPersistedWorkPlanParams(current.params)) {
+            throw makeHttpError(500, `Work run ${runId} disappeared during startup.`);
+          }
+          if (this.isCancelRequested(runId) && current.state === "active") {
+            current = this.deps.runs.setRunState(runId, "cancelled");
+          }
+          const summary = this.toSummary(current, current.params as unknown as PersistedWorkPlanParams);
+          return {
+            dryRun: false,
+            ...summary,
+            ...(warnings.length > 0 ? { warnings } : {}),
+          };
+        });
       }
 
       const currentWorkers = afterUpsert.params.workers;
@@ -908,8 +976,8 @@ export class BrokerWorkOrchestrator {
       if (mode === "panel") {
         const dispatched = await Promise.all(
           currentWorkers.map(async (worker, idx) => {
-            if (worker.state !== "planned") return worker;
-            if (this.deps.runs.getRun(runId)?.state !== "active") return worker;
+            if (!this.needsWorkerDispatch(worker)) return worker;
+            if (this.isCancelRequested(runId) || this.deps.runs.getRun(runId)?.state !== "active") return worker;
             dispatchedIndices.add(idx);
             return this.dispatchWorker(
               runId,
@@ -927,7 +995,11 @@ export class BrokerWorkOrchestrator {
       } else {
         // Relay: dispatch only stage 0 now; subsequent stages advance in onTerminalFlight.
         const first = currentWorkers[0]!;
-        if (first.state === "planned" && this.deps.runs.getRun(runId)?.state === "active") {
+        if (
+          this.needsWorkerDispatch(first)
+          && !this.isCancelRequested(runId)
+          && this.deps.runs.getRun(runId)?.state === "active"
+        ) {
           dispatchedIndices.add(0);
           updatedWorkers[0] = await this.dispatchWorker(
             runId,
@@ -955,11 +1027,11 @@ export class BrokerWorkOrchestrator {
         });
 
         // If cancel() landed while dispatches were in flight, persist newly returned flight IDs
-        // so cancel() sees them (or cancel them immediately if cancel() is not already waiting).
-        if (current.state === "cancelled") {
+        // and mark cancelled inside the lock so cancel() reconciles and reports every flight.
+        if (this.isCancelRequested(runId) || current.state === "cancelled") {
           const reason = current.params.cancelReason || "Cancelled by operator.";
           let finalWorkers = mergedWorkers;
-          if (!this.cancellingRuns.has(runId)) {
+          if (!this.isCancelRequested(runId)) {
             finalWorkers = await Promise.all(mergedWorkers.map(async (worker) => {
               if (isTerminalWorkerState(worker.state)) return worker;
               if (worker.flightId && this.deps.cancelFlight) {
@@ -973,10 +1045,13 @@ export class BrokerWorkOrchestrator {
               };
             }));
           }
-          const saved = this.deps.runs.updateRunParams(runId, {
+          let saved = this.deps.runs.updateRunParams(runId, {
             ...current.params,
             workers: finalWorkers,
           } as unknown as Record<string, unknown>);
+          if (saved.state === "active") {
+            saved = this.deps.runs.setRunState(runId, "cancelled");
+          }
           const summary = this.toSummary(saved, saved.params as unknown as PersistedWorkPlanParams);
           return {
             dryRun: false,
@@ -1055,7 +1130,7 @@ export class BrokerWorkOrchestrator {
     const title = deriveWorkPlanTitle(brief, spec.title);
     const requesterId = spec.requesterId?.trim() || this.deps.operatorActorId;
     const requestId = spec.requestId?.trim() || null;
-    const fingerprint = fingerprintSpec(spec, mode, projectPath);
+    const fingerprint = fingerprintSpec(spec, mode, projectPath, requesterId);
 
     if (mode === "bakeoff" || mode === "pool") {
       throw makeHttpError(
@@ -1081,6 +1156,21 @@ export class BrokerWorkOrchestrator {
         }
         if (this.hasUnstartedInitialWork(existing.run, existing.params)) {
           const resumed = this.completeInitialStartup(existing.run.id, []).finally(() => {
+            if (this.inFlightRequests.get(requestId)?.promise === resumed) {
+              this.inFlightRequests.delete(requestId);
+            }
+          });
+          this.inFlightRequests.set(requestId, { fingerprint, promise: resumed });
+          return resumed;
+        }
+        if (
+          existing.run.state === "active"
+          && (
+            this.findPendingRelayStageIndex(existing.params) > 0
+            || this.hasPendingPanelSynthesis(existing.params)
+          )
+        ) {
+          const resumed = this.reconcilePendingHandoff(existing.run.id).finally(() => {
             if (this.inFlightRequests.get(requestId)?.promise === resumed) {
               this.inFlightRequests.delete(requestId);
             }
@@ -1433,30 +1523,9 @@ export class BrokerWorkOrchestrator {
       };
     }
 
-    const startupPending = this.startingRuns.get(runId);
-    if (pre.state === "cancelled" && !startupPending && !this.cancellingRuns.has(runId)) {
-      return {
-        workId: pre.rootWorkId,
-        runId: pre.id,
-        state: "cancelled",
-        cancelledFlightIds: [],
-        alreadyTerminal: true,
-        reason: pre.params.cancelReason ?? trimmedReason,
-      };
-    }
-
-    const markedByThisCall = pre.state !== "cancelled";
-    if (markedByThisCall) {
-      // Mark run cancelled immediately BEFORE waiting on in-flight startup so no new
-      // worker dispatches start after cancel() has been invoked.
-      this.deps.runs.setRunState(runId, "cancelled");
-      this.deps.runs.updateRunParams(runId, {
-        ...pre.params,
-        cancelReason: trimmedReason,
-      } as unknown as Record<string, unknown>);
-      this.cancellingRuns.add(runId);
-    }
-
+    // Signal cancellation in-memory (without mutating SQLite outside withRunLock)
+    // so any concurrent startup or paused callback yields to the locked cancellation transition.
+    this.markCancelRequested(runId);
     try {
       const pendingStartup = this.startingRuns.get(runId);
       if (pendingStartup) {
@@ -1470,7 +1539,8 @@ export class BrokerWorkOrchestrator {
         }
         const params = fresh.params;
 
-        if (!markedByThisCall) {
+        // If the run completed cleanly before cancel acquired the lock, preserve completion.
+        if (fresh.state === "completed") {
           return {
             workId: fresh.rootWorkId,
             runId: fresh.id,
@@ -1480,6 +1550,28 @@ export class BrokerWorkOrchestrator {
             reason: params.cancelReason ?? trimmedReason,
           };
         }
+
+        // If already cancelled AND every worker/synthesizer + root work item is already cleaned up,
+        // treat as an idempotent terminal no-op. Otherwise reconcile remaining non-terminal flights
+        // (e.g. after a crash or restart mid-cancellation).
+        if (fresh.state === "cancelled" && !this.hasPendingCancelWork(fresh, params)) {
+          return {
+            workId: fresh.rootWorkId,
+            runId: fresh.id,
+            state: "cancelled",
+            cancelledFlightIds: [],
+            alreadyTerminal: true,
+            reason: params.cancelReason ?? trimmedReason,
+          };
+        }
+
+        if (fresh.state !== "cancelled") {
+          this.deps.runs.setRunState(fresh.id, "cancelled");
+        }
+        this.deps.runs.updateRunParams(fresh.id, {
+          ...params,
+          cancelReason: trimmedReason,
+        });
 
         const cancelledFlightIds: string[] = [];
         const cancelWorker = async (worker: WorkPlanResolvedWorker): Promise<WorkPlanResolvedWorker> => {
@@ -1529,10 +1621,108 @@ export class BrokerWorkOrchestrator {
         };
       });
     } finally {
-      if (markedByThisCall) {
-        this.cancellingRuns.delete(runId);
-      }
+      this.unmarkCancelRequested(runId);
     }
+  }
+
+  private async reconcilePendingHandoff(runId: string): Promise<WorkStartResponse> {
+    return this.withRunLock(runId, async () => {
+      const current = this.deps.runs.getRun(runId);
+      if (!current || !isPersistedWorkPlanParams(current.params)) {
+        throw makeHttpError(404, `No work run found for "${runId}".`, "work_run_not_found");
+      }
+      if (current.state !== "active" || this.isCancelRequested(runId)) {
+        return { dryRun: false, ...this.toSummary(current, current.params) };
+      }
+
+      if (current.params.mode === "relay") {
+        const pendingIdx = this.findPendingRelayStageIndex(current.params);
+        if (pendingIdx > 0) {
+          const updated = await this.dispatchPendingRelayStage(current, current.params, pendingIdx);
+          return { dryRun: false, ...this.toSummary(updated, updated.params as unknown as PersistedWorkPlanParams) };
+        }
+      } else if (current.params.mode === "panel" && this.hasPendingPanelSynthesis(current.params)) {
+        const updated = await this.advanceCompletedPanel(current, current.params);
+        return { dryRun: false, ...this.toSummary(updated, updated.params as unknown as PersistedWorkPlanParams) };
+      }
+
+      return { dryRun: false, ...this.toSummary(current, current.params) };
+    });
+  }
+
+  private async dispatchPendingRelayStage(
+    run: WorkRunRecord,
+    params: PersistedWorkPlanParams,
+    nextIdx: number,
+  ): Promise<WorkRunRecord> {
+    const runId = run.id;
+    const nextWorkers = [...params.workers];
+    const candidate = nextWorkers[nextIdx];
+    if (!candidate || !this.needsWorkerDispatch(candidate)) {
+      return this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers });
+    }
+    if (this.isCancelRequested(runId)) {
+      return this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers });
+    }
+
+    const nextStage: WorkPlanResolvedWorker = { ...candidate, state: "queued" };
+    nextWorkers[nextIdx] = nextStage;
+    this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers });
+
+    const dispatchedNext = await this.dispatchWorker(
+      runId,
+      run.rootWorkId,
+      "relay",
+      params.requesterId,
+      nextStage,
+      buildRelayStagePrompt(params.brief, nextStage, nextWorkers.slice(0, nextIdx), nextWorkers.length),
+    );
+    nextWorkers[nextIdx] = dispatchedNext;
+
+    const postDispatch = this.deps.runs.getRun(runId);
+    if (this.isCancelRequested(runId) || postDispatch?.state === "cancelled") {
+      // Persist newly returned flightId so waiting cancel() cancels and reports it.
+      if (!this.isCancelRequested(runId) && dispatchedNext.flightId && !isTerminalWorkerState(dispatchedNext.state) && this.deps.cancelFlight) {
+        await this.deps.cancelFlight(dispatchedNext.flightId, "Cancelled by operator.").catch(() => false);
+        nextWorkers[nextIdx] = {
+          ...dispatchedNext,
+          state: "cancelled",
+          error: "Cancelled by operator.",
+          completedAt: this.now(),
+        };
+      }
+      return this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers });
+    }
+
+    if (dispatchedNext.state === "failed") {
+      for (let j = nextIdx + 1; j < nextWorkers.length; j += 1) {
+        if (nextWorkers[j]!.state === "planned") {
+          nextWorkers[j] = {
+            ...nextWorkers[j]!,
+            state: "cancelled",
+            error: `Skipped because stage ${nextIdx + 1} failed to dispatch.`,
+            completedAt: this.now(),
+          };
+        }
+      }
+      this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers, failed: true });
+      const saved = this.deps.runs.setRunState(runId, "completed");
+      await this.upsertRootWorkItem({
+        workId: run.rootWorkId,
+        runId,
+        mode: "relay",
+        title: params.title,
+        brief: params.brief,
+        requesterId: params.requesterId,
+        state: "cancelled",
+        summary: dispatchedNext.error ?? `Stage ${nextIdx + 1} failed to dispatch.`,
+        createdAt: run.createdAt,
+        updatedAt: this.now(),
+      });
+      return saved;
+    }
+
+    return this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers });
   }
 
   private async advanceCompletedPanel(
@@ -1541,15 +1731,22 @@ export class BrokerWorkOrchestrator {
     completedAt = this.now(),
   ): Promise<WorkRunRecord> {
     const runId = run.id;
-    // Never settle a panel run while a synthesizer has already been dispatched.
-    if (params.synthesizer && params.synthesisDispatched) {
+    const synthNeedsDispatch = Boolean(
+      params.synthesizer
+      && (!params.synthesisDispatched || this.needsWorkerDispatch(params.synthesizer)),
+    );
+    // Never settle a panel run while a synthesizer has already been dispatched with a live flight.
+    if (params.synthesizer && !synthNeedsDispatch) {
       return run;
     }
 
     const nextWorkers = params.workers;
     const anyCompleted = nextWorkers.some((w) => w.state === "completed");
 
-    if (params.synthesizer && !params.synthesisDispatched && anyCompleted) {
+    if (params.synthesizer && synthNeedsDispatch && anyCompleted) {
+      if (this.isCancelRequested(runId)) {
+        return this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers });
+      }
       // Intent-before-effect: persist synthesisDispatched=true before calling acceptDelivery.
       const plannedSynth: WorkPlanResolvedWorker = { ...params.synthesizer, state: "queued" };
       this.deps.runs.updateRunParams(runId, {
@@ -1569,11 +1766,23 @@ export class BrokerWorkOrchestrator {
       );
 
       const postDispatch = this.deps.runs.getRun(runId);
-      if (postDispatch && postDispatch.state === "cancelled") {
-        if (dispatchedSynth.flightId && !isTerminalWorkerState(dispatchedSynth.state) && this.deps.cancelFlight) {
+      if (this.isCancelRequested(runId) || postDispatch?.state === "cancelled") {
+        let finalSynth = dispatchedSynth;
+        if (!this.isCancelRequested(runId) && dispatchedSynth.flightId && !isTerminalWorkerState(dispatchedSynth.state) && this.deps.cancelFlight) {
           await this.deps.cancelFlight(dispatchedSynth.flightId, "Cancelled by operator.").catch(() => false);
+          finalSynth = {
+            ...dispatchedSynth,
+            state: "cancelled",
+            error: "Cancelled by operator.",
+            completedAt: this.now(),
+          };
         }
-        return postDispatch;
+        return this.deps.runs.updateRunParams(runId, {
+          ...params,
+          workers: nextWorkers,
+          synthesizer: finalSynth,
+          synthesisDispatched: true,
+        });
       }
 
       const synthFailed = dispatchedSynth.state === "failed";
@@ -1636,11 +1845,10 @@ export class BrokerWorkOrchestrator {
     if (!runId) return;
 
     await this.withRunLock(runId, async () => {
-      const run = this.deps.runs.getRun(runId);
-      if (!run || !isPersistedWorkPlanParams(run.params)) return;
-      if (run.state !== "active") return;
+      const initialRun = this.deps.runs.getRun(runId);
+      if (!initialRun || !isPersistedWorkPlanParams(initialRun.params)) return;
+      if (initialRun.state !== "active" || this.isCancelRequested(runId)) return;
 
-      const params = run.params;
       const stageRole = invocation?.metadata?.workPlanStageRole;
       const workerIndex = typeof invocation?.metadata?.workPlanWorkerIndex === "number"
         ? invocation.metadata.workPlanWorkerIndex
@@ -1649,6 +1857,14 @@ export class BrokerWorkOrchestrator {
       const replyText = (await this.deps.readFlightReply?.(flight, invocation)) ?? flight.summary ?? null;
       const phase = normalizeWorkTopologyPhase(flight.state) as WorkPlanWorkerState;
       const completedAt = flight.completedAt ?? this.now();
+
+      // Re-check run state and pending cancel signal AFTER awaiting readFlightReply so
+      // cancellation and completion always agree on a single serialized terminal transition.
+      const run = this.deps.runs.getRun(runId);
+      if (!run || !isPersistedWorkPlanParams(run.params)) return;
+      if (run.state !== "active" || this.isCancelRequested(runId)) return;
+
+      const params = run.params;
 
       const applyTerminal = (worker: WorkPlanResolvedWorker): WorkPlanResolvedWorker => ({
         ...worker,
@@ -1687,14 +1903,24 @@ export class BrokerWorkOrchestrator {
           return;
         }
 
-        // Ignore duplicate/late worker terminal callbacks once synthesis has been dispatched.
-        if (params.synthesisDispatched) return;
-
         const idx = workerIndex >= 0 && workerIndex < params.workers.length
           ? workerIndex
           : params.workers.findIndex((w) => w.flightId === flight.id || w.invocationId === flight.invocationId);
         if (idx === -1) return;
-        if (isTerminalWorkerState(params.workers[idx]!.state)) return;
+
+        // If this worker is already terminal, recover a stranded synthesis handoff if needed,
+        // otherwise treat the replay as a strict no-op.
+        if (isTerminalWorkerState(params.workers[idx]!.state)) {
+          if (this.hasPendingPanelSynthesis(params)) {
+            await this.advanceCompletedPanel(run, params, completedAt);
+          }
+          return;
+        }
+
+        // Ignore late worker terminal callbacks once synthesis has a live flight.
+        if (params.synthesisDispatched && params.synthesizer && !this.needsWorkerDispatch(params.synthesizer)) {
+          return;
+        }
 
         const nextWorkers = [...params.workers];
         nextWorkers[idx] = applyTerminal(nextWorkers[idx]!);
@@ -1714,8 +1940,16 @@ export class BrokerWorkOrchestrator {
           ? workerIndex
           : params.workers.findIndex((w) => w.flightId === flight.id || w.invocationId === flight.invocationId);
         if (idx === -1) return;
-        // Replayed terminal callback for an already-terminal stage must be a no-op.
-        if (isTerminalWorkerState(params.workers[idx]!.state)) return;
+
+        // If this stage is already terminal, recover any stranded next-stage handoff
+        // (queued without a flightId after a crash); otherwise treat the replay as a no-op.
+        if (isTerminalWorkerState(params.workers[idx]!.state)) {
+          const pendingIdx = this.findPendingRelayStageIndex(params);
+          if (pendingIdx > 0) {
+            await this.dispatchPendingRelayStage(run, params, pendingIdx);
+          }
+          return;
+        }
 
         const nextWorkers = [...params.workers];
         nextWorkers[idx] = applyTerminal(nextWorkers[idx]!);
@@ -1751,63 +1985,12 @@ export class BrokerWorkOrchestrator {
 
         const nextIdx = idx + 1;
         if (nextIdx < nextWorkers.length) {
-          if (nextWorkers[nextIdx]!.state !== "planned") {
-            // Next stage was already dispatched; do not settle the relay early.
+          if (!this.needsWorkerDispatch(nextWorkers[nextIdx])) {
+            // Next stage was already dispatched with a flightId; do not settle the relay early.
             this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers });
             return;
           }
-
-          const nextStage: WorkPlanResolvedWorker = { ...nextWorkers[nextIdx]!, state: "queued" };
-          nextWorkers[nextIdx] = nextStage;
-          this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers });
-
-          const dispatchedNext = await this.dispatchWorker(
-            runId,
-            run.rootWorkId,
-            "relay",
-            params.requesterId,
-            nextStage,
-            buildRelayStagePrompt(params.brief, nextStage, nextWorkers.slice(0, nextIdx), nextWorkers.length),
-          );
-          nextWorkers[nextIdx] = dispatchedNext;
-
-          const postDispatch = this.deps.runs.getRun(runId);
-          if (postDispatch && postDispatch.state === "cancelled") {
-            if (dispatchedNext.flightId && !isTerminalWorkerState(dispatchedNext.state) && this.deps.cancelFlight) {
-              await this.deps.cancelFlight(dispatchedNext.flightId, "Cancelled by operator.").catch(() => false);
-            }
-            return;
-          }
-
-          if (dispatchedNext.state === "failed") {
-            for (let j = nextIdx + 1; j < nextWorkers.length; j += 1) {
-              if (nextWorkers[j]!.state === "planned") {
-                nextWorkers[j] = {
-                  ...nextWorkers[j]!,
-                  state: "cancelled",
-                  error: `Skipped because stage ${nextIdx + 1} failed to dispatch.`,
-                  completedAt: this.now(),
-                };
-              }
-            }
-            this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers, failed: true });
-            this.deps.runs.setRunState(runId, "completed");
-            await this.upsertRootWorkItem({
-              workId: run.rootWorkId,
-              runId,
-              mode: "relay",
-              title: params.title,
-              brief: params.brief,
-              requesterId: params.requesterId,
-              state: "cancelled",
-              summary: dispatchedNext.error ?? `Stage ${nextIdx + 1} failed to dispatch.`,
-              createdAt: run.createdAt,
-              updatedAt: this.now(),
-            });
-            return;
-          }
-
-          this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers });
+          await this.dispatchPendingRelayStage(run, { ...params, workers: nextWorkers }, nextIdx);
           return;
         }
 

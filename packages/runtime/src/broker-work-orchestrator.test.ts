@@ -978,4 +978,348 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
     expect(emptyCancel.status).toBe(200);
     expect(emptyCancel.body.state).toBe("cancelled");
   });
+
+  test("cancel during paused readFlightReply keeps cancel receipt, detail, SQLite, and root work item in agreement", async () => {
+    const db = createTestDb();
+    const runs = new WorkRunStore(db);
+    const workItems = new Map<string, WorkItemRecord>();
+    const invocations = new Map<string, InvocationRequest>();
+    let releaseReply!: () => void;
+    let replyEntered!: () => void;
+    const replyEnteredPromise = new Promise<void>((resolve) => { replyEntered = resolve; });
+    const replyGate = new Promise<void>((resolve) => { releaseReply = resolve; });
+
+    const orchestrator = new BrokerWorkOrchestrator({
+      nodeId: "node-local",
+      operatorActorId: "operator",
+      runs,
+      defaultProjectPath: () => "/tmp/project",
+      upsertWorkItem: async (record) => { workItems.set(record.id, record); },
+      getWorkItem: (id) => workItems.get(id),
+      acceptDelivery: async (req) => {
+        const invocation: InvocationRequest = {
+          id: "inv-pause-1",
+          requesterId: "operator",
+          requesterNodeId: "node-local",
+          targetAgentId: "agent-1",
+          action: "consult",
+          task: req.body,
+          metadata: req.invocationMetadata,
+          createdAt: 1000,
+        };
+        invocations.set(invocation.id, invocation);
+        return {
+          accepted: true,
+          invocation,
+          flight: {
+            id: "flt-pause-1",
+            invocationId: invocation.id,
+            requesterId: "operator",
+            targetAgentId: "agent-1",
+            state: "running",
+            startedAt: 1000,
+          },
+        } as ScoutDeliverResponse;
+      },
+      readFlightReply: async () => {
+        replyEntered();
+        await replyGate;
+        return "Late reply text";
+      },
+    });
+
+    const started = await orchestrator.start({
+      brief: "Pause reply vs cancel",
+      mode: "panel",
+      workers: ["codex"],
+      synthesize: false,
+    });
+
+    const onTermPromise = orchestrator.onTerminalFlight(
+      {
+        id: "flt-pause-1",
+        invocationId: "inv-pause-1",
+        requesterId: "operator",
+        targetAgentId: "agent-1",
+        state: "completed",
+        completedAt: 2000,
+      },
+      invocations.get("inv-pause-1"),
+    );
+    await replyEnteredPromise;
+
+    const cancelPromise = orchestrator.cancel(started.runId, "Cancelled while reading reply");
+    releaseReply();
+
+    const [, cancelReceipt] = await Promise.all([onTermPromise, cancelPromise]);
+    expect(cancelReceipt.state).toBe("cancelled");
+    expect(cancelReceipt.alreadyTerminal).toBe(false);
+    expect(orchestrator.detail(started.runId)?.state).toBe("cancelled");
+    expect(runs.getRun(started.runId)?.state).toBe("cancelled");
+    expect(workItems.get(started.workId)?.state).toBe("cancelled");
+  });
+
+  test("retrying cancel on a fresh orchestrator reconciles running flights left by an interrupted cancellation", async () => {
+    const db = createTestDb();
+    const runs = new WorkRunStore(db);
+    const workItems = new Map<string, WorkItemRecord>();
+
+    const orchestrator1 = new BrokerWorkOrchestrator({
+      nodeId: "node-local",
+      operatorActorId: "operator",
+      runs,
+      defaultProjectPath: () => "/tmp/project",
+      upsertWorkItem: async (record) => { workItems.set(record.id, record); },
+      getWorkItem: (id) => workItems.get(id),
+      acceptDelivery: async () => ({
+        accepted: true,
+        flight: {
+          id: "flt-crash-1",
+          invocationId: "inv-crash-1",
+          requesterId: "operator",
+          targetAgentId: "agent-1",
+          state: "running",
+          startedAt: 1000,
+        },
+      } as ScoutDeliverResponse),
+      // Simulate process dying while cancelFlight is in progress (never settles).
+      cancelFlight: () => new Promise<boolean>(() => {}),
+    });
+
+    const started = await orchestrator1.start({
+      brief: "Crash mid-cancel",
+      mode: "panel",
+      workers: ["codex"],
+      synthesize: false,
+    });
+
+    // Kick off cancel on orchestrator1 and wait a microtask so SQLite transitions to cancelled
+    // while worker 0 is still "running" in persisted params.
+    void orchestrator1.cancel(started.runId, "First cancel attempt");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(runs.getRun(started.runId)?.state).toBe("cancelled");
+
+    // Fresh orchestrator after restart retries cancel -> MUST interrupt flt-crash-1 and finish cleanup.
+    const retriedCancels: string[] = [];
+    const orchestrator2 = new BrokerWorkOrchestrator({
+      nodeId: "node-local",
+      operatorActorId: "operator",
+      runs,
+      defaultProjectPath: () => "/tmp/project",
+      upsertWorkItem: async (record) => { workItems.set(record.id, record); },
+      getWorkItem: (id) => workItems.get(id),
+      acceptDelivery: async () => ({ accepted: true } as ScoutDeliverResponse),
+      cancelFlight: async (flightId) => {
+        retriedCancels.push(flightId);
+        return true;
+      },
+    });
+
+    const reconciled = await orchestrator2.cancel(started.runId, "Retry after restart");
+    expect(reconciled.alreadyTerminal).toBe(false);
+    expect(reconciled.state).toBe("cancelled");
+    expect(reconciled.cancelledFlightIds).toEqual(["flt-crash-1"]);
+    expect(retriedCancels).toEqual(["flt-crash-1"]);
+    expect(orchestrator2.detail(started.runId)?.workers[0]?.state).toBe("cancelled");
+    expect(workItems.get(started.workId)?.state).toBe("cancelled");
+
+    // A subsequent cancel after full cleanup is now a true no-op.
+    const noop = await orchestrator2.cancel(started.runId, "Already cleaned");
+    expect(noop.alreadyTerminal).toBe(true);
+    expect(noop.cancelledFlightIds).toEqual([]);
+    expect(retriedCancels).toEqual(["flt-crash-1"]);
+  });
+
+  test("fresh orchestrator recovers stranded relay stage-2 handoff on both start retry and replayed stage-1 completion", async () => {
+    const setupStrandedRelay = async (requestId: string) => {
+      const db = createTestDb();
+      const runs = new WorkRunStore(db);
+      const invocations = new Map<string, InvocationRequest>();
+      let calls = 0;
+
+      const orchestrator1 = new BrokerWorkOrchestrator({
+        nodeId: "node-local",
+        operatorActorId: "operator",
+        runs,
+        defaultProjectPath: () => "/tmp/project",
+        acceptDelivery: async (req) => {
+          calls += 1;
+          if (calls === 2) {
+            // Simulate process crash after stage-2 queued intent was persisted, before delivery returns.
+            return new Promise<ScoutDeliverResponse>(() => {});
+          }
+          const invocation: InvocationRequest = {
+            id: "inv-relay-s1",
+            requesterId: "operator",
+            requesterNodeId: "node-local",
+            targetAgentId: "agent-1",
+            action: "consult",
+            task: req.body,
+            metadata: req.invocationMetadata,
+            createdAt: 1000,
+          };
+          invocations.set(invocation.id, invocation);
+          return {
+            accepted: true,
+            invocation,
+            flight: {
+              id: "flt-relay-s1",
+              invocationId: invocation.id,
+              requesterId: "operator",
+              targetAgentId: "agent-1",
+              state: "running",
+              startedAt: 1000,
+            },
+          } as ScoutDeliverResponse;
+        },
+        readFlightReply: (flight) => flight.output ?? null,
+      });
+
+      const spec = {
+        brief: "Recover relay stage 2",
+        mode: "relay" as const,
+        workers: ["codex", "claude"],
+        requestId,
+      };
+      const started = await orchestrator1.start(spec);
+      const stage1Done: FlightRecord = {
+        id: "flt-relay-s1",
+        invocationId: "inv-relay-s1",
+        requesterId: "operator",
+        targetAgentId: "agent-1",
+        state: "completed",
+        output: "Stage 1 spec ready",
+        completedAt: 2000,
+      };
+
+      void orchestrator1.onTerminalFlight(stage1Done, invocations.get("inv-relay-s1"));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      const stranded = orchestrator1.detail(started.runId)!;
+      expect(stranded.state).toBe("active");
+      expect(stranded.workers[0]?.state).toBe("completed");
+      expect(stranded.workers[1]?.state).toBe("queued");
+      expect(stranded.workers[1]?.flightId).toBeNull();
+
+      return { db, runs, spec, started, stage1Done, stage1Invocation: invocations.get("inv-relay-s1")! };
+    };
+
+    // Path A: recover via start() retry with same requestId on a fresh orchestrator.
+    {
+      const { runs, spec, started } = await setupStrandedRelay("req-relay-recover-start");
+      const recoveredDeliveries: ScoutDeliverRequest[] = [];
+      const orchestrator2 = new BrokerWorkOrchestrator({
+        nodeId: "node-local",
+        operatorActorId: "operator",
+        runs,
+        defaultProjectPath: () => "/tmp/project",
+        acceptDelivery: async (req) => {
+          recoveredDeliveries.push(req);
+          return {
+            accepted: true,
+            flight: {
+              id: "flt-relay-s2-start",
+              invocationId: "inv-relay-s2-start",
+              requesterId: "operator",
+              targetAgentId: "agent-2",
+              state: "running",
+              startedAt: 3000,
+            },
+          } as ScoutDeliverResponse;
+        },
+      });
+
+      const resumed = await orchestrator2.start(spec);
+      expect(resumed.runId).toBe(started.runId);
+      expect(recoveredDeliveries.length).toBe(1);
+      expect(recoveredDeliveries[0]!.body).toContain("Stage 1 spec ready");
+      expect(resumed.workers[1]?.flightId).toBe("flt-relay-s2-start");
+    }
+
+    // Path B: recover via replayed stage-1 onTerminalFlight on a fresh orchestrator.
+    {
+      const { runs, started, stage1Done, stage1Invocation } = await setupStrandedRelay("req-relay-recover-replay");
+      const recoveredDeliveries: ScoutDeliverRequest[] = [];
+      const orchestrator2 = new BrokerWorkOrchestrator({
+        nodeId: "node-local",
+        operatorActorId: "operator",
+        runs,
+        defaultProjectPath: () => "/tmp/project",
+        acceptDelivery: async (req) => {
+          recoveredDeliveries.push(req);
+          return {
+            accepted: true,
+            flight: {
+              id: "flt-relay-s2-replay",
+              invocationId: "inv-relay-s2-replay",
+              requesterId: "operator",
+              targetAgentId: "agent-2",
+              state: "running",
+              startedAt: 3000,
+            },
+          } as ScoutDeliverResponse;
+        },
+      });
+
+      await orchestrator2.onTerminalFlight(stage1Done, stage1Invocation);
+      expect(recoveredDeliveries.length).toBe(1);
+      expect(recoveredDeliveries[0]!.body).toContain("Stage 1 spec ready");
+      expect(orchestrator2.detail(started.runId)?.workers[1]?.flightId).toBe("flt-relay-s2-replay");
+
+      // Replaying stage 1 again once stage 2 has a flightId must NOT double-dispatch.
+      await orchestrator2.onTerminalFlight(stage1Done, stage1Invocation);
+      expect(recoveredDeliveries.length).toBe(1);
+    }
+  });
+
+  test("changed sweep baseSha, connectionId, role, or lead with same requestId returns 409", async () => {
+    const db = createTestDb();
+    const runs = new WorkRunStore(db);
+    const workSweeps = new BrokerWorkSweepService(new DesignSweepCoordinator({ database: db }));
+    const orchestrator = new BrokerWorkOrchestrator({
+      nodeId: "node-local",
+      operatorActorId: "operator",
+      runs,
+      workSweeps,
+      defaultProjectPath: () => "/tmp/project",
+      acceptDelivery: async () => ({ accepted: true } as ScoutDeliverResponse),
+    });
+
+    const router = createTestRouter(orchestrator, workSweeps);
+    const baseSpec = {
+      brief: "Polish cards",
+      mode: "sweep" as const,
+      representativePage: "/home",
+      pages: ["/home", "/settings"],
+      baseSha: "1111111",
+      role: "designer",
+      lead: "operator",
+      connectionId: "local",
+      requestId: "sweep-sha-req-1",
+    };
+
+    const first = await callRouter<WorkStartResponse>(router, "POST", "/v1/work/start", baseSpec);
+    expect(first.status).toBe(200);
+    expect(runs.getRun(first.body.runId)?.baseSha).toBe("1111111");
+
+    for (const override of [
+      { baseSha: "2222222" },
+      { role: "architect" },
+      { lead: "other-lead" },
+      { connectionId: "board-2" },
+    ]) {
+      const conflict = await callRouter<{ error: string; code?: string }>(router, "POST", "/v1/work/start", {
+        ...baseSpec,
+        ...override,
+      });
+      expect(conflict.status).toBe(409);
+      expect(conflict.body.code).toBe("request_id_conflict");
+    }
+
+    // Exact retry with same baseSha/role/lead/connectionId still returns the original run.
+    const same = await callRouter<WorkStartResponse>(router, "POST", "/v1/work/start", baseSpec);
+    expect(same.status).toBe(200);
+    expect(same.body.runId).toBe(first.body.runId);
+    expect(runs.getRun(first.body.runId)?.baseSha).toBe("1111111");
+  });
 });
