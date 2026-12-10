@@ -21,6 +21,9 @@ export function renderPermissionsCommandHelp(): string {
     "  scout permissions rules [--json]",
     "  scout permissions dry-run <allow|ask|deny> '<rule>' [--project <path>] [--since 30d] [--json]",
     "  scout permissions mode [auto|default] [--json]",
+    "  scout permissions classifier [--provider auto|jev|xai|openai|anthropic|openrouter|custom]",
+    "                               [--model <name>] [--endpoint <url>] [--enable|--disable]",
+    "                               [--api-key-env <ENV_VAR>] [--clear-key] [--test] [--json]",
     "",
     "mode shows or sets the mode outside every grant: auto (Turbo) answers what no rule",
     "covers, default asks. Only the operator sets it; each change goes in the record.",
@@ -42,15 +45,27 @@ export function renderPermissionsCommandHelp(): string {
   ].join("\n");
 }
 
+type ClassifierOptions = {
+  test?: boolean;
+  enabled?: boolean;
+  provider?: string;
+  model?: string;
+  endpoint?: string;
+  apiKeyEnv?: string;
+  clearKey?: boolean;
+};
+
 type Options = {
-  command: "log" | "stats" | "advise" | "rules" | "dry-run" | "mode";
+  command: "log" | "stats" | "advise" | "rules" | "dry-run" | "mode" | "classifier";
   query: URLSearchParams;
   local: boolean;
   /** For `mode`: the mode to set; absent only reads it. */
   mode?: "auto" | "default";
+  classifier?: ClassifierOptions;
 };
 
 const VALUE_FLAGS = new Set(["--since", "--until", "--decision", "--agent", "--rule", "--tool", "--project", "--limit", "--via", "--signal", "--min-asks"]);
+const CLASSIFIER_VALUE_FLAGS = new Set(["--provider", "--model", "--endpoint", "--api-key-env"]);
 
 /** `7d`, `12h`, `30m`, or an epoch in milliseconds. */
 export function parseSince(value: string, now = Date.now()): number {
@@ -69,16 +84,34 @@ export function parseSince(value: string, now = Date.now()): number {
 function parse(args: string[]): Options | "help" {
   if (!args.length || args.includes("--help") || args.includes("-h")) return "help";
   const [command, ...rest] = args;
-  if (command !== "log" && command !== "stats" && command !== "advise" && command !== "rules" && command !== "dry-run" && command !== "mode") {
+  if (command !== "log" && command !== "stats" && command !== "advise" && command !== "rules" && command !== "dry-run" && command !== "mode" && command !== "classifier") {
     throw new ScoutCliError(`unknown permissions command ${command} (see scout permissions --help)`);
   }
   const query = new URLSearchParams();
   const positional: string[] = [];
   let local = false;
+  const classifier: ClassifierOptions = {};
   for (let index = 0; index < rest.length; index += 1) {
     const arg = rest[index]!;
     if (arg === "--json") continue;
     if (arg === "--local" && command === "advise") { local = true; continue; }
+    if (command === "classifier") {
+      if (arg === "--enable") { classifier.enabled = true; continue; }
+      if (arg === "--disable") { classifier.enabled = false; continue; }
+      if (arg === "--test") { classifier.test = true; continue; }
+      if (arg === "--clear-key") { classifier.clearKey = true; continue; }
+      const [cFlag, cInline] = arg.includes("=") && arg.startsWith("--") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined];
+      if (CLASSIFIER_VALUE_FLAGS.has(cFlag)) {
+        const value = cInline ?? rest[++index];
+        if (value === undefined || (cInline === undefined && value.startsWith("--"))) throw new ScoutCliError(`${cFlag} needs a value`);
+        if (cFlag === "--provider") classifier.provider = value;
+        else if (cFlag === "--model") classifier.model = value;
+        else if (cFlag === "--endpoint") classifier.endpoint = value;
+        else if (cFlag === "--api-key-env") classifier.apiKeyEnv = value;
+        continue;
+      }
+      throw new ScoutCliError(`unexpected argument for permissions classifier: ${arg}`);
+    }
     const [flag, inline] = arg.includes("=") && arg.startsWith("--") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined];
     if (VALUE_FLAGS.has(flag)) {
       const value = inline ?? rest[++index];
@@ -102,6 +135,8 @@ function parse(args: string[]): Options | "help" {
     if (extra.length || (mode !== undefined && mode !== "auto" && mode !== "default")) throw new ScoutCliError("scout permissions mode takes auto or default, or nothing to show it");
     if (query.size) throw new ScoutCliError("scout permissions mode takes no flags but --json");
     return { command, query, local: false, ...(mode ? { mode } : {}) };
+  } else if (command === "classifier") {
+    return { command, query, local: false, classifier };
   } else if (positional.length) {
     throw new ScoutCliError(`scout permissions ${command} takes no arguments`);
   }
@@ -287,6 +322,80 @@ export async function runPermissionsCommand(context: ScoutCommandContext, args: 
     context.output.writeValue(result, (value) => `mode ${value.mode}${value.mode === "auto" ? " (Turbo on)" : " (Turbo off)"}  ${value.path}`);
     return;
   }
+  if (options.command === "classifier") {
+    const cfg = options.classifier ?? {};
+    const apiKey = cfg.apiKeyEnv ? (process.env[cfg.apiKeyEnv]?.trim() || "") : undefined;
+    if (cfg.apiKeyEnv && !apiKey) {
+      throw new ScoutCliError(`environment variable ${cfg.apiKeyEnv} is empty or unset`);
+    }
+    const hasWrite = cfg.enabled !== undefined || cfg.provider !== undefined || cfg.model !== undefined
+      || cfg.endpoint !== undefined || apiKey !== undefined || cfg.clearKey === true;
+    if (hasWrite) {
+      const updated = await requestScoutBrokerJson<Record<string, unknown>>(baseUrl, "/v1/permissions/classifier", {
+        method: "POST",
+        socketPath,
+        signal,
+        body: {
+          ...(cfg.enabled !== undefined ? { enabled: cfg.enabled } : {}),
+          ...(cfg.provider !== undefined ? { provider: cfg.provider } : {}),
+          ...(cfg.model !== undefined ? { model: cfg.model } : {}),
+          ...(cfg.endpoint !== undefined ? { endpoint: cfg.endpoint } : {}),
+          ...(apiKey !== undefined ? { apiKey } : {}),
+          ...(cfg.clearKey ? { clearKey: true } : {}),
+        },
+      });
+      if (!cfg.test) {
+        context.output.writeValue(updated, renderClassifierStatus);
+        return;
+      }
+    }
+    if (cfg.test) {
+      const result = await requestScoutBrokerJson<Record<string, unknown>>(baseUrl, "/v1/permissions/classifier/test", {
+        method: "POST",
+        socketPath,
+        signal,
+        body: {
+          ...(cfg.provider ? { provider: cfg.provider } : {}),
+          ...(cfg.model ? { model: cfg.model } : {}),
+          ...(cfg.endpoint ? { endpoint: cfg.endpoint } : {}),
+        },
+      });
+      context.output.writeValue(result, (value) => {
+        if (value.ok) {
+          const c = value.classification as { bucket?: string; confidence?: number; reason?: string } | undefined;
+          return `ok  ${String(value.provider)} (${String(value.model)}) · ${String(value.latencyMs)}ms → ${c?.bucket ?? "?"} (${Math.round((c?.confidence ?? 0) * 100)}%) · ${c?.reason ?? ""}`;
+        }
+        return `failed  ${String(value.error ?? "classifier test failed")}`;
+      });
+      return;
+    }
+    const status = await requestScoutBrokerJson<Record<string, unknown>>(baseUrl, "/v1/permissions/classifier", {
+      method: "GET",
+      socketPath,
+      signal,
+    });
+    context.output.writeValue(status, renderClassifierStatus);
+    return;
+  }
   const result = await requestScoutBrokerJson<DryRun>(baseUrl, path("/v1/permissions/rules/dry-run"), { method: "GET", socketPath, signal });
   context.output.writeValue(result, renderDryRun);
+}
+
+function renderClassifierStatus(value: Record<string, unknown>): string {
+  const enabled = value.enabled === true;
+  const provider = String(value.provider ?? "auto");
+  const resolved = value.resolvedProvider ? String(value.resolvedProvider) : "none";
+  const model = value.model ? String(value.model) : "—";
+  const lines = [
+    `classifier  ${enabled ? "enabled" : "disabled"}  provider=${provider} (active: ${resolved})  model=${model}`,
+    "",
+    "providers (BYOK):",
+  ];
+  const providers = Array.isArray(value.providers) ? value.providers as Array<Record<string, unknown>> : [];
+  for (const p of providers) {
+    const state = p.configured ? `ready (${String(p.keySource)}${p.keyHint ? ` ${String(p.keyHint)}` : ""})` : "not configured";
+    const pricing = p.pricingHint ? ` · ${String(p.pricingHint)}` : "";
+    lines.push(`  ${String(p.id).padEnd(11)} ${String(p.label).padEnd(16)} ${state.padEnd(28)} ${String(p.signupUrl)}${pricing}`);
+  }
+  return lines.join("\n");
 }

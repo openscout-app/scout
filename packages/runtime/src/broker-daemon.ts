@@ -81,7 +81,7 @@ import {
   type PermissionSupervisorVerdict,
 } from "./permission-supervisor.js";
 import { appendContinuationAudit, continuationPolicyPath, DEFAULT_AUTO_APPLY_DELAY_MS, loadContinuationPolicy, type ContinuationAuditEntry } from "./continuation/grants.js";
-import { classifyPermissionWithJev } from "./continuation/jev-permission-classifier.js";
+import { PermissionClassifier } from "./continuation/permission-classifier.js";
 import { HOOK_ALLOW_CACHE_DEFAULT_TTL_SECONDS, isFastPathEligiblePolicy } from "./hook-allow-cache.js";
 import { FirstSeenPermissionTracker } from "./continuation/first-seen.js";
 import { readContinuationAudit } from "./continuation/permission-log.js";
@@ -3986,6 +3986,7 @@ const permissionService = new BrokerPermissionService({
 configureManagedPermissionHandler((invocation, prompt) => permissionService.wait(invocation, prompt));
 
 /** Permission dialogs of Claude Code and Antigravity sessions, raised by their hooks. */
+const permissionClassifier = new PermissionClassifier();
 const nativePermissions = new NativePermissionRequests({
   permissions: permissionService,
   allowCacheSeconds: (ask) => {
@@ -4004,8 +4005,8 @@ const nativePermissions = new NativePermissionRequests({
   reviewAutoContinue: async (ask, verdict) => {
     const policy = loadContinuationPolicy();
     const delayMs = policy.autoApplyDelayMs ?? 0;
-    const useJev = Boolean(policy.jevClassifier);
-    if (delayMs === 0 && !useJev) return { mode: "allow_now" };
+    const useClassifier = policy.classifier ? policy.classifier.enabled : Boolean(policy.jevClassifier);
+    if (delayMs === 0 && !useClassifier) return { mode: "allow_now" };
     // Explicit operator allow rules always run at 0ms without LLM or countdown.
     if (verdict.list === "allow") return { mode: "allow_now" };
     const command = describeNativeToolInput(ask.toolInput);
@@ -4014,10 +4015,10 @@ const nativePermissions = new NativePermissionRequests({
       tool: ask.toolName,
       command,
     });
-    // Already-approved shapes with known deterministic risk skip Jev & delay.
+    // Already-approved shapes with known deterministic risk skip classifier & delay.
     if (!firstSeen && verdict.risk !== "unknown") return { mode: "allow_now" };
-    if (useJev) {
-      const classified = await classifyPermissionWithJev({
+    if (useClassifier) {
+      const classified = await permissionClassifier.classify({
         harness: ask.harness,
         toolName: ask.toolName,
         command: command ?? null,

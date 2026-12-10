@@ -407,6 +407,9 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/pairing/attach": "local",
   "POST /v1/pairing/detach": "local",
   // Operator authorization; the handler also refuses remote transport.
+  "GET /v1/permissions/classifier": "local",
+  "POST /v1/permissions/classifier": "local",
+  "POST /v1/permissions/classifier/test": "local",
   "POST /v1/permissions/decide": "local",
   "POST /v1/permissions/hold": "local",
   "POST /v1/permissions/native": "local",

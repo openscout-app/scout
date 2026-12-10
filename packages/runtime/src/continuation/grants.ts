@@ -25,6 +25,10 @@
 
 import { parsePermissionSignalSettings, type PermissionSignalSettings } from "./signals.js";
 import {
+  isClassifierProviderSelection,
+  type ClassifierProviderSelection,
+} from "./classifier-credentials.js";
+import {
   appendFileSync,
   closeSync,
   existsSync,
@@ -60,6 +64,13 @@ export type ContinuationGrant =
   | { scope: "project"; path: string; level: ContinuationLevel; permissions?: Partial<PermissionRuleSet>; signals?: PermissionSignalSettings }
   | { scope: "session"; herdrSession: string; paneId: string; level: ContinuationLevel };
 
+export type ClassifierPolicyConfig = {
+  enabled: boolean;
+  provider?: ClassifierProviderSelection;
+  model?: string;
+  endpoint?: string;
+};
+
 export type ContinuationPolicyFile = {
   /** Lets the cheap model read live dialogs on granted panes. Default false. */
   allowModel: boolean;
@@ -72,8 +83,10 @@ export type ContinuationPolicyFile = {
   defaultMode?: PermissionMode;
   /** Grace window (ms) before Turbo auto-approves novel/reviewable calls. 0 = instant. */
   autoApplyDelayMs?: number;
-  /** Let Jev (TypeSafe System-1 classifier) triage novel/gray-zone calls. Default false. */
+  /** Legacy flag: let Jev triage novel/gray-zone calls. Prefer `classifier`. */
   jevClassifier?: boolean;
+  /** Pluggable BYOK decision classifier configuration (Jev, xAI, OpenAI, Anthropic, OpenRouter, or local/custom). */
+  classifier?: ClassifierPolicyConfig;
   /** Escalation signals turned off, everywhere or for some projects. Every one is on by default. */
   signals?: PermissionSignalSettings;
 };
@@ -163,6 +176,17 @@ export function parseContinuationPolicy(raw: unknown): ContinuationPolicyFile {
   const parsedDelay = rawPermissions ? normalizeAutoApplyDelayMs(rawPermissions.autoApplyDelayMs) : undefined;
   const autoApplyDelayMs = parsedDelay && parsedDelay > 0 ? parsedDelay : undefined;
   const jevClassifier = rawPermissions?.jevClassifier === true ? true : undefined;
+  const rawClassifier = rawPermissions?.classifier && typeof rawPermissions.classifier === "object" && !Array.isArray(rawPermissions.classifier)
+    ? rawPermissions.classifier as Record<string, unknown>
+    : undefined;
+  const classifier: ClassifierPolicyConfig | undefined = rawClassifier
+    ? {
+      enabled: rawClassifier.enabled === true,
+      ...(isClassifierProviderSelection(rawClassifier.provider) ? { provider: rawClassifier.provider } : {}),
+      ...(typeof rawClassifier.model === "string" && rawClassifier.model.trim() ? { model: rawClassifier.model.trim().slice(0, 120) } : {}),
+      ...(typeof rawClassifier.endpoint === "string" && rawClassifier.endpoint.trim() ? { endpoint: rawClassifier.endpoint.trim().slice(0, 400) } : {}),
+    }
+    : undefined;
   return {
     allowModel: record.allowModel === true,
     grants,
@@ -171,6 +195,7 @@ export function parseContinuationPolicy(raw: unknown): ContinuationPolicyFile {
     ...(defaultMode ? { defaultMode } : {}),
     ...(autoApplyDelayMs !== undefined ? { autoApplyDelayMs } : {}),
     ...(jevClassifier ? { jevClassifier } : {}),
+    ...(classifier ? { classifier } : {}),
     ...(signals ? { signals } : {}),
   };
 }

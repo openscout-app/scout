@@ -14,6 +14,15 @@ import { gunzipSync } from "node:zlib";
 import { dirname, isAbsolute, resolve, sep } from "node:path";
 
 import {
+  clearClassifierCredential,
+  classifierCredentialsPath,
+  isClassifierProviderId,
+  isClassifierProviderSelection,
+  resolveClassifierEndpoint,
+  saveClassifierCredential,
+  type ClassifierProviderSelection,
+} from "./classifier-credentials.js";
+import {
   appendContinuationAudit,
   continuationAuditPath,
   continuationPermissionScopes,
@@ -521,11 +530,12 @@ export type PermissionModeView = {
 /** The mode outside every grant. A missing or unknown value reads as `default`. */
 export function readPermissionMode(path = continuationPolicyPath()): PermissionModeView {
   const policy = loadContinuationPolicy(path);
+  const classifierEnabled = policy.classifier ? policy.classifier.enabled : Boolean(policy.jevClassifier);
   return {
     mode: policy.defaultMode ?? "default",
     path,
     ...(policy.autoApplyDelayMs ? { autoApplyDelayMs: policy.autoApplyDelayMs } : {}),
-    ...(policy.jevClassifier ? { jevClassifier: true } : {}),
+    ...(classifierEnabled ? { jevClassifier: true } : {}),
   };
 }
 
@@ -578,8 +588,14 @@ export function setPermissionMode(
     else delete permissions.autoApplyDelayMs;
   }
   if (hasJev) {
-    if (input.jevClassifier === true) permissions.jevClassifier = true;
-    else delete permissions.jevClassifier;
+    if (permissions.classifier && typeof permissions.classifier === "object" && !Array.isArray(permissions.classifier)) {
+      permissions.classifier = { ...(permissions.classifier as Record<string, unknown>), enabled: input.jevClassifier === true };
+      delete permissions.jevClassifier;
+    } else if (input.jevClassifier === true) {
+      permissions.jevClassifier = true;
+    } else {
+      delete permissions.jevClassifier;
+    }
   }
 
   if (Object.keys(permissions).length > 0) raw.permissions = permissions;
@@ -608,6 +624,140 @@ export function setPermissionMode(
     reason,
   }, auditPath);
   return readPermissionMode(path);
+}
+
+export type PermissionClassifierUpdateInput = {
+  enabled?: unknown;
+  provider?: unknown;
+  model?: unknown;
+  endpoint?: unknown;
+  apiKey?: unknown;
+  clearKey?: unknown;
+  keyProvider?: unknown;
+};
+
+/**
+ * Updates the pluggable permission classifier settings in `continuation-policy.json`
+ * and optionally saves or clears a BYOK provider API key in the local `0600`
+ * `classifier-credentials.json` file. Keys are never written to policy or audit files.
+ */
+export function setPermissionClassifierConfig(
+  input: PermissionClassifierUpdateInput,
+  options: {
+    policyPath?: string;
+    auditPath?: string;
+    credentialsPath?: string;
+    now?: number;
+  } = {},
+): void {
+  const policyPath = options.policyPath ?? continuationPolicyPath();
+  const auditPath = options.auditPath ?? continuationAuditPath();
+  const credentialsPath = options.credentialsPath ?? classifierCredentialsPath();
+  const now = options.now ?? Date.now();
+
+  const hasEnabled = input.enabled !== undefined;
+  const hasProvider = input.provider !== undefined;
+  const hasModel = input.model !== undefined;
+  const hasEndpoint = input.endpoint !== undefined;
+  const hasApiKey = input.apiKey !== undefined;
+  const hasClearKey = input.clearKey === true;
+
+  if (!hasEnabled && !hasProvider && !hasModel && !hasEndpoint && !hasApiKey && !hasClearKey) {
+    throw new PermissionRuleError("Provide at least one classifier setting to update.");
+  }
+  if (hasEnabled && typeof input.enabled !== "boolean") {
+    throw new PermissionRuleError("enabled must be a boolean");
+  }
+  if (hasProvider && !isClassifierProviderSelection(input.provider)) {
+    throw new PermissionRuleError("provider must be auto, jev, xai, openai, anthropic, openrouter, or custom");
+  }
+  if (hasModel && input.model !== null && typeof input.model !== "string") {
+    throw new PermissionRuleError("model must be a string or null");
+  }
+  if (hasEndpoint && input.endpoint !== null && typeof input.endpoint !== "string") {
+    throw new PermissionRuleError("endpoint must be a URL string or null");
+  }
+  if (hasApiKey && typeof input.apiKey !== "string") {
+    throw new PermissionRuleError("apiKey must be a string");
+  }
+
+  const currentPolicy = loadContinuationPolicy(policyPath);
+  const currentCfg = currentPolicy.classifier ?? (currentPolicy.jevClassifier ? { enabled: true, provider: "jev" as const } : { enabled: false, provider: "auto" as const });
+  const nextProvider: ClassifierProviderSelection = hasProvider ? (input.provider as ClassifierProviderSelection) : (currentCfg.provider ?? "auto");
+
+  if (hasEndpoint && typeof input.endpoint === "string" && input.endpoint.trim()) {
+    const checkProvider = nextProvider === "auto" ? "custom" : nextProvider;
+    const valid = resolveClassifierEndpoint(checkProvider, input.endpoint.trim());
+    if (!valid) {
+      throw new PermissionRuleError("endpoint must be an https URL (http is allowed only for loopback hosts)");
+    }
+  }
+
+  const targetKeyProvider = input.keyProvider !== undefined
+    ? (isClassifierProviderId(input.keyProvider) ? input.keyProvider : null)
+    : (nextProvider === "auto" ? null : nextProvider);
+
+  if ((hasApiKey || hasClearKey) && !targetKeyProvider) {
+    throw new PermissionRuleError("Specify a concrete provider (jev, xai, openai, anthropic, openrouter, or custom) when saving or clearing an API key.");
+  }
+
+  if (hasClearKey && targetKeyProvider) {
+    clearClassifierCredential(targetKeyProvider, credentialsPath);
+  } else if (hasApiKey && targetKeyProvider) {
+    saveClassifierCredential(targetKeyProvider, (input.apiKey as string).trim(), credentialsPath);
+  }
+
+  const policyChanged = hasEnabled || hasProvider || hasModel || hasEndpoint;
+  const changes: string[] = [];
+  if (policyChanged) {
+    const raw = readPolicyForWrite(policyPath);
+    const permissions: Record<string, unknown> = raw.permissions && typeof raw.permissions === "object" && !Array.isArray(raw.permissions)
+      ? { ...(raw.permissions as Record<string, unknown>) }
+      : {};
+    const nextClassifier: Record<string, unknown> = {
+      enabled: hasEnabled ? (input.enabled as boolean) : currentCfg.enabled,
+      provider: nextProvider,
+      ...(currentCfg.model ? { model: currentCfg.model } : {}),
+      ...(currentCfg.endpoint ? { endpoint: currentCfg.endpoint } : {}),
+    };
+    if (hasModel) {
+      const m = typeof input.model === "string" ? input.model.trim().slice(0, 120) : "";
+      if (m) nextClassifier.model = m;
+      else delete nextClassifier.model;
+    }
+    if (hasEndpoint) {
+      const e = typeof input.endpoint === "string" ? input.endpoint.trim().slice(0, 400) : "";
+      if (e) nextClassifier.endpoint = e;
+      else delete nextClassifier.endpoint;
+    }
+    delete permissions.jevClassifier;
+    permissions.classifier = nextClassifier;
+    raw.permissions = permissions;
+    writePolicyFile(policyPath, raw);
+
+    if (hasEnabled) changes.push(`enabled=${String(input.enabled)}`);
+    if (hasProvider) changes.push(`provider=${nextProvider}`);
+    if (hasModel) changes.push(`model=${typeof input.model === "string" && input.model.trim() ? input.model.trim() : "default"}`);
+    if (hasEndpoint) changes.push(`endpoint=${typeof input.endpoint === "string" && input.endpoint.trim() ? "custom" : "default"}`);
+  }
+  if (hasClearKey && targetKeyProvider) changes.push(`cleared ${targetKeyProvider} key`);
+  else if (hasApiKey && targetKeyProvider) changes.push(`updated ${targetKeyProvider} key`);
+
+  appendContinuationAudit({
+    at: now,
+    outcome: "mode-set",
+    via: "operator",
+    rule: `classifier:${nextProvider}`,
+    list: "mode",
+    ruleScope: "policy",
+    level: "ask",
+    grant: "operator",
+    command: null,
+    risk: "none",
+    keys: null,
+    source: "rules",
+    reason: `operator updated permission classifier (${changes.join(", ")})`,
+  }, auditPath);
 }
 
 function within(path: string, root: string): boolean {
