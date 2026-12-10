@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -102,6 +102,31 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       const secretPreview = readSafeArtifactPreview("/Users/arach/.ssh/id_ed25519");
       expect(secretPreview.ok).toBe(false);
       expect(secretPreview.kind).toBe("error");
+
+      // Symlink escape and out-of-root reads are blocked when allowedRoots is enforced.
+      const outsideDir = mkdtempSync(join(tmpdir(), "scout-preview-outside-"));
+      try {
+        const outsideFile = join(outsideDir, "notes.txt");
+        writeFileSync(outsideFile, "outside secret payload", "utf8");
+        const escapeLink = join(dir, "escape.txt");
+        symlinkSync(outsideFile, escapeLink);
+
+        expect(readSafeArtifactPreview(outsideFile, 24_000, { allowedRoots: [dir] }).ok).toBe(false);
+        expect(readSafeArtifactPreview(escapeLink, 24_000, { allowedRoots: [dir] }).ok).toBe(false);
+        expect(readSafeArtifactPreview(mdPath, 24_000, { allowedRoots: [dir] }).ok).toBe(true);
+
+        // Bounded prefix read truncates large text files without returning the full body.
+        const bigLog = join(dir, "big.log");
+        writeFileSync(bigLog, "x".repeat(8_192), "utf8");
+        const bounded = readSafeArtifactPreview(bigLog, 1_024, { allowedRoots: [dir] });
+        expect(bounded.ok).toBe(true);
+        expect(bounded.kind).toBe("text");
+        expect(bounded.truncated).toBe(true);
+        expect(bounded.size).toBe(8_192);
+        expect(bounded.content?.length).toBe(1_024);
+      } finally {
+        rmSync(outsideDir, { recursive: true, force: true });
+      }
 
       expect(
         detectBeforeAfterPairs([

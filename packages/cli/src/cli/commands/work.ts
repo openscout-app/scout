@@ -597,10 +597,14 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
       socketPath,
       signal: AbortSignal.timeout(10_000),
     });
+    const rawHost = context.env.OPENSCOUT_WEB_HOST?.trim() || "127.0.0.1";
+    const host = rawHost === "0.0.0.0" || rawHost === "::" ? "127.0.0.1" : rawHost;
+    const port = context.env.OPENSCOUT_WEB_PORT?.trim() || context.env.SCOUT_WEB_PORT?.trim() || "43120";
     const webOrigin = (
-      context.env.OPENSCOUT_WEB_URL
-      ?? context.env.SCOUT_WEB_URL
-      ?? `http://127.0.0.1:${context.env.OPENSCOUT_WEB_PORT?.trim() || context.env.SCOUT_WEB_PORT?.trim() || "43120"}`
+      context.env.OPENSCOUT_WEB_PUBLIC_ORIGIN?.trim()
+      || context.env.OPENSCOUT_WEB_URL?.trim()
+      || context.env.SCOUT_WEB_URL?.trim()
+      || `http://${host}:${port}`
     ).replace(/\/$/, "");
     const followUrl = `${webOrigin}/work/${encodeURIComponent(started.run.rootWorkId)}`;
     const enriched = {

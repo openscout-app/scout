@@ -23,6 +23,7 @@ import {
   deriveFlightLifecycle,
   detectBeforeAfterPairs,
   extractSafeFilePaths,
+  isSafePreviewPath,
   mergeFlightTailEvents,
   readSafeArtifactPreview,
   registerScoutMcpApps,
@@ -3900,8 +3901,27 @@ export function createScoutMcpServer(options: {
     };
   };
 
+  const resolveAllowedPreviewRoots = (): string[] => {
+    const homeDir = env.HOME?.trim() ? resolve(env.HOME.trim()) : null;
+    const candidatePreviewRoots = [
+      options.defaultCurrentDirectory,
+      homeDir ? resolve(homeDir, ".openscout", "shows") : undefined,
+      homeDir ? resolve(homeDir, ".openscout", "artifacts") : undefined,
+      homeDir ? resolve(homeDir, ".scout-desk", "grabs") : undefined,
+      env.OPENSCOUT_SHOWS_DIR,
+      env.TMPDIR,
+    ];
+    return candidatePreviewRoots.filter((entry): entry is string => {
+      if (typeof entry !== "string" || !entry.trim()) return false;
+      const normalized = resolve(entry.trim());
+      if (normalized === "/" || (homeDir && normalized === homeDir)) return false;
+      return true;
+    });
+  };
+
   registerScoutMcpApps(server, {
     frameDomains: extraFrameDomains,
+    allowedPreviewRoots: resolveAllowedPreviewRoots,
     getFlight: async (flightId) => {
       const brokerUrl = deps.resolveBrokerUrl();
       const flight = await deps.getFlight(brokerUrl, flightId);
@@ -4110,16 +4130,16 @@ export function createScoutMcpServer(options: {
 
       for (const ev of matchedSweep?.evidence ?? []) {
         if (ev.supersededBy) continue;
-        const looksLikePath = ev.ref.startsWith("/");
-        if (looksLikePath && !seenPaths.has(ev.ref)) {
-          seenPaths.add(ev.ref);
-          filePaths.push(ev.ref);
+        const safePath = ev.ref.startsWith("/") && isSafePreviewPath(ev.ref) ? ev.ref : null;
+        if (safePath && !seenPaths.has(safePath)) {
+          seenPaths.add(safePath);
+          filePaths.push(safePath);
         }
         artifacts.push({
           id: ev.id,
           kind: ev.kind,
-          label: looksLikePath ? basename(ev.ref) : ev.kind,
-          path: looksLikePath ? ev.ref : null,
+          label: safePath ? basename(safePath) : ev.kind,
+          path: safePath,
           ref: ev.ref,
           round: ev.round ?? null,
           sha256: ev.sha256 ?? null,

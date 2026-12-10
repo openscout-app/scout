@@ -1671,21 +1671,20 @@ async function pollOnce(options: { manual?: boolean } = {}) {
     currentData = { ...currentData, ...extractFromToolResult(res) };
     consecutiveErrors = 0;
     pollError = null;
-    const terminal = isTerminal(currentData.state, currentData.phase);
-    const swarmStillActive = Boolean(currentData.topology && currentData.topology.activeCount > 0);
-    if (terminal && !swarmStillActive) {
+    const done = isPollingDone();
+    if (done) {
       stopPolling();
     }
     const afterSig = stateSignature();
     if (afterSig === beforeSig) {
       unchangedPolls += 1;
       updateElapsedInPlace();
-      if (terminal && !swarmStillActive) {
+      if (done) {
         scheduleSizeSync(true);
       }
     } else {
       unchangedPolls = 0;
-      render({ allowShrink: terminal && !swarmStillActive });
+      render({ allowShrink: done });
     }
   } catch {
     consecutiveErrors += 1;
@@ -1702,10 +1701,16 @@ async function pollOnce(options: { manual?: boolean } = {}) {
   }
 }
 
+function hasNonTerminalSwarmMember(): boolean {
+  const topology = currentData.topology;
+  if (!topology) return false;
+  if (topology.activeCount > 0 || topology.waitingCount > 0) return true;
+  return topology.members.some((member) => !member.terminal);
+}
+
 function isPollingDone(): boolean {
   const terminal = isTerminal(currentData.state, currentData.phase);
-  const swarmStillActive = Boolean(currentData.topology && currentData.topology.activeCount > 0);
-  return terminal && !swarmStillActive;
+  return terminal && !hasNonTerminalSwarmMember();
 }
 
 function scheduleNextPoll() {
@@ -1811,10 +1816,14 @@ app.ontoolresult = (result) => {
     stopPolling();
   }
   // Hydrate immediately so queued/active flights surface broker lifecycle milestones
-  // and swarm topology right away instead of waiting for the first poll interval.
+  // and swarm topology right away, and start polling if hydration discovers active/waiting siblings.
   if (currentFlightId && !hydrated) {
     hydrated = true;
-    void pollOnce();
+    void pollOnce().then(() => {
+      if (currentFlightId && !isPollingDone() && pollTimer === null && !document.hidden) {
+        startPolling();
+      }
+    });
   }
 };
 

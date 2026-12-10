@@ -1,5 +1,5 @@
-import { readFileSync, statSync } from "node:fs";
-import { basename, extname } from "node:path";
+import { closeSync, fstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { basename, extname, relative, sep } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   deriveWorkTopology,
@@ -255,6 +255,8 @@ export interface ScoutMcpAppsDependencies {
   controlViewport?: (input: { action: "pip" | "release" | "undo_wm"; leaseId?: string; screenId?: string; summary?: string }) => Promise<Record<string, unknown>>;
   readDecisions?: (input: { all?: boolean }) => Promise<Record<string, unknown>>;
   frameDomains?: readonly string[];
+  /** Directories authorized for `scout_artifact_preview` reads after symlink resolution. */
+  allowedPreviewRoots?: readonly string[] | (() => readonly string[]);
 }
 
 const ABS_FILE_PATH_RE = /(?:^|[\s(`"'])((?:\/Users\/|\/home\/|\/workspace\/|\/tmp\/|\/private\/tmp\/|\/var\/folders\/)[^\s)`"',;:<>]*\/[^/\s.`"',;:<>]+\.[a-zA-Z0-9]{1,10})(?=$|[\s)`"',;:<>])/g;
@@ -563,8 +565,64 @@ export function detectBeforeAfterPairs(paths: readonly string[]): ScoutBeforeAft
   return pairs;
 }
 
+function resolveCanonicalRoots(roots?: readonly string[]): string[] {
+  if (!roots?.length) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const root of roots) {
+    const trimmed = root?.trim();
+    if (!trimmed) continue;
+    try {
+      const canonical = realpathSync(trimmed);
+      if (!seen.has(canonical)) {
+        seen.add(canonical);
+        out.push(canonical);
+      }
+    } catch {
+      // Ignore roots that do not exist yet on disk.
+    }
+  }
+  return out;
+}
+
+function isWithinAllowedRoots(realPath: string, canonicalRoots: readonly string[]): boolean {
+  for (const root of canonicalRoots) {
+    if (realPath === root) return true;
+    const rel = relative(root, realPath);
+    if (rel && !rel.startsWith("..") && !rel.startsWith(sep) && rel !== "..") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function readBoundedPrefix(path: string, maxBytes: number): { buf: Buffer; size: number; isFile: boolean } {
+  const fd = openSync(path, "r");
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      return { buf: Buffer.alloc(0), size: 0, isFile: false };
+    }
+    const toRead = Math.min(st.size, Math.max(0, maxBytes));
+    const buf = Buffer.allocUnsafe(toRead);
+    let offset = 0;
+    while (offset < toRead) {
+      const n = readSync(fd, buf, offset, toRead - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    return { buf: offset === toRead ? buf : buf.subarray(0, offset), size: st.size, isFile: true };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** Read a safe in-panel preview of a local workspace/show file for MCP Apps. */
-export function readSafeArtifactPreview(filePath: string, maxBytes = 24_000): ScoutArtifactPreviewResult {
+export function readSafeArtifactPreview(
+  filePath: string,
+  maxBytes = 24_000,
+  options: { allowedRoots?: readonly string[] } = {},
+): ScoutArtifactPreviewResult {
   const trimmed = filePath.trim();
   const name = basename(trimmed) || trimmed;
   const ext = extname(trimmed).toLowerCase();
@@ -581,9 +639,9 @@ export function readSafeArtifactPreview(filePath: string, maxBytes = 24_000): Sc
     };
   }
 
-  let st;
+  let realPath: string;
   try {
-    st = statSync(trimmed);
+    realPath = realpathSync(trimmed);
   } catch {
     return {
       ok: false,
@@ -596,7 +654,9 @@ export function readSafeArtifactPreview(filePath: string, maxBytes = 24_000): Sc
       error: "File not found on this machine.",
     };
   }
-  if (!st.isFile()) {
+
+  // Re-validate the symlink-resolved target path and enforce authorized roots.
+  if (!isSafePreviewPath(realPath)) {
     return {
       ok: false,
       path: trimmed,
@@ -605,32 +665,81 @@ export function readSafeArtifactPreview(filePath: string, maxBytes = 24_000): Sc
       kind: "error",
       mime: "text/plain",
       size: 0,
+      error: "Blocked path (resolved target points outside safe preview boundaries).",
+    };
+  }
+
+  if (options.allowedRoots !== undefined) {
+    const canonicalRoots = resolveCanonicalRoots(options.allowedRoots);
+    if (canonicalRoots.length === 0 || !isWithinAllowedRoots(realPath, canonicalRoots)) {
+      return {
+        ok: false,
+        path: trimmed,
+        name,
+        ext,
+        kind: "error",
+        mime: "text/plain",
+        size: 0,
+        error: "Blocked path (file is outside authorized workspace and Scout artifact roots).",
+      };
+    }
+  }
+
+  const realExt = extname(realPath).toLowerCase() || ext;
+  const imageCap = 512 * 1024;
+  const isArcDiagram = name.toLowerCase().endsWith(".arc.json");
+  const textCap = Math.max(512, Math.min(maxBytes, isArcDiagram ? 160_000 : 48_000));
+  const readCap = IMAGE_MIMES[realExt] ? imageCap : textCap;
+
+  let readResult: { buf: Buffer; size: number; isFile: boolean };
+  try {
+    readResult = readBoundedPrefix(realPath, readCap);
+  } catch {
+    return {
+      ok: false,
+      path: trimmed,
+      name,
+      ext: realExt,
+      kind: "error",
+      mime: "text/plain",
+      size: 0,
+      error: "File not found on this machine.",
+    };
+  }
+
+  if (!readResult.isFile) {
+    return {
+      ok: false,
+      path: trimmed,
+      name,
+      ext: realExt,
+      kind: "error",
+      mime: "text/plain",
+      size: 0,
       error: "Path is not a regular file.",
     };
   }
 
-  const size = st.size;
-  if (IMAGE_MIMES[ext]) {
-    const mime = IMAGE_MIMES[ext];
-    const imageCap = 512 * 1024;
+  const { buf, size } = readResult;
+  if (IMAGE_MIMES[realExt]) {
+    const mime = IMAGE_MIMES[realExt];
     if (size > imageCap) {
       return {
         ok: true,
         path: trimmed,
         name,
-        ext,
+        ext: realExt,
         kind: "binary",
         mime,
         size,
         truncated: true,
       };
     }
-    const buf = readFileSync(trimmed);
     return {
       ok: true,
       path: trimmed,
       name,
-      ext,
+      ext: realExt,
       kind: "image",
       mime,
       size,
@@ -638,33 +747,29 @@ export function readSafeArtifactPreview(filePath: string, maxBytes = 24_000): Sc
     };
   }
 
-  if (TEXT_MIMES[ext] || (size > 0 && size <= 8192 && !BINARY_MIMES[ext])) {
-    const isArcDiagram = name.toLowerCase().endsWith(".arc.json");
-    const cap = Math.max(512, Math.min(maxBytes, isArcDiagram ? 160_000 : 48_000));
-    const buf = readFileSync(trimmed);
-    const slice = buf.length > cap ? buf.subarray(0, cap) : buf;
+  if (TEXT_MIMES[realExt] || (size > 0 && size <= 8192 && !BINARY_MIMES[realExt])) {
     // Detect binary NUL bytes before returning as text
-    if (slice.includes(0)) {
+    if (buf.includes(0)) {
       return {
         ok: true,
         path: trimmed,
         name,
-        ext,
+        ext: realExt,
         kind: "binary",
-        mime: BINARY_MIMES[ext] ?? "application/octet-stream",
+        mime: BINARY_MIMES[realExt] ?? "application/octet-stream",
         size,
       };
     }
-    const content = slice.toString("utf8");
+    const content = buf.toString("utf8");
     return {
       ok: true,
       path: trimmed,
       name,
-      ext,
+      ext: realExt,
       kind: "text",
-      mime: TEXT_MIMES[ext] ?? "text/plain",
+      mime: TEXT_MIMES[realExt] ?? "text/plain",
       size,
-      truncated: buf.length > cap,
+      truncated: size > buf.length,
       lineCount: content.split("\n").length,
       content,
     };
@@ -674,9 +779,9 @@ export function readSafeArtifactPreview(filePath: string, maxBytes = 24_000): Sc
     ok: true,
     path: trimmed,
     name,
-    ext,
+    ext: realExt,
     kind: "binary",
-    mime: BINARY_MIMES[ext] ?? "application/octet-stream",
+    mime: BINARY_MIMES[realExt] ?? "application/octet-stream",
     size,
   };
 }
@@ -1063,7 +1168,13 @@ export function registerScoutMcpApps(
       _meta: SCOUT_APP_ONLY_TOOL_META,
     },
     async ({ path, maxBytes }) => {
-      const preview = readSafeArtifactPreview(path, maxBytes);
+      const resolvedRoots =
+        typeof deps.allowedPreviewRoots === "function"
+          ? deps.allowedPreviewRoots()
+          : deps.allowedPreviewRoots;
+      const preview = readSafeArtifactPreview(path, maxBytes, {
+        ...(resolvedRoots ? { allowedRoots: resolvedRoots } : {}),
+      });
       return {
         content: [
           {
