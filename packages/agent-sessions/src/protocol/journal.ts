@@ -4,10 +4,12 @@
 // Objects, Electron, iOS, and web clients derive the exact same timeline and
 // held composer strip from the same settled entries.
 //
-// Streaming deltas (block:delta, block:action:output) are NOT journal entries —
-// they stay ephemeral on AgentSessionStreamEvent, and a reconnect re-reads the
-// current snapshot. The journal records settled milestones only: session updates,
-// turns, self-contained blocks, observed user messages, and submissions.
+// Mental model:
+// - `Submission` (5 states) is the pending write-ahead overlay while a send is
+//   held, dispatched, or unconfirmed.
+// - `UserMessage` is the observed human message with one durable `id` per epoch.
+// - `JournalEntry` records settled milestones only (no streaming deltas) with
+//   strict 1-based monotonic cursors and deterministic owner timestamps.
 
 import type { Block, Session } from "./primitives.js";
 import type { ClassifiedPrompt, PromptPart } from "./prompt-parts.js";
@@ -18,7 +20,7 @@ import {
   utf8ByteLength,
 } from "./normalizer.js";
 import type { BlockState, SessionState, TurnState } from "../state.js";
-import { cloneSessionState, coalesceUserMessages, upsertUserMessage } from "../state.js";
+import { cloneSessionState, upsertUserMessage } from "../state.js";
 
 // ---------------------------------------------------------------------------
 // Cursor
@@ -42,7 +44,7 @@ export interface UserMessageTruncation {
 }
 
 export interface UserMessage {
-  /** Transport/transcript id when available, else the source line's byte offset. */
+  /** Durable id for this epoch (native transcript/adapter id or byte offset). */
   id: string;
   sessionId: string;
   /** The turn this prompt opened or was injected into, if known. */
@@ -60,8 +62,6 @@ export interface UserMessage {
   prompt?: ClassifiedPrompt;
   /** Set whenever the writer/transport knew Scout's clientMessageId. */
   clientMessageId?: string;
-  /** True for temporary pre-transcript echoes; canonical observations omit or set false. */
-  provisional?: boolean;
 }
 
 const MAX_PROMPT_PART_CHARS = 1200;
@@ -71,8 +71,7 @@ function clipPromptText(value: string, maxChars = MAX_PROMPT_PART_CHARS): string
 }
 
 function compactUserMessagePrompt(prompt: ClassifiedPrompt): ClassifiedPrompt | undefined {
-  const hasNonWordsPart = prompt.parts.some((part) => part.kind !== "words");
-  if (!hasNonWordsPart) {
+  if (!prompt.parts.some((part) => part.kind !== "words")) {
     return undefined;
   }
   const parts: PromptPart[] = prompt.parts.map((part): PromptPart => {
@@ -83,7 +82,6 @@ function compactUserMessagePrompt(prompt: ClassifiedPrompt): ClassifiedPrompt | 
       case "output":
         return { ...part, text: clipPromptText(part.text) };
       case "notice":
-        return part.text ? { ...part, text: clipPromptText(part.text) } : part;
       case "context":
         return part.text ? { ...part, text: clipPromptText(part.text) } : part;
       default:
@@ -114,9 +112,7 @@ export function boundUserMessage(
   maxSerializedBytes = MAX_SESSION_EVENT_UTF8_BYTES,
 ): UserMessage {
   const compactedPrompt = message.prompt ? compactUserMessagePrompt(message.prompt) : undefined;
-  let candidate: UserMessage = {
-    ...message,
-  };
+  let candidate: UserMessage = { ...message };
   if (compactedPrompt) {
     candidate.prompt = compactedPrompt;
   } else {
@@ -127,7 +123,6 @@ export function boundUserMessage(
     return candidate;
   }
 
-  // Drop optional prompt metadata first if it pushes the envelope over budget.
   if (candidate.prompt) {
     const withoutPrompt: UserMessage = { ...candidate };
     delete withoutPrompt.prompt;
@@ -141,10 +136,7 @@ export function boundUserMessage(
   const emptyProbe: UserMessage = {
     ...candidate,
     text: "",
-    truncation: {
-      omittedBytes: originalBytes,
-      maxRetainedBytes: 0,
-    },
+    truncation: { omittedBytes: originalBytes, maxRetainedBytes: 0 },
   };
   if (serializedUserMessageEventBytes(emptyProbe) > maxSerializedBytes) {
     throw new RangeError(
@@ -163,10 +155,7 @@ export function boundUserMessage(
     const probe: UserMessage = {
       ...candidate,
       text: attempt.text,
-      truncation: {
-        omittedBytes: attempt.omittedBytes,
-        maxRetainedBytes: retainedBytes,
-      },
+      truncation: { omittedBytes: attempt.omittedBytes, maxRetainedBytes: retainedBytes },
     };
     if (serializedUserMessageEventBytes(probe) <= maxSerializedBytes) {
       bestText = attempt.text;
@@ -188,7 +177,7 @@ export function boundUserMessage(
 }
 
 // ---------------------------------------------------------------------------
-// Submission — Scout's own 5-state write-ahead overlay, keyed by clientMessageId
+// Submission — Scout's 5-state write-ahead overlay, keyed by clientMessageId
 // ---------------------------------------------------------------------------
 
 export type SubmissionState =
@@ -214,15 +203,12 @@ interface SubmissionBase {
   clientMessageId: string;
   sessionId: string;
   intent: SubmissionIntent;
-  /** Epoch milliseconds when submitted. */
   at: number;
 }
 
 export type HeldSubmission = SubmissionBase & {
   state: "held";
-  /** Retained while active so every device renders the composer strip cleanly. */
   text: string;
-  /** Present when a prior send attempt was refused pre-commit (nothing sent). */
   refusal?: SubmissionRefusal;
 };
 
@@ -244,8 +230,6 @@ export type LandedSubmission = SubmissionBase & {
   messageId: string;
   outcome: SubmissionOutcome;
   proof: SubmissionProof;
-  /** True only when `outcome` was provisionally inferred from a pre-transcript echo. */
-  outcomeProvisional?: boolean;
 };
 
 export type CancelledSubmission = SubmissionBase & {
@@ -274,8 +258,7 @@ export type JournalPayload =
   | { kind: "turn"; turnId: string; status: TurnState["status"] }
   | { kind: "block"; block: Block }
   | { kind: "message"; message: UserMessage }
-  | { kind: "submission"; submission: Submission; message?: undefined }
-  | { kind: "submission"; submission: LandedSubmission; message: UserMessage };
+  | { kind: "submission"; submission: Submission };
 
 export interface JournalEntry {
   sessionId: string;
@@ -327,14 +310,12 @@ function canTransitionSubmission(existing: Submission | undefined, incoming: Sub
   if (!existing) return true;
   if (existing.state === "cancelled") return false;
   if (existing.state === "landed") {
-    // State stays strictly terminal; authoritative landed receipts may refine messageId/outcome/proof.
-    return incoming.state === "landed";
+    return incoming.state === "landed" && incoming.messageId === existing.messageId;
   }
   if (existing.state === "unconfirmed") {
     return incoming.state === "landed" || incoming.state === "cancelled";
   }
   if (existing.state === "dispatched" && incoming.state === "held") {
-    // Only an explicit pre-commit refusal may return a dispatched send to held.
     return incoming.refusal !== undefined;
   }
   return true;
@@ -354,7 +335,6 @@ function toLandedFromMessage(
     messageId: message.id,
     outcome: message.placement === "mid_turn" ? "steered" : "started",
     proof: "id",
-    ...(message.provisional ? { outcomeProvisional: true } : {}),
   };
 }
 
@@ -366,10 +346,7 @@ function entryMatchesSession(sessionId: string, entry: JournalEntry): boolean {
     case "message":
       return entry.payload.message.sessionId === sessionId;
     case "submission":
-      return (
-        entry.payload.submission.sessionId === sessionId
-        && (entry.payload.message === undefined || entry.payload.message.sessionId === sessionId)
-      );
+      return entry.payload.submission.sessionId === sessionId;
     case "turn":
     case "block":
       return true;
@@ -395,83 +372,79 @@ export function restoreJournalState(snapshot: JournalSnapshot): JournalState {
   const session = cloneSessionState(snapshot.session);
   const sessionId = session.session.id;
 
-  // Pre-attach clientMessageId links declared by landed submissions so restore
-  // coalesces provisional echoes and canonical transcript rows in one pass.
-  const rawMessages: UserMessage[] = [];
-  for (const message of session.messages ?? []) {
-    if (message.sessionId === sessionId) {
-      rawMessages.push(message);
-    }
-  }
-  const rawById = new Map<string, UserMessage>();
-  for (const message of rawMessages) {
-    rawById.set(message.id, message);
-  }
-  const linkedMessages = [...rawMessages];
-  for (const rawSub of snapshot.submissions) {
-    if (rawSub.sessionId !== sessionId || rawSub.state !== "landed") continue;
-    const target = rawById.get(rawSub.messageId);
-    if (!target) continue;
-    if (target.clientMessageId && target.clientMessageId !== rawSub.clientMessageId) {
+  // Single-pass O(n) message deduplication by id + session filtering.
+  const messages: UserMessage[] = [];
+  const indexById = new Map<string, number>();
+  const idByClientId = new Map<string, string>();
+  for (const raw of session.messages ?? []) {
+    if (raw.sessionId !== sessionId) continue;
+    const incoming = snapshotNormalizedValue(raw);
+    const existingClientOwner = incoming.clientMessageId
+      ? idByClientId.get(incoming.clientMessageId)
+      : undefined;
+    if (existingClientOwner && existingClientOwner !== incoming.id) {
       throw new RangeError(
-        `Landed submission ${rawSub.clientMessageId} conflicts with message ${target.id} clientMessageId ${target.clientMessageId}.`,
+        `Conflicting clientMessageId ${incoming.clientMessageId} across messages ${existingClientOwner} and ${incoming.id}.`,
       );
     }
-    if (!target.clientMessageId) {
-      linkedMessages.push({ ...target, clientMessageId: rawSub.clientMessageId });
+    const existingIndex = indexById.get(incoming.id);
+    if (existingIndex === undefined) {
+      indexById.set(incoming.id, messages.length);
+      messages.push(incoming);
+      if (incoming.clientMessageId) {
+        idByClientId.set(incoming.clientMessageId, incoming.id);
+      }
+    } else {
+      const existing = messages[existingIndex]!;
+      if (
+        existing.clientMessageId
+        && incoming.clientMessageId
+        && existing.clientMessageId !== incoming.clientMessageId
+      ) {
+        throw new RangeError(
+          `Message ${incoming.id} conflicts on clientMessageId (${existing.clientMessageId} vs ${incoming.clientMessageId}).`,
+        );
+      }
+      const clientMessageId = incoming.clientMessageId ?? existing.clientMessageId;
+      const prompt = incoming.prompt ?? existing.prompt;
+      messages[existingIndex] = {
+        ...existing,
+        ...incoming,
+        turnId: incoming.turnId ?? existing.turnId,
+        ...(clientMessageId !== undefined ? { clientMessageId } : {}),
+        ...(prompt !== undefined ? { prompt } : {}),
+      };
+      if (clientMessageId) {
+        idByClientId.set(clientMessageId, incoming.id);
+      }
     }
   }
-
-  const { messages: filteredMessages, idRemap } = coalesceUserMessages(
-    linkedMessages,
-    sessionId,
-  );
-  session.messages = filteredMessages;
-
-  const messageById = new Map<string, UserMessage>();
-  const messageByClientId = new Map<string, UserMessage>();
-  for (const message of filteredMessages) {
-    messageById.set(message.id, message);
-    if (message.clientMessageId) {
-      messageByClientId.set(message.clientMessageId, message);
-    }
-  }
+  session.messages = messages;
 
   const submissions: Record<string, Submission> = {};
   for (const raw of snapshot.submissions) {
     if (raw.sessionId !== sessionId) continue;
     const sub = snapshotNormalizedValue(raw);
     if (isActiveSubmission(sub)) {
-      const matched = messageByClientId.get(sub.clientMessageId);
-      if (matched) {
-        submissions[sub.clientMessageId] = toLandedFromMessage(sub, matched);
-        continue;
-      }
-      submissions[sub.clientMessageId] = sub;
+      const matchedId = idByClientId.get(sub.clientMessageId);
+      const matched = matchedId !== undefined ? messages[indexById.get(matchedId)!] : undefined;
+      submissions[sub.clientMessageId] = matched ? toLandedFromMessage(sub, matched) : sub;
       continue;
     }
     if (sub.state === "landed") {
-      const remappedId = idRemap.get(sub.messageId) ?? sub.messageId;
-      const target = messageById.get(remappedId);
-      if (!target) {
+      const targetIndex = indexById.get(sub.messageId);
+      if (targetIndex === undefined) {
         throw new RangeError(
-          `Landed submission ${sub.clientMessageId} references missing message ${remappedId}.`,
+          `Landed submission ${sub.clientMessageId} references missing message ${sub.messageId}.`,
         );
       }
+      const target = messages[targetIndex]!;
       if (target.clientMessageId && target.clientMessageId !== sub.clientMessageId) {
         throw new RangeError(
           `Landed submission ${sub.clientMessageId} conflicts with message ${target.id} clientMessageId ${target.clientMessageId}.`,
         );
       }
-      const nextSub: LandedSubmission = {
-        ...sub,
-        messageId: target.id,
-      };
-      if (nextSub.outcomeProvisional && !target.provisional) {
-        nextSub.outcome = target.placement === "mid_turn" ? "steered" : "started";
-        delete nextSub.outcomeProvisional;
-      }
-      submissions[sub.clientMessageId] = nextSub;
+      submissions[sub.clientMessageId] = sub;
       continue;
     }
     submissions[sub.clientMessageId] = sub;
@@ -489,10 +462,8 @@ export function restoreJournalState(snapshot: JournalSnapshot): JournalState {
  *
  * - Ignores entries belonging to another session without advancing `cursor`.
  * - Empty unsnapshotted journal (`cursor === null`) requires `seq === 1`.
- * - Different `epoch` or a `seq` gap (`entry.cursor.seq > state.cursor.seq + 1`)
- *   returns `"resync"` so the caller fetches a fresh `JournalSnapshot`.
- * - Overlapping replays (`entry.cursor.seq <= state.cursor.seq` in the same
- *   epoch) are O(1) no-ops returning `state` unchanged.
+ * - Different `epoch` or a `seq` gap returns `"resync"`.
+ * - Overlapping replays (`seq <= cursor.seq` in the same epoch) are O(1) no-ops.
  */
 export function reduceJournal(
   state: JournalState,
@@ -501,7 +472,6 @@ export function reduceJournal(
   if (!entryMatchesSession(state.session.session.id, entry)) {
     return state;
   }
-
   if (!isValidSeq(entry.cursor.seq, 1)) {
     return "resync";
   }
@@ -567,7 +537,7 @@ export function reduceJournal(
         session: {
           ...state.session,
           turns,
-          ...(nextCurrentTurnId !== undefined ? { currentTurnId: nextCurrentTurnId } : { currentTurnId: undefined }),
+          currentTurnId: nextCurrentTurnId,
         },
         submissions: state.submissions,
       };
@@ -617,44 +587,22 @@ export function reduceJournal(
     }
 
     case "message": {
-      const existingMessages = state.session.messages ?? [];
-      const incomingMsg = entry.payload.message;
-      const upserted = upsertUserMessage(existingMessages, incomingMsg);
+      const upserted = upsertUserMessage(
+        state.session.messages ?? [],
+        entry.payload.message,
+      );
       if (upserted.conflict) {
         return "resync";
       }
-      const { messages, merged, replacedIds } = upserted;
       let nextSubmissions = state.submissions;
-      const clientMessageId = merged.clientMessageId;
+      const clientMessageId = upserted.merged.clientMessageId;
       if (clientMessageId) {
         const existingSub = state.submissions[clientMessageId];
         if (existingSub && isActiveSubmission(existingSub)) {
           nextSubmissions = {
             ...state.submissions,
-            [clientMessageId]: toLandedFromMessage(existingSub, merged),
+            [clientMessageId]: toLandedFromMessage(existingSub, upserted.merged),
           };
-        } else if (existingSub && existingSub.state === "landed") {
-          const idUpdated = replacedIds.includes(existingSub.messageId);
-          // Refine outcome ONLY when it was provisionally guessed from an echo
-          // and canonical observation has now arrived; never overwrite an
-          // authoritative owner outcome.
-          const finalizeProvisionalOutcome = Boolean(existingSub.outcomeProvisional) && !merged.provisional;
-          if (idUpdated || finalizeProvisionalOutcome) {
-            const updated: LandedSubmission = {
-              ...existingSub,
-              messageId: idUpdated ? merged.id : existingSub.messageId,
-              outcome: finalizeProvisionalOutcome
-                ? (merged.placement === "mid_turn" ? "steered" : "started")
-                : existingSub.outcome,
-            };
-            if (finalizeProvisionalOutcome) {
-              delete updated.outcomeProvisional;
-            }
-            nextSubmissions = {
-              ...state.submissions,
-              [clientMessageId]: updated,
-            };
-          }
         }
       }
 
@@ -662,7 +610,7 @@ export function reduceJournal(
         cursor: nextCursor,
         session: {
           ...state.session,
-          messages,
+          messages: upserted.messages,
         },
         submissions: nextSubmissions,
       };
@@ -670,72 +618,21 @@ export function reduceJournal(
 
     case "submission": {
       const incoming = snapshotNormalizedValue(entry.payload.submission);
-      const rawInline = entry.payload.message;
-
-      // Inline messages are strictly for atomic landed entries.
-      if (rawInline !== undefined && incoming.state !== "landed") {
-        return "resync";
+      const existing = state.submissions[incoming.clientMessageId];
+      if (!canTransitionSubmission(existing, incoming)) {
+        return {
+          cursor: nextCursor,
+          session: state.session,
+          submissions: state.submissions,
+        };
       }
 
       let nextMessages = state.session.messages ?? [];
       let messagesChanged = false;
-      let nextSubmissions = state.submissions;
-      let inlineMerged: UserMessage | undefined;
-
-      if (rawInline !== undefined && incoming.state === "landed") {
-        const inlineMsg = snapshotNormalizedValue(rawInline);
-        if (inlineMsg.id !== incoming.messageId) {
-          return "resync";
-        }
-        if (inlineMsg.clientMessageId && inlineMsg.clientMessageId !== incoming.clientMessageId) {
-          return "resync";
-        }
-        // Check existing row by id BEFORE enriching/merging to prevent claiming another send's message.
-        const existingById = nextMessages.find((message) => message.id === inlineMsg.id);
-        if (
-          existingById?.clientMessageId
-          && existingById.clientMessageId !== incoming.clientMessageId
-        ) {
-          return "resync";
-        }
-
-        const linkedInline: UserMessage = !inlineMsg.clientMessageId
-          ? { ...inlineMsg, clientMessageId: incoming.clientMessageId }
-          : inlineMsg;
-        const upserted = upsertUserMessage(nextMessages, linkedInline);
-        if (upserted.conflict) {
-          return "resync";
-        }
-        nextMessages = upserted.messages;
-        inlineMerged = upserted.merged;
-        messagesChanged = true;
-        if (upserted.replacedIds.length > 0 && upserted.merged.clientMessageId) {
-          const linked = nextSubmissions[upserted.merged.clientMessageId];
-          if (linked && linked.state === "landed" && upserted.replacedIds.includes(linked.messageId)) {
-            nextSubmissions = {
-              ...nextSubmissions,
-              [linked.clientMessageId]: { ...linked, messageId: upserted.merged.id },
-            };
-          }
-        }
-      }
-
-      const existing = nextSubmissions[incoming.clientMessageId];
-      if (!canTransitionSubmission(existing, incoming)) {
-        return {
-          cursor: nextCursor,
-          session: messagesChanged ? { ...state.session, messages: nextMessages } : state.session,
-          submissions: nextSubmissions,
-        };
-      }
-
       let resolved: Submission = incoming;
+
       if (incoming.state === "landed") {
-        // Resolve receipt strictly through inline evidence or an observed row
-        // matching incoming.messageId (never silently fall back to an unrelated
-        // provisional echo when incoming.messageId has not been observed).
-        let target: UserMessage | undefined = inlineMerged
-          ?? nextMessages.find((message) => message.id === incoming.messageId);
+        const target = nextMessages.find((message) => message.id === incoming.messageId);
         if (!target) {
           return "resync";
         }
@@ -751,15 +648,8 @@ export function reduceJournal(
             return "resync";
           }
           nextMessages = upserted.messages;
-          target = upserted.merged;
           messagesChanged = true;
         }
-        const landed: LandedSubmission = {
-          ...incoming,
-          messageId: target.id,
-        };
-        delete landed.outcomeProvisional;
-        resolved = landed;
       } else if (isActiveSubmission(incoming)) {
         const sessionId = state.session.session.id;
         const matched = nextMessages.find(
@@ -776,7 +666,7 @@ export function reduceJournal(
         cursor: nextCursor,
         session: messagesChanged ? { ...state.session, messages: nextMessages } : state.session,
         submissions: {
-          ...nextSubmissions,
+          ...state.submissions,
           [resolved.clientMessageId]: resolved,
         },
       };
@@ -791,10 +681,8 @@ export function reduceJournal(
 /**
  * Derive the ordered conversation timeline:
  * - Each turn's observed user messages and agent blocks interleaved by `index`
- *   (with user messages ahead of blocks on a tie so turn-opening prompts always
- *   precede the turn's first agent block).
- * - Unattached user messages (`turnId: null` or unknown turn) placed by `at`
- *   while preserving stable arrival/parser order on timestamp ties.
+ *   (with user messages ahead of blocks on a tie).
+ * - Unattached user messages placed by `at` (preserving stable arrival order).
  * - Pending (`dispatched` / `unconfirmed`) submissions appended at the tail.
  */
 export function deriveTimeline(state: JournalState): TimelineItem[] {
@@ -817,7 +705,6 @@ export function deriveTimeline(state: JournalState): TimelineItem[] {
     }
   }
 
-  // Stable sort by timestamp only — preserves parser/arrival order on ties.
   unattached.sort((left, right) => left.at - right.at);
   let unattachedCursor = 0;
   const items: TimelineItem[] = [];
@@ -884,7 +771,6 @@ export function deriveTimeline(state: JournalState): TimelineItem[] {
 
 /**
  * Derive the composer strip: strictly `held` submissions, oldest first.
- * Dispatched, unconfirmed, landed, and cancelled submissions never appear here.
  */
 export function deriveHeld(state: JournalState): HeldSubmission[] {
   return Object.values(state.submissions)

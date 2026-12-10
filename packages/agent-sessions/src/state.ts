@@ -94,44 +94,16 @@ function normalizeTrackedTimestamp(value: number | string | Date | undefined | n
 export interface UpsertUserMessageResult {
   messages: UserMessage[];
   merged: UserMessage;
-  replacedIds: string[];
   conflict?: boolean;
 }
 
-function mergeUserMessageRows(existing: UserMessage, incoming: UserMessage): UserMessage {
-  const clientMessageId = incoming.clientMessageId ?? existing.clientMessageId;
-  const prompt = incoming.prompt ?? existing.prompt;
-
-  // Never let a late provisional echo overwrite a canonical observation's id/placement/index.
-  if (!existing.provisional && incoming.provisional) {
-    const merged: UserMessage = {
-      ...existing,
-      turnId: existing.turnId ?? incoming.turnId,
-      ...(clientMessageId !== undefined ? { clientMessageId } : {}),
-      ...(prompt !== undefined ? { prompt } : {}),
-    };
-    delete merged.provisional;
-    return merged;
-  }
-
-  const merged: UserMessage = {
-    ...existing,
-    ...incoming,
-    turnId: incoming.turnId ?? existing.turnId,
-    ...(clientMessageId !== undefined ? { clientMessageId } : {}),
-    ...(prompt !== undefined ? { prompt } : {}),
-  };
-  if (!incoming.provisional) {
-    delete merged.provisional;
-  }
-  return merged;
-}
-
 /**
- * Upsert one observed `UserMessage` by `id` and/or matching `clientMessageId`,
- * coalescing provisional echo and canonical rows when both match, never letting
- * a late provisional echo downgrade a canonical observation, and preserving
- * previously observed correlation fields when a later observation omits them.
+ * Upsert one observed `UserMessage` strictly by its durable `id`.
+ *
+ * Preserves previously observed `clientMessageId`, `turnId`, and `prompt` when
+ * a later refresh omits them, and flags a conflict if a different
+ * `clientMessageId` attempts to claim an already-bound `id` (or if two
+ * distinct message IDs claim the same `clientMessageId`).
  */
 export function upsertUserMessage(
   messages: readonly UserMessage[],
@@ -143,208 +115,49 @@ export function upsertUserMessage(
     ? messages.findIndex((existing) => existing.clientMessageId === cloned.clientMessageId)
     : -1;
 
-  if (idIndex < 0 && clientIndex < 0) {
-    return {
-      messages: [...messages, cloned],
-      merged: cloned,
-      replacedIds: [],
-    };
-  }
-
-  if (idIndex >= 0) {
-    const existingById = messages[idIndex]!;
-    if (
-      existingById.clientMessageId
-      && cloned.clientMessageId
-      && existingById.clientMessageId !== cloned.clientMessageId
-    ) {
-      return {
-        messages: [...messages],
-        merged: existingById,
-        replacedIds: [],
-        conflict: true,
-      };
-    }
-  }
-
-  // Coalesce both rows ONLY when at least one row is a provisional echo;
-  // never coalesce or delete two distinct canonical transcript messages.
-  if (idIndex >= 0 && clientIndex >= 0 && idIndex !== clientIndex) {
-    const idRow = messages[idIndex]!;
-    const clientRow = messages[clientIndex]!;
-    if (!idRow.provisional && !clientRow.provisional) {
-      return {
-        messages: [...messages],
-        merged: idRow,
-        replacedIds: [],
-        conflict: true,
-      };
-    }
-    const keepIdRow = !idRow.provisional || Boolean(clientRow.provisional);
-    const winnerIndex = keepIdRow ? idIndex : clientIndex;
-    const loserIndex = keepIdRow ? clientIndex : idIndex;
-    const winner = messages[winnerIndex]!;
-    const loser = messages[loserIndex]!;
-    const combined = mergeUserMessageRows(mergeUserMessageRows(loser, winner), cloned);
-    const next: UserMessage[] = [];
-    for (let i = 0; i < messages.length; i += 1) {
-      if (i === loserIndex) continue;
-      next.push(i === winnerIndex ? combined : messages[i]!);
-    }
-    const replacedIds = loser.id !== combined.id ? [loser.id] : [];
-    if (winner.id !== combined.id && !replacedIds.includes(winner.id)) {
-      replacedIds.push(winner.id);
-    }
-    return {
-      messages: next,
-      merged: combined,
-      replacedIds,
-    };
-  }
-
-  const targetIndex = idIndex >= 0 ? idIndex : clientIndex;
-  const existing = messages[targetIndex]!;
-  if (idIndex < 0 && !existing.provisional && !cloned.provisional) {
+  if (clientIndex >= 0 && clientIndex !== idIndex) {
     return {
       messages: [...messages],
-      merged: existing,
-      replacedIds: [],
+      merged: messages[clientIndex]!,
       conflict: true,
     };
   }
-  const merged = mergeUserMessageRows(existing, cloned);
+
+  if (idIndex < 0) {
+    return {
+      messages: [...messages, cloned],
+      merged: cloned,
+    };
+  }
+
+  const existing = messages[idIndex]!;
+  if (
+    existing.clientMessageId
+    && cloned.clientMessageId
+    && existing.clientMessageId !== cloned.clientMessageId
+  ) {
+    return {
+      messages: [...messages],
+      merged: existing,
+      conflict: true,
+    };
+  }
+
+  const clientMessageId = cloned.clientMessageId ?? existing.clientMessageId;
+  const prompt = cloned.prompt ?? existing.prompt;
+  const merged: UserMessage = {
+    ...existing,
+    ...cloned,
+    turnId: cloned.turnId ?? existing.turnId,
+    ...(clientMessageId !== undefined ? { clientMessageId } : {}),
+    ...(prompt !== undefined ? { prompt } : {}),
+  };
   const next = [...messages];
-  next[targetIndex] = merged;
+  next[idIndex] = merged;
   return {
     messages: next,
     merged,
-    replacedIds: existing.id !== merged.id ? [existing.id] : [],
   };
-}
-
-/**
- * Single-pass O(n) coalescing for snapshot restore, returning both the
- * deduplicated messages and a map of any coalesced/upgraded message IDs.
- */
-export function coalesceUserMessages(
-  messages: readonly UserMessage[],
-  sessionId: string,
-): { messages: UserMessage[]; idRemap: Map<string, string> } {
-  const result: UserMessage[] = [];
-  const indexById = new Map<string, number>();
-  const indexByClientId = new Map<string, number>();
-  const idRemap = new Map<string, string>();
-  const removed = new Set<number>();
-
-  const recordRemap = (fromId: string, toId: string): void => {
-    if (fromId === toId) return;
-    idRemap.set(fromId, toId);
-  };
-
-  for (const raw of messages) {
-    if (raw.sessionId !== sessionId) continue;
-    const incoming = snapshotNormalizedValue(raw);
-    const idIdx = indexById.get(incoming.id);
-    if (idIdx !== undefined) {
-      const existingById = result[idIdx]!;
-      if (
-        existingById.clientMessageId
-        && incoming.clientMessageId
-        && existingById.clientMessageId !== incoming.clientMessageId
-      ) {
-        throw new RangeError(
-          `Message ${incoming.id} conflicts on clientMessageId (${existingById.clientMessageId} vs ${incoming.clientMessageId}).`,
-        );
-      }
-    }
-    const clientIdx = incoming.clientMessageId
-      ? indexByClientId.get(incoming.clientMessageId)
-      : undefined;
-
-    if (idIdx === undefined && clientIdx === undefined) {
-      const idx = result.length;
-      result.push(incoming);
-      indexById.set(incoming.id, idx);
-      if (incoming.clientMessageId) {
-        indexByClientId.set(incoming.clientMessageId, idx);
-      }
-      continue;
-    }
-
-    if (idIdx !== undefined && clientIdx !== undefined && idIdx !== clientIdx) {
-      const idRow = result[idIdx]!;
-      const clientRow = result[clientIdx]!;
-      if (!idRow.provisional && !clientRow.provisional) {
-        throw new RangeError(
-          `Cannot coalesce two canonical messages (${idRow.id}, ${clientRow.id}) on clientMessageId ${incoming.clientMessageId}.`,
-        );
-      }
-      const keepIdRow = !idRow.provisional || Boolean(clientRow.provisional);
-      const winnerIdx = keepIdRow ? idIdx : clientIdx;
-      const loserIdx = keepIdRow ? clientIdx : idIdx;
-      const winner = result[winnerIdx]!;
-      const loser = result[loserIdx]!;
-      const merged = mergeUserMessageRows(mergeUserMessageRows(loser, winner), incoming);
-      result[winnerIdx] = merged;
-      removed.add(loserIdx);
-      indexById.delete(loser.id);
-      if (winner.id !== merged.id) {
-        indexById.delete(winner.id);
-        recordRemap(winner.id, merged.id);
-      }
-      recordRemap(loser.id, merged.id);
-      indexById.set(merged.id, winnerIdx);
-      if (merged.clientMessageId) {
-        indexByClientId.set(merged.clientMessageId, winnerIdx);
-      }
-      continue;
-    }
-
-    const targetIdx = idIdx !== undefined ? idIdx : clientIdx!;
-    const existing = result[targetIdx]!;
-    if (idIdx === undefined && !existing.provisional && !incoming.provisional) {
-      throw new RangeError(
-        `Cannot merge two canonical messages (${existing.id}, ${incoming.id}) on clientMessageId ${incoming.clientMessageId}.`,
-      );
-    }
-    const merged = mergeUserMessageRows(existing, incoming);
-    result[targetIdx] = merged;
-    if (existing.id !== merged.id) {
-      indexById.delete(existing.id);
-      recordRemap(existing.id, merged.id);
-    }
-    indexById.set(merged.id, targetIdx);
-    if (merged.clientMessageId) {
-      indexByClientId.set(merged.clientMessageId, targetIdx);
-    }
-  }
-
-  // Collapse transitive remaps with path compression (true O(n) even on long alias chains).
-  const resolved = new Set<string>();
-  for (const [fromId] of idRemap) {
-    if (resolved.has(fromId)) continue;
-    const path: string[] = [fromId];
-    const seen = new Set<string>([fromId]);
-    let target = idRemap.get(fromId)!;
-    while (idRemap.has(target) && !seen.has(target)) {
-      seen.add(target);
-      if (resolved.has(target)) {
-        target = idRemap.get(target)!;
-        break;
-      }
-      path.push(target);
-      target = idRemap.get(target)!;
-    }
-    for (const node of path) {
-      idRemap.set(node, target);
-      resolved.add(node);
-    }
-  }
-
-  const compact = removed.size === 0
-    ? result
-    : result.filter((_, idx) => !removed.has(idx));
-  return { messages: compact, idRemap };
 }
 
 /** Shallow-safe deep copy of a `SessionState` suitable for pure reducers. */
