@@ -1723,4 +1723,155 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       expect(freshOrch.detail(started.workId)?.workers[1]?.flightId).toBe("flt-unkeyed-2");
     }
   });
+
+  test("unavailable endpoint during pending session interruption stays pending and reconcileRun joins in-flight startup", async () => {
+    // 1. Pending session interruption + unavailable endpoint must NOT mark workPlanSessionInterrupted=true.
+    {
+      const db = createTestDb();
+      const runs = new WorkRunStore(db);
+      const flights = new Map<string, FlightRecord>();
+      const invocations = new Map<string, InvocationRequest>();
+      let endpointAvailable = true;
+      let interruptCalls = 0;
+
+      const canceller = createDaemonWorkFlightCanceller({
+        getFlight: (id) => flights.get(id),
+        getCurrentFlightForInvocation: (invId) =>
+          Array.from(flights.values()).find((f) => f.invocationId === invId),
+        getInvocation: (invId) => invocations.get(invId),
+        persistFlight: async (next, guard) => {
+          if (guard()) flights.set(next.id, next);
+        },
+        hasInterruptibleSession: () => endpointAvailable,
+        interruptFlightSession: async () => {
+          interruptCalls += 1;
+          return interruptCalls >= 2;
+        },
+      });
+
+      const orchestrator = new BrokerWorkOrchestrator({
+        nodeId: "node-local",
+        operatorActorId: "operator",
+        runs,
+        defaultProjectPath: () => "/tmp/project",
+        getFlight: (id) => flights.get(id),
+        cancelFlight: canceller,
+        acceptDelivery: async (req) => {
+          const invocation: InvocationRequest = {
+            id: "inv-unavail-1",
+            requesterId: "operator",
+            requesterNodeId: "node-local",
+            targetAgentId: "agent-1",
+            action: "consult",
+            task: req.body,
+            metadata: req.invocationMetadata,
+            createdAt: 1000,
+          };
+          const flight: FlightRecord = {
+            id: "flt-unavail-1",
+            invocationId: invocation.id,
+            requesterId: "operator",
+            targetAgentId: "agent-1",
+            state: "running",
+            startedAt: 1000,
+          };
+          invocations.set(invocation.id, invocation);
+          flights.set(flight.id, flight);
+          return { accepted: true, invocation, flight } as ScoutDeliverResponse;
+        },
+      });
+
+      const started = await orchestrator.start({
+        brief: "Unavailable endpoint retry",
+        mode: "panel",
+        workers: ["codex"],
+        synthesize: false,
+      });
+
+      // Attempt 1: interrupt returns false -> pending.
+      await orchestrator.cancel(started.runId, "Stop");
+      expect(interruptCalls).toBe(1);
+      expect(flights.get("flt-unavail-1")?.metadata?.workPlanSessionInterrupted).toBe(false);
+
+      // Endpoint becomes temporarily unavailable -> retry MUST stay pending without flipping to true.
+      endpointAvailable = false;
+      const unavailableRetry = await orchestrator.cancel(started.runId, "Stop while unavailable");
+      expect(interruptCalls).toBe(1);
+      expect(unavailableRetry.cancelledFlightIds).toEqual([]);
+      expect(flights.get("flt-unavail-1")?.metadata?.workPlanSessionInterrupted).toBe(false);
+      expect(orchestrator.detail(started.runId)?.workers[0]?.state).toBe("running");
+
+      // Endpoint returns -> retry interrupts and confirms cleanup.
+      endpointAvailable = true;
+      const confirmed = await orchestrator.cancel(started.runId, "Stop once reachable");
+      expect(interruptCalls).toBe(2);
+      expect(confirmed.cancelledFlightIds).toEqual(["flt-unavail-1"]);
+      expect(flights.get("flt-unavail-1")?.metadata?.workPlanSessionInterrupted).toBe(true);
+      expect(orchestrator.detail(started.runId)?.workers[0]?.state).toBe("cancelled");
+    }
+
+    // 2. Calling reconcileRun (GET /v1/work/runs/:id) during paused startup joins startingRuns without double-dispatch.
+    {
+      const db = createTestDb();
+      const runs = new WorkRunStore(db);
+      let releaseDelivery!: () => void;
+      let deliveryEntered!: () => void;
+      const deliveryEnteredPromise = new Promise<void>((resolve) => { deliveryEntered = resolve; });
+      const deliveryGate = new Promise<void>((resolve) => { releaseDelivery = resolve; });
+      let deliveryCalls = 0;
+      const cancelledFlights: string[] = [];
+
+      const orchestrator = new BrokerWorkOrchestrator({
+        nodeId: "node-local",
+        operatorActorId: "operator",
+        runs,
+        defaultProjectPath: () => "/tmp/project",
+        acceptDelivery: async () => {
+          deliveryCalls += 1;
+          const idx = deliveryCalls;
+          if (idx === 1) {
+            deliveryEntered();
+            await deliveryGate;
+          }
+          return {
+            accepted: true,
+            flight: {
+              id: `flt-join-${idx}`,
+              invocationId: `inv-join-${idx}`,
+              requesterId: "operator",
+              targetAgentId: "agent-1",
+              state: "running",
+              startedAt: 1000,
+            },
+          } as ScoutDeliverResponse;
+        },
+        cancelFlight: async (flightId) => {
+          cancelledFlights.push(flightId);
+          return true;
+        },
+      });
+
+      const startPromise = orchestrator.start({
+        runId: "run-join-startup",
+        brief: "Join in-flight startup",
+        mode: "panel",
+        workers: ["codex"],
+        synthesize: false,
+      });
+      await deliveryEnteredPromise;
+
+      // Status poll via reconcileRun MUST join startingRuns and NOT invoke acceptDelivery a second time.
+      const pollPromise = orchestrator.reconcileRun("run-join-startup");
+      const cancelPromise = orchestrator.cancel("run-join-startup", "Cancel during poll");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(deliveryCalls).toBe(1);
+
+      releaseDelivery();
+      const [, polled, cancelled] = await Promise.all([startPromise, pollPromise, cancelPromise]);
+      expect(deliveryCalls).toBe(1);
+      expect(polled?.runId).toBe("run-join-startup");
+      expect(cancelled.cancelledFlightIds).toEqual(["flt-join-1"]);
+      expect(cancelledFlights).toEqual(["flt-join-1"]);
+    }
+  });
 });

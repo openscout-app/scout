@@ -119,18 +119,21 @@ export function createDaemonWorkFlightCanceller(
     const invocation = deps.getInvocation(flight.invocationId);
 
     // Retry path: journal already marked cancelled, but session interruption never confirmed.
+    // Never flip `workPlanSessionInterrupted` to true when the endpoint is merely unavailable;
+    // keep cleanup pending until interruption succeeds.
     if (flight.state === "cancelled") {
       if (flight.metadata?.workPlanSessionInterrupted === true) {
         return false;
       }
-      const needsInterrupt = Boolean(
-        invocation && (!deps.hasInterruptibleSession || deps.hasInterruptibleSession(invocation, flight)),
-      );
-      if (needsInterrupt && invocation) {
-        const interrupted = await deps.interruptFlightSession(invocation, flight);
-        if (!interrupted) {
-          return false;
-        }
+      if (!invocation) {
+        return false;
+      }
+      if (deps.hasInterruptibleSession && !deps.hasInterruptibleSession(invocation, flight)) {
+        return false;
+      }
+      const interrupted = await deps.interruptFlightSession(invocation, flight);
+      if (!interrupted) {
+        return false;
       }
       const stillCancelled = () => {
         const cur = deps.getCurrentFlightForInvocation(flight.invocationId);
@@ -1027,6 +1030,11 @@ export class BrokerWorkOrchestrator {
   }
 
   private completeInitialStartup(runId: string, warnings: string[]): Promise<WorkStartResponse> {
+    const existingStartup = this.startingRuns.get(runId);
+    if (existingStartup) {
+      return existingStartup as Promise<WorkStartResponse>;
+    }
+
     const startupPromise = (async (): Promise<WorkStartResponse> => {
       const initial = this.deps.runs.getRun(runId);
       if (!initial || !isPersistedWorkPlanParams(initial.params)) {
@@ -1572,16 +1580,26 @@ export class BrokerWorkOrchestrator {
     if (!hit) {
       return this.detail(id);
     }
-    if (hit.run.state === "active") {
-      if (this.hasUnstartedInitialWork(hit.run, hit.params)) {
-        await this.completeInitialStartup(hit.run.id, []);
-      } else {
-        await this.syncAndReconcileActiveRun(hit.run.id);
-      }
-      return this.detail(hit.run.id);
+    const runId = hit.run.id;
+    const pendingStartup = this.startingRuns.get(runId);
+    if (pendingStartup) {
+      await pendingStartup.catch(() => undefined);
+      return this.detail(runId);
     }
-    await this.reconcileTerminalRootWorkItem(hit.run.id);
-    return this.detail(hit.run.id);
+    const fresh = this.deps.runs.getRun(runId);
+    if (!fresh || !isPersistedWorkPlanParams(fresh.params)) {
+      return null;
+    }
+    if (fresh.state === "active") {
+      if (this.hasUnstartedInitialWork(fresh, fresh.params)) {
+        await this.completeInitialStartup(runId, []);
+      } else {
+        await this.syncAndReconcileActiveRun(runId);
+      }
+      return this.detail(runId);
+    }
+    await this.reconcileTerminalRootWorkItem(runId);
+    return this.detail(runId);
   }
 
   /**
