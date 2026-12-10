@@ -1015,7 +1015,11 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         ...(outcome ? { outcome } : {}),
         ...(opts.summary ? { summary: opts.summary.slice(0, 500) } : {}),
       });
-      if (receipt.ok) endRuntimeLease(gate.leaseId, "lease_released", "it was released.", true);
+      if (receipt.ok) {
+        endRuntimeLease(gate.leaseId, "lease_released", "it was released.", true);
+        // The lease is over: time left on it no longer means anything.
+        if (receipt.data && typeof receipt.data === "object") delete (receipt.data as Record<string, unknown>).leaseTime;
+      }
       return receipt;
     },
 
