@@ -17,6 +17,7 @@ import {
   type ProcessCommand,
 } from "./menu-helper-supervisor.ts";
 
+const INSTALLED_STANDALONE_MENU = "/Applications/ScoutMenu.app";
 const INSTALLED_HELPER = "/Applications/Scout.app/Contents/Library/LoginItems/ScoutMenu.app";
 const DEV_APP = "/work/checkout/apps/macos/dist/Scout.app";
 const DEV_HELPER = `${DEV_APP}/Contents/Library/LoginItems/ScoutMenu.app`;
@@ -34,8 +35,10 @@ function desired(overrides: Partial<Parameters<typeof resolveMenuHelperDesiredSt
 }
 
 describe("resolveMenuHelperDesiredState", () => {
-  test("runs the installed app's helper by default", () => {
-    expect(desired()).toEqual({ run: true, bundlePath: INSTALLED_HELPER, source: "settings" });
+  test("prefers installed standalone /Applications/ScoutMenu.app and falls back to embedded ScoutMenu.app", () => {
+    expect(desired()).toEqual({ run: true, bundlePath: INSTALLED_STANDALONE_MENU, source: "settings" });
+    expect(desired({ exists: (path) => path === INSTALLED_HELPER }))
+      .toEqual({ run: true, bundlePath: INSTALLED_HELPER, source: "settings" });
   });
 
   test("runs the helper inside the declared app", () => {
@@ -54,12 +57,12 @@ describe("resolveMenuHelperDesiredState", () => {
     expect(desired({ env: { OPENSCOUT_MENU_BUNDLE_PATH: "/x/ScoutMenu.app/" } }))
       .toEqual({ run: true, bundlePath: "/x/ScoutMenu.app", source: "env" });
     expect(desired({ env: { OPENSCOUT_MENU_BUNDLE_PATH: "ScoutMenu.app" } }))
-      .toEqual({ run: true, bundlePath: INSTALLED_HELPER, source: "settings" });
+      .toEqual({ run: true, bundlePath: INSTALLED_STANDALONE_MENU, source: "settings" });
   });
 
   test("a missing bundle is reported, never replaced by another copy", () => {
     expect(desired({ exists: () => false }))
-      .toEqual({ run: false, reason: "bundle-missing", bundlePath: INSTALLED_HELPER, source: "settings" });
+      .toEqual({ run: false, reason: "bundle-missing", bundlePath: INSTALLED_STANDALONE_MENU, source: "settings" });
   });
 
   test("a development instance runs a helper only when one is declared", () => {

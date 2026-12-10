@@ -3,7 +3,7 @@ import { openSync, readSync, closeSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, normalize } from "node:path";
 
-import { resolveMenuHelperBundlePath, type OpenScoutAppsSettings } from "./apps-settings.js";
+import { resolveMenuHelperCandidatePaths, type OpenScoutAppsSettings } from "./apps-settings.js";
 
 /**
  * The menu bar helper runs under scout-base, like the pairing controller and
@@ -63,10 +63,11 @@ export function resolveMenuHelperDesiredState(input: {
   if (!input.isProd && !input.settings.menu.bundlePath && !input.settings.scoutAppPath) {
     return { run: false, reason: "not-declared" };
   }
-  const bundlePath = resolveMenuHelperBundlePath(input.settings);
-  return input.exists(bundlePath)
-    ? { run: true, bundlePath, source: "settings" }
-    : { run: false, reason: "bundle-missing", bundlePath, source: "settings" };
+  const candidates = resolveMenuHelperCandidatePaths(input.settings);
+  const existing = candidates.find((candidate) => input.exists(candidate));
+  return existing
+    ? { run: true, bundlePath: existing, source: "settings" }
+    : { run: false, reason: "bundle-missing", bundlePath: candidates[0]!, source: "settings" };
 }
 
 export type ProcessCommand = { pid: number; command: string };
