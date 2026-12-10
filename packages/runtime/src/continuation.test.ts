@@ -152,6 +152,47 @@ describe("parseContinuationDialog", () => {
     const dialog = parseContinuationDialog(scrolledHeader);
     expect(dialog.command).toBe("grep -n foo /tmp/*.ts");
   });
+
+  test("extracts Claude's boxed post-hook Bash command cleanly and preserves literal warning prose inside a command", () => {
+    const boxedPostHook = [
+      "  ⎿  Allowed by PermissionRequest hook",
+      "──────────────────────────────────────────────────────────────────",
+      " Bash command",
+      " Run shell command",
+      "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+      " │ npx tsc --noEmit -p . && bun run build",
+      "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+      "",
+      " This command can't be checked before it runs",
+      "",
+      " Do you want to proceed?",
+      " ❯ 1. Yes",
+      "   2. Yes, and switch to auto mode · auto mode handles these prompts for you",
+      "   3. No",
+      "",
+      " tab to amend · ctrl+x r to report unwanted prompt · esc to cancel",
+    ].join("\n");
+    const parsed = parseContinuationDialog(boxedPostHook);
+    expect(parsed.live).toBe(true);
+    expect(parsed.kind).toBe("permission");
+    expect(parsed.action).toBe("bash");
+    expect(parsed.command).toBe("npx tsc --noEmit -p . && bun run build");
+    expect(parsed.commandExact).toBe(true);
+
+    // Literal warning prose inside a multiline command must not truncate or mark exact.
+    const literalWarningInCommand = [
+      " Bash command",
+      "   echo 'This command requires approval'",
+      "   rm -rf ./dist",
+      " Do you want to proceed?",
+      " ❯ 1. Yes",
+      "   2. No",
+      " Esc to cancel",
+    ].join("\n");
+    const literal = parseContinuationDialog(literalWarningInCommand);
+    expect(literal.command).toContain("rm -rf ./dist");
+    expect(literal.commandExact).toBe(false);
+  });
 });
 
 describe("classifyContinuationRisk", () => {

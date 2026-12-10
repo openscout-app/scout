@@ -4018,6 +4018,13 @@ const nativePermissions = new NativePermissionRequests({
     toolInput: ask.toolInput,
     sessionId: `native:${ask.harness}:${ask.sessionId}`,
   }, undefined, permissionSignals),
+  recheckAutoAllow: (ask) => decideNativeToolSupervisor({
+    projectRoot: ask.cwd,
+    cwd: ask.cwd,
+    toolName: ask.toolName,
+    toolInput: ask.toolInput,
+    sessionId: `native:${ask.harness}:${ask.sessionId}`,
+  })?.act === "continue",
   reviewAutoContinue: async (ask, verdict) => {
     const policy = loadContinuationPolicy();
     const delayMs = policy.autoApplyDelayMs ?? 0;
@@ -4031,8 +4038,8 @@ const nativePermissions = new NativePermissionRequests({
       tool: ask.toolName,
       command,
     });
-    // Already-approved shapes with known deterministic risk skip classifier & delay.
-    if (!firstSeen && verdict.risk !== "unknown") return { mode: "allow_now" };
+    // Already-approved shapes with known non-publish deterministic risk skip classifier & delay.
+    if (!firstSeen && verdict.risk !== "unknown" && verdict.risk !== "publish") return { mode: "allow_now" };
     if (useClassifier) {
       const outcome = await permissionClassifier.classifyDetailed({
         harness: ask.harness,
@@ -4231,7 +4238,7 @@ function auditPermissionDecision(entry: PermissionDecisionLog): void {
     const call = signalCallFor({ projectRoot: request.projectRoot, tool: toolName, command });
     const session = native?.harness ? `native:${native.harness}:${request.sessionId}` : request.sessionId;
     if (call) permissionSignals.observe(session, call, entry.answer === "deny" ? "denied" : "approved");
-    if (entry.answer === "once" || entry.answer === "project" || entry.answer === "user") {
+    if (entry.delivered !== false && (entry.answer === "once" || entry.answer === "project" || entry.answer === "user")) {
       firstSeenPermissions.observeAutoAllow({
         projectRoot: request.projectRoot,
         tool: toolName,
@@ -4318,10 +4325,17 @@ function countSupervisorAnswer(backend: string, tool: string | undefined, reason
 function describeNativeToolInput(input: unknown): string | null {
   if (!input || typeof input !== "object" || Array.isArray(input)) return null;
   const record = input as Record<string, unknown>;
-  for (const key of ["CommandLine", "command", "Path", "file_path", "TargetFile"]) {
-    if (typeof record[key] === "string") return record[key] as string;
+  for (const key of ["CommandLine", "command", "url", "URL", "Path", "file_path", "TargetFile", "path", "notebook_path", "pattern", "query", "prompt"]) {
+    if (typeof record[key] === "string" && (record[key] as string).trim()) return record[key] as string;
   }
-  return null;
+  const keys = Object.keys(record).sort();
+  if (keys.length === 0) return null;
+  try {
+    const compact = JSON.stringify(Object.fromEntries(keys.map((k) => [k, record[k]])));
+    return compact && compact !== "{}" ? compact.slice(0, 500) : null;
+  } catch {
+    return null;
+  }
 }
 
 /** A restart loses every live permission waiter. Rebind each request to its session, or settle it. */

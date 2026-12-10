@@ -156,7 +156,7 @@ export function resolveClassifierEndpoint(
   } catch {
     return null;
   }
-  if (url.username || url.password) return null;
+  if (url.username || url.password || url.search || url.hash) return null;
   const loopback = url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]";
   if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) return null;
   return url.toString();

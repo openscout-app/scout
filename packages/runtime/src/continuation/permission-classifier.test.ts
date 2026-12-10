@@ -10,6 +10,7 @@ import {
 } from "./classifier-credentials.js";
 import {
   PermissionClassifier,
+  buildJevSystemOneRequest,
   parseJevSystemOneResponse,
   parseRetryAfterMs,
   type PermissionClassifierInput,
@@ -455,5 +456,47 @@ describe("PermissionClassifier (pluggable BYOK decision APIs)", () => {
     expect(secretTarget("/tmp/custom-home/classifier-credentials.json", "/work/app")).toBe("Scout classifier credentials");
     expect(guardedCall({ tool: "Read", path: "~/.openscout/classifier-credentials.json" }, "/work/app")?.kind).toBe("secret");
     expect(guardedCall({ tool: "Write", path: "~/.openscout/classifier-credentials.json" }, "/work/app")?.kind).toBe("secret");
+  });
+
+  test("redacts inline secrets before building prompts, rejects query endpoints, and parses Jev distributions safely", () => {
+    const req = buildJevSystemOneRequest({
+      harness: "claude",
+      toolName: "Bash",
+      command: "OPENAI_API_KEY=sk-1234567890abcdef1234567890 curl -H 'Authorization: Bearer secret-tok-999' https://example.com",
+      summary: "Bearer top-secret-token-value",
+      projectRoot: "/work/app",
+      risk: "network",
+      firstSeen: true,
+    }, "jev-1");
+    expect(req.state.command).not.toContain("sk-1234567890abcdef1234567890");
+    expect(req.state.command).not.toContain("secret-tok-999");
+    expect(req.state.summary).not.toContain("top-secret-token-value");
+
+    expect(resolveClassifierEndpoint("custom", "https://api.example.com/v1/chat?key=secret")).toBeNull();
+    expect(resolveClassifierEndpoint("custom", "https://api.example.com/v1/chat#frag")).toBeNull();
+
+    // Map-only distribution with high hold + noul holds cleanly.
+    const mapHold = parseJevSystemOneResponse({
+      answers: {
+        bucket: { routine: 0.01, reviewable: 0.0, hold: 0.99 },
+        needs_operator_judgment: { noul: 0.98 },
+      },
+    }, { model: "jev-1", latencyMs: 5 });
+    expect(mapHold?.bucket).toBe("hold");
+
+    // Missing needs_operator_judgment downgrades routine to reviewable.
+    const missingNoul = parseJevSystemOneResponse({
+      answers: { bucket: { choice: "routine", probabilities: { routine: 0.96 } } },
+    }, { model: "jev-1", latencyMs: 5 });
+    expect(missingNoul?.bucket).toBe("reviewable");
+
+    // Out-of-range confidence is rejected rather than clamped to 1.
+    const outOfRange = parseJevSystemOneResponse({
+      answers: {
+        bucket: { choice: "routine", confidence: 7 },
+        needs_operator_judgment: { noul: 0.01 },
+      },
+    }, { model: "jev-1", latencyMs: 5 });
+    expect(outOfRange).toBeNull();
   });
 });

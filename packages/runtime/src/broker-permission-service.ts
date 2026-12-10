@@ -61,6 +61,7 @@ type Pending = {
   held?: boolean;
   autoApplyAt?: number;
   autoApplyTimer?: ReturnType<typeof setTimeout>;
+  canAutoApply?: () => boolean | Promise<boolean>;
   error?: Error;
   settled: Promise<void>;
   resolveSettled: () => void;
@@ -279,6 +280,7 @@ export class BrokerPermissionService {
     verdict?: PermissionSupervisorVerdict;
     autoApplyDelayMs?: number;
     autoApplyVerdict?: PermissionSupervisorVerdict;
+    canAutoApply?: () => boolean | Promise<boolean>;
     classifier?: JevPermissionClassification;
   }): Promise<string> {
     const { prompt } = input;
@@ -312,6 +314,7 @@ export class BrokerPermissionService {
     const pending = createPending({
       invocationId: "", prompt, busy: false, done: false, adopted: true,
       ...(autoApplyAt !== undefined ? { autoApplyAt } : {}),
+      ...(input.canAutoApply ? { canAutoApply: input.canAutoApply } : {}),
     });
     this.pending.set(id, pending);
     try {
@@ -328,7 +331,34 @@ export class BrokerPermissionService {
       pending.autoApplyTimer = setTimeout(() => {
         pending.autoApplyTimer = undefined;
         if (pending.done || pending.busy || pending.held) return;
-        void this.decide(id, prompt.version, "once", verdict).catch((error) => {
+        void (async () => {
+          if (pending.canAutoApply) {
+            let stillAllowed = false;
+            try {
+              stillAllowed = Boolean(await pending.canAutoApply());
+            } catch {
+              stillAllowed = false;
+            }
+            if (!stillAllowed) {
+              pending.autoApplyAt = undefined;
+              const current = this.deps.read(id);
+              if (current?.state === "open" && !pending.done && !pending.busy) {
+                const prevReq = (current.metadata?.permissionRequest && typeof current.metadata.permissionRequest === "object")
+                  ? { ...(current.metadata.permissionRequest as Record<string, unknown>) }
+                  : {};
+                delete prevReq.autoApplyAt;
+                await this.deps.record({
+                  ...current,
+                  updatedAt: Date.now(),
+                  metadata: { ...current.metadata, permissionRequest: prevReq },
+                }).catch(() => undefined);
+              }
+              return;
+            }
+          }
+          if (pending.done || pending.busy || pending.held) return;
+          await this.decide(id, prompt.version, "once", verdict);
+        })().catch((error) => {
           this.deps.warn?.(`[openscout-runtime] delayed permission auto-apply skipped for ${id}: ${error instanceof Error ? error.message : String(error)}`);
         });
       }, delayMs);

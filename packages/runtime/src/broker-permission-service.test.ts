@@ -802,4 +802,25 @@ describe("the decision record", () => {
     expect(answers).toEqual(["once"]);
     expect(h.records.get(id)?.state).toBe("closed");
   });
+
+  test("a delayed countdown does not auto-apply if authorization is revoked before expiry", async () => {
+    const h = harness();
+    const answers: string[] = [];
+    let stillAuthorized = true;
+    const approve: PermissionSupervisorVerdict = { act: "continue", reason: "turbo auto", risk: "workspace", grant: "mode:auto", rule: "mode:auto", list: "mode" };
+    const id = await h.service.raise({
+      actorId: "native:claude:s",
+      native: { harness: "claude", tool: "Bash" },
+      verdict: approve,
+      autoApplyDelayMs: 50,
+      autoApplyVerdict: approve,
+      canAutoApply: () => stillAuthorized,
+      prompt: prompt(answers),
+    });
+    stillAuthorized = false;
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    expect(answers).toEqual([]);
+    expect(h.records.get(id)?.state).toBe("open");
+    expect((h.records.get(id)?.metadata?.permissionRequest as Record<string, unknown> | undefined)?.autoApplyAt).toBeUndefined();
+  });
 });
