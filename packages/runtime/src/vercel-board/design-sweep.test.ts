@@ -530,4 +530,132 @@ describe("DesignSweepCoordinator (end-to-end ship test)", () => {
     });
     expect(maxHit).toEqual({ status: "max_rounds_exceeded", maxRounds: 5 });
   });
+
+  test("prevents concurrent double-execution, isolates runs, blocks late revision after approval, and avoids route slug collisions", async () => {
+    const db = createTestDatabase();
+    let clock = 80_000;
+    const coordinator = new DesignSweepCoordinator({ database: db, now: () => (clock += 100), bootId: "boot-h" });
+
+    // Routes `/a/b` and `/a-b` share the same lossy slug but MUST NOT collide.
+    coordinator.startSweep({
+      runId: "sweep-hard-1",
+      connectionId: "vb-local",
+      channel: "design",
+      rootWorkId: "work-hard-1",
+      repoRoot: "/repo/hard",
+      baseSha: "base1",
+      brief: "Test concurrency and route encoding.",
+      briefRev: "v1",
+      captureSettingsHash: digest("cap-h"),
+      representativePage: "/rep",
+      pages: [
+        { pageKey: "/rep", workId: "work-rep", route: "/rep", beforeScreenshotRef: "rep0.png", beforeScreenshotSha256: digest("rep0") },
+        { pageKey: "/a/b", workId: "work-ab-slash", route: "/a/b", beforeScreenshotRef: "ab1.png", beforeScreenshotSha256: digest("ab1") },
+        { pageKey: "/a-b", workId: "work-ab-dash", route: "/a-b", beforeScreenshotRef: "ab2.png", beforeScreenshotSha256: digest("ab2") },
+      ],
+    });
+
+    // 1. Two concurrent executeLeasedStep calls for the same author step MUST run the callback once.
+    let releaseAuthor!: () => void;
+    const authorGate = new Promise<void>((resolve) => { releaseAuthor = resolve; });
+    let authorCalls = 0;
+    const authorDigest = digest("author-rep-r1");
+    const first = coordinator.executeLeasedStep({
+      runId: "sweep-hard-1",
+      pageKey: "/rep",
+      station: "authoring",
+      stepId: "author",
+      round: 1,
+      inputDigest: authorDigest,
+      execute: async () => {
+        authorCalls += 1;
+        await authorGate;
+        return { headSha: "sha-rep-1" };
+      },
+    });
+    const second = coordinator.executeLeasedStep({
+      runId: "sweep-hard-1",
+      pageKey: "/rep",
+      station: "authoring",
+      stepId: "author",
+      round: 1,
+      inputDigest: authorDigest,
+      execute: async () => {
+        authorCalls += 1;
+        return { headSha: "sha-rep-dup" };
+      },
+    });
+    releaseAuthor();
+    const [res1, res2] = await Promise.all([first, second]);
+    expect(authorCalls).toBe(1);
+    expect([res1.status, res2.status].sort()).toEqual(["completed", "in_progress"]);
+
+    // 2. A second run with the SAME workId and inputDigest runs its own author step (no cross-run reuse).
+    coordinator.startSweep({
+      runId: "sweep-hard-2",
+      connectionId: "vb-local",
+      channel: "design",
+      rootWorkId: "work-hard-2",
+      repoRoot: "/repo/hard",
+      baseSha: "base1",
+      brief: "Second run.",
+      briefRev: "v1",
+      captureSettingsHash: digest("cap-h"),
+      representativePage: "/rep",
+      pages: [
+        { pageKey: "/rep", workId: "work-rep", route: "/rep", beforeScreenshotRef: "rep0.png", beforeScreenshotSha256: digest("rep0") },
+      ],
+    });
+    const secondRunAuthor = await coordinator.executeLeasedStep({
+      runId: "sweep-hard-2",
+      pageKey: "/rep",
+      station: "authoring",
+      stepId: "author",
+      round: 1,
+      inputDigest: authorDigest,
+      execute: async () => {
+        authorCalls += 1;
+        return { headSha: "sha-rep-run2" };
+      },
+    });
+    expect(secondRunAuthor.status).toBe("completed");
+    expect(secondRunAuthor.step.runId).toBe("sweep-hard-2");
+    expect(authorCalls).toBe(2);
+
+    // 3. Approve representative page -> siblings `/a/b` and `/a-b` get distinct Board task keys.
+    const repAfterSha = digest("rep-after-r1");
+    coordinator.runs.recordEvidence({
+      runId: "sweep-hard-1",
+      workId: "work-rep",
+      round: 1,
+      kind: "screenshot.after",
+      ref: "rep-after.png",
+      sha256: repAfterSha,
+    });
+    const approved = coordinator.approveRound({
+      runId: "sweep-hard-1",
+      pageKey: "/rep",
+      round: 1,
+      expectedProofSha256: repAfterSha,
+      decidedBy: "operator",
+    });
+    expect(approved.status).toBe("approved");
+    if (approved.status !== "approved") throw new Error("expected approved");
+    const siblingKeys = (approved.siblingOutboxRow?.request as { tasks: Array<{ key?: string }> }).tasks.map((t) => t.key);
+    expect(siblingKeys).toHaveLength(2);
+    expect(new Set(siblingKeys).size).toBe(2);
+
+    // 4. Late revision click on already-approved representative round fails closed with stale and enqueues nothing.
+    const outboxBefore = listOutboxRows(db, "vb-local").length;
+    const lateRev = coordinator.requestRevision({
+      runId: "sweep-hard-1",
+      pageKey: "/rep",
+      round: 1,
+      expectedProofSha256: repAfterSha,
+      decidedBy: "operator",
+      note: "Too late",
+    });
+    expect(lateRev.status).toBe("stale");
+    expect(listOutboxRows(db, "vb-local")).toHaveLength(outboxBefore);
+  });
 });

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   DESIGN_SWEEP_WORK_LIFECYCLE,
   compileWorkLifecycle,
@@ -117,6 +117,7 @@ export interface ExecuteLeasedDesignStepInput<TResult = Record<string, unknown>>
 
 export type ExecuteLeasedDesignStepResult =
   | { status: "memoized"; step: WorkStepRecord; evidence: WorkEvidenceRecord[] }
+  | { status: "in_progress"; step: WorkStepRecord; evidence: WorkEvidenceRecord[] }
   | { status: "completed"; step: WorkStepRecord; evidence: WorkEvidenceRecord[]; grants: HostResourceGrant[] };
 
 export interface RequestDesignRevisionInput {
@@ -253,7 +254,8 @@ function parseDesignSweepParams(run: WorkRunRecord): DesignSweepParams {
 
 function slugKey(value: string): string {
   const cleaned = value.trim().replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
-  return cleaned || "page";
+  const hash = createHash("sha256").update(value).digest("hex").slice(0, 8);
+  return `${cleaned || "page"}-${hash}`;
 }
 
 function buildPageBoardTask(input: {
@@ -512,9 +514,12 @@ export class DesignSweepCoordinator {
       throw new Error(`Step ${input.stepId} is not defined on station ${input.station}.`);
     }
 
-    const existing = this.stepRunner.findStepByDigest(page.workId, input.stepId, round, input.inputDigest);
+    const existing = this.stepRunner.findStepByDigest(sweep.run.id, page.workId, input.stepId, round, input.inputDigest);
     if (existing?.state === "completed") {
       return { status: "memoized", step: existing, evidence: [] };
+    }
+    if (existing?.state === "running") {
+      return { status: "in_progress", step: existing, evidence: [] };
     }
 
     const resources = input.resources ?? [];
@@ -530,6 +535,8 @@ export class DesignSweepCoordinator {
       : [];
 
     const maxLeaseGeneration = grants.reduce((max, grant) => Math.max(max, grant.generation), 0);
+    let claimedStepId: string | null = null;
+    let claimedAttempt: number | undefined;
 
     try {
       const intent = this.stepRunner.recordIntent({
@@ -549,9 +556,18 @@ export class DesignSweepCoordinator {
         return { status: "memoized", step: intent.step, evidence: [] };
       }
 
-      const running = this.stepRunner.markRunning(intent.step.id, {
+      const claim = this.stepRunner.claimRunning(intent.step.id, {
         leaseGeneration: maxLeaseGeneration,
       });
+      if (!claim.claimed) {
+        return claim.step.state === "completed"
+          ? { status: "memoized", step: claim.step, evidence: [] }
+          : { status: "in_progress", step: claim.step, evidence: [] };
+      }
+
+      const running = claim.step;
+      claimedStepId = running.id;
+      claimedAttempt = running.attempts;
 
       const outcome = await input.execute({
         step: running,
@@ -571,6 +587,7 @@ export class DesignSweepCoordinator {
         flightId: outcome.flightId,
         result: (outcome.result ?? null) as Record<string, unknown> | null,
         evidence: outcome.evidence,
+        expectedAttempt: claimedAttempt,
       });
 
       return {
@@ -580,9 +597,12 @@ export class DesignSweepCoordinator {
         grants,
       };
     } catch (error) {
-      const stepRow = this.stepRunner.findStepByDigest(page.workId, input.stepId, round, input.inputDigest);
-      if (stepRow && stepRow.state === "running") {
-        this.stepRunner.markFailed(stepRow.id, error instanceof Error ? error.message : String(error));
+      if (claimedStepId !== null) {
+        this.stepRunner.markFailed(
+          claimedStepId,
+          error instanceof Error ? error.message : String(error),
+          { expectedAttempt: claimedAttempt },
+        );
       }
       throw error;
     } finally {
