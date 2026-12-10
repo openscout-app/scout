@@ -16,7 +16,7 @@
  *
  * Run via: `bun run build:plugins`
  */
-import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -81,6 +81,11 @@ export const BUNDLED_PLUGIN_SKILLS: readonly BundledPluginSkill[] = [
   { id: "board", relativeSourceDir: "plugins/shared/skills/board" },
 ];
 
+/** Antigravity-only companion skills; core Scout skills ship through the core `scout` plugin / ~/.agents/skills. */
+export const ANTIGRAVITY_PLUGIN_SKILLS: readonly BundledPluginSkill[] = [
+  { id: "scout-listener", relativeSourceDir: "plugins/shared/skills/scout-listener" },
+];
+
 function copyTree(src: string, dest: string): void {
   mkdirSync(dirname(dest), { recursive: true });
   cpSync(src, dest, { recursive: true, force: true });
@@ -89,13 +94,27 @@ function copyTree(src: string, dest: string): void {
 /** Skills that need a tool group only some targets serve: `board` needs the board profile. */
 export const BOARD_PLUGIN_SKILL: BundledPluginSkill = { id: "board", relativeSourceDir: "plugins/shared/skills/board" };
 
-export function copyBundledSkills(repoRoot: string, destSkillsDir: string): string[] {
+export function copyBundledSkills(
+  repoRoot: string,
+  destSkillsDir: string,
+  skills: readonly BundledPluginSkill[] = BUNDLED_PLUGIN_SKILLS,
+): string[] {
   const copied: string[] = [];
-  for (const skill of BUNDLED_PLUGIN_SKILLS) {
+  for (const skill of skills) {
     copyTree(join(repoRoot, skill.relativeSourceDir), join(destSkillsDir, skill.id));
     copied.push(skill.id);
   }
   return copied;
+}
+
+function buildHostedChatOnlyMcpServers(manifest: SharedPluginManifest) {
+  return {
+    mcpServers: {
+      "scout-chat-hosted": {
+        url: manifest.hostedChatUrl,
+      },
+    },
+  };
 }
 
 function buildMcpServers(manifest: SharedPluginManifest, profile: string) {
@@ -147,25 +166,28 @@ export function generateAllPlugins(repoRoot: string): {
   const sharedDir = join(repoRoot, "plugins", "shared");
   const manifest = JSON.parse(readFileSync(join(sharedDir, "manifest.json"), "utf8")) as SharedPluginManifest;
   const coreRules = readFileSync(join(sharedDir, "rules", "core.md"), "utf8");
+  const antigravityRules = readFileSync(join(sharedDir, "rules", "antigravity.md"), "utf8");
   const lifecycleHookSrc = join(sharedDir, "hooks", "scout-lifecycle.mjs");
   const listenerAgentSrc = join(sharedDir, "agents", "scout-listener.md");
   const logoSrc = join(sharedDir, "assets", "logo.svg");
 
   const descriptors: PluginTargetDescriptor[] = [];
 
-  // 1. Antigravity (`plugins/antigravity`)
+  // 1. Antigravity (`plugins/antigravity`) — thin Antigravity-only companion.
+  // Core local runtime, routing, computer-use, and browser tools come from the
+  // universal core `scout` MCP server (`scout mcp`), never a duplicate server here.
   const agyDir = join(repoRoot, "plugins", "antigravity");
   writeJson(join(agyDir, "plugin.json"), {
     name: "scout-antigravity",
     displayName: "Scout for Antigravity",
     version: manifest.version,
-    description: manifest.description,
+    description: "Thin Antigravity companion for Scout (lifecycle hooks, scout-listener, and optional hosted chat). Uses core `scout` MCP for all local runtime and computer-use tools.",
     author: manifest.author,
     homepage: manifest.homepage,
     repository: manifest.repository,
     suggestedPrompts: manifest.suggestedPrompts,
   });
-  writeJson(join(agyDir, "mcp_config.json"), buildMcpServers(manifest, manifest.profiles.ui));
+  writeJson(join(agyDir, "mcp_config.json"), buildHostedChatOnlyMcpServers(manifest));
   writeJson(join(agyDir, "hooks.json"), {
     "scout-task-lifecycle": {
       SessionStart: [{ type: "command", command: "node ./hooks/scout-lifecycle.mjs", timeout: 4 }],
@@ -174,12 +196,26 @@ export function generateAllPlugins(repoRoot: string): {
   });
   copyTree(lifecycleHookSrc, join(agyDir, "hooks", "scout-lifecycle.mjs"));
   copyTree(listenerAgentSrc, join(agyDir, "agents", "scout-listener.md"));
-  copyBundledSkills(repoRoot, join(agyDir, "skills"));
+  rmSync(join(agyDir, "skills"), { recursive: true, force: true });
+  copyBundledSkills(repoRoot, join(agyDir, "skills"), ANTIGRAVITY_PLUGIN_SKILLS);
   copyTree(logoSrc, join(agyDir, "assets", "logo.svg"));
-  writeText(join(agyDir, "rules", "AGENTS.md"), coreRules);
+  writeText(join(agyDir, "rules", "AGENTS.md"), antigravityRules);
   writeText(
     join(agyDir, "README.md"),
-    buildReadme("Antigravity", "bun run deploy:plugins --host antigravity", manifest, manifest.profiles.ui),
+    `# Scout for Antigravity
+
+> Generated from \`plugins/shared/\` via \`bun run build:plugins\`. Do not edit generated files by hand.
+
+Thin Antigravity companion for Scout: lifecycle hooks (\`hooks.json\`), the \`scout-listener\` subagent, and optional Hosted Chat (\`scout-chat-hosted\` at \`${manifest.hostedChatUrl}\`).
+
+All local Scout runtime, routing, computer-use (\`scua_*\`), and browser (\`scua_browser_*\`) tools are served by the universal core \`scout\` MCP server (\`scout mcp\`) rather than a duplicate server in this plugin.
+
+## Install
+
+\`\`\`bash
+bun run deploy:plugins --host antigravity
+\`\`\`
+`,
   );
   descriptors.push({
     id: "antigravity",

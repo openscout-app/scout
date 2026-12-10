@@ -12,7 +12,7 @@
  *   bun run deploy:plugins [--dry-run] [--force] [--no-build] [--profile <sel>] [--host <name>...]
  */
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, rmSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -77,6 +77,9 @@ export function syncDirectoryIfParentExists(input: {
   mkdirSync(dirname(input.dest), { recursive: true });
   if (destIsSymlink) {
     unlinkSync(input.dest);
+  } else if (input.kind === "plugin-dir" && existsSync(input.dest)) {
+    // Remove stale files (e.g. retired duplicate skills) before copying fresh plugin contents.
+    rmSync(input.dest, { recursive: true, force: true });
   }
   cpSync(input.src, input.dest, { recursive: true, force: true });
   return {

@@ -2,7 +2,7 @@
   "name": "scout-antigravity",
   "displayName": "Scout for Antigravity",
   "version": "0.2.0",
-  "description": "Unified OpenScout plugin: live SEP-1865 MCP Apps for Session Radar & Mesh, Flights, Rooms & Inbox, Computer Viewport & Window Stage, Operator Decisions, Atlas/Before-After Show Previews, and the persistent Scout Control Plane.",
+  "description": "Thin Antigravity companion for Scout (lifecycle hooks, scout-listener, and optional hosted chat). Uses core `scout` MCP for all local runtime and computer-use tools.",
   "author": {
     "name": "OpenScout",
     "url": "https://openscout.app"

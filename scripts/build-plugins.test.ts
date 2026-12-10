@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { BUNDLED_PLUGIN_SKILLS, generateAllPlugins } from "./build-plugins.ts";
+import { ANTIGRAVITY_PLUGIN_SKILLS, BUNDLED_PLUGIN_SKILLS, generateAllPlugins } from "./build-plugins.ts";
 import { deployPlugins, syncDirectoryIfParentExists } from "./deploy-plugins.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
@@ -23,9 +23,13 @@ describe("build-plugins multi-ADE generator", () => {
 
     const shared = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/shared/manifest.json"), "utf8"));
 
-    // Antigravity
+    // Antigravity (thin companion: hosted chat + hooks + scout-listener; core `scout` MCP handles local tools)
     const agyMcp = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/antigravity/mcp_config.json"), "utf8"));
-    expect(agyMcp.mcpServers["scout-local"].env.OPENSCOUT_MCP_PROFILE).toBe(shared.profiles.ui);
+    expect(agyMcp.mcpServers["scout-local"]).toBeUndefined();
+    expect(agyMcp.mcpServers["scout-chat-hosted"].url).toBe(shared.hostedChatUrl);
+    const agyRules = readFileSync(join(REPO_ROOT, "plugins/antigravity/rules/AGENTS.md"), "utf8");
+    expect(agyRules).toContain("core **`scout`** MCP");
+    expect(agyRules).not.toContain("scout-local");
 
     // Claude Code
     const claudePlugin = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/claude-code/.claude-plugin/plugin.json"), "utf8"));
@@ -83,11 +87,18 @@ describe("build-plugins multi-ADE generator", () => {
     expect(hermesYaml).toContain(`OPENSCOUT_MCP_PROFILE: "${shared.profiles.cli}"`);
     expect(existsSync(join(REPO_ROOT, "plugins/hermes/skills/scout-listener/SKILL.md"))).toBe(true);
 
-    // Every target bundles the full canonical Scout skill suite
+    // Antigravity stays thin (Antigravity-only companion skills; core skills come from core `scout`)
+    const agySkillIds = ANTIGRAVITY_PLUGIN_SKILLS.map((skill) => skill.id);
+    expect(agySkillIds).toEqual(["scout-listener"]);
+    expect(existsSync(join(REPO_ROOT, "plugins/antigravity/skills/scout-listener/SKILL.md"))).toBe(true);
+    for (const retired of ["scout", "scout-computer", "scout-skills", "board"]) {
+      expect(existsSync(join(REPO_ROOT, "plugins/antigravity/skills", retired))).toBe(false);
+    }
+
+    // Other targets bundle the full canonical Scout skill suite
     const expectedSkills = BUNDLED_PLUGIN_SKILLS.map((skill) => skill.id);
     expect(expectedSkills).toEqual(["scout", "scout-computer", "scout-skills", "scout-listener", "board"]);
     const targetSkillRoots = [
-      join(REPO_ROOT, "plugins/antigravity/skills"),
       join(REPO_ROOT, "plugins/claude-code/skills"),
       join(REPO_ROOT, "plugins/claude-desktop/skills"),
       join(REPO_ROOT, "plugins/t3-code/skills"),
@@ -113,8 +124,9 @@ describe("build-plugins multi-ADE generator", () => {
     const fakeBin = join(fakeHome, "scout-bin");
     writeFileSync(fakeBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
 
-    // Seed existing host dirs for Antigravity, T3 Code, OpenCode, and Hermes
-    mkdirSync(join(fakeHome, ".gemini", "config"), { recursive: true });
+    // Seed existing host dirs (including stale duplicate skill dir under scout-antigravity to verify cleanup)
+    mkdirSync(join(fakeHome, ".gemini", "config", "plugins", "scout-antigravity", "skills", "scout-computer"), { recursive: true });
+    writeFileSync(join(fakeHome, ".gemini", "config", "plugins", "scout-antigravity", "skills", "scout-computer", "SKILL.md"), "# stale\n", "utf8");
     mkdirSync(join(fakeHome, ".t3", "userdata"), { recursive: true });
     writeFileSync(
       join(fakeHome, ".t3", "userdata", "settings.json"),
@@ -142,8 +154,9 @@ describe("build-plugins multi-ADE generator", () => {
 
       expect(actions.every((a) => a.status === "installed")).toBe(true);
       expect(existsSync(join(fakeHome, ".gemini", "config", "plugins", "scout-antigravity", "plugin.json"))).toBe(true);
+      expect(existsSync(join(fakeHome, ".gemini", "config", "plugins", "scout-antigravity", "skills", "scout-listener", "SKILL.md"))).toBe(true);
+      expect(existsSync(join(fakeHome, ".gemini", "config", "plugins", "scout-antigravity", "skills", "scout-computer"))).toBe(false);
       for (const skillId of ["scout", "scout-computer", "scout-skills", "scout-listener"]) {
-        expect(existsSync(join(fakeHome, ".gemini", "config", "plugins", "scout-antigravity", "skills", skillId, "SKILL.md"))).toBe(true);
         expect(existsSync(join(fakeHome, ".t3", "skills", skillId, "SKILL.md"))).toBe(true);
         expect(existsSync(join(fakeHome, ".config", "opencode", "skills", skillId, "SKILL.md"))).toBe(true);
         expect(existsSync(join(fakeHome, ".hermes", "skills", skillId, "SKILL.md"))).toBe(true);
