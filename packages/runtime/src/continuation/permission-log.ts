@@ -33,6 +33,7 @@ import {
   normalizeAutoApplyDelayMs,
   resolveContinuationGrant,
   rolledContinuationAuditFiles,
+  type ContinuationAuditClassifier,
   type ContinuationAuditEntry,
   type ContinuationPolicyFile,
 } from "./grants.js";
@@ -76,6 +77,10 @@ export type PermissionRecordRow = {
   held?: boolean;
   /** True when this auto-approval was the first time this shape was allowed in the project. */
   firstSeen?: boolean;
+  /** Compact telemetry when a BYOK decision classifier evaluated this call. */
+  classifier?: ContinuationAuditClassifier;
+  /** Short non-secret code when the classifier was enabled and fell back (e.g. `http_402`, `timeout`, `cooldown`). */
+  classifierFallback?: string;
   /** The rule as the page shows it: `allow Bash(rm -rf ./dist:*) (overrides default deny Bash(rm -rf:*))`. */
   label: string;
   risk: string;
@@ -185,6 +190,8 @@ export function permissionRecordRow(entry: ContinuationAuditEntry): PermissionRe
     ...(entry.signalSource ? { signalSource: entry.signalSource } : {}),
     ...(entry.held ? { held: true } : {}),
     ...(entry.firstSeen ? { firstSeen: true } : {}),
+    ...(entry.classifier ? { classifier: entry.classifier } : {}),
+    ...(entry.classifierFallback ? { classifierFallback: entry.classifierFallback } : {}),
     label: ruleLabel(entry.list ?? (decision === "answered" ? "operator" : "mode"), entry.rule ?? (decision === "answered" ? "operator" : "mode:auto"), entry.overrides),
     risk: entry.risk,
     reason: redactSecrets(entry.reason),

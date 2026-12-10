@@ -4021,7 +4021,7 @@ const nativePermissions = new NativePermissionRequests({
     // Already-approved shapes with known deterministic risk skip classifier & delay.
     if (!firstSeen && verdict.risk !== "unknown") return { mode: "allow_now" };
     if (useClassifier) {
-      const classified = await permissionClassifier.classify({
+      const outcome = await permissionClassifier.classifyDetailed({
         harness: ask.harness,
         toolName: ask.toolName,
         command: command ?? null,
@@ -4031,20 +4031,25 @@ const nativePermissions = new NativePermissionRequests({
         firstSeen,
         ...(verdict.rule ? { rule: verdict.rule } : {}),
       });
-      if (classified) {
+      if (outcome.classification) {
+        const classified = outcome.classification;
         if (classified.bucket === "routine") return { mode: "allow_now", classifier: classified };
         if (classified.bucket === "hold") return { mode: "hold", classifier: classified };
         return { mode: "delay", delayMs: delayMs || DEFAULT_AUTO_APPLY_DELAY_MS, classifier: classified };
       }
+      if (delayMs > 0) return { mode: "delay", delayMs, ...(outcome.fallback ? { classifierFallback: outcome.fallback } : {}) };
+      return { mode: "allow_now", ...(outcome.fallback ? { classifierFallback: outcome.fallback } : {}) };
     }
     return delayMs > 0 ? { mode: "delay", delayMs } : { mode: "allow_now" };
   },
-  onSupervisorDecision: (ask, verdict) => {
+  onSupervisorDecision: (ask, verdict, telemetry) => {
     // Audited only when Scout actually returns an immediate allow or deny to the hook
     // (never when a continue verdict is deferred during flap-breaker cooldown).
     auditSupervisorAnswer({
       backend: `native:${ask.harness}`, outcome: verdict.act === "deny" ? "denied" : "sent", sessionId: ask.sessionId, projectRoot: ask.cwd,
       tool: ask.toolName, command: describeNativeToolInput(ask.toolInput), verdict, agentId: `native:${ask.harness}:${ask.sessionId}`,
+      ...(telemetry?.classifier ? { classifier: telemetry.classifier } : {}),
+      ...(telemetry?.classifierFallback ? { classifierFallback: telemetry.classifierFallback } : {}),
     });
   },
   // Structured Claude PermissionRequest hooks own Scout-launched Claude sessions too
@@ -4121,8 +4126,27 @@ function emitMobileSignal(payload: {
 }
 
 /** One audit line per decision on a permission record: asked, answered, approved, denied or closed. */
+function compactAuditClassifier(raw: unknown): { provider: string; model: string; bucket: "routine" | "reviewable" | "hold"; confidence: number; latencyMs: number } | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const c = raw as Record<string, unknown>;
+  const bucket = c.bucket ?? c.verdict;
+  if (typeof c.provider !== "string" || typeof c.model !== "string"
+    || (bucket !== "routine" && bucket !== "reviewable" && bucket !== "hold")
+    || typeof c.confidence !== "number" || typeof c.latencyMs !== "number") {
+    return undefined;
+  }
+  return {
+    provider: c.provider,
+    model: c.model,
+    bucket,
+    confidence: c.confidence,
+    latencyMs: c.latencyMs,
+  };
+}
+
 function auditPermissionDecision(entry: PermissionDecisionLog): void {
-  const request = entry.record.metadata?.permissionRequest as { sessionId?: string; projectRoot?: string; decisions?: string[]; decisionLabels?: Record<string, string>; native?: { harness?: string; tool?: string; display?: unknown } } | undefined;
+  const request = entry.record.metadata?.permissionRequest as { sessionId?: string; projectRoot?: string; decisions?: string[]; decisionLabels?: Record<string, string>; native?: { harness?: string; tool?: string; display?: unknown }; classifier?: unknown } | undefined;
+  const classifierAudit = compactAuditClassifier(request?.classifier);
   const kept = entry.record.metadata?.permissionVerdict as Partial<Record<"rule" | "list" | "ruleScope" | "overrides" | "risk" | "grant" | "reason" | "signal" | "signalLine" | "signalSource" | "held", string>> | undefined;
   const verdict = entry.verdict;
   const native = request?.native;
@@ -4150,6 +4174,7 @@ function auditPermissionDecision(entry: PermissionDecisionLog): void {
     ...((verdict?.ruleScope ?? kept?.ruleScope) ? { ruleScope: verdict?.ruleScope ?? kept?.ruleScope } : {}),
     ...(entry.decision === "answered" ? {} : auditOverrides(verdict?.overrides ?? kept?.overrides?.split(", "))),
     ...auditSignal(verdict ?? kept),
+    ...(classifierAudit ? { classifier: classifierAudit } : {}),
     ...auditAgent(entry.record.askedById ?? entry.record.createdById),
     level: verdict?.level ?? "ask", grant: verdict?.grant ?? kept?.grant ?? "default",
     command: command ? command.slice(0, 500) : null, risk: verdict?.risk ?? kept?.risk ?? "unknown",
@@ -4214,7 +4239,10 @@ function auditSupervisorAnswer(input: {
   command: string | null;
   verdict: PermissionSupervisorVerdict;
   agentId?: string;
+  classifier?: unknown;
+  classifierFallback?: string;
 }): void {
+  const classifierAudit = compactAuditClassifier(input.classifier);
   const observed = input.outcome === "sent" && input.verdict.act === "continue"
     ? firstSeenPermissions.observeAutoAllow({
       projectRoot: input.projectRoot,
@@ -4234,6 +4262,8 @@ function auditSupervisorAnswer(input: {
     ...auditOverrides(input.verdict.overrides),
     ...auditSignal(input.verdict),
     ...(observed?.firstSeen ? { firstSeen: true } : {}),
+    ...(classifierAudit ? { classifier: classifierAudit } : {}),
+    ...(input.classifierFallback ? { classifierFallback: input.classifierFallback } : {}),
     ...auditAgent(input.agentId),
     level: input.verdict.level ?? "ask", grant: input.verdict.grant,
     command: input.command ? input.command.slice(0, 500) : null, risk: input.verdict.risk,
