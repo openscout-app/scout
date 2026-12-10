@@ -133,7 +133,7 @@ Preferred shape:
 
 ```bash
 scout ask --project /path/to/repo --harness claude \
-  "Please implement docs/eng/sco-068-unified-native-settings.md. Use that spec as the source of truth. Report changed files, checks run, and blockers."
+  "Please implement docs/specs/roll-calls.md. Use that spec as the source of truth. Report changed files, checks run, and blockers."
 ```
 
 Use repo-relative paths when the target is in the same checkout. Use absolute

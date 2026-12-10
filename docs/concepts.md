@@ -383,7 +383,7 @@ open.
 
 "ACP" collides in current usage. The one Scout implements is the **Agent Client
 Protocol**, the JSON-RPC client protocol used by coding-agent hosts: Scout has a
-client adapter (`packages/agent-sessions/src/adapters/acp.ts`) that initializes,
+client adapter (`packages/agent-sessions/src/adapters/acp/adapter.ts`) that initializes,
 creates and loads sessions, sends prompts, receives `session/update`, and
 handles permission and controlled file-access hooks. That makes Scout an ACP
 client adapter, not an ACP agent server. The other ACP — BeeAI's **Agent

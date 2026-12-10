@@ -112,7 +112,7 @@ network authority.
 - Push without force.
 - Ask the owner to rebase first. Reconcile an owner branch yourself only with an
   explicit receipt authorizing it.
-- Re-read `docs/releases.md` and `docs/eng/releasing.md` at S90.
+- Re-read `docs/releases.md` at S90.
 - Use `npm run ship -- <version>` for a release dry run. Execute only the
   repository's canonical command with an unambiguous version/channel/signing
   decision and required credentials.

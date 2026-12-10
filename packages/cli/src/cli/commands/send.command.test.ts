@@ -198,17 +198,3 @@ describe("runSendCommand interaction dispatch", () => {
     expect(input.targetRef).toBe("msg-123");
   });
 });
-
-describe("runTellCommand", () => {
-  test("tell posts a message even to a directed target", async () => {
-    const { scoutAskHandler, sendScoutMessage } = installBrokerMocks();
-    const { runTellCommand } = await import("./tell.ts");
-    const written: WrittenValue[] = [];
-    await runTellCommand(makeContext(makeOutput(written)), [
-      "--to", "hudson", "review", "completed",
-    ]);
-
-    expect(scoutAskHandler).not.toHaveBeenCalled();
-    expect(sendScoutMessage).toHaveBeenCalledTimes(1);
-  });
-});

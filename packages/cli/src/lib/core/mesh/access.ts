@@ -63,7 +63,7 @@ export function diagnosePostQuantumRefusal(text: string): ScoutMeshFix | null {
   if (/peer_not_post_quantum: .* has not published a post-quantum key/.test(text)) {
     return {
       cause: "it runs a post-quantum Scout but has not published its post-quantum key yet",
-      next: "scout restart",
+      next: "scout app restart",
       fixOn: "that machine",
     };
   }

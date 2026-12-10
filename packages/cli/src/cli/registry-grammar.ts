@@ -205,7 +205,7 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
   "up": node("--effort= --harness= --model= --name= --permission-profile= --provider= --reasoning-effort="),
   "down": node("--all"),
   "ps": node("--context-root="),
-  "restart": node("--context-root="),
+  "restart": node("--context-root= --dry-run"),
   "desktop": node("--apps-only --now --timeout=", { "install": node("-f --candidate= --check --dmg= --force --no-restart --tag= --version=", { "desktop": node(), "legacy": node() }), "update": node("--check --force --no-restart --tag= --version=", { "desktop": node(), "legacy": node() }), "status": node(), "stop": node(), "down": node(), "quit": node(), "start": node(), "up": node(), "restart": node() }),
   "menu": node("", { "launch": node(), "open": node(), "start": node(), "restart": node(), "quit": node(), "stop": node(), "status": node(), "build": node(), "dmg": node() }),
   "install": node("-f --all --candidate= --check --dmg= --force --no-restart --tag= --version=", { "desktop": node(), "legacy": node() }),

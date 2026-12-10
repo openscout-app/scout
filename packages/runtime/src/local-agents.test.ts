@@ -643,7 +643,8 @@ describe("local agent prompts", () => {
     expect(prompt).toContain("Projects root: /Users/guest/dev");
     expect(prompt).toContain(`${scoutCli} inbox --as shaper --latest 20 --json`);
     expect(prompt).toContain(`${scoutCli} channel <name> --latest 20 --json`);
-    expect(prompt).toContain(`${scoutCli} send --to <agent> --as shaper "your message"`);
+    expect(prompt).toContain(`${scoutCli} ask --fyi --to <agent> --as shaper "your message"`);
+    expect(prompt).not.toMatch(/ send --/);
     expect(prompt).toContain(`${scoutCli} ask --to <agent> --as shaper "your request"`);
     expect(prompt).toContain("prefer `scout search` over grepping");
     expect(prompt).toContain(`${scoutCli} search status`);
@@ -788,7 +789,8 @@ describe("local agent prompts", () => {
     expect(prompt).toContain("Use the Scout CLI for broker reads and writes");
     expect(prompt).toContain("bun relay inbox --as shaper --latest 20 --json");
     expect(prompt).toContain("bun relay channel <name> --latest 20 --json");
-    expect(prompt).toContain('bun relay send --to <agent> --as shaper "your message"');
+    expect(prompt).toContain('bun relay ask --fyi --to <agent> --as shaper "your message"');
+    expect(prompt).not.toMatch(/ send --/);
     expect(prompt).toContain('bun relay ask --to <agent> --as shaper "your request"');
     expect(prompt).toContain("Do not curl broker HTTP endpoints to read messages");
     expect(prompt).toContain("Default Scout loop: resolve identity, resolve one target, choose DM vs explicit channel, keep follow-up in that same venue");

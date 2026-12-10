@@ -2051,10 +2051,33 @@ export class SQLiteControlPlaneStore {
     try {
       this.persistEventsBatch(nextBatch);
     } catch (error) {
+      if (!isTransientSqliteBusyError(error)) {
+        this.persistEventsOneByOne(nextBatch);
+        return;
+      }
       // Preserve FIFO order when another writer temporarily owns SQLite. New
       // arrivals belong after this failed batch, never ahead of or instead of it.
       this.pendingEvents = [...nextBatch, ...this.pendingEvents];
       throw error;
+    }
+  }
+
+  /** The batch failed for a reason other than a busy lock. Write its events one
+   * at a time, so that one event that can never be written is dropped and logged
+   * instead of staying at the head of the queue and failing every later flush. */
+  private persistEventsOneByOne(batch: ControlEvent[]): void {
+    for (let index = 0; index < batch.length; index += 1) {
+      const event = batch[index]!;
+      try {
+        this.persistEventsBatch([event]);
+      } catch (error) {
+        if (isTransientSqliteBusyError(error)) {
+          this.pendingEvents = [...batch.slice(index), ...this.pendingEvents];
+          throw error;
+        }
+        const reason = error instanceof Error ? error.message : String(error);
+        console.error(`[openscout] dropped control event ${event.id} (${event.kind}); it cannot be written: ${reason}`);
+      }
     }
   }
 

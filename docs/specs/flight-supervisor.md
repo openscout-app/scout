@@ -289,7 +289,7 @@ restart keeps its flight.
   for `failed`.
 - `idle` and `stalled` show on running flights as a quiet label with the time
   since the last evidence.
-- Roll calls (`packages/web/shared/roll-call.ts`) count a job whose flight is
+- Roll calls ([roll-calls.md](roll-calls.md)) count a job whose flight is
   `dead` as `unfinished`, separately from `done` and `stopped`. A roll call
   with an unfinished job is not complete.
 - The failed-runs actions (`FAILED_RUN_ACTIONS`) gain matching actions for

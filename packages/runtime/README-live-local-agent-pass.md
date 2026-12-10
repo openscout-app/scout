@@ -89,8 +89,7 @@ Pi-Scout extension by default so the Pi runtime has Scout coordination tools;
 pass `--no-pi-scout` when you need a plain Pi/MiniMax session.
 
 For a worker on another mesh-connected machine, use the broker-managed
-`pi_rpc` path instead of pairing. See
-[`docs/remote-minimax-byok.md`](../../docs/remote-minimax-byok.md). That path
+`pi_rpc` path instead of pairing. That path
 keeps SSH limited to one-time bootstrap, stores the BYOK credential in the
 remote worker's OS credential store or an existing edge-authenticated provider,
 and routes normal work and durable history through Scout.
