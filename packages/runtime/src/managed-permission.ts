@@ -19,7 +19,12 @@ export type ManagedPermissionPrompt = {
 };
 const context = new AsyncLocalStorage<InvocationRequest>();
 let handler: ((invocation: InvocationRequest, prompt: ManagedPermissionPrompt) => Promise<void>) | undefined;
+let nativeWaitChecker: ((sessionId: string) => boolean) | undefined;
 export function configureManagedPermissionHandler(value: typeof handler): void { handler = value; }
+export function configureNativePermissionWaitChecker(value: typeof nativeWaitChecker): void { nativeWaitChecker = value; }
+export function isNativePermissionPendingForSession(sessionId: string | null | undefined): boolean {
+  return Boolean(sessionId && nativeWaitChecker?.(sessionId));
+}
 export function withManagedPermissionContext<T>(invocation: InvocationRequest, run: () => T): T {
   return context.run(invocation, run);
 }

@@ -51,6 +51,7 @@ const POST_PROMPT_ACTIVITY = /(?:^|\n)\s*(?:⏺|●)\s+(?:Bash|Edit|Glob|Grep|Re
 const READY_COMPOSER = /^\s*(?:[❯›]\s*|[│┃]\s*[>❯]\s*)/mu;
 const OPTION_LINE = /^\s*(❯|›)?\s*(\d+)\.\s+(\S.*)$/u;
 const COMMAND_HEADER = /^\s*(Bash command|Edit file|Write file)\s*$/i;
+const COMMAND_FENCE_RULE = /^[╌─━-]{10,}$/u;
 const MAX_COMMAND_CHARS = 500;
 
 export function stripTerminalControls(value: string): string {
@@ -82,10 +83,11 @@ export function parseContinuationDialog(paneBody: string): ContinuationDialog {
     (line, index) => (footerIndex < 0 || index < footerIndex) && PROCEED.test(line),
   );
   if (proceedIndex < 0) {
-    if (PLAN_PROMPT.test(paneBody)) {
+    const planIndex = findLastIndex(lines, (line) => PLAN_PROMPT.test(line));
+    if (planIndex >= 0) {
       return {
         kind: "plan",
-        live: !staleAfter(lines, lastContent, lastContent),
+        live: !staleAfter(lines, planIndex, lastContent),
         title: "Plan approval",
         command: null,
         action: null,
@@ -222,6 +224,27 @@ function commandNear(
       .filter(Boolean)
       .filter((line) => !/^\/permissions\b/i.test(line));
     if (block.length > 0) {
+      // Claude Code v2.1.341+ frames Bash commands inside dashed rules (`╌╌╌╌`)
+      // with an optional short description above the top fence and nothing after
+      // the closing fence. Restrict to `bash` only so an Edit/Write file preview
+      // fence never discards the file path above it.
+      if (action === "bash") {
+        const fenceIndexes: number[] = [];
+        for (let idx = 0; idx < block.length; idx++) {
+          if (COMMAND_FENCE_RULE.test(block[idx]!)) fenceIndexes.push(idx);
+        }
+        if (fenceIndexes.length === 2 && fenceIndexes[1] === block.length - 1) {
+          const inner = block.slice(fenceIndexes[0]! + 1, fenceIndexes[1]!);
+          if (inner.length > 0) {
+            const full = inner.join("\n");
+            return {
+              command: clamp(full, MAX_COMMAND_CHARS),
+              action,
+              commandExact: inner.length === 1 && full.length <= MAX_COMMAND_CHARS,
+            };
+          }
+        }
+      }
       const full = block.join("\n");
       return {
         command: clamp(full, MAX_COMMAND_CHARS),

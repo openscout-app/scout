@@ -8,15 +8,18 @@ import { hasExplicitCompletion } from "@openscout/protocol";
 import { turnCredentialForInvocation } from "./turn-credentials.js";
 import { isExternalSessionEndpoint } from "./external-session-transport.js";
 import { isA2AHttpEndpoint } from "./a2a-http-endpoint.js";
-import { hasManagedPermissionContext, type ManagedPermissionPrompt } from "./managed-permission.js";
-import { parseTmuxPermission, tmuxPermissionPrompt, waitForTmuxPermission } from "./tmux-permission.js";
+import { hasManagedPermissionContext, isNativePermissionPendingForSession, type ManagedPermissionPrompt } from "./managed-permission.js";
+import { hasUnboundedTmuxPermissionDialog, parseTmuxPermission, tmuxPermissionPrompt, waitForTmuxPermission } from "./tmux-permission.js";
+import { claudePermissionFloor, type ContinuationLevel } from "./continuation/policy.js";
+import { loadContinuationPolicy, resolveContinuationGrant, type ContinuationPolicyFile } from "./continuation/grants.js";
+import { parsePermissionRule } from "./continuation/rules.js";
 import { SUPPORTED_LOCAL_AGENT_HARNESSES } from "./local-agent-harnesses.js";
 import { claudeCredentialShellDirectives } from "@openscout/agent-sessions/claude-credential";
 import { boundedLogPipeCommand } from "@openscout/agent-sessions/local/bounded-log";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { projectNameForRoot } from "./project-name.js";
 import { fileURLToPath } from "node:url";
 
@@ -1196,10 +1199,125 @@ function normalizeLocalAgentLaunchArgs(value: unknown): string[] {
     : [];
 }
 
+/**
+ * Exact Bash allow rules for Scout's own CLI invocation so the command Scout
+ * puts into an agent's system prompt never triggers a self-inflicted harness
+ * permission prompt. Never widens to `Bash(bun:*)`.
+ */
+export function scoutCliAllowedToolRules(entry = resolveLocalAgentBunScoutEntry()): string[] {
+  const rules = ["Bash(scout:*)"];
+  const trimmed = entry.trim();
+  if (trimmed) {
+    rules.push(`Bash(bun ${trimmed}:*)`);
+    const quoted = JSON.stringify(trimmed);
+    if (quoted !== trimmed) rules.push(`Bash(bun ${quoted}:*)`);
+  }
+  return rules;
+}
+
 export const DEFAULT_CLAUDE_SCOUT_ALLOWED_TOOLS = [
   ...SCOUT_MCP_LOCAL_DEFAULT_TOOLS.map(name => `mcp__scout__${name}` as const),
-  "Bash(scout:*)",
+  ...scoutCliAllowedToolRules(),
 ] as const;
+
+function hasClaudePermissionModeArg(launchArgs: string[]): boolean {
+  return launchArgs.some((arg) =>
+    arg === "--permission-mode"
+    || arg.startsWith("--permission-mode=")
+    || arg === "--dangerously-skip-permissions"
+  );
+}
+
+function hasStricterOperatorRulesForFloor(
+  policy: ContinuationPolicyFile,
+  grantSource: string,
+  floor: "acceptEdits" | "auto",
+): boolean {
+  const projectGrant = grantSource.startsWith("project:")
+    ? policy.grants.find((entry) => entry.scope === "project" && `project:${entry.path}` === grantSource)
+    : undefined;
+  const rules = [
+    ...(policy.permissions?.deny ?? []),
+    ...(policy.permissions?.ask ?? []),
+    ...(projectGrant?.scope === "project" ? projectGrant.permissions?.deny ?? [] : []),
+    ...(projectGrant?.scope === "project" ? projectGrant.permissions?.ask ?? [] : []),
+  ];
+  if (rules.length === 0) return false;
+  if (floor === "auto") return true;
+  // `acceptEdits` skips Claude's PermissionRequest hook for Edit, Write, and
+  // filesystem Bash commands (mv, cp, mkdir, rm, ...): never enable it when
+  // explicit operator deny/ask rules govern Edit, Write, or Bash.
+  return rules.some((raw) => {
+    const parsed = parsePermissionRule(raw);
+    return parsed?.tool === "Edit" || parsed?.tool === "Write" || parsed?.tool === "Bash";
+  });
+}
+
+function continuationLevelRank(level: ContinuationLevel): number {
+  if (level === "silent") return 3;
+  if (level === "unattended") return 2;
+  if (level === "workspace") return 1;
+  return 0;
+}
+
+function hasStricterChildGrantForFloor(
+  policy: ContinuationPolicyFile,
+  projectPath: string,
+  grantLevel: ContinuationLevel,
+  floor: "acceptEdits" | "auto",
+): boolean {
+  const root = resolve(projectPath);
+  const parentRank = continuationLevelRank(grantLevel);
+  for (const entry of policy.grants) {
+    if (entry.scope !== "project") continue;
+    const childPath = resolve(entry.path);
+    const rel = relative(root, childPath);
+    if (!rel || rel === "." || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) continue;
+    if (continuationLevelRank(entry.level) < parentRank) return true;
+    const childRules = [
+      ...(entry.permissions?.deny ?? []),
+      ...(entry.permissions?.ask ?? []),
+    ];
+    if (childRules.length === 0) continue;
+    if (floor === "auto") return true;
+    if (childRules.some((raw) => {
+      const parsed = parsePermissionRule(raw);
+      return parsed?.tool === "Edit" || parsed?.tool === "Write" || parsed?.tool === "Bash";
+    })) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Compiles an explicit project continuation grant into Claude Code's native
+ * `--permission-mode` floor so routine in-workspace edits never stop at the TUI.
+ * Never overrides an explicit caller flag, never bypasses explicit operator
+ * deny/ask rules or stricter child project grants, and never auto-enables `bypassPermissions`.
+ */
+export function claudePermissionModeArgsForProject(
+  projectPath: string,
+  launchArgs: readonly string[],
+  policy: ContinuationPolicyFile = loadContinuationPolicy(),
+): string[] {
+  if (!projectPath.trim() || hasClaudePermissionModeArg([...launchArgs])) return [];
+  const grant = resolveContinuationGrant(policy, {
+    herdrSession: "",
+    paneId: "",
+    cwd: projectPath,
+    foregroundCwd: projectPath,
+  });
+  const floor = claudePermissionFloor(grant.level);
+  if (
+    (floor === "acceptEdits" || floor === "auto")
+    && !hasStricterOperatorRulesForFloor(policy, grant.source, floor)
+    && !hasStricterChildGrantForFloor(policy, projectPath, grant.level, floor)
+  ) {
+    return ["--permission-mode", floor];
+  }
+  return [];
+}
 
 function hasClaudeAllowedToolsArg(launchArgs: string[]): boolean {
   return launchArgs.some((arg) =>
@@ -4013,6 +4131,7 @@ export interface TmuxPromptDispatchResult {
  * to have been submitted (composer cleared).
  */
 export interface TmuxDispatchStrategy {
+  harness?: AgentHarness;
   pre?: string[];
   submit: string[];
   verify: (paneTail: string) => boolean;
@@ -4025,13 +4144,35 @@ export function buildTmuxDispatchStrategy(harness: AgentHarness, prompt: string)
     !tmuxPaneTailContainsPromptFragment(paneTail, prompt);
 
   if (harness === "pi" || harness === "grok" || harness === "antigravity") {
-    return { submit: ["Enter"], verify: promptAbsentFromTail };
+    return { harness, submit: ["Enter"], verify: promptAbsentFromTail };
   }
   // Claude (and any future TUI harness without an explicit override). C-[ was
   // historically prepended to "leave insert mode", but newer Claude Code builds
   // bind Escape to composer state actions (close suggestion, cancel pending tool)
   // and can silently swallow the Enter that follows.
-  return { submit: ["Enter"], verify: tmuxPaneTailShowsClaudePromptAccepted };
+  return { harness, submit: ["Enter"], verify: tmuxPaneTailShowsClaudePromptAccepted };
+}
+
+/**
+ * Pure decision helper for tmux prompt dispatch: decides whether the captured
+ * pane is safe to send keys to, unverified (null or whitespace-only), a
+ * tmux-owned trust/Antigravity prompt, or a live tool permission dialog that
+ * must block submission and retry Enter.
+ */
+export function classifyTmuxDispatchGuard(
+  tail: string | null,
+  harness?: AgentHarness,
+): "clear" | "unverified" | "handle_tmux" | "block_dialog" {
+  if (tail === null || !tail.trim()) return "unverified";
+  const parsed = parseTmuxPermission(tail);
+  if (parsed) {
+    if (harness === "antigravity" || /Yes,\s*I\s*trust\s*this\s*folder/i.test(parsed.text)) {
+      return "handle_tmux";
+    }
+    return "block_dialog";
+  }
+  if (hasUnboundedTmuxPermissionDialog(tail)) return "block_dialog";
+  return "clear";
 }
 
 export async function sendTmuxPrompt(
@@ -4044,13 +4185,57 @@ export async function sendTmuxPrompt(
   // responder, which addresses panes on the broker's default socket.
   const run = (args: string[], options: Parameters<typeof execSystemFile>[2]) =>
     execSystemFile("tmux", socketPath ? ["-S", socketPath, ...args] : args, options);
-  if (!socketPath && hasManagedPermissionContext()) {
-    const before = await captureTmuxPaneTail(sessionName, 80);
-    if (parseTmuxPermission(before)) {
-      const cwd = (await run(["display-message", "-p", "-t", sessionName, "#{pane_current_path}"], { timeoutMs: 2_000 })).stdout.trim();
-      await handleManagedTmuxPermission(sessionName, cwd, before);
+  const livePermissionDialogError = (): DeliveryBlockedError => new DeliveryBlockedError({
+    stage: "in_place_hold_expired",
+    summary: "waiting on an open tool permission dialog.",
+    message: `Scout did not send keys to ${sessionName} while a tool permission dialog is open; answer the pending approval first.`,
+  });
+  const unverifiedPaneError = (): DeliveryBlockedError => new DeliveryBlockedError({
+    stage: "in_place_unverified",
+    summary: "could not inspect the pane before sending keys.",
+    message: `Scout could not read a non-empty frame from ${sessionName} before sending keys and refused to send Enter blindly.`,
+  });
+  const captureDialogTail = async (): Promise<string | null> => {
+    const first = await captureTmuxPane(sessionName, {
+      start: "-80",
+      end: "-",
+      joinWrapped: false,
+      maxAgeMs: 0,
+      socketPath,
+    });
+    if (first !== null && first.trim()) return first;
+    await tmuxDispatchSleep(100);
+    const second = await captureTmuxPane(sessionName, {
+      start: "-80",
+      end: "-",
+      joinWrapped: false,
+      maxAgeMs: 0,
+      socketPath,
+    });
+    return second !== null && second.trim() ? second : null;
+  };
+  const guardLivePermissionDialog = async (): Promise<boolean> => {
+    let tail = await captureDialogTail();
+    let verdict = classifyTmuxDispatchGuard(tail, strategy?.harness);
+    if (verdict === "unverified") throw unverifiedPaneError();
+    if (verdict === "block_dialog") {
+      // Wait one frame in case the dialog was mid-render or just cleared.
+      await tmuxDispatchSleep(100);
+      tail = await captureDialogTail();
+      verdict = classifyTmuxDispatchGuard(tail, strategy?.harness);
+      if (verdict === "unverified") throw unverifiedPaneError();
+      if (verdict === "block_dialog") throw livePermissionDialogError();
     }
-  }
+    if (verdict === "handle_tmux") {
+      if (!socketPath && hasManagedPermissionContext() && tail) {
+        const cwd = (await run(["display-message", "-p", "-t", sessionName, "#{pane_current_path}"], { timeoutMs: 2_000 })).stdout.trim();
+        return Boolean(await handleManagedTmuxPermission(sessionName, cwd, tail));
+      }
+      throw livePermissionDialogError();
+    }
+    return false;
+  };
+  await guardLivePermissionDialog();
   const effectiveStrategy = strategy ?? buildTmuxDispatchStrategy("claude", prompt);
   const bufferName = `openscout-prompt-${randomUUID()}`;
   let bufferOwned = true;
@@ -4071,6 +4256,9 @@ export async function sendTmuxPrompt(
     // Let the target PTY drain the bracketed paste before the submit chord lands —
     // without this gap, the submit keys can race the paste tail and get swallowed.
     await tmuxDispatchSleep(TMUX_PASTE_DRAIN_MS);
+    // Re-check immediately before sending submit keys so a dialog that opened
+    // during paste/drain can never receive an accidental Enter.
+    await guardLivePermissionDialog();
     await run(["send-keys", "-t", sessionName, ...effectiveStrategy.submit], { timeoutMs: 2_000 });
 
     // Sample twice: a fast probe at ~250ms catches the common-case clear; a
@@ -4080,6 +4268,12 @@ export async function sendTmuxPrompt(
       return { submitted: true, retries: 0 };
     }
     if (await dispatchVerifiedAfter(sessionName, effectiveStrategy, TMUX_VERIFY_SECOND_SAMPLE_MS, socketPath)) {
+      return { submitted: true, retries: 0 };
+    }
+
+    // Never send a blind retry Enter into a live permission dialog — doing so
+    // could accept the highlighted option without an operator decision.
+    if (await guardLivePermissionDialog()) {
       return { submitted: true, retries: 0 };
     }
 
@@ -4144,7 +4338,11 @@ async function dispatchVerifiedAfter(
   }
   if (!socketPath && hasManagedPermissionContext()) {
     const fullTail = await captureTmuxPaneTail(sessionName, 80);
-    if (parseTmuxPermission(fullTail)) {
+    const parsed = parseTmuxPermission(fullTail);
+    const allowTmuxResponder = Boolean(
+      parsed && (strategy.harness === "antigravity" || /Yes,\s*I\s*trust\s*this\s*folder/i.test(parsed.text)),
+    );
+    if (allowTmuxResponder) {
       const cwd = (await execSystemFile("tmux", ["display-message", "-p", "-t", sessionName, "#{pane_current_path}"], { timeoutMs: 2_000 })).stdout.trim();
       if (await handleManagedTmuxPermission(sessionName, cwd, fullTail)) return true;
     }
@@ -4726,6 +4924,7 @@ function buildLocalAgentLaunchCommand(
     harness === "claude"
       ? [
         ...normalizeClaudeRuntimeLaunchArgs(record.launchArgs),
+        ...claudePermissionModeArgsForProject(projectPath, normalizeLocalAgentLaunchArgs(record.launchArgs)),
         ...claudeInstanceScoutMcpArgs(process.env, resolveRuntimeScoutCliInvocation(), normalizeLocalAgentLaunchArgs(record.launchArgs)),
       ]
       : harness === "grok"
@@ -7125,9 +7324,20 @@ export async function invokeLocalAgentEndpoint(
   // A harness spawned for this turn still owes its id. Settle it now, not at
   // turn end: a turn that never completes cleanly (broker restart, stale-flight
   // reconcile) would otherwise leave the endpoint unbound for its whole life.
+  // Note: `endpoint.sessionId` holds the tmux session name for tmux endpoints;
+  // Claude's native hook session id lives in `externalSessionId` / `observedSessionId`.
+  const readObservedClaudeSessionId = (metadata: Record<string, unknown> | undefined): string | null => {
+    for (const key of ["externalSessionId", "observedSessionId", "nativeSessionId"] as const) {
+      const value = metadata?.[key];
+      if (typeof value === "string" && value.trim()) return value.trim();
+    }
+    return null;
+  };
+  let observedClaudeSessionId = readObservedClaudeSessionId(endpoint.metadata);
   if (hooks.onSessionObserved && endpointSessionIdIsUnverified(endpoint)) {
     const early = await observedSessionMetadata(4);
     if (early.metadata) {
+      observedClaudeSessionId = readObservedClaudeSessionId(early.metadata) ?? observedClaudeSessionId;
       await Promise.resolve(hooks.onSessionObserved(early.metadata)).catch(() => undefined);
     }
   }
@@ -7152,10 +7362,29 @@ export async function invokeLocalAgentEndpoint(
         return reply.state === "answered" ? reply.text : null;
       }
       : undefined,
-    // A harness that quit can never reply. Without this the requester timeout
-    // parks the flight as "still working" forever.
-    permissionWait: onlineRecord.transport === "tmux" && (onlineRecord.harness === "claude" || onlineRecord.harness === "antigravity")
-      ? () => handleManagedTmuxPermission(onlineRecord.tmuxSession, onlineRecord.cwd) : undefined,
+    // Single responder per transport:
+    // - Antigravity opt-in tmux keeps its tmux responder (its PreToolUse hook defers).
+    // - Claude tmux uses its structured PermissionRequest hook; pause the flight
+    //   reply deadline read-only while a native approval card is open, sending zero keys.
+    permissionWait: onlineRecord.transport === "tmux" && onlineRecord.harness === "antigravity"
+      ? () => handleManagedTmuxPermission(onlineRecord.tmuxSession, onlineRecord.cwd)
+      : onlineRecord.transport === "tmux" && onlineRecord.harness === "claude"
+        ? async () => {
+          if (!observedClaudeSessionId) {
+            const obs = await observeTmuxClaudeSession({
+              tmuxSession: onlineRecord.tmuxSession,
+              launchName: localAgentLaunchName(agentRuntimeId),
+              cwd: onlineRecord.cwd,
+            }).catch(() => null);
+            if (obs?.sessionId) observedClaudeSessionId = obs.sessionId;
+          }
+          if (!isNativePermissionPendingForSession(observedClaudeSessionId)) return false;
+          while (isNativePermissionPendingForSession(observedClaudeSessionId)) {
+            await sleep(500);
+          }
+          return true;
+        }
+        : undefined,
     exitedError: onlineRecord.transport === "tmux" && onlineRecord.tmuxSession
       ? async () => await isLocalAgentSessionAliveAsync(onlineRecord.tmuxSession)
         ? null

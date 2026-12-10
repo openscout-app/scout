@@ -171,7 +171,7 @@ describe("native session permission requests", () => {
     const h = harness({ leaseMs: 5 });
     const id = await opened(h);
     await new Promise((resolve) => setTimeout(resolve, 30));
-    expect(h.records.get(id)).toMatchObject({ state: "closed", answer: "The session stopped waiting." });
+    expect(h.records.get(id)).toMatchObject({ state: "closed", answer: "Permission hook lease expired before a decision." });
   });
 
   test("a decision the hook never takes is reported unconfirmed, never delivered later", async () => {

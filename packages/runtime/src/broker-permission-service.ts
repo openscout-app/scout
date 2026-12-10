@@ -37,15 +37,44 @@ export class PermissionRequestEndedError extends Error {
   constructor(message: string, readonly sessionOpen: boolean) { super(message); }
 }
 
+/** Raised when a session's permission observer flaps too fast; pauses alerts and auto-approvals. */
+export class PermissionFlapBreakerError extends Error {
+  constructor(readonly sessionId: string, readonly cooldownUntil: number) {
+    super(`Permission observer unstable for ${sessionId}; open the terminal to answer.`);
+  }
+}
+
+export const PERMISSION_FLAP_THRESHOLD = 4;
+export const PERMISSION_FLAP_WINDOW_MS = 15_000;
+export const PERMISSION_FLAP_COOLDOWN_MS = 60_000;
+export const DEFAULT_TRANSIENT_MISSES_BEFORE_CLOSE = 2;
+
 export type PermissionReattachment = { prompt?: ManagedPermissionPrompt; sessionOpen: boolean };
 type PermissionRequest = { sessionId: string; projectRoot: string; version: string; invocationId?: string; nodeId?: string; native?: Record<string, unknown> };
-type Pending = { invocationId: string; prompt: ManagedPermissionPrompt; busy: boolean; done: boolean; adopted?: boolean; error?: Error };
+type Pending = {
+  invocationId: string;
+  prompt: ManagedPermissionPrompt;
+  busy: boolean;
+  done: boolean;
+  adopted?: boolean;
+  error?: Error;
+  settled: Promise<void>;
+  resolveSettled: () => void;
+};
+type SessionFlapState = { unstableWithdrawals: number[]; trippedUntil: number; warnedUntil: number };
+
+function createPending(input: Omit<Pending, "settled" | "resolveSettled">): Pending {
+  let resolveSettled!: () => void;
+  const settled = new Promise<void>((resolve) => { resolveSettled = resolve; });
+  return { ...input, settled, resolveSettled };
+}
 
 const ENDED_FLIGHT_STATES = ["cancelled", "failed", "completed"];
 
 export class BrokerPermissionService {
   private readonly pending = new Map<string, Pending>();
   private readonly adopting = new Map<string, Promise<Pending>>();
+  private readonly flaps = new Map<string, SessionFlapState>();
   private reconciling?: Promise<{ adopted: string[]; closed: string[]; failed: string[] }>;
   constructor(private readonly deps: {
     conversationForSession?: (sessionId: string) => string | null;
@@ -68,9 +97,80 @@ export class BrokerPermissionService {
     /** Told once per decision: an ask, an answer, an automatic approve or deny, or a close nobody answered. */
     log?: (entry: PermissionDecisionLog) => void;
     sleep?: (ms: number) => Promise<void>;
+    now?: () => number;
+    /** Consecutive `isCurrent() === false` checks required before withdrawing a live prompt. Default 2. */
+    transientMissesBeforeClose?: number;
+    /** Flap circuit-breaker tuning: opens within window before pausing automatic handling and alerts. */
+    flapThreshold?: number;
+    flapWindowMs?: number;
+    flapCooldownMs?: number;
   }) {}
 
+  /** True while this session's flap circuit-breaker is tripped. */
+  isSessionFlapTripped(sessionId: string): boolean {
+    const state = this.flaps.get(sessionId);
+    return Boolean(state && state.trippedUntil > this.now());
+  }
+
+  private now(): number {
+    return (this.deps.now ?? Date.now)();
+  }
+
+  private findOpenPending(sessionId: string, version: string): { id: string; pending: Pending } | null {
+    for (const [id, pending] of this.pending) {
+      if (!pending.done && pending.prompt.sessionId === sessionId && pending.prompt.version === version) {
+        return { id, pending };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Checks whether `sessionId` is currently in flap-breaker cooldown.
+   * Only unstable unattended withdrawals (vanished prompts / expired hook leases)
+   * count toward tripping the breaker—legitimate distinct RPC approvals never do.
+   */
+  private assertNotFlapping(sessionId: string): void {
+    const state = this.flaps.get(sessionId);
+    if (state && state.trippedUntil > this.now()) {
+      throw new PermissionFlapBreakerError(sessionId, state.trippedUntil);
+    }
+  }
+
+  private recordUnstableWithdrawal(sessionId: string): void {
+    const threshold = this.deps.flapThreshold ?? PERMISSION_FLAP_THRESHOLD;
+    if (threshold <= 0) return;
+    const windowMs = this.deps.flapWindowMs ?? PERMISSION_FLAP_WINDOW_MS;
+    const cooldownMs = this.deps.flapCooldownMs ?? PERMISSION_FLAP_COOLDOWN_MS;
+    const current = this.now();
+    let state = this.flaps.get(sessionId);
+    if (!state) {
+      state = { unstableWithdrawals: [], trippedUntil: 0, warnedUntil: 0 };
+      this.flaps.set(sessionId, state);
+    }
+    state.unstableWithdrawals = state.unstableWithdrawals.filter((at) => current - at <= windowMs);
+    state.unstableWithdrawals.push(current);
+    if (state.unstableWithdrawals.length >= threshold) {
+      state.trippedUntil = current + cooldownMs;
+      state.unstableWithdrawals = [];
+      if (state.warnedUntil <= current) {
+        state.warnedUntil = state.trippedUntil;
+        this.deps.warn?.(
+          `[openscout-runtime] permission observer unstable for ${sessionId} (${threshold} unattended withdrawals in ${Math.round(windowMs / 1000)}s); `
+          + `circuit breaker active for ${Math.round(cooldownMs / 1000)}s — answer in terminal.`,
+        );
+      }
+    }
+  }
+
   async wait(invocation: InvocationRequest, prompt: ManagedPermissionPrompt): Promise<void> {
+    const existing = this.findOpenPending(prompt.sessionId, prompt.version);
+    if (existing) {
+      await existing.pending.settled;
+      if (existing.pending.error) throw existing.pending.error;
+      return;
+    }
+    this.assertNotFlapping(prompt.sessionId);
     const id = this.deps.createId();
     const flight = this.deps.flight(invocation.id);
     // A watcher that throws never approves: the call waits for the operator,
@@ -96,7 +196,7 @@ export class BrokerPermissionService {
         ...(automatic ? { permissionVerdict: verdictSummary(automatic) } : {}),
       },
     };
-    const pending: Pending = { invocationId: invocation.id, prompt, busy: false, done: false };
+    const pending = createPending({ invocationId: invocation.id, prompt, busy: false, done: false });
     this.pending.set(id, pending);
     try {
       await this.deps.record(record);
@@ -119,14 +219,22 @@ export class BrokerPermissionService {
         this.log({ decision: "asked", requestId: id, record, prompt, ...(automatic ? { verdict: automatic } : {}),
           reason: automatic?.reason ?? "no supervisor" });
       }
+      const missesRequired = Math.max(1, this.deps.transientMissesBeforeClose ?? DEFAULT_TRANSIENT_MISSES_BEFORE_CLOSE);
+      let consecutiveMisses = 0;
       while (!pending.done) {
         await this.sleep(500);
         const currentFlight = this.deps.flight(invocation.id);
         if (currentFlight && ENDED_FLIGHT_STATES.includes(currentFlight.state)) {
           throw new Error("Permission request's flight is no longer active.");
         }
-        if (!pending.busy && !pending.done && !await prompt.isCurrent()) {
-          await this.close(id, "Prompt is no longer present", "closed");
+        if (pending.busy || pending.done) continue;
+        const stillCurrent = await prompt.isCurrent();
+        if (pending.busy || pending.done) continue;
+        if (stillCurrent) {
+          consecutiveMisses = 0;
+        } else if (++consecutiveMisses >= missesRequired) {
+          this.recordUnstableWithdrawal(prompt.sessionId);
+          await this.close(id, "Prompt is no longer present", "closed", null);
           pending.done = true;
           this.logClosed(id, "Prompt is no longer present");
         }
@@ -134,12 +242,17 @@ export class BrokerPermissionService {
       if (pending.error) throw pending.error;
       await this.deps.transition(invocation.id, "running", null);
     } catch (error) {
+      pending.error ??= error instanceof Error ? error : new Error(String(error));
       if (!pending.done) {
-        await this.close(id, "Permission wait ended without a decision", "declined");
+        await this.close(id, "Permission wait ended without a decision", "declined", null).catch(() => undefined);
         this.logClosed(id, "Permission wait ended without a decision");
       }
       throw error;
-    } finally { this.pending.delete(id); }
+    } finally {
+      pending.done = true;
+      pending.resolveSettled();
+      this.pending.delete(id);
+    }
   }
 
   /**
@@ -150,6 +263,9 @@ export class BrokerPermissionService {
    */
   async raise(input: { prompt: ManagedPermissionPrompt; actorId: string; native: Record<string, unknown>; verdict?: PermissionSupervisorVerdict }): Promise<string> {
     const { prompt } = input;
+    const existing = this.findOpenPending(prompt.sessionId, prompt.version);
+    if (existing) return existing.id;
+    this.assertNotFlapping(prompt.sessionId);
     const conversationId = this.deps.conversationForSession?.(prompt.sessionId) ?? null;
     const id = this.deps.createId();
     const record: QuestionRecord = {
@@ -163,11 +279,14 @@ export class BrokerPermissionService {
         version: prompt.version, decisions: prompt.decisions, decisionLabels: prompt.decisionLabels, native: input.native },
         ...(input.verdict ? { permissionVerdict: verdictSummary(input.verdict) } : {}) },
     };
-    const pending: Pending = { invocationId: "", prompt, busy: false, done: false, adopted: true };
+    const pending = createPending({ invocationId: "", prompt, busy: false, done: false, adopted: true });
     this.pending.set(id, pending);
     try {
       await this.deps.record(record);
     } catch (error) {
+      pending.error = error instanceof Error ? error : new Error(String(error));
+      pending.done = true;
+      pending.resolveSettled();
       this.pending.delete(id);
       throw error;
     }
@@ -181,16 +300,20 @@ export class BrokerPermissionService {
    * or its hook went away): settle the record. A decision being delivered
    * right now wins; its own close settles the record.
    */
-  async withdraw(id: string, answer: string): Promise<void> {
+  async withdraw(id: string, answer: string, options: { unstable?: boolean } = {}): Promise<void> {
     const pending = this.pending.get(id);
     if (pending?.busy) return;
     if (pending) {
+      if (options.unstable ?? /no longer present|lease expired/i.test(answer)) {
+        this.recordUnstableWithdrawal(pending.prompt.sessionId);
+      }
       pending.done = true;
+      pending.resolveSettled();
       this.pending.delete(id);
     }
     const record = this.deps.read(id);
     if (record?.state === "open") {
-      await this.close(id, answer, "closed");
+      await this.close(id, answer, "closed", null);
       this.logClosed(id, answer);
     }
   }
@@ -262,6 +385,7 @@ export class BrokerPermissionService {
       await pending.prompt.answer(decision);
       await this.close(id, decision, "closed", automatic ? PERMISSION_SUPERVISOR_ACTOR_ID : undefined);
       pending.done = true;
+      pending.resolveSettled();
       this.logAnswer(id, pending.prompt, decision, true, automatic, via);
     } catch (error) {
       const sent = actuated;
@@ -271,6 +395,7 @@ export class BrokerPermissionService {
       // Settle before the close write: if that write fails too, this request
       // must still never be answerable again.
       pending.done = true;
+      pending.resolveSettled();
       await this.close(id, `Decision delivery unconfirmed: ${error instanceof Error ? error.message : String(error)}`, "declined", automatic ? PERMISSION_SUPERVISOR_ACTOR_ID : undefined)
         .catch(() => undefined);
       // Keys that may have reached the harness are a decision; a refusal before any key is not.
@@ -354,7 +479,7 @@ export class BrokerPermissionService {
       await this.deps.record({ ...current, summary: prompt.text, updatedAt: Date.now(),
         metadata: { ...current.metadata, permissionRequest: { ...current.metadata?.permissionRequest as object, version: prompt.version, decisions: prompt.decisions } } });
     }
-    const pending: Pending = { invocationId: request.invocationId ?? "", prompt, busy: false, done: false, adopted: true };
+    const pending = createPending({ invocationId: request.invocationId ?? "", prompt, busy: false, done: false, adopted: true });
     this.pending.set(record.id, pending);
     void this.watch(record.id, pending);
     return pending;
@@ -363,24 +488,33 @@ export class BrokerPermissionService {
   /** An adopted prompt has no flight to follow. Watch the session until the prompt leaves. */
   private async watch(id: string, pending: Pending): Promise<void> {
     try {
+      const missesRequired = Math.max(1, this.deps.transientMissesBeforeClose ?? DEFAULT_TRANSIENT_MISSES_BEFORE_CLOSE);
+      let consecutiveMisses = 0;
       while (!pending.done) {
         await this.sleep(500);
         if (pending.busy || pending.done) continue;
-        if (!await pending.prompt.isCurrent() && !pending.busy && !pending.done) {
+        const stillCurrent = await pending.prompt.isCurrent();
+        if (pending.busy || pending.done) continue;
+        if (stillCurrent) {
+          consecutiveMisses = 0;
+        } else if (++consecutiveMisses >= missesRequired) {
+          this.recordUnstableWithdrawal(pending.prompt.sessionId);
           pending.done = true;
-          await this.close(id, "Prompt is no longer present", "closed");
+          pending.resolveSettled();
+          await this.close(id, "Prompt is no longer present", "closed", null);
           this.logClosed(id, "Prompt is no longer present");
         }
       }
     } catch {
       // A failed check is not evidence that the prompt left. Release the binding; the next pass looks again.
     } finally {
+      if (pending.done) pending.resolveSettled();
       if (!pending.busy && this.pending.get(id) === pending) this.pending.delete(id);
     }
   }
 
   private async settle(id: string, answer: string, sessionOpen: boolean): Promise<never> {
-    await this.close(id, answer, "declined");
+    await this.close(id, answer, "declined", null);
     this.logClosed(id, answer);
     throw new PermissionRequestEndedError(answer, sessionOpen);
   }
@@ -395,10 +529,17 @@ export class BrokerPermissionService {
     return (this.deps.sleep ?? (value => new Promise(resolve => setTimeout(resolve, value))))(ms);
   }
 
-  private async close(id: string, answer: string, state: "closed" | "declined", answeredById?: string): Promise<void> {
+  private async close(id: string, answer: string, state: "closed" | "declined", answeredById?: string | null): Promise<void> {
     const record = this.deps.read(id);
-    if (record) await this.deps.record({ ...record, state, answer, answeredById: answeredById ?? this.deps.operatorId,
-      nextMoveOwnerId: undefined, answeredAt: Date.now(), closedAt: Date.now(), updatedAt: Date.now() });
+    if (!record) return;
+    const now = this.now();
+    // Explicit `null` marks an unattended withdrawal (prompt vanished, hook timed out,
+    // session ended): never falsely attribute it to the operator or stamp `answeredAt`.
+    const attributed = answeredById === null
+      ? { answeredById: undefined, answeredAt: undefined }
+      : { answeredById: answeredById ?? this.deps.operatorId, answeredAt: now };
+    await this.deps.record({ ...record, state, answer, ...attributed,
+      nextMoveOwnerId: undefined, closedAt: now, updatedAt: now });
   }
 }
 
