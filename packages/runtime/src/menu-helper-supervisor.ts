@@ -3,7 +3,7 @@ import { openSync, readSync, closeSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, normalize } from "node:path";
 
-import { resolveMenuHelperBundlePath, type OpenScoutAppsSettings } from "./apps-settings.js";
+import { resolveMenuHelperCandidatePaths, type OpenScoutAppsSettings } from "./apps-settings.js";
 
 /**
  * The menu bar helper runs under scout-base, like the pairing controller and
@@ -63,21 +63,40 @@ export function resolveMenuHelperDesiredState(input: {
   if (!input.isProd && !input.settings.menu.bundlePath && !input.settings.scoutAppPath) {
     return { run: false, reason: "not-declared" };
   }
-  const bundlePath = resolveMenuHelperBundlePath(input.settings);
-  return input.exists(bundlePath)
-    ? { run: true, bundlePath, source: "settings" }
-    : { run: false, reason: "bundle-missing", bundlePath, source: "settings" };
+  const candidates = resolveMenuHelperCandidatePaths(input.settings);
+  const existing = candidates.find((candidate) => input.exists(candidate));
+  return existing
+    ? { run: true, bundlePath: existing, source: "settings" }
+    : { run: false, reason: "bundle-missing", bundlePath: candidates[0]!, source: "settings" };
 }
 
 export type ProcessCommand = { pid: number; command: string };
 
+const COMPANION_CHILD_WORKER_FLAGS = ["--fab-mic-worker", "--fab-hyper-guard"] as const;
+
+function isCompanionChildWorkerCommand(command: string): boolean {
+  return COMPANION_CHILD_WORKER_FLAGS.some((flag) => command.includes(flag));
+}
+
 /** The helper processes started from this bundle, matched on the executable path. */
 export function findMenuHelperProcesses(processes: ProcessCommand[], bundlePaths: string[]): ProcessCommand[] {
   const prefixes = bundlePaths.map((bundlePath) => `${join(bundlePath, "Contents", "MacOS")}/`);
-  return processes.filter((entry) => prefixes.some((prefix) => entry.command.startsWith(prefix)));
+  return processes.filter((entry) => (
+    prefixes.some((prefix) => entry.command.startsWith(prefix))
+    && !isCompanionChildWorkerCommand(entry.command)
+  ));
 }
 
 const CRASH_REPORT_READ_BYTES = 256 * 1024;
+
+function crashReportProcessPrefixes(bundlePath: string): string[] {
+  const bundleName = basename(bundlePath, ".app");
+  const prefixes = [`${bundleName}-`];
+  if (bundleName === "ScoutCompanion" || bundleName === "Scout Desk") {
+    prefixes.push("scout-desk-");
+  }
+  return prefixes;
+}
 
 /**
  * Whether macOS wrote a crash report for this helper process after `sinceMs`.
@@ -92,7 +111,7 @@ export function hasMenuHelperCrashReport(input: {
   directory?: string;
 }): boolean {
   const directory = input.directory ?? join(homedir(), "Library", "Logs", "DiagnosticReports");
-  const processName = basename(input.bundlePath, ".app");
+  const prefixes = crashReportProcessPrefixes(input.bundlePath);
   const pidField = new RegExp(`"pid"\\s*:\\s*${input.pid}(?!\\d)`, "u");
   let names: string[];
   try {
@@ -101,7 +120,7 @@ export function hasMenuHelperCrashReport(input: {
     return false;
   }
   for (const name of names) {
-    if (!name.startsWith(`${processName}-`) || !(name.endsWith(".ips") || name.endsWith(".crash"))) continue;
+    if (!prefixes.some((prefix) => name.startsWith(prefix)) || !(name.endsWith(".ips") || name.endsWith(".crash"))) continue;
     const path = join(directory, name);
     try {
       if (statSync(path).mtimeMs < input.sinceMs) continue;

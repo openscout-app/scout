@@ -8,6 +8,7 @@ import {
   defaultAppsSettings,
   normalizeAppsSettings,
   resolveMenuHelperBundlePath,
+  resolveMenuHelperCandidatePaths,
   resolveScoutAppPath,
 } from "./apps-settings.ts";
 
@@ -37,6 +38,13 @@ describe("normalizeAppsSettings", () => {
       scoutAppPath: "/work/dist/Scout.app",
       menu: { bundlePath: "/other/ScoutMenu.app" },
     }))).toBe("/other/ScoutMenu.app");
+    expect(resolveMenuHelperCandidatePaths(defaultAppsSettings())).toEqual([
+      "/Applications/Scout.app/Contents/Library/LoginItems/ScoutCompanion.app",
+      "/Applications/Scout.app/Contents/Library/LoginItems/ScoutMenu.app",
+    ]);
+    expect(resolveMenuHelperCandidatePaths(normalizeAppsSettings({
+      menu: { bundlePath: "/other/ScoutMenu.app" },
+    }))).toEqual(["/other/ScoutMenu.app"]);
   });
 
   test("drops relative paths and wrong types instead of guessing", () => {

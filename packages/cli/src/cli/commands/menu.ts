@@ -17,6 +17,16 @@ type ScoutMenuCommand = {
   passthroughArgs: string[];
 };
 
+type ScoutMenuHelperKind = "companion" | "menu";
+
+export type ResolvedInstalledMenuTarget = {
+  appBundlePath: string;
+  helperPath: string | null;
+  helperKind: ScoutMenuHelperKind;
+  bundleId: string;
+  processName: string;
+};
+
 type ScoutMenuResult = {
   action: ScoutMenuAction;
   mode: "repo-helper" | "installed-app";
@@ -25,22 +35,103 @@ type ScoutMenuResult = {
   helperPath: string | null;
   installed: boolean;
   running: boolean;
+  warnings?: string[];
   message: string;
 };
 
+const COMPANION_BUNDLE_ID = "app.openscout.desk";
+const COMPANION_PROCESS_NAME = "scout-desk";
+const EMBEDDED_COMPANION_RELATIVE_PATH = join("Contents", "Library", "LoginItems", "ScoutCompanion.app");
 const MENU_BUNDLE_ID = "app.openscout.scout.menu";
-const MENU_BUNDLE_NAME = "ScoutMenu.app";
 const MENU_PROCESS_NAME = "ScoutMenu";
-// Installed builds ship the menu bar app as a helper embedded inside Scout.app.
-const APP_BUNDLE_ID = "app.openscout.scout";
 const APP_BUNDLE_NAME = "Scout.app";
-/** Shipped as this through 0.2.105; still on every machine that installed one. */
-const LEGACY_APP_BUNDLE_NAMES = ["OpenScout.app"] as const;
+/** Shipped under these names across legacy Swift and transitional Electron builds. */
+const LEGACY_APP_BUNDLE_NAMES = ["Scout Desktop.app", "OpenScout.app"] as const;
 const EMBEDDED_MENU_RELATIVE_PATH = join("Contents", "Library", "LoginItems", "ScoutMenu.app");
+const COMPANION_CHILD_WORKER_FLAGS = ["--fab-mic-worker", "--fab-hyper-guard"] as const;
 const HELP_FLAGS = new Set(["help", "--help", "-h"]);
-const COMMON_APP_BUNDLE_PATHS = [APP_BUNDLE_NAME, ...LEGACY_APP_BUNDLE_NAMES].flatMap(
-  (name) => [join("/Applications", name), join(homedir(), "Applications", name)],
-);
+
+function standardAppBundlePaths(home: string = homedir()): string[] {
+  return [APP_BUNDLE_NAME, ...LEGACY_APP_BUNDLE_NAMES].flatMap(
+    (name) => [join("/Applications", name), join(home, "Applications", name)],
+  );
+}
+
+/** Reject backup, archive, Trash, DMG, or temp copies so LaunchServices/Spotlight never revive a stale app. */
+export function isDisallowedMenuBundlePath(bundlePath: string): boolean {
+  const normalized = resolve(bundlePath);
+  if (normalized.startsWith("/Volumes/") || normalized.startsWith("/tmp/") || normalized.startsWith("/private/tmp/")) {
+    return true;
+  }
+  if (normalized.includes("/AppTranslocation/") || normalized.includes("/.Trash/")) {
+    return true;
+  }
+  return /(?:^|\/)(?:scout-backup[^/]*|backups?|archives?)(?:\/|$)/iu.test(normalized);
+}
+
+export function resolveInstalledMenuTarget(options: {
+  env?: NodeJS.ProcessEnv;
+  home?: string;
+  exists?: (path: string) => boolean;
+} = {}): ResolvedInstalledMenuTarget | null {
+  const env = options.env ?? process.env;
+  const exists = options.exists ?? existsSync;
+  const explicitHelper = env.OPENSCOUT_MENU_BUNDLE_PATH?.trim();
+  if (explicitHelper && !isDisallowedMenuBundlePath(explicitHelper) && exists(explicitHelper)) {
+    const isCompanion = explicitHelper.endsWith("ScoutCompanion.app") || explicitHelper.endsWith("Scout Desk.app");
+    return {
+      appBundlePath: resolve(explicitHelper, "..", "..", "..", ".."),
+      helperPath: resolve(explicitHelper),
+      helperKind: isCompanion ? "companion" : "menu",
+      bundleId: isCompanion ? COMPANION_BUNDLE_ID : MENU_BUNDLE_ID,
+      processName: isCompanion ? COMPANION_PROCESS_NAME : MENU_PROCESS_NAME,
+    };
+  }
+
+  const explicitApp = env.OPENSCOUT_SCOUT_APP_PATH?.trim();
+  const candidates = [
+    ...(explicitApp ? [resolve(explicitApp)] : []),
+    ...standardAppBundlePaths(options.home),
+  ];
+
+  let fallbackAppWithoutHelper: string | null = null;
+  for (const appBundlePath of candidates) {
+    if (isDisallowedMenuBundlePath(appBundlePath) || !exists(appBundlePath)) continue;
+    const companionPath = join(appBundlePath, EMBEDDED_COMPANION_RELATIVE_PATH);
+    if (exists(companionPath)) {
+      return {
+        appBundlePath,
+        helperPath: companionPath,
+        helperKind: "companion",
+        bundleId: COMPANION_BUNDLE_ID,
+        processName: COMPANION_PROCESS_NAME,
+      };
+    }
+    const legacyMenuPath = join(appBundlePath, EMBEDDED_MENU_RELATIVE_PATH);
+    if (exists(legacyMenuPath)) {
+      return {
+        appBundlePath,
+        helperPath: legacyMenuPath,
+        helperKind: "menu",
+        bundleId: MENU_BUNDLE_ID,
+        processName: MENU_PROCESS_NAME,
+      };
+    }
+    fallbackAppWithoutHelper ??= appBundlePath;
+  }
+
+  if (fallbackAppWithoutHelper) {
+    return {
+      appBundlePath: fallbackAppWithoutHelper,
+      helperPath: null,
+      helperKind: "companion",
+      bundleId: COMPANION_BUNDLE_ID,
+      processName: COMPANION_PROCESS_NAME,
+    };
+  }
+
+  return null;
+}
 
 export function renderMenuCommandHelp(): string {
   return [
@@ -188,82 +279,64 @@ function resolveRepoBundlePath(helperPath: string): string {
  * in Scout.app) that share a bundle identifier, so "is the menu running" is only
  * a meaningful question once you say *which* menu.
  */
-function menuProcesses(helperBundlePath: string | null): { ours: number[]; others: number[] } {
+function isHelperChildWorker(commandLine: string): boolean {
+  return COMPANION_CHILD_WORKER_FLAGS.some((flag) => commandLine.includes(flag));
+}
+
+function menuProcesses(
+  helperBundlePath: string | null,
+  processName: string = MENU_PROCESS_NAME,
+): { ours: number[]; others: Array<{ pid: number; executable: string }> } {
   const expected = helperBundlePath
-    ? join(helperBundlePath, "Contents", "MacOS", MENU_PROCESS_NAME)
+    ? join(helperBundlePath, "Contents", "MacOS", processName)
     : null;
   const ours: number[] = [];
-  const others: number[] = [];
+  const others: Array<{ pid: number; executable: string }> = [];
 
   for (const record of readProcessTable()) {
-    if (record.command !== MENU_PROCESS_NAME && !record.executable.endsWith(`/${MENU_PROCESS_NAME}`)) continue;
+    const isLegacyMenu = record.command === MENU_PROCESS_NAME || record.executable.endsWith(`/${MENU_PROCESS_NAME}`);
+    const isCompanion = record.command === COMPANION_PROCESS_NAME || record.executable.endsWith(`/${COMPANION_PROCESS_NAME}`);
+    if (!isLegacyMenu && !isCompanion) continue;
+    if (isCompanion && isHelperChildWorker(record.args)) continue;
     if (expected && record.executable === expected) ours.push(record.pid);
-    else others.push(record.pid);
+    else others.push({ pid: record.pid, executable: record.executable });
   }
 
   return { ours, others };
 }
 
-function isMenuRunning(helperBundlePath: string | null): boolean {
-  const { ours, others } = menuProcesses(helperBundlePath);
+function isMenuRunning(helperBundlePath: string | null, processName: string = MENU_PROCESS_NAME): boolean {
+  const { ours, others } = menuProcesses(helperBundlePath, processName);
   return helperBundlePath ? ours.length > 0 : others.length > 0;
 }
 
 /** Stops only the helper we own, and waits to confirm it actually exited. */
-async function stopRunningMenu(helperBundlePath: string | null): Promise<boolean> {
-  const { ours, others } = menuProcesses(helperBundlePath);
-  const targets = helperBundlePath ? ours : others;
+async function stopRunningMenu(helperBundlePath: string | null, processName: string = MENU_PROCESS_NAME): Promise<boolean> {
+  const { ours, others } = menuProcesses(helperBundlePath, processName);
+  const targets = helperBundlePath ? ours : others.map((entry) => entry.pid);
   if (targets.length === 0) return true;
   const { survivors } = await terminateProcesses(targets);
   return survivors.length === 0;
 }
 
-function resolveInstalledAppBundlePath(env: NodeJS.ProcessEnv): string | null {
-  const spotlight = runProcess(
-    "mdfind",
-    [`kMDItemCFBundleIdentifier == '${APP_BUNDLE_ID}'`],
-    { env, allowFailure: true },
-  );
-  const indexedPath = spotlight.stdout
-    .split("\n")
-    .map((line) => line.trim())
-    .find(Boolean);
-  if (indexedPath) {
-    return indexedPath;
+function openInstalledMenuApp(helperPath: string | null, appBundlePath: string | null, env: NodeJS.ProcessEnv): void {
+  if (!helperPath) {
+    throw new ScoutCliError(
+      appBundlePath
+        ? `${appBundlePath} does not embed ScoutCompanion.app or ScoutMenu.app. Reinstall the latest Scout.app via \`scout install\`.`
+        : "OpenScout is not installed. Run `scout install` to download the macOS app.",
+    );
   }
 
-  for (const candidate of COMMON_APP_BUNDLE_PATHS) {
-    if (existsSync(candidate)) {
-      return candidate;
-    }
+  // Open the exact helper bundle path directly — never `open -b <bundleId>`,
+  // which lets LaunchServices revive a stale backup or archive copy on disk.
+  const result = runProcess("open", ["-g", helperPath], { env, allowFailure: true });
+  if (result.ok) {
+    return;
   }
-
-  return null;
-}
-
-function resolveEmbeddedMenuBundlePath(appBundlePath: string): string {
-  return join(appBundlePath, EMBEDDED_MENU_RELATIVE_PATH);
-}
-
-function openInstalledMenuApp(helperPath: string | null, env: NodeJS.ProcessEnv): void {
-  const bundleAttempts: Array<{ command: string; args: string[] }> = [
-    { command: "open", args: ["-b", MENU_BUNDLE_ID] },
-  ];
-  if (helperPath) {
-    bundleAttempts.push({ command: "open", args: [helperPath] });
-  }
-
-  let lastFailure = "OpenScout is not installed.";
-  for (const attempt of bundleAttempts) {
-    const result = runProcess(attempt.command, attempt.args, { env, allowFailure: true });
-    if (result.ok) {
-      return;
-    }
-    lastFailure = result.stderr || result.stdout || lastFailure;
-  }
-
+  const detail = result.stderr || result.stdout || `Failed to open ${helperPath}.`;
   throw new ScoutCliError(
-    `${lastFailure} Run \`scout install\` to download the OpenScout app, or run from the repo to build it.`,
+    `${detail} Run \`scout install\` to download the OpenScout app, or run from the repo to build it.`,
   );
 }
 
@@ -279,6 +352,9 @@ function renderMenuResult(result: ScoutMenuResult): string {
     if (result.helperPath) {
       lines.push(`Helper: ${result.helperPath}`);
     }
+    for (const warning of result.warnings ?? []) {
+      lines.push(`Warning: ${warning}`);
+    }
     if (!result.installed) {
       lines.push("Run `scout install` to download the macOS app.");
     }
@@ -288,6 +364,12 @@ function renderMenuResult(result: ScoutMenuResult): string {
   const lines = [result.message];
   if (result.bundlePath) {
     lines.push(`Bundle: ${result.bundlePath}`);
+  }
+  if (result.helperPath) {
+    lines.push(`Helper: ${result.helperPath}`);
+  }
+  for (const warning of result.warnings ?? []) {
+    lines.push(`Warning: ${warning}`);
   }
   return lines.join("\n");
 }
@@ -363,6 +445,7 @@ async function runWithRepoHelper(
 async function runWithInstalledApp(
   context: ScoutCommandContext,
   command: ScoutMenuCommand,
+  resolvedTarget: ResolvedInstalledMenuTarget | null,
 ): Promise<ScoutMenuResult> {
   if (command.action === "build" || command.action === "dmg") {
     throw new ScoutCliError(
@@ -370,8 +453,10 @@ async function runWithInstalledApp(
     );
   }
 
-  const appBundlePath = resolveInstalledAppBundlePath(context.env);
-  const helperPath = appBundlePath ? resolveEmbeddedMenuBundlePath(appBundlePath) : null;
+  const appBundlePath = resolvedTarget?.appBundlePath ?? null;
+  const helperPath = resolvedTarget?.helperPath ?? null;
+  const bundleId = resolvedTarget?.bundleId ?? COMPANION_BUNDLE_ID;
+  const processName = resolvedTarget?.processName ?? COMPANION_PROCESS_NAME;
 
   if (!appBundlePath && command.action !== "status") {
     throw new ScoutCliError(
@@ -381,16 +466,16 @@ async function runWithInstalledApp(
 
   switch (command.action) {
     case "launch":
-      if (!isMenuRunning(helperPath)) {
-        openInstalledMenuApp(helperPath, context.env);
+      if (!isMenuRunning(helperPath, processName)) {
+        openInstalledMenuApp(helperPath, appBundlePath, context.env);
       }
       break;
     case "restart":
-      await stopRunningMenu(helperPath);
-      openInstalledMenuApp(helperPath, context.env);
+      await stopRunningMenu(helperPath, processName);
+      openInstalledMenuApp(helperPath, appBundlePath, context.env);
       break;
     case "quit":
-      await stopRunningMenu(helperPath);
+      await stopRunningMenu(helperPath, processName);
       break;
     case "status":
       break;
@@ -398,17 +483,26 @@ async function runWithInstalledApp(
       break;
   }
 
-  const running = command.action === "quit" ? false : isMenuRunning(helperPath);
-  const installed = Boolean(appBundlePath) || running;
+  const { ours, others } = menuProcesses(helperPath, processName);
+  const running = command.action === "quit" ? false : (helperPath ? ours.length > 0 : others.length > 0);
+  const installed = Boolean(helperPath) || running;
+  const warnings: string[] = [];
+  if (appBundlePath && !helperPath) {
+    warnings.push(`${appBundlePath} has no embedded ScoutCompanion.app or ScoutMenu.app helper.`);
+  }
+  for (const other of others) {
+    warnings.push(`Another menu helper is running (pid ${other.pid}): ${other.executable}`);
+  }
 
   return {
     action: command.action,
     mode: "installed-app",
-    bundleId: MENU_BUNDLE_ID,
+    bundleId,
     bundlePath: appBundlePath,
     helperPath,
     installed,
     running,
+    ...(warnings.length > 0 ? { warnings } : {}),
     message: installed
       ? renderActionMessage(command.action)
       : "OpenScout is not installed. Run `scout install` to download the macOS app.",
@@ -427,16 +521,16 @@ export async function runMenuCommand(context: ScoutCommandContext, args: string[
 
   const command = parseMenuCommand(args);
   await ensureMenuProviderTelemetry(context, command.action);
-  const installedAppPath = resolveInstalledAppBundlePath(context.env);
+  const installedTarget = resolveInstalledMenuTarget({ env: context.env });
   const repoHelperPath = findRepoMenuHelper(defaultScoutContextDirectory(context));
   const preferRepoHelper = command.action === "build" || command.action === "dmg";
   const result = preferRepoHelper && repoHelperPath
     ? await runWithRepoHelper(context, repoHelperPath, command)
-    : installedAppPath
-      ? await runWithInstalledApp(context, command)
+    : installedTarget
+      ? await runWithInstalledApp(context, command, installedTarget)
       : repoHelperPath
         ? await runWithRepoHelper(context, repoHelperPath, command)
-        : await runWithInstalledApp(context, command);
+        : await runWithInstalledApp(context, command, null);
 
   context.output.writeValue(result, renderMenuResult);
 }

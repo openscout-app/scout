@@ -23,6 +23,7 @@ export type OpenScoutAppsSettings = {
 };
 
 export const DEFAULT_SCOUT_APP_PATH = "/Applications/Scout.app";
+export const EMBEDDED_COMPANION_HELPER_RELATIVE_PATH = join("Contents", "Library", "LoginItems", "ScoutCompanion.app");
 export const EMBEDDED_MENU_HELPER_RELATIVE_PATH = join("Contents", "Library", "LoginItems", "ScoutMenu.app");
 
 export function defaultAppsSettings(): OpenScoutAppsSettings {
@@ -64,6 +65,20 @@ export function resolveScoutAppPath(settings: OpenScoutAppsSettings): string {
 /** The helper the service runs: the declared bundle, or the one inside the host's Scout.app. */
 export function resolveMenuHelperBundlePath(settings: OpenScoutAppsSettings): string {
   return settings.menu.bundlePath ?? join(resolveScoutAppPath(settings), EMBEDDED_MENU_HELPER_RELATIVE_PATH);
+}
+
+/**
+ * Candidate embedded helper paths in priority order: explicit `menu.bundlePath`
+ * first; otherwise `ScoutCompanion.app` (current Electron `Scout.app`) followed
+ * by legacy `ScoutMenu.app` (Swift `Scout.app`).
+ */
+export function resolveMenuHelperCandidatePaths(settings: OpenScoutAppsSettings): string[] {
+  if (settings.menu.bundlePath) return [settings.menu.bundlePath];
+  const appPath = resolveScoutAppPath(settings);
+  return [
+    join(appPath, EMBEDDED_COMPANION_HELPER_RELATIVE_PATH),
+    join(appPath, EMBEDDED_MENU_HELPER_RELATIVE_PATH),
+  ];
 }
 
 /**

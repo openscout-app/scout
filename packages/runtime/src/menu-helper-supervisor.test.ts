@@ -17,8 +17,10 @@ import {
   type ProcessCommand,
 } from "./menu-helper-supervisor.ts";
 
+const INSTALLED_COMPANION = "/Applications/Scout.app/Contents/Library/LoginItems/ScoutCompanion.app";
 const INSTALLED_HELPER = "/Applications/Scout.app/Contents/Library/LoginItems/ScoutMenu.app";
 const DEV_APP = "/work/checkout/apps/macos/dist/Scout.app";
+const DEV_COMPANION = `${DEV_APP}/Contents/Library/LoginItems/ScoutCompanion.app`;
 const DEV_HELPER = `${DEV_APP}/Contents/Library/LoginItems/ScoutMenu.app`;
 const OTHER_HELPER = "/work/other-checkout/apps/macos/dist/Scout.app/Contents/Library/LoginItems/ScoutMenu.app";
 
@@ -34,13 +36,19 @@ function desired(overrides: Partial<Parameters<typeof resolveMenuHelperDesiredSt
 }
 
 describe("resolveMenuHelperDesiredState", () => {
-  test("runs the installed app's helper by default", () => {
-    expect(desired()).toEqual({ run: true, bundlePath: INSTALLED_HELPER, source: "settings" });
+  test("runs the installed app's ScoutCompanion helper by default and falls back to legacy ScoutMenu", () => {
+    expect(desired()).toEqual({ run: true, bundlePath: INSTALLED_COMPANION, source: "settings" });
+    expect(desired({ exists: (path) => path === INSTALLED_HELPER }))
+      .toEqual({ run: true, bundlePath: INSTALLED_HELPER, source: "settings" });
   });
 
   test("runs the helper inside the declared app", () => {
     expect(desired({ settings: normalizeAppsSettings({ scoutAppPath: DEV_APP }) }))
-      .toEqual({ run: true, bundlePath: DEV_HELPER, source: "settings" });
+      .toEqual({ run: true, bundlePath: DEV_COMPANION, source: "settings" });
+    expect(desired({
+      settings: normalizeAppsSettings({ scoutAppPath: DEV_APP }),
+      exists: (path) => path === DEV_HELPER,
+    })).toEqual({ run: true, bundlePath: DEV_HELPER, source: "settings" });
   });
 
   test("off the Mac, by env, or in settings, it runs nothing", () => {
@@ -54,34 +62,38 @@ describe("resolveMenuHelperDesiredState", () => {
     expect(desired({ env: { OPENSCOUT_MENU_BUNDLE_PATH: "/x/ScoutMenu.app/" } }))
       .toEqual({ run: true, bundlePath: "/x/ScoutMenu.app", source: "env" });
     expect(desired({ env: { OPENSCOUT_MENU_BUNDLE_PATH: "ScoutMenu.app" } }))
-      .toEqual({ run: true, bundlePath: INSTALLED_HELPER, source: "settings" });
+      .toEqual({ run: true, bundlePath: INSTALLED_COMPANION, source: "settings" });
   });
 
   test("a missing bundle is reported, never replaced by another copy", () => {
     expect(desired({ exists: () => false }))
-      .toEqual({ run: false, reason: "bundle-missing", bundlePath: INSTALLED_HELPER, source: "settings" });
+      .toEqual({ run: false, reason: "bundle-missing", bundlePath: INSTALLED_COMPANION, source: "settings" });
   });
 
   test("a development instance runs a helper only when one is declared", () => {
     expect(desired({ isProd: false })).toEqual({ run: false, reason: "not-declared" });
     expect(desired({ isProd: false, settings: normalizeAppsSettings({ scoutAppPath: DEV_APP }) }))
-      .toEqual({ run: true, bundlePath: DEV_HELPER, source: "settings" });
+      .toEqual({ run: true, bundlePath: DEV_COMPANION, source: "settings" });
     expect(desired({ isProd: false, env: { OPENSCOUT_MENU_BUNDLE_PATH: DEV_HELPER } }))
       .toEqual({ run: true, bundlePath: DEV_HELPER, source: "env" });
   });
 });
 
 describe("findMenuHelperProcesses", () => {
-  test("matches the executable inside this bundle only", () => {
+  test("matches the executable inside this bundle only and ignores Companion child workers", () => {
     const rows: ProcessCommand[] = [
       { pid: 1, command: `${DEV_HELPER}/Contents/MacOS/ScoutMenu` },
       { pid: 2, command: `${OTHER_HELPER}/Contents/MacOS/ScoutMenu` },
       { pid: 3, command: `${DEV_APP}/Contents/MacOS/Scout` },
       { pid: 4, command: `claude --prompt "look at ${DEV_HELPER}/Contents/MacOS/ScoutMenu"` },
       { pid: 5, command: `${DEV_HELPER}-old/Contents/MacOS/ScoutMenu` },
+      { pid: 6, command: `${INSTALLED_COMPANION}/Contents/MacOS/scout-desk` },
+      { pid: 7, command: `${INSTALLED_COMPANION}/Contents/MacOS/scout-desk --fab-mic-worker --fab-mic-warm` },
+      { pid: 8, command: `${INSTALLED_COMPANION}/Contents/MacOS/scout-desk --fab-hyper-guard` },
     ];
     expect(findMenuHelperProcesses(rows, [DEV_HELPER]).map((row) => row.pid)).toEqual([1]);
     expect(findMenuHelperProcesses(rows, ["/nowhere", DEV_HELPER]).map((row) => row.pid)).toEqual([1]);
+    expect(findMenuHelperProcesses(rows, [INSTALLED_COMPANION]).map((row) => row.pid)).toEqual([6]);
   });
 });
 
@@ -109,6 +121,13 @@ describe("hasMenuHelperCrashReport", () => {
   test("finds a report for this pid written after the helper was seen", () => {
     report("ScoutMenu-2026-11-08-131750.ips", 4242, 2_000);
     expect(check(4242, 1_000_000)).toBe(true);
+    report("scout-desk-2026-12-10-120000.ips", 5151, 2_000);
+    expect(hasMenuHelperCrashReport({
+      pid: 5151,
+      bundlePath: INSTALLED_COMPANION,
+      sinceMs: 1_000_000,
+      directory,
+    })).toBe(true);
   });
 
   test("ignores older reports, other pids and other processes", () => {
