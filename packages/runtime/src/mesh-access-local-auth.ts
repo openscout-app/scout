@@ -5,7 +5,7 @@ import { PEER_AUTH_MAX_SKEW_MS, PRE_BOOT_GRACE_MS, peerRequestSigningPayload, sh
 import type { RuntimeHttpHeaders } from "./portable-types.js";
 
 export const LOCAL_ADMIN_HEADER = "x-openscout-local-admin";
-/** Explicit opt-in only. Never create or print a credential at broker startup. */
+/** Read a key file. Never prints it. The local admin key is explicit opt-in only and never created at broker startup. */
 export function readLocalAdminKey(path: string | undefined): string | undefined {
   if (!path) return undefined;
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -68,7 +68,8 @@ export function verifyLocalAdminRequest(key: string, input: LocalAdminRequestInp
 }
 
 /**
- * Operator attribution key that `scout setup` creates. The runtime verifies
+ * Operator attribution key that the runtime creates on start when it is
+ * missing (and `scout setup` creates too). The runtime verifies
  * operator-only requests with it; only the operator's own surfaces (scout-web,
  * pairing) receive its path, and they read it into memory at startup and drop
  * the variable, so agents they spawn never inherit it.
@@ -88,7 +89,8 @@ export function defaultOperatorAttributionKeyFile(supportDirectory: string): str
 }
 
 /**
- * Setup step, never broker startup: create the key once as an owner-only file.
+ * Create the operator attribution key once as an owner-only file. Runs at
+ * broker startup and in `scout setup`; never used for the local admin key.
  * An existing file the runtime would refuse comes back with its problem, so
  * setup can say so instead of leaving operator approvals silently off.
  */
@@ -109,7 +111,7 @@ export function ensureOperatorAttributionKey(supportDirectory: string): { file: 
   }
 }
 
-/** Explicit OPENSCOUT_ATTRIBUTION_KEY_FILE first, then the setup key when it exists. Never creates one. */
+/** Explicit OPENSCOUT_ATTRIBUTION_KEY_FILE first, then the default key when it exists. Creates nothing itself. */
 export function resolveOperatorAttributionKeyFile(
   env: Record<string, string | undefined>,
   supportDirectory: string,
