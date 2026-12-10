@@ -114,7 +114,17 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
   "hub": node("--accept --api-key-env= --base-url= --dry-run --harness= --inbox= --label= --project= --read-token= --shadow-refs --since-days= --space= --write-token=", { "status": node(), "join": node("--space= --label= --shadow-refs --accept"), "leave": node(), "runner": node("--once --json"), "hooks": node("", { "install": node("--harness= --project= --dry-run") }), "init": node(), "connect": node("", { "claude-code": node(), "managed-agents": node() }), "disconnect": node("", { "claude-code": node(), "managed-agents": node() }), "collect": node() }),
   "hook": node("--harness= --session=", { "ingest": node("--harness= --session=") }),
   "lifecycle": node("--json", { "tail": node() }),
-  "work": node("--base-sha= --brief= --by= --channel= --connection= --direction= --dry-run --lead= --local --note= --page= --pages= --proof-kind= --proof= --rep= --repo= --role= --round= --run-id= --state=", {
+  "work": node("--base-sha= --body-file= --brief= --by= --channel= --connection= --direction= --dry-run --lead= --lifecycle= --local --mode= --no-synthesize --note= --page= --pages= --project= --prompt-file= --proof-kind= --proof= --reason= --rep= --repo= --request-id= --role= --round= --run-id= --spec= --state= --swarm --synthesize= --timeout= --title= --worker= --workers=", {
+    "start": node("--base-sha= --body-file= --brief= --channel= --connection= --dry-run --lead= --lifecycle= --mode= --no-synthesize --pages= --project= --prompt-file= --rep= --repo= --request-id= --role= --run-id= --spec= --swarm --synthesize= --title= --worker= --workers="),
+    "list": node("--mode= --state= --swarm"),
+    "ls": node("--mode= --state= --swarm"),
+    "status": node(""),
+    "show": node(""),
+    "get": node(""),
+    "wait": node("--timeout="),
+    "cancel": node("--reason="),
+    "approve": node("--by= --direction= --note= --page= --proof-kind= --proof= --round="),
+    "revision": node("--by= --note= --page= --proof-kind= --proof= --round="),
     "lifecycle": node("--dry-run --local", {
       "list": node("--local"),
       "put": node("--dry-run --local"),

@@ -176,10 +176,11 @@ import type {
   RecordBrokerSweepEvidenceRequest,
   StartBrokerSweepRequest,
 } from "./broker-work-sweeps.js";
+import type { BrokerWorkOrchestrator } from "./broker-work-orchestrator.js";
 import type { BrokerBoardService } from "./broker-boards.js";
 import { WorkClaimConflictError } from "./broker-work-claims.js";
 import { WorkUpdateConflictError } from "./broker-work-update.js";
-import type { DerivedWriteRequest, WorkClaimRequest, WorkLifecycle, WorkMoveRequest, WorkReviewRequest, WorkUpdateRequest } from "@openscout/protocol";
+import type { DerivedWriteRequest, WorkClaimRequest, WorkLifecycle, WorkMoveRequest, WorkPlanMode, WorkPlanSpec, WorkReviewRequest, WorkUpdateRequest } from "@openscout/protocol";
 import { DerivedRecordError, type BrokerDerivedRecordService } from "./broker-derived-records.js";
 import { handleBrokerHttpEntityWriteRoute } from "./broker-http-entity-write-routes.js";
 import { handleBrokerGuestRoute, type BrokerGuestHttpDeps } from "./broker-guest-http-routes.js";
@@ -318,6 +319,8 @@ export type BrokerHttpRouterDeps = {
   workLifecycles?: BrokerWorkLifecycleService;
   /** Design sweeps: pinned runs, calibration gates, evidence, and atomic outbox handoffs. */
   workSweeps?: BrokerWorkSweepService;
+  /** Unified multi-agent work orchestrator (`/v1/work/start`, `/v1/work/runs*`, `/v1/work/:id/cancel`). */
+  workOrchestrator?: BrokerWorkOrchestrator;
   /** Boards: a lifecycle's columns and its cards with their content. */
   boards?: BrokerBoardService;
   workRetry?: import("./broker-work-retry.js").BrokerWorkRetryService;
@@ -3214,6 +3217,76 @@ export function createBrokerHttpRouter(
       else badRequest(response, error);
     }
     return;
+  }
+
+  if (deps.workOrchestrator) {
+    const orchestrator = deps.workOrchestrator;
+    if (method === "POST" && url.pathname === "/v1/work/start") {
+      try {
+        const body = await readRequestBody<WorkPlanSpec>(request, { maxBytes: 256 * 1024 });
+        const result = await orchestrator.start(body);
+        json(response, 200, result);
+      } catch (error) {
+        const status = (error as { status?: number } | null)?.status;
+        if (typeof status === "number" && status >= 400 && status < 600) {
+          const code = (error as { code?: string } | null)?.code;
+          json(response, status, {
+            error: error instanceof Error ? error.message : String(error),
+            ...(code ? { code } : {}),
+          });
+        } else {
+          badRequest(response, error);
+        }
+      }
+      return;
+    }
+
+    if (method === "GET" && url.pathname === "/v1/work/runs") {
+      try {
+        const state = url.searchParams.get("state")?.trim() as "active" | "paused" | "completed" | "cancelled" | undefined;
+        const mode = url.searchParams.get("mode")?.trim() as WorkPlanMode | undefined;
+        json(response, 200, { runs: orchestrator.list({ state, mode }) });
+      } catch (error) {
+        badRequest(response, error);
+      }
+      return;
+    }
+
+    const runDetailMatch = /^\/v1\/work\/runs\/([^/]+)$/.exec(url.pathname);
+    if (method === "GET" && runDetailMatch) {
+      try {
+        const runId = decodeURIComponent(runDetailMatch[1]!);
+        const detail = orchestrator.detail(runId);
+        if (!detail) {
+          json(response, 404, { error: `No work run found for "${runId}".` });
+          return;
+        }
+        json(response, 200, detail);
+      } catch (error) {
+        badRequest(response, error);
+      }
+      return;
+    }
+
+    const cancelMatch = /^\/v1\/work\/([^/]+)\/cancel$/.exec(url.pathname);
+    if (method === "POST" && cancelMatch) {
+      try {
+        const id = decodeURIComponent(cancelMatch[1]!);
+        const body = await readRequestBody<{ reason?: string }>(request, { maxBytes: 16 * 1024 }).catch(
+          (): { reason?: string } => ({}),
+        );
+        const result = await orchestrator.cancel(id, body?.reason);
+        json(response, 200, result);
+      } catch (error) {
+        const status = (error as { status?: number } | null)?.status;
+        if (typeof status === "number" && status >= 400 && status < 600) {
+          json(response, status, { error: error instanceof Error ? error.message : String(error) });
+        } else {
+          badRequest(response, error);
+        }
+      }
+      return;
+    }
   }
 
   if (deps.workSweeps && (url.pathname === "/v1/work/sweeps" || url.pathname.startsWith("/v1/work/sweeps/"))) {

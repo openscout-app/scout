@@ -260,6 +260,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       const byName = new Map(tools.tools.map((t) => [t.name, t]));
 
       expect((byName.get("ask")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
+      expect((byName.get("work_start")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
       expect((byName.get("invocations_get")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
       expect((byName.get("invocations_wait")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
       expect((byName.get("show")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_SHOW_PREVIEW_APP_URI);
@@ -424,6 +425,33 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
           }
           return { generatedAt: 1700000011000, limit: 20, cursor: null, events: [] };
         },
+        startWorkPlan: async (_brokerUrl, spec) => ({
+          dryRun: Boolean(spec.dryRun),
+          workId: "work-run-mcp1",
+          runId: "run-mcp1",
+          mode: spec.mode ?? "panel",
+          title: spec.title ?? spec.brief,
+          brief: spec.brief,
+          projectPath: spec.projectPath ?? tempDir,
+          state: spec.dryRun ? "planned" : "active",
+          followUrl: "http://127.0.0.1:43120/work/work-run-mcp1",
+          topology: {
+            kind: "swarm",
+            isSwarm: true,
+            rootWorkId: "work-run-mcp1",
+            memberCount: 2,
+            activeCount: 2,
+            completedCount: 0,
+            failedCount: 0,
+            waitingCount: 0,
+            members: [],
+          },
+          workers: [
+            { index: 0, label: "codex", raw: "codex", stageRole: "worker", stageIndex: 0, resolutionSource: "runtime", harness: "codex", projectPath: tempDir, flightId: "flt-mcp-1", state: "queued" },
+            { index: 1, label: "opus", raw: "opus", stageRole: "worker", stageIndex: 0, resolutionSource: "profile", profile: "opus", harness: "claude", projectPath: tempDir, flightId: "flt-mcp-2", state: "queued" },
+          ],
+          synthesizer: null,
+        }),
       },
     });
 
@@ -480,6 +508,18 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         arguments: { path: outsidePath },
       });
       expect((vpBlocked as any).structuredContent.preview).toBeUndefined();
+
+      // 4. work_start is in default local profile and returns workId + followUrl + topology for the inline Swarm card
+      expect((byName.get("work_start")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
+      const startedRes = await client.callTool({
+        name: "work_start",
+        arguments: { brief: "Review auth middleware", workers: ["codex", "opus"] },
+      });
+      const started = (startedRes as any).structuredContent;
+      expect(started.workId).toBe("work-run-mcp1");
+      expect(started.flightId).toBe("flt-mcp-1");
+      expect(started.followUrl).toBe("http://127.0.0.1:43120/work/work-run-mcp1");
+      expect(started.topology.isSwarm).toBe(true);
     } finally {
       await client.close();
       await server.close();

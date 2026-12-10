@@ -3,7 +3,8 @@ import { boardInstructions, registerBoardApp } from "./apps/board-app.ts";
 import { resolveLocalMcpProfile, type LocalMcpProfile } from "./local-tool-profile.ts";
 import { claimedSessionHarness, claimedSessionId } from "../lib/core/broker/sender.js";
 import { createHash, randomUUID } from "node:crypto";
-import { parseRosterAddress, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS, REPLY_POINT_STANCES, resolveRuntimeProfileFromTo, validateTaskAsk, validateTaskReply, type AgentRosterTag, type ScoutTaskReply } from "@openscout/protocol";
+import { parseRosterAddress, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS, REPLY_POINT_STANCES, resolveRuntimeProfileFromTo, validateTaskAsk, validateTaskReply, WORK_PLAN_MODES, type AgentRosterTag, type ScoutTaskReply, type WorkPlanSpec, type WorkRunSummary, type WorkStartResponse } from "@openscout/protocol";
+import { requestScoutBrokerJson } from "@openscout/runtime/client";
 import { readTaskImage } from "../cli/task-image.ts";
 import { prepareDecision, readDecisionFile } from "../cli/decision-file.ts";
 import { readBrokerDecisions, renderDecisionView } from "../cli/commands/decision.ts";
@@ -761,6 +762,10 @@ type ScoutMcpDependencies = {
   readSessionBrief?: (
     input: ReadObservedSessionBriefOptions,
   ) => Promise<ObservedSessionBrief>;
+  startWorkPlan?: (
+    brokerUrl: string,
+    spec: WorkPlanSpec,
+  ) => Promise<WorkStartResponse>;
 };
 
 const flightSchema = z.object({
@@ -4098,6 +4103,42 @@ export function createScoutMcpServer(options: {
         });
       }
 
+      // Include orchestrated panel/relay workers (including planned stages & pending synthesizer).
+      let matchedWorkRun: WorkRunSummary | null = null;
+      if (rootWorkId && broker) {
+        matchedWorkRun = await aliasBrokerRequest<WorkRunSummary>(
+          `/v1/work/runs/${encodeURIComponent(rootWorkId)}`,
+        ).catch(() => null);
+      }
+      if (matchedWorkRun) {
+        const seenFlightIds = new Set(members.map((m) => m.flightId).filter(Boolean));
+        const plannedMembers = matchedWorkRun.synthesizer
+          ? [...matchedWorkRun.workers, matchedWorkRun.synthesizer]
+          : matchedWorkRun.workers;
+        for (const worker of plannedMembers) {
+          if (worker.flightId && seenFlightIds.has(worker.flightId)) continue;
+          if (worker.workId && seenMemberWorkIds.has(worker.workId)) continue;
+          if (worker.workId) seenMemberWorkIds.add(worker.workId);
+          const phase = normalizeWorkTopologyPhase(worker.state === "planned" ? "queued" : worker.state);
+          members.push({
+            flightId: worker.flightId ?? null,
+            workId: worker.workId ?? null,
+            label: worker.label,
+            agentId: worker.agentTarget ?? null,
+            harness: worker.harness ?? worker.profile ?? null,
+            role: worker.stageRole === "synthesizer" ? "synthesizer" : (worker.role ?? worker.stageRole),
+            state: worker.state,
+            phase,
+            terminal: phase === "completed" || phase === "failed" || phase === "cancelled",
+            summary: worker.summary ?? null,
+            error: worker.error ?? null,
+            startedAt: worker.startedAt ?? null,
+            completedAt: worker.completedAt ?? null,
+            durationMs: null,
+          });
+        }
+      }
+
       // Include sweep pages that don't yet have a broker flight (e.g. gated siblings waiting on calibration).
       for (const page of matchedSweep?.params.pages ?? []) {
         if (seenMemberWorkIds.has(page.workId)) continue;
@@ -6794,6 +6835,90 @@ export function createScoutMcpServer(options: {
     },
   );
   }
+
+  server.registerTool(
+    "work_start",
+    {
+      title: "Start Multi-Agent Scout Work",
+      description:
+        "Start a multi-agent or multi-step piece of Scout work (panel + optional synthesizer, sequential relay, or calibration-gated design sweep). Returns one workId, one Follow URL, and a live inline Swarm + Tail card. Pass dryRun=true to preview resolved crew/harnesses before dispatching.",
+      inputSchema: z.object({
+        brief: z.string().min(1).describe("Task brief or instructions for the swarm/relay/sweep."),
+        title: z.string().min(1).optional().describe("Optional concise title."),
+        mode: z.enum(WORK_PLAN_MODES).optional().describe("Execution shape: panel (default), relay, or sweep."),
+        workers: z.array(z.string().min(1)).optional().describe("Worker specs (crew roles, harnesses, profiles, RuntimeSpecs, or @host). Omit to auto-pick from crew.json or ready harnesses."),
+        synthesize: z.union([z.string().min(1), z.literal(false)]).optional().describe("Synthesizer target for panel fan-in, or false to disable synthesis."),
+        projectPath: z.string().min(1).optional().describe("Project root path (defaults to current directory)."),
+        representativePage: z.string().min(1).optional().describe("Representative route for sweep mode."),
+        pages: z.array(z.string().min(1)).optional().describe("Routes for sweep mode."),
+        lifecycle: z.string().min(1).optional().describe("Optional lifecycle preset id."),
+        channel: z.string().min(1).optional(),
+        role: z.string().min(1).optional(),
+        lead: z.string().min(1).optional(),
+        requestId: z.string().min(1).max(256).optional().describe("Idempotency key for safe retries."),
+        dryRun: z.boolean().optional().describe("Resolve workers and preview plan without dispatching."),
+        currentDirectory: z.string().optional(),
+      }).strict(),
+      annotations: {
+        readOnlyHint: false,
+        idempotentHint: false,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+      _meta: SCOUT_FLIGHT_TAIL_TOOL_META,
+    },
+    async (input) => {
+      const resolvedCurrentDirectory = resolveToolCurrentDirectory(
+        input.currentDirectory,
+        options.defaultCurrentDirectory,
+      );
+      const brokerUrl = deps.resolveBrokerUrl();
+      const spec: WorkPlanSpec = {
+        brief: input.brief.trim(),
+        projectPath: input.projectPath?.trim() || resolvedCurrentDirectory,
+        ...(input.title ? { title: input.title } : {}),
+        ...(input.mode ? { mode: input.mode } : {}),
+        ...(input.workers?.length ? { workers: input.workers } : {}),
+        ...(input.synthesize !== undefined ? { synthesize: input.synthesize } : {}),
+        ...(input.representativePage ? { representativePage: input.representativePage } : {}),
+        ...(input.pages?.length ? { pages: input.pages } : {}),
+        ...(input.lifecycle ? { lifecycle: input.lifecycle } : {}),
+        ...(input.channel ? { channel: input.channel } : {}),
+        ...(input.role ? { role: input.role } : {}),
+        ...(input.lead ? { lead: input.lead } : {}),
+        ...(input.requestId ? { requestId: input.requestId } : {}),
+        ...(input.dryRun ? { dryRun: true } : {}),
+      };
+      const result = deps.startWorkPlan
+        ? await deps.startWorkPlan(brokerUrl, spec)
+        : await requestScoutBrokerJson<WorkStartResponse>(brokerUrl, "/v1/work/start", {
+            method: "POST",
+            body: spec,
+            signal: AbortSignal.timeout(30_000),
+          });
+      const firstFlightId = result.workers.find((w) => w.flightId)?.flightId ?? null;
+      const structuredContent = {
+        ...result,
+        flightId: firstFlightId,
+        workUrl: result.followUrl,
+      };
+      const workerLines = result.workers.map((w, i) =>
+        `  ${i + 1}. ${w.label}${w.flightId ? ` (${w.flightId})` : ""} — ${w.state}`,
+      );
+      if (result.synthesizer) {
+        workerLines.push(`  -> ${result.synthesizer.label} — ${result.synthesizer.state}`);
+      }
+      const text = [
+        `${result.dryRun ? "Dry-run plan" : "Started"} ${result.workId} (${result.mode} · ${result.topology.kind})`,
+        `Follow: ${result.followUrl}`,
+        ...workerLines,
+      ].join("\n");
+      return {
+        content: [{ type: "text" as const, text }],
+        structuredContent,
+      };
+    },
+  );
 
   server.registerTool(
     "invocations_get",

@@ -287,7 +287,11 @@ import { ThreadEventPlane } from "./thread-events.js";
 import { invokeA2AHttpEndpoint } from "./a2a-http-endpoint.js";
 import { BrokerWorkLifecycleService, WorkLifecycleRegistry, placeRuntimeChange, workLifecycleDirectory } from "./broker-work-lifecycles.js";
 import { BrokerWorkSweepService } from "./broker-work-sweeps.js";
+import { BrokerWorkOrchestrator } from "./broker-work-orchestrator.js";
 import { DesignSweepCoordinator } from "./vercel-board/design-sweep.js";
+import { WorkRunStore } from "./work-evidence.js";
+import { loadCrewState, resolveCrewRoleForAsk } from "./crew.js";
+import { loadHarnessCatalogSnapshot } from "./harness-catalog.js";
 import { BrokerDerivedRecordService } from "./broker-derived-records.js";
 import { BrokerBoardService } from "./broker-boards.js";
 import { ensureOpenScoutCleanSlateSync, resolveOpenScoutSupportPaths, controlPlaneArchiveDirectory } from "./support-paths.js";
@@ -1899,6 +1903,7 @@ const taskReadyNotifier = new TaskReadyNotifier({
   }),
   workIdFor: (invocation) => workItemStore.workIdForInvocation(invocation),
 });
+let workOrchestrator: BrokerWorkOrchestrator | undefined;
 const flightLifecycleService = new BrokerFlightLifecycleService({
   runtime,
   journal,
@@ -1953,6 +1958,10 @@ const flightLifecycleService = new BrokerFlightLifecycleService({
     })
       .then((run) => { if (run) for (const line of describeTaskCallbackRun(invocation.id, run)) console.log(line); })
       .catch((error) => console.error("[openscout-runtime] task callback failed", error));
+    if (workOrchestrator) {
+      void workOrchestrator.onTerminalFlight(flight, invocation)
+        .catch((error) => console.error("[openscout-runtime] work orchestrator advance failed", error));
+    }
     // Role lifecycle (orchestrator post_ask_summary, etc.). Best-effort; never
     // fail the flight record path. Uses a short-lived SQLite connection so we
     // don't hold the projection store lock.
@@ -5077,9 +5086,90 @@ const workSweeps = routeAliasDatabase
   )
   : undefined;
 
+async function cancelWorkPlanFlight(flightId: string, reason: string): Promise<boolean> {
+  const flight = journal.getFlight(flightId);
+  if (!flight || isTerminalFlightState(flight.state)) return false;
+  const invocation = knownInvocations.get(flight.invocationId) ?? journal.getInvocation(flight.invocationId);
+  const stillThisFlight = () => {
+    const current = journal.getCurrentFlightForInvocation(flight.invocationId);
+    return Boolean(current?.id === flight.id && !isTerminalFlightState(current.state));
+  };
+  await persistFlight({
+    ...flight,
+    state: "cancelled",
+    completedAt: Date.now(),
+    error: reason,
+    summary: reason,
+  }, stillThisFlight);
+  const current = journal.getCurrentFlightForInvocation(flight.invocationId);
+  if (invocation && current?.id === flight.id && current.state === "cancelled") {
+    await interruptFlightSession(invocation, flight).catch(() => {});
+  }
+  return current?.id === flight.id && current.state === "cancelled";
+}
+
+workOrchestrator = routeAliasDatabase
+  ? new BrokerWorkOrchestrator({
+      nodeId,
+      operatorActorId,
+      runs: new WorkRunStore(routeAliasDatabase),
+      workSweeps,
+      acceptDelivery: (request) => deliveryAcceptanceService.accept(request),
+      cancelFlight: cancelWorkPlanFlight,
+      upsertWorkItem: async (record) => { await recordCollaborationDurably(record); },
+      getWorkItem: (workId) => runtime.collaborationRecord(workId),
+      getFlight: (flightId) => journal.getFlight(flightId) ?? runtime.flight(flightId),
+      readFlightReply: async (flight) => {
+        const msgId = typeof flight.metadata?.taskFinalReplyMessageId === "string"
+          ? flight.metadata.taskFinalReplyMessageId
+          : null;
+        if (msgId) {
+          const msg = await readMessageRecord(runtime.peek().messages, msgId);
+          if (msg?.body?.trim()) return msg.body.trim();
+        }
+        return flight.output?.trim() || flight.summary?.trim() || null;
+      },
+      resolveCrewRole: async (role, projectPath) => {
+        const resolved = await resolveCrewRoleForAsk(role, { projectRoot: projectPath });
+        if (!resolved.ok) return null;
+        return {
+          role: resolved.role,
+          harness: resolved.selectedSpec.harness,
+          model: resolved.selectedSpec.model ?? null,
+          reasoningEffort: resolved.selectedSpec.reasoningEffort ?? null,
+          host: resolved.selectedHost ?? null,
+        };
+      },
+      listConfiguredCrewRoles: async (projectPath) => {
+        const state = loadCrewState({ projectRoot: projectPath });
+        const out: Array<{ role: string; harness: string; model?: string | null; reasoningEffort?: string | null; host?: string | null }> = [];
+        for (const role of Object.keys(state.roles)) {
+          const resolved = await resolveCrewRoleForAsk(role, { state, projectRoot: projectPath });
+          if (resolved.ok) {
+            out.push({
+              role: resolved.role,
+              harness: resolved.selectedSpec.harness,
+              model: resolved.selectedSpec.model ?? null,
+              reasoningEffort: resolved.selectedSpec.reasoningEffort ?? null,
+              host: resolved.selectedHost ?? null,
+            });
+          }
+        }
+        return out;
+      },
+      listReadyHarnesses: async () => {
+        const snap = await loadHarnessCatalogSnapshot();
+        return snap.entries
+          .filter((entry) => entry.readinessReport.ready && entry.readinessReport.installed)
+          .map((entry) => String(entry.sessionDefaults?.defaultHarness ?? entry.harness));
+      },
+    })
+  : undefined;
+
 const routeRequest = createBrokerHttpRouter({
   workLifecycles,
   workSweeps,
+  workOrchestrator,
   boards,
   workRetry,
   derivedRecords,

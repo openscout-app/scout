@@ -20,7 +20,7 @@ export const SCOUT_MCP_APP_BACKING_TOOLS = [
 // the runtime uses them for Claude's launch allowlist. Not the hosted mcp:core tier.
 export const SCOUT_MCP_LOCAL_DEFAULT_TOOLS = [
   "whoami", "feedback_send", "hosts_list", "agents_search", "agents_resolve",
-  "ask", "reply", "current_reply_context", "invocations_get", "invocations_wait",
+  "ask", "work_start", "reply", "current_reply_context", "invocations_get", "invocations_wait",
   "messages_inbox", "messages_channel", "broker_feed", "attachments_read", "show",
   "rooms_convene", "rooms_convene_status", "rooms_read", "rooms_say",
   "session_attach_current", "sessions_radar", "session_peek",
