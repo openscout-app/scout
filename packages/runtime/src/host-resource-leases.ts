@@ -1,4 +1,5 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { readFileSync } from "node:fs";
 import type { ControlPlaneSqliteTransactionalDatabase } from "./sqlite-adapter.js";
 
 export const HOST_RESOURCE_LEASES_SQLITE_SCHEMA = `
@@ -80,7 +81,13 @@ export interface HostResourceLeaseManagerOptions {
   /** Unique identifier for the current runtime boot (defaults to random UUID). */
   bootId?: string;
   now?: () => number;
-  /** Wall-clock jump threshold treated as laptop sleep/suspend. Default: 30s. */
+  /**
+   * Monotonic clock that pauses during host suspend/sleep (defaults to
+   * `Math.round(process.uptime() * 1_000)`). Sleep is detected only when
+   * wall-clock delta exceeds monotonic delta by `sleepGapThresholdMs`.
+   */
+  monotonicNow?: () => number;
+  /** Wall-clock vs monotonic-clock drift threshold treated as host sleep. Default: 30s. */
   sleepGapThresholdMs?: number;
   processInspector?: HostProcessInspector;
 }
@@ -165,19 +172,57 @@ function hashToken(token: string): string {
   return createHash("sha256").update(token).digest("hex");
 }
 
+function readLinuxProcStartToken(pgid: number): string | null {
+  try {
+    const stat = readFileSync(`/proc/${pgid}/stat`, "utf8");
+    const closeParen = stat.lastIndexOf(")");
+    if (closeParen < 0) return null;
+    const fields = stat.slice(closeParen + 2).trim().split(/\s+/);
+    const startTimeTicks = fields[19];
+    return startTimeTicks ? `proc:${pgid}:${startTimeTicks}` : null;
+  } catch {
+    return null;
+  }
+}
+
 function defaultProcessInspector(): HostProcessInspector {
   return {
-    isProcessGroupAlive(pgid: number): boolean {
+    isProcessGroupAlive(pgid: number, pidStartToken: string | null): boolean {
       if (!Number.isInteger(pgid) || pgid <= 0) return false;
       try {
         process.kill(-pgid, 0);
-        return true;
       } catch (error) {
         return (error as NodeJS.ErrnoException).code === "EPERM";
       }
+      // On Linux with /proc, a mismatched kernel starttime proves PID reuse (original exited).
+      if (pidStartToken) {
+        const linuxToken = readLinuxProcStartToken(pgid);
+        if (linuxToken !== null && linuxToken !== pidStartToken) {
+          return false;
+        }
+      }
+      return true;
     },
-    terminateProcessGroup(pgid: number): boolean {
+    terminateProcessGroup(pgid: number, pidStartToken: string | null): boolean {
       if (!Number.isInteger(pgid) || pgid <= 0) return true;
+      try {
+        process.kill(-pgid, 0);
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code === "ESRCH";
+      }
+      // Fail closed: never signal a process group unless ownership is verified.
+      if (!pidStartToken) {
+        return false;
+      }
+      const linuxToken = readLinuxProcStartToken(pgid);
+      if (linuxToken === null) {
+        // Without /proc (e.g. macOS) or a custom verified inspector, refuse to signal blindly.
+        return false;
+      }
+      if (linuxToken !== pidStartToken) {
+        // Kernel starttime differs: the original process exited and the PID was recycled.
+        return true;
+      }
       try {
         process.kill(-pgid, "SIGTERM");
       } catch (error) {
@@ -208,9 +253,11 @@ function defaultProcessInspector(): HostProcessInspector {
 export class HostResourceLeaseManager {
   readonly bootId: string;
   private readonly now: () => number;
+  private readonly monotonicNow: () => number;
   private readonly sleepGapThresholdMs: number;
   private readonly processInspector: HostProcessInspector;
-  private lastTickAt: number;
+  private lastWallAt: number;
+  private lastMonotonicAt: number;
 
   constructor(
     private readonly database: ControlPlaneSqliteTransactionalDatabase,
@@ -218,9 +265,11 @@ export class HostResourceLeaseManager {
   ) {
     this.bootId = options.bootId?.trim() || `boot-${randomUUID()}`;
     this.now = options.now ?? Date.now;
+    this.monotonicNow = options.monotonicNow ?? (() => Math.round(process.uptime() * 1_000));
     this.sleepGapThresholdMs = options.sleepGapThresholdMs ?? DEFAULT_SLEEP_GAP_THRESHOLD_MS;
     this.processInspector = options.processInspector ?? defaultProcessInspector();
-    this.lastTickAt = this.now();
+    this.lastWallAt = this.now();
+    this.lastMonotonicAt = this.monotonicNow();
   }
 
   private readRow(resource: string, slot: string): LeaseRow | null {
@@ -250,23 +299,29 @@ export class HostResourceLeaseManager {
   }
 
   /**
-   * Detects a wall-clock sleep/suspend jump since the last tick and extends all
-   * currently active leases owned by this boot by the sleep delta so lid-open
-   * does not trigger false expiry storms.
+   * Detects a real host sleep/suspend interval by comparing wall-clock delta
+   * against monotonic-clock delta, and extends ONLY leases owned by this boot
+   * that were still live when the suspend interval began. An idle manager
+   * without host suspend never resurrects expired leases.
    */
   extendActiveLeasesIfSlept(): number {
     const now = this.now();
-    const delta = now - this.lastTickAt;
-    this.lastTickAt = now;
-    if (delta <= this.sleepGapThresholdMs) return 0;
+    const mono = this.monotonicNow();
+    const wallDelta = now - this.lastWallAt;
+    const monoDelta = Math.max(0, mono - this.lastMonotonicAt);
+    const sleepDelta = wallDelta - monoDelta;
+    this.lastWallAt = now;
+    this.lastMonotonicAt = mono;
+    if (sleepDelta <= this.sleepGapThresholdMs) return 0;
+    const sleepStartedAt = now - sleepDelta;
     this.database.transaction(() => {
       this.database.query(`
         UPDATE host_resource_leases
         SET lease_expires_at = lease_expires_at + ?1, updated_at = ?2
-        WHERE state = 'active' AND boot_id = ?3
-      `).run(delta, now, this.bootId);
+        WHERE state = 'active' AND boot_id = ?3 AND lease_expires_at > ?4
+      `).run(sleepDelta, now, this.bootId, sleepStartedAt);
     })();
-    return delta;
+    return sleepDelta;
   }
 
   observe(ref: HostResourceSlotRef): HostResourceObservation | null {

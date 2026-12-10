@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 
 import { migrateControlPlaneDatabaseSchema } from "./control-plane-migrations.js";
 import {
@@ -11,18 +11,23 @@ import {
 
 function createFixture(options: { initialNow?: number; bootId?: string; processInspector?: HostProcessInspector } = {}) {
   let clock = options.initialNow ?? 1_700_000_000_000;
+  let monotonic = 10_000;
   const db = new Database(":memory:");
   migrateControlPlaneDatabaseSchema(db);
   const manager = new HostResourceLeaseManager(db, {
     bootId: options.bootId ?? "boot-a",
     now: () => clock,
+    monotonicNow: () => monotonic,
     processInspector: options.processInspector,
   });
   return {
     db,
     manager,
     now: () => clock,
-    advance(ms: number) { clock += ms; },
+    /** Normal elapsed time (both wall and monotonic clocks advance together). */
+    advance(ms: number) { clock += ms; monotonic += ms; },
+    /** Real host suspend (wall clock advances while monotonic uptime pauses). */
+    sleep(ms: number) { clock += ms; },
   };
 }
 
@@ -110,26 +115,72 @@ test("fences release and renew by generation + token so a stale waking worker ne
   expect(manager.observe({ resource: "capture:screen", slot: "default" })?.ownerStepId).toBe("step-b");
 });
 
-test("extends active leases across laptop sleep gaps instead of falsely reclaiming them on wake", () => {
-  const { manager, advance } = createFixture();
-  const grant = manager.acquire(
+test("extends active leases across laptop sleep gaps without resurrecting already-expired grants during idle periods", () => {
+  const { manager, advance, sleep } = createFixture();
+  const shortGrant = manager.acquire(
+    { resource: "capture:screen", slot: "default" },
+    { ownerRunId: "run-1", ownerStepId: "step-short", ttlMs: 1_000 },
+  );
+  // Idle for 31s (no OS suspend): shortGrant MUST expire and NOT be resurrected.
+  advance(31_000);
+  expect(manager.observe({ resource: "capture:screen", slot: "default" })?.state).toBe("expired");
+  const idleSweep = manager.reclaimExpired();
+  expect(idleSweep.extendedForSleepMs).toBe(0);
+  expect(idleSweep.reclaimed).toEqual([{ resource: "capture:screen", slot: "default" }]);
+  expect(() => manager.authorize(shortGrant)).toThrow(HostResourceLeaseError);
+
+  // Now acquire a 60s grant and simulate an already-expired 1s grant before a 15-minute host sleep.
+  const deadBeforeSleep = manager.acquire(
+    { resource: "capture:screen", slot: "default" },
+    { ownerRunId: "run-1", ownerStepId: "step-dead", ttlMs: 1_000 },
+  );
+  const liveBeforeSleep = manager.acquire(
     { resource: "port:devserver", slot: "43122" },
     { ownerRunId: "run-1", ownerStepId: "step-dev", ttlMs: 60_000 },
   );
-
-  // Laptop sleeps for 15 minutes (wall clock jumps 900s > 30s sleep gap threshold)
-  advance(900_000);
+  advance(2_000); // deadBeforeSleep expires BEFORE sleep begins; liveBeforeSleep still has 58s left.
+  sleep(900_000); // Laptop sleeps for 15 minutes (wall clock jumps 900s while monotonic pauses).
 
   const sweep = manager.reclaimExpired();
   expect(sweep.extendedForSleepMs).toBe(900_000);
-  expect(sweep.reclaimed).toEqual([]);
-  expect(() => manager.authorize(grant)).not.toThrow();
+  expect(sweep.reclaimed).toEqual([{ resource: "capture:screen", slot: "default" }]);
+  expect(() => manager.authorize(deadBeforeSleep)).toThrow(HostResourceLeaseError);
+  expect(() => manager.authorize(liveBeforeSleep)).not.toThrow();
 
-  // Another worker still cannot steal the active port right after wake
+  // Another worker still cannot steal the active port right after wake.
   expect(() => manager.acquire(
     { resource: "port:devserver", slot: "43122" },
     { ownerRunId: "run-1", ownerStepId: "step-other", ttlMs: 30_000 },
   )).toThrow(/held by step-dev/);
+});
+
+test("default process inspector refuses to kill an unverified detached process group on reclaim", () => {
+  const signalsSent: Array<{ pid: number; signal: string | number | undefined }> = [];
+  const killSpy = spyOn(process, "kill").mockImplementation(((pid: number, signal?: string | number) => {
+    signalsSent.push({ pid, signal });
+    if (pid === -42420 && signal === 0) return true;
+    throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+  }) as typeof process.kill);
+
+  try {
+    const { manager, advance } = createFixture();
+    const grant = manager.acquire(
+      { resource: "port:devserver", slot: "43998" },
+      { ownerRunId: "run-1", ownerStepId: "step-dev", ttlMs: 1_000 },
+    );
+    manager.attachProcess(grant, { ownerPgid: 42420, pidStartToken: "deliberately-wrong-token" });
+    advance(5_000);
+
+    const sweep = manager.reclaimExpired();
+    expect(sweep.reclaimed).toEqual([]);
+    expect(sweep.blockedByLiveProcess).toEqual([
+      { resource: "port:devserver", slot: "43998", ownerPgid: 42420 },
+    ]);
+    // Verify no termination signal (SIGTERM/SIGKILL) was ever sent to the unverified process group.
+    expect(signalsSent.filter((call) => call.signal !== 0)).toEqual([]);
+  } finally {
+    killSpy.mockRestore();
+  }
 });
 
 test("verifies detached process group + start token before reclaiming expired slots and never kills a recycled PID", () => {
