@@ -866,3 +866,293 @@ export const DEFAULT_WORK_LIFECYCLE: WorkLifecycle = {
     { from: "dropped", to: "backlog", name: "Restore" },
   ],
 };
+
+export const DESIGN_SWEEP_WORK_LIFECYCLE: WorkLifecycle = {
+  schema: WORK_LIFECYCLE_SCHEMA,
+  id: "scout.design-sweep",
+  name: "Design Sweep",
+  version: 1,
+  maxRounds: 5,
+  description: "Multi-page visual redesign with a representative page calibration gate, memoized capture and check steps, and serial integration.",
+  stations: [
+    { id: "inventory", name: "Inventory", state: "open", primary: true, purpose: "Pages inventoried with baseline before screenshots." },
+    { id: "ready", name: "Ready", state: "open", purpose: "Sibling pages queued until the representative page calibration gate opens." },
+    {
+      id: "authoring",
+      name: "Authoring",
+      state: "working",
+      primary: true,
+      purpose: "Agent edits the page in an isolated worktree and commits.",
+      rules: [
+        { id: "sweep-authoring-owner", check: { kind: "mover_is_owner" }, effect: "hold", message: "Only the owner starts authoring. Claim it first." },
+      ],
+      steps: [
+        {
+          id: "author",
+          kind: "agent_turn",
+          produces: ["commit"],
+          replayPolicy: "reconcile_only",
+          maxAttempts: 1,
+          instructions: "Apply the brief (and approved direction when present) in an isolated worktree and commit the changes.",
+        },
+      ],
+    },
+    {
+      id: "verifying",
+      name: "Verifying",
+      state: "working",
+      purpose: "Capture updated screenshots and run checks under host resource leases.",
+      rules: [
+        { id: "sweep-commit-current", check: { kind: "evidence_current", evidence: "commit" }, effect: "hold", message: "Commit current round changes before verification." },
+      ],
+      steps: [
+        {
+          id: "capture",
+          kind: "capture",
+          produces: ["screenshot.after"],
+          resources: ["port:devserver", "capture:screen"],
+          replayPolicy: "safe",
+          maxAttempts: 3,
+          instructions: "Capture the updated page screenshot against the frozen capture settings.",
+        },
+        {
+          id: "check",
+          kind: "check",
+          needs: ["capture"],
+          produces: ["check_result"],
+          replayPolicy: "safe",
+          maxAttempts: 3,
+          instructions: "Run deterministic layout, typecheck, and visual verification checks.",
+        },
+      ],
+    },
+    {
+      id: "waiting",
+      name: "Waiting",
+      state: "waiting",
+      primary: true,
+      purpose: "Blocked on a named dependency or operator input.",
+      rules: [
+        { id: "sweep-waiting-blocker", check: { kind: "has_waiting_on" }, effect: "deny", message: "Say what the page is waiting on." },
+      ],
+    },
+    {
+      id: "review",
+      name: "Review",
+      state: "review",
+      primary: true,
+      purpose: "Visual comparison ready for operator approval or revision.",
+      rules: [
+        { id: "sweep-review-screenshot", check: { kind: "evidence_current", evidence: "screenshot.after" }, effect: "hold", message: "Capture a fresh screenshot for the current round before review." },
+        { id: "sweep-review-checks", check: { kind: "evidence_current", evidence: "check_result" }, effect: "hold", message: "Run verification checks for the current round before review." },
+      ],
+      steps: [
+        {
+          id: "approve",
+          kind: "operator_gate",
+          produces: ["approval"],
+          replayPolicy: "reconcile_only",
+          maxAttempts: 1,
+          instructions: "Review the before and after comparison and approve or request a revision.",
+        },
+      ],
+    },
+    {
+      id: "approved",
+      name: "Approved",
+      state: "review",
+      purpose: "Approved for the current round and queued for serial integration.",
+      rules: [
+        { id: "sweep-approval-matches-round", check: { kind: "approval_matches_round" }, effect: "deny", message: "Approval must match the current round proof digest." },
+      ],
+    },
+    {
+      id: "integrating",
+      name: "Integrating",
+      state: "working",
+      purpose: "Serial integration under the repository integration lock.",
+      rules: [
+        { id: "sweep-integrate-deps", check: { kind: "dependencies_settled" }, effect: "hold", message: "Wait for upstream dependencies to settle before integrating." },
+      ],
+      steps: [
+        {
+          id: "integrate",
+          kind: "integrate",
+          produces: ["branch", "commit"],
+          resources: ["repo:integrate"],
+          replayPolicy: "reconcile_only",
+          maxAttempts: 1,
+          instructions: "Merge the approved branch serially under the repository integration lock.",
+        },
+      ],
+    },
+    {
+      id: "done",
+      name: "Done",
+      state: "done",
+      primary: true,
+      purpose: "Integrated and verified.",
+      rules: [
+        { id: "sweep-done-children", check: { kind: "children_settled" }, effect: "hold", message: "Settle all child pages before closing the sweep." },
+      ],
+    },
+    {
+      id: "dropped",
+      name: "Dropped",
+      state: "cancelled",
+      primary: true,
+      purpose: "Excluded from this sweep.",
+      rules: [
+        { id: "sweep-dropped-reason", check: { kind: "has_note" }, effect: "deny", message: "Say why this page is dropped." },
+      ],
+    },
+  ],
+  transitions: [
+    { from: "inventory", to: "authoring", name: "Start representative page" },
+    { from: "inventory", to: "ready", name: "Queue sibling page" },
+    {
+      from: "ready",
+      to: "authoring",
+      name: "Start sibling page",
+      rules: [
+        { id: "sweep-calibration-gate", check: { kind: "gate_open", gate: "calibration_approved" }, effect: "hold", message: "Wait for the representative page calibration gate to open." },
+      ],
+    },
+    { from: "authoring", to: "verifying" },
+    { from: "authoring", to: "waiting" },
+    { from: "waiting", to: "authoring" },
+    { from: "verifying", to: "authoring", name: "Fix failed checks" },
+    { from: "verifying", to: "review" },
+    { from: "review", to: "authoring", name: "Request revision" },
+    { from: "review", to: "approved", name: "Approve" },
+    { from: "approved", to: "integrating" },
+    { from: "integrating", to: "done" },
+    { from: "integrating", to: "authoring", name: "Resolve integration conflict" },
+    { from: "*", to: "dropped" },
+    { from: "dropped", to: "inventory", name: "Restore" },
+  ],
+};
+
+export const DEV_REVIEW_WORK_LIFECYCLE: WorkLifecycle = {
+  schema: WORK_LIFECYCLE_SCHEMA,
+  id: "scout.dev-review",
+  name: "Dev Review",
+  version: 1,
+  maxRounds: 5,
+  description: "Engineering workflow with memoized verification checks and operator review rounds.",
+  stations: [
+    { id: "backlog", name: "Backlog", state: "open", purpose: "Captured, not yet planned." },
+    { id: "ready", name: "Ready", state: "open", primary: true, purpose: "Planned and ready to pick up." },
+    {
+      id: "authoring",
+      name: "Authoring",
+      state: "working",
+      primary: true,
+      purpose: "Agent implements the change in an isolated worktree.",
+      rules: [
+        { id: "dev-authoring-owner", check: { kind: "mover_is_owner" }, effect: "hold", message: "Only the owner starts authoring. Claim it first." },
+      ],
+      steps: [
+        {
+          id: "author",
+          kind: "agent_turn",
+          produces: ["commit"],
+          replayPolicy: "reconcile_only",
+          maxAttempts: 1,
+          instructions: "Implement the requested change in an isolated worktree and commit.",
+        },
+      ],
+    },
+    {
+      id: "verifying",
+      name: "Verifying",
+      state: "working",
+      purpose: "Run deterministic tests and checks against the committed head.",
+      rules: [
+        { id: "dev-commit-current", check: { kind: "evidence_current", evidence: "commit" }, effect: "hold", message: "Commit current round changes before running checks." },
+      ],
+      steps: [
+        {
+          id: "check",
+          kind: "check",
+          produces: ["check_result"],
+          replayPolicy: "safe",
+          maxAttempts: 3,
+          instructions: "Run tests, lint, and typecheck against the committed head.",
+        },
+      ],
+    },
+    {
+      id: "waiting",
+      name: "Waiting",
+      state: "waiting",
+      primary: true,
+      purpose: "Blocked on something named.",
+      rules: [
+        { id: "dev-waiting-blocker", check: { kind: "has_waiting_on" }, effect: "deny", message: "Say what it is waiting on." },
+      ],
+    },
+    {
+      id: "review",
+      name: "Review",
+      state: "review",
+      primary: true,
+      purpose: "Diff and checks ready for review.",
+      rules: [
+        { id: "dev-review-checks", check: { kind: "evidence_current", evidence: "check_result" }, effect: "hold", message: "Run checks for the current round before review." },
+      ],
+      steps: [
+        {
+          id: "approve",
+          kind: "operator_gate",
+          produces: ["approval"],
+          replayPolicy: "reconcile_only",
+          maxAttempts: 1,
+          instructions: "Review the diff and check results, then approve or request revision.",
+        },
+      ],
+    },
+    {
+      id: "done",
+      name: "Done",
+      state: "done",
+      primary: true,
+      purpose: "Approved and delivered.",
+      rules: [
+        { id: "dev-done-approval", check: { kind: "approval_matches_round" }, effect: "hold", message: "Approval must match the current round before closing." },
+        { id: "dev-done-children", check: { kind: "children_settled" }, effect: "hold", message: "Settle the sub-items first." },
+      ],
+    },
+    {
+      id: "dropped",
+      name: "Dropped",
+      state: "cancelled",
+      primary: true,
+      purpose: "Not doing it.",
+      rules: [
+        { id: "dev-dropped-reason", check: { kind: "has_note" }, effect: "deny", message: "Say why it is dropped." },
+      ],
+    },
+  ],
+  transitions: [
+    { from: "backlog", to: "ready" },
+    { from: "ready", to: "backlog" },
+    { from: "backlog", to: "authoring" },
+    { from: "ready", to: "authoring" },
+    { from: "authoring", to: "waiting" },
+    { from: "waiting", to: "authoring" },
+    { from: "authoring", to: "verifying" },
+    { from: "verifying", to: "authoring", name: "Fix failed checks" },
+    { from: "verifying", to: "review" },
+    { from: "review", to: "authoring", name: "Request revision" },
+    { from: "review", to: "done", name: "Approve and close" },
+    { from: "*", to: "dropped" },
+    { from: "dropped", to: "backlog", name: "Restore" },
+  ],
+};
+
+export const BUILTIN_WORK_LIFECYCLES: readonly WorkLifecycle[] = [
+  DEFAULT_WORK_LIFECYCLE,
+  DESIGN_SWEEP_WORK_LIFECYCLE,
+  DEV_REVIEW_WORK_LIFECYCLE,
+];

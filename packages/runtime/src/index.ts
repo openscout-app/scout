@@ -6,6 +6,12 @@ export * from "./schema.js";
 export * from "./work-evidence.js";
 export * from "./host-resource-leases.js";
 export * from "./work-step-runner.js";
+export * from "./vercel-board/design-sweep.js";
+export {
+  WorkLifecycleError,
+  WorkLifecycleRegistry,
+  workLifecycleDirectory,
+} from "./broker-work-lifecycles.js";
 export * from "./assigned-roles-store.js";
 export * from "./role-lifecycle.js";
 export * from "./service.js";

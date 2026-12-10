@@ -317,6 +317,20 @@ export class WorkRunStore {
     })();
   }
 
+  /** Merges a JSON patch into `work_runs.params_json` inside a transaction. */
+  updateRunParams(runId: string, patch: Record<string, unknown>): WorkRunRecord {
+    return this.database.transaction(() => {
+      const existing = this.getRun(runId);
+      if (!existing) throw new Error(`Work run not found: ${runId}`);
+      const merged = { ...existing.params, ...patch };
+      const now = this.now();
+      this.database.query(
+        "UPDATE work_runs SET params_json = ?1, updated_at = ?2 WHERE id = ?3",
+      ).run(JSON.stringify(merged), now, runId);
+      return this.getRun(runId)!;
+    })();
+  }
+
   /**
    * Increments `failure_count` and trips the deterministic circuit breaker
    * (`state = 'paused'`) once `failure_count >= max_failures`.

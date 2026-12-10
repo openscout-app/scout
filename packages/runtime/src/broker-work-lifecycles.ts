@@ -13,6 +13,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFile
 import { join } from "node:path";
 
 import {
+  BUILTIN_WORK_LIFECYCLES,
   DEFAULT_WORK_LIFECYCLE,
   WORK_REVISION_METADATA_KEY,
   type BoardPage,
@@ -124,7 +125,9 @@ export class WorkLifecycleRegistry {
   private readonly entries = new Map<string, RegistryEntry>();
 
   constructor(private readonly directory?: string, warn: (message: string) => void = () => {}) {
-    this.put(DEFAULT_WORK_LIFECYCLE, true);
+    for (const builtIn of BUILTIN_WORK_LIFECYCLES) {
+      this.put(builtIn, true);
+    }
     if (!directory || !existsSync(directory)) return;
     for (const name of readdirSync(directory).filter((n) => n.endsWith(".json")).sort()) {
       try {

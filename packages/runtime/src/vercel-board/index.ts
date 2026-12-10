@@ -3,6 +3,7 @@ export * from "./connection.js";
 export * from "./control.js";
 export * from "./credential.js";
 export * from "./custody.js";
+export * from "./design-sweep.js";
 export * from "./follower.js";
 export * from "./runtime-lock.js";
 export * from "./outbox.js";

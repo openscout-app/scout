@@ -66,7 +66,13 @@ async function setup(records: CollaborationRecord[]) {
 describe("boards", () => {
   test("lists one board per lifecycle and marks the default", async () => {
     const { boards } = await setup([]);
-    expect(boards.list()).toEqual({ boards: [{ id: "scout.default", name: "Default", version: 1, isDefault: true }] });
+    expect(boards.list()).toEqual({
+      boards: [
+        { id: "scout.default", name: "Default", version: 1, isDefault: true },
+        { id: "scout.design-sweep", name: "Design Sweep", version: 1, isDefault: false },
+        { id: "scout.dev-review", name: "Dev Review", version: 1, isDefault: false },
+      ],
+    });
   });
 
   test("a board carries its columns, transitions and each card's content", async () => {
