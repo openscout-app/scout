@@ -356,6 +356,7 @@ const expectedRouteInventory = [
   "POST /v1/pairing/detach",
   "POST /v1/permissions/decide",
   "POST /v1/permissions/history/rule",
+  "POST /v1/permissions/hold",
   "POST /v1/permissions/mode",
   "POST /v1/permissions/native",
   "POST /v1/permissions/native/output",

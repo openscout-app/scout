@@ -70,9 +70,25 @@ export type ContinuationPolicyFile = {
   permissions?: Partial<PermissionRuleSet>;
   /** The mode outside every grant. Only an explicit `auto` changes `default`. */
   defaultMode?: PermissionMode;
+  /** Grace window (ms) before Turbo auto-approves novel/reviewable calls. 0 = instant. */
+  autoApplyDelayMs?: number;
+  /** Let Jev (TypeSafe System-1 classifier) triage novel/gray-zone calls. Default false. */
+  jevClassifier?: boolean;
   /** Escalation signals turned off, everywhere or for some projects. Every one is on by default. */
   signals?: PermissionSignalSettings;
 };
+
+export const MIN_AUTO_APPLY_DELAY_MS = 1_000;
+export const MAX_AUTO_APPLY_DELAY_MS = 60_000;
+export const DEFAULT_AUTO_APPLY_DELAY_MS = 8_000;
+
+export function normalizeAutoApplyDelayMs(raw: unknown): number | undefined {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return undefined;
+  const rounded = Math.round(raw);
+  if (rounded === 0) return 0;
+  if (rounded < MIN_AUTO_APPLY_DELAY_MS || rounded > MAX_AUTO_APPLY_DELAY_MS) return undefined;
+  return rounded;
+}
 
 export type ContinuationPaneScope = {
   herdrSession: string;
@@ -140,15 +156,21 @@ export function parseContinuationPolicy(raw: unknown): ContinuationPolicyFile {
   }
   const permissions = parsePermissionLists(record.permissions);
   const signals = parsePermissionSignalSettings(record.signals);
-  const defaultMode = record.permissions && typeof record.permissions === "object"
-    ? normalizePermissionMode((record.permissions as Record<string, unknown>).defaultMode)
+  const rawPermissions = record.permissions && typeof record.permissions === "object" && !Array.isArray(record.permissions)
+    ? record.permissions as Record<string, unknown>
     : undefined;
+  const defaultMode = rawPermissions ? normalizePermissionMode(rawPermissions.defaultMode) : undefined;
+  const parsedDelay = rawPermissions ? normalizeAutoApplyDelayMs(rawPermissions.autoApplyDelayMs) : undefined;
+  const autoApplyDelayMs = parsedDelay && parsedDelay > 0 ? parsedDelay : undefined;
+  const jevClassifier = rawPermissions?.jevClassifier === true ? true : undefined;
   return {
     allowModel: record.allowModel === true,
     grants,
     ...(Object.keys(projectAllows).length ? { projectAllows } : {}),
     ...(permissions ? { permissions } : {}),
     ...(defaultMode ? { defaultMode } : {}),
+    ...(autoApplyDelayMs !== undefined ? { autoApplyDelayMs } : {}),
+    ...(jevClassifier ? { jevClassifier } : {}),
     ...(signals ? { signals } : {}),
   };
 }

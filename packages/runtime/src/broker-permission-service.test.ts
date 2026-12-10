@@ -701,4 +701,72 @@ describe("the decision record", () => {
     await service.wait(invocation, prompt(answers));
     expect(answers).toEqual(["once"]);
   });
+
+  test("a delayed raised request exposes autoApplyAt and auto-allows after the grace window", async () => {
+    const h = harness();
+    const answers: string[] = [];
+    const approve: PermissionSupervisorVerdict = { act: "continue", reason: "turbo auto", risk: "workspace", grant: "mode:auto", rule: "mode:auto", list: "mode" };
+    const classifier = { verdict: "reviewable" as const, confidence: 0.85, reason: "first time running curl in this repo", model: "jev-latest", latencyMs: 120 };
+    const id = await h.service.raise({
+      actorId: "native:claude:s",
+      native: { harness: "claude", tool: "Bash" },
+      verdict: approve,
+      autoApplyDelayMs: 40,
+      autoApplyVerdict: approve,
+      classifier,
+      prompt: prompt(answers),
+    });
+    const open = h.records.get(id)!;
+    expect(open.state).toBe("open");
+    const req = open.metadata?.permissionRequest as Record<string, unknown>;
+    expect(typeof req.autoApplyAt).toBe("number");
+    expect(req.classifier).toEqual(classifier);
+    expect(answers).toEqual([]);
+    await until(() => h.records.get(id)?.state === "closed");
+    expect(answers).toEqual(["once"]);
+    expect(h.logs.some((l) => l.decision === "approved" && l.via === "watcher")).toBe(true);
+  });
+
+  test("hold cancels a pending auto-apply timer and marks the request heldByOperator", async () => {
+    const h = harness();
+    const answers: string[] = [];
+    const approve: PermissionSupervisorVerdict = { act: "continue", reason: "turbo auto", risk: "workspace", grant: "mode:auto", rule: "mode:auto", list: "mode" };
+    const id = await h.service.raise({
+      actorId: "native:claude:s",
+      native: { harness: "claude", tool: "Bash" },
+      verdict: approve,
+      autoApplyDelayMs: 60,
+      autoApplyVerdict: approve,
+      prompt: prompt(answers),
+    });
+    const version = (h.records.get(id)!.metadata!.permissionRequest as { version: string }).version;
+    const held = await h.service.hold(id, version);
+    expect(held.held).toBe(true);
+    const afterHold = h.records.get(id)!.metadata!.permissionRequest as Record<string, unknown>;
+    expect(afterHold.autoApplyAt).toBeUndefined();
+    expect(afterHold.heldByOperator).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(answers).toEqual([]);
+    expect(h.records.get(id)?.state).toBe("open");
+    await h.service.decide(id, version, "deny");
+    expect(answers).toEqual(["deny"]);
+  });
+
+  test("an operator denial before the grace window expires cancels the auto-apply timer", async () => {
+    const h = harness();
+    const answers: string[] = [];
+    const approve: PermissionSupervisorVerdict = { act: "continue", reason: "turbo auto", risk: "workspace", grant: "mode:auto", rule: "mode:auto", list: "mode" };
+    const id = await h.service.raise({
+      actorId: "native:claude:s",
+      native: { harness: "claude", tool: "Bash" },
+      verdict: approve,
+      autoApplyDelayMs: 60,
+      autoApplyVerdict: approve,
+      prompt: prompt(answers),
+    });
+    const version = (h.records.get(id)!.metadata!.permissionRequest as { version: string }).version;
+    await h.service.decide(id, version, "deny");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(answers).toEqual(["deny"]);
+  });
 });

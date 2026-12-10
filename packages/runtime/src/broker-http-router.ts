@@ -1515,13 +1515,33 @@ export function createBrokerHttpRouter(
       if (method === "POST" && url.pathname === "/v1/permissions/mode") {
         // Turbo answers for the operator everywhere no rule covers: only the operator sets it.
         if (!brokerAttributionRequiresOperator(request.transportContext)) { json(response, 403, { error: "operator_attribution_required" }); return; }
-        const body = await readRequestBody<{ mode?: unknown }>(request, { maxBytes: 1024 });
-        json(response, 200, setPermissionMode({ mode: body?.mode }, files.policyPath, files.auditPath));
+        const body = await readRequestBody<{ mode?: unknown; autoApplyDelayMs?: unknown; jevClassifier?: unknown }>(request, { maxBytes: 1024 });
+        json(response, 200, setPermissionMode({
+          ...(body?.mode !== undefined ? { mode: body.mode } : {}),
+          ...(body?.autoApplyDelayMs !== undefined ? { autoApplyDelayMs: body.autoApplyDelayMs } : {}),
+          ...(body?.jevClassifier !== undefined ? { jevClassifier: body.jevClassifier } : {}),
+        }, files.policyPath, files.auditPath));
         return;
       }
       json(response, 405, { error: "method_not_allowed" });
     } catch (error) {
       json(response, error instanceof PermissionRuleError ? 400 : 500, { error: error instanceof Error ? error.message : String(error) });
+    }
+    return;
+  }
+  if (method === "POST" && url.pathname === "/v1/permissions/hold") {
+    if (request.transportContext?.transport === "remote") { json(response, 403, { error: "forbidden", detail: "route is machine-local" }); return; }
+    if (!brokerAttributionRequiresOperator(request.transportContext)) { json(response, 403, { error: "operator_attribution_required" }); return; }
+    try {
+      const body = await readRequestBody<{ requestId?: unknown; version?: unknown }>(request, { maxBytes: 2048 });
+      if (typeof body.requestId !== "string" || !body.requestId) throw new Error("requestId is required");
+      if (!deps.permissionService) throw new Error("Permission decisions are unavailable");
+      const held = await deps.permissionService.hold(body.requestId, typeof body.version === "string" ? body.version : undefined);
+      json(response, 200, held);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (error instanceof PermissionRequestEndedError) json(response, 410, { error: message, outcome: "ended", sessionOpen: error.sessionOpen });
+      else json(response, 409, { error: message, outcome: "refused" });
     }
     return;
   }

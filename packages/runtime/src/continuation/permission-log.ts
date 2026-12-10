@@ -19,6 +19,9 @@ import {
   continuationPermissionScopes,
   continuationPolicyPath,
   loadContinuationPolicy,
+  MAX_AUTO_APPLY_DELAY_MS,
+  MIN_AUTO_APPLY_DELAY_MS,
+  normalizeAutoApplyDelayMs,
   resolveContinuationGrant,
   rolledContinuationAuditFiles,
   type ContinuationAuditEntry,
@@ -508,39 +511,87 @@ function writePolicyFile(path: string, raw: Record<string, unknown>): void {
 
 /* ── the global mode (Turbo) ───────────────────────────────────────────── */
 
-export type PermissionModeView = { mode: PermissionMode; path: string };
+export type PermissionModeView = {
+  mode: PermissionMode;
+  path: string;
+  autoApplyDelayMs?: number;
+  jevClassifier?: boolean;
+};
 
 /** The mode outside every grant. A missing or unknown value reads as `default`. */
 export function readPermissionMode(path = continuationPolicyPath()): PermissionModeView {
-  return { mode: loadContinuationPolicy(path).defaultMode ?? "default", path };
+  const policy = loadContinuationPolicy(path);
+  return {
+    mode: policy.defaultMode ?? "default",
+    path,
+    ...(policy.autoApplyDelayMs ? { autoApplyDelayMs: policy.autoApplyDelayMs } : {}),
+    ...(policy.jevClassifier ? { jevClassifier: true } : {}),
+  };
 }
 
 /**
- * Sets `permissions.defaultMode`, keeping every other key in the file.
- * `default` removes the key, since only an explicit `auto` changes the mode.
- * One audit line records the change; it is not a decision, so the record's
- * rows and stats skip it.
+ * Sets `permissions.defaultMode`, optional `autoApplyDelayMs`, and optional
+ * `jevClassifier`, keeping every other key in the file.
+ * `default` removes `defaultMode`, `0` removes `autoApplyDelayMs`, and `false`
+ * removes `jevClassifier`. One audit line records the change.
  */
 export function setPermissionMode(
-  input: { mode: unknown },
+  input: { mode?: unknown; autoApplyDelayMs?: unknown; jevClassifier?: unknown },
   path = continuationPolicyPath(),
   auditPath = continuationAuditPath(),
   now = Date.now(),
 ): PermissionModeView {
-  if (input.mode !== "auto" && input.mode !== "default") throw new PermissionRuleError("mode must be auto or default");
-  const mode: PermissionMode = input.mode;
-  const raw = readPolicyForWrite(path);
-  const previous = loadContinuationPolicy(path).defaultMode ?? "default";
-  const permissions = raw.permissions && typeof raw.permissions === "object" && !Array.isArray(raw.permissions)
-    ? raw.permissions as Record<string, unknown>
-    : undefined;
-  if (mode === "auto") {
-    raw.permissions = { ...(permissions ?? {}), defaultMode: "auto" };
-  } else if (permissions && "defaultMode" in permissions) {
-    delete permissions.defaultMode;
-    if (Object.keys(permissions).length === 0) delete raw.permissions;
+  const current = loadContinuationPolicy(path);
+  const previous = current.defaultMode ?? "default";
+  const hasMode = input.mode !== undefined;
+  const hasDelay = input.autoApplyDelayMs !== undefined;
+  const hasJev = input.jevClassifier !== undefined;
+  if (!hasMode && !hasDelay && !hasJev) {
+    throw new PermissionRuleError("mode must be auto or default");
   }
+  if (hasMode && input.mode !== "auto" && input.mode !== "default") {
+    throw new PermissionRuleError("mode must be auto or default");
+  }
+  let nextDelay: number | undefined;
+  if (hasDelay) {
+    nextDelay = normalizeAutoApplyDelayMs(input.autoApplyDelayMs);
+    if (nextDelay === undefined) {
+      throw new PermissionRuleError(`autoApplyDelayMs must be 0 or between ${MIN_AUTO_APPLY_DELAY_MS} and ${MAX_AUTO_APPLY_DELAY_MS}`);
+    }
+  }
+  if (hasJev && typeof input.jevClassifier !== "boolean") {
+    throw new PermissionRuleError("jevClassifier must be a boolean");
+  }
+
+  const mode: PermissionMode = hasMode ? (input.mode as PermissionMode) : previous;
+  const raw = readPolicyForWrite(path);
+  const permissions: Record<string, unknown> = raw.permissions && typeof raw.permissions === "object" && !Array.isArray(raw.permissions)
+    ? { ...(raw.permissions as Record<string, unknown>) }
+    : {};
+
+  if (hasMode) {
+    if (mode === "auto") permissions.defaultMode = "auto";
+    else delete permissions.defaultMode;
+  }
+  if (hasDelay) {
+    if (nextDelay && nextDelay > 0) permissions.autoApplyDelayMs = nextDelay;
+    else delete permissions.autoApplyDelayMs;
+  }
+  if (hasJev) {
+    if (input.jevClassifier === true) permissions.jevClassifier = true;
+    else delete permissions.jevClassifier;
+  }
+
+  if (Object.keys(permissions).length > 0) raw.permissions = permissions;
+  else delete raw.permissions;
+
   writePolicyFile(path, raw);
+  const changes: string[] = [];
+  if (hasDelay) changes.push(`autoApplyDelayMs=${nextDelay}`);
+  if (hasJev) changes.push(`jevClassifier=${String(input.jevClassifier)}`);
+  const reason = hasMode && changes.length === 0
+    ? `operator set the default mode from ${previous} to ${mode}`
+    : `operator updated permission mode (${[...(hasMode ? [`mode ${previous} -> ${mode}`] : []), ...changes].join(", ")})`;
   appendContinuationAudit({
     at: now,
     outcome: "mode-set",
@@ -554,7 +605,7 @@ export function setPermissionMode(
     risk: "none",
     keys: null,
     source: "rules",
-    reason: `operator set the default mode from ${previous} to ${mode}`,
+    reason,
   }, auditPath);
   return readPermissionMode(path);
 }

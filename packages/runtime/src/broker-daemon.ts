@@ -80,7 +80,8 @@ import {
   permissionPromptTool,
   type PermissionSupervisorVerdict,
 } from "./permission-supervisor.js";
-import { appendContinuationAudit, continuationPolicyPath, loadContinuationPolicy, type ContinuationAuditEntry } from "./continuation/grants.js";
+import { appendContinuationAudit, continuationPolicyPath, DEFAULT_AUTO_APPLY_DELAY_MS, loadContinuationPolicy, type ContinuationAuditEntry } from "./continuation/grants.js";
+import { classifyPermissionWithJev } from "./continuation/jev-permission-classifier.js";
 import { HOOK_ALLOW_CACHE_DEFAULT_TTL_SECONDS, isFastPathEligiblePolicy } from "./hook-allow-cache.js";
 import { FirstSeenPermissionTracker } from "./continuation/first-seen.js";
 import { readContinuationAudit } from "./continuation/permission-log.js";
@@ -4000,6 +4001,40 @@ const nativePermissions = new NativePermissionRequests({
     toolInput: ask.toolInput,
     sessionId: `native:${ask.harness}:${ask.sessionId}`,
   }, undefined, permissionSignals),
+  reviewAutoContinue: async (ask, verdict) => {
+    const policy = loadContinuationPolicy();
+    const delayMs = policy.autoApplyDelayMs ?? 0;
+    const useJev = Boolean(policy.jevClassifier);
+    if (delayMs === 0 && !useJev) return { mode: "allow_now" };
+    // Explicit operator allow rules always run at 0ms without LLM or countdown.
+    if (verdict.list === "allow") return { mode: "allow_now" };
+    const command = describeNativeToolInput(ask.toolInput);
+    const firstSeen = !firstSeenPermissions.hasSeen({
+      projectRoot: ask.cwd,
+      tool: ask.toolName,
+      command,
+    });
+    // Already-approved shapes with known deterministic risk skip Jev & delay.
+    if (!firstSeen && verdict.risk !== "unknown") return { mode: "allow_now" };
+    if (useJev) {
+      const classified = await classifyPermissionWithJev({
+        harness: ask.harness,
+        toolName: ask.toolName,
+        command: command ?? null,
+        summary: verdict.reason,
+        projectRoot: ask.cwd,
+        risk: verdict.risk,
+        firstSeen,
+        ...(verdict.rule ? { rule: verdict.rule } : {}),
+      });
+      if (classified) {
+        if (classified.bucket === "routine") return { mode: "allow_now", classifier: classified };
+        if (classified.bucket === "hold") return { mode: "hold", classifier: classified };
+        return { mode: "delay", delayMs: delayMs || DEFAULT_AUTO_APPLY_DELAY_MS, classifier: classified };
+      }
+    }
+    return delayMs > 0 ? { mode: "delay", delayMs } : { mode: "allow_now" };
+  },
   onSupervisorDecision: (ask, verdict) => {
     // Audited only when Scout actually returns an immediate allow or deny to the hook
     // (never when a continue verdict is deferred during flap-breaker cooldown).
@@ -4141,12 +4176,26 @@ function auditPermissionDecision(entry: PermissionDecisionLog): void {
       ...(entry.via ? { via: entry.via } : {}),
     });
   }
-  if (entry.decision === "approved" && entry.delivered !== false) countSupervisorAnswer("managed", undefined, entry.reason);
+  if (entry.decision === "approved" && entry.delivered !== false) {
+    countSupervisorAnswer("managed", undefined, entry.reason);
+    firstSeenPermissions.observeAutoAllow({
+      projectRoot: request?.projectRoot,
+      tool: toolName,
+      command,
+    });
+  }
   // The operator's answer is what the session then did: an approval teaches its hosts and pushes, a denial counts toward a burst.
   if (entry.decision === "answered" && request?.sessionId && request.projectRoot) {
     const call = signalCallFor({ projectRoot: request.projectRoot, tool: toolName, command });
     const session = native?.harness ? `native:${native.harness}:${request.sessionId}` : request.sessionId;
     if (call) permissionSignals.observe(session, call, entry.answer === "deny" ? "denied" : "approved");
+    if (entry.answer === "once" || entry.answer === "project" || entry.answer === "user") {
+      firstSeenPermissions.observeAutoAllow({
+        projectRoot: request.projectRoot,
+        tool: toolName,
+        command,
+      });
+    }
   }
 }
 

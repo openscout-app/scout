@@ -18,6 +18,7 @@ import {
   type ClaudeSessionRecord,
 } from "./claude-session-records.js";
 import type { ManagedPermissionPrompt, PermissionDecision } from "./managed-permission.js";
+import type { JevPermissionClassification } from "./continuation/jev-permission-classifier.js";
 import type { PermissionSupervisorVerdict } from "./permission-supervisor.js";
 
 /**
@@ -148,6 +149,20 @@ export type NativePermissionDeps = {
   launchedByScout?: (record: ClaudeSessionRecord) => Promise<boolean>;
   /** Optional policy supervisor: evaluates calls without applying side effects. */
   supervisor?: (ask: NativePermissionAsk) => PermissionSupervisorVerdict;
+  /**
+   * Optional grace-window & System-1 classifier gate for calls the supervisor
+   * would auto-continue. Explicit allow rules and already-seen safe shapes stay
+   * instant; novel or unknown shapes can route through Jev and/or wait a short
+   * countdown before auto-applying unless the operator holds or denies.
+   */
+  reviewAutoContinue?: (
+    ask: NativePermissionAsk,
+    verdict: PermissionSupervisorVerdict,
+  ) => Promise<{
+    mode: "allow_now" | "delay" | "hold";
+    delayMs?: number;
+    classifier?: JevPermissionClassification;
+  }>;
   /** Called only when Scout actually returns an immediate allow or deny to the hook. */
   onSupervisorDecision?: (ask: NativePermissionAsk, verdict: PermissionSupervisorVerdict) => void;
   /** Optional fast-path allow-cache TTL (seconds) returned when no escalation and no policy applies. */
@@ -306,9 +321,22 @@ export class NativePermissionRequests {
         return { skipped: "defer" };
       }
 
+      let delayedAutoApplyMs: number | undefined;
+      let autoApplyVerdict: PermissionSupervisorVerdict | undefined;
+      let classifier: JevPermissionClassification | undefined;
       if (claudeVerdict?.act === "continue") {
-        this.deps.onSupervisorDecision?.(ask, claudeVerdict);
-        return { decision: "allow", reason: claudeVerdict.reason, grant: claudeVerdict.grant };
+        const review = this.deps.reviewAutoContinue
+          ? await this.deps.reviewAutoContinue(ask, claudeVerdict).catch(() => ({ mode: "allow_now" as const }))
+          : { mode: "allow_now" as const };
+        if (review.mode === "allow_now") {
+          this.deps.onSupervisorDecision?.(ask, claudeVerdict);
+          return { decision: "allow", reason: claudeVerdict.reason, grant: claudeVerdict.grant };
+        }
+        classifier = review.classifier;
+        if (review.mode === "delay" && review.delayMs && review.delayMs > 0) {
+          delayedAutoApplyMs = review.delayMs;
+          autoApplyVerdict = claudeVerdict;
+        }
       }
 
       const allAlways = nativeAllowRuleUpdates(ask.suggestions);
@@ -364,6 +392,8 @@ export class NativePermissionRequests {
       const actorId = `native:${ask.harness}:${ask.sessionId}`;
       live.id = await this.deps.permissions.raise({
         prompt, actorId, ...(claudeVerdict ? { verdict: claudeVerdict } : {}),
+        ...(delayedAutoApplyMs ? { autoApplyDelayMs: delayedAutoApplyMs, autoApplyVerdict } : {}),
+        ...(classifier ? { classifier } : {}),
         native: { context, harness: ask.harness, pid: record.pid, tool: ask.toolName, display: nativePermissionDisplay(ask),
           ...(projectAlways.length ? { alwaysRules: nativeAllowRuleLabels(projectAlways), rulePreview: nativeRulePreview(projectAlways) } : {}),
           ...(userAlways.length ? { userSettingsRules: nativeAllowRuleLabels(userAlways), userRulePreview: nativeRulePreview(userAlways) } : {}),
