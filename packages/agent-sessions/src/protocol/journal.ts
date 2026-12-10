@@ -274,7 +274,8 @@ export type JournalPayload =
   | { kind: "turn"; turnId: string; status: TurnState["status"] }
   | { kind: "block"; block: Block }
   | { kind: "message"; message: UserMessage }
-  | { kind: "submission"; submission: Submission; message?: UserMessage };
+  | { kind: "submission"; submission: Submission; message?: undefined }
+  | { kind: "submission"; submission: LandedSubmission; message: UserMessage };
 
 export interface JournalEntry {
   sessionId: string;
@@ -451,7 +452,7 @@ export function restoreJournalState(snapshot: JournalSnapshot): JournalState {
     }
     if (sub.state === "landed") {
       const remappedId = idRemap.get(sub.messageId) ?? sub.messageId;
-      const target = messageById.get(remappedId) ?? messageByClientId.get(sub.clientMessageId);
+      const target = messageById.get(remappedId);
       if (!target) {
         throw new RangeError(
           `Landed submission ${sub.clientMessageId} references missing message ${remappedId}.`,
@@ -616,9 +617,20 @@ export function reduceJournal(
     }
 
     case "message": {
+      const existingMessages = state.session.messages ?? [];
+      const incomingMsg = entry.payload.message;
+      const existingById = existingMessages.find((item) => item.id === incomingMsg.id);
+      if (
+        existingById?.clientMessageId
+        && incomingMsg.clientMessageId
+        && existingById.clientMessageId !== incomingMsg.clientMessageId
+      ) {
+        return "resync";
+      }
+
       const { messages, merged, replacedIds } = upsertUserMessage(
-        state.session.messages ?? [],
-        entry.payload.message,
+        existingMessages,
+        incomingMsg,
       );
       let nextSubmissions = state.submissions;
       const clientMessageId = merged.clientMessageId;
@@ -666,22 +678,36 @@ export function reduceJournal(
 
     case "submission": {
       const incoming = snapshotNormalizedValue(entry.payload.submission);
+      const rawInline = entry.payload.message;
+
+      // Inline messages are strictly for atomic landed entries.
+      if (rawInline !== undefined && incoming.state !== "landed") {
+        return "resync";
+      }
+
       let nextMessages = state.session.messages ?? [];
       let messagesChanged = false;
       let nextSubmissions = state.submissions;
       let inlineMerged: UserMessage | undefined;
 
-      if (entry.payload.message) {
-        const inlineMsg = snapshotNormalizedValue(entry.payload.message);
-        if (incoming.state === "landed") {
-          if (inlineMsg.id !== incoming.messageId) {
-            return "resync";
-          }
-          if (inlineMsg.clientMessageId && inlineMsg.clientMessageId !== incoming.clientMessageId) {
-            return "resync";
-          }
+      if (rawInline !== undefined && incoming.state === "landed") {
+        const inlineMsg = snapshotNormalizedValue(rawInline);
+        if (inlineMsg.id !== incoming.messageId) {
+          return "resync";
         }
-        const linkedInline: UserMessage = incoming.state === "landed" && !inlineMsg.clientMessageId
+        if (inlineMsg.clientMessageId && inlineMsg.clientMessageId !== incoming.clientMessageId) {
+          return "resync";
+        }
+        // Check existing row by id BEFORE enriching/merging to prevent claiming another send's message.
+        const existingById = nextMessages.find((message) => message.id === inlineMsg.id);
+        if (
+          existingById?.clientMessageId
+          && existingById.clientMessageId !== incoming.clientMessageId
+        ) {
+          return "resync";
+        }
+
+        const linkedInline: UserMessage = !inlineMsg.clientMessageId
           ? { ...inlineMsg, clientMessageId: incoming.clientMessageId }
           : inlineMsg;
         const upserted = upsertUserMessage(nextMessages, linkedInline);
@@ -710,16 +736,11 @@ export function reduceJournal(
 
       let resolved: Submission = incoming;
       if (incoming.state === "landed") {
-        // Resolve receipt and observed message together: coalesce echo and
-        // transcript rows using (clientMessageId, messageId), reject conflicting
-        // clientMessageIds, and store the surviving canonical messageId.
-        let target: UserMessage | undefined;
-        if (inlineMerged && (inlineMerged.id === incoming.messageId || inlineMerged.clientMessageId === incoming.clientMessageId)) {
-          target = inlineMerged;
-        } else {
-          target = nextMessages.find((message) => message.id === incoming.messageId)
-            ?? nextMessages.find((message) => message.clientMessageId === incoming.clientMessageId);
-        }
+        // Resolve receipt strictly through inline evidence or an observed row
+        // matching incoming.messageId (never silently fall back to an unrelated
+        // provisional echo when incoming.messageId has not been observed).
+        let target: UserMessage | undefined = inlineMerged
+          ?? nextMessages.find((message) => message.id === incoming.messageId);
         if (!target) {
           return "resync";
         }

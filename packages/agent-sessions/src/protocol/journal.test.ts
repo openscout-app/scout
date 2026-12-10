@@ -1201,5 +1201,71 @@ describe("session journal reducer and derived views", () => {
       { sessionId: "sess-1", cursor: { epoch: "e1", seq: 4 }, at: 1003, payload: { kind: "message", message: { id: "T", sessionId: "sess-1", turnId: "t1", index: 1, at: 1003, placement: "mid_turn", text: "go", clientMessageId: "c1" } } },
     ]);
     expect(explicitOwner.submissions.c1).toMatchObject({ state: "landed", messageId: "T", outcome: "started" });
+
+    // 4. Inline receipt or standalone message CANNOT claim another send's message (c1 vs c2 on T).
+    const withC1AndC2 = applyAll(preCanonical, [
+      {
+        sessionId: "sess-1",
+        cursor: { epoch: "e1", seq: 2 },
+        at: 1003,
+        payload: { kind: "submission", submission: { clientMessageId: "c2", sessionId: "sess-1", intent: "steer", state: "dispatched", text: "second", at: 1003 } },
+      },
+    ]);
+    expect(reduceJournal(withC1AndC2, {
+      sessionId: "sess-1",
+      cursor: { epoch: "e1", seq: 3 },
+      at: 1004,
+      payload: {
+        kind: "submission",
+        message: { id: "T", sessionId: "sess-1", turnId: "t1", index: 1, at: 1002, placement: "mid_turn", text: "go" },
+        submission: { clientMessageId: "c2", sessionId: "sess-1", intent: "steer", state: "landed", text: null, messageId: "T", outcome: "steered", proof: "text", at: 1003 },
+      },
+    })).toBe("resync");
+    expect(reduceJournal(withC1AndC2, {
+      sessionId: "sess-1",
+      cursor: { epoch: "e1", seq: 3 },
+      at: 1004,
+      payload: {
+        kind: "message",
+        message: { id: "T", sessionId: "sess-1", turnId: "t1", index: 1, at: 1002, placement: "mid_turn", text: "go", clientMessageId: "c2" },
+      },
+    })).toBe("resync");
+    expect(withC1AndC2.submissions.c2?.text).toBe("second");
+
+    // 5. Missing landed target T MUST NOT fall back to provisional echo E(c).
+    const provOnly = applyAll(createJournalState(makeSession()), [
+      { sessionId: "sess-1", cursor: { epoch: "e1", seq: 1 }, at: 1000, payload: { kind: "submission", submission: { clientMessageId: "c1", sessionId: "sess-1", intent: "steer", state: "dispatched", text: "go", at: 1000 } } },
+      { sessionId: "sess-1", cursor: { epoch: "e1", seq: 2 }, at: 1001, payload: { kind: "message", message: { id: "E", sessionId: "sess-1", turnId: "t1", index: 0, at: 1001, placement: "opens_turn", text: "go", clientMessageId: "c1", provisional: true } } },
+    ]);
+    expect(reduceJournal(provOnly, {
+      sessionId: "sess-1",
+      cursor: { epoch: "e1", seq: 3 },
+      at: 1002,
+      payload: {
+        kind: "submission",
+        submission: { clientMessageId: "c1", sessionId: "sess-1", intent: "steer", state: "landed", text: null, messageId: "T", outcome: "steered", proof: "text", at: 1000 },
+      },
+    })).toBe("resync");
+    expect(() =>
+      restoreJournalState({
+        cursor: { epoch: "e1", seq: 3 },
+        session: provOnly.session,
+        submissions: [
+          { clientMessageId: "c1", sessionId: "sess-1", intent: "steer", state: "landed", text: null, messageId: "T", outcome: "steered", proof: "text", at: 1000 },
+        ],
+      }),
+    ).toThrow(RangeError);
+
+    // 6. Runtime rejects non-landed submission entries carrying an inline message.
+    expect(reduceJournal(provOnly, {
+      sessionId: "sess-1",
+      cursor: { epoch: "e1", seq: 3 },
+      at: 1002,
+      payload: {
+        kind: "submission",
+        submission: { clientMessageId: "c1", sessionId: "sess-1", intent: "steer", state: "dispatched", text: "go", at: 1000 },
+        message: { id: "T", sessionId: "sess-1", turnId: "t1", index: 1, at: 1002, placement: "mid_turn", text: "go", clientMessageId: "c1" },
+      } as unknown as JournalEntry["payload"],
+    })).toBe("resync");
   });
 });

@@ -212,6 +212,18 @@ export function coalesceUserMessages(
     if (raw.sessionId !== sessionId) continue;
     const incoming = snapshotNormalizedValue(raw);
     const idIdx = indexById.get(incoming.id);
+    if (idIdx !== undefined) {
+      const existingById = result[idIdx]!;
+      if (
+        existingById.clientMessageId
+        && incoming.clientMessageId
+        && existingById.clientMessageId !== incoming.clientMessageId
+      ) {
+        throw new RangeError(
+          `Message ${incoming.id} conflicts on clientMessageId (${existingById.clientMessageId} vs ${incoming.clientMessageId}).`,
+        );
+      }
+    }
     const clientIdx = incoming.clientMessageId
       ? indexByClientId.get(incoming.clientMessageId)
       : undefined;
