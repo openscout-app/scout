@@ -300,6 +300,61 @@ describe("broker T3 source reconciliation", () => {
     expect(f.deliveries.get(f.receiptId)).toMatchObject({ status: "sent", metadata: { phase: "submitting" } });
     expect(f.transitions.some(flight => flight.state === "failed")).toBe(false);
   });
+
+  test("enforces hostWorkloadPolicy for systematic workloads before starting a T3 turn", async () => {
+    const f = fixture();
+    const workloadInv = {
+      ...f.invocation,
+      execution: { ...f.invocation.execution, executionMode: "workload" as const, workload: "hook:pr-review" },
+      metadata: { ...f.invocation.metadata, source: "hook" },
+    };
+    const strictService = new BrokerT3Service({
+      ...f.options,
+      hostWorkloadPolicy: { requireApiCredentials: true },
+    });
+    await expect(strictService.dispatch(workloadInv, f.endpoint)).rejects.toThrow("t3_workload_credentials_required");
+    expect(f.starts).toHaveLength(0);
+
+    const warnings: string[] = [];
+    const warnService = new BrokerT3Service({
+      ...f.options,
+      hostWorkloadPolicy: { requireApiCredentials: false },
+      warn: (message) => warnings.push(message),
+    });
+    f.onStart(input => { f.thread = f.snapshotFor(input); });
+    await warnService.dispatch(workloadInv, f.endpoint);
+    expect(warnings.some((w) => w.includes("hook:pr-review"))).toBe(true);
+    expect(f.flights.get(workloadInv.id)?.metadata).toMatchObject({
+      executionMode: "workload",
+      workload: "hook:pr-review",
+    });
+    expect(typeof f.flights.get(workloadInv.id)?.metadata?.workloadCredentialWarning).toBe("string");
+  });
+
+  test("concurrent dispatches for the same invocation coalesce even while initial flight persistence is pending", async () => {
+    const f = fixture();
+    const firstWriteHeld = deferred<void>();
+    let firstWriteStarted = false;
+    const baseRecordFlight = f.options.recordFlight;
+    const racingService = new BrokerT3Service({
+      ...f.options,
+      recordFlight: async (flight) => {
+        if (!firstWriteStarted) {
+          firstWriteStarted = true;
+          await firstWriteHeld.promise;
+        }
+        await baseRecordFlight(flight);
+      },
+    });
+    f.onStart(input => { f.thread = f.snapshotFor(input); });
+
+    const first = racingService.dispatch(f.invocation, f.endpoint);
+    const second = racingService.dispatch(f.invocation, f.endpoint);
+    firstWriteHeld.resolve();
+    await Promise.all([first, second]);
+    expect(f.starts).toHaveLength(1);
+    expect(f.flights.get(f.invocation.id)?.state).toBe("completed");
+  });
 });
 
 function cancelledFixture() {

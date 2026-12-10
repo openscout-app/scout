@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import {
   AGENT_HARNESSES,
+  EXECUTION_MODES,
   SCOUT_PERMISSION_PROFILES,
   SCOUT_REASONING_EFFORTS,
   SCOUT_TASK_CALLBACK_MAX_CODE_LENGTH,
@@ -10,6 +11,7 @@ import {
   validateSandboxProfileName,
   validateScoutRuntimeTuple,
   validateInvocationExecutionPreference,
+  validateWorkloadSlug,
   type DecisionCardSubmission,
   type InvocationRequest,
   type ScoutDeliverRequest,
@@ -174,6 +176,10 @@ const invocationExecutionPreferenceSchema = (runtimeCatalog?: ScoutOwnedRuntimeC
   reasoningEffort: z.enum(SCOUT_REASONING_EFFORTS).optional(),
   permissionProfile: z.enum(SCOUT_PERMISSION_PROFILES).optional(),
   placement: z.enum(["background", "foreground", "attached", "sandboxed"]).optional(),
+  executionMode: z.enum(EXECUTION_MODES).optional(),
+  workload: z.string().refine(validateWorkloadSlug, {
+    message: "Invalid workload slug",
+  }).optional(),
   sandbox: sandboxRequestSchema.optional(),
   session: z.enum(INVOCATION_SESSION_POLICIES).optional(),
   targetSessionId: optionalNonEmptyString,
@@ -200,6 +206,13 @@ const invocationExecutionPreferenceSchema = (runtimeCatalog?: ScoutOwnedRuntimeC
       code: "custom",
       path: ["placement"],
       message: "placement='sandboxed' cannot be combined with sandbox profile 'none'.",
+    });
+  }
+  if (execution.executionMode === "work" && execution.workload !== undefined) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["workload"],
+      message: "executionMode='work' cannot specify a workload slug.",
     });
   }
   for (const message of validateInvocationExecutionPreference(execution)) {

@@ -298,6 +298,8 @@ describe("Scout issue runner service", () => {
       stream: true,
       execution: {
         permissionProfile: "workspace_write",
+        executionMode: "workload",
+        workload: "issue-runner:profile.scout",
       },
     }));
     expect(invocation?.metadata).toEqual(expect.objectContaining({

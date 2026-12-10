@@ -34,6 +34,7 @@ import {
   executeSandboxedTurn,
   HostSandboxProvider,
   loadDaemonSandboxSidecarSettings,
+  loadHostWorkloadPolicy,
   loadSandboxProfiles,
   OciSandboxProvider,
   SandboxLeaseStore,
@@ -2720,9 +2721,13 @@ const replyCompletionRecovery = new BrokerReplyCompletionRecovery({
   warn: (id, error) => console.warn(`[openscout-runtime] accepted reply recovery held ${id}:`, error),
 });
 
+const hostWorkloadPolicy = loadHostWorkloadPolicy();
+
 const externalSessionService = new BrokerExternalSessionService({
   nodeId,
   replyTask: input => taskService.reply(input),
+  hostWorkloadPolicy,
+  warn: (message) => console.warn(message),
   connections: () => externalSessionConnections(process.env),
   transport: (connection) => devinSessionTransport(connection),
   endpoints: () => Object.values(runtime.snapshot().endpoints),
@@ -2765,6 +2770,8 @@ const t3Service = new BrokerT3Service({
   recordFlight: recordFlightDurably,
   postMessage: postConversationMessage,
   deliver: request => deliveryAcceptanceService.accept(request),
+  hostWorkloadPolicy,
+  warn: (message) => console.warn(message),
 });
 
 async function interruptFlightSession(invocation: InvocationRequest, flight: FlightRecord): Promise<boolean> {
@@ -2970,6 +2977,7 @@ const localInvocationService = new BrokerLocalInvocationService({
   invokeA2AHttpEndpoint,
   invokeLocalAgentEndpoint,
   sandboxManager,
+  hostWorkloadPolicy,
   attachSandboxReceiptToFlight,
   invokeSandboxedInvocation: async ({ invocation, flightId, decision, actor, agent, previousEndpoint, signal, timeoutMs }) => {
     // Resolve the authorized target workspace strictly from destination-broker records:
@@ -3050,6 +3058,8 @@ const localInvocationService = new BrokerLocalInvocationService({
       config: decision.config,
       projectRoot,
       agentId: invocation.targetAgentId,
+      ...(decision.executionMode ? { executionMode: decision.executionMode } : {}),
+      ...(decision.workload ? { workload: decision.workload } : {}),
       invocationId: invocation.id,
       flightId,
       conversationId: invocation.conversationId,

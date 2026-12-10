@@ -3,7 +3,11 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writ
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { readAgentWorkloadIds } from "../workload-grant-client.js";
+import {
+  readAgentWorkloadIds,
+  readWorkloadSubjectIds,
+  resolveOrCreateAgentWorkloadId,
+} from "../workload-grant-client.js";
 import {
   createDaemonOciEgressSidecar,
   isAllowedProxiedHostEnvVar,
@@ -105,6 +109,7 @@ describe("daemon sandbox egress sidecar wiring", () => {
       ownerNodeId: "node-1",
       generation: 1,
       profile: "linux-proxied",
+      executionMode: "workload" as const,
       agentId: "agent-alpha",
       config: {
         provider: "oci" as const,
@@ -269,5 +274,82 @@ describe("daemon sandbox egress sidecar wiring", () => {
     expect(existsSync(tbBridge.hostSocketPath)).toBe(true);
     await tbBridge.cleanup();
     expect(existsSync(tbBridge.hostSocketPath)).toBe(false);
+
+    // Refuses WAG proxied route when executionMode='work' or omitted.
+    await expect(
+      egressSidecar.prepareAuthBridge!({
+        ...spec,
+        leaseId: "lease-wag-on-work",
+        executionMode: "work",
+      }),
+    ).rejects.toThrow(/executionMode must be 'workload'/);
+    const { executionMode: _omittedMode, ...specWithoutMode } = spec;
+    await expect(
+      egressSidecar.prepareAuthBridge!({
+        ...specWithoutMode,
+        leaseId: "lease-wag-no-mode",
+      }),
+    ).rejects.toThrow(/executionMode must be 'workload'/);
+
+    // Refuses conflicting spec.workload vs profile-pinned config.workload.
+    await expect(
+      egressSidecar.prepareAuthBridge!({
+        ...spec,
+        leaseId: "lease-wag-conflict-workload",
+        workload: "hook:other",
+        config: {
+          ...spec.config,
+          workload: "hook:pinned",
+        },
+      }),
+    ).rejects.toThrow(/conflicts with profile workload/);
+
+    // Derives distinct wl_... subjects per workload slug in a separate `workloads` map,
+    // never colliding with legacy `agents` keys (even for `agentId="workload:build"` vs `workload="build"`),
+    // and maximum-length (128-char) slugs round-trip cleanly when reopening the store.
+    const legacyColonAgent = resolveOrCreateAgentWorkloadId("workload:build", { directory: identityHome });
+    const maxLenSlug = `hook:${"a".repeat(123)}`; // 128 chars total (max valid workload slug)
+    const wlBridgeA = await egressSidecar.prepareAuthBridge!({
+      ...spec,
+      leaseId: "lease-wl-a",
+      agentId: "shared-reviewer",
+      executionMode: "workload",
+      workload: "hook:pr-review",
+    });
+    const wlBridgeB = await egressSidecar.prepareAuthBridge!({
+      ...spec,
+      leaseId: "lease-wl-b",
+      agentId: "shared-reviewer",
+      executionMode: "workload",
+      workload: "issue-runner:default",
+    });
+    const wlBridgeBuild = await egressSidecar.prepareAuthBridge!({
+      ...spec,
+      leaseId: "lease-wl-build",
+      agentId: "workload:build",
+      executionMode: "workload",
+      workload: "build",
+    });
+    const wlBridgeMax = await egressSidecar.prepareAuthBridge!({
+      ...spec,
+      leaseId: "lease-wl-max",
+      agentId: "shared-reviewer",
+      executionMode: "workload",
+      workload: maxLenSlug,
+    });
+    const reopenedAgents = readAgentWorkloadIds({ directory: identityHome });
+    const reopenedWorkloads = readWorkloadSubjectIds({ directory: identityHome });
+    expect(reopenedWorkloads["hook:pr-review"]).toMatch(/^wl_[a-f0-9]{32}$/);
+    expect(reopenedWorkloads["issue-runner:default"]).toMatch(/^wl_[a-f0-9]{32}$/);
+    expect(reopenedWorkloads["build"]).toMatch(/^wl_[a-f0-9]{32}$/);
+    expect(reopenedWorkloads[maxLenSlug]).toMatch(/^wl_[a-f0-9]{32}$/);
+    expect(reopenedWorkloads["hook:pr-review"]).not.toBe(reopenedWorkloads["issue-runner:default"]);
+    expect(reopenedWorkloads["build"]).not.toBe(legacyColonAgent.workloadId);
+    expect(reopenedAgents["workload:build"]).toBe(legacyColonAgent.workloadId);
+    expect(reopenedAgents["hook:pr-review"]).toBeUndefined();
+    await wlBridgeA.cleanup();
+    await wlBridgeB.cleanup();
+    await wlBridgeBuild.cleanup();
+    await wlBridgeMax.cleanup();
   });
 });

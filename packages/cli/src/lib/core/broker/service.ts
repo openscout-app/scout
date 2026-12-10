@@ -4135,6 +4135,8 @@ export async function askScoutAgentById(input: {
   executionModel?: string;
   executionReasoningEffort?: string;
   executionPlacement?: import("@openscout/protocol").SessionPlacement;
+  executionMode?: import("@openscout/protocol").ExecutionMode;
+  executionWorkload?: string;
   executionSandbox?: import("@openscout/protocol").SandboxRequest;
   executionSource?: ScoutDeliverRequest["executionSource"];
   crewRole?: string;
@@ -4165,6 +4167,8 @@ export async function askScoutAgentById(input: {
     executionModel: input.executionModel,
     executionReasoningEffort: input.executionReasoningEffort,
     executionPlacement: input.executionPlacement,
+    executionMode: input.executionMode,
+    executionWorkload: input.executionWorkload,
     executionSandbox: input.executionSandbox,
     executionSource: input.executionSource,
     executionSession: input.executionSession,
@@ -4309,6 +4313,8 @@ export async function deliverScoutAsk(input: {
   executionModel?: string;
   executionReasoningEffort?: string;
   executionPlacement?: import("@openscout/protocol").SessionPlacement;
+  executionMode?: import("@openscout/protocol").ExecutionMode;
+  executionWorkload?: string;
   executionSandbox?: import("@openscout/protocol").SandboxRequest;
   executionSource?: ScoutDeliverRequest["executionSource"];
   crewRole?: string;
@@ -4334,7 +4340,7 @@ export async function deliverScoutAsk(input: {
   if (input.completion || input.relation) {
     if ((!directAgentIdForAskTarget(input.target) && !directSessionIdForAskTarget(input.target) && !input.targetSessionId)
       || input.projectAgent || input.executionHarness || input.executionModel || input.executionReasoningEffort
-      || input.executionPlacement || input.executionSandbox || input.executionSession === "new" || input.workspace === "new_worktree") {
+      || input.executionPlacement || input.executionMode || input.executionWorkload || input.executionSandbox || input.executionSession === "new" || input.workspace === "new_worktree") {
       throw new Error("Explicit completion requires an exact local agent or session without launch options.");
     }
     if (!input.requestId?.trim()) throw new Error("Explicit completion asks require a stable requestId.");
@@ -4431,6 +4437,8 @@ export async function deliverScoutAsk(input: {
         ? { reasoningEffort: input.executionReasoningEffort.trim() }
         : {}),
       ...(input.executionPlacement ? { placement: input.executionPlacement } : {}),
+      ...(input.executionMode ? { executionMode: input.executionMode } : {}),
+      ...(input.executionWorkload ? { workload: input.executionWorkload } : {}),
       ...(input.executionSandbox ? { sandbox: input.executionSandbox } : {}),
       ...(targetSessionId ? { targetSessionId } : {}),
       session: input.executionSession ?? defaultAskExecutionSession(input.target),

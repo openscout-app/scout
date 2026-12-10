@@ -194,6 +194,7 @@ function createHarness(input: {
   conversation?: ConversationDefinition;
   message?: MessageRecord;
   sandboxManager?: import("./sandbox/index.js").SandboxManager;
+  hostWorkloadPolicy?: import("./sandbox/index.js").HostWorkloadPolicy;
   invokeSandboxedInvocation?: import("./broker-local-invocation-service.js").BrokerLocalInvocationServiceOptions["invokeSandboxedInvocation"];
   now?: number;
 } = {}) {
@@ -360,6 +361,7 @@ function createHarness(input: {
       return input.invokeResult ?? { output: "agent reply" };
     },
     sandboxManager: input.sandboxManager,
+    hostWorkloadPolicy: input.hostWorkloadPolicy,
     invokeSandboxedInvocation: input.invokeSandboxedInvocation,
     warn: (message) => warnings.push(message),
     now: () => input.now ?? 10_000,
@@ -1001,6 +1003,65 @@ describe("BrokerLocalInvocationService", () => {
 
     await runSupersededCase("before_return");
     await runSupersededCase("during_completion_write");
+  });
+
+  test("flags host_ambient workload runs by default and fails closed when requireApiCredentials is enabled", async () => {
+    // Default policy (requireApiCredentials: false): systematic workload runs on host with explicit warning & metadata
+    const warnHarness = createHarness({
+      endpoint: testEndpoint(),
+      hostWorkloadPolicy: { requireApiCredentials: false },
+      now: 20_000,
+    });
+    warnHarness.seedFlight(testFlight({ id: "flt-wl-warn", invocationId: "inv-wl-warn" }));
+    await warnHarness.service.execute(testInvocation({
+      id: "inv-wl-warn",
+      execution: { executionMode: "workload", workload: "hook:pr-review" },
+      metadata: { source: "hook" },
+    }));
+    const warnFlight = warnHarness.flightForInvocation("inv-wl-warn");
+    expect(warnFlight?.state).toBe("completed");
+    expect(warnFlight?.metadata?.executionMode).toBe("workload");
+    expect(warnFlight?.metadata?.workload).toBe("hook:pr-review");
+    expect(typeof warnFlight?.metadata?.workloadCredentialWarning).toBe("string");
+    expect(warnHarness.warnings.some((w) => w.includes("hook:pr-review"))).toBe(true);
+
+    // Strict policy (requireApiCredentials: true): systematic workload on host fails closed before launching
+    let invoked = false;
+    const strictHarness = createHarness({
+      endpoint: testEndpoint(),
+      hostWorkloadPolicy: { requireApiCredentials: true },
+      invokeEndpoint: async () => {
+        invoked = true;
+        return { output: "should not run" };
+      },
+      now: 21_000,
+    });
+    strictHarness.seedFlight(testFlight({ id: "flt-wl-strict", invocationId: "inv-wl-strict" }));
+    await strictHarness.service.execute(testInvocation({
+      id: "inv-wl-strict",
+      metadata: { source: "external_issue" },
+    }));
+    expect(invoked).toBe(false);
+    const strictFlight = strictHarness.flightForInvocation("inv-wl-strict");
+    expect(strictFlight?.state).toBe("failed");
+    expect(strictFlight?.error).toContain("workloads.requireApiCredentials");
+
+    // Ad-hoc work (default executionMode='work') runs cleanly on host even under strict workload policy, with zero warnings
+    const workHarness = createHarness({
+      endpoint: testEndpoint(),
+      hostWorkloadPolicy: { requireApiCredentials: true },
+      now: 22_000,
+    });
+    workHarness.seedFlight(testFlight({ id: "flt-work-ok", invocationId: "inv-work-ok" }));
+    await workHarness.service.execute(testInvocation({
+      id: "inv-work-ok",
+      metadata: { source: "scout-cli" },
+    }));
+    const workFlight = workHarness.flightForInvocation("inv-work-ok");
+    expect(workFlight?.state).toBe("completed");
+    expect(workFlight?.metadata?.executionMode).toBe("work");
+    expect(workFlight?.metadata?.workloadCredentialWarning).toBeUndefined();
+    expect(workHarness.warnings).toHaveLength(0);
   });
 
   test("queues when no runnable endpoint is available", async () => {

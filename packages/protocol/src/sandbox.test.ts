@@ -244,4 +244,65 @@ describe("sandbox protocol helpers", () => {
     });
     expect(reservedEnv.ok).toBe(false);
   });
+
+  test("enforces executionMode and workload slug rules on sandbox profiles", () => {
+    const validWorkload = validateSandboxProfileConfig({
+      provider: "oci",
+      network: "egress_allowlist",
+      credentialMode: "proxied",
+      executionMode: "workload",
+      workload: "hook:pr-review",
+      proxiedRoutes: [
+        {
+          id: "mcp",
+          upstreamOrigin: "https://mcp.openscout.app",
+          auth: {
+            mode: "wag",
+            audience: "https://mcp.openscout.app",
+            tokenEndpoint: "https://mcp.openscout.app/oauth/token",
+            scope: "mcp:core",
+          },
+        },
+      ],
+    });
+    expect(validWorkload.ok).toBe(true);
+
+    // WAG routes cannot be marked executionMode='work'
+    const wagOnWork = validateSandboxProfileConfig({
+      provider: "oci",
+      network: "egress_allowlist",
+      credentialMode: "proxied",
+      executionMode: "work",
+      proxiedRoutes: [
+        {
+          id: "mcp",
+          upstreamOrigin: "https://mcp.openscout.app",
+          auth: {
+            mode: "wag",
+            audience: "https://mcp.openscout.app",
+            tokenEndpoint: "https://mcp.openscout.app/oauth/token",
+          },
+        },
+      ],
+    });
+    expect(wagOnWork.ok).toBe(false);
+
+    // executionMode='work' cannot carry a workload slug
+    const workWithSlug = validateSandboxProfileConfig({
+      provider: "oci",
+      network: "none",
+      executionMode: "work",
+      workload: "hook:pr-review",
+    });
+    expect(workWithSlug.ok).toBe(false);
+
+    // Invalid workload slug (traversal) refused
+    const badSlug = validateSandboxProfileConfig({
+      provider: "oci",
+      network: "none",
+      executionMode: "workload",
+      workload: "../escape",
+    });
+    expect(badSlug.ok).toBe(false);
+  });
 });

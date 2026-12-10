@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type {
   CollaborationRecord,
   FlightRecord,
@@ -12,6 +13,7 @@ import {
   SCOUT_ROLE_SLOT_LIMITS,
   parseRolePassAnswer,
   rolePassAssignmentId,
+  validateWorkloadSlug,
 } from "@openscout/protocol";
 
 import { readRoleSlot, RoleSlotError, writeRoleSlot } from "./role-slots-store.js";
@@ -156,6 +158,22 @@ export function rolePassBrief(bundle: RolePassBundle): string {
  * harness state, never a pane in front of the operator), no work item, marked
  * as the pass lock.
  */
+export function deriveRolePassWorkloadSlug(roleId: string, assignmentId: string): string {
+  const raw = roleId.trim() || assignmentId.trim() || "pass";
+  const direct = `role-pass:${raw}`;
+  if (validateWorkloadSlug(direct)) {
+    return direct;
+  }
+  const sanitized = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/\.{2,}/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64) || "pass";
+  const digest = createHash("sha256").update(`${roleId}:${assignmentId}`).digest("hex").slice(0, 12);
+  return `role-pass:${sanitized}-${digest}`;
+}
+
 export function rolePassDeliverRequest(input: {
   assignment: ScoutRoleAssignment;
   bundle: RolePassBundle;
@@ -164,6 +182,7 @@ export function rolePassDeliverRequest(input: {
   reason: string;
 }): ScoutDeliverRequest {
   const { assignment, bundle } = input;
+  const workload = deriveRolePassWorkloadSlug(assignment.roleId, assignment.id);
   return {
     requestId: `role-pass-${assignment.id}-v${bundle.version}-${input.now}`,
     requesterId: ROLE_PASS_REQUESTER_ID,
@@ -172,9 +191,17 @@ export function rolePassDeliverRequest(input: {
     body: rolePassBrief(bundle),
     intent: "consult",
     ensureAwake: true,
-    execution: { session: "new", placement: "background" },
+    execution: {
+      session: "new",
+      placement: "background",
+      executionMode: "workload",
+      workload,
+    },
     invocationMetadata: {
       source: "role-pass",
+      agentRunSource: "schedule",
+      executionMode: "workload",
+      workload,
       [SCOUT_ROLE_PASS_METADATA_KEY]: assignment.id,
       rolePassRoleId: assignment.roleId,
       rolePassReason: input.reason,

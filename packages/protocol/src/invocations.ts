@@ -1,4 +1,5 @@
 import type { AgentHarness } from "./actors.js";
+import type { ExecutionMode } from "./agent-runs.js";
 import type { MetadataMap, ScoutId } from "./common.js";
 import type { ScoutPermissionProfile } from "./permission-policy.js";
 import type { ScoutExecutionResolution } from "./runtime-execution.js";
@@ -88,6 +89,14 @@ export interface InvocationExecutionPreference {
    * maximum OPENSCOUT_ACP_HARD_CEILING_MAX_MS (default 6 h).
    */
   turnBudgetMs?: number;
+  /**
+   * Explicit work vs. systematic workload classification.
+   * - "work": ad-hoc, operator-driven work on personal accounts (never uses WAG).
+   * - "workload": systematic/automated execution (hooks, schedules, CI, issue runners) belonging on API credentials + WAG.
+   */
+  executionMode?: ExecutionMode;
+  /** Logical workload identifier (e.g. "issue-runner:default", "hook:pr-review"). Implies executionMode="workload". */
+  workload?: string;
   /** Optional sandbox profile and requirement request resolved by the host runtime. */
   sandbox?: SandboxRequest;
 }

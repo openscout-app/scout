@@ -6,6 +6,8 @@
  * its own isolation boundary and enforcement level.
  */
 
+import type { ExecutionMode } from "./agent-runs.js";
+import { isExecutionMode, validateWorkloadSlug } from "./agent-runs.js";
 import type { ScoutCapabilityEnforcement } from "./capability-matrix.js";
 import type { ScoutId } from "./common.js";
 import {
@@ -183,6 +185,10 @@ export type SandboxProfileConfig = {
   profileVolume?: string;
   /** Allow outbound Scout `ask` (`request` scope) over the talk-back forwarder. Defaults to false. */
   allowOutboundAsks?: boolean;
+  /** Restrict profile to ad-hoc work (`"work"`) or systematic workloads (`"workload"`). Profiles with WAG routes require `"workload"`. */
+  executionMode?: ExecutionMode;
+  /** Default logical workload slug bound to this profile (e.g. `"hook:pr-review"`). Implies `executionMode: "workload"`. */
+  workload?: string;
   idleTtlMs?: number;
   maxLifetimeMs?: number;
 };
@@ -192,7 +198,11 @@ export type SandboxSpec = {
   ownerNodeId: ScoutId;
   generation: number;
   profile: string;
-  /** Trusted agent identifier executing inside this sandbox (required for per-agent WAG subject derivation). */
+  /** Explicit execution mode (`"work"` vs. `"workload"`). WAG routes are refused when `"work"`. */
+  executionMode?: ExecutionMode;
+  /** Logical workload slug used to derive a workload-scoped `wl_...` subject for WAG routes. */
+  workload?: string;
+  /** Trusted agent identifier executing inside this sandbox (fallback when no workload slug is set). */
   agentId?: string;
   config: SandboxProfileConfig;
   /** Optional host path where sandboxed harness transcripts are observed (untrusted output). */
@@ -348,8 +358,11 @@ export type SandboxReceipt = Pick<
   "leaseId" | "provider" | "profile" | "declared" | "image" | "workspace"
 > & {
   outcome: SandboxReceiptOutcome;
+  executionMode?: ExecutionMode;
+  workload?: string;
   exposures: string[];
   flaggedPaths?: string[];
+  warnings?: string[];
 };
 
 export type SandboxRequirementMatchResult =
@@ -783,6 +796,31 @@ export function validateSandboxProfileConfig(raw: unknown): { ok: true; config: 
 
   if (obj.allowOutboundAsks !== undefined && typeof obj.allowOutboundAsks !== "boolean") {
     return { ok: false, error: "allowOutboundAsks must be a boolean." };
+  }
+
+  if (obj.executionMode !== undefined && !isExecutionMode(obj.executionMode)) {
+    return { ok: false, error: `Invalid sandbox executionMode: ${String(obj.executionMode)}` };
+  }
+
+  if (obj.workload !== undefined && !validateWorkloadSlug(obj.workload)) {
+    return { ok: false, error: `Invalid sandbox workload slug: ${String(obj.workload)}` };
+  }
+
+  if (obj.executionMode === "work" && obj.workload !== undefined) {
+    return { ok: false, error: "Sandbox profile with executionMode='work' cannot specify a workload slug." };
+  }
+
+  const hasWagRoute = Array.isArray(obj.proxiedRoutes)
+    && obj.proxiedRoutes.some((entry) => {
+      if (!entry || typeof entry !== "object") return false;
+      const auth = (entry as Record<string, unknown>).auth;
+      return Boolean(auth && typeof auth === "object" && (auth as Record<string, unknown>).mode === "wag");
+    });
+  if (hasWagRoute && obj.executionMode === "work") {
+    return {
+      ok: false,
+      error: "Sandbox profile with WAG proxiedRoutes cannot set executionMode='work'; WAG is reserved for systematic workloads.",
+    };
   }
 
   if (obj.idleTtlMs !== undefined && (typeof obj.idleTtlMs !== "number" || !Number.isFinite(obj.idleTtlMs) || obj.idleTtlMs <= 0)) {

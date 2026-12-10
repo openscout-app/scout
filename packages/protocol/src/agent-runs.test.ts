@@ -3,9 +3,11 @@ import { describe, expect, test } from "bun:test";
 import type { FlightRecord, InvocationRequest } from "./invocations";
 import {
   deriveProjectedAgentRunId,
+  inferExecutionMode,
   projectAgentRunFromInvocation,
   projectAgentRunFromInvocationFlight,
   projectAgentRunState,
+  validateWorkloadSlug,
 } from "./agent-runs";
 
 function makeInvocation(input: Partial<InvocationRequest> = {}): InvocationRequest {
@@ -265,7 +267,46 @@ describe("agent run projection", () => {
     expect(run.id).toBe("run:invocation:inv-no-flight");
     expect(run.state).toBe("unknown");
     expect(run.reviewState).toBe("needed");
+    expect(run.executionMode).toBe("work");
     expect(run.flightIds).toBeUndefined();
     expect(run.output).toBeUndefined();
+  });
+
+  test("classifies work vs workload from run source, explicit executionMode, and workload slug", () => {
+    expect(inferExecutionMode({ source: "ask" })).toBe("work");
+    expect(inferExecutionMode({ source: "message" })).toBe("work");
+    expect(inferExecutionMode({ source: "manual" })).toBe("work");
+    expect(inferExecutionMode({ source: "unknown" })).toBe("work");
+    expect(inferExecutionMode({ source: "schedule" })).toBe("workload");
+    expect(inferExecutionMode({ source: "hook" })).toBe("workload");
+    expect(inferExecutionMode({ source: "recipe" })).toBe("workload");
+    expect(inferExecutionMode({ source: "external_issue" })).toBe("workload");
+    expect(inferExecutionMode({ source: "eval" })).toBe("workload");
+    expect(inferExecutionMode({ source: "ask", workload: "hook:pr-review" })).toBe("workload");
+    expect(inferExecutionMode({ source: "schedule", explicit: "work" })).toBe("work");
+
+    expect(validateWorkloadSlug("hook:pr-review")).toBe(true);
+    expect(validateWorkloadSlug("issue-runner:default")).toBe(true);
+    expect(validateWorkloadSlug("../escape")).toBe(false);
+    expect(validateWorkloadSlug("-flag")).toBe(false);
+
+    const systematicRun = projectAgentRunFromInvocationFlight({
+      invocation: makeInvocation({
+        metadata: { source: "external_issue" },
+        execution: { executionMode: "workload", workload: "issue-runner:core" },
+      }),
+      flight: makeFlight({ state: "running" }),
+    });
+    expect(systematicRun.source).toBe("external_issue");
+    expect(systematicRun.executionMode).toBe("workload");
+    expect(systematicRun.workload).toBe("issue-runner:core");
+
+    const adHocRun = projectAgentRunFromInvocationFlight({
+      invocation: makeInvocation({ metadata: { source: "scout-cli" } }),
+      flight: makeFlight({ state: "running" }),
+    });
+    expect(adHocRun.source).toBe("ask");
+    expect(adHocRun.executionMode).toBe("work");
+    expect(adHocRun.workload).toBeUndefined();
   });
 });

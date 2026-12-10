@@ -7,6 +7,8 @@
  * to move server-side later with zero rewrites to roles, scopes, or views.
  */
 
+import type { ExecutionMode } from "./agent-runs.js";
+
 export type WorkloadPlacement = "edge-only" | "portable";
 
 export type RoleRoutineTrigger = {
@@ -35,6 +37,12 @@ export type RoleRoutineConfig = {
   /** Optional model/harness hint when mode includes agent judgment. */
   harness?: string;
   model?: string;
+  /** Defaults to `"workload"` for scheduled/event-triggered role routines. */
+  executionMode?: ExecutionMode;
+  /** Logical workload slug for API/WAG scoping (defaults to `role:<slug>`). */
+  workload?: string;
+  /** Optional sandbox profile for isolated workload execution. */
+  sandbox?: string;
 };
 
 export type RoleOrigin = "local" | "repo" | "workspace";

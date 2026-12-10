@@ -975,6 +975,19 @@
             "sandboxed"
           ]
         },
+        "executionMode": {
+          "description": "Ad-hoc operator work ('work', default; personal accounts, never uses WAG) vs. systematic/automated workload ('workload'; API credentials + WAG).",
+          "type": "string",
+          "enum": [
+            "work",
+            "workload"
+          ]
+        },
+        "workload": {
+          "description": "Stable logical workload slug (e.g. 'hook:pr-review', 'issue-runner:default'). Implies executionMode='workload' and scopes WAG wl_... subjects.",
+          "type": "string",
+          "minLength": 1
+        },
         "sandbox": {
           "description": "Optional sandbox profile name (or { profile, require } requirements) resolved fail-closed on the target host.",
           "anyOf": [
