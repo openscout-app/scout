@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { Readable } from "node:stream";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type {
@@ -2028,7 +2028,7 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
         orchestrator.start({ brief: "Single contender", mode: "bakeoff", workers: ["codex"] }),
       ).rejects.toMatchObject({ status: 400, code: "bakeoff_requires_multiple_workers" });
 
-      // Dry-run previews branches without creating worktrees.
+      // Dry-run previews collision-resistant branches without creating worktrees.
       const dry = await orchestrator.start({
         brief: "Implement fast LRU cache",
         mode: "bakeoff",
@@ -2039,9 +2039,19 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       });
       expect(dry.dryRun).toBe(true);
       expect(dry.worktrees).toBe(true);
-      expect(dry.workers[0]?.branchName).toBe("scout/bakeoff/bo-dry-1/1-codex");
-      expect(dry.workers[1]?.branchName).toBe("scout/bakeoff/bo-dry-1/2-claude");
+      expect(dry.workers[0]?.branchName).toMatch(/^scout\/bakeoff\/bo-dry-1-[0-9a-f]{8}\/1-codex$/);
+      expect(dry.workers[1]?.branchName).toMatch(/^scout\/bakeoff\/bo-dry-1-[0-9a-f]{8}\/2-claude$/);
       expect(deliveries.length).toBe(0);
+
+      // Named-agent targets cannot bind to isolated bakeoff worktrees (fail closed unless worktrees: false).
+      await expect(
+        orchestrator.start({
+          brief: "Named agent isolation check",
+          mode: "bakeoff",
+          workers: ["codex", "@reviewer"],
+          worktrees: true,
+        }),
+      ).rejects.toMatchObject({ status: 400, code: "bakeoff_worktrees_incompatible_target" });
 
       // Live bake-off creates sibling git worktrees and dispatches contenders targeting their isolated paths.
       const started = await orchestrator.start({
@@ -2059,24 +2069,34 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       expect(wt1).toBeTruthy();
       expect(wt2).toBeTruthy();
       expect(wt1).not.toBe(wt2);
-      expect(wt1.startsWith(repoDir)).toBe(false); // sibling, never nested inside checkout
+      const realRepoDir = realpathSync(repoDir);
+      const realWt1 = realpathSync(wt1);
+      const realWt2 = realpathSync(wt2);
+      expect(dirname(realWt1)).toBe(dirname(realRepoDir));
+      expect(dirname(realWt2)).toBe(dirname(realRepoDir));
+      expect(realWt1.startsWith(realRepoDir + sep)).toBe(false);
+      expect(realWt2.startsWith(realRepoDir + sep)).toBe(false);
       expect(existsSync(wt1)).toBe(true);
       expect(existsSync(wt2)).toBe(true);
-      expect(deliveries[0]!.target).toMatchObject({ kind: "project_path", projectPath: wt1 });
-      expect(deliveries[1]!.target).toMatchObject({ kind: "project_path", projectPath: wt2 });
+      const delivery0 = deliveries.find((d) => d.invocationMetadata?.workPlanWorkerIndex === 0)!;
+      const delivery1 = deliveries.find((d) => d.invocationMetadata?.workPlanWorkerIndex === 1)!;
+      expect(delivery0.target).toMatchObject({ kind: "project_path", projectPath: wt1 });
+      expect(delivery1.target).toMatchObject({ kind: "project_path", projectPath: wt2 });
 
       // Complete both contenders -> judge receives both branch names, worktree paths, and outputs.
+      const w0 = started.workers[0]!;
+      const w1 = started.workers[1]!;
       await orchestrator.onTerminalFlight(
-        { id: "flt-bo-1", invocationId: "inv-bo-1", requesterId: "operator", targetAgentId: "agent-1", state: "completed", output: "Codex doubly-linked list + Map", completedAt: 2000 },
-        invocations.get("inv-bo-1"),
+        { id: w0.flightId!, invocationId: w0.invocationId!, requesterId: "operator", targetAgentId: "agent-1", state: "completed", output: "Codex doubly-linked list + Map", completedAt: 2000 },
+        invocations.get(w0.invocationId!),
       );
       await orchestrator.onTerminalFlight(
-        { id: "flt-bo-2", invocationId: "inv-bo-2", requesterId: "operator", targetAgentId: "agent-2", state: "completed", output: "Claude Map insertion-order LRU", completedAt: 2001 },
-        invocations.get("inv-bo-2"),
+        { id: w1.flightId!, invocationId: w1.invocationId!, requesterId: "operator", targetAgentId: "agent-2", state: "completed", output: "Claude Map insertion-order LRU", completedAt: 2001 },
+        invocations.get(w1.invocationId!),
       );
       expect(deliveries.length).toBe(3);
-      expect(deliveries[2]!.body).toContain("scout/bakeoff/bo-live-1/1-codex");
-      expect(deliveries[2]!.body).toContain("scout/bakeoff/bo-live-1/2-claude");
+      expect(deliveries[2]!.body).toContain(w0.branchName!);
+      expect(deliveries[2]!.body).toContain(w1.branchName!);
       expect(deliveries[2]!.body).toContain("Codex doubly-linked list + Map");
       expect(deliveries[2]!.body).toContain("Claude Map insertion-order LRU");
 
@@ -2089,6 +2109,32 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       expect(workItems.get(started.workId)?.state).toBe("done");
       expect(existsSync(wt1)).toBe(true);
       expect(existsSync(wt2)).toBe(true);
+
+      // Distinct run IDs differing only by case get distinct worktrees & branches, and plain directories are refused.
+      const preparer = createGitBakeoffWorktreePreparer();
+      const wtUpper = await preparer({ runId: "trial-A", workerIndex: 0, label: "codex", projectPath: repoDir });
+      const wtLower = await preparer({ runId: "trial-a", workerIndex: 0, label: "codex", projectPath: repoDir });
+      expect(wtUpper.worktreePath).not.toBe(wtLower.worktreePath);
+      expect(wtUpper.branchName).not.toBe(wtLower.branchName);
+
+      // Re-running preparer on a real registered worktree succeeds idempotently.
+      const wtUpperAgain = await preparer({ runId: "trial-A", workerIndex: 0, label: "codex", projectPath: repoDir });
+      expect(wtUpperAgain).toEqual(wtUpper);
+
+      // Pre-existing plain directory (not a git worktree) at the target path MUST fail instead of being reused.
+      const strayDry = await orchestrator.start({
+        brief: "Stray dir check",
+        mode: "bakeoff",
+        workers: ["codex", "claude"],
+        runId: "stray-dir-test",
+        dryRun: true,
+      });
+      const runHashSeg = strayDry.workers[0]!.branchName!.split("/")[2]!;
+      const strayPath = join(dirname(realRepoDir), `demo-repo-bakeoff-${runHashSeg}-1-codex`);
+      mkdirSync(strayPath, { recursive: true });
+      await expect(
+        preparer({ runId: "stray-dir-test", workerIndex: 0, label: "codex", projectPath: repoDir }),
+      ).rejects.toThrow(/not a (valid|registered) git worktree/);
     } finally {
       rmSync(sandboxRoot, { recursive: true, force: true });
     }
@@ -2190,5 +2236,85 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
 
     expect(orch2.detail(started.runId)?.state).toBe("completed");
     expect(workItems.get(started.workId)?.state).toBe("done");
+  });
+
+  test("pool startup reserves initial slots so early completion of item 1 never double-dispatches item 0", async () => {
+    const db = createTestDb();
+    const runs = new WorkRunStore(db);
+    let releaseItem0!: () => void;
+    let item0Entered!: () => void;
+    let item1Entered!: () => void;
+    const item0Promise = new Promise<void>((resolve) => { item0Entered = resolve; });
+    const item1Promise = new Promise<void>((resolve) => { item1Entered = resolve; });
+    const item0Gate = new Promise<void>((resolve) => { releaseItem0 = resolve; });
+    const dispatchedWorkerIndices: number[] = [];
+    const invocations = new Map<string, InvocationRequest>();
+    let seq = 0;
+
+    const orchestrator = new BrokerWorkOrchestrator({
+      nodeId: "node-local",
+      operatorActorId: "operator",
+      runs,
+      defaultProjectPath: () => "/tmp/project",
+      acceptDelivery: async (req) => {
+        const idx = req.invocationMetadata?.workPlanWorkerIndex as number;
+        dispatchedWorkerIndices.push(idx);
+        seq += 1;
+        const mySeq = seq;
+        if (idx === 0) {
+          item0Entered();
+          await item0Gate;
+        }
+        const invocation: InvocationRequest = {
+          id: `inv-prace-${mySeq}`,
+          requesterId: "operator",
+          requesterNodeId: "node-local",
+          targetAgentId: `agent-${mySeq}`,
+          action: "consult",
+          task: req.body,
+          metadata: req.invocationMetadata,
+          createdAt: 1000 + mySeq,
+        };
+        const flight: FlightRecord = {
+          id: `flt-prace-${mySeq}`,
+          invocationId: invocation.id,
+          requesterId: "operator",
+          targetAgentId: invocation.targetAgentId,
+          state: "running",
+          startedAt: 1000 + mySeq,
+        };
+        invocations.set(invocation.id, invocation);
+        if (idx === 1) {
+          item1Entered();
+        }
+        return { accepted: true, invocation, flight } as ScoutDeliverResponse;
+      },
+    });
+
+    const startPromise = orchestrator.start({
+      brief: "Pool race check",
+      mode: "pool",
+      workers: ["codex"],
+      items: ["a.ts", "b.ts", "c.ts"],
+      concurrency: 2,
+    });
+
+    await Promise.all([item0Promise, item1Promise]);
+    // Item 1 completes while item 0's acceptDelivery is STILL held!
+    const inv1 = Array.from(invocations.values()).find((inv) => inv.metadata?.workPlanWorkerIndex === 1)!;
+    await orchestrator.onTerminalFlight(
+      { id: "flt-prace-2", invocationId: inv1.id, requesterId: "operator", targetAgentId: "agent-2", state: "completed", completedAt: 2000 },
+      inv1,
+    );
+
+    // Item 2 should dispatch to refill item 1's slot; item 0 must NEVER be dispatched a second time!
+    expect(dispatchedWorkerIndices).toEqual([0, 1, 2]);
+
+    releaseItem0();
+    const started = await startPromise;
+    expect(dispatchedWorkerIndices).toEqual([0, 1, 2]);
+    expect(started.workers[0]?.flightId).toBeTruthy();
+    expect(started.workers[1]?.state).toBe("completed");
+    expect(started.workers[2]?.flightId).toBeTruthy();
   });
 });

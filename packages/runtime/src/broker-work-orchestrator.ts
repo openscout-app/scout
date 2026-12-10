@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
   deriveWorkPlanTitle,
@@ -400,14 +400,20 @@ function sanitizeBranchSegment(value: string): string {
   return cleaned.slice(0, 32) || "worker";
 }
 
+function uniqueRunSegment(runId: string): string {
+  return `${sanitizeBranchSegment(runId)}-${sha256Hex(runId).slice(0, 8)}`;
+}
+
 function previewBakeoffBranchName(runId: string, workerIndex: number, label: string): string {
-  return `scout/bakeoff/${sanitizeBranchSegment(runId)}/${workerIndex + 1}-${sanitizeBranchSegment(label)}`;
+  return `scout/bakeoff/${uniqueRunSegment(runId)}/${workerIndex + 1}-${sanitizeBranchSegment(label)}`;
 }
 
 /**
  * Default git worktree preparer for `--mode bakeoff`.
  * Creates a sibling linked worktree (never nested inside the repo checkout)
- * on branch `scout/bakeoff/<runId>/<n>-<label>` and is idempotent on retries.
+ * on a collision-resistant branch `scout/bakeoff/<runId>-<hash>/<n>-<label>`.
+ * Verifies repository, branch, and worktree registration before reusing an
+ * existing path on retry.
  */
 export function createGitBakeoffWorktreePreparer(): (
   input: PrepareWorkPlanWorktreeInput,
@@ -423,12 +429,49 @@ export function createGitBakeoffWorktreePreparer(): (
       throw new Error(`Project path "${input.projectPath}" is not inside a git repository.`);
     }
 
-    const safeRunId = sanitizeBranchSegment(input.runId);
+    const { stdout: commonDirStdout } = await execFileAsync(
+      "git",
+      ["-C", gitRoot, "rev-parse", "--git-common-dir"],
+      { encoding: "utf8" },
+    );
+    const expectedCommonDir = realpathSync(resolve(gitRoot, commonDirStdout.trim()));
+
+    const runSeg = uniqueRunSegment(input.runId);
     const slug = sanitizeBranchSegment(input.label);
     const branchName = previewBakeoffBranchName(input.runId, input.workerIndex, input.label);
-    const worktreePath = join(dirname(gitRoot), `${basename(gitRoot)}-bakeoff-${safeRunId}-${input.workerIndex + 1}-${slug}`);
+    const worktreePath = join(dirname(gitRoot), `${basename(gitRoot)}-bakeoff-${runSeg}-${input.workerIndex + 1}-${slug}`);
 
     if (existsSync(worktreePath)) {
+      let inside = "";
+      let candidateCommonDir = "";
+      let candidateBranch = "";
+      try {
+        inside = (await execFileAsync("git", ["-C", worktreePath, "rev-parse", "--is-inside-work-tree"], { encoding: "utf8" })).stdout.trim();
+        const rawCommon = (await execFileAsync("git", ["-C", worktreePath, "rev-parse", "--git-common-dir"], { encoding: "utf8" })).stdout.trim();
+        candidateCommonDir = realpathSync(resolve(worktreePath, rawCommon));
+        candidateBranch = (await execFileAsync("git", ["-C", worktreePath, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" })).stdout.trim();
+      } catch {
+        throw new Error(`Existing path "${worktreePath}" is not a valid git worktree for branch "${branchName}".`);
+      }
+
+      const { stdout: listStdout } = await execFileAsync("git", ["-C", gitRoot, "worktree", "list", "--porcelain"], { encoding: "utf8" });
+      const realWorktreePath = realpathSync(worktreePath);
+      const registeredPaths = listStdout
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith("worktree "))
+        .map((line) => {
+          const p = line.slice("worktree ".length).trim();
+          try { return realpathSync(p); } catch { return p; }
+        });
+
+      if (
+        inside !== "true"
+        || candidateCommonDir !== expectedCommonDir
+        || candidateBranch !== branchName
+        || !registeredPaths.includes(realWorktreePath)
+      ) {
+        throw new Error(`Existing path "${worktreePath}" is not a registered git worktree for branch "${branchName}".`);
+      }
       return { worktreePath, branchName };
     }
 
@@ -596,6 +639,7 @@ export class BrokerWorkOrchestrator {
   private readonly inFlightRequests = new Map<string, { fingerprint: string; promise: Promise<WorkStartResponse> }>();
   private readonly startingRuns = new Map<string, Promise<unknown>>();
   private readonly cancelRequestedCounts = new Map<string, number>();
+  private readonly inFlightWorkerDispatches = new Set<string>();
 
   constructor(private readonly deps: BrokerWorkOrchestratorDeps) {
     this.now = deps.now ?? (() => Date.now());
@@ -919,7 +963,11 @@ export class BrokerWorkOrchestrator {
     return false;
   }
 
-  private findPendingPoolDispatchIndices(params: PersistedWorkPlanParams): number[] {
+  private workerDispatchKey(runId: string, idx: number): string {
+    return `${runId}:${idx}`;
+  }
+
+  private findPendingPoolDispatchIndices(runId: string, params: PersistedWorkPlanParams): number[] {
     if (params.mode !== "pool") return [];
     const cap = Math.max(1, params.concurrency ?? params.workers.length);
     const strandedQueued: number[] = [];
@@ -927,9 +975,13 @@ export class BrokerWorkOrchestrator {
 
     for (let i = 0; i < params.workers.length; i += 1) {
       const worker = params.workers[i]!;
-      if (worker.state === "queued" && !worker.flightId) {
+      if (isTerminalWorkerState(worker.state)) continue;
+      const activeDispatch = this.inFlightWorkerDispatches.has(this.workerDispatchKey(runId, i));
+      if (activeDispatch) {
+        liveInFlight += 1;
+      } else if (worker.state === "queued" && !worker.flightId) {
         strandedQueued.push(i);
-      } else if (!isTerminalWorkerState(worker.state) && worker.state !== "planned") {
+      } else if (worker.state !== "planned") {
         liveInFlight += 1;
       }
     }
@@ -939,7 +991,7 @@ export class BrokerWorkOrchestrator {
 
     const selected: number[] = strandedQueued.slice(0, slotsRemaining);
     for (let i = 0; i < params.workers.length && selected.length < slotsRemaining; i += 1) {
-      if (params.workers[i]!.state === "planned") {
+      if (params.workers[i]!.state === "planned" && !this.inFlightWorkerDispatches.has(this.workerDispatchKey(runId, i))) {
         selected.push(i);
       }
     }
@@ -1363,27 +1415,54 @@ export class BrokerWorkOrchestrator {
           updatedWorkers[i] = dispatched[i]!;
         }
       } else if (mode === "pool") {
-        const initialIndices = this.findPendingPoolDispatchIndices(afterUpsert.params);
-        const dispatched = await Promise.all(
-          initialIndices.map(async (idx) => {
-            const worker = currentWorkers[idx]!;
-            if (this.isCancelRequested(runId) || this.deps.runs.getRun(runId)?.state !== "active") {
-              return { idx, worker };
+        // Reserve initial pool slots under lock AND mark them in-flight BEFORE dispatching,
+        // so an early completion of slot 1 while slot 0's acceptDelivery is still pending
+        // can never double-dispatch slot 0.
+        const initialIndices = await this.withRunLock(runId, async () => {
+          const snap = this.deps.runs.getRun(runId);
+          if (!snap || !isPersistedWorkPlanParams(snap.params) || snap.state !== "active" || this.isCancelRequested(runId)) {
+            return [] as number[];
+          }
+          const picked = this.findPendingPoolDispatchIndices(runId, snap.params);
+          if (picked.length === 0) return picked;
+          const reservedWorkers = [...snap.params.workers];
+          for (const idx of picked) {
+            reservedWorkers[idx] = { ...reservedWorkers[idx]!, state: "queued" };
+            this.inFlightWorkerDispatches.add(this.workerDispatchKey(runId, idx));
+          }
+          this.deps.runs.updateRunParams(runId, { ...snap.params, workers: reservedWorkers } as unknown as Record<string, unknown>);
+          return picked;
+        });
+
+        try {
+          const dispatched = await Promise.all(
+            initialIndices.map(async (idx) => {
+              const worker = currentWorkers[idx]!;
+              if (this.isCancelRequested(runId) || this.deps.runs.getRun(runId)?.state !== "active") {
+                return { idx, worker };
+              }
+              dispatchedIndices.add(idx);
+              const result = await this.dispatchWorker(
+                runId,
+                workId,
+                mode,
+                requesterId,
+                worker,
+                buildPoolItemPrompt(brief, worker, currentWorkers.length),
+              );
+              return { idx, worker: result };
+            }),
+          );
+          for (const entry of dispatched) {
+            updatedWorkers[entry.idx] = entry.worker;
+          }
+        } finally {
+          // Released below inside withRunLock once results are persisted (or here on unexpected throw).
+          if (dispatchedIndices.size === 0 && initialIndices.length > 0) {
+            for (const idx of initialIndices) {
+              this.inFlightWorkerDispatches.delete(this.workerDispatchKey(runId, idx));
             }
-            dispatchedIndices.add(idx);
-            const result = await this.dispatchWorker(
-              runId,
-              workId,
-              mode,
-              requesterId,
-              worker,
-              buildPoolItemPrompt(brief, worker, currentWorkers.length),
-            );
-            return { idx, worker: result };
-          }),
-        );
-        for (const entry of dispatched) {
-          updatedWorkers[entry.idx] = entry.worker;
+          }
         }
       } else {
         // Relay: dispatch only stage 0 now; subsequent stages advance in onTerminalFlight.
@@ -1407,6 +1486,7 @@ export class BrokerWorkOrchestrator {
       }
 
       return this.withRunLock(runId, async () => {
+        try {
         const current = this.deps.runs.getRun(runId);
         if (!current || !isPersistedWorkPlanParams(current.params)) {
           throw makeHttpError(500, `Work run ${runId} disappeared during startup.`);
@@ -1419,6 +1499,11 @@ export class BrokerWorkOrchestrator {
           if (isTerminalWorkerState(existingWorker.state)) return existingWorker;
           return updatedWorkers[idx]!;
         });
+
+        // Release initial dispatch reservations now that mergedWorkers has live flightIds/states.
+        for (const idx of dispatchedIndices) {
+          this.inFlightWorkerDispatches.delete(this.workerDispatchKey(runId, idx));
+        }
 
         // If cancel() landed while dispatches were in flight, persist newly returned flight IDs
         // and mark cancelled inside the lock so cancel() reconciles and reports every flight.
@@ -1484,7 +1569,7 @@ export class BrokerWorkOrchestrator {
         } else if (
           mode === "pool"
           && saved.state === "active"
-          && this.findPendingPoolDispatchIndices(nextParams).length > 0
+          && this.findPendingPoolDispatchIndices(runId, nextParams).length > 0
         ) {
           saved = await this.dispatchPendingPoolSlots(saved, nextParams);
         }
@@ -1495,6 +1580,11 @@ export class BrokerWorkOrchestrator {
           ...summary,
           ...(warnings.length > 0 ? { warnings } : {}),
         };
+        } finally {
+          for (const idx of dispatchedIndices) {
+            this.inFlightWorkerDispatches.delete(this.workerDispatchKey(runId, idx));
+          }
+        }
       });
     })();
 
@@ -1698,6 +1788,16 @@ export class BrokerWorkOrchestrator {
       }
       if (mode === "bakeoff" && workers.length < 2) {
         throw makeHttpError(400, "Bake-off mode requires at least 2 contenders (e.g. --mode bakeoff --workers codex,claude).", "bakeoff_requires_multiple_workers");
+      }
+      if (mode === "bakeoff" && useWorktrees) {
+        const incompatible = workers.find((w) => Boolean(w.agentTarget));
+        if (incompatible) {
+          throw makeHttpError(
+            400,
+            `Bake-off worktree isolation cannot bind named agent target "${incompatible.raw}" to an isolated checkout. Use a runtime/profile/crew role (e.g. codex, claude, opus) or pass --no-worktrees.`,
+            "bakeoff_worktrees_incompatible_target",
+          );
+        }
       }
 
       const runId = spec.runId?.trim() || `run-${randomUUID().slice(0, 8)}`;
@@ -2279,7 +2379,7 @@ export class BrokerWorkOrchestrator {
             const updated = await this.advanceCompletedPanel(current, params);
             return { dryRun: false, ...this.toSummary(updated, updated.params as unknown as PersistedWorkPlanParams) };
           }
-        } else if (params.mode === "pool" && this.findPendingPoolDispatchIndices(params).length > 0) {
+        } else if (params.mode === "pool" && this.findPendingPoolDispatchIndices(runId, params).length > 0) {
           const updated = await this.dispatchPendingPoolSlots(current, params);
           return { dryRun: false, ...this.toSummary(updated, updated.params as unknown as PersistedWorkPlanParams) };
         }
@@ -2424,30 +2524,38 @@ export class BrokerWorkOrchestrator {
     // Loop so if a newly dispatched item fails synchronously, the freed slot is immediately refilled
     // (or the run settles cleanly once all items are terminal).
     while (!this.isCancelRequested(runId) && currentRun.state === "active") {
-      const slotIndices = this.findPendingPoolDispatchIndices(currentParams);
+      const slotIndices = this.findPendingPoolDispatchIndices(runId, currentParams);
       if (slotIndices.length === 0) break;
 
       const nextWorkers = [...currentParams.workers];
       for (const idx of slotIndices) {
         nextWorkers[idx] = { ...nextWorkers[idx]!, state: "queued" };
+        this.inFlightWorkerDispatches.add(this.workerDispatchKey(runId, idx));
       }
       currentParams = { ...currentParams, workers: nextWorkers };
       currentRun = this.deps.runs.updateRunParams(runId, currentParams as unknown as Record<string, unknown>);
 
-      const dispatched = await Promise.all(
-        slotIndices.map(async (idx) => {
-          const itemWorker = nextWorkers[idx]!;
-          const result = await this.dispatchWorker(
-            runId,
-            currentRun.rootWorkId,
-            "pool",
-            currentParams.requesterId,
-            itemWorker,
-            buildPoolItemPrompt(currentParams.brief, itemWorker, nextWorkers.length),
-          );
-          return { idx, result };
-        }),
-      );
+      let dispatched: Array<{ idx: number; result: WorkPlanResolvedWorker }> = [];
+      try {
+        dispatched = await Promise.all(
+          slotIndices.map(async (idx) => {
+            const itemWorker = nextWorkers[idx]!;
+            const result = await this.dispatchWorker(
+              runId,
+              currentRun.rootWorkId,
+              "pool",
+              currentParams.requesterId,
+              itemWorker,
+              buildPoolItemPrompt(currentParams.brief, itemWorker, nextWorkers.length),
+            );
+            return { idx, result };
+          }),
+        );
+      } finally {
+        for (const idx of slotIndices) {
+          this.inFlightWorkerDispatches.delete(this.workerDispatchKey(runId, idx));
+        }
+      }
 
       for (const entry of dispatched) {
         nextWorkers[entry.idx] = entry.result;
@@ -2672,7 +2780,7 @@ export class BrokerWorkOrchestrator {
         if (isTerminalWorkerState(params.workers[idx]!.state)) {
           if (this.hasPendingPanelSynthesis(params)) {
             await this.advanceCompletedPanel(run, params, completedAt);
-          } else if (params.mode === "pool" && this.findPendingPoolDispatchIndices(params).length > 0) {
+          } else if (params.mode === "pool" && this.findPendingPoolDispatchIndices(runId, params).length > 0) {
             await this.dispatchPendingPoolSlots(run, params);
           }
           return;
