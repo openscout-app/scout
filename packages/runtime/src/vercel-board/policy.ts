@@ -45,7 +45,9 @@ export interface VercelBoardDispatchCandidate {
   /** Free agents, oldest declaration first. An agent that holds a Board task on this connection is not free. */
   agents: VercelBoardDispatchAgent[];
   /** Scout's own attempts on this task, from custody. */
-  history: { attempts: number; lastEpoch: number | null; lastGotClaim: boolean; active: boolean; returned?: boolean };
+  history: { attempts: number; lastEpoch: number | null; lastGotClaim: boolean; active: boolean; returned?: boolean;
+    /** Scout's last claim landed and Scout released it because its own dispatch failed. */
+    dispatchFailed?: boolean };
 }
 
 /** A channel's settings, resolved for one candidate. */
@@ -139,6 +141,8 @@ export const VERCEL_BOARD_BUILTIN_STEPS: Record<string, VercelBoardDispatchStep>
       if (history.active) return skip("Scout already holds or is settling it");
       // The swarm returned it to the pool when the operator answered on the board, and nobody claimed it since.
       if (history.returned && history.lastEpoch === task.epoch) return pass({ note: "back in the pool after the operator answered" });
+      // Scout's own claim, released because Scout's dispatch failed: nobody else has held it since.
+      if (history.dispatchFailed && history.lastEpoch === task.epoch) return pass({ note: "Scout released it after its own dispatch failed; nobody claimed it since" });
       if (!trust.anyEpoch) {
         if (task.epoch !== 0) return skip(`the board has seen it claimed (epoch ${task.epoch}); after any claim the operator decides`);
         if (history.attempts) return skip("Scout tried it before; the operator decides now");

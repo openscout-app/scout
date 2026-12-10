@@ -161,7 +161,7 @@ claim is a skip.
 | --- | --- |
 | `guard:not-synced` | Skips a task a sync provider imported (`from` is `slack`, `github`, `linear` or another key), unless `trust.synced` names the key. |
 | `guard:operator-authored` | Skips a task the operator did not make and write, as themselves or as `scout`. `trust.authors` widens it to `allowlist` (owner and author on the allowlist) or `any`. |
-| `guard:first-claim` | Skips a task the board has seen claimed (epoch above 0), or Scout has tried. With `trust.anyEpoch`, a task another worker let go qualifies, but never one Scout itself let go or failed to claim. |
+| `guard:first-claim` | Skips a task the board has seen claimed (epoch above 0), or Scout has tried. With `trust.anyEpoch`, a task another worker let go qualifies, but never one Scout itself let go or failed to claim. One exception: a claim Scout made and released because its own dispatch failed is not a foreign claim. Scout claims that task again at the same epoch after 30 seconds, when the runtime can route to an agent of its role, and stops after three failures in a row. |
 | `resolve:for` | Claims as the role the task is kept for, or as `scout` for an open task. Skips a task kept for an actor Scout does not write as. |
 | `match:role` | Keeps a task kept for a working role, and the free agents that declared it. |
 | `match:role-or-any` | As `match:role` for a role-kept task; an open task goes to any free agent. |
@@ -658,6 +658,8 @@ Losing a claim is a normal event. Each case below has one named outcome.
 | --- | --- |
 | Follow | Reads are at-least-once. The copy applies a message only when its `version` is higher than the stored one. The cursor advances in the same transaction as the rows. A hand-off is recorded once, keyed on its feed cursor. |
 | Cursor rejected, or idle longer than the feed keeps | Do not replay. Re-read the channel in bulk, as a backfill, then follow from the head. |
+| Another board behind the same URL | A board served again from an empty directory numbers its messages from the start. Scout finds this when the feed cursor goes back, or when a message it copied was created at another time on the board. Scout drops its copy of the old board (messages, hand-offs, promotions, claims, plans, pending writes), keeps declared roles, reads the new board from the start, and shows `boardReset` in status. |
+| Dispatch refused | The runtime did not take the brief: the agent is unknown, gone, or busy without a queue. Scout releases the claim. The decision and the claim error carry the runtime's own reason and kind (`refusal`). A role that points at an agent the runtime cannot route to now is skipped with step `route`, and status shows the route of each declared agent. |
 | First connect | A bulk backfill: the head, the newest 500 messages, the task list. Older threads arrive when they change. |
 | Claim answer lost | The claim request has no idempotency key, and Board shows the token once. Scout holds a claim it cannot use. Request the shortest lease on a first claim, let it lapse, and claim again. This is a known stall of at most 300 seconds. Do not retry the claim request. |
 | Claim order | The runtime grants the Scout work claim only after the Board claim lands. It stores Scout's lease generation beside Board's `epoch`. |

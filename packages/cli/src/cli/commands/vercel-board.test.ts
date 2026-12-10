@@ -394,3 +394,35 @@ test("dispatcher --assurance maps at-least-once and at-most-once to trust.anyEpo
   const atMostOnce = parseVercelBoardCommand(["dispatcher", "--connection", "local", "--channel", "work", "--assurance", "at-most-once"]);
   expect(atMostOnce.change!({ channels: { work: { trust: { anyEpoch: true } } } })).toEqual({ channels: { work: {} } });
 });
+
+test("plain output says when posting followed the channel, which ID a role names, and why an agent or a dispatch is not routable", async () => {
+  const responses: Record<string, unknown> = {
+    "/v1/integrations/vercel-board/plan": { connectionId: "c1", channel: "search", conversationId: "room-2", tasks: [{ taskId: "t9", state: "ready" }], swarm: true, followedChannel: true },
+    "/v1/integrations/vercel-board/roles": { connectionId: "c1", notes: ["session-abc is agent session-abc.main.laptop; the role names session-abc.main.laptop, the ID a dispatch routes to."],
+      declared: [{ agentId: "session-abc.main.laptop", role: "builder", declaredAt: 1, route: { agentId: "session-abc.main.laptop", state: "unroutable", detail: "Session Abc is Gone: not_alive." } }] },
+    "/v1/integrations/vercel-board/dispatcher": { connectionId: "c1", enabled: true, policy: "manual", channels: [], capabilities: {}, policies: {}, steps: [], wakes: { events: true, sweepMs: 5000 },
+      recent: [{ taskId: "t9", channel: "search", policy: "role-only", outcome: "claim", agentId: "a1", profile: "builder", trail: [], claimed: false, error: "dispatch failed", at: 0,
+        refusal: { kind: "question", reason: "unavailable", remediation: "retry_later", detail: "A1 is Gone: busy_without_queue." } }],
+      claims: [], config: {}, swarm: true, leads: [], agents: [{ agentId: "a1", roles: ["builder"], route: { agentId: "a1", state: "unknown", detail: "no Scout agent card is named a1" } }] },
+  };
+  const dir = mkdtempSync(join(tmpdir(), "vb-out-"));
+  writeFileSync(join(dir, "plan.json"), JSON.stringify({ planningTaskId: "p1", tasks: [{ text: "Search" }] }));
+  try {
+    await withBrokerSocket(request => Response.json(responses[new URL(request.url).pathname] ?? {}), async (env, output) => {
+      const run = (args: string[]) => runVercelBoardCommand(createScoutCommandContext({ cwd: dir, env, outputMode: "plain", stdout: line => output.push(line) }), args);
+      await run(["plan", "--connection", "c1", "--channel", "search", "--file", "plan.json", "--post"]);
+      expect(output.join("\n")).toContain("Followed search on c1, so Scout keeps a copy of the plan and dispatches from it.");
+      output.length = 0;
+      await run(["role", "--connection", "c1", "--role", "builder", "--agent", "session-abc"]);
+      expect(output.join("\n")).toBe([
+        "session-abc is agent session-abc.main.laptop; the role names session-abc.main.laptop, the ID a dispatch routes to.",
+        "session-abc.main.laptop: builder: not routable now (unroutable): Session Abc is Gone: not_alive.",
+      ].join("\n"));
+      output.length = 0;
+      await run(["dispatcher", "--connection", "c1"]);
+      const text = output.join("\n");
+      expect(text).toContain("a1 (builder): not routable now (unknown): no Scout agent card is named a1");
+      expect(text).toContain("runtime refused (question, unavailable, retry_later): A1 is Gone: busy_without_queue.");
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { formatVercelBoardPlanLineage, normalizeVercelBoardPlanLineage, scoutBrokerPaths, type VercelBoardChannelDispatchConfig, type VercelBoardClaimStatus, type VercelBoardDispatchConfig, type VercelBoardDispatchDecision, type VercelBoardDispatcherStatus, type VercelBoardDispatchRunResponse, type VercelBoardClaimResponse, type VercelBoardConnectResponse, type VercelBoardConnectionStatus, type VercelBoardCredentialReference, type VercelBoardFollowResponse, type VercelBoardHandoff, type VercelBoardHandoffsResponse, type VercelBoardLeadSetRequest, type VercelBoardLeadSetResponse, type VercelBoardMessagesResponse, type VercelBoardPlanLineage, type VercelBoardPlanRequest, type VercelBoardPlanResponse, type VercelBoardPlanTask, type VercelBoardPromoteResponse, type VercelBoardRoleResponse } from "@openscout/protocol";
+import { formatVercelBoardPlanLineage, normalizeVercelBoardPlanLineage, scoutBrokerPaths, type VercelBoardChannelDispatchConfig, type VercelBoardClaimStatus, type VercelBoardDispatchConfig, type VercelBoardDispatchDecision, type VercelBoardDispatcherStatus, type VercelBoardDispatchRunResponse, type VercelBoardClaimResponse, type VercelBoardConnectResponse, type VercelBoardConnectionStatus, type VercelBoardCredentialReference, type VercelBoardFollowResponse, type VercelBoardHandoff, type VercelBoardHandoffsResponse, type VercelBoardLeadSetRequest, type VercelBoardLeadSetResponse, type VercelBoardMessagesResponse, type VercelBoardPlanLineage, type VercelBoardPlanRequest, type VercelBoardPlanResponse, type VercelBoardPlanTask, type VercelBoardPromoteResponse, type VercelBoardRoleResponse, type VercelBoardAgentRoute } from "@openscout/protocol";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { claimedSessionId } from "../../lib/core/broker/sender.ts";
@@ -562,7 +562,8 @@ function formatDecision(decision: VercelBoardDispatchDecision): string {
   const head = `${new Date(decision.at).toISOString()} ${decision.taskId} (${decision.channel || "?"}, ${decision.policy || "no policy"}): `;
   if (decision.outcome === "claim") {
     const result = decision.claimed === false ? `claim failed: ${decision.error ?? "unknown"}` : decision.claimed ? "claimed" : "would claim";
-    return `${head}${result} for ${decision.agentId} as ${decision.profile}`;
+    const refusal = decision.refusal ? `\n      runtime refused (${[decision.refusal.kind, decision.refusal.reason, decision.refusal.remediation].filter(Boolean).join(", ")}): ${decision.refusal.detail}` : "";
+    return `${head}${result} for ${decision.agentId} as ${decision.profile}${refusal}`;
   }
   return `${head}skipped${decision.step ? ` at ${decision.step}` : ""}: ${decision.reason ?? "no reason"}`;
 }
@@ -573,6 +574,12 @@ function formatClaim(claim: VercelBoardClaimStatus, now = Date.now()): string {
   return `    ${claim.taskId}: ${claim.state} by ${claim.agentId} as ${claim.profile}, epoch ${claim.epoch ?? "pending"}; lease ${claim.leaseSeconds}s until ${at(claim.until)}${left}`
     + `; renewed ${at(claim.renewedAt)}${claim.renewDueAt !== null ? `, next renewal ${at(claim.renewDueAt)}` : ""}`
     + `${claim.startedBy === "scout:vercel-board-matcher" ? "; started by the dispatcher" : ""}`;
+}
+
+/** Whether the runtime can route to a declared agent now. Silent when it can. */
+function formatRoute(route: VercelBoardAgentRoute | undefined): string {
+  if (!route || route.state === "routable") return "";
+  return `: not routable now (${route.state})${route.detail ? `: ${route.detail}` : ""}`;
 }
 
 function formatDispatcher(status: VercelBoardDispatcherStatus): string {
@@ -595,6 +602,7 @@ function formatDispatcher(status: VercelBoardDispatcherStatus): string {
     ...(Object.keys(status.policies).length ? [`  Defined policies: ${Object.entries(status.policies).map(([name, steps]) => `${name} (${steps.join(" > ")})`).join("; ")}`] : []),
     ...(status.leads.length ? ["  Plans:", ...status.leads.slice(0, 10).map(plan =>
       `    ${plan.planId} in ${plan.channel}: lead ${plan.lead ?? "none"}${plan.lineage ? `; lineage ${formatVercelBoardPlanLineage(plan.lineage)}` : ""}; ${plan.tasks.open} open, ${plan.tasks.completed} completed, ${plan.tasks.failed} failed, ${plan.tasks.blocked} waiting on the operator${plan.done ? "; ended" : ""}${plan.lastError ? `; last notice failed: ${plan.lastError}` : ""}`)] : []),
+    ...(status.agents?.length ? ["  Declared agents:", ...status.agents.map(agent => `    ${agent.agentId} (${agent.roles.join(", ")})${formatRoute(agent.route)}`)] : []),
     `  Claims:${status.claims.length ? "" : " none held"}`,
     ...status.claims.map(claim => formatClaim(claim)),
     ...(status.recent.length ? ["  Recent decisions:", ...status.recent.slice(-10).map(decision => `    ${formatDecision(decision)}`)] : []),
@@ -618,7 +626,9 @@ function formatStatus(status: VercelBoardConnectionStatus): string {
     ...channels,
     ...(status.roles ? [`  Roles: ${status.roles.join(", ")}; self-serve: ${status.selfServe?.length ? status.selfServe.join(", ") : "none"}`] : []),
     `  Board sync: ${status.syncChannels?.length ? status.syncChannels.join(", ") : "off"}`,
-    ...(status.declared?.length ? [`  Declared: ${status.declared.map(entry => `${entry.agentId} (${entry.role})`).join(", ")}`] : []),
+    ...(status.declared?.length ? [`  Declared: ${status.declared.map(entry => `${entry.agentId} (${entry.role})`).join(", ")}`,
+      ...status.declared.filter(entry => entry.route && entry.route.state !== "routable").map(entry => `    ${entry.agentId}${formatRoute(entry.route)}`)] : []),
+    ...(status.boardReset ? [`  Board changed ${new Date(status.boardReset.at).toISOString()}: ${status.boardReset.reason}`] : []),
     ...(status.dispatcher ? [`  Dispatch${status.dispatcher.enabled ? "" : " (paused)"}: ${status.dispatcher.channels.map(entry => `${entry.channel} ${entry.policy}${entry.relaxed ? " (relaxed)" : ""}${entry.swarm ? " + swarm" : ""}`).join(", ")}`] : []),
     `  Claims: ${status.custody.held} held, ${status.custody.blocked ?? 0} held for a person, ${status.custody.settling} settling, ${status.custody.lost} lost; outbox: ${status.outbox.pending} pending, ${status.outbox.unknown} unknown, ${status.outbox.failed} failed`,
     ...(status.claims?.length ? ["  Leases:", ...status.claims.map(claim => formatClaim(claim))] : []),
@@ -708,6 +718,7 @@ export async function runVercelBoardCommand(context: ScoutCommandContext, args: 
   if (request.kind === "plan") {
     const planned = payload as VercelBoardPlanResponse;
     context.output.writeValue(payload, () => [
+      ...(planned.followedChannel ? [`Followed ${planned.channel} on ${planned.connectionId}, so Scout keeps a copy of the plan and dispatches from it.`] : []),
       `Posted ${planned.tasks.length} task${planned.tasks.length === 1 ? "" : "s"} to ${planned.channel} on ${planned.connectionId}. Room: ${planned.conversationId}`,
       ...planned.tasks.map(task => `  ${task.taskId}${task.key ? ` (${task.key})` : ""}: ${task.state}`),
     ].join("\n"));
@@ -722,8 +733,11 @@ export async function runVercelBoardCommand(context: ScoutCommandContext, args: 
     return;
   }
   if (request.kind === "role") {
-    const { declared } = payload as VercelBoardRoleResponse;
-    context.output.writeValue(payload, () => declared.length ? declared.map(entry => `${entry.agentId}: ${entry.role}`).join("\n") : "No agent has declared a role.");
+    const { declared, notes } = payload as VercelBoardRoleResponse;
+    context.output.writeValue(payload, () => [
+      ...(notes ?? []),
+      ...(declared.length ? declared.map(entry => `${entry.agentId}: ${entry.role}${formatRoute(entry.route)}`) : ["No agent has declared a role."]),
+    ].join("\n"));
     return;
   }
   if (request.kind === "messages") {

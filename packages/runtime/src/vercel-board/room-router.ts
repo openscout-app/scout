@@ -10,6 +10,7 @@ import {
   type VercelBoardRoomRouterStatus,
   type VercelBoardRoomWakeRecord,
 } from "@openscout/protocol";
+import { requireVercelBoardDelivery } from "./delivery-refusal.js";
 import { vercelBoardScopedId } from "./projection.js";
 import type { VercelBoardStore } from "./store.js";
 import type { VercelBoardWireMessage } from "./wire.js";
@@ -638,9 +639,7 @@ export class VercelBoardRoomRouter {
         },
       });
 
-      if (response.kind !== "delivery" || !response.accepted) {
-        throw new Error(`the route to ${lane.agentId} needs clarification`);
-      }
+      requireVercelBoardDelivery(response, lane.agentId);
 
       const flightId = response.flight?.id ?? response.receipt.flightId;
       store.markMessagesHandled(connection.id, lane.agentId, messageIds);
@@ -656,7 +655,7 @@ export class VercelBoardRoomRouter {
         ...(flightId ? { flightId } : {}),
       });
     } catch (error) {
-      const detail = error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300);
+      const detail = error instanceof Error ? error.message.slice(0, 1000) : String(error).slice(0, 1000);
       this.deps.warn?.(`[vercel-board] room wake failed for ${lane.agentId} on ${lane.channel}/${lane.threadRootId}`, error);
       this.recordWake({
         connectionId: connection.id,

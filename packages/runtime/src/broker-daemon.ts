@@ -9,6 +9,7 @@ import { darwinSleepClocks, LiveTurnWindow, createTurnCredentialIssuer, installT
 import { withMeshPeerKeyIds } from "./broker-attribution.js";
 import { BrokerWorkRetryService } from "./broker-work-retry.js";
 import { BrokerVercelBoardService } from "./vercel-board/service.js";
+import { vercelBoardAgentRoute } from "./vercel-board/agent-route.js";
 import { createVercelBoardRoomBridge, selectActiveVercelBoardLocalAgents } from "./vercel-board/room-bridge.js";
 import { createBoardObserverAdapter, createObserverConfigReader, ObserverSupervisor } from "./observers/index.js";
 import { RoomConveneService } from "./room-convene-service.js";
@@ -2855,6 +2856,15 @@ const vercelBoardService = routeAliasDatabase ? new BrokerVercelBoardService({
   },
   createId: () => createRuntimeId("evt"),
   localAgents: () => selectActiveVercelBoardLocalAgents(runtime.peek(), nodeId),
+  // The same resolution and admission a `scout ask --to <agent>` gets, so a role names an agent the runtime can reach.
+  agentRoute: agentId => {
+    const snapshot = runtime.routingSnapshot();
+    return vercelBoardAgentRoute(agentId, {
+      agent: id => snapshot.agents[id],
+      resolveLabel: label => deliveryRouter.resolveTarget({ target: { kind: "agent_label", label } }),
+      unavailable: agent => unavailableTargetService.describe(snapshot, agent),
+    });
+  },
   warn: (message, error) => console.warn(`[openscout-runtime] ${message}`, error ?? ""),
 }) : undefined;
 
