@@ -78,3 +78,23 @@ test("a runtime with only the setup key accepts Ready decisions from a surface t
   // The proof verified, so the route itself answered; a wrong key gets invalid_local_admin_proof.
   expect(signed.error).toMatch(/^unknown task missing/);
 }, 20_000);
+
+test("a key adopted only for one broker URL signs requests to that URL and no other", async () => {
+  const controlHome = tempDirectory();
+  const { file } = ensureOperatorAttributionKey(join(controlHome, "support"));
+  const h = await broker.startBroker({ controlHome, env: { OPENSCOUT_ATTRIBUTION_KEY_FILE: undefined } });
+  const body = { ref: "missing", decision: "hold" };
+  const acceptAny = (_value: unknown): _value is { error?: string } => true;
+  const sameBroker = h.baseUrl.replace("127.0.0.1", "localhost");
+  expect(sameBroker).not.toBe(h.baseUrl);
+
+  expect(adoptBrokerAttributionKey({ OPENSCOUT_ATTRIBUTION_KEY_FILE: file }, { onlyFor: h.baseUrl })).toBe(true);
+  const signed = await requestScoutBrokerJson(h.baseUrl, "/v1/tasks/ready/decide", { method: "POST", body, acceptErrorJson: acceptAny });
+  expect(signed.error).toMatch(/^unknown task missing/);
+  const other = await requestScoutBrokerJson(sameBroker, "/v1/tasks/ready/decide", { method: "POST", body, acceptErrorJson: acceptAny });
+  expect(other.error).toBe("operator_attribution_required");
+
+  forgetAdoptedBrokerAttributionKey();
+  const forgotten = await requestScoutBrokerJson(h.baseUrl, "/v1/tasks/ready/decide", { method: "POST", body, acceptErrorJson: acceptAny });
+  expect(forgotten.error).toBe("operator_attribution_required");
+}, 20_000);

@@ -347,32 +347,43 @@ function requestBody(options: ScoutBrokerJsonRequestOptions<any>): string | unde
 
 const brokerAttributionAudiences = new Map<string, string>();
 let adoptedBrokerAttributionKey: string | undefined;
+let adoptedBrokerAttributionBaseUrl: string | undefined;
 
 /**
  * For the operator's own long-lived surfaces (scout-web, pairing): read the
  * key the runtime handed off (or an explicit OPENSCOUT_ATTRIBUTION_KEY_FILE)
  * into memory and drop both variables, so agents and tools this process spawns
  * cannot sign as the operator. Call once at startup, before spawning anything.
+ * `onlyFor` limits signing to requests to that one broker base URL; requests
+ * to any other URL go out as they would without an adopted key.
  * Returns whether a key was adopted.
  */
-export function adoptBrokerAttributionKey(env: Record<string, string | undefined> = process.env): boolean {
+export function adoptBrokerAttributionKey(
+  env: Record<string, string | undefined> = process.env,
+  options: { onlyFor?: string } = {},
+): boolean {
   const keyFile = env[OPERATOR_ATTRIBUTION_HANDOFF_ENV]?.trim() || env.OPENSCOUT_ATTRIBUTION_KEY_FILE?.trim();
   delete env[OPERATOR_ATTRIBUTION_HANDOFF_ENV];
   delete env.OPENSCOUT_ATTRIBUTION_KEY_FILE;
   if (!keyFile) return false;
   adoptedBrokerAttributionKey = readLocalAdminKey(keyFile);
+  adoptedBrokerAttributionBaseUrl = adoptedBrokerAttributionKey ? options.onlyFor : undefined;
   return Boolean(adoptedBrokerAttributionKey);
 }
 
-/** Tests only: drop a key adopted earlier in this process. */
+/** Drop a key adopted earlier in this process. */
 export function forgetAdoptedBrokerAttributionKey(): void {
   adoptedBrokerAttributionKey = undefined;
+  adoptedBrokerAttributionBaseUrl = undefined;
 }
 
 async function withBrokerAttribution<T>(baseUrl: string, path: string, options: ScoutBrokerJsonRequestOptions<T>): Promise<ScoutBrokerJsonRequestOptions<T>> {
   if (options.headers?.["x-openscout-local-admin"]) return options;
+  const adopted = adoptedBrokerAttributionKey
+    && (adoptedBrokerAttributionBaseUrl === undefined || adoptedBrokerAttributionBaseUrl === baseUrl)
+    ? adoptedBrokerAttributionKey : undefined;
   const keyFile = adoptedBrokerAttributionKey ? undefined : process.env.OPENSCOUT_ATTRIBUTION_KEY_FILE;
-  const key = adoptedBrokerAttributionKey ?? (keyFile ? readLocalAdminKey(keyFile) : undefined);
+  const key = adopted ?? (keyFile ? readLocalAdminKey(keyFile) : undefined);
   if (!key) return options;
   let destinationKeyId = brokerAttributionAudiences.get(baseUrl);
   if (!destinationKeyId) {
