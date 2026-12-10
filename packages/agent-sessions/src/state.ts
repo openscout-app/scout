@@ -95,6 +95,7 @@ export interface UpsertUserMessageResult {
   messages: UserMessage[];
   merged: UserMessage;
   replacedIds: string[];
+  conflict?: boolean;
 }
 
 function mergeUserMessageRows(existing: UserMessage, incoming: UserMessage): UserMessage {
@@ -150,11 +151,35 @@ export function upsertUserMessage(
     };
   }
 
-  // Coalesce both rows when an echo row (matched by clientMessageId) and a
-  // canonical transcript row (matched by id) already coexist.
+  if (idIndex >= 0) {
+    const existingById = messages[idIndex]!;
+    if (
+      existingById.clientMessageId
+      && cloned.clientMessageId
+      && existingById.clientMessageId !== cloned.clientMessageId
+    ) {
+      return {
+        messages: [...messages],
+        merged: existingById,
+        replacedIds: [],
+        conflict: true,
+      };
+    }
+  }
+
+  // Coalesce both rows ONLY when at least one row is a provisional echo;
+  // never coalesce or delete two distinct canonical transcript messages.
   if (idIndex >= 0 && clientIndex >= 0 && idIndex !== clientIndex) {
     const idRow = messages[idIndex]!;
     const clientRow = messages[clientIndex]!;
+    if (!idRow.provisional && !clientRow.provisional) {
+      return {
+        messages: [...messages],
+        merged: idRow,
+        replacedIds: [],
+        conflict: true,
+      };
+    }
     const keepIdRow = !idRow.provisional || Boolean(clientRow.provisional);
     const winnerIndex = keepIdRow ? idIndex : clientIndex;
     const loserIndex = keepIdRow ? clientIndex : idIndex;
@@ -179,6 +204,14 @@ export function upsertUserMessage(
 
   const targetIndex = idIndex >= 0 ? idIndex : clientIndex;
   const existing = messages[targetIndex]!;
+  if (idIndex < 0 && !existing.provisional && !cloned.provisional) {
+    return {
+      messages: [...messages],
+      merged: existing,
+      replacedIds: [],
+      conflict: true,
+    };
+  }
   const merged = mergeUserMessageRows(existing, cloned);
   const next = [...messages];
   next[targetIndex] = merged;
@@ -241,6 +274,11 @@ export function coalesceUserMessages(
     if (idIdx !== undefined && clientIdx !== undefined && idIdx !== clientIdx) {
       const idRow = result[idIdx]!;
       const clientRow = result[clientIdx]!;
+      if (!idRow.provisional && !clientRow.provisional) {
+        throw new RangeError(
+          `Cannot coalesce two canonical messages (${idRow.id}, ${clientRow.id}) on clientMessageId ${incoming.clientMessageId}.`,
+        );
+      }
       const keepIdRow = !idRow.provisional || Boolean(clientRow.provisional);
       const winnerIdx = keepIdRow ? idIdx : clientIdx;
       const loserIdx = keepIdRow ? clientIdx : idIdx;
@@ -264,6 +302,11 @@ export function coalesceUserMessages(
 
     const targetIdx = idIdx !== undefined ? idIdx : clientIdx!;
     const existing = result[targetIdx]!;
+    if (idIdx === undefined && !existing.provisional && !incoming.provisional) {
+      throw new RangeError(
+        `Cannot merge two canonical messages (${existing.id}, ${incoming.id}) on clientMessageId ${incoming.clientMessageId}.`,
+      );
+    }
     const merged = mergeUserMessageRows(existing, incoming);
     result[targetIdx] = merged;
     if (existing.id !== merged.id) {
@@ -358,8 +401,10 @@ export function applySessionStreamEvent(
       if (event.sessionId !== state.session.id || event.message.sessionId !== state.session.id) {
         return;
       }
-      const { messages } = upsertUserMessage(state.messages ?? [], event.message);
-      state.messages = messages;
+      const result = upsertUserMessage(state.messages ?? [], event.message);
+      if (!result.conflict) {
+        state.messages = result.messages;
+      }
       break;
     }
 

@@ -619,19 +619,11 @@ export function reduceJournal(
     case "message": {
       const existingMessages = state.session.messages ?? [];
       const incomingMsg = entry.payload.message;
-      const existingById = existingMessages.find((item) => item.id === incomingMsg.id);
-      if (
-        existingById?.clientMessageId
-        && incomingMsg.clientMessageId
-        && existingById.clientMessageId !== incomingMsg.clientMessageId
-      ) {
+      const upserted = upsertUserMessage(existingMessages, incomingMsg);
+      if (upserted.conflict) {
         return "resync";
       }
-
-      const { messages, merged, replacedIds } = upsertUserMessage(
-        existingMessages,
-        incomingMsg,
-      );
+      const { messages, merged, replacedIds } = upserted;
       let nextSubmissions = state.submissions;
       const clientMessageId = merged.clientMessageId;
       if (clientMessageId) {
@@ -711,6 +703,9 @@ export function reduceJournal(
           ? { ...inlineMsg, clientMessageId: incoming.clientMessageId }
           : inlineMsg;
         const upserted = upsertUserMessage(nextMessages, linkedInline);
+        if (upserted.conflict) {
+          return "resync";
+        }
         nextMessages = upserted.messages;
         inlineMerged = upserted.merged;
         messagesChanged = true;
@@ -752,6 +747,9 @@ export function reduceJournal(
             ...target,
             clientMessageId: incoming.clientMessageId,
           });
+          if (upserted.conflict) {
+            return "resync";
+          }
           nextMessages = upserted.messages;
           target = upserted.merged;
           messagesChanged = true;

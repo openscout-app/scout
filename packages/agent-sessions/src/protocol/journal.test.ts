@@ -583,6 +583,7 @@ describe("session journal reducer and derived views", () => {
             placement: "opens_turn",
             text: "hello",
             clientMessageId: "c1",
+            provisional: true,
           },
         },
       },
@@ -1267,5 +1268,21 @@ describe("session journal reducer and derived views", () => {
         message: { id: "T", sessionId: "sess-1", turnId: "t1", index: 1, at: 1002, placement: "mid_turn", text: "go", clientMessageId: "c1" },
       } as unknown as JournalEntry["payload"],
     })).toBe("resync");
+
+    // 7. Re-binding a submission from one canonical message (m1) to another canonical message (m2)
+    //    NEVER deletes m1 (returns resync cleanly, preserving both real transcript inputs).
+    const twoCanonical = applyAll(createJournalState(makeSession()), [
+      { sessionId: "sess-1", cursor: { epoch: "e1", seq: 1 }, at: 1000, payload: { kind: "message", message: { id: "m1", sessionId: "sess-1", turnId: "t1", index: 0, at: 1000, placement: "opens_turn", text: "one" } } },
+      { sessionId: "sess-1", cursor: { epoch: "e1", seq: 2 }, at: 1001, payload: { kind: "message", message: { id: "m2", sessionId: "sess-1", turnId: "t1", index: 1, at: 1001, placement: "mid_turn", text: "two" } } },
+      { sessionId: "sess-1", cursor: { epoch: "e1", seq: 3 }, at: 1002, payload: { kind: "submission", submission: { clientMessageId: "a", sessionId: "sess-1", intent: "steer", state: "landed", text: null, messageId: "m1", outcome: "started", proof: "text", at: 1000 } } },
+    ]);
+    expect(twoCanonical.session.messages?.map((m) => m.id)).toEqual(["m1", "m2"]);
+    expect(reduceJournal(twoCanonical, {
+      sessionId: "sess-1",
+      cursor: { epoch: "e1", seq: 4 },
+      at: 1003,
+      payload: { kind: "submission", submission: { clientMessageId: "a", sessionId: "sess-1", intent: "steer", state: "landed", text: null, messageId: "m2", outcome: "steered", proof: "id", at: 1000 } },
+    })).toBe("resync");
+    expect(twoCanonical.session.messages?.map((m) => m.id)).toEqual(["m1", "m2"]);
   });
 });
