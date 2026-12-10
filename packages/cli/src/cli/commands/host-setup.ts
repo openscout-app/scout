@@ -281,7 +281,7 @@ export const SETUP_HOST_SPECS: Record<SetupHostId, SetupHostSpec> = {
     },
     externalSteps: [
       "Read the Muse agent guide: https://openscout.app/muse/agents.md",
-      "Direct Tailscale pairing (recommended): pair Muse as a mesh guest with scout-tailscale and check status via `scout mesh guests list`",
+      "Direct Tailscale pairing (recommended): install scout-tailscale with Python 3.14 / OpenSSL 3.5+ (`uv tool install --python 3.14 scout-tailscale`), pair as a mesh guest, and check status via `scout mesh guests list`",
       "Optional hosted gateway: inside Muse's cloud VM (not the local `scout` CLI), install the separate remote Python client from https://openscout.app/remote/install.sh and run its `scout login --as muse` flow",
     ],
   },
