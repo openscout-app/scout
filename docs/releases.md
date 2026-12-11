@@ -145,6 +145,24 @@ node scripts/release-notes.mjs <version>
 `scripts/release-notes.test.mjs` fails when a section from 0.5.1 on has no
 headline bullet.
 
+## 0.8.4 operator question routing, swarm orchestration, and hardened permission supervision
+
+Scout 0.8.4 separates cross-harness operator question tools from permission
+requests and Turbo auto-approval, adds unified `scout work --swarm`
+orchestration and WorkLifecycle station steps, introduces pluggable BYOK
+permission classifiers with cooldown and failover, hardens sender attribution
+and Scout Computer capability contracts, and accepts the renamed
+`Scout-<version>-arm64.dmg` desktop installer. Install with
+`bun add -g @openscout/scout`.
+
+### What's changed
+
+* Separate operator questions from permissions and Turbo auto-approval
+* Add unified `scout work --swarm` orchestration and WorkLifecycle presets
+* Add pluggable BYOK permission classifier with cooldown and failover
+* Harden sender attribution and Scout Computer capability contracts
+* Support `Scout-<version>-arm64.dmg` carrying `Scout.app` in `scout desktop install`
+
 ## 0.8.3 platform-packaged scoutd and cross-platform npm releases
 
 Scout 0.8.3 decouples the native Rust `scoutd` supervisor binary into its own
