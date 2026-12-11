@@ -1181,7 +1181,7 @@ export class BrokerWorkOrchestrator {
       summary: input.summary ?? input.brief,
       createdById: existing?.createdById ?? input.requesterId,
       ownerId: existing?.ownerId ?? input.requesterId,
-      nextMoveOwnerId: existing?.nextMoveOwnerId ?? input.requesterId,
+      nextMoveOwnerId: existing?.nextMoveOwnerId ?? existing?.ownerId ?? input.requesterId,
       state: input.state,
       acceptanceState: "none",
       priority: existing?.priority ?? "normal",

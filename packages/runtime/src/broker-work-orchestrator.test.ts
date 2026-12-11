@@ -293,6 +293,10 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
     expect(synthDelivery.body).toContain("Opus verdict: also invalidate settled cache on 401.");
     expect(synthDelivery.workItem?.parentId).toBe(started.body.workId);
 
+    // A reassigned root without an explicit next move keeps its owner on settlement.
+    const root = workItems.get(started.body.workId)!;
+    workItems.set(root.id, { ...root, ownerId: "panel-lead", nextMoveOwnerId: undefined });
+
     // Complete synthesizer -> root work item becomes done!
     await orchestrator.onTerminalFlight(
       {
@@ -312,7 +316,7 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
     expect(detailRes.status).toBe(200);
     expect(detailRes.body.state).toBe("completed");
     expect(detailRes.body.synthesizer?.state).toBe("completed");
-    expect(workItems.get(started.body.workId)?.state).toBe("done");
+    expect(workItems.get(root.id)).toMatchObject({ state: "done", nextMoveOwnerId: "panel-lead" });
   });
 
   test("relay mode advances stage-by-stage with prior outputs and halts cleanly on failure", async () => {
