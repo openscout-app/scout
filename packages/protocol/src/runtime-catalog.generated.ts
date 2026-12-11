@@ -2,7 +2,7 @@
 
 export const SCOUT_RUNTIME_CATALOG_DATA = {
   "schemaVersion": "openscout.runtime-catalog.v1",
-  "revision": "2026-11-24.1",
+  "revision": "2026-12-11.1",
   "harnesses": [
     {
       "id": "claude",
@@ -143,6 +143,28 @@ export const SCOUT_RUNTIME_CATALOG_DATA = {
       },
       "models": [
         {
+          "id": "gpt-6.3-astra",
+          "label": "6.3 Astra",
+          "enabled": true,
+          "default": true,
+          "description": "Most capable model for complex reasoning, coding, and professional work",
+          "family": "GPT",
+          "version": "6.3 Astra",
+          "contextWindowTokens": 1050000,
+          "reasoningEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra"
+          ],
+          "defaultReasoningEffort": "low",
+          "presentation": {
+            "detail": "Most capable"
+          }
+        },
+        {
           "id": "gpt-6.2-sol",
           "label": "6.2 Sol",
           "enabled": true,
@@ -167,7 +189,7 @@ export const SCOUT_RUNTIME_CATALOG_DATA = {
           "id": "gpt-6.2-astra",
           "label": "6.2 Astra",
           "enabled": true,
-          "description": "Most capable model for complex coding and professional work",
+          "description": "Previous generation model for complex coding and professional work",
           "family": "GPT",
           "version": "6.2 Astra",
           "contextWindowTokens": 272000,
@@ -179,17 +201,13 @@ export const SCOUT_RUNTIME_CATALOG_DATA = {
             "max",
             "ultra"
           ],
-          "defaultReasoningEffort": "low",
-          "presentation": {
-            "detail": "Most capable"
-          }
+          "defaultReasoningEffort": "low"
         },
         {
           "id": "gpt-6-astra",
           "label": "6 Astra",
           "enabled": true,
-          "default": true,
-          "description": "Most capable for complex reasoning, coding, computer use, research, and document creation",
+          "description": "Previous generation model for complex reasoning, coding, computer use, research, and document creation",
           "family": "GPT",
           "version": "6 Astra",
           "contextWindowTokens": 1050000,

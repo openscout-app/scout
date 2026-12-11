@@ -5,6 +5,7 @@ import { buildOrchestrationProviderMap } from "./orchestration-provider-map.js";
 
 test("taste resolves reviewed family and gateway IDs rather than storing model versions", () => {
   const resolved = resolveScoutModelTaste(SCOUT_MODEL_TASTE, SCOUT_RUNTIME_CATALOG);
+  expect(resolved.astra?.route.model).toBe("gpt-6.3-astra");
   expect(resolved.sol?.route.model).toBe("gpt-6.2-sol");
   expect(resolved.grok?.route.model).toBe("grok-4.7");
   expect(resolved.glm?.route.model).toBe("opencode-go/glm-5.3");
@@ -22,7 +23,7 @@ test("published preferences and catalog affect advisory picks without changing c
   const report = { generatedAt: 1, generatedAtLocal: "fixture", providers: [] };
   const map = buildOrchestrationProviderMap(report, { taste, catalog, now: 1 });
   expect(map.assignments[0]?.route.model).toBe("gpt-7-luna");
-  expect(SCOUT_RUNTIME_CATALOG.harnesses.find(h => h.id === "codex")!.models.find(m => m.default)?.id).toBe("gpt-6-astra");
+  expect(SCOUT_RUNTIME_CATALOG.harnesses.find(h => h.id === "codex")!.models.find(m => m.default)?.id).toBe("gpt-6.3-astra");
 });
 
 test("malformed remote opinions cannot enter the routing map", () => {
