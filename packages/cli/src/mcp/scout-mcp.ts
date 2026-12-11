@@ -4494,9 +4494,10 @@ export function createScoutMcpServer(options: {
         .catch(() => mcpSessionAgentId(resolvedCurrentDirectory, env));
       if (roomId) {
         try {
-          const res = await aliasBrokerRequest<Record<string, unknown>>("/v1/rooms/say", {
+          // The rooms.say operation route; it attributes the session's agent id.
+          const res = await aliasBrokerRequest<Record<string, unknown>>("/v1/rooms/messages", {
             method: "POST",
-            body: JSON.stringify({ roomId, body, ...(replyTo ? { replyTo } : {}) }),
+            body: JSON.stringify({ room: roomId, body, actorId: resolvedSenderId, ...(replyTo ? { replyToMessageId: replyTo } : {}) }),
           });
           return { ok: true, roomId, ...res };
         } catch (error) {
@@ -4575,6 +4576,15 @@ export function createScoutMcpServer(options: {
     operation, body,
   ));
   registerOperationTools(server, DEFINED_OPERATIONS, aliasBrokerRequest, {
+    // Room writes send this session's agent id, as every other MCP write does;
+    // a named sender is kept, and an operator claim becomes the session's id.
+    enrichInput: async (op, input) => {
+      const field = op.mcpName === "rooms_say" ? "actorId" : op.mcpName === "rooms_convene" ? "createdByActorId" : undefined;
+      if (!field) return input;
+      const currentDirectory = resolveToolCurrentDirectory(undefined, options.defaultCurrentDirectory);
+      const claimed = typeof input[field] === "string" ? input[field] as string : undefined;
+      return { ...input, [field]: await resolveMcpSenderId(deps, claimed, currentDirectory, env) };
+    },
     toolMetaFor: (op) =>
       op.mcpName === "rooms_read" || op.mcpName === "rooms_convene"
         ? SCOUT_ROOMS_TOOL_META
@@ -6913,6 +6923,7 @@ export function createScoutMcpServer(options: {
         ...(input.lead ? { lead: input.lead } : {}),
         ...(input.requestId ? { requestId: input.requestId } : {}),
         ...(input.dryRun ? { dryRun: true } : {}),
+        requesterId: await resolveMcpSenderId(deps, undefined, resolvedCurrentDirectory, env),
       };
       const result = deps.startWorkPlan
         ? await deps.startWorkPlan(brokerUrl, spec)

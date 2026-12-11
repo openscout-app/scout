@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { InvocationRequest, MessageRecord, QuestionRecord, RuntimeSnapshot, WorkItemRecord } from "@openscout/protocol";
 import { requestScoutBrokerJson } from "./broker-api.js";
@@ -254,3 +256,52 @@ test("the CLI signs operator requests with the configured attribution key", asyn
     delete process.env.OPENSCOUT_BROKER_SOCKET_ONLY;
   }
 }, 15_000);
+
+test("room, show, post and work-start writes are attributed like every other write", async () => {
+  const h = await broker.startBroker();
+  await broker.seedBasicConversation(h);
+  const workspace = mkdtempSync(join(tmpdir(), "openscout-attributed-writes-"));
+  writeFileSync(join(workspace, "notes.md"), "# Notes\n");
+  try {
+    const say = (actorId: string | undefined, body: string) => ({ room: "channel.shared", body, ...(actorId ? { actorId } : {}) });
+    const unsignedOperator = await post(h.baseUrl, "/v1/rooms/messages", say("operator", "unsigned operator room post"));
+    expect(unsignedOperator).toMatchObject({ status: 403, body: { error: "sender_unverified", detail: expect.stringContaining("operator's terminal") } });
+    const unnamed = await post(h.baseUrl, "/v1/rooms/messages", say(undefined, "unnamed room post"));
+    expect(unnamed.status).toBe(403);
+    const agent = await post(h.baseUrl, "/v1/rooms/messages", say("builder", "agent room post"));
+    expect(agent).toMatchObject({ status: 200, body: { actorId: "builder" } });
+    const signed = await broker.postJson<any>(h.baseUrl, "/v1/rooms/messages", say("operator", "signed room post"));
+    expect(signed.actorId).toBe("operator");
+    const state = await snapshot(h.baseUrl);
+    expect(Object.values(state.messages).some(message => message.body === "unsigned operator room post" || message.body === "unnamed room post")).toBe(false);
+    expect(state.messages[agent.body.messageId]).toMatchObject({ actorId: "builder", metadata: { attribution: { actorId: "builder", source: "unverified" } } });
+    expect(state.messages[signed.messageId]).toMatchObject({ actorId: "operator", metadata: { attribution: { actorId: "operator", source: "local-admin" } } });
+
+    const convene = await post(h.baseUrl, "/v1/rooms/convene", { title: "unsigned-convene", participants: ["operator"], createdByActorId: "operator" });
+    expect(convene.status).toBe(403);
+    const agentConvene = await post(h.baseUrl, "/v1/rooms/convene", { title: "agent-convene", participants: ["operator"], createdByActorId: "builder" });
+    expect(agentConvene.status).toBe(200);
+    expect(agentConvene.body.convene.createdByActorId).toBe("builder");
+    const room = (await snapshot(h.baseUrl)).conversations[agentConvene.body.convene.channelId];
+    expect(room?.metadata?.attribution).toMatchObject({ actorId: "builder", source: "unverified" });
+
+    const caller = (actorId: string) => ({ actorId, currentDirectory: workspace });
+    const operatorShow = await post(h.baseUrl, "/v1/shows", { path: "notes.md", caller: caller("operator") });
+    expect(operatorShow).toMatchObject({ status: 403, body: { error: "sender_unverified" } });
+    const agentShow = await post(h.baseUrl, "/v1/shows", { path: "notes.md", caller: caller("builder") });
+    expect(agentShow.status).toBe(201);
+    expect(agentShow.body.show.agentId).toBe("builder");
+    const operatorPost = await post(h.baseUrl, "/v1/posts", { text: "unsigned operator post", caller: caller("operator") });
+    expect(operatorPost).toMatchObject({ status: 403, body: { error: "sender_unverified" } });
+    const agentPost = await post(h.baseUrl, "/v1/posts", { text: "agent post", caller: caller("builder") });
+    expect(agentPost.status).toBe(201);
+    expect(agentPost.body.post.author.agentId).toBe("builder");
+
+    const work = (requesterId?: string) => ({ brief: "Attribution check", projectPath: workspace, workers: ["fabric"], dryRun: true, ...(requesterId ? { requesterId } : {}) });
+    expect(await post(h.baseUrl, "/v1/work/start", work("operator"))).toMatchObject({ status: 403, body: { error: "sender_unverified" } });
+    expect((await post(h.baseUrl, "/v1/work/start", work())).status).toBe(403);
+    expect((await post(h.baseUrl, "/v1/work/start", work("builder"))).status).not.toBe(403);
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
+}, 20_000);

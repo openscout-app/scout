@@ -1,4 +1,5 @@
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "../portable-types.js";
+import { SenderUnverifiedError } from "../broker-attribution.js";
 import {
   OperationError,
   unwrapZodSchema,
@@ -148,6 +149,10 @@ export async function dispatchOperationHttp(
     });
     options.sendJson(options.response, 200, result);
   } catch (error) {
+    if (error instanceof SenderUnverifiedError) {
+      options.sendJson(options.response, error.status, { error: error.code, detail: error.detail });
+      return true;
+    }
     if (error instanceof OperationError) {
       options.sendJson(options.response, error.status, {
         error: error.code,

@@ -42,6 +42,11 @@ export const OPERATOR_TERMINAL_SIGNED_ROUTES: readonly string[] = [
   "POST /v1/collaboration/records",
   "POST /v1/collaboration/events",
   "POST /v1/tasks/notify",
+  "POST /v1/rooms/messages",
+  "POST /v1/rooms/convene",
+  "POST /v1/shows",
+  "POST /v1/posts",
+  "POST /v1/work/start",
 ];
 
 /**

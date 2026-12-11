@@ -30,6 +30,7 @@ import { resolveBrokerControlUrl, resolveOpenScoutSupportPaths } from "@openscou
 
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { resolveCommandSenderId } from "../../lib/core/broker/sender.ts";
 import { runWorkRetryCommand } from "./work-retry.ts";
 
 export const WORK_COMMAND_HELP = [
@@ -1146,6 +1147,7 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
       ...(parsed.runId ? { runId: parsed.runId } : {}),
       ...(parsed.requestId ? { requestId: parsed.requestId } : {}),
       ...(parsed.dryRun ? { dryRun: true } : {}),
+      requesterId: await resolveCommandSenderId(baseSpec.requesterId, context.cwd, context.env),
     };
 
     const result = await requestScoutBrokerJson<WorkStartResponse>(brokerUrl, "/v1/work/start", {

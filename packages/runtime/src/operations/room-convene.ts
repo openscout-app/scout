@@ -135,7 +135,7 @@ export const ROOMS_CONVENE_OPERATION = defineOperation({
     message: z.string().max(4000).optional().describe("Optional opening brief included in every summon."),
     joinTimeoutSeconds: z.number().int().min(10).max(3600).default(90).describe("Seconds before unjoined seats are marked timed_out and escalated."),
     onMissing: RoomOnMissingSchema.default("scoutbot").describe("What to do when any participant fails or times out: error, scoutbot, or operator."),
-    createdByActorId: z.string().min(1).optional().describe("Initiating actor ID (defaults to operator)."),
+    createdByActorId: z.string().min(1).optional().describe("Initiating actor ID. Scout clients fill in your own agent id; the broker records only a sender it can attribute and refuses an unproven operator claim."),
   }),
   output: z.object({
     convene: RoomConveneRecordSchema,
@@ -268,7 +268,7 @@ export const ROOMS_SAY_OPERATION = defineOperation({
     room: z.string().min(1).describe("Convene ID (cnv-...), channel ID (chn-...), convened room title, or board:<connectionId>:<channel>."),
     body: z.string().min(1).max(8000).describe("Message text to post in the room."),
     replyToMessageId: z.string().min(1).optional().describe("Optional message ID to reply to in-thread."),
-    actorId: z.string().min(1).optional().describe("Optional sender actor ID (defaults to operator)."),
+    actorId: z.string().min(1).optional().describe("Optional sender actor ID. Scout clients fill in your own agent id; the broker records only a sender it can attribute and refuses an unproven operator claim."),
     idempotencyKey: z.string().min(1).max(200).optional().describe("Optional idempotency key for safe retries when posting to a Board-backed room."),
   }),
   output: z.object({
