@@ -3,9 +3,9 @@ import { z } from "zod";
 import { buildShowUrl, SHOW_AUDIENCES, SHOW_LIMITS, validateCheckpoint } from "@openscout/protocol";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
-import { json, readRequestBody } from "./broker-http-helpers.js";
+import { json, readRequestBody, senderUnverified } from "./broker-http-helpers.js";
 import { BrokerShowStore, ShowError } from "./broker-show-store.js";
-import { CallerMismatchError, callerSchema, resolveCallerSession } from "./broker-posts-http.js";
+import { attributedCaller, CallerMismatchError, callerSchema, resolveCallerSession } from "./broker-posts-http.js";
 
 const inputSchema = z.object({
   path: z.string().min(1).max(4096).optional(),
@@ -38,6 +38,8 @@ export type ShowHttpDeps = {
   store?: BrokerShowStore;
   snapshot: () => Pick<RuntimeSnapshot, "agents" | "endpoints">;
   webOrigin?: () => string | undefined;
+  /** Ids of person actors, so an unproven claim of one is refused. */
+  personActorIds?: () => ReadonlySet<string>;
 };
 
 let streams = 0;
@@ -73,7 +75,8 @@ export async function handleShowRoute(request: RuntimeHttpRequestLike, response:
     if (create) {
       const parsed = inputSchema.safeParse(await readRequestBody(request, { maxBytes: SHOW_LIMITS.inlineManifestBytes + 32_768, requireJsonContentType: true }));
       if (!parsed.success) throw new ShowError("invalid_show_request");
-      const { caller, path, paths, checkpoint, title, caption, questions, audience, requestId } = parsed.data;
+      const { path, paths, checkpoint, title, caption, questions, audience, requestId } = parsed.data;
+      const caller = attributedCaller(request, parsed.data.caller, deps.personActorIds);
       let session: ReturnType<typeof resolveCallerSession>;
       try { session = resolveCallerSession(deps.snapshot(), caller, "show"); }
       catch (error) { if (error instanceof CallerMismatchError) { json(response, 409, { error: error.message, detail: error.detail }); return true; } throw error; }
@@ -200,6 +203,7 @@ export async function handleShowRoute(request: RuntimeHttpRequestLike, response:
     }
   } catch (error) {
     if (response.getHeader?.("content-type")) { response.destroy?.(); return true; }
+    if (senderUnverified(response, error)) return true;
     if (error instanceof ShowError) json(response, error.status, { error: error.message, ...(error.detail ? { detail: error.detail } : {}) });
     else json(response, 400, { error: "show_failed_check_path_and_permissions" });
   }

@@ -5,6 +5,7 @@ import type {
   ConversationDefinition,
   FlightRecord,
   ChannelInviteRoute,
+  ScoutAttribution,
 } from "@openscout/protocol";
 import { mintChannelId, readChannelInvites } from "@openscout/protocol";
 import type { BrokerChannelInviteService } from "./broker-channel-invite-service.js";
@@ -268,7 +269,12 @@ export class RoomConveneService {
     this.sweepTimer = undefined;
   }
 
-  async convene(input: RoomsConveneInput): Promise<RoomsConveneOutput> {
+  /**
+   * The broker route attributes an HTTP caller and passes the result here with
+   * `createdByActorId` already set to its actor. In-process callers pass no
+   * attribution and keep the operator default.
+   */
+  async convene(input: RoomsConveneInput, options: { attribution?: ScoutAttribution } = {}): Promise<RoomsConveneOutput> {
     const nowMs = this.now();
     const conveneId = this.createId("cnv");
     const createdByActorId = input.createdByActorId?.trim() || this.deps.operatorId;
@@ -315,6 +321,7 @@ export class RoomConveneService {
           metadata: {
             conveneId,
             surface: "scout-chat",
+            ...(options.attribution ? { attribution: options.attribution } : {}),
           },
         };
       });
@@ -611,7 +618,8 @@ export class RoomConveneService {
     };
   }
 
-  async say(input: RoomsSayInput): Promise<RoomsSayOutput> {
+  /** As for `convene`: the route sets `actorId` to the attribution's actor. */
+  async say(input: RoomsSayInput, options: { attribution?: ScoutAttribution } = {}): Promise<RoomsSayOutput> {
     const target = this.resolveRoomTarget(input.room);
     const actorId = input.actorId?.trim() || this.deps.operatorId;
     if (target.board) {
@@ -648,7 +656,10 @@ export class RoomConveneService {
       body: input.body,
       ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
       messageClass: "agent",
-      ...(target.conveneId ? { metadata: { conveneId: target.conveneId } } : {}),
+      ...(target.conveneId || options.attribution ? { metadata: {
+        ...(target.conveneId ? { conveneId: target.conveneId } : {}),
+        ...(options.attribution ? { attribution: options.attribution } : {}),
+      } } : {}),
     });
     const nowMs = this.now();
     return {

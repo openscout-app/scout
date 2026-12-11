@@ -4,7 +4,8 @@ import { z } from "zod";
 import { POST_LIMITS, type AgentEndpoint, type ScoutPost } from "@openscout/protocol";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
-import { json, readRequestBody } from "./broker-http-helpers.js";
+import { json, readRequestBody, senderUnverified } from "./broker-http-helpers.js";
+import { brokerAttributionFor } from "./broker-attribution.js";
 import { endpointStronglyMatchesSession } from "./broker-endpoint-selection.js";
 import { BrokerShowStore, ShowError } from "./broker-show-store.js";
 import { BrokerPostStore, PostError, postFromShow, preparePost } from "./broker-post-store.js";
@@ -15,6 +16,16 @@ export const callerSchema = z.object({
   metadata: z.object({ sessionId: z.string().max(512).optional(), harness: z.string().max(64).optional() }).optional(),
 }).strict();
 export type PostCaller = z.infer<typeof callerSchema>;
+
+/**
+ * The caller with its actor attributed by the broker: a proven operator, a
+ * turn credential's agent, or an unproven named agent. An unproven person claim
+ * throws SenderUnverifiedError, which the routes answer with 403.
+ */
+export function attributedCaller(request: RuntimeHttpRequestLike, caller: PostCaller, personActorIds?: () => ReadonlySet<string>): PostCaller {
+  const attribution = brokerAttributionFor({ claimedActorId: caller.actorId, context: request.transportContext, personActorIds: personActorIds?.() });
+  return attribution.actorId === caller.actorId ? caller : { ...caller, actorId: attribution.actorId };
+}
 
 export class CallerMismatchError extends Error {
   constructor(message: string, readonly detail: string) { super(message); }
@@ -62,6 +73,8 @@ export type PostHttpDeps = {
   shows?: BrokerShowStore;
   snapshot: () => Pick<RuntimeSnapshot, "agents" | "endpoints">;
   authorName?: PostAuthorNamer;
+  /** Ids of person actors, so an unproven claim of one is refused. */
+  personActorIds?: () => ReadonlySet<string>;
 };
 
 /** Posts and the shows no post carries, oldest first, newest `limit`. */
@@ -94,7 +107,8 @@ export async function handlePostRoute(request: RuntimeHttpRequestLike, response:
     if (create) {
       const parsed = inputSchema.safeParse(await readRequestBody(request, { maxBytes: 32_768, requireJsonContentType: true }));
       if (!parsed.success) throw new PostError("invalid_post_request");
-      const { caller, file, milestone } = parsed.data;
+      const { file, milestone } = parsed.data;
+      const caller = attributedCaller(request, parsed.data.caller, deps.personActorIds);
       const session = resolveCallerSession(deps.snapshot(), caller, "post");
       // Refuse a bad post before its file becomes a show.
       const { text, links } = preparePost(parsed.data);
@@ -117,6 +131,7 @@ export async function handlePostRoute(request: RuntimeHttpRequestLike, response:
       json(response, 200, { posts: await listPosts(deps, since, limit) });
     }
   } catch (error) {
+    if (senderUnverified(response, error)) return true;
     if (error instanceof CallerMismatchError) { json(response, 409, { error: error.message, detail: error.detail }); return true; }
     const known = error instanceof PostError || error instanceof ShowError;
     const detail = known ? (error as PostError).detail : undefined;

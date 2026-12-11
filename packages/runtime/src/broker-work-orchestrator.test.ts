@@ -85,6 +85,9 @@ async function callRouterRaw<T>(
     host: "127.0.0.1:43110",
     ...headers,
   };
+  // These calls stand for the operator's signed terminal: /v1/work/start
+  // attributes its requester, and only a proven operator may default to it.
+  Object.assign(req, { transportContext: { transport: "loopback", operator: true } });
 
   let status = 200;
   const chunks: Buffer[] = [];

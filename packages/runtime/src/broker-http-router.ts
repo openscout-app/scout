@@ -1846,8 +1846,9 @@ export function createBrokerHttpRouter(
       return;
     }
   }
-  if (await handleShowRoute(request, response, url, deps.shows ?? { snapshot: () => ({ agents: {}, endpoints: {} }) })) return;
-  if (await handlePostRoute(request, response, url, deps.posts ?? { snapshot: () => ({ agents: {}, endpoints: {} }) })) return;
+  const personActorIds = () => brokerPersonActorIds(currentAttributionSnapshot());
+  if (await handleShowRoute(request, response, url, { snapshot: () => ({ agents: {}, endpoints: {} }), ...deps.shows, personActorIds })) return;
+  if (await handlePostRoute(request, response, url, { snapshot: () => ({ agents: {}, endpoints: {} }), ...deps.posts, personActorIds })) return;
   if (await handleRoutineRoute(request, response, url, deps.routines ?? {})) return;
   if (await handleTrackerRoute(request, response, url, deps.trackers ?? {})) return;
   if (await handleDeskRoute(request, response, url, deps.desk ?? {})) return;
@@ -1965,8 +1966,14 @@ export function createBrokerHttpRouter(
     response,
     operations: DEFINED_OPERATIONS,
     handlers: {
+      // Room writes are attributed like every other write: an unproven person
+      // claim or a missing sender is refused with 403 sender_unverified.
       "rooms.convene": deps.roomConveneService
-        ? (input) => deps.roomConveneService!.convene(input)
+        ? async (input) => {
+          const attribution = brokerAttributionFor({ claimedActorId: input.createdByActorId, context: request.transportContext,
+            personActorIds: brokerPersonActorIds(currentAttributionSnapshot()) });
+          return deps.roomConveneService!.convene({ ...input, createdByActorId: attribution.actorId }, { attribution });
+        }
         : undefined,
       "rooms.convene.status": deps.roomConveneService
         ? (input) => deps.roomConveneService!.status(input)
@@ -1975,7 +1982,11 @@ export function createBrokerHttpRouter(
         ? (input) => deps.roomConveneService!.read(input)
         : undefined,
       "rooms.say": deps.roomConveneService
-        ? (input) => deps.roomConveneService!.say(input)
+        ? async (input) => {
+          const attribution = brokerAttributionFor({ claimedActorId: input.actorId, context: request.transportContext,
+            personActorIds: brokerPersonActorIds(currentAttributionSnapshot()) });
+          return deps.roomConveneService!.say({ ...input, actorId: attribution.actorId }, { attribution });
+        }
         : undefined,
     },
     forwardedNodeId,
@@ -3296,9 +3307,12 @@ export function createBrokerHttpRouter(
     if (method === "POST" && url.pathname === "/v1/work/start") {
       try {
         const body = await readRequestBody<WorkPlanSpec>(request, { maxBytes: 256 * 1024 });
-        const result = await orchestrator.start(body);
+        const attribution = brokerAttributionFor({ claimedActorId: body.requesterId, context: request.transportContext,
+          personActorIds: brokerPersonActorIds(currentAttributionSnapshot()) });
+        const result = await orchestrator.start({ ...body, requesterId: attribution.actorId });
         json(response, 200, result);
       } catch (error) {
+        if (senderUnverified(response, error)) return;
         const status = (error as { status?: number } | null)?.status;
         if (typeof status === "number" && status >= 400 && status < 600) {
           const code = (error as { code?: string } | null)?.code;
