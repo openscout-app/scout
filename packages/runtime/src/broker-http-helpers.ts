@@ -1,4 +1,5 @@
 import { AssistantClaimError } from "./broker-assistant-claims.js";
+import { SenderUnverifiedError } from "./broker-attribution.js";
 import { BrokerRecordCacheUnavailable } from "./broker-record-reader.js";
 import { BrokerMessageBodyCacheUnavailable } from "./broker-message-body-cache.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
@@ -231,7 +232,15 @@ export function storageFailureStatus(error: unknown): { status: 503 | 507; error
   return null;
 }
 
+/** Answer 403 sender_unverified when the error is one; returns whether it answered. */
+export function senderUnverified(response: RuntimeHttpResponseLike, error: unknown): boolean {
+  if (!(error instanceof SenderUnverifiedError)) return false;
+  json(response, error.status, { error: error.code, detail: error.detail });
+  return true;
+}
+
 export function badRequest(response: RuntimeHttpResponseLike, error: unknown): void {
+  if (senderUnverified(response, error)) return;
   if (error instanceof AssistantClaimError) {
     json(response, error.status, { error: error.code, ...(error.retryAfterMs !== undefined ? { retryAfterMs: error.retryAfterMs } : {}) });
     return;

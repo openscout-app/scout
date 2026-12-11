@@ -3,7 +3,25 @@ import type { AgentEndpoint, MetadataMap, ScoutAttribution } from "@openscout/pr
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 import type { RuntimeRequestTransportContext } from "./portable-types.js";
 
+/**
+ * Reserved id of old records whose sender was not proven. The runtime no
+ * longer records it; readers of history still see it.
+ */
 export const UNAUTHENTICATED_LOCAL_ACTOR_ID = "local-unverified";
+
+export const SENDER_UNVERIFIED_DETAIL =
+  "Send a named agent sender (for example your agent id), or run from the operator's terminal so the request is signed.";
+
+/** A request whose sender cannot be proven or named. Routes answer 403 sender_unverified. */
+export class SenderUnverifiedError extends Error {
+  readonly status = 403;
+  readonly code = "sender_unverified";
+  readonly detail = SENDER_UNVERIFIED_DETAIL;
+  constructor(readonly claimedActorId?: string) {
+    super(`sender_unverified: ${SENDER_UNVERIFIED_DETAIL}`);
+    this.name = "SenderUnverifiedError";
+  }
+}
 
 export function brokerAttributionFor(input: {
   claimedActorId?: string;
@@ -13,6 +31,7 @@ export function brokerAttributionFor(input: {
   unverifiedPeer?: boolean;
 }): ScoutAttribution {
   const claimed = input.claimedActorId?.trim() || undefined;
+  if (claimed === UNAUTHENTICATED_LOCAL_ACTOR_ID) throw new SenderUnverifiedError(claimed);
   const person = claimed === "operator" || Boolean(claimed && input.personActorIds?.has(claimed));
   const principal = transportPrincipal(input.context);
   const operator = !input.unverifiedPeer && principal?.kind === "local_operator" && brokerAttributionRequiresOperator(input.context);
@@ -25,9 +44,17 @@ export function brokerAttributionFor(input: {
   else if (principal?.kind === "guest") actorId = principal.keyId;
   else if (principal?.kind === "hub_runner") actorId = principal.hostId;
   else if (principal && "agentId" in principal) actorId = principal.agentId;
-  else if (operator) actorId = person && claimed !== "operator" ? UNAUTHENTICATED_LOCAL_ACTOR_ID : claimed ?? "operator";
-  else if (peerKeyId || input.unverifiedPeer) actorId = claimed ?? peerKeyId ?? UNAUTHENTICATED_LOCAL_ACTOR_ID;
-  else actorId = person || !claimed ? UNAUTHENTICATED_LOCAL_ACTOR_ID : claimed;
+  else if (operator) {
+    if (person && claimed !== "operator") throw new SenderUnverifiedError(claimed);
+    actorId = claimed ?? "operator";
+  } else if (peerKeyId || input.unverifiedPeer) {
+    const named = claimed ?? peerKeyId;
+    if (!named) throw new SenderUnverifiedError();
+    actorId = named;
+  } else {
+    if (person || !claimed) throw new SenderUnverifiedError(claimed);
+    actorId = claimed;
+  }
   const rootPeerKeyId = input.parent?.rootPeerKeyId ?? peerKeyId;
   return {
     actorId,

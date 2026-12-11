@@ -1,25 +1,32 @@
 import { describe, expect, test } from "bun:test";
-import { brokerAttributionFor, brokerAttributionRequiresOperator, brokerAttributionFromMetadata, UNAUTHENTICATED_LOCAL_ACTOR_ID } from "./broker-attribution.js";
+import { brokerAttributionFor, brokerAttributionRequiresOperator, brokerAttributionFromMetadata, SenderUnverifiedError, UNAUTHENTICATED_LOCAL_ACTOR_ID } from "./broker-attribution.js";
 
 const people = new Set(["operator", "person-two"]);
 
 describe("broker attribution", () => {
   test("missing ingress is not operator proof; canonical principal wins over legacy flags", () => {
-    expect(brokerAttributionFor({})).toEqual({ actorId: UNAUTHENTICATED_LOCAL_ACTOR_ID, rootActorId: UNAUTHENTICATED_LOCAL_ACTOR_ID, source: "unverified" });
+    expect(() => brokerAttributionFor({})).toThrow(SenderUnverifiedError);
     expect(brokerAttributionRequiresOperator(undefined)).toBe(false);
     const guest = { transport: "loopback", operator: true, principal: { kind: "guest", grantId: "g", keyId: "guest-key" } } as const;
     expect(brokerAttributionFor({ context: guest, claimedActorId: "operator" })).toMatchObject({ actorId: "guest-key", claimedActorId: "operator", source: "unverified" });
     expect(brokerAttributionRequiresOperator(guest)).toBe(false);
   });
 
-  test("an unverified person claim becomes a non-person local identity", () => {
-    expect(brokerAttributionFor({ claimedActorId: "operator", context: { transport: "loopback" }, personActorIds: people })).toEqual({
-      actorId: UNAUTHENTICATED_LOCAL_ACTOR_ID,
-      rootActorId: UNAUTHENTICATED_LOCAL_ACTOR_ID,
-      source: "unverified",
-      claimedActorId: "operator",
-    });
-    expect(brokerAttributionFor({ claimedActorId: "person-two", context: { transport: "loopback" }, personActorIds: people }).actorId).toBe(UNAUTHENTICATED_LOCAL_ACTOR_ID);
+  test("an unverified person claim, no claim, or the reserved id is refused, never recorded", () => {
+    const local = { transport: "loopback" } as const;
+    for (const claimedActorId of ["operator", "person-two", undefined, "", UNAUTHENTICATED_LOCAL_ACTOR_ID]) {
+      expect(() => brokerAttributionFor({ claimedActorId, context: local, personActorIds: people })).toThrow(SenderUnverifiedError);
+    }
+    try {
+      brokerAttributionFor({ claimedActorId: "operator", context: local, personActorIds: people });
+    } catch (error) {
+      expect(error).toMatchObject({ status: 403, code: "sender_unverified", detail: expect.stringContaining("named agent sender") });
+    }
+  });
+
+  test("mesh with no claim and no peer key is refused", () => {
+    expect(() => brokerAttributionFor({ context: { transport: "loopback" }, unverifiedPeer: true })).toThrow(SenderUnverifiedError);
+    expect(brokerAttributionFor({ context: { transport: "remote", peer: { keyId: "key-a", tier: "control" } }, unverifiedPeer: true }).actorId).toBe("key-a");
   });
 
   test("an unverified agent keeps its own claimed identity, not a user identity", () => {
@@ -32,8 +39,10 @@ describe("broker attribution", () => {
     expect(brokerAttributionFor({ claimedActorId: "operator", context: { transport: "loopback", operator: true }, personActorIds: people })).toMatchObject({
       actorId: "operator", rootActorId: "operator", source: "local-admin",
     });
-    expect(brokerAttributionFor({ claimedActorId: "person-two", context: { transport: "loopback", operator: true }, personActorIds: people })).toMatchObject({
-      actorId: UNAUTHENTICATED_LOCAL_ACTOR_ID, claimedActorId: "person-two",
+    expect(() => brokerAttributionFor({ claimedActorId: "person-two", context: { transport: "loopback", operator: true }, personActorIds: people }))
+      .toThrow(SenderUnverifiedError);
+    expect(brokerAttributionFor({ context: { transport: "loopback", operator: true }, personActorIds: people })).toMatchObject({
+      actorId: "operator", source: "local-admin",
     });
   });
 

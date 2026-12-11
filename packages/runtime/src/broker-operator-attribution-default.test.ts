@@ -79,6 +79,23 @@ test("a runtime with only the setup key accepts Ready decisions from a surface t
   expect(signed.error).toMatch(/^unknown task missing/);
 }, 20_000);
 
+test("the runtime creates the operator key on start when it is missing, and not when an explicit file is set", async () => {
+  const controlHome = tempDirectory();
+  const file = defaultOperatorAttributionKeyFile(join(controlHome, "support"));
+  const h = await broker.startBroker({ controlHome, env: { OPENSCOUT_ATTRIBUTION_KEY_FILE: undefined } });
+  expect(statSync(file).mode & 0o777).toBe(0o600);
+  const body = { ref: "missing", decision: "hold" };
+  const acceptAny = (_value: unknown): _value is { error?: string } => true;
+  expect(adoptBrokerAttributionKey({ [OPERATOR_ATTRIBUTION_HANDOFF_ENV]: file })).toBe(true);
+  const signed = await requestScoutBrokerJson(h.baseUrl, "/v1/tasks/ready/decide", { method: "POST", body, acceptErrorJson: acceptAny });
+  expect(signed.error).toMatch(/^unknown task missing/);
+
+  const explicitHome = tempDirectory();
+  const explicit = ensureOperatorAttributionKey(tempDirectory()).file;
+  await broker.startBroker({ controlHome: explicitHome, env: { OPENSCOUT_ATTRIBUTION_KEY_FILE: explicit } });
+  expect(resolveOperatorAttributionKeyFile({}, join(explicitHome, "support"))).toBeUndefined();
+}, 30_000);
+
 test("a key adopted only for one broker URL signs requests to that URL and no other", async () => {
   const controlHome = tempDirectory();
   const { file } = ensureOperatorAttributionKey(join(controlHome, "support"));

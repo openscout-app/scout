@@ -783,8 +783,9 @@ silently substitute the local operator's privileges.
 Attribution V1 adds `metadata.attribution` to those coordination records. The
 runtime, not the payload, resolves the acting `actorId`, original `rootActorId`,
 verification `source`, and any rejected `claimedActorId`. Local-admin and scoped
-proofs are verified at ingress. Direct local unverified person claims become
-`local-unverified`; agent claims remain agents. Mesh routes preserve origin actor
+proofs are verified at ingress. Direct local person claims without proof are
+refused before writing; named agent claims remain unverified. Older records
+may still name `local-unverified`. Mesh routes preserve origin actor
 ids but always mark them unverified, including on loopback forwards. Parent links
 propagate the root as provenance only. When ingress verifies a peer's signature,
 `peerKeyId` names the enrolled key that signed the request, and `rootPeerKeyId`

@@ -2,11 +2,18 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { adoptBrokerAttributionKey, forgetAdoptedBrokerAttributionKey, requestScoutBrokerJson } from "@openscout/runtime/client";
+import {
+  adoptBrokerAttributionKey,
+  forgetAdoptedBrokerAttributionKey,
+  requestScoutBrokerJson,
+  setUnsignedOperatorClaimPolicy,
+} from "@openscout/runtime/client";
+import { resolveOperatorName } from "@openscout/runtime/config";
 import {
   OPERATOR_TERMINAL_SIGNED_ROUTES,
   OPERATOR_TERMINAL_UNSIGNED_BODY_KEYS,
   adoptOperatorTerminalKey,
+  installUnsignedOperatorClaimPolicy,
   isOperatorTerminal,
   shouldAdoptOperatorTerminalKey,
 } from "./operator-terminal-attribution.ts";
@@ -136,11 +143,12 @@ describe("adoptOperatorTerminalKey", () => {
 });
 
 describe("the terminal route fence", () => {
-  type Seen = { method: string; path: string; signed: boolean };
+  type Seen = { method: string; path: string; signed: boolean; body?: Record<string, unknown> };
   const servers: Array<{ stop: (force?: boolean) => void }> = [];
   const dirs: string[] = [];
   afterEach(() => {
     forgetAdoptedBrokerAttributionKey();
+    setUnsignedOperatorClaimPolicy(undefined);
     for (const server of servers.splice(0)) server.stop(true);
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
@@ -154,9 +162,12 @@ describe("the terminal route fence", () => {
     const server = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
-      fetch(request) {
+      async fetch(request) {
         const url = new URL(request.url);
-        seen.push({ method: request.method, path: url.pathname, signed: request.headers.has("x-openscout-local-admin") });
+        const text = request.method === "GET" ? "" : await request.text();
+        let body: Record<string, unknown> | undefined;
+        try { body = text ? JSON.parse(text) : undefined; } catch { body = undefined; }
+        seen.push({ method: request.method, path: url.pathname, signed: request.headers.has("x-openscout-local-admin"), body });
         return Response.json(url.pathname === "/v1/node" ? { card: { keyId: "broker-key" } } : { ok: true });
       },
     });
@@ -171,6 +182,65 @@ describe("the terminal route fence", () => {
     const [method, path] = route.split(" ") as [string, string];
     return seen.filter(entry => entry.method === method && entry.path === path.split("?")[0]).map(entry => entry.signed);
   };
+
+  test("an unsigned request never claims the operator: it claims the directory's named sender", async () => {
+    const { seen, baseUrl } = setup();
+    installUnsignedOperatorClaimPolicy({}, () => "/tmp/acme-app");
+    const operatorName = resolveOperatorName().trim();
+    await send(baseUrl, "POST /v1/deliver", { requesterId: "operator", caller: { actorId: "operator" }, targetAgentId: "operator", body: "hi operator" });
+    await send(baseUrl, "POST /v1/messages", { actorId: operatorName || "operator", body: "x" });
+    await send(baseUrl, "POST /v1/roles/assignments", { assignedById: "operator" });
+    await send(baseUrl, "POST /v1/messages", { actorId: "builder-agent", body: "x" });
+    await send(baseUrl, "POST /v1/agents", { actorId: "operator" });
+    const [deliver, named, role, agent, registration] = seen.map(entry => entry.body!);
+    const sender = deliver!.requesterId as string;
+    expect(sender).not.toBe("operator");
+    expect(sender).toContain("acme-app");
+    expect(deliver).toMatchObject({ caller: { actorId: sender }, targetAgentId: "operator", body: "hi operator" });
+    expect(named!.actorId).toBe(sender);
+    expect(role!.assignedById).toBe(sender);
+    expect(agent!.actorId).toBe("builder-agent");
+    expect(registration!.actorId).toBe("operator");
+    expect(seen.every(entry => !entry.signed)).toBe(true);
+  });
+
+  test("local broker writes rewrite their sender claim without changing the subject", async () => {
+    // Pinned from broker-http-router (including attributedActorId and task replies),
+    // broker-http-entity-write-routes and broker-attachments-http. Mesh bundles
+    // carry forwarded claims; actor registration names a subject, not a sender.
+    const fields: Record<string, string[]> = {
+      requesterId: ["deliver", "skills/run", "flights", "invocations", "collaboration/records/r/invoke"],
+      senderId: ["messages/reply"],
+      actorId: ["messages", "messages/reply", "messages/with-attachments", "operator/notify-with-attachment",
+        "attachments/read", "message-reactions", "message-reactions/remove", "tasks/notify", "collaboration/events",
+        "work/claim", "work/update", "work/move", "work/review", "roles/slots/r", "missions/m/log",
+        "conversations/c/questions/q/respond", "conversations/c/corrections", "conversations/c/pins", "conversations/c/read-cursors"],
+      assignedById: ["roles/assignments"], revokedById: ["roles/assignments/r/revoke"],
+      createdById: ["collaboration/records"], requestedById: ["manual-review/dispatches", "manual-review/occurrences"],
+    };
+    const { seen, baseUrl } = setup();
+    installUnsignedOperatorClaimPolicy({}, () => "/tmp/acme-app");
+    for (const [field, paths] of Object.entries(fields)) for (const path of paths) {
+      await send(baseUrl, `POST /v1/${path}`, { [field]: "operator", targetAgentId: "operator",
+        ...(field === "senderId" ? { ref: "f" } : {}), ...(path.endsWith("/read-cursors") ? { operation: "preferences" } : {}) });
+      const body = seen.at(-1)!.body!;
+      expect(body[field], path).toContain("acme-app");
+      expect(body.targetAgentId).toBe("operator");
+    }
+  });
+
+  test("a signed request keeps the operator claim, and the operator's name becomes operator", async () => {
+    const { file, seen, baseUrl } = setup();
+    installUnsignedOperatorClaimPolicy({}, () => "/tmp/acme-app");
+    expect(adoptBrokerAttributionKey({ OPENSCOUT_ATTRIBUTION_KEY_FILE: file }, terminalScope(baseUrl))).toBe(true);
+    const operatorName = resolveOperatorName().trim() || "operator";
+    await send(baseUrl, "POST /v1/deliver", { requesterId: operatorName, caller: { actorId: "operator" } });
+    await send(baseUrl, "POST /v1/deliver", { requesterId: "operator", execution: { sandbox: { profile: "none" } } });
+    const deliveries = seen.filter(entry => entry.path === "/v1/deliver");
+    expect(deliveries[0]).toMatchObject({ signed: true, body: { requesterId: "operator", caller: { actorId: "operator" } } });
+    expect(deliveries[1]!.signed).toBe(false);
+    expect(deliveries[1]!.body!.requesterId).not.toBe("operator");
+  });
 
   const terminalScope = (baseUrl: string) => ({
     onlyFor: baseUrl, onlyRoutes: OPERATOR_TERMINAL_SIGNED_ROUTES, unsignedBodyKeys: OPERATOR_TERMINAL_UNSIGNED_BODY_KEYS,

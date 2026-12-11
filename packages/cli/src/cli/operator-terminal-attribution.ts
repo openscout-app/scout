@@ -1,11 +1,16 @@
 import { existsSync } from "node:fs";
 import { isCodingAgentHost } from "@openscout/runtime";
-import { adoptBrokerAttributionKey, forgetAdoptedBrokerAttributionKey, requestScoutBrokerJson } from "@openscout/runtime/client";
+import {
+  adoptBrokerAttributionKey,
+  forgetAdoptedBrokerAttributionKey,
+  requestScoutBrokerJson,
+  setUnsignedOperatorClaimPolicy,
+} from "@openscout/runtime/client";
 import { resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
 import { defaultOperatorAttributionKeyFile } from "@openscout/runtime/mesh";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import { resolveScoutBrokerUrl } from "../lib/core/broker/service.ts";
-import { resolveHerdrAgentName } from "../lib/core/broker/sender.ts";
+import { directoryAgentSenderId, isOperatorSenderId, resolveHerdrAgentName } from "../lib/core/broker/sender.ts";
 
 /**
  * The routes a terminal-adopted key signs. This list is the fence: any other
@@ -87,6 +92,19 @@ export function shouldAdoptOperatorTerminalKey(command: string, input: OperatorT
   if (NON_SIGNING_COMMANDS.has(command)) return false;
   if (input.env.OPENSCOUT_ATTRIBUTION_KEY_FILE?.trim()) return false;
   return isOperatorTerminal(input);
+}
+
+/**
+ * The CLI claims the operator only on a request a key signs. Any request that
+ * goes out unsigned (no TTY, no key, proof refused, a route or body outside the
+ * fence) claims the named sender for the working directory instead, the same id
+ * the MCP server falls back to, so the runtime never has to refuse it.
+ */
+export function installUnsignedOperatorClaimPolicy(env: NodeJS.ProcessEnv, currentDirectory: () => string = () => process.cwd()): void {
+  setUnsignedOperatorClaimPolicy({
+    isOperatorClaim: isOperatorSenderId,
+    replacement: () => directoryAgentSenderId(currentDirectory(), env),
+  });
 }
 
 export type OperatorTerminalAdoptionDeps = {
