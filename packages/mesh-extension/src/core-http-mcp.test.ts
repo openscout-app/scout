@@ -255,3 +255,17 @@ test('MCP server surfaces safe caller-facing diagnostics while keeping untyped 5
     await server.close();
   }
 });
+
+test('invocation lookups carry a flight output once, at the top level',async()=>{
+  const f=fixture();f.snap.flights.f.output='the answer';
+  for(const [tool,args] of [['invocations_get',{flightId:'f'}],['invocations_wait',{flightId:'f',timeoutSeconds:1}]] as const){
+    const r:any=await f.adapter.call(tool,args);
+    expect(r.output).toBe('the answer');expect(r.flight.output).toBeUndefined();
+    expect(r.flight).toMatchObject({id:'f',state:'completed'});expect(r.terminal).toBe(true);
+    expect(r.waitStatus).toBe(tool==='invocations_get'?'not_requested':'completed');
+  }
+  expect(f.snap.flights.f.output).toBe('the answer');
+  f.snap.flights.f.output='';
+  const empty:any=await f.adapter.call('invocations_get',{flightId:'f'});
+  expect(empty.output).toBe('');expect(empty.flight.output).toBe('');
+});

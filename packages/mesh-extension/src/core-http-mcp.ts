@@ -149,8 +149,14 @@ export class CoreHttpAdapter {
       } while (true);
       if (flight?.invocationId) lifecycle = await request(`/v1/invocations/${encodeURIComponent(flight.invocationId)}/lifecycle`);
       const terminal = !!flight && ['completed','failed','cancelled'].includes(flight.state);
-      return { ...context, flightId: a.flightId, found: !!flight, flight: flight ?? null, lifecycle: lifecycle ?? null,
-        terminal, output: flight?.output ?? null, error: flight?.error ?? null,
+      const output = flight?.output ?? null;
+      // The reply text is carried once, at the top level; drop the identical copy from the returned flight.
+      let returned = flight ?? null;
+      if (returned && typeof returned.output === 'string' && returned.output.length > 0 && returned.output === output) {
+        const { output: _duplicate, ...rest } = returned; returned = rest;
+      }
+      return { ...context, flightId: a.flightId, found: !!flight, flight: returned, lifecycle: lifecycle ?? null,
+        terminal, output, error: flight?.error ?? null,
         waitStatus: name === 'invocations_get' ? 'not_requested' : terminal ? 'completed' : 'timed_out' };
     }
     if (name === 'labels_brief' || name === 'labels_feed') {
