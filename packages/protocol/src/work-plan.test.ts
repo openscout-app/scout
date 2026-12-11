@@ -61,8 +61,7 @@ describe("work-plan protocol helpers", () => {
   test("infers work plan mode from spec fields and derives concise titles", () => {
     expect(inferWorkPlanMode({ brief: "Review auth" })).toBe("panel");
     expect(inferWorkPlanMode({ brief: "Polish pages", representativePage: "/home" })).toBe("sweep");
-    expect(inferWorkPlanMode({ brief: "Audit routes", items: ["/home", "/work"] })).toBe("pool");
-    expect(inferWorkPlanMode({ brief: "Compare", worktrees: true })).toBe("bakeoff");
+    expect(() => inferWorkPlanMode({ brief: "Compare", mode: "bakeoff" as never })).toThrow(/Expected one of: panel, relay, sweep/);
     expect(inferWorkPlanMode({ brief: "Pipeline", mode: "relay" })).toBe("relay");
 
     expect(deriveWorkPlanTitle("  First line\nSecond line")).toBe("First line");

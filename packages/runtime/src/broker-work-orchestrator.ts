@@ -257,9 +257,7 @@ function fingerprintSpec(
     runId: spec.runId?.trim() || null,
     workers: spec.workers ?? null,
     synthesize: spec.synthesize ?? null,
-    items: spec.items ?? null,
     concurrency: spec.concurrency ?? null,
-    worktrees: spec.worktrees ?? null,
     lifecycle: spec.lifecycle?.trim() || null,
     representativePage: spec.representativePage?.trim() || null,
     pages: spec.pages ?? null,
@@ -1275,14 +1273,6 @@ export class BrokerWorkOrchestrator {
     const requesterId = spec.requesterId?.trim() || this.deps.operatorActorId;
     const requestId = spec.requestId?.trim() || null;
     const fingerprint = fingerprintSpec(spec, mode, projectPath, requesterId);
-
-    if (mode === "bakeoff" || mode === "pool") {
-      throw makeHttpError(
-        400,
-        `Work mode "${mode}" is not enabled yet (PR 2). Use --mode panel, relay, or sweep.`,
-        "unsupported_work_mode",
-      );
-    }
 
     if (requestId && !spec.dryRun) {
       const active = this.inFlightRequests.get(requestId);
