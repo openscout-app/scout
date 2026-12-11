@@ -1,3 +1,8 @@
+import {
+  buildScopedA2ASecuritySchemes,
+  isEdgeRoutableScope,
+  type AgentExposurePolicy,
+} from "./a2a-exposure.js";
 import type { MetadataMap, ScoutId } from "./common.js";
 import type { FlightRecord, InvocationRequest } from "./invocations.js";
 import type { ScoutAgentCard } from "./scout-agent-card.js";
@@ -399,15 +404,22 @@ export function a2aAgentCardFromScoutCard(
     protocolBinding?: string;
     transport?: string;
     capabilities?: Partial<A2AAgentCapabilities>;
+    exposure?: AgentExposurePolicy;
+    stripLocalHints?: boolean;
   },
 ): A2AAgentCard {
+  const effectiveExposure = options.exposure ?? card.exposure;
+  const edgeScoped = Boolean(
+    options.stripLocalHints
+    || (effectiveExposure && isEdgeRoutableScope(effectiveExposure.scope)),
+  );
   const inputModes = card.defaultInputModes?.length ? card.defaultInputModes : ["text/plain"];
   const outputModes = card.defaultOutputModes?.length ? card.defaultOutputModes : ["text/plain"];
   const skills = (card.skills?.length ? card.skills : [{
     id: "chat",
     name: "Chat",
     description: `Route messages and invocations to ${card.displayName}.`,
-    tags: ["openscout", card.harness],
+    tags: edgeScoped ? ["openscout"] : ["openscout", card.harness],
   }]).map((skill, index) => ({
     id: skill.id?.trim() || a2aSkillId(skill.name, `skill-${index + 1}`),
     name: skill.name,
@@ -417,6 +429,42 @@ export function a2aAgentCardFromScoutCard(
     inputModes,
     outputModes,
   }));
+
+  const defaultEdgeSecurity = edgeScoped
+    ? buildScopedA2ASecuritySchemes(options.url)
+    : undefined;
+  const securitySchemes = card.securitySchemes ?? defaultEdgeSecurity?.securitySchemes;
+  const security = card.securityRequirements
+    ? card.securityRequirements.map((requirement) => Object.fromEntries(
+        requirement.map((scheme) => [scheme, [] as string[]]),
+      ))
+    : defaultEdgeSecurity?.security;
+
+  const metadata: MetadataMap = edgeScoped
+    ? {
+        ...(effectiveExposure ? {
+          scoutWorkloadId: effectiveExposure.workloadId,
+          scoutExposureScope: effectiveExposure.scope,
+          scoutExecutionPosture: effectiveExposure.posture,
+          scoutOfflineQueue: effectiveExposure.offlineQueue,
+        } : card.workloadId ? { scoutWorkloadId: card.workloadId } : {}),
+        scoutHandle: effectiveExposure?.slug ?? card.handle,
+      }
+    : {
+        scoutAgentId: card.agentId,
+        scoutDefinitionId: card.definitionId,
+        scoutHandle: card.handle,
+        scoutSelector: card.selector,
+        scoutHarness: card.harness,
+        scoutTransport: card.transport,
+        brokerRegistered: card.brokerRegistered,
+        ...(card.workloadId ? { scoutWorkloadId: card.workloadId } : {}),
+        ...(effectiveExposure ? {
+          scoutExposureScope: effectiveExposure.scope,
+          scoutExecutionPosture: effectiveExposure.posture,
+        } : {}),
+        ...(card.metadata ?? {}),
+      };
 
   return {
     protocolVersion: options.protocolVersion ?? A2A_PROTOCOL_VERSION,
@@ -435,8 +483,8 @@ export function a2aAgentCardFromScoutCard(
     capabilities: {
       streaming: false,
       pushNotifications: false,
-      stateTransitionHistory: true,
-      extendedAgentCard: true,
+      stateTransitionHistory: !edgeScoped,
+      extendedAgentCard: !edgeScoped,
       ...options.capabilities,
     },
     defaultInputModes: inputModes,
@@ -448,24 +496,11 @@ export function a2aAgentCardFromScoutCard(
         protocolBinding: options.protocolBinding ?? "JSONRPC",
         protocolVersion: options.protocolVersion ?? A2A_PROTOCOL_VERSION,
         transport: options.transport ?? "http",
-        tenant: card.agentId,
+        tenant: edgeScoped ? (effectiveExposure?.workloadId ?? card.workloadId ?? card.agentId) : card.agentId,
       },
     ],
-    ...(card.securitySchemes ? { securitySchemes: card.securitySchemes } : {}),
-    ...(card.securityRequirements ? {
-      security: card.securityRequirements.map((requirement) => Object.fromEntries(
-        requirement.map((scheme) => [scheme, [] as string[]]),
-      )),
-    } : {}),
-    metadata: {
-      scoutAgentId: card.agentId,
-      scoutDefinitionId: card.definitionId,
-      scoutHandle: card.handle,
-      scoutSelector: card.selector,
-      scoutHarness: card.harness,
-      scoutTransport: card.transport,
-      brokerRegistered: card.brokerRegistered,
-      ...(card.metadata ?? {}),
-    },
+    ...(securitySchemes ? { securitySchemes } : {}),
+    ...(security ? { security } : {}),
+    metadata,
   };
 }

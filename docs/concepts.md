@@ -370,7 +370,7 @@ The term mapping:
 | `Message` | `MessageRecord` / `InvocationRequest.task` | Inbound A2A text messages become Scout invocations for work-style requests. |
 | `Task` | `FlightRecord` | A2A tasks are projected from Scout flight state; the original `InvocationRequest` is kept separately. |
 | `Artifact` | `FlightRecord.output` / durable artifacts | Text output maps to A2A text artifacts today; rich artifact persistence is future work. |
-| skills / interfaces / auth | fields on `ScoutAgentCard` and its A2A projection | Skills and interfaces are projected; A2A-specific auth policy is not implemented. |
+| skills / interfaces / auth | fields on `ScoutAgentCard` and its A2A projection | Skills, interfaces, and scoped WAG/OAuth2 security schemes are projected when an agent opts into an edge exposure policy (`machine`, `owner`, `team`, or `global`). See [`scoped-a2a-urls.md`](./specs/scoped-a2a-urls.md). |
 
 What Scout does **not** claim: that every agent is defined by Scout, that every
 agent speaks Scout's protocol, that every boundary is Scout-owned, or that its
