@@ -6,8 +6,10 @@ import {
   a2aTaskFromFlight,
   a2aTextFromMessage,
   a2aTaskStateFromFlightState,
+  evaluateScopedA2AAccess,
   isA2ATerminalTaskState,
   isEdgeRoutableScope,
+  isValidWorkloadId,
   validateAgentExposurePolicy,
   type A2AAgentCard,
   type A2AJsonRpcRequest,
@@ -18,11 +20,16 @@ import {
   type A2ATask,
   type A2ATaskIdParams,
   type A2ATaskState,
+  type AccessAction,
+  type AccessTurn,
   type AgentDefinition,
+  type AgentExecutionPosture,
   type AgentExposurePolicy,
   type AgentExposureScope,
   type FlightRecord,
+  type HostResource,
   type InvocationRequest,
+  type Principal,
   type ScoutAgentCard,
 } from "@openscout/protocol";
 
@@ -40,16 +47,27 @@ type ActiveInvocationTasks = {
   has(invocationId: string): boolean;
 };
 
-export interface BrokerA2ACallContext {
-  /** Scope through which the request arrived. Absent implies host-local `"machine"` scope. */
-  inboundScope?: AgentExposureScope;
-  /** Verified caller principal ID. When present, enforces strict `read-own` task isolation. */
-  callerPrincipalId?: string;
-  /** Immutable workload ID (`wl_...`) verified at the edge. */
-  verifiedWorkloadId?: string;
-  /** Team slug verified at the edge when `inboundScope === "team"`. */
+export type BrokerA2ARemoteCallContext = {
+  kind: "remote";
+  /** Verified remote scope through which the request arrived. */
+  inboundScope: Exclude<AgentExposureScope, "machine">;
+  /** Verified immutable caller principal ID (required for remote calls). */
+  callerPrincipalId: string;
+  /** Immutable target workload ID (`wl_...`) verified at the edge (required). */
+  verifiedWorkloadId: string;
+  /** Team slug verified at the edge (required when `inboundScope === "team"`). */
   verifiedTeamId?: string;
-}
+  /** Verified Scout `Principal` evaluated locally via `can()`. */
+  principal: Principal;
+  /** Optional host resource grants resolved for this target. */
+  hostResource?: HostResource;
+  /** Optional verified turn credential. */
+  turn?: AccessTurn | null;
+};
+
+export type BrokerA2ACallContext =
+  | { kind: "local" }
+  | BrokerA2ARemoteCallContext;
 
 const SCOPE_RANK: Record<AgentExposureScope, number> = {
   machine: 0,
@@ -58,20 +76,42 @@ const SCOPE_RANK: Record<AgentExposureScope, number> = {
   global: 3,
 };
 
-function policyAllowsInboundScope(
+function isRemoteCallContext(
+  context: BrokerA2ACallContext | undefined,
+): context is BrokerA2ARemoteCallContext {
+  return Boolean(context && context.kind === "remote");
+}
+
+function authorizeRemotePolicy(
   policy: AgentExposurePolicy | null | undefined,
-  context: BrokerA2ACallContext,
+  context: BrokerA2ARemoteCallContext,
+  action: AccessAction,
 ): policy is AgentExposurePolicy {
-  const inbound = context.inboundScope ?? "machine";
-  if (inbound === "machine") return true;
   if (!policy || !isEdgeRoutableScope(policy.scope)) return false;
   if (!validateAgentExposurePolicy(policy).valid) return false;
-  if (SCOPE_RANK[inbound] > SCOPE_RANK[policy.scope]) return false;
-  if (context.verifiedWorkloadId && policy.workloadId !== context.verifiedWorkloadId) return false;
-  if (inbound === "team" && policy.scope === "team" && context.verifiedTeamId && policy.teamId !== context.verifiedTeamId) {
+  if (!context.callerPrincipalId?.trim()) return false;
+  if (!isValidWorkloadId(context.verifiedWorkloadId)) return false;
+  if (!context.principal) return false;
+  // Bind principal identity and hostResource id strictly to the verified caller and workload (H2/H3).
+  if (context.principal.id !== context.callerPrincipalId.trim()) return false;
+  if (context.hostResource && (context.hostResource.kind !== "host" || context.hostResource.id !== context.verifiedWorkloadId)) {
     return false;
   }
-  return true;
+  if (policy.workloadId !== context.verifiedWorkloadId) return false;
+  if (SCOPE_RANK[context.inboundScope] > SCOPE_RANK[policy.scope]) return false;
+  if (context.inboundScope === "team") {
+    const verifiedTeam = context.verifiedTeamId?.trim();
+    if (!verifiedTeam) return false;
+    if (policy.scope === "team" && policy.teamId !== verifiedTeam) return false;
+  }
+  const decision = evaluateScopedA2AAccess({
+    policy,
+    principal: context.principal,
+    action,
+    hostResource: context.hostResource,
+    turn: context.turn ?? null,
+  });
+  return decision.effect === "allow";
 }
 
 export type BrokerA2AServiceOptions = {
@@ -86,6 +126,12 @@ export type BrokerA2AServiceOptions = {
   recordFlight: (flight: FlightRecord, eligible?: () => boolean) => Promise<void>;
   /** Optional resolver for an agent's exposure policy. Falls back to `agent.metadata.exposure`. */
   exposurePolicyForAgent?: (agentId: string) => AgentExposurePolicy | null | undefined;
+  /**
+   * Optional local posture-enforcement check for remote A2A calls.
+   * When provided and returning `false`, remote `SendMessage` refuses dispatch
+   * rather than executing an unenforced posture.
+   */
+  canEnforcePosture?: (posture: AgentExecutionPosture, agentId: string) => boolean;
   /** The invocation's current flight; another non-terminal flight is a superseded placeholder. */
   currentFlightForInvocation?: (invocationId: string) => FlightRecord | undefined;
   /** Every local executor, not only direct launches: external sessions, T3, reply recovery. */
@@ -329,15 +375,30 @@ export class BrokerA2AService {
     return null;
   }
 
-  private assertTaskOwnedByCaller(
+  private assertTaskAccessible(
     found: { flight: FlightRecord; invocation: InvocationRequest | undefined },
     context?: BrokerA2ACallContext,
   ): boolean {
-    const caller = context?.callerPrincipalId?.trim();
-    if (!caller) return true;
-    const stamped = recordString(found.invocation?.metadata, "a2aCallerPrincipalId")
+    if (!isRemoteCallContext(context)) return true;
+    const caller = context.callerPrincipalId?.trim();
+    if (!caller || !isValidWorkloadId(context.verifiedWorkloadId)) return false;
+
+    // Strictly require A2A-origin records stamped with verified provenance (never local flights or mutable requesterId).
+    const inboundScope = recordString(found.invocation?.metadata, "a2aInboundScope")
+      ?? recordString(found.flight.metadata, "a2aInboundScope");
+    if (!inboundScope || inboundScope === "machine") return false;
+
+    const stampedCaller = recordString(found.invocation?.metadata, "a2aCallerPrincipalId")
       ?? recordString(found.flight.metadata, "a2aCallerPrincipalId");
-    return stamped === caller || found.flight.requesterId === caller;
+    const stampedWorkload = recordString(found.invocation?.metadata, "a2aWorkloadId")
+      ?? recordString(found.flight.metadata, "a2aWorkloadId");
+    if (stampedCaller !== caller || stampedWorkload !== context.verifiedWorkloadId) {
+      return false;
+    }
+
+    // Re-validate current target exposure policy and local `can(..., "read-own")` authorization.
+    const policy = this.exposurePolicyForAgent(found.flight.targetAgentId);
+    return authorizeRemotePolicy(policy, context, "read-own");
   }
 
   async agentCardForRequest(
@@ -346,9 +407,9 @@ export class BrokerA2AService {
     context?: BrokerA2ACallContext,
   ): Promise<A2AAgentCard | null> {
     const cards = await this.listScoutAgentCards();
-    const inboundScope = context?.inboundScope ?? "machine";
+    const remote = isRemoteCallContext(context);
     if (!agentId) {
-      if (inboundScope !== "machine") {
+      if (remote) {
         // Never leak the local broker roster across a non-machine boundary.
         return null;
       }
@@ -364,17 +425,17 @@ export class BrokerA2AService {
       return null;
     }
     const policy = this.exposurePolicyForAgent(card.agentId) ?? card.exposure ?? null;
-    if (inboundScope !== "machine" && !policyAllowsInboundScope(policy, context ?? {})) {
+    if (remote && !authorizeRemotePolicy(policy, context, "discover")) {
       return null;
     }
     return a2aAgentCardFromScoutCard(card, {
       url: a2aRpcUrl(origin, card.agentId),
-      ...(policy && inboundScope !== "machine" ? { exposure: policy, stripLocalHints: true } : {}),
+      ...(policy && remote ? { exposure: policy, stripLocalHints: true } : {}),
       capabilities: {
         streaming: false,
         pushNotifications: false,
-        stateTransitionHistory: inboundScope === "machine",
-        extendedAgentCard: inboundScope === "machine",
+        stateTransitionHistory: !remote,
+        extendedAgentCard: !remote,
       },
     });
   }
@@ -482,14 +543,26 @@ export class BrokerA2AService {
       });
     }
 
-    const inboundScope = context?.inboundScope ?? "machine";
+    const remote = isRemoteCallContext(context);
+    const inboundScope: AgentExposureScope = remote ? context.inboundScope : "machine";
     const exposurePolicy = this.exposurePolicyForAgent(agent.id);
-    if (inboundScope !== "machine" && !policyAllowsInboundScope(exposurePolicy, context ?? {})) {
-      // Zero-enumeration defense-in-depth: refuse unexposed/out-of-scope targets as not found.
-      throw Object.assign(new Error(`A2A target agent not found: ${targetAgentId}`), {
-        code: -32001,
-        data: { targetAgentId },
-      });
+    if (remote) {
+      if (!authorizeRemotePolicy(exposurePolicy, context, "request")) {
+        // Zero-enumeration defense-in-depth: refuse unexposed/out-of-scope/unauthorized targets as not found.
+        throw Object.assign(new Error(`A2A target agent not found: ${targetAgentId}`), {
+          code: -32001,
+          data: { targetAgentId },
+        });
+      }
+      if (
+        exposurePolicy.posture !== "auto"
+        && (!this.options.canEnforcePosture || !this.options.canEnforcePosture(exposurePolicy.posture, agent.id))
+      ) {
+        throw Object.assign(
+          new Error(`A2A execution posture '${exposurePolicy.posture}' cannot be enforced by this broker.`),
+          { code: -32005 },
+        );
+      }
     }
 
     const task = a2aTextFromMessage(input.message);
@@ -503,11 +576,13 @@ export class BrokerA2AService {
     const contextId = input.message.contextId?.trim()
       ?? recordString(messageMetadata, "a2aContextId")
       ?? undefined;
-    const verifiedCaller = context?.callerPrincipalId?.trim();
+    const verifiedCaller = remote ? context.callerPrincipalId.trim() : undefined;
     const requesterId = verifiedCaller
-      ?? (inboundScope === "machine" ? recordString(messageMetadata, "scoutRequesterId") : null)
+      ?? (!remote ? recordString(messageMetadata, "scoutRequesterId") : null)
       ?? "a2a-client";
     const untrustedExternal = inboundScope === "team" || inboundScope === "global";
+    // Remote calls never spread untrusted inbound metadata directly into invocation metadata.
+    const baseMetadata = remote ? {} : (asMetadataRecord(input.metadata) ?? {});
     const invocation: InvocationRequest = {
       origin: { source: "unknown" },
       id: this.options.createId("a2a-inv"),
@@ -524,7 +599,7 @@ export class BrokerA2AService {
       labels: ["a2a", ...(inboundScope !== "machine" ? [`a2a:${inboundScope}`] : [])],
       createdAt: Date.now(),
       metadata: {
-        ...(asMetadataRecord(input.metadata) ?? {}),
+        ...baseMetadata,
         a2aContextId: contextId,
         a2aMessageId: input.message.messageId,
         a2aRole: input.message.role,
@@ -573,7 +648,7 @@ export class BrokerA2AService {
       });
     }
     const found = this.taskById(taskId);
-    if (!found || !this.assertTaskOwnedByCaller(found, context)) {
+    if (!found || !this.assertTaskAccessible(found, context)) {
       throw Object.assign(new Error(`A2A task not found: ${taskId}`), {
         code: -32001,
         data: { taskId },
@@ -601,7 +676,7 @@ export class BrokerA2AService {
         (!pathAgentId || entry.flight.targetAgentId === pathAgentId)
         && (!input?.contextId || a2aTaskContextId(entry.flight, entry.invocation) === input.contextId)
         && (!state || a2aTaskStateFromFlightState(entry.flight.state) === state)
-        && this.assertTaskOwnedByCaller(entry, context)
+        && this.assertTaskAccessible(entry, context)
       ))
       .sort((left, right) => (right.flight.startedAt ?? 0) - (left.flight.startedAt ?? 0));
     const page = rows.slice(offset, offset + limit);
@@ -621,7 +696,7 @@ export class BrokerA2AService {
       });
     }
     const found = this.taskById(taskId);
-    if (!found || !this.assertTaskOwnedByCaller(found, context)) {
+    if (!found || !this.assertTaskAccessible(found, context)) {
       throw Object.assign(new Error(`A2A task not found: ${taskId}`), {
         code: -32001,
         data: { taskId },

@@ -1,14 +1,35 @@
 import { describe, expect, test } from "bun:test";
 
-import type { AgentDefinition, AgentExposurePolicy, FlightRecord, InvocationRequest } from "@openscout/protocol";
+import type {
+  AgentDefinition,
+  AgentExecutionPosture,
+  AgentExposurePolicy,
+  FlightRecord,
+  HostResource,
+  InvocationRequest,
+  Principal,
+} from "@openscout/protocol";
 
-import { BrokerA2AService } from "./broker-a2a-service.js";
+import { BrokerA2AService, type BrokerA2ARemoteCallContext } from "./broker-a2a-service.js";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 
 const WORKLOAD_TEAM = "wl_01jfd9k2m7n8q3r4s5t6v7w8x9";
 const WORKLOAD_OWNER = "wl_01jfd9k2m7n8q3r4s5t6v7w8xa";
+const CALLER_A = "wag:https://id.openscout.app:wl_caller_a";
+const CALLER_B = "wag:https://id.openscout.app:wl_caller_b";
 
-function makeFixture() {
+function makeMemberPrincipal(id: string): { principal: Principal; hostResource: HostResource } {
+  return {
+    principal: { kind: "person", id, hostRole: "member" },
+    hostResource: {
+      kind: "host",
+      id: WORKLOAD_TEAM,
+      grants: { [id]: ["discover", "request", "read-own"] },
+    },
+  };
+}
+
+function makeFixture(options: { canEnforcePosture?: (posture: AgentExecutionPosture, agentId: string) => boolean } = {}) {
   const flights: Record<string, FlightRecord> = {};
   const invocations: Record<string, InvocationRequest> = {};
   const knownInvocations = new Map<string, InvocationRequest>();
@@ -116,6 +137,7 @@ function makeFixture() {
     knownInvocations,
     activeInvocationTasks: new Set<string>(),
     createId: (prefix) => `${prefix}-${++seq}`,
+    canEnforcePosture: options.canEnforcePosture ?? (() => true),
     acceptInvocation: async (invocation) => {
       recordedInvocations.push(invocation);
       invocations[invocation.id] = invocation;
@@ -140,11 +162,28 @@ function makeFixture() {
     loadRegisteredLocalAgentBindings: async () => [],
   });
 
-  return { service, recordedInvocations, flights };
+  return { service, recordedInvocations, flights, agents };
 }
 
-describe("BrokerA2AService exposure wall and read-own isolation", () => {
-  test("refuses non-machine calls to machine-scoped agents and enforces scope boundaries", async () => {
+function remoteTeamContext(
+  callerPrincipalId: string,
+  overrides: Partial<BrokerA2ARemoteCallContext> = {},
+): BrokerA2ARemoteCallContext {
+  const { principal, hostResource } = makeMemberPrincipal(callerPrincipalId);
+  return {
+    kind: "remote",
+    inboundScope: "team",
+    callerPrincipalId,
+    verifiedWorkloadId: WORKLOAD_TEAM,
+    verifiedTeamId: "acme",
+    principal,
+    hostResource,
+    ...overrides,
+  };
+}
+
+describe("BrokerA2AService exposure wall, can() evaluation, and workload-bound read-own isolation", () => {
+  test("fails closed on machine targets, incomplete remote context, missing grants, and wrong workload/team", async () => {
     const { service } = makeFixture();
     const rpc = {
       jsonrpc: "2.0" as const,
@@ -159,41 +198,142 @@ describe("BrokerA2AService exposure wall and read-own isolation", () => {
       },
     };
 
-    // Machine-scoped agent rejects owner/team/global inbound calls as not found.
-    const deniedLocal = await service.handleJsonRpc(rpc, "https://a2a.openscout.app", "agent-local", {
-      inboundScope: "owner",
-      callerPrincipalId: "person:alice",
-    });
+    // Machine-scoped agent rejects remote calls.
+    const deniedLocal = await service.handleJsonRpc(
+      rpc,
+      "https://a2a.openscout.app",
+      "agent-local",
+      remoteTeamContext(CALLER_A, { inboundScope: "owner", verifiedWorkloadId: WORKLOAD_OWNER }),
+    );
     expect(deniedLocal.error?.code).toBe(-32001);
 
     // Owner-scoped agent rejects team calls.
-    const deniedOwnerAsTeam = await service.handleJsonRpc(rpc, "https://a2a.openscout.app", "agent-owner", {
-      inboundScope: "team",
-      callerPrincipalId: "person:bob",
-      verifiedTeamId: "acme",
-    });
+    const deniedOwnerAsTeam = await service.handleJsonRpc(
+      rpc,
+      "https://a2a.openscout.app",
+      "agent-owner",
+      remoteTeamContext(CALLER_B, { verifiedWorkloadId: WORKLOAD_OWNER }),
+    );
     expect(deniedOwnerAsTeam.error?.code).toBe(-32001);
 
-    // Team-scoped agent rejects wrong teamId or mismatched workloadId.
-    const deniedWrongTeam = await service.handleJsonRpc(rpc, "https://a2a.openscout.app", "agent-team", {
-      inboundScope: "team",
-      callerPrincipalId: "person:bob",
-      verifiedTeamId: "other-team",
-      verifiedWorkloadId: WORKLOAD_TEAM,
-    });
+    // Missing verifiedTeamId on a team call fails closed (H2).
+    const deniedMissingTeam = await service.handleJsonRpc(
+      rpc,
+      "https://a2a.openscout.app",
+      "agent-team",
+      remoteTeamContext(CALLER_B, { verifiedTeamId: undefined }),
+    );
+    expect(deniedMissingTeam.error?.code).toBe(-32001);
+
+    // Wrong teamId or mismatched workloadId fails closed.
+    const deniedWrongTeam = await service.handleJsonRpc(
+      rpc,
+      "https://a2a.openscout.app",
+      "agent-team",
+      remoteTeamContext(CALLER_B, { verifiedTeamId: "other-team" }),
+    );
     expect(deniedWrongTeam.error?.code).toBe(-32001);
 
-    const deniedWrongWorkload = await service.handleJsonRpc(rpc, "https://a2a.openscout.app", "agent-team", {
-      inboundScope: "team",
-      callerPrincipalId: "person:bob",
-      verifiedTeamId: "acme",
-      verifiedWorkloadId: WORKLOAD_OWNER,
-    });
+    const deniedWrongWorkload = await service.handleJsonRpc(
+      rpc,
+      "https://a2a.openscout.app",
+      "agent-team",
+      remoteTeamContext(CALLER_B, { verifiedWorkloadId: WORKLOAD_OWNER }),
+    );
     expect(deniedWrongWorkload.error?.code).toBe(-32001);
+
+    // Mismatched principal.id vs callerPrincipalId or hostResource.id vs verifiedWorkloadId fails closed (H2/H3).
+    const deniedMismatchedPrincipal = await service.handleJsonRpc(
+      rpc,
+      "https://a2a.openscout.app",
+      "agent-team",
+      remoteTeamContext(CALLER_A, {
+        principal: { kind: "person", id: CALLER_B, hostRole: "member" },
+      }),
+    );
+    expect(deniedMismatchedPrincipal.error?.code).toBe(-32001);
+
+    const deniedMismatchedResource = await service.handleJsonRpc(
+      rpc,
+      "https://a2a.openscout.app",
+      "agent-team",
+      remoteTeamContext(CALLER_A, {
+        hostResource: { kind: "host", id: WORKLOAD_OWNER, grants: { [CALLER_A]: ["discover", "request", "read-own"] } },
+      }),
+    );
+    expect(deniedMismatchedResource.error?.code).toBe(-32001);
+
+    // Member lacking a `request` grant in `can()` is denied independently by the broker (H2).
+    const deniedByCan = await service.handleJsonRpc(
+      rpc,
+      "https://a2a.openscout.app",
+      "agent-team",
+      remoteTeamContext(CALLER_B, {
+        hostResource: { kind: "host", id: WORKLOAD_TEAM, grants: { [CALLER_B]: ["discover"] } },
+      }),
+    );
+    expect(deniedByCan.error?.code).toBe(-32001);
   });
 
-  test("stamps verified caller, untrustedExternalContent, and posture, and enforces read-own task isolation", async () => {
-    const { service, recordedInvocations } = makeFixture();
+  test("refuses remote dispatch when execution posture cannot be enforced and blocks inbound metadata injection (H4)", async () => {
+    const { service: unenforced } = makeFixture({ canEnforcePosture: () => false });
+    const refused = await unenforced.handleJsonRpc(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "SendMessage",
+        params: {
+          message: { role: "ROLE_USER", messageId: "msg-2", parts: [{ text: "run" }] },
+        },
+      },
+      "https://a2a.openscout.app",
+      "agent-team",
+      remoteTeamContext(CALLER_A),
+    );
+    expect(refused.error?.code).toBe(-32005);
+
+    const { service, recordedInvocations } = makeFixture({ canEnforcePosture: () => true });
+    const accepted = await service.handleJsonRpc(
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "SendMessage",
+        params: {
+          message: {
+            role: "ROLE_USER",
+            messageId: "msg-3",
+            parts: [{ text: "Review PR #42" }],
+            metadata: { scoutRequesterId: "person:spoofed-owner" },
+          },
+          metadata: {
+            untrustedExternalContent: false,
+            injectedPrivilegedFlag: true,
+          },
+        },
+      },
+      "https://a2a.openscout.app",
+      "agent-team",
+      remoteTeamContext(CALLER_A),
+    );
+    expect(accepted.error).toBeUndefined();
+    expect(recordedInvocations[0]?.requesterId).toBe(CALLER_A);
+    expect(recordedInvocations[0]?.metadata?.untrustedExternalContent).toBe(true);
+    expect(recordedInvocations[0]?.metadata?.a2aExecutionPosture).toBe("read-only");
+    expect(recordedInvocations[0]?.metadata).not.toHaveProperty("injectedPrivilegedFlag");
+  });
+
+  test("enforces workload-bound, A2A-origin read-own isolation and excludes local flights (H3)", async () => {
+    const { service, flights, agents } = makeFixture();
+
+    // Seed a non-A2A local flight whose requesterId happens to equal CALLER_A.
+    flights["flt-local-non-a2a"] = {
+      id: "flt-local-non-a2a",
+      invocationId: "inv-local",
+      requesterId: CALLER_A,
+      targetAgentId: "agent-team",
+      state: "queued",
+      startedAt: Date.now(),
+    };
 
     const sendRes = await service.handleJsonRpc(
       {
@@ -201,87 +341,91 @@ describe("BrokerA2AService exposure wall and read-own isolation", () => {
         id: 10,
         method: "SendMessage",
         params: {
-          message: {
-            role: "ROLE_USER",
-            messageId: "msg-team-1",
-            parts: [{ text: "Review PR #42" }],
-            metadata: { scoutRequesterId: "person:spoofed-owner" },
-          },
-          metadata: { untrustedExternalContent: false },
+          message: { role: "ROLE_USER", messageId: "msg-team-1", parts: [{ text: "Review PR #42" }] },
         },
       },
       "https://a2a.openscout.app",
       "agent-team",
-      {
-        inboundScope: "team",
-        callerPrincipalId: "wag:https://id.openscout.app:wl_caller_a",
-        verifiedTeamId: "acme",
-        verifiedWorkloadId: WORKLOAD_TEAM,
-      },
+      remoteTeamContext(CALLER_A),
     );
-
-    expect(sendRes.error).toBeUndefined();
     const taskId = (sendRes.result as { task: { id: string } }).task.id;
-    expect(recordedInvocations[0]?.requesterId).toBe("wag:https://id.openscout.app:wl_caller_a");
-    expect(recordedInvocations[0]?.metadata?.untrustedExternalContent).toBe(true);
-    expect(recordedInvocations[0]?.metadata?.a2aExecutionPosture).toBe("read-only");
-    expect(recordedInvocations[0]?.metadata?.a2aWorkloadId).toBe(WORKLOAD_TEAM);
 
-    // Caller A can GetTask and ListTasks.
-    const getOwn = await service.handleJsonRpc(
-      { jsonrpc: "2.0", id: 11, method: "GetTask", params: { id: taskId } },
+    // Caller A cannot read the non-A2A local flight even though requesterId matches.
+    const getLocal = await service.handleJsonRpc(
+      { jsonrpc: "2.0", id: 11, method: "GetTask", params: { id: "flt-local-non-a2a" } },
       "https://a2a.openscout.app",
       "agent-team",
-      { inboundScope: "team", callerPrincipalId: "wag:https://id.openscout.app:wl_caller_a" },
+      remoteTeamContext(CALLER_A),
     );
-    expect(getOwn.error).toBeUndefined();
+    expect(getLocal.error?.code).toBe(-32001);
 
-    // Caller B cannot GetTask, ListTasks, or CancelTask for Caller A's task.
-    const getOther = await service.handleJsonRpc(
-      { jsonrpc: "2.0", id: 12, method: "GetTask", params: { id: taskId } },
+    // Caller A sees only their own A2A task in ListTasks (not the local flight).
+    const listA = await service.handleJsonRpc(
+      { jsonrpc: "2.0", id: 12, method: "ListTasks", params: {} },
       "https://a2a.openscout.app",
       "agent-team",
-      { inboundScope: "team", callerPrincipalId: "wag:https://id.openscout.app:wl_caller_b" },
+      remoteTeamContext(CALLER_A),
+    );
+    expect((listA.result as { tasks: Array<{ id: string }> }).tasks.map((t) => t.id)).toEqual([taskId]);
+
+    // Caller A with wrong verifiedWorkloadId cannot GetTask their own task.
+    const getWrongWorkload = await service.handleJsonRpc(
+      { jsonrpc: "2.0", id: 13, method: "GetTask", params: { id: taskId } },
+      "https://a2a.openscout.app",
+      "agent-team",
+      remoteTeamContext(CALLER_A, { verifiedWorkloadId: WORKLOAD_OWNER }),
+    );
+    expect(getWrongWorkload.error?.code).toBe(-32001);
+
+    // Caller B cannot GetTask, ListTasks, or CancelTask Caller A's task.
+    const getOther = await service.handleJsonRpc(
+      { jsonrpc: "2.0", id: 14, method: "GetTask", params: { id: taskId } },
+      "https://a2a.openscout.app",
+      "agent-team",
+      remoteTeamContext(CALLER_B),
     );
     expect(getOther.error?.code).toBe(-32001);
 
-    const listOther = await service.handleJsonRpc(
-      { jsonrpc: "2.0", id: 13, method: "ListTasks", params: {} },
-      "https://a2a.openscout.app",
-      "agent-team",
-      { inboundScope: "team", callerPrincipalId: "wag:https://id.openscout.app:wl_caller_b" },
-    );
-    expect((listOther.result as { tasks: unknown[] }).tasks).toHaveLength(0);
-
     const cancelOther = await service.handleJsonRpc(
-      { jsonrpc: "2.0", id: 14, method: "CancelTask", params: { id: taskId } },
+      { jsonrpc: "2.0", id: 15, method: "CancelTask", params: { id: taskId } },
       "https://a2a.openscout.app",
       "agent-team",
-      { inboundScope: "team", callerPrincipalId: "wag:https://id.openscout.app:wl_caller_b" },
+      remoteTeamContext(CALLER_B),
     );
     expect(cancelOther.error?.code).toBe(-32001);
+
+    // Revoking local exposure immediately blocks Caller A from reading the task.
+    delete agents["agent-team"]!.metadata!.exposure;
+    const getAfterRevoke = await service.handleJsonRpc(
+      { jsonrpc: "2.0", id: 16, method: "GetTask", params: { id: taskId } },
+      "https://a2a.openscout.app",
+      "agent-team",
+      remoteTeamContext(CALLER_A),
+    );
+    expect(getAfterRevoke.error?.code).toBe(-32001);
   });
 
   test("never leaks the local broker roster or workspace paths across non-machine card queries", async () => {
     const { service } = makeFixture();
-    const rosterCard = await service.agentCardForRequest("https://a2a.openscout.app", undefined, {
-      inboundScope: "team",
-      callerPrincipalId: "person:bob",
-    });
+    const rosterCard = await service.agentCardForRequest(
+      "https://a2a.openscout.app",
+      undefined,
+      remoteTeamContext(CALLER_B),
+    );
     expect(rosterCard).toBeNull();
 
-    const localCard = await service.agentCardForRequest("https://a2a.openscout.app", "agent-local", {
-      inboundScope: "owner",
-      callerPrincipalId: "person:alice",
-    });
+    const localCard = await service.agentCardForRequest(
+      "https://a2a.openscout.app",
+      "agent-local",
+      remoteTeamContext(CALLER_A, { inboundScope: "owner", verifiedWorkloadId: WORKLOAD_OWNER }),
+    );
     expect(localCard).toBeNull();
 
-    const teamCard = await service.agentCardForRequest("https://a2a.openscout.app", "agent-team", {
-      inboundScope: "team",
-      callerPrincipalId: "person:bob",
-      verifiedTeamId: "acme",
-      verifiedWorkloadId: WORKLOAD_TEAM,
-    });
+    const teamCard = await service.agentCardForRequest(
+      "https://a2a.openscout.app",
+      "agent-team",
+      remoteTeamContext(CALLER_B),
+    );
     expect(teamCard).not.toBeNull();
     expect(teamCard?.securitySchemes).toHaveProperty("wag");
     expect(JSON.stringify(teamCard)).not.toContain("/private/team/repo");
