@@ -43,6 +43,7 @@ import type { ScoutCommandContext } from "../context.ts";
 
 const MAX_INPUT_BYTES = 256 * 1024;
 const OPEN_TIMEOUT_MS = 3_000;
+const QUESTION_NOTIFY_TIMEOUT_MS = 500;
 const WAIT_MS = 8_000;
 const WAIT_TIMEOUT_MS = WAIT_MS + 4_000;
 const MAX_FAILED_POLLS = 3;
@@ -74,6 +75,7 @@ function claudeRequestKey(input: HookInput & { session_id: string }): string | u
  * "ask" hands the call back to Antigravity's own approval rules, so the hook only observes.
  * Other events expect an empty object.
  */
+const ANTIGRAVITY_ALLOW = '{"decision":"allow"}\n';
 const ANTIGRAVITY_DEFER = '{"decision":"ask"}\n';
 const ANTIGRAVITY_EMPTY = "{}\n";
 
@@ -267,12 +269,9 @@ function shouldRecordAntigravityWaiting(
   return false;
 }
 
-function isAntigravityInteractivePromptTool(toolName: string, args: Record<string, unknown>): boolean {
+function isAntigravityQuestionTool(toolName: string): boolean {
   const normalized = toolName.trim().toLowerCase();
-  if (normalized === "ask_question" || normalized === "notify_user" || normalized === "plan_input") {
-    return true;
-  }
-  return isAntigravityArtifactFeedbackRequest(toolName, args);
+  return normalized === "ask_question" || normalized === "notify_user" || normalized === "plan_input";
 }
 
 function isAntigravityPolicyGatedTool(toolName: string): boolean {
@@ -416,8 +415,33 @@ async function answerAntigravityHook(raw: string, deps: PermissionHookDeps): Pro
         }, { directory });
       };
 
-      // Interactive questions and plan reviews stay observe-only so Antigravity's native UI handles them.
-      if (toolName && isAntigravityInteractivePromptTool(toolName, args)) {
+      // Pure interactive question/prompt tools (ask_question, notify_user, plan_input)
+      // are NOT permission-gated tools in Antigravity: replying {"decision":"ask"}
+      // would tell Antigravity to insert a permission gate ahead of the question UI.
+      // Record passive waiting state, send a best-effort question notification to Scout,
+      // and return {"decision":"allow"} so Antigravity opens its native question UI directly.
+      if (toolName && isAntigravityQuestionTool(toolName)) {
+        await recordWaiting();
+        if (effectiveCwd) {
+          const requestKey = typeof toolObj?.id === "string" && toolObj.id.trim() ? toolObj.id.trim() : undefined;
+          await post<Opened>(scoutBrokerPaths.v1.permissionsNative, {
+            harness: "antigravity",
+            sessionId,
+            cwd: effectiveCwd,
+            toolName,
+            toolInput: args,
+            ...(transcriptPath ? { transcriptPath } : {}),
+            ...(requestKey ? { requestKey } : {}),
+            escalate: true,
+          }, QUESTION_NOTIFY_TIMEOUT_MS).catch(() => undefined);
+        }
+        write(ANTIGRAVITY_ALLOW);
+        return;
+      }
+
+      // Artifact feedback writes stay observe-only (never auto-approved) while letting
+      // Antigravity apply its own file-write rules.
+      if (toolName && isAntigravityArtifactFeedbackRequest(toolName, args)) {
         await recordWaiting();
         write(ANTIGRAVITY_DEFER);
         return;

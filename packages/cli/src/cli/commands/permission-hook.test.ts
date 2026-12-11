@@ -458,6 +458,54 @@ describe("scout permission-hook antigravity", () => {
       rmSync(allowCacheDirectory, { recursive: true, force: true });
     }
   });
+
+  test("allows ask_question/notify_user/plan_input immediately so Antigravity never permission-gates them while still recording waiting state and notifying Scout", async () => {
+    const recordsDirectory = mkdtempSync(join(tmpdir(), "scout-agy-question-rec-"));
+    const sessionId = "4b213f37-7348-47d7-bf30-7263a39ffbbf";
+    const now = 1_800_000_000_000;
+    try {
+      const online = runtime([{ skipped: "defer" }]);
+      await handleAntigravityPermissionHook(JSON.stringify({
+        hookEventName: "PreToolUse",
+        conversationId: sessionId,
+        cwd: "/tmp/workspace",
+        workspacePaths: ["/tmp/workspace"],
+        toolCall: {
+          id: "q1",
+          name: "ask_question",
+          args: { questions: JSON.stringify([{ question: "Ship it?", options: ["Yes", "Hold"] }]) },
+        },
+      }), { ...online.deps, recordsDirectory, now: () => now, antigravityPermissionRules: EMPTY_AGY_RULES });
+      expect(online.out).toEqual(['{"decision":"allow"}\n']);
+      expect(online.posts).toHaveLength(1);
+      expect(online.posts[0]).toMatchObject({
+        path: "/v1/permissions/native",
+        body: { harness: "antigravity", sessionId, toolName: "ask_question", requestKey: "q1", escalate: true },
+      });
+      const waiting = await readAntigravitySessionRecords({ directory: recordsDirectory, now });
+      expect(waiting).toHaveLength(1);
+      expect(waiting[0]).toMatchObject({ sessionId, status: "waiting", waitingFor: "Question: Ship it?" });
+
+      // Even if the broker is offline, ask_question still records waiting and replies allow (never ask/deny).
+      const offlineOut: string[] = [];
+      await handleAntigravityPermissionHook(JSON.stringify({
+        hookEventName: "PreToolUse",
+        conversationId: sessionId,
+        cwd: "/tmp/workspace",
+        workspacePaths: ["/tmp/workspace"],
+        toolCall: { id: "q2", name: "notify_user", args: { Message: "Review the plan?" } },
+      }), {
+        recordsDirectory,
+        now: () => now + 1_000,
+        post: async () => { throw new Error("ECONNREFUSED"); },
+        write: (line) => offlineOut.push(line),
+        antigravityPermissionRules: EMPTY_AGY_RULES,
+      });
+      expect(offlineOut).toEqual(['{"decision":"allow"}\n']);
+    } finally {
+      rmSync(recordsDirectory, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("permission hook broker URL", () => {
