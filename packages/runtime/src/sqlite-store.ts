@@ -1546,6 +1546,8 @@ function buildCollaborationRecord(row: CollaborationRecordRow): CollaborationRec
   };
 }
 
+class ControlEventSerializationError extends Error {}
+
 export class SQLiteControlPlaneStore {
   private readonly db: ControlPlaneSqliteDatabase;
   private readDb: ControlPlaneSqliteDatabase;
@@ -2051,7 +2053,7 @@ export class SQLiteControlPlaneStore {
     try {
       this.persistEventsBatch(nextBatch);
     } catch (error) {
-      if (!isTransientSqliteBusyError(error)) {
+      if (error instanceof ControlEventSerializationError) {
         this.persistEventsOneByOne(nextBatch);
         return;
       }
@@ -2062,7 +2064,7 @@ export class SQLiteControlPlaneStore {
     }
   }
 
-  /** The batch failed for a reason other than a busy lock. Write its events one
+  /** The batch failed while serializing an event payload. Write its events one
    * at a time, so that one event that can never be written is dropped and logged
    * instead of staying at the head of the queue and failing every later flush. */
   private persistEventsOneByOne(batch: ControlEvent[]): void {
@@ -2071,7 +2073,7 @@ export class SQLiteControlPlaneStore {
       try {
         this.persistEventsBatch([event]);
       } catch (error) {
-        if (isTransientSqliteBusyError(error)) {
+        if (!(error instanceof ControlEventSerializationError)) {
           this.pendingEvents = [...batch.slice(index), ...this.pendingEvents];
           throw error;
         }
@@ -5816,9 +5818,15 @@ export class SQLiteControlPlaneStore {
   /** Canonical replay writes the event in the caller's transaction before its
    * checkpoint advances. Ordinary UI/event batching retains recordEvent(). */
   recordEventDurably(event: ControlEvent): void {
+    let payload: string;
+    try {
+      payload = JSON.stringify(event.payload);
+    } catch (cause) {
+      throw new ControlEventSerializationError("Control event payload cannot be serialized", { cause });
+    }
     this.db.query(`INSERT OR REPLACE INTO events (id, kind, actor_id, node_id, ts, payload_json)
       VALUES (?1, ?2, ?3, ?4, ?5, ?6)`).run(
-      event.id, event.kind, event.actorId, event.nodeId ?? null, event.ts, JSON.stringify(event.payload),
+      event.id, event.kind, event.actorId, event.nodeId ?? null, event.ts, payload,
     );
   }
 

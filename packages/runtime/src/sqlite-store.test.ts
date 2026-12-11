@@ -232,15 +232,14 @@ describe("SQLiteControlPlaneStore", () => {
 
     internals.persistEventsBatch = (events) => {
       attempts.push(events.map((event) => event.id));
-      if (events.some((event) => event.id === "evt-bad")) {
-        throw new Error("payload cannot be serialized");
-      }
       persistEventsBatch(events);
     };
 
     try {
       store.recordEvent(testControlEvent("evt-1", 1));
-      store.recordEvent(testControlEvent("evt-bad", 2));
+      const poison = testControlEvent("evt-bad", 2);
+      Object.assign(poison.payload, { circular: poison.payload });
+      store.recordEvent(poison);
       store.recordEvent(testControlEvent("evt-2", 3));
 
       expect(store.recentEvents(10).map((event) => event.id).sort()).toEqual(["evt-1", "evt-2"]);
@@ -252,6 +251,23 @@ describe("SQLiteControlPlaneStore", () => {
     } finally {
       console.error = consoleError;
       internals.persistEventsBatch = persistEventsBatch;
+      store.close();
+    }
+  });
+
+  test("preserves queued events after a storage failure", () => {
+    const store = createStore();
+    const internals = store as unknown as { persistEventsBatch: (events: unknown[]) => void };
+    const persist = internals.persistEventsBatch;
+    internals.persistEventsBatch = () => { throw new Error("disk I/O error"); };
+
+    try {
+      store.recordEvent(testControlEvent("evt-1", 1));
+      expect(() => store.recentEvents(10)).toThrow("disk I/O error");
+      internals.persistEventsBatch = persist;
+      expect(store.recentEvents(10).map((event) => event.id)).toEqual(["evt-1"]);
+    } finally {
+      internals.persistEventsBatch = persist;
       store.close();
     }
   });
