@@ -63,13 +63,20 @@ describe("build-plugins multi-ADE generator", () => {
     expect(codexToml).not.toContain(",apps");
     const codexPlugin = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/codex/.codex-plugin/plugin.json"), "utf8"));
     expect(codexPlugin).toMatchObject({ skills: "./skills/", mcpServers: "./.mcp.json" });
-    expect(codexPlugin.interface.defaultPrompt).toEqual(["Show my board", "What's blocked on #work?", "Show the demo board"]);
+    expect(codexPlugin.interface.defaultPrompt).toEqual(["Show my board", "Which tasks are free to pick up?", "Take the next free task"]);
     expect(codexPlugin.interface).toMatchObject({ composerIcon: "./assets/logo.svg", logo: "./assets/logo.svg" });
     expect(existsSync(join(REPO_ROOT, "plugins/codex/assets/logo.svg"))).toBe(true);
     expect(existsSync(join(REPO_ROOT, "plugins/codex/skills/board/SKILL.md"))).toBe(true);
     const codexMcp = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/codex/.mcp.json"), "utf8"));
     expect(codexMcp.mcpServers["scout-local"].env.OPENSCOUT_MCP_PROFILE).toBe(shared.profiles.codex);
-    expect(shared.profiles.codex.split(",")).toContain("board");
+    // `/board` is Scout's board in every target; the Vercel Board viewer group stays out of the defaults.
+    for (const profile of Object.values(shared.profiles) as string[]) {
+      expect(profile.split(",")).toContain("tasks");
+      expect(profile.split(",")).not.toContain("board");
+    }
+    const codexBoardSkill = readFileSync(join(REPO_ROOT, "plugins/codex/skills/board/SKILL.md"), "utf8");
+    expect(codexBoardSkill).toContain("scout_board_read");
+    expect(codexBoardSkill).not.toContain("vb_task_");
     const marketplace = JSON.parse(readFileSync(join(REPO_ROOT, ".agents/plugins/marketplace.json"), "utf8"));
     expect(marketplace.plugins[0].source).toEqual({ source: "local", path: "./plugins/codex" });
 
@@ -91,13 +98,13 @@ describe("build-plugins multi-ADE generator", () => {
     const agySkillIds = ANTIGRAVITY_PLUGIN_SKILLS.map((skill) => skill.id);
     expect(agySkillIds).toEqual(["scout-listener"]);
     expect(existsSync(join(REPO_ROOT, "plugins/antigravity/skills/scout-listener/SKILL.md"))).toBe(true);
-    for (const retired of ["scout", "scout-computer", "scout-skills", "board"]) {
+    for (const retired of ["scout", "scout-computer", "scout-skills", "board", "vercel-board"]) {
       expect(existsSync(join(REPO_ROOT, "plugins/antigravity/skills", retired))).toBe(false);
     }
 
     // Other targets bundle the full canonical Scout skill suite
     const expectedSkills = BUNDLED_PLUGIN_SKILLS.map((skill) => skill.id);
-    expect(expectedSkills).toEqual(["scout", "scout-computer", "scout-skills", "scout-listener", "board"]);
+    expect(expectedSkills).toEqual(["scout", "scout-computer", "scout-skills", "scout-listener", "board", "vercel-board"]);
     const targetSkillRoots = [
       join(REPO_ROOT, "plugins/claude-code/skills"),
       join(REPO_ROOT, "plugins/claude-desktop/skills"),

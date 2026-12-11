@@ -13,6 +13,7 @@ import { replyToScoutTask } from "../lib/core/broker/service.ts";
 import { skillClient, skillAskReceipt } from "../lib/core/broker/skill-client.ts";
 import { registerFlightCancelTool } from "./flight-cancel.ts";
 import { registerVercelBoardDispatcherTool, registerVercelBoardPlanTool } from "./vercel-board-plan.ts";
+import { readBoardForTool, registerBoardTools, type BoardToolDeps } from "./board-tools.ts";
 import { cancelScoutFlight } from "../lib/core/broker/service.ts";
 import { registerIntegrationTools } from "./integrations.ts";
 import { registerDiffTools } from "./diff-tools.ts";
@@ -145,6 +146,8 @@ import {
   type ScoutManagedLocalSessionAttachment,
   updateScoutWorkItem,
   moveScoutWorkItem,
+  claimScoutWorkItem,
+  readScoutBoard,
   retryScoutWorkItem,
   planScoutBoardTasks,
   readScoutBoardDispatcher,
@@ -701,6 +704,8 @@ type ScoutMcpDependencies = {
     input: ScoutWorkItemUpdate,
   ) => Promise<ScoutTrackedWorkItem | null>;
   moveWorkItem?: typeof moveScoutWorkItem;
+  readBoard?: typeof readScoutBoard;
+  claimWorkItem?: typeof claimScoutWorkItem;
   retryWorkItem?: typeof retryScoutWorkItem;
   planBoardTasks?: typeof planScoutBoardTasks;
   reviewWorkMove?: typeof reviewScoutWorkMove;
@@ -3675,6 +3680,10 @@ export const SCOUT_MCP_INSTRUCTIONS = [
   "- When Scout cannot do what you need, say which call failed and how, instead of working around it silently.",
 ].join("\n");
 
+/** The line for Scout's own board, when the `tasks` group serves it. */
+export const SCOUT_BOARD_MCP_INSTRUCTIONS =
+  "- Scout's board (what `/board` means): `scout_board_read` reads it and shows it inline on MCP Apps hosts; take, renew and give back a card with `scout_task_claim` / `scout_task_renew` / `scout_task_release`.";
+
 /** Instructions for the computer-only profile, which serves no coordination tools. */
 export const SCOUT_COMPUTER_MCP_INSTRUCTIONS = [
   "Scout computer use: see and drive apps, browsers and windows on the operator's Mac.",
@@ -3708,9 +3717,11 @@ export function createScoutMcpServer(options: {
   }, {
     instructions: computerOnly
       ? SCOUT_COMPUTER_MCP_INSTRUCTIONS
-      : !options.sessionScope && toolFilter("show_board_inline")
-        ? `${SCOUT_MCP_INSTRUCTIONS}\n${boardInstructions(env)}`
-        : SCOUT_MCP_INSTRUCTIONS,
+      : [
+        SCOUT_MCP_INSTRUCTIONS,
+        toolFilter("scout_board_read") ? SCOUT_BOARD_MCP_INSTRUCTIONS : "",
+        !options.sessionScope && toolFilter("show_board_inline") ? boardInstructions(env) : "",
+      ].filter(Boolean).join("\n"),
   });
 
   if (options.sessionScope) sessionScopeResolvers.set(server, options.sessionScope);
@@ -3939,6 +3950,12 @@ export function createScoutMcpServer(options: {
       if (normalized === "/" || (homeDir && normalized === homeDir)) return false;
       return true;
     });
+  };
+
+  // The board read behind both `scout_board_read` and the board page's snapshot.
+  const boardReadDeps: Pick<BoardToolDeps, "readBoard" | "resolveWorkUrl"> = {
+    readBoard: (boardId, query) => (deps.readBoard ?? readScoutBoard)(boardId, query, deps.resolveBrokerUrl()),
+    resolveWorkUrl: workId => buildScoutPath(resolveScoutWebOrigin(env), `/work/${encodeURIComponent(workId)}`),
   };
 
   registerScoutMcpApps(server, {
@@ -4568,6 +4585,7 @@ export function createScoutMcpServer(options: {
       const result = await read({ ...(all ? { all } : {}) }).catch(() => ({ decisions: [] }));
       return result as unknown as Record<string, unknown>;
     },
+    readBoard: input => readBoardForTool(boardReadDeps, input),
   });
   registerSessionRenameTools(server, aliasBrokerRequest, env);
 
@@ -7427,6 +7445,13 @@ export function createScoutMcpServer(options: {
     resolveSender: async (senderId, currentDirectory) => resolveMcpSenderId(deps, senderId, resolveToolCurrentDirectory(currentDirectory, options.defaultCurrentDirectory), env),
   });
   registerVercelBoardDispatcherTool(server, { status: readScoutBoardDispatcher, explain: explainScoutBoardDispatch });
+
+  registerBoardTools(server, {
+    ...boardReadDeps,
+    claim: deps.claimWorkItem ?? claimScoutWorkItem,
+    resolveSender: async (senderId, currentDirectory) => resolveMcpSenderId(deps, senderId, resolveToolCurrentDirectory(currentDirectory, options.defaultCurrentDirectory), env),
+    sessionAddress: () => claimedSessionId(env),
+  });
 
   server.registerTool(
     "work_review",

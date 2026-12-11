@@ -94,6 +94,8 @@ export interface BoardCard {
   priority: CollaborationPriority | null;
   ownerId: string | null;
   ownerName: string | null;
+  /** The owner's harness, such as `claude` or `codex`. Null for a person or an unknown agent. */
+  ownerHarness: string | null;
   nextMoveOwnerId: string | null;
   nextMoveOwnerName: string | null;
   conversationId: string | null;
@@ -109,6 +111,23 @@ export interface BoardCard {
   lastMeaningfulSummary: string | null;
   source: BoardCardSource | null;
   activeFlight: BoardCardFlight | null;
+  /** Null when no one holds the item. */
+  claim: BoardCardClaim | null;
+}
+
+/**
+ * Who holds the item's lease. `expired` means the lease has run out and the
+ * next claim will take it. Release, and a fresh claim, are at `/v1/work/claim`.
+ */
+export interface BoardCardClaim {
+  claimantId: string;
+  claimantName: string | null;
+  /** The claimant's harness. Null for a person or an unknown agent. */
+  claimantHarness: string | null;
+  /** Echo this on renew and release. */
+  leaseGeneration: number;
+  leaseExpiresAt: number;
+  status: "active" | "expired";
 }
 
 /** Whole-board counts and a continuation for each column with more cards. */

@@ -41,15 +41,17 @@ async function setup(records: CollaborationRecord[]) {
     now: () => 10_000,
   });
   const view: { hide: Set<string>; actors: BoardRegistryView["actors"]; agents: BoardRegistryView["agents"];
-    invocations: Record<string, InvocationRequest>; flights: Record<string, FlightRecord> } = {
-    hide: new Set(), actors: {}, agents: {}, invocations: {}, flights: {},
+    invocations: Record<string, InvocationRequest>; flights: Record<string, FlightRecord>;
+    endpoints: NonNullable<BoardRegistryView["endpoints"]> } = {
+    hide: new Set(), actors: {}, agents: {}, invocations: {}, flights: {}, endpoints: {},
   };
   const events: CollaborationEvent[] = [];
   const boards = new BrokerBoardService({
     work,
     defaultLifecycleId: registry.defaultId,
+    now: () => 10_000,
     registry: () => ({
-      actors: view.actors, agents: view.agents, invocations: view.invocations, flights: view.flights,
+      actors: view.actors, agents: view.agents, invocations: view.invocations, flights: view.flights, endpoints: view.endpoints,
       collaborationRecords: Object.fromEntries(Object.entries(runtime.peek().collaborationRecords).filter(([id]) => !view.hide.has(id))),
     }),
     latestEvents: (ids) => {
@@ -108,11 +110,12 @@ describe("boards", () => {
     expect(read.cards[0]).toEqual({
       workId: "work-1", column: "ready", revision: 0, reviewPending: false, next: expect.arrayContaining(["doing"]),
       title: "Ship the board", summary: "Columns and cards from the runtime", state: "open", acceptanceState: "none", priority: "high",
-      ownerId: "agent-1", ownerName: "Builder", nextMoveOwnerId: "operator", nextMoveOwnerName: "Art",
+      ownerId: "agent-1", ownerName: "Builder", ownerHarness: null, nextMoveOwnerId: "operator", nextMoveOwnerName: "Art",
       conversationId: "conv-1", parentId: "parent-1", parentTitle: "The epic",
       createdAt: 100, updatedAt: 200, lastMeaningfulAt: 400, lastMeaningfulSummary: "Wrote the join",
       source: { adapterId: "vercel-board", instanceId: "team-1", workItemId: "task-9", url: "https://example.test/t/9" },
       activeFlight: { id: "flt-1", state: "running", harness: "claude", sessionId: "sess-1", startedAt: 300 },
+      claim: null,
     });
     expect(read.cards[1]).toMatchObject({
       workId: "parent-1", column: "doing", parentId: null, parentTitle: null, summary: null, priority: null,
@@ -129,6 +132,27 @@ describe("boards", () => {
       ownerId: "ghost", ownerName: null, nextMoveOwnerId: "ghost-2", nextMoveOwnerName: null, parentId: "gone", parentTitle: null,
       activeFlight: null, lastMeaningfulAt: 160, lastMeaningfulSummary: "Crashed",
     });
+  });
+
+  test("a card names who holds the lease and whether it has run out", async () => {
+    const claim = (leaseExpiresAt: number) => ({ workClaim: { claimantId: "agent-1", leaseGeneration: 3, claimedAt: 100, renewedAt: 100, leaseExpiresAt } });
+    const { boards, view } = await setup([
+      workItem({ metadata: claim(20_000) }),
+      workItem({ id: "work-2", createdAt: 80, updatedAt: 90, metadata: claim(10_000) }),
+      workItem({ id: "work-3", createdAt: 70, updatedAt: 80 }),
+    ]);
+    view.agents = { "agent-1": { displayName: "Builder" } };
+    view.endpoints = {
+      "ep-1": { agentId: "agent-1", harness: "claude" },
+      "ep-2": { agentId: "agent-1", harness: "codex", preferred: true },
+    };
+    const cards = boards.read("default").cards;
+    expect(cards[0]!.ownerHarness).toBe("codex");
+    expect(cards.map((c) => c.claim)).toEqual([
+      { claimantId: "agent-1", claimantName: "Builder", claimantHarness: "codex", leaseGeneration: 3, leaseExpiresAt: 20_000, status: "active" },
+      { claimantId: "agent-1", claimantName: "Builder", claimantHarness: "codex", leaseGeneration: 3, leaseExpiresAt: 10_000, status: "expired" },
+      null,
+    ]);
   });
 
   test("a placement whose record cannot be read is left out", async () => {

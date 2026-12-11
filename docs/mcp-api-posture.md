@@ -36,6 +36,7 @@ group adds to the default; selecting two groups gives you their union.
 | `routing` | `where`, `check`, `route_context` (also enables the Scout routing prompt) |
 | `sessions` | `agents_start`, `card_create`, `sessions_inventory`, `sessions_search`, `sessions_names`, `sessions_rename`, `tail_events` |
 | `terminals` | `herdr_workspaces`, `rex_start_agent`, `rex_status`, `session_send` |
+| `tasks` | `scout_board_read`, `scout_task_claim`, `scout_task_renew`, `scout_task_release` (Scout's board; every generated plugin loads it) |
 | `work` | `skills_list`, `skills_run`, `flight_cancel`, `labels_brief`, `labels_feed`, `labels_cancel`, `work_update`, `work_retry`, `work_move`, `work_review`, `work_lifecycle`, `derived_read`, `derived_write`, `derived_pending` |
 
 ```sh

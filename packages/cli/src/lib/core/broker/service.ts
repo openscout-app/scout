@@ -1,4 +1,4 @@
-import { CHANNEL_ID_PREFIX, EMPTY_SESSION_TASK_LINK, REPLY_POINTS_CAPABILITY, SCOUT_TASKS_CAPABILITY,agentRosterTag, resolveSessionTaskLink, type SessionTaskLink, flightSessionTrace, workRevisionOf, type AgentRosterListResult, type AgentRosterTag, type ScoutTaskReply, type AttachmentUpload, type WorkClaimConflict, type WorkClaimRequest, type WorkClaimResponse, type WorkUpdateConflict, type WorkUpdateRequest, type WorkUpdateResponse } from "@openscout/protocol";
+import { DEFAULT_BOARD_ID, scoutBrokerBoardPath, type BoardListResponse, type BoardRead, type BoardReadQuery, CHANNEL_ID_PREFIX, EMPTY_SESSION_TASK_LINK, REPLY_POINTS_CAPABILITY, SCOUT_TASKS_CAPABILITY,agentRosterTag, resolveSessionTaskLink, type SessionTaskLink, flightSessionTrace, workRevisionOf, type AgentRosterListResult, type AgentRosterTag, type ScoutTaskReply, type AttachmentUpload, type WorkClaimConflict, type WorkClaimRequest, type WorkClaimResponse, type WorkUpdateConflict, type WorkUpdateRequest, type WorkUpdateResponse } from "@openscout/protocol";
 import { WatchFrameAccumulator, WatchReferenceCache } from "./watch-retention.ts";
 import { assertLocalAttachmentBroker, postOperatorAttachment } from "../../../cli/notify-attachment-runtime.ts";
 import { setTimeout as delay } from "node:timers/promises";
@@ -3178,6 +3178,19 @@ function workUpdateConflictFrom(error: unknown): ScoutWorkUpdateConflictError | 
     return new ScoutWorkUpdateConflictError(conflict);
   }
   return null;
+}
+
+/** Scout's boards and one board's columns and cards. `default` names the default lifecycle. */
+export async function readScoutBoard(
+  boardId: string = DEFAULT_BOARD_ID,
+  query: BoardReadQuery = {},
+  baseUrl = resolveScoutBrokerUrl(),
+): Promise<BoardRead & BoardListResponse> {
+  const [read, list] = await Promise.all([
+    brokerReadJson<BoardRead>(baseUrl, scoutBrokerBoardPath(boardId, query)),
+    brokerReadJson<BoardListResponse>(baseUrl, scoutBrokerPaths.v1.boards),
+  ]);
+  return { ...read, boards: list.boards };
 }
 
 /** Claim, renew or release a work item. The runtime decides as one compare-and-set. */

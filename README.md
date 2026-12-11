@@ -170,8 +170,9 @@ multi-tenant or compliance boundary. Model inference remains with your provider.
 
 All eight ADE plugin shells are generated from one canonical source in [`plugins/shared/`](./plugins/shared) via `bun run build:plugins` and deployed across detected hosts with `bun run deploy:plugins` (or `scout mcp install --host <target>`):
 
-- **UI / MCP Apps hosts (`default,chat,routing,operator,apps`)**: [Antigravity](./plugins/antigravity), [Claude Code](./plugins/claude-code), [Claude Desktop](./plugins/claude-desktop) (`.mcpb` v0.3 + config), [T3 Code](./plugins/t3-code), [Cursor](./plugins/cursor)
-- **CLI / Headless hosts (`default,chat,routing,operator`)**: [Codex](./plugins/codex), [OpenCode](./plugins/opencode), [Hermes](./plugins/hermes)
+- **UI / MCP Apps hosts (`default,chat,routing,operator,apps,tasks`)**: [Antigravity](./plugins/antigravity), [Claude Code](./plugins/claude-code), [Claude Desktop](./plugins/claude-desktop) (`.mcpb` v0.3 + config), [T3 Code](./plugins/t3-code), [Cursor](./plugins/cursor)
+- **CLI / Headless hosts (`default,chat,routing,operator,tasks`)**: [Codex](./plugins/codex) (renders the board page inline), [OpenCode](./plugins/opencode), [Hermes](./plugins/hermes)
+- **`/board` in every plugin** is Scout's board: `scout_board_read` and `scout_task_claim` / `scout_task_renew` / `scout_task_release`, from the `tasks` group.
 
 Read the [MCP Apps guide](./docs/mcp-apps.md) and the [plugins catalog](./plugins/README.md) for architecture details, zero-token app-only tools, and custom host integration.
 

@@ -1,6 +1,6 @@
 # Scout MCP Apps and ADE plugins
 
-`scout mcp` ships seven interactive **SEP-1865 MCP Apps** (`ui://scout/*`) bundled directly inside the CLI. When an MCP Apps host calls standard Scout tools (`ask`, `sessions_radar`, `messages_inbox`, `scua_screenshot`, `decision_read`, `show`, `scout_artifacts`), the host renders live interactive cards inline or in a persistent side pane. CLI and TUI hosts ignore `_meta.ui` and receive the same plain-text and `structuredContent` receipts with zero UI overhead.
+`scout mcp` ships eight interactive **SEP-1865 MCP Apps** (`ui://scout/*`) bundled directly inside the CLI. When an MCP Apps host calls standard Scout tools (`ask`, `sessions_radar`, `messages_inbox`, `scua_screenshot`, `decision_read`, `scout_board_read`, `show`, `scout_artifacts`), the host renders live interactive cards inline or in a persistent side pane. CLI and TUI hosts ignore `_meta.ui` and receive the same plain-text and `structuredContent` receipts with zero UI overhead.
 
 ```text
                            plugins/shared/  (single canonical source)
@@ -8,18 +8,18 @@
    ┌──────────────┬───────────┼───────────┬──────────┬──────────┬──────────┬──────────┐
    ▼              ▼           ▼           ▼          ▼          ▼          ▼          ▼
 antigravity  claude-code  claude-desk  t3-code    cursor     codex     opencode    hermes
-profile: ui  profile: ui  profile: ui  profile:ui profile:ui cli       cli         cli
+profile: ui  profile: ui  profile: ui  profile:ui profile:ui codex     cli         cli
    └──────────────┴───────────┴───────────┴──────────┴──────────┴──────────┴──────────┘
                                           │ stdio
                                           ▼
                                      scout mcp
-                        7 ui://scout/* SEP-1865 MCP Apps
-                    10 zero-token app-only snapshot/control tools
+                        8 ui://scout/* SEP-1865 MCP Apps
+                    11 zero-token app-only snapshot/control tools
 ```
 
 ## Available MCP Apps
 
-All seven HTML apps live in [`packages/cli/src/mcp/apps/`](../packages/cli/src/mcp/apps), share one graphite hairline CSS system with light and dark theme parity, and bundle into `generated-apps.ts` with zero external runtime dependencies.
+All eight HTML apps live in [`packages/cli/src/mcp/apps/`](../packages/cli/src/mcp/apps), share one graphite hairline CSS system with light and dark theme parity, and bundle into `generated-apps.ts` with zero external runtime dependencies.
 
 | Resource URI | Attached tools | What it renders |
 | --- | --- | --- |
@@ -28,6 +28,7 @@ All seven HTML apps live in [`packages/cli/src/mcp/apps/`](../packages/cli/src/m
 | `ui://scout/rooms.html` | `messages_inbox`, `messages_channel`, `broker_feed`, `rooms_read`, `rooms_convene`, `chat_status`, `chat_catch_up` | Inbox, channel, broker feed, and enrolled Hosted Chat switcher, threaded message stream, Pull-to-chat context action, and inline reply dock. |
 | `ui://scout/viewport.html` | `scua_status`, `scua_drive_status`, `scua_screenshot`, `scua_layer_snapshot`, `scua_wm_windows` | Inline capture viewer with click-to-target coordinate crosshair, drive lease supervision strip, scaled 2D Window Stage map, and one-click PiP, Release, and Undo WM actions. |
 | `ui://scout/decision.html` | `decision_read` | Open and settled operator decision cards with option answer buttons and context attach. |
+| `ui://scout/board.html` | `scout_board_read` | Scout's own board: one column for each station of a work lifecycle, and on each card the owner, who holds the lease and how long it has left, the active flight, and a link to the work item. Read-only. `scout_board_read` is in the `tasks` tool group, which every generated plugin loads. |
 | `ui://scout/show-preview.html` | `show` | Interactive Atlas (`*.arc.json`) SVG diagrams with clickable source nodes, paired before/after wipe slider (`<stem>-before.*` and `<stem>-after.*`), images, code previews, and review questions. |
 | `ui://scout/artifacts.html` | `scout_artifacts` (`aux_pane` and `global` entrypoints) | Persistent **Scout** Control Plane side pane and sidebar with lazy-loaded tabs: Overview, Radar, Flights, Rooms, Decisions, Previews, and Desktop. |
 
@@ -40,6 +41,7 @@ Interactive refresh, peek, preview, reply, and operator controls run through app
 - `scout_rooms_snapshot`, `scout_rooms_reply`
 - `scout_viewport_snapshot`, `scout_viewport_control`
 - `scout_decisions_snapshot`
+- `scout_board_snapshot`
 
 ## Profiles: UI hosts vs. CLI hosts
 
@@ -47,8 +49,11 @@ Configure `OPENSCOUT_MCP_PROFILE` based on whether the host renders SEP-1865 UI 
 
 | Host class | Profile | Behavior |
 | --- | --- | --- |
-| UI hosts (Antigravity, Claude Desktop, Claude Code UI, T3 Code, Cursor, Scout Desktop) | `default,chat,routing,operator,apps` | Exposes `scout_artifacts` side-pane entrypoints and app-only snapshot/control tools alongside inline `_meta.ui` cards. |
-| CLI and TUI hosts (Codex CLI, OpenCode, Hermes, headless agents) | `default,chat,routing,operator` | Keeps context lean without app-only tools; tools still return full plain-text and `structuredContent` receipts. |
+| UI hosts (Claude Desktop, Claude Code, T3 Code, Cursor, Scout Desktop) | `default,chat,routing,operator,apps,tasks` | Exposes `scout_artifacts` side-pane entrypoints alongside inline `_meta.ui` cards, and Scout's board. |
+| Codex | `default,chat,routing,operator,tasks` | The CLI profile's tools. Codex renders the inline cards, including the board page. |
+| CLI and TUI hosts (OpenCode, Hermes, headless agents) | `default,chat,routing,operator,tasks` | Keeps context lean; tools still return full plain-text and `structuredContent` receipts. |
+
+The `tasks` group is Scout's board: `scout_board_read`, `scout_task_claim`, `scout_task_renew` and `scout_task_release`. It is what `/board` uses in every generated plugin. The Vercel Board viewer (`show_board_inline`, `view_board`, `vb_*`) is the separate `board` group, which no generated plugin loads. The Antigravity plugin is listener-only and ships no Scout MCP profile.
 
 ## Single-source ADE plugins and deployment wrapper
 
@@ -73,7 +78,7 @@ Scout Desktop and Scout Web use this exact pattern through their native `<McpApp
 ## Developing and testing
 
 ```bash
-# Re-bundle the 7 ui://scout/* single-file HTML apps
+# Re-bundle the 8 ui://scout/* single-file HTML apps
 bun packages/cli/src/mcp/apps/build-apps.ts
 
 # Regenerate all 8 ADE plugin folders from plugins/shared/

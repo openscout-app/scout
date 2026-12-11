@@ -16,10 +16,13 @@ export const LOCAL_MCP_TOOL_GROUPS = {
   memory: ["memory_search", "memory_get", "memory_put", "memory_supersede", "memory_forget"],
   work: ["skills_list", "skills_run", "flight_cancel", "labels_brief", "labels_feed", "labels_cancel", "work_update", "work_retry", "work_move",
     "work_review", "work_lifecycle", "derived_read", "derived_write", "derived_pending"],
+  // Scout's own board: what `/board` opens in the generated plugins.
+  tasks: ["scout_board_read", "scout_task_claim", "scout_task_renew", "scout_task_release"],
   integrations: ["integrations_setup", "integrations_get", "integrations_verify", "integrations_manifest",
     "integrations_start", "integrations_pause", "integrations_disconnect", "integrations_resume",
     "vercel_board_plan", "vercel_board_dispatcher"],
   operator: ["decision_read", "post"],
+  // The Vercel Board integration's viewer (`packages/board-app`). Not Scout's board.
   board: buildBoardTools().map(tool => tool.name),
   apps: [
     "scout_artifacts",

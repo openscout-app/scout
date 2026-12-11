@@ -10,6 +10,8 @@
 import {
   DEFAULT_BOARD_ID,
   flightSessionTrace,
+  workClaimOf,
+  workClaimStatus,
   type BoardCard,
   type BoardCardFlight,
   type BoardCardSource,
@@ -36,7 +38,11 @@ export interface BoardRegistryView {
   collaborationRecords: Readonly<Record<string, CollaborationRecord>>;
   invocations: Readonly<Record<string, InvocationRequest>>;
   flights: Readonly<Record<string, FlightRecord>>;
+  /** Where each agent runs. An agent's preferred endpoint names its harness. */
+  endpoints?: Readonly<Record<string, AgentEndpointView>>;
 }
+
+type AgentEndpointView = { agentId: string; harness: string; preferred?: boolean };
 
 export interface BrokerBoardServiceOptions {
   work: {
@@ -47,6 +53,8 @@ export interface BrokerBoardServiceOptions {
   registry(): Readonly<BoardRegistryView>;
   /** The newest ledger event of each named record. */
   latestEvents(recordIds: ReadonlySet<string>): Map<string, CollaborationEvent>;
+  /** The clock a lease is judged against. Defaults to `Date.now`. */
+  now?: () => number;
 }
 
 const ENDED_FLIGHT_STATES = new Set(["completed", "failed", "cancelled"]);
@@ -70,7 +78,7 @@ export class BrokerBoardService {
       ? this.options.defaultLifecycleId
       : id;
     const placed = this.options.work.board({ ...query, lifecycleId });
-    return joinBoard(placed, this.options.registry(), this.options.latestEvents);
+    return joinBoard(placed, this.options.registry(), this.options.latestEvents, (this.options.now ?? Date.now)());
   };
 }
 
@@ -83,6 +91,7 @@ export function joinBoard(
   placed: WorkBoard,
   registry: Readonly<BoardRegistryView>,
   latestEvents: (recordIds: ReadonlySet<string>) => Map<string, CollaborationEvent>,
+  now: number = Date.now(),
 ): BoardRead {
   const { lifecycle, hash } = placed.lifecycle;
   const records = new Map<string, WorkItemRecord>();
@@ -93,6 +102,8 @@ export function joinBoard(
   const ids = new Set(records.keys());
   const events = latestEvents(ids);
   const flights = flightsByWork(ids, registry);
+  const harnessOf = agentHarnesses(registry.endpoints);
+  const harness = (actorId: string | undefined | null): string | null => (actorId ? harnessOf.get(actorId) ?? null : null);
   const name = (actorId: string | undefined): string | null => {
     if (!actorId) return null;
     return registry.actors[actorId]?.displayName?.trim() || registry.agents[actorId]?.displayName?.trim() || null;
@@ -117,6 +128,7 @@ export function joinBoard(
       priority: record.priority ?? null,
       ownerId: record.ownerId ?? null,
       ownerName: name(record.ownerId),
+      ownerHarness: harness(record.ownerId),
       nextMoveOwnerId: record.nextMoveOwnerId ?? null,
       nextMoveOwnerName: name(record.nextMoveOwnerId),
       conversationId: record.conversationId ?? null,
@@ -128,6 +140,7 @@ export function joinBoard(
       lastMeaningfulSummary: meaningful.summary,
       source: cardSource(record),
       activeFlight: activeFlight(workFlights),
+      claim: cardClaim(record, name, harness, now),
     }];
   });
 
@@ -199,6 +212,34 @@ function lastMeaningful(
   if (event) candidates.push({ at: event.at, summary: event.summary ?? null });
   // Later candidates win a tie: an event says more than the update it caused.
   return candidates.reduce((best, next) => (next.at >= best.at ? next : best));
+}
+
+/** Each agent's harness, from its preferred endpoint or else its first. */
+function agentHarnesses(endpoints: BoardRegistryView["endpoints"]): Map<string, string> {
+  const byAgent = new Map<string, string>();
+  for (const endpoint of Object.values(endpoints ?? {})) {
+    if (!endpoint.harness) continue;
+    if (endpoint.preferred || !byAgent.has(endpoint.agentId)) byAgent.set(endpoint.agentId, endpoint.harness);
+  }
+  return byAgent;
+}
+
+function cardClaim(
+  record: WorkItemRecord,
+  name: (actorId: string) => string | null,
+  harness: (actorId: string) => string | null,
+  now: number,
+): BoardCard["claim"] {
+  const claim = workClaimOf(record);
+  if (!claim) return null;
+  return {
+    claimantId: claim.claimantId,
+    claimantName: name(claim.claimantId),
+    claimantHarness: harness(claim.claimantId),
+    leaseGeneration: claim.leaseGeneration,
+    leaseExpiresAt: claim.leaseExpiresAt,
+    status: workClaimStatus(claim, now) === "active" ? "active" : "expired",
+  };
 }
 
 function cardSource(record: WorkItemRecord): BoardCardSource | null {

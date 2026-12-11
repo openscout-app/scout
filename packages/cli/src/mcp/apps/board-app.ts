@@ -19,7 +19,7 @@ async function readBoardHtml(): Promise<string> {
 }
 
 /**
- * The board's line in the Scout MCP instructions: the channel conventions an
+ * The Vercel Board's line in the Scout MCP instructions: the channel conventions an
  * agent should follow, and the demo board for a first look. Mirrors the mode
  * choice in board-app's resolveMode without loading the Board SDK.
  */
@@ -28,7 +28,7 @@ export function boardInstructions(env: NodeJS.ProcessEnv): string {
     || (env.VB_MEMORY === "1" ? "memory" : env.BOARD_URL ? "url" : env.VERCEL_TEAM || env.VERCEL_TOKEN ? "team" : "serve");
   const hint = conventionsHint(mode, env);
   return [
-    "- Board: `show_board_inline` shows the board in the chat, `view_board` in the side pane, `vb_task_*` work its tasks.",
+    "- Vercel Board (an integration, not Scout's board): `show_board_inline` shows it in the chat, `view_board` in the side pane, `vb_task_*` work its tasks.",
     hint,
     env.VB_DEMO_BOARD === "off" ? "" : "With no board running, or when asked for the demo, pass board: \"demo\" for an in-memory sample board.",
   ].filter(Boolean).join(" ");

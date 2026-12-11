@@ -31,7 +31,7 @@ export interface SharedPluginManifest {
   repository: string;
   keywords: string[];
   hostedChatUrl: string;
-  /** `codex` is the CLI profile plus `board`: Codex renders the board MCP App inline. */
+  /** Every profile carries `tasks` so `/board` reaches Scout's board; Codex renders its page inline. */
   profiles: { ui: string; cli: string; codex: string };
   suggestedPrompts: string[];
   /** The `interface` block of Codex's `.codex-plugin/plugin.json`: `/board` and its suggested prompts. */
@@ -79,6 +79,7 @@ export const BUNDLED_PLUGIN_SKILLS: readonly BundledPluginSkill[] = [
   { id: "scout-skills", relativeSourceDir: "packages/cli/skills/scout-skills" },
   { id: "scout-listener", relativeSourceDir: "plugins/shared/skills/scout-listener" },
   { id: "board", relativeSourceDir: "plugins/shared/skills/board" },
+  { id: "vercel-board", relativeSourceDir: "plugins/shared/skills/vercel-board" },
 ];
 
 /** Antigravity-only companion skills; core Scout skills ship through the core `scout` plugin / ~/.agents/skills. */
@@ -91,7 +92,7 @@ function copyTree(src: string, dest: string): void {
   cpSync(src, dest, { recursive: true, force: true });
 }
 
-/** Skills that need a tool group only some targets serve: `board` needs the board profile. */
+/** `/board` is Scout's board and needs the `tasks` profile group. `/vercel-board` is the Vercel Board integration. */
 export const BOARD_PLUGIN_SKILL: BundledPluginSkill = { id: "board", relativeSourceDir: "plugins/shared/skills/board" };
 
 export function copyBundledSkills(
@@ -396,7 +397,7 @@ bun run deploy:plugins --host antigravity
     mcpInstallHost: "cursor",
   });
 
-  // 6. Codex (`plugins/codex`) — CLI profile plus the board MCP App, which Codex renders inline.
+  // 6. Codex (`plugins/codex`) — Scout's board tools, whose board page Codex renders inline.
   // `.codex-plugin/plugin.json` gives Codex the skills (so `/board` autocompletes) and the
   // suggested prompts; `.agents/plugins/marketplace.json` at the repository root lists it.
   const codexDir = join(repoRoot, "plugins", "codex");

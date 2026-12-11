@@ -11,6 +11,7 @@ import {
 import * as z from "zod/v4";
 import {
   SCOUT_ARTIFACTS_APP_HTML,
+  SCOUT_BOARD_APP_HTML,
   SCOUT_DECISION_APP_HTML,
   SCOUT_FLIGHT_TAIL_APP_HTML,
   SCOUT_RADAR_APP_HTML,
@@ -27,6 +28,7 @@ export const SCOUT_RADAR_APP_URI = "ui://scout/radar.html";
 export const SCOUT_ROOMS_APP_URI = "ui://scout/rooms.html";
 export const SCOUT_VIEWPORT_APP_URI = "ui://scout/viewport.html";
 export const SCOUT_DECISION_APP_URI = "ui://scout/decision.html";
+export const SCOUT_BOARD_APP_URI = "ui://scout/board.html";
 
 export const DEFAULT_SCOUT_MCP_APP_FRAME_DOMAINS = [
   "http://127.0.0.1:43120",
@@ -88,6 +90,11 @@ export const SCOUT_VIEWPORT_TOOL_META: Record<string, unknown> = {
 /** Standard SEP-1865 MCP Apps metadata for inline Operator Decision cards. */
 export const SCOUT_DECISION_TOOL_META: Record<string, unknown> = {
   ui: { resourceUri: SCOUT_DECISION_APP_URI },
+};
+
+/** Standard SEP-1865 MCP Apps metadata for the inline Scout board. */
+export const SCOUT_BOARD_TOOL_META: Record<string, unknown> = {
+  ui: { resourceUri: SCOUT_BOARD_APP_URI },
 };
 
 /**
@@ -255,6 +262,8 @@ export interface ScoutMcpAppsDependencies {
   readViewport?: (input: { path?: string; includeWindows?: boolean }) => Promise<Record<string, unknown>>;
   controlViewport?: (input: { action: "pip" | "release" | "undo_wm"; leaseId?: string; screenId?: string; summary?: string }) => Promise<Record<string, unknown>>;
   readDecisions?: (input: { all?: boolean }) => Promise<Record<string, unknown>>;
+  /** One Scout board, as `scout_board_read` returns it. */
+  readBoard?: (input: { boardId?: string }) => Promise<Record<string, unknown>>;
   frameDomains?: readonly string[];
   /** Directories authorized for `scout_artifact_preview` reads after symlink resolution. */
   allowedPreviewRoots?: readonly string[] | (() => readonly string[]);
@@ -948,6 +957,26 @@ export function registerScoutMcpApps(
     }),
   );
 
+  server.registerResource(
+    "scout-board-app",
+    SCOUT_BOARD_APP_URI,
+    {
+      title: "Scout Board",
+      description: "Inline Scout board: a work lifecycle as columns, with each card's owner, lease and active flight.",
+      mimeType: SCOUT_MCP_APP_MIME_TYPE,
+      _meta: resourceMeta,
+    },
+    async () => ({
+      contents: [
+        {
+          uri: SCOUT_BOARD_APP_URI,
+          mimeType: SCOUT_MCP_APP_MIME_TYPE,
+          text: SCOUT_BOARD_APP_HTML,
+        },
+      ],
+    }),
+  );
+
   // 2. App-only polling tool for live inline flight tails (zero LLM token cost)
   server.registerTool(
     "scout_flight_tail",
@@ -1385,6 +1414,31 @@ export function registerScoutMcpApps(
       const list = Array.isArray((sc as any).decisions) ? (sc as any).decisions : [];
       return {
         content: [{ type: "text" as const, text: `${list.length} operator decision cards.` }],
+        structuredContent: sc,
+      };
+    },
+  );
+
+  // App-only Scout board snapshot: the board page's refresh and board switch.
+  server.registerTool(
+    "scout_board_snapshot",
+    {
+      title: "Scout Board Snapshot (App)",
+      description: "App-only live snapshot of one Scout board for Scout MCP Apps.",
+      inputSchema: z.object({
+        boardId: z.string().optional(),
+      }),
+      annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: false },
+      _meta: SCOUT_APP_ONLY_TOOL_META,
+    },
+    async ({ boardId }) => {
+      if (!deps.readBoard) {
+        throw new Error("This Scout MCP server has no board to read.");
+      }
+      const sc = await deps.readBoard({ boardId });
+      const cards = Array.isArray(sc.cards) ? sc.cards : [];
+      return {
+        content: [{ type: "text" as const, text: `${cards.length} board cards.` }],
         structuredContent: sc,
       };
     },
