@@ -27,7 +27,8 @@ test("MCP origin claims and trace context survive creation and HTTP mesh forward
     harness: "bridge", transport: "http", sessionId: "shared-mcp-transport", state: "idle", metadata: {} });
   async function ask(env: NodeJS.ProcessEnv, body: string, extra: Record<string, unknown> = {}) {
     const server = createScoutMcpServer({ env, defaultCurrentDirectory: source.controlHome,
-      dependencies: { resolveSenderId: async () => "operator", loadMeshOverview: async () => { throw new Error("not needed"); } } });
+      // Production MCP never resolves to the unsigned operator; it names the session's agent.
+      dependencies: { resolveSenderId: async () => "origin-test-caller", loadMeshOverview: async () => { throw new Error("not needed"); } } });
     const client = new Client({ name: "origin-test", version: "1" }, { capabilities: {} });
     const [ct, st] = InMemoryTransport.createLinkedPair();
     try {
