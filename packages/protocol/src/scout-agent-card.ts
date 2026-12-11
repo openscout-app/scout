@@ -1,4 +1,5 @@
 import type { AgentEndpoint, AgentHarness } from "./actors.js";
+import type { AgentExposurePolicy } from "./a2a-exposure.js";
 import type { MetadataMap, ScoutId } from "./common.js";
 
 export interface ScoutAgentProvider {
@@ -91,6 +92,10 @@ export interface ScoutAgentCard {
   createdAt: number;
   createdById?: ScoutId;
   brokerRegistered: boolean;
+  /** Immutable workload identifier (`wl_...`) when published across scopes. */
+  workloadId?: string;
+  /** Optional exposure scope and posture policy. Absent implies host-local `machine` scope. */
+  exposure?: AgentExposurePolicy;
   inboxConversationId?: ScoutId;
   lifecycle?: ScoutAgentCardLifecycle;
   returnAddress: ScoutReturnAddress;
