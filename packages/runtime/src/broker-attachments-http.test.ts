@@ -70,8 +70,9 @@ test("real router dispatches the fixed host operation before its legacy web adap
 test("ordinary message POST cannot bypass the inline attachment write capability", async () => {
   const d=deps(),res=response(); let posted=false;
   const router=createBrokerHttpRouter({attachments:d,nodeId:"n",meshId:"mesh",runtime:{snapshot:()=>({nodes:{}})},brokerService:{postConversationMessage:()=>{posted=true;}}} as never);
-  await router(request({attachments:[{blob:{sha256:"a".repeat(64)}}]},"/v1/messages"),res);
-  expect(res.status).toBe(400); expect(posted).toBe(false);
+  // A named agent sender passes attribution, so the 400 comes from the capability check.
+  await router(request({actorId:"agent",attachments:[{blob:{sha256:"a".repeat(64)}}]},"/v1/messages"),res);
+  expect(res.status).toBe(400); expect(JSON.stringify(res.body)).toContain("attachment_inline_write_required"); expect(posted).toBe(false);
 });
 test("upload admission happens before reading another large request body", async () => {
   const d=deps(),path="/v1/messages/with-attachments";
