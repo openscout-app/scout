@@ -8,6 +8,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import * as z from "zod/v4";
 
 import type { AgentBrokerFeedCounts, ScoutOperatorSignal } from "@openscout/protocol";
+import { resolveOperatorName } from "@openscout/runtime/config";
 
 import {
   SCOUT_MCP_UI_META_KEY,
@@ -3981,6 +3982,31 @@ describe("MCP crew role resolution and whoami summary", () => {
       const structured = whoami.structuredContent as { defaultSenderId: string };
       expect(structured.defaultSenderId).not.toBe("operator");
       expect(structured.defaultSenderId.length).toBeGreaterThan(0);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("a model-supplied operator sender becomes the session's agent id", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "scout-mcp-sender-"));
+    try {
+      const { client } = await connectTestServer(
+        { resolveBrokerUrl: () => "http://127.0.0.1:9" },
+        { OPENSCOUT_AGENT: "" },
+      );
+      const operatorName = resolveOperatorName();
+      const sender = async (senderId: string) => ((await client.callTool({
+        name: "whoami",
+        arguments: { currentDirectory: tempDir, senderId },
+      })).structuredContent as { defaultSenderId: string }).defaultSenderId;
+      const sessionDefault = ((await client.callTool({
+        name: "whoami",
+        arguments: { currentDirectory: tempDir },
+      })).structuredContent as { defaultSenderId: string }).defaultSenderId;
+      expect(sessionDefault).not.toBe("operator");
+      expect(await sender("operator")).toBe(sessionDefault);
+      expect(await sender(operatorName)).toBe(sessionDefault);
+      expect(await sender("builder-agent")).toBe("builder-agent");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

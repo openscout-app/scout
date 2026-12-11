@@ -427,6 +427,18 @@ function defaultMcpSenderId(env: NodeJS.ProcessEnv): string | undefined {
   return undefined;
 }
 
+function isMcpOperatorSender(senderId: string): boolean {
+  const operatorName = resolveOperatorName().trim();
+  return senderId === "operator" || Boolean(operatorName && senderId === operatorName);
+}
+
+/** The agent id an MCP session falls back to: its directory, else its harness. Never a person. */
+function mcpSessionAgentId(currentDirectory: string, env: NodeJS.ProcessEnv): string {
+  const directorySlug = normalizeAgentSelectorSegment(basename(currentDirectory));
+  const hostHarness = detectCodingAgentHost(env)?.harness;
+  return buildRelayAgentInstance(directorySlug || hostHarness || "mcp", currentDirectory).id;
+}
+
 async function resolveMcpSenderId(
   deps: Pick<ScoutMcpDependencies, "resolveSenderId">,
   senderId: string | null | undefined,
@@ -3356,17 +3368,15 @@ function defaultScoutMcpDependencies(
     replyTask: replyToScoutTask,
     submitFeedback: (feedback) => submitDiagnosticReport(feedback),
     resolveSenderId: async (senderId, currentDirectory, scopedEnv) => {
+      // MCP never claims the operator: an operator result, whether resolved or
+      // supplied by the model as senderId, becomes this session's agent id.
       const resolved = await resolveScoutSenderId(senderId, currentDirectory, scopedEnv);
-      if (senderId?.trim() || scopedEnv.OPENSCOUT_AGENT?.trim()) {
-        return resolved;
+      if (!isMcpOperatorSender(resolved)) return resolved;
+      if (senderId?.trim()) {
+        const sessionSender = await resolveScoutSenderId(undefined, currentDirectory, scopedEnv);
+        if (!isMcpOperatorSender(sessionSender)) return sessionSender;
       }
-      const operatorName = resolveOperatorName().trim();
-      if (resolved !== "operator" && (!operatorName || resolved !== operatorName)) {
-        return resolved;
-      }
-      const directorySlug = normalizeAgentSelectorSegment(basename(currentDirectory));
-      const hostHarness = detectCodingAgentHost(scopedEnv)?.harness;
-      return buildRelayAgentInstance(directorySlug || hostHarness || "mcp", currentDirectory).id;
+      return mcpSessionAgentId(currentDirectory, scopedEnv);
     },
     resolveBrokerUrl: () =>
       env.OPENSCOUT_BROKER_URL?.trim() || resolveScoutBrokerUrl(),
@@ -4434,7 +4444,8 @@ export function createScoutMcpServer(options: {
       const brokerUrl = deps.resolveBrokerUrl();
       const cap = limit ?? 30;
       const resolvedCurrentDirectory = resolveToolCurrentDirectory(undefined, options.defaultCurrentDirectory);
-      const resolvedSenderId = await resolveMcpSenderId(deps, undefined, resolvedCurrentDirectory, env).catch(() => "operator");
+      const resolvedSenderId = await resolveMcpSenderId(deps, undefined, resolvedCurrentDirectory, env)
+        .catch(() => mcpSessionAgentId(resolvedCurrentDirectory, env));
       if (view === "room" && roomId) {
         const roomData = await aliasBrokerRequest<Record<string, unknown>>(
           `/v1/rooms/${encodeURIComponent(roomId)}/messages?limit=${encodeURIComponent(String(cap))}`,
@@ -4480,7 +4491,8 @@ export function createScoutMcpServer(options: {
     },
     replyRoom: async ({ channel, roomId, body, replyTo }) => {
       const resolvedCurrentDirectory = resolveToolCurrentDirectory(undefined, options.defaultCurrentDirectory);
-      const resolvedSenderId = await resolveMcpSenderId(deps, undefined, resolvedCurrentDirectory, env).catch(() => "operator");
+      const resolvedSenderId = await resolveMcpSenderId(deps, undefined, resolvedCurrentDirectory, env)
+        .catch(() => mcpSessionAgentId(resolvedCurrentDirectory, env));
       if (roomId) {
         try {
           const res = await aliasBrokerRequest<Record<string, unknown>>("/v1/rooms/say", {
