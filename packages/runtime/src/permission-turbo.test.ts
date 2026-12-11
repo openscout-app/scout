@@ -106,8 +106,25 @@ describe("turbo allows everything except disallows", () => {
     expect(native(turbo, "Write", { file_path: join(homedir(), "dev", "other", "a.ts") })).toMatchObject({ act: "continue", reason: "turbo continues unknown" });
     expect(native(turbo, "WebFetch", { url: "https://x.example" })).toMatchObject({ act: "continue", rule: "mode:auto" });
     expect(native(turbo, "mcp__server__tool", {})).toMatchObject({ act: "continue", rule: "mode:auto" });
-    expect(native(turbo, "ExitPlanMode", {}).act).toBe("notify");
-    expect(native(turbo, "AskUserQuestion", {}).act).toBe("notify");
+    for (const toolName of [
+      "ExitPlanMode",
+      "AskUserQuestion",
+      "ask_question",
+      "notify_user",
+      "plan_input",
+      "request_user_input",
+      "request_user_input_async",
+      "cursor/ask_question",
+      "cursor/create_plan",
+    ]) {
+      expect(native(turbo, toolName, {}).act, toolName).toBe("notify");
+      expect(native(policy({}, true), toolName, {}).act, `${toolName} in workspace turbo`).toBe("notify");
+    }
+    const workspaceOnly = parseContinuationPolicy({ version: 1, grants: [{ scope: "project", path: app, level: "workspace" }] });
+    for (const file of [turbo, policy({}, true), workspaceOnly]) {
+      expect(native(file, "write_file", { Path: `${app}/plan.md`, ArtifactMetadata: { RequestFeedback: true } }).act).toBe("notify");
+      expect(native(file, "edit_file", { Path: `${app}/plan.md`, ArtifactMetadata: JSON.stringify({ RequestFeedback: true }) }).act).toBe("notify");
+    }
   });
 
   test("a download run in the same command is named on the record but not held", () => {

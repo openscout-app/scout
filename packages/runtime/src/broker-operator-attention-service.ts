@@ -7,6 +7,7 @@ import {
 } from "@openscout/protocol";
 
 import {
+  agentNotificationForNativeQuestion,
   agentNotificationForOperatorSignal,
   agentNotificationForPermissionRequest,
   agentNotificationForReadyTask,
@@ -41,6 +42,18 @@ export type OperatorSignalInput = {
   body?: string;
   requesterName?: string;
   projectRoot?: string;
+  createdAt?: number;
+};
+
+/** A native harness session paused on an interactive question for the operator (not a permission request). */
+export type NativeQuestionInput = {
+  /** Stable notification item id (e.g. keyed by session + tool call id). */
+  itemId: string;
+  view: AgentNotificationView;
+  agentId: string;
+  requesterNodeId: string;
+  projectRoot?: string;
+  sessionId?: string;
   createdAt?: number;
 };
 
@@ -161,6 +174,16 @@ export class BrokerOperatorAttentionService {
       this.logPermissionPush(input.requestId, `failed: ${error instanceof Error ? error.message : String(error)}`);
       this.options.warn?.(
         `[openscout-runtime] failed to notify operator about permission request: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    });
+  }
+
+  queueNativeQuestion(input: NativeQuestionInput): void {
+    void this.sendNativeQuestionAlert(input).catch((error) => {
+      this.options.warn?.(
+        `[openscout-runtime] failed to notify operator about native question: ${
           error instanceof Error ? error.message : String(error)
         }`,
       );
@@ -336,6 +359,37 @@ export class BrokerOperatorAttentionService {
     });
 
     this.logPermissionPush(input.requestId, `${permissionPushOutcome(result)} in ${this.now() - startedAt}ms`);
+    this.warnForBroadcastResult(result);
+  }
+
+  async sendNativeQuestionAlert(input: NativeQuestionInput): Promise<void> {
+    const notification = agentNotificationForNativeQuestion({
+      itemId: input.itemId,
+      view: input.view,
+      agentName: this.agentName(input.agentId),
+      agentId: input.agentId,
+      ...this.agentShorthand(input.agentId),
+      project: notificationProjectName(input.projectRoot),
+      createdAt: input.createdAt ?? this.now(),
+      sessionId: input.sessionId,
+    });
+    const result = await this.options.broadcastApnsAlertToActiveMobileDevices({
+      // Generic on purpose: the question rides sealed to each paired phone.
+      title: "An agent asked you a question",
+      body: "Open Scout for details.",
+      ...pushDeliveryForLevel(notification.level),
+      threadId: "scout.agent-signal",
+      collapseId: `scout-question-${input.itemId}`.slice(0, 64),
+      payload: {
+        destination: "inbox",
+        itemId: input.itemId,
+        kind: "native_question",
+        requesterId: input.agentId,
+        requesterNodeId: input.requesterNodeId,
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      },
+      notification,
+    });
     this.warnForBroadcastResult(result);
   }
 

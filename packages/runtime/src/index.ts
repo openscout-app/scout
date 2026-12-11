@@ -138,6 +138,7 @@ export * from "./t3/adapter.js";
 export * from "./t3/broker-service.js";
 export { runtimeSessionHandleForEndpoint } from "./runtime-session-handle.js";
 export type { NativePermissionDisplay, NativePermissionQuestion } from "./native-permission.js";
+export { isOperatorPromptTool, isOperatorQuestionTool } from "./permission-supervisor.js";
 export { conversationIdForSession, conversationIdForAgent } from "./session-conversation.js";
 export {
   describeAntigravityToolCall,

@@ -4098,6 +4098,17 @@ const nativePermissions = new NativePermissionRequests({
       projectRoot: prompt.projectRoot, sessionId: prompt.sessionId, createdAt: Date.now(),
     });
   },
+  notifyQuestion: ({ itemId, ask, actorId, view }) => {
+    operatorAttentionService.queueNativeQuestion({
+      itemId,
+      view,
+      agentId: actorId,
+      requesterNodeId: nodeId,
+      projectRoot: ask.cwd,
+      sessionId: ask.sessionId,
+      createdAt: Date.now(),
+    });
+  },
 });
 configureNativePermissionWaitChecker((sessionId) => nativePermissions.hasPendingForSession(sessionId));
 

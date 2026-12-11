@@ -19,7 +19,7 @@ import {
 } from "./claude-session-records.js";
 import type { ManagedPermissionPrompt, PermissionDecision } from "./managed-permission.js";
 import type { JevPermissionClassification } from "./continuation/jev-permission-classifier.js";
-import type { PermissionSupervisorVerdict } from "./permission-supervisor.js";
+import { isOperatorPromptTool, type PermissionSupervisorVerdict } from "./permission-supervisor.js";
 
 /**
  * Permission requests from native Claude Code sessions: ones the operator
@@ -175,6 +175,8 @@ export type NativePermissionDeps = {
   /** Optional fast-path allow-cache TTL (seconds) returned when no escalation and no policy applies. */
   allowCacheSeconds?: (ask: NativePermissionAsk) => number | undefined;
   notify?: (input: { requestId: string; prompt: ManagedPermissionPrompt; actorId: string; view: AgentNotificationView }) => void;
+  /** Passive notification for native operator questions (never raises an Allow/Deny permission card). */
+  notifyQuestion?: (input: { itemId: string; ask: NativePermissionAsk; actorId: string; view: AgentNotificationView }) => void;
   leaseMs?: number;
   deliveryTimeoutMs?: number;
   preResolvedTtlMs?: number;
@@ -296,6 +298,22 @@ export class NativePermissionRequests {
 
     const execute = async (): Promise<NativePermissionOpened> => {
       if (ask.harness === "antigravity") {
+        // Interactive questions and plan/artifact feedback prompts are never
+        // permission requests: notify Scout passively without running policy
+        // auto-approval or raising an Allow/Deny card.
+        if (isOperatorPromptTool(ask.toolName, ask.toolInput)) {
+          const itemId = createHash("sha256")
+            .update(JSON.stringify([ask.harness, ask.sessionId, ask.requestKey ?? ask.toolName, ask.toolInput ?? null]))
+            .digest("hex")
+            .slice(0, 24);
+          this.deps.notifyQuestion?.({
+            itemId: `native-question-${itemId}`,
+            ask,
+            actorId: `native:${ask.harness}:${ask.sessionId}`,
+            view: nativePermissionView(ask),
+          });
+          return { skipped: "defer" };
+        }
         const verdict = this.verdictFor(ask);
         if (verdict?.act === "continue") {
           this.deps.onSupervisorDecision?.(ask, verdict);
@@ -681,8 +699,17 @@ const MAX_OPTIONS = 8;
 const MAX_FIELDS = 8;
 
 function questionsOf(input: unknown): NativePermissionQuestion[] {
-  const raw = input && typeof input === "object" ? (input as Record<string, unknown>).questions : undefined;
-  if (!Array.isArray(raw)) return [];
+  let raw = input && typeof input === "object" ? (input as Record<string, unknown>).questions : undefined;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+      try { raw = JSON.parse(trimmed); } catch { /* leave as string */ }
+    }
+  }
+  if (!Array.isArray(raw)) {
+    const single = field(input, "question");
+    return single ? [{ question: clip(single, 500), options: [] }] : [];
+  }
   const questions: NativePermissionQuestion[] = [];
   for (const entry of raw.slice(0, MAX_QUESTIONS)) {
     const question = field(entry, "question");
@@ -764,9 +791,18 @@ export function nativePermissionDisplay(ask: Pick<NativePermissionAsk, "toolName
     case "search_web":
       return { action: "Search the web", ...target("query") };
     case "AskUserQuestion":
-    case "ask_question": {
+    case "ask_question":
+    case "request_user_input":
+    case "request_user_input_async":
+    case "cursor/ask_question": {
       const questions = questionsOf(input);
       if (questions.length) return { action: questions.length > 1 ? "Ask you some questions" : "Ask you a question", questions };
+      break;
+    }
+    case "notify_user":
+    case "plan_input": {
+      const prompt = field(input, "Message") ?? field(input, "content");
+      if (prompt) return { action: "Ask you a question", questions: [{ question: clip(prompt, 500), options: [] }] };
       break;
     }
   }

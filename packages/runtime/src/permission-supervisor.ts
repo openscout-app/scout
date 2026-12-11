@@ -71,8 +71,64 @@ const CALL_SIGNALS: ReadonlySet<PermissionSignalName> = new Set(["download-execu
  */
 const TURBO_PASSED_SIGNALS: ReadonlySet<PermissionSignalName> = new Set(["download-execute", "push-scope"]);
 
-/** Native tools that put a question or a plan to the operator; Turbo never answers them. */
-const OPERATOR_TOOLS = new Set(["askuserquestion", "exitplanmode"]);
+/**
+ * Native tools that put an interactive question directly to the operator.
+ * Never auto-approved by Turbo/continuation policy, and never gated behind an
+ * Allow/Deny permission prompt in harnesses where Scout observes them.
+ */
+const OPERATOR_QUESTION_TOOLS = new Set([
+  "askuserquestion",
+  "ask_question",
+  "request_user_input",
+  "request_user_input_async",
+  "cursor/ask_question",
+]);
+
+/** Native tools that put a plan review or confirmation to the operator; Turbo never answers them. */
+const OPERATOR_PLAN_TOOLS = new Set([
+  "exitplanmode",
+  "notify_user",
+  "plan_input",
+  "cursor/create_plan",
+]);
+
+const ARTIFACT_FEEDBACK_FILE_TOOLS = new Set(["write_file", "edit_file", "read_file", "view_file"]);
+
+function isArtifactFeedbackInput(toolName: string, toolInput: unknown): boolean {
+  if (!ARTIFACT_FEEDBACK_FILE_TOOLS.has(toolName.trim().toLowerCase())) return false;
+  if (!toolInput || typeof toolInput !== "object" || Array.isArray(toolInput)) return false;
+  let metadata = (toolInput as Record<string, unknown>).ArtifactMetadata;
+  if (typeof metadata === "string") {
+    const trimmed = metadata.trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        metadata = JSON.parse(trimmed);
+      } catch {
+        return false;
+      }
+    }
+  }
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return false;
+  const flag = (metadata as Record<string, unknown>).RequestFeedback;
+  return flag === true || flag === "true";
+}
+
+/** True when `toolName` is a harness-native interactive user-question tool. */
+export function isOperatorQuestionTool(toolName: string): boolean {
+  return OPERATOR_QUESTION_TOOLS.has(toolName.trim().toLowerCase());
+}
+
+/**
+ * True when a tool call asks the operator a question or requests plan/artifact
+ * feedback rather than routine tool permission. Auto-continue and Turbo mode
+ * must never answer these on the operator's behalf.
+ */
+export function isOperatorPromptTool(toolName: string, toolInput?: unknown): boolean {
+  const normalized = toolName.trim().toLowerCase();
+  return OPERATOR_QUESTION_TOOLS.has(normalized)
+    || OPERATOR_PLAN_TOOLS.has(normalized)
+    || isArtifactFeedbackInput(normalized, toolInput);
+}
 
 type Grant = ReturnType<typeof resolveContinuationGrant>;
 
@@ -437,6 +493,12 @@ export function decideNativeToolSupervisor(
     }
     if (grant.level === "ask") return notify("no project continuation grant");
 
+    // Questions and plan/artifact feedback gates belong to the operator; neither
+    // workspace continuation nor Turbo may answer them automatically.
+    if (isOperatorPromptTool(input.toolName, input.toolInput)) {
+      return notify(`${input.toolName} requires operator approval`);
+    }
+
     if (ruleTool === "Bash") {
       const command = call.command;
       if (!command) return notify("command is missing");
@@ -467,8 +529,8 @@ export function decideNativeToolSupervisor(
       return { act: "continue", level: grant.level, reason: `${grant.level} continues workspace`, risk: "workspace", grant: grant.source };
     }
 
-    // Turbo passes any other tool, but never answers a question or a plan meant for the operator.
-    if (turbo && !OPERATOR_TOOLS.has(tool)) return passes("unknown");
+    // Turbo passes any other tool; operator questions and plan gates returned above.
+    if (turbo) return passes("unknown");
     return notify(`${input.toolName} requires operator approval`);
   }, context, ruleProjectRoot);
 }

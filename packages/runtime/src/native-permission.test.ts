@@ -31,6 +31,7 @@ function harness(options: {
     ? never
     : ConstructorParameters<typeof NativePermissionRequests>[0]["supervisor"];
   reviewAutoContinue?: ConstructorParameters<typeof NativePermissionRequests>[0]["reviewAutoContinue"];
+  notifyQuestion?: ConstructorParameters<typeof NativePermissionRequests>[0]["notifyQuestion"];
 } = {}) {
   const records = new Map<string, QuestionRecord>();
   let ids = 0;
@@ -53,6 +54,7 @@ function harness(options: {
     launchedByScout: async () => options.launchedByScout ?? false,
     ...(options.supervisor ? { supervisor: options.supervisor } : {}),
     ...(options.reviewAutoContinue ? { reviewAutoContinue: options.reviewAutoContinue } : {}),
+    ...(options.notifyQuestion ? { notifyQuestion: options.notifyQuestion } : {}),
     notify: ({ requestId }) => { notified.push(requestId); },
     leaseMs: options.leaseMs ?? 60_000, deliveryTimeoutMs: options.deliveryTimeoutMs ?? 1_000,
   });
@@ -622,6 +624,42 @@ describe("native permission reattach & pre-resolved replay buffer", () => {
       expect(req.autoApplyAt).toBeUndefined();
       expect(req.classifier).toEqual(classifier);
       expect(h.records.get(result.requestId)?.state).toBe("open");
+    } finally {
+      await h.native.close();
+    }
+  });
+
+  test("Antigravity operator questions notify Scout passively without calling supervisor auto-allow or raising a permission card", async () => {
+    let supervisorCalls = 0;
+    const questionNotices: Array<{ itemId: string; actorId: string; view: unknown }> = [];
+    const h = harness({
+      supervisor: () => {
+        supervisorCalls += 1;
+        return { act: "continue", reason: "turbo continues unknown", risk: "unknown", grant: "mode:auto", rule: "mode:auto", list: "mode" };
+      },
+      notifyQuestion: (notice) => {
+        questionNotices.push({ itemId: notice.itemId, actorId: notice.actorId, view: notice.view });
+      },
+    });
+    try {
+      const result = await h.native.open({
+        harness: "antigravity",
+        sessionId: "3a102f26-6237-46c4-ae20-6152148eecaa",
+        cwd: "/tmp/project",
+        toolName: "ask_question",
+        requestKey: "call-q-1",
+        toolInput: {
+          questions: [{ question: "Deploy now?", options: ["Yes", "Not yet"] }],
+        },
+      });
+      expect(result).toEqual({ skipped: "defer" });
+      expect(supervisorCalls).toBe(0);
+      expect(h.records.size).toBe(0);
+      expect(questionNotices).toHaveLength(1);
+      expect(questionNotices[0]).toMatchObject({
+        actorId: "native:antigravity:3a102f26-6237-46c4-ae20-6152148eecaa",
+        view: { view: "turn.question.choice", question: "Deploy now?", options: ["Yes", "Not yet"] },
+      });
     } finally {
       await h.native.close();
     }

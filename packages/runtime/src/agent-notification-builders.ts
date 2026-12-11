@@ -403,6 +403,40 @@ export function agentNotificationForPermissionRequest(input: {
 }
 
 /**
+ * A native harness session paused on an interactive operator question (for
+ * example Antigravity `ask_question`). Not a permission request: there is no
+ * Allow/Deny card to answer remotely; the alert tells the operator the session
+ * is waiting on their answer.
+ */
+export function agentNotificationForNativeQuestion(input: {
+  itemId: string;
+  view: AgentNotificationView;
+  agentName: string;
+  agentId?: string | null;
+  agentCode?: string | null;
+  agentHarness?: string | null;
+  project?: string | null;
+  host?: string;
+  createdAt: number;
+  sessionId?: string | null;
+}): AgentNotification {
+  return {
+    ...input.view,
+    v: AGENT_NOTIFICATION_VERSION,
+    itemId: input.itemId,
+    sender: notificationSender(input),
+    ...(input.project ? { project: input.project } : {}),
+    host: input.host ?? notificationHostName(),
+    level: "active",
+    createdAt: input.createdAt,
+    route: {
+      open: "inbox",
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+    },
+  };
+}
+
+/**
  * An operator signal an agent sent on its own, outside any turn. `need` and
  * `consult` are asks. Only a need is time-sensitive: the agent addressed the
  * operator and waits on the answer. `notify` goes out as passive text. A tap
