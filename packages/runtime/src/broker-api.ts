@@ -434,7 +434,10 @@ function senderClaimField(path: string, body: Record<string, unknown>): string |
     case "/v1/work/claim":
     case "/v1/work/update":
     case "/v1/work/move":
-    case "/v1/work/review": return "actorId";
+    case "/v1/work/review":
+    case "/v1/rooms/messages": return "actorId";
+    case "/v1/rooms/convene": return "createdByActorId";
+    case "/v1/work/start": return "requesterId";
     case "/v1/roles/assignments": return "assignedById";
     case "/v1/collaboration/records": return "createdById";
     case "/v1/manual-review/dispatches":
@@ -480,7 +483,7 @@ function withOperatorClaimFor(path: string, body: unknown, policy: UnsignedOpera
     const value = record[field];
     if (typeof value === "string" && policy.isOperatorClaim(value.trim()) && value !== named()) (next ??= { ...record })[field] = named();
   }
-  const caller = (path === "/v1/deliver" || path === "/v1/skills/run") && record.caller;
+  const caller = (path === "/v1/deliver" || path === "/v1/skills/run" || path === "/v1/shows" || path === "/v1/posts") && record.caller;
   if (caller && typeof caller === "object" && !Array.isArray(caller)) {
     const actorId = (caller as Record<string, unknown>).actorId;
     if (typeof actorId === "string" && policy.isOperatorClaim(actorId.trim()) && actorId !== named()) {

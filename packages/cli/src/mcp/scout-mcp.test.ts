@@ -3521,6 +3521,31 @@ test("show MCP is discoverable and sends local path, caption and resolved caller
   } finally { globalThis.fetch = originalFetch; }
 });
 
+test("room writes over MCP send this session's agent id and never the operator", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ path: string; body: any }> = [];
+  try {
+    globalThis.fetch = (async (input, init) => {
+      requests.push({ path: new URL(String(input)).pathname, body: JSON.parse(String(init?.body)) });
+      return Response.json({ channelId: "chn-1", messageId: "msg-1", actorId: "agent-test", createdAt: 1 });
+    }) as typeof fetch;
+    // The real resolver turns an operator claim into the session's agent id.
+    const { client } = await connectTestServer({ resolveSenderId: async (senderId) => senderId && senderId !== "operator" ? senderId : "agent-test" });
+    const say = (await client.listTools()).tools.find(t => t.name === "rooms_say");
+    expect(JSON.stringify(say?.inputSchema)).not.toContain("defaults to operator");
+    await client.callTool({ name: "rooms_say", arguments: { room: "release-sync", body: "green" } });
+    await client.callTool({ name: "rooms_say", arguments: { room: "release-sync", body: "green", actorId: "operator" } });
+    await client.callTool({ name: "rooms_say", arguments: { room: "release-sync", body: "green", actorId: "reviewer" } });
+    await client.callTool({ name: "rooms_convene", arguments: { title: "sync", participants: ["operator"] } });
+    expect(requests.map(request => [request.path, request.body.actorId ?? request.body.createdByActorId])).toEqual([
+      ["/v1/rooms/messages", "agent-test"],
+      ["/v1/rooms/messages", "agent-test"],
+      ["/v1/rooms/messages", "reviewer"],
+      ["/v1/rooms/convene", "agent-test"],
+    ]);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test("post MCP carries its posting guidance and sends text, file, links and caller", async () => {
   const originalFetch = globalThis.fetch;
   const requests: Array<{ path: string; body: any }> = [];

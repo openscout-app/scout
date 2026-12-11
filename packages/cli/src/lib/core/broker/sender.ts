@@ -184,6 +184,25 @@ export async function resolveScoutSenderId(
 }
 
 /**
+ * The sender a CLI write claims when the route requires one. An explicit name
+ * wins. An agent context (coding-agent host, OPENSCOUT_AGENT, Herdr agent)
+ * claims its own agent id. Otherwise a person runs the command, so it claims
+ * the operator: the operator's terminal signs that claim, and an unsigned
+ * request rewrites it to the directory's named sender. The broker never sees
+ * a missing sender, so nobody has to pass one by hand.
+ */
+export async function resolveCommandSenderId(
+  explicit: unknown,
+  currentDirectory: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string> {
+  const named = typeof explicit === "string" ? explicit.trim() : "";
+  if (named) return named;
+  const agentContext = isCodingAgentHost(env) || Boolean(env.OPENSCOUT_AGENT?.trim()) || Boolean(resolveHerdrAgentName(env));
+  return agentContext ? resolveScoutSenderId(undefined, currentDirectory, env) : "operator";
+}
+
+/**
  * Rendezvous participants represent the current live harness session when the
  * host exposes one. Ordinary Scout sender resolution intentionally remains
  * project-agent based; Match needs the narrower identity so two concurrent

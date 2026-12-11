@@ -209,14 +209,16 @@ describe("the terminal route fence", () => {
     // broker-http-entity-write-routes and broker-attachments-http. Mesh bundles
     // carry forwarded claims; actor registration names a subject, not a sender.
     const fields: Record<string, string[]> = {
-      requesterId: ["deliver", "skills/run", "flights", "invocations", "collaboration/records/r/invoke"],
+      requesterId: ["deliver", "skills/run", "flights", "invocations", "collaboration/records/r/invoke", "work/start"],
       senderId: ["messages/reply"],
       actorId: ["messages", "messages/reply", "messages/with-attachments", "operator/notify-with-attachment",
         "attachments/read", "message-reactions", "message-reactions/remove", "tasks/notify", "collaboration/events",
         "work/claim", "work/update", "work/move", "work/review", "roles/slots/r", "missions/m/log",
-        "conversations/c/questions/q/respond", "conversations/c/corrections", "conversations/c/pins", "conversations/c/read-cursors"],
+        "conversations/c/questions/q/respond", "conversations/c/corrections", "conversations/c/pins", "conversations/c/read-cursors",
+        "rooms/messages"],
       assignedById: ["roles/assignments"], revokedById: ["roles/assignments/r/revoke"],
       createdById: ["collaboration/records"], requestedById: ["manual-review/dispatches", "manual-review/occurrences"],
+      createdByActorId: ["rooms/convene"],
     };
     const { seen, baseUrl } = setup();
     installUnsignedOperatorClaimPolicy({}, () => "/tmp/acme-app");
@@ -225,6 +227,13 @@ describe("the terminal route fence", () => {
         ...(field === "senderId" ? { ref: "f" } : {}), ...(path.endsWith("/read-cursors") ? { operation: "preferences" } : {}) });
       const body = seen.at(-1)!.body!;
       expect(body[field], path).toContain("acme-app");
+      expect(body.targetAgentId).toBe("operator");
+    }
+    // Shows and posts carry the sender as caller.actorId.
+    for (const path of ["shows", "posts"]) {
+      await send(baseUrl, `POST /v1/${path}`, { caller: { actorId: "operator", currentDirectory: "/tmp/acme-app" }, targetAgentId: "operator" });
+      const body = seen.at(-1)!.body!;
+      expect((body.caller as { actorId: string }).actorId, path).toContain("acme-app");
       expect(body.targetAgentId).toBe("operator");
     }
   });

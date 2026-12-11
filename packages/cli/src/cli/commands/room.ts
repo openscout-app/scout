@@ -22,6 +22,7 @@ import {
   renderOperationHelp,
 } from "../operation-cli.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/service.ts";
+import { resolveCommandSenderId } from "../../lib/core/broker/sender.ts";
 
 export const ROOM_HELP = [
   "Scout Room — create or attach to a room, summon tracked participants, read, and reply.",
@@ -119,7 +120,7 @@ export async function runRoomCommand(context: ScoutCommandContext, args: string[
     }
     const result = await invokeOperationViaBroker<RoomsConveneOutput>(
       ROOMS_CONVENE_OPERATION,
-      parsed.input,
+      { ...parsed.input, createdByActorId: await resolveCommandSenderId(parsed.input.createdByActorId, context.cwd, context.env) },
       brokerOperationRequest,
     );
     context.output.writeValue(result, (value) => formatConveneRecord(value.convene, value.joinUrl));
@@ -182,7 +183,7 @@ export async function runRoomCommand(context: ScoutCommandContext, args: string[
     }
     const result = await invokeOperationViaBroker<RoomsSayOutput>(
       ROOMS_SAY_OPERATION,
-      parsed.input,
+      { ...parsed.input, actorId: await resolveCommandSenderId(parsed.input.actorId, context.cwd, context.env) },
       brokerOperationRequest,
     );
     context.output.writeValue(
