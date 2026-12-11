@@ -94,7 +94,7 @@ import { configureManagedPermissionHandler, configureNativePermissionWaitChecker
 import { requireProtectedAccessState, protectAccessDirectories, removeLocalAdminEnvironment } from "./mesh-access-startup.js";
 import { inspectMeshAccessIngressPosture } from "./mesh-access-ingress-posture.js";
 import { BrokerMcpEvents } from "./broker-mcp-events.js";
-import { readLocalAdminKey, preserveProtectedIngress, resolveOperatorAttributionKeyFile } from "./mesh-access-local-auth.js";
+import { ensureOperatorAttributionKey, readLocalAdminKey, preserveProtectedIngress, resolveOperatorAttributionKeyFile } from "./mesh-access-local-auth.js";
 import { MeshAccessStore } from "./mesh-access-store.js";
 import { IntegrationSlackEvents } from "./integration-slack-events.js";
 import { IntegrationSlackDeliveryService } from "./integration-slack-delivery.js";
@@ -691,6 +691,17 @@ const localAdminKey = readLocalAdminKey(process.env.OPENSCOUT_LOCAL_ADMIN_KEY_FI
 let operatorAttributionKeyFile: string | undefined;
 let attributionKey = localAdminKey;
 if (!localAdminKey) {
+  // Create the operator attribution key on first start so the operator's own
+  // surfaces sign without a manual step. Only this key: the local admin key
+  // (protected ingress) is never created here, and an explicit key file wins.
+  if (!process.env.OPENSCOUT_ATTRIBUTION_KEY_FILE?.trim()) {
+    try {
+      const ensured = ensureOperatorAttributionKey(supportDirectory);
+      if (ensured.created) console.log("[openscout-runtime] operator attribution key created");
+    } catch (error) {
+      console.warn(`[openscout-runtime] operator attribution key not created: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   const resolved = resolveOperatorAttributionKeyFile(process.env, supportDirectory);
   if (resolved) {
     try {

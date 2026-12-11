@@ -244,7 +244,9 @@ test("HTTP ask and typed reply traverse real acceptance, atomic admission and co
     writeHead(status: number) { this.status = status; } write(value: string) { this.body += value; } end(value = "") { this.body += value; this.writableEnded = true; }
   }
   async function post(path: string, body: unknown) {
-    const request = Object.assign(new PassThrough(), { method: "POST", url: path, headers: { host: "localhost" } });
+    // Ingress derives this context from a signed loopback request from the operator's terminal.
+    const request = Object.assign(new PassThrough(), { method: "POST", url: path, headers: { host: "localhost" },
+      transportContext: { transport: "loopback", operator: true } });
     const response = new Response(); const pending = router(request as any, response as any); request.end(JSON.stringify(body)); await pending;
     return { status: response.status, body: JSON.parse(response.body) };
   }

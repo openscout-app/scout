@@ -257,9 +257,7 @@ function fingerprintSpec(
     runId: spec.runId?.trim() || null,
     workers: spec.workers ?? null,
     synthesize: spec.synthesize ?? null,
-    items: spec.items ?? null,
     concurrency: spec.concurrency ?? null,
-    worktrees: spec.worktrees ?? null,
     lifecycle: spec.lifecycle?.trim() || null,
     representativePage: spec.representativePage?.trim() || null,
     pages: spec.pages ?? null,
@@ -944,6 +942,7 @@ export class BrokerWorkOrchestrator {
     if (!this.deps.upsertWorkItem) return;
     const existing = this.deps.getWorkItem?.(input.workId);
     const baseMeta = existing?.metadata ?? {};
+    const createdAt = existing?.createdAt ?? input.createdAt;
     const record: WorkItemRecord = {
       id: input.workId,
       kind: "work_item",
@@ -951,12 +950,14 @@ export class BrokerWorkOrchestrator {
       summary: input.summary ?? input.brief,
       createdById: existing?.createdById ?? input.requesterId,
       ownerId: existing?.ownerId ?? input.requesterId,
+      nextMoveOwnerId: existing?.nextMoveOwnerId ?? input.requesterId,
       state: input.state,
       acceptanceState: "none",
       priority: existing?.priority ?? "normal",
       labels: Array.from(new Set([...(existing?.labels ?? []), "swarm", input.mode])),
-      createdAt: existing?.createdAt ?? input.createdAt,
-      updatedAt: input.updatedAt,
+      createdAt,
+      // A flight can report a finish time older than the record it settles.
+      updatedAt: Math.max(input.updatedAt, createdAt),
       metadata: {
         ...baseMeta,
         workPlanRunId: input.runId,
@@ -973,6 +974,7 @@ export class BrokerWorkOrchestrator {
     requesterId: string,
     worker: WorkPlanResolvedWorker,
     body: string,
+    title: string,
   ): Promise<WorkPlanResolvedWorker> {
     const { target, execution } = buildDeliveryTargetAndExecution(worker);
     const reqId = `workplan-${runId}-${worker.stageRole}-${worker.index}`;
@@ -1006,6 +1008,8 @@ export class BrokerWorkOrchestrator {
           workPlanStageRole: worker.stageRole,
           workPlanWorkerIndex: worker.index,
           workPlanStageIndex: worker.stageIndex,
+          // Clients name the swarm from this, not from a stage's prompt.
+          ...(title.trim() ? { workPlanTitle: title.trim() } : {}),
         },
       });
 
@@ -1127,6 +1131,7 @@ export class BrokerWorkOrchestrator {
               requesterId,
               worker,
               buildPanelWorkerPrompt(brief, worker, currentWorkers.length),
+              title,
             );
           }),
         );
@@ -1149,6 +1154,7 @@ export class BrokerWorkOrchestrator {
             requesterId,
             first,
             buildRelayStagePrompt(brief, first, [], currentWorkers.length),
+            title,
           );
         }
       }
@@ -1267,14 +1273,6 @@ export class BrokerWorkOrchestrator {
     const requesterId = spec.requesterId?.trim() || this.deps.operatorActorId;
     const requestId = spec.requestId?.trim() || null;
     const fingerprint = fingerprintSpec(spec, mode, projectPath, requesterId);
-
-    if (mode === "bakeoff" || mode === "pool") {
-      throw makeHttpError(
-        400,
-        `Work mode "${mode}" is not enabled yet (PR 2). Use --mode panel, relay, or sweep.`,
-        "unsupported_work_mode",
-      );
-    }
 
     if (requestId && !spec.dryRun) {
       const active = this.inFlightRequests.get(requestId);
@@ -2047,6 +2045,7 @@ export class BrokerWorkOrchestrator {
       params.requesterId,
       nextStage,
       buildRelayStagePrompt(params.brief, nextStage, nextWorkers.slice(0, nextIdx), nextWorkers.length),
+      params.title,
     );
     nextWorkers[nextIdx] = dispatchedNext;
 
@@ -2129,6 +2128,7 @@ export class BrokerWorkOrchestrator {
         params.requesterId,
         plannedSynth,
         buildSynthesisPrompt(params.brief, nextWorkers),
+        params.title,
       );
 
       const postDispatch = this.deps.runs.getRun(runId);

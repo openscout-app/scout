@@ -181,7 +181,11 @@ export function selectWorkStatuses(rows: WorkStatus[], options: StatusOptions): 
       const current = ran.find(row => !["completed", "failed", "cancelled"].includes(row.state)) ?? ran[0];
       selected = current ? [current] : [];
     }
-    if (!selected.length) throw new ScoutCliError(`no work found for ${options.ref} in this broker snapshot`);
+    if (!selected.length) {
+      throw new ScoutCliError(
+        `no work found for ${options.ref} in this broker snapshot. Use a handle from the ask receipt, or list what this broker knows with scout status --all. Work held by another machine's broker is not in this snapshot.`,
+      );
+    }
     if (selected.length > 1) throw new ScoutCliError(`ambiguous status handle ${options.ref}: ${selected.map(row => row.id).join(", ")}`);
   }
   return selected.filter(row => (!options.state || (options.state === "blocked" ? row.blocked : row.state === "failed"))

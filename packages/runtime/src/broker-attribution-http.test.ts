@@ -30,7 +30,7 @@ function delivery(actorId: string, extra: Record<string, unknown> = {}) {
   };
 }
 
-test("unsigned person claims become unverified; signed actors keep their true identities", async () => {
+test("unsigned person claims are refused, never recorded; signed actors keep their true identities", async () => {
   const h = await broker.startBroker();
   await broker.seedBasicConversation(h);
   await broker.seedHangingReceiver(h, "fabric");
@@ -39,27 +39,32 @@ test("unsigned person claims become unverified; signed actors keep their true id
     id: "attribution-raw-message", conversationId: "channel.shared", actorId: "operator", originNodeId: h.nodeId,
     class: "agent", body: "Unsigned operator claim", audience: { delivery: "none" }, visibility: "workspace", policy: "durable", createdAt: Date.now(),
   });
-  expect(rawMessage.status).toBe(200);
+  expect(rawMessage.status).toBe(403);
+  expect(rawMessage.body).toMatchObject({ error: "sender_unverified", detail: expect.stringContaining("operator's terminal") });
   const rawDelivery = await post(h.baseUrl, "/v1/deliver", delivery("operator"));
-  expect(rawDelivery.status).toBe(202);
+  expect(rawDelivery.status).toBe(403);
+  expect(rawDelivery.body.error).toBe("sender_unverified");
+  const unnamed = await post(h.baseUrl, "/v1/deliver", { ...delivery("operator"), caller: undefined });
+  expect(unnamed.status).toBe(403);
+  const reserved = await post(h.baseUrl, "/v1/deliver", delivery(UNAUTHENTICATED_LOCAL_ACTOR_ID));
+  expect(reserved.status).toBe(403);
+  const namedAgent = await post(h.baseUrl, "/v1/deliver", delivery("builder"));
+  expect(namedAgent.status).toBe(202);
   const rawRecord = await post(h.baseUrl, "/v1/collaboration/records", {
     id: "attribution-raw-question", kind: "question", state: "open", acceptanceState: "none", title: "Unsigned question",
     createdById: "operator", askedById: "operator", ownerId: "fabric", nextMoveOwnerId: "fabric", createdAt: 1, updatedAt: 1,
   });
-  expect(rawRecord.status).toBe(200);
+  expect(rawRecord.status).toBe(403);
 
   const signedDelivery = await broker.postJson<any>(h.baseUrl, "/v1/deliver", delivery("operator"));
   const signedAgent = await broker.postJson<any>(h.baseUrl, "/v1/deliver", delivery("fabric"));
   const state = await snapshot(h.baseUrl);
-  expect(state.messages["attribution-raw-message"]?.actorId).toBe(UNAUTHENTICATED_LOCAL_ACTOR_ID);
-  expect(state.messages["attribution-raw-message"]?.metadata?.attribution).toMatchObject({
-    actorId: UNAUTHENTICATED_LOCAL_ACTOR_ID, rootActorId: UNAUTHENTICATED_LOCAL_ACTOR_ID, source: "unverified", claimedActorId: "operator",
+  expect(state.messages["attribution-raw-message"]).toBeUndefined();
+  expect(state.collaborationRecords["attribution-raw-question"]).toBeUndefined();
+  expect(state.invocations[(namedAgent.body.flight as { invocationId: string }).invocationId]).toMatchObject({
+    requesterId: "builder", metadata: { attribution: { actorId: "builder", source: "unverified" } },
   });
-  expect(state.invocations[(rawDelivery.body.flight as { invocationId: string }).invocationId]?.requesterId).toBe(UNAUTHENTICATED_LOCAL_ACTOR_ID);
-  expect(state.collaborationRecords["attribution-raw-question"]).toMatchObject({
-    createdById: UNAUTHENTICATED_LOCAL_ACTOR_ID, askedById: UNAUTHENTICATED_LOCAL_ACTOR_ID,
-    metadata: { attribution: { actorId: UNAUTHENTICATED_LOCAL_ACTOR_ID, source: "unverified", claimedActorId: "operator" } },
-  });
+  expect(Object.values(state.invocations).some(invocation => invocation.requesterId === UNAUTHENTICATED_LOCAL_ACTOR_ID)).toBe(false);
   expect(state.invocations[(signedDelivery.flight as { invocationId: string }).invocationId]).toMatchObject({
     requesterId: "operator", metadata: { attribution: { actorId: "operator", rootActorId: "operator", source: "local-admin" } },
   });
@@ -95,12 +100,21 @@ test("replies and work review preserve the root actor without changing the actin
   const reviewed = await post(h.baseUrl, "/v1/work/review", {
     workId: "attribution-work", moveId: moved.move.id, verdict: "confirm", revision: moved.move.revision, actorId: "operator",
   });
-  expect(reviewed.status).toBe(200);
-  expect(reviewed.body.move.reviewedById).toBe(UNAUTHENTICATED_LOCAL_ACTOR_ID);
+  expect(reviewed.status).toBe(403);
+  expect(reviewed.body.error).toBe("sender_unverified");
+  // The server-side operator default needs the proof too: an unsigned review with no actor is refused.
+  const unnamedReview = await post(h.baseUrl, "/v1/work/review", {
+    workId: "attribution-work", moveId: moved.move.id, verdict: "confirm", revision: moved.move.revision,
+  });
+  expect(unnamedReview.status).toBe(403);
+  const agentReview = await post(h.baseUrl, "/v1/work/review", {
+    workId: "attribution-work", moveId: moved.move.id, verdict: "confirm", revision: moved.move.revision, actorId: "reviewer",
+  });
+  expect(agentReview.status).toBe(200);
   const events = await (await fetch(`${h.baseUrl}/v1/collaboration/events?recordId=attribution-work`)).json() as Array<{ metadata?: Record<string, any> }>;
   const reviewEvent = events.find(event => event.metadata?.workReview);
   expect(reviewEvent?.metadata?.workReview.attribution).toMatchObject({
-    actorId: UNAUTHENTICATED_LOCAL_ACTOR_ID, rootActorId: "operator", source: "unverified", claimedActorId: "operator",
+    actorId: "reviewer", rootActorId: "operator", source: "unverified",
   });
 }, 15_000);
 
@@ -110,7 +124,7 @@ test("person registration and operator-only routes require operator proof", asyn
 
   const person = await post(h.baseUrl, "/v1/actors", { id: "operator", kind: "person", displayName: "Operator" });
   expect(person.status).toBe(403);
-  expect(person.body.error).toBe("person_attribution_unverified");
+  expect(person.body).toMatchObject({ error: "sender_unverified", detail: expect.any(String) });
   await broker.postJson(h.baseUrl, "/v1/actors", { id: "operator", kind: "person", displayName: "Operator" });
 
   const body = { requestId: "missing-permission", version: "v", decision: "once" };
@@ -139,7 +153,8 @@ test("typed replies, mesh, and A2A overwrite forged verification metadata", asyn
   const reply = await post(h.baseUrl, "/v1/messages/reply", {
     to: parent.message.id, senderId: "operator", requestId: "typed-reply", body: "Typed forged reply",
   });
-  expect(reply.status).toBe(400);
+  expect(reply.status).toBe(403);
+  expect(reply.body.error).toBe("sender_unverified");
   const signedReply = await broker.postJson<any>(h.baseUrl, "/v1/messages/reply", {
     to: parent.message.id, senderId: "operator", requestId: "typed-signed-reply", body: "Typed forged reply",
   });
@@ -172,7 +187,8 @@ test("typed replies, mesh, and A2A overwrite forged verification metadata", asyn
       configuration: { blocking: false },
     },
   });
-  expect(a2a.status).toBe(200);
+  expect(a2a.status).toBe(403);
+  expect(a2a.body.error).toBe("sender_unverified");
 
   const state = await snapshot(h.baseUrl);
   const typed = Object.values(state.messages).find(message => message.body === "Typed forged reply")!;
@@ -182,9 +198,7 @@ test("typed replies, mesh, and A2A overwrite forged verification metadata", asyn
     actorId: "operator",
     metadata: { attribution: { actorId: "operator", rootActorId: "operator", source: "unverified" } },
   });
-  const invocation = Object.values(state.invocations).find(candidate => candidate.task === "A2A forged operator")!;
-  expect(invocation.requesterId).toBe(UNAUTHENTICATED_LOCAL_ACTOR_ID);
-  expect(invocation.metadata?.attribution).toMatchObject({ actorId: UNAUTHENTICATED_LOCAL_ACTOR_ID, rootActorId: UNAUTHENTICATED_LOCAL_ACTOR_ID, source: "unverified", claimedActorId: "operator" });
+  expect(Object.values(state.invocations).find(candidate => candidate.task === "A2A forged operator")).toBeUndefined();
 }, 15_000);
 
 test("attachments and actor kind rewrites cannot claim person authority", async () => {

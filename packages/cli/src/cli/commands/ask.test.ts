@@ -304,19 +304,27 @@ describe("ask receipt follow-up clarity", () => {
     expect(text).toContain("harness codex (dispatched)");
   });
 
-  test("missing metadata stays unconfirmed and full handles remain usable fallbacks", () => {
+  test("missing metadata stays pending while in-flight, unconfirmed once terminal, and full handles remain usable fallbacks", () => {
     for (const replyMode of ["notify", "none"] as const) {
       const text = renderScoutAskReceipt({ replyMode, receipt: { ...receipt, ids: { targetAgentId: "codex-named-agent", invocationId: "inv-1", flightId: "flt-1" } } });
-      expect(text).toContain("harness unconfirmed");
+      expect(text).toContain("harness pending");
       expect(text).toContain("scout wait inv-1 --timeout 600");
     }
     expect(renderScoutAskReceipt({ replyMode: "none", receipt: { ...receipt, ids: { flightId: "flt-1" } } })).toContain("scout wait flt-1 --timeout 600");
-    const queued = renderScoutAskReceipt({
+    for (const state of ["queued", "waking", "running", "waiting"] as const) {
+      const inFlight = renderScoutAskReceipt({
+        replyMode: "notify",
+        receipt,
+        flight: { id: "flt-1", invocationId: "inv-1", requesterId: "operator", targetAgentId: "project-hudson-3", state },
+      });
+      expect(inFlight).toContain("harness pending");
+    }
+    const completed = renderScoutAskReceipt({
       replyMode: "notify",
       receipt,
-      flight: { id: "flt-1", invocationId: "inv-1", requesterId: "operator", targetAgentId: "project-hudson-3", state: "queued" },
+      flight: { id: "flt-1", invocationId: "inv-1", requesterId: "operator", targetAgentId: "project-hudson-3", state: "completed" },
     });
-    expect(queued).toContain("harness pending");
+    expect(completed).toContain("harness unconfirmed");
   });
 
   test("already prefixed references are preserved and shell-sensitive references are quoted", () => {

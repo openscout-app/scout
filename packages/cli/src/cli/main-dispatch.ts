@@ -180,6 +180,7 @@ async function main() {
       throw new ScoutCliError(unknownScoutCommandMessage(command, SCOUT_APP_VERSION));
     }
     const options = parseImplicitAskCommandOptions(implicitPromptArgs, defaultScoutContextDirectory(context));
+    await adoptOperatorTerminalKeyFor("ask", commandArgs, context.env);
     await runAskWithOptions(context, options);
     await exitAfterCompletedCommand("ask");
     return;
@@ -195,8 +196,25 @@ async function main() {
     : resolvedCommand === "peek"
       ? (await import("./commands/peek.ts")).runPeekCommand
       : await loadScoutCommandHandler(resolvedCommand as Parameters<typeof loadScoutCommandHandler>[0]);
+  await adoptOperatorTerminalKeyFor(resolvedCommand, commandArgs, context.env);
   await handler(context, commandArgs);
   await exitAfterCompletedCommand(resolvedCommand, commandArgs);
+}
+
+/**
+ * A person's own terminal signs with the instance's setup key, in memory only
+ * (see operator-terminal-attribution.ts for who counts and which commands never do).
+ * Every command claims the operator only on a request that key signs.
+ */
+async function adoptOperatorTerminalKeyFor(command: string, args: string[], env: NodeJS.ProcessEnv): Promise<void> {
+  if (args.includes("--help") || args.includes("-h")) return;
+  const { adoptOperatorTerminalKey, installUnsignedOperatorClaimPolicy } = await import("./operator-terminal-attribution.ts");
+  installUnsignedOperatorClaimPolicy(env);
+  await adoptOperatorTerminalKey(command, {
+    env,
+    stdinIsTty: Boolean(process.stdin.isTTY),
+    stdoutIsTty: Boolean(process.stdout.isTTY),
+  });
 }
 
 /** Cached scout shim path — resolved once per process. */

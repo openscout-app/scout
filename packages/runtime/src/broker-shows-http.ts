@@ -200,7 +200,8 @@ export async function handleShowRoute(request: RuntimeHttpRequestLike, response:
     }
   } catch (error) {
     if (response.getHeader?.("content-type")) { response.destroy?.(); return true; }
-    json(response, error instanceof ShowError ? error.status : 400, { error: error instanceof ShowError ? error.message : "show_failed_check_path_and_permissions" });
+    if (error instanceof ShowError) json(response, error.status, { error: error.message, ...(error.detail ? { detail: error.detail } : {}) });
+    else json(response, 400, { error: "show_failed_check_path_and_permissions" });
   }
   return true;
 }

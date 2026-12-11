@@ -12,6 +12,7 @@ import type {
   WorkRunSummary,
   WorkStartResponse,
 } from "@openscout/protocol";
+import { validateCollaborationRecord } from "@openscout/protocol";
 
 import { createBrokerHttpRouter } from "./broker-http-router.js";
 import { BrokerWorkOrchestrator, createDaemonWorkFlightCanceller } from "./broker-work-orchestrator.js";
@@ -178,7 +179,7 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       runs,
       defaultProjectPath: () => "/tmp/project",
       followUrlBase: () => "http://127.0.0.1:43120",
-      upsertWorkItem: async (record) => { workItems.set(record.id, record); },
+      upsertWorkItem: async (record) => { expect(validateCollaborationRecord(record)).toEqual([]); workItems.set(record.id, record); },
       getWorkItem: (id) => workItems.get(id),
       acceptDelivery: async (req) => {
         seq += 1;
@@ -224,6 +225,9 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
     expect(started.status).toBe(200);
     expect(started.body.workers.length).toBe(2);
     expect(started.body.workers.map((w) => w.flightId)).toEqual(["flt-1", "flt-2"]);
+    // Each stage carries the swarm's title, so clients need not name it from a prompt.
+    expect(started.body.title).toBeTruthy();
+    expect(deliveries.map((d) => d.invocationMetadata?.workPlanTitle)).toEqual([started.body.title, started.body.title]);
     expect(started.body.synthesizer?.state).toBe("planned");
     expect(workItems.get(started.body.workId)?.state).toBe("working");
 
@@ -716,7 +720,7 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       operatorActorId: "operator",
       runs,
       defaultProjectPath: () => "/tmp/project",
-      upsertWorkItem: async (record) => { workItems.set(record.id, record); },
+      upsertWorkItem: async (record) => { expect(validateCollaborationRecord(record)).toEqual([]); workItems.set(record.id, record); },
       getWorkItem: (id) => workItems.get(id),
       acceptDelivery: async (req) => {
         seq += 1;
@@ -827,7 +831,7 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       operatorActorId: "operator",
       runs,
       defaultProjectPath: () => "/tmp/project",
-      upsertWorkItem: async (record) => { workItems.set(record.id, record); },
+      upsertWorkItem: async (record) => { expect(validateCollaborationRecord(record)).toEqual([]); workItems.set(record.id, record); },
       getWorkItem: (id) => workItems.get(id),
       acceptDelivery: async (req) => {
         seq += 1;
@@ -994,7 +998,7 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       operatorActorId: "operator",
       runs,
       defaultProjectPath: () => "/tmp/project",
-      upsertWorkItem: async (record) => { workItems.set(record.id, record); },
+      upsertWorkItem: async (record) => { expect(validateCollaborationRecord(record)).toEqual([]); workItems.set(record.id, record); },
       getWorkItem: (id) => workItems.get(id),
       acceptDelivery: async (req) => {
         const invocation: InvocationRequest = {
@@ -1069,7 +1073,7 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       operatorActorId: "operator",
       runs,
       defaultProjectPath: () => "/tmp/project",
-      upsertWorkItem: async (record) => { workItems.set(record.id, record); },
+      upsertWorkItem: async (record) => { expect(validateCollaborationRecord(record)).toEqual([]); workItems.set(record.id, record); },
       getWorkItem: (id) => workItems.get(id),
       acceptDelivery: async () => ({
         accepted: true,
@@ -1106,7 +1110,7 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       operatorActorId: "operator",
       runs,
       defaultProjectPath: () => "/tmp/project",
-      upsertWorkItem: async (record) => { workItems.set(record.id, record); },
+      upsertWorkItem: async (record) => { expect(validateCollaborationRecord(record)).toEqual([]); workItems.set(record.id, record); },
       getWorkItem: (id) => workItems.get(id),
       acceptDelivery: async () => ({ accepted: true } as ScoutDeliverResponse),
       cancelFlight: async (flightId) => {

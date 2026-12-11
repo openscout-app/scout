@@ -48,6 +48,14 @@ test("denies secret paths, symlink laundering, outside-workspace paths and direc
   for (const path of ["/project/.env", "/project/.env.local", "/project/.ssh/key", "/project/.codex/sessions/log", "/project/credentials.json", "/project/key.pem"]) expect(() => assertShowPath(path)).toThrow("show_path_forbidden");
   await writeFile(join(workspace, ".env"), "secret"); await symlink(join(workspace, ".env"), join(workspace, "safe.txt"));
   await expect(store.show({ ...input, path: "safe.txt" })).rejects.toThrow("show_path_forbidden");
+  // The code stays the error; the detail names the part of the path that matched.
+  const refusal = (path: string): { message: string; detail?: string } => {
+    try { assertShowPath(path); } catch (error) { return error as { message: string; detail?: string }; }
+    throw new Error(`${path} was not refused`);
+  };
+  expect(refusal("/home/me/.claude/jobs/1/tmp/shot.png")).toMatchObject({ message: "show_path_forbidden", detail: expect.stringContaining('".claude"') });
+  expect(refusal("/project/token-usage.png").detail).toContain('"token-usage.png"');
+  expect(refusal("/project/key.pem").detail).toContain("save it under a different path");
   await writeFile(join(dir, "outside.txt"), "outside");
   await expect(store.show({ ...input, path: "../outside.txt" })).rejects.toThrow("show_outside_worktree");
   await expect(store.show({ ...input, path: "." })).rejects.toThrow("show_requires_regular_file");
@@ -303,6 +311,9 @@ test("publishes inline scout.checkpoint/v1 exhibits and asset packets over /v1/s
     },
   });
   expect(forbiddenRes.status).toBe(403);
+  const forbiddenBody = JSON.parse(forbiddenRes.bytes.toString()) as { error: string; detail?: string };
+  expect(forbiddenBody.error).toBe("show_path_forbidden");
+  expect(forbiddenBody.detail).toContain('".env"');
   expect(await store.listAll()).toHaveLength(0);
 
   // Valid inline checkpoint + attached asset lands as a 2-exhibit Show packet

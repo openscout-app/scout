@@ -44,8 +44,8 @@ export function renderWaitCommandHelp(): string {
     "Inspect the returned terminal state, output, and error before reporting completion.",
     "",
     "Examples:",
-    "  scout wait inv_123",
-    "  scout wait flt_123 --timeout 600",
+    "  scout wait inv-123",
+    "  scout wait flt-123 --timeout 600",
     "  scout wait ref:7f3a9c21",
   ].join("\n");
 }
@@ -137,9 +137,11 @@ export async function runWaitCommand(
     }
 
     const candidates = resolution.candidates.length > 0
-      ? ` Candidates: ${resolution.candidates.join(", ")}`
+      ? ` Candidates: ${resolution.candidates.join(", ")}.`
       : "";
-    throw new ScoutCliError(`could not resolve wait ref: ${options.ref}.${candidates}`);
+    throw new ScoutCliError(
+      `could not resolve wait ref: ${options.ref}.${candidates} Use a handle from the ask receipt (invocation, flight, message, or ref:<id>), or list what this broker knows with scout status --all.`,
+    );
   }
 
   let timedOut = false;

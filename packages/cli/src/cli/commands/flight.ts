@@ -67,8 +67,8 @@ export function renderFlightCommandHelp(): string {
     `  wait <flightId> [--timeout <sec>]  Wait for completion, failed, or cancelled (default ${DEFAULT_FLIGHT_WAIT_TIMEOUT_SECONDS}s)`,
     "",
     "Examples:",
-    "  scout flight get flt_123",
-    "  scout flight wait flt_123 --timeout 60",
+    "  scout flight get flt-123",
+    "  scout flight wait flt-123 --timeout 60",
   ].join("\n");
 }
 

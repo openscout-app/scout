@@ -56,8 +56,8 @@ even when they use a trusted `.scout.local` or tailnet hostname.
 Attribution V1 separates the acting actor from the original root actor. Runtime
 writes carry `metadata.attribution` with `actorId`, `rootActorId`, `source`, and
 an optional `claimedActorId`. An unauthenticated loopback caller cannot become a
-person: a claimed person identity is normalized to `local-unverified`, while an
-agent remains identified as an agent. A request missing ingress context is also
+person: a person claim without proof is refused with HTTP 403 `sender_unverified`.
+Named agent claims remain unverified. A request missing ingress context is also
 unverified; only an explicit internal writer can attribute work to `system`.
 Authenticated relay principals and valid operator proofs keep their
 verified identities. Mesh routes preserve origin actor ids but always mark them
@@ -68,13 +68,14 @@ forward as provenance, not as delegated permission. `peerKeyId` and
 absence does not prove that a request is local: an unsigned request admitted in
 `verify-warn`, or one relayed over loopback, records no key.
 
-For verified local operator attribution, set `OPENSCOUT_ATTRIBUTION_KEY_FILE` on
+The broker creates an owner-only attribution key on first start. Interactive CLI
+writes on supported routes use that key automatically. To use an explicit key, set `OPENSCOUT_ATTRIBUTION_KEY_FILE` on
 the runtime and CLI to an owner-only key created with `scout mesh access
 admin-key create`. The existing local-admin key also works. Requests use the
 existing body-bound HMAC proof; the key itself never crosses the wire. The
 attribution key does not enable protected-ingress mode. Operator-only decisions
-and control commands require that proof. Without it, local work can continue as
-`local-unverified`, but it cannot claim to be the operator. This is attribution
+and control commands require that proof. Without it, local work can continue under a named
+agent identity, but it cannot claim to be the operator. This is attribution
 and approval correctness, not an enterprise account, tenant-isolation, or RBAC
 system.
 

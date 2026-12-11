@@ -16,7 +16,7 @@ import {
 import { execSystemFile } from "./system-probes/exec.js";
 
 export class ShowError extends Error {
-  constructor(message: string, readonly status = 400) { super(message); }
+  constructor(message: string, readonly status = 400, readonly detail?: string) { super(message); }
 }
 
 export interface CommitShowInput {
@@ -70,11 +70,19 @@ export interface ShowDetail {
 // Check both lexical and resolved paths: a harmless symlink must not launder a secret.
 export function assertShowPath(path: string): void {
   const parts = resolve(path).toLowerCase().split(/[\\/]/);
-  if (parts.some(p => /^(\.env[^/]*|\.git|\.ssh|\.gnupg|\.aws|\.azure|\.kube|\.config|\.codex|\.claude|\.gemini|\.kimi-code|\.openscout|\.scout|keys?|keychains?|\.credentials|\.secrets|\.docker|credentials?|secrets?|sessions|transcripts|\.local|\.opencode|\.pi|\.grok|node_modules)$/.test(p))
-    || /(?:^|[._-])(?:credentials?|secrets?|tokens?)(?:[._-]|$)/i.test(basename(path))
+  const name = basename(path);
+  const part = parts.find(p => /^(\.env[^/]*|\.git|\.ssh|\.gnupg|\.aws|\.azure|\.kube|\.config|\.codex|\.claude|\.gemini|\.kimi-code|\.openscout|\.scout|keys?|keychains?|\.credentials|\.secrets|\.docker|credentials?|secrets?|sessions|transcripts|\.local|\.opencode|\.pi|\.grok|node_modules)$/.test(p));
+  const forbiddenName = /(?:^|[._-])(?:credentials?|secrets?|tokens?)(?:[._-]|$)/i.test(name)
     || /\.(?:pem|key|p12|pfx|keystore)$/i.test(path)
-    || /^(?:id_rsa|id_ed25519|id_dsa|id_ecdsa|authorized_keys|known_hosts|\.npmrc|\.netrc|\.pypirc)$/i.test(basename(path))) {
-    throw new ShowError("show_path_forbidden", 403);
+    || /^(?:id_rsa|id_ed25519|id_dsa|id_ecdsa|authorized_keys|known_hosts|\.npmrc|\.netrc|\.pypirc)$/i.test(name);
+  if (part !== undefined || forbiddenName) {
+    // The code stays the error. The detail says which part of the caller's own path matched,
+    // and leads with the code because some callers print the detail in place of the error.
+    throw new ShowError(
+      "show_path_forbidden",
+      403,
+      `show_path_forbidden: Scout refuses to publish this path because "${part ?? name}" marks it as credentials, keys, session data, tool configuration or a dependency folder. If the file is none of those, save it under a different path and show that.`,
+    );
   }
 }
 

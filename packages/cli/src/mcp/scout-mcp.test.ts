@@ -8,6 +8,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import * as z from "zod/v4";
 
 import type { AgentBrokerFeedCounts, ScoutOperatorSignal } from "@openscout/protocol";
+import { resolveOperatorName } from "@openscout/runtime/config";
 
 import {
   SCOUT_MCP_UI_META_KEY,
@@ -145,6 +146,39 @@ describe("createScoutMcpServer", () => {
     expect(content?.[0]?.text).toContain("Label release:0.2.66");
     expect((result.structuredContent as { found?: boolean; counts?: { activeFlights: number } }).found).toBe(true);
     expect((result.structuredContent as { counts?: { activeFlights: number } }).counts?.activeFlights).toBe(1);
+  });
+
+  test("cancels every unfinished task the caller asked for with a label", async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const { client } = await connectTestServer({
+      resolveSenderId: async () => "lead",
+      readLabelCancelTargets: async (label, requesterId) => {
+        expect([label, requesterId]).toEqual(["red", "lead"]);
+        return [
+          { invocationId: "inv-1", flightId: "flt-1", state: "running", targetAgentId: "claude" },
+          { invocationId: "inv-2", flightId: "flt-2", state: "queued", targetAgentId: "codex" },
+        ];
+      },
+      scoutAskHandler: async (command) => {
+        sent.push(command as Record<string, unknown>);
+        return (command as { task?: { ref?: string } }).task?.ref === "inv-2"
+          ? { ok: false, state: "failed", ids: {}, error: { code: "task_followup_not_sent", message: "already finished" } }
+          : { ok: true, state: "queued", ids: { invocationId: "inv-1" }, workerInterrupted: true };
+      },
+    });
+
+    const result = await client.callTool({ name: "labels_cancel", arguments: { label: "red", because: "Picked blue." } });
+    const structured = result.structuredContent as { counts: Record<string, number>; results: Array<{ ok: boolean; error?: string }> };
+
+    expect(sent.map(command => command.task)).toEqual([
+      { version: 1, ref: "inv-1", cancel: true },
+      { version: 1, ref: "inv-2", cancel: true },
+    ]);
+    expect(sent.every(command => command.body === "Picked blue." && command.senderId === "lead")).toBe(true);
+    expect(new Set(sent.map(command => command.requestId)).size).toBe(2);
+    expect(structured.counts).toEqual({ matched: 2, cancelled: 1, failed: 1 });
+    expect(structured.results[1]?.error).toBe("already finished");
+    expect(result.isError).toBe(true);
   });
 
   test("returns a normalized label feed", async () => {
@@ -2528,6 +2562,7 @@ describe("createScoutMcpServer", () => {
         targetAgentId: "hudson.main",
         state: "running",
         summary: "Reviewing auth module",
+        output: "Reviewing auth module",
         metadata: { collaborationRecordId: "work-1" },
       }),
       getInvocationLifecycle: async (_baseUrl, invocationId) => ({
@@ -2572,6 +2607,8 @@ describe("createScoutMcpServer", () => {
     expect(structured.waitStatus).toBe("not_requested");
     expect(structured.output).toBe("Reviewing auth module");
     expect(structured.flight?.state).toBe("running");
+    // The reply text is carried once, at the top level.
+    expect(structured.flight).not.toHaveProperty("output");
     expect(structured.lifecycle?.state).toBe("running");
     const observeUrl = "http://scout.test/agents/hudson.main?tab=observe";
     const tailUrl =
@@ -2582,6 +2619,71 @@ describe("createScoutMcpServer", () => {
     const content = result.content as Array<{ type: string; text: string }> | undefined;
     expect(content?.[0]?.text).toContain("Flight flight-1 is running.");
     expect(content?.[0]?.text).toContain("Follow the task: http://scout.test/work/work-1");
+  });
+
+  test("keeps flight.output in a lookup when it is not the top-level output", async () => {
+    const { client } = await connectTestServer({
+      resolveSenderId: async () => "operator",
+      resolveBrokerUrl: () => "http://broker.test",
+      searchAgents: async () => [],
+      resolveAgent: async () => ({
+        kind: "unresolved",
+        candidate: null,
+        candidates: [],
+      }),
+      sendMessage: async () => ({
+        usedBroker: true,
+        invokedTargets: [],
+        unresolvedTargets: [],
+      }),
+      sendMessageToAgentIds: async () => ({
+        usedBroker: true,
+        invokedTargetIds: [],
+        unresolvedTargetIds: [],
+      }),
+      askQuestion: async () => ({ usedBroker: true }),
+      askAgentById: async () => ({ usedBroker: true }),
+      getFlight: async () => ({
+        id: "flight-1",
+        invocationId: "inv-1",
+        requesterId: "operator",
+        targetAgentId: "hudson.main",
+        state: "running",
+        summary: "Reviewing auth module",
+        output: "",
+        metadata: { collaborationRecordId: "work-1" },
+      }),
+      getInvocationLifecycle: async (_baseUrl, invocationId) => ({
+        invocationId,
+        flightId: "flight-1",
+        state: "running",
+        targetAgentId: "hudson.main",
+      }),
+      waitForFlight: async () => {
+        throw new Error("invocations_get should not wait");
+      },
+      updateWorkItem: async () => {
+        throw new Error("not used");
+      },
+    }, {
+      OPENSCOUT_WEB_PUBLIC_ORIGIN: "http://scout.test",
+    });
+
+    const result = await client.callTool({
+      name: "invocations_get",
+      arguments: {
+        flightId: "flight-1",
+      },
+    });
+
+    const structured = result.structuredContent as {
+      output: string | null;
+      flight: { output?: string } | null;
+    };
+
+    // An empty reply is not duplicated text worth trimming: both copies stay.
+    expect(structured.output).toBe("");
+    expect(structured.flight?.output).toBe("");
   });
 
   test("bounded wait returns the latest flight state when the caller wait elapses", async () => {
@@ -3913,6 +4015,31 @@ describe("MCP crew role resolution and whoami summary", () => {
       const structured = whoami.structuredContent as { defaultSenderId: string };
       expect(structured.defaultSenderId).not.toBe("operator");
       expect(structured.defaultSenderId.length).toBeGreaterThan(0);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("a model-supplied operator sender becomes the session's agent id", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "scout-mcp-sender-"));
+    try {
+      const { client } = await connectTestServer(
+        { resolveBrokerUrl: () => "http://127.0.0.1:9" },
+        { OPENSCOUT_AGENT: "" },
+      );
+      const operatorName = resolveOperatorName();
+      const sender = async (senderId: string) => ((await client.callTool({
+        name: "whoami",
+        arguments: { currentDirectory: tempDir, senderId },
+      })).structuredContent as { defaultSenderId: string }).defaultSenderId;
+      const sessionDefault = ((await client.callTool({
+        name: "whoami",
+        arguments: { currentDirectory: tempDir },
+      })).structuredContent as { defaultSenderId: string }).defaultSenderId;
+      expect(sessionDefault).not.toBe("operator");
+      expect(await sender("operator")).toBe(sessionDefault);
+      expect(await sender(operatorName)).toBe(sessionDefault);
+      expect(await sender("builder-agent")).toBe("builder-agent");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

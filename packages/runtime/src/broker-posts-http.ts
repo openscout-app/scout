@@ -119,7 +119,7 @@ export async function handlePostRoute(request: RuntimeHttpRequestLike, response:
   } catch (error) {
     if (error instanceof CallerMismatchError) { json(response, 409, { error: error.message, detail: error.detail }); return true; }
     const known = error instanceof PostError || error instanceof ShowError;
-    const detail = error instanceof PostError ? error.detail : undefined;
+    const detail = known ? (error as PostError).detail : undefined;
     json(response, known ? (error as PostError).status : 400, { error: known ? (error as Error).message : "post_failed", ...(detail ? { detail } : {}) });
   }
   return true;

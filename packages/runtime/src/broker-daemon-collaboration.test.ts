@@ -353,27 +353,21 @@ describe("broker daemon collaboration routes", () => {
     const harness = await broker.startBroker();
     await broker.seedBasicConversation(harness);
 
-    const response = await fetch(`${harness.baseUrl}/v1/collaboration/records`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        accept: "application/json",
-      },
-      body: JSON.stringify({
-        id: "work-invalid-1",
-        kind: "work_item",
-        state: "waiting",
-        acceptanceState: "none",
-        title: "Wait for review",
-        createdById: "operator",
-        ownerId: "fabric",
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      }),
+    // Signed as the operator, so the sender check passes and validation answers.
+    const response = await broker.postJsonStatus(harness.baseUrl, "/v1/collaboration/records", {
+      id: "work-invalid-1",
+      kind: "work_item",
+      state: "waiting",
+      acceptanceState: "none",
+      title: "Wait for review",
+      createdById: "operator",
+      ownerId: "fabric",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
     });
 
     expect(response.status).toBe(400);
-    const payload = await response.json() as { detail: string };
+    const payload = response.body as { detail: string };
     expect(payload.detail).toContain("nextMoveOwnerId");
     expect(payload.detail).toContain("waitingOn");
   }, 15_000);

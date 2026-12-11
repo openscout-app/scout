@@ -148,7 +148,8 @@ function renderScoutAskHarness(receipt: ScoutAskReceipt, flight?: ScoutFlightRec
     : undefined;
   const name = harness?.observed ?? trace?.harness ?? metadataHarness ?? harness?.resolved ?? harness?.requested;
   if (!name) {
-    if (flight?.state === "queued" || flight?.state === "waking") return "harness pending";
+    const terminal = flight && ["completed", "failed", "cancelled"].includes(flight.state);
+    if (!terminal) return "harness pending";
     return "harness unconfirmed";
   }
   const evidence = harness?.observed ? "observed" : (trace?.harness || metadataHarness) ? "dispatched" : harness?.resolved ? "selected" : "requested; unconfirmed";

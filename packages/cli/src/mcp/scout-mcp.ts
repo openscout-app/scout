@@ -1,7 +1,7 @@
 import { registerOperatorHubTools } from "./operator-hub.ts";
 import { boardInstructions, registerBoardApp } from "./apps/board-app.ts";
 import { resolveLocalMcpProfile, type LocalMcpProfile } from "./local-tool-profile.ts";
-import { claimedSessionHarness, claimedSessionId } from "../lib/core/broker/sender.js";
+import { claimedSessionHarness, claimedSessionId, directoryAgentSenderId, isOperatorSenderId } from "../lib/core/broker/sender.js";
 import { createHash, randomUUID } from "node:crypto";
 import { parseRosterAddress, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS, REPLY_POINT_STANCES, resolveRuntimeProfileFromTo, validateTaskAsk, validateTaskReply, WORK_PLAN_MODES, type AgentRosterTag, type ScoutTaskReply, type WorkPlanSpec, type WorkRunSummary, type WorkStartResponse } from "@openscout/protocol";
 import { requestScoutBrokerJson } from "@openscout/runtime/client";
@@ -134,6 +134,7 @@ import {
   readScoutBrokerFeed,
   readScoutLabelFeed,
   readScoutLabelBrief,
+  readScoutLabelCancelTargets,
   resolveScoutBrokerUrl,
   loadScoutRosterTags,
   resolveScoutSenderId,
@@ -163,6 +164,7 @@ import {
   type ScoutFlightRecord,
   type ScoutInvocationLifecycleRecord,
   type ScoutLabelBrief,
+  type ScoutLabelCancelTarget,
   type ScoutLabelFeed,
   type ScoutBrokerMessageRecord,
   type ScoutMessagePostResult,
@@ -426,6 +428,9 @@ function defaultMcpSenderId(env: NodeJS.ProcessEnv): string | undefined {
   // identity rather than claiming "operator" without an operator key.
   return undefined;
 }
+
+const isMcpOperatorSender = isOperatorSenderId;
+const mcpSessionAgentId = directoryAgentSenderId;
 
 async function resolveMcpSenderId(
   deps: Pick<ScoutMcpDependencies, "resolveSenderId">,
@@ -743,6 +748,11 @@ type ScoutMcpDependencies = {
     baseUrl: string,
     options?: { since?: number | null; limit?: number | null },
   ) => Promise<ScoutLabelFeed | null>;
+  readLabelCancelTargets?: (
+    label: string,
+    requesterId: string,
+    baseUrl: string,
+  ) => Promise<ScoutLabelCancelTarget[] | null>;
   loadMeshOverview?: (machine?: string) => Promise<ScoutMeshOverview>;
   readDecisions?: typeof readBrokerDecisions;
   resolveCrewRole?: (
@@ -2201,17 +2211,25 @@ function buildInvocationLookupContent(input: {
     input.env,
   );
   const terminal = isTerminalFlightState(input.flight?.state);
+  const output = input.flight?.output
+    ?? input.flight?.summary
+    ?? null;
+  // The reply text is carried once, at the top level. Drop the identical copy
+  // from the returned flight, on a copy, so other readers of the flight keep it.
+  let flight = input.flight;
+  if (flight && typeof flight.output === "string" && flight.output.length > 0 && flight.output === output) {
+    const { output: _duplicate, ...rest } = flight;
+    flight = rest;
+  }
   return {
     currentDirectory: input.currentDirectory,
     flightId: input.flightId,
     found: Boolean(input.flight),
     waitStatus: input.waitStatus,
     terminal,
-    flight: input.flight,
+    flight,
     lifecycle: input.lifecycle ?? null,
-    output: input.flight?.output
-      ?? input.flight?.summary
-      ?? null,
+    output,
     error: input.flight?.error
       ?? null,
     ids: followArtifacts.ids,
@@ -3348,17 +3366,15 @@ function defaultScoutMcpDependencies(
     replyTask: replyToScoutTask,
     submitFeedback: (feedback) => submitDiagnosticReport(feedback),
     resolveSenderId: async (senderId, currentDirectory, scopedEnv) => {
+      // MCP never claims the operator: an operator result, whether resolved or
+      // supplied by the model as senderId, becomes this session's agent id.
       const resolved = await resolveScoutSenderId(senderId, currentDirectory, scopedEnv);
-      if (senderId?.trim() || scopedEnv.OPENSCOUT_AGENT?.trim()) {
-        return resolved;
+      if (!isMcpOperatorSender(resolved)) return resolved;
+      if (senderId?.trim()) {
+        const sessionSender = await resolveScoutSenderId(undefined, currentDirectory, scopedEnv);
+        if (!isMcpOperatorSender(sessionSender)) return sessionSender;
       }
-      const operatorName = resolveOperatorName().trim();
-      if (resolved !== "operator" && (!operatorName || resolved !== operatorName)) {
-        return resolved;
-      }
-      const directorySlug = normalizeAgentSelectorSegment(basename(currentDirectory));
-      const hostHarness = detectCodingAgentHost(scopedEnv)?.harness;
-      return buildRelayAgentInstance(directorySlug || hostHarness || "mcp", currentDirectory).id;
+      return mcpSessionAgentId(currentDirectory, scopedEnv);
     },
     resolveBrokerUrl: () =>
       env.OPENSCOUT_BROKER_URL?.trim() || resolveScoutBrokerUrl(),
@@ -3623,6 +3639,7 @@ function defaultScoutMcpDependencies(
       return { id: node.id ?? null, name: node.name ?? null, hostName: node.hostName ?? null };
     },
     readLabelBrief: (label, baseUrl) => readScoutLabelBrief(label, baseUrl),
+    readLabelCancelTargets: (label, requesterId, baseUrl) => readScoutLabelCancelTargets(label, requesterId, baseUrl),
     readLabelFeed: (label, baseUrl, options) =>
       readScoutLabelFeed(label, options, baseUrl),
     loadMeshOverview: (machine) => loadScoutMeshOverview(machine ? { machine } : {}),
@@ -4426,7 +4443,8 @@ export function createScoutMcpServer(options: {
       const brokerUrl = deps.resolveBrokerUrl();
       const cap = limit ?? 30;
       const resolvedCurrentDirectory = resolveToolCurrentDirectory(undefined, options.defaultCurrentDirectory);
-      const resolvedSenderId = await resolveMcpSenderId(deps, undefined, resolvedCurrentDirectory, env).catch(() => "operator");
+      const resolvedSenderId = await resolveMcpSenderId(deps, undefined, resolvedCurrentDirectory, env)
+        .catch(() => mcpSessionAgentId(resolvedCurrentDirectory, env));
       if (view === "room" && roomId) {
         const roomData = await aliasBrokerRequest<Record<string, unknown>>(
           `/v1/rooms/${encodeURIComponent(roomId)}/messages?limit=${encodeURIComponent(String(cap))}`,
@@ -4472,7 +4490,8 @@ export function createScoutMcpServer(options: {
     },
     replyRoom: async ({ channel, roomId, body, replyTo }) => {
       const resolvedCurrentDirectory = resolveToolCurrentDirectory(undefined, options.defaultCurrentDirectory);
-      const resolvedSenderId = await resolveMcpSenderId(deps, undefined, resolvedCurrentDirectory, env).catch(() => "operator");
+      const resolvedSenderId = await resolveMcpSenderId(deps, undefined, resolvedCurrentDirectory, env)
+        .catch(() => mcpSessionAgentId(resolvedCurrentDirectory, env));
       if (roomId) {
         try {
           const res = await aliasBrokerRequest<Record<string, unknown>>("/v1/rooms/say", {
@@ -5841,7 +5860,7 @@ export function createScoutMcpServer(options: {
           .describe(
             "Optional requester session that should receive the eventual reply. When omitted, uses the current native Codex or Claude session id when available.",
           ),
-        labels: z.array(z.string()).optional(),
+        labels: z.array(z.string()).optional().describe("Free-form tags for this task, such as a team, attempt or goal. Read them back with labels_brief and labels_feed, and stop every unfinished task you asked for with a label using labels_cancel."),
         workItem: workItemInputSchema.optional(),
         channel: z.string().optional(),
         replyMode: z
@@ -7184,6 +7203,77 @@ export function createScoutMcpServer(options: {
       return {
         content: createPlainTextContent(renderMcpLabelFeedSummary(structuredContent)),
         structuredContent,
+      };
+    },
+  );
+
+  server.registerTool(
+    "labels_cancel",
+    {
+      title: "Cancel Scout Work by Label",
+      description:
+        "Cancel every unfinished task you asked for that carries a label, running or not. Each one is cancelled as ask with ref and cancel would: the worker is interrupted and the task ends cancelled. Tasks other agents asked for are left alone, even with the same label. Use labels on ask to group work you may want to stop together.",
+      inputSchema: z.object({
+        currentDirectory: z.string().optional(),
+        senderId: z.string().optional(),
+        label: z.string().trim().min(1).max(200),
+        because: z.string().trim().min(1).max(2000).optional().describe("Why the work is stopped; each worker's task records it."),
+      }),
+      outputSchema: z.object({
+        label: z.string(),
+        found: z.boolean(),
+        counts: z.object({ matched: z.number(), cancelled: z.number(), failed: z.number() }),
+        results: z.array(z.object({
+          invocationId: z.string(),
+          flightId: z.string(),
+          targetAgentId: z.string(),
+          ok: z.boolean(),
+          workerInterrupted: z.boolean().optional(),
+          error: z.string().optional(),
+        })),
+      }),
+      annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: true, openWorldHint: false },
+    },
+    async ({ currentDirectory, senderId, label, because }) => {
+      const resolvedCurrentDirectory = resolveToolCurrentDirectory(currentDirectory, options.defaultCurrentDirectory);
+      const resolvedSenderId = await resolveMcpSenderId(deps, senderId, resolvedCurrentDirectory, env);
+      const targets = await (deps.readLabelCancelTargets ?? readScoutLabelCancelTargets)(label, resolvedSenderId, deps.resolveBrokerUrl());
+      if (!targets) {
+        return {
+          content: createPlainTextContent("Scout broker is not reachable; nothing was cancelled."),
+          structuredContent: { label, found: false, counts: { matched: 0, cancelled: 0, failed: 0 }, results: [] },
+          isError: true,
+        };
+      }
+      const body = because ?? `Cancelled with everything labelled ${label}.`;
+      // One request id per task and reason, so a retried call is the same cancel.
+      const requestKey = createHash("sha256").update(`${label}\n${body}`).digest("hex").slice(0, 12);
+      const results = [];
+      for (const target of targets) {
+        const receipt = await deps.scoutAskHandler({
+          requestId: `cancel-label-${requestKey}-${target.invocationId}`,
+          task: { version: 1, ref: target.invocationId, cancel: true },
+          senderId: resolvedSenderId,
+          to: "",
+          body,
+        }).catch((error: unknown): ScoutAskReceipt => ({ ok: false, state: "failed", ids: {},
+          error: { code: "task_followup_not_sent", message: error instanceof Error ? error.message : String(error) } }));
+        results.push({
+          invocationId: target.invocationId, flightId: target.flightId, targetAgentId: target.targetAgentId, ok: receipt.ok,
+          ...(receipt.workerInterrupted !== undefined ? { workerInterrupted: receipt.workerInterrupted } : {}),
+          ...(!receipt.ok ? { error: receipt.error?.message ?? "Cancel was not confirmed." } : {}),
+        });
+      }
+      const cancelled = results.filter(result => result.ok).length;
+      const failed = results.length - cancelled;
+      const lines = results.length === 0
+        ? [`No unfinished tasks you asked for carry the label ${label}.`]
+        : [`Label ${label}: cancelled ${cancelled} of ${results.length} tasks.`,
+          ...results.map(result => `- ${result.invocationId} (${result.targetAgentId}): ${result.ok ? "cancelled" : `not cancelled: ${result.error}`}`)];
+      return {
+        content: createPlainTextContent(lines.join("\n")),
+        structuredContent: { label, found: true, counts: { matched: results.length, cancelled, failed }, results },
+        ...(failed > 0 ? { isError: true } : {}),
       };
     },
   );

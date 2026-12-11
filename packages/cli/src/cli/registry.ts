@@ -228,3 +228,32 @@ export function unknownScoutCommandMessage(name: string, version: string): strin
   if (suggestion) return `unknown command: ${name}. Did you mean \`scout ${suggestion}\`? (scout help --detail lists all)`;
   return `unknown command: ${name}. This scout is ${version}; if \`${name}\` is from newer docs, run \`scout update\`. All commands: scout help --detail`;
 }
+
+/**
+ * Closest flag a command declares for a typo. Undefined when nothing is near,
+ * or when two flags are equally near: a wrong guess costs more than no guess.
+ */
+export function suggestScoutFlag(command: string, flag: string): string | undefined {
+  const typed = flag.split("=")[0]!;
+  const wanted = typed.replace(/^-+/, "").toLowerCase();
+  const declared = (SCOUT_COMMAND_GRAMMAR[command]?.flags.split(/\s+/) ?? [])
+    .map((entry) => entry.replace(/=$/, ""))
+    .filter((name) => name.startsWith("--"));
+  // A declared flag that was still refused is not a typo.
+  if (!wanted || declared.includes(typed)) return undefined;
+  let best: { name: string; distance: number; tied: boolean } | undefined;
+  for (const name of declared) {
+    const distance = editDistance(wanted, name.slice(2));
+    if (!best || distance < best.distance) best = { name, distance, tied: false };
+    else if (distance === best.distance) best.tied = true;
+  }
+  return best && !best.tied && best.distance <= Math.max(1, Math.floor(wanted.length / 3)) ? best.name : undefined;
+}
+
+/** The error for an unknown flag: a near miss names the flag that was meant. */
+export function unknownScoutFlagMessage(command: string, flag: string): string {
+  const suggestion = suggestScoutFlag(command, flag);
+  return suggestion
+    ? `unknown flag ${flag}; did you mean ${suggestion}? Run scout ${command} --help`
+    : `unknown flag ${flag}; run scout ${command} --help`;
+}
