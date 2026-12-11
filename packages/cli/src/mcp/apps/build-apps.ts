@@ -1,13 +1,14 @@
 #!/usr/bin/env bun
 /**
  * Bundles all Scout MCP App clients (`flight-tail`, `artifacts`, `show-preview`,
- * `radar`, `rooms`, `viewport`, `decision`) with `@modelcontextprotocol/ext-apps`
+ * `radar`, `rooms`, `viewport`, `decision`, `board`) with `@modelcontextprotocol/ext-apps`
  * into self-contained single-file HTML strings exported from `generated-apps.ts`
  * for `ui://scout/*` resources.
  */
 import { writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import theme from "./scout-theme.json";
 
 const dir = dirname(fileURLToPath(import.meta.url));
 
@@ -27,83 +28,87 @@ async function bundleScript(entry: string): Promise<string> {
   return code.replaceAll("</script>", "<\\/script>");
 }
 
-const SHARED_CSS = `
-:root {
-  --s-bg: var(--color-background-primary, #0b0b0d);
-  --s-sheet: var(--color-background-secondary, #121215);
-  --s-surface: #17171b;
-  --s-hover: rgba(255, 255, 255, 0.032);
-  --s-selected: rgba(255, 255, 255, 0.055);
-  --s-line: var(--color-border-secondary, rgba(255, 255, 255, 0.078));
-  --s-line-strong: var(--color-border-primary, rgba(255, 255, 255, 0.14));
-  --s-line-hover: rgba(255, 255, 255, 0.22);
-  --s-ink-1: var(--color-text-primary, #f2f2ef);
-  --s-ink-2: var(--color-text-secondary, #a2a2aa);
-  --s-ink-3: var(--color-text-tertiary, #777781);
-  --s-accent: #d9a055;
-  --s-ok: #4eb87a;
-  --s-run: #d9a055;
-  --s-warn: #d9a055;
-  --s-err: #d17474;
-  --s-accent-wash: rgba(217, 160, 85, 0.12);
-  --s-accent-line: rgba(217, 160, 85, 0.42);
-  --s-err-wash: rgba(209, 116, 116, 0.07);
+/**
+ * Scout color roles come from scout-theme.json, the structured snapshot that
+ * extract-scout-theme.ts takes from the Scout app palette. The host still wins
+ * where it sends MCP Apps style variables (--color-*, --font-sans).
+ */
+type ThemeMode = (typeof theme.modes)["dark"];
+
+function themeTokens(mode: "dark" | "light"): Record<string, string> {
+  const t: ThemeMode = theme.modes[mode];
+  const a = theme.lineAlpha;
+  const dark = mode === "dark";
+  const mix = (color: string, pct: number, over = "transparent") => `color-mix(in oklch, ${color} ${pct}%, ${over})`;
+  // Derived tokens read the resolved roles, so a host palette carries through.
+  const ink = (pct: number, over = "transparent") => `color-mix(in srgb, var(--s-ink-1) ${pct}%, ${over})`;
+  return {
+    "--s-bg": `var(--color-background-primary, ${t.canvas})`,
+    "--s-sheet": `var(--color-background-secondary, ${t.card})`,
+    "--s-surface": `var(--color-background-tertiary, ${t.raised})`,
+    "--s-hover": ink(3.2),
+    "--s-selected": ink(5.5),
+    "--s-line": `var(--color-border-secondary, ${ink(a.line)})`,
+    "--s-line-strong": `var(--color-border-primary, ${ink(a.lineStrong)})`,
+    "--s-line-hover": ink(a.lineEdge),
+    "--s-ink-1": `var(--color-text-primary, ${t.ink})`,
+    "--s-ink-2": `var(--color-text-secondary, ${t.muted})`,
+    // The dim rung sits one step below muted, toward the canvas.
+    "--s-ink-3": `var(--color-text-tertiary, ${mix("var(--s-ink-2)", dark ? 78 : 72, "var(--s-bg)")})`,
+    // The MCP Apps spec has no accent key. Scout hosts send their accent as the
+    // primary focus ring, which in Scout is the accent.
+    "--s-accent": `var(--color-ring-primary, ${t.accent})`,
+    "--s-accent-ink": t.accentInk,
+    // "Ok" is a quiet slate, not a host green: settled states read as calm.
+    "--s-ok": dark ? "oklch(0.78 0.035 225)" : "oklch(0.50 0.045 225)",
+    "--s-run": "var(--s-accent)",
+    "--s-warn": `var(--color-text-warning, ${t.warn})`,
+    "--s-err": `var(--color-text-danger, ${t.error})`,
+    "--s-info": `var(--color-text-info, ${t.info})`,
+    "--s-ask": t.ask,
+    "--s-accent-wash": mix("var(--s-accent)", dark ? 12 : 10),
+    "--s-accent-line": mix("var(--s-accent)", dark ? 42 : 40),
+    "--s-accent-soft": mix("var(--s-accent)", dark ? 22 : 20),
+    "--s-err-wash": mix("var(--s-err)", dark ? 7 : 6),
+    "--s-scrim": mix("var(--s-bg)", dark ? 78 : 86),
+    "--s-bezel": t.frame,
+    "--s-shadow": dark
+      ? "0 1px 2px rgba(0, 0, 0, 0.35), 0 8px 24px -12px rgba(0, 0, 0, 0.55)"
+      : "0 1px 2px rgba(0, 0, 0, 0.06), 0 8px 24px -14px rgba(0, 0, 0, 0.18)",
+    "--sc-ground": mix("var(--s-bg)", 50, "var(--s-bezel)"),
+    "--sc-well": mix("var(--s-bg)", 50, "var(--s-sheet)"),
+    "--sc-plane": "var(--s-sheet)",
+    "--sc-plane-raised": "var(--s-surface)",
+    "--sc-select": t.select,
+    "--sc-panel-light": dark
+      ? "linear-gradient(180deg, rgb(255 255 255 / 0.03) 0, rgb(255 255 255 / 0) 40px)"
+      : "linear-gradient(180deg, rgb(0 0 0 / 0.015) 0, rgb(0 0 0 / 0) 36px)",
+    "--sc-edge-soft": ink(6, "var(--s-sheet)"),
+    "--sc-edge": ink(13, "var(--s-sheet)"),
+    "--sc-edge-strong": ink(22, "var(--s-sheet)"),
+    "--sc-edge-ground": ink(12, "var(--s-bg)"),
+  };
+}
+
+function themeCss(): string {
+  const decls = (mode: "dark" | "light") =>
+    Object.entries(themeTokens(mode)).map(([k, v]) => `  ${k}: ${v};`).join("\n");
+  return `:root {
+${decls("dark")}
   --s-sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif);
-  --s-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, monospace;
-  --s-accent-soft: rgba(217, 160, 85, 0.22);
-  --s-scrim: rgba(11, 11, 13, 0.78);
-  --s-bezel: #050506;
-  --s-shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 8px 24px -12px rgba(0, 0, 0, 0.55);
+  --s-mono: var(--font-mono, ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, monospace);
   --s-ease: cubic-bezier(0.2, 0.7, 0.2, 1);
   --s-radius: 6px;
-  --sc-ground: #0e0e0f;
-  --sc-well: #121214;
-  --sc-plane: #161618;
-  --sc-plane-raised: #1c1c1f;
-  --sc-select: #26262b;
-  --sc-panel-light: linear-gradient(180deg, rgb(255 255 255 / 0.03) 0, rgb(255 255 255 / 0) 40px);
-  --sc-edge-soft: color-mix(in srgb, #f4f4f6 6%, #161618);
-  --sc-edge: color-mix(in srgb, #f4f4f6 13%, #161618);
-  --sc-edge-strong: color-mix(in srgb, #f4f4f6 22%, #161618);
-  --sc-edge-ground: color-mix(in srgb, #f4f4f6 12%, #0e0e0f);
   color-scheme: dark;
 }
 :root[data-theme="light"] {
-  --s-bg: #f6f6f4;
-  --s-sheet: #ffffff;
-  --s-surface: #f1f1ee;
-  --s-hover: rgba(0, 0, 0, 0.03);
-  --s-selected: rgba(0, 0, 0, 0.055);
-  --s-line: rgba(0, 0, 0, 0.09);
-  --s-line-strong: rgba(0, 0, 0, 0.16);
-  --s-line-hover: rgba(0, 0, 0, 0.24);
-  --s-ink-1: #18181b;
-  --s-ink-2: #52525b;
-  --s-ink-3: #71717a;
-  --s-accent: #b67628;
-  --s-ok: #2e8b57;
-  --s-run: #b67628;
-  --s-warn: #b67628;
-  --s-err: #c24141;
-  --s-accent-wash: rgba(182, 118, 40, 0.1);
-  --s-accent-line: rgba(182, 118, 40, 0.4);
-  --s-err-wash: rgba(194, 65, 65, 0.06);
-  --s-accent-soft: rgba(182, 118, 40, 0.2);
-  --s-scrim: rgba(255, 255, 255, 0.86);
-  --s-bezel: #d9d9d4;
-  --s-shadow: 0 1px 2px rgba(0, 0, 0, 0.06), 0 8px 24px -14px rgba(0, 0, 0, 0.18);
-  --sc-ground: #f1f0ec;
-  --sc-well: #f8f7f4;
-  --sc-plane: #ffffff;
-  --sc-plane-raised: #ffffff;
-  --sc-select: #eae8e2;
-  --sc-panel-light: linear-gradient(180deg, rgb(0 0 0 / 0.015) 0, rgb(0 0 0 / 0) 36px);
-  --sc-edge-soft: rgba(24, 24, 27, 0.07);
-  --sc-edge: rgba(24, 24, 27, 0.13);
-  --sc-edge-strong: rgba(24, 24, 27, 0.22);
-  --sc-edge-ground: rgba(24, 24, 27, 0.11);
+${decls("light")}
   color-scheme: light;
+}`;
 }
+
+const SHARED_CSS = `
+${themeCss()}
 * { box-sizing: border-box; margin: 0; padding: 0; }
 [hidden] { display: none !important; }
 html, body {
@@ -1638,6 +1643,382 @@ svg.chev { width: 10px; height: 10px; }
 .stage-win:focus-visible { outline: none; }
 .stage-win:focus-visible rect.stage-win-frame { stroke: var(--s-accent); stroke-width: 2; }
 
+/* ───────────── Board ───────────── */
+/* Built on the shared Scout tokens: graphite sheets, hairline bands, 6px radii,
+   host sans + mono ids, and the one Scout accent for live work. */
+.bd {
+  --bd-canvas: var(--s-bg);
+  --bd-card: var(--s-sheet);
+  /* Structure is grayscale; only Doing carries the accent. */
+  --t-backlog: var(--sc-edge);
+  --t-ready: var(--sc-edge-strong);
+  --t-doing: var(--s-accent);
+  --t-waiting: var(--s-ink-3);
+  --t-review: var(--s-ink-2);
+  --t-done: var(--s-ink-1);
+  --t-dropped: var(--sc-edge-soft);
+  /* Light comes from above: a soft wash at the top of the canvas, a lit rim on
+     each raised edge, and a contact shadow underneath. */
+  --bd-rim: inset 0 1px 0 color-mix(in srgb, var(--s-ink-1) 6%, transparent);
+  --bd-lift: 0 1px 1px rgb(0 0 0 / 0.28), 0 4px 12px -6px rgb(0 0 0 / 0.5);
+  --bd-grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 .035 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 100vh;
+  padding: 12px 16px 24px;
+  background:
+    var(--bd-grain),
+    radial-gradient(120% 60% at 50% -10%, color-mix(in srgb, var(--s-ink-1) 4.5%, transparent), transparent 70%),
+    var(--s-bg);
+  color: var(--s-ink-1);
+  font-family: var(--s-sans);
+  font-size: 12.5px;
+  line-height: 1.45;
+  white-space: normal;
+  font-variant-numeric: tabular-nums;
+}
+:root[data-theme="light"] .bd {
+  --bd-rim: inset 0 1px 0 rgb(255 255 255 / 0.9);
+  --bd-lift: 0 1px 1px rgb(0 0 0 / 0.05), 0 4px 12px -6px rgb(0 0 0 / 0.14);
+  background:
+    radial-gradient(120% 60% at 50% -10%, rgb(255 255 255 / 0.7), transparent 70%),
+    var(--s-bg);
+  -webkit-font-smoothing: auto;
+  -moz-osx-font-smoothing: auto;
+}
+.bd [data-tone="backlog"] { --tone: var(--t-backlog); }
+.bd [data-tone="ready"] { --tone: var(--t-ready); }
+.bd [data-tone="doing"] { --tone: var(--t-doing); }
+.bd [data-tone="waiting"] { --tone: var(--t-waiting); }
+.bd [data-tone="review"] { --tone: var(--t-review); }
+.bd [data-tone="done"] { --tone: var(--t-done); }
+.bd [data-tone="dropped"] { --tone: var(--t-dropped); }
+
+/* Header */
+.bd-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  min-height: 28px;
+}
+.bd-titles { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.bd-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  color: var(--s-ink-3);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+.bd-eyebrow svg { width: 12px; height: 12px; align-self: center; }
+.bd-eyebrow::after { content: "/"; margin-left: 2px; color: var(--sc-edge-strong); }
+.bd-name {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--s-ink-1);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.3;
+}
+.bd-tools { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
+
+/* Board switcher: Scout pills */
+.bd-seg { display: inline-flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.bd-seg-btn {
+  appearance: none;
+  flex-shrink: 0;
+  height: 24px;
+  padding: 0 8px;
+  background: transparent;
+  border: 1px solid var(--s-line);
+  border-radius: 6px;
+  color: var(--s-ink-2);
+  font-family: var(--s-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: -0.005em;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 120ms ease, border-color 120ms ease, background 120ms ease;
+}
+.bd-seg-btn:hover { color: var(--s-ink-1); border-color: var(--s-line-hover); background: var(--s-hover); }
+.bd-seg-btn[aria-selected="true"] { color: var(--s-ink-1); border-color: var(--s-line-hover); background: var(--s-selected); }
+.bd-seg-btn:focus-visible, .bd-icon-btn:focus-visible, .bd-title-link:focus-visible {
+  outline: 2px solid var(--s-accent);
+  outline-offset: 2px;
+}
+.bd-icon-btn {
+  appearance: none;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 25px;
+  height: 25px;
+  padding: 0;
+  background: transparent;
+  border: 1px solid var(--s-line-strong);
+  border-radius: 6px;
+  color: var(--s-ink-2);
+  cursor: pointer;
+  transition: color 120ms ease, border-color 120ms ease, background 120ms ease;
+}
+.bd-icon-btn:hover { color: var(--s-ink-1); border-color: var(--s-line-hover); background: var(--s-hover); }
+.bd-icon-btn svg { width: 12px; height: 12px; }
+.bd-icon-btn[aria-busy="true"] svg { animation: scout-spin 650ms linear infinite; }
+
+/* Summary */
+.bd-summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 16px;
+}
+.bd-dist { display: flex; gap: 2px; height: 3px; min-width: 0; }
+.bd-dist-seg { min-width: 4px; border-radius: 1px; background: var(--tone); }
+.bd-dist-empty { flex: 1; border-radius: 1px; background: var(--s-line); }
+.bd-metrics {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--s-ink-3);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.bd-metric { display: inline-flex; align-items: center; gap: 4px; }
+.bd-metric b { color: var(--s-ink-1); font: 500 11.5px/1 var(--s-mono); }
+.bd-metric-live b { color: var(--s-accent); }
+.bd-metric-err b { color: var(--s-err); }
+.bd-metric-err svg { width: 11px; height: 11px; color: var(--s-err); }
+
+.bd-notice {
+  padding: 8px 10px;
+  border: 1px solid var(--s-line-strong);
+  border-radius: 6px;
+  background: var(--s-err-wash);
+  color: var(--s-err);
+  font-size: 12px;
+}
+
+/* Lanes: graphite sheets with a hairline head band, like a flight card */
+.bd-lanes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(224px, 1fr));
+  gap: 8px;
+  align-items: start;
+}
+.bd-lane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background:
+    linear-gradient(180deg, color-mix(in srgb, var(--s-ink-1) 2.5%, transparent), transparent 120px),
+    var(--sc-well);
+  border: 1px solid var(--s-line);
+  border-radius: 8px;
+  box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.18);
+  overflow: hidden;
+}
+:root[data-theme="light"] .bd-lane { box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.04); }
+.bd-lane-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--s-line);
+  background: color-mix(in srgb, var(--s-sheet) 55%, transparent);
+}
+.bd-glyph { width: 12px; height: 12px; flex-shrink: 0; color: var(--s-ink-3); }
+.bd-lane[data-tone="doing"] .bd-glyph { color: var(--s-accent); }
+.bd-lane-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--s-ink-1);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: -0.005em;
+}
+.bd-lane-count { margin-left: auto; flex-shrink: 0; color: var(--s-ink-3); font: 400 11px/1 var(--s-mono); }
+.bd-lane-cards { display: flex; flex-direction: column; gap: 6px; padding: 6px; }
+.bd-lane-done .bd-card { background: transparent; box-shadow: none; border-color: var(--s-line); }
+.bd-lane-done .bd-title { color: var(--s-ink-2); }
+.bd-more { padding: 2px 4px 4px; color: var(--s-ink-3); font-size: 11px; }
+
+/* Cards */
+.bd-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 9px 10px 10px;
+  background:
+    linear-gradient(180deg, color-mix(in srgb, var(--s-surface) 70%, transparent), transparent 48px),
+    var(--s-sheet);
+  border: 1px solid var(--s-line-strong);
+  border-radius: 6px;
+  box-shadow: var(--bd-rim), var(--bd-lift);
+  transition: border-color 120ms ease, box-shadow 160ms var(--s-ease), transform 160ms var(--s-ease);
+}
+.bd-card:hover {
+  border-color: var(--s-line-hover);
+  box-shadow: var(--bd-rim), 0 1px 1px rgb(0 0 0 / 0.3), 0 10px 22px -10px rgb(0 0 0 / 0.6);
+}
+:root[data-theme="light"] .bd-card:hover {
+  box-shadow: var(--bd-rim), 0 1px 1px rgb(0 0 0 / 0.06), 0 10px 22px -10px rgb(0 0 0 / 0.2);
+}
+.bd-card-lapsed { border-color: color-mix(in srgb, var(--s-err) 45%, var(--s-line-strong)); }
+.bd-card-top { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; min-width: 0; min-height: 18px; }
+.bd-ref { margin-right: auto; color: var(--s-ink-3); font: 400 10.5px/1 var(--s-mono); white-space: nowrap; }
+.bd-prio, .bd-review, .bd-src {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  height: 18px;
+  padding: 0 5px;
+  background: transparent;
+  border: 1px solid var(--s-line);
+  border-radius: 4px;
+  color: var(--s-ink-2);
+  font: 450 10.5px/1 var(--s-mono);
+  white-space: nowrap;
+}
+.bd-prio svg { width: 10px; height: 10px; }
+.bd-prio-high svg { color: var(--s-accent); }
+.bd-prio-urgent { color: var(--s-err); border-color: color-mix(in srgb, var(--s-err) 40%, transparent); background: var(--s-err-wash); }
+.bd-prio-urgent svg { color: var(--s-err); }
+.bd-title {
+  color: var(--s-ink-1);
+  font-size: 12.5px;
+  font-weight: 500;
+  letter-spacing: -0.005em;
+  line-height: 1.4;
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+.bd-title-link {
+  appearance: none;
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+  font-family: inherit;
+}
+.bd-title-link:hover { text-decoration: underline; text-decoration-color: var(--s-line-hover); text-underline-offset: 3px; }
+
+.bd-card-foot { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.bd-agent { display: inline-flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; }
+.bd-agent-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.bd-agent-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--s-ink-1);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: -0.005em;
+  line-height: 1.15;
+}
+.bd-agent-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--s-ink-3);
+  font-size: 11px;
+  line-height: 1.15;
+}
+.bd-agent-sub-live { color: var(--s-accent); }
+.bd-unowned { flex: 1 1 auto; color: var(--s-ink-3); font-size: 11.5px; }
+.bd-src { display: inline-block; margin-left: auto; max-width: 45%; overflow: hidden; text-overflow: ellipsis; line-height: 16px; color: var(--s-ink-3); }
+
+/* Lease */
+.bd-pulse { position: relative; flex-shrink: 0; width: 5px; height: 5px; border-radius: 50%; background: var(--s-accent); }
+.bd-pulse::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  border: 1px solid var(--s-accent);
+  opacity: 0;
+  animation: bd-pulse 2s var(--s-ease) infinite;
+}
+@keyframes bd-pulse {
+  0% { transform: scale(0.5); opacity: 0.7; }
+  80%, 100% { transform: scale(1.4); opacity: 0; }
+}
+.bd-lease-time {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--s-ink-3);
+  font: 400 11px/1 var(--s-mono);
+  white-space: nowrap;
+}
+.bd-lease-time svg { width: 11px; height: 11px; }
+.bd-ring { width: 10px; height: 10px; }
+.bd-lapsed {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 7px 8px;
+  background: var(--s-err-wash);
+  border: 1px solid color-mix(in srgb, var(--s-err) 30%, transparent);
+  border-radius: 5px;
+}
+.bd-lapsed svg { width: 12px; height: 12px; flex-shrink: 0; margin-top: 1px; color: var(--s-err); }
+.bd-lapsed-title { color: var(--s-err); font-size: 11.5px; font-weight: 500; }
+.bd-lapsed-detail { margin-top: 1px; color: var(--s-ink-2); font-size: 11.5px; line-height: 1.4; }
+
+/* Empty columns */
+.bd-tray { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding-top: 10px; border-top: 1px solid var(--s-line); }
+.bd-tray-label { margin-right: 4px; color: var(--s-ink-3); font-size: 11px; }
+.bd-tray-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 7px 0 6px;
+  border: 1px solid var(--s-line);
+  border-radius: 6px;
+  color: var(--s-ink-2);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.bd-tray-item .bd-glyph { width: 11px; height: 11px; }
+
+.bd-empty {
+  display: grid;
+  place-items: center;
+  min-height: 200px;
+  border: 1px dashed var(--s-line-strong);
+  border-radius: 6px;
+  color: var(--s-ink-3);
+  font-size: 12px;
+}
+.bd-skeleton { height: 56px; border-radius: 6px; background: var(--s-hover); animation: bd-fade 1.2s ease-in-out infinite alternate; }
+@keyframes bd-fade { to { opacity: 0.4; } }
+
+@media (max-width: 560px) {
+  .bd-summary { grid-template-columns: 1fr; gap: 8px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .bd-pulse::after, .bd-skeleton, .bd-icon-btn[aria-busy="true"] svg { animation: none; }
+}
+
 /* ───────────── Decisions ───────────── */
 .decision-list { display: flex; flex-direction: column; gap: 8px; }
 .decision {
@@ -1938,6 +2319,57 @@ svg.chev { width: 10px; height: 10px; }
   height: 17px;
   flex-shrink: 0;
   color: var(--s-ink-1);
+}
+/* Harness coin (ui-kit harnessCoin): Scout's one harness mark, the same
+   machined plate as the app's HarnessCoin. Shape: coin (round) or plate
+   (rounded square). Size: sm 16, md 20, lg 24, xl 32. The glyph takes the
+   harness tint when it has one and the ink when its brand is black and white. */
+.hcoin {
+  --hcoin: 24px;
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  box-sizing: border-box;
+  width: var(--hcoin);
+  height: var(--hcoin);
+  padding: calc(var(--hcoin) * 0.21);
+  border-radius: 30%;
+  color: var(--hcoin-tint, var(--s-ink-1));
+  background: linear-gradient(180deg,
+    color-mix(in srgb, var(--s-ink-1) 10%, var(--s-surface)),
+    color-mix(in srgb, var(--s-ink-1) 3%, var(--s-surface)));
+  box-shadow: 0 0 0 1px var(--s-line-strong), inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 1px 2px rgba(0, 0, 0, 0.18);
+}
+:root[data-theme="light"] .hcoin {
+  background: linear-gradient(180deg, #ffffff, color-mix(in srgb, var(--s-ink-1) 4%, #ffffff));
+  box-shadow: 0 0 0 1px var(--s-line-strong), inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 1px 2px rgba(20, 20, 30, 0.08);
+}
+.hcoin[data-shape="coin"] { border-radius: 50%; padding: calc(var(--hcoin) * 0.24); }
+.hcoin[data-size="sm"] { --hcoin: 16px; }
+.hcoin[data-size="md"] { --hcoin: 20px; }
+.hcoin[data-size="xl"] { --hcoin: 32px; }
+.hcoin svg { display: block; width: 100%; height: 100%; overflow: visible; }
+/* At small sizes hairline parts of a logo (Claude's rays, Grok's slash) fade;
+   a third of a pixel of same-colour outline keeps them solid. */
+.hcoin svg [fill="currentColor"] { stroke: currentColor; stroke-width: 0.3px; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
+.hcoin[data-mono] {
+  padding: 0;
+  color: hsl(var(--av-h) 45% 78%);
+  font: 500 calc(var(--hcoin) * 0.4)/1 var(--s-mono);
+  text-transform: uppercase;
+}
+:root[data-theme="light"] .hcoin[data-mono] { color: hsl(var(--av-h) 40% 32%); }
+.hcoin-live::after {
+  content: "";
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--s-accent);
+  box-shadow: 0 0 0 2px var(--s-sheet);
 }
 .harness-tag {
   display: inline-flex;
@@ -3621,6 +4053,7 @@ const radarJs = await bundleScript("radar-client.ts");
 const roomsJs = await bundleScript("rooms-client.ts");
 const viewportJs = await bundleScript("viewport-client.ts");
 const decisionJs = await bundleScript("decision-client.ts");
+const boardJs = await bundleScript("board-client.ts");
 
 const flightTailHtml = wrapHtml("Scout Flight Tail", flightTailJs);
 const artifactsHtml = wrapHtml("Scout MCP", artifactsJs);
@@ -3629,6 +4062,7 @@ const radarHtml = wrapHtml("Scout Radar & Mesh", radarJs);
 const roomsHtml = wrapHtml("Scout Rooms & Inbox", roomsJs);
 const viewportHtml = wrapHtml("Scout Computer Viewport", viewportJs);
 const decisionHtml = wrapHtml("Scout Operator Decisions", decisionJs);
+const boardHtml = wrapHtml("Scout Board", boardJs);
 
 const out = `// Auto-generated by src/mcp/apps/build-apps.ts — do not edit by hand.
 export const SCOUT_FLIGHT_TAIL_APP_HTML = ${JSON.stringify(flightTailHtml)};
@@ -3638,9 +4072,10 @@ export const SCOUT_RADAR_APP_HTML = ${JSON.stringify(radarHtml)};
 export const SCOUT_ROOMS_APP_HTML = ${JSON.stringify(roomsHtml)};
 export const SCOUT_VIEWPORT_APP_HTML = ${JSON.stringify(viewportHtml)};
 export const SCOUT_DECISION_APP_HTML = ${JSON.stringify(decisionHtml)};
+export const SCOUT_BOARD_APP_HTML = ${JSON.stringify(boardHtml)};
 `;
 
 writeFileSync(resolve(dir, "generated-apps.ts"), out, "utf8");
 console.log(
-  `Bundled Scout MCP Apps: flight-tail=${flightTailHtml.length}B, artifacts=${artifactsHtml.length}B, show-preview=${showPreviewHtml.length}B, radar=${radarHtml.length}B, rooms=${roomsHtml.length}B, viewport=${viewportHtml.length}B, decision=${decisionHtml.length}B`,
+  `Bundled Scout MCP Apps: flight-tail=${flightTailHtml.length}B, artifacts=${artifactsHtml.length}B, show-preview=${showPreviewHtml.length}B, radar=${radarHtml.length}B, rooms=${roomsHtml.length}B, viewport=${viewportHtml.length}B, decision=${decisionHtml.length}B, board=${boardHtml.length}B`,
 );

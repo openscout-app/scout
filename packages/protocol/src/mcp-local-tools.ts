@@ -14,6 +14,7 @@ export const SCOUT_MCP_APP_BACKING_TOOLS = [
   "scout_viewport_snapshot",
   "scout_viewport_control",
   "scout_decisions_snapshot",
+  "scout_board_snapshot",
 ] as const;
 
 // The tools in every local coding session. The CLI registers these names and

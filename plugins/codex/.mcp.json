@@ -9,7 +9,7 @@
         "mcp"
       ],
       "env": {
-        "OPENSCOUT_MCP_PROFILE": "default,chat,routing,operator,board"
+        "OPENSCOUT_MCP_PROFILE": "default,chat,routing,operator,tasks"
       }
     }
   }

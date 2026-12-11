@@ -13,9 +13,9 @@
   "keywords": ["openscout", "mcp", "mcp-apps", "agents", "mesh", "local-first"],
   "hostedChatUrl": "https://chat.openscout.app/mcp",
   "profiles": {
-    "ui": "default,chat,routing,operator,apps",
-    "cli": "default,chat,routing,operator",
-    "codex": "default,chat,routing,operator,board"
+    "ui": "default,chat,routing,operator,apps,tasks",
+    "cli": "default,chat,routing,operator,tasks",
+    "codex": "default,chat,routing,operator,tasks"
   },
   "suggestedPrompts": [
     "Show me Scout Radar across all my mesh hosts and peek any active sessions",
@@ -25,8 +25,8 @@
   ],
   "codex": {
     "displayName": "Scout",
-    "shortDescription": "Your agents' mesh and task board, in Codex",
-    "longDescription": "Ask agents on this machine and your other machines for work, follow it, and see a live board inline: what's in flight, what's blocked, and what's done. With no board running, /board shows a demo board.",
+    "shortDescription": "Your agents' mesh and Scout's board, in Codex",
+    "longDescription": "Ask agents on this machine and your other machines for work and follow it. /board shows Scout's board inline: each task in its column, who holds it and for how long, and its active flight. Take, renew and give back tasks under a lease.",
     "category": "Productivity",
     "capabilities": [
       "Interactive",
@@ -36,8 +36,8 @@
     "brandColor": "#0a0a0a",
     "defaultPrompt": [
       "Show my board",
-      "What's blocked on #work?",
-      "Show the demo board"
+      "Which tasks are free to pick up?",
+      "Take the next free task"
     ]
   }
 }

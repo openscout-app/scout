@@ -13,7 +13,7 @@
         "mcp"
       ],
       "environment": {
-        "OPENSCOUT_MCP_PROFILE": "default,chat,routing,operator"
+        "OPENSCOUT_MCP_PROFILE": "default,chat,routing,operator,tasks"
       },
       "enabled": true
     }

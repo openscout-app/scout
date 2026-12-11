@@ -8,6 +8,6 @@ mcp_servers:
     command: "scout"
     args: ["mcp"]
     env:
-      OPENSCOUT_MCP_PROFILE: "default,chat,routing,operator"
+      OPENSCOUT_MCP_PROFILE: "default,chat,routing,operator,tasks"
     timeout: 120
     connect_timeout: 30

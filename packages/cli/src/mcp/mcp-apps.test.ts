@@ -13,6 +13,7 @@ import {
   truncatePrompt,
   readSafeArtifactPreview,
   SCOUT_ARTIFACTS_APP_URI,
+  SCOUT_BOARD_APP_URI,
   SCOUT_DECISION_APP_URI,
   SCOUT_FLIGHT_TAIL_APP_URI,
   SCOUT_MCP_APP_MIME_TYPE,
@@ -150,7 +151,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
     }
   });
 
-  test("registers all seven ui:// apps, inline tool bindings, and app-only snapshot/control tools", async () => {
+  test("registers all eight ui:// apps, inline tool bindings, and app-only snapshot/control tools", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "scout-mcp-apps-"));
     const sampleFile = join(tempDir, "scene1.html");
     writeFileSync(sampleFile, "<div>Scout preview</div>", "utf8");
@@ -198,6 +199,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       const uris = resources.resources.map((r) => r.uri).sort();
       expect(uris).toEqual([
         SCOUT_ARTIFACTS_APP_URI,
+        SCOUT_BOARD_APP_URI,
         SCOUT_DECISION_APP_URI,
         SCOUT_FLIGHT_TAIL_APP_URI,
         SCOUT_RADAR_APP_URI,
@@ -256,6 +258,11 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       const decisionDoc = await client.readResource({ uri: SCOUT_DECISION_APP_URI });
       expect(String((decisionDoc.contents[0] as any)?.text ?? "")).toContain("Operator Decisions");
 
+      const boardDoc = await client.readResource({ uri: SCOUT_BOARD_APP_URI });
+      const boardHtml = String((boardDoc.contents[0] as any)?.text ?? "");
+      expect(boardHtml).toContain("Scout Board");
+      expect(boardHtml).toContain("scout_board_snapshot");
+
       const tools = await client.listTools();
       const byName = new Map(tools.tools.map((t) => [t.name, t]));
 
@@ -300,6 +307,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         "scout_viewport_snapshot",
         "scout_viewport_control",
         "scout_decisions_snapshot",
+        "scout_board_snapshot",
       ]) {
         expect((byName.get(appTool)?._meta as any)?.ui?.visibility).toEqual(["app"]);
       }

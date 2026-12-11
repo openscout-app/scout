@@ -115,10 +115,16 @@ export function scoutBrokerConversationTitlePath(conversationId: string): string
 }
 
 /** One board's columns and cards. `default` names the runtime's default lifecycle. */
-export function scoutBrokerBoardPath(boardId: string, query: { closedSince?: number; limit?: number } = {}): string {
+export function scoutBrokerBoardPath(
+  boardId: string,
+  query: { closedSince?: number; limit?: number; perColumn?: number; column?: string; cursor?: string } = {},
+): string {
   const search = new URLSearchParams();
   if (query.closedSince !== undefined) search.set("closedSince", String(query.closedSince));
   if (query.limit !== undefined) search.set("limit", String(query.limit));
+  if (query.perColumn !== undefined) search.set("perColumn", String(query.perColumn));
+  if (query.column !== undefined) search.set("column", query.column);
+  if (query.cursor !== undefined) search.set("cursor", query.cursor);
   const q = search.toString();
   return `${scoutBrokerPaths.v1.boards}/${encodeURIComponent(boardId)}${q ? `?${q}` : ""}`;
 }
