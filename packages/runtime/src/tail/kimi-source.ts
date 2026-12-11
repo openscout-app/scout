@@ -1,7 +1,8 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
+import { discoveryDirectoryEntries } from "./discovery-directory.js";
 import {
   buildParentChain,
   classifyAttribution,
@@ -138,18 +139,12 @@ export async function discoverKimiProcesses(): Promise<DiscoveredProcess[]> {
 }
 
 function walkRecentKimiWireFiles(root: string, scope: TailDiscoveryScope): TranscriptFileStat[] {
-  if (!existsSync(root)) return [];
   const cutoff = Date.now() - discoveryWindowMs(scope);
   const found: TranscriptFileStat[] = [];
   const stack = [root];
   while (stack.length > 0) {
     const directory = stack.pop()!;
-    let entries: string[] = [];
-    try {
-      entries = readdirSync(directory);
-    } catch {
-      continue;
-    }
+    const entries = discoveryDirectoryEntries(directory);
     for (const entry of entries) {
       const path = join(directory, entry);
       let stats;

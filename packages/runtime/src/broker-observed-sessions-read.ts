@@ -8,7 +8,11 @@ const harnessAliases = new Map([["claude-code", "claude"], ["claude-stream-json"
 export const observedHarness = (value: string): string => harnessAliases.get(value) ?? value;
 const valid = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 1024 && !/[\x00-\x1f]/u.test(value);
 export class ObservedSessionReadError extends Error {
-  constructor(public status: number, public code: string, public candidates: unknown[] = [], public candidatesTruncated = false) { super(code); }
+  constructor(public status: number, public code: string, public candidates: unknown[] = [], public candidatesTruncated = false, public hint?: string) { super(code); }
+  response() {
+    return { status: this.status, body: { error: this.code, ...(this.hint ? { hint: this.hint } : {}),
+      ...(this.candidates.length ? { candidates: this.candidates, candidatesTruncated: this.candidatesTruncated } : {}) } };
+  }
 }
 export type ObservedSessionReadDeps = {
   nodeId: string; readCache?: () => DiscoverySnapshot; readEndpoints?: () => Record<string, AgentEndpoint>;
@@ -36,19 +40,21 @@ export function buildObservedSessionInventory(deps: ObservedSessionReadDeps, lim
       availability: initialized ? states.get(identity.harness)?.availability ?? "unknown" : "not_scanned", identityConflict: conflict });
     paths.set(key, transcript.transcriptPath);
   }
-  let endpointsAvailable = false;
-  if (deps.readEndpoints) {
-    const endpoints = deps.readEndpoints(); endpointsAvailable = true;
-    let count = 0;
+  let endpoints: Record<string, AgentEndpoint> | undefined;
+  try { endpoints = deps.readEndpoints?.(); } catch { /* Agent links unavailable; exact tuples still work. */ }
+  if (endpoints) {
+    // Join the already-resident endpoint registry to this bounded transcript window.
+    // Unrelated endpoints do not consume observation or link slots.
+    const observedIds = new Set(Array.from(sessions.values(), row => row.identity.nativeSessionId));
     for (const id in endpoints) {
       if (!Object.hasOwn(endpoints, id)) continue;
-      if (++count > 2_000) { truncated = true; break; }
       const endpoint = endpoints[id];
       if (endpoint.nodeId !== deps.nodeId || !valid(endpoint.agentId)) continue;
       // A session Scout resumed keeps the harness's own id in metadata, so
       // match every id the endpoint answers to, not only its sessionId.
-      const nativeIds = new Set([endpoint.sessionId, endpoint.metadata?.nativeSessionId, endpoint.metadata?.externalSessionId].filter(valid));
-      for (const nativeSessionId of nativeIds) {
+      const metadata = endpoint.metadata;
+      for (const nativeSessionId of [endpoint.sessionId, metadata?.nativeSessionId, metadata?.externalSessionId, metadata?.threadId, metadata?.observedSessionId]) {
+        if (typeof nativeSessionId !== "string" || !observedIds.has(nativeSessionId)) continue;
         const row = sessions.get(observedSessionKey({ nodeId: deps.nodeId, harness: observedHarness(endpoint.harness), nativeSessionId }));
         if (!row || row.links.some(link => link.id === endpoint.agentId && link.kind === "agent")) continue;
         if (row.links.length >= 8) { truncated = true; continue; }
@@ -57,12 +63,36 @@ export function buildObservedSessionInventory(deps: ObservedSessionReadDeps, lim
     }
   }
   const ordered = [...sessions.values()].sort((a, b) => observedSessionKey(a.identity).localeCompare(observedSessionKey(b.identity)));
-  const availability = !initialized ? "not_scanned" : sourceStates.length && sourceStates.every(s => s.availability === "available") ? "available"
-    : sourceStates.length && sourceStates.every(s => s.availability === "unavailable") ? "unavailable" : "partial";
+  const availability = !initialized ? "not_scanned" : sourceStates.every(s => s.availability === "available") ? "available"
+    : sourceStates.every(s => s.availability === "unavailable") ? "unavailable" : "partial";
   return { schema: "scout.observed-sessions/v1", nodeId: deps.nodeId, scannedAt: initialized ? cached.generatedAt : null,
     availability, sources: sourceStates, sessions: ordered.slice(0, limit),
     coverage: { kind: "cached_window", scope: cached.readStatus?.scope ?? null, truncated: truncated || ordered.length > limit,
-      links: { agents: endpointsAvailable ? "available" : "unavailable", conversations: "unsupported", terminals: "unsupported" } } };
+      links: { agents: endpoints ? "available" : "unavailable", conversations: "unsupported", terminals: "unsupported" } } };
+}
+
+const exactSessionHint = "Use the nodeId, harness and nativeSessionId from `scout radar --all --json` on the target host.";
+const missingSessionHint = "No matching session in the observed window. " + exactSessionHint
+  + " For an ask receipt, `scout status <flightId>` shows the ask even without a linked transcript.";
+
+/** Unsupported domains are not selectors. An unread supported domain, however,
+ * can hide a ref collision. Exact tuples do not need agent links. */
+function coverageGaps(inventory: ObservedSessionInventory, byRef: boolean): string[] {
+  const gaps = inventory.sources.filter(s => s.availability !== "available").map(s => `${s.harness}: ${s.availability}`);
+  if (!gaps.length && inventory.availability !== "available") gaps.push(`inventory: ${inventory.availability}`);
+  if (inventory.coverage.truncated) gaps.push("cached window: truncated");
+  if (byRef && inventory.coverage.links.agents === "unavailable") gaps.push("agent links: unavailable");
+  return gaps;
+}
+
+function incompleteLookup(code: string, gaps: string[]) {
+  return new ObservedSessionReadError(503, code, [], false, `Incomplete coverage (${gaps.join(", ")}). ${exactSessionHint}`);
+}
+
+export function missingObservedSession(inventory: ObservedSessionInventory, byRef: boolean) {
+  const gaps = coverageGaps(inventory, byRef);
+  return gaps.length ? incompleteLookup("session_inventory_unavailable", gaps)
+    : new ObservedSessionReadError(404, "session_not_observed", [], false, missingSessionHint);
 }
 
 /** A complete bounded lookup never silently picks between unlike identity kinds. */
@@ -79,22 +109,22 @@ export function selectObservedSession(inventory: ObservedSessionInventory, url: 
       if (candidates.length >= 128) break;
     }
     if (candidates.length > 1) throw new ObservedSessionReadError(409, "ambiguous_session_ref", candidates, candidates.length >= 128);
-    // Missing link domains or failed/bounded source reads cannot prove that a
-    // single visible match is globally unique. Exact tuples remain usable.
-    if (inventory.coverage.truncated || inventory.availability !== "available" || Object.values(inventory.coverage.links).some(status => status !== "available")) throw new ObservedSessionReadError(503, "session_lookup_incomplete");
-    matches = candidates.length ? inventory.sessions.filter(row => observedSessionKey(row.identity) === observedSessionKey(candidates[0].identity)) : [];
+    if (!candidates.length) throw missingObservedSession(inventory, true);
+    const gaps = coverageGaps(inventory, true);
+    if (gaps.length) throw incompleteLookup("session_lookup_incomplete", gaps);
+    matches = inventory.sessions.filter(row => observedSessionKey(row.identity) === observedSessionKey(candidates[0].identity));
   } else {
     if (![nodeId, harness, nativeSessionId].every(valid)) throw new ObservedSessionReadError(400, "invalid_session_selector");
     matches = inventory.sessions.filter(row => row.identity.nodeId === nodeId && row.identity.harness === observedHarness(harness!) && row.identity.nativeSessionId === nativeSessionId);
   }
-  if (!matches.length) throw new ObservedSessionReadError(inventory.availability === "available" && !inventory.coverage.truncated ? 404 : 503,
-    inventory.availability === "available" && !inventory.coverage.truncated ? "session_not_observed" : "session_inventory_unavailable");
+  if (!matches.length) throw missingObservedSession(inventory, false);
   const row = matches[0];
   if (row.identityConflict) throw new ObservedSessionReadError(409, "ambiguous_session_identity", matches.map(row => ({ kind: "observed_session", identity: row.identity })));
   // Readers that open the transcript file themselves (brief, materials) can
   // serve a remembered session when the last scan was indeterminate
   // ("unknown"); a failed scan ("unavailable") never falls back to the file.
-  if (row.availability !== "available" && !(options.allowStaleSource && row.availability === "unknown")) throw new ObservedSessionReadError(503, "session_source_unavailable");
+  if (row.availability !== "available" && !(options.allowStaleSource && row.availability === "unknown")) throw new ObservedSessionReadError(503, "session_source_unavailable", [], false,
+    `${row.identity.harness}: ${row.availability}. Check that Scout can read the harness transcript directory.`);
   return row;
 }
 
@@ -108,7 +138,7 @@ export function readObservedSessions(deps: ObservedSessionReadDeps, url: URL, re
     const inventory = deps.nameSessions ? deps.nameSessions(built) : built;
     return { status: 200, body: resolve ? { schema: "scout.observed-session/v1", session: selectObservedSession(inventory, url) } : inventory };
   } catch (error) {
-    return error instanceof ObservedSessionReadError ? { status: error.status, body: { error: error.code, ...(error.candidates.length ? { candidates: error.candidates, candidatesTruncated: error.candidatesTruncated } : {}) } }
-      : { status: 503, body: { error: "session_inventory_unavailable" } };
+    return error instanceof ObservedSessionReadError ? error.response()
+      : { status: 503, body: { error: "session_inventory_unavailable", hint: "Cannot read the cached session inventory. Check the runtime log on the target host." } };
   }
 }

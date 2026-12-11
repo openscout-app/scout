@@ -123,8 +123,10 @@ describe("tail transcript sources", () => {
       expect(await peek(url)).toMatchObject({ status: 200, body: { goal: "Review the frame" } });
 
       rmSync(root, { recursive: true });
-      await refresh();
-      expect((await peek(url)).status).toBe(503);
+      expect((await refresh()).readStatus?.sources[0]?.availability).toBe("available"); // No install.
+      writeFileSync(root, "not a directory");
+      expect((await refresh()).readStatus?.sources[0]?.availability).toBe("unavailable");
+      expect(await peek(url)).toMatchObject({ status: 503, body: { hint: expect.stringContaining("claude: unavailable") } });
     } finally {
       tail.resetDiscovery();
       tail.clearWatchers();

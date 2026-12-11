@@ -1,7 +1,8 @@
-import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from "node:fs";
+import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
+import { discoveryDirectoryEntries } from "./discovery-directory.js";
 import {
   buildParentChain,
   classifyAttribution,
@@ -63,8 +64,7 @@ function discoveryLimit(scope: TailDiscoveryScope): number {
 function cursorProcessMonitorRoots(): string[] {
   const explicit = process.env.OPENSCOUT_TAIL_CURSOR_PROCESS_MONITOR_ROOT;
   if (explicit?.trim()) return [explicit.trim()];
-  return [join(homedir(), "Library", "Application Support", "Cursor", "process-monitor")]
-    .filter((root) => existsSync(root));
+  return [join(homedir(), "Library", "Application Support", "Cursor", "process-monitor")];
 }
 
 function isCursorProcess(command: string): boolean {
@@ -159,12 +159,7 @@ function firstCursorMonitorRecord(filePath: string): Record<string, unknown> | n
 function walkRecentMonitorLogs(root: string, scope: TailDiscoveryScope): TranscriptFileStat[] {
   const cutoff = Date.now() - discoveryWindowMs(scope);
   const found: TranscriptFileStat[] = [];
-  let entries: string[] = [];
-  try {
-    entries = readdirSync(root);
-  } catch {
-    return [];
-  }
+  const entries = discoveryDirectoryEntries(root);
   for (const entry of entries) {
     if (!entry.endsWith(".log")) continue;
     const path = join(root, entry);

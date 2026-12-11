@@ -6,9 +6,10 @@
  * processes to discover.
  */
 
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
+import { discoveryDirectoryEntries } from "./discovery-directory.js";
 import { resolveManagedAgentsMirrorRoot, type ManagedAgentsSessionMeta } from "../hub/state.js";
 import { formatToolCall, formatToolResult } from "./tool-format.js";
 import type {
@@ -82,11 +83,14 @@ function transcriptFor(path: string, mtimeMs: number, size: number): DiscoveredT
 
 function listMirrorFiles(root: string): Array<{ path: string; mtimeMs: number; size: number }> {
   const found: Array<{ path: string; mtimeMs: number; size: number }> = [];
-  let labels: string[] = [];
-  try { labels = readdirSync(root); } catch { return found; }
+  const labels = discoveryDirectoryEntries(root);
   for (const label of labels) {
     let names: string[] = [];
-    try { names = readdirSync(join(root, label)); } catch { continue; }
+    try { names = discoveryDirectoryEntries(join(root, label)); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOTDIR") continue; // Not a label directory.
+      throw error;
+    }
     for (const name of names) {
       if (!name.endsWith(".jsonl")) continue;
       const path = join(root, label, name);
@@ -101,7 +105,7 @@ function listMirrorFiles(root: string): Array<{ path: string; mtimeMs: number; s
 
 function discoverManagedAgentsTranscripts(scope: TailDiscoveryScope): DiscoveredTranscript[] {
   const root = mirrorRoot();
-  if (!root || !existsSync(root)) return [];
+  if (!root) return [];
   const cutoff = Date.now() - WINDOW_MS[scope];
   return listMirrorFiles(root)
     .filter((file) => file.mtimeMs >= cutoff)

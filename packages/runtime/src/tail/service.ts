@@ -1253,8 +1253,8 @@ async function refreshDiscoveryPass(
     let transcriptAvailability: "available" | "unavailable" | "unknown" = "unavailable";
     try {
       transcripts = await source.discoverTranscripts(processes, scope);
-      transcriptAvailability = source.discoveryAvailability?.() ?? (transcripts.length ? "available" : "unknown");
-      successfullyScannedSources.add(source.name);
+      transcriptAvailability = source.discoveryAvailability?.() ?? "available";
+      if (transcriptAvailability === "available") successfullyScannedSources.add(source.name);
     } catch {
       transcripts = [];
     }

@@ -1,7 +1,8 @@
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { closeSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, sep } from "node:path";
 
+import { discoveryDirectoryEntries } from "./discovery-directory.js";
 import {
   buildParentChain,
   classifyAttribution,
@@ -78,8 +79,7 @@ function messagesPerSession(): number {
 function opencodeStorageRoots(): string[] {
   const explicit = process.env.OPENSCOUT_TAIL_OPENCODE_STORAGE_ROOT;
   if (explicit?.trim()) return [explicit.trim()];
-  return [join(homedir(), ".local", "share", "opencode", "storage")]
-    .filter((root) => existsSync(root));
+  return [join(homedir(), ".local", "share", "opencode", "storage")];
 }
 
 function isOpenCodeProcess(command: string): boolean {
@@ -192,12 +192,7 @@ function walkRecentSessionFiles(root: string, scope: TailDiscoveryScope): Transc
   const stack = [join(root, "session")];
   while (stack.length > 0) {
     const dir = stack.pop()!;
-    let entries: string[] = [];
-    try {
-      entries = readdirSync(dir);
-    } catch {
-      continue;
-    }
+    const entries = discoveryDirectoryEntries(dir);
     for (const entry of entries) {
       const path = join(dir, entry);
       let stats;
@@ -220,26 +215,20 @@ function walkRecentSessionFiles(root: string, scope: TailDiscoveryScope): Transc
 function walkRecentMessageSessionFiles(root: string, scope: TailDiscoveryScope): TranscriptFileStat[] {
   const cutoff = Date.now() - discoveryWindowMs(scope);
   const messageRoot = join(root, "message");
-  let sessionDirs: string[] = [];
-  try {
-    sessionDirs = readdirSync(messageRoot);
-  } catch {
-    return [];
-  }
+  const sessionDirs = discoveryDirectoryEntries(messageRoot);
 
   const found = new Map<string, TranscriptFileStat>();
   for (const sessionId of sessionDirs) {
     const dir = join(messageRoot, sessionId);
-    let entries: string[] = [];
     let messageDirectoryMtime = 0;
     try {
       const stats = statSync(dir);
       if (!stats.isDirectory()) continue;
       messageDirectoryMtime = stats.mtimeMs;
-      entries = readdirSync(dir);
     } catch {
       continue;
     }
+    const entries = discoveryDirectoryEntries(dir);
 
     let latestDependencyMtime = messageDirectoryMtime;
     let dependencySize = entries.length;

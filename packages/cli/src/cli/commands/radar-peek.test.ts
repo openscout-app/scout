@@ -254,6 +254,9 @@ describe("runtime-read radar and brief helpers", () => {
         return Response.json(radar);
       }
       if (url.pathname === "/v1/observed-sessions/brief") {
+        if (url.searchParams.get("ref") === "unlinked") {
+          return Response.json({ error: "session_inventory_unavailable", hint: "Incomplete coverage (codex: unavailable). Check the transcript directory." }, { status: 503 });
+        }
         if (url.searchParams.get("ref") === "ambiguous") {
           return Response.json({ error: "ambiguous_session_ref" }, { status: 409 });
         }
@@ -286,6 +289,9 @@ describe("runtime-read radar and brief helpers", () => {
 
     await expect(readObservedSessionBrief(context, { ref: "ambiguous" })).rejects.toThrow(
       "HTTP 409 ambiguous_session_ref",
+    );
+    await expect(readObservedSessionBrief(context, { ref: "unlinked" })).rejects.toThrow(
+      "HTTP 503 session_inventory_unavailable (Incomplete coverage (codex: unavailable). Check the transcript directory.)",
     );
   });
 });

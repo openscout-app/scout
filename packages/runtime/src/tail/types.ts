@@ -201,7 +201,7 @@ export type AnyTranscriptSource = TranscriptSource<ParsedTailEvents>;
 
 export interface TranscriptSource<LineEvents extends ParsedTailEvents = TailEvent | null> {
   readonly name: string;
-  /** Empty legacy adapters can hide IO failures; only an explicit report proves empty. */
+  /** Override the status of a completed scan. Throw for an unreadable source; an empty result is otherwise covered. */
   discoveryAvailability?: () => "available" | "unavailable" | "unknown";
   discoverProcesses(): Promise<DiscoveredProcess[]> | DiscoveredProcess[];
   discoverTranscripts(

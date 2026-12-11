@@ -1,7 +1,8 @@
-import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from "node:fs";
+import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, relative } from "node:path";
 
+import { discoveryDirectoryEntries } from "./discovery-directory.js";
 import {
   buildParentChain,
   classifyAttribution,
@@ -83,12 +84,7 @@ function projectsRoot(): string {
 }
 
 function listJsonlFiles(dir: string): string[] {
-  let entries: string[] = [];
-  try {
-    entries = readdirSync(dir);
-  } catch {
-    return [];
-  }
+  const entries = discoveryDirectoryEntries(dir);
   return entries.filter((entry) => entry.endsWith(".jsonl"));
 }
 
@@ -200,12 +196,7 @@ function listRecentPiProjectTranscripts(
 ): TranscriptFileStat[] {
   const cutoff = Date.now() - discoveryWindowMs(scope);
   const found: TranscriptFileStat[] = [];
-  let projectDirs: string[] = [];
-  try {
-    projectDirs = readdirSync(root);
-  } catch {
-    return [];
-  }
+  const projectDirs = discoveryDirectoryEntries(root);
 
   for (const entry of projectDirs) {
     const projectDir = join(root, entry);
@@ -267,7 +258,6 @@ export async function discoverPiProcesses(): Promise<DiscoveredProcess[]> {
 
 function discoverPiTranscripts(scope: TailDiscoveryScope): DiscoveredTranscript[] {
   const root = projectsRoot();
-  if (!existsSync(root)) return [];
   return listRecentPiProjectTranscripts(root, scope).map((file) => {
     const meta = readPiMetadata(file);
     const cwd = meta.cwd ?? fallbackCwdForPath(file.path);

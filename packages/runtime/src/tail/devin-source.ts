@@ -1,9 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { createRequire } from "node:module";
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
+import { discoveryDirectoryEntries } from "./discovery-directory.js";
 import {
   buildParentChain,
   classifyAttribution,
@@ -255,12 +256,7 @@ function loadSessionMetadata(dbPath: string): Map<string, DevinSessionMeta> {
 
 function listRecentTranscriptFiles(root: string, scope: TailDiscoveryScope): TranscriptFileStat[] {
   const cutoff = Date.now() - discoveryWindowMs(scope);
-  let entries: string[] = [];
-  try {
-    entries = readdirSync(root);
-  } catch {
-    return [];
-  }
+  const entries = discoveryDirectoryEntries(root);
 
   const found: TranscriptFileStat[] = [];
   for (const entry of entries) {
@@ -282,7 +278,6 @@ function listRecentTranscriptFiles(root: string, scope: TailDiscoveryScope): Tra
 
 function discoverDevinTranscripts(scope: TailDiscoveryScope): DiscoveredTranscript[] {
   const root = transcriptsRoot();
-  if (!existsSync(root)) return [];
   const sessionMeta = loadSessionMetadata(sessionsDbPath());
   return listRecentTranscriptFiles(root, scope).map((file) => {
     const sessionId = peekSessionId(file.path) ?? sessionIdFromPath(file.path);

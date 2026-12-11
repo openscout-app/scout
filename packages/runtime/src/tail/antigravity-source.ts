@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
+import { emptyIfMissing } from "./discovery-directory.js";
 import {
   parseAntigravityQuestions,
   unwrapAntigravityToolArgs,
@@ -113,9 +114,11 @@ function discover(_processes: DiscoveredProcess[], scope: TailDiscoveryScope = "
   const byId = new Map<string, DiscoveredTranscript>();
   for (const root of dataRoots()) {
     const brain = join(root, "brain");
-    if (!existsSync(brain)) continue;
+    let entries;
+    try { entries = readdirSync(brain, { withFileTypes: true }); }
+    catch (error) { entries = emptyIfMissing(error); }
     const rows: DiscoveredTranscript[] = [];
-    for (const entry of readdirSync(brain, { withFileTypes: true })) {
+    for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       const row = transcript(root, entry.name);
       if (row && row.mtimeMs >= cutoff) rows.push(row);
