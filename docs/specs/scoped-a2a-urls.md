@@ -100,29 +100,37 @@ authorization keys:
 ## Broker defense-in-depth
 
 Even after the edge validates a request, `BrokerA2AService`
-(`packages/runtime/src/broker-a2a-service.ts`) independently enforces:
+(`packages/runtime/src/broker-a2a-service.ts`) requires a discriminated
+`BrokerA2ARemoteCallContext` (`kind: "remote"`) and independently enforces:
 
-- **Scope re-verification:** Non-`machine` calls are refused (`-32001`) unless
-  the target agent locally carries a valid `AgentExposurePolicy` matching the
-  inbound scope, `workloadId`, and `teamId` (for `team` scope).
+- **Exact scope, workload, and `can()` re-verification:** Non-`machine` calls
+  require complete verified identity (`callerPrincipalId`, immutable
+  `verifiedWorkloadId`, `principal`, and `verifiedTeamId` for `team` scope),
+  verify the target agent's local `AgentExposurePolicy`, and invoke
+  `evaluateScopedA2AAccess` (`can()`). Any mismatch or missing field fails
+  closed (`-32001`).
 - **Roster isolation:** Non-`machine` card requests without a specific agent ID
   never return the local broker roster. Edge-projected cards strip local
-  filesystem paths, selectors, and harness/transport hints and emit WAG + OAuth
-  2.1 `securitySchemes`.
-- **Strict `read-own` task isolation:** `GetTask`, `ListTasks`, and `CancelTask`
-  verify `callerPrincipalId` ownership and return `-32001` for tasks owned by
-  another caller.
-- **Provenance and posture stamping:** Verified `callerPrincipalId` overrides
-  any caller-supplied requester metadata; `team` and `global` tasks are stamped
-  with `untrustedExternalContent: true` and the target's `posture`
-  (`read-only`, `approve-on-effect`, `sandboxed`, or `auto`). Remote callers
-  never inherit local operator approval.
+  filesystem paths, selectors, and harness/transport hints and emit only the
+  implemented WAG (`oauth-wag+jwt`) `securitySchemes`.
+- **Workload-bound `read-own` task isolation:** `GetTask`, `ListTasks`, and
+  `CancelTask` accept only A2A-origin records matching both
+  `a2aWorkloadId === verifiedWorkloadId` and
+  `a2aCallerPrincipalId === callerPrincipalId`, and re-verify current target
+  policy and `can(..., "read-own")`. Unrelated local flights are excluded and
+  mutable `requesterId` fields are never used for remote ownership.
+- **Provenance, metadata allowlist, and posture guard:** Remote calls never
+  copy arbitrary inbound `params.metadata` into invocation metadata. Verified
+  `callerPrincipalId` overrides requester metadata, `team` and `global` tasks
+  are stamped with `untrustedExternalContent: true` and `a2aExecutionPosture`,
+  and non-`"auto"` postures refuse dispatch (`-32005`) unless the broker
+  provides a `canEnforcePosture` enforcer that confirms enforcement.
 
-## Brokered offline delivery
+## Brokered offline delivery (inbox foundation)
 
 When `offlineQueue === "hub"`, an authenticated `SendMessage` at
 `a2a.openscout.app` persists a durable A2A `Task` in `TASK_STATE_SUBMITTED`
-state and returns immediately even when the target machine is asleep or
-disconnected. The broker dequeues and updates the task when reachable (or wakes
-a sleeping cloud worker), while callers poll `GetTask` under their `read-own`
-scope.
+state and returns immediately. Edge-to-broker authenticated task dequeue,
+result writeback, registry synchronization, and full runtime posture execution
+are follow-up layers; external rollout stays behind the Cloudflare Access
+admission wall until those layers land.

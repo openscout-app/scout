@@ -219,7 +219,8 @@ describe("edge-scoped A2A card projection", () => {
 
     expect(edgeCard.url).toBe("https://a2a.openscout.app/t/acme/reviewer");
     expect(edgeCard.securitySchemes).toHaveProperty("wag");
-    expect(edgeCard.securitySchemes).toHaveProperty("oauth2");
+    // OAuth2 authorizationCode flow is omitted unless explicitly implemented/enabled.
+    expect(edgeCard.securitySchemes).not.toHaveProperty("oauth2");
     expect(edgeCard.supportedInterfaces?.[0]?.tenant).toBe(SAMPLE_WORKLOAD_ID);
     expect(edgeCard.metadata?.scoutWorkloadId).toBe(SAMPLE_WORKLOAD_ID);
     expect(edgeCard.metadata?.scoutExposureScope).toBe("team");

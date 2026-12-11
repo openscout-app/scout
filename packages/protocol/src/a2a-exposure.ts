@@ -472,6 +472,7 @@ export function buildScopedA2ASecuritySchemes(
     tokenEndpoint?: string;
     authorizationOrigin?: string;
     audience?: string;
+    includeOAuth2?: boolean;
   } = {},
 ): {
   securitySchemes: Record<string, unknown>;
@@ -480,33 +481,34 @@ export function buildScopedA2ASecuritySchemes(
   const tokenUrl = options.tokenEndpoint ?? CANONICAL_A2A_TOKEN_ENDPOINT;
   const authOrigin = (options.authorizationOrigin ?? "https://openscout.app").replace(/\/+$/, "");
   const audience = options.audience ?? CANONICAL_A2A_AUDIENCE;
-  return {
-    securitySchemes: {
-      wag: {
-        type: "http",
-        scheme: "bearer",
-        bearerFormat: "oauth-wag+jwt",
-        description: `Short-lived Workload Authorization Grant (RFC 7523 jwt-bearer) exchanged at ${tokenUrl} with aud=${audience} and RFC 8707 resource=${targetUrl}.`,
-      },
-      oauth2: {
-        type: "oauth2",
-        description: `OAuth 2.1 authorization code with PKCE bound to RFC 8707 resource=${targetUrl}.`,
-        flows: {
-          authorizationCode: {
-            authorizationUrl: `${authOrigin}/oauth/authorize`,
-            tokenUrl,
-            scopes: {
-              "a2a:discover": "Fetch scoped A2A Agent Card metadata",
-              "a2a:request": "Submit A2A tasks to this target",
-              "a2a:read-own": "Read or cancel tasks you submitted to this target",
-            },
+  const securitySchemes: Record<string, unknown> = {
+    wag: {
+      type: "http",
+      scheme: "bearer",
+      bearerFormat: "oauth-wag+jwt",
+      description: `Short-lived Workload Authorization Grant (RFC 7523 jwt-bearer) exchanged at ${tokenUrl} with aud=${audience} and RFC 8707 resource=${targetUrl}.`,
+    },
+  };
+  const security: Array<Record<string, string[]>> = [
+    { wag: ["a2a:request", "a2a:read-own"] },
+  ];
+  if (options.includeOAuth2) {
+    securitySchemes.oauth2 = {
+      type: "oauth2",
+      description: `OAuth 2.1 authorization code with PKCE bound to RFC 8707 resource=${targetUrl}.`,
+      flows: {
+        authorizationCode: {
+          authorizationUrl: `${authOrigin}/oauth/authorize`,
+          tokenUrl,
+          scopes: {
+            "a2a:discover": "Fetch scoped A2A Agent Card metadata",
+            "a2a:request": "Submit A2A tasks to this target",
+            "a2a:read-own": "Read or cancel tasks you submitted to this target",
           },
         },
       },
-    },
-    security: [
-      { wag: ["a2a:request", "a2a:read-own"] },
-      { oauth2: ["a2a:request", "a2a:read-own"] },
-    ],
-  };
+    };
+    security.push({ oauth2: ["a2a:request", "a2a:read-own"] });
+  }
+  return { securitySchemes, security };
 }
