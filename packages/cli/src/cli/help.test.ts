@@ -64,3 +64,22 @@ test("news uses FYI and help never teaches positional recipients", () => {
   expect(help).not.toContain("scout @agent");
   expect(help).not.toContain("current ask state");
 });
+
+test("grouped detail help includes work swarms and every primary command", () => {
+  const compact = renderScoutHelp("test", false);
+  expect(compact).toContain("  work");
+  expect(compact).toContain("scout work --swarm");
+
+  const detail = renderScoutHelp("test", true);
+  for (const heading of [
+    "Coordinate & Swarms:",
+    "Observe & Inspect:",
+    "Communication & Artifacts:",
+    "Crew, Sessions & Worktrees:",
+    "Automation, Boards & Desktop:",
+    "Setup, Mesh & Runtime:",
+  ]) {
+    expect(detail).toContain(heading);
+  }
+  expect(detail).not.toContain("  Other:\n");
+});

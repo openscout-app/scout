@@ -1,4 +1,7 @@
+import { execSystemFile } from "./system-probes/exec.js";
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync, realpathSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   deriveWorkPlanTitle,
   deriveWorkTopology,
@@ -41,6 +44,8 @@ const PROFILE_DEFAULT_HARNESS: Record<string, string> = {
   oc: "opencode",
 };
 
+const gitWorktreeTimeoutMs = 30_000;
+
 interface PersistedWorkPlanParams {
   version: 1;
   kind: "work_plan";
@@ -48,11 +53,14 @@ interface PersistedWorkPlanParams {
   title: string;
   brief: string;
   projectPath: string;
+  baseSha?: string | null;
   requesterId: string;
   requestId: string | null;
   requestFingerprint: string;
   workers: WorkPlanResolvedWorker[];
   synthesizer: WorkPlanResolvedWorker | null;
+  concurrency?: number | null;
+  useWorktrees?: boolean;
   synthesisDispatched: boolean;
   failed: boolean;
   cancelReason: string | null;
@@ -65,6 +73,21 @@ export interface WorkOrchestratorCrewResolution {
   model?: string | null;
   reasoningEffort?: string | null;
   host?: string | null;
+}
+
+export interface PrepareWorkPlanWorktreeInput {
+  runId: string;
+  workerIndex: number;
+  label: string;
+  projectPath: string;
+  baseSha?: string | null;
+  /** When true, verify an already-persisted worktree without recreating it if missing. */
+  verifyOnly?: boolean;
+}
+
+export interface PreparedWorkPlanWorktree {
+  worktreePath: string;
+  branchName: string;
 }
 
 export interface BrokerWorkOrchestratorDeps {
@@ -83,6 +106,7 @@ export interface BrokerWorkOrchestratorDeps {
   resolveCrewRole?: (role: string, projectPath: string) => Promise<WorkOrchestratorCrewResolution | null>;
   listConfiguredCrewRoles?: (projectPath: string) => Promise<WorkOrchestratorCrewResolution[]>;
   listReadyHarnesses?: (projectPath: string) => Promise<string[]>;
+  prepareWorkerWorktree?: (input: PrepareWorkPlanWorktreeInput) => Promise<PreparedWorkPlanWorktree>;
   now?: () => number;
 }
 
@@ -257,6 +281,8 @@ function fingerprintSpec(
     runId: spec.runId?.trim() || null,
     workers: spec.workers ?? null,
     synthesize: spec.synthesize ?? null,
+    ...(mode === "pool" ? { items: spec.items ?? null } : {}),
+    ...(mode === "bakeoff" ? { worktrees: spec.worktrees !== false } : {}),
     concurrency: spec.concurrency ?? null,
     lifecycle: spec.lifecycle?.trim() || null,
     representativePage: spec.representativePage?.trim() || null,
@@ -368,6 +394,170 @@ function buildDeliveryTargetAndExecution(
   };
 }
 
+function sanitizeBranchSegment(value: string): string {
+  const cleaned = value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return cleaned.slice(0, 32) || "worker";
+}
+
+function uniqueRunSegment(runId: string): string {
+  return `${sanitizeBranchSegment(runId)}-${sha256Hex(runId).slice(0, 8)}`;
+}
+
+function previewBakeoffBranchName(runId: string, workerIndex: number, label: string): string {
+  return `scout/bakeoff/${uniqueRunSegment(runId)}/${workerIndex + 1}-${sanitizeBranchSegment(label)}`;
+}
+
+/**
+ * Default git worktree preparer for `--mode bakeoff`.
+ * Creates a sibling linked worktree (never nested inside the repo checkout)
+ * on a collision-resistant branch `scout/bakeoff/<runId>-<hash>/<n>-<label>`.
+ * Verifies repository, branch, and worktree registration before reusing an
+ * existing path on retry.
+ */
+export function createGitBakeoffWorktreePreparer(): (
+  input: PrepareWorkPlanWorktreeInput,
+) => Promise<PreparedWorkPlanWorktree> {
+  return async (input: PrepareWorkPlanWorktreeInput): Promise<PreparedWorkPlanWorktree> => {
+    const { stdout: topLevelStdout } = await execSystemFile(
+      "git",
+      ["-C", input.projectPath, "rev-parse", "--show-toplevel"],
+      { timeoutMs: gitWorktreeTimeoutMs },
+    );
+    const gitRoot = topLevelStdout.trim();
+    if (!gitRoot) {
+      throw new Error(`Project path "${input.projectPath}" is not inside a git repository.`);
+    }
+
+    const { stdout: commonDirStdout } = await execSystemFile(
+      "git",
+      ["-C", gitRoot, "rev-parse", "--git-common-dir"],
+      { timeoutMs: gitWorktreeTimeoutMs },
+    );
+    const expectedCommonDir = realpathSync(resolve(gitRoot, commonDirStdout.trim()));
+
+    const runSeg = uniqueRunSegment(input.runId);
+    const slug = sanitizeBranchSegment(input.label);
+    const branchName = previewBakeoffBranchName(input.runId, input.workerIndex, input.label);
+    const worktreePath = join(dirname(gitRoot), `${basename(gitRoot)}-bakeoff-${runSeg}-${input.workerIndex + 1}-${slug}`);
+
+    if (existsSync(worktreePath)) {
+      let inside = "";
+      let candidateCommonDir = "";
+      let candidateBranch = "";
+      try {
+        inside = (await execSystemFile("git", ["-C", worktreePath, "rev-parse", "--is-inside-work-tree"], { timeoutMs: gitWorktreeTimeoutMs })).stdout.trim();
+        const rawCommon = (await execSystemFile("git", ["-C", worktreePath, "rev-parse", "--git-common-dir"], { timeoutMs: gitWorktreeTimeoutMs })).stdout.trim();
+        candidateCommonDir = realpathSync(resolve(worktreePath, rawCommon));
+        candidateBranch = (await execSystemFile("git", ["-C", worktreePath, "rev-parse", "--abbrev-ref", "HEAD"], { timeoutMs: gitWorktreeTimeoutMs })).stdout.trim();
+      } catch {
+        throw new Error(`Existing path "${worktreePath}" is not a valid git worktree for branch "${branchName}".`);
+      }
+
+      const { stdout: listStdout } = await execSystemFile("git", ["-C", gitRoot, "worktree", "list", "--porcelain"], { timeoutMs: gitWorktreeTimeoutMs });
+      const realWorktreePath = realpathSync(worktreePath);
+      const registeredPaths = listStdout
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith("worktree "))
+        .map((line) => {
+          const p = line.slice("worktree ".length).trim();
+          try { return realpathSync(p); } catch { return p; }
+        });
+
+      if (
+        inside !== "true"
+        || candidateCommonDir !== expectedCommonDir
+        || candidateBranch !== branchName
+        || !registeredPaths.includes(realWorktreePath)
+      ) {
+        throw new Error(`Existing path "${worktreePath}" is not a registered git worktree for branch "${branchName}".`);
+      }
+      return { worktreePath, branchName };
+    }
+
+    if (input.verifyOnly) {
+      throw new Error(`Persisted git worktree "${worktreePath}" for branch "${branchName}" is missing; refusing to recreate.`);
+    }
+
+    let branchExists = false;
+    try {
+      await execSystemFile("git", ["-C", gitRoot, "show-ref", "--verify", "--quiet", `refs/heads/${branchName}`], { timeoutMs: gitWorktreeTimeoutMs });
+      branchExists = true;
+    } catch {
+      branchExists = false;
+    }
+
+    if (branchExists) {
+      await execSystemFile("git", ["-C", gitRoot, "worktree", "add", worktreePath, branchName], { timeoutMs: gitWorktreeTimeoutMs });
+    } else {
+      const baseRef = input.baseSha?.trim() || "HEAD";
+      await execSystemFile("git", ["-C", gitRoot, "worktree", "add", "-b", branchName, worktreePath, baseRef], { timeoutMs: gitWorktreeTimeoutMs });
+    }
+
+    return { worktreePath, branchName };
+  };
+}
+
+function shortItemLabel(item: string): string {
+  const singleLine = item.replace(/\s+/g, " ").trim();
+  return singleLine.length <= 42 ? singleLine : `${singleLine.slice(0, 39)}...`;
+}
+
+function buildBakeoffWorkerPrompt(brief: string, worker: WorkPlanResolvedWorker, totalWorkers: number): string {
+  const isolationLine = worker.worktreePath && worker.branchName
+    ? `You are running in an isolated git worktree at ${worker.worktreePath} on branch ${worker.branchName}. Commit or leave clean changes in your worktree and report verification results.`
+    : "Work independently without assuming what other contenders are doing. Return your implementation plan, edits, and verification results.";
+  return [
+    brief.trim(),
+    "",
+    `[Scout Bake-Off · Contender ${worker.index + 1}/${totalWorkers} (${worker.label})]`,
+    isolationLine,
+  ].join("\n");
+}
+
+function buildBakeoffJudgePrompt(brief: string, workers: readonly WorkPlanResolvedWorker[]): string {
+  const sections = workers.map((worker, idx) => {
+    const meta = [
+      `status=${worker.state}`,
+      ...(worker.harness ? [`harness=${worker.harness}`] : []),
+      ...(worker.branchName ? [`branch=${worker.branchName}`] : []),
+      ...(worker.worktreePath ? [`worktree=${worker.worktreePath}`] : []),
+    ].join(" ");
+    const body =
+      worker.output?.trim()
+      || worker.summary?.trim()
+      || (worker.error ? `ERROR: ${worker.error}` : "(no output recorded)");
+    return [
+      `### Contender ${idx + 1}: ${worker.label} (${meta})`,
+      body,
+    ].join("\n");
+  });
+
+  return [
+    "You are judging an independent Scout bake-off.",
+    "Compare each contender's solution, trade-offs, and verification evidence side by side, name one recommended winner, and explain why.",
+    "",
+    "## Original Brief",
+    brief.trim(),
+    "",
+    "## Contender Submissions",
+    sections.join("\n\n"),
+  ].join("\n");
+}
+
+function buildPoolItemPrompt(brief: string, worker: WorkPlanResolvedWorker, totalItems: number): string {
+  return [
+    brief.trim(),
+    "",
+    `[Scout Pool · Item ${worker.index + 1}/${totalItems}]`,
+    `Target item: ${worker.item ?? worker.label}`,
+    "Complete this item independently and return a concise summary of what changed or what you found.",
+  ].join("\n");
+}
+
 function buildPanelWorkerPrompt(brief: string, worker: WorkPlanResolvedWorker, totalWorkers: number): string {
   return [
     brief.trim(),
@@ -456,6 +646,7 @@ export class BrokerWorkOrchestrator {
   private readonly inFlightRequests = new Map<string, { fingerprint: string; promise: Promise<WorkStartResponse> }>();
   private readonly startingRuns = new Map<string, Promise<unknown>>();
   private readonly cancelRequestedCounts = new Map<string, number>();
+  private readonly inFlightWorkerDispatches = new Set<string>();
 
   constructor(private readonly deps: BrokerWorkOrchestratorDeps) {
     this.now = deps.now ?? (() => Date.now());
@@ -616,7 +807,7 @@ export class BrokerWorkOrchestrator {
   }
 
   private async autoResolveWorkers(
-    mode: "panel" | "relay",
+    mode: "panel" | "relay" | "bakeoff" | "pool",
     projectPath: string,
     warnings: string[],
   ): Promise<{ workers: WorkPlanResolvedWorker[]; defaultSynthesizer: WorkPlanResolvedWorker | null }> {
@@ -767,13 +958,51 @@ export class BrokerWorkOrchestrator {
 
   private hasUnstartedInitialWork(run: WorkRunRecord, params: PersistedWorkPlanParams): boolean {
     if (run.state !== "active") return false;
-    if (params.mode === "panel") {
+    if (params.mode === "panel" || params.mode === "bakeoff") {
       return params.workers.some((worker) => this.needsWorkerDispatch(worker));
     }
     if (params.mode === "relay") {
       return this.needsWorkerDispatch(params.workers[0]);
     }
+    if (params.mode === "pool") {
+      return params.workers.every((worker) => worker.state === "planned");
+    }
     return false;
+  }
+
+  private workerDispatchKey(runId: string, idx: number): string {
+    return `${runId}:${idx}`;
+  }
+
+  private findPendingPoolDispatchIndices(runId: string, params: PersistedWorkPlanParams): number[] {
+    if (params.mode !== "pool") return [];
+    const cap = Math.max(1, params.concurrency ?? params.workers.length);
+    const strandedQueued: number[] = [];
+    let liveInFlight = 0;
+
+    for (let i = 0; i < params.workers.length; i += 1) {
+      const worker = params.workers[i]!;
+      if (isTerminalWorkerState(worker.state)) continue;
+      const activeDispatch = this.inFlightWorkerDispatches.has(this.workerDispatchKey(runId, i));
+      if (activeDispatch) {
+        liveInFlight += 1;
+      } else if (worker.state === "queued" && !worker.flightId) {
+        strandedQueued.push(i);
+      } else if (worker.state !== "planned") {
+        liveInFlight += 1;
+      }
+    }
+
+    const slotsRemaining = Math.max(0, cap - liveInFlight);
+    if (slotsRemaining === 0) return [];
+
+    const selected: number[] = strandedQueued.slice(0, slotsRemaining);
+    for (let i = 0; i < params.workers.length && selected.length < slotsRemaining; i += 1) {
+      if (params.workers[i]!.state === "planned" && !this.inFlightWorkerDispatches.has(this.workerDispatchKey(runId, i))) {
+        selected.push(i);
+      }
+    }
+    return selected;
   }
 
   private findPendingRelayStageIndex(params: PersistedWorkPlanParams): number {
@@ -788,7 +1017,7 @@ export class BrokerWorkOrchestrator {
   }
 
   private hasPendingPanelSynthesis(params: PersistedWorkPlanParams): boolean {
-    if (params.mode !== "panel") return false;
+    if (params.mode !== "panel" && params.mode !== "bakeoff" && params.mode !== "pool") return false;
     if (!params.workers.every((worker) => isTerminalWorkerState(worker.state))) return false;
     if (!params.workers.some((worker) => worker.state === "completed")) return false;
     if (!params.synthesizer) return true;
@@ -922,6 +1151,8 @@ export class BrokerWorkOrchestrator {
       topology,
       workers,
       synthesizer,
+      ...(params.mode === "pool" ? { concurrency: params.concurrency ?? null } : {}),
+      ...(params.mode === "bakeoff" ? { worktrees: Boolean(params.useWorktrees) } : {}),
       createdAt: run.createdAt,
       updatedAt: run.updatedAt,
     };
@@ -980,10 +1211,14 @@ export class BrokerWorkOrchestrator {
     const reqId = `workplan-${runId}-${worker.stageRole}-${worker.index}`;
     const childTitle =
       worker.stageRole === "synthesizer"
-        ? `Synthesize: ${worker.label}`
-        : mode === "relay"
-          ? `Stage ${worker.stageIndex + 1}: ${worker.label}`
-          : `${worker.label}`;
+        ? (mode === "bakeoff" ? `Judge: ${worker.label}` : `Synthesize: ${worker.label}`)
+        : worker.stageRole === "item"
+          ? `Item ${worker.index + 1}: ${shortItemLabel(worker.item ?? worker.label)}`
+          : mode === "bakeoff"
+            ? `Contender ${worker.index + 1}: ${worker.label}`
+            : mode === "relay"
+              ? `Stage ${worker.stageIndex + 1}: ${worker.label}`
+              : `${worker.label}`;
 
     try {
       const response = await this.deps.acceptDelivery({
@@ -1114,29 +1349,143 @@ export class BrokerWorkOrchestrator {
         });
       }
 
-      const currentWorkers = afterUpsert.params.workers;
+      const afterUpsertParams = afterUpsert.params;
+      const currentWorkers = afterUpsertParams.workers;
       const updatedWorkers = [...currentWorkers];
       const dispatchedIndices = new Set<number>();
 
-      if (mode === "panel") {
+      if (mode === "panel" || mode === "bakeoff") {
         const dispatched = await Promise.all(
           currentWorkers.map(async (worker, idx) => {
             if (!this.needsWorkerDispatch(worker)) return worker;
             if (this.isCancelRequested(runId) || this.deps.runs.getRun(runId)?.state !== "active") return worker;
+
+            let targetWorker = worker;
+            if (mode === "bakeoff" && afterUpsertParams.useWorktrees && this.deps.prepareWorkerWorktree) {
+              try {
+                const prepared = await this.deps.prepareWorkerWorktree({
+                  runId,
+                  workerIndex: idx,
+                  label: targetWorker.label,
+                  projectPath: afterUpsertParams.projectPath,
+                  baseSha: afterUpsertParams.baseSha,
+                  verifyOnly: Boolean(targetWorker.worktreePath),
+                });
+                if (
+                  (targetWorker.worktreePath && targetWorker.worktreePath !== prepared.worktreePath)
+                  || (targetWorker.branchName && targetWorker.branchName !== prepared.branchName)
+                ) {
+                  throw new Error(
+                    `Prepared worktree (${prepared.worktreePath} on ${prepared.branchName}) does not match persisted bake-off checkout (${targetWorker.worktreePath} on ${targetWorker.branchName}).`,
+                  );
+                }
+                const needsPersist =
+                  targetWorker.worktreePath !== prepared.worktreePath
+                  || targetWorker.branchName !== prepared.branchName
+                  || targetWorker.projectPath !== prepared.worktreePath;
+                targetWorker = {
+                  ...targetWorker,
+                  projectPath: prepared.worktreePath,
+                  worktreePath: prepared.worktreePath,
+                  branchName: prepared.branchName,
+                };
+                if (needsPersist) {
+                  // Persist prepared worktree metadata before dispatching so retries verify and reuse the same worktree.
+                  await this.withRunLock(runId, async () => {
+                    const snap = this.deps.runs.getRun(runId);
+                    if (!snap || !isPersistedWorkPlanParams(snap.params)) return;
+                    const next = [...snap.params.workers];
+                    if (next[idx] && !isTerminalWorkerState(next[idx]!.state)) {
+                      next[idx] = {
+                        ...next[idx]!,
+                        projectPath: prepared.worktreePath,
+                        worktreePath: prepared.worktreePath,
+                        branchName: prepared.branchName,
+                      };
+                      this.deps.runs.updateRunParams(runId, { ...snap.params, workers: next } as unknown as Record<string, unknown>);
+                    }
+                  });
+                }
+              } catch (error) {
+                dispatchedIndices.add(idx);
+                return {
+                  ...targetWorker,
+                  state: "failed" as WorkPlanWorkerState,
+                  error: error instanceof Error ? error.message : String(error),
+                  completedAt: this.now(),
+                };
+              }
+            }
+
+            if (this.isCancelRequested(runId) || this.deps.runs.getRun(runId)?.state !== "active") return targetWorker;
             dispatchedIndices.add(idx);
+            const prompt = mode === "bakeoff"
+              ? buildBakeoffWorkerPrompt(brief, targetWorker, currentWorkers.length)
+              : buildPanelWorkerPrompt(brief, targetWorker, currentWorkers.length);
             return this.dispatchWorker(
               runId,
               workId,
               mode,
               requesterId,
-              worker,
-              buildPanelWorkerPrompt(brief, worker, currentWorkers.length),
+              targetWorker,
+              prompt,
               title,
             );
           }),
         );
         for (let i = 0; i < dispatched.length; i += 1) {
           updatedWorkers[i] = dispatched[i]!;
+        }
+      } else if (mode === "pool") {
+        // Reserve initial pool slots under lock AND mark them in-flight BEFORE dispatching,
+        // so an early completion of slot 1 while slot 0's acceptDelivery is still pending
+        // can never double-dispatch slot 0.
+        const initialIndices = await this.withRunLock(runId, async () => {
+          const snap = this.deps.runs.getRun(runId);
+          if (!snap || !isPersistedWorkPlanParams(snap.params) || snap.state !== "active" || this.isCancelRequested(runId)) {
+            return [] as number[];
+          }
+          const picked = this.findPendingPoolDispatchIndices(runId, snap.params);
+          if (picked.length === 0) return picked;
+          const reservedWorkers = [...snap.params.workers];
+          for (const idx of picked) {
+            reservedWorkers[idx] = { ...reservedWorkers[idx]!, state: "queued" };
+            this.inFlightWorkerDispatches.add(this.workerDispatchKey(runId, idx));
+          }
+          this.deps.runs.updateRunParams(runId, { ...snap.params, workers: reservedWorkers } as unknown as Record<string, unknown>);
+          return picked;
+        });
+
+        try {
+          const dispatched = await Promise.all(
+            initialIndices.map(async (idx) => {
+              const worker = currentWorkers[idx]!;
+              if (this.isCancelRequested(runId) || this.deps.runs.getRun(runId)?.state !== "active") {
+                return { idx, worker };
+              }
+              dispatchedIndices.add(idx);
+              const result = await this.dispatchWorker(
+                runId,
+                workId,
+                mode,
+                requesterId,
+                worker,
+                buildPoolItemPrompt(brief, worker, currentWorkers.length),
+                title,
+              );
+              return { idx, worker: result };
+            }),
+          );
+          for (const entry of dispatched) {
+            updatedWorkers[entry.idx] = entry.worker;
+          }
+        } finally {
+          // Released below inside withRunLock once results are persisted (or here on unexpected throw).
+          if (dispatchedIndices.size === 0 && initialIndices.length > 0) {
+            for (const idx of initialIndices) {
+              this.inFlightWorkerDispatches.delete(this.workerDispatchKey(runId, idx));
+            }
+          }
         }
       } else {
         // Relay: dispatch only stage 0 now; subsequent stages advance in onTerminalFlight.
@@ -1160,18 +1509,24 @@ export class BrokerWorkOrchestrator {
       }
 
       return this.withRunLock(runId, async () => {
+        try {
         const current = this.deps.runs.getRun(runId);
         if (!current || !isPersistedWorkPlanParams(current.params)) {
           throw makeHttpError(500, `Work run ${runId} disappeared during startup.`);
         }
 
         // Merge only the dispatched indices without clobbering any flight that already settled
-        // (or any relay stage > 0 that already advanced synchronously).
+        // (or any relay stage > 0 / pool item that already advanced synchronously).
         const mergedWorkers = current.params.workers.map((existingWorker, idx) => {
           if (!dispatchedIndices.has(idx)) return existingWorker;
           if (isTerminalWorkerState(existingWorker.state)) return existingWorker;
           return updatedWorkers[idx]!;
         });
+
+        // Release initial dispatch reservations now that mergedWorkers has live flightIds/states.
+        for (const idx of dispatchedIndices) {
+          this.inFlightWorkerDispatches.delete(this.workerDispatchKey(runId, idx));
+        }
 
         // If cancel() landed while dispatches were in flight, persist newly returned flight IDs
         // and mark cancelled inside the lock so cancel() reconciles and reports every flight.
@@ -1207,9 +1562,11 @@ export class BrokerWorkOrchestrator {
           };
         }
 
-        const allInitialFailed = mode === "panel"
+        const allInitialFailed = mode === "panel" || mode === "bakeoff"
           ? mergedWorkers.every((w) => w.state === "failed")
-          : mergedWorkers[0]?.state === "failed";
+          : mode === "relay"
+            ? mergedWorkers[0]?.state === "failed"
+            : mergedWorkers.every((w) => w.state === "failed");
 
         const nextParams: PersistedWorkPlanParams = {
           ...current.params,
@@ -1227,11 +1584,17 @@ export class BrokerWorkOrchestrator {
             this.now(),
           );
         } else if (
-          mode === "panel"
+          (mode === "panel" || mode === "bakeoff" || mode === "pool")
           && saved.state === "active"
           && mergedWorkers.every((w) => isTerminalWorkerState(w.state))
         ) {
           saved = await this.advanceCompletedPanel(saved, nextParams);
+        } else if (
+          mode === "pool"
+          && saved.state === "active"
+          && this.findPendingPoolDispatchIndices(runId, nextParams).length > 0
+        ) {
+          saved = await this.dispatchPendingPoolSlots(saved, nextParams);
         }
 
         const summary = this.toSummary(saved, saved.params as unknown as PersistedWorkPlanParams);
@@ -1240,6 +1603,11 @@ export class BrokerWorkOrchestrator {
           ...summary,
           ...(warnings.length > 0 ? { warnings } : {}),
         };
+        } finally {
+          for (const idx of dispatchedIndices) {
+            this.inFlightWorkerDispatches.delete(this.workerDispatchKey(runId, idx));
+          }
+        }
       });
     })();
 
@@ -1350,8 +1718,58 @@ export class BrokerWorkOrchestrator {
       const explicitTokens = (spec.workers ?? []).map((w) => w.trim()).filter(Boolean);
       let workers: WorkPlanResolvedWorker[] = [];
       let synthesizer: WorkPlanResolvedWorker | null = null;
+      let concurrency: number | null = null;
+      const useWorktrees = mode === "bakeoff" ? spec.worktrees !== false : false;
 
-      if (explicitTokens.length > 0) {
+      if (mode === "pool") {
+        const items = (spec.items ?? []).map((item) => item.trim()).filter(Boolean);
+        if (items.length === 0) {
+          throw makeHttpError(400, "Pool mode requires at least one item (--items a,b,c or --item <text>).", "pool_requires_items");
+        }
+        if (spec.concurrency !== undefined) {
+          if (!Number.isSafeInteger(spec.concurrency) || spec.concurrency < 1) {
+            throw makeHttpError(400, "Pool concurrency must be a positive integer.", "invalid_concurrency");
+          }
+        }
+        let templates: WorkPlanResolvedWorker[] = [];
+        if (explicitTokens.length > 0) {
+          for (let i = 0; i < explicitTokens.length; i += 1) {
+            templates.push(await this.resolveSingleWorker(explicitTokens[i]!, {
+              index: i,
+              stageRole: "worker",
+              stageIndex: 0,
+              projectPath,
+            }));
+          }
+        } else {
+          const auto = await this.autoResolveWorkers("pool", projectPath, warnings);
+          templates = auto.workers;
+        }
+        concurrency = Math.min(items.length, spec.concurrency ?? Math.max(1, templates.length));
+        workers = items.map((itemText, idx) => {
+          const tpl = templates[idx % templates.length]!;
+          return {
+            ...tpl,
+            index: idx,
+            label: `${tpl.label} #${idx + 1}: ${shortItemLabel(itemText)}`,
+            stageRole: "item",
+            stageIndex: 0,
+            item: itemText,
+            workId: null,
+            invocationId: null,
+            flightId: null,
+            state: "planned",
+          };
+        });
+        if (typeof spec.synthesize === "string" && spec.synthesize.trim()) {
+          synthesizer = await this.resolveSingleWorker(spec.synthesize.trim(), {
+            index: workers.length,
+            stageRole: "synthesizer",
+            stageIndex: 1,
+            projectPath,
+          });
+        }
+      } else if (explicitTokens.length > 0) {
         const stageRole = mode === "relay" ? "stage" : "worker";
         for (let i = 0; i < explicitTokens.length; i += 1) {
           workers.push(await this.resolveSingleWorker(explicitTokens[i]!, {
@@ -1361,7 +1779,7 @@ export class BrokerWorkOrchestrator {
             projectPath,
           }));
         }
-        if (mode === "panel" && typeof spec.synthesize === "string" && spec.synthesize.trim()) {
+        if ((mode === "panel" || mode === "bakeoff") && typeof spec.synthesize === "string" && spec.synthesize.trim()) {
           synthesizer = await this.resolveSingleWorker(spec.synthesize.trim(), {
             index: workers.length,
             stageRole: "synthesizer",
@@ -1372,7 +1790,7 @@ export class BrokerWorkOrchestrator {
       } else {
         const auto = await this.autoResolveWorkers(mode, projectPath, warnings);
         workers = auto.workers;
-        if (mode === "panel") {
+        if (mode === "panel" || mode === "bakeoff") {
           if (spec.synthesize === false) {
             synthesizer = null;
           } else if (typeof spec.synthesize === "string" && spec.synthesize.trim()) {
@@ -1382,7 +1800,7 @@ export class BrokerWorkOrchestrator {
               stageIndex: 1,
               projectPath,
             });
-          } else {
+          } else if (mode === "panel") {
             synthesizer = auto.defaultSynthesizer;
           }
         }
@@ -1391,12 +1809,32 @@ export class BrokerWorkOrchestrator {
       if (mode === "relay" && workers.length < 2) {
         throw makeHttpError(400, "Relay mode requires at least 2 stages (e.g. --mode relay --workers architect,worker,reviewer).", "relay_requires_multiple_stages");
       }
+      if (mode === "bakeoff" && workers.length < 2) {
+        throw makeHttpError(400, "Bake-off mode requires at least 2 contenders (e.g. --mode bakeoff --workers codex,claude).", "bakeoff_requires_multiple_workers");
+      }
+      if (mode === "bakeoff" && useWorktrees) {
+        const incompatible = workers.find((w) => Boolean(w.agentTarget || w.host));
+        if (incompatible) {
+          const kindLabel = incompatible.agentTarget ? "named agent target" : "remote host target";
+          throw makeHttpError(
+            400,
+            `Bake-off worktree isolation cannot bind ${kindLabel} "${incompatible.raw}" to a local worktree checkout. Use a local runtime/profile/crew role (e.g. codex, claude, opus) or pass --no-worktrees.`,
+            "bakeoff_worktrees_incompatible_target",
+          );
+        }
+      }
 
       const runId = spec.runId?.trim() || `run-${randomUUID().slice(0, 8)}`;
       const workId = `work-${runId}`;
 
       if (spec.dryRun) {
-        const topology = deriveRunTopology(workId, mode, workers, synthesizer);
+        const previewWorkers = mode === "bakeoff" && useWorktrees
+          ? workers.map((w, idx) => ({
+            ...w,
+            branchName: previewBakeoffBranchName(runId, idx, w.label),
+          }))
+          : workers;
+        const topology = deriveRunTopology(workId, mode, previewWorkers, synthesizer);
         return {
           dryRun: true,
           workId,
@@ -1408,8 +1846,10 @@ export class BrokerWorkOrchestrator {
           state: "planned",
           followUrl: this.followUrl(workId),
           topology,
-          workers,
+          workers: previewWorkers,
           synthesizer,
+          ...(mode === "pool" ? { concurrency } : {}),
+          ...(mode === "bakeoff" ? { worktrees: useWorktrees } : {}),
           ...(warnings.length > 0 ? { warnings } : {}),
         };
       }
@@ -1422,11 +1862,14 @@ export class BrokerWorkOrchestrator {
         title,
         brief,
         projectPath,
+        baseSha: spec.baseSha?.trim() || null,
         requesterId,
         requestId,
         requestFingerprint: fingerprint,
         workers,
         synthesizer,
+        ...(mode === "pool" ? { concurrency } : {}),
+        ...(mode === "bakeoff" ? { useWorktrees } : {}),
         synthesisDispatched: false,
         failed: false,
         cancelReason: null,
@@ -1440,6 +1883,7 @@ export class BrokerWorkOrchestrator {
         lifecycleVersion: 1,
         lifecycleHash: sha256Hex(lifecycleId),
         rootWorkId: workId,
+        baseSha: spec.baseSha?.trim() || null,
         briefRev: sha256Hex(brief).slice(0, 12),
         params: initialParams as unknown as Record<string, unknown>,
       });
@@ -1814,7 +2258,7 @@ export class BrokerWorkOrchestrator {
 
   private deriveTerminalSummary(params: PersistedWorkPlanParams, state: "done" | "cancelled"): string {
     if (state === "cancelled" && params.cancelReason) return params.cancelReason;
-    if (params.mode === "panel") {
+    if (params.mode === "panel" || params.mode === "bakeoff" || params.mode === "pool") {
       if (params.synthesizer && isTerminalWorkerState(params.synthesizer.state)) {
         return params.synthesizer.output ?? params.synthesizer.summary ?? params.synthesizer.error ?? params.brief;
       }
@@ -1938,7 +2382,7 @@ export class BrokerWorkOrchestrator {
         current = this.deps.runs.updateRunParams(runId, params as unknown as Record<string, unknown>);
       }
 
-      if (params.mode === "panel") {
+      if (params.mode === "panel" || params.mode === "bakeoff" || params.mode === "pool") {
         if (params.synthesizer && isTerminalWorkerState(params.synthesizer.state)) {
           const failed = params.synthesizer.state !== "completed";
           const nextParams: PersistedWorkPlanParams = { ...params, failed };
@@ -1959,6 +2403,9 @@ export class BrokerWorkOrchestrator {
             const updated = await this.advanceCompletedPanel(current, params);
             return { dryRun: false, ...this.toSummary(updated, updated.params as unknown as PersistedWorkPlanParams) };
           }
+        } else if (params.mode === "pool" && this.findPendingPoolDispatchIndices(runId, params).length > 0) {
+          const updated = await this.dispatchPendingPoolSlots(current, params);
+          return { dryRun: false, ...this.toSummary(updated, updated.params as unknown as PersistedWorkPlanParams) };
         }
         return { dryRun: false, ...this.toSummary(current, params) };
       }
@@ -2090,6 +2537,89 @@ export class BrokerWorkOrchestrator {
     return this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers });
   }
 
+  private async dispatchPendingPoolSlots(
+    run: WorkRunRecord,
+    params: PersistedWorkPlanParams,
+  ): Promise<WorkRunRecord> {
+    const runId = run.id;
+    let currentRun = run;
+    let currentParams = params;
+
+    // Loop so if a newly dispatched item fails synchronously, the freed slot is immediately refilled
+    // (or the run settles cleanly once all items are terminal).
+    while (!this.isCancelRequested(runId) && currentRun.state === "active") {
+      const slotIndices = this.findPendingPoolDispatchIndices(runId, currentParams);
+      if (slotIndices.length === 0) break;
+
+      const nextWorkers = [...currentParams.workers];
+      for (const idx of slotIndices) {
+        nextWorkers[idx] = { ...nextWorkers[idx]!, state: "queued" };
+        this.inFlightWorkerDispatches.add(this.workerDispatchKey(runId, idx));
+      }
+      currentParams = { ...currentParams, workers: nextWorkers };
+      currentRun = this.deps.runs.updateRunParams(runId, currentParams as unknown as Record<string, unknown>);
+
+      let dispatched: Array<{ idx: number; result: WorkPlanResolvedWorker }> = [];
+      try {
+        dispatched = await Promise.all(
+          slotIndices.map(async (idx) => {
+            const itemWorker = nextWorkers[idx]!;
+            const result = await this.dispatchWorker(
+              runId,
+              currentRun.rootWorkId,
+              "pool",
+              currentParams.requesterId,
+              itemWorker,
+              buildPoolItemPrompt(currentParams.brief, itemWorker, nextWorkers.length),
+              currentParams.title,
+            );
+            return { idx, result };
+          }),
+        );
+      } finally {
+        for (const idx of slotIndices) {
+          this.inFlightWorkerDispatches.delete(this.workerDispatchKey(runId, idx));
+        }
+      }
+
+      for (const entry of dispatched) {
+        nextWorkers[entry.idx] = entry.result;
+      }
+
+      const postDispatch = this.deps.runs.getRun(runId);
+      if (this.isCancelRequested(runId) || postDispatch?.state === "cancelled") {
+        if (!this.isCancelRequested(runId)) {
+          for (const entry of dispatched) {
+            if (entry.result.flightId && !isTerminalWorkerState(entry.result.state) && this.deps.cancelFlight) {
+              await this.deps.cancelFlight(entry.result.flightId, "Cancelled by operator.").catch(() => false);
+              nextWorkers[entry.idx] = {
+                ...entry.result,
+                state: "cancelled",
+                error: "Cancelled by operator.",
+                completedAt: this.now(),
+              };
+            }
+          }
+        }
+        return this.deps.runs.updateRunParams(runId, { ...currentParams, workers: nextWorkers } as unknown as Record<string, unknown>);
+      }
+
+      currentParams = { ...currentParams, workers: nextWorkers };
+      currentRun = this.deps.runs.updateRunParams(runId, currentParams as unknown as Record<string, unknown>);
+
+      if (nextWorkers.every((w) => isTerminalWorkerState(w.state))) {
+        return this.advanceCompletedPanel(currentRun, currentParams);
+      }
+
+      // Only continue looping if at least one newly dispatched item immediately reached terminal state.
+      if (!dispatched.some((entry) => isTerminalWorkerState(entry.result.state))) {
+        break;
+      }
+    }
+
+    return currentRun;
+  }
+
   private async advanceCompletedPanel(
     run: WorkRunRecord,
     params: PersistedWorkPlanParams,
@@ -2100,7 +2630,7 @@ export class BrokerWorkOrchestrator {
       params.synthesizer
       && (!params.synthesisDispatched || this.needsWorkerDispatch(params.synthesizer)),
     );
-    // Never settle a panel run while a synthesizer has already been dispatched with a live flight.
+    // Never settle a panel/bakeoff/pool run while a synthesizer has already been dispatched with a live flight.
     if (params.synthesizer && !synthNeedsDispatch) {
       return run;
     }
@@ -2121,13 +2651,17 @@ export class BrokerWorkOrchestrator {
         synthesisDispatched: true,
       });
 
+      const synthesisPrompt = params.mode === "bakeoff"
+        ? buildBakeoffJudgePrompt(params.brief, nextWorkers)
+        : buildSynthesisPrompt(params.brief, nextWorkers);
+
       const dispatchedSynth = await this.dispatchWorker(
         runId,
         run.rootWorkId,
-        "panel",
+        params.mode,
         params.requesterId,
         plannedSynth,
-        buildSynthesisPrompt(params.brief, nextWorkers),
+        synthesisPrompt,
         params.title,
       );
 
@@ -2239,7 +2773,7 @@ export class BrokerWorkOrchestrator {
         completedAt,
       });
 
-      if (params.mode === "panel") {
+      if (params.mode === "panel" || params.mode === "bakeoff" || params.mode === "pool") {
         if (stageRole === "synthesizer" && params.synthesizer) {
           if (isTerminalWorkerState(params.synthesizer.state)) return;
           const nextSynth = applyTerminal(params.synthesizer);
@@ -2266,11 +2800,13 @@ export class BrokerWorkOrchestrator {
           : params.workers.findIndex((w) => w.flightId === flight.id || w.invocationId === flight.invocationId);
         if (idx === -1) return;
 
-        // If this worker is already terminal, recover a stranded synthesis handoff if needed,
+        // If this worker is already terminal, recover a stranded synthesis handoff or pool slot if needed,
         // otherwise treat the replay as a strict no-op.
         if (isTerminalWorkerState(params.workers[idx]!.state)) {
           if (this.hasPendingPanelSynthesis(params)) {
             await this.advanceCompletedPanel(run, params, completedAt);
+          } else if (params.mode === "pool" && this.findPendingPoolDispatchIndices(runId, params).length > 0) {
+            await this.dispatchPendingPoolSlots(run, params);
           }
           return;
         }
@@ -2282,14 +2818,18 @@ export class BrokerWorkOrchestrator {
 
         const nextWorkers = [...params.workers];
         nextWorkers[idx] = applyTerminal(nextWorkers[idx]!);
+        const nextParams: PersistedWorkPlanParams = { ...params, workers: nextWorkers };
 
         const allTerminal = nextWorkers.every((w) => isTerminalWorkerState(w.state));
         if (!allTerminal) {
-          this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers });
+          const saved = this.deps.runs.updateRunParams(runId, nextParams as unknown as Record<string, unknown>);
+          if (params.mode === "pool") {
+            await this.dispatchPendingPoolSlots(saved, nextParams);
+          }
           return;
         }
 
-        await this.advanceCompletedPanel(run, { ...params, workers: nextWorkers }, completedAt);
+        await this.advanceCompletedPanel(run, nextParams, completedAt);
         return;
       }
 

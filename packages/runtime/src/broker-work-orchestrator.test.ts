@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { execSystemFile } from "./system-probes/exec.js";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, sep } from "node:path";
 import { Readable } from "node:stream";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type {
@@ -15,7 +19,11 @@ import type {
 import { validateCollaborationRecord } from "@openscout/protocol";
 
 import { createBrokerHttpRouter } from "./broker-http-router.js";
-import { BrokerWorkOrchestrator, createDaemonWorkFlightCanceller } from "./broker-work-orchestrator.js";
+import {
+  BrokerWorkOrchestrator,
+  createDaemonWorkFlightCanceller,
+  createGitBakeoffWorktreePreparer,
+} from "./broker-work-orchestrator.js";
 import { BrokerWorkSweepService } from "./broker-work-sweeps.js";
 import { migrateControlPlaneDatabaseSchema } from "./control-plane-migrations.js";
 import { meshRouteTierFor } from "./mesh-route-matrix.js";
@@ -1957,5 +1965,482 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       expect(cancelled.cancelledFlightIds).toEqual(["flt-join-1"]);
       expect(cancelledFlights).toEqual(["flt-join-1"]);
     }
+  });
+
+  test("mode bakeoff isolates contenders in real sibling git worktrees and fans in to a side-by-side judge", async () => {
+    const sandboxRoot = mkdtempSync(join(tmpdir(), "scout-bakeoff-"));
+    const repoDir = join(sandboxRoot, "demo-repo");
+    const db = createTestDb();
+    const runs = new WorkRunStore(db);
+    const workItems = new Map<string, WorkItemRecord>();
+    const deliveries: ScoutDeliverRequest[] = [];
+    const invocations = new Map<string, InvocationRequest>();
+    let seq = 0;
+
+    try {
+      await execSystemFile("git", ["init", "-b", "main", repoDir], { timeoutMs: 10_000 });
+      await execSystemFile("git", ["-C", repoDir, "config", "user.email", "test@openscout.app"], { timeoutMs: 10_000 });
+      await execSystemFile("git", ["-C", repoDir, "config", "user.name", "Scout Test"], { timeoutMs: 10_000 });
+      writeFileSync(join(repoDir, "README.md"), "# Demo\n");
+      await execSystemFile("git", ["-C", repoDir, "add", "README.md"], { timeoutMs: 10_000 });
+      await execSystemFile("git", ["-C", repoDir, "commit", "-m", "Initial commit"], { timeoutMs: 10_000 });
+
+      const orchestrator = new BrokerWorkOrchestrator({
+        nodeId: "node-local",
+        operatorActorId: "operator",
+        runs,
+        defaultProjectPath: () => repoDir,
+        prepareWorkerWorktree: createGitBakeoffWorktreePreparer(),
+        upsertWorkItem: async (record) => { workItems.set(record.id, record); },
+        getWorkItem: (id) => workItems.get(id),
+        readFlightReply: (flight) => flight.output ?? flight.summary ?? null,
+        acceptDelivery: async (req) => {
+          seq += 1;
+          deliveries.push(req);
+          const invocation: InvocationRequest = {
+            id: `inv-bo-${seq}`,
+            requesterId: "operator",
+            requesterNodeId: "node-local",
+            targetAgentId: `agent-${seq}`,
+            action: "consult",
+            task: req.body,
+            metadata: req.invocationMetadata,
+            createdAt: 1000 + seq,
+          };
+          invocations.set(invocation.id, invocation);
+          return {
+            accepted: true,
+            invocation,
+            flight: {
+              id: `flt-bo-${seq}`,
+              invocationId: invocation.id,
+              requesterId: "operator",
+              targetAgentId: invocation.targetAgentId,
+              state: "running",
+              startedAt: 1000 + seq,
+            },
+          } as ScoutDeliverResponse;
+        },
+      });
+
+      // Validation: <2 contenders rejected.
+      await expect(
+        orchestrator.start({ brief: "Single contender", mode: "bakeoff", workers: ["codex"] }),
+      ).rejects.toMatchObject({ status: 400, code: "bakeoff_requires_multiple_workers" });
+
+      // Dry-run previews collision-resistant branches without creating worktrees.
+      const dry = await orchestrator.start({
+        brief: "Implement fast LRU cache",
+        mode: "bakeoff",
+        workers: ["codex", "claude"],
+        synthesize: "opus",
+        runId: "bo-dry-1",
+        dryRun: true,
+      });
+      expect(dry.dryRun).toBe(true);
+      expect(dry.worktrees).toBe(true);
+      expect(dry.workers[0]?.branchName).toMatch(/^scout\/bakeoff\/bo-dry-1-[0-9a-f]{8}\/1-codex$/);
+      expect(dry.workers[1]?.branchName).toMatch(/^scout\/bakeoff\/bo-dry-1-[0-9a-f]{8}\/2-claude$/);
+      expect(deliveries.length).toBe(0);
+
+      // Named-agent and host-qualified remote targets cannot bind to local bakeoff worktrees (fail closed unless worktrees: false).
+      await expect(
+        orchestrator.start({
+          brief: "Named agent isolation check",
+          mode: "bakeoff",
+          workers: ["codex", "@reviewer"],
+          worktrees: true,
+        }),
+      ).rejects.toMatchObject({ status: 400, code: "bakeoff_worktrees_incompatible_target" });
+      await expect(
+        orchestrator.start({
+          brief: "Remote host isolation check",
+          mode: "bakeoff",
+          workers: ["codex", "codex@remote-test"],
+          worktrees: true,
+        }),
+      ).rejects.toMatchObject({ status: 400, code: "bakeoff_worktrees_incompatible_target" });
+
+      // Live bake-off creates sibling git worktrees and dispatches contenders targeting their isolated paths.
+      const started = await orchestrator.start({
+        brief: "Implement fast LRU cache",
+        mode: "bakeoff",
+        workers: ["codex", "claude"],
+        synthesize: "opus",
+        runId: "bo-live-1",
+      });
+      expect(started.mode).toBe("bakeoff");
+      expect(started.worktrees).toBe(true);
+      expect(deliveries.length).toBe(2);
+      const wt1 = started.workers[0]?.worktreePath!;
+      const wt2 = started.workers[1]?.worktreePath!;
+      expect(wt1).toBeTruthy();
+      expect(wt2).toBeTruthy();
+      expect(wt1).not.toBe(wt2);
+      const realRepoDir = realpathSync(repoDir);
+      const realWt1 = realpathSync(wt1);
+      const realWt2 = realpathSync(wt2);
+      expect(dirname(realWt1)).toBe(dirname(realRepoDir));
+      expect(dirname(realWt2)).toBe(dirname(realRepoDir));
+      expect(realWt1.startsWith(realRepoDir + sep)).toBe(false);
+      expect(realWt2.startsWith(realRepoDir + sep)).toBe(false);
+      expect(existsSync(wt1)).toBe(true);
+      expect(existsSync(wt2)).toBe(true);
+      const delivery0 = deliveries.find((d) => d.invocationMetadata?.workPlanWorkerIndex === 0)!;
+      const delivery1 = deliveries.find((d) => d.invocationMetadata?.workPlanWorkerIndex === 1)!;
+      expect(delivery0.target).toMatchObject({ kind: "project_path", projectPath: wt1 });
+      expect(delivery1.target).toMatchObject({ kind: "project_path", projectPath: wt2 });
+
+      // Complete both contenders -> judge receives both branch names, worktree paths, and outputs.
+      const w0 = started.workers[0]!;
+      const w1 = started.workers[1]!;
+      await orchestrator.onTerminalFlight(
+        { id: w0.flightId!, invocationId: w0.invocationId!, requesterId: "operator", targetAgentId: "agent-1", state: "completed", output: "Codex doubly-linked list + Map", completedAt: 2000 },
+        invocations.get(w0.invocationId!),
+      );
+      await orchestrator.onTerminalFlight(
+        { id: w1.flightId!, invocationId: w1.invocationId!, requesterId: "operator", targetAgentId: "agent-2", state: "completed", output: "Claude Map insertion-order LRU", completedAt: 2001 },
+        invocations.get(w1.invocationId!),
+      );
+      expect(deliveries.length).toBe(3);
+      expect(deliveries[2]!.body).toContain(w0.branchName!);
+      expect(deliveries[2]!.body).toContain(w1.branchName!);
+      expect(deliveries[2]!.body).toContain("Codex doubly-linked list + Map");
+      expect(deliveries[2]!.body).toContain("Claude Map insertion-order LRU");
+
+      // Judge finishes -> root work item becomes done while worktrees stay intact for operator inspection.
+      await orchestrator.onTerminalFlight(
+        { id: "flt-bo-3", invocationId: "inv-bo-3", requesterId: "operator", targetAgentId: "agent-3", state: "completed", output: "Winner: Contender 2 (cleaner Map LRU).", completedAt: 3000 },
+        invocations.get("inv-bo-3"),
+      );
+      expect(orchestrator.detail(started.runId)?.state).toBe("completed");
+      expect(workItems.get(started.workId)?.state).toBe("done");
+      expect(existsSync(wt1)).toBe(true);
+      expect(existsSync(wt2)).toBe(true);
+
+      // Distinct run IDs differing only by case get distinct worktrees & branches, and plain directories are refused.
+      const preparer = createGitBakeoffWorktreePreparer();
+      const wtUpper = await preparer({ runId: "trial-A", workerIndex: 0, label: "codex", projectPath: repoDir });
+      const wtLower = await preparer({ runId: "trial-a", workerIndex: 0, label: "codex", projectPath: repoDir });
+      expect(wtUpper.worktreePath).not.toBe(wtLower.worktreePath);
+      expect(wtUpper.branchName).not.toBe(wtLower.branchName);
+
+      // Re-running preparer on a real registered worktree succeeds idempotently.
+      const wtUpperAgain = await preparer({ runId: "trial-A", workerIndex: 0, label: "codex", projectPath: repoDir });
+      expect(wtUpperAgain).toEqual(wtUpper);
+
+      // Pre-existing plain directory (not a git worktree) at the target path MUST fail instead of being reused.
+      const strayDry = await orchestrator.start({
+        brief: "Stray dir check",
+        mode: "bakeoff",
+        workers: ["codex", "claude"],
+        runId: "stray-dir-test",
+        dryRun: true,
+      });
+      const runHashSeg = strayDry.workers[0]!.branchName!.split("/")[2]!;
+      const strayPath = join(dirname(realRepoDir), `demo-repo-bakeoff-${runHashSeg}-1-codex`);
+      mkdirSync(strayPath, { recursive: true });
+      await expect(
+        preparer({ runId: "stray-dir-test", workerIndex: 0, label: "codex", projectPath: repoDir }),
+      ).rejects.toThrow(/not a (valid|registered) git worktree/);
+
+      // Recovery MUST verify the persisted worktree branch before dispatching (fail instead of dispatching on wrong branch).
+      const recoveryDb = createTestDb();
+      const recoveryRuns = new WorkRunStore(recoveryDb);
+      let recoveryDeliveries = 0;
+      const recoveryOrch1 = new BrokerWorkOrchestrator({
+        nodeId: "node-local",
+        operatorActorId: "operator",
+        runs: recoveryRuns,
+        defaultProjectPath: () => repoDir,
+        prepareWorkerWorktree: createGitBakeoffWorktreePreparer(),
+        // Simulate crash right after worktrees are prepared and persisted, before delivery returns.
+        acceptDelivery: () => new Promise<ScoutDeliverResponse>(() => {}),
+      });
+      void recoveryOrch1.start({
+        brief: "Branch mismatch recovery check",
+        mode: "bakeoff",
+        workers: ["codex", "claude"],
+        runId: "branch-drift-1",
+      });
+      // Wait for worktree preparation to persist onto the run.
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        const snap = recoveryOrch1.detail("branch-drift-1");
+        if (snap?.workers[0]?.worktreePath && snap?.workers[1]?.worktreePath) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const driftedWorktree = recoveryOrch1.detail("branch-drift-1")!.workers[0]!.worktreePath!;
+      expect(driftedWorktree).toBeTruthy();
+      await execSystemFile("git", ["-C", driftedWorktree, "checkout", "-b", "different-branch"], { timeoutMs: 10_000 });
+
+      const recoveryOrch2 = new BrokerWorkOrchestrator({
+        nodeId: "node-local",
+        operatorActorId: "operator",
+        runs: recoveryRuns,
+        defaultProjectPath: () => repoDir,
+        prepareWorkerWorktree: createGitBakeoffWorktreePreparer(),
+        acceptDelivery: async (req) => {
+          recoveryDeliveries += 1;
+          const idx = req.invocationMetadata?.workPlanWorkerIndex as number;
+          expect(idx).toBe(1); // Contender 0 MUST fail verification instead of dispatching on different-branch!
+          return {
+            accepted: true,
+            flight: {
+              id: `flt-rec-${recoveryDeliveries}`,
+              invocationId: `inv-rec-${recoveryDeliveries}`,
+              requesterId: "operator",
+              targetAgentId: "agent-2",
+              state: "running",
+              startedAt: 1000,
+            },
+          } as ScoutDeliverResponse;
+        },
+      });
+      const reconciled = await recoveryOrch2.reconcileRun("branch-drift-1");
+      expect(recoveryDeliveries).toBe(1);
+      expect(reconciled?.workers[0]?.state).toBe("failed");
+      expect(reconciled?.workers[0]?.error).toMatch(/not a (valid|registered) git worktree/);
+      expect(reconciled?.workers[1]?.state).toBe("running");
+
+      // Removing a persisted worktree + branch and advancing HEAD MUST fail recovery rather than recreating at the new HEAD.
+      const removedDb = createTestDb();
+      const removedRuns = new WorkRunStore(removedDb);
+      let removedDeliveries = 0;
+      const removedOrch1 = new BrokerWorkOrchestrator({
+        nodeId: "node-local",
+        operatorActorId: "operator",
+        runs: removedRuns,
+        defaultProjectPath: () => repoDir,
+        prepareWorkerWorktree: createGitBakeoffWorktreePreparer(),
+        acceptDelivery: () => new Promise<ScoutDeliverResponse>(() => {}),
+      });
+      void removedOrch1.start({
+        brief: "Removed worktree recovery check",
+        mode: "bakeoff",
+        workers: ["codex", "claude"],
+        runId: "removed-wt-1",
+      });
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        const snap = removedOrch1.detail("removed-wt-1");
+        if (snap?.workers[0]?.worktreePath && snap?.workers[1]?.worktreePath) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const removedWt = removedOrch1.detail("removed-wt-1")!.workers[0]!.worktreePath!;
+      const removedBranch = removedOrch1.detail("removed-wt-1")!.workers[0]!.branchName!;
+      await execSystemFile("git", ["-C", repoDir, "worktree", "remove", "--force", removedWt], { timeoutMs: 10_000 });
+      await execSystemFile("git", ["-C", repoDir, "branch", "-D", removedBranch], { timeoutMs: 10_000 });
+      writeFileSync(join(repoDir, "ADVANCED.txt"), "new head\n");
+      await execSystemFile("git", ["-C", repoDir, "add", "ADVANCED.txt"], { timeoutMs: 10_000 });
+      await execSystemFile("git", ["-C", repoDir, "commit", "-m", "Advance HEAD"], { timeoutMs: 10_000 });
+
+      const removedOrch2 = new BrokerWorkOrchestrator({
+        nodeId: "node-local",
+        operatorActorId: "operator",
+        runs: removedRuns,
+        defaultProjectPath: () => repoDir,
+        prepareWorkerWorktree: createGitBakeoffWorktreePreparer(),
+        acceptDelivery: async (req) => {
+          removedDeliveries += 1;
+          expect(req.invocationMetadata?.workPlanWorkerIndex).toBe(1);
+          return {
+            accepted: true,
+            flight: {
+              id: `flt-rem-${removedDeliveries}`,
+              invocationId: `inv-rem-${removedDeliveries}`,
+              requesterId: "operator",
+              targetAgentId: "agent-2",
+              state: "running",
+              startedAt: 1000,
+            },
+          } as ScoutDeliverResponse;
+        },
+      });
+      const afterRemoval = await removedOrch2.reconcileRun("removed-wt-1");
+      expect(removedDeliveries).toBe(1);
+      expect(existsSync(removedWt)).toBe(false);
+      expect(afterRemoval?.workers[0]?.state).toBe("failed");
+      expect(afterRemoval?.workers[0]?.error).toMatch(/missing; refusing to recreate/);
+      expect(afterRemoval?.workers[1]?.state).toBe("running");
+    } finally {
+      rmSync(sandboxRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("mode pool enforces concurrency cap, refills slots on completion/failure, and recovers missed callbacks", async () => {
+    const db = createTestDb();
+    const runs = new WorkRunStore(db);
+    const workItems = new Map<string, WorkItemRecord>();
+    const liveFlights = new Map<string, FlightRecord>();
+    const invocations = new Map<string, InvocationRequest>();
+    const deliveries: ScoutDeliverRequest[] = [];
+    let seq = 0;
+
+    const makeOrchestrator = () =>
+      new BrokerWorkOrchestrator({
+        nodeId: "node-local",
+        operatorActorId: "operator",
+        runs,
+        defaultProjectPath: () => "/tmp/project",
+        upsertWorkItem: async (record) => { workItems.set(record.id, record); },
+        getWorkItem: (id) => workItems.get(id),
+        getFlight: (id) => liveFlights.get(id),
+        readFlightReply: (flight) => flight.output ?? flight.summary ?? null,
+        acceptDelivery: async (req) => {
+          seq += 1;
+          deliveries.push(req);
+          const invocation: InvocationRequest = {
+            id: `inv-pool-${seq}`,
+            requesterId: "operator",
+            requesterNodeId: "node-local",
+            targetAgentId: `agent-${seq}`,
+            action: "consult",
+            task: req.body,
+            metadata: req.invocationMetadata,
+            createdAt: 1000 + seq,
+          };
+          const flight: FlightRecord = {
+            id: `flt-pool-${seq}`,
+            invocationId: invocation.id,
+            requesterId: "operator",
+            targetAgentId: invocation.targetAgentId,
+            state: "running",
+            startedAt: 1000 + seq,
+          };
+          invocations.set(invocation.id, invocation);
+          liveFlights.set(flight.id, flight);
+          return { accepted: true, invocation, flight } as ScoutDeliverResponse;
+        },
+      });
+
+    const orch1 = makeOrchestrator();
+
+    // Validation errors.
+    await expect(
+      orch1.start({ brief: "Empty pool", mode: "pool", items: [] }),
+    ).rejects.toMatchObject({ status: 400, code: "pool_requires_items" });
+    await expect(
+      orch1.start({ brief: "Bad cap", mode: "pool", items: ["a.ts"], concurrency: 0 }),
+    ).rejects.toMatchObject({ status: 400, code: "invalid_concurrency" });
+
+    // Start 4 items with concurrency=2 -> only items 0 and 1 dispatch initially.
+    const started = await orch1.start({
+      brief: "Add unit tests",
+      mode: "pool",
+      workers: ["codex", "claude"],
+      items: ["a.ts", "b.ts", "c.ts", "d.ts"],
+      concurrency: 2,
+    });
+    expect(started.mode).toBe("pool");
+    expect(started.concurrency).toBe(2);
+    expect(deliveries.length).toBe(2);
+    expect(started.workers.map((w) => w.state)).toEqual(["running", "running", "planned", "planned"]);
+    expect(deliveries[0]!.body).toContain("a.ts");
+    expect(deliveries[1]!.body).toContain("b.ts");
+
+    // Item 0 completes via callback -> item 2 dispatches immediately, item 3 remains planned (cap=2).
+    liveFlights.set("flt-pool-1", { ...liveFlights.get("flt-pool-1")!, state: "completed", output: "a.ts tested", completedAt: 2000 });
+    await orch1.onTerminalFlight(liveFlights.get("flt-pool-1")!, invocations.get("inv-pool-1"));
+    expect(deliveries.length).toBe(3);
+    expect(deliveries[2]!.body).toContain("c.ts");
+    expect(orch1.detail(started.runId)?.workers.map((w) => w.state)).toEqual(["completed", "running", "running", "planned"]);
+
+    // Simulate missed callback for item 1 -> fresh orchestrator's reconcileRun (GET /v1/work/runs/:workId) refills item 3!
+    liveFlights.set("flt-pool-2", { ...liveFlights.get("flt-pool-2")!, state: "completed", output: "b.ts tested", completedAt: 2100 });
+    const orch2 = makeOrchestrator();
+    const router = createTestRouter(orch2);
+    const poll = await callRouter<WorkRunSummary>(router, "GET", `/v1/work/runs/${started.workId}`);
+    expect(poll.status).toBe(200);
+    expect(deliveries.length).toBe(4);
+    expect(deliveries[3]!.body).toContain("d.ts");
+    expect(poll.body.workers.map((w) => w.state)).toEqual(["completed", "completed", "running", "running"]);
+
+    // Complete items 2 and 3 -> pool run finishes and root work item becomes done.
+    liveFlights.set("flt-pool-3", { ...liveFlights.get("flt-pool-3")!, state: "completed", output: "c.ts tested", completedAt: 2200 });
+    liveFlights.set("flt-pool-4", { ...liveFlights.get("flt-pool-4")!, state: "completed", output: "d.ts tested", completedAt: 2300 });
+    await orch2.onTerminalFlight(liveFlights.get("flt-pool-3")!, invocations.get("inv-pool-3"));
+    await orch2.onTerminalFlight(liveFlights.get("flt-pool-4")!, invocations.get("inv-pool-4"));
+
+    expect(orch2.detail(started.runId)?.state).toBe("completed");
+    expect(workItems.get(started.workId)?.state).toBe("done");
+  });
+
+  test("pool startup reserves initial slots so early completion of item 1 never double-dispatches item 0", async () => {
+    const db = createTestDb();
+    const runs = new WorkRunStore(db);
+    let releaseItem0!: () => void;
+    let item0Entered!: () => void;
+    let item1Entered!: () => void;
+    const item0Promise = new Promise<void>((resolve) => { item0Entered = resolve; });
+    const item1Promise = new Promise<void>((resolve) => { item1Entered = resolve; });
+    const item0Gate = new Promise<void>((resolve) => { releaseItem0 = resolve; });
+    const dispatchedWorkerIndices: number[] = [];
+    const invocations = new Map<string, InvocationRequest>();
+    let seq = 0;
+
+    const orchestrator = new BrokerWorkOrchestrator({
+      nodeId: "node-local",
+      operatorActorId: "operator",
+      runs,
+      defaultProjectPath: () => "/tmp/project",
+      acceptDelivery: async (req) => {
+        const idx = req.invocationMetadata?.workPlanWorkerIndex as number;
+        dispatchedWorkerIndices.push(idx);
+        seq += 1;
+        const mySeq = seq;
+        if (idx === 0) {
+          item0Entered();
+          await item0Gate;
+        }
+        const invocation: InvocationRequest = {
+          id: `inv-prace-${mySeq}`,
+          requesterId: "operator",
+          requesterNodeId: "node-local",
+          targetAgentId: `agent-${mySeq}`,
+          action: "consult",
+          task: req.body,
+          metadata: req.invocationMetadata,
+          createdAt: 1000 + mySeq,
+        };
+        const flight: FlightRecord = {
+          id: `flt-prace-${mySeq}`,
+          invocationId: invocation.id,
+          requesterId: "operator",
+          targetAgentId: invocation.targetAgentId,
+          state: "running",
+          startedAt: 1000 + mySeq,
+        };
+        invocations.set(invocation.id, invocation);
+        if (idx === 1) {
+          item1Entered();
+        }
+        return { accepted: true, invocation, flight } as ScoutDeliverResponse;
+      },
+    });
+
+    const startPromise = orchestrator.start({
+      brief: "Pool race check",
+      mode: "pool",
+      workers: ["codex"],
+      items: ["a.ts", "b.ts", "c.ts"],
+      concurrency: 2,
+    });
+
+    await Promise.all([item0Promise, item1Promise]);
+    // Item 1 completes while item 0's acceptDelivery is STILL held!
+    const inv1 = Array.from(invocations.values()).find((inv) => inv.metadata?.workPlanWorkerIndex === 1)!;
+    await orchestrator.onTerminalFlight(
+      { id: "flt-prace-2", invocationId: inv1.id, requesterId: "operator", targetAgentId: "agent-2", state: "completed", completedAt: 2000 },
+      inv1,
+    );
+
+    // Item 2 should dispatch to refill item 1's slot; item 0 must NEVER be dispatched a second time!
+    expect(dispatchedWorkerIndices).toEqual([0, 1, 2]);
+
+    releaseItem0();
+    const started = await startPromise;
+    expect(dispatchedWorkerIndices).toEqual([0, 1, 2]);
+    expect(started.workers[0]?.flightId).toBeTruthy();
+    expect(started.workers[1]?.state).toBe("completed");
+    expect(started.workers[2]?.flightId).toBeTruthy();
   });
 });

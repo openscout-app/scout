@@ -574,4 +574,54 @@ describe("scout work --swarm / start / list / status / wait / cancel CLI", () =>
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("parses bakeoff --no-worktrees, pool --items/--item/--items-file/--concurrency, and work retry alias", () => {
+    expect(
+      parseWorkCommandArgs([
+        "--swarm",
+        "--mode",
+        "bakeoff",
+        "--no-worktrees",
+        "--workers",
+        "codex,claude",
+        "Implement LRU cache",
+      ]),
+    ).toMatchObject({
+      action: "work_start",
+      mode: "bakeoff",
+      worktrees: false,
+      workers: ["codex", "claude"],
+      brief: "Implement LRU cache",
+    });
+
+    expect(
+      parseWorkCommandArgs([
+        "--swarm",
+        "--mode",
+        "pool",
+        "--items",
+        "a.ts,b.ts",
+        "--item",
+        "c.ts",
+        "--concurrency",
+        "2",
+        "Add unit tests",
+      ]),
+    ).toMatchObject({
+      action: "work_start",
+      mode: "pool",
+      items: ["a.ts", "b.ts", "c.ts"],
+      concurrency: 2,
+      brief: "Add unit tests",
+    });
+
+    expect(() =>
+      parseWorkCommandArgs(["--swarm", "--mode", "pool", "--concurrency", "0", "Bad"]),
+    ).toThrow(ScoutCliError);
+
+    expect(parseWorkCommandArgs(["retry", "work-123", "--attempt", "2"])).toEqual({
+      action: "work_retry",
+      args: ["work-123", "--attempt", "2"],
+    });
+  });
 });
