@@ -30,7 +30,8 @@ describe("inferModelContextWindowTokens (dispatch)", () => {
     expect(inferModelContextWindowTokens({ model: "gpt-6-astra", adapterType: "codex" })).toBe(1_050_000);
   });
 
-  test("Codex GPT-6.2 uses the context window for the selected model", () => {
+  test("Codex GPT-6.2 and GPT-6.3 use the context window for the selected model", () => {
+    expect(inferModelContextWindowTokens({ model: "gpt-6.3-astra", adapterType: "codex" })).toBe(1_050_000);
     expect(inferModelContextWindowTokens({ model: "gpt-6.2-sol", adapterType: "codex" })).toBe(500_000);
     expect(inferModelContextWindowTokens({ model: "gpt-6.2-astra", adapterType: "codex" })).toBe(272_000);
   });

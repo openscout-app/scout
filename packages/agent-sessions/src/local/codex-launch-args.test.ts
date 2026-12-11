@@ -3,8 +3,14 @@ import { describe, expect, test } from "bun:test";
 import { buildLocalCodexLaunchArgs, codexAdapterOptions } from "./codex-launch-args";
 
 describe("buildLocalCodexLaunchArgs", () => {
-  test("normalizes GPT-6 Astra aliases", () => {
-    for (const alias of ["6", "gpt-6", "astra"]) {
+  test("normalizes GPT-6 and Astra aliases", () => {
+    for (const alias of ["astra", "6.3", "gpt-6.3"]) {
+      expect(buildLocalCodexLaunchArgs({ model: alias })).toEqual([
+        "-c",
+        'model="gpt-6.3-astra"',
+      ]);
+    }
+    for (const alias of ["6", "gpt-6"]) {
       expect(buildLocalCodexLaunchArgs({ model: alias })).toEqual([
         "-c",
         'model="gpt-6-astra"',

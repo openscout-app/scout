@@ -436,7 +436,10 @@ export function normalizeCodexModelValue(value: string | null | undefined): stri
   }
 
   const lower = trimmed.toLowerCase();
-  if (lower === "6" || lower === "gpt-6" || lower === "astra") {
+  if (lower === "astra" || lower === "6.3" || lower === "gpt-6.3") {
+    return "gpt-6.3-astra";
+  }
+  if (lower === "6" || lower === "gpt-6") {
     return "gpt-6-astra";
   }
   if (lower === "5.6" || lower === "gpt-5.6") {

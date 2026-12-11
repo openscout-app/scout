@@ -376,8 +376,8 @@ describe("providers command", () => {
     expect(map.assignments).toHaveLength(1);
     expect(map.assignments[0]).toMatchObject({
       role: "product_judgment",
-      modelLabel: "GPT-6 Astra",
-      route: { providerId: "codex", model: "gpt-6-astra" },
+      modelLabel: "GPT-6.3 Astra",
+      route: { providerId: "codex", model: "gpt-6.3-astra" },
       quotaRisk: false,
       quotaRiskMessage: null,
       alternatives: expect.arrayContaining([
