@@ -1,10 +1,12 @@
 import type { WorkTopology } from "./work-topology.js";
 
-export type WorkPlanMode = "panel" | "relay" | "sweep";
+export type WorkPlanMode = "panel" | "relay" | "bakeoff" | "pool" | "sweep";
 
 export const WORK_PLAN_MODES: readonly WorkPlanMode[] = [
   "panel",
   "relay",
+  "bakeoff",
+  "pool",
   "sweep",
 ] as const;
 
@@ -69,7 +71,10 @@ export interface WorkPlanSpec {
   workers?: string[];
   /** Target spec for fan-in synthesis (`false` explicitly skips synthesis). */
   synthesize?: string | false;
+  /** Explicit items for pool mode. */
+  items?: string[];
   concurrency?: number;
+  worktrees?: boolean;
   /** Declarative lifecycle / sweep options. */
   lifecycle?: string;
   representativePage?: string;
@@ -302,6 +307,12 @@ export function inferWorkPlanMode(spec: WorkPlanSpec): WorkPlanMode {
     || (Array.isArray(spec.pages) && spec.pages.length > 0)
   ) {
     return "sweep";
+  }
+  if (Array.isArray(spec.items) && spec.items.length > 0) {
+    return "pool";
+  }
+  if (spec.worktrees) {
+    return "bakeoff";
   }
   return "panel";
 }

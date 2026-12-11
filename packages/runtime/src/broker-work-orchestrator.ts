@@ -1,8 +1,7 @@
-import { execFile } from "node:child_process";
+import { execSystemFile } from "./system-probes/exec.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { promisify } from "node:util";
 import {
   deriveWorkPlanTitle,
   deriveWorkTopology,
@@ -45,7 +44,7 @@ const PROFILE_DEFAULT_HARNESS: Record<string, string> = {
   oc: "opencode",
 };
 
-const execFileAsync = promisify(execFile);
+const gitWorktreeTimeoutMs = 30_000;
 
 interface PersistedWorkPlanParams {
   version: 1;
@@ -282,6 +281,8 @@ function fingerprintSpec(
     runId: spec.runId?.trim() || null,
     workers: spec.workers ?? null,
     synthesize: spec.synthesize ?? null,
+    ...(mode === "pool" ? { items: spec.items ?? null } : {}),
+    ...(mode === "bakeoff" ? { worktrees: spec.worktrees !== false } : {}),
     concurrency: spec.concurrency ?? null,
     lifecycle: spec.lifecycle?.trim() || null,
     representativePage: spec.representativePage?.trim() || null,
@@ -421,20 +422,20 @@ export function createGitBakeoffWorktreePreparer(): (
   input: PrepareWorkPlanWorktreeInput,
 ) => Promise<PreparedWorkPlanWorktree> {
   return async (input: PrepareWorkPlanWorktreeInput): Promise<PreparedWorkPlanWorktree> => {
-    const { stdout: topLevelStdout } = await execFileAsync(
+    const { stdout: topLevelStdout } = await execSystemFile(
       "git",
       ["-C", input.projectPath, "rev-parse", "--show-toplevel"],
-      { encoding: "utf8" },
+      { timeoutMs: gitWorktreeTimeoutMs },
     );
     const gitRoot = topLevelStdout.trim();
     if (!gitRoot) {
       throw new Error(`Project path "${input.projectPath}" is not inside a git repository.`);
     }
 
-    const { stdout: commonDirStdout } = await execFileAsync(
+    const { stdout: commonDirStdout } = await execSystemFile(
       "git",
       ["-C", gitRoot, "rev-parse", "--git-common-dir"],
-      { encoding: "utf8" },
+      { timeoutMs: gitWorktreeTimeoutMs },
     );
     const expectedCommonDir = realpathSync(resolve(gitRoot, commonDirStdout.trim()));
 
@@ -448,15 +449,15 @@ export function createGitBakeoffWorktreePreparer(): (
       let candidateCommonDir = "";
       let candidateBranch = "";
       try {
-        inside = (await execFileAsync("git", ["-C", worktreePath, "rev-parse", "--is-inside-work-tree"], { encoding: "utf8" })).stdout.trim();
-        const rawCommon = (await execFileAsync("git", ["-C", worktreePath, "rev-parse", "--git-common-dir"], { encoding: "utf8" })).stdout.trim();
+        inside = (await execSystemFile("git", ["-C", worktreePath, "rev-parse", "--is-inside-work-tree"], { timeoutMs: gitWorktreeTimeoutMs })).stdout.trim();
+        const rawCommon = (await execSystemFile("git", ["-C", worktreePath, "rev-parse", "--git-common-dir"], { timeoutMs: gitWorktreeTimeoutMs })).stdout.trim();
         candidateCommonDir = realpathSync(resolve(worktreePath, rawCommon));
-        candidateBranch = (await execFileAsync("git", ["-C", worktreePath, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" })).stdout.trim();
+        candidateBranch = (await execSystemFile("git", ["-C", worktreePath, "rev-parse", "--abbrev-ref", "HEAD"], { timeoutMs: gitWorktreeTimeoutMs })).stdout.trim();
       } catch {
         throw new Error(`Existing path "${worktreePath}" is not a valid git worktree for branch "${branchName}".`);
       }
 
-      const { stdout: listStdout } = await execFileAsync("git", ["-C", gitRoot, "worktree", "list", "--porcelain"], { encoding: "utf8" });
+      const { stdout: listStdout } = await execSystemFile("git", ["-C", gitRoot, "worktree", "list", "--porcelain"], { timeoutMs: gitWorktreeTimeoutMs });
       const realWorktreePath = realpathSync(worktreePath);
       const registeredPaths = listStdout
         .split(/\r?\n/)
@@ -483,17 +484,17 @@ export function createGitBakeoffWorktreePreparer(): (
 
     let branchExists = false;
     try {
-      await execFileAsync("git", ["-C", gitRoot, "show-ref", "--verify", "--quiet", `refs/heads/${branchName}`]);
+      await execSystemFile("git", ["-C", gitRoot, "show-ref", "--verify", "--quiet", `refs/heads/${branchName}`], { timeoutMs: gitWorktreeTimeoutMs });
       branchExists = true;
     } catch {
       branchExists = false;
     }
 
     if (branchExists) {
-      await execFileAsync("git", ["-C", gitRoot, "worktree", "add", worktreePath, branchName]);
+      await execSystemFile("git", ["-C", gitRoot, "worktree", "add", worktreePath, branchName], { timeoutMs: gitWorktreeTimeoutMs });
     } else {
       const baseRef = input.baseSha?.trim() || "HEAD";
-      await execFileAsync("git", ["-C", gitRoot, "worktree", "add", "-b", branchName, worktreePath, baseRef]);
+      await execSystemFile("git", ["-C", gitRoot, "worktree", "add", "-b", branchName, worktreePath, baseRef], { timeoutMs: gitWorktreeTimeoutMs });
     }
 
     return { worktreePath, branchName };
@@ -1470,6 +1471,7 @@ export class BrokerWorkOrchestrator {
                 requesterId,
                 worker,
                 buildPoolItemPrompt(brief, worker, currentWorkers.length),
+                title,
               );
               return { idx, worker: result };
             }),
@@ -2569,6 +2571,7 @@ export class BrokerWorkOrchestrator {
               currentParams.requesterId,
               itemWorker,
               buildPoolItemPrompt(currentParams.brief, itemWorker, nextWorkers.length),
+              currentParams.title,
             );
             return { idx, result };
           }),

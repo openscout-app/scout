@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { execFileSync } from "node:child_process";
+import { execSystemFile } from "./system-probes/exec.js";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
@@ -1978,12 +1978,12 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
     let seq = 0;
 
     try {
-      execFileSync("git", ["init", "-b", "main", repoDir], { stdio: "ignore" });
-      execFileSync("git", ["-C", repoDir, "config", "user.email", "test@openscout.app"], { stdio: "ignore" });
-      execFileSync("git", ["-C", repoDir, "config", "user.name", "Scout Test"], { stdio: "ignore" });
+      await execSystemFile("git", ["init", "-b", "main", repoDir], { timeoutMs: 10_000 });
+      await execSystemFile("git", ["-C", repoDir, "config", "user.email", "test@openscout.app"], { timeoutMs: 10_000 });
+      await execSystemFile("git", ["-C", repoDir, "config", "user.name", "Scout Test"], { timeoutMs: 10_000 });
       writeFileSync(join(repoDir, "README.md"), "# Demo\n");
-      execFileSync("git", ["-C", repoDir, "add", "README.md"], { stdio: "ignore" });
-      execFileSync("git", ["-C", repoDir, "commit", "-m", "Initial commit"], { stdio: "ignore" });
+      await execSystemFile("git", ["-C", repoDir, "add", "README.md"], { timeoutMs: 10_000 });
+      await execSystemFile("git", ["-C", repoDir, "commit", "-m", "Initial commit"], { timeoutMs: 10_000 });
 
       const orchestrator = new BrokerWorkOrchestrator({
         nodeId: "node-local",
@@ -2171,7 +2171,7 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       }
       const driftedWorktree = recoveryOrch1.detail("branch-drift-1")!.workers[0]!.worktreePath!;
       expect(driftedWorktree).toBeTruthy();
-      execFileSync("git", ["-C", driftedWorktree, "checkout", "-b", "different-branch"], { stdio: "ignore" });
+      await execSystemFile("git", ["-C", driftedWorktree, "checkout", "-b", "different-branch"], { timeoutMs: 10_000 });
 
       const recoveryOrch2 = new BrokerWorkOrchestrator({
         nodeId: "node-local",
@@ -2227,11 +2227,11 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       }
       const removedWt = removedOrch1.detail("removed-wt-1")!.workers[0]!.worktreePath!;
       const removedBranch = removedOrch1.detail("removed-wt-1")!.workers[0]!.branchName!;
-      execFileSync("git", ["-C", repoDir, "worktree", "remove", "--force", removedWt], { stdio: "ignore" });
-      execFileSync("git", ["-C", repoDir, "branch", "-D", removedBranch], { stdio: "ignore" });
+      await execSystemFile("git", ["-C", repoDir, "worktree", "remove", "--force", removedWt], { timeoutMs: 10_000 });
+      await execSystemFile("git", ["-C", repoDir, "branch", "-D", removedBranch], { timeoutMs: 10_000 });
       writeFileSync(join(repoDir, "ADVANCED.txt"), "new head\n");
-      execFileSync("git", ["-C", repoDir, "add", "ADVANCED.txt"], { stdio: "ignore" });
-      execFileSync("git", ["-C", repoDir, "commit", "-m", "Advance HEAD"], { stdio: "ignore" });
+      await execSystemFile("git", ["-C", repoDir, "add", "ADVANCED.txt"], { timeoutMs: 10_000 });
+      await execSystemFile("git", ["-C", repoDir, "commit", "-m", "Advance HEAD"], { timeoutMs: 10_000 });
 
       const removedOrch2 = new BrokerWorkOrchestrator({
         nodeId: "node-local",
