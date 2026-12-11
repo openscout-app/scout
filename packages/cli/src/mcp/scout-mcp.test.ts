@@ -147,6 +147,39 @@ describe("createScoutMcpServer", () => {
     expect((result.structuredContent as { counts?: { activeFlights: number } }).counts?.activeFlights).toBe(1);
   });
 
+  test("cancels every unfinished task the caller asked for with a label", async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const { client } = await connectTestServer({
+      resolveSenderId: async () => "lead",
+      readLabelCancelTargets: async (label, requesterId) => {
+        expect([label, requesterId]).toEqual(["red", "lead"]);
+        return [
+          { invocationId: "inv-1", flightId: "flt-1", state: "running", targetAgentId: "claude" },
+          { invocationId: "inv-2", flightId: "flt-2", state: "queued", targetAgentId: "codex" },
+        ];
+      },
+      scoutAskHandler: async (command) => {
+        sent.push(command as Record<string, unknown>);
+        return (command as { task?: { ref?: string } }).task?.ref === "inv-2"
+          ? { ok: false, state: "failed", ids: {}, error: { code: "task_followup_not_sent", message: "already finished" } }
+          : { ok: true, state: "queued", ids: { invocationId: "inv-1" }, workerInterrupted: true };
+      },
+    });
+
+    const result = await client.callTool({ name: "labels_cancel", arguments: { label: "red", because: "Picked blue." } });
+    const structured = result.structuredContent as { counts: Record<string, number>; results: Array<{ ok: boolean; error?: string }> };
+
+    expect(sent.map(command => command.task)).toEqual([
+      { version: 1, ref: "inv-1", cancel: true },
+      { version: 1, ref: "inv-2", cancel: true },
+    ]);
+    expect(sent.every(command => command.body === "Picked blue." && command.senderId === "lead")).toBe(true);
+    expect(new Set(sent.map(command => command.requestId)).size).toBe(2);
+    expect(structured.counts).toEqual({ matched: 2, cancelled: 1, failed: 1 });
+    expect(structured.results[1]?.error).toBe("already finished");
+    expect(result.isError).toBe(true);
+  });
+
   test("returns a normalized label feed", async () => {
     let receivedOptions:
       | { since?: number | null; limit?: number | null }

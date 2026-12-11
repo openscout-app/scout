@@ -1447,6 +1447,54 @@ export async function readScoutLabelFeed(
   });
 }
 
+export type ScoutLabelCancelTarget = {
+  invocationId: string;
+  flightId: string;
+  state: string;
+  targetAgentId: string;
+};
+
+/**
+ * The unfinished tasks a requester asked for that carry a label: what cancel
+ * by label stops. One entry per task, on its newest unfinished flight. Only
+ * the requester's own tasks are returned; the runtime still checks each cancel.
+ */
+export function selectScoutLabelCancelTargets(
+  snapshot: ScoutBrokerSnapshot,
+  label: string,
+  requesterId: string,
+): ScoutLabelCancelTarget[] {
+  const normalizedLabel = normalizeSingleScoutLabel(label);
+  const matchingWorkIds = new Set(matchingWorkIdsForLabel(snapshot, normalizedLabel));
+  const byInvocation = new Map<string, ScoutLabelCancelTarget & { at: number }>();
+  for (const flight of Object.values(snapshot.flights ?? {}) as ScoutFlightRecord[]) {
+    if (!isActiveLabelFlightState(flight.state)) continue;
+    const invocation = snapshot.invocations?.[flight.invocationId] as ScoutBrokerInvocationRecord | undefined;
+    if ((invocation?.requesterId ?? flight.requesterId) !== requesterId) continue;
+    const workId = flightWorkId(flight, invocation);
+    const labels = labelsForFlight(flight, invocation, workId ? snapshot.collaborationRecords?.[workId] : undefined);
+    if (!labelListIncludes(labels, normalizedLabel) && !(workId && matchingWorkIds.has(workId))) continue;
+    const at = flightLastActivityAt(flight, invocation) ?? 0;
+    const known = byInvocation.get(flight.invocationId);
+    if (known && known.at >= at) continue;
+    byInvocation.set(flight.invocationId, {
+      invocationId: flight.invocationId, flightId: flight.id, state: flight.state, targetAgentId: flight.targetAgentId, at,
+    });
+  }
+  return [...byInvocation.values()]
+    .sort((left, right) => left.at - right.at || left.invocationId.localeCompare(right.invocationId))
+    .map(({ at: _at, ...target }) => target);
+}
+
+export async function readScoutLabelCancelTargets(
+  label: string,
+  requesterId: string,
+  baseUrl = resolveScoutBrokerUrl(),
+): Promise<ScoutLabelCancelTarget[] | null> {
+  const snapshot = await readScoutBrokerSnapshot(baseUrl);
+  return snapshot ? selectScoutLabelCancelTargets(snapshot, label, requesterId) : null;
+}
+
 export function buildScoutLabelBrief(
   snapshot: ScoutBrokerSnapshot,
   label: string,

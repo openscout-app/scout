@@ -30,6 +30,7 @@ import {
   askScoutQuestion,
   askScoutSessionById,
   buildScoutLabelBrief,
+  selectScoutLabelCancelTargets,
   buildScoutLabelFeed,
   deliverScoutAsk,
   replyToScoutMessage,
@@ -386,6 +387,41 @@ describe("readScoutCapabilityMatrix", () => {
     registerActiveScoutBrokerService(service);
 
     await expect(readScoutCapabilityMatrix()).resolves.toEqual(capabilitySnapshot);
+  });
+});
+
+describe("selectScoutLabelCancelTargets", () => {
+  test("picks the requester's own unfinished tasks with the label, once each", () => {
+    const invocation = (id: string, requesterId: string, labels: string[], createdAt: number) => ({
+      id, requesterId, requesterNodeId: "node-1", targetAgentId: `agent-${id}`, action: "consult" as const,
+      task: "try it", ensureAwake: true, stream: false, labels, createdAt,
+    });
+    const flight = (id: string, invocationId: string, requesterId: string, state: string, startedAt: number) => ({
+      id, invocationId, requesterId, targetAgentId: `agent-${invocationId}`, state, startedAt,
+    });
+    const snapshot = createRuntimeRegistrySnapshot({
+      invocations: {
+        "inv-red": invocation("inv-red", "lead", ["red"], 1),
+        "inv-queued": invocation("inv-queued", "lead", ["red", "attempt"], 2),
+        "inv-done": invocation("inv-done", "lead", ["red"], 3),
+        "inv-other": invocation("inv-other", "someone-else", ["red"], 4),
+        "inv-blue": invocation("inv-blue", "lead", ["blue"], 5),
+      },
+      flights: {
+        "flt-red-old": flight("flt-red-old", "inv-red", "lead", "queued", 10),
+        "flt-red": flight("flt-red", "inv-red", "lead", "running", 20),
+        "flt-queued": flight("flt-queued", "inv-queued", "lead", "queued", 15),
+        "flt-done": flight("flt-done", "inv-done", "lead", "completed", 30),
+        "flt-other": flight("flt-other", "inv-other", "someone-else", "running", 40),
+        "flt-blue": flight("flt-blue", "inv-blue", "lead", "running", 50),
+      },
+    } as never);
+
+    expect(selectScoutLabelCancelTargets(snapshot, "red", "lead")).toEqual([
+      { invocationId: "inv-queued", flightId: "flt-queued", state: "queued", targetAgentId: "agent-inv-queued" },
+      { invocationId: "inv-red", flightId: "flt-red", state: "running", targetAgentId: "agent-inv-red" },
+    ]);
+    expect(selectScoutLabelCancelTargets(snapshot, "red", "nobody")).toEqual([]);
   });
 });
 
