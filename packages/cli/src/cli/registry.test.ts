@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { parseAskCommandOptions } from "./options.ts";
+import { parseReplyCommandOptions } from "./commands/reply.ts";
+import { SCOUT_COMMAND_GRAMMAR } from "./registry-grammar.ts";
 import { suggestScoutCommand, suggestScoutFlag, unknownScoutCommandMessage, unknownScoutFlagMessage } from "./registry.ts";
 
 describe("unknown command teaching", () => {
@@ -34,4 +37,32 @@ describe("unknown flag teaching", () => {
     expect(suggestScoutFlag("no-such-command", "--to")).toBeUndefined();
     expect(unknownScoutFlagMessage("ask", "--message-file")).toBe("unknown flag --message-file; run scout ask --help");
   });
+});
+
+describe("flag table matches the parsers", () => {
+  const tableFlags = (command: string) =>
+    SCOUT_COMMAND_GRAMMAR[command]!.flags.split(/\s+/).filter(Boolean).map((flag) => ({ flag: flag.replace(/=$/, ""), takesValue: flag.endsWith("=") }));
+  // Every `"--flag"` literal in a parser's own source. A flag the parser accepts but the table lacks shows up here.
+  // `--context-root` is stripped by a shared prefix helper, outside parseAskCommandOptions' own source.
+  const sourceFlags = (parser: Function, extra: string[] = []) =>
+    [...new Set([...parser.toString().matchAll(/"(--[a-z][a-z0-9-]*)"/g)].map((match) => match[1]!).concat(extra))];
+  const isUnknownFlag = (parse: () => unknown) => {
+    try { parse(); return false; } catch (error) { return /^unknown flag /.test((error as Error).message); }
+  };
+  const parsers: Record<string, { parse: (args: string[]) => unknown; source: string[] }> = {
+    ask: { parse: (args) => parseAskCommandOptions(args, "/tmp"), source: sourceFlags(parseAskCommandOptions, ["--context-root"]) },
+    reply: { parse: (args) => parseReplyCommandOptions(args), source: sourceFlags(parseReplyCommandOptions) },
+  };
+
+  for (const [command, { parse, source }] of Object.entries(parsers)) {
+    test(`${command}: every flag in the table is accepted by the parser`, () => {
+      for (const { flag, takesValue } of tableFlags(command)) {
+        expect([flag, isUnknownFlag(() => parse(takesValue ? [flag, "x", "body"] : [flag, "body"]))]).toEqual([flag, false]);
+      }
+    });
+    test(`${command}: every flag the parser accepts is in the table`, () => {
+      const declared = new Set(tableFlags(command).map(({ flag }) => flag));
+      expect(source.filter((flag) => !declared.has(flag))).toEqual([]);
+    });
+  }
 });
