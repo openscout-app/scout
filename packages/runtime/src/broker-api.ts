@@ -418,9 +418,37 @@ function adoptedKeySigns(baseUrl: string, method: string, path: string, body: st
   return adoptedBrokerAttributionRoutes.has(`${method.toUpperCase()} ${path.split("?")[0]}`);
 }
 
-/** Body fields the runtime reads as the sender's own claim (plus `caller.actorId`). */
-const SENDER_CLAIM_FIELDS = ["actorId", "requesterId", "senderId", "createdById", "askedById", "answeredById",
-  "assignedById", "revokedById", "requestedById"] as const;
+// Only the sender slot read by this operation is a claim. Identically named
+// fields on other operations can be subjects, recipients or forwarded data.
+function senderClaimField(path: string, body: Record<string, unknown>): string | undefined {
+  switch (path) {
+    case "/v1/messages/reply": return "ref" in body || "to" in body ? "senderId" : "actorId";
+    case "/v1/messages":
+    case "/v1/messages/with-attachments":
+    case "/v1/operator/notify-with-attachment":
+    case "/v1/attachments/read":
+    case "/v1/message-reactions":
+    case "/v1/message-reactions/remove":
+    case "/v1/tasks/notify":
+    case "/v1/collaboration/events":
+    case "/v1/work/claim":
+    case "/v1/work/update":
+    case "/v1/work/move":
+    case "/v1/work/review": return "actorId";
+    case "/v1/roles/assignments": return "assignedById";
+    case "/v1/collaboration/records": return "createdById";
+    case "/v1/manual-review/dispatches":
+    case "/v1/manual-review/occurrences": return "requestedById";
+    case "/v1/flights":
+    case "/v1/invocations":
+    case "/v1/deliver":
+    case "/v1/skills/run": return "requesterId";
+  }
+  if (/^\/v1\/roles\/assignments\/[^/]+\/revoke$/.test(path)) return "revokedById";
+  if (/^\/v1\/collaboration\/records\/[^/]+\/invoke$/.test(path)) return "requesterId";
+  if (/^\/v1\/(?:roles\/slots\/[^/]+|missions\/[^/]+\/log|conversations\/[^/]+\/(?:questions\/[^/]+\/respond|corrections|pins))$/.test(path)) return "actorId";
+  if (body.operation === "preferences" && /^\/v1\/conversations\/[^/]+\/read-cursors$/.test(path)) return "actorId";
+}
 
 export type UnsignedOperatorClaimPolicy = {
   /** Whether this claimed id names the operator. */
@@ -441,17 +469,18 @@ export function setUnsignedOperatorClaimPolicy(policy: UnsignedOperatorClaimPoli
 }
 
 /** Rewrite operator claims in sender fields: to the named sender when unsigned, to `operator` when signed. */
-function withOperatorClaimFor(body: unknown, policy: UnsignedOperatorClaimPolicy, signed: boolean): unknown {
+function withOperatorClaimFor(path: string, body: unknown, policy: UnsignedOperatorClaimPolicy, signed: boolean): unknown {
   if (!body || typeof body !== "object" || Array.isArray(body)) return body;
   let replacement: string | undefined;
   const named = () => (replacement ??= signed ? "operator" : policy.replacement());
   const record = body as Record<string, unknown>;
   let next: Record<string, unknown> | undefined;
-  for (const field of SENDER_CLAIM_FIELDS) {
+  const field = senderClaimField(path, record);
+  if (field) {
     const value = record[field];
     if (typeof value === "string" && policy.isOperatorClaim(value.trim()) && value !== named()) (next ??= { ...record })[field] = named();
   }
-  const caller = record.caller;
+  const caller = (path === "/v1/deliver" || path === "/v1/skills/run") && record.caller;
   if (caller && typeof caller === "object" && !Array.isArray(caller)) {
     const actorId = (caller as Record<string, unknown>).actorId;
     if (typeof actorId === "string" && policy.isOperatorClaim(actorId.trim()) && actorId !== named()) {
@@ -468,8 +497,8 @@ async function withBrokerAttribution<T>(baseUrl: string, path: string, options: 
     ? adoptedBrokerAttributionKey : undefined;
   const keyFile = adoptedBrokerAttributionKey ? undefined : process.env.OPENSCOUT_ATTRIBUTION_KEY_FILE;
   const key = adopted ?? (keyFile ? readLocalAdminKey(keyFile) : undefined);
-  if (unsignedOperatorClaimPolicy && options.body !== undefined) {
-    const rewritten = withOperatorClaimFor(options.body, unsignedOperatorClaimPolicy, Boolean(key));
+  if (method.toUpperCase() === "POST" && unsignedOperatorClaimPolicy && options.body !== undefined) {
+    const rewritten = withOperatorClaimFor(path.split("?")[0]!, options.body, unsignedOperatorClaimPolicy, Boolean(key));
     if (rewritten !== options.body) options = { ...options, body: rewritten as typeof options.body };
   }
   if (!key) return options;

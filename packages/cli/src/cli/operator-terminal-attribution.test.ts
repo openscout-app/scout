@@ -191,7 +191,8 @@ describe("the terminal route fence", () => {
     await send(baseUrl, "POST /v1/messages", { actorId: operatorName || "operator", body: "x" });
     await send(baseUrl, "POST /v1/roles/assignments", { assignedById: "operator" });
     await send(baseUrl, "POST /v1/messages", { actorId: "builder-agent", body: "x" });
-    const [deliver, named, role, agent] = seen.map(entry => entry.body!);
+    await send(baseUrl, "POST /v1/agents", { actorId: "operator" });
+    const [deliver, named, role, agent, registration] = seen.map(entry => entry.body!);
     const sender = deliver!.requesterId as string;
     expect(sender).not.toBe("operator");
     expect(sender).toContain("acme-app");
@@ -199,7 +200,33 @@ describe("the terminal route fence", () => {
     expect(named!.actorId).toBe(sender);
     expect(role!.assignedById).toBe(sender);
     expect(agent!.actorId).toBe("builder-agent");
+    expect(registration!.actorId).toBe("operator");
     expect(seen.every(entry => !entry.signed)).toBe(true);
+  });
+
+  test("local broker writes rewrite their sender claim without changing the subject", async () => {
+    // Pinned from broker-http-router (including attributedActorId and task replies),
+    // broker-http-entity-write-routes and broker-attachments-http. Mesh bundles
+    // carry forwarded claims; actor registration names a subject, not a sender.
+    const fields: Record<string, string[]> = {
+      requesterId: ["deliver", "skills/run", "flights", "invocations", "collaboration/records/r/invoke"],
+      senderId: ["messages/reply"],
+      actorId: ["messages", "messages/reply", "messages/with-attachments", "operator/notify-with-attachment",
+        "attachments/read", "message-reactions", "message-reactions/remove", "tasks/notify", "collaboration/events",
+        "work/claim", "work/update", "work/move", "work/review", "roles/slots/r", "missions/m/log",
+        "conversations/c/questions/q/respond", "conversations/c/corrections", "conversations/c/pins", "conversations/c/read-cursors"],
+      assignedById: ["roles/assignments"], revokedById: ["roles/assignments/r/revoke"],
+      createdById: ["collaboration/records"], requestedById: ["manual-review/dispatches", "manual-review/occurrences"],
+    };
+    const { seen, baseUrl } = setup();
+    installUnsignedOperatorClaimPolicy({}, () => "/tmp/acme-app");
+    for (const [field, paths] of Object.entries(fields)) for (const path of paths) {
+      await send(baseUrl, `POST /v1/${path}`, { [field]: "operator", targetAgentId: "operator",
+        ...(field === "senderId" ? { ref: "f" } : {}), ...(path.endsWith("/read-cursors") ? { operation: "preferences" } : {}) });
+      const body = seen.at(-1)!.body!;
+      expect(body[field], path).toContain("acme-app");
+      expect(body.targetAgentId).toBe("operator");
+    }
   });
 
   test("a signed request keeps the operator claim, and the operator's name becomes operator", async () => {
