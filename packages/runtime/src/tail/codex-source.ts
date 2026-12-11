@@ -1,7 +1,8 @@
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync, type Dirent } from "node:fs";
+import { closeSync, openSync, readdirSync, readFileSync, readSync, statSync, type Dirent } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
+import { discoveryDirectoryEntries } from "./discovery-directory.js";
 import { classifyCodexPrompt } from "@openscout/agent-sessions/adapters/codex/prompt-markup";
 import { compactClassifiedPrompt, type ClassifiedPrompt } from "@openscout/agent-sessions";
 
@@ -100,7 +101,7 @@ export function codexSessionRoots(): string[] {
     join(resolveOpenScoutSupportPaths().runtimeDirectory, "codex-background-home.noindex", "sessions"),
     join(resolveOpenScoutSupportPaths().runtimeDirectory, "codex-background-home", "sessions"),
   ];
-  return [...new Set(roots)].filter((root) => existsSync(root));
+  return [...new Set(roots)];
 }
 
 function isCodexAppServerProcess(command: string): boolean {
@@ -219,12 +220,7 @@ function walkRecentJsonlFiles(
   const stack = [root];
   while (stack.length > 0) {
     const dir = stack.pop()!;
-    let entries: string[] = [];
-    try {
-      entries = readdirSync(dir);
-    } catch {
-      continue;
-    }
+    const entries = discoveryDirectoryEntries(dir);
     for (const entry of entries) {
       const path = join(dir, entry);
       let stats;
@@ -643,9 +639,6 @@ export const CodexSource: TranscriptSource = {
   discoverProcesses(): Promise<DiscoveredProcess[]> {
     return discoverCodexProcesses();
   },
-  // A readable sessions root can have no files inside the activity window;
-  // that is "nothing recent", not "can't tell".
-  discoveryAvailability: () => (codexSessionRoots().length ? "available" : "unknown"),
   discoverTranscripts(_processes: DiscoveredProcess[], scope: TailDiscoveryScope = "shallow"): DiscoveredTranscript[] {
     return discoverCodexTranscripts(scope);
   },

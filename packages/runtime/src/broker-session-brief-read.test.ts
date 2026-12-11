@@ -502,6 +502,7 @@ describe("createSessionBriefRead", () => {
     const read = createSessionBriefRead({
       nodeId: "node-1",
       now: () => BASE_NOW_MS,
+      readEndpoints: () => ({}),
       readCache: () => cached,
       readWorkspaceFootprint: async () => STUB_WORKSPACE,
     });
@@ -520,7 +521,7 @@ describe("createSessionBriefRead", () => {
     expect(brief.touchedFiles).toMatchObject([{ path: "packages/runtime/router.ts", state: "modified", touches: 1 }]);
 
     // Not found when inventory is available -> 404; invalid/mixed queries -> 400
-    expect((await read(new URL("http://local/v1/observed-sessions/brief?ref=missing-session"))).status).toBe(404);
+    expect(await read(new URL("http://local/v1/observed-sessions/brief?ref=session-unlinked"))).toMatchObject({ status: 404, body: { hint: expect.stringContaining("scout status <flightId>") } });
     expect((await read(new URL("http://local/v1/observed-sessions/brief?ref=shared-id&nativeSessionId=shared-id"))).status).toBe(400);
     expect((await read(new URL("http://local/v1/observed-sessions/brief?harness=codex"))).status).toBe(400);
     expect((await read(new URL("http://local/v1/observed-sessions/brief?ref=shared-id&extra=1"))).status).toBe(400);

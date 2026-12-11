@@ -52,8 +52,12 @@ candidates. Runtime coverage replaces the old 80-web-session truncation guess.
   and node/native identity fields are null. Reachability is separate evidence.
 
 The runtime currently reports conversation and terminal link domains as
-`unsupported`. A by-ref lookup cannot establish uniqueness. The client does not
-use `/resolve` to guess between identity kinds.
+`unsupported`. They do not participate in by-ref lookups. Within a complete
+cached window, `/resolve` can match a native session id or a linked agent id;
+it reports collisions rather than guessing. An ask's target agent id alone
+does not prove a transcript exists. Use the exact identity from
+`scout radar --all --json` on the target host, or inspect the ask with
+`scout status <flightId>`.
 
 ## Indexed history is still indexed history
 

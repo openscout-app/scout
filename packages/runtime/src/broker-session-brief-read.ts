@@ -27,6 +27,7 @@ import {
   observedSessionKey,
   ObservedSessionReadError,
   selectObservedSession,
+  missingObservedSession,
   type ObservedSessionReadDeps,
 } from "./broker-observed-sessions-read.js";
 import { execSystemFile } from "./system-probes/exec.js";
@@ -1433,7 +1434,7 @@ function resolveBriefSession(inventory: ObservedSessionInventory, url: URL): Obs
     throw new ObservedSessionReadError(400, "invalid_session_selector");
   }
   if (inventory.availability === "not_scanned" || inventory.availability === "unavailable") {
-    throw new ObservedSessionReadError(503, "session_inventory_unavailable");
+    throw missingObservedSession(inventory, true);
   }
 
   const normalizedHarness = harness !== null ? observedHarness(harness) : null;
@@ -1460,11 +1461,7 @@ function resolveBriefSession(inventory: ObservedSessionInventory, url: URL): Obs
     throw new ObservedSessionReadError(409, "ambiguous_session_ref", candidates, matchedRows.length > 128);
   }
   if (matchedRows.length === 0) {
-    const complete = inventory.availability === "available" && !inventory.coverage.truncated;
-    throw new ObservedSessionReadError(
-      complete ? 404 : 503,
-      complete ? "session_not_observed" : "session_inventory_unavailable",
-    );
+    throw missingObservedSession(inventory, true);
   }
 
   const target = matchedRows[0]!;
@@ -1555,17 +1552,7 @@ export function createSessionBriefRead(deps: SessionBriefReadDeps) {
       };
       return { status: 200, body };
     } catch (error) {
-      if (error instanceof ObservedSessionReadError) {
-        return {
-          status: error.status,
-          body: {
-            error: error.code,
-            ...(error.candidates.length
-              ? { candidates: error.candidates, candidatesTruncated: error.candidatesTruncated }
-              : {}),
-          },
-        };
-      }
+      if (error instanceof ObservedSessionReadError) return error.response();
       if (error instanceof SessionBriefError) {
         return { status: error.status, body: { error: error.code } };
       }

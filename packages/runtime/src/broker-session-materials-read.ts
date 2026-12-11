@@ -133,7 +133,7 @@ export function createSessionMaterialsRead(deps: ObservedSessionReadDeps) {
           excludedOutsideWorktree: projected.excluded, pendingActions: projected.pending, failedActions: projected.failed, skippedRecords: parsed.skippedLineCount, complete: projected.pending === 0 && projected.failed === 0 && parsed.skippedLineCount === 0 } };
       return { status: 200, body };
     } catch (error) {
-      if (error instanceof ObservedSessionReadError) return { status: error.status, body: { error: error.code, ...(error.candidates.length ? { candidates: error.candidates, candidatesTruncated: error.candidatesTruncated } : {}) } };
+      if (error instanceof ObservedSessionReadError) return error.response();
       return error instanceof MaterialReadError ? { status: error.status, body: { error: error.code } } : { status: 503, body: { error: "session_materials_source_unavailable" } };
     } finally { active = false; }
   };

@@ -1,7 +1,8 @@
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
+import { discoveryDirectoryEntries } from "./discovery-directory.js";
 import {
   buildParentChain,
   classifyAttribution,
@@ -118,7 +119,7 @@ function discoveryLimit(scope: TailDiscoveryScope): number {
 function grokSessionRoots(): string[] {
   const explicit = process.env.OPENSCOUT_TAIL_GROK_SESSIONS_ROOT;
   if (explicit?.trim()) return [explicit.trim()];
-  return [join(homedir(), ".grok", "sessions")].filter((root) => existsSync(root));
+  return [join(homedir(), ".grok", "sessions")];
 }
 
 function isGrokProcess(command: string): boolean {
@@ -262,12 +263,7 @@ function walkRecentGrokEventFiles(
   const stack = [root];
   while (stack.length > 0) {
     const dir = stack.pop()!;
-    let entries: string[] = [];
-    try {
-      entries = readdirSync(dir);
-    } catch {
-      continue;
-    }
+    const entries = discoveryDirectoryEntries(dir);
     for (const entry of entries) {
       const path = join(dir, entry);
       let stats;

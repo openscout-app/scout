@@ -52,19 +52,24 @@ export async function readScoutRuntimeJson<T>(context: Pick<ScoutCommandContext,
     });
   } catch (error) {
     if (!(error instanceof ScoutBrokerHttpError)) throw error;
-    let code: unknown;
-    try { code = JSON.parse(/returned \d+: (.*)$/s.exec(error.message)?.[1] ?? "").error; } catch {}
-    // Status is part of the materials contract: identity_unverified at 409 and
-    // 503 are not interchangeable. Never turn unavailable into empty data.
-    const hint = typeof code === "string" ? RUNTIME_ERROR_HINTS[code] : undefined;
+    const code = error.code;
+    let hint = code ? RUNTIME_ERROR_HINTS[code] : undefined;
+    if (hint) {
+      // Never print an arbitrary response body or stack trace.
+      try {
+        const detail = JSON.parse(error.body).hint;
+        if (typeof detail === "string" && detail.length <= 2048 && !/[\x00-\x1f\x7f]/u.test(detail)) hint = detail;
+      } catch {}
+    }
     throw new ScoutCliError(`Scout runtime API request failed: HTTP ${error.status}${typeof code === "string" ? ` ${code}` : ""}${hint ? ` (${hint})` : ""}`);
   }
 }
 
 const RUNTIME_ERROR_HINTS: Record<string, string> = {
   session_source_unavailable: "the harness scan can't see this session right now; it may have ended or gone idle. Try `scout status <handle>`",
+  session_not_observed: "use the native session identity from `scout radar --all --json` on the target host",
   session_lookup_incomplete: "a harness scan is incomplete, so this ref can't be proven unique; pass --node and --harness with the session id",
-  session_inventory_unavailable: "Scout hasn't finished scanning harness sessions yet; retry in a few seconds",
+  session_inventory_unavailable: "inspect source coverage with `scout radar --all --json` on the target host",
 };
 
 /** Only explicit tuples can establish identity while link domains are incomplete. */

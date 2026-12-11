@@ -2,6 +2,7 @@ import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from
 import { open as openFile, readdir, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 
+import { emptyIfMissing } from "./discovery-directory.js";
 import { classifyClaudeCodePrompt } from "@openscout/agent-sessions/adapters/claude-code/prompt-markup";
 import { compactClassifiedPrompt, type ClassifiedPrompt } from "@openscout/agent-sessions";
 
@@ -313,8 +314,8 @@ async function fallbackCwdForPathAsync(filePath: string): Promise<string | null>
 async function listJsonlFilesAsync(dir: string, pattern: RegExp = /\.jsonl$/u): Promise<string[]> {
   try {
     return (await readdir(dir)).filter((entry) => pattern.test(entry));
-  } catch {
-    return [];
+  } catch (error) {
+    return emptyIfMissing(error);
   }
 }
 
@@ -327,15 +328,10 @@ async function listJsonlFilesAsync(dir: string, pattern: RegExp = /\.jsonl$/u): 
 async function listRecentClaudeProjectTranscripts(
   root: string,
   scope: TailDiscoveryScope,
-): Promise<ClaudeTranscriptFile[] | null> {
+): Promise<ClaudeTranscriptFile[]> {
   const cutoff = Date.now() - discoveryWindowMs(scope);
   const found: ClaudeTranscriptFile[] = [];
-  let projectDirs: string[] = [];
-  try {
-    projectDirs = await readdir(root);
-  } catch {
-    return null;
-  }
+  const projectDirs = await readdir(root).catch(emptyIfMissing);
 
   for (const entry of projectDirs) {
     const projectDir = join(root, entry);
@@ -642,12 +638,9 @@ export const ClaudeSource: TranscriptSource = {
   discoverProcesses(): Promise<DiscoveredProcess[]> {
     return discoverClaudeProcesses();
   },
-  // A readable projects directory can have no files inside the activity window.
-  discoveryAvailability: () => "available",
   async discoverTranscripts(_processes: DiscoveredProcess[], scope: TailDiscoveryScope = "shallow"): Promise<DiscoveredTranscript[]> {
     const scans = await Promise.all(claudeProjectRoots().map(({ root }) => listRecentClaudeProjectTranscripts(root, scope)));
-    if (scans.every(files => files === null)) throw new Error("No Claude projects directory could be read");
-    const files = scans.flatMap(files => files ?? [])
+    const files = scans.flat()
       .sort((a, b) => b.mtimeMs - a.mtimeMs)
       .slice(0, discoveryLimit(scope));
     const out: DiscoveredTranscript[] = [];
