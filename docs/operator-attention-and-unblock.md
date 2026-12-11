@@ -137,7 +137,7 @@ Implemented now:
 - APNs alert routing now sends inbox alerts for any projected item.
 - iOS Inbox can decode and display approvals, questions, failures, session errors, and native attention.
 - Approval actions remain approve/deny.
-- Non-approval attention items provide `Open Session` and local `Dismiss`, following the no-dead-end UI rule in `docs/eng/no-dead-end-ui.md`.
+- Non-approval attention items provide `Open Session` and local `Dismiss`, so no attention item is a dead end.
 - The iOS tRPC route map includes `question/answer`, so timeline question blocks can use the existing answer-question bridge path.
 - Scout MCP `ask` supports `replyMode: "notify"` and emits `notifications/scout/reply`.
 - The optional [Linux Omarchy notification observer](linux-desktop.md) presents

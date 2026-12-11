@@ -59,7 +59,7 @@ Agent posts to the Feed: [posts.agent.md](./posts.agent.md).
 
 | Need | Doc |
 |---|---|
-| GitHub first scan | `README.md`, `docs/README.md` |
+| GitHub first scan | `README.md` |
 | install/bootstrap | `install.md` |
 | first run | `docs/quickstart.md` |
 | architecture | `docs/architecture.md` |

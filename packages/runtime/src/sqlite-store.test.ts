@@ -219,6 +219,59 @@ describe("SQLiteControlPlaneStore", () => {
     }
   });
 
+  test("drops an event that can never be written and keeps the rest of the queue", () => {
+    const store = createStore();
+    const internals = store as unknown as {
+      persistEventsBatch: (events: Array<{ id: string }>) => void;
+    };
+    const persistEventsBatch = internals.persistEventsBatch;
+    const attempts: string[][] = [];
+    const logged: string[] = [];
+    const consoleError = console.error;
+    console.error = (message: unknown) => { logged.push(String(message)); };
+
+    internals.persistEventsBatch = (events) => {
+      attempts.push(events.map((event) => event.id));
+      persistEventsBatch(events);
+    };
+
+    try {
+      store.recordEvent(testControlEvent("evt-1", 1));
+      const poison = testControlEvent("evt-bad", 2);
+      Object.assign(poison.payload, { circular: poison.payload });
+      store.recordEvent(poison);
+      store.recordEvent(testControlEvent("evt-2", 3));
+
+      expect(store.recentEvents(10).map((event) => event.id).sort()).toEqual(["evt-1", "evt-2"]);
+      expect(attempts).toEqual([["evt-1", "evt-bad", "evt-2"], ["evt-1"], ["evt-bad"], ["evt-2"]]);
+      expect(logged).toHaveLength(1);
+      expect(logged[0]).toContain("evt-bad");
+      store.recordEvent(testControlEvent("evt-3", 4));
+      expect(store.recentEvents(10).map((event) => event.id)).toContain("evt-3");
+    } finally {
+      console.error = consoleError;
+      internals.persistEventsBatch = persistEventsBatch;
+      store.close();
+    }
+  });
+
+  test("preserves queued events after a storage failure", () => {
+    const store = createStore();
+    const internals = store as unknown as { persistEventsBatch: (events: unknown[]) => void };
+    const persist = internals.persistEventsBatch;
+    internals.persistEventsBatch = () => { throw new Error("disk I/O error"); };
+
+    try {
+      store.recordEvent(testControlEvent("evt-1", 1));
+      expect(() => store.recentEvents(10)).toThrow("disk I/O error");
+      internals.persistEventsBatch = persist;
+      expect(store.recentEvents(10).map((event) => event.id)).toEqual(["evt-1"]);
+    } finally {
+      internals.persistEventsBatch = persist;
+      store.close();
+    }
+  });
+
   test("keeps a busy close retryable instead of closing under queued events", async () => {
     const store = createStore();
     const internals = store as unknown as {

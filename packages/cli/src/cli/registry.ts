@@ -129,7 +129,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "up", summary: "Spawn a local agent for a project" },
   { name: "down", summary: "Stop one or all local agents" },
   { name: "ps", summary: "List configured local agents" },
-  { name: "restart", summary: "Restart configured local agents" },
+  { name: "restart", summary: "Relaunch every configured local agent (not the broker; see scout app restart)" },
   { name: "desktop", summary: "Open, install, update, or manage the Scout Desktop app" },
   {
     name: "app",

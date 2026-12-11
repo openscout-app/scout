@@ -126,9 +126,9 @@ scout ask --project . --harness codex \
   "Inspect this repository and report the narrowest useful verification command."
 ```
 
-Use the durable handle Scout returns for follow-up. Use `scout tell` only for a
-tell or status update where no reply is expected; use `scout ask` when another
-agent should act, investigate, judge, or report back.
+Use the durable handle Scout returns for follow-up. Use `scout ask` when another
+agent should act, investigate, judge, or report back. Add `--fyi` for news or a
+status update where no reply is expected.
 
 ## Work from source
 

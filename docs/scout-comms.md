@@ -695,7 +695,3 @@ When building a Scout client or plugin:
 - `docs/agents-and-collaboration.md`
 - `docs/agent-integration-contract.md`
 - `docs/architecture.md#the-data-model`
-- `docs/eng/sco-014-broker-owned-routing-and-context.md`
-- `docs/eng/sco-017-scout-broker-reply-context.md`
-- `docs/eng/sco-019-lightweight-mission-channels.md`
-- `docs/eng/sco-026-scout-comms-grammar-and-semantic-hints.md`

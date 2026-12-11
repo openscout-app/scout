@@ -46,6 +46,16 @@ export function renderScoutDownResult(agent: ScoutAgentStatus | null): string {
   return `Stopped ${agent.agentId}`;
 }
 
+export function renderScoutRestartPlan(agents: ScoutAgentStatus[]): string {
+  if (agents.length === 0) {
+    return "No local agents to restart.";
+  }
+  return [
+    `scout restart would relaunch ${agents.length} agent${agents.length === 1 ? "" : "s"}:`,
+    ...agents.map((agent) => `  ${agent.agentId} (${agent.harness}, ${agent.projectRoot})`),
+  ].join("\n");
+}
+
 export function renderScoutRestartResult(agents: ScoutAgentStatus[]): string {
   if (agents.length === 0) {
     return "No local agents to restart.";

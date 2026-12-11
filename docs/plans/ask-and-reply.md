@@ -1,6 +1,6 @@
 # Two verbs: ask and reply
 
-Status: Accepted 2026-10-16; in progress on `ask-reply-verbs`. Revision 4, 2026-10-28. Revisions 1 to 3 had two review rounds by Codex and Fable.
+Status: Accepted 2026-10-16; implemented. The removed verbs are reserved in `packages/cli/src/cli/removed-verbs.ts`. Revision 4, 2026-10-28. Revisions 1 to 3 had two review rounds by Codex and Fable.
 Date: 2026-10-16
 Supersedes: `send-default-tracked-work.md`
 
@@ -151,7 +151,7 @@ The CLI defaults to inline today and MCP to notify (`packages/cli/src/cli/comman
 
 ## `reply`: answering
 
-`scout reply --ref <task> "…"` is how the recipient of a task answers it. Today's CLI path is `scout tell --ref`.
+`scout reply --ref <task> "…"` is how the recipient of a task answers it. It replaces the removed `scout tell --ref`.
 
 | Form | Effect |
 | --- | --- |

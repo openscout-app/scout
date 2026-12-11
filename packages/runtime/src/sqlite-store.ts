@@ -1546,6 +1546,8 @@ function buildCollaborationRecord(row: CollaborationRecordRow): CollaborationRec
   };
 }
 
+class ControlEventSerializationError extends Error {}
+
 export class SQLiteControlPlaneStore {
   private readonly db: ControlPlaneSqliteDatabase;
   private readDb: ControlPlaneSqliteDatabase;
@@ -2051,10 +2053,33 @@ export class SQLiteControlPlaneStore {
     try {
       this.persistEventsBatch(nextBatch);
     } catch (error) {
+      if (error instanceof ControlEventSerializationError) {
+        this.persistEventsOneByOne(nextBatch);
+        return;
+      }
       // Preserve FIFO order when another writer temporarily owns SQLite. New
       // arrivals belong after this failed batch, never ahead of or instead of it.
       this.pendingEvents = [...nextBatch, ...this.pendingEvents];
       throw error;
+    }
+  }
+
+  /** The batch failed while serializing an event payload. Write its events one
+   * at a time, so that one event that can never be written is dropped and logged
+   * instead of staying at the head of the queue and failing every later flush. */
+  private persistEventsOneByOne(batch: ControlEvent[]): void {
+    for (let index = 0; index < batch.length; index += 1) {
+      const event = batch[index]!;
+      try {
+        this.persistEventsBatch([event]);
+      } catch (error) {
+        if (!(error instanceof ControlEventSerializationError)) {
+          this.pendingEvents = [...batch.slice(index), ...this.pendingEvents];
+          throw error;
+        }
+        const reason = error instanceof Error ? error.message : String(error);
+        console.error(`[openscout] dropped control event ${event.id} (${event.kind}); it cannot be written: ${reason}`);
+      }
     }
   }
 
@@ -5793,9 +5818,15 @@ export class SQLiteControlPlaneStore {
   /** Canonical replay writes the event in the caller's transaction before its
    * checkpoint advances. Ordinary UI/event batching retains recordEvent(). */
   recordEventDurably(event: ControlEvent): void {
+    let payload: string;
+    try {
+      payload = JSON.stringify(event.payload);
+    } catch (cause) {
+      throw new ControlEventSerializationError("Control event payload cannot be serialized", { cause });
+    }
     this.db.query(`INSERT OR REPLACE INTO events (id, kind, actor_id, node_id, ts, payload_json)
       VALUES (?1, ?2, ?3, ?4, ?5, ?6)`).run(
-      event.id, event.kind, event.actorId, event.nodeId ?? null, event.ts, JSON.stringify(event.payload),
+      event.id, event.kind, event.actorId, event.nodeId ?? null, event.ts, payload,
     );
   }
 

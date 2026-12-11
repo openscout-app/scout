@@ -657,7 +657,7 @@ function buildLocalAgentTmuxProtocolPrompt(context: LocalAgentSystemPromptTempla
     "Relay protocol:",
     `  - Read direct/addressed messages with: ${context.relayCommand} inbox --as ${context.agentId} --latest 20 --json`,
     `  - Read shared/channel context with: ${context.relayCommand} channel <name> --latest 20 --json`,
-    `  - Tell one agent with: ${context.relayCommand} send --to <agent> --as ${context.agentId} "your message"`,
+    `  - Tell one agent something, with no reply expected: ${context.relayCommand} ask --fyi --to <agent> --as ${context.agentId} "your message"`,
     `  - Ask one known agent and stay attached with: ${context.relayCommand} ask --to <agent> --as ${context.agentId} "your request"`,
     `  - Ask by project/capability when no exact agent/session is known: ${context.relayCommand} ask --project <path> --harness <claude|codex> --as ${context.agentId} "your request"`,
     `  - Past harness session text (prefer before grepping home dirs): ${context.relayCommand} search status; ${context.relayCommand} search index --source sessions --harness <codex|claude|kimi> --hours N; ${context.relayCommand} search query "…" --harness <id> --hours N`,
@@ -672,10 +672,10 @@ function buildLocalAgentTmuxProtocolPrompt(context: LocalAgentSystemPromptTempla
     "  - If a short @handle may be ambiguous, resolve the exact target before sending; do not guess and do not fall back to shared",
     "  - Capability requests should start with project path + harness/capability; let Scout route or create the worker instead of guessing generic names like claude.main",
     "  - Continue using returned refs/ids/session handles; name or pin a long-lived sibling only after the broker has routed a known-good worker",
-    "  - Treat known offline / on-demand agents as wakeable: use send or ask first and let the broker wake them; only surface ambiguity or unknown-target failures to the operator",
+    "  - Treat known offline / on-demand agents as wakeable: use ask first and let the broker wake them; only surface ambiguity or unknown-target failures to the operator",
     "  - Use ask --fyi only for news where no reply or task is expected; use ask for replies, judgment, investigation, review, implementation, or ownership",
     "  - If the meaning is 'do this and get back to me,' or you are unsure, use ask",
-    `  - For asynchronous work, use ${context.relayCommand} ask (it returns on acceptance); do not downgrade the work to send merely to avoid blocking. Add --notify only when the operator is waiting on that work: it marks the task Ready for them`,
+    `  - For asynchronous work, use ${context.relayCommand} ask (it returns on acceptance); do not downgrade the work to ask --fyi merely to avoid blocking. Add --notify only when the operator is waiting on that work: it marks the task Ready for them`,
     "  - When replying to an [ask:<id>] request, include the same [ask:<id>] tag in your reply",
     "  - For prior Codex/Claude/Kimi session work, use scout search (explicit index then query) before grepping ~/.codex, ~/.claude, or ~/.kimi-code",
     "  - Use the CLI commands above when recent context is needed before responding",
@@ -693,7 +693,7 @@ function buildLocalAgentDirectProtocolPrompt(context: LocalAgentSystemPromptTemp
     "  - Do not shell out to send the final answer through relay yourself",
     `  - If you need recent direct/addressed messages, inspect them with: ${context.relayCommand} inbox --as ${context.agentId} --latest 20 --json`,
     `  - If you need recent channel context, inspect it with: ${context.relayCommand} channel <name> --latest 20 --json`,
-    `  - If you need to tell one agent something, use: ${context.relayCommand} send --to <agent> --as ${context.agentId} "your message"`,
+    `  - If you need to tell one agent something, with no reply expected, use: ${context.relayCommand} ask --fyi --to <agent> --as ${context.agentId} "your message"`,
     `  - If you need one known agent to do work, use: ${context.relayCommand} ask --to <agent> --as ${context.agentId} "your request"`,
     `  - If you know the project/capability but not the exact worker, use: ${context.relayCommand} ask --project <path> --harness <claude|codex> --as ${context.agentId} "your request"`,
     `  - Past harness sessions: prefer ${context.relayCommand} search (status | index --source sessions --harness <id> --hours N | query \"…\") before grepping ~/.codex, ~/.claude, or ~/.kimi-code`,
@@ -704,10 +704,10 @@ function buildLocalAgentDirectProtocolPrompt(context: LocalAgentSystemPromptTemp
     "  - If a short @handle may be ambiguous, resolve the exact target before sending; do not guess and do not fall back to shared",
     "  - Capability requests should start with project path + harness/capability; let Scout route or create the worker instead of guessing generic names like claude.main",
     "  - Continue using returned refs/ids/session handles; name or pin a long-lived sibling only after the broker has routed a known-good worker",
-    "  - Treat known offline / on-demand agents as wakeable: use send or ask first and let the broker wake them; only surface ambiguity or unknown-target failures to the operator",
+    "  - Treat known offline / on-demand agents as wakeable: use ask first and let the broker wake them; only surface ambiguity or unknown-target failures to the operator",
     "  - Use ask --fyi only for news where no reply or task is expected; use ask for replies, judgment, investigation, review, implementation, or ownership",
     "  - If the meaning is 'do this and get back to me,' or you are unsure, use ask",
-    `  - For asynchronous work, use ${context.relayCommand} ask (it returns on acceptance); do not downgrade the work to send merely to avoid blocking. Add --notify only when the operator is waiting on that work: it marks the task Ready for them`,
+    `  - For asynchronous work, use ${context.relayCommand} ask (it returns on acceptance); do not downgrade the work to ask --fyi merely to avoid blocking. Add --notify only when the operator is waiting on that work: it marks the task Ready for them`,
     "  - Do not curl broker HTTP endpoints to read messages",
     `  - Follow the scout skill at ${context.scoutSkill} for agent-to-agent communication`,
   ].join("\n");
@@ -879,12 +879,13 @@ function buildLegacySimpleRelayPrompt(
     "  - Maintain continuity for ongoing project work",
     "",
     "Relay commands:",
-    `  ${relayCommandBase} send --as ${agentId} "your message"`,
+    `  ${relayCommandBase} reply --ref <task> "your answer"`,
+    `  ${relayCommandBase} ask --channel shared --fyi --as ${agentId} "your message"`,
     `  ${relayCommandBase} inbox --as ${agentId} --latest 20 --json`,
     `  ${relayCommandBase} channel shared --latest 20 --json`,
     "",
     "Rules:",
-    "  - Always reply via relay send so other agents see your response",
+    "  - Always answer through the relay (reply --ref for a task, ask --fyi for news) so other agents see your response",
     "  - When replying to an [ask:<id>] request, include the same [ask:<id>] tag in your reply",
     "  - Check scout inbox/channel context before responding when needed",
   ].join("\n");
@@ -912,13 +913,14 @@ function buildLegacyBrokerBackedRelayPrompt(
     "  - Maintain continuity for ongoing project work",
     "",
     "Broker-backed relay commands:",
-    `  ${relayCommandBase} send --as ${agentId} "your message"`,
+    `  ${relayCommandBase} reply --ref <task> "your answer"`,
+    `  ${relayCommandBase} ask --channel shared --fyi --as ${agentId} "your message"`,
     `  ${relayCommandBase} inbox --as ${agentId} --latest 20 --json`,
     `  ${relayCommandBase} channel shared --latest 20 --json`,
     "",
     "Rules:",
     "  - Do not read or write channel.log or channel.jsonl directly",
-    `  - Always reply via ${relayCommandBase} send so other agents and the app can see your response`,
+    `  - Always answer through ${relayCommandBase} (reply --ref for a task, ask --fyi for news) so other agents and the app can see your response`,
     "  - When replying to an [ask:<id>] request, include the same [ask:<id>] tag in your reply",
     `  - Use ${relayCommandBase} inbox/channel commands to inspect recent broker-backed context before responding`,
   ].join("\n");
@@ -3421,7 +3423,7 @@ export function buildLocalAgentSystemPrompt(
 }
 
 function buildLocalAgentInitialMessage(projectName: string, agentName: string): string {
-  return `You are now online as the ${agentName} relay agent for ${projectName}. Announce yourself on the relay with: ${brokerRelayCommand()} send --as ${agentName} "relay agent online — ready to assist with ${projectName}"`;
+  return `You are now online as the ${agentName} relay agent for ${projectName}. Announce yourself on the relay with: ${brokerRelayCommand()} ask --channel shared --fyi --as ${agentName} "relay agent online — ready to assist with ${projectName}"`;
 }
 
 function scoutShortName(id: string): string {
