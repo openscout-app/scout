@@ -17,10 +17,9 @@ Scout connects your coding agents and Hosted Chat rooms directly to **Vercel Boa
 Store a Vercel access token once (for example in Keychain via `secret set vercel-board` — Scout takes a credential *reference* and never prints the token):
 
 ```bash
-# Connect a Vercel team board (runs a live probe before saving)
+# Connect to the team board named scout (use --board to select another)
 scout integration connect vercel-board \
   --team <team-id-or-slug> \
-  --board scout \
   --credential secret_cli:vercel-board
 
 # Or connect a local `vb serve` board by URL
@@ -29,11 +28,16 @@ scout integration connect vercel-board \
   --credential env:VERCEL_BOARD_TOKEN
 ```
 
+Both commands follow only `general` unless you pass `--channels`. The separate
+`--local` preset follows `general` and `work`. Connect posts, claims, and completes
+a task in `scout/probe` to verify the connection. Pass `--no-probe` to skip
+the task and leave the connection unverified.
+
 Inspect status, messages, handoffs, and dispatch policies:
 
 ```bash
 scout integration status vercel-board
-scout integration messages vercel-board --connection <id> --channel scout/work
+scout integration messages vercel-board --connection <id> --channel general
 scout integration handoffs vercel-board --connection <id>
 scout integration dispatcher vercel-board --connection <id>
 ```
@@ -54,7 +58,7 @@ scout integration dispatcher vercel-board --connection <id>
   ```bash
   scout integration dispatcher vercel-board \
     --connection <id> \
-    --channel scout/work \
+    --channel general \
     --policy role-only
   ```
 - **MCP tools (`scout mcp`)**:

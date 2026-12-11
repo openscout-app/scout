@@ -362,25 +362,22 @@ endpoint for agents outside Scout is not built; see open question 9.
    login: its refresh token rotates, and a failed refresh wipes the CLI's auth
    file, so two processes that share it log each other out.
 2. The operator runs
-   `scout integration connect vercel-board --team <team> --board scout --credential secret_cli:<entry>`.
-   On a plan that allows one board, the operator names that board:
-   `--board General`.
+   `scout integration connect vercel-board --team <team> --credential secret_cli:<entry>`.
+   A team connection uses the board named `scout` by default. To use an
+   existing board with another name, pass its name, for example `--board General`.
 3. The worker finds or makes the named board as the person, before it narrows
    the caller. A caller narrowed with `x-board-can` names channels only, so
    Vercel refuses it a board it would have to make (403).
-4. Scout follows the channels `scout/work` and `scout/decisions`, with the
-   probe channel `scout/probe`. The prefix keeps them apart from a shared
-   board's own channels. `--channels` and `--probe-channel` change them.
-   `--mirror` names the channels Scout keeps a copy of; the default is every
-   followed channel. Connect makes no channel on the board. Board makes a
-   channel when something is first posted to it, so a connect does not leave
-   empty channels on every board it touches. A followed channel that nothing
-   has posted to reads as empty.
-5. Scout records the host that connected and makes a Scout room for each
+4. Scout follows only `general` by default. Use `--channels` to choose a
+   different list. Scout mirrors every followed channel unless `--mirror`
+   selects a subset. Following a channel does not create it on the board.
+5. Connect posts a task to `scout/probe`, then claims and completes it to
+   verify the connection. Board creates the probe channel on the first post
+   if it does not exist. Use `--probe-channel` to choose another channel
+   outside the followed list. Use `--no-probe` to skip the task and save
+   the connection without marking it verified.
+6. Scout records the host that connected and makes a Scout room for each
    followed channel. Each host that should show the board connects on its own.
-6. Scout creates, claims and completes one probe task in the probe channel.
-7. Scout reports the connection as verified only after the probe task
-   completes.
 
 ## Boundaries
 
