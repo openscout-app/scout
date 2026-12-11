@@ -64,6 +64,8 @@ export type ScoutAppTarget = {
   bundleId: string;
   /** Earlier names of the same bundle: read from a DMG, retired after install. */
   previousBundleNames: readonly string[];
+  /** Bundle names accepted inside a mounted DMG, in preference order. */
+  mountedBundleNames?: readonly string[];
   /** Release asset names, in preference order. */
   dmgAssetNames: (version: string, arch: string) => string[];
   /** Whether stale ScoutMenu helpers from other copies block the install. */
@@ -76,7 +78,11 @@ export const SCOUT_DESKTOP_APP: ScoutAppTarget = {
   bundleName: SCOUT_DESKTOP_APP_NAME,
   bundleId: SCOUT_DESKTOP_BUNDLE_ID,
   previousBundleNames: [],
-  dmgAssetNames: (version, arch) => [`Scout-Desktop-${version}-${arch}.dmg`],
+  mountedBundleNames: [OPENSCOUT_APP_NAME, SCOUT_DESKTOP_APP_NAME],
+  dmgAssetNames: (version, arch) => [
+    `Scout-${version}-${arch}.dmg`,
+    `Scout-Desktop-${version}-${arch}.dmg`,
+  ],
   reapsMenuHelpers: false,
 };
 
@@ -452,7 +458,8 @@ export function verifyDownloadedAsset(
 /**
  * Pick the product DMG. Only exact names derived from `release.tag_name` are
  * accepted: for Scout.app, OpenScout-<version>.dmg or the exact OpenScout.dmg
- * latest alias; for Scout Desktop, Scout-Desktop-<version>-<arch>.dmg.
+ * latest alias; for Scout Desktop, Scout-<version>-<arch>.dmg (or the legacy
+ * Scout-Desktop-<version>-<arch>.dmg name).
  */
 export function findAppDmgAsset(
   release: GithubRelease,
@@ -572,9 +579,12 @@ function unmountDmg(mountPoint: string, deps: ResolvedInstallDependencies): void
 }
 
 function requireMountedOpenScoutApp(mountPoint: string, deps: ResolvedInstallDependencies): string {
-  // Releases up to 0.2.105 carry `OpenScout.app`. The staged copy is always
-  // written under the current name, so an old DMG still installs as Scout.app.
-  const candidates = [deps.app.bundleName, ...deps.app.previousBundleNames];
+  // Releases up to 0.2.105 carry `OpenScout.app`, and Desktop 0.8.4+ carries
+  // `Scout.app` inside `Scout-<version>-<arch>.dmg`. The staged copy is written
+  // under the target's bundleName.
+  const candidates = deps.app.mountedBundleNames
+    ? [...deps.app.mountedBundleNames]
+    : [deps.app.bundleName, ...deps.app.previousBundleNames];
   for (const name of candidates) {
     const source = join(mountPoint, name);
     if (deps.existsSync(source) && deps.existsSync(infoPlistPath(source))) return source;

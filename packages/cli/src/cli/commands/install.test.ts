@@ -1371,6 +1371,40 @@ describe("Scout Desktop install target", () => {
     };
     expect(findAppDmgAsset(release, SCOUT_DESKTOP_APP, "arm64").name).toBe(DESKTOP_DMG);
     expect(() => findAppDmgAsset(release, SCOUT_DESKTOP_APP, "x64")).toThrow(/no product DMG for Scout Desktop \(x64\)/);
+
+    const renamedRelease: GithubRelease = {
+      tag_name: "v0.8.4",
+      name: "Scout v0.8.4",
+      assets: [
+        releaseAsset("Scout-Desktop-0.8.4-arm64.dmg"),
+        releaseAsset("Scout-0.8.4-arm64.dmg"),
+      ],
+    };
+    expect(findAppDmgAsset(renamedRelease, SCOUT_DESKTOP_APP, "arm64").name).toBe("Scout-0.8.4-arm64.dmg");
+  });
+
+  test("installs Scout Desktop from the renamed Scout-<version>-arm64.dmg carrying Scout.app", async () => {
+    const body = Buffer.from("signed-openscout-dmg");
+    const digest = sha256(body);
+    const renamedDmg = "Scout-0.2.70-arm64.dmg";
+    const world = desktopWorld({
+      assets: [releaseAsset(renamedDmg, { size: body.length, digest })],
+    });
+    const { context, stdout } = captureContext();
+    await runAppInstallCommand(
+      context,
+      [],
+      desktopHarness(world, { attachAppName: OPENSCOUT_APP_NAME }),
+    );
+    expect(parseJsonOutput(stdout)).toMatchObject({
+      action: "install",
+      status: "installed",
+      installed: "0.2.70",
+      bundlePath: world.desktopPath,
+    });
+    expect(downloaded(world)).toEqual([renamedDmg]);
+    expect(existsSync(world.desktopPath)).toBe(true);
+    expect(existsSync(world.appPath)).toBe(false);
   });
 
   test("`scout app install` with no app name installs Scout Desktop, verified, and never Scout.app", async () => {
