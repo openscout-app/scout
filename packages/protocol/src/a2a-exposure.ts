@@ -448,6 +448,12 @@ export function evaluateScopedA2AAccess(input: {
       reason: "principal_policy_denied",
     };
   }
+  if (input.hostResource && (input.hostResource.kind !== "host" || input.hostResource.id !== input.policy.workloadId)) {
+    return {
+      effect: "never",
+      reason: "principal_policy_denied",
+    };
+  }
   const resource: HostResource = input.hostResource ?? {
     kind: "host",
     id: input.policy.workloadId,

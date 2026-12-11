@@ -242,6 +242,27 @@ describe("BrokerA2AService exposure wall, can() evaluation, and workload-bound r
     );
     expect(deniedWrongWorkload.error?.code).toBe(-32001);
 
+    // Mismatched principal.id vs callerPrincipalId or hostResource.id vs verifiedWorkloadId fails closed (H2/H3).
+    const deniedMismatchedPrincipal = await service.handleJsonRpc(
+      rpc,
+      "https://a2a.openscout.app",
+      "agent-team",
+      remoteTeamContext(CALLER_A, {
+        principal: { kind: "person", id: CALLER_B, hostRole: "member" },
+      }),
+    );
+    expect(deniedMismatchedPrincipal.error?.code).toBe(-32001);
+
+    const deniedMismatchedResource = await service.handleJsonRpc(
+      rpc,
+      "https://a2a.openscout.app",
+      "agent-team",
+      remoteTeamContext(CALLER_A, {
+        hostResource: { kind: "host", id: WORKLOAD_OWNER, grants: { [CALLER_A]: ["discover", "request", "read-own"] } },
+      }),
+    );
+    expect(deniedMismatchedResource.error?.code).toBe(-32001);
+
     // Member lacking a `request` grant in `can()` is denied independently by the broker (H2).
     const deniedByCan = await service.handleJsonRpc(
       rpc,

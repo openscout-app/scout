@@ -92,6 +92,11 @@ function authorizeRemotePolicy(
   if (!context.callerPrincipalId?.trim()) return false;
   if (!isValidWorkloadId(context.verifiedWorkloadId)) return false;
   if (!context.principal) return false;
+  // Bind principal identity and hostResource id strictly to the verified caller and workload (H2/H3).
+  if (context.principal.id !== context.callerPrincipalId.trim()) return false;
+  if (context.hostResource && (context.hostResource.kind !== "host" || context.hostResource.id !== context.verifiedWorkloadId)) {
+    return false;
+  }
   if (policy.workloadId !== context.verifiedWorkloadId) return false;
   if (SCOPE_RANK[context.inboundScope] > SCOPE_RANK[policy.scope]) return false;
   if (context.inboundScope === "team") {
