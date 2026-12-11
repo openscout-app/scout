@@ -242,6 +242,37 @@ function jsonRpcError(status: number, code: number, message: string): Response {
   return Response.json({ jsonrpc: "2.0", error: { code, message }, id: null }, { status });
 }
 
+const EVENT_STREAM_OPENING = new TextEncoder().encode(": open\n\n");
+
+/**
+ * Bun.serve sends a streaming response's headers with its first body chunk.
+ * A tool call's event stream has no chunk until the tool returns, so a client
+ * that limits how long a POST may wait for headers (Claude Code allows 60
+ * seconds) gives up on every call that runs longer, such as a task wait.
+ * An SSE comment as the first chunk sends the headers at once. Event-stream
+ * parsers skip comment lines, so the messages that follow are unchanged.
+ */
+export function openEventStream(response: Response): Response {
+  const source = response.body;
+  if (!source || !response.headers.get("content-type")?.toLowerCase().startsWith("text/event-stream")) return response;
+  const reader = source.getReader();
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(EVENT_STREAM_OPENING); },
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) controller.close();
+        else controller.enqueue(value);
+      } catch (error) {
+        controller.error(error);
+      }
+    },
+    // The client went away: tell the transport, which drops the stream's mapping.
+    cancel: (reason) => reader.cancel(reason),
+  });
+  return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+}
+
 async function isInitializeRequest(request: Request): Promise<boolean> {
   try {
     const body = await request.clone().json();
@@ -388,7 +419,7 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
       lifetime.abort();
       await server.close().catch(() => {});
     }
-    return response;
+    return openEventStream(response);
   };
 
   /**
@@ -449,7 +480,7 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
       connection.requests += 1;
       connection.lastRequestAt = Date.now();
       try {
-        return await connection.transport.handleRequest(request);
+        return openEventStream(await connection.transport.handleRequest(request));
       } finally {
         connection.inFlight -= 1;
         connection.lastRequestAt = Date.now();
