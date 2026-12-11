@@ -134,6 +134,7 @@ import {
   readScoutBrokerFeed,
   readScoutLabelFeed,
   readScoutLabelBrief,
+  readScoutLabelCancelTargets,
   resolveScoutBrokerUrl,
   loadScoutRosterTags,
   resolveScoutSenderId,
@@ -163,6 +164,7 @@ import {
   type ScoutFlightRecord,
   type ScoutInvocationLifecycleRecord,
   type ScoutLabelBrief,
+  type ScoutLabelCancelTarget,
   type ScoutLabelFeed,
   type ScoutBrokerMessageRecord,
   type ScoutMessagePostResult,
@@ -755,6 +757,11 @@ type ScoutMcpDependencies = {
     baseUrl: string,
     options?: { since?: number | null; limit?: number | null },
   ) => Promise<ScoutLabelFeed | null>;
+  readLabelCancelTargets?: (
+    label: string,
+    requesterId: string,
+    baseUrl: string,
+  ) => Promise<ScoutLabelCancelTarget[] | null>;
   loadMeshOverview?: (machine?: string) => Promise<ScoutMeshOverview>;
   readDecisions?: typeof readBrokerDecisions;
   resolveCrewRole?: (
@@ -3641,6 +3648,7 @@ function defaultScoutMcpDependencies(
       return { id: node.id ?? null, name: node.name ?? null, hostName: node.hostName ?? null };
     },
     readLabelBrief: (label, baseUrl) => readScoutLabelBrief(label, baseUrl),
+    readLabelCancelTargets: (label, requesterId, baseUrl) => readScoutLabelCancelTargets(label, requesterId, baseUrl),
     readLabelFeed: (label, baseUrl, options) =>
       readScoutLabelFeed(label, options, baseUrl),
     loadMeshOverview: (machine) => loadScoutMeshOverview(machine ? { machine } : {}),
@@ -5861,7 +5869,7 @@ export function createScoutMcpServer(options: {
           .describe(
             "Optional requester session that should receive the eventual reply. When omitted, uses the current native Codex or Claude session id when available.",
           ),
-        labels: z.array(z.string()).optional(),
+        labels: z.array(z.string()).optional().describe("Free-form tags for this task, such as a team, attempt or goal. Read them back with labels_brief and labels_feed, and stop every unfinished task you asked for with a label using labels_cancel."),
         workItem: workItemInputSchema.optional(),
         channel: z.string().optional(),
         replyMode: z
@@ -7204,6 +7212,77 @@ export function createScoutMcpServer(options: {
       return {
         content: createPlainTextContent(renderMcpLabelFeedSummary(structuredContent)),
         structuredContent,
+      };
+    },
+  );
+
+  server.registerTool(
+    "labels_cancel",
+    {
+      title: "Cancel Scout Work by Label",
+      description:
+        "Cancel every unfinished task you asked for that carries a label, running or not. Each one is cancelled as ask with ref and cancel would: the worker is interrupted and the task ends cancelled. Tasks other agents asked for are left alone, even with the same label. Use labels on ask to group work you may want to stop together.",
+      inputSchema: z.object({
+        currentDirectory: z.string().optional(),
+        senderId: z.string().optional(),
+        label: z.string().trim().min(1).max(200),
+        because: z.string().trim().min(1).max(2000).optional().describe("Why the work is stopped; each worker's task records it."),
+      }),
+      outputSchema: z.object({
+        label: z.string(),
+        found: z.boolean(),
+        counts: z.object({ matched: z.number(), cancelled: z.number(), failed: z.number() }),
+        results: z.array(z.object({
+          invocationId: z.string(),
+          flightId: z.string(),
+          targetAgentId: z.string(),
+          ok: z.boolean(),
+          workerInterrupted: z.boolean().optional(),
+          error: z.string().optional(),
+        })),
+      }),
+      annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: true, openWorldHint: false },
+    },
+    async ({ currentDirectory, senderId, label, because }) => {
+      const resolvedCurrentDirectory = resolveToolCurrentDirectory(currentDirectory, options.defaultCurrentDirectory);
+      const resolvedSenderId = await resolveMcpSenderId(deps, senderId, resolvedCurrentDirectory, env);
+      const targets = await (deps.readLabelCancelTargets ?? readScoutLabelCancelTargets)(label, resolvedSenderId, deps.resolveBrokerUrl());
+      if (!targets) {
+        return {
+          content: createPlainTextContent("Scout broker is not reachable; nothing was cancelled."),
+          structuredContent: { label, found: false, counts: { matched: 0, cancelled: 0, failed: 0 }, results: [] },
+          isError: true,
+        };
+      }
+      const body = because ?? `Cancelled with everything labelled ${label}.`;
+      // One request id per task and reason, so a retried call is the same cancel.
+      const requestKey = createHash("sha256").update(`${label}\n${body}`).digest("hex").slice(0, 12);
+      const results = [];
+      for (const target of targets) {
+        const receipt = await deps.scoutAskHandler({
+          requestId: `cancel-label-${requestKey}-${target.invocationId}`,
+          task: { version: 1, ref: target.invocationId, cancel: true },
+          senderId: resolvedSenderId,
+          to: "",
+          body,
+        }).catch((error: unknown): ScoutAskReceipt => ({ ok: false, state: "failed", ids: {},
+          error: { code: "task_followup_not_sent", message: error instanceof Error ? error.message : String(error) } }));
+        results.push({
+          invocationId: target.invocationId, flightId: target.flightId, targetAgentId: target.targetAgentId, ok: receipt.ok,
+          ...(receipt.workerInterrupted !== undefined ? { workerInterrupted: receipt.workerInterrupted } : {}),
+          ...(!receipt.ok ? { error: receipt.error?.message ?? "Cancel was not confirmed." } : {}),
+        });
+      }
+      const cancelled = results.filter(result => result.ok).length;
+      const failed = results.length - cancelled;
+      const lines = results.length === 0
+        ? [`No unfinished tasks you asked for carry the label ${label}.`]
+        : [`Label ${label}: cancelled ${cancelled} of ${results.length} tasks.`,
+          ...results.map(result => `- ${result.invocationId} (${result.targetAgentId}): ${result.ok ? "cancelled" : `not cancelled: ${result.error}`}`)];
+      return {
+        content: createPlainTextContent(lines.join("\n")),
+        structuredContent: { label, found: true, counts: { matched: results.length, cancelled, failed }, results },
+        ...(failed > 0 ? { isError: true } : {}),
       };
     },
   );
