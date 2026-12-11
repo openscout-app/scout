@@ -138,8 +138,11 @@ export async function runShowCommand(context: ScoutCommandContext, args: string[
 
 function showErrorMessage(error: ScoutBrokerHttpError): string {
   try {
-    const parsed = JSON.parse(error.body) as { error?: unknown };
-    if (typeof parsed.error === "string" && parsed.error) return parsed.error;
+    const parsed = JSON.parse(error.body) as { error?: unknown; detail?: unknown };
+    if (typeof parsed.error === "string" && parsed.error) {
+      if (typeof parsed.detail !== "string" || !parsed.detail) return parsed.error;
+      return parsed.detail.startsWith(parsed.error) ? parsed.detail : `${parsed.error}: ${parsed.detail}`;
+    }
   } catch {}
   return `show failed (${error.status})`;
 }

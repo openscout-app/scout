@@ -25,6 +25,7 @@ import {
 } from "@openscout/protocol";
 
 import { ScoutCliError } from "./errors.ts";
+import { unknownScoutFlagMessage } from "./registry.ts";
 import { MAX_INLINE_ASK_TIMEOUT_SECONDS } from "../lib/core/broker/ask-types.ts";
 
 type ContextRootOptions = {
@@ -1239,7 +1240,7 @@ export function parseAskCommandOptions(
       index = value.nextIndex;
       continue;
     }
-    if (current.startsWith("-")) throw new ScoutCliError(`unknown flag ${current}; run scout ask --help`);
+    if (current.startsWith("-")) throw new ScoutCliError(unknownScoutFlagMessage("ask", current));
     firstMessageIndex ??= index;
     messageParts.push(current);
   }

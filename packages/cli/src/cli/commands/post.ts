@@ -64,7 +64,7 @@ export async function runPostCommand(context: ScoutCommandContext, args: string[
       } catch {}
       throw new ScoutCliError(
         parsedError?.detail
-          ? `${parsedError.error}: ${parsedError.detail}`
+          ? (parsedError.error && parsedError.detail.startsWith(parsedError.error) ? parsedError.detail : `${parsedError.error}: ${parsedError.detail}`)
           : parsedError?.error || `post failed (${error.status})`,
       );
     }

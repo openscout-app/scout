@@ -35,6 +35,11 @@ test("strict parsing rejects unknown flags and accepts a literal flag after --",
   expect(parseAskCommandOptions(["--to", "worker", "--", "--message-file"], "/repo").message).toBe("--message-file");
   expect(() => parseReplyCommandOptions(["--ref", "inv-1", "--typo", "done"])).toThrow("unknown flag");
 });
+test("a mistyped flag names the flag that was meant", () => {
+  expect(() => parseAskCommandOptions(["--too", "worker", "review"], "/repo")).toThrow("unknown flag --too; did you mean --to? Run scout ask --help");
+  expect(() => parseReplyCommandOptions(["--reff", "inv-1", "done"])).toThrow("unknown flag --reff; did you mean --ref? Run scout reply --help");
+  expect(() => parseAskCommandOptions(["--to", "worker", "--message-file", "brief.md"], "/repo")).toThrow("unknown flag --message-file; run scout ask --help");
+});
 test("repeated recipients are independent routes, not last-value-wins", () => {
   expect(parseAskCommandOptions(["--to", "a", "--to=b", "review"], "/repo").targets).toEqual(["a", "b"]);
   expect(() => parseAskCommandOptions(["--to", "a", "--ref", "inv-1", "review"], "/repo")).toThrow("exactly one");

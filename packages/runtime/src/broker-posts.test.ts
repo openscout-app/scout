@@ -97,7 +97,9 @@ test("refuses remote, browser-origin, empty, oversized and non-http posts", asyn
   expect((await http(deps, "/v1/posts", { method: "POST", body: { text: "x".repeat(2001), caller } })).body.error).toBe("invalid_post_request");
   expect((await http(deps, "/v1/posts", { method: "POST", body: { text: "x", links: [{ url: "file:///etc/passwd" }], caller } })).body.error).toBe("post_link_must_be_http");
   await writeFile(join(workspace, ".env"), "SECRET=1");
-  expect((await http(deps, "/v1/posts", { method: "POST", body: { text: "x", file: ".env", caller } })).body.error).toBe("show_path_forbidden");
+  const forbidden = await http(deps, "/v1/posts", { method: "POST", body: { text: "x", file: ".env", caller } });
+  expect(forbidden.body.error).toBe("show_path_forbidden");
+  expect(forbidden.body.detail).toContain('".env"');
   expect(await deps.store!.list()).toEqual([]);
 });
 
