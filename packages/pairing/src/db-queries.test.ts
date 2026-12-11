@@ -862,6 +862,7 @@ describe("web db query runs", () => {
           invocationId: "inv-1",
           flightIds: ["flight-1"],
           state: "running",
+          executionMode: "work",
           input: {
             action: "consult",
             task: "Do the work",

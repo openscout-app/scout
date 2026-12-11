@@ -39,12 +39,10 @@ describe("who command help", () => {
       messages: 0,
       lastSeen: 1000,
       registrationKind,
-      activeTaskCount: 0,
-      activeTaskIds: [],
     });
 
     const entries: ScoutWhoEntry[] = [
-      makeEntry("active-1", "online"),
+      makeEntry("active-1", "active"),
       makeEntry("configured-1", "offline", "configured"),
       ...Array.from({ length: 120 }, (_, i) => makeEntry(`stale-${i}`, "offline", "broker")),
     ];

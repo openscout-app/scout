@@ -53,6 +53,8 @@ test("exact and reference handles resolve and ambiguous bindings fail closed", (
     expect(selectWorkStatuses(rows, parseStatusCommandOptions([ref]))[0]?.id).toBe("flt");
   }
   expect(() => selectWorkStatuses(rows, parseStatusCommandOptions(["missing"]))).toThrow("no work found");
+  // A miss says where a handle comes from and how to list what is known.
+  expect(() => selectWorkStatuses(rows, parseStatusCommandOptions(["missing"]))).toThrow("scout status --all");
   expect(() => selectWorkStatuses([...rows, { ...rows[0]!, id: "another" }], parseStatusCommandOptions(["ref:binding"]))).toThrow("ambiguous");
 });
 

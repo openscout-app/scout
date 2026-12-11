@@ -2204,17 +2204,25 @@ function buildInvocationLookupContent(input: {
     input.env,
   );
   const terminal = isTerminalFlightState(input.flight?.state);
+  const output = input.flight?.output
+    ?? input.flight?.summary
+    ?? null;
+  // The reply text is carried once, at the top level. Drop the identical copy
+  // from the returned flight, on a copy, so other readers of the flight keep it.
+  let flight = input.flight;
+  if (flight && typeof flight.output === "string" && flight.output.length > 0 && flight.output === output) {
+    const { output: _duplicate, ...rest } = flight;
+    flight = rest;
+  }
   return {
     currentDirectory: input.currentDirectory,
     flightId: input.flightId,
     found: Boolean(input.flight),
     waitStatus: input.waitStatus,
     terminal,
-    flight: input.flight,
+    flight,
     lifecycle: input.lifecycle ?? null,
-    output: input.flight?.output
-      ?? input.flight?.summary
-      ?? null,
+    output,
     error: input.flight?.error
       ?? null,
     ids: followArtifacts.ids,

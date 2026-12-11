@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { FLIGHT_WAITING_ON_SUMMARY_MAX_LENGTH, parseReplyPointArg, replyPointsOf, validateTaskReply, type FlightWaitingOnKind, type ReplyPointInput, type ReplyWaitingOn } from "@openscout/protocol";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
+import { unknownScoutFlagMessage } from "../registry.ts";
 import { readTaskImage } from "../task-image.ts";
 import { replyToScoutTask, resolveScoutSenderId } from "../../lib/core/broker/service.ts";
 
@@ -42,7 +43,7 @@ export function parseReplyCommandOptions(args: string[]) {
       if (result[key]) throw new Error(`${flag} may appear only once`);
       result[key] = value; continue;
     }
-    if (arg.startsWith("-")) throw new Error(`unknown flag ${arg}; run scout reply --help`);
+    if (arg.startsWith("-")) throw new Error(unknownScoutFlagMessage("reply", arg));
     parts.push(arg);
   }
   result.body = parts.join(" ").trim();
