@@ -46,13 +46,25 @@ export const DEFAULT_SANDBOX_LIMITS: SandboxLimits = {
   logLineChars: 500,
 };
 
-export type SandboxRun = { ok: true; logs: string[] } | { ok: false; error: string; logs: string[] };
+export const DEFAULT_SANDBOX_RETURN_BYTES = 64 * 1024;
+
+export type SandboxRun =
+  | { ok: true; logs: string[]; value?: unknown }
+  | { ok: false; error: string; logs: string[] };
 
 export type SandboxStopReason = "slice" | "timeout";
 
 /** Host to worker. */
 export type SandboxHostMessage =
-  | { type: "run"; code: string; data: Record<string, unknown>; functions: string[]; limits: SandboxLimits }
+  | {
+    type: "run";
+    code: string;
+    data: Record<string, unknown>;
+    functions: string[];
+    limits: SandboxLimits;
+    captureReturnValue?: boolean;
+    maxReturnBytes?: number;
+  }
   | { type: "settled"; id: number; ok: true; value: unknown }
   | { type: "settled"; id: number; ok: false; error: string };
 
@@ -106,6 +118,10 @@ export async function runInQuickJS(input: {
   data: Record<string, unknown>;
   scout: Record<string, SandboxFunction>;
   limits?: Partial<SandboxLimits>;
+  /** When true, serialize the default export's resolved return value as JSON (bounded by maxReturnBytes). */
+  captureReturnValue?: boolean;
+  /** Maximum UTF-8 byte length of the serialized return value when captureReturnValue is true. */
+  maxReturnBytes?: number;
   /** Each kept log line, as the guest writes it. */
   onLog?: (line: string) => void;
   /** Called from the interrupt handler when the run is stopped for good. */
@@ -165,6 +181,7 @@ export async function runInQuickJS(input: {
   let hostCallCount = 0;
   const inFlight = new Set<Promise<void>>();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let jsonStringify: QuickJSHandle | null = null;
   try {
     const consoleObject = context.newObject();
     const log = context.newFunction("log", (...args) => {
@@ -181,6 +198,9 @@ export async function runInQuickJS(input: {
     log.dispose();
     context.setProp(context.global, "console", consoleObject);
     consoleObject.dispose();
+    if (input.captureReturnValue) {
+      jsonStringify = context.unwrapResult(context.evalCode("JSON.stringify"));
+    }
 
     enter();
     const argument = toGuest(context, input.data);
@@ -323,8 +343,32 @@ export async function runInQuickJS(input: {
       outcome.error.dispose();
       return { ok: false, error, logs };
     }
+    if (!jsonStringify) {
+      outcome.value.dispose();
+      return { ok: true, logs };
+    }
+    const maxReturnBytes = input.maxReturnBytes ?? DEFAULT_SANDBOX_RETURN_BYTES;
+    if (context.typeof(outcome.value) === "undefined") {
+      outcome.value.dispose();
+      return { ok: true, logs, value: undefined };
+    }
+    enter();
+    const stringified = context.callFunction(jsonStringify, context.undefined, outcome.value);
     outcome.value.dispose();
-    return { ok: true, logs };
+    if (stringified.error) {
+      stringified.error.dispose();
+      return { ok: false, error: "the script returned a value that could not be serialized as JSON", logs };
+    }
+    if (context.typeof(stringified.value) === "undefined") {
+      stringified.value.dispose();
+      return { ok: true, logs, value: undefined };
+    }
+    const serialized = context.getString(stringified.value);
+    stringified.value.dispose();
+    if (Buffer.byteLength(serialized, "utf8") > maxReturnBytes) {
+      return { ok: false, error: `the script return value exceeded ${maxReturnBytes} bytes`, logs };
+    }
+    return { ok: true, logs, value: JSON.parse(serialized) };
   } catch (error) {
     // Guest code can break the host's promise handling, for example by
     // replacing Promise.prototype.then. That fails the run, not the host.
@@ -336,6 +380,7 @@ export async function runInQuickJS(input: {
     // A run that timed out may still hold promise handles; the wasm instance
     // is discarded with this run, so a failed teardown is not an error.
     try {
+      jsonStringify?.dispose();
       context.dispose();
       runtime.dispose();
     } catch {}

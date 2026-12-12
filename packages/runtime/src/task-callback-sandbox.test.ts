@@ -162,4 +162,31 @@ describe("callback sandbox", () => {
     expect(result.logs).toHaveLength(20);
     expect(result.logs[0]).toHaveLength(501);
   });
+
+  test("captureReturnValue returns bounded JSON values and supports dotted scout namespaces", async () => {
+    const result = await runSandboxedFunction({
+      code: `export default async ({ scout }) => { const st = await scout.providers.status(); return { posture: st.posture, ok: true }; };`,
+      data: {},
+      scout: { "providers.status": async () => ({ posture: "steady" }) },
+      captureReturnValue: true,
+    });
+    expect(result).toEqual({ ok: true, logs: [], value: { posture: "steady", ok: true } });
+
+    const oversized = await runSandboxedFunction({
+      code: `export default () => ({ blob: "x".repeat(2048) });`,
+      data: {},
+      scout: {},
+      captureReturnValue: true,
+      maxReturnBytes: 256,
+    });
+    expect(oversized).toMatchObject({ ok: false, error: "the script return value exceeded 256 bytes" });
+
+    const cyclic = await runSandboxedFunction({
+      code: `export default () => { const a = {}; a.self = a; return a; };`,
+      data: {},
+      scout: {},
+      captureReturnValue: true,
+    });
+    expect(cyclic).toMatchObject({ ok: false, error: "the script returned a value that could not be serialized as JSON" });
+  });
 });

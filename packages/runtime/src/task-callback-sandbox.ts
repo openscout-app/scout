@@ -1,6 +1,9 @@
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import {
   DEFAULT_SANDBOX_LIMITS,
+  DEFAULT_SANDBOX_RETURN_BYTES,
   sliceError,
   timeoutError,
   type SandboxFunction,
@@ -10,7 +13,32 @@ import {
   type SandboxWorkerMessage,
 } from "./task-callback-sandbox-engine.js";
 
-export { DEFAULT_SANDBOX_LIMITS, type SandboxFunction, type SandboxLimits, type SandboxRun };
+export {
+  DEFAULT_SANDBOX_LIMITS,
+  DEFAULT_SANDBOX_RETURN_BYTES,
+  type SandboxFunction,
+  type SandboxLimits,
+  type SandboxRun,
+};
+
+function resolveDefaultSandboxWorkerUrl(): URL {
+  const candidates = import.meta.url.endsWith(".ts")
+    ? ["./task-callback-sandbox-worker-entry.ts", "./task-callback-sandbox-worker-entry.js"]
+    : [
+        "./task-callback-sandbox-worker-entry.js",
+        "./runtime/task-callback-sandbox-worker-entry.js",
+        "../runtime/task-callback-sandbox-worker-entry.js",
+      ];
+  for (const relativePath of candidates) {
+    const candidate = new URL(relativePath, import.meta.url);
+    try {
+      if (existsSync(fileURLToPath(candidate))) return candidate;
+    } catch {
+      // Ignore non-file URLs and continue to fallback.
+    }
+  }
+  return new URL(candidates[0]!, import.meta.url);
+}
 
 /** Time past the budget the worker gets to report its own timeout before it is ended. */
 const REPORT_GRACE_MS = 250;
@@ -28,14 +56,17 @@ export function runSandboxedFunction(input: {
   data: Record<string, unknown>;
   scout: Record<string, SandboxFunction>;
   limits?: Partial<SandboxLimits>;
+  /** When true, return the JSON-serialized default export return value (capped by maxReturnBytes). */
+  captureReturnValue?: boolean;
+  /** Maximum UTF-8 byte length of the serialized return value when captureReturnValue is true. */
+  maxReturnBytes?: number;
   /** Tests point this at a fixture; the runtime uses the sibling entry. */
   workerUrl?: URL;
 }): Promise<SandboxRun> {
   const limits = { ...DEFAULT_SANDBOX_LIMITS, ...input.limits };
   // The bundled runtime ships the entry as a sibling .js file
-  // (packages/cli/scripts/runtime-entrypoints.mjs).
-  const url = input.workerUrl ?? new URL(import.meta.url.endsWith(".ts")
-    ? "./task-callback-sandbox-worker-entry.ts" : "./task-callback-sandbox-worker-entry.js", import.meta.url);
+  // (packages/cli/scripts/runtime-entrypoints.mjs) or under dist/runtime/.
+  const url = input.workerUrl ?? resolveDefaultSandboxWorkerUrl();
   const logs: string[] = [];
 
   return new Promise<SandboxRun>((resolve) => {
@@ -101,7 +132,15 @@ export function runSandboxedFunction(input: {
     worker.on("error", (error) => fail(`the callback sandbox failed: ${error instanceof Error ? error.message : String(error)}`));
     worker.on("exit", () => fail("the callback sandbox exited before the run finished"));
     try {
-      send({ type: "run", code: input.code, data: input.data, functions: Object.keys(input.scout), limits });
+      send({
+        type: "run",
+        code: input.code,
+        data: input.data,
+        functions: Object.keys(input.scout),
+        limits,
+        ...(input.captureReturnValue ? { captureReturnValue: true } : {}),
+        ...(input.maxReturnBytes !== undefined ? { maxReturnBytes: input.maxReturnBytes } : {}),
+      });
     } catch (error) {
       fail(`the callback sandbox could not be sent its input: ${error instanceof Error ? error.message : String(error)}`);
     }
