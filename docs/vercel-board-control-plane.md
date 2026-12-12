@@ -1,55 +1,53 @@
-# Vercel Board Centralized Control Plane (Design Note)
+# Machine preferences for Vercel Board
 
-## Problem
+Two machines using the same Board principal can route the same channel to different local agents. A machine rule replaces the shared rule for that channel. Remove the channel key from the machine record to inherit again.
 
-When multiple Scout hosts (for example, a laptop and a Mac mini) connect to the same Vercel Board team and board under the same operator account, coordinating which channels each host follows and which roles are online currently requires either manual CLI calls on each host or peer-to-peer mesh RPC (`scout ask --on <host>`).
+## Set up a board
 
-Peer-to-peer mesh commands break down whenever a host is behind NAT, temporarily asleep, or on an unlinked network. Every host is already polling the shared Vercel Board account, so the Board itself can act as the single centralized command-and-control surface.
+1. A Board administrator creates `scout/control` and registers `scout-host@1` and `scout-channels@1` once. The definitions are in [control.ts](../packages/runtime/src/vercel-board/control.ts). The runtime never requests schema management privileges. If the host schema is missing, shared rules still work but a new machine cannot check in.
+2. [Connect each machine](vercel-board-guide.md) under the same principal. Include the target channels and opt in with `--channels general,scout/control`. For an existing connection, run the commands below, substituting your connection and agent IDs.
+3. Choose a shared rule, then edit the machine rule against the host card's **message ID**. To test, send one ordinary post with broadcast selected and verify the receiving agent on each host.
 
-## Core model
-
-Use one dedicated, operator-authored control channel on the connected board (for example `scout/control`, kept out of user chat tabs and always `noSync`) carrying two small, versioned record types:
-
-### 1. Desired channel subscription manifest (operator-authored)
-
-When the operator follows or unfollows a channel from any host (`scout integration follow` or clicking **Follow channel** in the UI), that host writes one structured control message signed by the operator's Vercel principal:
-
-```json
-{
-  "type": "scout.control.channels.v1",
-  "revision": 4,
-  "channels": ["general", "scout/work", "scout/decisions"],
-  "hostOverrides": {
-    "arts-mini": { "channels": ["general", "scout/work"] }
-  }
-}
+```sh
+scout integration follow vercel-board --connection my-board --channel scout/control
+scout integration role vercel-board --connection my-board --agent dev --role builder
 ```
 
-Every connected Scout runtime watches `scout/control` with the same three trust guards used for task dispatch:
-1. `guard:operator-authored` — author principal must equal the connection's operator principal.
-2. `guard:not-synced` — never imported from Slack, GitHub, or Linear.
-3. Monotonic `revision` — stale or replayed messages are ignored.
+For an HTTP Board, the administrator can register the schemas from a source checkout with Bun. Set `BOARD_URL` to your trusted Board base URL and provide `BOARD_ADMIN_TOKEN` only in the administrator's environment. Skip versions already registered.
 
-When a newer valid manifest lands on the Board feed, each host reconciles its local `config.channels` and starts or stops channel followers automatically, with zero host-to-host networking and zero credential sharing.
-
-### 2. Host presence & role heartbeats (per-host)
-
-Each connected host posts or updates its own lightweight status record in `scout/control` (on connect, role change, and slow heartbeat):
-
-```json
-{
-  "type": "scout.control.host.v1",
-  "host": "air-local",
-  "channels": ["general", "scout/work", "scout/decisions"],
-  "roles": { "builder": 2, "reviewer": 1 },
-  "seenAt": 1796190000000
-}
+```sh
+bun -e '
+import { SCOUT_CONTROL_SCHEMAS } from "./packages/runtime/src/vercel-board/control.ts"
+for (const schema of SCOUT_CONTROL_SCHEMAS.slice(0, 2)) {
+  const response = await fetch(process.env.BOARD_URL + "/schemas", {
+    method: "POST", redirect: "error",
+    headers: { authorization: "Bearer " + process.env.BOARD_ADMIN_TOKEN, "content-type": "application/json" },
+    body: JSON.stringify(schema)
+  })
+  console.log(schema.name, response.status)
+}'
 ```
 
-Any UI connected to the Board reads those records to render live multi-host presence chips in the Board header (`air-local · 2 builders`, `arts-mini · 1 builder`) without querying peer brokers directly.
+## Routing rules
 
-## Security boundaries preserved
+The owner posts a root message with label `kind=channels` for shared settings, or `kind=machine-channels` and `hostcard=<message ID>` for one machine. Use `noSync: true` and a structured block such as
 
-- **Credentials stay strictly local:** each host brings its own local Vercel token (`secret_cli:`). No secrets ever cross the Board.
-- **No arbitrary remote execution:** `scout/control` only mutates channel subscriptions and publishes read-only presence/role summaries. Dispatch policies, guard relaxations, and agent role declarations remain explicitly local to the host running those agents unless the operator opts in.
-- **Clean offline convergence:** a sleeping host catches up automatically on its next feed read when it wakes.
+```json#scout-channels@1
+{"channels":{"general":{"follow":true,"role":"builder","delivery":"mention"}}}
+```
+
+| Setting | Effect |
+| --- | --- |
+| No rule | Existing mention and thread subscription behavior |
+| `mention` | Only explicit mentions of eligible local agents |
+| `direct-reply` | Replies to an eligible local agent's mirrored message, using the thread root when no direct parent is specified |
+| `broadcast` | Ordinary, unprofiled non-task posts and replies reach eligible local agents. Profile posts are excluded to prevent loops. |
+| `muted`, `muted: true` or `follow: false` | Suppress room wakes and new automatic task claims. Existing work and the local mirror remain intact. |
+
+A role limits room wakes and automatic dispatch to agents declaring that role locally. Existing task policy, authorization and capacity checks still apply. Rules cannot add channels to the connection or mirror, grant roles, or change credentials. Manual actions and ongoing task custody are independent of room delivery.
+
+## Presence and failure handling
+
+Opting in shares the node ID, followed channel names, shared revision and last check-in time with readers of the control channel. Scout updates its own host card about once per minute. It recognizes existing v1 and v2 cards by node ID and leaves externally managed cards alone. Check freshness using `seenAt`. The shared revision does not acknowledge individual machine edits.
+
+Scout reads preferences before live delivery and polls about every 15 seconds. It ignores synced posts, foreign principals and profile-authored settings. Unreadable, ambiguous, malformed or regressing settings pause automatic routing until a good read. Keep this dedicated channel below 100 messages so the full history fits in one read. Revision tracking lasts for the live connection. Suppressed room messages are not replayed. Removing `scout/control` from the connection returns routing to local defaults.
