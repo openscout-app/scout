@@ -800,6 +800,7 @@ type ScoutMcpDependencies = {
   }) => Promise<CrewWhoAmISummary | null>;
   readSessionRadar?: (
     input: ReadObservedSessionRadarOptions,
+    envOverride?: NodeJS.ProcessEnv,
   ) => Promise<ObservedSessionRadar>;
   readSessionFleetRadar?: (
     input: ReadObservedSessionFleetRadarOptions,
@@ -811,7 +812,10 @@ type ScoutMcpDependencies = {
     brokerUrl: string,
     spec: WorkPlanSpec,
   ) => Promise<WorkStartResponse>;
-  listFlights?: (baseUrl: string) => Promise<ScoutFlightRecord[]>;
+  listFlights?: (
+    baseUrl: string,
+    filter?: { requesterSessionId?: string; activeOnly?: boolean; limit?: number },
+  ) => Promise<ScoutFlightRecord[]>;
   readProviderUsage?: (options: { refresh?: boolean }) => Promise<ProviderUsageReport>;
   providerQuotaWatchStorePath?: string;
   providerExecutionIdentity?: ProviderExecutionIdentity;
@@ -3684,7 +3688,7 @@ function defaultScoutMcpDependencies(
     readLabelFeed: (label, baseUrl, options) =>
       readScoutLabelFeed(label, options, baseUrl),
     loadMeshOverview: (machine) => loadScoutMeshOverview(machine ? { machine } : {}),
-    readSessionRadar: (input) => readObservedSessionRadar({ env }, input),
+    readSessionRadar: (input, envOverride) => readObservedSessionRadar({ env: envOverride ?? env }, input),
     readSessionFleetRadar: (input) => readObservedSessionFleetRadar({ env }, input),
     readSessionBrief: (input) => readObservedSessionBrief({ env }, input),
   };
@@ -8149,7 +8153,7 @@ export function createScoutMcpServer(options: {
         section: "core",
         methodName: "agents",
         methodDts:
-          "/** Search local broker/discovered Scout agent metadata candidates (local-only; never performs remote mesh lookups). */\n  agents(opts?: { query?: string; limit?: number }): Promise<{ candidates: Array<Record<string, unknown>>; total: number }>;",
+          "/** Search local broker/discovered Scout agent metadata candidates (local-only; never performs remote mesh lookups). */\n  agents(opts?: { query?: string; limit?: number }): Promise<{ candidates: Array<{ agentId: string; label: string; displayName: string; handle: string | null; selector: string | null; state: string; registrationKind: string; routable: boolean; harness: string | null; model: string | null; workspace: string | null; node: string | null }>; total: number }>;",
         inputSchema: z.object({
           query: z.string().trim().min(1).max(200).optional(),
           limit: z.number().int().min(1).max(50).optional(),
@@ -8182,11 +8186,14 @@ export function createScoutMcpServer(options: {
           const resolvedProject = opts?.project
             ? resolveRadarProjectFilter(opts.project, sessionCwd)
             : undefined;
-          const radar = await (deps.readSessionRadar ?? ((input) => readObservedSessionRadar({ env: requestEnv }, input)))({
+          const radarInput: ReadObservedSessionRadarOptions = {
             ...(resolvedProject !== undefined ? { project: resolvedProject } : {}),
             ...(opts?.activeOnly !== undefined ? { activeOnly: opts.activeOnly } : {}),
             ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
-          });
+          };
+          const radar = deps.readSessionRadar
+            ? await deps.readSessionRadar(radarInput, requestEnv)
+            : await readObservedSessionRadar({ env: requestEnv }, radarInput);
           const rawSessions = Array.isArray(radar.sessions) ? radar.sessions : [];
           return {
             nodeId: radar.nodeId ?? null,
@@ -8214,35 +8221,61 @@ export function createScoutMcpServer(options: {
     }
 
     if (toolFilter("invocations_get")) {
+      const QUERY_FLIGHT_STATES = [
+        "queued",
+        "waking",
+        "running",
+        "waiting",
+        "completed",
+        "failed",
+        "cancelled",
+      ] as const;
+
+      const fetchScopedBrokerFlights = async (filter: {
+        requesterSessionId?: string;
+        activeOnly?: boolean;
+        limit?: number;
+      }): Promise<ScoutFlightRecord[]> => {
+        if (deps.listFlights) {
+          return deps.listFlights(brokerUrl, filter);
+        }
+        const endpoint = new URL("/v1/flights", brokerUrl);
+        if (filter.requesterSessionId) {
+          endpoint.searchParams.set("requesterSessionId", filter.requesterSessionId);
+          if (filter.limit !== undefined) {
+            endpoint.searchParams.set("limit", String(filter.limit));
+          }
+        } else {
+          endpoint.searchParams.set("active", "1");
+        }
+        const response = await fetch(endpoint, {
+          headers: { accept: "application/json" },
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status} from ${endpoint.pathname}`);
+        }
+        const payload = await response.json() as { flights?: ScoutFlightRecord[] };
+        return Array.isArray(payload.flights) ? payload.flights : [];
+      };
+
       ops.push({
         id: "flights",
         section: "core",
         methodName: "flights",
         methodDts:
-          "/** Caller-owned flight state metadata only (requires explicit session/agent ownership; excludes target-only or project-inferred flights and strips reply/summary bodies). */\n  flights(opts?: { flightId?: string; state?: string; limit?: number }): Promise<{ ownerId: string | null; totalMatched: number; truncated: boolean; flights: Array<{ id: string; invocationId: string; requesterId: string; targetAgentId: string; state: string; startedAt: number | null; completedAt: number | null; labels: string[]; waitingOnKind: string | null }> }>;",
+          "/** Caller-owned flight state metadata only via scoped /v1/flights reads (no full snapshot, no reply/summary bodies). Returns ownerScope: \"unavailable\" when no explicit session or agent identity is bound. */\n  flights(opts?: { flightId?: string; state?: \"queued\" | \"waking\" | \"running\" | \"waiting\" | \"completed\" | \"failed\" | \"cancelled\"; limit?: number }): Promise<{ ownerId: string | null; ownerScope: \"session\" | \"agent\" | \"unavailable\"; totalMatched: number; truncated: boolean; flights: Array<{ id: string; invocationId: string; requesterId: string; targetAgentId: string; state: string; startedAt: number | null; completedAt: number | null; labels: string[]; waitingOnKind: string | null }> }>;",
         inputSchema: z.object({
           flightId: z.string().trim().min(1).max(200).optional(),
-          state: z.string().trim().min(1).max(64).optional(),
+          state: z.enum(QUERY_FLIGHT_STATES).optional(),
           limit: z.number().int().min(1).max(50).optional(),
         }).strict().optional(),
         execute: async (opts) => {
-          // Require positive requester ownership from an explicit agent/session identity —
-          // never target-only participation or project-inferred fallback.
-          const isOwned = (flight: ScoutFlightRecord) => {
-            if (explicitAgentId && flight.requesterId === explicitAgentId) {
-              return true;
-            }
-            if (explicitSessionId && isPlainObject(flight.metadata)) {
-              const reqSession = typeof flight.metadata.requesterSessionId === "string"
-                ? flight.metadata.requesterSessionId.trim()
-                : "";
-              if (reqSession && reqSession === explicitSessionId) {
-                return true;
-              }
-            }
-            return false;
-          };
-          const ownerId = explicitAgentId ?? explicitSessionId;
+          const ownerScope: "session" | "agent" | "unavailable" = explicitSessionId
+            ? "session"
+            : explicitAgentId ? "agent" : "unavailable";
+          const ownerId = explicitSessionId ?? explicitAgentId;
+
           const projectFlight = (flight: ScoutFlightRecord) => {
             const waitingOnRaw = isPlainObject(flight.metadata?.waitingOn)
               ? (flight.metadata.waitingOn as Record<string, unknown>)
@@ -8260,11 +8293,64 @@ export function createScoutMcpServer(options: {
             };
           };
 
-          if (!ownerId) {
-            return { ownerId: null, totalMatched: 0, truncated: false, flights: [] };
+          if (ownerScope === "unavailable" || !ownerId) {
+            return {
+              ownerId: null,
+              ownerScope: "unavailable" as const,
+              totalMatched: 0,
+              truncated: false,
+              flights: [],
+            };
           }
 
+          const listOwnedSessionFlights = async (sessionId: string): Promise<ScoutFlightRecord[]> => {
+            const bySession = await fetchScopedBrokerFlights({
+              requesterSessionId: sessionId,
+              limit: 50,
+            });
+            if (!deps.listFlights) {
+              return bySession;
+            }
+            return bySession.filter((flight) => {
+              const reqSession = isPlainObject(flight.metadata) && typeof flight.metadata.requesterSessionId === "string"
+                ? flight.metadata.requesterSessionId.trim()
+                : "";
+              return (reqSession && reqSession === sessionId)
+                || (Boolean(explicitAgentId) && flight.requesterId === explicitAgentId);
+            });
+          };
+
           if (opts?.flightId) {
+            if (ownerScope === "session" && explicitSessionId) {
+              // Verify session ownership through the broker's scoped origin query
+              // (plus requesterId match when explicitAgentId is also present).
+              let sessionFlights: ScoutFlightRecord[];
+              try {
+                sessionFlights = await listOwnedSessionFlights(explicitSessionId);
+              } catch (error) {
+                throw new ScoutQueryOperationError(
+                  `Broker unavailable while reading flight '${opts.flightId}': ${error instanceof Error ? error.message : String(error)}`,
+                  { retryable: true },
+                );
+              }
+              const bySession = sessionFlights.find((f) => f.id === opts.flightId);
+              if (bySession) {
+                if (opts.state && bySession.state !== opts.state) {
+                  return { ownerId, ownerScope, totalMatched: 0, truncated: false, flights: [] };
+                }
+                return {
+                  ownerId,
+                  ownerScope,
+                  totalMatched: 1,
+                  truncated: false,
+                  flights: [projectFlight(bySession)],
+                };
+              }
+              if (!explicitAgentId) {
+                return { ownerId, ownerScope, totalMatched: 0, truncated: false, flights: [] };
+              }
+            }
+
             let flight: ScoutFlightRecord | null;
             try {
               flight = await deps.getFlight(brokerUrl, opts.flightId);
@@ -8274,30 +8360,31 @@ export function createScoutMcpServer(options: {
                 { retryable: true },
               );
             }
-            if (!flight || !isOwned(flight)) {
-              return { ownerId, totalMatched: 0, truncated: false, flights: [] };
+            if (!flight || !explicitAgentId || flight.requesterId !== explicitAgentId) {
+              return { ownerId, ownerScope, totalMatched: 0, truncated: false, flights: [] };
             }
             if (opts.state && flight.state !== opts.state) {
-              return { ownerId, totalMatched: 0, truncated: false, flights: [] };
+              return { ownerId, ownerScope, totalMatched: 0, truncated: false, flights: [] };
             }
             return {
               ownerId,
+              ownerScope,
               totalMatched: 1,
               truncated: false,
               flights: [projectFlight(flight)],
             };
           }
 
-          let allFlights: ScoutFlightRecord[];
+          const limit = opts?.limit ?? 20;
+          let scopedFlights: ScoutFlightRecord[];
           try {
-            if (deps.listFlights) {
-              allFlights = await deps.listFlights(brokerUrl);
+            if (ownerScope === "session" && explicitSessionId) {
+              scopedFlights = await listOwnedSessionFlights(explicitSessionId);
             } else {
-              const broker = await loadScoutBrokerContext(brokerUrl);
-              if (!broker) {
-                throw new Error(`No response from broker at ${brokerUrl}`);
-              }
-              allFlights = Object.values(broker.snapshot?.flights ?? {}) as ScoutFlightRecord[];
+              const activeFlights = await fetchScopedBrokerFlights({ activeOnly: true, limit: 50 });
+              scopedFlights = activeFlights.filter(
+                (flight) => Boolean(explicitAgentId) && flight.requesterId === explicitAgentId,
+              );
             }
           } catch (error) {
             throw new ScoutQueryOperationError(
@@ -8306,13 +8393,13 @@ export function createScoutMcpServer(options: {
             );
           }
 
-          const matched = allFlights
-            .filter((flight) => isOwned(flight) && (!opts?.state || flight.state === opts.state))
+          const matched = scopedFlights
+            .filter((flight) => !opts?.state || flight.state === opts.state)
             .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
-          const limit = opts?.limit ?? 20;
           const sliced = matched.slice(0, limit);
           return {
             ownerId,
+            ownerScope,
             totalMatched: matched.length,
             truncated: matched.length > sliced.length,
             flights: sliced.map(projectFlight),
@@ -8336,9 +8423,21 @@ export function createScoutMcpServer(options: {
         namespace: "providers",
         methodName: "snapshot",
         methodDts:
-          "/** Pure read-only quota snapshot (no refresh, no watch evaluation, no notifications, explicit session-scoped watches only). */\n  snapshot(): Promise<{ schema: \"scout.providers-status/v1\"; generatedAt: number; self: Record<string, unknown>; peers: Array<Record<string, unknown>>; watches: Array<Record<string, unknown>> }>;",
+          "/** Pure read-only quota snapshot (no refresh, no watch evaluation, no notifications). When no explicit session id is bound, watchScope is \"unavailable\" and watches is null. */\n  snapshot(): Promise<{ schema: \"scout.providers-status/v1\"; generatedAt: number; watchScope: \"session\" | \"unavailable\"; self: Record<string, unknown>; peers: Array<Record<string, unknown>>; watches: Array<Record<string, unknown>> | null }>;",
         inputSchema: z.object({}).strict().optional(),
-        execute: async () => readProvidersSnapshot(snapshotDeps()),
+        execute: async () => {
+          const snapshot = await readProvidersSnapshot(snapshotDeps());
+          const hasExplicitSession = Boolean(
+            deps.providerExecutionIdentity !== undefined
+              ? deps.providerExecutionIdentity.sessionId?.trim()
+              : explicitSessionId,
+          );
+          return {
+            ...snapshot,
+            watchScope: hasExplicitSession ? ("session" as const) : ("unavailable" as const),
+            watches: hasExplicitSession ? snapshot.watches : null,
+          };
+        },
       });
 
       ops.push({
@@ -8403,7 +8502,7 @@ export function createScoutMcpServer(options: {
         namespace: "address",
         methodName: "previewUngrant",
         methodDts:
-          "/** Dry-run structured diff for revoking a principal's A2A grant. Never mutates state. */\n  previewUngrant(opts: { target: string; principal: string }): Promise<{ dryRun: true; requiresApproval: true; action: \"ungrant\"; workloadId: string; agentId?: string; before: { principalId: string }; after: null; changes: AddressDiffChange[] }>;",
+          "/** Dry-run preview of an intended principal grant revocation (remote grant presence is not queried locally). Never mutates state. */\n  previewUngrant(opts: { target: string; principal: string }): Promise<{ dryRun: true; requiresApproval: true; action: \"ungrant\"; workloadId: string; agentId?: string; before: null; after: null; intendedRevoke: { principalId: string }; changes: AddressDiffChange[]; note: string }>;",
         inputSchema: addressPreviewUngrantQueryInputSchema,
         execute: async (opts) => addressService.previewUngrant(opts),
       },

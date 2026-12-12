@@ -257,9 +257,11 @@ export function createAddressQueryService(deps: AddressQueryServiceDeps = {}) {
         action: "ungrant" as const,
         workloadId: target.workloadId,
         ...(target.agentId ? { agentId: target.agentId } : {}),
-        before: { principalId: opts.principal },
+        before: null,
         after: null,
-        changes: [{ field: "principalId", before: opts.principal, after: null }],
+        intendedRevoke: { principalId: opts.principal },
+        changes: [] as AddressDiffChange[],
+        note: "Remote grant presence is not queried in local dry-run mode.",
       };
     },
   };

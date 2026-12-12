@@ -615,10 +615,18 @@ describe("providers and scout_query MCP tools", () => {
     try {
       const res = await agentOnly.client.callTool({
         name: "scout_query",
-        arguments: { code: "return (await scout.providers.snapshot()).watches;" },
+        arguments: {
+          code: `
+            const snap = await scout.providers.snapshot();
+            return { watchScope: snap.watchScope, watches: snap.watches };
+          `,
+        },
       });
       expect(res.isError).not.toBe(true);
-      expect((res.structuredContent as { value: unknown[] }).value).toEqual([]);
+      expect((res.structuredContent as { value: { watchScope: string; watches: unknown } }).value).toEqual({
+        watchScope: "unavailable",
+        watches: null,
+      });
     } finally {
       await agentOnly.close();
     }
@@ -712,8 +720,9 @@ describe("providers and scout_query MCP tools", () => {
         arguments: { code: "return await scout.flights();" },
       });
       expect(res.isError).not.toBe(true);
-      expect((res.structuredContent as { value: { ownerId: string | null; totalMatched: number; truncated: boolean; flights: unknown[] } }).value).toEqual({
+      expect((res.structuredContent as { value: { ownerId: string | null; ownerScope: string; totalMatched: number; truncated: boolean; flights: unknown[] } }).value).toEqual({
         ownerId: null,
+        ownerScope: "unavailable",
         totalMatched: 0,
         truncated: false,
         flights: [],
@@ -778,8 +787,8 @@ describe("providers and scout_query MCP tools", () => {
       expect(res.isError).not.toBe(true);
       expect(brokerReadCount).toBe(0);
       expect((res.structuredContent as { value: Record<string, unknown> }).value).toEqual({
-        listed: { ownerId: null, totalMatched: 0, truncated: false, flights: [] },
-        direct: { ownerId: null, totalMatched: 0, truncated: false, flights: [] },
+        listed: { ownerId: null, ownerScope: "unavailable", totalMatched: 0, truncated: false, flights: [] },
+        direct: { ownerId: null, ownerScope: "unavailable", totalMatched: 0, truncated: false, flights: [] },
       });
     } finally {
       await managedFlagOnly.close();
@@ -808,13 +817,109 @@ describe("providers and scout_query MCP tools", () => {
     }
   });
 
-  test("shared MCP connections preserve per-client identity inside scout_query worker callbacks", async () => {
+  test("shared MCP connections preserve per-client identity, sessions broker, and scoped /v1/flights inside scout_query worker callbacks", async () => {
+    const seenPathsOne: string[] = [];
+    const seenPathsTwo: string[] = [];
+    const brokerOne = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const u = new URL(req.url);
+        seenPathsOne.push(`${u.pathname}${u.search}`);
+        if (u.pathname === "/v1/observed-sessions/radar") {
+          return Response.json({
+            schema: "scout.session-radar/v1",
+            scannedAt: NOW,
+            nodeId: "node-one",
+            availability: "available",
+            sources: [],
+            totalMatched: 1,
+            truncated: false,
+            sessions: [{
+              identity: { nodeId: "node-one", harness: "claude", nativeSessionId: "nat-one" },
+              links: [{ kind: "agent", id: "client-one" }],
+              title: "SECRET ONE",
+              cwd: "/tmp/client-one",
+              repoName: "repo-one",
+              branch: "main",
+              activity: { state: "working", lastActivityAt: NOW, ageSeconds: 1, activeTool: null },
+              headline: "SECRET HEADLINE ONE",
+              changedFileCount: 1,
+              hasBlocker: false,
+            }],
+          });
+        }
+        if (u.pathname === "/v1/flights" && u.searchParams.get("requesterSessionId") === "sess-one") {
+          return Response.json({
+            flights: [{
+              id: "flt-one",
+              invocationId: "inv-one",
+              requesterId: "client-one",
+              targetAgentId: "reviewer",
+              state: "running",
+              startedAt: NOW,
+              output: "SECRET OUTPUT ONE",
+            }],
+            invocations: [],
+          });
+        }
+        return Response.json({ error: "unexpected" }, { status: 404 });
+      },
+    });
+    const brokerTwo = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const u = new URL(req.url);
+        seenPathsTwo.push(`${u.pathname}${u.search}`);
+        if (u.pathname === "/v1/observed-sessions/radar") {
+          return Response.json({
+            schema: "scout.session-radar/v1",
+            scannedAt: NOW,
+            nodeId: "node-two",
+            availability: "available",
+            sources: [],
+            totalMatched: 1,
+            truncated: false,
+            sessions: [{
+              identity: { nodeId: "node-two", harness: "codex", nativeSessionId: "nat-two" },
+              links: [{ kind: "agent", id: "client-two" }],
+              title: "SECRET TWO",
+              cwd: "/tmp/client-two",
+              repoName: "repo-two",
+              branch: "dev",
+              activity: { state: "idle", lastActivityAt: NOW, ageSeconds: 2, activeTool: null },
+              headline: "SECRET HEADLINE TWO",
+              changedFileCount: 0,
+              hasBlocker: false,
+            }],
+          });
+        }
+        if (u.pathname === "/v1/flights" && u.searchParams.get("requesterSessionId") === "sess-two") {
+          return Response.json({
+            flights: [{
+              id: "flt-two",
+              invocationId: "inv-two",
+              requesterId: "client-two",
+              targetAgentId: "reviewer",
+              state: "completed",
+              startedAt: NOW,
+              output: "SECRET OUTPUT TWO",
+            }],
+            invocations: [],
+          });
+        }
+        return Response.json({ error: "unexpected" }, { status: 404 });
+      },
+    });
+
     const shared = createSharedScoutTools(
       {
         PATH: process.env.PATH,
         HOME: process.env.HOME,
         OPENSCOUT_AGENT: "base-agent",
         OPENSCOUT_SESSION_ID: "sess-base",
+        OPENSCOUT_BROKER_URL: "http://127.0.0.1:1",
       },
       resolveLocalMcpProfile("query"),
     );
@@ -833,6 +938,8 @@ describe("providers and scout_query MCP tools", () => {
         HOME: process.env.HOME,
         OPENSCOUT_AGENT: "client-one",
         OPENSCOUT_SESSION_ID: "sess-one",
+        OPENSCOUT_BROKER_URL: brokerOne.url.toString().replace(/\/$/, ""),
+        OPENSCOUT_BROKER_SOCKET_PATH: "/nonexistent/scout-test-one.sock",
       },
     });
     const serverTwo = shared.connect({
@@ -843,6 +950,8 @@ describe("providers and scout_query MCP tools", () => {
         HOME: process.env.HOME,
         OPENSCOUT_AGENT: "client-two",
         OPENSCOUT_SESSION_ID: "sess-two",
+        OPENSCOUT_BROKER_URL: brokerTwo.url.toString().replace(/\/$/, ""),
+        OPENSCOUT_BROKER_SOCKET_PATH: "/nonexistent/scout-test-two.sock",
       },
     });
 
@@ -858,26 +967,50 @@ describe("providers and scout_query MCP tools", () => {
     ]);
 
     try {
+      const snippet = `
+        const [me, sessions, flights] = await Promise.all([
+          scout.whoami(),
+          scout.sessions(),
+          scout.flights(),
+        ]);
+        return { me, sessions, flights };
+      `;
       const [resOne, resTwo] = await Promise.all([
-        clientOne.callTool({ name: "scout_query", arguments: { code: "return await scout.whoami();" } }),
-        clientTwo.callTool({ name: "scout_query", arguments: { code: "return await scout.whoami();" } }),
+        clientOne.callTool({ name: "scout_query", arguments: { code: snippet } }),
+        clientTwo.callTool({ name: "scout_query", arguments: { code: snippet } }),
       ]);
       expect(resOne.isError).not.toBe(true);
       expect(resTwo.isError).not.toBe(true);
-      const valOne = (resOne.structuredContent as { value: Record<string, unknown> }).value;
-      const valTwo = (resTwo.structuredContent as { value: Record<string, unknown> }).value;
+      const valOne = (resOne.structuredContent as { value: any }).value;
+      const valTwo = (resTwo.structuredContent as { value: any }).value;
 
-      expect(valOne.defaultSenderId).toBe("client-one");
-      expect(valOne.explicitAgentId).toBe("client-one");
-      expect(valOne.explicitSessionId).toBe("sess-one");
-      expect(valOne.currentDirectory).toBe("/tmp/client-one");
+      expect(valOne.me.defaultSenderId).toBe("client-one");
+      expect(valOne.me.explicitAgentId).toBe("client-one");
+      expect(valOne.me.explicitSessionId).toBe("sess-one");
+      expect(valOne.me.currentDirectory).toBe("/tmp/client-one");
+      expect(valOne.sessions.nodeId).toBe("node-one");
+      expect(valOne.sessions.sessions.map((s: any) => s.nativeSessionId)).toEqual(["nat-one"]);
+      expect(valOne.flights.ownerScope).toBe("session");
+      expect(valOne.flights.flights.map((f: any) => f.id)).toEqual(["flt-one"]);
 
-      expect(valTwo.defaultSenderId).toBe("client-two");
-      expect(valTwo.explicitAgentId).toBe("client-two");
-      expect(valTwo.explicitSessionId).toBe("sess-two");
-      expect(valTwo.currentDirectory).toBe("/tmp/client-two");
+      expect(valTwo.me.defaultSenderId).toBe("client-two");
+      expect(valTwo.me.explicitAgentId).toBe("client-two");
+      expect(valTwo.me.explicitSessionId).toBe("sess-two");
+      expect(valTwo.me.currentDirectory).toBe("/tmp/client-two");
+      expect(valTwo.sessions.nodeId).toBe("node-two");
+      expect(valTwo.sessions.sessions.map((s: any) => s.nativeSessionId)).toEqual(["nat-two"]);
+      expect(valTwo.flights.ownerScope).toBe("session");
+      expect(valTwo.flights.flights.map((f: any) => f.id)).toEqual(["flt-two"]);
+
+      // Neither broker was ever asked for the unscoped /v1/snapshot endpoint.
+      expect(seenPathsOne.some((p) => p.startsWith("/v1/snapshot"))).toBe(false);
+      expect(seenPathsTwo.some((p) => p.startsWith("/v1/snapshot"))).toBe(false);
+      expect(seenPathsOne.some((p) => p.startsWith("/v1/flights?requesterSessionId=sess-one"))).toBe(true);
+      expect(seenPathsTwo.some((p) => p.startsWith("/v1/flights?requesterSessionId=sess-two"))).toBe(true);
     } finally {
       await Promise.all([clientOne.close(), clientTwo.close(), serverOne.close(), serverTwo.close()]);
+      brokerOne.stop(true);
+      brokerTwo.stop(true);
     }
   });
 
@@ -920,12 +1053,14 @@ describe("providers and scout_query MCP tools", () => {
               actions: ["discover", "request"],
             });
             const unlistPreview = await scout.address.previewUnlist({ target: "vox" });
+            const ungrantPreview = await scout.address.previewUngrant({ target: "vox", principal: "acct_teammate" });
             return {
               listed,
               updatedAtType: typeof listed.local[0]?.updatedAt,
               setPreview,
               grantPreview,
               unlistPreview,
+              ungrantPreview,
               hasTeams: typeof scout.address.teams === "function",
             };
           `,
@@ -939,6 +1074,7 @@ describe("providers and scout_query MCP tools", () => {
           setPreview: Record<string, unknown>;
           grantPreview: Record<string, unknown>;
           unlistPreview: Record<string, unknown>;
+          ungrantPreview: Record<string, unknown>;
           hasTeams: boolean;
         };
       }).value;
@@ -952,6 +1088,10 @@ describe("providers and scout_query MCP tools", () => {
       expect(Array.isArray(val.setPreview.changes)).toBe(true);
       expect(val.grantPreview.cliCommand).toBeUndefined();
       expect(val.unlistPreview.cliCommand).toBeUndefined();
+      expect(val.ungrantPreview.before).toBeNull();
+      expect(val.ungrantPreview.intendedRevoke).toEqual({ principalId: "acct_teammate" });
+      expect(val.ungrantPreview.changes).toEqual([]);
+      expect(typeof val.ungrantPreview.note).toBe("string");
 
       expect(Object.keys(readA2AExposureStore(storeOptions))).toEqual(["vox"]);
 
