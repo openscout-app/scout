@@ -1,3 +1,4 @@
+import { remoteReceipt, renderRemoteReceipt, saveRemoteTask } from "../../lib/core/a2a/receipts.ts";
 import { claimedSessionHarness, claimedSessionId } from "../../lib/core/broker/sender.js";
 import { flightSessionTrace } from "@openscout/protocol";
 import { createHash, randomUUID } from "node:crypto";
@@ -5,6 +6,7 @@ import { buildFlightLinks } from "./flight.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
 import {
   parseAskCommandOptions,
   type ScoutAskCommandOptions,
@@ -70,7 +72,18 @@ export function renderAskCommandHelp(): string {
     "                        taskId, state, reply and files; scout.open(path) opens an",
     "                        html, pdf or image file. Sandboxed: no file, process, network",
     "                        or imports. The file is read and sent with the ask",
-    "  --request-id <id>     reuse after an uncertain receipt; do not change content",
+    "  --request-id <id>     local retries only; remote sends always use a fresh message ID",
+    "",
+    "Remote A2A: use an HTTPS URL first or --to <url>. Use -- before a URL used as local prompt text.",
+    "  Allowed: --as, --request-id, --prompt-file/--body-file, --reply-mode, --no-wait,",
+    "  --timeout (inline only), and one credential option. No local routes, execution flags,",
+    "  labels, attachments, callbacks, operator options or --notify. URLs must be credential-free.",
+    "  --a2a-token <bearer>  explicit token (prefer OPENSCOUT_A2A_TOKEN + OPENSCOUT_A2A_TOKEN_ORIGIN;",
+    "                        without an origin, the environment token is only for https://a2a.openscout.app)",
+    "  --a2a-issuer <url>    exchange a workload grant (or set OPENSCOUT_A2A_ISSUER)",
+    "  Resume via scout status <taskId> or scout wait <taskId> with environment credentials.",
+    "  Do not retry a remote ask to resume it: even the same request ID can duplicate work.",
+    "",
     "  --completion explicit require an explicit final reply on an exact local recipient",
     "  --join-to <task>      child of an active explicit-completion task",
     "  --continue-for <task> continuation obligation on an active parent, NOT --continue",
@@ -358,7 +371,7 @@ export async function runAskCommand(
   context: ScoutCommandContext,
   args: string[],
 ): Promise<void> {
-  if (args.some((arg) => HELP_FLAGS.has(arg))) {
+  if (hasHelpFlagBeforeSeparator(args)) {
     context.output.writeText(renderAskCommandHelp());
     return;
   }
@@ -457,11 +470,15 @@ export async function runAskWithOptions(
           ...options, targets: undefined, targetLabel: target,
           requestId: `ask-${createHash("sha256").update(JSON.stringify([requestId, target])).digest("hex")}`,
         }, deps);
-        results.push({ target, accepted: true, receipt });
+        const accepted = !(receipt && typeof receipt === "object" && "ok" in receipt && receipt.ok === false);
+        results.push({ target, accepted, receipt });
       } catch (error) { results.push({ target, accepted: false, error: error instanceof Error ? error.message : String(error) }); }
     }
-    context.output.writeValue({ requestId, results }, value => value.results.map(result => `${result.target}: ${result.accepted ? "task accepted" : result.error}`).join("\n"));
-    if (results.some(result => !result.accepted)) throw new Error("Some targets rejected the ask; inspect per-target receipts. Do not retry accepted targets with a new request ID.");
+    context.output.writeValue({ requestId, results }, value => value.results.map(result =>
+      result.receipt && typeof result.receipt === "object" && "transport" in result.receipt && result.receipt.transport === "a2a"
+        ? renderRemoteReceipt(result.receipt as ReturnType<typeof remoteReceipt>)
+        : `${result.target}: ${result.accepted ? "task accepted" : result.error}`).join("\n"));
+    if (results.some(result => !result.accepted)) throw new Error("Some targets rejected the ask; inspect per-target receipts. Do not resubmit accepted targets.");
     return;
   }
   const currentDirectory =
@@ -479,7 +496,17 @@ export async function runAskWithOptions(
   const requestId = options.requestId ?? `ask-${randomUUID()}`;
   if (to && isRemoteA2AUrl(to)) {
     const outbound = deps.outboundA2AAsk ?? runOutboundA2AAsk;
+    let effectiveToken: string | undefined;
+    const persist = (result: Awaited<ReturnType<typeof outbound>>) => {
+      try {
+        saveRemoteTask(context.env, result, senderId, [options.a2aToken, effectiveToken]);
+      } catch (error) {
+        throw new ScoutCliError(`A2A state=${result.state}: receipt not saved; do not resubmit. ${String(error)}`);
+      }
+    };
     const remoteResult = await outbound({
+      onTask: replyMode === "inline" ? persist : undefined,
+      onEffectiveToken: token => { effectiveToken = token; },
       targetUrl: to,
       body,
       senderId,
@@ -490,26 +517,9 @@ export async function runAskWithOptions(
       issuerUrl: options.a2aIssuer,
       env: context.env,
     });
-    if (!remoteResult.ok) {
-      throw new ScoutCliError(remoteResult.error ?? `Remote A2A ask to ${to} ended in ${remoteResult.state}.`);
-    }
-    context.output.writeValue(
-      {
-        requestId,
-        senderId,
-        transport: "a2a",
-        ...remoteResult,
-      },
-      (value) => {
-        if (value.outputText) return value.outputText;
-        const pieces = [
-          `A2A task ${value.taskId ?? "(synchronous)"} -> ${value.targetUrl}`,
-          `state=${value.state}`,
-          value.timedOut ? "(timed out waiting inline)" : null,
-        ].filter(Boolean);
-        return pieces.join(" · ");
-      },
-    );
+    persist(remoteResult);
+    context.output.writeValue({ requestId, senderId, ...remoteReceipt(remoteResult) }, renderRemoteReceipt);
+    if (!remoteResult.ok) process.exitCode = 1;
     return;
   }
   const target:

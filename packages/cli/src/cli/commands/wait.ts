@@ -1,7 +1,8 @@
+import { tryRemoteTask } from "../../lib/core/a2a/receipts.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import type { WorkRunSummary } from "@openscout/protocol";
-import { requestScoutBrokerJson } from "@openscout/runtime/client";
+import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/client";
 import {
   resolveScoutBrokerUrl,
   loadScoutInvocationSnapshot,
@@ -43,6 +44,7 @@ export function renderWaitCommandHelp(): string {
     "If still pending, wait on the same ref again or run scout status <ref> --json; do not submit a duplicate ask.",
     "Inspect the returned terminal state, output, and error before reporting completion.",
     "",
+    "Remote A2A: use <taskId> or a2a:<taskId> with OPENSCOUT_A2A_TOKEN + OPENSCOUT_A2A_TOKEN_ORIGIN or OPENSCOUT_A2A_ISSUER.",
     "Examples:",
     "  scout wait inv-123",
     "  scout wait flt-123 --timeout 600",
@@ -97,18 +99,38 @@ export async function runWaitCommand(
     return;
   }
 
+  const timeoutSeconds = options.timeoutSeconds ?? DEFAULT_WAIT_TIMEOUT_SECONDS;
+  if (options.ref.startsWith("a2a:")) {
+    await tryRemoteTask(context, options.ref, timeoutSeconds);
+    return;
+  }
   const brokerUrl = resolveScoutBrokerUrl();
   const resolution = await resolveScoutWaitReference(brokerUrl, options.ref);
   if (!resolution.found) {
     // Check if the ref is an orchestrated multi-agent work run (workId or runId).
-    const existingRun = await requestScoutBrokerJson<WorkRunSummary>(
-      brokerUrl,
-      `/v1/work/runs/${encodeURIComponent(options.ref)}`,
-      { signal: AbortSignal.timeout(5_000) },
-    ).catch(() => null);
+    // Only treat an explicit 404 as a confirmed local miss; propagate broker errors and malformed 200s fail-closed.
+    let existingRun: WorkRunSummary | null = null;
+    let confirmedWorkRunMiss = false;
+    try {
+      const candidate = await requestScoutBrokerJson<WorkRunSummary | undefined>(
+        brokerUrl,
+        `/v1/work/runs/${encodeURIComponent(options.ref)}`,
+        { signal: AbortSignal.timeout(5_000) },
+      );
+      if (!candidate || typeof candidate !== "object" || typeof candidate.workId !== "string") {
+        throw new ScoutCliError(`malformed work-run response from local broker for ${options.ref}`);
+      }
+      existingRun = candidate;
+    } catch (error) {
+      if (error instanceof ScoutBrokerHttpError && error.status === 404) {
+        confirmedWorkRunMiss = true;
+      } else {
+        throw error;
+      }
+    }
     if (existingRun) {
       const { run, timedOut: runTimedOut } = await waitForWorkRun(brokerUrl, options.ref, {
-        timeoutSeconds: options.timeoutSeconds ?? DEFAULT_WAIT_TIMEOUT_SECONDS,
+        timeoutSeconds,
         onUpdate: (snap) => {
           context.stderr(`[work ${snap.workId}] ${snap.state} (${snap.topology.completedCount}/${snap.topology.memberCount} done)`);
         },
@@ -135,6 +157,8 @@ export async function runWaitCommand(
       );
       return;
     }
+
+    if (confirmedWorkRunMiss && resolution.candidates.length === 0 && await tryRemoteTask(context, options.ref, timeoutSeconds)) return;
 
     const candidates = resolution.candidates.length > 0
       ? ` Candidates: ${resolution.candidates.join(", ")}.`

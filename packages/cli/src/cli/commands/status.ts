@@ -1,3 +1,4 @@
+import { tryRemoteTask } from "../../lib/core/a2a/receipts.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
@@ -44,6 +45,7 @@ export function renderStatusCommandHelp(): string {
     "Unknown next actors stay unknown. No age cutoff is applied to unresolved work.",
     "Native harness prompts are included only when captured in these broker records.",
     "",
+    "Remote A2A: use <taskId> or a2a:<taskId> with OPENSCOUT_A2A_TOKEN + OPENSCOUT_A2A_TOKEN_ORIGIN or OPENSCOUT_A2A_ISSUER.",
     "Examples:",
     "  scout status ref:7f3a9c21",
     "  scout status --all --blocked",
@@ -219,10 +221,27 @@ export async function runStatusCommand(context: ScoutCommandContext, args: strin
     ].join("\n"));
     return;
   }
+  const hasLocalFilters = Boolean(options.state || options.nextActor);
+  if (options.ref?.startsWith("a2a:")) {
+    if (hasLocalFilters) {
+      throw new ScoutCliError("Remote A2A status handles (a2a:...) do not support local snapshot filters (--failed, --blocked, --next-actor).");
+    }
+    await tryRemoteTask(context, options.ref);
+    return;
+  }
   if (options.nextActor === "self") {
     options.nextActor = await resolveScoutSenderId(undefined, defaultScoutContextDirectory(context), context.env);
   }
-  const work = await readWorkStatuses(options);
+  let work: WorkStatus[];
+  try {
+    work = await readWorkStatuses(options);
+  } catch (error) {
+    const canFallbackToRemote = Boolean(options.ref) && !hasLocalFilters
+      && error instanceof ScoutCliError
+      && error.message.startsWith("no work found for ");
+    if (canFallbackToRemote && await tryRemoteTask(context, options.ref!)) return;
+    throw error;
+  }
   const result = {
     scope: "broker_snapshot", instance: currentInstanceSummary(), liveRemotePoll: false,
     coverage: "Broker-owned work only; native prompts must be captured. Remote machines are not polled.",

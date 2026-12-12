@@ -331,3 +331,18 @@ describe("other CLI command option parsers", () => {
     });
   });
 });
+
+test("remote URL asks reject conflicting routes and report ignored flags together", () => {
+  const url = "https://example.org/task";
+  for (const flags of [
+    ["--harness", "codex"], ["--operator"], ["--project", "."], ["--on", "peer"],
+    ["--ref", "abc"], ["--continue", "abc"], ["--to", "local"], ["--channel", "team", "--fyi"],
+    ["--callback", "script"], ["--decision", "card"], ["--timeout", "30"],
+  ]) {
+    expect(() => parseAskCommandOptions([...flags, url, "explain"], process.cwd())).toThrow(/Remote A2A/);
+  }
+  expect(() => parseAskCommandOptions([url, "explain", "--notify", "--label=x", "--image", "pic"], process.cwd()))
+    .toThrow(/--notify, --label, --image/);
+  expect(() => parseAskCommandOptions(["--to", url, "--to", "local", "hi"], process.cwd())).toThrow(/local target/);
+  expect(() => parseAskCommandOptions([url, "--reply-mode", "inline", "--timeout", "91", "hi"], process.cwd())).toThrow(/90/);
+});

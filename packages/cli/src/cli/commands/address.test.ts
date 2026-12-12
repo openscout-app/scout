@@ -90,6 +90,13 @@ describe("scout address CLI", () => {
     expect(calls[0]?.url).toBe(`https://mcp.openscout.app/v1/a2a/admin/targets/${parsed.policy.workloadId}`);
     expect(calls[0]?.auth).toBe("Bearer osbr_host_123");
 
+    const inspect = captureContext();
+    const local = { storeOptions: { supportDirectory: dir }, hostCredential: async () => { throw new Error("unexpected edge access"); } };
+    await runAddressCommand(inspect.ctx, ["reviewer"], local);
+    expect(JSON.parse(inspect.output()).policy.workloadId).toBe(parsed.policy.workloadId);
+    await expect(runAddressCommand(inspect.ctx, ["ls"], local)).rejects.toThrow(/Unknown address/);
+    await expect(runAddressCommand(inspect.ctx, ["reviewer", "extra", "--scope", "global"], local)).rejects.toThrow(/Usage/);
+
     // Unlist cleans up local store and calls DELETE on control plane
     const { ctx: revokeCtx } = captureContext("json");
     await runAddressCommand(revokeCtx, ["unlist", "reviewer"], {
@@ -223,4 +230,51 @@ describe("scout address CLI", () => {
     await runAddressCommand(revokeCap.ctx, ["invite", "revoke", "a2ainv_123"], deps);
     expect(JSON.parse(revokeCap.output()).revoked).toBe(true);
   });
+});
+
+test("local approval controls validate before requesting and send only the selected decision", async () => {
+  const calls: unknown[] = [];
+  const deps = {
+    brokerRequest: async <T,>(_base: string, path: string, options?: { body?: unknown; method?: string; redirect?: RequestRedirect }) => {
+      expect(options?.redirect).toBe("error");
+      calls.push([path, options?.method ?? "GET", options?.body]);
+      return { approvals: [], approval: { status: "approved" } } as T;
+    },
+  };
+  const ctx = createScoutCommandContext({
+    env: { OPENSCOUT_BROKER_URL: "http://127.0.0.1:43110" },
+    outputMode: "json",
+    stdout: () => {},
+  });
+  await expect(runAddressCommand(ctx, ["approvals", "--status", "typo"], deps)).rejects.toThrow(/Usage/);
+  await expect(runAddressCommand(ctx, ["deny", "x", "y"], deps)).rejects.toThrow(/Usage/);
+  await runAddressCommand(ctx, ["approvals"], deps);
+  await runAddressCommand(ctx, ["approvals", "--status", "all"], deps);
+  for (const decision of ["approve", "deny"]) {
+    await runAddressCommand(ctx, [decision, "x/y", "--note", "reviewed"], deps);
+  }
+  expect(calls).toEqual([
+    ["/v1/a2a/approvals?status=pending", "GET", undefined],
+    ["/v1/a2a/approvals?status=all", "GET", undefined],
+    ["/v1/a2a/approvals/x%2Fy/decide", "POST", { decision: "approve", note: "reviewed" }],
+    ["/v1/a2a/approvals/x%2Fy/decide", "POST", { decision: "deny", note: "reviewed" }],
+  ]);
+
+  // Non-loopback OPENSCOUT_BROKER_URL must fail closed before contacting brokerRequest.
+  let remoteCalled = false;
+  const remoteCtx = createScoutCommandContext({
+    env: { OPENSCOUT_BROKER_URL: "https://remote-broker.example" },
+    outputMode: "json",
+    stdout: () => {},
+  });
+  const remoteDeps = {
+    brokerRequest: async <T,>() => {
+      remoteCalled = true;
+      return {} as T;
+    },
+  };
+  await expect(runAddressCommand(remoteCtx, ["approvals"], remoteDeps)).rejects.toThrow(/non-loopback/);
+  await expect(runAddressCommand(remoteCtx, ["approve", "apr_1"], remoteDeps)).rejects.toThrow(/non-loopback/);
+  await expect(runAddressCommand(remoteCtx, ["deny", "apr_1"], remoteDeps)).rejects.toThrow(/non-loopback/);
+  expect(remoteCalled).toBe(false);
 });
