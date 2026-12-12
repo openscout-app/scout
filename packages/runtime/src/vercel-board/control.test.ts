@@ -129,3 +129,21 @@ test("control preferences require an unprofiled owner and a matching host, and p
   await prefs.refresh();
   expect(prefs.rule("general")?.delivery).toBe("mention");
 });
+
+test("host check-ins edit the server-assigned card ID with its current revision", async () => {
+  const principal = "vercel:user:owner";
+  const host = parseVercelBoardMessage({
+    id: "42", version: 9, revision: 7, channel: SCOUT_CONTROL_CHANNEL, re: null,
+    by: { principal, actor: principal + "+scout", profile: "scout" },
+    labels: { kind: "host", publisher: "scout-runtime" },
+    text: formatControlBlock("Host", "scout-host", 1, { nodeId: "local" }),
+  });
+  const edits: unknown[][] = [];
+  const transport = {
+    channelMessages: async () => ({ messages: [host], cursor: null }),
+    edit: async (...args: unknown[]) => { edits.push(args); return { ok: true }; },
+  } as unknown as VercelBoardTransport;
+  const config = { channels: ["general", SCOUT_CONTROL_CHANNEL], profile: "scout", principal } as VercelBoardConnectionConfig;
+  await new BoardPreferences(config, transport, "local", Date.now).refresh();
+  expect(edits).toEqual([["42", expect.stringContaining('"general"'), { revision: 7 }]]);
+});
