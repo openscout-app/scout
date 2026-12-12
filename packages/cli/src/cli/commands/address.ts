@@ -45,21 +45,21 @@ import {
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 
-const EXPOSE_USAGE = [
-  "Usage: scout expose <subcommand> [options]",
+const ADDRESS_USAGE = [
+  "Usage: scout address <subcommand> [options]",
   "",
-  "Manage scoped A2A 1.0 URLs (https://a2a.openscout.app) and access policies.",
+  "Manage scoped A2A 1.0 addresses (https://a2a.openscout.app) and access policies.",
   "",
   "Subcommands:",
-  "  list [--remote] [--json]                        List local (and optionally remote) A2A exposures",
-  "  set <agent> --scope <machine|owner|team|global> Set an agent's exposure policy and sync to the edge",
+  "  list [--remote] [--json]                        List local (and optionally remote) A2A addresses",
+  "  set <agent> --scope <machine|owner|team|global> Set an agent's scoped address and sync to the edge",
   "      [--team <slug>] [--owner <handle>] [--node <slug>] [--slug <slug>]",
-  "      [--posture <read-only|approve-on-effect|sandboxed|auto>]",
+  "      [--posture <read-only|sandboxed|auto>]",
   "      [--card <private|members|public>] [--offline-queue <hub|reject>]",
   "      [--issuer <url>]... [--subject <sub>]... [--max-ttl <seconds>]",
   "      [--name <display>] [--description <text>] [--local-only] [--dry-run] [--json]",
-  "  revoke <agent|wl_...> [--local-only] [--dry-run] [--json]",
-  "                                                  Revoke edge exposure and return agent to machine scope",
+  "  unlist <agent|wl_...> [--local-only] [--dry-run] [--json]",
+  "                                                  Unlist from a2a.openscout.app and return to machine scope (alias: revoke)",
   "  grant <agent|wl_...> --principal <id> [--actions discover,request,read-own] [--expires-at <iso>] [--dry-run] [--json]",
   "  ungrant <agent|wl_...> --principal <id> [--dry-run] [--json]",
   "  team list [--json]",
@@ -69,12 +69,13 @@ const EXPOSE_USAGE = [
   "  team remove-member <team-slug> --principal <id> [--dry-run] [--json]",
   "  revoke-subject --issuer <url> --subject <sub> [--reason <text>] [--dry-run] [--json]",
   "",
-  "Shorthand: `scout expose <agent> --scope ...` is equivalent to `scout expose set <agent> --scope ...`.",
+  "Shorthand: `scout address <agent> --scope ...` is equivalent to `scout address set <agent> --scope ...`.",
 ].join("\n");
 
 const RESERVED_SUBCOMMANDS = new Set([
   "list",
   "set",
+  "unlist",
   "revoke",
   "grant",
   "ungrant",
@@ -83,7 +84,7 @@ const RESERVED_SUBCOMMANDS = new Set([
   "help",
 ]);
 
-export interface ExposeCommandDeps {
+export interface AddressCommandDeps {
   storeOptions?: A2AExposureStoreOptions;
   workloadOptions?: WorkloadSigningKeyStoreOptions;
   hostCredential?: () => Promise<MeshBridgeCredential | null>;
@@ -121,7 +122,7 @@ function parseActionsCsv(raw: string | undefined): A2AGrantAction[] {
 
 async function resolveControlPlane(
   ctx: ScoutCommandContext,
-  deps: ExposeCommandDeps,
+  deps: AddressCommandDeps,
   explicitOrigin?: string,
 ): Promise<{ origin: string; token: string }> {
   const credential = deps.hostCredential
@@ -203,23 +204,23 @@ function resolveWorkloadIdForTargetArg(
   }
   const local = getA2AExposureRecord(trimmed, storeOptions);
   if (!local) {
-    throw new ScoutCliError(`No local A2A exposure found for agent '${trimmed}'. Pass a wl_... workload id or expose the agent first.`);
+    throw new ScoutCliError(`No local A2A address found for agent '${trimmed}'. Pass a wl_... workload id or list the agent first.`);
   }
   return { workloadId: local.policy.workloadId, agentId: local.agentId };
 }
 
-export async function runExposeCommand(
+export async function runAddressCommand(
   ctx: ScoutCommandContext,
   args: string[],
-  deps: ExposeCommandDeps = {},
+  deps: AddressCommandDeps = {},
 ): Promise<void> {
   const first = args[0];
   if (!first || first === "--help" || first === "-h" || first === "help") {
-    ctx.output.writeText(EXPOSE_USAGE);
+    ctx.output.writeText(ADDRESS_USAGE);
     return;
   }
 
-  // Shorthand: `scout expose <agent> --scope ...` -> `scout expose set <agent> --scope ...`
+  // Shorthand: `scout address <agent> --scope ...` -> `scout address set <agent> --scope ...`
   const sub = RESERVED_SUBCOMMANDS.has(first) ? first : "set";
   const subArgs = RESERVED_SUBCOMMANDS.has(first) ? args.slice(1) : args;
   const fetchImpl = deps.fetchImpl ?? fetch;
@@ -234,7 +235,7 @@ export async function runExposeCommand(
       },
     });
     if (values.help) {
-      ctx.output.writeText("Usage: scout expose list [--remote] [--control-url <url>] [--json]");
+      ctx.output.writeText("Usage: scout address list [--remote] [--control-url <url>] [--json]");
       return;
     }
     const local = Object.values(readA2AExposureStore(deps.storeOptions)).map((record) => ({
@@ -260,7 +261,7 @@ export async function runExposeCommand(
     const payload = values.remote ? { local, remote } : { local };
     ctx.output.writeValue(payload, () => {
       if (local.length === 0 && !values.remote) {
-        return "No local A2A exposures configured. Every agent defaults to machine scope.";
+        return "No local A2A addresses configured. Every agent defaults to machine-only scope.";
       }
       const lines = local.map((item) =>
         `${item.agentId}  [${item.scope} · ${item.posture}]  ${item.canonicalUrl ?? "(machine-only)"}  (${item.workloadId})`,
@@ -302,12 +303,12 @@ export async function runExposeCommand(
       },
     });
     if (values.help) {
-      ctx.output.writeText(EXPOSE_USAGE);
+      ctx.output.writeText(ADDRESS_USAGE);
       return;
     }
     const agentId = positionals[0]?.trim();
     if (!agentId) {
-      throw new ScoutCliError("Usage: scout expose set <agent> --scope <machine|owner|team|global> [options]");
+      throw new ScoutCliError("Usage: scout address set <agent> --scope <machine|owner|team|global> [options]");
     }
     const existing = getA2AExposureRecord(agentId, deps.storeOptions);
     const scope = (values.scope?.trim() ?? existing?.policy.scope) as AgentExposureScope | undefined;
@@ -433,7 +434,7 @@ export async function runExposeCommand(
       edge: edgeResult,
     };
     ctx.output.writeValue(output, () => [
-      `Exposed ${saved.agentId} (${saved.policy.workloadId})`,
+      `Listed ${saved.agentId} (${saved.policy.workloadId})`,
       `  scope:   ${saved.policy.scope} · posture: ${saved.policy.posture} · card: ${saved.policy.cardVisibility}`,
       `  url:     ${canonicalUrl ?? "(machine-only)"}`,
       ...(workloadUrl ? [`  opaque:  ${workloadUrl}`] : []),
@@ -442,7 +443,7 @@ export async function runExposeCommand(
     return;
   }
 
-  if (sub === "revoke") {
+  if (sub === "unlist" || sub === "revoke") {
     const { values, positionals } = parseArgs({
       args: subArgs,
       allowPositionals: true,
@@ -454,13 +455,13 @@ export async function runExposeCommand(
       },
     });
     if (values.help || !positionals[0]) {
-      ctx.output.writeText("Usage: scout expose revoke <agent|wl_...> [--local-only] [--dry-run] [--json]");
+      ctx.output.writeText("Usage: scout address unlist <agent|wl_...> [--local-only] [--dry-run] [--json]");
       return;
     }
     const target = resolveWorkloadIdForTargetArg(positionals[0], deps.storeOptions);
     if (values["dry-run"]) {
-      ctx.output.writeValue({ dryRun: true, action: "revoke", ...target }, () =>
-        `[dry-run] Would revoke edge exposure for ${target.agentId ?? target.workloadId} (${target.workloadId}).`,
+      ctx.output.writeValue({ dryRun: true, action: "unlist", ...target }, () =>
+        `[dry-run] Would unlist ${target.agentId ?? target.workloadId} (${target.workloadId}) from a2a.openscout.app.`,
       );
       return;
     }
@@ -472,8 +473,8 @@ export async function runExposeCommand(
     if (target.agentId) {
       removeA2AExposurePolicy(target.agentId, deps.storeOptions);
     }
-    ctx.output.writeValue({ revoked: true, ...target, edge }, () =>
-      `Revoked A2A exposure for ${target.agentId ?? target.workloadId} (${target.workloadId}).`,
+    ctx.output.writeValue({ revoked: true, unlisted: true, ...target, edge }, () =>
+      `Unlisted ${target.agentId ?? target.workloadId} (${target.workloadId}) from a2a.openscout.app.`,
     );
     return;
   }
@@ -492,7 +493,7 @@ export async function runExposeCommand(
       },
     });
     if (values.help || !positionals[0]) {
-      ctx.output.writeText(`Usage: scout expose ${sub} <agent|wl_...> --principal <id> ${sub === "grant" ? "[--actions discover,request,read-own] [--expires-at <iso>] " : ""}[--dry-run] [--json]`);
+      ctx.output.writeText(`Usage: scout address ${sub} <agent|wl_...> --principal <id> ${sub === "grant" ? "[--actions discover,request,read-own] [--expires-at <iso>] " : ""}[--dry-run] [--json]`);
       return;
     }
     const principalId = values.principal?.trim();
@@ -539,7 +540,7 @@ export async function runExposeCommand(
     const teamSub = subArgs[0];
     const teamArgs = subArgs.slice(1);
     if (!teamSub || teamSub === "--help" || teamSub === "-h") {
-      ctx.output.writeText(EXPOSE_USAGE);
+      ctx.output.writeText(ADDRESS_USAGE);
       return;
     }
     const { values, positionals } = parseArgs({
@@ -570,7 +571,7 @@ export async function runExposeCommand(
       return;
     }
     const teamId = positionals[0]?.trim();
-    if (!teamId) throw new ScoutCliError(`Usage: scout expose team ${teamSub} <team-slug> ...`);
+    if (!teamId) throw new ScoutCliError(`Usage: scout address team ${teamSub} <team-slug> ...`);
 
     if (teamSub === "create") {
       const displayName = values.name?.trim() || teamId;
@@ -656,7 +657,7 @@ export async function runExposeCommand(
       },
     });
     if (values.help) {
-      ctx.output.writeText("Usage: scout expose revoke-subject --issuer <url> --subject <sub> [--reason <text>] [--dry-run] [--json]");
+      ctx.output.writeText("Usage: scout address revoke-subject --issuer <url> --subject <sub> [--reason <text>] [--dry-run] [--json]");
       return;
     }
     const issuer = values.issuer?.trim();
@@ -681,5 +682,5 @@ export async function runExposeCommand(
     return;
   }
 
-  throw new ScoutCliError(`Unknown expose subcommand '${sub}'. Run 'scout expose --help' for usage.`);
+  throw new ScoutCliError(`Unknown address subcommand '${sub}'. Run 'scout address --help' for usage.`);
 }
