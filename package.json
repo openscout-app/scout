@@ -87,7 +87,8 @@
     "scout:tui:install": "bash scripts/cargo.sh install --locked --path crates/scout-tui",
     "test:extension-channel:qualification": "bun scripts/extension-channel-qualification.ts",
     "check:core": "bun scripts/check-core-boundary.mjs",
-    "test:pairing": "bun test --isolate scripts/relay-pairing.test.ts scripts/approval-pairing.test.ts scripts/pairing-trust-owner-process.test.ts"
+    "test:pairing": "bun test --isolate scripts/relay-pairing.test.ts scripts/approval-pairing.test.ts scripts/pairing-trust-owner-process.test.ts",
+    "test:connections-gate": "bun test packages/runtime/src/muse-direct-journey.test.ts packages/runtime/src/guest-transport-bind.test.ts packages/runtime/src/broker-daemon-guest.test.ts"
   },
   "ignoreScripts": [
     "sharp",
