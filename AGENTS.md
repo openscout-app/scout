@@ -70,6 +70,8 @@ person whose machine it is.
 - Before you hand off a change: `bun run check` and `bun run test:changed`.
 - Before merge: run `bun run test:unit` once per pull request on the exact head.
   The change-based handoff gate does not replace this full-suite merge gate.
+- Changes touching guest access, direct Tailscale transport, or `packages/scout-tailscale`:
+  also run `bun run test:connections-gate` on the exact head (runs both runtime and Python connector journeys).
 - CI also runs `bun run check:core` (no app imports) and
   `bun run check:presentation` (public repository presentation).
 - Rust: `bun run scoutd:check`, `bun run scoutd:test`,

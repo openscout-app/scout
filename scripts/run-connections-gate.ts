@@ -6,14 +6,25 @@
  *  1. Runtime TypeScript journey gate (real broker-daemon, mesh-bind-controller, ingress gate)
  *  2. Python scout-tailscale 0.4.0 connector journey gate against the real TypeScript guest gate
  *
- * Fails loudly if a required Python interpreter with `cryptography` is unavailable — never
- * reports a false green by silently skipping the connector suite.
+ * Fails loudly if a required Python >=3.11 interpreter with `cryptography>=48,<51` and
+ * ML-DSA-65 support is unavailable — never reports a false green by silently skipping
+ * the connector suite or matching zero test files.
  */
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "..");
 const connectorDir = join(root, "packages", "scout-tailscale");
+const journeyTestFile = join(connectorDir, "tests", "test_journey_gate.py");
+
+const PYTHON_PREREQ_PROBE = [
+  "import sys, cryptography",
+  "from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey",
+  "assert sys.version_info >= (3, 11)",
+  "major = int(cryptography.__version__.split('.')[0])",
+  "assert 48 <= major < 51",
+  "assert MLDSA65PrivateKey is not None",
+].join("; ");
 
 function runOrExit(cmd: string[], env: Record<string, string | undefined> = process.env): void {
   const proc = Bun.spawnSync({
@@ -29,6 +40,13 @@ function runOrExit(cmd: string[], env: Record<string, string | undefined> = proc
   }
 }
 
+function resolveExecutable(candidate: string): string | null {
+  if (candidate.includes("/")) {
+    return existsSync(candidate) ? candidate : null;
+  }
+  return Bun.which(candidate);
+}
+
 function findConnectorPython(): string {
   const candidates = [
     process.env.SCOUT_TAILSCALE_PYTHON?.trim(),
@@ -36,26 +54,38 @@ function findConnectorPython(): string {
     "python3.14",
     "python3.13",
     "python3.12",
+    "python3.11",
     "python3",
   ].filter((value): value is string => Boolean(value));
 
   for (const candidate of candidates) {
-    if (candidate.includes("/") && !existsSync(candidate)) continue;
-    const probe = Bun.spawnSync({
-      cmd: [candidate, "-c", "import cryptography; print(cryptography.__version__)"],
-      cwd: root,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    if (probe.exitCode === 0) {
-      return candidate;
+    const resolved = resolveExecutable(candidate);
+    if (!resolved) continue;
+    try {
+      const probe = Bun.spawnSync({
+        cmd: [resolved, "-c", PYTHON_PREREQ_PROBE],
+        cwd: root,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      if (probe.exitCode === 0) {
+        return resolved;
+      }
+    } catch {
+      // Missing or unexecutable candidate; keep walking the list.
     }
   }
 
   console.error(
-    "connections-gate: no Python 3 interpreter with `cryptography` found.\n"
-    + "Set SCOUT_TAILSCALE_PYTHON=/path/to/python (or create packages/scout-tailscale/.venv with `uv venv --python 3.14 packages/scout-tailscale/.venv && uv pip install --python packages/scout-tailscale/.venv/bin/python cryptography`).",
+    "connections-gate: no Python >=3.11 interpreter with cryptography>=48,<51 and ML-DSA-65 support found.\n"
+    + "Set SCOUT_TAILSCALE_PYTHON=/path/to/python (or create packages/scout-tailscale/.venv with "
+    + "`uv venv --python 3.14 packages/scout-tailscale/.venv && uv pip install --python packages/scout-tailscale/.venv/bin/python 'cryptography>=48,<51'`).",
   );
+  process.exit(1);
+}
+
+if (!existsSync(journeyTestFile)) {
+  console.error(`connections-gate: required connector journey test missing at ${journeyTestFile}`);
   process.exit(1);
 }
 
@@ -78,12 +108,8 @@ runOrExit(
     python,
     "-m",
     "unittest",
-    "discover",
-    "-s",
-    join(connectorDir, "tests"),
-    "-p",
-    "test_journey_gate.py",
     "-v",
+    journeyTestFile,
   ],
   {
     ...process.env,
