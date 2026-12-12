@@ -25,6 +25,7 @@ import {
 
 import { resolveScoutBrokerControlUrl } from "@openscout/runtime/daemon";
 import type { ScoutCommandContext } from "../context.ts";
+import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
 
 /**
  * `scout permission-hook <claude|antigravity>`:
@@ -145,7 +146,7 @@ export const PERMISSION_HOOK_HELP = [
 ].join("\n");
 
 export async function runPermissionHookCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
-  if (args.some((arg) => arg === "--help" || arg === "-h")) {
+  if (hasHelpFlagBeforeSeparator(args)) {
     context.output.writeText(PERMISSION_HOOK_HELP);
     return;
   }

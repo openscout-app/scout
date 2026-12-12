@@ -20,6 +20,7 @@ import { resolveReservedScoutExtension, ScoutCommandUnavailableError, renderScou
 import { runAskWithOptions } from "./commands/ask.ts";
 import { loadScoutCommandHandler } from "./commands/index.ts";
 import { renderScoutHelp } from "./help.ts";
+import { hasHelpFlagBeforeSeparator } from "./help-flag.ts";
 import { parseImplicitAskCommandOptions } from "./options.ts";
 import { findScoutCommandRegistration, unknownScoutCommandMessage } from "./registry.ts";
 import { findScoutExtension, runScoutExtension, scoutExtensionEnv } from "./extensions.ts";
@@ -199,14 +200,6 @@ async function main() {
   await adoptOperatorTerminalKeyFor(resolvedCommand, commandArgs, context.env);
   await handler(context, commandArgs);
   await exitAfterCompletedCommand(resolvedCommand, commandArgs);
-}
-
-function hasHelpFlagBeforeSeparator(args: readonly string[]): boolean {
-  for (const arg of args) {
-    if (arg === "--") return false;
-    if (arg === "--help" || arg === "-h") return true;
-  }
-  return false;
 }
 
 /**

@@ -1,6 +1,7 @@
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { parseContextRootCommandOptions } from "../options.ts";
+import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
 import { loadScoutAgentStatuses } from "../../lib/core/agents/service.ts";
 import { renderScoutAgentStatusList } from "../../lib/ui/terminal/agents.ts";
 
@@ -15,7 +16,7 @@ export const PS_HELP = [
 ].join("\n");
 
 export async function runPsCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
-  if (args.some((arg) => arg === "--help" || arg === "-h")) {
+  if (hasHelpFlagBeforeSeparator(args)) {
     context.output.writeText(PS_HELP);
     return;
   }

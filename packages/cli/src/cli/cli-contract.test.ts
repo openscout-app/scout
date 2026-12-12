@@ -18,8 +18,10 @@ describe("Scout CLI executable contracts", () => {
     const origFetch = globalThis.fetch;
     const seen = new Set<string>();
     const failures: string[] = [];
+    let fetchCalls = 0;
 
     (globalThis as unknown as { fetch: typeof fetch }).fetch = (() => {
+      fetchCalls += 1;
       throw new Error("forbidden network fetch during --help");
     }) as unknown as typeof fetch;
 
@@ -90,6 +92,7 @@ describe("Scout CLI executable contracts", () => {
       }
 
       expect(seen.size).toBeGreaterThan(50);
+      expect(fetchCalls).toBe(0);
       expect(failures).toEqual([]);
     } finally {
       process.exit = origExit;
@@ -132,6 +135,35 @@ describe("Scout CLI executable contracts", () => {
     );
     expect(hijacked).toBe(false);
     expect(hijackedOut).toBe("");
+
+    // Literal --json after `--` must never switch completion --help into JSON mode.
+    let completionOut = "";
+    const completionHandled = await runScoutDiscovery(
+      ["completion", "--help", "--", "--json"],
+      "0.8.4",
+      process.env,
+      (text) => {
+        completionOut += text;
+      },
+    );
+    expect(completionHandled).toBe(true);
+    expect(completionOut).toContain("Usage: scout completion");
+    expect(() => JSON.parse(completionOut)).toThrow();
+
+    // Handlers must ignore --help / -h when placed after `--`.
+    for (const cmd of ["down", "env", "ps", "init"] as const) {
+      const handler = await loadScoutCommandHandler(cmd);
+      const dummyCtx = {
+        cwd: process.cwd(),
+        env: process.env,
+        outputMode: "plain" as const,
+        stdout: () => {},
+        stderr: () => {},
+        output: { writeText: () => {}, writeValue: () => {} },
+      };
+      await expect(handler(dummyCtx as never, ["--", "--help"])).rejects.toThrow();
+      await expect(handler(dummyCtx as never, ["--", "-h"])).rejects.toThrow();
+    }
   });
 
   test("documented scout ask help examples parse cleanly without dispatch", async () => {

@@ -1,5 +1,6 @@
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
 import {
   DEFAULT_LOCAL_CONFIG,
   loadLocalConfig,
@@ -92,7 +93,7 @@ export const INIT_HELP = [
 ].join("\n");
 
 export async function runInitCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
-  if (args.some((arg) => arg === "--help" || arg === "-h")) {
+  if (hasHelpFlagBeforeSeparator(args)) {
     context.output.writeText(INIT_HELP);
     return;
   }

@@ -5,6 +5,7 @@ import { findNearestProjectRoot } from "@openscout/runtime/setup";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { parseContextRootCommandOptions } from "../options.ts";
+import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
 import { resolveScoutBrokerUrl, resolveScoutSenderId } from "../../lib/core/broker/service.ts";
 import { resolveScoutAppRoot, resolveScoutWorkspaceRoot } from "../../lib/shared/paths.ts";
 
@@ -132,7 +133,7 @@ export const ENV_HELP = [
 ].join("\n");
 
 export async function runEnvCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
-  if (args.some((arg) => arg === "--help" || arg === "-h")) {
+  if (hasHelpFlagBeforeSeparator(args)) {
     context.output.writeText(ENV_HELP);
     return;
   }
